@@ -2,6 +2,7 @@ import Cxx.Sema.FloatArith
 import Cxx.Sema.Lookup
 import Cxx.Sema.Entities
 import Cxx.Sema.Overload
+import Cxx.Sema.MemPtr
 import Cxx.Dialect
 import Cxx.Policy
 /-! Semantic analysis of the subset: name lookup, types, value categories and the
@@ -96,13 +97,14 @@ inductive TExpr where
   | index : Ty → Bool → TExpr → TExpr → TExpr
   | ptrDiff : TExpr → TExpr → Seq → TExpr
   | ptrCmp : CmpOp → TExpr → TExpr → Seq → TExpr
-  /-- A pointer to data member value ([basic.compound]/3, MODEL.md 14): the path of the subobject it
-  selects in an object of its class, `[k]` for the member `k` and `[k, j]` for the member `j` of the
-  anonymous union member `k` ([class.mem.general]/3), or `none` for the null member pointer value
-  ([conv.mem]/1). -/
-  | memPtr : Option (List Nat) → TExpr
-  /-- `==` (`ne` false) or `!=` of two pointers to data members of one class ([expr.eq]/5): equal if
-  both are null, unequal if one is, and otherwise equal if the first `n` steps of their paths are,
+  /-- A pointer to data member value ([basic.compound]/3, MODEL.md 14): that of `&C::m`, the class of
+  the member and the path of the subobject it selects in an object of the class, `[k]` for the member
+  `k` and `[k, j]` for the member `j` of the anonymous union member `k` ([class.mem.general]/3), with
+  no part (`MemPtrV`); or `none` for the null member pointer value ([conv.mem]/1). -/
+  | memPtr : Option MemPtrV → TExpr
+  /-- `==` (`ne` false) or `!=` of two pointers to data members of one type ([expr.eq]/5, `memPtrEq`):
+  equal if both are null, unequal if one is, unspecified for members of two classes neither a base
+  class of the other, and otherwise equal if their parts are and the first `n` steps of their paths,
   `n` being what semantic analysis decided from the class: 0 for a union, all of whose members
   compare equal, 1 for another class, where the members of one anonymous union member do. -/
   | memPtrCmp : Bool → Nat → TExpr → TExpr → Seq → TExpr
@@ -187,6 +189,14 @@ inductive TExpr where
   to `cls`: to the object of class `cls` of which it points to the base class subobject at `p`, the
   null pointer value to the null pointer value ([expr.static.cast]/10). -/
   | downcast : ClassId → List Nat → TExpr → TExpr
+  /-- [conv.mem]/2: a pointer to member of a base class of class `cls`, at the path of base-specifiers
+  `p` from it (the unique one, not through a virtual base class), converted to a pointer to member of
+  `cls` (`MemPtr.toDerived`); the null member pointer value to the null member pointer value. -/
+  | memPtrConv : ClassId → List Nat → TExpr → TExpr
+  /-- [expr.static.cast]/11: a pointer to member of class `cls` converted to a pointer to member of its
+  base class at the path of base-specifiers `p` from it (`MemPtr.toBase`); the null member pointer value
+  to the null member pointer value. -/
+  | memPtrCast : ClassId → List Nat → TExpr → TExpr
   /-- In a list of initializations: the initialization of a base class subobject of a class with a
   virtual base class, which has the non-virtual part of its class only: a constructor runs as the
   constructor of a base class subobject, which does not initialize the virtual base class subobjects
@@ -894,12 +904,13 @@ def Env.beingDefined (env : Env) (id : ClassId) : Bool :=
   ((Lookup.clsAt env.log env.point id).bind (·.defn)).isSome && !env.classComplete id
 
 /-- [expr.eq]/5: how many leading steps of the paths of two pointers to data members of class `c`
-that are not null decide their equality (`TExpr.memPtrCmp`). Pointers to (possibly different)
-members of the same union compare equal: for a union, every member pointer value of type `T c::*`
-selects a member of `c` ([conv.mem]/2 does not apply to unions, which have no base class), so none;
-for another class, the first, the member of `c` itself ([class.mem.general]/3), since the members of
-one of its anonymous union members, paths `[k, j]`, are members of the same union, and two members
-of the class that are not are distinct members of the same most derived object. The class-key is the
+that are not null decide their equality, with their parts (`TExpr.memPtrCmp`, `memPtrEq`). Pointers
+to (possibly different) members of the same union compare equal: for a union, every member pointer
+value of type `T c::*` selects a member of `c` ([conv.mem]/2 does not apply to unions, which have no
+base class), so none; for another class, the first, the member of the class `MemPtrV.cls` itself
+([class.mem.general]/3), since the members of one of its anonymous union members, paths `[k, j]`, are
+members of the same union, and two members of the class that are not are distinct members of the
+same most derived object. The class-key is the
 log's, so this holds in the class's own definition too. -/
 def Env.memPtrDepth (env : Env) (c : ClassId) : Nat :=
   if ((Lookup.clsAt env.log env.point c).map (·.isUnion)).getD false then 0 else 1
@@ -1508,9 +1519,19 @@ def stdSteps (env : Env) (to : Ty) (r : R) : Option (List Overload.Step) :=
   -- [conv.ptr]/1, [conv.mem]/1: a null pointer constant
   | .ptr .., .basic .nullptrT => one (.ptrConv .null)
   | .ptr .., _ => if r.zeroLit then one (.ptrConv .null) else none
-  | .memPtr .., .memPtr .. => if Overload.qualConv src to then one .qual else none
-  | .memPtr .., .basic .nullptrT => one .memPtrConv
-  | .memPtr .., _ => if r.zeroLit then one .memPtrConv else none
+  | .memPtr tcl _ _, .memPtr fcl fc ft =>
+    if Overload.qualConv src to then one .qual
+    -- [conv.mem]/2: to a pointer to member of a complete class derived from the class, of the same
+    -- type, then a qualification conversion ([conv.qual])
+    else if tcl != fcl && env.view.derived tcl fcl && (env.cls? tcl).isSome then
+      let mid := Ty.memPtr tcl fc ft
+      if Overload.qualConv mid to then
+        some ({ conv := .memPtrConv (.toDerived fcl tcl (env.above tcl)), src := src, dst := mid } ::
+          (if mid == to then [] else [{ conv := .qual, src := mid, dst := to }]))
+      else none
+    else none
+  | .memPtr .., .basic .nullptrT => one (.memPtrConv .null)
+  | .memPtr .., _ => if r.zeroLit then one (.memPtrConv .null) else none
   | _, _ => none
 
 /-- The user-defined conversion sequences a context considers ([over.best.ics.general]/4): to the
@@ -1680,6 +1701,21 @@ def copyFrom (env : Env) (id : ClassId) (r : R) (direct : Bool) : Except Err TEx
           | _ => err env "internal: a copy by a constructor"
 
 
+/-- [conv.mem]/2: the pointer to member `e` of class `b` converted to a pointer to member of the class
+`d` derived from it, which is complete, along the path of base-specifiers from `d` to its base class
+subobject of class `b`: ill-formed if `b` is a transitively virtual ([class.mi]/4), an ambiguous or,
+unless `anyAccess` (a cast in C-style or functional notation, [expr.cast]/4), an inaccessible base class
+of `d` ([class.access.base]/4). The order of the checks is that of `static_cast` to a pointer to a
+derived class ([expr.static.cast]/10). -/
+def Env.memPtrToDerived (env : Env) (d b : ClassId) (e : TExpr) (anyAccess : Bool := false) : Except Err TExpr :=
+  if (env.cls? d).isNone then err env "the class is incomplete here"
+  else if env.view.transitivelyVirtual d b then
+    err env "a conversion of a pointer to member to a derived class from a virtual base class or a base class of one"
+  else do
+    let p ← env.basePath d b
+    if !anyAccess && !env.baseOk b d then err env "the base class is inaccessible here"
+    else pure (.memPtrConv d p e)
+
 /-- Whether two classes are one a base class of the other, between which the subset does not
 convert yet. -/
 def Env.related (env : Env) : Ty → Ty → Bool
@@ -1715,6 +1751,8 @@ def convertStd (env : Env) (to : Ty) (r : R) : Except Err TExpr :=
   -- [conv.qual] for a pointer to member; [conv.mem]/1: a null pointer constant
   | .memPtr tcl tc tt, .memPtr fcl fc ft =>
     if tcl == fcl && tt == ft && (tc || !fc) then .ok r'.e
+    -- [conv.mem]/2: to a pointer to member of a class derived from the class, then [conv.qual]
+    else if tcl != fcl && env.view.derived tcl fcl && tt == ft && (tc || !fc) then env.memPtrToDerived tcl fcl r'.e
     else err env s!"cannot convert {r'.ty.describe} to {to.describe}"
   | .memPtr .., .basic .nullptrT => .ok (.memPtr none)
   | .memPtr .., .basic _ =>
@@ -2048,16 +2086,25 @@ def binaryOp (env : Env) (op : String) (l r : R) : Except Err R := do
   let r := promoteEnum env (bitPromote env r)
   let ptrdiff : Basic := t.sizeT.toSigned |> fun
     | .long => Basic.long | .llong => .llong | _ => .int
-  -- [expr.eq]/5: pointers to members of one class and type, whose composite pointer type the
-  -- qualification conversions give ([expr.type]/5), or one and a null pointer constant
-  -- ([conv.mem]/1); there is no relational comparison of pointers to members ([expr.rel]/2).
+  -- [expr.eq]/5: pointers to members of one type, or of a class and a class derived from it ([dcl.init.ref]/4:
+  -- reference-related), converted to their composite pointer type, the derived class's
+  -- ([expr.type]/3: by [conv.mem]/2 and the qualification conversions), or one and a null pointer
+  -- constant ([conv.mem]/1); there is no relational comparison of pointers to members ([expr.rel]/2).
   -- Which comparison applies is decided here, from the class (`Env.memPtrDepth`)
   let memNull (x : R) : Bool := x.ty == .basic .nullptrT || x.zeroLit
   let ne := op == "!="
   match l.ty, r.ty with
   | .memPtr lc _ lt, .memPtr rc _ rt =>
-    if lc == rc && lt == rt && (op == "==" || op == "!=") then
-      return prInt .bool (.memPtrCmp ne (env.memPtrDepth lc) l.e r.e .unset)
+    if !(op == "==" || op == "!=") then return ← err env s!"invalid operands to '{op}'"
+    else if lt != rt then
+      if Overload.similar lt rt then
+        return ← err env "the composite pointer type of similar pointer to member types is not in the reference yet"
+      else return ← err env s!"invalid operands to '{op}'"
+    else if lc == rc then return prInt .bool (.memPtrCmp ne (env.memPtrDepth lc) l.e r.e .unset)
+    else if env.view.derived rc lc then
+      return prInt .bool (.memPtrCmp ne (env.memPtrDepth rc) (← env.memPtrToDerived rc lc l.e) r.e .unset)
+    else if env.view.derived lc rc then
+      return prInt .bool (.memPtrCmp ne (env.memPtrDepth lc) l.e (← env.memPtrToDerived lc rc r.e) .unset)
     else return ← err env s!"invalid operands to '{op}'"
   | .memPtr lc .., _ =>
     if memNull r && (op == "==" || op == "!=") then
@@ -2153,110 +2200,113 @@ def constCell : Ty → List (List Nat × Int) → List Nat → List Nat → Opti
   | _, inits, [], done => some ((inits.lookup done.reverse).getD 0)
   | _, _, _ :: _, _ => none
 
-/-- [expr.eq]/5: whether two pointer to data member values compare equal, by the first `n` steps of
-their paths (`TExpr.memPtrCmp`, `Env.memPtrDepth`): two null member pointer values compare equal,
-a null one and another unequal. -/
-def memPtrEq (n : Nat) : Option (List Nat) → Option (List Nat) → Bool
-  | none, none => true
-  | some p, some q => p.take n == q.take n
-  | _, _ => false
-
 mutual
 /-- The value of an integral constant expression, if it is one ([expr.const.core]): no
 variable other than a const one with a constant initializer, and no undefined operation. -/
-def constEval (t : Target) (consts : Consts) : TExpr → Option Int
+def constEval (t : Target) (L : Layouts) (consts : Consts) : TExpr → Option Int
   | .intLit _ v => some v
   | .floatLit _ v => some (Int.ofNat v)
   | .floatConv to from' a => do
-    let v ← constEval t consts a
+    let v ← constEval t L consts a
     (FloatArith.conv t to from' v).toOption
   | .fneg ty a => do
-    let v ← constEval t consts a
+    let v ← constEval t L consts a
     let f := ty.format t
     let r := FloatArith.neg f v.toNat
     if FloatArith.constantOk f [v.toNat] r then some (Int.ofNat r) else none
   | .farith op ty a b _ => do
-    let x ← constEval t consts a
-    let y ← constEval t consts b
+    let x ← constEval t L consts a
+    let y ← constEval t L consts b
     let f := ty.format t
     let r ← (FloatArith.arith f op x.toNat y.toNat).toOption
     -- [expr.const.core]/2: results that are not finite
     if FloatArith.constantOk f [x.toNat, y.toNat] r then some (Int.ofNat r) else none
   | .fcmp op ty a b _ => do
-    let x ← constEval t consts a
-    let y ← constEval t consts b
+    let x ← constEval t L consts a
+    let y ← constEval t L consts b
     pure (if FloatArith.cmp (ty.format t) op x.toNat y.toNat then 1 else 0)
   | .load _ lv => do
-    let (id, path) ← constPath t consts lv
+    let (id, path) ← constPath t L consts lv
     let (ty, inits) ← consts.lookup id
     constCell ty inits path.reverse []
-  | .intConv to a => (constEval t consts a).map (convertInt t to)
+  | .intConv to a => (constEval t L consts a).map (convertInt t to)
   | .neg ty a => do
-    let v ← constEval t consts a
+    let v ← constEval t L consts a
     (IntArith.neg t ty v).toOption
-  | .bitNot ty a => (constEval t consts a).map fun v => convertInt t ty (-v - 1)
-  | .logNot a => (constEval t consts a).map fun v => if v == 0 then 1 else 0
+  | .bitNot ty a => (constEval t L consts a).map fun v => convertInt t ty (-v - 1)
+  | .logNot a => (constEval t L consts a).map fun v => if v == 0 then 1 else 0
   | .arith op ty a b _ => do
-    let x ← constEval t consts a
-    let y ← constEval t consts b
+    let x ← constEval t L consts a
+    let y ← constEval t L consts b
     (IntArith.arith t op ty x y).toOption
   | .shift left ty a b => do
-    let x ← constEval t consts a
-    let y ← constEval t consts b
+    let x ← constEval t L consts a
+    let y ← constEval t L consts b
     (IntArith.shift t left ty x y).toOption
   | .cmp op _ a b _ => do
-    let x ← constEval t consts a
-    let y ← constEval t consts b
+    let x ← constEval t L consts a
+    let y ← constEval t L consts b
     pure (if IntArith.cmp op x y then 1 else 0)
   | .logAnd a b => do
-    let x ← constEval t consts a
-    if x == 0 then pure 0 else constEval t consts b
+    let x ← constEval t L consts a
+    if x == 0 then pure 0 else constEval t L consts b
   | .logOr a b => do
-    let x ← constEval t consts a
-    if x != 0 then pure 1 else constEval t consts b
+    let x ← constEval t L consts a
+    if x != 0 then pure 1 else constEval t L consts b
   | .cond false c a b => do
-    let x ← constEval t consts c
-    if x != 0 then constEval t consts a else constEval t consts b
+    let x ← constEval t L consts c
+    if x != 0 then constEval t L consts a else constEval t L consts b
   | .enumConv u range a => do
-    let v ← constEval t consts a
+    let v ← constEval t L consts a
     match range with
     | some (lo, hi) => if lo ≤ v && v ≤ hi then some v else none
     | none => some (convertInt t u v)
   -- [expr.comma]/1: the left operand is a discarded-value expression, evaluated first; naming a
   -- variable evaluates nothing [expr.const.core]/2 excludes, as in `E.m` for a static member `m`,
   -- whose object expression is so evaluated ([expr.ref]/2)
-  | .comma (.var ..) b => constEval t consts b
+  | .comma (.var ..) b => constEval t L consts b
   | .comma a b => do
-    let _ ← constEval t consts a
-    constEval t consts b
+    let _ ← constEval t L consts a
+    constEval t L consts b
+  -- [expr.const.core]/2: not an equality operator whose result is unspecified
   | .memPtrCmp ne n a b _ => do
-    let x ← constMemPtr t consts a
-    let y ← constMemPtr t consts b
-    pure (if memPtrEq n x y != ne then 1 else 0)
+    let x ← constMemPtr t L consts a
+    let y ← constMemPtr t L consts b
+    let r ← memPtrEq L n x y
+    pure (if r != ne then 1 else 0)
   | _ => none
 /-- The value of a constant expression of pointer to data member type: a member pointer value,
-chosen by a conditional or a comma's right operand. -/
-def constMemPtr (t : Target) (consts : Consts) : TExpr → Option (Option (List Nat))
+chosen by a conditional or a comma's right operand, and converted between a base and a derived
+class, none where a conversion is undefined ([expr.const.core]/2). -/
+def constMemPtr (t : Target) (L : Layouts) (consts : Consts) : TExpr → Option (Option MemPtrV)
   | .memPtr p => some p
+  | .memPtrConv d p a => do
+    match ← constMemPtr t L consts a with
+    | none => some none
+    | some v => (MemPtr.toDerived L d p v).map some
+  | .memPtrCast _ p a => do
+    match ← constMemPtr t L consts a with
+    | none => some none
+    | some v => (MemPtr.toBase p v).map some
   | .cond false c a b => do
-    let x ← constEval t consts c
-    if x != 0 then constMemPtr t consts a else constMemPtr t consts b
-  | .comma (.var ..) b => constMemPtr t consts b
+    let x ← constEval t L consts c
+    if x != 0 then constMemPtr t L consts a else constMemPtr t L consts b
+  | .comma (.var ..) b => constMemPtr t L consts b
   | .comma a b => do
-    let _ ← constEval t consts a
-    constMemPtr t consts b
+    let _ ← constEval t L consts a
+    constMemPtr t L consts b
   | _ => none
 /-- The variable and the path (innermost index first) of a subobject named by a variable
 and subscripts with constant indices; a comma's right operand, as `constEval` evaluates its left. -/
-def constPath (t : Target) (consts : Consts) : TExpr → Option (VarId × List Nat)
+def constPath (t : Target) (L : Layouts) (consts : Consts) : TExpr → Option (VarId × List Nat)
   | .var (.var id) _ => some (id, [])
-  | .comma (.var ..) b => constPath t consts b
+  | .comma (.var ..) b => constPath t L consts b
   | .comma a b => do
-    let _ ← constEval t consts a
-    constPath t consts b
+    let _ ← constEval t L consts a
+    constPath t L consts b
   | .deref (.index _ _ (.decay a) i) => do
-    let (id, path) ← constPath t consts a
-    let iv ← constEval t consts i
+    let (id, path) ← constPath t L consts a
+    let iv ← constEval t L consts i
     if iv < 0 then none else some (id, iv.toNat :: path)
   | _ => none
 end
@@ -2293,12 +2343,12 @@ def narrowing (env : Env) (to : Ty) (r : R) : Bool :=
   | .basic tb, .basic fb =>
     if fb.isFloating then
       -- from a floating-point type to an integer type, even from a constant
-      if tb.isInteger then (constEval t env.consts r'.e).isSome || nonConstant
+      if tb.isInteger then (constEval t env.layouts env.consts r'.e).isSome || nonConstant
       -- to a floating-point type of lower rank, unless the result of the conversion is
       -- a constant expression whose value is finite, or the values before and after are
       -- both not finite: with rounding to nearest, unless a finite value becomes infinite
       else if tb.isFloating && tb.floatRank < fb.floatRank then
-        match constEval t env.consts r'.e with
+        match constEval t env.layouts env.consts r'.e with
         | some v =>
           FloatArith.isFinite (fb.format t) v.toNat &&
             !FloatArith.isFinite (tb.format t) (FloatArith.convert (fb.format t) (tb.format t) v.toNat)
@@ -2316,7 +2366,7 @@ where
       if tb.isFloating then
         -- to a floating-point type, unless the source is a constant expression whose value
         -- the conversion keeps (every integer is in the range, [basic.fundamental]/13)
-        match constEval t env.consts e with
+        match constEval t env.layouts env.consts e with
         | some v =>
           FloatArith.truncate (tb.format t) (FloatArith.ofInt (tb.format t) v) != some v
         | none => !env.dialect.narrowingNonConstant
@@ -2330,7 +2380,7 @@ where
               (if fb.isSigned t then tb.minVal t ≤ -(2 ^ (w - 1) : Int) && (2 ^ (w - 1) : Int) - 1 ≤ tb.maxVal t
                else (2 ^ w : Int) - 1 ≤ tb.maxVal t)
           | none => false) then false
-      else match constEval t env.consts e with
+      else match constEval t env.layouts env.consts e with
         | some v => !tb.represents t v
         | none => !env.dialect.narrowingNonConstant
     | none => false
@@ -2657,7 +2707,7 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
           | .ref .. => err env "a pointer to a member of reference type"           -- [dcl.mptr]/4
           | t =>
             let c := match t with | .array .. => false | _ => v.const
-            pure { e := .memPtr (some (k :: j.toList)), ty := .memPtr mf.decl c t, cat := .prvalue }
+            pure { e := .memPtr (some { cls := mf.decl, member := k :: j.toList }), ty := .memPtr mf.decl c t, cat := .prvalue }
     | .memberName id m _ => do
       -- [class.qual]/1: lookup in the class the nested-name-specifier nominates, from the point where
       -- the name appears ([basic.lookup.qual.general]/3): in a class not complete there, a search
@@ -2917,8 +2967,22 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
               if Overload.similar t1 t2 then
                 err env "the composite pointer type of similar pointer types is not in the reference yet"
               else err env "incompatible operands to '?:'"
-        | .memPtr .., .memPtr .. =>
+        | .memPtr c1 q1 t1, .memPtr c2 q2 t2 =>
           if pa.ty == pb.ty then pure { e := .cond false cc pa.e pb.e, ty := pa.ty, cat := .prvalue }
+          else if t1 != t2 then
+            if Overload.similar t1 t2 then
+              err env "the composite pointer type of similar pointer to member types is not in the reference yet"
+            else err env "incompatible operands to '?:'"
+          -- [expr.cond]/7.4, [expr.type]/3: the composite pointer type of pointers to members of a class
+          -- and of a class derived from it is the derived class's ([conv.mem]/2), qualification-combined
+          -- ([conv.qual]/3)
+          else if c1 == c2 then pure { e := .cond false cc pa.e pb.e, ty := .memPtr c1 (q1 || q2) t1, cat := .prvalue }
+          else if env.view.derived c2 c1 then do
+            let va ← env.memPtrToDerived c2 c1 pa.e
+            pure { e := .cond false cc va pb.e, ty := .memPtr c2 (q1 || q2) t1, cat := .prvalue }
+          else if env.view.derived c1 c2 then do
+            let vb ← env.memPtrToDerived c1 c2 pb.e
+            pure { e := .cond false cc pa.e vb, ty := .memPtr c1 (q1 || q2) t1, cat := .prvalue }
           else err env "incompatible operands to '?:'"
         | .memPtr .., _ => do
           let vb ← convertTo env pa.ty rb
@@ -3190,6 +3254,24 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
             if !anyAcc && !env.baseOk b d then err env "the base class is inaccessible here"
             else pure { e := .upcast d n pr.e, ty := to, cat := .prvalue }
         | _, _, _, _ => byDirect
+      | .memPtr tc tq tt, .memPtr fc fq ft =>
+        if tt != ft || tc == fc then byDirect
+        -- [expr.static.cast]/11: to a pointer to member of a base class, with at least the
+        -- qualification; ill-formed without a valid conversion back ([conv.mem]/2: an ambiguous, a
+        -- transitively virtual or an inaccessible base, the access aside in C-style or functional
+        -- notation, [expr.cast]/4)
+        else if env.view.derived fc tc then
+          if !(tq || !fq) then err env "a cast cannot remove const here"
+          else do
+            let _ ← env.memPtrToDerived fc tc pr.e anyAcc
+            let p ← env.basePath fc tc
+            pure { e := .memPtrCast fc p pr.e, ty := to, cat := .prvalue }
+        -- [expr.static.cast]/4: as `T t(E)`, [conv.mem]/2; [expr.cast]/4: also from an inaccessible
+        -- base class
+        else if env.view.derived tc fc then
+          if !(tq || !fq) then err env "a cast cannot remove const here"
+          else do pure { e := ← env.memPtrToDerived tc fc pr.e anyAcc, ty := to, cat := .prvalue }
+        else byDirect
       | .ref c t, _ =>
         match env.baseSteps t r.ty, t, r.ty with
         -- [expr.static.cast]/2: an lvalue of a base class to a reference to a derived class
@@ -4027,7 +4109,7 @@ def elabVar (env : Env) (d : VarDecl) (global : Bool) (key : VarKey) :
     let (zero, inits) ← if d.paren then parenInit ienv ty i else initFor ienv ty i d.direct
     -- a const integer variable or array with constant initializers is usable in constant
     -- expressions ([expr.const])
-    let vals := inits.filterMap fun (p, e) => (constEval env'.target env'.consts e).map (p, ·)
+    let vals := inits.filterMap fun (p, e) => (constEval env'.target env'.layouts env'.consts e).map (p, ·)
     let env' := if constObj && vals.length == inits.length
       then { env' with consts := (id, ty, vals) :: env'.consts } else env'
     pure (env', id, ty, zero, inits, none)
@@ -4099,7 +4181,7 @@ def elabEnum (env : Env) (d : EnumDef) : Except Err Env := do
           match intValue env r with
           | none => err env "an enumerator value must be an integral constant expression"
           | some (ev, b) =>
-            match constEval t env.consts ev with
+            match constEval t env.layouts env.consts ev with
             | none => err env "an enumerator value must be an integral constant expression"
             | some v => if fixed then fit v else pure (v, b)
         | none =>
@@ -4980,7 +5062,7 @@ def elabItems (fuel : Nat) (env : Env) (d : ClassDef)
         let r := rvalue (← elabExpr 100000 wenv we)
         let w ← match intValue wenv r with
           | none => err env "the width of a bit-field must be an integral constant expression"
-          | some (ev, _) => match constEval env.target env.consts ev with
+          | some (ev, _) => match constEval env.target env.layouts env.consts ev with
             | none => err env "the width of a bit-field must be an integral constant expression"
             | some v => pure v
         if w < 0 then return ← err env "the width of a bit-field is negative"
@@ -5082,7 +5164,7 @@ def caseValue (env : Env) (p : Basic) (e : Expr) : Except Err Int := do
     | some id => if (rvalue r).ty == .enumT id then pure ((rvalue r).e, p)
                  else err env "the case value does not have the type of the switch condition"
     | none => asInt env r : Except Err (TExpr × Basic))
-  match constEval env.target env.consts ev with
+  match constEval env.target env.layouts env.consts ev with
   | none => err env "a case label must be a constant expression"
   | some v =>
     if p.represents env.target v then pure v
@@ -5592,7 +5674,7 @@ initialization ([basic.start.static]/2, [expr.const.init]): every value it write
 expression. The subset recognizes literals, integral and floating-point constant expressions,
 null pointer values, the addresses of objects with static storage duration (and their
 subobjects) and of string literals, and aggregates of these. -/
-def constInit (t : Target) (consts : Consts) : Nat → TExpr → Bool
+def constInit (t : Target) (L : Layouts) (consts : Consts) : Nat → TExpr → Bool
   | 0, _ => false
   | fuel + 1, e =>
     let rec constAddr : Nat → TExpr → Bool
@@ -5600,7 +5682,7 @@ def constInit (t : Target) (consts : Consts) : Nat → TExpr → Bool
       | fuel + 1, x => match x with
         | .var _ true | .strLit .. => true
         | .member _ _ a => constAddr fuel a
-        | .deref (.index _ _ (.decay a) i) => constAddr fuel a && (constEval t consts i).isSome
+        | .deref (.index _ _ (.decay a) i) => constAddr fuel a && (constEval t L consts i).isSome
         | _ => false
     match e with
     | .intLit .. | .floatLit .. | .nullPtr | .zero _ => true
@@ -5608,12 +5690,12 @@ def constInit (t : Target) (consts : Consts) : Nat → TExpr → Bool
     -- ([class.default.ctor]/4): recording the dynamic type is part of a constant initialization
     | .setDynamic .. => true
     | .addr x | .decay x => constAddr fuel x
-    | .build _ inits => inits.all (constInit t consts fuel ·.2)
-    | .inThis _ x => constInit t consts fuel x
-    | e => (constEval t consts e).isSome || (constMemPtr t consts e).isSome
+    | .build _ inits => inits.all (constInit t L consts fuel ·.2)
+    | .inThis _ x => constInit t L consts fuel x
+    | e => (constEval t L consts e).isSome || (constMemPtr t L consts e).isSome
 
-def _root_.Cxx.TGlobal.classify (t : Target) (consts : Consts) (g : TGlobal) : TGlobal :=
-  { g with constant := g.inits.all (constInit t consts 1000 ·.2) }
+def _root_.Cxx.TGlobal.classify (t : Target) (L : Layouts) (consts : Consts) (g : TGlobal) : TGlobal :=
+  { g with constant := g.inits.all (constInit t L consts 1000 ·.2) }
 
 /-- Semantic analysis of one top-level declaration, as soon as it is parsed (DESIGN.md, component
 3): a class at its closing brace, after the parser has read its complete-class contexts; the
@@ -5631,7 +5713,7 @@ def elabDecl1 (env : Env) (prog : Program) : TopDecl → Except Err (Env × Prog
     let env := env.afterNested (← elabClass 100000 { cenv with staticGlobals := [] } d)
     let env ← elabDmis 100000 env d
     let env ← elabClassMethods 100000 env d
-    let gs := env.staticGlobals.map (·.classify env.target env.consts)
+    let gs := env.staticGlobals.map (·.classify env.target env.layouts env.consts)
     pure ({ env with staticGlobals := [] }, { prog with globals := gs ++ prog.globals })
   | .vars line ds => do
     let env := { env with line := line }
@@ -5641,7 +5723,7 @@ def elabDecl1 (env : Env) (prog : Program) : TopDecl → Except Err (Env × Prog
         match d.member with
         | some cls => do
           let (env, gs) ← staticDef env d cls line
-          go env { prog with globals := gs.map (·.classify env.target env.consts) ++ prog.globals } ds
+          go env { prog with globals := gs.map (·.classify env.target env.layouts env.consts) ++ prog.globals } ds
         | none =>
         -- [basic.scope.scope]/4, /6: a variable and a function of namespace scope with one name
         -- correspond and denote different entities
@@ -5653,9 +5735,9 @@ def elabDecl1 (env : Env) (prog : Program) : TopDecl → Except Err (Env × Prog
           | _ => err env "internal: a variable without the event of its declaration"
         let (env, id, ty, _, inits, tmp) ← elabVar env d true key
         let gs := match tmp with
-          | some (tid, tty, v) => ({ id := .temp tid, ty := tty, inits := [([], v)], line := line } : TGlobal).classify env.target env.consts :: prog.globals
+          | some (tid, tty, v) => ({ id := .temp tid, ty := tty, inits := [([], v)], line := line } : TGlobal).classify env.target env.layouts env.consts :: prog.globals
           | none => prog.globals
-        go env { prog with globals := ({ id := .var id, ty := ty, inits := inits, line := line } : TGlobal).classify env.target env.consts :: gs } ds
+        go env { prog with globals := ({ id := .var id, ty := ty, inits := inits, line := line } : TGlobal).classify env.target env.layouts env.consts :: gs } ds
     let (env, prog) ← go env prog ds
     pure (env, prog)
   | .func f => do
@@ -5808,7 +5890,8 @@ def elabDecl (env : Env) (prog : Program) (d : TopDecl) (log : Lookup.Log) : Exc
 def _root_.Cxx.TExpr.kids : TExpr → List TExpr
   | .load _ a | .decay a | .intConv _ a | .ptrToBool a | .floatConv _ _ a | .fneg _ a | .neg _ a
   | .bitNot _ a | .logNot a | .deref a | .addr a | .enumConv _ _ a | .temp _ a | .member _ _ a
-  | .fromVoid _ a | .inThis _ a | .activate _ a | .base _ _ a | .upcast _ _ a | .downcast _ _ a | .asBase a => [a]
+  | .fromVoid _ a | .inThis _ a | .activate _ a | .base _ _ a | .upcast _ _ a | .downcast _ _ a | .asBase a
+  | .memPtrConv _ _ a | .memPtrCast _ _ a => [a]
   | .farith _ _ a b _ | .fcmp _ _ a b _ | .arith _ _ a b _ | .shift _ _ a b | .cmp _ _ a b _ | .ptrAdd _ _ a b _
   | .index _ _ a b | .ptrDiff a b _ | .ptrCmp _ a b _ | .memPtrCmp _ _ a b _ | .logAnd a b | .logOr a b | .assign _ a b
   | .comma a b | .memAccess _ a b | .postIncr _ a b => [a, b]

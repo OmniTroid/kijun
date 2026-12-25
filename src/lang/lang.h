@@ -417,15 +417,25 @@ enum class TK : u8 {
   // `a.*b` for a pointer to data member of class `cls`: the subobject the path of the member
   // pointer value `b` selects ([expr.mptr.oper]/2).
   MemAccess,
-  // A pointer to data member value (MemPtr in Elab.lean, MODEL.md 14): with `flag`, the path in
-  // `paths` from `argsFrom`, `argsN` steps, of the subobject it selects in an object of its class,
-  // [k] for the member k and [k, j] for the member j of the anonymous union member k
-  // ([class.mem.general]/3); without, the null member pointer value ([conv.mem]/1).
+  // A pointer to data member value (MemPtr in Elab.lean, MODEL.md 14): with `flag`, that of `&C::m`,
+  // the class `cls` of the member and the path in `paths` from `argsFrom`, `argsN` steps, of the
+  // subobject it selects in an object of the class, [k] for the member k and [k, j] for the member j
+  // of the anonymous union member k ([class.mem.general]/3), with no part (memptr::MemPtrV); without,
+  // the null member pointer value ([conv.mem]/1).
   MemPtr,
-  // `a == b` (`op` Eq) or `a != b` (Ne) of two pointers to data members of one class
-  // ([expr.eq]/5): equal if both are null, unequal if one is, otherwise equal if the first `value`
-  // steps of their paths are, which semantic analysis decided from the class (memPtrDepth).
+  // `a == b` (`op` Eq) or `a != b` (Ne) of two pointers to data members of one type ([expr.eq]/5,
+  // memptr::eq): equal if both are null, unequal if one is, unspecified for members of two classes
+  // neither a base class of the other, otherwise equal if their parts are and the first `value` steps
+  // of their paths, which semantic analysis decided from the class (memPtrDepth).
   MemPtrCmp,
+  // [conv.mem]/2: the pointer to member `a` of a base class of class `cls`, at the path of
+  // base-specifiers in `args` (argsFrom, argsN), converted to a pointer to member of `cls`
+  // (memptr::toDerived); the null member pointer value to the null member pointer value.
+  MemPtrConv,
+  // [expr.static.cast]/11: the pointer to member `a` of class `cls` converted to a pointer to member of
+  // its base class at the path of base-specifiers in `args` (memptr::toBase); the null member pointer
+  // value to the null member pointer value.
+  MemPtrCast,
   // The value of `this` in a member function, [expr.prim.this].
   ThisPtr,
   // A call of the non-static member function `fn`, of class `cls`, for the object the glvalue

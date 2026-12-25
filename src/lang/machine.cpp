@@ -1,6 +1,7 @@
 // Mirrors formal/Cxx/Eval/Machine.lean: the abstract machine in reference-execution mode.
 // Every operation the draft makes undefined stops the execution with the rule it violates.
 #include "lang.h"
+#include "memptr.h"
 
 namespace lang {
 namespace {
@@ -29,8 +30,10 @@ bool samePtr(const Ptr& a, const Ptr& b) {
   return a.kind == PK::Elem ? a.idx == b.idx && a.bound == b.bound : a.past == b.past;
 }
 
-// MemPtr: a pointer to data member value (Val.memPtr in Machine.lean), the path in `p` of the
-// subobject it selects in an object of its class, or the null member pointer value, `p` null.
+// MemPtr: a pointer to data member value (Val.memPtr in Machine.lean; memptr::MemPtrV), held in
+// `p`: null for the null member pointer value; otherwise `p.alloc` the class of the member, `p.path`
+// its steps (`up`, `down`, then `member`), `p.idx` the number of steps of `up` and `p.bound` of
+// `down`.
 // Dyn: the record of the dynamic type of an object of a polymorphic class, in its first cell
 // (ClassLayout::vptr): the class and the phase that the last step of a constructor or destructor
 // recorded, in `p` the path to this subobject from an object of that class (its canonical path in a
@@ -1212,23 +1215,31 @@ struct Machine {
     v.p = p;
     return v;
   }
+  // The member pointer value `p` holds, if it is not null, and the value holding one.
+  static bool memPtrOf(const Ptr& p, memptr::MemPtrV& v) {
+    if (p.kind == PK::Null) return false;
+    v.cls = lookup::ClassId{p.alloc};
+    for (u32 i = 0; i < p.pathN; i++) v.steps[i] = p.path[i];
+    v.upN = p.idx;
+    v.downN = p.bound;
+    v.memberN = p.pathN - p.idx - p.bound;
+    return true;
+  }
+  static Ptr ofMemPtr(const memptr::MemPtrV& v) {
+    Ptr p;
+    p.kind = PK::Whole;
+    p.alloc = v.cls.v;
+    for (u32 i = 0; i < v.n(); i++) p.path[i] = v.steps[i];
+    p.pathN = v.n();
+    p.idx = v.upN;
+    p.bound = v.downN;
+    return p;
+  }
   bool evalMemPtr(u32 e, const Val& old, const Val& rhs, Ptr& out) {
     Val v;
     if (!evalR(e, old, rhs, v)) return false;
     if (v.kind != VK::MemPtr) return internal("pointer to member expected");
     out = v.p;
-    return true;
-  }
-  // [expr.eq]/5: whether two member pointer values compare equal by the first `n` steps of their
-  // paths (memPtrEq in Elab.lean).
-  static bool memPtrEq(u32 n, const Ptr& a, const Ptr& b) {
-    bool na = a.kind == PK::Null, nb = b.kind == PK::Null;
-    if (na || nb) return na == nb;
-    for (u32 i = 0; i < n; i++) {
-      bool inA = i < a.pathN, inB = i < b.pathN;
-      if (inA != inB) return false;
-      if (inA && a.path[i] != b.path[i]) return false;
-    }
     return true;
   }
 
@@ -1326,11 +1337,23 @@ struct Machine {
         if (types[at].kind != TyKind::Class || types[at].cls != x.cls)
           return ub("[expr.mptr.oper]/4", "a pointer to member applied to an object of another type");
         if (mp.kind == PK::Null) return ub("[expr.mptr.oper]/6", "a pointer to member that is the null member pointer value");
-        // the subobject the value's path selects: for a member of an anonymous union member, through
-        // that union, whose active member an access checks as for E1.E2
-        for (u32 i = 0; i < mp.pathN; i++) {
+        // the subobject the value selects (MemPtr.apply): for a member of an anonymous union member,
+        // through that union, whose active member an access checks as for E1.E2
+        memptr::MemPtrV v;
+        memPtrOf(mp, v);
+        if (v.upN != 0) {
+          // /4: after a cast to a base class, the object is the base class subobject at `up` of an
+          // object of the member's class
+          if (!memptr::endsWith(l.path, l.pathN, v.up(), v.upN))
+            return ub("[expr.mptr.oper]/4", "a pointer to member applied to an object whose most derived object does not contain the member");
+          l.pathN -= v.upN;
+          TypeId ot = typeAt(allocs[l.alloc].ty, l.path, l.pathN);
+          if (types[ot].kind != TyKind::Class || types[ot].cls != v.cls)
+            return ub("[expr.mptr.oper]/4", "a pointer to member applied to an object whose most derived object does not contain the member");
+        }
+        for (u32 i = v.upN; i < v.n(); i++) {
           if (l.pathN >= kMaxPath) return internal("subobjects nested too deeply");
-          l.path[l.pathN++] = mp.path[i];
+          l.path[l.pathN++] = v.steps[i];
         }
         return true;
       }
@@ -1387,6 +1410,7 @@ struct Machine {
         if (x.flag) {
           if (x.argsN > kMaxPath) return internal("subobjects nested too deeply");
           p.kind = PK::Whole;
+          p.alloc = x.cls.v;
           for (u32 i = 0; i < x.argsN; i++) p.path[i] = prog.paths[x.argsFrom + i];
           p.pathN = x.argsN;
         }
@@ -1398,7 +1422,34 @@ struct Machine {
         Ptr p, q;
         if (!unsequenced(x.seq, [&] { return evalMemPtr(x.a, old, rhs, p); }, [&] { return evalMemPtr(x.b, old, rhs, q); }))
           return false;
-        out = intVal(memPtrEq(static_cast<u32>(x.value), p, q) != (static_cast<CmpOp>(x.op) == CmpOp::Ne));
+        memptr::MemPtrV u, v;
+        bool hu = memPtrOf(p, u), hv = memPtrOf(q, v);
+        u32 r = memptr::eq(L, types, static_cast<u32>(x.value), hu ? &u : nullptr, hv ? &v : nullptr);
+        if (r == 2)
+          return stop("unspecified", "comparison of pointers to members of two classes neither of which is a base class of the other [expr.eq]/5");
+        out = intVal((r == 1) != (static_cast<CmpOp>(x.op) == CmpOp::Ne));
+        return true;
+      }
+      // [conv.mem]/2: to a pointer to member of a derived class; [expr.static.cast]/11: to a pointer to
+      // member of a base class; the null member pointer value stays null
+      case TK::MemPtrConv: case TK::MemPtrCast: {
+        Ptr p;
+        if (!evalMemPtr(x.a, old, rhs, p)) return false;
+        memptr::MemPtrV v;
+        if (!memPtrOf(p, v)) {
+          out = memPtrVal(p);
+          return true;
+        }
+        const u32* path = prog.args.p + x.argsFrom;
+        memptr::Conv c = x.kind == TK::MemPtrConv ? memptr::toDerived(L, types, x.cls, path, x.argsN, v)
+                                                  : memptr::toBase(path, x.argsN, v);
+        if (c == memptr::Conv::TooDeep) return internal("subobjects nested too deeply");
+        if (c == memptr::Conv::Undefined) {
+          if (x.kind == TK::MemPtrConv)
+            return ub("[conv.mem]/2", "a pointer to member converted to a class that neither contains its member nor is a base class of the class containing it, per subobject");
+          return ub("[expr.static.cast]/11", "a pointer to member cast to a base class that neither contains its member nor is a base class of the class containing it, per subobject");
+        }
+        out = memPtrVal(ofMemPtr(v));
         return true;
       }
       case TK::Old: out = old; return true;

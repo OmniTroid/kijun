@@ -22,9 +22,10 @@ inductive Val where
   /-- A prvalue of class type: the values of its cells in order, `none` where an unsigned
   char member carries an erroneous value ([basic.indet]/2). -/
   | obj : List (Option Val) → Val
-  /-- A pointer to data member value: the path of the subobject it selects in an object of its
-  class, or `none`, the null member pointer value (`TExpr.memPtr`, MODEL.md 14). -/
-  | memPtr : Option (List Nat) → Val
+  /-- A pointer to data member value: the class of its member, the path of the subobject it selects in
+  an object of that class and the parts that relate the class to that of its type (`MemPtrV`), or
+  `none`, the null member pointer value (`TExpr.memPtr`, MODEL.md 14). -/
+  | memPtr : Option MemPtrV → Val
   /-- The record of the dynamic type of a subobject with a virtual table pointer of its own, in its
   first cell (`ClassLayout.vptr`): the class and the phase of its construction or destruction that
   the last step of a constructor or destructor recorded (`TExpr.setDynamic`, `DtorPlan.dynamic`),
@@ -721,7 +722,7 @@ def asInt (v : Val) : M Int :=
   | .int i => pure i
   | _ => stop (.internal "integer expected")
 
-def asMemPtr (v : Val) : M (Option (List Nat)) :=
+def asMemPtr (v : Val) : M (Option MemPtrV) :=
   match v with
   | .memPtr p => pure p
   | _ => stop (.internal "pointer to member expected")
@@ -925,9 +926,13 @@ def evalL (fuel : Nat) (c : Ctx) (e : TExpr) : M Loc :=
         ub "[expr.mptr.oper]/4" "a pointer to member applied to an object of another type"
       else match mp with
         | none => ub "[expr.mptr.oper]/6" "a pointer to member that is the null member pointer value"
-        -- the subobject the value's path selects: for a member of an anonymous union member, through
-        -- that union, whose active member an access checks as for `E1.E2`
-        | some path => pure { loc with path := loc.path ++ path }
+        -- the subobject the value selects (`MemPtr.apply`): for a member of an anonymous union member,
+        -- through that union, whose active member an access checks as for `E1.E2`
+        | some v => match MemPtr.apply (← get).layouts a.ty loc.path v with
+          | some path => pure { loc with path := path }
+          -- /4: after a cast to a base class, an object that is not that base class subobject of an
+          -- object of the member's class
+          | none => ub "[expr.mptr.oper]/4" "a pointer to member applied to an object whose most derived object does not contain the member"
     | .assign ty l r => do
       -- [expr.assign]/1: the right operand is sequenced before the left operand
       let v ← match ty, r with
@@ -1012,7 +1017,23 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
     -- [expr.eq]/5: the comparison semantic analysis chose (`memPtrEq`)
     | .memPtrCmp ne n a b o => do
       let (x, y) ← unsequenced o (do asMemPtr (← evalR fuel c a)) (do asMemPtr (← evalR fuel c b))
-      pure (.int (if Elab.memPtrEq n x y != ne then 1 else 0))
+      match memPtrEq (← get).layouts n x y with
+      | some r => pure (.int (if r != ne then 1 else 0))
+      | none => stop (.unspecified "comparison of pointers to members of two classes neither of which is a base class of the other [expr.eq]/5")
+    -- [conv.mem]/2: to a pointer to member of a derived class; the null member pointer value stays null
+    | .memPtrConv d p e => do
+      match ← asMemPtr (← evalR fuel c e) with
+      | none => pure (.memPtr none)
+      | some v => match MemPtr.toDerived (← get).layouts d p v with
+        | some v => pure (.memPtr (some v))
+        | none => ub "[conv.mem]/2" "a pointer to member converted to a class that neither contains its member nor is a base class of the class containing it, per subobject"
+    -- [expr.static.cast]/11: to a pointer to member of a base class
+    | .memPtrCast _ p e => do
+      match ← asMemPtr (← evalR fuel c e) with
+      | none => pure (.memPtr none)
+      | some v => match MemPtr.toBase p v with
+        | some v => pure (.memPtr (some v))
+        | none => ub "[expr.static.cast]/11" "a pointer to member cast to a base class that neither contains its member nor is a base class of the class containing it, per subobject"
     | .old => pure c.old
     | .rhs => pure c.rhs
     | .load ty l => do

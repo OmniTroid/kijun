@@ -4,6 +4,7 @@
 #include "access.h"
 #include "overload.h"
 #include "entities.h"
+#include "memptr.h"
 
 namespace lang {
 using lookup::ClassId;
@@ -1570,17 +1571,43 @@ struct Sema {
     if (types[r.ty].kind == TyKind::MemPtr) { out = memCmp(CmpOp::Ne, 0, r.e, memNull()); return true; }
     return err("a condition must be convertible to bool");
   }
-  // The null member pointer value ([conv.mem]/1), and the member pointer value that selects `path`
-  // (TK::MemPtr).
+  // The null member pointer value ([conv.mem]/1), and the member pointer value that selects `path` in
+  // an object of class `cls`, with no part (TK::MemPtr).
   u32 memNull() { return mk(TK::MemPtr); }
-  u32 memPtrTo(const Path& path) {
+  u32 memPtrTo(ClassId cls, const Path& path) {
     if (path.overflow) pathOverflow = true;
     u32 e = mk(TK::MemPtr);
     prog.exprs[e].flag = true;
+    prog.exprs[e].cls = cls;
     prog.exprs[e].argsFrom = prog.paths.n;
     prog.exprs[e].argsN = path.n;
     for (u32 i = 0; i < path.n; i++) prog.paths.push(path.p[i]);
     return e;
+  }
+  // [conv.mem]/2: the pointer to member `e` of class `b` converted to a pointer to member of the class
+  // `d` derived from it, which is complete, along the path of base-specifiers from `d` to its base class
+  // subobject of class `b` (TK::MemPtrConv): ill-formed if `b` is a transitively virtual ([class.mi]/4),
+  // an ambiguous or, unless `anyAccess` (a cast in C-style or functional notation, [expr.cast]/4), an
+  // inaccessible base class of `d` (Env.memPtrToDerived).
+  bool memPtrToDerived(ClassId d, ClassId b, u32 e, bool anyAccess, u32& out) {
+    if (!classById(d)) return err("the class is incomplete here");
+    if (View(*this).transitivelyVirtual(d, b))
+      return err("a conversion of a pointer to member to a derived class from a virtual base class or a base class of one");
+    BasePath n;
+    if (!basePath(d, b, n)) return false;
+    if (!anyAccess && !baseOk(b, d)) return err("the base class is inaccessible here");
+    out = memPtrPath(TK::MemPtrConv, d, n, e);
+    return true;
+  }
+  // A conversion of the pointer to member `e` (TK::MemPtrConv, TK::MemPtrCast) of or to class `cls`
+  // along the path of base-specifiers `p`.
+  u32 memPtrPath(TK kind, ClassId cls, const BasePath& p, u32 e) {
+    u32 u = un(kind, e);
+    prog.exprs[u].cls = cls;
+    prog.exprs[u].argsFrom = prog.args.n;
+    prog.exprs[u].argsN = p.n;
+    for (u32 i = 0; i < p.n; i++) prog.args.push(p.k[i]);
+    return u;
   }
   // [expr.eq]/5: the comparison of two member pointer values by the first `depth` steps of their
   // paths (memPtrDepth).
@@ -1727,7 +1754,22 @@ struct Sema {
       return one(k);
     }
     if (T.kind == TyKind::MemPtr) {
-      if (S.kind == TyKind::MemPtr) return overload::qualConv(types, src, to) && one(conv(ConvKind::Qual));
+      if (S.kind == TyKind::MemPtr) {
+        if (overload::qualConv(types, src, to)) return one(conv(ConvKind::Qual));
+        // [conv.mem]/2: to a pointer to member of a complete class derived from the class, of the same
+        // type, then a qualification conversion ([conv.qual])
+        if (T.cls == S.cls || !classById(T.cls) || !View(*this).derived(T.cls, S.cls)) return false;
+        TypeId mid = types.memPtr(T.cls, S.c, S.inner);
+        if (!overload::qualConv(types, mid, to)) return false;
+        overload::Conv k = conv(ConvKind::MemPtr);
+        k.toDerived = true;
+        k.d = T.cls;
+        k.b = S.cls;
+        k.view = &selfView;
+        s.push(overload::Step{k, src, mid});
+        if (mid != to) s.push(overload::Step{conv(ConvKind::Qual), mid, to});
+        return true;
+      }
       return (types.isBasic(src, Basic::NullptrT) || r.zeroLit) && one(conv(ConvKind::MemPtr));
     }
     return false;
@@ -2012,6 +2054,9 @@ struct Sema {
       const Type& a = types[to];
       const Type& b = types[p.ty];
       if (b.kind == TyKind::MemPtr && a.cls == b.cls && a.inner == b.inner && (a.c || !b.c)) { out = p.e; return true; }
+      // [conv.mem]/2: to a pointer to member of a class derived from the class, then [conv.qual]
+      if (b.kind == TyKind::MemPtr && a.cls != b.cls && View(*this).derived(a.cls, b.cls) && a.inner == b.inner && (a.c || !b.c))
+        return memPtrToDerived(a.cls, b.cls, p.e, false, out);
       if (types.isBasic(p.ty, Basic::NullptrT) || (b.kind == TyKind::Basic && r.zeroLit)) { out = memNull(); return true; }
       return err("cannot convert to this pointer to member type");
     }
@@ -2463,10 +2508,11 @@ struct Sema {
   bool binaryOp(Str op, R l, R r, R& out) {
     l = rvalue(l);
     r = rvalue(r);
-    // [expr.eq]/5: pointers to members of one class and type, whose composite pointer type the
-    // qualification conversions give ([expr.type]/5), or one and a null pointer constant
-    // ([conv.mem]/1); there is no relational comparison of pointers to members ([expr.rel]/2).
-    // Which comparison applies is decided here, from the class (memPtrDepth)
+    // [expr.eq]/5: pointers to members of one type, or of a class and a class derived from it
+    // ([dcl.init.ref]/4: reference-related), converted to their composite pointer type, the derived
+    // class's ([expr.type]/3: by [conv.mem]/2 and the qualification conversions), or one and a null
+    // pointer constant ([conv.mem]/1); there is no relational comparison of pointers to members
+    // ([expr.rel]/2). Which comparison applies is decided here, from the class (memPtrDepth)
     {
       bool lm = types[l.ty].kind == TyKind::MemPtr, rm = types[r.ty].kind == TyKind::MemPtr;
       bool eq = op == Str("=="), ne = op == Str("!=");
@@ -2475,9 +2521,26 @@ struct Sema {
         if (!eq && !ne) return err("invalid operands to a binary operator");
         CmpOp o = eq ? CmpOp::Eq : CmpOp::Ne;
         if (lm && rm) {
-          if (types[l.ty].cls != types[r.ty].cls || types[l.ty].inner != types[r.ty].inner)
+          ClassId lc = types[l.ty].cls, rc = types[r.ty].cls;
+          TypeId lt = types[l.ty].inner, rt = types[r.ty].inner;
+          if (lt != rt) {
+            if (overload::similar(types, lt, rt))
+              return err("the composite pointer type of similar pointer to member types is not in the reference yet");
             return err("invalid operands to a binary operator");
-          out = prInt(Basic::Bool, memCmp(o, memPtrDepth(types[l.ty].cls), l.e, r.e));
+          }
+          u32 le = l.e, re = r.e;
+          ClassId c = lc;
+          if (lc != rc) {
+            if (View(*this).derived(rc, lc)) {
+              if (!memPtrToDerived(rc, lc, l.e, false, le)) return false;
+              c = rc;
+            } else if (View(*this).derived(lc, rc)) {
+              if (!memPtrToDerived(lc, rc, r.e, false, re)) return false;
+            } else {
+              return err("invalid operands to a binary operator");
+            }
+          }
+          out = prInt(Basic::Bool, memCmp(o, memPtrDepth(c), le, re));
           return true;
         }
         if (lm ? !isNull(r) : !isNull(l)) return err("invalid operands to a binary operator");
@@ -3226,7 +3289,7 @@ struct Sema {
           // member-declaration ([class.union.anon]/1): the value selects the path [k, fieldIn]
           Path mp = Path().with(k);
           if (v.fieldIn != NONE) mp = mp.with(v.fieldIn);
-          r = R{memPtrTo(mp), types.memPtr(pm.decl, !isArray(v.ty) && v.c, v.ty), false, false, false};
+          r = R{memPtrTo(pm.decl, mp), types.memPtr(pm.decl, !isArray(v.ty) && v.c, v.ty), false, false, false};
         } else if (!expr(x.a, r)) {
           return false;
         }
@@ -3518,8 +3581,36 @@ struct Sema {
         }
         bool ma = types[pa.ty].kind == TyKind::MemPtr, mb = types[pb.ty].kind == TyKind::MemPtr;
         if (ma && mb) {
-          if (pa.ty != pb.ty) return err("incompatible operands to '?:'");
-          out = R{node(false, pa.e, pb.e), pa.ty, false, false, false};
+          if (pa.ty == pb.ty) {
+            out = R{node(false, pa.e, pb.e), pa.ty, false, false, false};
+            return true;
+          }
+          const Type A = types[pa.ty], B = types[pb.ty];
+          if (A.inner != B.inner) {
+            if (overload::similar(types, A.inner, B.inner))
+              return err("the composite pointer type of similar pointer to member types is not in the reference yet");
+            return err("incompatible operands to '?:'");
+          }
+          // [expr.cond]/7.4, [expr.type]/3: the composite pointer type of pointers to members of a class
+          // and of a class derived from it is the derived class's ([conv.mem]/2), qualification-combined
+          // ([conv.qual]/3)
+          bool c = A.c || B.c;
+          if (A.cls == B.cls) {
+            out = R{node(false, pa.e, pb.e), types.memPtr(A.cls, c, A.inner), false, false, false};
+            return true;
+          }
+          u32 va = pa.e, vb = pb.e;
+          ClassId cls;
+          if (View(*this).derived(B.cls, A.cls)) {
+            if (!memPtrToDerived(B.cls, A.cls, pa.e, false, va)) return false;
+            cls = B.cls;
+          } else if (View(*this).derived(A.cls, B.cls)) {
+            if (!memPtrToDerived(A.cls, B.cls, pb.e, false, vb)) return false;
+            cls = A.cls;
+          } else {
+            return err("incompatible operands to '?:'");
+          }
+          out = R{node(false, va, vb), types.memPtr(cls, c, A.inner), false, false, false};
           return true;
         }
         if (ma || mb) {
@@ -3663,6 +3754,34 @@ struct Sema {
             }
             out = R{e, x.ty, false, false, false};
             return true;
+          }
+        }
+        if (types[x.ty].kind == TyKind::MemPtr && types[pr.ty].kind == TyKind::MemPtr) {
+          const Type T = types[x.ty], F = types[pr.ty];
+          if (T.inner == F.inner && T.cls != F.cls) {
+            bool cv = T.c || !F.c;
+            // [expr.static.cast]/11: to a pointer to member of a base class, with at least the
+            // qualification; ill-formed without a valid conversion back ([conv.mem]/2: an ambiguous, a
+            // transitively virtual or an inaccessible base, the access aside in C-style or functional
+            // notation, [expr.cast]/4)
+            if (View(*this).derived(F.cls, T.cls)) {
+              if (!cv) return err("a cast cannot remove const here");
+              u32 back;
+              if (!memPtrToDerived(F.cls, T.cls, pr.e, anyAcc, back)) return false;
+              BasePath n;
+              if (!basePath(F.cls, T.cls, n)) return false;
+              out = R{memPtrPath(TK::MemPtrCast, F.cls, n, pr.e), x.ty, false, false, false};
+              return true;
+            }
+            // [expr.static.cast]/4: as `T t(E)`, [conv.mem]/2; [expr.cast]/4: also from an inaccessible
+            // base class
+            if (View(*this).derived(T.cls, F.cls)) {
+              if (!cv) return err("a cast cannot remove const here");
+              u32 e;
+              if (!memPtrToDerived(T.cls, F.cls, pr.e, anyAcc, e)) return false;
+              out = R{e, x.ty, false, false, false};
+              return true;
+            }
           }
         }
         if (types[x.ty].kind == TyKind::Ref) {
@@ -3916,41 +4035,43 @@ struct Sema {
       // variable evaluates nothing [expr.const.core]/2 excludes, as in `E.m` for a static member `m`,
       // whose object expression is so evaluated ([expr.ref]/2)
       case TK::Comma: return constDiscarded(x.a) && constEval(x.b, out);
+      // [expr.const.core]/2: not an equality operator whose result is unspecified
       case TK::MemPtrCmp: {
-        u32 pa, pb;
-        if (!constMemPtr(x.a, pa) || !constMemPtr(x.b, pb)) return false;
-        out = memPtrEq(static_cast<u32>(x.value), pa, pb) != (static_cast<CmpOp>(x.op) == CmpOp::Ne);
+        memptr::MemPtrV pa, pb;
+        bool na, nb;
+        if (!constMemPtr(x.a, na, pa) || !constMemPtr(x.b, nb, pb)) return false;
+        u32 r = memptr::eq(prog.layouts, types, static_cast<u32>(x.value), na ? nullptr : &pa, nb ? nullptr : &pb);
+        if (r == 2) return false;
+        out = (r == 1) != (static_cast<CmpOp>(x.op) == CmpOp::Ne);
         return true;
       }
       default: return false;
     }
   }
-  // The member pointer value (a TK::MemPtr node) of a constant expression of pointer to data member
-  // type, chosen by a conditional or a comma's right operand (constMemPtr in Elab.lean).
-  bool constMemPtr(u32 e, u32& out) const {
+  // The member pointer value of a constant expression of pointer to data member type, `isNull` for the
+  // null member pointer value: chosen by a conditional or a comma's right operand, and converted between
+  // a base and a derived class, not constant where a conversion is undefined ([expr.const.core]/2;
+  // constMemPtr in Elab.lean).
+  bool constMemPtr(u32 e, bool& isNull, memptr::MemPtrV& out) const {
     const TExpr& x = prog.exprs[e];
     u64 a;
     switch (x.kind) {
-      case TK::MemPtr: out = e; return true;
+      case TK::MemPtr:
+        isNull = !x.flag;
+        return isNull || memptr::make(out, x.cls, nullptr, 0, nullptr, 0, prog.paths.p + x.argsFrom, x.argsN);
+      case TK::MemPtrConv:
+        if (!constMemPtr(x.a, isNull, out)) return false;
+        return isNull ||
+               memptr::toDerived(prog.layouts, types, x.cls, prog.args.p + x.argsFrom, x.argsN, out) == memptr::Conv::Ok;
+      case TK::MemPtrCast:
+        if (!constMemPtr(x.a, isNull, out)) return false;
+        return isNull || memptr::toBase(prog.args.p + x.argsFrom, x.argsN, out) == memptr::Conv::Ok;
       case TK::Cond:
         if (x.flag || !constEval(x.a, a)) return false;
-        return constMemPtr(a != 0 ? x.b : x.c, out);
-      case TK::Comma: return constDiscarded(x.a) && constMemPtr(x.b, out);
+        return constMemPtr(a != 0 ? x.b : x.c, isNull, out);
+      case TK::Comma: return constDiscarded(x.a) && constMemPtr(x.b, isNull, out);
       default: return false;
     }
-  }
-  // [expr.eq]/5: whether the member pointer values of the TK::MemPtr nodes `a` and `b` compare
-  // equal by the first `n` steps of their paths (memPtrEq in Elab.lean).
-  bool memPtrEq(u32 n, u32 a, u32 b) const {
-    const TExpr& x = prog.exprs[a];
-    const TExpr& y = prog.exprs[b];
-    if (!x.flag || !y.flag) return x.flag == y.flag;
-    for (u32 i = 0; i < n; i++) {
-      bool inX = i < x.argsN, inY = i < y.argsN;
-      if (inX != inY) return false;
-      if (inX && prog.paths[x.argsFrom + i] != prog.paths[y.argsFrom + i]) return false;
-    }
-    return true;
   }
   // Whether the left operand `e` of a comma is a core constant expression (constEval in Elab.lean).
   bool constDiscarded(u32 e) const {
@@ -5744,8 +5865,9 @@ struct Sema {
       case TK::InThis: return constInit(x.a, fuel - 1);
       default: {
         u64 v;
-        u32 m;
-        return constEval(e, v) || constMemPtr(e, m);
+        bool null;
+        memptr::MemPtrV m;
+        return constEval(e, v) || constMemPtr(e, null, m);
       }
     }
   }

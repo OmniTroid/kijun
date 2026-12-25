@@ -34,6 +34,16 @@ inductive PtrConv where
   | toBase (d b : Lookup.ClassId) (above : List Lookup.ClassId)
   deriving BEq, Repr
 
+/-- A pointer-to-member conversion ([conv.mem]): the null member pointer conversion (/1), or from a
+pointer to member of class `b` to one of its derived class `d` (/2), with `above`, the base classes of
+`d`, by which [over.ics.rank]/4.5 compares two such conversions; formed also for an ambiguous, an
+inaccessible or a transitively virtual base, which makes the program ill-formed only once the
+conversion is necessitated ([conv.mem]/2, [over.best.ics.general]/2). -/
+inductive MemPtrConv where
+  | null
+  | toDerived (b d : Lookup.ClassId) (above : List Lookup.ClassId)
+  deriving BEq, Repr
+
 /-- The conversions of [over.ics.scs], Table, other than the Lvalue Transformations, which
 [over.ics.rank]/3.2.1 excludes and which have Exact Match rank. -/
 inductive Conv where
@@ -49,8 +59,8 @@ inductive Conv where
   | fpConv
   | fpIntConv
   | ptrConv (k : PtrConv)
-  /-- A pointer-to-member conversion ([conv.mem]); in the subset the null member pointer conversion. -/
-  | memPtrConv
+  /-- A pointer-to-member conversion ([conv.mem]), of Conversion rank ([over.ics.scs]/3). -/
+  | memPtrConv (k : MemPtrConv)
   /-- A boolean conversion ([conv.bool]), and whether it converts a pointer or a pointer to member. -/
   | boolConv (fromPointer : Bool)
   /-- The derived-to-base Conversion of a class `d` to its base class `b`, whose base classes are
@@ -182,6 +192,13 @@ def Scs.toBase (s : Scs) : Option (Bool × Option (Lookup.ClassId × List Lookup
     | .derivedToBase _ b n => some (false, some (b, n))
     | _ => none
 
+/-- /4.5: the pointer-to-member conversion of the sequence to a derived class: the target and its base
+classes. -/
+def Scs.toDerived (s : Scs) : Option (Lookup.ClassId × List Lookup.ClassId) :=
+  s.steps.findSome? fun st => match st.conv with
+    | .memPtrConv (.toDerived _ d n) => some (d, n)
+    | _ => none
+
 /-- [over.ics.rank]/4, for sequences of the same rank: whether `a` is the better conversion. -/
 def para4 (a b : Scs) : Bool :=
   -- /4.1: a conversion that does not convert a pointer or a pointer to member to bool is better
@@ -192,13 +209,17 @@ def para4 (a b : Scs) : Bool :=
   (a.hasConv (· == .intProm .toUnderlying) && b.hasConv (· == .intProm .toPromotedUnderlying)) ||
   -- /4.3 needs two different floating-point types of equal conversion rank; the standard
   -- floating-point types have distinct ranks ([conv.rank]/2), so it never applies here
-  -- /4.4: of conversions of one source (the sources differ only for the second standard conversion
-  -- sequence of a conversion function, which the subset does not have): `B*` to `A*` is better than
-  -- `B*` to `void*`; `C*` to `B*` better than `C*` to `A*`, and `C` to `B` better than `C` to `A`.
-  -- The target of `a` is derived, directly or indirectly, from that of `b`.
+  -- /4.4, /4.5: of conversions of one source (the sources differ only for the second standard
+  -- conversion sequence of a conversion function, which the subset does not have): `B*` to `A*` is
+  -- better than `B*` to `void*` (/4.4); `C*` to `B*` better than `C*` to `A*`, and `C` to `B` better
+  -- than `C` to `A` (/4.5): the target of `a` is derived, directly or indirectly, from that of `b`
   (match a.toBase, b.toBase with
    | some (true, some _), some (true, none) => true
    | some (pa, some (_, above)), some (pb, some (y, _)) => pa == pb && above.contains y
+   | _, _ => false) ||
+  -- /4.5: `A::*` to `B::*` is better than `A::*` to `C::*`: the target of `b` is derived from that of `a`
+  (match a.toDerived, b.toDerived with
+   | some (x, _), some (_, above) => above.contains x
    | _, _ => false)
 
 /-! [over.ics.rank]/3.2: the rules for two standard conversion sequences, in the order of the draft.

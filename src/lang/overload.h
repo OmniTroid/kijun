@@ -26,15 +26,20 @@ struct Conv {
   EnumProm enumProm = EnumProm::Other;   // IntProm
   PtrConv ptr = PtrConv::Null;           // Ptr
   bool fromPointer = false;              // Bool: from a pointer or a pointer to member
+  // MemPtr: with `toDerived` from a pointer to member of class `b` to one of its derived class `d`
+  // ([conv.mem]/2; MemPtrConv.toDerived in Overload.lean), without it the null member pointer
+  // conversion (/1)
+  bool toDerived = false;
   // Ptr ToBase and DerivedToBase: the class `d` and its base class `b`, ambiguous or not
   // ([over.best.ics.general]/7, [over.ics.ref]/1), with the view of the classes at the point, which
   // gives the base classes of `b` by which [over.ics.rank]/4.4 compares two such conversions
-  // (Conv.above in Overload.lean, a function of `b` at the point, so not compared)
+  // (Conv.above in Overload.lean, a function of `b` at the point, so not compared); MemPtr toDerived
+  // likewise, the base classes of `d` ([over.ics.rank]/4.5), ambiguous, inaccessible or virtual
   lookup::ClassId d, b;
   const AccessView* view = nullptr;
   bool operator==(const Conv& o) const {
-    return kind == o.kind && enumProm == o.enumProm && ptr == o.ptr && fromPointer == o.fromPointer && d == o.d &&
-           b == o.b;
+    return kind == o.kind && enumProm == o.enumProm && ptr == o.ptr && fromPointer == o.fromPointer &&
+           toDerived == o.toDerived && d == o.d && b == o.b;
   }
   Rank rank() const {
     if (kind == ConvKind::Qual) return Rank::Exact;
@@ -165,6 +170,16 @@ inline ToBase toBase(const Scs& s) {
   }
   return r;
 }
+// /4.5: the pointer-to-member conversion of the sequence to a derived class: the target, with the view
+// that gives its base classes (Scs.toDerived).
+struct ToDerived { bool found = false; lookup::ClassId d; const AccessView* view = nullptr; };
+inline ToDerived toDerived(const Scs& s) {
+  for (u32 i = 0; i < s.n; i++) {
+    const Conv& c = s.steps[i].conv;
+    if (c.kind == ConvKind::MemPtr && c.toDerived) return ToDerived{true, c.d, c.view};
+  }
+  return ToDerived{};
+}
 // [over.ics.rank]/4 for sequences of the same rank: whether `a` is the better conversion.
 inline bool para4(const Scs& a, const Scs& b) {
   // /4.1: not converting a pointer or a pointer to member to bool is better than doing so
@@ -173,11 +188,15 @@ inline bool para4(const Scs& a, const Scs& b) {
   // promoted underlying type
   if (a.has(isToUnderlying) && b.has(isToPromotedUnderlying)) return true;
   // /4.3 never applies: the standard floating-point types have distinct ranks ([conv.rank]/2)
-  // /4.4, for one source: B* to A* beats B* to void*; a conversion to a base derived from the other's
-  // target beats it
+  // /4.4, /4.5, for one source: B* to A* beats B* to void* (/4.4); a conversion to a base derived from
+  // the other's target beats it (/4.5)
   ToBase x = toBase(a), y = toBase(b);
   if (x.found && y.found && x.pointer && y.pointer && !x.toVoid && y.toVoid) return true;
-  return x.found && y.found && !x.toVoid && !y.toVoid && x.pointer == y.pointer && x.view && x.view->derived(x.b, y.b);
+  if (x.found && y.found && !x.toVoid && !y.toVoid && x.pointer == y.pointer && x.view && x.view->derived(x.b, y.b))
+    return true;
+  // /4.5: A::* to B::* beats A::* to C::*: the target of `b` is derived from that of `a`
+  ToDerived u = toDerived(a), w = toDerived(b);
+  return u.found && w.found && w.view && w.view->derived(w.d, u.d);
 }
 
 // ---- [over.ics.rank]/3.2, in order ----
