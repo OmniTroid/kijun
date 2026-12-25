@@ -4,7 +4,9 @@
 # verdict is compared, and likewise for a construct not in the reference yet. The programs
 # here run in the standard dialect; the catalogue's
 # program probes (tests/deviations/*.sem.cpp) run in every dialect. Each comparison is made under
-# both orders of the policy for the evaluations the draft leaves open (--order ltr, rtl).
+# both orders of the policy for the evaluations the draft leaves open (--order ltr, rtl); the
+# programs that observe the policy's choice for the implicit assignment of a virtual base class
+# subobject ([class.copy.assign]/12, vb-assign-*.cpp) also under its other choice, --vbase-assign once.
 cd "$(dirname "$0")"
 REF=${REF:-$PWD/../../formal/.lake/build/bin/kijunref}
 CXX=$PWD/../../build/kijun
@@ -14,7 +16,7 @@ compare() {
   for o in ltr rtl; do compare1 "$1" "$2" "$o"; done
 }
 compare1() {
-  a=$($REF run --dialect "$1" --order "$3" "$2" 2>&1 >"$T/a.out"); b=$($CXX run --dialect "$1" --order "$3" "$2" 2>&1 >"$T/b.out")
+  a=$($REF run --dialect "$1" --order "$3" $4 "$2" 2>&1 >"$T/a.out"); b=$($CXX run --dialect "$1" --order "$3" $4 "$2" 2>&1 >"$T/b.out")
   n=$((n+1))
   case "$a" in
     ill-formed*) [ "${b%%:*}" = "ill-formed" ] || { bad=$((bad+1)); echo "DIFFERS $1 --order $3 $2: $a | $b"; } ;;
@@ -23,6 +25,9 @@ compare1() {
   esac
 }
 for f in *.cpp; do compare standard "$f"; done
+for f in vb-assign-*.cpp; do
+  for o in ltr rtl; do compare1 standard "$f" "$o" "--vbase-assign once"; done
+done
 for f in ../deviations/*.sem.cpp; do
   for d in standard clang gcc msvc; do compare "$d" "$f"; done
 done

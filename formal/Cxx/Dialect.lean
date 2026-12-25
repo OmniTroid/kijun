@@ -583,6 +583,11 @@ def catalogue : List Entry := [
     standard := "In the declaration set of a lookup set, type declarations are replaced by the types they designate, so `U` found as `typedef long U` in two base classes is one declaration set and unambiguous."
     behavior := "GCC calls the reference to U ambiguous, comparing the two typedef declarations instead of the types."
     switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "lookup-virtual-discarded-invalid", kind := .missing, rules := ["[class.member.lookup]/5", "[class.member.lookup]/6"]
+    standard := "Merging a lookup set whose subobjects are all base class subobjects of the intermediate set's leaves it unchanged, an invalid declaration set included: in the example of [class.member.lookup]/6, S(x,D) is invalid but its subobjects, in the virtual base class C, are base class subobjects of E, so S(x,F) is S(x,E) and `f.x` finds E::x."
+    behavior := "GCC calls the reference to x ambiguous, keeping the invalid set of the virtual base class."
+    switch := none
     clang := .lacks probed, gcc := .has probed, msvc := .unknown }
 ]
 
