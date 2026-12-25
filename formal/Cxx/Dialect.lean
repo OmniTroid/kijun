@@ -578,6 +578,11 @@ def catalogue : List Entry := [
     standard := "A class in a covariant return type that differs from the overridden function's is complete at the locus of the overriding declaration or is the class itself, so `Y* f() override;` in C, for a class Y nested in C and defined after it, is ill-formed."
     behavior := "GCC accepts the override, the class being complete at the end of C."
     switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "lookup-typedef-same-type", kind := .missing, rules := ["[class.member.lookup]/2", "[class.member.lookup]/5"]
+    standard := "In the declaration set of a lookup set, type declarations are replaced by the types they designate, so `U` found as `typedef long U` in two base classes is one declaration set and unambiguous."
+    behavior := "GCC calls the reference to U ambiguous, comparing the two typedef declarations instead of the types."
+    switch := none
     clang := .lacks probed, gcc := .has probed, msvc := .unknown }
 ]
 
