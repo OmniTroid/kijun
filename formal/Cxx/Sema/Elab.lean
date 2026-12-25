@@ -1787,11 +1787,22 @@ def constEval (t : Target) (consts : Consts) : TExpr → Option Int
     match range with
     | some (lo, hi) => if lo ≤ v && v ≤ hi then some v else none
     | none => some (convertInt t u v)
+  -- [expr.comma]/1: the left operand is a discarded-value expression, evaluated first; naming a
+  -- variable evaluates nothing [expr.const.core]/2 excludes, as in `E.m` for a static member `m`,
+  -- whose object expression is so evaluated ([expr.ref]/2)
+  | .comma (.var ..) b => constEval t consts b
+  | .comma a b => do
+    let _ ← constEval t consts a
+    constEval t consts b
   | _ => none
 /-- The variable and the path (innermost index first) of a subobject named by a variable
-and subscripts with constant indices. -/
+and subscripts with constant indices; a comma's right operand, as `constEval` evaluates its left. -/
 def constPath (t : Target) (consts : Consts) : TExpr → Option (VarId × List Nat)
   | .var (.var id) _ => some (id, [])
+  | .comma (.var ..) b => constPath t consts b
+  | .comma a b => do
+    let _ ← constEval t consts a
+    constPath t consts b
   | .deref (.index _ _ (.decay a) i) => do
     let (id, path) ← constPath t consts a
     let iv ← constEval t consts i

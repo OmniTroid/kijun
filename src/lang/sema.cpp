@@ -3460,7 +3460,13 @@ struct Sema {
         out = cmpFloat(formatOf(t, x.basic), static_cast<CmpOp>(x.op), a, b);
         return true;
       case TK::Load: {
-        const TExpr& v = prog.exprs[x.a];
+        u32 g = x.a;
+        // a comma's right operand, its left evaluated as constEval does (TK::Comma)
+        while (prog.exprs[g].kind == TK::Comma) {
+          if (!constDiscarded(prog.exprs[g].a)) return false;
+          g = prog.exprs[g].b;
+        }
+        const TExpr& v = prog.exprs[g];
         if (v.kind != TK::Var) return false;
         for (u32 i = consts.n; i > 0; i--)
           if (consts[i - 1].id == v.obj.var) { out = consts[i - 1].v; return true; }
@@ -3491,8 +3497,17 @@ struct Sema {
         return constEval(a != 0 ? x.b : x.c, out);
       case TK::EnumConv:
         return constEval(x.a, a) && enumConvert(t, x, a, out);
+      // [expr.comma]/1: the left operand is a discarded-value expression, evaluated first; naming a
+      // variable evaluates nothing [expr.const.core]/2 excludes, as in `E.m` for a static member `m`,
+      // whose object expression is so evaluated ([expr.ref]/2)
+      case TK::Comma: return constDiscarded(x.a) && constEval(x.b, out);
       default: return false;
     }
+  }
+  // Whether the left operand `e` of a comma is a core constant expression (constEval in Elab.lean).
+  bool constDiscarded(u32 e) const {
+    u64 v;
+    return prog.exprs[e].kind == TK::Var || constEval(e, v);
   }
 
   // The case and default labels of a switch body, not entering nested switches
