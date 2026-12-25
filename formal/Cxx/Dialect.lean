@@ -558,6 +558,11 @@ def catalogue : List Entry := [
     standard := "The class of the object expression of `E.m` or `E->m` shall be complete unless the class member access appears in the definition of that class, a nested class's definition included; there the search from the point finds the members declared before it, so `struct S { int a; static S s; static const int n = sizeof(s.a); };` is well-formed."
     behavior := "Clang rejects any member access into a class not complete at the point (\"member access into incomplete type\"), also in the definition of that class."
     switch := none
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown },
+  { id := "memptr-union-equal-constant", kind := .nonconforming, rules := ["[expr.eq]/5", "[expr.const.core]/2"]
+    standard := "Two pointers to (possibly different) members of the same union compare equal, members of an anonymous union member of a class included (`&U::a == &U::b` is `true`), however the comparison is evaluated."
+    behavior := "Clang's constant evaluation gives `false` for `&U::a == &U::b` (a `static_assert` of it fails, and a condition, a conditional expression or a constant initializer it folds is `false`), though the code it generates for the comparison gives `true`."
+    switch := none
     clang := .has probed, gcc := .lacks probed, msvc := .unknown }
 ]
 
