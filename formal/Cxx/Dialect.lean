@@ -593,7 +593,12 @@ def catalogue : List Entry := [
     standard := "A mem-initializer naming a virtual base class in a constructor of an abstract class is ignored during execution, the class never being a most derived class, but it is still a direct-initialization of the virtual base class that must be well-formed: `A() : V(nullptr)` with only `V(int)` is ill-formed."
     behavior := "GCC accepts the constructor without checking the mem-initializer of the virtual base class of the abstract class."
     switch := none
-    clang := .lacks probed, gcc := .has probed, msvc := .unknown }
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "constexpr-virtual-base", kind := .missing, rules := ["[class.default.ctor]/4", "[expr.const.init]", "[basic.start.static]/2"]
+    standard := "The implicitly-defined default constructor is constexpr, of a class with a virtual base class too, so a variable with static storage duration of such a class initialized by it is constant-initialized, before any dynamic initialization."
+    behavior := "Clang initializes the variable dynamically, in the order of the definitions, so an earlier dynamic initializer sees it zero-initialized."
+    switch := none
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown }
 ]
 
 /-- The catalogue and the dialects agree: where an entry is modelled and a compiler's

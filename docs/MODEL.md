@@ -2354,7 +2354,9 @@ classes; `virtSpecifiers`, `pureSpecifier` and `memberSpec` in `formal/Cxx/Synta
   so the reference requires its definition (no diagnostic is required; it gives one), and a virtual call
   odr-uses no function by naming it. An implicitly defined default constructor of a polymorphic class is
   constexpr ([class.default.ctor]/4), so the steps that record the dynamic type are part of a constant
-  initialization ([basic.start.static]/2; `virt-constant-init.cpp`).
+  initialization ([basic.start.static]/2; `virt-constant-init.cpp`); this draft excludes no class with a
+  virtual base class there, so one is constant-initialized too, as GCC does and Clang does not (catalogue
+  entry constexpr-virtual-base, found in S17; the reference has done so since S16).
 - **[D]** Not detected (no construction states, MODEL 9.1): a virtual call through a sibling of the base
   class subobject under construction or destruction ([class.cdtor]/4: an object expression referring
   to a base class subobject of the complete object that is neither it nor one of its bases), whose
