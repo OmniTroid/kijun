@@ -591,6 +591,13 @@ with his invariants (a subobject's lifetime contains its enclosing object's;
 destruction order reverses construction order) as checks. Not yet compared by
 us against [class.cdtor].
 
+What the subset's machine has of this (S14, section 14): no `cstate` per subobject, but for an object
+of a polymorphic class its "dynamic type?", one record shared by the chain of polymorphic classes it
+begins with, which semantic analysis's constructors and destructors set: the class whose base class
+subobject is being initialized (between StartedConstructing and BasesConstructed), the class whose
+members and body run (BasesConstructed to Constructed), the class whose destructor runs
+(StartedDestructing to DestructingBases), and none outside the lifetime.
+
 ### 9.2 Constant evaluation
 
 **[D]** [expr.const.core]/2: `E` is a core constant expression unless its
@@ -782,7 +789,9 @@ enumerations, pointers, arrays and lvalue references, classes with non-static
 data members, non-static member functions, constructors, destructors,
 assignment operators, static members, nested classes and member types,
 bit-fields and unions, anonymous ones included, single non-virtual inheritance (base class
-subobjects, layout, aggregates, member lookup and access through bases), type aliases, braced
+subobjects, layout, aggregates, member lookup and access through bases), virtual functions with it
+(overriding, final overriders, virtual calls, the dynamic type during construction and destruction,
+virtual destructors, pure virtual functions and abstract classes, covariant return types), type aliases, braced
 and designated initializers,
 string literals, variables with static or automatic storage, functions, overloaded functions that
 are not members and their default arguments, all statements
@@ -1213,7 +1222,7 @@ parsed by `methodBodies` in `formal/Cxx/Syntax/Parser.lean`):
   potentially-evaluated expression (/8), has a definition. No diagnostic is
   required; the reference gives one, found by walking the typed program, so a
   function that is declared and never called needs none.
-- **[I]** Not accepted yet: virtual member functions, a default argument of a member
+- **[I]** Not accepted yet: a default argument of a member
   function, pointers to member functions, and naming a constant of an enclosing function in a
   member function of a local class, which is not an odr-use where an
   lvalue-to-rvalue conversion is applied at once ([basic.def.odr]/5) but needs the
@@ -1397,10 +1406,11 @@ Destructors and the end of lifetimes (`destroyObj`, `fullExprD` and `destroyAll`
   U u;` ill-formed, which Clang and GCC accept and the open issues question. A union member of a
   class whose destructor is deleted or not public is not in the reference yet, so no union's
   destructor is deleted here.
-- **[I]** Not accepted yet: virtual destructors and explicit destructor calls. A pure-specifier,
-  on a destructor or another member function that is not virtual (`virtual` stops earlier as not in
-  the reference yet), is ill-formed ([class.mem.general]/17); before S4 it was not in the reference
-  yet.
+- **[I]** Not accepted yet: explicit destructor calls. A pure-specifier on a destructor or another
+  member function that is not virtual is ill-formed ([class.mem.general]/17); since a function is
+  virtual also by overriding ([class.virtual]/1), that is decided at the class's closing brace
+  (S14), and the parser only reads `= 0` as a pure-specifier ([class.mem.general]/1). Before S4 it
+  was not in the reference yet, from S4 to S14 the parser rejected every one.
 
 Assignment operators (`AssignInfo`, `selectAssign` and the assignment operators in
 `elabClass`, `formal/Cxx/Sema/Elab.lean`):
@@ -1768,7 +1778,8 @@ in `formal/Cxx/Syntax/Parser.lean`; `formal/Cxx/Sema/Access.lean`; `lookupMember
   other than base classes).
 - **[I]** Target policy, the Itanium C++ ABI as on arm64 Darwin (the order of base class
   subobjects is unspecified, [class.derived.general]/5; when a subobject has zero size is
-  implementation-defined, [intro.object]/10): the base class subobject is at offset 0. An empty
+  implementation-defined, [intro.object]/10): the base class subobject is at offset 0 (after the
+  virtual table pointer of a polymorphic class whose base is not, below). An empty
   base class (no non-static data member, no unnamed bit-field of nonzero width, no base that is not
   empty) takes no space, so the members start at offset 0; otherwise they start at the base's data
   size, which is its size if it is POD for the purpose of layout and the end of its data otherwise,
@@ -1776,7 +1787,7 @@ in `formal/Cxx/Syntax/Parser.lean`; `formal/Cxx/Sema/Access.lean`; `lookupMember
   empty class subobjects would be at the address of another subobject of the same class moves on by
   its alignment until none is ([intro.object]/10: two subobjects of one type do not share an
   address). The size covers the base class subobject's. A class is POD for the purpose of layout
-  unless it has a base class, a user-provided constructor, copy assignment operator or destructor,
+  unless it is dynamic (polymorphic), has a base class, a user-provided constructor, copy assignment operator or destructor,
   a default member initializer, a member of reference type or of a class type (or array) that is
   not POD, or non-static data members of different access. On x86-64 Linux, Clang and GCC also
   count a class whose non-static data members are all private or all protected as not POD; arm64
@@ -1904,6 +1915,138 @@ in `formal/Cxx/Syntax/Parser.lean`; `formal/Cxx/Sema/Access.lean`; `lookupMember
   reference type other than downcasts of lvalues and direct bindings, virtual and multiple base
   classes, using-declarations, and conversions of pointers to members between a base and a derived
   class ([conv.mem]/2).
+
+Virtual functions with single inheritance (S14; `virtSpecifiers`, `pureSpecifier` and `memberSpec` in
+`formal/Cxx/Syntax/Parser.lean`; `Virtual`, `overriderTable`, `withDynamic`, `FinalOverrider` and the
+overriding in `elabClass`, `formal/Cxx/Sema/Elab.lean`; `classLayout` in `formal/Cxx/Sema/Types.lean`;
+`readDyn`, `setDyn` and the `.mcall` of `invoke` in `formal/Cxx/Eval/Machine.lean`; proofs in
+`formal/Formal/Virtual.lean`):
+
+- **[D]** Declarations ([dcl.fct.spec], [class.mem.general]/1, /17, /19): `virtual` before the other
+  decl-specifiers of a member declaration (with `static` and `inline`, in any order; after a type
+  specifier it is not in the reference yet), at most once ([dcl.fct.spec]/1); the virt-specifiers
+  `override` and `final` after the cv- and ref-qualifiers, each at most once (/19); a pure-specifier,
+  `= 0` with the token `0` as spelled (`IntLit.zero`; `= 00` is ill-formed, as for Clang and GCC),
+  which no definition follows ([class.abstract]/2, note). Ill-formed: `virtual` on a static member
+  function and on a data member ([dcl.fct.spec]/1, /2), on a constructor ([class.ctor.general]/1),
+  anywhere outside a member-specification (a definition outside the class, a function that is not a
+  member, a block-scope declaration: [dcl.fct.spec]/2), a virt-specifier outside the first declaration
+  (/19), a union with a virtual function or destructor ([class.union.general]/4). Whether a function is
+  virtual, which a virt-specifier and a pure-specifier need (/19, /17), is decided at the class's closing
+  brace, since a function that overrides a virtual one is virtual without `virtual` ([class.virtual]/1).
+  A virtual assignment operator is not in the reference yet. The event log needs nothing new: these are
+  properties of the member function's record, not of its key or of name lookup.
+- **[D]** Overriding ([class.virtual]/2, /3): at its closing brace a class has the virtual functions of
+  its base class, each with its final overrider there (`ClassInfo.virtuals`); a member function of the
+  class that corresponds to one overrides it, whether or not lookup would find it (/3, `D2` overrides
+  `B::f()` past `D::f(int)`), and a destructor overrides a virtual destructor of the base class,
+  declared or implicitly declared, both declaring destructors ([basic.scope.scope]/4). Checks: /4
+  (overriding a function marked `final`), /5 (`override` that overrides nothing), /7 (another
+  ref-qualifier), /8 and /9 (a return type neither identical nor covariant), /17 (deleted against not
+  deleted, implicitly deleted destructors included), [class.mem.general]/17 and /19.
+- **[I]** [basic.scope.scope]/3 read strictly gives two non-static member functions corresponding object
+  parameters only if those have the same type, which `cv B&` of `B::f` and `cv D&` of `D::f` never have,
+  so nothing would ever override anything. The reference compares them as `Fun.same` compares two
+  declarations of one class: the key of the derived class's function with the base class's class
+  (`Virtual.overrides`), the same rule as for redeclarations and not a second one. A candidate Core
+  issue.
+- **[I]** A static member function of the name and parameter types of a virtual function of a base class
+  corresponds to it ([basic.scope.scope]/4 compares object parameters only if both are non-static), so
+  /2 says it overrides it, and /1 would make it virtual, which only a non-static member function is
+  (notes [class.virtual]/11, [class.static.mfct]/2): ill-formed, as Clang and GCC say.
+- **[D]** The table of final overriders (`overriderTable`): in a class, the final overrider of each
+  virtual function of its base class is the class's own function that overrides it, else its final
+  overrider in the base class; each virtual function the class declares (an overrider too, "any virtual
+  function overrides itself") is its own. With single inheritance there is one each (the ill-formed case
+  of /2 needs two base classes). Each entry records how many base class hops the virtual function's
+  class is above the final overrider's, and for a covariant return type the conversion of the result.
+  The tables go into the program by `FunId` (`Program.vtables`, `FinalOverrider`), like the plans of
+  destruction; the machine never finds an overrider by name or signature. Proved in
+  `Formal/Virtual.lean`: every virtual function of the base class has an entry (`overriderTable_base`:
+  a virtual call never fails to find a final overrider in a class of which the object expression's class
+  is a base), each entry's final overrider is the class's or one the base class's table had, so one of
+  the class or of its base classes (`overriderTable_overCls`, `overriderTable_chain`), and a function the
+  class declares is its own final overrider there (`overriderTable_own`).
+- **[D]** A polymorphic class ([class.virtual]/1) is not an aggregate ([dcl.init.aggr]/1: `A a = {1};`
+  is then a constructor call, ill-formed), not standard-layout ([class.prop]/2), and its implicit or
+  defaulted default constructor, copy constructor and copy and move assignment operators are not
+  trivial ([class.default.ctor]/3, [class.copy.ctor]/12, [class.copy.assign]/9): value-initialization
+  zero-initializes and then runs the implicit default constructor ([dcl.init.general]/9), a copy is made
+  member by member, by a definition of its own, and assignment assigns the members. A virtual destructor
+  is not trivial ([class.dtor]/8). [class.dtor]/7 and /15 look up a deallocation function for a virtual
+  destructor; the subset declares no class-specific `operator delete`, so the global one is found and
+  neither rule applies.
+- **[I]** Layout (target policy, the Itanium C++ ABI 2.4, as Clang and GCC on x86-64 Linux and arm64
+  Darwin): a dynamic class (in the subset, a polymorphic one) whose base class is dynamic shares the
+  virtual table pointer of that primary base at offset 0; one without a primary base has a pointer of its
+  own at offset 0, of size and alignment 8, its base class subobject at offset 0 if it is empty (no
+  conflict is possible there) and otherwise at the next offset after the pointer aligned for it, so a
+  derived-to-base conversion to a base that is not polymorphic changes the address. A dynamic class is
+  not POD for the purpose of layout (a derived class reuses its tail padding) and not empty. Classes that
+  are not dynamic keep their layout. Probed for `sizeof`, base subobject addresses and tail padding
+  (`virt-layout*.cpp`).
+- **[I]** How the machine knows the dynamic type ([defns.dynamic.type], MODEL 9.1's "dynamic type?"): a
+  dynamic class with a pointer of its own has, as its first cell, a record of the dynamic type of the
+  object, as a union's first cell records its active member (`ClassLayout.vptr`, `Val.dyn`); a class
+  with a primary base shares that record, which is the first cell of its base class subobject, so the
+  record of every class of a chain of polymorphic classes is one cell. It holds a class and a phase:
+  construction begun before the base class subobject is initialized, the class's own after it, or
+  destruction begun; no value means outside the lifetime with no construction or destruction under way
+  (zero-initialization leaves it without one). It is set only by steps of semantic analysis's plans:
+  the constructors' lists of initializations (`withDynamic`: `setDynamic c started` before the base
+  class subobject's initializations, `setDynamic c constructed` after them and before the members',
+  in user-provided, implicitly defined and inline default constructors and in the copy constructors
+  that copy member by member; a delegating constructor leaves it to its target) and the plans of
+  destruction (`DtorPlan.dynamic`: the class in phase destroying before the body, no value after the
+  base class subobject). Paths of subobjects (pointers to members, designators, mem-initializers) are
+  unchanged, the record being counted in `cellIndex` as a union's is; classes that are not polymorphic
+  have no such cell. Assignment never changes it, nor does a copy (`B b = d;` records `B`). Proved in
+  `Formal/Virtual.lean`: the step right before a constructor's members' initializations records the
+  constructor's class (`withDynamic_last`, `withDynamic_noBase`).
+- **[D]** Virtual calls ([expr.call]/2): semantic analysis marks a call of a virtual function virtual
+  (`VCall` on `.mcall`) unless its id-expression is a qualified-id (`b.B::f()`, `B::f()` in a member
+  function, which is `(*this).B::f()`, [class.virtual]/16); `f()` in a member function is `(*this).f()`
+  ([class.mfct.non.static]/2) and virtual. Access is checked on the function the call names
+  ([class.access.virt]/1, /2). The machine reads the record of the object the converted object
+  expression designates, looks up the selected function in the table of the recorded class, calls the
+  final overrider with `this` that many base class hops further up, and converts a covariant result to
+  the selected function's return type ([class.virtual]/9, [conv.ptr]/3), all as recorded; the result
+  has the selected function's type ([expr.call]/4). During the construction or destruction of a class's
+  subobject the record holds that class, so calls from the members' initializers and the body of a
+  constructor, from a destructor's body and from the constructors and destructors of members go to its
+  final overriders ([class.cdtor]/4).
+- **[D]** Undefined behavior the machine detects for a member function call on an object of a
+  polymorphic class: no record ([basic.life]/7: outside its lifetime, not under construction or
+  destruction: before its dynamic initialization, after its destruction, `ub-virt-*.cpp`); the record in
+  the phase before the base class subobject is initialized, or, for a call that is not virtual, a class
+  derived from the recorded one under construction ([class.base.init]/18); for a virtual call written as a
+  class member access, an object expression of a class derived from the recorded one ([class.cdtor]/4:
+  it refers to the complete object, or an intermediate base, of the object under construction or
+  destruction, not to it or one of its bases); a final overrider that is pure ([class.abstract]/6).
+- **[I]** A virtual call through `(*this)` for an object of a class derived from the one whose destructor
+  is running, reached through a call of a member function of the derived class from the base class's
+  destructor (which [class.cdtor]/6 allows), is not covered by the undefined case of [class.cdtor]/4,
+  which needs an explicit class member access; the reference calls the final overrider in the class
+  being destroyed, as /4's first sentence says for the object under destruction and as Clang and GCC do,
+  and stops as undefined if that class has none.
+- **[D]** [class.base.init]/18 for classes that are not polymorphic is not detected: they have no record
+  of construction. (MODEL 9.1's construction states would give it.)
+- **[D]** Abstract classes ([class.abstract]/2, /4): a class whose final overrider of a virtual function
+  is pure. No object of one is created except as a base class subobject: not a variable or an array of
+  them ([basic.def]/5), not a non-static data member ([class.mem.general]/20), not a parameter or return
+  type of a function definition ([dcl.fct.def.general]/2) nor of a call ([expr.call]/7), not a prvalue
+  ([basic.lval]/9: `S()`, `S{}`, `S(x)`, a cast to `S`, a call returning `S`, a converting constructor's
+  result). A pure virtual function is odr-used only when named with a qualified-id ([basic.def.odr]/4),
+  and then needs a definition, which it may have outside the class.
+- **[D]** [basic.def.odr]/8, /12, [class.virtual]/12: a virtual function that is not pure is odr-used,
+  so the reference requires its definition (no diagnostic is required; it gives one), and a virtual call
+  odr-uses no function by naming it. An implicitly defined default constructor of a polymorphic class is
+  constexpr ([class.default.ctor]/4), so the steps that record the dynamic type are part of a constant
+  initialization ([basic.start.static]/2; `virt-constant-init.cpp`).
+- **[I]** Not accepted yet: multiple and virtual inheritance (with them the ambiguous final overriders
+  of /2 and [class.cdtor]/3), a virtual assignment operator, `virtual` after a type specifier,
+  `dynamic_cast` and `typeid`, delete-expressions and explicit destructor calls (through which a virtual
+  destructor would be called virtually), pointers to member functions.
 
 Proved in `formal/Formal/Classes.lean`: rounding up to an alignment does not
 move backwards, adds less than the alignment and satisfies it; each member that
@@ -2067,7 +2210,9 @@ Interim simplifications, each to be replaced as the build order advances:
   the value a store gives a bit-field ([expr.assign]/7, `bitValue`), from the layout; whether
   equal string literals share one object ([lex.string]/9, unspecified: they do), which belongs in
   the policy object. (The functions a call runs, which the machine found by key strings, are
-  given by ID since S8: section 3.)
+  given by ID since S8: section 3. The final overrider a virtual call runs, the `this` it gets and the
+  conversion of its result, and the steps that record an object's dynamic type, are semantic
+  analysis's since S14: the machine only reads the record and the table.)
 - **[D]** Phase 7 runs one top-level declaration at a time (`formal/Cxx/Translate.lean`,
   `lang::translate`): the parser hands each to semantic analysis as soon as it is parsed, and
   it is analyzed before the next is parsed. A class goes at its closing brace, once the

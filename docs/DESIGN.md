@@ -415,7 +415,13 @@ for classes with at most one non-virtual base class, bit-fields included (placed
 in bits), computed once per class at its definition. A base class subobject is
 the first subobject, at offset 0; an empty one takes no space, and the members of
 the derived class may take the tail padding of a base that is not POD for the
-purpose of layout (MODEL 14). The layout also records, for each cell, whether it
+purpose of layout (MODEL 14). A dynamic (polymorphic) class shares the virtual table
+pointer of a polymorphic base, its primary base, or has its own at offset 0, a base
+class subobject that is not empty then following it; it is not POD for layout. In the
+machine that pointer's place is a cell recording the object's dynamic type, set by
+the steps semantic analysis puts in constructors and plans of destruction, as a
+union's first cell records its active member; a virtual call reads it and runs the
+final overrider the class's table gives (MODEL 14). The layout also records, for each cell, whether it
 is a bit-field and which memory location it belongs to, which the machine uses
 to reduce stored values to the width and to detect unsequenced accesses. A union
 object's first cell records its active member, which the machine checks on every
@@ -519,8 +525,11 @@ Where the work actually stands, and what was deliberately done out of order:
 - Step 2 is done for the preprocessor and phases 5 and 6 (reference and C++, four dialects).
 - Step 3 is done without the IR: the language subset (reference first, then C++) parses,
   analyzes and runs in the abstract machine on the typed tree. Step 5 has started on top of it:
-  classes with single non-virtual inheritance are in, and so is overloading of functions, member
-  functions, constructors and assignment operators (S3, S4); templates are not.
+  classes with single inheritance are in, with virtual functions (overriding, final overriders,
+  virtual calls by the dynamic type, also during construction and destruction, virtual destructors,
+  pure virtual functions and abstract classes, covariant return types; S14), and so is overloading of
+  functions, member functions, constructors and assignment operators (S3, S4); multiple and virtual
+  inheritance and templates are not.
 - Step 1 is built for what the subset uses (S6):
   - the schema generator, with one schema, the event log and the tables of entities
     (`schema/events.schema`; "Storage" above says what it generates and what it must generate

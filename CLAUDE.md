@@ -61,7 +61,11 @@ DESIGN.md, build order).
   resolution; overloaded member functions with cv- and ref-qualifiers, static ones among them,
   constructors and assignment operators chosen by overload resolution; `?:` with operands of
   class type ([expr.cond]/4); deleted and non-public destructors, checked wherever one is
-  potentially invoked).
+  potentially invoked; and virtual functions with that single inheritance: `virtual`, `override`,
+  `final` and pure-specifiers, overriding by correspondence and the table of final overriders of each
+  class, virtual calls by the dynamic type of the object, also during construction and destruction
+  ([class.cdtor]/4), virtual destructors, pure virtual functions and abstract classes, and covariant
+  return types).
   `tests/run/run.py` checks each
   program's result against its expectation and against binaries built by the
   compilers.
@@ -178,6 +182,19 @@ DESIGN.md, build order).
   member of an anonymous union member), none for the null value (`TExpr.memPtr`, `Val.memPtr`; C++
   `TK::MemPtr`, `VK::MemPtr`); semantic analysis records how [expr.eq]/5 compares two of them
   (`.memPtrCmp`, by the paths' first steps: none for a union, one otherwise; `Formal/MemPtr.lean`).
-- Next: virtual functions, reference first, then C++; then multiple and virtual inheritance. Open
-  from S12: member function calls in the class's own definition (`E.f()`, `C::f()`), which need the
-  member functions' records at their point of declaration.
+- Virtual functions (S14): semantic analysis decides at a class's closing brace what each member
+  function overrides ([class.virtual]/2, `Fun.same`'s correspondence with the class ignored, MODEL 14
+  [I]) and the class's table of final overriders (`ClassInfo.virtuals`, `overriderTable`), which goes into
+  the program by `FunId` (`Program.vtables`); a call is virtual unless qualified (`VCall` on `.mcall`).
+  The machine knows an object's dynamic type from a record in the first cell of a polymorphic class
+  without a primary base (`ClassLayout.vptr`, where the Itanium virtual table pointer is, `Val.dyn`),
+  set only by the steps semantic analysis puts in constructors (`withDynamic`, `setDynamic`) and plans
+  of destruction (`DtorPlan.dynamic`); a virtual call reads it and runs the table's final overrider,
+  detecting [basic.life]/7, [class.base.init]/18 (for polymorphic classes), [class.cdtor]/4 and
+  [class.abstract]/6. `Formal/Virtual.lean` proves the table's and the steps' cheap properties.
+- Next: multiple and virtual inheritance, reference first, then C++ (with [conv.mem]/2, and S13's paths
+  of member pointers and their comparison to revisit; ambiguous final overriders, [class.virtual]/2;
+  primary bases and virtual table pointers of several bases). Open from S12: member function calls in
+  the class's own definition (`E.f()`, `C::f()`), which need the member functions' records at their
+  point of declaration. Open from S14: [class.base.init]/18 for classes that are not polymorphic, which
+  needs construction states (MODEL 9.1).
