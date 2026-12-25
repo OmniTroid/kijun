@@ -137,6 +137,11 @@ def View.path? (v : View) (d b : ClassId) : Option (List Nat) :=
   | [_] => (v.paths 1000 d b).head?
   | _ => none
 
+/-- A path from `d` to its virtual base class subobject of class `v` ([class.mi]/6), whatever other
+subobjects of class `v` it has. -/
+def View.virtualPath? (v : View) (d w : ClassId) : Option (List Nat) :=
+  (v.paths 1000 d w).find? fun p => v.subOf d p == { virt := some w }
+
 /-- `b` is a base class of `d` of which `d` has more than one base class subobject: an ambiguous
 base class ([class.member.lookup]/10, [conv.ptr]/3). -/
 def View.ambiguous (v : View) (d b : ClassId) : Bool := (v.subs d b).length > 1

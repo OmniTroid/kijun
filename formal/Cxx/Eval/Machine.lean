@@ -94,19 +94,26 @@ def zeroOf : Ty → Val
 /-- The cells of a zero-initialized object ([dcl.init.general]/6): every scalar zero; in a union
 the first member zero-initialized and active, the others without a value (the record of the
 active member is the union's first cell). -/
-def zeroList (L : Layouts) : Nat → Ty → List (Option Val)
-  | 0, _ => []
-  | fuel + 1, .array _ e n => (List.replicate n (zeroList L fuel e)).flatten
-  | fuel + 1, .classT id => match L.cls? id with
+def zeroListS (L : Layouts) : Nat → Bool → Ty → List (Option Val)
+  | 0, _, _ => []
+  | fuel + 1, _, .array _ e n => (List.replicate n (zeroListS L fuel false e)).flatten
+  | fuel + 1, nv, .classT id => match L.cls? id with
     | some c =>
       if c.isUnion then
         match c.members with
         | [] => [none]
-        | m :: ms => some (.int 0) :: zeroList L fuel m ++ (ms.flatMap (L.cellTypes ·)).map fun _ => none
-      -- zero-initialization does not begin the lifetime of an object: no dynamic type yet
-      else (if c.vptr then [none] else []) ++ c.members.flatMap (zeroList L fuel)
+        | m :: ms => some (.int 0) :: zeroListS L fuel false m ++ (ms.flatMap (L.cellTypes ·)).map fun _ => none
+      -- zero-initialization does not begin the lifetime of an object: no dynamic type yet; a base
+      -- class subobject's non-virtual part, and a most derived object's virtual base class
+      -- subobjects too ([dcl.init.general]/6)
+      else (if c.vptr then [none] else []) ++ (c.members.zipIdx.flatMap fun (t, k) =>
+          if k < c.bases then (if c.isVirtualSlot k then [] else zeroListS L fuel true t) else zeroListS L fuel false t) ++
+        (if nv then [] else c.vbases.flatMap fun v => zeroListS L fuel true (.classT v))
     | none => []
-  | _ + 1, t => [some (zeroOf t)]
+  | _ + 1, _, t => [some (zeroOf t)]
+
+/-- The cells of a zero-initialized object that is a most derived object. -/
+def zeroList (L : Layouts) (fuel : Nat) (t : Ty) : List (Option Val) := zeroListS L fuel false t
 
 /-- The cells of a zero-initialized object, and of one not initialized. -/
 def zeroCells (L : Layouts) (ty : Ty) : Array (Option Val) := (zeroList L 1000 ty).toArray
@@ -271,6 +278,15 @@ def setDyn (l : Loc) (v : Option Val) : M Unit := do
   let i := (← get).layouts.cellIndex a.ty l.path
   modify fun s => { s with allocs := s.allocs.set! l.alloc { a with cells := a.cells.set! i v } }
 
+/-- The location of the subobject at `path` from the one at `l`, by its canonical path (`Layouts.canon`):
+a step through a virtual base class goes to the subobject of the most derived object. -/
+def subLoc (l : Loc) (path : List Nat) : M Loc := do
+  let L := (← get).layouts
+  if !L.anyVirtual then pure { l with path := l.path ++ path }
+  else do
+    let a ← getAlloc l.alloc
+    pure { l with path := L.canon a.ty (l.path ++ path) }
+
 /-- Whether class `d` is class `b` or derived from it, by the base classes of the layouts. -/
 def derivesFrom (L : Layouts) : Nat → Lookup.ClassId → Lookup.ClassId → Bool
   | 0, _, _ => false
@@ -280,6 +296,85 @@ def derivesFrom (L : Layouts) : Nat → Lookup.ClassId → Lookup.ClassId → Bo
           | .classT x => derivesFrom L fuel x b
           | _ => false
       | none => false
+
+/-- A conversion of a pointer (`ptr`) or a glvalue designating the object at `l` of class `cls` to a
+virtual base class of `cls`, or a base class of one: undefined unless the object is within its lifetime
+or its period of construction or destruction ([conv.ptr]/3, [basic.life]/7, /8), which the record of
+its dynamic type says (a class with a virtual base class is dynamic): none outside them; one that
+records the construction of a class derived from `cls` begun, before `cls`'s constructor has begun
+([class.cdtor]/3). -/
+def checkVirtual (l : Loc) (cls : Lookup.ClassId) (ptr : Bool) : M Unit := do
+  let L := (← get).layouts
+  let live := (← getAlloc l.alloc).live
+  let r ← if live then readDyn l else pure none
+  match r with
+  | none =>
+    if ptr then ub "[conv.ptr]/3, [basic.life]/7" "a pointer to an object outside its lifetime converted to a pointer to a virtual base class or a base class of one"
+    else ub "[basic.life]/8" "a glvalue for an object outside its lifetime converted to a virtual base class or a base class of one"
+  | some (d, .started, _) =>
+    if d != cls && derivesFrom L 1000 d cls then
+      ub "[class.cdtor]/3" "a conversion to a virtual base class through a base class subobject whose construction has not started"
+    else pure ()
+  | some _ => pure ()
+
+/-- The subobject reached from the one at `l`, of class `cls`, by its member or base class subobject
+`k`: through the place of a virtual base class, its subobject in the most derived object (`subLoc`),
+for an object within its lifetime or its period of construction or destruction (`checkVirtual`). -/
+def stepTo (l : Loc) (cls : Lookup.ClassId) (k : Nat) (ptr : Bool) : M Loc := do
+  let L := (← get).layouts
+  match L.cls? cls with
+  | some c =>
+    if c.isVirtualSlot k || k ≥ c.members.length then do
+      checkVirtual l cls ptr
+      subLoc l [k]
+    else pure { l with path := l.path ++ [k] }
+  | none => pure { l with path := l.path ++ [k] }
+
+/-- The base class subobjects of the object at `l` of class `cls`, with their classes: those of its
+non-virtual part, depth first, then its virtual base class subobjects and theirs. -/
+def baseSubobjects (l : Loc) (cls : Lookup.ClassId) : M (List (Loc × Lookup.ClassId)) := do
+  let L := (← get).layouts
+  let rec nv : Nat → List Nat → Lookup.ClassId → List (List Nat × Lookup.ClassId)
+    | 0, _, _ => []
+    | f + 1, p, c => match L.cls? c with
+      | some cl => (cl.members.take cl.bases).zipIdx.flatMap fun (t, k) => match t with
+          | .classT b => if cl.isVirtualSlot k then [] else (p ++ [k], b) :: nv f (p ++ [k]) b
+          | _ => []
+      | none => []
+  let vs := match L.cls? cls with
+    | some cl => cl.vbases.zipIdx.flatMap fun (v, j) => ([cl.members.length + j], v) :: nv 100 [cl.members.length + j] v
+    | none => []
+  (nv 100 [] cls ++ vs).mapM fun (p, c) => do pure (← subLoc l p, c)
+
+/-- [class.cdtor]/3: a conversion of a pointer to the object at `l` of class `cls` to a pointer to a
+virtual base class `b` of it, or a base class of one: the construction of `cls` and of each of its base
+classes derived from `b` has begun and their destruction has not ended, as their records say
+(`checkVirtual`). -/
+def checkVirtualAll (l : Loc) (cls b : Lookup.ClassId) : M Unit := do
+  let L := (← get).layouts
+  checkVirtual l cls true
+  for (s, c) in ← baseSubobjects l cls do
+    if c != b && derivesFrom L 1000 c b && ((L.cls? c).map (·.dynamic)).getD false then checkVirtual s c true
+
+/-- The path of base-specifiers `p` from class `cls` passes through a virtual one. -/
+def crossesVirtual (L : Layouts) : Lookup.ClassId → List Nat → Bool
+  | _, [] => false
+  | cls, k :: p => match L.cls? cls with
+    | some c => c.isVirtualSlot k || match c.members[k]? with
+      | some (.classT b) => crossesVirtual L b p
+      | _ => false
+    | none => false
+
+/-- The subobject reached from the one at `l`, of class `cls`, by the path of base-specifiers `p`
+(`stepTo` at each). -/
+def stepsTo (l : Loc) (cls : Lookup.ClassId) (ptr : Bool) : List Nat → M Loc
+  | [] => pure l
+  | k :: p => do
+    let l' ← stepTo l cls k ptr
+    let L := (← get).layouts
+    match (L.cls? cls).bind (·.members[k]?) with
+    | some (.classT b) => stepsTo l' b ptr p
+    | _ => pure l'
 
 /-- [I] The value of a bit-field of width `w` and type `ty` that a store gives it
 ([expr.assign]/7, [dcl.init.general]/16, implementation-defined when it cannot represent the
@@ -561,13 +656,14 @@ def ptrOrder (L : Layouts) (root : Ty) (p q : Ptr) : Option Bool :=
   let general : Option Bool := match objectPath p, objectPath q with
     | some a, some b =>
       -- not where the members are of a union, nor between a base class subobject, which is not
-      -- a member, and a member
+      -- a member, and a member (a virtual base class subobject neither, after the members)
       let pos := (common a b).length
       match L.typeAt root (common a b) with
       | .classT id =>
         match L.cls? id with
         | some c =>
-          if c.isUnion || a.getD pos c.bases < c.bases || b.getD pos c.bases < c.bases then none else firstLess a b
+          let notMember (k : Nat) : Bool := k < c.bases || k ≥ c.members.length
+          if c.isUnion || notMember (a.getD pos c.bases) || notMember (b.getD pos c.bases) then none else firstLess a b
         | none => firstLess a b
       | _ => firstLess a b
     | _, _ => none
@@ -694,7 +790,7 @@ def destroyAll (fuel : Nat) (c : Ctx) (allocs : List Nat) : M Unit :=
 made for its class ([class.dtor]/13, `DtorPlan`): its destructor's body with `this` pointing to
 it, then the subobjects the plan lists, in its order. A complete object of array type: its
 elements in the reverse order of their construction ([class.dtor]/13). -/
-def destroyObj (fuel : Nat) (c : Ctx) (loc : Loc) (ty : Ty) : M Unit :=
+def destroyObj (fuel : Nat) (c : Ctx) (loc : Loc) (ty : Ty) (complete : Bool := true) : M Unit :=
   match fuel with
   | 0 => stop (.limit "evaluation nested too deeply")
   | fuel + 1 =>
@@ -707,8 +803,9 @@ def destroyObj (fuel : Nat) (c : Ctx) (loc : Loc) (ty : Ty) : M Unit :=
       match c.prog.dtors.find? (·.cls == id) with
       | none => pure ()
       | some plan => do
-        -- [class.cdtor]/4: during its destruction the object's dynamic type is its class
-        plan.dynamic.forM fun q => setDyn { loc with path := loc.path ++ q } (some (.dyn id .destroying q))
+        -- [class.cdtor]/4: during its destruction the object's dynamic type is its class, also in its
+        -- virtual base class subobjects
+        (plan.dynamic ++ plan.vdynamic).forM fun q => do setDyn (← subLoc loc q) (some (.dyn id .destroying q))
         match plan.body with
         | some f =>
           match c.prog.def? f with
@@ -719,9 +816,11 @@ def destroyObj (fuel : Nat) (c : Ctx) (loc : Loc) (ty : Ty) : M Unit :=
             modify fun s => { s with reads := before.reads, writes := before.writes }
           | none => stop (.internal "no definition of the destructor")
         | none => pure ()
-        plan.parts.forM fun (p, cls) => destroyObj fuel c { loc with path := loc.path ++ p } (.classT cls)
+        plan.parts.forM fun (p, cls) => destroyObj fuel c { loc with path := loc.path ++ p } (.classT cls) (!plan.subParts.contains p)
+        -- [class.dtor]/13: the virtual base class subobjects last, by the most derived object's destructor
+        if complete then plan.vparts.forM fun (p, cls) => do destroyObj fuel c (← subLoc loc p) (.classT cls) false
         -- its destruction is over, and with it the record of its dynamic type ([basic.life]/1)
-        plan.dynamic.forM fun q => setDyn { loc with path := loc.path ++ q } none
+        (plan.dynamic ++ (if complete then plan.vdynamic else [])).forM fun q => do setDyn (← subLoc loc q) none
     | _ => pure ()
 
 def evalL (fuel : Nat) (c : Ctx) (e : TExpr) : M Loc :=
@@ -776,7 +875,7 @@ def evalL (fuel : Nat) (c : Ctx) (e : TExpr) : M Loc :=
       -- [expr.ref]/10: the object expression designates an object of its class
       if (← get).layouts.typeAt a.ty loc.path != .classT cls then
         ub "[expr.ref]/10" "member access through a glvalue that does not designate an object of the class"
-      else pure { loc with path := loc.path ++ [k] }
+      else stepTo loc cls k false
     | .base cls k obj => do
       -- [dcl.init.ref]/5: the base class subobject of the object, which need not be within its
       -- lifetime ([basic.life]/8)
@@ -784,7 +883,7 @@ def evalL (fuel : Nat) (c : Ctx) (e : TExpr) : M Loc :=
       let a ← getAlloc loc.alloc
       if (← get).layouts.typeAt a.ty loc.path != .classT cls then
         ub "[dcl.init.ref]/5, [defns.undefined]" "the base class subobject of a glvalue that does not designate an object of the derived class"
-      else pure { loc with path := loc.path ++ [k] }
+      else stepTo loc cls k false
     | .memAccess cls obj mp => do
       -- [expr.mptr.oper]/4: E1 is sequenced before E2
       let loc ← evalL fuel c obj
@@ -907,7 +1006,14 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
         let L := (← get).layouts
         if L.typeAt a.ty path != .classT cls then
           ub "[conv.ptr]/3, [defns.undefined]" "a pointer that does not point to an object of the derived class converted to a base class"
-        else pure (.ptr (ptrTo L a.ty ai (path ++ n)))
+        else do
+          -- to a virtual base class or a base class of one: [conv.ptr]/3, [class.cdtor]/3
+          let tgt := L.typeAt a.ty (L.canon a.ty (path ++ n))
+          match tgt with
+          | .classT b => if crossesVirtual L cls n then checkVirtualAll { alloc := ai, path := path } cls b else pure ()
+          | _ => pure ()
+          let l ← stepsTo { alloc := ai, path := path } cls true n
+          pure (.ptr (ptrTo L a.ty ai l.path))
       | _, _, _ => stop (.limit "a pointer past the end of an object converted to a pointer to a base class is not modelled")
     | .downcast cls n e => do
       -- [expr.static.cast]/10: to the object of the derived class whose base class subobject at the
@@ -1023,6 +1129,10 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
       | t => pure (zeroOf t)
     | .inThis .. => stop (.internal "a default member initializer outside an initialization")
     | .setDynamic .. => stop (.internal "a step of construction outside an initialization")
+    -- the assignment of a base class subobject by an implicitly-defined assignment operator, which
+    -- does not assign its virtual base class subobjects (`TFun.vbody`, policy `VBaseAssign.once`)
+    | .asBase (e@(.mcall ..)) => invoke fuel c e none false
+    | .asBase .. => stop (.internal "the initialization of a base class subobject outside an initialization")
     | .var .. | .deref .. | .assign .. | .compound .. | .strLit .. | .temp .. | .member .. | .memAccess .. | .activate ..
     | .base .. =>
       stop (.internal "lvalue used as a prvalue")
@@ -1047,18 +1157,30 @@ def evalInto (fuel : Nat) (c : Ctx) (e : TExpr) (loc : Loc) : M Unit :=
     | .call .. | .mcall .. => do
       let _ ← invoke fuel c e (some loc)
     -- a step of a constructor: the object's dynamic type is now its class, in this phase
-    | .setDynamic cls ph qs => qs.forM fun q => setDyn { loc with path := loc.path ++ q } (some (.dyn cls ph q))
-    | .ctor _ f args o =>
-      match c.prog.def? f with
-      | none => stop (.internal "no definition of the constructor")
-      | some f => do
-        -- [class.ctor.general]/5: the constructor initializes the object, `this` pointing to it
-        let ps ← evalParams fuel c o f args
-        let self ← addrOf loc
-        let before ← get
-        let _ ← call fuel c f ps (.ptr self) none (some loc)
-        modify fun s => { s with reads := before.reads, writes := before.writes }
+    | .setDynamic cls ph qs => qs.forM fun q => do setDyn (← subLoc loc q) (some (.dyn cls ph q))
+    | .ctor _ f args o => ctorInto fuel c f args o loc true
+    -- the initialization of a base class subobject of a class with a virtual base class: its
+    -- constructor runs as that of a base class subobject, and zero-initialization reaches its
+    -- non-virtual part ([class.base.init]/7, [dcl.init.general]/6)
+    | .asBase (.ctor _ f args o) => ctorInto fuel c f args o loc false
+    | .asBase (.zero ty) => do storeVal loc (.obj (zeroListS (← get).layouts 1000 true ty))
+    | .asBase e => evalInto fuel c e loc
     | _ => do storeVal loc (← evalR fuel c e)
+
+/-- [class.ctor.general]/5: the constructor `f` initializes the object at `loc`, `this` pointing to it,
+as the constructor of a most derived object (`complete`) or of a base class subobject. -/
+def ctorInto (fuel : Nat) (c : Ctx) (f : Lookup.FunId) (args : List TExpr) (o : Seq) (loc : Loc) (complete : Bool) : M Unit :=
+  match fuel with
+  | 0 => stop (.limit "evaluation nested too deeply")
+  | fuel + 1 =>
+    match c.prog.def? f with
+    | none => stop (.internal "no definition of the constructor")
+    | some f => do
+      let ps ← evalParams fuel c o f args
+      let self ← addrOf loc
+      let before ← get
+      let _ ← call fuel c f ps (.ptr self) none (some loc) complete
+      modify fun s => { s with reads := before.reads, writes := before.writes }
 
 /-- The initializations of the subobjects of the object at `loc`, in order. -/
 def initList (fuel : Nat) (c : Ctx) (loc : Loc) : List (List Nat × TExpr) → M Unit
@@ -1067,12 +1189,12 @@ def initList (fuel : Nat) (c : Ctx) (loc : Loc) : List (List Nat × TExpr) → M
     match fuel with
     | 0 => stop (.limit "evaluation nested too deeply")
     | fuel + 1 => do
-      let target := { loc with path := loc.path ++ path }
+      let target ← subLoc loc path
       match e with
       | .inThis p x => do
         -- [expr.prim.this]/5: in a default member initializer, `this` points to the object
         -- whose member it initializes
-        let self ← addrOf { loc with path := loc.path ++ p }
+        let self ← addrOf (← subLoc loc p)
         initSub fuel { c with this := .ptr self } target x
       | _ => initSub fuel c target e
       initList fuel c loc rest
@@ -1092,7 +1214,7 @@ def initSub (fuel : Nat) (c : Ctx) (loc : Loc) (e : TExpr) : M Unit :=
 
 /-- A call, [expr.call]: of a function, or of a member function for the object a glvalue
 designates; a function returning a class initializes `result`. -/
-def invoke (fuel : Nat) (c : Ctx) (e : TExpr) (result : Option Loc) : M Val :=
+def invoke (fuel : Nat) (c : Ctx) (e : TExpr) (result : Option Loc) (complete : Bool := true) : M Val :=
   match fuel with
   | 0 => stop (.limit "evaluation nested too deeply")
   | fuel + 1 =>
@@ -1188,7 +1310,7 @@ def invoke (fuel : Nat) (c : Ctx) (e : TExpr) (result : Option Loc) : M Val :=
             let p ← addrOf { loc with path := thisPath }
             let ps ← if argsFirst then pure early else evalParams fuel c o f args
             let before ← get
-            let r ← call fuel c f ps (.ptr p) result
+            let r ← call fuel c f ps (.ptr p) result none complete
             modify fun s => { s with reads := before.reads, writes := before.writes }
             -- [class.virtual]/9: a covariant result converted to the return type of the function
             -- selected, a pointer (or a reference) to a base class `n` hops up ([conv.ptr]/3)
@@ -1207,7 +1329,7 @@ def invoke (fuel : Nat) (c : Ctx) (e : TExpr) (result : Option Loc) : M Val :=
 
 /-- Function call, [expr.call]: the body runs with the parameters, already initialized. -/
 def call (fuel : Nat) (c : Ctx) (f : TFun) (params : List Nat) (this : Val) (result : Option Loc)
-    (obj : Option Loc := none) : M Val :=
+    (obj : Option Loc := none) (complete : Bool := true) : M Val :=
   match fuel with
   | 0 => stop (.limit "evaluation nested too deeply")
   | fuel + 1 => do
@@ -1217,9 +1339,16 @@ def call (fuel : Nat) (c : Ctx) (f : TFun) (params : List Nat) (this : Val) (res
     -- a constructor first initializes its object, each initialization a full-expression
     -- ([class.base.init]/7, /15)
     match obj with
-    | some o => f.inits.forM fun i => fullExprD fuel c (initList fuel c' o [i])
+    | some o => do
+      -- [class.base.init]/7, /15: the virtual base class subobjects first, by the constructor of the
+      -- most derived object only; a delegating constructor's target runs as it does
+      if complete then f.vinits.forM fun i => fullExprD fuel c (initList fuel c' o [i])
+      let inits := if f.delegates && !complete then f.inits.map fun (p, e) => (p, TExpr.asBase e) else f.inits
+      inits.forM fun i => fullExprD fuel c (initList fuel c' o [i])
     | none => pure ()
-    let (flow, _) ← execBlock fuel c' f.body
+    -- an implicit assignment's virtual base class subobjects, for the object assigned only
+    -- (`TFun.vbody`)
+    let (flow, _) ← execBlock fuel c' (if complete then f.vbody ++ f.body else f.body)
     -- [expr.call]/7: the parameters semantic analysis did not give to the full-expression
     kill ((f.paramsAtEnd.zip params).filterMap fun (atEnd, p) => if atEnd then none else some p)
     match flow with

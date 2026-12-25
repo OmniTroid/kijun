@@ -33,6 +33,8 @@ structure Opts where
   dialect : String := "standard"
   /-- The order of the evaluations the draft leaves open (`Cxx.Policy`): `ltr` or `rtl`. -/
   order : String := "ltr"
+  /-- How often an implicit assignment assigns a virtual base class subobject (`Cxx.Policy`): `each` or `once`. -/
+  vbaseAssign : String := "each"
   file : Option String := none
 
 def parseArgs : List String → Opts → Except String Opts
@@ -42,6 +44,7 @@ def parseArgs : List String → Opts → Except String Opts
   | "--answers" :: f :: r, o => parseArgs r { o with answers := some f }
   | "--dialect" :: n :: r, o => parseArgs r { o with dialect := n }
   | "--order" :: n :: r, o => parseArgs r { o with order := n }
+  | "--vbase-assign" :: n :: r, o => parseArgs r { o with vbaseAssign := n }
   | a :: r, o =>
     if a.startsWith "-" then .error s!"unknown option {a}"
     else if o.file.isSome then .error "more than one input file"
@@ -50,6 +53,7 @@ def parseArgs : List String → Opts → Except String Opts
 def usage : String :=
   "usage: kijunref (pp | pp-tokens | pp-full | tokens | run | events | lex | lex-full | catalogue | floats) [--dialect standard|clang|gcc|msvc]\n" ++
   "              [--order ltr|rtl] (run: the order of evaluations the draft leaves open)\n" ++
+  "              [--vbase-assign each|once] (run: how often an implicit assignment assigns a virtual base)\n" ++
   "              (events: the event log of phase 7, one event a line, then the functions)\n" ++
   "              [-I dir]... [--predef file] [--answers file] FILE"
 
@@ -150,6 +154,8 @@ def main (args : List String) : IO UInt32 := do
         | (do IO.eprintln s!"unknown dialect '{o.dialect}'"; return 2)
       let some order := Cxx.Order.byName o.order
         | (do IO.eprintln s!"unknown order '{o.order}'"; return 2)
+      let some vbaseAssign := Cxx.VBaseAssign.byName o.vbaseAssign
+        | (do IO.eprintln s!"unknown virtual base assignment '{o.vbaseAssign}'"; return 2)
       if mode == "lex" || mode == "lex-full" then
         -- [lex.phases]/1, phase 1: a UTF-8 file shall be well-formed
         let some src ← ioFS.read path
@@ -175,7 +181,7 @@ def main (args : List String) : IO UInt32 := do
           if mode == "events" then
             -- the event log of phase 7 (`Sema/Lookup.lean`), one event a line
             let t := Cxx.Target.lp64
-            match (do Cxx.translateWithLog t dialect (← Cxx.Lex.convert t dialect r.tokens) { order := order }) with
+            match (do Cxx.translateWithLog t dialect (← Cxx.Lex.convert t dialect r.tokens) { order := order, vbaseAssign := vbaseAssign }) with
             | .error e =>
               if Cxx.isNotYet e then IO.eprintln s!"not in the reference yet: {e}"; return 4
               else IO.eprintln s!"ill-formed: {e}"; return 1
@@ -187,7 +193,7 @@ def main (args : List String) : IO UInt32 := do
             let t := Cxx.Target.lp64
             let result : Except String Cxx.Eval.Result := do
               let ts ← Cxx.Lex.convert t dialect r.tokens
-              let prog ← Cxx.translate t dialect ts { order := order }
+              let prog ← Cxx.translate t dialect ts { order := order, vbaseAssign := vbaseAssign }
               pure (Cxx.Eval.run t prog)
             -- the program's output goes to stdout, the outcome line to stderr
             match result with

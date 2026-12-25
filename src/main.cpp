@@ -256,6 +256,13 @@ int main(int argc, char** argv) {
       else if (strcmp(o, "rtl") == 0) policy.order = Order::RightToLeft;
       else bad = true;
     }
+    // how often an implicit assignment assigns a virtual base class subobject (formal/Cxx/Policy.lean)
+    else if (strcmp(a, "--vbase-assign") == 0 && more) {
+      const char* o = argv[++i];
+      if (strcmp(o, "each") == 0) policy.vbaseAssign = VBaseAssign::EachBase;
+      else if (strcmp(o, "once") == 0) policy.vbaseAssign = VBaseAssign::Once;
+      else bad = true;
+    }
     else if (strcmp(a, "--answers") == 0 && more) bad = !readAnswers(argv[++i], cfg, arena);
     else if (strcmp(a, "--check-reuse") == 0 && runMode) checkReuse = true;
     else if (a[0] != '-' && !path) path = a;
@@ -265,6 +272,7 @@ int main(int argc, char** argv) {
     fprintf(stderr,
             "usage: kijun (lex | lex-full | pp-tokens | pp-full | tokens | run | events | floats) [--dialect standard|clang|gcc|msvc]\n"
             "           [--order ltr|rtl] (run: the order of evaluations the draft leaves open)\n"
+            "           [--vbase-assign each|once] (run: how often an implicit assignment assigns a virtual base)\n"
             "           (events: the event log of phase 7, one event a line, then the functions)\n"
             "           [--check-reuse] (run, events: check each reuse of a name's classification)\n"
             "           [-I dir]... [--predef file] [--answers file] FILE\n");

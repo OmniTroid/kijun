@@ -159,7 +159,7 @@ struct Machine {
   // The cells of a zero-initialized object ([dcl.init.general]/6): every scalar zero; in a union
   // the first member zero-initialized and active, the others without a value (zeroList in
   // Machine.lean).
-  void zeroCells(TypeId ty, Vec<Cell>& out, u32 fuel = 1000) const {
+  void zeroCells(TypeId ty, Vec<Cell>& out, u32 fuel = 1000, bool nv = false) const {
     if (fuel == 0) return;
     const Type& x = types[ty];
     if (x.kind == TyKind::Array) {
@@ -177,9 +177,14 @@ struct Machine {
         for (u32 k = 1; k < c->membersN; k++)
           for (u32 j = L.cellCount(types, L.member(*c, k)); j > 0; j--) out.push(Cell{false, Val()});
       } else {
-        // zero-initialization does not begin the lifetime of an object: no dynamic type yet
+        // zero-initialization does not begin the lifetime of an object: no dynamic type yet; a base
+        // class subobject's non-virtual part, and a most derived object's virtual base class
+        // subobjects too ([dcl.init.general]/6; zeroListS in Machine.lean)
         if (c->vptr) out.push(Cell{false, Val()});
-        for (u32 k = 0; k < c->membersN; k++) zeroCells(L.member(*c, k), out, fuel - 1);
+        for (u32 k = 0; k < c->membersN; k++)
+          if (!c->isVirtualSlot(k)) zeroCells(L.member(*c, k), out, fuel - 1, k < c->nbases);
+        if (!nv)
+          for (u32 j = 0; j < c->vbasesN; j++) zeroCells(types.classT(L.vbase(*c, j)), out, fuel - 1, true);
       }
     } else {
       out.push(Cell{true, zeroOf(ty)});
@@ -228,6 +233,13 @@ struct Machine {
         if (r.pathN < kMaxPath) r.path[r.pathN++] = owners[i];
         if (v.p.pathN < kMaxPath) v.p.path[v.p.pathN++] = owners[i];
       }
+      if (L.anyVirtual) {
+        u32 p[kMaxPath], pn;
+        if (L.canon(types, a.ty, r.path, r.pathN, p, pn, kMaxPath)) {
+          for (u32 q = 0; q < pn; q++) r.path[q] = p[q];
+          r.pathN = pn;
+        }
+      }
       Cell& x = cells[a.cellFrom + L.cellIndex(types, a.ty, r.path, r.pathN)];
       x = Cell{};
       if (end) continue;
@@ -245,6 +257,81 @@ struct Machine {
     for (u32 k = 0; k < c->nbases; k++)
       if (derivesFrom(types[L.member(*c, k)].cls, b, fuel - 1)) return true;
     return false;
+  }
+  // A conversion of a pointer (`ptr`) or a glvalue designating the object at `l` of class `cls` to a
+  // virtual base class of `cls`, or a base class of one: undefined unless the object is within its
+  // lifetime or its period of construction or destruction ([conv.ptr]/3, [basic.life]/7, /8), which the
+  // record of its dynamic type says; or before `cls`'s constructor has begun when a derived class's has
+  // ([class.cdtor]/3; checkVirtual in Machine.lean).
+  bool checkVirtual(const Loc& l, lookup::ClassId cls, bool ptr) {
+    lookup::ClassId d;
+    DynPhase ph;
+    Ptr q;
+    if (!allocs[l.alloc].live || !readDyn(l, d, ph, q)) {
+      if (ptr) return ub("[conv.ptr]/3, [basic.life]/7", "a pointer to an object outside its lifetime converted to a pointer to a virtual base class or a base class of one");
+      return ub("[basic.life]/8", "a glvalue for an object outside its lifetime converted to a virtual base class or a base class of one");
+    }
+    if (ph == DynPhase::Started && !(d == cls) && derivesFrom(d, cls))
+      return ub("[class.cdtor]/3", "a conversion to a virtual base class through a base class subobject whose construction has not started");
+    return true;
+  }
+  // The subobject reached from the one at `l`, of class `cls`, by its member or base class subobject `k`
+  // (stepTo in Machine.lean): through the place of a virtual base class, its subobject in the most
+  // derived object, for an object within its lifetime or its period of construction or destruction.
+  bool stepTo(const Loc& l, lookup::ClassId cls, u32 k, bool ptr, Loc& out) {
+    const ClassLayout* c = L.cls(cls);
+    if (c && (c->isVirtualSlot(k) || k >= c->membersN) && !checkVirtual(l, cls, ptr)) return false;
+    return extend(l, &k, 1, out);
+  }
+  // The path of base-specifiers `p` from class `cls` passes through a virtual one (crossesVirtual).
+  bool crossesVirtual(lookup::ClassId cls, const u32* p, u32 n) const {
+    for (u32 i = 0; i < n; i++) {
+      const ClassLayout* c = L.cls(cls);
+      if (!c || p[i] >= c->membersN) return false;
+      if (c->isVirtualSlot(p[i])) return true;
+      cls = types[L.member(*c, p[i])].cls;
+    }
+    return false;
+  }
+  // The base class subobjects of the object at `l` of class `cls`, with their classes: those of its
+  // non-virtual part, depth first, then its virtual base class subobjects and theirs (baseSubobjects).
+  void nvSubs(const Loc& l, lookup::ClassId cls, Vec<Loc>& locs, Vec<lookup::ClassId>& cs, u32 fuel) {
+    const ClassLayout* c = L.cls(cls);
+    if (!c || fuel == 0) return;
+    for (u32 k = 0; k < c->nbases; k++) {
+      if (c->isVirtualSlot(k)) continue;
+      Loc s;
+      if (!extend(l, &k, 1, s)) return;
+      locs.push(s);
+      cs.push(types[L.member(*c, k)].cls);
+      nvSubs(s, types[L.member(*c, k)].cls, locs, cs, fuel - 1);
+    }
+  }
+  // [class.cdtor]/3 (checkVirtualAll): a conversion of a pointer to the object at `l` of class `cls` to
+  // a pointer to a virtual base class `b` of it or a base class of one: the construction of `cls` and of
+  // each of its base classes derived from `b` has begun and their destruction has not ended.
+  bool checkVirtualAll(const Loc& l, lookup::ClassId cls, lookup::ClassId b) {
+    if (!checkVirtual(l, cls, true)) return false;
+    Vec<Loc> locs;
+    Vec<lookup::ClassId> cs;
+    nvSubs(l, cls, locs, cs, 100);
+    if (const ClassLayout* c = L.cls(cls))
+      for (u32 j = 0; j < c->vbasesN; j++) {
+        u32 k = c->membersN + j;
+        Loc s;
+        if (!extend(l, &k, 1, s)) break;
+        locs.push(s);
+        cs.push(L.vbase(*c, j));
+        nvSubs(s, L.vbase(*c, j), locs, cs, 100);
+      }
+    bool good = true;
+    for (u32 i = 0; i < locs.n && good; i++) {
+      const ClassLayout* sc = L.cls(cs[i]);
+      if (!(cs[i] == b) && derivesFrom(cs[i], b) && sc && sc->dynamic) good = checkVirtual(locs[i], cs[i], true);
+    }
+    free(locs.p);
+    free(cs.p);
+    return good;
   }
   // A new object: zero-initialized ([dcl.init.general]/5) or not initialized.
   u32 alloc(TypeId ty, bool zero) {
@@ -416,6 +503,14 @@ struct Machine {
     const ClassLayout* c = L.cls(types[at].cls);
     return c ? c->nbases : 0;
   }
+  // The number of members of the class of the subobject at the first `n` steps of `l`'s path (NONE
+  // for another type): after them come a most derived object's virtual base class subobjects.
+  u32 membersAt(const Loc& l, u32 n) const {
+    TypeId at = typeAt(allocs[l.alloc].ty, l.path, n);
+    if (types[at].kind != TyKind::Class) return NONE;
+    const ClassLayout* c = L.cls(types[at].cls);
+    return c ? c->membersN : NONE;
+  }
   // [class.union.general]/2: an access to a member of a union is to an object within its
   // lifetime only if the member is active ([basic.life]/8); reading the union's record of it is
   // part of the value computation (checkActive in Machine.lean).
@@ -466,6 +561,15 @@ struct Machine {
     out = base;
     if (out.pathN + m > kMaxPath) return stop("limit", "objects nested too deeply");
     for (u32 i = 0; i < m; i++) out.path[out.pathN++] = q[i];
+    // by its canonical path (subLoc in Machine.lean): a step through a virtual base class goes to the
+    // subobject of the most derived object
+    if (L.anyVirtual) {
+      u32 p[kMaxPath], n;
+      if (!L.canon(types, allocs[out.alloc].ty, out.path, out.pathN, p, n, kMaxPath))
+        return stop("limit", "objects nested too deeply");
+      for (u32 i = 0; i < n; i++) out.path[i] = p[i];
+      out.pathN = n;
+    }
     return true;
   }
   // The value of an object of the type with every scalar zero.
@@ -480,7 +584,7 @@ struct Machine {
   // The initializations of the subobjects of the object at `base`, in order. Each element's
   // initialization is sequenced before the next ([dcl.init.aggr]/8, [dcl.init.list]/4);
   // `fresh` starts the accesses of each anew, for the initialization of a declared object.
-  bool initList(const Loc& base, u32 from, u32 n, bool fresh) {
+  bool initList(const Loc& base, u32 from, u32 n, bool fresh, bool asBase = false) {
     for (u32 i = 0; i < n; i++) {
       const TInit in = prog.inits[from + i];
       Loc target;
@@ -497,7 +601,7 @@ struct Machine {
         good = initSub(target, x.a);
         thisVal = saved;
       } else {
-        good = initSub(target, in.e);
+        good = initSub(target, in.e, asBase);
       }
       if (!good) return false;
       if (fresh) {
@@ -508,23 +612,59 @@ struct Machine {
     return true;
   }
   // Initialize the object at `l` from `e`: in place for a class, else with its value.
-  bool initSub(const Loc& l, u32 e) {
+  bool initSub(const Loc& l, u32 e, bool asBase = false) {
     if (l.alloc >= allocs.n) return internal("bad allocation");
     // initializing a member of a union begins its lifetime ([basic.life]/2, [dcl.init.aggr]/6)
     for (u32 i = 0; i < l.pathN; i++)
       if (unionAt(l, i)) setActive(l, i, l.path[i]);
     TypeId at = typeAt(allocs[l.alloc].ty, l.path, l.pathN);
-    if (types[at].kind == TyKind::Class) return evalInto(e, l);
+    if (types[at].kind == TyKind::Class) return evalInto(e, l, asBase);
     Val v;
     return evalR(e, Val(), Val(), v) && storeVal(l, v);
   }
+  // [class.ctor.general]/5: the constructor initializes the object at `l`, `this` pointing to it, as
+  // the constructor of a most derived object (`complete`) or of a base class subobject (ctorInto).
+  bool ctorInto(const TExpr& x, const Loc& l, bool complete) {
+    const TFun* f = prog.def(x.fn);
+    if (!f) return internal("no definition of the constructor");
+    Vec<u32> params;
+    bool good = initParams(x, f, params);
+    if (good) {
+      Vec<u64> r0, w0;
+      for (u32 i = 0; i < reads.n; i++) r0.push(reads[i]);
+      for (u32 i = 0; i < writes.n; i++) w0.push(writes[i]);
+      Val unused;
+      good = call(f, params, ptrVal(addrOf(l)), nullptr, unused, &l, complete);
+      free(reads.p);
+      free(writes.p);
+      reads = r0;
+      writes = w0;
+    } else {
+      endParams(params);
+    }
+    free(params.p);
+    return good;
+  }
   // Initialize the object at `l` with the prvalue `e` of class type: the object is the result
   // object of `e` ([dcl.init.general]/16, [basic.lval]/5).
-  bool evalInto(u32 e, const Loc& l) {
+  bool evalInto(u32 e, const Loc& l, bool asBase = false) {
     Depth d(*this);
     if (!d.ok) return false;
     const TExpr& x = prog.exprs[e];
+    // the initialization of a base class subobject of a class with a virtual base class: its
+    // constructor runs as that of a base class subobject, and zero-initialization reaches its
+    // non-virtual part ([class.base.init]/7, [dcl.init.general]/6; TExpr.asBase)
+    if (asBase && x.kind == TK::Ctor) return ctorInto(x, l, false);
+    if (asBase && x.kind == TK::Zero) {
+      Val v;
+      v.kind = VK::Obj;
+      v.objFrom = objCells.n;
+      zeroCells(static_cast<TypeId>(x.value), objCells, 1000, true);
+      v.objN = objCells.n - v.objFrom;
+      return storeVal(l, v);
+    }
     switch (x.kind) {
+      case TK::AsBase: return evalInto(x.a, l, true);
       case TK::Build:
         // zero-initialized, then the values written in element order ([dcl.init.aggr]/8)
         return storeVal(l, zeroObj(static_cast<TypeId>(x.value))) && initList(l, x.argsFrom, x.argsN, false);
@@ -540,28 +680,7 @@ struct Machine {
       }
       // a step of a constructor: the object's dynamic type is now its class, in this phase
       case TK::SetDynamic: setDyn(l, x.cls, static_cast<DynPhase>(x.op), prog.args.p + x.argsFrom, x.argsN); return true;
-      case TK::Ctor: {
-        const TFun* f = prog.def(x.fn);
-        if (!f) return internal("no definition of the constructor");
-        // [class.ctor.general]/5: the constructor initializes the object, `this` pointing to it
-        Vec<u32> params;
-        bool good = initParams(x, f, params);
-        if (good) {
-          Vec<u64> r0, w0;
-          for (u32 i = 0; i < reads.n; i++) r0.push(reads[i]);
-          for (u32 i = 0; i < writes.n; i++) w0.push(writes[i]);
-          Val unused;
-          good = call(f, params, ptrVal(addrOf(l)), nullptr, unused, &l);
-          free(reads.p);
-          free(writes.p);
-          reads = r0;
-          writes = w0;
-        } else {
-          endParams(params);
-        }
-        free(params.p);
-        return good;
-      }
+      case TK::Ctor: return ctorInto(x, l, true);
       default: break;
     }
     Val v;
@@ -633,7 +752,7 @@ struct Machine {
   // made for its class ([class.dtor]/13, DtorInfo): its destructor's body with `this` pointing to
   // it, then the subobjects the plan lists, in its order. A complete object of array type: its
   // elements in the reverse order of their construction ([class.dtor]/13).
-  bool destroyObj(const Loc& l, TypeId ty) {
+  bool destroyObj(const Loc& l, TypeId ty, bool complete = true) {
     Depth d(*this);
     if (!d.ok) return false;
     if (types[ty].kind == TyKind::Array) {
@@ -645,17 +764,19 @@ struct Machine {
       }
       return true;
     }
-    return types[ty].kind != TyKind::Class || destroyClass(l, types[ty].cls);
+    return types[ty].kind != TyKind::Class || destroyClass(l, types[ty].cls, complete);
   }
-  bool destroyClass(const Loc& l, lookup::ClassId cls) {
+  bool destroyClass(const Loc& l, lookup::ClassId cls, bool complete = true) {
     Depth d(*this);
     if (!d.ok) return false;
     const DtorInfo* plan = nullptr;
     for (u32 i = 0; i < prog.dtors.n && !plan; i++)
       if (prog.dtors[i].cls == cls) plan = &prog.dtors[i];
     if (!plan) return true;
-    // [class.cdtor]/4: during its destruction the object's dynamic type is its class
+    // [class.cdtor]/4: during its destruction the object's dynamic type is its class, also in its virtual
+    // base class subobjects
     if (plan->ownersN > 0) setDyn(l, cls, DynPhase::Destroying, prog.args.p + plan->ownersFrom, plan->ownersN);
+    if (plan->vownersN > 0) setDyn(l, cls, DynPhase::Destroying, prog.args.p + plan->vownersFrom, plan->vownersN);
     if (plan->body.v != NONE) {
       const TFun* f = prog.def(plan->body);
       if (!f) return internal("no definition of the destructor");
@@ -674,10 +795,17 @@ struct Machine {
     for (u32 i = 0; i < plan->partsN; i++) {
       const DtorPart& part = prog.dtorParts[plan->partsFrom + i];
       Loc m;
-      if (!extend(l, prog.paths.p + part.pathFrom, part.pathN, m) || !destroyClass(m, part.cls)) return false;
+      if (!extend(l, prog.paths.p + part.pathFrom, part.pathN, m) || !destroyClass(m, part.cls, !part.sub)) return false;
+    }
+    // [class.dtor]/13: the virtual base class subobjects last, by the most derived object's destructor
+    for (u32 i = 0; complete && i < plan->vpartsN; i++) {
+      const DtorPart& part = prog.dtorParts[plan->vpartsFrom + i];
+      Loc m;
+      if (!extend(l, prog.paths.p + part.pathFrom, part.pathN, m) || !destroyClass(m, part.cls, false)) return false;
     }
     // its destruction is over, and with it the record of its dynamic type ([basic.life]/1)
     if (plan->ownersN > 0) setDyn(l, cls, DynPhase::Destroying, prog.args.p + plan->ownersFrom, plan->ownersN, true);
+    if (complete && plan->vownersN > 0) setDyn(l, cls, DynPhase::Destroying, prog.args.p + plan->vownersFrom, plan->vownersN, true);
     return true;
   }
   // Destroy the objects of the allocations, the last first, and end their lifetimes.
@@ -921,8 +1049,9 @@ struct Machine {
     for (u32 i = 0; i < a.pathN && i < b.pathN; i++)
       if (a.path[i] != b.path[i]) {
         // not where the members are of a union, nor between a base class subobject, which is
-        // not a member, and a member
+        // not a member, and a member (a virtual base class subobject neither, after the members)
         if (unionAt(a, i) || a.path[i] < basesAt(a, i) || b.path[i] < basesAt(a, i)) return false;
+        if (a.path[i] >= membersAt(a, i) || b.path[i] >= membersAt(a, i)) return false;
         less = a.path[i] < b.path[i];
         return true;
       }
@@ -1115,7 +1244,9 @@ struct Machine {
         if (types[at].kind != TyKind::Class || types[at].cls != x.cls)
           return ub("[expr.ref]/10", "member access through a glvalue that does not designate an object of the class");
         if (l.pathN >= kMaxPath) return internal("subobjects nested too deeply");
-        l.path[l.pathN++] = static_cast<u32>(x.value2);
+        Loc nl;
+        if (!stepTo(l, x.cls, static_cast<u32>(x.value2), false, nl)) return false;
+        l = nl;
         return true;
       }
       case TK::Base: {
@@ -1127,7 +1258,9 @@ struct Machine {
           return ub("[dcl.init.ref]/5, [defns.undefined]",
                     "the base class subobject of a glvalue that does not designate an object of the derived class");
         if (l.pathN >= kMaxPath) return internal("subobjects nested too deeply");
-        l.path[l.pathN++] = static_cast<u32>(x.value2);
+        Loc nl;
+        if (!stepTo(l, x.cls, static_cast<u32>(x.value2), false, nl)) return false;
+        l = nl;
         return true;
       }
       case TK::MemAccess: {
@@ -1249,9 +1382,21 @@ struct Machine {
         if (types[at].kind != TyKind::Class || types[at].cls != x.cls)
           return ub("[conv.ptr]/3, [defns.undefined]",
                     "a pointer that does not point to an object of the derived class converted to a base class");
+        // to a virtual base class or a base class of one: [conv.ptr]/3, [class.cdtor]/3
+        if (crossesVirtual(x.cls, prog.args.p + x.argsFrom, x.argsN)) {
+          Loc tgt;
+          if (!extend(l, prog.args.p + x.argsFrom, x.argsN, tgt)) return false;
+          TypeId bt = typeAt(allocs[tgt.alloc].ty, tgt.path, tgt.pathN);
+          if (types[bt].kind == TyKind::Class && !checkVirtualAll(l, x.cls, types[bt].cls)) return false;
+        }
+        lookup::ClassId cls = x.cls;
         for (u32 i = 0; i < x.argsN; i++) {
-          if (l.pathN >= kMaxPath) return internal("subobjects nested too deeply");
-          l.path[l.pathN++] = prog.args[x.argsFrom + i];
+          u32 k = prog.args[x.argsFrom + i];
+          Loc nl;
+          if (!stepTo(l, cls, k, true, nl)) return false;
+          const ClassLayout* c = L.cls(cls);
+          cls = c && k < c->membersN ? types[L.member(*c, k)].cls : cls;
+          l = nl;
         }
         out = ptrVal(addrOf(l));
         return true;
@@ -1478,6 +1623,11 @@ struct Machine {
       case TK::ThisPtr: out = thisVal; return true;
       case TK::Ctor: return noResult();
       case TK::SetDynamic: return internal("a step of construction outside an initialization");
+      // the assignment of a base class subobject by an implicitly-defined assignment operator, which
+      // does not assign its virtual base class subobjects (TFun.vbody, policy VBaseAssign::Once)
+      case TK::AsBase:
+        if (prog.exprs[x.a].kind == TK::MCall) return invoke(x.a, nullptr, out, false);
+        return internal("the initialization of a base class subobject outside an initialization");
       default:
         return internal("lvalue used as a prvalue");
     }
@@ -1485,7 +1635,7 @@ struct Machine {
 
   // A call, [expr.call]: of a function, or of a member function for the object a glvalue
   // designates; a function returning a class initializes `*result`.
-  bool invoke(u32 e, const Loc* result, Val& out) {
+  bool invoke(u32 e, const Loc* result, Val& out, bool complete = true) {
     Depth d(*this);
     if (!d.ok) return false;
     const TExpr x = prog.exprs[e];
@@ -1639,7 +1789,7 @@ struct Machine {
       Vec<u64> r0, w0;
       for (u32 i = 0; i < reads.n; i++) r0.push(reads[i]);
       for (u32 i = 0; i < writes.n; i++) w0.push(writes[i]);
-      good = call(f, params, self, result, out);
+      good = call(f, params, self, result, out, nullptr, complete);
       free(reads.p);
       free(writes.p);
       reads = r0;
@@ -1669,7 +1819,7 @@ struct Machine {
   // Function call, [expr.call]: the body runs with the parameters, already initialized.
   // `obj`: for a constructor, the object it initializes before its body.
   bool call(const TFun* f, const Vec<u32>& params, const Val& self, const Loc* result, Val& out,
-            const Loc* obj = nullptr) {
+            const Loc* obj = nullptr, bool complete = true) {
     Depth d(*this);
     if (!d.ok) return false;
     if (!tick()) return false;
@@ -1689,8 +1839,14 @@ struct Machine {
     // ([class.base.init]/7, /15)
     if (obj) {
       Loc o = *obj;
-      for (u32 i = 0; i < f->initN && good; i++) good = full([&] { return initList(o, f->initFrom + i, 1, false); });
+      // [class.base.init]/7, /15: the virtual base class subobjects first, by the constructor of the most
+      // derived object only; a delegating constructor's target runs as it does
+      for (u32 i = 0; complete && i < f->vinitN && good; i++) good = full([&] { return initList(o, f->vinitFrom + i, 1, false); });
+      bool asBase = f->delegates && !complete;
+      for (u32 i = 0; i < f->initN && good; i++) good = full([&] { return initList(o, f->initFrom + i, 1, false, asBase); });
     }
+    // an implicit assignment's virtual base class subobjects, for the object assigned only (TFun.vbody)
+    if (good && complete && f->vbodyN > 0) good = execBlock(f->vbodyFrom, f->vbodyN, flow, ret);
     if (good) good = execBlock(f->bodyFrom, f->bodyN, flow, ret);
     thisVal = savedThis;
     hasResult = savedHas;

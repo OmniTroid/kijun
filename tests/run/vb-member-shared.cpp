@@ -1,5 +1,5 @@
-// expect: not in the reference yet
-// [class.mi]/4, /6: virtual base classes are not in the reference yet
+// expect: exit 0
+// [class.mi]/4, /6: one V subobject in a D, so d.v names one member ([class.member.lookup]/8)
 struct V { int v; };
 struct A : virtual V { };
 struct B : virtual V { };

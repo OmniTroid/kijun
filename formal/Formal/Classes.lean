@@ -154,20 +154,19 @@ theorem fold_bases_align_pos (L : Layouts) :
 
 /-- [class.pre]/7 (note): a complete object of class type has nonzero size. -/
 theorem classLayout_size_pos (t : Target) (L : Layouts) (id : Lookup.ClassId) (fs : List Field) (std : Bool)
-    (bases : List Lookup.ClassId) (pod : Bool) (dyn : Bool) : 1 ≤ (classLayout t L id fs std bases pod dyn).size := by
-  simp only [classLayout]
-  exact Nat.le_trans (Nat.le_max_right _ 1) (alignUp_ge _ _)
+    (bases : List Lookup.ClassId) (pod : Bool) (dyn : Bool) (vb : List Nat) :
+    1 ≤ (classLayout t L id fs std bases pod dyn vb).size := by
+  have h : ∀ x a, 1 ≤ alignUp (max x 1) a := fun x a => Nat.le_trans (Nat.le_max_right _ 1) (alignUp_ge _ _)
+  exact h _ _
 
 /-- [expr.sizeof]/2: the size includes the padding for an array of the class: it is a
 multiple of the alignment. -/
 theorem classLayout_size_dvd (t : Target) (L : Layouts) (id : Lookup.ClassId) (fs : List Field) (std : Bool)
-    (bases : List Lookup.ClassId) (pod : Bool) (dyn : Bool) :
-    (classLayout t L id fs std bases pod dyn).align ∣ (classLayout t L id fs std bases pod dyn).size := by
-  simp only [classLayout]
-  apply alignUp_dvd
-  apply fold_align_pos
-  apply fold_bases_align_pos
-  split <;> (try split) <;> simp
+    (bases : List Lookup.ClassId) (pod : Bool) (dyn : Bool) (vb : List Nat) :
+    (classLayout t L id fs std bases pod dyn vb).align ∣ (classLayout t L id fs std bases pod dyn vb).size := by
+  have h : ∀ x a, max 1 a ∣ alignUp (max x 1) (max 1 a) := fun x a =>
+    alignUp_dvd _ _ (Nat.lt_of_lt_of_le Nat.zero_lt_one (Nat.le_max_left 1 a))
+  exact h _ _
 
 /-- The order on paths is antisymmetric: if the first difference makes `a` the smaller,
 it makes `b` the larger ([expr.rel]/5 needs the two results to agree). -/

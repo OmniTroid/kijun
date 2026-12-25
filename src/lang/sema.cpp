@@ -114,7 +114,7 @@ void Layouts::cellBits(const Types& types, TypeId ty, u32 base, Vec<u32>& w, Vec
     loc.push(base);
   }
 }
-void Layouts::cellVariant(const Types& types, TypeId ty, Vec<u8>& out) const {
+void Layouts::cellVariant(const Types& types, TypeId ty, Vec<u8>& out, bool nv) const {
   const Type& x = types[ty];
   if (x.kind == TyKind::Array) {
     for (u32 i = 0; i < x.bound; i++) cellVariant(types, x.inner, out);
@@ -125,11 +125,91 @@ void Layouts::cellVariant(const Types& types, TypeId ty, Vec<u8>& out) const {
       for (u32 i = 0; i < c->cellsN; i++) out.push(1);
     } else {
       if (c->vptr) out.push(0);
-      for (u32 k = 0; k < c->membersN; k++) cellVariant(types, member(*c, k), out);
+      for (u32 k = 0; k < c->membersN; k++) {
+        if (c->isVirtualSlot(k)) continue;
+        cellVariant(types, member(*c, k), out, k < c->nbases);
+      }
+      // a most derived object's virtual base class subobjects (cellVariantS in Types.lean)
+      if (!nv)
+        for (u32 j = 0; j < c->vbasesN; j++)
+          cellVariant(const_cast<Types&>(types), const_cast<Types&>(types).classT(vbase(*c, j)), out, true);
     }
   } else {
     out.push(0);
   }
+}
+// The number of cells of member `k` of an object of class `c` (Layouts.memberCells).
+u32 Layouts::memberCells(const Types& types, const ClassLayout& c, u32 k) const {
+  TypeId t = member(c, k);
+  if (k < c.nbases) {
+    if (c.isVirtualSlot(k)) return 0;
+    const ClassLayout* b = cls(types[t].cls);
+    return b ? b->nvCellsN() : 0;
+  }
+  return cellCount(types, t);
+}
+// The canonical path (Layouts.canon in Types.lean): a step through the place of a virtual base class
+// among a class's bases, or through the index of one of its virtual base classes after its members, goes
+// to that virtual base class subobject of the most derived object containing the subobject.
+bool Layouts::canon(const Types& types, TypeId root, const u32* path, u32 n, u32* out, u32& outN, u32 cap) const {
+  outN = 0;
+  u32 md = 0;          // the length of the path of the most derived object containing the current one
+  TypeId mdTy = root, ty = root;
+  for (u32 i = 0; i < n; i++) {
+    const Type& x = types[ty];
+    u32 k = path[i];
+    if (x.kind == TyKind::Array) {
+      if (outN == cap) return false;
+      out[outN++] = k;
+      md = outN;
+      ty = mdTy = x.inner;
+      continue;
+    }
+    if (x.kind != TyKind::Class) {
+      for (; i < n; i++) {
+        if (outN == cap) return false;
+        out[outN++] = path[i];
+      }
+      return true;
+    }
+    const ClassLayout* c = cls(x.cls);
+    lookup::ClassId v{};
+    if (c && c->isVirtualSlot(k)) v = types[member(*c, k)].cls;
+    else if (c && k >= c->membersN && k - c->membersN < c->vbasesN) v = vbase(*c, k - c->membersN);
+    if (c && v.v != NONE) {
+      const ClassLayout* m = types[mdTy].kind == TyKind::Class ? cls(types[mdTy].cls) : nullptr;
+      u32 j = NONE;
+      for (u32 q = 0; m && q < m->vbasesN && j == NONE; q++)
+        if (vbase(*m, q) == v) j = q;
+      if (j == NONE) {
+        for (; i < n; i++) {
+          if (outN == cap) return false;
+          out[outN++] = path[i];
+        }
+        return true;
+      }
+      outN = md;
+      if (outN == cap) return false;
+      out[outN++] = m->membersN + j;
+      ty = const_cast<Types&>(types).classT(v);
+      continue;
+    }
+    if (!c) {
+      for (; i < n; i++) {
+        if (outN == cap) return false;
+        out[outN++] = path[i];
+      }
+      return true;
+    }
+    if (outN == cap) return false;
+    out[outN++] = k;
+    ty = k < c->membersN ? member(*c, k) : const_cast<Types&>(types).basic(Basic::Void);
+    if (k >= c->nbases) {
+      md = outN;
+      mdTy = ty;
+    }
+  }
+  return true;
 }
 // The empty class subobjects of an object of the type, by offset and class, shifted by `at`
 // (Layouts.emptiesOf in Types.lean).
@@ -156,7 +236,10 @@ TypeId Layouts::typeAt(const Types& types, TypeId ty, const u32* path, u32 n) co
     } else if (x.kind == TyKind::Class) {
       const ClassLayout* c = cls(x.cls);
       if (!c) return ty;
-      ty = path[i] < c->membersN ? member(*c, path[i]) : const_cast<Types&>(types).basic(Basic::Void);
+      if (path[i] >= c->membersN && path[i] - c->membersN < c->vbasesN)
+        ty = const_cast<Types&>(types).classT(vbase(*c, path[i] - c->membersN));
+      else
+        ty = path[i] < c->membersN ? member(*c, path[i]) : const_cast<Types&>(types).basic(Basic::Void);
     } else {
       return ty;
     }
@@ -173,9 +256,21 @@ u32 Layouts::cellIndex(const Types& types, TypeId ty, const u32* path, u32 n) co
       ty = x.inner;
     } else if (x.kind == TyKind::Class) {
       const ClassLayout* c = cls(x.cls);
-      if (!c || path[i] >= c->membersN) return r;
+      if (!c) return r;
+      if (path[i] >= c->membersN) {
+        // a virtual base class subobject of a most derived object, after its non-virtual part
+        u32 j = path[i] - c->membersN;
+        if (j >= c->vbasesN) return r;
+        r += c->nvCellsN();
+        for (u32 q = 0; q < j; q++) {
+          const ClassLayout* v = cls(vbase(*c, q));
+          r += v ? v->nvCellsN() : 0;
+        }
+        ty = const_cast<Types&>(types).classT(vbase(*c, j));
+        continue;
+      }
       if (c->isUnion || c->vptr) r++;   // the record of the active member, or of the dynamic type
-      for (u32 k = 0; k < path[i]; k++) r += cellCount(types, member(*c, k));
+      for (u32 k = 0; k < path[i]; k++) r += memberCells(types, *c, k);
       ty = member(*c, path[i]);
     } else {
       return r;
@@ -195,7 +290,14 @@ u64 Layouts::offsetOf(const Target& t, const Types& types, TypeId ty, const u32*
       ty = x.inner;
     } else if (x.kind == TyKind::Class) {
       const ClassLayout* c = cls(x.cls);
-      if (!c || path[i] >= c->membersN) return r;
+      if (!c) return r;
+      if (path[i] >= c->membersN) {
+        u32 j = path[i] - c->membersN;
+        if (j >= c->vbasesN) return r;
+        r += vbaseOffs[c->vbasesFrom + j];
+        ty = const_cast<Types&>(types).classT(vbase(*c, j));
+        continue;
+      }
       r += offsets[c->membersFrom + path[i]];
       ty = member(*c, path[i]);
     } else {
@@ -372,6 +474,8 @@ struct MemberInfo {
   // The base class subobject, with an empty name and the access of the base-specifier
   // ([class.derived.general]/2).
   bool base = false;
+  // The place of a virtual base class among the bases ([class.mi]/4; MemberInfo.virt).
+  bool virt = false;
 };
 // A non-static member function ([class.mfct]); `c` is its cv-qualifier-seq.
 struct MethodInfo {
@@ -502,6 +606,13 @@ struct ClassInfo {
   // The paths of its subobjects that record the dynamic type, those with a virtual table pointer of
   // their own, in Sema::ownerData, each its length then its steps (ClassInfo.owners)
   u32 ownersFrom = 0, ownersN = 0;
+  // Its virtual base classes in the order of their initialization, in Sema::vinitData
+  // (ClassInfo.vinit); and the records of the dynamic type in its virtual base class subobjects, in
+  // Sema::ownerData (ClassInfo.vowners).
+  u32 vinitFrom = 0, vinitN = 0;
+  u32 vownersFrom = 0, vownersN = 0;
+  u64 virtMask = 0;   // its base-specifiers that are virtual (ClassInfo.virtualBases)
+  bool isVirtualBase(u32 k) const { return k < 64 && ((virtMask >> k) & 1); }
 };
 // An enumerator of a member enumeration, with the access of its member-declaration.
 struct EnumMember {
@@ -3445,6 +3556,10 @@ struct Sema {
           if (down || up) {
             if (!cv) return err("a cast cannot remove const here");
             TypeId d = types[down ? x.ty : pr.ty].inner, b = types[down ? pr.ty : x.ty].inner;
+            // [expr.static.cast]/10: not from a virtual base class or a base class of one; in C-style
+            // notation too ([expr.cast]/4 converts only from a non-virtual base class)
+            if (down && View(*this).transitivelyVirtual(types[d].cls, types[b].cls))
+              return err("a cast to a derived class from a virtual base class or a base class of one");
             BasePath n;
             if (!basePath(types[d].cls, types[b].cls, n)) return false;
             if (!anyAcc && !baseOk(types[b].cls, types[d].cls)) return err("the base class is inaccessible here");
@@ -3467,6 +3582,9 @@ struct Sema {
             // [expr.static.cast]/2: an lvalue of a base class to a reference to a derived class
             if (!r.lvalue) return err("this cast to a reference type is not in the reference yet");
             if (r.c && !c) return err("a cast cannot remove const here");
+            // /2: not from a virtual base class or a base class of one
+            if (View(*this).transitivelyVirtual(types[t].cls, types[r.ty].cls))
+              return err("a cast to a derived class from a virtual base class or a base class of one");
             BasePath n;
             if (!basePath(types[t].cls, types[r.ty].cls, n)) return false;
             if (!anyAcc && !baseOk(types[r.ty].cls, types[t].cls)) return err("the base class is inaccessible here");
@@ -4163,8 +4281,6 @@ struct Sema {
   bool elabClass(const ClassDef& d, u32 fuel = 100000) {
     if (fuel == 0) return err("classes nested too deeply");
     line = d.line;
-    for (u32 i = 0; i < d.nbases; i++)
-      if (d.baseVirtual[i]) return err("virtual base classes are not in the reference yet");
     // [basic.def.odr]/2: one definition in a translation unit
     for (u32 i = 0; i < classes.n; i++)
       if (classes[i].id == d.id) return err("redefinition of a class");
@@ -4469,6 +4585,22 @@ struct Sema {
     // [class.virtual]/1: a polymorphic class, which has a virtual function, its own or a base class's
     bool poly = bvN > 0 || dtorVirtual;
     for (u32 j = mFrom; j < methodInfos.n; j++) poly |= methodInfos[j].virt;
+    // [class.mi]/4, [class.base.init]/15: its virtual base classes in the order of their initialization,
+    // [I] each once the depth-first traversal has left it (ClassInfo.vinit)
+    u32 vinitFrom = vinitData.n;
+    for (u32 k = 0; k < d.nbases; k++) {
+      auto add = [&](ClassId v) {
+        for (u32 i = vinitFrom; i < vinitData.n; i++)
+          if (vinitData[i] == v) return;
+        vinitData.push(v);
+      };
+      const ClassInfo* bi = classById(d.bases[k]);
+      for (u32 i = 0; bi && i < bi->vinitN; i++) add(vinitData[bi->vinitFrom + i]);
+      if (d.baseVirtual[k]) add(d.bases[k]);
+    }
+    u32 vinitN = vinitData.n - vinitFrom;
+    // virtual functions in a class with a virtual base class are not in the reference yet
+    if (poly && vinitN > 0) return err("a virtual function in a class with a virtual base class is not in the reference yet");
     // assignment operators ([over.assign], [class.copy.assign]): those the class declares
     auto isCopyParam = [&](TypeId pt) { return pt == cty || (types[pt].kind == TyKind::Ref && types[pt].inner == cty); };
     u32 nAssign = 0;
@@ -4506,12 +4638,25 @@ struct Sema {
     for (u32 i = 0; i < d.nbases; i++) {
       MemberDecl bm{Str("", 0), false, types.classT(d.bases[i]), d.baseAccess[i], d.line, NONE, false};
       bm.base = true;
+      bm.virt = d.baseVirtual[i];
       ms.push(bm);
     }
+    // [special]/7: the virtual base classes are potentially constructed subobjects too (a class with a
+    // virtual base class is not abstract in the subset); the places of the direct ones stand for them
+    // among the members (pcs in Elab.lean)
+    auto vbaseDecl = [&](u32 i) {
+      MemberDecl vm{Str("", 0), false, types.classT(vinitData[vinitFrom + i]), Access::Public, d.line, NONE, false};
+      vm.base = true;
+      return vm;
+    };
     for (u32 k = 0; k < d.n; k++) ms.push(ast.members[d.from + k]);
     u32 nb = d.nbases;
     ClassInfo ci{d.id, memberInfos.n, ms.n, true, false, true, true};
     ci.isUnion = d.isUnion;
+    ci.vinitFrom = vinitFrom;
+    ci.vinitN = vinitN;
+    for (u32 k = 0; k < d.nbases && k < 64; k++)
+      if (d.baseVirtual[k]) ci.virtMask |= u64(1) << k;
     ci.mFrom = mFrom;
     ci.mN = d.methodsN - nUser - nDtor - nAssign;
     // [class.dtor]/8: trivial if not user-provided and the members' are
@@ -4528,13 +4673,14 @@ struct Sema {
     // members and bit-fields of the class and its base classes all declared in one class, and no
     // base class of a type of the set M of the class
     // [class.prop]/2: no virtual functions either; a dynamic class is not POD (Itanium C++ ABI 1.1)
-    bool standard = !poly, sameAccess = true, pod = d.nbases == 0 && !poly;
+    bool standard = !poly && vinitN == 0, sameAccess = true, pod = d.nbases == 0 && !poly;
     for (u32 k = 0; k < ms.n; k++) {
       const MemberDecl& m = ms[k];
       MemberInfo mi{m.name, m.ty, m.c || arrayConst(m.ty), m.access};
       mi.hasInit = m.init != NONE;
       mi.anon = m.anon;
       mi.base = m.base;
+      mi.virt = m.virt;
       bool ref = types[m.ty].kind == TyKind::Ref;
       if (k > nb && mi.access != ms[nb].access) standard = sameAccess = false;
       if (ref) standard = pod = false;
@@ -4554,6 +4700,11 @@ struct Sema {
       for (u32 j = 0, named = 0; j < fields.n && !m.base; j++)
         if (fields[j].named && named++ == k - nb) mi.width = fields[j].width;
       memberInfos.push(mi);
+    }
+    for (u32 i = 0; i < vinitN; i++) {
+      MemberInfo vi{Str("", 0), types.classT(vinitData[vinitFrom + i]), false, Access::Public};
+      vi.base = true;
+      if (defaultDeleted(vi.ty) || defaultUnusable(d.id, vi)) ci.defaultDeleted = true;
     }
     if (d.nbases > 0) {
       // the base classes, each once, and the set M of the class's first member; at most one base
@@ -4593,8 +4744,8 @@ struct Sema {
       free(mset.p);
       free(all.p);
     }
-    // [dcl.init.aggr]/1: no user-declared constructors, and no virtual functions
-    if (ci.userCtors || poly) ci.aggregate = false;
+    // [dcl.init.aggr]/1: no user-declared constructors, and no virtual functions or virtual base classes
+    if (ci.userCtors || poly || vinitN > 0) ci.aggregate = false;
     // [class.copy.ctor]/11: trivial if the members' copy constructors are; /10: deleted if a
     // member cannot be copied from a const object
     // for a union only a reference member would (/2.1, which [class.union.general]/4 excludes)
@@ -4602,17 +4753,18 @@ struct Sema {
     // member functions ([class.default.ctor]/2, [class.copy.ctor]/10, [class.dtor]/7); variant members
     // are excluded (a union member's class has a public, not deleted destructor here)
     bool subDtorUnusable = false;
-    for (u32 k = 0; k < ms.n && !d.isUnion; k++) {
-      if (ms[k].anon) continue;
-      const ClassInfo* mc = clsOf(scalarOf(ms[k].ty));
+    for (u32 k = 0; k < ms.n + vinitN && !d.isUnion; k++) {
+      MemberDecl mk = k < ms.n ? ms[k] : vbaseDecl(k - ms.n);
+      if (mk.anon) continue;
+      const ClassInfo* mc = clsOf(scalarOf(mk.ty));
       if (!mc) continue;
       ClassId mid = mc->id, sb = subBase, sd = subDerived;
         u32 savedAccess = access.n;
       access.push(d.id);
-      subBase = ms[k].base ? mid : ClassId{};
+      subBase = mk.base ? mid : ClassId{};
       subDerived = d.id;
       Diag dd;
-      TypeId mt = ms[k].ty;
+      TypeId mt = mk.ty;
       if (!attempt([&] { return dtorCheck(mt); }, dd)) subDtorUnusable = true;
       access.n = savedAccess;
       subBase = sb;
@@ -4631,13 +4783,14 @@ struct Sema {
     }
     auto copyOkFor = [&](bool pc, bool& okOut) {
       okOut = true;
-      for (u32 k = 0; k < ms.n; k++) {
-        const ClassInfo* mc = clsOf(scalarOf(ms[k].ty));
+      for (u32 k = 0; k < ms.n + vinitN; k++) {
+        MemberDecl mk = k < ms.n ? ms[k] : vbaseDecl(k - ms.n);
+        const ClassInfo* mc = clsOf(scalarOf(mk.ty));
         if (!mc) continue;
         ClassId mid = mc->id, sb = subBase, sd = subDerived;
         u32 savedAccess = access.n, v;
         access.push(d.id);
-        subBase = ms[k].base ? mid : ClassId{};
+        subBase = mk.base ? mid : ClassId{};
         subDerived = d.id;
         Diag dd;
         bool ok = attempt([&] { return copyFrom(mid, R{intLit(Basic::Int, 0), types.classT(mid), true, pc, false}, true, v); }, dd);
@@ -4659,8 +4812,8 @@ struct Sema {
     // subobject of a class type M (or array thereof) has a copy constructor whose first parameter is
     // of type `const M&`, else `X&`
     bool copyConst = true;
-    for (u32 k = 0; k < ms.n; k++) {
-      const ClassInfo* mc = clsOf(scalarOf(ms[k].ty));
+    for (u32 k = 0; k < ms.n + vinitN; k++) {
+      const ClassInfo* mc = clsOf(scalarOf(k < ms.n ? ms[k].ty : vbaseDecl(k - ms.n).ty));
       if (!mc) continue;
       TypeId want = types.ref(true, types.classT(mc->id));
       bool has = false;
@@ -4697,8 +4850,8 @@ struct Sema {
       const MethodDef& m = ast.methods[d.methodsFrom + k];
       if (m.ctor && isCopyParams(m)) userCopy = &m;
     }
-    // [class.copy.ctor]/12: and no virtual functions
-    ci.trivialCopy = !poly && membersTrivial && (!userCopy || userCopy->defaulted);
+    // [class.copy.ctor]/12: and no virtual functions or virtual base classes
+    ci.trivialCopy = !poly && vinitN == 0 && membersTrivial && (!userCopy || userCopy->defaulted);
     ci.cFrom = ctorInfos.n;
     for (u32 k = 0; k < d.methodsN; k++) {
       const MethodDef& m = ast.methods[d.methodsFrom + k];
@@ -4754,8 +4907,8 @@ struct Sema {
       access.n--;
       return false;
     }
-    // [class.copy.assign]/9: trivial only without virtual functions
-    if (poly) copyTriv = moveTriv = false;
+    // [class.copy.assign]/9: trivial only without virtual functions and virtual base classes
+    if (poly || vinitN > 0) copyTriv = moveTriv = false;
     ci.aFrom = assignInfos.n;
     for (u32 k = 0; k < d.methodsN; k++) {
       const MethodDef& m = ast.methods[d.methodsFrom + k];
@@ -4772,7 +4925,7 @@ struct Sema {
         }
         a.copy = true;
         a.deleted = del || (pc && !constForm);
-        a.inlined = triv && !poly;
+        a.inlined = triv && !poly && vinitN == 0;
       }
       assignInfos.push(a);
     }
@@ -4823,7 +4976,7 @@ struct Sema {
     if (ci.userDefault) ci.constDefault = true;
     // [class.default.ctor]/3: trivial when not user-provided nor deleted, with no default member
     // initializer and the members' trivial
-    ci.trivialDefault = !ci.userDefault && !ci.defaultDeleted && inlineDefault && !poly;
+    ci.trivialDefault = !ci.userDefault && !ci.defaultDeleted && inlineDefault && !poly && vinitN == 0;
     for (u32 k = 0; k < ms.n; k++) {
       const MemberDecl& m = ms[k];
       if (m.init != NONE) ci.trivialDefault = false;
@@ -4868,18 +5021,57 @@ struct Sema {
     u32 rep = NONE;
     bool inRun = false;
     bool baseEmpty = true;
-    // Itanium C++ ABI 2.4 (classLayout, baseStep in Types.lean): a dynamic class whose first dynamic
-    // base, its primary base, shares that base's virtual table pointer at offset 0; one without a
-    // primary base has one of its own there (size and alignment 8), the record of the dynamic type in
-    // its first cell (ClassLayout.vptr)
+    // [class.mi]/4, /6: its virtual base classes, direct and indirect, in inheritance graph order
+    // (nvPart in Types.lean)
+    Vec<ClassId> vbs;
+    auto addV = [&](ClassId v) {
+      for (u32 i = 0; i < vbs.n; i++)
+        if (vbs[i] == v) return;
+      vbs.push(v);
+    };
+    for (u32 k = 0; k < d.nbases; k++) {
+      if (d.baseVirtual[k]) addV(d.bases[k]);
+      const ClassLayout* b = L.cls(d.bases[k]);
+      for (u32 j = 0; b && j < b->vbasesN; j++) addV(L.vbase(*b, j));
+    }
+    // Itanium C++ ABI 2.4 (classLayout, baseStep in Types.lean): a dynamic class (polymorphic, or with a
+    // virtual base class) whose first dynamic non-virtual base, its primary base, shares that base's
+    // virtual table pointer at offset 0; one without a primary base has one of its own there (size and
+    // alignment 8), the record of the dynamic type in its first cell (ClassLayout.vptr), which a nearly
+    // empty virtual base class chosen as its primary base shares (I-2b)
+    bool dynamic = poly || vbs.n > 0;
     u32 primary = NONE;
-    for (u32 k = 0; k < d.nbases && poly && primary == NONE; k++)
-      if (L.cls(d.bases[k])->dynamic) primary = k;
-    cl.dynamic = poly;
-    cl.vptr = poly && primary == NONE;
+    for (u32 k = 0; k < d.nbases && dynamic && primary == NONE; k++)
+      if (!d.baseVirtual[k] && L.cls(d.bases[k])->dynamic) primary = k;
+    ClassId primaryV{};
+    if (dynamic && primary == NONE) {
+      // the primary bases of its base classes (I-2b: indirect primary bases)
+      Vec<ClassId> bcl, indirect;
+      for (u32 k = 0; k < d.nbases; k++) baseClassesOf(d.bases[k], bcl);
+      for (u32 i = 0; i < bcl.n; i++) {
+        ClassId p = primaryOfLayout(bcl[i]);
+        if (p.v != NONE) indirect.push(p);
+      }
+      ClassId first{};
+      for (u32 j = 0; j < vbs.n && primaryV.v == NONE; j++) {
+        if (!L.cls(vbs[j])->nearlyEmpty) continue;
+        if (first.v == NONE) first = vbs[j];
+        bool ind = false;
+        for (u32 i = 0; i < indirect.n; i++) ind |= indirect[i] == vbs[j];
+        if (!ind) primaryV = vbs[j];
+      }
+      if (primaryV.v == NONE) primaryV = first;
+      free(bcl.p);
+      free(indirect.p);
+    }
+    cl.dynamic = dynamic;
+    cl.vptr = dynamic && primary == NONE;
     cl.nbases = d.nbases;
     cl.primary = primary;
+    cl.primaryV = primaryV;
     cl.hasBase = d.nbases > 0;
+    for (u32 k = 0; k < d.nbases && k < 64; k++)
+      if (d.baseVirtual[k]) cl.virtMask |= u64(1) << k;
     u64 ds = 0, sz0 = 0;
     if (cl.vptr) {
       cells.push(types.classT(d.id));
@@ -4888,58 +5080,72 @@ struct Sema {
       cur = 64;
       cl.align = 8;
       ds = sz0 = 8;
+      // a primary virtual base class at offset 0, with its empty class subobjects
+      if (const ClassLayout* p = primaryV.v != NONE ? L.cls(primaryV) : nullptr)
+        for (u32 i = 0; i < p->nvEmptiesN(); i++) {
+          eo.push(L.emptyOff[p->emptiesFrom + i]);
+          ec.push(L.emptyCls[p->emptiesFrom + i]);
+        }
     }
-    // Policy (target, the Itanium C++ ABI; [class.derived.general]/5, [intro.object]/10): the primary
-    // base first, at offset 0, then the other bases in declaration order: an empty one at offset 0
-    // unless a subobject of its type is there, otherwise, like one that is not empty, at the data size
-    // so far aligned for it, moved on by its alignment while one of its empty class subobjects would
-    // be at the address of another of the same class; one that is not empty extends the data size to
-    // its end, so the next component may use the tail padding of a base that is not POD
-    u64 boff[ClassDef::maxBases];
-    for (u32 step = 0; step < d.nbases; step++) {
-      u32 k = primary == NONE ? step : step == 0 ? primary : step <= primary ? step - 1 : step;
-      const ClassLayout* b = L.cls(d.bases[k]);
-      TypeId bt = types.classT(d.bases[k]);
-      Vec<u64> mo;
-      Vec<ClassId> mc;
-      L.emptiesOf(t, types, bt, 0, mo, mc);
+    // Policy (target, the Itanium C++ ABI; [class.derived.general]/5, [intro.object]/10): a base class
+    // subobject (its non-virtual part: nvsize, nvalign and its empty class subobjects there) that is
+    // empty goes at offset 0 unless a subobject of its type is there, otherwise, like one that is not
+    // empty, at the data size so far aligned for it, moved on by its alignment while one of its empty
+    // class subobjects would be at the address of another of the same class; one that is not empty
+    // extends the data size to its end, so the next component may use the tail padding of a base that is
+    // not POD (baseStep)
+    auto placeBase = [&](ClassId bid, u64& dsz, u64& al, u64& sz) -> u64 {
+      const ClassLayout* b = L.cls(bid);
+      u32 eFrom = b->emptiesFrom, eN = b->nvEmptiesN();
       auto clashAt = [&](u64 o) {
-        for (u32 i = 0; i < mo.n; i++)
+        for (u32 i = 0; i < eN; i++)
           for (u32 j = 0; j < eo.n; j++)
-            if (eo[j] == o + mo[i] && ec[j] == mc[i]) return true;
+            if (eo[j] == o + L.emptyOff[eFrom + i] && ec[j] == L.emptyCls[eFrom + i]) return true;
         return false;
       };
       u64 o = 0;
       if (!b->empty || clashAt(0)) {
-        o = alignUp(ds, b->align);
+        o = alignUp(dsz, b->nvAlign());
         for (u32 fuel = eo.n + 1; fuel > 0; fuel--) {
           if (!clashAt(o)) break;
-          o += b->align;
+          o += b->nvAlign();
         }
       }
-      for (u32 i = 0; i < mo.n; i++) {
-        eo.push(o + mo[i]);
-        ec.push(mc[i]);
+      for (u32 i = 0; i < eN; i++) {
+        eo.push(o + L.emptyOff[eFrom + i]);
+        ec.push(L.emptyCls[eFrom + i]);
       }
-      free(mo.p);
-      free(mc.p);
-      boff[k] = o;
-      if (b->align > cl.align) cl.align = b->align;
+      if (b->nvAlign() > al) al = b->nvAlign();
       if (b->empty) {
-        if (o + b->size > sz0) sz0 = o + b->size;
+        if (o + b->size > sz) sz = o + b->size;
       } else {
-        ds = o + b->dsize;
-        if (ds > sz0) sz0 = ds;
-        baseEmpty = false;
+        dsz = o + b->dsize;
+        if (dsz > sz) sz = dsz;
       }
+      return o;
+    };
+    // the primary base first, at offset 0, then the other non-virtual bases in declaration order
+    u64 boff[ClassDef::maxBases] = {};
+    for (u32 step = 0; step < d.nbases; step++) {
+      u32 k = primary == NONE ? step : step == 0 ? primary : step <= primary ? step - 1 : step;
+      if (d.baseVirtual[k]) continue;
+      boff[k] = placeBase(d.bases[k], ds, cl.align, sz0);
+      if (!L.cls(d.bases[k])->empty) baseEmpty = false;
     }
     for (u32 k = 0; k < d.nbases; k++) {
       TypeId bt = types.classT(d.bases[k]);
       L.memberTys.push(bt);
       L.offsets.push(boff[k]);
       L.memberWidths.push(0);
-      L.cellTypes(types, bt, cells);
-      L.cellBits(types, bt, bw.n, bw, bl);
+      if (d.baseVirtual[k]) continue;
+      // a base class subobject has the cells of its class's non-virtual part (ClassLayout.nvCells)
+      const ClassLayout* b = L.cls(d.bases[k]);
+      u32 base = bw.n;
+      for (u32 i = 0; i < b->nvCellsN(); i++) {
+        cells.push(L.cellTys[b->cellsFrom + i]);
+        bw.push(L.bitW[b->bitsFrom + i]);
+        bl.push(L.bitLoc[b->bitsFrom + i] + base);
+      }
     }
     if (d.nbases > 0 || cl.vptr) cur = ds * 8;
     if (d.isUnion) {
@@ -5034,7 +5240,7 @@ struct Sema {
     }
     // Itanium empty class: no named member, no unnamed bit-field of nonzero width, no base class
     // that is not empty, and not dynamic
-    cl.empty = baseEmpty && !poly;
+    cl.empty = baseEmpty && !dynamic;
     for (u32 k = 0; k < fields.n; k++)
       if (fields[k].named || fields[k].width != 0) cl.empty = false;
     if (d.isUnion) {
@@ -5044,9 +5250,69 @@ struct Sema {
     }
     free(fields.p);
     u64 bytes = (cur + 7) / 8;
-    u64 big = bytes > sz0 ? bytes : sz0;
-    cl.size = alignUp(big > 0 ? big : 1, cl.align);
+    u64 big = bytes > sz0 ? bytes : sz0;   // the non-virtual size
+    // III (vbaseAlloc in Types.lean): the virtual base class subobjects of a most derived object; one
+    // that is the primary base of a subobject before it in inheritance graph order is at that
+    // subobject's address, the others placed in inheritance graph order as non-virtual bases
+    Vec<GraphNode> top;
+    {
+      Vec<ClassId> seen;
+      top.push(GraphNode{d.id, ClassId{}, 0});
+      for (u32 k = 0; k < d.nbases; k++) {
+        if (d.baseVirtual[k]) {
+          bool dup = false;
+          for (u32 i = 0; i < seen.n; i++) dup |= seen[i] == d.bases[k];
+          if (dup) continue;
+          seen.push(d.bases[k]);
+          graphOrderOf(d.bases[k], d.bases[k], 0, seen, top);
+        } else {
+          graphOrderOf(d.bases[k], ClassId{}, boff[k], seen, top);
+        }
+      }
+      free(seen.p);
+    }
+    auto holderOf = [&](ClassId v) -> int {
+      for (u32 i = 0; i < top.n; i++) {
+        ClassId p = top[i].cls == d.id ? primaryV : L.cls(top[i].cls)->primaryV;
+        if (p.v != NONE && p == v) return (int)i;
+      }
+      return -1;
+    };
+    u64 alC = cl.align, szC = big, dsC = bytes;
+    Vec<u64> voff;
+    u32 eoN = eo.n;
+    for (u32 j = 0; j < vbs.n; j++) voff.push(holderOf(vbs[j]) < 0 ? placeBase(vbs[j], dsC, alC, szC) : 0);
+    eo.n = ec.n = eoN;   // the non-virtual part's empty class subobjects; those of the others below
+    for (u32 j = 0; j < vbs.n; j++) {
+      // the offset of a virtual base class at a subobject's address: that subobject's
+      ClassId v = vbs[j];
+      u64 o = 0;
+      for (u32 fuel = 1000; fuel > 0; fuel--) {
+        int h = holderOf(v);
+        if (h < 0) {
+          for (u32 q = 0; q < vbs.n; q++)
+            if (vbs[q] == v) o += voff[q];
+          break;
+        }
+        o += top[h].off;
+        if (top[h].cont.v == NONE) break;
+        v = top[h].cont;
+      }
+      voff[j] = o;
+    }
+    free(top.p);
+    cl.nvalign = cl.align;
+    cl.align = alC > 1 ? alC : 1;
+    cl.size = alignUp(szC > 0 ? szC : 1, cl.align);
     cl.dsize = d.isUnion ? cl.size : pod ? cl.size : big;
+    cl.nearlyEmpty = dynamic && cl.dsize == 8;
+    cl.vbasesFrom = L.vbaseIds.n;
+    cl.vbasesN = vbs.n;
+    for (u32 j = 0; j < vbs.n; j++) {
+      L.vbaseIds.push(vbs[j]);
+      L.vbaseOffs.push(voff[j]);
+    }
+    if (vbs.n > 0) L.anyVirtual = true;
     cl.emptiesFrom = L.emptyOff.n;
     if (cl.empty) {
       L.emptyOff.push(0);
@@ -5056,6 +5322,27 @@ struct Sema {
       L.emptyOff.push(eo[i]);
       L.emptyCls.push(ec[i]);
     }
+    // the cells, bits and empty class subobjects of the virtual base class subobjects of a most derived
+    // object, after those of the non-virtual part
+    u32 nvBitsN = bw.n;
+    for (u32 j = 0; j < vbs.n; j++) {
+      const ClassLayout* v = L.cls(vbs[j]);
+      u32 base = bw.n;
+      for (u32 i = 0; i < v->nvCellsN(); i++) {
+        cells.push(L.cellTys[v->cellsFrom + i]);
+        bw.push(L.bitW[v->bitsFrom + i]);
+        bl.push(L.bitLoc[v->bitsFrom + i] + base);
+      }
+      cl.vcells += v->nvCellsN();
+      for (u32 i = 0; i < v->nvEmptiesN(); i++) {
+        L.emptyOff.push(voff[j] + L.emptyOff[v->emptiesFrom + i]);
+        L.emptyCls.push(L.emptyCls[v->emptiesFrom + i]);
+        cl.vempties++;
+      }
+    }
+    (void)nvBitsN;
+    free(voff.p);
+    free(vbs.p);
     cl.emptiesN = L.emptyOff.n - cl.emptiesFrom;
     free(eo.p);
     free(ec.p);
@@ -5129,11 +5416,21 @@ struct Sema {
     L.classes.push(cl);
     // the paths of its subobjects that record the dynamic type (ClassInfo.owners)
     ci.ownersFrom = ownerData.n;
-    if (ci.vN > 0) {
+    if (cl.dynamic) {
       BasePath pre;
       ownersOf(d.id, pre, ownerData);
     }
     ci.ownersN = ownerData.n - ci.ownersFrom;
+    // and of its virtual base class subobjects, by their paths through the index of each after the
+    // members (Layouts.ownersVirtual)
+    ci.vownersFrom = ownerData.n;
+    if (cl.dynamic)
+      for (u32 j = 0; j < cl.vbasesN; j++) {
+        BasePath pre;
+        pre.k[pre.n++] = cl.membersN + j;
+        ownersOf(L.vbase(cl, j), pre, ownerData);
+      }
+    ci.vownersN = ownerData.n - ci.vownersFrom;
     classes.push(ci);
     free(ms.p);
     free(baseV.p);
@@ -5173,14 +5470,33 @@ struct Sema {
     access.push(d.id);
     for (u32 k = 0; good && k < c.n; k++) {
       dynStep(c, Path(), k, inits);
+      // a base class subobject as one, without its virtual base class subobjects
+      if (mem(c, k).virt) continue;
       u32 m = un(TK::Member, src);
       prog.exprs[m].cls = d.id;
       prog.exprs[m].value2 = k;
       subBase = mem(c, k).base ? types[mem(c, k).ty].cls : ClassId{};
       subDerived = d.id;
+      u32 from = inits.n;
       good = copyElem(mem(c, k).ty, m, Path().with(k), inits, pc);
+      if (good && mem(c, k).base) asBaseInits(*clsOf(mem(c, k).ty), Path().with(k), inits, from);
     }
     if (good) dynStep(c, Path(), c.n, inits);
+    // /15: the virtual base class subobjects first, once, each from the corresponding one of the
+    // parameter, which only the most derived object's constructor initializes ([class.base.init]/7)
+    Vec<TInit> vinits;
+    if (good && prog.layouts.cls(c.id)->dynamic && c.vinitN > 0) vinits.push(at(Path(), setDyn(c, DynPhase::Started, true)));
+    for (u32 i = 0; good && i < c.vinitN; i++) {
+      ClassId v = vinitData[c.vinitFrom + i];
+      BasePath p;
+      if (!View(*this).virtualPath(d.id, v, p)) { good = err("internal: the path to a virtual base class"); break; }
+      subBase = v;
+      subDerived = d.id;
+      u32 from = vinits.n;
+      Path vp = Path().with(vbaseIndex(c, v));
+      good = copyElem(types.classT(v), toBase(d.id, p, src), vp, vinits, pc);
+      if (good) asBaseInits(*classById(v), vp, vinits, from);
+    }
     access.n = savedAccess;
     subBase = sb;
     subDerived = sd;
@@ -5190,10 +5506,14 @@ struct Sema {
       tf.initFrom = prog.inits.n;
       tf.initN = inits.n;
       for (u32 i = 0; i < inits.n; i++) prog.inits.push(inits[i]);
+      tf.vinitFrom = prog.inits.n;
+      tf.vinitN = vinits.n;
+      for (u32 i = 0; i < vinits.n; i++) prog.inits.push(vinits[i]);
       prog.funs.push(tf);
       defined.push(fn);
     }
     free(inits.p);
+    free(vinits.p);
     return good;
   }
   // The definition of a static data member at namespace scope ([class.static.data]/3, /4); mirrors
@@ -5373,38 +5693,75 @@ struct Sema {
     access.push(d.id);
     Vec<u32> es;
     bool good = true;
+    // policy ([class.copy.assign]/12, unspecified; VBaseAssign): with Once, a class with a virtual base
+    // class assigns its virtual base class subobjects once, first, for the object assigned only, and its
+    // direct non-virtual base class subobjects as base class subobjects, which do not
+    bool once = policy.vbaseAssign == VBaseAssign::Once && c.vinitN > 0;
+    auto asSub = [&](ClassId b, u32 from, Vec<u32>& xs) {
+      const ClassInfo* bi = b.v != NONE ? classById(b) : nullptr;
+      if (!once || !bi || bi->vinitN == 0) return;
+      for (u32 i = from; i < xs.n; i++) {
+        const TExpr& x = prog.exprs[xs[i]];
+        if (x.kind == TK::Deref && prog.exprs[x.a].kind == TK::MCall) prog.exprs[xs[i]].a = un(TK::AsBase, x.a);
+        else xs[i] = un(TK::AsBase, xs[i]);
+      }
+    };
     // in the context of the class, which assigns its base class subobject
     ClassId sb = subBase, sd = subDerived;
     for (u32 k = 0; good && k < c.n; k++) {
+      if (once && mem(c, k).virt) continue;
       bool mc = mem(c, k).c;
       u32 dm = un(TK::Member, self), sm = un(TK::Member, src);
       prog.exprs[dm].cls = prog.exprs[sm].cls = d.id;
       prog.exprs[dm].value2 = prog.exprs[sm].value2 = k;
       subBase = mem(c, k).base ? types[mem(c, k).ty].cls : ClassId{};
       subDerived = d.id;
+      u32 from = es.n;
       good = elemAssign(mem(c, k).ty, dm, sm, mc, mc || pc, a.move, es, 100);
+      if (good && mem(c, k).base) asSub(types[mem(c, k).ty].cls, from, es);
+    }
+    Vec<u32> ves;
+    for (u32 i = 0; good && once && i < c.vinitN; i++) {
+      ClassId v = vinitData[c.vinitFrom + i];
+      BasePath p;
+      if (!View(*this).virtualPath(d.id, v, p)) { good = err("internal: the path to a virtual base class"); break; }
+      subBase = v;
+      subDerived = d.id;
+      u32 from = ves.n;
+      good = elemAssign(types.classT(v), toBase(d.id, p, self), toBase(d.id, p, src), false, pc, a.move, ves, 100);
+      if (good) asSub(v, from, ves);
     }
     subBase = sb;
     subDerived = sd;
     access.n--;
     if (good) {
-      Vec<u32> body;
+      Vec<u32> body, vbody;
       for (u32 i = 0; i < es.n; i++) {
         u32 st = mkS(TS::Expr);
         prog.stmts[st].e = es[i];
         body.push(st);
+      }
+      for (u32 i = 0; i < ves.n; i++) {
+        u32 st = mkS(TS::Expr);
+        prog.stmts[st].e = ves[i];
+        vbody.push(st);
       }
       u32 ret = mkS(TS::Return);
       prog.stmts[ret].e = mk(TK::ThisPtr);
       body.push(ret);
       TFun tf{a.fn, types.ref(false, cty), prog.params.n, 1, prog.lists.n, body.n};
       for (u32 i = 0; i < body.n; i++) prog.lists.push(body[i]);
+      tf.vbodyFrom = prog.lists.n;
+      tf.vbodyN = vbody.n;
+      for (u32 i = 0; i < vbody.n; i++) prog.lists.push(vbody[i]);
       prog.params.push(TParam{pid, types.ref(pc, cty)});
       prog.funs.push(tf);
       defined.push(a.fn);
       free(body.p);
+      free(vbody.p);
     }
     free(es.p);
+    free(ves.p);
     return good;
   }
   // The copy of the subobject `x` (a glvalue of type `t`) into the subobject at `path`.
@@ -5608,14 +5965,20 @@ struct Sema {
       else id = declareVar(lookup::VarKey::mkParam(fn, k));
       if (good) prog.params.push(TParam{id, p.ty});
     }
-    Vec<TInit> inits;
-    if (good && ctor) good = ctorInitsOf(ci, memInitsFrom, memInitsN, inits);
+    Vec<TInit> inits, vinits;
+    bool delegates = false;
+    if (good && ctor) good = ctorInitsOf(ci, memInitsFrom, memInitsN, inits, vinits, delegates);
     if (good) {
       tf.initFrom = prog.inits.n;
       tf.initN = inits.n;
       for (u32 i = 0; i < inits.n; i++) prog.inits.push(inits[i]);
+      tf.vinitFrom = prog.inits.n;
+      tf.vinitN = vinits.n;
+      for (u32 i = 0; i < vinits.n; i++) prog.inits.push(vinits[i]);
+      tf.delegates = delegates;
     }
     free(inits.p);
+    free(vinits.p);
     Vec<u32> body;
     if (good) good = stmts(bodyFrom, bodyN, body);
     popScope(savedScope);
@@ -5831,7 +6194,7 @@ struct Sema {
   // default-initialization, zero where the object was zero-initialized first.
   // With `copyList` the object is copy-initialized from {} ([dcl.init.aggr]/6), where an
   // explicit default constructor is ill-formed ([over.match.ctor]/1).
-  bool dmiInits(TypeId ty, const Path& path, Vec<TInit>& out, bool copyList = false) {
+  bool dmiInits(TypeId ty, const Path& path, Vec<TInit>& out, bool copyList = false, bool sub = false) {
     if (isArray(ty)) {
       u32 before = out.n;
       if (!dmiInits(types[ty].inner, path.with(0), out, copyList)) return false;
@@ -5844,14 +6207,52 @@ struct Sema {
     if (!ci) return true;
     const ClassInfo c = *ci;
     // an aggregate copy-initialized from {} copy-initializes its members from {}
-    if (!c.userCtors) return members(c, path, out, copyList && c.aggregate);
+    if (!c.userCtors) return members(c, path, out, copyList && c.aggregate, sub);
     // default-initialization calls the default constructor, selected by overload resolution
     // with no arguments ([dcl.init.general]/7, [over.match.ctor]/1)
     u32 k;
     if (!defaultCtor(c, k)) return false;
     if (copyList && ctorAt(c, k).explicit_) return err("copy-list-initialization selects an explicit constructor");
-    if (ctorAt(c, k).inlined) return members(c, path, out);
+    if (ctorAt(c, k).inlined) return members(c, path, out, false, sub);
+    u32 from = out.n;
     out.push(at(path, ctorCall(c.id, ctorAt(c, k).fn, nullptr, 0)));
+    if (sub) asBaseInits(c, path, out, from);
+    return true;
+  }
+  // The initializations at the subobject's own path, from `out[from]` on, of a base class subobject of a
+  // class with a virtual base class run as those of a base class subobject (asBaseInits in Elab.lean).
+  void asBaseInits(const ClassInfo& c, const Path& path, Vec<TInit>& out, u32 from) {
+    if (c.vinitN == 0) return;
+    for (u32 i = from; i < out.n; i++) {
+      if (out[i].pathN != path.n) continue;
+      bool same = true;
+      for (u32 j = 0; j < path.n && same; j++) same = prog.paths[out[i].pathFrom + j] == path.p[j];
+      TK kd = prog.exprs[out[i].e].kind;
+      if (same && (kd == TK::Ctor || kd == TK::Zero)) out[i].e = un(TK::AsBase, out[i].e);
+    }
+  }
+  // The path of the virtual base class subobject of class `v` of a most derived object of class `c`
+  // (ClassInfo.vbasePath).
+  u32 vbaseIndex(const ClassInfo& c, ClassId v) const {
+    const ClassLayout* l = prog.layouts.cls(c.id);
+    for (u32 j = 0; l && j < l->vbasesN; j++)
+      if (prog.layouts.vbase(*l, j) == v) return l->membersN + j;
+    return l ? l->membersN : 0;
+  }
+  // The virtual base class subobjects of an object of class `c` at `path` that is a most derived object,
+  // each default-initialized as a base class subobject, which the class's constructor initializes
+  // ([class.base.init]/15; the vparts of dmiInits.members).
+  bool vbasesDefault(const ClassInfo& c, const Path& path, Vec<TInit>& out) {
+    for (u32 i = 0; i < c.vinitN; i++) {
+      ClassId v = vinitData[c.vinitFrom + i];
+      ClassId sb = subBase, sd = subDerived;
+      subBase = v;
+      subDerived = c.id;
+      bool good = dmiInits(types.classT(v), path.with(vbaseIndex(c, v)), out, false, true);
+      subBase = sb;
+      subDerived = sd;
+      if (!good) return false;
+    }
     return true;
   }
   // The steps of a constructor of a polymorphic class `c` that record the dynamic type of its object
@@ -5859,25 +6260,65 @@ struct Sema {
   // initialization of its subobject `k` (`k` = c.n after the last): its construction begun, before
   // its base class subobject is initialized ([class.base.init]/18), and the class itself, after that
   // and before the members.
-  u32 setDyn(const ClassInfo& c, DynPhase ph) {
+  u32 setDyn(const ClassInfo& c, DynPhase ph, bool withVirtual) {
     u32 e = mk(TK::SetDynamic);
     prog.exprs[e].cls = c.id;
     prog.exprs[e].op = static_cast<u8>(ph);
     prog.exprs[e].argsFrom = prog.args.n;
-    prog.exprs[e].argsN = c.ownersN;
+    prog.exprs[e].argsN = c.ownersN + (withVirtual ? c.vownersN : 0);
     for (u32 i = 0; i < c.ownersN; i++) prog.args.push(ownerData[c.ownersFrom + i]);
+    for (u32 i = 0; withVirtual && i < c.vownersN; i++) prog.args.push(ownerData[c.vownersFrom + i]);
     return e;
   }
-  void dynStep(const ClassInfo& c, const Path& path, u32 k, Vec<TInit>& out) {
-    if (c.vN == 0) return;
-    // before the base class subobjects' initializations, and after them (withDynamic in Elab.lean)
-    if (c.nbases > 0 && k == 0) out.push(at(path, setDyn(c, DynPhase::Started)));
-    if (k == c.nbases) out.push(at(path, setDyn(c, DynPhase::Constructed)));
+  // Before the base class subobjects' initializations (and the virtual base class subobjects' of a most
+  // derived object, `complete`), and after them (withDynamic in Elab.lean), for a dynamic class; the
+  // records in the virtual base class subobjects record the class once its bases are initialized.
+  void dynStep(const ClassInfo& c, const Path& path, u32 k, Vec<TInit>& out, bool complete = false) {
+    if (!prog.layouts.cls(c.id)->dynamic) return;
+    if (c.nbases > 0 && k == 0) out.push(at(path, setDyn(c, DynPhase::Started, complete)));
+    if (k == c.nbases) out.push(at(path, setDyn(c, DynPhase::Constructed, true)));
+  }
+  // A subobject in inheritance graph order (Layouts.graphOrder): its class, the virtual base class whose
+  // subobject holds it (NONE for the non-virtual part of the most derived object), its offset there.
+  struct GraphNode { ClassId cls, cont; u64 off; };
+  void graphOrderOf(ClassId x, ClassId cont, u64 off, Vec<ClassId>& seen, Vec<GraphNode>& out, u32 fuel = 1000) const {
+    const ClassLayout* c = prog.layouts.cls(x);
+    if (!c || fuel == 0) return;
+    out.push(GraphNode{x, cont, off});
+    for (u32 k = 0; k < c->nbases; k++) {
+      ClassId b = types[prog.layouts.member(*c, k)].cls;
+      if (c->isVirtualSlot(k)) {
+        bool dup = false;
+        for (u32 i = 0; i < seen.n; i++) dup |= seen[i] == b;
+        if (dup) continue;
+        seen.push(b);
+        graphOrderOf(b, b, 0, seen, out, fuel - 1);
+      } else {
+        graphOrderOf(b, cont, off + prog.layouts.offsets[c->membersFrom + k], seen, out, fuel - 1);
+      }
+    }
+  }
+  // The classes of the base class subobjects of class `id` and the class itself, each once
+  // (Layouts.baseClasses, with `id`).
+  void baseClassesOf(ClassId id, Vec<ClassId>& out, u32 fuel = 1000) const {
+    for (u32 i = 0; i < out.n; i++)
+      if (out[i] == id) return;
+    out.push(id);
+    const ClassLayout* c = prog.layouts.cls(id);
+    for (u32 k = 0; c && fuel > 0 && k < c->nbases; k++) baseClassesOf(types[prog.layouts.member(*c, k)].cls, out, fuel - 1);
+  }
+  // The primary base class of a class by its layout (Layouts.primaryOf).
+  ClassId primaryOfLayout(ClassId id) const {
+    const ClassLayout* c = prog.layouts.cls(id);
+    if (!c) return ClassId{};
+    if (c->primary != NONE) return types[prog.layouts.member(*c, c->primary)].cls;
+    return c->primaryV;
   }
   // The paths of the subobjects of an object of class `id` that have a virtual table pointer of their
   // own, the object itself first, then those in each base class subobject in order, appended to `out`
   // as their lengths then their steps (owners in Types.lean).
   Vec<u32> ownerData;
+  Vec<ClassId> vinitData;   // ClassInfo.vinit of each class
   void ownersOf(ClassId id, BasePath& prefix, Vec<u32>& out, u32 fuel = 1000) const {
     const ClassLayout* c = prog.layouts.cls(id);
     if (!c || fuel == 0) return;
@@ -5886,6 +6327,7 @@ struct Sema {
       for (u32 i = 0; i < prefix.n; i++) out.push(prefix.k[i]);
     }
     for (u32 k = 0; k < c->nbases && prefix.n < 32; k++) {
+      if (c->isVirtualSlot(k)) continue;
       prefix.k[prefix.n++] = k;
       ownersOf(types[prog.layouts.member(*c, k)].cls, prefix, out, fuel - 1);
       prefix.n--;
@@ -5893,16 +6335,16 @@ struct Sema {
   }
   // The members of the object of class `ci` at `path`, initialized by its implicitly declared
   // or defaulted default constructor ([class.default.ctor]/4, [class.base.init]/9).
-  bool members(const ClassInfo& c, const Path& path, Vec<TInit>& out, bool copyList = false) {
+  bool members(const ClassInfo& c, const Path& path, Vec<TInit>& out, bool copyList = false, bool sub = false) {
     // the implicitly defined default constructor is a member of its class; aggregate
     // initialization happens where it is ([dcl.init.aggr]/1, note)
     u32 savedAccess = access.n;
     if (!copyList) pushMemberCtx(c.id);
-    bool good = membersIn(c, path, out, copyList);
+    bool good = membersIn(c, path, out, copyList, sub);
     access.n = savedAccess;
     return good;
   }
-  bool membersIn(const ClassInfo& c, const Path& path, Vec<TInit>& out, bool copyList) {
+  bool membersIn(const ClassInfo& c, const Path& path, Vec<TInit>& out, bool copyList, bool sub = false) {
     // [class.base.init]/9: a variant member without a default member initializer is not
     // initialized; with `copyList`, a union whose members have none copy-initializes its first
     // from {} ([dcl.init.aggr]/6)
@@ -5912,10 +6354,12 @@ struct Sema {
       return copyList && c.n > 0 ? memberDefault(c, path, 0, out, copyList) : true;
     }
     for (u32 k = 0; k < c.n; k++) {
-      dynStep(c, path, k, out);
+      dynStep(c, path, k, out, !sub);
+      // [class.base.init]/15: a most derived object's virtual base class subobjects first
+      if (k == 0 && !sub && !vbasesDefault(c, path, out)) return false;
       if (!memberDefault(c, path, k, out, copyList)) return false;
     }
-    dynStep(c, path, c.n, out);
+    dynStep(c, path, c.n, out, !sub);
     return true;
   }
   // The default constructor of a class: the one constructor without parameters, which must not
@@ -5935,18 +6379,20 @@ struct Sema {
   // else as dmiInits says.
   bool memberDefault(const ClassInfo& ci, const Path& path, u32 k, Vec<TInit>& out, bool copyList = false) {
     const MemberInfo m = mem(ci, k);
+    // the place of a virtual base class: the most derived object's constructor initializes it
+    if (m.virt) return true;
     if (m.dmiTemp) return err("a default member initializer that binds a reference member to a temporary is used");
     if (!m.hasInit && m.base && !copyList) {
       // a constructor of the class initializes its base class subobject
       ClassId sb = subBase, sd = subDerived;
       subBase = types[m.ty].cls;
       subDerived = ci.id;
-      bool good = dmiInits(m.ty, path.with(k), out, copyList);
+      bool good = dmiInits(m.ty, path.with(k), out, copyList, true);
       subBase = sb;
       subDerived = sd;
       return good;
     }
-    if (!m.hasInit) return dmiInits(m.ty, path.with(k), out, copyList);
+    if (!m.hasInit) return dmiInits(m.ty, path.with(k), out, copyList, m.base);
     // [class.mem.general]/12: the default member initializers of a class are not used before
     // the class has them all (policy for CWG 2335)
     if (!m.dmiDone) return err("a default member initializer is used before the end of its class");
@@ -6935,7 +7381,7 @@ struct Sema {
   // `init`: a member [k], or the member j of the anonymous union member k, [k, j], whose lifetime
   // that initialization begins ([basic.life]/2). The object is not zeroed first, so a
   // value-initialization writes its zeros.
-  bool memberInit(const Path& path, TypeId ty, u32 init, bool paren, Vec<TInit>& out) {
+  bool memberInit(const Path& path, TypeId ty, u32 init, bool paren, Vec<TInit>& out, bool sub = false) {
     const Init& in = ast.inits[init];
     u32 before = out.n;
     auto zeroed = [&] {
@@ -6966,16 +7412,20 @@ struct Sema {
     if (isClass(ty)) {
       const ClassInfo* ci = clsOf(ty);
       if (!ci) return err("the class is incomplete here");
+      // a base class subobject (`sub`) of a class with a virtual base class is initialized as one
+      const ClassInfo c = *ci;
       if (!paren) {
         if (!initBraced(ty, path, kids(in), in.n, out, true)) return false;
         zeroed();
+        if (sub) asBaseInits(c, path, out, before);
         return true;
       }
       if (in.n == 0) {
         // [dcl.init.general]/9: value-initialization
         if (ci->defaultDeleted) return err("the default constructor of the class is deleted");
-        if (!dmiInits(ty, path, out)) return false;
+        if (!dmiInits(ty, path, out, false, sub)) return false;
         zeroed();
+        if (sub) asBaseInits(c, path, out, before);
         return true;
       }
       bool zero;
@@ -6984,6 +7434,7 @@ struct Sema {
       for (u32 i = 0; good && i < v.n; i++)
         out.push(at(path.then(prog.paths.p + v[i].pathFrom, v[i].pathN), v[i].e));
       free(v.p);
+      if (good && sub) asBaseInits(c, path, out, before);
       return good;
     }
     if (isArray(ty)) {
@@ -7024,7 +7475,7 @@ struct Sema {
   // target constructor if it delegates (/6), else member by member in declaration order
   // (/15), by its mem-initializer, else its default member initializer, else
   // default-initialization (/9).
-  bool ctorInitsOf(const ClassInfo& ci, u32 from, u32 n, Vec<TInit>& out) {
+  bool ctorInitsOf(const ClassInfo& ci, u32 from, u32 n, Vec<TInit>& out, Vec<TInit>& vout, bool& delegates) {
     // [class.base.init]/2, /6: a mem-initializer-id that names a type names the class itself, for
     // a delegating constructor, or its direct base class
     // by any class-or-decltype that denotes it, also one that is an indirect base class as well
@@ -7035,7 +7486,22 @@ struct Sema {
         if (mem(ci, b).ty == mi.ty) return b;
       return NONE;
     };
-    auto isBase = [&](const MemInit& mi) { return baseOfInit(mi) != NONE; };
+    // /2: or a virtual base class, direct or indirect: its index in the order of their initialization
+    auto vbaseOfInit = [&](const MemInit& mi) {
+      for (u32 i = 0; i < ci.vinitN && mi.ty != NONE; i++)
+        if (types.classT(vinitData[ci.vinitFrom + i]) == mi.ty) return i;
+      return NONE;
+    };
+    // the subobject it designates: the direct non-virtual base class subobject `k`, or (k + 64) the
+    // virtual base class subobject `k` of the order of their initialization (target in Elab.lean)
+    auto target = [&](const MemInit& mi) {
+      u32 b = baseOfInit(mi), v = vbaseOfInit(mi);
+      if (b != NONE && v != NONE) return ci.isVirtualBase(b) ? v + 64 : b;
+      if (b != NONE) return b;
+      if (v != NONE) return v + 64;
+      return NONE;
+    };
+    auto isBase = [&](const MemInit& mi) { return target(mi) != NONE; };
     // /2: a mem-initializer-id that is not a type names the entity of the declarations its lookup
     // found (MemInit.ref): a non-static data member of the class itself, its index among the
     // subobjects, and for a member of an anonymous union member, a variant member of the class
@@ -7048,9 +7514,11 @@ struct Sema {
       in = v.fieldIn;
       return true;
     };
+    delegates = false;
     if (n == 1 && ast.memInits[from].ty == self) {
       const MemInit& mi = ast.memInits[from];
       line = mi.line;
+      delegates = true;
       // the target constructor, by overload resolution: a direct-initialization
       const Init& in = ast.inits[mi.init];
       if (mi.paren) return classArgs(ci, kids(in), in.n, Ctx::Direct, Path(), out);
@@ -7058,9 +7526,12 @@ struct Sema {
     }
     // [class.base.init]/14: a non-delegating constructor potentially invokes the destructor of each
     // subobject of class type (the base class subobject's for `*this`, [class.protected]/1)
-    for (u32 k = 0; k < ci.n; k++) {
-      const MemberInfo& m = mem(ci, k);
-      if (m.anon) continue;
+    for (u32 k = 0; k < ci.n + ci.vinitN; k++) {
+      // the virtual base class subobjects too
+      MemberInfo m{Str("", 0), k < ci.n ? TypeId{} : types.classT(vinitData[ci.vinitFrom + k - ci.n]), false, Access::Public};
+      if (k < ci.n) m = mem(ci, k);
+      else m.base = true;
+      if (m.anon || m.virt) continue;
       ClassId sb = subBase, sd = subDerived;
       subBase = m.base ? types[m.ty].cls : ClassId{};
       subDerived = m.base ? ci.id : ClassId{};
@@ -7077,9 +7548,15 @@ struct Sema {
       if (mi.ty == self) return err("a delegating constructor has no other mem-initializer");
       // /2: it names a direct non-static data member or the direct base class; /5: once
       if (mi.ty != NONE) {
-        if (!isBase(mi)) return err("a mem-initializer names a type that is not a direct base class");
+        if (!isBase(mi))
+          return err(ci.vinitN == 0 ? "a mem-initializer names a type that is not a direct base class"
+                                    : "a mem-initializer names a type that is not a direct or virtual base class");
+        // /4: a direct non-virtual base class that is also an indirect virtual base class
+        u32 b = baseOfInit(mi);
+        if (b != NONE && vbaseOfInit(mi) != NONE && !ci.isVirtualBase(b))
+          return err("a mem-initializer names both a direct non-virtual base class and an indirect virtual base class");
         for (u32 j = 0; j < i; j++)
-          if (baseOfInit(ast.memInits[from + j]) == baseOfInit(mi)) return err("the base class is initialized twice");
+          if (target(ast.memInits[from + j]) == target(mi)) return err("the base class is initialized twice");
         continue;
       }
       u32 k, in;
@@ -7105,11 +7582,13 @@ struct Sema {
       for (u32 i = 0; i < n && found == NONE; i++) {
         const MemInit& mi = ast.memInits[from + i];
         u32 k2, in;
-        if (m.base ? baseOfInit(mi) == k : fieldOf(mi, k2, in) && k2 == k) {
+        if (m.base ? target(mi) == k : fieldOf(mi, k2, in) && k2 == k) {
           found = from + i;
           j = m.base ? NONE : in;
         }
       }
+      // the place of a virtual base class: initialized with the virtual base class subobjects
+      if (m.virt) continue;
       if (found != NONE) {
         line = ast.memInits[found].line;
         TypeId ty = m.ty;
@@ -7126,7 +7605,7 @@ struct Sema {
           subBase = types[m.ty].cls;
           subDerived = ci.id;
         }
-        bool good = memberInit(path, ty, ast.memInits[found].init, ast.memInits[found].paren, out);
+        bool good = memberInit(path, ty, ast.memInits[found].init, ast.memInits[found].paren, out, m.base);
         subBase = sb;
         subDerived = sd;
         if (!good) return false;
@@ -7149,6 +7628,31 @@ struct Sema {
       if (!memberDefault(ci, Path(), k, out)) return false;
     }
     dynStep(ci, Path(), ci.n, out);
+    // /15: the virtual base class subobjects first, in the order of a depth-first left-to-right traversal
+    // ([I] each after its own virtual base classes), each by its mem-initializer, else default-initialized
+    // (/9), as a base class subobject; /7: only the most derived object's constructor performs them
+    // (vparts in Elab.lean; a class with a virtual base class is not abstract in the subset)
+    if (prog.layouts.cls(ci.id)->dynamic && ci.vinitN > 0) vout.push(at(Path(), setDyn(ci, DynPhase::Started, true)));
+    for (u32 i = 0; i < ci.vinitN; i++) {
+      ClassId v = vinitData[ci.vinitFrom + i];
+      ClassId sb = subBase, sd = subDerived;
+      subBase = v;
+      subDerived = ci.id;
+      Path path = Path().with(vbaseIndex(ci, v));
+      u32 found = NONE;
+      for (u32 q = 0; q < n && found == NONE; q++)
+        if (target(ast.memInits[from + q]) == i + 64) found = from + q;
+      bool good;
+      if (found != NONE) {
+        line = ast.memInits[found].line;
+        good = memberInit(path, types.classT(v), ast.memInits[found].init, ast.memInits[found].paren, vout, true);
+      } else {
+        good = dmiInits(types.classT(v), path, vout, false, true);
+      }
+      subBase = sb;
+      subDerived = sd;
+      if (!good) return false;
+    }
     return true;
   }
 
@@ -7848,6 +8352,8 @@ struct Sema {
       const TFun& f = prog.funs[i];
       for (u32 k = 0; k < f.bodyN; k++)
         if (!stmtCalls(prog.lists[f.bodyFrom + k])) return false;
+      for (u32 k = 0; k < f.vbodyN; k++)
+        if (!stmtCalls(prog.lists[f.vbodyFrom + k])) return false;
     }
     for (u32 i = 0; i < prog.globals.n; i++)
       for (u32 k = 0; k < prog.globals[i].initN; k++)
@@ -7875,7 +8381,9 @@ struct Sema {
         for (u32 f = 0; f < prog.funs.n && !used; f++) {
           const TFun& fn = prog.funs[f];
           for (u32 j = 0; j < fn.bodyN && !used; j++) used = stmtOdrUses(prog.lists[fn.bodyFrom + j], si.id);
+          for (u32 j = 0; j < fn.vbodyN && !used; j++) used = stmtOdrUses(prog.lists[fn.vbodyFrom + j], si.id);
           for (u32 j = 0; j < fn.initN && !used; j++) used = odrUses(prog.inits[fn.initFrom + j].e, si.id, 0, 1000000);
+          for (u32 j = 0; j < fn.vinitN && !used; j++) used = odrUses(prog.inits[fn.vinitFrom + j].e, si.id, 0, 1000000);
         }
         for (u32 g = 0; g < prog.globals.n && !used; g++)
           for (u32 j = 0; j < prog.globals[g].initN && !used; j++)
@@ -7897,16 +8405,36 @@ struct Sema {
     for (u32 i = 0; i < classes.n; i++) {
       if (classes[i].trivialDtor) continue;
       DtorInfo d{classes[i].id, classes[i].userDtor ? classes[i].dtor : lookup::FunId{}};
-      if (classes[i].vN > 0) {
+      const ClassLayout* c = prog.layouts.cls(classes[i].id);
+      if (c && c->dynamic) {
         d.ownersFrom = prog.args.n;
         d.ownersN = classes[i].ownersN;
         for (u32 k = 0; k < classes[i].ownersN; k++) prog.args.push(ownerData[classes[i].ownersFrom + k]);
+        d.vownersFrom = prog.args.n;
+        d.vownersN = classes[i].vownersN;
+        for (u32 k = 0; k < classes[i].vownersN; k++) prog.args.push(ownerData[classes[i].vownersFrom + k]);
       }
       d.partsFrom = prog.dtorParts.n;
-      const ClassLayout* c = prog.layouts.cls(classes[i].id);
       if (c && !c->isUnion)
-        for (u32 k = c->membersN; k > 0; k--) dtorParts(Path().with(k - 1), prog.layouts.member(*c, k - 1), 1000);
+        for (u32 k = c->membersN; k > 0; k--) {
+          if (c->isVirtualSlot(k - 1)) continue;
+          u32 before = prog.dtorParts.n;
+          dtorParts(Path().with(k - 1), prog.layouts.member(*c, k - 1), 1000);
+          // a base class subobject of a class with a virtual base class is destroyed as such
+          // (DtorPlan.subParts)
+          const ClassLayout* bl = prog.layouts.cls(types[prog.layouts.member(*c, k - 1)].cls);
+          if (k - 1 < c->nbases && bl && bl->vbasesN > 0)
+            for (u32 q = before; q < prog.dtorParts.n; q++) prog.dtorParts[q].sub = true;
+        }
       d.partsN = prog.dtorParts.n - d.partsFrom;
+      // [class.dtor]/13: the virtual base class subobjects last, in the reverse order of their
+      // construction, by the most derived object's destructor (DtorPlan.vparts)
+      d.vpartsFrom = prog.dtorParts.n;
+      for (u32 q = classes[i].vinitN; q > 0; q--) {
+        ClassId v = vinitData[classes[i].vinitFrom + q - 1];
+        if (classHasDtor(v)) dtorParts(Path().with(vbaseIndex(classes[i], v)), types.classT(v), 1000);
+      }
+      d.vpartsN = prog.dtorParts.n - d.vpartsFrom;
       prog.dtors.push(d);
     }
     // [class.virtual]/2: the final overriders in each polymorphic class, for the machine's virtual
@@ -8083,7 +8611,9 @@ struct Sema {
     for (u32 i = 0; i < prog.funs.n; i++) {
       const TFun& f = prog.funs[i];
       for (u32 k = 0; k < f.bodyN; k++) seqStmt(prog.lists[f.bodyFrom + k], o);
+      for (u32 k = 0; k < f.vbodyN; k++) seqStmt(prog.lists[f.vbodyFrom + k], o);
       for (u32 k = 0; k < f.initN; k++) seqExpr(prog.inits[f.initFrom + k].e, o, 1000000);
+      for (u32 k = 0; k < f.vinitN; k++) seqExpr(prog.inits[f.vinitFrom + k].e, o, 1000000);
       for (u32 k = 0; k < f.paramsN; k++) prog.params[f.paramsFrom + k].atEnd = paramAtEnd(prog.params[f.paramsFrom + k].ty);
     }
     for (u32 i = 0; i < prog.globals.n; i++) {

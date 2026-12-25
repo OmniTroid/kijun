@@ -58,22 +58,20 @@ theorem find_mem (own : List Virtual) (v m : Virtual) (h : own.find? (·.overrid
   List.mem_of_find?_eq_some h
 
 theorem withDynamic_last (ci : ClassInfo) (path : List Nat) (parts : List (List (List Nat × TExpr)))
-    (poly : ci.virtuals ≠ []) (hb : ci.bases ≠ []) :
-    ∃ pre, withDynamic ci path parts =
-      pre ++ (path, .setDynamic ci.id .constructed ci.owners) :: (parts.drop ci.bases.length).flatten := by
+    (vparts : Option (List (List Nat × TExpr))) (dyn : ci.layout.dynamic = true) (hb : ci.bases ≠ []) :
+    ∃ pre, withDynamic ci path parts vparts =
+      pre ++ (path, .setDynamic ci.id .constructed (ci.owners ++ ci.vowners)) :: (parts.drop ci.bases.length).flatten := by
   unfold withDynamic
-  have : ci.virtuals.isEmpty = false := by cases h : ci.virtuals <;> simp_all
-  rw [this]
   have hb' : ci.bases.isEmpty = false := by cases h : ci.bases <;> simp_all
-  rw [hb']
-  exact ⟨[(path, .setDynamic ci.id .started ci.owners)] ++ (parts.take ci.bases.length).flatten, by simp⟩
+  simp only [dyn, hb', Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+  exact ⟨[(path, .setDynamic ci.id .started (if vparts.isSome then ci.owners ++ ci.vowners else ci.owners))] ++
+    vparts.getD [] ++ (parts.take ci.bases.length).flatten, by simp⟩
 
 theorem withDynamic_noBase (ci : ClassInfo) (path : List Nat) (parts : List (List (List Nat × TExpr)))
-    (poly : ci.virtuals ≠ []) (hb : ci.bases = []) :
-    withDynamic ci path parts = (path, .setDynamic ci.id .constructed ci.owners) :: parts.flatten := by
+    (vparts : Option (List (List Nat × TExpr))) (dyn : ci.layout.dynamic = true) (hb : ci.bases = []) :
+    withDynamic ci path parts vparts =
+      (path, .setDynamic ci.id .constructed (ci.owners ++ ci.vowners)) :: vparts.getD [] ++ parts.flatten := by
   unfold withDynamic
-  have : ci.virtuals.isEmpty = false := by cases h : ci.virtuals <;> simp_all
-  rw [this, hb]
-  simp
+  simp [dyn, hb]
 
 end VirtualProps

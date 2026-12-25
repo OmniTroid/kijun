@@ -187,6 +187,12 @@ inductive TExpr where
   to `cls`: to the object of class `cls` of which it points to the base class subobject at `p`, the
   null pointer value to the null pointer value ([expr.static.cast]/10). -/
   | downcast : ClassId → List Nat → TExpr → TExpr
+  /-- In a list of initializations: the initialization of a base class subobject of a class with a
+  virtual base class, which has the non-virtual part of its class only: a constructor runs as the
+  constructor of a base class subobject, which does not initialize the virtual base class subobjects
+  ([class.base.init]/7, /15; the Itanium C++ ABI's base object constructor), and zero-initialization
+  does not reach them ([dcl.init.general]/6). -/
+  | asBase : TExpr → TExpr
 
 inductive TStmt where
   | expr : Nat → TExpr → TStmt
@@ -226,6 +232,16 @@ structure TFun where
   call rather than when the function exits ([expr.call]/7, implementation-defined): decided by the
   policy in the sequencing step. -/
   paramsAtEnd : List Bool := []
+  /-- A constructor's initializations of the virtual base class subobjects, before `inits`, which it
+  performs only as the constructor of the most derived object ([class.base.init]/7, /15). -/
+  vinits : List (List Nat × TExpr) := []
+  /-- A delegating constructor ([class.base.init]/6): its target constructor runs as it does, for a most
+  derived object or for a base class subobject. -/
+  delegates : Bool := false
+  /-- An implicitly-defined assignment operator's assignments of the virtual base class subobjects,
+  before `body`, which it performs only for the object assigned, not for a base class subobject of it
+  (policy `VBaseAssign.once`, [class.copy.assign]/12). -/
+  vbody : List TStmt := []
 
 /-- A variable with static storage duration, or the temporary a reference with static storage duration
 binds ([class.temporary]/6), with its initialization. -/
@@ -248,6 +264,15 @@ structure DtorPlan where
   cls : ClassId
   body : Option Lookup.FunId
   parts : List (List Nat × ClassId)
+  /-- The paths among `parts` of the base class subobjects of classes with a virtual base class, each
+  destroyed as a base class subobject: without its virtual base class subobjects. -/
+  subParts : List (List Nat) := []
+  /-- The virtual base class subobjects (path, class), in the reverse order of their construction,
+  destroyed after `parts` only by the destructor of the most derived object ([class.dtor]/13). -/
+  vparts : List (List Nat × ClassId) := []
+  /-- The records of the dynamic type in the virtual base class subobjects (`Layouts.ownersVirtual`),
+  which the destruction records `cls` in too. -/
+  vdynamic : List (List Nat) := []
   /-- For a polymorphic class, the paths of the records of the dynamic type of the object
   (`Layouts.owners`): its destruction records `cls` in each as the dynamic type before the body
   ([class.cdtor]/4, `DynPhase.destroying`), and its end, after the subobjects, ends the records
@@ -381,6 +406,9 @@ structure MemberInfo where
   /-- A base class subobject, named "" ([class.derived.general]/2), with the access of its
   base-specifier. -/
   base : Bool := false
+  /-- The place of a virtual base class among the bases ([class.mi]/4): not a subobject of the
+  class's non-virtual part, but the step a conversion takes to the shared subobject (`Layouts.canon`). -/
+  virt : Bool := false
 
 /-- The class of a base class subobject among the members of a class definition. -/
 def declBase (m : MemberDecl) : Option ClassId :=
@@ -574,8 +602,17 @@ structure ClassInfo where
   subobject, is pure is abstract ([class.abstract]/4). -/
   virtuals : List Virtual := []
   /-- The paths of its subobjects that record the dynamic type, those with a virtual table pointer of
-  their own (`Layouts.owners`). -/
+  their own (`Layouts.owners`), in its non-virtual part. -/
   owners : List (List Nat) := []
+  /-- The indices of its base-specifiers that specify virtual base classes ([class.mi]/4). -/
+  virtualBases : List Nat := []
+  /-- Its virtual base classes in the order of their initialization ([class.base.init]/15: a
+  depth-first left-to-right traversal of the graph of base classes, [I] each listed after its own
+  virtual base classes). -/
+  vinit : List ClassId := []
+  /-- The paths of the records of the dynamic type in its virtual base class subobjects, from an
+  object of the class (`Layouts.ownersVirtual`). -/
+  vowners : List (List Nat) := []
 
 /-- A function that is not a member ([dcl.fct]): its type, the function it is ([basic.link]/8), the
 default arguments of its parameters supplied so far, each converted to the parameter's type where
@@ -593,6 +630,8 @@ structure FunSig where
 structure Env where
   target : Target := {}
   dialect : Dialect := Dialect.standard
+  /-- The policy (DESIGN.md, component 1), for the choices semantic analysis records in the tree. -/
+  policy : Policy := {}
   /-- The entities the declarations of the log declare, by the IDs of their events, latest first:
   a name is bound to the declarations its lookup found (`Ref`, MODEL.md 14). -/
   decls : List (Nat × VarInfo) := []
@@ -821,10 +860,11 @@ def ambiguousBase : String := "the base class is ambiguous"
 /-- The path from class `d` to its base class subobject of class `b`: a conversion to an ambiguous
 base class is ill-formed ([conv.ptr]/3, [dcl.init.ref]/5, [class.member.lookup]/10). -/
 def Env.basePath (env : Env) (d b : ClassId) : Except Err (List Nat) :=
-  match env.view.paths 1000 d b with
-  | [p] => pure p
-  | [] => err env "internal: not a base class"
-  | _ => err env ambiguousBase
+  -- a virtual base class reached by several paths is one subobject ([class.mi]/6): the first path
+  match env.view.subs d b, env.view.paths 1000 d b with
+  | [_], p :: _ => pure p
+  | [], _ | _, [] => err env "internal: not a base class"
+  | _, _ => err env ambiguousBase
 
 /-- What class member lookup found for a name in a class `c` ([class.member.lookup]): the lookup
 set (`Lookup.Found`: its declarations, latest first, and the naming class `c`), the class whose
@@ -1053,12 +1093,34 @@ for each subobject in order, with the steps that record the object's dynamic typ
 polymorphic ([class.cdtor]/4, MODEL.md 14): its construction begun, before its base class subobject is
 initialized ([class.base.init]/18), and the class itself, after that and before the members, so that a
 virtual call from the members' initializers and the body runs the final overrider in `ci`. -/
-def withDynamic (ci : ClassInfo) (path : List Nat) (parts : List (List (List Nat × TExpr))) : List (List Nat × TExpr) :=
-  if ci.virtuals.isEmpty then parts.flatten
-  else if ci.bases.isEmpty then (path, .setDynamic ci.id .constructed ci.owners) :: parts.flatten
+def withDynamic (ci : ClassInfo) (path : List Nat) (parts : List (List (List Nat × TExpr)))
+    (vparts : Option (List (List Nat × TExpr)) := none) : List (List Nat × TExpr) :=
+  -- `vparts`: for a most derived object, the initializations of its virtual base class subobjects,
+  -- which come first ([class.base.init]/15); `none` for a base class subobject, whose virtual base
+  -- class subobjects the most derived object's constructor initializes. The records of the dynamic
+  -- type in those subobjects record `ci` once its base class subobjects are initialized, as the
+  -- object's own do.
+  let vfirst := vparts.getD []
+  let all := ci.owners ++ ci.vowners
+  if !ci.layout.dynamic then vfirst ++ parts.flatten
+  else if ci.bases.isEmpty then (path, .setDynamic ci.id .constructed all) :: vfirst ++ parts.flatten
   else
-    [(path, .setDynamic ci.id .started ci.owners)] ++ (parts.take ci.bases.length).flatten ++
-      [(path, .setDynamic ci.id .constructed ci.owners)] ++ (parts.drop ci.bases.length).flatten
+    [(path, .setDynamic ci.id .started (if vparts.isSome then all else ci.owners))] ++ vfirst ++
+      (parts.take ci.bases.length).flatten ++
+      [(path, .setDynamic ci.id .constructed all)] ++ (parts.drop ci.bases.length).flatten
+
+/-- The path of the virtual base class subobject of class `v` of a most derived object of class `ci`:
+after its members, in the order of its layout's `vbases` (`Layouts.canon`). -/
+def ClassInfo.vbasePath (ci : ClassInfo) (v : ClassId) : List Nat :=
+  [ci.members.length + (ci.layout.vbases.idxOf? v).getD 0]
+
+/-- The initialization at the subobject's own path of a base class subobject of a class with a virtual
+base class runs as one of a base class subobject (`TExpr.asBase`). -/
+def asBaseInits (ci : ClassInfo) (path : List Nat) (inits : List (List Nat × TExpr)) : List (List Nat × TExpr) :=
+  if ci.vinit.isEmpty then inits
+  else inits.map fun (p, e) => if p == path then (p, match e with
+      | .ctor .. | .zero _ => .asBase e
+      | e => e) else (p, e)
 
 /-- The initialization of the object at `path` as a whole, if the list is that: by a constructor or a
 copy, at the object's own path, and not a step of a constructor that records its dynamic type
@@ -1074,7 +1136,7 @@ and, for members without one, of their own subobjects ([class.base.init]/9,
 default-initialization, zero where the object was zero-initialized first. With `copyList`
 the object is copy-initialized from `{}` ([dcl.init.aggr]/6), where an explicit default
 constructor is ill-formed ([over.match.ctor]/1). -/
-def dmiInits (env : Env) (fuel : Nat) (ty : Ty) (path : List Nat) (copyList : Bool := false) :
+def dmiInits (env : Env) (fuel : Nat) (ty : Ty) (path : List Nat) (copyList : Bool := false) (sub : Bool := false) :
     Except Err (List (List Nat × TExpr)) :=
   match fuel with
   | 0 => err env "initializer nested too deeply"
@@ -1093,14 +1155,19 @@ def dmiInits (env : Env) (fuel : Nat) (ty : Ty) (path : List Nat) (copyList : Bo
           -- resolution with no arguments ([dcl.init.general]/7, [over.match.ctor]/1)
           let c ← defaultCtor env ci
           if copyList && c.explicit then err env "copy-list-initialization selects an explicit constructor"
-          else if c.inlined then members env fuel ci path else pure [(path, .ctor id c.fn [] .unset)]
+          else if c.inlined then members env fuel ci path false sub
+          else
+            let one : List (List Nat × TExpr) := [(path, .ctor id c.fn [] .unset)]
+            pure (if sub then asBaseInits ci path one else one)
         -- an aggregate copy-initialized from {} copy-initializes its members from {}
-        else members env fuel ci path (copyList && ci.aggregate)
+        else members env fuel ci path (copyList && ci.aggregate) sub
     | _ => pure []
 where
   /-- The members of the object of class `ci` at `path`, initialized by its implicitly
-  declared or defaulted default constructor ([class.default.ctor]/4, [class.base.init]/9). -/
-  members (env : Env) (fuel : Nat) (ci : ClassInfo) (path : List Nat) (copyList : Bool := false) :
+  declared or defaulted default constructor ([class.default.ctor]/4, [class.base.init]/9): for a most
+  derived object its virtual base class subobjects first, not for a base class subobject (`sub`,
+  [class.base.init]/7, /15). -/
+  members (env : Env) (fuel : Nat) (ci : ClassInfo) (path : List Nat) (copyList : Bool := false) (sub : Bool := false) :
       Except Err (List (List Nat × TExpr)) :=
     -- the implicitly defined default constructor is a member of its class; aggregate
     -- initialization happens where it is ([dcl.init.aggr]/1, note)
@@ -1114,7 +1181,13 @@ where
       | none => if copyList && !ci.members.isEmpty then memberDefault env fuel ci path 0 copyList else pure []
     else do
     let parts ← ci.members.zipIdx.mapM fun (_, k) => memberDefault env fuel ci path k copyList
-    pure (withDynamic ci path parts)
+    -- [class.base.init]/15: the virtual base class subobjects first, each default-initialized as a
+    -- base class subobject, which the class's constructor initializes ([class.protected]/1)
+    let vparts ← if sub then pure none else do
+      let vs ← ci.vinit.flatMapM fun v =>
+        dmiInits { env with subobject := some (v, ci.id) } fuel (.classT v) (path ++ ci.vbasePath v) false true
+      pure (some vs)
+    pure (withDynamic ci path parts vparts)
   /-- Member `k` of the object of class `ci` at `path`, without an initializer of its own: from
   its default member initializer if it has one ([dcl.init.aggr]/6, [class.base.init]/9),
   else as `dmiInits` says. -/
@@ -1122,7 +1195,8 @@ where
       Except Err (List (List Nat × TExpr)) :=
     match ci.members[k]? with
     | none => pure []
-    | some m =>
+    -- the place of a virtual base class: the most derived object's constructor initializes it
+    | some m => if m.virt then pure [] else
       -- a constructor of the class initializes its base class subobject
       let env := if m.base && !copyList then { env with subobject := some ((m.baseCls.getD ci.id), ci.id) } else env
       if m.dmiTemp then err env "a default member initializer that binds a reference member to a temporary is used"
@@ -1137,7 +1211,7 @@ where
             (mp ++ q, match e with
               | .inThis p x => .inThis (mp ++ p) x
               | x => .inThis path x))
-      else dmiInits env fuel m.ty (path ++ [k]) copyList
+      else dmiInits env fuel m.ty (path ++ [k]) copyList m.base
 
 /-- [dcl.init.general]/7. -/
 def Env.constDefault (env : Env) : Ty → Bool
@@ -3011,6 +3085,9 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
         -- the base class ([conv.ptr]/3: an ambiguous or an inaccessible base)
         | some _, _, .classT d, .classT b =>
           if !(tc || !fc) then err env "a cast cannot remove const here"
+          -- /10: not from a virtual base class or a base class of one; in C-style notation too
+          -- ([expr.cast]/4 converts only from a non-virtual base class)
+          else if env.view.transitivelyVirtual d b then err env "a cast to a derived class from a virtual base class or a base class of one"
           else do
             let n ← env.basePath d b
             if !anyAcc && !env.baseOk b d then err env "the base class is inaccessible here"
@@ -3029,6 +3106,8 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
         | some _, .classT d, .classT b =>
           if r.cat != .lvalue then err env "this cast to a reference type is not in the reference yet"
           else if r.const && !c then err env "a cast cannot remove const here"
+          -- /2: not from a virtual base class or a base class of one
+          else if env.view.transitivelyVirtual d b then err env "a cast to a derived class from a virtual base class or a base class of one"
           else do
             let n ← env.basePath d b
             if !anyAcc && !env.baseOk b d then err env "the base class is inaccessible here"
@@ -4092,7 +4171,6 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
   | 0 => err env "classes nested too deeply"
   | fuel + 1 => do
   let env := { env with line := d.line }
-  if !d.virtualBases.isEmpty then return ← err env "virtual base classes are not in the reference yet"
   -- [basic.def.odr]/2: one definition in a translation unit
   if (env.cls? d.id).isSome then return ← err env s!"redefinition of '{d.name}'"
   -- [class.mem.general]/8: a member is not declared twice, static or not
@@ -4134,8 +4212,15 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
     others.map (·.1)) (anonNames.map (·.1))
   -- the base class subobjects are the first subobjects, in the order of the base-specifiers
   -- ([class.derived.general]/2)
-  let d := { d with members := d.bases.map (fun (b, a) =>
-      ({ name := "", const := false, ty := .classT b, access := a, line := d.line, base := true } : MemberDecl)) ++ d.members }
+  let d := { d with members := d.bases.zipIdx.map (fun ((b, a), k) =>
+      ({ name := "", const := false, ty := .classT b, access := a, line := d.line, base := true,
+         virt := d.virtualBases.contains k } : MemberDecl)) ++ d.members }
+  -- [class.mi]/4, [class.base.init]/15: its virtual base classes, direct and indirect, in the order of
+  -- their initialization: a depth-first left-to-right traversal of the graph of base classes, [I] a
+  -- virtual base class listed once the traversal has left it, after its own (as Clang and GCC
+  -- initialize them; read as the order in which the traversal finishes them)
+  let vinit : List ClassId := (d.bases.zipIdx.flatMap fun ((b, _), k) =>
+    (((env.cls? b).map (·.vinit)).getD []) ++ (if d.virtualBases.contains k then [b] else [])).eraseDups
   let widths := d.bases.map (fun _ => none) ++ (fields.filter (·.named)).map (·.width)
   if d.isUnion then
     -- [class.union.general]/4: no member of reference type
@@ -4272,6 +4357,10 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
   if d.isUnion && dtorVirtual then return ← err env "a union has no virtual functions"   -- [class.union.general]/4
   -- [class.virtual]/1: a polymorphic class, which has a virtual function, its own or a base class's
   let poly := !baseVirtuals.isEmpty || methods.any (·.virt) || dtorVirtual
+  -- virtual functions in a class with a virtual base class are not in the reference yet: final
+  -- overriders through shared subobjects ([class.virtual]/2) and the adjustments through them
+  if poly && !vinit.isEmpty then
+    return ← err env "a virtual function in a class with a virtual base class is not in the reference yet"
   -- user-provided: not defaulted or deleted on its first declaration ([dcl.fct.def.default]/5)
   let userDtor := dtorDefs.any fun m => !m.defaulted && !m.deleted
   let dtorAccess := (dtorDefs.head?.map (·.access)).getD .pub
@@ -4304,7 +4393,12 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
   let userCtors := !userDefs.isEmpty
   let ms : List MemberInfo := (d.members.zip widths).map fun (m, w) =>
     { name := m.name, ty := m.ty, const := m.const || arrayConst m.ty, access := m.access, hasInit := m.init.isSome,
-      width := w, anon := m.anon, base := m.base }
+      width := w, anon := m.anon, base := m.base, virt := m.virt }
+  -- [special]/7: its potentially constructed subobjects: its direct non-static data members, its
+  -- non-virtual direct base classes and, the class not being abstract (a class with a virtual base
+  -- class and a virtual function is not in the reference yet), its virtual base classes
+  let pcs : List MemberInfo := ms.filter (!·.virt) ++
+    vinit.map fun v => { name := "", ty := .classT v, const := false, access := .pub, base := true }
   let isRef (t : Ty) : Bool := match t with | .ref .. => true | _ => false
   let elemCls (t : Ty) : Option ClassInfo := match scalarOf t with
     | .classT id => env.cls? id
@@ -4337,15 +4431,15 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
   let mOfS := match own.head? with
     | some m => m.ty :: mset 100 m.ty
     | none => []
-  -- [class.prop]/2: no virtual functions either
-  let standard := !poly && sameAccess && ms.all (fun m =>
+  -- [class.prop]/2: no virtual functions and no virtual base classes either
+  let standard := !poly && vinit.isEmpty && sameAccess && ms.all (fun m =>
     !isRef m.ty && ((elemCls m.ty).map (·.layout.standardLayout)).getD true) &&
     ((if fields.isEmpty then 0 else 1) + (baseInfos.filter (·.ownFields)).length ≤ 1) &&
     -- at most one base class subobject of any given type
     baseSubs.length == baseSubs.eraseDups.length &&
     !baseInfos.any (fun bi => mOfS.contains (.classT bi.id))
   -- [dcl.init.aggr]/1: no user-declared constructors, and no virtual functions
-  let aggregate := !userCtors && !poly && ms.all (·.access == .pub)
+  let aggregate := !userCtors && !poly && vinit.isEmpty && ms.all (·.access == .pub)
   -- [class.default.ctor]/2: members with a default member initializer do not count
   -- for a union only a reference member would (/2.1, which [class.union.general]/4 excludes)
   -- the context of the class's implicitly defined special member functions, for the subobject
@@ -4370,8 +4464,8 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
       | .ok _ => false
       | .error _ => true
     | _ => false
-  let subDtorUnusable := !d.isUnion && ms.any dtorUnusable
-  let implicitDefaultDeleted := !d.isUnion && (subDtorUnusable || ms.any fun m =>
+  let subDtorUnusable := !d.isUnion && pcs.any dtorUnusable
+  let implicitDefaultDeleted := !d.isUnion && (subDtorUnusable || pcs.any fun m =>
     !m.hasInit && (isRef m.ty || (m.const && !env.constDefault m.ty) || env.defaultDeleted m.ty || defaultUnusable m))
   -- [class.copy.ctor]/11: trivial if the members' copy constructors are; /10: a defaulted copy
   -- constructor is deleted if a subobject cannot be copied from an lvalue of its type, const if the
@@ -4381,7 +4475,7 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
     | .classT id => ((env.cls? id).map (·.trivialCopy)).getD true
     | _ => true
   let copyOkFor (pc : Bool) : Except Err Bool := do
-    let oks ← ms.mapM fun m => match scalarOf m.ty with
+    let oks ← pcs.mapM fun m => match scalarOf m.ty with
       | .classT id => do
         match copyFrom (senv m id) id { e := .intLit .int 0, ty := .classT id, cat := .lvalue, const := pc } true with
         | .ok _ => pure true
@@ -4392,7 +4486,7 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
   -- /7: the implicitly declared copy constructor takes `const X&` if each potentially constructed
   -- subobject of a class type M (or array thereof) has a copy constructor whose first parameter is
   -- of type `const M&`, else `X&`
-  let copyConst := ms.all fun m => match scalarOf m.ty with
+  let copyConst := pcs.all fun m => match scalarOf m.ty with
     | .classT id => ((env.cls? id).map fun c => c.ctors.any fun k => k.copy && k.params == [.ref true (.classT id)]).getD true
     | _ => true
   -- [class.dtor]/7: a defaulted destructor (implicitly declared or `= default`) is deleted by such a
@@ -4407,8 +4501,8 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
     return ← err env "the destructor and the destructor it overrides are not both deleted"
   let membersTrivial := ms.all (memberTrivial ·.ty)
   let userCopy := userDefs.find? fun m => isCopyParams (m.params.map (·.ty))
-  -- [class.copy.ctor]/12: and no virtual functions
-  let trivialCopy := !poly && membersTrivial && (userCopy.map (·.defaulted)).getD true
+  -- [class.copy.ctor]/12: and no virtual functions or virtual base classes
+  let trivialCopy := !poly && vinit.isEmpty && membersTrivial && (userCopy.map (·.defaulted)).getD true
   -- assignment operators ([over.assign], [class.copy.assign]): those the class declares
   let asgDefs := d.methods.filter (·.name == "operator=")
   let isCopyParam (t : Ty) : Bool := match t with
@@ -4471,8 +4565,8 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
       | _ => pure (if mc then none else some true)
   let defaultedOp (move pc : Bool) : Except Err (Bool × Bool) := do
     let rs ← d.members.mapM (memberAssign move pc)
-    -- [class.copy.assign]/9: trivial only without virtual functions
-    pure (rs.any (·.isNone), !poly && rs.all (· == some true))
+    -- [class.copy.assign]/9: trivial only without virtual functions and virtual base classes
+    pure (rs.any (·.isNone), !poly && vinit.isEmpty && rs.all (· == some true))
   let (copyDel, copyTriv) ← defaultedOp false constForm
   let (moveDel, moveTriv) ← defaultedOp true false
   let userAssigns ← (withFn.filter (·.1.name == "operator=")).mapM fun (m, f) => do
@@ -4538,14 +4632,16 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
   let pod := !poly && d.bases.isEmpty && !userInfos.any (·.user) && !userAssigns.any (fun a => a.copy && a.user) && !userDtor &&
     !ms.any (·.hasInit) && sameAccess && ms.all fun m => !isRef m.ty && ((elemCls m.ty).map (·.layout.pod)).getD true
   let layout := if d.isUnion then { unionLayout env.target env.layouts d.id fields standard with pod := pod }
-    else classLayout env.target env.layouts d.id fields standard (d.bases.map (·.1)) pod poly
+    else classLayout env.target env.layouts d.id fields standard (d.bases.map (·.1)) pod poly d.virtualBases
   let info : ClassInfo :=
     { id := d.id, name := d.name, members := ms, methods := methods, ctors := ctors, statics := staticInfos
       outer := d.outer
       userCtors := userCtors, userDefault := userDefault, trivialCopy := trivialCopy
       userDtor := userDtor, trivialDtor := trivialDtor, dtorDeleted := dtorDeleted, dtorAccess := dtorAccess, dtor := dtorFn
       layout := layout, bases := d.bases, ownFields := !fields.isEmpty
-      owners := if poly then Layouts.owners { env.layouts with classes := env.layouts.classes ++ [layout] } 1000 d.id else []
+      owners := if layout.dynamic then Layouts.owners { env.layouts with classes := env.layouts.classes ++ [layout] } 1000 d.id else []
+      vowners := if layout.dynamic then Layouts.ownersVirtual { env.layouts with classes := env.layouts.classes ++ [layout] } d.id else []
+      virtualBases := d.virtualBases, vinit := vinit
       dtorVirtual := dtorVirtual, dtorPure := dtorPure
       -- [class.virtual]/2: the final overrider in the class of each virtual function of a base class
       -- is the class's own function that overrides it, if one does, else its final overrider in the
@@ -4582,7 +4678,7 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
       isUnion := d.isUnion
       -- [class.default.ctor]/3: not user-provided nor deleted, no virtual functions, no default member
       -- initializer, and the members' trivial
-      trivialDefault := !userDefault && !defaultDeleted && !poly && (defaultCtor?.map (·.inlined)).getD false &&
+      trivialDefault := !userDefault && !defaultDeleted && !poly && vinit.isEmpty && (defaultCtor?.map (·.inlined)).getD false &&
         ms.all fun m => !m.hasInit && match scalarOf m.ty with
           | .classT id => ((env.cls? id).map (·.trivialDefault)).getD false
           | _ => true
@@ -4618,12 +4714,28 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
         | .array _ et n => (List.range n).flatMapM fun i =>
             copyElem cenv fuel et (.deref (.index et false (.decay x) (.intLit .long (Int.ofNat i)))) (path ++ [i])
         | t => pure [(path, .load t x)]
-    -- in the context of the class, which copies its base class subobject
+    -- in the context of the class, which copies its base class subobject; a base class subobject as
+    -- one, without its virtual base class subobjects
     let parts ← ms.zipIdx.mapM fun (m, k) =>
-      copyElem (senv m (match scalarOf m.ty with | .classT id => id | _ => d.id)) 100 m.ty (.member d.id k src) [k]
+      if m.virt then pure [] else do
+      let is ← copyElem (senv m (match scalarOf m.ty with | .classT id => id | _ => d.id)) 100 m.ty (.member d.id k src) [k]
+      pure (match m.baseCls.bind env.cls? with
+        | some bci => if m.base then asBaseInits bci [k] is else is
+        | none => is)
+    -- /15: the virtual base class subobjects first, once, each from the corresponding one of the
+    -- parameter, which only the most derived object's constructor initializes ([class.base.init]/7)
+    let vparts ← vinit.flatMapM fun v => do
+      let some vci := env.cls? v | err env "internal: a virtual base class"
+      let some p := env.view.virtualPath? d.id v | err env "internal: the path to a virtual base class"
+      let is ← copyElem (senv { name := "", ty := .classT v, const := false, access := .pub, base := true } v) 100
+        (.classT v) (env.toBase d.id p src) (info.vbasePath v)
+      pure (asBaseInits vci (info.vbasePath v) is)
+    let vinits := if layout.dynamic && !vinit.isEmpty then
+        ([], TExpr.setDynamic d.id .started (info.owners ++ info.vowners)) :: vparts
+      else vparts
     let inits := withDynamic info [] parts
     let tf : TFun := { fn := c.fn, ret := .basic .void, params := [(pid, .ref pc cty)],
-                       body := [], line := d.line, inits := inits }
+                       body := [], line := d.line, inits := inits, vinits := vinits }
     pure { env with methods := tf :: env.methods, defined := tf.fn :: env.defined }
   let env ← (ctors.filter fun c => !c.user && !c.inlined && !c.deleted).foldlM copyDef env
   -- a copy or move assignment operator that is not trivial and not deleted, implicitly
@@ -4652,14 +4764,29 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
             let atI (x : TExpr) := TExpr.deref (.index et false (.decay x) (.intLit .long (Int.ofNat i)))
             elemAssign aenv fuel et (atI dst) (atI sx) dc sc
         | t => pure [.assign t dst (.load t sx)]
+    -- policy ([class.copy.assign]/12, unspecified; `VBaseAssign`): with `once`, a class with a virtual
+    -- base class assigns its virtual base class subobjects once, first, for the object assigned only,
+    -- and its direct non-virtual base class subobjects as base class subobjects, which do not
+    let once := env.policy.vbaseAssign == .once && !vinit.isEmpty
+    let asSub (b : Option ClassId) (es : List TExpr) : List TExpr :=
+      if once && (b.bind env.cls?).any (!·.vinit.isEmpty) then es.map fun e => match e with
+        | .deref c@(.mcall ..) => .deref (.asBase c)
+        | e => .asBase e
+      else es
     -- in the context of the class, which assigns its base class subobject
     let es ← d.members.zipIdx.flatMapM fun (m, k) =>
+      if once && m.virt then pure [] else do
       let mc := m.const || arrayConst m.ty
       let aenv := { env with access := d.id :: env.access, this? := some (d.id, false),
                              subobject := (declBase m).map (·, d.id) }
-      elemAssign aenv 100 m.ty (.member d.id k self) (.member d.id k src) mc (mc || pc)
+      pure (asSub (declBase m) (← elemAssign aenv 100 m.ty (.member d.id k self) (.member d.id k src) mc (mc || pc)))
+    let ves ← if !once then pure [] else vinit.flatMapM fun v => do
+      let some p := env.view.virtualPath? d.id v | err env "internal: the path to a virtual base class"
+      let aenv := { env with access := d.id :: env.access, this? := some (d.id, false), subobject := some (v, d.id) }
+      pure (asSub (some v) (← elemAssign aenv 100 (.classT v) (env.toBase d.id p self) (env.toBase d.id p src) false pc))
     let tf : TFun := { fn := a.fn, ret := .ref false cty, params := [(pid, .ref pc cty)],
-                       body := es.map (TStmt.expr d.line ·) ++ [.ret d.line (some .thisPtr)], line := d.line }
+                       body := es.map (TStmt.expr d.line ·) ++ [.ret d.line (some .thisPtr)], line := d.line,
+                       vbody := ves.map (TStmt.expr d.line ·) }
     pure { env with methods := tf :: env.methods, defined := tf.fn :: env.defined }
   (assigns.filter fun a => !a.user && !a.deleted && !a.inlined).foldlM synth env
 
@@ -4856,7 +4983,7 @@ def caseValue (env : Env) (p : Basic) (e : Expr) : Except Err Int := do
 ([class.base.init]/7) with an expression-list (`paren`) or a braced-init-list: a member `[k]`, or the
 member `j` of the anonymous union member `k`, `[k, j]`, whose lifetime that initialization begins
 ([basic.life]/2). The object is not zeroed first, so a value-initialization writes its zeros. -/
-def memberInit (env : Env) (path : List Nat) (ty : Ty) (args : List Init) (paren : Bool) : Except Err Inits :=
+def memberInit (env : Env) (path : List Nat) (ty : Ty) (args : List Init) (paren : Bool) (sub : Bool := false) : Except Err Inits :=
   let zeroed (inits : Inits) : Inits :=
     match wholeInit path inits with
     | some _ => inits
@@ -4872,15 +4999,17 @@ def memberInit (env : Env) (path : List Nat) (ty : Ty) (args : List Init) (paren
     match env.cls? id with
     | none => err env "the class is incomplete here"
     | some ci =>
-      if !paren then do pure (zeroed (← initBraced 1000000 env ty path args true))
+      -- a base class subobject (`sub`) of a class with a virtual base class is initialized as one
+      let asSub (is : Inits) : Inits := if sub then asBaseInits ci path is else is
+      if !paren then do pure (asSub (zeroed (← initBraced 1000000 env ty path args true)))
       else match args with
         | [] =>
           -- [dcl.init.general]/9: value-initialization
           if ci.defaultDeleted then err env "the default constructor of the class is deleted"
-          else do pure (zeroed (← dmiInits env 1000 ty path))
+          else do pure (asSub (zeroed (← dmiInits env 1000 ty path false sub)))
         | _ => do
           let (zero, inits) ← parenInit env ty (.list args)
-          pure ((if zero then [(path, .zero ty)] else []) ++ inits.map fun (q, e) => (path ++ q, e))
+          pure (asSub ((if zero then [(path, .zero ty)] else []) ++ inits.map fun (q, e) => (path ++ q, e)))
   | .array .. =>
     if !paren then do pure ((path, .zero ty) :: (← initBraced 1000000 env ty path args true))
     else if args.isEmpty then pure [(path, .zero ty)]
@@ -4905,8 +5034,9 @@ def oneUnion (isUnion : Bool) (a b : Nat × Option Nat) : Bool :=
 /-- A constructor's initializations of its object before its body ([class.base.init]): by a
 target constructor if it delegates (/6), else member by member in declaration order (/15),
 by its mem-initializer, else its default member initializer, else default-initialization
-(/9). -/
-def ctorInitsOf (env : Env) (ci : ClassInfo) (mis : List MemInit) : Except Err Inits := do
+(/9). The initializations of the virtual base class subobjects, which come first and which only the
+constructor of the most derived object performs (/7, /15), the others, and whether it delegates. -/
+def ctorInitsOf (env : Env) (ci : ClassInfo) (mis : List MemInit) : Except Err (Inits × Inits × Bool) := do
   -- [class.base.init]/2, /6: a mem-initializer-id that names a type names the class itself, for a
   -- delegating constructor, or its direct base class
   let named (mi : MemInit) : Bool := mi.ty == some (.classT ci.id)
@@ -4916,7 +5046,19 @@ def ctorInitsOf (env : Env) (ci : ClassInfo) (mis : List MemInit) : Except Err I
   let baseOf (mi : MemInit) : Option Nat := match mi.ty with
     | some t => ci.bases.findIdx? fun (b, _) => t == .classT b
     | none => none
-  let isBase (mi : MemInit) : Bool := (baseOf mi).isSome
+  -- /2: or a virtual base class, direct or indirect
+  let vbaseOf (mi : MemInit) : Option ClassId := match mi.ty with
+    | some (.classT v) => if ci.vinit.contains v then some v else none
+    | _ => none
+  -- the subobject it designates: the direct non-virtual base class subobject `k` (`.inl k`), or the
+  -- virtual base class subobject of class `v` (`.inr v`)
+  let target (mi : MemInit) : Option (Nat ⊕ ClassId) :=
+    match baseOf mi, vbaseOf mi with
+    | some k, some v => if ci.virtualBases.contains k then some (.inr v) else some (.inl k)
+    | some k, none => some (.inl k)
+    | none, some v => some (.inr v)
+    | none, none => none
+  let isBase (mi : MemInit) : Bool := (target mi).isSome
   -- /2: a mem-initializer-id that is not a type names the entity of the declarations its lookup
   -- found (`MemInit.ref`): a non-static data member of the class itself, its index among the
   -- subobjects, and for a member of an anonymous union member, a variant member of the class
@@ -4929,24 +5071,34 @@ def ctorInitsOf (env : Env) (ci : ClassInfo) (mis : List MemInit) : Except Err I
     if named mi then
       let env := { env with line := mi.line }
       -- the target constructor, by overload resolution: a direct-initialization
-      if mi.paren then return ← classArgs 1000000 env ci mi.init .direct []
-      else return ← initBraced 1000000 env (.classT ci.id) [] mi.init true
+      if mi.paren then return ([], ← classArgs 1000000 env ci mi.init .direct [], true)
+      else return ([], ← initBraced 1000000 env (.classT ci.id) [] mi.init true, true)
   | _ => pure ()
   -- [class.base.init]/14: a non-delegating constructor potentially invokes the destructor of each
-  -- subobject of class type (the base class subobject's for `*this`, [class.protected]/1)
+  -- subobject of class type (the base class subobject's for `*this`, [class.protected]/1), the
+  -- virtual base class subobjects included
   for m in ci.members do
-    if !m.anon then
+    if !m.anon && !m.virt then
       let senv : Env := { env with subobject := m.baseCls.map (·, ci.id) }
       senv.dtorCheck m.ty
+  for v in ci.vinit do
+    ({ env with subobject := some (v, ci.id) } : Env).dtorCheck (.classT v)
   for mi in mis do
     let env := { env with line := mi.line }
     -- /6: a delegating mem-initializer is the only one
     if named mi then return ← err env "a delegating constructor has no other mem-initializer"
-    -- /2: it names a direct non-static data member or the direct base class; /5: once
+    -- /2: it names a direct non-static data member, a direct base class or a virtual base class; /5: once
     match mi.ty with
     | some _ =>
-      if !isBase mi then return ← err env s!"'{mi.name}' is not a direct base class of the class"
-      if (mis.filter fun o => baseOf o == baseOf mi).length > 1 then return ← err env "the base class is initialized twice"
+      if !isBase mi then
+        return ← err env (if ci.vinit.isEmpty then s!"'{mi.name}' is not a direct base class of the class"
+          else s!"'{mi.name}' is not a direct or virtual base class of the class")
+      -- /4: a direct non-virtual base class that is also an indirect virtual base class
+      if (match baseOf mi, vbaseOf mi with
+          | some k, some _ => !ci.virtualBases.contains k
+          | _, _ => false) then
+        return ← err env s!"'{mi.name}' designates both a direct non-virtual base class and an indirect virtual base class"
+      if (mis.filter fun o => target o == target mi).length > 1 then return ← err env "the base class is initialized twice"
     | none =>
       let some f := fieldOf mi | return ← err env s!"'{mi.name}' is not a member of the class"
       if (mis.filter fun o => o.ty.isNone && o.name == mi.name).length > 1 then
@@ -4958,8 +5110,10 @@ def ctorInitsOf (env : Env) (ci : ClassInfo) (mis : List MemInit) : Except Err I
     -- the subobject a mem-initializer designates: the base class subobject, the member `k`, or the
     -- member `j` of the anonymous union member `k`, which /15 initializes at the place of `k`
     let found : Option (MemInit × List Nat) :=
-      if m.base then (mis.find? (baseOf · == some k)).map (·, [k])
+      if m.base then (mis.find? (target · == some (.inl k))).map (·, [k])
       else mis.findSome? fun mi => (fieldOf mi).bind fun (k', j) => if k' == k then some (mi, k :: j.toList) else none
+    -- the place of a virtual base class: initialized with the virtual base class subobjects
+    if m.virt then pure [] else
     match found with
     | some (mi, path) => do
       -- the base class subobject is initialized by this constructor of the derived class
@@ -4969,7 +5123,7 @@ def ctorInitsOf (env : Env) (ci : ClassInfo) (mis : List MemInit) : Except Err I
           | some um => pure um.ty
           | none => err env "internal: the member of the anonymous union"
         | _, _ => pure m.ty
-      memberInit { env with line := mi.line, subobject := sub } path ty mi.init mi.paren
+      memberInit { env with line := mi.line, subobject := sub } path ty mi.init mi.paren m.base
     | none =>
       -- /9: a variant member of a union, or an anonymous union member of it, is initialized from a
       -- default member initializer only if no variant member of the union is designated; otherwise
@@ -4988,7 +5142,21 @@ def ctorInitsOf (env : Env) (ci : ClassInfo) (mis : List MemInit) : Except Err I
       | _ =>
         if !m.hasInit && m.const && !env.constDefault m.ty then err env s!"the const member '{m.name}' is not initialized"
         else dmiInits.memberDefault env 1000 ci [] k
-  pure (withDynamic ci [] parts)
+  -- /15: the virtual base class subobjects first, in the order of a depth-first left-to-right
+  -- traversal ([I] each after its own virtual base classes), each by its mem-initializer, else
+  -- default-initialized (/9), as a base class subobject; /7: only the most derived object's
+  -- constructor performs them, and an abstract class's never does (/9, note; [special]/7)
+  let vparts ← ci.vinit.flatMapM fun v => do
+    let senv : Env := { env with subobject := some (v, ci.id) }
+    let path := ci.vbasePath v
+    match mis.find? (target · == some (.inr v)) with
+    | some mi => memberInit { senv with line := mi.line } path (.classT v) mi.init mi.paren true
+    | none => dmiInits senv 1000 (.classT v) path false true
+  let vparts := if env.abstract (.classT ci.id) then [] else vparts
+  let vinits := if ci.layout.dynamic && !ci.vinit.isEmpty then
+      ([], TExpr.setDynamic ci.id .started (ci.owners ++ ci.vowners)) :: vparts
+    else vparts
+  pure (vinits, withDynamic ci [] parts, false)
 
 /-- The parameters of a function declaration, from position `k`, declared in its function parameter
 scope ([basic.scope.param]): for the definition of function `fn`, all of them, variables
@@ -5236,9 +5404,10 @@ def elabMethod (fuel : Nat) (env : Env) (cls : ClassId) (m : MethodDef) (body : 
                            access := cenv.access, level := env.level + 1, inReturn := false,
                            unevaluated := false, incomplete := none }
     let (fenv, ps) ← bindParams fenv (some key) 0 [] m.params
-    let inits ← if m.ctor then ctorInitsOf fenv ci m.memInits else pure []
+    let (vinits, inits, delegates) ← if m.ctor then ctorInitsOf fenv ci m.memInits else pure ([], [], false)
     let (fenv, ts) ← elabBlock fuel fenv body []
-    let tf : TFun := { fn := key, ret := m.ret, params := ps, body := ts, line := m.line, inits := inits }
+    let tf : TFun := { fn := key, ret := m.ret, params := ps, body := ts, line := m.line, inits := inits,
+                       vinits := vinits, delegates := delegates }
     pure { env.after fenv with methods := tf :: fenv.methods, defined := key :: fenv.defined }
 
 /-- The member functions a class defines in its member-specification, elaborated at its
@@ -5527,7 +5696,7 @@ def elabDecl (env : Env) (prog : Program) (d : TopDecl) (log : Lookup.Log) : Exc
 def _root_.Cxx.TExpr.kids : TExpr → List TExpr
   | .load _ a | .decay a | .intConv _ a | .ptrToBool a | .floatConv _ _ a | .fneg _ a | .neg _ a
   | .bitNot _ a | .logNot a | .deref a | .addr a | .enumConv _ _ a | .temp _ a | .member _ _ a
-  | .fromVoid _ a | .inThis _ a | .activate _ a | .base _ _ a | .upcast _ _ a | .downcast _ _ a => [a]
+  | .fromVoid _ a | .inThis _ a | .activate _ a | .base _ _ a | .upcast _ _ a | .downcast _ _ a | .asBase a => [a]
   | .farith _ _ a b _ | .fcmp _ _ a b _ | .arith _ _ a b _ | .shift _ _ a b | .cmp _ _ a b _ | .ptrAdd _ _ a b _
   | .index _ _ a b | .ptrDiff a b _ | .ptrCmp _ a b _ | .memPtrCmp _ _ a b _ | .logAnd a b | .logOr a b | .assign _ a b
   | .comma a b | .memAccess _ a b | .postIncr _ a b => [a, b]
@@ -5607,8 +5776,8 @@ def _root_.Cxx.TStmt.odrUses (usable : VarId → Bool) : Nat → TStmt → List 
     | .brk | .cont | .nop => []
 
 /-- The state semantic analysis starts a translation unit with. -/
-def start (t : Target) (dialect : Dialect) : Env × Program :=
-  ({ target := t, dialect := dialect }, { funs := [], globals := [] })
+def start (t : Target) (dialect : Dialect) (policy : Policy := {}) : Env × Program :=
+  ({ target := t, dialect := dialect, policy := policy }, { funs := [], globals := [] })
 
 /-- What is checked once the translation unit is complete, and the program it makes. -/
 def finish (env : Env) (prog : Program) : Except Err Program := do
@@ -5620,7 +5789,7 @@ def finish (env : Env) (prog : Program) : Except Err Program := do
   else
     -- [basic.def.odr]/12: every function that is odr-used is defined (no diagnostic is
     -- required; the reference gives one)
-    let called := (funs.flatMap fun f => f.body.flatMap (TStmt.calls 1000000)) ++
+    let called := (funs.flatMap fun f => (f.vbody ++ f.body).flatMap (TStmt.calls 1000000)) ++
       prog.globals.flatMap fun g => g.inits.flatMap (·.2.calls 1000000)
     let isDefined (f : Lookup.FunId) : Bool := match env.funs.find? (·.2.fn == f) with
       | some (_, s) => s.defined
@@ -5644,8 +5813,8 @@ def finish (env : Env) (prog : Program) : Except Err Program := do
       let undefined := env.classes.flatMap fun ci => (ci.statics.filter fun si =>
         !si.inline && !env.staticsDefined.contains si.id).map (ci, ·)
       let usable (id : VarId) : Bool := env.consts.any (·.1 == id)
-      let odr := (funs.flatMap fun f => f.body.flatMap (TStmt.odrUses usable 1000000) ++
-          f.inits.flatMap (·.2.odrUses usable 1000000 0)) ++
+      let odr := (funs.flatMap fun f => (f.vbody ++ f.body).flatMap (TStmt.odrUses usable 1000000) ++
+          (f.vinits ++ f.inits).flatMap (·.2.odrUses usable 1000000 0)) ++
         prog.globals.flatMap fun g => g.inits.flatMap (·.2.odrUses usable 1000000 0)
       match undefined.find? fun (_, si) => odr.contains si.id with
       | some (ci, si) => .error s!"'{ci.name}::{si.name}' is odr-used but not defined"
@@ -5654,13 +5823,24 @@ def finish (env : Env) (prog : Program) : Except Err Program := do
           ({ id := .var p.2.id, ty := p.2.ty, inits := [], line := 0, constant := true } : TGlobal) }
         -- [class.dtor]/13: the plan of destruction of each class whose destructor is not trivial
         let hasDtor (id : ClassId) : Bool := env.classes.any fun ci => ci.id == id && !ci.trivialDtor
+        let hasVirtualBase (id : ClassId) : Bool := env.classes.any fun ci => ci.id == id && !ci.vinit.isEmpty
         let dtors := (env.classes.filter (!·.trivialDtor)).map fun ci =>
           let parts := match env.layouts.cls? ci.id with
             | some c => if c.isUnion then [] else
-              c.members.zipIdx.reverse.flatMap fun (t, k) => DtorPlan.partsOf hasDtor 1000 [k] t
+              c.members.zipIdx.reverse.flatMap fun (t, k) =>
+                if c.isVirtualSlot k then [] else DtorPlan.partsOf hasDtor 1000 [k] t
             | none => []
+          -- the base class subobjects of classes with a virtual base class are destroyed as such, and
+          -- the virtual base class subobjects last, in the reverse order of their construction, by
+          -- the most derived object's destructor ([class.dtor]/13)
+          let subParts := parts.filterMap fun (p, b) => match p with
+            | [k] => if k < ci.bases.length && hasVirtualBase b then some p else none
+            | _ => none
+          let vparts := (ci.vinit.reverse.filter hasDtor).map fun v => (ci.vbasePath v, v)
           ({ cls := ci.id, body := if ci.userDtor then some ci.dtor else none,
-             parts := parts, dynamic := if ci.virtuals.isEmpty then [] else ci.owners } : DtorPlan)
+             parts := parts, subParts := subParts, vparts := vparts,
+             dynamic := if ci.layout.dynamic then ci.owners else [],
+             vdynamic := if ci.layout.dynamic then ci.vowners else [] } : DtorPlan)
         -- [class.virtual]/2: the final overriders in each polymorphic class, for the machine's
         -- virtual calls ([expr.call]/2): how far up the final overrider's object is from the object
         -- of the virtual function's class, and, for a covariant return type, the conversion of its

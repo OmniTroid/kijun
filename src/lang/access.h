@@ -170,6 +170,22 @@ struct AccessView {
   // The path from `d` to its base class subobject of class `b`, if there is exactly one such subobject
   // (View.path?): a virtual base reached by several paths is one ([class.mi]/6).
   bool path(ClassId d, ClassId b, BasePath& out) const { return subs(d, b, &out) == 1; }
+  // A path from `d` to its virtual base class subobject of class `w`, whatever other subobjects of class
+  // `w` it has (View.virtualPath?).
+  bool virtualPath(ClassId d, ClassId w, BasePath& out) const {
+    Vec<BasePath> ps;
+    allPaths(d, w, ps);
+    bool r = false;
+    for (u32 i = 0; i < ps.n && !r; i++) {
+      Sub s = subOf(d, ps[i]);
+      if (s.virt == w && s.path.n == 0) {
+        out = ps[i];
+        r = true;
+      }
+    }
+    free(ps.p);
+    return r;
+  }
   // `b` is a virtual base class of `d` or a base class of one ([class.mi]/4; View.transitivelyVirtual).
   bool transitivelyVirtual(ClassId d, ClassId b) const {
     Vec<BasePath> ps;

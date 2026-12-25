@@ -252,6 +252,8 @@ structure MemberDecl where
   among the first subobjects of the class, in the order of the base-specifiers; its access is that
   of its base-specifier. -/
   base : Bool := false
+  /-- That of a virtual base class ([class.mi]/4). -/
+  virt : Bool := false
   /-- The event that declares it as a member ([class.mem.general]/3); `none` if it has no name. For
   an anonymous union member, the events that declare its members' names as members of the class
   ([class.union.anon]/1). -/

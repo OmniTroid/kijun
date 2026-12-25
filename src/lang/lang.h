@@ -136,6 +136,7 @@ struct MemberDecl {
   // The base class subobject ([class.derived.general]/2), with an empty name, which semantic
   // analysis places first among the class's subobjects.
   bool base = false;
+  bool virt = false;   // that of a virtual base class ([class.mi]/4)
   // The event that declares it as a member ([class.mem.general]/3), NONE without a name; for an
   // anonymous union member, the events that declare its members' names in the class, in `ids`.
   u32 id = 0xffffffffu;
@@ -464,7 +465,12 @@ enum class TK : u8 {
   // polymorphic class `cls` at the path, one in each of its subobjects at the paths in `args` (each its
   // length, then its steps; Layouts.owners), set to `cls` in the phase `op` (DynPhase), each with its
   // own path, by its constructor ([class.cdtor]/4).
-  SetDynamic
+  SetDynamic,
+  // In a list of initializations: the initialization `a` of a base class subobject of a class with a
+  // virtual base class, which has the non-virtual part of its class only: a constructor runs as that
+  // of a base class subobject, without the virtual base class subobjects ([class.base.init]/7, /15),
+  // and zero-initialization reaches the non-virtual part ([dcl.init.general]/6). Mirrors TExpr.asBase.
+  AsBase
 };
 // What a step of a constructor or destructor records of the dynamic type of an object of a
 // polymorphic class (DynPhase in Elab.lean): its construction begun, its base class subobject not yet
@@ -551,6 +557,15 @@ struct TFun {
   // mem-initializers, the default member initializers or default-initialization, in
   // declaration order, each a full-expression ([class.base.init]/7, /9, /15).
   u32 initFrom = 0, initN = 0;
+  // A constructor's initializations of the virtual base class subobjects, in `inits`, before the
+  // others, which it performs only as the constructor of the most derived object ([class.base.init]/7,
+  // /15; TFun.vinits).
+  u32 vinitFrom = 0, vinitN = 0;
+  // A delegating constructor ([class.base.init]/6): its target runs as it does (TFun.delegates).
+  bool delegates = false;
+  // An implicitly-defined assignment operator's assignments of the virtual base class subobjects, in
+  // `lists`, before the body, for the object assigned only (TFun.vbody, policy VBaseAssign::Once).
+  u32 vbodyFrom = 0, vbodyN = 0;
 };
 // A class whose destructor is not trivial ([class.dtor]/8), and its user-provided destructor, if it
 // has one (NONE otherwise): destroying an object of it runs that function's body, then destroys the
@@ -566,6 +581,12 @@ struct DtorInfo {
   // records the class in each as the dynamic type before the body ([class.cdtor]/4), and its end,
   // after the subobjects, ends the records. None for a class that is not polymorphic.
   u32 ownersFrom = 0, ownersN = 0;
+  // The virtual base class subobjects, destroyed after the parts only by the destructor of the most
+  // derived object, in the reverse order of their construction, in `dtorParts` ([class.dtor]/13;
+  // DtorPlan.vparts); and the records of the dynamic type in them, in Program::args
+  // (DtorPlan.vdynamic).
+  u32 vpartsFrom = 0, vpartsN = 0;
+  u32 vownersFrom = 0, vownersN = 0;
 };
 // The final overrider in a class of one of the virtual functions `fn` of it and of its base classes
 // ([class.virtual]/2), for the subobject of `fn`'s class at the path `sub` from the class: the function a
@@ -595,6 +616,9 @@ struct VTable {
 struct DtorPart {
   u32 pathFrom, pathN;
   lookup::ClassId cls{};
+  // A base class subobject of a class with a virtual base class, destroyed as such: without its virtual
+  // base class subobjects (DtorPlan.subParts).
+  bool sub = false;
 };
 // A parameter of a function definition, a variable ([basic.pre]/7).
 struct TParam {
@@ -653,6 +677,24 @@ struct ClassLayout {
   // pointer of its own at offset 0, without a primary base: its first cell records the object's
   // dynamic type (ClassLayout.dynamic, .vptr in Types.lean).
   bool dynamic = false, vptr = false;
+  // The bases that are virtual base classes ([class.mi]/4), by their indices among the bases
+  // (ClassLayout.virtualBases): their members are places in the paths of a conversion only
+  // (Layouts::canon).
+  u64 virtMask = 0;
+  // Its virtual base classes in inheritance graph order with their offsets in a most derived object, in
+  // Layouts::vbaseIds and vbaseOffs (ClassLayout.vbases, .vbaseOffsets), at indices membersN + j of the
+  // paths from it; of its cells and bits the last `vcells`, of its empty class subobjects the last
+  // `vempties`, are those of the virtual base class subobjects of a most derived object; the alignment of
+  // its non-virtual part; its primary base if that is a virtual base class; nearly empty.
+  u32 vbasesFrom = 0, vbasesN = 0;
+  u32 vcells = 0, vempties = 0;
+  u64 nvalign = 0;
+  lookup::ClassId primaryV{};
+  bool nearlyEmpty = false;
+  bool isVirtualSlot(u32 k) const { return k < nbases && k < 64 && ((virtMask >> k) & 1); }
+  u32 nvCellsN() const { return cellsN - vcells; }
+  u32 nvEmptiesN() const { return emptiesN - vempties; }
+  u64 nvAlign() const { return vbasesN == 0 ? align : nvalign; }
 };
 // What layout and the machine need to know of a program's enumerations and classes.
 struct Layouts {
@@ -663,6 +705,9 @@ struct Layouts {
   Vec<u32> memberWidths, bitW, bitLoc;
   Vec<u64> emptyOff;
   Vec<lookup::ClassId> emptyCls;
+  Vec<lookup::ClassId> vbaseIds;
+  Vec<u64> vbaseOffs;
+  bool anyVirtual = false;   // some class has a virtual base class (Layouts.anyVirtual)
   struct EnumBase { lookup::EnumId id; Basic underlying; };
   Vec<EnumBase> enums;
 
@@ -681,7 +726,14 @@ struct Layouts {
   // location, counted from `base` (Layouts.cellBits in Types.lean).
   void cellBits(const Types& types, TypeId ty, u32 base, Vec<u32>& w, Vec<u32>& loc) const;
   // Appends, for each cell of an object, whether it is part of a union object (Layouts.cellVariant).
-  void cellVariant(const Types& types, TypeId ty, Vec<u8>& out) const;
+  void cellVariant(const Types& types, TypeId ty, Vec<u8>& out, bool nv = false) const;
+  // The number of cells of member `k` of an object of class `c` (Layouts.memberCells): a base class
+  // subobject's non-virtual part, none for the place of a virtual base class.
+  u32 memberCells(const Types& types, const ClassLayout& c, u32 k) const;
+  lookup::ClassId vbase(const ClassLayout& c, u32 j) const { return vbaseIds[c.vbasesFrom + j]; }
+  // The canonical path of the subobject at `path` of an object of type `root` (Layouts.canon), into
+  // `out`; false if it is longer than `cap`.
+  bool canon(const Types& types, TypeId root, const u32* path, u32 n, u32* out, u32& outN, u32 cap) const;
   // Appends the empty class subobjects of an object, shifted by `at` (Layouts.emptiesOf).
   void emptiesOf(const Target& t, const Types& types, TypeId ty, u64 at, Vec<u64>& off, Vec<lookup::ClassId>& cls) const;
 };

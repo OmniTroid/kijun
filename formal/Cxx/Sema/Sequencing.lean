@@ -87,6 +87,7 @@ def expr (o : Seq) : Nat → TExpr → TExpr
     | .base c k a => .base c k (go a)
     | .upcast c n a => .upcast c n (go a)
     | .downcast c n a => .downcast c n (go a)
+    | .asBase a => .asBase (go a)
 
 def inits (o : Seq) (is : List (List Nat × TExpr)) : List (List Nat × TExpr) :=
   is.map fun (p, x) => (p, expr o 1000000 x)
@@ -124,7 +125,8 @@ def program (p : Policy) (prog : Program) : Program :=
   let o := Seq.ofPolicy p
   { prog with
     funs := prog.funs.map fun f =>
-      { f with body := f.body.map (stmt o 1000000), inits := inits o f.inits,
+      { f with body := f.body.map (stmt o 1000000), vbody := f.vbody.map (stmt o 1000000), inits := inits o f.inits,
+               vinits := inits o f.vinits,
                paramsAtEnd := f.params.map fun (_, t) => paramAtEnd p prog t }
     -- [intro.execution]/16: a constant initializer is evaluated as a core constant expression
     globals := prog.globals.map fun g => { g with inits := inits (if g.constant then .written else o) g.inits } }

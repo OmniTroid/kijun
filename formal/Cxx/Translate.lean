@@ -14,7 +14,7 @@ declaration (`Sema/Lookup.lean`). -/
 def translateWithLog (t : Target) (dialect : Dialect) (ts : List Lex.Token) (policy : Policy := {}) :
     Except String (Program × Lookup.State) := do
   let ((env, prog), st) ← Parse.topLevel (fun (env, prog) d st => Elab.elabDecl env prog d st.log) {} (ts.length + 1)
-    (Elab.start t dialect) 0 ts
+    (Elab.start t dialect policy) 0 ts
   -- the orders the draft leaves open, decided by the policy (`Sequencing.lean`)
   pure (Sequencing.program policy (← Elab.finish env prog), st)
 

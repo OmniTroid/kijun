@@ -16,7 +16,16 @@ enum class Order : u8 { LeftToRight, RightToLeft };
 // end of the full-expression, the others when the function exits.
 enum class ParamEnd : u8 { Itanium };
 
+// [class.copy.assign]/12, unspecified: whether the implicitly-defined copy or move assignment operator
+// assigns a virtual base class subobject more than once (VBaseAssign in Policy.lean). EachBase: each
+// implicitly-defined assignment operator assigns its direct base classes, virtual ones included, so a
+// virtual base class subobject reached through several is assigned once by each, as Clang and GCC do.
+// Once: the operator of the class of the object assigned assigns each virtual base class subobject
+// once, first; those of its base classes, called for base class subobjects, do not.
+enum class VBaseAssign : u8 { EachBase, Once };
+
 struct Policy {
   Order order = Order::LeftToRight;
   ParamEnd paramEnd = ParamEnd::Itanium;
+  VBaseAssign vbaseAssign = VBaseAssign::EachBase;
 };

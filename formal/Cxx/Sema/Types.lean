@@ -174,8 +174,8 @@ structure ClassLayout where
   /-- The empty class subobjects of an object of the class, the object itself first if it is empty:
   their offsets and classes. Two of one class are not placed at one address ([intro.object]/10). -/
   empties : List (Nat × Lookup.ClassId) := []
-  /-- A dynamic class in the sense of the Itanium C++ ABI: polymorphic ([class.virtual]/1) in the
-  subset, which has no virtual base classes. -/
+  /-- A dynamic class in the sense of the Itanium C++ ABI: polymorphic ([class.virtual]/1), or with a
+  virtual base class. -/
   dynamic : Bool := false
   /-- It has a virtual table pointer of its own, at offset 0: a dynamic class without a primary base,
   whose base class, if any, is not dynamic. Its first cell is not a scalar but the record of the
@@ -183,6 +183,42 @@ structure ClassLayout where
   its active member; a dynamic class with a primary base shares that base's, which is at its own
   first cell too. -/
   vptr : Bool := false
+  /-- The indices of its bases (among `bases`) that are virtual base classes ([class.mi]/4): their
+  members are places in the paths of a conversion only, as an object of the class holds no
+  subobject of them in its non-virtual part; a path through one goes to the virtual base class
+  subobject of the most derived object (`Layouts.canon`). -/
+  virtualBases : List Nat := []
+  /-- Its virtual base classes, direct and indirect, in inheritance graph order (Itanium C++ ABI 2.4,
+  preorder, each once): an object of the class that is a most derived object has a subobject of each,
+  shared by all its subobjects that have it as a virtual base class ([class.mi]/6), at index
+  `members.length + j` of the paths from it, at offset `vbaseOffsets[j]`. -/
+  vbases : List Lookup.ClassId := []
+  vbaseOffsets : List Nat := []
+  /-- Of `cells` and `bits`, the last `vcells` are those of the virtual base class subobjects of a most
+  derived object, and of `empties` likewise the last `vempties`: an object of the class that is a base
+  class subobject has only the others, its non-virtual part. -/
+  vcells : Nat := 0
+  vempties : Nat := 0
+  /-- The alignment of its non-virtual part (Itanium nvalign), which a base class subobject has; its
+  size is `dsize` (nvsize). -/
+  nvalign : Nat := 0
+  /-- Its primary base class if that is a virtual base class (Itanium C++ ABI 2.4 I-2b: a nearly empty
+  one), placed at offset 0 with its non-virtual part. -/
+  primaryV : Option Lookup.ClassId := none
+  /-- Nearly empty (Itanium C++ ABI 1.1): dynamic, with no data except its virtual table pointer and its
+  virtual bases; in the subset, a dynamic class whose non-virtual size is that of a pointer. -/
+  nearlyEmpty : Bool := false
+
+namespace ClassLayout
+/-- The cells of a base class subobject of the class, its non-virtual part. -/
+def nvCells (c : ClassLayout) : List Ty := c.cells.take (c.cells.length - c.vcells)
+def nvBits (c : ClassLayout) : List (Option (Nat × Nat)) := c.bits.take (c.bits.length - c.vcells)
+def nvEmpties (c : ClassLayout) : List (Nat × Lookup.ClassId) := c.empties.take (c.empties.length - c.vempties)
+/-- The alignment of a base class subobject of the class. -/
+def nvAlign (c : ClassLayout) : Nat := if c.vbases.isEmpty then c.align else c.nvalign
+/-- Member `k` is the place of a virtual base class among the bases. -/
+def isVirtualSlot (c : ClassLayout) (k : Nat) : Bool := k < c.bases && c.virtualBases.contains k
+end ClassLayout
 
 /-- What layout and the machine need to know of a program's enumerations and classes. -/
 structure Layouts where
@@ -224,6 +260,15 @@ def cellTypes (L : Layouts) : Ty → List Ty
   | .classT id => ((L.cls? id).map (·.cells)).getD []
   | t => [t]
 
+/-- The cells of member `k` (of type `t`) of an object of class `c`: of a base class subobject its
+non-virtual part (`ClassLayout.nvCells`), of the place of a virtual base class none. -/
+def memberCells (L : Layouts) (c : ClassLayout) (k : Nat) (t : Ty) : List Ty :=
+  if k < c.bases then
+    if c.isVirtualSlot k then [] else match t with
+      | .classT b => ((L.cls? b).map (·.nvCells)).getD []
+      | _ => []
+  else L.cellTypes t
+
 /-- For each cell of an object: its width and memory location if it is a bit-field, as in
 `ClassLayout.bits`, counted from the object's first cell. -/
 def cellBits (L : Layouts) : Ty → List (Option (Nat × Nat))
@@ -236,14 +281,21 @@ def cellBits (L : Layouts) : Ty → List (Option (Nat × Nat))
 /-- For each cell of an object: whether it is part of a union object (its record of the active
 member included), whose copy copies the object representation ([class.copy.ctor]/16,
 [class.copy.assign]/13). -/
-def cellVariant (L : Layouts) : Nat → Ty → List Bool
-  | 0, _ => []
-  | fuel + 1, .array _ e n => (List.replicate n (cellVariant L fuel e)).flatten
-  | fuel + 1, .classT id => match L.cls? id with
+def cellVariantS (L : Layouts) : Nat → Bool → Ty → List Bool
+  | 0, _, _ => []
+  | fuel + 1, _, .array _ e n => (List.replicate n (cellVariantS L fuel false e)).flatten
+  | fuel + 1, nv, .classT id => match L.cls? id with
     | some c => if c.isUnion then List.replicate c.cells.length true
-      else (if c.vptr then [false] else []) ++ (c.members.map (cellVariant L fuel)).flatten
+      else (if c.vptr then [false] else []) ++ (c.members.zipIdx.map fun (t, k) =>
+          if k < c.bases then (if c.isVirtualSlot k then [] else cellVariantS L fuel true t)
+          else cellVariantS L fuel false t).flatten ++
+        -- a most derived object's virtual base class subobjects, after its non-virtual part
+        (if nv then [] else (c.vbases.map fun v => cellVariantS L fuel true (.classT v)).flatten)
     | none => []
-  | _ + 1, _ => [false]
+  | _ + 1, _, _ => [false]
+
+/-- For each cell of an object that is a most derived object: whether it is part of a union object. -/
+def cellVariant (L : Layouts) (fuel : Nat) (t : Ty) : List Bool := cellVariantS L fuel false t
 
 /-- The empty class subobjects of an object of the type, by offset and class (`ClassLayout.empties`). -/
 def emptiesOf (t : Target) (L : Layouts) : Ty → List (Nat × Lookup.ClassId)
@@ -254,22 +306,37 @@ def emptiesOf (t : Target) (L : Layouts) : Ty → List (Nat × Lookup.ClassId)
     if one.isEmpty then [] else (List.range n).flatMap fun i => one.map fun (o, c) => (o + i * sz, c)
   | _ => []
 
-/-- The type of the subobject at `path`: array indices and member indices. -/
+/-- The type of the subobject at `path`: array indices and member indices, and after a class's members
+the indices of the virtual base class subobjects of a most derived object of it (`ClassLayout.vbases`). -/
 def typeAt (L : Layouts) : Ty → List Nat → Ty
   | .array _ t _, _ :: rest => typeAt L t rest
   | .classT id, k :: rest =>
     match L.cls? id with
-    | some c => typeAt L (c.members.getD k (.basic .void)) rest
+    | some c =>
+      if k < c.members.length then typeAt L (c.members.getD k (.basic .void)) rest
+      else match c.vbases[k - c.members.length]? with
+        | some v => typeAt L (.classT v) rest
+        | none => .basic .void
     | none => .classT id
   | t, _ => t
 
-/-- Index of the first cell of the subobject at `path`. -/
+/-- The number of cells of a base class subobject of class `v`. -/
+def nvCellCount (L : Layouts) (v : Lookup.ClassId) : Nat := ((L.cls? v).map (·.nvCells.length)).getD 0
+
+/-- Index of the first cell of the subobject at `path`: a base class subobject has the cells of its
+non-virtual part, and a most derived object's virtual base class subobjects follow its non-virtual
+part. -/
 def cellIndex (L : Layouts) : Ty → List Nat → Nat
   | .array _ t _, i :: rest => i * cellCount L t + cellIndex L t rest
   | .classT id, k :: rest =>
     match L.cls? id with
-    | some c => (if c.isUnion || c.vptr then 1 else 0) + ((c.members.take k).map (cellCount L)).sum +
-                  cellIndex L (c.members.getD k (.basic .void)) rest
+    | some c =>
+      if k < c.members.length then
+        (if c.isUnion || c.vptr then 1 else 0) + ((c.members.zipIdx.take k).map fun (t, i) => (L.memberCells c i t).length).sum +
+          cellIndex L (c.members.getD k (.basic .void)) rest
+      else
+        let j := k - c.members.length
+        c.nvCells.length + ((c.vbases.take j).map L.nvCellCount).sum + cellIndex L (.classT (c.vbases.getD j id)) rest
     | none => 0
   | _, _ => 0
 
@@ -282,9 +349,22 @@ def owners (L : Layouts) : Nat → Lookup.ClassId → List (List Nat)
   | fuel + 1, id => match L.cls? id with
     | some c => (if c.vptr then [[]] else []) ++
         ((c.members.take c.bases).zipIdx.flatMap fun (t, k) => match t with
-          | .classT b => (owners L fuel b).map (k :: ·)
+          | .classT b => if c.isVirtualSlot k then [] else (owners L fuel b).map (k :: ·)
           | _ => [])
     | none => []
+
+/-- Those of an object of class `id` that is a most derived object: of its non-virtual part
+(`owners`), then of each virtual base class subobject, in the order of `ClassLayout.vbases`. -/
+def ownersComplete (L : Layouts) (id : Lookup.ClassId) : List (List Nat) :=
+  owners L 1000 id ++ match L.cls? id with
+    | some c => c.vbases.zipIdx.flatMap fun (v, j) => (owners L 1000 v).map ((c.members.length + j) :: ·)
+    | none => []
+
+/-- Those of the virtual base class subobjects of an object of class `id` that is a base class
+subobject, by their paths from it through the index of each virtual base class after its members, which
+`canon` takes to the virtual base class subobject of the most derived object. -/
+def ownersVirtual (L : Layouts) (id : Lookup.ClassId) : List (List Nat) :=
+  (ownersComplete L id).drop (owners L 1000 id).length
 
 /-- The path from an object of a dynamic class `id` to the subobject whose first cell records its
 dynamic type: down its primary bases (Itanium C++ ABI 2.4, which share its virtual table pointer)
@@ -306,9 +386,54 @@ def offsetOf (t : Target) (L : Layouts) : Ty → List Nat → Nat
   | .array _ e _, i :: rest => i * (sizeAlign t L e).1 + offsetOf t L e rest
   | .classT id, k :: rest =>
     match L.cls? id with
-    | some c => c.offsets.getD k 0 + offsetOf t L (c.members.getD k (.basic .void)) rest
+    | some c =>
+      if k < c.members.length then c.offsets.getD k 0 + offsetOf t L (c.members.getD k (.basic .void)) rest
+      else
+        let j := k - c.members.length
+        c.vbaseOffsets.getD j 0 + offsetOf t L (.classT (c.vbases.getD j id)) rest
     | none => 0
   | _, _ => 0
+
+/-- The canonical path of the subobject at `path` of an object of type `root` (MODEL.md 14, [I]): a
+step through the place of a virtual base class among a class's bases, or through the index of one of
+its virtual base classes after its members, from a subobject that is a base class subobject or a most
+derived object, goes to that virtual base class subobject of the most derived object containing it
+([class.mi]/6, [intro.object]/6), the index of the virtual base class after the most derived object's
+members. A member subobject and an array element are most derived objects; a base class subobject is
+part of the most derived object containing its derived class's. Every other step is kept. Without
+virtual base classes every path is canonical. -/
+def canon (L : Layouts) (root : Ty) (path : List Nat) : List Nat :=
+  go root path [] [] root
+where
+  /-- `ty` is the type at `pre`, a part of the most derived object at `md` of type `mdTy`. -/
+  go : Ty → List Nat → List Nat → List Nat → Ty → List Nat
+    | _, [], pre, _, _ => pre
+    | .array _ e _, i :: rest, pre, _, _ => go e rest (pre ++ [i]) (pre ++ [i]) e
+    | .classT id, k :: rest, pre, md, mdTy =>
+      match L.cls? id with
+      | some c =>
+        let virt : Option Lookup.ClassId :=
+          if c.isVirtualSlot k then (match c.members[k]? with | some (.classT v) => some v | _ => none)
+          else if k ≥ c.members.length then c.vbases[k - c.members.length]?
+          else none
+        match virt with
+        | some v =>
+          match mdTy with
+          | .classT m => match L.cls? m with
+            | some mc => match mc.vbases.idxOf? v with
+              | some j => go (.classT v) rest (md ++ [mc.members.length + j]) md mdTy
+              | none => pre ++ k :: rest
+            | none => pre ++ k :: rest
+          | _ => pre ++ k :: rest
+        | none =>
+          let t := c.members.getD k (.basic .void)
+          if k < c.bases then go t rest (pre ++ [k]) md mdTy
+          else go t rest (pre ++ [k]) (pre ++ [k]) t
+      | none => pre ++ k :: rest
+    | _, rest, pre, _, _ => pre ++ rest
+
+/-- Some class of the program has a virtual base class: paths may need `canon`. -/
+def anyVirtual (L : Layouts) : Bool := L.classes.any (!·.vbases.isEmpty)
 end Layouts
 
 def alignUp (x a : Nat) : Nat := if a == 0 then x else (x + a - 1) / a * a
@@ -380,50 +505,193 @@ def baseStep (L : Layouts) (acc : Nat × Nat × Nat × List (Nat × Lookup.Class
   match L.cls? kb.2 with
   | none => acc
   | some b =>
-    let conflicts (o : Nat) := b.empties.any fun (m, c) => emp.contains (o + m, c)
-    let o := if b.empty && !conflicts 0 then 0 else avoidEmpty emp b.empties b.align (emp.length + 1) (alignUp ds b.align)
-    let emp := emp ++ b.empties.map fun (m, c) => (o + m, c)
-    if b.empty then (ds, max al b.align, max sz (o + b.size), emp, offs ++ [(kb.1, o)])
-    else (o + b.dsize, max al b.align, max sz (o + b.dsize), emp, offs ++ [(kb.1, o)])
+    -- a base class subobject has the non-virtual part of its class: nvsize (`dsize`), nvalign and its
+    -- empty subobjects there
+    let bEmp := b.nvEmpties
+    let conflicts (o : Nat) := bEmp.any fun (m, c) => emp.contains (o + m, c)
+    let o := if b.empty && !conflicts 0 then 0 else avoidEmpty emp bEmp b.nvAlign (emp.length + 1) (alignUp ds b.nvAlign)
+    let emp := emp ++ bEmp.map fun (m, c) => (o + m, c)
+    if b.empty then (ds, max al b.nvAlign, max sz (o + b.size), emp, offs ++ [(kb.1, o)])
+    else (o + b.dsize, max al b.nvAlign, max sz (o + b.dsize), emp, offs ++ [(kb.1, o)])
 
-/-- The layout of a class from its direct base classes, in the order of their base-specifiers, and
-its non-static data members and unnamed bit-fields, in declaration order ([class.mem.general]/24,
-[class.bit]/1); the size is rounded up to the alignment, and a class without members has size 1
-([class.pre]/7, note; [expr.sizeof]/2). Policy (target, the Itanium C++ ABI 2.4,
-implementation-defined: the order of base class subobjects is unspecified,
-[class.derived.general]/5, and when an object has zero size implementation-defined,
-[intro.object]/10): a `dynamic` class whose first dynamic base, its primary base, shares that
-base's virtual table pointer, and a dynamic class without one has a pointer of its own at offset 0
-(size and alignment 8); the primary base goes first, at offset 0, then the other bases in
-declaration order (`baseStep`): an empty base takes no space and goes at offset 0 unless a
-subobject of its type is already there, and one that is not empty at the data size so far, so in
-the tail padding of a base before it that is not POD for the purpose of layout; then the members,
-from the data size. The class's size covers its base class subobjects'. -/
-def classLayout (t : Target) (L : Layouts) (id : Lookup.ClassId) (fields : List Field) (standardLayout : Bool)
-    (bases : List Lookup.ClassId := []) (pod : Bool := true) (dynamic : Bool := false) : ClassLayout :=
-  let primary := if dynamic then bases.findIdx? fun b => ((L.cls? b).map (·.dynamic)).getD false else none
+/-- The classes of the base class subobjects of an object of class `id`, each class once: those the
+layouts of its bases give, depth first. -/
+def Layouts.baseClasses (L : Layouts) : Nat → Lookup.ClassId → List Lookup.ClassId
+  | 0, _ => []
+  | fuel + 1, id => match L.cls? id with
+    | some c => ((c.members.take c.bases).flatMap fun t => match t with
+        | .classT b => b :: baseClasses L fuel b
+        | _ => []).eraseDups
+    | none => []
+
+/-- The primary base class of a class, by its layout: the class of its non-virtual primary base, or
+its virtual one. -/
+def Layouts.primaryOf (L : Layouts) (id : Lookup.ClassId) : Option Lookup.ClassId :=
+  match L.cls? id with
+  | some c => match c.primary with
+    | some k => match c.members[k]? with
+      | some (.classT b) => some b
+      | _ => c.primaryV
+    | none => c.primaryV
+  | none => none
+
+/-- The subobjects of an object of class `x` in inheritance graph order (Itanium C++ ABI 2.4,
+preorder, from `x` to its bases in the order of their base-specifiers, each virtual base class once,
+those of `seen` not again): each by its class, the virtual base class whose subobject holds it (none
+for the non-virtual part of the most derived object) and its offset in that subobject. -/
+def Layouts.graphOrder (L : Layouts) : Nat → Lookup.ClassId → Option Lookup.ClassId → Nat → List Lookup.ClassId →
+    List (Lookup.ClassId × Option Lookup.ClassId × Nat) × List Lookup.ClassId
+  | 0, _, _, _, seen => ([], seen)
+  | fuel + 1, x, cont, off, seen => match L.cls? x with
+    | none => ([], seen)
+    | some c =>
+      (c.members.take c.bases).zipIdx.foldl (fun (acc : List (Lookup.ClassId × Option Lookup.ClassId × Nat) × List Lookup.ClassId) (t, k) =>
+        match t with
+        | .classT b =>
+          if c.isVirtualSlot k then
+            if acc.2.contains b then acc
+            else let (r, seen) := graphOrder L fuel b (some b) 0 (acc.2 ++ [b]); (acc.1 ++ r, seen)
+          else let (r, seen) := graphOrder L fuel b cont (off + c.offsets.getD k 0) acc.2; (acc.1 ++ r, seen)
+        | _ => acc) ([(x, cont, off)], seen)
+
+/-- The non-virtual part of the layout of a class (`classLayout`): its virtual base classes in
+inheritance graph order, whether it is dynamic, its primary base (non-virtual, by its index, or
+virtual), whether it has a virtual table pointer of its own, the data size, alignment and size after
+its non-virtual bases and members, the offsets of its bases and members, its empty class subobjects. -/
+structure NVPart where
+  vbases : List Lookup.ClassId
+  dynamic : Bool
+  primary : Option Nat
+  primaryV : Option Lookup.ClassId
+  vptr : Bool
+  /-- after the members: the end in bits, the alignment, the empty class subobjects -/
+  fin : Nat
+  al : Nat
+  emp : List (Nat × Lookup.ClassId)
+  /-- the size after the bases, and the offsets of the bases and of the members -/
+  sz : Nat
+  baseOffs : List Nat
+  offs : List Nat
+
+def nvPart (t : Target) (L : Layouts) (fields : List Field) (bases : List Lookup.ClassId) (dynamic : Bool)
+    (virtualBases : List Nat) : NVPart :=
+  let isV (k : Nat) : Bool := virtualBases.contains k
+  let nvIdx := (List.range bases.length).filter (!isV ·)
+  -- [class.mi]/4, /6: its virtual base classes, direct and indirect, in inheritance graph order
+  let vbases : List Lookup.ClassId :=
+    (bases.zipIdx.flatMap fun (b, k) => (if isV k then [b] else []) ++ ((L.cls? b).map (·.vbases)).getD []).eraseDups
+  let dynamic := dynamic || !vbases.isEmpty
+  let primary := if dynamic then nvIdx.find? fun k => (((bases[k]?).bind L.cls?).map (·.dynamic)).getD false else none
+  -- I-2b: the primary bases of its base classes, and the nearly empty virtual base classes
+  let indirect := ((bases.flatMap fun b => b :: L.baseClasses 1000 b).eraseDups).filterMap L.primaryOf
+  let nearly := vbases.filter fun v => ((L.cls? v).map (·.nearlyEmpty)).getD false
+  let primaryV : Option Lookup.ClassId :=
+    if dynamic && primary.isNone then
+      match nearly.find? (!indirect.contains ·) with
+      | some v => some v
+      | none => nearly.head?
+    else none
   let vptr := dynamic && primary.isNone
-  let order := primary.toList ++ (List.range bases.length).filter (some · != primary)
+  let order := primary.toList ++ nvIdx.filter (some · != primary)
+  let pEmpties := match primaryV.bind L.cls? with
+    | some p => p.nvEmpties
+    | none => []
   let start : Nat × Nat × Nat × List (Nat × Lookup.ClassId) × List (Nat × Nat) :=
-    if vptr then (8, 8, 8, [], []) else (0, 1, 0, [], [])
-  let (ds, al0, sz, emp0, boffs) := (order.filterMap fun k => (bases[k]?).map (k, ·)).foldl (baseStep L) start
-  let (fin, al, offs, emp) := fields.foldl (fieldStep t L) (ds * 8, al0, [], emp0)
+    if vptr then (8, 8, 8, pEmpties, []) else (0, 1, 0, [], [])
+  let b := (order.filterMap fun k => (bases[k]?).map (k, ·)).foldl (baseStep L) start
+  let f := fields.foldl (fieldStep t L) (b.1 * 8, b.2.1, [], b.2.2.2.1)
+  { vbases := vbases, dynamic := dynamic, primary := primary, primaryV := primaryV, vptr := vptr,
+    fin := f.1, al := f.2.1, emp := f.2.2.2, sz := b.2.2.1,
+    baseOffs := (List.range bases.length).map fun k => (b.2.2.2.2.lookup k).getD 0, offs := f.2.2.1 }
+
+/-- III: the virtual base class subobjects of a most derived object of class `id`, after its non-virtual
+part `n` (non-virtual size `nv`): one that is the primary base of a subobject before it in inheritance
+graph order is at that subobject's address, the others placed in inheritance graph order as
+non-virtual bases. The alignment and size of the object, and the offset of each. -/
+def vbaseAlloc (L : Layouts) (id : Lookup.ClassId) (bases : List Lookup.ClassId) (virtualBases : List Nat)
+    (n : NVPart) (nv : Nat) : Nat × Nat × List Nat :=
+  let isV (k : Nat) : Bool := virtualBases.contains k
+  let top : List (Lookup.ClassId × Option Lookup.ClassId × Nat) :=
+    (bases.zipIdx.foldl (fun (acc : List (Lookup.ClassId × Option Lookup.ClassId × Nat) × List Lookup.ClassId) (b, k) =>
+      if isV k then
+        if acc.2.contains b then acc
+        else let r := L.graphOrder 1000 b (some b) 0 (acc.2 ++ [b]); (acc.1 ++ r.1, r.2)
+      else let r := L.graphOrder 1000 b none (n.baseOffs.getD k 0) acc.2; (acc.1 ++ r.1, r.2))
+      ([(id, none, 0)], [])).1
+  let primaryIn (x : Lookup.ClassId) : Option Lookup.ClassId := if x == id then n.primaryV else (L.cls? x).bind (·.primaryV)
+  let holder (v : Lookup.ClassId) : Option (Option Lookup.ClassId × Nat) :=
+    (top.find? fun (x, _, _) => primaryIn x == some v).map fun (_, c, o) => (c, o)
+  let alloc := n.vbases.zipIdx.filter fun (v, _) => (holder v).isNone
+  let r := (alloc.map fun (v, j) => (j, v)).foldl (baseStep L) ((n.fin + 7) / 8, n.al, nv, n.emp, [])
+  let rec place : Nat → Lookup.ClassId → Nat
+    | 0, _ => 0
+    | fuel + 1, v => match holder v with
+      | some (none, o) => o
+      | some (some w, o) => place fuel w + o
+      | none => match n.vbases.idxOf? v with
+        | some j => (r.2.2.2.2.lookup j).getD 0
+        | none => 0
+  (r.2.1, r.2.2.1, n.vbases.map (place 1000))
+
+/-- The layout of a class from its direct base classes, in the order of their base-specifiers, those
+of `virtualBases` virtual ([class.mi]/4), and its non-static data members and unnamed bit-fields, in
+declaration order ([class.mem.general]/24, [class.bit]/1); the size is rounded up to the alignment,
+and a class without members has size 1 ([class.pre]/7, note; [expr.sizeof]/2). Policy (target, the
+Itanium C++ ABI 2.4, implementation-defined: the order of base class subobjects is unspecified,
+[class.derived.general]/5, and when an object has zero size implementation-defined,
+[intro.object]/10): a `dynamic` class (polymorphic, or with a virtual base class) whose first dynamic
+non-virtual base, its primary base, shares that base's virtual table pointer, and a dynamic class
+without one has a pointer of its own at offset 0 (size and alignment 8), which a nearly empty virtual
+base class chosen as its primary base shares (I-2b: the first in inheritance graph order that is not
+the primary base of another of its base classes, else the first); the primary base goes first, at
+offset 0, then the other non-virtual bases in declaration order (`baseStep`): an empty base takes no
+space and goes at offset 0 unless a subobject of its type is already there, and one that is not
+empty at the data size so far, so in the tail padding of a base before it that is not POD for the
+purpose of layout; then the members, from the data size. That is the non-virtual part, which a base
+class subobject of the class has (nvsize, nvalign). A most derived object has its virtual base class
+subobjects after it, in inheritance graph order (`ClassLayout.vbases`): each placed as a non-virtual
+base, except one that is the primary base of a subobject before it in inheritance graph order, which
+shares that subobject's address (III). The class's size covers all of them. -/
+def classLayout (t : Target) (L : Layouts) (id : Lookup.ClassId) (fields : List Field) (standardLayout : Bool)
+    (bases : List Lookup.ClassId := []) (pod : Bool := true) (dynamic : Bool := false)
+    (virtualBases : List Nat := []) : ClassLayout :=
+  let isV (k : Nat) : Bool := virtualBases.contains k
+  let n := nvPart t L fields bases dynamic virtualBases
   let named := fields.filter (·.named)
   let baseTy : List Ty := bases.map .classT
   let members := baseTy ++ named.map (·.ty)
-  let empty := !dynamic && named.isEmpty && fields.all (·.width == some 0) &&
+  let empty := !n.dynamic && named.isEmpty && fields.all (·.width == some 0) &&
     bases.all fun b => ((L.cls? b).map (·.empty)).getD true
-  let nv := max ((fin + 7) / 8) sz
-  let size := alignUp (max nv 1) al
-  { id := id, members := members, offsets := (List.range bases.length).map (fun k => (boffs.lookup k).getD 0) ++ offs,
+  let nv := max ((n.fin + 7) / 8) n.sz
+  let va := vbaseAlloc L id bases virtualBases n nv
+  let vbaseOffsets := va.2.2
+  let al := max 1 va.1
+  let size := alignUp (max va.2.1 1) al
+  let nvCellsOf (b : Lookup.ClassId) : List Ty := ((L.cls? b).map (·.nvCells)).getD []
+  let nvCells := (if n.vptr then [.classT id] else []) ++
+    (bases.zipIdx.flatMap fun (b, k) => if isV k then [] else nvCellsOf b) ++ (named.map (L.cellTypes ·.ty)).flatten
+  let vcellsL := n.vbases.flatMap nvCellsOf
+  let baseBits : List (Option (Nat × Nat)) := bases.zipIdx.foldl (fun acc (b, k) =>
+    if isV k then acc
+    else acc ++ ((((L.cls? b).map (·.nvBits)).getD []).map (·.map fun (w, r) => (w, r + acc.length))))
+    (if n.vptr then [none] else [])
+  let nvBitsL := (fields.foldl (bitsStep L) (baseBits, none, false)).1
+  let vbitsL := (n.vbases.foldl (fun acc v =>
+    acc ++ ((((L.cls? v).map (·.nvBits)).getD []).map (·.map fun (w, r) => (w, r + nvBitsL.length + acc.length)))) [])
+  let nvEmp := (if empty then [(0, id)] else []) ++ n.emp
+  let vEmp := (n.vbases.zip vbaseOffsets).flatMap fun (v, o) =>
+    (((L.cls? v).map (·.nvEmpties)).getD []).map fun (m, c) => (o + m, c)
+  { id := id, members := members, offsets := n.baseOffs ++ n.offs,
     size := size, align := al,
-    cells := (if vptr then [.classT id] else []) ++ (members.map (L.cellTypes ·)).flatten, standardLayout := standardLayout,
+    cells := nvCells ++ vcellsL, standardLayout := standardLayout,
     widths := baseTy.map (fun _ => none) ++ named.map (·.width),
-    bits := ((baseTy.map fun bt => ({ ty := bt } : Field)) ++ fields).foldl (bitsStep L)
-      ((if vptr then [none] else []), none, false) |>.1,
-    hasBase := !bases.isEmpty, bases := bases.length, primary := primary, empty := empty, pod := pod,
+    bits := nvBitsL ++ vbitsL,
+    hasBase := !bases.isEmpty, bases := bases.length, primary := n.primary, empty := empty, pod := pod,
     dsize := if pod then size else nv,
-    empties := (if empty then [(0, id)] else []) ++ emp, dynamic := dynamic, vptr := vptr }
+    empties := nvEmp ++ vEmp, dynamic := n.dynamic, vptr := n.vptr,
+    virtualBases := virtualBases, vbases := n.vbases, vbaseOffsets := vbaseOffsets, vcells := vcellsL.length,
+    vempties := vEmp.length, nvalign := n.al, primaryV := n.primaryV,
+    nearlyEmpty := n.dynamic && (if pod then size else nv) == 8 }
 
 /-- The layout of a union ([class.union.general]/3): each member allocated as if it were the
 sole member of a class, all at offset 0; the size the largest of theirs rounded up to the

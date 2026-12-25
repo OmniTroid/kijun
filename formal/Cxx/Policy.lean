@@ -31,11 +31,31 @@ inductive ParamEnd where
   | itanium
   deriving BEq, Repr, DecidableEq
 
+/-- [class.copy.assign]/12, unspecified: whether the implicitly-defined copy or move assignment
+operator assigns a virtual base class subobject more than once (MODEL.md 14). -/
+inductive VBaseAssign where
+  /-- Each implicitly-defined assignment operator assigns the direct base classes of its class, virtual
+  ones included, by their assignment operators, so a virtual base class subobject reached through
+  several direct base classes is assigned once by each: as Clang and GCC do. -/
+  | eachBase
+  /-- The implicitly-defined assignment operator of the class of the object assigned assigns each of
+  its virtual base class subobjects once, first, in the order of their initialization
+  ([class.base.init]/15); those of its base classes, called for base class subobjects, do not. -/
+  | once
+  deriving BEq, Repr, DecidableEq
+
+def VBaseAssign.byName : String → Option VBaseAssign
+  | "each" => some .eachBase
+  | "once" => some .once
+  | _ => none
+
 structure Policy where
   /-- The order of the evaluations the draft leaves unsequenced or indeterminately sequenced. -/
   order : Order := .leftToRight
   /-- When a parameter is destroyed. -/
   paramEnd : ParamEnd := .itanium
+  /-- How often an implicitly-defined assignment operator assigns a virtual base class subobject. -/
+  vbaseAssign : VBaseAssign := .eachBase
   deriving Repr
 
 def Policy.default : Policy := {}
