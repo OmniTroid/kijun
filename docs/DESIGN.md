@@ -452,11 +452,16 @@ purpose of layout (MODEL 14); with several bases the Itanium placement of 2.4 II
 (MODEL 14). A dynamic (polymorphic) class shares the virtual table pointer of its
 first dynamic base, its primary base, or has its own at offset 0, its base class
 subobjects then following it; a secondary dynamic base keeps its own; it is not POD
-for layout. In the machine each such pointer's place is a cell recording the
-dynamic type, with the path from the recorded class's object, set by
-the steps semantic analysis puts in constructors and plans of destruction, as a
-union's first cell records its active member; a virtual call reads it and runs the
-final overrider the class's table gives (MODEL 14). The layout also records, for each cell, whether it
+for layout; a nearly empty polymorphic virtual base class can be the primary base of a class
+without a dynamic non-virtual base (S16, exercised with virtual functions since S17). In the
+machine each such pointer's place is a cell recording the dynamic type, with the path to it from
+an object of the recorded class (its canonical path in a most derived one) and where that object
+is, which for a constructor or destructor run as a base class subobject's is its place in the most
+derived object (the role of the Itanium construction virtual tables; S17), set by the steps
+semantic analysis puts in constructors and plans of destruction, as a union's first cell records
+its active member; a virtual call reads it and runs the final overrider the class's table gives
+for that subobject, a table whose entries are identified by function and canonical subobject path,
+one for a shared virtual base class subobject (MODEL 14). The layout also records, for each cell, whether it
 is a bit-field and which memory location it belongs to, which the machine uses
 to reduce stored values to the width and to detect unsequenced accesses. A union
 object's first cell records its active member, which the machine checks on every
@@ -566,8 +571,10 @@ Where the work actually stands, and what was deliberately done out of order:
   dynamic type, also during construction and destruction, virtual destructors, pure virtual functions
   and abstract classes, covariant return types; S14, and with several bases S15), virtual base classes
   (shared subobjects in lookup and access, construction and destruction by the most derived class,
-  their Itanium layout, conversions through the record of the dynamic type; S16, virtual functions with
-  them not yet), and so is overloading of functions, member functions, constructors and assignment
+  their Itanium layout, conversions through the record of the dynamic type; S16), and virtual functions
+  with them (final overriders per shared subobject with the ill-formed case of two, `this` adjustments
+  and covariant results through the most derived object, the records of virtual base class subobjects
+  during construction and destruction, abstract classes with virtual bases; S17), and so is overloading of functions, member functions, constructors and assignment
   operators (S3, S4); templates are not.
 - Step 1 is built for what the subset uses (S6):
   - the schema generator, with one schema, the event log and the tables of entities

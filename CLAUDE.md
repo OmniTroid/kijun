@@ -79,8 +79,16 @@ DESIGN.md, build order).
   `TFun.vinits`, `TExpr.asBase`, `DtorPlan.vparts`), the potentially constructed subobjects of the
   special members, the Itanium layout of virtual bases (nvsize, primary and indirect primary nearly
   empty bases), and conversions to them by the most derived object's subobject, checked against the
-  record of the dynamic type ([conv.ptr]/3, [basic.life]/7, /8, part of [class.cdtor]/3); virtual
-  functions in a class with a virtual base class stop as not in the reference yet).
+  record of the dynamic type ([conv.ptr]/3, [basic.life]/7, /8, part of [class.cdtor]/3); and virtual
+  functions with virtual base classes: a table of final overriders with one entry per function and
+  shared subobject, identified by its canonical path in a most derived object (`liftSub`), the final
+  overrider of a shared subobject the class's own or the one the direct bases' candidates leave
+  ([class.virtual]/2, [I] per subobject, two ill-formed: `groupSubs`, `finalOverriders`,
+  `overriderConflicts`), records of the dynamic type that also hold where the recorded class's object
+  is, so calls through a shared subobject and from constructors and destructors run in base-subobject
+  mode find their entry and adjust `this` through the most derived object, covariant results converted
+  by [conv.ptr]/3's conversion (`upcastPtr`), and abstract classes whose virtual base classes are not
+  potentially constructed subobjects ([special]/7)).
   `tests/run/run.py` checks each
   program's result against its expectation and against binaries built by the
   compilers.
@@ -213,12 +221,13 @@ DESIGN.md, build order).
   record of the subobject called on, finds that subobject's entry and runs its final overrider,
   detecting [basic.life]/7, [class.base.init]/18 (for polymorphic classes), [class.cdtor]/4 and
   [class.abstract]/6. `Formal/Virtual.lean` proves the table's and the steps' cheap properties.
-- Next: virtual functions with virtual base classes, reference first, then C++ (S16 item 8: final
-  overriders per subobject with shared subobjects and [class.virtual]/2's ill-formed case of two, `this`
-  adjustments and covariant returns through the record, the records of the virtual bases during
-  construction and destruction for [class.cdtor]/4); then [conv.mem]/2 with S13's member-pointer paths and
-  their comparison revisited; construction states (MODEL 9.1: [class.base.init]/18 for classes that are
-  not polymorphic, the sibling case of [class.cdtor]/4, the rest of [class.cdtor]/3); member function
-  calls in the class's own definition (S12, `E.f()`, `C::f()`); then S14's list (`dynamic_cast` and
-  `typeid`, delete-expressions, a virtual assignment operator, pointers to member functions,
-  `sizeof(T())`).
+- Virtual functions with virtual base classes (S17): the table of final overriders (`overriderTable` in
+  `formal/Cxx/Sema/Elab.lean`, `buildTable` in `src/lang/sema.cpp`) and the record of the dynamic type
+  (`Val.dyn`, C++ `VK::Dyn` with `dynPaths`) are described in MODEL 14, "Virtual functions";
+  `Formal/Virtual.lean` proves that without virtual bases the table is S15's.
+- Next: [conv.mem]/2 with S13's member-pointer paths and their comparison revisited; construction states
+  (MODEL 9.1: [class.base.init]/18 for classes that are not polymorphic, the sibling case of
+  [class.cdtor]/4, the rest of [class.cdtor]/3, a call through a shared virtual base from a base-subobject
+  constructor's mem-initializers); member function calls in the class's own definition (S12, `E.f()`,
+  `C::f()`); then S14's list (`dynamic_cast` and `typeid`, delete-expressions, a virtual assignment
+  operator, pointers to member functions, `sizeof(T())`).
