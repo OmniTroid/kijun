@@ -358,6 +358,13 @@ struct Parser {
         named = true;
         base = ty;
         pos++;
+      } else if (isKw("virtual")) {
+        // [dcl.fct.spec]/2: `virtual` only in the first declaration of a non-static member function,
+        // which is in its class's member-specification; there, after other decl-specifiers, it is not
+        // in the reference yet
+        if (lk.innermost().region == Region::Class) good = fail("'virtual' after a type specifier is not in the reference yet");
+        else good = fail("'virtual' outside a member-specification");
+        break;
       } else {
         bool notYet = false;
         notYet |= laterSpecifier(pos) || isKw("typedef");
@@ -1392,8 +1399,10 @@ struct Parser {
 
   // What follows the parameters of a member function declarator: the cv-qualifier-seq (only
   // `const` in the subset) and the ref-qualifier, `rq` 0 for `&`, 1 for `&&` and -1 for none
-  // ([dcl.fct]/1).
-  bool cvQualifiers(bool& c, int& rq) {
+  // ([dcl.fct]/1). In a `member` declaration of the member-specification, a virt-specifier-seq and
+  // a pure-specifier may follow (virtSpecifiers, pureSpecifier); elsewhere neither may
+  // ([class.mem.general]/1, /19).
+  bool cvQualifiers(bool& c, int& rq, bool member = false) {
     c = isKw("const");
     if (c) pos++;
     rq = isPunct("&") ? 0 : isPunct("&&") ? 1 : -1;
@@ -1405,11 +1414,46 @@ struct Parser {
       if (isKw(k)) return fail("this specifier after a function declarator is not in the reference yet");
     if (isPunct("&") || isPunct("&&")) return fail("a second ref-qualifier");
     if (isPunct("->")) return fail("a trailing return type is not in the reference yet");
-    if (isPunct("=") && !isKw("delete", pos + 1) && !isKw("default", pos + 1))
-      return fail("a pure-specifier on a function that is not virtual");   // [class.mem.general]/17
-    if (pos < ts.n && ts[pos].kind == TokKind::Ident && (ts[pos].text == Str("override") || ts[pos].text == Str("final")))
-      return fail("'override' and 'final' are not in the reference yet");
+    if (isPunct("=") && !member && !isKw("delete", pos + 1) && !isKw("default", pos + 1))
+      return fail("a pure-specifier outside a member declaration");   // [class.mem.general]/1
+    // [class.mem.general]/19: a virt-specifier-seq only in the first declaration of a virtual member
+    // function, which is in its class's member-specification
+    if (!member && pos < ts.n && ts[pos].kind == TokKind::Ident && (ts[pos].text == Str("override") || ts[pos].text == Str("final")))
+      return fail("a virt-specifier outside the first declaration of a virtual member function");
     return true;
+  }
+
+  // The virt-specifier-seq after a member function declarator ([class.mem.general]/1): `override`
+  // and `final`, each at most once (/19).
+  bool virtSpecifiers(bool& o, bool& f) {
+    o = f = false;
+    for (u32 i = 0; i < 2 && pos < ts.n && ts[pos].kind == TokKind::Ident; i++) {
+      if (ts[pos].text == Str("override")) {
+        if (o) return fail("duplicate 'override'");
+        o = true;
+      } else if (ts[pos].text == Str("final")) {
+        if (f) return fail("duplicate 'final'");
+        f = true;
+      } else break;
+      pos++;
+    }
+    return true;
+  }
+
+  // A pure-specifier `= 0` after a member function declarator ([class.mem.general]/1), the token `0`
+  // as spelled; `= delete` and `= default` are function-bodies ([dcl.fct.def.general]/1), and
+  // anything else after `=` is neither.
+  bool pureSpecifier(bool& pure) {
+    pure = false;
+    if (!isPunct("=")) return true;
+    if (pos + 1 < ts.n && ts[pos + 1].kind == TokKind::Int) {
+      if (!ts[pos + 1].intLit.zero) return fail("a function is initialized by something other than a pure-specifier");
+      pure = true;
+      pos += 2;
+      return true;
+    }
+    if (isKw("delete", pos + 1) || isKw("default", pos + 1)) return true;
+    return fail("a function is initialized by something other than a pure-specifier");
   }
 
   // The tokens of a compound-statement from its `{` to the matching `}`: skips them and
@@ -1540,7 +1584,7 @@ struct Parser {
   // member-declarator-list after the decl-specifier-seq, up to and including `;`
   // ([class.mem.general]). Each member's name is declared in the class scope of `cid`.
   bool memberDeclarators(ClassId cid, bool c, TypeId b, Access acc, bool st, bool inl, Vec<MemberDecl>& out,
-                         Vec<MethodDef>& meths, Vec<u32>& bodies, Vec<u32>& inits) {
+                         Vec<MethodDef>& meths, Vec<u32>& bodies, Vec<u32>& inits, bool virt = false) {
     for (bool first = true;; first = false) {
       u32 ln = line();
       Str name;
@@ -1554,6 +1598,7 @@ struct Parser {
         TypeId ut = b;
         ptrOps(uc, ut);
         if (isPunct(":")) {
+          if (virt) return fail("'virtual' in the declaration of a data member");   // [dcl.fct.spec]/1
           if (st) return fail("a bit-field shall not be a static member");   // [class.bit]/1
           pos++;
           MemberDecl m{Str("", 0), uc, ut, acc, ln, NONE, false};
@@ -1573,6 +1618,7 @@ struct Parser {
       if (isPunct("(")) {
         // a member function, [class.mfct]
         if (unknown) return fail("a function cannot return an array");   // [dcl.fct]/11
+        if (virt && name == Str("operator=")) return fail("a virtual assignment operator is not in the reference yet");
         pos++;
         MethodDef m{};
         m.name = name;
@@ -1580,7 +1626,13 @@ struct Parser {
         m.access = acc;
         m.line = ln;
         m.isStatic = st;
-        if (!params(m.paramsFrom, m.paramsN, false, &m.paramScope) || !cvQualifiers(m.c, m.rq)) return false;
+        m.virt = virt;
+        if (!params(m.paramsFrom, m.paramsN, false, &m.paramScope) || !cvQualifiers(m.c, m.rq, true)) return false;
+        // member-declarator: declarator virt-specifier-seq? pure-specifier? ([class.mem.general]/1);
+        // whether the function is virtual, which they need (/17, /19), is decided with the class
+        if (!virtSpecifiers(m.override_, m.final_) || !pureSpecifier(m.pure)) return false;
+        // [class.abstract]/2 (note): no declaration has both a pure-specifier and a definition
+        if (m.pure && isPunct("{")) return fail("a function declaration with both a pure-specifier and a definition");
         // function-body `= delete ;` or `= default ;` ([dcl.fct.def.general]/1)
         if (isPunct("=") && (isKw("delete", pos + 1) || isKw("default", pos + 1))) {
           m.deleted = isKw("delete", pos + 1);
@@ -1603,6 +1655,7 @@ struct Parser {
         bodies.push(NONE);
       } else {
         if (name == Str("operator=")) return fail("an operator function is a function");   // [over.oper.general]/1
+        if (virt) return fail("'virtual' in the declaration of a data member");   // [dcl.fct.spec]/1
         if (unknown) return fail("the member has an incomplete array type");   // [class.mem.general]/20
         if (isPunct(":") && st) return fail("a bit-field shall not be a static member");   // [class.bit]/1
         // [dcl.inline]/5: `inline` on a variable that is not a static data member here
@@ -1761,6 +1814,15 @@ struct Parser {
         if (!memberDeclarators(cid, c, ty, acc, false, false, out, meths, bodies, inits)) return false;
         continue;
       }
+      // the function-specifier `virtual`, at most once, only in a function declaration
+      // ([dcl.fct.spec]/1), and that of a non-static member function (/2)
+      bool virt = isKw("virtual");
+      if (virt) {
+        pos++;
+        if (isKw("virtual")) return fail("duplicate 'virtual'");
+        if (isKw("typedef") || isAliasDecl() || isKw("using") || startsClassDef() || startsEnumDef())
+          return fail("'virtual' outside the declaration of a function");
+      }
       bool explicit_ = isKw("explicit");
       u32 at = explicit_ ? pos + 1 : pos;
       // a conversion function ([class.conv.fct]/1)
@@ -1769,6 +1831,7 @@ struct Parser {
         return fail("a conversion function is not in the reference yet");
       }
       bool ctor = cls.n > 0 && at < ts.n && ts[at].kind == TokKind::Ident && ts[at].text == cls && isPunct("(", at + 1);
+      if (ctor && virt) return fail("a constructor cannot be virtual");   // [class.ctor.general]/1
       if (ctor) {
         // a constructor: its declarator-id is the injected-class-name ([class.ctor.general]/1)
         MethodDef m{};
@@ -1811,11 +1874,16 @@ struct Parser {
         m.ret = types.basic(Basic::Void);
         m.access = acc;
         m.dtor = true;
+        m.virt = virt;
         pos += 3;
         if (isKw("void") && isPunct(")", pos + 1)) pos++;
         if (!isPunct(")")) return fail("a destructor has no parameters");
         pos++;
         m.paramsFrom = ast.params.n;
+        // [class.dtor]/11: it may be declared virtual and with a pure-specifier, after a
+        // virt-specifier-seq ([class.mem.general]/1)
+        if (!virtSpecifiers(m.override_, m.final_) || !pureSpecifier(m.pure)) return false;
+        if (m.pure && isPunct("{")) return fail("a function declaration with both a pure-specifier and a definition");
         u32 start = NONE;
         if (isPunct("=") && isKw("default", pos + 1)) {
           m.defaulted = true;
@@ -1826,8 +1894,6 @@ struct Parser {
           m.deleted = true;
           pos += 2;
           if (!expect(";")) return false;
-        } else if (isPunct("=")) {
-          return fail("a pure-specifier on a destructor that is not virtual");   // [class.mem.general]/17
         } else if (isPunct(";")) {
           pos++;
         } else if (isPunct("{")) {
@@ -1840,12 +1906,13 @@ struct Parser {
         bodies.push(start);
         continue;
       }
-      static const char* const later[] = {"virtual", "friend", "mutable", "constexpr"};
+      static const char* const later[] = {"friend", "mutable", "constexpr"};
       for (const char* k : later)
         if (isKw(k)) return fail("this member declaration is not in the reference yet");
-      // `static` ([class.static]) and `inline` ([dcl.inline]) before the type specifiers
+      // `static` ([class.static]), `inline` ([dcl.inline]) and `virtual` ([dcl.fct.spec]) before the
+      // type specifiers
       bool st = false, inl = false;
-      for (u32 i = 0; i < 3; i++) {
+      for (u32 i = 0; i < 4; i++) {
         if (isKw("static")) {
           if (st) return fail("duplicate 'static'");   // [dcl.spec.general]/2
           st = true;
@@ -1854,8 +1921,14 @@ struct Parser {
           if (inl) return fail("duplicate 'inline'");
           inl = true;
           pos++;
+        } else if (isKw("virtual")) {
+          if (virt) return fail("duplicate 'virtual'");   // [dcl.fct.spec]/1
+          virt = true;
+          pos++;
         }
       }
+      // [dcl.fct.spec]/2: `virtual` only on a non-static member function
+      if (st && virt) return fail("a static member function cannot be virtual");
       if ((st || inl) && (startsClassDef() || startsEnumDef() || isPunct("~") ||
                           (cls.n > 0 && pos + 1 < ts.n && ts[pos].kind == TokKind::Ident && ts[pos].text == cls && isPunct("(", pos + 1))))
         return fail("'static' or 'inline' here is not in the reference yet");
@@ -1865,7 +1938,7 @@ struct Parser {
       // [class.mem.general]/17: the member-declarator-list is omitted only after a
       // class-specifier or an enum-specifier
       if (isPunct(";")) return fail("a member declaration that declares nothing");
-      if (!memberDeclarators(cid, c, b, acc, st, inl, out, meths, bodies, inits)) return false;
+      if (!memberDeclarators(cid, c, b, acc, st, inl, out, meths, bodies, inits, virt)) return false;
     }
   }
 

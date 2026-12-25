@@ -32,6 +32,27 @@ inductive Obj where
   | temp : TempId → Obj
   deriving DecidableEq, Repr
 
+/-- What a step of a constructor or destructor records of the dynamic type of an object of a
+polymorphic class `c` (MODEL.md 14): `c`'s construction has begun and its base class subobject is not
+yet initialized; it is initialized, so that calls of virtual functions go to `c`'s final overriders
+([class.cdtor]/4) until a more derived class's constructor has its own base class subobject; `c`'s
+destruction has begun ([class.dtor]/13). -/
+inductive DynPhase where
+  | started
+  | constructed
+  | destroying
+  deriving DecidableEq, Repr, BEq
+
+/-- A virtual function call ([expr.call]/2): the class of the object expression as written, before
+its conversion to the class of the selected function, and whether the call is written as a class
+member access (`E.f()`, `E->f()`) rather than `f()` in a member function, which is `(*this).f()`
+([class.mfct.non.static]/2): [class.cdtor]/4 makes the first undefined for an object expression of a
+class derived from the one under construction or destruction. -/
+structure VCall where
+  cls : ClassId
+  explicit : Bool
+  deriving DecidableEq, Repr
+
 /-- Typed expressions. Operands of arithmetic nodes are prvalues already converted to
 the operation's type. The `Seq` of a node orders its unsequenced operands or its arguments. -/
 inductive TExpr where
@@ -129,8 +150,14 @@ inductive TExpr where
   /-- A call of the non-static member function with this ID, of class `cls`, for the object a
   glvalue designates ([expr.call]/7), with the arguments. With `argsFirst` the call is written
   in operator notation `x = y`, whose operands are sequenced as for the built-in operator: the
-  argument before the object expression ([over.match.oper]/2, [expr.assign]/1). -/
-  | mcall : ClassId → Lookup.FunId → TExpr → List TExpr → Bool → Seq → TExpr
+  argument before the object expression ([over.match.oper]/2, [expr.assign]/1). A virtual call
+  (`VCall`) runs the final overrider of the function in the dynamic type of the object
+  ([expr.call]/2), from the program's tables (`Program.vtables`). -/
+  | mcall : ClassId → Lookup.FunId → TExpr → List TExpr → Bool → Seq → Option VCall → TExpr
+  /-- In a list of initializations of an object: the record of the dynamic type of the object of
+  polymorphic class `cls` at this path set to `cls` in this phase (`DynPhase`), by its constructor
+  ([class.cdtor]/4). -/
+  | setDynamic : ClassId → DynPhase → TExpr
   /-- In a list of initializations of an object: the expression, evaluated with `this`
   pointing to the subobject at this path of the object, whose default member initializer it
   comes from ([expr.prim.this]/5). -/
@@ -218,6 +245,29 @@ structure DtorPlan where
   cls : ClassId
   body : Option Lookup.FunId
   parts : List (List Nat × ClassId)
+  /-- The class is polymorphic: its destruction records `cls` as the dynamic type of the object
+  before the body ([class.cdtor]/4, `DynPhase.destroying`), and its end, after the subobjects,
+  ends the record ([basic.life]/1). -/
+  dynamic : Bool := false
+
+/-- The final overrider in a class `C` of one of the virtual functions `fn` of `C` and of its base
+classes ([class.virtual]/2): the function a virtual call of `fn` runs for an object of dynamic type
+`C` ([expr.call]/2). Its `this` is the object of its class, `up` base class hops above the object of
+`fn`'s class that the call designates; `pure` when it is a pure virtual function, whose virtual call
+is undefined ([class.abstract]/6); with a covariant return type, the result converted to `fn`'s
+return type, to a base class `hops` hops up from the class `ret` ([class.virtual]/9). -/
+structure FinalOverrider where
+  fn : Lookup.FunId
+  final : Lookup.FunId
+  up : Nat
+  pure : Bool := false
+  ret : Option (ClassId × Nat) := none
+
+/-- The final overriders in class `cls`, one for each virtual function of it and of its base classes,
+as semantic analysis decides them (`ClassInfo.virtuals`). -/
+structure VTable where
+  cls : ClassId
+  entries : List FinalOverrider
 
 /-- The subobjects at `path` of type `ty` to destroy, the last constructed first. -/
 def DtorPlan.partsOf (hasDtor : ClassId → Bool) : Nat → List Nat → Ty → List (List Nat × ClassId)
@@ -241,6 +291,8 @@ structure Program where
   layouts : Layouts := {}
   /-- The classes whose destructor is not trivial, with the plan of destruction of each. -/
   dtors : List DtorPlan := []
+  /-- The polymorphic classes, with the final overriders in each ([class.virtual]/2). -/
+  vtables : List VTable := []
 
 /-- The definition of function `f`, the one the machine runs when it calls `f`. -/
 def Program.def? (prog : Program) (f : Lookup.FunId) : Option TFun := prog.funs.find? (·.fn == f)
@@ -342,6 +394,54 @@ structure MethodInfo where
   /-- The event of its member-declaration ([class.mem.general]/3), which class member lookup finds
   ([over.match.funcs.general]/1: the candidates are the functions of the lookup set). -/
   id : Option Nat := none
+  /-- A virtual function ([class.virtual]/1): declared `virtual`, or overriding a virtual function of
+  a base class; declared with a pure-specifier ([class.abstract]/2), and marked `final` (/4). -/
+  virt : Bool := false
+  pure : Bool := false
+  final : Bool := false
+
+/-- A virtual function of a class or of one of its base classes ([class.virtual]/1), with what
+overriding asks of its declaration (/2, /4, /7, /8, /17), and its final overrider in the class whose
+record it is in (/2), with that function's class and return type and whether it is pure. A
+destructor is named `~`, with no parameters. -/
+structure Virtual where
+  fn : Lookup.FunId
+  cls : ClassId
+  name : String
+  params : List Ty
+  const : Bool := false
+  refQual : Option Bool := none
+  ret : Ty
+  deleted : Bool := false
+  final : Bool := false
+  pure : Bool := false
+  over : Lookup.FunId
+  overCls : ClassId
+  overRet : Ty
+  overPure : Bool := false
+  /-- The base class hops from the final overrider's class up to `cls`, and for a covariant return
+  type the conversion of its result to `ret`'s class (`FinalOverrider.up`, `.ret`), decided where the
+  final overrider is (`ClassInfo.virtuals`). -/
+  up : Nat := 0
+  retConv : Option (ClassId × Nat) := none
+
+/-- [class.virtual]/2: whether the virtual function `o` of a class overrides `v`, a virtual function
+of a base class: both destructors, or neither and their declarations correspond ([basic.scope.scope]/4)
+as `Fun.same` decides it for two declarations of one class ([I]: the object parameters `cv B&` and
+`cv D&` compared without their classes). -/
+def Virtual.overrides (o v : Virtual) : Bool :=
+  if v.name == "~" then o.name == "~"
+  else o.name != "~" && (Lookup.Fun.method v.cls o.name o.params o.const o.refQual false false).same
+    (.method v.cls v.name v.params v.const v.refQual false false)
+
+/-- The virtual functions of a class, each with its final overrider in the class ([class.virtual]/2):
+those of its base class (`base`, each with its final overrider in the base class), whose final
+overrider becomes the class's own function that overrides it if `over` gives one, and the virtual
+functions the class declares (`own`, each its own final overrider). -/
+def overriderTable (base own : List Virtual) (over : Virtual → Option Virtual) : List Virtual :=
+  base.map (fun v => match over v with
+    | some m => { v with over := m.over, overCls := m.overCls, overRet := m.overRet, overPure := m.overPure }
+    | none => v) ++ own
 
 /-- A static data member ([class.static.data]): one object with static storage duration,
 the variable `id`, whose key is `member(class, name)`, not a subobject of the class. -/
@@ -448,6 +548,13 @@ structure ClassInfo where
   base : Option (ClassId × Access) := none
   /-- It declares a non-static data member or a bit-field ([class.prop]/2). -/
   ownFields : Bool := false
+  /-- Its destructor is virtual ([class.virtual]/1), pure ([class.abstract]/2). -/
+  dtorVirtual : Bool := false
+  dtorPure : Bool := false
+  /-- The virtual functions of the class and of its base classes, each with its final overrider in
+  the class ([class.virtual]/2): with single inheritance there is one each. A class with one is
+  polymorphic (/1); one whose final overrider of one is pure is abstract ([class.abstract]/4). -/
+  virtuals : List Virtual := []
 
 /-- A function that is not a member ([dcl.fct]): its type, the function it is ([basic.link]/8), the
 default arguments of its parameters supplied so far, each converted to the parameter's type where
@@ -859,6 +966,17 @@ def Env.complete (env : Env) : Ty → Bool
   | .func .. => false
   | _ => true
 
+/-- Whether the type is an abstract class ([class.abstract]/4: one of whose virtual functions the final
+overrider is pure), or an array of them. -/
+def Env.abstract (env : Env) : Ty → Bool
+  | .classT id => ((env.cls? id).map (·.virtuals.any (·.overPure))).getD false
+  | .array _ e _ => env.abstract e
+  | _ => false
+
+/-- [basic.lval]/9: a prvalue does not have an abstract class type (nor an array of one). -/
+def Env.prvalueOk (env : Env) (t : Ty) : Except Err Unit :=
+  if env.abstract t then err env "a prvalue of abstract class type" else pure ()
+
 /-- [expr.sizeof]/2: the size of a reference type is that of the referenced type. -/
 def Env.sizeOfTy (env : Env) : Ty → Nat
   | .ref _ t => (env.layouts.sizeAlign env.target t).1
@@ -880,6 +998,25 @@ def defaultCtor (env : Env) (ci : ClassInfo) : Except Err CtorInfo :=
     else pure c
   | [] => err env "the class has no default constructor"
   | _ => err env "the class has several default constructors"
+
+/-- The initializations of the subobjects of an object of class `ci` at `path` by a constructor, a list
+for each subobject in order, with the steps that record the object's dynamic type if `ci` is
+polymorphic ([class.cdtor]/4, MODEL.md 14): its construction begun, before its base class subobject is
+initialized ([class.base.init]/18), and the class itself, after that and before the members, so that a
+virtual call from the members' initializers and the body runs the final overrider in `ci`. -/
+def withDynamic (ci : ClassInfo) (path : List Nat) (parts : List (List (List Nat × TExpr))) : List (List Nat × TExpr) :=
+  if ci.virtuals.isEmpty then parts.flatten
+  else match ci.base, parts with
+    | some _, b :: rest =>
+      [(path, .setDynamic ci.id .started)] ++ b ++ [(path, .setDynamic ci.id .constructed)] ++ rest.flatten
+    | _, _ => (path, .setDynamic ci.id .constructed) :: parts.flatten
+
+/-- The initialization of the object at `path` as a whole, if the list is that: by a constructor or a
+copy, at the object's own path, and not a step of a constructor that records its dynamic type
+(`withDynamic`), after which nothing need be initialized. -/
+def wholeInit (path : List Nat) : List (List Nat × TExpr) → Option TExpr
+  | [(p, e)] => if p == path && !(match e with | .setDynamic .. => true | _ => false) then some e else none
+  | _ => none
 
 /-- The initializations the default member initializers make in default-initializing the
 subobject at `path` (of type `ty`) of an object, in declaration order: those of its members
@@ -926,8 +1063,9 @@ where
       match ci.members.zipIdx.find? (·.1.hasInit) with
       | some (_, k) => memberDefault env fuel ci path k copyList
       | none => if copyList && !ci.members.isEmpty then memberDefault env fuel ci path 0 copyList else pure []
-    else
-    ci.members.zipIdx.flatMapM fun (_, k) => memberDefault env fuel ci path k copyList
+    else do
+    let parts ← ci.members.zipIdx.mapM fun (_, k) => memberDefault env fuel ci path k copyList
+    pure (withDynamic ci path parts)
   /-- Member `k` of the object of class `ci` at `path`, without an initializer of its own: from
   its default member initializer if it has one ([dcl.init.aggr]/6, [class.base.init]/9),
   else as `dmiInits` says. -/
@@ -1501,6 +1639,8 @@ def convertTo (env : Env) (to : Ty) (r : R) : Except Err TExpr :=
     match env.cls? a with
     | none => err env "the class is incomplete here"
     | some ci => do
+      -- [basic.lval]/9: the converting constructor's result is a prvalue of the class
+      env.prvalueOk (.classT a)
       let (c, vs) ← selectCtor env ci 1 .copy (fun pt _ => icsArgWith noUser env pt r) fun pt _ => argStd env pt r
       match ← ctorInits env ci c vs [] with
       | [([], e)] => pure e
@@ -1649,7 +1789,7 @@ def selectAssign (env : Env) (ci : ClassInfo) (obj : R) (arg : Arg) : Except Err
       -- begin the lifetime of union members ([class.union.general]/5)
       pure (.ok (a, { e := .assign xt (activateL env oe) (.load xt (.deref v)), ty := xt, cat := .lvalue }))
     else
-      let call := TExpr.mcall ci.id a.fn oe [v] true .unset
+      let call := TExpr.mcall ci.id a.fn oe [v] true .unset none
       pure (.ok (a, match a.ret with
         | .ref c t => { e := .deref call, ty := t, cat := .lvalue, const := c }
         | t => { e := call, ty := t, cat := .prvalue }))
@@ -2646,6 +2786,9 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
           if m.deleted then return ← err env s!"the member function '{n}' is deleted"        -- [dcl.fct.def.delete]/2
           if !(match m.ret with | .classT _ => env.complete m.ret | _ => true) then
             return ← err env s!"'{n}' returns an incomplete class type"                     -- [expr.call]/15
+          -- [expr.call]/7: no parameter of abstract class type; [basic.lval]/9: nor a prvalue result
+          if m.params.any env.abstract then return ← err env s!"'{n}' is called with a parameter of abstract class type"
+          env.prvalueOk m.ret
           let result (call : TExpr) : R := match m.ret with
             | .ref c t => { e := .deref call, ty := t, cat := .lvalue, const := c }
             | t => { e := call, ty := t, cat := .prvalue }
@@ -2670,7 +2813,12 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
                 | _ => o.e
               let oe := env.toBase oc ((env.steps oc ci.id).getD 0) oe
               let vs ← (args.zip m.params).mapM fun (a, pt) => elabArg fuel env pt a
-              pure (result (.mcall ci.id m.fn oe vs false .unset))
+              -- [expr.call]/2: a call of a virtual function is a virtual call unless the id-expression
+              -- is a qualified-id ([class.virtual]/16), `E.C::f()` or `C::f()`, the latter `(*this).C::f()`
+              -- in a member function ([class.mfct.non.static]/2)
+              let qualified := match f with | .memberName .. | .memberQ .. => true | _ => false
+              let vc : Option VCall := if m.virt && !qualified then some { cls := oc, explicit := pre } else none
+              pure (result (.mcall ci.id m.fn oe vs false .unset vc))
       match member? with
       | some (cls, desig, n, set) =>
         match env.cls? cls with
@@ -2750,6 +2898,9 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
           -- [expr.call]/15: a prvalue result has a complete type
           if !(match sig.ret with | .classT _ => env.complete sig.ret | _ => true) then
             err env s!"'{n}' returns an incomplete class type"
+          -- [expr.call]/7: no parameter of abstract class type; [basic.lval]/9: nor a prvalue result
+          else if sig.params.any env.abstract then err env s!"'{n}' is called with a parameter of abstract class type"
+          else if env.abstract sig.ret then err env "a prvalue of abstract class type"
           else do
             -- [expr.call]/7: each parameter is copy-initialized with its argument, the parameters
             -- for which there is none with their default arguments ([dcl.fct.default]/1, /9)
@@ -2762,6 +2913,8 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
       | _ => err env "a call of something other than a named function is not in the reference yet"
     | .cast kind _ to a => do
       checkTy env to
+      -- [basic.lval]/9: the result of a cast to a class type is a prvalue of it
+      env.prvalueOk to
       let r ← elabExpr fuel env a
       -- [expr.cast]/4: a cast in C-style or functional notation may convert to or from an
       -- inaccessible base class
@@ -2858,6 +3011,7 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
     | .braceCast ty cs => do
       -- [expr.type.conv]/2: direct-list-initialization of the result object
       checkTy env ty
+      env.prvalueOk ty   -- [basic.lval]/9
       if !env.complete ty then err env "the type is incomplete"
       else
         let v ← listValue fuel env ty cs true
@@ -2866,6 +3020,7 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
       -- [expr.type.conv]/2: T() value-initializes; [dcl.init.general]/8: zero-initialization,
       -- then the default constructor, which must not be deleted
       checkTy env ty
+      env.prvalueOk ty   -- [basic.lval]/9
       if !env.complete ty then err env "the type is incomplete"
       else if env.defaultDeleted ty then err env "the default constructor of the class is deleted"
       else match ty with
@@ -2885,6 +3040,7 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
     | .ctorCall ty args => do
       -- [expr.type.conv]/2: a direct-initialization of the result object
       checkTy env ty
+      env.prvalueOk ty   -- [basic.lval]/9
       match ty with
       | .classT id =>
         match env.cls? id with
@@ -3371,10 +3527,11 @@ def listValue (fuel : Nat) (env : Env) (ty : Ty) (cs : List Init) (direct : Bool
   | fuel + 1 =>
     match ty, cs with
     | .classT _, _ => do
-      match ← initBraced fuel env ty [] cs direct with
+      let inits ← initBraced fuel env ty [] cs direct
       -- a constructor or a copy initializes the object itself
-      | [([], e)] => pure e
-      | inits => pure (.build ty inits)
+      match wholeInit [] inits with
+      | some e => pure e
+      | none => pure (.build ty inits)
     | .array .., _ | .ref .., _ | .basic .void, _ | .func .., _ =>
       err env "this list-initialization is not in the reference yet"
     | _, [.expr e] => do
@@ -3480,9 +3637,9 @@ def initFor (env : Env) (ty : Ty) (i : Init) (direct : Bool) : Except Err (Bool 
   -- an object initialized as a whole by a constructor or a copy is not zeroed first
   -- ([dcl.init.general]/9: value-initialization with a user-provided default constructor)
   let wholeOrZeroed (inits : Inits) : Except Err (Bool × Inits) :=
-    match inits with
-    | [([], _)] => pure (false, inits)
-    | _ => pure (true, inits)
+    match wholeInit [] inits with
+    | some _ => pure (false, inits)
+    | none => pure (true, inits)
   match i, isArray with
   | .expr (.string _), true => do pure (true, ← initBraced 1000000 env ty [] [i])
   | .expr _, true => err env "an array needs a braced initializer or a string literal"
@@ -3538,6 +3695,8 @@ def elabVar (env : Env) (d : VarDecl) (global : Bool) (key : VarKey) :
   | .ref .. => pure ()
   | _ =>
     if !env.complete ty then return ← err env s!"'{d.name}' has an incomplete type"
+    -- [basic.def]/5: nor with an abstract class type, nor an array of one
+    if env.abstract ty then return ← err env s!"'{d.name}' has an abstract class type"
     -- [class.dtor]/14: the variable's destructor is invoked at the exit of its block, or at
     -- termination for static storage duration, in the context of its construction
     env.dtorCheck ty
@@ -3931,16 +4090,87 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
       -- [dcl.fct.def.default]/1: only a special member function is explicitly defaulted
       if m.defaulted then return ← err env s!"'{m.name}' is not a special member function and cannot be defaulted"
       checkM ({ name := m.name, ret := m.ret, params := m.params.map (·.ty), const := m.const, access := m.access,
-                deleted := m.deleted, static := m.static, refQual := m.refQual, fn := f, id := m.id } :: seen) ms
+                deleted := m.deleted, static := m.static, refQual := m.refQual, fn := f, id := m.id,
+                virt := m.virt, pure := m.pure, final := m.final } :: seen) ms
+  let methodDefs := (withFn.filter fun (m, _) => !m.ctor && !m.dtor && m.name != "operator=").map (·.1)
   let methods ← checkM [] (withFn.filter fun (m, _) => !m.ctor && !m.dtor && m.name != "operator=")
+  -- [class.virtual]/2: the virtual functions of the base classes, each with its final overrider in
+  -- the base class
+  let baseVirtuals : List Virtual := match d.base with
+    | some (b, _) => ((env.cls? b).map (·.virtuals)).getD []
+    | none => []
+  -- [class.virtual]/2: a member function that corresponds to a virtual function `v` of a base class
+  -- ([basic.scope.scope]/4) overrides it, whether or not `v` is visible (/3); [I] the object
+  -- parameters, `cv B&` and `cv D&`, are compared as `Fun.same` compares those of two declarations
+  -- in one class, without their classes, since read strictly /3 would never find them the same
+  let corresponds (m : MethodInfo) (v : Virtual) : Bool :=
+    v.name != "~" && (Lookup.Fun.method v.cls m.name m.params m.const m.refQual m.static false).same
+      (.method v.cls v.name v.params v.const v.refQual false false)
+  -- (a static member function is not virtual, so `Virtual.overrides` of the table does not meet one)
+  -- /8: the return type of an overrider is the overridden function's, or covariant with it: pointers
+  -- or lvalue references to classes (the subset has no other cv-qualification of them), the
+  -- overridden function's class the overrider's or an unambiguous base class of it accessible in the
+  -- overrider's class, no more cv-qualified than the overridden function's; /9: a class other than
+  -- the overridden function's complete at the locus of the overriding declaration or the class itself
+  let retOk (m : MethodInfo) (v : Virtual) : Except Err Unit := do
+    if m.ret == v.ret then return ()
+    let cov : Option (Bool × ClassId × Bool × ClassId) := match m.ret, v.ret with
+      | .ptr dc (.classT x), .ptr bc (.classT y) | .ref dc (.classT x), .ref bc (.classT y) => some (dc, x, bc, y)
+      | _, _ => none
+    let some (dc, x, bc, y) := cov | return ← err env s!"the return type of '{m.name}' differs from that of the function it overrides"
+    if dc && !bc then return ← err env s!"the return type of '{m.name}' is more cv-qualified than that of the function it overrides"
+    let mpoint := (m.id.map (· + 1)).getD env.point
+    if x != d.id && !Lookup.isComplete env.log mpoint x then
+      return ← err env s!"the class in the return type of '{m.name}' is incomplete at its declaration"
+    let cenv := env.memberCtx d.id
+    match cenv.steps x y with
+    | some _ => if cenv.baseOk y x then pure () else err env s!"the class in the return type of the function '{m.name}' overrides is an inaccessible base class"
+    | none => err env s!"the return type of '{m.name}' is not covariant with that of the function it overrides"
+  -- which virtual functions of the base classes each member function overrides, and the checks
+  -- overriding makes; a function that overrides one is virtual (/1)
+  let methods ← (methods.zip methodDefs).mapM fun (m, md) => do
+    let env := { env with line := md.line }
+    let os := baseVirtuals.filter (corresponds m)
+    let virt := md.virt || !os.isEmpty
+    -- [I] [class.virtual]/1 makes only a non-static member function virtual, as its notes /11 and
+    -- [class.static.mfct]/2 say, so a static one that would override a virtual function is ill-formed
+    if m.static && !os.isEmpty then return ← err env s!"the static member function '{m.name}' overrides a virtual function"
+    if d.isUnion && virt then return ← err env "a union has no virtual functions"   -- [class.union.general]/4
+    if md.pure && !virt then return ← err env "a pure-specifier on a function that is not virtual"   -- [class.mem.general]/17
+    if (md.override || md.final) && !virt then
+      return ← err env s!"a virt-specifier on '{m.name}', which is not virtual"   -- [class.mem.general]/19
+    if md.override && os.isEmpty then
+      return ← err env s!"'{m.name}' is marked override and overrides no member function of a base class"   -- [class.virtual]/5
+    for v in os do
+      if v.final then return ← err env s!"'{m.name}' overrides a function marked final"   -- /4
+      if v.refQual != m.refQual then return ← err env s!"the ref-qualifier of '{m.name}' differs from that of the function it overrides"   -- /7
+      if v.deleted != m.deleted then return ← err env s!"'{m.name}' and the function it overrides are not both deleted"   -- /17
+      retOk m v
+    pure { m with virt := virt }
   -- [class.dtor]/4: one destructor; /2: else one implicitly declared
   let dtorDefs := d.methods.filter (·.dtor)
   if dtorDefs.length > 1 then return ← err env "a destructor is declared twice"   -- [class.mem.general]/8
+  -- [class.virtual]/2: the destructor, declared or implicitly declared, corresponds to the
+  -- destructor of a base class ([basic.scope.scope]/4) and so overrides it if that is virtual
+  let baseDtorV := baseVirtuals.find? (·.name == "~")
+  let dtorVirtual := dtorDefs.any (·.virt) || baseDtorV.isSome
+  let dtorPure := dtorDefs.any (·.pure)
+  for md in dtorDefs do
+    let env := { env with line := md.line }
+    if md.pure && !dtorVirtual then return ← err env "a pure-specifier on a destructor that is not virtual"   -- [class.mem.general]/17
+    if (md.override || md.final) && !dtorVirtual then return ← err env "a virt-specifier on a destructor that is not virtual"   -- /19
+    if md.override && baseDtorV.isNone then
+      return ← err env "the destructor is marked override and overrides no destructor of a base class"   -- [class.virtual]/5
+  if let some v := baseDtorV then
+    if v.final then return ← err env "the destructor overrides a destructor marked final"   -- [class.virtual]/4
+  if d.isUnion && dtorVirtual then return ← err env "a union has no virtual functions"   -- [class.union.general]/4
+  -- [class.virtual]/1: a polymorphic class, which has a virtual function, its own or a base class's
+  let poly := !baseVirtuals.isEmpty || methods.any (·.virt) || dtorVirtual
   -- user-provided: not defaulted or deleted on its first declaration ([dcl.fct.def.default]/5)
   let userDtor := dtorDefs.any fun m => !m.defaulted && !m.deleted
   let dtorAccess := (dtorDefs.head?.map (·.access)).getD .pub
   -- [class.dtor]/8: trivial if not user-provided and the members' are
-  let trivialDtor := !userDtor && d.members.all fun m => match scalarOf m.ty with
+  let trivialDtor := !userDtor && !dtorVirtual && d.members.all fun m => match scalarOf m.ty with
     | .classT id => ((env.cls? id).map (·.trivialDtor)).getD true
     | _ => true
   -- constructors ([class.ctor]): those the class declares, each identified by its position
@@ -3999,12 +4229,13 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
   let mOfS := match own.head? with
     | some m => m.ty :: mset 100 m.ty
     | none => []
-  let standard := sameAccess && ms.all (fun m =>
+  -- [class.prop]/2: no virtual functions either
+  let standard := !poly && sameAccess && ms.all (fun m =>
     !isRef m.ty && ((elemCls m.ty).map (·.layout.standardLayout)).getD true) &&
     ((if fields.isEmpty then 0 else 1) + (baseInfos.filter (·.ownFields)).length ≤ 1) &&
     !baseInfos.any (fun bi => mOfS.contains (.classT bi.id))
-  -- [dcl.init.aggr]/1: no user-declared constructors
-  let aggregate := !userCtors && ms.all (·.access == .pub)
+  -- [dcl.init.aggr]/1: no user-declared constructors, and no virtual functions
+  let aggregate := !userCtors && !poly && ms.all (·.access == .pub)
   -- [class.default.ctor]/2: members with a default member initializer do not count
   -- for a union only a reference member would (/2.1, which [class.union.general]/4 excludes)
   -- the context of the class's implicitly defined special member functions, for the subobject
@@ -4061,9 +4292,13 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
   let dtorDeleted := (dtorDefs.any (·.deleted)) || (!userDtor && subDtorUnusable)
   if userDtor && subDtorUnusable then
     return ← err env "the destructor of the class destroys a subobject whose destructor is deleted or inaccessible"
+  -- [class.virtual]/17: a deleted destructor does not override one that is not, nor the reverse
+  if let some v := baseDtorV then
+    if v.deleted != dtorDeleted then return ← err env "the destructor and the destructor it overrides are not both deleted"
   let membersTrivial := ms.all (memberTrivial ·.ty)
   let userCopy := userDefs.find? fun m => isCopyParams (m.params.map (·.ty))
-  let trivialCopy := membersTrivial && (userCopy.map (·.defaulted)).getD true
+  -- [class.copy.ctor]/12: and no virtual functions
+  let trivialCopy := !poly && membersTrivial && (userCopy.map (·.defaulted)).getD true
   -- assignment operators ([over.assign], [class.copy.assign]): those the class declares
   let asgDefs := d.methods.filter (·.name == "operator=")
   let isCopyParam (t : Ty) : Bool := match t with
@@ -4126,7 +4361,8 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
       | _ => pure (if mc then none else some true)
   let defaultedOp (move pc : Bool) : Except Err (Bool × Bool) := do
     let rs ← d.members.mapM (memberAssign move pc)
-    pure (rs.any (·.isNone), rs.all (· == some true))
+    -- [class.copy.assign]/9: trivial only without virtual functions
+    pure (rs.any (·.isNone), !poly && rs.all (· == some true))
   let (copyDel, copyTriv) ← defaultedOp false constForm
   let (moveDel, moveTriv) ← defaultedOp true false
   let userAssigns ← (withFn.filter (·.1.name == "operator=")).mapM fun (m, f) => do
@@ -4188,16 +4424,42 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
   -- initializer, no member of reference type or of a class type that is not POD for layout, and
   -- non-static data members of one access. A class that is not POD lends its tail padding to the
   -- members of a class derived from it (`classLayout`)
-  let pod := d.base.isNone && !userInfos.any (·.user) && !userAssigns.any (fun a => a.copy && a.user) && !userDtor &&
+  -- a dynamic class is not POD (Itanium C++ ABI 1.1)
+  let pod := !poly && d.base.isNone && !userInfos.any (·.user) && !userAssigns.any (fun a => a.copy && a.user) && !userDtor &&
     !ms.any (·.hasInit) && sameAccess && ms.all fun m => !isRef m.ty && ((elemCls m.ty).map (·.layout.pod)).getD true
   let layout := if d.isUnion then { unionLayout env.target env.layouts d.id fields standard with pod := pod }
-    else classLayout env.target env.layouts d.id fields standard (d.base.map (·.1)) pod
+    else classLayout env.target env.layouts d.id fields standard (d.base.map (·.1)) pod poly
   let info : ClassInfo :=
     { id := d.id, name := d.name, members := ms, methods := methods, ctors := ctors, statics := staticInfos
       outer := d.outer
       userCtors := userCtors, userDefault := userDefault, trivialCopy := trivialCopy
       userDtor := userDtor, trivialDtor := trivialDtor, dtorDeleted := dtorDeleted, dtorAccess := dtorAccess, dtor := dtorFn
       layout := layout, base := d.base, ownFields := !fields.isEmpty
+      dtorVirtual := dtorVirtual, dtorPure := dtorPure
+      -- [class.virtual]/2: the final overrider in the class of each virtual function of a base class
+      -- is the class's own function that overrides it, if one does, else its final overrider in the
+      -- base class; each virtual function the class declares is its own final overrider
+      virtuals :=
+        let own : List Virtual := (methods.filter (·.virt)).map (fun m => ({
+            fn := m.fn, cls := d.id, name := m.name, params := m.params, const := m.const, refQual := m.refQual,
+              ret := m.ret, deleted := m.deleted, final := m.final, pure := m.pure, over := m.fn, overCls := d.id,
+              overRet := m.ret, overPure := m.pure } : Virtual)) ++
+          (if dtorVirtual then
+            [{ fn := dtorFn, cls := d.id, name := "~", params := [], ret := .basic .void, deleted := dtorDeleted,
+               final := dtorDefs.any (·.final), pure := dtorPure, over := dtorFn, overCls := d.id, overRet := .basic .void,
+               overPure := dtorPure }]
+           else [])
+        -- for the entries whose final overrider is the class's own: how far up the virtual function's
+        -- class is, and the conversion of a covariant result ([class.virtual]/9)
+        let retClass : Ty → Option ClassId
+          | .ptr _ (.classT c) | .ref _ (.classT c) => some c
+          | _ => none
+        (overriderTable baseVirtuals own fun v => own.find? (·.overrides v)).map fun v =>
+          if v.overCls != d.id then v
+          else { v with up := (env.steps d.id v.cls).getD 0
+                        retConv := match retClass v.overRet, retClass v.ret with
+                          | some x, some y => if x == y then none else (env.steps x y).map (x, ·)
+                          | _, _ => none }
       aggregate := aggregate
       defaultDeleted := defaultDeleted
       -- [dcl.init.general]/7: default-initialization calls a user-provided constructor, or
@@ -4207,9 +4469,9 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
         (if d.isUnion then ms.isEmpty || (ms.filter (·.hasInit)).length == 1
          else ms.all fun m => m.hasInit || env.constDefault m.ty)
       isUnion := d.isUnion
-      -- [class.default.ctor]/3: not user-provided nor deleted, no default member initializer,
-      -- and the members' trivial
-      trivialDefault := !userDefault && !defaultDeleted && (defaultCtor?.map (·.inlined)).getD false &&
+      -- [class.default.ctor]/3: not user-provided nor deleted, no virtual functions, no default member
+      -- initializer, and the members' trivial
+      trivialDefault := !userDefault && !defaultDeleted && !poly && (defaultCtor?.map (·.inlined)).getD false &&
         ms.all fun m => !m.hasInit && match scalarOf m.ty with
           | .classT id => ((env.cls? id).map (·.trivialDefault)).getD false
           | _ => true
@@ -4246,8 +4508,9 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
             copyElem cenv fuel et (.deref (.index et false (.decay x) (.intLit .long (Int.ofNat i)))) (path ++ [i])
         | t => pure [(path, .load t x)]
     -- in the context of the class, which copies its base class subobject
-    let inits ← ms.zipIdx.flatMapM fun (m, k) =>
+    let parts ← ms.zipIdx.mapM fun (m, k) =>
       copyElem (senv m (match scalarOf m.ty with | .classT id => id | _ => d.id)) 100 m.ty (.member d.id k src) [k]
+    let inits := withDynamic info [] parts
     let tf : TFun := { fn := c.fn, ret := .basic .void, params := [(pid, .ref pc cty)],
                        body := [], line := d.line, inits := inits }
     pure { env with methods := tf :: env.methods, defined := tf.fn :: env.defined }
@@ -4332,7 +4595,10 @@ def elabItems (fuel : Nat) (env : Env) (d : ClassDef)
       -- [class.mem.general]/20: a non-static data member does not have an incomplete type
       match m.ty with
       | .ref .. => pure ()
-      | t => if !env.complete t then return ← err env s!"the member '{m.name}' has an incomplete type"
+      | t =>
+        if !env.complete t then return ← err env s!"the member '{m.name}' has an incomplete type"
+        -- nor an abstract class type, nor an array of one
+        if env.abstract t then return ← err env s!"the member '{m.name}' has an abstract class type"
       -- its entity from its point of declaration on ([basic.scope.pdecl]/1), with its place among
       -- the subobjects of the class: after the base class subobject, the first
       -- ([class.derived.general]/2), and the members declared before it that are subobjects, which
@@ -4481,9 +4747,9 @@ member `j` of the anonymous union member `k`, `[k, j]`, whose lifetime that init
 ([basic.life]/2). The object is not zeroed first, so a value-initialization writes its zeros. -/
 def memberInit (env : Env) (path : List Nat) (ty : Ty) (args : List Init) (paren : Bool) : Except Err Inits :=
   let zeroed (inits : Inits) : Inits :=
-    match inits with
-    | [(p, _)] => if p == path then inits else (path, .zero ty) :: inits
-    | _ => (path, .zero ty) :: inits
+    match wholeInit path inits with
+    | some _ => inits
+    | none => (path, .zero ty) :: inits
   match ty with
   | .ref c t =>
     match args with
@@ -4573,7 +4839,7 @@ def ctorInitsOf (env : Env) (ci : ClassInfo) (mis : List MemInit) : Except Err I
       if mis.any (fun o => (fieldOf o).any (oneUnion ci.isUnion f)) then
         return ← err env "more than one member of the union is initialized"
   let designated := mis.filterMap fieldOf
-  ci.members.zipIdx.flatMapM fun (m, k) =>
+  let parts ← ci.members.zipIdx.mapM fun (m, k) =>
     -- the subobject a mem-initializer designates: the base class subobject, the member `k`, or the
     -- member `j` of the anonymous union member `k`, which /15 initializes at the place of `k`
     let found : Option (MemInit × List Nat) :=
@@ -4607,6 +4873,7 @@ def ctorInitsOf (env : Env) (ci : ClassInfo) (mis : List MemInit) : Except Err I
       | _ =>
         if !m.hasInit && m.const && !env.constDefault m.ty then err env s!"the const member '{m.name}' is not initialized"
         else dmiInits.memberDefault env 1000 ci [] k
+  pure (withDynamic ci [] parts)
 
 /-- The parameters of a function declaration, from position `k`, declared in its function parameter
 scope ([basic.scope.param]): for the definition of function `fn`, all of them, variables
@@ -4816,6 +5083,9 @@ def elabMethod (fuel : Nat) (env : Env) (cls : ClassId) (m : MethodDef) (body : 
     let incompleteClass (t : Ty) : Bool := match t with | .classT _ => !env.complete t | _ => false
     if incompleteClass m.ret || m.params.any (incompleteClass ·.ty) then
       return ← err env s!"'{m.name}' is defined with an incomplete parameter or return type"
+    -- [dcl.fct.def.general]/2: nor abstract
+    if env.abstract m.ret || m.params.any (env.abstract ·.ty) then
+      return ← err env s!"'{m.name}' is defined with a parameter or return type of abstract class type"
     -- the function it defines: the one the class declares with its key ([dcl.meaning.general]/3,
     -- [basic.link]/8)
     let key ← if m.dtor then
@@ -4938,6 +5208,9 @@ def constInit (t : Target) (consts : Consts) : Nat → TExpr → Bool
         | _ => false
     match e with
     | .intLit .. | .floatLit .. | .nullPtr | .zero _ => true
+    -- an implicitly defined default constructor of a polymorphic class is constexpr
+    -- ([class.default.ctor]/4): recording the dynamic type is part of a constant initialization
+    | .setDynamic .. => true
     | .addr x | .decay x => constAddr fuel x
     | .build _ inits => inits.all (constInit t consts fuel ·.2)
     | .inThis _ x => constInit t consts fuel x
@@ -5115,6 +5388,9 @@ def elabDecl1 (env : Env) (prog : Program) : TopDecl → Except Err (Env × Prog
         let incompleteClass (t : Ty) : Bool := match t with | .classT _ => !env.complete t | _ => false
         if incompleteClass f.ret || f.params.any (incompleteClass ·.ty) then
           return ← err env s!"'{f.name}' is defined with an incomplete parameter or return type"
+        -- [dcl.fct.def.general]/2: nor abstract
+        if env.abstract f.ret || f.params.any (env.abstract ·.ty) then
+          return ← err env s!"'{f.name}' is defined with a parameter or return type of abstract class type"
         -- the parameters, bound to their declarations in the function parameter scope ([basic.scope.param])
         let fenv := { env with depth := env.depth + 1, retTy := f.ret, loops := 0, breakable := 0,
                                switchTy := none, initSinceSwitch := 0, switchEnum := none, level := env.level + 1 }
@@ -5142,7 +5418,7 @@ def _root_.Cxx.TExpr.kids : TExpr → List TExpr
   | .comma a b | .memAccess _ a b | .postIncr _ a b => [a, b]
   | .cond _ a b c | .compound _ a b c => [a, b, c]
   | .call _ args _ | .ctor _ _ args _ => args
-  | .mcall _ _ o args _ _ => o :: args
+  | .mcall _ _ o args _ _ _ => o :: args
   | .build _ inits => inits.map (·.2)
   | _ => []
 
@@ -5152,7 +5428,10 @@ def _root_.Cxx.TExpr.calls : Nat → TExpr → List Lookup.FunId
   | 0, _ => []
   | fuel + 1, e =>
     (match e with
-     | .call f _ _ | .mcall _ f _ _ _ _ | .ctor _ f _ _ => [f]
+     | .call f _ _ | .mcall _ f _ _ _ _ none | .ctor _ f _ _ => [f]
+     -- [basic.def.odr]/4, /8: a virtual call names the function it selects, which it odr-uses
+     -- unless it is pure; the others are all odr-used, as every virtual function that is not pure
+     -- is (checked in `finish`)
      | _ => []) ++ e.kids.flatMap (TExpr.calls fuel)
 
 def _root_.Cxx.TStmt.calls : Nat → TStmt → List Lookup.FunId
@@ -5239,6 +5518,11 @@ def finish (env : Env) (prog : Program) : Except Err Program := do
       match env.classes.find? fun ci => ci.userDtor && !env.defined.contains ci.dtor with
       | some ci => .error s!"the destructor of '{ci.name}' is declared but not defined"
       | none =>
+      -- [basic.def.odr]/8: a virtual member function is odr-used if it is not pure, so /12 needs its
+      -- definition ([class.virtual]/12; no diagnostic is required, the reference gives one)
+      match env.classes.findSome? fun ci => (ci.methods.find? fun m => m.virt && !m.pure && !env.defined.contains m.fn).map (ci, ·) with
+      | some (ci, m) => .error s!"the virtual function '{ci.name}::{m.name}' is not pure and not defined"
+      | none =>
       -- [basic.def.odr]/12: a static data member that is odr-used is defined (no diagnostic
       -- required; the reference gives one). One that is not has no object; the machine still
       -- gets a variable for it, which nothing observes.
@@ -5261,9 +5545,16 @@ def finish (env : Env) (prog : Program) : Except Err Program := do
               c.members.zipIdx.reverse.flatMap fun (t, k) => DtorPlan.partsOf hasDtor 1000 [k] t
             | none => []
           ({ cls := ci.id, body := if ci.userDtor then some ci.dtor else none,
-             parts := parts } : DtorPlan)
+             parts := parts, dynamic := !ci.virtuals.isEmpty } : DtorPlan)
+        -- [class.virtual]/2: the final overriders in each polymorphic class, for the machine's
+        -- virtual calls ([expr.call]/2): how far up the final overrider's object is from the object
+        -- of the virtual function's class, and, for a covariant return type, the conversion of its
+        -- result to the virtual function's return type ([class.virtual]/9, [expr.call]/5)
+        let vtables := (env.classes.filter (!·.virtuals.isEmpty)).map fun ci =>
+          ({ cls := ci.id, entries := ci.virtuals.map fun v =>
+              { fn := v.fn, final := v.over, up := v.up, pure := v.overPure, ret := v.retConv } } : VTable)
         pure { prog with funs := funs, layouts := env.layouts, dtors := dtors, functions := env.fns, main := main,
-                         vars := env.vars }
+                         vars := env.vars, vtables := vtables }
 
 end Elab
 end Cxx

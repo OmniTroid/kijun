@@ -41,7 +41,8 @@ def expr (o : Seq) : Nat → TExpr → TExpr
   | f + 1, e =>
     let go := expr o f
     match e with
-    | .intLit .. | .floatLit .. | .strLit .. | .nullPtr | .memPtr _ | .var .. | .old | .rhs | .thisPtr | .zero _ => e
+    | .intLit .. | .floatLit .. | .strLit .. | .nullPtr | .memPtr _ | .var .. | .old | .rhs | .thisPtr | .zero _
+    | .setDynamic .. => e
     | .load t a => .load t (go a)
     | .decay a => .decay (go a)
     | .intConv b a => .intConv b (go a)
@@ -72,7 +73,7 @@ def expr (o : Seq) : Nat → TExpr → TExpr
     | .addr a => .addr (go a)
     -- [expr.call]/8: the initializations of the parameters are indeterminately sequenced
     | .call n args s => .call n (args.map go) (fix o s)
-    | .mcall c n obj args first s => .mcall c n (go obj) (args.map go) first (fix o s)
+    | .mcall c n obj args first s v => .mcall c n (go obj) (args.map go) first (fix o s) v
     | .ctor c k args s => .ctor c k (args.map go) (fix o s)
     | .comma x y => .comma (go x) (go y)
     | .enumConv b r a => .enumConv b r (go a)

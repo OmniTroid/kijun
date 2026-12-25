@@ -412,6 +412,15 @@ structure MethodDef where
   /-- The point at which its body was parsed, once the outermost class enclosing it was complete
   (MODEL.md 2.4). -/
   bodyPoint : Nat := 0
+  /-- Declared with the function-specifier `virtual` ([dcl.fct.spec]/2), with a pure-specifier
+  ([class.mem.general]/1, [class.abstract]/2), and with the virt-specifiers `override` and `final`
+  ([class.mem.general]/19, [class.virtual]/4, /5). Whether it is virtual, which it also is when it
+  overrides a virtual function ([class.virtual]/1), semantic analysis decides at the class's closing
+  brace. -/
+  virt : Bool := false
+  pure : Bool := false
+  override : Bool := false
+  final : Bool := false
 
 end
 

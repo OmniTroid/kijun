@@ -123,6 +123,7 @@ void Layouts::cellVariant(const Types& types, TypeId ty, Vec<u8>& out) const {
     if (c->isUnion) {
       for (u32 i = 0; i < c->cellsN; i++) out.push(1);
     } else {
+      if (c->vptr) out.push(0);
       for (u32 k = 0; k < c->membersN; k++) cellVariant(types, member(*c, k), out);
     }
   } else {
@@ -172,7 +173,7 @@ u32 Layouts::cellIndex(const Types& types, TypeId ty, const u32* path, u32 n) co
     } else if (x.kind == TyKind::Class) {
       const ClassLayout* c = cls(x.cls);
       if (!c || path[i] >= c->membersN) return r;
-      if (c->isUnion) r++;   // the record of the active member
+      if (c->isUnion || c->vptr) r++;   // the record of the active member, or of the dynamic type
       for (u32 k = 0; k < path[i]; k++) r += cellCount(types, member(*c, k));
       ty = member(*c, path[i]);
     } else {
@@ -385,6 +386,31 @@ struct MethodInfo {
   // The event of its member-declaration ([class.mem.general]/3), which class member lookup finds
   // ([over.match.funcs.general]/1: the candidates are the functions of the lookup set).
   u32 id = 0xffffffffu;
+  // A virtual function ([class.virtual]/1): declared `virtual`, or overriding a virtual function of a
+  // base class; declared with a pure-specifier ([class.abstract]/2), and marked `final` (/4).
+  bool virt = false, pure = false, final_ = false;
+};
+// A virtual function of a class or of one of its base classes ([class.virtual]/1), with what
+// overriding asks of its declaration (/2, /4, /7, /8, /17; its key in the table of functions), and its
+// final overrider in the class whose record it is in (/2), with that function's class and return type
+// and whether it is pure; `dtor` for a destructor (Virtual in Elab.lean).
+struct Virtual {
+  lookup::FunId fn;
+  ClassId cls;
+  bool dtor = false;
+  int rq = -1;
+  TypeId ret;
+  bool deleted = false, final_ = false, pure = false;
+  lookup::FunId over;
+  ClassId overCls;
+  TypeId overRet;
+  bool overPure = false;
+  // The base class hops from the final overrider's class up to `cls`, and for a covariant return
+  // type the conversion of its result to `ret`'s class (none: NONE), decided where the final overrider
+  // is (Virtual.up, .retConv)
+  u32 up = 0;
+  ClassId retCls{};
+  u32 retHops = 0;
 };
 // A static data member ([class.static.data]): one object with static storage duration, the
 // variable `id`, not a subobject of the class.
@@ -465,6 +491,11 @@ struct ClassInfo {
   ClassId base{};
   Access baseAccess = Access::Public;
   bool ownFields = false;   // it declares a non-static data member or a bit-field ([class.prop]/2)
+  bool dtorVirtual = false, dtorPure = false;   // its destructor is virtual, pure
+  // The virtual functions of the class and of its base classes, each with its final overrider in
+  // the class ([class.virtual]/2), in Sema::virtuals: a class with one is polymorphic (/1), one
+  // whose final overrider of one is pure is abstract ([class.abstract]/4).
+  u32 vFrom = 0, vN = 0;
 };
 // An enumerator of a member enumeration, with the access of its member-declaration.
 struct EnumMember {
@@ -547,6 +578,7 @@ struct Sema {
   // A default argument is being analyzed ([dcl.fct.default]/9). Mirrors Env.inDefaultArg.
   bool inDefaultArg = false;
   Vec<MethodInfo> methodInfos;
+  Vec<Virtual> virtuals;
   Vec<CtorInfo> ctorInfos;
   Vec<AssignInfo> assignInfos;
   Vec<StaticInfo> staticInfos;
@@ -754,6 +786,18 @@ struct Sema {
     return nullptr;
   }
   const MemberInfo& mem(const ClassInfo& c, u32 k) const { return memberInfos[c.from + k]; }
+  // Whether the type is an abstract class ([class.abstract]/4: one of whose virtual functions the
+  // final overrider is pure), or an array of them (Env.abstract).
+  bool isAbstract(TypeId t) const {
+    while (types[t].kind == TyKind::Array) t = types[t].inner;
+    const ClassInfo* c = clsOf(t);
+    if (!c) return false;
+    for (u32 i = 0; i < c->vN; i++)
+      if (virtuals[c->vFrom + i].overPure) return true;
+    return false;
+  }
+  // [basic.lval]/9: a prvalue does not have an abstract class type (nor an array of one).
+  bool prvalueOk(TypeId t) { return !isAbstract(t) || err("a prvalue of abstract class type"); }
   const MethodInfo* method(const ClassInfo& c, Str n) const {
     for (u32 k = 0; k < c.mN; k++)
       if (methodInfos[c.mFrom + k].name == n) return &methodInfos[c.mFrom + k];
@@ -1819,6 +1863,8 @@ struct Sema {
     const ClassInfo* ci = clsOf(to);
     if (!ci) return err("the class is incomplete here");
     const ClassInfo c = *ci;
+    // [basic.lval]/9: the converting constructor's result is a prvalue of the class
+    if (!prvalueOk(to)) return false;
     u32 k;
     Vec<u32> vs;
     Vec<TInit> inits;
@@ -2548,7 +2594,7 @@ struct Sema {
   // the implied object argument `obj`, an expression of class `oc` (null: a contrived object).
   // `pre`: the object expression of a member access, evaluated also for a static member function
   // ([class.static.general]/1). Mirrors memberCall in Elab.lean.
-  bool memberCall(const ClassInfo& ci, ClassId desig, const u32* set, u32 setN, const R* obj, ClassId oc, bool pre,
+  bool memberCall(const ClassInfo& ci, ClassId desig, const u32* set, u32 setN, const R* obj, ClassId oc, bool pre, bool qualified,
                   u32 argsFrom, u32 argsN, R& out) {
     Vec<u32> ms;
     for (u32 k = 0; k < ci.mN; k++)
@@ -2636,6 +2682,10 @@ struct Sema {
     if (m.deleted) return done(err("the member function is deleted"));   // [dcl.fct.def.delete]/2
     // [expr.call]/15: a prvalue result has a complete type
     if (isClass(m.ret) && !complete(m.ret)) return done(err("the function returns an incomplete class type"));
+    // [expr.call]/7: no parameter of abstract class type; [basic.lval]/9: nor a prvalue result
+    for (u32 i = 0; i < m.paramsN; i++)
+      if (isAbstract(methodParams[m.paramsFrom + i])) return done(err("a function is called with a parameter of abstract class type"));
+    if (!prvalueOk(m.ret)) return done(false);
     auto result = [&](u32 call) {
       out = R{call, m.ret, false, false, false};
       if (types[m.ret].kind == TyKind::Ref) out = R{un(TK::Deref, call), types[m.ret].inner, true, types[m.ret].c, false};
@@ -2679,6 +2729,13 @@ struct Sema {
     prog.exprs[e].fn = m.fn;
     prog.exprs[e].argsFrom = prog.args.n;
     prog.exprs[e].argsN = vs.n;
+    // [expr.call]/2: a call of a virtual function is a virtual call unless the id-expression is a
+    // qualified-id ([class.virtual]/16), `E.C::f()` or `C::f()`, the latter `(*this).C::f()` in a
+    // member function ([class.mfct.non.static]/2)
+    if (m.virt && !qualified) {
+      prog.exprs[e].vcall = pre ? 2 : 1;
+      prog.exprs[e].vcls = oc;
+    }
     for (u32 i = 0; i < vs.n; i++) prog.args.push(vs[i]);
     result(e);
     return done(true);
@@ -2687,6 +2744,7 @@ struct Sema {
   // looked up in class `desig` (the object's class unless a nested-name-specifier names a base
   // class of it).
   bool accessCall(R obj, Str n, u32 argsFrom, u32 argsN, R& out, ClassId desig = ClassId{}) {
+    bool qualified = desig.v != NONE;
     if (!isClass(obj.ty)) return err("the operand of '.' or '->' does not have class type");
     if (!clsOf(obj.ty)) return err(incompleteCall(types[obj.ty].cls));  // [expr.ref]/5
     ClassId id = types[obj.ty].cls;
@@ -2697,7 +2755,7 @@ struct Sema {
     const ClassInfo* ci = classById(mf.decl);
     if (!ci) return err("no member of that name");
     const ClassInfo c = *ci;
-    return memberCall(c, desig, foundIds.p + mf.setFrom, mf.setN, &obj, id, true, argsFrom, argsN, out);
+    return memberCall(c, desig, foundIds.p + mf.setFrom, mf.setN, &obj, id, true, qualified, argsFrom, argsN, out);
   }
 
   // An expression ([expr]). A prvalue of class type, where it is evaluated, initializes an object
@@ -3265,9 +3323,9 @@ struct Sema {
           // designating class or derived from it, else a contrived object
           if (hasThis && steps(thisCls, mdesig) != NONE) {
             R self = thisObject();
-            return memberCall(c, mdesig, mset, msetN, &self, thisCls, false, x.argsFrom, x.argsN, out);
+            return memberCall(c, mdesig, mset, msetN, &self, thisCls, false, f.kind == EKind::MemberName, x.argsFrom, x.argsN, out);
           }
-          return memberCall(c, mdesig, mset, msetN, nullptr, ClassId{}, false, x.argsFrom, x.argsN, out);
+          return memberCall(c, mdesig, mset, msetN, nullptr, ClassId{}, false, f.kind == EKind::MemberName, x.argsFrom, x.argsN, out);
         }
         if (f.kind == EKind::Member) {
           R obj;
@@ -3284,7 +3342,8 @@ struct Sema {
       }
       case EKind::Cast: {
         R r;
-        if (!checkTy(x.ty) || !expr(x.a, r)) return false;
+        // [basic.lval]/9: the result of a cast to a class type is a prvalue of it
+        if (!checkTy(x.ty) || !prvalueOk(x.ty) || !expr(x.a, r)) return false;
         // [expr.static.cast], [expr.cast], [expr.type.conv] for conversions that are also
         // implicit, plus the conversion from void* ([expr.static.cast]/12)
         if (types.isBasic(x.ty, Basic::Void)) {
@@ -3404,7 +3463,7 @@ struct Sema {
       }
       case EKind::BraceCast: {
         // [expr.type.conv]/2: direct-list-initialization of the result object
-        if (!checkTy(x.ty)) return false;
+        if (!checkTy(x.ty) || !prvalueOk(x.ty)) return false;   // [basic.lval]/9
         if (!complete(x.ty)) return err("the type is incomplete");
         u32 v;
         if (!listValue(x.ty, x.a, true, v)) return false;
@@ -3414,7 +3473,7 @@ struct Sema {
       case EKind::ValueInit: {
         // [expr.type.conv]/2: T() value-initializes; [dcl.init.general]/8: zero-initialization,
         // then the default constructor, which must not be deleted
-        if (!checkTy(x.ty)) return false;
+        if (!checkTy(x.ty) || !prvalueOk(x.ty)) return false;   // [basic.lval]/9
         if (!complete(x.ty)) return err("the type is incomplete");
         if (defaultDeleted(x.ty)) return err("the default constructor of the class is deleted");
         if (types.isBasic(x.ty, Basic::Void)) return err("void() is not in the reference yet");
@@ -3439,7 +3498,7 @@ struct Sema {
       }
       case EKind::CtorCall: {
         // [expr.type.conv]/2: a direct-initialization of the result object
-        if (!checkTy(x.ty)) return false;
+        if (!checkTy(x.ty) || !prvalueOk(x.ty)) return false;   // [basic.lval]/9
         if (!isClass(x.ty)) return err("a type conversion of several expressions to a type that is not a class");
         if (!complete(x.ty)) return err("the type is incomplete");
         const ClassInfo c = *clsOf(x.ty);
@@ -3888,6 +3947,8 @@ struct Sema {
         if (!checkTy(m.ty)) { good = false; break; }
         // [class.mem.general]/20: a non-static data member does not have an incomplete type
         if (types[m.ty].kind != TyKind::Ref && !complete(m.ty)) { good = err("a member has an incomplete type"); break; }
+        // [class.mem.general]/20: nor an abstract class type, nor an array of one
+        if (isAbstract(m.ty)) { good = err("a member has an abstract class type"); break; }
         // its entity from its point of declaration on ([basic.scope.pdecl]/1), with its place among
         // the subobjects of the class: after the base class subobject, the first
         // ([class.derived.general]/2), and the members declared before it, of which an unnamed
@@ -4170,6 +4231,9 @@ struct Sema {
       if (m.defaulted) { methodInfos.n = mFrom; return err("a function that is not a special member function cannot be defaulted"); }
       MethodInfo mi{m.name, m.ret, methodParams.n, m.paramsN, m.c, m.access, m.deleted, m.isStatic, m.rq,
                     classFns[fnsFrom + k], m.id};
+      mi.virt = m.virt;
+      mi.pure = m.pure;
+      mi.final_ = m.final_;
       for (u32 i = 0; i < m.paramsN; i++) {
         TypeId pt = ast.params[m.paramsFrom + i].ty;
         if (types.isBasic(pt, Basic::Void)) { methodInfos.n = mFrom; return err("a parameter cannot have type void"); }
@@ -4177,6 +4241,71 @@ struct Sema {
       }
       methodInfos.push(mi);
     }
+    // [class.virtual]/2: the virtual functions of the base classes, each with its final overrider in
+    // the base class
+    const ClassInfo* bci = d.base.v != NONE ? classById(d.base) : nullptr;
+    u32 bvFrom = bci ? bci->vFrom : 0, bvN = bci ? bci->vN : 0;
+    // [class.virtual]/2: a member function that corresponds to a virtual function `v` of a base class
+    // ([basic.scope.scope]/4) overrides it, whether or not `v` is visible (/3); [I] the object
+    // parameters, `cv B&` and `cv D&`, are compared as `same` compares those of two declarations in
+    // one class, without their classes
+    auto corresponds = [&](lookup::FunId m, const Virtual& v) {
+      if (v.dtor) return false;
+      lookup::Fun a = prog.functions.v[m.v];
+      a.cls = v.cls;
+      return lookup::same(prog.functions, a, prog.functions.v[v.fn.v]);
+    };
+    // /8: the return type of an overrider is the overridden function's, or covariant with it: pointers
+    // or lvalue references to classes, the overridden function's class the overrider's or an
+    // unambiguous base class of it accessible in the overrider's class, no more cv-qualified than
+    // the overridden function's; /9: a class other than the overridden function's complete at the
+    // locus of the overriding declaration or the class itself
+    auto retOk = [&](const MethodInfo& m, const Virtual& v) {
+      if (m.ret == v.ret) return true;
+      const Type& a = types[m.ret];
+      const Type& b = types[v.ret];
+      if (!(a.kind == b.kind && (a.kind == TyKind::Ptr || a.kind == TyKind::Ref) && isClass(a.inner) && isClass(b.inner)))
+        return err("the return type differs from that of the function it overrides");
+      if (a.c && !b.c) return err("the return type is more cv-qualified than that of the function it overrides");
+      ClassId x = types[a.inner].cls, y = types[b.inner].cls;
+      if (!(x == d.id) && !(lk && lk->isComplete(x, m.id != NONE ? m.id + 1 : point)))
+        return err("the class in the return type is incomplete at its declaration");
+      u32 saved = access.n;
+      pushMemberCtx(d.id);
+      bool ok = steps(x, y) != NONE, acc = ok && baseOk(y, x);
+      access.n = saved;
+      if (!ok) return err("the return type is not covariant with that of the function it overrides");
+      if (!acc) return err("the class in the return type of the function it overrides is an inaccessible base class");
+      return true;
+    };
+    // which virtual functions of the base classes each member function overrides, and the checks
+    // overriding makes; a function that overrides one is virtual (/1)
+    for (u32 k = 0, j = mFrom; k < d.methodsN; k++) {
+      const MethodDef& md = ast.methods[d.methodsFrom + k];
+      if (md.ctor || md.dtor || md.name == Str("operator=")) continue;
+      MethodInfo& m = methodInfos[j++];
+      line = md.line;
+      bool any = false;
+      for (u32 i = 0; i < bvN; i++) any |= corresponds(m.fn, virtuals[bvFrom + i]);
+      bool virt = md.virt || any;
+      // [I] [class.virtual]/1 makes only a non-static member function virtual, as its notes /11 and
+      // [class.static.mfct]/2 say, so a static one that would override a virtual function is ill-formed
+      if (m.isStatic && any) { methodInfos.n = mFrom; return err("a static member function overrides a virtual function"); }
+      if (d.isUnion && virt) { methodInfos.n = mFrom; return err("a union has no virtual functions"); }   // [class.union.general]/4
+      if (md.pure && !virt) { methodInfos.n = mFrom; return err("a pure-specifier on a function that is not virtual"); }   // [class.mem.general]/17
+      if ((md.override_ || md.final_) && !virt) { methodInfos.n = mFrom; return err("a virt-specifier on a function that is not virtual"); }   // /19
+      if (md.override_ && !any) { methodInfos.n = mFrom; return err("a function marked override overrides no member function of a base class"); }   // [class.virtual]/5
+      for (u32 i = 0; i < bvN; i++) {
+        const Virtual v = virtuals[bvFrom + i];
+        if (!corresponds(m.fn, v)) continue;
+        if (v.final_) { methodInfos.n = mFrom; return err("a function overrides a function marked final"); }   // /4
+        if (v.rq != m.rq) { methodInfos.n = mFrom; return err("the ref-qualifier differs from that of the function it overrides"); }   // /7
+        if (v.deleted != m.deleted) { methodInfos.n = mFrom; return err("a function and the function it overrides are not both deleted"); }   // /17
+        if (!retOk(m, v)) { methodInfos.n = mFrom; return false; }
+      }
+      m.virt = virt;
+    }
+    line = d.line;
     // constructors ([class.ctor]): those the class declares, each identified by its position
     TypeId cty = types.classT(d.id);
     auto isCopyParams = [&](const MethodDef& m) {
@@ -4222,6 +4351,32 @@ struct Sema {
       if (m.deleted) dtorDeclDeleted = true;
       dtorAccess = m.access;
     }
+    // [class.virtual]/2: the destructor, declared or implicitly declared, corresponds to the
+    // destructor of a base class ([basic.scope.scope]/4) and so overrides it if that is virtual
+    const Virtual* baseDtorV = nullptr;
+    for (u32 i = 0; i < bvN; i++)
+      if (virtuals[bvFrom + i].dtor) baseDtorV = &virtuals[bvFrom + i];
+    bool dtorVirtual = baseDtorV != nullptr, dtorPure = false, dtorFinal = false;
+    for (u32 k = 0; k < d.methodsN; k++)
+      if (ast.methods[d.methodsFrom + k].dtor) {
+        dtorVirtual |= ast.methods[d.methodsFrom + k].virt;
+        dtorPure |= ast.methods[d.methodsFrom + k].pure;
+        dtorFinal |= ast.methods[d.methodsFrom + k].final_;
+      }
+    for (u32 k = 0; k < d.methodsN; k++) {
+      const MethodDef& m = ast.methods[d.methodsFrom + k];
+      if (!m.dtor) continue;
+      line = m.line;
+      if (m.pure && !dtorVirtual) return err("a pure-specifier on a destructor that is not virtual");   // [class.mem.general]/17
+      if ((m.override_ || m.final_) && !dtorVirtual) return err("a virt-specifier on a destructor that is not virtual");   // /19
+      if (m.override_ && !baseDtorV) return err("the destructor is marked override and overrides no destructor of a base class");   // [class.virtual]/5
+    }
+    line = d.line;
+    if (baseDtorV && baseDtorV->final_) return err("the destructor overrides a destructor marked final");   // [class.virtual]/4
+    if (d.isUnion && dtorVirtual) return err("a union has no virtual functions");   // [class.union.general]/4
+    // [class.virtual]/1: a polymorphic class, which has a virtual function, its own or a base class's
+    bool poly = bvN > 0 || dtorVirtual;
+    for (u32 j = mFrom; j < methodInfos.n; j++) poly |= methodInfos[j].virt;
     // assignment operators ([over.assign], [class.copy.assign]): those the class declares
     auto isCopyParam = [&](TypeId pt) { return pt == cty || (types[pt].kind == TyKind::Ref && types[pt].inner == cty); };
     u32 nAssign = 0;
@@ -4268,7 +4423,7 @@ struct Sema {
     ci.mN = d.methodsN - nUser - nDtor - nAssign;
     // [class.dtor]/8: trivial if not user-provided and the members' are
     ci.userDtor = userDtor;
-    ci.trivialDtor = !userDtor;
+    ci.trivialDtor = !userDtor && !dtorVirtual;
     for (u32 k = 0; k < ms.n; k++) {
       const ClassInfo* mc = clsOf(scalarOf(ms[k].ty));
       if (mc && !mc->trivialDtor) ci.trivialDtor = false;
@@ -4279,7 +4434,8 @@ struct Sema {
     // members of class type and base classes that are standard-layout, the non-static data
     // members and bit-fields of the class and its base classes all declared in one class, and no
     // base class of a type of the set M of the class
-    bool standard = true, sameAccess = true, pod = d.base.v == NONE;
+    // [class.prop]/2: no virtual functions either; a dynamic class is not POD (Itanium C++ ABI 1.1)
+    bool standard = !poly, sameAccess = true, pod = d.base.v == NONE && !poly;
     for (u32 k = 0; k < ms.n; k++) {
       const MemberDecl& m = ms[k];
       MemberInfo mi{m.name, m.ty, m.c || arrayConst(m.ty), m.access};
@@ -4326,8 +4482,8 @@ struct Sema {
       if (withFields > 1) standard = false;
       free(mset.p);
     }
-    // [dcl.init.aggr]/1: no user-declared constructors
-    if (ci.userCtors) ci.aggregate = false;
+    // [dcl.init.aggr]/1: no user-declared constructors, and no virtual functions
+    if (ci.userCtors || poly) ci.aggregate = false;
     // [class.copy.ctor]/11: trivial if the members' copy constructors are; /10: deleted if a
     // member cannot be copied from a const object
     // for a union only a reference member would (/2.1, which [class.union.general]/4 excludes)
@@ -4422,12 +4578,15 @@ struct Sema {
       line = d.line;
       return err("the destructor of the class destroys a subobject whose destructor is deleted or inaccessible");
     }
+    // [class.virtual]/17: a deleted destructor does not override one that is not, nor the reverse
+    if (baseDtorV && baseDtorV->deleted != ci.dtorDeleted) return err("the destructor and the destructor it overrides are not both deleted");
     const MethodDef* userCopy = nullptr;
     for (u32 k = 0; k < d.methodsN; k++) {
       const MethodDef& m = ast.methods[d.methodsFrom + k];
       if (m.ctor && isCopyParams(m)) userCopy = &m;
     }
-    ci.trivialCopy = membersTrivial && (!userCopy || userCopy->defaulted);
+    // [class.copy.ctor]/12: and no virtual functions
+    ci.trivialCopy = !poly && membersTrivial && (!userCopy || userCopy->defaulted);
     ci.cFrom = ctorInfos.n;
     for (u32 k = 0; k < d.methodsN; k++) {
       const MethodDef& m = ast.methods[d.methodsFrom + k];
@@ -4483,6 +4642,8 @@ struct Sema {
       access.n--;
       return false;
     }
+    // [class.copy.assign]/9: trivial only without virtual functions
+    if (poly) copyTriv = moveTriv = false;
     ci.aFrom = assignInfos.n;
     for (u32 k = 0; k < d.methodsN; k++) {
       const MethodDef& m = ast.methods[d.methodsFrom + k];
@@ -4499,7 +4660,7 @@ struct Sema {
         }
         a.copy = true;
         a.deleted = del || (pc && !constForm);
-        a.inlined = triv;
+        a.inlined = triv && !poly;
       }
       assignInfos.push(a);
     }
@@ -4550,7 +4711,7 @@ struct Sema {
     if (ci.userDefault) ci.constDefault = true;
     // [class.default.ctor]/3: trivial when not user-provided nor deleted, with no default member
     // initializer and the members' trivial
-    ci.trivialDefault = !ci.userDefault && !ci.defaultDeleted && inlineDefault;
+    ci.trivialDefault = !ci.userDefault && !ci.defaultDeleted && inlineDefault && !poly;
     for (u32 k = 0; k < ms.n; k++) {
       const MemberDecl& m = ms[k];
       if (m.init != NONE) ci.trivialDefault = false;
@@ -4596,23 +4757,39 @@ struct Sema {
     bool inRun = false;
     u64 baseSize = 0;
     bool baseEmpty = true;
+    // Itanium C++ ABI 2.4: a dynamic class whose base is dynamic shares that base's virtual table
+    // pointer, its primary base's, at offset 0; one without a primary base has one of its own there
+    // (size and alignment 8), the record of the dynamic type in its first cell (ClassLayout.vptr)
+    cl.dynamic = poly;
+    cl.vptr = poly && !(d.base.v != NONE && L.cls(d.base)->dynamic);
+    if (cl.vptr) {
+      cells.push(types.classT(d.id));
+      bw.push(0);
+      bl.push(0);
+      cur = 64;
+      cl.align = 8;
+    }
     if (d.base.v != NONE) {
       // Policy (target, the Itanium C++ ABI; [class.derived.general]/5, [intro.object]/10): the base
       // class subobject at offset 0; an empty one takes no space, and otherwise the members start at
-      // its data size, in the tail padding of a base that is not POD for the purpose of layout
+      // its data size, in the tail padding of a base that is not POD for the purpose of layout; after
+      // a virtual table pointer of the class's own, an empty base at offset 0, another at the next
+      // offset aligned for it
       const ClassLayout* bl0 = L.cls(d.base);
       TypeId bt = types.classT(d.base);
+      u64 bo = cl.vptr && !bl0->empty ? alignUp(8, bl0->align) : 0;
       cl.hasBase = true;
-      cl.align = bl0->align > 1 ? bl0->align : 1;
-      cur = bl0->empty ? 0 : bl0->dsize * 8;
-      baseSize = bl0->size;
+      u64 ba = bl0->align > 1 ? bl0->align : 1;
+      cl.align = cl.vptr && ba < 8 ? 8 : ba;
+      cur = cl.vptr ? (bl0->empty ? 64 : (bo + bl0->dsize) * 8) : bl0->empty ? 0 : bl0->dsize * 8;
+      baseSize = bo + bl0->size;
       baseEmpty = bl0->empty;
       L.memberTys.push(bt);
-      L.offsets.push(0);
+      L.offsets.push(bo);
       L.memberWidths.push(0);
       L.cellTypes(types, bt, cells);
       L.cellBits(types, bt, bw.n, bw, bl);
-      L.emptiesOf(t, types, bt, 0, eo, ec);
+      L.emptiesOf(t, types, bt, bo, eo, ec);
     }
     if (d.isUnion) {
       // [class.union.general]/3: each member allocated as if it were the sole member of a class,
@@ -4705,8 +4882,8 @@ struct Sema {
       }
     }
     // Itanium empty class: no named member, no unnamed bit-field of nonzero width, no base class
-    // that is not empty
-    cl.empty = baseEmpty;
+    // that is not empty, and not dynamic
+    cl.empty = baseEmpty && !poly;
     for (u32 k = 0; k < fields.n; k++)
       if (fields[k].named || fields[k].width != 0) cl.empty = false;
     if (d.isUnion) {
@@ -4748,6 +4925,58 @@ struct Sema {
     ci.base = d.base;
     ci.baseAccess = d.baseAccess;
     ci.ownFields = d.n + d.unnamedN > 0;
+    // [class.virtual]/2: the final overrider in the class of each virtual function of a base class is
+    // the class's own function that overrides it, if one does, else its final overrider in the base
+    // class; each virtual function the class declares is its own final overrider (overriderTable)
+    ci.dtorVirtual = dtorVirtual;
+    ci.dtorPure = dtorPure;
+    {
+      Vec<Virtual> own;
+      for (u32 j = mFrom; j < methodInfos.n; j++) {
+        const MethodInfo& m = methodInfos[j];
+        if (m.virt) own.push(Virtual{m.fn, d.id, false, m.rq, m.ret, m.deleted, m.final_, m.pure, m.fn, d.id, m.ret, m.pure});
+      }
+      TypeId vt = types.basic(Basic::Void);
+      if (dtorVirtual) own.push(Virtual{ci.dtor, d.id, true, -1, vt, ci.dtorDeleted, dtorFinal, dtorPure, ci.dtor, d.id, vt, dtorPure});
+      ci.vFrom = virtuals.n;
+      for (u32 i = 0; i < bvN; i++) {
+        Virtual v = virtuals[bvFrom + i];
+        for (u32 o = 0; o < own.n; o++)
+          if (v.dtor ? own[o].dtor : !own[o].dtor && corresponds(own[o].fn, v)) {
+            v.over = own[o].over;
+            v.overCls = own[o].overCls;
+            v.overRet = own[o].overRet;
+            v.overPure = own[o].overPure;
+            break;
+          }
+        virtuals.push(v);
+      }
+      for (u32 o = 0; o < own.n; o++) virtuals.push(own[o]);
+      ci.vN = virtuals.n - ci.vFrom;
+      free(own.p);
+      // for the entries whose final overrider is the class's own: how far up the virtual function's
+      // class is, and the conversion of a covariant result ([class.virtual]/9)
+      auto retClass = [&](TypeId t) {
+        const Type& x = types[t];
+        return (x.kind == TyKind::Ptr || x.kind == TyKind::Ref) && isClass(x.inner) ? types[x.inner].cls : ClassId{};
+      };
+      for (u32 i = ci.vFrom; i < virtuals.n; i++) {
+        Virtual& v = virtuals[i];
+        if (!(v.overCls == d.id)) continue;
+        u32 up = steps(d.id, v.cls);
+        v.up = up == NONE ? 0 : up;
+        v.retCls = ClassId{};
+        v.retHops = 0;
+        ClassId x = retClass(v.overRet), y = retClass(v.ret);
+        if (x.v != NONE && y.v != NONE && !(x == y)) {
+          u32 h = steps(x, y);
+          if (h != NONE) {
+            v.retCls = x;
+            v.retHops = h;
+          }
+        }
+      }
+    }
     L.classes.push(cl);
     classes.push(ci);
     free(ms.p);
@@ -4786,6 +5015,7 @@ struct Sema {
     ClassId sb = subBase, sd = subDerived;
     access.push(d.id);
     for (u32 k = 0; good && k < c.n; k++) {
+      dynStep(c, Path(), k, inits);
       u32 m = un(TK::Member, src);
       prog.exprs[m].cls = d.id;
       prog.exprs[m].value2 = k;
@@ -4793,6 +5023,7 @@ struct Sema {
       subDerived = d.id;
       good = copyElem(mem(c, k).ty, m, Path().with(k), inits, pc);
     }
+    if (good) dynStep(c, Path(), c.n, inits);
     access.n = savedAccess;
     subBase = sb;
     subDerived = sd;
@@ -4870,6 +5101,9 @@ struct Sema {
     const TExpr& x = prog.exprs[e];
     switch (x.kind) {
       case TK::IntLit: case TK::FloatLit: case TK::NullPtr: case TK::Zero: return true;
+      // an implicitly defined default constructor of a polymorphic class is constexpr
+      // ([class.default.ctor]/4): recording the dynamic type is part of a constant initialization
+      case TK::SetDynamic: return true;
       case TK::Addr: case TK::Decay: return constAddr(x.a, fuel - 1);
       case TK::Build:
         for (u32 i = 0; i < x.argsN; i++)
@@ -5127,6 +5361,10 @@ struct Sema {
       incompleteClass |= isClass(pt) && !complete(pt);
     }
     if (incompleteClass) return err("a function is defined with an incomplete parameter or return type");
+    // [dcl.fct.def.general]/2: nor abstract
+    bool abstract = isAbstract(ret);
+    for (u32 k = 0; k < paramsN; k++) abstract |= isAbstract(ast.params[paramsFrom + k].ty);
+    if (abstract) return err("a function is defined with a parameter or return type of abstract class type");
     // the function it defines: the one the class declares with its key ([dcl.meaning.general]/3,
     // [basic.link]/8)
     lookup::FunId fn;
@@ -5459,6 +5697,23 @@ struct Sema {
     out.push(at(path, ctorCall(c.id, ctorAt(c, k).fn, nullptr, 0)));
     return true;
   }
+  // The steps of a constructor of a polymorphic class `c` that record the dynamic type of its object
+  // at `path` ([class.cdtor]/4, MODEL.md 14; withDynamic in Elab.lean), to be made before the
+  // initialization of its subobject `k` (`k` = c.n after the last): its construction begun, before
+  // its base class subobject is initialized ([class.base.init]/18), and the class itself, after that
+  // and before the members.
+  u32 setDyn(ClassId c, DynPhase ph) {
+    u32 e = mk(TK::SetDynamic);
+    prog.exprs[e].cls = c;
+    prog.exprs[e].op = static_cast<u8>(ph);
+    return e;
+  }
+  void dynStep(const ClassInfo& c, const Path& path, u32 k, Vec<TInit>& out) {
+    if (c.vN == 0) return;
+    bool hasBase = c.base.v != NONE;
+    if (hasBase && k == 0) out.push(at(path, setDyn(c.id, DynPhase::Started)));
+    if (k == (hasBase ? 1u : 0u)) out.push(at(path, setDyn(c.id, DynPhase::Constructed)));
+  }
   // The members of the object of class `ci` at `path`, initialized by its implicitly declared
   // or defaulted default constructor ([class.default.ctor]/4, [class.base.init]/9).
   bool members(const ClassInfo& c, const Path& path, Vec<TInit>& out, bool copyList = false) {
@@ -5479,8 +5734,11 @@ struct Sema {
         if (mem(c, k).hasInit) return memberDefault(c, path, k, out, copyList);
       return copyList && c.n > 0 ? memberDefault(c, path, 0, out, copyList) : true;
     }
-    for (u32 k = 0; k < c.n; k++)
+    for (u32 k = 0; k < c.n; k++) {
+      dynStep(c, path, k, out);
       if (!memberDefault(c, path, k, out, copyList)) return false;
+    }
+    dynStep(c, path, c.n, out);
     return true;
   }
   // The default constructor of a class: the one constructor without parameters, which must not
@@ -5705,6 +5963,10 @@ struct Sema {
     TypeId ret = funs[fi].ret;
     // [expr.call]/15: a prvalue result has a complete type
     if (isClass(ret) && !complete(ret)) return done(err("the function returns an incomplete class type"));
+    // [expr.call]/7: no parameter of abstract class type; [basic.lval]/9: nor a prvalue result
+    for (u32 i = 0; i < funs[fi].params.n; i++)
+      if (isAbstract(funs[fi].params[i])) return done(err("a function is called with a parameter of abstract class type"));
+    if (!prvalueOk(ret)) return done(false);
     // [expr.call]/7: each parameter is copy-initialized with its argument, the parameters for which
     // there is none with their default arguments ([dcl.fct.default]/1, /9)
     Vec<u32> vs;
@@ -6204,8 +6466,9 @@ struct Sema {
     bool good;
     if (isClass(ty)) {
       good = initBraced(ty, Path(), kids(in), in.n, v, direct);
-      // a constructor or a copy initializes the object itself
-      if (good) out = v.n == 1 && v[0].pathN == 0 ? v[0].e : build(ty, v.p, v.n);
+      // a constructor or a copy initializes the object itself; a step that records its dynamic type
+      // does not (wholeInit in Elab.lean)
+      if (good) out = v.n == 1 && v[0].pathN == 0 && prog.exprs[v[0].e].kind != TK::SetDynamic ? v[0].e : build(ty, v.p, v.n);
     } else if (isArray(ty) || types[ty].kind == TyKind::Ref || types.isBasic(ty, Basic::Void) ||
                types[ty].kind == TyKind::Func) {
       good = err("this list-initialization is not in the reference yet");
@@ -6375,7 +6638,7 @@ struct Sema {
     if (!initBraced(ty, Path(), kids(in), in.n, out, direct)) return false;
     // an object initialized as a whole by a constructor or a copy is not zeroed first
     // ([dcl.init.general]/9: value-initialization with a user-provided default constructor)
-    if (out.n == 1 && out[0].pathN == 0) zero = false;
+    if (out.n == 1 && out[0].pathN == 0 && prog.exprs[out[0].e].kind != TK::SetDynamic) zero = false;
     return true;
   }
 
@@ -6470,7 +6733,7 @@ struct Sema {
     u32 before = out.n;
     auto zeroed = [&] {
       // zeros first, unless one initialization covers the whole member
-      if (out.n - before == 1 && out[before].pathN == path.n) return;
+      if (out.n - before == 1 && out[before].pathN == path.n && prog.exprs[out[before].e].kind != TK::SetDynamic) return;
       u32 z = mk(TK::Zero);
       prog.exprs[z].value = ty;
       out.push(at(path, z));
@@ -6620,6 +6883,7 @@ struct Sema {
       }
     }
     for (u32 k = 0; k < ci.n; k++) {
+      dynStep(ci, Path(), k, out);
       const MemberInfo m = mem(ci, k);
       // the subobject a mem-initializer designates: the base class subobject, the member k, or the
       // member j of the anonymous union member k, which /15 initializes at the place of k
@@ -6670,6 +6934,7 @@ struct Sema {
       if (!m.hasInit && m.c && !constDefault(m.ty)) return err("a const member is not initialized");
       if (!memberDefault(ci, Path(), k, out)) return false;
     }
+    dynStep(ci, Path(), ci.n, out);
     return true;
   }
 
@@ -6685,6 +6950,8 @@ struct Sema {
     if (!checkTy(ty)) return false;
     // [basic.def]/5: an object is not defined with an incomplete type
     if (types[ty].kind != TyKind::Ref && !complete(ty)) return err("the variable has an incomplete type");
+    // [basic.def]/5: nor with an abstract class type, nor an array of one
+    if (isAbstract(ty)) return err("the variable has an abstract class type");
     // [class.dtor]/14: the variable's destructor is invoked at the exit of its block, or at
     // termination for static storage duration, in the context of its construction
     if (types[ty].kind != TyKind::Ref && !dtorCheck(ty)) return false;
@@ -7301,6 +7568,10 @@ struct Sema {
         incompleteClass |= isClass(pt) && !complete(pt);
       }
       if (incompleteClass) return err("a function is defined with an incomplete parameter or return type");
+      // [dcl.fct.def.general]/2: nor abstract
+      bool abstract = isAbstract(f.ret);
+      for (u32 k = 0; k < f.paramsN; k++) abstract |= isAbstract(ast.params[f.paramsFrom + k].ty);
+      if (abstract) return err("a function is defined with a parameter or return type of abstract class type");
       // the parameters, bound to their declarations in the function parameter scope ([basic.scope.param])
       u32 saved = scope;
       scope++;
@@ -7372,6 +7643,13 @@ struct Sema {
     for (u32 i = 0; i < classes.n; i++)
       if (classes[i].userDtor && !isDefined(classes[i].dtor))
         return err("a destructor is declared but not defined");
+    // [basic.def.odr]/8: a virtual member function is odr-used if it is not pure, so /12 needs its
+    // definition ([class.virtual]/12; no diagnostic is required, the reference gives one)
+    for (u32 i = 0; i < classes.n; i++)
+      for (u32 k = 0; k < classes[i].mN; k++) {
+        const MethodInfo& m = methodInfos[classes[i].mFrom + k];
+        if (m.virt && !m.pure && !isDefined(m.fn)) return err("a virtual function is not pure and not defined");
+      }
     // [basic.def.odr]/12: a static data member that is odr-used is defined (no diagnostic
     // required; the reference gives one). One that is not has no object; the machine still gets
     // a variable for it, which nothing observes.
@@ -7405,12 +7683,32 @@ struct Sema {
     for (u32 i = 0; i < classes.n; i++) {
       if (classes[i].trivialDtor) continue;
       DtorInfo d{classes[i].id, classes[i].userDtor ? classes[i].dtor : lookup::FunId{}};
+      d.dynamic = classes[i].vN > 0;
       d.partsFrom = prog.dtorParts.n;
       const ClassLayout* c = prog.layouts.cls(classes[i].id);
       if (c && !c->isUnion)
         for (u32 k = c->membersN; k > 0; k--) dtorParts(Path().with(k - 1), prog.layouts.member(*c, k - 1), 1000);
       d.partsN = prog.dtorParts.n - d.partsFrom;
       prog.dtors.push(d);
+    }
+    // [class.virtual]/2: the final overriders in each polymorphic class, for the machine's virtual
+    // calls ([expr.call]/2): how far up the final overrider's object is from the object of the
+    // virtual function's class, and, for a covariant return type, the conversion of its result to the
+    // virtual function's return type ([class.virtual]/9, [expr.call]/5)
+    for (u32 i = 0; i < classes.n; i++) {
+      const ClassInfo& ci = classes[i];
+      if (ci.vN == 0) continue;
+      VTable vt{ci.id, prog.overriders.n, ci.vN};
+      for (u32 k = 0; k < ci.vN; k++) {
+        const Virtual& v = virtuals[ci.vFrom + k];
+        FinalOverrider o{v.fn, v.over};
+        o.up = v.up;
+        o.pure = v.overPure;
+        o.ret = v.retCls;
+        o.hops = v.retHops;
+        prog.overriders.push(o);
+      }
+      prog.vtables.push(vt);
     }
     return true;
   }
@@ -7474,7 +7772,9 @@ struct Sema {
   bool exprCalls(u32 e) {
     if (e == NONE) return true;
     const TExpr& x = prog.exprs[e];
-    if ((x.kind == TK::Call || x.kind == TK::MCall || x.kind == TK::Ctor) && !calledDefined(x.fn)) {
+    // [basic.def.odr]/4, /8: a virtual call names the function it selects, which it odr-uses unless it
+    // is pure; the others are all odr-used, as every virtual function that is not pure is (finish)
+    if ((x.kind == TK::Call || (x.kind == TK::MCall && x.vcall == 0) || x.kind == TK::Ctor) && !calledDefined(x.fn)) {
       const lookup::Fun& k = prog.functions[x.fn];
       return err(k.tag == lookup::FunKind::Ctor     ? "a constructor is called but not defined"
                  : k.tag == lookup::FunKind::Free ? "a function is called but not defined"

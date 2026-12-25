@@ -95,6 +95,8 @@ def intDigits (d : Dialect) (cs : List Char) : Option (Nat × Bool × List Char)
 structure IntLit where
   value : Nat
   type : IntType
+  /-- Spelled `0`: the terminal of a pure-specifier ([class.mem.general]/1). -/
+  zero : Bool := false
 
 /-- An integer-literal with a standard suffix. -/
 def integerLiteral (t : Target) (d : Dialect) (text : String) : Option (Except Err IntLit) :=
@@ -111,7 +113,7 @@ def integerLiteral (t : Target) (d : Dialect) (text : String) : Option (Except E
         some (.ok { value := v, type := t.sizeT.toSigned })
       else
       match (intTypes t decimal unsigned size).find? (t.fits · v) with
-      | some ty => some (.ok { value := v, type := ty })
+      | some ty => some (.ok { value := v, type := ty, zero := text == "0" })
       | none =>
         let plain := decimal && !unsigned && size != .z
         if d.decimalAsInt128 && plain && t.fits .int128 v then

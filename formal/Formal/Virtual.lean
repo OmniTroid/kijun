@@ -1,0 +1,77 @@
+import Cxx.Sema.Elab
+/-! Virtual functions: the table of final overriders of a class and the steps of construction that
+record the dynamic type (MODEL.md 14; `overriderTable`, `withDynamic` in `Cxx/Sema/Elab.lean`).
+
+- `overriderTable_base`: every virtual function of the base class has an entry in the class's table,
+  with the same function and declaring class, so a virtual call of it for an object whose dynamic
+  type is the class finds a final overrider ([class.virtual]/2, [expr.call]/2).
+- `overriderTable_own`: each virtual function the class declares is an entry, its own final
+  overrider there ("any virtual function overrides itself").
+- `overriderTable_overCls`: each entry's final overrider is a function of the class or the final
+  overrider in the base class of one of its virtual functions, so with single inheritance one of the
+  class or of one of its base classes (by induction on the chain of base classes,
+  `overriderTable_chain`).
+- `withDynamic_last`, `withDynamic_noBase`: in the initializations a constructor of a polymorphic class
+  makes, the step right before those of its members records the constructor's class as the dynamic
+  type ([class.cdtor]/4), after the base class subobject's initializations. -/
+namespace VirtualProps
+open Cxx Cxx.Elab
+
+theorem overriderTable_base (base own : List Virtual) (over : Virtual → Option Virtual) (v : Virtual)
+    (h : v ∈ base) : ∃ e ∈ overriderTable base own over, e.fn = v.fn ∧ e.cls = v.cls := by
+  unfold overriderTable
+  refine ⟨_, List.mem_append_left _ (List.mem_map_of_mem h), ?_⟩
+  cases over v <;> simp
+
+theorem overriderTable_own (base own : List Virtual) (over : Virtual → Option Virtual) (o : Virtual)
+    (h : o ∈ own) (self : o.over = o.fn) : ∃ e ∈ overriderTable base own over, e.fn = o.fn ∧ e.over = o.fn :=
+  ⟨o, List.mem_append_right _ h, rfl, self⟩
+
+/-- The final overrider of each entry: the class's own (`c`, every own function's class) or one the
+base class's table had. -/
+theorem overriderTable_overCls (base own : List Virtual) (over : Virtual → Option Virtual) (c : Lookup.ClassId)
+    (hown : ∀ o ∈ own, o.overCls = c) (hover : ∀ v m, over v = some m → m ∈ own)
+    (e : Virtual) (he : e ∈ overriderTable base own over) :
+    e.overCls = c ∨ ∃ v ∈ base, e.overCls = v.overCls := by
+  unfold overriderTable at he
+  rcases List.mem_append.mp he with h | h
+  · obtain ⟨v, hv, rfl⟩ := List.mem_map.mp h
+    cases hm : over v with
+    | none => exact Or.inr ⟨v, hv, by simp⟩
+    | some m => exact Or.inl (by simp [hown m (hover v m hm)])
+  · exact Or.inl (hown e h)
+
+/-- With single inheritance: if every entry of the base class's table has its final overrider in
+one of a set of classes (the base class and its own base classes), every entry of the class's table
+has it in the class or in that set. -/
+theorem overriderTable_chain (base own : List Virtual) (over : Virtual → Option Virtual) (c : Lookup.ClassId)
+    (chain : List Lookup.ClassId) (hbase : ∀ v ∈ base, v.overCls ∈ chain)
+    (hown : ∀ o ∈ own, o.overCls = c) (hover : ∀ v m, over v = some m → m ∈ own)
+    (e : Virtual) (he : e ∈ overriderTable base own over) : e.overCls ∈ c :: chain := by
+  rcases overriderTable_overCls base own over c hown hover e he with h | ⟨v, hv, h⟩
+  · simp [h]
+  · simp [h, hbase v hv]
+
+/-- The table the class's closing brace makes: `over` finds the overrider among the class's own. -/
+theorem find_mem (own : List Virtual) (v m : Virtual) (h : own.find? (·.overrides v) = some m) : m ∈ own :=
+  List.mem_of_find?_eq_some h
+
+theorem withDynamic_last (ci : ClassInfo) (path : List Nat) (b : List (List Nat × TExpr))
+    (rest : List (List (List Nat × TExpr))) (poly : ci.virtuals ≠ []) (hb : ci.base.isSome) :
+    ∃ pre, withDynamic ci path (b :: rest) = pre ++ (path, .setDynamic ci.id .constructed) :: rest.flatten := by
+  unfold withDynamic
+  have : ci.virtuals.isEmpty = false := by cases h : ci.virtuals <;> simp_all
+  rw [this]
+  cases hc : ci.base with
+  | none => simp [hc] at hb
+  | some _ => exact ⟨[(path, .setDynamic ci.id .started)] ++ b, by simp⟩
+
+theorem withDynamic_noBase (ci : ClassInfo) (path : List Nat) (parts : List (List (List Nat × TExpr)))
+    (poly : ci.virtuals ≠ []) (hb : ci.base = none) :
+    withDynamic ci path parts = (path, .setDynamic ci.id .constructed) :: parts.flatten := by
+  unfold withDynamic
+  have : ci.virtuals.isEmpty = false := by cases h : ci.virtuals <;> simp_all
+  rw [this, hb]
+  cases parts <;> simp
+
+end VirtualProps

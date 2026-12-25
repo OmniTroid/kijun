@@ -31,13 +31,19 @@ bool samePtr(const Ptr& a, const Ptr& b) {
 
 // MemPtr: a pointer to data member value (Val.memPtr in Machine.lean), the path in `p` of the
 // subobject it selects in an object of its class, or the null member pointer value, `p` null.
-enum class VK : u8 { Int, Ptr, Void, Obj, MemPtr };
+// Dyn: the record of the dynamic type of an object of a polymorphic class, in its first cell
+// (ClassLayout::vptr): the class and the phase that the last step of a constructor or destructor
+// recorded (Val.dyn in Machine.lean); a cell without a value records that the object is outside its
+// lifetime and not under construction or destruction.
+enum class VK : u8 { Int, Ptr, Void, Obj, MemPtr, Dyn };
 struct Val {
   VK kind = VK::Void;
   u64 i = 0;   // bits, sign- or zero-extended per the value's type
   Ptr p;
   // Obj: a prvalue of class type, its cells in the machine's `objCells` from `objFrom`
   u32 objFrom = 0, objN = 0;
+  lookup::ClassId dcls{};   // Dyn: the class and the phase
+  DynPhase phase = DynPhase::Started;
 };
 
 struct Loc {
@@ -171,11 +177,48 @@ struct Machine {
         for (u32 k = 1; k < c->membersN; k++)
           for (u32 j = L.cellCount(types, L.member(*c, k)); j > 0; j--) out.push(Cell{false, Val()});
       } else {
+        // zero-initialization does not begin the lifetime of an object: no dynamic type yet
+        if (c->vptr) out.push(Cell{false, Val()});
         for (u32 k = 0; k < c->membersN; k++) zeroCells(L.member(*c, k), out, fuel - 1);
       }
     } else {
       out.push(Cell{true, zeroOf(ty)});
     }
+  }
+  // The record of the dynamic type of the object at `l` of a polymorphic class, in its first cell,
+  // which it shares with the base class subobjects of polymorphic classes it begins with
+  // (ClassLayout::vptr): false outside its lifetime when no construction or destruction is under way
+  // (readDyn in Machine.lean).
+  bool readDyn(const Loc& l, lookup::ClassId& c, DynPhase& ph) const {
+    const Alloc& a = allocs[l.alloc];
+    const Cell& x = cells[a.cellFrom + L.cellIndex(types, a.ty, l.path, l.pathN)];
+    if (!x.init || x.v.kind != VK::Dyn) return false;
+    c = x.v.dcls;
+    ph = x.v.phase;
+    return true;
+  }
+  // Record `c` in phase `ph` as the dynamic type of the object at `l`, or with `end` end the record:
+  // a step of a constructor's or destructor's plan, not an access of the object (setDyn).
+  void setDyn(const Loc& l, lookup::ClassId c, DynPhase ph, bool end = false) {
+    const Alloc& a = allocs[l.alloc];
+    Cell& x = cells[a.cellFrom + L.cellIndex(types, a.ty, l.path, l.pathN)];
+    x = Cell{};
+    if (end) return;
+    x.init = true;
+    x.v.kind = VK::Dyn;
+    x.v.dcls = c;
+    x.v.phase = ph;
+  }
+  // Whether class `d` is class `b` or derived from it, by the base classes of the layouts
+  // (derivesFrom).
+  bool derivesFrom(lookup::ClassId d, lookup::ClassId b) const {
+    for (u32 fuel = 1000; fuel > 0; fuel--) {
+      if (d == b) return true;
+      const ClassLayout* c = L.cls(d);
+      if (!c || !c->hasBase) return false;
+      d = types[L.member(*c, 0)].cls;
+    }
+    return false;
   }
   // A new object: zero-initialized ([dcl.init.general]/5) or not initialized.
   u32 alloc(TypeId ty, bool zero) {
@@ -240,6 +283,9 @@ struct Machine {
       return true;
     }
     if (types[ty].kind == TyKind::Class) {
+      // semantic analysis copies an object of a polymorphic class member by member, never by its cells
+      const ClassLayout* cl = L.cls(types[ty].cls);
+      if (cl && cl->dynamic) return internal("a copy of the cells of an object of a polymorphic class");
       Vec<TypeId> tys;
       L.cellTypes(types, ty, tys);
       v = Val();
@@ -466,6 +512,8 @@ struct Machine {
         Val unused;
         return invoke(e, &l, unused);
       }
+      // a step of a constructor: the object's dynamic type is now its class, in this phase
+      case TK::SetDynamic: setDyn(l, x.cls, static_cast<DynPhase>(x.op)); return true;
       case TK::Ctor: {
         const TFun* f = prog.def(x.fn);
         if (!f) return internal("no definition of the constructor");
@@ -580,6 +628,8 @@ struct Machine {
     for (u32 i = 0; i < prog.dtors.n && !plan; i++)
       if (prog.dtors[i].cls == cls) plan = &prog.dtors[i];
     if (!plan) return true;
+    // [class.cdtor]/4: during its destruction the object's dynamic type is its class
+    if (plan->dynamic) setDyn(l, cls, DynPhase::Destroying);
     if (plan->body.v != NONE) {
       const TFun* f = prog.def(plan->body);
       if (!f) return internal("no definition of the destructor");
@@ -600,6 +650,8 @@ struct Machine {
       Loc m;
       if (!extend(l, prog.paths.p + part.pathFrom, part.pathN, m) || !destroyClass(m, part.cls)) return false;
     }
+    // its destruction is over, and with it the record of its dynamic type ([basic.life]/1)
+    if (plan->dynamic) setDyn(l, cls, DynPhase::Destroying, true);
     return true;
   }
   // Destroy the objects of the allocations, the last first, and end their lifetimes.
@@ -1403,6 +1455,7 @@ struct Machine {
       }
       case TK::ThisPtr: out = thisVal; return true;
       case TK::Ctor: return noResult();
+      case TK::SetDynamic: return internal("a step of construction outside an initialization");
       default:
         return internal("lvalue used as a prvalue");
     }
@@ -1416,6 +1469,7 @@ struct Machine {
     const TExpr x = prog.exprs[e];
     const TFun* f = callee(x);
     Val self;
+    const FinalOverrider* covariant = nullptr;
     // [expr.call]/8: the order of the initializations of the parameters is the one semantic
     // analysis recorded
     if (x.seq == Seq::Unset) return undecided();
@@ -1446,9 +1500,80 @@ struct Machine {
         free(params.p);
         return ub("[expr.ref]/10", "a member function called through a glvalue that does not designate an object of the class");
       }
-      if (!f) return internal("no definition of the called function");
-      // [expr.call]/7: the implicit object parameter refers to the object; `this` points to it
-      self = ptrVal(addrOf(l));
+      // an object of a polymorphic class records its dynamic type, or that it has none
+      const ClassLayout* xl = L.cls(x.cls);
+      bool hasDyn = xl && xl->dynamic, dynSet = false;
+      lookup::ClassId dc{};
+      DynPhase ph = DynPhase::Started;
+      if (hasDyn) {
+        dynSet = readDyn(l, dc, ph);
+        // [basic.life]/7: outside its lifetime, and not under construction or destruction
+        if (!dynSet) {
+          free(params.p);
+          return ub("[basic.life]/7", "a member function called for an object outside its lifetime");
+        }
+        // [class.base.init]/18: during a ctor-initializer, before the base class subobject is initialized
+        if (ph == DynPhase::Started) {
+          free(params.p);
+          return ub("[class.base.init]/18", "a member function called before the mem-initializers for base classes have completed");
+        }
+      }
+      // the function called: the one selected, or for a virtual call its final overrider in the
+      // dynamic type ([expr.call]/2), from semantic analysis's table, with the number of base class
+      // hops from its object down to the one designated and the conversion of its result
+      lookup::FunId fid = x.fn;
+      u32 up = 0;
+      const FinalOverrider* entry = nullptr;
+      if (x.vcall == 0) {
+        // [class.base.init]/18: a class whose constructor has not yet initialized its base class
+        // subobject (its dynamic type is still a base class's)
+        if (hasDyn && ph == DynPhase::Constructed && !derivesFrom(dc, x.cls)) {
+          free(params.p);
+          return ub("[class.base.init]/18", "a member function called before the mem-initializers for base classes have completed");
+        }
+      } else {
+        if (!hasDyn) {
+          free(params.p);
+          return internal("a virtual call for an object of a class that is not polymorphic");
+        }
+        // [class.cdtor]/4: during the construction or destruction of the object of class `dc`, a
+        // virtual call through an explicit class member access whose object expression refers to an
+        // object of a class derived from `dc` is undefined; through `(*this)`, [I] it calls the final
+        // overrider in `dc` if `dc` has one
+        if (x.vcall == 2 && !derivesFrom(dc, x.vcls)) {
+          free(params.p);
+          return ub("[class.cdtor]/4", "a virtual function called through an object expression that refers to the complete object of the object under construction or destruction, not to it or a base class subobject of it");
+        }
+        for (u32 i = 0; i < prog.vtables.n && !entry; i++) {
+          const VTable& vt = prog.vtables[i];
+          if (!(vt.cls == dc)) continue;
+          for (u32 k = 0; k < vt.n && !entry; k++)
+            if (prog.overriders[vt.from + k].fn == x.fn) entry = &prog.overriders[vt.from + k];
+        }
+        if (!entry) {
+          free(params.p);
+          return ub("[class.cdtor]/4", "a virtual call during destruction of a function that the class under destruction does not have");
+        }
+        // [class.abstract]/6: a virtual call of a pure virtual function, from a constructor or
+        // destructor of an abstract class
+        if (entry->pure) {
+          free(params.p);
+          return ub("[class.abstract]/6", "a virtual call of a pure virtual function");
+        }
+        fid = entry->final_;
+        up = entry->up;
+      }
+      f = prog.def(fid);
+      if (!f) {
+        free(params.p);
+        return internal("no definition of the called function");
+      }
+      // [expr.call]/7: the implicit object parameter refers to the object; `this` points to it, for
+      // the final overrider to its object of the final overrider's class
+      Loc tl = l;
+      tl.pathN = up <= tl.pathN ? tl.pathN - up : 0;
+      self = ptrVal(addrOf(tl));
+      covariant = entry && entry->ret.v != NONE ? entry : nullptr;
     } else if (!f) {
       // the one external function the machine models, by its name with C language linkage
       // ([dcl.link]/7): C's putchar writes the argument converted to unsigned char and returns it
@@ -1479,6 +1604,21 @@ struct Machine {
       endParams(params);
     }
     free(params.p);
+    // [class.virtual]/9: a covariant result converted to the return type of the function selected,
+    // a pointer (or a reference) to a base class `hops` hops up ([conv.ptr]/3)
+    if (good && covariant && out.kind == VK::Ptr && out.p.kind != PK::Null) {
+      Loc l;
+      if (!objectPath(out.p, l))
+        return stop("limit", "a pointer past the end of an object converted to a pointer to a base class is not modelled");
+      TypeId at = typeAt(allocs[l.alloc].ty, l.path, l.pathN);
+      if (types[at].kind != TyKind::Class || types[at].cls != covariant->ret)
+        return ub("[conv.ptr]/3, [defns.undefined]", "a pointer that does not point to an object of the derived class converted to a base class");
+      for (u32 i = 0; i < covariant->hops; i++) {
+        if (l.pathN >= kMaxPath) return internal("subobjects nested too deeply");
+        l.path[l.pathN++] = 0;
+      }
+      out = ptrVal(addrOf(l));
+    }
     return good;
   }
 

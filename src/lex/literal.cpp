@@ -172,6 +172,7 @@ Parse integerLiteral(const Target& t, const Dialect& d, Str text, IntLit& out, c
   // extension: a value of 2^64 or more is reduced modulo 2^64
   if (d.integerTruncates) v.truncate64();
   out.value = v;
+  out.zero = false;
   if (d.sizeSuffixSigned && sz == Size::Z && !uns && fits(t, t.sizeT, v)) {
     // nonconforming: the signed type is kept and the value wraps
     out.type = toSigned(t.sizeT);
@@ -182,6 +183,7 @@ Parse integerLiteral(const Target& t, const Dialect& d, Str text, IntLit& out, c
   for (u32 i = 0; i < n; i++)
     if (fits(t, list[i], v)) {
       out.type = list[i];
+      out.zero = text == Str("0");
       return Parse::Ok;
     }
   bool plain = decimal && !uns && sz != Size::Z;

@@ -166,6 +166,10 @@ struct MethodDef {
   u32 id = 0xffffffffu;      // the event that declares it as a member; NONE for a constructor or destructor
   u32 bodyPoint = 0;         // the point at which its body was parsed (MODEL.md 2.4)
   u32 paramScope = 0xffffffffu;   // its function parameter scope, entered again for its body
+  // Declared with the function-specifier `virtual` ([dcl.fct.spec]/2), with a pure-specifier
+  // ([class.mem.general]/1, [class.abstract]/2), and with the virt-specifiers `override` and `final`
+  // ([class.mem.general]/19); whether it is virtual semantic analysis decides with the class.
+  bool virt = false, pure = false, override_ = false, final_ = false;
 };
 // class-specifier, [class.pre].
 struct ClassDef {
@@ -423,7 +427,10 @@ enum class TK : u8 {
   // A call of the non-static member function `fn`, of class `cls`, for the object the glvalue
   // `a` designates ([expr.call]/7), with the arguments in `args`. With `flag` the call is written in
   // operator notation `x = y`, whose operands are sequenced as for the built-in operator: the
-  // argument before the object expression ([over.match.oper]/2, [expr.assign]/1).
+  // argument before the object expression ([over.match.oper]/2, [expr.assign]/1). With `vcall` a
+  // virtual call ([expr.call]/2): the final overrider of `fn` in the dynamic type of the object runs,
+  // from Program::vtables; `vcls` is the class of the object expression as written (VCall in
+  // Elab.lean).
   MCall,
   // In a list of initializations of an object: the expression `a`, evaluated with `this`
   // pointing to the subobject at the path in `paths` from `argsFrom` ([expr.prim.this]/5),
@@ -446,8 +453,16 @@ enum class TK : u8 {
   Upcast,
   // static_cast of a pointer `a` to the base class `value2` hops up from class `cls` to a pointer
   // to `cls`: to the object of which it points to the base class subobject ([expr.static.cast]/11).
-  Downcast
+  Downcast,
+  // In a list of initializations of an object: the record of the dynamic type of the object of
+  // polymorphic class `cls` at the path set to `cls` in the phase `op` (DynPhase), by its constructor
+  // ([class.cdtor]/4).
+  SetDynamic
 };
+// What a step of a constructor or destructor records of the dynamic type of an object of a
+// polymorphic class (DynPhase in Elab.lean): its construction begun, its base class subobject not yet
+// initialized; that subobject initialized, so the class is the dynamic type; its destruction begun.
+enum class DynPhase : u8 { Started, Constructed, Destroying };
 enum class IntOp : u8 { Add, Sub, Mul, Div, Rem, Band, Bor, Bxor };
 enum class CmpOp : u8 { Lt, Gt, Le, Ge, Eq, Ne };
 enum class FloatOp : u8 { Add, Sub, Mul, Div };
@@ -498,6 +513,10 @@ struct TExpr {
   lookup::ClassId cls{};   // Member, MemAccess, MCall, Ctor, Base, Upcast, Downcast: the class
   u32 argsFrom, argsN;   // Call: in `args`; StrLit: code units in `units`
   Obj obj{};             // Var: the object named
+  // MCall: 0 for a call that is not virtual, 1 for a virtual call through `(*this)`, 2 for one written
+  // as a class member access ([class.cdtor]/4); and the class of its object expression as written
+  u8 vcall = 0;
+  lookup::ClassId vcls{};
 };
 
 enum class TS : u8 { Expr, Decl, Block, Group, If, While, Do, For, Return, Break, Continue, Nop, Switch, CaseL, DefaultL };
@@ -535,6 +554,27 @@ struct DtorInfo {
   // Its plan of destruction after the body ([class.dtor]/13), decided by semantic analysis: the
   // subobjects to destroy, in order, in `dtorParts`. Mirrors DtorPlan in Elab.lean.
   u32 partsFrom = 0, partsN = 0;
+  // The class is polymorphic: its destruction records the class as the dynamic type of the object
+  // before the body ([class.cdtor]/4), and its end, after the subobjects, ends the record.
+  bool dynamic = false;
+};
+// The final overrider in a class of one of the virtual functions `fn` of it and of its base classes
+// ([class.virtual]/2), the function a virtual call of `fn` runs for an object of that dynamic type
+// ([expr.call]/2): its object is `up` base class hops above the object of `fn`'s class; `pure` when it
+// is a pure virtual function ([class.abstract]/6); for a covariant return type, the result converted to
+// a base class `hops` hops up from the class `ret` (NONE for none) ([class.virtual]/9). Mirrors
+// FinalOverrider in Elab.lean.
+struct FinalOverrider {
+  lookup::FunId fn, final_;
+  u32 up = 0;
+  bool pure = false;
+  lookup::ClassId ret{};
+  u32 hops = 0;
+};
+// The final overriders in a polymorphic class, in Program::overriders (VTable).
+struct VTable {
+  lookup::ClassId cls{};
+  u32 from = 0, n = 0;
 };
 // A subobject a destructor destroys: its path (in `paths`) and its class.
 struct DtorPart {
@@ -592,6 +632,10 @@ struct ClassLayout {
   // Its empty class subobjects, the object itself first if it is empty, in Layouts::emptyOff and
   // emptyCls (ClassLayout.empties).
   u32 emptiesFrom = 0, emptiesN = 0;
+  // A dynamic class (Itanium C++ ABI; polymorphic, [class.virtual]/1), and one with a virtual table
+  // pointer of its own at offset 0, without a primary base: its first cell records the object's
+  // dynamic type (ClassLayout.dynamic, .vptr in Types.lean).
+  bool dynamic = false, vptr = false;
 };
 // What layout and the machine need to know of a program's enumerations and classes.
 struct Layouts {
@@ -640,6 +684,8 @@ struct Program {
   Vec<u32> paths;
   Vec<DtorInfo> dtors;
   Vec<DtorPart> dtorParts;
+  Vec<VTable> vtables;              // the polymorphic classes, with their final overriders
+  Vec<FinalOverrider> overriders;
   // The table of functions (entities.h), each by its key; a function has at most one definition
   // in `funs`, the one `defOf` gives by its ID (NONE for none; Program.def? in Elab.lean).
   lookup::FunTable functions;

@@ -170,6 +170,15 @@ structure ClassLayout where
   /-- The empty class subobjects of an object of the class, the object itself first if it is empty:
   their offsets and classes. Two of one class are not placed at one address ([intro.object]/10). -/
   empties : List (Nat × Lookup.ClassId) := []
+  /-- A dynamic class in the sense of the Itanium C++ ABI: polymorphic ([class.virtual]/1) in the
+  subset, which has no virtual base classes. -/
+  dynamic : Bool := false
+  /-- It has a virtual table pointer of its own, at offset 0: a dynamic class without a primary base,
+  whose base class, if any, is not dynamic. Its first cell is not a scalar but the record of the
+  dynamic type of the object (MODEL.md 14), of the class's own type, as a union's first cell records
+  its active member; a dynamic class with a primary base shares that base's, which is at its own
+  first cell too. -/
+  vptr : Bool := false
 
 /-- What layout and the machine need to know of a program's enumerations and classes. -/
 structure Layouts where
@@ -227,7 +236,8 @@ def cellVariant (L : Layouts) : Nat → Ty → List Bool
   | 0, _ => []
   | fuel + 1, .array _ e n => (List.replicate n (cellVariant L fuel e)).flatten
   | fuel + 1, .classT id => match L.cls? id with
-    | some c => if c.isUnion then List.replicate c.cells.length true else (c.members.map (cellVariant L fuel)).flatten
+    | some c => if c.isUnion then List.replicate c.cells.length true
+      else (if c.vptr then [false] else []) ++ (c.members.map (cellVariant L fuel)).flatten
     | none => []
   | _ + 1, _ => [false]
 
@@ -254,7 +264,7 @@ def cellIndex (L : Layouts) : Ty → List Nat → Nat
   | .array _ t _, i :: rest => i * cellCount L t + cellIndex L t rest
   | .classT id, k :: rest =>
     match L.cls? id with
-    | some c => (if c.isUnion then 1 else 0) + ((c.members.take k).map (cellCount L)).sum +
+    | some c => (if c.isUnion || c.vptr then 1 else 0) + ((c.members.take k).map (cellCount L)).sum +
                   cellIndex L (c.members.getD k (.basic .void)) rest
     | none => 0
   | _, _ => 0
@@ -333,25 +343,36 @@ class subobjects is unspecified, [class.derived.general]/5, and when an object h
 implementation-defined, [intro.object]/10): the base class subobject is at offset 0; an empty one
 takes no space, so the members start at offset 0, and otherwise they start at its data size, in
 the tail padding of a base class that is not POD for the purpose of layout. The class's size covers
-the base class subobject's. -/
+the base class subobject's. A `dynamic` class (Itanium C++ ABI 2.4) whose base is dynamic shares
+the virtual table pointer of that base, its primary base, at offset 0; one without a primary base
+has a pointer of its own there (size and alignment 8), and its base class subobject, if it has one,
+goes at offset 0 if it is empty and otherwise at the next offset after the pointer aligned for it. -/
 def classLayout (t : Target) (L : Layouts) (id : Lookup.ClassId) (fields : List Field) (standardLayout : Bool)
-    (base : Option Lookup.ClassId := none) (pod : Bool := true) : ClassLayout :=
+    (base : Option Lookup.ClassId := none) (pod : Bool := true) (dynamic : Bool := false) : ClassLayout :=
   let bl := base.bind L.cls?
+  let vptr := dynamic && !((bl.map (·.dynamic)).getD false)
+  -- the offset of the base class subobject
+  let bo := match bl with
+    | some b => if vptr && !b.empty then alignUp 8 b.align else 0
+    | none => 0
   let start : Nat × Nat × List Nat × List (Nat × Lookup.ClassId) := match bl with
-    | some b => (if b.empty then 0 else b.dsize * 8, max b.align 1, [], b.empties)
-    | none => (0, 1, [], [])
+    | some b =>
+      if vptr then ((if b.empty then 8 else bo + b.dsize) * 8, max b.align 8, [], b.empties.map fun (o, c) => (o + bo, c))
+      else (if b.empty then 0 else b.dsize * 8, max b.align 1, [], b.empties)
+    | none => if vptr then (64, 8, [], []) else (0, 1, [], [])
   let (fin, al, offs, emp) := fields.foldl (fieldStep t L) start
   let named := fields.filter (·.named)
   let baseTy : List Ty := match base with | some b => [.classT b] | none => []
   let members := baseTy ++ named.map (·.ty)
-  let empty := named.isEmpty && fields.all (·.width == some 0) && (bl.map (·.empty)).getD true
-  let size := alignUp (max (max ((fin + 7) / 8) ((bl.map (·.size)).getD 0)) 1) al
-  { id := id, members := members, offsets := baseTy.map (fun _ => 0) ++ offs, size := size, align := al,
-    cells := (members.map (L.cellTypes ·)).flatten, standardLayout := standardLayout,
+  let empty := !dynamic && named.isEmpty && fields.all (·.width == some 0) && (bl.map (·.empty)).getD true
+  let size := alignUp (max (max ((fin + 7) / 8) ((bl.map (bo + ·.size)).getD 0)) 1) al
+  { id := id, members := members, offsets := baseTy.map (fun _ => bo) ++ offs, size := size, align := al,
+    cells := (if vptr then [.classT id] else []) ++ (members.map (L.cellTypes ·)).flatten, standardLayout := standardLayout,
     widths := baseTy.map (fun _ => none) ++ named.map (·.width),
-    bits := ((baseTy.map fun bt => ({ ty := bt } : Field)) ++ fields).foldl (bitsStep L) ([], none, false) |>.1,
+    bits := ((baseTy.map fun bt => ({ ty := bt } : Field)) ++ fields).foldl (bitsStep L)
+      ((if vptr then [none] else []), none, false) |>.1,
     hasBase := base.isSome, empty := empty, pod := pod, dsize := if pod then size else (fin + 7) / 8,
-    empties := (if empty then [(0, id)] else []) ++ emp }
+    empties := (if empty then [(0, id)] else []) ++ emp, dynamic := dynamic, vptr := vptr }
 
 /-- The layout of a union ([class.union.general]/3): each member allocated as if it were the
 sole member of a class, all at offset 0; the size the largest of theirs rounded up to the

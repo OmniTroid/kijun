@@ -259,6 +259,13 @@ def declSpecs (st : State) (ts : List Token) (ks : List String) (c : Bool) (name
       else declSpecs st rest (ks ++ [k]) c named
     else if k == "enum" then
       .error s!"line {l}: an enumeration defined other than at the start of a declaration is not in the reference yet"
+    else if k == "virtual" then
+      -- [dcl.fct.spec]/2: `virtual` only in the first declaration of a non-static member function,
+      -- which is in its class's member-specification; there, after other decl-specifiers, it is not
+      -- in the reference yet
+      match st.scopes.head? with
+      | some { region := .cls _, .. } => .error s!"line {l}: 'virtual' after a type specifier is not in the reference yet"
+      | _ => .error s!"line {l}: 'virtual' outside a member-specification"
     else if laterSpecifiers.contains k || k == "typedef" then
       .error s!"line {l}: '{k}' is not in the reference yet"
     else finish
@@ -971,8 +978,10 @@ def balanced (depth : Nat) (acc : List Token) : List Token → Except Err (List 
     | _ => balanced depth (t :: acc) rest
 
 /-- What follows the parameters of a member function declarator: the cv-qualifier-seq (only `const`
-in the subset) and the ref-qualifier, `some false` for `&` and `some true` for `&&` ([dcl.fct]/1). -/
-def cvQualifiers (ts : List Token) : Except Err (Bool × Option Bool × List Token) :=
+in the subset) and the ref-qualifier, `some false` for `&` and `some true` for `&&` ([dcl.fct]/1).
+In a `member` declaration of the member-specification, a virt-specifier-seq and a pure-specifier may
+follow (`virtSpecifiers`, `pureSpecifier`); elsewhere neither may ([class.mem.general]/1, /19). -/
+def cvQualifiers (ts : List Token) (member : Bool := false) : Except Err (Bool × Option Bool × List Token) :=
   let (c, ts) := if isKw "const" ts then (true, ts.drop 1) else (false, ts)
   let (rq, ts) := if isPunct "&" ts then (some false, ts.drop 1) else if isPunct "&&" ts then (some true, ts.drop 1) else (none, ts)
   match ts with
@@ -984,12 +993,39 @@ def cvQualifiers (ts : List Token) : Except Err (Bool × Option Bool × List Tok
   | { tok := .punct p, .. } :: _ =>
     if p == "&" || p == "&&" then fail ts "a second ref-qualifier"
     else if p == "->" then fail ts "a trailing return type is not in the reference yet"
-    else if p == "=" && !(isKw "delete" (ts.drop 1) || isKw "default" (ts.drop 1)) then
-      fail ts "a pure-specifier on a function that is not virtual"   -- [class.mem.general]/17
+    else if p == "=" && !member && !(isKw "delete" (ts.drop 1) || isKw "default" (ts.drop 1)) then
+      fail ts "a pure-specifier outside a member declaration"   -- [class.mem.general]/1
     else .ok (c, rq, ts)
   | { tok := .ident n, .. } :: _ =>
-    if n == "override" || n == "final" then fail ts s!"'{n}' is not in the reference yet" else .ok (c, rq, ts)
+    -- [class.mem.general]/19: a virt-specifier-seq only in the first declaration of a virtual member
+    -- function, which is in its class's member-specification
+    if (n == "override" || n == "final") && !member then fail ts "a virt-specifier outside the first declaration of a virtual member function"
+    else .ok (c, rq, ts)
   | _ => .ok (c, rq, ts)
+
+/-- The virt-specifier-seq after a member function declarator ([class.mem.general]/1): `override`
+and `final`, each at most once (/19). -/
+def virtSpecifiers (ts : List Token) : Except Err (Bool × Bool × List Token) :=
+  let rec go (o f : Bool) : Nat → List Token → Except Err (Bool × Bool × List Token)
+    | 0, ts => .ok (o, f, ts)
+    | n + 1, ts@({ tok := .ident "override", .. } :: rest) =>
+      if o then fail ts "duplicate 'override'" else go true f n rest
+    | n + 1, ts@({ tok := .ident "final", .. } :: rest) =>
+      if f then fail ts "duplicate 'final'" else go o true n rest
+    | _ + 1, ts => .ok (o, f, ts)
+  go false false 2 ts
+
+/-- A pure-specifier `= 0` after a member function declarator ([class.mem.general]/1), the token `0`
+as spelled; `= delete` and `= default` are function-bodies ([dcl.fct.def.general]/1), and anything
+else after `=` is neither. -/
+def pureSpecifier (ts : List Token) : Except Err (Bool × List Token) :=
+  match ts with
+  | { tok := .punct "=", .. } :: { tok := .int l, .. } :: rest =>
+    if l.zero then .ok (true, rest) else fail ts "a function is initialized by something other than a pure-specifier"
+  | { tok := .punct "=", .. } :: rest =>
+    if isKw "delete" rest || isKw "default" rest then .ok (false, ts)
+    else fail ts "a function is initialized by something other than a pure-specifier"
+  | _ => .ok (false, ts)
 
 /-- The tokens of an initializer-clause after `=`, up to the `,` or `;` that ends the
 member-declarator, outside parentheses, brackets and braces. -/
@@ -1072,7 +1108,7 @@ def freshMember (st : State) (n : String) (ts : List Token) : Except Err Unit :=
 /-- member-declarator-list after the decl-specifier-seq, up to and including `;`
 ([class.mem.general]). Each member's name is declared in the class scope. -/
 def memberDeclarators (st : State) (cid : Lookup.ClassId) (fuel : Nat) (c : Bool) (b : Ty) (acc : Access) (out : MemberAcc) (first : Bool)
-    (stc : Bool := false) (inl : Bool := false) :
+    (stc : Bool := false) (inl : Bool := false) (virt : Bool := false) :
     P (MemberAcc × State) := fun ts =>
   match fuel with
   | 0 => fail ts "member declaration too long"
@@ -1082,12 +1118,13 @@ def memberDeclarators (st : State) (cid : Lookup.ClassId) (fuel : Nat) (c : Bool
     -- it cannot be initialized
     if isPunct ":" (ptrOps st ts c b).2 && !(ptrOps st ts c b).2.isEmpty then do
       let ((dc, t), ts) := ptrOps st ts c b
+      if virt then fail ts "'virtual' in the declaration of a data member" else   -- [dcl.fct.spec]/1
       if stc then fail ts "a bit-field shall not be a static member" else   -- [class.bit]/1
       let (w, ts) ← conditional st depthLimit (ts.drop 1)
       if isPunct "=" ts || isPunct "{" ts then fail ts "an unnamed bit-field cannot be initialized" else
       let m : MemberDecl := { name := "", const := dc, ty := t, access := acc, line := line, width := some w }
       let out := { out with data := (m, none) :: out.data }
-      if isPunct "," ts then memberDeclarators st cid fuel c b acc out false stc inl (ts.drop 1)
+      if isPunct "," ts then memberDeclarators st cid fuel c b acc out false stc inl virt (ts.drop 1)
       else do
         let (_, ts) ← expect ";" ts
         pure ((out, st), ts)
@@ -1097,15 +1134,23 @@ def memberDeclarators (st : State) (cid : Lookup.ClassId) (fuel : Nat) (c : Bool
     if isPunct "(" ts then do
       -- a member function, [class.mfct]
       if unknown then fail ts "a function cannot return an array" else   -- [dcl.fct]/11
+      if virt && n == "operator=" then fail ts "a virtual assignment operator is not in the reference yet" else
       let ((ps, st, psc), ts) ← paramClause st false (ts.drop 1)
-      let (cq, rq, ts) ← cvQualifiers ts
+      let (cq, rq, ts) ← cvQualifiers ts true
+      -- member-declarator: declarator virt-specifier-seq? pure-specifier? ([class.mem.general]/1);
+      -- whether the function is virtual, which they need (/17, /19), is decided with the class
+      let (ovr, fin, ts) ← virtSpecifiers ts
+      let (isPure, ts) ← pureSpecifier ts
+      -- [class.abstract]/2 (note): no declaration has both a pure-specifier and a definition
+      if isPure && isPunct "{" ts then fail ts "a function declaration with both a pure-specifier and a definition" else
       -- function-body `= delete ;` or `= default ;` ([dcl.fct.def.general]/1)
       let (del, dft, ts) :=
         if isPunct "=" ts && isKw "delete" (ts.drop 1) then (true, false, ts.drop 2)
         else if isPunct "=" ts && isKw "default" (ts.drop 1) then (false, true, ts.drop 2)
         else (false, false, ts)
       let m : MethodDef := { name := n, ret := t, params := ps, const := cq, access := acc, body := none, line := line,
-                             deleted := del, defaulted := dft, static := stc, refQual := rq, id := some st.len }
+                             deleted := del, defaulted := dft, static := stc, refQual := rq, id := some st.len,
+                             virt := virt, pure := isPure, override := ovr, final := fin }
       let st := st.declareMember cid acc n .nonType
       if isPunct "{" ts then
         -- function-definition: a member-declaration of its own ([class.mem.general]/1)
@@ -1115,11 +1160,12 @@ def memberDeclarators (st : State) (cid : Lookup.ClassId) (fuel : Nat) (c : Bool
           pure (({ out with methods := (m, some (some psc, (ts, rest.length))) :: out.methods }, st), rest)
       else
         let out := { out with methods := (m, none) :: out.methods }
-        if isPunct "," ts then memberDeclarators st cid fuel c b acc out false stc inl (ts.drop 1)
+        if isPunct "," ts then memberDeclarators st cid fuel c b acc out false stc inl virt (ts.drop 1)
         else do
           let (_, ts) ← expect ";" ts
           pure ((out, st), ts)
     else if n == "operator=" then fail ts "an operator function is a function"   -- [over.oper.general]/1
+    else if virt then fail ts "'virtual' in the declaration of a data member"   -- [dcl.fct.spec]/1
     else if unknown then fail ts s!"the member '{n}' has an incomplete array type"   -- [class.mem.general]/20
     else if isPunct ":" ts && stc then fail ts "a bit-field shall not be a static member"   -- [class.bit]/1
     -- [dcl.inline]/5: `inline` on a variable that is not a static data member here
@@ -1140,7 +1186,7 @@ def memberDeclarators (st : State) (cid : Lookup.ClassId) (fuel : Nat) (c : Bool
       let m : MemberDecl := { name := n, const := dc, ty := t, access := acc, line := line, init := init,
                               direct := direct, static := true, inline := inl, id := some mid }
       let out := { out with data := (m, none) :: out.data }
-      if isPunct "," ts then memberDeclarators st cid fuel c b acc out false stc inl (ts.drop 1)
+      if isPunct "," ts then memberDeclarators st cid fuel c b acc out false stc inl virt (ts.drop 1)
       else do
         let (_, ts) ← expect ";" ts
         pure ((out, st), ts)
@@ -1164,7 +1210,7 @@ def memberDeclarators (st : State) (cid : Lookup.ClassId) (fuel : Nat) (c : Bool
       let m : MemberDecl := { name := n, const := dc, ty := t, access := acc, line := line, width := width, id := some st.len }
       let st := st.declareMember cid acc n .nonType
       let out := { out with data := (m, init) :: out.data }
-      if isPunct "," ts then memberDeclarators st cid fuel c b acc out false stc inl (ts.drop 1)
+      if isPunct "," ts then memberDeclarators st cid fuel c b acc out false stc inl virt (ts.drop 1)
       else do
         let (_, ts) ← expect ";" ts
         pure ((out, st), ts)
@@ -1226,6 +1272,13 @@ def memberSpec (st : State) (cls : String) (cid : Lookup.ClassId) (fuel : Nat) (
       match laterDeclaration ts with
       | some what => fail ts s!"{what} is not in the reference yet"
       | none =>
+      -- the function-specifier `virtual`, at most once, only in a function declaration
+      -- ([dcl.fct.spec]/1), and that of a non-static member function (/2)
+      let virt := isKw "virtual" ts
+      let ts := if virt then ts.drop 1 else ts
+      if virt && isKw "virtual" ts then fail ts "duplicate 'virtual'" else
+      if virt && (isKw "typedef" ts || isAliasDecl ts || isKw "using" ts || startsClassDef ts || startsEnumDef ts) then
+        fail ts "'virtual' outside the declaration of a function" else
       let explicit := isKw "explicit" ts
       let ts' := if explicit then ts.drop 1 else ts
       -- a conversion function ([class.conv.fct]/1)
@@ -1290,7 +1343,7 @@ def memberSpec (st : State) (cls : String) (cid : Lookup.ClassId) (fuel : Nat) (
           else fail ts "a member declaration of an unnamed class that declares nothing"
         else if isPunct ";" ts then memberSpec st cls cid fuel acc out (ts.drop 1)
         else do
-          let ((out, st), ts) ← memberDeclarators st cid 100000 c (.classT d.id) acc out true false false ts
+          let ((out, st), ts) ← memberDeclarators st cid 100000 c (.classT d.id) acc out true false false false ts
           memberSpec st cls cid fuel acc out ts
       else if startsEnumDef ts then do
         -- a member enumeration: its name and, if unscoped, its enumerators are members
@@ -1307,8 +1360,9 @@ def memberSpec (st : State) (cls : String) (cid : Lookup.ClassId) (fuel : Nat) (
         if isPunct ";" ts && (enumNames d).isEmpty then fail ts "a member declaration that declares nothing"   -- [class.mem.general]/4
         else if isPunct ";" ts then memberSpec st cls cid fuel acc out (ts.drop 1)
         else do
-          let ((out, st), ts) ← memberDeclarators st cid 100000 c (.enumT d.id) acc out true false false ts
+          let ((out, st), ts) ← memberDeclarators st cid 100000 c (.enumT d.id) acc out true false false false ts
           memberSpec st cls cid fuel acc out ts
+      else if ctor && virt then fail ts "a constructor cannot be virtual"   -- [class.ctor.general]/1
       else if ctor then do
         -- a constructor: its declarator-id is the injected-class-name ([class.ctor.general]/1)
         let line := lineOf ts'
@@ -1331,14 +1385,19 @@ def memberSpec (st : State) (cls : String) (cid : Lookup.ClassId) (fuel : Nat) (
       else if isPunct "~" ts then
         -- a prospective destructor ([class.dtor]/1): `~` and the class name, no parameters
         match ts with
-        | _ :: { tok := .ident n, line := l } :: { tok := .punct "(", .. } :: rest =>
+        | _ :: { tok := .ident n, line := l } :: { tok := .punct "(", .. } :: rest => do
           if n != cls then fail ts "the name after '~' is not the class's name"
           else
           let rest := if isKw "void" rest && isPunct ")" (rest.drop 1) then rest.drop 1 else rest
           if !isPunct ")" rest then fail rest "a destructor has no parameters" else
           let ts := rest.drop 1
+          -- [class.dtor]/11: it may be declared virtual and with a pure-specifier, after a
+          -- virt-specifier-seq ([class.mem.general]/1)
+          let (ovr, fin, ts) ← virtSpecifiers ts
+          let (isPure, ts) ← pureSpecifier ts
+          if isPure && isPunct "{" ts then fail ts "a function declaration with both a pure-specifier and a definition" else
           let m : MethodDef := { name := "~" ++ cls, ret := .basic .void, params := [], const := false, access := acc,
-                                 body := none, line := l, dtor := true }
+                                 body := none, line := l, dtor := true, virt := virt, pure := isPure, override := ovr, final := fin }
           if isPunct "=" ts && isKw "default" (ts.drop 1) then do
             let (_, ts) ← expect ";" (ts.drop 2)
             memberSpec st cls cid fuel acc { out with methods := ({ m with defaulted := true }, none) :: out.methods } ts
@@ -1346,27 +1405,31 @@ def memberSpec (st : State) (cls : String) (cid : Lookup.ClassId) (fuel : Nat) (
             -- [dcl.fct.def.delete]/1: a deleted definition
             let (_, ts) ← expect ";" (ts.drop 2)
             memberSpec st cls cid fuel acc { out with methods := ({ m with deleted := true }, none) :: out.methods } ts
-          else if isPunct "=" ts then fail ts "a pure-specifier on a destructor that is not virtual"   -- [class.mem.general]/17
           else if isPunct ";" ts then memberSpec st cls cid fuel acc { out with methods := (m, none) :: out.methods } (ts.drop 1)
           else if isPunct "{" ts then do
             let (_, rest) ← balanced 0 [] ts
             memberSpec st cls cid fuel acc { out with methods := (m, some (none, (ts, rest.length))) :: out.methods } rest
           else fail ts "expected a destructor body"
         | _ => fail ts "expected a destructor"
-      else if isKw "virtual" ts || isKw "friend" ts || isKw "mutable" ts || isKw "constexpr" ts then
+      else if isKw "friend" ts || isKw "mutable" ts || isKw "constexpr" ts then
         fail ts s!"this member declaration is not in the reference yet"
       else do
-        -- `static` ([class.static]) and `inline` ([dcl.inline]) before the type specifiers
-        let rec specs (stc inl : Bool) (n : Nat) (ts : List Token) : Except Err (Bool × Bool × List Token) :=
+        -- `static` ([class.static]), `inline` ([dcl.inline]) and `virtual` ([dcl.fct.spec]) before
+        -- the type specifiers
+        let rec specs (stc inl virt : Bool) (n : Nat) (ts : List Token) : Except Err (Bool × Bool × Bool × List Token) :=
           match n with
-          | 0 => pure (stc, inl, ts)
+          | 0 => pure (stc, inl, virt, ts)
           | n + 1 =>
             if isKw "static" ts then
-              if stc then fail ts "duplicate 'static'" else specs true inl n (ts.drop 1)   -- [dcl.spec.general]/2
+              if stc then fail ts "duplicate 'static'" else specs true inl virt n (ts.drop 1)   -- [dcl.spec.general]/2
             else if isKw "inline" ts then
-              if inl then fail ts "duplicate 'inline'" else specs stc true n (ts.drop 1)
-            else pure (stc, inl, ts)
-        let (stc, inl, ts) ← specs false false 3 ts
+              if inl then fail ts "duplicate 'inline'" else specs stc true virt n (ts.drop 1)
+            else if isKw "virtual" ts then
+              if virt then fail ts "duplicate 'virtual'" else specs stc inl true n (ts.drop 1)   -- [dcl.fct.spec]/1
+            else pure (stc, inl, virt, ts)
+        let (stc, inl, virt, ts) ← specs false false virt 4 ts
+        -- [dcl.fct.spec]/2: `virtual` only on a non-static member function
+        if stc && virt then fail ts "a static member function cannot be virtual" else
         if (stc || inl) && (startsClassDef ts || startsEnumDef ts || isPunct "~" ts ||
             match ts with | { tok := .ident n, .. } :: { tok := .punct "(", .. } :: _ => n == cls | _ => false) then
           fail ts "'static' or 'inline' here is not in the reference yet"
@@ -1376,7 +1439,7 @@ def memberSpec (st : State) (cls : String) (cid : Lookup.ClassId) (fuel : Nat) (
         -- class-specifier or an enum-specifier
         if isPunct ";" ts then fail ts "a member declaration that declares nothing"
         else do
-          let ((out, st), ts) ← memberDeclarators st cid 100000 c b acc out true stc inl ts
+          let ((out, st), ts) ← memberDeclarators st cid 100000 c b acc out true stc inl virt ts
           memberSpec st cls cid fuel acc out ts
 
 /-- class-specifier, at its class-key ([class.pre]), in the class `enc` (with the access of

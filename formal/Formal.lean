@@ -10,3 +10,4 @@ import Formal.Access
 import Formal.Binding
 import Formal.Entities
 import Formal.MemPtr
+import Formal.Virtual

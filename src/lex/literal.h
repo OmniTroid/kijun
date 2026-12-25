@@ -14,6 +14,7 @@ Chars decodeUtf8(Str s);
 struct IntLit {
   BigNat value;
   IntType type;
+  bool zero = false;   // spelled `0`: the terminal of a pure-specifier ([class.mem.general]/1)
 };
 enum class Parse : u8 { NotThis, Error, Ok };
 
