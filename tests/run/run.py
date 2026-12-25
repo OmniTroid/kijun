@@ -2,7 +2,9 @@
 """Runs each program in the reference machine and compares with the expectation on its
 first line (`// expect: ...`). For programs that exit normally, the same source is also
 compiled and run with each installed compiler: its exit status must be the value modulo
-256 and its output must equal the reference's byte for byte. For ill-formed programs each compiler must reject the source.
+256 and its output must equal the reference's byte for byte. For ill-formed programs each compiler must reject the source,
+unless the expectation is `ill-formed (no diagnostic required)`: the reference diagnoses what the
+draft makes ill-formed with no diagnostic required, and a compiler may accept it.
 A program expected `not in the reference yet` uses a construct the subset does not model; it is
 well-formed, so each compiler must accept it, and the reference must not call it ill-formed.
 
@@ -31,6 +33,9 @@ for path in sorted(glob.glob(os.path.join(here, '*.cpp'))):
         fail(f'{name}: no expectation')
         continue
     want = want[len('// expect: '):]
+    ndr = want == 'ill-formed (no diagnostic required)'
+    if ndr:
+        want = 'ill-formed'
     head = open(path).readlines()[:5]
     rtl = [l.strip()[len('// expect rtl: '):] for l in head if l.startswith('// expect rtl: ')]
     n += 1
@@ -62,7 +67,7 @@ for path in sorted(glob.glob(os.path.join(here, '*.cpp'))):
                 if (b.returncode, b.stdout) not in allowed:
                     fail(f'{name}: {c} binary exits {b.returncode} printing {b.stdout!r}; the reference allows '
                          + ' or '.join(f'exit {x} printing {o!r}' for x, o in dict.fromkeys(allowed)))
-        elif want.startswith('ill-formed') and built:
+        elif want.startswith('ill-formed') and built and not ndr:
             fail(f'{name}: {c} accepts an ill-formed program')
         elif want.startswith('not in the reference yet') and not built:
             fail(f'{name}: {c} rejects a program expected to be well-formed')

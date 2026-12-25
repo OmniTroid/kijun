@@ -553,6 +553,11 @@ def catalogue : List Entry := [
     standard := "[I] A class prvalue in an unevaluated operand that is not materialized creates no object, so its destructor is not potentially invoked: `sizeof(X())` is well-formed though `~X()` is deleted. A temporary that is materialized there, as in `sizeof(X().v)`, keeps the semantic restrictions ([class.temporary]/1)."
     behavior := "Clang rejects `sizeof(X())` as a use of the deleted destructor."
     switch := none
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown },
+  { id := "member-access-in-class-definition", kind := .missing, rules := ["[expr.ref]/5", "[class.member.lookup]/3"]
+    standard := "The class of the object expression of `E.m` or `E->m` shall be complete unless the class member access appears in the definition of that class, a nested class's definition included; there the search from the point finds the members declared before it, so `struct S { int a; static S s; static const int n = sizeof(s.a); };` is well-formed."
+    behavior := "Clang rejects any member access into a class not complete at the point (\"member access into incomplete type\"), also in the definition of that class."
+    switch := none
     clang := .has probed, gcc := .lacks probed, msvc := .unknown }
 ]
 
