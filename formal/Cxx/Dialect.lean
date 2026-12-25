@@ -563,7 +563,22 @@ def catalogue : List Entry := [
     standard := "Two pointers to (possibly different) members of the same union compare equal, members of an anonymous union member of a class included (`&U::a == &U::b` is `true`), however the comparison is evaluated."
     behavior := "Clang's constant evaluation gives `false` for `&U::a == &U::b` (a `static_assert` of it fails, and a condition, a conditional expression or a constant initializer it folds is `false`), though the code it generates for the comparison gives `true`."
     switch := none
-    clang := .has probed, gcc := .lacks probed, msvc := .unknown }
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown },
+  { id := "duplicate-virtual", kind := .extension, rules := ["[dcl.fct.spec]/1"]
+    standard := "At most one `virtual` keyword appears in a decl-specifier-seq, so `virtual virtual int f();` is ill-formed."
+    behavior := "Clang accepts it with a warning (duplicate 'virtual' declaration specifier)."
+    switch := none
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown },
+  { id := "override-ref-qualifier", kind := .extension, rules := ["[basic.scope.scope]/3", "[class.virtual]/2", "[class.virtual]/7"]
+    standard := "`void f();` in a class derived from one with `virtual void f() &;` has corresponding object parameters with it (exactly one has no ref-qualifier), so it overrides it, and an overrider has the overridden function's ref-qualifier: the program is ill-formed."
+    behavior := "GCC accepts the class, as if the two did not correspond (see member-ref-qualifier-correspond): D::f hides B::f and does not override it."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "covariant-incomplete-at-locus", kind := .extension, rules := ["[class.virtual]/9"]
+    standard := "A class in a covariant return type that differs from the overridden function's is complete at the locus of the overriding declaration or is the class itself, so `Y* f() override;` in C, for a class Y nested in C and defined after it, is ill-formed."
+    behavior := "GCC accepts the override, the class being complete at the end of C."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown }
 ]
 
 /-- The catalogue and the dialects agree: where an entry is modelled and a compiler's
