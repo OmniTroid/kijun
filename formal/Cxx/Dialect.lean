@@ -598,6 +598,31 @@ def catalogue : List Entry := [
     standard := "The implicitly-defined default constructor is constexpr, of a class with a virtual base class too, so a variable with static storage duration of such a class initialized by it is constant-initialized, before any dynamic initialization."
     behavior := "Clang initializes the variable dynamically, in the order of the definitions, so an earlier dynamic initializer sees it zero-initialized."
     switch := none
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown },
+  { id := "memptr-conversion-undefined-constant", kind := .extension, rules := ["[conv.mem]/2", "[expr.const.core]/2"]
+    standard := "A conversion of a pointer to member to a derived class D that neither contains the original member nor is a base class of its class has undefined behavior, so it is not a core constant expression: `static_cast<int M::*>(px) != 0` in an enumerator's value, with `px` referring to a member of a class unrelated to M, is ill-formed."
+    behavior := "GCC's constant evaluation computes the conversion as the Itanium offset arithmetic and accepts the expression."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "memptr-unspecified-equal-constant", kind := .extension, rules := ["[expr.eq]/5", "[expr.const.core]/2"]
+    standard := "The comparison of pointers to members of two classes neither of which is a base class of the other has an unspecified result, so it is not a core constant expression: the first example of [expr.eq]/5 in an enumerator's value is ill-formed."
+    behavior := "Clang's and GCC's constant evaluations fold the comparison, Clang to `false` and GCC to `true` (the Itanium offsets being equal)."
+    switch := none
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "memptr-cast-other-subobject-constant", kind := .extension, rules := ["[expr.static.cast]/11", "[conv.mem]/2", "[expr.const.core]/2"]
+    standard := "Read per subobject (MODEL.md 14 [I], a candidate Core issue): a pointer to member of D referring to A::a in D's base class subobject B, cast to `int C::*` for the other base class C of `D : B, C` (both derived from A), points to no member of C's subobjects, so the cast has undefined behavior and is not a core constant expression; in an enumerator's value it is ill-formed."
+    behavior := "GCC's constant evaluation computes the cast as the Itanium offset arithmetic and accepts it, the result selecting the B side's member when applied to the C subobject of a D (Clang's constant evaluation calls the cast not constant, as the reading does)."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "memptr-cast-away-const", kind := .extension, rules := ["[expr.static.cast]/11"]
+    standard := "`static_cast` converts a pointer to member of D of type `cv1 T` to one of its base class B of type `cv2 T` only if cv2 is at least cv1, so `static_cast<int B::*>(p)` for `p` of type `const int D::*` is ill-formed."
+    behavior := "Clang accepts the cast without a diagnostic, removing the const."
+    switch := none
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown },
+  { id := "memptr-conversion-incomplete-class", kind := .extension, rules := ["[conv.mem]/2", "[expr.type]/3", "[class.mem.general]/8"]
+    standard := "A pointer to member converts to one of a complete class derived from its class only; in the initializer of a static data member of D, not a complete-class context, D is incomplete, so `&B::x == &D::y` there, whose composite pointer type is `int D::*`, is ill-formed."
+    behavior := "Clang accepts the comparison and evaluates it as a constant expression."
+    switch := none
     clang := .has probed, gcc := .lacks probed, msvc := .unknown }
 ]
 
