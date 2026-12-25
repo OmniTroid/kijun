@@ -6997,7 +6997,7 @@ struct Sema {
       }
       if (ci.isUnion) {
         // [dcl.init.aggr]/21: at most one explicitly initialized element of a union; a member
-        // other than the first is not zeroed with the union ([dcl.init.general]/6), so what its
+        // other than the first is not zeroed with the union ([dcl.init.general]/5), so what its
         // clause leaves is value-initialized here
         if (i > 0) return err("a union is initialized by more than one designator");
         if (k > 0 && !isScalarTy(mem(ci, k).ty)) {

@@ -156,7 +156,7 @@ struct Machine {
     return true;
   }
 
-  // The cells of a zero-initialized object ([dcl.init.general]/6): every scalar zero; in a union
+  // The cells of a zero-initialized object ([dcl.init.general]/5): every scalar zero; in a union
   // the first member zero-initialized and active, the others without a value (zeroList in
   // Machine.lean).
   void zeroCells(TypeId ty, Vec<Cell>& out, u32 fuel = 1000, bool nv = false) const {
@@ -179,7 +179,7 @@ struct Machine {
       } else {
         // zero-initialization does not begin the lifetime of an object: no dynamic type yet; a base
         // class subobject's non-virtual part, and a most derived object's virtual base class
-        // subobjects too ([dcl.init.general]/6; zeroListS in Machine.lean)
+        // subobjects too ([dcl.init.general]/5; zeroListS in Machine.lean)
         if (c->vptr) out.push(Cell{false, Val()});
         for (u32 k = 0; k < c->membersN; k++)
           if (!c->isVirtualSlot(k)) zeroCells(L.member(*c, k), out, fuel - 1, k < c->nbases);
@@ -653,7 +653,7 @@ struct Machine {
     const TExpr& x = prog.exprs[e];
     // the initialization of a base class subobject of a class with a virtual base class: its
     // constructor runs as that of a base class subobject, and zero-initialization reaches its
-    // non-virtual part ([class.base.init]/7, [dcl.init.general]/6; TExpr.asBase)
+    // non-virtual part ([class.base.init]/7, [dcl.init.general]/5; TExpr.asBase)
     if (asBase && x.kind == TK::Ctor) return ctorInto(x, l, false);
     if (asBase && x.kind == TK::Zero) {
       Val v;

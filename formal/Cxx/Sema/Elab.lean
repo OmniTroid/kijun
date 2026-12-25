@@ -191,7 +191,7 @@ inductive TExpr where
   virtual base class, which has the non-virtual part of its class only: a constructor runs as the
   constructor of a base class subobject, which does not initialize the virtual base class subobjects
   ([class.base.init]/7, /15; the Itanium C++ ABI's base object constructor), and zero-initialization
-  does not reach them ([dcl.init.general]/6). -/
+  does not reach them ([dcl.init.general]/5). -/
   | asBase : TExpr → TExpr
 
 inductive TStmt where
@@ -3540,7 +3540,7 @@ def initDesig (fuel : Nat) (env : Env) (ci : ClassInfo) (path : List Nat) (next 
         else do
           let skipped ← if ci.isUnion then pure [] else omitted k
           -- a member of a union other than the first is not zeroed with the union
-          -- ([dcl.init.general]/6), so what its clause leaves is value-initialized here
+          -- ([dcl.init.general]/5), so what its clause leaves is value-initialized here
           let skipped := if ci.isUnion && k > 0 && !isScalarTy m.ty then [(path ++ [k], TExpr.zero m.ty)] else skipped
           let a ← initDesignated fuel env m.ty (path ++ [k]) i
           let b ← initDesig fuel env ci path (k + 1) rest

@@ -1685,7 +1685,7 @@ union cases of the initializers in `formal/Cxx/Sema/Elab.lean`; `checkActive`, `
   empty list that of the member with a default member initializer, else the first copy-initialized
   from `{}` (/6); default-initialization only that of the member with a default member
   initializer ([class.base.init]/9); zero-initialization that of the first member
-  ([dcl.init.general]/6); a mem-initializer that of its member. A const union is
+  ([dcl.init.general]/5); a mem-initializer that of its member. A const union is
   const-default-constructible only if exactly one member has a default member initializer
   ([dcl.init.general]/7).
 - **[D]** [class.union.general]/5: a built-in or trivial assignment `E1 = E2` creates, after the value
@@ -1995,7 +1995,7 @@ and the `define` event's bases in `formal/Cxx/Sema/Lookup.lean`; `Sub` and the r
   machine runs only when the constructor runs for a most derived object; the initialization of a base
   class subobject of a class with a virtual base class is marked `TExpr.asBase`, under which a
   constructor runs as a base class subobject's (without `vinits`) and zero-initialization reaches only
-  the non-virtual part ([dcl.init.general]/6); a delegating constructor (`TFun.delegates`) runs its target
+  the non-virtual part ([dcl.init.general]/5); a delegating constructor (`TFun.delegates`) runs its target
   in its own mode. An implicitly defined default constructor performed in place (`dmiInits`) lists the
   virtual base class subobjects only for a most derived object. A plan of destruction lists the base class
   subobjects destroyed as such (`DtorPlan.subParts`) and the virtual base class subobjects

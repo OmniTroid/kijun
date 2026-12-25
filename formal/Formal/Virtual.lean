@@ -12,9 +12,11 @@ record the dynamic type (MODEL.md 14; `overriderTable`, `withDynamic` in `Cxx/Se
 - `overriderTable_overCls`: each entry's final overrider is a function of the class or the final
   overrider in a base class subobject of one of its virtual functions, so one of the class or of one
   of its base classes (by induction on the lattice of base classes, `overriderTable_chain`).
-- `withDynamic_last`, `withDynamic_noBase`: in the initializations a constructor of a polymorphic class
-  makes, the step right before those of its members records the constructor's class as the dynamic
-  type ([class.cdtor]/4), after the initializations of the base class subobjects. -/
+- `withDynamic_last`, `withDynamic_noBase`: in the initializations a constructor of a dynamic class
+  (polymorphic, or with a virtual base class) makes, for a most derived object or a base class
+  subobject, the step right before those of its members records the constructor's class as the dynamic
+  type in every record of the object, its virtual base class subobjects' included ([class.cdtor]/4),
+  after the initializations of the base class subobjects. -/
 namespace VirtualProps
 open Cxx Cxx.Elab
 

@@ -91,7 +91,7 @@ def zeroOf : Ty → Val
   | .basic .nullptrT => .ptr .null
   | _ => .int 0
 
-/-- The cells of a zero-initialized object ([dcl.init.general]/6): every scalar zero; in a union
+/-- The cells of a zero-initialized object ([dcl.init.general]/5): every scalar zero; in a union
 the first member zero-initialized and active, the others without a value (the record of the
 active member is the union's first cell). -/
 def zeroListS (L : Layouts) : Nat → Bool → Ty → List (Option Val)
@@ -105,7 +105,7 @@ def zeroListS (L : Layouts) : Nat → Bool → Ty → List (Option Val)
         | m :: ms => some (.int 0) :: zeroListS L fuel false m ++ (ms.flatMap (L.cellTypes ·)).map fun _ => none
       -- zero-initialization does not begin the lifetime of an object: no dynamic type yet; a base
       -- class subobject's non-virtual part, and a most derived object's virtual base class
-      -- subobjects too ([dcl.init.general]/6)
+      -- subobjects too ([dcl.init.general]/5)
       else (if c.vptr then [none] else []) ++ (c.members.zipIdx.flatMap fun (t, k) =>
           if k < c.bases then (if c.isVirtualSlot k then [] else zeroListS L fuel true t) else zeroListS L fuel false t) ++
         (if nv then [] else c.vbases.flatMap fun v => zeroListS L fuel true (.classT v))
@@ -1161,7 +1161,7 @@ def evalInto (fuel : Nat) (c : Ctx) (e : TExpr) (loc : Loc) : M Unit :=
     | .ctor _ f args o => ctorInto fuel c f args o loc true
     -- the initialization of a base class subobject of a class with a virtual base class: its
     -- constructor runs as that of a base class subobject, and zero-initialization reaches its
-    -- non-virtual part ([class.base.init]/7, [dcl.init.general]/6)
+    -- non-virtual part ([class.base.init]/7, [dcl.init.general]/5)
     | .asBase (.ctor _ f args o) => ctorInto fuel c f args o loc false
     | .asBase (.zero ty) => do storeVal loc (.obj (zeroListS (← get).layouts 1000 true ty))
     | .asBase e => evalInto fuel c e loc

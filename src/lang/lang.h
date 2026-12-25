@@ -469,7 +469,7 @@ enum class TK : u8 {
   // In a list of initializations: the initialization `a` of a base class subobject of a class with a
   // virtual base class, which has the non-virtual part of its class only: a constructor runs as that
   // of a base class subobject, without the virtual base class subobjects ([class.base.init]/7, /15),
-  // and zero-initialization reaches the non-virtual part ([dcl.init.general]/6). Mirrors TExpr.asBase.
+  // and zero-initialization reaches the non-virtual part ([dcl.init.general]/5). Mirrors TExpr.asBase.
   AsBase
 };
 // What a step of a constructor or destructor records of the dynamic type of an object of a
