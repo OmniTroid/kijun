@@ -185,29 +185,55 @@ struct Machine {
       out.push(Cell{true, zeroOf(ty)});
     }
   }
-  // The record of the dynamic type of the object at `l` of a polymorphic class, in its first cell,
-  // which it shares with the base class subobjects of polymorphic classes it begins with
-  // (ClassLayout::vptr): false outside its lifetime when no construction or destruction is under way
-  // (readDyn in Machine.lean).
-  bool readDyn(const Loc& l, lookup::ClassId& c, DynPhase& ph) const {
+  // The path from an object of the dynamic class `id` down its primary bases to the subobject with a
+  // virtual table pointer of its own, whose first cell records the dynamic type (recordPath in
+  // Types.lean), appended to `l`.
+  void recordPath(lookup::ClassId id, Loc& l) const {
+    for (u32 fuel = 1000; fuel > 0; fuel--) {
+      const ClassLayout* c = L.cls(id);
+      if (!c || c->vptr || c->primary == NONE || l.pathN >= kMaxPath) return;
+      l.path[l.pathN++] = c->primary;
+      id = types[L.member(*c, c->primary)].cls;
+    }
+  }
+  // The record of the dynamic type of the object at `l` of a polymorphic class, in the first cell of
+  // the subobject down its primary bases with a virtual table pointer of its own: the class, the
+  // phase, and in `q` the path from the object of that class to the record's subobject; false outside
+  // its lifetime when no construction or destruction is under way (readDyn in Machine.lean).
+  bool readDyn(const Loc& l, lookup::ClassId& c, DynPhase& ph, Ptr& q) const {
     const Alloc& a = allocs[l.alloc];
-    const Cell& x = cells[a.cellFrom + L.cellIndex(types, a.ty, l.path, l.pathN)];
+    Loc r = l;
+    TypeId at = typeAt(a.ty, l.path, l.pathN);
+    if (types[at].kind == TyKind::Class) recordPath(types[at].cls, r);
+    const Cell& x = cells[a.cellFrom + L.cellIndex(types, a.ty, r.path, r.pathN)];
     if (!x.init || x.v.kind != VK::Dyn) return false;
     c = x.v.dcls;
     ph = x.v.phase;
+    q = x.v.p;
     return true;
   }
-  // Record `c` in phase `ph` as the dynamic type of the object at `l`, or with `end` end the record:
+  // Record `c` in phase `ph` as the dynamic type in each record of the object at `l`, at the paths
+  // `owners` (each its length, then its steps), each with its own path, or with `end` end the records:
   // a step of a constructor's or destructor's plan, not an access of the object (setDyn).
-  void setDyn(const Loc& l, lookup::ClassId c, DynPhase ph, bool end = false) {
+  void setDyn(const Loc& l, lookup::ClassId c, DynPhase ph, const u32* owners, u32 n, bool end = false) {
     const Alloc& a = allocs[l.alloc];
-    Cell& x = cells[a.cellFrom + L.cellIndex(types, a.ty, l.path, l.pathN)];
-    x = Cell{};
-    if (end) return;
-    x.init = true;
-    x.v.kind = VK::Dyn;
-    x.v.dcls = c;
-    x.v.phase = ph;
+    for (u32 i = 0; i < n;) {
+      u32 len = owners[i++];
+      Loc r = l;
+      Val v;
+      v.kind = VK::Dyn;
+      v.dcls = c;
+      v.phase = ph;
+      for (u32 j = 0; j < len && i < n; j++, i++) {
+        if (r.pathN < kMaxPath) r.path[r.pathN++] = owners[i];
+        if (v.p.pathN < kMaxPath) v.p.path[v.p.pathN++] = owners[i];
+      }
+      Cell& x = cells[a.cellFrom + L.cellIndex(types, a.ty, r.path, r.pathN)];
+      x = Cell{};
+      if (end) continue;
+      x.init = true;
+      x.v = v;
+    }
   }
   // Whether class `d` is class `b` or derived from it, by the base classes of the layouts
   // (derivesFrom).
@@ -513,7 +539,7 @@ struct Machine {
         return invoke(e, &l, unused);
       }
       // a step of a constructor: the object's dynamic type is now its class, in this phase
-      case TK::SetDynamic: setDyn(l, x.cls, static_cast<DynPhase>(x.op)); return true;
+      case TK::SetDynamic: setDyn(l, x.cls, static_cast<DynPhase>(x.op), prog.args.p + x.argsFrom, x.argsN); return true;
       case TK::Ctor: {
         const TFun* f = prog.def(x.fn);
         if (!f) return internal("no definition of the constructor");
@@ -629,7 +655,7 @@ struct Machine {
       if (prog.dtors[i].cls == cls) plan = &prog.dtors[i];
     if (!plan) return true;
     // [class.cdtor]/4: during its destruction the object's dynamic type is its class
-    if (plan->dynamic) setDyn(l, cls, DynPhase::Destroying);
+    if (plan->ownersN > 0) setDyn(l, cls, DynPhase::Destroying, prog.args.p + plan->ownersFrom, plan->ownersN);
     if (plan->body.v != NONE) {
       const TFun* f = prog.def(plan->body);
       if (!f) return internal("no definition of the destructor");
@@ -651,7 +677,7 @@ struct Machine {
       if (!extend(l, prog.paths.p + part.pathFrom, part.pathN, m) || !destroyClass(m, part.cls)) return false;
     }
     // its destruction is over, and with it the record of its dynamic type ([basic.life]/1)
-    if (plan->dynamic) setDyn(l, cls, DynPhase::Destroying, true);
+    if (plan->ownersN > 0) setDyn(l, cls, DynPhase::Destroying, prog.args.p + plan->ownersFrom, plan->ownersN, true);
     return true;
   }
   // Destroy the objects of the allocations, the last first, and end their lifetimes.
@@ -1501,8 +1527,9 @@ struct Machine {
       bool hasDyn = xl && xl->dynamic, dynSet = false;
       lookup::ClassId dc{};
       DynPhase ph = DynPhase::Started;
+      Ptr dq;
       if (hasDyn) {
-        dynSet = readDyn(l, dc, ph);
+        dynSet = readDyn(l, dc, ph, dq);
         // [basic.life]/7: outside its lifetime, and not under construction or destruction
         if (!dynSet) {
           free(params.p);
@@ -1518,7 +1545,7 @@ struct Machine {
       // dynamic type ([expr.call]/2), from semantic analysis's table, with the number of base class
       // hops from its object down to the one designated and the conversion of its result
       lookup::FunId fid = x.fn;
-      u32 up = 0;
+      Loc tl = l;   // the object `this` points to
       const FinalOverrider* entry = nullptr;
       if (x.vcall == 0) {
         // [class.base.init]/18: a class whose constructor has not yet initialized its base class
@@ -1540,11 +1567,32 @@ struct Machine {
           free(params.p);
           return ub("[class.cdtor]/4", "a virtual function called through an object expression that refers to the complete object of the object under construction or destruction, not to it or a base class subobject of it");
         }
+        // the subobject of the function's class called on, by its path `sub` from the object of the
+        // recorded class: the record's path without the way down the primary bases to the record
+        Loc rp = l;
+        rp.pathN = 0;
+        recordPath(x.cls, rp);
+        if (dq.pathN < rp.pathN || l.pathN + rp.pathN < dq.pathN) {
+          free(params.p);
+          return internal("a record of the dynamic type that does not belong to the object");
+        }
+        u32 subN = dq.pathN - rp.pathN;
+        bool fits = true;
+        for (u32 i = 0; i < rp.pathN; i++) fits &= dq.path[subN + i] == rp.path[i];
+        for (u32 i = 0; i < subN; i++) fits &= l.path[l.pathN - subN + i] == dq.path[i];
+        if (!fits) {
+          free(params.p);
+          return internal("a record of the dynamic type that does not belong to the object");
+        }
         for (u32 i = 0; i < prog.vtables.n && !entry; i++) {
           const VTable& vt = prog.vtables[i];
           if (!(vt.cls == dc)) continue;
-          for (u32 k = 0; k < vt.n && !entry; k++)
-            if (prog.overriders[vt.from + k].fn == x.fn) entry = &prog.overriders[vt.from + k];
+          for (u32 k = 0; k < vt.n && !entry; k++) {
+            const FinalOverrider& o = prog.overriders[vt.from + k];
+            bool same = o.fn == x.fn && o.subN == subN;
+            for (u32 j = 0; same && j < subN; j++) same = o.sub[j] == dq.path[j];
+            if (same) entry = &o;
+          }
         }
         if (!entry) {
           free(params.p);
@@ -1557,7 +1605,9 @@ struct Machine {
           return ub("[class.abstract]/6", "a virtual call of a pure virtual function");
         }
         fid = entry->final_;
-        up = entry->up;
+        // the final overrider's subobject of the object of the recorded class
+        tl.pathN = l.pathN - subN;
+        for (u32 j = 0; j < entry->thisN && tl.pathN < kMaxPath; j++) tl.path[tl.pathN++] = entry->thisP[j];
       }
       f = prog.def(fid);
       if (!f) {
@@ -1566,8 +1616,6 @@ struct Machine {
       }
       // [expr.call]/7: the implicit object parameter refers to the object; `this` points to it, for
       // the final overrider to its object of the final overrider's class
-      Loc tl = l;
-      tl.pathN = up <= tl.pathN ? tl.pathN - up : 0;
       self = ptrVal(addrOf(tl));
       covariant = entry && entry->ret.v != NONE ? entry : nullptr;
     } else if (!f) {

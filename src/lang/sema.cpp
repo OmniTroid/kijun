@@ -406,10 +406,12 @@ struct Virtual {
   ClassId overCls;
   TypeId overRet;
   bool overPure = false;
-  // The base class hops from the final overrider's class up to `cls`, and for a covariant return
-  // type the conversion of its result to `ret`'s class (none: NONE), decided where the final overrider
-  // is (Virtual.up, .retConv)
-  u32 up = 0;
+  // The subobject of `cls` this entry is for, by its path from the class whose record this is, and the
+  // path from that class to the final overrider's subobject, its `this`; for a covariant return type
+  // the conversion of its result to `ret`'s class (none: NONE), decided where the final overrider is
+  // (Virtual.sub, .this, .retConv)
+  BasePath sub = BasePath{};
+  BasePath thisP = BasePath{};
   ClassId retCls{};
   BasePath retPath = BasePath{};
 };
@@ -497,6 +499,9 @@ struct ClassInfo {
   // the class ([class.virtual]/2), in Sema::virtuals: a class with one is polymorphic (/1), one
   // whose final overrider of one is pure is abstract ([class.abstract]/4).
   u32 vFrom = 0, vN = 0;
+  // The paths of its subobjects that record the dynamic type, those with a virtual table pointer of
+  // their own, in Sema::ownerData, each its length then its steps (ClassInfo.owners)
+  u32 ownersFrom = 0, ownersN = 0;
 };
 // An enumerator of a member enumeration, with the access of its member-declaration.
 struct EnumMember {
@@ -4307,18 +4312,24 @@ struct Sema {
     }
     // [class.virtual]/2: the virtual functions of the base classes, each with its final overrider in
     // the base class
-    // [I] not in the reference yet: a class with more than one base class that is polymorphic or has a
-    // polymorphic base class (final overriders per base class subobject, several virtual table
-    // pointers)
-    if (d.nbases > 1) {
-      bool anyVirt = false;
-      for (u32 k = 0; k < d.methodsN; k++) anyVirt |= ast.methods[d.methodsFrom + k].virt;
-      for (u32 k = 0; k < d.nbases; k++)
-        if (const ClassInfo* b = classById(d.bases[k])) anyVirt |= b->vN > 0;
-      if (anyVirt) { methodInfos.n = mFrom; return err("virtual functions with more than one base class are not in the reference yet"); }
-    }
-    const ClassInfo* bci = d.nbases == 1 ? classById(d.bases[0]) : nullptr;
-    u32 bvFrom = bci ? bci->vFrom : 0, bvN = bci ? bci->vN : 0;
+    // [class.virtual]/2: the virtual functions of the base class subobjects, each entry with its final
+    // overrider in its base class, for its subobject of the base, now by its path from this class
+    Vec<Virtual> baseV;
+    for (u32 b = 0; b < d.nbases; b++)
+      if (const ClassInfo* bci = classById(d.bases[b]))
+        for (u32 i = 0; i < bci->vN; i++) {
+          Virtual v = virtuals[bci->vFrom + i];
+          auto prefix = [&](BasePath& p) {
+            if (p.n >= 32) return;
+            for (u32 q = p.n; q > 0; q--) p.k[q] = p.k[q - 1];
+            p.k[0] = b;
+            p.n++;
+          };
+          prefix(v.sub);
+          prefix(v.thisP);
+          baseV.push(v);
+        }
+    u32 bvN = baseV.n;
     // [class.virtual]/2: a member function that corresponds to a virtual function `v` of a base class
     // ([basic.scope.scope]/4) overrides it, whether or not `v` is visible (/3); [I] the object
     // parameters, `cv B&` and `cv D&`, are compared as `same` compares those of two declarations in
@@ -4362,7 +4373,7 @@ struct Sema {
       MethodInfo& m = methodInfos[j++];
       line = md.line;
       bool any = false;
-      for (u32 i = 0; i < bvN; i++) any |= corresponds(m.fn, virtuals[bvFrom + i]);
+      for (u32 i = 0; i < bvN; i++) any |= corresponds(m.fn, baseV[i]);
       bool virt = md.virt || any;
       // [I] [class.virtual]/1 makes only a non-static member function virtual, as its notes /11 and
       // [class.static.mfct]/2 say, so a static one that would override a virtual function is ill-formed
@@ -4372,7 +4383,7 @@ struct Sema {
       if ((md.override_ || md.final_) && !virt) { methodInfos.n = mFrom; return err("a virt-specifier on a function that is not virtual"); }   // /19
       if (md.override_ && !any) { methodInfos.n = mFrom; return err("a function marked override overrides no member function of a base class"); }   // [class.virtual]/5
       for (u32 i = 0; i < bvN; i++) {
-        const Virtual v = virtuals[bvFrom + i];
+        const Virtual v = baseV[i];
         if (!corresponds(m.fn, v)) continue;
         if (v.final_) { methodInfos.n = mFrom; return err("a function overrides a function marked final"); }   // /4
         if (v.rq != m.rq) { methodInfos.n = mFrom; return err("the ref-qualifier differs from that of the function it overrides"); }   // /7
@@ -4431,7 +4442,7 @@ struct Sema {
     // destructor of a base class ([basic.scope.scope]/4) and so overrides it if that is virtual
     const Virtual* baseDtorV = nullptr;
     for (u32 i = 0; i < bvN; i++)
-      if (virtuals[bvFrom + i].dtor) baseDtorV = &virtuals[bvFrom + i];
+      if (baseV[i].dtor) baseDtorV = &baseV[i];
     bool dtorVirtual = baseDtorV != nullptr, dtorPure = false, dtorFinal = false;
     for (u32 k = 0; k < d.methodsN; k++)
       if (ast.methods[d.methodsFrom + k].dtor) {
@@ -4448,7 +4459,8 @@ struct Sema {
       if (m.override_ && !baseDtorV) return err("the destructor is marked override and overrides no destructor of a base class");   // [class.virtual]/5
     }
     line = d.line;
-    if (baseDtorV && baseDtorV->final_) return err("the destructor overrides a destructor marked final");   // [class.virtual]/4
+    for (u32 i = 0; i < bvN; i++)
+      if (baseV[i].dtor && baseV[i].final_) return err("the destructor overrides a destructor marked final");   // [class.virtual]/4
     if (d.isUnion && dtorVirtual) return err("a union has no virtual functions");   // [class.union.general]/4
     // [class.virtual]/1: a polymorphic class, which has a virtual function, its own or a base class's
     bool poly = bvN > 0 || dtorVirtual;
@@ -4674,7 +4686,8 @@ struct Sema {
       return err("the destructor of the class destroys a subobject whose destructor is deleted or inaccessible");
     }
     // [class.virtual]/17: a deleted destructor does not override one that is not, nor the reverse
-    if (baseDtorV && baseDtorV->deleted != ci.dtorDeleted) return err("the destructor and the destructor it overrides are not both deleted");
+    for (u32 i = 0; i < bvN; i++)
+      if (baseV[i].dtor && baseV[i].deleted != ci.dtorDeleted) return err("the destructor and the destructor it overrides are not both deleted");
     const MethodDef* userCopy = nullptr;
     for (u32 k = 0; k < d.methodsN; k++) {
       const MethodDef& m = ast.methods[d.methodsFrom + k];
@@ -5073,7 +5086,7 @@ struct Sema {
       if (dtorVirtual) own.push(Virtual{ci.dtor, d.id, true, -1, vt, ci.dtorDeleted, dtorFinal, dtorPure, ci.dtor, d.id, vt, dtorPure});
       ci.vFrom = virtuals.n;
       for (u32 i = 0; i < bvN; i++) {
-        Virtual v = virtuals[bvFrom + i];
+        Virtual v = baseV[i];
         for (u32 o = 0; o < own.n; o++)
           if (v.dtor ? own[o].dtor : !own[o].dtor && corresponds(own[o].fn, v)) {
             v.over = own[o].over;
@@ -5096,8 +5109,7 @@ struct Sema {
       for (u32 i = ci.vFrom; i < virtuals.n; i++) {
         Virtual& v = virtuals[i];
         if (!(v.overCls == d.id)) continue;
-        BasePath up;
-        v.up = pathOf(d.id, v.cls, up) ? up.n : 0;
+        v.thisP = BasePath{};
         v.retCls = ClassId{};
         v.retPath = BasePath{};
         ClassId x = retClass(v.overRet), y = retClass(v.ret);
@@ -5111,8 +5123,16 @@ struct Sema {
       }
     }
     L.classes.push(cl);
+    // the paths of its subobjects that record the dynamic type (ClassInfo.owners)
+    ci.ownersFrom = ownerData.n;
+    if (ci.vN > 0) {
+      BasePath pre;
+      ownersOf(d.id, pre, ownerData);
+    }
+    ci.ownersN = ownerData.n - ci.ownersFrom;
     classes.push(ci);
     free(ms.p);
+    free(baseV.p);
     // complete at its closing brace ([class.mem.general]/11); its members have had their entities
     // from their points of declaration, and those are what the complete class says of them
     past(d.done);
@@ -5835,17 +5855,37 @@ struct Sema {
   // initialization of its subobject `k` (`k` = c.n after the last): its construction begun, before
   // its base class subobject is initialized ([class.base.init]/18), and the class itself, after that
   // and before the members.
-  u32 setDyn(ClassId c, DynPhase ph) {
+  u32 setDyn(const ClassInfo& c, DynPhase ph) {
     u32 e = mk(TK::SetDynamic);
-    prog.exprs[e].cls = c;
+    prog.exprs[e].cls = c.id;
     prog.exprs[e].op = static_cast<u8>(ph);
+    prog.exprs[e].argsFrom = prog.args.n;
+    prog.exprs[e].argsN = c.ownersN;
+    for (u32 i = 0; i < c.ownersN; i++) prog.args.push(ownerData[c.ownersFrom + i]);
     return e;
   }
   void dynStep(const ClassInfo& c, const Path& path, u32 k, Vec<TInit>& out) {
     if (c.vN == 0) return;
     // before the base class subobjects' initializations, and after them (withDynamic in Elab.lean)
-    if (c.nbases > 0 && k == 0) out.push(at(path, setDyn(c.id, DynPhase::Started)));
-    if (k == c.nbases) out.push(at(path, setDyn(c.id, DynPhase::Constructed)));
+    if (c.nbases > 0 && k == 0) out.push(at(path, setDyn(c, DynPhase::Started)));
+    if (k == c.nbases) out.push(at(path, setDyn(c, DynPhase::Constructed)));
+  }
+  // The paths of the subobjects of an object of class `id` that have a virtual table pointer of their
+  // own, the object itself first, then those in each base class subobject in order, appended to `out`
+  // as their lengths then their steps (owners in Types.lean).
+  Vec<u32> ownerData;
+  void ownersOf(ClassId id, BasePath& prefix, Vec<u32>& out, u32 fuel = 1000) const {
+    const ClassLayout* c = prog.layouts.cls(id);
+    if (!c || fuel == 0) return;
+    if (c->vptr) {
+      out.push(prefix.n);
+      for (u32 i = 0; i < prefix.n; i++) out.push(prefix.k[i]);
+    }
+    for (u32 k = 0; k < c->nbases && prefix.n < 32; k++) {
+      prefix.k[prefix.n++] = k;
+      ownersOf(types[prog.layouts.member(*c, k)].cls, prefix, out, fuel - 1);
+      prefix.n--;
+    }
   }
   // The members of the object of class `ci` at `path`, initialized by its implicitly declared
   // or defaulted default constructor ([class.default.ctor]/4, [class.base.init]/9).
@@ -7853,7 +7893,11 @@ struct Sema {
     for (u32 i = 0; i < classes.n; i++) {
       if (classes[i].trivialDtor) continue;
       DtorInfo d{classes[i].id, classes[i].userDtor ? classes[i].dtor : lookup::FunId{}};
-      d.dynamic = classes[i].vN > 0;
+      if (classes[i].vN > 0) {
+        d.ownersFrom = prog.args.n;
+        d.ownersN = classes[i].ownersN;
+        for (u32 k = 0; k < classes[i].ownersN; k++) prog.args.push(ownerData[classes[i].ownersFrom + k]);
+      }
       d.partsFrom = prog.dtorParts.n;
       const ClassLayout* c = prog.layouts.cls(classes[i].id);
       if (c && !c->isUnion)
@@ -7872,7 +7916,10 @@ struct Sema {
       for (u32 k = 0; k < ci.vN; k++) {
         const Virtual& v = virtuals[ci.vFrom + k];
         FinalOverrider o{v.fn, v.over};
-        o.up = v.up;
+        for (u32 j = 0; j < v.sub.n && j < 16; j++) o.sub[j] = v.sub.k[j];
+        o.subN = v.sub.n;
+        for (u32 j = 0; j < v.thisP.n && j < 16; j++) o.thisP[j] = v.thisP.k[j];
+        o.thisN = v.thisP.n;
         o.pure = v.overPure;
         o.ret = v.retCls;
         for (u32 j = 0; j < v.retPath.n && j < 16; j++) o.retPath[j] = v.retPath.k[j];

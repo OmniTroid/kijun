@@ -25,12 +25,12 @@ inductive Val where
   /-- A pointer to data member value: the path of the subobject it selects in an object of its
   class, or `none`, the null member pointer value (`TExpr.memPtr`, MODEL.md 14). -/
   | memPtr : Option (List Nat) → Val
-  /-- The record of the dynamic type of an object of a polymorphic class, in its first cell
-  (`ClassLayout.vptr`): the class and the phase of its construction or destruction that the last
-  step of a constructor or destructor recorded (`TExpr.setDynamic`, `DtorPlan.dynamic`). A cell
-  without a value records that the object is outside its lifetime and not under construction or
-  destruction (MODEL.md 14). -/
-  | dyn : Lookup.ClassId → DynPhase → Val
+  /-- The record of the dynamic type of a subobject with a virtual table pointer of its own, in its
+  first cell (`ClassLayout.vptr`): the class and the phase of its construction or destruction that
+  the last step of a constructor or destructor recorded (`TExpr.setDynamic`, `DtorPlan.dynamic`),
+  and the path from the object of that class to this subobject. A cell without a value records that
+  the object is outside its lifetime and not under construction or destruction (MODEL.md 14). -/
+  | dyn : Lookup.ClassId → DynPhase → List Nat → Val
 
 /-- An lvalue: an object, by allocation and path. -/
 structure Loc where
@@ -247,14 +247,20 @@ def setActive (alloc : Nat) (pre : List Nat) (k : Nat) : M Unit := do
   modify fun s => { s with allocs := s.allocs.set! alloc { a with cells := cells },
                            writes := (alloc, location L a.ty ti) :: s.writes }
 
-/-- The record of the dynamic type of the object at `l` of a polymorphic class (`Val.dyn`), in its
-first cell, which it shares with the base class subobjects of polymorphic classes it begins with
-(`ClassLayout.vptr`); `none` outside its lifetime when no construction or destruction is under way. -/
-def readDyn (l : Loc) : M (Option (Lookup.ClassId × DynPhase)) := do
+/-- The record of the dynamic type of the object at `l` of a polymorphic class (`Val.dyn`), in the
+first cell of the subobject down its primary bases that has a virtual table pointer of its own,
+whose record it shares (`Layouts.recordPath`, `ClassLayout.vptr`): the class, the phase, and the path
+from the object of that class to the record's subobject; `none` outside its lifetime when no
+construction or destruction is under way. -/
+def readDyn (l : Loc) : M (Option (Lookup.ClassId × DynPhase × List Nat)) := do
   let a ← getAlloc l.alloc
-  let i := (← get).layouts.cellIndex a.ty l.path
+  let L := (← get).layouts
+  let r := match L.typeAt a.ty l.path with
+    | .classT id => L.recordPath 1000 id
+    | _ => []
+  let i := L.cellIndex a.ty (l.path ++ r)
   match a.cells[i]? with
-  | some (some (.dyn c ph)) => pure (some (c, ph))
+  | some (some (.dyn c ph q)) => pure (some (c, ph, q))
   | some _ => pure none
   | none => stop (.internal "bad cell")
 
@@ -702,7 +708,7 @@ def destroyObj (fuel : Nat) (c : Ctx) (loc : Loc) (ty : Ty) : M Unit :=
       | none => pure ()
       | some plan => do
         -- [class.cdtor]/4: during its destruction the object's dynamic type is its class
-        if plan.dynamic then setDyn loc (some (.dyn id .destroying))
+        plan.dynamic.forM fun q => setDyn { loc with path := loc.path ++ q } (some (.dyn id .destroying q))
         match plan.body with
         | some f =>
           match c.prog.def? f with
@@ -715,7 +721,7 @@ def destroyObj (fuel : Nat) (c : Ctx) (loc : Loc) (ty : Ty) : M Unit :=
         | none => pure ()
         plan.parts.forM fun (p, cls) => destroyObj fuel c { loc with path := loc.path ++ p } (.classT cls)
         -- its destruction is over, and with it the record of its dynamic type ([basic.life]/1)
-        if plan.dynamic then setDyn loc none
+        plan.dynamic.forM fun q => setDyn { loc with path := loc.path ++ q } none
     | _ => pure ()
 
 def evalL (fuel : Nat) (c : Ctx) (e : TExpr) : M Loc :=
@@ -1041,7 +1047,7 @@ def evalInto (fuel : Nat) (c : Ctx) (e : TExpr) (loc : Loc) : M Unit :=
     | .call .. | .mcall .. => do
       let _ ← invoke fuel c e (some loc)
     -- a step of a constructor: the object's dynamic type is now its class, in this phase
-    | .setDynamic cls ph => setDyn loc (some (.dyn cls ph))
+    | .setDynamic cls ph qs => qs.forM fun q => setDyn { loc with path := loc.path ++ q } (some (.dyn cls ph q))
     | .ctor _ f args o =>
       match c.prog.def? f with
       | none => stop (.internal "no definition of the constructor")
@@ -1135,20 +1141,21 @@ def invoke (fuel : Nat) (c : Ctx) (e : TExpr) (result : Option Loc) : M Val :=
           -- [basic.life]/7: outside its lifetime, and not under construction or destruction
           | some none => ub "[basic.life]/7" "a member function called for an object outside its lifetime"
           -- [class.base.init]/18: during a ctor-initializer, before the base class subobject is initialized
-          | some (some (_, .started)) =>
+          | some (some (_, .started, _)) =>
             ub "[class.base.init]/18" "a member function called before the mem-initializers for base classes have completed"
           | _ => pure ()
           -- the function called: the one selected, or for a virtual call its final overrider in the
-          -- dynamic type ([expr.call]/2), from semantic analysis's table, with the number of base
-          -- class hops from its object down to the one designated and the conversion of its result
-          let (fid, up, adj) ← match vc, dyn with
-            | none, some (some (d, .constructed)) =>
+          -- dynamic type ([expr.call]/2), from semantic analysis's table, for the base class
+          -- subobject called on, with the path of its object from the object of the recorded
+          -- class and the conversion of its result
+          let (fid, thisPath, adj) ← match vc, dyn with
+            | none, some (some (d, .constructed, _)) =>
               -- [class.base.init]/18: a class whose constructor has not yet initialized its base
               -- class subobject (its dynamic type is still a base class's)
-              if derivesFrom L 1000 d cls then pure (f0, 0, none)
+              if derivesFrom L 1000 d cls then pure (f0, loc.path, none)
               else ub "[class.base.init]/18" "a member function called before the mem-initializers for base classes have completed"
-            | none, _ => pure (f0, 0, none)
-            | some v, some (some (d, _)) =>
+            | none, _ => pure (f0, loc.path, none)
+            | some v, some (some (d, _, q)) =>
               -- [class.cdtor]/4: during the construction or destruction of the object of class `d`, a
               -- virtual call through an explicit class member access whose object expression refers to
               -- an object of a class derived from `d` is undefined; through `(*this)`, [I] it calls
@@ -1156,12 +1163,21 @@ def invoke (fuel : Nat) (c : Ctx) (e : TExpr) (result : Option Loc) : M Val :=
               if v.explicit && !derivesFrom L 1000 d v.cls then
                 ub "[class.cdtor]/4" "a virtual function called through an object expression that refers to the complete object of the object under construction or destruction, not to it or a base class subobject of it"
               else
-                match (c.prog.vtables.find? (·.cls == d)).bind fun t => t.entries.find? (·.fn == f0) with
+                -- the subobject of the function's class called on, by its path `sub` from the object
+                -- of the recorded class: the record's path without the way down the primary bases
+                -- from that subobject to the record
+                let r := L.recordPath 1000 cls
+                let sub := q.take (q.length - r.length)
+                let obj := loc.path.take (loc.path.length - sub.length)
+                if q.drop sub.length != r || loc.path.drop obj.length != sub then
+                  stop (.internal "a record of the dynamic type that does not belong to the object")
+                else
+                match (c.prog.vtables.find? (·.cls == d)).bind fun t => t.entries.find? fun e => e.fn == f0 && e.sub == sub with
                 | some e =>
                   -- [class.abstract]/6: a virtual call of a pure virtual function, from a
                   -- constructor or destructor of an abstract class
                   if e.pure then ub "[class.abstract]/6" "a virtual call of a pure virtual function"
-                  else pure (e.final, e.up, e.ret)
+                  else pure (e.final, obj ++ e.this, e.ret)
                 | none => ub "[class.cdtor]/4" "a virtual call during destruction of a function that the class under destruction does not have"
             | some _, _ => stop (.internal "a virtual call for an object of a class that is not polymorphic")
           match c.prog.def? fid with
@@ -1169,7 +1185,7 @@ def invoke (fuel : Nat) (c : Ctx) (e : TExpr) (result : Option Loc) : M Val :=
           | some f => do
             -- [expr.call]/7: the implicit object parameter refers to the object; `this` points to
             -- it, for the final overrider to its object of the final overrider's class
-            let p ← addrOf { loc with path := loc.path.take (loc.path.length - up) }
+            let p ← addrOf { loc with path := thisPath }
             let ps ← if argsFirst then pure early else evalParams fuel c o f args
             let before ← get
             let r ← call fuel c f ps (.ptr p) result

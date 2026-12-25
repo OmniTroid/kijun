@@ -459,9 +459,10 @@ enum class TK : u8 {
   // to `cls`: to the object of which it points to the base class subobject at that path
   // ([expr.static.cast]/10).
   Downcast,
-  // In a list of initializations of an object: the record of the dynamic type of the object of
-  // polymorphic class `cls` at the path set to `cls` in the phase `op` (DynPhase), by its constructor
-  // ([class.cdtor]/4).
+  // In a list of initializations of an object: the records of the dynamic type of the object of
+  // polymorphic class `cls` at the path, one in each of its subobjects at the paths in `args` (each its
+  // length, then its steps; Layouts.owners), set to `cls` in the phase `op` (DynPhase), each with its
+  // own path, by its constructor ([class.cdtor]/4).
   SetDynamic
 };
 // What a step of a constructor or destructor records of the dynamic type of an object of a
@@ -559,20 +560,26 @@ struct DtorInfo {
   // Its plan of destruction after the body ([class.dtor]/13), decided by semantic analysis: the
   // subobjects to destroy, in order, in `dtorParts`. Mirrors DtorPlan in Elab.lean.
   u32 partsFrom = 0, partsN = 0;
-  // The class is polymorphic: its destruction records the class as the dynamic type of the object
-  // before the body ([class.cdtor]/4), and its end, after the subobjects, ends the record.
-  bool dynamic = false;
+  // For a polymorphic class, the paths of the records of the dynamic type of the object, in
+  // Program::args (each its length, then its steps; Layouts.owners in Types.lean): its destruction
+  // records the class in each as the dynamic type before the body ([class.cdtor]/4), and its end,
+  // after the subobjects, ends the records. None for a class that is not polymorphic.
+  u32 ownersFrom = 0, ownersN = 0;
 };
 // The final overrider in a class of one of the virtual functions `fn` of it and of its base classes
-// ([class.virtual]/2), the function a virtual call of `fn` runs for an object of that dynamic type
-// ([expr.call]/2): its object is `up` base class hops above the object of `fn`'s class; `pure` when it
+// ([class.virtual]/2), for the subobject of `fn`'s class at the path `sub` from the class: the function a
+// virtual call of `fn` runs for that subobject of an object of that dynamic type ([expr.call]/2): its
+// object is the subobject at the path `thisP` from the object of the class; `pure` when it
 // is a pure virtual function ([class.abstract]/6); for a covariant return type, the result converted to
 // its base class subobject at the path `retPath` from the class `ret` (NONE for none) ([class.virtual]/9).
 // Mirrors
 // FinalOverrider in Elab.lean.
 struct FinalOverrider {
   lookup::FunId fn, final_;
-  u32 up = 0;
+  u32 sub[16] = {};
+  u32 subN = 0;
+  u32 thisP[16] = {};
+  u32 thisN = 0;
   bool pure = false;
   lookup::ClassId ret{};
   u32 retPath[16] = {};

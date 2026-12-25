@@ -154,10 +154,11 @@ inductive TExpr where
   (`VCall`) runs the final overrider of the function in the dynamic type of the object
   ([expr.call]/2), from the program's tables (`Program.vtables`). -/
   | mcall : ClassId → Lookup.FunId → TExpr → List TExpr → Bool → Seq → Option VCall → TExpr
-  /-- In a list of initializations of an object: the record of the dynamic type of the object of
-  polymorphic class `cls` at this path set to `cls` in this phase (`DynPhase`), by its constructor
-  ([class.cdtor]/4). -/
-  | setDynamic : ClassId → DynPhase → TExpr
+  /-- In a list of initializations of an object: the records of the dynamic type of the object of
+  polymorphic class `cls` at this path, one in each of its subobjects at these paths that has a
+  virtual table pointer of its own (`Layouts.owners`), set to `cls` in this phase (`DynPhase`), each
+  with its own path, by its constructor ([class.cdtor]/4). -/
+  | setDynamic : ClassId → DynPhase → List (List Nat) → TExpr
   /-- In a list of initializations of an object: the expression, evaluated with `this`
   pointing to the subobject at this path of the object, whose default member initializer it
   comes from ([expr.prim.this]/5). -/
@@ -247,21 +248,24 @@ structure DtorPlan where
   cls : ClassId
   body : Option Lookup.FunId
   parts : List (List Nat × ClassId)
-  /-- The class is polymorphic: its destruction records `cls` as the dynamic type of the object
-  before the body ([class.cdtor]/4, `DynPhase.destroying`), and its end, after the subobjects,
-  ends the record ([basic.life]/1). -/
-  dynamic : Bool := false
+  /-- For a polymorphic class, the paths of the records of the dynamic type of the object
+  (`Layouts.owners`): its destruction records `cls` in each as the dynamic type before the body
+  ([class.cdtor]/4, `DynPhase.destroying`), and its end, after the subobjects, ends the records
+  ([basic.life]/1). Empty for a class that is not polymorphic. -/
+  dynamic : List (List Nat) := []
 
 /-- The final overrider in a class `C` of one of the virtual functions `fn` of `C` and of its base
-classes ([class.virtual]/2): the function a virtual call of `fn` runs for an object of dynamic type
-`C` ([expr.call]/2). Its `this` is the object of its class, `up` base class hops above the object of
-`fn`'s class that the call designates; `pure` when it is a pure virtual function, whose virtual call
-is undefined ([class.abstract]/6); with a covariant return type, the result converted to `fn`'s
-return type, to a base class `hops` hops up from the class `ret` ([class.virtual]/9). -/
+classes, for the subobject of `fn`'s class at the path `sub` from `C` ([class.virtual]/2: each base
+class subobject has its own): the function a virtual call of `fn` runs for that subobject of an
+object of dynamic type `C` ([expr.call]/2). Its `this` is the subobject of its class at the path
+`this` from the object of `C`; `pure` when it is a pure virtual function, whose virtual call is
+undefined ([class.abstract]/6); with a covariant return type, the result converted to `fn`'s return
+type, the base class subobject at the path from the class `ret` ([class.virtual]/9). -/
 structure FinalOverrider where
   fn : Lookup.FunId
+  sub : List Nat := []
   final : Lookup.FunId
-  up : Nat
+  this : List Nat := []
   pure : Bool := false
   ret : Option (ClassId × List Nat) := none
 
@@ -429,10 +433,12 @@ structure Virtual where
   overCls : ClassId
   overRet : Ty
   overPure : Bool := false
-  /-- The base class hops from the final overrider's class up to `cls`, and for a covariant return
-  type the conversion of its result to `ret`'s class (`FinalOverrider.up`, `.ret`), decided where the
-  final overrider is (`ClassInfo.virtuals`). -/
-  up : Nat := 0
+  /-- The subobject of `cls` this entry is for, by its path from the class whose record this is, and
+  the path from that class to the final overrider's subobject, its `this`; for a covariant return
+  type the conversion of its result to `ret`'s class (`FinalOverrider.sub`, `.this`, `.ret`),
+  decided where the final overrider is (`ClassInfo.virtuals`). -/
+  sub : List Nat := []
+  this : List Nat := []
   retConv : Option (ClassId × List Nat) := none
 
 /-- [class.virtual]/2: whether the virtual function `o` of a class overrides `v`, a virtual function
@@ -562,10 +568,14 @@ structure ClassInfo where
   /-- Its destructor is virtual ([class.virtual]/1), pure ([class.abstract]/2). -/
   dtorVirtual : Bool := false
   dtorPure : Bool := false
-  /-- The virtual functions of the class and of its base classes, each with its final overrider in
-  the class ([class.virtual]/2): with single inheritance there is one each. A class with one is
-  polymorphic (/1); one whose final overrider of one is pure is abstract ([class.abstract]/4). -/
+  /-- The virtual functions of the class and of its base classes, one entry for each base class
+  subobject that has them, each with its final overrider in the class for that subobject
+  ([class.virtual]/2). A class with one is polymorphic (/1); one whose final overrider of one, for any
+  subobject, is pure is abstract ([class.abstract]/4). -/
   virtuals : List Virtual := []
+  /-- The paths of its subobjects that record the dynamic type, those with a virtual table pointer of
+  their own (`Layouts.owners`). -/
+  owners : List (List Nat) := []
 
 /-- A function that is not a member ([dcl.fct]): its type, the function it is ([basic.link]/8), the
 default arguments of its parameters supplied so far, each converted to the parameter's type where
@@ -1045,10 +1055,10 @@ initialized ([class.base.init]/18), and the class itself, after that and before 
 virtual call from the members' initializers and the body runs the final overrider in `ci`. -/
 def withDynamic (ci : ClassInfo) (path : List Nat) (parts : List (List (List Nat × TExpr))) : List (List Nat × TExpr) :=
   if ci.virtuals.isEmpty then parts.flatten
-  else if ci.bases.isEmpty then (path, .setDynamic ci.id .constructed) :: parts.flatten
+  else if ci.bases.isEmpty then (path, .setDynamic ci.id .constructed ci.owners) :: parts.flatten
   else
-    [(path, .setDynamic ci.id .started)] ++ (parts.take ci.bases.length).flatten ++
-      [(path, .setDynamic ci.id .constructed)] ++ (parts.drop ci.bases.length).flatten
+    [(path, .setDynamic ci.id .started ci.owners)] ++ (parts.take ci.bases.length).flatten ++
+      [(path, .setDynamic ci.id .constructed ci.owners)] ++ (parts.drop ci.bases.length).flatten
 
 /-- The initialization of the object at `path` as a whole, if the list is that: by a constructor or a
 copy, at the object's own path, and not a step of a constructor that records its dynamic type
@@ -4189,12 +4199,10 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
   let methods ← checkM [] (withFn.filter fun (m, _) => !m.ctor && !m.dtor && m.name != "operator=")
   -- [class.virtual]/2: the virtual functions of the base classes, each with its final overrider in
   -- the base class
-  -- [I] not in the reference yet: a class with more than one base class that is polymorphic or has a
-  -- polymorphic base class (final overriders per base class subobject, several virtual table pointers)
-  if d.bases.length > 1 && (d.methods.any (·.virt) ||
-      d.bases.any fun (b, _) => ((env.cls? b).map (!·.virtuals.isEmpty)).getD false) then
-    return ← err env "virtual functions with more than one base class are not in the reference yet"
-  let baseVirtuals : List Virtual := d.bases.flatMap fun (b, _) => ((env.cls? b).map (·.virtuals)).getD []
+  -- [class.virtual]/2: the virtual functions of the base class subobjects, each entry with its final
+  -- overrider in its base class, for its subobject of the base, now by its path from this class
+  let baseVirtuals : List Virtual := d.bases.zipIdx.flatMap fun ((b, _), k) =>
+    (((env.cls? b).map (·.virtuals)).getD []).map fun v => { v with sub := k :: v.sub, this := k :: v.this }
   -- [class.virtual]/2: a member function that corresponds to a virtual function `v` of a base class
   -- ([basic.scope.scope]/4) overrides it, whether or not `v` is visible (/3); [I] the object
   -- parameters, `cv B&` and `cv D&`, are compared as `Fun.same` compares those of two declarations
@@ -4258,8 +4266,8 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
     if (md.override || md.final) && !dtorVirtual then return ← err env "a virt-specifier on a destructor that is not virtual"   -- /19
     if md.override && baseDtorV.isNone then
       return ← err env "the destructor is marked override and overrides no destructor of a base class"   -- [class.virtual]/5
-  if let some v := baseDtorV then
-    if v.final then return ← err env "the destructor overrides a destructor marked final"   -- [class.virtual]/4
+  if (baseVirtuals.filter (·.name == "~")).any (·.final) then
+    return ← err env "the destructor overrides a destructor marked final"   -- [class.virtual]/4
   if d.isUnion && dtorVirtual then return ← err env "a union has no virtual functions"   -- [class.union.general]/4
   -- [class.virtual]/1: a polymorphic class, which has a virtual function, its own or a base class's
   let poly := !baseVirtuals.isEmpty || methods.any (·.virt) || dtorVirtual
@@ -4394,8 +4402,8 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
   if userDtor && subDtorUnusable then
     return ← err env "the destructor of the class destroys a subobject whose destructor is deleted or inaccessible"
   -- [class.virtual]/17: a deleted destructor does not override one that is not, nor the reverse
-  if let some v := baseDtorV then
-    if v.deleted != dtorDeleted then return ← err env "the destructor and the destructor it overrides are not both deleted"
+  if (baseVirtuals.filter (·.name == "~")).any (·.deleted != dtorDeleted) then
+    return ← err env "the destructor and the destructor it overrides are not both deleted"
   let membersTrivial := ms.all (memberTrivial ·.ty)
   let userCopy := userDefs.find? fun m => isCopyParams (m.params.map (·.ty))
   -- [class.copy.ctor]/12: and no virtual functions
@@ -4536,6 +4544,7 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
       userCtors := userCtors, userDefault := userDefault, trivialCopy := trivialCopy
       userDtor := userDtor, trivialDtor := trivialDtor, dtorDeleted := dtorDeleted, dtorAccess := dtorAccess, dtor := dtorFn
       layout := layout, bases := d.bases, ownFields := !fields.isEmpty
+      owners := if poly then Layouts.owners { env.layouts with classes := env.layouts.classes ++ [layout] } 1000 d.id else []
       dtorVirtual := dtorVirtual, dtorPure := dtorPure
       -- [class.virtual]/2: the final overrider in the class of each virtual function of a base class
       -- is the class's own function that overrides it, if one does, else its final overrider in the
@@ -4557,7 +4566,7 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
           | _ => none
         (overriderTable baseVirtuals own fun v => own.find? (·.overrides v)).map fun v =>
           if v.overCls != d.id then v
-          else { v with up := ((env.path? d.id v.cls).map (·.length)).getD 0
+          else { v with this := []
                         retConv := match retClass v.overRet, retClass v.ret with
                           | some x, some y => if x == y then none else (env.path? x y).map (x, ·)
                           | _, _ => none }
@@ -5650,14 +5659,14 @@ def finish (env : Env) (prog : Program) : Except Err Program := do
               c.members.zipIdx.reverse.flatMap fun (t, k) => DtorPlan.partsOf hasDtor 1000 [k] t
             | none => []
           ({ cls := ci.id, body := if ci.userDtor then some ci.dtor else none,
-             parts := parts, dynamic := !ci.virtuals.isEmpty } : DtorPlan)
+             parts := parts, dynamic := if ci.virtuals.isEmpty then [] else ci.owners } : DtorPlan)
         -- [class.virtual]/2: the final overriders in each polymorphic class, for the machine's
         -- virtual calls ([expr.call]/2): how far up the final overrider's object is from the object
         -- of the virtual function's class, and, for a covariant return type, the conversion of its
         -- result to the virtual function's return type ([class.virtual]/9, [expr.call]/5)
         let vtables := (env.classes.filter (!·.virtuals.isEmpty)).map fun ci =>
           ({ cls := ci.id, entries := ci.virtuals.map fun v =>
-              { fn := v.fn, final := v.over, up := v.up, pure := v.overPure, ret := v.retConv } } : VTable)
+              { fn := v.fn, sub := v.sub, final := v.over, this := v.this, pure := v.overPure, ret := v.retConv } } : VTable)
         pure { prog with funs := funs, layouts := env.layouts, dtors := dtors, functions := env.fns, main := main,
                          vars := env.vars, vtables := vtables }
 

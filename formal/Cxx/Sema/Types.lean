@@ -273,6 +273,34 @@ def cellIndex (L : Layouts) : Ty → List Nat → Nat
     | none => 0
   | _, _ => 0
 
+/-- The paths of the subobjects of an object of class `id` that have a virtual table pointer of their
+own (`ClassLayout.vptr`), the object itself first if it has one, then those in each base class
+subobject in order: each one's first cell records the dynamic type of a part of the object
+(MODEL.md 14). -/
+def owners (L : Layouts) : Nat → Lookup.ClassId → List (List Nat)
+  | 0, _ => []
+  | fuel + 1, id => match L.cls? id with
+    | some c => (if c.vptr then [[]] else []) ++
+        ((c.members.take c.bases).zipIdx.flatMap fun (t, k) => match t with
+          | .classT b => (owners L fuel b).map (k :: ·)
+          | _ => [])
+    | none => []
+
+/-- The path from an object of a dynamic class `id` to the subobject whose first cell records its
+dynamic type: down its primary bases (Itanium C++ ABI 2.4, which share its virtual table pointer)
+to the one with a pointer of its own. -/
+def recordPath (L : Layouts) : Nat → Lookup.ClassId → List Nat
+  | 0, _ => []
+  | fuel + 1, id => match L.cls? id with
+    | some c =>
+      if c.vptr then []
+      else match c.primary with
+        | some k => match c.members[k]? with
+          | some (.classT b) => k :: recordPath L fuel b
+          | _ => []
+        | none => []
+    | none => []
+
 /-- Offset in bytes of the subobject at `path`. -/
 def offsetOf (t : Target) (L : Layouts) : Ty → List Nat → Nat
   | .array _ e _, i :: rest => i * (sizeAlign t L e).1 + offsetOf t L e rest
