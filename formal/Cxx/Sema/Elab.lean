@@ -174,16 +174,18 @@ inductive TExpr where
   distances from the end of its path) that is not active, an object of its type created without
   initialization, ending the lifetime of the member active before. -/
   | activate : List Nat → TExpr → TExpr
-  /-- The base class subobject of the object of class `cls` that the glvalue designates, which need
-  not be within its lifetime ([dcl.init.ref]/5, [basic.life]/8): a glvalue. -/
-  | base : ClassId → TExpr → TExpr
-  /-- A pointer to an object of class `cls` converted to a pointer to its base class `n` hops up,
-  the null pointer value to the null pointer value ([conv.ptr]/3). -/
-  | upcast : ClassId → Nat → TExpr → TExpr
-  /-- `static_cast` of a pointer to the base class `n` hops up from class `cls` to a pointer to
-  `cls`: to the object of class `cls` of which it points to the base class subobject, the null
-  pointer value to the null pointer value ([expr.static.cast]/11). -/
-  | downcast : ClassId → Nat → TExpr → TExpr
+  /-- The direct base class subobject `k` (the base-specifier `k`, [class.derived.general]/2) of the
+  object of class `cls` that the glvalue designates, which need not be within its lifetime
+  ([dcl.init.ref]/5, [basic.life]/8): a glvalue. -/
+  | base : ClassId → Nat → TExpr → TExpr
+  /-- A pointer to an object of class `cls` converted to a pointer to its base class subobject at
+  the path of base-specifiers `p` from it, the unique one semantic analysis found; the null pointer
+  value to the null pointer value ([conv.ptr]/3). -/
+  | upcast : ClassId → List Nat → TExpr → TExpr
+  /-- `static_cast` of a pointer to a base class of class `cls`, at the path `p` from it, to a pointer
+  to `cls`: to the object of class `cls` of which it points to the base class subobject at `p`, the
+  null pointer value to the null pointer value ([expr.static.cast]/10). -/
+  | downcast : ClassId → List Nat → TExpr → TExpr
 
 inductive TStmt where
   | expr : Nat → TExpr → TStmt
@@ -261,7 +263,7 @@ structure FinalOverrider where
   final : Lookup.FunId
   up : Nat
   pure : Bool := false
-  ret : Option (ClassId × Nat) := none
+  ret : Option (ClassId × List Nat) := none
 
 /-- The final overriders in class `cls`, one for each virtual function of it and of its base classes,
 as semantic analysis decides them (`ClassInfo.virtuals`). -/
@@ -372,9 +374,17 @@ structure MemberInfo where
   width : Option Nat := none
   /-- An anonymous union member, named "" ([class.union.anon]/1). -/
   anon : Bool := false
-  /-- The base class subobject, named "" ([class.derived.general]/2), with the access of the
+  /-- A base class subobject, named "" ([class.derived.general]/2), with the access of its
   base-specifier. -/
   base : Bool := false
+
+/-- The class of a base class subobject among the members of a class definition. -/
+def declBase (m : MemberDecl) : Option ClassId :=
+  if m.base then match m.ty with | .classT b => some b | _ => none else none
+
+/-- The class of a base class subobject. -/
+def MemberInfo.baseCls (m : MemberInfo) : Option ClassId :=
+  if m.base then match m.ty with | .classT b => some b | _ => none else none
 
 /-- A non-static member function ([class.mfct]); `const` is its cv-qualifier-seq. -/
 structure MethodInfo where
@@ -423,7 +433,7 @@ structure Virtual where
   type the conversion of its result to `ret`'s class (`FinalOverrider.up`, `.ret`), decided where the
   final overrider is (`ClassInfo.virtuals`). -/
   up : Nat := 0
-  retConv : Option (ClassId × Nat) := none
+  retConv : Option (ClassId × List Nat) := none
 
 /-- [class.virtual]/2: whether the virtual function `o` of a class overrides `v`, a virtual function
 of a base class: both destructors, or neither and their declarations correspond ([basic.scope.scope]/4)
@@ -543,9 +553,10 @@ structure ClassInfo where
   aggregate initialization, or by value-initialization with a default constructor that is
   not deleted ([dcl.init.list]/3). -/
   emptyListOk : Bool
-  /-- Its direct base class and the access of the base-specifier ([class.derived.general]/1,
-  [class.access.base]/2): its first subobject. -/
-  base : Option (ClassId × Access) := none
+  /-- Its direct base classes in the order of their base-specifiers, each with the access of its
+  base-specifier ([class.derived.general]/1, [class.access.base]/2): its first subobjects, in that
+  order (/2). -/
+  bases : List (ClassId × Access) := []
   /-- It declares a non-static data member or a bit-field ([class.prop]/2). -/
   ownFields : Bool := false
   /-- Its destructor is virtual ([class.virtual]/1), pure ([class.abstract]/2). -/
@@ -784,19 +795,38 @@ classes the log's `define` events before the point give (`Lookup.viewAt`), and `
 direct member of each class in `env.access`. -/
 def Env.view (env : Env) : Access.View := Lookup.viewAt env.log env.point env.access
 
-/-- The number of base class hops from class `d` up to class `b`: `some 0` for `b = d`, `none`
-unless `b` is a base class of `d` ([class.derived.general]/2). -/
-def Env.steps (env : Env) (d b : ClassId) : Option Nat := env.view.steps d b
+/-- Whether class `b` is class `d` or a base class of it ([class.derived.general]/2), ambiguous or
+not. -/
+def Env.reaches (env : Env) (d b : ClassId) : Bool := d == b || env.view.derived d b
+
+/-- The path of base-specifiers from class `d` to its base class subobject of class `b`, `[]` for
+`b = d`, if `b` is `d` or an unambiguous base class of `d` ([class.member.lookup]/10). -/
+def Env.path? (env : Env) (d b : ClassId) : Option (List Nat) := env.view.path? d b
+
+/-- The base classes of class `b`, by which [over.ics.rank]/4.4 compares conversions to it. -/
+def Env.above (env : Env) (b : ClassId) : List ClassId := (env.view.closure b).drop 1
+
+def ambiguousBase : String := "the base class is ambiguous"
+
+/-- The path from class `d` to its base class subobject of class `b`: a conversion to an ambiguous
+base class is ill-formed ([conv.ptr]/3, [dcl.init.ref]/5, [class.member.lookup]/10). -/
+def Env.basePath (env : Env) (d b : ClassId) : Except Err (List Nat) :=
+  match env.view.paths 1000 d b with
+  | [p] => pure p
+  | [] => err env "internal: not a base class"
+  | _ => err env ambiguousBase
 
 /-- What class member lookup found for a name in a class `c` ([class.member.lookup]): the lookup
 set (`Lookup.Found`: its declarations, latest first, and the naming class `c`), the class whose
-scope declares them, the number of base class hops from `c` up to it ([class.derived.general]/2),
-and the entity the name denotes: that of the first declaration of the set that has one
-(`Env.bound`), none for a member type or an injected-class-name. -/
+scope declares them, the path from `c` to its base class subobject of that class if it is an
+unambiguous base ([class.derived.general]/2; `none` if it is an ambiguous one, which only a
+static member, a member type or an enumerator may be found through, [class.member.lookup]/8,
+[expr.ref]/9), and the entity the name denotes: that of the first declaration of the set that
+has one (`Env.bound`), none for a member type or an injected-class-name. -/
 structure MemberFound where
   found : Lookup.Found
   decl : ClassId
-  hops : Nat
+  path : Option (List Nat)
   ent : Option VarInfo
 
 /-- Qualified name lookup of `n` in class `c` from the point analysis has reached
@@ -809,7 +839,7 @@ def Env.lookupMember (env : Env) (c : ClassId) (n : String) : Option MemberFound
   let f := ask (.own c)
   let f := if f.decl.isSome then f else ask (.member c)
   f.decl.map fun x =>
-    { found := f, decl := x, hops := (env.steps c x).getD 0,
+    { found := f, decl := x, path := env.path? c x,
       ent := env.bound { decls := f.decls.map (·.val), naming := f.naming } }
 
 /-- The point immediately after the class-specifier of class `c`, the point of its `complete` event
@@ -823,6 +853,11 @@ from a complete-class context of `c` finds, `c` being defined ([class.member.loo
 def Env.differsFromComplete (env : Env) (c : ClassId) (n : String) (mf : Option MemberFound) : Bool :=
   match mf, (if env.beingDefined c then env.afterClass c else none) with
   | some f, some p => (({ env with point := p } : Env).lookupMember c n).map (·.found.decls) != some f.found.decls
+  | none, some p =>
+    -- an invalid declaration set found from the point, against what the complete class finds
+    Lookup.classifyAt env.log env.point env.access (.member c) n != Lookup.classifyAt env.log p env.access (.member c) n &&
+      ((Lookup.classifyAt env.log env.point env.access (.member c) n).ambiguous ||
+       (Lookup.classifyAt env.log p env.access (.member c) n).ambiguous)
   | _, _ => false
 
 /-- Class member lookup of `n` in class `c` from the point (`lookupMember`), for class member access,
@@ -836,6 +871,9 @@ def Env.memberLookup (env : Env) (c : ClassId) (n : String) : Except Err (Option
   let mf := env.lookupMember c n
   if env.differsFromComplete c n mf then
     err env s!"'{n}' found in the class here is not what the complete class finds; the program is ill-formed, no diagnostic required ([class.member.lookup]/6)"
+  -- /6: the declaration set of the search is invalid
+  else if mf.isNone && (Lookup.classifyAt env.log env.point env.access (.member c) n).ambiguous then
+    err env (Lookup.ambiguousMessage n)
   else pure mf
 
 /-- The message for a member `n` of class `c` that the search from the point does not find: in a class
@@ -853,27 +891,27 @@ def Env.designated (env : Env) (c : ClassId) (n : String) : Option Nat :=
       | some (k, none) => some k
       | _ => none
 
-/-- The base class subobject `steps` hops up from the object `e` of class `cls`: each the first
-subobject of its derived class ([class.derived.general]/2), the base class being the one the log's
-`define` events give (`Env.view`), so also for a class being defined. -/
-def Env.toBase (env : Env) (cls : ClassId) : Nat → TExpr → TExpr
-  | 0, e => e
-  | k + 1, e => match env.view.base cls with
-    | some (b, _) => env.toBase b k (.member cls 0 e)
+/-- The base class subobject at the path of base-specifiers `p` from the object `e` of class `cls`:
+the base class subobject `k` of a class is its subobject `k` ([class.derived.general]/2), the base
+classes being those the log's `define` events give (`Env.view`), so also for a class being
+defined. -/
+def Env.toBase (env : Env) (cls : ClassId) : List Nat → TExpr → TExpr
+  | [], e => e
+  | k :: p, e => match (env.view.bases cls)[k]? with
+    | some (b, _) => env.toBase b p (.member cls k e)
     | none => e
 
-/-- The glvalue `e` of class `cls` as its base class subobject `steps` hops up ([dcl.init.ref]/5). -/
-def Env.toBaseL (env : Env) (cls : ClassId) : Nat → TExpr → TExpr
-  | 0, e => e
-  | k + 1, e => match env.view.base cls with
-    | some (b, _) => env.toBaseL b k (.base cls e)
+/-- The glvalue `e` of class `cls` as its base class subobject at the path `p` ([dcl.init.ref]/5). -/
+def Env.toBaseL (env : Env) (cls : ClassId) : List Nat → TExpr → TExpr
+  | [], e => e
+  | k :: p, e => match (env.view.bases cls)[k]? with
+    | some (b, _) => env.toBaseL b p (.base cls k e)
     | none => e
 
-/-- The number of hops from the class of type `d` up to the class of type `b`, a base class of it. -/
-def Env.baseSteps (env : Env) : Ty → Ty → Option Nat
-  | .classT d, .classT b => match env.steps d b with
-    | some (k + 1) => some (k + 1)
-    | _ => none
+/-- The classes of types `d` and `b` if the class of `b` is a base class of the class of `d`,
+ambiguous or not. -/
+def Env.baseSteps (env : Env) : Ty → Ty → Option (ClassId × ClassId)
+  | .classT d, .classT b => if env.view.derived d b then some (d, b) else none
   | _, _ => none
 
 /-- Whether the member declared in class `decl` with access `acc`, designated in class `n`, can be
@@ -935,12 +973,13 @@ subobject of the object it designates, a prvalue being materialized first ([dcl.
 ([expr.cast]/4). -/
 def Env.asBase (env : Env) (t : Ty) (r : R) (anyAccess : Bool := false) : Except Err R :=
   match env.baseSteps r.ty t, r.ty, t with
-  | some n, .classT d, .classT b =>
+  | some _, .classT d, .classT b => do
+    let p ← env.basePath d b
     if !anyAccess && !env.baseOk b d then err env "the base class is inaccessible here"
     else do
       if r.cat == .prvalue then env.dtorCheck r.ty     -- [class.temporary]/1
       let (e, cat) := if r.cat == .prvalue then (TExpr.temp r.ty r.e, Cat.xvalue) else (r.e, r.cat)
-      pure { r with e := env.toBaseL d n e, ty := t, cat := cat, zeroLit := false }
+      pure { r with e := env.toBaseL d p e, ty := t, cat := cat, zeroLit := false }
   | _, _, _ => pure r
 
 
@@ -1006,10 +1045,10 @@ initialized ([class.base.init]/18), and the class itself, after that and before 
 virtual call from the members' initializers and the body runs the final overrider in `ci`. -/
 def withDynamic (ci : ClassInfo) (path : List Nat) (parts : List (List (List Nat × TExpr))) : List (List Nat × TExpr) :=
   if ci.virtuals.isEmpty then parts.flatten
-  else match ci.base, parts with
-    | some _, b :: rest =>
-      [(path, .setDynamic ci.id .started)] ++ b ++ [(path, .setDynamic ci.id .constructed)] ++ rest.flatten
-    | _, _ => (path, .setDynamic ci.id .constructed) :: parts.flatten
+  else if ci.bases.isEmpty then (path, .setDynamic ci.id .constructed) :: parts.flatten
+  else
+    [(path, .setDynamic ci.id .started)] ++ (parts.take ci.bases.length).flatten ++
+      [(path, .setDynamic ci.id .constructed)] ++ (parts.drop ci.bases.length).flatten
 
 /-- The initialization of the object at `path` as a whole, if the list is that: by a constructor or a
 copy, at the object's own path, and not a step of a constructor that records its dynamic type
@@ -1075,7 +1114,7 @@ where
     | none => pure []
     | some m =>
       -- a constructor of the class initializes its base class subobject
-      let env := if m.base && !copyList then { env with subobject := some (((ci.base.map (·.1)).getD ci.id), ci.id) } else env
+      let env := if m.base && !copyList then { env with subobject := some ((m.baseCls.getD ci.id), ci.id) } else env
       if m.dmiTemp then err env "a default member initializer that binds a reference member to a temporary is used"
       else if m.hasInit then
         match m.dmi with
@@ -1290,7 +1329,7 @@ def stdSteps (env : Env) (to : Ty) (r : R) : Option (List Overload.Step) :=
           (if mid == to then [] else [{ conv := .qual, src := mid, dst := to }]))
       if tt == .basic .void && ft != .basic .void then via (.ptr fc (.basic .void)) .toVoid   -- [conv.ptr]/2
       else match ft, tt, env.baseSteps ft tt with
-        | .classT d, .classT b, some n => via (.ptr fc tt) (.toBase d b n)  -- [conv.ptr]/3
+        | .classT d, .classT b, some _ => via (.ptr fc tt) (.toBase d b (env.above b))  -- [conv.ptr]/3
         | _, _, _ => none
   -- [conv.ptr]/1, [conv.mem]/1: a null pointer constant
   | .ptr .., .basic .nullptrT => one (.ptrConv .null)
@@ -1319,7 +1358,7 @@ def icsValueWith (user : UserConvs) (env : Env) (pt : Ty) (r : R) (ref : Option 
   | .classT x =>
     if src == pt then pure (some (.std { src := pt, ref := ref }))
     else match src, env.baseSteps src pt with
-      | .classT d, some n => pure (some (.std { src := src, steps := [{ conv := .derivedToBase d x n, src := src, dst := pt }], ref := ref }))
+      | .classT d, some _ => pure (some (.std { src := src, steps := [{ conv := .derivedToBase d x (env.above x), src := src, dst := pt }], ref := ref }))
       | _, _ => user x r ref
   | _ => pure ((stdSteps env pt r).map fun st => .std { src := src, steps := st, ref := ref })
 
@@ -1339,8 +1378,8 @@ def icsRefWith (user : UserConvs) (env : Env) (c : Bool) (t : Ty) (r : R) (rv : 
     if Overload.qualConv (.ptr r.const s) (.ptr c t) then
       some (if s == t then [] else [{ conv := .qual, src := s, dst := t }])
     else match s, t, env.baseSteps s t with
-      | .classT d, .classT b, some n =>
-        if c || !r.const then some [{ conv := .derivedToBase d b n, src := s, dst := t }] else none
+      | .classT d, .classT b, some _ =>
+        if c || !r.const then some [{ conv := .derivedToBase d b (env.above b), src := s, dst := t }] else none
       | _, _, _ => none
   match direct with
   | some steps =>
@@ -1470,7 +1509,7 @@ def copyFrom (env : Env) (id : ClassId) (r : R) (direct : Bool) : Except Err TEx
 /-- Whether two classes are one a base class of the other, between which the subset does not
 convert yet. -/
 def Env.related (env : Env) : Ty → Ty → Bool
-  | .classT a, .classT b => a != b && ((env.steps a b).isSome || (env.steps b a).isSome)
+  | .classT a, .classT b => a != b && (env.reaches a b || env.reaches b a)
   | .ptr _ a, .ptr _ b => env.related a b
   | _, _ => false
 
@@ -1491,10 +1530,12 @@ def convertStd (env : Env) (to : Ty) (r : R) : Except Err TExpr :=
     if ptrCompatible tc tt fc ft then .ok r'.e
     else match env.baseSteps ft tt, ft, tt with
       -- [conv.ptr]/3: to a pointer to an accessible base class, with the qualification ([conv.qual])
-      | some n, .classT d, .classT b =>
+      | some _, .classT d, .classT b =>
         if !(tc || !fc) then err env s!"cannot convert {r'.ty.describe} to {to.describe}"
-        else if !env.baseOk b d then err env "the base class is inaccessible here"
-        else .ok (.upcast d n r'.e)
+        else do
+          let p ← env.basePath d b
+          if !env.baseOk b d then err env "the base class is inaccessible here"
+          else .ok (.upcast d p r'.e)
       | _, _, _ => err env s!"cannot convert {r'.ty.describe} to {to.describe}"
   | .ptr _ _, .basic .nullptrT => .ok .nullPtr                      -- [conv.ptr]/1
   -- [conv.qual] for a pointer to member; [conv.mem]/1: a null pointer constant
@@ -1720,7 +1761,7 @@ def icsObject (env : Env) (x : ClassId) (c : Bool) (rq : Option Bool) (obj : R) 
   match obj.ty with
   | .classT d =>
     let steps : Option (List Overload.Step) :=
-      if d == x then some [] else (env.steps d x).map fun n => [{ conv := .derivedToBase d x n, src := obj.ty, dst := .classT x }]
+      if d == x then some [] else if env.view.derived d x then some [{ conv := .derivedToBase d x (env.above x), src := obj.ty, dst := .classT x }] else none
     let rv := obj.cat != .lvalue
     let binds := match rq with
       | none => true
@@ -1870,13 +1911,15 @@ def binaryOp (env : Env) (op : String) (l r : R) : Except Err R := do
     -- [expr.type]/4: for pointers to a class and to a class derived from it, the composite pointer
     -- type points to the base class ([conv.ptr]/3)
     match env.baseSteps rt lt, env.baseSteps lt rt, cmpOp op with
-    | some n, _, some c => match rt, lt with
-      | .classT d, .classT b =>
+    | some _, _, some c => match rt, lt with
+      | .classT d, .classT b => do
+        let n ← env.basePath d b
         if env.baseOk b d then pure (prInt .bool (.ptrCmp c l.e (.upcast d n r.e) .unset))
         else err env "the base class is inaccessible here"
       | _, _ => err env s!"invalid operands to '{op}'"
-    | _, some n, some c => match lt, rt with
-      | .classT d, .classT b =>
+    | _, some _, some c => match lt, rt with
+      | .classT d, .classT b => do
+        let n ← env.basePath d b
         if env.baseOk b d then pure (prInt .bool (.ptrCmp c (.upcast d n l.e) r.e .unset))
         else err env "the base class is inaccessible here"
       | _, _ => err env s!"invalid operands to '{op}'"
@@ -2169,6 +2212,14 @@ def staticMember (env : Env) (mf : MemberFound) (desig : ClassId) (m : String) :
       | none => pure none
   | none => pure none
 
+/-- [expr.ref]/9: the class of which a non-static member is a direct member is an ambiguous base of
+its designating class. -/
+def memberAmbiguous (n : String) : String := s!"'{n}' is a member of an ambiguous base class of the class it is named in"
+
+/-- [class.access.base]/6: the object expression of a member access does not convert to a pointer to
+the designating class, an ambiguous base of its class. -/
+def designatingAmbiguous (n : String) : String := s!"the class '{n}' is named in is an ambiguous base class of the object's class"
+
 /-- Class member access to a data member ([expr.ref]): the object `obj`, of class `cls`, and the
 member `n` looked up in class `desig`, which is `cls` or, named by a nested-name-specifier, a base
 class of it ([class.member.lookup]). The class is complete, or the access appears in its definition
@@ -2182,7 +2233,6 @@ def memberAccess (env : Env) (obj : R) (cls desig : ClassId) (n : String) : Exce
   -- [basic.lookup.qual.general]/2, /3: the lookup context is the class of `E`, or the class the
   -- nested-name-specifier nominates; the member is the entity of the lookup set
   let some mf ← env.memberLookup desig n | err env (env.noMember desig n)
-  let k := mf.hops
   -- [class.static.general]/1: a static member named by member access; the object expression is
   -- evaluated, its value discarded
   match ← staticMember env mf desig n with
@@ -2194,7 +2244,13 @@ def memberAccess (env : Env) (obj : R) (cls desig : ClassId) (n : String) : Exce
   let (oe, cat) := match obj.cat with
     | .prvalue => (TExpr.temp obj.ty obj.e, Cat.xvalue)
     | c => (obj.e, c)
-  let oe := env.toBase cls ((env.steps cls desig).getD 0 + k) oe
+  -- the object converted to the class of which the member is a direct member: through the designating
+  -- class, an unambiguous base of the object's class ([class.access.base]/6), and from it to the
+  -- member's class, an unambiguous base of the designating class ([expr.ref]/9)
+  let toMember : Except Err TExpr := do
+    let some p1 := env.path? cls desig | err env (designatingAmbiguous n)
+    let some p2 := mf.path | err env (memberAmbiguous n)
+    pure (env.toBase cls (p1 ++ p2) oe)
   -- the member `j` of class `cid` of the object `oe`, of type `ty`, `mc` its own qualification and
   -- `w` its width, declared with access `acc` in class `cid` and designated in class `d` for an
   -- object of class `o`
@@ -2213,11 +2269,11 @@ def memberAccess (env : Env) (obj : R) (cls desig : ClassId) (n : String) : Exce
         | _ => pure { e := .member cid j oe, ty := t, cat := cat, const := c, bit := w }
   match mf.ent with
   | some v => match v.field, v.anonOf with
-    | some (j, none), _ => access oe obj.const mf.decl j v.ty v.const v.bit v.access desig cls
+    | some (j, none), _ => do access (← toMember) obj.const mf.decl j v.ty v.const v.bit v.access desig cls
     | some (j, some _), some (u, jj) => do
       -- [class.union.anon]/1: a member of an anonymous union member, named as a member: the
       -- anonymous union member, with its access, then its member, public in the union
-      let r ← access oe obj.const mf.decl j (.classT u) false none v.access desig cls
+      let r ← access (← toMember) obj.const mf.decl j (.classT u) false none v.access desig cls
       access r.e r.const u jj v.ty v.const v.bit .pub u u
     | _, _ =>
       -- [expr.ref]/8: a member function is only the left operand of a call
@@ -2352,7 +2408,7 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
         | some cls =>
           -- [expr.prim.id.general]/2: a non-static member of a class C named where the current
           -- class is C or a class derived from it is transformed into the member access (*this).n
-          if (env.this?.bind fun (x, _) => env.steps x cls).isSome then
+          if (env.this?.any fun (x, _) => env.reaches x cls) then
             if v.method then err env s!"the member function '{n}' is not called"     -- [expr.ref]/8
             else elabExpr fuel env (.member (.unary "*" .this) n false)
           -- /4: otherwise only a data member in an unevaluated operand, where only its type counts
@@ -2441,7 +2497,7 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
       | none =>
       -- [expr.prim.id.general]/2: in a member function of X, with C X or a base class of X,
       -- `C::m` is (*this).C::m
-      if (env.this?.bind fun (x, _) => env.steps x id).isSome then
+      if (env.this?.any fun (x, _) => env.reaches x id) then
         if mf.ent.any (·.method) then err env s!"the member function '{m}' is not called"   -- [expr.ref]/8
         else elabExpr fuel env (.memberQ (.unary "*" .this) id m false)
       -- [expr.prim.id.general]/4: a non-static data member is named without an object only
@@ -2523,11 +2579,12 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
         match obj.ty, rb.ty with
         | .classT x, .memPtr y mc mt =>
           -- [expr.mptr.oper]/2, /3: the object is of class y or of a class of which y is an
-          -- accessible base class
-          match (if (env.cls? x).isNone then none else env.steps x y) with
+          -- unambiguous and accessible base class
+          match (if (env.cls? x).isNone then none else if env.reaches x y then some () else none) with
           | none => if (env.cls? x).isNone then err env "the class is incomplete here"
                     else err env "the pointer to member is of another class"
-          | some k =>
+          | some _ =>
+          let some k := env.path? x y | err env "the class of the pointer to member is an ambiguous base class"
           if !env.baseOk y x then err env "the class of the pointer to member is an inaccessible base class"
           else
             -- [expr.mptr.oper]/2, /6: the object expression is a glvalue, a prvalue being
@@ -2673,10 +2730,12 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
           -- [expr.cond]/7.3, [expr.type]/4: the composite pointer type of pointers to a class and
           -- to a class derived from it points to the base class
           else match env.baseSteps t1 t2, env.baseSteps t2 t1, t1, t2 with
-            | some n, _, .classT d, .classT b =>
+            | some _, _, .classT d, .classT b => do
+              let n ← env.basePath d b
               if env.baseOk b d then pure { e := .cond false cc (.upcast d n pa.e) pb.e, ty := .ptr (c1 || c2) t2, cat := .prvalue }
               else err env "the base class is inaccessible here"
-            | _, some n, .classT b, .classT d =>
+            | _, some _, .classT b, .classT d => do
+              let n ← env.basePath d b
               if env.baseOk b d then pure { e := .cond false cc pa.e (.upcast d n pb.e), ty := .ptr (c1 || c2) t1, cat := .prvalue }
               else err env "the base class is inaccessible here"
             | _, _, _, _ =>
@@ -2811,7 +2870,11 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
               let oe := match o.cat with
                 | .prvalue => TExpr.temp o.ty o.e
                 | _ => o.e
-              let oe := env.toBase oc ((env.steps oc ci.id).getD 0) oe
+              -- [class.access.base]/6, [expr.ref]/9: through the designating class, an unambiguous base
+              -- of the object's class, to the member function's class, an unambiguous base of it
+              let some p1 := env.path? oc desig | return ← err env (designatingAmbiguous n)
+              let some p2 := env.path? desig ci.id | return ← err env (memberAmbiguous n)
+              let oe := env.toBase oc (p1 ++ p2) oe
               let vs ← (args.zip m.params).mapM fun (a, pt) => elabArg fuel env pt a
               -- [expr.call]/2: a call of a virtual function is a virtual call unless the id-expression
               -- is a qualified-id ([class.virtual]/16), `E.C::f()` or `C::f()`, the latter `(*this).C::f()`
@@ -2827,7 +2890,7 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
           -- [over.call.func]/3: the implied object argument is (*this) where the current class is the
           -- designating class or derived from it, else a contrived object
           let self : Option (R × ClassId) := env.this?.bind fun (x, c) =>
-            (env.steps x desig).map fun _ => ({ e := .deref .thisPtr, ty := .classT x, cat := .lvalue, const := c }, x)
+            if env.reaches x desig then some ({ e := .deref .thisPtr, ty := .classT x, cat := .lvalue, const := c }, x) else none
           memberCall ci desig n set self false
       | none =>
       match f with
@@ -2844,8 +2907,8 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
         | .classT id =>
           if (env.cls? id).isNone then return ← err env (incompleteCall env id)   -- [expr.ref]/5
           let desig := match f with | .memberQ _ q _ _ => q | _ => id
-          let some _ := env.steps id desig | err env s!"'{n}' is not a member of the object's class"
-          match env.lookupMember desig n with
+          if !env.reaches id desig then return ← err env s!"'{n}' is not a member of the object's class"
+          match ← env.memberLookup desig n with
           | none => err env s!"no member named '{n}'"
           | some mf =>
             match env.cls? mf.decl with
@@ -2933,25 +2996,33 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
         else err env "a cast cannot remove const here"
       | .ptr tc tt, .ptr fc ft =>
         match env.baseSteps tt ft, env.baseSteps ft tt, tt, ft with
-        -- [expr.static.cast]/11: to a pointer to a derived class, with at least the qualification
-        | some n, _, .classT d, .classT b =>
+        -- [expr.static.cast]/10: to a pointer to a derived class, with at least the qualification;
+        -- ill-formed without a valid conversion from a pointer to the derived class to a pointer to
+        -- the base class ([conv.ptr]/3: an ambiguous or an inaccessible base)
+        | some _, _, .classT d, .classT b =>
           if !(tc || !fc) then err env "a cast cannot remove const here"
-          else if !anyAcc && !env.baseOk b d then err env "the base class is inaccessible here"
-          else pure { e := .downcast d n pr.e, ty := to, cat := .prvalue }
+          else do
+            let n ← env.basePath d b
+            if !anyAcc && !env.baseOk b d then err env "the base class is inaccessible here"
+            else pure { e := .downcast d n pr.e, ty := to, cat := .prvalue }
         -- [conv.ptr]/3: to a pointer to a base class
-        | _, some n, .classT b, .classT d =>
+        | _, some _, .classT b, .classT d =>
           if !(tc || !fc) then err env "a cast cannot remove const here"
-          else if !anyAcc && !env.baseOk b d then err env "the base class is inaccessible here"
-          else pure { e := .upcast d n pr.e, ty := to, cat := .prvalue }
+          else do
+            let n ← env.basePath d b
+            if !anyAcc && !env.baseOk b d then err env "the base class is inaccessible here"
+            else pure { e := .upcast d n pr.e, ty := to, cat := .prvalue }
         | _, _, _, _ => byDirect
       | .ref c t, _ =>
         match env.baseSteps t r.ty, t, r.ty with
         -- [expr.static.cast]/2: an lvalue of a base class to a reference to a derived class
-        | some n, .classT d, .classT b =>
+        | some _, .classT d, .classT b =>
           if r.cat != .lvalue then err env "this cast to a reference type is not in the reference yet"
           else if r.const && !c then err env "a cast cannot remove const here"
-          else if !anyAcc && !env.baseOk b d then err env "the base class is inaccessible here"
-          else pure { e := .deref (.downcast d n (.addr r.e)), ty := t, cat := .lvalue, const := c }
+          else do
+            let n ← env.basePath d b
+            if !anyAcc && !env.baseOk b d then err env "the base class is inaccessible here"
+            else pure { e := .deref (.downcast d n (.addr r.e)), ty := t, cat := .lvalue, const := c }
         | _, _, _ => do
           -- [expr.static.cast]/4: as `T t(E)`, for a reference bound directly to an lvalue of the
           -- type or of a class derived from it
@@ -3004,7 +3075,7 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
       match obj.ty, e with
       | .classT id, .memberQ _ q _ _ =>
         -- the nested-name-specifier designates the class or a base class of it
-        if (env.steps id q).isNone then err env s!"'{n}' is not a member of the object's class"
+        if !env.reaches id q then err env s!"'{n}' is not a member of the object's class"
         else memberAccess env obj id q n
       | .classT id, _ => memberAccess env obj id id n
       | _, _ => err env s!"the operand of '{if arrow then "->" else "."}' does not have class type"
@@ -3388,11 +3459,12 @@ def initDesig (fuel : Nat) (env : Env) (ci : ClassInfo) (path : List Nat) (next 
     | _ :: _ => err env "an initializer-clause without a designator appertains to no base class"
 /-- A designated-initializer-list for the aggregate class `ci` ([dcl.init.aggr]/4): the
 initializer-clauses of its initializer-list, before the designated ones, each appertain to a base
-class subobject, so the subset allows one, for the base class itself; a designator names a
-non-static data member of the class, or of a base class through aggregate bases, whose associated
-element is the base class subobject. The base class subobject is then initialized from its
-clause, or copy-initialized from the designated-initializer-list of the designators associated
-with it (/5), not from both; its associated elements come first ([dcl.init.list]/3.1). -/
+class subobject, in order, so the subset allows one for each base class itself; a designator names a
+non-static data member of the class, or of a base class through aggregate bases, by a lookup set
+with one subobject, whose associated element is the direct base class subobject on its path
+([dcl.init.aggr]/3). Each base class subobject is then initialized from its clause, or
+copy-initialized from the designated-initializer-list of the designators associated with it (/5),
+not from both; the associated elements are in non-decreasing element order ([dcl.init.list]/3.1). -/
 def initDesigList (fuel : Nat) (env : Env) (ci : ClassInfo) (path : List Nat) (cs : List Init) : Except Err Inits :=
   match fuel with
   | 0 => err env "initializer too long"
@@ -3401,25 +3473,47 @@ def initDesigList (fuel : Nat) (env : Env) (ci : ClassInfo) (path : List Nat) (c
     let rest := cs.drop pre.length
     -- [dcl.init.general]/1: designated-initializer-list
     if rest.any (!isDesig ·) then return ← err env "an initializer-clause without a designator follows a designator"
-    match ci.base with
-    | none =>
+    let nb := ci.bases.length
+    if nb == 0 then
       if !pre.isEmpty then err env "an initializer-clause without a designator appertains to no base class"
       else initDesig fuel env ci path 0 rest
-    | some (b, _) =>
-      let some bi := env.cls? b | err env "internal: the base class"
-      -- [dcl.init.aggr]/3.1: a designator whose lookup set in the class is not in the class's own
-      -- scope names a member of a base class ([class.member.lookup]/5)
-      let inBase (c : Init) : Bool := match c with
-        | .desig n _ => ((env.lookupMember ci.id n).map (·.decl != ci.id)).getD true
-        | _ => false
-      let bcs := rest.takeWhile inBase
-      let own := rest.drop bcs.length
-      if own.any inBase then return ← err env "a designator of a member of the base class follows one of a member of the class"
-      let bt : Ty := .classT b
-      let baseInits ← match pre, bcs with
-        | [], [] => dmiInits.memberDefault env 1000 ci path 0 true
-        | [], _ => initBraced fuel env bt (path ++ [0]) bcs
-        | [c], [] => do
+    else
+      -- [dcl.init.aggr]/3.1, /4: a designator whose lookup set in the class is not in the class's own
+      -- scope names a member of a base class ([class.member.lookup]/5), with one subobject, whose
+      -- associated element is the direct base class subobject on its path; one the lookup does not
+      -- find is left to the first base class to diagnose
+      let assoc (c : Init) : Except Err (Option Nat) := match c with
+        | .desig n _ => match env.lookupMember ci.id n with
+          | some mf =>
+            if mf.decl == ci.id then pure none
+            else match mf.path with
+              | some (j :: _) => pure (some j)
+              | _ => err env s!"the designator '.{n}' names a member of more than one base class subobject"
+          | none =>
+            if (Lookup.classifyAt env.log env.point env.access (.member ci.id) n).ambiguous then err env (Lookup.ambiguousMessage n)
+            else pure (some 0)
+        | _ => pure none
+      let as ← rest.mapM assoc
+      let nbcs := (as.takeWhile (·.isSome)).length
+      let bcs := rest.zip (as.take nbcs |>.map (·.getD 0))
+      let own := rest.drop nbcs
+      if (as.drop nbcs).any (·.isSome) then return ← err env "a designator of a member of the base class follows one of a member of the class"
+      -- [dcl.init.list]/3.1: the associated elements in non-decreasing order
+      let rec ordered : List (Init × Nat) → Except Err Unit
+        | (_, j) :: rest@((.desig n _, k) :: _) =>
+          if k < j then err env s!"the designator '.{n}' is out of order or repeated" else ordered rest
+        | _ => pure ()
+      ordered bcs
+      if pre.length > nb then return ← err env "more initializer-clauses without a designator than base classes"
+      let baseInits ← (List.range nb).flatMapM fun j => do
+        let some (b, _) := ci.bases[j]? | err env "internal: the base class"
+        let some bi := env.cls? b | err env "internal: the base class"
+        let bt : Ty := .classT b
+        let mine := (bcs.filter (·.2 == j)).map (·.1)
+        match pre[j]?, mine with
+        | none, [] => dmiInits.memberDefault env 1000 ci path j true
+        | none, _ => initBraced fuel env bt (path ++ [j]) mine
+        | some c, [] => do
           -- the clause appertains to the base class subobject itself (/15)
           match c with
           | .expr e =>
@@ -3427,10 +3521,9 @@ def initDesigList (fuel : Nat) (env : Env) (ci : ClassInfo) (path : List Nat) (c
             if bi.aggregate && !bi.members.isEmpty && (rvalue r).ty != bt && (env.baseSteps (rvalue r).ty bt).isNone then
               return ← err env "the initializer-clause appertains to a member of the base class, not to a base class subobject"
           | _ => pure ()
-          pure (← initElided fuel env bt (path ++ [0]) [c]).1
-        | [_], _ => err env "the base class subobject is initialized both by an initializer-clause and by designators"
-        | _, _ => err env "more initializer-clauses without a designator than base classes"
-      pure (baseInits ++ (← initDesig fuel env ci path 1 own))
+          pure (← initElided fuel env bt (path ++ [j]) [c]).1
+        | some _, _ => err env "the base class subobject is initialized both by an initializer-clause and by designators"
+      pure (baseInits ++ (← initDesig fuel env ci path nb own))
 /-- A member named by a designator, initialized with its brace-or-equal-initializer
 ([dcl.init.aggr]/5): `= e` copy-initializes it, with no brace elision, and narrowing is
 ill-formed; a braced list list-initializes it. -/
@@ -3563,7 +3656,7 @@ same subobject of an object that stands in its place. -/
 def rootTemp : TExpr → Option (Ty × TExpr × (TExpr → TExpr))
   | .temp ty v => some (ty, v, id)
   | .member c k e => (rootTemp e).map fun (ty, v, w) => (ty, v, fun x => .member c k (w x))
-  | .base c e => (rootTemp e).map fun (ty, v, w) => (ty, v, fun x => .base c (w x))
+  | .base c k e => (rootTemp e).map fun (ty, v, w) => (ty, v, fun x => .base c k (w x))
   | .deref (.index et false (.decay e) i) =>
     (rootTemp e).map fun (ty, v, w) => (ty, v, fun x => .deref (.index et false (.decay (w x)) i))
   | _ => none
@@ -4001,8 +4094,8 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
   -- [class.static.data]/2: not in a local or unnamed class
   if allData.any (·.static) && (env.level > 0 || d.name == "") then
     return ← err env "a local or unnamed class cannot have a static data member"
-  -- [class.derived.general]/2: the base class is a complete class
-  if let some (b, _) := d.base then
+  -- [class.derived.general]/2: each base class is a complete class
+  for (b, _) in d.bases do
     if (env.cls? b).isNone then return ← err env "the base class is incomplete here"
   -- the members in declaration order, with the nested classes and enumerations among them; a name
   -- in the member-specification denotes a member declared before it ([class.member.lookup]/3), its
@@ -4028,11 +4121,11 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
     | n :: ns => if seen.contains n then err env s!"duplicate member '{n}'" else dupAnon (n :: seen) ns
   dupAnon (allData.filterMap (fun m => if m.name == "" then none else some m.name) ++ d.methods.map (·.name) ++
     others.map (·.1)) (anonNames.map (·.1))
-  -- the base class subobject is the first subobject ([class.derived.general]/2)
-  let d := { d with members := (match d.base with
-    | some (b, a) => [({ name := "", const := false, ty := .classT b, access := a, line := d.line, base := true } : MemberDecl)]
-    | none => []) ++ d.members }
-  let widths := (d.base.map fun _ => none).toList ++ (fields.filter (·.named)).map (·.width)
+  -- the base class subobjects are the first subobjects, in the order of the base-specifiers
+  -- ([class.derived.general]/2)
+  let d := { d with members := d.bases.map (fun (b, a) =>
+      ({ name := "", const := false, ty := .classT b, access := a, line := d.line, base := true } : MemberDecl)) ++ d.members }
+  let widths := d.bases.map (fun _ => none) ++ (fields.filter (·.named)).map (·.width)
   if d.isUnion then
     -- [class.union.general]/4: no member of reference type
     if d.members.any (fun m => match m.ty with | .ref .. => true | _ => false) then
@@ -4096,9 +4189,12 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
   let methods ← checkM [] (withFn.filter fun (m, _) => !m.ctor && !m.dtor && m.name != "operator=")
   -- [class.virtual]/2: the virtual functions of the base classes, each with its final overrider in
   -- the base class
-  let baseVirtuals : List Virtual := match d.base with
-    | some (b, _) => ((env.cls? b).map (·.virtuals)).getD []
-    | none => []
+  -- [I] not in the reference yet: a class with more than one base class that is polymorphic or has a
+  -- polymorphic base class (final overriders per base class subobject, several virtual table pointers)
+  if d.bases.length > 1 && (d.methods.any (·.virt) ||
+      d.bases.any fun (b, _) => ((env.cls? b).map (!·.virtuals.isEmpty)).getD false) then
+    return ← err env "virtual functions with more than one base class are not in the reference yet"
+  let baseVirtuals : List Virtual := d.bases.flatMap fun (b, _) => ((env.cls? b).map (·.virtuals)).getD []
   -- [class.virtual]/2: a member function that corresponds to a virtual function `v` of a base class
   -- ([basic.scope.scope]/4) overrides it, whether or not `v` is visible (/3); [I] the object
   -- parameters, `cv B&` and `cv D&`, are compared as `Fun.same` compares those of two declarations
@@ -4123,9 +4219,10 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
     if x != d.id && !Lookup.isComplete env.log mpoint x then
       return ← err env s!"the class in the return type of '{m.name}' is incomplete at its declaration"
     let cenv := env.memberCtx d.id
-    match cenv.steps x y with
-    | some _ => if cenv.baseOk y x then pure () else err env s!"the class in the return type of the function '{m.name}' overrides is an inaccessible base class"
-    | none => err env s!"the return type of '{m.name}' is not covariant with that of the function it overrides"
+    if !cenv.reaches x y then err env s!"the return type of '{m.name}' is not covariant with that of the function it overrides"
+    else if (cenv.path? x y).isNone then err env s!"the class in the return type of the function '{m.name}' overrides is an ambiguous base class"
+    else if cenv.baseOk y x then pure ()
+    else err env s!"the class in the return type of the function '{m.name}' overrides is an inaccessible base class"
   -- which virtual functions of the base classes each member function overrides, and the checks
   -- overriding makes; a function that overrides one is virtual (/1)
   let methods ← (methods.zip methodDefs).mapM fun (m, md) => do
@@ -4211,7 +4308,9 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
   let sameAccess := match own with
     | [] => true
     | m :: _ => own.all (·.access == m.access)
-  let baseInfos := (match d.base with | some (b, _) => env.view.chain 1000 b | none => []).filterMap env.cls?
+  let baseInfos := (d.bases.flatMap fun (b, _) => env.view.closure b).eraseDups.filterMap env.cls?
+  -- the classes of its base class subobjects, one for each ([class.mi]/4)
+  let baseSubs := d.bases.flatMap fun (b, _) => env.view.lattice 1000 b
   let rec mset (fuel : Nat) (t : Ty) : List Ty :=
     match fuel with
     | 0 => []
@@ -4233,6 +4332,8 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
   let standard := !poly && sameAccess && ms.all (fun m =>
     !isRef m.ty && ((elemCls m.ty).map (·.layout.standardLayout)).getD true) &&
     ((if fields.isEmpty then 0 else 1) + (baseInfos.filter (·.ownFields)).length ≤ 1) &&
+    -- at most one base class subobject of any given type
+    baseSubs.length == baseSubs.eraseDups.length &&
     !baseInfos.any (fun bi => mOfS.contains (.classT bi.id))
   -- [dcl.init.aggr]/1: no user-declared constructors, and no virtual functions
   let aggregate := !userCtors && !poly && ms.all (·.access == .pub)
@@ -4343,7 +4444,7 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
   -- it is trivial if every member's selected operator is
   let memberAssign (move pc : Bool) (m : MemberDecl) : Except Err (Option Bool) :=
     let aenv := { env with access := d.id :: env.access,
-                           subobject := if m.base then (d.base.map fun (b, _) => (b, d.id)) else none }
+                           subobject := (declBase m).map (·, d.id) }
     let mc := m.const || arrayConst m.ty
     match m.ty with
     | .ref .. => pure none
@@ -4425,16 +4526,16 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
   -- non-static data members of one access. A class that is not POD lends its tail padding to the
   -- members of a class derived from it (`classLayout`)
   -- a dynamic class is not POD (Itanium C++ ABI 1.1)
-  let pod := !poly && d.base.isNone && !userInfos.any (·.user) && !userAssigns.any (fun a => a.copy && a.user) && !userDtor &&
+  let pod := !poly && d.bases.isEmpty && !userInfos.any (·.user) && !userAssigns.any (fun a => a.copy && a.user) && !userDtor &&
     !ms.any (·.hasInit) && sameAccess && ms.all fun m => !isRef m.ty && ((elemCls m.ty).map (·.layout.pod)).getD true
   let layout := if d.isUnion then { unionLayout env.target env.layouts d.id fields standard with pod := pod }
-    else classLayout env.target env.layouts d.id fields standard (d.base.map (·.1)) pod poly
+    else classLayout env.target env.layouts d.id fields standard (d.bases.map (·.1)) pod poly
   let info : ClassInfo :=
     { id := d.id, name := d.name, members := ms, methods := methods, ctors := ctors, statics := staticInfos
       outer := d.outer
       userCtors := userCtors, userDefault := userDefault, trivialCopy := trivialCopy
       userDtor := userDtor, trivialDtor := trivialDtor, dtorDeleted := dtorDeleted, dtorAccess := dtorAccess, dtor := dtorFn
-      layout := layout, base := d.base, ownFields := !fields.isEmpty
+      layout := layout, bases := d.bases, ownFields := !fields.isEmpty
       dtorVirtual := dtorVirtual, dtorPure := dtorPure
       -- [class.virtual]/2: the final overrider in the class of each virtual function of a base class
       -- is the class's own function that overrides it, if one does, else its final overrider in the
@@ -4456,9 +4557,9 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
           | _ => none
         (overriderTable baseVirtuals own fun v => own.find? (·.overrides v)).map fun v =>
           if v.overCls != d.id then v
-          else { v with up := (env.steps d.id v.cls).getD 0
+          else { v with up := ((env.path? d.id v.cls).map (·.length)).getD 0
                         retConv := match retClass v.overRet, retClass v.ret with
-                          | some x, some y => if x == y then none else (env.steps x y).map (x, ·)
+                          | some x, some y => if x == y then none else (env.path? x y).map (x, ·)
                           | _, _ => none }
       aggregate := aggregate
       defaultDeleted := defaultDeleted
@@ -4545,7 +4646,7 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
     let es ← d.members.zipIdx.flatMapM fun (m, k) =>
       let mc := m.const || arrayConst m.ty
       let aenv := { env with access := d.id :: env.access, this? := some (d.id, false),
-                             subobject := if m.base then (d.base.map fun (b, _) => (b, d.id)) else none }
+                             subobject := (declBase m).map (·, d.id) }
       elemAssign aenv 100 m.ty (.member d.id k self) (.member d.id k src) mc (mc || pc)
     let tf : TFun := { fn := a.fn, ret := .ref false cty, params := [(pid, .ref pc cty)],
                        body := es.map (TStmt.expr d.line ·) ++ [.ret d.line (some .thisPtr)], line := d.line }
@@ -4600,11 +4701,11 @@ def elabItems (fuel : Nat) (env : Env) (d : ClassDef)
         -- nor an abstract class type, nor an array of one
         if env.abstract t then return ← err env s!"the member '{m.name}' has an abstract class type"
       -- its entity from its point of declaration on ([basic.scope.pdecl]/1), with its place among
-      -- the subobjects of the class: after the base class subobject, the first
+      -- the subobjects of the class: after the base class subobjects, the first
       -- ([class.derived.general]/2), and the members declared before it that are subobjects, which
       -- are the named fields so far (an unnamed bit-field is none, [class.bit]/2); analysis reaches
       -- the point past its event, so a search from there finds it ([class.member.lookup]/3)
-      let k := (if d.base.isSome then 1 else 0) + (fields.filter (·.named)).length
+      let k := d.bases.length + (fields.filter (·.named)).length
       let declared (env : Env) (w : Option Nat) : Env :=
         match m.id with
         | some i => (env.bind (some i) (dataEntity d.id m k w)).past i
@@ -4723,8 +4824,8 @@ def elabDmis (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
         let ci' := { ci with members := ci.members.zipIdx.map fun (mi, j) =>
           if j == k then { mi with dmi := some (inits.getD []), dmiTemp := inits.isNone } else mi }
         go { env with classes := env.classes.map fun c => if c.id == d.id then ci' else c } (k + 1) rest
-  -- the base class subobject is member 0
-  go env (if d.base.isSome then 1 else 0) (classItems d.members d.nested 0)
+  -- the base class subobjects are the first members
+  go env d.bases.length (classItems d.members d.nested 0)
 
 /-- The value of a case label: a converted constant expression of the adjusted type of
 the switch condition ([stmt.switch]/2), so it must fit that type. -/
@@ -4799,9 +4900,13 @@ def ctorInitsOf (env : Env) (ci : ClassInfo) (mis : List MemInit) : Except Err I
   -- [class.base.init]/2, /6: a mem-initializer-id that names a type names the class itself, for a
   -- delegating constructor, or its direct base class
   let named (mi : MemInit) : Bool := mi.ty == some (.classT ci.id)
-  let isBase (mi : MemInit) : Bool := match ci.base, mi.ty with
-    | some (b, _), some t => t == .classT b
-    | _, _ => false
+  -- /2, /3: a mem-initializer-id that names a type names a direct base class by any
+  -- class-or-decltype that denotes it, also one that is an indirect base class as well
+  -- ([class.mi]/3, note): the index of its base-specifier, which is that of its subobject
+  let baseOf (mi : MemInit) : Option Nat := match mi.ty with
+    | some t => ci.bases.findIdx? fun (b, _) => t == .classT b
+    | none => none
+  let isBase (mi : MemInit) : Bool := (baseOf mi).isSome
   -- /2: a mem-initializer-id that is not a type names the entity of the declarations its lookup
   -- found (`MemInit.ref`): a non-static data member of the class itself, its index among the
   -- subobjects, and for a member of an anonymous union member, a variant member of the class
@@ -4821,7 +4926,7 @@ def ctorInitsOf (env : Env) (ci : ClassInfo) (mis : List MemInit) : Except Err I
   -- subobject of class type (the base class subobject's for `*this`, [class.protected]/1)
   for m in ci.members do
     if !m.anon then
-      let senv : Env := { env with subobject := if m.base then (ci.base.map fun (b, _) => (b, ci.id)) else none }
+      let senv : Env := { env with subobject := m.baseCls.map (·, ci.id) }
       senv.dtorCheck m.ty
   for mi in mis do
     let env := { env with line := mi.line }
@@ -4831,7 +4936,7 @@ def ctorInitsOf (env : Env) (ci : ClassInfo) (mis : List MemInit) : Except Err I
     match mi.ty with
     | some _ =>
       if !isBase mi then return ← err env s!"'{mi.name}' is not a direct base class of the class"
-      if (mis.filter isBase).length > 1 then return ← err env "the base class is initialized twice"
+      if (mis.filter fun o => baseOf o == baseOf mi).length > 1 then return ← err env "the base class is initialized twice"
     | none =>
       let some f := fieldOf mi | return ← err env s!"'{mi.name}' is not a member of the class"
       if (mis.filter fun o => o.ty.isNone && o.name == mi.name).length > 1 then
@@ -4843,12 +4948,12 @@ def ctorInitsOf (env : Env) (ci : ClassInfo) (mis : List MemInit) : Except Err I
     -- the subobject a mem-initializer designates: the base class subobject, the member `k`, or the
     -- member `j` of the anonymous union member `k`, which /15 initializes at the place of `k`
     let found : Option (MemInit × List Nat) :=
-      if m.base then (mis.find? isBase).map (·, [k])
+      if m.base then (mis.find? (baseOf · == some k)).map (·, [k])
       else mis.findSome? fun mi => (fieldOf mi).bind fun (k', j) => if k' == k then some (mi, k :: j.toList) else none
     match found with
     | some (mi, path) => do
       -- the base class subobject is initialized by this constructor of the derived class
-      let sub := if m.base then ci.base.map fun (b, _) => (b, ci.id) else none
+      let sub := m.baseCls.map (·, ci.id)
       let ty ← match path, m.ty with
         | [_, j], .classT u => match (env.cls? u).bind (·.members[j]?) with
           | some um => pure um.ty
@@ -5412,7 +5517,7 @@ def elabDecl (env : Env) (prog : Program) (d : TopDecl) (log : Lookup.Log) : Exc
 def _root_.Cxx.TExpr.kids : TExpr → List TExpr
   | .load _ a | .decay a | .intConv _ a | .ptrToBool a | .floatConv _ _ a | .fneg _ a | .neg _ a
   | .bitNot _ a | .logNot a | .deref a | .addr a | .enumConv _ _ a | .temp _ a | .member _ _ a
-  | .fromVoid _ a | .inThis _ a | .activate _ a | .base _ a | .upcast _ _ a | .downcast _ _ a => [a]
+  | .fromVoid _ a | .inThis _ a | .activate _ a | .base _ _ a | .upcast _ _ a | .downcast _ _ a => [a]
   | .farith _ _ a b _ | .fcmp _ _ a b _ | .arith _ _ a b _ | .shift _ _ a b | .cmp _ _ a b _ | .ptrAdd _ _ a b _
   | .index _ _ a b | .ptrDiff a b _ | .ptrCmp _ a b _ | .memPtrCmp _ _ a b _ | .logAnd a b | .logOr a b | .assign _ a b
   | .comma a b | .memAccess _ a b | .postIncr _ a b => [a, b]

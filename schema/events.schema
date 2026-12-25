@@ -50,7 +50,7 @@ node Event -- An effect of translation on the state (MODEL.md 2.1); the log only
   decl scope:ScopeId name:String kind:Kind -- A declaration binds `name` in `scope`, at its locus ([basic.scope.pdecl])
   member cls:ClassId access:Access name:String kind:Kind -- A member of class `cls` is declared, with its access ([class.mem.general]/3, [class.access.spec])
   classDecl cls:ClassId name:String isUnion:Bool outer:ClassId? -- A class is declared ([class.pre]/1, [dcl.type.elab]), a member of `outer` ([class.nest])
-  define cls:ClassId base:ClassId? baseAccess:Access isFinal:Bool head:ClassId* -- The definition of a class begins: its base class, `final`, its injected-class-name ([class.pre]/2), and the classes `head` of which its class-head occurs in a member ([class.access.base]/5)
+  define cls:ClassId bases:ClassId* baseAccess:Access* isFinal:Bool head:ClassId* -- The definition of a class begins: its direct base classes in the order of their base-specifiers, with the access of each ([class.derived.general]/1, [class.access.base]/2), `final`, its injected-class-name ([class.pre]/2), and the classes `head` of which its class-head occurs in a member ([class.access.base]/5); the class scope begins after the base-clause ([basic.scope.class]/1), so every search in it sees all of them ([class.member.lookup]/4, note)
   complete cls:ClassId -- The class is complete, at the closing brace of its class-specifier ([class.mem.general]/8)
   enumComplete enm:EnumId -- The enumeration is complete: after its enum-base if its underlying type is fixed, else at the closing brace of its enum-specifier ([dcl.enum]/6)
 

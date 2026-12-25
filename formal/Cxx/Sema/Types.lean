@@ -158,8 +158,12 @@ structure ClassLayout where
   /-- A union ([class.union.general]): its members overlap at offset 0, and its first cell is
   not a scalar but the record of which member is active (/2), of the union's own type. -/
   isUnion : Bool := false
-  /-- Its first member is the base class subobject ([class.derived.general]/2). -/
+  /-- Its first members are base class subobjects ([class.derived.general]/2), `bases` of them. -/
   hasBase : Bool := false
+  bases : Nat := 0
+  /-- Its primary base class (Itanium C++ ABI 2.4 I), by its index among the bases: the first
+  dynamic one of a dynamic class, at offset 0, whose virtual table pointer it shares. -/
+  primary : Option Nat := none
   /-- Empty in the sense of the Itanium C++ ABI: no non-static data member, no unnamed bit-field of
   nonzero width, and no base class that is not empty. -/
   empty : Bool := false
@@ -335,43 +339,62 @@ def bitsStep (L : Layouts) (acc : List (Option (Nat × Nat)) × Option Nat × Bo
       let r := if inRun then rep.getD cells.length else cells.length
       (cells ++ [some (w, r)], some r, true)
 
-/-- The layout of a class from its base class, if it has one, and its non-static data members and
-unnamed bit-fields, in declaration order ([class.mem.general]/24, [class.bit]/1); the size is
-rounded up to the alignment, and a class without members has size 1 ([class.pre]/7, note;
-[expr.sizeof]/2). Policy (target, the Itanium C++ ABI, implementation-defined: the order of base
-class subobjects is unspecified, [class.derived.general]/5, and when an object has zero size
-implementation-defined, [intro.object]/10): the base class subobject is at offset 0; an empty one
-takes no space, so the members start at offset 0, and otherwise they start at its data size, in
-the tail padding of a base class that is not POD for the purpose of layout. The class's size covers
-the base class subobject's. A `dynamic` class (Itanium C++ ABI 2.4) whose base is dynamic shares
-the virtual table pointer of that base, its primary base, at offset 0; one without a primary base
-has a pointer of its own there (size and alignment 8), and its base class subobject, if it has one,
-goes at offset 0 if it is empty and otherwise at the next offset after the pointer aligned for it. -/
+/-- One base class placed after those before it (Itanium C++ ABI 2.4 II): (the data size so far,
+the alignment so far, the size so far, the empty class subobjects placed so far, and the offset of
+each base placed, by its index). A base that is not empty goes at the data size, aligned for it,
+moved on by its alignment while one of its empty class subobjects would be at the address of
+another of the same class, and extends the data size to its end, its non-virtual size (`dsize`,
+which for a class that is POD for the purpose of layout is its size); an empty base goes at offset
+0 unless that conflicts so, and then as one that is not empty, and extends neither. -/
+def baseStep (L : Layouts) (acc : Nat × Nat × Nat × List (Nat × Lookup.ClassId) × List (Nat × Nat)) (kb : Nat × Lookup.ClassId) :
+    Nat × Nat × Nat × List (Nat × Lookup.ClassId) × List (Nat × Nat) :=
+  let (ds, al, sz, emp, offs) := acc
+  match L.cls? kb.2 with
+  | none => acc
+  | some b =>
+    let conflicts (o : Nat) := b.empties.any fun (m, c) => emp.contains (o + m, c)
+    let o := if b.empty && !conflicts 0 then 0 else avoidEmpty emp b.empties b.align (emp.length + 1) (alignUp ds b.align)
+    let emp := emp ++ b.empties.map fun (m, c) => (o + m, c)
+    if b.empty then (ds, max al b.align, max sz (o + b.size), emp, offs ++ [(kb.1, o)])
+    else (o + b.dsize, max al b.align, max sz (o + b.dsize), emp, offs ++ [(kb.1, o)])
+
+/-- The layout of a class from its direct base classes, in the order of their base-specifiers, and
+its non-static data members and unnamed bit-fields, in declaration order ([class.mem.general]/24,
+[class.bit]/1); the size is rounded up to the alignment, and a class without members has size 1
+([class.pre]/7, note; [expr.sizeof]/2). Policy (target, the Itanium C++ ABI 2.4,
+implementation-defined: the order of base class subobjects is unspecified,
+[class.derived.general]/5, and when an object has zero size implementation-defined,
+[intro.object]/10): a `dynamic` class whose first dynamic base, its primary base, shares that
+base's virtual table pointer, and a dynamic class without one has a pointer of its own at offset 0
+(size and alignment 8); the primary base goes first, at offset 0, then the other bases in
+declaration order (`baseStep`): an empty base takes no space and goes at offset 0 unless a
+subobject of its type is already there, and one that is not empty at the data size so far, so in
+the tail padding of a base before it that is not POD for the purpose of layout; then the members,
+from the data size. The class's size covers its base class subobjects'. -/
 def classLayout (t : Target) (L : Layouts) (id : Lookup.ClassId) (fields : List Field) (standardLayout : Bool)
-    (base : Option Lookup.ClassId := none) (pod : Bool := true) (dynamic : Bool := false) : ClassLayout :=
-  let bl := base.bind L.cls?
-  let vptr := dynamic && !((bl.map (·.dynamic)).getD false)
-  -- the offset of the base class subobject
-  let bo := match bl with
-    | some b => if vptr && !b.empty then alignUp 8 b.align else 0
-    | none => 0
-  let start : Nat × Nat × List Nat × List (Nat × Lookup.ClassId) := match bl with
-    | some b =>
-      if vptr then ((if b.empty then 8 else bo + b.dsize) * 8, max b.align 8, [], b.empties.map fun (o, c) => (o + bo, c))
-      else (if b.empty then 0 else b.dsize * 8, max b.align 1, [], b.empties)
-    | none => if vptr then (64, 8, [], []) else (0, 1, [], [])
-  let (fin, al, offs, emp) := fields.foldl (fieldStep t L) start
+    (bases : List Lookup.ClassId := []) (pod : Bool := true) (dynamic : Bool := false) : ClassLayout :=
+  let primary := if dynamic then bases.findIdx? fun b => ((L.cls? b).map (·.dynamic)).getD false else none
+  let vptr := dynamic && primary.isNone
+  let order := primary.toList ++ (List.range bases.length).filter (some · != primary)
+  let start : Nat × Nat × Nat × List (Nat × Lookup.ClassId) × List (Nat × Nat) :=
+    if vptr then (8, 8, 8, [], []) else (0, 1, 0, [], [])
+  let (ds, al0, sz, emp0, boffs) := (order.filterMap fun k => (bases[k]?).map (k, ·)).foldl (baseStep L) start
+  let (fin, al, offs, emp) := fields.foldl (fieldStep t L) (ds * 8, al0, [], emp0)
   let named := fields.filter (·.named)
-  let baseTy : List Ty := match base with | some b => [.classT b] | none => []
+  let baseTy : List Ty := bases.map .classT
   let members := baseTy ++ named.map (·.ty)
-  let empty := !dynamic && named.isEmpty && fields.all (·.width == some 0) && (bl.map (·.empty)).getD true
-  let size := alignUp (max (max ((fin + 7) / 8) ((bl.map (bo + ·.size)).getD 0)) 1) al
-  { id := id, members := members, offsets := baseTy.map (fun _ => bo) ++ offs, size := size, align := al,
+  let empty := !dynamic && named.isEmpty && fields.all (·.width == some 0) &&
+    bases.all fun b => ((L.cls? b).map (·.empty)).getD true
+  let nv := max ((fin + 7) / 8) sz
+  let size := alignUp (max nv 1) al
+  { id := id, members := members, offsets := (List.range bases.length).map (fun k => (boffs.lookup k).getD 0) ++ offs,
+    size := size, align := al,
     cells := (if vptr then [.classT id] else []) ++ (members.map (L.cellTypes ·)).flatten, standardLayout := standardLayout,
     widths := baseTy.map (fun _ => none) ++ named.map (·.width),
     bits := ((baseTy.map fun bt => ({ ty := bt } : Field)) ++ fields).foldl (bitsStep L)
       ((if vptr then [none] else []), none, false) |>.1,
-    hasBase := base.isSome, empty := empty, pod := pod, dsize := if pod then size else (fin + 7) / 8,
+    hasBase := !bases.isEmpty, bases := bases.length, primary := primary, empty := empty, pod := pod,
+    dsize := if pod then size else nv,
     empties := (if empty then [(0, id)] else []) ++ emp, dynamic := dynamic, vptr := vptr }
 
 /-- The layout of a union ([class.union.general]/3): each member allocated as if it were the

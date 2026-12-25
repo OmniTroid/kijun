@@ -103,7 +103,7 @@ theorem declareClass_extends (st : State) (c : ClassId) (n : String) (u : Bool) 
   · exact extends_refl _
   · exact add_extends _ _
 
-theorem beginDefinition_extends (st : State) (c : ClassId) (b : Option (ClassId × Access)) (f : Bool) :
+theorem beginDefinition_extends (st : State) (c : ClassId) (b : List (ClassId × Access)) (f : Bool) :
     Extends (st.beginDefinition c b f) st := add_extends _ _
 
 theorem complete_extends (st : State) (c : ClassId) : Extends (st.complete c) st := add_extends _ _

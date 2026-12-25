@@ -248,8 +248,9 @@ structure MemberDecl where
   /-- An anonymous union member ([class.union.anon]/1), named "": its type is the unnamed union,
   whose members are named as members of the class. -/
   anon : Bool := false
-  /-- The base class subobject ([class.derived.general]/2), named "", which semantic analysis
-  places first among the class's subobjects; its access is that of the base-specifier. -/
+  /-- A base class subobject ([class.derived.general]/2), named "", which semantic analysis places
+  among the first subobjects of the class, in the order of the base-specifiers; its access is that
+  of its base-specifier. -/
   base : Bool := false
   /-- The event that declares it as a member ([class.mem.general]/3); `none` if it has no name. For
   an anonymous union member, the events that declare its members' names as members of the class
@@ -364,9 +365,9 @@ structure ClassDef where
   outer : Option Lookup.ClassId := none
   /-- Defined with the class-key `union` ([class.union.general]/1). -/
   isUnion : Bool := false
-  /-- Its base-clause ([class.derived.general]/1): the direct base class, the access of the
-  base-specifier ([class.access.base]/2), and the line. The subset has at most one. -/
-  base : Option (Lookup.ClassId × Access) := none
+  /-- Its base-clause ([class.derived.general]/1): the direct base classes in the order of their
+  base-specifiers, each with the access of its base-specifier ([class.access.base]/2). -/
+  bases : List (Lookup.ClassId × Access) := []
   /-- Marked `final` ([class.pre]/1). -/
   final : Bool := false
   /-- The event of its completion, at its closing brace ([class.mem.general]/8). -/

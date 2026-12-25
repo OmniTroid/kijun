@@ -1,6 +1,6 @@
 // expect: exit 255
 // [conv.ptr]/3: a pointer to a derived class converts to a pointer to its base class subobject, the
-// null pointer value to the null pointer value; [expr.static.cast]/11 back; [expr.type]/4: the
+// null pointer value to the null pointer value; [expr.static.cast]/10 back; [expr.type]/4: the
 // composite pointer type of pointers to a base and a derived class points to the base
 struct A { int a = 1; };
 struct B : A { int b = 2; };

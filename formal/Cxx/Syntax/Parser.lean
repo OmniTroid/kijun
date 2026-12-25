@@ -107,6 +107,16 @@ def checkFound (st : State) (ts : List Token) (typeOnly : Bool := false) : Excep
     | _ => pure ()
   | _ => pure ()
 
+/-- [class.member.lookup]/6: an unqualified lookup of the name at the head of the tokens whose search
+in the scope of a class has an invalid declaration set, the merge of the lookup sets of its base
+classes being ambiguous (/5), is ill-formed where its result is used. -/
+def checkAmbiguous (st : State) (ts : List Token) (typeOnly : Bool := false) : Except Err Unit :=
+  match ts with
+  | { tok := .ident n, .. } :: _ =>
+    if (classify { st := st, lookup := if typeOnly then .typeOnly else .unqual } n).ambiguous then fail ts (Lookup.ambiguousMessage n)
+    else pure ()
+  | _ => pure ()
+
 /-- nested-name-specifier ([expr.prim.id.qual]) at an identifier followed by `::`: the first
 name found by a lookup that considers only types ([basic.lookup.qual]/1), each later one a
 member type of the class before it ([class.qual]/1), whose access is checked
@@ -117,7 +127,7 @@ def nestedName (st : State) (ts : List Token) : Except Err (Option (Ty × List T
   | { tok := .ident n, .. } :: { tok := .punct "::", .. } :: rest =>
     match typeOnly st n with
     | some t => do checkFound st ts true; (go t rest).map some
-    | none => .ok none
+    | none => do checkAmbiguous st ts true; .ok none
   | _ => .ok none
 where
   go (t : Ty) : List Token → Except Err (Ty × List Token)
@@ -284,7 +294,13 @@ def declSpecs (st : State) (ts : List Token) (ks : List String) (c : Bool) (name
         | .error e => .error e
         | .ok _ => declSpecs st rest ks c (some t)
       else finish
-    | none => finish
+    | none =>
+      -- no type specifier yet: a name whose lookup set is invalid ([class.member.lookup]/6)
+      if ks.isEmpty && named.isNone then
+        match checkAmbiguous st ts with
+        | .error e => .error e
+        | .ok _ => finish
+      else finish
   | _ => finish
 termination_by ts.length
 decreasing_by all_goals (simp_wf; try simp_all); all_goals omega
@@ -380,7 +396,9 @@ def primary (st : State) (fuel : Nat) : P Expr := fun ts =>
       | .ok (some (.enumT id, { tok := .ident m, .. } :: rest)) => .ok (.qual id m, rest)
       | .ok (some _) => fail ts "expected a member name after '::'"
       | .ok none => fail ts s!"'{n}' is not a class or an enumeration"
-    | { tok := .ident n, .. } :: rest => .ok (.ident n (lookupRef st n), rest)
+    | { tok := .ident n, .. } :: rest => do
+      checkAmbiguous st ts
+      .ok (.ident n (lookupRef st n), rest)
     | { tok := .keyword "this", .. } :: rest => .ok (.this, rest)       -- [expr.prim.this]
     | { tok := .punct "[", .. } :: _ =>
       if startsLambda ts then fail ts "a lambda-expression is not in the reference yet"   -- [expr.prim.lambda]
@@ -1215,12 +1233,10 @@ def memberDeclarators (st : State) (cid : Lookup.ClassId) (fuel : Nat) (c : Bool
         let (_, ts) ← expect ";" ts
         pure ((out, st), ts)
 
-/-- base-clause after the class-head-name ([class.derived.general]/1), at its `:`: the subset has one
-base-specifier, not virtual; its class-or-decltype is found by a type-only lookup (/2). The class
-and the access of the base-specifier, private by default after `class` and public after `struct`
-([class.access.base]/2). -/
-def baseClause (st : State) (isClass : Bool) (ts : List Token) : Except Err ((Lookup.ClassId × Access) × List Token) := do
-  let ts := ts.drop 1
+/-- One base-specifier ([class.derived.general]/1), not virtual in the subset: its class-or-decltype
+is found by a type-only lookup (/2). The class and the access of the base-specifier, private by
+default after `class` and public after `struct` ([class.access.base]/2). -/
+def baseSpecifier (st : State) (isClass : Bool) (ts : List Token) : Except Err ((Lookup.ClassId × Access) × List Token) := do
   let virt1 := isKw "virtual" ts
   let ts := if virt1 then ts.drop 1 else ts
   let (acc, ts) : Option Access × List Token := match ts with
@@ -1237,14 +1253,27 @@ def baseClause (st : State) (isClass : Bool) (ts : List Token) : Except Err ((Lo
     | { tok := .ident n, .. } :: rest =>
       match typeOnly st n with
       | some t => do checkFound st ts true; pure (t, rest)
-      | none => fail ts s!"'{n}' does not name a type"
+      | none => do checkAmbiguous st ts true; fail ts s!"'{n}' does not name a type"
     | { tok := .punct "::", .. } :: _ => fail ts "a name qualified by '::' alone is not in the reference yet"
     | _ => fail ts "expected a base-specifier" : Except Err (Ty × List Token))
   if isPunct "..." ts then fail ts "a pack expansion outside a template"   -- [temp.variadic]/5
-  else if isPunct "," ts then fail ts "multiple base classes are not in the reference yet"
   else match t with
     | .classT b => pure ((b, acc.getD (if isClass then .priv else .pub)), ts)
     | _ => fail ts "a base-specifier does not denote a class"     -- [class.derived.general]/2
+
+/-- base-clause after the class-head-name ([class.derived.general]/1), at its `:`: a
+base-specifier-list, each base-specifier with its own access, whose classes are complete, not
+unions and not `final` ([class.derived.general]/2, [class.union.general]/4, [class.pre]/6), and
+none named twice ([class.mi]/3: by the class, so also through a typedef-name). The bases in the
+order of their base-specifiers. -/
+def baseClause (st : State) (isClass : Bool) (fuel : Nat) (acc : List (Lookup.ClassId × Access)) (ts : List Token) :
+    Except Err (List (Lookup.ClassId × Access) × List Token) := do
+  match fuel with
+  | 0 => fail ts "too many base-specifiers"
+  | fuel + 1 =>
+    let ((b, a), ts) ← baseSpecifier st isClass (ts.drop 1)
+    let acc := acc ++ [(b, a)]
+    if isPunct "," ts then baseClause st isClass fuel acc ts else pure (acc, ts)
 
 def isClassFwd : List Token → Bool
   | _ :: { tok := .ident _, .. } :: { tok := .punct ";", .. } :: _ => true
@@ -1513,12 +1542,18 @@ def classSpec (st : State) (enc : Option (Lookup.ClassId × Access)) (fuel : Nat
   -- the base-clause, its names checked as part of the declaration of the class
   -- ([class.access.general]/5)
   let (baseSpec, ts) ← (if isPunct ":" ts then do
-      let ((b, a), ts) ← baseClause base isClass ts
+      let (bs, ts) ← baseClause base isClass 10000 [] ts
       if isUnion then fail ts "a union has no base classes"   -- [class.union.general]/4
-      else if st.isUnion b then fail ts "a union is not a base class"
-      else if st.isFinal b then fail ts "a class marked final is a base class"   -- [class.pre]/6
-      else pure (some (b, a), ts)
-    else pure (none, ts) : Except Err (Option (Lookup.ClassId × Access) × List Token))
+      let rec check : List (Lookup.ClassId × Access) → List Lookup.ClassId → Except Err Unit
+        | [], _ => pure ()
+        | (b, _) :: rest, seen =>
+          if st.isUnion b then fail ts "a union is not a base class"
+          else if st.isFinal b then fail ts "a class marked final is a base class"   -- [class.pre]/6
+          else if seen.contains b then fail ts "a class is a direct base class more than once"   -- [class.mi]/3
+          else check rest (b :: seen)
+      check bs []
+      pure (bs, ts)
+    else pure ([], ts) : Except Err (List (Lookup.ClassId × Access) × List Token))
   let (_, ts) ← expect "{" ts
   if qualified.isSome && isUnion != st.isUnion id then fail ts "the class-key does not agree with the class" else
   -- its definition begins: its base class, `final`, and its injected-class-name ([class.pre]/2);
@@ -1531,7 +1566,7 @@ def classSpec (st : State) (enc : Option (Lookup.ClassId × Access)) (fuel : Nat
   let scope := scope.complete id
   let p : Pending := { dmis := ms.data.map (·.2), bodies := ms.methods.map (·.2), nested := ms.pending }
   let d : ClassDef := { id := id, name := name, isClass := isClass, members := ms.data.map (·.1), methods := ms.methods.map (·.1),
-                        line := line, nested := ms.nested, isUnion := isUnion, base := baseSpec, final := final,
+                        line := line, nested := ms.nested, isUnion := isUnion, bases := baseSpec, final := final,
                         done := done,
                         outer := match qualified with | some (o, _, _, _) => some o | none => enc.map (·.1) }
   pure ((d, st.after scope, base.after scope, p), ts)
@@ -1875,6 +1910,7 @@ def ctorBody (st : State) (fuel : Nat) (toks : List Token) (endLen : Nat) : Exce
             | none => fail rest0 "the qualified mem-initializer-id does not name a type"
           else do
             checkFound outer (idt :: rest0)
+            checkAmbiguous outer (idt :: rest0)
             pure (n0, typeNamed outer n0, lookupRef outer n0, rest0) : Except Err (String × Option Ty × Ref × List Token))
         let (mi, rest) ← (if isPunct "(" rest then do
             let (args, rest) ← argList st depthLimit [] (rest.drop 1)

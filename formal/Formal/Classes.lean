@@ -133,21 +133,41 @@ theorem fold_align_pos (t : Target) (L : Layouts) :
     apply fold_align_pos t L fs
     exact Nat.le_trans h (fieldStep_align_ge t L cur al offs emp f)
 
+/-- Placing a base class never lowers the alignment (`baseStep`). -/
+theorem baseStep_align_ge (L : Layouts) (acc : Nat × Nat × Nat × List (Nat × Lookup.ClassId) × List (Nat × Nat))
+    (kb : Nat × Lookup.ClassId) : acc.2.1 ≤ (baseStep L acc kb).2.1 := by
+  obtain ⟨ds, al, sz, emp, offs⟩ := acc
+  unfold baseStep
+  cases L.cls? kb.2 with
+  | none => exact Nat.le_refl _
+  | some b =>
+    simp only
+    split <;> exact Nat.le_max_left _ _
+
+theorem fold_bases_align_pos (L : Layouts) :
+    ∀ (bs : List (Nat × Lookup.ClassId)) (acc : Nat × Nat × Nat × List (Nat × Lookup.ClassId) × List (Nat × Nat)),
+      1 ≤ acc.2.1 → 1 ≤ (bs.foldl (baseStep L) acc).2.1
+  | [], _, h => h
+  | b :: bs, acc, h => by
+    simp only [List.foldl]
+    exact fold_bases_align_pos L bs _ (Nat.le_trans h (baseStep_align_ge L acc b))
+
 /-- [class.pre]/7 (note): a complete object of class type has nonzero size. -/
 theorem classLayout_size_pos (t : Target) (L : Layouts) (id : Lookup.ClassId) (fs : List Field) (std : Bool)
-    (base : Option Lookup.ClassId) (pod : Bool) : 1 ≤ (classLayout t L id fs std base pod).size := by
+    (bases : List Lookup.ClassId) (pod : Bool) (dyn : Bool) : 1 ≤ (classLayout t L id fs std bases pod dyn).size := by
   simp only [classLayout]
   exact Nat.le_trans (Nat.le_max_right _ 1) (alignUp_ge _ _)
 
 /-- [expr.sizeof]/2: the size includes the padding for an array of the class: it is a
 multiple of the alignment. -/
 theorem classLayout_size_dvd (t : Target) (L : Layouts) (id : Lookup.ClassId) (fs : List Field) (std : Bool)
-    (base : Option Lookup.ClassId) (pod : Bool) :
-    (classLayout t L id fs std base pod).align ∣ (classLayout t L id fs std base pod).size := by
+    (bases : List Lookup.ClassId) (pod : Bool) (dyn : Bool) :
+    (classLayout t L id fs std bases pod dyn).align ∣ (classLayout t L id fs std bases pod dyn).size := by
   simp only [classLayout]
-  split
-  · exact alignUp_dvd _ _ (fold_align_pos t L fs _ (Nat.le_max_right _ _))
-  · exact alignUp_dvd _ _ (fold_align_pos t L fs _ (Nat.le_refl 1))
+  apply alignUp_dvd
+  apply fold_align_pos
+  apply fold_bases_align_pos
+  split <;> (try split) <;> simp
 
 /-- The order on paths is antisymmetric: if the first difference makes `a` the smaller,
 it makes `b` the larger ([expr.rel]/5 needs the two results to agree). -/

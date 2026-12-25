@@ -211,13 +211,13 @@ struct Machine {
   }
   // Whether class `d` is class `b` or derived from it, by the base classes of the layouts
   // (derivesFrom).
-  bool derivesFrom(lookup::ClassId d, lookup::ClassId b) const {
-    for (u32 fuel = 1000; fuel > 0; fuel--) {
-      if (d == b) return true;
-      const ClassLayout* c = L.cls(d);
-      if (!c || !c->hasBase) return false;
-      d = types[L.member(*c, 0)].cls;
-    }
+  bool derivesFrom(lookup::ClassId d, lookup::ClassId b, u32 fuel = 1000) const {
+    if (fuel == 0) return false;
+    if (d == b) return true;
+    const ClassLayout* c = L.cls(d);
+    if (!c) return false;
+    for (u32 k = 0; k < c->nbases; k++)
+      if (derivesFrom(types[L.member(*c, k)].cls, b, fuel - 1)) return true;
     return false;
   }
   // A new object: zero-initialized ([dcl.init.general]/5) or not initialized.
@@ -383,12 +383,12 @@ struct Machine {
     const ClassLayout* c = L.cls(types[at].cls);
     return c && c->isUnion;
   }
-  // Whether the object at the first `n` steps of `l` is a class with a base class subobject.
-  bool baseAt(const Loc& l, u32 n) const {
+  // The number of base class subobjects of the object at the first `n` steps of `l`, a class.
+  u32 basesAt(const Loc& l, u32 n) const {
     TypeId at = typeAt(allocs[l.alloc].ty, l.path, n);
-    if (types[at].kind != TyKind::Class) return false;
+    if (types[at].kind != TyKind::Class) return 0;
     const ClassLayout* c = L.cls(types[at].cls);
-    return c && c->hasBase;
+    return c ? c->nbases : 0;
   }
   // [class.union.general]/2: an access to a member of a union is to an object within its
   // lifetime only if the member is active ([basic.life]/8); reading the union's record of it is
@@ -795,14 +795,14 @@ struct Machine {
     return true;
   }
   // Whether the subobject `k` of a standard-layout class object of type `ty` is
-  // pointer-interconvertible with it ([basic.compound]/4): its base class subobject and its first
-  // non-static data member, unless that is a bit-field (interKids in Machine.lean).
+  // pointer-interconvertible with it ([basic.compound]/7): each of its base class subobjects and its
+  // first non-static data member, unless that is a bit-field (interKids in Machine.lean).
   bool interKid(TypeId ty, u32 k) const {
     if (!standardLayoutClass(ty)) return false;
     const ClassLayout* c = L.cls(types[ty].cls);
     if (c->isUnion) return false;
-    u32 first = c->hasBase ? 1 : 0;
-    return (c->hasBase && k == 0) || (k == first && first < c->membersN && L.width(*c, first) == 0);
+    u32 first = c->nbases;
+    return k < c->nbases || (k == first && first < c->membersN && L.width(*c, first) == 0);
   }
   // The first object, in the order `interconvertible` in Machine.lean lists them, of type `want`
   // pointer-interconvertible with the one at `l` going down: each member of a union, the first
@@ -824,7 +824,7 @@ struct Machine {
       return false;
     }
     if (!c->standardLayout) return false;
-    for (u32 k = 0; k < c->membersN && k < 2; k++) {
+    for (u32 k = 0; k < c->membersN && k <= c->nbases; k++) {
       if (!interKid(at, k)) continue;
       l.path[l.pathN++] = k;
       if (findInterconvertible(l, root, want, fuel - 1)) return true;
@@ -896,7 +896,7 @@ struct Machine {
       if (a.path[i] != b.path[i]) {
         // not where the members are of a union, nor between a base class subobject, which is
         // not a member, and a member
-        if (unionAt(a, i) || (baseAt(a, i) && (a.path[i] == 0 || b.path[i] == 0))) return false;
+        if (unionAt(a, i) || a.path[i] < basesAt(a, i) || b.path[i] < basesAt(a, i)) return false;
         less = a.path[i] < b.path[i];
         return true;
       }
@@ -1101,7 +1101,7 @@ struct Machine {
           return ub("[dcl.init.ref]/5, [defns.undefined]",
                     "the base class subobject of a glvalue that does not designate an object of the derived class");
         if (l.pathN >= kMaxPath) return internal("subobjects nested too deeply");
-        l.path[l.pathN++] = 0;
+        l.path[l.pathN++] = static_cast<u32>(x.value2);
         return true;
       }
       case TK::MemAccess: {
@@ -1223,15 +1223,15 @@ struct Machine {
         if (types[at].kind != TyKind::Class || types[at].cls != x.cls)
           return ub("[conv.ptr]/3, [defns.undefined]",
                     "a pointer that does not point to an object of the derived class converted to a base class");
-        for (u64 i = 0; i < x.value2; i++) {
+        for (u32 i = 0; i < x.argsN; i++) {
           if (l.pathN >= kMaxPath) return internal("subobjects nested too deeply");
-          l.path[l.pathN++] = 0;
+          l.path[l.pathN++] = prog.args[x.argsFrom + i];
         }
         out = ptrVal(addrOf(l));
         return true;
       }
       case TK::Downcast: {
-        // [expr.static.cast]/11: to the object of the derived class whose base class subobject the
+        // [expr.static.cast]/10: to the object of the derived class whose base class subobject the
         // pointer points to; the null pointer value stays null; otherwise undefined
         Ptr p;
         if (!evalPtr(x.a, old, rhs, p)) return false;
@@ -1240,20 +1240,16 @@ struct Machine {
           return true;
         }
         auto bad = [&] {
-          return ub("[expr.static.cast]/11",
+          return ub("[expr.static.cast]/10",
                     "a pointer to a base class that does not point to a base class subobject of an object of the derived class");
         };
         Loc l;
-        if (!objectPath(p, l) || l.pathN < x.value2) return bad();
-        u32 pre = l.pathN - static_cast<u32>(x.value2);
+        if (!objectPath(p, l) || l.pathN < x.argsN) return bad();
+        u32 pre = l.pathN - x.argsN;
         TypeId root = allocs[l.alloc].ty;
-        // each step up is from a base class subobject to the object of which it is one
-        for (u32 i = pre; i < l.pathN; i++) {
-          if (l.path[i] != 0) return bad();
-          TypeId up = typeAt(root, l.path, i);
-          const ClassLayout* c = types[up].kind == TyKind::Class ? L.cls(types[up].cls) : nullptr;
-          if (!c || !c->hasBase) return bad();
-        }
+        // the pointer points to the base class subobject at the recorded path of the object
+        for (u32 i = 0; i < x.argsN; i++)
+          if (l.path[pre + i] != prog.args[x.argsFrom + i]) return bad();
         TypeId at = typeAt(root, l.path, pre);
         if (types[at].kind != TyKind::Class || types[at].cls != x.cls) return bad();
         l.pathN = pre;
@@ -1605,7 +1601,7 @@ struct Machine {
     }
     free(params.p);
     // [class.virtual]/9: a covariant result converted to the return type of the function selected,
-    // a pointer (or a reference) to a base class `hops` hops up ([conv.ptr]/3)
+    // a pointer (or a reference) to its base class subobject at the path recorded ([conv.ptr]/3)
     if (good && covariant && out.kind == VK::Ptr && out.p.kind != PK::Null) {
       Loc l;
       if (!objectPath(out.p, l))
@@ -1613,9 +1609,9 @@ struct Machine {
       TypeId at = typeAt(allocs[l.alloc].ty, l.path, l.pathN);
       if (types[at].kind != TyKind::Class || types[at].cls != covariant->ret)
         return ub("[conv.ptr]/3, [defns.undefined]", "a pointer that does not point to an object of the derived class converted to a base class");
-      for (u32 i = 0; i < covariant->hops; i++) {
+      for (u32 i = 0; i < covariant->retN; i++) {
         if (l.pathN >= kMaxPath) return internal("subobjects nested too deeply");
-        l.path[l.pathN++] = 0;
+        l.path[l.pathN++] = covariant->retPath[i];
       }
       out = ptrVal(addrOf(l));
     }

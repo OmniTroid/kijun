@@ -2,7 +2,7 @@ import Cxx.Sema.Access
 import Cxx.Sema.Events
 import Cxx.Query
 /-! Semantic analysis's declarations and its name lookup ([basic.lookup], [basic.lookup.unqual],
-[basic.lookup.qual], [class.member.lookup] for single inheritance, [basic.scope.hiding]).
+[basic.lookup.qual], [class.member.lookup] for non-virtual inheritance, [basic.scope.hiding]).
 
 The declarations are events of the log (MODEL.md 2.1; DESIGN.md, "Translation state and
 visibility"), whose types `schema/events.schema` generates (`Events.lean`): the parser appends
@@ -78,8 +78,8 @@ structure Member where
   id : EventId
 
 /-- What the log says of a class: its name, the class-key `union` ([dcl.type.elab]/7), `final`
-([class.pre]/1), its direct base class and the access of the base-specifier
-([class.derived.general]/1, [class.access.base]/2), the class it is a member of ([class.nest]),
+([class.pre]/1), its direct base classes in the order of their base-specifiers, each with the access
+of its base-specifier ([class.derived.general]/1, [class.access.base]/2), the class it is a member of ([class.nest]),
 whether its definition has begun, which declares its injected-class-name ([class.pre]/2), that
 event, and `head`, the classes of which a point at its class-head occurs in a direct member
 ([class.access.base]/5): in its scope `R` occurs in a direct member of it and of those. -/
@@ -88,7 +88,7 @@ structure ClassRec where
   name : String
   isUnion : Bool := false
   final : Bool := false
-  base : Option (ClassId × Access) := none
+  bases : List (ClassId × Access) := []
   outer : Option ClassId := none
   injected : Bool := false
   head : List ClassId := []
@@ -105,7 +105,7 @@ def ClassRec.ofEvents (c : ClassId) (evs : Log) : Option ClassRec :=
     match evs.findSome? (fun p => match p.2 with
       | .define _ b a f h => some (p.1, b, a, f, h)
       | _ => none) with
-    | some (i, b, a, f, h) => { r with base := b.map (·, a), final := f, injected := true, head := h, defn := some i }
+    | some (i, b, a, f, h) => { r with bases := b.zip a, final := f, injected := true, head := h, defn := some i }
     | none => r
 
 /-- The members of the events that answer `.member c n`, latest first. -/
@@ -135,46 +135,32 @@ def readOwnSet (x : ClassId) (n : String) : Q (Option (Member × List EventId)) 
   let ms := membersOf (← ask (.member x n))
   pure (ms.head?.map (·, memberSet ms))
 
-/-- The records of class `c` and of its base classes, nearest first. -/
-def readChain : Nat → ClassId → Q (List ClassRec)
-  | 0, _ => pure []
-  | fuel + 1, c => do
-    match ← readCls c with
-    | none => pure []
-    | some r =>
-      match r.base with
-      | some (b, _) => pure (r :: (← readChain fuel b))
-      | none => pure [r]
+/-- The records of the classes of `cs` and of all their base classes, each read once: a class, then
+its bases depth first in the order of their base-specifiers, before the next class of `cs`. -/
+def readBases : Nat → List ClassId → List ClassRec → Q (List ClassRec)
+  | 0, _, acc => pure acc
+  | _ + 1, [], acc => pure acc
+  | fuel + 1, c :: cs, acc =>
+    if acc.any (·.id == c) then readBases fuel cs acc
+    else do
+      match ← readCls c with
+      | none => readBases fuel cs acc
+      | some r => readBases fuel (r.bases.map (·.1) ++ cs) (acc ++ [r])
 
-/-- The records on the chains of base classes of each of `cs`. -/
-def readChains : List ClassId → Q (List ClassRec)
-  | [] => pure []
-  | c :: cs => do pure ((← readChain 1000 c) ++ (← readChains cs))
+/-- The records of class `c` and of its base classes. -/
+def readChain (c : ClassId) : Q (List ClassRec) := readBases 100000 [c] []
+
+/-- The records of the classes of `cs` and of their base classes. -/
+def readChains (cs : List ClassId) : Q (List ClassRec) := readBases 100000 cs []
 
 /-- The access rules' view ([class.access.base]) over records read from the log, which must hold
-every class whose base the rules ask for: those on the chains of the naming class and of the
-classes of `inMember`. -/
+every class whose bases the rules ask for: the naming class and the classes of `inMember`, with
+their base classes. -/
 def viewOf (recs : List ClassRec) (inMember : List ClassId) (any : Bool) : Access.View :=
-  { base := fun x => (recs.find? (·.id == x)).bind (·.base), inMember := inMember, any := any }
+  { bases := fun x => ((recs.find? (·.id == x)).map (·.bases)).getD [], inMember := inMember, any := any }
 
 def ClassRec.injectedName (r : ClassRec) : Option String :=
   if r.injected && r.name != "" then some r.name else none
-
-/-- [class.member.lookup]/3 to /5 for single inheritance, over any records of the classes: the
-lookup set of a name in class `c` is that of the nearest class on the chain of its base classes
-whose scope declares it, as `find` says. That class, the number of base class hops to it, and what
-`find` gives. The searches of the classification query search with it, those semantic analysis
-asks at its point included (`classifyAt`). -/
-def nearest {m : Type → Type} [Monad m] {α : Type} (v : Access.View) (c : ClassId) (find : ClassId → m (Option α)) :
-    m (Option (ClassId × Nat × α)) :=
-  go (v.chain 1000 c) 0
-where
-  go : List ClassId → Nat → m (Option (ClassId × Nat × α))
-    | [], _ => pure none
-    | x :: xs, k => do
-      match ← find x with
-      | some a => pure (some (x, k, a))
-      | none => go xs (k + 1)
 
 /-! ### The context of a query and the classification query
 
@@ -195,8 +181,9 @@ inductive Lookup where
   /-- The innermost scope only: a declaration there that the new one would correspond to
   ([basic.scope.scope]/4). -/
   | innermost
-  /-- Qualified lookup in class `c` ([class.qual]/1): its scope, then its base classes nearest
-  first ([class.member.lookup]), where a base class's injected-class-name is a member. -/
+  /-- Qualified lookup in class `c` ([class.qual]/1): a search in its scope, with the lookup sets
+  of its base classes ([class.member.lookup]), where a base class's injected-class-name is a
+  member. -/
   | member (c : ClassId)
   /-- The scope of class `c` alone, its injected-class-name included ([class.pre]/2, /3,
   [class.mfct]/2). -/
@@ -247,19 +234,96 @@ structure Found where
   accessible as named there, `R` occurring in a direct member of `d` ([class.access.base]/5):
   naming it is ill-formed ([class.access.general]/4, access is checked after lookup). -/
   inaccessible : Bool := false
+  /-- A search in the scope of a class whose lookup set has an invalid declaration set: the merge
+  of the lookup sets of two base class subobjects found different declarations
+  ([class.member.lookup]/5). The program is ill-formed where the result is used (/6); `kind` is
+  `.nonType`, with no declarations. -/
+  ambiguous : Bool := false
   deriving BEq, Repr
 
-/-- A search in the scope of class `c` for an unqualified name ([class.member.lookup]/3 to /5, for
-single inheritance): its own members, then its injected-class-name ([class.pre]/2), then those of
-its base classes nearest first, the lookup set being that of the first class that declares the
-name. With `typeOnly`, only types are considered. -/
+/-! ### Lookup sets ([class.member.lookup]/2 to /5) -/
+
+/-- [class.member.lookup]/6: the message for a search whose declaration set is invalid. -/
+def ambiguousMessage (n : String) : String := s!"'{n}' is ambiguous: base class subobjects declare it differently"
+
+/-- Whether two declaration sets are the same ([class.member.lookup]/5): type declarations (the
+injected-class-names included) replaced by the types they designate (/2), so two of one type are
+one; other declarations compared as sets of declarations, their events. -/
+def Found.sameDecls (a b : Found) : Bool :=
+  match a.kind, b.kind with
+  | .type s _, .type t _ => s == t
+  | .type .., _ | _, .type .. => false
+  | _, _ => a.decls.all b.decls.contains && b.decls.all a.decls.contains
+
+/-- A lookup set `S(N, C)` ([class.member.lookup]/2): its declaration set, as what the search in
+the class that declares the members found (`Found`), or `none` for the invalid declaration set; and
+its subobject set, each subobject of `C` by its path of base-specifiers from `C` (`Access.View.paths`;
+`[]` for `C` itself), so the two `L` subobjects of the [class.mi]/3 example are distinct. Empty when
+the subobject set is. -/
+structure LSet where
+  decls : Option Found := none
+  subs : List (List Nat) := []
+
+/-- The lookup set of a direct base class subobject, the base-specifier `k` of `C`, as a set of
+subobjects of `C`. -/
+def LSet.under (s : LSet) (k : Nat) : LSet := { s with subs := s.subs.map (k :: ·) }
+
+/-- Subobject `x` is a base class subobject of subobject `y`, both by their paths from one class. -/
+def isBaseSub (x y : List Nat) : Bool := x != y && y.isPrefixOf x
+
+/-- [class.member.lookup]/5: merging the lookup set `b` of a base class subobject into the
+intermediate `s`. If each subobject of `b` is a base class subobject of one of `s`, or `b` is empty,
+`s` is unchanged; conversely `b` replaces `s`; otherwise, if the declaration sets differ, the
+declaration set is invalid (an invalid one differs from any other), else it is shared, and the
+subobject sets are united. A shared set of member types found through several subobjects is
+inaccessible only if each is ([I], [class.paths]/1). -/
+def LSet.merge (s b : LSet) : LSet :=
+  if b.subs.isEmpty || b.subs.all (fun x => s.subs.any (isBaseSub x ·)) then s
+  else if s.subs.isEmpty || s.subs.all (fun x => b.subs.any (isBaseSub x ·)) then b
+  else match s.decls, b.decls with
+    | some f, some g =>
+      if f.sameDecls g then { decls := some { f with inaccessible := f.inaccessible && g.inaccessible }, subs := s.subs ++ b.subs }
+      else { decls := none, subs := s.subs ++ b.subs }
+    | _, _ => { decls := none, subs := s.subs ++ b.subs }
+
+/-- Merges the lookup sets of the direct base class subobjects, `(class, index of its
+base-specifier)` in order, into `acc` ([class.member.lookup]/4), each computed by `sub`. -/
+def mergeBases (sub : ClassId → Q LSet) : List (ClassId × Nat) → LSet → Q LSet
+  | [], acc => pure acc
+  | (b, k) :: bs, acc => do mergeBases sub bs (acc.merge ((← sub b).under k))
+
+/-- [class.member.lookup]/3, /4: the lookup set of a name in class `x`, over any records of the
+classes (`bases`): if the search in the scope of `x` finds declarations (`find`), they, with `x`
+itself as the subobject; otherwise the lookup sets of its direct base class subobjects merged in
+turn, in the order of their base-specifiers. An incomplete class has the bases of its `define`
+event, all of its base-specifiers, which precede every point in its scope ([basic.scope.class]/1),
+so only bases whose base-specifier precedes the point are considered (/4, note). -/
+def lookupSet (bases : ClassId → List ClassId) (find : ClassId → Q (Option Found)) : Nat → ClassId → Q LSet
+  | 0, _ => pure {}
+  | fuel + 1, x => do
+    match ← find x with
+    | some f => pure { decls := some f, subs := [[]] }
+    | none => mergeBases (lookupSet bases find fuel) (bases x).zipIdx {}
+
+/-- The result of a search in the scope of class `c` (/6): the declaration set of its lookup set,
+`ambiguous` if it is invalid, `none` if it is empty; the naming class `c` ([class.access.base]/5). -/
+def LSet.result (s : LSet) (c : ClassId) : Option Found :=
+  if s.subs.isEmpty then none
+  else match s.decls with
+    | some f => some { f with naming := some c }
+    | none => some { kind := .nonType, naming := some c, ambiguous := true }
+
+/-- A search in the scope of class `c` for an unqualified name ([class.member.lookup]/3 to /6): in
+each class, its own members, then its injected-class-name ([class.pre]/2); the lookup sets of its
+base class subobjects merged where it declares neither. With `typeOnly`, only types are
+considered. -/
 def searchClass (cx : QCtx) (c : ClassId) (n : String) (typeOnly : Bool) : Q (Option Found) := do
   let heads := ((← readCls c).map (·.head)).getD []
   let recs ← readChains (c :: heads ++ cx.access)
   let view := viewOf recs cx.access cx.any
   let v : Access.View := { view with inMember := c :: heads, any := false }
   let wanted (k : Kind) := !typeOnly || k.isType
-  let r ← nearest view c fun x => do
+  let s ← lookupSet (fun x => (view.bases x).map (·.1)) (fun x => do
     let ok (acc : Access) := x == c || v.memberAccessible x acc 1000 c
     match ← readOwnSet x n with
     | some (m, ds) =>
@@ -272,8 +336,8 @@ def searchClass (cx : QCtx) (c : ClassId) (n : String) (typeOnly : Bool) : Q (Op
         pure (some { kind := .type (.classT x) false, decl := some x, id := rx.bind (·.defn),
                      decls := (rx.bind (·.defn)).toList, naming := some c, injected := true,
                      inaccessible := !ok .pub })
-      else pure none
-  pure (r.map (·.2.2))
+      else pure none) 1000 c
+  pure (s.result c)
 
 /-- The latest declaration among the events that answer `.names s n`, of a type if `typeOnly`,
 with the lookup set: those of its kind, a type or not ([basic.scope.hiding]/2). -/
@@ -329,8 +393,9 @@ def classifyQ (cx : QCtx) (n : String) : Q Found :=
         | _, _ => pure {}
     | [] => pure {}
   | .member c => do
-    let recs ← readChain 1000 c
-    let found ← nearest (viewOf recs cx.access cx.any) c fun x => do
+    let recs ← readChain c
+    let view := viewOf recs cx.access cx.any
+    let s ← lookupSet (fun x => (view.bases x).map (·.1)) (fun x => do
       match ← readOwnSet x n with
       | some (m, ds) => pure (some ({ kind := m.kind, decl := some x, id := some m.id, decls := ds, naming := some c } : Found))
       | none =>
@@ -338,8 +403,8 @@ def classifyQ (cx : QCtx) (n : String) : Q Found :=
         if x != c && (rx.bind (·.injectedName)) == some n then
           pure (some { kind := .type (.classT x) false, decl := some x, id := rx.bind (·.defn),
                        decls := (rx.bind (·.defn)).toList, naming := some c, injected := true })
-        else pure none
-    pure ((found.map (·.2.2)).getD {})
+        else pure none) 1000 c
+    pure ((s.result c).getD {})
   | .own c => do
     match ← readOwnSet c n with
     | some (m, ds) => pure { kind := m.kind, decl := some c, id := some m.id, decls := ds, naming := some c }
@@ -423,14 +488,14 @@ def classifyAtTraced (log : Log) (p : Nat) (access : List ClassId) (l : Lookup) 
   classifyTraced { st := State.at log p access, lookup := l } n
 
 /-- What the log at point `p` says of class `c`, by the read `.cls c` (`readCls`): its declaration
-and the start of its definition, so its base class ([class.derived.general]/2). -/
+and the start of its definition, so its base classes ([class.derived.general]/2). -/
 def clsAt (log : Log) (p : Nat) (c : ClassId) : Option ClassRec := Query.run (answer (upTo log p)) (readCls c)
 
 /-- The base classes as the access rules see them at point `p` ([class.access.base]): those the
 `define` events before `p` give, as `viewOf` builds them from the records `readChains` reads; R
 occurring in a direct member of each class of `inMember`. -/
 def viewAt (log : Log) (p : Nat) (inMember : List ClassId) : Access.View :=
-  { base := fun x => (clsAt log p x).bind (·.base), inMember := inMember }
+  { bases := fun x => ((clsAt log p x).map (·.bases)).getD [], inMember := inMember }
 
 /-! ### Reuse of a classification (MODEL.md 5, tracked)
 
@@ -483,10 +548,11 @@ def State.outerClass (st : State) (c : ClassId) : Option ClassId := (st.cls? c).
 def State.declareClass (st : State) (c : ClassId) (n : String) (isUnion : Bool) (outer : Option ClassId := none) : State :=
   if (st.cls? c).isSome then st else st.add (.classDecl c n isUnion outer)
 
-/-- The definition of class `c` begins: its base class, `final`, its injected-class-name
-([class.pre]/2), and the access context at its class-head ([class.access.base]/5). -/
-def State.beginDefinition (st : State) (c : ClassId) (base : Option (ClassId × Access)) (final : Bool) : State :=
-  st.add (.define c (base.map (·.1)) ((base.map (·.2)).getD .pub) final st.access)
+/-- The definition of class `c` begins: its direct base classes with the accesses of their
+base-specifiers, `final`, its injected-class-name ([class.pre]/2), and the access context at its
+class-head ([class.access.base]/5). -/
+def State.beginDefinition (st : State) (c : ClassId) (bases : List (ClassId × Access)) (final : Bool) : State :=
+  st.add (.define c (bases.map (·.1)) (bases.map (·.2)) final st.access)
 
 /-- Class `c` is complete ([class.mem.general]/8). -/
 def State.complete (st : State) (c : ClassId) : State := st.add (.complete c)

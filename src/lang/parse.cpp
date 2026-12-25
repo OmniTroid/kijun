@@ -134,6 +134,20 @@ struct Parser {
     }
     return true;
   }
+  // [class.member.lookup]/6: an unqualified lookup of the name at `at` whose search in a class
+  // scope has an invalid declaration set is ill-formed where its result is used (checkAmbiguous in
+  // Parser.lean).
+  bool checkAmbiguous(u32 at, bool typeOnlyLookup = false) {
+    if (!isIdent(at)) return true;
+    Found f = lk.classify(typeOnlyLookup ? Lookup::TypeOnly : Lookup::Unqual, ts[at].text);
+    if (f.ambiguous) {
+      pos = at;
+      char buf[256];
+      lookup::ambiguousMessage(buf, sizeof buf, ts[at].text);
+      return fail(buf);
+    }
+    return true;
+  }
   // The declaration of `n` in the innermost scope.
   Found inScope(Str n) const { return lk.classify(Lookup::Innermost, n); }
   // The class named `n` declared in the innermost scope, or none (NONE).
@@ -159,7 +173,15 @@ struct Parser {
   // start with a type name and `::`; 1 with the type and the position after the last `::`; -1 for
   // an inaccessible member type (failing if `report`).
   int nestedName(u32 at, TypeId& t, u32& rest, bool report) {
-    if (!isIdent(at) || !isPunct("::", at + 1) || !typeOnly(ts[at].text, t)) return 0;
+    if (!isIdent(at) || !isPunct("::", at + 1)) return 0;
+    if (!typeOnly(ts[at].text, t)) {
+      // [class.member.lookup]/6: an invalid declaration set
+      if (lk.classify(Lookup::TypeOnly, ts[at].text).ambiguous) {
+        if (report) checkAmbiguous(at, true);
+        return -1;
+      }
+      return 0;
+    }
     if (lk.classify(Lookup::TypeOnly, ts[at].text).inaccessible) {
       if (report) { pos = at; fail("a private or protected member is named"); }
       return -1;
@@ -358,6 +380,10 @@ struct Parser {
         named = true;
         base = ty;
         pos++;
+      } else if (pos < ts.n && ts[pos].kind == TokKind::Ident && ks.n == 0 && !named && !checkAmbiguous(pos)) {
+        // no type specifier yet: a name whose lookup set is invalid ([class.member.lookup]/6)
+        good = false;
+        break;
       } else if (isKw("virtual")) {
         // [dcl.fct.spec]/2: `virtual` only in the first declaration of a non-static member function,
         // which is in its class's member-specification; there, after other decl-specifiers, it is not
@@ -486,6 +512,7 @@ struct Parser {
           pos = rest + 1;
           return true;
         }
+        if (!checkAmbiguous(pos)) return false;
         r = mk(EKind::Ident, ln);
         ast.exprs[r].op = t.text;
         ast.exprs[r].ref = lookupRef(t.text);
@@ -1288,11 +1315,20 @@ struct Parser {
     return fail("internal: lookup finds a class other than the one its key gives");
   }
 
-  // base-clause after the class-head-name ([class.derived.general]/1), at its `:`: the subset has
-  // one base-specifier, not virtual; its class-or-decltype is found by a type-only lookup (/2).
-  // The class and the access of the base-specifier, private by default after `class` and public
-  // after `struct` ([class.access.base]/2).
-  bool baseClause(bool isClass, ClassId& base, Access& acc) {
+  // base-clause after the class-head-name ([class.derived.general]/1), at its `:`: a
+  // base-specifier-list, each base-specifier with its own access (baseClause in Parser.lean).
+  bool baseClause(bool isClass, ClassDef& d) {
+    for (;;) {
+      if (d.nbases == ClassDef::maxBases) return fail("too many base-specifiers");
+      if (!baseSpecifier(isClass, d.bases[d.nbases], d.baseAccess[d.nbases])) return false;
+      d.nbases++;
+      if (!isPunct(",")) return true;
+    }
+  }
+  // One base-specifier, not virtual in the subset; its class-or-decltype is found by a type-only
+  // lookup (/2). The class and the access of the base-specifier, private by default after `class`
+  // and public after `struct` ([class.access.base]/2).
+  bool baseSpecifier(bool isClass, ClassId& base, Access& acc) {
     pos++;
     bool virt = false;
     if (isKw("virtual")) { virt = true; pos++; }
@@ -1313,7 +1349,10 @@ struct Parser {
       if (r == 0) return fail("expected the name of a class");
       pos = rest;
     } else if (isIdent(pos)) {
-      if (!typeOnly(ts[pos].text, t)) return fail("the name does not name a type");
+      if (!typeOnly(ts[pos].text, t)) {
+        if (!checkAmbiguous(pos, true)) return false;
+        return fail("the name does not name a type");
+      }
       if (!checkFound(pos, true)) return false;
       pos++;
     } else if (isPunct("::")) {
@@ -1322,7 +1361,6 @@ struct Parser {
       return fail("expected a base-specifier");
     }
     if (isPunct("...")) return fail("a pack expansion outside a template");   // [temp.variadic]/5
-    if (isPunct(",")) return fail("multiple base classes are not in the reference yet");
     if (types[t].kind != TyKind::Class) return fail("a base-specifier does not denote a class");   // [class.derived.general]/2
     base = types[t].cls;
     return true;
@@ -1529,7 +1567,7 @@ struct Parser {
         Found f = lk.classify(Lookup::Unqual, mi.name);
         if (f.kind == Found::Type) mi.ty = f.ty;
         mi.ref = refOf(f, mi.name);
-        bool ok = checkFound(pos);
+        bool ok = checkFound(pos) && checkAmbiguous(pos);
         lk.scopes.push(params);
         if (!ok) { good = false; break; }
       }
@@ -2083,16 +2121,20 @@ struct Parser {
     lookup::Mark mark = lk.mark();
     if (qualOuter.v != NONE) lk.inClass(qualOuter);
     if (isPunct(":")) {
-      if (!baseClause(d.isClass, d.base, d.baseAccess)) { lk.after(mark); return false; }
+      if (!baseClause(d.isClass, d)) { lk.after(mark); return false; }
       if (d.isUnion) { lk.after(mark); return fail("a union has no base classes"); }   // [class.union.general]/4
-      if (lk.isUnion(d.base)) { lk.after(mark); return fail("a union is not a base class"); }
-      if (lk.isFinal(d.base)) { lk.after(mark); return fail("a class marked final is a base class"); }   // [class.pre]/6
+      for (u32 i = 0; i < d.nbases; i++) {
+        if (lk.isUnion(d.bases[i])) { lk.after(mark); return fail("a union is not a base class"); }
+        if (lk.isFinal(d.bases[i])) { lk.after(mark); return fail("a class marked final is a base class"); }   // [class.pre]/6
+        for (u32 j = 0; j < i; j++)
+          if (d.bases[j] == d.bases[i]) { lk.after(mark); return fail("a class is a direct base class more than once"); }   // [class.mi]/3
+      }
     }
     if (qualOuter.v != NONE && d.isUnion != lk.isUnion(d.id)) { lk.after(mark); return fail("the class-key does not agree with the class"); }
     if (!expect("{")) { lk.after(mark); return false; }
     // its definition begins: its base class, `final`, and its injected-class-name ([class.pre]/2);
     // the members of the base classes are found in its scope after its own ([class.member.lookup]/4)
-    lk.beginDefinition(d.id, d.base, d.baseAccess, d.final_);
+    lk.beginDefinition(d.id, d.bases, d.baseAccess, d.nbases, d.final_);
     lookup::Mark outerMark = lk.mark();
     lk.enter(Region::Class, d.id);
     Vec<MemberDecl> ms;

@@ -24,11 +24,14 @@ inductive EnumProm where
   deriving BEq, Repr
 
 /-- A pointer conversion ([conv.ptr]): a null pointer conversion (/1), to a pointer to `void` (/2),
-or to a pointer to a base class `b` that is `hops` derivations above the class `d` (/3). -/
+or to a pointer to a base class `b` of the class `d` (/3), with `above`, the base classes of `b`,
+by which [over.ics.rank]/4.4 compares two such conversions; formed also for an ambiguous or an
+inaccessible base, which makes the program ill-formed only once the conversion is necessitated
+([conv.ptr]/3, [over.best.ics.general]/2). -/
 inductive PtrConv where
   | null
   | toVoid
-  | toBase (d b : Lookup.ClassId) (hops : Nat)
+  | toBase (d b : Lookup.ClassId) (above : List Lookup.ClassId)
   deriving BEq, Repr
 
 /-- The conversions of [over.ics.scs], Table, other than the Lvalue Transformations, which
@@ -50,9 +53,10 @@ inductive Conv where
   | memPtrConv
   /-- A boolean conversion ([conv.bool]), and whether it converts a pointer or a pointer to member. -/
   | boolConv (fromPointer : Bool)
-  /-- The derived-to-base Conversion of a class to its base class `b`, `hops` derivations above `d`
-  ([over.best.ics.general]/7, [over.ics.ref]/1). It is no standard conversion, but has Conversion rank. -/
-  | derivedToBase (d b : Lookup.ClassId) (hops : Nat)
+  /-- The derived-to-base Conversion of a class `d` to its base class `b`, whose base classes are
+  `above` ([over.best.ics.general]/7, [over.ics.ref]/1), ambiguous or not, as for `toBase`. It is no
+  standard conversion, but has Conversion rank. -/
+  | derivedToBase (d b : Lookup.ClassId) (above : List Lookup.ClassId)
   deriving BEq, Repr
 
 def Conv.rank : Conv → Rank
@@ -170,8 +174,8 @@ def isPtrToBool : Conv → Bool
   | _ => false
 
 /-- /4.4: the derived-to-base conversion of the sequence, of a pointer, or of a class: the target
-(`none` for `void`) and the number of derivations to it. -/
-def Scs.toBase (s : Scs) : Option (Bool × Option (Lookup.ClassId × Nat)) :=
+(`none` for `void`) and its base classes. -/
+def Scs.toBase (s : Scs) : Option (Bool × Option (Lookup.ClassId × List Lookup.ClassId)) :=
   s.steps.findSome? fun st => match st.conv with
     | .ptrConv (.toBase _ b n) => some (true, some (b, n))
     | .ptrConv .toVoid => some (true, none)
@@ -191,10 +195,10 @@ def para4 (a b : Scs) : Bool :=
   -- /4.4: of conversions of one source (the sources differ only for the second standard conversion
   -- sequence of a conversion function, which the subset does not have): `B*` to `A*` is better than
   -- `B*` to `void*`; `C*` to `B*` better than `C*` to `A*`, and `C` to `B` better than `C` to `A`.
-  -- With single inheritance the base nearer to the source is derived from the farther one.
+  -- The target of `a` is derived, directly or indirectly, from that of `b`.
   (match a.toBase, b.toBase with
    | some (true, some _), some (true, none) => true
-   | some (pa, some (_, m)), some (pb, some (_, n)) => pa == pb && m < n
+   | some (pa, some (_, above)), some (pb, some (y, _)) => pa == pb && above.contains y
    | _, _ => false)
 
 /-! [over.ics.rank]/3.2: the rules for two standard conversion sequences, in the order of the draft.

@@ -58,6 +58,9 @@ struct Found {
   u32 in = NONE;
   ClassId naming;             // for a member found in the scope of a class, that class ([class.access.base]/5)
   bool parent = false;        // found by the innermost lookup in the parent of a guarded scope
+  // A search in a class scope whose lookup set has an invalid declaration set
+  // ([class.member.lookup]/5, /6): kind NonType, no declarations.
+  bool ambiguous = false;
   static Found of(Kind k, EventId id) {
     Found f;
     f.kind = (K)k.k;
@@ -69,25 +72,76 @@ struct Found {
   bool operator==(const Found& o) const {
     return kind == o.kind && ty == o.ty && typedef_ == o.typedef_ && decl == o.decl && id == o.id &&
            injected == o.injected && inaccessible == o.inaccessible && in == o.in && naming == o.naming &&
-           parent == o.parent;
+           parent == o.parent && ambiguous == o.ambiguous;
+  }
+  // [class.member.lookup]/5: the declaration sets of two lookup sets are the same: types by the
+  // types they designate (/2), other declarations as the sets of the members of one class
+  // (Found.sameDecls in Lookup.lean; the members of the name in one class, of one kind, are one set
+  // at a point, those of two classes disjoint).
+  bool sameDecls(const Found& o) const {
+    if (kind == Type || o.kind == Type) return kind == o.kind && ty == o.ty;
+    return kind == o.kind && decl == o.decl;
   }
 };
 
-// [class.member.lookup]/3 to /5 for single inheritance (nearest in Lookup.lean), over any records
-// of the classes: the nearest class on the chain of the base classes of `c` whose scope declares
-// the name, as `find(x)` says, with the number of hops to it in `hops`; NONE if none does. The
-// searches of the classification query search with it, those semantic analysis asks at its point
-// included (classifyAt).
-template <class F>
-ClassId nearest(const AccessView& v, ClassId c, u32& hops, F find) {
-  ClassId cs[64];
-  u32 cn = v.chain(c, cs, 64);
-  for (u32 i = 0; i < cn; i++)
-    if (find(cs[i])) {
-      hops = i;
-      return cs[i];
+// [class.member.lookup]/6: the message for a search whose declaration set is invalid.
+inline void ambiguousMessage(char* buf, u32 cap, Str n) {
+  snprintf(buf, cap, "'%.*s' is ambiguous: base class subobjects declare it differently", (int)n.n, n.p);
+}
+
+// A lookup set S(N, C) ([class.member.lookup]/2), as far as its result needs: the number of its
+// subobjects (none: empty), whether its declaration set is invalid, and otherwise that set as the
+// search in the class that declares the members found it (LSet in Lookup.lean). With non-virtual
+// bases the subobjects of two direct base classes are never base class subobjects of one another
+// ([class.mi]/4), so the first case of the merge (/5) applies only to an empty set, and the count
+// is all the merge needs of the subobject set.
+struct LSet {
+  u32 subs = 0;
+  bool invalid = false;
+  Found f;
+  // [class.member.lookup]/5: merging the lookup set `b` of a base class subobject into this one.
+  void merge(const LSet& b) {
+    if (b.subs == 0) return;
+    if (subs == 0) {
+      *this = b;
+      return;
     }
-  return ClassId{};
+    if (!invalid && !b.invalid && f.sameDecls(b.f)) f.inaccessible = f.inaccessible && b.f.inaccessible;
+    else invalid = true;
+    subs += b.subs;
+  }
+  // /6: the result of the search in class `c`: false if empty.
+  bool result(ClassId c, Found& out) const {
+    if (subs == 0) return false;
+    if (invalid) {
+      out = Found{};
+      out.kind = Found::NonType;
+      out.naming = c;
+      out.ambiguous = true;
+      return true;
+    }
+    out = f;
+    out.naming = c;
+    return true;
+  }
+};
+
+// [class.member.lookup]/3, /4 (lookupSet in Lookup.lean): the lookup set of a name in class `x`:
+// what the search in its scope finds (`find(x, f)`), with `x` as the subobject, else the lookup
+// sets of its direct base class subobjects merged in turn, in the order of their base-specifiers.
+template <class F>
+LSet lookupSetOf(const AccessView& v, ClassId x, F& find, u32 fuel = 1000) {
+  LSet r;
+  if (fuel == 0) return r;
+  Found f;
+  if (find(x, f)) {
+    r.subs = 1;
+    r.f = f;
+    return r;
+  }
+  u32 nb = v.baseCount(x);
+  for (u32 i = 0; i < nb; i++) r.merge(lookupSetOf(v, v.baseClass(x, i), find, fuel - 1));
+  return r;
 }
 
 // Where the context is at a point (State::after restores to it), and with the log (State::restore).
@@ -216,11 +270,18 @@ struct State {
 
   bool isUnion(ClassId c) const { ClassIdx r; return readCls(c, r) && log[r.decl].isUnion; }
   bool isFinal(ClassId c) const { ClassIdx r; return readCls(c, r) && r.def.v != NONE && log[r.def].isFinal; }
-  bool baseOf(ClassId c, ClassId& b, Access& a) const {
+  // The direct base classes of class `c`, in the order of their base-specifiers, as its `define`
+  // event gives them (ClassRec.bases in Lookup.lean).
+  u32 baseCount(ClassId c) const {
     ClassIdx r;
-    if (!readCls(c, r) || r.def.v == NONE || log[r.def].base.v == NONE) return false;
-    b = log[r.def].base;
-    a = log[r.def].baseAccess;
+    if (!readCls(c, r) || r.def.v == NONE) return 0;
+    return log[r.def].bases.n;
+  }
+  bool baseAt(ClassId c, u32 i, ClassId& b, Access& a) const {
+    ClassIdx r;
+    if (!readCls(c, r) || r.def.v == NONE || i >= log[r.def].bases.n) return false;
+    b = log.poolClassId[log[r.def].bases.from + i];
+    a = log.poolAccess[log[r.def].baseAccess.from + i];
     return true;
   }
   ClassId outerClass(ClassId c) const { ClassIdx r; return readCls(c, r) ? log[r.decl].outer : ClassId{}; }
@@ -293,13 +354,17 @@ struct State {
       if (enums.v[i] == k) return true;
     return false;
   }
-  // Its definition begins: its base class, `final`, its injected-class-name, and the access
-  // context at its class-head.
-  void beginDefinition(ClassId c, ClassId base, Access baseAccess, bool final_) {
+  // Its definition begins: its direct base classes with the accesses of their base-specifiers,
+  // `final`, its injected-class-name, and the access context at its class-head.
+  void beginDefinition(ClassId c, const ClassId* bases, const Access* accs, u32 nb, bool final_) {
+    Span bs{log.poolClassId.n, nb};
+    for (u32 i = 0; i < nb; i++) log.poolClassId.push(bases[i]);
+    Span as{log.poolAccess.n, nb};
+    for (u32 i = 0; i < nb; i++) log.poolAccess.push(accs[i]);
     // innermost first, as the reference's access context lists them
     Span head{log.poolClassId.n, access.n};
     for (u32 i = access.n; i > 0; i--) log.poolClassId.push(access[i - 1]);
-    add(Event::mkDefine(c, base, base.v == NONE ? Access::Public : baseAccess, final_, head));
+    add(Event::mkDefine(c, bs, as, final_, head));
   }
   // [class.mem.general]/8: complete at the closing brace.
   void complete(ClassId c) { add(Event::mkComplete(c)); }
@@ -370,7 +435,8 @@ struct State {
     ClassId extra;
     bool useAccess;
     View(const State& st, ClassId x = ClassId{}, bool ctx = true) : s(st), extra(x), useAccess(ctx) {}
-    bool base(ClassId c, ClassId& b, Access& a) const override { return s.baseOf(c, b, a); }
+    u32 baseCount(ClassId c) const override { return s.baseCount(c); }
+    bool baseAt(ClassId c, u32 i, ClassId& b, Access& a) const override { return s.baseAt(c, i, b, a); }
     bool any() const override { return useAccess && s.any; }
     u32 inMemberN() const override {
       if (useAccess) return s.access.n;
@@ -389,34 +455,34 @@ struct State {
     }
   };
 
-  // A search in the scope of class `c` for an unqualified name ([class.member.lookup]/3 to /5,
-  // single inheritance): its own members, its injected-class-name, then its base classes'
-  // members and injected-class-names nearest first. Mirrors searchClass.
+  // A search in the scope of class `c` for an unqualified name ([class.member.lookup]/3 to /6): in
+  // each class its own members, then its injected-class-name; the lookup sets of its base class
+  // subobjects merged where it declares neither. Mirrors searchClass.
   bool searchClass(ClassId c, Str n, bool typeOnly, Found& out) const {
     View v(*this, c, false);
-    u32 hops;
-    return nearest(View(*this), c, hops, [&](ClassId x) {
+    auto find = [&](ClassId x, Found& f) {
       Member m;
       if (readOwn(x, n, m)) {
-        if (typeOnly && m.kind.k != Kind::Type) return false;   // not considered: on to the base class
-        out = Found::of(m.kind, m.id);
-        out.decl = x;
-        out.naming = c;
-        out.inaccessible = m.kind.k == Kind::Type && x != c && !v.memberAccessible(x, m.access, c);
+        if (typeOnly && m.kind.k != Kind::Type) return false;   // not considered: on to the base classes
+        f = Found::of(m.kind, m.id);
+        f.decl = x;
+        f.naming = c;
+        f.inaccessible = m.kind.k == Kind::Type && x != c && !v.memberAccessible(x, m.access, c);
         return true;
       }
       EventId inj = injectedName(x, n);
       if (inj.v == NONE) return false;
-      out = Found{};
-      out.kind = Found::Type;
-      out.ty = types->classT(x);
-      out.decl = x;
-      out.naming = c;
-      out.id = inj;
-      out.injected = true;
-      out.inaccessible = x != c && !v.memberAccessible(x, Access::Public, c);
+      f = Found{};
+      f.kind = Found::Type;
+      f.ty = types->classT(x);
+      f.decl = x;
+      f.naming = c;
+      f.id = inj;
+      f.injected = true;
+      f.inaccessible = x != c && !v.memberAccessible(x, Access::Public, c);
       return true;
-    }).v != NONE;
+    };
+    return lookupSetOf(View(*this), c, find).result(c, out);
   }
   // A search in the scope `si` ([basic.lookup.general]/3).
   bool searchScope(u32 si, Str n, bool typeOnly, Found& out) const {
@@ -470,26 +536,27 @@ struct State {
         }
         return Found{};
       case Lookup::Member: {
-        u32 hops;
-        nearest(View(*this), c, hops, [&](ClassId x) {
+        auto find = [&](ClassId x, Found& g) {
           Member m;
           if (readOwn(x, n, m)) {
-            f = Found::of(m.kind, m.id);
-            f.decl = x;
-            f.naming = c;
+            g = Found::of(m.kind, m.id);
+            g.decl = x;
+            g.naming = c;
             return true;
           }
           if (x == c) return false;
           EventId inj = injectedName(x, n);
           if (inj.v == NONE) return false;
-          f.kind = Found::Type;
-          f.ty = types->classT(x);
-          f.decl = x;
-          f.naming = c;
-          f.id = inj;
-          f.injected = true;
+          g = Found{};
+          g.kind = Found::Type;
+          g.ty = types->classT(x);
+          g.decl = x;
+          g.naming = c;
+          g.id = inj;
+          g.injected = true;
           return true;
-        });
+        };
+        lookupSetOf(View(*this), c, find).result(c, f);
         return f;
       }
       case Lookup::Own: {
@@ -587,11 +654,18 @@ struct State {
       if (classIdx[i].id == c) return classIdx[i].def;
     return EventId{};
   }
-  // The base class of class `c` that the log up to point `p` gives (viewAt in Lookup.lean).
-  bool baseAt(u32 p, ClassId c, ClassId& b, Access& a) const {
+  // The base classes of class `c` that the log up to point `p` gives (viewAt in Lookup.lean).
+  u32 baseCountAt(u32 p, ClassId c) const {
     u32 saved = limit;
     limit = p;
-    bool r = baseOf(c, b, a);
+    u32 r = baseCount(c);
+    limit = saved;
+    return r;
+  }
+  bool baseAtPoint(u32 p, ClassId c, u32 i, ClassId& b, Access& a) const {
+    u32 saved = limit;
+    limit = p;
+    bool r = baseAt(c, i, b, a);
     limit = saved;
     return r;
   }

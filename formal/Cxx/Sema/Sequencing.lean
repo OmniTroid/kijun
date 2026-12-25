@@ -84,7 +84,7 @@ def expr (o : Seq) : Nat → TExpr → TExpr
     | .memAccess c x y => .memAccess c (go x) (go y)
     | .inThis p a => .inThis p (go a)
     | .activate ds a => .activate ds (go a)
-    | .base c a => .base c (go a)
+    | .base c k a => .base c k (go a)
     | .upcast c n a => .upcast c n (go a)
     | .downcast c n a => .downcast c n (go a)
 

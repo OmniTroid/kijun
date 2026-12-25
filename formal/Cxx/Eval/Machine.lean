@@ -270,10 +270,9 @@ def derivesFrom (L : Layouts) : Nat → Lookup.ClassId → Lookup.ClassId → Bo
   | 0, _, _ => false
   | fuel + 1, d, b =>
     d == b || match L.cls? d with
-      | some c => if c.hasBase then match c.members.head? with
-          | some (.classT x) => derivesFrom L fuel x b
+      | some c => (c.members.take c.bases).any fun t => match t with
+          | .classT x => derivesFrom L fuel x b
           | _ => false
-        else false
       | none => false
 
 /-- [I] The value of a bit-field of width `w` and type `ty` that a store gives it
@@ -455,11 +454,11 @@ def unqual : Ty → Ty
   | t => t
 
 /-- The subobjects of a standard-layout class object that are pointer-interconvertible with it
-([basic.compound]/4): its base class subobject and its first non-static data member, unless that
-is a bit-field, which has no address ([class.bit]/3). -/
+([basic.compound]/7): each of its base class subobjects and its first non-static data member,
+unless that is a bit-field, which has no address ([class.bit]/3). -/
 def interKids (c : ClassLayout) : List Nat :=
-  let first := if c.hasBase then 1 else 0
-  (if c.hasBase then [0] else []) ++
+  let first := c.bases
+  List.range c.bases ++
   (if first < c.members.length && (c.widths.getD first none).isNone then [first] else [])
 
 /-- The objects pointer-interconvertible with the one at `path` ([basic.compound]/4): a union
@@ -562,7 +561,7 @@ def ptrOrder (L : Layouts) (root : Ty) (p q : Ptr) : Option Bool :=
       | .classT id =>
         match L.cls? id with
         | some c =>
-          if c.isUnion || (c.hasBase && (a.getD pos 1 == 0 || b.getD pos 1 == 0)) then none else firstLess a b
+          if c.isUnion || a.getD pos c.bases < c.bases || b.getD pos c.bases < c.bases then none else firstLess a b
         | none => firstLess a b
       | _ => firstLess a b
     | _, _ => none
@@ -772,14 +771,14 @@ def evalL (fuel : Nat) (c : Ctx) (e : TExpr) : M Loc :=
       if (← get).layouts.typeAt a.ty loc.path != .classT cls then
         ub "[expr.ref]/10" "member access through a glvalue that does not designate an object of the class"
       else pure { loc with path := loc.path ++ [k] }
-    | .base cls obj => do
+    | .base cls k obj => do
       -- [dcl.init.ref]/5: the base class subobject of the object, which need not be within its
       -- lifetime ([basic.life]/8)
       let loc ← evalL fuel c obj
       let a ← getAlloc loc.alloc
       if (← get).layouts.typeAt a.ty loc.path != .classT cls then
         ub "[dcl.init.ref]/5, [defns.undefined]" "the base class subobject of a glvalue that does not designate an object of the derived class"
-      else pure { loc with path := loc.path ++ [0] }
+      else pure { loc with path := loc.path ++ [k] }
     | .memAccess cls obj mp => do
       -- [expr.mptr.oper]/4: E1 is sequenced before E2
       let loc ← evalL fuel c obj
@@ -902,26 +901,21 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
         let L := (← get).layouts
         if L.typeAt a.ty path != .classT cls then
           ub "[conv.ptr]/3, [defns.undefined]" "a pointer that does not point to an object of the derived class converted to a base class"
-        else pure (.ptr (ptrTo L a.ty ai (path ++ List.replicate n 0)))
+        else pure (.ptr (ptrTo L a.ty ai (path ++ n)))
       | _, _, _ => stop (.limit "a pointer past the end of an object converted to a pointer to a base class is not modelled")
     | .downcast cls n e => do
-      -- [expr.static.cast]/11: to the object of the derived class whose base class subobject the
-      -- pointer points to; the null pointer value stays null; otherwise undefined
+      -- [expr.static.cast]/10: to the object of the derived class whose base class subobject at the
+      -- path semantic analysis recorded the pointer points to; the null pointer value stays null;
+      -- otherwise undefined (another subobject of the base class, of another object)
       let p ← asPtr (← evalR fuel c e)
-      let bad : M Val := ub "[expr.static.cast]/11" "a pointer to a base class that does not point to a base class subobject of an object of the derived class"
+      let bad : M Val := ub "[expr.static.cast]/10" "a pointer to a base class that does not point to a base class subobject of an object of the derived class"
       match p, allocOf p, objectPath p with
       | .null, _, _ => pure (.ptr .null)
       | _, some ai, some path => do
         let a ← getAlloc ai
         let L := (← get).layouts
-        let pre := path.take (path.length - n)
-        -- each step up is from a base class subobject to the object of which it is one
-        let steps := (List.range n).all fun i =>
-          path.getD (pre.length + i) 1 == 0 &&
-          match L.typeAt a.ty (path.take (pre.length + i)) with
-          | .classT id => ((L.cls? id).map (·.hasBase)).getD false
-          | _ => false
-        if path.length < n || !steps || L.typeAt a.ty pre != .classT cls then bad
+        let pre := path.take (path.length - n.length)
+        if path.length < n.length || path.drop pre.length != n || L.typeAt a.ty pre != .classT cls then bad
         else pure (.ptr (ptrTo L a.ty ai pre))
       | _, _, _ => bad
     | .intConv to a => do
@@ -1190,7 +1184,7 @@ def invoke (fuel : Nat) (c : Ctx) (e : TExpr) (result : Option Loc) : M Val :=
                 let qa ← getAlloc ai
                 if L.typeAt qa.ty path != .classT x then
                   ub "[conv.ptr]/3, [defns.undefined]" "a pointer that does not point to an object of the derived class converted to a base class"
-                else pure (.ptr (ptrTo L qa.ty ai (path ++ List.replicate n 0)))
+                else pure (.ptr (ptrTo L qa.ty ai (path ++ n)))
               | _, _, _ => stop (.limit "a pointer past the end of an object converted to a pointer to a base class is not modelled")
             | _, _ => pure r
     | _ => stop (.internal "not a call")

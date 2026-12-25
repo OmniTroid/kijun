@@ -186,10 +186,12 @@ struct ClassDef {
   lookup::ClassId outer{};      // the class it is a member of, for a nested class
   u32 unnamedFrom = 0, unnamedN = 0;   // in `members`: its unnamed bit-fields ([class.bit]/2)
   bool isUnion = false;                // class-key `union` ([class.union.general]/1)
-  // Its base-clause ([class.derived.general]/1): the direct base class, none (NONE) for none,
-  // and the access of the base-specifier ([class.access.base]/2). The subset has one.
-  lookup::ClassId base{};
-  Access baseAccess = Access::Public;
+  // Its base-clause ([class.derived.general]/1): the direct base classes in the order of their
+  // base-specifiers, each with the access of its base-specifier ([class.access.base]/2).
+  static constexpr u32 maxBases = 64;
+  lookup::ClassId bases[maxBases];
+  Access baseAccess[maxBases];
+  u32 nbases = 0;
   bool final_ = false;                 // marked `final` ([class.pre]/1)
   u32 done = 0;   // the event of its completion ([class.mem.general]/8)
 };
@@ -445,14 +447,17 @@ enum class TK : u8 {
   // ([class.union.general]/5): for each distance in `args` from `argsFrom`, from the end of the
   // path of the object `a` designates, the union member there is created if it is not active.
   Activate,
-  // The base class subobject of the object of class `cls` the glvalue `a` designates, which need
-  // not be within its lifetime ([dcl.init.ref]/5, [basic.life]/8): a glvalue.
+  // The direct base class subobject `value2` (the base-specifier `value2`) of the object of class
+  // `cls` the glvalue `a` designates, which need not be within its lifetime ([dcl.init.ref]/5,
+  // [basic.life]/8): a glvalue.
   Base,
-  // A pointer `a` to an object of class `cls` converted to a pointer to its base class `value2`
-  // hops up, the null pointer value to the null pointer value ([conv.ptr]/3).
+  // A pointer `a` to an object of class `cls` converted to a pointer to its base class subobject at
+  // the path of base-specifiers in `args` (argsFrom, argsN), the null pointer value to the null
+  // pointer value ([conv.ptr]/3).
   Upcast,
-  // static_cast of a pointer `a` to the base class `value2` hops up from class `cls` to a pointer
-  // to `cls`: to the object of which it points to the base class subobject ([expr.static.cast]/11).
+  // static_cast of a pointer `a` to a base class of class `cls`, at the path in `args`, to a pointer
+  // to `cls`: to the object of which it points to the base class subobject at that path
+  // ([expr.static.cast]/10).
   Downcast,
   // In a list of initializations of an object: the record of the dynamic type of the object of
   // polymorphic class `cls` at the path set to `cls` in the phase `op` (DynPhase), by its constructor
@@ -562,14 +567,16 @@ struct DtorInfo {
 // ([class.virtual]/2), the function a virtual call of `fn` runs for an object of that dynamic type
 // ([expr.call]/2): its object is `up` base class hops above the object of `fn`'s class; `pure` when it
 // is a pure virtual function ([class.abstract]/6); for a covariant return type, the result converted to
-// a base class `hops` hops up from the class `ret` (NONE for none) ([class.virtual]/9). Mirrors
+// its base class subobject at the path `retPath` from the class `ret` (NONE for none) ([class.virtual]/9).
+// Mirrors
 // FinalOverrider in Elab.lean.
 struct FinalOverrider {
   lookup::FunId fn, final_;
   u32 up = 0;
   bool pure = false;
   lookup::ClassId ret{};
-  u32 hops = 0;
+  u32 retPath[16] = {};
+  u32 retN = 0;
 };
 // The final overriders in a polymorphic class, in Program::overriders (VTable).
 struct VTable {
@@ -624,7 +631,9 @@ struct ClassLayout {
   // A union ([class.union.general]): its members overlap at offset 0, and its first cell is not a
   // scalar but the record of which member is active, of the union's own type.
   bool isUnion = false;
-  bool hasBase = false;   // its first member is the base class subobject ([class.derived.general]/2)
+  bool hasBase = false;   // its first members are base class subobjects ([class.derived.general]/2),
+  u32 nbases = 0;         // this many
+  u32 primary = 0xffffffffu;   // its primary base, by its index (Itanium C++ ABI 2.4), or NONE
   // Empty in the sense of the Itanium C++ ABI; POD for the purpose of layout, and the data size
   // (ClassLayout.empty, .pod, .dsize in Types.lean).
   bool empty = false, pod = true;

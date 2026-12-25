@@ -1,6 +1,7 @@
 // Mirrors formal/Cxx/Sema/Types.lean and Elab.lean: name lookup, types, value categories
 // and the implicit conversions, producing a typed program.
 #include "lookup.h"
+#include "access.h"
 #include "overload.h"
 #include "entities.h"
 
@@ -410,7 +411,7 @@ struct Virtual {
   // is (Virtual.up, .retConv)
   u32 up = 0;
   ClassId retCls{};
-  u32 retHops = 0;
+  BasePath retPath = BasePath{};
 };
 // A static data member ([class.static.data]): one object with static storage duration, the
 // variable `id`, not a subobject of the class.
@@ -486,10 +487,10 @@ struct ClassInfo {
   ClassId outer{};        // the class it is a member of ([class.nest])
   bool isUnion = false;          // [class.union.general]/1
   bool trivialDefault = false;   // its default constructor is trivial and not deleted ([class.default.ctor]/3)
-  // Its direct base class, its first subobject, none (NONE) for none, and the access of the
-  // base-specifier ([class.derived.general]/1, [class.access.base]/2).
-  ClassId base{};
-  Access baseAccess = Access::Public;
+  // The number of its direct base classes, its first subobjects in the order of their
+  // base-specifiers, whose members have their classes and accesses ([class.derived.general]/1, /2,
+  // [class.access.base]/2).
+  u32 nbases = 0;
   bool ownFields = false;   // it declares a non-static data member or a bit-field ([class.prop]/2)
   bool dtorVirtual = false, dtorPure = false;   // its destructor is virtual, pure
   // The virtual functions of the class and of its base classes, each with its final overrider in
@@ -808,22 +809,36 @@ struct Sema {
       if (access[i] == cls) return true;
     return false;
   }
-  // The direct base class of class `c` as the log's `define` events before the point give it
+  // The direct base classes of class `c` as the log's `define` events before the point give them
   // (viewAt in Lookup.lean).
-  bool baseOf(ClassId c, ClassId& b, Access& a) const { return lk && lk->baseAt(point, c, b, a); }
+  u32 baseCountOf(ClassId c) const { return lk ? lk->baseCountAt(point, c) : 0; }
+  bool baseAtOf(ClassId c, u32 i, ClassId& b, Access& a) const { return lk && lk->baseAtPoint(point, c, i, b, a); }
   // The classes and the point of use as the access rules see them ([class.access.base]): the base
   // classes the log gives at the point, and R occurring in a direct member of each class in
   // `access`. Mirrors Env.view.
   struct View : AccessView {
     const Sema& s;
     explicit View(const Sema& x) : s(x) {}
-    bool base(ClassId c, ClassId& b, Access& a) const override { return s.baseOf(c, b, a); }
+    u32 baseCount(ClassId c) const override { return s.baseCountOf(c); }
+    bool baseAt(ClassId c, u32 i, ClassId& b, Access& a) const override { return s.baseAtOf(c, i, b, a); }
     bool isIn(ClassId c) const override { return s.accessible(c); }
     u32 inMemberN() const override { return s.access.n; }
     ClassId inMember(u32 i) const override { return s.access[i]; }
   };
-  // The number of base class hops from class `d` up to class `b`, or NONE ([class.derived.general]/2).
-  u32 steps(ClassId d, ClassId b) const { return View(*this).steps(d, b); }
+  // The view of this analysis, which [over.ics.rank]/4.4 asks whether one base class is derived from
+  // another (Conv.above in Overload.lean: the base classes of the target).
+  View selfView{*this};
+  // Whether class `b` is class `d` or a base class of it, ambiguous or not (Env.reaches).
+  bool reaches(ClassId d, ClassId b) const { return d == b || View(*this).derived(d, b); }
+  // The path from class `d` to its base class subobject of class `b`, if `b` is `d` or an unambiguous
+  // base class of `d` (Env.path?).
+  bool pathOf(ClassId d, ClassId b, BasePath& p) const { return View(*this).path(d, b, p); }
+  // The path from class `d` to its base class subobject of class `b`: a conversion to an ambiguous base
+  // class is ill-formed ([conv.ptr]/3, [dcl.init.ref]/5, [class.member.lookup]/10; Env.basePath).
+  bool basePath(ClassId d, ClassId b, BasePath& p) {
+    if (pathOf(d, b, p)) return true;
+    return err("the base class is ambiguous");
+  }
   // What class member lookup found for a name in class `c` ([class.member.lookup]; MemberFound in
   // Elab.lean): the lookup set, its declarations `foundIds[setFrom .. setFrom + setN)` latest first,
   // the class whose scope declares them, the number of base class hops from `c` up to it, and the
@@ -832,7 +847,10 @@ struct Sema {
   struct MemberFound {
     lookup::Found f;
     ClassId decl;
-    u32 hops = 0;
+    // the path from the class searched to its base class subobject of `decl`, if `decl` is an
+    // unambiguous base of it ([expr.ref]/9)
+    bool hasPath = false;
+    BasePath path;
     u32 setFrom = 0, setN = 0;
     bool hasEnt = false;
     VarInfo ent{};
@@ -852,8 +870,7 @@ struct Sema {
     out = MemberFound{};
     out.f = f;
     out.decl = f.decl;
-    u32 k = steps(c, f.decl);
-    out.hops = k == NONE ? 0 : k;
+    out.hasPath = pathOf(c, f.decl, out.path);
     out.setFrom = foundIds.n;
     lk->lookupSet(f, n, foundIds);
     out.setN = foundIds.n - out.setFrom;
@@ -877,7 +894,27 @@ struct Sema {
   // Env.memberLookup.
   bool memberLookup(ClassId c, Str n, MemberFound& out, bool& found) {
     found = lookupMember(c, n, out);
-    if (!found || !beingDefined(c)) return true;
+    if (!found) {
+      // nothing found from the point, or an invalid declaration set (/6), against what the complete
+      // class finds (differsFromComplete in Elab.lean)
+      bool here = ambiguousMember(c, n);
+      if (beingDefined(c) && lk) {
+        lookup::EventId done = lk->completionOf(c);
+        if (done.v != NONE) {
+          lookup::Found a = lk->classifyAt(point, access.p, access.n, lookup::Lookup::Member, n, c);
+          lookup::Found b = lk->classifyAt(done.v + 1, access.p, access.n, lookup::Lookup::Member, n, c);
+          if (!(a == b) && (a.ambiguous || b.ambiguous))
+            return err("the name found in the class here is not what the complete class finds; the program is ill-formed, no diagnostic required ([class.member.lookup]/6)");
+        }
+      }
+      if (here) {
+        char buf[256];
+        lookup::ambiguousMessage(buf, sizeof buf, n);
+        return err(buf);
+      }
+      return true;
+    }
+    if (!beingDefined(c)) return true;
     lookup::EventId done = lk->completionOf(c);
     if (done.v == NONE) return true;
     u32 saved = point;
@@ -906,52 +943,59 @@ struct Sema {
     anon = mf.ent.fieldIn != NONE;
     return true;
   }
-  // The base class subobject `hops` hops up from the object `e` of class `cls`: each the first
-  // subobject of its derived class ([class.derived.general]/2), the base class being the one the
-  // log's `define` events give (baseOf), so also for a class being defined (Env.toBase).
-  u32 toBase(ClassId cls, u32 hops, u32 e) {
-    for (; hops > 0; hops--) {
+  // Whether the declaration set of the search for `n` in class `c` from the point is invalid
+  // ([class.member.lookup]/6).
+  bool ambiguousMember(ClassId c, Str n) const {
+    return lk && lk->classifyAt(point, access.p, access.n, lookup::Lookup::Member, n, c).ambiguous;
+  }
+  // The base class subobject at the path of base-specifiers `p` from the object `e` of class `cls`:
+  // the base class subobject `k` of a class is its subobject `k` ([class.derived.general]/2), the base
+  // classes being those the log's `define` events give, so also for a class being defined
+  // (Env.toBase).
+  u32 toBase(ClassId cls, const BasePath& p, u32 e) {
+    for (u32 i = 0; i < p.n; i++) {
       ClassId b;
       Access a;
-      if (!baseOf(cls, b, a)) break;
+      if (!baseAtOf(cls, p.k[i], b, a)) break;
       u32 m = un(TK::Member, e);
       prog.exprs[m].cls = cls;
-      prog.exprs[m].value2 = 0;
+      prog.exprs[m].value2 = p.k[i];
       e = m;
       cls = b;
     }
     return e;
   }
-  // The glvalue `e` of class `cls` as its base class subobject `hops` hops up ([dcl.init.ref]/5).
-  u32 toBaseL(ClassId cls, u32 hops, u32 e) {
-    for (; hops > 0; hops--) {
+  // The glvalue `e` of class `cls` as its base class subobject at the path `p` ([dcl.init.ref]/5).
+  u32 toBaseL(ClassId cls, const BasePath& p, u32 e) {
+    for (u32 i = 0; i < p.n; i++) {
       ClassId b;
       Access a;
-      if (!baseOf(cls, b, a)) break;
+      if (!baseAtOf(cls, p.k[i], b, a)) break;
       u32 x = un(TK::Base, e);
       prog.exprs[x].cls = cls;
+      prog.exprs[x].value2 = p.k[i];
       e = x;
       cls = b;
     }
     return e;
   }
-  // The number of hops from the class of type `d` up to the class of type `b`, a base class of it,
-  // else NONE (Env.baseSteps).
-  u32 baseSteps(TypeId d, TypeId b) const {
-    if (!isClass(d) || !isClass(b) || !classById(types[d].cls)) return NONE;
-    u32 k = steps(types[d].cls, types[b].cls);
-    return k == 0 ? NONE : k;
+  // Whether the class of type `b` is a base class of the class of type `d`, ambiguous or not
+  // (Env.baseSteps).
+  bool baseSteps(TypeId d, TypeId b) const {
+    if (!isClass(d) || !isClass(b) || !classById(types[d].cls)) return false;
+    return View(*this).derived(types[d].cls, types[b].cls);
   }
-  u32 ptrBaseSteps(TypeId d, TypeId b) const {
-    if (!isPtr(d) || !isPtr(b)) return NONE;
+  bool ptrBaseSteps(TypeId d, TypeId b) const {
+    if (!isPtr(d) || !isPtr(b)) return false;
     return baseSteps(types[d].inner, types[b].inner);
   }
   // An expression of class type converted to its base class `t` as a glvalue: the base class
   // subobject of the object it designates, a prvalue being materialized first; anything else
-  // unchanged. The base class is accessible unless `anyAccess` (Env.asBase).
+  // unchanged. The base class is unambiguous, and accessible unless `anyAccess` (Env.asBase).
   bool asBase(TypeId t, R& r, bool anyAccess = false) {
-    u32 n = baseSteps(r.ty, t);
-    if (n == NONE) return true;
+    if (!baseSteps(r.ty, t)) return true;
+    BasePath n;
+    if (!basePath(types[r.ty].cls, types[t].cls, n)) return false;
     if (!anyAccess && !baseOk(types[t].cls, types[r.ty].cls)) return err("the base class is inaccessible here");
     if (!r.lvalue && !r.xv) {
       if (!dtorCheck(r.ty)) return false;   // [class.temporary]/1
@@ -965,10 +1009,15 @@ struct Sema {
     r.zeroLit = false;
     return true;
   }
-  u32 upcast(TypeId from, u32 hops, u32 e) {
-    u32 u = un(TK::Upcast, e);
+  // A pointer of type `from` converted to a pointer to its base class subobject at the path `p`
+  // ([conv.ptr]/3); with `kind` Downcast, the reverse ([expr.static.cast]/10), `from` then the
+  // pointer to the derived class.
+  u32 upcast(TypeId from, const BasePath& p, u32 e, TK kind = TK::Upcast) {
+    u32 u = un(kind, e);
     prog.exprs[u].cls = types[types[from].inner].cls;
-    prog.exprs[u].value2 = hops;
+    prog.exprs[u].argsFrom = prog.args.n;
+    prog.exprs[u].argsN = p.n;
+    for (u32 i = 0; i < p.n; i++) prog.args.push(p.k[i]);
     return u;
   }
   // Whether the member declared in class `decl` with access `acc`, designated in class `n`, can be
@@ -1018,7 +1067,7 @@ struct Sema {
     if (types[a].kind == TyKind::Ptr && types[b].kind == TyKind::Ptr) return related(types[a].inner, types[b].inner);
     if (!isClass(a) || !isClass(b)) return false;
     ClassId x = types[a].cls, y = types[b].cls;
-    return x != y && (steps(x, y) != NONE || steps(y, x) != NONE);
+    return x != y && (reaches(x, y) || reaches(y, x));
   }
   const CtorInfo& ctorAt(const ClassInfo& c, u32 k) const { return ctorInfos[c.cFrom + k]; }
   TypeId ctorParam(const CtorInfo& c, u32 i) const { return methodParams[c.paramsFrom + i]; }
@@ -1107,7 +1156,7 @@ struct Sema {
   bool entitiesBound(const ClassInfo& c, const ClassDef& d) const {
     // the subobjects of the class are its base class subobject, if it has a base class, then the
     // members of `d` in order: member `k` of `d` is subobject `k + nb`
-    u32 nb = d.base.v != NONE ? 1 : 0;
+    u32 nb = d.nbases;
     auto is = [&](u32 id, const VarInfo& v) {
       const VarInfo* b = entity(id);
       return id == NONE || (b && b->same(v));
@@ -1371,7 +1420,7 @@ struct Sema {
   // sequence.
 
   // [dcl.init.ref]/4: `t` is reference-related to `s`: similar ([conv.qual]/2) or a base class.
-  bool refRelated(TypeId t, TypeId s) { return overload::similar(types, t, s) || baseSteps(s, t) != NONE; }
+  bool refRelated(TypeId t, TypeId s) { return overload::similar(types, t, s) || baseSteps(s, t); }
   // The type is class `x` or a reference to it ([over.best.ics.general]/4).
   bool ofClass(ClassId x, TypeId t) const {
     if (types[t].kind == TyKind::Ref) t = types[t].inner;
@@ -1455,12 +1504,11 @@ struct Sema {
         k.ptr = overload::PtrConv::ToVoid;
         return via(types.ptr(S.c, T.inner), k);
       }
-      u32 n = baseSteps(S.inner, T.inner);
-      if (n == NONE) return false;
+      if (!baseSteps(S.inner, T.inner)) return false;
       k.ptr = overload::PtrConv::ToBase;  // [conv.ptr]/3
       k.d = types[S.inner].cls;
       k.b = types[T.inner].cls;
-      k.hops = n;
+      k.view = &selfView;
       return via(types.ptr(S.c, T.inner), k);
     }
     // [conv.ptr]/1, [conv.mem]/1: a null pointer constant
@@ -1490,15 +1538,15 @@ struct Sema {
     ics = overload::Ics();
     viable = false;
     if (isClass(pt)) {
-      u32 n = src == pt ? 0 : baseSteps(src, pt);
-      if (n == NONE) return user ? userByCtor(types[pt].cls, r, ref, viable, ics) : true;
+      bool derived = src != pt && baseSteps(src, pt);
+      if (src != pt && !derived) return user ? userByCtor(types[pt].cls, r, ref, viable, ics) : true;
       viable = true;
       ics.s.src = src;
-      if (n > 0) {
+      if (derived) {
         overload::Conv k = conv(overload::ConvKind::DerivedToBase);
         k.d = types[src].cls;
         k.b = types[pt].cls;
-        k.hops = n;
+        k.view = &selfView;
         ics.s.push(overload::Step{k, src, pt});
       }
     } else {
@@ -1527,11 +1575,11 @@ struct Sema {
     bool direct = true;
     if (overload::qualConv(types, types.ptr(r.c, s), types.ptr(c, t))) {
       if (s != t) d.push(overload::Step{conv(overload::ConvKind::Qual), s, t});
-    } else if (isClass(s) && isClass(t) && baseSteps(s, t) != NONE && (c || !r.c)) {
+    } else if (isClass(s) && isClass(t) && baseSteps(s, t) && (c || !r.c)) {
       overload::Conv k = conv(overload::ConvKind::DerivedToBase);
       k.d = types[s].cls;
       k.b = types[t].cls;
-      k.hops = baseSteps(s, t);
+      k.view = &selfView;
       d.push(overload::Step{k, s, t});
     } else {
       direct = false;
@@ -1663,7 +1711,7 @@ struct Sema {
   // reference yet.
   bool copyArg(TypeId pt, R r, u32& out) {
     const Type P = types[pt];
-    if (P.kind == TyKind::Ref && r.bit == NONE && (P.c || !r.c) && (r.ty == P.inner || baseSteps(r.ty, P.inner) != NONE)) {
+    if (P.kind == TyKind::Ref && r.bit == NONE && (P.c || !r.c) && (r.ty == P.inner || baseSteps(r.ty, P.inner))) {
       if (!asBase(P.inner, r)) return false;
       out = un(TK::Addr, r.e);
       return true;
@@ -1740,9 +1788,10 @@ struct Sema {
     if (isPtr(to) && isPtr(p.ty)) {
       if (ptrCompatible(to, p.ty)) { out = p.e; return true; }
       // [conv.ptr]/3: to a pointer to an accessible base class, with the qualification ([conv.qual])
-      u32 n = ptrBaseSteps(p.ty, to);
-      if (n != NONE) {
+      if (ptrBaseSteps(p.ty, to)) {
         if (!types[to].c && types[p.ty].c) return err("cannot convert between these pointer types");
+        BasePath n;
+        if (!basePath(types[types[p.ty].inner].cls, types[types[to].inner].cls, n)) return false;
         if (!baseOk(types[types[to].inner].cls, types[types[p.ty].inner].cls)) return err("the base class is inaccessible here");
         out = upcast(p.ty, n, p.e);
         return true;
@@ -1765,7 +1814,7 @@ struct Sema {
     if (isClass(to) && isClass(p.ty)) {
       // copy-initialization from an object of the same class or of a derived class: the constructors,
       // with the object as the argument ([dcl.init.general]/16.6.2.1, [over.match.ctor])
-      if (to == p.ty || baseSteps(p.ty, to) != NONE) return copyFrom(types[to].cls, r, false, out);
+      if (to == p.ty || baseSteps(p.ty, to)) return copyFrom(types[to].cls, r, false, out);
       return err("cannot convert between different classes");
     }
     if (types[to].kind == TyKind::Enum && types[p.ty].kind == TyKind::Enum) {
@@ -1859,7 +1908,7 @@ struct Sema {
   // standard conversions only ([over.best.ics.general]/4).
   bool convertTo(TypeId to, R r, u32& out) {
     TypeId src = rvalue(r).ty;
-    if (!isClass(to) || (isClass(src) && (src == to || baseSteps(src, to) != NONE))) return convertStd(to, r, out);
+    if (!isClass(to) || (isClass(src) && (src == to || baseSteps(src, to)))) return convertStd(to, r, out);
     const ClassInfo* ci = clsOf(to);
     if (!ci) return err("the class is incomplete here");
     const ClassInfo c = *ci;
@@ -1892,7 +1941,7 @@ struct Sema {
     if (!isClass(to)) return convertTo(to, r, out);
     // from the class or a class derived from it, the constructors with the object as the argument
     // (/16.6.2.1); from another type too, the explicit ones included
-    if (s == to || baseSteps(s, to) != NONE) return copyFrom(types[to].cls, r, true, out);
+    if (s == to || baseSteps(s, to)) return copyFrom(types[to].cls, r, true, out);
     const ClassInfo* ci = clsOf(to);
     if (!ci) return err("the class is incomplete here");
     const ClassInfo c = *ci;
@@ -1959,12 +2008,11 @@ struct Sema {
     ics = overload::Ics();
     ics.s.src = obj.ty;
     if (d != x) {
-      u32 n = steps(d, x);
-      if (n == NONE) return false;
+      if (!View(*this).derived(d, x)) return false;
       overload::Conv k = conv(overload::ConvKind::DerivedToBase);
       k.d = d;
       k.b = x;
-      k.hops = n;
+      k.view = &selfView;
       ics.s.push(overload::Step{k, obj.ty, xt});
     }
     bool rv = !obj.lvalue;
@@ -2287,13 +2335,15 @@ struct Sema {
       bool toVoid = types.isBasic(types[l.ty].inner, Basic::Void) || types.isBasic(types[r.ty].inner, Basic::Void);
       // [expr.type]/4: for pointers to a class and to a class derived from it, the composite
       // pointer type points to the base class ([conv.ptr]/3)
-      u32 rUp = ptrBaseSteps(r.ty, l.ty), lUp = ptrBaseSteps(l.ty, r.ty);
-      if ((rUp != NONE || lUp != NONE) && isCmp) {
-        const R& d = rUp != NONE ? r : l;
-        const R& b = rUp != NONE ? l : r;
+      bool rUp = ptrBaseSteps(r.ty, l.ty), lUp = ptrBaseSteps(l.ty, r.ty);
+      if ((rUp || lUp) && isCmp) {
+        const R& d = rUp ? r : l;
+        const R& b = rUp ? l : r;
+        BasePath n;
+        if (!basePath(types[types[d.ty].inner].cls, types[types[b.ty].inner].cls, n)) return false;
         if (!baseOk(types[types[b.ty].inner].cls, types[types[d.ty].inner].cls)) return err("the base class is inaccessible here");
-        u32 de = upcast(d.ty, rUp != NONE ? rUp : lUp, d.e);
-        return rUp != NONE ? ptrCmpNull(l.e, de) : ptrCmpNull(de, r.e);
+        u32 de = upcast(d.ty, n, d.e);
+        return rUp ? ptrCmpNull(l.e, de) : ptrCmpNull(de, r.e);
       }
       if (types[l.ty].inner != types[r.ty].inner && toVoid && isCmp) return ptrCmpNull(l.e, r.e);
       // [expr.type]/4.6: similar pointer types have a composite pointer type, cv-combined ([conv.qual]/3)
@@ -2442,7 +2492,6 @@ struct Sema {
     bool found;
     if (!memberLookup(desig, n, mf, found)) return false;
     if (!found) return err(noMember(desig));
-    u32 hops = mf.hops;
     // [class.static.general]/1: a static member named by member access; the object expression
     // is evaluated, its value discarded
     bool isStatic;
@@ -2460,8 +2509,6 @@ struct Sema {
       obj.e = oe;
       obj.xv = true;
     }
-    obj.e = toBase(cls, steps(cls, desig) + hops, obj.e);
-    obj.ty = types.classT(mf.decl);
     const VarInfo& v = mf.ent;
     if (!mf.hasEnt || v.field == NONE) {
       // [expr.ref]/8: a member function is only the left operand of a call; a nested type is not
@@ -2469,6 +2516,15 @@ struct Sema {
       if (mf.method()) return err("a member function is not called");
       return err("the name names a type");
     }
+    // the object converted to the class of which the member is a direct member: through the
+    // designating class, an unambiguous base of the object's class ([class.access.base]/6), to the
+    // member's class, an unambiguous base of the designating class ([expr.ref]/9)
+    BasePath p1;
+    if (!pathOf(cls, desig, p1)) return err("the class the member is named in is an ambiguous base class of the object's class");
+    if (!mf.hasPath) return err("the member is a member of an ambiguous base class of the class it is named in");
+    obj.e = toBase(cls, p1, obj.e);
+    obj.e = toBase(desig, mf.path, obj.e);
+    obj.ty = types.classT(mf.decl);
     if (v.fieldIn != NONE) {
       // [class.union.anon]/1: a member of an anonymous union member, named as a member: the
       // anonymous union member, with its access, then its member, public in the union
@@ -2500,7 +2556,7 @@ struct Sema {
     TypeId t1 = e1.ty, t2 = e2.ty;
     bool pr1 = !e1.lvalue && !e1.xv, pr2 = !e2.lvalue && !e2.xv;
     bool compatible = overload::qualConv(types, types.ptr(e1.c, t1), types.ptr(e2.c, t2)) ||
-                      (baseSteps(t1, t2) != NONE && (e2.c || !e1.c));
+                      (baseSteps(t1, t2) && (e2.c || !e1.c));
     bool direct = !pr1 && !pr2 && compatible && (e2.lvalue ? e1.lvalue || e2.c : e1.xv);
     if (direct) {
       out.formed = out.direct = true;
@@ -2526,7 +2582,7 @@ struct Sema {
         out.c = e2.c;
         return true;
       }
-      if (baseSteps(t1, t2) != NONE) {
+      if (baseSteps(t1, t2)) {
         out.formed = true;
         out.target = t2;
         out.c = e1.c;
@@ -2721,8 +2777,12 @@ struct Sema {
       oe = un(TK::Temp, obj->e);
       prog.exprs[oe].value = obj->ty;
     }
-    u32 hops = steps(oc, ci.id);
-    oe = toBase(oc, hops == NONE ? 0 : hops, oe);
+    // [class.access.base]/6, [expr.ref]/9: through the designating class, an unambiguous base of the
+    // object's class, to the member function's class, an unambiguous base of it
+    BasePath p1, p2;
+    if (!pathOf(oc, desig, p1)) return done(err("the class the member is named in is an ambiguous base class of the object's class"));
+    if (!pathOf(desig, ci.id, p2)) return done(err("the member is a member of an ambiguous base class of the class it is named in"));
+    oe = toBase(desig, p2, toBase(oc, p1, oe));
     if (!args()) return done(false);
     u32 e = un(TK::MCall, oe);
     prog.exprs[e].cls = ci.id;
@@ -2749,9 +2809,11 @@ struct Sema {
     if (!clsOf(obj.ty)) return err(incompleteCall(types[obj.ty].cls));  // [expr.ref]/5
     ClassId id = types[obj.ty].cls;
     if (desig.v == NONE) desig = id;
-    if (steps(id, desig) == NONE) return err("the name is not a member of the object's class");
+    if (!reaches(id, desig)) return err("the name is not a member of the object's class");
     MemberFound mf;
-    if (!lookupMember(desig, n, mf)) return err("no member of that name");
+    bool found;
+    if (!memberLookup(desig, n, mf, found)) return false;
+    if (!found) return err("no member of that name");
     const ClassInfo* ci = classById(mf.decl);
     if (!ci) return err("no member of that name");
     const ClassInfo c = *ci;
@@ -2849,7 +2911,7 @@ struct Sema {
           if (v->memberOf.v != NONE) {
             // [expr.prim.id.general]/2: a non-static member of a class C named where the current
             // class is C or a class derived from it is transformed into the member access (*this).n
-            if (hasThis && steps(thisCls, v->memberOf) != NONE) {
+            if (hasThis && reaches(thisCls, v->memberOf)) {
               if (v->method) return err("a member function is not called");   // [expr.ref]/8
               return memberAccess(thisObject(), x.op, out);
             }
@@ -3030,8 +3092,9 @@ struct Sema {
           // [expr.mptr.oper]/2, /3: the object is of class y or of a class of which y is an
           // accessible base class
           ClassId ox = types[obj.ty].cls, oy = types[mp.ty].cls;
-        u32 hops = steps(ox, oy);
-          if (hops == NONE) return err("the pointer to member is of another class");
+          if (!reaches(ox, oy)) return err("the pointer to member is of another class");
+          BasePath hops;
+          if (!pathOf(ox, oy, hops)) return err("the class of the pointer to member is an ambiguous base class");
           if (!baseOk(oy, ox)) return err("the class of the pointer to member is an inaccessible base class");
           // [expr.mptr.oper]/2, /6: the object expression is a glvalue, a prvalue being
           // materialized; the result is an lvalue if it is one and an xvalue otherwise
@@ -3226,14 +3289,16 @@ struct Sema {
         if (isPtr(pa.ty) && isPtr(pb.ty)) {
           // [expr.cond]/7.3, [expr.type]/4: the composite pointer type of pointers to a class and to
           // a class derived from it points to the base class
-          u32 aUp = ptrBaseSteps(pa.ty, pb.ty), bUp = ptrBaseSteps(pb.ty, pa.ty);
-          if (aUp != NONE || bUp != NONE) {
-            const R& d = aUp != NONE ? pa : pb;
-            const R& b = aUp != NONE ? pb : pa;
+          bool aUp = ptrBaseSteps(pa.ty, pb.ty), bUp = ptrBaseSteps(pb.ty, pa.ty);
+          if (aUp || bUp) {
+            const R& d = aUp ? pa : pb;
+            const R& b = aUp ? pb : pa;
+            BasePath n;
+            if (!basePath(types[types[d.ty].inner].cls, types[types[b.ty].inner].cls, n)) return false;
             if (!baseOk(types[types[b.ty].inner].cls, types[types[d.ty].inner].cls)) return err("the base class is inaccessible here");
-            u32 de = upcast(d.ty, aUp != NONE ? aUp : bUp, d.e);
+            u32 de = upcast(d.ty, n, d.e);
             TypeId ct = types.ptr(types[pa.ty].c || types[pb.ty].c, types[b.ty].inner);
-            out = R{aUp != NONE ? node(false, de, pb.e) : node(false, pa.e, de), ct, false, false, false};
+            out = R{aUp ? node(false, de, pb.e) : node(false, pa.e, de), ct, false, false, false};
             return true;
           }
           // [expr.type]/4.6: similar pointer types have a composite pointer type, cv-combined
@@ -3321,7 +3386,7 @@ struct Sema {
           const ClassInfo c = *mc;
           // [over.call.func]/3: the implied object argument is (*this) where the current class is the
           // designating class or derived from it, else a contrived object
-          if (hasThis && steps(thisCls, mdesig) != NONE) {
+          if (hasThis && reaches(thisCls, mdesig)) {
             R self = thisObject();
             return memberCall(c, mdesig, mset, msetN, &self, thisCls, false, f.kind == EKind::MemberName, x.argsFrom, x.argsN, out);
           }
@@ -3369,19 +3434,20 @@ struct Sema {
         bool anyAcc = !x.boolean;
         if (isPtr(x.ty) && isPtr(pr.ty)) {
           bool cv = types[x.ty].c || !types[pr.ty].c;
-          u32 down = ptrBaseSteps(x.ty, pr.ty), up = ptrBaseSteps(pr.ty, x.ty);
-          if (down != NONE || up != NONE) {
+          bool down = ptrBaseSteps(x.ty, pr.ty), up = ptrBaseSteps(pr.ty, x.ty);
+          if (down || up) {
             if (!cv) return err("a cast cannot remove const here");
-            TypeId d = types[down != NONE ? x.ty : pr.ty].inner, b = types[down != NONE ? pr.ty : x.ty].inner;
+            TypeId d = types[down ? x.ty : pr.ty].inner, b = types[down ? pr.ty : x.ty].inner;
+            BasePath n;
+            if (!basePath(types[d].cls, types[b].cls, n)) return false;
             if (!anyAcc && !baseOk(types[b].cls, types[d].cls)) return err("the base class is inaccessible here");
             u32 e;
-            if (down != NONE) {
-              // [expr.static.cast]/11: to a pointer to a derived class, with at least the qualification
-              e = un(TK::Downcast, pr.e);
-              prog.exprs[e].cls = types[d].cls;
-              prog.exprs[e].value2 = down;
+            if (down) {
+              // [expr.static.cast]/10: to a pointer to a derived class, with at least the qualification;
+              // ill-formed without a valid conversion back ([conv.ptr]/3)
+              e = upcast(x.ty, n, pr.e, TK::Downcast);
             } else {
-              e = upcast(pr.ty, up, pr.e);   // [conv.ptr]/3
+              e = upcast(pr.ty, n, pr.e);   // [conv.ptr]/3
             }
             out = R{e, x.ty, false, false, false};
             return true;
@@ -3390,15 +3456,14 @@ struct Sema {
         if (types[x.ty].kind == TyKind::Ref) {
           bool c = types[x.ty].c;
           TypeId t = types[x.ty].inner;
-          u32 down = baseSteps(t, r.ty);
-          if (down != NONE) {
+          if (baseSteps(t, r.ty)) {
             // [expr.static.cast]/2: an lvalue of a base class to a reference to a derived class
             if (!r.lvalue) return err("this cast to a reference type is not in the reference yet");
             if (r.c && !c) return err("a cast cannot remove const here");
+            BasePath n;
+            if (!basePath(types[t].cls, types[r.ty].cls, n)) return false;
             if (!anyAcc && !baseOk(types[r.ty].cls, types[t].cls)) return err("the base class is inaccessible here");
-            u32 e = un(TK::Downcast, un(TK::Addr, r.e));
-            prog.exprs[e].cls = types[t].cls;
-            prog.exprs[e].value2 = down;
+            u32 e = upcast(types.ptr(false, t), n, un(TK::Addr, r.e), TK::Downcast);
             out = R{un(TK::Deref, e), t, true, c, false};
             return true;
           }
@@ -3458,7 +3523,7 @@ struct Sema {
         // the nested-name-specifier designates the class or a base class of it
         if (!isClass(obj.ty)) return err("the operand of '.' or '->' does not have class type");
         if (!accessOk(types[obj.ty].cls)) return err(incompleteAccess());   // [expr.ref]/5
-        if (steps(types[obj.ty].cls, types[x.ty].cls) == NONE) return err("the name is not a member of the object's class");
+        if (!reaches(types[obj.ty].cls, types[x.ty].cls)) return err("the name is not a member of the object's class");
         return memberAccess(obj, x.member, out, types[x.ty].cls);
       }
       case EKind::BraceCast: {
@@ -3528,7 +3593,7 @@ struct Sema {
         if (found) return true;
         // [expr.prim.id.general]/2: in a member function of X, with C X or a base class of X,
         // `C::m` is (*this).C::m
-        if (hasThis && steps(thisCls, desig) != NONE) {
+        if (hasThis && reaches(thisCls, desig)) {
           if (mf.method()) return err("a member function is not called");   // [expr.ref]/8
           return memberAccess(thisObject(), x.member, out, desig);
         }
@@ -3954,7 +4019,7 @@ struct Sema {
         // ([class.derived.general]/2), and the members declared before it, of which an unnamed
         // bit-field is none ([class.bit]/2); analysis reaches the point past its event, so a search
         // from there finds it ([class.member.lookup]/3)
-        u32 k = (d.base.v != NONE ? 1 : 0) + (named ? mi - 1 : 0);
+        u32 k = d.nbases + (named ? mi - 1 : 0);
         if (m.width == NONE) {
           if (!m.anon) {
             bind(m.id, dataEntity(d.id, m, k, NONE));
@@ -4107,10 +4172,9 @@ struct Sema {
     line = d.line;
     // [class.static.data]/2: not in a local or unnamed class
     if (d.staticsN > 0 && (level > 0 || d.name.n == 0)) return err("a local or unnamed class cannot have a static data member");
-    // [class.derived.general]/2: the base class is a complete class
-    if (d.base.v != NONE) {
-      if (!classById(d.base)) return err("the base class is incomplete here");
-    }
+    // [class.derived.general]/2: each base class is a complete class
+    for (u32 i = 0; i < d.nbases; i++)
+      if (!classById(d.bases[i])) return err("the base class is incomplete here");
     // the members in declaration order, with the nested classes and enumerations among them
     Vec<StaticInfo> sts;
     Vec<EnumMember> ens;
@@ -4243,7 +4307,17 @@ struct Sema {
     }
     // [class.virtual]/2: the virtual functions of the base classes, each with its final overrider in
     // the base class
-    const ClassInfo* bci = d.base.v != NONE ? classById(d.base) : nullptr;
+    // [I] not in the reference yet: a class with more than one base class that is polymorphic or has a
+    // polymorphic base class (final overriders per base class subobject, several virtual table
+    // pointers)
+    if (d.nbases > 1) {
+      bool anyVirt = false;
+      for (u32 k = 0; k < d.methodsN; k++) anyVirt |= ast.methods[d.methodsFrom + k].virt;
+      for (u32 k = 0; k < d.nbases; k++)
+        if (const ClassInfo* b = classById(d.bases[k])) anyVirt |= b->vN > 0;
+      if (anyVirt) { methodInfos.n = mFrom; return err("virtual functions with more than one base class are not in the reference yet"); }
+    }
+    const ClassInfo* bci = d.nbases == 1 ? classById(d.bases[0]) : nullptr;
     u32 bvFrom = bci ? bci->vFrom : 0, bvN = bci ? bci->vN : 0;
     // [class.virtual]/2: a member function that corresponds to a virtual function `v` of a base class
     // ([basic.scope.scope]/4) overrides it, whether or not `v` is visible (/3); [I] the object
@@ -4272,9 +4346,11 @@ struct Sema {
         return err("the class in the return type is incomplete at its declaration");
       u32 saved = access.n;
       pushMemberCtx(d.id);
-      bool ok = steps(x, y) != NONE, acc = ok && baseOk(y, x);
+      BasePath py;
+      bool ok = reaches(x, y), unamb = ok && pathOf(x, y, py), acc = ok && baseOk(y, x);
       access.n = saved;
       if (!ok) return err("the return type is not covariant with that of the function it overrides");
+      if (!unamb) return err("the class in the return type of the function it overrides is an ambiguous base class");
       if (!acc) return err("the class in the return type of the function it overrides is an inaccessible base class");
       return true;
     };
@@ -4408,15 +4484,16 @@ struct Sema {
       nAssign++;
     }
     line = d.line;
-    // the base class subobject is the first subobject ([class.derived.general]/2)
+    // the base class subobjects are the first subobjects, in the order of the base-specifiers
+    // ([class.derived.general]/2)
     Vec<MemberDecl> ms;
-    if (d.base.v != NONE) {
-      MemberDecl bm{Str("", 0), false, types.classT(d.base), d.baseAccess, d.line, NONE, false};
+    for (u32 i = 0; i < d.nbases; i++) {
+      MemberDecl bm{Str("", 0), false, types.classT(d.bases[i]), d.baseAccess[i], d.line, NONE, false};
       bm.base = true;
       ms.push(bm);
     }
     for (u32 k = 0; k < d.n; k++) ms.push(ast.members[d.from + k]);
-    u32 nb = d.base.v != NONE ? 1 : 0;
+    u32 nb = d.nbases;
     ClassInfo ci{d.id, memberInfos.n, ms.n, true, false, true, true};
     ci.isUnion = d.isUnion;
     ci.mFrom = mFrom;
@@ -4435,7 +4512,7 @@ struct Sema {
     // members and bit-fields of the class and its base classes all declared in one class, and no
     // base class of a type of the set M of the class
     // [class.prop]/2: no virtual functions either; a dynamic class is not POD (Itanium C++ ABI 1.1)
-    bool standard = !poly, sameAccess = true, pod = d.base.v == NONE && !poly;
+    bool standard = !poly, sameAccess = true, pod = d.nbases == 0 && !poly;
     for (u32 k = 0; k < ms.n; k++) {
       const MemberDecl& m = ms[k];
       MemberInfo mi{m.name, m.ty, m.c || arrayConst(m.ty), m.access};
@@ -4462,11 +4539,28 @@ struct Sema {
         if (fields[j].named && named++ == k - nb) mi.width = fields[j].width;
       memberInfos.push(mi);
     }
-    if (d.base.v != NONE) {
-      // the classes on the chain of base classes, and the set M of the class's first member
+    if (d.nbases > 0) {
+      // the base classes, each once, and the set M of the class's first member; at most one base
+      // class subobject of any given type
       View v(*this);
-      ClassId cs[64];
-      u32 cn = v.chain(d.base, cs, 64), withFields = fields.n > 0;
+      Vec<ClassId> all, subs;
+      for (u32 k = 0; k < d.nbases; k++) {
+        Vec<ClassId> one;
+        v.closure(d.bases[k], one);
+        for (u32 i = 0; i < one.n; i++) {
+          bool seen = false;
+          for (u32 j = 0; j < all.n; j++) seen |= all[j] == one[i];
+          if (!seen) all.push(one[i]);
+        }
+        free(one.p);
+        v.lattice(d.bases[k], subs);
+      }
+      for (u32 i = 0; i < subs.n; i++)
+        for (u32 j = 0; j < i; j++)
+          if (subs[i] == subs[j]) standard = false;
+      free(subs.p);
+      ClassId* cs = all.p;
+      u32 cn = all.n, withFields = fields.n > 0;
       Vec<TypeId> mset;
       if (ms.n > nb) {
         mset.push(ms[nb].ty);
@@ -4481,6 +4575,7 @@ struct Sema {
       }
       if (withFields > 1) standard = false;
       free(mset.p);
+      free(all.p);
     }
     // [dcl.init.aggr]/1: no user-declared constructors, and no virtual functions
     if (ci.userCtors || poly) ci.aggregate = false;
@@ -4755,42 +4850,81 @@ struct Sema {
     Vec<ClassId> ec;
     u32 rep = NONE;
     bool inRun = false;
-    u64 baseSize = 0;
     bool baseEmpty = true;
-    // Itanium C++ ABI 2.4: a dynamic class whose base is dynamic shares that base's virtual table
-    // pointer, its primary base's, at offset 0; one without a primary base has one of its own there
-    // (size and alignment 8), the record of the dynamic type in its first cell (ClassLayout.vptr)
+    // Itanium C++ ABI 2.4 (classLayout, baseStep in Types.lean): a dynamic class whose first dynamic
+    // base, its primary base, shares that base's virtual table pointer at offset 0; one without a
+    // primary base has one of its own there (size and alignment 8), the record of the dynamic type in
+    // its first cell (ClassLayout.vptr)
+    u32 primary = NONE;
+    for (u32 k = 0; k < d.nbases && poly && primary == NONE; k++)
+      if (L.cls(d.bases[k])->dynamic) primary = k;
     cl.dynamic = poly;
-    cl.vptr = poly && !(d.base.v != NONE && L.cls(d.base)->dynamic);
+    cl.vptr = poly && primary == NONE;
+    cl.nbases = d.nbases;
+    cl.primary = primary;
+    cl.hasBase = d.nbases > 0;
+    u64 ds = 0, sz0 = 0;
     if (cl.vptr) {
       cells.push(types.classT(d.id));
       bw.push(0);
       bl.push(0);
       cur = 64;
       cl.align = 8;
+      ds = sz0 = 8;
     }
-    if (d.base.v != NONE) {
-      // Policy (target, the Itanium C++ ABI; [class.derived.general]/5, [intro.object]/10): the base
-      // class subobject at offset 0; an empty one takes no space, and otherwise the members start at
-      // its data size, in the tail padding of a base that is not POD for the purpose of layout; after
-      // a virtual table pointer of the class's own, an empty base at offset 0, another at the next
-      // offset aligned for it
-      const ClassLayout* bl0 = L.cls(d.base);
-      TypeId bt = types.classT(d.base);
-      u64 bo = cl.vptr && !bl0->empty ? alignUp(8, bl0->align) : 0;
-      cl.hasBase = true;
-      u64 ba = bl0->align > 1 ? bl0->align : 1;
-      cl.align = cl.vptr && ba < 8 ? 8 : ba;
-      cur = cl.vptr ? (bl0->empty ? 64 : (bo + bl0->dsize) * 8) : bl0->empty ? 0 : bl0->dsize * 8;
-      baseSize = bo + bl0->size;
-      baseEmpty = bl0->empty;
+    // Policy (target, the Itanium C++ ABI; [class.derived.general]/5, [intro.object]/10): the primary
+    // base first, at offset 0, then the other bases in declaration order: an empty one at offset 0
+    // unless a subobject of its type is there, otherwise, like one that is not empty, at the data size
+    // so far aligned for it, moved on by its alignment while one of its empty class subobjects would
+    // be at the address of another of the same class; one that is not empty extends the data size to
+    // its end, so the next component may use the tail padding of a base that is not POD
+    u64 boff[ClassDef::maxBases];
+    for (u32 step = 0; step < d.nbases; step++) {
+      u32 k = primary == NONE ? step : step == 0 ? primary : step <= primary ? step - 1 : step;
+      const ClassLayout* b = L.cls(d.bases[k]);
+      TypeId bt = types.classT(d.bases[k]);
+      Vec<u64> mo;
+      Vec<ClassId> mc;
+      L.emptiesOf(t, types, bt, 0, mo, mc);
+      auto clashAt = [&](u64 o) {
+        for (u32 i = 0; i < mo.n; i++)
+          for (u32 j = 0; j < eo.n; j++)
+            if (eo[j] == o + mo[i] && ec[j] == mc[i]) return true;
+        return false;
+      };
+      u64 o = 0;
+      if (!b->empty || clashAt(0)) {
+        o = alignUp(ds, b->align);
+        for (u32 fuel = eo.n + 1; fuel > 0; fuel--) {
+          if (!clashAt(o)) break;
+          o += b->align;
+        }
+      }
+      for (u32 i = 0; i < mo.n; i++) {
+        eo.push(o + mo[i]);
+        ec.push(mc[i]);
+      }
+      free(mo.p);
+      free(mc.p);
+      boff[k] = o;
+      if (b->align > cl.align) cl.align = b->align;
+      if (b->empty) {
+        if (o + b->size > sz0) sz0 = o + b->size;
+      } else {
+        ds = o + b->dsize;
+        if (ds > sz0) sz0 = ds;
+        baseEmpty = false;
+      }
+    }
+    for (u32 k = 0; k < d.nbases; k++) {
+      TypeId bt = types.classT(d.bases[k]);
       L.memberTys.push(bt);
-      L.offsets.push(bo);
+      L.offsets.push(boff[k]);
       L.memberWidths.push(0);
       L.cellTypes(types, bt, cells);
       L.cellBits(types, bt, bw.n, bw, bl);
-      L.emptiesOf(t, types, bt, bo, eo, ec);
     }
+    if (d.nbases > 0 || cl.vptr) cur = ds * 8;
     if (d.isUnion) {
       // [class.union.general]/3: each member allocated as if it were the sole member of a class,
       // at offset 0; the record of the active member is the first cell (unionLayout in Types.lean)
@@ -4893,9 +5027,9 @@ struct Sema {
     }
     free(fields.p);
     u64 bytes = (cur + 7) / 8;
-    u64 big = bytes > baseSize ? bytes : baseSize;
+    u64 big = bytes > sz0 ? bytes : sz0;
     cl.size = alignUp(big > 0 ? big : 1, cl.align);
-    cl.dsize = d.isUnion ? cl.size : pod ? cl.size : bytes;
+    cl.dsize = d.isUnion ? cl.size : pod ? cl.size : big;
     cl.emptiesFrom = L.emptyOff.n;
     if (cl.empty) {
       L.emptyOff.push(0);
@@ -4922,8 +5056,7 @@ struct Sema {
     ci.sFrom = sFrom;
     ci.sN = sN;
     ci.outer = d.outer;
-    ci.base = d.base;
-    ci.baseAccess = d.baseAccess;
+    ci.nbases = d.nbases;
     ci.ownFields = d.n + d.unnamedN > 0;
     // [class.virtual]/2: the final overrider in the class of each virtual function of a base class is
     // the class's own function that overrides it, if one does, else its final overrider in the base
@@ -4963,16 +5096,16 @@ struct Sema {
       for (u32 i = ci.vFrom; i < virtuals.n; i++) {
         Virtual& v = virtuals[i];
         if (!(v.overCls == d.id)) continue;
-        u32 up = steps(d.id, v.cls);
-        v.up = up == NONE ? 0 : up;
+        BasePath up;
+        v.up = pathOf(d.id, v.cls, up) ? up.n : 0;
         v.retCls = ClassId{};
-        v.retHops = 0;
+        v.retPath = BasePath{};
         ClassId x = retClass(v.overRet), y = retClass(v.ret);
         if (x.v != NONE && y.v != NONE && !(x == y)) {
-          u32 h = steps(x, y);
-          if (h != NONE) {
+          BasePath h;
+          if (pathOf(x, y, h)) {
             v.retCls = x;
-            v.retHops = h;
+            v.retPath = h;
           }
         }
       }
@@ -5019,7 +5152,7 @@ struct Sema {
       u32 m = un(TK::Member, src);
       prog.exprs[m].cls = d.id;
       prog.exprs[m].value2 = k;
-      subBase = mem(c, k).base ? c.base : ClassId{};
+      subBase = mem(c, k).base ? types[mem(c, k).ty].cls : ClassId{};
       subDerived = d.id;
       good = copyElem(mem(c, k).ty, m, Path().with(k), inits, pc);
     }
@@ -5223,7 +5356,7 @@ struct Sema {
       u32 dm = un(TK::Member, self), sm = un(TK::Member, src);
       prog.exprs[dm].cls = prog.exprs[sm].cls = d.id;
       prog.exprs[dm].value2 = prog.exprs[sm].value2 = k;
-      subBase = mem(c, k).base ? c.base : ClassId{};
+      subBase = mem(c, k).base ? types[mem(c, k).ty].cls : ClassId{};
       subDerived = d.id;
       good = elemAssign(mem(c, k).ty, dm, sm, mc, mc || pc, a.move, es, 100);
     }
@@ -5523,7 +5656,7 @@ struct Sema {
       if (mi < d.n && ast.members[d.from + mi].order == k) {
         const MemberDecl& m = ast.members[d.from + mi];
         // the base class subobject is member 0
-        if (m.init != NONE && !elabDmi(d.id, mi + (d.base.v != NONE ? 1 : 0), m)) return false;
+        if (m.init != NONE && !elabDmi(d.id, mi + d.nbases, m)) return false;
         mi++;
       }
     }
@@ -5710,9 +5843,9 @@ struct Sema {
   }
   void dynStep(const ClassInfo& c, const Path& path, u32 k, Vec<TInit>& out) {
     if (c.vN == 0) return;
-    bool hasBase = c.base.v != NONE;
-    if (hasBase && k == 0) out.push(at(path, setDyn(c.id, DynPhase::Started)));
-    if (k == (hasBase ? 1u : 0u)) out.push(at(path, setDyn(c.id, DynPhase::Constructed)));
+    // before the base class subobjects' initializations, and after them (withDynamic in Elab.lean)
+    if (c.nbases > 0 && k == 0) out.push(at(path, setDyn(c.id, DynPhase::Started)));
+    if (k == c.nbases) out.push(at(path, setDyn(c.id, DynPhase::Constructed)));
   }
   // The members of the object of class `ci` at `path`, initialized by its implicitly declared
   // or defaulted default constructor ([class.default.ctor]/4, [class.base.init]/9).
@@ -5762,7 +5895,7 @@ struct Sema {
     if (!m.hasInit && m.base && !copyList) {
       // a constructor of the class initializes its base class subobject
       ClassId sb = subBase, sd = subDerived;
-      subBase = ci.base;
+      subBase = types[m.ty].cls;
       subDerived = ci.id;
       bool good = dmiInits(m.ty, path.with(k), out, copyList);
       subBase = sb;
@@ -6085,7 +6218,7 @@ struct Sema {
         R r;
         if (!expr(ast.inits[cs[0]].e, r)) return false;
         TypeId u = afterLvalue(r);
-        if (u == pt || baseSteps(u, pt) != NONE) {
+        if (u == pt || baseSteps(u, pt)) {
           single = r;
           hasSingle = true;
         }
@@ -6200,7 +6333,7 @@ struct Sema {
       // the braces are elided and the clause starts the element's own elements
       R r;
       if (!expr(c.e, r)) return false;
-      if (!ci->aggregate || ci->n == 0 || rvalue(r).ty == ty || baseSteps(rvalue(r).ty, ty) != NONE) {
+      if (!ci->aggregate || ci->n == 0 || rvalue(r).ty == ty || baseSteps(rvalue(r).ty, ty)) {
         i++;
         u32 v;
         if (!convertTo(ty, r, v)) return false;
@@ -6257,57 +6390,87 @@ struct Sema {
     return true;
   }
   // A designated-initializer-list for the aggregate class `ci` ([dcl.init.aggr]/4): the
-  // initializer-clauses of its initializer-list, before the designated ones, each appertain to a
-  // base class subobject, so the subset allows one, for the base class itself; a designator names
-  // a non-static data member of the class, or of a base class through aggregate bases, whose
-  // associated element is the base class subobject. The base class subobject is then initialized
-  // from its clause, or copy-initialized from the designated-initializer-list of the designators
-  // associated with it (/5), not from both; its associated elements come first
-  // ([dcl.init.list]/3.1). Mirrors initDesigList in Elab.lean.
+  // initializer-clauses of its initializer-list, before the designated ones, each appertain to a base
+  // class subobject, in order, so the subset allows one for each base class itself; a designator
+  // names a non-static data member of the class, or of a base class through aggregate bases, by a
+  // lookup set with one subobject, whose associated element is the direct base class subobject on
+  // its path. Each base class subobject is then initialized from its clause, or copy-initialized from
+  // the designated-initializer-list of the designators associated with it (/5), not from both; the
+  // associated elements are in non-decreasing element order ([dcl.init.list]/3.1). Mirrors
+  // initDesigList in Elab.lean.
   bool initDesigList(const ClassInfo& ci, const Path& path, const u32* cs, u32 n, Vec<TInit>& out) {
     u32 pre = 0;
     while (pre < n && !ast.inits[cs[pre]].isDesig) pre++;
     // [dcl.init.general]/1: designated-initializer-list
     for (u32 i = pre; i < n; i++)
       if (!ast.inits[cs[i]].isDesig) return err("an initializer-clause without a designator follows a designator");
-    if (ci.base.v == NONE) {
+    u32 nb = ci.nbases;
+    if (nb == 0) {
       if (pre > 0) return err("an initializer-clause without a designator appertains to no base class");
       return initDesig(ci, path, cs, n, out, 0);
     }
-    const ClassInfo* found = classById(ci.base);
-    if (!found) return err("internal: the base class");
-    const ClassInfo bi = *found;
-    // [dcl.init.aggr]/3.1: a designator whose lookup set in the class is not in the class's own
-    // scope names a member of a base class ([class.member.lookup]/5)
-    auto inBase = [&](u32 i) {
+    // [dcl.init.aggr]/3.1, /4: the associated element of each designator: the base class subobject
+    // on the path of the one subobject its lookup set has, or NONE for a member of the class; one
+    // the lookup does not find is left to the first base class to diagnose
+    Vec<u32> as;
+    bool good = true;
+    for (u32 i = pre; i < n && good; i++) {
       const Init& c = ast.inits[cs[i]];
       MemberFound mf;
-      return c.isDesig && !(lookupMember(ci.id, c.name, mf) && mf.decl == ci.id);
-    };
-    u32 b = pre;
-    while (b < n && inBase(b)) b++;
-    for (u32 i = b; i < n; i++)
-      if (inBase(i)) return err("a designator of a member of the base class follows one of a member of the class");
-    TypeId bt = types.classT(ci.base);
-    if (pre > 1) return err("more initializer-clauses without a designator than base classes");
-    if (pre == 1 && b > pre) return err("the base class subobject is initialized both by an initializer-clause and by designators");
-    if (pre == 0 && b == 0) {
-      if (!memberDefault(ci, path, 0, out, true)) return false;
-    } else if (pre == 0) {
-      if (!initBraced(bt, path.with(0), cs, b, out)) return false;
-    } else {
-      // the clause appertains to the base class subobject itself (/15)
-      const Init& c = ast.inits[cs[0]];
-      if (!c.isList) {
-        R r;
-        if (!expr(c.e, r)) return false;
-        if (bi.aggregate && bi.n > 0 && rvalue(r).ty != bt && baseSteps(rvalue(r).ty, bt) == NONE)
-          return err("the initializer-clause appertains to a member of the base class, not to a base class subobject");
+      if (lookupMember(ci.id, c.name, mf)) {
+        if (mf.decl == ci.id) as.push(NONE);
+        else if (mf.hasPath && mf.path.n > 0) as.push(mf.path.k[0]);
+        else good = err("the designator names a member of more than one base class subobject");
+      } else if (ambiguousMember(ci.id, c.name)) {
+        char buf[256];
+        lookup::ambiguousMessage(buf, sizeof buf, c.name);
+        good = err(buf);
+      } else {
+        as.push(0);
       }
-      u32 i = 0;
-      if (!initElided(bt, path.with(0), cs, 1, i, out)) return false;
     }
-    return initDesig(ci, path, cs + b, n - b, out, 1);
+    if (!good) { free(as.p); return false; }
+    u32 nbcs = 0;
+    while (nbcs < as.n && as[nbcs] != NONE) nbcs++;
+    for (u32 i = nbcs; i < as.n && good; i++)
+      if (as[i] != NONE) good = err("a designator of a member of the base class follows one of a member of the class");
+    for (u32 i = 1; i < nbcs && good; i++)
+      if (as[i] < as[i - 1]) good = err("a designator is out of order or repeated");
+    if (good && pre > nb) good = err("more initializer-clauses without a designator than base classes");
+    for (u32 j = 0; j < nb && good; j++) {
+      TypeId bt = mem(ci, j).ty;
+      const ClassInfo* found = classById(types[bt].cls);
+      if (!found) { good = err("internal: the base class"); break; }
+      const ClassInfo bi = *found;
+      u32 from = 0, cnt = 0;
+      for (u32 i = 0; i < nbcs; i++)
+        if (as[i] == j) {
+          if (cnt == 0) from = i;
+          cnt++;
+        }
+      if (j >= pre && cnt == 0) {
+        good = memberDefault(ci, path, j, out, true);
+      } else if (j >= pre) {
+        good = initBraced(bt, path.with(j), cs + pre + from, cnt, out);
+      } else if (cnt == 0) {
+        // the clause appertains to the base class subobject itself (/15)
+        const Init& c = ast.inits[cs[j]];
+        if (!c.isList) {
+          R r;
+          if (!expr(c.e, r)) { good = false; break; }
+          if (bi.aggregate && bi.n > 0 && rvalue(r).ty != bt && !baseSteps(rvalue(r).ty, bt)) {
+            good = err("the initializer-clause appertains to a member of the base class, not to a base class subobject");
+            break;
+          }
+        }
+        u32 i = 0;
+        good = initElided(bt, path.with(j), cs + j, 1, i, out);
+      } else {
+        good = err("the base class subobject is initialized both by an initializer-clause and by designators");
+      }
+    }
+    free(as.p);
+    return good && initDesig(ci, path, cs + pre + nbcs, n - pre - nbcs, out, nb);
   }
   // The designated clauses for the members of class `ci` from `next` on ([dcl.init.aggr]/4, /5).
   bool initDesig(const ClassInfo& ci, const Path& path, const u32* cs, u32 n, Vec<TInit>& out, u32 next) {
@@ -6421,7 +6584,7 @@ struct Sema {
         // constructor (/3.7)
         R r;
         if (!expr(ast.inits[cs[0]].e, r)) return false;
-        if (rvalue(r).ty == ty || (ci->aggregate && baseSteps(rvalue(r).ty, ty) != NONE)) {
+        if (rvalue(r).ty == ty || (ci->aggregate && baseSteps(rvalue(r).ty, ty))) {
           u32 v;
           if (!(direct ? convertDirect(ty, r, v) : convertTo(ty, r, v))) return false;
           out.push(at(path, v));
@@ -6703,7 +6866,7 @@ struct Sema {
           return true;
         }
         // /16.6.2.1: from a derived class, the constructors
-        if (baseSteps(rvalue(r).ty, ty) != NONE) {
+        if (baseSteps(rvalue(r).ty, ty)) {
           u32 v;
           if (!convertDirect(ty, r, v)) return false;
           out.push(at(Path(), v));
@@ -6820,8 +6983,15 @@ struct Sema {
   bool ctorInitsOf(const ClassInfo& ci, u32 from, u32 n, Vec<TInit>& out) {
     // [class.base.init]/2, /6: a mem-initializer-id that names a type names the class itself, for
     // a delegating constructor, or its direct base class
-    TypeId self = types.classT(ci.id), baseTy = ci.base.v != NONE ? types.classT(ci.base) : NONE;
-    auto isBase = [&](const MemInit& mi) { return mi.ty != NONE && mi.ty == baseTy; };
+    // by any class-or-decltype that denotes it, also one that is an indirect base class as well
+    // ([class.base.init]/3, [class.mi]/3): the index of its base-specifier, that of its subobject
+    TypeId self = types.classT(ci.id);
+    auto baseOfInit = [&](const MemInit& mi) {
+      for (u32 b = 0; b < ci.nbases && mi.ty != NONE; b++)
+        if (mem(ci, b).ty == mi.ty) return b;
+      return NONE;
+    };
+    auto isBase = [&](const MemInit& mi) { return baseOfInit(mi) != NONE; };
     // /2: a mem-initializer-id that is not a type names the entity of the declarations its lookup
     // found (MemInit.ref): a non-static data member of the class itself, its index among the
     // subobjects, and for a member of an anonymous union member, a variant member of the class
@@ -6848,7 +7018,7 @@ struct Sema {
       const MemberInfo& m = mem(ci, k);
       if (m.anon) continue;
       ClassId sb = subBase, sd = subDerived;
-      subBase = m.base ? ci.base : ClassId{};
+      subBase = m.base ? types[m.ty].cls : ClassId{};
       subDerived = m.base ? ci.id : ClassId{};
       bool ok = dtorCheck(m.ty);
       subBase = sb;
@@ -6865,7 +7035,7 @@ struct Sema {
       if (mi.ty != NONE) {
         if (!isBase(mi)) return err("a mem-initializer names a type that is not a direct base class");
         for (u32 j = 0; j < i; j++)
-          if (isBase(ast.memInits[from + j])) return err("the base class is initialized twice");
+          if (baseOfInit(ast.memInits[from + j]) == baseOfInit(mi)) return err("the base class is initialized twice");
         continue;
       }
       u32 k, in;
@@ -6891,7 +7061,7 @@ struct Sema {
       for (u32 i = 0; i < n && found == NONE; i++) {
         const MemInit& mi = ast.memInits[from + i];
         u32 k2, in;
-        if (m.base ? isBase(mi) : fieldOf(mi, k2, in) && k2 == k) {
+        if (m.base ? baseOfInit(mi) == k : fieldOf(mi, k2, in) && k2 == k) {
           found = from + i;
           j = m.base ? NONE : in;
         }
@@ -6909,7 +7079,7 @@ struct Sema {
         // the base class subobject is initialized by this constructor of the derived class
         ClassId sb = subBase, sd = subDerived;
         if (m.base) {
-          subBase = ci.base;
+          subBase = types[m.ty].cls;
           subDerived = ci.id;
         }
         bool good = memberInit(path, ty, ast.memInits[found].init, ast.memInits[found].paren, out);
@@ -7705,7 +7875,8 @@ struct Sema {
         o.up = v.up;
         o.pure = v.overPure;
         o.ret = v.retCls;
-        o.hops = v.retHops;
+        for (u32 j = 0; j < v.retPath.n && j < 16; j++) o.retPath[j] = v.retPath.k[j];
+        o.retN = v.retPath.n;
         prog.overriders.push(o);
       }
       prog.vtables.push(vt);

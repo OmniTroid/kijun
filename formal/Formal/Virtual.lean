@@ -13,7 +13,7 @@ record the dynamic type (MODEL.md 14; `overriderTable`, `withDynamic` in `Cxx/Se
   `overriderTable_chain`).
 - `withDynamic_last`, `withDynamic_noBase`: in the initializations a constructor of a polymorphic class
   makes, the step right before those of its members records the constructor's class as the dynamic
-  type ([class.cdtor]/4), after the base class subobject's initializations. -/
+  type ([class.cdtor]/4), after the initializations of the base class subobjects. -/
 namespace VirtualProps
 open Cxx Cxx.Elab
 
@@ -56,22 +56,23 @@ theorem overriderTable_chain (base own : List Virtual) (over : Virtual → Optio
 theorem find_mem (own : List Virtual) (v m : Virtual) (h : own.find? (·.overrides v) = some m) : m ∈ own :=
   List.mem_of_find?_eq_some h
 
-theorem withDynamic_last (ci : ClassInfo) (path : List Nat) (b : List (List Nat × TExpr))
-    (rest : List (List (List Nat × TExpr))) (poly : ci.virtuals ≠ []) (hb : ci.base.isSome) :
-    ∃ pre, withDynamic ci path (b :: rest) = pre ++ (path, .setDynamic ci.id .constructed) :: rest.flatten := by
+theorem withDynamic_last (ci : ClassInfo) (path : List Nat) (parts : List (List (List Nat × TExpr)))
+    (poly : ci.virtuals ≠ []) (hb : ci.bases ≠ []) :
+    ∃ pre, withDynamic ci path parts =
+      pre ++ (path, .setDynamic ci.id .constructed) :: (parts.drop ci.bases.length).flatten := by
   unfold withDynamic
   have : ci.virtuals.isEmpty = false := by cases h : ci.virtuals <;> simp_all
   rw [this]
-  cases hc : ci.base with
-  | none => simp [hc] at hb
-  | some _ => exact ⟨[(path, .setDynamic ci.id .started)] ++ b, by simp⟩
+  have hb' : ci.bases.isEmpty = false := by cases h : ci.bases <;> simp_all
+  rw [hb']
+  exact ⟨[(path, .setDynamic ci.id .started)] ++ (parts.take ci.bases.length).flatten, by simp⟩
 
 theorem withDynamic_noBase (ci : ClassInfo) (path : List Nat) (parts : List (List (List Nat × TExpr)))
-    (poly : ci.virtuals ≠ []) (hb : ci.base = none) :
+    (poly : ci.virtuals ≠ []) (hb : ci.bases = []) :
     withDynamic ci path parts = (path, .setDynamic ci.id .constructed) :: parts.flatten := by
   unfold withDynamic
   have : ci.virtuals.isEmpty = false := by cases h : ci.virtuals <;> simp_all
   rw [this, hb]
-  cases parts <;> simp
+  simp
 
 end VirtualProps

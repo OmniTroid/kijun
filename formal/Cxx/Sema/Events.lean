@@ -16,8 +16,8 @@ inductive Event where
   | member (cls : ClassId) (access : Access) (name : String) (kind : Kind)
   /-- A class is declared ([class.pre]/1, [dcl.type.elab]), a member of `outer` ([class.nest]) -/
   | classDecl (cls : ClassId) (name : String) (isUnion : Bool) (outer : Option ClassId)
-  /-- The definition of a class begins: its base class, `final`, its injected-class-name ([class.pre]/2), and the classes `head` of which its class-head occurs in a member ([class.access.base]/5) -/
-  | define (cls : ClassId) (base : Option ClassId) (baseAccess : Access) (isFinal : Bool) (head : List ClassId)
+  /-- The definition of a class begins: its direct base classes in the order of their base-specifiers, with the access of each ([class.derived.general]/1, [class.access.base]/2), `final`, its injected-class-name ([class.pre]/2), and the classes `head` of which its class-head occurs in a member ([class.access.base]/5); the class scope begins after the base-clause ([basic.scope.class]/1), so every search in it sees all of them ([class.member.lookup]/4, note) -/
+  | define (cls : ClassId) (bases : List ClassId) (baseAccess : List Access) (isFinal : Bool) (head : List ClassId)
   /-- The class is complete, at the closing brace of its class-specifier ([class.mem.general]/8) -/
   | complete (cls : ClassId)
   /-- The enumeration is complete: after its enum-base if its underlying type is fixed, else at the closing brace of its enum-specifier ([dcl.enum]/6) -/
@@ -29,7 +29,7 @@ def Event.print : Event → String
   | .decl x_scope x_name x_kind => "decl" ++ " scope=" ++ printScopeId x_scope ++ " name=" ++ printString x_name ++ " kind=" ++ printKind x_kind
   | .member x_cls x_access x_name x_kind => "member" ++ " cls=" ++ printClassId x_cls ++ " access=" ++ printAccess x_access ++ " name=" ++ printString x_name ++ " kind=" ++ printKind x_kind
   | .classDecl x_cls x_name x_isUnion x_outer => "classDecl" ++ " cls=" ++ printClassId x_cls ++ " name=" ++ printString x_name ++ " isUnion=" ++ printBool x_isUnion ++ " outer=" ++ (printOption printClassId) x_outer
-  | .define x_cls x_base x_baseAccess x_isFinal x_head => "define" ++ " cls=" ++ printClassId x_cls ++ " base=" ++ (printOption printClassId) x_base ++ " baseAccess=" ++ printAccess x_baseAccess ++ " isFinal=" ++ printBool x_isFinal ++ " head=" ++ (printList printClassId) x_head
+  | .define x_cls x_bases x_baseAccess x_isFinal x_head => "define" ++ " cls=" ++ printClassId x_cls ++ " bases=" ++ (printList printClassId) x_bases ++ " baseAccess=" ++ (printList printAccess) x_baseAccess ++ " isFinal=" ++ printBool x_isFinal ++ " head=" ++ (printList printClassId) x_head
   | .complete x_cls => "complete" ++ " cls=" ++ printClassId x_cls
   | .enumComplete x_enm => "enumComplete" ++ " enm=" ++ printEnumId x_enm
 

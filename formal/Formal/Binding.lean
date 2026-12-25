@@ -163,25 +163,69 @@ theorem readOwnSet_head (s : Read → Log) (x : ClassId) (n : String) (m : Membe
     obtain ⟨rfl, rfl⟩ := h
     exact memberSet_head _ _
 
-theorem nearest_go {α : Type} (s : Read → Log) (find : ClassId → Q (Option α)) (P : α → Prop)
-    (hf : ∀ x a, run s (find x) = some a → P a) :
-    ∀ (xs : List ClassId) (k : Nat) (r : ClassId × Nat × α), run s (nearest.go find xs k) = some r → P r.2.2 := by
-  intro xs
-  induction xs with
-  | nil => intro k r h; simp only [nearest.go, run_pure] at h; simp at h
-  | cons x xs ih =>
-    intro k r h
-    simp only [nearest.go] at h
+theorem toList_head {α : Type} (o : Option α) : o.toList.head? = o := by cases o <;> rfl
+
+/-- [class.member.lookup]/5: merging lookup sets keeps a declaration set one of theirs, so it still
+starts with the declaration a search found. -/
+theorem merge_starts (a b : LSet) (ha : ∀ f, a.decls = some f → Starts f) (hb : ∀ f, b.decls = some f → Starts f) :
+    ∀ f, (a.merge b).decls = some f → Starts f := by
+  intro f h
+  unfold LSet.merge at h
+  split at h
+  · exact ha f h
+  · split at h
+    · exact hb f h
+    · split at h
+      · rename_i f1 g1 h1 _
+        split at h
+        · cases h; exact ha f1 h1
+        · cases h
+      · cases h
+
+theorem mergeBases_starts (s : Read → Log) (sub : ClassId → Q LSet)
+    (hsub : ∀ x f, (run s (sub x)).decls = some f → Starts f) :
+    ∀ (bs : List (ClassId × Nat)) (acc : LSet), (∀ f, acc.decls = some f → Starts f) →
+      ∀ f, (run s (mergeBases sub bs acc)).decls = some f → Starts f
+  | [], acc, h => by
+    intro f hf
+    simp only [mergeBases, run_pure] at hf
+    exact h f hf
+  | (b, k) :: bs, acc, h => by
+    intro f hf
+    simp only [mergeBases] at hf
+    rw [run_bind] at hf
+    exact mergeBases_starts s sub hsub bs _ (merge_starts _ ((run s (sub b)).under k) h (fun g hg => hsub b g hg)) f hf
+
+/-- The lookup set of a name in a class ([class.member.lookup]/3, /4) has a declaration set that
+starts with the declaration the search in the scope of the class that declares it found. -/
+theorem lookupSet_starts (s : Read → Log) (bases : ClassId → List ClassId) (find : ClassId → Q (Option Found))
+    (hf : ∀ x a, run s (find x) = some a → Starts a) :
+    ∀ (fuel : Nat) (x : ClassId) (f : Found), (run s (lookupSet bases find fuel x)).decls = some f → Starts f
+  | 0, _, f, h => by simp [lookupSet, run_pure] at h
+  | fuel + 1, x, f, h => by
+    simp only [lookupSet] at h
     rw [run_bind] at h
     cases hx : run s (find x) with
-    | none => rw [hx] at h; exact ih _ _ h
     | some a =>
       rw [hx] at h
       simp only [run_pure, Option.some.injEq] at h
       subst h
       exact hf x a hx
+    | none =>
+      rw [hx] at h
+      exact mergeBases_starts s _ (fun y g hg => lookupSet_starts s bases find hf fuel y g hg) _ {}
+        (fun g hg => by cases hg) f h
 
-theorem toList_head {α : Type} (o : Option α) : o.toList.head? = o := by cases o <;> rfl
+/-- The result of the search (/6), an invalid declaration set included, which has none. -/
+theorem result_starts (r : LSet) (c : ClassId) (h : ∀ f, r.decls = some f → Starts f) :
+    Starts ((r.result c).getD {}) := by
+  unfold LSet.result
+  split
+  · rfl
+  · split
+    · rename_i g hg
+      exact h g hg
+    · rfl
 
 /-- The search `.member c` and `.own c` answer: a member found in some class starts its lookup
 set. -/
@@ -191,32 +235,26 @@ theorem classifyQ_starts (s : Read → Log) (cx : QCtx) (n : String) (c : ClassI
   rcases hl with hl | hl
   · simp only [classifyQ, hl]
     rw [run_bind, run_bind, run_pure]
-    generalize hr : run s (readChain 1000 c) = recs
-    generalize hfo : run s (nearest _ c _) = found
-    cases found with
-    | none => intro h; simp at h
-    | some r =>
-      intro _
-      simp only [Option.map_some, Option.getD_some]
-      unfold nearest at hfo
-      refine nearest_go s _ Starts ?_ _ _ r hfo
-      intro x a ha
-      rw [run_bind] at ha
-      cases ho : run s (readOwnSet x n) with
-      | some p =>
-        obtain ⟨m, ds⟩ := p
-        rw [ho] at ha
-        simp only [run_pure, Option.some.injEq] at ha
+    intro _
+    apply result_starts
+    apply lookupSet_starts
+    intro x a ha
+    rw [run_bind] at ha
+    cases ho : run s (readOwnSet x n) with
+    | some p =>
+      obtain ⟨m, ds⟩ := p
+      rw [ho] at ha
+      simp only [run_pure, Option.some.injEq] at ha
+      subst ha
+      exact readOwnSet_head s x n m ds ho
+    | none =>
+      rw [ho] at ha
+      simp only at ha
+      split at ha
+      · simp only [run_pure, Option.some.injEq] at ha
         subst ha
-        exact readOwnSet_head s x n m ds ho
-      | none =>
-        rw [ho] at ha
-        simp only at ha
-        split at ha
-        · simp only [run_pure, Option.some.injEq] at ha
-          subst ha
-          exact toList_head _
-        · simp [run_pure] at ha
+        exact toList_head _
+      · simp [run_pure] at ha
   · simp only [classifyQ, hl]
     rw [run_bind]
     cases ho : run s (readOwnSet c n) with
@@ -306,7 +344,9 @@ theorem memberLookup_found (env : Elab.Env) (c : ClassId) (n : String) (mf : Ela
   simp only at h
   split at h
   · cases h
-  · exact Except.ok.inj h
+  · split at h
+    · cases h
+    · exact Except.ok.inj h
 
 theorem memberLookup_bound (env : Elab.Env) (c : ClassId) (n : String) (mf : Elab.MemberFound)
     (h : env.memberLookup c n = .ok (some mf)) :

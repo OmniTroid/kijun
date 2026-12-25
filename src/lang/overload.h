@@ -1,5 +1,5 @@
 #pragma once
-#include "lang.h"
+#include "access.h"
 
 // Implicit conversion sequences as values, their ranking ([over.best.ics], [over.ics.rank]), and
 // the selection of the best viable function ([over.match.best]) by a tournament (MODEL.md
@@ -26,13 +26,15 @@ struct Conv {
   EnumProm enumProm = EnumProm::Other;   // IntProm
   PtrConv ptr = PtrConv::Null;           // Ptr
   bool fromPointer = false;              // Bool: from a pointer or a pointer to member
-  // Ptr ToBase and DerivedToBase: the class `d`, its base class `b`, `hops` derivations above it
-  // ([over.best.ics.general]/7, [over.ics.ref]/1)
+  // Ptr ToBase and DerivedToBase: the class `d` and its base class `b`, ambiguous or not
+  // ([over.best.ics.general]/7, [over.ics.ref]/1), with the view of the classes at the point, which
+  // gives the base classes of `b` by which [over.ics.rank]/4.4 compares two such conversions
+  // (Conv.above in Overload.lean, a function of `b` at the point, so not compared)
   lookup::ClassId d, b;
-  u32 hops = 0;
+  const AccessView* view = nullptr;
   bool operator==(const Conv& o) const {
     return kind == o.kind && enumProm == o.enumProm && ptr == o.ptr && fromPointer == o.fromPointer && d == o.d &&
-           b == o.b && hops == o.hops;
+           b == o.b;
   }
   Rank rank() const {
     if (kind == ConvKind::Qual) return Rank::Exact;
@@ -151,15 +153,15 @@ inline bool isToPromotedUnderlying(const Conv& c) {
   return c.kind == ConvKind::IntProm && c.enumProm == EnumProm::ToPromotedUnderlying;
 }
 // /4.4: the derived-to-base conversion of the sequence: of a pointer or not, to void or not, and
-// the derivations to the base.
-struct ToBase { bool found = false, pointer = false, toVoid = false; u32 hops = 0; };
+// the base class with the view that knows its base classes.
+struct ToBase { bool found = false, pointer = false, toVoid = false; lookup::ClassId b; const AccessView* view = nullptr; };
 inline ToBase toBase(const Scs& s) {
   ToBase r;
   for (u32 i = 0; i < s.n && !r.found; i++) {
     const Conv& c = s.steps[i].conv;
-    if (c.kind == ConvKind::Ptr && c.ptr == PtrConv::ToBase) r = ToBase{true, true, false, c.hops};
-    else if (c.kind == ConvKind::Ptr && c.ptr == PtrConv::ToVoid) r = ToBase{true, true, true, 0};
-    else if (c.kind == ConvKind::DerivedToBase) r = ToBase{true, false, false, c.hops};
+    if (c.kind == ConvKind::Ptr && c.ptr == PtrConv::ToBase) r = ToBase{true, true, false, c.b, c.view};
+    else if (c.kind == ConvKind::Ptr && c.ptr == PtrConv::ToVoid) r = ToBase{true, true, true, {}, nullptr};
+    else if (c.kind == ConvKind::DerivedToBase) r = ToBase{true, false, false, c.b, c.view};
   }
   return r;
 }
@@ -171,10 +173,11 @@ inline bool para4(const Scs& a, const Scs& b) {
   // promoted underlying type
   if (a.has(isToUnderlying) && b.has(isToPromotedUnderlying)) return true;
   // /4.3 never applies: the standard floating-point types have distinct ranks ([conv.rank]/2)
-  // /4.4, for one source: B* to A* beats B* to void*; the nearer base beats the farther one
+  // /4.4, for one source: B* to A* beats B* to void*; a conversion to a base derived from the other's
+  // target beats it
   ToBase x = toBase(a), y = toBase(b);
   if (x.found && y.found && x.pointer && y.pointer && !x.toVoid && y.toVoid) return true;
-  return x.found && y.found && !x.toVoid && !y.toVoid && x.pointer == y.pointer && x.hops < y.hops;
+  return x.found && y.found && !x.toVoid && !y.toVoid && x.pointer == y.pointer && x.view && x.view->derived(x.b, y.b);
 }
 
 // ---- [over.ics.rank]/3.2, in order ----
