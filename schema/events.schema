@@ -1,0 +1,90 @@
+# The schema of the event log and of the tables of entities: classes, enumerations, functions and
+# variables
+# (DESIGN.md, "Storage: one schema, typed IDs", "Translation state and visibility" and "Entities";
+# MODEL.md 2.1, 3 and 5). `build/schemagen` generates from it
+#   formal/Cxx/Ids.lean           the typed IDs, for the reference,
+#   formal/Cxx/Sema/Events.lean   the rest, for the reference,
+#   src/lang/ids.h                the typed IDs, for the C++ mirror, and
+#   src/lang/events.h             the rest, for the C++ mirror,
+# with the event type and its constructors, the keys of entities and their equality-keyed tables,
+# the read type, the relation `matches` between a read and the events that answer it, and a
+# printer. The typed IDs are a module of their own, below the syntax tree, whose types carry the IDs
+# of classes and enumerations. `make test` checks that the four files are what the generator makes
+# of this schema.
+#
+# Lines:
+#   id NAME -- doc                   a typed 32-bit ID: an index in a table
+#   extern NAME lean=T cpp=T [none=V] -- doc
+#                                    a type written by hand in both languages, printed there by
+#                                    `printNAME`; with `none=V` the C++ type represents its
+#                                    optional form by the value V
+#   node NAME -- doc                 a sum type, its alternatives indented below it:
+#     ALT FIELD:TYPE ... -- doc      TYPE is an id, an extern, Bool, Nat or String, or one of those
+#                                    followed by `?` (optional) or `*` (a list)
+#   table NAME of NODE id ID -- doc  a table of NODEs whose identity is equality of keys, indexed
+#                                    by ID: `declare` gives the entry whose key is the one
+#                                    declared, or else a new entry at the end; its key has no lists
+#   read NAME of NODE -- doc         the reads of a query, indented below it:
+#     ALT FIELD:TYPE ... = NODEALT(FIELD, ...) ... -- doc
+#                                    the read is answered by the events of the listed
+#                                    alternatives whose named fields equal the read's fields
+# A field name means one thing in a node: two alternatives that both have it give it the same
+# type, so the C++ event is one flat record.
+
+id EventId -- An event's index in the log, in the order of commit (MODEL.md 2.1); a declaration's ID is its event's
+id ScopeId -- A scope, identified by the event that opened it
+id ClassId -- A class, an entity (MODEL.md 3): its index in the table of classes, decided by the parser from the key of its first declaration ([class.pre]/1, [basic.link]/8)
+id EnumId -- An enumeration, an entity (MODEL.md 3): its index in the table of enumerations, decided by the parser from the key of its enum-specifier ([dcl.enum]/5, [basic.link]/8)
+id FunId -- A function, an entity (MODEL.md 3): its index in the table of functions, in the order in which semantic analysis meets their first declarations; every declaration of the function has it ([basic.link]/8)
+id VarId -- A variable, an entity (MODEL.md 3): its index in the table of variables, decided by semantic analysis from the key of its declaration ([basic.pre]/7, [basic.link]/8); the declaration of a static data member in its class and its definition outside it have it
+id TempId -- A temporary object whose lifetime a reference extends ([class.temporary]/6), which the typed tree names: an object, not an entity, numbered by semantic analysis from a counter of its own
+
+extern Kind lean=Kind cpp=lookup::Kind -- What a name denotes, as far as the parser needs to know (Lookup.lean)
+extern Region lean=Region cpp=lookup::ScopeRegion -- The kind of a scope (MODEL.md 2.3, 2.4)
+extern Access lean=Access cpp=Access -- Public, protected or private ([class.access.general])
+extern Ty lean=Ty cpp=TypeId -- A type (`Ty` in Ast.lean; an interned TypeId in C++)
+extern RefQual lean=RefQual cpp=RefQual -- The ref-qualifier of a member function, if it has one ([dcl.fct]/1)
+
+node Event -- An effect of translation on the state (MODEL.md 2.1); the log only grows
+  scope region:Region guard:Bool -- A scope is entered for the first time ([basic.scope.scope]/1); `guard` for one whose declarations also conflict with its parent's ([basic.scope.block]/2)
+  decl scope:ScopeId name:String kind:Kind -- A declaration binds `name` in `scope`, at its locus ([basic.scope.pdecl])
+  member cls:ClassId access:Access name:String kind:Kind -- A member of class `cls` is declared, with its access ([class.mem.general]/3, [class.access.spec])
+  classDecl cls:ClassId name:String isUnion:Bool outer:ClassId? -- A class is declared ([class.pre]/1, [dcl.type.elab]), a member of `outer` ([class.nest])
+  define cls:ClassId base:ClassId? baseAccess:Access isFinal:Bool head:ClassId* -- The definition of a class begins: its base class, `final`, its injected-class-name ([class.pre]/2), and the classes `head` of which its class-head occurs in a member ([class.access.base]/5)
+  complete cls:ClassId -- The class is complete, at the closing brace of its class-specifier ([class.mem.general]/8)
+  enumComplete enm:EnumId -- The enumeration is complete: after its enum-base if its underlying type is fixed, else at the closing brace of its enum-specifier ([dcl.enum]/6)
+
+node ClassKey -- The key of a class (MODEL.md 3): two declarations declare one class when their keys are equal, since they then correspond, both declaring a class of one name, and have the same target scope ([basic.scope.scope]/4, [basic.link]/8)
+  named scope:ScopeId name:String -- A class of a namespace or block scope, its target scope: the scope the class-specifier inhabits, or that `class-key identifier ;` does ([basic.scope.scope]/2, [dcl.type.elab]/2)
+  member cls:ClassId name:String -- A member class of class `cls`, whose scope is its target scope ([class.mem.general]/3), for one defined by a qualified name too ([class.pre]/3)
+  unnamed first:EventId -- An unnamed class ([class.pre]/1), with no typedef name for linkage purposes in the subset ([dcl.typedef]/4): its own entity, by the event of its first declaration
+
+node EnumKey -- The key of an enumeration (MODEL.md 3), as that of a class: equal keys declare one enumeration ([basic.scope.scope]/4, [basic.link]/8)
+  named scope:ScopeId name:String -- An enumeration of a namespace or block scope, the scope its enum-specifier inhabits
+  member cls:ClassId name:String -- A member enumeration of class `cls` ([class.mem.general]/3)
+  unnamed first:EventId -- An unnamed enumeration: its own entity, by the first event of its enum-specifier ([dcl.enum]/12 gives it a name for linkage purposes, which matters only between translation units)
+
+table Classes of ClassKey id ClassId -- The table of classes, in the order of their first declarations
+table Enums of EnumKey id EnumId -- The table of enumerations, in the order of their enum-specifiers
+
+node Fun -- A function (MODEL.md 3) by its key: a declaration of a function declares the function of the table whose key it has (`Fun.same`: they correspond, [basic.scope.scope]/4, in the same scope, [basic.link]/8), or else a new one; the table only grows
+  free name:String params:Ty* cLinkage:Bool -- A function that is not a member, of the global namespace: its name and parameter-type-list ([dcl.fct]/5), and whether its first declaration gives it C language linkage, which makes its name alone its key ([dcl.link]/7)
+  method cls:ClassId name:String params:Ty* isConst:Bool refQual:RefQual isStatic:Bool move:Bool -- A member function of class `cls` other than a constructor or destructor, an assignment operator included: its name, parameter-type-list and object parameter ([basic.scope.scope]/3); `move` for the implicitly declared move assignment operator, whose parameter `X&&` the subset has no type for (its `params` are `[X]`)
+  ctor cls:ClassId params:Ty* -- A constructor of class `cls` ([class.ctor.general]): its parameter-type-list
+  dtor cls:ClassId -- The destructor of class `cls` ([class.dtor])
+
+node VarKey -- The key of a variable (MODEL.md 3): two declarations declare one variable when their keys are equal ([basic.link]/8); a non-static data member is not a variable ([basic.pre]/7) and has none
+  named scope:ScopeId name:String -- A variable that belongs to a namespace scope, `scope`, whose name has linkage ([basic.link]/3, /4): the subset has one declaration of each, without `extern`
+  member cls:ClassId name:String -- A static data member of class `cls`, whose linkage is its class's ([basic.link]/5): its declaration in the class and its definition at namespace scope, whose target scope is the class's ([dcl.meaning.general]/3, [class.static.data]/3), declare it ([basic.link]/8)
+  local decl:EventId -- A variable without linkage that a declaration binds a name to, by that declaration's event: a variable of block scope ([basic.link]/7) or a named parameter, whose function parameter scope gives no two declarations one entity ([basic.link]/8)
+  param fn:FunId index:Nat -- A parameter of the definition of function `fn` that no event declares, by its position in the parameter-declaration-clause: an unnamed one, still a parameter of the definition ([dcl.fct]/20), or the parameter of an implicitly defined copy constructor or assignment operator ([class.copy.ctor]/15, [class.copy.assign]/12)
+  anon cls:ClassId -- The anonymous union variable that anonymous union `cls` defines, an unnamed object ([class.union.anon]/1)
+
+table Vars of VarKey id VarId -- The table of variables, in the order in which semantic analysis meets their first declarations
+
+read Read of Event -- What a query reads from the log (MODEL.md 5): the events that answer the read
+  names scope:ScopeId name:String = decl(scope, name) -- The declarations of `name` in `scope` ([basic.lookup.general]/3: a search)
+  member cls:ClassId name:String = member(cls, name) -- The members named `name` that class `cls` declares itself
+  cls cls:ClassId = classDecl(cls) define(cls) -- What is known of class `cls` as an entity: its declaration and the start of its definition
+  complete cls:ClassId = complete(cls) -- Whether class `cls` is complete ([class.mem.general]/8)
+  enumComplete enm:EnumId = enumComplete(enm) -- Whether enumeration `enm` is complete ([dcl.enum]/6)

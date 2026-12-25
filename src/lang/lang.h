@@ -1,0 +1,697 @@
+#pragma once
+#include "../dialect.h"
+#include "../policy.h"
+#include "../lex/token.h"
+#include "ids.h"
+
+// The language subset: syntax, semantic analysis and the abstract machine. Mirrors
+// formal/Cxx/Syntax, formal/Cxx/Sema and formal/Cxx/Eval.
+namespace lang {
+
+// Fundamental types, [basic.fundamental].
+enum class Basic : u8 {
+  Void, Bool, Char, SChar, UChar, Short, UShort, Int, UInt, Long, ULong, LLong, ULLong,
+  WChar, Char8, Char16, Char32, Float, Double, LongDouble, NullptrT
+};
+
+enum class TyKind : u8 { Basic, Ptr, Array, Ref, Enum, Func, Class, MemPtr };
+
+// Types live in one table and are interned, so type identity is id equality.
+struct Type {
+  TyKind kind;
+  Basic basic;
+  bool c;      // const qualification of the pointee, element or referent
+  u32 inner;   // pointee, element, referent or return type
+  u32 bound;   // Array: the bound
+  lookup::ClassId cls{};   // Class: the class; MemPtr: the class of the member ([class.pre]/1)
+  lookup::EnumId enm{};  // Enum: the enumeration ([dcl.enum]/5)
+};
+using TypeId = u32;
+
+struct Types {
+  Vec<Type> v;
+  TypeId intern(Type t) {
+    for (u32 i = 0; i < v.n; i++) {
+      const Type& o = v[i];
+      if (o.kind == t.kind && o.basic == t.basic && o.c == t.c && o.inner == t.inner && o.bound == t.bound &&
+          o.cls == t.cls && o.enm == t.enm)
+        return i;
+    }
+    v.push(t);
+    return v.n - 1;
+  }
+  TypeId basic(Basic b) { return intern(Type{TyKind::Basic, b, false, 0, 0, {}, {}}); }
+  TypeId ptr(bool c, TypeId t) { return intern(Type{TyKind::Ptr, Basic::Void, c, t, 0, {}, {}}); }
+  TypeId array(bool c, TypeId t, u32 n) { return intern(Type{TyKind::Array, Basic::Void, c, t, n, {}, {}}); }
+  // An enumeration, [dcl.enum]/5.
+  TypeId enumT(lookup::EnumId id) { return intern(Type{TyKind::Enum, Basic::Void, false, 0, 0, {}, id}); }
+  // Pointer to a data member of class `cls`, of a possibly const-qualified type ([dcl.mptr]).
+  TypeId memPtr(lookup::ClassId cls, bool c, TypeId t) { return intern(Type{TyKind::MemPtr, Basic::Void, c, t, 0, cls, {}}); }
+  // A class, [class.pre]/1.
+  TypeId classT(lookup::ClassId id) { return intern(Type{TyKind::Class, Basic::Void, false, 0, 0, id, {}}); }
+  // Lvalue reference, [dcl.ref].
+  TypeId ref(bool c, TypeId t) { return intern(Type{TyKind::Ref, Basic::Void, c, t, 0, {}, {}}); }
+  const Type& operator[](TypeId i) const { return v[i]; }
+  bool isBasic(TypeId i, Basic b) const { return v[i].kind == TyKind::Basic && v[i].basic == b; }
+};
+
+// ---- syntax --------------------------------------------------------------------------
+
+enum class EKind : u8 {
+  Int, Char, Bool, Nullptr, Float, String, Ident, Unary, Postfix, Binary, Assign, Cond, Call, Index,
+  Cast, SizeofExpr, SizeofType, Comma,
+  Qual,  // `E::name`, a qualified-id naming an enumerator of the enumeration `ty`, whose
+         // nested-name-specifier the parser has resolved ([expr.prim.id.qual])
+  Member,       // `a.member` or, with `boolean`, `a->member` ([expr.ref])
+  AlignofType,  // alignof ( type-id ), [expr.alignof]
+  BraceCast,    // `T{...}` ([expr.type.conv]/2): `ty`, and the list in `a` (an id in `inits`)
+  ValueInit,    // `T()` ([expr.type.conv]/2)
+  Braced,       // a braced-init-list as an argument, operand of return or right of `=`: `a`
+  MemberName,   // `C::m` with C a class (`ty`): `member`; `boolean` if parenthesized
+                // ([expr.unary.op]/4)
+  This,         // the keyword `this`, [expr.prim.this]
+  CtorCall,     // `T(e1, e2, ...)` with two or more initializer-clauses ([expr.type.conv]/2): `ty`,
+                // and the clauses as a list in `a` (an id in `inits`)
+  MemberQ       // `a.C::member` or, with `boolean`, `a->C::member`: member access by a qualified-id
+                // whose nested-name-specifier designates the class `ty` ([expr.ref])
+};
+
+struct Expr {
+  EKind kind;
+  u32 line;
+  Str op;            // operator spelling or identifier
+  Str member;        // Qual: the enumerator's name; Member: the member's name
+  u32 a, b, c;       // operands
+  u32 argsFrom, argsN;
+  u32 tok;           // literal: index of its token
+  bool boolean;      // Member: `->`; MemberName: parenthesized; Cast: the static_cast notation
+  bool tyConst;      // cast or sizeof: the named type
+  TypeId ty;
+  u32 ref = 0xffffffffu;   // Ident: what its lookup found, an index in `refs`
+};
+// What the parser's name lookup answered for a name ([basic.lookup], classify; MODEL.md 14): the
+// declarations it found, the IDs of their events, latest first (the lookup set,
+// [basic.lookup.general]/3), in `ids`; for a member found by a search in the scope of a class, the
+// naming class ([class.access.base]/5); and `parent` for one found by the innermost lookup in the
+// parent scope of a guarded scope ([basic.scope.block]/2). Mirrors Ref in Ast.lean.
+struct Ref {
+  u32 from = 0, n = 0;
+  lookup::ClassId naming{};
+  bool parent = false;
+};
+
+enum class SKind : u8 {
+  Expr, Decl, Block, If, While, Do, For, Return, Break, Continue, Switch, Case, Default,
+  Enum,   // an enum-specifier: `e` is its index in `enums`
+  Seq,    // several statements in the enclosing scope, in `lists`
+  Class,  // a class-specifier: `e` is its index in `classes`
+  ClassFwd  // `class-key identifier ;`
+};
+
+// Access to a member, [class.access].
+enum class Access : u8 { Public, Protected, Private };
+// A non-static data member declaration ([class.mem.general]), with its default member
+// initializer if it has one: `init`, an id in `inits` or NONE; `direct` if it is a braced
+// list ([class.mem.general]/12).
+struct MemberDecl {
+  Str name;
+  bool c;
+  TypeId ty;
+  Access access;
+  u32 line;
+  u32 init;
+  bool direct;
+  // A static data member ([class.static.data]), and declared `inline`. Its initializer is
+  // parsed where it appears: it is not a complete-class context ([class.mem.general]/10).
+  bool isStatic = false, isInline = false;
+  // Its position among the class's data members, static ones and unnamed bit-fields included,
+  // in declaration order.
+  u32 order = 0;
+  // A bit-field ([class.bit]/1): the expression of its width, else NONE. An unnamed bit-field
+  // has an empty name and is not a member (/2).
+  u32 width = 0xffffffffu;
+  // An anonymous union member ([class.union.anon]/1), with an empty name: its type is the
+  // unnamed union, whose members are named as members of the class.
+  bool anon = false;
+  // The base class subobject ([class.derived.general]/2), with an empty name, which semantic
+  // analysis places first among the class's subobjects.
+  bool base = false;
+  // The event that declares it as a member ([class.mem.general]/3), NONE without a name; for an
+  // anonymous union member, the events that declare its members' names in the class, in `ids`.
+  u32 id = 0xffffffffu;
+  u32 anonFrom = 0, anonN = 0;
+  // The point at which its default member initializer was parsed (MODEL.md 2.4).
+  u32 initPoint = 0;
+};
+// A non-static member function declared in its class ([class.mfct]): its declarator, the
+// cv-qualifier-seq (`c`, [class.mfct.non.static]/2), and the body when the declaration is a
+// definition. The body is parsed at the end of the class, a complete-class context
+// ([class.mem.general]/11).
+struct MethodDef {
+  Str name;
+  TypeId ret;
+  u32 paramsFrom, paramsN;   // in `params`
+  bool c;
+  Access access;
+  bool hasBody;
+  u32 bodyFrom, bodyN;       // statement ids in `lists`
+  u32 line;
+  bool ctor;                 // a constructor ([class.ctor.general]/1), named by its class
+  bool explicit_;            // [class.conv.ctor]/2
+  bool deleted, defaulted;   // `= delete`, `= default` on this, the first declaration
+  u32 memInitsFrom, memInitsN;   // the ctor-initializer ([class.base.init]/1), in `memInits`
+  bool dtor;                 // a destructor ([class.dtor]/1)
+  bool isStatic;             // a static member function ([class.static.mfct])
+  int rq = -1;               // the ref-qualifier ([dcl.fct]/1): 0 for `&`, 1 for `&&`, -1 for none
+  u32 id = 0xffffffffu;      // the event that declares it as a member; NONE for a constructor or destructor
+  u32 bodyPoint = 0;         // the point at which its body was parsed (MODEL.md 2.4)
+  u32 paramScope = 0xffffffffu;   // its function parameter scope, entered again for its body
+};
+// class-specifier, [class.pre].
+struct ClassDef {
+  lookup::ClassId id{};
+  Str name;        // empty for an unnamed class
+  bool isClass;    // class-key `class`: members are private by default
+  u32 from, n;     // in `members`: the non-static data members
+  u32 methodsFrom, methodsN;   // in `methods`
+  u32 line;
+  u32 staticsFrom = 0, staticsN = 0;   // in `members`: the static data members, in order
+  // The nested classes and member enumerations it defines ([class.nest], [dcl.enum]), in
+  // `nested`, in order.
+  u32 nestedFrom = 0, nestedN = 0;
+  lookup::ClassId outer{};      // the class it is a member of, for a nested class
+  u32 unnamedFrom = 0, unnamedN = 0;   // in `members`: its unnamed bit-fields ([class.bit]/2)
+  bool isUnion = false;                // class-key `union` ([class.union.general]/1)
+  // Its base-clause ([class.derived.general]/1): the direct base class, none (NONE) for none,
+  // and the access of the base-specifier ([class.access.base]/2). The subset has one.
+  lookup::ClassId base{};
+  Access baseAccess = Access::Public;
+  bool final_ = false;                 // marked `final` ([class.pre]/1)
+  u32 done = 0;   // the event of its completion ([class.mem.general]/8)
+};
+// A nested type defined in a member-specification ([class.mem.general]/5): a class (an index
+// in `classes`) or an enumeration (an index in `enums`, with the access of its
+// member-declaration), after `pos` data members of the class, static ones included.
+struct NestedDef {
+  u32 pos;
+  bool isClass;
+  u32 index;
+  Access access;
+};
+
+// enum-specifier, [dcl.enum].
+struct Enumerator {
+  Str name;
+  u32 init;   // expression id, or NONE
+};
+struct EnumDef {
+  lookup::EnumId id{};
+  Str name;            // empty for an unnamed enumeration
+  bool isScoped;
+  bool hasBase;
+  TypeId base;         // enum-base; const-qualification is ignored
+  u32 from, n;         // in `enumerators`
+  u32 line;
+  // The events that declare its name, its enumerators in its scope (in `ids`, one per enumerator),
+  // and an unscoped enumeration's enumerators in the enclosing scope or as members (in `ids`, with
+  // what the innermost lookup found of each before it, `refs` indices in `ids`); its completion
+  // ([dcl.enum]/6). Mirrors EnumDef in Ast.lean.
+  u32 nameId = 0xffffffffu, namePrior = 0xffffffffu;
+  u32 idsFrom = 0, outerFrom = 0, outerN = 0, outerPriorsFrom = 0;
+  u32 done = 0;
+};
+
+// initializer-clause: an expression or a braced-init-list ([dcl.init.general]/1), or a
+// designated-initializer-clause `.name brace-or-equal-initializer` inside a braced list.
+struct Init {
+  bool isList;
+  u32 e;         // the expression; a designated clause: its initializer, an id in `inits`
+  u32 from, n;   // the clauses of a list, in `initKids`
+  bool isDesig;
+  Str name;      // the designator's identifier
+};
+
+struct VarDecl {
+  Str name;
+  bool c;
+  TypeId ty;
+  u32 init;            // id in `inits`, or NONE
+  bool unknownBound;   // the outermost array bound is omitted, [dcl.array]
+  bool direct;         // `T x{...}` without `=`, [dcl.init.list]/1
+  bool paren;          // `T x(...)`: `init` is the expression-list as a list ([dcl.init.general]/16)
+  // The definition `T C::name ...` of a static data member of class `C` at namespace scope
+  // ([class.static.data]/3); none (NONE) otherwise.
+  lookup::ClassId member{};
+  // An anonymous union variable ([class.union.anon]/1), with an empty name: its members are
+  // named as variables.
+  bool anon = false;
+  // The event that declares it, and what the innermost lookup found of its name before it (a
+  // `refs` index, NONE for nothing); for an anonymous union variable, the events that declare its
+  // members' names, in `ids`.
+  u32 id = 0xffffffffu, prior = 0xffffffffu;
+  u32 anonFrom = 0, anonN = 0;
+};
+// mem-initializer, [class.base.init]/1: the mem-initializer-id, and its expression-list
+// (`paren`) or braced-init-list, as a list in `init` (an id in `inits`).
+struct MemInit {
+  Str name;
+  u32 init;
+  bool paren;
+  u32 line;
+  // The type the mem-initializer-id names when lookup in the scope of the constructor's class,
+  // then in the enclosing scope, finds a type (/2), else NONE.
+  TypeId ty = 0xffffffffu;
+  // Otherwise the declarations that lookup found (/2, MODEL.md 14), an index in `refs`, which
+  // semantic analysis binds the mem-initializer-id to.
+  u32 ref = 0xffffffffu;
+};
+
+inline constexpr u32 NONE = 0xffffffffu;
+
+struct Stmt {
+  SKind kind;
+  u32 line;
+  u32 e;                 // expression, or NONE
+  u32 declsFrom, declsN; // Decl
+  u32 listFrom, listN;   // Block: statement ids in `lists`
+  u32 s1, s2, s3;        // If: then, else; While/Do: body; For: init, body
+  u32 e2;                // For: iteration expression
+};
+
+struct Param {
+  Str name;
+  bool c;
+  TypeId ty;
+  u32 dflt = NONE;   // its default argument, an expression id ([dcl.fct.default]/1), or NONE
+  u32 id = NONE;     // the event that declares it in its function parameter scope; NONE if unnamed
+};
+
+struct FunDef {
+  u32 line;
+  TypeId ret;
+  Str name;
+  u32 paramsFrom, paramsN;
+  bool hasBody;
+  u32 bodyFrom, bodyN;
+  bool cLinkage;   // declared with C language linkage, [dcl.link]
+  // An out-of-class definition `C::name` of a member function of class C ([class.mfct]/2),
+  // with its cv-qualifier-seq; NONE for other functions.
+  lookup::ClassId member{};
+  bool c;
+  bool ctor;                     // an out-of-class constructor definition `C::C(...)`
+  u32 memInitsFrom, memInitsN;
+  bool dtor;                     // an out-of-class destructor definition `C::~C()`
+  int rq = -1;                   // its ref-qualifier, as MethodDef::rq
+  // For a function that is not a member, the event that declares it and what the innermost lookup
+  // found of its name before it (a `refs` index).
+  u32 id = NONE, prior = NONE;
+};
+
+struct TopDecl {
+  bool isFunc;
+  u32 line;
+  u32 func;              // index in funs
+  u32 declsFrom, declsN;
+  u32 enumDef = NONE;    // an enum-specifier instead: its index in `enums`
+  u32 classDef = NONE;   // a class-specifier instead: its index in `classes`
+};
+
+struct Ast {
+  Vec<Expr> exprs;
+  Vec<u32> args;         // argument expression ids
+  Vec<Stmt> stmts;
+  Vec<u32> lists;        // statement ids of blocks
+  Vec<VarDecl> decls;
+  Vec<Init> inits;
+  Vec<u32> initKids;
+  Vec<EnumDef> enums;
+  Vec<Enumerator> enumerators;
+  Vec<ClassDef> classes;
+  Vec<NestedDef> nested;
+  Vec<MemberDecl> members;
+  Vec<MethodDef> methods;
+  Vec<MemInit> memInits;
+  Vec<Param> params;
+  Vec<FunDef> funs;
+  Vec<TopDecl> top;
+  Vec<Str> strs;
+  Vec<Ref> refs;
+  Vec<u32> ids;          // event IDs: of `refs`, and the lists of declarations
+};
+
+struct Diag {
+  bool ok = true;
+  char msg[300];
+};
+
+// Mirrors notYetPhrase and isNotYet in formal/Cxx/Syntax/Ast.lean: every rejection of a construct
+// the reference does not model yet contains this phrase, and is reported as the outcome
+// `not in the reference yet`, never as `ill-formed`.
+inline constexpr const char* kNotYetPhrase = "not in the reference yet";
+inline bool isNotYet(const char* msg) { return strstr(msg, kNotYetPhrase) != nullptr; }
+
+// What the parser hands each top-level declaration to as soon as it is parsed: semantic
+// analysis, which analyzes the declarations added to `ast.top` since its last call (DESIGN.md,
+// component 3). False stops the translation, with the reason in the Diag.
+namespace lookup {
+struct ReuseCheck;
+struct State;
+}
+struct DeclSink {
+  // `log` is the parser's lookup state there, whose event log holds the declarations so far.
+  virtual bool decls(const lookup::State& log) = 0;
+};
+// What a driver asks of the parser's lookup state besides the parse (lookup.h): to check each
+// reuse of a classification, and to print the event log at the end (`events` of the drivers).
+struct LookupOptions {
+  lookup::ReuseCheck* check = nullptr;
+  FILE* events = nullptr;
+};
+
+// Parses a translation unit, calling `sink` (if any) at each declaration boundary.
+bool parse(const Vec<lex::Token>& toks, Types& types, Ast& ast, Diag& diag, DeclSink* sink = nullptr,
+           const LookupOptions* opts = nullptr);
+
+}  // namespace lang
+// The typed IDs and the table of functions (the schema's `Fun` node, DESIGN.md "Entities"), which
+// the typed program refers to; generated into events.h, which needs the declarations above.
+#include "events.h"
+namespace lang {
+
+// ---- typed program -------------------------------------------------------------------
+
+enum class TK : u8 {
+  IntLit, StrLit, NullPtr, Var, Load, Decay, IntConv, PtrToBool, Neg, BitNot, LogNot, Arith, Shift, Cmp,
+  PtrAdd, Index, PtrDiff, PtrCmp, LogAnd, LogOr, Cond, Assign, Compound, PostIncr, Old, Rhs, Deref, Addr,
+  Call, Comma,
+  // Temporary materialization ([conv.rval]): an lvalue for a new object of type `value`
+  // holding the value `a`, destroyed at the end of the full-expression ([class.temporary]/4).
+  Temp,
+  // Conversion of an integer value to an enumeration ([expr.static.cast]/8): to the fixed
+  // underlying type `basic`, or, with `flag`, unchanged if within [value, value2] and
+  // undefined otherwise.
+  EnumConv,
+  // A floating-point literal of type `basic`, by its encoding in `value` ([lex.fcon]).
+  FloatLit,
+  // A conversion between arithmetic types of which at least one is floating, to `basic`
+  // from `basic2`: [conv.fpprom], [conv.double], [conv.fpint], [conv.bool].
+  FloatConv,
+  // Floating-point negation, arithmetic (`op` a FloatOp) and comparison (`op` a CmpOp) on
+  // operands of type `basic`.
+  FNeg, FArith, FCmp,
+  // The member with index `value2` of the object `a` of class `cls` ([expr.ref]/8).
+  Member,
+  // A prvalue of class type `value`, zero-initialized and then given the values in
+  // `inits` from `argsFrom` ([dcl.init.aggr]/8, [dcl.init.general]/8).
+  Build,
+  // static_cast of the pointer to void `a` to a pointer to `value` ([expr.static.cast]/12).
+  FromVoid,
+  // `a.*b` for a pointer to data member of class `cls`: the member whose index the member
+  // pointer value `b` is; the null member pointer value is -1 ([expr.mptr.oper]/2).
+  MemAccess,
+  // The value of `this` in a member function, [expr.prim.this].
+  ThisPtr,
+  // A call of the non-static member function `fn`, of class `cls`, for the object the glvalue
+  // `a` designates ([expr.call]/7), with the arguments in `args`. With `flag` the call is written in
+  // operator notation `x = y`, whose operands are sequenced as for the built-in operator: the
+  // argument before the object expression ([over.match.oper]/2, [expr.assign]/1).
+  MCall,
+  // In a list of initializations of an object: the expression `a`, evaluated with `this`
+  // pointing to the subobject at the path in `paths` from `argsFrom` ([expr.prim.this]/5),
+  // whose default member initializer it comes from.
+  InThis,
+  // The value of an object of type `value` with every scalar zero ([dcl.init.general]/5).
+  Zero,
+  // A prvalue of class `cls` initialized by its constructor `fn` with the arguments in `args`:
+  // the constructor runs on the result object ([class.ctor.general]/5).
+  Ctor,
+  // The left operand `a` of an assignment that may begin the lifetime of union members
+  // ([class.union.general]/6): for each distance in `args` from `argsFrom`, from the end of the
+  // path of the object `a` designates, the union member there is created if it is not active.
+  Activate,
+  // The base class subobject of the object of class `cls` the glvalue `a` designates, which need
+  // not be within its lifetime ([dcl.init.ref]/5, [basic.life]/8): a glvalue.
+  Base,
+  // A pointer `a` to an object of class `cls` converted to a pointer to its base class `value2`
+  // hops up, the null pointer value to the null pointer value ([conv.ptr]/3).
+  Upcast,
+  // static_cast of a pointer `a` to the base class `value2` hops up from class `cls` to a pointer
+  // to `cls`: to the object of which it points to the base class subobject ([expr.static.cast]/11).
+  Downcast
+};
+enum class IntOp : u8 { Add, Sub, Mul, Div, Rem, Band, Bor, Bxor };
+enum class CmpOp : u8 { Lt, Gt, Le, Ge, Eq, Ne };
+enum class FloatOp : u8 { Add, Sub, Mul, Div };
+
+// How the machine orders evaluations the draft does not order: the unsequenced operands of an
+// operator ([intro.execution]/10) or the indeterminately sequenced initializations of the
+// parameters of a call ([expr.call]/8). Elaboration leaves it Unset where the draft leaves the
+// order open and gives the order its rule fixes otherwise ([dcl.init.list]/4); Sema::sequence
+// then replaces every Unset by the policy's order. Mirrors Seq in Elab.lean.
+enum class Seq : u8 { Unset, Written, Reversed };
+
+// An object the typed tree names (Obj in Elab.lean): that of a variable, an entity with an ID from its
+// key (MODEL.md 3), or a temporary whose lifetime a reference extends ([class.temporary]/6), numbered
+// by semantic analysis from a counter of its own. Exactly one of the two IDs is set. The machine gives
+// each its object: one for the program with static storage duration, else one in each execution of
+// its block or call ([basic.stc.auto]/1).
+struct Obj {
+  lookup::VarId var{};
+  lookup::TempId temp{};
+  static Obj ofVar(lookup::VarId v) {
+    Obj o;
+    o.var = v;
+    return o;
+  }
+  static Obj ofTemp(lookup::TempId t) {
+    Obj o;
+    o.temp = t;
+    return o;
+  }
+  bool operator==(Obj o) const { return var == o.var && temp == o.temp; }
+};
+
+struct TExpr {
+  TK kind;
+  // FArith, FCmp, Arith, Cmp, PtrAdd, PtrDiff, PtrCmp: the order of the operands; Call, MCall,
+  // Ctor: of the initializations of the parameters
+  Seq seq;
+  Basic basic;     // the operation's type, or the target of a conversion
+  Basic basic2;    // PtrAdd: the type of the integer operand
+  u8 op;           // IntOp or CmpOp
+  bool flag;       // Var: static storage; Shift: left; PtrAdd: subtract; Cond: lvalue;
+                   // Index: the integer operand is written first
+  u64 value;       // IntLit: the value's bits
+  u64 value2;
+  u32 a, b, c;
+  lookup::FunId fn;   // Call (of a function that is not a member, or a static member function),
+                      // MCall, Ctor: the function called
+  lookup::ClassId cls{};   // Member, MemAccess, MCall, Ctor, Base, Upcast, Downcast: the class
+  u32 argsFrom, argsN;   // Call: in `args`; StrLit: code units in `units`
+  Obj obj{};             // Var: the object named
+};
+
+enum class TS : u8 { Expr, Decl, Block, Group, If, While, Do, For, Return, Break, Continue, Nop, Switch, CaseL, DefaultL };
+
+struct TStmt {
+  TS kind;
+  u32 e;                 // expression or condition, or NONE
+  Obj obj;               // Decl: the variable, or the temporary a reference declared after it binds
+  TypeId ty;             // Decl
+  u32 listFrom, listN;   // Block, Group; Switch: its case constants in `caseVals`;
+                         // Decl: the values written to the object, in `inits`
+  bool flag;             // Switch: has a default label; Decl: the object is zeroed first
+  u64 val;               // CaseL: the case constant
+  u32 s1, s2, s3;        // If: then, else; loops: body; For: init, body
+  u32 e2;                // For: iteration expression
+};
+
+// The definition of the function `fn` ([dcl.fct.def.general]).
+struct TFun {
+  lookup::FunId fn;
+  TypeId ret;
+  u32 paramsFrom, paramsN;   // in `params`: (id, type) pairs
+  u32 bodyFrom, bodyN;
+  // A constructor's initializations of its object before the body, in `inits`: by the
+  // mem-initializers, the default member initializers or default-initialization, in
+  // declaration order, each a full-expression ([class.base.init]/7, /9, /15).
+  u32 initFrom = 0, initN = 0;
+};
+// A class whose destructor is not trivial ([class.dtor]/8), and its user-provided destructor, if it
+// has one (NONE otherwise): destroying an object of it runs that function's body, then destroys the
+// subobjects of its plan.
+struct DtorInfo {
+  lookup::ClassId cls{};
+  lookup::FunId body;
+  // Its plan of destruction after the body ([class.dtor]/13), decided by semantic analysis: the
+  // subobjects to destroy, in order, in `dtorParts`. Mirrors DtorPlan in Elab.lean.
+  u32 partsFrom = 0, partsN = 0;
+};
+// A subobject a destructor destroys: its path (in `paths`) and its class.
+struct DtorPart {
+  u32 pathFrom, pathN;
+  lookup::ClassId cls{};
+};
+// A parameter of a function definition, a variable ([basic.pre]/7).
+struct TParam {
+  lookup::VarId var;
+  TypeId ty;
+  // Destroyed at the end of the full-expression containing the call rather than when the
+  // function exits ([expr.call]/7, implementation-defined): decided by the policy in
+  // Sema::sequence.
+  bool atEnd = false;
+};
+// A variable with static storage duration, or the temporary a reference with static storage duration
+// binds ([class.temporary]/6), with its initialization.
+struct TGlobal {
+  Obj obj;
+  TypeId ty;
+  u32 initFrom, initN;   // in `inits`
+  // Its initialization is constant initialization ([basic.start.static]/2), which happens
+  // before every dynamic initialization.
+  bool constant = false;
+};
+// The initialization of a subobject of an object, by its path (array indices and member
+// indices, in Program::paths): from a value, or in place for a class ([dcl.init.general]/16).
+struct TInit {
+  u32 pathFrom, pathN;
+  u32 e;
+};
+// Nesting limit for subobject paths.
+inline constexpr u32 kMaxPath = 24;
+
+// The layout of a complete class ([class.mem.general]/7, /24; [basic.align]).
+struct ClassLayout {
+  lookup::ClassId id{};
+  u32 membersFrom, membersN;   // member types and offsets, in Layouts::memberTys and offsets
+  u64 size, align;
+  u32 cellsFrom, cellsN;       // the type of each scalar of an object, in Layouts::cellTys
+  bool standardLayout;         // [class.prop]/2
+  // The width of each member that is a bit-field, 0 for the others, in Layouts::memberWidths;
+  // and for each cell its width if it is a bit-field and the cell standing for its memory
+  // location, counted from the first cell of the object ([intro.memory]/3), in Layouts::bitW
+  // and Layouts::bitLoc. Mirrors ClassLayout.widths and .bits in Types.lean.
+  u32 widthsFrom = 0, bitsFrom = 0;
+  // A union ([class.union.general]): its members overlap at offset 0, and its first cell is not a
+  // scalar but the record of which member is active, of the union's own type.
+  bool isUnion = false;
+  bool hasBase = false;   // its first member is the base class subobject ([class.derived.general]/2)
+  // Empty in the sense of the Itanium C++ ABI; POD for the purpose of layout, and the data size
+  // (ClassLayout.empty, .pod, .dsize in Types.lean).
+  bool empty = false, pod = true;
+  u64 dsize = 0;
+  // Its empty class subobjects, the object itself first if it is empty, in Layouts::emptyOff and
+  // emptyCls (ClassLayout.empties).
+  u32 emptiesFrom = 0, emptiesN = 0;
+};
+// What layout and the machine need to know of a program's enumerations and classes.
+struct Layouts {
+  Vec<ClassLayout> classes;
+  Vec<TypeId> memberTys;
+  Vec<u64> offsets;
+  Vec<TypeId> cellTys;
+  Vec<u32> memberWidths, bitW, bitLoc;
+  Vec<u64> emptyOff;
+  Vec<lookup::ClassId> emptyCls;
+  struct EnumBase { lookup::EnumId id; Basic underlying; };
+  Vec<EnumBase> enums;
+
+  const ClassLayout* cls(lookup::ClassId id) const;
+  // Size and alignment; a reference member is laid out as a pointer.
+  void sizeAlign(const Target& t, const Types& types, TypeId ty, u64& size, u64& align) const;
+  u32 cellCount(const Types& types, TypeId ty) const;
+  // Appends the type of each cell of an object.
+  void cellTypes(const Types& types, TypeId ty, Vec<TypeId>& out) const;
+  TypeId typeAt(const Types& types, TypeId ty, const u32* path, u32 n) const;
+  u32 cellIndex(const Types& types, TypeId ty, const u32* path, u32 n) const;
+  u64 offsetOf(const Target& t, const Types& types, TypeId ty, const u32* path, u32 n) const;
+  TypeId member(const ClassLayout& c, u32 k) const { return memberTys[c.membersFrom + k]; }
+  u32 width(const ClassLayout& c, u32 k) const { return memberWidths[c.widthsFrom + k]; }
+  // Appends, for each cell of an object, its width if it is a bit-field (else 0) and its memory
+  // location, counted from `base` (Layouts.cellBits in Types.lean).
+  void cellBits(const Types& types, TypeId ty, u32 base, Vec<u32>& w, Vec<u32>& loc) const;
+  // Appends, for each cell of an object, whether it is part of a union object (Layouts.cellVariant).
+  void cellVariant(const Types& types, TypeId ty, Vec<u8>& out) const;
+  // Appends the empty class subobjects of an object, shifted by `at` (Layouts.emptiesOf).
+  void emptiesOf(const Target& t, const Types& types, TypeId ty, u64 at, Vec<u64>& off, Vec<lookup::ClassId>& cls) const;
+};
+
+struct Program {
+  Layouts layouts;
+  Vec<TExpr> exprs;
+  Vec<u32> args;
+  Vec<u64> units;        // code units of string literals
+  Vec<u64> caseVals;     // case constants of switches
+  Vec<TStmt> stmts;
+  Vec<u32> lists;
+  Vec<TFun> funs;
+  Vec<TParam> params;
+  Vec<TGlobal> globals;
+  Vec<TInit> inits;
+  Vec<u32> paths;
+  Vec<DtorInfo> dtors;
+  Vec<DtorPart> dtorParts;
+  // The table of functions (entities.h), each by its key; a function has at most one definition
+  // in `funs`, the one `defOf` gives by its ID (NONE for none; Program.def? in Elab.lean).
+  lookup::FunTable functions;
+  Vec<u32> defOf;
+  lookup::FunId main;   // the function `main` ([basic.start.main]/1)
+  lookup::Vars vars;    // the table of variables, each by its key (MODEL.md 3)
+  const TFun* def(lookup::FunId f) const { return f.v < defOf.n && defOf[f.v] != NONE ? &funs[defOf[f.v]] : nullptr; }
+};
+
+// Phase 7 one declaration at a time: each top-level declaration is analyzed as soon as it is
+// parsed, then the translation unit is checked as a whole. Mirrors translate in
+// formal/Cxx/Translate.lean.
+bool translate(const Target& t, const Dialect& dialect, const Policy& policy, const Vec<lex::Token>& toks,
+               Types& types, Ast& ast, Program& prog, Diag& diag, const LookupOptions* opts = nullptr);
+
+// ---- execution -----------------------------------------------------------------------
+
+// Writes the program's output to `out` and one line describing the outcome to `outcome`,
+// as kijunref's `run` mode does. Returns the process exit status for the tool.
+int run(const Target& t, const Program& prog, const Types& types, FILE* out, FILE* outcome);
+
+// Integer arithmetic of the abstract machine, shared by constant evaluation and execution
+// (mirrors formal/Cxx/Sema/IntArith.lean). Values are 64-bit patterns extended per their
+// type. On an undefined operation the functions return false and set `rule` and `what`.
+struct Undefined {
+  const char* rule;
+  const char* what;
+};
+u64 convertBits(const Target& t, Basic to, u64 v);
+bool arithInt(const Target& t, IntOp op, Basic ty, u64 a, u64 b, u64& out, Undefined& u);
+bool negInt(const Target& t, Basic ty, u64 v, u64& out, Undefined& u);
+bool shiftInt(const Target& t, bool left, Basic ty, Basic countTy, u64 x, u64 y, u64& out, Undefined& u);
+bool cmpInt(const Target& t, CmpOp op, Basic ty, u64 a, u64 b);
+// The value of an EnumConv node applied to `v`; false if the value is outside the range of
+// an enumeration without a fixed underlying type ([expr.static.cast]/8).
+struct TExpr;
+bool enumConvert(const Target& t, const TExpr& x, u64 v, u64& out);
+
+// Floating-point arithmetic of the abstract machine (mirrors formal/Cxx/Sema/FloatArith.lean).
+// A value is its encoding in the format of its type; nothing is computed with the host's
+// floating point. On an undefined operation the functions return false and set `u`.
+FloatFormat formatOf(const Target& t, Basic b);
+bool arithFloat(FloatFormat f, FloatOp op, u64 x, u64 y, u64& out, Undefined& u);
+u64 negFloat(FloatFormat f, u64 x);
+bool cmpFloat(FloatFormat f, CmpOp op, u64 x, u64 y);
+bool isFiniteFloat(FloatFormat f, u64 x);
+u64 convertFloat(FloatFormat src, FloatFormat dst, u64 x);
+// [expr.const.core]/2: whether an arithmetic expression with these operands and result can
+// be part of a core constant expression.
+bool floatConstantOk(FloatFormat f, const u64* operands, u32 n, u64 r);
+// A conversion between two arithmetic types of which at least one is floating, on values
+// as the machine holds them (integers as sign- or zero-extended bits).
+bool convFloat(const Target& t, Basic to, Basic from, u64 v, u64& out, Undefined& u);
+// Whether the integer `v` of type `from` converts to the format and back unchanged.
+bool intRoundTrips(const Target& t, FloatFormat f, Basic from, u64 v);
+
+// Properties of fundamental types, [basic.fundamental], [conv.rank], [conv.prom].
+bool isFloating(Basic b);
+u32 floatRank(Basic b);
+bool isInteger(Basic b);
+u32 bitsOf(const Target& t, Basic b);
+bool isSignedBasic(const Target& t, Basic b);
+
+}  // namespace lang

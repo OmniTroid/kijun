@@ -1,0 +1,174 @@
+# kijun: brief for Claude
+
+A from-scratch C++ compiler. Its main goal is conformance to the C++ standard.
+
+All design decisions live in `docs/DESIGN.md`, not here. Read it before writing
+code, and record new or changed decisions there.
+
+## Source of truth
+- The standard is the working draft in `spec/draft/source/*.tex` (LaTeX; fetch it
+  with `spec/fetch-draft.sh`, it is not kept in the repository). When a question is about language rules, look it up there;
+  don't answer from memory.
+- Cite rules by stable section name and paragraph, e.g. `[over.ics.rank]/3`,
+  never by section number (numbers change between drafts).
+
+## Working conventions
+- Code that implements a rule carries a comment naming the rule, e.g.
+  `// [temp.deduct.call]/4`. Tests are tagged the same way.
+- Before adding logic, check whether DESIGN.md already assigns that rule to an
+  existing mechanism.
+- When compilers disagree in differential testing, record whether it is our bug,
+  their bug, or a candidate Core issue.
+
+## Dialects
+A behavior of Clang, GCC or MSVC that the strict reading of the draft rejects
+goes in the catalogue in `formal/Cxx/Dialect.lean` with a probe in
+`tests/deviations`. Never accept it silently in the standard dialect.
+
+## Current stage
+Build order steps 2 and 3, classes from step 5, and the part of step 1 the subset uses (see
+DESIGN.md, build order).
+- Reference, phases 1 to 4: `formal/Cxx/PP/`, in four dialects (standard,
+  clang, gcc, msvc). `tests/preprocessor/run.sh` checks the standard dialect
+  against the draft's examples; `system-headers.sh` compares a compiler's
+  dialect with that compiler on every header of its C++ library (`CC=`,
+  `STD=`); `tests/deviations/run.py` checks the catalogue.
+- Reference, phases 5 and 6: `formal/Cxx/Lex/` (string concatenation, tokens,
+  literal types and values). `tests/literals/run.py` checks every case against
+  the compilers.
+- C++: `src/pp/` covers phases 1 to 4 and `src/lex/` phases 5 and 6, in the
+  same dialects. `lex-agreement.sh`, `pp-agreement.sh` and
+  `tests/literals/agreement.sh` require them to match the reference;
+  `system-headers.sh` also requires that on every library header.
+- Reference, phase 7 and execution (step 3): `formal/Cxx/Syntax`, `Sema`,
+  `Eval` parse, type-check and run a subset (integers, floating point,
+  enumerations, pointers, arrays, references, initializers, functions,
+  statements, and classes with data members: aggregates, designated
+  initializers, copies, access, layout, pointers to data members; and
+  non-static member functions with `this`, default member initializers,
+  constructors, destructors and the end of lifetimes, assignment operators with
+  their overload resolution, and static members, with constant initialization
+  before dynamic initialization of static storage; nested classes, member types
+  and type aliases, with qualified names and the access of nested classes;
+  bit-fields; and unions with their active member, anonymous unions included;
+  single non-virtual inheritance: base class subobjects and their layout,
+  aggregates with a base, member lookup in base classes and access through them,
+  base initializers and the special members of a derived class, derived-to-base
+  conversions, slicing copies and `static_cast` to a derived class; overloaded functions that
+  are not members, with default arguments, implicit conversion sequences and overload
+  resolution; overloaded member functions with cv- and ref-qualifiers, static ones among them,
+  constructors and assignment operators chosen by overload resolution; `?:` with operands of
+  class type ([expr.cond]/4); deleted and non-public destructors, checked wherever one is
+  potentially invoked).
+  `tests/run/run.py` checks each
+  program's result against its expectation and against binaries built by the
+  compilers.
+- Record layout for the subset (Itanium, bit-fields and base classes included) is in
+  `formal/Cxx/Sema/Types.lean`, mirrored at the top of `src/lang/sema.cpp`; the
+  machine uses it for the cells of subobjects, for pointer comparison, and for the
+  width and memory location of bit-fields.
+- Floating point is computed in software by `formal/Cxx/Sema/FloatArith.lean`
+  and its mirror `src/lang/floatarith.cpp`; `tests/floats/run.py` compares both
+  with each other and with the host's IEEE arithmetic, operation by operation.
+- C++, phase 7 and execution: `src/lang/` mirrors that subset (parser, semantic
+  analysis, abstract machine); `tests/run/agreement.sh` requires the same
+  outcome as the reference on every program.
+- Class prvalues initialize their result object in place; initialization lists
+  address subobjects by path in both implementations.
+- The parser keeps no table of names. Semantic analysis's declarations and name
+  lookup are `formal/Cxx/Sema/Lookup.lean`, mirrored by `src/lang/lookup.h`: the
+  parser appends each declaration to an event log at its point of declaration
+  (scopes, declarations, members, classes, the start and the completion of a
+  definition), and a lookup point is the log up to it with the scope chain and the
+  access context there; a scope that ends keeps its declarations in the log and
+  leaves the chain (MODEL 2.1, 14).
+- The event log's types come from one schema, `schema/events.schema`, by the
+  generator `build/schemagen` (`src/schema/gen.cpp`; `make generate`): typed IDs, in a
+  module of their own below the syntax tree (`formal/Cxx/Ids.lean`, `src/lang/ids.h`), the
+  events, the keys of entities and their equality-keyed tables (`table`, instances of
+  `formal/Cxx/Table.lean`), the reads and their invalidation rule `matches`, and a printer,
+  written to `formal/Cxx/Sema/Events.lean` and `src/lang/events.h`; all four files are checked
+  in and checked current by `make test`. Hand-written types the schema names are in
+  `EventTypes.lean` and `eventtypes.h`. DESIGN.md "Storage" lists what the generator
+  must take over next.
+- Queries are written in `formal/Cxx/Query.lean` (a tree of reads, so each records
+  what it read); `classify` is the first. `Formal/Lookup.lean` proves that it gives
+  the same answer after events that answer none of its reads (MODEL 5, tracked
+  reuse). The C++ parser checks every reuse that rule allows with `--check-reuse`,
+  and both tools print the log (`events` mode); `tests/run/events.sh` requires the
+  same log from both on every program and no reuse mismatch. Nothing reuses answers
+  yet.
+- Access through base classes ([class.access.base], [class.protected]) is one
+  module, `formal/Cxx/Sema/Access.lean`, mirrored by `src/lang/access.h`.
+- Phase 7 runs one top-level declaration at a time (`formal/Cxx/Translate.lean`,
+  `lang::translate`), and the parser asks every question about a name through one
+  query, `classify(context, name)`, answered by that lookup at the lookup point.
+  Complete-class contexts are parsed at the end of the outermost class, where a
+  search in a class scope reads the class's members in the log, all of them by then
+  (MODEL 14). Semantic analysis keeps no scopes of its own: the tree records with each
+  unqualified-id the lookup set `classify` found (`Ref`, event IDs) and with each declaration
+  its event and the innermost lookup's answer before it (`prior`); semantic analysis keeps
+  its entities by event ID (`Env.decls`, C++ `entityOf`) and binds names to them.
+  Completeness is answered from the log's `complete`/`enumComplete` events at the point
+  analysis has reached (`Lookup.isComplete`, `Env.point`). `Formal/Binding.lean` proves the
+  binding and completeness properties. Member access `E.m`, `E->m`, `E.C::m`, `C::m`, `&C::m`
+  and designators are the same query, asked by semantic analysis at its point
+  (`Lookup.classifyAt`, `.own`/`.member`, reads recorded; `Env.lookupMember`) and bound to the
+  entity of its lookup set; mem-initializer-ids are bound by the parser's `Ref`; the access rules'
+  view of base classes comes from the log's `define` events (`Lookup.viewAt`); what still goes by
+  name is in MODEL 14, [I]. Each parameter-declaration-clause has one function parameter
+  scope, entered again for the body.
+- A construct outside the subset stops as `not in the reference yet`, never as
+  `ill-formed` (`isNotYet`); `tests/run` expects that outcome of well-formed
+  programs (`later-*.cpp`).
+- Implicit conversion sequences and their ranking ([over.ics.rank]), [over.match.best] and the
+  tournament are one pure module, `formal/Cxx/Sema/Overload.lean`, mirrored by
+  `src/lang/overload.h`; semantic analysis forms the sequences (`stdSteps`, `icsValue`,
+  `icsRef`, `icsList`, `icsObject`) and selects with `choose`. Calls of functions and of member
+  functions, constructors and assignment operators all use it; there is no other ranking
+  (MODEL 14).
+- The policy object (DESIGN.md, component 1) is `formal/Cxx/Policy.lean`, mirrored by
+  `src/policy.h`. Its first entry is the order of the evaluations the draft leaves open
+  (unsequenced operands, [intro.execution]/10; parameter initializations, [expr.call]/8):
+  left to right or right to left, `--order ltr|rtl` of both tools. Semantic analysis applies it in
+  one sequencing step (`formal/Cxx/Sema/Sequencing.lean`, `Sema::sequence`) that writes a `Seq`
+  into every node whose order is open; orders fixed by a rule are the node's own. The machine
+  only follows the recorded order. `tests/run/run.py` and `agreement.sh` run every program under
+  both orders; a program whose behaviour differs declares the second with `// expect rtl:`.
+  The policy also says when a parameter is destroyed ([expr.call]/7), recorded per parameter.
+- Semantic analysis, not the machine, decides temporaries (discarded-value expressions are
+  materialized, [expr.context]/2), each class's plan of destruction (`DtorPlan`,
+  [class.dtor]/13) and `main`'s final `return 0`. What the machine still decides is listed in
+  MODEL.md 14 (block-exit and full-expression cleanups, union member lifetimes on
+  initialization, bit-field store values, string literal sharing).
+- Functions, classes, enumerations and variables are entities with IDs (MODEL 3; S8, S10, S11). Classes and
+  enumerations are entries of equality-keyed tables of the schema (`ClassKey` with `ClassId`,
+  `EnumKey` with `EnumId`): the parser decides each ID from its key (name and target scope, or for an
+  unnamed one the event of its first declaration) before anything stores it, keeps the tables with the
+  log (`Lookup.State.classes`, `.enums`), checks that the key gives the class its lookup found
+  (`keyedClass`), and rejects a class and an enumeration with one key ([basic.link]/11); types,
+  events, layouts, the typed tree and the machine carry the typed IDs, and nothing is identified by a
+  token position. The table of functions, keyed by the schema's
+  `Fun` node with `FunId` (`schema/events.schema`), is `formal/Cxx/Sema/Entities.lean`, mirrored by
+  `src/lang/entities.h`. Semantic analysis decides each declaration's function from its key
+  (`Fun.same`: the declarations correspond, [basic.scope.scope]/4, in one scope, [basic.link]/8, or
+  share a name with C language linkage, [dcl.link]/7), the implicitly declared special members
+  included; calls, constructors' initializations and plans of destruction carry the ID, and the
+  machine runs that function's definition (`Program.def?`), never finding one by name.
+  Variables are entries of the schema's table `Vars`, keyed by `VarKey` with `VarId`: semantic analysis
+  decides each ID from its key before it stores it (`declare`, `Env.declareVar`; C++ `declareVar`):
+  `named(scope, name)` at namespace scope, `member(cls, name)` for a static data member, whose
+  definition outside the class gets its declaration's ID only if that key is in the table
+  ([dcl.meaning.general]/3), `local(event)` for one without linkage, `param(fn, k)` for a parameter no
+  event declares (unnamed, or of an implicitly defined copy function), `anon(cls)` for an anonymous
+  union variable. The typed tree names objects by `Obj` (a `VarId`, or a `TempId` for a temporary a
+  reference extends, from a counter of its own, `Env.nextTemp`); the machine gives each its
+  allocation, per program or per execution of its declaration in each call; nothing orders the IDs.
+  `Formal/Entities.lean` proves redeclarations get one ID and the table's invariants, and the
+  properties of every equality-keyed table once, with their corollaries for `Vars`; both tools print
+  the tables of classes, enumerations, functions and variables after the log (`events` mode).
+- Next: members of a class still being defined get their place among the subobjects at their point
+  of declaration, so that `E.m` and `&C::m` inside the class's own definition run (they stop as not in
+  the reference yet today); then Clang's rejection of `E.m` there ([expr.ref]/5) in the catalogue with
+  a probe; then initializing a member of an anonymous union from a mem-initializer; then virtual
+  functions, then multiple and virtual inheritance, reference first, then C++.

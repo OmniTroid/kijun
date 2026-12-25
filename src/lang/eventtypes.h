@@ -1,0 +1,111 @@
+#pragma once
+#include "lang.h"
+
+// The types the event log's schema (schema/events.schema) names as written by hand, and the
+// printers its generated printer calls (events.h). Mirrors formal/Cxx/Sema/EventTypes.lean.
+namespace lang {
+namespace lookup {
+
+// The kind of scope (Region in EventTypes.lean): the namespace scope, a block scope, a class
+// scope, a complete-class context of a class ([class.mem.general]/7), an enumeration scope
+// ([basic.scope.enum]/1), or the function parameter scope of a parameter-declaration-clause
+// ([basic.scope.param]/1), entered again for the function body.
+enum class Region : u8 { Namespace, Block, Class, Complete, Enum, Param };
+// A region with its class, as the reference's Region holds it: the schema's `Region`.
+struct ScopeRegion {
+  Region r = Region::Namespace;
+  ClassId cls;
+};
+
+// What a name is, as far as the parser needs to know: a type-name (and whether a typedef-name),
+// something that is not a type, or nothing.
+struct Kind {
+  enum K : u8 { None, Type, NonType } k = None;
+  TypeId ty = 0;
+  bool typedef_ = false;
+  static Kind type(TypeId t, bool td = false) { Kind x; x.k = Type; x.ty = t; x.typedef_ = td; return x; }
+  static Kind nonType() { Kind x; x.k = NonType; return x; }
+};
+
+// The ref-qualifier of a member function ([dcl.fct]/1): 0 for `&`, 1 for `&&`, -1 for none
+// (RefQual in EventTypes.lean).
+using RefQual = int;
+
+// A list field of an event: a range of a pool of the log.
+struct Span { u32 from = 0, n = 0; };
+
+// What the printers need: the types. An ID, a class's or an enumeration's included, prints as its
+// index (printId).
+struct PrintCx {
+  const Types* types;
+};
+
+inline void printId(FILE* f, u32 v) { fprintf(f, "%u", v); }
+inline void printBool(FILE* f, bool b, const PrintCx&) { fputs(b ? "true" : "false", f); }
+inline void printString(FILE* f, Str s, const PrintCx&) { fprintf(f, "%.*s", (int)s.n, s.p); }
+inline void printNat(FILE* f, u32 n, const PrintCx&) { fprintf(f, "%u", n); }
+template <class F>
+void printOption(FILE* f, bool has, F print) {
+  if (has) print();
+  else fputs("-", f);
+}
+template <class F>
+void printList(FILE* f, Span s, F print) {
+  fputs("[", f);
+  for (u32 i = 0; i < s.n; i++) {
+    if (i) fputs(",", f);
+    print(s.from + i);
+  }
+  fputs("]", f);
+}
+
+inline void printAccess(FILE* f, Access a, const PrintCx&) {
+  fputs(a == Access::Public ? "public" : a == Access::Protected ? "protected" : "private", f);
+}
+
+inline void printBasic(FILE* f, Basic b) {
+  static const char* const names[] = {
+      "void", "bool", "char", "signed char", "unsigned char", "short", "unsigned short", "int",
+      "unsigned int", "long", "unsigned long", "long long", "unsigned long long", "wchar_t",
+      "char8_t", "char16_t", "char32_t", "float", "double", "long double", "nullptr_t"};
+  fputs(names[(u32)b], f);
+}
+
+inline void printTy(FILE* f, TypeId t, const PrintCx& cx) {
+  const Type& x = (*cx.types)[t];
+  const char* c = x.c ? "const " : "";
+  switch (x.kind) {
+    case TyKind::Basic: printBasic(f, x.basic); return;
+    case TyKind::Ptr: fprintf(f, "ptr(%s", c); printTy(f, x.inner, cx); fputs(")", f); return;
+    case TyKind::Array: fprintf(f, "array(%s", c); printTy(f, x.inner, cx); fprintf(f, ",%u)", x.bound); return;
+    case TyKind::Ref: fprintf(f, "ref(%s", c); printTy(f, x.inner, cx); fputs(")", f); return;
+    case TyKind::Enum: fprintf(f, "enum%u", x.enm.v); return;
+    case TyKind::Class: fprintf(f, "class%u", x.cls.v); return;
+    case TyKind::MemPtr: fprintf(f, "memptr(class%u,%s", x.cls.v, c); printTy(f, x.inner, cx); fputs(")", f); return;
+    case TyKind::Func: fputs("func", f); return;
+  }
+}
+
+inline void printRefQual(FILE* f, RefQual q, const PrintCx&) { fputs(q < 0 ? "none" : q == 0 ? "&" : "&&", f); }
+
+inline void printKind(FILE* f, const Kind& k, const PrintCx& cx) {
+  if (k.k == Kind::None) { fputs("none", f); return; }
+  if (k.k == Kind::NonType) { fputs("nontype", f); return; }
+  fputs(k.typedef_ ? "typedef(" : "type(", f);
+  printTy(f, k.ty, cx);
+  fputs(")", f);
+}
+
+inline void printRegion(FILE* f, ScopeRegion r, const PrintCx&) {
+  switch (r.r) {
+    case Region::Namespace: fputs("namespace", f); return;
+    case Region::Block: fputs("block", f); return;
+    case Region::Class: fprintf(f, "class(%u)", r.cls.v); return;
+    case Region::Complete: fprintf(f, "complete(%u)", r.cls.v); return;
+    case Region::Enum: fputs("enumeration", f); return;
+    case Region::Param: fputs("parameter", f); return;
+  }
+}
+
+}  // namespace lookup
+}  // namespace lang

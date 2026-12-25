@@ -1,0 +1,31 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      # The compilers the deviation catalogue describes (Clang 21, GCC 16), from a fixed
+      # nixpkgs revision so a compiler update cannot change the results unnoticed.
+      NIXPKGS: github:NixOS/nixpkgs/c8885d2a398f53541d10ffc942829889bb43c941
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.elan
+            formal/.lake
+          key: lean-${{ hashFiles('formal/lean-toolchain', 'formal/lake-manifest.json') }}-${{ hashFiles('formal/**/*.lean') }}
+          restore-keys: lean-${{ hashFiles('formal/lean-toolchain', 'formal/lake-manifest.json') }}-
+      # elan installs the Lean version pinned in formal/lean-toolchain
+      - run: nix shell "$NIXPKGS#clang" "$NIXPKGS#gcc" "$NIXPKGS#python3" "$NIXPKGS#elan" -c make test

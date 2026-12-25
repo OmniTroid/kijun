@@ -1,0 +1,5110 @@
+import Cxx.Sema.FloatArith
+import Cxx.Sema.Lookup
+import Cxx.Sema.Entities
+import Cxx.Sema.Overload
+import Cxx.Dialect
+import Cxx.Policy
+/-! Semantic analysis of the subset: name lookup, types, value categories and the
+implicit conversions, producing a typed tree for the evaluator. -/
+namespace Cxx
+open Lookup (ClassId EnumId VarId TempId VarKey)
+
+/-- How the machine orders evaluations that the draft does not order: the operands of an operator
+that are unsequenced ([intro.execution]/10), or the initializations of the parameters of a call,
+which are indeterminately sequenced ([expr.call]/8). Elaboration leaves it `unset` where the draft
+leaves the order open, and gives the order its rule fixes otherwise ([dcl.init.list]/4); the
+sequencing step of semantic analysis (`Sequencing.lean`) then replaces every `unset` by the order
+the policy chooses, so the machine never meets one. -/
+inductive Seq where
+  | unset
+  /-- As written: the first operand or argument first. -/
+  | written
+  /-- The last first. -/
+  | reversed
+  deriving BEq, Repr, DecidableEq
+
+/-- An object the typed tree names: that of a variable, an entity with an ID from its key (MODEL.md
+3), or a temporary whose lifetime a reference extends ([class.temporary]/6), which semantic analysis
+numbers from a counter of its own. The machine gives each its object: one for the program if it has
+static storage duration, else one in each execution of its block or call ([basic.stc.auto]/1). -/
+inductive Obj where
+  | var : VarId → Obj
+  | temp : TempId → Obj
+  deriving DecidableEq, Repr
+
+/-- Typed expressions. Operands of arithmetic nodes are prvalues already converted to
+the operation's type. The `Seq` of a node orders its unsequenced operands or its arguments. -/
+inductive TExpr where
+  | intLit : Basic → Int → TExpr
+  /-- A floating-point literal of the type, by its encoding ([lex.fcon]). -/
+  | floatLit : Basic → Nat → TExpr
+  /-- A string literal object: element type and code units, [lex.string]/9. An lvalue. -/
+  | strLit : Basic → List Nat → TExpr
+  | nullPtr : TExpr
+  /-- An lvalue naming the object of a variable or of a temporary a reference extends, and whether it
+  has static storage duration. -/
+  | var : Obj → Bool → TExpr
+  /-- Lvalue-to-rvalue conversion, [conv.lval]. -/
+  | load : Ty → TExpr → TExpr
+  /-- Array-to-pointer conversion, [conv.array]. -/
+  | decay : TExpr → TExpr
+  /-- Integral conversion or promotion to the given type, [conv.integral], [conv.prom], [conv.bool]. -/
+  | intConv : Basic → TExpr → TExpr
+  /-- Boolean conversion of a pointer, [conv.bool]. -/
+  | ptrToBool : TExpr → TExpr
+  /-- A conversion between arithmetic types of which at least one is floating, to the
+  first from the second: [conv.fpprom], [conv.double], [conv.fpint], [conv.bool]. -/
+  | floatConv : Basic → Basic → TExpr → TExpr
+  /-- Floating-point negation, addition, subtraction, multiplication, division and
+  comparison on operands of the type ([expr.unary.op]/8, [expr.add], [expr.mul], [expr.rel],
+  [expr.eq]). -/
+  | fneg : Basic → TExpr → TExpr
+  | farith : FloatOp → Basic → TExpr → TExpr → Seq → TExpr
+  | fcmp : CmpOp → Basic → TExpr → TExpr → Seq → TExpr
+  | neg : Basic → TExpr → TExpr
+  | bitNot : Basic → TExpr → TExpr
+  | logNot : TExpr → TExpr
+  | arith : IntOp → Basic → TExpr → TExpr → Seq → TExpr
+  /-- Shift: left?, type of the result (promoted left operand), operands. [expr.shift] -/
+  | shift : Bool → Basic → TExpr → TExpr → TExpr
+  | cmp : CmpOp → Basic → TExpr → TExpr → Seq → TExpr
+  /-- Pointer plus or minus integer: element type, subtract?, pointer, integer. [expr.add]/4 -/
+  | ptrAdd : Ty → Bool → TExpr → TExpr → Seq → TExpr
+  /-- The pointer of a subscript: as `ptrAdd`, but the first operand as written is
+  sequenced before the second ([expr.sub]/1). Element type, integer written first?, pointer, integer. -/
+  | index : Ty → Bool → TExpr → TExpr → TExpr
+  | ptrDiff : TExpr → TExpr → Seq → TExpr
+  | ptrCmp : CmpOp → TExpr → TExpr → Seq → TExpr
+  | logAnd : TExpr → TExpr → TExpr
+  | logOr : TExpr → TExpr → TExpr
+  /-- Conditional: is the result an lvalue?, operands. [expr.cond] -/
+  | cond : Bool → TExpr → TExpr → TExpr → TExpr
+  /-- Simple assignment: type, lvalue, value. The result is the lvalue. [expr.assign] -/
+  | assign : Ty → TExpr → TExpr → TExpr
+  /-- Compound assignment and prefix increment: type, lvalue, right operand, and the new
+  value in terms of `old` and `rhs`. [expr.assign]/6, [expr.pre.incr] -/
+  | compound : Ty → TExpr → TExpr → TExpr → TExpr
+  /-- Postfix increment: as `compound`, but the result is the old value. [expr.post.incr] -/
+  | postIncr : Ty → TExpr → TExpr → TExpr
+  | old : TExpr
+  | rhs : TExpr
+  /-- Indirection: an lvalue for the object a pointer points to. [expr.unary.op]/1 -/
+  | deref : TExpr → TExpr
+  /-- Address of an lvalue. [expr.unary.op]/3 -/
+  | addr : TExpr → TExpr
+  /-- A call of the function with this ID (a function that is not a member, or a static member
+  function), with the arguments; the `Seq` orders the initializations of the parameters
+  ([expr.call]/8). -/
+  | call : Lookup.FunId → List TExpr → Seq → TExpr
+  | comma : TExpr → TExpr → TExpr
+  /-- Conversion of an integer value to an enumeration ([expr.static.cast]/8): to the
+  fixed underlying type, or unchanged if within the given range and undefined otherwise. -/
+  | enumConv : Basic → Option (Int × Int) → TExpr → TExpr
+  /-- Temporary materialization ([conv.rval]): an lvalue for a new object of the type
+  holding the value, destroyed at the end of the full-expression ([class.temporary]/4). -/
+  | temp : Ty → TExpr → TExpr
+  /-- The member subobject with index `k` of an object of class `cls` ([expr.ref]/8). -/
+  | member : ClassId → Nat → TExpr → TExpr
+  /-- A prvalue of class type initialized by aggregate or value initialization: the object
+  is zero-initialized, then the values are written to its scalars in order, each with the
+  path of its subobject ([dcl.init.aggr]/8, [dcl.init.general]/8). -/
+  | build : Ty → List (List Nat × TExpr) → TExpr
+  /-- `static_cast` from a pointer to void to a pointer to the type ([expr.static.cast]/12). -/
+  | fromVoid : Ty → TExpr → TExpr
+  /-- `E1.*E2` for a pointer to data member of class `cls`: the member of the object that
+  the member pointer value, its index, selects ([expr.mptr.oper]/2). A null member pointer
+  value is -1. -/
+  | memAccess : ClassId → TExpr → TExpr → TExpr
+  /-- The value of `this` in a member function, [expr.prim.this]. -/
+  | thisPtr : TExpr
+  /-- A call of the non-static member function with this ID, of class `cls`, for the object a
+  glvalue designates ([expr.call]/7), with the arguments. With `argsFirst` the call is written
+  in operator notation `x = y`, whose operands are sequenced as for the built-in operator: the
+  argument before the object expression ([over.match.oper]/2, [expr.assign]/1). -/
+  | mcall : ClassId → Lookup.FunId → TExpr → List TExpr → Bool → Seq → TExpr
+  /-- In a list of initializations of an object: the expression, evaluated with `this`
+  pointing to the subobject at this path of the object, whose default member initializer it
+  comes from ([expr.prim.this]/5). -/
+  | inThis : List Nat → TExpr → TExpr
+  /-- The value of an object of the type with every scalar zero ([dcl.init.general]/5). -/
+  | zero : Ty → TExpr
+  /-- A prvalue of class `cls` initialized by the constructor with this ID with the
+  arguments: the constructor runs on the result object ([class.ctor.general]/5). The `Seq` orders
+  the initializations of its parameters: open for a parenthesized expression-list ([expr.call]/8,
+  [intro.execution]/14), as written for a braced-init-list ([dcl.init.list]/4). -/
+  | ctor : ClassId → Lookup.FunId → List TExpr → Seq → TExpr
+  /-- The left operand of an assignment that may begin the lifetime of union members
+  ([class.union.general]/6): the lvalue, then, for each union member it nominates (at these
+  distances from the end of its path) that is not active, an object of its type created without
+  initialization, ending the lifetime of the member active before. -/
+  | activate : List Nat → TExpr → TExpr
+  /-- The base class subobject of the object of class `cls` that the glvalue designates, which need
+  not be within its lifetime ([dcl.init.ref]/5, [basic.life]/8): a glvalue. -/
+  | base : ClassId → TExpr → TExpr
+  /-- A pointer to an object of class `cls` converted to a pointer to its base class `n` hops up,
+  the null pointer value to the null pointer value ([conv.ptr]/3). -/
+  | upcast : ClassId → Nat → TExpr → TExpr
+  /-- `static_cast` of a pointer to the base class `n` hops up from class `cls` to a pointer to
+  `cls`: to the object of class `cls` of which it points to the base class subobject, the null
+  pointer value to the null pointer value ([expr.static.cast]/11). -/
+  | downcast : ClassId → Nat → TExpr → TExpr
+
+inductive TStmt where
+  | expr : Nat → TExpr → TStmt
+  /-- Declaration of a variable, or of the temporary a reference variable declared after it binds
+  ([class.temporary]/6): line, its object, type, whether the object is zeroed first, and the
+  values written to its scalars in order, each with the path of its subobject. -/
+  | decl : Nat → Obj → Ty → Bool → List (List Nat × TExpr) → TStmt
+  | block : List TStmt → TStmt
+  /-- Several statements in the enclosing scope (a declaration with several declarators). -/
+  | group : List TStmt → TStmt
+  | ifS : TExpr → TStmt → Option TStmt → TStmt
+  | whileS : TExpr → TStmt → TStmt
+  | doS : TStmt → TExpr → TStmt
+  | forS : Option TStmt → Option TExpr → Option TExpr → TStmt → TStmt
+  | ret : Nat → Option TExpr → TStmt
+  | brk : TStmt
+  | cont : TStmt
+  | nop : TStmt
+  /-- Switch: condition, the case constants, whether there is a default, body. [stmt.switch] -/
+  | switchS : TExpr → List Int → Bool → TStmt → TStmt
+  | caseL : Int → TStmt → TStmt
+  | defaultL : TStmt → TStmt
+
+/-- The definition of a function, the function with ID `fn` ([dcl.fct.def.general]). -/
+structure TFun where
+  fn : Lookup.FunId
+  ret : Ty
+  /-- Its parameters, variables ([basic.pre]/7), with their types. -/
+  params : List (VarId × Ty)
+  body : List TStmt
+  line : Nat
+  /-- A constructor's initializations of its object, before the body: by the mem-initializers,
+  the default member initializers or default-initialization, in declaration order, each a
+  full-expression ([class.base.init]/7, /9, /15). -/
+  inits : List (List Nat × TExpr) := []
+  /-- For each parameter, whether it is destroyed at the end of the full-expression containing the
+  call rather than when the function exits ([expr.call]/7, implementation-defined): decided by the
+  policy in the sequencing step. -/
+  paramsAtEnd : List Bool := []
+
+/-- A variable with static storage duration, or the temporary a reference with static storage duration
+binds ([class.temporary]/6), with its initialization. -/
+structure TGlobal where
+  id : Obj
+  ty : Ty
+  inits : List (List Nat × TExpr)
+  line : Nat
+  /-- Its initialization is constant initialization ([basic.start.static]/2), which happens
+  before every dynamic initialization. -/
+  constant : Bool := false
+
+/-- How an object of a class whose destructor is not trivial ([class.dtor]/8) is destroyed, as
+semantic analysis decides it ([class.dtor]/13): the body of its user-provided destructor, the
+function with that ID, if it has one; then its subobjects whose destructors are not trivial, each
+by the plan of its class (path, class): the direct non-variant members in the reverse order of
+their declaration, the elements of an array member in the reverse order of their construction,
+then the base class subobject. A union's variant members are not destroyed. -/
+structure DtorPlan where
+  cls : ClassId
+  body : Option Lookup.FunId
+  parts : List (List Nat × ClassId)
+
+/-- The subobjects at `path` of type `ty` to destroy, the last constructed first. -/
+def DtorPlan.partsOf (hasDtor : ClassId → Bool) : Nat → List Nat → Ty → List (List Nat × ClassId)
+  | 0, _, _ => []
+  | _ + 1, path, .classT id => if hasDtor id then [(path, id)] else []
+  | fuel + 1, path, .array _ e n =>
+    (List.range n).reverse.flatMap fun i => DtorPlan.partsOf hasDtor fuel (path ++ [i]) e
+  | _ + 1, _, _ => []
+
+structure Program where
+  /-- The definitions of the functions the machine runs. -/
+  funs : List TFun
+  globals : List TGlobal
+  /-- The table of functions (`Entities.lean`), each by its key; a function has at most one
+  definition in `funs`. -/
+  functions : Lookup.Funs := #[]
+  /-- The function `main` ([basic.start.main]/1). -/
+  main : Option Lookup.FunId := none
+  /-- The table of variables, each by its key (MODEL.md 3). -/
+  vars : Lookup.Vars := #[]
+  layouts : Layouts := {}
+  /-- The classes whose destructor is not trivial, with the plan of destruction of each. -/
+  dtors : List DtorPlan := []
+
+/-- The definition of function `f`, the one the machine runs when it calls `f`. -/
+def Program.def? (prog : Program) (f : Lookup.FunId) : Option TFun := prog.funs.find? (·.fn == f)
+
+namespace Elab
+
+abbrev Err := String
+
+structure VarInfo where
+  /-- The variable the name denotes (MODEL.md 3), for a variable; for a member of an anonymous union
+  variable, that variable. -/
+  var : Option VarId := none
+  const : Bool
+  ty : Ty
+  global : Bool
+  /-- The name is an enumerator with this value, not a variable. -/
+  enumerator : Option Int := none
+  /-- The name is a type name for `ty`. -/
+  isType : Bool := false
+  /-- The name is a non-static member of this class: a data member of type `ty`, or a
+  member function. -/
+  memberOf : Option ClassId := none
+  method : Bool := false
+  /-- The function nesting level of a variable with automatic storage ([basic.def.odr]/10). -/
+  level : Nat := 0
+  /-- A data member that is a bit-field of this width ([class.bit]/1). -/
+  bit : Option Nat := none
+  /-- A member of the anonymous union variable `id` ([class.union.anon]/1): the union and the
+  member's index. -/
+  anonOf : Option (ClassId × Nat) := none
+  /-- A static member or an enumerator of a base class found in the scope of a class: that class,
+the designating class, and the class that declares it, with its declared access, which is checked
+where it is named ([class.access.base]/5). -/
+  via : Option (ClassId × ClassId) := none
+  access : Access := .pub
+  /-- For a member, the class that declares it; a name lookup that finds it by a search in the
+  scope of another class, a class derived from it, names it in that class (`via`). -/
+  owner : Option ClassId := none
+  /-- A non-static data member of a complete class: its index among the subobjects of the class
+  (`ClassInfo.members`); for a member of an anonymous union member ([class.union.anon]/1), the
+  index of that member and the member's index in the union. -/
+  field : Option (Nat × Option Nat) := none
+
+/-- An enumeration ([dcl.enum]). `lo` and `hi` bound its values (/8). -/
+structure EnumInfo where
+  id : EnumId
+  isScoped : Bool
+  fixed : Bool
+  underlying : Basic
+  lo : Int
+  hi : Int
+  enumerators : List (String × Int)
+
+/-- A non-static data member ([class.mem.general]); `const` also when it is an array of
+const elements. -/
+structure MemberInfo where
+  name : String
+  ty : Ty
+  const : Bool
+  access : Access
+  /-- The member has a default member initializer ([class.mem.general]/12), and its
+  initializations of the member's subobjects once elaborated (an expression in it without
+  `inThis` is evaluated with `this` pointing to the object of the class). -/
+  hasInit : Bool := false
+  dmi : Option (List (List Nat × TExpr)) := none
+  /-- The default member initializer binds a reference member to a temporary, which is
+  ill-formed where it is used ([class.base.init]/13). -/
+  dmiTemp : Bool := false
+  /-- A bit-field, of this width ([class.bit]/1). -/
+  width : Option Nat := none
+  /-- An anonymous union member, named "" ([class.union.anon]/1). -/
+  anon : Bool := false
+  /-- The base class subobject, named "" ([class.derived.general]/2), with the access of the
+  base-specifier. -/
+  base : Bool := false
+
+/-- A non-static member function ([class.mfct]); `const` is its cv-qualifier-seq. -/
+structure MethodInfo where
+  name : String
+  ret : Ty
+  params : List Ty
+  const : Bool
+  access : Access
+  /-- Defined as deleted ([dcl.fct.def.delete]). -/
+  deleted : Bool := false
+  /-- A static member function ([class.static.mfct]): it has no `this`. -/
+  static : Bool := false
+  /-- Its ref-qualifier: `some false` for `&`, `some true` for `&&` ([dcl.fct]/1). -/
+  refQual : Option Bool := none
+  /-- The function it is ([basic.link]/8). -/
+  fn : Lookup.FunId := ⟨0⟩
+  /-- The event of its member-declaration ([class.mem.general]/3), which class member lookup finds
+  ([over.match.funcs.general]/1: the candidates are the functions of the lookup set). -/
+  id : Option Nat := none
+
+/-- A static data member ([class.static.data]): one object with static storage duration,
+the variable `id`, whose key is `member(class, name)`, not a subobject of the class. -/
+structure StaticInfo where
+  name : String
+  ty : Ty
+  const : Bool
+  access : Access
+  id : VarId
+  /-- Declared `inline`: its declaration in the class is its definition (/3). -/
+  inline : Bool := false
+  /-- A const static data member of integral or enumeration type initialized in its class (/4). -/
+  hasInit : Bool := false
+
+/-- A constructor ([class.ctor]), declared by the program or implicitly. -/
+structure CtorInfo where
+  params : List Ty
+  explicit : Bool := false
+  deleted : Bool := false
+  /-- The function it is ([basic.link]/8). -/
+  fn : Lookup.FunId := ⟨0⟩
+  /-- Performed without a definition, where it is used: a deleted one, or one implicitly declared
+  or defaulted on its first declaration that is a default constructor, which initializes the
+  members as `dmiInits` says, or a trivial copy constructor, which copies the cells
+  ([class.default.ctor]/4, [class.copy.ctor]/11, /15). -/
+  inlined : Bool := true
+  access : Access := .pub
+  /-- A copy constructor, [class.copy.ctor]/1. -/
+  copy : Bool := false
+  /-- User-provided ([dcl.fct.def.default]/5). -/
+  user : Bool := false
+
+/-- An assignment operator of a class ([over.assign], [class.copy.assign]), declared by the
+program or implicitly. -/
+structure AssignInfo where
+  /-- The type of its one non-object parameter. The implicitly declared move assignment
+  operator takes `X&&` (/4), which the subset has no type for: it is `X` with `move`. -/
+  param : Ty
+  ret : Ty
+  /-- The cv-qualifier-seq and the ref-qualifier of the member function. -/
+  const : Bool := false
+  refQual : Option Bool := none
+  access : Access := .pub
+  deleted : Bool := false
+  /-- A copy assignment operator ([class.copy.assign]/1). -/
+  copy : Bool := false
+  /-- The implicitly declared move assignment operator `X& operator=(X&&)` (/4, /5). -/
+  move : Bool := false
+  /-- User-provided ([dcl.fct.def.default]/5). -/
+  user : Bool := false
+  /-- The function it is ([basic.link]/8). -/
+  fn : Lookup.FunId := ⟨0⟩
+  /-- Performed without a definition: a deleted one, or a trivial one (/9), which the machine
+  performs as a copy of the cells (/12). -/
+  inlined : Bool := true
+
+/-- A complete class, with the properties the rules ask about. -/
+structure ClassInfo where
+  id : ClassId
+  name : String
+  members : List MemberInfo
+  methods : List MethodInfo := []
+  /-- Its constructors, those implicitly declared included ([class.default.ctor]/1,
+  [class.copy.ctor]/6). -/
+  ctors : List CtorInfo := []
+  /-- It has a user-declared constructor ([dcl.init.aggr]/1), and a user-provided default
+  constructor, so value-initialization does not zero it ([dcl.init.general]/9). -/
+  userCtors : Bool := false
+  userDefault : Bool := false
+  /-- Its copy constructor copies the cells: trivial ([class.copy.ctor]/11). -/
+  trivialCopy : Bool := true
+  /-- It has a user-provided destructor, and its destructor is trivial ([class.dtor]/8). -/
+  userDtor : Bool := false
+  trivialDtor : Bool := true
+  /-- Its destructor, declared by the program or implicitly ([class.dtor]/2). -/
+  dtor : Lookup.FunId := ⟨0⟩
+  /-- Its destructor is deleted ([dcl.fct.def.delete], [class.dtor]/7), and the access of its
+  declaration ([class.access.general]/1; public if implicitly declared, [class.dtor]/2). -/
+  dtorDeleted : Bool := false
+  dtorAccess : Access := .pub
+  layout : ClassLayout
+  /-- [dcl.init.aggr]/1: no private or protected direct non-static data members. -/
+  aggregate : Bool
+  /-- [class.default.ctor]/2: the defaulted default constructor is defined as deleted. -/
+  defaultDeleted : Bool
+  /-- [dcl.init.general]/7. -/
+  constDefault : Bool
+  /-- Its assignment operators, those implicitly declared included ([class.copy.assign]/2, /4). -/
+  assigns : List AssignInfo := []
+  /-- Its static data members ([class.static.data]). -/
+  statics : List StaticInfo := []
+  /-- The class it is a member of ([class.nest]). -/
+  outer : Option ClassId := none
+  /-- A union ([class.union.general]/1). -/
+  isUnion : Bool := false
+  /-- Its default constructor is trivial and not deleted ([class.default.ctor]/3). -/
+  trivialDefault : Bool := false
+  /-- An object of the class can be copy-initialized from `{}` ([dcl.init.aggr]/6): by
+  aggregate initialization, or by value-initialization with a default constructor that is
+  not deleted ([dcl.init.list]/3). -/
+  emptyListOk : Bool
+  /-- Its direct base class and the access of the base-specifier ([class.derived.general]/1,
+  [class.access.base]/2): its first subobject. -/
+  base : Option (ClassId × Access) := none
+  /-- It declares a non-static data member or a bit-field ([class.prop]/2). -/
+  ownFields : Bool := false
+
+/-- A function that is not a member ([dcl.fct]): its type, the function it is ([basic.link]/8), the
+default arguments of its parameters supplied so far, each converted to the parameter's type where
+it appears ([dcl.fct.default]/4, /5), and whether it has C language linkage ([dcl.link]). -/
+structure FunSig where
+  ret : Ty
+  params : List Ty
+  defined : Bool
+  fn : Lookup.FunId := ⟨0⟩
+  defaults : List (Option TExpr) := []
+  cLinkage : Bool := false
+  /-- The events of its declarations ([basic.scope.pdecl]/1), which name lookup finds. -/
+  ids : List Nat := []
+
+structure Env where
+  target : Target := {}
+  dialect : Dialect := Dialect.standard
+  /-- The entities the declarations of the log declare, by the IDs of their events, latest first:
+  a name is bound to the declarations its lookup found (`Ref`, MODEL.md 14). -/
+  decls : List (Nat × VarInfo) := []
+  /-- The event log at the end of the top-level declaration being analyzed, and the point in it
+  analysis has reached (MODEL.md 2.1), at which completeness is asked (`Lookup.isComplete`). -/
+  log : Lookup.Log := []
+  point : Nat := 0
+  /-- The block nesting: one more in each block scope. -/
+  depth : Nat := 0
+  funs : List (String × FunSig) := []
+  /-- The table of variables (MODEL.md 3): the variables declared so far, by their keys. -/
+  vars : Lookup.Vars := #[]
+  /-- The number of temporaries named so far, whose lifetime a reference extends: the next one's ID. -/
+  nextTemp : Nat := 0
+  retTy : Ty := .basic .void
+  loops : Nat := 0
+  /-- The depth of a block scope whose declarations must not conflict with those of its parent
+  scope: the substatement of a `for` statement ([basic.scope.block]/2). -/
+  guarded : Option Nat := none
+  /-- Enclosing loops and switches, for `break`. -/
+  breakable : Nat := 0
+  /-- The promoted type of the innermost enclosing switch condition. -/
+  switchTy : Option Basic := none
+  /-- Initialized declarations in scope since the innermost switch began ([stmt.dcl]/2). -/
+  initSinceSwitch : Nat := 0
+  /-- Const integer variables and arrays usable in constant expressions: id, type and the
+  constant value of each explicitly initialized scalar (the others are zero). -/
+  consts : List (VarId × Ty × List (List Nat × Int)) := []
+  /-- A variable whose array bound is not yet known, inside its own initializer. -/
+  incomplete : Option VarId := none
+  enums : List EnumInfo := []
+  /-- The scoped enumeration type of the innermost switch condition, if it has one. -/
+  switchEnum : Option EnumId := none
+  /-- Complete classes, kept when their scope ends so that the program's layouts know them. -/
+  classes : List ClassInfo := []
+  /-- The operand of a `return` statement is being elaborated ([stmt.return]/6). -/
+  inReturn : Bool := false
+  /-- An unevaluated operand is being elaborated ([expr.context]/1). -/
+  unevaluated : Bool := false
+  /-- In a member function body: the class and whether `this` points to const
+  ([expr.prim.this]/4); the class is the current class (/2). -/
+  this? : Option (ClassId × Bool) := none
+  /-- The classes whose private and protected members can be named here: the class of a
+  member function, and of the member function a local class is in ([class.access.general]/2). -/
+  access : List ClassId := []
+  /-- Function nesting: 0 at namespace scope, one more in each function body. -/
+  level : Nat := 0
+  /-- The member functions defined so far, and their bodies. -/
+  methods : List TFun := []
+  /-- The table of functions (`Entities.lean`): the functions declared so far, by their keys. -/
+  fns : Lookup.Funs := #[]
+  /-- The static data members a class definition defines in its member-specification, with their
+  initializations, for the translation unit's list of variables ([class.static.data]/3). -/
+  staticGlobals : List TGlobal := []
+  /-- The member functions defined so far ([basic.def.odr]/2), and the static data members, by
+  their variables. -/
+  defined : List Lookup.FunId := []
+  staticsDefined : List VarId := []
+  line : Nat := 0
+  /-- The object being initialized is the base class subobject of class `B` of an object of class
+  `D`, by a constructor of `D`: `(B, D)`. [I] For [class.protected]/1 a constructor of `B` called
+  there has an object expression of class `D`; any other constructor call one of the class it
+  constructs. -/
+  subobject : Option (ClassId × ClassId) := none
+  /-- Forming an implicit conversion sequence by trying an initialization: narrowing does not
+  affect the sequence, it makes the selected initialization ill-formed ([over.ics.list]/8, /10,
+  examples; [dcl.init.list]/3.7). -/
+  noNarrowing : Bool := false
+  /-- A default argument is being elaborated, where a parameter is named only in an unevaluated
+  operand ([dcl.fct.default]/9). -/
+  inDefaultArg : Bool := false
+
+/-- The function a declaration with key `k` declares ([basic.link]/8, `Funs.declare`). -/
+def Env.declareFun (env : Env) (k : Lookup.Fun) : Env × Lookup.FunId :=
+  let (t, f) := env.fns.declare k
+  ({ env with fns := t }, f)
+
+/-- The variable a declaration with key `k` declares ([basic.link]/8, `Vars.declare`). -/
+def Env.declareVar (env : Env) (k : VarKey) : Env × VarId :=
+  let (t, v) := env.vars.declare k
+  ({ env with vars := t }, v)
+
+/-- A new temporary for a reference to bind, whose lifetime the reference extends ([class.temporary]/6). -/
+def Env.newTemp (env : Env) : Env × TempId := ({ env with nextTemp := env.nextTemp + 1 }, ⟨env.nextTemp⟩)
+
+/-- The name of function `f` in a diagnostic: its name, a constructor's class's, or `~` and the
+class's for the destructor. -/
+def Env.funName (env : Env) (f : Lookup.FunId) : String :=
+  let clsName (k : ClassId) : String := ((env.classes.find? (·.id == k)).map (·.name)).getD ""
+  match env.fns.get? f with
+  | some (.free n ..) | some (.method _ n ..) => n
+  | some (.ctor k _) => clsName k
+  | some (.dtor k) => "~" ++ clsName k
+  | none => ""
+
+/-- Binds the declaration with event `id` to the entity `v`. -/
+def Env.bind (env : Env) (id : Option Nat) (v : VarInfo) : Env :=
+  match id with
+  | some i => { env with decls := (i, v) :: env.decls }
+  | none => env
+
+def Env.bindAll (env : Env) (ids : List Nat) (v : VarInfo) : Env := ids.foldl (fun env i => env.bind (some i) v) env
+
+/-- The entity of the declaration with event `i`, if it declares one semantic analysis binds names
+to: a variable, a parameter, an enumerator, an enumeration's name, or a member that is not a type. -/
+def Env.entity (env : Env) (i : Nat) : Option VarInfo := env.decls.lookup i
+
+/-- The entity a name denotes: that of the declaration its lookup found ([basic.lookup]), the first
+of the lookup set that declares one, as named in the naming class of a member found in the scope
+of a class ([class.access.base]/5). -/
+def Env.bound (env : Env) (r : Ref) : Option VarInfo :=
+  (r.decls.findSome? env.entity).map fun v =>
+    match r.naming, v.owner with
+    | some n, some o => if n != o then { v with via := some (n, o) } else v
+    | _, _ => v
+
+/-- Whether the lookup found a function that is not a member. -/
+def Env.foundFunction (env : Env) (r : Ref) : Bool := env.funs.any fun (_, s) => s.ids.any r.decls.contains
+
+inductive Cat where
+  | lvalue | xvalue | prvalue
+  deriving BEq
+
+/-- A typed expression with its type and value category. `const` is the qualification of
+an lvalue; `zeroLit` marks an integer literal with value zero ([conv.ptr]/1). -/
+structure R where
+  e : TExpr
+  ty : Ty
+  cat : Cat
+  const : Bool := false
+  zeroLit : Bool := false
+  /-- A glvalue that is a bit-field of this width ([class.bit]), or the prvalue an
+  lvalue-to-rvalue conversion read from one, a converted bit-field ([conv.prom]/1). -/
+  bit : Option Nat := none
+
+def err {α : Type} (env : Env) (msg : String) : Except Err α := .error s!"line {env.line}: {msg}"
+
+/-- A discarded-value expression ([expr.context]/2): the lvalue-to-rvalue conversion is not applied
+(the subset has no volatile glvalues), and a prvalue of class type is materialized: the temporary
+materialization conversion creates the object it initializes, destroyed at the end of the
+full-expression ([class.temporary]/2, /4). -/
+def discard (r : R) : TExpr :=
+  match r.ty, r.cat with
+  | .classT _, .prvalue => .temp r.ty r.e
+  | _, _ => r.e
+
+/-- To a prvalue: lvalue-to-rvalue and array-to-pointer conversions ([conv.lval], [conv.array]).
+For a class type the conversion copy-initializes the result ([conv.lval]/3). -/
+def rvalue (r : R) : R :=
+  match r.cat, r.ty with
+  | .prvalue, _ => r
+  | _, .array c t _ => { e := .decay r.e, ty := .ptr c t, cat := .prvalue }
+  | _, t => { e := .load t r.e, ty := t, cat := .prvalue, bit := r.bit }
+
+def toInt (to from' : Basic) (e : TExpr) : TExpr := if to == from' then e else .intConv to e
+
+/-- A prvalue of arithmetic type `from'` converted to the arithmetic type `to`. -/
+def toArith (to from' : Basic) (e : TExpr) : TExpr :=
+  if to == from' then e
+  else if to.isFloating || from'.isFloating then .floatConv to from' e
+  else .intConv to e
+
+/-- The point advanced past the event `i`: analysis has reached a place after it. -/
+def Env.past (env : Env) (i : Nat) : Env := { env with point := max env.point (i + 1) }
+
+/-- Whether class `id` is complete at the point analysis has reached: whether its `complete` event
+precedes it in the log ([class.mem.general]/8, MODEL.md 2.3). -/
+def Env.classComplete (env : Env) (id : ClassId) : Bool := Lookup.isComplete env.log env.point id
+def Env.enumComplete (env : Env) (id : EnumId) : Bool := Lookup.isEnumComplete env.log env.point id
+
+/-- Whether the definition of class `id` has begun at the point and it is not complete there: the
+point is in its definition, since analysis moves its point past a class's `define` event at its
+class-head and past its `complete` event at its closing brace. -/
+def Env.beingDefined (env : Env) (id : ClassId) : Bool :=
+  ((Lookup.clsAt env.log env.point id).bind (·.defn)).isSome && !env.classComplete id
+
+/-- [expr.ref]/5: the class of an object expression is complete, unless the class member access
+appears in the definition of that class, which is not in the reference yet. -/
+def incompleteAccess (env : Env) (id : ClassId) : String :=
+  if env.beingDefined id then "class member access in the definition of its class is not in the reference yet"
+  else "member access into an incomplete class"
+
+/-- An enumeration, if it is complete here ([dcl.enum]/6), with what analysis recorded of it. -/
+def Env.enum? (env : Env) (id : EnumId) : Option EnumInfo :=
+  if env.enumComplete id then env.enums.find? (·.id == id) else none
+/-- A class, if it is complete here ([class.mem.general]/8), with what analysis recorded of it. -/
+def Env.cls? (env : Env) (id : ClassId) : Option ClassInfo :=
+  if env.classComplete id then env.classes.find? (·.id == id) else none
+
+/-- The classes and the point of use as the access rules see them ([class.access.base]): the base
+classes the log's `define` events before the point give (`Lookup.viewAt`), and `R` occurring in a
+direct member of each class in `env.access`. -/
+def Env.view (env : Env) : Access.View := Lookup.viewAt env.log env.point env.access
+
+/-- The number of base class hops from class `d` up to class `b`: `some 0` for `b = d`, `none`
+unless `b` is a base class of `d` ([class.derived.general]/2). -/
+def Env.steps (env : Env) (d b : ClassId) : Option Nat := env.view.steps d b
+
+/-- What class member lookup found for a name in a class `c` ([class.member.lookup]): the lookup
+set (`Lookup.Found`: its declarations, latest first, and the naming class `c`), the class whose
+scope declares them, the number of base class hops from `c` up to it ([class.derived.general]/2),
+and the entity the name denotes: that of the first declaration of the set that has one
+(`Env.bound`), none for a member type or an injected-class-name. -/
+structure MemberFound where
+  found : Lookup.Found
+  decl : ClassId
+  hops : Nat
+  ent : Option VarInfo
+
+/-- Qualified name lookup of `n` in class `c` from the point analysis has reached
+([basic.lookup.qual.general]/3, [class.qual]/1, [class.member.lookup]/3 to /5): the parser's
+classification query over the log up to the point (`Lookup.classifyAt`). The search in the scope
+of `c` finds its own members and then its injected-class-name ([class.pre]/2), which is `.own c`,
+before those of its base classes, which `.member c` adds. -/
+def Env.lookupMember (env : Env) (c : ClassId) (n : String) : Option MemberFound :=
+  let ask (l : Lookup.Lookup) := Lookup.classifyAt env.log env.point env.access l n
+  let f := ask (.own c)
+  let f := if f.decl.isSome then f else ask (.member c)
+  f.decl.map fun x =>
+    { found := f, decl := x, hops := (env.steps c x).getD 0,
+      ent := env.bound { decls := f.decls.map (·.val), naming := f.naming } }
+
+/-- The index among the subobjects of class `c` of the direct non-static data member a designator
+`.n` designates in it ([dcl.init.aggr]/3.1, by the lookup set of `n` in `c`), if it is one that is
+not a member of an anonymous union member. -/
+def Env.designated (env : Env) (c : ClassId) (n : String) : Option Nat :=
+  (env.lookupMember c n).bind fun mf =>
+    if mf.decl != c then none
+    else match mf.ent.bind (·.field) with
+      | some (k, none) => some k
+      | _ => none
+
+/-- The base class subobject `steps` hops up from the object `e` of class `cls`. -/
+def Env.toBase (env : Env) (cls : ClassId) : Nat → TExpr → TExpr
+  | 0, e => e
+  | k + 1, e => match (env.cls? cls).bind (·.base) with
+    | some (b, _) => env.toBase b k (.member cls 0 e)
+    | none => e
+
+/-- The glvalue `e` of class `cls` as its base class subobject `steps` hops up ([dcl.init.ref]/5). -/
+def Env.toBaseL (env : Env) (cls : ClassId) : Nat → TExpr → TExpr
+  | 0, e => e
+  | k + 1, e => match (env.cls? cls).bind (·.base) with
+    | some (b, _) => env.toBaseL b k (.base cls e)
+    | none => e
+
+/-- The number of hops from the class of type `d` up to the class of type `b`, a base class of it. -/
+def Env.baseSteps (env : Env) : Ty → Ty → Option Nat
+  | .classT d, .classT b => match env.steps d b with
+    | some (k + 1) => some (k + 1)
+    | _ => none
+  | _, _ => none
+
+/-- Whether the member declared in class `decl` with access `acc`, designated in class `n`, can be
+named here ([class.access.base]/5); for a non-static member named with an object expression of
+class `obj`, also whether the object converts to a pointer to the designating class (/6) and, for
+a protected member, whether `obj` is a class through which access is granted ([class.protected]/1). -/
+def Env.memberOk (env : Env) (decl : ClassId) (acc : Access) (n : ClassId) (obj : Option ClassId) : Bool :=
+  let v := env.view
+  v.memberAccessible decl acc 1000 n &&
+  match obj with
+  | some o => v.baseAccessible 1000 n o && v.protectedOk decl acc n o
+  | none => true
+
+/-- Whether a constructor or assignment operator of class `cls` declared with access `acc` can be
+called here ([class.access.base]/5, [class.protected]/1): designated in its class, for an object of
+that class, or of the derived class whose special member function initializes or assigns it as a
+base class subobject (`Env.subobject`). -/
+def Env.specialOk (env : Env) (cls : ClassId) (acc : Access) : Bool :=
+  let obj := match env.subobject with
+    | some (b, d) => if b == cls then d else cls
+    | none => cls
+  env.memberOk cls acc cls (some obj)
+
+/-- [class.dtor]/14: a destructor that is potentially invoked, that of an object of type `t` or of
+its elements, is not deleted ([dcl.fct.def.delete]/2) and is accessible from the context of the
+invocation, here ([class.access.base]/5, [class.protected]/1 as `specialOk`). Not while a conversion
+sequence is formed by trying an initialization, since sequences ignore deletedness and access
+([over.best.ics.general]/2). -/
+def Env.dtorCheck (env : Env) (t : Ty) : Except Err Unit :=
+  let rec elem : Ty → Ty
+    | .array _ e _ => elem e
+    | t => t
+  match elem t with
+  | .classT id =>
+    match env.cls? id with
+    | some ci =>
+      if env.noNarrowing then pure ()
+      else if ci.dtorDeleted then err env "the destructor of the class is deleted"
+      else if !env.specialOk id ci.dtorAccess then err env "the destructor of the class is private or protected"
+      else pure ()
+    | none => pure ()
+  | _ => pure ()
+
+/-- The access of the members of class `cls`, and of the classes it is nested in: `R` occurs in a
+direct member of each, as in its implicitly defined special member functions ([class.access.base]/5). -/
+def Env.memberCtx (env : Env) (cls : ClassId) : Env :=
+  let rec chain : Nat → ClassId → List ClassId
+    | 0, _ => []
+    | fuel + 1, c => c :: (((env.cls? c).bind (·.outer)).map (chain fuel)).getD []
+  { env with access := chain 1000 cls ++ env.access }
+
+/-- [class.access.base]/4: the base class `b` of class `d` (or `d` itself) is accessible here. -/
+def Env.baseOk (env : Env) (b d : ClassId) : Bool := env.view.baseAccessible 1000 b d
+
+/-- An expression of class type converted to its base class `t` as a glvalue: the base class
+subobject of the object it designates, a prvalue being materialized first ([dcl.init.ref]/5,
+[conv.rval]); anything else unchanged. The base class is accessible ([dcl.init.ref]/4,
+[class.access.base]/4) unless `anyAccess`, for a cast in C-style or functional notation
+([expr.cast]/4). -/
+def Env.asBase (env : Env) (t : Ty) (r : R) (anyAccess : Bool := false) : Except Err R :=
+  match env.baseSteps r.ty t, r.ty, t with
+  | some n, .classT d, .classT b =>
+    if !anyAccess && !env.baseOk b d then err env "the base class is inaccessible here"
+    else do
+      if r.cat == .prvalue then env.dtorCheck r.ty     -- [class.temporary]/1
+      let (e, cat) := if r.cat == .prvalue then (TExpr.temp r.ty r.e, Cat.xvalue) else (r.e, r.cat)
+      pure { r with e := env.toBaseL d n e, ty := t, cat := cat, zeroLit := false }
+  | _, _, _ => pure r
+
+
+/-- The layouts of the enumerations and complete classes elaborated so far. -/
+def Env.layouts (env : Env) : Layouts :=
+  { enums := env.enums.map fun i => (i.id, i.underlying), classes := env.classes.map (·.layout) }
+
+/-- After a nested scope: its names end, the classes and enumerations it defined do not. -/
+def Env.after (outer inner : Env) : Env :=
+  { outer with vars := inner.vars, nextTemp := inner.nextTemp, classes := inner.classes, enums := inner.enums,
+               methods := inner.methods, defined := inner.defined, staticsDefined := inner.staticsDefined,
+               fns := inner.fns, decls := inner.decls, point := inner.point }
+
+/-- Whether a type is complete here ([basic.types.general]/4, [class.mem.general]/11): a class or
+an enumeration is complete once its completion precedes the point (`Env.cls?`, `Env.enum?`). -/
+def Env.complete (env : Env) : Ty → Bool
+  | .basic .void => false
+  | .classT id => (env.cls? id).isSome
+  -- [dcl.enum]/6: an enumeration is complete after its closing brace, or after its enum-base if
+  -- its underlying type is fixed
+  | .enumT id => (env.enum? id).isSome
+  | .array _ e _ => env.complete e
+  | .func .. => false
+  | _ => true
+
+/-- [expr.sizeof]/2: the size of a reference type is that of the referenced type. -/
+def Env.sizeOfTy (env : Env) : Ty → Nat
+  | .ref _ t => (env.layouts.sizeAlign env.target t).1
+  | t => (env.layouts.sizeAlign env.target t).1
+
+/-- [expr.alignof]/3: a reference type has the alignment of the referenced type, an array
+type that of its element type. -/
+def Env.alignOfTy (env : Env) : Ty → Nat
+  | .ref _ t => (env.layouts.sizeAlign env.target t).2
+  | t => (env.layouts.sizeAlign env.target t).2
+
+/-- The default constructor of a class: the one constructor without parameters, which must
+not be deleted ([dcl.fct.def.delete]/2) and must be accessible ([class.access.general]/1). -/
+def defaultCtor (env : Env) (ci : ClassInfo) : Except Err CtorInfo :=
+  match ci.ctors.filter (·.params.isEmpty) with
+  | [c] =>
+    if c.deleted then err env "the default constructor of the class is deleted"
+    else if !env.specialOk ci.id c.access then err env "the default constructor of the class is private or protected"
+    else pure c
+  | [] => err env "the class has no default constructor"
+  | _ => err env "the class has several default constructors"
+
+/-- The initializations the default member initializers make in default-initializing the
+subobject at `path` (of type `ty`) of an object, in declaration order: those of its members
+and, for members without one, of their own subobjects ([class.base.init]/9,
+[class.default.ctor]/4). Scalars without one are left alone: indeterminate after
+default-initialization, zero where the object was zero-initialized first. With `copyList`
+the object is copy-initialized from `{}` ([dcl.init.aggr]/6), where an explicit default
+constructor is ill-formed ([over.match.ctor]/1). -/
+def dmiInits (env : Env) (fuel : Nat) (ty : Ty) (path : List Nat) (copyList : Bool := false) :
+    Except Err (List (List Nat × TExpr)) :=
+  match fuel with
+  | 0 => err env "initializer nested too deeply"
+  | fuel + 1 =>
+    match ty with
+    | .array _ et n => do
+      let one ← dmiInits env fuel et (path ++ [0]) copyList
+      if one.isEmpty then pure []
+      else (List.range n).flatMapM fun i => dmiInits env fuel et (path ++ [i]) copyList
+    | .classT id =>
+      match env.cls? id with
+      | none => pure []
+      | some ci =>
+        if ci.userCtors then do
+          -- default-initialization calls the default constructor, selected by overload
+          -- resolution with no arguments ([dcl.init.general]/7, [over.match.ctor]/1)
+          let c ← defaultCtor env ci
+          if copyList && c.explicit then err env "copy-list-initialization selects an explicit constructor"
+          else if c.inlined then members env fuel ci path else pure [(path, .ctor id c.fn [] .unset)]
+        -- an aggregate copy-initialized from {} copy-initializes its members from {}
+        else members env fuel ci path (copyList && ci.aggregate)
+    | _ => pure []
+where
+  /-- The members of the object of class `ci` at `path`, initialized by its implicitly
+  declared or defaulted default constructor ([class.default.ctor]/4, [class.base.init]/9). -/
+  members (env : Env) (fuel : Nat) (ci : ClassInfo) (path : List Nat) (copyList : Bool := false) :
+      Except Err (List (List Nat × TExpr)) :=
+    -- the implicitly defined default constructor is a member of its class; aggregate
+    -- initialization happens where it is ([dcl.init.aggr]/1, note)
+    let env := if copyList then env else env.memberCtx ci.id
+    -- [class.base.init]/9: a variant member without a default member initializer is not
+    -- initialized; with `copyList`, a union whose members have none copy-initializes its first
+    -- from `{}` ([dcl.init.aggr]/6)
+    if ci.isUnion then
+      match ci.members.zipIdx.find? (·.1.hasInit) with
+      | some (_, k) => memberDefault env fuel ci path k copyList
+      | none => if copyList && !ci.members.isEmpty then memberDefault env fuel ci path 0 copyList else pure []
+    else
+    ci.members.zipIdx.flatMapM fun (_, k) => memberDefault env fuel ci path k copyList
+  /-- Member `k` of the object of class `ci` at `path`, without an initializer of its own: from
+  its default member initializer if it has one ([dcl.init.aggr]/6, [class.base.init]/9),
+  else as `dmiInits` says. -/
+  memberDefault (env : Env) (fuel : Nat) (ci : ClassInfo) (path : List Nat) (k : Nat) (copyList : Bool := false) :
+      Except Err (List (List Nat × TExpr)) :=
+    match ci.members[k]? with
+    | none => pure []
+    | some m =>
+      -- a constructor of the class initializes its base class subobject
+      let env := if m.base && !copyList then { env with subobject := some (((ci.base.map (·.1)).getD ci.id), ci.id) } else env
+      if m.dmiTemp then err env "a default member initializer that binds a reference member to a temporary is used"
+      else if m.hasInit then
+        match m.dmi with
+        -- [class.mem.general]/12: the default member initializers of a class are not used
+        -- before the class has them all (policy for CWG 2335)
+        | none => err env s!"the default member initializer of '{m.name}' is used before the end of its class"
+        | some inits =>
+          let mp := path ++ [k]
+          pure (inits.map fun (q, e) =>
+            (mp ++ q, match e with
+              | .inThis p x => .inThis (mp ++ p) x
+              | x => .inThis path x))
+      else dmiInits env fuel m.ty (path ++ [k]) copyList
+
+/-- [dcl.init.general]/7. -/
+def Env.constDefault (env : Env) : Ty → Bool
+  | .basic .nullptrT => true
+  | .classT id => ((env.cls? id).map (·.constDefault)).getD false
+  | .array _ e _ => env.constDefault e
+  | _ => false
+
+/-- Default-initialization of an object of the type calls a deleted constructor. -/
+def Env.defaultDeleted (env : Env) : Ty → Bool
+  | .classT id => ((env.cls? id).map (·.defaultDeleted)).getD false
+  | .array _ e _ => env.defaultDeleted e
+  | _ => false
+
+/-- Whether an object of the type can be copy-initialized from `{}` ([dcl.init.aggr]/6). -/
+def Env.emptyListOk (env : Env) : Ty → Bool
+  | .ref .. => false
+  | .classT id => ((env.cls? id).map (·.emptyListOk)).getD false
+  | .array _ e _ => env.emptyListOk e
+  | _ => true
+
+/-- The type with every array level const-qualified: a member of a const object. -/
+def constArray : Ty → Ty
+  | .array _ e n => .array true (constArray e) n
+  | t => t
+
+def arrayConst : Ty → Bool
+  | .array c _ _ => c
+  | _ => false
+
+/-- The type an unscoped enumeration promotes to: [conv.prom]/3 when its underlying type
+is not fixed, /4 when it is. -/
+def enumPromoted (t : Target) (i : EnumInfo) : Basic :=
+  if i.fixed then promote t i.underlying
+  else ([Basic.int, .uint, .long, .ulong, .llong, .ullong].find? fun b =>
+    b.represents t i.lo && b.represents t i.hi).getD .ullong
+
+/-- A prvalue of unscoped enumeration type after integral promotion; anything else as is. -/
+def promoteEnum (env : Env) (r : R) : R :=
+  match r.ty with
+  | .enumT id =>
+    match env.enum? id with
+    | some i =>
+      if i.isScoped then r
+      else
+        let p := enumPromoted env.target i
+        { e := toInt p i.underlying r.e, ty := .basic p, cat := .prvalue }
+    | none => r
+  | _ => r
+
+/-- [conv.prom]/5: a converted bit-field of integral type promotes to `int` if `int` can
+represent all its values, else to `unsigned int` if that can; otherwise, and for one of
+enumeration type (/4, note), it promotes as any value of its type. -/
+def bitPromote (env : Env) (r : R) : R :=
+  match r.bit, r.ty with
+  | some w, .basic b =>
+    if r.cat != .prvalue || !b.isInteger then r else
+    let t := env.target
+    let signed := b.isSigned t
+    let to : Option Basic :=
+      if b == .bool || (signed && w ≤ Basic.int.bits t) || (!signed && w < Basic.int.bits t) then some .int
+      else if !signed && w ≤ Basic.uint.bits t then some .uint else none
+    match to with
+    | some p => { e := toInt p b r.e, ty := .basic p, cat := .prvalue }
+    | none => { r with bit := none }
+  | _, _ => r
+
+/-- Whether the dialect lets two different unscoped enumerations meet in an operator. -/
+def mixedEnums (env : Env) (a b : EnumId) : Bool :=
+  env.dialect.enumEnumConversion &&
+  [a, b].all fun id => ((env.enum? id).map (!·.isScoped)).getD false
+
+/-- The integer value of a prvalue of integer or enumeration type, with the type that
+represents it. Scoped enumerations count only on request. -/
+def intValue (env : Env) (r : R) (scopedToo : Bool := false) : Option (TExpr × Basic) :=
+  match r.ty with
+  | .basic b => if b.isInteger then some (r.e, b) else none
+  | .enumT id =>
+    match env.enum? id with
+    | some i => if i.isScoped && !scopedToo then none else some (r.e, i.underlying)
+    | none => none
+  | _ => none
+
+/-- The type with enumerations replaced by their underlying types ([dcl.enum]/6). -/
+def Env.repr (env : Env) : Ty → Ty
+  | .enumT id => .basic (((env.enum? id).map (·.underlying)).getD .int)
+  | .array c t n => .array c (env.repr t) n
+  | t => t
+
+def asInt (env : Env) (r : R) : Except Err (TExpr × Basic) :=
+  let r := promoteEnum env (bitPromote env (rvalue r))
+  match r.ty with
+  | .basic b => if b.isInteger then .ok (r.e, b) else err env s!"an integer is required, not {r.ty.describe}"
+  | t => err env s!"an integer is required, not {t.describe}"
+
+/-- An operand of arithmetic or unscoped enumeration type, the latter promoted. -/
+def asArith (env : Env) (r : R) : Except Err (TExpr × Basic) :=
+  let r := promoteEnum env (bitPromote env (rvalue r))
+  match r.ty with
+  | .basic b => if b.isArith then .ok (r.e, b) else err env s!"an arithmetic operand is required, not {r.ty.describe}"
+  | t => err env s!"an arithmetic operand is required, not {t.describe}"
+
+/-- [expr.arith.conv]/1: where the usual arithmetic conversions apply, an operand of
+enumeration type and one of floating-point type make the expression ill-formed. -/
+def enumAndFloat (env : Env) (a b : Ty) : Bool :=
+  !env.dialect.enumFloatConversion &&
+  match a, b with
+  | .enumT _, .basic f | .basic f, .enumT _ => f.isFloating
+  | _, _ => false
+
+
+/-- Contextual conversion to bool, [conv.general]/4 with [conv.bool]. -/
+def toBool (env : Env) (r : R) : Except Err TExpr :=
+  let r := promoteEnum env (rvalue r)
+  match r.ty with
+  -- [dcl.init.general]/15: from std::nullptr_t in a direct-initialization, the value is false
+  | .basic .nullptrT => .ok (.comma r.e (.intLit .bool 0))
+  | .basic b =>
+    if b.isInteger then .ok (toInt .bool b r.e)
+    else if b.isFloating then .ok (.floatConv .bool b r.e)
+    else err env "a condition must be convertible to bool"
+  | .ptr _ _ => .ok (.ptrToBool r.e)
+  -- [conv.bool]: the null member pointer value is false
+  | .memPtr .. => .ok (.cmp .ne .long r.e (.intLit .long (-1)) .unset)
+  | _ => err env "a condition must be convertible to bool"
+
+/-- Whether a pointer to `from` converts implicitly to a pointer to `to`: the same type
+with at least the qualification ([conv.qual]), or to `void` ([conv.ptr]/2). -/
+def ptrCompatible (toC : Bool) (to : Ty) (fromC : Bool) (from' : Ty) : Bool :=
+  Overload.qualConv (.ptr fromC from') (.ptr toC to) || ((toC || !fromC) && to == .basic .void)
+
+/-- An error that says the reference does not model a case is passed on; any other makes the
+candidate not viable. -/
+def viableOr {α : Type} (x : Except Err α) : Except Err (Option α) :=
+  match x with
+  | .ok v => .ok (some v)
+  | .error e => if isNotYet e then .error e else .ok none
+
+/-! Implicit conversion sequences of overload resolution ([over.best.ics]), formed from the types,
+value categories and the classes; `Overload` compares them. They model the initialization of the
+parameter ([over.best.ics.general]/1), but ignore what does not concern types: access, deletedness,
+bit-fields bound to references ([over.best.ics.general]/2, [over.ics.ref]/4). The selected
+function's arguments are then converted, which diagnoses those. Every overload resolution of the
+subset goes through these and `Overload.best`: calls of functions and of member functions,
+constructors, and assignment operators. -/
+
+/-- [dcl.init.ref]/4: `t` is reference-related to `s`: similar ([conv.qual]/2) or a base class. -/
+def Env.refRelated (env : Env) (t s : Ty) : Bool :=
+  Overload.similar t s || (env.baseSteps s t).isSome
+
+/-- [over.ics.scs]: the standard conversion of the expression `r`, after its Lvalue Transformation,
+to the type `to`, not a class or a reference: its conversions in canonical order ([conv]), or none
+if there is none ([over.best.ics.general]/11). As in copy-initialization, `std::nullptr_t` does not
+convert to `bool` ([conv.bool]/1, [dcl.init.general]/15). -/
+def stdSteps (env : Env) (to : Ty) (r : R) : Option (List Overload.Step) :=
+  let src := (rvalue r).ty
+  let t := env.target
+  let one (c : Overload.Conv) : Option (List Overload.Step) := some [{ conv := c, src := src, dst := to }]
+  -- [conv.prom]: the integral promotions of an integer; a converted bit-field promotes by /5, or
+  -- by /6 if that does not apply, never by /2
+  let intPromotes (b p : Basic) : Bool :=
+    match r.bit with
+    | some _ =>
+      let pr := (bitPromote env (rvalue r)).ty
+      if pr != src then pr == .basic p
+      else [Basic.char8, .char16, .char32, .wchar].contains b && promote t b == p
+    | none => promote t b == p
+  if src == to then some [] else
+  match to, src with
+  | .basic .bool, .basic .nullptrT => none
+  -- [conv.bool]: from arithmetic, unscoped enumeration, pointer and pointer to member types
+  | .basic .bool, .basic b => if b.isArith then one (.boolConv false) else none
+  | .basic .bool, .enumT id => if ((env.enum? id).map (·.isScoped)).getD true then none else one (.boolConv false)
+  | .basic .bool, .ptr .. | .basic .bool, .memPtr .. => one (.boolConv true)
+  | .basic p, .basic b =>
+    if !(p.isArith && b.isArith) then none
+    else if b.isInteger && intPromotes b p then one (.intProm .other)        -- [conv.prom]
+    else if b == .float && p == .double then one .fpProm                     -- [conv.fpprom]
+    else if p.isInteger && b.isInteger then one .intConv                     -- [conv.integral]
+    else if p.isFloating && b.isFloating then one .fpConv                    -- [conv.double]
+    else one .fpIntConv                                                      -- [conv.fpint]
+  | .basic p, .enumT id =>
+    match env.enum? id with
+    | none => none
+    | some i =>
+      if i.isScoped || !p.isArith then none                                  -- [conv.integral]/1
+      -- [conv.prom]/4: to the fixed underlying type, and to its promoted type
+      else if i.fixed && p == i.underlying then one (.intProm .toUnderlying)
+      else if i.fixed && p == promote t i.underlying then one (.intProm .toPromotedUnderlying)
+      else if !i.fixed && p == enumPromoted t i then one (.intProm .other)   -- [conv.prom]/3
+      else if p.isInteger then one .intConv else one .fpIntConv
+  | .ptr tc tt, .ptr fc ft =>
+    if Overload.qualConv src to then one .qual                               -- [conv.qual]
+    else
+      -- a pointer conversion keeping the qualification, then a qualification conversion
+      let via (mid : Ty) (k : Overload.PtrConv) : Option (List Overload.Step) :=
+        if !(tc || !fc) then none
+        else some ({ conv := .ptrConv k, src := src, dst := mid } ::
+          (if mid == to then [] else [{ conv := .qual, src := mid, dst := to }]))
+      if tt == .basic .void && ft != .basic .void then via (.ptr fc (.basic .void)) .toVoid   -- [conv.ptr]/2
+      else match ft, tt, env.baseSteps ft tt with
+        | .classT d, .classT b, some n => via (.ptr fc tt) (.toBase d b n)  -- [conv.ptr]/3
+        | _, _, _ => none
+  -- [conv.ptr]/1, [conv.mem]/1: a null pointer constant
+  | .ptr .., .basic .nullptrT => one (.ptrConv .null)
+  | .ptr .., _ => if r.zeroLit then one (.ptrConv .null) else none
+  | .memPtr .., .memPtr .. => if Overload.qualConv src to then one .qual else none
+  | .memPtr .., .basic .nullptrT => one .memPtrConv
+  | .memPtr .., _ => if r.zeroLit then one .memPtrConv else none
+  | _, _ => none
+
+/-- The user-defined conversion sequences a context considers ([over.best.ics.general]/4): to the
+class `x`, of `r`, binding `ref` if the parameter is a reference. -/
+abbrev UserConvs := ClassId → R → Option Overload.Binding → Except Err (Option Overload.Ics)
+
+/-- Where [over.best.ics.general]/4 or /8 allows no user-defined conversion sequence. -/
+def noUser : UserConvs := fun _ _ _ => pure none
+
+/-- [over.best.ics.general]/6, /7: the implicit conversion sequence of the expression `r` to a
+parameter of type `pt`, not a reference: for a class, the identity from the class, a derived-to-base
+Conversion from a class derived from it, or one of the user-defined conversions `user` considers,
+from any other type, another class included ([over.ics.user]; the subset has no conversion
+functions); otherwise a standard conversion sequence. -/
+def icsValueWith (user : UserConvs) (env : Env) (pt : Ty) (r : R) (ref : Option Overload.Binding := none) :
+    Except Err (Option Overload.Ics) :=
+  let src := (rvalue r).ty
+  match pt with
+  | .classT x =>
+    if src == pt then pure (some (.std { src := pt, ref := ref }))
+    else match src, env.baseSteps src pt with
+      | .classT d, some n => pure (some (.std { src := src, steps := [{ conv := .derivedToBase d x n, src := src, dst := pt }], ref := ref }))
+      | _, _ => user x r ref
+  | _ => pure ((stdSteps env pt r).map fun st => .std { src := src, steps := st, ref := ref })
+
+/-- [over.ics.ref]: the implicit conversion sequence of `r` to a parameter of type reference to
+`c t`, an rvalue reference with `rv` ([dcl.init.ref]/5). Bound directly to a reference-compatible
+expression: for an lvalue reference an lvalue, or an rvalue for a reference to const; for an rvalue
+reference an rvalue: a derived-to-base Conversion, the identity, or a qualification conversion (/1).
+An lvalue reference to non-const binds nothing else (/3), nor does an rvalue reference bind to an
+expression of a reference-related type ([dcl.init.ref]/5.4.4, /5.4.3); otherwise the sequence
+converts the expression to the referenced type, for a temporary (/2). A bit-field counts as an
+lvalue of its type (/4). -/
+def icsRefWith (user : UserConvs) (env : Env) (c : Bool) (t : Ty) (r : R) (rv : Bool := false) :
+    Except Err (Option Overload.Ics) :=
+  let s := r.ty
+  let bind (toRv : Bool) : Overload.Binding := { const := c, ty := t, rvalueRef := rv, toRvalue := toRv }
+  let direct : Option (List Overload.Step) :=
+    if Overload.qualConv (.ptr r.const s) (.ptr c t) then
+      some (if s == t then [] else [{ conv := .qual, src := s, dst := t }])
+    else match s, t, env.baseSteps s t with
+      | .classT d, .classT b, some n =>
+        if c || !r.const then some [{ conv := .derivedToBase d b n, src := s, dst := t }] else none
+      | _, _, _ => none
+  match direct with
+  | some steps =>
+    if rv then
+      if r.cat != .lvalue then pure (some (.std { src := s, steps := steps, ref := some (bind true) })) else pure none
+    else if r.cat == .lvalue then pure (some (.std { src := s, steps := steps, ref := some (bind false) }))
+    else if c then pure (some (.std { src := s, steps := steps, ref := some (bind true) }))
+    else pure none
+  | none =>
+    if rv then (if env.refRelated t s then pure none else icsValueWith user env t r (some (bind true)))
+    else if !c then pure none else icsValueWith user env t r (some (bind true))
+
+/-- The implicit conversion sequence of `r` to a parameter of type `pt`, a reference or not. -/
+def icsArgWith (user : UserConvs) (env : Env) (pt : Ty) (r : R) : Except Err (Option Overload.Ics) :=
+  match pt with
+  | .ref c t => icsRefWith user env c t r
+  | _ => icsValueWith user env pt r
+
+/-- How a class object is being initialized, for the constructors that are candidates. -/
+inductive InitCtx where
+  | direct | copy | default
+  /-- list-initialization, direct or copy ([over.match.list]/1) -/
+  | list : Bool → InitCtx
+  deriving BEq
+
+/-- The outcome of overload resolution ([over.match.general]/3): no viable function, the best one
+(by its index), or viable functions none of which is better than all the others. -/
+inductive Choice where
+  | none
+  | best (k : Nat)
+  | ambiguous
+
+/-- Overload resolution among `n` candidates given the implicit conversion sequences of each
+viable one ([over.match.viable], [over.match.best.general]/2, /3): the tournament of `Overload`,
+whose result `Formal/Overload.lean` proves to be the viable function better than every other. -/
+def choose (viable : List (Nat × List Overload.Ics)) : Choice :=
+  let icsOf (i : Nat) : List Overload.Ics := ((viable[i]?).map (·.2)).getD []
+  match Overload.best (fun i j => Overload.betterFunction (icsOf i) (icsOf j)) (List.range viable.length) with
+  | some i => match viable[i]? with
+    | some (k, _) => .best k
+    | none => .none
+  | none => if viable.isEmpty then .none else .ambiguous
+
+/-- The constructors of class `ci` that are candidates for `n` arguments ([over.match.ctor]/1,
+[over.match.copy]/1, [over.match.list]/1): all of them, but only the non-explicit ones in a
+copy-initialization; an implicitly deleted one is a candidate ([class.copy.ctor]/10, note); with
+their indices, those with `n` parameters only, since the subset's constructors have no default
+arguments ([over.match.viable]/2). -/
+def ctorCands (ci : ClassInfo) (n : Nat) (ctx : InitCtx) : List (CtorInfo × Nat) :=
+  ci.ctors.zipIdx.filter fun (c, _) => c.params.length == n && (ctx != .copy || !c.explicit)
+
+/-- [over.match.ctor], [over.match.copy], [over.match.list] (its second phase: the subset has no
+initializer-list constructors): overload resolution among the constructors of class `ci` for `n`
+arguments, `ics pt i` forming the implicit conversion sequence of argument `i` to a parameter of type
+`pt` (none: the candidate is not viable, [over.match.viable]/4). Deletedness, access and an explicit
+constructor chosen in copy-list-initialization do not affect the choice ([over.best.ics.general]/2,
+note; [over.match.list]/1, note); `selectCtor` checks them. -/
+def chooseCtor (ci : ClassInfo) (n : Nat) (ctx : InitCtx)
+    (ics : Ty → Nat → Except Err (Option Overload.Ics)) : Except Err Choice := do
+  let tried ← (ctorCands ci n ctx).mapM fun (c, k) => do
+    let s ← c.params.zipIdx.mapM fun (pt, i) => ics pt i
+    pure (k, s.mapM id)
+  pure (choose (tried.filterMap fun (k, o) => o.map (k, ·)))
+
+/-- [over.ics.user], [over.match.copy]: the user-defined conversion sequence of `r` to class `x` by a
+converting constructor, its argument by standard conversions only ([over.best.ics.general]/4), with
+the second standard conversion sequence the identity, binding `ref` if the parameter is a reference
+([over.ics.user]/2); the ambiguous conversion sequence where no viable constructor is best
+([over.best.ics.general]/12). -/
+def userByCtor (env : Env) : UserConvs := fun x r ref =>
+  match env.cls? x with
+  | none => pure none
+  | some ci => do
+    match ← chooseCtor ci 1 .copy (fun pt _ => icsArgWith noUser env pt r) with
+    | .best k => pure (some (.user (.ctor x k) { src := .classT x, ref := ref }))
+    | .ambiguous => pure (some .ambiguous)
+    | .none => pure none
+
+def icsValue (env : Env) (pt : Ty) (r : R) (ref : Option Overload.Binding := none) : Except Err (Option Overload.Ics) :=
+  icsValueWith (userByCtor env) env pt r ref
+
+def icsRef (env : Env) (c : Bool) (t : Ty) (r : R) (rv : Bool := false) : Except Err (Option Overload.Ics) :=
+  icsRefWith (userByCtor env) env c t r rv
+
+def icsArg (env : Env) (pt : Ty) (r : R) : Except Err (Option Overload.Ics) :=
+  icsArgWith (userByCtor env) env pt r
+
+/-- The argument of the constructor selected to copy the glvalue `r` of class `X` or of a class
+derived from it: a reference bound directly to it or to its base class subobject ([dcl.init.ref]/5).
+[I] Another parameter, which only a constructor by a user-defined conversion of the object or one
+taking a base class by value would have, is not in the reference yet. -/
+def copyArg (env : Env) (pt : Ty) (r : R) : Except Err TExpr :=
+  match pt with
+  | .ref c t =>
+    if r.bit.isNone && (c || !r.const) && (r.ty == t || (env.baseSteps r.ty t).isSome) then do
+      pure (.addr (← env.asBase t r).e)
+    else err env "a copy by a constructor whose parameter does not bind to the object is not in the reference yet"
+  | _ => err env "a copy by a constructor whose parameter does not bind to the object is not in the reference yet"
+
+/-- The initialization of an object of class `id` from the glvalue or prvalue `r` of class `id` or of a
+class derived from it ([dcl.init.general]/16.6): a prvalue of the class initializes the object itself
+(/16.6.1); otherwise overload resolution among the constructors with `r` as the argument, the
+explicit ones only in a direct-initialization ([over.match.ctor]/1, /16.6.2.1), and the selected one
+must be usable ([over.match.general]/4); a trivial copy constructor copies the cells
+([class.copy.ctor]/11). A prvalue of a derived class is materialized first ([conv.rval]). -/
+def copyFrom (env : Env) (id : ClassId) (r : R) (direct : Bool) : Except Err TExpr :=
+  match env.cls? id with
+  | none => err env "the class is incomplete here"     -- [conv.lval]/1
+  | some ci =>
+    if r.cat == .prvalue && r.ty == .classT id then .ok r.e
+    else do
+      let r := if r.cat == .prvalue then { r with e := .temp r.ty r.e, cat := .xvalue } else r
+      match ← chooseCtor ci 1 (if direct then .direct else .copy) (fun pt _ => icsArg env pt r) with
+      | .none => err env "no constructor of the class can copy this object"
+      | .ambiguous => err env "the choice of constructor is ambiguous"                 -- [over.match.best.general]/3
+      | .best k =>
+        let some c := ci.ctors[k]? | err env "internal: the selected constructor"
+        if c.deleted then err env "the selected constructor is deleted"               -- [dcl.fct.def.delete]/2
+        else if !env.specialOk id c.access then err env "the selected constructor is private or protected"
+        else match c.params with
+          | [pt] =>
+            if c.inlined then do pure (.load (.classT id) (← env.asBase (.classT id) r).e)
+            else do pure (.ctor id c.fn [← copyArg env pt r] .unset)
+          | _ => err env "internal: a copy by a constructor"
+
+
+/-- Whether two classes are one a base class of the other, between which the subset does not
+convert yet. -/
+def Env.related (env : Env) : Ty → Ty → Bool
+  | .classT a, .classT b => a != b && ((env.steps a b).isSome || (env.steps b a).isSome)
+  | .ptr _ a, .ptr _ b => env.related a b
+  | _, _ => false
+
+/-- Standard conversion of an expression to a type, as in copy-initialization
+([dcl.init.general]/15, [conv]); for a class only the copy of an object of the class. -/
+def convertStd (env : Env) (to : Ty) (r : R) : Except Err TExpr :=
+  let r' := rvalue r
+  match to, r'.ty with
+  -- [dcl.init.general]/15: std::nullptr_t becomes bool only in a direct-initialization
+  | .basic .bool, .basic .nullptrT => err env "std::nullptr_t converts to bool only in a direct-initialization"
+  | .basic .bool, _ => toBool env r
+  | .basic tb, .basic fb =>
+    -- [conv.integral], [conv.fpprom], [conv.double], [conv.fpint]
+    if tb.isArith && fb.isArith then .ok (toArith tb fb r'.e)
+    else if tb == .nullptrT && fb == .nullptrT then .ok r'.e
+    else err env s!"cannot convert {r'.ty.describe} to {to.describe}"
+  | .ptr tc tt, .ptr fc ft =>
+    if ptrCompatible tc tt fc ft then .ok r'.e
+    else match env.baseSteps ft tt, ft, tt with
+      -- [conv.ptr]/3: to a pointer to an accessible base class, with the qualification ([conv.qual])
+      | some n, .classT d, .classT b =>
+        if !(tc || !fc) then err env s!"cannot convert {r'.ty.describe} to {to.describe}"
+        else if !env.baseOk b d then err env "the base class is inaccessible here"
+        else .ok (.upcast d n r'.e)
+      | _, _, _ => err env s!"cannot convert {r'.ty.describe} to {to.describe}"
+  | .ptr _ _, .basic .nullptrT => .ok .nullPtr                      -- [conv.ptr]/1
+  -- [conv.qual] for a pointer to member; [conv.mem]/1: a null pointer constant
+  | .memPtr tcl tc tt, .memPtr fcl fc ft =>
+    if tcl == fcl && tt == ft && (tc || !fc) then .ok r'.e
+    else err env s!"cannot convert {r'.ty.describe} to {to.describe}"
+  | .memPtr .., .basic .nullptrT => .ok (.intLit .long (-1))
+  | .memPtr .., .basic _ =>
+    if r.zeroLit then .ok (.intLit .long (-1))
+    else err env s!"cannot convert {r'.ty.describe} to {to.describe}"
+  | .ptr _ _, .basic _ =>
+    if r.zeroLit then .ok .nullPtr                                  -- [conv.ptr]/1
+    else err env s!"cannot convert {r'.ty.describe} to {to.describe}"
+  | .classT a, .classT b =>
+    -- copy-initialization from an object of the same class or of a derived class: the constructors,
+    -- with the object as the argument ([dcl.init.general]/16.6.2.1, [over.match.ctor])
+    if a == b || (env.baseSteps r'.ty to).isSome then copyFrom env a r false
+    else err env "cannot convert between different classes"
+  | .enumT a, .enumT b =>
+    if a == b then .ok r'.e else err env "cannot convert between different enumeration types"
+  -- [conv.integral]/1: only an unscoped enumeration converts to an integer type
+  | .basic tb, .enumT _ =>
+    match intValue env r' with
+    | some (e, u) => if tb.isArith then .ok (toArith tb u e) else err env "cannot convert an enumeration to this type"
+    | none => err env "a scoped enumeration does not convert implicitly"
+  | _, _ => err env s!"cannot convert {r'.ty.describe} to {to.describe}"
+
+
+/-- [dcl.array]/1: an array bound is greater than zero. [dcl.ref]/5: no references to
+
+references, arrays of references or pointers to references; /1: no reference to void. -/
+def checkTy (env : Env) : Ty → Except Err Unit
+  | .array _ t n =>
+    if n == 0 && !env.dialect.zeroLengthArray then err env "an array bound must be greater than zero"
+    else match t with
+      | .ref .. => err env "an array of references"
+      | _ => checkTy env t
+  | .ptr _ (.ref ..) => err env "a pointer to a reference"
+  | .ptr _ t => checkTy env t
+  | .ref _ (.ref ..) => err env "a reference to a reference"
+  | .ref _ (.basic .void) => err env "a reference to void"
+  | .ref _ t => checkTy env t
+  -- [dcl.mptr]/4: not to a member of reference type or to void
+  | .memPtr _ _ (.ref ..) => err env "a pointer to a member of reference type"
+  | .memPtr _ _ (.basic .void) => err env "a pointer to member of type void"
+  | .memPtr _ _ t => checkTy env t
+  | _ => pure ()
+
+/-- How a reference is being initialized, for the lifetime of a temporary it binds to. -/
+inductive RefUse where
+  | variable | argument | returned
+  /-- A reference member in aggregate initialization. -/
+  | member
+  /-- A reference member by a mem-initializer ([class.base.init]/8). -/
+  | memInit
+  deriving BEq
+
+/-- Initialization of a reference to `c t` by an expression ([dcl.init.ref]/5), converting
+a prvalue for a temporary with `conv`. Returns the pointer to the referent and, when the
+reference binds to a temporary that must live as long as a variable ([class.temporary]/6),
+the value of that temporary instead. -/
+def bindRefWith (conv : Ty → R → Except Err TExpr) (env : Env) (c : Bool) (t : Ty) (r0 : R) (use : RefUse) :
+    Except Err (TExpr × Option TExpr) := do
+  -- a class reference-compatible with its derived classes binds to the base class subobject
+  let r ← if r0.bit.isNone && (c || !r0.const || r0.cat == .prvalue) then env.asBase t r0 else pure r0
+  -- reference-compatible ([dcl.init.ref]/4): a pointer to the type converts to a pointer to the
+  -- referenced type by a qualification conversion ([conv.qual]), the same type with at least the
+  -- qualification included; [dcl.init.ref]/5.1, /5.3.1: a bit-field is not bound directly, so a
+  -- reference to non-const does not bind to one ([class.bit]/3), and one to const binds to a
+  -- temporary holding its value
+  let compatible := Overload.qualConv (.ptr r.const r.ty) (.ptr c t) && r.bit.isNone
+  -- [stmt.return]/6: a returned reference, or a constituent reference of a returned object
+  -- ([intro.object]/12), bound to a temporary
+  let temporary : Except Err (TExpr × Option TExpr) :=
+    if use == .returned || (use == .member && env.inReturn) then
+      err env "a return statement binds a reference to a temporary"
+    else if use == .memInit then err env "a mem-initializer binds a reference member to a temporary"   -- [class.base.init]/8
+    else err env "binding a reference member to a temporary is not in the reference yet"
+  if r.cat == .lvalue && compatible then pure (.addr r.e, none)
+  else if !c then err env "a reference to a non-const type cannot bind to this expression"
+  -- [dcl.init.ref]/5.3: an xvalue binds directly; it designates a subobject of a temporary
+  else if r.cat == .xvalue && compatible then
+    if use == .returned || use == .member || use == .memInit then temporary else pure (.addr r.e, none)
+  else do
+    -- the expression is converted to a prvalue of the referenced type, which is materialized
+    let v ← conv t r
+    match use with
+    | .variable => do env.dtorCheck t; pure (.intLit .int 0, some v)
+    | .argument => do env.dtorCheck t; pure (.addr (.temp t v), none)
+    | .returned | .member | .memInit => temporary
+
+
+
+/-- The constructor of class `ci` that overload resolution selects (`chooseCtor`), which must be
+usable ([over.match.general]/4), and its arguments, converted by `conv`. Without a viable
+constructor, the conversion of the arguments of the only candidate says why it is not viable. -/
+def selectCtor (env : Env) (ci : ClassInfo) (n : Nat) (ctx : InitCtx)
+    (ics : Ty → Nat → Except Err (Option Overload.Ics)) (conv : Ty → Nat → Except Err TExpr) :
+    Except Err (CtorInfo × List TExpr) := do
+  match ← chooseCtor ci n ctx ics with
+  | .ambiguous => err env "the choice of constructor is ambiguous"                          -- [over.match.best.general]/3
+  | .none =>
+    match ctorCands ci n ctx with
+    | [(c, _)] => do
+      let _ ← c.params.zipIdx.mapM fun (pt, i) => conv pt i
+      err env "no constructor of the class can be called with these arguments"
+    | _ => err env "no constructor of the class can be called with these arguments"
+  | .best k =>
+    let some c := ci.ctors[k]? | err env "internal: the selected constructor"
+    let vs ← c.params.zipIdx.mapM fun (pt, i) => conv pt i
+    if c.deleted then err env "the selected constructor is deleted"                         -- [dcl.fct.def.delete]/2
+    else if !env.specialOk ci.id c.access then
+      err env "the selected constructor is private or protected"                            -- [class.access.base]/5
+    else if ctx == .list false && c.explicit then
+      err env "copy-list-initialization selects an explicit constructor"                    -- [over.match.list]/1
+    else pure (c, vs)
+
+/-- The initializations of the object of class `ci` at `path` by the constructor `c` with
+the arguments `vs`, the initializer-clauses of a braced-init-list if `braced`: those are evaluated
+in the order written ([dcl.init.list]/4); the others are the arguments of a call, whose order the
+draft leaves open ([expr.call]/8, [intro.execution]/14). -/
+def ctorInits (env : Env) (ci : ClassInfo) (c : CtorInfo) (vs : List TExpr) (path : List Nat)
+    (braced : Bool := false) : Except Err (List (List Nat × TExpr)) :=
+  if !c.inlined then pure [(path, .ctor ci.id c.fn vs (if braced then .written else .unset))]
+  else match vs with
+    | [] => dmiInits.members env 1000 ci path
+    | [v] => pure [(path, .load (.classT ci.id) (.deref v))]
+    | _ => err env "internal: an inline constructor with arguments"
+
+/-- The argument `r` for a parameter of type `pt`, by standard conversions only. -/
+def argStd (env : Env) (pt : Ty) (r : R) : Except Err TExpr :=
+  match pt with
+  | .ref c t => do pure (← bindRefWith (convertStd env) env c t r .argument).1
+  | _ => convertStd env pt r
+
+/-- Implicit conversion of an expression to a type, as in copy-initialization
+([dcl.init.general]/16, [conv]): for a class from another type, by a converting constructor
+([dcl.init.general]/16.6.3, [over.match.copy]), whose argument converts by standard conversions
+only ([over.best.ics.general]/4). -/
+def convertTo (env : Env) (to : Ty) (r : R) : Except Err TExpr :=
+  let viaCtor (a : ClassId) : Except Err TExpr :=
+    match env.cls? a with
+    | none => err env "the class is incomplete here"
+    | some ci => do
+      let (c, vs) ← selectCtor env ci 1 .copy (fun pt _ => icsArgWith noUser env pt r) fun pt _ => argStd env pt r
+      match ← ctorInits env ci c vs [] with
+      | [([], e)] => pure e
+      | _ => err env "internal: a converting constructor"
+  match to, (rvalue r).ty with
+  | .classT a, .classT b => if a == b || (env.baseSteps (.classT b) to).isSome then convertStd env to r else viaCtor a
+  | .classT a, _ => viaCtor a
+  | _, _ => convertStd env to r
+
+def bindRef (env : Env) (c : Bool) (t : Ty) (r : R) (use : RefUse) : Except Err (TExpr × Option TExpr) :=
+  bindRefWith (convertTo env) env c t r use
+
+/-- The argument `r` for a parameter of type `pt` ([expr.call]/7, [dcl.init.general]/15). -/
+def argConv (env : Env) (pt : Ty) (r : R) : Except Err TExpr :=
+  match pt with
+  | .ref c t => do pure (← bindRef env c t r .argument).1
+  | _ => convertTo env pt r
+
+/-- Direct-initialization from one expression ([dcl.init.general]/16): for a class, the
+constructors, explicit ones included ([over.match.ctor]/1). -/
+def convertDirect (env : Env) (to : Ty) (r : R) : Except Err TExpr :=
+  match to, (rvalue r).ty with
+  | .basic .bool, .basic .nullptrT => toBool env r
+  | .classT a, s =>
+    -- from the class or a class derived from it, the constructors with the object as the argument
+    -- (/16.6.2.1); from another type too, the explicit ones included
+    if s == to || (env.baseSteps s to).isSome then copyFrom env a r true else
+    match env.cls? a with
+    | none => err env "the class is incomplete here"
+    | some ci => do
+      let (c, vs) ← selectCtor env ci 1 .direct (fun pt _ => icsArg env pt r) fun pt _ => argConv env pt r
+      match ← ctorInits env ci c vs [] with
+      | [([], e)] => pure e
+      | _ => err env "internal: a constructor"
+  | _, _ => convertTo env to r
+
+
+
+/-- Whether an object of the type can be created by an assignment to a union member
+([class.union.general]/6): not of class or array type, of a class type with a trivial default
+constructor that is not deleted, or an array of such. -/
+def Env.implicitLifetime (env : Env) : Ty → Bool
+  | .array _ e _ => env.implicitLifetime e
+  | .classT id => ((env.cls? id).map (·.trivialDefault)).getD false
+  | _ => true
+
+/-- [class.union.general]/6: the union members `S(E)` contains for the lvalue `e`, as distances
+from the end of the path of the object it designates: a member access `A.B` adds `A.B` if `B`
+is a union member whose type allows it, and `S(A)`; a built-in subscript of an array `A` gives
+`S(A)`; any other expression nothing. -/
+def unionChain (env : Env) : Nat → TExpr → Nat → List Nat
+  | 0, _, _ => []
+  | fuel + 1, .member cls k a, d =>
+    let here := match env.cls? cls with
+      | some ci => if ci.isUnion && ((ci.members[k]?.map fun m => env.implicitLifetime m.ty).getD false) then [d] else []
+      | none => []
+    here ++ unionChain env fuel a (d + 1)
+  | fuel + 1, .deref (.index _ _ (.decay a) _), d => unionChain env fuel a (d + 1)
+  | _, _, _ => []
+
+/-- The left operand of a built-in or trivial assignment, with the union members it may create. -/
+def activateL (env : Env) (e : TExpr) : TExpr :=
+  match unionChain env 1000 e 0 with
+  | [] => e
+  | ds => .activate ds e
+
+
+/-- [over.match.funcs.general]/4, /5: the implicit conversion sequence of the implied object argument
+`obj`, of class `x` or of a class derived from it, to the implicit object parameter of a non-static
+member function of class `x` with the cv-qualifier-seq `c` and the ref-qualifier `rq` (`some false`
+for `&`, `some true` for `&&`): a reference to `c X`, an lvalue reference unless `rq` is `&&`. Only
+a standard conversion sequence binds it ([over.best.ics.general]/9): the identity or a derived-to-base
+Conversion ([over.ics.ref]/1), which needs at least the object's qualification. Without a
+ref-qualifier an rvalue binds even to a reference to non-const (/5); with `&` only as
+[dcl.init.ref]/5 allows, and with `&&` only an rvalue. -/
+def icsObject (env : Env) (x : ClassId) (c : Bool) (rq : Option Bool) (obj : R) : Option Overload.Ics :=
+  match obj.ty with
+  | .classT d =>
+    let steps : Option (List Overload.Step) :=
+      if d == x then some [] else (env.steps d x).map fun n => [{ conv := .derivedToBase d x n, src := obj.ty, dst := .classT x }]
+    let rv := obj.cat != .lvalue
+    let binds := match rq with
+      | none => true
+      | some false => !rv || c
+      | some true => rv
+    match steps with
+    | some steps =>
+      if (obj.const && !c) || !binds then none
+      else some (.std { src := obj.ty, steps := steps,
+                        ref := some { const := c, ty := .classT x, rvalueRef := rq == some true, toRvalue := rv,
+                                      implicitObject := rq.isNone } })
+    | none => none
+  | _ => none
+
+/-- An argument of a call as overload resolution uses it: its implicit conversion sequence to a
+parameter of a type (`rv`: an rvalue reference to that type), and its conversion to that parameter
+once the function is selected. -/
+structure Arg where
+  ics : Ty → Bool → Except Err (Option Overload.Ics)
+  conv : Ty → Bool → Except Err TExpr
+
+/-- The argument that is the expression `r`. -/
+def Arg.ofR (env : Env) (r : R) : Arg :=
+  { ics := fun pt rv => match pt with
+      | .ref c t => icsRef env c t r rv
+      | _ => icsValue env pt r
+    conv := fun pt rv => match pt with
+      | .ref c t => do pure (← bindRef env (c || rv) t r .argument).1
+      | _ => convertTo env pt r }
+
+/-- Overload resolution for `x = y` with `x` of class type, which is `x.operator=(y)`
+([over.match.oper]/2, /3; [over.assign]/1, note): the candidates are the class's assignment
+operators, a defaulted move assignment operator defined as deleted excepted
+([over.match.funcs.general]/9); the non-member candidates are none for `=` (/3.2) and no built-in
+candidate is viable, since only standard conversions convert the left operand
+([over.best.ics.general]/9) and the subset has no conversion functions. The argument list is the
+implied object argument `x`, converted to the implicit object parameter (`icsObject`), and `y`; the
+best viable function by the tournament ([over.match.best]). Returns the operator and the call, the
+inner error making the program ill-formed (no viable or best candidate, a deleted or inaccessible
+one); the outer one says that the reference does not model a case. -/
+def selectAssign (env : Env) (ci : ClassInfo) (obj : R) (arg : Arg) : Except Err (Except Err (AssignInfo × R)) := do
+  let xt : Ty := .classT ci.id
+  let cands := (ci.assigns.zipIdx.filter fun (a, _) => !(a.move && a.deleted))
+  -- the implicitly declared move assignment operator takes `X&&` ([class.copy.assign]/4)
+  let pt (a : AssignInfo) : Ty := if a.move then .ref false xt else a.param
+  let tried ← cands.mapM fun (a, k) => do
+    match icsObject env ci.id a.const a.refQual obj with
+    | none => pure none
+    | some o => do pure ((← arg.ics (pt a) a.move).map fun s => (k, [o, s]))
+  match choose (tried.filterMap id) with
+  | .none => pure (.error "no assignment operator of the class can assign this operand")    -- [over.match.viable]
+  | .ambiguous => pure (.error "the assignment is ambiguous")                               -- [over.match.best.general]/3
+  | .best k =>
+    let some a := ci.assigns[k]? | err env "internal: the selected assignment operator"
+    if a.deleted then return .error "the selected assignment operator is deleted"           -- [dcl.fct.def.delete]/2
+    -- [class.access.base]/5, [class.protected]/1: the object of an assignment of a base class
+    -- subobject by an implicitly defined assignment operator is `*this`, of the derived class ([I])
+    if !env.specialOk ci.id a.access then
+      return .error "the selected assignment operator is private or protected"
+    let v ← match arg.conv (pt a) a.move with
+      | .ok v => pure v
+      | .error e => if isNotYet e then .error e else return .error e
+    let oe := if obj.cat == .prvalue then TExpr.temp xt obj.e else obj.e
+    if a.inlined then
+      -- trivial ([class.copy.assign]/9): the machine copies the cells of the argument; it may
+      -- begin the lifetime of union members ([class.union.general]/6)
+      pure (.ok (a, { e := .assign xt (activateL env oe) (.load xt (.deref v)), ty := xt, cat := .lvalue }))
+    else
+      let call := TExpr.mcall ci.id a.fn oe [v] true .unset
+      pure (.ok (a, match a.ret with
+        | .ref c t => { e := .deref call, ty := t, cat := .lvalue, const := c }
+        | t => { e := call, ty := t, cat := .prvalue }))
+
+
+
+def intOp (s : String) : Option IntOp :=
+  match s with
+  | "+" => some .add | "-" => some .sub | "*" => some .mul | "/" => some .div | "%" => some .rem
+  | "&" => some .band | "|" => some .bor | "^" => some .bxor | _ => none
+
+def cmpOp (s : String) : Option CmpOp :=
+  match s with
+  | "<" => some .lt | ">" => some .gt | "<=" => some .le | ">=" => some .ge | "==" => some .eq
+  | "!=" => some .ne | _ => none
+
+def prInt (b : Basic) (e : TExpr) : R := { e := e, ty := .basic b, cat := .prvalue }
+
+def floatOp (s : String) : Option FloatOp :=
+  match s with
+  | "+" => some .add | "-" => some .sub | "*" => some .mul | "/" => some .div | _ => none
+
+/-- A binary operator applied to two prvalue operands ([expr.mul] to [expr.eq]). -/
+def binaryOp (env : Env) (op : String) (l r : R) : Except Err R := do
+  let t := env.target
+  let l := rvalue l
+  let r := rvalue r
+  -- [expr.arith.conv]/1: operands of two different enumeration types are ill-formed where
+  -- the usual arithmetic conversions apply; a scoped enumeration is not converted
+  match l.ty, r.ty with
+  | .enumT a, .enumT b =>
+    if a != b && op != "<<" && op != ">>" && !mixedEnums env a b then
+      return ← err env s!"operands of different enumeration types to '{op}'"
+    match env.enum? a, cmpOp op with
+    | some i, some o => if i.isScoped then return prInt .bool (.cmp o i.underlying l.e r.e .unset)
+    | _, _ => pure ()
+  | _, _ => pure ()
+  if enumAndFloat env l.ty r.ty then
+    return ← err env s!"operands of enumeration and floating-point type to '{op}'"
+  let l := promoteEnum env (bitPromote env l)
+  let r := promoteEnum env (bitPromote env r)
+  let ptrdiff : Basic := t.sizeT.toSigned |> fun
+    | .long => Basic.long | .llong => .llong | _ => .int
+  -- [expr.eq]/5: pointers to members of one class and type, or one and a null pointer
+  -- constant; there is no relational comparison of pointers to members ([expr.rel]/2)
+  let memNull (x : R) : Bool := x.ty == .basic .nullptrT || x.zeroLit
+  match l.ty, r.ty with
+  | .memPtr _ lcl lt, .memPtr _ rcl rt =>
+    if lcl == rcl && lt == rt && (op == "==" || op == "!=") then
+      return prInt .bool (.cmp ((cmpOp op).getD .eq) .long l.e r.e .unset)
+    else return ← err env s!"invalid operands to '{op}'"
+  | .memPtr .., _ =>
+    if memNull r && (op == "==" || op == "!=") then
+      return prInt .bool (.cmp ((cmpOp op).getD .eq) .long l.e (.intLit .long (-1)) .unset)
+    else return ← err env s!"invalid operands to '{op}'"
+  | _, .memPtr .. =>
+    if memNull l && (op == "==" || op == "!=") then
+      return prInt .bool (.cmp ((cmpOp op).getD .eq) .long (.intLit .long (-1)) r.e .unset)
+    else return ← err env s!"invalid operands to '{op}'"
+  | _, _ => pure ()
+  match l.ty, r.ty with
+  | .ptr c pt, .basic ib =>
+    if (op == "+" || op == "-") && ib.isInteger && pt != .basic .void then
+      pure { e := .ptrAdd pt (op == "-") l.e (toInt (promote t ib) ib r.e) .unset, ty := .ptr c pt, cat := .prvalue }
+    else if (cmpOp op).isSome && (r.zeroLit || ib == .nullptrT) then
+      pure (prInt .bool (.ptrCmp ((cmpOp op).getD .eq) l.e .nullPtr .unset))
+    else err env s!"invalid operands to '{op}'"
+  | .basic ib, .ptr c pt =>
+    if op == "+" && ib.isInteger && pt != .basic .void then
+      pure { e := .ptrAdd pt false r.e (toInt (promote t ib) ib l.e) .unset, ty := .ptr c pt, cat := .prvalue }
+    else if (cmpOp op).isSome && (l.zeroLit || ib == .nullptrT) then
+      pure (prInt .bool (.ptrCmp ((cmpOp op).getD .eq) .nullPtr r.e .unset))
+    else err env s!"invalid operands to '{op}'"
+  | .ptr _ lt, .ptr _ rt =>
+    -- [expr.type]/4: for pointers to a class and to a class derived from it, the composite pointer
+    -- type points to the base class ([conv.ptr]/3)
+    match env.baseSteps rt lt, env.baseSteps lt rt, cmpOp op with
+    | some n, _, some c => match rt, lt with
+      | .classT d, .classT b =>
+        if env.baseOk b d then pure (prInt .bool (.ptrCmp c l.e (.upcast d n r.e) .unset))
+        else err env "the base class is inaccessible here"
+      | _, _ => err env s!"invalid operands to '{op}'"
+    | _, some n, some c => match lt, rt with
+      | .classT d, .classT b =>
+        if env.baseOk b d then pure (prInt .bool (.ptrCmp c (.upcast d n l.e) r.e .unset))
+        else err env "the base class is inaccessible here"
+      | _, _ => err env s!"invalid operands to '{op}'"
+    | _, _, _ =>
+    -- [expr.type]/3: with a pointer to void the composite pointer type is a pointer to void
+    if lt != rt && (lt == .basic .void || rt == .basic .void) && (cmpOp op).isSome then
+      pure (prInt .bool (.ptrCmp ((cmpOp op).getD .eq) l.e r.e .unset))
+    -- [expr.type]/4.6: similar pointer types have a composite pointer type, cv-combined ([conv.qual]/3)
+    else if lt != rt && Overload.similar lt rt && (cmpOp op).isSome then
+      err env "the composite pointer type of similar pointer types is not in the reference yet"
+    else if lt != rt then err env s!"invalid operands to '{op}': different pointer types"
+    else if op == "-" then pure (prInt ptrdiff (.ptrDiff l.e r.e .unset))               -- [expr.add]/5
+    else match cmpOp op with
+      | some c => pure (prInt .bool (.ptrCmp c l.e r.e .unset))
+      | none => err env s!"invalid operands to '{op}'"
+  | .basic lb, .basic rb =>
+    if !(lb.isArith && rb.isArith) then err env s!"invalid operands to '{op}'"
+    else if lb.isFloating || rb.isFloating then
+      let c := usualArithAll t lb rb
+      let x := toArith c lb l.e
+      let y := toArith c rb r.e
+      match floatOp op, cmpOp op with
+      | some o, _ => pure (prInt c (.farith o c x y .unset))
+      | _, some o => pure (prInt .bool (.fcmp o c x y .unset))
+      -- [expr.mul]/2, [expr.shift]/1, [expr.bit.and]/1, [expr.xor]/1, [expr.or]/1
+      | _, _ => err env s!"the operands of '{op}' must be integral"
+    else if op == "<<" || op == ">>" then
+      -- [expr.shift]/1: integral promotions on each operand; the type is the promoted left operand
+      let pl := promote t lb
+      let pr := promote t rb
+      pure (prInt pl (.shift (op == "<<") pl (toInt pl lb l.e) (toInt pr rb r.e)))
+    else
+      let c := usualArith t lb rb
+      match intOp op, cmpOp op with
+      | some o, _ => pure (prInt c (.arith o c (toInt c lb l.e) (toInt c rb r.e) .unset))
+      | _, some o => pure (prInt .bool (.cmp o c (toInt c lb l.e) (toInt c rb r.e) .unset))
+      | _, _ => err env s!"operator '{op}' is not in the reference yet"
+  | _, _ => err env s!"invalid operands to '{op}'"
+
+/-- An lvalue that can be assigned to ([expr.assign]/1: a modifiable lvalue). -/
+def modifiable (env : Env) (r : R) : Except Err Unit :=
+  if r.cat != .lvalue then err env "the left operand is not an lvalue"
+  else if r.const then err env "assignment to a const object"
+  else match r.ty with
+    | .array .. => err env "an array is not assignable"
+    | _ => pure ()
+
+abbrev Inits := List (List Nat × TExpr)
+
+abbrev Consts := List (VarId × Ty × List (List Nat × Int))
+
+/-- The value of the scalar at `path` in a constant object, if the path is in bounds. -/
+def constCell : Ty → List (List Nat × Int) → List Nat → List Nat → Option Int
+  | .array _ et n, inits, i :: rest, done =>
+    if i < n then constCell et inits rest (i :: done) else none
+  | .array .., _, [], _ => none
+  | _, inits, [], done => some ((inits.lookup done.reverse).getD 0)
+  | _, _, _ :: _, _ => none
+
+mutual
+/-- The value of an integral constant expression, if it is one ([expr.const.core]): no
+variable other than a const one with a constant initializer, and no undefined operation. -/
+def constEval (t : Target) (consts : Consts) : TExpr → Option Int
+  | .intLit _ v => some v
+  | .floatLit _ v => some (Int.ofNat v)
+  | .floatConv to from' a => do
+    let v ← constEval t consts a
+    (FloatArith.conv t to from' v).toOption
+  | .fneg ty a => do
+    let v ← constEval t consts a
+    let f := ty.format t
+    let r := FloatArith.neg f v.toNat
+    if FloatArith.constantOk f [v.toNat] r then some (Int.ofNat r) else none
+  | .farith op ty a b _ => do
+    let x ← constEval t consts a
+    let y ← constEval t consts b
+    let f := ty.format t
+    let r ← (FloatArith.arith f op x.toNat y.toNat).toOption
+    -- [expr.const.core]/2: results that are not finite
+    if FloatArith.constantOk f [x.toNat, y.toNat] r then some (Int.ofNat r) else none
+  | .fcmp op ty a b _ => do
+    let x ← constEval t consts a
+    let y ← constEval t consts b
+    pure (if FloatArith.cmp (ty.format t) op x.toNat y.toNat then 1 else 0)
+  | .load _ lv => do
+    let (id, path) ← constPath t consts lv
+    let (ty, inits) ← consts.lookup id
+    constCell ty inits path.reverse []
+  | .intConv to a => (constEval t consts a).map (convertInt t to)
+  | .neg ty a => do
+    let v ← constEval t consts a
+    (IntArith.neg t ty v).toOption
+  | .bitNot ty a => (constEval t consts a).map fun v => convertInt t ty (-v - 1)
+  | .logNot a => (constEval t consts a).map fun v => if v == 0 then 1 else 0
+  | .arith op ty a b _ => do
+    let x ← constEval t consts a
+    let y ← constEval t consts b
+    (IntArith.arith t op ty x y).toOption
+  | .shift left ty a b => do
+    let x ← constEval t consts a
+    let y ← constEval t consts b
+    (IntArith.shift t left ty x y).toOption
+  | .cmp op _ a b _ => do
+    let x ← constEval t consts a
+    let y ← constEval t consts b
+    pure (if IntArith.cmp op x y then 1 else 0)
+  | .logAnd a b => do
+    let x ← constEval t consts a
+    if x == 0 then pure 0 else constEval t consts b
+  | .logOr a b => do
+    let x ← constEval t consts a
+    if x != 0 then pure 1 else constEval t consts b
+  | .cond false c a b => do
+    let x ← constEval t consts c
+    if x != 0 then constEval t consts a else constEval t consts b
+  | .enumConv u range a => do
+    let v ← constEval t consts a
+    match range with
+    | some (lo, hi) => if lo ≤ v && v ≤ hi then some v else none
+    | none => some (convertInt t u v)
+  | _ => none
+/-- The variable and the path (innermost index first) of a subobject named by a variable
+and subscripts with constant indices. -/
+def constPath (t : Target) (consts : Consts) : TExpr → Option (VarId × List Nat)
+  | .var (.var id) _ => some (id, [])
+  | .deref (.index _ _ (.decay a) i) => do
+    let (id, path) ← constPath t consts a
+    let iv ← constEval t consts i
+    if iv < 0 then none else some (id, iv.toNat :: path)
+  | _ => none
+end
+
+/-- Whether a string literal of kind `k` may initialize an array of `b` ([dcl.init.string]/1). -/
+def strInitOk (b : Basic) (k : Lex.CharKind) : Bool :=
+  match k with
+  | .ordinary => b == .char || b == .schar || b == .uchar
+  | .utf8 => b == .char8 || b == .char || b == .uchar
+  | .utf16 => b == .char16
+  | .utf32 => b == .char32
+  | .wide => b == .wchar
+
+def strKindBasic (k : Lex.CharKind) : Basic :=
+  match k with
+  | .ordinary => .char | .wide => .wchar | .utf8 => .char8 | .utf16 => .char16 | .utf32 => .char32
+
+/-- The string literal that initializes an array of `et` as a whole, if `c` is one. -/
+def strFor (et : Ty) (c : Init) : Option Lex.StrLit :=
+  match et, c with
+  | .basic b, .expr (.string s) => if strInitOk b s.kind then some s else none
+  | _, _ => none
+
+/-- Whether converting `r` to `to` is a narrowing conversion ([dcl.init.list]/7). A source
+that is not a constant expression narrows unless every value of its type converts
+exactly. -/
+def narrowing (env : Env) (to : Ty) (r : R) : Bool :=
+  if env.noNarrowing then false else
+  let r' := rvalue r
+  let t := env.target
+  let nonConstant := !env.dialect.narrowingNonConstant
+  match to, r'.ty with
+  | .basic .bool, .ptr .. => nonConstant
+  | .basic tb, .basic fb =>
+    if fb.isFloating then
+      -- from a floating-point type to an integer type, even from a constant
+      if tb.isInteger then (constEval t env.consts r'.e).isSome || nonConstant
+      -- to a floating-point type of lower rank, unless the result of the conversion is
+      -- a constant expression whose value is finite, or the values before and after are
+      -- both not finite: with rounding to nearest, unless a finite value becomes infinite
+      else if tb.isFloating && tb.floatRank < fb.floatRank then
+        match constEval t env.consts r'.e with
+        | some v =>
+          FloatArith.isFinite (fb.format t) v.toNat &&
+            !FloatArith.isFinite (tb.format t) (FloatArith.convert (fb.format t) (tb.format t) v.toNat)
+        | none => nonConstant
+      else false
+    else intNarrowing env tb r'
+  | .basic tb, .enumT _ => intNarrowing env tb r'
+  | _, _ => false
+where
+  /-- From an integer type or an unscoped enumeration type. -/
+  intNarrowing (env : Env) (tb : Basic) (r' : R) : Bool :=
+    let t := env.target
+    match intValue env r' with
+    | some (e, fb) =>
+      if tb.isFloating then
+        -- to a floating-point type, unless the source is a constant expression whose value
+        -- the conversion keeps (every integer is in the range, [basic.fundamental]/13)
+        match constEval t env.consts e with
+        | some v =>
+          FloatArith.truncate (tb.format t) (FloatArith.ofInt (tb.format t) v) != some v
+        | none => !env.dialect.narrowingNonConstant
+      else if !tb.isInteger then false
+      else if tb.minVal t ≤ fb.minVal t && fb.maxVal t ≤ tb.maxVal t then false
+      -- [dcl.init.list]/7.4: nor from a bit-field narrower than its type whose values the
+      -- target type can all represent
+      else if (match r'.bit with
+          | some w =>
+            w < fb.bits t &&
+              (if fb.isSigned t then tb.minVal t ≤ -(2 ^ (w - 1) : Int) && (2 ^ (w - 1) : Int) - 1 ≤ tb.maxVal t
+               else (2 ^ w : Int) - 1 ≤ tb.maxVal t)
+          | none => false) then false
+      else match constEval t env.consts e with
+        | some v => !tb.represents t v
+        | none => !env.dialect.narrowingNonConstant
+    | none => false
+
+/-- [dcl.init.string]: successive characters initialize the elements; there shall not be
+more initializers than elements (/2); the rest is zero (/3). -/
+def initString (env : Env) (b : Basic) (n : Nat) (path : List Nat) (s : Lex.StrLit) : Except Err Inits :=
+  if s.units.length > n then err env "the string literal is longer than the array"
+  else
+    let t := env.target
+    let from' := strKindBasic s.kind
+    pure (s.units.zipIdx.map fun (u, i) =>
+      (path ++ [i], TExpr.intLit b (convertInt t b (convertInt t from' (Int.ofNat u)))))
+
+/-- The zero value of a scalar type ([dcl.init.general]/5). -/
+def zeroValue (env : Env) : Ty → TExpr
+  | .basic b => if b.isFloating then .floatLit b 0 else if b == .nullptrT then .nullPtr else .intLit b 0
+  | .enumT id => .intLit (((env.enum? id).map (·.underlying)).getD .int) 0
+  | .memPtr .. => .intLit .long (-1)
+  | _ => .nullPtr
+
+def isDesig : Init → Bool
+  | .desig .. => true
+  | _ => false
+
+/-- The lvalue a static data member designates: the variable ([class.static.data]/1), or for a
+reference, its referent ([expr.type]/1). -/
+def staticVar (s : StaticInfo) : R :=
+  match s.ty with
+  | .ref c t => { e := .deref (.load (.ptr c t) (.var (.var s.id) true)), ty := t, cat := .lvalue, const := c }
+  | t => { e := .var (.var s.id) true, ty := t, cat := .lvalue, const := s.const }
+
+/-- A static member named by `C::m` or `E.m`, as class member lookup found it (`mf`: declared in
+class `mf.decl`, designated in the naming class `desig`), with its access checked
+([class.access.base]/5): a static data member, the variable it is ([class.static.general]/1); also
+an enumerator of a member enumeration, a prvalue of its type ([expr.prim.id.qual]/9, [expr.ref]/8). -/
+def staticMember (env : Env) (mf : MemberFound) (desig : ClassId) (m : String) : Except Err (Option R) :=
+  match mf.ent with
+  | some v =>
+    if v.global then
+      if !env.memberOk mf.decl v.access desig none then err env s!"'{m}' is a private or protected member"
+      else match v.var with
+        | some id => pure (some (staticVar { name := m, ty := v.ty, const := v.const, access := v.access, id := id }))
+        | none => err env "internal: a static data member without its variable"
+    else match v.enumerator with
+      | some val =>
+        if !env.memberOk mf.decl v.access desig none then err env s!"'{m}' is a private or protected member"
+        else match v.ty with
+          | .enumT id =>
+            pure (some { e := .intLit (((env.enum? id).map (·.underlying)).getD .int) val, ty := v.ty, cat := .prvalue })
+          | .basic b => pure (some { e := .intLit b val, ty := v.ty, cat := .prvalue })
+          | _ => pure none
+      | none => pure none
+  | none => pure none
+
+/-- Class member access to a data member ([expr.ref]): the object `obj`, of class `cls`, and the
+member `n` looked up in class `desig`, which is `cls` or, named by a nested-name-specifier, a base
+class of it ([class.member.lookup]). The member is reached through the base class subobjects
+([class.derived.general]/2); its access is checked as designated in `desig`, with the object's
+class for [class.access.base]/6 and [class.protected]/1. -/
+def memberAccess (env : Env) (obj : R) (cls desig : ClassId) (n : String) : Except Err R := do
+  if (env.cls? cls).isNone then return ← err env (incompleteAccess env cls)   -- [expr.ref]/5
+  -- [basic.lookup.qual.general]/2, /3: the lookup context is the class of `E`, or the class the
+  -- nested-name-specifier nominates; the member is the entity of the lookup set
+  let some mf := env.lookupMember desig n | err env s!"no member named '{n}'"
+  let some ci := env.cls? mf.decl | err env s!"no member named '{n}'"
+  let k := mf.hops
+  -- [class.static.general]/1: a static member named by member access; the object expression is
+  -- evaluated, its value discarded
+  match ← staticMember env mf desig n with
+  | some sr => pure { sr with e := .comma (discard obj) sr.e }
+  | none =>
+  -- [expr.ref]/2: the object expression is a glvalue; a prvalue is materialized, also in an
+  -- unevaluated operand ([class.temporary]/1)
+  if obj.cat == .prvalue then env.dtorCheck obj.ty
+  let (oe, cat) := match obj.cat with
+    | .prvalue => (TExpr.temp obj.ty obj.e, Cat.xvalue)
+    | c => (obj.e, c)
+  let oe := env.toBase cls ((env.steps cls desig).getD 0 + k) oe
+  -- the member `j` of class `cid` of the object `oe`, declared with access `acc` in class `decl`
+  -- and designated in class `d` for an object of class `o`
+  let access (oe : TExpr) (const : Bool) (cid : ClassId) (j : Nat) (m : MemberInfo) (d o : ClassId) : Except Err R :=
+    if !env.memberOk cid m.access d (some o) then err env s!"'{n}' is a private or protected member"
+    else match m.ty with
+      -- [expr.ref]/8: a reference member designates the object it is bound to
+      | .ref c t => pure { e := .deref (.load (.ptr c t) (.member cid j oe)), ty := t, cat := .lvalue, const := c }
+      | t =>
+        -- the qualification is the union of the object's and the member's
+        let c := const || m.const
+        match t with
+        | .array .. => pure { e := .member cid j oe, ty := if c then constArray t else t, cat := cat }
+        -- [expr.ref]/8: `E1.E2` is a bit-field if `E2` designates one
+        | _ => pure { e := .member cid j oe, ty := t, cat := cat, const := c, bit := m.width }
+  match mf.ent.bind (·.field) with
+  | some (j, none) =>
+    let some m := ci.members[j]? | err env "internal: the member"
+    access oe obj.const ci.id j m desig cls
+  | some (j, some jj) => do
+    -- [class.union.anon]/1: a member of an anonymous union member, named as a member
+    let some am := ci.members[j]? | err env "internal: the member"
+    let some u := (match am.ty with | .classT uid => env.cls? uid | _ => none) | err env "internal: the union"
+    let some um := u.members[jj]? | err env "internal: the member"
+    let r ← access oe obj.const ci.id j am desig cls
+    access r.e r.const u.id jj um u.id u.id
+  | none =>
+    -- [expr.ref]/8: a member function is only the left operand of a call; a nested type is not
+    -- named by member access
+    if mf.ent.any (·.method) then err env s!"the member function '{n}' is not called"
+    else if mf.found.kind.isType || mf.ent.any (·.isType) then err env s!"'{n}' names a type"
+    else err env s!"no member named '{n}'"
+
+/-- [expr.cond]/4: the attempt to form an implicit conversion sequence from the operand `e1` to a
+type related to the other operand `e2`, at least one of them of class type: none if none can be
+formed; else whether it is the ambiguous conversion sequence, and the conversion, which may still be
+ill-formed (/4, note). To "lvalue reference to T2" for an lvalue `e2`, or "rvalue reference to T2"
+for an xvalue, only binding directly to a glvalue (/4.1, /4.2: an identity, qualification or
+derived-to-base binding, [dcl.init.ref]/5); otherwise, or for a prvalue `e2` (/4.3): for the same
+class, to `T2` if it is at least as cv-qualified as `T1` (/4.3.1); to `cv1 T2` for a base class `T2`
+of `T1` (/4.3.2); else to the type of `e2` after the lvalue-to-rvalue, array-to-pointer and
+function-to-pointer conversions (/4.3.3). A class prvalue's qualification is its `const`. -/
+def condConv (env : Env) (e1 e2 : R) : Except Err (Option (Bool × Except Err R)) := do
+  let t1 := e1.ty
+  let t2 := e2.ty
+  let compatible := Overload.qualConv (.ptr e1.const t1) (.ptr e2.const t2) ||
+    ((env.baseSteps t1 t2).isSome && (e2.const || !e1.const))
+  let direct := e1.cat != .prvalue && e2.cat != .prvalue && compatible &&
+    (if e2.cat == .lvalue then e1.cat == .lvalue || e2.const else e1.cat == .xvalue)
+  if direct then
+    pure (some (false, do
+      let r ← env.asBase t2 e1
+      pure { r with ty := t2, const := e2.const, cat := e2.cat }))
+  else
+    let copyTo (target : Ty) (c : Bool) : Except Err R := do
+      pure { e := ← convertTo env target e1, ty := target, cat := .prvalue, const := c }
+    match t1, t2 with
+    | .classT x, .classT y =>
+      if x == y then
+        pure (if e2.const || !e1.const then some (false, copyTo t2 e2.const) else none)
+      else if (env.baseSteps t1 t2).isSome then pure (some (false, copyTo t2 e1.const))
+      else match ← icsValue env t2 e1 with
+        | none => pure none
+        | some .ambiguous => pure (some (true, copyTo t2 e2.const))
+        | some _ => pure (some (false, copyTo t2 e2.const))
+    | _, _ =>
+      let target := match t2 with
+        | .classT _ => t2
+        | _ => (rvalue e2).ty
+      let c := match t2 with
+        | .classT _ => e2.const
+        | _ => false
+      match ← icsValue env target e1 with
+      | none => pure none
+      | some .ambiguous => pure (some (true, copyTo target c))
+      | some _ => pure (some (false, copyTo target c))
+
+/-- The type is class `x` or a reference to it ([over.best.ics.general]/4). -/
+def ofClass (x : ClassId) : Ty → Bool
+  | .classT y | .ref _ (.classT y) => x == y
+  | _ => false
+
+def isScalarTy : Ty → Bool
+  | .array .. | .classT _ => false
+  | _ => true
+
+mutual
+/-- An expression ([expr]). A prvalue of class type, where it is evaluated, initializes an object
+whose destructor is potentially invoked here ([class.dtor]/14): a variable, a temporary, a
+parameter, a result object or a subobject, destroyed in the context of its construction. In an
+unevaluated operand a temporary that is materialized counts too ([class.temporary]/1), one that is
+not does not exist. -/
+def elabExpr (fuel : Nat) (env : Env) (e : Expr) : Except Err R :=
+  match fuel with
+  | 0 => err env "expression too deeply nested"
+  | fuel + 1 => do
+    let r ← elabExprCore fuel env e
+    match r.ty, r.cat with
+    | .classT _, .prvalue => if env.unevaluated then pure r else do env.dtorCheck r.ty; pure r
+    | _, _ => pure r
+
+def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
+  | e =>
+  match fuel with
+  | 0 => err env "expression too deeply nested"
+  | fuel + 1 =>
+    -- an expression initializes no base class subobject
+    let env := { env with subobject := none }
+    let t := env.target
+    match e with
+    | .int l =>
+      let b : Basic := match l.type with
+        | .int => .int | .uint => .uint | .long => .long | .ulong => .ulong | .llong => .llong
+        | .ullong => .ullong | .int128 => .llong
+      if l.type == .int128 then err env "128-bit literals are not in the reference yet"
+      else .ok { e := .intLit b (convertInt t b l.value), ty := .basic b, cat := .prvalue, zeroLit := l.value == 0 }
+    | .bool b => .ok (prInt .bool (.intLit .bool (if b then 1 else 0)))
+    | .char c =>
+      let b : Basic := match c.kind with
+        | none => .int | some .ordinary => .char | some .wide => .wchar | some .utf8 => .char8
+        | some .utf16 => .char16 | some .utf32 => .char32
+      .ok (prInt b (.intLit b c.value))
+    | .nullptr => .ok { e := .nullPtr, ty := .basic .nullptrT, cat := .prvalue }
+    | .float l =>
+      let b : Basic := match l.kind with | .float => .float | .double => .double | .longDouble => .longDouble
+      let f := b.format t
+      -- [lex.fcon]/4: the value rounded to nearest, ties to even (MODEL.md section 13); a
+      -- value out of range reaches here only in a dialect that makes it an infinity
+      let bits := match Lex.roundFloat f l.num l.den with
+        | some (q, ulp) => Lex.floatBits f q ulp
+        | none => f.infBits
+      .ok (prInt b (.floatLit b bits))
+    | .string s =>
+      -- [expr.prim.literal]/1: a string-literal is an lvalue; [lex.string]/1: array of n const T
+      let b : Basic := match s.kind with
+        | .ordinary => .char | .wide => .wchar | .utf8 => .char8 | .utf16 => .char16 | .utf32 => .char32
+      .ok { e := .strLit b s.units, ty := .array true (.basic b) s.units.length, cat := .lvalue, const := true }
+    | .this =>
+      -- [expr.prim.this]/4: in a member function of X, a prvalue of type "pointer to cv X";
+      -- /6: nowhere else
+      match env.this? with
+      | some (id, c) => .ok { e := .thisPtr, ty := .ptr c (.classT id), cat := .prvalue }
+      | none => err env "'this' outside a member function"
+    | .ident n r =>
+      -- bound to the declaration lookup found (MODEL.md 14)
+      match env.bound r with
+      | some v =>
+        if v.isType then err env s!"'{n}' names a type" else
+        -- a static member or an enumerator of a base class, designated in the class in whose
+        -- scope it was found ([class.access.base]/5)
+        if (match v.via with | some (d, decl) => v.memberOf.isNone && !env.memberOk decl v.access d none | none => false) then
+          err env s!"'{n}' is a private or protected member" else
+        match v.memberOf with
+        | some cls =>
+          -- [expr.prim.id.general]/2: a non-static member of a class C named where the current
+          -- class is C or a class derived from it is transformed into the member access (*this).n
+          if (env.this?.bind fun (x, _) => env.steps x cls).isSome then
+            if v.method then err env s!"the member function '{n}' is not called"     -- [expr.ref]/8
+            else elabExpr fuel env (.member (.unary "*" .this) n false)
+          -- /4: otherwise only a data member in an unevaluated operand, where only its type counts
+          else if v.method || !env.unevaluated then err env s!"the non-static member '{n}' is named without an object"
+          else match v.ty with
+            | .ref c t => pure { e := .intLit .int 0, ty := t, cat := .lvalue, const := c }
+            | t => pure { e := .intLit .int 0, ty := t, cat := .lvalue, const := v.const, bit := v.bit }
+        | none =>
+        -- [basic.def.odr]/10: a variable of an enclosing function is not odr-usable in a member
+        -- function of a local class
+        if !v.global && v.enumerator.isNone && v.level != env.level && !env.unevaluated then
+          if env.consts.any (some ·.1 == v.var) then
+            err env s!"naming the constant '{n}' of an enclosing function is not in the reference yet"
+          -- [dcl.fct.default]/9: a parameter appears in a default argument only unevaluated
+          else if env.inDefaultArg then err env s!"the parameter '{n}' is named in a default argument"
+          else err env s!"'{n}', a local variable of an enclosing function, is not odr-usable here"
+        else
+        match v.enumerator, v.ty with
+        | some val, .enumT id =>
+          .ok { e := .intLit (((env.enum? id).map (·.underlying)).getD .int) val, ty := v.ty, cat := .prvalue }
+        | some val, .basic b => .ok { e := .intLit b val, ty := v.ty, cat := .prvalue }
+        | _, _ =>
+        match v.var with
+        | none => err env s!"internal: '{n}' names no variable"
+        | some id =>
+        match v.anonOf with
+        -- a member of an anonymous union variable ([class.union.anon]/1)
+        | some (uid, j) => .ok { e := .member uid j (.var (.var id) v.global), ty := v.ty, cat := .lvalue, const := v.const, bit := v.bit }
+        | none =>
+        match v.ty with
+        -- [expr.type]/1: the expression has the referenced type and designates the referent
+        | .ref c t => .ok { e := .deref (.load (.ptr c t) (.var (.var id) v.global)), ty := t, cat := .lvalue, const := c }
+        | _ => .ok { e := .var (.var id) v.global, ty := v.ty, cat := .lvalue, const := v.const }
+      | none =>
+        if env.foundFunction r then err env s!"naming the function '{n}' other than to call it is not in the reference yet"
+        else err env s!"'{n}' was not declared"
+    | .qual id m =>
+      -- [expr.prim.id.qual]: an enumerator named through its enumeration
+      match env.enum? id with
+      | some i =>
+        match i.enumerators.lookup m with
+        | some val => .ok { e := .intLit i.underlying val, ty := .enumT id, cat := .prvalue }
+        | none => err env s!"the enumeration has no enumerator '{m}'"
+      | none => err env "the enumeration is not complete here"
+    | .comma a b => do
+      let ra ← elabExpr fuel env a
+      let rb ← elabExpr fuel env b
+      -- [expr.comma]/1: the left expression is a discarded-value expression
+      pure { rb with e := .comma (discard ra) rb.e, zeroLit := false }
+    | .unary "&" (.memberName id m false) =>
+      -- [expr.unary.op]/3: `&C::m` is a pointer to member of the class of which m is a member, of
+      -- the member's type
+      match env.cls? id, env.lookupMember id m with
+      | none, _ =>
+        -- [expr.unary.op]/3 does not ask for a complete class
+        if env.beingDefined id then err env "a pointer to member of a class in its definition is not in the reference yet"
+        else err env "the class is incomplete here"
+      | some _, none => err env s!"no member named '{m}'"
+      | some _, some mf => do
+        let some ci := env.cls? mf.decl | err env s!"no member named '{m}'"
+        -- for a static member it is a pointer to the variable
+        if mf.ent.any (·.global) then elabExpr fuel env (.unary "&" (.memberName id m true)) else
+        match mf.ent.bind (·.field) with
+        | some (_, some _) => err env "a pointer to a member of an anonymous union is not in the reference yet"
+        | none =>
+          if mf.ent.any (·.method) then err env "a pointer to member function is not in the reference yet"
+          else err env s!"no member named '{m}'"
+        | some (k, none) =>
+          let some mi := ci.members[k]? | err env "internal: the member"
+          -- [class.access.base]/5; [class.protected]/1: for a protected member the
+          -- nested-name-specifier designates a class through which access is granted
+          if !env.memberOk ci.id mi.access id (some id) then err env s!"'{m}' is a private or protected member"
+          else if mi.width.isSome then err env "a pointer to a bit-field member"   -- [expr.unary.op]/3
+          else match mi.ty with
+            | .ref .. => err env "a pointer to a member of reference type"           -- [dcl.mptr]/4
+            | t =>
+              let c := match t with | .array .. => false | _ => mi.const
+              pure { e := .intLit .long (Int.ofNat k), ty := .memPtr ci.id c t, cat := .prvalue }
+    | .memberName id m _ => do
+      -- [class.qual]/1: lookup in the class the nested-name-specifier nominates, from the point where
+      -- the name appears ([basic.lookup.qual.general]/3): in a class not complete there, a search
+      -- among the members declared before it ([class.member.lookup]/3)
+      let some mf := env.lookupMember id m
+        | err env (if (env.cls? id).isSome then s!"no member named '{m}'"
+                   else if env.beingDefined id then s!"no member named '{m}' is declared before this point"
+                   else "the class is incomplete here")
+      let ci? := env.cls? mf.decl
+      match ← staticMember env mf id m with
+      | some r => pure r
+      | none =>
+      -- [expr.prim.id.general]/2: in a member function of X, with C X or a base class of X,
+      -- `C::m` is (*this).C::m
+      if (env.this?.bind fun (x, _) => env.steps x id).isSome then
+        if mf.ent.any (·.method) then err env s!"the member function '{m}' is not called"   -- [expr.ref]/8
+        else elabExpr fuel env (.memberQ (.unary "*" .this) id m false)
+      -- [expr.prim.id.general]/4: a non-static data member is named without an object only
+      -- to form a pointer to member or in an unevaluated operand, where only its type counts
+      else if !env.unevaluated then err env s!"the non-static member '{m}' is named without an object"
+      else
+        -- its type, qualification and width
+        let member? : Option (Ty × Bool × Option Nat) := match ci? with
+          | some ci => (match mf.ent.bind (·.field) with
+            | some (j, none) => ci.members[j]?
+            | some (j, some jj) => (ci.members[j]?).bind fun am => match am.ty with
+              | .classT u => (env.cls? u).bind (·.members[jj]?)
+              | _ => none
+            | none => none).map fun (mi : MemberInfo) => (mi.ty, mi.const, mi.width)
+          -- in a class not complete at the point, as its member-specification declared it
+          | none => mf.ent.bind fun v => if v.memberOf.isSome && !v.method then some (v.ty, v.const, v.bit) else none
+        match member? with
+        | some (ty, c, w) =>
+          match ty with
+          | .ref c t => pure { e := .intLit .int 0, ty := t, cat := .lvalue, const := c }
+          | t => pure { e := .intLit .int 0, ty := t, cat := .lvalue, const := c, bit := w }
+        | none =>
+          if ci?.isNone && mf.ent.isNone && !mf.found.kind.isType then
+            err env s!"a member of an anonymous union named before its class is complete is not in the reference yet"
+          else err env s!"no member named '{m}'"
+    | .unary op a => do
+      let r ← elabExpr fuel env a
+      match op with
+      | "+" | "-" =>
+        -- [expr.unary.op]/7, /8: integral promotion of an integral or enumeration operand
+        let (v, b) ← asArith env r
+        if b.isFloating then pure (prInt b (if op == "-" then .fneg b v else v))
+        else
+          let p := promote t b
+          let v := toInt p b v
+          pure (prInt p (if op == "-" then .neg p v else v))
+      | "~" =>
+        let (v, b) ← asInt env r
+        let p := promote t b
+        pure (prInt p (.bitNot p (toInt p b v)))
+      | "!" => do
+        let c ← toBool env r
+        pure (prInt .bool (.logNot c))
+      | "*" =>
+        let r := rvalue r
+        match r.ty with
+        | .ptr c pt =>
+          if pt == .basic .void then err env "cannot dereference a pointer to void"
+          else pure { e := .deref r.e, ty := pt, cat := .lvalue, const := c }
+        | _ => err env "indirection requires a pointer"
+      | "&" =>
+        if r.cat != .lvalue then err env "cannot take the address of a prvalue"
+        else if r.bit.isSome then err env "the address of a bit-field"     -- [expr.unary.op]/3, [class.bit]/3
+        else pure { e := .addr r.e, ty := .ptr r.const r.ty, cat := .prvalue }
+      | "++" | "--" => do
+        modifiable env r
+        let one : R := prInt .int (.intLit .int 1)
+        -- the old value of a bit-field is a converted bit-field ([expr.pre.incr]/1, [expr.assign]/6)
+        let oldR : R := { e := .old, ty := r.ty, cat := .prvalue, bit := r.bit }
+        if r.ty == .basic .bool then err env "bool cannot be incremented or decremented"   -- [expr.pre.incr]/1
+        else
+          let nv ← binaryOp env (if op == "++" then "+" else "-") oldR one
+          let nv ← convertTo env r.ty nv
+          -- the result is a bit-field if the operand is one
+          pure { e := .compound r.ty r.e (.intLit .int 1) nv, ty := r.ty, cat := .lvalue, const := r.const, bit := r.bit }
+      | _ => err env s!"operator '{op}' is not in the reference yet"
+    | .postfix op a => do
+      let r ← elabExpr fuel env a
+      modifiable env r
+      if r.ty == .basic .bool then err env "bool cannot be incremented or decremented"     -- [expr.post.incr]/1
+      else
+        let one : R := prInt .int (.intLit .int 1)
+        -- [expr.post.incr]/1: modified as by prefix ++; the result is a prvalue, not a bit-field
+        let oldR : R := { e := .old, ty := r.ty, cat := .prvalue, bit := r.bit }
+        let nv ← binaryOp env (if op == "++" then "+" else "-") oldR one
+        let nv ← convertTo env r.ty nv
+        pure { e := .postIncr r.ty r.e nv, ty := r.ty, cat := .prvalue }
+    | .binary op a b =>
+      if op == ".*" || op == "->*" then do
+        let ra ← elabExpr fuel env a
+        let rb := rvalue (← elabExpr fuel env b)
+        -- [expr.mptr.oper]/3: E1->*E2 is (*(E1)).*E2
+        let obj ← (if op == "->*" then
+            let p := rvalue ra
+            match p.ty with
+            | .ptr c pt => pure { e := .deref p.e, ty := pt, cat := .lvalue, const := c }
+            | _ => err env "the left operand of '->*' is not a pointer"
+          else pure ra : Except Err R)
+        match obj.ty, rb.ty with
+        | .classT x, .memPtr y mc mt =>
+          -- [expr.mptr.oper]/2, /3: the object is of class y or of a class of which y is an
+          -- accessible base class
+          match (if (env.cls? x).isNone then none else env.steps x y) with
+          | none => if (env.cls? x).isNone then err env "the class is incomplete here"
+                    else err env "the pointer to member is of another class"
+          | some k =>
+          if !env.baseOk y x then err env "the class of the pointer to member is an inaccessible base class"
+          else
+            -- [expr.mptr.oper]/2, /6: the object expression is a glvalue, a prvalue being
+            -- materialized; the result is an lvalue if it is one and an xvalue otherwise
+            let (oe, cat) := match obj.cat with
+              | .prvalue => (TExpr.temp obj.ty obj.e, Cat.xvalue)
+              | c => (obj.e, c)
+            let oe := env.toBase x k oe
+            -- [expr.mptr.oper]/5: the qualifications combine as for E1.E2
+            let c := obj.const || mc
+            match mt with
+            | .array .. => pure { e := .memAccess y oe rb.e, ty := if c then constArray mt else mt, cat := cat }
+            | _ => pure { e := .memAccess y oe rb.e, ty := mt, cat := cat, const := c }
+        | _, _ => err env s!"invalid operands to '{op}'"
+      else do
+      let ra ← elabExpr fuel env a
+      let rb ← elabExpr fuel env b
+      if op == "&&" || op == "||" then
+        let ca ← toBool env ra
+        let cb ← toBool env rb
+        pure (prInt .bool (if op == "&&" then .logAnd ca cb else .logOr ca cb))
+      else if op == "<=>" then err env "'<=>' is not in the reference yet"
+      else binaryOp env op ra rb
+    | .assign op a b => do
+      let l ← elabExpr fuel env a
+      match l.ty with
+      | .classT id =>
+        -- [over.match.oper]/2, [over.assign]: for an operand of class type `x = y` is
+        -- `x.operator=(y)`, and there is no compound assignment operator in the subset
+        if op != "=" then return ← err env s!"invalid operands to '{op}'"
+        let some ci := env.cls? id | return ← err env "the class is incomplete here"
+        let arg : Arg ← match b with
+          | .braced cs =>
+            -- [expr.assign]/8: the list initializes the parameter of the operator function, its
+            -- sequence a list-initialization sequence ([over.ics.list])
+            pure { ics := fun pt rv => icsList fuel env pt cs rv
+                   conv := fun pt rv => elabArg fuel env (match pt with | .ref c t => .ref (c || rv) t | t => t) (.braced cs) }
+          | _ => do pure (Arg.ofR env (← elabExpr fuel env b))
+        match ← selectAssign env ci l arg with
+        | .ok (_, r) => pure r
+        | .error e => err env e
+      | _ =>
+      modifiable env l
+      match b with
+      | .braced cs =>
+        -- [expr.assign]/8: `x = {v}` is `x = t` with `T t = {v}` for a scalar; for a class the
+        -- list initializes the parameter of the copy assignment operator
+        if op != "=" then err env "a braced-init-list after a compound assignment is not in the reference yet"
+        else do
+          let v ← listValue fuel env l.ty cs (env.dialect.assignListDirect && isScalarTy l.ty)
+          pure { e := .assign l.ty (activateL env l.e) v, ty := l.ty, cat := .lvalue, const := l.const, bit := l.bit }
+      | _ =>
+      let r ← elabExpr fuel env b
+      if op == "=" then
+        let v ← convertTo env l.ty r
+        -- [expr.assign]/1: the result is a bit-field if the left operand is one
+        pure { e := .assign l.ty (activateL env l.e) v, ty := l.ty, cat := .lvalue, const := l.const, bit := l.bit }
+      else
+        -- [expr.assign]/6: E1 op= E2 is E1 = E1 op E2, with E1 evaluated once
+        let oldR : R := { e := .old, ty := l.ty, cat := .prvalue, bit := l.bit }
+        let rr := rvalue r
+        let rhsR : R := { e := .rhs, ty := rr.ty, cat := .prvalue }
+        let nv ← binaryOp env (op.dropEnd 1).toString oldR rhsR
+        let nv ← convertTo env l.ty nv
+        pure { e := .compound l.ty l.e rr.e nv, ty := l.ty, cat := .lvalue, const := l.const, bit := l.bit }
+    | .cond c a b => do
+      let cc ← toBool env (← elabExpr fuel env c)
+      let ra ← elabExpr fuel env a
+      let rb ← elabExpr fuel env b
+      -- [expr.cond]/2: two operands of type void give a prvalue of type void; one alone is
+      -- ill-formed unless the other is a throw-expression, which the parser does not accept yet
+      if ra.ty == .basic .void && rb.ty == .basic .void then
+        return ← err env "a conditional expression of type void is not in the reference yet"
+      if ra.ty == .basic .void || rb.ty == .basic .void then
+        return ← err env "one operand of '?:' has type void"
+      -- [expr.cond]/4: operands of different types, one of class type, are converted to each
+      -- other's type where exactly one implicit conversion sequence can be formed
+      let isClass (r : R) : Bool := match r.ty with | .classT _ => true | _ => false
+      let (ra, rb) ← if (isClass ra || isClass rb) && (ra.ty != rb.ty || ra.const != rb.const) then do
+          match ← condConv env ra rb, ← condConv env rb ra with
+          | some _, some _ => err env "each operand of '?:' converts to the type of the other"
+          | some (true, _), none | none, some (true, _) =>
+            err env "the conversion of an operand of '?:' is ambiguous"   -- [over.best.ics.general]/12
+          | some (_, c), none => do pure (← c, rb)
+          | none, some (_, c) => do pure (ra, ← c)
+          | none, none => pure (ra, rb)
+        else pure (ra, rb)
+      -- [expr.cond]/5: xvalues of the same class type give an xvalue
+      if ra.cat == .xvalue && rb.cat == .xvalue && isClass ra && ra.ty == rb.ty && ra.const == rb.const then
+        return { e := .cond true cc ra.e rb.e, ty := ra.ty, cat := .xvalue, const := ra.const }
+      -- [expr.cond]/5: lvalues of the same type give an lvalue; /4.1: when only one is const,
+      -- only the other converts to a reference to it
+      if ra.cat == .lvalue && rb.cat == .lvalue && ra.ty == rb.ty then
+        -- [expr.cond]/5: the result is a bit-field if an operand is one. [I] For the promotion
+        -- of the value read from it ([conv.prom]/5) its width is the larger, an operand that is
+        -- not a bit-field counting with the width of its type
+        let full (r : R) : Nat := match r.ty with
+          | .basic b => b.bits t
+          | .enumT id => ((env.enum? id).map (·.underlying.bits t)).getD 0
+          | _ => 0
+        let bit := if ra.bit.isNone && rb.bit.isNone then none
+          else some (max (ra.bit.getD (full ra)) (rb.bit.getD (full rb)))
+        pure { e := .cond true cc ra.e rb.e, ty := ra.ty, cat := .lvalue, const := ra.const || rb.const, bit := bit }
+      else
+        let pa := rvalue ra
+        let pb := rvalue rb
+        -- [expr.cond]/6: a prvalue; operands of different types, one of class type, would need
+        -- overload resolution among built-in candidates, of which none takes a class ([over.built]);
+        -- /7: operands of the same class type give a prvalue of that type
+        match pa.ty, pb.ty with
+        | .classT x, .classT y =>
+          if x == y && ra.const == rb.const then do
+            -- the result object is copy-initialized from the operand evaluated, a glvalue by the
+            -- constructor overload resolution selects ([dcl.init.general]/16.6)
+            let ea ← copyFrom env x ra false
+            let eb ← copyFrom env x rb false
+            return { e := .cond false cc ea eb, ty := pa.ty, cat := .prvalue, const := ra.const }
+          else return ← err env "incompatible operands to '?:'"
+        | .classT _, _ | _, .classT _ => return ← err env "incompatible operands to '?:'"
+        | _, _ => pure ()
+        -- operands of the same enumeration type give that type; otherwise the usual
+        -- arithmetic conversions, which reject two different enumerations ([expr.cond]/7)
+        match pa.ty, pb.ty with
+        | .enumT x, .enumT y =>
+          if x == y then return { e := .cond false cc pa.e pb.e, ty := pa.ty, cat := .prvalue }
+          else if !mixedEnums env x y then return ← err env "operands of different enumeration types to '?:'"
+        | _, _ => pure ()
+        if enumAndFloat env pa.ty pb.ty then
+          return ← err env "operands of enumeration and floating-point type to '?:'"
+        let pa := promoteEnum env (bitPromote env pa)
+        let pb := promoteEnum env (bitPromote env pb)
+        match pa.ty, pb.ty with
+        | .basic x, .basic y =>
+          if x.isArith && y.isArith then
+            -- [expr.cond]/7: the usual arithmetic conversions
+            let ct := usualArithAll t x y
+            pure (prInt ct (.cond false cc (toArith ct x pa.e) (toArith ct y pb.e)))
+          else if x == .nullptrT && y == .nullptrT then
+            pure { e := .cond false cc pa.e pb.e, ty := pa.ty, cat := .prvalue }
+          else err env "incompatible operands to '?:'"
+        | .ptr c1 t1, .ptr c2 t2 =>
+          if t1 == t2 then pure { e := .cond false cc pa.e pb.e, ty := .ptr (c1 || c2) t1, cat := .prvalue }
+          -- [expr.cond]/7.3, [expr.type]/4: the composite pointer type of pointers to a class and
+          -- to a class derived from it points to the base class
+          else match env.baseSteps t1 t2, env.baseSteps t2 t1, t1, t2 with
+            | some n, _, .classT d, .classT b =>
+              if env.baseOk b d then pure { e := .cond false cc (.upcast d n pa.e) pb.e, ty := .ptr (c1 || c2) t2, cat := .prvalue }
+              else err env "the base class is inaccessible here"
+            | _, some n, .classT b, .classT d =>
+              if env.baseOk b d then pure { e := .cond false cc pa.e (.upcast d n pb.e), ty := .ptr (c1 || c2) t1, cat := .prvalue }
+              else err env "the base class is inaccessible here"
+            | _, _, _, _ =>
+              -- [expr.type]/4.6: similar pointer types have a composite pointer type, cv-combined
+              if Overload.similar t1 t2 then
+                err env "the composite pointer type of similar pointer types is not in the reference yet"
+              else err env "incompatible operands to '?:'"
+        | .memPtr .., .memPtr .. =>
+          if pa.ty == pb.ty then pure { e := .cond false cc pa.e pb.e, ty := pa.ty, cat := .prvalue }
+          else err env "incompatible operands to '?:'"
+        | .memPtr .., _ => do
+          let vb ← convertTo env pa.ty rb
+          pure { e := .cond false cc pa.e vb, ty := pa.ty, cat := .prvalue }
+        | _, .memPtr .. => do
+          let va ← convertTo env pb.ty ra
+          pure { e := .cond false cc va pb.e, ty := pb.ty, cat := .prvalue }
+        | .ptr _ _, _ => do
+          let vb ← convertTo env pa.ty rb
+          pure { e := .cond false cc pa.e vb, ty := pa.ty, cat := .prvalue }
+        | _, .ptr _ _ => do
+          let va ← convertTo env pb.ty ra
+          pure { e := .cond false cc va pb.e, ty := pb.ty, cat := .prvalue }
+        | _, _ => err env "incompatible operands to '?:'"
+    | .index a i => do
+      -- [expr.sub]/2: E1[E2] is *((E1)+(E2))
+      let ra ← elabExpr fuel env a
+      let ri ← elabExpr fuel env i
+      let sum ← binaryOp env "+" ra ri
+      let intFirst := !(rvalue ra).ty.isPtr
+      -- [expr.sub]/2: an xvalue array operand gives an xvalue
+      let isArr (r : R) : Bool := match r.ty with | .array .. => r.cat == .xvalue | _ => false
+      let cat := if isArr ra || isArr ri then Cat.xvalue else .lvalue
+      match sum.ty, sum.e with
+      | .ptr c pt, .ptrAdd et false p i _ =>
+        pure { e := .deref (.index et intFirst p i), ty := pt, cat := cat, const := c }
+      | _, _ => err env "subscript requires a pointer or array and an integer"
+    | .call f args =>
+      -- [expr.prim.id.general]/2: a member function named without an object expression, where
+      -- the current class is the designating class or derived from it, is called for (*this);
+      -- the class that declares it, the designating class, its name, and the lookup set
+      let member? : Option (ClassId × ClassId × String × List Nat) := match f with
+        | .ident n r => (env.bound r).bind fun v =>
+            if v.method then v.memberOf.map fun c => (c, (v.via.map (·.1)).getD c, n, r.decls) else none
+        | .memberName id m _ =>
+          match env.cls? id, env.lookupMember id m with
+          | some _, some mf => if mf.ent.any (·.method) then some (mf.decl, id, m, mf.found.decls.map (·.val)) else none
+          | _, _ => none
+        | _ => none
+      -- [over.call.func]/2, /3: overload resolution among the member functions of class `ci` whose
+      -- declarations are in `set`, the lookup set ([class.member.lookup]) of the name `n` in the
+      -- designating class `desig` ([over.match.funcs.general]/1), for the arguments and the implied
+      -- object argument `obj`, an expression of class `oc` (`none`: a contrived object). `pre`: the
+      -- object expression of a member access, evaluated also for a static member function
+      -- ([class.static.general]/1).
+      let memberCall (ci : ClassInfo) (desig : ClassId) (n : String) (set : List Nat) (obj : Option (R × ClassId)) (pre : Bool) : Except Err R := do
+        let ms := ci.methods.filter fun m => m.id.any set.contains
+        if ms.isEmpty then return ← err env s!"the member '{n}' is not a function"
+        let as ← args.mapM fun a => match a with
+          | .braced cs => pure (Sum.inr cs)
+          | e => do pure (Sum.inl (← elabExpr fuel env e))
+        -- [over.match.funcs.general]/4: the implicit object parameter of a static member function,
+        -- and the contrived object argument, match any object ([over.best.ics.general]/8)
+        let anyObj : Overload.Ics := .std { src := .classT ci.id, anyObject := true }
+        let objIcs (m : MethodInfo) : Option Overload.Ics :=
+          if m.static then some anyObj
+          else match obj with
+            | some (r, _) => icsObject env ci.id m.const m.refQual r
+            | none => some anyObj
+        -- [over.match.viable]/2: as many parameters as arguments (no default arguments for member
+        -- functions in the subset); /4: an implicit conversion sequence for each argument
+        let tried ← ms.zipIdx.mapM fun (m, k) => do
+          if m.params.length != args.length then pure (k, none) else do
+          let icss ← (m.params.zip as).mapM fun (pt, a) => match a, pt with
+            | .inl r, .ref c t => icsRef env c t r
+            | .inl r, _ => icsValue env pt r
+            | .inr cs, _ => icsList fuel env pt cs
+          pure (k, do let o ← objIcs m; let s ← icss.mapM id; pure (o :: s))
+        match choose (tried.filterMap fun (k, x) => x.map (k, ·)) with
+        | .ambiguous => err env s!"the call of '{n}' is ambiguous"                        -- [over.match.best.general]/3
+        | .none =>
+          match ms with
+          | [m] =>
+            if args.length != m.params.length then
+              err env s!"'{n}' takes {m.params.length} argument(s), {args.length} given"
+            else if (objIcs m).isNone then
+              match obj with
+              | some (r, _) =>
+                if r.const && !m.const then err env s!"the non-const member function '{n}' is called for a const object"
+                else err env s!"the ref-qualifier of '{n}' does not admit this object expression"
+              | none => err env "internal: a contrived object"
+            else do
+              -- the conversion of an argument says why the one candidate is not viable
+              let _ ← (args.zip m.params).mapM fun (a, pt) => elabArg fuel env pt a
+              err env s!"no implicit conversion sequence converts the arguments of '{n}'"
+          | _ => err env s!"no member function '{n}' is viable for the arguments"          -- [over.match.viable]
+        | .best k =>
+          let some m := ms[k]? | err env "internal: the selected member function"
+          -- the access of the selected function ([class.access.general]/4, [class.access.base]/5, /6)
+          if !env.memberOk ci.id m.access desig (if m.static then none else obj.map (·.2)) then
+            return ← err env s!"'{n}' is a private or protected member"
+          if m.deleted then return ← err env s!"the member function '{n}' is deleted"        -- [dcl.fct.def.delete]/2
+          if !(match m.ret with | .classT _ => env.complete m.ret | _ => true) then
+            return ← err env s!"'{n}' returns an incomplete class type"                     -- [expr.call]/15
+          let result (call : TExpr) : R := match m.ret with
+            | .ref c t => { e := .deref call, ty := t, cat := .lvalue, const := c }
+            | t => { e := call, ty := t, cat := .prvalue }
+          if m.static then
+            -- [class.static.mfct]: no object; the object expression is evaluated and discarded
+            let vs ← (args.zip m.params).mapM fun (a, pt) => elabArg fuel env pt a
+            let r := result (.call m.fn vs .unset)
+            pure (match obj, pre with
+              | some (o, _), true => { r with e := .comma (discard o) r.e }
+              | _, _ => r)
+          else match obj with
+            -- [over.call.func]/3: a non-static member function selected for a contrived object
+            | none => err env s!"the member function '{n}' is called without an object"   -- [expr.prim.id.general]/4
+            | some (o, oc) => do
+              -- [expr.call]/7: the implicit object parameter is initialized with the object
+              -- expression, a glvalue, a prvalue being materialized, converted to the class of the
+              -- member function; [over.match.funcs.general]/5: an rvalue binds to it even for a
+              -- function that is not const
+              if o.cat == .prvalue then env.dtorCheck o.ty        -- [class.temporary]/1
+              let oe := match o.cat with
+                | .prvalue => TExpr.temp o.ty o.e
+                | _ => o.e
+              let oe := env.toBase oc ((env.steps oc ci.id).getD 0) oe
+              let vs ← (args.zip m.params).mapM fun (a, pt) => elabArg fuel env pt a
+              pure (result (.mcall ci.id m.fn oe vs false .unset))
+      match member? with
+      | some (cls, desig, n, set) =>
+        match env.cls? cls with
+        | none => err env (incompleteAccess env cls)   -- [expr.ref]/5
+        | some ci =>
+          -- [over.call.func]/3: the implied object argument is (*this) where the current class is the
+          -- designating class or derived from it, else a contrived object
+          let self : Option (R × ClassId) := env.this?.bind fun (x, c) =>
+            (env.steps x desig).map fun _ => ({ e := .deref .thisPtr, ty := .classT x, cat := .lvalue, const := c }, x)
+          memberCall ci desig n set self false
+      | none =>
+      match f with
+      | .member a n arrow | .memberQ a _ n arrow => do
+        let r ← elabExpr fuel env a
+        -- [expr.ref]/2: E1->E2 is (*(E1)).E2
+        let obj ← (if arrow then
+            let p := rvalue r
+            match p.ty with
+            | .ptr c pt => pure { e := .deref p.e, ty := pt, cat := .lvalue, const := c }
+            | _ => err env "the operand of '->' is not a pointer"
+          else pure r : Except Err R)
+        match obj.ty with
+        | .classT id =>
+          if (env.cls? id).isNone then return ← err env (incompleteAccess env id)   -- [expr.ref]/5
+          let desig := match f with | .memberQ _ q _ _ => q | _ => id
+          let some _ := env.steps id desig | err env s!"'{n}' is not a member of the object's class"
+          match env.lookupMember desig n with
+          | none => err env s!"no member named '{n}'"
+          | some mf =>
+            match env.cls? mf.decl with
+            | none => err env s!"no member named '{n}'"
+            | some ci => memberCall ci desig n (mf.found.decls.map (·.val)) (some (obj, id)) true
+        | _ => err env s!"the operand of '{if arrow then "->" else "."}' does not have class type"
+      | .ident n r =>
+        match env.bound r with
+        | some _ => err env s!"'{n}' is not a function"
+        | none =>
+        -- [over.call.func]/3: the candidates are the functions lookup finds, those of the namespace
+        -- scope declared before the call ([basic.lookup.general]); the subset declares functions
+        -- only there, and a variable of the namespace scope with the name conflicts with them
+        let cands := (env.funs.filter fun (_, s) => s.ids.any r.decls.contains).map (·.2)
+        if cands.isEmpty then err env s!"'{n}' was not declared" else do
+        let m := args.length
+        let as ← args.mapM fun a => match a with
+          | .braced cs => pure (Sum.inr cs)
+          | e => do pure (Sum.inl (← elabExpr fuel env e))
+        -- [over.match.viable]/2: as many parameters as arguments, or more with default arguments
+        -- for the rest (the declarations of the subset's functions all have the namespace scope as
+        -- their host scope); /4: an implicit conversion sequence for each argument
+        let tried ← cands.mapM fun sig => do
+          if sig.params.length < m || (sig.defaults.drop m).any (·.isNone) then pure (sig, none)
+          else do
+            let icss ← (sig.params.zip as).mapM fun (pt, a) => match a, pt with
+              | .inl r, .ref c t => icsRef env c t r
+              | .inl r, _ => icsValue env pt r
+              | .inr cs, _ => icsList fuel env pt cs
+            pure (sig, icss.mapM id)
+        let viable := tried.filterMap fun (sig, o) => o.map (sig, ·)
+        let icsOf (i : Nat) : List Overload.Ics := ((viable[i]?).map (·.2)).getD []
+        -- [over.match.best.general]/2, /3: the one viable function better than every other
+        match Overload.best (fun i j => Overload.betterFunction (icsOf i) (icsOf j)) (List.range viable.length) with
+        | none =>
+          if !viable.isEmpty then err env s!"the call of '{n}' is ambiguous"
+          else match cands with
+            | [sig] =>
+              if m > sig.params.length || (sig.defaults.drop m).any (·.isNone) then
+                err env s!"'{n}' takes {sig.params.length} argument(s), {m} given"
+              else do
+                -- the conversion of an argument says why the one candidate is not viable
+                let _ ← (args.zip sig.params).mapM fun (a, pt) => elabArg fuel env pt a
+                err env s!"no implicit conversion sequence converts the arguments of '{n}'"
+            | _ => err env s!"no function '{n}' is viable for the arguments"     -- [over.match.viable]
+        | some i =>
+          match viable[i]? with
+          | none => err env "internal: the selected function"
+          | some (sig, _) =>
+          -- [expr.call]/15: a prvalue result has a complete type
+          if !(match sig.ret with | .classT _ => env.complete sig.ret | _ => true) then
+            err env s!"'{n}' returns an incomplete class type"
+          else do
+            -- [expr.call]/7: each parameter is copy-initialized with its argument, the parameters
+            -- for which there is none with their default arguments ([dcl.fct.default]/1, /9)
+            let vs ← (args.zip sig.params).mapM fun (a, pt) => elabArg fuel env pt a
+            let vs := vs ++ (sig.defaults.drop m).filterMap id
+            match sig.ret with
+            -- [expr.call]/15: a call is an lvalue if the result type is an lvalue reference
+            | .ref c t => pure { e := .deref (.call sig.fn vs .unset), ty := t, cat := .lvalue, const := c }
+            | _ => pure { e := .call sig.fn vs .unset, ty := sig.ret, cat := .prvalue }
+      | _ => err env "a call of something other than a named function is not in the reference yet"
+    | .cast kind _ to a => do
+      checkTy env to
+      let r ← elabExpr fuel env a
+      -- [expr.cast]/4: a cast in C-style or functional notation may convert to or from an
+      -- inaccessible base class
+      let anyAcc := kind != .static
+      -- [expr.static.cast], [expr.cast], [expr.type.conv] for conversions that are also implicit,
+      -- plus the conversion from void* ([expr.static.cast]/12)
+      let pr := rvalue r
+      let byDirect : Except Err R := do
+        let v ← convertDirect env to r
+        pure { e := v, ty := to, cat := .prvalue }
+      match to, pr.ty with
+      -- [expr.static.cast]/4: the operand is a discarded-value expression
+      | .basic .void, _ => pure { e := .comma (discard r) (.intLit .int 0), ty := .basic .void, cat := .prvalue }
+      | .ptr tc tt, .ptr fc (.basic .void) =>
+        if tc || !fc then pure { e := if tt == .basic .void then pr.e else .fromVoid tt pr.e, ty := to, cat := .prvalue }
+        else err env "a cast cannot remove const here"
+      | .ptr tc tt, .ptr fc ft =>
+        match env.baseSteps tt ft, env.baseSteps ft tt, tt, ft with
+        -- [expr.static.cast]/11: to a pointer to a derived class, with at least the qualification
+        | some n, _, .classT d, .classT b =>
+          if !(tc || !fc) then err env "a cast cannot remove const here"
+          else if !anyAcc && !env.baseOk b d then err env "the base class is inaccessible here"
+          else pure { e := .downcast d n pr.e, ty := to, cat := .prvalue }
+        -- [conv.ptr]/3: to a pointer to a base class
+        | _, some n, .classT b, .classT d =>
+          if !(tc || !fc) then err env "a cast cannot remove const here"
+          else if !anyAcc && !env.baseOk b d then err env "the base class is inaccessible here"
+          else pure { e := .upcast d n pr.e, ty := to, cat := .prvalue }
+        | _, _, _, _ => byDirect
+      | .ref c t, _ =>
+        match env.baseSteps t r.ty, t, r.ty with
+        -- [expr.static.cast]/2: an lvalue of a base class to a reference to a derived class
+        | some n, .classT d, .classT b =>
+          if r.cat != .lvalue then err env "this cast to a reference type is not in the reference yet"
+          else if r.const && !c then err env "a cast cannot remove const here"
+          else if !anyAcc && !env.baseOk b d then err env "the base class is inaccessible here"
+          else pure { e := .deref (.downcast d n (.addr r.e)), ty := t, cat := .lvalue, const := c }
+        | _, _, _ => do
+          -- [expr.static.cast]/4: as `T t(E)`, for a reference bound directly to an lvalue of the
+          -- type or of a class derived from it
+          let r' ← env.asBase t r anyAcc
+          if r'.cat == .lvalue && r'.ty == t && (c || !r'.const) && r'.bit.isNone then
+            pure { e := r'.e, ty := t, cat := .lvalue, const := c }
+          else err env "this cast to a reference type is not in the reference yet"
+      | .enumT id, _ =>
+        -- [expr.static.cast]/8
+        let range := fun (i : EnumInfo) => if i.fixed then none else some (i.lo, i.hi)
+        match env.enum? id, intValue env pr true, pr.ty with
+        | some i, some (v, _), _ =>
+          pure { e := .enumConv i.underlying (range i) v, ty := to, cat := .prvalue }
+        | some i, none, .basic fb =>
+          -- from a floating-point type: to the underlying type ([conv.fpint]), then to the enumeration
+          if fb.isFloating then
+            pure { e := .enumConv i.underlying (range i) (.floatConv i.underlying fb pr.e), ty := to, cat := .prvalue }
+          else err env "cannot cast this to an enumeration"
+        | _, _, _ => err env "cannot cast this to an enumeration"
+      | .basic b, .enumT _ =>
+        -- [expr.static.cast]/7: also from a scoped enumeration, to an integral or a
+        -- floating-point type
+        match intValue env pr true with
+        | some (v, u) =>
+          if b.isArith then pure { e := toArith b u v, ty := to, cat := .prvalue }
+          else err env "cannot cast an enumeration to this type"
+        | none => err env "cannot cast an enumeration to this type"
+      | _, _ => byDirect
+    | .sizeofType ty => do
+      checkTy env ty
+      -- [expr.sizeof]/1: not an incomplete type
+      let ty' := match ty with | .ref _ r => r | r => r
+      if !env.complete ty' then err env "sizeof applied to an incomplete type"
+      else pure (prInt .ulong (.intLit .ulong (env.sizeOfTy ty)))     -- [expr.sizeof]
+    | .alignofType ty => do
+      checkTy env ty
+      -- [expr.alignof]/1: a complete object type, an array thereof or a reference to one
+      let ty' := match ty with | .ref _ r => r | r => r
+      if !env.complete ty' then err env "alignof applied to an incomplete type"
+      else pure (prInt .ulong (.intLit .ulong (env.alignOfTy ty)))
+    | .member a n arrow | .memberQ a _ n arrow => do
+      let r ← elabExpr fuel env a
+      -- [expr.ref]/2: E1->E2 is (*(E1)).E2
+      let obj ← (if arrow then
+          let p := rvalue r
+          match p.ty with
+          | .ptr c pt => pure { e := .deref p.e, ty := pt, cat := .lvalue, const := c }
+          | _ => err env "the operand of '->' is not a pointer"
+        else pure r : Except Err R)
+      match obj.ty, e with
+      | .classT id, .memberQ _ q _ _ =>
+        -- the nested-name-specifier designates the class or a base class of it
+        if (env.steps id q).isNone then err env s!"'{n}' is not a member of the object's class"
+        else memberAccess env obj id q n
+      | .classT id, _ => memberAccess env obj id id n
+      | _, _ => err env s!"the operand of '{if arrow then "->" else "."}' does not have class type"
+    | .braceCast ty cs => do
+      -- [expr.type.conv]/2: direct-list-initialization of the result object
+      checkTy env ty
+      if !env.complete ty then err env "the type is incomplete"
+      else
+        let v ← listValue fuel env ty cs true
+        pure { e := v, ty := ty, cat := .prvalue }
+    | .valueInit ty => do
+      -- [expr.type.conv]/2: T() value-initializes; [dcl.init.general]/8: zero-initialization,
+      -- then the default constructor, which must not be deleted
+      checkTy env ty
+      if !env.complete ty then err env "the type is incomplete"
+      else if env.defaultDeleted ty then err env "the default constructor of the class is deleted"
+      else match ty with
+        | .classT id =>
+          match env.cls? id with
+          -- [dcl.init.general]/9: with a user-provided default constructor, default-initialization
+          | some ci =>
+            if ci.userDefault then do
+              let c ← defaultCtor env ci
+              pure { e := .ctor id c.fn [] .unset, ty := ty, cat := .prvalue }
+            -- otherwise zero-initialization, then default-initialization
+            else do pure { e := .build ty (← dmiInits env 1000 ty []), ty := ty, cat := .prvalue }
+          | none => err env "the type is incomplete"
+        | .basic .void => err env "void() is not in the reference yet"
+        | _ => pure { e := zeroValue env ty, ty := ty, cat := .prvalue }
+    | .braced _ => err env "a braced-init-list is not an expression here"
+    | .ctorCall ty args => do
+      -- [expr.type.conv]/2: a direct-initialization of the result object
+      checkTy env ty
+      match ty with
+      | .classT id =>
+        match env.cls? id with
+        | none => err env "the type is incomplete"
+        | some ci =>
+          if !ci.userCtors && ci.aggregate then err env "a parenthesized aggregate initialization is not in the reference yet"
+          else do
+            match ← classArgs fuel env ci args .direct [] with
+            | [([], e)] => pure { e := e, ty := ty, cat := .prvalue }
+            | _ => err env "internal: a constructor call"
+      | _ => err env "a type conversion of several expressions to a type that is not a class"
+    | .sizeofExpr a => do
+      let r ← elabExpr fuel { env with unevaluated := true } a
+      -- [expr.sizeof]/1: not an incomplete type; an array of unknown bound is incomplete
+      -- until the end of its initializer ([dcl.array])
+      match r.e, env.incomplete with
+      | .var (.var id) _, some inc =>
+        if id == inc then err env "sizeof applied to an array whose bound is not known yet" else pure ()
+      | _, _ => pure ()
+      let ty' := match r.ty with | .ref _ x => x | x => x
+      if !env.complete ty' then err env "sizeof applied to an incomplete type"
+      -- [expr.sizeof]/1: nor to a glvalue that designates a bit-field
+      else if r.cat != .prvalue && r.bit.isSome then err env "sizeof applied to a bit-field"
+      else pure (prInt .ulong (.intLit .ulong (env.sizeOfTy r.ty)))
+
+
+/-- The object of class `ci` at `path` initialized by the constructor overload resolution
+selects for the initializer-clauses `args` ([over.match.ctor], [over.match.list]); in a
+list-initialization an argument that needs a narrowing conversion is ill-formed
+([dcl.init.list]/3.7). -/
+def classArgs (fuel : Nat) (env : Env) (ci : ClassInfo) (args : List Init) (ctx : InitCtx) (path : List Nat) :
+    Except Err Inits :=
+  match fuel with
+  | 0 => err env "initializer too long"
+  | fuel + 1 => do
+    let isList := match ctx with | .list _ => true | _ => false
+    let ics (pt : Ty) (i : Nat) : Except Err (Option Overload.Ics) :=
+      match args[i]? with
+      | some (.expr e) => do icsArg env pt (← elabExpr fuel env e)
+      -- [over.best.ics.general]/4: in the second phase of [over.match.list], one element that is
+      -- itself a list, for the first parameter of a constructor of X, converts to X or a reference
+      -- to X without user-defined conversion sequences
+      | some (.list cs) => icsList fuel env pt cs (user := !(isList && args.length == 1 && ofClass ci.id pt))
+      | _ => err env "a designated initializer is not allowed here"
+    let conv (pt : Ty) (i : Nat) : Except Err TExpr :=
+      match args[i]? with
+      | some (.expr e) => do argConv env pt (← elabExpr fuel env e)
+      | some (.list cs) => elabArg fuel env pt (.braced cs)
+      | _ => err env "a designated initializer is not allowed here"
+    let (c, vs) ← selectCtor env ci args.length ctx ics conv
+    -- narrowing does not decide the overload resolution; it makes the selected call ill-formed
+    for (a, pt) in args.zip c.params do
+      match a with
+      | .expr e =>
+        let target := match pt with | .ref _ t => t | t => t
+        if isList && narrowing env target (← elabExpr fuel env e) then
+          return ← err env "narrowing conversion in a braced initializer"
+      | _ => pure ()
+    ctorInits env ci c vs path isList
+
+/-- An argument for a parameter of type `pt`, which it copy-initializes ([expr.call]/7). -/
+def elabArg (fuel : Nat) (env : Env) (pt : Ty) (a : Expr) : Except Err TExpr :=
+  match fuel with
+  | 0 => err env "expression too deeply nested"
+  | fuel + 1 => do
+    -- [expr.call]/7: a parameter is destroyed in the context of the calling function ([class.dtor]/14)
+    match pt with
+    | .classT _ => env.dtorCheck pt
+    | _ => pure ()
+    let related : Except Err (Option R) := match a, pt with
+      | .braced [.expr e], .ref _ t => do
+        let r ← elabExpr fuel env e
+        pure (if env.refRelated t r.ty then some r else none)
+      | _, _ => pure none
+    match ← related with
+    | some r => do
+      -- [dcl.init.list]/3.9: a reference to a type reference-related to that of the one element is
+      -- initialized from it, without narrowing
+      let (c, t) := match pt with | .ref c t => (c, t) | t => (false, t)
+      let (p, _) ← bindRef env c t r .argument
+      match p with
+      | .addr (.temp ..) => if narrowing env t r then err env "narrowing conversion in a braced initializer" else pure p
+      | _ => pure p
+    | none =>
+    match a, pt with
+    | .braced cs, .ref c t =>
+      -- [dcl.init.list]/3.10: a prvalue of the referenced type, copy-list-initialized
+      if !c then err env "a reference to a non-const type cannot bind to a temporary"
+      else do
+        env.dtorCheck t
+        pure (.addr (.temp t (← listValue fuel env t cs false)))
+    | .braced cs, _ => listValue fuel env pt cs false
+    | _, .ref c t => do pure (← bindRef env c t (← elabExpr fuel env a) .argument).1
+    | _, _ => do convertTo env pt (← elabExpr fuel env a)
+
+/-- [over.ics.list]: the implicit conversion sequence of the braced-init-list `cs` to a parameter of
+type `pt` (`rv`: an rvalue reference to `pt`'s referenced type). Whether a list can initialize an
+aggregate is decided by trying the initialization with narrowing ignored ([over.ics.list]/8,
+example). Without `user` the user-defined conversion sequences are not considered
+([over.best.ics.general]/4). -/
+def icsList (fuel : Nat) (env : Env) (pt : Ty) (cs : List Init) (rv : Bool := false) (user : Bool := true) :
+    Except Err (Option Overload.Ics) :=
+  match fuel with
+  | 0 => err env "initializer too long"
+  | fuel + 1 =>
+    let trial := { env with noNarrowing := true }
+    let tries (x : Except Err TExpr) : Except Err Bool := do pure (← viableOr x).isSome
+    let aggregate (x : ClassId) (cs : List Init) : Except Err (Option Overload.Ics) := do
+      if !user then pure none
+      else if ← tries (do pure (.build pt (← initBraced fuel trial pt [] cs))) then pure (some (.user (.aggregate x) { src := pt }))
+      else pure none
+    match pt with
+    | .ref c t =>
+      -- /9, [dcl.init.list]/3.9: one element to whose type the referenced type is reference-related
+      -- binds the reference ([over.ics.ref]); otherwise the reference binds a temporary
+      -- copy-list-initialized from the list (/3.10), which an lvalue reference to non-const cannot
+      let temp : Except Err (Option Overload.Ics) :=
+        if !c && !rv then pure none else do
+          let b : Overload.Binding := { const := c, ty := t, rvalueRef := rv, toRvalue := true }
+          match ← icsList fuel env t cs (user := user) with
+          | some (.std s) => pure (some (.std { s with ref := some b }))
+          | some (.user u s) => pure (some (.user u { s with ref := some b }))
+          | some .ambiguous => pure (some .ambiguous)
+          | none => pure none
+      match cs with
+      | [.expr e] => do
+        let r ← elabExpr fuel env e
+        if env.refRelated t r.ty then icsRef env c t r rv else temp
+      | _ => temp
+    | .classT x =>
+      match env.cls? x with
+      | none => pure none
+      | some ci =>
+        -- /2: a designated-initializer-list converts only to an aggregate it can initialize; the
+        -- order of the designators does not matter (/2, note), so where each names a member they are
+        -- tried in declaration order
+        if cs.any isDesig then
+          let key (c : Init) : Option Nat := match c with
+            | .desig n _ => env.designated x n
+            | _ => none
+          let sorted := if cs.all (fun c => (key c).isSome) then cs.mergeSort fun a b => (key a).getD 0 ≤ (key b).getD 0 else cs
+          if ci.aggregate then aggregate x sorted else pure none
+        else do
+          let single ← (match cs with
+            | [.expr e] => do
+              let r ← elabExpr fuel env e
+              let u := (rvalue r).ty
+              pure (if u == pt || (env.baseSteps u pt).isSome then some r else none)
+            | _ => pure none : Except Err (Option R))
+          -- /3: an aggregate from one element of its class or of a class derived from it
+          if ci.aggregate then
+            match single with
+            | some r => icsValue env pt r
+            | none => aggregate x cs                                                -- /8
+          else
+            -- /7: the constructor that [over.match.list] chooses, with the elements as arguments
+            -- (user-defined conversions allowed for them as [over.best.ics.general]/4 says); several
+            -- viable, none best, give the ambiguous conversion sequence
+            let ics (p : Ty) (i : Nat) : Except Err (Option Overload.Ics) :=
+              match cs[i]? with
+              | some (.expr e) => do icsArg trial p (← elabExpr fuel trial e)
+              | some (.list l) => icsList fuel trial p l (user := !(cs.length == 1 && ofClass x p))
+              | _ => pure none
+            match ← chooseCtor ci cs.length (.list false) ics with
+            | .none => pure none
+            | .ambiguous => pure (if user then some .ambiguous else none)
+            | .best k =>
+              -- one element of the class or of a derived class: Exact Match or Conversion rank,
+              -- the subset having no initializer-list constructors
+              match single with
+              | some r => icsValue env pt r
+              | none => pure (if user then some (.user (.ctor x k) { src := pt }) else none)
+    | _ =>
+      -- /10: a type that is not a class, from one element that is not a list, or from `{}`
+      if cs.any isDesig then pure none
+      else match cs with
+        | [.expr e] => do icsValue env pt (← elabExpr fuel env e)
+        | [] => pure (some (.std { src := pt }))
+        | _ => pure none
+
+/-- A scalar initialized from one expression of a braced list; `direct` for `T x{e}`. -/
+def initScalar (fuel : Nat) (env : Env) (ty : Ty) (path : List Nat) (e : Expr) (direct : Bool) :
+    Except Err Inits :=
+  match fuel with
+  | 0 => err env "initializer nested too deeply"
+  | fuel + 1 => do
+  let r ← elabExpr fuel env e
+  -- [dcl.init.list]/3: an enumeration with a fixed underlying type is direct-list-initialized
+  -- from one integer that converts to that type without narrowing
+  match ty, (rvalue r).ty with
+  | .enumT id, .basic b =>
+    match env.enum? id with
+    | some i =>
+      if direct && i.fixed && b.isInteger then
+        if narrowing env (.basic i.underlying) r then
+          return ← err env "narrowing conversion in a braced initializer"
+        else return [(path, .enumConv i.underlying none (rvalue r).e)]
+    | none => pure ()
+  | _, _ => pure ()
+  let v ← if direct then convertDirect env ty r else convertTo env ty r
+  -- [dcl.init.list]/3; for an element of an aggregate see MODEL.md section 14
+  if narrowing env ty r then err env "narrowing conversion in a braced initializer"
+  else pure [(path, v)]
+
+/-- Initialize the object at `path` from the front of a clause list in which braces may be
+elided, returning the clauses left over ([dcl.init.aggr]/15). -/
+def initElided (fuel : Nat) (env : Env) (ty : Ty) (path : List Nat) (cs : List Init) :
+    Except Err (Inits × List Init) :=
+  match fuel with
+  | 0 => err env "initializer too long"
+  | fuel + 1 =>
+    match ty, cs with
+    | _, [] => pure ([], [])
+    | _, .desig .. :: _ => err env "a designated initializer is not allowed here"
+    | .array _ et n, c :: rest =>
+      match c, strFor et c with
+      | _, some s =>
+        match et with
+        | .basic b => do pure (← initString env b n path s, rest)
+        | _ => err env "internal: string for a non-character array"
+      | .list sub, none => do pure (← initBraced fuel env ty path sub, rest)
+      | _, none => initElems fuel env et n path 0 cs
+    | .ref c t, cl :: rest => do
+      -- a reference member is bound by one expression ([dcl.init.ref], [dcl.init.list]/3.9)
+      let e ← (match cl with
+        | .expr e => pure e
+        | .list [.expr e] => pure e
+        | _ => err env "a reference is initialized from one expression" : Except Err Expr)
+      let (p, _) ← bindRef env c t (← elabExpr fuel env e) .member
+      pure ([(path, p)], rest)
+    | .classT id, c :: rest =>
+      match env.cls? id, c with
+      | none, _ => err env "the class is incomplete here"
+      | some _, .list sub => do pure (← initBraced fuel env ty path sub, rest)
+      | some ci, .expr e => do
+        -- [dcl.init.aggr]/15: the clause appertains to the element if the element is not an
+        -- aggregate or has no elements, or if the expression converts to its type; otherwise
+        -- the braces are elided and the clause starts the element's own elements
+        let r ← elabExpr fuel env e
+        if !ci.aggregate || ci.members.isEmpty || (rvalue r).ty == ty || (env.baseSteps (rvalue r).ty ty).isSome then
+          pure ([(path, ← convertTo env ty r)], rest)
+        else initMembers fuel env ci path 0 cs
+      | some _, .desig .. => err env "a designated initializer is not allowed here"
+    | _, .expr e :: rest => do pure (← initScalar fuel env ty path e false, rest)
+    | _, .list sub :: rest => do pure (← initBraced fuel env ty path sub, rest)
+/-- Elements `i` and up of an array, in order ([dcl.init.aggr]/8, /14); those without a
+clause are copy-initialized from `{}` (/6). -/
+def initElems (fuel : Nat) (env : Env) (et : Ty) (n : Nat) (path : List Nat) (i : Nat) (cs : List Init) :
+    Except Err (Inits × List Init) :=
+  match fuel with
+  | 0 => err env "initializer too long"
+  | fuel + 1 =>
+    if i ≥ n then pure ([], cs)
+    else if cs.isEmpty then
+      if env.emptyListOk et then do
+        -- copy-initialized from {}: value-initialized, so zero, then default member initializers
+        let one ← dmiInits env 1000 et (path ++ [i]) true
+        if one.isEmpty then pure ([], cs)
+        else do pure ((← (List.range (n - i)).flatMapM fun j => dmiInits env 1000 et (path ++ [i + j]) true), cs)
+      else err env "an element without an initializer cannot be initialized from {}"
+    else do
+      let (a, cs) ← initElided fuel env et (path ++ [i]) cs
+      let (b, cs) ← initElems fuel env et n path (i + 1) cs
+      pure (a ++ b, cs)
+/-- Members `k` and up of a class aggregate, in declaration order ([dcl.init.aggr]/2, /8);
+those without a clause are initialized from their default member initializer, else
+copy-initialized from `{}`, which a reference cannot be (/6). -/
+def initMembers (fuel : Nat) (env : Env) (ci : ClassInfo) (path : List Nat) (k : Nat) (cs : List Init) :
+    Except Err (Inits × List Init) :=
+  match fuel with
+  | 0 => err env "initializer too long"
+  | fuel + 1 =>
+    -- [dcl.init.aggr]/21: a union has at most one explicitly initialized element, its first
+    -- member when there is no designator; with no clause, /6: the member with a default member
+    -- initializer, else the first, copy-initialized from `{}`
+    if ci.isUnion then
+      match ci.members.head?, cs with
+      | none, _ => pure ([], cs)
+      | some _, [] => do pure (← dmiInits.members env 1000 ci path true, cs)
+      | some m, _ => initElided fuel env m.ty (path ++ [0]) cs
+    else
+    match ci.members.drop k with
+    | [] => pure ([], cs)
+    | m :: _ =>
+      if cs.isEmpty then
+        if (ci.members.drop k).all (fun m => m.hasInit || env.emptyListOk m.ty) then do
+          pure ((← (List.range (ci.members.length - k)).flatMapM fun j =>
+            dmiInits.memberDefault env 1000 ci path (k + j) true), cs)
+        else err env "a member without an initializer cannot be initialized from {}"
+      else do
+        let (a, cs) ← initElided fuel env m.ty (path ++ [k]) cs
+        let (b, cs) ← initMembers fuel env ci path (k + 1) cs
+        pure (a ++ b, cs)
+/-- The clauses of a designated-initializer-list ([dcl.init.aggr]/4, /5). The subset has no
+base classes, so a clause without a designator appertains to nothing. `next` is the first
+member a designator may still name. -/
+def initDesig (fuel : Nat) (env : Env) (ci : ClassInfo) (path : List Nat) (next : Nat) (cs : List Init) :
+    Except Err Inits :=
+  match fuel with
+  | 0 => err env "initializer too long"
+  | fuel + 1 =>
+    let omittedOk (upto : Nat) : Bool :=
+      ((ci.members.drop next).take (upto - next)).all fun m => m.hasInit || env.emptyListOk m.ty
+    -- the members a designator skips, from their default member initializers or from {}
+    let omitted (upto : Nat) : Except Err Inits :=
+      (List.range (upto - next)).flatMapM fun j => dmiInits.memberDefault env 1000 ci path (next + j) true
+    match cs with
+    | [] =>
+      -- a union's members other than the one designated are not initialized ([dcl.init.aggr]/6)
+      if ci.isUnion then pure []
+      else if omittedOk ci.members.length then omitted ci.members.length
+      else err env "a member without an initializer cannot be initialized from {}"
+    | .desig n i :: rest =>
+      -- [dcl.init.aggr]/21: at most one explicitly initialized element of a union
+      if ci.isUnion && next > 0 then err env "a union is initialized by more than one designator" else
+      -- [dcl.init.aggr]/3.1: the lookup set of the identifier in the class
+      let found := (env.lookupMember ci.id n).bind fun mf => if mf.decl == ci.id then mf.ent.bind (·.field) else none
+      match found.bind (fun (k, j) => if j.isNone then (ci.members[k]?).map (·, k) else none) with
+      | none =>
+        -- [dcl.init.aggr]/5: a member of an anonymous union member makes that member the
+        -- explicitly initialized element, initialized by the designated-initializer-list `{D}`
+        match found.bind (fun (k, j) => if j.isSome then (ci.members[k]?).map (k, ·) else none) with
+        | some (k, am) =>
+          if k < next then err env s!"the designator '.{n}' is out of order or repeated"
+          else if !omittedOk k then err env "a member without an initializer cannot be initialized from {}"
+          else do
+            let skipped ← omitted k
+            let a ← initBraced fuel env am.ty (path ++ [k]) [.desig n i]
+            let b ← initDesig fuel env ci path (k + 1) rest
+            pure (skipped ++ a ++ b)
+        | none => err env s!"no member named '{n}'"
+      | some (m, k) =>
+        -- [dcl.init.list]/3.1: designators in non-decreasing element order;
+        -- [dcl.init.general]/20: no identifier twice
+        if k < next then err env s!"the designator '.{n}' is out of order or repeated"
+        else if !ci.isUnion && !omittedOk k then err env "a member without an initializer cannot be initialized from {}"
+        else do
+          let skipped ← if ci.isUnion then pure [] else omitted k
+          -- a member of a union other than the first is not zeroed with the union
+          -- ([dcl.init.general]/6), so what its clause leaves is value-initialized here
+          let skipped := if ci.isUnion && k > 0 && !isScalarTy m.ty then [(path ++ [k], TExpr.zero m.ty)] else skipped
+          let a ← initDesignated fuel env m.ty (path ++ [k]) i
+          let b ← initDesig fuel env ci path (k + 1) rest
+          pure (skipped ++ a ++ b)
+    | _ :: _ => err env "an initializer-clause without a designator appertains to no base class"
+/-- A designated-initializer-list for the aggregate class `ci` ([dcl.init.aggr]/4): the
+initializer-clauses of its initializer-list, before the designated ones, each appertain to a base
+class subobject, so the subset allows one, for the base class itself; a designator names a
+non-static data member of the class, or of a base class through aggregate bases, whose associated
+element is the base class subobject. The base class subobject is then initialized from its
+clause, or copy-initialized from the designated-initializer-list of the designators associated
+with it (/5), not from both; its associated elements come first ([dcl.init.list]/3.1). -/
+def initDesigList (fuel : Nat) (env : Env) (ci : ClassInfo) (path : List Nat) (cs : List Init) : Except Err Inits :=
+  match fuel with
+  | 0 => err env "initializer too long"
+  | fuel + 1 => do
+    let pre := cs.takeWhile (!isDesig ·)
+    let rest := cs.drop pre.length
+    -- [dcl.init.general]/1: designated-initializer-list
+    if rest.any (!isDesig ·) then return ← err env "an initializer-clause without a designator follows a designator"
+    match ci.base with
+    | none =>
+      if !pre.isEmpty then err env "an initializer-clause without a designator appertains to no base class"
+      else initDesig fuel env ci path 0 rest
+    | some (b, _) =>
+      let some bi := env.cls? b | err env "internal: the base class"
+      -- [dcl.init.aggr]/3.1: a designator whose lookup set in the class is not in the class's own
+      -- scope names a member of a base class ([class.member.lookup]/5)
+      let inBase (c : Init) : Bool := match c with
+        | .desig n _ => ((env.lookupMember ci.id n).map (·.decl != ci.id)).getD true
+        | _ => false
+      let bcs := rest.takeWhile inBase
+      let own := rest.drop bcs.length
+      if own.any inBase then return ← err env "a designator of a member of the base class follows one of a member of the class"
+      let bt : Ty := .classT b
+      let baseInits ← match pre, bcs with
+        | [], [] => dmiInits.memberDefault env 1000 ci path 0 true
+        | [], _ => initBraced fuel env bt (path ++ [0]) bcs
+        | [c], [] => do
+          -- the clause appertains to the base class subobject itself (/15)
+          match c with
+          | .expr e =>
+            let r ← elabExpr fuel env e
+            if bi.aggregate && !bi.members.isEmpty && (rvalue r).ty != bt && (env.baseSteps (rvalue r).ty bt).isNone then
+              return ← err env "the initializer-clause appertains to a member of the base class, not to a base class subobject"
+          | _ => pure ()
+          pure (← initElided fuel env bt (path ++ [0]) [c]).1
+        | [_], _ => err env "the base class subobject is initialized both by an initializer-clause and by designators"
+        | _, _ => err env "more initializer-clauses without a designator than base classes"
+      pure (baseInits ++ (← initDesig fuel env ci path 1 own))
+/-- A member named by a designator, initialized with its brace-or-equal-initializer
+([dcl.init.aggr]/5): `= e` copy-initializes it, with no brace elision, and narrowing is
+ill-formed; a braced list list-initializes it. -/
+def initDesignated (fuel : Nat) (env : Env) (ty : Ty) (path : List Nat) (i : Init) : Except Err Inits :=
+  match fuel with
+  | 0 => err env "initializer too long"
+  | fuel + 1 =>
+    let elided : Except Err Inits := do pure (← initElided fuel env ty path [i]).1
+    match i, ty with
+    | .list _, .ref .. => elided
+    | .list sub, _ => initBraced fuel env ty path sub
+    | .expr _, .array _ et n =>
+      match strFor et i, et with
+      | some s, .basic b => initString env b n path s
+      | _, _ =>
+        if env.dialect.designatedElision then elided
+        else err env "an array member is initialized by a braced list or a string literal"
+    | .expr e, .classT _ => do
+      let r ← elabExpr fuel env e
+      if env.dialect.designatedElision && (rvalue r).ty != ty then elided
+      else pure [(path, ← convertTo env ty r)]
+    | .expr _, _ => elided
+    | .desig .., _ => err env "a designator names a direct member only"
+/-- The object at `path` list-initialized from the clauses of a braced-init-list
+([dcl.init.list]/3). What the clauses do not initialize is value-initialized, which the
+zeroing of the object provides ([dcl.init.aggr]/6, [dcl.init.general]/8). -/
+def initBraced (fuel : Nat) (env : Env) (ty : Ty) (path : List Nat) (cs : List Init) (direct : Bool := false) :
+    Except Err Inits :=
+  match fuel with
+  | 0 => err env "initializer too long"
+  | fuel + 1 =>
+    match ty, cs with
+    | .classT id, _ =>
+      match env.cls? id with
+      | none => err env "the class is incomplete here"
+      | some ci =>
+        if cs.any isDesig then
+          -- [dcl.init.list]/3.1
+          if ci.aggregate then do
+            -- [dcl.init.aggr]/10: the destructor of each element, from here
+            ci.members.forM fun m => if m.anon then pure () else env.dtorCheck m.ty
+            initDesigList fuel env ci path cs
+          else err env "designated initializers need an aggregate class"
+        else do
+          let single ← (match cs with
+            | [.expr e] => do
+              let r ← elabExpr fuel env e
+              -- [dcl.init.list]/3.2: an element of the same class, or for an aggregate of a
+              -- derived class, initializes the object; for a class that is not an aggregate this
+              -- is its copy constructor (/3.7)
+              if (rvalue r).ty == ty || (ci.aggregate && (env.baseSteps (rvalue r).ty ty).isSome) then
+                pure (some [(path, ← if direct then convertDirect env ty r else convertTo env ty r)])
+              else pure none
+            | _ => pure none : Except Err (Option Inits))
+          match single with
+          | some inits => pure inits
+          | none =>
+            if ci.aggregate then do
+              -- [dcl.init.list]/3.4; [dcl.init.aggr]/10: the destructor of each element, from here
+              ci.members.forM fun m => if m.anon then pure () else env.dtorCheck m.ty
+              let (inits, rest) ← initMembers fuel env ci path 0 cs
+              -- [dcl.init.aggr]/15: every clause must appertain to an element
+              if rest.isEmpty then pure inits else err env "too many initializers for the class"
+            else if cs.isEmpty && !ci.defaultDeleted then
+              -- [dcl.init.list]/3.5: value-initialization ([dcl.init.general]/9)
+              dmiInits env 1000 ty path !direct
+            -- [dcl.init.list]/3.7: the constructors, with the elements as arguments
+            else classArgs fuel env ci cs (.list direct) path
+    | _, _ =>
+    if cs.any isDesig then err env "designated initializers need an aggregate class"   -- [dcl.init.list]/3.1
+    else
+    match ty, cs with
+    | .array _ et n, _ =>
+      match cs, cs.head?.bind (strFor et) with
+      | [_], some s =>
+        match et with
+        | .basic b => initString env b n path s
+        | _ => err env "internal: string for a non-character array"
+      | _, _ => do
+        let (inits, rest) ← initElems fuel env et n path 0 cs
+        -- [dcl.init.aggr]/15: every clause must appertain to an element
+        if rest.isEmpty then pure inits else err env "too many initializers for the array"
+    | _, [] => pure []
+    | _, [.expr e] => initScalar fuel env ty path e false
+    | _, [.list sub] =>
+      if env.dialect.scalarBraces then initBraced fuel env ty path sub
+      else err env "braces around the initializer of a scalar are nested"
+    | _, _ => err env "too many initializers for a scalar"
+/-- The value of a prvalue of type `ty` list-initialized from `cs`: copy-list-initialization,
+or direct with `direct` ([dcl.init.list]/3). -/
+def listValue (fuel : Nat) (env : Env) (ty : Ty) (cs : List Init) (direct : Bool) : Except Err TExpr :=
+  match fuel with
+  | 0 => err env "initializer too long"
+  | fuel + 1 =>
+    match ty, cs with
+    | .classT _, _ => do
+      match ← initBraced fuel env ty [] cs direct with
+      -- a constructor or a copy initializes the object itself
+      | [([], e)] => pure e
+      | inits => pure (.build ty inits)
+    | .array .., _ | .ref .., _ | .basic .void, _ | .func .., _ =>
+      err env "this list-initialization is not in the reference yet"
+    | _, [.expr e] => do
+      match ← initScalar fuel env ty [] e direct with
+      | [(_, v)] => pure v
+      | _ => err env "internal: a scalar initializer"
+    | _, _ => do
+      match ← initBraced fuel env ty [] cs with
+      | [] => pure (zeroValue env ty)
+      | [(_, v)] => pure v
+      | _ => err env "internal: a scalar initializer"
+end
+
+/-- The number of elements the clauses initialize in an array of `et`, which depends on the
+types of expressions where an element is of class type ([dcl.init.aggr]/11, /15). -/
+def countInit (fuel : Nat) (env : Env) (et : Ty) (cs : List Init) (k : Nat) : Except Err Nat :=
+  match fuel with
+  | 0 => pure k
+  | fuel + 1 =>
+    if cs.isEmpty then pure k
+    else do
+      let (_, rest) ← initElided 1000000 env et [] cs
+      -- an element that uses no clause (an array of no elements) ends the count
+      if rest.length == cs.length then pure k else countInit fuel env et rest (k + 1)
+
+/-- The temporary of which a glvalue designates a subobject, through class member access
+and subscripts of an array operand ([class.temporary]/6), with the way to designate the
+same subobject of an object that stands in its place. -/
+def rootTemp : TExpr → Option (Ty × TExpr × (TExpr → TExpr))
+  | .temp ty v => some (ty, v, id)
+  | .member c k e => (rootTemp e).map fun (ty, v, w) => (ty, v, fun x => .member c k (w x))
+  | .base c e => (rootTemp e).map fun (ty, v, w) => (ty, v, fun x => .base c (w x))
+  | .deref (.index et false (.decay e) i) =>
+    (rootTemp e).map fun (ty, v, w) => (ty, v, fun x => .deref (.index et false (.decay (w x)) i))
+  | _ => none
+
+/-- The case and default labels of a switch body, not entering nested switches
+([stmt.switch]/4). -/
+def labels : Stmt → List Expr × Nat
+  | .caseS _ e s => let (cs, d) := labels s; (e :: cs, d)
+  | .defaultS _ s => let (cs, d) := labels s; (cs, d + 1)
+  | .block ss => ss.attach.foldl (fun (acc : List Expr × Nat) ⟨s, _⟩ =>
+      let (cs, d) := labels s; (acc.1 ++ cs, acc.2 + d)) ([], 0)
+  | .ifS _ _ t e =>
+    let (c1, d1) := labels t
+    match e with
+    | some e => let (c2, d2) := labels e; (c1 ++ c2, d1 + d2)
+    | none => (c1, d1)
+  | .whileS _ _ b => labels b
+  | .doS _ b _ => labels b
+  | .forS _ _ _ _ b => labels b
+  | _ => ([], 0)
+
+/-- Declares a variable or a parameter, the declaration with event `id` and key `key`: the variable
+of the table whose key it has, or else a new one (MODEL.md 3), decided before its ID is stored. `prior`
+is what the innermost lookup found of its name before it. -/
+def declare (env : Env) (id : Option Nat) (prior : Ref) (name : String) (c : Bool) (ty : Ty) (global : Bool)
+    (key : VarKey) : Except Err (Env × VarId) :=
+  -- [basic.scope.scope]/4: a second declaration of a name in a scope conflicts, except that a
+  -- variable may hide an enumeration's name (/2)
+  let conflicts := prior.decls.any fun i => match env.entity i with
+    | some v => !v.isType
+    | none => false
+  -- [basic.scope.block]/2: nor with a declaration of the parent scope of the substatement of a
+  -- `for` statement, its init-statement's, or of a function body, the parameters
+  if conflicts && prior.parent && env.guarded == some env.depth then
+    err env s!"redeclaration of '{name}' of the init-statement"
+  else if conflicts then err env s!"redeclaration of '{name}'"
+  else
+    let (env, x) := env.declareVar key
+    let v : VarInfo := { var := some x, const := c, ty := ty, global := global, level := env.level }
+    .ok (env.bind id v, x)
+
+
+/-- The type of a variable declared with an omitted array bound, from its initializer. -/
+def completeBound (env : Env) (d : VarDecl) : Except Err Ty :=
+  match d.ty, d.init with
+  | .array c et _, some i =>
+    let str := match i with
+      | .list [c] => strFor et c
+      | c => strFor et c
+    match str, i with
+    | some s, _ => pure (.array c et s.units.length)                 -- [dcl.init.string]/1
+    -- [dcl.init.aggr]/11: not an empty braced-init-list
+    | none, .list [] =>
+      if env.dialect.zeroLengthArray then pure (.array c et 0)
+      else err env "an array without a bound cannot be initialized with {}"
+    | none, .list cs => do pure (.array c et (← countInit 1000000 env et cs 0))
+    | none, .expr _ => err env "an array needs a braced initializer or a string literal"
+    | none, .desig .. => err env "internal: a designator"
+  -- [basic.def]/5: an object shall not be defined with an incomplete type
+  | _, _ => err env s!"the array '{d.name}' needs a bound or an initializer"
+
+def scalarOf : Ty → Ty
+  | .array _ t _ => scalarOf t
+  | t => t
+
+/-- The initialization of an object of type `ty` (not a reference) by an initializer, as
+writes to its subobjects, and whether it is zero-initialized first: by a braced list or a
+string literal ([dcl.init.aggr]/6, [dcl.init.string]/3). `direct` for `T x{...}`. -/
+def initFor (env : Env) (ty : Ty) (i : Init) (direct : Bool) : Except Err (Bool × Inits) :=
+  let isArray := match ty with | .array .. => true | _ => false
+  -- an object initialized as a whole by a constructor or a copy is not zeroed first
+  -- ([dcl.init.general]/9: value-initialization with a user-provided default constructor)
+  let wholeOrZeroed (inits : Inits) : Except Err (Bool × Inits) :=
+    match inits with
+    | [([], _)] => pure (false, inits)
+    | _ => pure (true, inits)
+  match i, isArray with
+  | .expr (.string _), true => do pure (true, ← initBraced 1000000 env ty [] [i])
+  | .expr _, true => err env "an array needs a braced initializer or a string literal"
+  | .expr e, false => do
+    let r ← elabExpr 100000 env e
+    pure (false, [([], ← convertTo env ty r)])
+  | .list [.expr e], false =>
+    if isScalarTy ty then do pure (true, ← initScalar 1000000 env ty [] e direct)
+    else do wholeOrZeroed (← initBraced 1000000 env ty [] [.expr e] direct)
+  | .list cs, _ => do wholeOrZeroed (← initBraced 1000000 env ty [] cs direct)
+  | .desig .., _ => err env "internal: a designator"
+
+/-- Direct-initialization by a parenthesized expression-list ([dcl.init.general]/16): a
+class by a constructor, or by copying an object of the class; a scalar from one expression
+(/16.9). -/
+def parenInit (env : Env) (ty : Ty) (i : Init) : Except Err (Bool × Inits) :=
+  match ty, i with
+  | .classT id, .list args =>
+    match env.cls? id with
+    | none => err env "the class is incomplete here"
+    | some ci => do
+      let same ← (match args with
+        | [.expr e] => do
+          let r ← elabExpr 100000 env e
+          if (rvalue r).ty == ty then pure (some (← copyFrom env id r true))
+          -- /16.6.2.1: from a derived class, the constructors
+          else if (env.baseSteps (rvalue r).ty ty).isSome then pure (some (← convertDirect env ty r))
+          else pure none
+        | _ => pure none : Except Err (Option TExpr))
+      match same with
+      | some v => pure (false, [([], v)])
+      | none =>
+        -- /16.6.2.2: a parenthesized aggregate initialization
+        if ci.aggregate then err env "a parenthesized aggregate initialization is not in the reference yet"
+        else do pure (false, ← classArgs 1000000 env ci args .direct [])
+  | .array .., _ => err env "a parenthesized aggregate initialization is not in the reference yet"
+  | _, .list [.expr e] => do pure (false, [([], ← convertDirect env ty (← elabExpr 100000 env e))])
+  | _, _ => err env "a scalar is initialized from one expression"
+
+/-- A declared variable, of key `key`: its variable, completed type, whether it is zeroed first, and the
+values written to it. A reference bound to a temporary comes with that temporary, an object with an
+ID of its own declared first, which persists for the lifetime of the reference ([class.temporary]/6). -/
+def elabVar (env : Env) (d : VarDecl) (global : Bool) (key : VarKey) :
+    Except Err (Env × VarId × Ty × Bool × Inits × Option (TempId × Ty × TExpr)) := do
+  match d.ty with
+  | .basic .void => err env s!"'{d.name}' has type void"
+  | .func .. => err env "function types are not objects"
+  | _ => pure ()
+  let ty ← if d.unknownBound then completeBound env d else pure d.ty
+  checkTy env ty
+  -- [basic.def]/5: an object is not defined with an incomplete type
+  match ty with
+  | .ref .. => pure ()
+  | _ =>
+    if !env.complete ty then return ← err env s!"'{d.name}' has an incomplete type"
+    -- [class.dtor]/14: the variable's destructor is invoked at the exit of its block, or at
+    -- termination for static storage duration, in the context of its construction
+    env.dtorCheck ty
+  -- [basic.scope.pdecl]/1: the name is in scope in its own initializer
+  let (env', id) ← declare (match d.id with | some i => env.past i | none => env) d.id d.prior d.name d.const ty global key
+  match ty with
+  | .ref c t =>
+    let direct (p : TExpr) : TExpr × Option (Ty × TExpr × (TExpr → TExpr)) := (p, none)
+    let bind (r0 : R) (list : Bool) : Except Err (TExpr × Option (Ty × TExpr × (TExpr → TExpr))) := do
+      -- [dcl.init.ref]/5: to the base class subobject, of a temporary materialized from a prvalue
+      let r ← if r0.bit.isNone && (c || !r0.const || r0.cat == .prvalue) then env'.asBase t r0 else pure r0
+      match ← bindRef env' c t r .variable with
+      | (_, some v) =>
+        if list && narrowing env' t r then err env "narrowing conversion in a braced initializer"
+        else pure (.intLit .int 0, some (t, v, fun x => .addr x))
+      | (p, none) =>
+        if r.cat != .xvalue then pure (direct p)
+        else
+          -- [class.temporary]/6: the temporary of which the reference binds a subobject
+          -- persists for the lifetime of the reference
+          match rootTemp r.e with
+          | some (tt, v, w) => pure (.intLit .int 0, some (tt, v, fun x => .addr (w x)))
+          | none => err env "extending the lifetime of this temporary is not in the reference yet"
+    -- [dcl.init.ref]/3: a reference needs an initializer; [dcl.init.list]/3 for braces
+    let bound ← (match d.init with
+      | none => err env s!"the reference '{d.name}' needs an initializer"
+      | some (.expr e) => do bind (← elabExpr 100000 env' e) false
+      | some (.list [.expr e]) => do bind (← elabExpr 100000 env' e) (!d.paren)
+      | some (.list _) =>
+        if d.paren then err env "a reference is initialized from one expression" else
+        match d.init with
+        | some (.list cs) =>
+        -- [dcl.init.list]/3.10: a prvalue, copy-list-initialized, to which the reference binds
+        if !c then err env "a reference to a non-const type cannot bind to a temporary"
+        else match t with
+          | .classT _ => do pure (.intLit .int 0, some (t, ← listValue 1000000 env' t cs false, fun x => .addr x))
+          | _ =>
+            if cs.isEmpty then pure (.intLit .int 0, some (t, zeroValue env' t, fun x => .addr x))
+            else err env "a reference is initialized from one expression"
+        | _ => err env "internal: an initializer"
+      | some (.desig ..) => err env "internal: a designator"
+      : Except Err (TExpr × Option (Ty × TExpr × (TExpr → TExpr))))
+    match bound with
+    | (p, none) => return (env', id, ty, false, [([], p)], none)
+    | (_, some (tt, v, w)) =>
+      let (env', tmp) := env'.newTemp
+      return (env', id, ty, false, [([], w (.var (.temp tmp) global))], some (tmp, tt, v))
+  | _ => pure ()
+  -- [expr.const.init]/6: potentially-constant, of const-qualified integral type
+  let constObj := match ty with
+    | .basic b => d.const && b.isInteger
+    | _ => false
+  match d.init with
+  | some i => do
+    let ienv := { env' with incomplete := if d.unknownBound then some id else none }
+    let (zero, inits) ← if d.paren then parenInit ienv ty i else initFor ienv ty i d.direct
+    -- a const integer variable or array with constant initializers is usable in constant
+    -- expressions ([expr.const])
+    let vals := inits.filterMap fun (p, e) => (constEval env'.target env'.consts e).map (p, ·)
+    let env' := if constObj && vals.length == inits.length
+      then { env' with consts := (id, ty, vals) :: env'.consts } else env'
+    pure (env', id, ty, zero, inits, none)
+  | none =>
+    -- [dcl.init.general]/6: default-initialization of a class calls its default constructor,
+    -- which must not be deleted ([class.default.ctor]/2)
+    if env.defaultDeleted ty then err env s!"the default constructor for '{d.name}' is deleted"
+    else
+      -- [dcl.init.general]/7: a const object needs a const-default-constructible type
+      let constElem := match ty with | .array c _ _ => c | _ => d.const
+      if constElem && !env.constDefault ty then err env s!"const variable '{d.name}' needs an initializer"
+      -- the default member initializers of its members and of theirs ([class.base.init]/9)
+      else do pure (env', id, ty, false, ← dmiInits env 1000 ty [], none)
+
+def elabVars (env : Env) (line : Nat) : List VarDecl → List TStmt → Except Err (Env × List TStmt)
+  | [], acc => .ok (env, acc.reverse)
+  | d :: ds, acc => do
+    if d.anon then
+      -- [class.union.anon]/1: an anonymous union variable, its members named as variables;
+      -- default-initialized ([class.base.init]/9)
+      let some u := (match d.ty with | .classT uid => env.cls? uid | _ => none) | err env "internal: an anonymous union"
+      -- the unnamed object the anonymous union defines, a variable whose key is its union's
+      let (env, id) := env.declareVar (.anon u.id)
+      -- the parser has checked that they do not conflict with the scope's declarations
+      let env := ((u.members.zipIdx.zip d.anonIds).foldl (fun env ((um, j), i) =>
+        env.bind (some i) { var := some id, const := um.const, ty := um.ty, global := false, level := env.level,
+                            bit := um.width, anonOf := some (u.id, j) }) env)
+      let inits ← dmiInits env 1000 d.ty []
+      elabVars env line ds (.decl line (.var id) d.ty false inits :: acc)
+    else
+    -- [basic.link]/7: a variable of block scope has no linkage; its key is its declaration
+    let some ev := d.id | err env "internal: a variable without the event of its declaration"
+    let (env, id, ty, zero, inits, tmp) ← elabVar env d false (.local ⟨ev⟩)
+    let acc := match tmp with
+      | some (tid, tty, v) => .decl line (.temp tid) tty false [([], v)] :: acc
+      | none => acc
+    elabVars env line ds (.decl line (.var id) ty zero inits :: acc)
+
+def bitsFor (n : Nat) : Nat := if n == 0 then 0 else Nat.log2 n + 1
+
+/-- An enum-specifier ([dcl.enum]): the values of the enumerators, the underlying type,
+the range of values, and the names it declares. -/
+def elabEnum (env : Env) (d : EnumDef) : Except Err Env := do
+  let t := env.target
+  let env := { env with line := d.line }
+  -- [dcl.enum]/2: the enum-base names an integral type
+  let base ← (match d.base with
+    | none => pure none
+    | some (.basic b) =>
+      if b.isInteger then pure (some b) else err env "the underlying type of an enumeration must be integral"
+    | some _ => err env "the underlying type of an enumeration must be integral" : Except Err (Option Basic))
+  -- [dcl.enum]/5: fixed if given, or if the enumeration is scoped (then `int`)
+  let fixed := d.isScoped || base.isSome
+  let u0 : Basic := base.getD .int
+  let fit (v : Int) : Except Err (Int × Basic) :=
+    if u0.represents t v then pure (v, u0)
+    else err env "the enumerator value does not fit the underlying type"
+  let wider : List Basic := [.int, .uint, .long, .ulong, .llong, .ullong]
+  -- Each enumerator's value and its type before the closing brace (/2, /5); earlier
+  -- enumerators are in scope with that type.
+  let rec go (env : Env) (prev : Option (Int × Basic)) (acc : List (String × Int)) :
+      List ((String × Option Expr) × Option Nat) → Except Err (List (String × Int))
+    | [] => pure acc.reverse
+    | ((n, init), eid) :: rest => do
+      if (acc.lookup n).isSome then return ← err env s!"duplicate enumerator '{n}'"
+      let (v, ty) ← (match init with
+        | some e => do
+          let r := rvalue (← elabExpr 100000 env e)
+          match intValue env r with
+          | none => err env "an enumerator value must be an integral constant expression"
+          | some (ev, b) =>
+            match constEval t env.consts ev with
+            | none => err env "an enumerator value must be an integral constant expression"
+            | some v => if fixed then fit v else pure (v, b)
+        | none =>
+          match prev with
+          | none => if fixed then pure (0, u0) else pure (0, .int)
+          | some (pv, pb) =>
+            if fixed then fit (pv + 1)
+            else if pb.represents t (pv + 1) then pure (pv + 1, pb)
+            -- an unspecified type that can hold the value: here the first of `wider`, or
+            -- in the Clang dialect the type of twice the width and the same signedness,
+            -- with the value wrapping when there is none
+            else if env.dialect.enumDoubleWidth then
+              let s := pb.isSigned t
+              let next : Option Basic := match pb.bits t with
+                | 8 => some (if s then .short else .ushort)
+                | 16 => some (if s then .int else .uint)
+                | 32 => some (if s then .long else .ulong)
+                | _ => none
+              match next with
+              | some b => pure (pv + 1, b)
+              | none => pure (convertInt t pb (pv + 1), pb)
+            else match wider.find? (·.represents t (pv + 1)) with
+              | some b => pure (pv + 1, b)
+              | none => err env "no integral type can represent the enumerator"
+        : Except Err (Int × Basic))
+      let info : VarInfo := { const := true, ty := .basic ty, global := false, enumerator := some v }
+      let env := match eid with
+        | some i => (env.past i).bind (some i) info
+        | none => env
+      go env (some (v, ty)) ((n, v) :: acc) rest
+  -- [dcl.enum]/6: in its enumerator-list an enumeration whose underlying type is fixed is complete,
+  -- one whose underlying type is not fixed incomplete: the log has its completion before the list
+  -- or after it
+  let provisional : List EnumInfo :=
+    if fixed then [{ id := d.id, isScoped := d.isScoped, fixed := true, underlying := u0, lo := u0.minVal t,
+                     hi := u0.maxVal t, enumerators := [] }] else []
+  let lenv := if fixed then env.past d.done else env
+  let vals ← go { lenv with enums := provisional ++ env.enums } none []
+    (d.enumerators.zip ((d.ids.map some) ++ List.replicate d.enumerators.length none))
+  -- /7 and /8: an empty list is as a single enumerator with value 0
+  let values := if vals.isEmpty then [0] else vals.map (·.2)
+  let mn := values.foldl min (values.headD 0)
+  let mx := values.foldl max (values.headD 0)
+  -- /7: implementation-defined; as Clang and GCC, the first of these that holds every value
+  let underlying ← (
+    if fixed then pure u0
+    else match (if mn < 0 then [Basic.int, .long, .llong] else [.uint, .ulong, .ullong]).find? fun b =>
+        b.represents t mn && b.represents t mx with
+      | some b => pure b
+      | none => err env "no integral type can represent all the enumerator values" : Except Err Basic)
+  -- /8: the values of the underlying type if fixed; else those of the narrowest bit-field
+  -- that holds every enumerator
+  let (lo, hi) : Int × Int :=
+    if fixed then (u0.minVal t, u0.maxVal t)
+    else if mn ≥ 0 then (0, 2 ^ (max 1 (bitsFor mx.toNat)) - 1)
+    else
+      let m := max (bitsFor mx.toNat) (bitsFor (-mn - 1).toNat)
+      (-(2 ^ m), 2 ^ m - 1)
+  let info : EnumInfo := { id := d.id, isScoped := d.isScoped, fixed := fixed, underlying := underlying,
+                           lo := lo, hi := hi, enumerators := vals }
+  let env := { env with enums := info :: env.enums }.past d.done
+  -- [basic.scope.scope]/4: a declaration conflicts with a variable, an enumerator or an
+  -- enumeration's name that the innermost lookup found before it
+  let bind (env : Env) (n : String) (id : Option Nat) (prior : Ref) (v : VarInfo) : Except Err Env :=
+    if prior.decls.any (env.entity · |>.isSome) then err env s!"redeclaration of '{n}'"
+    else pure (env.bind id v)
+  let ety : Ty := .enumT d.id
+  let env ← (if d.name == "" then pure env
+    else bind env d.name d.nameId d.namePrior { const := false, ty := ety, global := false, isType := true })
+  -- /12: unscoped enumerators are also declared in the enclosing scope
+  if d.isScoped then pure env
+  else ((vals.zip d.outerIds).zip (d.outerPriors ++ List.replicate vals.length {})).foldlM (fun env (((n, v), i), prior) =>
+    bind env n (some i) prior { const := true, ty := ety, global := false, enumerator := some v }) env
+
+/-- The entities of the members of class `d` as names denote them ([class.member.lookup]/3), by
+the events that declare them, once it is complete: its data members and the members of its
+anonymous union members ([class.union.anon]/1), with their places among the subobjects, and its
+member functions. Its static data members, as the variables they are ([class.static.general]/1,
+`staticEntity`), and the enumerators of its member enumerations ([class.mem.general]/5) are bound
+as they are declared, with what the complete class says of them. `anon u` gives the members of
+the anonymous union `u`. -/
+def classEntities (ci : ClassInfo) (d : ClassDef) (anon : ClassId → List MemberInfo) : List (Nat × VarInfo) :=
+  let own : VarInfo := { const := false, ty := .basic .void, global := false, owner := some ci.id }
+  -- `d.members` are the subobjects of the class, as `ci.members` is: the member at index `k` of one
+  -- is that of the other, and likewise the members of an anonymous union and their events
+  d.members.zipIdx.flatMap (fun (m, k) =>
+    if m.anon then
+      (m.anonIds.zip (match m.ty with | .classT u => (anon u).zipIdx | _ => [])).map fun (i, (um, j)) =>
+        (i, { own with const := um.const, ty := um.ty, memberOf := some ci.id, field := some (k, some j) })
+    else match m.id, ci.members[k]? with
+      | some i, some mi =>
+        [(i, { own with const := mi.const, ty := mi.ty, memberOf := some ci.id, bit := mi.width, access := mi.access,
+                        field := some (k, none) })]
+      | _, _ => []) ++
+  d.methods.filterMap (fun m => m.id.map fun i =>
+    (i, { own with ty := m.ret, memberOf := some ci.id, method := true }))
+
+/-- The access of the portion of a declaration after a declarator-id naming a member of class `cls`
+([basic.scope.class]/1): the private members of the class and of the classes it is nested in can
+be named ([class.access.nest]/1). Its names are bound to what the parser's lookup found, in those
+classes' scopes. -/
+def Env.inClass (env : Env) (cls : ClassId) : Env :=
+  let rec chain : Nat → ClassId → List ClassInfo
+    | 0, _ => []
+    | fuel + 1, c => match env.cls? c with
+      | some ci => ci :: ((ci.outer.map (chain fuel)).getD [])
+      | none => []
+  let cs := chain 1000 cls
+  { env with access := cs.map (·.id) ++ env.access }
+
+/-- After a class nested in another: what `Env.after` keeps, and the static data members and
+constants it defined. -/
+def Env.afterNested (outer inner : Env) : Env :=
+  { outer.after inner with consts := inner.consts, staticGlobals := inner.staticGlobals }
+
+/-- The members of a class in declaration order, with its nested classes and enumerations among
+them: each nested definition after as many data members as were declared before it. -/
+def classItems : List MemberDecl → List (Nat × NestedDef) → Nat → List (MemberDecl ⊕ NestedDef)
+  | ms, (p, n) :: ns, k =>
+    if p ≤ k then .inr n :: classItems ms ns k
+    else match ms with
+      | m :: ms' => .inl m :: classItems ms' ((p, n) :: ns) (k + 1)
+      | [] => .inr n :: classItems [] ns k
+  | ms, [], _ => ms.map .inl
+termination_by ms ns => ms.length + ns.length
+
+
+mutual
+/-- A class-specifier ([class.pre], [class.mem.general]) up to its closing brace: the members,
+its nested classes and enumerations, the layout, and the properties of the class that later
+rules ask about. Its default member initializers and member function bodies are complete-class
+contexts, elaborated by `elabDmis` and `elabClassMethods` once the outermost class enclosing it
+is complete ([class.mem.general]/10). -/
+def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
+  match fuel with
+  | 0 => err env "classes nested too deeply"
+  | fuel + 1 => do
+  let env := { env with line := d.line }
+  -- [basic.def.odr]/2: one definition in a translation unit
+  if (env.cls? d.id).isSome then return ← err env s!"redefinition of '{d.name}'"
+  -- [class.mem.general]/8: a member is not declared twice, static or not
+  let rec dupData (seen : List String) : List MemberDecl → Except Err Unit
+    | [] => pure ()
+    | m :: ms => if m.name != "" && seen.contains m.name then err { env with line := m.line } s!"duplicate member '{m.name}'"
+                 else dupData (m.name :: seen) ms
+  dupData [] d.members
+  let allData := d.members
+  -- [class.static.data]/2: not in a local or unnamed class
+  if allData.any (·.static) && (env.level > 0 || d.name == "") then
+    return ← err env "a local or unnamed class cannot have a static data member"
+  -- [class.derived.general]/2: the base class is a complete class
+  if let some (b, _) := d.base then
+    if (env.cls? b).isNone then return ← err env "the base class is incomplete here"
+  -- the members in declaration order, with the nested classes and enumerations among them; a name
+  -- in the member-specification denotes a member declared before it ([class.member.lookup]/3), its
+  -- member functions among them
+  -- analysis has reached the class-head: the start of the definition, which gives the base class
+  -- (`Env.view`), precedes the point ([class.derived.general]/2)
+  let ienv := match (Lookup.ClassRec.ofEvents d.id (Lookup.answer env.log (.cls d.id))).bind (·.defn) with
+    | some i => env.past i.val
+    | none => env
+  let ienv := d.methods.foldl (fun env m => env.bind m.id
+    { const := false, ty := m.ret, global := false, memberOf := some d.id, method := true, owner := some d.id }) ienv
+  let (env, others, staticInfos, fields) ←
+    elabItems fuel ienv d [] [] [] (classItems d.members d.nested 0)
+  -- the members: an unnamed bit-field is none ([class.bit]/2); an anonymous union member is one
+  let d := { d with members := d.members.filter fun m => !m.static && (m.name != "" || m.anon) }
+  -- [class.union.anon]/1: the members of an anonymous union member are named as members, so
+  -- [class.mem.general]/8 counts them
+  let anonNames : List (String × Ty × Bool) := d.members.flatMap fun m =>
+    if !m.anon then [] else match m.ty with
+      | .classT uid => ((env.cls? uid).map fun u => u.members.map fun um => (um.name, um.ty, um.const)).getD []
+      | _ => []
+  let rec dupAnon (seen : List String) : List String → Except Err Unit
+    | [] => pure ()
+    | n :: ns => if seen.contains n then err env s!"duplicate member '{n}'" else dupAnon (n :: seen) ns
+  dupAnon (allData.filterMap (fun m => if m.name == "" then none else some m.name) ++ d.methods.map (·.name) ++
+    others.map (·.1)) (anonNames.map (·.1))
+  -- the base class subobject is the first subobject ([class.derived.general]/2)
+  let d := { d with members := (match d.base with
+    | some (b, a) => [({ name := "", const := false, ty := .classT b, access := a, line := d.line, base := true } : MemberDecl)]
+    | none => []) ++ d.members }
+  let widths := (d.base.map fun _ => none).toList ++ (fields.filter (·.named)).map (·.width)
+  if d.isUnion then
+    -- [class.union.general]/4: no member of reference type
+    if d.members.any (fun m => match m.ty with | .ref .. => true | _ => false) then
+      return ← err env "a union with a member of reference type"
+    -- [class.union.anon]/4: at most one variant member with a default member initializer
+    if (d.members.filter (·.init.isSome)).length > 1 then
+      return ← err env "more than one member of the union has a default member initializer"
+    -- [I] a member of class type has trivial copy, assignment and destruction here
+    let rec elemCls : Ty → Option ClassId
+      | .array _ e _ => elemCls e
+      | .classT id => some id
+      | _ => none
+    if d.members.any fun m => match elemCls m.ty with
+        | some id => match env.cls? id with
+          | some c => !c.trivialCopy || !c.trivialDtor || c.dtorDeleted || c.dtorAccess != .pub ||
+              c.assigns.any (fun a => a.copy && !a.inlined && !a.deleted)
+          | none => false
+        | none => false then
+      return ← err env "a union member of a class with a non-trivial copy, assignment or destructor, or a deleted or non-public destructor, is not in the reference yet"
+  -- [basic.link]/8: each member function the class declares is a function of the table, decided
+  -- from its key before any ID naming it is stored (MODEL.md 3), in declaration order; the
+  -- implicitly declared ones follow (below)
+  let keyOf (m : MethodDef) : Lookup.Fun :=
+    if m.ctor then .ctor d.id (m.params.map (·.ty))
+    else if m.dtor then .dtor d.id
+    else .method d.id m.name (m.params.map (·.ty)) m.const m.refQual m.static false
+  let (env, userFns) := d.methods.foldl (fun (acc : Env × List Lookup.FunId) m =>
+    let (e, f) := acc.1.declareFun (keyOf m)
+    (e, acc.2 ++ [f])) (env, [])
+  let withFn := d.methods.zip userFns
+  -- member functions: [class.mem.general]/8, a member is not declared twice;
+  -- [basic.scope.scope]/6, a function does not share its name with a data member
+  -- [basic.scope.scope]/3, /4: two member functions of one name with the same parameter-type-list
+  -- correspond, and so declare the member twice ([class.mem.general]/8), unless both are non-static
+  -- and their object parameters do not correspond: their cv-qualifications differ, or both have
+  -- ref-qualifiers and these differ. Other declarations of the name are overloads.
+  let rec checkM (seen : List MethodInfo) : List (MethodDef × Lookup.FunId) → Except Err (List MethodInfo)
+    | [] => pure seen.reverse
+    | (m, f) :: ms => do
+      let env := { env with line := m.line }
+      if allData.any (·.name == m.name) then return ← err env s!"duplicate member '{m.name}'"
+      -- [class.static.mfct]/2 (note), [dcl.fct]/11: a static member function has no cv-qualifier
+      -- and no ref-qualifier
+      if m.static && m.const then return ← err env "a static member function cannot be const"
+      if m.static && m.refQual.isSome then return ← err env "a static member function cannot have a ref-qualifier"
+      if seen.any fun o => o.name == m.name && o.params == m.params.map (·.ty) &&
+          (o.static || m.static || (o.const == m.const && (o.refQual == m.refQual || o.refQual.isNone || m.refQual.isNone))) then
+        return ← err env s!"duplicate member '{m.name}'"
+      checkTy env m.ret
+      m.params.forM fun p => checkTy env p.ty
+      match m.ret with
+      | .array .. | .func .. => return ← err env "a function cannot return an array or a function"   -- [dcl.fct]/11
+      | _ => pure ()
+      if m.params.any (·.ty == .basic .void) then return ← err env "a parameter cannot have type void"
+      -- [dcl.fct.def.default]/1: only a special member function is explicitly defaulted
+      if m.defaulted then return ← err env s!"'{m.name}' is not a special member function and cannot be defaulted"
+      checkM ({ name := m.name, ret := m.ret, params := m.params.map (·.ty), const := m.const, access := m.access,
+                deleted := m.deleted, static := m.static, refQual := m.refQual, fn := f, id := m.id } :: seen) ms
+  let methods ← checkM [] (withFn.filter fun (m, _) => !m.ctor && !m.dtor && m.name != "operator=")
+  -- [class.dtor]/4: one destructor; /2: else one implicitly declared
+  let dtorDefs := d.methods.filter (·.dtor)
+  if dtorDefs.length > 1 then return ← err env "a destructor is declared twice"   -- [class.mem.general]/8
+  -- user-provided: not defaulted or deleted on its first declaration ([dcl.fct.def.default]/5)
+  let userDtor := dtorDefs.any fun m => !m.defaulted && !m.deleted
+  let dtorAccess := (dtorDefs.head?.map (·.access)).getD .pub
+  -- [class.dtor]/8: trivial if not user-provided and the members' are
+  let trivialDtor := !userDtor && d.members.all fun m => match scalarOf m.ty with
+    | .classT id => ((env.cls? id).map (·.trivialDtor)).getD true
+    | _ => true
+  -- constructors ([class.ctor]): those the class declares, each identified by its position
+  let cty : Ty := .classT d.id
+  let isCopyParams (ps : List Ty) : Bool := match ps with
+    | [.ref _ t] => t == cty
+    | _ => false
+  let userDefs := d.methods.filter (·.ctor)
+  let rec checkC (seen : List (List Ty)) : List MethodDef → Except Err Unit
+    | [] => pure ()
+    | m :: ms => do
+      let env := { env with line := m.line }
+      let ps := m.params.map (·.ty)
+      ps.forM (checkTy env ·)
+      if ps.any (· == .basic .void) then return ← err env "a parameter cannot have type void"
+      -- [class.mem.general]/8: a member is not declared twice
+      if seen.contains ps then return ← err env "a constructor is declared twice"
+      -- [class.copy.ctor]/5: a constructor whose only parameter is of its class type
+      if ps == [cty] then return ← err env "a constructor cannot take its own class by value"
+      -- [dcl.fct.def.default]/1: only a default or copy constructor is defaulted here
+      if m.defaulted && !ps.isEmpty && !isCopyParams ps then
+        return ← err env "only a default or copy constructor can be defaulted"
+      checkC (ps :: seen) ms
+  checkC [] userDefs
+  let userCtors := !userDefs.isEmpty
+  let ms : List MemberInfo := (d.members.zip widths).map fun (m, w) =>
+    { name := m.name, ty := m.ty, const := m.const || arrayConst m.ty, access := m.access, hasInit := m.init.isSome,
+      width := w, anon := m.anon, base := m.base }
+  let isRef (t : Ty) : Bool := match t with | .ref .. => true | _ => false
+  let elemCls (t : Ty) : Option ClassInfo := match scalarOf t with
+    | .classT id => env.cls? id
+    | _ => none
+  -- [class.prop]/2: the same access for every non-static data member, no reference member,
+  -- members of class type and base classes that are standard-layout, the non-static data members
+  -- and bit-fields of the class and its base classes all declared in one class, and no base class
+  -- of a type of the set M of the class
+  let own := ms.filter (!·.base)
+  let sameAccess := match own with
+    | [] => true
+    | m :: _ => own.all (·.access == m.access)
+  let baseInfos := (match d.base with | some (b, _) => env.view.chain 1000 b | none => []).filterMap env.cls?
+  let rec mset (fuel : Nat) (t : Ty) : List Ty :=
+    match fuel with
+    | 0 => []
+    | fuel + 1 =>
+      match t with
+      | .array _ e _ => e :: mset fuel e
+      | .classT id => match env.cls? id with
+        | some c =>
+          if c.isUnion then c.members.flatMap fun m => m.ty :: mset fuel m.ty
+          else match c.members.find? (!·.base) with
+            | some m => m.ty :: mset fuel m.ty
+            | none => []
+        | none => []
+      | _ => []
+  let mOfS := match own.head? with
+    | some m => m.ty :: mset 100 m.ty
+    | none => []
+  let standard := sameAccess && ms.all (fun m =>
+    !isRef m.ty && ((elemCls m.ty).map (·.layout.standardLayout)).getD true) &&
+    ((if fields.isEmpty then 0 else 1) + (baseInfos.filter (·.ownFields)).length ≤ 1) &&
+    !baseInfos.any (fun bi => mOfS.contains (.classT bi.id))
+  -- [dcl.init.aggr]/1: no user-declared constructors
+  let aggregate := !userCtors && ms.all (·.access == .pub)
+  -- [class.default.ctor]/2: members with a default member initializer do not count
+  -- for a union only a reference member would (/2.1, which [class.union.general]/4 excludes)
+  -- the context of the class's implicitly defined special member functions, for the subobject
+  -- `m` of class `mid`: `R` occurs in a member of the class, which initializes or assigns its base
+  -- class subobject ([class.access.base]/5, [class.protected]/1)
+  let senv (m : MemberInfo) (mid : ClassId) : Env :=
+    { env with access := d.id :: env.access, subobject := if m.base then some (mid, d.id) else none }
+  -- a subobject of class type whose default constructor overload resolution finds no usable
+  -- candidate for: none, deleted, or inaccessible from the defaulted constructor ([class.default.ctor]/2)
+  let defaultUnusable (m : MemberInfo) : Bool := match scalarOf m.ty with
+    | .classT id => match env.cls? id with
+      | some mci => mci.userCtors && match defaultCtor (senv m id) mci with
+        | .ok _ => false
+        | .error _ => true
+      | none => false
+    | _ => false
+  -- a subobject of class type whose destructor is deleted or inaccessible from the class's special
+  -- member functions ([class.default.ctor]/2, [class.copy.ctor]/10, [class.dtor]/7); variant members
+  -- are excluded (a union member's class has a public, not deleted destructor here)
+  let dtorUnusable (m : MemberInfo) : Bool := !m.anon && match scalarOf m.ty with
+    | .classT id => match (senv m id).dtorCheck m.ty with
+      | .ok _ => false
+      | .error _ => true
+    | _ => false
+  let subDtorUnusable := !d.isUnion && ms.any dtorUnusable
+  let implicitDefaultDeleted := !d.isUnion && (subDtorUnusable || ms.any fun m =>
+    !m.hasInit && (isRef m.ty || (m.const && !env.constDefault m.ty) || env.defaultDeleted m.ty || defaultUnusable m))
+  -- [class.copy.ctor]/11: trivial if the members' copy constructors are; /10: a defaulted copy
+  -- constructor is deleted if a subobject cannot be copied from an lvalue of its type, const if the
+  -- constructor's parameter refers to const (`pc`): no usable copy constructor, deleted or
+  -- inaccessible from the defaulted constructor
+  let memberTrivial (t : Ty) : Bool := match scalarOf t with
+    | .classT id => ((env.cls? id).map (·.trivialCopy)).getD true
+    | _ => true
+  let copyOkFor (pc : Bool) : Except Err Bool := do
+    let oks ← ms.mapM fun m => match scalarOf m.ty with
+      | .classT id => do
+        match copyFrom (senv m id) id { e := .intLit .int 0, ty := .classT id, cat := .lvalue, const := pc } true with
+        | .ok _ => pure true
+        | .error e => if isNotYet e then .error e else pure false
+      | _ => pure true
+    pure (oks.all id && !subDtorUnusable)
+  let membersCopyOk ← copyOkFor true
+  -- /7: the implicitly declared copy constructor takes `const X&` if each potentially constructed
+  -- subobject of a class type M (or array thereof) has a copy constructor whose first parameter is
+  -- of type `const M&`, else `X&`
+  let copyConst := ms.all fun m => match scalarOf m.ty with
+    | .classT id => ((env.cls? id).map fun c => c.ctors.any fun k => k.copy && k.params == [.ref true (.classT id)]).getD true
+    | _ => true
+  -- [class.dtor]/7: a defaulted destructor (implicitly declared or `= default`) is deleted by such a
+  -- subobject; /13, /14: a user-provided one calls the subobjects' destructors, which must be usable.
+  -- [I] Policy for CWG2999 and CWG3189: the rule of /7 for unions added by P3074R7 (deleted where the
+  -- default constructor is not trivial) is not applied; a union's destructor is never deleted here
+  let dtorDeleted := (dtorDefs.any (·.deleted)) || (!userDtor && subDtorUnusable)
+  if userDtor && subDtorUnusable then
+    return ← err env "the destructor of the class destroys a subobject whose destructor is deleted or inaccessible"
+  let membersTrivial := ms.all (memberTrivial ·.ty)
+  let userCopy := userDefs.find? fun m => isCopyParams (m.params.map (·.ty))
+  let trivialCopy := membersTrivial && (userCopy.map (·.defaulted)).getD true
+  -- assignment operators ([over.assign], [class.copy.assign]): those the class declares
+  let asgDefs := d.methods.filter (·.name == "operator=")
+  let isCopyParam (t : Ty) : Bool := match t with
+    | .ref _ t => t == cty
+    | t => t == cty
+  let rec checkA (seen : List (Ty × Bool × Option Bool)) : List MethodDef → Except Err Unit
+    | [] => pure ()
+    | m :: ms => do
+      let env := { env with line := m.line }
+      match m.params with
+      | [p] => do
+        checkTy env p.ty
+        checkTy env m.ret
+        match m.ret with
+        | .array .. | .func .. => return ← err env "a function cannot return an array or a function"   -- [dcl.fct]/11
+        | _ => pure ()
+        if p.ty == .basic .void then return ← err env "a parameter cannot have type void"
+        -- [basic.scope.scope]/3, /4, [class.mem.general]/8, as for the other member functions
+        if seen.any fun (t, c, rq) => t == p.ty && c == m.const && (rq == m.refQual || rq.isNone || m.refQual.isNone) then
+          return ← err env "an assignment operator is declared twice"
+        if m.defaulted && m.refQual.isSome then
+          return ← err env "a defaulted assignment operator with a ref-qualifier is not in the reference yet"
+        -- [dcl.fct.def.default]/2: a defaulted copy assignment operator has the type of the
+        -- implicit one, `X& (const X&)`, but for a parameter `X&`
+        if m.defaulted && !(m.ret == .ref false cty && !m.const && (p.ty == .ref true cty || p.ty == .ref false cty)) then
+          return ← err env "a defaulted assignment operator does not have the type of the implicitly declared one"
+        checkA ((p.ty, m.const, m.refQual) :: seen) ms
+      -- [over.assign]/1: a non-static member function with exactly one non-object parameter
+      | _ => err env "an assignment operator takes exactly one parameter"
+  checkA [] asgDefs
+  let userCopyAssign := asgDefs.any fun m => match m.params with | [p] => isCopyParam p.ty | _ => false
+  -- [class.copy.assign]/2: the implicitly declared copy assignment operator takes `const X&` if
+  -- each member of class type M (or array thereof) has a copy assignment operator taking
+  -- `const M&` or `M`, else `X&`
+  let constForm := d.members.all fun m => match scalarOf m.ty with
+    | .classT id => ((env.cls? id).map fun c => c.assigns.any fun a =>
+        a.copy && (a.param == .ref true (.classT id) || a.param == .classT id)).getD true
+    | _ => true
+  -- /7, /9: a defaulted copy (`pc`: its parameter refers to const) or move assignment operator
+  -- is deleted for a reference member, a const member of non-class type, or a member of class
+  -- type that overload resolution, from the function's context, finds no usable operator for;
+  -- it is trivial if every member's selected operator is
+  let memberAssign (move pc : Bool) (m : MemberDecl) : Except Err (Option Bool) :=
+    let aenv := { env with access := d.id :: env.access,
+                           subobject := if m.base then (d.base.map fun (b, _) => (b, d.id)) else none }
+    let mc := m.const || arrayConst m.ty
+    match m.ty with
+    | .ref .. => pure none
+    | t => match scalarOf t with
+      | .classT mid => match env.cls? mid with
+        | none => pure none
+        | some mci => do
+          let mt : Ty := .classT mid
+          let objR : R := { e := .intLit .int 0, ty := mt, cat := .lvalue, const := mc }
+          let argR : R := { e := .intLit .int 0, ty := mt, cat := if move then .xvalue else .lvalue,
+                            const := mc || (pc && !move) }
+          match ← selectAssign aenv mci objR (Arg.ofR aenv argR) with
+          | .ok (a, _) => pure (some a.inlined)
+          | .error _ => pure none
+      | _ => pure (if mc then none else some true)
+  let defaultedOp (move pc : Bool) : Except Err (Bool × Bool) := do
+    let rs ← d.members.mapM (memberAssign move pc)
+    pure (rs.any (·.isNone), rs.all (· == some true))
+  let (copyDel, copyTriv) ← defaultedOp false constForm
+  let (moveDel, moveTriv) ← defaultedOp true false
+  let userAssigns ← (withFn.filter (·.1.name == "operator=")).mapM fun (m, f) => do
+    let pt := (m.params.head?.map (·.ty)).getD cty
+    if m.defaulted then do
+      -- [dcl.fct.def.default]/2: `const X&` where the implicit one takes `X&` defines it as deleted
+      let pc := pt == .ref true cty
+      let (del, triv) ← defaultedOp false pc
+      pure ({ param := pt, ret := m.ret, access := m.access, copy := true, deleted := del || (pc && !constForm),
+              fn := f, inlined := triv } : AssignInfo)
+    else pure { param := pt, ret := m.ret, const := m.const, refQual := m.refQual, access := m.access, deleted := m.deleted,
+                copy := isCopyParam pt, user := !m.deleted, fn := f, inlined := m.deleted }
+  -- /2: implicitly declared if the class declares no copy assignment operator; /4: the move
+  -- assignment operator if it declares no copy constructor, copy assignment operator or
+  -- destructor (nor move constructor or move assignment operator, which need `X&&`)
+  let implicitCopyA : List AssignInfo := if userCopyAssign then [] else
+    [{ param := .ref constForm cty, ret := .ref false cty, copy := true, deleted := copyDel, inlined := copyTriv }]
+  let implicitMoveA : List AssignInfo :=
+    if (userDefs.any fun m => isCopyParams (m.params.map (·.ty))) || userCopyAssign || !dtorDefs.isEmpty then []
+    else [{ param := cty, ret := .ref false cty, move := true, deleted := moveDel, inlined := moveTriv }]
+  -- a defaulted copy constructor taking `const X&` where the implicit one takes `X&` is deleted
+  -- ([dcl.fct.def.default]/2); otherwise as /10 says for its parameter
+  let copyDeleted (pc : Bool) : Except Err Bool :=
+    if pc then pure (!copyConst || !membersCopyOk) else do pure !(← copyOkFor false)
+  let userInfos : List CtorInfo ← (withFn.filter (·.1.ctor)).mapM fun (m, f) => do
+    let ps := m.params.map (·.ty)
+    let del ← if !m.defaulted then pure false else if ps.isEmpty then pure implicitDefaultDeleted
+      else copyDeleted (match ps with | [Ty.ref c _] => c | _ => true)
+    pure { params := ps, explicit := m.explicit, access := m.access, copy := isCopyParams ps,
+           deleted := m.deleted || del,
+           fn := f, inlined := if m.defaulted then ps.isEmpty || trivialCopy else m.deleted
+           user := !m.defaulted && !m.deleted }
+  -- [class.default.ctor]/1, [class.copy.ctor]/6, /7: the implicitly declared ones
+  let implicitDefault : List CtorInfo := if userCtors then [] else [{ params := [], deleted := implicitDefaultDeleted }]
+  let implicitCopy : List CtorInfo ← if userCopy.isSome then pure [] else do
+    pure [{ params := [.ref copyConst cty], copy := true, inlined := trivialCopy, deleted := ← copyDeleted copyConst }]
+  -- [basic.link]/8: the implicitly declared ones are functions of the table too, after those the
+  -- class declares: the default and copy constructors, the copy and move assignment operators and
+  -- the destructor
+  let declareAll {α : Type} (env : Env) (xs : List α) (key : α → Lookup.Fun) (set : α → Lookup.FunId → α) : Env × List α :=
+    xs.foldl (fun (acc : Env × List α) x => let (e, f) := acc.1.declareFun (key x); (e, acc.2 ++ [set x f])) (env, [])
+  let (env, implicitDefault) := declareAll env implicitDefault (fun c => .ctor d.id c.params) fun c f => { c with fn := f }
+  let (env, implicitCopy) := declareAll env implicitCopy (fun c => .ctor d.id c.params) fun c f => { c with fn := f }
+  let akey (a : AssignInfo) : Lookup.Fun := .method d.id "operator=" [a.param] false none false a.move
+  let (env, implicitCopyA) := declareAll env implicitCopyA akey fun a f => { a with fn := f }
+  let (env, implicitMoveA) := declareAll env implicitMoveA akey fun a f => { a with fn := f }
+  let (env, dtorFn) := match (withFn.find? (·.1.dtor)) with
+    | some (_, f) => (env, f)
+    | none => env.declareFun (.dtor d.id)
+  let assigns := userAssigns ++ implicitCopyA ++ implicitMoveA
+  let ctors := userInfos ++ implicitDefault ++ implicitCopy
+  let defaultCtor? := ctors.find? (·.params.isEmpty)
+  let defaultDeleted := match defaultCtor? with
+    | some c => c.deleted
+    | none => true
+  let userDefault := (defaultCtor?.map (·.user)).getD false
+  -- [I] POD for the purpose of layout (Itanium C++ ABI), as on arm64 Darwin: no base class, no
+  -- user-provided constructor, copy assignment operator or destructor, no default member
+  -- initializer, no member of reference type or of a class type that is not POD for layout, and
+  -- non-static data members of one access. A class that is not POD lends its tail padding to the
+  -- members of a class derived from it (`classLayout`)
+  let pod := d.base.isNone && !userInfos.any (·.user) && !userAssigns.any (fun a => a.copy && a.user) && !userDtor &&
+    !ms.any (·.hasInit) && sameAccess && ms.all fun m => !isRef m.ty && ((elemCls m.ty).map (·.layout.pod)).getD true
+  let layout := if d.isUnion then { unionLayout env.target env.layouts d.id fields standard with pod := pod }
+    else classLayout env.target env.layouts d.id fields standard (d.base.map (·.1)) pod
+  let info : ClassInfo :=
+    { id := d.id, name := d.name, members := ms, methods := methods, ctors := ctors, statics := staticInfos
+      outer := d.outer
+      userCtors := userCtors, userDefault := userDefault, trivialCopy := trivialCopy
+      userDtor := userDtor, trivialDtor := trivialDtor, dtorDeleted := dtorDeleted, dtorAccess := dtorAccess, dtor := dtorFn
+      layout := layout, base := d.base, ownFields := !fields.isEmpty
+      aggregate := aggregate
+      defaultDeleted := defaultDeleted
+      -- [dcl.init.general]/7: default-initialization calls a user-provided constructor, or
+      -- each member has a default member initializer or a const-default-constructible type;
+      -- for a union with members, exactly one has a default member initializer
+      constDefault := userDefault ||
+        (if d.isUnion then ms.isEmpty || (ms.filter (·.hasInit)).length == 1
+         else ms.all fun m => m.hasInit || env.constDefault m.ty)
+      isUnion := d.isUnion
+      -- [class.default.ctor]/3: not user-provided nor deleted, no default member initializer,
+      -- and the members' trivial
+      trivialDefault := !userDefault && !defaultDeleted && (defaultCtor?.map (·.inlined)).getD false &&
+        ms.all fun m => !m.hasInit && match scalarOf m.ty with
+          | .classT id => ((env.cls? id).map (·.trivialDefault)).getD false
+          | _ => true
+      assigns := assigns
+      -- [dcl.init.aggr]/6: for a union, only the member with a default member initializer or the first
+      emptyListOk := if aggregate then
+          (if d.isUnion then (match ms.find? (·.hasInit), ms.head? with
+            | some _, _ => true
+            | none, some m => env.emptyListOk m.ty
+            | none, none => true)
+           else ms.all (fun m => m.hasInit || env.emptyListOk m.ty))
+        else !defaultDeleted }
+  -- complete at its closing brace ([class.mem.general]/8): its members are bound as such
+  let env := { env with classes := info :: env.classes }.past d.done
+  let env := (classEntities info d fun u => ((env.cls? u).map (·.members)).getD []).foldl
+    (fun env (i, v) => env.bind (some i) v) env
+  -- a copy constructor that is not trivial and not deleted, implicitly declared or defaulted,
+  -- copies member by member ([class.copy.ctor]/15): each such function has a definition of its own
+  let copyDef (env : Env) (c : CtorInfo) : Except Err Env := do
+    -- the parameter, `X&` or `const X&`, names the object copied from ([class.copy.ctor]/15): a
+    -- variable no event declares, keyed by its function and position
+    let (env, pid) := env.declareVar (.param c.fn 0)
+    let pc := match c.params with | [Ty.ref k _] => k | _ => true
+    let src : TExpr := .deref (.load (.ptr pc cty) (.var (.var pid) false))
+    let rec copyElem (cenv : Env) (fuel : Nat) (t : Ty) (x : TExpr) (path : List Nat) : Except Err Inits :=
+      match fuel with
+      | 0 => err env "objects nested too deeply"
+      | fuel + 1 =>
+        match t with
+        | .ref c rt => pure [(path, .load (.ptr c rt) x)]
+        | .classT m => do pure [(path, ← copyFrom cenv m { e := x, ty := t, cat := .lvalue, const := pc } true)]
+        | .array _ et n => (List.range n).flatMapM fun i =>
+            copyElem cenv fuel et (.deref (.index et false (.decay x) (.intLit .long (Int.ofNat i)))) (path ++ [i])
+        | t => pure [(path, .load t x)]
+    -- in the context of the class, which copies its base class subobject
+    let inits ← ms.zipIdx.flatMapM fun (m, k) =>
+      copyElem (senv m (match scalarOf m.ty with | .classT id => id | _ => d.id)) 100 m.ty (.member d.id k src) [k]
+    let tf : TFun := { fn := c.fn, ret := .basic .void, params := [(pid, .ref pc cty)],
+                       body := [], line := d.line, inits := inits }
+    pure { env with methods := tf :: env.methods, defined := tf.fn :: env.defined }
+  let env ← (ctors.filter fun c => !c.user && !c.inlined && !c.deleted).foldlM copyDef env
+  -- a copy or move assignment operator that is not trivial and not deleted, implicitly
+  -- declared or defaulted, assigns member by member in declaration order, each subobject as its
+  -- type does: by the member's selected operator for a class, element by element for an
+  -- array, by the built-in operator for a scalar; it returns `*this` ([class.copy.assign]/12, /13)
+  let synth (env : Env) (a : AssignInfo) : Except Err Env := do
+    -- its parameter, keyed by its function and position ([class.copy.assign]/12)
+    let (env, pid) := env.declareVar (.param a.fn 0)
+    let pc := match a.param with | .ref c _ => c | _ => false
+    let src : TExpr := .deref (.load (.ptr pc cty) (.var (.var pid) false))
+    let self : TExpr := .deref .thisPtr
+    let rec elemAssign (aenv : Env) (fuel : Nat) (t : Ty) (dst sx : TExpr) (dc sc : Bool) : Except Err (List TExpr) :=
+      match fuel with
+      | 0 => err env "objects nested too deeply"
+      | fuel + 1 =>
+        match t with
+        | .classT mid => match env.cls? mid with
+          | none => err env "internal: the class of a member"
+          | some mci => do
+            match ← selectAssign aenv mci { e := dst, ty := t, cat := .lvalue, const := dc }
+                (Arg.ofR aenv { e := sx, ty := t, cat := if a.move then .xvalue else .lvalue, const := sc }) with
+            | .ok (_, r) => pure [r.e]
+            | .error e => err env e
+        | .array _ et n => (List.range n).flatMapM fun i =>
+            let atI (x : TExpr) := TExpr.deref (.index et false (.decay x) (.intLit .long (Int.ofNat i)))
+            elemAssign aenv fuel et (atI dst) (atI sx) dc sc
+        | t => pure [.assign t dst (.load t sx)]
+    -- in the context of the class, which assigns its base class subobject
+    let es ← d.members.zipIdx.flatMapM fun (m, k) =>
+      let mc := m.const || arrayConst m.ty
+      let aenv := { env with access := d.id :: env.access, this? := some (d.id, false),
+                             subobject := if m.base then (d.base.map fun (b, _) => (b, d.id)) else none }
+      elemAssign aenv 100 m.ty (.member d.id k self) (.member d.id k src) mc (mc || pc)
+    let tf : TFun := { fn := a.fn, ret := .ref false cty, params := [(pid, .ref pc cty)],
+                       body := es.map (TStmt.expr d.line ·) ++ [.ret d.line (some .thisPtr)], line := d.line }
+    pure { env with methods := tf :: env.methods, defined := tf.fn :: env.defined }
+  (assigns.filter fun a => !a.user && !a.deleted && !a.inlined).foldlM synth env
+
+/-- A static data member as names denote it: the variable it is ([class.static.general]/1). -/
+def staticEntity (si : StaticInfo) (cls : ClassId) : VarInfo :=
+  { var := some si.id, const := si.const, ty := si.ty, global := true, access := si.access, owner := some cls }
+
+/-- The members of class `d` in declaration order, with the nested classes and enumerations it
+defines among them ([class.mem.general]): a non-static data member has a complete type (/20); a
+static data member's initializer is elaborated where it is ([class.static.data]); a nested class
+is complete at its closing brace (/11), its members having the access of members of this class
+([class.access.nest]/1); the enumerators of a member enumeration are members (/5). `scope` is the
+members are bound as they are declared, so that the initializers of static data members and of
+enumerators, which are not complete-class contexts, and the widths of bit-fields, find those before
+them ([class.member.lookup]/3). Returns the enumerators and the static data members. -/
+def elabItems (fuel : Nat) (env : Env) (d : ClassDef)
+    (others : List (String × VarInfo × Access)) (acc : List StaticInfo) (fields : List Field) :
+    List (MemberDecl ⊕ NestedDef) → Except Err (Env × List (String × VarInfo × Access) × List StaticInfo × List Field)
+  | [] => pure (env, others.reverse, acc.reverse, fields.reverse)
+  | item :: rest =>
+  match fuel with
+  | 0 => err env "class too long"
+  | fuel + 1 =>
+  match item with
+  | .inr (.cls nd) => do
+    let nenv ← elabClass fuel { env with access := d.id :: env.access } nd
+    elabItems fuel (env.afterNested nenv) d others acc fields rest
+  | .inr (.enm ed a) => do
+    let eenv ← elabEnum { env with access := d.id :: env.access } ed
+    let new : List (String × VarInfo) := if ed.isScoped then [] else
+      (((eenv.enums.find? (·.id == ed.id)).map (·.enumerators)).getD []).map fun (n, v) =>
+        (n, { const := true, ty := .enumT ed.id, global := false, enumerator := some v })
+    -- [class.mem.general]/8: a member is not declared twice
+    match new.find? fun (n, _) => d.members.any (·.name == n) || d.methods.any (·.name == n) || others.any (·.1 == n) with
+    | some (n, _) => err env s!"duplicate member '{n}'"
+    | none =>
+      let eenv := (new.zip ed.outerIds).foldl (fun env ((_, v), i) => env.bind (some i) { v with access := a, owner := some d.id }) eenv
+      elabItems fuel { env.after eenv with consts := eenv.consts } d
+        ((new.map fun (n, v) => (n, v, a)).reverse ++ others) acc fields rest
+  | .inl m =>
+    if !m.static then do
+      let env := { env with line := m.line }
+      checkTy env m.ty
+      -- [class.mem.general]/20: a non-static data member does not have an incomplete type
+      match m.ty with
+      | .ref .. => pure ()
+      | t => if !env.complete t then return ← err env s!"the member '{m.name}' has an incomplete type"
+      -- bound as a member from its declaration on ([basic.scope.pdecl]/1)
+      let member (w : Option Nat) : VarInfo :=
+        { const := m.const || arrayConst m.ty, ty := m.ty, global := false, memberOf := some d.id, bit := w,
+          owner := some d.id }
+      match m.width with
+      | none =>
+        let env := if m.anon then env else env.bind m.id (member none)
+        elabItems fuel env d others acc ({ ty := m.ty } :: fields) rest
+      | some we => do
+        -- [class.bit]/1: of integral or enumeration type, its width an integral constant
+        -- expression, evaluated in the class scope as declared so far
+        let underlying : Option Basic := match m.ty with
+          | .basic b => if b.isInteger then some b else none
+          | .enumT id => (env.enum? id).map (·.underlying)
+          | _ => none
+        let some ub := underlying | return ← err env s!"the bit-field '{m.name}' has a type that is not integral or an enumeration"
+        let wenv := { env with access := d.id :: env.access }
+        let r := rvalue (← elabExpr 100000 wenv we)
+        let w ← match intValue wenv r with
+          | none => err env "the width of a bit-field must be an integral constant expression"
+          | some (ev, _) => match constEval env.target env.consts ev with
+            | none => err env "the width of a bit-field must be an integral constant expression"
+            | some v => pure v
+        if w < 0 then return ← err env "the width of a bit-field is negative"
+        -- /2: only an unnamed bit-field may have width zero, and it is not cv-qualified
+        if w == 0 && m.name != "" then return ← err env s!"the bit-field '{m.name}' has width zero"
+        if m.name == "" && m.const then return ← err env "an unnamed bit-field with a const-qualified type"
+        if w.toNat > ub.bits env.target then
+          return ← err env "a bit-field wider than its type is not in the reference yet"
+        elabItems fuel (env.bind m.id (member (some w.toNat))) d others acc ({ ty := m.ty, width := some w.toNat, named := m.name != "" } :: fields) rest
+    else do
+      -- /3: a declaration that is not inline is not a definition and may have an incomplete type;
+      -- /4: a const one of integral or enumeration type may have an initializer whose clauses are
+      -- constant expressions; an inline one is a definition and may have one. Initializers are
+      -- elaborated here, in the class scope as declared so far, with the class incomplete.
+      let senv := { env with line := m.line, access := d.id :: env.access, incomplete := none }
+      checkTy senv m.ty
+      if m.ty == .basic .void then return ← err senv s!"'{m.name}' has type void"
+      let integral := match m.ty with
+        | .basic b => b.isInteger
+        | .enumT _ => true
+        | _ => false
+      let vd : VarDecl := { name := m.name, const := m.const, ty := m.ty, init := m.init, direct := m.direct, id := m.id }
+      if m.inline || m.init.isSome then
+        if !m.inline && !(m.const && integral) then
+          return ← err senv s!"the static data member '{m.name}' is initialized in its class but is neither inline nor a const integral"
+        -- [basic.link]/5, /8: a static data member is the variable of its class and name
+        let (senv', id, ty, zero, inits, tmp) ← elabVar senv vd true (.member d.id m.name)
+        if !m.inline && !(senv'.consts.any (·.1 == id)) then
+          return ← err senv s!"the initializer of '{m.name}' is not a constant expression"   -- /4
+        let _ := zero   -- a variable with static storage duration is zero-initialized anyway
+        let g : TGlobal := { id := .var id, ty := ty, line := m.line, inits := inits }
+        let gs := match tmp with
+          | some (tid, tty, v) => [g, { id := .temp tid, ty := tty, inits := [([], v)], line := m.line }]
+          | none => [g]
+        let si : StaticInfo := { name := m.name, ty := ty, const := m.const || arrayConst ty, access := m.access, id := id,
+                                 inline := m.inline, hasInit := !m.inline }
+        let env := { env.after senv' with consts := senv'.consts, staticGlobals := gs ++ env.staticGlobals }
+        elabItems fuel (env.bind m.id (staticEntity si d.id)) d others (si :: acc) fields rest
+      else
+        -- a declaration only: the variable of its key, which its definition declares again
+        -- ([class.static.data]/3, [basic.link]/8)
+        let (env, id) := env.declareVar (.member d.id m.name)
+        let si : StaticInfo := { name := m.name, ty := m.ty, const := m.const || arrayConst m.ty, access := m.access, id := id }
+        elabItems fuel (env.bind m.id (staticEntity si d.id)) d others (si :: acc) fields rest
+
+end
+
+/-- The default member initializers of class `d` and of the classes nested in it, in declaration
+order with a nested class's at its place among the members: complete-class contexts of every
+class enclosing them ([class.mem.general]/10), elaborated once the outermost is complete, in the
+class scope with those of the enclosing classes, with `this` pointing to the object being
+initialized ([expr.prim.this]/5). A default member initializer used before it is elaborated is
+ill-formed (`dmiInits`, policy for CWG 2335). `env` is the environment outside the outermost class. -/
+def elabDmis (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
+  match fuel with
+  | 0 => err env "classes nested too deeply"
+  | fuel + 1 => do
+  let rec go (env : Env) (k : Nat) : List (MemberDecl ⊕ NestedDef) → Except Err Env
+    | [] => pure env
+    | .inr (.cls nd) :: rest => do go (← elabDmis fuel env nd) k rest
+    | .inr (.enm ..) :: rest => go env k rest
+    | .inl m :: rest =>
+      if m.static || (m.name == "" && !m.anon) then go env k rest else
+      match m.init with
+      | none => go env (k + 1) rest
+      | some i => do
+        let some ci := env.cls? d.id | err env "internal: the class"
+        let cenv := env.inClass d.id
+        let denv := { env with point := m.initPoint, this? := some (d.id, false),
+                               access := cenv.access, level := env.level + 1, line := m.line,
+                               inReturn := false, unevaluated := false, incomplete := none }
+        let inits ← match m.ty with
+          | .ref c t => do
+            let e ← (match i with
+              | .expr e => pure e
+              | .list [.expr e] => pure e
+              | _ => err denv "a reference is initialized from one expression" : Except Err Expr)
+            -- [class.base.init]/13: binding to a temporary, or to a subobject of one, is
+            -- ill-formed where the initializer is used
+            let r ← elabExpr 100000 denv e
+            match ← bindRef denv c t r .variable with
+            | (p, none) => pure (if r.cat == .xvalue then none else some [([], p)])
+            | (_, some _) => pure none
+          | t => do
+            let (zero, inits) ← initFor denv t i m.direct
+            pure (some (if zero then ([], TExpr.zero t) :: inits else inits))
+        let ci' := { ci with members := ci.members.zipIdx.map fun (mi, j) =>
+          if j == k then { mi with dmi := some (inits.getD []), dmiTemp := inits.isNone } else mi }
+        go { env with classes := env.classes.map fun c => if c.id == d.id then ci' else c } (k + 1) rest
+  -- the base class subobject is member 0
+  go env (if d.base.isSome then 1 else 0) (classItems d.members d.nested 0)
+
+/-- The value of a case label: a converted constant expression of the adjusted type of
+the switch condition ([stmt.switch]/2), so it must fit that type. -/
+def caseValue (env : Env) (p : Basic) (e : Expr) : Except Err Int := do
+  let r ← elabExpr 100000 env e
+  -- for a condition of scoped enumeration type the constant has that type, unconverted
+  let (ev, _) ← (match env.switchEnum with
+    | some id => if (rvalue r).ty == .enumT id then pure ((rvalue r).e, p)
+                 else err env "the case value does not have the type of the switch condition"
+    | none => asInt env r : Except Err (TExpr × Basic))
+  match constEval env.target env.consts ev with
+  | none => err env "a case label must be a constant expression"
+  | some v =>
+    if p.represents env.target v then pure v
+    else err env "the case value does not fit the type of the switch condition"
+
+/-- The member `k` of the object, of type `ty`, direct-initialized by a mem-initializer
+([class.base.init]/7) with an expression-list (`paren`) or a braced-init-list. The object
+is not zeroed first, so a value-initialization writes its zeros. -/
+def memberInit (env : Env) (k : Nat) (ty : Ty) (args : List Init) (paren : Bool) : Except Err Inits :=
+  let path := [k]
+  let zeroed (inits : Inits) : Inits :=
+    match inits with
+    | [(p, _)] => if p == path then inits else (path, .zero ty) :: inits
+    | _ => (path, .zero ty) :: inits
+  match ty with
+  | .ref c t =>
+    match args with
+    | [.expr e] | [.list [.expr e]] => do
+      let (p, _) ← bindRef env c t (← elabExpr 100000 env e) .memInit
+      pure [(path, p)]
+    | _ => err env "a reference is initialized from one expression"
+  | .classT id =>
+    match env.cls? id with
+    | none => err env "the class is incomplete here"
+    | some ci =>
+      if !paren then do pure (zeroed (← initBraced 1000000 env ty path args true))
+      else match args with
+        | [] =>
+          -- [dcl.init.general]/9: value-initialization
+          if ci.defaultDeleted then err env "the default constructor of the class is deleted"
+          else do pure (zeroed (← dmiInits env 1000 ty path))
+        | _ => do
+          let (zero, inits) ← parenInit env ty (.list args)
+          pure ((if zero then [(path, .zero ty)] else []) ++ inits.map fun (q, e) => (path ++ q, e))
+  | .array .. =>
+    if !paren then do pure ((path, .zero ty) :: (← initBraced 1000000 env ty path args true))
+    else if args.isEmpty then pure [(path, .zero ty)]
+    else err env "a parenthesized aggregate initialization is not in the reference yet"
+  | _ =>
+    if !paren then do
+      match ← initBraced 1000000 env ty path args true with
+      | [] => pure [(path, zeroValue env ty)]
+      | inits => pure inits
+    else match args with
+      | [] => pure [(path, zeroValue env ty)]
+      | [.expr e] => do pure [(path, ← convertDirect env ty (← elabExpr 100000 env e))]
+      | _ => err env "a scalar is initialized from one expression"
+
+/-- A constructor's initializations of its object before its body ([class.base.init]): by a
+target constructor if it delegates (/6), else member by member in declaration order (/15),
+by its mem-initializer, else its default member initializer, else default-initialization
+(/9). -/
+def ctorInitsOf (env : Env) (ci : ClassInfo) (mis : List MemInit) : Except Err Inits := do
+  -- [class.base.init]/2, /6: a mem-initializer-id that names a type names the class itself, for a
+  -- delegating constructor, or its direct base class
+  let named (mi : MemInit) : Bool := mi.ty == some (.classT ci.id)
+  let isBase (mi : MemInit) : Bool := match ci.base, mi.ty with
+    | some (b, _), some t => t == .classT b
+    | _, _ => false
+  -- /2: a mem-initializer-id that is not a type names the entity of the declarations its lookup
+  -- found (`MemInit.ref`): a non-static data member of the class itself, its index among the
+  -- subobjects
+  let fieldOf (mi : MemInit) : Option Nat :=
+    if mi.ty.isSome then none
+    else (env.bound mi.ref).bind fun v =>
+      if v.memberOf == some ci.id then match v.field with
+        | some (k, none) => some k
+        | _ => none
+      else none
+  match mis with
+  | [mi] =>
+    if named mi then
+      let env := { env with line := mi.line }
+      -- the target constructor, by overload resolution: a direct-initialization
+      if mi.paren then return ← classArgs 1000000 env ci mi.init .direct []
+      else return ← initBraced 1000000 env (.classT ci.id) [] mi.init true
+  | _ => pure ()
+  -- [class.base.init]/14: a non-delegating constructor potentially invokes the destructor of each
+  -- subobject of class type (the base class subobject's for `*this`, [class.protected]/1)
+  for m in ci.members do
+    if !m.anon then
+      let senv : Env := { env with subobject := if m.base then (ci.base.map fun (b, _) => (b, ci.id)) else none }
+      senv.dtorCheck m.ty
+  for mi in mis do
+    let env := { env with line := mi.line }
+    -- /6: a delegating mem-initializer is the only one
+    if named mi then return ← err env "a delegating constructor has no other mem-initializer"
+    -- /2: it names a direct non-static data member or the direct base class; /5: once
+    match mi.ty with
+    | some _ =>
+      if !isBase mi then return ← err env s!"'{mi.name}' is not a direct base class of the class"
+      if (mis.filter isBase).length > 1 then return ← err env "the base class is initialized twice"
+    | none =>
+      if (fieldOf mi).isNone then
+        -- [class.union.anon]/1: a member of an anonymous union member is a variant member of the
+        -- class, which a mem-initializer can initialize
+        if (env.bound mi.ref).any (fun v => v.memberOf == some ci.id && (v.field.bind (·.2)).isSome) then
+          return ← err env s!"a mem-initializer for the member '{mi.name}' of an anonymous union is not in the reference yet"
+        return ← err env s!"'{mi.name}' is not a member of the class"
+      if (mis.filter fun o => o.ty.isNone && o.name == mi.name).length > 1 then
+        return ← err env s!"the member '{mi.name}' is initialized twice"
+  ci.members.zipIdx.flatMapM fun (m, k) =>
+    match (if m.base then mis.find? isBase else mis.find? fun mi => fieldOf mi == some k) with
+    | some mi =>
+      -- the base class subobject is initialized by this constructor of the derived class
+      let sub := if m.base then ci.base.map fun (b, _) => (b, ci.id) else none
+      memberInit { env with line := mi.line, subobject := sub } k m.ty mi.init mi.paren
+    | none =>
+      -- [dcl.init.general]/9: not a reference; /7: a const object of a type that is
+      -- const-default-constructible
+      match m.ty with
+      | .ref .. => if m.hasInit then dmiInits.memberDefault env 1000 ci [] k
+                   else err env s!"the reference member '{m.name}' is not initialized"
+      | _ =>
+        if !m.hasInit && m.const && !env.constDefault m.ty then err env s!"the const member '{m.name}' is not initialized"
+        else dmiInits.memberDefault env 1000 ci [] k
+
+/-- The parameters of a function declaration, from position `k`, declared in its function parameter
+scope ([basic.scope.param]): for the definition of function `fn`, all of them, variables
+([basic.pre]/7), a named one keyed by the event of its declaration, an unnamed one by `fn` and its
+position ([dcl.fct]/20: it is still a parameter of the definition); for another declaration
+(`fn` none), the named ones, which a default argument may name in an unevaluated operand. -/
+def bindParams (e : Env) (fn : Option Lookup.FunId) (k : Nat) (acc : List (VarId × Ty)) :
+    List Param → Except Err (Env × List (VarId × Ty))
+  | [] => .ok (e, acc.reverse)
+  | p :: ps => do
+    if p.ty == .basic .void then err e "a parameter cannot have type void"
+    -- [basic.scope.scope]/4: two parameters of one clause do not have one name
+    if p.name != "" && ps.any (·.name == p.name) then err e s!"redeclaration of '{p.name}'"
+    if p.name == "" then
+      -- an unnamed parameter is an object without a name in the scope
+      match fn with
+      | some f =>
+        let (e, id) := e.declareVar (.param f k)
+        bindParams e fn (k + 1) ((id, p.ty) :: acc) ps
+      | none => bindParams e fn (k + 1) acc ps
+    else
+      let some ev := p.id | err e "internal: a parameter without the event of its declaration"
+      let (e, id) ← declare e p.id {} p.name p.const p.ty false (.local ⟨ev⟩)
+      bindParams e fn (k + 1) ((id, p.ty) :: acc) ps
+
+mutual
+def elabStmt (fuel : Nat) (env : Env) : Stmt → Except Err (Env × TStmt)
+  | s =>
+  match fuel with
+  | 0 => err env "statements too deeply nested"
+  | fuel + 1 =>
+    match s with
+    | .expr _ none => .ok (env, .nop)
+    | .expr line (some e) => do
+      let env := { env with line := line }
+      let r ← elabExpr 100000 env e
+      pure (env, .expr line (discard r))
+    | .decl line ds => do
+      let (env, ss) ← elabVars { env with line := line } line ds []
+      -- [stmt.dcl]/2: a jump does not pass a declaration whose initialization is not vacuous
+      -- ([basic.life]/1): one with an initializer, or default-initialization that does something
+      let nonVacuous (s : TStmt) : Bool := match s with
+        | .decl _ _ _ zero inits => zero || !inits.isEmpty
+        | _ => true
+      let inits := (ss.filter nonVacuous).length
+      pure ({ env with initSinceSwitch := env.initSinceSwitch + inits },
+            match ss with | [s] => s | ss => .group ss)
+    | .enumS _ d => do pure (← elabEnum env d, .nop)
+    | .classS _ d => do
+      let env ← elabClass 100000 env d
+      let env ← elabDmis 100000 env d
+      pure (← elabClassMethods fuel env d, .nop)
+    | .classFwd .. | .alias _ => pure (env, .nop)
+    | .seq ss => do
+      let (env, ts) ← elabBlock fuel env ss []
+      pure (env, .group ts)
+    | .block ss => do
+      let inner := { env with depth := env.depth + 1 }
+      let (inner, ts) ← elabBlock fuel inner ss []
+      pure ((env.after inner), .block ts)
+    | .ifS line c th el => do
+      let env := { env with line := line }
+      let cc ← toBool env (← elabExpr 100000 env c)
+      let (e1, thenS) ← elabStmt fuel { env with depth := env.depth + 1 } th
+      let env := (env.after e1)
+      match el with
+      | some el => do
+        let (e2, te) ← elabStmt fuel { env with depth := env.depth + 1 } el
+        pure ((env.after e2), .ifS cc thenS (some te))
+      | none => pure (env, .ifS cc thenS none)
+    | .whileS line c b => do
+      let env := { env with line := line }
+      let cc ← toBool env (← elabExpr 100000 env c)
+      let (e1, tb) ← elabStmt fuel { env with depth := env.depth + 1, loops := env.loops + 1, breakable := env.breakable + 1 } b
+      pure ((env.after e1), .whileS cc tb)
+    | .doS line b c => do
+      let env := { env with line := line }
+      let (e1, tb) ← elabStmt fuel { env with depth := env.depth + 1, loops := env.loops + 1, breakable := env.breakable + 1 } b
+      let env := (env.after e1)
+      let cc ← toBool env (← elabExpr 100000 env c)
+      pure (env, .doS tb cc)
+    | .forS line init c it b => do
+      -- [stmt.for]: the init-statement's names are in a scope enclosing the loop
+      let inner := { env with depth := env.depth + 1, line := line }
+      let (inner, ti) ← match init with
+        | some i => do
+          let (e, t) ← elabStmt fuel inner i
+          pure (e, some t)
+        | none => pure (inner, none)
+      let tc ← match c with
+        | some c => do
+          let r ← elabExpr 100000 inner c
+          pure (some (← toBool inner r))
+        | none => pure none
+      let tit ← match it with
+        | some e => do
+          let r ← elabExpr 100000 inner e
+          pure (some (discard r))
+        | none => pure none
+      -- the substatement's scope, whose declarations must not conflict with the init-statement's
+      -- ([basic.scope.block]/2); a substatement that is a block has only that scope (/1, note)
+      let body := { inner with depth := inner.depth + 1, loops := inner.loops + 1, breakable := inner.breakable + 1,
+                               guarded := some (inner.depth + 1) }
+      let (e1, tb) ← match b with
+        | .block ss => do
+          let (e1, ts) ← elabBlock fuel body ss []
+          pure (e1, TStmt.block ts)
+        | b => elabStmt fuel body b
+      pure ((env.after e1), .block [.forS ti tc tit tb])
+    | .ret line e => do
+      let env := { env with line := line }
+      match e, env.retTy with
+      | none, .basic .void => pure (env, .ret line none)
+      | none, _ => err env "a value must be returned"                    -- [stmt.return]/2
+      | some _, .basic .void => err env "a void function cannot return a value"
+      | some (.braced cs), .ref c t =>
+        match cs with
+        | [.expr e] => do
+          let (p, _) ← bindRef env c t (← elabExpr 100000 env e) .returned
+          pure (env, .ret line (some p))
+        | _ => err env "a return statement binds the returned reference to a temporary"   -- [stmt.return]/6
+      | some (.braced cs), rt => do
+        -- [stmt.return]/3: the destructor of the result object is potentially invoked
+        env.dtorCheck rt
+        -- [stmt.return]/2: copy-list-initialization of the returned object
+        let v ← listValue 1000000 { env with inReturn := true } rt cs false
+        pure (env, .ret line (some v))
+      | some e, .ref c t => do
+        let r ← elabExpr 100000 env e
+        let (p, _) ← bindRef env c t r .returned
+        pure (env, .ret line (some p))
+      | some e, rt => do
+        let isList := match e with | .braceCast .. => true | _ => false
+        let r ← elabExpr 100000 { env with inReturn := isList } e
+        env.dtorCheck rt                                      -- [stmt.return]/3
+        let v ← convertTo env rt r
+        pure (env, .ret line (some v))
+    | .brk line =>
+      -- [stmt.break]/1: in an iteration statement or a switch
+      if env.breakable == 0 then err { env with line := line } "'break' outside a loop or switch"
+      else pure (env, .brk)
+    | .switchS line c body => do
+      let env := { env with line := line }
+      -- [stmt.switch]/2: an integral or enumeration condition, converted to its promoted
+      -- type if it has one; a scoped enumeration is not promoted
+      let cr := rvalue (← elabExpr 100000 env c)
+      let scopedEnum := match cr.ty with
+        | .enumT id => (env.enum? id).bind fun i => if i.isScoped then some i else none
+        | _ => none
+      let (cv, cb) ← (match scopedEnum with
+        | some i => pure (cr.e, i.underlying)
+        | none => asInt env cr : Except Err (TExpr × Basic))
+      let p := if scopedEnum.isSome then cb else promote env.target cb
+      let cond := toInt p cb cv
+      let (caseExprs, defaults) := labels body
+      if defaults > 1 then err env "more than one default label"                 -- [stmt.switch]/3
+      else
+        let senv := { env with depth := env.depth + 1, switchTy := some p, breakable := env.breakable + 1,
+                               initSinceSwitch := 0, switchEnum := scopedEnum.map (·.id) }
+        let vals ← caseExprs.mapM (caseValue senv p)
+        if vals.eraseDups.length != vals.length then err env "duplicate case value"   -- [stmt.switch]/2
+        else
+          let (e1, tb) ← elabStmt fuel senv body
+          pure ((env.after e1), .switchS cond vals (defaults == 1) tb)
+    | .caseS line e s => do
+      let env := { env with line := line }
+      match env.switchTy with
+      | none => err env "'case' outside a switch"
+      | some p =>
+        -- [stmt.dcl]/2: the jump to a label must not bypass an initialization
+        if env.initSinceSwitch > 0 then err env "the jump to this label bypasses an initialization"
+        else
+          let v ← caseValue env p e
+          let (env, ts) ← elabStmt fuel env s
+          pure (env, .caseL v ts)
+    | .defaultS line s => do
+      let env := { env with line := line }
+      if env.switchTy.isNone then err env "'default' outside a switch"
+      else if env.initSinceSwitch > 0 then err env "the jump to this label bypasses an initialization"
+      else
+        let (env, ts) ← elabStmt fuel env s
+        pure (env, .defaultL ts)
+    | .cont line =>
+      if env.loops == 0 then err { env with line := line } "'continue' outside a loop"
+      else pure (env, .cont)
+
+def elabBlock (fuel : Nat) (env : Env) (ss : List Stmt) (acc : List TStmt) : Except Err (Env × List TStmt) :=
+  match fuel with
+  | 0 => err env "statements too deeply nested"
+  | fuel + 1 =>
+    match ss with
+    | [] => .ok (env, acc.reverse)
+    | s :: rest => do
+      let (env, t) ← elabStmt fuel env s
+      elabBlock fuel env rest (t :: acc)
+
+/-- The body of the member function `m` of the complete class `cls`, in the class scope
+([class.member.lookup]/3), with `this` ([expr.prim.this]/4), and with access to the class's
+members ([class.access.general]/1). -/
+def elabMethod (fuel : Nat) (env : Env) (cls : ClassId) (m : MethodDef) (body : List Stmt) : Except Err Env :=
+  match fuel with
+  | 0 => err env "statements too deeply nested"
+  | fuel + 1 => do
+    let env := { env with line := m.line }
+    let some ci := env.cls? cls | err env "internal: the class of a member function"
+    -- [dcl.fct.def.general]/2: within the body the parameter and return types are complete
+    let incompleteClass (t : Ty) : Bool := match t with | .classT _ => !env.complete t | _ => false
+    if incompleteClass m.ret || m.params.any (incompleteClass ·.ty) then
+      return ← err env s!"'{m.name}' is defined with an incomplete parameter or return type"
+    -- the function it defines: the one the class declares with its key ([dcl.meaning.general]/3,
+    -- [basic.link]/8)
+    let key ← if m.dtor then
+        if ci.userDtor then pure ci.dtor
+        else err env "no destructor is declared in the class"                              -- [dcl.meaning.general]/3
+      else if m.ctor then
+        match ci.ctors.find? (fun c => c.params == m.params.map (·.ty) && c.user) with
+        | some c => pure c.fn
+        | none => err env "no constructor with these parameters is declared in the class"   -- [dcl.meaning.general]/3
+      else if m.name == "operator=" then
+        match ci.assigns.find? (fun a => a.user && [a.param] == m.params.map (·.ty) && a.const == m.const && a.refQual == m.refQual) with
+        | some a =>
+          if a.ret == m.ret then pure a.fn
+          else err env "the definition of 'operator=' does not match its declaration"
+        | none => err env "no assignment operator with these parameters is declared in the class"   -- [dcl.meaning.general]/3
+      else
+        -- [basic.scope.scope]/4: the overload with this parameter-type-list and these qualifiers
+        match ci.methods.find? (fun o => o.name == m.name && o.params == m.params.map (·.ty) && o.const == m.const &&
+            o.refQual == m.refQual && o.static == m.static) with
+        | some o => pure o.fn
+        | none => err env s!"no member function '{m.name}' with these parameters is declared in the class"   -- [dcl.meaning.general]/3
+    -- [basic.def.odr]/2: one definition
+    if env.defined.contains key then return ← err env s!"redefinition of '{m.name}'"
+    let cenv := env.inClass cls
+    -- a body parsed once the class is complete is analyzed at the point where it was parsed
+    -- (MODEL.md 2.4); one defined outside the class where it is
+    let fenv := { env with depth := env.depth + 1, retTy := m.ret, loops := 0, breakable := 0,
+                           point := if m.bodyPoint == 0 then env.point else m.bodyPoint,
+                           switchTy := none, initSinceSwitch := 0, switchEnum := none,
+                           -- [expr.prim.this]/4: in a constructor or destructor, `this` points to
+                           -- non-const ([class.dtor]/5)
+                           this? := if m.static then none else some (cls, m.const && !m.ctor && !m.dtor),
+                           access := cenv.access, level := env.level + 1, inReturn := false,
+                           unevaluated := false, incomplete := none }
+    let (fenv, ps) ← bindParams fenv (some key) 0 [] m.params
+    let inits ← if m.ctor then ctorInitsOf fenv ci m.memInits else pure []
+    let (fenv, ts) ← elabBlock fuel fenv body []
+    let tf : TFun := { fn := key, ret := m.ret, params := ps, body := ts, line := m.line, inits := inits }
+    pure { env.after fenv with methods := tf :: fenv.methods, defined := key :: fenv.defined }
+
+/-- The member functions a class defines in its member-specification, elaborated at its
+closing brace, where the class is complete ([class.mem.general]/11). -/
+def elabMethods (fuel : Nat) (env : Env) (cls : ClassId) : List MethodDef → Except Err Env
+  | [] => pure env
+  | m :: ms =>
+    match fuel with
+    | 0 => err env "too many member functions"
+    | fuel + 1 => do
+      let env ← match m.body with
+        | some body => elabMethod fuel env cls m body
+        | none => pure env
+      elabMethods fuel env cls ms
+
+/-- The member functions class `d` and the classes nested in it define in their
+member-specifications, elaborated once the outermost class is complete ([class.mem.general]/10). -/
+def elabClassMethods (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
+  match fuel with
+  | 0 => err env "classes nested too deeply"
+  | fuel + 1 => do
+    let env ← elabMethods fuel env d.id d.methods
+    elabNestedMethods fuel env d.nested
+
+def elabNestedMethods (fuel : Nat) (env : Env) : List (Nat × NestedDef) → Except Err Env
+  | [] => pure env
+  | (_, nd) :: rest =>
+    match fuel with
+    | 0 => err env "classes nested too deeply"
+    | fuel + 1 => do
+      let env ← match nd with
+        | .cls c => elabClassMethods fuel env c
+        | .enm .. => pure env
+      elabNestedMethods fuel env rest
+end
+
+/-- The definition of a static data member at namespace scope ([class.static.data]/3, /4): of
+a member declared in its class and not inline, once, with the declared type. Its initializer
+is in the scope of the class, with its access. -/
+def staticDef (env : Env) (d : VarDecl) (cls : ClassId) (line : Nat) : Except Err (Env × List TGlobal) := do
+  let some ci := env.cls? cls | err env "the class is incomplete here"
+  -- [dcl.meaning.general]/3, [class.static.data]/3: it defines the variable its class declared with
+  -- its key, `member(cls, name)` ([basic.link]/8), which must be in the table already
+  let some vid := env.vars.find? (.member cls d.name)
+    | err env s!"no static data member '{d.name}' is declared in the class"
+  let some si := ci.statics.find? (·.id == vid)
+    | err env s!"no static data member '{d.name}' is declared in the class"
+  -- [basic.def.odr]/2: one definition; an inline one is defined in its class
+  if si.inline || env.staticsDefined.contains si.id then return ← err env s!"redefinition of '{d.name}'"
+  if d.ty != si.ty || (d.const || arrayConst d.ty) != si.const then
+    return ← err env s!"the definition of '{d.name}' does not have the type of its declaration"   -- [basic.link]/11
+  let env := { env with staticsDefined := si.id :: env.staticsDefined }
+  if si.hasInit then
+    -- /4: initialized in its class, it is defined without an initializer
+    if d.init.isSome then err env s!"'{d.name}' is initialized in its class and in its definition"
+    else pure (env, [])
+  else do
+    -- the variable of its key, the one declared in the class: the declaration adds no entry
+    let cenv := env.inClass cls
+    let denv := { env with access := cenv.access }
+    let (denv', id, ty, _, inits, tmp) ← elabVar denv d true (.member cls d.name)
+    let g : TGlobal := { id := .var id, ty := ty, line := line, inits := inits }
+    let gs := match tmp with
+      | some (tid, tty, v) => [g, { id := .temp tid, ty := tty, inits := [([], v)], line := line }]
+      | none => [g]
+    pure ({ env.after denv' with consts := denv'.consts }, gs)
+
+/-- Whether the initialization of a variable with static storage duration is constant
+initialization ([basic.start.static]/2, [expr.const.init]): every value it writes is a constant
+expression. The subset recognizes literals, integral and floating-point constant expressions,
+null pointer values, the addresses of objects with static storage duration (and their
+subobjects) and of string literals, and aggregates of these. -/
+def constInit (t : Target) (consts : Consts) : Nat → TExpr → Bool
+  | 0, _ => false
+  | fuel + 1, e =>
+    let rec constAddr : Nat → TExpr → Bool
+      | 0, _ => false
+      | fuel + 1, x => match x with
+        | .var _ true | .strLit .. => true
+        | .member _ _ a => constAddr fuel a
+        | .deref (.index _ _ (.decay a) i) => constAddr fuel a && (constEval t consts i).isSome
+        | _ => false
+    match e with
+    | .intLit .. | .floatLit .. | .nullPtr | .zero _ => true
+    | .addr x | .decay x => constAddr fuel x
+    | .build _ inits => inits.all (constInit t consts fuel ·.2)
+    | .inThis _ x => constInit t consts fuel x
+    | e => (constEval t consts e).isSome
+
+def _root_.Cxx.TGlobal.classify (t : Target) (consts : Consts) (g : TGlobal) : TGlobal :=
+  { g with constant := g.inits.all (constInit t consts 1000 ·.2) }
+
+/-- Semantic analysis of one top-level declaration, as soon as it is parsed (DESIGN.md, component
+3): a class at its closing brace, after the parser has read its complete-class contexts; the
+functions and globals of `prog` are in reverse order until `finish`. -/
+def elabDecl1 (env : Env) (prog : Program) : TopDecl → Except Err (Env × Program)
+  | .enumD _ d => do
+    let env ← elabEnum env d
+    pure (env, prog)
+  | .classD _ d => do
+    -- a nested class defined outside the class it is a member of is in that class's scope
+    -- ([basic.scope.class]/1), with its access ([class.access.nest]/1)
+    let cenv := match d.outer with
+      | some o => env.inClass o
+      | none => env
+    let env := env.afterNested (← elabClass 100000 { cenv with staticGlobals := [] } d)
+    let env ← elabDmis 100000 env d
+    let env ← elabClassMethods 100000 env d
+    let gs := env.staticGlobals.map (·.classify env.target env.consts)
+    pure ({ env with staticGlobals := [] }, { prog with globals := gs ++ prog.globals })
+  | .vars line ds => do
+    let env := { env with line := line }
+    let rec go (env : Env) (prog : Program) : List VarDecl → Except Err (Env × Program)
+      | [] => .ok (env, prog)
+      | d :: ds => do
+        match d.member with
+        | some cls => do
+          let (env, gs) ← staticDef env d cls line
+          go env { prog with globals := gs.map (·.classify env.target env.consts) ++ prog.globals } ds
+        | none =>
+        -- [basic.scope.scope]/4, /6: a variable and a function of namespace scope with one name
+        -- correspond and denote different entities
+        if env.foundFunction d.prior then return ← err env s!"'{d.name}' redeclared as a variable"
+        -- [basic.link]/3, /4: a variable of namespace scope has linkage; its key is its target scope
+        -- and name
+        let key ← match d.id.bind fun i => (env.log.lookup ⟨i⟩) with
+          | some (.decl sc n _) => pure (VarKey.named sc n)
+          | _ => err env "internal: a variable without the event of its declaration"
+        let (env, id, ty, _, inits, tmp) ← elabVar env d true key
+        let gs := match tmp with
+          | some (tid, tty, v) => ({ id := .temp tid, ty := tty, inits := [([], v)], line := line } : TGlobal).classify env.target env.consts :: prog.globals
+          | none => prog.globals
+        go env { prog with globals := ({ id := .var id, ty := ty, inits := inits, line := line } : TGlobal).classify env.target env.consts :: gs } ds
+    let (env, prog) ← go env prog ds
+    pure (env, prog)
+  | .func f => do
+    let env := { env with line := f.line }
+    match f.member with
+    | some cls =>
+      -- [class.mfct]/2: the definition of a member function declared in its class
+      match env.cls? cls with
+      | none => err env "a member function of an incomplete class"
+      | some ci =>
+        if f.dtor then do
+          let md : MethodDef := { name := f.name, ret := .basic .void, params := [], const := false,
+                                  access := .pub, body := none, line := f.line, dtor := true }
+          let env ← elabMethod 100000 env cls md (f.body.getD [])
+          pure (env, prog)
+        else if f.ctor then do
+          let md : MethodDef := { name := ci.name, ret := .basic .void, params := f.params, const := false,
+                                  access := .pub, body := none, line := f.line, ctor := true, memInits := f.memInits }
+          let env ← elabMethod 100000 env cls md (f.body.getD [])
+          pure (env, prog)
+        else if f.name == "operator=" then do
+          let md : MethodDef := { name := f.name, ret := f.ret, params := f.params, const := f.const,
+                                  access := .pub, body := none, line := f.line, refQual := f.refQual }
+          let env ← elabMethod 100000 env cls md (f.body.getD [])
+          pure (env, prog)
+        else
+        -- [dcl.meaning.general]/3: the member it defines is the overload whose parameter-type-list
+        -- and qualifiers it has ([basic.scope.scope]/4)
+        match ci.methods.find? (fun m => m.name == f.name && m.params == f.params.map (·.ty) &&
+            (m.static || (m.const == f.const && m.refQual == f.refQual))) with
+        | none =>
+          if ci.methods.any (·.name == f.name) then err env s!"the definition of '{f.name}' does not match its declaration"
+          else err env s!"no member function '{f.name}' is declared in the class"
+        | some m =>
+          if m.ret != f.ret || m.const != f.const || m.refQual != f.refQual then
+            err env s!"the definition of '{f.name}' does not match its declaration"
+          else do
+            let md : MethodDef := { name := f.name, ret := f.ret, params := f.params, const := f.const,
+                                    access := m.access, body := none, line := f.line, static := m.static, refQual := f.refQual }
+            let env ← elabMethod 100000 env cls md (f.body.getD [])
+            pure (env, prog)
+    | none => do
+      -- A function with C language linkage that the machine models counts as defined
+      -- (DESIGN.md, component 10).
+      let modelled := f.cLinkage && f.name == "putchar" && f.ret == .basic .int &&
+        f.params.map (·.ty) == [.basic .int]
+      -- [over.assign]/1: an assignment operator is a non-static member function
+      if f.name == "operator=" then return ← err env "an assignment operator is declared outside a class"
+      checkTy env f.ret
+      f.params.forM fun p => checkTy env p.ty
+      let ps := f.params.map (·.ty)
+      -- [basic.scope.scope]/4, /6: a function corresponds to a variable or enumerator, or an
+      -- enumeration's name, of the scope
+      if f.prior.decls.any (env.entity · |>.isSome) then err env s!"'{f.name}' redeclared as a function" else
+      match f.ret with
+      | .array .. => err env "a function cannot return an array"           -- [dcl.fct]
+      | _ => pure ()
+      -- [dcl.fct.default]/5: each default argument is checked as the copy-initialization of a
+      -- variable of the parameter's type, where it appears, with the parameters before it and the
+      -- parameter itself in scope ([basic.scope.param]; [basic.scope.pdecl]/1: its locus is after
+      -- its declarator, before the default argument), each of which it names only in an
+      -- unevaluated operand (/9)
+      -- the variables of the named parameters stay in the table, so no ID a default argument
+      -- stores is given again
+      let rec defaults (penv : Env) (acc : List (Option TExpr)) : List Param → Except Err (Lookup.Vars × List (Option TExpr))
+        | [] => pure (penv.vars, acc.reverse)
+        | p :: rest => do
+          let (penv, _) ← bindParams penv none 0 [] [p]
+          let d ← match p.dflt with
+            | none => pure none
+            | some e => do
+              pure (some (← elabArg 100000 { penv with level := env.level, inDefaultArg := true } p.ty e))
+          defaults penv (d :: acc) rest
+      if let some p := f.params.find? fun p => p.name != "" && (f.params.filter (·.name == p.name)).length > 1 then
+        return ← err env s!"redeclaration of '{p.name}'"
+      let (vars, ds) ← defaults { env with depth := env.depth + 1, level := env.level + 1 } [] f.params
+      let env := { env with vars := vars }
+      -- [basic.scope.scope]/4: two declarations of functions with the name correspond if they have
+      -- the same parameter-type-list ([dcl.fct]/5: the types of the parameters without top-level
+      -- qualification); in one scope they declare the same function ([basic.link]/8), as do two
+      -- declarations of the name with C language linkage ([dcl.link]/7); otherwise they declare
+      -- overloads. The function is decided from the declaration's key (`Fun.same`, MODEL.md 3).
+      let (env, fid) := env.declareFun (.free f.name ps f.cLinkage)
+      -- the other functions of that name are those the innermost lookup found
+      let found (s : FunSig) : Bool := s.ids.any f.prior.decls.contains
+      let same := (env.funs.find? fun (_, s) => s.fn == fid).map (·.2)
+      let others := env.funs.filter fun (_, s) => found s && s.fn != fid
+      let env ← match same with
+        | some old =>
+          -- [basic.link]/11: the declarations of a function give it the same type, so overloads
+          -- may not differ only in their return types
+          if old.ret != f.ret then err env s!"'{f.name}' is redeclared with another return type"
+          else if old.params != ps then err env s!"'{f.name}' with C language linkage is redeclared with another type"
+          -- [dcl.link]/6: the declarations of a function do not give it different language linkages
+          else if f.cLinkage && !old.cLinkage then err env s!"'{f.name}' is redeclared with C language linkage"
+          else if old.defined && (f.body.isSome || modelled) then err env s!"redefinition of '{f.name}'"   -- [basic.def.odr]/2
+          else do
+            -- [dcl.fct.default]/4: later declarations add default arguments, and none is supplied
+            -- twice ([basic.def.odr]/2: a default argument is a definable item)
+            let merged ← (old.defaults.zip ds).mapM fun (a, b) => match a, b with
+              | some _, some _ => err env s!"a default argument of '{f.name}' is supplied again"
+              | a, b => pure (a <|> b)
+            let sig := { old with defined := old.defined || f.body.isSome || modelled, defaults := merged, ids := f.id.toList ++ old.ids }
+            pure { env with funs := (f.name, sig) :: env.funs.filter fun (_, s) => s.fn != fid }
+        | none =>
+          if !others.isEmpty && (f.cLinkage || others.any (·.2.cLinkage)) then
+            err env s!"overloading the function '{f.name}' with C language linkage is not in the reference yet"
+          else if !others.isEmpty && f.name == "main" then
+            err env "overloading 'main' is not in the reference yet"
+          else
+            pure { env with funs := (f.name, { ret := f.ret, params := ps, defined := f.body.isSome || modelled,
+                                               fn := fid, defaults := ds, cLinkage := f.cLinkage, ids := f.id.toList }) :: env.funs }
+      -- [dcl.fct.default]/4: in a declaration, each parameter after one with a default argument has
+      -- one, supplied by it or an earlier declaration
+      let sig := ((env.funs.find? fun (_, s) => s.fn == fid).map (·.2)).getD
+        { ret := f.ret, params := ps, defined := false }
+      if (sig.defaults.dropWhile (·.isNone)).any (·.isNone) then
+        return ← err env s!"a parameter of '{f.name}' after one with a default argument has none"
+      match f.body with
+      | none => pure (env, prog)
+      | some body => do
+        -- [basic.start.main]/2
+        if f.name == "main" && (f.ret != .basic .int || !f.params.isEmpty) then
+          err env "a 'main' other than 'int main()' is not in the reference yet"
+        -- [dcl.fct.def.general]/2: the parameter and return types of a definition are complete
+        let incompleteClass (t : Ty) : Bool := match t with | .classT _ => !env.complete t | _ => false
+        if incompleteClass f.ret || f.params.any (incompleteClass ·.ty) then
+          return ← err env s!"'{f.name}' is defined with an incomplete parameter or return type"
+        -- the parameters, bound to their declarations in the function parameter scope ([basic.scope.param])
+        let fenv := { env with depth := env.depth + 1, retTy := f.ret, loops := 0, breakable := 0,
+                               switchTy := none, initSinceSwitch := 0, switchEnum := none, level := env.level + 1 }
+        let (fenv, pids) ← bindParams fenv (some sig.fn) 0 [] f.params
+        let (fenv, ts) ← elabBlock 100000 fenv body []
+        -- [basic.start.main]/5: flowing off the end of main is a return with operand 0
+        let ts := if f.name == "main" then ts ++ [.ret f.line (some (.intLit .int 0))] else ts
+        let tf : TFun := { fn := sig.fn, ret := f.ret, params := pids, body := ts, line := f.line }
+        pure ((env.after fenv), { prog with funs := tf :: prog.funs })
+
+/-- Semantic analysis of one top-level declaration, with the log at its end: the point starts
+where the previous declaration ended and advances past the events of the declarations analysis
+reaches; after it, past all its events. -/
+def elabDecl (env : Env) (prog : Program) (d : TopDecl) (log : Lookup.Log) : Except Err (Env × Program) := do
+  let (env, prog) ← elabDecl1 { env with log := log } prog d
+  pure ({ env with point := max env.point (match log with | (i, _) :: _ => i.val + 1 | [] => 0) }, prog)
+
+/-- The operands of a typed expression. -/
+def _root_.Cxx.TExpr.kids : TExpr → List TExpr
+  | .load _ a | .decay a | .intConv _ a | .ptrToBool a | .floatConv _ _ a | .fneg _ a | .neg _ a
+  | .bitNot _ a | .logNot a | .deref a | .addr a | .enumConv _ _ a | .temp _ a | .member _ _ a
+  | .fromVoid _ a | .inThis _ a | .activate _ a | .base _ a | .upcast _ _ a | .downcast _ _ a => [a]
+  | .farith _ _ a b _ | .fcmp _ _ a b _ | .arith _ _ a b _ | .shift _ _ a b | .cmp _ _ a b _ | .ptrAdd _ _ a b _
+  | .index _ _ a b | .ptrDiff a b _ | .ptrCmp _ a b _ | .logAnd a b | .logOr a b | .assign _ a b
+  | .comma a b | .memAccess _ a b | .postIncr _ a b => [a, b]
+  | .cond _ a b c | .compound _ a b c => [a, b, c]
+  | .call _ args _ | .ctor _ _ args _ => args
+  | .mcall _ _ o args _ _ => o :: args
+  | .build _ inits => inits.map (·.2)
+  | _ => []
+
+/-- The functions a typed expression calls: those it odr-uses, since unevaluated operands
+leave nothing behind ([basic.def.odr]/8). -/
+def _root_.Cxx.TExpr.calls : Nat → TExpr → List Lookup.FunId
+  | 0, _ => []
+  | fuel + 1, e =>
+    (match e with
+     | .call f _ _ | .mcall _ f _ _ _ _ | .ctor _ f _ _ => [f]
+     | _ => []) ++ e.kids.flatMap (TExpr.calls fuel)
+
+def _root_.Cxx.TStmt.calls : Nat → TStmt → List Lookup.FunId
+  | 0, _ => []
+  | fuel + 1, s =>
+    let ex (e : TExpr) := e.calls 1000000
+    let opt (o : Option TExpr) := (o.map ex).getD []
+    let st (o : Option TStmt) := (o.map (TStmt.calls fuel)).getD []
+    match s with
+    | .expr _ e => ex e
+    | .decl _ _ _ _ inits => inits.flatMap (ex ·.2)
+    | .block ss | .group ss => ss.flatMap (TStmt.calls fuel)
+    | .ifS c t e => ex c ++ TStmt.calls fuel t ++ st e
+    | .whileS c b => ex c ++ TStmt.calls fuel b
+    | .doS b c => TStmt.calls fuel b ++ ex c
+    | .forS i c it b => st i ++ opt c ++ opt it ++ TStmt.calls fuel b
+    | .ret _ e => opt e
+    | .switchS c _ _ b => ex c ++ TStmt.calls fuel b
+    | .caseL _ b | .defaultL b => TStmt.calls fuel b
+    | .brk | .cont | .nop => []
+
+/-- The variables a typed expression odr-uses ([basic.def.odr]/5): each it names, unless the
+name is a potential result (/3: through a subscript of an array, a member access, the operands
+of a glvalue conditional and the right operand of a comma) of a discarded-value expression to
+which the lvalue-to-rvalue conversion is not applied (`mode` 2), or of an expression to which
+it is applied (`mode` 1) when the variable is usable in constant expressions (`usable`). -/
+def _root_.Cxx.TExpr.odrUses (usable : VarId → Bool) : Nat → Nat → TExpr → List VarId
+  | 0, _, _ => []
+  | fuel + 1, mode, e =>
+    let go := TExpr.odrUses usable fuel
+    match e with
+    | .var (.var id) _ => if mode == 2 || (mode == 1 && usable id) then [] else [id]
+    | .var (.temp _) _ => []
+    | .load _ x => go 1 x
+    | .member _ _ a => go mode a
+    | .deref (.index _ _ (.decay a) i) => go mode a ++ go 0 i
+    | .cond true c a b => go 0 c ++ go mode a ++ go mode b
+    | .comma a b => go 2 a ++ go mode b
+    | e => e.kids.flatMap (go 0)
+
+def _root_.Cxx.TStmt.odrUses (usable : VarId → Bool) : Nat → TStmt → List VarId
+  | 0, _ => []
+  | fuel + 1, s =>
+    let ex (e : TExpr) := e.odrUses usable 1000000 0
+    let opt (o : Option TExpr) := (o.map ex).getD []
+    let st (o : Option TStmt) := (o.map (TStmt.odrUses usable fuel)).getD []
+    match s with
+    | .expr _ e => e.odrUses usable 1000000 2      -- [stmt.expr]/1: a discarded-value expression
+    | .decl _ _ _ _ inits => inits.flatMap (ex ·.2)
+    | .block ss | .group ss => ss.flatMap (TStmt.odrUses usable fuel)
+    | .ifS c t e => ex c ++ TStmt.odrUses usable fuel t ++ st e
+    | .whileS c b => ex c ++ TStmt.odrUses usable fuel b
+    | .doS b c => TStmt.odrUses usable fuel b ++ ex c
+    | .forS i c it b => st i ++ opt c ++ opt it ++ TStmt.odrUses usable fuel b
+    | .ret _ e => opt e
+    | .switchS c _ _ b => ex c ++ TStmt.odrUses usable fuel b
+    | .caseL _ b | .defaultL b => TStmt.odrUses usable fuel b
+    | .brk | .cont | .nop => []
+
+/-- The state semantic analysis starts a translation unit with. -/
+def start (t : Target) (dialect : Dialect) : Env × Program :=
+  ({ target := t, dialect := dialect }, { funs := [], globals := [] })
+
+/-- What is checked once the translation unit is complete, and the program it makes. -/
+def finish (env : Env) (prog : Program) : Except Err Program := do
+  let prog := { prog with funs := prog.funs.reverse, globals := prog.globals.reverse }
+  let funs := prog.funs ++ env.methods.reverse
+  -- [basic.start.main]/1: the program defines `main`, a function of the global namespace
+  let main := (env.funs.find? (·.1 == "main")).map (·.2.fn)
+  if !(main.any fun m => funs.any (·.fn == m)) then .error "no definition of 'main'"
+  else
+    -- [basic.def.odr]/12: every function that is odr-used is defined (no diagnostic is
+    -- required; the reference gives one)
+    let called := (funs.flatMap fun f => f.body.flatMap (TStmt.calls 1000000)) ++
+      prog.globals.flatMap fun g => g.inits.flatMap (·.2.calls 1000000)
+    let isDefined (f : Lookup.FunId) : Bool := match env.funs.find? (·.2.fn == f) with
+      | some (_, s) => s.defined
+      | none => env.defined.contains f
+    match called.find? (!isDefined ·) with
+    | some f => .error s!"'{env.funName f}' is called but not defined"
+    | none =>
+      -- a destructor is odr-used where it is potentially invoked ([basic.def.odr]/9); here
+      -- every user-provided destructor must be defined
+      match env.classes.find? fun ci => ci.userDtor && !env.defined.contains ci.dtor with
+      | some ci => .error s!"the destructor of '{ci.name}' is declared but not defined"
+      | none =>
+      -- [basic.def.odr]/12: a static data member that is odr-used is defined (no diagnostic
+      -- required; the reference gives one). One that is not has no object; the machine still
+      -- gets a variable for it, which nothing observes.
+      let undefined := env.classes.flatMap fun ci => (ci.statics.filter fun si =>
+        !si.inline && !env.staticsDefined.contains si.id).map (ci, ·)
+      let usable (id : VarId) : Bool := env.consts.any (·.1 == id)
+      let odr := (funs.flatMap fun f => f.body.flatMap (TStmt.odrUses usable 1000000) ++
+          f.inits.flatMap (·.2.odrUses usable 1000000 0)) ++
+        prog.globals.flatMap fun g => g.inits.flatMap (·.2.odrUses usable 1000000 0)
+      match undefined.find? fun (_, si) => odr.contains si.id with
+      | some (ci, si) => .error s!"'{ci.name}::{si.name}' is odr-used but not defined"
+      | none =>
+        let prog := { prog with globals := prog.globals ++ (undefined.filter fun (p : ClassInfo × StaticInfo) => !p.2.hasInit).map fun (p : ClassInfo × StaticInfo) =>
+          ({ id := .var p.2.id, ty := p.2.ty, inits := [], line := 0, constant := true } : TGlobal) }
+        -- [class.dtor]/13: the plan of destruction of each class whose destructor is not trivial
+        let hasDtor (id : ClassId) : Bool := env.classes.any fun ci => ci.id == id && !ci.trivialDtor
+        let dtors := (env.classes.filter (!·.trivialDtor)).map fun ci =>
+          let parts := match env.layouts.cls? ci.id with
+            | some c => if c.isUnion then [] else
+              c.members.zipIdx.reverse.flatMap fun (t, k) => DtorPlan.partsOf hasDtor 1000 [k] t
+            | none => []
+          ({ cls := ci.id, body := if ci.userDtor then some ci.dtor else none,
+             parts := parts } : DtorPlan)
+        pure { prog with funs := funs, layouts := env.layouts, dtors := dtors, functions := env.fns, main := main,
+                         vars := env.vars }
+
+end Elab
+end Cxx

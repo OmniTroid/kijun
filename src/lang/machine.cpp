@@ -1,0 +1,1697 @@
+// Mirrors formal/Cxx/Eval/Machine.lean: the abstract machine in reference-execution mode.
+// Every operation the draft makes undefined stops the execution with the rule it violates.
+#include "lang.h"
+
+namespace lang {
+namespace {
+
+// Pointer values, [basic.compound]/3. An object that is not an array element counts as an
+// array of one.
+enum class PK : u8 { Null, Elem, Whole };
+struct Ptr {
+  PK kind = PK::Null;
+  u32 alloc = 0;
+  u32 path[kMaxPath];
+  u32 pathN = 0;
+  u32 idx = 0, bound = 0;   // Elem: element idx (or one past the end) of the array at `path`
+  bool past = false;        // Whole: one past the object at `path`
+};
+bool samePath(const Ptr& a, const Ptr& b) {
+  if (a.alloc != b.alloc || a.pathN != b.pathN) return false;
+  for (u32 i = 0; i < a.pathN; i++)
+    if (a.path[i] != b.path[i]) return false;
+  return true;
+}
+bool samePtr(const Ptr& a, const Ptr& b) {
+  if (a.kind != b.kind) return false;
+  if (a.kind == PK::Null) return true;
+  if (!samePath(a, b)) return false;
+  return a.kind == PK::Elem ? a.idx == b.idx && a.bound == b.bound : a.past == b.past;
+}
+
+enum class VK : u8 { Int, Ptr, Void, Obj };
+struct Val {
+  VK kind = VK::Void;
+  u64 i = 0;   // bits, sign- or zero-extended per the value's type
+  Ptr p;
+  // Obj: a prvalue of class type, its cells in the machine's `objCells` from `objFrom`
+  u32 objFrom = 0, objN = 0;
+};
+
+struct Loc {
+  u32 alloc;
+  u32 path[kMaxPath];
+  u32 pathN;
+};
+
+struct Cell {
+  bool init;   // false: an uninitialized (erroneous) value, [basic.indet]/1
+  Val v;
+};
+struct Alloc {
+  TypeId ty;
+  bool live;
+  u32 cellFrom, cellN;
+};
+
+enum class Flow : u8 { Normal, Break, Continue, Return };
+
+struct Machine {
+  const Target& t;
+  const Program& prog;
+  Types& types;
+
+  Vec<Alloc> allocs;
+  Vec<Cell> cells;
+  // For each cell: its width if it is a bit-field (else 0), and the cell, of its allocation,
+  // standing for its memory location ([intro.memory]/3); Layouts.cellBits in Types.lean.
+  Vec<u32> cellW, cellLoc;
+  // The allocation of an object the typed tree names (Obj in lang.h): the objects of the variables
+  // with static storage duration and of the temporaries bound to references with static storage
+  // duration, one each for the program; and those of the frames, of parameters, variables with
+  // automatic storage duration and temporaries bound to references there, a new one for each
+  // execution of a declaration in each call ([basic.stc.auto]/1), the latest found first.
+  // Mirrors State.globals and Frame.locals in Machine.lean.
+  struct Bind { Obj obj; u32 alloc; };
+  Vec<Bind> globals;
+  Vec<Bind> locals;      // the current frame starts at frameBase
+  u32 frameBase = 0;
+  u64 steps = 0;
+  const u64 stepLimit = 50000000;
+  u32 depth = 0;
+  const u32 depthLimit = 200000;
+
+  bool stopped = false;
+  char stopMsg[300];
+  // String literal objects created so far, and the bytes the program wrote.
+  struct StrObj { Basic b; u32 from, n, alloc; };
+  Vec<StrObj> strings;
+  Vec<char> output;
+  // While jumping to a label of a switch: the case value sought, or the default.
+  bool seeking = false, seekDefault = false;
+  u64 seekVal = 0;
+  // Scalars read and written by the evaluations in progress, as (allocation, cell) keys,
+  // for [intro.execution]/10.
+  Vec<u64> reads, writes;
+  Vec<u32> temps;   // temporaries of the full-expressions being evaluated, innermost last
+  // The cells of class prvalues; an uninitialized one is where an unsigned char member
+  // carries an erroneous value ([basic.indet]/2).
+  Vec<Cell> objCells;
+  Val thisVal;      // the value of `this` in the member function running ([expr.prim.this]/1)
+  // In a function returning a class: the object its return statement initializes, the result
+  // object of the call ([dcl.init.general]/16, [stmt.return]/2).
+  bool hasResult = false;
+  Loc resultLoc;
+  const Layouts& L;
+
+  Machine(const Target& tg, const Program& p, Types& ty) : t(tg), prog(p), types(ty), L(p.layouts) {}
+
+  TypeId strType(Basic b, u32 n) { return types.array(true, types.basic(b), n); }
+
+  bool stop(const char* kind, const char* msg) {
+    if (!stopped) {
+      stopped = true;
+      snprintf(stopMsg, sizeof stopMsg, "%s: %s", kind, msg);
+    }
+    return false;
+  }
+  bool ub(const char* rule, const char* msg) {
+    char m[200];
+    snprintf(m, sizeof m, "%s %s", msg, rule);
+    return stop("undefined", m);
+  }
+  bool internal(const char* msg) { return stop("internal", msg); }
+
+  u32 scalarCount(TypeId ty) const { return L.cellCount(types, ty); }
+  // The type of the object at `path`.
+  TypeId typeAt(TypeId ty, const u32* path, u32 n) const { return L.typeAt(types, ty, path, n); }
+  // Index of the first scalar of the object at `path`.
+  u32 cellIndex(TypeId ty, const u32* path, u32 n) const { return L.cellIndex(types, ty, path, n); }
+  u32 arrayLen(TypeId ty) const { return types[ty].kind == TyKind::Array ? types[ty].bound : 1; }
+  bool isArrayOrClass(TypeId ty) const { return types[ty].kind == TyKind::Array || types[ty].kind == TyKind::Class; }
+  u64 sizeOf(TypeId ty) const {
+    u64 sz, al;
+    L.sizeAlign(t, types, ty, sz, al);
+    return sz;
+  }
+  u64 alignOf(TypeId ty) const {
+    u64 sz, al;
+    L.sizeAlign(t, types, ty, sz, al);
+    return al;
+  }
+
+  bool tick() {
+    if (steps >= stepLimit) return stop("limit", "step limit exceeded");
+    steps++;
+    reads.n = 0;
+    writes.n = 0;
+    return true;
+  }
+
+  // The cells of a zero-initialized object ([dcl.init.general]/6): every scalar zero; in a union
+  // the first member zero-initialized and active, the others without a value (zeroList in
+  // Machine.lean).
+  void zeroCells(TypeId ty, Vec<Cell>& out, u32 fuel = 1000) const {
+    if (fuel == 0) return;
+    const Type& x = types[ty];
+    if (x.kind == TyKind::Array) {
+      for (u32 i = 0; i < x.bound; i++) zeroCells(x.inner, out, fuel - 1);
+    } else if (x.kind == TyKind::Class) {
+      const ClassLayout* c = L.cls(x.cls);
+      if (!c) return;
+      if (c->isUnion) {
+        if (c->membersN == 0) {
+          out.push(Cell{false, Val()});
+          return;
+        }
+        out.push(Cell{true, intVal(0)});
+        zeroCells(L.member(*c, 0), out, fuel - 1);
+        for (u32 k = 1; k < c->membersN; k++)
+          for (u32 j = L.cellCount(types, L.member(*c, k)); j > 0; j--) out.push(Cell{false, Val()});
+      } else {
+        for (u32 k = 0; k < c->membersN; k++) zeroCells(L.member(*c, k), out, fuel - 1);
+      }
+    } else {
+      out.push(Cell{true, zeroOf(ty)});
+    }
+  }
+  // A new object: zero-initialized ([dcl.init.general]/5) or not initialized.
+  u32 alloc(TypeId ty, bool zero) {
+    Vec<TypeId> tys;
+    L.cellTypes(types, ty, tys);
+    Alloc a{ty, true, cells.n, tys.n};
+    if (zero) zeroCells(ty, cells);
+    else
+      for (u32 i = 0; i < tys.n; i++) cells.push(Cell{false, Val()});
+    free(tys.p);
+    L.cellBits(types, ty, 0, cellW, cellLoc);
+    allocs.push(a);
+    return allocs.n - 1;
+  }
+  // A new object holding a value.
+  u32 allocVal(TypeId ty, const Val& v) {
+    u32 a = alloc(ty, false);
+    place(allocs[a].cellFrom, v);
+    return a;
+  }
+  // The cells from `at` replaced by a value.
+  void place(u32 at, const Val& v) {
+    if (v.kind != VK::Obj) {
+      cells[at] = Cell{true, v};
+      return;
+    }
+    for (u32 k = 0; k < v.objN; k++) cells[at + k] = objCells[v.objFrom + k];
+  }
+  static bool isCharTy(const Types& ty, TypeId t) {
+    return ty.isBasic(t, Basic::Char) || ty.isBasic(t, Basic::SChar) || ty.isBasic(t, Basic::UChar);
+  }
+  // [basic.lval]/11: an object is accessed through a glvalue of its own type. A scalar glvalue
+  // for a class or array object would access its object representation, which the machine
+  // does not model; with a character type that is allowed, otherwise undefined.
+  bool checkAccess(const Loc& l, TypeId ty) {
+    TypeId at = typeAt(allocs[l.alloc].ty, l.path, l.pathN);
+    bool cls = types[ty].kind == TyKind::Class;
+    if (cls && at == ty) return true;
+    if (cls || types[at].kind == TyKind::Class || types[at].kind == TyKind::Array) {
+      if (!cls && isCharTy(types, ty)) return stop("limit", "access to the object representation is not modelled");
+      return ub("[basic.lval]/11", "access to an object through a glvalue of an unrelated type");
+    }
+    return true;
+  }
+
+  // [basic.life]/7, [basic.compound]/6: access outside the lifetime is undefined.
+  bool live(u32 a) {
+    if (a >= allocs.n) return internal("bad allocation");
+    if (!allocs[a].live) return ub("[basic.life]", "use of an object outside its lifetime");
+    return true;
+  }
+  // Lvalue-to-rvalue conversion of the object at `l`, of type `ty` ([conv.lval]/3). For a
+  // class the copy is memberwise ([class.copy.ctor]/15, [class.copy.assign]/12), so each
+  // scalar is read; an erroneous value is erroneous behavior ([basic.indet]/2) except in an
+  // unsigned char, which carries it, and a std::nullptr_t is not read.
+  bool readAt(const Loc& l, TypeId ty, Val& v) {
+    if (!live(l.alloc) || !checkAccess(l, ty) || !checkActive(l)) return false;
+    const Alloc& a = allocs[l.alloc];
+    u32 idx = cellIndex(a.ty, l.path, l.pathN);
+    if (types.isBasic(ty, Basic::NullptrT)) {   // the result is a null pointer constant
+      v = ptrVal(Ptr());
+      return true;
+    }
+    if (types[ty].kind == TyKind::Class) {
+      Vec<TypeId> tys;
+      L.cellTypes(types, ty, tys);
+      v = Val();
+      v.kind = VK::Obj;
+      v.objFrom = objCells.n;
+      v.objN = tys.n;
+      bool good = true;
+      Vec<u8> variant;
+      L.cellVariant(types, ty, variant);
+      for (u32 k = 0; k < tys.n && good; k++) {
+        reads.push(key(l.alloc, idx + k));
+        Cell c = cells[allocs[l.alloc].cellFrom + idx + k];
+        if (!c.init && types.isBasic(tys[k], Basic::NullptrT)) c = Cell{true, ptrVal(Ptr())};
+        // the copy of a union copies its object representation ([class.copy.ctor]/16,
+        // [class.copy.assign]/13): a member that is not active carries no value
+        else if (!c.init && !types.isBasic(tys[k], Basic::UChar) && !(k < variant.n && variant[k]))
+          good = stop("erroneous", "read of an uninitialized object [basic.indet]/2");
+        objCells.push(c);
+      }
+      free(variant.p);
+      free(tys.p);
+      return good;
+    }
+    reads.push(key(l.alloc, idx));
+    const Cell& c = cells[a.cellFrom + idx];
+    if (!c.init) return stop("erroneous", "read of an uninitialized object [basic.indet]/2");
+    v = c.v;
+    return true;
+  }
+  // Lvalue-to-rvalue conversion of the unsigned char object at `l` where it is the right operand
+  // of a simple assignment to an unsigned char lvalue: an erroneous value is not erroneous
+  // behavior there but replaces the value of the left operand ([basic.indet]/2). It is returned
+  // as an object of one cell without a value.
+  bool readUChar(const Loc& l, Val& v) {
+    if (!live(l.alloc) || !checkAccess(l, types.basic(Basic::UChar)) || !checkActive(l)) return false;
+    const Alloc& a = allocs[l.alloc];
+    u32 idx = cellIndex(a.ty, l.path, l.pathN);
+    reads.push(key(l.alloc, idx));
+    const Cell& c = cells[a.cellFrom + idx];
+    if (c.init) {
+      v = c.v;
+      return true;
+    }
+    v = Val();
+    v.kind = VK::Obj;
+    v.objFrom = objCells.n;
+    v.objN = 1;
+    objCells.push(c);
+    return true;
+  }
+  // Store a value in the object at `l`, which an initialization or assignment designates.
+  bool storeVal(const Loc& l, const Val& v) {
+    if (!live(l.alloc)) return false;
+    const Alloc& a = allocs[l.alloc];
+    u32 idx = cellIndex(a.ty, l.path, l.pathN);
+    u32 n = v.kind == VK::Obj ? v.objN : 1;
+    for (u32 k = 0; k < n; k++) writes.push(key(l.alloc, idx + k));
+    u32 w = cellW[a.cellFrom + idx];
+    if (v.kind == VK::Int && w != 0) {
+      // a bit-field holds the value as its width gives it (bitValue in Machine.lean)
+      Val b = v;
+      b.i = bitValue(typeAt(a.ty, l.path, l.pathN), w, v.i);
+      place(a.cellFrom + idx, b);
+      return true;
+    }
+    place(a.cellFrom + idx, v);
+    return true;
+  }
+  // The key of cell `i` of an allocation for [intro.execution]/10: its memory location, the
+  // cell standing for a run of adjacent bit-fields of nonzero width ([intro.memory]/3).
+  u64 key(u32 alloc, u32 i) const { return (static_cast<u64>(alloc) << 32) | cellLoc[allocs[alloc].cellFrom + i]; }
+  // [I] The value of a bit-field of width `w` and type `ty` that a store gives it ([expr.assign]/7,
+  // [dcl.init.general]/16, implementation-defined when it cannot represent the value): the value
+  // modulo 2^w in the range of an integer type of width `w` with the signedness of the
+  // bit-field's type, as Clang and GCC do. Values are held sign- or zero-extended.
+  u64 bitValue(TypeId ty, u32 w, u64 v) const {
+    Basic b = Basic::Int;
+    if (types[ty].kind == TyKind::Basic) b = types[ty].basic;
+    else if (types[ty].kind == TyKind::Enum)
+      for (u32 i = 0; i < L.enums.n; i++)
+        if (L.enums[i].id == types[ty].enm) b = L.enums[i].underlying;
+    if (b == Basic::Bool || w >= 64) return v;
+    u64 m = (1ull << w) - 1, x = v & m;
+    if (isSignedBasic(t, b) && (x >> (w - 1)) & 1) x |= ~m;
+    return x;
+  }
+  // Assignment to the object at `l` through a glvalue of type `ty`.
+  bool writeAt(const Loc& l, TypeId ty, const Val& v) {
+    return live(l.alloc) && checkAccess(l, ty) && checkActive(l, false) && storeVal(l, v);
+  }
+  // Whether the object at the first `n` steps of `l` is a union.
+  bool unionAt(const Loc& l, u32 n) const {
+    TypeId at = typeAt(allocs[l.alloc].ty, l.path, n);
+    if (types[at].kind != TyKind::Class) return false;
+    const ClassLayout* c = L.cls(types[at].cls);
+    return c && c->isUnion;
+  }
+  // Whether the object at the first `n` steps of `l` is a class with a base class subobject.
+  bool baseAt(const Loc& l, u32 n) const {
+    TypeId at = typeAt(allocs[l.alloc].ty, l.path, n);
+    if (types[at].kind != TyKind::Class) return false;
+    const ClassLayout* c = L.cls(types[at].cls);
+    return c && c->hasBase;
+  }
+  // [class.union.general]/2: an access to a member of a union is to an object within its
+  // lifetime only if the member is active ([basic.life]/8); reading the union's record of it is
+  // part of the value computation (checkActive in Machine.lean).
+  bool checkActive(const Loc& l, bool read = true) {
+    const Alloc& a = allocs[l.alloc];
+    // [class.mem.general]/30: reading the common initial sequence of a struct member of a
+    // standard-layout union through another struct member is allowed; not modelled, so such a
+    // read stops at a limit rather than being reported as undefined
+    auto structMember = [&](const ClassLayout* u, u64 j) {
+      if (j >= u->membersN) return false;
+      TypeId mt = L.member(*u, static_cast<u32>(j));
+      if (types[mt].kind != TyKind::Class) return false;
+      const ClassLayout* mc = L.cls(types[mt].cls);
+      return mc && !mc->isUnion && mc->standardLayout;
+    };
+    for (u32 i = 0; i < l.pathN; i++) {
+      if (!unionAt(l, i)) continue;
+      u32 ti = cellIndex(a.ty, l.path, i);
+      reads.push(key(l.alloc, ti));
+      const Cell& c = cells[a.cellFrom + ti];
+      if (!c.init) return ub("[basic.life]/8", "access to a member of a union that has no active member");
+      if (c.v.i != l.path[i]) {
+        const ClassLayout* u = L.cls(types[typeAt(a.ty, l.path, i)].cls);
+        if (read && u->standardLayout && structMember(u, l.path[i]) && structMember(u, c.v.i) && l.pathN > i + 1)
+          return stop("limit", "a read of the common initial sequence of union members is not modelled [class.mem.general]/30");
+        return ub("[basic.life]/8", "access to a member of a union that is not its active member");
+      }
+    }
+    return true;
+  }
+  // Begin the lifetime of member `k` of the union object at the first `n` steps of `l`, if it is
+  // not active: its storage holds an object of the member's type without a value, and the
+  // member active before, if any, is no longer within its lifetime ([basic.life]/1,
+  // [class.union.general]/6).
+  void setActive(const Loc& l, u32 n, u32 k) {
+    const Alloc& a = allocs[l.alloc];
+    u32 ti = cellIndex(a.ty, l.path, n);
+    Cell& c = cells[a.cellFrom + ti];
+    if (c.init && c.v.i == k) return;
+    c = Cell{true, intVal(k)};
+    u32 count = L.cellCount(types, typeAt(a.ty, l.path, n));
+    for (u32 j = 1; j < count; j++) cells[a.cellFrom + ti + j] = Cell{false, Val()};
+    writes.push(key(l.alloc, ti));
+  }
+
+  // The subobject at `q` (of length `m`) of the object at `base`.
+  bool extend(const Loc& base, const u32* q, u32 m, Loc& out) {
+    out = base;
+    if (out.pathN + m > kMaxPath) return stop("limit", "objects nested too deeply");
+    for (u32 i = 0; i < m; i++) out.path[out.pathN++] = q[i];
+    return true;
+  }
+  // The value of an object of the type with every scalar zero.
+  Val zeroObj(TypeId ty) {
+    Val v;
+    v.kind = VK::Obj;
+    v.objFrom = objCells.n;
+    zeroCells(ty, objCells);
+    v.objN = objCells.n - v.objFrom;
+    return v;
+  }
+  // The initializations of the subobjects of the object at `base`, in order. Each element's
+  // initialization is sequenced before the next ([dcl.init.aggr]/8, [dcl.init.list]/4);
+  // `fresh` starts the accesses of each anew, for the initialization of a declared object.
+  bool initList(const Loc& base, u32 from, u32 n, bool fresh) {
+    for (u32 i = 0; i < n; i++) {
+      const TInit in = prog.inits[from + i];
+      Loc target;
+      if (!extend(base, prog.paths.p + in.pathFrom, in.pathN, target)) return false;
+      const TExpr& x = prog.exprs[in.e];
+      bool good;
+      if (x.kind == TK::InThis) {
+        // [expr.prim.this]/5: in a default member initializer, `this` points to the object
+        // whose member it initializes
+        Loc self;
+        if (!extend(base, prog.paths.p + x.argsFrom, x.argsN, self)) return false;
+        Val saved = thisVal;
+        thisVal = ptrVal(addrOf(self));
+        good = initSub(target, x.a);
+        thisVal = saved;
+      } else {
+        good = initSub(target, in.e);
+      }
+      if (!good) return false;
+      if (fresh) {
+        reads.n = 0;
+        writes.n = 0;
+      }
+    }
+    return true;
+  }
+  // Initialize the object at `l` from `e`: in place for a class, else with its value.
+  bool initSub(const Loc& l, u32 e) {
+    if (l.alloc >= allocs.n) return internal("bad allocation");
+    // initializing a member of a union begins its lifetime ([basic.life]/1, [dcl.init.aggr]/6)
+    for (u32 i = 0; i < l.pathN; i++)
+      if (unionAt(l, i)) setActive(l, i, l.path[i]);
+    TypeId at = typeAt(allocs[l.alloc].ty, l.path, l.pathN);
+    if (types[at].kind == TyKind::Class) return evalInto(e, l);
+    Val v;
+    return evalR(e, Val(), Val(), v) && storeVal(l, v);
+  }
+  // Initialize the object at `l` with the prvalue `e` of class type: the object is the result
+  // object of `e` ([dcl.init.general]/16, [basic.lval]/5).
+  bool evalInto(u32 e, const Loc& l) {
+    Depth d(*this);
+    if (!d.ok) return false;
+    const TExpr& x = prog.exprs[e];
+    switch (x.kind) {
+      case TK::Build:
+        // zero-initialized, then the values written in element order ([dcl.init.aggr]/8)
+        return storeVal(l, zeroObj(static_cast<TypeId>(x.value))) && initList(l, x.argsFrom, x.argsN, false);
+      case TK::Cond: {
+        if (x.flag) break;
+        u64 c;
+        return evalInt(x.a, Val(), Val(), c) && evalInto(c != 0 ? x.b : x.c, l);
+      }
+      case TK::Comma: return evalDiscard(x.a, Val(), Val()) && evalInto(x.b, l);
+      case TK::Call: case TK::MCall: {
+        Val unused;
+        return invoke(e, &l, unused);
+      }
+      case TK::Ctor: {
+        const TFun* f = prog.def(x.fn);
+        if (!f) return internal("no definition of the constructor");
+        // [class.ctor.general]/5: the constructor initializes the object, `this` pointing to it
+        Vec<u32> params;
+        bool good = initParams(x, f, params);
+        if (good) {
+          Vec<u64> r0, w0;
+          for (u32 i = 0; i < reads.n; i++) r0.push(reads[i]);
+          for (u32 i = 0; i < writes.n; i++) w0.push(writes[i]);
+          Val unused;
+          good = call(f, params, ptrVal(addrOf(l)), nullptr, unused, &l);
+          free(reads.p);
+          free(writes.p);
+          reads = r0;
+          writes = w0;
+        } else {
+          endParams(params);
+        }
+        free(params.p);
+        return good;
+      }
+      default: break;
+    }
+    Val v;
+    return evalR(e, Val(), Val(), v) && storeVal(l, v);
+  }
+  // The parameters of the call `x` of `f`, each a new object initialized with its argument
+  // ([expr.call]/7), in the order semantic analysis recorded: [expr.call]/8, the
+  // initializations are indeterminately sequenced. `params` holds the objects in the order of
+  // the parameters (NONE for one not yet created).
+  bool initParams(const TExpr& x, const TFun* f, Vec<u32>& params) {
+    if (x.seq == Seq::Unset) return undecided();
+    u32 n = x.argsN < f->paramsN ? x.argsN : f->paramsN;
+    for (u32 i = 0; i < n; i++) params.push(NONE);
+    for (u32 j = 0; j < n; j++) {
+      u32 i = x.seq == Seq::Reversed ? n - 1 - j : j;
+      TypeId ty = prog.params[f->paramsFrom + i].ty;
+      u32 a = alloc(ty, false);
+      params[i] = a;
+      if (!initSub(Loc{a, {}, 0}, prog.args[x.argsFrom + i])) return false;
+      // [expr.call]/7, implementation-defined, decided by semantic analysis (TParam::atEnd): a
+      // parameter destroyed at the end of the full-expression of the call is one of its
+      // temporaries; the others end when the function exits. Either way in the reverse order of
+      // construction.
+      if (prog.params[f->paramsFrom + i].atEnd) temps.push(a);
+    }
+    return true;
+  }
+  void endParams(const Vec<u32>& params) {
+    for (u32 i = 0; i < params.n; i++)
+      if (params[i] != NONE) allocs[params[i]].live = false;
+  }
+  // A class prvalue reached as a value: semantic analysis gives every evaluated class prvalue
+  // its result object, an object it initializes or a temporary it materializes
+  // ([class.temporary]/2, [expr.context]/2), so the machine never creates one itself.
+  bool noResult() { return internal("a class prvalue without a result object"); }
+  // The definition of the function a Call, MCall or Ctor node calls (Program.def?).
+  const TFun* callee(const TExpr& x) const { return prog.def(x.fn); }
+  Val zeroOf(TypeId ty) const {
+    if (types[ty].kind == TyKind::MemPtr) return intVal(~0ull);  // the null member pointer value
+    bool pointer = types[ty].kind == TyKind::Ptr || types[ty].kind == TyKind::Ref;
+    return pointer || types.isBasic(ty, Basic::NullptrT) ? ptrVal(Ptr()) : intVal(0);
+  }
+
+  // Runs a full-expression: the temporaries it creates are destroyed as its last step
+  // ([class.temporary]/4).
+  template <class F>
+  bool full(F f) {
+    u32 mark = temps.n;
+    bool good = f();
+    // [class.temporary]/4, /8: the temporaries are destroyed in the reverse order of their
+    // construction, and their lifetimes end
+    for (u32 i = temps.n; good && i > mark; i--)
+      if (allocs[temps[i - 1]].live && needsDtor(allocs[temps[i - 1]].ty)) good = destroyObj(Loc{temps[i - 1], {}, 0}, allocs[temps[i - 1]].ty);
+    for (u32 i = mark; good && i < temps.n; i++) allocs[temps[i]].live = false;
+    temps.n = mark;
+    return good;
+  }
+
+  // Whether objects of the type have a destructor to run: a class whose destructor is not
+  // trivial, or an array of them ([class.dtor]/8).
+  bool needsDtor(TypeId ty) const {
+    while (types[ty].kind == TyKind::Array) ty = types[ty].inner;
+    if (types[ty].kind != TyKind::Class) return false;
+    for (u32 i = 0; i < prog.dtors.n; i++)
+      if (prog.dtors[i].cls == types[ty].cls) return true;
+    return false;
+  }
+  // Destruction of the object at `l` of type `ty`. A class object by the plan semantic analysis
+  // made for its class ([class.dtor]/13, DtorInfo): its destructor's body with `this` pointing to
+  // it, then the subobjects the plan lists, in its order. A complete object of array type: its
+  // elements in the reverse order of their construction ([class.dtor]/13).
+  bool destroyObj(const Loc& l, TypeId ty) {
+    Depth d(*this);
+    if (!d.ok) return false;
+    if (types[ty].kind == TyKind::Array) {
+      if (!needsDtor(types[ty].inner)) return true;
+      for (u32 i = types[ty].bound; i > 0; i--) {
+        Loc e;
+        u32 k = i - 1;
+        if (!extend(l, &k, 1, e) || !destroyObj(e, types[ty].inner)) return false;
+      }
+      return true;
+    }
+    return types[ty].kind != TyKind::Class || destroyClass(l, types[ty].cls);
+  }
+  bool destroyClass(const Loc& l, lookup::ClassId cls) {
+    Depth d(*this);
+    if (!d.ok) return false;
+    const DtorInfo* plan = nullptr;
+    for (u32 i = 0; i < prog.dtors.n && !plan; i++)
+      if (prog.dtors[i].cls == cls) plan = &prog.dtors[i];
+    if (!plan) return true;
+    if (plan->body.v != NONE) {
+      const TFun* f = prog.def(plan->body);
+      if (!f) return internal("no definition of the destructor");
+      Vec<u32> none;
+      Vec<u64> r0, w0;
+      for (u32 i = 0; i < reads.n; i++) r0.push(reads[i]);
+      for (u32 i = 0; i < writes.n; i++) w0.push(writes[i]);
+      Val unused;
+      bool good = call(f, none, ptrVal(addrOf(l)), nullptr, unused);
+      free(reads.p);
+      free(writes.p);
+      reads = r0;
+      writes = w0;
+      if (!good) return false;
+    }
+    for (u32 i = 0; i < plan->partsN; i++) {
+      const DtorPart& part = prog.dtorParts[plan->partsFrom + i];
+      Loc m;
+      if (!extend(l, prog.paths.p + part.pathFrom, part.pathN, m) || !destroyClass(m, part.cls)) return false;
+    }
+    return true;
+  }
+  // Destroy the objects of the allocations, the last first, and end their lifetimes.
+  bool destroyAll(const u32* as, u32 n) {
+    for (u32 i = n; i > 0; i--)
+      if (allocs[as[i - 1]].live && needsDtor(allocs[as[i - 1]].ty) && !destroyObj(Loc{as[i - 1], {}, 0}, allocs[as[i - 1]].ty))
+        return false;
+    for (u32 i = 0; i < n; i++) allocs[as[i]].live = false;
+    return true;
+  }
+
+  static bool has(const Vec<u64>& v, u64 k) {
+    for (u32 i = 0; i < v.n; i++)
+      if (v[i] == k) return true;
+    return false;
+  }
+  // An order of evaluation that semantic analysis did not decide (Sema::sequence).
+  bool undecided() { return internal("an order of evaluation that semantic analysis did not decide"); }
+  // Evaluate two unsequenced operands in the order semantic analysis recorded.
+  template <class A, class B>
+  bool unsequenced(Seq o, A evalA, B evalB) {
+    if (o == Seq::Written) return unsequencedPair(evalA, evalB);
+    if (o == Seq::Reversed) return unsequencedPair(evalB, evalA);
+    return undecided();
+  }
+  // Evaluate two operands that are unsequenced relative to each other, the first one first.
+  // [intro.execution]/10: a side effect on a scalar that is unsequenced relative to another
+  // side effect on it, or to a value computation using it, is undefined. The check does not
+  // depend on which is evaluated first.
+  template <class A, class B>
+  bool unsequencedPair(A evalA, B evalB) {
+    Vec<u64> r0 = reads, w0 = writes;
+    reads = Vec<u64>();
+    writes = Vec<u64>();
+    bool good = evalA();
+    Vec<u64> ra = reads, wa = writes;
+    reads = Vec<u64>();
+    writes = Vec<u64>();
+    good = good && evalB();
+    if (good) {
+      bool conflict = false;
+      for (u32 i = 0; i < wa.n && !conflict; i++) conflict = has(reads, wa[i]) || has(writes, wa[i]);
+      for (u32 i = 0; i < writes.n && !conflict; i++) conflict = has(ra, writes[i]);
+      if (conflict) good = ub("[intro.execution]/10", "unsequenced modification and access of an object");
+    }
+    for (u32 i = 0; i < ra.n; i++) r0.push(ra[i]);
+    for (u32 i = 0; i < reads.n; i++) r0.push(reads[i]);
+    for (u32 i = 0; i < wa.n; i++) w0.push(wa[i]);
+    for (u32 i = 0; i < writes.n; i++) w0.push(writes[i]);
+    free(ra.p); free(wa.p); free(reads.p); free(writes.p);
+    reads = r0;
+    writes = w0;
+    return good;
+  }
+
+  // Indirection, [expr.unary.op]/1: the pointer must point to an object.
+  bool derefPtr(const Ptr& p, Loc& l) {
+    if (p.kind == PK::Null) return ub("[expr.unary.op]/1", "indirection through a null pointer");
+    bool past = p.kind == PK::Elem ? p.idx >= p.bound : p.past;
+    if (past) return ub("[expr.unary.op]/1", "indirection through a past-the-end pointer");
+    if (!live(p.alloc)) return false;
+    l.alloc = p.alloc;
+    l.pathN = p.pathN;
+    for (u32 i = 0; i < p.pathN; i++) l.path[i] = p.path[i];
+    if (p.kind == PK::Elem) {
+      if (l.pathN >= kMaxPath) return internal("array nesting too deep");
+      l.path[l.pathN++] = p.idx;
+    }
+    return true;
+  }
+
+  // Address of an object, [expr.unary.op]/3: an array element or another object.
+  Ptr addrOf(const Loc& l) {
+    Ptr p;
+    p.alloc = l.alloc;
+    p.kind = PK::Whole;
+    p.pathN = l.pathN;
+    for (u32 i = 0; i < l.pathN; i++) p.path[i] = l.path[i];
+    if (l.pathN == 0) return p;
+    TypeId parent = typeAt(allocs[l.alloc].ty, l.path, l.pathN - 1);
+    if (types[parent].kind != TyKind::Array) return p;
+    p.kind = PK::Elem;
+    p.pathN = l.pathN - 1;
+    p.idx = l.path[l.pathN - 1];
+    p.bound = types[parent].bound;
+    return p;
+  }
+  // The path of the object a pointer points to, if it points to one.
+  bool objectPath(const Ptr& p, Loc& out) const {
+    if (p.kind == PK::Null || (p.kind == PK::Elem ? p.idx >= p.bound : p.past)) return false;
+    out.alloc = p.alloc;
+    out.pathN = p.pathN;
+    for (u32 i = 0; i < p.pathN; i++) out.path[i] = p.path[i];
+    if (p.kind == PK::Elem) out.path[out.pathN++] = p.idx;
+    return true;
+  }
+  // The offset in its allocation of the address a pointer represents ([basic.compound]/3).
+  u64 ptrOffset(const Ptr& p) const {
+    TypeId root = allocs[p.alloc].ty;
+    TypeId at = typeAt(root, p.path, p.pathN);
+    u64 off = L.offsetOf(t, types, root, p.path, p.pathN);
+    if (p.kind == PK::Elem) return off + p.idx * sizeOf(types[at].kind == TyKind::Array ? types[at].inner : at);
+    return off + (p.past ? sizeOf(at) : 0);
+  }
+  // The type without its cv-qualifications, for similarity ([conv.qual]/2).
+  TypeId unqual(TypeId ty) {
+    const Type x = types[ty];
+    switch (x.kind) {
+      case TyKind::Ptr: return types.ptr(false, unqual(x.inner));
+      case TyKind::Array: return types.array(false, unqual(x.inner), x.bound);
+      case TyKind::Ref: return types.ref(false, unqual(x.inner));
+      default: return ty;
+    }
+  }
+  bool standardLayoutClass(TypeId ty) const {
+    if (types[ty].kind != TyKind::Class) return false;
+    const ClassLayout* c = L.cls(types[ty].cls);
+    return c && c->standardLayout;
+  }
+  // `static_cast` from a pointer to void to a pointer to `to`, [expr.static.cast]/12: to an
+  // object pointer-interconvertible with the one pointed to, if one has the type: a
+  // standard-layout class object and its first non-static data member, transitively
+  // ([basic.compound]/7).
+  bool fromVoid(TypeId to, const Ptr& p, Ptr& out) {
+    out = p;
+    if (p.kind == PK::Null) return true;
+    // an address that does not satisfy the alignment of the type gives an unspecified pointer
+    // value; that of an allocation with a weaker alignment depends on where it is
+    u64 al = alignOf(to);
+    if (ptrOffset(p) % al != 0 || alignOf(allocs[p.alloc].ty) < al)
+      return stop("unspecified",
+                  "a pointer converted from void* to a type whose alignment the address may not satisfy [expr.static.cast]/12");
+    Loc l;
+    if (!objectPath(p, l)) return true;
+    TypeId root = allocs[p.alloc].ty;
+    // up through members of unions, and base class subobjects and first members of
+    // standard-layout classes
+    while (l.pathN > 0 && (unionAt(l, l.pathN - 1) || interKid(typeAt(root, l.path, l.pathN - 1), l.path[l.pathN - 1])))
+      l.pathN--;
+    if (findInterconvertible(l, root, unqual(to), 1000)) out = addrOf(l);
+    return true;
+  }
+  // Whether the subobject `k` of a standard-layout class object of type `ty` is
+  // pointer-interconvertible with it ([basic.compound]/4): its base class subobject and its first
+  // non-static data member, unless that is a bit-field (interKids in Machine.lean).
+  bool interKid(TypeId ty, u32 k) const {
+    if (!standardLayoutClass(ty)) return false;
+    const ClassLayout* c = L.cls(types[ty].cls);
+    if (c->isUnion) return false;
+    u32 first = c->hasBase ? 1 : 0;
+    return (c->hasBase && k == 0) || (k == first && first < c->membersN && L.width(*c, first) == 0);
+  }
+  // The first object, in the order `interconvertible` in Machine.lean lists them, of type `want`
+  // pointer-interconvertible with the one at `l` going down: each member of a union, the first
+  // member of a standard-layout class; a bit-field has no address ([class.bit]/3).
+  bool findInterconvertible(Loc& l, TypeId root, TypeId want, u32 fuel) {
+    if (fuel == 0) return false;
+    TypeId at = typeAt(root, l.path, l.pathN);
+    if (unqual(at) == want) return true;
+    if (types[at].kind != TyKind::Class || l.pathN >= kMaxPath) return false;
+    const ClassLayout* c = L.cls(types[at].cls);
+    if (!c) return false;
+    if (c->isUnion) {
+      for (u32 k = 0; k < c->membersN; k++) {
+        if (L.width(*c, k) != 0) continue;
+        l.path[l.pathN++] = k;
+        if (findInterconvertible(l, root, want, fuel - 1)) return true;
+        l.pathN--;
+      }
+      return false;
+    }
+    if (!c->standardLayout) return false;
+    for (u32 k = 0; k < c->membersN && k < 2; k++) {
+      if (!interKid(at, k)) continue;
+      l.path[l.pathN++] = k;
+      if (findInterconvertible(l, root, want, fuel - 1)) return true;
+      l.pathN--;
+    }
+    return false;
+  }
+
+  // Pointer arithmetic, [expr.add]/4. `k` is the signed offset; `huge` means it does not
+  // fit, which is always outside the array.
+  bool ptrAdd(Ptr p, long long k, bool huge, Ptr& out) {
+    out = p;
+    if (p.kind == PK::Null) {
+      if (k == 0 && !huge) return true;
+      return ub("[expr.add]/4", "arithmetic on a null pointer");
+    }
+    if (p.kind == PK::Elem) {
+      long long j = static_cast<long long>(p.idx) + k;
+      if (huge || j < 0 || j > static_cast<long long>(p.bound))
+        return ub("[expr.add]/4", "pointer arithmetic outside the array");
+      out.idx = static_cast<u32>(j);
+      return true;
+    }
+    long long j = (p.past ? 1 : 0) + k;
+    if (huge || (j != 0 && j != 1)) return ub("[expr.add]/4", "pointer arithmetic outside the object");
+    out.past = j == 1;
+    return true;
+  }
+
+  // Pointer subtraction, [expr.add]/5.
+  bool ptrDiff(const Ptr& p, const Ptr& q, long long& out) {
+    if (p.kind == PK::Null && q.kind == PK::Null) { out = 0; return true; }
+    if (p.kind == PK::Elem && q.kind == PK::Elem) {
+      if (!samePath(p, q)) return ub("[expr.add]/5", "subtraction of pointers into different arrays");
+      out = static_cast<long long>(p.idx) - static_cast<long long>(q.idx);
+      return true;
+    }
+    if (p.kind == PK::Whole && q.kind == PK::Whole && samePath(p, q)) {
+      out = (p.past ? 1 : 0) - (q.past ? 1 : 0);
+      return true;
+    }
+    return ub("[expr.add]/5", "subtraction of pointers to different objects");
+  }
+
+  static bool cmp(CmpOp op, long long a, long long b) {
+    switch (op) {
+      case CmpOp::Lt: return a < b;
+      case CmpOp::Gt: return a > b;
+      case CmpOp::Le: return a <= b;
+      case CmpOp::Ge: return a >= b;
+      case CmpOp::Eq: return a == b;
+      case CmpOp::Ne: return a != b;
+    }
+    return false;
+  }
+
+  // [expr.rel]/4: for unequal pointers into one allocation, whether `p` is required to
+  // compare less than `q`: elements of one array (a past-the-end pointer being element n) by
+  // subscript, and different members of one object, or subobjects of them, by declaration
+  // order. False where neither is required to compare greater.
+  bool ptrOrder(const Ptr& p, const Ptr& q, bool& less) const {
+    if (p.kind == q.kind && samePath(p, q)) {
+      less = p.kind == PK::Elem ? p.idx < q.idx : !p.past && q.past;
+      return true;
+    }
+    Loc a, b;
+    if (!objectPath(p, a) || !objectPath(q, b)) return false;
+    for (u32 i = 0; i < a.pathN && i < b.pathN; i++)
+      if (a.path[i] != b.path[i]) {
+        // not where the members are of a union, nor between a base class subobject, which is
+        // not a member, and a member
+        if (unionAt(a, i) || (baseAt(a, i) && (a.path[i] == 0 || b.path[i] == 0))) return false;
+        less = a.path[i] < b.path[i];
+        return true;
+      }
+    return false;
+  }
+  // Pointer comparison, [expr.eq]/4 and [expr.rel]/4, /5.
+  bool ptrCmp(CmpOp op, const Ptr& p, const Ptr& q, bool& out) {
+    auto pastEnd = [](const Ptr& x) { return x.kind == PK::Elem ? x.idx == x.bound : x.kind == PK::Whole && x.past; };
+    bool same;
+    if (samePtr(p, q)) same = true;
+    else if (p.kind == PK::Null || q.kind == PK::Null) same = false;
+    // [expr.eq]/4: pointers that represent the same address compare equal
+    else if (p.alloc == q.alloc) same = ptrOffset(p) == ptrOffset(q);
+    // one past the end of one object against another object is unspecified
+    else if (pastEnd(p) || pastEnd(q))
+      return stop("unspecified", "comparison of a past-the-end pointer with a pointer to another object [expr.eq]/4");
+    else same = false;
+    if (op == CmpOp::Eq || op == CmpOp::Ne) {
+      out = op == CmpOp::Eq ? same : !same;
+      return true;
+    }
+    // [expr.rel]/5: pointers that compare equal
+    if (same) {
+      out = op == CmpOp::Le || op == CmpOp::Ge;
+      return true;
+    }
+    if (p.kind == PK::Null || q.kind == PK::Null)
+      return stop("unspecified", "relational comparison of unrelated pointers [expr.rel]/4");
+    if (p.alloc != q.alloc)
+      return stop("unspecified", "relational comparison of pointers to different objects [expr.rel]/4");
+    bool less;
+    if (!ptrOrder(p, q, less))
+      return stop("unspecified", "relational comparison of pointers not ordered by [expr.rel]/4");
+    out = less ? op == CmpOp::Lt || op == CmpOp::Le : op == CmpOp::Gt || op == CmpOp::Ge;
+    return true;
+  }
+
+  u64 convert(Basic to, u64 v) const { return convertBits(t, to, v); }
+  // An undefined operation of the shared integer arithmetic stops the machine.
+  bool lift(bool ok, const Undefined& u) { return ok || ub(u.rule, u.what); }
+
+  bool lookupVar(Obj id, bool global, u32& a) {
+    if (global) {
+      for (u32 i = 0; i < globals.n; i++)
+        if (globals[i].obj == id) { a = globals[i].alloc; return true; }
+      return internal("unknown global");
+    }
+    for (u32 i = locals.n; i > frameBase; i--)
+      if (locals[i - 1].obj == id) { a = locals[i - 1].alloc; return true; }
+    return internal("unknown local");
+  }
+
+  // Whether a typed expression is an lvalue.
+  bool isLvalue(u32 e) const {
+    const TExpr& x = prog.exprs[e];
+    switch (x.kind) {
+      case TK::Var: case TK::Deref: case TK::Assign: case TK::Compound: case TK::StrLit: case TK::Temp:
+      case TK::Member: case TK::MemAccess: case TK::Activate: case TK::Base:
+        return true;
+      case TK::Cond: return x.flag;
+      case TK::Comma: return isLvalue(x.b);
+      default: return false;
+    }
+  }
+
+  struct Depth {
+    Machine& m;
+    bool ok;
+    explicit Depth(Machine& mm) : m(mm), ok(++mm.depth <= mm.depthLimit) {
+      if (!ok) m.stop("limit", "evaluation nested too deeply");
+    }
+    ~Depth() { m.depth--; }
+  };
+
+  bool evalInt(u32 e, const Val& old, const Val& rhs, u64& out) {
+    Val v;
+    if (!evalR(e, old, rhs, v)) return false;
+    if (v.kind != VK::Int) return internal("integer expected");
+    out = v.i;
+    return true;
+  }
+  bool evalPtr(u32 e, const Val& old, const Val& rhs, Ptr& out) {
+    Val v;
+    if (!evalR(e, old, rhs, v)) return false;
+    if (v.kind != VK::Ptr) return internal("pointer expected");
+    out = v.p;
+    return true;
+  }
+  static Val intVal(u64 i) {
+    Val v;
+    v.kind = VK::Int;
+    v.i = i;
+    return v;
+  }
+  static Val ptrVal(const Ptr& p) {
+    Val v;
+    v.kind = VK::Ptr;
+    v.p = p;
+    return v;
+  }
+
+  bool evalL(u32 e, const Val& old, const Val& rhs, Loc& l) {
+    Depth d(*this);
+    if (!d.ok) return false;
+    const TExpr& x = prog.exprs[e];
+    switch (x.kind) {
+      case TK::Var: {
+        u32 a;
+        if (!lookupVar(x.obj, x.flag, a)) return false;
+        l.alloc = a;
+        l.pathN = 0;
+        return true;
+      }
+      case TK::StrLit: {
+        // [lex.string]/9: a string literal object has static storage duration; whether
+        // equal literals share an object is unspecified. Policy: they do.
+        l.pathN = 0;
+        for (u32 i = 0; i < strings.n; i++) {
+          const StrObj& o = strings[i];
+          if (o.b != x.basic || o.n != x.argsN) continue;
+          bool same = true;
+          for (u32 k = 0; k < o.n && same; k++) same = prog.units[o.from + k] == prog.units[x.argsFrom + k];
+          if (same) { l.alloc = o.alloc; return true; }
+        }
+        Alloc a{strType(x.basic, x.argsN), true, cells.n, x.argsN};
+        for (u32 k = 0; k < x.argsN; k++) {
+          cells.push(Cell{true, intVal(convert(x.basic, prog.units[x.argsFrom + k]))});
+          cellW.push(0);
+          cellLoc.push(k);
+        }
+        allocs.push(a);
+        strings.push(StrObj{x.basic, x.argsFrom, x.argsN, allocs.n - 1});
+        l.alloc = allocs.n - 1;
+        return true;
+      }
+      case TK::Deref: {
+        Ptr p;
+        return evalPtr(x.a, old, rhs, p) && derefPtr(p, l);
+      }
+      case TK::Temp:
+        // [conv.rval]: the prvalue initializes the temporary, its result object
+        l = Loc{alloc(static_cast<TypeId>(x.value), false), {}, 0};
+        if (!initSub(l, x.a)) return false;
+        // [class.temporary]/11: temporaries are destroyed in the reverse order of their
+        // initialization, so one is listed once its initialization is complete
+        temps.push(l.alloc);
+        return true;
+      case TK::Activate: {
+        // [class.union.general]/6: after the value computation of the operands and before the
+        // assignment, the union members the left operand nominates are created where they are
+        // not active, the outermost first
+        if (!evalL(x.a, old, rhs, l) || !live(l.alloc)) return false;
+        for (u32 j = x.argsN; j > 0; j--) {
+          u32 d = prog.args[x.argsFrom + j - 1];
+          if (d >= l.pathN) continue;
+          u32 i = l.pathN - 1 - d;
+          if (unionAt(l, i)) setActive(l, i, l.path[i]);
+        }
+        return true;
+      }
+      case TK::Member: {
+        if (!evalL(x.a, old, rhs, l) || !live(l.alloc)) return false;
+        // [expr.ref]/10: the object expression designates an object of its class
+        TypeId at = typeAt(allocs[l.alloc].ty, l.path, l.pathN);
+        if (types[at].kind != TyKind::Class || types[at].cls != x.cls)
+          return ub("[expr.ref]/10", "member access through a glvalue that does not designate an object of the class");
+        if (l.pathN >= kMaxPath) return internal("subobjects nested too deeply");
+        l.path[l.pathN++] = static_cast<u32>(x.value2);
+        return true;
+      }
+      case TK::Base: {
+        // [dcl.init.ref]/5: the base class subobject of the object, which need not be within its
+        // lifetime ([basic.life]/8)
+        if (!evalL(x.a, old, rhs, l)) return false;
+        TypeId at = typeAt(allocs[l.alloc].ty, l.path, l.pathN);
+        if (types[at].kind != TyKind::Class || types[at].cls != x.cls)
+          return ub("[dcl.init.ref]/5, [defns.undefined]",
+                    "the base class subobject of a glvalue that does not designate an object of the derived class");
+        if (l.pathN >= kMaxPath) return internal("subobjects nested too deeply");
+        l.path[l.pathN++] = 0;
+        return true;
+      }
+      case TK::MemAccess: {
+        // [expr.mptr.oper]/4: E1 is sequenced before E2
+        u64 k;
+        if (!evalL(x.a, old, rhs, l) || !evalInt(x.b, old, rhs, k) || !live(l.alloc)) return false;
+        // /4: an object of another type; /6: the null member pointer value
+        TypeId at = typeAt(allocs[l.alloc].ty, l.path, l.pathN);
+        if (types[at].kind != TyKind::Class || types[at].cls != x.cls)
+          return ub("[expr.mptr.oper]/4", "a pointer to member applied to an object of another type");
+        if (k == ~0ull) return ub("[expr.mptr.oper]/6", "a pointer to member that is the null member pointer value");
+        if (l.pathN >= kMaxPath) return internal("subobjects nested too deeply");
+        l.path[l.pathN++] = static_cast<u32>(k);
+        return true;
+      }
+      case TK::Assign: {
+        // [expr.assign]/1: the right operand is sequenced before the left operand
+        Val v;
+        TypeId ty = static_cast<TypeId>(x.value);
+        const TExpr& rb = prog.exprs[x.b];
+        if (types.isBasic(ty, Basic::UChar) && rb.kind == TK::Load && types.isBasic(static_cast<TypeId>(rb.value), Basic::UChar)) {
+          Loc sl;
+          if (!evalL(rb.a, old, rhs, sl) || !readUChar(sl, v)) return false;
+        } else if (!evalR(x.b, old, rhs, v)) {
+          return false;
+        }
+        return evalL(x.a, old, rhs, l) && writeAt(l, ty, v);
+      }
+      case TK::Compound: {
+        Val rv, o, nv;
+        TypeId ty = static_cast<TypeId>(x.value);
+        return evalR(x.b, old, rhs, rv) && evalL(x.a, old, rhs, l) && readAt(l, ty, o) &&
+               evalR(x.c, o, rv, nv) && writeAt(l, ty, nv);
+      }
+      case TK::Cond: {
+        u64 c;
+        return evalInt(x.a, old, rhs, c) && evalL(c != 0 ? x.b : x.c, old, rhs, l);
+      }
+      case TK::Comma:
+        return evalDiscard(x.a, old, rhs) && evalL(x.b, old, rhs, l);
+      default:
+        return internal("not an lvalue");
+    }
+  }
+
+  bool evalDiscard(u32 e, const Val& old, const Val& rhs) {
+    Depth d(*this);
+    if (!d.ok) return false;
+    if (isLvalue(e)) {
+      Loc l;
+      return evalL(e, old, rhs, l);
+    }
+    Val v;
+    return evalR(e, old, rhs, v);
+  }
+
+  bool evalR(u32 e, const Val& old, const Val& rhs, Val& out) {
+    Depth d(*this);
+    if (!d.ok) return false;
+    const TExpr& x = prog.exprs[e];
+    switch (x.kind) {
+      case TK::IntLit: out = intVal(x.value); return true;
+      case TK::NullPtr: out = ptrVal(Ptr()); return true;
+      case TK::Old: out = old; return true;
+      case TK::Rhs: out = rhs; return true;
+      case TK::Load: {
+        Loc l;
+        return evalL(x.a, old, rhs, l) && readAt(l, static_cast<TypeId>(x.value), out);
+      }
+      case TK::Build: return noResult();
+      case TK::Zero: {
+        TypeId ty = static_cast<TypeId>(x.value);
+        out = isArrayOrClass(ty) ? zeroObj(ty) : zeroOf(ty);
+        return true;
+      }
+      case TK::InThis: return internal("a default member initializer outside an initialization");
+      case TK::FromVoid: {
+        Ptr p, q;
+        if (!evalPtr(x.a, old, rhs, p) || !fromVoid(static_cast<TypeId>(x.value), p, q)) return false;
+        out = ptrVal(q);
+        return true;
+      }
+      case TK::Upcast: {
+        // [conv.ptr]/3: the null pointer value stays null; a pointer to an object of the class
+        // points to its base class subobject
+        Ptr p;
+        if (!evalPtr(x.a, old, rhs, p)) return false;
+        if (p.kind == PK::Null) {
+          out = ptrVal(p);
+          return true;
+        }
+        Loc l;
+        if (!objectPath(p, l))
+          return stop("limit", "a pointer past the end of an object converted to a pointer to a base class is not modelled");
+        TypeId at = typeAt(allocs[l.alloc].ty, l.path, l.pathN);
+        if (types[at].kind != TyKind::Class || types[at].cls != x.cls)
+          return ub("[conv.ptr]/3, [defns.undefined]",
+                    "a pointer that does not point to an object of the derived class converted to a base class");
+        for (u64 i = 0; i < x.value2; i++) {
+          if (l.pathN >= kMaxPath) return internal("subobjects nested too deeply");
+          l.path[l.pathN++] = 0;
+        }
+        out = ptrVal(addrOf(l));
+        return true;
+      }
+      case TK::Downcast: {
+        // [expr.static.cast]/11: to the object of the derived class whose base class subobject the
+        // pointer points to; the null pointer value stays null; otherwise undefined
+        Ptr p;
+        if (!evalPtr(x.a, old, rhs, p)) return false;
+        if (p.kind == PK::Null) {
+          out = ptrVal(p);
+          return true;
+        }
+        auto bad = [&] {
+          return ub("[expr.static.cast]/11",
+                    "a pointer to a base class that does not point to a base class subobject of an object of the derived class");
+        };
+        Loc l;
+        if (!objectPath(p, l) || l.pathN < x.value2) return bad();
+        u32 pre = l.pathN - static_cast<u32>(x.value2);
+        TypeId root = allocs[l.alloc].ty;
+        // each step up is from a base class subobject to the object of which it is one
+        for (u32 i = pre; i < l.pathN; i++) {
+          if (l.path[i] != 0) return bad();
+          TypeId up = typeAt(root, l.path, i);
+          const ClassLayout* c = types[up].kind == TyKind::Class ? L.cls(types[up].cls) : nullptr;
+          if (!c || !c->hasBase) return bad();
+        }
+        TypeId at = typeAt(root, l.path, pre);
+        if (types[at].kind != TyKind::Class || types[at].cls != x.cls) return bad();
+        l.pathN = pre;
+        out = ptrVal(addrOf(l));
+        return true;
+      }
+      case TK::Decay: {
+        Loc l;
+        if (!evalL(x.a, old, rhs, l)) return false;
+        Ptr p;
+        p.kind = PK::Elem;
+        p.alloc = l.alloc;
+        p.pathN = l.pathN;
+        for (u32 i = 0; i < l.pathN; i++) p.path[i] = l.path[i];
+        p.idx = 0;
+        p.bound = arrayLen(typeAt(allocs[l.alloc].ty, l.path, l.pathN));
+        out = ptrVal(p);
+        return true;
+      }
+      case TK::IntConv: {
+        u64 v;
+        if (!evalInt(x.a, old, rhs, v)) return false;
+        out = intVal(convert(x.basic, v));
+        return true;
+      }
+      case TK::PtrToBool: {
+        Ptr p;
+        if (!evalPtr(x.a, old, rhs, p)) return false;
+        out = intVal(p.kind != PK::Null);
+        return true;
+      }
+      case TK::Neg: {
+        u64 v;
+        if (!evalInt(x.a, old, rhs, v)) return false;
+        u64 r;
+        Undefined u;
+        if (!lift(negInt(t, x.basic, v, r, u), u)) return false;
+        out = intVal(r);
+        return true;
+      }
+      case TK::BitNot: {
+        u64 v;
+        if (!evalInt(x.a, old, rhs, v)) return false;
+        out = intVal(convert(x.basic, ~v));
+        return true;
+      }
+      case TK::LogNot: {
+        u64 v;
+        if (!evalInt(x.a, old, rhs, v)) return false;
+        out = intVal(v == 0);
+        return true;
+      }
+      case TK::Arith: {
+        u64 a, b, r;
+        Undefined u;
+        if (!unsequenced(x.seq, [&] { return evalInt(x.a, old, rhs, a); }, [&] { return evalInt(x.b, old, rhs, b); }) ||
+            !lift(arithInt(t, static_cast<IntOp>(x.op), x.basic, a, b, r, u), u))
+          return false;
+        out = intVal(r);
+        return true;
+      }
+      case TK::Shift: {
+        // [expr.shift]/4: E1 is sequenced before E2
+        u64 a, b;
+        if (!evalInt(x.a, old, rhs, a) || !evalInt(x.b, old, rhs, b)) return false;
+        u64 r;
+        Undefined u;
+        if (!lift(shiftInt(t, x.flag, x.basic, x.basic2, a, b, r, u), u)) return false;
+        out = intVal(r);
+        return true;
+      }
+      case TK::Cmp: {
+        u64 a, b;
+        if (!unsequenced(x.seq, [&] { return evalInt(x.a, old, rhs, a); }, [&] { return evalInt(x.b, old, rhs, b); }))
+          return false;
+        out = intVal(cmpInt(t, static_cast<CmpOp>(x.op), x.basic, a, b));
+        return true;
+      }
+      case TK::PtrAdd:
+      case TK::Index: {
+        Ptr p, q;
+        u64 i;
+        if (x.kind == TK::PtrAdd) {
+          if (!unsequenced(x.seq, [&] { return evalPtr(x.a, old, rhs, p); }, [&] { return evalInt(x.b, old, rhs, i); }))
+            return false;
+        } else if (x.flag) {
+          // [expr.sub]/1: the first expression as written is sequenced before the second
+          if (!evalInt(x.b, old, rhs, i) || !evalPtr(x.a, old, rhs, p)) return false;
+        } else {
+          if (!evalPtr(x.a, old, rhs, p) || !evalInt(x.b, old, rhs, i)) return false;
+        }
+        // the offset as a mathematical integer; an unsigned value above the signed range
+        // cannot be inside any array
+        bool sg = isSignedBasic(t, x.basic2);
+        bool huge = !sg && (i >> 63);
+        long long k = static_cast<long long>(i);
+        if (x.kind == TK::PtrAdd && x.flag) {
+          if (!huge && k == static_cast<long long>(0x8000000000000000ull)) huge = true;
+          else k = -k;
+        }
+        if (!ptrAdd(p, k, huge, q)) return false;
+        out = ptrVal(q);
+        return true;
+      }
+      case TK::PtrDiff: {
+        Ptr p, q;
+        long long r;
+        if (!unsequenced(x.seq, [&] { return evalPtr(x.a, old, rhs, p); }, [&] { return evalPtr(x.b, old, rhs, q); }) ||
+            !ptrDiff(p, q, r))
+          return false;
+        out = intVal(static_cast<u64>(r));
+        return true;
+      }
+      case TK::PtrCmp: {
+        Ptr p, q;
+        bool r;
+        if (!unsequenced(x.seq, [&] { return evalPtr(x.a, old, rhs, p); }, [&] { return evalPtr(x.b, old, rhs, q); }) ||
+            !ptrCmp(static_cast<CmpOp>(x.op), p, q, r))
+          return false;
+        out = intVal(r);
+        return true;
+      }
+      case TK::LogAnd: {
+        u64 a;
+        if (!evalInt(x.a, old, rhs, a)) return false;
+        if (a == 0) { out = intVal(0); return true; }
+        return evalR(x.b, old, rhs, out);
+      }
+      case TK::LogOr: {
+        u64 a;
+        if (!evalInt(x.a, old, rhs, a)) return false;
+        if (a != 0) { out = intVal(1); return true; }
+        return evalR(x.b, old, rhs, out);
+      }
+      case TK::Cond: {
+        if (x.flag) return internal("lvalue conditional as a prvalue");
+        u64 c;
+        return evalInt(x.a, old, rhs, c) && evalR(c != 0 ? x.b : x.c, old, rhs, out);
+      }
+      case TK::PostIncr: {
+        Loc l;
+        Val o, nv;
+        TypeId ty = static_cast<TypeId>(x.value);
+        if (!evalL(x.a, old, rhs, l) || !readAt(l, ty, o) || !evalR(x.c, o, intVal(1), nv) || !writeAt(l, ty, nv))
+          return false;
+        out = o;
+        return true;
+      }
+      case TK::Addr: {
+        Loc l;
+        if (!evalL(x.a, old, rhs, l)) return false;
+        out = ptrVal(addrOf(l));
+        return true;
+      }
+      case TK::Comma:
+        return evalDiscard(x.a, old, rhs) && evalR(x.b, old, rhs, out);
+      case TK::FloatLit: out = intVal(x.value); return true;
+      case TK::FloatConv: {
+        u64 v, r;
+        Undefined u;
+        if (!evalInt(x.a, old, rhs, v) || !lift(convFloat(t, x.basic, x.basic2, v, r, u), u)) return false;
+        out = intVal(r);
+        return true;
+      }
+      case TK::FNeg: {
+        u64 v;
+        if (!evalInt(x.a, old, rhs, v)) return false;
+        out = intVal(negFloat(formatOf(t, x.basic), v));
+        return true;
+      }
+      case TK::FArith: {
+        u64 a, b, r;
+        Undefined u;
+        if (!unsequenced(x.seq, [&] { return evalInt(x.a, old, rhs, a); }, [&] { return evalInt(x.b, old, rhs, b); }) ||
+            !lift(arithFloat(formatOf(t, x.basic), static_cast<FloatOp>(x.op), a, b, r, u), u))
+          return false;
+        out = intVal(r);
+        return true;
+      }
+      case TK::FCmp: {
+        u64 a, b;
+        if (!unsequenced(x.seq, [&] { return evalInt(x.a, old, rhs, a); }, [&] { return evalInt(x.b, old, rhs, b); }))
+          return false;
+        out = intVal(cmpFloat(formatOf(t, x.basic), static_cast<CmpOp>(x.op), a, b));
+        return true;
+      }
+      case TK::EnumConv: {
+        u64 v, r;
+        if (!evalInt(x.a, old, rhs, v)) return false;
+        if (!enumConvert(t, x, v, r))
+          return ub("[expr.static.cast]/8", "value outside the range of the enumeration");
+        out = intVal(r);
+        return true;
+      }
+      case TK::Call: case TK::MCall: {
+        const TFun* f = callee(x);
+        if (f && types[f->ret].kind == TyKind::Class) return noResult();
+        return invoke(e, nullptr, out);
+      }
+      case TK::ThisPtr: out = thisVal; return true;
+      case TK::Ctor: return noResult();
+      default:
+        return internal("lvalue used as a prvalue");
+    }
+  }
+
+  // A call, [expr.call]: of a function, or of a member function for the object a glvalue
+  // designates; a function returning a class initializes `*result`.
+  bool invoke(u32 e, const Loc* result, Val& out) {
+    Depth d(*this);
+    if (!d.ok) return false;
+    const TExpr x = prog.exprs[e];
+    const TFun* f = callee(x);
+    Val self;
+    // [expr.call]/8: the order of the initializations of the parameters is the one semantic
+    // analysis recorded
+    if (x.seq == Seq::Unset) return undecided();
+    Vec<u32> params;
+    bool early = x.kind == TK::MCall && x.flag;
+    if (x.kind == TK::MCall) {
+      // [expr.call]/8: the postfix-expression, with its object expression, is sequenced
+      // before the arguments; in operator notation the operands are sequenced as for the
+      // built-in operator, for `=` the right one first ([over.match.oper]/2, [expr.assign]/1)
+      if (early) {
+        if (!f) return internal("no definition of the called function");
+        if (!initParams(x, f, params)) {
+          endParams(params);
+          free(params.p);
+          return false;
+        }
+      }
+      Loc l;
+      bool ok = evalL(x.a, Val(), Val(), l) && live(l.alloc);
+      TypeId at = ok ? typeAt(allocs[l.alloc].ty, l.path, l.pathN) : 0;
+      if (!ok) {
+        free(params.p);
+        return false;
+      }
+      // [basic.life]/7, /8: a member function is not called for an object outside its lifetime
+      // (checked by `live`); [expr.ref]/10: the object expression designates an object of its class
+      if (types[at].kind != TyKind::Class || types[at].cls != x.cls) {
+        free(params.p);
+        return ub("[expr.ref]/10", "a member function called through a glvalue that does not designate an object of the class");
+      }
+      if (!f) return internal("no definition of the called function");
+      // [expr.call]/7: the implicit object parameter refers to the object; `this` points to it
+      self = ptrVal(addrOf(l));
+    } else if (!f) {
+      // the one external function the machine models, by its name with C language linkage
+      // ([dcl.link]/7): C's putchar writes the argument converted to unsigned char and returns it
+      Val v;
+      if (x.argsN != 1 || !evalR(prog.args[x.argsFrom], Val(), Val(), v)) return x.argsN == 1 ? false : internal("no definition of the called function");
+      const lookup::Fun& k = prog.functions[x.fn];
+      if (!(k.tag == lookup::FunKind::Free && k.name == Str("putchar") && k.cLinkage) || v.kind != VK::Int)
+        return internal("no definition of the called function");
+      if (!tick()) return false;
+      u64 b = v.i & 0xff;
+      output.push(static_cast<char>(b));
+      out = intVal(b);
+      return true;
+    }
+    bool good = early || initParams(x, f, params);
+    if (good) {
+      // [intro.execution]/12: the body of a called function does not interleave with the
+      // caller's other evaluations, so its accesses do not count here
+      Vec<u64> r0, w0;
+      for (u32 i = 0; i < reads.n; i++) r0.push(reads[i]);
+      for (u32 i = 0; i < writes.n; i++) w0.push(writes[i]);
+      good = call(f, params, self, result, out);
+      free(reads.p);
+      free(writes.p);
+      reads = r0;
+      writes = w0;
+    } else {
+      endParams(params);
+    }
+    free(params.p);
+    return good;
+  }
+
+  // Function call, [expr.call]: the body runs with the parameters, already initialized.
+  // `obj`: for a constructor, the object it initializes before its body.
+  bool call(const TFun* f, const Vec<u32>& params, const Val& self, const Loc* result, Val& out,
+            const Loc* obj = nullptr) {
+    Depth d(*this);
+    if (!d.ok) return false;
+    if (!tick()) return false;
+    u32 savedBase = frameBase, savedLocals = locals.n;
+    frameBase = locals.n;
+    for (u32 i = 0; i < params.n; i++) locals.push(Bind{Obj::ofVar(prog.params[f->paramsFrom + i].var), params[i]});
+    Flow flow;
+    Val ret;
+    Val savedThis = thisVal;
+    bool savedHas = hasResult;
+    Loc savedResult = resultLoc;
+    thisVal = self;
+    hasResult = result != nullptr;
+    if (result) resultLoc = *result;
+    bool good = true;
+    // a constructor first initializes its object, each initialization a full-expression
+    // ([class.base.init]/7, /15)
+    if (obj) {
+      Loc o = *obj;
+      for (u32 i = 0; i < f->initN && good; i++) good = full([&] { return initList(o, f->initFrom + i, 1, false); });
+    }
+    if (good) good = execBlock(f->bodyFrom, f->bodyN, flow, ret);
+    thisVal = savedThis;
+    hasResult = savedHas;
+    resultLoc = savedResult;
+    for (u32 i = 0; i < params.n; i++)
+      if (!prog.params[f->paramsFrom + i].atEnd) allocs[params[i]].live = false;
+    locals.n = savedLocals;
+    frameBase = savedBase;
+    if (!good) return false;
+    if (flow == Flow::Return) { out = ret; return true; }
+    if (types.isBasic(f->ret, Basic::Void)) { out = Val(); return true; }
+    return ub("[stmt.return]/4", "flowing off the end of a function that returns a value");
+  }
+
+  // Statements of a block. Variables declared in it die at its end ([basic.stc.auto]/1).
+  bool execBlock(u32 from, u32 n, Flow& flow, Val& ret) {
+    Depth d(*this);
+    if (!d.ok) return false;
+    u32 savedLocals = locals.n;
+    Vec<u32> made;
+    bool good = execSeq(prog.lists.p + from, n, made, flow, ret);
+    // [stmt.dcl]/2: the block's variables are destroyed in the reverse order of their
+    // construction when control leaves it
+    if (good) good = destroyAll(made.p, made.n);
+    free(made.p);
+    locals.n = savedLocals;
+    return good;
+  }
+
+  bool execSeq(const u32* ids, u32 n, Vec<u32>& made, Flow& flow, Val& ret) {
+    flow = Flow::Normal;
+    for (u32 i = 0; i < n; i++) {
+      const TStmt& s = prog.stmts[ids[i]];
+      if (s.kind == TS::Decl) {
+        if (!tick()) return false;
+        // automatic storage: the object starts with an erroneous value ([basic.indet]/1),
+        // unless its initializer is a list, which value-initializes what it does not name;
+        // a jump past the declaration leaves the object uninitialized ([stmt.dcl]/2)
+        u32 a = alloc(s.ty, s.flag && !seeking);
+        locals.push(Bind{s.obj, a});
+        made.push(a);
+        if (!seeking && !full([&] { return initList(Loc{a, {}, 0}, s.listFrom, s.listN, true); })) return false;
+      } else if (s.kind == TS::Group) {
+        if (!execSeq(prog.lists.p + s.listFrom, s.listN, made, flow, ret)) return false;
+        if (flow != Flow::Normal) return true;
+      } else {
+        if (!exec(ids[i], flow, ret)) return false;
+        if (flow != Flow::Normal) return true;
+      }
+    }
+    return true;
+  }
+
+  bool exec(u32 id, Flow& flow, Val& ret) {
+    Depth d(*this);
+    if (!d.ok) return false;
+    const TStmt& s = prog.stmts[id];
+    flow = Flow::Normal;
+    if (seeking) {
+      // Jumping to a label of the enclosing switch ([stmt.switch]/5): statements are passed
+      // over until the label is reached, entering nested statements but not nested switches
+      // ([stmt.switch]/4).
+      auto afterBody = [&](u32 cnd, u32 it, u32 body, Flow f) {
+        if (seeking) { flow = Flow::Normal; return true; }
+        if (f == Flow::Break) { flow = Flow::Normal; return true; }
+        if (f == Flow::Return) { flow = Flow::Return; return true; }
+        if (it != NONE && !full([&] { return evalDiscard(it, Val(), Val()); })) return false;
+        return loop(cnd, it, body, true, flow, ret);
+      };
+      switch (s.kind) {
+        case TS::CaseL:
+          if (!seekDefault && seekVal == s.val) seeking = false;
+          return exec(s.s1, flow, ret);
+        case TS::DefaultL:
+          if (seekDefault) seeking = false;
+          return exec(s.s1, flow, ret);
+        case TS::Block: return execBlock(s.listFrom, s.listN, flow, ret);
+        case TS::Decl: case TS::Group: break;   // handled below, as when not jumping
+        case TS::If: {
+          if (!exec(s.s1, flow, ret)) return false;
+          if (!seeking || s.s2 == NONE) return true;
+          return exec(s.s2, flow, ret);
+        }
+        case TS::While: case TS::Do: {
+          Flow f;
+          if (!exec(s.s1, f, ret)) return false;
+          return afterBody(s.e, NONE, s.s1, f);
+        }
+        case TS::For: {
+          Flow f;
+          if (!exec(s.s3, f, ret)) return false;
+          return afterBody(s.e, s.e2, s.s3, f);
+        }
+        default: return true;
+      }
+    }
+    switch (s.kind) {
+      case TS::Nop: return true;
+      case TS::CaseL: case TS::DefaultL: return exec(s.s1, flow, ret);   // [stmt.switch]/6
+      case TS::Switch: {
+        u64 v;
+        if (!tick() || !full([&] { return evalInt(s.e, Val(), Val(), v); })) return false;
+        // [stmt.switch]/5
+        bool match = false;
+        for (u32 i = 0; i < s.listN && !match; i++) match = prog.caseVals[s.listFrom + i] == v;
+        if (!match && !s.flag) return true;
+        seeking = true;
+        seekDefault = !match;
+        seekVal = v;
+        Flow f;
+        bool good = exec(s.s1, f, ret);
+        seeking = false;
+        if (!good) return false;
+        flow = f == Flow::Break ? Flow::Normal : f;
+        return true;
+      }
+      case TS::Expr: return tick() && full([&] { return evalDiscard(s.e, Val(), Val()); });
+      case TS::Decl: case TS::Group: {
+        u32 one = id;
+        u32 savedLocals = locals.n;
+        Vec<u32> made;
+        bool good = execSeq(&one, 1, made, flow, ret);
+        for (u32 i = 0; i < made.n; i++) allocs[made[i]].live = false;
+        free(made.p);
+        locals.n = savedLocals;
+        return good;
+      }
+      case TS::Block: return execBlock(s.listFrom, s.listN, flow, ret);
+      case TS::If: {
+        u64 c;
+        if (!tick() || !full([&] { return evalInt(s.e, Val(), Val(), c); })) return false;
+        if (c != 0) return exec(s.s1, flow, ret);
+        if (s.s2 != NONE) return exec(s.s2, flow, ret);
+        return true;
+      }
+      case TS::While: return loop(s.e, NONE, s.s1, true, flow, ret);
+      case TS::Do: return loop(s.e, NONE, s.s1, false, flow, ret);
+      case TS::For: {
+        if (s.s1 == NONE) return loop(s.e, s.e2, s.s3, true, flow, ret);
+        // the declaration's scope is the whole loop ([stmt.for])
+        u32 savedLocals = locals.n;
+        Vec<u32> made;
+        u32 init = s.s1;
+        bool good = execSeq(&init, 1, made, flow, ret);
+        if (good && flow == Flow::Normal) good = loop(s.e, s.e2, s.s3, true, flow, ret);
+        if (good) good = destroyAll(made.p, made.n);
+        free(made.p);
+        locals.n = savedLocals;
+        return good;
+      }
+      case TS::Return:
+        flow = Flow::Return;
+        ret = Val();
+        if (s.e == NONE) return true;
+        // [stmt.return]/2: the operand initializes the result object of the call
+        if (hasResult) {
+          Loc l = resultLoc;
+          return full([&] { return evalInto(s.e, l); });
+        }
+        return full([&] { return evalR(s.e, Val(), Val(), ret); });
+      case TS::Break: flow = Flow::Break; return true;
+      case TS::Continue: flow = Flow::Continue; return true;
+    }
+    return internal("bad statement");
+  }
+
+  // Iteration, [stmt.while], [stmt.do], [stmt.for]. `test` says whether the condition is
+  // checked before the first body.
+  bool loop(u32 cnd, u32 it, u32 body, bool test, Flow& flow, Val& ret) {
+    for (;;) {
+      if (!tick()) return false;
+      if (test && cnd != NONE) {
+        u64 c;
+        if (!full([&] { return evalInt(cnd, Val(), Val(), c); })) return false;
+        if (c == 0) { flow = Flow::Normal; return true; }
+      }
+      test = true;
+      Flow f;
+      if (!exec(body, f, ret)) return false;
+      if (f == Flow::Break) { flow = Flow::Normal; return true; }
+      if (f == Flow::Return) { flow = Flow::Return; return true; }
+      if (it != NONE && !full([&] { return evalDiscard(it, Val(), Val()); })) return false;
+    }
+  }
+
+  // [basic.start]: static storage is zero-initialized, then initialized, then main is called.
+  // [basic.start.static]/2: zero-initialization (the allocation) and constant initialization
+  // strongly happen before any dynamic initialization; [basic.start.dynamic]/3: the ordered
+  // dynamic initializations of one translation unit happen in the order of the definitions,
+  // here all before `main` ([basic.start.dynamic]/5, implementation-defined).
+  bool runProgram(u64& exitValue) {
+    for (u32 i = 0; i < prog.globals.n; i++) {
+      const TGlobal& g = prog.globals[i];
+      globals.push(Bind{g.obj, alloc(g.ty, true)});
+    }
+    for (int phase = 0; phase < 2; phase++)
+      for (u32 i = 0; i < prog.globals.n; i++) {
+        const TGlobal& g = prog.globals[i];
+        if (g.constant != (phase == 0)) continue;
+        if (!full([&] { return initList(Loc{globals[i].alloc, {}, 0}, g.initFrom, g.initN, true); })) return false;
+      }
+    Vec<u32> none;
+    Val r;
+    const TFun* f = prog.def(prog.main);
+    if (!f) return internal("no main");
+    if (!call(f, none, Val(), nullptr, r)) return false;
+    // [basic.start.term]/1, /3: returning from main destroys the objects with static storage
+    // duration, in the reverse order of their initialization
+    Vec<u32> gs;
+    for (u32 i = 0; i < globals.n; i++) gs.push(globals[i].alloc);
+    bool good = destroyAll(gs.p, gs.n);
+    free(gs.p);
+    if (!good) return false;
+    if (r.kind != VK::Int) return internal("main did not return an int");
+    exitValue = r.i;
+    return true;
+  }
+};
+
+}  // namespace
+
+int run(const Target& t, const Program& prog, const Types& types, FILE* out, FILE* outcome) {
+  // the element types of string literal objects must exist before the table is frozen
+  Types& mut = const_cast<Types&>(types);
+  Machine m(t, prog, mut);
+  u64 v = 0;
+  bool ok = m.runProgram(v);
+  fwrite(m.output.p, 1, m.output.n, out);
+  fflush(out);
+  if (ok) {
+    fprintf(outcome, "exit %lld\n", static_cast<long long>(v));
+    return 0;
+  }
+  fprintf(outcome, "%s\n", m.stopMsg);
+  return strncmp(m.stopMsg, "internal", 8) == 0 ? 3 : 1;
+}
+
+}  // namespace lang

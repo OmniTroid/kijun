@@ -1,0 +1,2 @@
+#define while if
+while

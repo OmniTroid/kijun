@@ -1,0 +1,183 @@
+# One literal per line. `id: literal` marks a case where a dialect is expected to differ
+# from the standard because of that catalogue entry.
+# [lex.icon]
+0
+1
+42
+2147483647
+2147483648
+4294967295
+4294967296
+9223372036854775807
+0x7fffffff
+0x80000000
+0xffffffff
+0x100000000
+0x7fffffffffffffff
+0x8000000000000000
+0xffffffffffffffff
+017
+0'17
+0b101
+0B1111'0000
+1'000'000
+0xdead'beef
+1u
+1U
+4294967296u
+1l
+1L
+1ul
+1lu
+1UL
+1Lu
+1ll
+1LL
+1ull
+1LLU
+0x8000000000000000ll
+1z
+1Z
+1uz
+1zu
+size-suffix-signed: 0x8000000000000000z
+18446744073709551615u
+18446744073709551615ull
+decimal-literal-as-unsigned: 9223372036854775808
+decimal-literal-as-unsigned: 18446744073709551615
+decimal-literal-as-int128: 9223372036854775809
+decimal-literal-as-int128: 10000000000000000000l
+integer-literal-truncated: 18446744073709551616
+integer-literal-truncated: 18446744073709551617u
+08
+0x
+octal-prefix: 0o17
+octal-prefix: 0O7'7
+# [lex.fcon]
+1.0
+1.
+.5
+1e10
+1E-3
+1.5e+2
+0.1
+0.1f
+0.1F
+0.1l
+0.1L
+3.14159265358979323846
+1e308
+1.7976931348623157e308
+4.9e-324
+2.2250738585072014e-308
+1e-400
+1e-46f
+3.4028235e38f
+0x1p0
+0x1.8p1
+0x.8p0
+0x1p-1074
+0x1.fffffffffffffp1023
+0x1.0000000000000800000001p0
+0x1.00000000000008p0
+0x1.00000000000018p0
+1'000.5
+1e1'0
+float-overflow-infinity: 1e999
+float-overflow-infinity: 1e39f
+0x1.0
+1.0e+
+# [lex.ccon]
+'a'
+'0'
+'\n'
+'\t'
+'\\'
+'\''
+'"'
+'\"'
+'\?'
+'\0'
+'\7'
+'\101'
+'\377'
+'\x41'
+'\x7f'
+'\xff'
+'\o{101}'
+'\x{41}'
+'A'
+'\u{41}'
+u8'a'
+u8'\x7f'
+u8'\xff'
+u'a'
+u'é'
+u'￿'
+U'a'
+U'\U0001F600'
+U'\u{1F600}'
+L'a'
+L'é'
+L'\xffffffff'
+escape-out-of-range: '\400'
+u8'é'
+u'\U0001F600'
+escape-out-of-range: u'\x10000'
+escape-out-of-range: u8'\x100'
+escape-out-of-range: L'\x100000000'
+''
+multichar-literal: 'ab'
+multichar-literal: 'abcd'
+multichar-literal: 'abcde'
+multichar-literal: 'a\x41'
+unknown-escape: '\q'
+escape-e: '\e'
+'\ud800'
+!ucn-out-of-range: '\U00110000'
+# [lex.string]
+""
+"a"
+"abc"
+"a\nb"
+"\x41\102"
+"\xff"
+"é"
+"\U0001F600"
+u8"a"
+u8"é"
+u"a"
+u"\U0001F600"
+U"\U0001F600"
+L"ab"
+L"é"
+R"(a\nb)"
+R"x()")x"
+u8R"(é)"
+"a" "b"
+"a" u8"b"
+u"a" "b" u"c"
+"\x41" "1"
+"a" R"(\)" "c"
+u8"a" u"b"
+u"a" U"b"
+L"a" u"b"
+escape-out-of-range: u8"\x100"
+escape-out-of-range: "\x100"
+escape-out-of-range: u"\x10000"
+escape-out-of-range: "\400"
+unknown-escape: "\q"
+escape-e: "\e"
+# [lex.ext]
+12_km
+1.5_m
+1e5_x
+0x1_y
+0x1p3_f
+'a'_c
+u'a'_c
+"s"_s
+u8"s"_s
+"a"_s "b"
+"a"_s "b"_s
+"a"_s "b"_t

@@ -1,0 +1,2829 @@
+// Mirrors formal/Cxx/Syntax/Parser.lean. Each function names the grammar production it
+// implements.
+#include "lookup.h"
+
+namespace lang {
+namespace {
+
+using lex::TokKind;
+using lex::Token;
+using lookup::ClassKey;
+using lookup::EnumId;
+using lookup::EventId;
+
+const char* const kTypeKeywords[] = {"void",  "bool",   "char",    "short",   "int",      "long",     "signed",
+                                     "unsigned", "float", "double", "wchar_t", "char8_t", "char16_t", "char32_t"};
+const u32 kDepthLimit = 4000;  // policy: nesting limit
+
+// The decl-specifiers ([dcl.spec.general]/1) the subset does not model yet outside the places that
+// take them: a declaration that starts with one is rejected as not in the reference yet, not read
+// as an expression. Mirrors laterSpecifiers in Parser.lean.
+const char* const kLaterSpecifiers[] = {"volatile", "static",   "extern",   "inline",    "constexpr", "auto",
+                                        "register", "thread_local", "decltype", "typename", "consteval",
+                                        "constinit", "mutable", "virtual", "friend", "alignas"};
+// The declarations the subset does not model yet, by the keyword they start with (laterDeclarations).
+struct LaterDecl { const char* kw; const char* what; };
+const LaterDecl kLaterDeclarations[] = {
+    {"namespace", "a namespace definition or namespace alias is not in the reference yet"},
+    {"template", "a template declaration is not in the reference yet"},
+    {"static_assert", "a static_assert-declaration is not in the reference yet"},
+    {"asm", "an asm-declaration is not in the reference yet"},
+    {"export", "an export-declaration is not in the reference yet"},
+    {"concept", "a concept definition is not in the reference yet"}};
+
+struct Parser {
+  const Vec<Token>& ts;
+  Types& types;
+  Ast& ast;
+  Diag& diag;
+  u32 pos = 0;
+  u32 depth = 0;
+  // The parser keeps no table of names: it holds semantic analysis's declarations as they are
+  // at the point it has reached (lookup.h, the lookup point of MODEL.md 2.3), tells it of each
+  // declaration at its point of declaration, and asks every question about a name through the
+  // one classification query, `lk.classify`. The functions below are one-line uses of it.
+  lookup::State lk;
+  using Found = lookup::Found;
+  using Lookup = lookup::Lookup;
+  using Kind = lookup::Kind;
+  using Region = lookup::Region;
+
+  Parser(const Vec<Token>& t, Types& ty, Ast& a, Diag& d) : ts(t), types(ty), ast(a), diag(d) { lk.init(ty); }
+
+  u32 line() const { return pos < ts.n ? ts[pos].line : 0; }
+  bool fail(const char* msg) {
+    if (diag.ok) {
+      diag.ok = false;
+      snprintf(diag.msg, sizeof diag.msg, "line %u: %s", line(), msg);
+    }
+    return false;
+  }
+  bool isPunct(const char* s, u32 at) const {
+    return at < ts.n && ts[at].kind == TokKind::Punct && ts[at].text == Str(s);
+  }
+  bool isPunct(const char* s) const { return isPunct(s, pos); }
+  bool isKw(const char* s, u32 at) const {
+    return at < ts.n && ts[at].kind == TokKind::Keyword && ts[at].text == Str(s);
+  }
+  bool isKw(const char* s) const { return isKw(s, pos); }
+  bool isIdent(u32 at) const { return at < ts.n && ts[at].kind == TokKind::Ident; }
+  bool expect(const char* s) {
+    if (isPunct(s)) { pos++; return true; }
+    char m[64];
+    snprintf(m, sizeof m, "expected '%s'", s);
+    return fail(m);
+  }
+  bool typeKeyword(u32 at) const {
+    if (at >= ts.n || ts[at].kind != TokKind::Keyword) return false;
+    for (const char* k : kTypeKeywords)
+      if (ts[at].text == Str(k)) return true;
+    return false;
+  }
+  // The type `n` names in an unqualified lookup, if it names one.
+  bool typeNamed(Str n, TypeId& ty) const {
+    Found f = lk.classify(Lookup::Unqual, n);
+    if (f.kind != Found::Type) return false;
+    ty = f.ty;
+    return true;
+  }
+  void declareName(Str n) { lk.declare(n, Kind::nonType()); }
+  // What a lookup found, as the syntax tree records it for semantic analysis to bind the name to
+  // (Ref, MODEL.md 14): an index in `ast.refs`. Mirrors refOf in Parser.lean.
+  u32 refOf(const Found& f, Str n) {
+    Ref r;
+    r.from = ast.ids.n;
+    Vec<u32> set;
+    lk.lookupSet(f, n, set);
+    for (u32 i = 0; i < set.n; i++) ast.ids.push(set[i]);
+    free(set.p);
+    r.n = ast.ids.n - r.from;
+    r.naming = f.naming;
+    r.parent = f.parent;
+    ast.refs.push(r);
+    return ast.refs.n - 1;
+  }
+  // The declarations an unqualified lookup of `n` finds ([basic.lookup.unqual]).
+  u32 lookupRef(Str n) { return refOf(lk.classify(Lookup::Unqual, n), n); }
+  // The declarations of `n` in the innermost scope, and in the parent of a guarded one, which a
+  // declaration of `n` there must not conflict with ([basic.scope.scope]/4, [basic.scope.block]/2).
+  u32 priorRef(Str n) { return refOf(lk.classify(Lookup::Innermost, n), n); }
+  // Declares `n` in the innermost scope; the ID of its event.
+  u32 declareId(Str n) {
+    u32 id = lk.next();
+    declareName(n);
+    return id;
+  }
+  void declareType(Str n, TypeId t, bool td = false) { lk.declare(n, Kind::type(t, td)); }
+  // Type-only lookup ([basic.lookup.elab]/1): the innermost type name, skipping other names,
+  // and whether it is a typedef-name.
+  bool typeOnly(Str n, TypeId& ty, bool* td = nullptr) const {
+    Found f = lk.classify(Lookup::TypeOnly, n);
+    if (f.kind != Found::Type) return false;
+    ty = f.ty;
+    if (td) *td = f.typedef_;
+    return true;
+  }
+  // The private or protected member type that an unqualified (or type-only) lookup of the name
+  // at `at` finds, which may not be named here ([class.access.general]/4); fails if so.
+  bool checkFound(u32 at, bool typeOnlyLookup = false) {
+    if (!isIdent(at)) return true;
+    Found f = lk.classify(typeOnlyLookup ? Lookup::TypeOnly : Lookup::Unqual, ts[at].text);
+    if (f.kind == Found::Type && f.inaccessible) {
+      pos = at;
+      return fail("a private or protected member is named");
+    }
+    return true;
+  }
+  // The declaration of `n` in the innermost scope.
+  Found inScope(Str n) const { return lk.classify(Lookup::Innermost, n); }
+  // The class named `n` declared in the innermost scope, or none (NONE).
+  ClassId classInScope(Str n) const {
+    Found f = inScope(n);
+    if (f.kind != Found::Type || types[f.ty].kind != TyKind::Class) return ClassId{};
+    return types[f.ty].cls;
+  }
+  // [basic.scope.scope]/4, /6: a variable, function or enumerator `n` conflicts with a
+  // typedef-name `n` declared in the same scope.
+  bool notTypedef(Str n) {
+    if (inScope(n).typedef_) return fail("the name is declared as a typedef-name in this scope");
+    return true;
+  }
+  // Declares `n` as a member of class `cls` with access `acc` ([class.mem.general]/3).
+  void declareMember(ClassId cls, Access acc, Str n, bool isType, TypeId ty, bool td = false) {
+    lk.declareMember(cls, acc, n, isType ? Kind::type(ty, td) : Kind::nonType());
+  }
+  bool memberAccessible(ClassId cls, Str n) const { return lk.memberAccessible(cls, n); }
+  // nested-name-specifier ([expr.prim.id.qual]) at `at`: the first name found by a lookup that
+  // considers only types ([basic.lookup.qual]/1), each later one a member type of the class before
+  // it ([class.qual]/1), whose access is checked ([class.access.general]/1). 0 if the tokens do not
+  // start with a type name and `::`; 1 with the type and the position after the last `::`; -1 for
+  // an inaccessible member type (failing if `report`).
+  int nestedName(u32 at, TypeId& t, u32& rest, bool report) {
+    if (!isIdent(at) || !isPunct("::", at + 1) || !typeOnly(ts[at].text, t)) return 0;
+    if (lk.classify(Lookup::TypeOnly, ts[at].text).inaccessible) {
+      if (report) { pos = at; fail("a private or protected member is named"); }
+      return -1;
+    }
+    at += 2;
+    while (isIdent(at) && isPunct("::", at + 1) && types[t].kind == TyKind::Class) {
+      ClassId c = types[t].cls;
+      Found m = lk.classify(Lookup::Member, ts[at].text, c);
+      if (m.kind != Found::Type) break;
+      TypeId mt = m.ty;
+      if (!memberAccessible(c, ts[at].text)) {
+        if (report) { pos = at; fail("a private or protected member is named"); }
+        return -1;
+      }
+      t = mt;
+      at += 2;
+    }
+    rest = at;
+    return 1;
+  }
+  // A qualified name of a type, `C::...::n` ([dcl.type.simple]): as `nestedName`, with the type,
+  // whether it is a typedef-name, and the position after it.
+  int qualifiedType(u32 at, TypeId& t, bool& td, u32& rest, bool report) {
+    TypeId cls;
+    int r = nestedName(at, cls, rest, report);
+    if (r <= 0) return r;
+    if (types[cls].kind != TyKind::Class || !isIdent(rest)) return 0;
+    ClassId c = types[cls].cls;
+    Found m = lk.classify(Lookup::Member, ts[rest].text, c);
+    if (m.kind != Found::Type) return 0;
+    t = m.ty;
+    td = m.typedef_;
+    if (!memberAccessible(c, ts[rest].text)) {
+      if (report) { pos = rest; fail("a private or protected member is named"); }
+      return -1;
+    }
+    rest++;
+    return 1;
+  }
+  bool laterSpecifier(u32 at) const {
+    for (const char* k : kLaterSpecifiers)
+      if (isKw(k, at)) return true;
+    return false;
+  }
+  // What the tokens at `pos` start that the subset does not model yet at the start of a
+  // declaration or a statement: a declaration of kLaterDeclarations, an inline namespace, an
+  // explicit instantiation, or an attribute ([dcl.attr.grammar]/1); fails saying so. Mirrors
+  // laterDeclaration in Parser.lean.
+  bool laterDeclaration() {
+    if (isKw("inline") && isKw("namespace", pos + 1)) return !fail("an inline namespace is not in the reference yet");
+    if (isKw("extern") && isKw("template", pos + 1)) return !fail("an explicit instantiation is not in the reference yet");
+    for (const LaterDecl& d : kLaterDeclarations)
+      if (isKw(d.kw)) return !fail(d.what);
+    if (isPunct("[") && isPunct("[", pos + 1)) return !fail("an attribute is not in the reference yet");
+    return false;
+  }
+  bool startsType(u32 at) {
+    if (typeKeyword(at) || isKw("const", at) || isKw("enum", at) || isKw("struct", at) || isKw("class", at) ||
+        isKw("union", at) || laterSpecifier(at))
+      return true;
+    if (at >= ts.n || ts[at].kind != TokKind::Ident) return false;
+    if (isPunct("::", at + 1)) {
+      // `C::n` starts a type when it names a member type; otherwise it is a qualified-id
+      bool saved = lk.any, td;
+      lk.any = true;
+      TypeId t;
+      u32 rest;
+      int r = qualifiedType(at, t, td, rest, false);
+      lk.any = saved;
+      return r == 1;
+    }
+    TypeId ty;
+    return typeNamed(ts[at].text, ty);
+  }
+
+  // The type a combination of simple-type-specifiers designates ([dcl.type.simple]/3).
+  static bool basicOf(const Vec<Str>& ks, Basic& out) {
+    auto n = [&](const char* k) { u32 c = 0; for (u32 i = 0; i < ks.n; i++) c += ks[i] == Str(k); return c; };
+    u32 sg = n("signed"), un = n("unsigned");
+    if (sg + un > 1) return false;
+    bool u = un == 1, s = sg == 1;
+    auto all = [&](const char* a, const char* b, const char* c, const char* d) {
+      for (u32 i = 0; i < ks.n; i++)
+        if (!(ks[i] == Str(a) || ks[i] == Str(b) || ks[i] == Str(c) || ks[i] == Str(d))) return false;
+      return true;
+    };
+    auto single = [&](const char* k) { return ks.n == 1 && ks[0] == Str(k); };
+    if (single("void")) { out = Basic::Void; return true; }
+    if (single("bool")) { out = Basic::Bool; return true; }
+    if (single("float")) { out = Basic::Float; return true; }
+    if (single("double")) { out = Basic::Double; return true; }
+    if (n("long") == 1 && n("double") == 1 && ks.n == 2) { out = Basic::LongDouble; return true; }
+    if (single("wchar_t")) { out = Basic::WChar; return true; }
+    if (single("char8_t")) { out = Basic::Char8; return true; }
+    if (single("char16_t")) { out = Basic::Char16; return true; }
+    if (single("char32_t")) { out = Basic::Char32; return true; }
+    if (n("char") == 1 && all("char", "signed", "unsigned", "char")) {
+      out = u ? Basic::UChar : s ? Basic::SChar : Basic::Char;
+      return true;
+    }
+    if (n("short") == 1 && n("int") <= 1 && all("short", "int", "signed", "unsigned")) {
+      out = u ? Basic::UShort : Basic::Short;
+      return true;
+    }
+    if (n("long") == 2 && n("int") <= 1 && all("long", "int", "signed", "unsigned")) {
+      out = u ? Basic::ULLong : Basic::LLong;
+      return true;
+    }
+    if (n("long") == 1 && n("int") <= 1 && all("long", "int", "signed", "unsigned")) {
+      out = u ? Basic::ULong : Basic::Long;
+      return true;
+    }
+    if (n("long") == 0 && n("int") <= 1 && all("int", "signed", "unsigned", "int") && ks.n > 0) {
+      out = u ? Basic::UInt : Basic::Int;
+      return true;
+    }
+    return false;
+  }
+  // decl-specifier-seq restricted to type specifiers and `const`. The type is a combination
+  // of keywords, or one type name ([dcl.type.simple]), or `enum` and the name of an
+  // enumeration ([dcl.type.elab]).
+  bool declSpecs(bool& c, TypeId& base) {
+    Vec<Str> ks;
+    c = false;
+    bool named = false, good = true;
+    for (;;) {
+      TypeId ty;
+      bool td = false;
+      // the name in an elaborated-type-specifier: type-only lookup ([basic.lookup.elab]/1), or a
+      // qualified name; a typedef-name there is ill-formed ([dcl.type.elab]/6)
+      auto elabName = [&](u32 at, u32& after) -> int {
+        if (isPunct("::", at + 1)) return qualifiedType(at, ty, td, after, true);
+        after = at + 1;
+        if (!checkFound(at, true)) return -1;
+        return typeOnly(ts[at].text, ty, &td) ? 1 : 0;
+      };
+      if (isKw("enum") && isIdent(pos + 1)) {
+        u32 after;
+        int r = elabName(pos + 1, after);
+        if (r < 0) { good = false; break; }
+        if (r == 0 || types[ty].kind != TyKind::Enum) {
+          good = fail("the name after 'enum' does not name an enumeration");
+          break;
+        }
+        if (td) { good = fail("a typedef-name after 'enum'"); break; }
+        if (ks.n > 0 || named) { good = fail("invalid combination of type specifiers"); break; }
+        named = true;
+        base = ty;
+        pos = after;
+      } else if (isKw("struct") || isKw("class") || isKw("union")) {
+        // elaborated-type-specifier: the class-key agrees in kind with a class ([dcl.type.elab]/7):
+        // `union` for a union, `struct` or `class` for another class
+        bool unionKey = isKw("union");
+        if (!isIdent(pos + 1)) {
+          good = fail("a class defined other than at the start of a declaration is not in the reference yet");
+          break;
+        }
+        u32 after;
+        int r = elabName(pos + 1, after);
+        if (r < 0) { good = false; break; }
+        if (r == 0) {
+          good = fail("an elaborated type specifier that declares a class is not in the reference yet");
+          break;
+        }
+        if (types[ty].kind != TyKind::Class) { good = fail("the name does not name a class"); break; }
+        if (td) { good = fail("a typedef-name after a class-key"); break; }
+        if (unionKey != lk.isUnion(types[ty].cls)) { good = fail("the class-key does not agree with the class"); break; }
+        if (ks.n > 0 || named) { good = fail("invalid combination of type specifiers"); break; }
+        named = true;
+        base = ty;
+        pos = after;
+      } else if (isKw("const")) {
+        if (c) { good = fail("duplicate 'const'"); break; }
+        c = true;
+        pos++;
+      } else if (typeKeyword(pos)) {
+        if (named) { good = fail("invalid combination of type specifiers"); break; }
+        ks.push(ts[pos].text);
+        pos++;
+      } else if (isKw("enum")) {
+        good = fail("an enumeration defined other than at the start of a declaration is not in the reference yet");
+        break;
+      } else if (isIdent(pos) && isPunct("::", pos + 1)) {
+        // a qualified type name, [dcl.type.simple]; otherwise the declarator-id of a member
+        if (ks.n > 0 || named) break;
+        u32 after;
+        int r = qualifiedType(pos, ty, td, after, true);
+        if (r < 0) { good = false; break; }
+        if (r == 0) break;
+        named = true;
+        base = ty;
+        pos = after;
+      } else if (pos < ts.n && ts[pos].kind == TokKind::Ident && ks.n == 0 && !named &&
+                 typeNamed(ts[pos].text, ty)) {
+        if (!checkFound(pos)) { good = false; break; }
+        named = true;
+        base = ty;
+        pos++;
+      } else {
+        bool notYet = false;
+        notYet |= laterSpecifier(pos) || isKw("typedef");
+        if (notYet) good = fail("this specifier is not in the reference yet");
+        break;
+      }
+    }
+    if (good && !named) {
+      Basic b;
+      good = basicOf(ks, b) || fail("invalid combination of type specifiers");
+      if (good) base = types.basic(b);
+    }
+    free(ks.p);
+    return good;
+  }
+
+  // ptr-operator sequence: `*` with optional `const` ([dcl.ptr]).
+  // ptr-operator sequence: `*` with optional `const` ([dcl.ptr]) and `&` ([dcl.ref]).
+  void ptrOps(bool& c, TypeId& t) {
+    for (;;) {
+      TypeId cls;
+      u32 rest;
+      // [dcl.mptr]/2: nested-name-specifier `*`, where it designates a class (an inaccessible
+      // member type in it leaves the tokens to fail as a declarator)
+      if (nestedName(pos, cls, rest, false) == 1 && types[cls].kind == TyKind::Class && isPunct("*", rest)) {
+        pos = rest + 1;
+        t = types.memPtr(types[cls].cls, c, t);
+        c = false;
+        if (isKw("const")) { c = true; pos++; }
+        continue;
+      }
+      if (isPunct("*")) {
+        pos++;
+        t = types.ptr(c, t);
+        c = false;
+        if (isKw("const")) { c = true; pos++; }
+      } else if (isPunct("&")) {
+        pos++;
+        t = types.ref(c, t);
+        c = false;
+      } else {
+        return;
+      }
+    }
+  }
+
+  // type-id for the subset.
+  bool typeId(bool& c, TypeId& t) {
+    if (!declSpecs(c, t)) return false;
+    ptrOps(c, t);
+    // [dcl.name]/1: abstract declarators the subset does not model yet
+    if (isPunct("&&")) return fail("an rvalue reference is not in the reference yet");
+    if (isPunct("[")) return fail("an array type in a type-id is not in the reference yet");
+    return true;
+  }
+  // Whether a type-id at `at` is followed by `)`. Otherwise what follows `(` is an expression
+  // that starts with a simple-type-specifier, an explicit type conversion `T(...)` or `T{...}`
+  // ([expr.type.conv]), not a type-id ([dcl.ambig.res]/2).
+  bool typeIdInParens(u32 at) {
+    u32 save = pos;
+    Diag saved = diag;
+    pos = at;
+    bool c;
+    TypeId t;
+    bool parsed = typeId(c, t);
+    bool closed = !parsed || isPunct(")");
+    pos = save;
+    diag = saved;
+    return closed;
+  }
+
+  u32 mk(EKind k, u32 ln) {
+    Expr e{};
+    e.kind = k;
+    e.line = ln;
+    e.a = e.b = e.c = NONE;
+    ast.exprs.push(e);
+    return ast.exprs.n - 1;
+  }
+  struct Depth {
+    Parser& p;
+    bool ok;
+    explicit Depth(Parser& q) : p(q), ok(++q.depth <= kDepthLimit) {
+      if (!ok) p.fail("expression too deeply nested");
+    }
+    ~Depth() { p.depth--; }
+  };
+
+  // primary-expression, [expr.prim].
+  bool primary(u32& r) {
+    Depth d(*this);
+    if (!d.ok) return false;
+    if (pos >= ts.n) return fail("expected an expression");
+    const Token& t = ts[pos];
+    u32 ln = t.line;
+    switch (t.kind) {
+      case TokKind::Int: r = mk(EKind::Int, ln); ast.exprs[r].tok = pos++; return true;
+      case TokKind::Float: r = mk(EKind::Float, ln); ast.exprs[r].tok = pos++; return true;
+      case TokKind::Char: r = mk(EKind::Char, ln); ast.exprs[r].tok = pos++; return true;
+      case TokKind::String: r = mk(EKind::String, ln); ast.exprs[r].tok = pos++; return true;
+      case TokKind::Bool: r = mk(EKind::Bool, ln); ast.exprs[r].boolean = t.boolean; pos++; return true;
+      case TokKind::Nullptr: r = mk(EKind::Nullptr, ln); pos++; return true;
+      case TokKind::Ident:
+        if (isPunct("::", pos + 1)) {
+          // a qualified-id: a nested-name-specifier and the name of a member of the class, or of
+          // an enumerator of the enumeration, it designates ([expr.prim.id.qual])
+          TypeId q;
+          u32 rest;
+          int k = nestedName(pos, q, rest, true);
+          if (k < 0) return false;
+          if (k == 0) return fail("the name before '::' is not a class or an enumeration");
+          if (!isIdent(rest) || (types[q].kind != TyKind::Class && types[q].kind != TyKind::Enum)) {
+            pos = rest;
+            return fail("expected a member name after '::'");
+          }
+          r = mk(types[q].kind == TyKind::Class ? EKind::MemberName : EKind::Qual, ln);
+          ast.exprs[r].ty = q;
+          ast.exprs[r].member = ts[rest].text;
+          pos = rest + 1;
+          return true;
+        }
+        r = mk(EKind::Ident, ln);
+        ast.exprs[r].op = t.text;
+        ast.exprs[r].ref = lookupRef(t.text);
+        pos++;
+        return true;
+      case TokKind::Keyword:
+        if (t.text == Str("this")) {   // [expr.prim.this]
+          r = mk(EKind::This, ln);
+          pos++;
+          return true;
+        }
+        if (t.text == Str("requires")) return fail("a requires-expression is not in the reference yet");
+        break;
+      case TokKind::Udl: return fail("user-defined literals are not in the reference yet");
+      case TokKind::BadNumber: return fail("not a valid literal");
+      default: break;
+    }
+    if (isPunct("(")) {
+      pos++;
+      if (!expression(r) || !expect(")")) return false;
+      if (ast.exprs[r].kind == EKind::MemberName) ast.exprs[r].boolean = true;
+      return true;
+    }
+    if (isPunct("[") && startsLambda(pos)) return fail("a lambda-expression is not in the reference yet");  // [expr.prim.lambda]
+    if (isPunct("::")) return fail("a name qualified by '::' alone is not in the reference yet");
+    return fail("expected an expression");
+  }
+  // Whether the tokens at `at`, a `[`, begin a lambda-expression ([expr.prim.lambda.general]/1):
+  // after the lambda-introducer comes what can follow one. Mirrors startsLambda in Parser.lean.
+  bool startsLambda(u32 at) const {
+    u32 depth = 0, i = at;
+    for (; i < ts.n; i++) {
+      if (isPunct("[", i)) depth++;
+      else if (isPunct("]", i) && --depth == 0) break;
+    }
+    if (i >= ts.n) return false;
+    i++;
+    static const char* const puncts[] = {"(", "{", "<", "->", "["};
+    for (const char* p : puncts)
+      if (isPunct(p, i)) return true;
+    static const char* const kws[] = {"mutable", "constexpr", "consteval", "static", "noexcept", "requires"};
+    for (const char* k : kws)
+      if (isKw(k, i)) return true;
+    return false;
+  }
+
+  // expression-list, after `(`.
+  bool argList(u32& from, u32& n) {
+    Vec<u32> ids;
+    bool good = true;
+    if (isPunct(")")) {
+      pos++;
+    } else {
+      for (;;) {
+        u32 e;
+        // an initializer-clause: an assignment-expression or a braced-init-list
+        if (!(isPunct("{") ? braced(e) : assignment(e))) { good = false; break; }
+        ids.push(e);
+        if (isPunct(",")) { pos++; continue; }
+        good = expect(")");
+        break;
+      }
+    }
+    from = ast.args.n;
+    n = ids.n;
+    for (u32 i = 0; i < ids.n; i++) ast.args.push(ids[i]);
+    free(ids.p);
+    return good;
+  }
+
+  // The suffixes of a postfix-expression, [expr.post].
+  bool postfixRest(u32& e) {
+    for (;;) {
+      u32 ln = line();
+      if (isPunct("[")) {
+        pos++;
+        u32 i;
+        if (!expression(i) || !expect("]")) return false;
+        u32 r = mk(EKind::Index, ln);
+        ast.exprs[r].a = e;
+        ast.exprs[r].b = i;
+        e = r;
+      } else if ((isPunct(".") || isPunct("->")) && isIdent(pos + 1) && isPunct("::", pos + 2)) {
+        // class member access by a qualified-id, [expr.ref]: [I] the nested-name-specifier's first
+        // name is found by the lookup that finds it outside the member access
+        TypeId c;
+        u32 rest;
+        int k = nestedName(pos + 1, c, rest, true);
+        if (k < 0) return false;
+        if (k == 0 || types[c].kind != TyKind::Class || !isIdent(rest)) return fail("this member access is not in the reference yet");
+        u32 r = mk(EKind::MemberQ, ln);
+        ast.exprs[r].a = e;
+        ast.exprs[r].boolean = isPunct("->");
+        ast.exprs[r].ty = c;
+        ast.exprs[r].member = ts[rest].text;
+        pos = rest + 1;
+        e = r;
+      } else if ((isPunct(".") || isPunct("->")) && pos + 1 < ts.n && ts[pos + 1].kind == TokKind::Ident) {
+        // class member access, [expr.ref]
+        u32 r = mk(EKind::Member, ln);
+        ast.exprs[r].a = e;
+        ast.exprs[r].boolean = isPunct("->");
+        ast.exprs[r].member = ts[pos + 1].text;
+        pos += 2;
+        e = r;
+      } else if (isPunct("(")) {
+        pos++;
+        u32 from, n;
+        if (!argList(from, n)) return false;
+        u32 r = mk(EKind::Call, ln);
+        ast.exprs[r].a = e;
+        ast.exprs[r].argsFrom = from;
+        ast.exprs[r].argsN = n;
+        e = r;
+      } else if (isPunct("++") || isPunct("--")) {
+        u32 r = mk(EKind::Postfix, ln);
+        ast.exprs[r].op = ts[pos].text;
+        ast.exprs[r].a = e;
+        pos++;
+        e = r;
+      } else if (isPunct(".") || isPunct("->")) {
+        return fail("this member access is not in the reference yet");
+      } else {
+        return true;
+      }
+    }
+  }
+
+  // postfix-expression, [expr.post].
+  bool postfix(u32& r) {
+    Depth d(*this);
+    if (!d.ok) return false;
+    u32 ln = line();
+    if (isKw("static_cast")) {
+      pos++;
+      bool c;
+      TypeId t;
+      u32 e;
+      if (!expect("<") || !typeId(c, t) || !expect(">") || !expect("(") || !expression(e) || !expect(")"))
+        return false;
+      r = mk(EKind::Cast, ln);
+      ast.exprs[r].tyConst = c;
+      ast.exprs[r].ty = t;
+      ast.exprs[r].a = e;
+      ast.exprs[r].boolean = true;   // static_cast, not C-style or functional notation
+      return postfixRest(r);
+    }
+    if (isKw("reinterpret_cast") || isKw("const_cast") || isKw("dynamic_cast") || isKw("typeid"))
+      return fail("this cast is not in the reference yet");
+    if (startsType(pos)) {
+      // simple-type-specifier ( expression-list ): function-style cast, [expr.type.conv]
+      bool c;
+      TypeId b;
+      u32 from, n;
+      if (!declSpecs(c, b)) return false;
+      if (isPunct("{")) {
+        u32 init;
+        if (!initClause(init, 1000000)) return false;
+        r = mk(EKind::BraceCast, ln);
+        ast.exprs[r].ty = b;
+        ast.exprs[r].a = init;
+        return postfixRest(r);
+      }
+      if (isPunct("(") && isPunct(")", pos + 1)) {
+        pos += 2;
+        r = mk(EKind::ValueInit, ln);
+        ast.exprs[r].ty = b;
+        return postfixRest(r);
+      }
+      if (!expect("(") || !argList(from, n)) return false;
+      if (n != 1) {
+        // [expr.type.conv]/2: with several initializer-clauses, a direct-initialization
+        r = mk(EKind::CtorCall, ln);
+        ast.exprs[r].ty = b;
+        ast.exprs[r].a = clauses(from, n);
+        return postfixRest(r);
+      }
+      r = mk(EKind::Cast, ln);
+      ast.exprs[r].tyConst = c;
+      ast.exprs[r].ty = b;
+      ast.exprs[r].a = ast.args[from];
+      return postfixRest(r);
+    }
+    return primary(r) && postfixRest(r);
+  }
+
+  // unary-expression, [expr.unary].
+  bool unary(u32& r) {
+    Depth d(*this);
+    if (!d.ok) return false;
+    u32 ln = line();
+    static const char* const ops[] = {"++", "--", "*", "&", "+", "-", "!", "~"};
+    if (pos < ts.n && ts[pos].kind == TokKind::Punct) {
+      for (const char* o : ops)
+        if (ts[pos].text == Str(o)) {
+          Str op = ts[pos].text;
+          pos++;
+          u32 e;
+          if (!castExpr(e)) return false;
+          r = mk(EKind::Unary, ln);
+          ast.exprs[r].op = op;
+          ast.exprs[r].a = e;
+          return true;
+        }
+      return postfix(r);
+    }
+    if (isKw("sizeof")) {
+      pos++;
+      if (isPunct("...")) return fail("'sizeof...' is not in the reference yet");
+      // [dcl.ambig.res]/2: `sizeof(T{...})` and `sizeof(T(...))` are expressions
+      if (isPunct("(") && startsType(pos + 1) && typeIdInParens(pos + 1)) {
+        pos++;
+        bool c;
+        TypeId t;
+        if (!typeId(c, t) || !expect(")")) return false;
+        r = mk(EKind::SizeofType, ln);
+        ast.exprs[r].ty = t;
+        return true;
+      }
+      u32 e;
+      if (!unary(e)) return false;
+      r = mk(EKind::SizeofExpr, ln);
+      ast.exprs[r].a = e;
+      return true;
+    }
+    if (isKw("alignof")) {
+      // [expr.alignof]
+      pos++;
+      bool c;
+      TypeId t;
+      if (!expect("(") || !typeId(c, t) || !expect(")")) return false;
+      r = mk(EKind::AlignofType, ln);
+      ast.exprs[r].ty = t;
+      return true;
+    }
+    static const char* const later[] = {"new", "delete", "noexcept", "co_await", "co_yield", "throw"};
+    for (const char* k : later)
+      if (isKw(k)) return fail("this expression is not in the reference yet");
+    return postfix(r);
+  }
+
+  // cast-expression, [expr.cast].
+  bool castExpr(u32& r) {
+    Depth d(*this);
+    if (!d.ok) return false;
+    if (isPunct("(") && startsType(pos + 1) && typeIdInParens(pos + 1)) {
+      u32 ln = line();
+      pos++;
+      bool c;
+      TypeId t;
+      u32 e;
+      if (!typeId(c, t) || !expect(")") || !castExpr(e)) return false;
+      r = mk(EKind::Cast, ln);
+      ast.exprs[r].tyConst = c;
+      ast.exprs[r].ty = t;
+      ast.exprs[r].a = e;
+      return true;
+    }
+    return unary(r);
+  }
+
+  // The binary operators from multiplicative-expression up to logical-or-expression, as
+  // precedence levels ([expr.mul] to [expr.log.or]). Level 0 binds loosest.
+  bool binary(u32 lvl, u32& r) {
+    Depth d(*this);
+    if (!d.ok) return false;
+    if (lvl >= 12) return castExpr(r);
+    // the last level is pm-expression, [expr.mptr.oper]/1
+    static const char* const levels[12][5] = {{"||"}, {"&&"}, {"|"}, {"^"}, {"&"}, {"==", "!="},
+                                              {"<", ">", "<=", ">="}, {"<=>"}, {"<<", ">>"},
+                                              {"+", "-"}, {"*", "/", "%"}, {".*", "->*"}};
+    if (!binary(lvl + 1, r)) return false;
+    for (;;) {
+      bool found = false;
+      if (pos < ts.n && ts[pos].kind == TokKind::Punct)
+        for (const char* o : levels[lvl])
+          if (o && ts[pos].text == Str(o)) found = true;
+      if (!found) return true;
+      u32 ln = line();
+      Str op = ts[pos].text;
+      pos++;
+      u32 rhs;
+      if (!binary(lvl + 1, rhs)) return false;
+      u32 n = mk(EKind::Binary, ln);
+      ast.exprs[n].op = op;
+      ast.exprs[n].a = r;
+      ast.exprs[n].b = rhs;
+      r = n;
+    }
+  }
+
+  // conditional-expression and assignment-expression, [expr.cond], [expr.assign].
+  bool assignment(u32& r) {
+    Depth d(*this);
+    if (!d.ok) return false;
+    u32 ln = line();
+    u32 c;
+    if (!binary(0, c)) return false;
+    if (isPunct("?")) {
+      pos++;
+      u32 a, b;
+      if (!expression(a) || !expect(":") || !assignment(b)) return false;
+      r = mk(EKind::Cond, ln);
+      ast.exprs[r].a = c;
+      ast.exprs[r].b = a;
+      ast.exprs[r].c = b;
+      return true;
+    }
+    static const char* const ops[] = {"=", "*=", "/=", "%=", "+=", "-=", ">>=", "<<=", "&=", "^=", "|="};
+    if (pos < ts.n && ts[pos].kind == TokKind::Punct)
+      for (const char* o : ops)
+        if (ts[pos].text == Str(o)) {
+          Str op = ts[pos].text;
+          pos++;
+          u32 rhs;
+          // [expr.assign]/8: a braced-init-list on the right of an assignment
+          if (!(op == Str("=") && isPunct("{") ? braced(rhs) : assignment(rhs))) return false;
+          r = mk(EKind::Assign, ln);
+          ast.exprs[r].op = op;
+          ast.exprs[r].a = c;
+          ast.exprs[r].b = rhs;
+          return true;
+        }
+    r = c;
+    return true;
+  }
+
+  // conditional-expression ([expr.cond]): a logical-or-expression, or one followed by
+  // `? expression : assignment-expression`. The width of a bit-field is the longest one
+  // ([class.mem.general]/14).
+  bool conditional(u32& r) {
+    Depth d(*this);
+    if (!d.ok) return false;
+    u32 ln = line();
+    u32 c;
+    if (!binary(0, c)) return false;
+    if (!isPunct("?")) {
+      r = c;
+      return true;
+    }
+    pos++;
+    u32 a, b;
+    if (!expression(a) || !expect(":") || !assignment(b)) return false;
+    r = mk(EKind::Cond, ln);
+    ast.exprs[r].a = c;
+    ast.exprs[r].b = a;
+    ast.exprs[r].c = b;
+    return true;
+  }
+
+  // expression, [expr.comma].
+  bool expression(u32& r) {
+    Depth d(*this);
+    if (!d.ok) return false;
+    if (!assignment(r)) return false;
+    while (isPunct(",")) {
+      u32 ln = line();
+      pos++;
+      u32 rhs;
+      if (!assignment(rhs)) return false;
+      u32 n = mk(EKind::Comma, ln);
+      ast.exprs[n].a = r;
+      ast.exprs[n].b = rhs;
+      r = n;
+    }
+    return true;
+  }
+
+  // Array bounds after a declarator name: `[N]`, with N an integer literal for now.
+  bool arraySuffix(bool c, TypeId& t, bool* unknown = nullptr) {
+    Vec<u32> dims;
+    if (unknown) {
+      *unknown = isPunct("[") && isPunct("]", pos + 1);
+      if (*unknown) {
+        dims.push(0);
+        pos += 2;
+      }
+    }
+    while (isPunct("[")) {
+      if (pos + 2 < ts.n && ts[pos + 1].kind == TokKind::Int && isPunct("]", pos + 2)) {
+        dims.push(static_cast<u32>(ts[pos + 1].intLit.value.low64()));
+        pos += 3;
+      } else {
+        free(dims.p);
+        return fail("an array bound other than a literal is not in the reference yet");
+      }
+    }
+    for (u32 i = dims.n; i > 0; i--) t = types.array(c, t, dims[i - 1]);
+    free(dims.p);
+    return true;
+  }
+
+  // Whether the tokens at `at` begin a ptr-operator ([dcl.decl.general]/4): `*`, `&`, `&&`, or a
+  // nested-name-specifier followed by `*`.
+  bool startsPtrOp(u32 at) const {
+    return isPunct("*", at) || isPunct("&", at) || isPunct("&&", at) || (isIdent(at) && isPunct("::", at + 1));
+  }
+
+  // The `)` matching the `(` at `at`, or NONE.
+  u32 matchingParen(u32 at) const {
+    u32 depth = 0;
+    for (u32 i = at; i < ts.n; i++) {
+      if (isPunct("(", i)) depth++;
+      else if (isPunct(")", i) && --depth == 0) return i;
+    }
+    return NONE;
+  }
+
+  // declarator for the subset: pointer operators, a name, array bounds ([dcl.decl]), and
+  // parentheses around a declarator. `unknown`: the outermost bound is omitted ([dcl.array]).
+  bool declarator(bool c, TypeId b, Str& name, bool& dc, TypeId& t, bool& unknown, u32 fuel = 64) {
+    t = b;
+    ptrOps(c, t);
+    // [dcl.meaning.general]/8: in `T ( D1 )` the declarator-id has the type it has in `T D1`. With
+    // a ptr-operator in front of D1, an array or function suffix after the parentheses makes a
+    // pointer or reference to an array or a function. Without one, the parentheses do not alter
+    // the binding: the array bounds after them apply to `T` first ([dcl.array]/3), then D1, which
+    // fills them. Mirrors declaratorN in Parser.lean.
+    if (isPunct("(")) {
+      if (fuel == 0) return fail("declarator too deeply nested");
+      if (startsPtrOp(pos + 1)) {
+        pos++;
+        if (!declarator(c, t, name, dc, t, unknown, fuel - 1) || !expect(")")) return false;
+        if (isPunct("[") || isPunct("("))
+          return fail("a declarator of a pointer or reference to an array or a function is not in the reference yet");
+        return true;
+      }
+      u32 open = pos, close = matchingParen(pos);
+      if (close == NONE) return fail("expected ')'");
+      pos = close + 1;
+      TypeId outer = t;
+      if (!arraySuffix(c, outer)) return false;
+      u32 after = pos;
+      pos = open + 1;
+      if (!declarator(c, outer, name, dc, t, unknown, fuel - 1)) return false;
+      if (pos != close) return fail("expected ')'");
+      pos = after;
+      return true;
+    }
+    // operator-function-id for the assignment operator ([over.oper.general]/1, [over.assign])
+    if (isKw("operator") && isPunct("=", pos + 1)) {
+      name = Str("operator=");
+      pos += 2;
+      dc = c;
+      unknown = false;
+      return true;
+    }
+    if (isKw("operator"))
+      return fail("an operator function other than the assignment operator, or a conversion function, is not in the reference yet");
+    if (isPunct("&&")) return fail("an rvalue reference is not in the reference yet");
+    if (isPunct("...")) return fail("a pack is not in the reference yet");
+    if (pos >= ts.n || ts[pos].kind != TokKind::Ident) return fail("expected a declarator name");
+    name = ts[pos].text;
+    pos++;
+    TypeId before = t;
+    if (!arraySuffix(c, t, &unknown)) return false;
+    dc = t != before ? false : c;
+    return true;
+  }
+
+  // A braced-init-list as an expression operand.
+  // The arguments from `from` in `args` as a list of initializer-clauses, an id in `inits`.
+  u32 clauses(u32 from, u32 n) {
+    Vec<u32> kids;
+    for (u32 i = 0; i < n; i++) {
+      const Expr& x = ast.exprs[ast.args[from + i]];
+      if (x.kind == EKind::Braced) {
+        kids.push(x.a);
+      } else {
+        Init in{};
+        in.e = ast.args[from + i];
+        ast.inits.push(in);
+        kids.push(ast.inits.n - 1);
+      }
+    }
+    Init list{};
+    list.isList = true;
+    list.from = ast.initKids.n;
+    list.n = kids.n;
+    for (u32 i = 0; i < kids.n; i++) ast.initKids.push(kids[i]);
+    free(kids.p);
+    ast.inits.push(list);
+    return ast.inits.n - 1;
+  }
+  bool braced(u32& r) {
+    u32 ln = line();
+    u32 init;
+    if (!initClause(init, 1000000)) return false;
+    r = mk(EKind::Braced, ln);
+    ast.exprs[r].a = init;
+    return true;
+  }
+
+  // initializer-clause ([dcl.init.general]/1). The fuel bounds nesting and length together,
+  // as in the reference. A clause of a braced list that starts with `.` and an identifier is
+  // a designated-initializer-clause.
+  bool initClause(u32& r, u32 fuel) {
+    if (fuel == 0) return fail("initializer nested too deeply");
+    if (!isPunct("{")) {
+      Init in{};
+      if (!assignment(in.e)) return false;
+      ast.inits.push(in);
+      r = ast.inits.n - 1;
+      return true;
+    }
+    pos++;
+    fuel--;
+    Vec<u32> kids;
+    bool good = true;
+    for (;;) {
+      if (fuel == 0) { good = fail("initializer too long"); break; }
+      fuel--;
+      if (isPunct("}")) { pos++; break; }
+      u32 k;
+      if (isPunct(".") && pos + 1 < ts.n && ts[pos + 1].kind == TokKind::Ident) {
+        // designator brace-or-equal-initializer
+        Str name = ts[pos + 1].text;
+        pos += 2;
+        if (isPunct("=")) pos++;
+        else if (!isPunct("{")) { good = fail("expected '=' or '{' after a designator"); break; }
+        u32 inner;
+        if (!initClause(inner, fuel)) { good = false; break; }
+        Init d{};
+        d.isDesig = true;
+        d.name = name;
+        d.e = inner;
+        ast.inits.push(d);
+        k = ast.inits.n - 1;
+      } else if (!initClause(k, fuel)) {
+        good = false;
+        break;
+      }
+      kids.push(k);
+      if (isPunct(",")) { pos++; continue; }   // a trailing comma is allowed
+      good = expect("}");
+      break;
+    }
+    if (good) {
+      Init in{};
+      in.isList = true;
+      in.from = ast.initKids.n;
+      in.n = kids.n;
+      for (u32 i = 0; i < kids.n; i++) ast.initKids.push(kids[i]);
+      ast.inits.push(in);
+      r = ast.inits.n - 1;
+    }
+    free(kids.p);
+    return good;
+  }
+
+  // init-declarator-list ending in `;` ([dcl.pre]).
+  bool initDeclarators(bool c, TypeId b, bool haveFirst, Str name, bool dc, TypeId t, bool unknown, u32& from,
+                       u32& n) {
+    Vec<VarDecl> ds;
+    bool good = true;
+    for (;;) {
+      if (!haveFirst && !declarator(c, b, name, dc, t, unknown)) { good = false; break; }
+      haveFirst = false;
+      if (!notTypedef(name)) { good = false; break; }
+      u32 prior = priorRef(name);
+      u32 id = declareId(name);   // [basic.scope.pdecl]/1: declared before its initializer
+      // brace-or-equal-initializer, [dcl.init.general]/1
+      u32 init = NONE;
+      bool direct = false, paren = false;
+      if (isPunct("=")) {
+        pos++;
+        if (!initClause(init, 1000000)) { good = false; break; }
+      } else if (isPunct("{")) {
+        direct = true;
+        if (!initClause(init, 1000000)) { good = false; break; }
+      } else if (isPunct("(")) {
+        // [dcl.ambig.res]/1: what can be a parameter-declaration-clause makes a function declaration
+        if (isPunct(")", pos + 1) || isPunct("...", pos + 1) || startsType(pos + 1)) {
+          good = fail("a declaration of a function in this form is not in the reference yet");
+          break;
+        }
+        pos++;
+        u32 from, n;
+        if (!argList(from, n)) { good = false; break; }
+        init = clauses(from, n);
+        paren = true;
+      }
+      VarDecl vd{name, dc, t, init, unknown, direct, paren};
+      vd.id = id;
+      vd.prior = prior;
+      ds.push(vd);
+      if (isPunct(",")) { pos++; continue; }
+      good = expect(";");
+      break;
+    }
+    from = ast.decls.n;
+    n = ds.n;
+    for (u32 i = 0; i < ds.n; i++) ast.decls.push(ds[i]);
+    free(ds.p);
+    return good;
+  }
+
+  u32 mkStmt(SKind k, u32 ln) {
+    Stmt s{};
+    s.kind = k;
+    s.line = ln;
+    s.e = s.e2 = s.s1 = s.s2 = s.s3 = NONE;
+    ast.stmts.push(s);
+    return ast.stmts.n - 1;
+  }
+
+  // Whether the tokens begin an enum-specifier or an opaque-enum-declaration rather than a
+  // use of an enumeration's name.
+  bool startsEnumDef() const {
+    if (!isKw("enum")) return false;
+    u32 at = pos + 1;
+    if (isKw("class", at) || isKw("struct", at)) at++;
+    if (at < ts.n && ts[at].kind == TokKind::Ident) at++;
+    return isPunct("{", at) || isPunct(":", at);
+  }
+
+  // enum-specifier ([dcl.enum]), at `enum`, in the class `cid` (with the access `acc` of the
+  // member-declaration) for a member enumeration. The enumeration is the entity of its key
+  // (MODEL.md 3), decided before its ID is stored: of its name and the scope the specifier inhabits,
+  // the class for a member enumeration, or for an unnamed one the first event the specifier commits.
+  // Its name is declared at the end of its enum-head ([basic.scope.pdecl]/3), a
+  // member in a class ([class.mem.general]/5); its enumerator-list is in the enumeration's scope
+  // ([basic.scope.enum]/1), each enumerator declared there after its enumerator-definition
+  // ([basic.scope.pdecl]/5); then an unscoped enumeration's enumerators are also bound in the
+  // enclosing scope ([dcl.enum]/12). Mirrors enumSpec and its callers in Parser.lean.
+  bool enumSpec(u32& out, ClassId cid = ClassId{}, Access acc = Access::Public, Str cls = Str()) {
+    EnumDef d{};
+    d.line = line();
+    pos++;
+    d.isScoped = isKw("class") || isKw("struct");
+    if (d.isScoped) pos++;
+    d.name = Str("", 0);
+    if (pos < ts.n && ts[pos].kind == TokKind::Ident) d.name = ts[pos++].text;
+    // [dcl.enum]/2: a scoped enumeration has a name
+    if (d.isScoped && d.name.n == 0) return fail("a scoped enumeration needs a name");
+    if (isPunct(":")) {
+      pos++;
+      bool c;
+      if (!declSpecs(c, d.base)) return false;
+      d.hasBase = true;
+    }
+    if (isPunct(";")) return fail("an opaque enumeration declaration is not in the reference yet");
+    // the enumeration its key gives (no event has been committed since its first token)
+    ClassKey key = cid.v == NONE ? lk.keyHere(d.name)
+                   : d.name.n == 0 ? ClassKey::mkUnnamed(EventId{lk.next()})
+                                   : ClassKey::mkMember(cid, d.name);
+    d.id = lk.declareEnumKey(lookup::State::toEnum(key));
+    if (cid.v == NONE) d.namePrior = priorRef(d.name);
+    if (d.name.n > 0) {
+      d.nameId = lk.next();
+      if (cid.v == NONE) {
+        if (!notTypedef(d.name)) return false;
+        // [basic.link]/8, /11: a class of its key is the same entity, a type of another kind
+        if (lk.classHasKey(key)) return fail("the name is declared as a class in this scope, a type of another kind");
+        declareType(d.name, types.enumT(d.id));
+      } else {
+        // [class.mem.general]/25: not named as the class; /8: a member is declared once
+        if (cls.n > 0 && d.name == cls) return fail("a member type or enumerator named as its class");
+        if (inScope(d.name).kind != Found::None) return fail("redeclaration of a member");
+        declareMember(cid, acc, d.name, true, types.enumT(d.id));
+      }
+    }
+    // [dcl.enum]/5, /6: one whose underlying type is fixed, given or scoped, is complete here
+    bool fixed = d.isScoped || d.hasBase;
+    if (fixed) {
+      d.done = lk.next();
+      lk.completeEnum(d.id);
+    }
+    if (!expect("{")) return false;
+    lookup::Mark mark = lk.mark();
+    lk.enter(Region::Enum);
+    Vec<Enumerator> es;
+    Vec<u32> eids;
+    bool good = true;
+    for (;;) {
+      if (isPunct("}")) { pos++; break; }
+      if (pos >= ts.n || ts[pos].kind != TokKind::Ident) { good = fail("expected an enumerator"); break; }
+      Enumerator e{ts[pos++].text, NONE};
+      if (isPunct("=")) {
+        pos++;
+        if (!assignment(e.init)) { good = false; break; }
+      }
+      es.push(e);
+      eids.push(declareId(e.name));
+      if (isPunct(",")) {
+        pos++;
+        continue;
+      }
+      good = expect("}");
+      break;
+    }
+    lk.after(mark);
+    // otherwise at its closing brace
+    if (good && !fixed) {
+      d.done = lk.next();
+      lk.completeEnum(d.id);
+    }
+    if (good) {
+      d.from = ast.enumerators.n;
+      d.n = es.n;
+      for (u32 i = 0; i < es.n; i++) ast.enumerators.push(es[i]);
+      d.idsFrom = ast.ids.n;
+      for (u32 i = 0; i < eids.n; i++) ast.ids.push(eids[i]);
+      u32 ne = d.isScoped ? 0 : es.n;
+      // the enumerators bound in the enclosing scope, or as members ([dcl.enum]/12), with what the
+      // innermost lookup found of each before it
+      Vec<u32> outer, priors;
+      if (cid.v == NONE) {
+        for (u32 i = 0; good && i < ne; i++) good = notTypedef(es[i].name);
+        for (u32 i = 0; good && i < ne; i++) {
+          priors.push(priorRef(es[i].name));
+          outer.push(declareId(es[i].name));
+        }
+      } else {
+        // a member enumeration's enumerators, if unscoped, are members ([class.mem.general]/5,
+        // [dcl.enum]/12), not named as the class (/25)
+        for (u32 i = 0; good && i < ne; i++)
+          if (cls.n > 0 && es[i].name == cls) good = fail("a member type or enumerator named as its class");
+        for (u32 i = 0; good && i < ne; i++)
+          if (inScope(es[i].name).kind == Found::Type)
+            good = fail("an enumerator with the name of a member type is not in the reference yet");
+        for (u32 i = 0; good && i < ne; i++) {
+          priors.push(NONE);
+          outer.push(lk.next());
+          declareMember(cid, acc, es[i].name, false, 0);
+        }
+      }
+      d.outerFrom = ast.ids.n;
+      d.outerN = outer.n;
+      for (u32 i = 0; i < outer.n; i++) ast.ids.push(outer[i]);
+      d.outerPriorsFrom = ast.ids.n;
+      for (u32 i = 0; i < priors.n; i++) ast.ids.push(priors[i]);
+      free(outer.p);
+      free(priors.p);
+      ast.enums.push(d);
+      out = ast.enums.n - 1;
+    }
+    free(es.p);
+    free(eids.p);
+    return good;
+  }
+
+  // Whether the tokens begin a class-specifier or a declaration `class-key identifier ;`
+  // rather than a use of a class name ([class.pre]/1, [dcl.type.elab]/2). The class-head-name
+  // may be qualified ([class.pre]/3).
+  bool startsClassDef() const {
+    if (!isKw("struct") && !isKw("class") && !isKw("union")) return false;
+    u32 at = pos + 1;
+    if (isIdent(at) && isPunct("::", at + 1)) {
+      while (isIdent(at) && isPunct("::", at + 1)) at += 2;
+      if (!isIdent(at)) return false;
+      at++;
+      if (isIdent(at) && ts[at].text == Str("final")) return isPunct("{", at + 1) || isPunct(":", at + 1);
+      return isPunct("{", at) || isPunct(":", at);
+    }
+    if (at < ts.n && ts[at].kind == TokKind::Ident) {
+      at++;
+      if (at < ts.n && ts[at].kind == TokKind::Ident && ts[at].text == Str("final"))
+        return isPunct("{", at + 1) || isPunct(":", at + 1);
+      return isPunct("{", at) || isPunct(";", at) || isPunct(":", at);
+    }
+    return isPunct("{", at);
+  }
+  bool isClassFwd() const { return pos + 2 < ts.n && ts[pos + 1].kind == TokKind::Ident && isPunct(";", pos + 2); }
+
+  // `class-key identifier ;`: declares the class unless one of that name is declared in the
+  // same scope ([dcl.type.elab]/2, [basic.scope.pdecl]/7).
+  bool classFwd(Str& name, ClassId& id) {
+    name = ts[pos + 1].text;
+    bool isUnion = isKw("union");
+    // [basic.link]/8, /11: an enumeration of its key is the same entity, a type of another kind
+    if (lk.enumHasKey(lookup::State::toEnum(lk.keyHere(name))))
+      return fail("the name is declared as an enumeration in this scope, a type of another kind");
+    Found at = inScope(name);
+    if (at.typedef_) return fail("the name is a typedef-name");   // [dcl.typedef]/3
+    if (at.kind != Found::None && classInScope(name).v == NONE)
+      return fail("a class with the name of another declaration in its scope is not in the reference yet");
+    if (at.kind != Found::None) {
+      id = classInScope(name);
+      // [dcl.type.elab]/7: the class-key agrees in kind with the class
+      if (isUnion != lk.isUnion(id)) return fail("the class-key does not agree with the class");
+      if (!keyedClass(lk.keyHere(name), id)) return false;
+    } else {
+      // [dcl.type.elab]/2: it declares the class in the scope it inhabits
+      id = lk.declareClassKey(lk.keyHere(name));
+    }
+    pos += 3;
+    if (at.kind == Found::None) {
+      lk.declareClass(id, name, isUnion);
+      declareType(name, types.classT(id));
+    }
+    return true;
+  }
+  // The class lookup found as the one a declaration of a class declares, when its key `k` gives
+  // that class too: lookup in the scope it inhabits, or in the class its nested-name-specifier
+  // designates ([class.pre]/3, [dcl.type.elab]/2), and equality of keys ([basic.link]/8) decide it
+  // each, and they must agree (keyedClass in Parser.lean).
+  bool keyedClass(const ClassKey& k, ClassId id) {
+    if (lk.declareClassKey(k) == id) return true;
+    return fail("internal: lookup finds a class other than the one its key gives");
+  }
+
+  // base-clause after the class-head-name ([class.derived.general]/1), at its `:`: the subset has
+  // one base-specifier, not virtual; its class-or-decltype is found by a type-only lookup (/2).
+  // The class and the access of the base-specifier, private by default after `class` and public
+  // after `struct` ([class.access.base]/2).
+  bool baseClause(bool isClass, ClassId& base, Access& acc) {
+    pos++;
+    bool virt = false;
+    if (isKw("virtual")) { virt = true; pos++; }
+    bool given = true;
+    if (isKw("public")) acc = Access::Public;
+    else if (isKw("protected")) acc = Access::Protected;
+    else if (isKw("private")) acc = Access::Private;
+    else given = false;
+    if (given) pos++;
+    else acc = isClass ? Access::Private : Access::Public;
+    if (virt || isKw("virtual")) return fail("virtual base classes are not in the reference yet");
+    TypeId t;
+    if (isIdent(pos) && isPunct("::", pos + 1)) {
+      bool td;
+      u32 rest;
+      int r = qualifiedType(pos, t, td, rest, true);
+      if (r < 0) return false;
+      if (r == 0) return fail("expected the name of a class");
+      pos = rest;
+    } else if (isIdent(pos)) {
+      if (!typeOnly(ts[pos].text, t)) return fail("the name does not name a type");
+      if (!checkFound(pos, true)) return false;
+      pos++;
+    } else if (isPunct("::")) {
+      return fail("a name qualified by '::' alone is not in the reference yet");
+    } else {
+      return fail("expected a base-specifier");
+    }
+    if (isPunct("...")) return fail("a pack expansion outside a template");   // [temp.variadic]/5
+    if (isPunct(",")) return fail("multiple base classes are not in the reference yet");
+    if (types[t].kind != TyKind::Class) return fail("a base-specifier does not denote a class");   // [class.derived.general]/2
+    base = types[t].cls;
+    return true;
+  }
+
+  // [class.union.anon]/1: an anonymous union has only public non-static data members, no nested
+  // types and no functions.
+  bool anonUnionOk(const ClassDef& u) {
+    if (u.methodsN > 0 || u.nestedN > 0) return fail("an anonymous union with a member function or a nested type");
+    if (u.staticsN > 0 || u.unnamedN > 0) return fail("an anonymous union with a member that is not a public non-static data member");
+    for (u32 j = 0; j < u.n; j++)
+      if (ast.members[u.from + j].access != Access::Public)
+        return fail("an anonymous union with a member that is not a public non-static data member");
+    return true;
+  }
+
+  // Whether the tokens begin an alias-declaration `using identifier =` ([dcl.pre]/1).
+  bool isAliasDecl() const { return isKw("using") && isIdent(pos + 1) && isPunct("=", pos + 2); }
+
+  // A typedef declaration or an alias-declaration ([dcl.typedef]/1, /2), up to and including
+  // `;`, declaring its type aliases: in the class `cid` as members with access `acc`, or else in
+  // the innermost scope, where a redeclaration must denote the same type
+  // ([basic.scope.scope]/6) and declares nothing new; in a class not even that
+  // ([class.mem.general]/8), and none is named as the class (/25).
+  bool aliasDecl(ClassId cid = ClassId{}, Access acc = Access::Public, Str cls = Str()) {
+    auto one = [&](Str n, bool c, TypeId t) -> bool {
+      if (c && types[t].kind != TyKind::Array) return fail("a type alias of a const-qualified type is not in the reference yet");
+      Found at = inScope(n);
+      if (at.kind != Found::None) {
+        if (at.kind != Found::Type) return fail("redeclaration of a name as a type alias");
+        if (at.ty != t || cid.v != NONE) return fail("the name is redeclared as a type alias");
+        return true;
+      }
+      if (cid.v == NONE) {
+        declareType(n, t, true);
+        return true;
+      }
+      if (cls.n > 0 && n == cls) return fail("a member type or enumerator named as its class");
+      declareMember(cid, acc, n, true, t, true);
+      return true;
+    };
+    if (isAliasDecl()) {
+      // [dcl.typedef]/2: the identifier is not looked up; the defining-type-id follows
+      Str n = ts[pos + 1].text;
+      pos += 3;
+      bool c;
+      TypeId t;
+      if (!declSpecs(c, t)) return false;
+      ptrOps(c, t);
+      TypeId before = t;
+      if (!arraySuffix(c, t) || !expect(";")) return false;
+      return one(n, t != before ? false : c, t);
+    }
+    if (isKw("using") && isKw("namespace", pos + 1)) return fail("a using-directive is not in the reference yet");
+    if (isKw("using")) return fail("this using-declaration is not in the reference yet");
+    pos++;
+    bool c;
+    TypeId b;
+    if (!declSpecs(c, b)) return false;
+    // [dcl.typedef]/1: at least one declarator
+    if (isPunct(";")) return fail("a typedef declaration without a declarator");
+    for (;;) {
+      Str n;
+      bool dc, unknown;
+      TypeId t;
+      if (!declarator(c, b, n, dc, t, unknown)) return false;
+      if (unknown) return fail("a type alias of an array of unknown bound is not in the reference yet");
+      if (isPunct("(")) return fail("a type alias of a function type is not in the reference yet");
+      if (!one(n, dc, t)) return false;
+      if (isPunct(",")) { pos++; continue; }
+      return expect(";");
+    }
+  }
+
+  // What follows the parameters of a member function declarator: the cv-qualifier-seq (only
+  // `const` in the subset) and the ref-qualifier, `rq` 0 for `&`, 1 for `&&` and -1 for none
+  // ([dcl.fct]/1).
+  bool cvQualifiers(bool& c, int& rq) {
+    c = isKw("const");
+    if (c) pos++;
+    rq = isPunct("&") ? 0 : isPunct("&&") ? 1 : -1;
+    if (rq >= 0) pos++;
+    // [dcl.fct]/1: the cv-qualifier-seq comes before the ref-qualifier
+    if (rq >= 0 && (isKw("const") || isKw("volatile"))) return fail("a cv-qualifier after the ref-qualifier");
+    static const char* const kws[] = {"volatile", "noexcept", "throw", "const"};
+    for (const char* k : kws)
+      if (isKw(k)) return fail("this specifier after a function declarator is not in the reference yet");
+    if (isPunct("&") || isPunct("&&")) return fail("a second ref-qualifier");
+    if (isPunct("->")) return fail("a trailing return type is not in the reference yet");
+    if (isPunct("=") && !isKw("delete", pos + 1) && !isKw("default", pos + 1))
+      return fail("a pure-specifier on a function that is not virtual");   // [class.mem.general]/17
+    if (pos < ts.n && ts[pos].kind == TokKind::Ident && (ts[pos].text == Str("override") || ts[pos].text == Str("final")))
+      return fail("'override' and 'final' are not in the reference yet");
+    return true;
+  }
+
+  // The tokens of a compound-statement from its `{` to the matching `}`: skips them and
+  // returns the position after the `{`. A member function body is kept as tokens until the
+  // class is complete ([class.mem.general]/11).
+  bool skipBody(u32& start) {
+    start = pos + 1;
+    u32 d = 0;
+    for (;;) {
+      if (pos >= ts.n) return fail("expected '}'");
+      if (isPunct("{")) d++;
+      else if (isPunct("}") && --d == 0) { pos++; return true; }
+      pos++;
+    }
+  }
+
+  // Skips a balanced group from the opening `o` to its matching `c`.
+  bool skipGroup(const char* o, const char* c) {
+    u32 d = 0;
+    for (;;) {
+      if (pos >= ts.n) return fail("unbalanced brackets");
+      if (isPunct(o)) d++;
+      else if (isPunct(c) && --d == 0) { pos++; return true; }
+      pos++;
+    }
+  }
+  // Skips a constructor's ctor-initializer and compound-statement ([class.base.init]/1), from
+  // the `:` or `{` to the `}` that ends the body.
+  bool skipCtorBody() {
+    while (isPunct(":") || isPunct(",")) {
+      pos++;
+      if (pos >= ts.n || ts[pos].kind != TokKind::Ident) return fail("expected a function body");
+      pos++;
+      // a qualified mem-initializer-id, a class-or-decltype ([class.base.init]/1)
+      while (isPunct("::") && isIdent(pos + 1)) pos += 2;
+      if (isPunct("(")) { if (!skipGroup("(", ")")) return false; }
+      else if (isPunct("{")) { if (!skipGroup("{", "}")) return false; }
+      else return fail("expected '(' or '{' after a mem-initializer-id");
+    }
+    if (!isPunct("{")) return fail("expected a function body");
+    u32 unused;
+    return skipBody(unused);
+  }
+  // A constructor's ctor-initializer and compound-statement, from the `:` or `{`, in its function
+  // parameter scope entered again ([basic.scope.param]/1).
+  bool ctorBody(MethodDef& m) {
+    lookup::Mark mark = lk.mark();
+    // the ctor-initializer is in the function parameter scope ([basic.scope.param]/1)
+    lk.reenter(lookup::Scope{lookup::ScopeId{m.paramScope}, Region::Param, ClassId{}, false});
+    Vec<MemInit> mis;
+    bool good = true;
+    while (good && (isPunct(":") || isPunct(","))) {
+      pos++;
+      MemInit mi{ts[pos].text, NONE, false, line()};
+      // [class.base.init]/2: the mem-initializer-id is looked up in the scope of the class, then
+      // in the enclosing scope, not among the parameters; a qualified one is a class-or-decltype
+      // (/1), whose access is checked
+      lookup::Scope params = lk.scopes[lk.scopes.n - 1];
+      lk.scopes.n--;
+      if (isPunct("::", pos + 1)) {
+        TypeId t;
+        bool td;
+        u32 rest;
+        int r = qualifiedType(pos, t, td, rest, true);
+        lk.scopes.push(params);
+        if (r < 0) { good = false; break; }
+        if (r == 0) { good = fail("the qualified mem-initializer-id does not name a type"); break; }
+        mi.ty = t;
+        mi.name = ts[rest - 1].text;
+        pos = rest - 1;
+      } else {
+        // looked up from before the parameters
+        Found f = lk.classify(Lookup::Unqual, mi.name);
+        if (f.kind == Found::Type) mi.ty = f.ty;
+        mi.ref = refOf(f, mi.name);
+        bool ok = checkFound(pos);
+        lk.scopes.push(params);
+        if (!ok) { good = false; break; }
+      }
+      pos++;
+      if (isPunct("(")) {
+        pos++;
+        u32 from, n;
+        good = argList(from, n);
+        mi.init = clauses(from, n);
+        mi.paren = true;
+      } else {
+        good = initClause(mi.init, 1000000);
+      }
+      mis.push(mi);
+    }
+    m.memInitsFrom = ast.memInits.n;
+    m.memInitsN = mis.n;
+    for (u32 i = 0; i < mis.n; i++) ast.memInits.push(mis[i]);
+    free(mis.p);
+    // the compound-statement's block scope, in the function parameter scope ([basic.scope.block]/2)
+    if (good) good = expect("{");
+    if (good) lk.enterGuarded();
+    if (good) good = block(m.bodyFrom, m.bodyN, false);
+    lk.after(mark);
+    return good;
+  }
+
+  // Skips the tokens of an initializer-clause after `=`, up to the `,` or `;` that ends the
+  // member-declarator, outside parentheses, brackets and braces.
+  bool skipClause() {
+    u32 d = 0;
+    for (;;) {
+      if (pos >= ts.n) return fail("expected ';'");
+      if (isPunct("(") || isPunct("[") || isPunct("{")) d++;
+      else if (isPunct(")") || isPunct("]") || isPunct("}")) {
+        if (d == 0) return true;
+        d--;
+      } else if ((isPunct(",") || isPunct(";")) && d == 0) return true;
+      pos++;
+    }
+  }
+
+  // A member named `n`: [class.mem.general]/8, a member is not declared twice; one that would
+  // hide a member type of the same name ([basic.scope.hiding]/2) is not accepted yet.
+  bool freshMember(Str n) {
+    Found at = inScope(n);
+    if (at.kind != Found::Type) return true;
+    if (at.typedef_) return fail("redeclaration of a member");
+    return fail("a member with the name of a member type is not in the reference yet");
+  }
+
+  // member-declarator-list after the decl-specifier-seq, up to and including `;`
+  // ([class.mem.general]). Each member's name is declared in the class scope of `cid`.
+  bool memberDeclarators(ClassId cid, bool c, TypeId b, Access acc, bool st, bool inl, Vec<MemberDecl>& out,
+                         Vec<MethodDef>& meths, Vec<u32>& bodies, Vec<u32>& inits) {
+    for (bool first = true;; first = false) {
+      u32 ln = line();
+      Str name;
+      bool dc, unknown;
+      TypeId t;
+      {
+        // an unnamed bit-field: no identifier before the `:` ([class.bit]/2); not a member, and
+        // it cannot be initialized
+        u32 save = pos;
+        bool uc = c;
+        TypeId ut = b;
+        ptrOps(uc, ut);
+        if (isPunct(":")) {
+          if (st) return fail("a bit-field shall not be a static member");   // [class.bit]/1
+          pos++;
+          MemberDecl m{Str("", 0), uc, ut, acc, ln, NONE, false};
+          if (!conditional(m.width)) return false;
+          if (isPunct("=") || isPunct("{")) return fail("an unnamed bit-field cannot be initialized");
+          inits.push(NONE);
+          inits.push(NONE);
+          out.push(m);
+          if (isPunct(",")) { pos++; continue; }
+          if (!expect(";")) return false;
+          break;
+        }
+        pos = save;
+      }
+      if (!declarator(c, b, name, dc, t, unknown)) return false;
+      if (!freshMember(name)) return false;
+      if (isPunct("(")) {
+        // a member function, [class.mfct]
+        if (unknown) return fail("a function cannot return an array");   // [dcl.fct]/11
+        pos++;
+        MethodDef m{};
+        m.name = name;
+        m.ret = t;
+        m.access = acc;
+        m.line = ln;
+        m.isStatic = st;
+        if (!params(m.paramsFrom, m.paramsN, false, &m.paramScope) || !cvQualifiers(m.c, m.rq)) return false;
+        // function-body `= delete ;` or `= default ;` ([dcl.fct.def.general]/1)
+        if (isPunct("=") && (isKw("delete", pos + 1) || isKw("default", pos + 1))) {
+          m.deleted = isKw("delete", pos + 1);
+          m.defaulted = !m.deleted;
+          pos += 2;
+        }
+        m.id = lk.next();
+        declareMember(cid, acc, name, false, 0);
+        if (isPunct("{")) {
+          // function-definition: a member-declaration of its own ([class.mem.general]/1)
+          if (!first) return fail("a function definition cannot follow other declarators");
+          u32 start;
+          if (!skipBody(start)) return false;
+          m.hasBody = true;
+          meths.push(m);
+          bodies.push(start);
+          break;
+        }
+        meths.push(m);
+        bodies.push(NONE);
+      } else {
+        if (name == Str("operator=")) return fail("an operator function is a function");   // [over.oper.general]/1
+        if (unknown) return fail("the member has an incomplete array type");   // [class.mem.general]/20
+        if (isPunct(":") && st) return fail("a bit-field shall not be a static member");   // [class.bit]/1
+        // [dcl.inline]/5: `inline` on a variable that is not a static data member here
+        if (inl && !st) return fail("an inline non-static data member");
+        if (st) {
+          // a static data member: its initializer is not a complete-class context
+          // ([class.mem.general]/10), so it is parsed here, after the name ([basic.scope.pdecl]/1)
+          u32 mid = lk.next();
+          declareMember(cid, acc, name, false, 0);
+          MemberDecl m{name, dc, t, acc, ln, NONE, isPunct("{")};
+          m.id = mid;
+          m.isStatic = true;
+          m.isInline = inl;
+          if (isPunct("=")) {
+            pos++;
+            if (!initClause(m.init, 1000000)) return false;
+          } else if (isPunct("{")) {
+            if (!initClause(m.init, 1000000)) return false;
+          }
+          inits.push(NONE);
+          inits.push(NONE);
+          out.push(m);
+          if (isPunct(",")) { pos++; continue; }
+          if (!expect(";")) return false;
+          break;
+        }
+        // a bit-field: its width is the longest constant-expression after `:`
+        // ([class.mem.general]/14), and a default member initializer may follow
+        u32 width = NONE;
+        if (isPunct(":")) {
+          pos++;
+          if (!conditional(width)) return false;
+        }
+        // a default member initializer, kept as tokens: it is a complete-class context
+        // ([class.mem.general]/10)
+        bool direct = isPunct("{");
+        u32 start = NONE;
+        if (isPunct("=")) {
+          pos++;
+          start = pos;
+          if (!skipClause()) return false;
+        } else if (direct) {
+          u32 after;
+          start = pos;
+          if (!skipBody(after)) return false;
+        }
+        inits.push(start);
+        inits.push(pos);
+        MemberDecl md{name, dc, t, acc, ln, NONE, direct};
+        md.width = width;
+        md.id = lk.next();
+        out.push(md);
+        declareMember(cid, acc, name, false, 0);
+      }
+      if (isPunct(",")) { pos++; continue; }
+      if (!expect(";")) return false;
+      break;
+    }
+    return true;
+  }
+
+  // member-specification after `{`, up to and including `}` ([class.mem.general]): data
+  // member and member function declarations, access-specifiers ([class.access.spec]) and
+  // empty-declarations. Each member's name is declared in the class scope. `bodies` gets,
+  // for each member function, the position after the `{` of its body, or NONE; `inits`, for
+  // each data member, the position of its default member initializer and the end of it, or
+  // NONE.
+  bool memberSpec(Str cls, ClassId cid, Access acc, Vec<MemberDecl>& out, Vec<MethodDef>& meths, Vec<u32>& bodies,
+                  Vec<u32>& inits, Vec<NestedDef>& nested, Vec<u32>& kids) {
+    for (;;) {
+      if (isPunct("}")) { pos++; return true; }
+      if (pos >= ts.n) return fail("expected '}'");
+      if (isPunct(";")) { pos++; continue; }
+      if ((isKw("public") || isKw("private") || isKw("protected")) && isPunct(":", pos + 1)) {
+        acc = isKw("public") ? Access::Public : isKw("private") ? Access::Private : Access::Protected;
+        pos += 2;
+        continue;
+      }
+      if (isKw("typedef") || isAliasDecl()) {
+        // a member typedef or alias-declaration ([class.mem.general]/5)
+        if (!aliasDecl(cid, acc, cls)) return false;
+        continue;
+      }
+      if (isKw("using")) return fail("this using-declaration is not in the reference yet");
+      if (laterDeclaration()) return false;
+      if (startsClassDef() && isClassFwd()) {
+        // a nested class declared, to be defined later in the class or outside it ([class.nest]/2)
+        Str n = ts[pos + 1].text;
+        if (cls.n > 0 && n == cls) return fail("a member type or enumerator named as its class");   // /25
+        // [basic.link]/8, /11: a member enumeration of its name is the same entity
+        if (lk.enumHasKey(lookup::EnumKey::mkMember(cid, n)))
+          return fail("the name is declared as an enumeration in this scope, a type of another kind");
+        Found at = inScope(n);
+        if (at.kind != Found::None && (at.typedef_ || classInScope(n).v == NONE))
+          return fail("a class with the name of another declaration in its scope is not in the reference yet");
+        if (at.kind != Found::None && isKw("union") != lk.isUnion(classInScope(n)))
+          return fail("the class-key does not agree with the class");   // [dcl.type.elab]/7
+        if (at.kind != Found::None && !keyedClass(ClassKey::mkMember(cid, n), classInScope(n))) return false;
+        if (at.kind == Found::None) {
+          ClassId id = lk.declareClassKey(ClassKey::mkMember(cid, n));
+          lk.declareClass(id, n, isKw("union"), cid);
+          declareMember(cid, acc, n, true, types.classT(id));
+        }
+        pos += 3;
+        continue;
+      }
+      if (startsClassDef() || startsEnumDef()) {
+        // a nested class or a member enumeration defined in the class, optionally declaring
+        // members of it ([class.nest], [class.mem.general]/5)
+        NestedDef nd{out.n, startsClassDef(), 0, acc};
+        TypeId ty;
+        if (nd.isClass) {
+          u32 pend;
+          if (!classSpec(nd.index, cid, acc, pend)) return false;
+          const ClassDef& d = ast.classes[nd.index];
+          if (cls.n > 0 && d.name == cls) return fail("a member type or enumerator named as its class");
+          kids.push(pend);
+          ty = types.classT(d.id);
+        } else {
+          if (!enumSpec(nd.index, cid, acc, cls)) return false;
+          ty = types.enumT(ast.enums[nd.index].id);
+        }
+        nested.push(nd);
+        bool c = isKw("const");
+        if (c) pos++;
+        // [class.mem.general]/4: a member-declaration declares a member name
+        if (isPunct(";") && nd.isClass && ast.classes[nd.index].name.n == 0) {
+          const ClassDef& u = ast.classes[nd.index];
+          if (!u.isUnion) return fail("a member declaration of an unnamed class that declares nothing");
+          // an anonymous union member: its members are named in the class scope, with the access
+          // of its member-declaration ([class.union.anon]/1)
+          if (!anonUnionOk(u)) return false;
+          for (u32 j = 0; j < u.n; j++) {
+            Str n = ast.members[u.from + j].name;
+            if (cls.n > 0 && n == cls) return fail("a member type or enumerator named as its class");   // [class.mem.general]/25
+            if (!freshMember(n)) return false;
+          }
+          MemberDecl m{Str("", 0), false, types.classT(u.id), acc, line(), NONE, false};
+          m.anon = true;
+          m.anonFrom = ast.ids.n;
+          m.anonN = u.n;
+          for (u32 j = 0; j < u.n; j++) {
+            ast.ids.push(lk.next());
+            declareMember(cid, acc, ast.members[ast.classes[nd.index].from + j].name, false, 0);
+          }
+          inits.push(NONE);
+          inits.push(NONE);
+          out.push(m);
+          pos++;
+          continue;
+        }
+        if (isPunct(";") && !nd.isClass && ast.enums[nd.index].name.n == 0 &&
+            (ast.enums[nd.index].isScoped || ast.enums[nd.index].n == 0))
+          return fail("a member declaration that declares nothing");
+        if (isPunct(";")) { pos++; continue; }
+        if (!memberDeclarators(cid, c, ty, acc, false, false, out, meths, bodies, inits)) return false;
+        continue;
+      }
+      bool explicit_ = isKw("explicit");
+      u32 at = explicit_ ? pos + 1 : pos;
+      // a conversion function ([class.conv.fct]/1)
+      if (isKw("operator", at)) {
+        pos = at;
+        return fail("a conversion function is not in the reference yet");
+      }
+      bool ctor = cls.n > 0 && at < ts.n && ts[at].kind == TokKind::Ident && ts[at].text == cls && isPunct("(", at + 1);
+      if (ctor) {
+        // a constructor: its declarator-id is the injected-class-name ([class.ctor.general]/1)
+        MethodDef m{};
+        m.name = cls;
+        m.line = ts[at].line;
+        m.ret = types.basic(Basic::Void);
+        m.access = acc;
+        m.ctor = true;
+        m.explicit_ = explicit_;
+        pos = at + 2;
+        if (!params(m.paramsFrom, m.paramsN, false, &m.paramScope)) return false;
+        u32 start = NONE;
+        if (isPunct("=") && (isKw("default", pos + 1) || isKw("delete", pos + 1))) {
+          m.defaulted = isKw("default", pos + 1);
+          m.deleted = !m.defaulted;
+          pos += 2;
+          if (!expect(";")) return false;
+        } else if (isPunct(";")) {
+          pos++;
+        } else if (isPunct(":") || isPunct("{")) {
+          start = pos;
+          if (!skipCtorBody()) return false;
+          m.hasBody = true;
+        } else {
+          return fail("expected a constructor body");
+        }
+        meths.push(m);
+        bodies.push(start);
+        continue;
+      }
+      // [dcl.fct.spec]/3: `explicit` only in the declaration of a constructor
+      if (explicit_) return fail("'explicit' outside the declaration of a constructor");
+      if (isPunct("~")) {
+        // a prospective destructor ([class.dtor]/1): `~` and the class name, no parameters
+        if (pos + 2 >= ts.n || ts[pos + 1].kind != TokKind::Ident || !isPunct("(", pos + 2)) return fail("expected a destructor");
+        if (!(ts[pos + 1].text == cls)) return fail("the name after '~' is not the class's name");
+        MethodDef m{};
+        m.name = cls;
+        m.line = ts[pos + 1].line;
+        m.ret = types.basic(Basic::Void);
+        m.access = acc;
+        m.dtor = true;
+        pos += 3;
+        if (isKw("void") && isPunct(")", pos + 1)) pos++;
+        if (!isPunct(")")) return fail("a destructor has no parameters");
+        pos++;
+        m.paramsFrom = ast.params.n;
+        u32 start = NONE;
+        if (isPunct("=") && isKw("default", pos + 1)) {
+          m.defaulted = true;
+          pos += 2;
+          if (!expect(";")) return false;
+        } else if (isPunct("=") && isKw("delete", pos + 1)) {
+          // [dcl.fct.def.delete]/1: a deleted definition
+          m.deleted = true;
+          pos += 2;
+          if (!expect(";")) return false;
+        } else if (isPunct("=")) {
+          return fail("a pure-specifier on a destructor that is not virtual");   // [class.mem.general]/17
+        } else if (isPunct(";")) {
+          pos++;
+        } else if (isPunct("{")) {
+          if (!skipBody(start)) return false;
+          m.hasBody = true;
+        } else {
+          return fail("expected a destructor body");
+        }
+        meths.push(m);
+        bodies.push(start);
+        continue;
+      }
+      static const char* const later[] = {"virtual", "friend", "mutable", "constexpr"};
+      for (const char* k : later)
+        if (isKw(k)) return fail("this member declaration is not in the reference yet");
+      // `static` ([class.static]) and `inline` ([dcl.inline]) before the type specifiers
+      bool st = false, inl = false;
+      for (u32 i = 0; i < 3; i++) {
+        if (isKw("static")) {
+          if (st) return fail("duplicate 'static'");   // [dcl.spec.general]/2
+          st = true;
+          pos++;
+        } else if (isKw("inline")) {
+          if (inl) return fail("duplicate 'inline'");
+          inl = true;
+          pos++;
+        }
+      }
+      if ((st || inl) && (startsClassDef() || startsEnumDef() || isPunct("~") ||
+                          (cls.n > 0 && pos + 1 < ts.n && ts[pos].kind == TokKind::Ident && ts[pos].text == cls && isPunct("(", pos + 1))))
+        return fail("'static' or 'inline' here is not in the reference yet");
+      bool c;
+      TypeId b;
+      if (!declSpecs(c, b)) return false;
+      // [class.mem.general]/17: the member-declarator-list is omitted only after a
+      // class-specifier or an enum-specifier
+      if (isPunct(";")) return fail("a member declaration that declares nothing");
+      if (!memberDeclarators(cid, c, b, acc, st, inl, out, meths, bodies, inits)) return false;
+    }
+  }
+
+  // What a class-specifier leaves to be parsed once the outermost class enclosing it is
+  // complete, since its default member initializers and member function bodies are
+  // complete-class contexts of every class enclosing it ([class.mem.general]/10): its default
+  // member initializers (the member's index in `ast.members`, and their tokens' bounds) and member
+  // function bodies (the function's index in `ast.methods`, and the position of the body), and its
+  // nested classes' pending parts. The class's scope is its class record, complete by then.
+  struct Pending { u32 dmiFrom, dmiN, bodyFrom, bodyN, kidFrom, kidN; ClassId cls; };
+  struct DeferredDmi { u32 member, start, end; };
+  struct DeferredBody { u32 method, start; };
+  Vec<Pending> pendings;
+  Vec<DeferredDmi> deferredDmis;
+  Vec<DeferredBody> deferredBodies;
+  Vec<u32> pendingKids;
+
+  // A function body after its `{`, in its function parameter scope `scope` entered again; a
+  // destructor's (NONE) in a block scope of its own.
+  bool body(u32 scope, u32& from, u32& n) {
+    lookup::Mark mark = lk.mark();
+    if (scope != NONE) bodyScope(scope);
+    else lk.enter(Region::Block);
+    bool good = block(from, n, false);
+    lk.after(mark);
+    return good;
+  }
+
+  // Parses what a class-specifier left, in a complete-class context of the class entered on the
+  // current scopes: its default member initializers and member function bodies with every member
+  // of the class and of the classes enclosing it in scope ([class.member.lookup]/3), then the same
+  // for its nested classes.
+  bool resolve(u32 pi) {
+    Pending p = pendings[pi];
+    lookup::Mark mark = lk.mark();
+    lk.enter(Region::Complete, p.cls);
+    bool good = true;
+    for (u32 i = 0; good && i < p.dmiN; i++) {
+      DeferredDmi dm = deferredDmis[p.dmiFrom + i];
+      pos = dm.start;
+      if (pos == dm.end) { good = fail("expected an initializer"); break; }
+      u32 init;
+      u32 point = lk.next();
+      good = initClause(init, 1000000);
+      if (good && pos != dm.end) good = fail("expected the end of the default member initializer");
+      if (good) {
+        ast.members[dm.member].init = init;
+        ast.members[dm.member].initPoint = point;
+      }
+    }
+    for (u32 i = 0; good && i < p.bodyN; i++) {
+      DeferredBody db = deferredBodies[p.bodyFrom + i];
+      pos = db.start;
+      MethodDef m = ast.methods[db.method];
+      m.bodyPoint = lk.next();
+      good = m.ctor ? ctorBody(m) : body(m.paramScope, m.bodyFrom, m.bodyN);
+      ast.methods[db.method] = m;
+    }
+    for (u32 i = 0; good && i < p.kidN; i++) good = resolve(pendingKids[p.kidFrom + i]);
+    lk.after(mark);
+    return good;
+  }
+
+  // class-specifier, at its class-key ([class.pre]), in the class `encCls` (with the access
+  // `encAcc` of the member-declaration) for a nested class, else NONE. A class of the same name
+  // declared in the same scope is the one defined, as is a class named by a
+  // nested-name-specifier and an identifier declared in the class it designates ([class.pre]/3);
+  // otherwise the class is identified by the position of the specifier. Declares the class name,
+  // which stays declared, and its class record, which holds its members and outlives its scope
+  // (lookup.h). A nested class leaves its default
+  // member initializers and member function bodies to the outermost class (`pend`); the
+  // outermost parses them, and those of its nested classes, at its end.
+  bool classSpec(u32& out, ClassId encCls, Access encAcc, u32& pend) {
+    ClassDef d{};
+    d.line = line();
+    d.isClass = isKw("class");
+    d.isUnion = isKw("union");
+    pos++;
+    d.name = Str("", 0);
+    ClassId qualOuter;
+    if (isIdent(pos) && isPunct("::", pos + 1)) {
+      if (encCls.v != NONE) return fail("a class-specifier with a nested-name-specifier in a class");   // [class.pre]/3
+      bool saved = lk.any;
+      lk.any = true;
+      TypeId o;
+      u32 rest;
+      int r = nestedName(pos, o, rest, false);
+      lk.any = saved;
+      if (r != 1 || types[o].kind != TyKind::Class || !isIdent(rest)) return fail("expected a class name");
+      Found m = lk.classify(Lookup::Own, ts[rest].text, types[o].cls);
+      if (m.kind != Found::Type || m.injected || types[m.ty].kind != TyKind::Class)
+        return fail("no class of that name is declared in the class the nested-name-specifier designates");
+      if (m.typedef_) return fail("the name is a typedef-name");   // [dcl.typedef]/3
+      qualOuter = types[o].cls;
+      d.id = types[m.ty].cls;
+      d.name = ts[rest].text;
+      pos = rest + 1;
+    } else if (isIdent(pos)) {
+      d.name = ts[pos++].text;
+    }
+    // class-property-specifier ([class.pre]/1)
+    if (pos < ts.n && ts[pos].kind == TokKind::Ident && ts[pos].text == Str("final")) {
+      d.final_ = true;
+      pos++;
+    }
+    // its key: a member of the class the nested-name-specifier designates or of the class it is in,
+    // or of the scope it inhabits ([class.pre]/3, [basic.scope.scope]/2); which class it is, lookup
+    // also says, and the two must agree (keyedClass)
+    ClassKey key = qualOuter.v != NONE ? ClassKey::mkMember(qualOuter, d.name)
+                   : encCls.v == NONE  ? lk.keyHere(d.name)
+                   : d.name.n == 0     ? ClassKey::mkUnnamed(EventId{lk.next()})
+                                       : ClassKey::mkMember(encCls, d.name);
+    if (qualOuter.v != NONE) {
+      if (!keyedClass(key, d.id)) return false;
+    } else if (d.name.n == 0) {
+      d.id = lk.declareClassKey(key);
+    } else {
+      // [basic.link]/8, /11: an enumeration of its key is the same entity, a type of another kind
+      if (lk.enumHasKey(lookup::State::toEnum(key)))
+        return fail("the name is declared as an enumeration in this scope, a type of another kind");
+      Found found = inScope(d.name);
+      if (found.typedef_) return fail("the name is a typedef-name");   // [dcl.typedef]/3
+      if (found.kind != Found::None && classInScope(d.name).v == NONE)
+        return fail("a class with the name of another declaration in its scope is not in the reference yet");
+      if (found.kind != Found::None) {
+        d.id = classInScope(d.name);
+        if (d.isUnion != lk.isUnion(d.id)) return fail("the class-key does not agree with the class");   // [dcl.type.elab]/7
+        if (!keyedClass(key, d.id)) return false;
+      } else {
+        // [basic.scope.pdecl]/3: the class name is declared immediately after its identifier
+        d.id = lk.declareClassKey(key);
+        lk.declareClass(d.id, d.name, d.isUnion, encCls);
+        if (encCls.v != NONE) declareMember(encCls, encAcc, d.name, true, types.classT(d.id));
+        else declareType(d.name, types.classT(d.id));
+      }
+    }
+    lk.declareClass(d.id, d.name, d.isUnion, encCls);
+    d.outer = qualOuter.v != NONE ? qualOuter : encCls;
+    // the scope its members' scope is in: for a qualified class-head-name, the class's
+    // ([basic.scope.class]/1); the base-clause, its names checked as part of the declaration of the
+    // class ([class.access.general]/5), is in it
+    lookup::Mark mark = lk.mark();
+    if (qualOuter.v != NONE) lk.inClass(qualOuter);
+    if (isPunct(":")) {
+      if (!baseClause(d.isClass, d.base, d.baseAccess)) { lk.after(mark); return false; }
+      if (d.isUnion) { lk.after(mark); return fail("a union has no base classes"); }   // [class.union.general]/4
+      if (lk.isUnion(d.base)) { lk.after(mark); return fail("a union is not a base class"); }
+      if (lk.isFinal(d.base)) { lk.after(mark); return fail("a class marked final is a base class"); }   // [class.pre]/6
+    }
+    if (qualOuter.v != NONE && d.isUnion != lk.isUnion(d.id)) { lk.after(mark); return fail("the class-key does not agree with the class"); }
+    if (!expect("{")) { lk.after(mark); return false; }
+    // its definition begins: its base class, `final`, and its injected-class-name ([class.pre]/2);
+    // the members of the base classes are found in its scope after its own ([class.member.lookup]/4)
+    lk.beginDefinition(d.id, d.base, d.baseAccess, d.final_);
+    lookup::Mark outerMark = lk.mark();
+    lk.enter(Region::Class, d.id);
+    Vec<MemberDecl> ms;
+    Vec<MethodDef> meths;
+    Vec<u32> bodies, inits, kids;
+    Vec<NestedDef> nested;
+    // [class.access.general]/3: private by default after `class`, public after `struct` and `union`
+    bool good = memberSpec(d.name, d.id, d.isClass ? Access::Private : Access::Public, ms, meths, bodies, inits, nested, kids);
+    if (good) {
+      d.done = lk.next();
+      lk.complete(d.id);   // [class.mem.general]/8: complete at the closing brace
+      d.from = ast.members.n;
+      for (u32 i = 0; i < ms.n; i++) ms[i].order = i;
+      Pending p{deferredDmis.n, 0, deferredBodies.n, 0, pendingKids.n, kids.n, d.id};
+      for (u32 i = 0; i < ms.n; i++)
+        if (!ms[i].isStatic && (ms[i].name.n > 0 || ms[i].anon)) {
+          if (inits[2 * i] != NONE) deferredDmis.push(DeferredDmi{ast.members.n, inits[2 * i], inits[2 * i + 1]});
+          ast.members.push(ms[i]);
+        }
+      d.n = ast.members.n - d.from;
+      d.unnamedFrom = ast.members.n;
+      for (u32 i = 0; i < ms.n; i++)
+        if (!ms[i].isStatic && ms[i].name.n == 0 && !ms[i].anon) ast.members.push(ms[i]);
+      d.unnamedN = ast.members.n - d.unnamedFrom;
+      d.staticsFrom = ast.members.n;
+      for (u32 i = 0; i < ms.n; i++)
+        if (ms[i].isStatic) ast.members.push(ms[i]);
+      d.staticsN = ast.members.n - d.staticsFrom;
+      d.methodsFrom = ast.methods.n;
+      d.methodsN = meths.n;
+      for (u32 i = 0; i < meths.n; i++) {
+        if (bodies[i] != NONE) deferredBodies.push(DeferredBody{ast.methods.n, bodies[i]});
+        ast.methods.push(meths[i]);
+      }
+      d.nestedFrom = ast.nested.n;
+      d.nestedN = nested.n;
+      for (u32 i = 0; i < nested.n; i++) ast.nested.push(nested[i]);
+      for (u32 i = 0; i < kids.n; i++) pendingKids.push(kids[i]);
+      p.dmiN = deferredDmis.n - p.dmiFrom;
+      p.bodyN = deferredBodies.n - p.bodyFrom;
+      pendings.push(p);
+      pend = pendings.n - 1;
+      ast.classes.push(d);
+      out = ast.classes.n - 1;
+      // the outermost class parses its complete-class contexts and those of its nested classes in
+      // the scopes its own is in, its class record and theirs complete
+      lk.after(outerMark);
+      if (encCls.v == NONE) {
+        u32 after = pos;
+        good = resolve(pend);
+        pos = after;
+      }
+    }
+    // the class records stay, for qualified lookup
+    lk.after(mark);
+    free(ms.p);
+    free(meths.p);
+    free(bodies.p);
+    free(inits.p);
+    free(kids.p);
+    free(nested.p);
+    return good;
+  }
+
+  // A substatement: the names it declares end with it.
+  // A substatement of a selection or iteration statement, in its own block scope
+  // ([basic.scope.block]/1); one that is a compound-statement has only that one (the note).
+  bool sub(u32& r) {
+    if (isPunct("{")) return statement(r);
+    lookup::Mark mark = lk.mark();
+    lk.enter(Region::Block);
+    bool good = statement(r);
+    lk.after(mark);
+    return good;
+  }
+
+  // An expression-statement or a simple-declaration. [stmt.ambig]: a statement that can
+  // be a declaration is one, so the declaration is tried first.
+  bool simple(u32& r) {
+    u32 ln = line();
+    u32 start = pos;
+    if (isKw("typedef") || isKw("using")) {
+      // a type alias ([dcl.typedef])
+      if (!aliasDecl()) return false;
+      r = mkStmt(SKind::Expr, ln);
+      return true;
+    }
+    if (startsClassDef()) {
+      if (isClassFwd()) {
+        Str name;
+        ClassId id;
+        if (!classFwd(name, id)) return false;
+        r = mkStmt(SKind::ClassFwd, ln);
+        return true;
+      }
+      if (isIdent(pos + 1) && isPunct("::", pos + 2))
+        return fail("a class-specifier with a nested-name-specifier in a block scope is not in the reference yet");
+      // a simple-declaration whose decl-specifier-seq is a class-specifier; its default member
+      // initializers and member function bodies are parsed once it is complete
+      u32 d, pend;
+      if (!classSpec(d, ClassId{}, Access::Public, pend)) return false;
+      u32 cs = mkStmt(SKind::Class, ln);
+      ast.stmts[cs].e = d;
+      bool c = isKw("const");
+      if (c) pos++;
+      // [dcl.pre]/6: a declaration without declarators introduces a name
+      if (isPunct(";") && ast.classes[d].name.n == 0) {
+        const ClassDef& u = ast.classes[d];
+        if (!u.isUnion) return fail("a declaration of an unnamed class that declares nothing");
+        // an anonymous union variable: its members are named in the block scope ([class.union.anon]/1)
+        if (!anonUnionOk(u)) return false;
+        for (u32 j = 0; j < u.n; j++) {
+          Str n = ast.members[u.from + j].name;
+          if (!notTypedef(n)) return false;
+          if (inScope(n).kind != Found::None) return fail("redeclaration of a name");
+        }
+        VarDecl v{Str("", 0), false, types.classT(u.id), NONE, false, false, false};
+        v.anon = true;
+        v.anonFrom = ast.ids.n;
+        v.anonN = u.n;
+        for (u32 j = 0; j < u.n; j++) {
+          ast.ids.push(lk.next());
+          declareName(ast.members[u.from + j].name);
+        }
+        pos++;
+        u32 ds = mkStmt(SKind::Decl, ln);
+        ast.stmts[ds].declsFrom = ast.decls.n;
+        ast.stmts[ds].declsN = 1;
+        ast.decls.push(v);
+        r = mkStmt(SKind::Seq, ln);
+        ast.stmts[r].listFrom = ast.lists.n;
+        ast.stmts[r].listN = 2;
+        ast.lists.push(cs);
+        ast.lists.push(ds);
+        return true;
+      }
+      if (isPunct(";")) {
+        pos++;
+        r = cs;
+        return true;
+      }
+      u32 from, n;
+      if (!initDeclarators(c, types.classT(ast.classes[d].id), false, Str(), false, 0, false, from, n)) return false;
+      u32 ds = mkStmt(SKind::Decl, ln);
+      ast.stmts[ds].declsFrom = from;
+      ast.stmts[ds].declsN = n;
+      r = mkStmt(SKind::Seq, ln);
+      ast.stmts[r].listFrom = ast.lists.n;
+      ast.stmts[r].listN = 2;
+      ast.lists.push(cs);
+      ast.lists.push(ds);
+      return true;
+    }
+    if (startsEnumDef()) {
+      // a simple-declaration whose decl-specifier-seq is an enum-specifier
+      u32 d;
+      if (!enumSpec(d)) return false;
+      u32 es = mkStmt(SKind::Enum, ln);
+      ast.stmts[es].e = d;
+      bool c = isKw("const");
+      if (c) pos++;
+      if (isPunct(";") && ast.enums[d].name.n == 0 && ast.enums[d].n == 0)
+        return fail("a declaration that declares nothing");   // [dcl.pre]/6
+      if (isPunct(";")) {
+        pos++;
+        r = es;
+        return true;
+      }
+      u32 from, n;
+      if (!initDeclarators(c, types.enumT(ast.enums[d].id), false, Str(), false, 0, false, from, n)) return false;
+      u32 ds = mkStmt(SKind::Decl, ln);
+      ast.stmts[ds].declsFrom = from;
+      ast.stmts[ds].declsN = n;
+      r = mkStmt(SKind::Seq, ln);
+      ast.stmts[r].listFrom = ast.lists.n;
+      ast.stmts[r].listN = 2;
+      ast.lists.push(es);
+      ast.lists.push(ds);
+      return true;
+    }
+    if (startsType(pos)) {
+      u32 exprs = ast.exprs.n, decls = ast.decls.n, args = ast.args.n;
+      lookup::FullMark declared = lk.fullMark();
+      bool c;
+      TypeId b;
+      u32 from, n;
+      if (declSpecs(c, b) && initDeclarators(c, b, false, Str(), false, 0, false, from, n)) {
+        r = mkStmt(SKind::Decl, ln);
+        ast.stmts[r].declsFrom = from;
+        ast.stmts[r].declsN = n;
+        return true;
+      }
+      // [stmt.ambig]/3: disambiguation is syntactic; a declaration whose form the reference does
+      // not model yet may still be one, so it is not read as an expression instead
+      if (isNotYet(diag.msg)) return false;
+      // not a declaration: try an expression, keeping the declaration's error if that fails too
+      Diag declErr = diag;
+      diag.ok = true;
+      pos = start;
+      lk.restore(declared);
+      ast.exprs.n = exprs;
+      ast.decls.n = decls;
+      ast.args.n = args;
+      u32 e;
+      if (expression(e) && expect(";")) {
+        r = mkStmt(SKind::Expr, ln);
+        ast.stmts[r].e = e;
+        return true;
+      }
+      diag = declErr;
+      return false;
+    }
+    u32 e;
+    if (!expression(e) || !expect(";")) return false;
+    r = mkStmt(SKind::Expr, ln);
+    ast.stmts[r].e = e;
+    return true;
+  }
+
+  // The statements of a compound-statement, after its `{` ([stmt.block]).
+  bool block(u32& from, u32& n, bool newScope = true) {
+    Vec<u32> ids;
+    bool good = true;
+    lookup::Mark mark = lk.mark();
+    if (newScope) lk.enter(Region::Block);
+    for (;;) {
+      if (isPunct("}")) { pos++; break; }
+      if (pos >= ts.n) { good = fail("expected '}'"); break; }
+      u32 s;
+      if (!statement(s)) { good = false; break; }
+      ids.push(s);
+    }
+    lk.after(mark);
+    from = ast.lists.n;
+    n = ids.n;
+    for (u32 i = 0; i < ids.n; i++) ast.lists.push(ids[i]);
+    free(ids.p);
+    return good;
+  }
+
+  // statement, [stmt.pre].
+  bool statement(u32& r) {
+    if (++depth > kDepthLimit) return fail("statements too deeply nested");
+    bool good = statementBody(r);
+    depth--;
+    return good;
+  }
+  // The condition of an `if`, `while` or `switch` statement, after its `(` ([stmt.pre]/1): an
+  // expression. A condition that declares a variable, and an init-statement of an `if` or
+  // `switch` (`initOk`), are not in the reference yet. Mirrors condition in Parser.lean.
+  bool condition(u32& c, bool initOk) {
+    u32 start = pos;
+    if (expression(c)) {
+      if (initOk && isPunct(";")) return fail("an init-statement of a selection statement is not in the reference yet");
+      return true;
+    }
+    if (!isNotYet(diag.msg) && startsType(start)) {
+      diag.ok = true;
+      pos = start;
+      return fail("a condition that declares a variable is not in the reference yet");
+    }
+    return false;
+  }
+  // Whether what follows the `(` of a `for` statement at `at` is a for-range-declaration and its
+  // `:` ([stmt.ranged]/1): a `:` outside brackets, not that of a conditional operator, before any
+  // `;`. Mirrors rangeFor in Parser.lean.
+  bool rangeFor(u32 at) const {
+    u32 depth = 0, q = 0;
+    for (u32 i = at; i < ts.n; i++) {
+      if (isPunct("(", i) || isPunct("[", i) || isPunct("{", i)) depth++;
+      else if (isPunct(")", i) || isPunct("]", i) || isPunct("}", i)) {
+        if (depth == 0) return false;
+        depth--;
+      } else if (isPunct(";", i)) {
+        if (depth == 0) return false;
+      } else if (isPunct("?", i)) q++;
+      else if (isPunct(":", i)) {
+        if (q > 0) q--;
+        else if (depth == 0) return true;
+      }
+    }
+    return false;
+  }
+
+  bool statementBody(u32& r) {
+    u32 ln = line();
+    if (laterDeclaration()) return false;
+    if (isPunct("{")) {
+      pos++;
+      u32 from, n;
+      if (!block(from, n)) return false;
+      r = mkStmt(SKind::Block, ln);
+      ast.stmts[r].listFrom = from;
+      ast.stmts[r].listN = n;
+      return true;
+    }
+    if (isPunct(";")) {
+      pos++;
+      r = mkStmt(SKind::Expr, ln);
+      return true;
+    }
+    if (isKw("if")) {
+      pos++;
+      // [stmt.if]/2, /4: `if constexpr` and `if consteval`
+      if (isKw("constexpr") || isKw("consteval") || isPunct("!")) return fail("this if statement is not in the reference yet");
+      u32 c, t, e = NONE;
+      if (!expect("(") || !condition(c, true) || !expect(")") || !sub(t)) return false;
+      if (isKw("else")) {
+        pos++;
+        if (!sub(e)) return false;
+      }
+      r = mkStmt(SKind::If, ln);
+      ast.stmts[r].e = c;
+      ast.stmts[r].s1 = t;
+      ast.stmts[r].s2 = e;
+      return true;
+    }
+    if (isKw("while")) {
+      pos++;
+      u32 c, b;
+      if (!expect("(") || !condition(c, false) || !expect(")") || !sub(b)) return false;
+      r = mkStmt(SKind::While, ln);
+      ast.stmts[r].e = c;
+      ast.stmts[r].s1 = b;
+      return true;
+    }
+    if (isKw("do")) {
+      pos++;
+      u32 b, c;
+      if (!sub(b)) return false;
+      if (!isKw("while")) return fail("expected 'while'");
+      pos++;
+      if (!expect("(") || !expression(c) || !expect(")") || !expect(";")) return false;
+      r = mkStmt(SKind::Do, ln);
+      ast.stmts[r].e = c;
+      ast.stmts[r].s1 = b;
+      return true;
+    }
+    if (isKw("for")) {
+      pos++;
+      if (!expect("(")) return false;
+      if (rangeFor(pos)) return fail("a range-based for statement is not in the reference yet");
+      u32 init = NONE, c = NONE, it = NONE, b;
+      lookup::Mark mark = lk.mark();
+      lk.enter(Region::Block);   // the for statement's own block scope ([basic.scope.block]/1)
+      // init-statement: an expression-statement or a simple-declaration
+      if (isPunct(";")) pos++;
+      else if (startsEnumDef() || startsClassDef())
+        return fail("an enumeration or class defined in a for statement is not in the reference yet");
+      else if (!simple(init)) return false;
+      if (!isPunct(";") && !expression(c)) return false;
+      if (!expect(";")) return false;
+      if (!isPunct(")") && !expression(it)) return false;
+      if (!expect(")")) return false;
+      // the substatement's block scope, whose declarations also conflict with the init-statement's
+      // ([basic.scope.block]/2); a substatement that is a block has only that scope (/1, note)
+      lk.enterGuarded();
+      if (isPunct("{")) {
+        u32 bl = line();
+        pos++;
+        u32 from, n;
+        if (++depth > kDepthLimit) return fail("statements too deeply nested");
+        bool ok = block(from, n, false);
+        depth--;
+        if (!ok) return false;
+        b = mkStmt(SKind::Block, bl);
+        ast.stmts[b].listFrom = from;
+        ast.stmts[b].listN = n;
+      } else if (!statement(b)) {
+        return false;
+      }
+      lk.after(mark);
+      r = mkStmt(SKind::For, ln);
+      ast.stmts[r].s1 = init;
+      ast.stmts[r].e = c;
+      ast.stmts[r].e2 = it;
+      ast.stmts[r].s3 = b;
+      return true;
+    }
+    if (isKw("return")) {
+      pos++;
+      u32 e = NONE;
+      // [stmt.return]/2: a braced-init-list copy-list-initializes the returned object
+      if (isPunct("{") ? !braced(e) : !isPunct(";") && !expression(e)) return false;
+      if (!expect(";")) return false;
+      r = mkStmt(SKind::Return, ln);
+      ast.stmts[r].e = e;
+      return true;
+    }
+    if (isKw("switch")) {
+      pos++;
+      u32 c, b;
+      if (!expect("(") || !condition(c, true) || !expect(")") || !sub(b)) return false;
+      r = mkStmt(SKind::Switch, ln);
+      ast.stmts[r].e = c;
+      ast.stmts[r].s1 = b;
+      return true;
+    }
+    if (isKw("case")) {
+      // labeled-statement, [stmt.label]
+      pos++;
+      u32 e, s;
+      if (!assignment(e) || !expect(":") || !statement(s)) return false;
+      r = mkStmt(SKind::Case, ln);
+      ast.stmts[r].e = e;
+      ast.stmts[r].s1 = s;
+      return true;
+    }
+    if (isKw("default")) {
+      pos++;
+      u32 s;
+      if (!expect(":") || !statement(s)) return false;
+      r = mkStmt(SKind::Default, ln);
+      ast.stmts[r].s1 = s;
+      return true;
+    }
+    if (isKw("break") || isKw("continue")) {
+      bool brk = isKw("break");
+      pos++;
+      if (!expect(";")) return false;
+      r = mkStmt(brk ? SKind::Break : SKind::Continue, ln);
+      return true;
+    }
+    static const char* const later[] = {"goto", "try", "throw", "co_return"};
+    for (const char* k : later)
+      if (isKw(k)) return fail("this statement is not in the reference yet");
+    // labeled-statement with an identifier ([stmt.label]/1), for `goto`
+    if (isIdent(pos) && isPunct(":", pos + 1)) return fail("a labeled statement is not in the reference yet");
+    return simple(r);
+  }
+
+  // parameter-declaration-clause, after `(` ([dcl.fct]). With `defaults`, a parameter-declaration
+  // may have a default argument ([dcl.fct.default]/1), parsed with the parameters declared before
+  // it in scope ([basic.scope.param]); the subset accepts them in declarations of functions that
+  // are not members. Mirrors params in Parser.lean.
+  // In a function parameter scope of its own ([basic.scope.param]/1), whose ScopeId is set in
+  // `scope` for the body to enter again (paramClause in Parser.lean).
+  bool params(u32& from, u32& n, bool defaults, u32* scope = nullptr) {
+    Vec<Param> ps;
+    bool good = true;
+    lookup::Mark pmark = lk.mark();
+    lk.enter(Region::Param);
+    if (scope) *scope = lk.innermost().id.v;
+    if (isPunct(")")) {
+      pos++;
+    } else if (isKw("void") && isPunct(")", pos + 1)) {
+      pos += 2;
+    } else {
+      for (;;) {
+        bool c;
+        TypeId t;
+        if (isPunct("...")) { good = fail("a variadic function is not in the reference yet"); break; }
+        if (!declSpecs(c, t)) { good = false; break; }
+        ptrOps(c, t);
+        if (isPunct("&&")) { good = fail("an rvalue reference is not in the reference yet"); break; }
+        Str name("", 0);
+        if (pos < ts.n && ts[pos].kind == TokKind::Ident) name = ts[pos++].text;
+        // what else a parameter-declaration can have ([dcl.fct]/3, [dcl.fct.default]/1)
+        const char* later = isPunct("(") ? "a parenthesized declarator or a function type in a parameter is not in the reference yet"
+                            : isPunct("[") ? "a parameter of array type is not in the reference yet"
+                            : isPunct("=") && !defaults ? "a default argument of a member function is not in the reference yet" : nullptr;
+        if (later) { good = fail(later); break; }
+        // declared in the function parameter scope at its locus, after its declarator
+        // ([basic.scope.pdecl]/1): the parameters before it and the parameter itself are in scope
+        // in its default argument
+        u32 id = name.n > 0 ? declareId(name) : NONE;
+        u32 dflt = NONE;
+        if (isPunct("=")) {
+          pos++;
+          bool ok = isPunct("{") ? braced(dflt) : assignment(dflt);
+          if (!ok) { good = false; break; }
+        }
+        if (isPunct("...")) { good = fail("a variadic function is not in the reference yet"); break; }
+        Param p{name, c, t, dflt};
+        p.id = id;
+        ps.push(p);
+        if (isPunct(",")) { pos++; continue; }
+        good = expect(")");
+        break;
+      }
+    }
+    lk.after(pmark);
+    from = ast.params.n;
+    n = ps.n;
+    for (u32 i = 0; i < ps.n; i++) ast.params.push(ps[i]);
+    free(ps.p);
+    return good;
+  }
+  // The block scope of a function body's compound-statement, in the function parameter scope
+  // `scope` entered again, whose declarations also conflict with the parameters'
+  // ([basic.scope.block]/2); bodyScope in Parser.lean.
+  void bodyScope(u32 scope) {
+    lk.reenter(lookup::Scope{lookup::ScopeId{scope}, Region::Param, ClassId{}, false});
+    lk.enterGuarded();
+  }
+
+  // translation-unit: function definitions and declarations, and variable declarations
+  // ([basic.link], [dcl.pre], [dcl.fct.def]).
+  // What may follow the parameters of the declarator of a function that is not a member, which
+  // the subset does not model yet: a noexcept-specifier ([except.spec]), a requires-clause
+  // ([dcl.decl.general]/4), a trailing return type ([dcl.fct]/2), `= delete`
+  // ([dcl.fct.def.delete]), an attribute. Mirrors funTail in Parser.lean.
+  bool funTail() {
+    static const char* const kws[] = {"noexcept", "throw", "requires"};
+    for (const char* k : kws)
+      if (isKw(k)) return fail("this specifier after a function declarator is not in the reference yet");
+    if (isPunct("->")) return fail("a trailing return type is not in the reference yet");
+    if (isPunct("=") && isKw("delete", pos + 1)) return fail("a deleted function that is not a member is not in the reference yet");
+    if (isPunct("[") && isPunct("[", pos + 1)) return fail("an attribute is not in the reference yet");
+    return true;
+  }
+
+  // The semantic analysis each top-level declaration goes to once parsed, if any.
+  DeclSink* sink = nullptr;
+  // Hands the declarations parsed since the last call to the sink.
+  bool declBoundary() { return !sink || sink->decls(lk); }
+
+  bool translationUnit() {
+    u32 inC = 0;
+    // each iteration parses one declaration (or opens or closes a linkage-specification); the
+    // declarations it adds are analyzed before the next one is parsed
+    while (declBoundary() && pos < ts.n) {
+      u32 ln = line();
+      bool c, dc, unknown = false;
+      TypeId b;
+      Str name;
+      TypeId t;
+      // linkage-specification, [dcl.link]: `extern "C"` before a declaration or a braced group
+      if (isPunct("}")) {
+        if (inC == 0) return fail("unexpected '}'");
+        inC--;
+        pos++;
+        continue;
+      }
+      if (isKw("extern") && pos + 1 < ts.n && ts[pos + 1].kind == TokKind::String) {
+        const lex::StrLit& s = ts[pos + 1].strLit;
+        if (!(s.kind == lex::CharKind::Ordinary && s.units.n == 2 && s.units[0] == 67))
+          return fail("a language linkage other than \"C\" is not in the reference yet");
+        pos += 2;
+        if (isPunct("{")) {
+          pos++;
+          inC++;
+          continue;
+        }
+        FunDef f{};
+        f.line = ln;
+        if (!declSpecs(c, b) || !declarator(c, b, name, dc, t, unknown) || !expect("(")) return false;
+        f.ret = t;
+        f.name = name;
+        f.cLinkage = true;
+        f.member = ClassId{};
+        if (!notTypedef(name) || !params(f.paramsFrom, f.paramsN, true) || !funTail() || !expect(";")) return false;
+        f.prior = priorRef(name);
+        f.id = declareId(name);
+        ast.funs.push(f);
+        ast.top.push(TopDecl{true, ln, ast.funs.n - 1, 0, 0});
+        continue;
+      }
+      if (isPunct(";")) {   // empty-declaration, [dcl.pre]
+        pos++;
+        continue;
+      }
+      if (laterDeclaration()) return false;
+      if (isKw("typedef") || isKw("using")) {
+        // a type alias ([dcl.typedef])
+        if (!aliasDecl()) return false;
+        continue;
+      }
+      if (startsClassDef()) {
+        if (isClassFwd()) {
+          Str name;
+          ClassId id;
+          if (!classFwd(name, id)) return false;
+          continue;
+        }
+        u32 d, pend;
+        if (!classSpec(d, ClassId{}, Access::Public, pend)) return false;
+        TopDecl td{false, ln, 0, 0, 0};
+        td.classDef = d;
+        ast.top.push(td);
+        c = isKw("const");
+        if (c) pos++;
+        // [dcl.pre]/6: a declaration without declarators introduces a name; [class.union.anon]/2:
+        // an anonymous union in a namespace with external linkage is static
+        if (isPunct(";") && ast.classes[d].name.n == 0)
+          return fail(ast.classes[d].isUnion ? "an anonymous union at namespace scope must be static"
+                                             : "a declaration of an unnamed class that declares nothing");
+        if (isPunct(";")) {
+          pos++;
+          continue;
+        }
+        u32 from, n;
+        if (!initDeclarators(c, types.classT(ast.classes[d].id), false, Str(), false, 0, false, from, n)) return false;
+        ast.top.push(TopDecl{false, ln, 0, from, n});
+        continue;
+      }
+      if (startsEnumDef()) {
+        u32 d;
+        if (!enumSpec(d)) return false;
+        TopDecl td{false, ln, 0, 0, 0};
+        td.enumDef = d;
+        ast.top.push(td);
+        c = isKw("const");
+        if (c) pos++;
+        if (isPunct(";") && ast.enums[d].name.n == 0 && ast.enums[d].n == 0)
+          return fail("a declaration that declares nothing");   // [dcl.pre]/6
+        if (isPunct(";")) {
+          pos++;
+          continue;
+        }
+        u32 from, n;
+        if (!initDeclarators(c, types.enumT(ast.enums[d].id), false, Str(), false, 0, false, from, n)) return false;
+        ast.top.push(TopDecl{false, ln, 0, from, n});
+        continue;
+      }
+      {
+        // the declarator-id of a constructor or destructor defined outside its class: a
+        // nested-name-specifier and the class's injected-class-name ([class.mfct]/2, [class.qual]/2)
+        TypeId cls;
+        u32 rest;
+        bool saved = lk.any;
+        lk.any = true;
+        int r = nestedName(pos, cls, rest, false);
+        lk.any = saved;
+        ClassId id = r == 1 && types[cls].kind == TyKind::Class ? types[cls].cls : ClassId{};
+        if (id.v != NONE && isPunct("~", rest) && isIdent(rest + 1) && isPunct("(", rest + 2) && isPunct(")", rest + 3) &&
+            lk.classify(Lookup::Own, ts[rest + 1].text, id).injected) {
+          // a destructor defined outside its class ([class.mfct]/2)
+          FunDef f{};
+          f.line = ln;
+          f.ret = types.basic(Basic::Void);
+          f.name = ts[rest + 1].text;
+          f.member = id;
+          f.dtor = true;
+          f.paramsFrom = ast.params.n;
+          pos = rest + 4;
+          if (isPunct("=")) return fail("a destructor defaulted outside its class is not in the reference yet");
+          lookup::Mark mark = lk.mark();
+          lk.inClass(id);
+          if (!expect("{") || !body(NONE, f.bodyFrom, f.bodyN)) return false;
+          lk.after(mark);
+          f.hasBody = true;
+          ast.funs.push(f);
+          ast.top.push(TopDecl{true, ln, ast.funs.n - 1, 0, 0});
+          continue;
+        }
+        if (id.v != NONE && isIdent(rest) && isPunct("(", rest + 1) && lk.classify(Lookup::Own, ts[rest].text, id).injected) {
+          // a constructor defined outside its class ([class.mfct]/2), without a return type
+          FunDef f{};
+          f.line = ln;
+          f.ret = types.basic(Basic::Void);
+          f.name = ts[rest].text;
+          f.member = id;
+          f.ctor = true;
+          pos = rest + 2;
+          lookup::Mark mark = lk.mark();
+          lk.inClass(id);
+          MethodDef m{};
+          if (!params(f.paramsFrom, f.paramsN, false, &m.paramScope)) return false;
+          if (isPunct("=")) return fail("a constructor defaulted or deleted outside its class is not in the reference yet");
+          m.paramsFrom = f.paramsFrom;
+          m.paramsN = f.paramsN;
+          u32 start = pos;
+          if (!skipCtorBody()) return false;
+          u32 after = pos;
+          pos = start;
+          if (!ctorBody(m)) return false;
+          pos = after;
+          lk.after(mark);
+          f.hasBody = true;
+          f.bodyFrom = m.bodyFrom;
+          f.bodyN = m.bodyN;
+          f.memInitsFrom = m.memInitsFrom;
+          f.memInitsN = m.memInitsN;
+          ast.funs.push(f);
+          ast.top.push(TopDecl{true, ln, ast.funs.n - 1, 0, 0});
+          continue;
+        }
+      }
+      // names in the decl-specifier-seq and the declarator before the declarator-id have their
+      // access checked as part of the declaration of the entity, a member if the declarator-id is
+      // qualified ([class.access.general]/5): they are parsed first without access checks
+      u32 start = pos;
+      lk.any = true;
+      if (!declSpecs(c, b)) { lk.any = false; return false; }
+      u32 afterSpecs = pos;
+      bool qc = c;
+      TypeId qt = b, cls;
+      ptrOps(qc, qt);
+      u32 qpos = pos, rest;
+      int qr = nestedName(pos, cls, rest, false);
+      lk.any = false;
+      ClassId member = qr == 1 && types[cls].kind == TyKind::Class ? types[cls].cls : ClassId{};
+      {
+        lookup::Mark mark = lk.mark();
+        if (member.v != NONE) lk.accessOf(member);
+        pos = start;
+        bool c2;
+        TypeId b2;
+        bool ok = declSpecs(c2, b2);
+        if (ok) ptrOps(c2, b2);
+        bool same = pos == qpos;
+        lk.after(mark);
+        if (!ok) return false;
+        if (!same) { pos = qpos; return fail("a private or protected member is named here"); }
+      }
+      if (member.v != NONE) {
+        pos = rest;
+        bool opAssign = isKw("operator") && isPunct("=", pos + 1) && isPunct("(", pos + 2);
+        if (isIdent(pos) && !isPunct("(", pos + 1)) {
+          // `T C::name` not followed by `(`: the definition of a static data member at namespace
+          // scope; its initializer is in the scope of the class ([class.static.data]/3)
+          Str mname = ts[pos].text;
+          pos++;
+          TypeId before = qt;
+          if (!arraySuffix(qc, qt)) return false;
+          bool mc = qt != before ? false : qc;
+          lookup::Mark mark = lk.mark();
+          lk.inClass(member);
+          u32 from, n;
+          if (!initDeclarators(qc, qt, true, mname, mc, qt, false, from, n)) return false;
+          lk.after(mark);
+          if (n != 1) return fail("a definition of a static data member with other declarators is not in the reference yet");
+          ast.decls[from].member = member;
+          // it declares the member again, which it does not conflict with ([class.static.data]/3)
+          ast.decls[from].prior = NONE;
+          ast.top.push(TopDecl{false, ln, 0, from, n});
+          continue;
+        }
+        if (!opAssign && isKw("operator"))
+          return fail("an operator function other than the assignment operator, or a conversion function, is not in the reference yet");
+        if (!opAssign && !isIdent(pos)) return fail("expected the name of a member");
+        // the definition of a member function ([class.mfct]/2); after the declarator-id the
+        // names of the class scope are found ([basic.scope.class]/1)
+        FunDef f{};
+        f.line = ln;
+        f.ret = qt;
+        f.name = opAssign ? Str("operator=") : ts[pos].text;
+        f.member = member;
+        pos += opAssign ? 3 : 2;
+        lookup::Mark mark = lk.mark();
+        lk.inClass(member);
+        u32 psc;
+        if (!params(f.paramsFrom, f.paramsN, false, &psc) || !cvQualifiers(f.c, f.rq)) return false;
+        // [class.mem.general]/9: a redeclaration outside the class is a definition
+        if (isPunct(";")) return fail("a member function is redeclared outside its class only by its definition");
+        if (isPunct("=")) return fail("a member function defaulted or deleted outside its class is not in the reference yet");
+        if (!expect("{") || !body(psc, f.bodyFrom, f.bodyN)) return false;
+        lk.after(mark);
+        f.hasBody = true;
+        ast.funs.push(f);
+        ast.top.push(TopDecl{true, ln, ast.funs.n - 1, 0, 0});
+        continue;
+      }
+      pos = afterSpecs;
+      if (!declarator(c, b, name, dc, t, unknown)) return false;
+      // [dcl.ambig.res]/1: a parenthesized list that cannot be a parameter-declaration-clause is
+      // an initializer
+      bool function = isPunct("(") && (isPunct(")", pos + 1) || isPunct("...", pos + 1) || startsType(pos + 1));
+      if (isPunct("(") && unknown) return fail("a function cannot return an array");  // [dcl.fct]
+      if (function) {
+        pos++;
+        FunDef f{};
+        f.line = ln;
+        f.ret = t;
+        f.name = name;
+        f.cLinkage = inC > 0;
+        f.member = ClassId{};
+        u32 psc;
+        if (!notTypedef(name) || !params(f.paramsFrom, f.paramsN, true, &psc) || !funTail()) return false;
+        // [basic.scope.pdecl]/1: the function's name is declared after its declarator
+        f.prior = priorRef(name);
+        f.id = declareId(name);
+        if (isPunct(";")) {
+          pos++;
+        } else {
+          // the body is in the function parameter scope
+          if (!expect("{") || !body(psc, f.bodyFrom, f.bodyN)) return false;
+          f.hasBody = true;
+        }
+        ast.funs.push(f);
+        ast.top.push(TopDecl{true, ln, ast.funs.n - 1, 0, 0});
+      } else {
+        u32 from, n;
+        if (!initDeclarators(c, b, true, name, dc, t, unknown, from, n)) return false;
+        ast.top.push(TopDecl{false, ln, 0, from, n});
+      }
+    }
+    if (!diag.ok) return false;   // the analysis of a declaration failed
+    if (inC > 0) return fail("expected '}' to close the linkage-specification");
+    return true;
+  }
+};
+
+}  // namespace
+
+bool parse(const Vec<lex::Token>& toks, Types& types, Ast& ast, Diag& diag, DeclSink* sink, const LookupOptions* opts) {
+  Parser p(toks, types, ast, diag);
+  p.sink = sink;
+  if (opts) p.lk.check = opts->check;
+  bool ok = p.translationUnit();
+  // the log in its text form, then the tables of classes and enumerations
+  if (ok && opts && opts->events) p.lk.printLog(opts->events);
+  return ok;
+}
+
+}  // namespace lang

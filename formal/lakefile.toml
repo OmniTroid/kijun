@@ -1,0 +1,12 @@
+name = "formal"
+defaultTargets = ["Formal", "Cxx"]
+
+[[lean_lib]]
+name = "Formal"
+
+[[lean_lib]]
+name = "Cxx"
+
+[[lean_exe]]
+name = "kijunref"
+root = "Main"

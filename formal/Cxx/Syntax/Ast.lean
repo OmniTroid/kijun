@@ -1,0 +1,449 @@
+import Cxx.Lex.Token
+import Cxx.Ids
+/-! Abstract syntax of the subset the reference covers so far: fundamental types,
+pointers and arrays; expressions; statements; functions and variables. -/
+namespace Cxx
+
+/-! ### Rejections of what the subset does not model
+
+A translation either succeeds or fails with a message. A program the subset does not cover is not
+thereby ill-formed: every rejection of a construct the reference does not model yet says so with
+the phrase `notYetPhrase`, and the drivers report it as the outcome `not in the reference yet`,
+never as `ill-formed` (MODEL.md section 14). -/
+
+def notYetPhrase : String := "not in the reference yet"
+
+/-- Whether a failure rejects something the reference does not model yet, rather than an
+ill-formed program. -/
+def isNotYet (e : String) : Bool := (e.splitOn notYetPhrase).length > 1
+
+/-- Fundamental types, [basic.fundamental]. -/
+inductive Basic where
+  | void | bool | char | schar | uchar | short | ushort | int | uint | long | ulong | llong | ullong
+  | wchar | char8 | char16 | char32 | float | double | longDouble | nullptrT
+  deriving BEq, Repr, DecidableEq
+
+/-- Types. A `const` qualification is carried where it can appear. -/
+inductive Ty where
+  | basic : Basic → Ty
+  /-- Pointer to a possibly const-qualified type. -/
+  | ptr : Bool → Ty → Ty
+  /-- Array of `n` possibly const-qualified elements. -/
+  | array : Bool → Ty → Nat → Ty
+  /-- Lvalue reference to a possibly const-qualified type, [dcl.ref]. -/
+  | ref : Bool → Ty → Ty
+  /-- An enumeration, an entity with an ID ([dcl.enum]/5, MODEL.md 3). -/
+  | enumT : Lookup.EnumId → Ty
+  /-- A class, an entity with an ID ([class.pre]/1, MODEL.md 3). -/
+  | classT : Lookup.ClassId → Ty
+  /-- Pointer to a data member of a class, of a possibly const-qualified type ([dcl.mptr]). -/
+  | memPtr : Lookup.ClassId → Bool → Ty → Ty
+  | func : Ty → List Ty → Ty
+  deriving Repr
+
+mutual
+/-- Type identity as a structural comparison, written out (rather than derived, which would be
+opaque) so that `Ty.beq_iff` can show it is equality. -/
+def Ty.beq : Ty → Ty → Bool
+  | .basic a, .basic b => decide (a = b)
+  | .ptr c t, .ptr c' t' => c == c' && Ty.beq t t'
+  | .array c t n, .array c' t' n' => c == c' && Ty.beq t t' && n == n'
+  | .ref c t, .ref c' t' => c == c' && Ty.beq t t'
+  | .enumT e, .enumT e' => e == e'
+  | .classT k, .classT k' => k == k'
+  | .memPtr k c t, .memPtr k' c' t' => k == k' && c == c' && Ty.beq t t'
+  | .func r ps, .func r' ps' => Ty.beq r r' && Ty.beqList ps ps'
+  | _, _ => false
+def Ty.beqList : List Ty → List Ty → Bool
+  | [], [] => true
+  | t :: ts, t' :: ts' => Ty.beq t t' && Ty.beqList ts ts'
+  | _, _ => false
+end
+
+instance : BEq Ty := ⟨Ty.beq⟩
+
+mutual
+theorem Ty.beq_iff : ∀ a b : Ty, Ty.beq a b = true ↔ a = b
+  | .basic a, .basic b => by simp [Ty.beq]
+  | .ptr c t, .ptr c' t' => by simp [Ty.beq, Ty.beq_iff t t']
+  | .array c t n, .array c' t' n' => by simp [Ty.beq, Ty.beq_iff t t', and_assoc]
+  | .ref c t, .ref c' t' => by simp [Ty.beq, Ty.beq_iff t t']
+  | .enumT e, .enumT e' => by simp [Ty.beq]
+  | .classT k, .classT k' => by simp [Ty.beq]
+  | .memPtr k c t, .memPtr k' c' t' => by simp [Ty.beq, Ty.beq_iff t t', and_assoc]
+  | .func r ps, .func r' ps' => by simp [Ty.beq, Ty.beq_iff r r', Ty.beqList_iff ps ps']
+  | .basic _, .ptr ..
+  | .basic _, .array ..
+  | .basic _, .ref ..
+  | .basic _, .enumT _
+  | .basic _, .classT _
+  | .basic _, .memPtr ..
+  | .basic _, .func ..
+  | .ptr .., .basic _
+  | .ptr .., .array ..
+  | .ptr .., .ref ..
+  | .ptr .., .enumT _
+  | .ptr .., .classT _
+  | .ptr .., .memPtr ..
+  | .ptr .., .func ..
+  | .array .., .basic _
+  | .array .., .ptr ..
+  | .array .., .ref ..
+  | .array .., .enumT _
+  | .array .., .classT _
+  | .array .., .memPtr ..
+  | .array .., .func ..
+  | .ref .., .basic _
+  | .ref .., .ptr ..
+  | .ref .., .array ..
+  | .ref .., .enumT _
+  | .ref .., .classT _
+  | .ref .., .memPtr ..
+  | .ref .., .func ..
+  | .enumT _, .basic _
+  | .enumT _, .ptr ..
+  | .enumT _, .array ..
+  | .enumT _, .ref ..
+  | .enumT _, .classT _
+  | .enumT _, .memPtr ..
+  | .enumT _, .func ..
+  | .classT _, .basic _
+  | .classT _, .ptr ..
+  | .classT _, .array ..
+  | .classT _, .ref ..
+  | .classT _, .enumT _
+  | .classT _, .memPtr ..
+  | .classT _, .func ..
+  | .memPtr .., .basic _
+  | .memPtr .., .ptr ..
+  | .memPtr .., .array ..
+  | .memPtr .., .ref ..
+  | .memPtr .., .enumT _
+  | .memPtr .., .classT _
+  | .memPtr .., .func ..
+  | .func .., .basic _
+  | .func .., .ptr ..
+  | .func .., .array ..
+  | .func .., .ref ..
+  | .func .., .enumT _
+  | .func .., .classT _
+  | .func .., .memPtr .. => by simp [Ty.beq]
+theorem Ty.beqList_iff : ∀ a b : List Ty, Ty.beqList a b = true ↔ a = b
+  | [], [] => by simp [Ty.beqList]
+  | t :: ts, t' :: ts' => by simp [Ty.beqList, Ty.beq_iff t t', Ty.beqList_iff ts ts']
+  | [], _ :: _ | _ :: _, [] => by simp [Ty.beqList]
+end
+
+instance : LawfulBEq Ty where
+  eq_of_beq h := (Ty.beq_iff _ _).1 h
+  rfl := (Ty.beq_iff _ _).2 rfl
+
+/-- What the parser's name lookup answered for a name ([basic.lookup], `Lookup.classify`;
+MODEL.md 14): the declarations it found, by the IDs of their events in the log, latest first (the
+lookup set, [basic.lookup.general]/3), and, for a member found by a search in the scope of a class,
+the naming class ([class.access.base]/5); `parent` for a declaration found by the innermost lookup
+in the parent scope of a guarded scope ([basic.scope.block]/2). Empty if lookup found nothing.
+Semantic analysis binds the name to these declarations. -/
+structure Ref where
+  decls : List Nat := []
+  naming : Option Lookup.ClassId := none
+  parent : Bool := false
+  deriving BEq, Repr
+
+inductive CastKind where
+  | cstyle | functional | static
+  deriving BEq, Repr
+
+mutual
+/-- Expressions, as parsed ([expr]). -/
+inductive Expr where
+  | int : Lex.IntLit → Expr
+  | float : Lex.FloatLit → Expr
+  | char : Lex.CharLit → Expr
+  | string : Lex.StrLit → Expr
+  | bool : Bool → Expr
+  | nullptr : Expr
+  /-- An unqualified-id, with the declarations its lookup found ([expr.prim.id.unqual]). -/
+  | ident : String → Ref → Expr
+  /-- `E::name`, a qualified-id naming an enumerator of the enumeration `E` (its id), whose
+  nested-name-specifier the parser has resolved ([expr.prim.id.qual], [basic.lookup.qual]/1). -/
+  | qual : Lookup.EnumId → String → Expr
+  /-- Prefix operators: `+ - ! ~ * & ++ --`. -/
+  | unary : String → Expr → Expr
+  /-- Postfix `++` and `--`. -/
+  | postfix : String → Expr → Expr
+  | binary : String → Expr → Expr → Expr
+  /-- `=` and the compound assignment operators. -/
+  | assign : String → Expr → Expr → Expr
+  | cond : Expr → Expr → Expr → Expr
+  | call : Expr → List Expr → Expr
+  | index : Expr → Expr → Expr
+  | cast : CastKind → Bool → Ty → Expr → Expr
+  | sizeofExpr : Expr → Expr
+  | sizeofType : Ty → Expr
+  | comma : Expr → Expr → Expr
+  /-- `E.name` or, with `true`, `E->name` ([expr.ref]). -/
+  | member : Expr → String → Bool → Expr
+  /-- `alignof ( type-id )`, [expr.alignof]. -/
+  | alignofType : Ty → Expr
+  /-- `T{...}` and `T()`: explicit type conversion in functional notation whose initializer
+  is a braced-init-list or empty parentheses ([expr.type.conv]/2). -/
+  | braceCast : Ty → List Init → Expr
+  | valueInit : Ty → Expr
+  /-- A braced-init-list where an initializer-clause may stand: an argument, the operand of
+  `return`, the right operand of `=` ([dcl.init.list]/1). -/
+  | braced : List Init → Expr
+  /-- `C::m` with `C` a class: the class, the member's name, and whether the qualified-id is
+  parenthesized, so that `&` does not form a pointer to member ([expr.unary.op]/4). -/
+  | memberName : Lookup.ClassId → String → Bool → Expr
+  /-- The keyword `this`, [expr.prim.this]. -/
+  | this : Expr
+  /-- `T(e1, e2, ...)` with two or more initializer-clauses: explicit type conversion in
+  functional notation, a direct-initialization ([expr.type.conv]/2). -/
+  | ctorCall : Ty → List Init → Expr
+  /-- `E.C::name` or, with `true`, `E->C::name`: class member access by a qualified-id whose
+  nested-name-specifier designates the class `C` ([expr.ref], [class.access.base]/5). -/
+  | memberQ : Expr → Lookup.ClassId → String → Bool → Expr
+
+/-- initializer-clause: an expression or a braced-init-list ([dcl.init.general]/1), or a
+designated-initializer-clause `.name brace-or-equal-initializer` inside a braced list. -/
+inductive Init where
+  | expr : Expr → Init
+  | list : List Init → Init
+  | desig : String → Init → Init
+end
+
+/-- Access to a member, [class.access]. -/
+inductive Access where
+  | pub | prot | priv
+  deriving DecidableEq, Repr
+
+structure Param where
+  name : String
+  const : Bool
+  ty : Ty
+  /-- The event that declares it in its function parameter scope ([basic.scope.param]); `none`
+  for an unnamed parameter. -/
+  id : Option Nat := none
+  /-- Its default argument, the initializer-clause after `=` ([dcl.fct.default]/1). -/
+  dflt : Option Expr := none
+
+/-- A non-static data member declaration ([class.mem.general]), with its default member
+initializer if it has one: `= clause`, or a braced list with `direct` ([class.mem.general]/12). -/
+structure MemberDecl where
+  name : String
+  const : Bool
+  ty : Ty
+  access : Access
+  line : Nat
+  init : Option Init := none
+  direct : Bool := false
+  /-- A static data member ([class.static.data]), and declared `inline`. Its initializer is
+  parsed where it appears: it is not a complete-class context ([class.mem.general]/10). -/
+  static : Bool := false
+  inline : Bool := false
+  /-- A bit-field ([class.bit]/1): the constant-expression of its width. An unnamed bit-field
+  has the name "" and is not a member (/2). -/
+  width : Option Expr := none
+  /-- An anonymous union member ([class.union.anon]/1), named "": its type is the unnamed union,
+  whose members are named as members of the class. -/
+  anon : Bool := false
+  /-- The base class subobject ([class.derived.general]/2), named "", which semantic analysis
+  places first among the class's subobjects; its access is that of the base-specifier. -/
+  base : Bool := false
+  /-- The event that declares it as a member ([class.mem.general]/3); `none` if it has no name. For
+  an anonymous union member, the events that declare its members' names as members of the class
+  ([class.union.anon]/1). -/
+  id : Option Nat := none
+  anonIds : List Nat := []
+  /-- The point at which its default member initializer was parsed, once the outermost class
+  enclosing it was complete (the length of the log there, MODEL.md 2.4). -/
+  initPoint : Nat := 0
+
+/-- enum-specifier, [dcl.enum]. -/
+structure EnumDef where
+  id : Lookup.EnumId
+  /-- Empty for an unnamed enumeration. -/
+  name : String
+  isScoped : Bool
+  /-- enum-base: const-qualification is ignored, so only the type. -/
+  base : Option Ty
+  enumerators : List (String × Option Expr)
+  line : Nat
+  /-- The events that declare the enumeration's name ([basic.scope.pdecl]/3), its enumerators in
+  its scope (/5), and an unscoped enumeration's enumerators in the scope that contains it, as
+  members of a class there ([dcl.enum]/12); with what the innermost lookup there found of each
+  before it ([basic.scope.scope]/4). The event of its completion ([dcl.enum]/6). -/
+  nameId : Option Nat := none
+  namePrior : Ref := {}
+  ids : List Nat := []
+  outerIds : List Nat := []
+  outerPriors : List Ref := []
+  done : Nat := 0
+
+/-- mem-initializer, [class.base.init]/1: the mem-initializer-id, and its expression-list
+(`paren`, as a list of initializer-clauses) or braced-init-list. -/
+structure MemInit where
+  name : String
+  init : List Init
+  paren : Bool
+  line : Nat
+  /-- The type the mem-initializer-id names, when lookup in the scope of the constructor's class,
+  then in the enclosing scope, finds a type: a base class or the class itself (/2). -/
+  ty : Option Ty := none
+  /-- Otherwise the declarations that lookup found (/2, MODEL.md 14), which semantic analysis binds
+  the mem-initializer-id to. -/
+  ref : Ref := {}
+
+structure VarDecl where
+  name : String
+  const : Bool
+  ty : Ty
+  init : Option Init
+  /-- The outermost array bound is omitted (`T a[] = ...`), [dcl.array]. -/
+  unknownBound : Bool := false
+  /-- `T x{...}` without `=`: direct-list-initialization ([dcl.init.list]/1). -/
+  direct : Bool := false
+  /-- `T x(...)`: direct-initialization by an expression-list, held in `init` as a list
+  ([dcl.init.general]/16). -/
+  paren : Bool := false
+  /-- The definition `T C::name ...` of a static data member of class `C` at namespace scope
+  ([class.static.data]/3). -/
+  member : Option Lookup.ClassId := none
+  /-- An anonymous union variable ([class.union.anon]/1), named "": its members are named as
+  variables. -/
+  anon : Bool := false
+  /-- The event that declares it ([basic.scope.pdecl]/1), and what the innermost lookup found of its
+  name before it, which it must not conflict with ([basic.scope.scope]/4, [basic.scope.block]/2).
+  For an anonymous union variable, the events that declare its members' names. -/
+  id : Option Nat := none
+  prior : Ref := {}
+  anonIds : List Nat := []
+
+mutual
+/-- Statements, [stmt]. -/
+inductive Stmt where
+  | expr : Nat → Option Expr → Stmt
+  | decl : Nat → List VarDecl → Stmt
+  | block : List Stmt → Stmt
+  | ifS : Nat → Expr → Stmt → Option Stmt → Stmt
+  | whileS : Nat → Expr → Stmt → Stmt
+  | doS : Nat → Stmt → Expr → Stmt
+  | forS : Nat → Option Stmt → Option Expr → Option Expr → Stmt → Stmt
+  | ret : Nat → Option Expr → Stmt
+  | brk : Nat → Stmt
+  | cont : Nat → Stmt
+  | switchS : Nat → Expr → Stmt → Stmt
+  /-- `case constant-expression : statement`, [stmt.label]. -/
+  | caseS : Nat → Expr → Stmt → Stmt
+  | defaultS : Nat → Stmt → Stmt
+  | enumS : Nat → EnumDef → Stmt
+  | classS : Nat → ClassDef → Stmt
+  /-- `class-key identifier ;`, declaring the class with this id ([dcl.type.elab]/2). -/
+  | classFwd : Nat → String → Lookup.ClassId → Stmt
+  /-- Several statements in the enclosing scope: a declaration that defines an
+  enumeration and declares variables of it. -/
+  | seq : List Stmt → Stmt
+  /-- A type alias declaration ([dcl.typedef]): it declares names and does nothing else. -/
+  | alias : Nat → Stmt
+
+/-- class-specifier, [class.pre]. -/
+structure ClassDef where
+  id : Lookup.ClassId
+  /-- Empty for an unnamed class. -/
+  name : String
+  /-- Defined with the class-key `class`, so members are private by default ([class.access.general]/3). -/
+  isClass : Bool
+  members : List MemberDecl
+  methods : List MethodDef
+  line : Nat
+  /-- The nested classes and member enumerations it defines ([class.nest], [dcl.enum]), in
+  order, each with the number of data members declared before it. -/
+  nested : List (Nat × NestedDef) := []
+  /-- The class it is a member of ([class.nest]), for a nested class. -/
+  outer : Option Lookup.ClassId := none
+  /-- Defined with the class-key `union` ([class.union.general]/1). -/
+  isUnion : Bool := false
+  /-- Its base-clause ([class.derived.general]/1): the direct base class, the access of the
+  base-specifier ([class.access.base]/2), and the line. The subset has at most one. -/
+  base : Option (Lookup.ClassId × Access) := none
+  /-- Marked `final` ([class.pre]/1). -/
+  final : Bool := false
+  /-- The event of its completion, at its closing brace ([class.mem.general]/8). -/
+  done : Nat := 0
+
+/-- A nested type defined in a member-specification ([class.mem.general]/4): a class, or an
+enumeration with the access of its member-declaration. -/
+inductive NestedDef where
+  | cls : ClassDef → NestedDef
+  | enm : EnumDef → Access → NestedDef
+
+/-- A non-static member function declared in its class ([class.mfct]): its declarator, the
+cv-qualifier-seq (`const` or none, [class.mfct.non.static]/2), and the body when the
+declaration is a definition. The body is parsed at the end of the class, a complete-class
+context ([class.mem.general]/11). -/
+structure MethodDef where
+  name : String
+  ret : Ty
+  params : List Param
+  const : Bool
+  access : Access
+  body : Option (List Stmt)
+  line : Nat
+  /-- A constructor ([class.ctor.general]/1), named here by its class. -/
+  ctor : Bool := false
+  /-- `explicit`, [class.conv.ctor]/2. -/
+  explicit : Bool := false
+  /-- `= delete` and `= default` on this, the first declaration ([dcl.fct.def.delete],
+  [dcl.fct.def.default]). -/
+  deleted : Bool := false
+  defaulted : Bool := false
+  /-- The ctor-initializer of a constructor definition ([class.base.init]/1). -/
+  memInits : List MemInit := []
+  /-- A destructor ([class.dtor]/1), named `~C`. -/
+  dtor : Bool := false
+  /-- A static member function ([class.static.mfct]). -/
+  static : Bool := false
+  /-- The ref-qualifier ([dcl.fct]/1): `some false` for `&`, `some true` for `&&`. -/
+  refQual : Option Bool := none
+  /-- The event that declares it as a member ([class.mem.general]/3); `none` for a constructor or
+  destructor, which lookup does not find by name. -/
+  id : Option Nat := none
+  /-- The point at which its body was parsed, once the outermost class enclosing it was complete
+  (MODEL.md 2.4). -/
+  bodyPoint : Nat := 0
+
+end
+
+structure FunDef where
+  line : Nat
+  ret : Ty
+  name : String
+  params : List Param
+  /-- `none` for a declaration that is not a definition. -/
+  body : Option (List Stmt)
+  /-- Declared with C language linkage, [dcl.link]. -/
+  cLinkage : Bool := false
+  /-- An out-of-class definition `C::name` of a member function of class `C`
+  ([class.mfct]/2), with its cv-qualifier-seq. -/
+  member : Option Lookup.ClassId := none
+  const : Bool := false
+  /-- Its ref-qualifier, as `MethodDef.refQual`. -/
+  refQual : Option Bool := none
+  /-- An out-of-class constructor definition `C::C(...)`, with its ctor-initializer. -/
+  ctor : Bool := false
+  memInits : List MemInit := []
+  /-- An out-of-class destructor definition `C::~C()`. -/
+  dtor : Bool := false
+  /-- For a function that is not a member, the event that declares it ([basic.scope.pdecl]/1), and
+  what the innermost lookup found of its name before it ([basic.scope.scope]/4). -/
+  id : Option Nat := none
+  prior : Ref := {}
+
+inductive TopDecl where
+  | func : FunDef → TopDecl
+  | vars : Nat → List VarDecl → TopDecl
+  | enumD : Nat → EnumDef → TopDecl
+  | classD : Nat → ClassDef → TopDecl
+
+end Cxx

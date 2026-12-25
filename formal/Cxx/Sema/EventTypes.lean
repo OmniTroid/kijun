@@ -1,0 +1,93 @@
+import Cxx.Syntax.Ast
+/-! The types the event log's schema (`schema/events.schema`) names as written by hand, and the
+printers its generated printer calls (`Events.lean`). Mirrored by `src/lang/eventtypes.h`. -/
+namespace Cxx.Lookup
+
+/-- What a name is, as far as the parser needs to know. -/
+inductive Kind where
+  | none
+  /-- A type-name, and whether it is a typedef-name ([dcl.typedef]). -/
+  | type (t : Ty) (typedef : Bool)
+  | nonType
+  deriving BEq, Repr
+
+def Kind.isType : Kind → Bool
+  | .type .. => true
+  | _ => false
+
+/-- The kind of scope (MODEL.md 2.3, 2.4): the namespace scope, a block scope, the scope of a class
+from a point in its member-specification that is not a complete-class context, a complete-class
+context of a class ([class.mem.general]/7), whose scope is searched from after the class
+([class.member.lookup]/3), an enumeration scope ([basic.scope.enum]/1), or the function parameter
+scope of a parameter-declaration-clause ([basic.scope.param]/1), entered again for the function
+body. -/
+inductive Region where
+  | ns
+  | block
+  | cls (c : ClassId)
+  | complete (c : ClassId)
+  | enm
+  | param
+  deriving DecidableEq, Repr
+
+/-- The ref-qualifier of a member function ([dcl.fct]/1): `some false` for `&`, `some true` for
+`&&`, `none` for none. -/
+abbrev RefQual := Option Bool
+
+/-! ### Printers
+
+The log's text form, the same in both implementations (`tests/run/events.sh` compares them): an
+event is its alternative and its fields as `name=value`; an ID, a class's or an enumeration's
+included, as its index (`printClassId` in `Ids.lean`). -/
+
+def printBool (b : Bool) : String := if b then "true" else "false"
+def printString (s : String) : String := s
+def printNat (n : Nat) : String := toString n
+def printOption {α : Type} (f : α → String) : Option α → String
+  | some a => f a
+  | none => "-"
+def printList {α : Type} (f : α → String) (xs : List α) : String :=
+  "[" ++ ",".intercalate (xs.map f) ++ "]"
+
+def printAccess : Access → String
+  | .pub => "public"
+  | .prot => "protected"
+  | .priv => "private"
+
+def printBasic : Basic → String
+  | .void => "void" | .bool => "bool" | .char => "char" | .schar => "signed char"
+  | .uchar => "unsigned char" | .short => "short" | .ushort => "unsigned short" | .int => "int"
+  | .uint => "unsigned int" | .long => "long" | .ulong => "unsigned long" | .llong => "long long"
+  | .ullong => "unsigned long long" | .wchar => "wchar_t" | .char8 => "char8_t"
+  | .char16 => "char16_t" | .char32 => "char32_t" | .float => "float" | .double => "double"
+  | .longDouble => "long double" | .nullptrT => "nullptr_t"
+
+def printTy : Ty → String
+  | .basic b => printBasic b
+  | .ptr c t => "ptr(" ++ (if c then "const " else "") ++ printTy t ++ ")"
+  | .array c t n => "array(" ++ (if c then "const " else "") ++ printTy t ++ "," ++ toString n ++ ")"
+  | .ref c t => "ref(" ++ (if c then "const " else "") ++ printTy t ++ ")"
+  | .enumT e => "enum" ++ printEnumId e
+  | .classT c => "class" ++ printClassId c
+  | .memPtr c k t => "memptr(class" ++ printClassId c ++ "," ++ (if k then "const " else "") ++ printTy t ++ ")"
+  | .func .. => "func"
+
+def printRefQual : RefQual → String
+  | none => "none"
+  | some false => "&"
+  | some true => "&&"
+
+def printKind : Kind → String
+  | .none => "none"
+  | .type t td => (if td then "typedef(" else "type(") ++ printTy t ++ ")"
+  | .nonType => "nontype"
+
+def printRegion : Region → String
+  | .ns => "namespace"
+  | .block => "block"
+  | .cls c => "class(" ++ printClassId c ++ ")"
+  | .complete c => "complete(" ++ printClassId c ++ ")"
+  | .enm => "enumeration"
+  | .param => "parameter"
+
+end Cxx.Lookup

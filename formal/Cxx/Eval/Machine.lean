@@ -1,0 +1,1335 @@
+import Cxx.Sema.Elab
+/-! The abstract machine for the subset, in reference-execution mode (MODEL.md section 9).
+Every operation the draft makes undefined stops the execution with the rule it violates. -/
+namespace Cxx.Eval
+
+/-- Pointer values, [basic.compound]/3. An object that is not an array element counts as
+an array of one ([basic.compound]/3 with [expr.add]/4, note). -/
+inductive Ptr where
+  | null
+  /-- Element `idx` (or one past the end if `idx = bound`) of the array at `path` in an allocation. -/
+  | elem : Nat → List Nat → Nat → Nat → Ptr
+  /-- The object at `path`, which is not an array element; `past` for one past it. -/
+  | whole : Nat → List Nat → Bool → Ptr
+  deriving BEq, Repr
+
+/-- A scalar value: an integer by its value, a floating-point value by its encoding
+(`FloatArith`), a pointer, or nothing. -/
+inductive Val where
+  | int : Int → Val
+  | ptr : Ptr → Val
+  | void : Val
+  /-- A prvalue of class type: the values of its cells in order, `none` where an unsigned
+  char member carries an erroneous value ([basic.indet]/2). -/
+  | obj : List (Option Val) → Val
+
+/-- An lvalue: an object, by allocation and path. -/
+structure Loc where
+  alloc : Nat
+  path : List Nat
+
+structure Alloc where
+  ty : Ty
+  live : Bool
+  /-- One cell per scalar; `none` is an uninitialized (erroneous) value, [basic.indet]/1. -/
+  cells : Array (Option Val)
+
+/-- Why an execution stopped. -/
+inductive Stop where
+  | undefined : String → Stop        -- an operation with undefined behavior
+  | erroneous : String → Stop        -- an operation with erroneous behavior ([intro.abstract]/6: may terminate)
+  | unspecified : String → Stop      -- a result the draft leaves unspecified that the executor does not choose
+  | limit : String → Stop            -- a policy limit
+  | internal : String → Stop
+
+structure State where
+  allocs : Array Alloc := #[]
+  /-- The object of each variable with static storage duration and of each temporary bound to a
+  reference with static storage duration: one allocation for the program. -/
+  globals : List (Obj × Nat) := []
+  steps : Nat := 0
+  stepLimit : Nat := 50000000
+  /-- String literal objects created so far: element type, code units, allocation. -/
+  strings : List (Basic × List Nat × Nat) := []
+  /-- Bytes written by the program, newest first. -/
+  output : List UInt8 := []
+  /-- While jumping to a label of a switch: the case value sought, or `none` for default. -/
+  seek : Option (Option Int) := none
+  /-- Scalars read and written by the evaluations in progress, by (allocation, cell),
+  for [intro.execution]/10. -/
+  reads : List (Nat × Nat) := []
+  writes : List (Nat × Nat) := []
+  /-- Temporaries of the full-expression being evaluated. -/
+  temps : List Nat := []
+  layouts : Layouts := {}
+  target : Target := {}
+
+/-- The machine's monad. A stop keeps the state reached, so the output written before it
+survives ([intro.abstract]/8: the observable behavior up to that point). -/
+abbrev M := EStateM Stop State
+
+def stop {α : Type} (s : Stop) : M α := throw s
+def ub {α : Type} (rule msg : String) : M α := stop (.undefined s!"{msg} {rule}")
+
+def tick : M Unit := do
+  let s ← get
+  if s.steps ≥ s.stepLimit then stop (.limit "step limit exceeded")
+  else set { s with steps := s.steps + 1, reads := [], writes := [] }
+
+def zeroOf : Ty → Val
+  | .ptr .. | .ref .. => .ptr .null
+  | .memPtr .. => .int (-1)       -- the null member pointer value ([dcl.init.general]/5)
+  | .basic .nullptrT => .ptr .null
+  | _ => .int 0
+
+/-- The cells of a zero-initialized object ([dcl.init.general]/6): every scalar zero; in a union
+the first member zero-initialized and active, the others without a value (the record of the
+active member is the union's first cell). -/
+def zeroList (L : Layouts) : Nat → Ty → List (Option Val)
+  | 0, _ => []
+  | fuel + 1, .array _ e n => (List.replicate n (zeroList L fuel e)).flatten
+  | fuel + 1, .classT id => match L.cls? id with
+    | some c =>
+      if c.isUnion then
+        match c.members with
+        | [] => [none]
+        | m :: ms => some (.int 0) :: zeroList L fuel m ++ (ms.flatMap (L.cellTypes ·)).map fun _ => none
+      else c.members.flatMap (zeroList L fuel)
+    | none => []
+  | _ + 1, t => [some (zeroOf t)]
+
+/-- The cells of a zero-initialized object, and of one not initialized. -/
+def zeroCells (L : Layouts) (ty : Ty) : Array (Option Val) := (zeroList L 1000 ty).toArray
+def noCells (L : Layouts) (ty : Ty) : Array (Option Val) := Array.replicate (L.cellCount ty) none
+
+/-- The cells starting at `i` replaced by a value. -/
+def place (cells : Array (Option Val)) (i : Nat) : Val → Array (Option Val)
+  | .obj cs => cs.zipIdx.foldl (fun a (x, k) => a.set! (i + k) x) cells
+  | v => cells.set! i (some v)
+
+def alloc (ty : Ty) (cells : Array (Option Val)) : M Nat := do
+  let s ← get
+  let a : Alloc := { ty := ty, live := true, cells := cells }
+  set { s with allocs := s.allocs.push a }
+  pure s.allocs.size
+
+/-- A new object holding a value. -/
+def allocVal (ty : Ty) (v : Val) : M Nat := do
+  let L := (← get).layouts
+  alloc ty (place (noCells L ty) 0 v)
+
+def killOne (arr : Array Alloc) (i : Nat) : Array Alloc :=
+  match arr[i]? with
+  | some a => arr.set! i { a with live := false }
+  | none => arr
+
+def kill (ids : List Nat) : M Unit :=
+  modify fun s => { s with allocs := ids.foldl killOne s.allocs }
+
+/-- Runs a full-expression and returns its value with the temporaries it created, newest
+first, which the caller destroys ([class.temporary]/4). -/
+def withTemps {α : Type} (m : M α) : M (α × List Nat) := do
+  let outer := (← get).temps
+  modify fun s => { s with temps := [] }
+  let r ← m
+  let made := (← get).temps
+  modify fun s => { s with temps := outer }
+  pure (r, made)
+
+def getAlloc (i : Nat) : M Alloc := do
+  match (← get).allocs[i]? with
+  | some a => pure a
+  | none => stop (.internal "bad allocation")
+
+/-- [basic.life]/7, [basic.compound]/6: access outside the lifetime is undefined. -/
+def liveAlloc (i : Nat) : M Alloc := do
+  let a ← getAlloc i
+  if a.live then pure a else ub "[basic.life]" "use of an object outside its lifetime"
+
+def isCharTy : Ty → Bool
+  | .basic .char | .basic .schar | .basic .uchar => true
+  | _ => false
+
+/-- [basic.lval]/11: an object is accessed through a glvalue of its own type. A scalar
+glvalue for a class or array object would access its object representation, which the
+machine does not model; with a character type that is allowed, otherwise undefined. -/
+def checkAccess (a : Alloc) (l : Loc) (ty : Ty) : M Unit := do
+  let L := (← get).layouts
+  let bad : M Unit := ub "[basic.lval]/11" "access to an object through a glvalue of an unrelated type"
+  match ty, L.typeAt a.ty l.path with
+  | .classT x, .classT y => if x == y then pure () else bad
+  | .classT _, _ => bad
+  | _, .classT _ | _, .array .. =>
+    if isCharTy ty then stop (.limit "access to the object representation is not modelled") else bad
+  | _, _ => pure ()
+
+/-- The cells of a class object being copied. [class.copy.ctor]/15, [class.copy.assign]/12:
+the copy is memberwise, so each scalar is read; an erroneous value is erroneous behavior
+([basic.indet]/2) except in an unsigned char, which carries it, and a std::nullptr_t is
+not read ([conv.lval]/3). -/
+def copyCells (cells : Array (Option Val)) (i : Nat) : List (Ty × Bool) → Nat → List (Option Val) → Except Stop (List (Option Val))
+  | [], _, acc => .ok acc.reverse
+  | (t, variant) :: ts, k, acc =>
+    match cells[i + k]? with
+    | some (some v) => copyCells cells i ts (k + 1) (some v :: acc)
+    | some none =>
+      if t == .basic .nullptrT then copyCells cells i ts (k + 1) (some (.ptr .null) :: acc)
+      -- the copy of a union copies its object representation ([class.copy.ctor]/16,
+      -- [class.copy.assign]/13): a member that is not active carries no value
+      else if t == .basic .uchar || variant then copyCells cells i ts (k + 1) (none :: acc)
+      else .error (.erroneous "read of an uninitialized object [basic.indet]/2")
+    | none => .error (.internal "bad cell")
+
+/-- The memory location of cell `i` of an object of type `ty`, for [intro.execution]/10: the cell
+itself, or for a bit-field the cell standing for its run of adjacent bit-fields of nonzero width
+([intro.memory]/3). -/
+def location (L : Layouts) (ty : Ty) (i : Nat) : Nat :=
+  match (L.cellBits ty)[i]? with
+  | some (some (_, r)) => r
+  | _ => i
+
+/-- The unions an access to the object at `path` of an object of type `root` goes through: for
+each, the path of the union object and the member the path continues into. -/
+def unionSteps (L : Layouts) (root : Ty) (pre : List Nat) : List Nat → List (List Nat × Nat)
+  | [] => []
+  | k :: rest =>
+    (match L.typeAt root pre with
+     | .classT id => if ((L.cls? id).map (·.isUnion)).getD false then [(pre, k)] else []
+     | _ => []) ++ unionSteps L root (pre ++ [k]) rest
+
+/-- [class.union.general]/2: an access to a member of a union is to an object within its lifetime
+only if the member is active ([basic.life]/8); reading the union's record of it is part of the
+value computation. -/
+def checkActive (l : Loc) (read : Bool := true) : M Unit := do
+  let a ← liveAlloc l.alloc
+  let L := (← get).layouts
+  -- [class.mem.general]/30: reading the common initial sequence of a struct member of a
+  -- standard-layout union through another struct member is allowed; not modelled, so such a read
+  -- stops at a limit rather than being reported as undefined
+  let structMember (u : Ty) (j : Nat) : Bool := match L.typeAt u [j] with
+    | .classT id => ((L.cls? id).map fun c => !c.isUnion && c.standardLayout).getD false
+    | _ => false
+  for (pre, k) in unionSteps L a.ty [] l.path do
+    let ti := L.cellIndex a.ty pre
+    let u := L.typeAt a.ty pre
+    let std := match u with | .classT id => ((L.cls? id).map (·.standardLayout)).getD false | _ => false
+    modify fun s => { s with reads := (l.alloc, location L a.ty ti) :: s.reads }
+    match a.cells[ti]? with
+    | some (some (.int v)) =>
+      if v == Int.ofNat k then pure ()
+      else if read && std && structMember u k && structMember u v.toNat && l.path.length > pre.length + 1 then
+        stop (.limit "a read of the common initial sequence of union members is not modelled [class.mem.general]/30")
+      else ub "[basic.life]/8" "access to a member of a union that is not its active member"
+    | _ => ub "[basic.life]/8" "access to a member of a union that has no active member"
+
+/-- Begin the lifetime of member `k` of the union object at `pre`, if it is not active: its
+storage holds an object of the member's type without a value, and the member active before, if
+any, is no longer within its lifetime ([basic.life]/1, [class.union.general]/6). -/
+def setActive (alloc : Nat) (pre : List Nat) (k : Nat) : M Unit := do
+  let a ← liveAlloc alloc
+  let L := (← get).layouts
+  let ti := L.cellIndex a.ty pre
+  match a.cells[ti]? with
+  | some (some (.int v)) => if v == Int.ofNat k then return
+  | _ => pure ()
+  let n := L.cellCount (L.typeAt a.ty pre)
+  let cells := (List.range n).foldl (fun cs j => if j == 0 then cs.set! ti (some (.int (Int.ofNat k))) else cs.set! (ti + j) none) a.cells
+  modify fun s => { s with allocs := s.allocs.set! alloc { a with cells := cells },
+                           writes := (alloc, location L a.ty ti) :: s.writes }
+
+/-- [I] The value of a bit-field of width `w` and type `ty` that a store gives it
+([expr.assign]/7, [dcl.init.general]/16, implementation-defined when it cannot represent the
+value): the value modulo `2^w`, in the range of a signed or unsigned integer type of width `w`
+with the signedness of the bit-field's type, as Clang and GCC do. -/
+def bitValue (t : Target) (L : Layouts) (ty : Ty) (w : Nat) (v : Int) : Int :=
+  let b := match ty with
+    | .basic b => b
+    | .enumT id => (L.enums.lookup id).getD .int
+    | _ => .int
+  if b == .bool || w == 0 then v
+  else
+    let m : Int := 2 ^ w
+    let r := v.emod m
+    if b.isSigned t && r ≥ m / 2 then r - m else r
+
+/-- Lvalue-to-rvalue conversion of the object at `l`, of type `ty` ([conv.lval]/3). -/
+def readAt (l : Loc) (ty : Ty) : M Val := do
+  let a ← liveAlloc l.alloc
+  checkAccess a l ty
+  checkActive l
+  let L := (← get).layouts
+  let i := L.cellIndex a.ty l.path
+  match ty with
+  | .basic .nullptrT => pure (.ptr .null)     -- the result is a null pointer constant
+  | .classT _ =>
+    let tys := L.cellTypes ty
+    modify fun s => { s with reads := (List.range tys.length).map (fun k => (l.alloc, location L a.ty (i + k))) ++ s.reads }
+    match copyCells a.cells i (tys.zip (L.cellVariant 1000 ty)) 0 [] with
+    | .ok cs => pure (.obj cs)
+    | .error e => stop e
+  | _ =>
+    modify fun s => { s with reads := (l.alloc, location L a.ty i) :: s.reads }
+    match a.cells[i]? with
+    | some (some v) => pure v
+    | some none => stop (.erroneous "read of an uninitialized object [basic.indet]/2")
+    | none => stop (.internal "bad cell")
+
+/-- Lvalue-to-rvalue conversion of the `unsigned char` object at `l` where it is the right
+operand of a simple assignment to an `unsigned char` lvalue: an erroneous value is not
+erroneous behavior there but replaces the value of the left operand ([basic.indet]/2). It is
+returned as an object of one cell without a value. -/
+def readUChar (l : Loc) : M Val := do
+  let a ← liveAlloc l.alloc
+  checkAccess a l (.basic .uchar)
+  checkActive l
+  let L := (← get).layouts
+  let i := L.cellIndex a.ty l.path
+  modify fun s => { s with reads := (l.alloc, location L a.ty i) :: s.reads }
+  match a.cells[i]? with
+  | some (some v) => pure v
+  | some none => pure (.obj [none])
+  | none => stop (.internal "bad cell")
+
+/-- Store a value in the object at `l`, which an initialization or assignment designates. -/
+def storeVal (l : Loc) (v : Val) : M Unit := do
+  let a ← liveAlloc l.alloc
+  let s0 ← get
+  let L := s0.layouts
+  let i := L.cellIndex a.ty l.path
+  let n := match v with | .obj cs => cs.length | _ => 1
+  -- a bit-field holds the value as its width gives it
+  let v := match v, (L.cellBits a.ty)[i]? with
+    | .int x, some (some (w, _)) => Val.int (bitValue s0.target L ((L.cellTypes a.ty).getD i (.basic .int)) w x)
+    | v, _ => v
+  modify fun s => { s with allocs := s.allocs.set! l.alloc { a with cells := place a.cells i v },
+                           writes := (List.range n).map (fun k => (l.alloc, location L a.ty (i + k))) ++ s.writes }
+
+/-- Assignment to the object at `l` through a glvalue of type `ty`. -/
+def writeAt (l : Loc) (ty : Ty) (v : Val) : M Unit := do
+  checkAccess (← liveAlloc l.alloc) l ty
+  checkActive l false
+  storeVal l v
+
+/-- An order of evaluation that semantic analysis did not decide (`Sequencing.lean`). -/
+def undecided {α : Type} : M α := stop (.internal "an order of evaluation that semantic analysis did not decide")
+
+/-- Evaluate two operands that are unsequenced relative to each other, the first one first.
+[intro.execution]/10: a side effect on a scalar that is unsequenced relative to another side
+effect on it, or to a value computation using it, is undefined. The check does not depend on
+which is evaluated first. -/
+def unsequencedPair {α β : Type} (ma : M α) (mb : M β) : M (α × β) := do
+  let s0 ← get
+  set { s0 with reads := [], writes := [] }
+  let a ← ma
+  let s1 ← get
+  set { s1 with reads := [], writes := [] }
+  let b ← mb
+  let s2 ← get
+  let conflict := s1.writes.any (fun l => s2.reads.contains l || s2.writes.contains l) ||
+    s2.writes.any (fun l => s1.reads.contains l)
+  if conflict then ub "[intro.execution]/10" "unsequenced modification and access of an object"
+  else do
+    set { s2 with reads := s0.reads ++ s1.reads ++ s2.reads, writes := s0.writes ++ s1.writes ++ s2.writes }
+    pure (a, b)
+
+/-- Evaluate two unsequenced operands in the order semantic analysis recorded. -/
+def unsequenced {α β : Type} (o : Seq) (ma : M α) (mb : M β) : M (α × β) :=
+  match o with
+  | .written => unsequencedPair ma mb
+  | .reversed => do
+    let (b, a) ← unsequencedPair mb ma
+    pure (a, b)
+  | .unset => undecided
+
+/-- The items in the order semantic analysis recorded for their evaluation. -/
+def inOrder {α : Type} (o : Seq) (xs : List α) : M (List α) :=
+  match o with
+  | .written => pure xs
+  | .reversed => pure xs.reverse
+  | .unset => undecided
+
+/-- A class prvalue reached as a value: semantic analysis gives every evaluated class prvalue its
+result object, an object it initializes or a temporary it materializes ([class.temporary]/2,
+[expr.context]/2), so the machine never creates one itself. -/
+def noResult {α : Type} : M α := stop (.internal "a class prvalue without a result object")
+
+/-- Indirection, [expr.unary.op]/1: the pointer must point to an object. -/
+def derefPtr (p : Ptr) : M Loc :=
+  match p with
+  | .null => ub "[expr.unary.op]/1" "indirection through a null pointer"
+  | .elem a path i n =>
+    if i < n then do
+      let _ ← liveAlloc a
+      pure { alloc := a, path := path ++ [i] }
+    else ub "[expr.unary.op]/1" "indirection through a past-the-end pointer"
+  | .whole a path past =>
+    if past then ub "[expr.unary.op]/1" "indirection through a past-the-end pointer"
+    else do
+      let _ ← liveAlloc a
+      pure { alloc := a, path := path }
+
+def arrayLen : Ty → Nat
+  | .array _ _ n => n
+  | _ => 1
+
+/-- A pointer to the subobject at `path`: an array element or another object. -/
+def ptrTo (L : Layouts) (root : Ty) (a : Nat) (path : List Nat) : Ptr :=
+  match path.reverse with
+  | i :: pre =>
+    match L.typeAt root pre.reverse with
+    | .array _ _ n => .elem a pre.reverse i n
+    | _ => .whole a path false
+  | [] => .whole a [] false
+
+/-- Address of an object, [expr.unary.op]/3. -/
+def addrOf (l : Loc) : M Ptr := do
+  let a ← getAlloc l.alloc
+  pure (ptrTo (← get).layouts a.ty l.alloc l.path)
+
+def allocOf : Ptr → Option Nat
+  | .elem a _ _ _ => some a
+  | .whole a _ _ => some a
+  | .null => none
+
+/-- The path of the object a pointer points to, if it points to one. -/
+def objectPath : Ptr → Option (List Nat)
+  | .elem _ path i n => if i < n then some (path ++ [i]) else none
+  | .whole _ path past => if past then none else some path
+  | .null => none
+
+/-- The offset in its allocation of the address a pointer represents ([basic.compound]/3). -/
+def ptrOffset (t : Target) (L : Layouts) (root : Ty) : Ptr → Nat
+  | .elem _ path i _ =>
+    let et := match L.typeAt root path with | .array _ e _ => e | e => e
+    L.offsetOf t root path + i * (L.sizeAlign t et).1
+  | .whole _ path past =>
+    L.offsetOf t root path + (if past then (L.sizeAlign t (L.typeAt root path)).1 else 0)
+  | .null => 0
+
+/-- The type without its cv-qualifications, for similarity ([conv.qual]/2). -/
+def unqual : Ty → Ty
+  | .ptr _ t => .ptr false (unqual t)
+  | .array _ t n => .array false (unqual t) n
+  | .ref _ t => .ref false (unqual t)
+  | t => t
+
+/-- The subobjects of a standard-layout class object that are pointer-interconvertible with it
+([basic.compound]/4): its base class subobject and its first non-static data member, unless that
+is a bit-field, which has no address ([class.bit]/3). -/
+def interKids (c : ClassLayout) : List Nat :=
+  let first := if c.hasBase then 1 else 0
+  (if c.hasBase then [0] else []) ++
+  (if first < c.members.length && (c.widths.getD first none).isNone then [first] else [])
+
+/-- The objects pointer-interconvertible with the one at `path` ([basic.compound]/4): a union
+object and each of its members; a standard-layout class object, its base class subobject and its
+first non-static data member; transitively. A bit-field has no address ([class.bit]/3). -/
+def interconvertible (L : Layouts) (root : Ty) (path : List Nat) : List (List Nat) :=
+  let rec up : Nat → List Nat → List Nat
+    | 0, p => p
+    | f + 1, p =>
+      match p.reverse with
+      | k :: pre =>
+        match L.typeAt root pre.reverse with
+        | .classT id => match L.cls? id with
+          | some c => if c.isUnion || (c.standardLayout && (interKids c).contains k) then up f pre.reverse else p
+          | none => p
+        | _ => p
+      | _ => p
+  let rec down : Nat → List Nat → List (List Nat)
+    | 0, p => [p]
+    | f + 1, p =>
+      match L.typeAt root p with
+      | .classT id =>
+        match L.cls? id with
+        | some c =>
+          if c.isUnion then
+            p :: ((List.range c.members.length).filter (fun k => (c.widths.getD k none).isNone)).flatMap fun k => down f (p ++ [k])
+          else if c.standardLayout then p :: (interKids c).flatMap fun k => down f (p ++ [k])
+          else [p]
+        | none => [p]
+      | _ => [p]
+  down 1000 (up path.length path)
+
+/-- `static_cast` from a pointer to void to a pointer to `to`, [expr.static.cast]/12. -/
+def fromVoid (t : Target) (to : Ty) (p : Ptr) : M Ptr := do
+  match allocOf p with
+  | none => pure p
+  | some ai =>
+    let L := (← get).layouts
+    let a ← getAlloc ai
+    let al := (L.sizeAlign t to).2
+    -- an address that does not satisfy the alignment of the type gives an unspecified
+    -- pointer value; that of an allocation with a weaker alignment depends on where it is
+    if ptrOffset t L a.ty p % al != 0 || (L.sizeAlign t a.ty).2 < al then
+      stop (.unspecified "a pointer converted from void* to a type whose alignment the address may not satisfy [expr.static.cast]/12")
+    else
+      match objectPath p with
+      | none => pure p
+      | some path =>
+        match (interconvertible L a.ty path).find? (fun q => unqual (L.typeAt a.ty q) == unqual to) with
+        | some q => pure (ptrTo L a.ty ai q)
+        | none => pure p
+
+/-- Pointer arithmetic, [expr.add]/4. -/
+def ptrAdd (p : Ptr) (k : Int) : M Ptr :=
+  match p with
+  | .null => if k == 0 then pure .null else ub "[expr.add]/4" "arithmetic on a null pointer"
+  | .elem a path i n =>
+    let j := Int.ofNat i + k
+    if 0 ≤ j && j ≤ Int.ofNat n then pure (.elem a path j.toNat n)
+    else ub "[expr.add]/4" "pointer arithmetic outside the array"
+  | .whole a path past =>
+    let j := (if past then 1 else 0) + k
+    if j == 0 then pure (.whole a path false)
+    else if j == 1 then pure (.whole a path true)
+    else ub "[expr.add]/4" "pointer arithmetic outside the object"
+
+/-- Pointer subtraction, [expr.add]/5. -/
+def ptrDiff (p q : Ptr) : M Int :=
+  match p, q with
+  | .null, .null => pure 0
+  | .elem a pa i _, .elem b pb j _ =>
+    if a == b && pa == pb then pure (Int.ofNat i - Int.ofNat j)
+    else ub "[expr.add]/5" "subtraction of pointers into different arrays"
+  | .whole a pa x, .whole b pb y =>
+    if a == b && pa == pb then pure ((if x then 1 else 0) - (if y then 1 else 0))
+    else ub "[expr.add]/5" "subtraction of pointers to different objects"
+  | _, _ => ub "[expr.add]/5" "subtraction of pointers to different objects"
+
+def cmpInt (op : CmpOp) (a b : Int) : Bool := IntArith.cmp op a b
+
+/-- The first difference of two paths: whether the first is the smaller there. -/
+def firstLess : List Nat → List Nat → Option Bool
+  | a :: as, b :: bs => if a == b then firstLess as bs else some (a < b)
+  | _, _ => none
+
+/-- [expr.rel]/4: for unequal pointers into one allocation, whether `p` is required to
+compare less than `q`: elements of one array (a past-the-end pointer being element `n`)
+by subscript, and different members of one object, or subobjects of them, by declaration
+order. `none` where neither is required to compare greater. -/
+def ptrOrder (L : Layouts) (root : Ty) (p q : Ptr) : Option Bool :=
+  let rec common : List Nat → List Nat → List Nat
+    | a :: as, b :: bs => if a == b then a :: common as bs else []
+    | _, _ => []
+  let general : Option Bool := match objectPath p, objectPath q with
+    | some a, some b =>
+      -- not where the members are of a union, nor between a base class subobject, which is not
+      -- a member, and a member
+      let pos := (common a b).length
+      match L.typeAt root (common a b) with
+      | .classT id =>
+        match L.cls? id with
+        | some c =>
+          if c.isUnion || (c.hasBase && (a.getD pos 1 == 0 || b.getD pos 1 == 0)) then none else firstLess a b
+        | none => firstLess a b
+      | _ => firstLess a b
+    | _, _ => none
+  match p, q with
+  | .elem _ pa i _, .elem _ pb j _ => if pa == pb then some (i < j) else general
+  | .whole _ pa x, .whole _ pb y => if pa == pb then some (!x && y) else general
+  | _, _ => general
+
+/-- Pointer comparison, [expr.eq]/4 and [expr.rel]/4, /5. -/
+def ptrCmp (t : Target) (op : CmpOp) (p q : Ptr) : M Bool := do
+  let pastEnd : Ptr → Bool
+    | .elem _ _ i n => i == n
+    | .whole _ _ past => past
+    | .null => false
+  let L := (← get).layouts
+  let same : M Bool :=
+    if p == q then pure true
+    else match allocOf p, allocOf q with
+      | some a, some b =>
+        if a == b then do
+          -- [expr.eq]/4: pointers that represent the same address compare equal
+          let root := (← getAlloc a).ty
+          pure (ptrOffset t L root p == ptrOffset t L root q)
+        else if pastEnd p || pastEnd q then
+          -- one past the end of one object against another object is unspecified
+          stop (.unspecified "comparison of a past-the-end pointer with a pointer to another object [expr.eq]/4")
+        else pure false
+      | _, _ => pure false
+  let s ← same
+  if op == .eq || op == .ne then pure (if op == .eq then s else !s)
+  -- [expr.rel]/5: pointers that compare equal
+  else if s then pure (op == .le || op == .ge)
+  else
+    match allocOf p, allocOf q with
+    | some a, some b =>
+      if a != b then stop (.unspecified "relational comparison of pointers to different objects [expr.rel]/4")
+      else match ptrOrder L (← getAlloc a).ty p q with
+        | some lt => pure (if lt then op == .lt || op == .le else op == .gt || op == .ge)
+        | none => stop (.unspecified "relational comparison of pointers not ordered by [expr.rel]/4")
+    | _, _ => stop (.unspecified "relational comparison of unrelated pointers [expr.rel]/4")
+
+/-- Lift the shared integer arithmetic: an undefined operation stops the machine. -/
+def liftArith (r : Except Undefined Int) : M Int :=
+  match r with
+  | .ok v => pure v
+  | .error u => ub u.rule u.what
+
+def asInt (v : Val) : M Int :=
+  match v with
+  | .int i => pure i
+  | _ => stop (.internal "integer expected")
+
+def asPtr (v : Val) : M Ptr :=
+  match v with
+  | .ptr p => pure p
+  | _ => stop (.internal "pointer expected")
+
+inductive Flow where
+  | normal | brk | cont
+  | ret : Val → Flow
+
+/-- An invocation of a function: the objects of its parameters and of the variables with automatic
+storage duration of the blocks it is executing, and of the temporaries bound to references there,
+newest first. Each execution of a declaration, in each call, gives its variable a new allocation
+([basic.stc.auto]/1, [stmt.dcl]/2), found by the variable's ID, which names the latest. -/
+structure Frame where
+  locals : List (Obj × Nat) := []
+
+/-- Whether a typed expression is an lvalue. -/
+def isLvalue : TExpr → Bool
+  | .var .. | .deref .. | .assign .. | .compound .. | .strLit .. | .temp .. | .member .. | .memAccess .. | .activate ..
+  | .base .. => true
+  | .cond l .. => l
+  | .comma _ b => isLvalue b
+  | _ => false
+
+structure Ctx where
+  target : Target
+  prog : Program
+  frame : Frame
+  old : Val := .void
+  rhs : Val := .void
+  /-- The value of `this` in a member function ([expr.prim.this]/1). -/
+  this : Val := .void
+  /-- In a function returning a class: the object its return statement initializes, the
+  result object of the call ([dcl.init.general]/16, [stmt.return]/2). -/
+  result : Option Loc := none
+
+/-- Whether objects of the type have a destructor to run: a class whose destructor is not
+trivial, or an array of them ([class.dtor]/8). -/
+def needsDtor (p : Program) : Ty → Bool
+  | .classT id => (p.dtors.find? (·.cls == id)).isSome
+  | .array _ et _ => needsDtor p et
+  | _ => false
+
+mutual
+
+/-- Runs a full-expression: the temporaries it creates are destroyed as its last step, in the
+reverse order of their construction, and their lifetimes end ([class.temporary]/4, /8). -/
+def fullExprD {α : Type} (fuel : Nat) (c : Ctx) (m : M α) : M α :=
+  match fuel with
+  | 0 => stop (.limit "evaluation nested too deeply")
+  | fuel + 1 => do
+    let (r, made) ← withTemps m
+    destroyAll fuel c made
+    pure r
+
+/-- Destroy the objects of the allocations, in order, and end their lifetimes. -/
+def destroyAll (fuel : Nat) (c : Ctx) (allocs : List Nat) : M Unit :=
+  match fuel with
+  | 0 => stop (.limit "evaluation nested too deeply")
+  | fuel + 1 => do
+    for a in allocs do
+      let al ← getAlloc a
+      if al.live && needsDtor c.prog al.ty then destroyObj fuel c { alloc := a, path := [] } al.ty
+    kill allocs
+
+/-- Destruction of the object at `loc` of type `ty`. A class object by the plan semantic analysis
+made for its class ([class.dtor]/13, `DtorPlan`): its destructor's body with `this` pointing to
+it, then the subobjects the plan lists, in its order. A complete object of array type: its
+elements in the reverse order of their construction ([class.dtor]/13). -/
+def destroyObj (fuel : Nat) (c : Ctx) (loc : Loc) (ty : Ty) : M Unit :=
+  match fuel with
+  | 0 => stop (.limit "evaluation nested too deeply")
+  | fuel + 1 =>
+    match ty with
+    | .array _ et n =>
+      if needsDtor c.prog et then
+        (List.range n).reverse.forM fun i => destroyObj fuel c { loc with path := loc.path ++ [i] } et
+      else pure ()
+    | .classT id =>
+      match c.prog.dtors.find? (·.cls == id) with
+      | none => pure ()
+      | some plan => do
+        match plan.body with
+        | some f =>
+          match c.prog.def? f with
+          | some f => do
+            let self ← addrOf loc
+            let before ← get
+            let _ ← call fuel c f [] (.ptr self) none
+            modify fun s => { s with reads := before.reads, writes := before.writes }
+          | none => stop (.internal "no definition of the destructor")
+        | none => pure ()
+        plan.parts.forM fun (p, cls) => destroyObj fuel c { loc with path := loc.path ++ p } (.classT cls)
+    | _ => pure ()
+
+def evalL (fuel : Nat) (c : Ctx) (e : TExpr) : M Loc :=
+  match fuel with
+  | 0 => stop (.limit "evaluation nested too deeply")
+  | fuel + 1 =>
+    match e with
+    | .var id global => do
+      if global then
+        match (← get).globals.lookup id with
+        | some a => pure { alloc := a, path := [] }
+        | none => stop (.internal "unknown global")
+      else
+        match c.frame.locals.lookup id with
+        | some a => pure { alloc := a, path := [] }
+        | none => stop (.internal "unknown local")
+    | .strLit b units => do
+      -- [lex.string]/9: a string literal object has static storage duration; whether equal
+      -- literals share an object is unspecified. Policy: they do.
+      match (← get).strings.find? (fun (b', u, _) => b' == b && u == units) with
+      | some (_, _, a) => pure { alloc := a, path := [] }
+      | none => do
+        let a ← alloc (.array true (.basic b) units.length) (Array.replicate units.length none)
+        let al ← getAlloc a
+        let cells := (units.map fun u => some (Val.int (convertInt c.target b (Int.ofNat u)))).toArray
+        modify fun s => { s with allocs := s.allocs.set! a { al with cells := cells },
+                                 strings := (b, units, a) :: s.strings }
+        pure { alloc := a, path := [] }
+    | .deref p => do
+      let v ← evalR fuel c p
+      derefPtr (← asPtr v)
+    | .temp ty e => do
+      -- [conv.rval]: the prvalue initializes the temporary, its result object
+      let a ← alloc ty (noCells (← get).layouts ty)
+      initSub fuel c { alloc := a, path := [] } e
+      -- [class.temporary]/11: temporaries are destroyed in the reverse order of their
+      -- initialization, so one is listed once its initialization is complete
+      modify fun s => { s with temps := a :: s.temps }
+      pure { alloc := a, path := [] }
+    | .activate ds x => do
+      -- [class.union.general]/6: after the value computation of the operands and before the
+      -- assignment, the union members the left operand nominates are created where they are
+      -- not active, the outermost first
+      let loc ← evalL fuel c x
+      let n := loc.path.length
+      for d in ds.reverse do
+        if d < n then setActive loc.alloc (loc.path.take (n - 1 - d)) (loc.path.getD (n - 1 - d) 0)
+      pure loc
+    | .member cls k obj => do
+      let loc ← evalL fuel c obj
+      let a ← liveAlloc loc.alloc
+      -- [expr.ref]/10: the object expression designates an object of its class
+      if (← get).layouts.typeAt a.ty loc.path != .classT cls then
+        ub "[expr.ref]/10" "member access through a glvalue that does not designate an object of the class"
+      else pure { loc with path := loc.path ++ [k] }
+    | .base cls obj => do
+      -- [dcl.init.ref]/5: the base class subobject of the object, which need not be within its
+      -- lifetime ([basic.life]/8)
+      let loc ← evalL fuel c obj
+      let a ← getAlloc loc.alloc
+      if (← get).layouts.typeAt a.ty loc.path != .classT cls then
+        ub "[dcl.init.ref]/5, [defns.undefined]" "the base class subobject of a glvalue that does not designate an object of the derived class"
+      else pure { loc with path := loc.path ++ [0] }
+    | .memAccess cls obj mp => do
+      -- [expr.mptr.oper]/4: E1 is sequenced before E2
+      let loc ← evalL fuel c obj
+      let k ← asInt (← evalR fuel c mp)
+      let a ← liveAlloc loc.alloc
+      -- /4: an object of another type; /6: the null member pointer value
+      if (← get).layouts.typeAt a.ty loc.path != .classT cls then
+        ub "[expr.mptr.oper]/4" "a pointer to member applied to an object of another type"
+      else if k < 0 then ub "[expr.mptr.oper]/6" "a pointer to member that is the null member pointer value"
+      else pure { loc with path := loc.path ++ [k.toNat] }
+    | .assign ty l r => do
+      -- [expr.assign]/1: the right operand is sequenced before the left operand
+      let v ← match ty, r with
+        | .basic .uchar, .load (.basic .uchar) x => do readUChar (← evalL fuel c x)
+        | _, _ => evalR fuel c r
+      let loc ← evalL fuel c l
+      writeAt loc ty v
+      pure loc
+    | .compound ty l r nv => do
+      let rv ← evalR fuel c r
+      let loc ← evalL fuel c l
+      let old ← readAt loc ty
+      let v ← evalR fuel { c with old := old, rhs := rv } nv
+      writeAt loc ty v
+      pure loc
+    | .cond _ cnd a b => do
+      let cv ← asInt (← evalR fuel c cnd)
+      evalL fuel c (if cv != 0 then a else b)
+    | .comma a b => do
+      evalDiscard fuel c a
+      evalL fuel c b
+    | _ => stop (.internal "not an lvalue")
+
+def evalDiscard (fuel : Nat) (c : Ctx) (e : TExpr) : M Unit :=
+  match fuel with
+  | 0 => stop (.limit "evaluation nested too deeply")
+  | fuel + 1 =>
+    if isLvalue e then do
+      let _ ← evalL fuel c e
+    else do
+      let _ ← evalR fuel c e
+
+/-- The parameters of a call, each a new object initialized with its argument ([expr.call]/7),
+in the order of `items`; the objects in that order. -/
+def initParams (fuel : Nat) (c : Ctx) (items : List ((Ty × Bool) × TExpr)) (acc : List Nat) : M (List Nat) :=
+  match fuel with
+  | 0 => stop (.limit "evaluation nested too deeply")
+  | fuel + 1 =>
+    match items with
+    | ((ty, atEnd), a) :: items => do
+      let p ← alloc ty (noCells (← get).layouts ty)
+      initSub fuel c { alloc := p, path := [] } a
+      -- [expr.call]/7, implementation-defined, decided by semantic analysis (`paramAtEnd`): a
+      -- parameter destroyed at the end of the full-expression of the call is one of its
+      -- temporaries; the others end when the function exits. Either way in the reverse order of
+      -- construction.
+      if atEnd then modify fun s => { s with temps := p :: s.temps }
+      initParams fuel c items (p :: acc)
+    | [] => pure acc.reverse
+
+/-- The parameters of a call of `f` initialized with the arguments, in the order semantic analysis
+recorded: [expr.call]/8, the initializations are indeterminately sequenced. The objects in the
+order of the parameters. -/
+def evalParams (fuel : Nat) (c : Ctx) (o : Seq) (f : TFun) (args : List TExpr) : M (List Nat) :=
+  match fuel with
+  | 0 => stop (.limit "evaluation nested too deeply")
+  | fuel + 1 => do
+    if f.paramsAtEnd.length != f.params.length then
+      stop (.internal "when the parameters are destroyed, semantic analysis did not decide")
+    let made ← initParams fuel c (← inOrder o (((f.params.map (·.2)).zip f.paramsAtEnd).zip args)) []
+    inOrder o made
+
+/-- The values of the arguments of a call of an external function, in the order semantic analysis
+recorded ([expr.call]/8); the values in the order of the arguments. -/
+def evalArgs (fuel : Nat) (c : Ctx) (o : Seq) (args : List TExpr) : M (List Val) :=
+  match fuel with
+  | 0 => stop (.limit "evaluation nested too deeply")
+  | fuel + 1 => do
+    let vs ← (← inOrder o args).mapM (evalR fuel c)
+    inOrder o vs
+
+def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
+  match fuel with
+  | 0 => stop (.limit "evaluation nested too deeply")
+  | fuel + 1 =>
+    let t := c.target
+    match e with
+    | .intLit _ v => pure (.int v)
+    | .floatLit _ v => pure (.int (Int.ofNat v))
+    | .nullPtr => pure (.ptr .null)
+    | .old => pure c.old
+    | .rhs => pure c.rhs
+    | .load ty l => do
+      let loc ← evalL fuel c l
+      readAt loc ty
+    | .decay l => do
+      let loc ← evalL fuel c l
+      let a ← getAlloc loc.alloc
+      pure (.ptr (.elem loc.alloc loc.path 0 (arrayLen ((← get).layouts.typeAt a.ty loc.path))))
+    | .build .. | .ctor .. => noResult
+    | .fromVoid to e => do
+      let p ← asPtr (← evalR fuel c e)
+      pure (.ptr (← fromVoid t to p))
+    | .upcast cls n e => do
+      -- [conv.ptr]/3: the null pointer value stays null; a pointer to an object of the class
+      -- points to its base class subobject
+      let p ← asPtr (← evalR fuel c e)
+      match p, allocOf p, objectPath p with
+      | .null, _, _ => pure (.ptr .null)
+      | _, some ai, some path => do
+        let a ← getAlloc ai
+        let L := (← get).layouts
+        if L.typeAt a.ty path != .classT cls then
+          ub "[conv.ptr]/3, [defns.undefined]" "a pointer that does not point to an object of the derived class converted to a base class"
+        else pure (.ptr (ptrTo L a.ty ai (path ++ List.replicate n 0)))
+      | _, _, _ => stop (.limit "a pointer past the end of an object converted to a pointer to a base class is not modelled")
+    | .downcast cls n e => do
+      -- [expr.static.cast]/11: to the object of the derived class whose base class subobject the
+      -- pointer points to; the null pointer value stays null; otherwise undefined
+      let p ← asPtr (← evalR fuel c e)
+      let bad : M Val := ub "[expr.static.cast]/11" "a pointer to a base class that does not point to a base class subobject of an object of the derived class"
+      match p, allocOf p, objectPath p with
+      | .null, _, _ => pure (.ptr .null)
+      | _, some ai, some path => do
+        let a ← getAlloc ai
+        let L := (← get).layouts
+        let pre := path.take (path.length - n)
+        -- each step up is from a base class subobject to the object of which it is one
+        let steps := (List.range n).all fun i =>
+          path.getD (pre.length + i) 1 == 0 &&
+          match L.typeAt a.ty (path.take (pre.length + i)) with
+          | .classT id => ((L.cls? id).map (·.hasBase)).getD false
+          | _ => false
+        if path.length < n || !steps || L.typeAt a.ty pre != .classT cls then bad
+        else pure (.ptr (ptrTo L a.ty ai pre))
+      | _, _, _ => bad
+    | .intConv to a => do
+      let v ← asInt (← evalR fuel c a)
+      pure (.int (convertInt t to v))
+    | .floatConv to from' a => do
+      let v ← asInt (← evalR fuel c a)
+      pure (.int (← liftArith (FloatArith.conv t to from' v)))
+    | .fneg ty a => do
+      let v ← asInt (← evalR fuel c a)
+      pure (.int (Int.ofNat (FloatArith.neg (ty.format t) v.toNat)))
+    | .farith op ty a b o => do
+      let (x, y) ← unsequenced o (do asInt (← evalR fuel c a)) (do asInt (← evalR fuel c b))
+      let r ← liftArith ((FloatArith.arith (ty.format t) op x.toNat y.toNat).map Int.ofNat)
+      pure (.int r)
+    | .fcmp op ty a b o => do
+      let (x, y) ← unsequenced o (do asInt (← evalR fuel c a)) (do asInt (← evalR fuel c b))
+      pure (.int (if FloatArith.cmp (ty.format t) op x.toNat y.toNat then 1 else 0))
+    | .ptrToBool a => do
+      let p ← asPtr (← evalR fuel c a)
+      pure (.int (if p == .null then 0 else 1))
+    | .neg ty a => do
+      let v ← asInt (← evalR fuel c a)
+      pure (.int (← liftArith (IntArith.neg t ty v)))
+    | .bitNot ty a => do
+      let v ← asInt (← evalR fuel c a)
+      pure (.int (convertInt t ty (-v - 1)))
+    | .logNot a => do
+      let v ← asInt (← evalR fuel c a)
+      pure (.int (if v == 0 then 1 else 0))
+    | .arith op ty a b o => do
+      let (x, y) ← unsequenced o (do asInt (← evalR fuel c a)) (do asInt (← evalR fuel c b))
+      pure (.int (← liftArith (IntArith.arith t op ty x y)))
+    | .shift left ty a b => do
+      -- [expr.shift]/4: E1 is sequenced before E2
+      let x ← asInt (← evalR fuel c a)
+      let y ← asInt (← evalR fuel c b)
+      pure (.int (← liftArith (IntArith.shift t left ty x y)))
+    | .cmp op _ a b o => do
+      let (x, y) ← unsequenced o (do asInt (← evalR fuel c a)) (do asInt (← evalR fuel c b))
+      pure (.int (if cmpInt op x y then 1 else 0))
+    | .ptrAdd _ sub p i o => do
+      let (pv, iv) ← unsequenced o (do asPtr (← evalR fuel c p)) (do asInt (← evalR fuel c i))
+      pure (.ptr (← ptrAdd pv (if sub then -iv else iv)))
+    | .index _ intFirst p i => do
+      -- [expr.sub]/1: the first expression as written is sequenced before the second
+      if intFirst then
+        let iv ← asInt (← evalR fuel c i)
+        let pv ← asPtr (← evalR fuel c p)
+        pure (.ptr (← ptrAdd pv iv))
+      else
+        let pv ← asPtr (← evalR fuel c p)
+        let iv ← asInt (← evalR fuel c i)
+        pure (.ptr (← ptrAdd pv iv))
+    | .ptrDiff a b o => do
+      let (p, q) ← unsequenced o (do asPtr (← evalR fuel c a)) (do asPtr (← evalR fuel c b))
+      pure (.int (← ptrDiff p q))
+    | .ptrCmp op a b o => do
+      let (p, q) ← unsequenced o (do asPtr (← evalR fuel c a)) (do asPtr (← evalR fuel c b))
+      pure (.int (if (← ptrCmp t op p q) then 1 else 0))
+    | .logAnd a b => do
+      let x ← asInt (← evalR fuel c a)
+      if x == 0 then pure (.int 0) else evalR fuel c b
+    | .logOr a b => do
+      let x ← asInt (← evalR fuel c a)
+      if x != 0 then pure (.int 1) else evalR fuel c b
+    | .cond lv cnd a b => do
+      if lv then stop (.internal "lvalue conditional as a prvalue") else
+      let cv ← asInt (← evalR fuel c cnd)
+      evalR fuel c (if cv != 0 then a else b)
+    | .postIncr ty l nv => do
+      let loc ← evalL fuel c l
+      let old ← readAt loc ty
+      let v ← evalR fuel { c with old := old, rhs := .int 1 } nv
+      writeAt loc ty v
+      pure old
+    | .addr l => do
+      let loc ← evalL fuel c l
+      pure (.ptr (← addrOf loc))
+    | .comma a b => do
+      evalDiscard fuel c a
+      evalR fuel c b
+    | .enumConv u range a => do
+      let v ← asInt (← evalR fuel c a)
+      match range with
+      -- [expr.static.cast]/8
+      | some (lo, hi) =>
+        if lo ≤ v && v ≤ hi then pure (.int v)
+        else ub "[expr.static.cast]/8" "value outside the range of the enumeration"
+      | none => pure (.int (convertInt t u v))
+    | .call f _ _ | .mcall _ f _ _ _ _ =>
+      match ((c.prog.def? f).map (·.ret) : Option Ty) with
+      | some (Ty.classT _) => noResult
+      | _ => invoke fuel c e none
+    | .thisPtr => pure c.this
+    | .zero ty =>
+      match ty with
+      | .array .. | .classT _ => do pure (.obj (zeroList (← get).layouts 1000 ty))
+      | t => pure (zeroOf t)
+    | .inThis .. => stop (.internal "a default member initializer outside an initialization")
+    | .var .. | .deref .. | .assign .. | .compound .. | .strLit .. | .temp .. | .member .. | .memAccess .. | .activate ..
+    | .base .. =>
+      stop (.internal "lvalue used as a prvalue")
+
+/-- Initialize the object at `loc` with the prvalue `e` of class type: the object is the
+result object of `e` ([dcl.init.general]/16, [basic.lval]/5). -/
+def evalInto (fuel : Nat) (c : Ctx) (e : TExpr) (loc : Loc) : M Unit :=
+  match fuel with
+  | 0 => stop (.limit "evaluation nested too deeply")
+  | fuel + 1 =>
+    match e with
+    | .build ty inits => do
+      -- zero-initialized, then the values written in element order ([dcl.init.aggr]/8)
+      storeVal loc (.obj (zeroList (← get).layouts 1000 ty))
+      initList fuel c loc inits
+    | .cond _ cnd a b => do
+      let cv ← asInt (← evalR fuel c cnd)
+      evalInto fuel c (if cv != 0 then a else b) loc
+    | .comma a b => do
+      evalDiscard fuel c a
+      evalInto fuel c b loc
+    | .call .. | .mcall .. => do
+      let _ ← invoke fuel c e (some loc)
+    | .ctor _ f args o =>
+      match c.prog.def? f with
+      | none => stop (.internal "no definition of the constructor")
+      | some f => do
+        -- [class.ctor.general]/5: the constructor initializes the object, `this` pointing to it
+        let ps ← evalParams fuel c o f args
+        let self ← addrOf loc
+        let before ← get
+        let _ ← call fuel c f ps (.ptr self) none (some loc)
+        modify fun s => { s with reads := before.reads, writes := before.writes }
+    | _ => do storeVal loc (← evalR fuel c e)
+
+/-- The initializations of the subobjects of the object at `loc`, in order. -/
+def initList (fuel : Nat) (c : Ctx) (loc : Loc) : List (List Nat × TExpr) → M Unit
+  | [] => pure ()
+  | (path, e) :: rest =>
+    match fuel with
+    | 0 => stop (.limit "evaluation nested too deeply")
+    | fuel + 1 => do
+      let target := { loc with path := loc.path ++ path }
+      match e with
+      | .inThis p x => do
+        -- [expr.prim.this]/5: in a default member initializer, `this` points to the object
+        -- whose member it initializes
+        let self ← addrOf { loc with path := loc.path ++ p }
+        initSub fuel { c with this := .ptr self } target x
+      | _ => initSub fuel c target e
+      initList fuel c loc rest
+
+/-- Initialize the object at `loc` from `e`: in place for a class, else with its value. -/
+def initSub (fuel : Nat) (c : Ctx) (loc : Loc) (e : TExpr) : M Unit :=
+  match fuel with
+  | 0 => stop (.limit "evaluation nested too deeply")
+  | fuel + 1 => do
+    let a ← getAlloc loc.alloc
+    let L := (← get).layouts
+    -- initializing a member of a union begins its lifetime ([basic.life]/1, [dcl.init.aggr]/6)
+    for (pre, k) in unionSteps L a.ty [] loc.path do setActive loc.alloc pre k
+    match L.typeAt a.ty loc.path with
+    | .classT _ => evalInto fuel c e loc
+    | _ => storeVal loc (← evalR fuel c e)
+
+/-- A call, [expr.call]: of a function, or of a member function for the object a glvalue
+designates; a function returning a class initializes `result`. -/
+def invoke (fuel : Nat) (c : Ctx) (e : TExpr) (result : Option Loc) : M Val :=
+  match fuel with
+  | 0 => stop (.limit "evaluation nested too deeply")
+  | fuel + 1 =>
+    match e with
+    | .call f args o =>
+      match c.prog.def? f with
+      | none => do
+        -- the one external function the machine models, by its name with C language linkage
+        -- ([dcl.link]/7): C's putchar writes the argument converted to unsigned char and returns it
+        let vs ← evalArgs fuel c o args
+        match c.prog.functions.get? f, vs with
+        | some (.free "putchar" _ true), [.int v] => do
+          tick
+          let b := (v.emod 256).toNat
+          modify fun s => { s with output := UInt8.ofNat b :: s.output }
+          pure (.int b)
+        | _, _ => stop (.internal s!"no definition of function {f.val}")
+      | some f => do
+        let ps ← evalParams fuel c o f args
+        -- [intro.execution]/12: the body of a called function does not interleave with the
+        -- caller's other evaluations, so its accesses do not count here
+        let before ← get
+        let r ← call fuel c f ps .void result
+        modify fun s => { s with reads := before.reads, writes := before.writes }
+        pure r
+    | .mcall cls f obj args argsFirst o =>
+      match c.prog.def? f with
+      | none => stop (.internal s!"no definition of function {f.val}")
+      | some f => do
+        -- [expr.call]/8: the postfix-expression, with its object expression, is sequenced
+        -- before the arguments; in operator notation the operands are sequenced as for the
+        -- built-in operator, for `=` the right one first ([over.match.oper]/2, [expr.assign]/1)
+        let early ← if argsFirst then evalParams fuel c o f args else pure []
+        let loc ← evalL fuel c obj
+        -- [basic.life]/7, /8: a member function is not called for an object outside its lifetime
+        let a ← liveAlloc loc.alloc
+        -- [expr.ref]/10: the object expression designates an object of its class
+        if (← get).layouts.typeAt a.ty loc.path != .classT cls then
+          ub "[expr.ref]/10" "a member function called through a glvalue that does not designate an object of the class"
+        else do
+          -- [expr.call]/7: the implicit object parameter refers to the object; `this` points to it
+          let p ← addrOf loc
+          let ps ← if argsFirst then pure early else evalParams fuel c o f args
+          let before ← get
+          let r ← call fuel c f ps (.ptr p) result
+          modify fun s => { s with reads := before.reads, writes := before.writes }
+          pure r
+    | _ => stop (.internal "not a call")
+
+/-- Function call, [expr.call]: the body runs with the parameters, already initialized. -/
+def call (fuel : Nat) (c : Ctx) (f : TFun) (params : List Nat) (this : Val) (result : Option Loc)
+    (obj : Option Loc := none) : M Val :=
+  match fuel with
+  | 0 => stop (.limit "evaluation nested too deeply")
+  | fuel + 1 => do
+    tick
+    let locals := (f.params.map (Obj.var ·.1)).zip params
+    let c' := { c with frame := { locals := locals.reverse }, this := this, result := result }
+    -- a constructor first initializes its object, each initialization a full-expression
+    -- ([class.base.init]/7, /15)
+    match obj with
+    | some o => f.inits.forM fun i => fullExprD fuel c (initList fuel c' o [i])
+    | none => pure ()
+    let (flow, _) ← execBlock fuel c' f.body
+    -- [expr.call]/7: the parameters semantic analysis did not give to the full-expression
+    kill ((f.paramsAtEnd.zip params).filterMap fun (atEnd, p) => if atEnd then none else some p)
+    match flow with
+    | .ret v => pure v
+    | _ =>
+      if f.ret == .basic .void then pure .void
+      else ub "[stmt.return]/4" "flowing off the end of a function that returns a value"
+
+/-- Initialize the scalars of an object in order. Each element's initialization is
+sequenced before the next ([dcl.init.aggr]/8, [dcl.init.list]/4). -/
+def initObject (fuel : Nat) (c : Ctx) (a : Nat) (inits : List (List Nat × TExpr)) : M Unit :=
+  match fuel with
+  | 0 => stop (.limit "evaluation nested too deeply")
+  | fuel + 1 =>
+    match inits with
+    | [] => pure ()
+    | (path, e) :: rest => do
+      initList fuel c { alloc := a, path := [] } [(path, e)]
+      modify fun s => { s with reads := [], writes := [] }
+      initObject fuel c a rest
+/-- Statements of a block; returns the flow and the frame. Variables declared in the block
+die at its end ([basic.stc.auto]/1). -/
+def execBlock (fuel : Nat) (c : Ctx) (ss : List TStmt) : M (Flow × Frame) :=
+  match fuel with
+  | 0 => stop (.limit "evaluation nested too deeply")
+  | fuel + 1 => do
+    let (flow, c', made) ← execSeq fuel c ss []
+    -- [stmt.dcl]/2: the block's variables are destroyed in the reverse order of their
+    -- construction when control leaves it
+    destroyAll fuel c made
+    pure (flow, c'.frame)
+
+def execSeq (fuel : Nat) (c : Ctx) (ss : List TStmt) (made : List Nat) : M (Flow × Ctx × List Nat) :=
+  match fuel with
+  | 0 => stop (.limit "evaluation nested too deeply")
+  | fuel + 1 =>
+    match ss with
+    | [] => pure (.normal, c, made)
+    | .decl _ id ty zero inits :: rest => do
+      tick
+      -- a jump past the declaration leaves the object uninitialized ([stmt.dcl]/2)
+      let seeking := (← get).seek.isSome
+      -- automatic storage: the object starts with an erroneous value ([basic.indet]/1),
+      -- unless its initializer is a list, which value-initializes what it does not name
+      let L := (← get).layouts
+      let a ← alloc ty (if zero && !seeking then zeroCells L ty else noCells L ty)
+      let c := { c with frame := { locals := (id, a) :: c.frame.locals } }
+      if !seeking then fullExprD fuel c (initObject fuel c a inits)
+      execSeq fuel c rest (a :: made)
+    | .group ss :: rest => execSeq fuel c (ss ++ rest) made
+    | s :: rest => do
+      let flow ← exec fuel c s
+      match flow with
+      | .normal => execSeq fuel c rest made
+      | f => pure (f, c, made)
+
+def exec (fuel : Nat) (c : Ctx) (s : TStmt) : M Flow :=
+  match fuel with
+  | 0 => stop (.limit "evaluation nested too deeply")
+  | fuel + 1 => do
+    match (← get).seek with
+    | some target =>
+      -- Jumping to a label of the enclosing switch ([stmt.switch]/5): statements are
+      -- passed over until the label is reached, entering nested statements but not
+      -- nested switches ([stmt.switch]/4).
+      let found : M Bool := do pure (← get).seek.isNone
+      match s with
+      | .caseL v inner =>
+        if target == some v then do
+          modify fun st => { st with seek := none }
+          exec fuel c inner
+        else exec fuel c inner
+      | .defaultL inner =>
+        if target == none then do
+          modify fun st => { st with seek := none }
+          exec fuel c inner
+        else exec fuel c inner
+      | .block ss => do
+        let (flow, _) ← execBlock fuel c ss
+        pure flow
+      | .decl .. | .group .. => do
+        let (flow, _) ← execBlock fuel c [s]
+        pure flow
+      | .ifS _ th el => do
+        let f ← exec fuel c th
+        if ← found then pure f
+        else match el with
+          | some e => exec fuel c e
+          | none => pure .normal
+      | .whileS cnd body | .doS body cnd => do
+        let f ← exec fuel c body
+        if !(← found) then pure .normal
+        else match f with
+          | .brk => pure .normal
+          | .ret v => pure (.ret v)
+          | _ => loop fuel c (some cnd) none body true
+      | .forS _ cnd it body => do
+        let f ← exec fuel c body
+        if !(← found) then pure .normal
+        else match f with
+          | .brk => pure .normal
+          | .ret v => pure (.ret v)
+          | _ => do
+            match it with
+            | some e => fullExprD fuel c (evalDiscard fuel c e)
+            | none => pure ()
+            loop fuel c cnd it body true
+      | _ => pure .normal
+    | none =>
+    match s with
+    | .nop => pure .normal
+    | .caseL _ inner | .defaultL inner => exec fuel c inner       -- [stmt.switch]/6
+    | .switchS cnd vals hasDefault body => do
+      tick
+      let v ← fullExprD fuel c (do asInt (← evalR fuel c cnd))
+      -- [stmt.switch]/5
+      if vals.contains v then modify fun st => { st with seek := some (some v) }
+      else if hasDefault then modify fun st => { st with seek := some none }
+      else return .normal
+      let f ← exec fuel c body
+      modify fun st => { st with seek := none }
+      match f with
+      | .brk => pure .normal
+      | f => pure f
+    | .expr _ e => do
+      tick
+      fullExprD fuel c (evalDiscard fuel c e)
+      pure .normal
+    | .decl .. | .group .. => do
+      let (flow, _) ← execBlock fuel c [s]
+      pure flow
+    | .block ss => do
+      let (flow, _) ← execBlock fuel c ss
+      pure flow
+    | .ifS cnd th el => do
+      tick
+      let cv ← fullExprD fuel c (do asInt (← evalR fuel c cnd))
+      if cv != 0 then exec fuel c th
+      else match el with
+        | some e => exec fuel c e
+        | none => pure .normal
+    | .whileS cnd body => loop fuel c (some cnd) none body true
+    | .doS body cnd => loop fuel c (some cnd) none body false
+    | .forS init cnd it body =>
+      match init with
+      | some (.decl l id ty z i) => do
+        -- the declaration's scope is the whole loop ([stmt.for])
+        let (flow, _) ← execBlock fuel c [.decl l id ty z i, .forS none cnd it body]
+        pure flow
+      | some i => do
+        let f ← exec fuel c i
+        match f with
+        | .normal => loop fuel c cnd it body true
+        | f => pure f
+      | none => loop fuel c cnd it body true
+    | .ret _ e =>
+      match e, c.result with
+      -- [stmt.return]/2: the operand initializes the result object of the call
+      | some e, some loc => do
+        fullExprD fuel c (evalInto fuel c e loc)
+        pure (.ret .void)
+      | some e, none => do
+        let v ← fullExprD fuel c (evalR fuel c e)
+        pure (.ret v)
+      | none, _ => pure (.ret .void)
+    | .brk => pure .brk
+    | .cont => pure .cont
+
+/-- Iteration, [stmt.while], [stmt.do], [stmt.for]. `test` says whether the condition is
+checked before the next body. -/
+def loop (fuel : Nat) (c : Ctx) (cnd it : Option TExpr) (body : TStmt) (test : Bool) : M Flow :=
+  match fuel with
+  | 0 => stop (.limit "evaluation nested too deeply")
+  | fuel + 1 => do
+    tick
+    let go ← (if test then
+      match cnd with
+      | some e => do
+        let cv ← fullExprD fuel c (do asInt (← evalR fuel c e))
+        pure (cv != 0)
+      | none => pure true
+      else pure true : M Bool)
+    if !go then pure .normal
+    else do
+      let flow ← exec fuel c body
+      match flow with
+      | .brk => pure .normal
+      | .ret v => pure (.ret v)
+      | _ => do
+        match it with
+        | some e => fullExprD fuel c (evalDiscard fuel c e)
+        | none => pure ()
+        loop fuel c cnd it body true
+
+end
+
+/-- The outcome of running a program. -/
+inductive Outcome where
+  | exit : Int → Outcome
+  | stopped : Stop → Outcome
+
+/-- The outcome and the bytes the program wrote before it. -/
+structure Result where
+  outcome : Outcome
+  output : List UInt8
+
+/-- [basic.start]: static storage is zero-initialized, then initialized in order of
+definition, then `main` is called. -/
+def run (t : Target) (prog : Program) (depth : Nat := 200000) : Result :=
+  let go : M Val := do
+    for g in prog.globals do
+      let a ← alloc g.ty (zeroCells prog.layouts g.ty)
+      modify fun s => { s with globals := (g.id, a) :: s.globals }
+    let c : Ctx := { target := t, prog := prog, frame := {} }
+    -- [basic.start.static]/2: zero-initialization (the allocation) and constant initialization
+    -- strongly happen before any dynamic initialization; [basic.start.dynamic]/3: the ordered
+    -- dynamic initializations of one translation unit happen in the order of the definitions,
+    -- here all before `main` ([basic.start.dynamic]/5, implementation-defined)
+    for g in prog.globals.filter (·.constant) ++ prog.globals.filter (!·.constant) do
+      match (← get).globals.lookup g.id with
+      | some a => fullExprD depth c (initObject depth c a g.inits)
+      | none => pure ()
+    match prog.main.bind prog.def? with
+    | some f => do
+      let r ← call depth c f [] .void none
+      -- [basic.start.term]/1, /3: returning from main destroys the objects with static
+      -- storage duration, in the reverse order of their initialization
+      destroyAll depth c (((← get).globals.map (·.2)))
+      pure r
+    | none => stop (.internal "no main")
+  -- the state is kept when the machine stops, so that the output written so far survives
+  match go.run { layouts := prog.layouts, target := t } with
+  | .ok (.int v) s => { outcome := .exit v, output := s.output.reverse }
+  | .ok _ s => { outcome := .stopped (.internal "main did not return an int"), output := s.output.reverse }
+  | .error e s => { outcome := .stopped e, output := s.output.reverse }
+
+end Cxx.Eval

@@ -1,0 +1,580 @@
+/-! Dialects: the working draft, and how each compiler departs from it.
+
+`Dialect.standard` is the draft read strictly. Every other dialect differs from it only
+through the switches below, and every switch has an entry in `catalogue` that says what
+the draft requires, what kind of departure it is, and which compilers have it. -/
+namespace Cxx
+
+/-- Which line `__LINE__` reports inside a macro invocation that spans lines.
+[cpp.predefined] says "the current source line" and does not say which. -/
+inductive LineRule where
+  | macroName | closeParen
+  deriving BEq, Repr
+
+/-- The switches of the semantics. All off is the draft. -/
+structure Dialect where
+  name : String
+  -- lexing
+  dollarInIdentifier : Bool := false
+  loneQuote : Bool := false
+  -- literals
+  noOctalPrefix : Bool := false
+  decimalAsUnsigned : Bool := false
+  decimalAsInt128 : Bool := false
+  integerTruncates : Bool := false
+  sizeSuffixSigned : Bool := false
+  escapeOutOfRange : Bool := false
+  unknownEscape : Bool := false
+  escapeE : Bool := false
+  floatOverflowInfinity : Bool := false
+  lazyNumber : Bool := false
+  availabilityVersion : Bool := false
+  -- macro definitions
+  redefinition : Bool := false
+  noSpaceAfterMacroName : Bool := false
+  keywordMacro : Bool := false
+  vaArgsOutsideVariadic : Bool := false
+  namedVariadic : Bool := false
+  -- macro replacement
+  commaElision : Bool := false
+  lineRule : LineRule := .macroName
+  -- conditional inclusion
+  definedAfterReplacement : Bool := false
+  overflowWraps : Bool := false
+  multicharLiteral : Bool := false
+  extraTokens : Bool := false
+  queries : List String := []
+  -- other directives
+  includeNext : Bool := false
+  identDirective : Bool := false
+  assertDirective : Bool := false
+  pragmaOnce : Bool := false
+  onceInMainFile : Bool := false
+  pragmaPushPopMacro : Bool := false
+  -- declarations
+  zeroLengthArray : Bool := false
+  scalarBraces : Bool := false
+  narrowingNonConstant : Bool := false
+  enumDoubleWidth : Bool := false
+  designatedElision : Bool := false
+  assignListDirect : Bool := false
+  -- expressions
+  enumEnumConversion : Bool := false
+  enumFloatConversion : Bool := false
+  deriving Repr
+
+namespace Dialect
+
+/-- The working draft, read strictly. -/
+def standard : Dialect := { name := "standard" }
+
+def clangQueries : List String :=
+  ["__has_feature", "__has_extension", "__has_builtin", "__has_attribute",
+   "__has_c_attribute", "__has_declspec_attribute", "__is_identifier", "__has_warning",
+   "__has_constexpr_builtin", "__is_target_arch", "__is_target_vendor", "__is_target_os",
+   "__is_target_environment", "__is_target_variant_os", "__is_target_variant_environment"]
+
+/-- Clang 21 in its default mode. -/
+def clang : Dialect :=
+  { name := "clang"
+    dollarInIdentifier := true, loneQuote := true
+    decimalAsUnsigned := true, unknownEscape := true, escapeE := true, floatOverflowInfinity := true
+    lazyNumber := true, availabilityVersion := true
+    redefinition := true, noSpaceAfterMacroName := true, keywordMacro := true
+    vaArgsOutsideVariadic := true, namedVariadic := true
+    commaElision := true, lineRule := .closeParen
+    definedAfterReplacement := true, overflowWraps := true, multicharLiteral := true
+    extraTokens := true, queries := clangQueries
+    includeNext := true, identDirective := true
+    pragmaOnce := true, pragmaPushPopMacro := true
+    zeroLengthArray := true, scalarBraces := true, enumDoubleWidth := true, designatedElision := true
+    assignListDirect := true }
+
+/-- GCC 16 in its default mode. -/
+def gcc : Dialect :=
+  { clang with
+    name := "gcc"
+    lineRule := .macroName
+    noOctalPrefix := true
+    lazyNumber := false
+    decimalAsUnsigned := false, decimalAsInt128 := true, integerTruncates := true
+    sizeSuffixSigned := true, escapeOutOfRange := true
+    onceInMainFile := true
+    queries := ["__has_feature", "__has_extension", "__has_builtin", "__has_attribute",
+                "__has_c_attribute"]
+    assertDirective := true
+    scalarBraces := false, narrowingNonConstant := true, enumEnumConversion := true
+    enumFloatConversion := true
+    enumDoubleWidth := false, assignListDirect := false }
+
+/-- MSVC with `/Zc:preprocessor`. Nothing here has been checked against the compiler. -/
+def msvc : Dialect :=
+  { name := "msvc"
+    dollarInIdentifier := true
+    redefinition := true, extraTokens := true
+    commaElision := true
+    pragmaOnce := true, pragmaPushPopMacro := true }
+
+def all : List Dialect := [standard, clang, gcc, msvc]
+
+def byName (n : String) : Option Dialect := all.find? (·.name == n)
+
+end Dialect
+
+/-- How a behavior relates to the draft. -/
+inductive Kind where
+  /-- Gives meaning to a program the draft makes ill-formed, with or without a warning.
+  Conforming only if a diagnostic is issued ([intro.compliance.general]/8). -/
+  | extension
+  /-- The draft makes the program ill-formed and requires no diagnostic. -/
+  | noDiagnosticRequired
+  /-- The draft allows several behaviors and this is one of them. -/
+  | unspecified
+  /-- The draft leaves the behavior to the implementation, which must document it. -/
+  | implementationDefined
+  /-- The draft requires a feature the implementation does not provide. An implementation
+  that "has" such an entry lacks the feature. -/
+  | missing
+  /-- A well-formed program gets a meaning other than the draft's. -/
+  | nonconforming
+  deriving BEq, Repr
+
+/-- How we know what a compiler does. -/
+inductive Evidence where
+  /-- Checked by `tests/deviations` against the compiler. -/
+  | probed
+  /-- From documentation or memory. Not checked here. -/
+  | recalled
+  deriving BEq, Repr
+
+inductive Status where
+  | has : Evidence → Status
+  | lacks : Evidence → Status
+  | unknown : Status
+  deriving BEq, Repr
+
+def Status.isHas : Status → Bool
+  | .has _ => true
+  | _ => false
+
+/-- One way an implementation departs from, or completes, the draft. -/
+structure Entry where
+  id : String
+  kind : Kind
+  rules : List String
+  /-- What the draft requires. -/
+  standard : String
+  /-- What implementations that have this do instead. -/
+  behavior : String
+  /-- The switch in the semantics, if the reference models it. -/
+  switch : Option (Dialect → Bool)
+  clang : Status
+  gcc : Status
+  msvc : Status
+
+open Evidence in
+def catalogue : List Entry := [
+  { id := "dollar-in-identifier", kind := .extension, rules := ["[lex.name]/1"]
+    standard := "`$` is not an identifier character; it is a token of its own."
+    behavior := "`$` may appear in identifiers."
+    switch := some (·.dollarInIdentifier)
+    clang := .has probed, gcc := .has probed, msvc := .has recalled },
+  { id := "lone-quote", kind := .extension, rules := ["[lex.pptoken]/1"]
+    standard := "A `'` or `\"` that matches no literal makes the program ill-formed, even in a skipped group."
+    behavior := "It becomes a token of its own."
+    switch := some (·.loneQuote)
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "macro-redefinition", kind := .extension, rules := ["[cpp.replace.general]/2"]
+    standard := "Redefining a macro with a different replacement list is ill-formed."
+    behavior := "The new definition replaces the old one, with a warning."
+    switch := some (·.redefinition)
+    clang := .has probed, gcc := .has probed, msvc := .has recalled },
+  { id := "no-space-after-macro-name", kind := .extension, rules := ["[cpp.replace.general]/4"]
+    standard := "Whitespace is required between an object-like macro's name and its replacement list."
+    behavior := "The replacement list may follow directly, with a warning."
+    switch := some (·.noSpaceAfterMacroName)
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "keyword-macro", kind := .extension, rules := ["[cpp.replace.general]/9"]
+    standard := "A macro name shall not be a keyword, a special identifier or an attribute-token."
+    behavior := "Such names can be defined and undefined, without a diagnostic."
+    switch := some (·.keywordMacro)
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "va-args-outside-variadic", kind := .extension, rules := ["[cpp.replace.general]/6"]
+    standard := "`__VA_ARGS__` shall occur only in the replacement list of a variadic macro."
+    behavior := "Elsewhere it is an ordinary identifier."
+    switch := some (·.vaArgsOutsideVariadic)
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "named-variadic", kind := .extension, rules := ["[cpp.replace.general]/12"]
+    standard := "The variable arguments are written `...` and named `__VA_ARGS__`."
+    behavior := "`#define f(args...)` names them `args`."
+    switch := some (·.namedVariadic)
+    clang := .has probed, gcc := .has probed, msvc := .lacks recalled },
+  { id := "comma-elision", kind := .extension, rules := ["[cpp.concat]/3"]
+    standard := "`, ## __VA_ARGS__` pastes the comma with the first variable argument, which is ill-formed unless the result is one token."
+    behavior := "The comma is deleted when the variable arguments are absent, and nothing is pasted otherwise."
+    switch := some (·.commaElision)
+    clang := .has probed, gcc := .has probed, msvc := .has recalled },
+  { id := "line-in-multiline-invocation", kind := .unspecified, rules := ["[cpp.predefined]/1"]
+    standard := "`__LINE__` is the line of \"the current source line\"; for an invocation spanning lines the draft does not say which."
+    behavior := "Clang reports the line of the closing parenthesis; GCC the line of the macro name."
+    switch := some (·.lineRule == .closeParen)
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown },
+  { id := "defined-after-replacement", kind := .noDiagnosticRequired, rules := ["[cpp.cond]/10"]
+    standard := "`defined` produced by macro replacement in `#if` is ill-formed, no diagnostic required."
+    behavior := "It is evaluated as the `defined` operator."
+    switch := some (·.definedAfterReplacement)
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "if-overflow-wraps", kind := .extension, rules := ["[cpp.cond]/13", "[expr.const.core]/2"]
+    standard := "Signed overflow in `#if` is undefined, so the expression is not constant and the program is ill-formed."
+    behavior := "The result wraps modulo 2^64, with a warning."
+    switch := some (·.overflowWraps)
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "multichar-literal", kind := .implementationDefined, rules := ["[lex.ccon]/1"]
+    standard := "A multicharacter literal is conditionally-supported with an implementation-defined value."
+    behavior := "Supported; the value packs the characters as base-256 digits, first character most significant."
+    switch := some (·.multicharLiteral)
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "extra-tokens-after-directive", kind := .extension, rules := ["[cpp.pre]/1"]
+    standard := "`#else`, `#endif`, `#ifdef X`, `#ifndef X` and `#undef X` take nothing else on the line."
+    behavior := "Further tokens are ignored, with a warning."
+    switch := some (·.extraTokens)
+    clang := .has probed, gcc := .has probed, msvc := .has recalled },
+  { id := "include-next", kind := .extension, rules := ["[cpp.pre]/1"]
+    standard := "`#include_next` is not a directive, and `__has_include_next` is not an operator."
+    behavior := "Both search onward from the directory where the current file was found."
+    switch := some (·.includeNext)
+    clang := .has probed, gcc := .has probed, msvc := .lacks recalled },
+  { id := "ident-directive", kind := .extension, rules := ["[cpp.pre]/1"]
+    standard := "`#ident` is not a directive."
+    behavior := "It is accepted and passed through."
+    switch := some (·.identDirective)
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "assert-directive", kind := .extension, rules := ["[cpp.pre]/1"]
+    standard := "`#assert` is not a directive."
+    behavior := "It is accepted."
+    switch := some (·.assertDirective)
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "pragma-once", kind := .implementationDefined, rules := ["[cpp.pragma]/1"]
+    standard := "The effect of a pragma is implementation-defined; an unrecognized one is ignored."
+    behavior := "`#pragma once` makes later inclusions of the same file empty."
+    switch := some (·.pragmaOnce)
+    clang := .has probed, gcc := .has probed, msvc := .has recalled },
+  { id := "pragma-once-main-file", kind := .implementationDefined, rules := ["[cpp.pragma]/1"]
+    standard := "The effect of a pragma is implementation-defined."
+    behavior := "`#pragma once` in the main file also stops the main file from including itself. Without this, it is included one more time."
+    switch := some (·.onceInMainFile)
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "pragma-push-pop-macro", kind := .implementationDefined, rules := ["[cpp.pragma]/1"]
+    standard := "The effect of a pragma is implementation-defined; an unrecognized one is ignored."
+    behavior := "`push_macro(\"X\")` saves the definition of `X` and `pop_macro(\"X\")` restores it."
+    switch := some (·.pragmaPushPopMacro)
+    clang := .has probed, gcc := .has probed, msvc := .has recalled },
+  { id := "feature-queries", kind := .extension, rules := ["[cpp.cond]/1"]
+    standard := "Only `defined`, `__has_include`, `__has_embed` and `__has_cpp_attribute` are operators in `#if`."
+    behavior := "Further queries such as `__has_builtin(x)` exist; which ones differs per compiler."
+    switch := some (fun d => !d.queries.isEmpty)
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "octal-prefix", kind := .missing, rules := ["[lex.icon]"]
+    standard := "`0o17` and `0O17` are octal literals."
+    behavior := "The prefix is not recognized; `0o17` is `0` with the ud-suffix `o17`."
+    switch := some (·.noOctalPrefix)
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "decimal-literal-as-unsigned", kind := .extension, rules := ["[lex.icon]/3", "[lex.icon]/4"]
+    standard := "A decimal literal without `u` that fits no signed type in its list is ill-formed, unless a signed extended integer type can hold it."
+    behavior := "It gets type `unsigned long long`, with a warning."
+    switch := some (·.decimalAsUnsigned)
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown },
+  { id := "decimal-literal-as-int128", kind := .implementationDefined, rules := ["[lex.icon]/4"]
+    standard := "A literal that fits none of its types may have an extended integer type, signed if all listed types are signed."
+    behavior := "It gets type `__int128`."
+    switch := some (·.decimalAsInt128)
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "integer-literal-truncated", kind := .extension, rules := ["[lex.icon]/4"]
+    standard := "An integer literal that fits no type is ill-formed."
+    behavior := "A value of 2^64 or more is reduced modulo 2^64, with a warning."
+    switch := some (·.integerTruncates)
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "size-suffix-signed", kind := .nonconforming, rules := ["[lex.icon]/3"]
+    standard := "A non-decimal literal with suffix `z` that does not fit the signed type corresponding to `std::size_t` has type `std::size_t`."
+    behavior := "It keeps the signed type and the value wraps."
+    switch := some (·.sizeSuffixSigned)
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "escape-out-of-range", kind := .extension, rules := ["[lex.ccon]/3", "[lex.string]/10"]
+    standard := "A numeric escape sequence whose value does not fit the code unit type is ill-formed."
+    behavior := "The value is reduced modulo 2^N for an N-bit code unit, with a warning."
+    switch := some (·.escapeOutOfRange)
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "unknown-escape", kind := .implementationDefined, rules := ["[lex.ccon]/3"]
+    standard := "A conditional-escape-sequence such as `\\q` is conditionally-supported with an implementation-defined value."
+    behavior := "Supported; the value is the character after the backslash."
+    switch := some (·.unknownEscape)
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "escape-e", kind := .implementationDefined, rules := ["[lex.ccon]/3"]
+    standard := "`\\e` is a conditional-escape-sequence."
+    behavior := "It is the escape character, U+001B."
+    switch := some (·.escapeE)
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "float-overflow-infinity", kind := .extension, rules := ["[lex.fcon]/4"]
+    standard := "A floating-point literal whose scaled value is out of range for its type is ill-formed."
+    behavior := "It has the value infinity, with a warning."
+    switch := some (·.floatOverflowInfinity)
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "lazy-number-validation", kind := .extension, rules := ["[lex.pptoken]/3"]
+    standard := "Every preprocessing token converted to a token must have the form of a valid token; `10.13.4` does not."
+    behavior := "A malformed number is an error only where the parser uses it as a literal, so it may appear in the arguments of an attribute that is skipped."
+    switch := some (·.lazyNumber)
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown },
+  { id := "availability-version", kind := .extension, rules := ["[lex.pptoken]/3"]
+    standard := "A version such as `10.13.4` is not a valid token."
+    behavior := "It is accepted inside the arguments of the `availability` attribute."
+    switch := some (·.availabilityVersion)
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "ucn-out-of-range", kind := .extension, rules := ["[lex.universal.char]/2"]
+    standard := "A universal-character-name above U+10FFFF is ill-formed."
+    behavior := "GCC accepts `'\\U00110000'` with a warning and gives it type `int`."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "counter", kind := .extension, rules := ["[cpp.predefined]"]
+    standard := "`__COUNTER__` is not a predefined macro."
+    behavior := "It expands to 0, 1, 2 and so on, once per use."
+    switch := none
+    clang := .has probed, gcc := .has probed, msvc := .has recalled },
+  { id := "non-utf8-source", kind := .implementationDefined, rules := ["[lex.phases]/1"]
+    standard := "A UTF-8 source file shall be well-formed; other kinds of file are implementation-defined."
+    behavior := "Bytes that are not well-formed UTF-8 are accepted."
+    switch := none
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "msvc-traditional-va-args", kind := .extension, rules := ["[cpp.subst]/1"]
+    standard := "Variable arguments forwarded to another macro are separate arguments again."
+    behavior := "Without `/Zc:preprocessor`, MSVC passes `__VA_ARGS__` on as a single argument."
+    switch := none
+    clang := .lacks recalled, gcc := .lacks recalled, msvc := .has recalled },
+  { id := "msvc-charize", kind := .extension, rules := ["[cpp.stringize]"]
+    standard := "`#@` is not an operator."
+    behavior := "`#@x` makes a character literal from a macro argument."
+    switch := none
+    clang := .lacks recalled, gcc := .lacks recalled, msvc := .has recalled },
+  { id := "zero-length-array", kind := .extension, rules := ["[dcl.array]/1", "[dcl.init.aggr]/11"]
+    standard := "An array bound shall be greater than zero, and an array without a bound shall not be initialized with `{}`."
+    behavior := "Both declare an array of no elements, with a diagnostic only when pedantic."
+    switch := some (·.zeroLengthArray)
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "scalar-braces", kind := .extension, rules := ["[dcl.init.list]/3"]
+    standard := "A scalar is list-initialized from at most one element, which is not itself a braced list."
+    behavior := "Extra braces around the initializer of a scalar are ignored, with a warning."
+    switch := some (·.scalarBraces)
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown },
+  { id := "narrowing-non-constant", kind := .extension, rules := ["[dcl.init.list]/3", "[dcl.init.list]/7"]
+    standard := "A narrowing conversion in a list-initialization is ill-formed."
+    behavior := "It is an error only when the source is a constant that does not fit; otherwise the conversion is done, with a warning."
+    switch := some (·.narrowingNonConstant)
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "enum-enum-conversion", kind := .extension, rules := ["[expr.arith.conv]/1"]
+    standard := "An operator that applies the usual arithmetic conversions is ill-formed when its operands have two different enumeration types."
+    behavior := "Both operands of unscoped enumeration type are promoted as before C++26, with a warning."
+    switch := some (·.enumEnumConversion)
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "enum-float-conversion", kind := .extension, rules := ["[expr.arith.conv]/1"]
+    standard := "An operator that applies the usual arithmetic conversions is ill-formed when one operand has enumeration type and the other floating-point type."
+    behavior := "The operand of unscoped enumeration type is converted to the floating-point type as before C++26, with a warning."
+    switch := some (·.enumFloatConversion)
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "float-overflow-constant", kind := .extension, rules := ["[expr.const.core]/2"]
+    standard := "An arithmetic expression whose operands are finite and whose result is not is not a core constant expression, so it cannot appear where a constant expression is required."
+    behavior := "Clang evaluates it to an infinity and accepts it, for example in a case label, an enumerator's value or the initializer of a const variable used as one."
+    switch := none
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown },
+  { id := "designated-brace-elision", kind := .extension, rules := ["[dcl.init.aggr]/5"]
+    standard := "A member named by a designator is initialized by its brace-or-equal-initializer: `= e` copy-initializes it from `e`, which an aggregate member of class or array type cannot be initialized from unless `e` has its class type."
+    behavior := "Braces are elided as in C: the expression initializes the member's first element and the others are value-initialized."
+    switch := some (·.designatedElision)
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "designator-mixture", kind := .extension, rules := ["[dcl.init.aggr]/4"]
+    standard := "Initializer-clauses without a designator before the designated ones appertain to base classes; after them none is allowed."
+    behavior := "Clang accepts a mixture with a warning and gives it the meaning of C, where an undesignated clause initializes the member after the previous one."
+    switch := none
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown },
+  { id := "designator-base-member", kind := .missing, rules := ["[dcl.init.aggr]/4", "[dcl.init.aggr]/5"]
+    standard := "A designator names a non-static data member of the class or of an aggregate base class; the base class subobject is initialized from the designators of its members."
+    behavior := "A designator names only a direct non-static data member; one of a base class is rejected."
+    switch := none
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "mem-initializer-parameter-scope", kind := .missing, rules := ["[class.base.init]/2"]
+    standard := "Lookup for an unqualified name in a mem-initializer-id ignores the constructor's function parameter scope, so `D(int B) : B(B)` initializes the base class `B`."
+    behavior := "The parameter is found, and the mem-initializer is rejected as naming neither a member nor a base class."
+    switch := none
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "default-argument-own-parameter", kind := .missing, rules := ["[basic.scope.pdecl]/1", "[dcl.fct.default]/9"]
+    standard := "A parameter's locus is immediately after its declarator, so it is in scope in its own default argument: `int f(int T = sizeof(T))` takes the size of the parameter even when a type `T` is declared outside, and `int f(int x = x)` names the parameter in a potentially-evaluated expression, which is ill-formed."
+    behavior := "The parameter is not in scope in its own default argument: the name finds the declaration outside, so the first gives the size of that type and the second is accepted."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "elaborated-inaccessible-injected", kind := .extension, rules := ["[basic.lookup.elab]/1", "[class.access.general]/4"]
+    standard := "In `struct C : B { struct A* p; };` with `B` derived privately from `A`, the type-only lookup of `A` finds the injected-class-name of `A`, inaccessible in `C`, so the program is ill-formed."
+    behavior := "GCC accepts the elaborated-type-specifier, as if the lookup found the class `A` of the namespace; it rejects `A* p` alone."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "designator-base-clause", kind := .missing, rules := ["[dcl.init.aggr]/4"]
+    standard := "Initializer-clauses without a designator before the designated ones initialize the base class subobjects."
+    behavior := "GCC rejects any mixture of clauses with and without designators; Clang accepts it as its C99 extension, with the same meaning here."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "designator-order", kind := .extension, rules := ["[dcl.init.list]/3.1"]
+    standard := "The members named by designators are in declaration order."
+    behavior := "Clang accepts another order, with a warning."
+    switch := none
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown },
+  { id := "designator-repeated", kind := .extension, rules := ["[dcl.init.general]/20"]
+    standard := "The same identifier does not appear in two designators of one list."
+    behavior := "Clang accepts it, the later initializer overriding the earlier, with a warning."
+    switch := none
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown },
+  { id := "designator-nested", kind := .extension, rules := ["[dcl.init.general]/1"]
+    standard := "A designator is `.` followed by one identifier."
+    behavior := "Clang accepts C's nested designators such as `.b.z`, with a warning."
+    switch := none
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown },
+  { id := "designator-array", kind := .extension, rules := ["[dcl.init.general]/1"]
+    standard := "There are no array designators."
+    behavior := "Clang accepts C's `[i] =` designators, with a warning."
+    switch := none
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown },
+  { id := "flexible-array-member", kind := .extension, rules := ["[class.mem.general]/20"]
+    standard := "A non-static data member does not have an incomplete type, such as an array of unknown bound."
+    behavior := "A last member of array type without a bound is a flexible array member as in C, of size zero, with a diagnostic only when pedantic."
+    switch := none
+    clang := .has probed, gcc := .has probed, msvc := .has recalled },
+  { id := "member-declares-nothing", kind := .extension, rules := ["[class.mem.general]/17"]
+    standard := "A member declaration omits the member-declarator-list only after a class-specifier or an enum-specifier, or in a friend declaration."
+    behavior := "Clang ignores a declaration such as `int;`, with a warning."
+    switch := none
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown },
+  { id := "unnamed-bit-field-cv", kind := .extension, rules := ["[class.bit]/2"]
+    standard := "An unnamed bit-field is not declared with a cv-qualified type."
+    behavior := "GCC accepts `const int : 3;` without a diagnostic in its default mode."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "sizeof-bit-field-assignment", kind := .extension, rules := ["[expr.sizeof]/1", "[expr.assign]/1"]
+    standard := "An assignment whose left operand is a bit-field is a bit-field, so `sizeof` cannot be applied to it."
+    behavior := "GCC accepts `sizeof(s.b = 1)` and `sizeof(s.b += 1)` for a bit-field `s.b`; for `unsigned b : 8` it gives 1."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "conditional-bit-field-promotion", kind := .nonconforming, rules := ["[expr.cond]/5", "[conv.prom]/1", "[conv.prom]/5"]
+    standard := "A conditional expression whose second and third operands are lvalue bit-fields of the same type is a bit-field, so the value read from it is a converted bit-field: one of type `unsigned int` and width 8 promotes to `int`."
+    behavior := "The value promotes as one of the bit-field's declared type, so `(b ? s.u : s.u) - 5` is unsigned; the result is treated as a bit-field otherwise (no address, no `sizeof`, no binding of a reference to non-const)."
+    switch := none
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "postfix-bit-field-promotion", kind := .nonconforming, rules := ["[expr.post.incr]/1", "[conv.prom]/5"]
+    standard := "The result of a postfix increment or decrement is a prvalue of the operand's type; read as not being a converted bit-field (an interpretation, MODEL.md section 14), it promotes as a value of that type."
+    behavior := "GCC promotes the result of `s.u++` for a bit-field `unsigned u : 8` to `int`, as for a value read from the bit-field."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "anonymous-struct-member", kind := .extension, rules := ["[class.mem.general]/4"]
+    standard := "A member-declaration declares at least one member name or an unnamed bit-field; an unnamed class without declarators other than an anonymous union declares none."
+    behavior := "An anonymous structure: its members are accessed as members of the enclosing class (a C11 feature), with a warning only under -pedantic."
+    switch := none
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "enum-declares-nothing", kind := .extension, rules := ["[dcl.pre]/6"]
+    standard := "A simple-declaration without declarators introduces a name; `enum { };` introduces none (the example in [dcl.pre]/6 marks it an error)."
+    behavior := "The declaration is accepted, with a warning only under -pedantic."
+    switch := none
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "typedef-without-declarator", kind := .extension, rules := ["[dcl.typedef]/1"]
+    standard := "A declaration with the `typedef` specifier and no declarator is ill-formed."
+    behavior := "Clang ignores a declaration such as `typedef int;`, with a warning."
+    switch := none
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown },
+  { id := "return-reference-member-temporary", kind := .extension, rules := ["[stmt.return]/6"]
+    standard := "A return statement that binds a constituent reference of the returned object to a temporary is ill-formed."
+    behavior := "GCC accepts it and the member dangles; it warns only for a returned reference."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "assignment-list-direct", kind := .extension, rules := ["[expr.assign]/8"]
+    standard := "`x = {v}` for a scalar `x` of type `T` is `x = t` with `T t = {v}`: copy-list-initialization, so an enumeration with a fixed underlying type cannot take an integer this way."
+    behavior := "Clang gives it the earlier meaning `x = T{v}`, a direct-list-initialization."
+    switch := some (·.assignListDirect)
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown },
+  { id := "enumerator-increment-type", kind := .unspecified, rules := ["[dcl.enum]/5"]
+    standard := "An enumerator without an initializer whose value does not fit the previous enumerator's type has an unspecified integral type that can hold it. The reference takes the first of int, unsigned int, long, unsigned long, long long, unsigned long long, as GCC does."
+    behavior := "Clang takes the type of twice the width and the same signedness."
+    switch := some (·.enumDoubleWidth)
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown },
+  { id := "enumerator-increment-wraps", kind := .nonconforming, rules := ["[dcl.enum]/2", "[dcl.enum]/5"]
+    standard := "After an enumerator with the largest value of `long`, the next has that value plus one, which `unsigned long` can hold."
+    behavior := "Clang finds no wider signed type, keeps `long` and wraps the value to the most negative one, with a warning."
+    switch := some (·.enumDoubleWidth)
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown },
+  { id := "enumerator-increment-overflow", kind := .extension, rules := ["[dcl.enum]/5"]
+    standard := "If no integral type can hold the incremented value, the program is ill-formed."
+    behavior := "Clang keeps the type and wraps to zero, with a warning. GCC gives the enumerator the type `__int128` and the enumeration a 16-byte underlying type."
+    switch := none
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "local-class-dmi-odr-use", kind := .extension, rules := ["[basic.def.odr]/10"]
+    standard := "A default member initializer of a local class that odr-uses an automatic variable of the enclosing function is ill-formed: the class scope intervenes, so the variable is not odr-usable there."
+    behavior := "Clang diagnoses it only where the default member initializer is used to initialize an object, and accepts the class otherwise."
+    switch := none
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown },
+  { id := "dmi-reference-temporary", kind := .extension, rules := ["[class.base.init]/13"]
+    standard := "A temporary expression bound to a reference member from a default member initializer is ill-formed where the initializer is used, as by default-initialization."
+    behavior := "GCC accepts it, without a diagnostic in its default mode; the member dangles once the constructor returns."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "meminit-reference-temporary", kind := .extension, rules := ["[class.base.init]/8"]
+    standard := "A temporary expression bound to a reference member in a mem-initializer is ill-formed."
+    behavior := "GCC accepts it, with a warning only; the member dangles once the constructor returns."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "overload-worst-conversion", kind := .extension, rules := ["[over.match.best.general]/2", "[over.match.best.general]/3"]
+    standard := "A viable function is better than another only if none of its conversion sequences is worse; in the example of /3, `Fcn(&i, s)` with `Fcn(const int*, short)` and `Fcn(int*, int)` is ambiguous."
+    behavior := "GCC picks the function whose worst conversion sequence is better, with a warning that ISO C++ says the call is ambiguous."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "overload-bit-field-promotion", kind := .missing, rules := ["[conv.prom]/5", "[over.ics.rank]/4"]
+    standard := "The value read from a bit-field `long x : 3` is a converted bit-field, which promotes to `int`; the promotion beats the conversion to `long long`, so `f(s.x)` calls `f(int)`. Candidate Core issue: the note in [over.best.ics.general]/2 says that whether the argument is a bit-field is ignored."
+    behavior := "GCC ranks the conversion to `int` as a conversion from the bit-field's declared type, and calls the call ambiguous."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "overload-list-explicit-constructor", kind := .extension, rules := ["[over.ics.list]/7", "[over.match.list]/1"]
+    standard := "In forming the implicit conversion sequence of a braced-init-list to a class, an explicit constructor is a candidate; only if that initialization is part of the final result does choosing it make the program ill-formed (note of /1). So `f({1})` with `f(X)` and `f(Y)`, `X` having `explicit X(int)` and `Y` having `Y(int)`, is ambiguous."
+    behavior := "Clang does not consider the explicit constructor, and calls `f(Y)`."
+    switch := none
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown },
+  { id := "member-ref-qualifier-correspond", kind := .extension, rules := ["[basic.scope.scope]/3", "[basic.scope.scope]/4", "[class.mem.general]/8"]
+    standard := "Two member functions with the same parameter-type-list, exactly one of them without a ref-qualifier and both with the same cv-qualification, have corresponding object parameters, so `int f();` and `int f() &&;` correspond and declare the member twice: the class is ill-formed."
+    behavior := "GCC accepts the class and treats the two as overloads, reporting only a call for an rvalue as ambiguous."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "aggregate-element-destructor-access", kind := .extension, rules := ["[dcl.init.aggr]/10", "[class.dtor]/14", "[class.protected]/1"]
+    standard := "Aggregate initialization potentially invokes the destructor of each element from the context where it occurs, so `D d{};` in `main`, for an aggregate `D` whose base class `B` has a protected destructor, is ill-formed; `D d;` is not, since only D's destructor, a member of D, destroys the base class subobject."
+    behavior := "GCC accepts the aggregate initialization."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "unevaluated-prvalue-destructor", kind := .missing, rules := ["[class.temporary]/1", "[class.dtor]/14", "[expr.sizeof]/1"]
+    standard := "[I] A class prvalue in an unevaluated operand that is not materialized creates no object, so its destructor is not potentially invoked: `sizeof(X())` is well-formed though `~X()` is deleted. A temporary that is materialized there, as in `sizeof(X().v)`, keeps the semantic restrictions ([class.temporary]/1)."
+    behavior := "Clang rejects `sizeof(X())` as a use of the deleted destructor."
+    switch := none
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown }
+]
+
+/-- The catalogue and the dialects agree: where an entry is modelled and a compiler's
+status is known, the dialect has the switch exactly when the status says so. -/
+def consistent (d : Dialect) (status : Entry → Status) : Bool :=
+  catalogue.all fun e =>
+    match e.switch, status e with
+    | some sw, .has _ => sw d
+    | some sw, .lacks _ => !sw d
+    | _, _ => true
+
+/-- The draft has none of the modelled departures. -/
+def standardIsStrict : Bool :=
+  catalogue.all fun e =>
+    match e.switch with
+    | some sw => !sw Dialect.standard
+    | none => true
+
+example : standardIsStrict = true := by native_decide
+example : consistent Dialect.clang (·.clang) = true := by native_decide
+example : consistent Dialect.gcc (·.gcc) = true := by native_decide
+example : consistent Dialect.msvc (·.msvc) = true := by native_decide
+
+end Cxx

@@ -1,0 +1,6 @@
+foo + foo * 2;
+foo + bar * 2;
+AA BB
+self(1) self(1)
+1 + rec ()
+1 + rec ()

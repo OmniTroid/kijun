@@ -1,0 +1,2218 @@
+# kijun: mathematical model
+
+The definitions that `DESIGN.md` relies on, stated as mathematics. Each block is
+tagged:
+
+- **[D]** the draft says this; the rule is cited.
+- **[I]** our interpretation where the draft is silent or ambiguous. Each is a
+  policy entry.
+- **[P]** taken from a published formal model, named in "Prior models".
+
+Lemmas marked **(proved)** are machine-checked in Lean 4 under `formal/`
+(`lake build`). A proof covers the abstract statement only: that the C++ rules
+are instances of it is still a claim made here in prose. Any other lemma is a
+proof obligation.
+
+## 1. What a conforming compiler is
+
+**[D]** [intro.abstract], [intro.compliance.general]. A policy `π` fixes every
+implementation-defined parameter and so one instance `M_π` of the abstract
+machine. For program `P` and input `i`:
+
+```
+Exec(M_π, P, i)   set of executions (nondeterministic: unspecified behavior)
+UB(e)             undefined operations in execution e
+CP(e)             observable checkpoints in e
+hb                happens-before on the operations of e
+dp(e) = { O | for all U in UB(e): exists C in CP(e). O hb C and C hb U }     defined prefix
+obs(x)            observable behavior: volatile accesses, file data, interactive I/O order
+```
+
+Execution requirement, for a program with no rule violations:
+
+```
+Conf(Impl, P) iff for all i, for all b in Obs(Impl(P), i):
+    exists e in Exec(M_π, P, i).
+        (UB(e) = {} and b = obs(e))
+     or (UB(e) != {} and exists b'. b = obs(dp(e)) ++ b')
+```
+
+Translation requirement. Partition programs by the rules they violate:
+
+```
+V_ndr(P)   P violates a rule marked "no diagnostic required"
+V_diag(P)  P violates a diagnosable rule
+            V_ndr(P)                  => no requirement at all
+not V_ndr(P) and V_diag(P)            => at least one diagnostic
+not V_ndr(P) and not V_diag(P)        => accept and satisfy Conf, unless a limit is exceeded
+never accept: #error, a failed static_assert, a terminating contract violation in a
+              manifestly constant-evaluated context
+```
+
+**[P]** This is CompCert's `behavior_improves` with the prefix taken in `hb`
+order instead of trace order.
+
+## 2. Translation state
+
+### 2.1 Points, events, state
+
+```
+Pt   = (Unit x Nat) u Syn          program points; Syn = synthesized points   [expr.const.reflect]/1
+Ev   = kind x Pt x payload         kind in {decl, complete, implicit-def, inst, def-answer, inject, import}
+Log  = e_1 e_2 ... e_n             append-only
+S(t) = {e_1, ..., e_t}             t1 <= t2  =>  S(t1) subset of S(t2)                 (monotone)
+```
+
+The order of the log is commit order. It is unrelated to the order of points:
+an event can carry a point earlier than events committed before it
+([temp.point]/4).
+
+**[I]** The language subset's log (`schema/events.schema`) refines `decl` and `complete` into the
+events the parser commits, and adds the scopes they name:
+
+```
+scope(region, guard)            a scope is entered; its ID is the event's    [basic.scope.scope]/1
+decl(scope, name, kind)         a name is bound in a namespace, block or enumeration scope, at its locus
+member(class, access, name, kind)   a member is declared                         [class.mem.general]/3
+classDecl(class, name, union, outer) a class is declared                         [class.pre]/1
+define(class, base, final, head)    its definition begins, declaring its injected-class-name [class.pre]/2
+complete(class)                 its closing brace                            [class.mem.general]/8
+enumComplete(enum)              after its enum-base if the underlying type is fixed, else its
+                                closing brace                                [dcl.enum]/6
+```
+
+A scope's region is the namespace scope, a block scope, a class scope, a complete-class context, an
+enumeration scope, or a function parameter scope ([basic.scope.param]/1), which the function body
+enters again without a new event.
+
+A scope is an event so that a declaration can name the scope it inhabits without a second
+counter. In the subset every point is in one unit and no event carries an earlier point, so
+`precedes(X, p)` is `X` before `p` in the log, the state at `p` is `S(p)`, and the scope chain σ at
+`p` says which scopes a search visits. A parse hypothesis that fails commits nothing
+(DESIGN.md, "Speculation").
+
+### 2.2 Declaration properties carried by events
+
+```
+attach(D)   module D is attached to                          [module.unit]/7
+link(D)     in {none, internal, module, external}            [basic.link]
+tulocal(D)  bool                                             [basic.link]/15, /16
+disc(D)     bool, D is discarded                             [module.global.frag]/3
+priv(D)     bool, D is in a private-module-fragment
+```
+
+### 2.3 Contexts and the three visibility relations
+
+```
+C = (p0, Π, σ, α, τ)      lookup point, point set, scope chain, access context, template context
+```
+
+**[D]** `Π` is the instantiation context: the least set of points closed under
+the rules of [module.context]/2 to /7. Outside instantiation, `Π = {p0}`.
+
+**[D]** Three different relations; no single "visible" exists.
+
+```
+precedes(X, p)        [basic.lookup.general]/2, p in unit L:
+     locus(X) before p in L
+  or (X inhabits a class scope and reach_from(X, p))
+  or X is in a unit D imported before p, X is after D's module-declaration and not priv(X),
+     and (X is exported, or (D and L are in the same module and link(X) != internal
+                             and X is not in an internal-linkage namespace))
+
+reach_from(D, p)      [module.reach]/3:
+     (p not in Syn and (D before p in the same unit
+                        or (not disc(D) and unit(D) reachable from p and not priv(D))))
+  or (D is the injected declaration whose synthesized point is p)
+
+reach(D, C)   = exists p in Π. reach_from(D, p)                    [module.reach]/4
+adl_vis(D, C) = union over p in Π of the rule of [basic.lookup.argdep]/4, with its exclusions
+```
+
+**[D]** Lookup is a search from one point ([basic.lookup.general]/3):
+
+```
+search(S, N, p) = { X | precedes(X, p) and N is bound to X in scope S }
+unqual(S, p)    = search(S, N, p) u (searches of namespaces nominated by active using-directives)
+                  if nonempty, else unqual(parent(S), p)           [basic.lookup.unqual]
+```
+
+**[D]** Completeness: `complete(K, p) iff reach_from(def(K), p) or p is in a
+complete-class context of K` ([class.mem.general]/11).
+
+**[I]** [module.reach]/2 lets an implementation treat more units as reachable.
+Policy: only the necessarily reachable ones.
+
+### 2.4 Points used by a construct in a complete-class context
+
+**[D]** For a construct at lexical point `p`, inside classes `K_1 ... K_n` of
+which it is a complete-class context, outermost `K_1`:
+
+```
+search in the scope of K_j        from after(K_j)                  [class.member.lookup]/3
+complete(K_j, .)                  true                             [class.mem.general]/11
+completed consteval-block effects judged from after(K_1)           [lex.phases]/1, phase 7
+evaluation of a default argument or default member initializer:
+                                  point of the using call          [expr.const.reflect]/5
+every other question              p
+```
+
+### 2.5 Evaluation contexts
+
+**[D]** [expr.const.reflect]/5. Evaluation contexts form a stack. Each manifestly
+constant-evaluated evaluation `V` starts with
+
+```
+ctx(V) = { point of evaluation of V } u { synthesized points in that point's instantiation context }
+```
+
+and grows only by the synthesized points of declarations `V` itself injects.
+An inner manifestly constant-evaluated evaluation gets its own context.
+
+## 3. Entities
+
+**[D]** `correspond(A, B)` ([basic.scope.scope]/6) is not transitive: a
+namespace `S` corresponds with both `struct S` and `int S`, which do not
+correspond with each other. So "same entity" is defined on keys, not as the
+closure of `correspond`.
+
+```
+key(D) =
+    (attach(D), target scope entity, name, signature)       link(D) in {module, external}
+    (C-linkage name)                                        [dcl.link]/7
+    (unit, D)                                               link(D) in {internal, none}, unless next line
+    (key(enclosing definition), ordinal of the construct    entities inside a definition that the ODR
+     in that definition's token sequence)                   merges, incl. closure types  [basic.def.odr]/18
+
+closure types additionally carry the canonical arguments of every enclosing templated
+entity or alias template specialization                     [temp.alias]/5
+
+Entity = Decl / (key equality), after the consistency checks of [basic.scope.scope]/6 pass
+```
+
+Invariant **E1**: `key(D)` is known before any ID that names `D` is stored
+anywhere else. Consequence: no two entity IDs are ever unified.
+
+**[I]** For `typedef struct { ... } T;` the key depends on `T`
+([basic.link]/8). The parser reads ahead over the balanced class body to find
+the name before creating the entity. Likewise for an unnamed enumeration and
+its first enumerator.
+
+**[I]** In the language subset the entities with IDs are the functions (S8), the classes and
+enumerations (S10), and the variables (S11), the last two below. The table of functions,
+whose entries are the keys of the schema's `Fun` node (`schema/events.schema`), indexed by `FunId`
+(`formal/Cxx/Sema/Entities.lean`, `src/lang/entities.h`). The subset has one translation unit, no
+modules and one namespace, so a key is
+
+```
+free(name, parameter-type-list, cLinkage)         a function that is not a member, of the global
+                                                  namespace ([dcl.fct]/5 for the list)
+method(class, name, parameter-type-list,          a member function other than a constructor or
+       cv, ref-qualifier, static, move)           destructor, assignment operators included
+ctor(class, parameter-type-list)                  a constructor
+dtor(class)                                       the destructor
+```
+
+and two keys are of one function (`Fun.same`) when the declarations correspond
+([basic.scope.scope]/4: the same parameter-type-list and, for two non-static member functions,
+corresponding object parameters, /3), their target scope being the key's class or the global
+namespace ([basic.link]/8), or when both give the name C language linkage ([dcl.link]/7; the
+types must then be the same, [basic.link]/11). `cLinkage` is that of the first declaration, which a
+redeclaration without a linkage specification keeps ([dcl.link]/6). `move` marks the implicitly
+declared move assignment operator, whose parameter `X&&` the subset has no type for. Semantic
+analysis decides each declaration's function from its key before it stores the ID (E1): the first
+entry whose key it has, or else a new entry at the end (`Funs.declare`). A class's member functions
+get theirs at its completion, those it declares in the order of its member-specification, then
+those implicitly declared: the default constructor, the copy constructor, the copy and move
+assignment operators and the destructor ([class.default.ctor]/1, [class.copy.ctor]/6,
+[class.copy.assign]/2, /4, [class.dtor]/2). `Fun.same` is not transitive (C language linkage,
+ref-qualifiers), as `correspond` is not; the table only gets an entry that no earlier entry's key
+corresponds to (`Reduced`), and where corresponding is not transitive the program is ill-formed or
+not in the reference before an ID matters. `Formal/Entities.lean` proves that a declaration's ID names
+an entry with its key and no earlier one does, that a redeclaration gets the same ID and adds no
+entry, that entries never change, that the table stays reduced, and that the definition the machine
+runs for a call of `f` is a definition of `f`. The table is printed after the event log
+(`events` mode), and both implementations must print the same (`tests/run/events.sh`).
+
+**[I]** Classes and enumerations are entities with IDs too (S10): the entries of the tables of the
+schema's `ClassKey` and `EnumKey` nodes (`schema/events.schema`), equality-keyed tables the
+generator writes (`formal/Cxx/Table.lean`, `Classes` and `Enums` in `Events.lean`; `src/lang/events.h`),
+indexed by `ClassId` and `EnumId`. The parser decides each ID from the key before it stores the ID
+anywhere (E1): the entry whose key equals the declaration's, or else a new entry at the end
+(`State.declareClassKey`, `declareEnumKey` in `Lookup.lean`). It keeps the tables with the log in its
+lookup state, so a parse hypothesis that fails drops what it declared with its events. With one
+translation unit, no modules and no templates, a key is
+
+```
+named(scope, name)    a class or enumeration whose target scope is a namespace or block scope,
+                      identified by the ScopeId of the event that opened it ([basic.scope.scope]/2)
+member(class, name)   a member class or enumeration, whose target scope is the scope of `class`
+                      ([class.mem.general]/3), one defined by `struct A::B { ... };` included
+                      ([class.pre]/3: the target scope is the class the nested-name-specifier names)
+unnamed(event)        an unnamed class or enumeration, by the event of its first declaration
+```
+
+and two declarations declare one class, or one enumeration, exactly when their keys are equal: they
+then (re)introduce one name, both declaring a type, so they correspond, and have one target scope
+([basic.scope.scope]/4, [basic.link]/8). A class scope is named by its class rather than by a
+`ScopeId`, since the parser opens a class's scope anew for each complete-class context and each
+out-of-class definition (`State.inClass`), while it opens a namespace or block scope once. The target
+scope of `class-key identifier ;` is the scope it inhabits ([basic.scope.scope]/2; [dcl.type.elab]/2:
+it declares the identifier as a class-name), by where it appears; an elaborated-type-specifier that
+declares a class by finding nothing, whose target scope is the nearest enclosing namespace or block
+scope ([dcl.type.elab]/3), stops as not in the reference yet. The event of an unnamed class's first
+declaration is its `classDecl`; that of an unnamed enumeration is the first event its enum-specifier
+commits, which every enum-specifier has (its `enumComplete`), so two never share it. The subset has
+no typedef name for linkage purposes ([dcl.typedef]/4: `typedef struct { ... } T;` stops as not in
+the reference yet), so the [I] above on `T` does not arise yet. An unnamed enumeration with a first
+enumerator has a name for linkage purposes, its underlying type and its first enumerator
+([dcl.enum]/12), by which it is one entity across translation units; within one translation unit two
+unnamed enumerations of one scope with one first enumerator are ill-formed, those enumerators being
+bound in that scope to two declarations that potentially conflict ([basic.scope.scope]/6), so keying
+an unnamed enumeration by its first event gives the same entities in every program the subset
+accepts. A class and an enumeration with equal keys would be one entity that is a type of two kinds,
+which [basic.link]/11 forbids: the parser rejects that. Where the parser also finds by lookup the
+class a declaration declares (a class of the name in the scope a class-specifier or
+`class-key identifier ;` inhabits, [class.pre]/3, [dcl.type.elab]/2; or the class a qualified
+class-head-name designates, [class.pre]/3), the key must give that class: it checks that the two
+decisions agree (`keyedClass`) and stops with an internal error if they do not. IDs grow in the order
+of first declarations; nothing compares, orders or takes a minimum of them. `Formal/Entities.lean`
+proves, once for all equality-keyed tables, that a declaration whose key equals an entry's gets that
+entry's ID and adds no entry, that the ID a declaration gets names an entry with its key, that entries
+never change, so that an ID stays valid as the table grows, and that no two entries have equal keys.
+Both tables are printed after the event log (`events` mode), and both implementations must print the
+same (`tests/run/events.sh`).
+
+**[I]** Variables are entities with IDs too (S11): the entries of the table of the schema's `VarKey`
+node, `Vars`, an equality-keyed table indexed by `VarId` (`schema/events.schema`, `Events.lean`,
+`src/lang/events.h`). "A variable is introduced by an object declaration that is not the
+parameter-declaration of a template-parameter and does not declare a non-static member"
+([basic.pre]/7), so a non-static data member gets no entry; a variable need not have a name (an
+unnamed parameter of a definition, [dcl.fct]/20; an anonymous union variable, "an unnamed object",
+[class.union.anon]/1). With one translation unit, one namespace and no `extern`
+(`later-extern-var.cpp`), a key is
+
+```
+named(scope, name)    a variable that belongs to a namespace scope: its name has linkage
+                      ([basic.link]/3, /4), and the subset has one declaration of each
+member(class, name)   a static data member, whose name has its class's linkage ([basic.link]/5): its
+                      declaration in the class and its definition at namespace scope, whose target
+                      scope is the class's ([dcl.meaning.general]/3), declare it ([basic.link]/8)
+local(event)          a variable without linkage that a declaration binds a name to, by that
+                      declaration's event: a variable of block scope ([basic.link]/7) or a named
+                      parameter; a function parameter scope gives no two declarations one entity
+                      ([basic.link]/8), so the parameters of a declaration and of the definition
+                      are distinct variables
+param(function, k)    a parameter of the definition of `function` that no event declares, by its
+                      position: an unnamed one, still a parameter of the definition ([dcl.fct]/20:
+                      "if present in a function definition, it names a parameter"; the note: names
+                      are optional in definitions), or the parameter of an implicitly defined copy
+                      constructor or copy or move assignment operator ([class.copy.ctor]/15: "the
+                      parameter of the constructor"; [class.copy.assign]/12)
+anon(class)           the anonymous union variable that the anonymous union `class` defines, an
+                      unnamed object ([class.union.anon]/1), one per anonymous union
+```
+
+The unnamed parameters and those of implicitly defined functions are variables with keys of their own,
+rather than objects of the call that no name denotes, because the draft calls each a parameter of the
+definition, which is introduced by an object declaration ([basic.pre]/7; the implicit declaration of
+the function declares its parameter). The schema's field type `Nat` was added to the generator for the
+position. `param` is used only where there is no event: the definition is unique ([basic.def.odr]/2),
+so its function and a position identify the parameter-declaration, (unit, D) of the formula above; a
+named parameter, like every other declaration with an event, is keyed by it. A parameter of a
+declaration that is not a definition gets an entry only if it is named, since a default argument may
+name it in an unevaluated operand ([dcl.fct.default]/9); an unnamed one there is never named and gets
+none. The temporary a reference with static or automatic storage duration is bound to
+([class.temporary]/6) is not a variable and gets no key: it is an object, named in the typed tree by a
+`TempId` from a counter of its own (`Env.nextTemp`). Semantic analysis decides each variable's ID from
+its key before it stores the ID anywhere (E1; `Env.declareVar`, `declare` in `Elab.lean`), as it does
+for functions, since only it knows the function a parameter belongs to: the entry whose key equals the
+declaration's, or else a new entry at the end. IDs grow in the order in which semantic analysis meets
+first declarations; nothing compares or orders them. Every entry it adds stays in the table, those of
+the named parameters of a declaration checked for its default arguments included, so no ID a stored
+tree holds is ever given again. `Formal/Entities.lean` proves the generic table lemmas of the table of
+variables, that the definition of a static data member whose key `find?` found gets that entry's
+variable and adds no entry (`vars_static_def`), and that two `local` keys of distinct events are
+distinct entries (`vars_local_ne`). The table is printed after the table of functions (`events` mode),
+and both implementations must print the same (`tests/run/events.sh`).
+
+## 4. Types and expressions: three relations
+
+```
+=_T    type identity                     [temp.type]         decidable, by interning
+~_S    signature equivalence             [temp.over.link]/5  decidable, on as-written trees
+~_F    functional equivalence            [temp.over.link]/5  undecidable
+```
+
+**[D]** `~_S` compares template parameters by depth and index, dependent names
+by name only, and never equates two lambda-expressions.
+
+**[D]** `~_S` is a subset of `~_F`. A program whose meaning depends on a pair in
+`~_F` minus `~_S` is ill-formed, no diagnostic required ([temp.over.link]/7).
+This cannot be detected.
+
+**[D]** `=_T` does not determine substitution. `void_t<typename T::foo>` is `=_T`
+to `void`, yet substituting `T = int` must fail ([temp.alias]/3). So:
+
+```
+subst(θ, x) is defined on the as-written tree of x, never on canon(x),
+whenever x is instantiation-dependent.
+```
+
+**[I]** Instantiation-dependent is the Itanium ABI's term: type-dependent, or
+value-dependent, or having a subexpression that is. We extend it to anything
+naming a template parameter or templated entity.
+
+## 5. Queries and when a result may be reused
+
+A query is a function `q(a, C, S)`. Let `R(q, a, C, S)` be the set of
+**reads** it performs: each evaluation of `precedes`, `reach`, `adl_vis`,
+`complete`, each read (or observed absence) of an event, and each use of
+`σ`, `α`, `τ`.
+
+**Lemma Q1 (tracked reuse) (proved, `Formal/Reuse.lean`).** If the implementation of `q` consults `S` and `C`
+only through reads, and every read in `R(q, a, C, S)` returns the same answer in
+`(C', S')`, then `q(a, C', S') = q(a, C, S)`. Proof obligation: the
+"only through reads" discipline, enforced by the query interface.
+
+In the reference the discipline holds by construction for a query written in `Cxx.Query`: it is
+a tree of reads, so it can consult the state no other way, and the lemma is proved about that
+type. The language subset's name lookup, `classify`, is such a query; its reads are those of the
+schema (`Read` in `Events.lean`): the declarations of a name in a scope, the members of a name a
+class declares, and what is known of a class. A read's answer is the events that answer it
+(`Read.matches`), so an appended event that answers none of the recorded reads leaves the
+classification unchanged, given the same σ, α and kind of lookup (`classify_reuse`, proved in
+`Formal/Lookup.lean`, with `memo_valid` for a remembered answer). C++ has no such guarantee by
+construction; its reads are recorded by hand, and `--check-reuse` tests them (DESIGN.md,
+"Query reuse").
+
+Reuse categories:
+
+| Category | Condition | Why it is sound |
+|---|---|---|
+| Tracked | the hypothesis of Q1 | Q1 |
+| Sealed | every point of `Π` is sealed | no read can change; special case of Q1 |
+| Point-free | the query is `~_S` | definition does not mention `C` or `S` |
+| Licensed | see below | a differing answer makes the program ill-formed, no diagnostic required |
+| Definitional | see below | the answer is a fact about the entity, read through `reach` |
+
+**Sealed.** **[I]** A specialization is *pending* if it has been referenced and
+neither instantiated nor found to have no definition in the unit. A point `p` is
+sealed when the namespace-scope declaration containing `p` and its deferred
+complete-class contexts are finished and no pending specialization has a point
+at or before `p`. All points of a finished unit are sealed.
+
+**Licensed.** **[D]**
+
+```
+[temp.point]/7          meaning of a function, member function or static data member
+                        specialization at two of its points of instantiation
+[temp.constr.atomic]/3  sat(atom, args) at two points of the program
+```
+
+**Definitional.** **[I]** Only a successful computation commits. Each kind has
+one canonical context:
+
+```
+class specialization definition         its point of instantiation ([temp.point]/7: one per unit)
+variable (template specialization) value  its initializing declaration
+deduced return type                     the function definition
+defaulted function deleted / noexcept   the class completion context
+```
+
+"Not yet available" is an ordinary point-dependent answer and falls under
+Tracked. A variable's type is a property of each declaration
+([basic.link]/11: array bounds may differ), not of the entity. A second
+definitional event for one entity, arriving through another import, is compared
+under [basic.def.odr] and dropped.
+
+**[I]** The draft gives variable template specializations no point of
+instantiation, and gives no context for an instantiation needed before its
+point ([lex.phases]/1, phase 7, note). Policy: both use the context of the
+point of need, and the result is definitional.
+
+## 6. Substitution failure
+
+**[D]** [temp.deduct.general]/8, [expr.prim.req.general]/5,
+[temp.constr.atomic]/3. Let the substitution transform maintain a stack
+`w in {T, B}*`:
+
+```
+push T   entering deduction substitution, or substitution into a requirement or atomic constraint
+push B   entering a lambda body, a separately instantiated construct ([temp.decls.general]/3),
+         or the implicit instantiation of any definition (class, function, variable)
+no push  alias template, default template argument, deduction guide, concept-id
+```
+
+A failure `f` raised with stack `w`:
+
+```
+absorbed(f, w) iff kind(f) != hard and w is nonempty and top(w) = T
+```
+
+Otherwise the program is ill-formed. `hard` covers an atomic constraint whose
+substituted expression is not a `bool` constant expression, and anything
+detected under a no-diagnostic-required rule.
+
+Overload viability is not a failure. Access and deletedness are checked on the
+selected function only ([basic.lookup.general]/1, [over.best.ics.general]/2).
+
+## 7. Overload resolution
+
+**[D]** [over.match.best.general]/2. For viable candidates `F`, `G`:
+
+```
+nw(F, G) iff for all i. ICS_i(F) is not worse than ICS_i(G)
+r_1 ... r_13    the tie-breakers of /2, in order (r_1: some ICS_j(F) better than ICS_j(G))
+```
+
+**[I]** The draft says "or, if not that". Read literally, `F` can be better
+than `G` by `r_4` while `G` is better than `F` by `r_8`. We read the ladder as
+lexicographic, as the implementations do:
+
+```
+F > G iff nw(F, G) and exists k. r_k(F, G) and for all j < k. not r_j(F, G) and not r_j(G, F)
+```
+
+**Lemma O1 (proved, `Formal/Overload.lean`).** Under this reading `>` is
+asymmetric, provided no single rule favours both of two mutually not-worse
+candidates. Rule `r_1` meets that condition (proved); for `r_2` to `r_13` it is
+read off the draft's wording.
+
+**Fact O2.** `>` is not transitive. That the lexicographic ladder permits a
+cycle even when every rule is asymmetric is proved (`Formal/Overload.lean`).
+The C++ instance: verified with Apple clang 21, each pair below has a winner and the three
+together are ambiguous.
+
+```cpp
+struct A{}; struct B:A{}; struct X{}; struct C:B,X{}; struct S{};
+bool operator==(S, X*);                           // F1, viable only reversed
+template<class T = void> bool operator==(B*, S);  // F2
+bool operator==(A*, S);                           // F3
+void t(C* p, S s) { p == s; }   // F1 > F2, F2 > F3, F3 > F1
+```
+
+**[D]** /3: `best(V) = F` if `F` is the unique element with `F > G` for every
+other `G` in `V`; otherwise the call is ill-formed.
+
+**Lemma O3 (proved, `Formal/Overload.lean`).** Given O1, this algorithm computes `best(V)` in at most `2|V|`
+comparisons: one pass keeping a champion `W` (replace `W` by `G` when
+`G > W`), then check `W > G` for every other `G`. No ordering property beyond
+asymmetry is used. Candidates are distinct elements of `V` keyed by (entity,
+rewritten, reversed, found-through declaration).
+
+**[D]** [over.ics.rank]. Implicit conversion sequences are values (`formal/Cxx/Sema/Overload.lean`,
+mirrored by `src/lang/overload.h`): a standard conversion sequence is the type after the Lvalue
+Transformation, its conversions in canonical order, each with the types it converts from and to,
+and the reference binding it includes; a user-defined one adds the constructor (or the aggregate
+initialization of a class) and has its second standard conversion sequence. Each rule of /3.2 and
+/4 is one function, and comparison is a value `better | worse | same`. Two more forms: the ambiguous
+conversion sequence of an argument that several user-defined conversions convert, none of them best
+([over.best.ics.general]/12), which ranks as a user-defined sequence indistinguishable from any
+other and makes the call ill-formed if its function is selected; and the sequence for the implicit
+object parameter of a static member function, a standard conversion sequence neither better nor
+worse than any other (/7). `compare_flip` covers both.
+
+**[I]** The rules of /3.2 are joined by "or, if not that", like the tie-breakers of
+[over.match.best.general]/2, and are read the same way: the first rule that favours one of the two
+sequences decides. A pair that one rule would favour both ways is indistinguishable, which the
+rules never produce.
+
+**Lemma O4 (proved, `Formal/Overload.lean`).** Comparing two sequences the other way round gives
+the converse (`compare_flip`), so the comparison of viable functions by /2.1 is asymmetric
+(`betterFunction_asymm`), and by O3 the reference's tournament (`Cxx.Overload.best`, the
+definition semantic analysis runs) returns exactly the viable function better than every other,
+when there is one (`select_correct`).
+
+## 8. Constraints
+
+**[D]** [temp.constr.normal], [temp.constr.atomic], [temp.constr.order].
+
+```
+K ::= K /\ K | K \/ K | Atom(E, m) | Fold(K, op) | ConceptDependent        no negation
+N(E1 && E2) = N(E1) /\ N(E2)        N(E1 || E2) = N(E1) \/ N(E2)        N((E)) = N(E)
+N(C<A...>)  = N(body of C) with each parameter mapping composed with A...
+N(E)        = Atom(E, identity)     otherwise
+
+Atom(E1, m1) = Atom(E2, m2) iff E1 and E2 are the same appearance of the same expression
+                                and the targets of m1 and m2 are equivalent     [temp.constr.atomic]/2
+a <= b  on clause elements:  atoms: a = b
+                             folds: same op, compatible packs, pattern(a) subsumes pattern(b)
+
+P subsumes Q iff for all Pi in DNF(P). for all Qj in CNF(Q). exists a in Pi, b in Qj. a <= b
+```
+
+**Lemma C1 (proved, `Formal/Constraints.lean`, without fold expanded constraints).** With atoms as propositional variables ordered by `<=`,
+`P subsumes Q` iff `P` entails `Q`. Both sides are monotone formulas.
+
+**Consequences.**
+- Subsumption is a preorder, not a partial order: `A /\ B` and `B /\ A` subsume
+  each other (both proved). "More constrained" is its strict part.
+- Entailment can be decided clause by clause without building both normal
+  forms. Deciding entailment between monotone formulas is coNP-hard in general
+  (stated from memory, no source), so a policy limit is unavoidable.
+
+**[D]** `sat(Atom(E, m), args)`: substitute `args` through `m` into `E`. A
+substitution failure gives false; the result must be a `bool` constant
+expression, else the program is ill-formed. The value must be the same at every
+point of the program (licensed, section 5).
+
+## 9. Abstract machine
+
+### 9.1 State
+
+```
+Mode    = { ref, const-mce, const-other }        mce = manifestly constant-evaluated  [expr.const]
+Alloc   = (id, size, align, kind, live, readable-in-this-evaluation, addr?)
+Bit     = (state, payload)     state in {init, indet, err}                   [basic.indet]
+                               payload in {0, 1} u PtrFrag(pointer, k) u ReflFrag(reflection, k)
+Mem     = Alloc.id -> Bit*
+ObjMap  = Alloc.id -> forest of (type, extent, cstate, active member?, dynamic type?)
+
+Ptr     = null | fn(f)
+        | obj(a or unk(type), path, offset, past-the-end)                    [basic.compound]/3
+        | amb(finite set of obj pointers sharing one address)
+MemPtr  = null | (member, derived-to-base path)                              [expr.eq]/5
+```
+
+`unk(type)` is the unspecified object a reference binds to when it is not usable
+in constant expressions ([expr.const.core]). `err` bits carry a concrete
+payload; `indet` bits do not.
+
+**[P]** `cstate` is Ramananandro's construction-state chain:
+
+```
+Unconstructed < StartedConstructing < BasesConstructed < Constructed
+             < StartedDestructing < DestructingBases < Destructed
+lifetime(o) = the states where cstate(o) = Constructed
+```
+
+with his invariants (a subobject's lifetime contains its enclosing object's;
+destruction order reverses construction order) as checks. Not yet compared by
+us against [class.cdtor].
+
+### 9.2 Constant evaluation
+
+**[D]** [expr.const.core]/2: `E` is a core constant expression unless its
+evaluation in the abstract machine performs one of a list of operations. Each
+list entry is one check. Undefined or erroneous behavior is a single entry;
+the others restrict defined operations (for example `reinterpret_cast`, a
+comparison whose result is unspecified, an allocation not freed within `E`).
+
+`std::is_constant_evaluated()` is true iff `Mode = const-mce`. The third mode
+exists because trial evaluations (narrowing checks, value-dependence) are not
+manifestly constant-evaluated.
+
+### 9.3 Nondeterminism in reference mode
+
+A **chooser** `ρ` resolves every unspecified choice. It assigns each allocation
+an address at creation, with distinct live allocations not overlapping. Pointer
+comparisons whose result is unspecified are computed from those addresses, so
+repeated comparisons agree ([expr.eq]/3). It also orders the evaluations the draft leaves
+unsequenced or indeterminately sequenced; in the language subset that part of `ρ` is the
+policy's order, which semantic analysis writes into the typed tree (section 14). `e_ρ` is the
+resulting execution, and `e_ρ` is in `Exec(M_π, P, i)`.
+
+### 9.4 Angelic rules
+
+**[D]** [intro.object]/13 (implicit object creation) and
+[expr.reinterpret.cast]/5 (integer to pointer): the result is an unspecified
+choice among those "that would result in the program having defined behavior";
+if none exists the behavior is undefined.
+
+Let `G` be the set of all choices and `ok(g)` mean the rest of the execution is
+defined under choice `g`. The draft's rule is: pick any `g` with `ok(g)`; UB iff
+no such `g`.
+
+**[I]** Operational approximation, after PNVI-ae-udi **[P]** generalized to any
+number of candidates:
+
+```
+state: a candidate set K, initially K_0 superset of { g | ok(g) }
+each later operation o:  K := { g in K | o is defined under g }
+report UB when K = {}
+K_0 for integer-to-pointer = obj pointers into exposed live allocations at that address
+exposure: any pointer-to-integer conversion, and any integer read of pointer fragments
+```
+
+**Lemma A1 (no false reports) (proved, `Formal/Angelic.lean`).** If `K_0` contains every `g` with `ok(g)`, then
+`K = {}` implies no `g` satisfies `ok(g)`.
+
+**Not claimed.** Completeness: `K != {}` at the end does not imply some single
+`g` is consistent with every operation jointly when operations constrain
+different choices at once, and `K` is capped by a policy limit. Missed
+undefined behavior is possible.
+
+### 9.5 What the reference executor establishes
+
+```
+defined(P, i, ρ)  iff the executor reports no UB on e_ρ
+```
+
+- By A1 and section 1, a UB report means `UB(e_ρ) != {}` for that `ρ`.
+- `defined(P, i, ρ)` does not imply `UB(e_ρ) = {}`.
+- Test oracle: if `obs(e_ρ)` is the same for all sampled `ρ` and all are
+  `defined`, compiled output differing from it is evidence of a miscompilation.
+  It is not proof: an unsampled `ρ` may differ.
+
+Threads are out of scope. **[P]** The model to adopt would be RC11; the draft
+has no normative rule against out-of-thin-air values ([atomics.order]).
+
+## 10. Record layout
+
+**[P]** The target layer's layout must satisfy the 26 soundness conditions of
+Ramananandro, Dos Reis and Leroy (sizes, field separation, alignment, dynamic
+type data, identity of empty subobjects). They become the generated invariant
+checker for layout. Their model omits bit-fields, unions and virtual primary
+bases; those need conditions of our own.
+
+## 11. Class member lookup
+
+**[D]** [class.member.lookup]: `S(N, C)` is a pair (declaration set, subobject
+set), computed by merging the direct bases' results. The published models
+(Wasserrab et al.) define lookup as the least subobject under dominance. The
+draft is strictly more permissive when the same declarations are reached
+through several subobjects, so we implement the draft's merge.
+
+## 12. Preprocessor
+
+The executable definition is `formal/Cxx/PP/` (phases 1 to 4 of [lex.phases]).
+File access is an abstract interface, so the result is a pure function of the
+dialect, the files, the search list, the predefined macros and the feature-test
+answers.
+
+```
+preprocess : Dialect -> Inputs -> Tokens + Error
+```
+
+`Dialect.standard` is the draft read strictly. Each way a compiler departs
+from it is a switch of the dialect with an entry in the catalogue
+(`formal/Cxx/Dialect.lean`); none is repeated here.
+
+Interpretations that hold in every dialect, because the draft leaves the point
+open and the compilers we can run agree:
+
+- **[I]** Rescanning uses Prosser's hide sets: an object-like macro `T` adds
+  `T` to the hide set of its replacement; a function-like one uses the
+  intersection of the hide sets of its name and closing parenthesis, plus `T`;
+  `##` intersects. [cpp.rescan]/3 leaves the nested case unspecified.
+- **[I]** A directive or the end of a file ends a run of text lines. A
+  function-like macro name followed by either and then `(` is not an invocation.
+- **[I]** `intmax_t` is 64 bits; plain `char` and `wchar_t` are signed.
+- **[I]** A quoted `#include` searches the including file's directory, then the
+  search list; the angled form searches the list only ([cpp.include]/2, /3
+  leave both implementation-defined).
+- **[I]** Any non-ASCII character is accepted in an identifier; the tables of
+  [lex.name] are not checked yet. This is a gap of the reference, not a
+  dialect.
+
+Not covered, and rejected explicitly in every dialect: `#embed`, `import` and
+`module` directives, `#line`, universal character names, and predefined macros
+other than `__FILE__` and `__LINE__` that are not supplied as input.
+
+## 13. Tokens and literals
+
+The executable definition is `formal/Cxx/Lex/` (phases 5 and 6 of [lex.phases]).
+
+```
+convert : Target -> Dialect -> pp-tokens -> tokens + Error
+```
+
+- **[D]** An integer-literal has the first type of its list in [lex.icon]/3 that
+  can represent its value; if none can, the program is ill-formed ([lex.icon]/4).
+- **[D]** A floating-point-literal has an exact scaled value `s * 10^e` or
+  `s * 2^e` ([lex.fcon]/3), kept as a fraction of naturals. Its value is that
+  number if representable, else a neighbour chosen in an implementation-defined
+  way ([lex.fcon]/4).
+- **[I]** That choice is round to nearest, ties to even. `roundFloat` computes
+  it exactly on the fraction, so no host floating point is involved.
+- **[D]** A numeric escape contributes one code unit; out of range is
+  ill-formed, except that without a prefix or with `L` a value that fits the
+  unsigned counterpart wraps ([lex.ccon]/3, [lex.string]/10).
+- **[I]** Target policy (`formal/Cxx/Target.lean`): LP64, plain `char` and
+  `wchar_t` signed, `wchar_t` 32 bits, `long double` in the format of `double`.
+  The ordinary literal encoding is UTF-8 and the wide one is UTF-32.
+
+Not covered: named universal characters (`\N{...}`), universal character names
+outside literals, and the conditionally-supported floating suffixes (`f16` and
+the like).
+
+## 14. The language subset
+
+`formal/Cxx/Syntax`, `Sema` and `Eval` define a first end-to-end slice of
+phase 7 and of execution:
+
+```
+parse : tokens -> syntax tree + Error                      [expr], [stmt], [dcl.decl]
+elab  : Target -> syntax tree -> typed program + Error     name lookup, types, conversions
+run   : Target -> typed program -> exit value | Stop
+Stop  = undefined(rule) | erroneous(rule) | unspecified(rule) | limit
+Error = ill-formed(message) | not in the reference yet(message)
+```
+
+- **[D]** A translation that fails is either ill-formed or uses a construct the subset does not
+  model. The second is never reported as the first: every such rejection contains the phrase
+  `not in the reference yet` (`isNotYet` in `formal/Cxx/Syntax/Ast.lean`, mirrored in
+  `src/lang/lang.h`), and the drivers print the outcome `not in the reference yet: ...` for it.
+  `tests/run` expects that outcome only of programs the compilers accept.
+- **[D]** A construct outside the subset is recognized by how it starts, so that it stops as not
+  in the reference yet instead of failing as something else and being called ill-formed. That
+  covers:
+  - namespace definitions, aliases and using-directives, and `::x`;
+  - templates and concepts;
+  - operator functions other than the assignment operator, and conversion functions;
+  - lambda-expressions: a lambda-introducer followed by what can follow one, so `{[1] = 2}`
+    stays ill-formed;
+  - attributes, and static_assert-, asm- and export-declarations;
+  - the decl-specifiers of `laterSpecifiers`, which make a statement a declaration;
+  - rvalue references;
+  - noexcept-specifiers, trailing return types and deleted functions that are not members;
+  - `if constexpr`, conditions that declare a variable, init-statements of `if` and `switch`,
+    range-based `for`, and labels;
+  - `sizeof...`, and an array type in a type-id.
+
+  Before, most of these were reported ill-formed, `namespace N { ... }` as an invalid
+  combination of type specifiers.
+- **[I]** [expr.cond]/2: two operands of type void, which give a prvalue of type void, are not in
+  the reference yet; one alone is ill-formed, since the throw-expression that would make it valid
+  is not accepted yet. Before, both were reported ill-formed.
+
+Covered: integer types and `bool`, the standard floating-point types,
+enumerations, pointers, arrays and lvalue references, classes with non-static
+data members, non-static member functions, constructors, destructors,
+assignment operators, static members, nested classes and member types,
+bit-fields and unions, anonymous ones included, single non-virtual inheritance (base class
+subobjects, layout, aggregates, member lookup and access through bases), type aliases, braced
+and designated initializers,
+string literals, variables with static or automatic storage, functions, overloaded functions that
+are not members and their default arguments, all statements
+except `goto`, and every expression operator on those types.
+
+- **[D]** One arithmetic kernel (`IntArith`) defines each integer operation as
+  a value or the rule that makes it undefined. Execution and constant
+  evaluation both use it, so an expression is constant exactly when evaluating
+  it performs no undefined operation and reads no non-constant variable
+  ([expr.const.core]).
+- **[D]** `switch` transfers control to the matching case label, else to
+  `default`, else past the statement ([stmt.switch]/5); labels may sit inside
+  nested statements but belong to the innermost switch ([stmt.switch]/4). A
+  jump to a label must not bypass an initialization ([stmt.dcl]/2).
+- **[D]** Each full-expression records the scalars it reads and writes. Where
+  the draft leaves two operands unsequenced, a write in one that meets a read
+  or write of the same scalar in the other is undefined ([intro.execution]/10).
+  Operands the draft sequences are evaluated in that order without the check
+  ([expr.shift]/4, [expr.sub]/1, [expr.assign]/1), and the accesses of a called
+  function's body do not count ([intro.execution]/12). The check does not depend on which
+  operand is evaluated first, so it holds under either order of the policy (below); the
+  probes `ub-unsequenced*`, `order-unsequenced-*` run under both.
+- **[D]** An initializer is elaborated to a list of (scalar, value) writes in
+  element order ([dcl.init.aggr]/8), after zeroing the object when the
+  initializer is a braced list or a string ([dcl.init.aggr]/6,
+  [dcl.init.string]/3). With braces elided, each clause appertains to the next
+  element that is a scalar, or to a whole subarray when the clause is braced
+  or is a string literal for a character array ([dcl.init.aggr]/15). The
+  bound of an array declared without one is the number of elements the
+  clauses initialize ([dcl.init.aggr]/11), which for elements of class type
+  depends on the types of the expressions (/15, below).
+- **[D]** In a braced initializer a narrowing conversion is ill-formed unless
+  the source is a constant that fits ([dcl.init.list]/7). `std::nullptr_t`
+  becomes `bool` only in a direct-initialization ([dcl.init.general]/15),
+  which includes contextual conversion ([conv.general]/4).
+- **[D]** A reference is a scalar holding a pointer to its referent; naming it
+  is indirection through that pointer, so the expression has the referenced
+  type ([expr.type]/1). It binds to an lvalue of a reference-compatible type,
+  else, if it refers to a const type, to a temporary holding the converted
+  value ([dcl.init.ref]/5).
+- **[D]** A temporary is an object destroyed as the last step of its
+  full-expression ([class.temporary]/4), those of one full-expression in the reverse order of
+  the completion of their initialization (/11): a temporary whose initializer creates another
+  temporary is destroyed before that one. The machine used to list a temporary when it was
+  created, so it destroyed the temporary of `make('a')` before that of `T(make('a').c + 1)`
+  (`dtor-temporaries-nested.cpp`). One bound to a reference variable is
+  instead declared just before the reference, an object with an ID of its own (`TempId`, not a
+  variable: section 3), so it lives exactly as long ([class.temporary]/6). Use after destruction is undefined
+  ([basic.life]) and the machine stops. A `return` that binds the returned
+  reference to a temporary is ill-formed ([stmt.return]/6).
+- **[D]** An enumeration is a distinct type, an entity whose ID the parser decides from the key of its
+  enum-specifier (section 3: its name and target scope, or for an unnamed one its first event), with
+  an underlying type and a range of values. Fixed
+  underlying type: the values of that type. Otherwise the values of the
+  narrowest bit-field holding every enumerator ([dcl.enum]/8), and a
+  conversion of a value outside that range is undefined
+  ([expr.static.cast]/8). Before the closing brace an enumerator has the type
+  [dcl.enum]/5 gives it, afterwards the enumeration's.
+- **[D]** An unscoped enumeration promotes to the first of `int`, `unsigned
+  int`, `long`, `unsigned long`, `long long`, `unsigned long long` holding its
+  range, or to the promoted fixed underlying type ([conv.prom]/3, /4). A
+  scoped one converts only by a cast. Two different enumeration types do not
+  meet in an operator that applies the usual arithmetic conversions
+  ([expr.arith.conv]/1).
+- **[I]** The underlying type that is not fixed is implementation-defined
+  ([dcl.enum]/7): the first of `unsigned int`, `unsigned long`, `unsigned long
+  long` holding every value, or of `int`, `long`, `long long` if one is
+  negative, as Clang and GCC choose.
+- **[I]** Narrowing is also ill-formed for an element of an array initialized
+  from an expression clause. The example in [dcl.init.list]/3
+  (`int ai[] = { 1, 2.0 }` is an error) and the note in [dcl.init.general]/15
+  say so, but [dcl.init.aggr]/5 only says the element is copy-initialized
+  from the clause. Candidate Core issue; Clang and GCC both diagnose it.
+
+- **[I]** A function declared with C language linkage ([dcl.link]) and not
+  defined is an external function. The machine models exactly one, `putchar`,
+  whose output is the program's observable behavior ([intro.abstract]/8); a
+  program using any other does not run.
+- **[I]** Equal string literals share one object; [lex.string]/9 leaves that
+  unspecified.
+
+- **[D]** Operands are converted as [conv.prom], [conv.integral] and
+  [expr.arith.conv] say; `convertInt` is the unique value congruent modulo
+  `2^N` ([conv.integral]/3).
+- **[D]** Signed arithmetic whose result is not representable is undefined
+  ([expr.pre]/4); the machine stops with that rule. Likewise division by zero
+  ([expr.mul]/4), an out-of-range shift count ([expr.shift]/1), indirection
+  through a null or past-the-end pointer ([expr.unary.op]/1), pointer
+  arithmetic outside an array ([expr.add]/4), use of an object outside its
+  lifetime ([basic.life]), and flowing off the end of a value-returning
+  function ([stmt.return]/4).
+- **[D]** Reading an object that was never given a value is erroneous
+  behavior for automatic storage ([basic.indet]/2); the machine stops and
+  says so, as [intro.abstract]/6 permits.
+- **[D]** A pointer value is null, an element of an array or one past it, or
+  a non-element object or one past it ([basic.compound]/3); a non-element
+  object counts as an array of one for pointer arithmetic.
+
+Floating point (`formal/Cxx/Sema/FloatArith.lean`, shared by execution and
+constant evaluation like `IntArith`):
+
+- **[D]** `float`, `double` and `long double` are distinct types whatever their
+  formats, with floating-point conversion ranks in that order ([conv.rank]/2).
+  A value is held as its encoding in its type's format, in one cell
+  (section 9.1: memory is bits).
+- **[I]** Target policy ([basic.fundamental]/12, implementation-defined):
+  `float` is binary32, `double` binary64, `long double` the target's format
+  (binary64 here). The operations are those of ISO/IEC 60559, each correctly
+  rounded to nearest, ties to even: the exact result is computed as a fraction
+  of naturals and rounded once, by the function that rounds literals. No result
+  is kept in greater precision or range, which [expr.pre]/6 allows; compilers
+  that contract `a * b + c` into one fused operation (Clang does by default on
+  targets with a fused multiply-add, such as arm64)
+  may therefore differ from the reference without either being wrong, so the
+  tests avoid such expressions where contraction changes the result.
+- **[I]** The implementation-defined choice for an inexact conversion is the
+  nearest value, ties to even ([conv.double]/2, [conv.fpint]/2,
+  [expr.static.cast]/9). An invalid operation gives the positive quiet NaN
+  without payload, and a NaN operand gives itself, made quiet; nothing in the
+  subset can observe a NaN's sign or payload, or the sign of a zero, without
+  undefined behavior.
+- **[D]** Since these formats have infinities, every real number is in the range
+  of representable values ([basic.fundamental]/13 and its note). An arithmetic
+  expression on floating operands that overflows therefore rounds to an
+  infinity and is defined, as are operations on infinities and NaNs
+  ([expr.pre]/4); the only undefined arithmetic is division by zero
+  ([expr.mul]/4), by a zero of either sign and whatever the dividend.
+- **[D]** A conversion to an integer type truncates and is undefined if the
+  truncated value is not representable ([conv.fpint]/1); there is no reduction
+  modulo `2^N`. **[I]** An infinity or a NaN has no truncated value, so its
+  conversion to an integer type is undefined too.
+- **[I]** In [conv.double]/2 and [expr.static.cast]/9, a finite value beyond the
+  destination's largest finite value lies between that value and an infinity,
+  both values of the destination, so the conversion is defined and can give the
+  infinity; the "otherwise undefined" case never arises between these formats.
+  This is the reading [basic.fundamental]/13 supports; Clang and GCC both accept
+  `(float)1e300` in a constant expression.
+- **[D]** [expr.arith.conv]/1: with a floating operand, the common type is the
+  floating type of greater rank; an operand of enumeration type with one of
+  floating-point type is ill-formed. Floating operands are not promoted by the
+  unary operators ([expr.unary.op]/7, /8); `%`, `~`, shifts and the bitwise
+  operators require integral operands.
+- **[D]** [expr.const.core]/2: an arithmetic expression is not a core constant
+  expression if its operands are finite and its result is not, if an operand
+  is a signaling NaN, or if no operand is a NaN and the result is. The result
+  is the rounded value of the type (the example in [expr.pre]/4). Conversions
+  are not arithmetic expressions, so `(float)1e300` is constant.
+- **[D]** Narrowing ([dcl.init.list]/7): floating to integer always, even from a
+  constant; floating to a lower rank unless the source is constant and a finite
+  value stays finite; integer to floating unless the source is constant and
+  converts back to its value. A `const double` is not usable in constant
+  expressions ([expr.const.init]/6), so it is not a constant source.
+
+Overloading of functions that are not members (S3: the declarations in `elabDecl`, the call of a
+name and `stdSteps`, `icsValue`, `icsRef`, `icsList` in `formal/Cxx/Sema/Elab.lean`; the ranking
+and the tournament in `formal/Cxx/Sema/Overload.lean`, section 7):
+
+- **[D]** Declarations ([basic.scope.scope]/4, [basic.link]/8, /11): two declarations of functions
+  with one name correspond if they have the same parameter-type-list, the parameters' types without
+  top-level qualification ([dcl.fct]/5), and in the namespace scope they declare the same function,
+  which they must give the same type: overloads that differ only in their return types are
+  ill-formed. Other parameter-type-lists declare overloads. A function is defined once
+  ([basic.def.odr]/2). Two declarations with C language linkage declare one function
+  ([dcl.link]/7), so different types are ill-formed ([basic.link]/11); a redeclaration keeps the
+  linkage of the first declaration, and one that gives C language linkage to a function first
+  declared without it is ill-formed ([dcl.link]/6). Each overload is a function of the table of functions (section 3), decided
+  from the declaration's key, and a call carries the ID of the one overload resolution selects.
+- **[D]** Default arguments ([dcl.fct.default]): an initializer-clause after `=` in a parameter of a
+  function that is not a member, parsed with the parameters before it in scope ([basic.scope.param]).
+  It is checked where it appears as the copy-initialization of a variable of the parameter's type
+  (/5), so its names are bound there (the example of /5); a parameter appears in it only as an
+  unevaluated operand (/9). A later declaration in the same scope adds default arguments, none
+  twice, even with the same value (/4, [basic.def.odr]/2); after a parameter with one, every
+  parameter has one, from this or an earlier declaration (/4). It is evaluated at each call without
+  an argument for its parameter (/9), as an argument of the call.
+- **[D]** A call of a name that lookup finds as functions ([over.call.func]/3): the candidates are the
+  functions of that name declared before the call; a block-scope variable hides them. A candidate is
+  viable if it has as many parameters as arguments, or more with default arguments for the rest
+  ([over.match.viable]/2; the subset's functions all have the namespace scope as their host scope),
+  and each argument has an implicit conversion sequence (/4). The best viable function is better than
+  every other ([over.match.best.general]/2, /3), found by the tournament of section 7; no viable
+  function, or no best one, is ill-formed. The selected function's arguments are then converted, and
+  that conversion is where an inaccessible base, a deleted or inaccessible constructor, a bit-field
+  bound to a reference to non-const, a narrowing in a list, or an explicit constructor chosen in
+  copy-list-initialization makes the call ill-formed ([over.best.ics.general]/2, note;
+  [over.ics.ref]/4; [over.match.list]/1, note).
+- **[D]** The implicit conversion sequences ([over.best.ics]): for a parameter not of reference type,
+  the identity, or a derived-to-base Conversion for a class, or a user-defined conversion by a
+  converting constructor ([over.match.copy], its argument by standard conversions only,
+  [over.best.ics.general]/4), also from an argument of another class (before S4 that formed no
+  sequence, so `f(a)` with `f(B)` and `B(const A&)` was called ill-formed), or the standard conversions of [over.ics.scs] in canonical order: the
+  integral promotions (a converted bit-field by [conv.prom]/5, an enumeration with a fixed
+  underlying type to it or to its promoted type, /4), the floating-point promotion, the integral,
+  floating-point and floating-integral conversions, the pointer conversions (null, to `void*`, to a
+  base class, each followed by a qualification conversion where the qualification grows), the null
+  member pointer conversion, the boolean conversions and the qualification conversions. For a
+  reference ([over.ics.ref]): bound directly to a reference-compatible lvalue, or rvalue for a
+  reference to const, the identity, a derived-to-base Conversion or a qualification conversion;
+  otherwise, for a reference to const, the sequence to the referenced type for a temporary. For a
+  braced-init-list ([over.ics.list]): to an aggregate from one element of its class (/3), to a class
+  that is not an aggregate by the constructor [over.match.list] chooses (/7), to an aggregate that
+  the list can initialize (/2, /8), to a reference as [dcl.init.list]/3.9 and /3.10 bind it (/9), and
+  to a scalar from one element or from `{}` (/10).
+- **[D]** [conv.qual]/3 for every level of a pointer: `int**` converts to `const int* const*`, and a
+  reference to `const int* const` binds to an `int*` lvalue directly ([dcl.init.ref]/4). Before S3
+  only the first level was compared, so these well-formed programs were called ill-formed.
+- **[I]** Whether a braced-init-list can initialize an aggregate ([over.ics.list]/2, /8) is decided
+  by trying the aggregate initialization, with narrowing ignored (the examples of /8 and /10 make
+  the narrowing an error of the selected call) and with designators taken in declaration order
+  where each names a member (/2, note); any other error makes the candidate not viable.
+- **[I]** [conv.prom]/5 is read as it stands: a converted bit-field promotes, so `long x : 3` converts
+  to `int` by a promotion, better than to `long long`. The note in [over.best.ics.general]/2 says
+  that whether the argument is a bit-field is ignored; candidate Core issue. GCC ranks it as the
+  bit-field's declared type and calls such a call ambiguous (catalogue entry
+  `overload-bit-field-promotion`).
+- **[I]** Argument-dependent lookup ([basic.lookup.argdep]) is not built. In the subset it would add
+  nothing: every class and function belongs to the global namespace and there are no friend
+  declarations, so the associated namespaces hold only the functions declared before the call that
+  ordinary lookup finds, and where a block-scope variable hides them no argument-dependent lookup is
+  performed (/1).
+- **[I]** Not accepted yet: overloading a function with C language linkage ([dcl.link]) or `main`, a
+  default argument of a member function (a complete-class context, [class.mem.general]/7), the
+  composite pointer type of similar pointer types that differ below the first level ([expr.type]/4.6,
+  in comparisons and `?:`: before S3 these were reported ill-formed).
+- **[D]** Since S4 every overload resolution of the subset is this one: calls of functions, of member
+  functions (below), constructors and assignment operators all form the sequences with `stdSteps`,
+  `icsValue`, `icsRef`, `icsList` and `icsObject` and select with `choose`, the tournament of
+  section 7. The partial rankings that constructors and assignment operators had before are gone.
+
+Classes (`formal/Cxx/Sema/Elab.lean`, `elabClass` and the initializers; the
+layout in `formal/Cxx/Sema/Types.lean`):
+
+- **[D]** A class is a distinct type, an entity whose ID the parser decides from the key of its
+  first declaration (section 3: its name and target scope, or for an unnamed one the event of its
+  first declaration). `class-key identifier ;` declares it unless a class of that
+  name is declared in the same scope ([dcl.type.elab]/2); a class-specifier
+  defines the one so declared, else a new one, the key giving the same class as that lookup; its name is declared after its
+  identifier ([basic.scope.pdecl]/3). It is incomplete until the closing
+  brace ([class.mem.general]/11), so no member, object or `sizeof` may have
+  its type there, and a second definition is ill-formed ([basic.def.odr]/2).
+  An elaborated-type-specifier finds only type names ([basic.lookup.elab]/1),
+  so it finds a class hidden by a variable, and must agree in kind
+  ([dcl.type.elab]/7).
+- **[D]** Members are public by default after `struct`, private after `class`
+  ([class.access.general]/3). With no member functions or friends, naming a
+  private or protected member is always ill-formed (/1). A class is an
+  aggregate if every member is public ([dcl.init.aggr]/1), and
+  standard-layout if all members have the same access and none is a
+  reference or of a class that is not standard-layout ([class.prop]/2).
+- **[D]** `E1.E2` designates the member subobject; it is an lvalue if `E1` is
+  one and an xvalue otherwise, a prvalue `E1` being materialized
+  ([expr.ref]/2, /8). Its qualification is the union of the object's and the
+  member's. A reference member gives an lvalue of the referenced type. The
+  subscript of an xvalue array is an xvalue ([expr.sub]/2). An xvalue is not
+  an lvalue for `&`, assignment or a reference to non-const, and binds a
+  reference to const directly ([dcl.init.ref]/5.3).
+- **[D]** List-initialization of a class follows [dcl.init.list]/3: a
+  designated list for an aggregate, one element of the same class (the copy
+  constructor), aggregate initialization, value-initialization for `{}`, and
+  otherwise no constructor matches. In aggregate initialization a clause
+  appertains to an element of class type when the element is not an
+  aggregate, has no elements, or the clause is braced or an expression of the
+  class; otherwise the braces are elided ([dcl.init.aggr]/15). Elements
+  without a clause are copy-initialized from `{}`, which a reference cannot be
+  (/6). Designators name members in non-decreasing order, none twice
+  ([dcl.init.list]/3.1, [dcl.init.general]/20); with no base class a clause
+  without a designator in such a list appertains to nothing
+  ([dcl.init.aggr]/4; base classes below). `.m = e` copy-initializes the member, so an aggregate
+  member is not brace-elided and narrowing is ill-formed (/5).
+- **[D]** Default-initialization calls the implicit default constructor,
+  deleted by a reference member, a const member of a type that is not
+  const-default-constructible, or a member whose own is deleted
+  ([class.default.ctor]/2); a const object needs a const-default-constructible
+  type ([dcl.init.general]/7). `T()` value-initializes: zero, then the default
+  constructor (/8). Assignment of a class calls one of its assignment operators
+  (below). `x = {v}` is `x = t` with `T t = {v}` for a scalar, and initializes
+  the parameter of the assignment operator for a class ([expr.assign]/8).
+- **[D]** The implicit copy constructor and copy assignment copy member by
+  member ([class.copy.ctor]/15, [class.copy.assign]/12), so each scalar is
+  read and one with an erroneous value is erroneous behavior
+  ([basic.indet]/2); an `unsigned char` member carries its erroneous value
+  (the exception of /2), and a `std::nullptr_t` is not read ([conv.lval]/3).
+  Compilers copy the bytes, which erroneous behavior allows.
+- **[D]** A reference bound to a member of a temporary, through member access
+  and subscripts of an array operand, extends the temporary's lifetime
+  ([class.temporary]/6): it becomes an object declared first, with an ID of its own, as for
+  a reference bound to a temporary itself.
+- **[D]** A member access whose object expression designates an object of
+  another type is undefined ([expr.ref]/10), and so is a class copy or an
+  assignment through such a glvalue ([basic.lval]/11). `static_cast` from
+  `void*` yields a pointer to the pointer-interconvertible object of the
+  target type if there is one: a standard-layout class object and its first
+  member, transitively ([expr.static.cast]/12, [basic.compound]/7).
+- **[D]** Pointers into one allocation compare equal when they represent the
+  same address ([expr.eq]/4), computed from the layout, so the end of one
+  member can equal the next. Relational comparison orders elements of one
+  array, a past-the-end pointer as element `n`, and different members of one
+  object or their subobjects by declaration order; equal pointers satisfy `<=`
+  ([expr.rel]/4, /5).
+- **[D]** [class.mem.general]/7: a reference member has the size, alignment
+  and offset of a pointer. **[I]** Target policy, the Itanium C++ ABI as on
+  arm64 Darwin and x86-64 Linux ([basic.align]/1, [expr.sizeof]/2,
+  implementation-defined): a scalar is aligned to its size; members are placed
+  in declaration order, each at the next offset aligned for it; the size is
+  rounded up to the alignment; a class without members has size 1. Bit-fields
+  below.
+- **[D]** A pointer to data member is formed by `&C::m`, not parenthesized
+  ([expr.unary.op]/3, /4), and has the member's type; there is none to a
+  reference member or to void ([dcl.mptr]/4). A null pointer constant converts
+  to the null member pointer value ([conv.mem]/1), which converts to `false`
+  ([conv.bool]); pointers to members compare only for equality ([expr.eq]/5).
+  `E1.*E2` designates the member of the object, an lvalue if `E1` is one and
+  an xvalue otherwise, qualified as for `E1.E2`; `E1` is sequenced before
+  `E2`; a null member pointer value, or an object of another class, is
+  undefined ([expr.mptr.oper]/2 to /6). A non-static data member named
+  without an object is ill-formed except to form a pointer to member or in an
+  unevaluated operand ([expr.prim.id.general]/4). **[I]** Target policy: a
+  pointer to data member has size and alignment 8 (Itanium: a `ptrdiff_t`
+  offset). The machine holds the member's index, and -1 for the null value,
+  which nothing in the subset can observe.
+- **[I]** [stmt.return]/6 uses "temporary expression", which the draft does
+  not define. We read it as a glvalue reached, by the forms of
+  [class.temporary]/6, from a temporary materialized in the operand of the
+  return statement, and apply it to a constituent reference of the returned
+  object as well ([intro.object]/12). Candidate editorial issue.
+- **[I]** [expr.static.cast]/12 makes the pointer value unspecified when the
+  address does not satisfy the target's alignment. An allocation is aligned to
+  its own type; a conversion whose alignment that does not guarantee stops as
+  `unspecified`, like the other unspecified results.
+- **[I]** A scalar glvalue that designates a class or array object would access
+  its object representation. With a character type that is allowed
+  ([basic.lval]/11) but not modelled, and the machine stops at a limit;
+  otherwise it is undefined. Accesses between two scalar types are not
+  checked yet.
+
+Member functions (`formal/Cxx/Sema/Elab.lean`, `elabMethod`; the bodies are
+parsed by `methodBodies` in `formal/Cxx/Syntax/Parser.lean`):
+
+- **[D]** A member function body is a complete-class context
+  ([class.mem.general]/10, /11). The parser keeps it as tokens until the closing
+  brace and then parses it with every member in scope, so a member declared later
+  hides a type of an enclosing scope there; semantic analysis elaborates it at
+  the closing brace too, with the class complete. Names of enclosing scopes are
+  those declared before the class ([basic.lookup.general]/2,
+  [class.member.lookup]/3); for a definition `C::f` outside the class, those
+  declared before it, after the class scope ([basic.scope.class]/1).
+- **[D]** A non-static member named in a member function of its class, unqualified
+  or as `C::m`, is `(*this).m` ([expr.prim.id.general]/2); elsewhere only a data
+  member in an unevaluated operand may be named so (/4). `this` is a prvalue
+  "pointer to cv X" in a member function of X with cv-qualifier-seq cv
+  ([expr.prim.this]/4) and ill-formed elsewhere (/6). A member function is named
+  only as the left operand of a call ([expr.ref]/8).
+- **[D]** A call `E.f(args)` initializes the implicit object parameter, a
+  reference to cv X, with the object expression, a prvalue being materialized
+  ([expr.call]/7, [over.match.funcs.general]/4, /5): a non-const member function
+  is not called for a const object, but is for a prvalue (without a ref-qualifier). The object expression
+  is evaluated before the arguments (/8); the body runs with `this` pointing to
+  the object. Calling it for an object outside its lifetime, or through a
+  glvalue of another class, is undefined ([basic.life]/7, /8, [expr.ref]/10).
+- **[D]** Members, member functions included, can name the private and protected
+  members of their class, of any object of it, and so can local classes of their
+  member functions ([class.access.general]/1, /2). A variable of an enclosing
+  function is not odr-usable in a member function of a local class
+  ([basic.def.odr]/10); in an unevaluated operand it is not odr-used.
+- **[D]** A member is declared once in its class ([class.mem.general]/8), a
+  function and a data member do not share a name ([basic.scope.scope]/6), a
+  definition outside the class must match a declared member
+  ([dcl.meaning.general]/3) and is the only redeclaration allowed there
+  ([class.mem.general]/9), and a function has one definition
+  ([basic.def.odr]/2).
+- **[D]** Overloaded member functions (S4; `checkM` in `elabClass`, the call in `elabExpr`). Two member
+  functions of one name with the same parameter-type-list correspond, and so declare the member twice,
+  unless both are non-static and their object parameters do not correspond
+  ([basic.scope.scope]/3, /4): they differ in cv-qualification, or both have ref-qualifiers and these
+  differ. So `f()` and `f() const` are overloads, and so are `f()` and `f() const &` (their object
+  parameters `X&` and `const X&` differ even after removing the references), while `f()` and
+  `f() &&` conflict, and a static member function conflicts with any non-static one of the same
+  parameter types. GCC accepts the last two pairs as overloads (catalogue entry
+  member-ref-qualifier-correspond). A ref-qualifier (`&`, `&&`, after the cv-qualifier-seq,
+  [dcl.fct]/1) is only on a non-static member function (/11). A definition outside the class names
+  the overload with its parameter-type-list and qualifiers. Each overload is a function of the table
+  (section 3).
+- **[D]** A call of a member function ([over.call.func]/2, /3) is overload resolution among the member
+  functions that lookup finds ([class.member.lookup]: those of the nearest class that declares the
+  name), for an argument list with the implied object argument first: the object expression of a
+  member access, `(*this)` for a name used without one in a member function of the designating class
+  or of a class derived from it, and otherwise a contrived object. The implicit object parameter of a
+  non-static member function is a reference to cv X, an rvalue reference with the ref-qualifier `&&`
+  ([over.match.funcs.general]/4), bound only by standard conversions (`icsObject`,
+  [over.best.ics.general]/9): a derived-to-base Conversion for an object of a derived class, the
+  same for every candidate, so the qualification decides ([over.ics.rank]/3.2.6) and with
+  ref-qualifiers the binding of an rvalue (/3.2.3, which does not apply to an implicit object
+  parameter without one). An rvalue binds one without a ref-qualifier even if it is not const (/5).
+  A static member function's implicit object parameter and the contrived object match anything,
+  neither better nor worse ([over.best.ics.general]/8). Selecting a non-static member function for a
+  contrived object is ill-formed (/3); a static one called by member access evaluates the object
+  expression and discards it ([class.static.general]/1). Access and deletedness are checked on the
+  selected function.
+- **[D]** [basic.def.odr]/12: a function that is odr-used, that is called in a
+  potentially-evaluated expression (/8), has a definition. No diagnostic is
+  required; the reference gives one, found by walking the typed program, so a
+  function that is declared and never called needs none.
+- **[I]** Not accepted yet: virtual member functions, a default argument of a member
+  function, pointers to member functions, and naming a constant of an enclosing function in a
+  member function of a local class, which is not an odr-use where an
+  lvalue-to-rvalue conversion is applied at once ([basic.def.odr]/5) but needs the
+  potential results of an expression, not modelled yet.
+- **[D]** A call, of a function, a member function, a constructor or an assignment operator, and a
+  plan of destruction carry the ID of the function semantic analysis selected (section 3); the
+  machine runs that function's definition (`Program.def?`, which `def?_fn` proves gives only a
+  definition of that function), and finds no function by name. A function without a definition that
+  the machine models, C's `putchar`, is known by its key: the name with C language linkage
+  ([dcl.link]/7). `main` is the function semantic analysis records as it ([basic.start.main]/1).
+
+Default member initializers (`dmiInits` and `elabClass` in
+`formal/Cxx/Sema/Elab.lean`):
+
+- **[D]** A default member initializer is a complete-class context
+  ([class.mem.general]/10): kept as tokens, parsed and elaborated at the closing
+  brace, after the class layout and before the member function bodies, in the
+  class scope, with `this` a prvalue "pointer to X" ([expr.prim.this]/5). `= e`
+  copy-initializes the member, a braced list list-initializes it (narrowing is
+  ill-formed). One that binds a reference member to a temporary, or to a
+  subobject of one, makes ill-formed each use of it ([class.base.init]/13 and
+  its example), not the class.
+- **[D]** It is used wherever the member is initialized without an initializer
+  of its own: by default-initialization through the implicit default
+  constructor ([class.default.ctor]/4, [class.base.init]/9), by aggregate and
+  designated initialization for members without a clause ([dcl.init.aggr]/6),
+  and so by value-initialization after zeroing ([dcl.init.general]/9);
+  recursively for members of class type without one. The initializations
+  happen in declaration order (/8), each with `this` pointing to the object
+  whose member it initializes. A copy copies the member, it does not re-run the
+  initializer.
+- **[D]** A member with a default member initializer does not make the default
+  constructor deleted ([class.default.ctor]/2) and counts toward
+  const-default-constructibility ([dcl.init.general]/7); a class with one is
+  still an aggregate ([dcl.init.aggr]/1).
+- **[I]** Policy for CWG 2335 (DESIGN.md, component 3): a default member
+  initializer of a class is not used before every one of them is elaborated,
+  so one that value-initializes or aggregate-initializes its own class is
+  ill-formed, as [class.mem.general]/12 says for the default constructor and as
+  Clang and GCC do.
+- **[I]** The machine does not track the lifetime of subobjects separately.
+  Reading, in a default member initializer, a member declared later, before its
+  initialization, is undefined ([basic.life]/8); the machine sees its zero when
+  the object was zero-initialized first, and otherwise reports the erroneous
+  value. Either way it does not report undefined behavior, which section 9.5
+  allows.
+
+Constructors (`selectCtor`, `copyFrom`, `classArgs`, `ctorInitsOf` and `elabClass` in
+`formal/Cxx/Sema/Elab.lean`):
+
+- **[D]** A class has the constructors it declares, with `explicit`, `= default`
+  and `= delete` on their first declaration, and those implicitly declared: a
+  default constructor if it declares none ([class.default.ctor]/1), a copy
+  constructor if it declares no copy constructor ([class.copy.ctor]/6): `X(const X&)` if each
+  potentially constructed subobject of a class type M (or array thereof) has a copy constructor
+  whose first parameter is `const M&`, else `X(X&)` (/7; before S8 always `X(const X&)`, deleted
+  where a member could not be copied from a const object). One declared by the program, including a defaulted or
+  deleted one, makes it not an aggregate ([dcl.init.aggr]/1). A constructor
+  taking its own class by value is ill-formed ([class.copy.ctor]/5); only a
+  default or copy constructor may be defaulted ([dcl.fct.def.default]/1).
+- **[D]** Each form of initialization selects a constructor
+  ([dcl.init.general]/16): direct-initialization (`T x(a, b)`, `T(a, b)`, casts,
+  mem-initializers) among all of them, copy-initialization from another type
+  among the non-explicit ones ([over.match.copy]), list-initialization of a
+  class that is not an aggregate among all, ill-formed if an explicit one is
+  chosen in copy-list-initialization ([over.match.list]/1), default-initialization
+  the one without parameters, explicit ill-formed where the object is
+  copy-initialized from `{}` ([over.match.ctor]/1). A prvalue of the class
+  initializes the object itself (/16.6.1). Narrowing does not affect the choice;
+  it makes a list-initialization that needs it ill-formed afterwards
+  ([dcl.init.list]/3.7). A deleted or inaccessible choice is ill-formed
+  ([dcl.fct.def.delete]/2, [class.access.general]/1).
+- **[D]** The choice of constructor is overload resolution ([over.match.ctor], [over.match.copy],
+  [over.match.list], second phase: the subset has no initializer-list constructors), `chooseCtor`:
+  the candidates with as many parameters as arguments ([over.match.viable]/2), viable when each
+  argument has an implicit conversion sequence (/4), the best by the tournament. Copy-initialization
+  from another type ([over.match.copy]) converts the argument by standard conversions only, and so
+  does the second phase of [over.match.list] for one element that is itself a list and converts to
+  the class or a reference to it ([over.best.ics.general]/4). A glvalue of the class or of a class
+  derived from it is copied by the constructor this selects with the object as the argument
+  (/16.6.2.1), so of `X(X&)` and `X(const X&)` the first copies a non-const lvalue (/3.2.6) and a
+  constructor taking the derived class beats the copy constructor's derived-to-base Conversion. In
+  forming a user-defined conversion sequence, several viable constructors none of which is best give
+  the ambiguous conversion sequence ([over.best.ics.general]/12, [over.ics.list]/7). Before S4 a
+  choice among several viable candidates that the old partial ranking did not decide was rejected
+  as not in the reference.
+- **[I]** The constructor that copies a glvalue is called with its reference bound directly to the
+  object or to its base class subobject; one selected with a parameter that needs another conversion
+  (a user-defined conversion of the object, or a base class taken by value) is not in the reference
+  yet. Overload resolution selects such a constructor only where no copy constructor is viable.
+- **[D]** A constructor first initializes its object ([class.base.init]): a
+  delegating one by its target constructor (/6), others member by member in
+  declaration order whatever the order of the mem-initializers (/15), each by
+  its mem-initializer as a direct-initialization (/7), else its default member
+  initializer (/9, /12), else by default-initialization, which is ill-formed for
+  a reference or a const member of a type that is not const-default-constructible
+  ([dcl.init.general]/7, /9). Each of these is a full-expression (/7). Then the
+  body runs, with `this` pointing to the object, not to const. A mem-initializer
+  names a direct member, the direct base class or the class, once (/2, /5); a delegating one stands
+  alone (/6); one that binds a reference member to a temporary is ill-formed
+  (/8).
+- **[D]** Value-initialization by a user-provided default constructor is
+  default-initialization, without zeroing; with an implicit or defaulted one the
+  object is zeroed first ([dcl.init.general]/9). So `T x{}` and `T()` call the
+  constructor directly when it is user-provided.
+- **[D]** A copy constructor that is implicit or defaulted is trivial, and copies
+  the cells, when every member's is ([class.copy.ctor]/11); otherwise it copies
+  member by member from its parameter, `X&` or `const X&`, calling the members' copy constructors
+  for lvalues of that constness (/15), and each such function is a definition of its own (before
+  S8 the defaulted ones of a class shared one, which copied from a const object). It is deleted
+  when a member cannot be copied from an lvalue of its type, const for a parameter `const X&`
+  (/10), and when it is defaulted with `const X&` where the implicit one would take `X&`
+  ([dcl.fct.def.default]/2). A user-provided one is called for every copy of a glvalue,
+  in initialization, argument passing and return; never for a prvalue
+  (/16.6.1, [stmt.return]/2).
+- **[I]** A copy that the draft allows an implementation to omit
+  ([class.copy.elision]/1, returning a named local) is always performed. Tests
+  avoid observing it: Clang and GCC omit it.
+- **[I]** Value-initialization of an aggregate zeroes it first, also where one of
+  its members of class type has a user-provided default constructor, whose
+  members are then not left indeterminate. Reading such a member would be
+  erroneous; the machine sees zero.
+- **[I]** Not accepted yet: a parenthesized aggregate initialization
+  ([dcl.init.general]/16.6.2.2, `T x(a, b)` for an aggregate), a constructor defaulted
+  or deleted outside its class, and a
+  declaration `T x(U(...))` whose parenthesized list starts with a type
+  ([dcl.ambig.res]/1 needs a trial parse of a parameter list).
+
+Destructors and the end of lifetimes (`destroyObj`, `fullExprD` and `destroyAll` in
+`formal/Cxx/Eval/Machine.lean`):
+
+- **[D]** A class has one destructor, `~C()`, user-declared or implicitly declared
+  ([class.dtor]/1, /2, /4). It is trivial unless user-provided or a member's is not
+  (/8); the program lists the classes whose destructor is not. Destroying an
+  object of one runs the body, with `this` pointing to it, not to const (/5),
+  then destroys the members in the reverse order of their declaration (/13);
+  an array's elements are destroyed from the last.
+- **[D]** Destructors run ([class.dtor]/14): for the variables of a block when
+  control leaves it, by its end or by `break`, `continue` or `return`, in the
+  reverse order of their construction ([stmt.dcl]/2); for temporaries as the
+  last step of their full-expression, in the reverse order of their
+  construction ([class.temporary]/4, /8), except one bound to a reference, which
+  is a variable declared before it (/6); for the objects with static storage
+  duration after `main` returns, in the reverse order of their initialization
+  ([basic.start.term]/1, /3). A prvalue that initializes an object is not a
+  temporary ([dcl.init.general]/16.6.1); a discarded one is
+  ([expr.context]/2). Use of an object after its lifetime ended is undefined
+  ([basic.life]/7).
+- **[I]** Implementation-defined ([expr.call]/7): a parameter of a type with a
+  destructor to run is destroyed at the end of the full-expression containing
+  the call, as the Itanium C++ ABI and so Clang and GCC do; any other parameter's
+  lifetime ends when the function returns.
+- **[D]** [stmt.dcl]/2: a jump into the scope of a variable is ill-formed unless
+  its initialization is vacuous ([basic.life]/1): default-initialization by a
+  trivial constructor. Since part 3 a non-trivial default constructor made it
+  non-vacuous; the check now counts that.
+- **[I]** A destructor is odr-used where it is potentially invoked
+  ([basic.def.odr]/9). The reference requires every user-provided destructor to
+  be defined, also when no object of its class is ever destroyed.
+- **[D]** A destructor may be deleted ([dcl.fct.def.delete]) or private or protected (S4). A destructor
+  that is potentially invoked must be neither deleted nor inaccessible from the context of the
+  invocation, the context of the object's construction ([class.dtor]/14; `Env.dtorCheck`): for a
+  variable, its declaration, also with static storage duration; for a temporary, the expression that
+  materializes it; for a parameter, the calling function ([expr.call]/7); for the result object of a
+  function, its return statement ([stmt.return]/3); for the elements of an aggregate, the aggregate
+  initialization ([dcl.init.aggr]/10); for the subobjects of a class, its non-delegating
+  constructors ([class.base.init]/14) and its destructor (/13), the base class subobject with the
+  object `*this` ([class.protected]/1). Every evaluated prvalue of class type initializes such an
+  object, so semantic analysis checks each, and each materialization also in an unevaluated operand
+  ([class.temporary]/1). A defaulted destructor, a defaulted default constructor and a defaulted copy
+  constructor are deleted when a subobject's destructor is deleted or inaccessible from them
+  ([class.dtor]/7, [class.default.ctor]/2, [class.copy.ctor]/10). GCC accepts aggregate
+  initialization whose element has a destructor inaccessible from there (catalogue entry
+  aggregate-element-destructor-access).
+- **[I]** A class prvalue in an unevaluated operand that is not materialized creates no object, so
+  `sizeof(X())` does not invoke the destructor of X ([class.temporary]/1, [expr.sizeof]/1); Clang
+  rejects it for a deleted destructor (catalogue entry unevaluated-prvalue-destructor).
+- **[I]** Policy for CWG2999 and CWG3189: the bullet of [class.dtor]/7 for unions that P3074R7 added
+  (the defaulted destructor of a union is deleted where its default constructor is not trivial, as
+  with a default member initializer) is not applied; read strictly it makes `union U { int a = 5; };
+  U u;` ill-formed, which Clang and GCC accept and the open issues question. A union member of a
+  class whose destructor is deleted or not public is not in the reference yet, so no union's
+  destructor is deleted here.
+- **[I]** Not accepted yet: virtual destructors and explicit destructor calls. A pure-specifier,
+  on a destructor or another member function that is not virtual (`virtual` stops earlier as not in
+  the reference yet), is ill-formed ([class.mem.general]/17); before S4 it was not in the reference
+  yet.
+
+Assignment operators (`AssignInfo`, `selectAssign` and the assignment operators in
+`elabClass`, `formal/Cxx/Sema/Elab.lean`):
+
+- **[D]** For a left operand of class type, `x = y` is `x.operator=(y)`
+  ([over.match.oper]/2, [over.assign]): overload resolution among the class's
+  assignment operators, and the result is that of the call, by the operator's
+  return type ([expr.call]/15): an lvalue for `X&`, else a prvalue, `void`
+  included. The operands are sequenced as for the built-in operator, the right one
+  first. The implicit object parameter is a reference to cv X, so a non-const
+  operator is not viable for a const object, and a prvalue binds to it
+  ([over.match.funcs.general]/4, /5): `X{} = y` is well-formed. There are no
+  compound assignment operators for classes, and an assignment operator is a
+  non-static member function with one parameter ([over.assign]/1).
+- **[D]** A class has the assignment operators it declares, with `= default` and
+  `= delete` on the first declaration, and those implicitly declared
+  ([class.copy.assign]): a copy assignment operator if it declares none (/2),
+  `X& operator=(const X&)` if every member of class type M (or array thereof) has
+  a copy assignment operator taking `const M&` or `M`, else `X& operator=(X&)`;
+  a move assignment operator `X& operator=(X&&)` if it declares no copy
+  constructor, copy assignment operator or destructor (/4). A copy assignment
+  operator takes `X`, `X&` or `const X&` (/1). A defaulted one must have the
+  type of the implicit one, but may take `X&`; taking `const X&` where the
+  implicit one takes `X&` it is defined as deleted ([dcl.fct.def.default]/2).
+- **[D]** A defaulted copy or move assignment operator is deleted for a reference
+  member, a const member of non-class type, or a member of class type for whose
+  assignment overload resolution, from the class's member context, finds no
+  usable candidate (/7): the copy assignment operator assigns from a const lvalue
+  member when its parameter refers to const, the move assignment operator from an
+  xvalue. A deleted move assignment operator is ignored by overload resolution
+  (/7, note). It is trivial when every member's selected operator is (/9), and the
+  machine then copies the cells; otherwise it is a definition of its own that
+  assigns member by member in declaration order, each scalar by the built-in
+  operator, and returns `*this` (/12, /13). Selecting a deleted or inaccessible
+  operator is ill-formed ([dcl.fct.def.delete]/2, [class.access.general]/1); a
+  user-provided one that is called must be defined ([basic.def.odr]/12).
+- **[D]** The choice of assignment operator is overload resolution with the argument list of
+  [over.match.oper]/2: the implied object argument `x` ([over.match.funcs.general]/4: a reference to
+  cv X for the implicit object parameter, which binds an rvalue too, /5, and only by a standard
+  conversion sequence, [over.best.ics.general]/9) and `y`, whose sequence is formed for the
+  operator's parameter as for any argument (`icsRef`, `icsValue`, or `icsList` for `x = {...}`,
+  [expr.assign]/8); a defaulted move assignment operator defined as deleted is no candidate
+  ([over.match.funcs.general]/9). There are no non-member candidates for `=` ([over.match.oper]/3.2)
+  and no built-in candidate is viable for a left operand of class type (/4: the subset has no
+  conversion functions), which is the note of [over.assign]/1. An assignment operator may take any
+  parameter type.
+- **[I]** The subset has no rvalue references, so no move constructor or move
+  assignment operator can be declared. The implicitly declared move assignment
+  operator is modelled with its parameter `X&&` binding only an rvalue of X or a
+  temporary converted from another type. The implicit move constructor is not
+  modelled: an xvalue is copied by the copy constructor, which differs only where
+  the move constructor would be deleted.
+- **[D]** [basic.indet]/2: an erroneous value of `unsigned char` produced by the
+  right operand of a simple assignment to an `unsigned char` lvalue replaces its
+  value, without erroneous behavior, where the right operand is a read of an
+  `unsigned char` object; so also in a memberwise assignment.
+- **[I]** [over.match.oper]/1 applies overload resolution to every operator with an operand of class or
+  enumeration type. The subset's only operator functions are assignment operators (any other is
+  not in the reference yet), so for another operator, and for `=` with a left operand that is not a
+  class, the candidates are the built-in ones of [over.built]: an operand of class type matches
+  none, since the subset has no conversion functions, and for operands of enumeration type the
+  selected candidate is interpreted as the built-in operator (/7), which is what semantic analysis
+  applies directly, without running that overload resolution.
+- **[I]** Not accepted yet: `operator=` named explicitly (`a.operator=(b)`), a defaulted assignment
+  operator with a ref-qualifier, and an assignment operator defaulted or deleted outside its class.
+  Ref-qualifiers on other assignment operators are accepted since S4 and bind the implicit object
+  parameter as for any member function. Before S4
+  an assignment operator taking another class or a reference to another type, and a
+  braced-init-list assigned to a class with such an operator, were not accepted either.
+
+Static members (`StaticInfo`, `staticDef`, `staticMember` and the static data members in
+`elabClass`, `formal/Cxx/Sema/Elab.lean`; the order of initialization in `run`,
+`formal/Cxx/Eval/Machine.lean`):
+
+- **[D]** A static data member is a variable with static storage duration, not a
+  subobject ([class.static.data]/1): it has no part in the layout, in aggregate
+  initialization, in the implicit special member functions or in designators and
+  mem-initializers. Its declaration in the class is not a definition unless it is
+  `inline` (/3); it may then have an incomplete type, not `void`. A const one of
+  integral or enumeration type may be initialized in the class by a constant
+  expression, and is then usable in constant expressions; it is defined at
+  namespace scope without an initializer (/4). No other is initialized in the
+  class. The definition `T C::m = ...` has the declared type ([basic.link]/11), is
+  the only one ([basic.def.odr]/2), and its initializer is in the scope of the
+  class, with its access (/3, note). A local or unnamed class has none (/2).
+- **[D]** The declaration of a static data member in its class and its definition at namespace
+  scope declare one variable, of key `member(class, name)` (section 3; [basic.link]/5, /8;
+  [class.static.data]/3): the declaration in the class puts the key in the table of variables, and
+  the definition `T C::m ...` gets the variable of that key after checking that the table has it
+  (`Vars.find?`, `staticDef`). A definition whose key has no entry, `C` declaring no static data
+  member `m`, is ill-formed ([dcl.meaning.general]/3, [class.static.data]/2) and adds none; so is a
+  second definition, which `staticsDefined` records by `VarId`, and the check that a static data
+  member odr-used is defined ([basic.def.odr]/12) goes by `VarId` too. Until S11 the declaration
+  reserved two consecutive numbers of the counter variables shared with temporaries (its variable's,
+  and one for a temporary its definition might bind a reference to), and the definition rewound the
+  counter to get them again, with an internal error if it did not; both are gone.
+- **[D]** A static member is named as `C::m`, unqualified in the class scope, or by
+  member access, whose object expression is evaluated and discarded
+  ([class.static.general]/1); `&C::m` is an ordinary pointer ([expr.unary.op]/3).
+  A static member function has no `this` and is not const ([class.static.mfct]/2);
+  a non-static member named in it without an object is ill-formed
+  ([expr.prim.id.general]/4). Access is checked as for other members.
+- **[D]** [basic.def.odr]/5, /12: a static data member that is odr-used must be
+  defined (no diagnostic required; the reference gives one). A name is not an
+  odr-use where it is a potential result (/3: through subscripts of an array,
+  member access, the operands of a glvalue conditional, the right operand of a
+  comma) of a discarded-value expression, or of an expression to which the
+  lvalue-to-rvalue conversion is applied when the variable is usable in constant
+  expressions. A static data member that is not defined and not odr-used has no
+  object; the machine still gets an object for its variable, which nothing observes.
+- **[D]** [basic.start.static]/2: zero-initialization and constant initialization
+  happen before any dynamic initialization; then the dynamic initializations run in
+  the order of the definitions ([basic.start.dynamic]/3), static data members with
+  the other variables, an inline one at its definition in the class. Destruction
+  follows the reverse order of definition, a constant-initialized object counting as
+  if dynamically initialized ([basic.start.term]/3). Before this step the machine
+  ran every initialization in order, so a dynamic initializer that read a later
+  constant-initialized variable saw zero.
+- **[I]** Constant initialization is recognized for initializers made of literals,
+  integral and floating-point constant expressions, null pointer values, the
+  addresses of objects with static storage duration and their subobjects, string
+  literals, and aggregates of these ([expr.const.init]). Any other initialization (a
+  call, a constructor, `this`) is dynamic, which can only move a constant
+  initialization later, where a dynamic initializer before it reads it.
+- **[I]** Implementation-defined ([basic.start.dynamic]/5, /6): no dynamic
+  initialization of a variable with static storage duration is deferred; all happen
+  before `main`. An inline variable's initialization and that of an ordered
+  variable defined before it are indeterminately sequenced (/3.3); the reference
+  uses the order of the definitions, as GCC does, while Clang initializes the
+  inline variable first. Tests avoid that order.
+- **[I]** The in-class initializer of a static data member is not a complete-class
+  context ([class.mem.general]/10): it is parsed and elaborated where it appears,
+  with the class incomplete. Of the class's members only the static data members
+  declared before it are found there; naming another member is not accepted yet.
+- **[I]** Not accepted yet: `constexpr` static data members (the subset has no
+  `constexpr`), `thread_local` and `mutable`, a definition `T C::m(args)` with a
+  parenthesized initializer, a static data member declared with an unknown array
+  bound, `static` on a constructor or destructor (ill-formed anyway), and pointers
+  to static member functions.
+
+Nested classes and member types (`nestedName`, `classSpec`, `resolveClass` and the qualified
+keys of `Names` in `formal/Cxx/Syntax/Parser.lean`; `elabItems`, `elabDmis`, `elabClassMethods`
+and `Env.inClass` in `formal/Cxx/Sema/Elab.lean`):
+
+- **[D]** A nested class ([class.nest]) is defined in the member-specification, or declared
+  there and defined outside as `struct A::B { ... }`: a class-head-name with a
+  nested-name-specifier names a class declared in the class it designates, and does not
+  inhabit a class scope ([class.pre]/3). It is complete at its closing brace
+  ([class.mem.general]/11), so a member of its type may follow it, not precede it. Its default
+  member initializers and member function bodies are complete-class contexts of every class
+  enclosing it when it is defined inside them (/10): they are parsed and elaborated at the end
+  of the outermost class, the default member initializers in declaration order, a nested
+  class's at its place among the members, then the member function bodies.
+- **[D]** Member types are nested classes, member enumerations and type aliases declared by
+  `typedef` or an alias-declaration (/5). The enumerators of an unscoped member enumeration
+  are members, with the access of their member-declaration: named unqualified in the class
+  scope, as `A::X`, as `A::E::X`, and by member access `a.X`, a prvalue whose object
+  expression is evaluated ([expr.prim.id.qual]/9, [expr.ref]/8). A nested type named by member
+  access is ill-formed (/8). A member type or enumerator is not named as its class (/25); a
+  member is declared once, a type alias included (/8).
+- **[D]** A nested-name-specifier `C::` finds `C` by a lookup that considers only types
+  ([basic.lookup.qual]/1); each later name is a member type of the class before it
+  ([class.qual]/1). Unqualified names in a nested class's members are looked up in its scope,
+  then in those of the classes enclosing it, then in the enclosing namespace as before the
+  outermost class. After a qualified declarator-id the scopes are those of the class and of the
+  classes enclosing it ([basic.scope.class]/1), also for a nested class defined outside.
+- **[D]** A nested class is a member and has the access of any member: its member functions,
+  default member initializers and static member initializers can name the enclosing classes'
+  private members; the enclosing class has no special access to the nested class's members
+  ([class.access.nest]/1). A non-public member type named by a qualified name is checked where
+  it is named, by the declaration it appears in, including the parts before the declarator-id of
+  a member defined outside its class ([class.access.general]/5): `A::P A::f()` may name a
+  private `A::P`, a function that is not a member of `A` may not. The parser reads such a
+  declaration once without access checks, then again in the context the declarator-id gives.
+- **[D]** Type aliases ([dcl.typedef]) at namespace, block and class scope: `typedef` with one
+  or more declarators, which it needs (/1), and `using N = type-id;` (/2). A typedef-name names
+  its type; in an elaborated-type-specifier it is ill-formed ([dcl.type.elab]/6), and so as a
+  class-head-name (/3, note). Outside a class a redeclaration must denote the same type, and a
+  variable, function or enumerator of the same name in the same scope conflicts with it
+  ([basic.scope.scope]/4, /6).
+- **[I]** Policy for CWG 2335, as for default member initializers above: one of a nested class
+  used before it is elaborated, by a default member initializer of the enclosing class that
+  comes before the nested class, or by an initializer that is not a complete-class context (an
+  inline static data member's), is ill-formed, as Clang and GCC both say.
+- **[D]** Semantic analysis keeps a record of each class (`ClassRec` in `formal/Cxx/Sema/Lookup.lean`):
+  its members with their declared access, the class it is nested in, its base class and the access
+  of its base-specifier, `union`, `final`, and its injected-class-name once its definition begins
+  ([class.pre]/2). The records outlive the class's scope, so qualified lookup ([class.qual]) and
+  the access checks of member types use them; semantic analysis checks the access of every other
+  member.
+- **[I]** Not accepted yet: a type alias of a const-qualified type other than an array (the
+  declaration of a type name holds no top-level qualification), of a function type or of an array
+  of unknown bound; using-declarations and using-directives; a member, or an enumerator, with the
+  name of a member type of its class, which would hide it ([basic.scope.hiding]/2); a nested class
+  defined with a qualified name in a block scope ([class.local]/3); `::name`; the
+  injected-class-name named as a member (`A::A`); and a class defined in a typedef declaration.
+
+Bit-fields (`conditional` and `memberDeclarators` in `formal/Cxx/Syntax/Parser.lean`; the widths in
+`elabItems`, `bitPromote` and `R.bit` in `formal/Cxx/Sema/Elab.lean`; `fieldStep`, `bitsStep` and
+`Layouts.cellBits` in `formal/Cxx/Sema/Types.lean`; `bitValue` and `location` in
+`formal/Cxx/Eval/Machine.lean`):
+
+- **[D]** A bit-field ([class.bit]/1) is a non-static data member of integral or enumeration type
+  declared `T name : width`, its width the longest constant-expression after `:`
+  ([class.mem.general]/14), so `int x : 8 = 42` has a default member initializer. The width is
+  an integral constant expression, not negative, and zero only for an unnamed bit-field, which
+  is not a member, has no cv-qualified type and cannot be initialized (/2): aggregate and
+  designated initialization, the implicit copies and the layout's members skip it.
+- **[D]** The bit-field property travels with glvalues ([expr.ref]/8, [expr.assign]/1,
+  [expr.pre.incr]/1, [expr.comma]/1, [expr.cond]/5): `&` is not applied to a bit-field
+  ([expr.unary.op]/3) and there is no pointer to a bit-field member; `sizeof` is not applied to a
+  glvalue that is one ([expr.sizeof]/1); a reference does not bind to one directly, so one to
+  non-const cannot bind and one to const binds to a temporary holding its value
+  ([dcl.init.ref]/5.1, /5.3.1, [class.bit]/3).
+- **[D]** The value read from a bit-field is a converted bit-field ([conv.prom]/1), which promotes
+  to `int` if `int` can represent every value of its width, else to `unsigned int` if that can
+  (/5), whatever its declared type; one of enumeration type promotes as its type (/4, note). The
+  old value in a compound assignment or an increment is one ([expr.assign]/6), so
+  `s.u31 *= 2` for `unsigned u31 : 31` computes in `int` and can overflow. A list-initialization
+  from a bit-field narrower than its type is not narrowing where the target holds every value
+  of that width ([dcl.init.list]/7.4).
+- **[D]** [intro.memory]/3: a maximal run of adjacent bit-fields of nonzero width is one memory
+  location, so unsequenced stores to two of them are undefined ([intro.execution]/10); a
+  bit-field of a member object, another member, or a zero-width bit-field ends the run. The
+  machine keys its records of reads and writes by memory location. A bit-field has no address,
+  so it is not pointer-interconvertible with its class object ([basic.compound]/7).
+- **[I]** Implementation-defined ([expr.assign]/7, [dcl.init.general]/16): a value stored in a
+  bit-field that cannot represent it is reduced modulo `2^width` into the range of an integer
+  type of that width with the signedness of the bit-field's type (for an enumeration, of its
+  underlying type), as Clang and GCC do. The machine applies this to every store into a cell
+  that is a bit-field, so the result of an assignment reads back the stored value.
+- **[I]** Target policy for allocation and alignment of bit-fields ([class.bit]/1,
+  implementation-defined), the Itanium C++ ABI with the psABIs of x86-64 Linux and arm64 Darwin,
+  which agree on every case the tests use (checked with Clang for both targets and GCC on
+  x86-64): a bit-field of width `w` and type `T` starts at the next bit, or at the next boundary
+  of the alignment of `T` if it would otherwise cross one; a named one gives the class at least
+  the alignment of `T`, an unnamed one does not; an unnamed one of width zero moves the next field
+  to the next such boundary without changing the class's alignment; a member that is not a
+  bit-field starts at the next byte aligned for it.
+- **[I]** [expr.cond]/5 makes a conditional whose operands are lvalues of the same type a bit-field
+  if either is one, but [conv.prom]/5 then needs "all the values of the bit-field" of two
+  operands that may differ in width: the reference takes the larger width, an operand that is
+  not a bit-field counting with the width of its type. Clang and GCC do not promote such a value
+  by width at all (catalogue entry conditional-bit-field-promotion).
+- **[I]** The result of a postfix increment is a prvalue whose value is "obtained by applying the
+  lvalue-to-rvalue conversion" to the operand ([expr.post.incr]/1); the reference reads it as
+  not being a converted bit-field ([conv.prom]/1), so it promotes as a value of its type, as
+  Clang does. GCC promotes it by width (catalogue entry postfix-bit-field-promotion). Candidate
+  Core issue: whether such a result is a converted bit-field.
+- **[I]** Not accepted yet: a bit-field wider than its type ([class.bit]/1 makes the extra bits
+  padding; the Itanium ABI has rules of its own for them).
+
+Unions (`unionLayout` and `Layouts.cellVariant` in `formal/Cxx/Sema/Types.lean`; `unionChain` and the
+union cases of the initializers in `formal/Cxx/Sema/Elab.lean`; `checkActive`, `setActive` and
+`zeroList` in `formal/Cxx/Eval/Machine.lean`):
+
+- **[D]** A union is a class defined with the class-key `union` ([class.union.general]/1), its
+  members public by default ([class.access.general]/3); an elaborated-type-specifier names it with
+  `union` and another class with `struct` or `class` ([dcl.type.elab]/7). It has no member of
+  reference type (/4), and at most one of its members has a default member initializer
+  ([class.union.anon]/4). Each member is allocated as the sole member of a class, all at offset 0
+  (/3), so they are pointer-interconvertible with the union and with each other
+  ([basic.compound]/4) and compare equal; no relational order holds between them
+  ([expr.rel]/4).
+- **[D]** At most one member is active, the one whose lifetime has begun and not ended (/2).
+  Initialization begins a member's lifetime: aggregate initialization of the first member, or of
+  the one designated (at most one explicitly initialized element, [dcl.init.aggr]/21), and with an
+  empty list that of the member with a default member initializer, else the first copy-initialized
+  from `{}` (/6); default-initialization only that of the member with a default member
+  initializer ([class.base.init]/9); zero-initialization that of the first member
+  ([dcl.init.general]/6); a mem-initializer that of its member. A const union is
+  const-default-constructible only if exactly one member has a default member initializer
+  ([dcl.init.general]/7).
+- **[D]** [class.union.general]/6: a built-in or trivial assignment `E1 = E2` creates, after the value
+  computation of both operands, each union member in `S(E1)` that is not active: member accesses and
+  subscripts of arrays down to a member of a non-class type, of a class with a trivial default
+  constructor that is not deleted, or an array of such; the member active before ends its lifetime.
+  A compound assignment does not. Any other access to a member that is not active is to an object
+  outside its lifetime and undefined ([basic.life]/8). The record of the active member counts as part
+  of the union's memory, so two unsequenced assignments that create members of one union are
+  undefined ([intro.execution]/10).
+- **[D]** The implicit default constructor of a union is not deleted by const or class-typed members
+  ([class.default.ctor]/2); the implicit copy constructor and assignment copy the object
+  representation, so the active member of the source is that of the copy ([class.copy.ctor]/16,
+  [class.copy.assign]/13).
+- **[I]** The machine keeps, in a union object's first cell, which member is active, and gives each
+  member cells of its own: the storage is not shared. Nothing in the subset can observe the
+  difference, since an access to a member that is not active is undefined. A read of the common
+  initial sequence of two standard-layout struct members through the one that is not active, which
+  [class.mem.general]/30 allows, is not modelled: the machine stops at a limit there rather than
+  report undefined behavior.
+- **[D]** [dcl.pre]/6, [class.mem.general]/4: a declaration of an unnamed class without declarators,
+  other than an anonymous union, and `enum { };` declare nothing and are ill-formed; Clang and GCC
+  accept both (catalogue entries anonymous-struct-member and enum-declares-nothing; at namespace and
+  block scope they reject the class).
+- **[D]** An anonymous union ([class.union.anon]/1) in a class is an unnamed member of its unnamed
+  type, and in a block an unnamed variable, keyed by its union (section 3); it has only public non-static data members, no nested
+  types and no functions, and its members' names are bound in the enclosing scope, so they are named
+  as members (`s.a`, unqualified in member functions, with the access of the anonymous union's
+  member-declaration) or as variables, and count for [class.mem.general]/8 and
+  [basic.scope.scope]/6. It is an element of aggregate initialization, and a designator naming one
+  of its members makes it the explicitly initialized element, initialized by `{D}`
+  ([dcl.init.aggr]/5). In a namespace with external linkage it would need `static` (/2), which the
+  subset does not have.
+- **[I]** Not accepted yet: a union member of a class type whose copy constructor, copy assignment
+  operator or destructor is not trivial; anonymous unions at namespace scope (`static`); pointers to
+  members of anonymous unions.
+
+Single non-virtual inheritance (`baseClause`, `inheritedNames`, `qualFind` and the base keys of `Names`
+in `formal/Cxx/Syntax/Parser.lean`; `formal/Cxx/Sema/Access.lean`; `lookupMember`, `memberAccess`,
+`initDesigList` and the base class subobject in `elabClass`, `formal/Cxx/Sema/Elab.lean`;
+`classLayout` in `formal/Cxx/Sema/Types.lean`):
+
+- **[D]** A base-clause ([class.derived.general]/1) has one base-specifier in the subset, not
+  virtual. Its class-or-decltype is found by a type-only lookup and denotes a complete class (/2),
+  not the class being defined, not a union, and not one marked `final` ([class.pre]/6); a union has
+  no base class ([class.union.general]/4). The base-specifier is private by default after `class`
+  and public after `struct` ([class.access.base]/2). `final` is accepted on any class.
+- **[D]** The base class subobject is the first subobject of an object of the derived class, index 0
+  of the paths of its subobjects ([class.derived.general]/2), followed by the members. So it is the
+  first element of an aggregate ([dcl.init.aggr]/2), initialized first and destroyed last by the
+  implicit special member functions and destructors ([class.base.init]/13, [class.dtor]/13), copied
+  and assigned first ([class.copy.ctor]/15, [class.copy.assign]/12), and counts as a subobject for
+  their deletion. It is not a member: pointers into it and into a member of the derived class are
+  not ordered ([expr.rel]/4), and the machine stops at `unspecified` there. A standard-layout class
+  object is pointer-interconvertible with its base class subobject and its first non-static data
+  member ([basic.compound]/4).
+- **[D]** [class.prop]/2 with a base class: standard-layout needs a standard-layout base, the
+  non-static data members and bit-fields of the class and its base classes declared in one class,
+  and no base class whose type is in the set M of the class (the types that can be at offset 0
+  other than base classes).
+- **[I]** Target policy, the Itanium C++ ABI as on arm64 Darwin (the order of base class
+  subobjects is unspecified, [class.derived.general]/5; when a subobject has zero size is
+  implementation-defined, [intro.object]/10): the base class subobject is at offset 0. An empty
+  base class (no non-static data member, no unnamed bit-field of nonzero width, no base that is not
+  empty) takes no space, so the members start at offset 0; otherwise they start at the base's data
+  size, which is its size if it is POD for the purpose of layout and the end of its data otherwise,
+  so a derived class's members can take the tail padding of a base that is not POD. A member whose
+  empty class subobjects would be at the address of another subobject of the same class moves on by
+  its alignment until none is ([intro.object]/10: two subobjects of one type do not share an
+  address). The size covers the base class subobject's. A class is POD for the purpose of layout
+  unless it has a base class, a user-provided constructor, copy assignment operator or destructor,
+  a default member initializer, a member of reference type or of a class type (or array) that is
+  not POD, or non-static data members of different access. On x86-64 Linux, Clang and GCC also
+  count a class whose non-static data members are all private or all protected as not POD; arm64
+  Darwin does not; the tests avoid such a base with tail padding. Checked with Clang for both
+  targets and GCC on x86-64.
+- **[D]** Member name lookup ([class.member.lookup]/3, /4): with single inheritance the lookup set of
+  a name in a class is that of the nearest class on the chain of its base classes whose scope
+  declares it, so a declaration of the derived class hides the base's of that name, a data member
+  hiding a member function and a member function another of a different type. The names of the base
+  classes are in scope after the class's own wherever the class scope is: member function bodies,
+  default member initializers, bit-field widths, static member initializers, nested classes and the
+  parts of out-of-class definitions after the declarator-id. `B::m`, `D::B::m` (the
+  injected-class-name of a base class is a member, [class.pre]/2) and `E.B::m` name members of base
+  classes; the class of the nested-name-specifier is the designating class, which the object's
+  class must be or be derived from. `&D::m` for a member `m` of a base class `B` has type `T B::*`
+  ([expr.unary.op]/3), and `E1.*E2` accepts an object of a class derived from the member pointer's
+  class ([expr.mptr.oper]/2, /3).
+- **[D]** Access ([class.access.base], `formal/Cxx/Sema/Access.lean`): a member as a member of a
+  derived class has the access its base-specifier gives (/1), a private member of the base none.
+  A member is accessible as designated in a class `N` by /5, a base class by /4; `R` occurs in a
+  direct member of the classes in `env.access` (the class of the member function and those enclosing
+  it). A non-static member named by member access also needs the object expression to convert to a
+  pointer to the designating class (/6), and a protected one an object of a class through which
+  access is granted, or for a pointer to member a nested-name-specifier naming one
+  ([class.protected]/1). The designating class is the class searched: the object's class, the
+  class of a nested-name-specifier, or for an unqualified name the class in whose scope it was found.
+- **[D]** The parser checks the access of member types. Lookup finds a member type whatever its access,
+  and naming one that is not accessible is ill-formed ([class.access.general]/4). A search in the
+  scope of a class `D` that finds a member type of a base class judges its access with `R` in a
+  direct member of `D` and of the classes of which its class-head is in a direct member
+  ([class.access.base]/5, [class.access.nest]/1). So `struct C : B { A* p; };` with `B` derived
+  privately from `A` is ill-formed, and so is `struct A* p` there: the injected-class-name of `A`
+  hides the class `A` of the namespace ([class.access.spec]/4, example; GCC accepts the
+  elaborated form, catalogue entry elaborated-inaccessible-injected). Qualified names of member
+  types are checked by the same rules. Before S2 an inaccessible inherited member type was entered
+  as a name that is not a type, so `return T;` used a variable `T` of the namespace, and a
+  type-only lookup went on past it to an outer class; both were accepted.
+- **[I]** The first name of the nested-name-specifier of `E.C::m` is looked up as it would be outside
+  the member access; [basic.lookup.qual.general]/2, /3 look it up in the class of the object
+  expression first. The two differ only where that class's name is hidden or not visible there.
+- **[D]** Aggregates ([dcl.init.aggr]/1, /2): a class with a private or protected base class is not
+  one; the base class subobject is the first element, its braces may be elided (/15), and an
+  expression of the base class's type appertains to it. A base class without elements (an empty
+  one) takes the first clause.
+- **[D]** Designated initialization with a base class ([dcl.init.aggr]/4, /5): the
+  initializer-clauses before the designated ones each appertain to a base class subobject, so the
+  subset allows one, for the base class itself, not by brace elision for one of its elements (the
+  draft's "shall appertain to a (direct) base class subobject", read strictly); a designator may
+  name a non-static data member of a base class reached through aggregate bases, whose associated
+  element is the base class subobject, which is then copy-initialized from the
+  designated-initializer-list of those designators, in order; their element comes first
+  ([dcl.init.list]/3.1); the base class subobject is not initialized both ways; without either it is
+  initialized from its default member initializers or `{}` (/6). Clang and GCC lack the designators
+  of base members (catalogue entry designator-base-member) and GCC the clauses for bases
+  (designator-base-clause, which Clang accepts as its C99 extension with the same meaning here).
+- **[D]** Construction ([class.base.init]): a mem-initializer-id is looked up in the scope of the
+  class, then the enclosing scope, not among the parameters (/2), so `D(int B) : B(B)` names the
+  base class `B` (Clang and GCC find the parameter, catalogue entry
+  mem-initializer-parameter-scope); one that names a type names the
+  class itself (delegating, /6) or its direct base class, by its name, a typedef-name or a
+  qualified name (/3); naming an indirect base class, another class or a member of a base class is
+  ill-formed (/2), and so is naming the base class twice (/5). The base class subobject is
+  initialized first ([class.base.init]/13), by its mem-initializer as a direct-initialization (/7),
+  else default-initialized (/9); the members follow in declaration order, then the body, and
+  destruction is in the reverse order ([class.dtor]/13).
+- **[D]** The implicitly defined special member functions are members of their class, so the
+  constructors and assignment operators they call for its subobjects are accessed from the class
+  ([class.access.base]/5); aggregate initialization accesses them from where it is
+  ([dcl.init.aggr]/1, note). A defaulted default constructor is deleted when the default
+  constructor of a subobject of class type, the base class subobject included, is not a usable
+  candidate: none, ambiguous, deleted or inaccessible ([class.default.ctor]/2); likewise the copy
+  constructor ([class.copy.ctor]/10) and the copy and move assignment operators
+  ([class.copy.assign]/7) for the subobject's copy constructor and assignment operator.
+- **[I]** [class.protected]/1 for constructors and assignment operators, whose object expression the
+  draft does not name: a constructor call has the object it constructs as its object, and the base
+  class subobject that a constructor or an implicitly defined special member function of the
+  derived class initializes or assigns has `*this`, of the derived class. So a protected
+  constructor or assignment operator of the base class is usable for the base class subobject, and
+  a protected constructor does not construct a complete object of the base class in a member of the
+  derived class, as Clang and GCC both decide.
+- **[D]** Derived-to-base conversions: a pointer to a complete class converts to a pointer to a base
+  class, with at least the qualification: the null pointer value to the null pointer value, a
+  pointer to an object of the class to its base class subobject ([conv.ptr]/3). A reference to a
+  base class binds directly to the base class subobject of a glvalue of a derived class, and a
+  reference to const to that of a temporary materialized from a prvalue, which then lives as long as
+  the reference ([dcl.init.ref]/4, /5, [class.temporary]/6); [stmt.return]/6 applies to it. An object
+  of a base class initialized from one of a derived class is copied from its base class subobject by
+  the base's constructors ([dcl.init.general]/16.6.2.1), in copy-, direct- and parenthesized
+  initialization, in `T{d}` for an aggregate ([dcl.init.list]/3.2) and for an aggregate element
+  (/15). Each needs an accessible base class ([class.access.base]/4), except a cast in C-style or
+  functional notation ([expr.cast]/4). The composite pointer type of pointers to a class and to a
+  class derived from it points to the base class, in comparisons and `?:` ([expr.type]/4).
+- **[D]** In overload resolution an argument of a derived class has a derived-to-base Conversion
+  ([over.best.ics.general]/7, [over.ics.ref]/1), of rank Conversion; two to the same base compare by
+  [over.ics.rank]/3.2.3 and /3.2.6, so an rvalue selects the move assignment operator, and to
+  different bases the nearer is better (/4.4).
+- **[D]** `static_cast` to a pointer or a reference to a derived class ([expr.static.cast]/2, /11),
+  with at least the qualification and an accessible base class (any base class for a cast in C-style
+  notation): the null pointer value to the null pointer value; a pointer to the base class subobject
+  of an object of the derived class to that object; anything else is undefined, which the machine
+  checks on the subobject path. In this draft such a cast of a pointer to an object outside its
+  lifetime is not undefined ([basic.life]/7 lists only conversions to virtual base classes), and
+  neither is binding a reference to its non-virtual base (/8), so the machine does neither check.
+- **[I]** [conv.ptr]/3 defines the result for a pointer to an object of the derived class: the machine
+  stops at a limit for a pointer past the end of an object, and reports undefined behavior, as the
+  draft defines no result ([defns.undefined]), for a pointer to an object of another type, which only
+  a cast from `void*` can produce.
+- **[D]** [expr.cond]/4 (S4, `condConv`): where the second and third operands have different types,
+  one of class type (a class prvalue's type includes its qualification), an implicit conversion
+  sequence is attempted from each to a type related to the other: to an lvalue reference to `T2`
+  for an lvalue, an rvalue reference for an xvalue, binding directly to a glvalue; otherwise, or for
+  a prvalue, to `T2` for the same class at least as qualified, to `cv1 T2` for a base class `T2`,
+  else to the type of the other after the lvalue-to-rvalue conversion, by any implicit conversion
+  sequence, converting constructors included. Both formed, or one the ambiguous conversion
+  sequence, is ill-formed; exactly one is applied, and its conversion may still be ill-formed (an
+  inaccessible base). Then glvalues of one type and value category give that category (/5, xvalues
+  of class type included), and prvalues of different types with a class among them are ill-formed:
+  no built-in candidate of [over.built] takes a class (/6). So `b ? d : bb` is an lvalue of B, and
+  `b ? cd : bb` for a const D is ill-formed, as Clang and GCC say. Before S4 operands of a base and
+  a derived class were not in the reference yet, and a class with an operand converting to it by a
+  constructor was called ill-formed. A prvalue result of class type is copy-initialized from the
+  operand evaluated (/7), a glvalue by the copy constructor; before S4 its cells were copied
+  without running a user-provided copy constructor.
+- **[I]** Not accepted yet: casts to a
+  reference type other than downcasts of lvalues and direct bindings, virtual and multiple base
+  classes, using-declarations, and conversions of pointers to members between a base and a derived
+  class ([conv.mem]/2).
+
+Proved in `formal/Formal/Classes.lean`: rounding up to an alignment does not
+move backwards, adds less than the alignment and satisfies it; each member that
+is not a bit-field is placed at or after the end of the fields before it, at an
+offset aligned for it, also after moving past empty subobjects of its class; a bit-field no wider than its unit starts at or after the
+fields before it and lies within one aligned unit ([class.bit]/1 under the policy);
+a class has nonzero size that is a multiple of its alignment ([class.pre]/7,
+[expr.sizeof]/2); and the order on subobject paths behind [expr.rel]/4 is
+irreflexive and antisymmetric.
+
+Proved in `formal/Formal/Access.lean`, of the access rules for base classes
+(`formal/Cxx/Sema/Access.lean`): a private member of a base class is not accessible as a member
+of the derived class; inheritance never makes a member more accessible than it is in the base nor
+than the base-specifier allows, so through any chain of base classes a member is at most as
+accessible as declared ([class.access.base]/1); a public base-specifier keeps the access; a class
+is an accessible base of itself (/4, /6); a public member is accessible designated in its class
+(/5); and [class.protected]/1 adds nothing for a member that is not protected in its designating
+class.
+
+Proved in `formal/Formal/Floats.lean`: the usual arithmetic conversions with
+floating operands are symmetric and never convert a floating operand to a lower
+rank, the standard floating ranks are distinct ([conv.rank]/2), the target's
+formats have the ISO/IEC 60559 widths and infinities, and negation is an
+involution on encodings.
+
+Proved in `formal/Formal/Conversions.lean`, for the LP64 target:
+
+- promotion is idempotent, preserves every value, and yields at least the
+  rank of `int` ([conv.prom]);
+- the usual arithmetic conversions are symmetric, yield a promoted type, and
+  lose no value when both promoted operands have the same signedness
+  ([expr.arith.conv]);
+- `convertInt` leaves a value unchanged when the target type can represent it
+  ([conv.integral]/3), for every width.
+
+Interim simplifications, each to be replaced as the build order advances:
+
+- **[D]** When the machine stops, the output written before the stop is kept: it is
+  observable behavior up to that point ([intro.abstract]/8). The reference's monad
+  keeps its state on a stop for this (it lost it before, unlike the C++ machine).
+
+- **[I]** The C++ machine holds a floating-point encoding in 64 bits, so its
+  `long double` can have no wider format than binary64; the reference has no
+  such limit.
+- **[I]** The machine runs the typed tree directly. The mid-level IR of
+  DESIGN.md does not exist yet.
+- **[D]** A prvalue of class type initializes its result object in place
+  ([dcl.init.general]/16, [basic.lval]/5): the variable, member, element,
+  parameter or temporary it initializes, and for a call the object the
+  callee's return statement initializes ([stmt.return]/2). Where a class
+  prvalue is used as a value (the right operand of an assignment, the operand
+  of a conversion), it initializes a temporary destroyed at the end of the
+  full-expression, which is read ([class.temporary]/2). The machine's
+  initialization lists are therefore by subobject path, not by cell.
+- **[D]** Declarations and expressions ([stmt.ambig]): a statement that can syntactically be a
+  declaration is one, so `T(x) = 5;`, `S(y);`, `T(e)[5];` and `T(d), e;` declare, and `T(x) + 1;`
+  and `S(x).v;` are expressions. Disambiguation precedes parsing (/3): when the reading as a
+  declaration stops at a construct not in the reference yet, the statement is rejected so, not read
+  as an expression instead. A declarator may be parenthesized ([dcl.meaning.general]/8): without a
+  ptr-operator in front the parentheses change nothing, and the array bounds after them bind first
+  (`T (a[2])[3]` is `T a[2][3]`); `T (*p)` is `T *p`.
+- **[D]** [basic.scope.block]/2: a declaration in the substatement of a `for` statement conflicts with
+  one of its init-statement, as one in the outermost block of a function body does with a parameter;
+  a substatement that is a block has one scope ([basic.scope.block]/1, note). The init-statement is in
+  the `for` statement's own block scope (/1), so a typedef-name of the enclosing block does not
+  conflict with a variable it declares, and a typedef-name or class in the substatement conflicts with
+  a variable of the init-statement (`Scope.guard`). [basic.scope.scope]/4, /6: a variable and a
+  function of one name in a namespace scope conflict, in either order.
+- **[I]** Not accepted yet: pointers and references to arrays and functions (`T (*p)[3]`,
+  `T (*f)(int)`); in a parameter, a parenthesized declarator, an array type, a default argument
+  of a member function ([dcl.fct.default]) and `...`. Before, a parameter written so was rejected
+  as ill-formed, which `int x(int(a));` is not ([dcl.ambig.res]/1).
+- **[I]** Not accepted yet: an elaborated-type-specifier that would declare a class other than
+  in `class-key identifier ;`, a class declared after a variable of the same
+  name in one scope, a class defined in a `for` statement or after other
+  specifiers, parenthesized initializers, a braced list after a compound
+  assignment, and `void()`.
+- **[I]** A reference member bound to a temporary in aggregate
+  initialization, which [class.temporary]/6 would extend, is rejected as not
+  in the reference yet; so is a reference variable bound to a subobject of a
+  temporary reached other than by member access and subscripts.
+- **[I]** Memory is one cell per scalar, not bits (section 9.1), a bit-field
+  included. Nothing in the subset can observe the difference, since it has no way
+  to reinterpret storage.
+- **[D]** The order of evaluation is a policy (`formal/Cxx/Policy.lean`, DESIGN.md component 1),
+  applied by semantic analysis and recorded in the typed tree; the machine executes the recorded
+  order and never chooses one. Where the draft leaves an order open, the node carries a `Seq`:
+  the operands of the arithmetic, comparison and pointer operators, which are unsequenced
+  ([intro.execution]/10), and the initializations of the parameters of a call, which are
+  indeterminately sequenced ([expr.call]/8), a constructor's included when its arguments are a
+  parenthesized expression-list ([intro.execution]/14). Elaboration leaves those `unset`; the
+  sequencing step (`formal/Cxx/Sema/Sequencing.lean`, after the translation unit is checked)
+  writes the policy's order into each, and the machine stops with an internal error on an
+  `unset` one. Every other order is the rule's own and no policy changes it: `&&`, `||`, `,`,
+  `?:`, shifts, subscripts, `.*`, assignment right before left (also in operator notation,
+  [over.match.oper]/2), the postfix-expression and object expression before the arguments
+  ([expr.call]/8), braced-init-lists ([dcl.init.list]/4), aggregate elements ([dcl.init.aggr]/8),
+  mem-initializers ([class.base.init]/15); and a called function's body runs whole, never
+  interleaved with the caller's evaluations ([intro.execution]/12). The parameters are destroyed
+  in the reverse order of their construction in either order ([expr.call]/7).
+- **[I]** Policy for the open orders: the policy offers two, left to right (`--order ltr`, the
+  default) and right to left (`--order rtl`), each applied to every open construct of the
+  program. Each is one of the executions the draft allows; together they are a sample, not all
+  of them: three or more unsequenced operands or arguments, or the interleaving of two
+  unsequenced operands' subexpressions, have orders neither produces (section 9.5: the executor
+  judges the executions it is given). GCC on x86-64 initializes parameters right to left and
+  Clang left to right, so the two orders are those of the two compilers in the tests.
+- **[I]** A program whose observable behavior depends on an open order has more than one allowed
+  behavior. The tests detect it by running every program under both orders (`tests/run/run.py`):
+  a program whose outcome or output differs between them must declare the second with
+  `// expect rtl:`, and a compiler's binary must then behave as one of the two; a program without
+  the declaration must behave the same under both. If either order is undefined, the program has
+  undefined behavior with that input ([intro.abstract]/5), even if the other exits normally
+  (`order-undefined-in-one-order.cpp`); nothing is then required of the compilers' binaries.
+  `tests/run/agreement.sh` compares the two implementations under both orders.
+- **[D]** [intro.execution]/16: in an evaluation as a core constant expression the open orders
+  are lexical. The initializer of a constant-initialized variable therefore gets the order as
+  written whatever the policy. In the subset no constant expression has a side effect, so the
+  difference is not observable yet; it will be with constexpr functions.
+- **[D]** The evaluator executes decisions semantic analysis records in the typed tree (DESIGN.md,
+  build order). Made there now, besides conversions, the functions chosen (calls name the
+  definition semantic analysis selected, by its key) and the order of evaluation (above):
+  - temporaries: a class prvalue reaches the machine only where it initializes an object, its
+    result object, or under the temporary materialization conversion semantic analysis applies
+    ([class.temporary]/2), also to a discarded-value expression ([expr.context]/2): an
+    expression statement, the left operand of a comma, the iteration expression of a `for`, the
+    object expression of a static member ([expr.ref]/2) and the operand of a cast to void
+    ([expr.static.cast]/4). The machine stops with an internal error on any other class prvalue;
+    before, it made a temporary of its own for one;
+  - the destruction of a class object (`DtorPlan`, [class.dtor]/13): the destructor whose body
+    runs, then the subobjects to destroy in order, the direct non-variant members in the reverse
+    order of their declaration, an array member's elements in reverse, then the base class
+    subobject; before, the machine found the destructor by class and walked the layout;
+  - when each parameter is destroyed ([expr.call]/7, implementation-defined): a policy entry,
+    as the Itanium C++ ABI does (a parameter of a class with a destructor that is not trivial at
+    the end of the full-expression, the others when the function exits), recorded per parameter;
+  - the return with operand 0 at the end of `main` ([basic.start.main]/5), now a statement of its
+    body instead of a case the machine made for a function named `main`.
+- **[D]** The machine's objects are its allocations, and a variable (section 3) is not its object
+  ([basic.pre]/7, [intro.object]/1). The machine gives a variable with static storage duration, and
+  a temporary bound to a reference with static storage duration, one allocation for the program
+  (`State.globals`, by `Obj`: a `VarId` or a `TempId`); and a parameter, a variable with automatic
+  storage duration, or a temporary bound to a reference with automatic storage duration, a new
+  allocation at each execution of its declaration in each call, found in the frame by its ID, the
+  latest first (`Frame.locals`; [basic.stc.auto]/1, [stmt.dcl]/2): the parameters and locals of a
+  recursive call, and the locals of a loop's body in each iteration, are objects of their own
+  (`entity-var-objects-per-call.cpp`). Since S11 variables and temporaries no longer share a counter
+  (`Env.nextId` is gone): a variable's ID is its entry in the table of variables, a named temporary's
+  comes from `Env.nextTemp`. Nothing compares or orders these IDs. The order of constant and dynamic
+  initialization and of destruction of objects with static storage duration is that of
+  `Program.globals`, the order of their definitions ([basic.start.static]/2, [basic.start.dynamic]/3,
+  [basic.start.term]/3), and a block's objects are destroyed in the reverse order of their
+  allocation, as before; every program gives the outcome and messages it gave before S11.
+- **[I]** The machine still decides, to be made explicit with the IR's cleanups: which complete
+  objects are destroyed at the exit of a block, at the end of a full-expression and after
+  `main` (by allocation, a destructor running where the class has a plan), and the elements of a
+  complete object of array type in reverse order; that initializing a member of a union begins its
+  lifetime ([basic.life]/1, [class.union.general]/6), found from the path of the initialization;
+  the value a store gives a bit-field ([expr.assign]/7, `bitValue`), from the layout; whether
+  equal string literals share one object ([lex.string]/9, unspecified: they do), which belongs in
+  the policy object. (The functions a call runs, which the machine found by key strings, are
+  given by ID since S8: section 3.)
+- **[D]** Phase 7 runs one top-level declaration at a time (`formal/Cxx/Translate.lean`,
+  `lang::translate`): the parser hands each to semantic analysis as soon as it is parsed, and
+  it is analyzed before the next is parsed. A class goes at its closing brace, once the
+  complete-class contexts of it and of its nested classes are parsed
+  ([class.mem.general]/7). The checks of the whole translation unit (`main`,
+  [basic.def.odr]/12) follow its end. So of two errors, the one in the earlier
+  declaration is reported, whether it is found by the parser or by semantic analysis.
+- **[D]** The parser keeps no table of names; it asks semantic analysis (DESIGN.md, component 3).
+  Semantic analysis's declarations (`formal/Cxx/Sema/Lookup.lean`, mirrored by
+  `src/lang/lookup.h`) are events of the log of section 2.1, appended at their points of
+  declaration ([basic.scope.pdecl]) as the parser reaches them: a variable before its initializer
+  (/1), a class's name after its identifier (/3), an enumeration's name after its enum-head (/3),
+  an enumerator after its definition (/5), a member as its member-declarator ends. The state the
+  parser holds at a point is the log up to it with the context there: the scope chain (namespace,
+  block, enumeration, class and complete-class scopes, each the scope an event opened) and the
+  access context (α: the classes of which the point occurs in a direct member, or a declaration
+  whose access is checked again, [class.access.general]/5). So a declaration precedes the point
+  exactly when it is in that log (section 2.3), and a scope that has ended keeps its declarations
+  in the log but leaves the chain. Every question about a name goes through one query, `classify
+  (cx : Ctx) name`: unqualified lookup ([basic.lookup.unqual]), type-only lookup ([basic.lookup.elab]/1,
+  [basic.lookup.qual.general]/1, [class.derived.general]/2), the innermost scope
+  ([basic.scope.scope]/4), a member of a class with its bases ([class.qual]/1,
+  [class.member.lookup]), or the class's own scope ([class.pre]/2, [class.mfct]/2). It reads the
+  log only through recorded reads (section 5), and its answer is a type-name (and whether a
+  typedef-name), another name, or nothing, with the declaration found (its event's ID; for an
+  injected-class-name the start of its class's definition), the class that declares a member,
+  whether it is an injected-class-name, and whether it is a member type not accessible where it is
+  named. A search in a class scope ([class.member.lookup]/3 to /5, single inheritance)
+  looks at the class's own members, then its injected-class-name, then those of its base classes
+  nearest first; a declaration in a nearer scope hides one in an enclosing scope
+  ([basic.scope.hiding]/1), and a variable, function or enumerator hides a class or enumeration of
+  its scope (/2). The questions about entities (union, final, base class, enclosing class) read the
+  class's events.
+- **[D]** [basic.scope.block]/1: each substatement of a selection or iteration statement has its
+  own block scope, one that is a compound-statement only that one (the note); so
+  `typedef int T; if (c) int T = 2;` declares a second `T`, which is gone after the statement.
+  Before, the substatement's declarations went to the enclosing scope for the length of the
+  statement, and that program was called ill-formed. The selection or iteration statement's own
+  scope (/1) would hold only the declarations of a condition or an init-statement of `if` and
+  `switch`, which the subset does not accept; it is not entered.
+- **[D]** [basic.scope.enum]/1, [dcl.enum]/12: an enumerator-list is in its enumeration's scope,
+  where each enumerator is bound; an unscoped enumeration's enumerators are also bound in the
+  scope that contains the enum-specifier, after it. Before, the earlier enumerators were declared
+  in the enclosing scope for the length of the list and removed again.
+- **[D]** [basic.scope.pdecl]/3: the enumeration's name is declared at the end of its enum-head,
+  so it hides an outer name in its own enumerator-list (`const int E = 1; enum E { a = E };` is
+  ill-formed); [dcl.enum]/6: an enumeration whose underlying type is not fixed is incomplete there
+  (`sizeof(E)` is ill-formed), one whose underlying type is fixed is complete after its enum-base.
+  Before, the name was declared after the closing brace and an enumeration was always complete.
+- **[D]** [class.pre]/1, [basic.link]/8: a class or enumeration declared in a member function body,
+  which is parsed when the outermost class is complete, is the entity of its key, of the block scope
+  the body opens when it is parsed (section 3), wherever its tokens are. Before S10 it was identified
+  by its position in the translation unit, which a body parsed from a copy of its tokens got wrong; a
+  body is still kept as the tokens from its start to the end of the translation unit (`Parse.Body`),
+  so that its end is where as many tokens follow.
+- **[D]** [basic.link]/8, /11: a class and an enumeration of one name in one scope (`struct S;
+  enum S { a };`, `enum E { a }; struct E;`) are declarations of one entity, which one declares a
+  class and the other an enumeration, types of different kinds: the program is ill-formed. Before
+  S10 the first was accepted and the second stopped as not in the reference yet; with entities
+  keyed, the parser sees that the key of the one is that of the other (`State.classHasKey`,
+  `enumHasKey`). A member enumeration declared after a member class of its name was already
+  ill-formed as a redeclaration ([class.mem.general]/8).
+- **[D]** [basic.scope.param]/1: each parameter-declaration-clause opens a function parameter
+  scope, in which each parameter is declared once, at its locus; its default arguments are parsed
+  there, and the function body enters it again (`State.reenter`, no event), so a body parsed later,
+  a complete-class context, finds the parameters' declarations of the clause. The body's
+  compound-statement is a guarded block scope ([basic.scope.block]/2: its declarations also conflict
+  with the parameters, which the innermost lookup reports with `parent`), and a ctor-initializer is
+  in the parameter scope itself. Before, the parameters were declared again in each scope that held
+  them; the lookups are the same.
+- **[D]** [basic.scope.pdecl]/1: a parameter's locus is immediately after its declarator, so it is
+  in scope in its own default argument, for the parser's classification and for semantic analysis;
+  [dcl.fct.default]/9 then makes `int f(int x = x)` ill-formed, and `int f(int T = sizeof(T))`
+  takes the size of the parameter whatever `T` names outside. Before, only the parameters before it
+  were in scope there. GCC does not put the parameter in scope (catalogue,
+  `default-argument-own-parameter`).
+- **[D]** [class.base.init]/2: the lookup of a mem-initializer-id ignores the constructor's
+  function parameter scope: it is made with the chain without that scope
+  (`State.withoutInnermost`).
+- **[I]** Complete-class contexts ([class.mem.general]/7) keep the design of this section: the
+  outermost class parses the default member initializers and member function bodies of it and of
+  its nested classes, kept as tokens, at its closing brace, in declaration order. A class scope
+  holds no names of its own: a search in it reads the class's record, so from a point in the
+  member-specification it finds the members declared before that point, and from a complete-class
+  context, parsed when the record is complete, every member, which is the search from after the
+  class of section 2.4. Analysing stored token ranges on demand (DESIGN.md, component 3) is not
+  needed for this, and waits for the cycles it must diagnose (CWG 2335, default arguments).
+- **[D]** Semantic analysis binds each unqualified-id in an expression to what the parser's lookup
+  answered there, not by a search of its own: the syntax tree records with the name the lookup set
+  `classify` found (`Ref`: the IDs of the declarations' events, latest first, those of the kind
+  found, [basic.lookup.general]/3, [basic.scope.hiding]/2; and the naming class of a member found in
+  the scope of a class, [class.access.base]/5), and each declaration in the tree carries the ID of
+  its own event. Semantic analysis keeps the entities by those IDs (`Env.decls`, C++ `entityOf`):
+  a variable, parameter, enumerator or enumeration name when it is declared, a member of a class as
+  it is declared in the member-specification and again, with what the complete class says of it,
+  at its closing brace (`classEntities`). A name denotes the entity of the first declaration of its
+  lookup set that has one (`Env.bound`); a member found from a class derived from the one that
+  declares it is named in the naming class (`via`); a call's candidates are the functions whose
+  declarations are in the set ([over.call.func]/3). `Formal/Binding.lean` proves that the set
+  starts with the declaration found and that a name is bound only to the entity of a declaration
+  of its set. The conflicts of a declaration with earlier ones ([basic.scope.scope]/4,
+  [basic.scope.block]/2) are judged against what the innermost lookup found before it, which the
+  tree records with the declaration (`prior`), not against scopes of semantic analysis; scopes of
+  its own are gone (`Env.scopes`, the C++ `vars`). Every existing program translates as before; one
+  bug was found and fixed: semantic analysis's scope of a class in its member-specification held
+  only its static members and enumerators, so `struct S { int a; static const int n = sizeof(a); };`,
+  a bit-field width `sizeof(a)` and a member enumerator `N = sizeof(a)` were called ill-formed
+  ('a' was not declared), where [class.member.lookup]/3 finds the data member and
+  [expr.prim.id.general]/4 lets an unevaluated operand name it (probes
+  `lookup-member-unevaluated-in-*`).
+- **[D]** Completeness of a class or an enumeration ([basic.types.general]/5, [class.mem.general]/8,
+  [dcl.enum]/6) is answered from the log: complete at a point exactly when its `complete` or
+  `enumComplete` event precedes it (`Lookup.isComplete`, a query over the log like `classify`;
+  `Formal/Binding.lean`, `isComplete_iff`, monotone and reusable). Semantic analysis keeps the point
+  it has reached (`Env.point`): it starts where the previous top-level declaration ended and moves
+  past each declaration and each class's or enumeration's completion as analysis reaches it; a
+  complete-class context is analyzed at the point where the parser parsed it, once the outermost
+  class was complete (MODEL 2.4; `MemberDecl.initPoint`, `MethodDef.bodyPoint`). What analysis
+  recorded of a class or an enumeration is used only where the log says it is complete there
+  (`Env.cls?`, `Env.enum?`); an instrumented run over every test program found no point where the
+  two disagreed.
+- **[D]** The member lookups semantic analysis makes are uses of `classify`, run at the point it has
+  reached. The lookup context of a member-qualified name is the type of its object expression
+  ([basic.lookup.qual.general]/2), which semantic analysis knows only once it has analysed that
+  expression, so it asks the lookup of the name after `.` or `->` itself, from the point where the
+  name appears (/3); so too the lookup after a nested-name-specifier nominating a class, in `C::m`,
+  `&C::m` and `E.C::m` ([class.qual]/1), and of a designator's identifier, whose lookup set "in C
+  ([class.member.lookup])" decides what it designates ([dcl.init.aggr]/3.1). The query is the
+  parser's, `classifyQ` with `.own c` and then `.member c` (a class's own members and its
+  injected-class-name, then its base classes nearest first, [class.member.lookup]/3 to /5), over
+  the log up to the point (`Lookup.classifyAt`, `Env.lookupMember`; C++ `State::classifyAt`,
+  whose reads see the log up to the point, and `Sema::lookupMember`). It reads neither the scope
+  chain nor the class-heads (which only the access of member types found by an unqualified search
+  in a class scope reads), so it is asked with no scope chain and the access context of the
+  construct, and its reads are recorded like the parser's: `--check-reuse` covers it. The name is
+  bound to the entity of its lookup set (`Env.bound`): a data member's entity carries its index
+  among the subobjects of its class (`VarInfo.field`, set by `classEntities` by position), a static
+  data member's is its variable, an enumerator's its value; the base class subobject path is the
+  hops from the naming class to the class that declares the member; access is checked as named in
+  the naming class ([class.access.base]/5); and a member call's candidates are the member functions
+  whose declarations are in the set ([over.match.funcs.general]/1, `MethodInfo.id`). A
+  mem-initializer-id that is not a type is bound by the declarations the parser's lookup found, from
+  the chain without the constructor's parameter scope (`MemInit.ref`, [class.base.init]/2); it must
+  be a non-static data member of the constructor's class itself. The access rules' view of base
+  classes (`Env.view`) is the base classes the log's `define` events before the point give
+  (`Lookup.viewAt`): analysis moves its point past a class's `define` event when it reaches its
+  class-head, so in its member-specification its base class is known without a record of classes
+  being defined. `Formal/Binding.lean` proves that the lookup set starts with the member found, that
+  the member bound is the entity of a declaration of the set, and that a call's candidates are in
+  the set (`lookupMember_bound`, `candidates_in_set`); `classify_reuse` covers these lookups and
+  the view (`classifyAt_reuse`, `clsAt_reuse`). Every existing program translates as before, in
+  both implementations, messages included. A designator may name a member of an aggregate base
+  class (/3.1, the lookup set's subobject an aggregate base of C), which Clang and GCC do not
+  implement (catalogue, `designator-base-member`); one that names a member a derived class hides
+  designates the derived class's member.
+- **[I]** What semantic analysis still matches by name, since the rule is not name lookup or the
+  question is about one list: the member function a qualified declarator-id defines outside its
+  class (declaration matching, [dcl.meaning.general]/3, with the member function's
+  parameter-type-list and qualifiers; a static data member so defined is the variable of its key
+  `member(class, name)` in the table of variables since S11, section 3); the members of a class's anonymous union members and its
+  enumerators of member enumerations when the class checks them against its other members
+  ([class.mem.general]/8); duplicates within one list: members, enumerators, parameters
+  ([basic.scope.scope]/4) and mem-initializers ([class.base.init]/5). A class's records
+  (`ClassInfo`) are reached by the class found, and within them a member by its index.
+- **[D]** [basic.lookup.qual.general]/3: a qualified name is looked up in its lookup context from
+  the point where it appears, so `C::m` in the member-specification of `C`, outside a complete-class
+  context, finds the members declared before it and those of its base classes
+  ([class.member.lookup]/3, /4 and its note): `struct S { static const int n = 3; static const int
+  m = S::n; };` is well-formed, and `sizeof(S::x)` there names the data member `x` declared before
+  ([expr.prim.id.general]/4). Both implementations called these ill-formed ("the class is incomplete
+  here") until S9, though Clang and GCC accept them (probe `lookup-qualified-incomplete`). A static
+  member or an enumerator so named is the entity its declaration bound; a data member gives the type
+  it was declared with.
+- **[I]** Not in the reference yet, though the draft allows them: class member access `E.m` in the
+  definition of the class of `E`, which [expr.ref]/5 exempts from completeness (GCC accepts it,
+  Clang rejects it: a candidate for the catalogue once the reference runs it); `&C::m` there
+  ([expr.unary.op]/3 asks for no complete class); a member of an anonymous union member named by
+  `C::m` before `C` is complete; and a mem-initializer naming a member of an anonymous union member
+  ([class.base.init]/2, [class.union.anon]/1). Each needs the place among the subobjects of a member
+  of a class not complete yet, or the initialization of a variant member by a constructor. Before
+  S9 they were called ill-formed.
+- **[I]** Not accepted yet: an opaque-enum-declaration, an enum-specifier
+  after other specifiers or in a `for` statement, and a variable declared
+  before an enumeration of the same name in one scope.
+- **[I]** A reference is never usable in a constant expression, though
+  [expr.const.init]/6 allows a constant-initialized one.
+- **[I]** `sizeof` of an array inside its own initializer is rejected while
+  the bound is unknown only when the operand names the variable directly;
+  the type is not tracked as incomplete ([dcl.array]).
+- **[I]** A relational comparison that [expr.rel]/4 does not order, and
+  equality between a past-the-end pointer and a pointer into another
+  allocation, stop as `unspecified` ([expr.rel]/4, [expr.eq]/4) instead of
+  choosing a result.
+
+## Prior models
+
+| Area | Model | Mechanized | Used here |
+|---|---|---|---|
+| Refinement and UB | CompCert (Leroy) | Coq | section 1 |
+| Subobjects, dominance | Wasserrab, Nipkow, Snelting, Tip 2006 | Isabelle | section 11 (contrast) |
+| Layout | Ramananandro, Dos Reis, Leroy 2011 | Coq | section 10 |
+| Construction states | Ramananandro, Dos Reis, Leroy 2012 | Coq | section 9.1 |
+| Bytes and fragments | CompCert memory v2; CH2O (Krebbers 2015) | Coq | section 9.1 |
+| Provenance | PNVI-ae-udi (Cerberus) | executable | section 9.4 |
+| Concurrency | Batty et al. 2011; RC11 (Lahav et al. 2017) | HOL4; paper | not used |
+| Templates | Siek and Taha 2006 | Isabelle | not used (type parameters only) |
+
+No published formal model was found for: modules and reachability, the ODR,
+"same entity", substitution failure, points of instantiation, constraint
+satisfaction, overload resolution's order properties, constant evaluation, or
+implicit object creation. Sections 2 to 8 and 9.2 to 9.4 are therefore first
+formulations and have had no independent review.

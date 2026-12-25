@@ -1,0 +1,575 @@
+# kijun: design
+
+**Goal:** a spec-perfect, mathematically reasoned C++ compiler, recording on the
+way how existing compilers differ from the standard and from each other.
+
+The repository therefore expresses three things:
+1. **The standard**, as an executable Lean definition of the working draft in
+   `spec/`, read strictly.
+2. **How Clang, GCC and MSVC depart from it**, including non-standard features
+   such as `#pragma once`, as a checked catalogue.
+3. **A compiler** in C++ that agrees with (1), and with (2) when asked to
+   behave like one of them.
+
+This document records the architecture decisions and their reasons. The
+definitions they rest on are stated mathematically in [`MODEL.md`](MODEL.md);
+section numbers below refer to it.
+
+## Principles
+
+1. **Each rule is specified once in Lean and implemented once in C++**, and
+   cites its paragraph in both, e.g. `[over.ics.rank]/3`.
+2. **Every semantic question is asked in a context** (MODEL 2.3): a lookup
+   point, a point set, a scope, an access context and a template context.
+3. **Committed facts are never retracted.** Translation only adds facts.
+4. **Every choice the standard leaves open is explicit configuration**, never
+   silent behavior.
+5. **Guarantees are stated with their limits** (see "Limits"). Tests can refute
+   an invariant; only construction can establish it.
+
+## Core decisions
+
+### Storage: one schema, typed IDs
+- Every node kind is declared once in a schema. The reader, writer, structural
+  hash, structural equality, printer, visitor, substitution transform and
+  invariant checker are generated from it. Reason: hand-kept copies drift apart.
+- Nodes live in per-kind tables and refer to each other by typed 32-bit IDs.
+  Limit: 2^32 entries per table, counting everything imported.
+- A structural hash only selects candidates; equality is decided by comparison.
+- Source locations are 64-bit and index a lossless token store that records the
+  macro-expansion tree.
+- The generator is `build/schemagen` (`src/schema/gen.cpp`, C++20 without the standard library).
+  So far its one schema is `schema/events.schema`: the event log of the language subset and the
+  tables of entities, classes, enumerations, functions and variables. From it it writes the typed
+  IDs (`EventId`, `ScopeId`, `ClassId`, `EnumId`, `FunId`, `VarId`, and `TempId`, which numbers the
+  temporaries a reference extends and indexes no table) to `formal/Cxx/Ids.lean` and
+  `src/lang/ids.h`, and the rest to `formal/Cxx/Sema/Events.lean` and `src/lang/events.h`: the event
+  type and the keys of entities (`ClassKey`, `EnumKey`, `Fun`, `VarKey`) with their constructors (one flat C++
+  record whose fields are shared by name across alternatives), the C++ table of each node indexed by
+  its ID with the pools of its own lists, the equality-keyed tables (below), the read type and its
+  relation `matches` to the events that answer a read (the invalidation rule of tracked reuse, so the
+  two implementations cannot drift on it), and a printer whose text the two implementations must
+  produce alike (`tests/run/events.sh`). The IDs are a module of their own, the lowest of the
+  subset: types carry the IDs of classes and enumerations (`Ty` in `Ast.lean`, `Type` in `lang.h`),
+  and the events name types, so the IDs cannot be generated with the events (`Events.lean` imports
+  `EventTypes.lean`, which imports `Ast.lean`); a module below `Ast.lean` breaks that cycle without
+  moving the types onto the schema first. The generated files are checked in; `make generate`
+  rewrites them and `make test` fails if they are stale. Types the schema names but does not define
+  (`Kind`, `Region`, `Access`, `Ty`, `RefQual`) are written by hand in `EventTypes.lean` and
+  `eventtypes.h`, with their printers.
+- `table NAME of NODE id ID` declares a table of NODEs whose identity is equality of keys, indexed
+  by ID. The generator writes for it, in Lean, an instance of the one table of `formal/Cxx/Table.lean`
+  (`declare`, which finds the key or adds it at the end, `find?`, which finds it without adding it,
+  `get?` and the printer), whose properties `Formal/Entities.lean` proves once for all such tables;
+  in C++ a struct with `declare`, `find`, indexing by the ID, `truncate` and the printer; and equality of its keys (`deriving DecidableEq`, `operator==`),
+  which is why a key has no lists. The tables of classes and enumerations are such tables (S10): the
+  parser decides each class's and enumeration's ID from its key and keeps the tables with the log in
+  its lookup state (`Lookup.State.classes`, `.enums`), which a parse hypothesis that fails truncates
+  with the log. So is the table of variables (S11), which semantic analysis keeps (`Env.vars`,
+  `Program.vars`; "Entities"). A field of a node is an ID, an extern, `Bool`, `Nat` (a position, as
+  in a parameter's key) or `String`, optional or a list.
+- The table of functions is not such a table: two keys are of one function when the declarations
+  correspond ([basic.scope.scope]/3, /4; [dcl.link]/7), which is not equality of fields
+  (`Fun.same`), so its rule of identity and its `declare` stay written by hand in both languages
+  (`formal/Cxx/Sema/Entities.lean`, `src/lang/entities.h`), over an `Array Fun` indexed by `FunId`.
+  What the generator still lacks for it is a way to state a rule of identity other than equality.
+- Still to generate, as each table moves onto the schema: the reader and writer (module files,
+  component 11), structural hash and equality, the visitor, the substitution transform and the
+  invariant checker. The entities came first: functions (S8), then classes and enumerations (S10),
+  then variables (S11), with IDs decided from their keys in place of the key strings by which the
+  machine found functions, the token positions that identified classes and enumerations, and the
+  counter that variables shared with the temporaries the machine creates. Next is the typed tree's
+  nodes (`TExpr`, `TStmt` and their C++ mirrors), whose hand-written traversals (`kids`, `calls`,
+  `odrUses`, `Sequencing.expr` in Lean; `odrUses`, `exprCalls`, `seqExpr` in C++) the visitor
+  replaces; then types, interned with a `TypeId`, in place of `Ty` values in Lean and the
+  hand-interned `Types` in C++. Until a table moves, its IDs stay what they are.
+
+### Types and expressions (MODEL 4)
+- Type identity is ID equality on interned canonical nodes.
+- Signature equivalence is a separate comparison on as-written trees, used for
+  declaration matching and mangling.
+- Every instantiation-dependent construct keeps its as-written tree, and
+  substitution runs on that tree, never on the canonical form.
+
+### Entities (MODEL 3)
+- An entity has a stable ID decided from its key before any ID naming it is
+  published. Entities are never merged afterwards.
+- For an unnamed class or enumeration the parser reads ahead to the name for
+  linkage purposes before creating the entity.
+- Default arguments and a variable's declared type belong to declarations, not
+  to the entity ([dcl.fct.default], [basic.link]/11).
+- A second definition of one entity runs the [basic.def.odr] comparison. It is
+  on by default.
+- In the language subset the entities with IDs are the functions, the classes, the enumerations and
+  the variables (MODEL 3). The functions are free functions, member functions, static member functions,
+  constructors, destructors and assignment operators, those implicitly declared included; semantic
+  analysis decides each declaration's function from its key before it stores the ID, so the
+  declarations of one function share one ID; the typed tree names the function a call, a
+  constructor's initialization or a plan of destruction runs by its ID, and the machine runs that
+  function's definition. Nothing finds a function by a name. The parser decides each class's and
+  enumeration's ID from its key (its name and target scope, or for an unnamed one the event of its
+  first declaration) before any event, type or tree node stores it; types, events, the typed tree,
+  layouts and the machine carry the typed IDs (`ClassId`, `EnumId`). Semantic analysis decides each
+  variable's ID from its key (S11; MODEL 3: its target scope and name for a variable of namespace
+  scope, its class and name for a static data member, the event of its declaration for one without
+  linkage, its function and position for a parameter no event declares, its union for an anonymous
+  union variable) before it stores the ID, in its declaration (`declare` in `Elab.lean`), as it
+  decides functions' and not as the parser decides classes', because the parameters of implicitly
+  defined copy functions and unnamed parameters are keyed by their function, which only semantic
+  analysis knows. It keeps the table in its environment (`Env.vars`), which hands it to the program
+  (`Program.vars`); every entry stays. The declaration of a static data member in its class and its
+  definition outside it get one ID, the definition only if the class's declaration put its key in
+  the table. The typed tree names a variable by its `VarId` and a temporary a reference extends by a
+  `TempId` from a counter of its own, both through `Obj`; the machine gives each its object: one for
+  the program with static storage duration, one per execution of its declaration in each call with
+  automatic storage duration (MODEL 14). Nothing finds a variable by its name.
+
+### Translation state and visibility (MODEL 2)
+- Translation appends to an event log; the state only grows.
+- In the language subset the log holds the parser's declarations: scopes, declarations in
+  namespace, block and enumeration scopes, members, classes, the start of a class's definition
+  and its completion (`schema/events.schema`, `formal/Cxx/Sema/Lookup.lean`, `src/lang/lookup.h`).
+  A state is the log up to a point with the context there (the chain of scopes and the access
+  context), so a declaration precedes a point exactly when it is in the log of the state there.
+  When a scope ends its declarations stay in the log and the scope leaves the chain. A parse
+  hypothesis that fails was never committed: its events are dropped with it (see "Speculation").
+- There is no single "visible" relation. Lookup uses `precedes` at one point,
+  completeness and definitions use `reach` over the point set, and
+  argument-dependent lookup uses its own rule. Each query states which.
+- Constructs in complete-class contexts use a different point per question
+  (MODEL 2.4).
+
+### Query reuse (MODEL 5)
+A result is reused only under one of five named categories: tracked, sealed,
+point-free, licensed, definitional. The query interface records every read of
+the state, which is what makes tracked reuse sound.
+
+In the language subset the first query written this way is name lookup: `classify` is a query
+(`formal/Cxx/Query.lean`) that reads the log only through the reads of the schema (the
+declarations of a name in a scope, the members of a name in a class, what is known of a class),
+so running it records what it read. `Formal/Lookup.lean` proves that at a later point with the
+same context, after events that answer none of those reads, the answer is the same, which makes
+a remembered answer reusable (`Memo.valid`). The C++ parser can check every such reuse as it
+translates (`--check-reuse`; `tests/run/events.sh` does so on every program). It does not reuse
+answers yet: the check is how the invalidation rule is tested before anything depends on it.
+Semantic analysis asks the same query for the member lookups it makes itself, over the log up to
+the point it has reached (`Lookup.classifyAt`), with no scope chain, which those lookups do not
+read; their memos are checked the same way, against later points only.
+
+**Recheck mode** re-runs licensed queries at the unit's other points of
+instantiation against a scratch copy of the state; nothing it produces is
+committed. Results are compared by ODR correspondence, not by ID. Differences
+caused by early instantiation are reported separately as a policy-labelled
+warning.
+
+### Substitution failure (MODEL 6)
+Every rule returns a value or a `Failure{rule, location, kind}`; text is
+rendered only when a failure reaches a reporting sink. The substitution
+transform maintains the trap and barrier stack. Parsing never pushes a trap.
+
+### Speculation
+- **Tentative parsing** runs semantic analysis only where a parse decision
+  needs it: classifying a name, or typing an operand to decide a `<`
+  ([temp.names]/7). Each analysis is memoized by (token range, scope, the set
+  of declarations introduced by the current hypothesis that it bound to), and
+  is shared across hypotheses only when that set is empty. [stmt.ambig]/3
+  licenses this for names in template arguments; elsewhere it is a policy
+  entry.
+- In the language subset a parse hypothesis is the reading of a statement as a declaration
+  ([stmt.ambig]); its events are committed only if it is accepted (the reference keeps the
+  state as a value, the C++ parser restores the log to a mark).
+- **Semantic speculation** that fails drops only its result. Events it
+  committed stay committed ([temp.deduct.general]/8, note). Its nodes are not
+  reclaimed.
+
+### Executable reference in Lean
+`formal/` is a Lean 4 package (core library only, toolchain pinned) with two
+libraries:
+- `Cxx`: an executable reference semantics. Each component's rules are written
+  there as total Lean functions before the C++ implementation is built. It
+  favors clarity over speed, and is built as the `kijunref` tool.
+- `Formal`: proofs of the lemmas of MODEL.md, and of properties of `Cxx`.
+
+The C++ compiler is the product; `kijunref` is its oracle. Every test runs
+through both and the results must agree. Reasons: three prose reviews each
+found more defects than the last, while a checked definition does not regress;
+and when GCC and Clang disagree, comparing against them cannot say who is
+right, while comparing against our own stated interpretation can.
+
+The reference grows with the build order. Whether templates and modules get a
+full executable reference is decided when those steps start, from the measured
+cost per paragraph.
+
+### Dialects and the deviation catalogue
+- `formal/Cxx/Dialect.lean` defines a **dialect** as a record of switches. With
+  every switch off it is the working draft read strictly.
+- Every switch has a **catalogue entry**: the rule it concerns, what the draft
+  requires, what implementations do instead, the kind of departure (extension,
+  no diagnostic required, unspecified, implementation-defined), and for each of
+  Clang, GCC and MSVC whether it has the behavior and how we know (probed here,
+  or recalled from documentation).
+- Lean checks that each compiler's dialect agrees with the catalogue, and that
+  the standard dialect has none of the entries.
+- `tests/deviations` holds one probe per entry. Its harness checks three
+  things against the installed compilers: the strict result, which compilers
+  have the behavior, and that the reference in that compiler's dialect
+  reproduces the compiler.
+- A behavior of a real compiler that the strict reading rejects is never
+  silently accepted. It becomes a switch with an entry, or it stays rejected.
+- MSVC cannot be run here. Its entries are marked as recalled, and nothing
+  about MSVC counts as verified.
+
+### Language versions
+- The reference and the compiler implement the working draft in `spec/`. It is
+  the only version defined rule by rule here.
+- `-std=c++NN` selects an older standard as a set of **dated switches** in the
+  policy object. Each rule that a paper added or changed is tagged with the
+  standard it first appears in; an older selection turns the later ones off.
+  Defect reports apply to every version, as WG21 intends.
+- `__cplusplus` and the feature-test macros are inputs derived from the
+  selection.
+- Version dependence starts in the lexer: `<=>` is one token from C++20, `[:`,
+  `:]` and `^^` from C++26, `0o` literals from C++29.
+- Switches are added only as real code needs them, starting with what libc++
+  requires. A version counts as supported when the libc++ test suite passes in
+  that mode.
+- Limit: an older mode means "the draft minus later changes". We make no claim
+  of conformance to the text of an older standard, whose sources are not here.
+
+### Termination
+Template instantiation and constant evaluation are Turing-complete. Every
+unbounded front-end process (parser nesting, instantiation, evaluation, clause
+enumeration, recheck) has a depth limit and a step limit in the policy object.
+Recursive front-end code, including every generated traversal, checks the
+remaining host stack on entry and continues on a new stack segment, so those
+limits decide when translation stops.
+
+## Components
+
+### 1. Policy object
+One documented object holds: implementation-defined choices, limits, the chosen
+resolution of each tracked Core issue, every interpretation marked [I] in
+MODEL.md, the ABI version, contract evaluation semantics
+([basic.contract.eval]), and each language extension. The
+[intro.compliance.general] documentation is generated from it. Switches are
+tested in the default configuration and one at a time; arbitrary combinations
+are unsupported.
+
+It starts as `formal/Cxx/Policy.lean`, mirrored by `src/policy.h`, beside the target's properties
+(`formal/Cxx/Target.lean`). Its entries so far: the order of the evaluations the draft leaves
+unsequenced or indeterminately sequenced, left to right or right to left (`--order ltr|rtl` of
+both tools); and when a parameter is destroyed ([expr.call]/7), as the Itanium C++ ABI does. The policy is read by semantic analysis, never by the evaluator: semantic analysis
+records each decision in the typed tree. For the order, elaboration marks every construct whose
+order the draft leaves open, and one sequencing step (`formal/Cxx/Sema/Sequencing.lean`, which
+lists the constructs and the rules) writes the policy's order into each mark once the translation
+unit is complete (MODEL 14); the same step records, per parameter, when it is destroyed.
+
+### 2. Lexing and preprocessing
+- Phases 1 to 6 of [lex.phases] are a token-stream pipeline. Predefined macros,
+  feature-test answers, and the values of `__DATE__` and `__TIME__` are inputs.
+- Rescanning ([cpp.rescan]) uses Prosser's hide sets.
+- `#embed` data stays a single node referring to the file bytes.
+
+### 3. Parser, semantic analysis and evaluator are one re-entrant engine
+[lex.phases]/1, phase 7: constant evaluation happens during analysis, its
+values affect parsing, and it has side effects. Therefore the parser asks
+semantic analysis to classify names and splices ([basic.splice]); semantic
+analysis calls the evaluator; the evaluator calls back for instantiation,
+reflection queries and declaration injection. Each direction goes through a
+narrow interface. Complete-class contexts are stored as token ranges and
+analyzed on demand; a dependency cycle among them is diagnosed (policy entry
+for CWG 2335). Until then the language subset parses and elaborates the
+complete-class contexts of a class and of the classes nested in it at the end
+of the outermost class, in declaration order (MODEL 14).
+
+The parser keeps no table of names. Semantic analysis's declarations and its
+name lookup are one module, `formal/Cxx/Sema/Lookup.lean`, mirrored by
+`src/lang/lookup.h`: the parser appends each declaration there to the event log
+at its point of declaration, and asks every question about a name through one query,
+`classify(context, name)`, whose context carries the lookup point (the
+declarations before it), the scope chain, the access context and the kind of
+lookup. A class scope binds no names: a search in it reads the class's member
+events, those before the point, and all of them in a complete-class context, so
+the complete-class contexts see the complete class without a second copy of its
+scope. The answer names the declaration found by its event's ID. Translation
+proceeds one top-level declaration at a time:
+each is analyzed as soon as it is parsed, a class at its closing brace after its
+complete-class contexts (`formal/Cxx/Translate.lean`). Semantic analysis keeps
+no scopes of its own: the syntax tree records with each unqualified-id the lookup
+set `classify` found, by the declarations' event IDs, and with each declaration
+its own event and what the innermost lookup found before it; semantic analysis
+keeps its entities by those IDs and binds the name to them (MODEL 14). It asks
+completeness of the log at the point it has reached (`Lookup.isComplete`). The
+member named by a class member access, whose class only semantic analysis knows,
+is still found in its own records of complete classes (MODEL 14 lists these).
+
+Until the general class member lookup ([class.member.lookup], MODEL 11) is
+built, the language subset has single inheritance only: the lookup set of a name
+is that of the nearest class on the chain of base classes that declares it
+(`Lookup.nearest`, which the parser's classification and semantic analysis's
+binding of members both use). Its
+access rules for base classes and their members ([class.access.base],
+[class.protected]) are one pure module, `formal/Cxx/Sema/Access.lean`, mirrored
+by `src/lang/access.h`, which the parser (for member types) and semantic
+analysis (for every other member) call with their own view of the classes and of
+the point of use.
+
+### 4. Templates
+- Templates are stored as bound trees, never as tokens. In the signature of a
+  redeclaration, dependent names take their bindings from the first
+  declaration ([temp.over.link]/5).
+- Expressions and types carry four bits: type-dependent ([temp.dep.expr]),
+  value-dependent ([temp.dep.constexpr]), error-dependent (contains a recovered
+  error; suppresses follow-on diagnostics), and instantiation-dependent
+  (MODEL 4).
+- Instantiation is the generated substitution transform.
+  Constraint-expressions are not instantiated with their declaration
+  ([temp.inst]/19). The one exception is declaration matching under
+  [temp.constr.decl]/4, whose result is used only for equivalence.
+
+### 5. Overload resolution (MODEL 7)
+- Implicit conversion sequences are values; comparison mirrors [over.ics.rank]
+  paragraph by paragraph.
+- The tie-breaker ladder is read lexicographically (policy entry for CWG 2337).
+- "Better" is not transitive, so the best candidate is found by a tournament
+  pass plus a verification pass. Candidates are never sorted.
+- The ranking is one pure module, `formal/Cxx/Sema/Overload.lean`, mirrored by
+  `src/lang/overload.h`: a sequence is a value (the conversions in canonical
+  order with their types, the reference binding, the user-defined conversion
+  and its second sequence), each rule of [over.ics.rank]/3.2 and /4 is one
+  function, and [over.match.best] and the tournament are defined there.
+  Semantic analysis forms the sequences, which need the types and the classes,
+  ignoring what [over.best.ics.general]/2 says does not concern them (access,
+  deletedness); the selected function's arguments are then converted, which
+  diagnoses those. The tournament the reference runs is the one
+  `Formal/Overload.lean` proves correct (MODEL 7, O3 and O4).
+- The language subset resolves every overloaded choice with it (MODEL 14): calls of
+  functions that are not members, default arguments included; calls of member
+  functions, whose argument list starts with the implied object argument bound
+  to the implicit object parameter by a standard conversion sequence
+  (`icsObject`, cv- and ref-qualifiers included; a static member function's
+  parameter and a contrived object match anything); the choice of constructor in
+  each initialization ([over.match.ctor], [over.match.copy], [over.match.list])
+  and of assignment operator ([over.match.oper], [over.assign]); and the
+  conversions of `?:` operands of class type ([expr.cond]/4). The ambiguous
+  conversion sequence ([over.best.ics.general]/12) is one of the sequence values.
+  There is one implementation of the ranking; operators other than `=` cannot
+  name operator functions in the subset, so [over.match.oper] has only built-in
+  candidates there, whose interpretation is the built-in operator's.
+
+### 6. Constraints (MODEL 8)
+- Normalization precedes satisfaction, except for concept-dependent
+  constraints, which normalize during satisfaction ([temp.constr.concept]).
+- Subsumption first checks eligibility ([temp.constr.order]/3), then decides
+  entailment clause by clause without building both normal forms, under a
+  policy limit.
+
+### 7. Abstract machine (MODEL 9)
+One evaluator, three modes: reference execution, constant and manifestly
+constant-evaluated, constant and not.
+- Memory is bits with a state each, plus an object map for typing and lifetime.
+- Constant mode implements each entry of [expr.const.core]/2 as a separately
+  cited check. The undefined-behavior entry is tracked against every
+  "undefined" and "erroneous" statement in the core clauses; the draft's annex
+  is a cross-check only.
+- Angelic rules (implicit object creation, integer-to-pointer) use
+  candidate-set narrowing.
+- Evaluation contexts form a stack ([expr.const.reflect]/5). Effects on the
+  translation unit go through one interface and become events.
+- Results are reused under the tracked category, and never when they hold a
+  pointer to a potentially non-unique object.
+- Until the mid-level IR exists, the machine runs the typed tree. A class prvalue
+  initializes its result object in place, and initializations are lists of
+  (subobject path, expression), so `this` in a constructor or default member
+  initializer is the object's address. Destruction happens at block exit,
+  at the end of each full-expression for its temporaries, and after `main`
+  for static objects; a class object is destroyed by the plan semantic analysis makes for its
+  class (the destructor's body, then the subobjects in order, [class.dtor]/13), and a temporary
+  exists only where semantic analysis applies the temporary materialization conversion. Objects with static storage duration are zero-initialized,
+  then constant-initialized, then dynamically initialized in the order of their
+  definitions, all before `main`; MODEL 14 states the rules and the
+  implementation-defined choices. A stop keeps the machine's state, so the
+  output written before it is part of the result.
+- Sizes, layout and floating-point formats come from the target layer; floating
+  point is evaluated in software so results do not depend on the host. Each
+  operation computes its exact result as a fraction and rounds it once, with the
+  same function that rounds floating-point literals, so there is one rounding
+  rule to get right. Values are held as their encodings (MODEL 14).
+
+### 8. Mid-level IR
+The AST lowers to a C++-aware IR with explicit scopes, cleanups, temporaries
+with their lifetimes, result slots (guaranteed elision), and exception edges.
+It is on the main compile path and is produced per function on demand, because
+the evaluator runs on it during parsing. It has two consumers: the evaluator
+and the backend.
+
+### 9. Target layer (MODEL 10)
+Record layout, calling convention, mangling, vtables and exception tables
+(Itanium first). It sits below semantic analysis because `sizeof`, `alignof`
+and `offsetof` are constant expressions. Mangling is injective on every entity
+emitted with a symbol.
+
+The subset's record layout is in `formal/Cxx/Sema/Types.lean` (`classLayout`,
+`Layouts`) and its mirror at the top of `src/lang/sema.cpp`: the Itanium rules
+for classes with at most one non-virtual base class, bit-fields included (placed
+in bits), computed once per class at its definition. A base class subobject is
+the first subobject, at offset 0; an empty one takes no space, and the members of
+the derived class may take the tail padding of a base that is not POD for the
+purpose of layout (MODEL 14). The layout also records, for each cell, whether it
+is a bit-field and which memory location it belongs to, which the machine uses
+to reduce stored values to the width and to detect unsequenced accesses. A union
+object's first cell records its active member, which the machine checks on every
+access and sets where a member's lifetime begins. Semantic
+analysis uses it for `sizeof` and `alignof`; the machine uses the same table to
+find the cells of a subobject and the address a pointer represents, so that
+pointer comparison follows [expr.eq]/4 on the target's layout.
+
+### 10. Backend
+The evaluator in reference mode is the first way to run programs; it runs only
+programs whose external functions are modeled inside it. Native code comes from
+LLVM through its C API. Emitting C is rejected: it reintroduces C's undefined
+behavior and cannot express Itanium exceptions.
+
+### 11. Modules
+- A module file holds the committed tables and event log, plus per declaration
+  its attachment, linkage, TU-local, discarded and private-fragment flags, and
+  for a header unit its macro definitions.
+- It uses the same schema with file-local IDs. On write, IDs are renumbered in
+  a canonical order, with no iteration in address or hash order, so output is
+  deterministic. Import remaps IDs through one generated routine and re-interns
+  canonical nodes.
+- Every binding made by an instantiation whose point is in another unit is
+  checked against [basic.link]/18.
+- The unspecified choices of [module.reach]/2 and [module.global.frag]/2 are
+  policy entries.
+- The file is a cache tied to compiler version and policy, not a distribution
+  format.
+
+### 12. Standard library support
+First target: libc++ on an Itanium platform. The builtins, attributes and
+extensions its headers need are enumerated up front and each is a policy entry.
+
+## Limits
+
+- **Conformance is not provable.** The draft has open Core issues and
+  ill-formed-no-diagnostic-required rules. We report per-paragraph status
+  (implemented, tested, blocked by a named issue), not one number.
+- **Proofs cover the abstract model only.** That the draft's rules are
+  instances of the proved statements, and that the code implements them, is
+  established by review and tests.
+- **Functional equivalence is undecidable.** Programs ill-formed under
+  [temp.over.link]/7 are not detected.
+- **Licensed caches can accept an ill-formed program in every mode.** Recheck
+  finds only differences within one unit.
+- **The reference executor is not a complete undefined-behavior oracle**
+  (MODEL 9.5). It never reports undefined behavior falsely; it can miss it. It
+  judges one execution per chooser seed, and threads are out of scope.
+- **Bootstrap equality** (stage 2 equals stage 3) shows determinism and a fixed
+  point. It does not show correctness.
+
+## Testing
+
+- **Per-paragraph tests**, hand-written, tagged with the rule. The draft's
+  examples are extracted as a seed; examples touched by an open Core issue go
+  on an exclusion list.
+- **Generated invariant checker** runs after every phase in test builds.
+- **libc++ test suite** pass rate is the main progress metric from build step 6.
+- **Reference agreement**: the C++ compiler and `kijunref` must agree on every
+  test, under each order of evaluation of the policy, and produce the same event log for each
+  program both translate (`tests/run/events.sh`).
+- **Reuse checks**: the C++ parser, with `--check-reuse`, remembers each classification with
+  what it read and requires each later reuse that the invalidation rule allows to give the same
+  answer; `tests/run/events.sh` runs it on every program and requires reuses and invalidations to
+  occur.
+- **Orders of evaluation**: every program runs under both orders; one whose behavior differs
+  between them has more than one allowed behavior and must declare both, and a compiler's binary
+  must show one of them (MODEL 14).
+- **Oracle agreement on real code**: the reference, in a compiler's dialect,
+  must reproduce what that compiler produces on its own library, given its
+  inputs. Two oracles catch what one cannot.
+- **Deviation probes**: every catalogue entry is checked against the installed
+  compilers (see "Dialects").
+- **Floating-point kernel**: `tests/floats` runs a fixed set of operations on
+  encodings, boundary values included, through the reference and the C++
+  kernel, and compares both with the host's ISO/IEC 60559 arithmetic. The host
+  is an oracle there only; it never computes a result of the compiler.
+- **Differential testing** against GCC, Clang, MSVC and EDG on curated
+  conformance cases. A disagreement is recorded as our bug, their bug, or a
+  candidate Core issue.
+- **Random program generators** (Csmith, YARPGen) test the IR, the evaluator
+  and the backend only.
+
+## Build order
+
+1. Schema and generator, ID tables, source manager, failure values, policy
+   object, query interface with read tracking, test harness.
+2. Preprocessor, reference first. Done when its output matches `clang -E` on libc++ and system
+   headers, given the same inputs.
+3. C-like subset end to end: parser, semantic analysis, target layout, IR,
+   evaluator. Programs run in the evaluator.
+4. LLVM backend and minimal Itanium ABI. Programs link against libc.
+5. Classes, overloading, templates, with constant evaluation growing alongside.
+6. Constraints. libc++ headers start to compile.
+7. Modules, coroutines, contracts, reflection. Their hooks (events, evaluation
+   contexts, reflection values) exist from step 1.
+8. Self-hosting.
+
+Where the work actually stands, and what was deliberately done out of order:
+
+- Step 2 is done for the preprocessor and phases 5 and 6 (reference and C++, four dialects).
+- Step 3 is done without the IR: the language subset (reference first, then C++) parses,
+  analyzes and runs in the abstract machine on the typed tree. Step 5 has started on top of it:
+  classes with single non-virtual inheritance are in, and so is overloading of functions, member
+  functions, constructors and assignment operators (S3, S4); templates are not.
+- Step 1 is built for what the subset uses (S6):
+  - the schema generator, with one schema, the event log and the tables of entities
+    (`schema/events.schema`; "Storage" above says what it generates and what it must generate
+    later);
+  - typed IDs for the tables on that schema: events and scopes (`EventId`, `ScopeId`), and the
+    entities whose IDs are decided from their keys ("Entities"): functions (`FunId`, S8), classes and
+    enumerations (`ClassId`, `EnumId`, S10), and variables (`VarId`, S11), the last three in
+    equality-keyed tables the generator writes; and the IDs of the temporaries a reference extends
+    (`TempId`), which are not entities;
+  - the event log of the parser's declarations, from which name lookup answers visibility
+    ("Translation state and visibility");
+  - the query interface with read tracking (`formal/Cxx/Query.lean`), with name lookup as the
+    first query that carries a context (MODEL 2.3), tracked reuse proved for it and checked in
+    C++ ("Query reuse");
+  - the policy object (component 1) and the test harness, from earlier steps.
+
+  What remains of step 1: the other tables on the schema, with their generated routines (the
+  order is in "Storage": the typed tree next, then types; it also says what the generator lacks for
+  the table of functions), every entity of the subset having its ID from its key since S11;
+  the source manager with 64-bit locations into a token store that records macro expansion;
+  failure values (MODEL 6); and reuse of answers, which nothing does yet. Semantic analysis binds
+  every unqualified-id by the declaration IDs `classify` answered and decides completeness from
+  the log's `complete` and `enumComplete` events (S7); the member lookups it makes itself (class
+  member access, `C::m`, `&C::m`, designators) are the same query asked at the point it has
+  reached, its mem-initializer-ids are bound by the parser's lookup, and the access rules' view of
+  base classes comes from the log (S9, MODEL 14).
+- Step 4, the IR and backend, is deliberately deferred, and with it byte-level memory
+  (component 7 holds memory as bits; the subset's machine holds one cell per scalar), while the
+  subset runs in the abstract machine. Meanwhile the evaluator must only execute what semantic
+  analysis decided, explicit in the typed tree: conversions, the functions chosen, temporaries,
+  the order of evaluation and destructor calls. It must never decide semantics itself. The order
+  of evaluation is now semantic analysis's (component 1). Where the evaluator still decides
+  (MODEL 14 lists it), that is a debt to pay before the IR, which makes all of these explicit.
+
+## Source layout and build
+
+`src/` holds the C++ compiler, built by the top-level `Makefile` into
+`build/kijun` with `-nostdinc++`, which enforces the rule below. Each
+component mirrors its Lean reference file by file.
+
+## Implementation language
+
+C++20, modest subset: plain templates, tagged hierarchies, no exceptions for
+control flow, no coroutines, no modules. Compiler code includes no C++ standard
+library headers; it uses a small in-tree support library and C headers.
+Reason: any C++ standard header pulls in most of the language, which would put
+self-hosting after everything else. The schema generator is itself a small C++
+program, so bootstrapping needs only a C++ compiler.
+
+## Spec source
+
+`spec/` tracks the working draft (see `spec/README.md`).

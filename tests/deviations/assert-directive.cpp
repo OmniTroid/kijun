@@ -1,0 +1,2 @@
+#assert machine(x)
+a

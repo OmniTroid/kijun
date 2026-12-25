@@ -1,0 +1,7436 @@
+// Mirrors formal/Cxx/Sema/Types.lean and Elab.lean: name lookup, types, value categories
+// and the implicit conversions, producing a typed program.
+#include "lookup.h"
+#include "overload.h"
+#include "entities.h"
+
+namespace lang {
+using lookup::ClassId;
+using lookup::EnumId;
+
+bool isInteger(Basic b) {
+  return !(b == Basic::Void || b == Basic::Float || b == Basic::Double || b == Basic::LongDouble ||
+           b == Basic::NullptrT);
+}
+
+// Width in bits ([basic.fundamental], implementation-defined).
+u32 bitsOf(const Target& t, Basic b) {
+  switch (b) {
+    case Basic::Bool: case Basic::Char: case Basic::SChar: case Basic::UChar: case Basic::Char8: return 8;
+    case Basic::Short: case Basic::UShort: case Basic::Char16: return 16;
+    case Basic::Int: case Basic::UInt: return t.intBits;
+    case Basic::Char32: return 32;
+    case Basic::WChar: return t.wcharBits;
+    case Basic::Long: case Basic::ULong: return t.longBits;
+    case Basic::LLong: case Basic::ULLong: return t.llongBits;
+    default: return 0;
+  }
+}
+
+bool isSignedBasic(const Target& t, Basic b) {
+  switch (b) {
+    case Basic::SChar: case Basic::Short: case Basic::Int: case Basic::Long: case Basic::LLong: return true;
+    case Basic::Char: return t.charSigned;
+    case Basic::WChar: return t.wcharSigned;
+    default: return false;
+  }
+}
+
+// ---- object layout, [class.mem.general]/7, /24; [basic.align]; [expr.sizeof] ----------
+
+const ClassLayout* Layouts::cls(lookup::ClassId id) const {
+  for (u32 i = 0; i < classes.n; i++)
+    if (classes[i].id == id) return &classes[i];
+  return nullptr;
+}
+
+// Size and alignment. A class has the layout computed at its definition; an enumeration
+// those of its underlying type ([dcl.enum]/6); a reference member is laid out as a pointer
+// ([class.mem.general]/7). Policy (target, [basic.align]/1): a scalar is aligned to its size.
+void Layouts::sizeAlign(const Target& t, const Types& types, TypeId ty, u64& size, u64& align) const {
+  const Type& x = types[ty];
+  switch (x.kind) {
+    case TyKind::Basic: {
+      u64 sz = x.basic == Basic::NullptrT ? 8 : isFloating(x.basic) ? formatOf(t, x.basic).width() / 8 : bitsOf(t, x.basic) / 8;
+      size = sz;
+      align = sz > 1 ? sz : 1;
+      return;
+    }
+    case TyKind::Ptr: case TyKind::Ref: size = align = 8; return;
+    // policy (target, Itanium C++ ABI): a pointer to data member is a ptrdiff_t offset
+    case TyKind::MemPtr: size = align = 8; return;
+    case TyKind::Array: sizeAlign(t, types, x.inner, size, align); size *= x.bound; return;
+    case TyKind::Enum: {
+      Basic b = Basic::Int;
+      for (u32 i = 0; i < enums.n; i++)
+        if (enums[i].id == x.enm) b = enums[i].underlying;
+      size = align = bitsOf(t, b) / 8;
+      return;
+    }
+    case TyKind::Class: {
+      const ClassLayout* c = cls(x.cls);
+      size = c ? c->size : 0;
+      align = c ? c->align : 1;
+      return;
+    }
+    case TyKind::Func: size = 0; align = 1; return;
+  }
+}
+// The number of scalars (cells) of an object.
+u32 Layouts::cellCount(const Types& types, TypeId ty) const {
+  const Type& x = types[ty];
+  if (x.kind == TyKind::Array) return x.bound * cellCount(types, x.inner);
+  if (x.kind == TyKind::Class) {
+    const ClassLayout* c = cls(x.cls);
+    return c ? c->cellsN : 0;
+  }
+  return 1;
+}
+void Layouts::cellTypes(const Types& types, TypeId ty, Vec<TypeId>& out) const {
+  const Type& x = types[ty];
+  if (x.kind == TyKind::Array) {
+    for (u32 i = 0; i < x.bound; i++) cellTypes(types, x.inner, out);
+  } else if (x.kind == TyKind::Class) {
+    if (const ClassLayout* c = cls(x.cls))
+      for (u32 i = 0; i < c->cellsN; i++) out.push(cellTys[c->cellsFrom + i]);
+  } else {
+    out.push(ty);
+  }
+}
+void Layouts::cellBits(const Types& types, TypeId ty, u32 base, Vec<u32>& w, Vec<u32>& loc) const {
+  const Type& x = types[ty];
+  if (x.kind == TyKind::Array) {
+    u32 count = cellCount(types, x.inner);
+    for (u32 i = 0; i < x.bound; i++) cellBits(types, x.inner, base + i * count, w, loc);
+  } else if (x.kind == TyKind::Class) {
+    if (const ClassLayout* c = cls(x.cls))
+      for (u32 i = 0; i < c->cellsN; i++) {
+        w.push(bitW[c->bitsFrom + i]);
+        loc.push(bitLoc[c->bitsFrom + i] + base);
+      }
+  } else {
+    w.push(0);
+    loc.push(base);
+  }
+}
+void Layouts::cellVariant(const Types& types, TypeId ty, Vec<u8>& out) const {
+  const Type& x = types[ty];
+  if (x.kind == TyKind::Array) {
+    for (u32 i = 0; i < x.bound; i++) cellVariant(types, x.inner, out);
+  } else if (x.kind == TyKind::Class) {
+    const ClassLayout* c = cls(x.cls);
+    if (!c) return;
+    if (c->isUnion) {
+      for (u32 i = 0; i < c->cellsN; i++) out.push(1);
+    } else {
+      for (u32 k = 0; k < c->membersN; k++) cellVariant(types, member(*c, k), out);
+    }
+  } else {
+    out.push(0);
+  }
+}
+// The empty class subobjects of an object of the type, by offset and class, shifted by `at`
+// (Layouts.emptiesOf in Types.lean).
+void Layouts::emptiesOf(const Target& t, const Types& types, TypeId ty, u64 at, Vec<u64>& off, Vec<lookup::ClassId>& cl) const {
+  const Type& x = types[ty];
+  if (x.kind == TyKind::Class) {
+    if (const ClassLayout* c = cls(x.cls))
+      for (u32 i = 0; i < c->emptiesN; i++) {
+        off.push(at + emptyOff[c->emptiesFrom + i]);
+        cl.push(emptyCls[c->emptiesFrom + i]);
+      }
+  } else if (x.kind == TyKind::Array) {
+    u64 sz, al;
+    sizeAlign(t, types, x.inner, sz, al);
+    for (u32 i = 0; i < x.bound; i++) emptiesOf(t, types, x.inner, at + i * sz, off, cl);
+  }
+}
+// The type of the subobject at `path`: array indices and member indices.
+TypeId Layouts::typeAt(const Types& types, TypeId ty, const u32* path, u32 n) const {
+  for (u32 i = 0; i < n; i++) {
+    const Type& x = types[ty];
+    if (x.kind == TyKind::Array) {
+      ty = x.inner;
+    } else if (x.kind == TyKind::Class) {
+      const ClassLayout* c = cls(x.cls);
+      if (!c) return ty;
+      ty = path[i] < c->membersN ? member(*c, path[i]) : const_cast<Types&>(types).basic(Basic::Void);
+    } else {
+      return ty;
+    }
+  }
+  return ty;
+}
+// Index of the first cell of the subobject at `path`.
+u32 Layouts::cellIndex(const Types& types, TypeId ty, const u32* path, u32 n) const {
+  u32 r = 0;
+  for (u32 i = 0; i < n; i++) {
+    const Type& x = types[ty];
+    if (x.kind == TyKind::Array) {
+      r += path[i] * cellCount(types, x.inner);
+      ty = x.inner;
+    } else if (x.kind == TyKind::Class) {
+      const ClassLayout* c = cls(x.cls);
+      if (!c || path[i] >= c->membersN) return r;
+      if (c->isUnion) r++;   // the record of the active member
+      for (u32 k = 0; k < path[i]; k++) r += cellCount(types, member(*c, k));
+      ty = member(*c, path[i]);
+    } else {
+      return r;
+    }
+  }
+  return r;
+}
+// Offset in bytes of the subobject at `path`.
+u64 Layouts::offsetOf(const Target& t, const Types& types, TypeId ty, const u32* path, u32 n) const {
+  u64 r = 0;
+  for (u32 i = 0; i < n; i++) {
+    const Type& x = types[ty];
+    if (x.kind == TyKind::Array) {
+      u64 sz, al;
+      sizeAlign(t, types, x.inner, sz, al);
+      r += path[i] * sz;
+      ty = x.inner;
+    } else if (x.kind == TyKind::Class) {
+      const ClassLayout* c = cls(x.cls);
+      if (!c || path[i] >= c->membersN) return r;
+      r += offsets[c->membersFrom + path[i]];
+      ty = member(*c, path[i]);
+    } else {
+      return r;
+    }
+  }
+  return r;
+}
+
+namespace {
+
+u64 alignUp(u64 x, u64 a) { return a == 0 ? x : (x + a - 1) / a * a; }
+
+// Integer conversion rank, [conv.rank]/1.
+u32 rankOf(Basic b) {
+  switch (b) {
+    case Basic::Bool: return 0;
+    case Basic::Char: case Basic::SChar: case Basic::UChar: case Basic::Char8: return 1;
+    case Basic::Short: case Basic::UShort: case Basic::Char16: return 2;
+    case Basic::Int: case Basic::UInt: case Basic::Char32: case Basic::WChar: return 3;
+    case Basic::Long: case Basic::ULong: return 4;
+    case Basic::LLong: case Basic::ULLong: return 5;
+    default: return 0;
+  }
+}
+
+Basic toUnsigned(Basic b) {
+  switch (b) {
+    case Basic::Int: return Basic::UInt;
+    case Basic::Long: return Basic::ULong;
+    case Basic::LLong: return Basic::ULLong;
+    default: return b;
+  }
+}
+
+// Whether every value of `from` is representable in `to`.
+bool allFit(const Target& t, Basic to, Basic from) {
+  if (to == Basic::Bool) return from == Basic::Bool;
+  u32 tb = bitsOf(t, to), fb = from == Basic::Bool ? 1 : bitsOf(t, from);
+  bool ts = isSignedBasic(t, to), fs = isSignedBasic(t, from);
+  if (fs && !ts) return false;
+  if (ts == fs) return fb <= tb;
+  return fb < tb;  // unsigned source, signed target
+}
+
+// Integral promotion, [conv.prom].
+Basic promote(const Target& t, Basic b) {
+  if (b == Basic::Bool) return Basic::Int;
+  if (b == Basic::Char8 || b == Basic::Char16 || b == Basic::Char32 || b == Basic::WChar) {
+    static const Basic list[] = {Basic::Int, Basic::UInt, Basic::Long, Basic::ULong, Basic::LLong, Basic::ULLong};
+    for (Basic c : list)
+      if (allFit(t, c, b)) return c;
+    return b;
+  }
+  if (rankOf(b) < rankOf(Basic::Int)) return allFit(t, Basic::Int, b) ? Basic::Int : Basic::UInt;
+  return b;
+}
+
+bool isArith(Basic b) { return isInteger(b) || isFloating(b); }
+
+// Usual arithmetic conversions for two integer types, [expr.arith.conv]/1.5.
+Basic usualArith(const Target& t, Basic a, Basic b) {
+  a = promote(t, a);
+  b = promote(t, b);
+  if (a == b) return a;
+  bool sa = isSignedBasic(t, a), sb = isSignedBasic(t, b);
+  if (sa == sb) return rankOf(a) >= rankOf(b) ? a : b;
+  Basic s = sa ? a : b, u = sa ? b : a;
+  if (rankOf(u) >= rankOf(s)) return u;
+  if (allFit(t, s, u)) return s;
+  return toUnsigned(s);
+}
+
+// The common type of the usual arithmetic conversions, [expr.arith.conv]/1. With a floating
+// operand: the floating type of the higher floating-point conversion rank; the ranks of the
+// standard floating-point types are ordered ([conv.rank]/2).
+Basic usualArithAll(const Target& t, Basic a, Basic b) {
+  if (!isFloating(a) && !isFloating(b)) return usualArith(t, a, b);
+  if (a == b) return a;
+  if (!isFloating(a)) return b;
+  if (!isFloating(b)) return a;
+  return floatRank(a) >= floatRank(b) ? a : b;
+}
+
+struct VarInfo {
+  Str name;
+  // The variable the name denotes (MODEL.md 3), for a variable; for a member of an anonymous union
+  // variable, that variable; NONE otherwise. Mirrors VarInfo.var.
+  lookup::VarId var;
+  bool c;
+  TypeId ty;
+  bool global;
+  u32 scope;
+  bool isEnumerator = false;   // the name is an enumerator with this value, not a variable
+  u64 value = 0;
+  bool isType = false;         // the name is a type name for `ty`
+  // The name is a non-static member of this class: a data member of type `ty`, or (`method`)
+  // a member function.
+  ClassId memberOf{};
+  bool method = false;
+  u32 level = 0;               // the function nesting of an automatic variable ([basic.def.odr]/10)
+  u32 bit = 0xffffffffu;       // a data member that is a bit-field of this width ([class.bit]/1)
+  // A member of the anonymous union variable `var` ([class.union.anon]/1): the union and the
+  // member's index.
+  ClassId anonUnion{};
+  u32 anonIdx = 0;
+  // A member of a base class found in the scope of a class: that class, the designating class,
+  // and the class that declares it; for a static member or an enumerator its declared access,
+  // checked where it is named ([class.access.base]/5).
+  ClassId viaCls{}, viaDecl{};
+  Access acc = Access::Public;
+  // For a member, the class that declares it; a lookup that finds it by a search in the scope of a
+  // class derived from it names it there (`viaCls`). Mirrors VarInfo.owner.
+  ClassId owner{};
+  // A non-static data member of a complete class: its index among the subobjects of the class; for
+  // a member of an anonymous union member ([class.union.anon]/1), the index of that member, and
+  // the member's index in the union in `fieldIn`. Mirrors VarInfo.field.
+  u32 field = 0xffffffffu, fieldIn = 0xffffffffu;
+};
+// An enumeration ([dcl.enum]). Without a fixed underlying type its values are those in
+// [lo, hi] (/8).
+struct EnumInfo {
+  EnumId id;
+  bool isScoped, fixed;
+  Basic underlying;
+  long long lo;
+  u64 hi;
+  struct Enumerator { Str name; u64 v; };
+  Vec<Enumerator> es;
+};
+// A function that is not a member ([dcl.fct]), the function `fn` ([basic.link]/8); mirrors FunSig
+// in Elab.lean. `defaults` holds, per parameter, the default argument supplied so far converted to
+// the parameter's type, or NONE ([dcl.fct.default]/4, /5).
+struct FunSig {
+  Str name;
+  TypeId ret;
+  Vec<TypeId> params;
+  bool defined;
+  lookup::FunId fn;
+  Vec<u32> defaults;
+  bool cLinkage = false;
+  Vec<u32> ids;   // the events of its declarations ([basic.scope.pdecl]/1), which name lookup finds
+};
+
+// A non-static data member ([class.mem.general]); `c` also when it is an array of const
+// elements.
+struct MemberInfo {
+  Str name;
+  TypeId ty;
+  bool c;
+  Access access;
+  // The member has a default member initializer ([class.mem.general]/12), and once elaborated
+  // (`dmiDone`) its initializations of the member's subobjects, in Sema::dmis (an expression
+  // in it that is not InThis is evaluated with `this` pointing to the object of the class).
+  bool hasInit = false;
+  bool dmiDone = false;
+  // The default member initializer binds a reference member to a temporary, which is
+  // ill-formed where it is used ([class.base.init]/13).
+  bool dmiTemp = false;
+  u32 dmiFrom = 0, dmiN = 0;
+  u32 width = 0xffffffffu;   // a bit-field, of this width ([class.bit]/1)
+  bool anon = false;         // an anonymous union member, with an empty name ([class.union.anon]/1)
+  // The base class subobject, with an empty name and the access of the base-specifier
+  // ([class.derived.general]/2).
+  bool base = false;
+};
+// A non-static member function ([class.mfct]); `c` is its cv-qualifier-seq.
+struct MethodInfo {
+  Str name;
+  TypeId ret;
+  u32 paramsFrom, paramsN;   // in Sema::methodParams
+  bool c;
+  Access access;
+  bool deleted;              // defined as deleted ([dcl.fct.def.delete])
+  bool isStatic = false;     // a static member function ([class.static.mfct]): it has no `this`
+  int rq = -1;               // its ref-qualifier ([dcl.fct]/1): 0 for `&`, 1 for `&&`, -1 for none
+  lookup::FunId fn = {};     // the function it is ([basic.link]/8)
+  // The event of its member-declaration ([class.mem.general]/3), which class member lookup finds
+  // ([over.match.funcs.general]/1: the candidates are the functions of the lookup set).
+  u32 id = 0xffffffffu;
+};
+// A static data member ([class.static.data]): one object with static storage duration, the
+// variable `id`, not a subobject of the class.
+struct StaticInfo {
+  Str name;
+  TypeId ty;
+  bool c;
+  Access access;
+  lookup::VarId id;   // its variable, whose key is member(class, name)
+  bool isInline;   // its declaration in the class is its definition (/3)
+  bool hasInit;    // a const integral one initialized in its class (/4)
+};
+// A constructor ([class.ctor]), declared by the program or implicitly.
+struct CtorInfo {
+  u32 paramsFrom, paramsN;   // in Sema::methodParams
+  bool explicit_;
+  bool deleted;
+  Access access;
+  bool copy;                 // a copy constructor, [class.copy.ctor]/1
+  bool user;                 // user-provided ([dcl.fct.def.default]/5)
+  lookup::FunId fn = {};     // the function it is ([basic.link]/8)
+  // Performed without a definition, where it is used: a deleted one, or one implicitly declared
+  // or defaulted on its first declaration that is a default constructor, which initializes the
+  // members as dmiInits says, or a trivial copy constructor, which copies the cells
+  // ([class.default.ctor]/4, [class.copy.ctor]/11, /15).
+  bool inlined = true;
+};
+// An assignment operator of a class ([over.assign], [class.copy.assign]), declared by the
+// program or implicitly.
+struct AssignInfo {
+  // The type of its one non-object parameter. The implicitly declared move assignment operator
+  // takes `X&&` (/4), which the subset has no type for: it is X with `move`.
+  TypeId param;
+  TypeId ret;
+  bool c;          // the cv-qualifier-seq of the member function
+  Access access;
+  bool deleted;
+  bool copy;       // a copy assignment operator ([class.copy.assign]/1)
+  bool move;       // the implicitly declared move assignment operator `X& operator=(X&&)` (/4, /5)
+  bool user;       // user-provided ([dcl.fct.def.default]/5)
+  int rq = -1;     // the ref-qualifier of the member function, as MethodInfo::rq
+  lookup::FunId fn = {};   // the function it is ([basic.link]/8)
+  // Performed without a definition: a deleted one, or a trivial one (/9), which the machine
+  // performs as a copy of the cells (/12).
+  bool inlined = true;
+};
+// A complete class, with the properties the rules ask about.
+struct ClassInfo {
+  ClassId id;
+  u32 from, n;            // members, in Sema::memberInfos
+  bool aggregate;         // [dcl.init.aggr]/1: no private or protected direct non-static data members
+  bool defaultDeleted;    // [class.default.ctor]/2: the defaulted default constructor is deleted
+  bool constDefault;      // [dcl.init.general]/7
+  bool emptyListOk;       // copy-initialization from {} ([dcl.init.aggr]/6) is possible
+  u32 mFrom = 0, mN = 0;  // member functions, in Sema::methodInfos
+  Str name = Str();
+  u32 cFrom = 0, cN = 0;  // constructors, the implicitly declared ones included, in Sema::ctorInfos
+  // It has a user-declared constructor ([dcl.init.aggr]/1), and a user-provided default
+  // constructor, so value-initialization does not zero it ([dcl.init.general]/9).
+  bool userCtors = false, userDefault = false;
+  bool trivialCopy = true;   // its copy constructor copies the cells ([class.copy.ctor]/11)
+  // It has a user-provided destructor, and its destructor is trivial ([class.dtor]/8).
+  bool userDtor = false, trivialDtor = true;
+  lookup::FunId dtor = {};   // its destructor, declared by the program or implicitly ([class.dtor]/2)
+  // Its destructor is deleted ([dcl.fct.def.delete], [class.dtor]/7), and the access of its
+  // declaration ([class.access.general]/1; public if implicitly declared, [class.dtor]/2).
+  bool dtorDeleted = false;
+  Access dtorAccess = Access::Public;
+  // Its assignment operators, the implicitly declared ones included ([class.copy.assign]/2, /4),
+  // in Sema::assignInfos.
+  u32 aFrom = 0, aN = 0;
+  u32 sFrom = 0, sN = 0;  // its static data members, in Sema::staticInfos
+  ClassId outer{};        // the class it is a member of ([class.nest])
+  bool isUnion = false;          // [class.union.general]/1
+  bool trivialDefault = false;   // its default constructor is trivial and not deleted ([class.default.ctor]/3)
+  // Its direct base class, its first subobject, none (NONE) for none, and the access of the
+  // base-specifier ([class.derived.general]/1, [class.access.base]/2).
+  ClassId base{};
+  Access baseAccess = Access::Public;
+  bool ownFields = false;   // it declares a non-static data member or a bit-field ([class.prop]/2)
+};
+// An enumerator of a member enumeration, with the access of its member-declaration.
+struct EnumMember {
+  VarInfo v;
+  Access access;
+};
+
+// The path of a subobject: array indices and member indices ([intro.object]/2).
+struct Path {
+  u32 p[kMaxPath];
+  u32 n = 0;
+  bool overflow = false;
+  Path with(u32 k) const {
+    Path r = *this;
+    if (r.n == kMaxPath) r.overflow = true;
+    else r.p[r.n++] = k;
+    return r;
+  }
+  Path then(const u32* q, u32 m) const {
+    Path r = *this;
+    for (u32 i = 0; i < m; i++) r = r.with(q[i]);
+    return r;
+  }
+};
+
+// A typed expression with its type and value category.
+struct R {
+  u32 e;
+  TypeId ty;
+  bool lvalue;
+  bool c;        // const qualification of a glvalue
+  bool zeroLit;  // an integer literal with value zero ([conv.ptr]/1)
+  bool xv = false;   // an xvalue
+  // A glvalue that is a bit-field of this width ([class.bit]), or the prvalue an
+  // lvalue-to-rvalue conversion read from one, a converted bit-field ([conv.prom]/1).
+  u32 bit = 0xffffffffu;
+};
+
+struct Sema {
+  const Target& t;
+  const Dialect& dialect;
+  const Policy& policy;
+  const Ast& ast;
+  const Vec<lex::Token>& toks;
+  Types& types;
+  Program& prog;
+  Diag& diag;
+
+  // The entities the declarations of the log declare, by the IDs of their events (Env.decls in
+  // Elab.lean): a name is bound to the declarations its lookup found (Ref, MODEL.md 14).
+  Vec<u32> entityOf;    // an event's entity, an index in `entities`, or NONE
+  Vec<VarInfo> entities;
+  // The parser's lookup state, whose event log holds the declarations so far, and the point in it
+  // analysis has reached (MODEL.md 2.1), at which completeness is asked (Env.point).
+  const lookup::State* lk = nullptr;
+  u32 point = 0;
+  u32 scope = 0;        // the block nesting (Env.depth)
+  Vec<FunSig> funs;
+  // The number of temporaries named so far whose lifetime a reference extends: the next one's ID
+  // (Env.nextTemp). The table of variables is prog.vars (Env.vars).
+  u32 nextTemp = 0;
+  TypeId retTy = 0;
+  u32 loops = 0;
+  u32 breakable = 0;          // enclosing loops and switches, for `break`
+  bool inSwitch = false;      // and the promoted type of the innermost switch condition
+  Basic switchTy = Basic::Int;
+  u32 initSinceSwitch = 0;    // initialized declarations in scope since the switch began ([stmt.dcl]/2)
+  struct Const { lookup::VarId id; u64 v; };
+  Vec<Const> consts;          // const integer variables usable in constant expressions
+  lookup::VarId incomplete;   // a variable whose array bound is not yet known, in its initializer
+  Vec<EnumInfo> enums;
+  const EnumInfo* switchEnum = nullptr;   // the scoped enumeration type of the innermost switch condition
+  Vec<ClassInfo> classes;                 // complete classes, kept when their scope ends
+  Vec<MemberInfo> memberInfos;
+  bool inReturn = false;                  // the operand of a return statement ([stmt.return]/6)
+  bool unevaluated = false;               // an unevaluated operand ([expr.context]/1)
+  // Forming an implicit conversion sequence by trying an initialization: narrowing does not affect
+  // the sequence ([over.ics.list]/8, /10, examples; [dcl.init.list]/3.7). Mirrors Env.noNarrowing.
+  bool noNarrowing = false;
+  // A default argument is being analyzed ([dcl.fct.default]/9). Mirrors Env.inDefaultArg.
+  bool inDefaultArg = false;
+  Vec<MethodInfo> methodInfos;
+  Vec<CtorInfo> ctorInfos;
+  Vec<AssignInfo> assignInfos;
+  Vec<StaticInfo> staticInfos;
+  struct AnonName { Str name; TypeId ty; bool c; };
+  Vec<AnonName> anonNames;
+  Vec<TInit> dmis;
+  Vec<TypeId> methodParams;
+  // In a member function body: the class and whether `this` points to const
+  // ([expr.prim.this]/4); the class is the current class (/2).
+  bool hasThis = false;
+  ClassId thisCls;
+  bool thisConst = false;
+  // The classes whose private and protected members can be named here: the class of a member
+  // function, and of the member function a local class is in ([class.access.general]/2).
+  Vec<ClassId> access;
+  u32 level = 0;                          // function nesting: 0 at namespace scope
+  // The member functions defined so far ([basic.def.odr]/2), and the static data members, by their
+  // variables (Env.defined, Env.staticsDefined).
+  Vec<lookup::FunId> defined;
+  Vec<lookup::VarId> staticsDefined;
+  bool isDefined(lookup::FunId f) const {
+    for (u32 i = 0; i < defined.n; i++)
+      if (defined[i] == f) return true;
+    return false;
+  }
+  bool staticDefined(lookup::VarId id) const {
+    for (u32 i = 0; i < staticsDefined.n; i++)
+      if (staticsDefined[i] == id) return true;
+    return false;
+  }
+  // The functions the class being completed declares, in the order of its member-specification;
+  // a stack, for the classes nested in it.
+  Vec<lookup::FunId> classFns;
+  // The parameter-type-list of a declaration, for its key.
+  lookup::Span declParams(u32 from, u32 n) {
+    lookup::Span sp{prog.functions.poolTy.n, n};
+    for (u32 i = 0; i < n; i++) prog.functions.poolTy.push(ast.params[from + i].ty);
+    return sp;
+  }
+  // The variable a declaration with key `k` declares ([basic.link]/8, Env.declareVar).
+  lookup::VarId declareVar(const lookup::VarKey& k) { return prog.vars.declare(k); }
+  // A new temporary for a reference to bind, whose lifetime the reference extends
+  // ([class.temporary]/6, Env.newTemp).
+  lookup::TempId newTemp() { return lookup::TempId{nextTemp++}; }
+  // The function a declaration with key `k` declares ([basic.link]/8, Env.declareFun).
+  lookup::FunId declareFun(const lookup::Fun& k) { return lookup::declare(prog.functions, k); }
+  lookup::Span paramsOf(const TypeId* ps, u32 n) { return lookup::paramsOf(prog.functions, ps, n); }
+  bool pathOverflow = false;
+  // The initialization of the subobject at `path` by the expression `e`.
+  TInit at(const Path& path, u32 e) {
+    if (path.overflow) pathOverflow = true;
+    TInit r{prog.paths.n, path.n, e};
+    for (u32 i = 0; i < path.n; i++) prog.paths.push(path.p[i]);
+    return r;
+  }
+  u32 line = 0;
+  u32 depth = 0;
+
+  Sema(const Target& tg, const Dialect& dl, const Policy& pl, const Ast& a, const Vec<lex::Token>& tk, Types& ty,
+       Program& p, Diag& d)
+      : t(tg), dialect(dl), policy(pl), ast(a), toks(tk), types(ty), prog(p), diag(d) {}
+
+  bool err(const char* msg) {
+    if (diag.ok) {
+      diag.ok = false;
+      snprintf(diag.msg, sizeof diag.msg, "line %u: %s", line, msg);
+    }
+    return false;
+  }
+
+  // Binds the declaration with event `id` to the entity `v` (Env.bind).
+  void bind(u32 id, const VarInfo& v) {
+    if (id == NONE) return;
+    while (entityOf.n <= id) entityOf.push(NONE);
+    entities.push(v);
+    entityOf[id] = entities.n - 1;
+  }
+  // The entity of the declaration with event `id` (Env.entity).
+  const VarInfo* entity(u32 id) const { return id < entityOf.n && entityOf[id] != NONE ? &entities[entityOf[id]] : nullptr; }
+  // The entity a name denotes: that of the first declaration of its lookup set that declares one,
+  // as named in the naming class of a member found in the scope of a class (Env.bound).
+  bool bound(u32 ref, VarInfo& out) const {
+    if (ref == NONE) return false;
+    const Ref& r = ast.refs[ref];
+    for (u32 i = 0; i < r.n; i++)
+      if (const VarInfo* v = entity(ast.ids[r.from + i])) {
+        out = *v;
+        if (r.naming.v != NONE && v->owner.v != NONE && r.naming != v->owner) {
+          out.viaCls = r.naming;
+          out.viaDecl = v->owner;
+        }
+        return true;
+      }
+    return false;
+  }
+  bool anyEntity(u32 ref) const {
+    if (ref == NONE) return false;
+    const Ref& r = ast.refs[ref];
+    for (u32 i = 0; i < r.n; i++)
+      if (entity(ast.ids[r.from + i])) return true;
+    return false;
+  }
+  // Whether function `fi` is among the declarations a lookup found.
+  bool funFound(u32 fi, u32 ref) const {
+    if (ref == NONE) return false;
+    const Ref& r = ast.refs[ref];
+    for (u32 i = 0; i < r.n; i++)
+      for (u32 k = 0; k < funs[fi].ids.n; k++)
+        if (funs[fi].ids[k] == ast.ids[r.from + i]) return true;
+    return false;
+  }
+  // Whether the lookup found a function that is not a member (Env.foundFunction).
+  bool foundFunction(u32 ref) const {
+    for (u32 i = 0; i < funs.n; i++)
+      if (funFound(i, ref)) return true;
+    return false;
+  }
+  // The point advanced past the event `i` (Env.past).
+  void past(u32 i) {
+    if (i != NONE && i + 1 > point) point = i + 1;
+  }
+  // Whether a class or an enumeration is complete at the point: its completion precedes it in the
+  // log ([class.mem.general]/8, [dcl.enum]/6; Env.classComplete).
+  bool classComplete(ClassId id) const { return lk && lk->isComplete(id, point); }
+  bool enumComplete(EnumId id) const { return lk && lk->isEnumComplete(id, point); }
+  // The scope whose declarations must not conflict with those of its parent scope: the
+  // substatement of a `for` statement ([basic.scope.block]/2). Mirrors Env.guarded.
+  u32 guarded = NONE;
+  void popScope(u32 to) { scope = to; }
+
+  // Records the type of the object a Load, Assign, Compound or PostIncr node accesses.
+  u32 typed(u32 e, TypeId ty) {
+    prog.exprs[e].value = ty;
+    return e;
+  }
+  u32 mk(TK k) {
+    TExpr e{};
+    e.kind = k;
+    e.a = e.b = e.c = NONE;
+    prog.exprs.push(e);
+    return prog.exprs.n - 1;
+  }
+  u32 intLit(Basic b, u64 v) {
+    u32 r = mk(TK::IntLit);
+    prog.exprs[r].basic = b;
+    prog.exprs[r].value = v;
+    return r;
+  }
+  u32 un(TK k, u32 a) {
+    u32 r = mk(k);
+    prog.exprs[r].a = a;
+    return r;
+  }
+  u32 unB(TK k, Basic b, u32 a) {
+    u32 r = un(k, a);
+    prog.exprs[r].basic = b;
+    return r;
+  }
+  // A discarded-value expression ([expr.context]/2): the lvalue-to-rvalue conversion is not
+  // applied, and a prvalue of class type is materialized, its temporary destroyed at the end of
+  // the full-expression ([class.temporary]/2, /4). Mirrors discard in Elab.lean.
+  u32 discard(const R& r) {
+    if (r.lvalue || r.xv || types[r.ty].kind != TyKind::Class) return r.e;
+    u32 tmp = un(TK::Temp, r.e);
+    prog.exprs[tmp].value = r.ty;
+    return tmp;
+  }
+  u32 bin(TK k, u32 a, u32 b) {
+    u32 r = mk(k);
+    prog.exprs[r].a = a;
+    prog.exprs[r].b = b;
+    return r;
+  }
+
+  bool isPtr(TypeId ty) const { return types[ty].kind == TyKind::Ptr; }
+  bool isArray(TypeId ty) const { return types[ty].kind == TyKind::Array; }
+  bool isIntTy(TypeId ty) const { return types[ty].kind == TyKind::Basic && isInteger(types[ty].basic); }
+  Basic basicOf(TypeId ty) const { return types[ty].basic; }
+  R prInt(Basic b, u32 e) { return R{e, types.basic(b), false, false, false}; }
+
+  // Whether the definition of class `c` has begun at the point and it is not complete there: the
+  // point is in its definition (Env.beingDefined).
+  bool beingDefined(ClassId c) const {
+    if (!lk || classComplete(c)) return false;
+    lookup::EventId d = lk->definitionOf(c);
+    return d.v != NONE && d.v < point;
+  }
+  // [expr.ref]/5: the class of an object expression is complete, unless the class member access
+  // appears in the definition of that class, which is not in the reference yet (incompleteAccess).
+  const char* incompleteAccess(ClassId c) const {
+    return beingDefined(c) ? "class member access in the definition of its class is not in the reference yet"
+                           : "member access into an incomplete class";
+  }
+  // A class, if it is complete here, with what analysis recorded of it (Env.cls?).
+  const ClassInfo* clsOf(TypeId ty) const {
+    if (types[ty].kind != TyKind::Class || !classComplete(types[ty].cls)) return nullptr;
+    for (u32 i = 0; i < classes.n; i++)
+      if (classes[i].id == types[ty].cls) return &classes[i];
+    return nullptr;
+  }
+  const MemberInfo& mem(const ClassInfo& c, u32 k) const { return memberInfos[c.from + k]; }
+  const MethodInfo* method(const ClassInfo& c, Str n) const {
+    for (u32 k = 0; k < c.mN; k++)
+      if (methodInfos[c.mFrom + k].name == n) return &methodInfos[c.mFrom + k];
+    return nullptr;
+  }
+  bool accessible(ClassId cls) const {
+    for (u32 i = 0; i < access.n; i++)
+      if (access[i] == cls) return true;
+    return false;
+  }
+  // The direct base class of class `c` as the log's `define` events before the point give it
+  // (viewAt in Lookup.lean).
+  bool baseOf(ClassId c, ClassId& b, Access& a) const { return lk && lk->baseAt(point, c, b, a); }
+  // The classes and the point of use as the access rules see them ([class.access.base]): the base
+  // classes the log gives at the point, and R occurring in a direct member of each class in
+  // `access`. Mirrors Env.view.
+  struct View : AccessView {
+    const Sema& s;
+    explicit View(const Sema& x) : s(x) {}
+    bool base(ClassId c, ClassId& b, Access& a) const override { return s.baseOf(c, b, a); }
+    bool isIn(ClassId c) const override { return s.accessible(c); }
+    u32 inMemberN() const override { return s.access.n; }
+    ClassId inMember(u32 i) const override { return s.access[i]; }
+  };
+  // The number of base class hops from class `d` up to class `b`, or NONE ([class.derived.general]/2).
+  u32 steps(ClassId d, ClassId b) const { return View(*this).steps(d, b); }
+  // What class member lookup found for a name in class `c` ([class.member.lookup]; MemberFound in
+  // Elab.lean): the lookup set, its declarations `foundIds[setFrom .. setFrom + setN)` latest first,
+  // the class whose scope declares them, the number of base class hops from `c` up to it, and the
+  // entity the name denotes, that of the first declaration of the set that has one (as `bound`),
+  // none for a member type or an injected-class-name.
+  struct MemberFound {
+    lookup::Found f;
+    ClassId decl;
+    u32 hops = 0;
+    u32 setFrom = 0, setN = 0;
+    bool hasEnt = false;
+    VarInfo ent{};
+    bool method() const { return hasEnt && ent.method; }
+  };
+  Vec<u32> foundIds;
+  // Qualified name lookup of `n` in class `c` from the point analysis has reached
+  // ([basic.lookup.qual.general]/3, [class.qual]/1, [class.member.lookup]/3 to /5): the parser's
+  // classification query over the log up to the point (classifyAt). The search in the scope of `c`
+  // finds its own members and then its injected-class-name ([class.pre]/2), `Own`, before those of
+  // its base classes, which `Member` adds. Mirrors Env.lookupMember.
+  bool lookupMember(ClassId c, Str n, MemberFound& out) {
+    if (!lk) return false;
+    lookup::Found f = lk->classifyAt(point, access.p, access.n, lookup::Lookup::Own, n, c);
+    if (f.decl.v == NONE) f = lk->classifyAt(point, access.p, access.n, lookup::Lookup::Member, n, c);
+    if (f.decl.v == NONE) return false;
+    out = MemberFound{};
+    out.f = f;
+    out.decl = f.decl;
+    u32 k = steps(c, f.decl);
+    out.hops = k == NONE ? 0 : k;
+    out.setFrom = foundIds.n;
+    lk->lookupSet(f, n, foundIds);
+    out.setN = foundIds.n - out.setFrom;
+    for (u32 i = 0; i < out.setN; i++)
+      if (const VarInfo* v = entity(foundIds[out.setFrom + i])) {
+        out.hasEnt = true;
+        out.ent = *v;
+        if (f.naming.v != NONE && v->owner.v != NONE && f.naming != v->owner) {
+          out.ent.viaCls = f.naming;
+          out.ent.viaDecl = v->owner;
+        }
+        break;
+      }
+    return true;
+  }
+  // The subobject of class `c` that a designator `.n` designates in it ([dcl.init.aggr]/3.1, by the
+  // lookup set of `n` in `c`): its index `k`, and `anon` if the designated member is a member of
+  // the anonymous union member `k`; false unless it is a non-static data member of `c` itself.
+  // Mirrors Env.designated.
+  bool designated(ClassId c, Str n, u32& k, bool& anon) {
+    MemberFound mf;
+    if (!lookupMember(c, n, mf) || mf.decl != c || !mf.hasEnt || mf.ent.field == NONE) return false;
+    k = mf.ent.field;
+    anon = mf.ent.fieldIn != NONE;
+    return true;
+  }
+  // The base class subobject `hops` hops up from the object `e` of class `cls`.
+  u32 toBase(ClassId cls, u32 hops, u32 e) {
+    for (; hops > 0; hops--) {
+      const ClassInfo* ci = classById(cls);
+      if (!ci || ci->base.v == NONE) break;
+      u32 m = un(TK::Member, e);
+      prog.exprs[m].cls = cls;
+      prog.exprs[m].value2 = 0;
+      e = m;
+      cls = ci->base;
+    }
+    return e;
+  }
+  // The glvalue `e` of class `cls` as its base class subobject `hops` hops up ([dcl.init.ref]/5).
+  u32 toBaseL(ClassId cls, u32 hops, u32 e) {
+    for (; hops > 0; hops--) {
+      const ClassInfo* ci = classById(cls);
+      if (!ci || ci->base.v == NONE) break;
+      u32 b = un(TK::Base, e);
+      prog.exprs[b].cls = cls;
+      e = b;
+      cls = ci->base;
+    }
+    return e;
+  }
+  // The number of hops from the class of type `d` up to the class of type `b`, a base class of it,
+  // else NONE (Env.baseSteps).
+  u32 baseSteps(TypeId d, TypeId b) const {
+    if (!isClass(d) || !isClass(b) || !classById(types[d].cls)) return NONE;
+    u32 k = steps(types[d].cls, types[b].cls);
+    return k == 0 ? NONE : k;
+  }
+  u32 ptrBaseSteps(TypeId d, TypeId b) const {
+    if (!isPtr(d) || !isPtr(b)) return NONE;
+    return baseSteps(types[d].inner, types[b].inner);
+  }
+  // An expression of class type converted to its base class `t` as a glvalue: the base class
+  // subobject of the object it designates, a prvalue being materialized first; anything else
+  // unchanged. The base class is accessible unless `anyAccess` (Env.asBase).
+  bool asBase(TypeId t, R& r, bool anyAccess = false) {
+    u32 n = baseSteps(r.ty, t);
+    if (n == NONE) return true;
+    if (!anyAccess && !baseOk(types[t].cls, types[r.ty].cls)) return err("the base class is inaccessible here");
+    if (!r.lvalue && !r.xv) {
+      if (!dtorCheck(r.ty)) return false;   // [class.temporary]/1
+      u32 tmp = un(TK::Temp, r.e);
+      prog.exprs[tmp].value = r.ty;
+      r.e = tmp;
+      r.xv = true;
+    }
+    r.e = toBaseL(types[r.ty].cls, n, r.e);
+    r.ty = t;
+    r.zeroLit = false;
+    return true;
+  }
+  u32 upcast(TypeId from, u32 hops, u32 e) {
+    u32 u = un(TK::Upcast, e);
+    prog.exprs[u].cls = types[types[from].inner].cls;
+    prog.exprs[u].value2 = hops;
+    return u;
+  }
+  // Whether the member declared in class `decl` with access `acc`, designated in class `n`, can be
+  // named here ([class.access.base]/5); for a non-static member named with an object expression
+  // of class `obj` (else none), also [class.access.base]/6 and [class.protected]/1.
+  bool memberOk(ClassId decl, Access acc, ClassId n, ClassId obj) const {
+    View v(*this);
+    if (!v.memberAccessible(decl, acc, n)) return false;
+    return obj.v == NONE || (v.baseAccessible(n, obj) && v.protectedOk(decl, acc, n, obj));
+  }
+  // [class.access.base]/4: the base class `b` of class `d` (or `d` itself) is accessible here.
+  bool baseOk(ClassId b, ClassId d) const { return View(*this).baseAccessible(b, d); }
+  // The object being initialized is the base class subobject of class `subBase` of an object of
+  // class `subDerived`, by a special member function of `subDerived` (Env.subobject). [I] For
+  // [class.protected]/1 a constructor or assignment operator of `subBase` called there has an
+  // object expression of class `subDerived`; any other call one of the class of its object.
+  ClassId subBase, subDerived;
+  // Whether a constructor or assignment operator of class `cls` declared with access `acc` can be
+  // called here ([class.access.base]/5, [class.protected]/1); mirrors Env.specialOk.
+  bool specialOk(ClassId cls, Access acc) const { return memberOk(cls, acc, cls, subBase == cls ? subDerived : cls); }
+  // [class.dtor]/14: a destructor that is potentially invoked, that of an object of type `t` or of
+  // its elements, is not deleted ([dcl.fct.def.delete]/2) and is accessible from the context of the
+  // invocation, here ([class.access.base]/5, [class.protected]/1 as specialOk). Not while a
+  // conversion sequence is formed by trying an initialization, since sequences ignore deletedness
+  // and access ([over.best.ics.general]/2). Mirrors Env.dtorCheck.
+  bool dtorCheck(TypeId t) {
+    while (types[t].kind == TyKind::Array) t = types[t].inner;
+    if (types[t].kind != TyKind::Class) return true;
+    const ClassInfo* ci = classById(types[t].cls);
+    if (!ci || noNarrowing) return true;
+    if (ci->dtorDeleted) return err("the destructor of the class is deleted");
+    if (!specialOk(ci->id, ci->dtorAccess)) return err("the destructor of the class is private or protected");
+    return true;
+  }
+  // R occurs in a direct member of class `cls` and of the classes it is nested in, as in its
+  // implicitly defined special member functions (Env.memberCtx).
+  void pushMemberCtx(ClassId cls) {
+    for (u32 fuel = 1000; cls.v != NONE && fuel > 0; fuel--) {
+      access.push(cls);
+      const ClassInfo* ci = classById(cls);
+      cls = ci ? ci->outer : ClassId{};
+    }
+  }
+  // Whether two classes are one a base class of the other, between which the subset does not
+  // convert yet (Env.related).
+  bool related(TypeId a, TypeId b) const {
+    if (types[a].kind == TyKind::Ptr && types[b].kind == TyKind::Ptr) return related(types[a].inner, types[b].inner);
+    if (!isClass(a) || !isClass(b)) return false;
+    ClassId x = types[a].cls, y = types[b].cls;
+    return x != y && (steps(x, y) != NONE || steps(y, x) != NONE);
+  }
+  const CtorInfo& ctorAt(const ClassInfo& c, u32 k) const { return ctorInfos[c.cFrom + k]; }
+  TypeId ctorParam(const CtorInfo& c, u32 i) const { return methodParams[c.paramsFrom + i]; }
+  const ClassInfo* classById(ClassId id) const {
+    if (!classComplete(id)) return nullptr;
+    for (u32 i = 0; i < classes.n; i++)
+      if (classes[i].id == id) return &classes[i];
+    return nullptr;
+  }
+  // The lvalue a static data member designates: the variable ([class.static.data]/1), or for a
+  // reference, its referent ([expr.type]/1).
+  R staticVar(const StaticInfo& si) {
+    u32 v = mk(TK::Var);
+    prog.exprs[v].obj = Obj::ofVar(si.id);
+    prog.exprs[v].flag = true;
+    if (types[si.ty].kind == TyKind::Ref)
+      return R{un(TK::Deref, typed(un(TK::Load, v), types.ptr(types[si.ty].c, types[si.ty].inner))), types[si.ty].inner,
+               true, types[si.ty].c, false};
+    return R{v, si.ty, true, si.c, false};
+  }
+  // A static member named by `C::m` or `E.m` (`found`), as class member lookup found it (`mf`:
+  // declared in class `mf.decl`, designated in the naming class `desig`), with its access checked
+  // ([class.access.base]/5): a static data member, the variable it is ([class.static.general]/1).
+  // Also an enumerator of a member enumeration, a prvalue of its type ([expr.prim.id.qual]/9,
+  // [expr.ref]/8). Mirrors staticMember in Elab.lean.
+  bool staticMember(const MemberFound& mf, ClassId desig, bool& found, R& out) {
+    found = false;
+    if (!mf.hasEnt) return true;
+    const VarInfo& v = mf.ent;
+    if (v.global) {
+      found = true;
+      if (!memberOk(mf.decl, v.acc, desig, ClassId{})) return err("the member is private or protected");
+      if (v.var.v == NONE) return err("internal: a static data member without its variable");
+      out = staticVar(StaticInfo{v.name, v.ty, v.c, v.acc, v.var, false, false});
+      return true;
+    }
+    if (!v.isEnumerator) return true;
+    found = true;
+    if (!memberOk(mf.decl, v.acc, desig, ClassId{})) return err("the member is private or protected");
+    const EnumInfo* ei = enumOf(v.ty);
+    Basic b = ei ? ei->underlying : types[v.ty].kind == TyKind::Basic ? types[v.ty].basic : Basic::Int;
+    out = R{intLit(b, v.value), v.ty, false, false, false};
+    return true;
+  }
+  // The entities of the members of class `d` as names denote them ([class.member.lookup]/3), bound
+  // to the events that declare them once it is complete: its data members and the members of its
+  // anonymous union members ([class.union.anon]/1), with their places among the subobjects, and
+  // its member functions. Its static data members, as the variables they are
+  // ([class.static.general]/1, staticEntity), and the enumerators of its member enumerations
+  // ([class.mem.general]/5) are bound as they are declared, with what the complete class says of
+  // them. Mirrors classEntities in Elab.lean.
+  void bindClass(const ClassInfo& c, const ClassDef& d) {
+    VarInfo own{Str(), lookup::VarId{}, false, 0, false, scope};
+    own.owner = c.id;
+    // the subobjects of the class are its base class subobject, if it has a base class, then the
+    // members of `d` in order: member `k` of `d` is subobject `k + nb`
+    u32 nb = d.base.v != NONE ? 1 : 0;
+    for (u32 k = 0; k < d.n && k + nb < c.n; k++) {
+      const MemberDecl& m = ast.members[d.from + k];
+      if (m.anon) {
+        // the members of the anonymous union and their events, in order
+        const ClassInfo* u = clsOf(m.ty);
+        for (u32 j = 0; u && j < m.anonN && j < u->n; j++) {
+          const MemberInfo& um = mem(*u, j);
+          VarInfo v = own;
+          v.name = um.name;
+          v.c = um.c;
+          v.ty = um.ty;
+          v.memberOf = c.id;
+          v.field = k + nb;
+          v.fieldIn = j;
+          bind(ast.ids[m.anonFrom + j], v);
+        }
+        continue;
+      }
+      const MemberInfo& mi = mem(c, k + nb);
+      VarInfo v = own;
+      v.name = m.name;
+      v.c = mi.c;
+      v.ty = mi.ty;
+      v.memberOf = c.id;
+      v.bit = mi.width;
+      v.acc = mi.access;
+      v.field = k + nb;
+      bind(m.id, v);
+    }
+    for (u32 k = 0; k < d.methodsN; k++) {
+      const MethodDef& m = ast.methods[d.methodsFrom + k];
+      VarInfo v = own;
+      v.name = m.name;
+      v.ty = m.ret;
+      v.memberOf = c.id;
+      v.method = true;
+      bind(m.id, v);
+    }
+  }
+  // A static data member as names denote it: the variable it is (staticEntity in Elab.lean).
+  VarInfo staticEntity(const StaticInfo& si, ClassId cls) const {
+    VarInfo v{si.name, si.id, si.c, si.ty, true, scope};
+    v.acc = si.access;
+    v.owner = cls;
+    return v;
+  }
+  // The access of the portion of a declaration after a declarator-id naming a member of class
+  // `cls` ([basic.scope.class]/1): the private members of the class and of the classes it is
+  // nested in can be named ([class.access.nest]/1). Its names are bound to what the parser's
+  // lookup found in those classes' scopes. Mirrors Env.inClass.
+  void pushInClass(ClassId cls, u32 fuel = 1000) {
+    const ClassInfo* found = classById(cls);
+    if (!found || fuel == 0) return;
+    const ClassInfo c = *found;
+    if (c.outer.v != NONE) pushInClass(c.outer, fuel - 1);
+    scope++;
+    access.push(c.id);
+  }
+  // Runs `f` without leaving a diagnostic if it fails; the failure's diagnostic goes to `d`.
+  template <class F>
+  bool attempt(F f, Diag& d) {
+    Diag saved = diag;
+    bool ok = f();
+    d = diag;
+    diag = saved;
+    return ok;
+  }
+  // (*this) in a member function of the current class ([expr.prim.id.general]/2).
+  R thisObject() {
+    return R{un(TK::Deref, mk(TK::ThisPtr)), types.classT(thisCls), true, thisConst, false};
+  }
+  bool isClass(TypeId ty) const { return types[ty].kind == TyKind::Class; }
+  TypeId scalarOf(TypeId ty) const {
+    while (types[ty].kind == TyKind::Array) ty = types[ty].inner;
+    return ty;
+  }
+  // Whether a type is complete here ([basic.types.general]/4, [class.mem.general]/11).
+  bool complete(TypeId ty) const {
+    const Type& x = types[ty];
+    if (x.kind == TyKind::Basic) return x.basic != Basic::Void;
+    if (x.kind == TyKind::Class) return clsOf(ty) != nullptr;
+    // [dcl.enum]/6: an enumeration is complete after its closing brace, or after its enum-base if
+    // its underlying type is fixed (elabEnum)
+    if (x.kind == TyKind::Enum) return enumOf(ty) != nullptr;
+    if (x.kind == TyKind::Array) return complete(x.inner);
+    return x.kind != TyKind::Func;
+  }
+  // [dcl.init.general]/7.
+  bool constDefault(TypeId ty) const {
+    ty = scalarOf(ty);
+    if (types.isBasic(ty, Basic::NullptrT)) return true;
+    const ClassInfo* c = clsOf(ty);
+    return c && c->constDefault;
+  }
+  // Default-initialization of an object of the type calls a deleted constructor.
+  bool defaultDeleted(TypeId ty) const {
+    const ClassInfo* c = clsOf(scalarOf(ty));
+    return c && c->defaultDeleted;
+  }
+  // Whether an object of the type can be copy-initialized from {} ([dcl.init.aggr]/6).
+  bool emptyListOk(TypeId ty) const {
+    if (types[ty].kind == TyKind::Ref) return false;
+    if (types[ty].kind == TyKind::Array) return emptyListOk(types[ty].inner);
+    if (isClass(ty)) {
+      const ClassInfo* c = clsOf(ty);
+      return c && c->emptyListOk;
+    }
+    return true;
+  }
+  // The type with every array level const-qualified: a member of a const object.
+  TypeId constArray(TypeId ty) {
+    if (types[ty].kind != TyKind::Array) return ty;
+    return types.array(true, constArray(types[ty].inner), types[ty].bound);
+  }
+  bool arrayConst(TypeId ty) const { return types[ty].kind == TyKind::Array && types[ty].c; }
+
+  // To a prvalue: lvalue-to-rvalue and array-to-pointer conversions ([conv.lval], [conv.array]).
+  // For a class type the conversion copy-initializes the result ([conv.lval]/3).
+  R rvalue(R r) {
+    if (!r.lvalue && !r.xv) return r;
+    if (isArray(r.ty)) return R{un(TK::Decay, r.e), types.ptr(types[r.ty].c, types[r.ty].inner), false, false, false};
+    R out{typed(un(TK::Load, r.e), r.ty), r.ty, false, false, false};
+    out.bit = r.bit;
+    return out;
+  }
+  // [conv.prom]/5: a converted bit-field of integral type promotes to int if int can represent
+  // all its values, else to unsigned int if that can; otherwise, and for one of enumeration type
+  // (/4, note), it promotes as any value of its type.
+  R bitPromote(R r) {
+    if (r.bit == NONE || r.lvalue || r.xv || types[r.ty].kind != TyKind::Basic || !isInteger(basicOf(r.ty))) return r;
+    Basic b = basicOf(r.ty);
+    bool sg = isSignedBasic(t, b);
+    u32 w = r.bit, ib = bitsOf(t, Basic::Int);
+    if (b == Basic::Bool || (sg && w <= ib) || (!sg && w < ib)) return R{toInt(Basic::Int, b, r.e), types.basic(Basic::Int), false, false, false};
+    if (!sg && w <= bitsOf(t, Basic::UInt)) return R{toInt(Basic::UInt, b, r.e), types.basic(Basic::UInt), false, false, false};
+    r.bit = NONE;
+    return r;
+  }
+
+  u32 toInt(Basic to, Basic from, u32 e) { return to == from ? e : unB(TK::IntConv, to, e); }
+  // A prvalue of arithmetic type `from` converted to the arithmetic type `to`.
+  u32 toArith(Basic to, Basic from, u32 e) {
+    if (to == from) return e;
+    if (!isFloating(to) && !isFloating(from)) return unB(TK::IntConv, to, e);
+    u32 r = unB(TK::FloatConv, to, e);
+    prog.exprs[r].basic2 = from;
+    return r;
+  }
+  bool isFloatTy(TypeId ty) const { return types[ty].kind == TyKind::Basic && isFloating(types[ty].basic); }
+
+  // An enumeration, if it is complete here ([dcl.enum]/6), with what analysis recorded of it.
+  const EnumInfo* enumOf(TypeId ty) const {
+    if (types[ty].kind != TyKind::Enum || !enumComplete(types[ty].enm)) return nullptr;
+    for (u32 i = 0; i < enums.n; i++)
+      if (enums[i].id == types[ty].enm) return &enums[i];
+    return nullptr;
+  }
+  // The type an unscoped enumeration promotes to: [conv.prom]/3 when its underlying type is
+  // not fixed, /4 when it is.
+  Basic enumPromoted(const EnumInfo& i) const {
+    if (i.fixed) return promote(t, i.underlying);
+    static const Basic list[] = {Basic::Int, Basic::UInt, Basic::Long, Basic::ULong, Basic::LLong, Basic::ULLong};
+    for (Basic b : list)
+      if (represents(b, Basic::LLong, static_cast<u64>(i.lo)) && represents(b, Basic::ULLong, i.hi)) return b;
+    return Basic::ULLong;
+  }
+  // A prvalue of unscoped enumeration type after integral promotion; anything else as is.
+  R promoteEnum(R r) {
+    const EnumInfo* i = enumOf(r.ty);
+    if (!i || i->isScoped) return r;
+    Basic p = enumPromoted(*i);
+    return R{toInt(p, i->underlying, r.e), types.basic(p), false, false, false};
+  }
+  // The integer value of a prvalue of integer or enumeration type, with the type that
+  // represents it. Scoped enumerations count only on request.
+  bool intValue(R r, bool scopedToo, u32& e, Basic& b) const {
+    e = r.e;
+    if (isIntTy(r.ty)) { b = basicOf(r.ty); return true; }
+    const EnumInfo* i = enumOf(r.ty);
+    if (!i || (i->isScoped && !scopedToo)) return false;
+    b = i->underlying;
+    return true;
+  }
+  // Whether the dialect lets two different unscoped enumerations meet in an operator.
+  bool mixedEnums(const EnumInfo* a, const EnumInfo* b) const {
+    return dialect.enumEnumConversion && a && b && !a->isScoped && !b->isScoped;
+  }
+
+  bool asInt(R r, u32& e, Basic& b) {
+    r = promoteEnum(bitPromote(rvalue(r)));
+    if (!isIntTy(r.ty)) return err("an integer is required");
+    e = r.e;
+    b = basicOf(r.ty);
+    return true;
+  }
+
+  // An operand of arithmetic or unscoped enumeration type, the latter promoted.
+  bool asArith(R r, u32& e, Basic& b) {
+    r = promoteEnum(bitPromote(rvalue(r)));
+    if (types[r.ty].kind != TyKind::Basic || !isArith(basicOf(r.ty))) return err("an arithmetic operand is required");
+    e = r.e;
+    b = basicOf(r.ty);
+    return true;
+  }
+  // [expr.arith.conv]/1: where the usual arithmetic conversions apply, an operand of
+  // enumeration type and one of floating-point type make the expression ill-formed.
+  bool enumAndFloat(TypeId a, TypeId b) const {
+    if (dialect.enumFloatConversion) return false;
+    return (types[a].kind == TyKind::Enum && isFloatTy(b)) || (types[b].kind == TyKind::Enum && isFloatTy(a));
+  }
+
+  // Contextual conversion to bool, [conv.general]/4 with [conv.bool].
+  bool toBool(R r, u32& out) {
+    r = promoteEnum(rvalue(r));
+    // [dcl.init.general]/15: from std::nullptr_t in a direct-initialization, the value is false
+    if (types.isBasic(r.ty, Basic::NullptrT)) { out = bin(TK::Comma, r.e, intLit(Basic::Bool, 0)); return true; }
+    if (isIntTy(r.ty)) { out = toInt(Basic::Bool, basicOf(r.ty), r.e); return true; }
+    if (isFloatTy(r.ty)) { out = toArith(Basic::Bool, basicOf(r.ty), r.e); return true; }
+    if (isPtr(r.ty)) { out = un(TK::PtrToBool, r.e); return true; }
+    // [conv.bool]: the null member pointer value is false
+    if (types[r.ty].kind == TyKind::MemPtr) { out = memCmp(CmpOp::Ne, r.e, memNull()); return true; }
+    return err("a condition must be convertible to bool");
+  }
+  u32 memNull() { return intLit(Basic::Long, ~0ull); }
+  u32 memCmp(CmpOp o, u32 a, u32 b) {
+    u32 e = bin(TK::Cmp, a, b);
+    prog.exprs[e].op = static_cast<u8>(o);
+    prog.exprs[e].basic = Basic::Long;
+    return e;
+  }
+
+  // Whether a pointer converts implicitly to another pointer type: the same pointee with at
+  // least the qualification ([conv.qual]), or to void ([conv.ptr]/2).
+  bool ptrCompatible(TypeId to, TypeId from) const {
+    const Type& a = types[to];
+    const Type& b = types[from];
+    return overload::qualConv(types, from, to) || ((a.c || !b.c) && types.isBasic(a.inner, Basic::Void));
+  }
+
+  // Runs a conversion: an error that says the reference does not model a case is passed on
+  // (false); any other makes the candidate not viable (`viable` false).
+  template <class F>
+  bool viableOr(F f, bool& viable) {
+    Diag d;
+    viable = attempt(f, d);
+    if (!viable && isNotYet(d.msg)) {
+      diag = d;
+      return false;
+    }
+    return true;
+  }
+  // ---- implicit conversion sequences of overload resolution ([over.best.ics]) ----
+  // Mirrors the functions of that name in Elab.lean: formed from types, value categories and the
+  // classes, they model the initialization of the parameter ([over.best.ics.general]/1) but ignore
+  // what does not concern types: access, deletedness, bit-fields bound to references
+  // ([over.best.ics.general]/2, [over.ics.ref]/4). The selected function's arguments are then
+  // converted, which diagnoses those. Every overload resolution of the subset goes through these
+  // and overload::best: calls of functions and of member functions, constructors, and assignment
+  // operators. Each returns false only to pass on an error; `viable` says whether there is a
+  // sequence.
+
+  // [dcl.init.ref]/4: `t` is reference-related to `s`: similar ([conv.qual]/2) or a base class.
+  bool refRelated(TypeId t, TypeId s) { return overload::similar(types, t, s) || baseSteps(s, t) != NONE; }
+  // The type is class `x` or a reference to it ([over.best.ics.general]/4).
+  bool ofClass(ClassId x, TypeId t) const {
+    if (types[t].kind == TyKind::Ref) t = types[t].inner;
+    return isClass(t) && types[t].cls == x;
+  }
+  // The type of an expression after its Lvalue Transformation.
+  TypeId afterLvalue(const R& r) {
+    return (r.lvalue || r.xv) && isArray(r.ty) ? types.ptr(types[r.ty].c, types[r.ty].inner) : r.ty;
+  }
+  static overload::Conv conv(overload::ConvKind k) {
+    overload::Conv c;
+    c.kind = k;
+    return c;
+  }
+  // [over.ics.scs]: the standard conversion of `r` to `to`, not a class or a reference.
+  bool stdSteps(TypeId to, R r, overload::Scs& s) {
+    using overload::ConvKind;
+    TypeId src = afterLvalue(r);
+    s = overload::Scs();
+    s.src = src;
+    auto one = [&](overload::Conv c) {
+      s.push(overload::Step{c, src, to});
+      return true;
+    };
+    // [conv.prom]: a converted bit-field promotes by /5, or by /6 if that does not apply, never by /2
+    auto intPromotes = [&](Basic b, Basic p) {
+      if (r.bit != NONE) {
+        R pr = bitPromote(rvalue(r));
+        if (pr.ty != src) return types.isBasic(pr.ty, p);
+        return (b == Basic::Char8 || b == Basic::Char16 || b == Basic::Char32 || b == Basic::WChar) && promote(t, b) == p;
+      }
+      return promote(t, b) == p;
+    };
+    if (src == to) return true;
+    const Type T = types[to], S = types[src];
+    if (types.isBasic(to, Basic::Bool)) {
+      // [conv.bool]: from arithmetic, unscoped enumeration, pointer and pointer to member types
+      if (S.kind == TyKind::Basic) return S.basic != Basic::NullptrT && isArith(S.basic) && one(conv(ConvKind::Bool));
+      if (S.kind == TyKind::Enum) {
+        const EnumInfo* i = enumOf(src);
+        return i && !i->isScoped && one(conv(ConvKind::Bool));
+      }
+      if (S.kind == TyKind::Ptr || S.kind == TyKind::MemPtr) {
+        overload::Conv c = conv(ConvKind::Bool);
+        c.fromPointer = true;
+        return one(c);
+      }
+      return false;
+    }
+    if (T.kind == TyKind::Basic && S.kind == TyKind::Basic) {
+      Basic p = T.basic, b = S.basic;
+      if (!isArith(p) || !isArith(b)) return false;
+      if (isInteger(b) && intPromotes(b, p)) return one(conv(ConvKind::IntProm));     // [conv.prom]
+      if (b == Basic::Float && p == Basic::Double) return one(conv(ConvKind::FpProm));  // [conv.fpprom]
+      if (isInteger(p) && isInteger(b)) return one(conv(ConvKind::IntConv));         // [conv.integral]
+      if (isFloating(p) && isFloating(b)) return one(conv(ConvKind::FpConv));        // [conv.double]
+      return one(conv(ConvKind::FpIntConv));                                          // [conv.fpint]
+    }
+    if (T.kind == TyKind::Basic && S.kind == TyKind::Enum) {
+      const EnumInfo* i = enumOf(src);
+      Basic p = T.basic;
+      if (!i || i->isScoped || !isArith(p)) return false;  // [conv.integral]/1
+      overload::Conv c = conv(ConvKind::IntProm);
+      // [conv.prom]/4: to the fixed underlying type, and to its promoted type; /3
+      if (i->fixed && p == i->underlying) c.enumProm = overload::EnumProm::ToUnderlying;
+      else if (i->fixed && p == promote(t, i->underlying)) c.enumProm = overload::EnumProm::ToPromotedUnderlying;
+      else if (i->fixed || p != enumPromoted(*i)) c = conv(isInteger(p) ? ConvKind::IntConv : ConvKind::FpIntConv);
+      return one(c);
+    }
+    if (T.kind == TyKind::Ptr && S.kind == TyKind::Ptr) {
+      if (overload::qualConv(types, src, to)) return one(conv(ConvKind::Qual));  // [conv.qual]
+      // a pointer conversion keeping the qualification, then a qualification conversion
+      auto via = [&](TypeId mid, overload::Conv k) {
+        if (!(T.c || !S.c)) return false;
+        s.push(overload::Step{k, src, mid});
+        if (mid != to) s.push(overload::Step{conv(ConvKind::Qual), mid, to});
+        return true;
+      };
+      overload::Conv k = conv(ConvKind::Ptr);
+      if (types.isBasic(T.inner, Basic::Void) && !types.isBasic(S.inner, Basic::Void)) {  // [conv.ptr]/2
+        k.ptr = overload::PtrConv::ToVoid;
+        return via(types.ptr(S.c, T.inner), k);
+      }
+      u32 n = baseSteps(S.inner, T.inner);
+      if (n == NONE) return false;
+      k.ptr = overload::PtrConv::ToBase;  // [conv.ptr]/3
+      k.d = types[S.inner].cls;
+      k.b = types[T.inner].cls;
+      k.hops = n;
+      return via(types.ptr(S.c, T.inner), k);
+    }
+    // [conv.ptr]/1, [conv.mem]/1: a null pointer constant
+    if (T.kind == TyKind::Ptr) {
+      if (!types.isBasic(src, Basic::NullptrT) && !r.zeroLit) return false;
+      overload::Conv k = conv(ConvKind::Ptr);
+      k.ptr = overload::PtrConv::Null;
+      return one(k);
+    }
+    if (T.kind == TyKind::MemPtr) {
+      if (S.kind == TyKind::MemPtr) return overload::qualConv(types, src, to) && one(conv(ConvKind::Qual));
+      return (types.isBasic(src, Basic::NullptrT) || r.zeroLit) && one(conv(ConvKind::MemPtr));
+    }
+    return false;
+  }
+  // The user-defined conversion sequences a context considers ([over.best.ics.general]/4), the
+  // UserConvs of Elab.lean: with `user` those of userByCtor, without it none (noUser, where
+  // [over.best.ics.general]/4 or /8 allows no user-defined conversion sequence).
+
+  // [over.best.ics.general]/6, /7: the implicit conversion sequence of `r` to a parameter of type
+  // `pt`, not a reference: for a class, the identity from the class, a derived-to-base Conversion
+  // from a class derived from it, or one of the user-defined conversions `user` considers, from
+  // any other type, another class included ([over.ics.user]; the subset has no conversion
+  // functions); otherwise a standard conversion sequence.
+  bool icsValueWith(bool user, TypeId pt, R r, const overload::Binding* ref, bool& viable, overload::Ics& ics) {
+    TypeId src = afterLvalue(r);
+    ics = overload::Ics();
+    viable = false;
+    if (isClass(pt)) {
+      u32 n = src == pt ? 0 : baseSteps(src, pt);
+      if (n == NONE) return user ? userByCtor(types[pt].cls, r, ref, viable, ics) : true;
+      viable = true;
+      ics.s.src = src;
+      if (n > 0) {
+        overload::Conv k = conv(overload::ConvKind::DerivedToBase);
+        k.d = types[src].cls;
+        k.b = types[pt].cls;
+        k.hops = n;
+        ics.s.push(overload::Step{k, src, pt});
+      }
+    } else {
+      viable = stdSteps(pt, r, ics.s);
+    }
+    if (ref) {
+      ics.s.hasRef = true;
+      ics.s.ref = *ref;
+    }
+    return true;
+  }
+  // [over.ics.ref]: the implicit conversion sequence of `r` to a parameter of type reference to
+  // `c t`, an rvalue reference with `rv` ([dcl.init.ref]/5). Bound directly to a
+  // reference-compatible expression: for an lvalue reference an lvalue, or an rvalue for a
+  // reference to const; for an rvalue reference an rvalue: a derived-to-base Conversion, the
+  // identity, or a qualification conversion (/1). An lvalue reference to non-const binds nothing
+  // else (/3), nor does an rvalue reference bind to an expression of a reference-related type
+  // ([dcl.init.ref]/5.4.4, /5.4.3); otherwise the sequence converts the expression to the
+  // referenced type, for a temporary (/2). A bit-field counts as an lvalue of its type (/4).
+  bool icsRefWith(bool user, bool c, TypeId t, R r, bool rv, bool& viable, overload::Ics& ics) {
+    TypeId s = r.ty;
+    ics = overload::Ics();
+    viable = false;
+    overload::Scs d;
+    d.src = s;
+    bool direct = true;
+    if (overload::qualConv(types, types.ptr(r.c, s), types.ptr(c, t))) {
+      if (s != t) d.push(overload::Step{conv(overload::ConvKind::Qual), s, t});
+    } else if (isClass(s) && isClass(t) && baseSteps(s, t) != NONE && (c || !r.c)) {
+      overload::Conv k = conv(overload::ConvKind::DerivedToBase);
+      k.d = types[s].cls;
+      k.b = types[t].cls;
+      k.hops = baseSteps(s, t);
+      d.push(overload::Step{k, s, t});
+    } else {
+      direct = false;
+    }
+    overload::Binding b{c, t, rv, false, false};
+    if (direct) {
+      if (rv ? r.lvalue : !r.lvalue && !c) return true;
+      b.toRvalue = !r.lvalue;
+      d.hasRef = true;
+      d.ref = b;
+      ics.s = d;
+      viable = true;
+      return true;
+    }
+    if (rv ? refRelated(t, s) : !c) return true;
+    b.toRvalue = true;
+    return icsValueWith(user, t, r, &b, viable, ics);
+  }
+  // The implicit conversion sequence of `r` to a parameter of type `pt`, a reference or not.
+  bool icsArgWith(bool user, TypeId pt, R r, bool& viable, overload::Ics& ics) {
+    const Type P = types[pt];
+    if (P.kind == TyKind::Ref) return icsRefWith(user, P.c, P.inner, r, false, viable, ics);
+    return icsValueWith(user, pt, r, nullptr, viable, ics);
+  }
+
+  // How a class object is being initialized, for the constructors that are candidates; list-
+  // initialization direct or copy ([over.match.list]/1). Mirrors InitCtx.
+  enum class Ctx { Direct, Copy, Default, ListDirect, ListCopy };
+
+  // The outcome of overload resolution ([over.match.general]/3): no viable function, the best one
+  // (by its index `k`), or viable functions none of which is better than all the others.
+  struct Choice {
+    enum Kind : u8 { None, Best, Ambiguous } kind = None;
+    u32 k = 0;
+  };
+  // Overload resolution among candidates given the implicit conversion sequences of each viable one,
+  // `n` of them for each, those of the viable candidate `ks[i]` at `icss[i * n]` ([over.match.viable],
+  // [over.match.best.general]/2, /3): the tournament of overload::best, whose result
+  // Formal/Overload.lean proves to be the viable function better than every other.
+  Choice choose(const Vec<u32>& ks, const Vec<overload::Ics>& icss, u32 n) {
+    u32 w = overload::best(ks.n, [&](u32 i, u32 j) { return overload::betterFunction(types, icss.p + i * n, icss.p + j * n, n); });
+    if (w != NONE) return Choice{Choice::Best, ks[w]};
+    return Choice{ks.n == 0 ? Choice::None : Choice::Ambiguous, 0};
+  }
+
+  // Whether the constructor `c` is a candidate for `n` arguments ([over.match.ctor]/1,
+  // [over.match.copy]/1, [over.match.list]/1): all of them, but only the non-explicit ones in a
+  // copy-initialization; an implicitly deleted one is a candidate ([class.copy.ctor]/10, note);
+  // those with `n` parameters only, since the subset's constructors have no default arguments
+  // ([over.match.viable]/2). Mirrors ctorCands.
+  bool ctorCand(const CtorInfo& c, u32 n, Ctx ctx) const { return c.paramsN == n && (ctx != Ctx::Copy || !c.explicit_); }
+
+  // [over.match.ctor], [over.match.copy], [over.match.list] (its second phase: the subset has no
+  // initializer-list constructors): overload resolution among the constructors of class `ci` for
+  // `n` arguments, `ics(pt, i, viable, s)` forming the implicit conversion sequence of argument `i`
+  // to a parameter of type `pt` (none: the candidate is not viable, [over.match.viable]/4).
+  // Deletedness, access and an explicit constructor chosen in copy-list-initialization do not
+  // affect the choice ([over.best.ics.general]/2, note; [over.match.list]/1, note); selectCtor
+  // checks them. Mirrors chooseCtor in Elab.lean.
+  template <class F>
+  bool chooseCtor(const ClassInfo& ci, u32 n, Ctx ctx, F ics, Choice& out) {
+    Vec<u32> ks;
+    Vec<overload::Ics> all;
+    bool good = true;
+    for (u32 k = 0; k < ci.cN && good; k++) {
+      const CtorInfo c = ctorAt(ci, k);
+      if (!ctorCand(c, n, ctx)) continue;
+      u32 from = all.n;
+      bool viable = true;
+      for (u32 i = 0; i < n && good; i++) {
+        bool ok = false;
+        overload::Ics s;
+        good = ics(ctorParam(c, i), i, ok, s);
+        viable = viable && ok;
+        all.push(s);
+      }
+      if (good && viable) ks.push(k);
+      else all.n = from;
+    }
+    if (good) out = choose(ks, all, n);
+    free(ks.p);
+    free(all.p);
+    return good;
+  }
+
+  // [over.ics.user], [over.match.copy]: the user-defined conversion sequence of `r` to class `x` by
+  // a converting constructor, its argument by standard conversions only
+  // ([over.best.ics.general]/4), with the second standard conversion sequence the identity, binding
+  // `ref` if the parameter is a reference ([over.ics.user]/2); the ambiguous conversion sequence
+  // where no viable constructor is best ([over.best.ics.general]/12).
+  bool userByCtor(ClassId x, R r, const overload::Binding* ref, bool& viable, overload::Ics& ics) {
+    viable = false;
+    ics = overload::Ics();
+    const ClassInfo* cp = classById(x);
+    if (!cp) return true;
+    const ClassInfo c = *cp;
+    Choice ch;
+    if (!chooseCtor(c, 1, Ctx::Copy, [&](TypeId pt, u32, bool& v, overload::Ics& s) { return icsArgWith(false, pt, r, v, s); }, ch))
+      return false;
+    if (ch.kind == Choice::None) return true;
+    viable = true;
+    if (ch.kind == Choice::Ambiguous) {
+      ics.user = overload::User::Ambiguous;
+      return true;
+    }
+    ics.user = overload::User::Ctor;
+    ics.cls = x;
+    ics.idx = ch.k;
+    ics.s.src = types.classT(x);
+    if (ref) {
+      ics.s.hasRef = true;
+      ics.s.ref = *ref;
+    }
+    return true;
+  }
+
+  bool icsValue(TypeId pt, R r, const overload::Binding* ref, bool& viable, overload::Ics& ics) {
+    return icsValueWith(true, pt, r, ref, viable, ics);
+  }
+  bool icsRef(bool c, TypeId t, R r, bool& viable, overload::Ics& ics, bool rv = false) {
+    return icsRefWith(true, c, t, r, rv, viable, ics);
+  }
+  bool icsArg(TypeId pt, R r, bool& viable, overload::Ics& ics) { return icsArgWith(true, pt, r, viable, ics); }
+
+  // The argument of the constructor selected to copy the glvalue `r` of class X or of a class
+  // derived from it: a reference bound directly to it or to its base class subobject
+  // ([dcl.init.ref]/5). [I] Another parameter, which only a constructor by a user-defined
+  // conversion of the object or one taking a base class by value would have, is not in the
+  // reference yet.
+  bool copyArg(TypeId pt, R r, u32& out) {
+    const Type P = types[pt];
+    if (P.kind == TyKind::Ref && r.bit == NONE && (P.c || !r.c) && (r.ty == P.inner || baseSteps(r.ty, P.inner) != NONE)) {
+      if (!asBase(P.inner, r)) return false;
+      out = un(TK::Addr, r.e);
+      return true;
+    }
+    return err("a copy by a constructor whose parameter does not bind to the object is not in the reference yet");
+  }
+  // The initialization of an object of class `cls` from the glvalue or prvalue `r` of class `cls` or
+  // of a class derived from it ([dcl.init.general]/16.6): a prvalue of the class initializes the
+  // object itself (/16.6.1); otherwise overload resolution among the constructors with `r` as the
+  // argument, the explicit ones only in a direct-initialization ([over.match.ctor]/1,
+  // /16.6.2.1), and the selected one must be usable ([over.match.general]/4); a trivial copy
+  // constructor copies the cells ([class.copy.ctor]/11). A prvalue of a derived class is
+  // materialized first ([conv.rval]).
+  bool copyFrom(ClassId cls, R r, bool direct, u32& out) {
+    const ClassInfo* cp = classById(cls);
+    if (!cp) return err("the class is incomplete here");  // [conv.lval]/1
+    TypeId xt = types.classT(cls);
+    bool prvalue = !r.lvalue && !r.xv;
+    if (prvalue && r.ty == xt) {
+      out = r.e;
+      return true;
+    }
+    if (prvalue) {
+      u32 tmp = un(TK::Temp, r.e);
+      prog.exprs[tmp].value = r.ty;
+      r.e = tmp;
+      r.xv = true;
+    }
+    const ClassInfo ci = *cp;
+    Choice ch;
+    if (!chooseCtor(ci, 1, direct ? Ctx::Direct : Ctx::Copy, [&](TypeId pt, u32, bool& v, overload::Ics& s) { return icsArg(pt, r, v, s); }, ch))
+      return false;
+    if (ch.kind == Choice::None) return err("no constructor of the class can copy this object");
+    if (ch.kind == Choice::Ambiguous) return err("the choice of constructor is ambiguous");  // [over.match.best.general]/3
+    const CtorInfo c = ctorAt(ci, ch.k);
+    if (c.deleted) return err("the selected constructor is deleted");  // [dcl.fct.def.delete]/2
+    if (!specialOk(cls, c.access)) return err("the selected constructor is private or protected");
+    if (c.paramsN != 1) return err("internal: a copy by a constructor");
+    if (c.inlined) {
+      if (!asBase(xt, r)) return false;
+      out = typed(un(TK::Load, r.e), xt);
+      return true;
+    }
+    u32 a;
+    if (!copyArg(ctorParam(c, 0), r, a)) return false;
+    out = ctorCall(cls, c.fn, &a, 1);
+    return true;
+  }
+  u32 ctorCall(ClassId cls, lookup::FunId fn, const u32* args, u32 n) {
+    u32 e = mk(TK::Ctor);
+    prog.exprs[e].cls = cls;
+    prog.exprs[e].fn = fn;
+    prog.exprs[e].argsFrom = prog.args.n;
+    prog.exprs[e].argsN = n;
+    for (u32 i = 0; i < n; i++) prog.args.push(args[i]);
+    return e;
+  }
+
+  // Standard conversion of an expression to a type, as in copy-initialization
+  // ([dcl.init.general]/15, [conv]); for a class only the copy of an object of the class.
+  bool convertStd(TypeId to, R r, u32& out) {
+    R p = rvalue(r);
+    // [dcl.init.general]/15: std::nullptr_t becomes bool only in a direct-initialization
+    if (types.isBasic(to, Basic::Bool) && types.isBasic(p.ty, Basic::NullptrT))
+      return err("std::nullptr_t converts to bool only in a direct-initialization");
+    if (types.isBasic(to, Basic::Bool)) return toBool(r, out);
+    if (types[to].kind == TyKind::Basic && types[p.ty].kind == TyKind::Basic) {
+      Basic tb = basicOf(to), fb = basicOf(p.ty);
+      // [conv.integral], [conv.fpprom], [conv.double], [conv.fpint]
+      if (isArith(tb) && isArith(fb)) { out = toArith(tb, fb, p.e); return true; }
+      if (tb == Basic::NullptrT && fb == Basic::NullptrT) { out = p.e; return true; }
+      return err("cannot convert between these types");
+    }
+    if (isPtr(to) && isPtr(p.ty)) {
+      if (ptrCompatible(to, p.ty)) { out = p.e; return true; }
+      // [conv.ptr]/3: to a pointer to an accessible base class, with the qualification ([conv.qual])
+      u32 n = ptrBaseSteps(p.ty, to);
+      if (n != NONE) {
+        if (!types[to].c && types[p.ty].c) return err("cannot convert between these pointer types");
+        if (!baseOk(types[types[to].inner].cls, types[types[p.ty].inner].cls)) return err("the base class is inaccessible here");
+        out = upcast(p.ty, n, p.e);
+        return true;
+      }
+      return err("cannot convert between these pointer types");
+    }
+    if (isPtr(to) && types.isBasic(p.ty, Basic::NullptrT)) { out = mk(TK::NullPtr); return true; }  // [conv.ptr]/1
+    // [conv.qual] for a pointer to member; [conv.mem]/1: a null pointer constant
+    if (types[to].kind == TyKind::MemPtr) {
+      const Type& a = types[to];
+      const Type& b = types[p.ty];
+      if (b.kind == TyKind::MemPtr && a.cls == b.cls && a.inner == b.inner && (a.c || !b.c)) { out = p.e; return true; }
+      if (types.isBasic(p.ty, Basic::NullptrT) || (b.kind == TyKind::Basic && r.zeroLit)) { out = memNull(); return true; }
+      return err("cannot convert to this pointer to member type");
+    }
+    if (isPtr(to) && types[p.ty].kind == TyKind::Basic) {
+      if (r.zeroLit) { out = mk(TK::NullPtr); return true; }  // [conv.ptr]/1
+      return err("cannot convert an integer to a pointer");
+    }
+    if (isClass(to) && isClass(p.ty)) {
+      // copy-initialization from an object of the same class or of a derived class: the constructors,
+      // with the object as the argument ([dcl.init.general]/16.6.2.1, [over.match.ctor])
+      if (to == p.ty || baseSteps(p.ty, to) != NONE) return copyFrom(types[to].cls, r, false, out);
+      return err("cannot convert between different classes");
+    }
+    if (types[to].kind == TyKind::Enum && types[p.ty].kind == TyKind::Enum) {
+      if (to == p.ty) { out = p.e; return true; }
+      return err("cannot convert between different enumeration types");
+    }
+    // [conv.integral]/1: only an unscoped enumeration converts to an integer type
+    if (types[to].kind == TyKind::Basic && types[p.ty].kind == TyKind::Enum) {
+      u32 e;
+      Basic u;
+      if (!intValue(p, false, e, u)) return err("a scoped enumeration does not convert implicitly");
+      if (!isArith(basicOf(to))) return err("cannot convert an enumeration to this type");
+      out = toArith(basicOf(to), u, e);
+      return true;
+    }
+    return err("cannot convert between these types");
+  }
+
+  // The constructor of class `ci` that overload resolution selects (chooseCtor), which must be
+  // usable ([over.match.general]/4), and its arguments, converted by `conv(pt, i, v)`. Without a
+  // viable constructor, the conversion of the arguments of the only candidate says why it is not
+  // viable. Mirrors selectCtor in Elab.lean.
+  template <class I, class F>
+  bool selectCtor(const ClassInfo& ci, u32 n, Ctx ctx, I ics, F conv, u32& chosen, Vec<u32>& vs) {
+    Choice ch;
+    if (!chooseCtor(ci, n, ctx, ics, ch)) return false;
+    if (ch.kind == Choice::Ambiguous) return err("the choice of constructor is ambiguous");  // [over.match.best.general]/3
+    if (ch.kind == Choice::None) {
+      u32 only = NONE, count = 0;
+      for (u32 k = 0; k < ci.cN; k++)
+        if (ctorCand(ctorAt(ci, k), n, ctx)) {
+          only = k;
+          count++;
+        }
+      if (count == 1) {
+        const CtorInfo c = ctorAt(ci, only);
+        for (u32 i = 0; i < n; i++) {
+          u32 v;
+          if (!conv(ctorParam(c, i), i, v)) return false;
+        }
+      }
+      return err("no constructor of the class can be called with these arguments");
+    }
+    chosen = ch.k;
+    const CtorInfo c = ctorAt(ci, chosen);
+    for (u32 i = 0; i < n; i++) {
+      u32 v;
+      if (!conv(ctorParam(c, i), i, v)) return false;
+      vs.push(v);
+    }
+    if (c.deleted) return err("the selected constructor is deleted");  // [dcl.fct.def.delete]/2
+    if (!specialOk(ci.id, c.access)) return err("the selected constructor is private or protected");  // [class.access.base]/5
+    if (ctx == Ctx::ListCopy && c.explicit_) return err("copy-list-initialization selects an explicit constructor");  // [over.match.list]/1
+    return true;
+  }
+
+  // The initializations of the object of class `ci` at `path` by its constructor `k` with the
+  // arguments `vs`, the initializer-clauses of a braced-init-list if `braced`: those are
+  // evaluated in the order written ([dcl.init.list]/4); the others are the arguments of a call,
+  // whose order the draft leaves open ([expr.call]/8, [intro.execution]/14).
+  bool ctorInits(const ClassInfo& ci, u32 k, const Vec<u32>& vs, const Path& path, Vec<TInit>& out,
+                 bool braced = false) {
+    const CtorInfo& c = ctorAt(ci, k);
+    if (!c.inlined) {
+      u32 e = ctorCall(ci.id, c.fn, vs.p, vs.n);
+      if (braced) prog.exprs[e].seq = Seq::Written;
+      out.push(at(path, e));
+      return true;
+    }
+    if (vs.n == 0) return members(ci, path, out);
+    out.push(at(path, typed(un(TK::Load, un(TK::Deref, vs[0])), types.classT(ci.id))));
+    return true;
+  }
+  // A prvalue from initializations of a whole object.
+  bool whole(const Vec<TInit>& inits, u32& out) {
+    if (inits.n != 1 || inits[0].pathN != 0) return err("internal: a constructor");
+    out = inits[0].e;
+    return true;
+  }
+
+  // The argument `r` for a parameter of type `pt`, by standard conversions only.
+  bool argStd(TypeId pt, R r, u32& out) {
+    u32 unused;
+    if (types[pt].kind == TyKind::Ref) return bindRef(pt, r, RefUse::Argument, out, unused, true);
+    return convertStd(pt, r, out);
+  }
+
+  // Implicit conversion of an expression to a type, as in copy-initialization
+  // ([dcl.init.general]/16, [conv]): for a class from another type, by a converting
+  // constructor ([dcl.init.general]/16.6.3, [over.match.copy]), whose argument converts by
+  // standard conversions only ([over.best.ics.general]/4).
+  bool convertTo(TypeId to, R r, u32& out) {
+    TypeId src = rvalue(r).ty;
+    if (!isClass(to) || (isClass(src) && (src == to || baseSteps(src, to) != NONE))) return convertStd(to, r, out);
+    const ClassInfo* ci = clsOf(to);
+    if (!ci) return err("the class is incomplete here");
+    const ClassInfo c = *ci;
+    u32 k;
+    Vec<u32> vs;
+    Vec<TInit> inits;
+    bool good = selectCtor(
+                    c, 1, Ctx::Copy, [&](TypeId pt, u32, bool& v, overload::Ics& s) { return icsArgWith(false, pt, r, v, s); },
+                    [&](TypeId pt, u32, u32& v) { return argStd(pt, r, v); }, k, vs) &&
+                ctorInits(c, k, vs, Path(), inits) && whole(inits, out);
+    free(vs.p);
+    free(inits.p);
+    return good;
+  }
+
+  // The argument `r` for a parameter of type `pt` ([expr.call]/7, [dcl.init.general]/15).
+  bool argConv(TypeId pt, R r, u32& out) {
+    u32 unused;
+    if (types[pt].kind == TyKind::Ref) return bindRef(pt, r, RefUse::Argument, out, unused);
+    return convertTo(pt, r, out);
+  }
+
+  // Direct-initialization from one expression ([dcl.init.general]/16): for a class, the
+  // constructors, explicit ones included ([over.match.ctor]/1).
+  bool convertDirect(TypeId to, R r, u32& out) {
+    TypeId s = rvalue(r).ty;
+    if (types.isBasic(to, Basic::Bool) && types.isBasic(s, Basic::NullptrT)) return toBool(r, out);
+    if (!isClass(to)) return convertTo(to, r, out);
+    // from the class or a class derived from it, the constructors with the object as the argument
+    // (/16.6.2.1); from another type too, the explicit ones included
+    if (s == to || baseSteps(s, to) != NONE) return copyFrom(types[to].cls, r, true, out);
+    const ClassInfo* ci = clsOf(to);
+    if (!ci) return err("the class is incomplete here");
+    const ClassInfo c = *ci;
+    u32 k;
+    Vec<u32> vs;
+    Vec<TInit> inits;
+    bool good = selectCtor(
+                    c, 1, Ctx::Direct, [&](TypeId pt, u32, bool& v, overload::Ics& x) { return icsArg(pt, r, v, x); },
+                    [&](TypeId pt, u32, u32& v) { return argConv(pt, r, v); }, k, vs) &&
+                ctorInits(c, k, vs, Path(), inits) && whole(inits, out);
+    free(vs.p);
+    free(inits.p);
+    return good;
+  }
+  // Whether an object of the type can be created by an assignment to a union member
+  // ([class.union.general]/6): not of class or array type, of a class type with a trivial default
+  // constructor that is not deleted, or an array of such (Env.implicitLifetime in Elab.lean).
+  bool implicitLifetime(TypeId ty) const {
+    while (isArray(ty)) ty = types[ty].inner;
+    if (!isClass(ty)) return true;
+    const ClassInfo* c = clsOf(ty);
+    return c && c->trivialDefault;
+  }
+  // [class.union.general]/6: the union members S(E) contains for the lvalue `e`, as distances
+  // from the end of the path of the object it designates (unionChain in Elab.lean).
+  void unionChain(u32 e, u32 d, Vec<u32>& out, u32 fuel = 1000) const {
+    if (fuel == 0) return;
+    const TExpr& x = prog.exprs[e];
+    if (x.kind == TK::Member) {
+      const ClassInfo* ci = classById(x.cls);
+      if (ci && ci->isUnion && x.value2 < ci->n && implicitLifetime(mem(*ci, static_cast<u32>(x.value2)).ty)) out.push(d);
+      unionChain(x.a, d + 1, out, fuel - 1);
+    } else if (x.kind == TK::Deref && prog.exprs[x.a].kind == TK::Index && prog.exprs[prog.exprs[x.a].a].kind == TK::Decay) {
+      unionChain(prog.exprs[prog.exprs[x.a].a].a, d + 1, out, fuel - 1);
+    }
+  }
+  // The left operand of a built-in or trivial assignment, with the union members it may create.
+  u32 activateL(u32 e) {
+    Vec<u32> ds;
+    unionChain(e, 0, ds);
+    if (ds.n == 0) {
+      free(ds.p);
+      return e;
+    }
+    u32 r = un(TK::Activate, e);
+    prog.exprs[r].argsFrom = prog.args.n;
+    prog.exprs[r].argsN = ds.n;
+    for (u32 i = 0; i < ds.n; i++) prog.args.push(ds[i]);
+    free(ds.p);
+    return r;
+  }
+  // [over.match.funcs.general]/4, /5: the implicit conversion sequence of the implied object
+  // argument `obj`, of class `x` or of a class derived from it, to the implicit object parameter of
+  // a non-static member function of class `x` with the cv-qualifier-seq `c` and the ref-qualifier
+  // `rq` (-1 for none, 0 for `&`, 1 for `&&`): a reference to `c X`, an lvalue reference unless
+  // `rq` is `&&`. Only a standard conversion sequence binds it ([over.best.ics.general]/9): the
+  // identity or a derived-to-base Conversion ([over.ics.ref]/1), which needs at least the object's
+  // qualification. Without a ref-qualifier an rvalue binds even to a reference to non-const (/5);
+  // with `&` only as [dcl.init.ref]/5 allows, and with `&&` only an rvalue. False if there is none.
+  bool icsObject(ClassId x, bool c, int rq, const R& obj, overload::Ics& ics) {
+    if (!isClass(obj.ty)) return false;
+    ClassId d = types[obj.ty].cls;
+    TypeId xt = types.classT(x);
+    ics = overload::Ics();
+    ics.s.src = obj.ty;
+    if (d != x) {
+      u32 n = steps(d, x);
+      if (n == NONE) return false;
+      overload::Conv k = conv(overload::ConvKind::DerivedToBase);
+      k.d = d;
+      k.b = x;
+      k.hops = n;
+      ics.s.push(overload::Step{k, obj.ty, xt});
+    }
+    bool rv = !obj.lvalue;
+    bool binds = rq < 0 ? true : rq == 0 ? !rv || c : rv;
+    if ((obj.c && !c) || !binds) return false;
+    ics.s.hasRef = true;
+    ics.s.ref = overload::Binding{c, xt, rq == 1, rv, rq < 0};
+    return true;
+  }
+
+  // An argument of a call as overload resolution uses it (Arg in Elab.lean): `ics(pt, rv, viable,
+  // s)`, its implicit conversion sequence to a parameter of type `pt` (`rv`: an rvalue reference to
+  // that type), and `conv(pt, rv, v)`, its conversion to that parameter once the function is
+  // selected. ArgR is the argument that is the expression `r` (Arg.ofR).
+  struct ArgR {
+    Sema& s;
+    R r;
+    bool ics(TypeId pt, bool rv, bool& viable, overload::Ics& out) {
+      const Type P = s.types[pt];
+      if (P.kind == TyKind::Ref) return s.icsRef(P.c, P.inner, r, viable, out, rv);
+      return s.icsValue(pt, r, nullptr, viable, out);
+    }
+    bool conv(TypeId pt, bool rv, u32& out) {
+      const Type P = s.types[pt];
+      u32 unused;
+      if (P.kind == TyKind::Ref) return s.bindRef(s.types.ref(P.c || rv, P.inner), r, RefUse::Argument, out, unused);
+      return s.convertTo(pt, r, out);
+    }
+  };
+  // The argument that is the braced-init-list `list` of an assignment ([expr.assign]/8): it
+  // initializes the parameter of the operator function, its sequence a list-initialization
+  // sequence ([over.ics.list]).
+  struct ArgList {
+    Sema& s;
+    u32 list;
+    bool ics(TypeId pt, bool rv, bool& viable, overload::Ics& out) { return s.icsList(pt, list, viable, out, rv); }
+    bool conv(TypeId pt, bool rv, u32& out) {
+      const Type P = s.types[pt];
+      return s.listArg(P.kind == TyKind::Ref ? s.types.ref(P.c || rv, P.inner) : pt, list, out);
+    }
+  };
+
+  // Overload resolution for `x = y` with `x` of class type, which is `x.operator=(y)`
+  // ([over.match.oper]/2, /3; [over.assign]/1, note); mirrors selectAssign in Elab.lean. The
+  // candidates are the class's assignment operators, a defaulted move assignment operator defined
+  // as deleted excepted ([over.match.funcs.general]/9); the non-member candidates are none for `=`
+  // (/3.2) and no built-in candidate is viable, since only standard conversions convert the left
+  // operand ([over.best.ics.general]/9) and the subset has no conversion functions. The argument
+  // list is the implied object argument `x`, converted to the implicit object parameter
+  // (icsObject), and `y`; the best viable function by the tournament ([over.match.best]). Returns
+  // false to pass on an error (the reference does not model a case); otherwise `bad` says why the
+  // program is ill-formed (no viable or best candidate, a deleted or inaccessible one), or is null
+  // and `out` is the call.
+  template <class A>
+  bool selectAssign(const ClassInfo& ci, const R& obj, A& arg, u32& chosen, R& out, const char*& bad) {
+    bad = nullptr;
+    TypeId xt = types.classT(ci.id);
+    // the implicitly declared move assignment operator takes `X&&` ([class.copy.assign]/4)
+    auto pt = [&](const AssignInfo& a) { return a.move ? types.ref(false, xt) : a.param; };
+    Vec<u32> ks;
+    Vec<overload::Ics> icss;
+    for (u32 k = 0; k < ci.aN; k++) {
+      const AssignInfo a = assignInfos[ci.aFrom + k];
+      if (a.move && a.deleted) continue;
+      overload::Ics o;
+      if (!icsObject(ci.id, a.c, a.rq, obj, o)) continue;
+      bool ok = false;
+      overload::Ics s;
+      if (!arg.ics(pt(a), a.move, ok, s)) {
+        free(ks.p);
+        free(icss.p);
+        return false;
+      }
+      if (!ok) continue;
+      ks.push(k);
+      icss.push(o);
+      icss.push(s);
+    }
+    Choice ch = choose(ks, icss, 2);
+    free(ks.p);
+    free(icss.p);
+    if (ch.kind == Choice::None) {
+      bad = "no assignment operator of the class can assign this operand";   // [over.match.viable]
+      return true;
+    }
+    if (ch.kind == Choice::Ambiguous) {
+      bad = "the assignment is ambiguous";   // [over.match.best.general]/3
+      return true;
+    }
+    chosen = ch.k;
+    const AssignInfo a = assignInfos[ci.aFrom + chosen];
+    if (a.deleted) {
+      bad = "the selected assignment operator is deleted";   // [dcl.fct.def.delete]/2
+      return true;
+    }
+    // [class.access.base]/5, [class.protected]/1: the object of an assignment of a base class
+    // subobject by an implicitly defined assignment operator is `*this`, of the derived class ([I])
+    if (!specialOk(ci.id, a.access)) {
+      bad = "the selected assignment operator is private or protected";   // [class.access.general]/1
+      return true;
+    }
+    u32 v;
+    Diag d;
+    if (!attempt([&] { return arg.conv(pt(a), a.move, v); }, d)) {
+      if (isNotYet(d.msg)) {
+        diag = d;
+        return false;
+      }
+      bad = "the argument cannot initialize the parameter of the assignment operator";
+      return true;
+    }
+    u32 oe = obj.e;
+    if (!obj.lvalue && !obj.xv) {
+      oe = un(TK::Temp, obj.e);
+      prog.exprs[oe].value = xt;
+    }
+    if (a.inlined) {
+      // trivial ([class.copy.assign]/9): the machine copies the cells of the argument; it may
+      // begin the lifetime of union members ([class.union.general]/6)
+      u32 ld = typed(un(TK::Load, un(TK::Deref, v)), xt);
+      out = R{typed(bin(TK::Assign, activateL(oe), ld), xt), xt, true, false, false};
+      return true;
+    }
+    u32 e = un(TK::MCall, oe);
+    prog.exprs[e].cls = ci.id;
+    prog.exprs[e].fn = a.fn;
+    prog.exprs[e].flag = true;
+    prog.exprs[e].argsFrom = prog.args.n;
+    prog.exprs[e].argsN = 1;
+    prog.args.push(v);
+    out = R{e, a.ret, false, false, false};
+    if (types[a.ret].kind == TyKind::Ref) out = R{un(TK::Deref, e), types[a.ret].inner, true, types[a.ret].c, false};
+    return true;
+  }
+
+  // [dcl.array]/1: an array bound is greater than zero. [dcl.ref]/5: no references to
+  // references, arrays of references or pointers to references; /1: no reference to void.
+  bool checkTy(TypeId ty) {
+    const Type& x = types[ty];
+    bool toRef = x.kind != TyKind::Basic && x.kind != TyKind::Func && types[x.inner].kind == TyKind::Ref;
+    switch (x.kind) {
+      case TyKind::Array:
+        if (x.bound == 0 && !dialect.zeroLengthArray) return err("an array bound must be greater than zero");
+        if (toRef) return err("an array of references");
+        return checkTy(x.inner);
+      case TyKind::Ptr:
+        if (toRef) return err("a pointer to a reference");
+        return checkTy(x.inner);
+      case TyKind::Ref:
+        if (toRef) return err("a reference to a reference");
+        if (types.isBasic(x.inner, Basic::Void)) return err("a reference to void");
+        return checkTy(x.inner);
+      case TyKind::MemPtr:
+        // [dcl.mptr]/4: not to a member of reference type or to void
+        if (types[x.inner].kind == TyKind::Ref) return err("a pointer to a member of reference type");
+        if (types.isBasic(x.inner, Basic::Void)) return err("a pointer to member of type void");
+        return checkTy(x.inner);
+      default: return true;
+    }
+  }
+
+  // How a reference is being initialized, for the lifetime of a temporary it binds to.
+  enum class RefUse { Variable, Argument, Returned, Member, MemInit };
+
+  // Initialization of a reference by an expression ([dcl.init.ref]/5). `out` is the pointer
+  // to the referent; when the reference binds to a temporary that must live as long as a
+  // variable ([class.temporary]/6), `temp` is the value of that temporary instead.
+  // `std`: the conversion for a temporary takes standard conversions only.
+  bool bindRef(TypeId ref, R r, RefUse use, u32& out, u32& temp, bool std = false) {
+    bool c = types[ref].c;
+    TypeId to = types[ref].inner;
+    temp = NONE;
+    // a class reference-compatible with its derived classes binds to the base class subobject
+    if (r.bit == NONE && (c || !r.c || (!r.lvalue && !r.xv)) && !asBase(to, r)) return false;
+    // reference-compatible ([dcl.init.ref]/4): a pointer to the type converts to a pointer to the
+    // referenced type by a qualification conversion ([conv.qual]), the same type with at least the
+    // qualification included; [dcl.init.ref]/5.1, /5.3.1: a bit-field is not bound directly, so a
+    // reference to non-const does not bind to one ([class.bit]/3), and one to const binds to a
+    // temporary holding its value
+    bool compatible = overload::qualConv(types, types.ptr(r.c, r.ty), types.ptr(c, to)) && r.bit == NONE;
+    // [stmt.return]/6: a returned reference, or a constituent reference of a returned object
+    // ([intro.object]/12), bound to a temporary
+    auto temporary = [&] {
+      if (use == RefUse::Returned || (use == RefUse::Member && inReturn))
+        return err("a return statement binds a reference to a temporary");
+      if (use == RefUse::MemInit) return err("a mem-initializer binds a reference member to a temporary");  // [class.base.init]/8
+      return err("binding a reference member to a temporary is not in the reference yet");
+    };
+    if (r.lvalue && compatible) {
+      out = un(TK::Addr, r.e);
+      return true;
+    }
+    if (!c) return err("a reference to a non-const type cannot bind to this expression");
+    // [dcl.init.ref]/5.3: an xvalue binds directly; it designates a subobject of a temporary
+    if (r.xv && compatible) {
+      if (use == RefUse::Returned || use == RefUse::Member || use == RefUse::MemInit) return temporary();
+      out = un(TK::Addr, r.e);
+      return true;
+    }
+    // the expression is converted to a prvalue of the referenced type, which is materialized
+    u32 v;
+    if (!(std ? convertStd(to, r, v) : convertTo(to, r, v))) return false;
+    switch (use) {
+      case RefUse::Variable:
+        if (!dtorCheck(to)) return false;   // [class.dtor]/14
+        temp = v;
+        return true;
+      case RefUse::Argument: {
+        if (!dtorCheck(to)) return false;
+        u32 tmp = un(TK::Temp, v);
+        prog.exprs[tmp].value = to;
+        out = un(TK::Addr, tmp);
+        return true;
+      }
+      case RefUse::Returned: case RefUse::Member: case RefUse::MemInit: break;
+    }
+    return temporary();
+  }
+
+  static bool intOp(Str s, IntOp& o) {
+    static const char* const ops[] = {"+", "-", "*", "/", "%", "&", "|", "^"};
+    for (u32 i = 0; i < 8; i++)
+      if (s == Str(ops[i])) { o = static_cast<IntOp>(i); return true; }
+    return false;
+  }
+  static bool floatOp(Str s, FloatOp& o) {
+    static const char* const ops[] = {"+", "-", "*", "/"};
+    for (u32 i = 0; i < 4; i++)
+      if (s == Str(ops[i])) { o = static_cast<FloatOp>(i); return true; }
+    return false;
+  }
+  static bool cmpOp(Str s, CmpOp& o) {
+    static const char* const ops[] = {"<", ">", "<=", ">=", "==", "!="};
+    for (u32 i = 0; i < 6; i++)
+      if (s == Str(ops[i])) { o = static_cast<CmpOp>(i); return true; }
+    return false;
+  }
+
+  // A binary operator applied to two operands ([expr.mul] to [expr.eq]).
+  bool binaryOp(Str op, R l, R r, R& out) {
+    l = rvalue(l);
+    r = rvalue(r);
+    // [expr.eq]/5: pointers to members of one class and type, or one and a null pointer
+    // constant; there is no relational comparison of pointers to members ([expr.rel]/2)
+    {
+      bool lm = types[l.ty].kind == TyKind::MemPtr, rm = types[r.ty].kind == TyKind::MemPtr;
+      bool eq = op == Str("=="), ne = op == Str("!=");
+      auto isNull = [&](const R& x) { return types.isBasic(x.ty, Basic::NullptrT) || x.zeroLit; };
+      if (lm || rm) {
+        if (!eq && !ne) return err("invalid operands to a binary operator");
+        CmpOp o = eq ? CmpOp::Eq : CmpOp::Ne;
+        if (lm && rm) {
+          if (types[l.ty].cls != types[r.ty].cls || types[l.ty].inner != types[r.ty].inner)
+            return err("invalid operands to a binary operator");
+          out = prInt(Basic::Bool, memCmp(o, l.e, r.e));
+          return true;
+        }
+        if (lm ? !isNull(r) : !isNull(l)) return err("invalid operands to a binary operator");
+        out = prInt(Basic::Bool, lm ? memCmp(o, l.e, memNull()) : memCmp(o, memNull(), r.e));
+        return true;
+      }
+    }
+    // [expr.arith.conv]/1: operands of two different enumeration types are ill-formed where
+    // the usual arithmetic conversions apply; a scoped enumeration is not converted
+    const EnumInfo* ea = enumOf(l.ty);
+    const EnumInfo* eb = enumOf(r.ty);
+    if (ea && eb) {
+      bool shift = op == Str("<<") || op == Str(">>");
+      if (ea != eb && !shift && !mixedEnums(ea, eb)) return err("operands of different enumeration types");
+      CmpOp o;
+      if (ea->isScoped && cmpOp(op, o)) {
+        u32 e = bin(TK::Cmp, l.e, r.e);
+        prog.exprs[e].op = static_cast<u8>(o);
+        prog.exprs[e].basic = ea->underlying;
+        out = prInt(Basic::Bool, e);
+        return true;
+      }
+    }
+    if (enumAndFloat(l.ty, r.ty)) return err("operands of enumeration and floating-point type");
+    l = promoteEnum(bitPromote(l));
+    r = promoteEnum(bitPromote(r));
+    Basic ptrdiff = t.sizeT == IntType::ULong ? Basic::Long : t.sizeT == IntType::ULLong ? Basic::LLong : Basic::Int;
+    CmpOp co;
+    bool isCmp = cmpOp(op, co);
+    bool lp = isPtr(l.ty), rp = isPtr(r.ty);
+    bool lb = types[l.ty].kind == TyKind::Basic, rb = types[r.ty].kind == TyKind::Basic;
+    bool plus = op == Str("+"), minus = op == Str("-");
+    auto ptrAdd = [&](R p, R i, bool sub) {
+      Basic ib = basicOf(i.ty);
+      Basic pi = promote(t, ib);
+      u32 e = bin(TK::PtrAdd, p.e, toInt(pi, ib, i.e));
+      prog.exprs[e].flag = sub;
+      prog.exprs[e].basic2 = pi;
+      out = R{e, p.ty, false, false, false};
+      return true;
+    };
+    auto ptrCmpNull = [&](u32 a, u32 b) {
+      u32 e = bin(TK::PtrCmp, a, b);
+      prog.exprs[e].op = static_cast<u8>(co);
+      out = prInt(Basic::Bool, e);
+      return true;
+    };
+    if (lp && rb) {
+      Basic ib = basicOf(r.ty);
+      if ((plus || minus) && isInteger(ib) && !types.isBasic(types[l.ty].inner, Basic::Void)) return ptrAdd(l, r, minus);
+      if (isCmp && (r.zeroLit || ib == Basic::NullptrT)) return ptrCmpNull(l.e, mk(TK::NullPtr));
+      return err("invalid operands to a binary operator");
+    }
+    if (lb && rp) {
+      Basic ib = basicOf(l.ty);
+      if (plus && isInteger(ib) && !types.isBasic(types[r.ty].inner, Basic::Void)) return ptrAdd(r, l, false);
+      if (isCmp && (l.zeroLit || ib == Basic::NullptrT)) return ptrCmpNull(mk(TK::NullPtr), r.e);
+      return err("invalid operands to a binary operator");
+    }
+    if (lp && rp) {
+      // [expr.type]/3: with a pointer to void the composite pointer type is a pointer to void
+      bool toVoid = types.isBasic(types[l.ty].inner, Basic::Void) || types.isBasic(types[r.ty].inner, Basic::Void);
+      // [expr.type]/4: for pointers to a class and to a class derived from it, the composite
+      // pointer type points to the base class ([conv.ptr]/3)
+      u32 rUp = ptrBaseSteps(r.ty, l.ty), lUp = ptrBaseSteps(l.ty, r.ty);
+      if ((rUp != NONE || lUp != NONE) && isCmp) {
+        const R& d = rUp != NONE ? r : l;
+        const R& b = rUp != NONE ? l : r;
+        if (!baseOk(types[types[b.ty].inner].cls, types[types[d.ty].inner].cls)) return err("the base class is inaccessible here");
+        u32 de = upcast(d.ty, rUp != NONE ? rUp : lUp, d.e);
+        return rUp != NONE ? ptrCmpNull(l.e, de) : ptrCmpNull(de, r.e);
+      }
+      if (types[l.ty].inner != types[r.ty].inner && toVoid && isCmp) return ptrCmpNull(l.e, r.e);
+      // [expr.type]/4.6: similar pointer types have a composite pointer type, cv-combined ([conv.qual]/3)
+      if (types[l.ty].inner != types[r.ty].inner && isCmp && overload::similar(types, types[l.ty].inner, types[r.ty].inner))
+        return err("the composite pointer type of similar pointer types is not in the reference yet");
+      if (types[l.ty].inner != types[r.ty].inner) return err("invalid operands: different pointer types");
+      if (minus) { out = prInt(ptrdiff, bin(TK::PtrDiff, l.e, r.e)); return true; }  // [expr.add]/5
+      if (isCmp) return ptrCmpNull(l.e, r.e);
+      return err("invalid operands to a binary operator");
+    }
+    if (lb && rb) {
+      Basic x = basicOf(l.ty), y = basicOf(r.ty);
+      if (!(isArith(x) && isArith(y))) return err("invalid operands to a binary operator");
+      if (isFloating(x) || isFloating(y)) {
+        Basic c = usualArithAll(t, x, y);
+        u32 a = toArith(c, x, l.e), b = toArith(c, y, r.e);
+        FloatOp fo;
+        if (floatOp(op, fo)) {
+          u32 e = bin(TK::FArith, a, b);
+          prog.exprs[e].op = static_cast<u8>(fo);
+          prog.exprs[e].basic = c;
+          out = prInt(c, e);
+          return true;
+        }
+        if (isCmp) {
+          u32 e = bin(TK::FCmp, a, b);
+          prog.exprs[e].op = static_cast<u8>(co);
+          prog.exprs[e].basic = c;
+          out = prInt(Basic::Bool, e);
+          return true;
+        }
+        // [expr.mul]/2, [expr.shift]/1, [expr.bit.and]/1, [expr.xor]/1, [expr.or]/1
+        return err("the operands of this operator must be integral");
+      }
+      if (op == Str("<<") || op == Str(">>")) {
+        // [expr.shift]/1: integral promotions on each operand; the type is the promoted left operand
+        Basic pl = promote(t, x), pr = promote(t, y);
+        u32 e = bin(TK::Shift, toInt(pl, x, l.e), toInt(pr, y, r.e));
+        prog.exprs[e].flag = op == Str("<<");
+        prog.exprs[e].basic = pl;
+        prog.exprs[e].basic2 = pr;
+        out = prInt(pl, e);
+        return true;
+      }
+      Basic c = usualArith(t, x, y);
+      IntOp io;
+      if (intOp(op, io)) {
+        u32 e = bin(TK::Arith, toInt(c, x, l.e), toInt(c, y, r.e));
+        prog.exprs[e].op = static_cast<u8>(io);
+        prog.exprs[e].basic = c;
+        out = prInt(c, e);
+        return true;
+      }
+      if (isCmp) {
+        u32 e = bin(TK::Cmp, toInt(c, x, l.e), toInt(c, y, r.e));
+        prog.exprs[e].op = static_cast<u8>(co);
+        prog.exprs[e].basic = c;
+        out = prInt(Basic::Bool, e);
+        return true;
+      }
+      return err("this operator is not in the reference yet");
+    }
+    return err("invalid operands to a binary operator");
+  }
+
+  // An lvalue that can be assigned to ([expr.assign]/1: a modifiable lvalue).
+  bool modifiable(R r) {
+    if (!r.lvalue) return err("the left operand is not an lvalue");
+    if (r.c) return err("assignment to a const object");
+    if (isArray(r.ty)) return err("an array is not assignable");
+    return true;
+  }
+
+  // [expr.sizeof]/2, [expr.alignof]/3: a reference type has the size and alignment of the
+  // referenced type.
+  u64 sizeOf(TypeId ty) const {
+    if (types[ty].kind == TyKind::Ref) ty = types[ty].inner;
+    u64 sz, al;
+    prog.layouts.sizeAlign(t, types, ty, sz, al);
+    return sz;
+  }
+  u64 alignOf(TypeId ty) const {
+    if (types[ty].kind == TyKind::Ref) ty = types[ty].inner;
+    u64 sz, al;
+    prog.layouts.sizeAlign(t, types, ty, sz, al);
+    return al;
+  }
+
+  bool incDec(R r, bool inc, bool prefix, R& out) {
+    if (!modifiable(r)) return false;
+    // [expr.pre.incr]/1, [expr.post.incr]/1
+    if (types.isBasic(r.ty, Basic::Bool)) return err("bool cannot be incremented or decremented");
+    R one = prInt(Basic::Int, intLit(Basic::Int, 1));
+    // the old value of a bit-field is a converted bit-field ([expr.pre.incr]/1, [expr.assign]/6);
+    // [expr.post.incr]/1: the result of a postfix one is a prvalue, not a bit-field
+    R oldR{mk(TK::Old), r.ty, false, false, false};
+    oldR.bit = r.bit;
+    R nv;
+    if (!binaryOp(inc ? Str("+") : Str("-"), oldR, one, nv)) return false;
+    u32 conv;
+    if (!convertTo(r.ty, nv, conv)) return false;
+    if (prefix) {
+      u32 e = typed(mk(TK::Compound), r.ty);
+      prog.exprs[e].a = r.e;
+      prog.exprs[e].b = intLit(Basic::Int, 1);
+      prog.exprs[e].c = conv;
+      out = R{e, r.ty, true, r.c, false};
+      out.bit = r.bit;
+    } else {
+      u32 e = typed(mk(TK::PostIncr), r.ty);
+      prog.exprs[e].a = r.e;
+      prog.exprs[e].c = conv;
+      out = R{e, r.ty, false, false, false};
+    }
+    return true;
+  }
+
+  // The object expression of `E1.E2`, or of `E1->E2`, which is (*(E1)).E2 ([expr.ref]/2).
+  bool object(u32 a, bool arrow, R& obj) {
+    R r;
+    if (!expr(a, r)) return false;
+    obj = r;
+    if (arrow) {
+      R p = rvalue(r);
+      if (!isPtr(p.ty)) return err("the operand of '->' is not a pointer");
+      obj = R{un(TK::Deref, p.e), types[p.ty].inner, true, types[p.ty].c, false};
+    }
+    return true;
+  }
+
+  // Class member access to a data member ([expr.ref]): the object `obj` and the member `n` looked
+  // up in class `desig`, which is the object's class or, named by a nested-name-specifier, a base
+  // class of it ([class.member.lookup]); reached through the base class subobjects, with its
+  // access checked as designated in `desig`. Mirrors memberAccess in Elab.lean.
+  bool memberAccess(R obj, Str n, R& out, ClassId desig = ClassId{}) {
+    if (!isClass(obj.ty)) return err("the operand of '.' or '->' does not have class type");
+    if (!clsOf(obj.ty)) return err(incompleteAccess(types[obj.ty].cls));  // [expr.ref]/5
+    ClassId cls = types[obj.ty].cls;
+    if (desig.v == NONE) desig = cls;
+    // [basic.lookup.qual.general]/2, /3: the lookup context is the class of `E`, or the class the
+    // nested-name-specifier nominates; the member is the entity of the lookup set
+    MemberFound mf;
+    if (!lookupMember(desig, n, mf)) return err("no member of that name");
+    const ClassInfo* found = classById(mf.decl);
+    if (!found) return err("no member of that name");
+    const ClassInfo ci = *found;
+    u32 hops = mf.hops;
+    // [class.static.general]/1: a static member named by member access; the object expression
+    // is evaluated, its value discarded
+    bool isStatic;
+    if (!staticMember(mf, desig, isStatic, out)) return false;
+    if (isStatic) {
+      out.e = bin(TK::Comma, discard(obj), out.e);
+      return true;
+    }
+    // [expr.ref]/2: the object expression is a glvalue; a prvalue is materialized, also in an
+    // unevaluated operand ([class.temporary]/1)
+    if (!obj.lvalue && !obj.xv) {
+      if (!dtorCheck(obj.ty)) return false;
+      u32 oe = un(TK::Temp, obj.e);
+      prog.exprs[oe].value = obj.ty;
+      obj.e = oe;
+      obj.xv = true;
+    }
+    obj.e = toBase(cls, steps(cls, desig) + hops, obj.e);
+    obj.ty = types.classT(ci.id);
+    u32 k = mf.hasEnt ? mf.ent.field : NONE;
+    if (k == NONE || k >= ci.n) {
+      // [expr.ref]/8: a member function is only the left operand of a call; a nested type is not
+      // named by member access
+      if (mf.method()) return err("a member function is not called");
+      return err("the name names a type");
+    }
+    if (mf.ent.fieldIn != NONE) {
+      // [class.union.anon]/1: a member of an anonymous union member, named as a member
+      const ClassInfo* u = clsOf(mem(ci, k).ty);
+      if (!u || mf.ent.fieldIn >= u->n) return err("internal: the union");
+      const ClassInfo uc = *u;
+      R ur;
+      return memberAt(obj, ci, k, ur, desig, cls) && memberAt(ur, uc, mf.ent.fieldIn, out, uc.id, uc.id);
+    }
+    return memberAt(obj, ci, k, out, desig, cls);
+  }
+  // [expr.cond]/4: the attempt to form an implicit conversion sequence from the operand `e1` to a
+  // type related to the other operand `e2`, at least one of them of class type: not formed if none
+  // can be; else whether it is the ambiguous conversion sequence, and the conversion, which may
+  // still be ill-formed (/4, note), applied by condApply. To "lvalue reference to T2" for an lvalue
+  // `e2`, or "rvalue reference to T2" for an xvalue, only binding directly to a glvalue (/4.1, /4.2:
+  // an identity, qualification or derived-to-base binding, [dcl.init.ref]/5); otherwise, or for a
+  // prvalue `e2` (/4.3): for the same class, to `T2` if it is at least as cv-qualified as `T1`
+  // (/4.3.1); to `cv1 T2` for a base class `T2` of `T1` (/4.3.2); else to the type of `e2` after the
+  // lvalue-to-rvalue, array-to-pointer and function-to-pointer conversions (/4.3.3). A class
+  // prvalue's qualification is its `c`. Mirrors condConv.
+  struct CondConv {
+    bool formed = false, ambiguous = false;
+    bool direct = false;   // to a glvalue of `e2`'s type and category, else a prvalue of `target`
+    TypeId target = 0;
+    bool c = false;
+  };
+  bool condConv(const R& e1, const R& e2, CondConv& out) {
+    out = CondConv();
+    TypeId t1 = e1.ty, t2 = e2.ty;
+    bool pr1 = !e1.lvalue && !e1.xv, pr2 = !e2.lvalue && !e2.xv;
+    bool compatible = overload::qualConv(types, types.ptr(e1.c, t1), types.ptr(e2.c, t2)) ||
+                      (baseSteps(t1, t2) != NONE && (e2.c || !e1.c));
+    bool direct = !pr1 && !pr2 && compatible && (e2.lvalue ? e1.lvalue || e2.c : e1.xv);
+    if (direct) {
+      out.formed = out.direct = true;
+      out.target = t2;
+      out.c = e2.c;
+      return true;
+    }
+    // the outcome of an implicit conversion sequence of `e1` to `target`
+    auto byIcs = [&](TypeId target, bool c) {
+      bool viable;
+      overload::Ics ics;
+      if (!icsValue(target, e1, nullptr, viable, ics)) return false;
+      out.formed = viable;
+      out.ambiguous = viable && ics.user == overload::User::Ambiguous;
+      out.target = target;
+      out.c = c;
+      return true;
+    };
+    if (isClass(t1) && isClass(t2)) {
+      if (t1 == t2) {
+        out.formed = e2.c || !e1.c;
+        out.target = t2;
+        out.c = e2.c;
+        return true;
+      }
+      if (baseSteps(t1, t2) != NONE) {
+        out.formed = true;
+        out.target = t2;
+        out.c = e1.c;
+        return true;
+      }
+      return byIcs(t2, e2.c);
+    }
+    return isClass(t2) ? byIcs(t2, e2.c) : byIcs(afterLvalue(e2), false);
+  }
+  // The conversion condConv formed of the operand `e1` for the other operand `e2`.
+  bool condApply(const CondConv& k, const R& e1, const R& e2, R& out) {
+    if (k.direct) {
+      R r = e1;
+      if (!asBase(k.target, r)) return false;
+      r.ty = k.target;
+      r.c = e2.c;
+      r.lvalue = e2.lvalue;
+      r.xv = e2.xv;
+      out = r;
+      return true;
+    }
+    u32 v;
+    if (!convertTo(k.target, e1, v)) return false;
+    out = R{v, k.target, false, k.c, false};
+    return true;
+  }
+  // The member `k` of class `ci` of the object `obj` ([expr.ref]), designated in class `desig`
+  // for an object of class `objCls`.
+  bool memberAt(R obj, const ClassInfo& ci, u32 k, R& out, ClassId desig, ClassId objCls) {
+    const MemberInfo m = mem(ci, k);
+    if (!memberOk(ci.id, m.access, desig, objCls)) return err("the member is private or protected");
+    // [expr.ref]/2: the object expression is a glvalue; a prvalue is materialized
+    u32 oe = obj.e;
+    bool xv = obj.xv;
+    if (!obj.lvalue && !obj.xv) {
+      oe = un(TK::Temp, obj.e);
+      prog.exprs[oe].value = obj.ty;
+      xv = true;
+    }
+    u32 e = un(TK::Member, oe);
+    prog.exprs[e].cls = ci.id;
+    prog.exprs[e].value2 = k;
+    if (types[m.ty].kind == TyKind::Ref) {
+      // [expr.ref]/8: a reference member designates the object it is bound to
+      TypeId to = types[m.ty].inner;
+      bool rc = types[m.ty].c;
+      u32 ld = typed(un(TK::Load, e), types.ptr(rc, to));
+      out = R{un(TK::Deref, ld), to, true, rc, false};
+      return true;
+    }
+    // the qualification is the union of the object's and the member's
+    bool c = obj.c || m.c;
+    if (isArray(m.ty)) out = R{e, c ? constArray(m.ty) : m.ty, !xv, false, false};
+    else out = R{e, m.ty, !xv, c, false};
+    out.xv = xv;
+    out.bit = m.width;   // [expr.ref]/8: `E1.E2` is a bit-field if `E2` designates one
+    return true;
+  }
+
+  // [over.call.func]/2, /3: overload resolution among the member functions of class `ci` whose
+  // declarations are in `set` (its `setN` events), the lookup set ([class.member.lookup]) of the
+  // name in the designating class `desig` ([over.match.funcs.general]/1), for the arguments and
+  // the implied object argument `obj`, an expression of class `oc` (null: a contrived object).
+  // `pre`: the object expression of a member access, evaluated also for a static member function
+  // ([class.static.general]/1). Mirrors memberCall in Elab.lean.
+  bool memberCall(const ClassInfo& ci, ClassId desig, const u32* set, u32 setN, const R* obj, ClassId oc, bool pre,
+                  u32 argsFrom, u32 argsN, R& out) {
+    Vec<u32> ms;
+    for (u32 k = 0; k < ci.mN; k++)
+      for (u32 i = 0; i < setN; i++)
+        if (methodInfos[ci.mFrom + k].id == set[i]) {
+          ms.push(ci.mFrom + k);
+          break;
+        }
+    Vec<R> rs;
+    Vec<u32> ks;
+    Vec<overload::Ics> icss;
+    Vec<u32> vs;
+    auto done = [&](bool r) {
+      free(ms.p);
+      free(rs.p);
+      free(ks.p);
+      free(icss.p);
+      free(vs.p);
+      return r;
+    };
+    if (ms.n == 0) return done(err("the member is not a function"));
+    for (u32 i = 0; i < argsN; i++) {
+      R r{};
+      u32 a = ast.args[argsFrom + i];
+      if (ast.exprs[a].kind != EKind::Braced && !expr(a, r)) return done(false);
+      rs.push(r);
+    }
+    // [over.match.funcs.general]/4: the implicit object parameter of a static member function, and
+    // the contrived object argument, match any object ([over.best.ics.general]/8)
+    overload::Ics anyObj;
+    anyObj.s.src = types.classT(ci.id);
+    anyObj.s.anyObject = true;
+    auto objIcs = [&](const MethodInfo& m, overload::Ics& o) {
+      if (m.isStatic || !obj) {
+        o = anyObj;
+        return true;
+      }
+      return icsObject(ci.id, m.c, m.rq, *obj, o);
+    };
+    // [over.match.viable]/2: as many parameters as arguments (no default arguments for member
+    // functions in the subset); /4: an implicit conversion sequence for each argument
+    for (u32 k = 0; k < ms.n; k++) {
+      const MethodInfo m = methodInfos[ms[k]];
+      if (m.paramsN != argsN) continue;
+      u32 from = icss.n;
+      overload::Ics o;
+      bool viable = objIcs(m, o);
+      icss.push(o);
+      for (u32 i = 0; i < argsN; i++) {
+        TypeId pt = methodParams[m.paramsFrom + i];
+        u32 a = ast.args[argsFrom + i];
+        bool ok = false;
+        overload::Ics ics;
+        bool good = ast.exprs[a].kind == EKind::Braced ? icsList(pt, ast.exprs[a].a, ok, ics)
+                    : types[pt].kind == TyKind::Ref    ? icsRef(types[pt].c, types[pt].inner, rs[i], ok, ics)
+                                                       : icsValue(pt, rs[i], nullptr, ok, ics);
+        if (!good) return done(false);
+        viable = viable && ok;
+        icss.push(ics);
+      }
+      if (viable) ks.push(k);
+      else icss.n = from;
+    }
+    Choice ch = choose(ks, icss, argsN + 1);
+    if (ch.kind == Choice::Ambiguous) return done(err("the call is ambiguous"));   // [over.match.best.general]/3
+    if (ch.kind == Choice::None) {
+      if (ms.n > 1) return done(err("no member function of the name is viable for the arguments"));   // [over.match.viable]
+      const MethodInfo m = methodInfos[ms[0]];
+      if (argsN != m.paramsN) return done(err("wrong number of arguments"));
+      overload::Ics o;
+      if (!objIcs(m, o)) {
+        if (obj->c && !m.c) return done(err("a non-const member function is called for a const object"));
+        return done(err("the ref-qualifier of the member function does not admit this object expression"));
+      }
+      // the conversion of an argument says why the one candidate is not viable
+      for (u32 i = 0; i < argsN; i++) {
+        u32 v;
+        if (!arg(methodParams[m.paramsFrom + i], ast.args[argsFrom + i], v)) return done(false);
+      }
+      return done(err("no implicit conversion sequence converts the arguments"));
+    }
+    const MethodInfo m = methodInfos[ms[ch.k]];
+    // the access of the selected function ([class.access.general]/4, [class.access.base]/5, /6)
+    if (!memberOk(ci.id, m.access, desig, m.isStatic || !obj ? ClassId{} : oc)) return done(err("the member is private or protected"));
+    if (m.deleted) return done(err("the member function is deleted"));   // [dcl.fct.def.delete]/2
+    // [expr.call]/15: a prvalue result has a complete type
+    if (isClass(m.ret) && !complete(m.ret)) return done(err("the function returns an incomplete class type"));
+    auto result = [&](u32 call) {
+      out = R{call, m.ret, false, false, false};
+      if (types[m.ret].kind == TyKind::Ref) out = R{un(TK::Deref, call), types[m.ret].inner, true, types[m.ret].c, false};
+    };
+    auto args = [&]() {
+      for (u32 i = 0; i < argsN; i++) {
+        u32 v;
+        if (!arg(methodParams[m.paramsFrom + i], ast.args[argsFrom + i], v)) return false;
+        vs.push(v);
+      }
+      return true;
+    };
+    if (m.isStatic) {
+      // [class.static.mfct]: no object; the object expression is evaluated and discarded
+      if (!args()) return done(false);
+      u32 e = mk(TK::Call);
+      prog.exprs[e].fn = m.fn;
+      prog.exprs[e].argsFrom = prog.args.n;
+      prog.exprs[e].argsN = vs.n;
+      for (u32 i = 0; i < vs.n; i++) prog.args.push(vs[i]);
+      result(e);
+      if (obj && pre) out.e = bin(TK::Comma, discard(*obj), out.e);
+      return done(true);
+    }
+    // [over.call.func]/3: a non-static member function selected for a contrived object
+    if (!obj) return done(err("a member function is called without an object"));   // [expr.prim.id.general]/4
+    // [expr.call]/7: the implicit object parameter is initialized with the object expression, a
+    // glvalue, a prvalue being materialized, converted to the class of the member function;
+    // [over.match.funcs.general]/5: an rvalue binds to it even for a function that is not const
+    u32 oe = obj->e;
+    if (!obj->lvalue && !obj->xv) {
+      if (!dtorCheck(obj->ty)) return done(false);   // [class.temporary]/1
+      oe = un(TK::Temp, obj->e);
+      prog.exprs[oe].value = obj->ty;
+    }
+    u32 hops = steps(oc, ci.id);
+    oe = toBase(oc, hops == NONE ? 0 : hops, oe);
+    if (!args()) return done(false);
+    u32 e = un(TK::MCall, oe);
+    prog.exprs[e].cls = ci.id;
+    prog.exprs[e].fn = m.fn;
+    prog.exprs[e].argsFrom = prog.args.n;
+    prog.exprs[e].argsN = vs.n;
+    for (u32 i = 0; i < vs.n; i++) prog.args.push(vs[i]);
+    result(e);
+    return done(true);
+  }
+  // A call of the member function `n` by a class member access of the object `obj` ([expr.ref]),
+  // looked up in class `desig` (the object's class unless a nested-name-specifier names a base
+  // class of it).
+  bool accessCall(R obj, Str n, u32 argsFrom, u32 argsN, R& out, ClassId desig = ClassId{}) {
+    if (!isClass(obj.ty)) return err("the operand of '.' or '->' does not have class type");
+    if (!clsOf(obj.ty)) return err(incompleteAccess(types[obj.ty].cls));  // [expr.ref]/5
+    ClassId id = types[obj.ty].cls;
+    if (desig.v == NONE) desig = id;
+    if (steps(id, desig) == NONE) return err("the name is not a member of the object's class");
+    MemberFound mf;
+    if (!lookupMember(desig, n, mf)) return err("no member of that name");
+    const ClassInfo* ci = classById(mf.decl);
+    if (!ci) return err("no member of that name");
+    const ClassInfo c = *ci;
+    return memberCall(c, desig, foundIds.p + mf.setFrom, mf.setN, &obj, id, true, argsFrom, argsN, out);
+  }
+
+  // An expression ([expr]). A prvalue of class type, where it is evaluated, initializes an object
+  // whose destructor is potentially invoked here ([class.dtor]/14): a variable, a temporary, a
+  // parameter, a result object or a subobject, destroyed in the context of its construction. In an
+  // unevaluated operand a temporary that is materialized counts too ([class.temporary]/1), one that
+  // is not does not exist. Mirrors elabExpr and elabExprCore.
+  bool expr(u32 id, R& out) {
+    if (++depth > 100000) return err("expression too deeply nested");
+    // an expression initializes no base class subobject
+    ClassId sb = subBase, sd = subDerived;
+    subBase = subDerived = ClassId{};
+    bool good = exprBody(id, out);
+    subBase = sb;
+    subDerived = sd;
+    depth--;
+    if (good && isClass(out.ty) && !out.lvalue && !out.xv && !unevaluated && !dtorCheck(out.ty)) return false;
+    return good;
+  }
+
+  bool exprBody(u32 id, R& out) {
+    const Expr x = ast.exprs[id];
+    switch (x.kind) {
+      case EKind::Int: {
+        const lex::IntLit& l = toks[x.tok].intLit;
+        if (l.type == IntType::Int128) return err("128-bit literals are not in the reference yet");
+        static const Basic map[] = {Basic::Int, Basic::UInt, Basic::Long, Basic::ULong, Basic::LLong, Basic::ULLong};
+        Basic b = map[static_cast<u32>(l.type)];
+        out = prInt(b, intLit(b, convertBits(t, b, l.value.low64())));
+        out.zeroLit = l.value.isZero();
+        return true;
+      }
+      case EKind::Bool: out = prInt(Basic::Bool, intLit(Basic::Bool, x.boolean)); return true;
+      case EKind::Char: {
+        const lex::CharLit& c = toks[x.tok].charLit;
+        Basic b = c.multi ? Basic::Int
+                  : c.kind == lex::CharKind::Ordinary ? Basic::Char
+                  : c.kind == lex::CharKind::Wide ? Basic::WChar
+                  : c.kind == lex::CharKind::Utf8 ? Basic::Char8
+                  : c.kind == lex::CharKind::Utf16 ? Basic::Char16 : Basic::Char32;
+        out = prInt(b, intLit(b, static_cast<u64>(c.value)));
+        return true;
+      }
+      case EKind::Nullptr: out = R{mk(TK::NullPtr), types.basic(Basic::NullptrT), false, false, false}; return true;
+      case EKind::Float: {
+        const lex::FloatLit& l = toks[x.tok].floatLit;
+        Basic b = l.kind == lex::FloatKind::Float ? Basic::Float
+                  : l.kind == lex::FloatKind::Double ? Basic::Double : Basic::LongDouble;
+        FloatFormat f = formatOf(t, b);
+        // [lex.fcon]/4: the value rounded to nearest, ties to even (MODEL.md section 13); a
+        // value out of range reaches here only in a dialect that makes it an infinity
+        u64 bits;
+        if (!lex::roundFloat(f, l.num, l.den, bits)) bits = f.infBits();
+        u32 e = mk(TK::FloatLit);
+        prog.exprs[e].basic = b;
+        prog.exprs[e].value = bits;
+        out = prInt(b, e);
+        return true;
+      }
+      case EKind::String: {
+        // [expr.prim.literal]/1: a string-literal is an lvalue; [lex.string]/1: array of n const T
+        const lex::StrLit& s = toks[x.tok].strLit;
+        Basic b = s.kind == lex::CharKind::Ordinary ? Basic::Char
+                  : s.kind == lex::CharKind::Wide ? Basic::WChar
+                  : s.kind == lex::CharKind::Utf8 ? Basic::Char8
+                  : s.kind == lex::CharKind::Utf16 ? Basic::Char16 : Basic::Char32;
+        u32 e = mk(TK::StrLit);
+        prog.exprs[e].basic = b;
+        prog.exprs[e].argsFrom = prog.units.n;
+        prog.exprs[e].argsN = s.units.n;
+        for (u32 i = 0; i < s.units.n; i++) prog.units.push(s.units[i]);
+        out = R{e, types.array(true, types.basic(b), s.units.n), true, true, false};
+        return true;
+      }
+      case EKind::This:
+        // [expr.prim.this]/4: in a member function of X, a prvalue of type "pointer to cv X";
+        // /6: nowhere else
+        if (!hasThis) return err("'this' outside a member function");
+        out = R{mk(TK::ThisPtr), types.ptr(thisConst, types.classT(thisCls)), false, false, false};
+        return true;
+      case EKind::Ident: {
+        // bound to the declaration lookup found (MODEL.md 14)
+        VarInfo bv;
+        if (bound(x.ref, bv)) {
+          const VarInfo* v = &bv;
+          if (v->isType) return err("the name is a type");
+          // a static member or an enumerator of a base class, designated in the class in whose
+          // scope it was found ([class.access.base]/5)
+          if (v->viaCls.v != NONE && v->memberOf.v == NONE && !memberOk(v->viaDecl, v->acc, v->viaCls, ClassId{}))
+            return err("the member is private or protected");
+          if (v->memberOf.v != NONE) {
+            // [expr.prim.id.general]/2: a non-static member of a class C named where the current
+            // class is C or a class derived from it is transformed into the member access (*this).n
+            if (hasThis && steps(thisCls, v->memberOf) != NONE) {
+              if (v->method) return err("a member function is not called");   // [expr.ref]/8
+              return memberAccess(thisObject(), x.op, out);
+            }
+            // /4: otherwise only a data member in an unevaluated operand, where only its type counts
+            if (v->method || !unevaluated) return err("a non-static member is named without an object");
+            if (types[v->ty].kind == TyKind::Ref) out = R{intLit(Basic::Int, 0), types[v->ty].inner, true, types[v->ty].c, false};
+            else out = R{intLit(Basic::Int, 0), v->ty, true, v->c, false};
+            if (types[v->ty].kind != TyKind::Ref) out.bit = v->bit;
+            return true;
+          }
+          // [basic.def.odr]/10: a variable of an enclosing function is not odr-usable in a
+          // member function of a local class
+          if (!v->global && !v->isEnumerator && v->level != level && !unevaluated) {
+            for (u32 i = 0; i < consts.n; i++)
+              if (consts[i].id == v->var) return err("naming a constant of an enclosing function is not in the reference yet");
+            // [dcl.fct.default]/9: a parameter appears in a default argument only unevaluated
+            if (inDefaultArg) return err("a parameter is named in a default argument");
+            return err("a local variable of an enclosing function is not odr-usable here");
+          }
+          if (v->isEnumerator) {
+            const EnumInfo* i = enumOf(v->ty);
+            out = R{intLit(i ? i->underlying : basicOf(v->ty), v->value), v->ty, false, false, false};
+            return true;
+          }
+          if (v->var.v == NONE) return err("internal: a name that names no variable");
+          u32 e = mk(TK::Var);
+          prog.exprs[e].obj = Obj::ofVar(v->var);
+          prog.exprs[e].flag = v->global;
+          if (v->anonUnion.v != NONE) {
+            // a member of an anonymous union variable ([class.union.anon]/1)
+            u32 m = un(TK::Member, e);
+            prog.exprs[m].cls = v->anonUnion;
+            prog.exprs[m].value2 = v->anonIdx;
+            out = R{m, v->ty, true, v->c, false};
+            out.bit = v->bit;
+            return true;
+          }
+          out = R{e, v->ty, true, v->c, false};
+          // [expr.type]/1: the expression has the referenced type and designates the referent
+          if (types[v->ty].kind == TyKind::Ref)
+            out = R{un(TK::Deref, typed(un(TK::Load, e), types.ptr(types[v->ty].c, types[v->ty].inner))),
+                    types[v->ty].inner, true, types[v->ty].c, false};
+          return true;
+        }
+        if (foundFunction(x.ref)) return err("naming a function other than to call it is not in the reference yet");
+        return err("name was not declared");
+      }
+      case EKind::Qual: {
+        // [expr.prim.id.qual]: an enumerator named through its enumeration
+        const EnumInfo* i = enumOf(x.ty);
+        if (!i) return err("the enumeration is not complete here");
+        for (u32 k = 0; k < i->es.n; k++)
+          if (i->es[k].name == x.member) {
+            out = R{intLit(i->underlying, i->es[k].v), x.ty, false, false, false};
+            return true;
+          }
+        return err("the enumeration has no such enumerator");
+      }
+      case EKind::Comma: {
+        R a, b;
+        if (!expr(x.a, a) || !expr(x.b, b)) return false;
+        out = b;
+        // [expr.comma]/1: the left expression is a discarded-value expression
+        out.e = bin(TK::Comma, discard(a), b.e);
+        out.zeroLit = false;
+        return true;
+      }
+      case EKind::Unary: {
+        R r;
+        Str op = x.op;
+        const Expr& operand = ast.exprs[x.a];
+        // [expr.unary.op]/3, /4: `&C::m`, not parenthesized, is a pointer to member of class C
+        // of the member's type
+        bool ptrToMember = op == Str("&") && operand.kind == EKind::MemberName && !operand.boolean;
+        // the class of which the member is a member ([class.member.lookup]): the lookup set of the
+        // name in the class the nested-name-specifier nominates ([class.qual]/1)
+        MemberFound pm;
+        const ClassInfo* pmCls = nullptr;
+        if (ptrToMember && clsOf(operand.ty) && lookupMember(types[operand.ty].cls, operand.member, pm))
+          pmCls = classById(pm.decl);
+        // for a static member it is a pointer to the variable
+        if (ptrToMember && pmCls && pm.hasEnt && pm.ent.global) ptrToMember = false;
+        if (ptrToMember) {
+          // [expr.unary.op]/3 does not ask for a complete class
+          if (!clsOf(operand.ty))
+            return err(beingDefined(types[operand.ty].cls) ? "a pointer to member of a class in its definition is not in the reference yet"
+                                                         : "the class is incomplete here");
+          const ClassInfo* ci = pmCls;
+          if (!ci) return err("no member of that name");
+          u32 k = pm.hasEnt ? pm.ent.field : NONE;
+          if (k == NONE || k >= ci->n || pm.ent.fieldIn != NONE) {
+            if (pm.method()) return err("a pointer to member function is not in the reference yet");
+            if (k != NONE && pm.ent.fieldIn != NONE)
+              return err("a pointer to a member of an anonymous union is not in the reference yet");
+            return err("no member of that name");
+          }
+          const MemberInfo& mi = mem(*ci, k);
+          // [class.access.base]/5; [class.protected]/1: for a protected member the
+          // nested-name-specifier designates a class through which access is granted
+          ClassId nn = types[operand.ty].cls;
+          if (!memberOk(ci->id, mi.access, nn, nn)) return err("the member is private or protected");
+          if (types[mi.ty].kind == TyKind::Ref) return err("a pointer to a member of reference type");  // [dcl.mptr]/4
+          if (mi.width != NONE) return err("a pointer to a bit-field member");   // [expr.unary.op]/3
+          // [expr.unary.op]/3: of the class of which m is a member
+          r = R{intLit(Basic::Long, k), types.memPtr(ci->id, !isArray(mi.ty) && mi.c, mi.ty), false, false, false};
+        } else if (!expr(x.a, r)) {
+          return false;
+        }
+        if (op == Str("+") || op == Str("-")) {
+          // [expr.unary.op]/7, /8: integral promotion of an integral or enumeration operand
+          u32 v;
+          Basic b;
+          if (!asArith(r, v, b)) return false;
+          if (isFloating(b)) {
+            out = prInt(b, op == Str("-") ? unB(TK::FNeg, b, v) : v);
+            return true;
+          }
+          Basic p = promote(t, b);
+          v = toInt(p, b, v);
+          out = prInt(p, op == Str("-") ? unB(TK::Neg, p, v) : v);
+          return true;
+        }
+        if (op == Str("~")) {
+          u32 v;
+          Basic b;
+          if (!asInt(r, v, b)) return false;
+          Basic p = promote(t, b);
+          out = prInt(p, unB(TK::BitNot, p, toInt(p, b, v)));
+          return true;
+        }
+        if (op == Str("!")) {
+          u32 c;
+          if (!toBool(r, c)) return false;
+          out = prInt(Basic::Bool, un(TK::LogNot, c));
+          return true;
+        }
+        if (op == Str("*")) {
+          r = rvalue(r);
+          if (!isPtr(r.ty)) return err("indirection requires a pointer");
+          if (types.isBasic(types[r.ty].inner, Basic::Void)) return err("cannot dereference a pointer to void");
+          out = R{un(TK::Deref, r.e), types[r.ty].inner, true, types[r.ty].c, false};
+          return true;
+        }
+        if (op == Str("&")) {
+          if (ptrToMember) {
+            out = r;
+            return true;
+          }
+          if (!r.lvalue) return err("cannot take the address of an rvalue");
+          if (r.bit != NONE) return err("the address of a bit-field");   // [expr.unary.op]/3, [class.bit]/3
+          out = R{un(TK::Addr, r.e), types.ptr(r.c, r.ty), false, false, false};
+          return true;
+        }
+        if (op == Str("++") || op == Str("--")) return incDec(r, op == Str("++"), true, out);
+        return err("this operator is not in the reference yet");
+      }
+      case EKind::Postfix: {
+        R r;
+        if (!expr(x.a, r)) return false;
+        return incDec(r, x.op == Str("++"), false, out);
+      }
+      case EKind::Binary: {
+        R a, b;
+        if (!expr(x.a, a) || !expr(x.b, b)) return false;
+        if (x.op == Str(".*") || x.op == Str("->*")) {
+          R obj = a;
+          R mp = rvalue(b);
+          if (x.op == Str("->*")) {
+            // [expr.mptr.oper]/3: E1->*E2 is (*(E1)).*E2
+            R p = rvalue(a);
+            if (!isPtr(p.ty)) return err("the left operand of '->*' is not a pointer");
+            obj = R{un(TK::Deref, p.e), types[p.ty].inner, true, types[p.ty].c, false};
+          }
+          if (!isClass(obj.ty) || types[mp.ty].kind != TyKind::MemPtr) return err("invalid operands to a pointer-to-member operator");
+          if (!clsOf(obj.ty)) return err("the class is incomplete here");
+          // [expr.mptr.oper]/2, /3: the object is of class y or of a class of which y is an
+          // accessible base class
+          ClassId ox = types[obj.ty].cls, oy = types[mp.ty].cls;
+        u32 hops = steps(ox, oy);
+          if (hops == NONE) return err("the pointer to member is of another class");
+          if (!baseOk(oy, ox)) return err("the class of the pointer to member is an inaccessible base class");
+          // [expr.mptr.oper]/2, /6: the object expression is a glvalue, a prvalue being
+          // materialized; the result is an lvalue if it is one and an xvalue otherwise
+          u32 oe = obj.e;
+          bool xv = obj.xv;
+          if (!obj.lvalue && !obj.xv) {
+            oe = un(TK::Temp, obj.e);
+            prog.exprs[oe].value = obj.ty;
+            xv = true;
+          }
+          oe = toBase(ox, hops, oe);
+          u32 e = bin(TK::MemAccess, oe, mp.e);
+          prog.exprs[e].cls = oy;
+          TypeId mt = types[mp.ty].inner;
+          // [expr.mptr.oper]/5: the qualifications combine as for E1.E2
+          bool c = obj.c || types[mp.ty].c;
+          if (isArray(mt)) out = R{e, c ? constArray(mt) : mt, !xv, false, false};
+          else out = R{e, mt, !xv, c, false};
+          out.xv = xv;
+          return true;
+        }
+        if (x.op == Str("&&") || x.op == Str("||")) {
+          u32 ca, cb;
+          if (!toBool(a, ca) || !toBool(b, cb)) return false;
+          out = prInt(Basic::Bool, bin(x.op == Str("&&") ? TK::LogAnd : TK::LogOr, ca, cb));
+          return true;
+        }
+        if (x.op == Str("<=>")) return err("'<=>' is not in the reference yet");
+        return binaryOp(x.op, a, b, out);
+      }
+      case EKind::Assign: {
+        R l, r;
+        if (!expr(x.a, l)) return false;
+        if (isClass(l.ty)) {
+          // [over.match.oper]/2, [over.assign]: for an operand of class type `x = y` is
+          // `x.operator=(y)`, and there is no compound assignment operator in the subset
+          if (!(x.op == Str("="))) return err("invalid operands to a compound assignment");
+          const ClassInfo* found = clsOf(l.ty);
+          if (!found) return err("the class is incomplete here");
+          const ClassInfo c = *found;
+          const char* bad;
+          u32 chosen;
+          if (ast.exprs[x.b].kind == EKind::Braced) {
+            // [expr.assign]/8: the list initializes the parameter of the operator function, its
+            // sequence a list-initialization sequence ([over.ics.list])
+            ArgList al{*this, ast.exprs[x.b].a};
+            if (!selectAssign(c, l, al, chosen, out, bad)) return false;
+          } else {
+            if (!expr(x.b, r)) return false;
+            ArgR ar{*this, r};
+            if (!selectAssign(c, l, ar, chosen, out, bad)) return false;
+          }
+          return bad ? err(bad) : true;
+        }
+        if (!modifiable(l)) return false;
+        if (ast.exprs[x.b].kind == EKind::Braced) {
+          // [expr.assign]/8: `x = {v}` is `x = t` with `T t = {v}` for a scalar; for a class
+          // the list initializes the parameter of the copy assignment operator
+          if (!(x.op == Str("="))) return err("a braced-init-list after a compound assignment is not in the reference yet");
+          u32 v;
+          if (!listValue(l.ty, ast.exprs[x.b].a, dialect.assignListDirect && isScalarTy(l.ty), v)) return false;
+          out = R{typed(bin(TK::Assign, activateL(l.e), v), l.ty), l.ty, true, l.c, false};
+          out.bit = l.bit;
+          return true;
+        }
+        if (!expr(x.b, r)) return false;
+        if (x.op == Str("=")) {
+          u32 v;
+          if (!convertTo(l.ty, r, v)) return false;
+          // [expr.assign]/1: the result is a bit-field if the left operand is one
+          out = R{typed(bin(TK::Assign, activateL(l.e), v), l.ty), l.ty, true, l.c, false};
+          out.bit = l.bit;
+          return true;
+        }
+        // [expr.assign]/6: E1 op= E2 is E1 = E1 op E2, with E1 evaluated once
+        R oldR{mk(TK::Old), l.ty, false, false, false};
+        oldR.bit = l.bit;
+        R rr = rvalue(r);
+        R rhsR{mk(TK::Rhs), rr.ty, false, false, false};
+        R nv;
+        if (!binaryOp(Str(x.op.p, x.op.n - 1), oldR, rhsR, nv)) return false;
+        u32 conv;
+        if (!convertTo(l.ty, nv, conv)) return false;
+        u32 e = typed(mk(TK::Compound), l.ty);
+        prog.exprs[e].a = l.e;
+        prog.exprs[e].b = rr.e;
+        prog.exprs[e].c = conv;
+        out = R{e, l.ty, true, l.c, false};
+        out.bit = l.bit;
+        return true;
+      }
+      case EKind::Cond: {
+        R c, a, b;
+        u32 cc;
+        if (!expr(x.a, c) || !toBool(c, cc) || !expr(x.b, a) || !expr(x.c, b)) return false;
+        // [expr.cond]/2: two operands of type void give a prvalue of type void; one alone is
+        // ill-formed unless the other is a throw-expression, which the parser does not accept yet
+        if (types.isBasic(a.ty, Basic::Void) && types.isBasic(b.ty, Basic::Void))
+          return err("a conditional expression of type void is not in the reference yet");
+        if (types.isBasic(a.ty, Basic::Void) || types.isBasic(b.ty, Basic::Void))
+          return err("one operand of '?:' has type void");
+        auto node = [&](bool lv, u32 ea, u32 eb) {
+          u32 e = mk(TK::Cond);
+          prog.exprs[e].flag = lv;
+          prog.exprs[e].a = cc;
+          prog.exprs[e].b = ea;
+          prog.exprs[e].c = eb;
+          return e;
+        };
+        // [expr.cond]/4: operands of different types, one of class type, are converted to each
+        // other's type where exactly one implicit conversion sequence can be formed
+        if ((isClass(a.ty) || isClass(b.ty)) && (a.ty != b.ty || a.c != b.c)) {
+          CondConv ka, kb;
+          if (!condConv(a, b, ka) || !condConv(b, a, kb)) return false;
+          if (ka.formed && kb.formed) return err("each operand of '?:' converts to the type of the other");
+          if ((ka.formed && ka.ambiguous) || (kb.formed && kb.ambiguous))
+            return err("the conversion of an operand of '?:' is ambiguous");   // [over.best.ics.general]/12
+          if (ka.formed) {
+            R na;
+            if (!condApply(ka, a, b, na)) return false;
+            a = na;
+          } else if (kb.formed) {
+            R nb;
+            if (!condApply(kb, b, a, nb)) return false;
+            b = nb;
+          }
+        }
+        // [expr.cond]/5: xvalues of the same class type give an xvalue
+        if (a.xv && b.xv && isClass(a.ty) && a.ty == b.ty && a.c == b.c) {
+          out = R{node(true, a.e, b.e), a.ty, false, a.c, false};
+          out.xv = true;
+          return true;
+        }
+        // [expr.cond]/5: lvalues of the same type give an lvalue; /4.1: when only one is
+        // const, only the other converts to a reference to it
+        if (a.lvalue && b.lvalue && a.ty == b.ty) {
+          out = R{node(true, a.e, b.e), a.ty, true, a.c || b.c, false};
+          // [expr.cond]/5: the result is a bit-field if an operand is one; for the promotion of
+          // the value read from it, of the larger width, one that is not a bit-field counting
+          // with the width of its type (MODEL.md section 14)
+          if (a.bit != NONE || b.bit != NONE) {
+            auto full = [&](const R& x) -> u32 {
+              if (types[x.ty].kind == TyKind::Basic) return bitsOf(t, basicOf(x.ty));
+              const EnumInfo* ei = enumOf(x.ty);
+              return ei ? bitsOf(t, ei->underlying) : 0;
+            };
+            u32 wa = a.bit != NONE ? a.bit : full(a), wb = b.bit != NONE ? b.bit : full(b);
+            out.bit = wa > wb ? wa : wb;
+          }
+          return true;
+        }
+        R pa = rvalue(a), pb = rvalue(b);
+        // [expr.cond]/6: a prvalue; operands of different types, one of class type, would need
+        // overload resolution among built-in candidates, of which none takes a class ([over.built]);
+        // /7: operands of the same class type give a prvalue of that type
+        if (isClass(pa.ty) || isClass(pb.ty)) {
+          if (pa.ty != pb.ty || a.c != b.c) return err("incompatible operands to '?:'");
+          // the result object is copy-initialized from the operand evaluated, a glvalue by the
+          // constructor overload resolution selects ([dcl.init.general]/16.6)
+          u32 ea, eb;
+          if (!copyFrom(types[pa.ty].cls, a, false, ea) || !copyFrom(types[pa.ty].cls, b, false, eb)) return false;
+          out = R{node(false, ea, eb), pa.ty, false, a.c, false};
+          return true;
+        }
+        // operands of the same enumeration type give that type; otherwise the usual
+        // arithmetic conversions, which reject two different enumerations ([expr.cond]/7)
+        if (enumOf(pa.ty) && enumOf(pb.ty)) {
+          if (pa.ty == pb.ty) {
+            out = R{node(false, pa.e, pb.e), pa.ty, false, false, false};
+            return true;
+          }
+          if (!mixedEnums(enumOf(pa.ty), enumOf(pb.ty))) return err("operands of different enumeration types to '?:'");
+        }
+        if (enumAndFloat(pa.ty, pb.ty)) return err("operands of enumeration and floating-point type to '?:'");
+        pa = promoteEnum(bitPromote(pa));
+        pb = promoteEnum(bitPromote(pb));
+        bool ba = types[pa.ty].kind == TyKind::Basic, bb = types[pb.ty].kind == TyKind::Basic;
+        if (ba && bb) {
+          Basic bx = basicOf(pa.ty), by = basicOf(pb.ty);
+          if (isArith(bx) && isArith(by)) {
+            // [expr.cond]/7: the usual arithmetic conversions
+            Basic ct = usualArithAll(t, bx, by);
+            out = prInt(ct, node(false, toArith(ct, bx, pa.e), toArith(ct, by, pb.e)));
+            return true;
+          }
+          if (bx == Basic::NullptrT && by == Basic::NullptrT) {
+            out = R{node(false, pa.e, pb.e), pa.ty, false, false, false};
+            return true;
+          }
+          return err("incompatible operands to '?:'");
+        }
+        if (isPtr(pa.ty) && isPtr(pb.ty)) {
+          // [expr.cond]/7.3, [expr.type]/4: the composite pointer type of pointers to a class and to
+          // a class derived from it points to the base class
+          u32 aUp = ptrBaseSteps(pa.ty, pb.ty), bUp = ptrBaseSteps(pb.ty, pa.ty);
+          if (aUp != NONE || bUp != NONE) {
+            const R& d = aUp != NONE ? pa : pb;
+            const R& b = aUp != NONE ? pb : pa;
+            if (!baseOk(types[types[b.ty].inner].cls, types[types[d.ty].inner].cls)) return err("the base class is inaccessible here");
+            u32 de = upcast(d.ty, aUp != NONE ? aUp : bUp, d.e);
+            TypeId ct = types.ptr(types[pa.ty].c || types[pb.ty].c, types[b.ty].inner);
+            out = R{aUp != NONE ? node(false, de, pb.e) : node(false, pa.e, de), ct, false, false, false};
+            return true;
+          }
+          // [expr.type]/4.6: similar pointer types have a composite pointer type, cv-combined
+          if (types[pa.ty].inner != types[pb.ty].inner && overload::similar(types, types[pa.ty].inner, types[pb.ty].inner))
+            return err("the composite pointer type of similar pointer types is not in the reference yet");
+          if (types[pa.ty].inner != types[pb.ty].inner) return err("incompatible operands to '?:'");
+          out = R{node(false, pa.e, pb.e), types.ptr(types[pa.ty].c || types[pb.ty].c, types[pa.ty].inner), false, false, false};
+          return true;
+        }
+        bool ma = types[pa.ty].kind == TyKind::MemPtr, mb = types[pb.ty].kind == TyKind::MemPtr;
+        if (ma && mb) {
+          if (pa.ty != pb.ty) return err("incompatible operands to '?:'");
+          out = R{node(false, pa.e, pb.e), pa.ty, false, false, false};
+          return true;
+        }
+        if (ma || mb) {
+          u32 v;
+          if (!convertTo(ma ? pa.ty : pb.ty, ma ? b : a, v)) return false;
+          out = R{ma ? node(false, pa.e, v) : node(false, v, pb.e), ma ? pa.ty : pb.ty, false, false, false};
+          return true;
+        }
+        if (isPtr(pa.ty)) {
+          u32 vb;
+          if (!convertTo(pa.ty, b, vb)) return false;
+          out = R{node(false, pa.e, vb), pa.ty, false, false, false};
+          return true;
+        }
+        if (isPtr(pb.ty)) {
+          u32 va;
+          if (!convertTo(pb.ty, a, va)) return false;
+          out = R{node(false, va, pb.e), pb.ty, false, false, false};
+          return true;
+        }
+        return err("incompatible operands to '?:'");
+      }
+      case EKind::Index: {
+        // [expr.sub]/2: E1[E2] is *((E1)+(E2))
+        R a, i, sum;
+        if (!expr(x.a, a) || !expr(x.b, i) || !binaryOp(Str("+"), a, i, sum)) return false;
+        if (!isPtr(sum.ty) || prog.exprs[sum.e].kind != TK::PtrAdd)
+          return err("subscript requires a pointer or array and an integer");
+        // [expr.sub]/1: the first expression as written is sequenced before the second
+        prog.exprs[sum.e].kind = TK::Index;
+        prog.exprs[sum.e].flag = !isPtr(rvalue(a).ty);
+        out = R{un(TK::Deref, sum.e), types[sum.ty].inner, true, types[sum.ty].c, false};
+        // [expr.sub]/2: an xvalue array operand gives an xvalue
+        if ((isArray(a.ty) && a.xv) || (isArray(i.ty) && i.xv)) {
+          out.lvalue = false;
+          out.xv = true;
+        }
+        return true;
+      }
+      case EKind::Call: {
+        const Expr& f = ast.exprs[x.a];
+        // [expr.prim.id.general]/2: a member function named without an object expression, where
+        // the current class is the designating class or derived from it, is called for (*this):
+        // the class that declares it, the designating class and the lookup set
+        ClassId mcls, mdesig;
+        const u32* mset = nullptr;
+        u32 msetN = 0;
+        if (f.kind == EKind::Ident) {
+          VarInfo v;
+          if (bound(f.ref, v) && v.method) {
+            mcls = v.memberOf;
+            mdesig = v.viaCls.v != NONE ? v.viaCls : mcls;
+            mset = ast.ids.p + ast.refs[f.ref].from;
+            msetN = ast.refs[f.ref].n;
+          }
+        } else if (f.kind == EKind::MemberName && clsOf(f.ty)) {
+          MemberFound mf;
+          if (lookupMember(types[f.ty].cls, f.member, mf) && mf.method()) {
+            mcls = mf.decl;
+            mdesig = types[f.ty].cls;
+            mset = foundIds.p + mf.setFrom;
+            msetN = mf.setN;
+          }
+        }
+        if (mcls.v != NONE) {
+          const ClassInfo* mc = classById(mcls);
+          if (!mc) return err(incompleteAccess(mcls));  // [expr.ref]/5
+          const ClassInfo c = *mc;
+          // [over.call.func]/3: the implied object argument is (*this) where the current class is the
+          // designating class or derived from it, else a contrived object
+          if (hasThis && steps(thisCls, mdesig) != NONE) {
+            R self = thisObject();
+            return memberCall(c, mdesig, mset, msetN, &self, thisCls, false, x.argsFrom, x.argsN, out);
+          }
+          return memberCall(c, mdesig, mset, msetN, nullptr, ClassId{}, false, x.argsFrom, x.argsN, out);
+        }
+        if (f.kind == EKind::Member) {
+          R obj;
+          return object(f.a, f.boolean, obj) && accessCall(obj, f.member, x.argsFrom, x.argsN, out);
+        }
+        if (f.kind == EKind::MemberQ) {
+          R obj;
+          return object(f.a, f.boolean, obj) && accessCall(obj, f.member, x.argsFrom, x.argsN, out, types[f.ty].cls);
+        }
+        if (f.kind != EKind::Ident) return err("a call of something other than a named function is not in the reference yet");
+        VarInfo v;
+        if (bound(f.ref, v)) return err("the called name is not a function");
+        return callFree(f.ref, x.argsFrom, x.argsN, out);
+      }
+      case EKind::Cast: {
+        R r;
+        if (!checkTy(x.ty) || !expr(x.a, r)) return false;
+        // [expr.static.cast], [expr.cast], [expr.type.conv] for conversions that are also
+        // implicit, plus the conversion from void* ([expr.static.cast]/12)
+        if (types.isBasic(x.ty, Basic::Void)) {
+          // [expr.static.cast]/4: the operand is a discarded-value expression
+          out = R{bin(TK::Comma, discard(r), intLit(Basic::Int, 0)), x.ty, false, false, false};
+          return true;
+        }
+        R pr = rvalue(r);
+        if (isPtr(x.ty) && isPtr(pr.ty) && types.isBasic(types[pr.ty].inner, Basic::Void)) {
+          if (types[x.ty].c || !types[pr.ty].c) {
+            u32 e = pr.e;
+            if (!types.isBasic(types[x.ty].inner, Basic::Void)) {
+              e = un(TK::FromVoid, pr.e);
+              prog.exprs[e].value = types[x.ty].inner;
+            }
+            out = R{e, x.ty, false, false, false};
+            return true;
+          }
+          return err("a cast cannot remove const here");
+        }
+        // [expr.cast]/4: a cast in C-style or functional notation may convert to or from an
+        // inaccessible base class
+        bool anyAcc = !x.boolean;
+        if (isPtr(x.ty) && isPtr(pr.ty)) {
+          bool cv = types[x.ty].c || !types[pr.ty].c;
+          u32 down = ptrBaseSteps(x.ty, pr.ty), up = ptrBaseSteps(pr.ty, x.ty);
+          if (down != NONE || up != NONE) {
+            if (!cv) return err("a cast cannot remove const here");
+            TypeId d = types[down != NONE ? x.ty : pr.ty].inner, b = types[down != NONE ? pr.ty : x.ty].inner;
+            if (!anyAcc && !baseOk(types[b].cls, types[d].cls)) return err("the base class is inaccessible here");
+            u32 e;
+            if (down != NONE) {
+              // [expr.static.cast]/11: to a pointer to a derived class, with at least the qualification
+              e = un(TK::Downcast, pr.e);
+              prog.exprs[e].cls = types[d].cls;
+              prog.exprs[e].value2 = down;
+            } else {
+              e = upcast(pr.ty, up, pr.e);   // [conv.ptr]/3
+            }
+            out = R{e, x.ty, false, false, false};
+            return true;
+          }
+        }
+        if (types[x.ty].kind == TyKind::Ref) {
+          bool c = types[x.ty].c;
+          TypeId t = types[x.ty].inner;
+          u32 down = baseSteps(t, r.ty);
+          if (down != NONE) {
+            // [expr.static.cast]/2: an lvalue of a base class to a reference to a derived class
+            if (!r.lvalue) return err("this cast to a reference type is not in the reference yet");
+            if (r.c && !c) return err("a cast cannot remove const here");
+            if (!anyAcc && !baseOk(types[r.ty].cls, types[t].cls)) return err("the base class is inaccessible here");
+            u32 e = un(TK::Downcast, un(TK::Addr, r.e));
+            prog.exprs[e].cls = types[t].cls;
+            prog.exprs[e].value2 = down;
+            out = R{un(TK::Deref, e), t, true, c, false};
+            return true;
+          }
+          // [expr.static.cast]/4: as `T t(E)`, for a reference bound directly to an lvalue of the
+          // type or of a class derived from it
+          R b = r;
+          if (!asBase(t, b, anyAcc)) return false;
+          if (b.lvalue && b.ty == t && (c || !b.c) && b.bit == NONE) {
+            out = R{b.e, t, true, c, false};
+            return true;
+          }
+          return err("this cast to a reference type is not in the reference yet");
+        }
+        if (const EnumInfo* i = enumOf(x.ty)) {
+          // [expr.static.cast]/8
+          u32 v;
+          Basic from;
+          if (intValue(pr, true, v, from)) {
+            out = R{enumConv(*i, from, v), x.ty, false, false, false};
+            return true;
+          }
+          // from a floating-point type: to the underlying type ([conv.fpint]), then to the enumeration
+          if (!isFloatTy(pr.ty)) return err("cannot cast this to an enumeration");
+          out = R{enumConv(*i, i->underlying, toArith(i->underlying, basicOf(pr.ty), pr.e)), x.ty, false, false, false};
+          return true;
+        }
+        if (types[x.ty].kind == TyKind::Basic && types[pr.ty].kind == TyKind::Enum) {
+          // [expr.static.cast]/7: also from a scoped enumeration, to an integral or a
+          // floating-point type
+          u32 v;
+          Basic u;
+          if (!intValue(pr, true, v, u) || !isArith(basicOf(x.ty))) return err("cannot cast an enumeration to this type");
+          out = R{toArith(basicOf(x.ty), u, v), x.ty, false, false, false};
+          return true;
+        }
+        u32 v;
+        if (!convertDirect(x.ty, r, v)) return false;
+        out = R{v, x.ty, false, false, false};
+        return true;
+      }
+      case EKind::SizeofType: case EKind::AlignofType: {
+        if (!checkTy(x.ty)) return false;
+        // [expr.sizeof]/1, [expr.alignof]/1: a complete type, or a reference to one
+        TypeId ty = types[x.ty].kind == TyKind::Ref ? types[x.ty].inner : x.ty;
+        if (!complete(ty)) return err("sizeof or alignof applied to an incomplete type");
+        u64 v = x.kind == EKind::SizeofType ? sizeOf(x.ty) : alignOf(x.ty);
+        out = prInt(Basic::ULong, intLit(Basic::ULong, v));  // [expr.sizeof]
+        return true;
+      }
+      case EKind::Member: {
+        R obj;
+        return object(x.a, x.boolean, obj) && memberAccess(obj, x.member, out);
+      }
+      case EKind::MemberQ: {
+        R obj;
+        if (!object(x.a, x.boolean, obj)) return false;
+        // the nested-name-specifier designates the class or a base class of it
+        if (!isClass(obj.ty)) return err("the operand of '.' or '->' does not have class type");
+        if (!clsOf(obj.ty)) return err(incompleteAccess(types[obj.ty].cls));   // [expr.ref]/5
+        if (steps(types[obj.ty].cls, types[x.ty].cls) == NONE) return err("the name is not a member of the object's class");
+        return memberAccess(obj, x.member, out, types[x.ty].cls);
+      }
+      case EKind::BraceCast: {
+        // [expr.type.conv]/2: direct-list-initialization of the result object
+        if (!checkTy(x.ty)) return false;
+        if (!complete(x.ty)) return err("the type is incomplete");
+        u32 v;
+        if (!listValue(x.ty, x.a, true, v)) return false;
+        out = R{v, x.ty, false, false, false};
+        return true;
+      }
+      case EKind::ValueInit: {
+        // [expr.type.conv]/2: T() value-initializes; [dcl.init.general]/8: zero-initialization,
+        // then the default constructor, which must not be deleted
+        if (!checkTy(x.ty)) return false;
+        if (!complete(x.ty)) return err("the type is incomplete");
+        if (defaultDeleted(x.ty)) return err("the default constructor of the class is deleted");
+        if (types.isBasic(x.ty, Basic::Void)) return err("void() is not in the reference yet");
+        if (isClass(x.ty)) {
+          const ClassInfo c = *clsOf(x.ty);
+          // [dcl.init.general]/9: with a user-provided default constructor, default-initialization
+          if (c.userDefault) {
+            u32 k;
+            if (!defaultCtor(c, k)) return false;
+            out = R{ctorCall(c.id, ctorAt(c, k).fn, nullptr, 0), x.ty, false, false, false};
+            return true;
+          }
+          // otherwise zero-initialization, then default-initialization
+          Vec<TInit> v;
+          bool good = dmiInits(x.ty, Path(), v);
+          if (good) out = R{build(x.ty, v.p, v.n), x.ty, false, false, false};
+          free(v.p);
+          return good;
+        }
+        out = R{zeroValue(x.ty), x.ty, false, false, false};
+        return true;
+      }
+      case EKind::CtorCall: {
+        // [expr.type.conv]/2: a direct-initialization of the result object
+        if (!checkTy(x.ty)) return false;
+        if (!isClass(x.ty)) return err("a type conversion of several expressions to a type that is not a class");
+        if (!complete(x.ty)) return err("the type is incomplete");
+        const ClassInfo c = *clsOf(x.ty);
+        if (!c.userCtors && c.aggregate) return err("a parenthesized aggregate initialization is not in the reference yet");
+        const Init& in = ast.inits[x.a];
+        Vec<TInit> v;
+        u32 e;
+        bool good = classArgs(c, kids(in), in.n, Ctx::Direct, Path(), v) && whole(v, e);
+        if (good) out = R{e, x.ty, false, false, false};
+        free(v.p);
+        return good;
+      }
+      case EKind::Braced: return err("a braced-init-list is not an expression here");
+      case EKind::MemberName: {
+        // [class.qual]/1: lookup in the class the nested-name-specifier nominates, from the point
+        // where the name appears ([basic.lookup.qual.general]/3): in a class not complete there, a
+        // search among the members declared before it ([class.member.lookup]/3)
+        ClassId desig = types[x.ty].cls;
+        MemberFound mf;
+        if (!lookupMember(desig, x.member, mf))
+          return err(clsOf(x.ty)              ? "no member of that name"
+                     : beingDefined(desig) ? "no member of that name is declared before this point"
+                                           : "the class is incomplete here");
+        const ClassInfo* sc = classById(mf.decl);
+        bool found;
+        if (!staticMember(mf, desig, found, out)) return false;
+        if (found) return true;
+        // [expr.prim.id.general]/2: in a member function of X, with C X or a base class of X,
+        // `C::m` is (*this).C::m
+        if (hasThis && steps(thisCls, desig) != NONE) {
+          if (mf.method()) return err("a member function is not called");   // [expr.ref]/8
+          return memberAccess(thisObject(), x.member, out, desig);
+        }
+        // [expr.prim.id.general]/4: a non-static data member is named without an object only
+        // to form a pointer to member or in an unevaluated operand, where only its type counts
+        if (!unevaluated) return err("a non-static member is named without an object");
+        if (!sc) {
+          // in a class not complete at the point, as its member-specification declared it
+          if (!mf.hasEnt) {
+            if (mf.f.kind != lookup::Found::Type)
+              return err("a member of an anonymous union named before its class is complete is not in the reference yet");
+            return err("no member of that name");
+          }
+          const VarInfo& v = mf.ent;
+          if (v.memberOf.v == NONE || v.method) return err("no member of that name");
+          if (types[v.ty].kind == TyKind::Ref) out = R{intLit(Basic::Int, 0), types[v.ty].inner, true, types[v.ty].c, false};
+          else out = R{intLit(Basic::Int, 0), v.ty, true, v.c, false};
+          if (types[v.ty].kind != TyKind::Ref) out.bit = v.bit;
+          return true;
+        }
+        const ClassInfo* ci = sc;
+        u32 k = mf.hasEnt ? mf.ent.field : NONE;
+        if (k != NONE && k < ci->n && mf.ent.fieldIn != NONE) {
+          ci = clsOf(mem(*ci, k).ty);
+          k = mf.ent.fieldIn;
+        }
+        if (!ci || k == NONE || k >= ci->n) return err("no member of that name");
+        const MemberInfo& mi = mem(*ci, k);
+        if (types[mi.ty].kind == TyKind::Ref) out = R{intLit(Basic::Int, 0), types[mi.ty].inner, true, types[mi.ty].c, false};
+        else out = R{intLit(Basic::Int, 0), mi.ty, true, mi.c, false};
+        if (types[mi.ty].kind != TyKind::Ref) out.bit = mi.width;
+        return true;
+      }
+      case EKind::SizeofExpr: {
+        R r;
+        bool saved = unevaluated;
+        unevaluated = true;
+        bool good = expr(x.a, r);
+        unevaluated = saved;
+        if (!good) return false;
+        // [expr.sizeof]/1: not an incomplete type; an array of unknown bound is incomplete
+        // until the end of its initializer ([dcl.array])
+        if (incomplete.v != NONE && prog.exprs[r.e].kind == TK::Var && prog.exprs[r.e].obj.var == incomplete)
+          return err("sizeof applied to an array whose bound is not known yet");
+        if (!complete(types[r.ty].kind == TyKind::Ref ? types[r.ty].inner : r.ty))
+          return err("sizeof applied to an incomplete type");
+        // [expr.sizeof]/1: nor to a glvalue that designates a bit-field
+        if ((r.lvalue || r.xv) && r.bit != NONE) return err("sizeof applied to a bit-field");
+        out = prInt(Basic::ULong, intLit(Basic::ULong, sizeOf(r.ty)));
+        return true;
+      }
+    }
+    return err("unsupported expression");
+  }
+
+  // The value of an integral constant expression, if it is one ([expr.const.core]): no
+  // variable other than a const one with a constant initializer, and no undefined operation.
+  bool constEval(u32 e, u64& out) const {
+    const TExpr& x = prog.exprs[e];
+    Undefined u;
+    u64 a, b;
+    switch (x.kind) {
+      case TK::IntLit: case TK::FloatLit: out = x.value; return true;
+      case TK::FloatConv: return constEval(x.a, a) && convFloat(t, x.basic, x.basic2, a, out, u);
+      case TK::FNeg: {
+        if (!constEval(x.a, a)) return false;
+        FloatFormat f = formatOf(t, x.basic);
+        out = negFloat(f, a);
+        return floatConstantOk(f, &a, 1, out);
+      }
+      case TK::FArith: {
+        if (!constEval(x.a, a) || !constEval(x.b, b)) return false;
+        FloatFormat f = formatOf(t, x.basic);
+        if (!arithFloat(f, static_cast<FloatOp>(x.op), a, b, out, u)) return false;
+        // [expr.const.core]/2: results that are not finite
+        u64 ops[2] = {a, b};
+        return floatConstantOk(f, ops, 2, out);
+      }
+      case TK::FCmp:
+        if (!constEval(x.a, a) || !constEval(x.b, b)) return false;
+        out = cmpFloat(formatOf(t, x.basic), static_cast<CmpOp>(x.op), a, b);
+        return true;
+      case TK::Load: {
+        const TExpr& v = prog.exprs[x.a];
+        if (v.kind != TK::Var) return false;
+        for (u32 i = consts.n; i > 0; i--)
+          if (consts[i - 1].id == v.obj.var) { out = consts[i - 1].v; return true; }
+        return false;
+      }
+      case TK::IntConv: if (!constEval(x.a, a)) return false; out = convertBits(t, x.basic, a); return true;
+      case TK::Neg: return constEval(x.a, a) && negInt(t, x.basic, a, out, u);
+      case TK::BitNot: if (!constEval(x.a, a)) return false; out = convertBits(t, x.basic, ~a); return true;
+      case TK::LogNot: if (!constEval(x.a, a)) return false; out = a == 0; return true;
+      case TK::Arith:
+        return constEval(x.a, a) && constEval(x.b, b) && arithInt(t, static_cast<IntOp>(x.op), x.basic, a, b, out, u);
+      case TK::Shift:
+        return constEval(x.a, a) && constEval(x.b, b) && shiftInt(t, x.flag, x.basic, x.basic2, a, b, out, u);
+      case TK::Cmp:
+        if (!constEval(x.a, a) || !constEval(x.b, b)) return false;
+        out = cmpInt(t, static_cast<CmpOp>(x.op), x.basic, a, b);
+        return true;
+      case TK::LogAnd:
+        if (!constEval(x.a, a)) return false;
+        if (a == 0) { out = 0; return true; }
+        return constEval(x.b, out);
+      case TK::LogOr:
+        if (!constEval(x.a, a)) return false;
+        if (a != 0) { out = 1; return true; }
+        return constEval(x.b, out);
+      case TK::Cond:
+        if (x.flag || !constEval(x.a, a)) return false;
+        return constEval(a != 0 ? x.b : x.c, out);
+      case TK::EnumConv:
+        return constEval(x.a, a) && enumConvert(t, x, a, out);
+      default: return false;
+    }
+  }
+
+  // The case and default labels of a switch body, not entering nested switches
+  // ([stmt.switch]/4).
+  void labels(u32 id, Vec<u32>& cases, u32& defaults) const {
+    const Stmt& x = ast.stmts[id];
+    switch (x.kind) {
+      case SKind::Case: cases.push(x.e); labels(x.s1, cases, defaults); break;
+      case SKind::Default: defaults++; labels(x.s1, cases, defaults); break;
+      case SKind::Block:
+        for (u32 i = 0; i < x.listN; i++) labels(ast.lists[x.listFrom + i], cases, defaults);
+        break;
+      case SKind::If:
+        labels(x.s1, cases, defaults);
+        if (x.s2 != NONE) labels(x.s2, cases, defaults);
+        break;
+      case SKind::While: case SKind::Do: labels(x.s1, cases, defaults); break;
+      case SKind::For: labels(x.s3, cases, defaults); break;
+      default: break;
+    }
+  }
+
+  // Whether the value `v` of type `from` is representable in `to`. An unsigned value above
+  // the signed range fits only an unsigned 64-bit type.
+  bool represents(Basic to, Basic from, u64 v) const {
+    bool top = (v >> 63) != 0;
+    if (top && !isSignedBasic(t, from)) return !isSignedBasic(t, to) && bitsOf(t, to) == 64;
+    if (top) return isSignedBasic(t, to) && convertBits(t, to, v) == v;
+    return convertBits(t, to, v) == v;
+  }
+
+  // The conversion of the integer `v` of type `from` to an enumeration.
+  u32 enumConv(const EnumInfo& i, Basic from, u32 v) {
+    u32 e = unB(TK::EnumConv, i.underlying, v);
+    prog.exprs[e].basic2 = from;
+    prog.exprs[e].flag = !i.fixed;
+    prog.exprs[e].value = static_cast<u64>(i.lo);
+    prog.exprs[e].value2 = i.hi;
+    return e;
+  }
+
+  static u32 bitsFor(u64 n) {
+    u32 b = 0;
+    while (n) { b++; n >>= 1; }
+    return b;
+  }
+  bool isNeg(u64 v, Basic b) const { return isSignedBasic(t, b) && (v >> 63); }
+  // Mathematical order of two values with their types.
+  bool less(u64 a, Basic ta, u64 b, Basic tb) const {
+    bool na = isNeg(a, ta), nb = isNeg(b, tb);
+    return na != nb ? na : a < b;
+  }
+  u64 maxBits(Basic b) const {
+    if (b == Basic::Bool) return 1;
+    u32 n = bitsOf(t, b) - (isSignedBasic(t, b) ? 1 : 0);
+    return n >= 64 ? ~0ull : (1ull << n) - 1;
+  }
+
+  // An enum-specifier ([dcl.enum]): the values of the enumerators, the underlying type, the
+  // range of values, and the names it declares.
+  bool elabEnum(const EnumDef& d) {
+    line = d.line;
+    // [dcl.enum]/2: the enum-base names an integral type
+    if (d.hasBase && !isIntTy(d.base)) return err("the underlying type of an enumeration must be integral");
+    // [dcl.enum]/5: fixed if given, or if the enumeration is scoped (then int)
+    bool fixed = d.isScoped || d.hasBase;
+    Basic u0 = d.hasBase ? basicOf(d.base) : Basic::Int;
+    static const Basic wider[] = {Basic::Int, Basic::UInt, Basic::Long, Basic::ULong, Basic::LLong, Basic::ULLong};
+    struct Val { Str name; u64 v; Basic ty; };
+    Vec<Val> vals;
+    // Each enumerator's value and its type before the closing brace (/2, /5); earlier
+    // enumerators are in scope with that type.
+    u32 saved = scope, savedPoint = point;
+    scope++;
+    // [dcl.enum]/6: in its enumerator-list an enumeration whose underlying type is fixed is
+    // complete, one whose underlying type is not fixed incomplete: the log has its completion
+    // before the list or after it
+    if (fixed) past(d.done);
+    if (fixed) {
+      enums.push(EnumInfo{d.id, d.isScoped, true, u0, 0, 0, {}});
+      prog.layouts.enums.push(Layouts::EnumBase{d.id, u0});
+    }
+    bool good = true;
+    for (u32 k = 0; k < d.n && good; k++) {
+      const Enumerator& en = ast.enumerators[d.from + k];
+      for (u32 j = 0; j < vals.n && good; j++)
+        if (vals[j].name == en.name) good = err("duplicate enumerator");
+      if (!good) break;
+      u64 v = 0;
+      Basic ty = fixed ? u0 : Basic::Int;
+      if (en.init != NONE) {
+        R r;
+        u32 ev;
+        Basic b;
+        if (!expr(en.init, r)) { good = false; break; }
+        if (!intValue(rvalue(r), false, ev, b) || !constEval(ev, v)) {
+          good = err("an enumerator value must be an integral constant expression");
+          break;
+        }
+        if (fixed) {
+          if (!represents(u0, b, v)) { good = err("the enumerator value does not fit the underlying type"); break; }
+          v = convertBits(t, u0, v);
+        } else {
+          ty = b;
+        }
+      } else if (vals.n > 0) {
+        u64 pv = vals[vals.n - 1].v;
+        Basic pb = vals[vals.n - 1].ty;
+        bool atMax = !isNeg(pv, pb) && pv == maxBits(pb);
+        if (fixed) {
+          if (atMax) { good = err("the enumerator value does not fit the underlying type"); break; }
+          v = pv + 1;
+        } else if (!atMax) {
+          v = pv + 1;
+          ty = pb;
+        } else if (dialect.enumDoubleWidth) {
+          // an unspecified type that can hold the value: in the Clang dialect the type of
+          // twice the width and the same signedness, with the value wrapping when there is none
+          bool sg = isSignedBasic(t, pb);
+          u32 bits = bitsOf(t, pb);
+          ty = bits == 8 ? (sg ? Basic::Short : Basic::UShort)
+               : bits == 16 ? (sg ? Basic::Int : Basic::UInt)
+               : bits == 32 ? (sg ? Basic::Long : Basic::ULong) : pb;
+          v = bits >= 64 ? convertBits(t, pb, pv + 1) : pv + 1;
+        } else {
+          bool found = false;
+          for (Basic b : wider)
+            if (!found && pv != ~0ull && represents(b, Basic::ULLong, pv + 1)) {
+              found = true;
+              ty = b;
+            }
+          if (!found) { good = err("no integral type can represent the enumerator"); break; }
+          v = pv + 1;
+        }
+      }
+      vals.push(Val{en.name, v, ty});
+      VarInfo info{en.name, lookup::VarId{}, true, types.basic(ty), false, scope};
+      info.isEnumerator = true;
+      info.value = v;
+      u32 eid = ast.ids[d.idsFrom + k];
+      past(eid);
+      bind(eid, info);
+    }
+    popScope(saved);
+    point = savedPoint;
+    past(d.done);
+    if (fixed) {
+      enums.n--;
+      prog.layouts.enums.n--;
+    }
+    EnumInfo info{d.id, d.isScoped, fixed, u0, 0, 0, {}};
+    if (good) {
+      // /7 and /8: an empty list is as a single enumerator with value 0
+      u64 mn = 0, mx = 0;
+      Basic tmn = Basic::Int, tmx = Basic::Int;
+      for (u32 k = 0; k < vals.n; k++) {
+        if (k == 0 || less(vals[k].v, vals[k].ty, mn, tmn)) { mn = vals[k].v; tmn = vals[k].ty; }
+        if (k == 0 || less(mx, tmx, vals[k].v, vals[k].ty)) { mx = vals[k].v; tmx = vals[k].ty; }
+      }
+      bool negative = isNeg(mn, tmn);
+      if (!fixed) {
+        // /7: implementation-defined; as Clang and GCC, the first of these that holds every value
+        static const Basic signedList[] = {Basic::Int, Basic::Long, Basic::LLong};
+        static const Basic unsignedList[] = {Basic::UInt, Basic::ULong, Basic::ULLong};
+        bool found = false;
+        for (Basic b : negative ? signedList : unsignedList)
+          if (!found && represents(b, tmn, mn) && represents(b, tmx, mx)) {
+            found = true;
+            info.underlying = b;
+          }
+        if (!found) good = err("no integral type can represent all the enumerator values");
+        // /8: the values of the narrowest bit-field that holds every enumerator
+        if (!negative) {
+          u32 m = bitsFor(mx) < 1 ? 1 : bitsFor(mx);
+          info.lo = 0;
+          info.hi = m >= 64 ? ~0ull : (1ull << m) - 1;
+        } else {
+          u32 a = isNeg(mx, tmx) ? 0 : bitsFor(mx), b = bitsFor(~mn);
+          u32 m = a > b ? a : b;
+          info.lo = static_cast<long long>(~0ull << m);
+          info.hi = (1ull << m) - 1;
+        }
+      }
+    }
+    if (good) {
+      for (u32 k = 0; k < vals.n; k++)
+        info.es.push(EnumInfo::Enumerator{vals[k].name, convertBits(t, info.underlying, vals[k].v)});
+      enums.push(info);
+      prog.layouts.enums.push(Layouts::EnumBase{d.id, info.underlying});
+      // [basic.scope.scope]/4: a declaration conflicts with a variable, an enumerator or an
+      // enumeration's name that the innermost lookup found before it
+      auto bindNew = [&](u32 id, u32 prior, VarInfo v) {
+        if (anyEntity(prior)) return err("redeclaration of a name");
+        bind(id, v);
+        return true;
+      };
+      TypeId ety = types.enumT(d.id);
+      if (d.name.n > 0) {
+        VarInfo v{d.name, lookup::VarId{}, false, ety, false, scope};
+        v.isType = true;
+        good = bindNew(d.nameId, d.namePrior, v);
+      }
+      // /12: unscoped enumerators are also declared in the enclosing scope
+      for (u32 k = 0; good && !d.isScoped && k < info.es.n && k < d.outerN; k++) {
+        VarInfo v{info.es[k].name, lookup::VarId{}, true, ety, false, scope};
+        v.isEnumerator = true;
+        v.value = info.es[k].v;
+        good = bindNew(ast.ids[d.outerFrom + k], ast.ids[d.outerPriorsFrom + k], v);
+      }
+    }
+    free(vals.p);
+    return good;
+  }
+
+  // The members of class `d` in declaration order, with the nested classes and enumerations it
+  // defines among them ([class.mem.general]); mirrors elabItems in Elab.lean. A non-static data
+  // member has a complete type (/20); a static data member's initializer is elaborated where it is
+  // ([class.static.data]), its information collected in `sts`; a nested class is complete at its
+  // closing brace (/11), its members having the access of members of this class
+  // ([class.access.nest]/1); the enumerators of a member enumeration are members (/5), collected
+  // in `ens`. The class scope as declared so far is a scope of its own, where the initializers of
+  // static data members and of enumerators, which are not complete-class contexts, look names up.
+  // A non-static data member or an unnamed bit-field, for layout (Field in Types.lean): its
+  // width if it is a bit-field, else NONE.
+  struct Field { TypeId ty; u32 width; bool named; };
+  bool elabItems(const ClassDef& d, Vec<StaticInfo>& sts, Vec<EnumMember>& ens, Vec<Field>& fields, u32 fuel) {
+    u32 savedScope = scope, savedAccess = access.n;
+    lookup::VarId savedIncomplete = incomplete;
+    scope++;
+    access.push(d.id);
+    u32 total = d.n + d.staticsN + d.unnamedN, ni = 0, mi = 0, si = 0, ui = 0;
+    bool good = true;
+    for (u32 k = 0; good; k++) {
+      while (good && ni < d.nestedN && ast.nested[d.nestedFrom + ni].pos <= k) {
+        const NestedDef nd = ast.nested[d.nestedFrom + ni++];
+        if (nd.isClass) {
+          good = elabClass(ast.classes[nd.index], fuel - 1);
+          continue;
+        }
+        const EnumDef& ed = ast.enums[nd.index];
+        good = elabEnum(ed);
+        const EnumInfo* ei = good && !ed.isScoped ? enumOf(types.enumT(ed.id)) : nullptr;
+        for (u32 j = 0; ei && good && j < ei->es.n; j++) {
+          VarInfo v{ei->es[j].name, lookup::VarId{}, true, types.enumT(ed.id), false, scope};
+          v.isEnumerator = true;
+          v.value = ei->es[j].v;
+          // [class.mem.general]/8: a member is not declared twice
+          bool dup = false;
+          for (u32 q = 0; q < d.n; q++) dup |= ast.members[d.from + q].name == v.name;
+          for (u32 q = 0; q < d.staticsN; q++) dup |= ast.members[d.staticsFrom + q].name == v.name;
+          for (u32 q = 0; q < d.methodsN; q++) dup |= ast.methods[d.methodsFrom + q].name == v.name;
+          for (u32 q = 0; q < ens.n; q++) dup |= ens[q].v.name == v.name;
+          if (dup) { good = err("duplicate member"); break; }
+          ens.push(EnumMember{v, nd.access});
+          VarInfo b = v;
+          b.acc = nd.access;
+          b.owner = d.id;
+          if (j < ed.outerN) bind(ast.ids[ed.outerFrom + j], b);
+        }
+      }
+      if (!good || k == total) break;
+      bool named = mi < d.n && ast.members[d.from + mi].order == k;
+      bool unnamed = !named && ui < d.unnamedN && ast.members[d.unnamedFrom + ui].order == k;
+      bool isStatic = !named && !unnamed;
+      const MemberDecl& m = named ? ast.members[d.from + mi++] : unnamed ? ast.members[d.unnamedFrom + ui++]
+                                                               : ast.members[d.staticsFrom + si++];
+      line = m.line;
+      if (!isStatic) {
+        if (!checkTy(m.ty)) { good = false; break; }
+        // [class.mem.general]/20: a non-static data member does not have an incomplete type
+        if (types[m.ty].kind != TyKind::Ref && !complete(m.ty)) { good = err("a member has an incomplete type"); break; }
+        // bound as a member from its declaration on ([basic.scope.pdecl]/1)
+        VarInfo mv{m.name, lookup::VarId{}, m.c || arrayConst(m.ty), m.ty, false, scope};
+        mv.memberOf = d.id;
+        mv.owner = d.id;
+        if (m.width == NONE) {
+          if (!m.anon) bind(m.id, mv);
+          fields.push(Field{m.ty, NONE, true});
+          continue;
+        }
+        // [class.bit]/1: of integral or enumeration type, its width an integral constant
+        // expression, evaluated in the class scope as declared so far
+        Basic ub;
+        if (types[m.ty].kind == TyKind::Basic && isInteger(basicOf(m.ty))) ub = basicOf(m.ty);
+        else if (const EnumInfo* ei = enumOf(m.ty)) ub = ei->underlying;
+        else { good = err("a bit-field has a type that is not integral or an enumeration"); break; }
+        R r;
+        if (!expr(m.width, r)) { good = false; break; }
+        r = rvalue(r);
+        u32 we;
+        Basic wb;
+        u64 v;
+        if (!intValue(r, false, we, wb) || !constEval(we, v)) {
+          good = err("the width of a bit-field must be an integral constant expression");
+          break;
+        }
+        line = m.line;
+        if (isSignedBasic(t, wb) && static_cast<long long>(v) < 0) { good = err("the width of a bit-field is negative"); break; }
+        // /2: only an unnamed bit-field may have width zero, and it is not cv-qualified
+        if (v == 0 && !unnamed) { good = err("a named bit-field has width zero"); break; }
+        if (unnamed && m.c) { good = err("an unnamed bit-field with a const-qualified type"); break; }
+        if (v > bitsOf(t, ub)) { good = err("a bit-field wider than its type is not in the reference yet"); break; }
+        mv.bit = static_cast<u32>(v);
+        bind(m.id, mv);
+        fields.push(Field{m.ty, static_cast<u32>(v), !unnamed});
+        continue;
+      }
+      // /3: a declaration that is not inline is not a definition and may have an incomplete type;
+      // /4: a const one of integral or enumeration type may have an initializer whose clauses are
+      // constant expressions; an inline one is a definition and may have one. Initializers are
+      // elaborated here, in the class scope as declared so far, with the class incomplete.
+      incomplete = lookup::VarId{};
+      if (!checkTy(m.ty)) { good = false; break; }
+      if (types.isBasic(m.ty, Basic::Void)) { good = err("a static data member has type void"); break; }
+      TyKind mk_ = types[m.ty].kind;
+      bool integral = (mk_ == TyKind::Basic && isInteger(types[m.ty].basic)) || mk_ == TyKind::Enum;
+      if (m.isInline || m.init != NONE) {
+        if (!m.isInline && !(m.c && integral)) {
+          good = err("a static data member initialized in its class is neither inline nor a const integral");
+          break;
+        }
+        VarDecl vd{m.name, m.c, m.ty, m.init, false, m.direct, false};
+        vd.id = m.id;
+        lookup::VarId id;
+        u32 from, n;
+        TypeId ty;
+        bool zero;
+        HiddenVar tmp;
+        // [basic.link]/5, /8: a static data member is the variable of its class and name
+        if (!var(vd, true, lookup::VarKey::mkMember(d.id, m.name), id, ty, zero, from, n, tmp)) { good = false; break; }
+        bool constant = false;
+        for (u32 i = 0; i < consts.n; i++) constant |= consts[i].id == id;
+        if (!m.isInline && !constant) { good = err("the initializer of a static data member is not a constant expression"); break; }
+        if (tmp.id.v != NONE) pushGlobal(TGlobal{Obj::ofTemp(tmp.id), tmp.ty, tmp.initFrom, 1});
+        pushGlobal(TGlobal{Obj::ofVar(id), ty, from, n});
+        sts.push(StaticInfo{m.name, ty, m.c || arrayConst(ty), m.access, id, m.isInline, !m.isInline});
+        bind(m.id, staticEntity(sts[sts.n - 1], d.id));
+      } else {
+        // a declaration only: the variable of its key, which its definition declares again
+        // ([class.static.data]/3, [basic.link]/8)
+        lookup::VarId id = declareVar(lookup::VarKey::mkMember(d.id, m.name));
+        sts.push(StaticInfo{m.name, m.ty, m.c || arrayConst(m.ty), m.access, id, false, false});
+        bind(m.id, staticEntity(sts[sts.n - 1], d.id));
+      }
+    }
+    popScope(savedScope);
+    access.n = savedAccess;
+    incomplete = savedIncomplete;
+    return good;
+  }
+
+  // A class-specifier ([class.pre], [class.mem.general]) up to its closing brace: the members,
+  // its nested classes and enumerations, the layout, and the properties of the class that later
+  // rules ask about. Its default member initializers and member function bodies are
+  // complete-class contexts, elaborated by elabDmis and elabClassMethods once the outermost class
+  // enclosing it is complete ([class.mem.general]/10).
+  // A subobject `m` of class `d` of class type whose default constructor overload resolution finds
+  // no usable candidate for, from the defaulted default constructor of `d`: none, deleted, or
+  // inaccessible ([class.default.ctor]/2; defaultUnusable in Elab.lean).
+  bool defaultUnusable(ClassId d, const MemberInfo& m) {
+    const ClassInfo* mc = clsOf(scalarOf(m.ty));
+    if (!mc || !mc->userCtors) return false;
+    const ClassInfo c = *mc;
+    u32 savedAccess = access.n, k;
+    ClassId sb = subBase, sd = subDerived;
+    access.push(d);
+    subBase = m.base ? c.id : ClassId{};
+    subDerived = d;
+    Diag dd;
+    bool ok = attempt([&] { return defaultCtor(c, k); }, dd);
+    access.n = savedAccess;
+    subBase = sb;
+    subDerived = sd;
+    return !ok;
+  }
+  // [class.prop]/2: the set M of a type, but for the type itself: the types of the subobjects
+  // that can be at a zero offset in it other than base class subobjects.
+  void msetOf(TypeId t, Vec<TypeId>& out, u32 fuel) {
+    if (fuel == 0) return;
+    if (isArray(t)) {
+      out.push(types[t].inner);
+      msetOf(types[t].inner, out, fuel - 1);
+      return;
+    }
+    const ClassInfo* found = clsOf(t);
+    if (!found) return;
+    const ClassInfo c = *found;
+    for (u32 j = 0; j < c.n; j++) {
+      if (mem(c, j).base) continue;
+      out.push(mem(c, j).ty);
+      msetOf(mem(c, j).ty, out, fuel - 1);
+      if (!c.isUnion) break;
+    }
+  }
+  bool elabClass(const ClassDef& d, u32 fuel = 100000) {
+    if (fuel == 0) return err("classes nested too deeply");
+    line = d.line;
+    // [basic.def.odr]/2: one definition in a translation unit
+    for (u32 i = 0; i < classes.n; i++)
+      if (classes[i].id == d.id) return err("redefinition of a class");
+    // [class.mem.general]/8: a member is not declared twice, static or not
+    for (u32 k = 0; k < d.n + d.staticsN; k++) {
+      const MemberDecl& m = k < d.n ? ast.members[d.from + k] : ast.members[d.staticsFrom + k - d.n];
+      line = m.line;
+      // an anonymous union member has no name
+      for (u32 j = 0; j < k && m.name.n > 0; j++) {
+        const MemberDecl& o = j < d.n ? ast.members[d.from + j] : ast.members[d.staticsFrom + j - d.n];
+        if (o.name == m.name) return err("duplicate member");
+      }
+    }
+    line = d.line;
+    // [class.static.data]/2: not in a local or unnamed class
+    if (d.staticsN > 0 && (level > 0 || d.name.n == 0)) return err("a local or unnamed class cannot have a static data member");
+    // [class.derived.general]/2: the base class is a complete class
+    if (d.base.v != NONE) {
+      if (!classById(d.base)) return err("the base class is incomplete here");
+    }
+    // the members in declaration order, with the nested classes and enumerations among them
+    Vec<StaticInfo> sts;
+    Vec<EnumMember> ens;
+    Vec<Field> fields;
+    // analysis has reached the class-head: the start of the definition, which gives the base class
+    // (View), precedes the point ([class.derived.general]/2)
+    if (lk) past(lk->definitionOf(d.id).v);
+    // a name in the member-specification denotes a member declared before it
+    // ([class.member.lookup]/3), its member functions among them
+    for (u32 k = 0; k < d.methodsN; k++) {
+      const MethodDef& m = ast.methods[d.methodsFrom + k];
+      VarInfo v{m.name, lookup::VarId{}, false, m.ret, false, scope};
+      v.memberOf = d.id;
+      v.method = true;
+      v.owner = d.id;
+      bind(m.id, v);
+    }
+    // the base class stays known until the class is complete
+    bool itemsOk = elabItems(d, sts, ens, fields, fuel);
+    if (!itemsOk) {
+      free(sts.p);
+      free(ens.p);
+      free(fields.p);
+      return false;
+    }
+    if (d.isUnion) {
+      u32 inits = 0;
+      for (u32 k = 0; k < d.n; k++) {
+        const MemberDecl& m = ast.members[d.from + k];
+        line = m.line;
+        // [class.union.general]/4: no member of reference type
+        if (types[m.ty].kind == TyKind::Ref) return err("a union with a member of reference type");
+        inits += m.init != NONE;
+        // [I] a member of class type has trivial copy, assignment and destruction here
+        if (const ClassInfo* mc = clsOf(scalarOf(m.ty))) {
+          bool bad = !mc->trivialCopy || !mc->trivialDtor || mc->dtorDeleted || mc->dtorAccess != Access::Public;
+          for (u32 j = 0; j < mc->aN; j++) {
+            const AssignInfo& a = assignInfos[mc->aFrom + j];
+            if (a.copy && !a.inlined && !a.deleted) bad = true;
+          }
+          if (bad) return err("a union member of a class with a non-trivial copy, assignment or destructor, or a deleted or non-public destructor, is not in the reference yet");
+        }
+      }
+      line = d.line;
+      // [class.union.anon]/4: at most one variant member with a default member initializer
+      if (inits > 1) return err("more than one member of the union has a default member initializer");
+    }
+    // [class.union.anon]/1: the members of an anonymous union member are named as members, so
+    // [class.mem.general]/8 counts them
+    u32 anFrom = anonNames.n;
+    for (u32 k = 0; k < d.n; k++) {
+      const MemberDecl& m = ast.members[d.from + k];
+      if (!m.anon) continue;
+      const ClassInfo* u = classById(types[m.ty].cls);
+      for (u32 j = 0; u && j < u->n; j++) {
+        Str n = mem(*u, j).name;
+        bool dup = false;
+        for (u32 q = 0; q < d.n; q++) dup |= ast.members[d.from + q].name == n;
+        for (u32 q = 0; q < d.staticsN; q++) dup |= ast.members[d.staticsFrom + q].name == n;
+        for (u32 q = 0; q < d.methodsN; q++) dup |= ast.methods[d.methodsFrom + q].name == n;
+        for (u32 q = 0; q < ens.n; q++) dup |= ens[q].v.name == n;
+        for (u32 q = anFrom; q < anonNames.n; q++) dup |= anonNames[q].name == n;
+        if (dup) {
+          anonNames.n = anFrom;
+          return err("duplicate member");
+        }
+        anonNames.push(AnonName{n, mem(*u, j).ty, mem(*u, j).c});
+      }
+    }
+    anonNames.n = anFrom;
+    u32 sFrom = staticInfos.n;
+    for (u32 i = 0; i < sts.n; i++) staticInfos.push(sts[i]);
+    u32 sN = sts.n;
+    free(sts.p);
+    free(ens.p);
+    // [basic.link]/8: each member function the class declares is a function of the table, decided
+    // from its key before any ID naming it is stored (MODEL.md 3), in declaration order; the
+    // implicitly declared ones follow (below)
+    u32 fnsFrom = classFns.n;
+    for (u32 k = 0; k < d.methodsN; k++) {
+      const MethodDef& m = ast.methods[d.methodsFrom + k];
+      lookup::Fun key = m.ctor   ? lookup::Fun::mkCtor(d.id, declParams(m.paramsFrom, m.paramsN))
+                        : m.dtor ? lookup::Fun::mkDtor(d.id)
+                                 : lookup::Fun::mkMethod(d.id, m.name, declParams(m.paramsFrom, m.paramsN), m.c, m.rq, m.isStatic, false);
+      classFns.push(declareFun(key));
+    }
+    // member functions: [class.mem.general]/8, a member is not declared twice;
+    // [basic.scope.scope]/6, a function does not share its name with a data member;
+    // [basic.scope.scope]/3, /4: two member functions of one name with the same parameter-type-list
+    // correspond, and so declare the member twice ([class.mem.general]/8), unless both are
+    // non-static and their object parameters do not correspond: their cv-qualifications differ, or
+    // both have ref-qualifiers and these differ. Other declarations of the name are overloads.
+    u32 mFrom = methodInfos.n;
+    for (u32 k = 0; k < d.methodsN; k++) {
+      const MethodDef& m = ast.methods[d.methodsFrom + k];
+      if (m.ctor || m.dtor || m.name == Str("operator=")) continue;
+      line = m.line;
+      for (u32 j = 0; j < d.n; j++)
+        if (ast.members[d.from + j].name == m.name) { methodInfos.n = mFrom; return err("duplicate member"); }
+      for (u32 j = 0; j < d.staticsN; j++)
+        if (ast.members[d.staticsFrom + j].name == m.name) { methodInfos.n = mFrom; return err("duplicate member"); }
+      // [class.static.mfct]/2 (note), [dcl.fct]/11: a static member function has no cv-qualifier
+      // and no ref-qualifier
+      if (m.isStatic && m.c) { methodInfos.n = mFrom; return err("a static member function cannot be const"); }
+      if (m.isStatic && m.rq >= 0) { methodInfos.n = mFrom; return err("a static member function cannot have a ref-qualifier"); }
+      for (u32 j = mFrom; j < methodInfos.n; j++)
+        if (methodInfos[j].name == m.name) {
+          const MethodInfo& o = methodInfos[j];
+          bool same = o.paramsN == m.paramsN;
+          for (u32 i = 0; same && i < m.paramsN; i++) same = methodParams[o.paramsFrom + i] == ast.params[m.paramsFrom + i].ty;
+          if (same && (o.isStatic || m.isStatic || (o.c == m.c && (o.rq == m.rq || o.rq < 0 || m.rq < 0)))) {
+            methodInfos.n = mFrom;
+            return err("duplicate member");
+          }
+        }
+      if (!checkTy(m.ret)) { methodInfos.n = mFrom; return false; }
+      for (u32 i = 0; i < m.paramsN; i++)
+        if (!checkTy(ast.params[m.paramsFrom + i].ty)) { methodInfos.n = mFrom; return false; }
+      TyKind rk = types[m.ret].kind;
+      if (rk == TyKind::Array || rk == TyKind::Func) {   // [dcl.fct]/11
+        methodInfos.n = mFrom;
+        return err("a function cannot return an array or a function");
+      }
+      // [dcl.fct.def.default]/1: only a special member function is explicitly defaulted
+      if (m.defaulted) { methodInfos.n = mFrom; return err("a function that is not a special member function cannot be defaulted"); }
+      MethodInfo mi{m.name, m.ret, methodParams.n, m.paramsN, m.c, m.access, m.deleted, m.isStatic, m.rq,
+                    classFns[fnsFrom + k], m.id};
+      for (u32 i = 0; i < m.paramsN; i++) {
+        TypeId pt = ast.params[m.paramsFrom + i].ty;
+        if (types.isBasic(pt, Basic::Void)) { methodInfos.n = mFrom; return err("a parameter cannot have type void"); }
+        methodParams.push(pt);
+      }
+      methodInfos.push(mi);
+    }
+    // constructors ([class.ctor]): those the class declares, each identified by its position
+    TypeId cty = types.classT(d.id);
+    auto isCopyParams = [&](const MethodDef& m) {
+      if (m.paramsN != 1) return false;
+      TypeId pt = ast.params[m.paramsFrom].ty;
+      return types[pt].kind == TyKind::Ref && types[pt].inner == cty;
+    };
+    u32 nUser = 0;
+    for (u32 k = 0; k < d.methodsN; k++) {
+      const MethodDef& m = ast.methods[d.methodsFrom + k];
+      if (!m.ctor) continue;
+      line = m.line;
+      for (u32 i = 0; i < m.paramsN; i++) {
+        TypeId pt = ast.params[m.paramsFrom + i].ty;
+        if (!checkTy(pt)) return false;
+        if (types.isBasic(pt, Basic::Void)) return err("a parameter cannot have type void");
+      }
+      // [class.mem.general]/8: a member is not declared twice
+      for (u32 j = 0; j < k; j++) {
+        const MethodDef& o = ast.methods[d.methodsFrom + j];
+        if (!o.ctor || o.paramsN != m.paramsN) continue;
+        bool same = true;
+        for (u32 i = 0; same && i < m.paramsN; i++) same = ast.params[o.paramsFrom + i].ty == ast.params[m.paramsFrom + i].ty;
+        if (same) return err("a constructor is declared twice");
+      }
+      // [class.copy.ctor]/5: a constructor whose only parameter is of its class type
+      if (m.paramsN == 1 && ast.params[m.paramsFrom].ty == cty) return err("a constructor cannot take its own class by value");
+      // [dcl.fct.def.default]/1: only a default or copy constructor is defaulted here
+      if (m.defaulted && m.paramsN != 0 && !isCopyParams(m)) return err("only a default or copy constructor can be defaulted");
+      nUser++;
+    }
+    // [class.dtor]/4: one destructor; /2: else one implicitly declared
+    u32 nDtor = 0;
+    bool userDtor = false, dtorDeclDeleted = false;
+    Access dtorAccess = Access::Public;
+    for (u32 k = 0; k < d.methodsN; k++) {
+      const MethodDef& m = ast.methods[d.methodsFrom + k];
+      if (!m.dtor) continue;
+      line = m.line;
+      if (++nDtor > 1) return err("a destructor is declared twice");   // [class.mem.general]/8
+      // user-provided: not defaulted or deleted on its first declaration ([dcl.fct.def.default]/5)
+      if (!m.defaulted && !m.deleted) userDtor = true;
+      if (m.deleted) dtorDeclDeleted = true;
+      dtorAccess = m.access;
+    }
+    // assignment operators ([over.assign], [class.copy.assign]): those the class declares
+    auto isCopyParam = [&](TypeId pt) { return pt == cty || (types[pt].kind == TyKind::Ref && types[pt].inner == cty); };
+    u32 nAssign = 0;
+    bool userCopyAssign = false;
+    for (u32 k = 0; k < d.methodsN; k++) {
+      const MethodDef& m = ast.methods[d.methodsFrom + k];
+      if (!(m.name == Str("operator="))) continue;
+      line = m.line;
+      // [over.assign]/1: a non-static member function with exactly one non-object parameter
+      if (m.paramsN != 1) return err("an assignment operator takes exactly one parameter");
+      TypeId pt = ast.params[m.paramsFrom].ty;
+      if (!checkTy(pt) || !checkTy(m.ret)) return false;
+      TyKind rk = types[m.ret].kind;
+      if (rk == TyKind::Array || rk == TyKind::Func) return err("a function cannot return an array or a function");   // [dcl.fct]/11
+      if (types.isBasic(pt, Basic::Void)) return err("a parameter cannot have type void");
+      // [basic.scope.scope]/3, /4, [class.mem.general]/8, as for the other member functions
+      for (u32 j = 0; j < k; j++) {
+        const MethodDef& o = ast.methods[d.methodsFrom + j];
+        if (o.name == Str("operator=") && o.paramsN == 1 && ast.params[o.paramsFrom].ty == pt && o.c == m.c &&
+            (o.rq == m.rq || o.rq < 0 || m.rq < 0))
+          return err("an assignment operator is declared twice");
+      }
+      if (m.defaulted && m.rq >= 0) return err("a defaulted assignment operator with a ref-qualifier is not in the reference yet");
+      // [dcl.fct.def.default]/2: a defaulted copy assignment operator has the type of the implicit
+      // one, `X& (const X&)`, but for a parameter `X&`
+      if (m.defaulted && !(m.ret == types.ref(false, cty) && !m.c && (pt == types.ref(true, cty) || pt == types.ref(false, cty))))
+        return err("a defaulted assignment operator does not have the type of the implicitly declared one");
+      if (isCopyParam(pt)) userCopyAssign = true;
+      nAssign++;
+    }
+    line = d.line;
+    // the base class subobject is the first subobject ([class.derived.general]/2)
+    Vec<MemberDecl> ms;
+    if (d.base.v != NONE) {
+      MemberDecl bm{Str("", 0), false, types.classT(d.base), d.baseAccess, d.line, NONE, false};
+      bm.base = true;
+      ms.push(bm);
+    }
+    for (u32 k = 0; k < d.n; k++) ms.push(ast.members[d.from + k]);
+    u32 nb = d.base.v != NONE ? 1 : 0;
+    ClassInfo ci{d.id, memberInfos.n, ms.n, true, false, true, true};
+    ci.isUnion = d.isUnion;
+    ci.mFrom = mFrom;
+    ci.mN = d.methodsN - nUser - nDtor - nAssign;
+    // [class.dtor]/8: trivial if not user-provided and the members' are
+    ci.userDtor = userDtor;
+    ci.trivialDtor = !userDtor;
+    for (u32 k = 0; k < ms.n; k++) {
+      const ClassInfo* mc = clsOf(scalarOf(ms[k].ty));
+      if (mc && !mc->trivialDtor) ci.trivialDtor = false;
+    }
+    ci.name = d.name;
+    ci.userCtors = nUser > 0;
+    // [class.prop]/2: the same access for every non-static data member, no reference member,
+    // members of class type and base classes that are standard-layout, the non-static data
+    // members and bit-fields of the class and its base classes all declared in one class, and no
+    // base class of a type of the set M of the class
+    bool standard = true, sameAccess = true, pod = d.base.v == NONE;
+    for (u32 k = 0; k < ms.n; k++) {
+      const MemberDecl& m = ms[k];
+      MemberInfo mi{m.name, m.ty, m.c || arrayConst(m.ty), m.access};
+      mi.hasInit = m.init != NONE;
+      mi.anon = m.anon;
+      mi.base = m.base;
+      bool ref = types[m.ty].kind == TyKind::Ref;
+      if (k > nb && mi.access != ms[nb].access) standard = sameAccess = false;
+      if (ref) standard = pod = false;
+      if (mi.hasInit) pod = false;
+      if (const ClassInfo* mc = clsOf(scalarOf(m.ty))) {
+        if (!prog.layouts.cls(mc->id)->standardLayout) standard = false;
+        if (!m.base && !prog.layouts.cls(mc->id)->pod) pod = false;
+      }
+      if (mi.access != Access::Public) ci.aggregate = false;
+      // [class.default.ctor]/2: members with a default member initializer do not count
+      if (!mi.hasInit && (ref || (mi.c && !constDefault(m.ty)) || defaultDeleted(m.ty) || defaultUnusable(d.id, mi))) ci.defaultDeleted = true;
+      // [dcl.init.general]/7: each member has a default member initializer or a
+      // const-default-constructible class type
+      if (!mi.hasInit && !constDefault(m.ty)) ci.constDefault = false;
+      // a bit-field's width ([class.bit]/1); the fields include unnamed bit-fields, which are
+      // not members (/2)
+      for (u32 j = 0, named = 0; j < fields.n && !m.base; j++)
+        if (fields[j].named && named++ == k - nb) mi.width = fields[j].width;
+      memberInfos.push(mi);
+    }
+    if (d.base.v != NONE) {
+      // the classes on the chain of base classes, and the set M of the class's first member
+      View v(*this);
+      ClassId cs[64];
+      u32 cn = v.chain(d.base, cs, 64), withFields = fields.n > 0;
+      Vec<TypeId> mset;
+      if (ms.n > nb) {
+        mset.push(ms[nb].ty);
+        msetOf(ms[nb].ty, mset, 100);
+      }
+      for (u32 i = 0; i < cn; i++) {
+        const ClassInfo* bi = classById(cs[i]);
+        if (!bi) continue;
+        withFields += bi->ownFields;
+        for (u32 j = 0; j < mset.n; j++)
+          if (mset[j] == types.classT(bi->id)) standard = false;
+      }
+      if (withFields > 1) standard = false;
+      free(mset.p);
+    }
+    // [dcl.init.aggr]/1: no user-declared constructors
+    if (ci.userCtors) ci.aggregate = false;
+    // [class.copy.ctor]/11: trivial if the members' copy constructors are; /10: deleted if a
+    // member cannot be copied from a const object
+    // for a union only a reference member would (/2.1, which [class.union.general]/4 excludes)
+    // a subobject of class type whose destructor is deleted or inaccessible from the class's special
+    // member functions ([class.default.ctor]/2, [class.copy.ctor]/10, [class.dtor]/7); variant members
+    // are excluded (a union member's class has a public, not deleted destructor here)
+    bool subDtorUnusable = false;
+    for (u32 k = 0; k < ms.n && !d.isUnion; k++) {
+      if (ms[k].anon) continue;
+      const ClassInfo* mc = clsOf(scalarOf(ms[k].ty));
+      if (!mc) continue;
+      ClassId mid = mc->id, sb = subBase, sd = subDerived;
+        u32 savedAccess = access.n;
+      access.push(d.id);
+      subBase = ms[k].base ? mid : ClassId{};
+      subDerived = d.id;
+      Diag dd;
+      TypeId mt = ms[k].ty;
+      if (!attempt([&] { return dtorCheck(mt); }, dd)) subDtorUnusable = true;
+      access.n = savedAccess;
+      subBase = sb;
+      subDerived = sd;
+    }
+    bool implicitDefaultDeleted = !d.isUnion && (subDtorUnusable || ci.defaultDeleted);
+    // [class.copy.ctor]/11: trivial if the members' copy constructors are; /10: a defaulted copy
+    // constructor is deleted if a subobject cannot be copied from an lvalue of its type, const if the
+    // constructor's parameter refers to const (`pc`): no usable copy constructor, deleted or
+    // inaccessible from the defaulted constructor (copyOkFor in Elab.lean; false for a construct not
+    // in the reference yet)
+    bool membersTrivial = true;
+    for (u32 k = 0; k < ms.n; k++) {
+      const ClassInfo* mc = clsOf(scalarOf(ms[k].ty));
+      if (mc && !mc->trivialCopy) membersTrivial = false;
+    }
+    auto copyOkFor = [&](bool pc, bool& okOut) {
+      okOut = true;
+      for (u32 k = 0; k < ms.n; k++) {
+        const ClassInfo* mc = clsOf(scalarOf(ms[k].ty));
+        if (!mc) continue;
+        ClassId mid = mc->id, sb = subBase, sd = subDerived;
+        u32 savedAccess = access.n, v;
+        access.push(d.id);
+        subBase = ms[k].base ? mid : ClassId{};
+        subDerived = d.id;
+        Diag dd;
+        bool ok = attempt([&] { return copyFrom(mid, R{intLit(Basic::Int, 0), types.classT(mid), true, pc, false}, true, v); }, dd);
+        access.n = savedAccess;
+        subBase = sb;
+        subDerived = sd;
+        if (!ok && isNotYet(dd.msg)) {
+          diag = dd;
+          return false;
+        }
+        if (!ok) okOut = false;
+      }
+      if (subDtorUnusable) okOut = false;
+      return true;
+    };
+    bool membersCopyOk;
+    if (!copyOkFor(true, membersCopyOk)) return false;
+    // /7: the implicitly declared copy constructor takes `const X&` if each potentially constructed
+    // subobject of a class type M (or array thereof) has a copy constructor whose first parameter is
+    // of type `const M&`, else `X&`
+    bool copyConst = true;
+    for (u32 k = 0; k < ms.n; k++) {
+      const ClassInfo* mc = clsOf(scalarOf(ms[k].ty));
+      if (!mc) continue;
+      TypeId want = types.ref(true, types.classT(mc->id));
+      bool has = false;
+      for (u32 i = 0; i < mc->cN; i++) has |= ctorAt(*mc, i).copy && ctorAt(*mc, i).paramsN == 1 && ctorParam(ctorAt(*mc, i), 0) == want;
+      if (!has) copyConst = false;
+    }
+    // a defaulted copy constructor taking `const X&` where the implicit one takes `X&` is deleted
+    // ([dcl.fct.def.default]/2); otherwise as /10 says for its parameter (copyDeleted)
+    auto copyDeleted = [&](bool pc, bool& del) {
+      if (pc) {
+        del = !copyConst || !membersCopyOk;
+        return true;
+      }
+      bool ok;
+      if (!copyOkFor(false, ok)) return false;
+      del = !ok;
+      return true;
+    };
+    // [class.dtor]/7: a defaulted destructor (implicitly declared or `= default`) is deleted by such a
+    // subobject; /13, /14: a user-provided one calls the subobjects' destructors, which must be usable.
+    // [I] Policy for CWG2999 and CWG3189: the rule of /7 for unions added by P3074R7 (deleted where the
+    // default constructor is not trivial) is not applied; a union's destructor is never deleted here
+    ci.dtorDeleted = dtorDeclDeleted || (!userDtor && subDtorUnusable);
+    ci.dtorAccess = dtorAccess;
+    if (userDtor && subDtorUnusable) {
+      line = d.line;
+      return err("the destructor of the class destroys a subobject whose destructor is deleted or inaccessible");
+    }
+    const MethodDef* userCopy = nullptr;
+    for (u32 k = 0; k < d.methodsN; k++) {
+      const MethodDef& m = ast.methods[d.methodsFrom + k];
+      if (m.ctor && isCopyParams(m)) userCopy = &m;
+    }
+    ci.trivialCopy = membersTrivial && (!userCopy || userCopy->defaulted);
+    ci.cFrom = ctorInfos.n;
+    for (u32 k = 0; k < d.methodsN; k++) {
+      const MethodDef& m = ast.methods[d.methodsFrom + k];
+      if (!m.ctor) continue;
+      CtorInfo c{methodParams.n, m.paramsN, m.explicit_, m.deleted, m.access, isCopyParams(m), !m.defaulted && !m.deleted,
+                 classFns[fnsFrom + k]};
+      for (u32 i = 0; i < m.paramsN; i++) methodParams.push(ast.params[m.paramsFrom + i].ty);
+      if (m.defaulted) {
+        c.inlined = m.paramsN == 0 || ci.trivialCopy;
+        c.deleted = implicitDefaultDeleted;
+        if (m.paramsN != 0) {
+          TypeId pt = ast.params[m.paramsFrom].ty;
+          if (!copyDeleted(types[pt].kind == TyKind::Ref ? types[pt].c : true, c.deleted)) return false;
+        }
+      } else {
+        c.inlined = m.deleted;
+      }
+      ctorInfos.push(c);
+    }
+    // [class.default.ctor]/1, [class.copy.ctor]/6: the implicitly declared ones
+    u32 implicitDefault = NONE, implicitCopy = NONE;   // in ctorInfos
+    if (!ci.userCtors) {
+      implicitDefault = ctorInfos.n;
+      ctorInfos.push(CtorInfo{methodParams.n, 0, false, implicitDefaultDeleted, Access::Public, false, false});
+    }
+    if (!userCopy) {
+      CtorInfo c{methodParams.n, 1, false, false, Access::Public, true, false};
+      if (!copyDeleted(copyConst, c.deleted)) return false;
+      c.inlined = ci.trivialCopy;
+      implicitCopy = ctorInfos.n;
+      ctorInfos.push(c);
+      methodParams.push(types.ref(copyConst, cty));
+    }
+    ci.cN = ctorInfos.n - ci.cFrom;
+    // [class.copy.assign]/2: the implicitly declared copy assignment operator takes `const X&` if
+    // each member of class type M (or array thereof) has a copy assignment operator taking
+    // `const M&` or `M`, else `X&`
+    bool constForm = true;
+    for (u32 k = 0; k < ms.n; k++) {
+      const ClassInfo* mc = clsOf(scalarOf(ms[k].ty));
+      if (!mc) continue;
+      TypeId mt = types.classT(mc->id);
+      bool has = false;
+      for (u32 i = 0; i < mc->aN; i++) {
+        const AssignInfo& a = assignInfos[mc->aFrom + i];
+        if (a.copy && (a.param == types.ref(true, mt) || a.param == mt)) has = true;
+      }
+      if (!has) constForm = false;
+    }
+    access.push(d.id);
+    bool copyDel, copyTriv, moveDel, moveTriv;
+    if (!defaultedAssign(d.id, ms, false, constForm, copyDel, copyTriv) || !defaultedAssign(d.id, ms, true, false, moveDel, moveTriv)) {
+      access.n--;
+      return false;
+    }
+    ci.aFrom = assignInfos.n;
+    for (u32 k = 0; k < d.methodsN; k++) {
+      const MethodDef& m = ast.methods[d.methodsFrom + k];
+      if (!(m.name == Str("operator="))) continue;
+      TypeId pt = ast.params[m.paramsFrom].ty;
+      AssignInfo a{pt, m.ret, m.c, m.access, m.deleted, isCopyParam(pt), false, !m.deleted && !m.defaulted, m.rq,
+                   classFns[fnsFrom + k], m.deleted};
+      if (m.defaulted) {
+        // [dcl.fct.def.default]/2: `const X&` where the implicit one takes `X&` defines it as deleted
+        bool pc = pt == types.ref(true, cty), del, triv;
+        if (!defaultedAssign(d.id, ms, false, pc, del, triv)) {
+          access.n--;
+          return false;
+        }
+        a.copy = true;
+        a.deleted = del || (pc && !constForm);
+        a.inlined = triv;
+      }
+      assignInfos.push(a);
+    }
+    access.n--;
+    // /2: implicitly declared if the class declares no copy assignment operator; /4: the move
+    // assignment operator if it declares no copy constructor, copy assignment operator or
+    // destructor (nor move constructor or move assignment operator, which need `X&&`)
+    u32 implicitA = assignInfos.n;   // the implicitly declared ones, in assignInfos from here
+    if (!userCopyAssign)
+      assignInfos.push(AssignInfo{types.ref(constForm, cty), types.ref(false, cty), false, Access::Public, copyDel, true,
+                                  false, false, -1, lookup::FunId{}, copyTriv});
+    if (!userCopy && !userCopyAssign && nDtor == 0)
+      assignInfos.push(AssignInfo{cty, types.ref(false, cty), false, Access::Public, moveDel, false, true, false, -1,
+                                  lookup::FunId{}, moveTriv});
+    ci.aN = assignInfos.n - ci.aFrom;
+    // [basic.link]/8: the implicitly declared ones are functions of the table too, after those the
+    // class declares: the default and copy constructors, the copy and move assignment operators and
+    // the destructor
+    if (implicitDefault != NONE) ctorInfos[implicitDefault].fn = declareFun(lookup::Fun::mkCtor(d.id, paramsOf(nullptr, 0)));
+    if (implicitCopy != NONE) {
+      TypeId p = types.ref(copyConst, cty);
+      ctorInfos[implicitCopy].fn = declareFun(lookup::Fun::mkCtor(d.id, paramsOf(&p, 1)));
+    }
+    for (u32 i = implicitA; i < assignInfos.n; i++) {
+      AssignInfo& a = assignInfos[i];
+      a.fn = declareFun(lookup::Fun::mkMethod(d.id, Str("operator="), paramsOf(&a.param, 1), false, -1, false, a.move));
+    }
+    ci.dtor = lookup::FunId{};
+    for (u32 k = 0; k < d.methodsN && ci.dtor.v == NONE; k++)
+      if (ast.methods[d.methodsFrom + k].dtor) ci.dtor = classFns[fnsFrom + k];
+    if (ci.dtor.v == NONE) ci.dtor = declareFun(lookup::Fun::mkDtor(d.id));
+    classFns.n = fnsFrom;
+    ci.defaultDeleted = true;
+    bool inlineDefault = false;
+    for (u32 k = 0; k < ci.cN; k++)
+      if (ctorAt(ci, k).paramsN == 0) {
+        ci.defaultDeleted = ctorAt(ci, k).deleted;
+        ci.userDefault = ctorAt(ci, k).user;
+        inlineDefault = ctorAt(ci, k).inlined;
+      }
+    // [dcl.init.general]/7: for a union with members, exactly one has a default member
+    // initializer; default-initialization calls a user-provided constructor
+    if (d.isUnion) {
+      u32 inits = 0;
+      for (u32 k = 0; k < ms.n; k++) inits += ms[k].init != NONE;
+      ci.constDefault = ms.n == 0 || inits == 1;
+    }
+    if (ci.userDefault) ci.constDefault = true;
+    // [class.default.ctor]/3: trivial when not user-provided nor deleted, with no default member
+    // initializer and the members' trivial
+    ci.trivialDefault = !ci.userDefault && !ci.defaultDeleted && inlineDefault;
+    for (u32 k = 0; k < ms.n; k++) {
+      const MemberDecl& m = ms[k];
+      if (m.init != NONE) ci.trivialDefault = false;
+      if (const ClassInfo* mc = clsOf(scalarOf(m.ty)))
+        if (!mc->trivialDefault) ci.trivialDefault = false;
+    }
+    if (ci.aggregate && d.isUnion) {
+      // [dcl.init.aggr]/6: only the member with a default member initializer, or the first
+      bool any = false;
+      for (u32 k = 0; k < ms.n; k++) any |= ms[k].init != NONE;
+      ci.emptyListOk = any || ms.n == 0 || emptyListOk(ms[0].ty);
+    } else if (ci.aggregate) {
+      for (u32 k = 0; k < ms.n; k++)
+        if (ms[k].init == NONE && !emptyListOk(ms[k].ty)) ci.emptyListOk = false;
+    } else {
+      ci.emptyListOk = !ci.defaultDeleted;
+    }
+    // Policy (target): the Itanium C++ ABI, which for these classes places each member at the
+    // next offset aligned for it and rounds the size up to the alignment; a class without
+    // members has size 1 ([class.pre]/7, note; [expr.sizeof]/2).
+    // Policy (target): the Itanium C++ ABI with the psABI of x86-64 Linux and of arm64 Darwin;
+    // mirrors fieldStep, bitsStep and classLayout in Types.lean ([class.bit]/1, implementation-defined).
+    // [I] POD for the purpose of layout (Itanium C++ ABI), as on arm64 Darwin: no base class, no
+    // user-provided constructor, copy assignment operator or destructor, no default member
+    // initializer, no member of reference type or of a class type that is not POD for layout, and
+    // non-static data members of one access (`pod` in Elab.lean)
+    for (u32 k = 0; k < ci.cN; k++)
+      if (ctorAt(ci, k).user) pod = false;
+    for (u32 k = 0; k < ci.aN; k++)
+      if (assignInfos[ci.aFrom + k].copy && assignInfos[ci.aFrom + k].user) pod = false;
+    if (userDtor || !sameAccess) pod = false;
+    Layouts& L = prog.layouts;
+    ClassLayout cl{d.id, L.memberTys.n, ms.n, 0, 1, 0, 0, standard};
+    cl.widthsFrom = L.memberWidths.n;
+    cl.isUnion = d.isUnion;
+    cl.pod = pod;
+    u64 cur = 0;   // in bits
+    Vec<TypeId> cells;
+    Vec<u32> bw, bl;
+    Vec<u64> eo;   // the empty class subobjects placed so far (ClassLayout.empties)
+    Vec<ClassId> ec;
+    u32 rep = NONE;
+    bool inRun = false;
+    u64 baseSize = 0;
+    bool baseEmpty = true;
+    if (d.base.v != NONE) {
+      // Policy (target, the Itanium C++ ABI; [class.derived.general]/5, [intro.object]/10): the base
+      // class subobject at offset 0; an empty one takes no space, and otherwise the members start at
+      // its data size, in the tail padding of a base that is not POD for the purpose of layout
+      const ClassLayout* bl0 = L.cls(d.base);
+      TypeId bt = types.classT(d.base);
+      cl.hasBase = true;
+      cl.align = bl0->align > 1 ? bl0->align : 1;
+      cur = bl0->empty ? 0 : bl0->dsize * 8;
+      baseSize = bl0->size;
+      baseEmpty = bl0->empty;
+      L.memberTys.push(bt);
+      L.offsets.push(0);
+      L.memberWidths.push(0);
+      L.cellTypes(types, bt, cells);
+      L.cellBits(types, bt, bw.n, bw, bl);
+      L.emptiesOf(t, types, bt, 0, eo, ec);
+    }
+    if (d.isUnion) {
+      // [class.union.general]/3: each member allocated as if it were the sole member of a class,
+      // at offset 0; the record of the active member is the first cell (unionLayout in Types.lean)
+      u64 sz = 1;
+      cells.push(types.classT(d.id));
+      bw.push(0);
+      bl.push(0);
+      for (u32 k = 0; k < fields.n; k++) {
+        const Field f = fields[k];
+        u64 fs, fa;
+        L.sizeAlign(t, types, f.ty, fs, fa);
+        if (f.width != NONE) {
+          fs = (f.width + 7) / 8;
+          if (!f.named) fa = 1;
+        }
+        if (fs > sz) sz = fs;
+        if (fa > cl.align) cl.align = fa;
+        if (!f.named) continue;
+        L.memberTys.push(f.ty);
+        L.offsets.push(0);
+        L.memberWidths.push(f.width == NONE ? 0 : f.width);
+        if (f.width != NONE) {
+          cells.push(f.ty);
+          bw.push(f.width);
+          bl.push(bw.n - 1);
+        } else {
+          L.cellTypes(types, f.ty, cells);
+          L.cellBits(types, f.ty, bw.n, bw, bl);
+        }
+      }
+      cur = sz * 8;
+    }
+    for (u32 k = 0; k < fields.n && !d.isUnion; k++) {
+      const Field f = fields[k];
+      u64 sz, al;
+      L.sizeAlign(t, types, f.ty, sz, al);
+      if (f.width == NONE) {
+        u64 o = alignUp((cur + 7) / 8, al);
+        // Itanium C++ ABI: none of its empty class subobjects at the address of another of the
+        // same class (avoidEmpty in Types.lean)
+        Vec<u64> mo;
+        Vec<ClassId> mc;
+        L.emptiesOf(t, types, f.ty, 0, mo, mc);
+        for (u32 fuel = eo.n + 1; fuel > 0; fuel--) {
+          bool clash = false;
+          for (u32 i = 0; i < mo.n && !clash; i++)
+            for (u32 j = 0; j < eo.n && !clash; j++) clash = eo[j] == o + mo[i] && ec[j] == mc[i];
+          if (!clash) break;
+          o += al;
+        }
+        for (u32 i = 0; i < mo.n; i++) {
+          eo.push(o + mo[i]);
+          ec.push(mc[i]);
+        }
+        free(mo.p);
+        free(mc.p);
+        L.memberTys.push(f.ty);
+        L.offsets.push(o);
+        L.memberWidths.push(0);
+        cur = (o + sz) * 8;
+        if (al > cl.align) cl.align = al;
+        L.cellTypes(types, f.ty, cells);
+        L.cellBits(types, f.ty, bw.n, bw, bl);
+        rep = NONE;
+        inRun = false;
+      } else if (f.width == 0) {
+        cur = alignUp(cur, 8 * al);
+        rep = NONE;
+        inRun = false;
+      } else {
+        u64 w = f.width, u = 8 * al;
+        u64 start = cur / u == (cur + w - 1) / u ? cur : alignUp(cur, u);
+        cur = start + w;
+        if (!f.named) {
+          if (!inRun) rep = NONE;
+          inRun = true;
+          continue;
+        }
+        L.memberTys.push(f.ty);
+        L.offsets.push(start / 8);
+        L.memberWidths.push(f.width);
+        if (al > cl.align) cl.align = al;
+        cells.push(f.ty);
+        u32 r = inRun && rep != NONE ? rep : bw.n;
+        bw.push(f.width);
+        bl.push(r);
+        rep = r;
+        inRun = true;
+      }
+    }
+    // Itanium empty class: no named member, no unnamed bit-field of nonzero width, no base class
+    // that is not empty
+    cl.empty = baseEmpty;
+    for (u32 k = 0; k < fields.n; k++)
+      if (fields[k].named || fields[k].width != 0) cl.empty = false;
+    if (d.isUnion) {
+      for (u32 k = 0; k < fields.n; k++)
+        if (fields[k].named) L.emptiesOf(t, types, fields[k].ty, 0, eo, ec);
+      cl.empty = false;
+    }
+    free(fields.p);
+    u64 bytes = (cur + 7) / 8;
+    u64 big = bytes > baseSize ? bytes : baseSize;
+    cl.size = alignUp(big > 0 ? big : 1, cl.align);
+    cl.dsize = d.isUnion ? cl.size : pod ? cl.size : bytes;
+    cl.emptiesFrom = L.emptyOff.n;
+    if (cl.empty) {
+      L.emptyOff.push(0);
+      L.emptyCls.push(d.id);
+    }
+    for (u32 i = 0; i < eo.n; i++) {
+      L.emptyOff.push(eo[i]);
+      L.emptyCls.push(ec[i]);
+    }
+    cl.emptiesN = L.emptyOff.n - cl.emptiesFrom;
+    free(eo.p);
+    free(ec.p);
+    cl.cellsFrom = L.cellTys.n;
+    cl.cellsN = cells.n;
+    for (u32 i = 0; i < cells.n; i++) L.cellTys.push(cells[i]);
+    free(cells.p);
+    cl.bitsFrom = L.bitW.n;
+    for (u32 i = 0; i < bw.n; i++) {
+      L.bitW.push(bw[i]);
+      L.bitLoc.push(bl[i]);
+    }
+    free(bw.p);
+    free(bl.p);
+    ci.sFrom = sFrom;
+    ci.sN = sN;
+    ci.outer = d.outer;
+    ci.base = d.base;
+    ci.baseAccess = d.baseAccess;
+    ci.ownFields = d.n + d.unnamedN > 0;
+    L.classes.push(cl);
+    classes.push(ci);
+    free(ms.p);
+    // complete at its closing brace ([class.mem.general]/8): its members are bound as such
+    past(d.done);
+    bindClass(ci, d);
+    // a copy constructor that is not trivial and not deleted, implicitly declared or defaulted,
+    // copies member by member ([class.copy.ctor]/15): each such function has a definition of its own
+    const ClassInfo c = *classById(d.id);
+    for (u32 k = 0; k < c.cN; k++) {
+      const CtorInfo& x = ctorAt(c, k);
+      if (!x.user && !x.inlined && !x.deleted && !synthCopyCtor(d, c, x.fn, types[ctorParam(x, 0)].c)) return false;
+    }
+    // a copy or move assignment operator that is not trivial and not deleted, implicitly declared
+    // or defaulted, assigns member by member: a definition of its own
+    for (u32 k = 0; k < c.aN; k++) {
+      const AssignInfo a = assignInfos[c.aFrom + k];
+      if (!a.user && !a.deleted && !a.inlined && !synthAssign(d, c, a)) return false;
+    }
+    return true;
+  }
+  // The implicit or defaulted copy constructor that copies member by member ([class.copy.ctor]/15).
+  // Its parameter, `X&` or `const X&` (`pc`), names the object copied from.
+  bool synthCopyCtor(const ClassDef& d, const ClassInfo& c, lookup::FunId fn, bool pc) {
+    TypeId cty = types.classT(d.id);
+    // the parameter: a variable no event declares, keyed by its function and position
+    lookup::VarId pid = declareVar(lookup::VarKey::mkParam(fn, 0));
+    u32 var = mk(TK::Var);
+    prog.exprs[var].obj = Obj::ofVar(pid);
+    u32 src = un(TK::Deref, typed(un(TK::Load, var), types.ptr(pc, cty)));
+    Vec<TInit> inits;
+    bool good = true;
+    // in the context of the class, which copies its base class subobject
+    u32 savedAccess = access.n;
+    ClassId sb = subBase, sd = subDerived;
+    access.push(d.id);
+    for (u32 k = 0; good && k < c.n; k++) {
+      u32 m = un(TK::Member, src);
+      prog.exprs[m].cls = d.id;
+      prog.exprs[m].value2 = k;
+      subBase = mem(c, k).base ? c.base : ClassId{};
+      subDerived = d.id;
+      good = copyElem(mem(c, k).ty, m, Path().with(k), inits, pc);
+    }
+    access.n = savedAccess;
+    subBase = sb;
+    subDerived = sd;
+    if (good) {
+      TFun tf{fn, types.basic(Basic::Void), prog.params.n, 1, 0, 0};
+      prog.params.push(TParam{pid, types.ref(pc, cty)});
+      tf.initFrom = prog.inits.n;
+      tf.initN = inits.n;
+      for (u32 i = 0; i < inits.n; i++) prog.inits.push(inits[i]);
+      prog.funs.push(tf);
+      defined.push(fn);
+    }
+    free(inits.p);
+    return good;
+  }
+  // The definition of a static data member at namespace scope ([class.static.data]/3, /4); mirrors
+  // staticDef in Elab.lean.
+  bool staticDef(const VarDecl& d) {
+    const ClassInfo* found = classById(d.member);
+    if (!found) return err("the class is incomplete here");
+    const ClassInfo ci = *found;
+    // [dcl.meaning.general]/3, [class.static.data]/3: it defines the variable its class declared with
+    // its key, member(class, name) ([basic.link]/8), which must be in the table already
+    lookup::VarKey key = lookup::VarKey::mkMember(ci.id, d.name);
+    lookup::VarId vid = prog.vars.find(key);
+    const StaticInfo* sp = nullptr;
+    for (u32 k = 0; vid.v != NONE && k < ci.sN; k++)
+      if (staticInfos[ci.sFrom + k].id == vid) sp = &staticInfos[ci.sFrom + k];
+    if (!sp) return err("no static data member of that name is declared in the class");
+    const StaticInfo si = *sp;
+    // [basic.def.odr]/2: one definition; an inline one is defined in its class
+    if (si.isInline || staticDefined(si.id)) return err("redefinition of a static data member");
+    if (d.ty != si.ty || (d.c || arrayConst(d.ty)) != si.c)
+      return err("the definition of a static data member does not have the type of its declaration");   // [basic.link]/11
+    staticsDefined.push(si.id);
+    if (si.hasInit) {
+      // /4: initialized in its class, it is defined without an initializer
+      if (d.init != NONE) return err("a static data member is initialized in its class and in its definition");
+      return true;
+    }
+    // the variable of its key, the one declared in the class: the declaration adds no entry; the
+    // initializer is in the scope of the class, with its access
+    u32 savedScope = scope, savedAccess = access.n;
+    pushInClass(ci.id);
+    scope++;
+    VarDecl vd = d;
+    vd.member = ClassId{};
+    lookup::VarId id;
+    u32 from, n;
+    TypeId ty;
+    bool zero;
+    HiddenVar tmp;
+    bool good = var(vd, true, key, id, ty, zero, from, n, tmp);
+    popScope(savedScope);
+    access.n = savedAccess;
+    if (!good) return false;
+    if (tmp.id.v != NONE) pushGlobal(TGlobal{Obj::ofTemp(tmp.id), tmp.ty, tmp.initFrom, 1});
+    pushGlobal(TGlobal{Obj::ofVar(id), ty, from, n});
+    return true;
+  }
+  // Whether the initialization of a variable with static storage duration is constant
+  // initialization ([basic.start.static]/2, [expr.const.init]); mirrors constInit in Elab.lean.
+  bool constAddr(u32 e, u32 fuel) const {
+    if (fuel == 0) return false;
+    const TExpr& x = prog.exprs[e];
+    u64 v;
+    if ((x.kind == TK::Var && x.flag) || x.kind == TK::StrLit) return true;
+    if (x.kind == TK::Member) return constAddr(x.a, fuel - 1);
+    if (x.kind == TK::Deref && prog.exprs[x.a].kind == TK::Index && prog.exprs[prog.exprs[x.a].a].kind == TK::Decay)
+      return constAddr(prog.exprs[prog.exprs[x.a].a].a, fuel - 1) && constEval(prog.exprs[x.a].b, v);
+    return false;
+  }
+  bool constInit(u32 e, u32 fuel) const {
+    if (fuel == 0) return false;
+    const TExpr& x = prog.exprs[e];
+    switch (x.kind) {
+      case TK::IntLit: case TK::FloatLit: case TK::NullPtr: case TK::Zero: return true;
+      case TK::Addr: case TK::Decay: return constAddr(x.a, fuel - 1);
+      case TK::Build:
+        for (u32 i = 0; i < x.argsN; i++)
+          if (!constInit(prog.inits[x.argsFrom + i].e, fuel - 1)) return false;
+        return true;
+      case TK::InThis: return constInit(x.a, fuel - 1);
+      default: {
+        u64 v;
+        return constEval(e, v);
+      }
+    }
+  }
+  void pushGlobal(TGlobal g) {
+    g.constant = true;
+    for (u32 k = 0; k < g.initN; k++) g.constant = g.constant && constInit(prog.inits[g.initFrom + k].e, 1000);
+    prog.globals.push(g);
+  }
+  // [class.copy.assign]/7, /9: whether a defaulted copy (`pc`: its parameter refers to const) or
+  // move assignment operator of the class being defined is deleted, for a reference member, a
+  // const member of non-class type, or a member of class type that overload resolution, from the
+  // function's context, finds no usable operator for; and whether it is trivial, every member's
+  // selected operator being trivial.
+  bool defaultedAssign(ClassId cls, const Vec<MemberDecl>& ms, bool move, bool pc, bool& del, bool& triv) {
+    del = false;
+    triv = true;
+    for (u32 k = 0; k < ms.n; k++) {
+      const MemberDecl& m = ms[k];
+      bool mc = m.c || arrayConst(m.ty);
+      if (types[m.ty].kind == TyKind::Ref) {
+        del = true;
+        triv = false;
+        continue;
+      }
+      TypeId st = scalarOf(m.ty);
+      if (!isClass(st)) {
+        if (mc) del = true, triv = false;
+        continue;
+      }
+      const ClassInfo* found = clsOf(st);
+      if (!found) {
+        del = true;
+        triv = false;
+        continue;
+      }
+      const ClassInfo mci = *found;
+      R objR{intLit(Basic::Int, 0), st, true, mc, false};
+      R argR{intLit(Basic::Int, 0), st, !move, mc || (pc && !move), false, move};
+      const char* bad;
+      u32 chosen;
+      R out;
+      ClassId sb = subBase, sd = subDerived;
+      subBase = m.base ? mci.id : ClassId{};
+      subDerived = cls;
+      ArgR ar{*this, argR};
+      bool good = selectAssign(mci, objR, ar, chosen, out, bad);
+      subBase = sb;
+      subDerived = sd;
+      if (!good) return false;
+      if (bad) del = true, triv = false;
+      else if (!assignInfos[mci.aFrom + chosen].inlined) triv = false;
+    }
+    return true;
+  }
+  // The assignment of the subobject `sx` (a glvalue of type `t`, const if `sc`, an xvalue for a
+  // move) to the subobject `dst` (const if `dc`), as its type does: by the selected operator for
+  // a class, element by element for an array, by the built-in operator for a scalar
+  // ([class.copy.assign]/12).
+  bool elemAssign(TypeId t, u32 dst, u32 sx, bool dc, bool sc, bool move, Vec<u32>& out, u32 fuel) {
+    if (fuel == 0) return err("objects nested too deeply");
+    if (isClass(t)) {
+      const ClassInfo* found = clsOf(t);
+      if (!found) return err("internal: the class of a member");
+      const ClassInfo mci = *found;
+      const char* bad;
+      u32 chosen;
+      R r;
+      ArgR ar{*this, R{sx, t, !move, sc, false, move}};
+      if (!selectAssign(mci, R{dst, t, true, dc, false}, ar, chosen, r, bad)) return false;
+      if (bad) return err(bad);
+      out.push(r.e);
+      return true;
+    }
+    if (isArray(t)) {
+      TypeId et = types[t].inner;
+      for (u32 i = 0; i < types[t].bound; i++) {
+        u32 ix = bin(TK::Index, un(TK::Decay, dst), intLit(Basic::Long, i));
+        prog.exprs[ix].basic2 = Basic::Long;
+        u32 iy = bin(TK::Index, un(TK::Decay, sx), intLit(Basic::Long, i));
+        prog.exprs[iy].basic2 = Basic::Long;
+        if (!elemAssign(et, un(TK::Deref, ix), un(TK::Deref, iy), dc, sc, move, out, fuel - 1)) return false;
+      }
+      return true;
+    }
+    out.push(typed(bin(TK::Assign, dst, typed(un(TK::Load, sx), t)), t));
+    return true;
+  }
+  // The definition of a copy or move assignment operator that is not trivial, implicitly
+  // declared or defaulted: member by member in declaration order, then `return *this`
+  // ([class.copy.assign]/12, /13).
+  bool synthAssign(const ClassDef& d, const ClassInfo& c, const AssignInfo& a) {
+    TypeId cty = types.classT(d.id);
+    bool pc = types[a.param].kind == TyKind::Ref && types[a.param].c;
+    // its parameter, keyed by its function and position ([class.copy.assign]/12)
+    lookup::VarId pid = declareVar(lookup::VarKey::mkParam(a.fn, 0));
+    u32 var = mk(TK::Var);
+    prog.exprs[var].obj = Obj::ofVar(pid);
+    u32 src = un(TK::Deref, typed(un(TK::Load, var), types.ptr(pc, cty)));
+    u32 self = un(TK::Deref, mk(TK::ThisPtr));
+    access.push(d.id);
+    Vec<u32> es;
+    bool good = true;
+    // in the context of the class, which assigns its base class subobject
+    ClassId sb = subBase, sd = subDerived;
+    for (u32 k = 0; good && k < c.n; k++) {
+      bool mc = mem(c, k).c;
+      u32 dm = un(TK::Member, self), sm = un(TK::Member, src);
+      prog.exprs[dm].cls = prog.exprs[sm].cls = d.id;
+      prog.exprs[dm].value2 = prog.exprs[sm].value2 = k;
+      subBase = mem(c, k).base ? c.base : ClassId{};
+      subDerived = d.id;
+      good = elemAssign(mem(c, k).ty, dm, sm, mc, mc || pc, a.move, es, 100);
+    }
+    subBase = sb;
+    subDerived = sd;
+    access.n--;
+    if (good) {
+      Vec<u32> body;
+      for (u32 i = 0; i < es.n; i++) {
+        u32 st = mkS(TS::Expr);
+        prog.stmts[st].e = es[i];
+        body.push(st);
+      }
+      u32 ret = mkS(TS::Return);
+      prog.stmts[ret].e = mk(TK::ThisPtr);
+      body.push(ret);
+      TFun tf{a.fn, types.ref(false, cty), prog.params.n, 1, prog.lists.n, body.n};
+      for (u32 i = 0; i < body.n; i++) prog.lists.push(body[i]);
+      prog.params.push(TParam{pid, types.ref(pc, cty)});
+      prog.funs.push(tf);
+      defined.push(a.fn);
+      free(body.p);
+    }
+    free(es.p);
+    return good;
+  }
+  // The copy of the subobject `x` (a glvalue of type `t`) into the subobject at `path`.
+  bool copyElem(TypeId t, u32 x, const Path& path, Vec<TInit>& out, bool pc) {
+    if (types[t].kind == TyKind::Ref) {
+      out.push(at(path, typed(un(TK::Load, x), types.ptr(types[t].c, types[t].inner))));
+      return true;
+    }
+    if (isClass(t)) {
+      u32 v;
+      if (!copyFrom(types[t].cls, R{x, t, true, pc, false}, true, v)) return false;
+      out.push(at(path, v));
+      return true;
+    }
+    if (isArray(t)) {
+      TypeId et = types[t].inner;
+      for (u32 i = 0; i < types[t].bound; i++) {
+        u32 ix = bin(TK::Index, un(TK::Decay, x), intLit(Basic::Long, i));
+        prog.exprs[ix].basic2 = Basic::Long;
+        if (!copyElem(et, un(TK::Deref, ix), path.with(i), out, pc)) return false;
+      }
+      return true;
+    }
+    out.push(at(path, typed(un(TK::Load, x), t)));
+    return true;
+  }
+
+  bool elabDmi(ClassId cls, u32 k, const MemberDecl& m) {
+    line = m.line;
+    u32 ci = 0;
+    while (classes[ci].id != cls) ci++;
+    u32 savedScope = scope, savedAccess = access.n, savedLevel = level;
+    ClassId savedThisCls = thisCls;
+    u32 savedPoint = point;
+    lookup::VarId savedIncomplete = incomplete;
+    bool savedInReturn = inReturn, savedUneval = unevaluated, savedHasThis = hasThis, savedThisConst = thisConst;
+    pushInClass(cls);
+    // analyzed at the point where it was parsed, once the outermost class was complete (MODEL.md 2.4)
+    point = m.initPoint;
+    hasThis = true;
+    thisCls = cls;
+    thisConst = false;
+    level++;
+    inReturn = unevaluated = false;
+    incomplete = lookup::VarId{};
+    Vec<TInit> out;
+    bool good, temp = false;
+    if (types[m.ty].kind == TyKind::Ref) {
+      const Init& in = ast.inits[m.init];
+      u32 e = !in.isList ? in.e : singleExpr(in) ? ast.inits[kids(in)[0]].e : NONE;
+      R r;
+      u32 p, unused;
+      good = e != NONE ? expr(e, r) : err("a reference is initialized from one expression");
+      // [class.base.init]/13: binding to a temporary, or to a subobject of one, is ill-formed
+      // where the initializer is used
+      if (good) good = bindRef(m.ty, r, RefUse::Variable, p, unused);
+      if (good) {
+        temp = unused != NONE || r.xv;
+        if (!temp) out.push(at(Path(), p));
+      }
+    } else {
+      bool zero;
+      Vec<TInit> v;
+      good = initFor(m.ty, m.init, m.direct, zero, v);
+      if (good && zero) {
+        u32 z = mk(TK::Zero);
+        prog.exprs[z].value = m.ty;
+        out.push(at(Path(), z));
+      }
+      for (u32 i = 0; i < v.n; i++) out.push(v[i]);
+      free(v.p);
+    }
+    popScope(savedScope);
+    point = savedPoint;
+    access.n = savedAccess;
+    level = savedLevel;
+    hasThis = savedHasThis;
+    thisCls = savedThisCls;
+    thisConst = savedThisConst;
+    inReturn = savedInReturn;
+    unevaluated = savedUneval;
+    incomplete = savedIncomplete;
+    if (good) {
+      MemberInfo& mi = memberInfos[classes[ci].from + k];
+      mi.dmiFrom = dmis.n;
+      mi.dmiN = out.n;
+      for (u32 i = 0; i < out.n; i++) dmis.push(out[i]);
+      mi.dmiDone = true;
+      mi.dmiTemp = temp;
+    }
+    free(out.p);
+    return good;
+  }
+
+  // The body of the member function `name` of the complete class `cls`, in the class scope
+  // ([class.member.lookup]/3), with `this` ([expr.prim.this]/4), and with access to the
+  // class's members ([class.access.general]/1).
+  bool elabMethod(ClassId cls, Str name, TypeId ret, u32 paramsFrom, u32 paramsN, bool c, u32 bodyFrom, u32 bodyN,
+                  u32 ln, bool ctor = false, u32 memInitsFrom = 0, u32 memInitsN = 0, bool dtor = false,
+                  bool isStatic = false, int rq = -1, u32 bodyPoint = 0) {
+    line = ln;
+    const ClassInfo* found = nullptr;
+    for (u32 i = 0; i < classes.n; i++)
+      if (classes[i].id == cls) found = &classes[i];
+    if (!found) return err("internal: the class of a member function");
+    const ClassInfo ci = *found;
+    // [dcl.fct.def.general]/2: within the body the parameter and return types are complete
+    bool incompleteClass = isClass(ret) && !complete(ret);
+    for (u32 k = 0; k < paramsN; k++) {
+      TypeId pt = ast.params[paramsFrom + k].ty;
+      incompleteClass |= isClass(pt) && !complete(pt);
+    }
+    if (incompleteClass) return err("a function is defined with an incomplete parameter or return type");
+    // the function it defines: the one the class declares with its key ([dcl.meaning.general]/3,
+    // [basic.link]/8)
+    lookup::FunId fn;
+    if (dtor) {
+      if (!ci.userDtor) return err("no destructor is declared in the class");  // [dcl.meaning.general]/3
+      fn = ci.dtor;
+    }
+    if (ctor) {
+      for (u32 k = 0; k < ci.cN; k++) {
+        const CtorInfo& ck = ctorAt(ci, k);
+        if (!ck.user || ck.paramsN != paramsN) continue;
+        bool same = true;
+        for (u32 i = 0; same && i < paramsN; i++) same = ctorParam(ck, i) == ast.params[paramsFrom + i].ty;
+        if (same && fn.v == NONE) fn = ck.fn;
+      }
+      if (fn.v == NONE) return err("no constructor with these parameters is declared in the class");  // [dcl.meaning.general]/3
+    }
+    if (!ctor && !dtor && name == Str("operator=")) {
+      bool found = false;
+      for (u32 k = 0; k < ci.aN && !found; k++) {
+        const AssignInfo& a = assignInfos[ci.aFrom + k];
+        if (a.user && paramsN == 1 && a.param == ast.params[paramsFrom].ty && a.c == c && a.rq == rq) {
+          if (a.ret != ret) return err("the definition of 'operator=' does not match its declaration");
+          fn = a.fn;
+          found = true;
+        }
+      }
+      if (!found) return err("no assignment operator with these parameters is declared in the class");   // [dcl.meaning.general]/3
+    }
+    if (!ctor && !dtor && !(name == Str("operator="))) {
+      // [basic.scope.scope]/4: the overload with this parameter-type-list and these qualifiers
+      const MethodInfo* o = nullptr;
+      for (u32 k = 0; k < ci.mN && !o; k++) {
+        const MethodInfo& mk = methodInfos[ci.mFrom + k];
+        bool same = mk.name == name && mk.paramsN == paramsN && mk.c == c && mk.rq == rq && mk.isStatic == isStatic;
+        for (u32 i = 0; same && i < paramsN; i++) same = methodParams[mk.paramsFrom + i] == ast.params[paramsFrom + i].ty;
+        if (same) o = &mk;
+      }
+      if (!o) return err("no member function with these parameters is declared in the class");   // [dcl.meaning.general]/3
+      fn = o->fn;
+    }
+    // [basic.def.odr]/2: one definition
+    if (isDefined(fn)) return err("redefinition of a member function");
+    u32 savedScope = scope, savedLoops = loops, savedBreakable = breakable, savedInit = initSinceSwitch;
+    u32 savedAccess = access.n, savedLevel = level;
+    lookup::VarId savedIncomplete = incomplete;
+    ClassId savedThisCls = thisCls;
+    TypeId savedRet = retTy;
+    bool savedInSwitch = inSwitch, savedInReturn = inReturn, savedUneval = unevaluated, savedHasThis = hasThis,
+         savedThisConst = thisConst;
+    Basic savedSwitchTy = switchTy;
+    const EnumInfo* savedSwitchEnum = switchEnum;
+    // the access of the class and of the classes it is nested in; the parameters are bound to
+    // their declarations in the function parameter scope
+    pushInClass(cls);
+    scope++;
+    // a body parsed once the class is complete is analyzed at the point where it was parsed
+    // (MODEL.md 2.4); one defined outside the class where it is
+    if (bodyPoint != 0) point = bodyPoint;
+    retTy = ret;
+    loops = breakable = initSinceSwitch = 0;
+    inSwitch = inReturn = unevaluated = false;
+    switchEnum = nullptr;
+    incomplete = lookup::VarId{};
+    hasThis = !isStatic;   // [class.static.mfct]/2 (note): a static member function has no `this`
+    thisCls = cls;
+    // [expr.prim.this]/4: in a constructor or destructor, `this` points to non-const ([class.dtor]/5)
+    thisConst = c && !ctor && !dtor;
+    level++;
+    TFun tf{fn, ret, prog.params.n, paramsN, 0, 0};
+    bool good = true;
+    for (u32 k = 0; k < paramsN && good; k++) {
+      const Param& p = ast.params[paramsFrom + k];
+      if (types.isBasic(p.ty, Basic::Void)) { good = err("a parameter cannot have type void"); break; }
+      // [basic.scope.scope]/4: two parameters of one clause do not have one name
+      for (u32 q = k + 1; good && p.name.n > 0 && q < paramsN; q++)
+        if (ast.params[paramsFrom + q].name == p.name) good = err("redeclaration of a name");
+      if (!good) break;
+      // an unnamed parameter is an object without a name in the scope, a variable keyed by its
+      // function and position ([dcl.fct]/20); a named one by the event of its declaration
+      lookup::VarId id;
+      if (p.name.n > 0 && p.id == NONE) good = err("internal: a parameter without the event of its declaration");
+      else if (p.name.n > 0) good = declare(p.id, NONE, p.name, p.c, p.ty, false, lookup::VarKey::mkLocal(lookup::EventId{p.id}), id);
+      else id = declareVar(lookup::VarKey::mkParam(fn, k));
+      if (good) prog.params.push(TParam{id, p.ty});
+    }
+    Vec<TInit> inits;
+    if (good && ctor) good = ctorInitsOf(ci, memInitsFrom, memInitsN, inits);
+    if (good) {
+      tf.initFrom = prog.inits.n;
+      tf.initN = inits.n;
+      for (u32 i = 0; i < inits.n; i++) prog.inits.push(inits[i]);
+    }
+    free(inits.p);
+    Vec<u32> body;
+    if (good) good = stmts(bodyFrom, bodyN, body);
+    popScope(savedScope);
+    retTy = savedRet;
+    loops = savedLoops;
+    breakable = savedBreakable;
+    initSinceSwitch = savedInit;
+    inSwitch = savedInSwitch;
+    switchTy = savedSwitchTy;
+    switchEnum = savedSwitchEnum;
+    inReturn = savedInReturn;
+    unevaluated = savedUneval;
+    incomplete = savedIncomplete;
+    hasThis = savedHasThis;
+    thisCls = savedThisCls;
+    thisConst = savedThisConst;
+    access.n = savedAccess;
+    level = savedLevel;
+    if (good) {
+      tf.bodyFrom = prog.lists.n;
+      tf.bodyN = body.n;
+      for (u32 k = 0; k < body.n; k++) prog.lists.push(body[k]);
+      prog.funs.push(tf);
+      defined.push(fn);
+    }
+    free(body.p);
+    return good;
+  }
+
+  // The member functions class `d` and the classes nested in it define in their
+  // member-specifications, elaborated once the outermost class is complete
+  // ([class.mem.general]/10).
+  bool elabClassMethods(const ClassDef& d, u32 fuel = 100000) {
+    if (fuel == 0) return err("classes nested too deeply");
+    for (u32 k = 0; k < d.methodsN; k++) {
+      const MethodDef& m = ast.methods[d.methodsFrom + k];
+      if (m.hasBody && !elabMethod(d.id, m.name, m.ret, m.paramsFrom, m.paramsN, m.c, m.bodyFrom, m.bodyN, m.line,
+                                   m.ctor, m.memInitsFrom, m.memInitsN, m.dtor, m.isStatic, m.rq, m.bodyPoint))
+        return false;
+    }
+    for (u32 k = 0; k < d.nestedN; k++) {
+      const NestedDef& nd = ast.nested[d.nestedFrom + k];
+      if (nd.isClass && !elabClassMethods(ast.classes[nd.index], fuel - 1)) return false;
+    }
+    return true;
+  }
+
+  // The default member initializers of class `d` and of the classes nested in it, in
+  // declaration order with a nested class's at its place among the members: complete-class
+  // contexts of every class enclosing them ([class.mem.general]/10), elaborated once the
+  // outermost is complete. A default member initializer used before it is elaborated is
+  // ill-formed (dmiInits, policy for CWG 2335). Mirrors elabDmis in Elab.lean.
+  bool elabDmis(const ClassDef& d, u32 fuel = 100000) {
+    if (fuel == 0) return err("classes nested too deeply");
+    u32 total = d.n + d.staticsN + d.unnamedN, ni = 0, mi = 0;
+    for (u32 k = 0;; k++) {
+      while (ni < d.nestedN && ast.nested[d.nestedFrom + ni].pos <= k) {
+        const NestedDef& nd = ast.nested[d.nestedFrom + ni++];
+        if (nd.isClass && !elabDmis(ast.classes[nd.index], fuel - 1)) return false;
+      }
+      if (k == total) break;
+      if (mi < d.n && ast.members[d.from + mi].order == k) {
+        const MemberDecl& m = ast.members[d.from + mi];
+        // the base class subobject is member 0
+        if (m.init != NONE && !elabDmi(d.id, mi + (d.base.v != NONE ? 1 : 0), m)) return false;
+        mi++;
+      }
+    }
+    return true;
+  }
+
+  // A class-specifier and what is elaborated once it is complete. A nested class defined outside
+  // the class it is a member of is in that class's scope ([basic.scope.class]/1), with its access
+  // ([class.access.nest]/1).
+  bool elabClassFull(const ClassDef& d) {
+    u32 savedScope = scope, savedAccess = access.n;
+    if (d.outer.v != NONE) pushInClass(d.outer);
+    bool good = elabClass(d);
+    popScope(savedScope);
+    access.n = savedAccess;
+    return good && elabDmis(d) && elabClassMethods(d);
+  }
+
+  // The value of a case label: a converted constant expression of the adjusted type of the
+  // switch condition ([stmt.switch]/2), so it must fit that type.
+  bool caseValue(Basic p, u32 e, u64& out) {
+    R r;
+    u32 ev;
+    Basic eb;
+    u64 v;
+    if (!expr(e, r)) return false;
+    if (switchEnum) {
+      // for a condition of scoped enumeration type the constant has that type, unconverted
+      R pr = rvalue(r);
+      if (enumOf(pr.ty) != switchEnum) return err("the case value does not have the type of the switch condition");
+      ev = pr.e;
+      eb = p;
+    } else if (!asInt(r, ev, eb)) {
+      return false;
+    }
+    if (!constEval(ev, v)) return err("a case label must be a constant expression");
+    if (!represents(p, eb, v)) return err("the case value does not fit the type of the switch condition");
+    out = convertBits(t, p, v);
+    return true;
+  }
+
+  // Declares a variable or a parameter, the declaration with event `eid` and key `key`: the variable
+  // of the table whose key it has, or else a new one (MODEL.md 3), decided before its ID is stored;
+  // `prior` is what the innermost lookup found of its name before it (a `refs` index, or NONE).
+  // Mirrors declare in Elab.lean.
+  bool declare(u32 eid, u32 prior, Str name, bool c, TypeId ty, bool global, const lookup::VarKey& key,
+               lookup::VarId& id) {
+    // [basic.scope.scope]/4: a second declaration of a name in a scope conflicts, except that a
+    // variable may hide an enumeration's name (/2)
+    bool conflicts = false;
+    if (prior != NONE) {
+      const Ref& r = ast.refs[prior];
+      for (u32 i = 0; i < r.n; i++)
+        if (const VarInfo* v = entity(ast.ids[r.from + i])) conflicts |= !v->isType;
+      // [basic.scope.block]/2: nor with a declaration of the parent scope of the substatement of a
+      // `for` statement, its init-statement's, or of a function body, the parameters
+      if (conflicts && r.parent && guarded == scope) return err("redeclaration of a name of the init-statement");
+    }
+    if (conflicts) return err("redeclaration of a name");
+    id = declareVar(key);
+    VarInfo v{name, id, c, ty, global, scope};
+    v.level = level;
+    bind(eid, v);
+    return true;
+  }
+
+  u32 scalarCount(TypeId ty) const { return prog.layouts.cellCount(types, ty); }
+
+  // Whether a string literal of kind `k` may initialize an array of `b` ([dcl.init.string]/1).
+  static bool strInitOk(Basic b, lex::CharKind k) {
+    switch (k) {
+      case lex::CharKind::Ordinary: return b == Basic::Char || b == Basic::SChar || b == Basic::UChar;
+      case lex::CharKind::Utf8: return b == Basic::Char8 || b == Basic::Char || b == Basic::UChar;
+      case lex::CharKind::Utf16: return b == Basic::Char16;
+      case lex::CharKind::Utf32: return b == Basic::Char32;
+      case lex::CharKind::Wide: return b == Basic::WChar;
+    }
+    return false;
+  }
+  static Basic strKindBasic(lex::CharKind k) {
+    return k == lex::CharKind::Ordinary ? Basic::Char
+           : k == lex::CharKind::Wide ? Basic::WChar
+           : k == lex::CharKind::Utf8 ? Basic::Char8
+           : k == lex::CharKind::Utf16 ? Basic::Char16 : Basic::Char32;
+  }
+  // The string literal that initializes an array of `et` as a whole, if the clause is one.
+  const lex::StrLit* strFor(TypeId et, u32 clause) const {
+    const Init& c = ast.inits[clause];
+    if (c.isList || c.isDesig || types[et].kind != TyKind::Basic || ast.exprs[c.e].kind != EKind::String) return nullptr;
+    const lex::StrLit& s = toks[ast.exprs[c.e].tok].strLit;
+    return strInitOk(basicOf(et), s.kind) ? &s : nullptr;
+  }
+
+  // Whether converting `r` to `to` is a narrowing conversion ([dcl.init.list]/7). A source
+  // that is not a constant expression narrows unless every value of its type converts exactly.
+  bool narrowing(TypeId to, R r) {
+    if (noNarrowing) return false;
+    R p = rvalue(r);
+    bool nonConstant = !dialect.narrowingNonConstant;
+    if (types.isBasic(to, Basic::Bool) && isPtr(p.ty)) return nonConstant;
+    if (types[to].kind != TyKind::Basic) return false;
+    Basic tb = basicOf(to);
+    u64 v;
+    if (isFloatTy(p.ty)) {
+      Basic fb = basicOf(p.ty);
+      // from a floating-point type to an integer type, even from a constant
+      if (isInteger(tb)) return constEval(p.e, v) || nonConstant;
+      // to a floating-point type of lower rank, unless the result of the conversion is a
+      // constant expression whose value is finite, or the values before and after are both
+      // not finite: with rounding to nearest, unless a finite value becomes infinite
+      if (isFloating(tb) && floatRank(tb) < floatRank(fb)) {
+        if (!constEval(p.e, v)) return nonConstant;
+        FloatFormat src = formatOf(t, fb), dst = formatOf(t, tb);
+        return isFiniteFloat(src, v) && !isFiniteFloat(dst, convertFloat(src, dst, v));
+      }
+      return false;
+    }
+    // from an integer type or an unscoped enumeration type
+    u32 e;
+    Basic fb;
+    if (!intValue(p, false, e, fb)) return false;
+    if (isFloating(tb)) {
+      // to a floating-point type, unless the source is a constant expression whose value the
+      // conversion keeps (every integer is in the range, [basic.fundamental]/13)
+      if (!constEval(e, v)) return nonConstant;
+      return !intRoundTrips(t, formatOf(t, tb), fb, v);
+    }
+    if (!isInteger(tb)) return false;
+    if (allFit(t, tb, fb)) return false;
+    // [dcl.init.list]/7.4: nor from a bit-field narrower than its type whose values the target
+    // type can all represent
+    if (p.bit != NONE && p.bit < bitsOf(t, fb)) {
+      u32 w = p.bit, tw = bitsOf(t, tb);
+      bool ts = isSignedBasic(t, tb);
+      bool fits = tb == Basic::Bool ? !isSignedBasic(t, fb) && w <= 1
+                  : isSignedBasic(t, fb) ? ts && w <= tw : (ts ? w < tw : w <= tw);
+      if (fits) return false;
+    }
+    if (!constEval(e, v)) return nonConstant;
+    return !represents(tb, fb, v);
+  }
+
+  // A scalar initialized from one expression of a braced list; `direct` for `T x{e}`.
+  // The initializations the default member initializers make in default-initializing the
+  // subobject at `path` (of type `ty`) of an object, in declaration order: those of its
+  // members and, for members without one, of their own subobjects ([class.base.init]/9,
+  // [class.default.ctor]/4). Scalars without one are left alone: indeterminate after
+  // default-initialization, zero where the object was zero-initialized first.
+  // With `copyList` the object is copy-initialized from {} ([dcl.init.aggr]/6), where an
+  // explicit default constructor is ill-formed ([over.match.ctor]/1).
+  bool dmiInits(TypeId ty, const Path& path, Vec<TInit>& out, bool copyList = false) {
+    if (isArray(ty)) {
+      u32 before = out.n;
+      if (!dmiInits(types[ty].inner, path.with(0), out, copyList)) return false;
+      if (out.n == before) return true;
+      for (u32 i = 1; i < types[ty].bound; i++)
+        if (!dmiInits(types[ty].inner, path.with(i), out, copyList)) return false;
+      return true;
+    }
+    const ClassInfo* ci = clsOf(ty);
+    if (!ci) return true;
+    const ClassInfo c = *ci;
+    // an aggregate copy-initialized from {} copy-initializes its members from {}
+    if (!c.userCtors) return members(c, path, out, copyList && c.aggregate);
+    // default-initialization calls the default constructor, selected by overload resolution
+    // with no arguments ([dcl.init.general]/7, [over.match.ctor]/1)
+    u32 k;
+    if (!defaultCtor(c, k)) return false;
+    if (copyList && ctorAt(c, k).explicit_) return err("copy-list-initialization selects an explicit constructor");
+    if (ctorAt(c, k).inlined) return members(c, path, out);
+    out.push(at(path, ctorCall(c.id, ctorAt(c, k).fn, nullptr, 0)));
+    return true;
+  }
+  // The members of the object of class `ci` at `path`, initialized by its implicitly declared
+  // or defaulted default constructor ([class.default.ctor]/4, [class.base.init]/9).
+  bool members(const ClassInfo& c, const Path& path, Vec<TInit>& out, bool copyList = false) {
+    // the implicitly defined default constructor is a member of its class; aggregate
+    // initialization happens where it is ([dcl.init.aggr]/1, note)
+    u32 savedAccess = access.n;
+    if (!copyList) pushMemberCtx(c.id);
+    bool good = membersIn(c, path, out, copyList);
+    access.n = savedAccess;
+    return good;
+  }
+  bool membersIn(const ClassInfo& c, const Path& path, Vec<TInit>& out, bool copyList) {
+    // [class.base.init]/9: a variant member without a default member initializer is not
+    // initialized; with `copyList`, a union whose members have none copy-initializes its first
+    // from {} ([dcl.init.aggr]/6)
+    if (c.isUnion) {
+      for (u32 k = 0; k < c.n; k++)
+        if (mem(c, k).hasInit) return memberDefault(c, path, k, out, copyList);
+      return copyList && c.n > 0 ? memberDefault(c, path, 0, out, copyList) : true;
+    }
+    for (u32 k = 0; k < c.n; k++)
+      if (!memberDefault(c, path, k, out, copyList)) return false;
+    return true;
+  }
+  // The default constructor of a class: the one constructor without parameters, which must not
+  // be deleted ([dcl.fct.def.delete]/2) and must be accessible ([class.access.general]/1).
+  bool defaultCtor(const ClassInfo& c, u32& k) {
+    u32 count = 0;
+    for (u32 i = 0; i < c.cN; i++)
+      if (ctorAt(c, i).paramsN == 0) { k = i; count++; }
+    if (count == 0) return err("the class has no default constructor");
+    if (count > 1) return err("the class has several default constructors");
+    if (ctorAt(c, k).deleted) return err("the default constructor of the class is deleted");
+    if (!specialOk(c.id, ctorAt(c, k).access)) return err("the default constructor of the class is private or protected");
+    return true;
+  }
+  // Member `k` of the object of class `ci` at `path`, without an initializer of its own: from
+  // its default member initializer if it has one ([dcl.init.aggr]/6, [class.base.init]/9),
+  // else as dmiInits says.
+  bool memberDefault(const ClassInfo& ci, const Path& path, u32 k, Vec<TInit>& out, bool copyList = false) {
+    const MemberInfo m = mem(ci, k);
+    if (m.dmiTemp) return err("a default member initializer that binds a reference member to a temporary is used");
+    if (!m.hasInit && m.base && !copyList) {
+      // a constructor of the class initializes its base class subobject
+      ClassId sb = subBase, sd = subDerived;
+      subBase = ci.base;
+      subDerived = ci.id;
+      bool good = dmiInits(m.ty, path.with(k), out, copyList);
+      subBase = sb;
+      subDerived = sd;
+      return good;
+    }
+    if (!m.hasInit) return dmiInits(m.ty, path.with(k), out, copyList);
+    // [class.mem.general]/12: the default member initializers of a class are not used before
+    // the class has them all (policy for CWG 2335)
+    if (!m.dmiDone) return err("a default member initializer is used before the end of its class");
+    Path mp = path.with(k);
+    for (u32 i = 0; i < m.dmiN; i++) {
+      const TInit in = dmis[m.dmiFrom + i];
+      const TExpr x = prog.exprs[in.e];
+      Path base = x.kind == TK::InThis ? mp.then(prog.paths.p + x.argsFrom, x.argsN) : path;
+      u32 e = inThis(base, x.kind == TK::InThis ? x.a : in.e);
+      out.push(at(mp.then(prog.paths.p + in.pathFrom, in.pathN), e));
+    }
+    return true;
+  }
+  u32 inThis(const Path& path, u32 e) {
+    u32 r = un(TK::InThis, e);
+    if (path.overflow) pathOverflow = true;
+    prog.exprs[r].argsFrom = prog.paths.n;
+    prog.exprs[r].argsN = path.n;
+    for (u32 i = 0; i < path.n; i++) prog.paths.push(path.p[i]);
+    return r;
+  }
+
+  bool initScalar(TypeId ty, const Path& path, u32 e, bool direct, Vec<TInit>& out) {
+    R r;
+    u32 v;
+    if (!expr(e, r)) return false;
+    // [dcl.init.list]/3: an enumeration with a fixed underlying type is direct-list-initialized
+    // from one integer that converts to that type without narrowing
+    const EnumInfo* en = enumOf(ty);
+    R p = rvalue(r);
+    if (en && direct && en->fixed && isIntTy(p.ty)) {
+      if (narrowing(types.basic(en->underlying), r)) return err("narrowing conversion in a braced initializer");
+      out.push(at(path, enumConv(*en, basicOf(p.ty), p.e)));
+      return true;
+    }
+    if (!(direct ? convertDirect(ty, r, v) : convertTo(ty, r, v))) return false;
+    // [dcl.init.list]/3; for an element of an aggregate see MODEL.md section 14
+    if (narrowing(ty, r)) return err("narrowing conversion in a braced initializer");
+    out.push(at(path, v));
+    return true;
+  }
+
+  // [dcl.init.string]: successive characters initialize the elements; there shall not be
+  // more initializers than elements (/2); the rest is zero (/3).
+  bool initString(Basic b, u32 n, const Path& path, const lex::StrLit& s, Vec<TInit>& out) {
+    if (s.units.n > n) return err("the string literal is longer than the array");
+    Basic from = strKindBasic(s.kind);
+    for (u32 i = 0; i < s.units.n; i++)
+      out.push(at(path.with(i), intLit(b, convertBits(t, b, convertBits(t, from, s.units[i])))));
+    return true;
+  }
+
+  const u32* kids(const Init& c) const { return ast.initKids.p + c.from; }
+  bool isScalarTy(TypeId ty) const { return !isArray(ty) && !isClass(ty); }
+  // A list of one clause that is an expression.
+  bool singleExpr(const Init& in) const {
+    return in.isList && in.n == 1 && !ast.inits[kids(in)[0]].isList && !ast.inits[kids(in)[0]].isDesig;
+  }
+
+  // The zero value of a scalar type ([dcl.init.general]/5).
+  u32 zeroValue(TypeId ty) {
+    const Type x = types[ty];
+    if (x.kind == TyKind::Basic) {
+      if (isFloating(x.basic)) {
+        u32 e = mk(TK::FloatLit);
+        prog.exprs[e].basic = x.basic;
+        prog.exprs[e].value = 0;
+        return e;
+      }
+      if (x.basic == Basic::NullptrT) return mk(TK::NullPtr);
+      return intLit(x.basic, 0);
+    }
+    if (x.kind == TyKind::Enum) {
+      const EnumInfo* i = enumOf(ty);
+      return intLit(i ? i->underlying : Basic::Int, 0);
+    }
+    if (x.kind == TyKind::MemPtr) return memNull();
+    return mk(TK::NullPtr);
+  }
+  // A prvalue of class type, zero-initialized, then given the values (by relative path).
+  u32 build(TypeId ty, const TInit* inits, u32 n) {
+    u32 e = mk(TK::Build);
+    prog.exprs[e].value = ty;
+    prog.exprs[e].argsFrom = prog.inits.n;
+    prog.exprs[e].argsN = n;
+    for (u32 i = 0; i < n; i++) prog.inits.push(inits[i]);
+    return e;
+  }
+
+  // A braced-init-list argument, the list `list`, for a parameter of type `pt`.
+  bool listArg(TypeId pt, u32 list, u32& out) {
+    const Init& in = ast.inits[list];
+    bool ref = types[pt].kind == TyKind::Ref;
+    u32 unused;
+    // [expr.call]/7: a parameter is destroyed in the context of the calling function ([class.dtor]/14)
+    if (isClass(pt) && !dtorCheck(pt)) return false;
+    if (!ref) return listValue(pt, list, false, out);
+    TypeId t = types[pt].inner;
+    if (singleExpr(in)) {
+      R r;
+      if (!expr(ast.inits[kids(in)[0]].e, r)) return false;
+      if (refRelated(t, r.ty)) {
+        // [dcl.init.list]/3.9: a reference to a type reference-related to that of the one element
+        // is initialized from it, without narrowing
+        if (!bindRef(pt, r, RefUse::Argument, out, unused)) return false;
+        const TExpr& o = prog.exprs[out];
+        if (o.kind == TK::Addr && prog.exprs[o.a].kind == TK::Temp && narrowing(t, r))
+          return err("narrowing conversion in a braced initializer");
+        return true;
+      }
+    }
+    // [dcl.init.list]/3.10: a prvalue of the referenced type, copy-list-initialized
+    if (!types[pt].c) return err("a reference to a non-const type cannot bind to a temporary");
+    if (!dtorCheck(t)) return false;
+    u32 v;
+    if (!listValue(t, list, false, v)) return false;
+    u32 tmp = un(TK::Temp, v);
+    prog.exprs[tmp].value = t;
+    out = un(TK::Addr, tmp);
+    return true;
+  }
+
+  // An argument for a parameter of type `pt`, which it copy-initializes ([expr.call]/7).
+  // A call of the function `name` that is not a member, with the arguments `argsFrom`..: overload
+  // resolution ([over.call.func], [over.match.viable], [over.match.best]), then the conversion of
+  // the arguments and the default arguments of the other parameters. Mirrors the call of a name in
+  // elabExpr (Elab.lean).
+  bool callFree(u32 ref, u32 argsFrom, u32 m, R& out) {
+    // [over.call.func]/3: the candidates are the functions lookup finds, those of the namespace scope
+    // declared before the call
+    Vec<u32> cands;
+    for (u32 i = 0; i < funs.n; i++)
+      if (funFound(i, ref)) cands.push(i);
+    if (cands.n == 0) {
+      free(cands.p);
+      return err("the called function was not declared");
+    }
+    Vec<R> rs;
+    Vec<u32> viable;
+    Vec<overload::Ics> icss;
+    auto done = [&](bool r) {
+      free(cands.p);
+      free(rs.p);
+      free(viable.p);
+      free(icss.p);
+      return r;
+    };
+    for (u32 i = 0; i < m; i++) {
+      R r{};
+      u32 a = ast.args[argsFrom + i];
+      if (ast.exprs[a].kind != EKind::Braced && !expr(a, r)) return done(false);
+      rs.push(r);
+    }
+    // [over.match.viable]/2: as many parameters as arguments, or more with default arguments for
+    // the rest; /4: an implicit conversion sequence for each argument
+    for (u32 c = 0; c < cands.n; c++) {
+      const FunSig& sig = funs[cands[c]];
+      bool ok = sig.params.n >= m;
+      for (u32 k = m; ok && k < sig.params.n; k++) ok = sig.defaults[k] != NONE;
+      u32 from = icss.n;
+      for (u32 i = 0; ok && i < m; i++) {
+        TypeId pt = sig.params[i];
+        u32 a = ast.args[argsFrom + i];
+        overload::Ics ics;
+        bool good = ast.exprs[a].kind == EKind::Braced ? icsList(pt, ast.exprs[a].a, ok, ics)
+                    : types[pt].kind == TyKind::Ref    ? icsRef(types[pt].c, types[pt].inner, rs[i], ok, ics)
+                                                       : icsValue(pt, rs[i], nullptr, ok, ics);
+        if (!good) return done(false);
+        if (ok) icss.push(ics);
+      }
+      if (ok) viable.push(cands[c]);
+      else icss.n = from;
+    }
+    // [over.match.best.general]/2, /3: the one viable function better than every other
+    u32 w = overload::best(viable.n, [&](u32 i, u32 j) { return overload::betterFunction(types, icss.p + i * m, icss.p + j * m, m); });
+    if (w == NONE) {
+      if (viable.n > 0) return done(err("the call is ambiguous"));
+      if (cands.n > 1) return done(err("no function of the name is viable for the arguments"));  // [over.match.viable]
+      const FunSig& sig = funs[cands[0]];
+      bool arity = m <= sig.params.n;
+      for (u32 k = m; arity && k < sig.params.n; k++) arity = sig.defaults[k] != NONE;
+      if (!arity) return done(err("wrong number of arguments"));
+      // the conversion of an argument says why the one candidate is not viable
+      for (u32 i = 0; i < m; i++) {
+        u32 v;
+        if (!arg(funs[cands[0]].params[i], ast.args[argsFrom + i], v)) return done(false);
+      }
+      return done(err("no implicit conversion sequence converts the arguments"));
+    }
+    u32 fi = viable[w];
+    TypeId ret = funs[fi].ret;
+    // [expr.call]/15: a prvalue result has a complete type
+    if (isClass(ret) && !complete(ret)) return done(err("the function returns an incomplete class type"));
+    // [expr.call]/7: each parameter is copy-initialized with its argument, the parameters for which
+    // there is none with their default arguments ([dcl.fct.default]/1, /9)
+    Vec<u32> vs;
+    for (u32 i = 0; i < m; i++) {
+      u32 v;
+      if (!arg(funs[fi].params[i], ast.args[argsFrom + i], v)) {
+        free(vs.p);
+        return done(false);
+      }
+      vs.push(v);
+    }
+    for (u32 k = m; k < funs[fi].params.n; k++) vs.push(funs[fi].defaults[k]);
+    u32 e = mk(TK::Call);
+    prog.exprs[e].fn = funs[fi].fn;
+    prog.exprs[e].argsFrom = prog.args.n;
+    prog.exprs[e].argsN = vs.n;
+    for (u32 i = 0; i < vs.n; i++) prog.args.push(vs[i]);
+    free(vs.p);
+    out = R{e, ret, false, false, false};
+    // [expr.call]/15: a call is an lvalue if the result type is an lvalue reference
+    if (types[ret].kind == TyKind::Ref) out = R{un(TK::Deref, e), types[ret].inner, true, types[ret].c, false};
+    return done(true);
+  }
+
+  // [over.ics.list]: the implicit conversion sequence of the braced-init-list `list` (an id in
+  // `inits`) to a parameter of type `pt` (`rv`: an rvalue reference to `pt`'s referenced type).
+  // Whether a list can initialize an aggregate is decided by trying the initialization with
+  // narrowing ignored ([over.ics.list]/8, example). Without `user` the user-defined conversion
+  // sequences are not considered ([over.best.ics.general]/4). Mirrors icsList in Elab.lean.
+  bool icsList(TypeId pt, u32 list, bool& viable, overload::Ics& ics, bool rv = false, bool user = true) {
+    viable = false;
+    ics = overload::Ics();
+    const Init in = ast.inits[list];
+    const u32* cs = kids(in);
+    u32 n = in.n;
+    bool anyDesig = false;
+    for (u32 i = 0; i < n; i++) anyDesig |= ast.inits[cs[i]].isDesig;
+    // whether the clauses can initialize an aggregate, narrowing ignored (/8, example)
+    auto aggregate = [&](ClassId x, const u32* clauses) {
+      if (!user) return true;
+      Vec<TInit> inits;
+      bool ok, saved = noNarrowing;
+      noNarrowing = true;
+      bool good = viableOr([&] { return initBraced(pt, Path(), clauses, n, inits); }, ok);
+      noNarrowing = saved;
+      free(inits.p);
+      if (good && ok) {
+        viable = true;
+        ics.user = overload::User::Aggregate;
+        ics.cls = x;
+        ics.s.src = pt;
+      }
+      return good;
+    };
+    const Type P = types[pt];
+    if (P.kind == TyKind::Ref) {
+      // /9, [dcl.init.list]/3.9: one element to whose type the referenced type is reference-related
+      // binds the reference ([over.ics.ref]); otherwise the reference binds a temporary
+      // copy-list-initialized from the list (/3.10), which an lvalue reference to non-const cannot
+      bool c = P.c;
+      TypeId t = P.inner;
+      auto temp = [&] {
+        if (!c && !rv) return true;
+        if (!icsList(t, list, viable, ics, false, user)) return false;
+        if (viable && ics.user != overload::User::Ambiguous) {
+          ics.s.hasRef = true;
+          ics.s.ref = overload::Binding{c, t, rv, true, false};
+        }
+        return true;
+      };
+      if (singleExpr(in)) {
+        R r;
+        if (!expr(ast.inits[cs[0]].e, r)) return false;
+        if (refRelated(t, r.ty)) return icsRef(c, t, r, viable, ics, rv);
+      }
+      return temp();
+    }
+    if (P.kind == TyKind::Class) {
+      ClassId x = P.cls;
+      const ClassInfo* cp = classById(x);
+      if (!cp) return true;
+      const ClassInfo ci = *cp;
+      // /2: a designated-initializer-list converts only to an aggregate it can initialize; the order
+      // of the designators does not matter (/2, note), so where each names a member they are tried
+      // in declaration order
+      if (anyDesig) {
+        if (!ci.aggregate) return true;
+        Vec<u32> sorted, keys;
+        bool all = true;
+        for (u32 i = 0; i < n && all; i++) {
+          const Init& c = ast.inits[cs[i]];
+          u32 key = NONE;
+          bool anon;
+          if (c.isDesig && (!designated(ci.id, c.name, key, anon) || anon)) key = NONE;
+          all = key != NONE;
+          // stable insertion by key
+          u32 at = keys.n;
+          while (at > 0 && keys[at - 1] > key) at--;
+          sorted.push(0);
+          keys.push(0);
+          for (u32 j = keys.n - 1; j > at; j--) {
+            sorted[j] = sorted[j - 1];
+            keys[j] = keys[j - 1];
+          }
+          sorted[at] = cs[i];
+          keys[at] = key;
+        }
+        bool good = aggregate(x, all ? sorted.p : cs);
+        free(sorted.p);
+        free(keys.p);
+        return good;
+      }
+      R single{};
+      bool hasSingle = false;
+      if (singleExpr(in)) {
+        R r;
+        if (!expr(ast.inits[cs[0]].e, r)) return false;
+        TypeId u = afterLvalue(r);
+        if (u == pt || baseSteps(u, pt) != NONE) {
+          single = r;
+          hasSingle = true;
+        }
+      }
+      // /3, /8
+      if (ci.aggregate) return hasSingle ? icsValue(pt, single, nullptr, viable, ics) : aggregate(x, cs);
+      // /7: the constructor that [over.match.list] chooses, with the elements as arguments
+      // (user-defined conversions allowed for them as [over.best.ics.general]/4 says); several
+      // viable, none best, give the ambiguous conversion sequence
+      auto cv = [&](TypeId p, u32 i, bool& v, overload::Ics& s) {
+        const Init& c = ast.inits[cs[i]];
+        if (c.isDesig) {
+          v = false;
+          return true;
+        }
+        if (c.isList) return icsList(p, cs[i], v, s, false, !(n == 1 && ofClass(x, p)));
+        R r;
+        return expr(c.e, r) && icsArg(p, r, v, s);
+      };
+      Choice ch;
+      bool saved = noNarrowing;
+      noNarrowing = true;
+      bool good = chooseCtor(ci, n, Ctx::ListCopy, cv, ch);
+      noNarrowing = saved;
+      if (!good) return false;
+      viable = false;
+      ics = overload::Ics();
+      if (ch.kind == Choice::None) return true;
+      if (ch.kind == Choice::Ambiguous) {
+        if (user) {
+          viable = true;
+          ics.user = overload::User::Ambiguous;
+        }
+        return true;
+      }
+      // one element of the class or of a derived class: Exact Match or Conversion rank, the subset
+      // having no initializer-list constructors
+      if (hasSingle) return icsValue(pt, single, nullptr, viable, ics);
+      if (!user) return true;
+      viable = true;
+      ics.user = overload::User::Ctor;
+      ics.cls = x;
+      ics.idx = ch.k;
+      ics.s.src = pt;
+      return true;
+    }
+    // /10: a type that is not a class, from one element that is not a list, or from {}
+    if (anyDesig) return true;
+    if (singleExpr(in)) {
+      R r;
+      return expr(ast.inits[cs[0]].e, r) && icsValue(pt, r, nullptr, viable, ics);
+    }
+    if (n == 0) {
+      viable = true;
+      ics.s.src = pt;
+    }
+    return true;
+  }
+
+  bool arg(TypeId pt, u32 a, u32& out) {
+    const Expr& x = ast.exprs[a];
+    bool ref = types[pt].kind == TyKind::Ref;
+    u32 unused;
+    if (x.kind == EKind::Braced) return listArg(pt, x.a, out);
+    // [expr.call]/7: a parameter is destroyed in the context of the calling function ([class.dtor]/14)
+    if (isClass(pt) && !dtorCheck(pt)) return false;
+    R r;
+    if (!expr(a, r)) return false;
+    return ref ? bindRef(pt, r, RefUse::Argument, out, unused) : convertTo(pt, r, out);
+  }
+
+  // Initialize the object at `path` from clause `i` on, in a list in which braces may be
+  // elided; `i` advances past the clauses used ([dcl.init.aggr]/15).
+  bool initElided(TypeId ty, const Path& path, const u32* cs, u32 n, u32& i, Vec<TInit>& out) {
+    if (i >= n) return true;
+    const Init& c = ast.inits[cs[i]];
+    if (c.isDesig) return err("a designated initializer is not allowed here");
+    if (isArray(ty)) {
+      TypeId et = types[ty].inner;
+      if (const lex::StrLit* s = strFor(et, cs[i])) {
+        i++;
+        return initString(basicOf(et), types[ty].bound, path, *s, out);
+      }
+      if (c.isList) {
+        i++;
+        return initBraced(ty, path, kids(c), c.n, out);
+      }
+      return initElems(et, types[ty].bound, path, cs, n, i, out);
+    }
+    if (types[ty].kind == TyKind::Ref) {
+      // a reference member is bound by one expression ([dcl.init.ref], [dcl.init.list]/3.9)
+      u32 e;
+      if (!c.isList) e = c.e;
+      else if (singleExpr(c)) e = ast.inits[kids(c)[0]].e;
+      else return err("a reference is initialized from one expression");
+      i++;
+      R r;
+      u32 p, unused;
+      if (!expr(e, r) || !bindRef(ty, r, RefUse::Member, p, unused)) return false;
+      out.push(at(path, p));
+      return true;
+    }
+    if (isClass(ty)) {
+      const ClassInfo* ci = clsOf(ty);
+      if (!ci) return err("the class is incomplete here");
+      if (c.isList) {
+        i++;
+        return initBraced(ty, path, kids(c), c.n, out);
+      }
+      // [dcl.init.aggr]/15: the clause appertains to the element if the element is not an
+      // aggregate or has no elements, or if the expression converts to its type; otherwise
+      // the braces are elided and the clause starts the element's own elements
+      R r;
+      if (!expr(c.e, r)) return false;
+      if (!ci->aggregate || ci->n == 0 || rvalue(r).ty == ty || baseSteps(rvalue(r).ty, ty) != NONE) {
+        i++;
+        u32 v;
+        if (!convertTo(ty, r, v)) return false;
+        out.push(at(path, v));
+        return true;
+      }
+      return initMembers(*ci, path, cs, n, i, out);
+    }
+    i++;
+    return c.isList ? initBraced(ty, path, kids(c), c.n, out) : initScalar(ty, path, c.e, false, out);
+  }
+  // The elements of an array, in order ([dcl.init.aggr]/8, /14); those without a clause are
+  // copy-initialized from {} (/6).
+  bool initElems(TypeId et, u32 count, const Path& path, const u32* cs, u32 n, u32& i, Vec<TInit>& out) {
+    for (u32 k = 0; k < count; k++) {
+      if (i >= n) {
+        if (!emptyListOk(et)) return err("an element without an initializer cannot be initialized from {}");
+        // copy-initialized from {}: value-initialized, so zero, then default member initializers
+        u32 before = out.n;
+        if (!dmiInits(et, path.with(k), out, true)) return false;
+        if (out.n == before) return true;
+        for (u32 j = k + 1; j < count; j++)
+          if (!dmiInits(et, path.with(j), out, true)) return false;
+        return true;
+      }
+      if (!initElided(et, path.with(k), cs, n, i, out)) return false;
+    }
+    return true;
+  }
+  // The members of a class aggregate, in declaration order ([dcl.init.aggr]/2, /8); those
+  // without a clause are initialized from their default member initializer, else
+  // copy-initialized from {}, which a reference cannot be (/6).
+  bool initMembers(const ClassInfo& ci, const Path& path, const u32* cs, u32 n, u32& i, Vec<TInit>& out) {
+    // [dcl.init.aggr]/21: a union has at most one explicitly initialized element, its first
+    // member when there is no designator; with no clause, /6: the member with a default member
+    // initializer, else the first, copy-initialized from {}
+    if (ci.isUnion) {
+      if (ci.n == 0) return true;
+      if (i >= n) return members(ci, path, out, true);
+      return initElided(mem(ci, 0).ty, path.with(0), cs, n, i, out);
+    }
+    for (u32 k = 0; k < ci.n; k++) {
+      TypeId mt = mem(ci, k).ty;
+      if (i >= n) {
+        for (u32 j = k; j < ci.n; j++)
+          if (!mem(ci, j).hasInit && !emptyListOk(mem(ci, j).ty))
+            return err("a member without an initializer cannot be initialized from {}");
+        for (u32 j = k; j < ci.n; j++)
+          if (!memberDefault(ci, path, j, out, true)) return false;
+        return true;
+      }
+      if (!initElided(mt, path.with(k), cs, n, i, out)) return false;
+    }
+    return true;
+  }
+  // A designated-initializer-list for the aggregate class `ci` ([dcl.init.aggr]/4): the
+  // initializer-clauses of its initializer-list, before the designated ones, each appertain to a
+  // base class subobject, so the subset allows one, for the base class itself; a designator names
+  // a non-static data member of the class, or of a base class through aggregate bases, whose
+  // associated element is the base class subobject. The base class subobject is then initialized
+  // from its clause, or copy-initialized from the designated-initializer-list of the designators
+  // associated with it (/5), not from both; its associated elements come first
+  // ([dcl.init.list]/3.1). Mirrors initDesigList in Elab.lean.
+  bool initDesigList(const ClassInfo& ci, const Path& path, const u32* cs, u32 n, Vec<TInit>& out) {
+    u32 pre = 0;
+    while (pre < n && !ast.inits[cs[pre]].isDesig) pre++;
+    // [dcl.init.general]/1: designated-initializer-list
+    for (u32 i = pre; i < n; i++)
+      if (!ast.inits[cs[i]].isDesig) return err("an initializer-clause without a designator follows a designator");
+    if (ci.base.v == NONE) {
+      if (pre > 0) return err("an initializer-clause without a designator appertains to no base class");
+      return initDesig(ci, path, cs, n, out, 0);
+    }
+    const ClassInfo* found = classById(ci.base);
+    if (!found) return err("internal: the base class");
+    const ClassInfo bi = *found;
+    // [dcl.init.aggr]/3.1: a designator whose lookup set in the class is not in the class's own
+    // scope names a member of a base class ([class.member.lookup]/5)
+    auto inBase = [&](u32 i) {
+      const Init& c = ast.inits[cs[i]];
+      MemberFound mf;
+      return c.isDesig && !(lookupMember(ci.id, c.name, mf) && mf.decl == ci.id);
+    };
+    u32 b = pre;
+    while (b < n && inBase(b)) b++;
+    for (u32 i = b; i < n; i++)
+      if (inBase(i)) return err("a designator of a member of the base class follows one of a member of the class");
+    TypeId bt = types.classT(ci.base);
+    if (pre > 1) return err("more initializer-clauses without a designator than base classes");
+    if (pre == 1 && b > pre) return err("the base class subobject is initialized both by an initializer-clause and by designators");
+    if (pre == 0 && b == 0) {
+      if (!memberDefault(ci, path, 0, out, true)) return false;
+    } else if (pre == 0) {
+      if (!initBraced(bt, path.with(0), cs, b, out)) return false;
+    } else {
+      // the clause appertains to the base class subobject itself (/15)
+      const Init& c = ast.inits[cs[0]];
+      if (!c.isList) {
+        R r;
+        if (!expr(c.e, r)) return false;
+        if (bi.aggregate && bi.n > 0 && rvalue(r).ty != bt && baseSteps(rvalue(r).ty, bt) == NONE)
+          return err("the initializer-clause appertains to a member of the base class, not to a base class subobject");
+      }
+      u32 i = 0;
+      if (!initElided(bt, path.with(0), cs, 1, i, out)) return false;
+    }
+    return initDesig(ci, path, cs + b, n - b, out, 1);
+  }
+  // The designated clauses for the members of class `ci` from `next` on ([dcl.init.aggr]/4, /5).
+  bool initDesig(const ClassInfo& ci, const Path& path, const u32* cs, u32 n, Vec<TInit>& out, u32 next) {
+    auto omittedOk = [&](u32 upto) {
+      for (u32 j = next; j < upto; j++)
+        if (!mem(ci, j).hasInit && !emptyListOk(mem(ci, j).ty)) return false;
+      return true;
+    };
+    // the members a designator skips, from their default member initializers or from {}
+    auto omitted = [&](u32 upto) {
+      for (u32 j = next; j < upto; j++)
+        if (!memberDefault(ci, path, j, out, true)) return false;
+      return true;
+    };
+    for (u32 i = 0; i < n; i++) {
+      const Init& c = ast.inits[cs[i]];
+      if (!c.isDesig) return err("an initializer-clause without a designator appertains to no base class");
+      // [dcl.init.aggr]/3.1: the lookup set of the identifier in the class
+      u32 k;
+      bool au;
+      if (!designated(ci.id, c.name, k, au)) return err("no member of that name");
+      // [dcl.init.list]/3.1: designators in non-decreasing element order;
+      // [dcl.init.general]/20: no identifier twice
+      if (k < next) return err("a designator is out of order or repeated");
+      if (au) {
+        // [dcl.init.aggr]/5: a member of an anonymous union member makes that member the
+        // explicitly initialized element, initialized by the designated-initializer-list {D}
+        if (!omittedOk(k)) return err("a member without an initializer cannot be initialized from {}");
+        if (!omitted(k)) return false;
+        u32 one = cs[i];
+        if (!initBraced(mem(ci, k).ty, path.with(k), &one, 1, out)) return false;
+        next = k + 1;
+        continue;
+      }
+      if (ci.isUnion) {
+        // [dcl.init.aggr]/21: at most one explicitly initialized element of a union; a member
+        // other than the first is not zeroed with the union ([dcl.init.general]/6), so what its
+        // clause leaves is value-initialized here
+        if (i > 0) return err("a union is initialized by more than one designator");
+        if (k > 0 && !isScalarTy(mem(ci, k).ty)) {
+          u32 z = mk(TK::Zero);
+          prog.exprs[z].value = mem(ci, k).ty;
+          out.push(at(path.with(k), z));
+        }
+      } else {
+        if (!omittedOk(k)) return err("a member without an initializer cannot be initialized from {}");
+        if (!omitted(k)) return false;
+      }
+      if (!initDesignated(mem(ci, k).ty, path.with(k), c.e, out)) return false;
+      next = k + 1;
+    }
+    // a union's members other than the one designated are not initialized ([dcl.init.aggr]/6)
+    if (ci.isUnion) return true;
+    if (!omittedOk(ci.n)) return err("a member without an initializer cannot be initialized from {}");
+    return omitted(ci.n);
+  }
+  // A member named by a designator, initialized with its brace-or-equal-initializer
+  // ([dcl.init.aggr]/5): `= e` copy-initializes it, with no brace elision, and narrowing is
+  // ill-formed; a braced list list-initializes it.
+  bool initDesignated(TypeId ty, const Path& path, u32 initId, Vec<TInit>& out) {
+    const Init& c = ast.inits[initId];
+    auto elided = [&] {
+      u32 i = 0;
+      return initElided(ty, path, &initId, 1, i, out);
+    };
+    if (c.isDesig) return err("a designator names a direct member only");
+    if (c.isList) return types[ty].kind == TyKind::Ref ? elided() : initBraced(ty, path, kids(c), c.n, out);
+    if (isArray(ty)) {
+      TypeId et = types[ty].inner;
+      if (const lex::StrLit* s = strFor(et, initId)) return initString(basicOf(et), types[ty].bound, path, *s, out);
+      if (dialect.designatedElision) return elided();
+      return err("an array member is initialized by a braced list or a string literal");
+    }
+    if (isClass(ty)) {
+      R r;
+      if (!expr(c.e, r)) return false;
+      if (dialect.designatedElision && rvalue(r).ty != ty) return elided();
+      u32 v;
+      if (!convertTo(ty, r, v)) return false;
+      out.push(at(path, v));
+      return true;
+    }
+    return elided();
+  }
+  // [dcl.init.aggr]/10: aggregate initialization potentially invokes the destructor of each element
+  // of the aggregate `ci`, its anonymous union members excepted ([class.dtor]/14).
+  bool elementDtors(const ClassInfo& ci) {
+    for (u32 k = 0; k < ci.n; k++)
+      if (!mem(ci, k).anon && !dtorCheck(mem(ci, k).ty)) return false;
+    return true;
+  }
+  // The object at `path` list-initialized from the clauses of a braced-init-list
+  // ([dcl.init.list]/3). What the clauses do not initialize is value-initialized, which the
+  // zeroing of the object provides ([dcl.init.aggr]/6, [dcl.init.general]/8).
+  bool initBraced(TypeId ty, const Path& path, const u32* cs, u32 n, Vec<TInit>& out, bool direct = false) {
+    bool desig = false;
+    for (u32 i = 0; i < n; i++) desig |= ast.inits[cs[i]].isDesig;
+    if (isClass(ty)) {
+      const ClassInfo* ci = clsOf(ty);
+      if (!ci) return err("the class is incomplete here");
+      if (desig) {
+        // [dcl.init.list]/3.1
+        if (!ci->aggregate) return err("designated initializers need an aggregate class");
+        // [dcl.init.aggr]/10: the destructor of each element, from here
+        if (!elementDtors(*ci)) return false;
+        return initDesigList(*ci, path, cs, n, out);
+      }
+      if (n == 1 && !ast.inits[cs[0]].isList) {
+        // [dcl.init.list]/3.2: an element of the same class, or for an aggregate of a derived
+        // class, initializes the object; for a class that is not an aggregate this is its copy
+        // constructor (/3.7)
+        R r;
+        if (!expr(ast.inits[cs[0]].e, r)) return false;
+        if (rvalue(r).ty == ty || (ci->aggregate && baseSteps(rvalue(r).ty, ty) != NONE)) {
+          u32 v;
+          if (!(direct ? convertDirect(ty, r, v) : convertTo(ty, r, v))) return false;
+          out.push(at(path, v));
+          return true;
+        }
+      }
+      if (ci->aggregate) {
+        // [dcl.init.list]/3.4; [dcl.init.aggr]/10: the destructor of each element, from here
+        if (!elementDtors(*ci)) return false;
+        // [dcl.init.aggr]/15: every clause must appertain to an element
+        u32 i = 0;
+        if (!initMembers(*ci, path, cs, n, i, out)) return false;
+        return i == n || err("too many initializers for the class");
+      }
+      // [dcl.init.list]/3.5: value-initialization ([dcl.init.general]/9)
+      if (n == 0 && !ci->defaultDeleted) return dmiInits(ty, path, out, !direct);
+      // [dcl.init.list]/3.7: the constructors, with the elements as arguments
+      return classArgs(*ci, cs, n, direct ? Ctx::ListDirect : Ctx::ListCopy, path, out);
+    }
+    if (desig) return err("designated initializers need an aggregate class");  // [dcl.init.list]/3.1
+    if (isArray(ty)) {
+      TypeId et = types[ty].inner;
+      if (n == 1)
+        if (const lex::StrLit* s = strFor(et, cs[0])) return initString(basicOf(et), types[ty].bound, path, *s, out);
+      u32 i = 0;
+      if (!initElems(et, types[ty].bound, path, cs, n, i, out)) return false;
+      // [dcl.init.aggr]/15: every clause must appertain to an element
+      return i == n || err("too many initializers for the array");
+    }
+    if (n == 0) return true;
+    if (n > 1) return err("too many initializers for a scalar");
+    const Init& c = ast.inits[cs[0]];
+    if (!c.isList) return initScalar(ty, path, c.e, false, out);
+    if (dialect.scalarBraces) return initBraced(ty, path, kids(c), c.n, out);
+    return err("braces around the initializer of a scalar are nested");
+  }
+  // The value of a prvalue of type `ty` list-initialized from the list `list`:
+  // copy-list-initialization, or direct with `direct` ([dcl.init.list]/3).
+  bool listValue(TypeId ty, u32 list, bool direct, u32& out) {
+    const Init& in = ast.inits[list];
+    Vec<TInit> v;
+    bool good;
+    if (isClass(ty)) {
+      good = initBraced(ty, Path(), kids(in), in.n, v, direct);
+      // a constructor or a copy initializes the object itself
+      if (good) out = v.n == 1 && v[0].pathN == 0 ? v[0].e : build(ty, v.p, v.n);
+    } else if (isArray(ty) || types[ty].kind == TyKind::Ref || types.isBasic(ty, Basic::Void) ||
+               types[ty].kind == TyKind::Func) {
+      good = err("this list-initialization is not in the reference yet");
+    } else {
+      good = singleExpr(in) ? initScalar(ty, Path(), ast.inits[kids(in)[0]].e, direct, v)
+                            : initBraced(ty, Path(), kids(in), in.n, v);
+      if (good) out = v.n == 0 ? zeroValue(ty) : v[0].e;
+    }
+    free(v.p);
+    return good;
+  }
+
+  // The type of a variable declared with an omitted array bound, from its initializer.
+  bool completeBound(const VarDecl& d, TypeId& ty) {
+    // [basic.def]/5: an object shall not be defined with an incomplete type
+    if (d.init == NONE) return err("the array needs a bound or an initializer");
+    const Type a = types[d.ty];
+    const Init& in = ast.inits[d.init];
+    u32 single = !in.isList ? d.init : in.n == 1 ? kids(in)[0] : NONE;
+    const lex::StrLit* s = single == NONE ? nullptr : strFor(a.inner, single);
+    u32 count = 0;
+    if (s) {
+      count = s->units.n;  // [dcl.init.string]/1
+    } else if (!in.isList) {
+      return err("an array needs a braced initializer or a string literal");
+    } else if (in.n == 0) {
+      // [dcl.init.aggr]/11: not an empty braced-init-list
+      if (!dialect.zeroLengthArray) return err("an array without a bound cannot be initialized with {}");
+    } else {
+      // [dcl.init.aggr]/11, /15: the number of elements the clauses initialize, which depends
+      // on the types of expressions where an element is of class type
+      for (u32 i = 0; i < in.n; count++) {
+        u32 before = i;
+        Vec<TInit> scratch;
+        bool good = initElided(a.inner, Path(), kids(in), in.n, i, scratch);
+        free(scratch.p);
+        if (!good) return false;
+        if (i == before) break;   // an element that uses no clause (an array of no elements)
+      }
+    }
+    ty = types.array(a.c, a.inner, count);
+    return true;
+  }
+
+  // The temporary of which a glvalue designates a subobject, through class member access and
+  // subscripts of an array operand ([class.temporary]/6).
+  bool rootTemp(u32 e, TypeId& ty, u32& v) const {
+    const TExpr& x = prog.exprs[e];
+    switch (x.kind) {
+      case TK::Temp: ty = static_cast<TypeId>(x.value); v = x.a; return true;
+      case TK::Member: case TK::Base: return rootTemp(x.a, ty, v);
+      case TK::Deref: {
+        const TExpr& ix = prog.exprs[x.a];
+        if (ix.kind != TK::Index || ix.flag || prog.exprs[ix.a].kind != TK::Decay) return false;
+        return rootTemp(prog.exprs[ix.a].a, ty, v);
+      }
+      default: return false;
+    }
+  }
+  // The same glvalue with that temporary replaced by `var`.
+  u32 rewriteRoot(u32 e, u32 var) {
+    const TExpr x = prog.exprs[e];
+    switch (x.kind) {
+      case TK::Temp: return var;
+      case TK::Member: case TK::Base: {
+        u32 a = rewriteRoot(x.a, var);
+        u32 r = mk(x.kind);
+        prog.exprs[r] = x;
+        prog.exprs[r].a = a;
+        return r;
+      }
+      case TK::Deref: {
+        const TExpr ix = prog.exprs[x.a];
+        const TExpr dc = prog.exprs[ix.a];
+        u32 inner = rewriteRoot(dc.a, var);
+        u32 d = mk(TK::Decay);
+        prog.exprs[d] = dc;
+        prog.exprs[d].a = inner;
+        u32 i = mk(TK::Index);
+        prog.exprs[i] = ix;
+        prog.exprs[i].a = d;
+        u32 r = mk(TK::Deref);
+        prog.exprs[r] = x;
+        prog.exprs[r].a = i;
+        return r;
+      }
+      default: return e;
+    }
+  }
+
+  // The temporary a reference variable binds, whose lifetime the reference extends ([class.temporary]/6).
+  struct HiddenVar {
+    lookup::TempId id;
+    TypeId ty = 0;
+    u32 initFrom = 0;
+  };
+
+  // A reference variable ([dcl.init.ref]/3, [dcl.init.list]/3).
+  bool refVar(const VarDecl& d, bool global, TypeId ty, u32& initFrom, u32& initN, HiddenVar& tmp) {
+    bool c = types[ty].c;
+    TypeId to = types[ty].inner;
+    u32 p = NONE, v = NONE;
+    if (d.init == NONE) return err("a reference needs an initializer");
+    const Init& in = ast.inits[d.init];
+    TypeId tmpTy = to;
+    u32 boundTo = NONE;   // a glvalue whose temporary the reference extends, or NONE
+    if (!in.isList || singleExpr(in)) {
+      R r;
+      if (!expr(in.isList ? ast.inits[kids(in)[0]].e : in.e, r)) return false;
+      // [dcl.init.ref]/5: to the base class subobject, of a temporary materialized from a prvalue
+      if (r.bit == NONE && (c || !r.c || (!r.lvalue && !r.xv)) && !asBase(to, r)) return false;
+      if (!bindRef(ty, r, RefUse::Variable, p, v)) return false;
+      if (in.isList && !d.paren && v != NONE && narrowing(to, r)) return err("narrowing conversion in a braced initializer");
+      if (v == NONE && r.xv) {
+        // [class.temporary]/6: the temporary of which the reference binds a subobject persists
+        // for the lifetime of the reference
+        if (!rootTemp(r.e, tmpTy, v)) return err("extending the lifetime of this temporary is not in the reference yet");
+        boundTo = r.e;
+      }
+    } else {
+      if (d.paren) return err("a reference is initialized from one expression");
+      // [dcl.init.list]/3.10: a prvalue, copy-list-initialized, to which the reference binds
+      if (!c) return err("a reference to a non-const type cannot bind to a temporary");
+      if (isClass(to)) {
+        if (!listValue(to, d.init, false, v)) return false;
+      } else if (in.n == 0) {
+        v = zeroValue(to);
+      } else {
+        return err("a reference is initialized from one expression");
+      }
+    }
+    if (v != NONE) {
+      // the temporary, an object with an ID of its own declared first ([class.temporary]/6)
+      tmp.id = newTemp();
+      tmp.ty = tmpTy;
+      tmp.initFrom = prog.inits.n;
+      prog.inits.push(at(Path(), v));
+      u32 e = mk(TK::Var);
+      prog.exprs[e].obj = Obj::ofTemp(tmp.id);
+      prog.exprs[e].flag = global;
+      p = un(TK::Addr, boundTo == NONE ? e : rewriteRoot(boundTo, e));
+    }
+    initFrom = prog.inits.n;
+    initN = 1;
+    prog.inits.push(at(Path(), p));
+    return true;
+  }
+
+  // The initialization of an object of type `ty` (not a reference) by the initializer `init`,
+  // as writes to its subobjects, and whether it is zero-initialized first: by a braced list
+  // or a string literal ([dcl.init.aggr]/6, [dcl.init.string]/3). `direct` for `T x{...}`.
+  bool initFor(TypeId ty, u32 init, bool direct, bool& zero, Vec<TInit>& out) {
+    const Init& in = ast.inits[init];
+    zero = false;
+    if (!in.isList && !isArray(ty)) {
+      R r;
+      u32 v;
+      if (!expr(in.e, r) || !convertTo(ty, r, v)) return false;
+      out.push(at(Path(), v));
+      return true;
+    }
+    zero = true;
+    if (!in.isList)
+      return ast.exprs[in.e].kind == EKind::String ? initBraced(ty, Path(), &init, 1, out)
+                                                   : err("an array needs a braced initializer or a string literal");
+    if (isScalarTy(ty) && singleExpr(in)) return initScalar(ty, Path(), ast.inits[kids(in)[0]].e, direct, out);
+    if (!initBraced(ty, Path(), kids(in), in.n, out, direct)) return false;
+    // an object initialized as a whole by a constructor or a copy is not zeroed first
+    // ([dcl.init.general]/9: value-initialization with a user-provided default constructor)
+    if (out.n == 1 && out[0].pathN == 0) zero = false;
+    return true;
+  }
+
+  // The object of class `ci` at `path` initialized by the constructor overload resolution
+  // selects for the initializer-clauses `cs` ([over.match.ctor], [over.match.list]); in a
+  // list-initialization an argument that needs a narrowing conversion is ill-formed
+  // ([dcl.init.list]/3.7).
+  bool classArgs(const ClassInfo& ci, const u32* cs, u32 n, Ctx ctx, const Path& path, Vec<TInit>& out) {
+    bool list = ctx == Ctx::ListDirect || ctx == Ctx::ListCopy;
+    auto ics = [&](TypeId pt, u32 i, bool& viable, overload::Ics& s) {
+      const Init& c = ast.inits[cs[i]];
+      if (c.isDesig) return err("a designated initializer is not allowed here");
+      // [over.best.ics.general]/4: in the second phase of [over.match.list], one element that is
+      // itself a list, for the first parameter of a constructor of X, converts to X or a reference
+      // to X without user-defined conversion sequences
+      if (c.isList) return icsList(pt, cs[i], viable, s, false, !(list && n == 1 && ofClass(ci.id, pt)));
+      R r;
+      return expr(c.e, r) && icsArg(pt, r, viable, s);
+    };
+    auto conv = [&](TypeId pt, u32 i, u32& v) {
+      const Init& c = ast.inits[cs[i]];
+      if (c.isDesig) return err("a designated initializer is not allowed here");
+      if (c.isList) return listArg(pt, cs[i], v);
+      R r;
+      return expr(c.e, r) && argConv(pt, r, v);
+    };
+    u32 k;
+    Vec<u32> vs;
+    bool good = selectCtor(ci, n, ctx, ics, conv, k, vs);
+    // narrowing does not decide the overload resolution; it makes the selected call ill-formed
+    for (u32 i = 0; good && list && i < n; i++) {
+      const Init& c = ast.inits[cs[i]];
+      if (c.isList) continue;
+      TypeId pt = ctorParam(ctorAt(ci, k), i);
+      R r;
+      good = expr(c.e, r);
+      if (good && narrowing(types[pt].kind == TyKind::Ref ? types[pt].inner : pt, r))
+        good = err("narrowing conversion in a braced initializer");
+    }
+    if (good) good = ctorInits(ci, k, vs, path, out, list);
+    free(vs.p);
+    return good;
+  }
+
+  // Direct-initialization by a parenthesized expression-list, the list `init`
+  // ([dcl.init.general]/16): a class by a constructor, or by copying an object of the class; a
+  // scalar from one expression (/16.9).
+  bool parenInit(TypeId ty, u32 init, bool& zero, Vec<TInit>& out) {
+    const Init& in = ast.inits[init];
+    zero = false;
+    if (isClass(ty)) {
+      const ClassInfo* ci = clsOf(ty);
+      if (!ci) return err("the class is incomplete here");
+      const ClassInfo c = *ci;
+      if (singleExpr(in)) {
+        R r;
+        if (!expr(ast.inits[kids(in)[0]].e, r)) return false;
+        if (rvalue(r).ty == ty) {
+          u32 v;
+          if (!copyFrom(c.id, r, true, v)) return false;
+          out.push(at(Path(), v));
+          return true;
+        }
+        // /16.6.2.1: from a derived class, the constructors
+        if (baseSteps(rvalue(r).ty, ty) != NONE) {
+          u32 v;
+          if (!convertDirect(ty, r, v)) return false;
+          out.push(at(Path(), v));
+          return true;
+        }
+      }
+      // /16.6.2.2: a parenthesized aggregate initialization
+      if (c.aggregate) return err("a parenthesized aggregate initialization is not in the reference yet");
+      return classArgs(c, kids(in), in.n, Ctx::Direct, Path(), out);
+    }
+    if (isArray(ty)) return err("a parenthesized aggregate initialization is not in the reference yet");
+    if (!singleExpr(in)) return err("a scalar is initialized from one expression");
+    R r;
+    u32 v;
+    if (!expr(ast.inits[kids(in)[0]].e, r) || !convertDirect(ty, r, v)) return false;
+    out.push(at(Path(), v));
+    return true;
+  }
+
+  // The member `k` of the object, of type `ty`, direct-initialized by a mem-initializer
+  // ([class.base.init]/7) with an expression-list (`paren`) or a braced-init-list, the list
+  // `init`. The object is not zeroed first, so a value-initialization writes its zeros.
+  bool memberInit(u32 k, TypeId ty, u32 init, bool paren, Vec<TInit>& out) {
+    const Init& in = ast.inits[init];
+    Path path = Path().with(k);
+    u32 before = out.n;
+    auto zeroed = [&] {
+      // zeros first, unless one initialization covers the whole member
+      if (out.n - before == 1 && out[before].pathN == 1) return;
+      u32 z = mk(TK::Zero);
+      prog.exprs[z].value = ty;
+      out.push(at(path, z));
+      TInit last = out[out.n - 1];
+      for (u32 i = out.n - 1; i > before; i--) out[i] = out[i - 1];
+      out[before] = last;
+    };
+    if (types[ty].kind == TyKind::Ref) {
+      u32 e = NONE;
+      if (singleExpr(in)) {
+        const Init& c = ast.inits[kids(in)[0]];
+        e = c.e;
+      } else if (in.n == 1 && ast.inits[kids(in)[0]].isList && singleExpr(ast.inits[kids(in)[0]])) {
+        e = ast.inits[kids(ast.inits[kids(in)[0]])[0]].e;
+      }
+      if (e == NONE) return err("a reference is initialized from one expression");
+      R r;
+      u32 p, unused;
+      if (!expr(e, r) || !bindRef(ty, r, RefUse::MemInit, p, unused)) return false;
+      out.push(at(path, p));
+      return true;
+    }
+    if (isClass(ty)) {
+      const ClassInfo* ci = clsOf(ty);
+      if (!ci) return err("the class is incomplete here");
+      if (!paren) {
+        if (!initBraced(ty, path, kids(in), in.n, out, true)) return false;
+        zeroed();
+        return true;
+      }
+      if (in.n == 0) {
+        // [dcl.init.general]/9: value-initialization
+        if (ci->defaultDeleted) return err("the default constructor of the class is deleted");
+        if (!dmiInits(ty, path, out)) return false;
+        zeroed();
+        return true;
+      }
+      bool zero;
+      Vec<TInit> v;
+      bool good = parenInit(ty, init, zero, v);
+      for (u32 i = 0; good && i < v.n; i++)
+        out.push(at(path.then(prog.paths.p + v[i].pathFrom, v[i].pathN), v[i].e));
+      free(v.p);
+      return good;
+    }
+    if (isArray(ty)) {
+      if (paren && in.n != 0) return err("a parenthesized aggregate initialization is not in the reference yet");
+      if (paren) {
+        u32 z = mk(TK::Zero);
+        prog.exprs[z].value = ty;
+        out.push(at(path, z));
+        return true;
+      }
+      if (!initBraced(ty, path, kids(in), in.n, out, true)) return false;
+      u32 z = mk(TK::Zero);
+      prog.exprs[z].value = ty;
+      out.push(at(path, z));
+      TInit last = out[out.n - 1];
+      for (u32 i = out.n - 1; i > before; i--) out[i] = out[i - 1];
+      out[before] = last;
+      return true;
+    }
+    if (!paren) {
+      if (!initBraced(ty, path, kids(in), in.n, out, true)) return false;
+      if (out.n == before) out.push(at(path, zeroValue(ty)));
+      return true;
+    }
+    if (in.n == 0) {
+      out.push(at(path, zeroValue(ty)));
+      return true;
+    }
+    if (!singleExpr(in)) return err("a scalar is initialized from one expression");
+    R r;
+    u32 v;
+    if (!expr(ast.inits[kids(in)[0]].e, r) || !convertDirect(ty, r, v)) return false;
+    out.push(at(path, v));
+    return true;
+  }
+
+  // A constructor's initializations of its object before its body ([class.base.init]): by a
+  // target constructor if it delegates (/6), else member by member in declaration order
+  // (/15), by its mem-initializer, else its default member initializer, else
+  // default-initialization (/9).
+  bool ctorInitsOf(const ClassInfo& ci, u32 from, u32 n, Vec<TInit>& out) {
+    // [class.base.init]/2, /6: a mem-initializer-id that names a type names the class itself, for
+    // a delegating constructor, or its direct base class
+    TypeId self = types.classT(ci.id), baseTy = ci.base.v != NONE ? types.classT(ci.base) : NONE;
+    auto isBase = [&](const MemInit& mi) { return mi.ty != NONE && mi.ty == baseTy; };
+    // /2: a mem-initializer-id that is not a type names the entity of the declarations its lookup
+    // found (MemInit.ref): a non-static data member of the class itself, its index among the
+    // subobjects, else NONE
+    auto fieldOf = [&](const MemInit& mi) {
+      VarInfo v;
+      if (mi.ty != NONE || !bound(mi.ref, v) || v.memberOf != ci.id || v.fieldIn != NONE) return NONE;
+      return v.field;
+    };
+    if (n == 1 && ast.memInits[from].ty == self) {
+      const MemInit& mi = ast.memInits[from];
+      line = mi.line;
+      // the target constructor, by overload resolution: a direct-initialization
+      const Init& in = ast.inits[mi.init];
+      if (mi.paren) return classArgs(ci, kids(in), in.n, Ctx::Direct, Path(), out);
+      return initBraced(types.classT(ci.id), Path(), kids(in), in.n, out, true);
+    }
+    // [class.base.init]/14: a non-delegating constructor potentially invokes the destructor of each
+    // subobject of class type (the base class subobject's for `*this`, [class.protected]/1)
+    for (u32 k = 0; k < ci.n; k++) {
+      const MemberInfo& m = mem(ci, k);
+      if (m.anon) continue;
+      ClassId sb = subBase, sd = subDerived;
+      subBase = m.base ? ci.base : ClassId{};
+      subDerived = m.base ? ci.id : ClassId{};
+      bool ok = dtorCheck(m.ty);
+      subBase = sb;
+      subDerived = sd;
+      if (!ok) return false;
+    }
+    for (u32 i = 0; i < n; i++) {
+      const MemInit& mi = ast.memInits[from + i];
+      line = mi.line;
+      // /6: a delegating mem-initializer is the only one
+      if (mi.ty == self) return err("a delegating constructor has no other mem-initializer");
+      // /2: it names a direct non-static data member or the direct base class; /5: once
+      if (mi.ty != NONE) {
+        if (!isBase(mi)) return err("a mem-initializer names a type that is not a direct base class");
+        for (u32 j = 0; j < i; j++)
+          if (isBase(ast.memInits[from + j])) return err("the base class is initialized twice");
+        continue;
+      }
+      if (fieldOf(mi) == NONE) {
+        // [class.union.anon]/1: a member of an anonymous union member is a variant member of the
+        // class, which a mem-initializer can initialize
+        VarInfo v;
+        if (mi.ty == NONE && bound(mi.ref, v) && v.memberOf == ci.id && v.fieldIn != NONE)
+          return err("a mem-initializer for a member of an anonymous union is not in the reference yet");
+        return err("a mem-initializer names no member of the class");
+      }
+      for (u32 j = 0; j < i; j++)
+        if (ast.memInits[from + j].ty == NONE && ast.memInits[from + j].name == mi.name) return err("a member is initialized twice");
+    }
+    for (u32 k = 0; k < ci.n; k++) {
+      const MemberInfo m = mem(ci, k);
+      u32 found = NONE;
+      for (u32 i = 0; i < n; i++) {
+        const MemInit& mi = ast.memInits[from + i];
+        if (m.base ? isBase(mi) : fieldOf(mi) == k) found = from + i;
+      }
+      if (found != NONE) {
+        line = ast.memInits[found].line;
+        // the base class subobject is initialized by this constructor of the derived class
+        ClassId sb = subBase, sd = subDerived;
+        if (m.base) {
+          subBase = ci.base;
+          subDerived = ci.id;
+        }
+        bool good = memberInit(k, m.ty, ast.memInits[found].init, ast.memInits[found].paren, out);
+        subBase = sb;
+        subDerived = sd;
+        if (!good) return false;
+        continue;
+      }
+      // [dcl.init.general]/9: not a reference; /7: a const object of a type that is
+      // const-default-constructible
+      if (!m.hasInit && types[m.ty].kind == TyKind::Ref) return err("a reference member is not initialized");
+      if (!m.hasInit && m.c && !constDefault(m.ty)) return err("a const member is not initialized");
+      if (!memberDefault(ci, Path(), k, out)) return false;
+    }
+    return true;
+  }
+
+  // A declared variable, of key `key`: its variable, completed type, whether it is zeroed first, and
+  // the values written to it (appended to prog.inits). A reference bound to a temporary comes with
+  // that temporary, an object with an ID of its own declared first, which persists for the lifetime
+  // of the reference ([class.temporary]/6). Mirrors elabVar in Elab.lean.
+  bool var(const VarDecl& d, bool global, const lookup::VarKey& key, lookup::VarId& id, TypeId& ty, bool& zero,
+           u32& initFrom, u32& initN, HiddenVar& tmp) {
+    if (types.isBasic(d.ty, Basic::Void)) return err("a variable cannot have type void");
+    ty = d.ty;
+    if (d.unknownBound && !completeBound(d, ty)) return false;
+    if (!checkTy(ty)) return false;
+    // [basic.def]/5: an object is not defined with an incomplete type
+    if (types[ty].kind != TyKind::Ref && !complete(ty)) return err("the variable has an incomplete type");
+    // [class.dtor]/14: the variable's destructor is invoked at the exit of its block, or at
+    // termination for static storage duration, in the context of its construction
+    if (types[ty].kind != TyKind::Ref && !dtorCheck(ty)) return false;
+    // [basic.scope.pdecl]/1: the name is in scope in its own initializer
+    past(d.id);
+    if (!declare(d.id, d.prior, d.name, d.c, ty, global, key, id)) return false;
+    zero = false;
+    initFrom = prog.inits.n;
+    initN = 0;
+    if (types[ty].kind == TyKind::Ref) return refVar(d, global, ty, initFrom, initN, tmp);
+    if (d.init == NONE) {
+      // [dcl.init.general]/6: default-initialization of a class calls its default constructor,
+      // which must not be deleted ([class.default.ctor]/2)
+      if (defaultDeleted(ty)) return err("the default constructor is deleted");
+      // [dcl.init.general]/7: a const object needs a const-default-constructible type
+      if ((isArray(ty) ? types[ty].c : d.c) && !constDefault(ty)) return err("a const variable needs an initializer");
+      // the default member initializers of its members and of theirs ([class.base.init]/9)
+      Vec<TInit> out;
+      bool good = dmiInits(ty, Path(), out);
+      initFrom = prog.inits.n;
+      initN = out.n;
+      for (u32 i = 0; i < out.n; i++) prog.inits.push(out[i]);
+      free(out.p);
+      return good;
+    }
+    Vec<TInit> out;
+    lookup::VarId saved = incomplete;
+    incomplete = d.unknownBound ? id : lookup::VarId{};
+    bool good = d.paren ? parenInit(ty, d.init, zero, out) : initFor(ty, d.init, d.direct, zero, out);
+    incomplete = saved;
+    if (good) {
+      // [expr.const.init]/6: a const integer variable with a constant initializer is usable
+      // in constant expressions
+      u64 v = 0;
+      if (d.c && isIntTy(ty) && (out.n == 0 || constEval(out[0].e, v))) consts.push(Const{id, v});
+      initFrom = prog.inits.n;
+      initN = out.n;
+      for (u32 i = 0; i < out.n; i++) prog.inits.push(out[i]);
+    }
+    free(out.p);
+    return good;
+  }
+
+  u32 mkS(TS k) {
+    TStmt s{};
+    s.kind = k;
+    s.e = s.e2 = s.s1 = s.s2 = s.s3 = NONE;
+    prog.stmts.push(s);
+    return prog.stmts.n - 1;
+  }
+  u32 list(TS k, const Vec<u32>& ids) {
+    u32 s = mkS(k);
+    prog.stmts[s].listFrom = prog.lists.n;
+    prog.stmts[s].listN = ids.n;
+    for (u32 i = 0; i < ids.n; i++) prog.lists.push(ids[i]);
+    return s;
+  }
+
+  bool stmts(u32 from, u32 n, Vec<u32>& out) {
+    for (u32 i = 0; i < n; i++) {
+      u32 s;
+      if (!stmt(ast.lists[from + i], s)) return false;
+      out.push(s);
+    }
+    return true;
+  }
+
+  bool scoped(u32 id, u32& out, bool loop) {
+    u32 saved = scope, savedInit = initSinceSwitch;
+    scope++;
+    if (loop) { loops++; breakable++; }
+    bool good = stmt(id, out);
+    if (loop) { loops--; breakable--; }
+    popScope(saved);
+    initSinceSwitch = savedInit;
+    return good;
+  }
+
+  bool cond(u32 e, u32& out) {
+    R r;
+    return expr(e, r) && toBool(r, out);
+  }
+
+  bool stmt(u32 id, u32& out) {
+    const Stmt x = ast.stmts[id];
+    switch (x.kind) {
+      case SKind::Expr: {
+        if (x.e == NONE) { out = mkS(TS::Nop); return true; }
+        line = x.line;
+        R r;
+        if (!expr(x.e, r)) return false;
+        out = mkS(TS::Expr);
+        prog.stmts[out].e = discard(r);   // [stmt.expr]/1
+        return true;
+      }
+      case SKind::Decl: {
+        line = x.line;
+        Vec<u32> ids;
+        bool good = true;
+        for (u32 i = 0; i < x.declsN && good; i++) {
+          const VarDecl& d = ast.decls[x.declsFrom + i];
+          lookup::VarId vid;
+          u32 from, n;
+          TypeId ty;
+          bool zero;
+          HiddenVar tmp;
+          if (d.anon) {
+            // [class.union.anon]/1: an anonymous union variable, its members named as variables;
+            // default-initialized ([class.base.init]/9)
+            const ClassInfo* found = clsOf(d.ty);
+            if (!found) { good = err("internal: an anonymous union"); break; }
+            const ClassInfo u = *found;
+            // the unnamed object the anonymous union defines, a variable whose key is its union's
+            vid = declareVar(lookup::VarKey::mkAnon(u.id));
+            // the parser has checked that they do not conflict with the scope's declarations
+            for (u32 j = 0; good && j < u.n && j < d.anonN; j++) {
+              VarInfo v{mem(u, j).name, vid, mem(u, j).c, mem(u, j).ty, false, scope};
+              v.level = level;
+              v.bit = mem(u, j).width;
+              v.anonUnion = u.id;
+              v.anonIdx = j;
+              bind(ast.ids[d.anonFrom + j], v);
+            }
+            Vec<TInit> inits;
+            if (good) good = dmiInits(d.ty, Path(), inits);
+            if (good) {
+              u32 s = mkS(TS::Decl);
+              prog.stmts[s].obj = Obj::ofVar(vid);
+              prog.stmts[s].ty = d.ty;
+              prog.stmts[s].flag = false;
+              prog.stmts[s].listFrom = prog.inits.n;
+              prog.stmts[s].listN = inits.n;
+              for (u32 q = 0; q < inits.n; q++) prog.inits.push(inits[q]);
+              ids.push(s);
+            }
+            free(inits.p);
+            continue;
+          }
+          // [basic.link]/7: a variable of block scope has no linkage; its key is its declaration
+          if (d.id == NONE) { good = err("internal: a variable without the event of its declaration"); break; }
+          good = var(d, false, lookup::VarKey::mkLocal(lookup::EventId{d.id}), vid, ty, zero, from, n, tmp);
+          if (good && tmp.id.v != NONE) {
+            u32 s = mkS(TS::Decl);
+            prog.stmts[s].obj = Obj::ofTemp(tmp.id);
+            prog.stmts[s].ty = tmp.ty;
+            prog.stmts[s].flag = false;
+            prog.stmts[s].listFrom = tmp.initFrom;
+            prog.stmts[s].listN = 1;
+            ids.push(s);
+          }
+          if (good) {
+            u32 s = mkS(TS::Decl);
+            prog.stmts[s].obj = Obj::ofVar(vid);
+            prog.stmts[s].ty = ty;
+            prog.stmts[s].flag = zero;
+            prog.stmts[s].listFrom = from;
+            prog.stmts[s].listN = n;
+            ids.push(s);
+          }
+        }
+        if (good) out = ids.n == 1 ? ids[0] : list(TS::Group, ids);
+        // [stmt.dcl]/2: a jump does not pass a declaration whose initialization is not vacuous
+        // ([basic.life]/1): one with an initializer, or default-initialization that does something
+        for (u32 i = 0; good && i < ids.n; i++)
+          initSinceSwitch += prog.stmts[ids[i]].flag || prog.stmts[ids[i]].listN > 0;
+        free(ids.p);
+        return good;
+      }
+      case SKind::Enum:
+        if (!elabEnum(ast.enums[x.e])) return false;
+        out = mkS(TS::Nop);
+        return true;
+      case SKind::Class:
+        if (!elabClassFull(ast.classes[x.e])) return false;
+        out = mkS(TS::Nop);
+        return true;
+      case SKind::ClassFwd:
+        out = mkS(TS::Nop);
+        return true;
+      case SKind::Seq: {
+        Vec<u32> ids;
+        bool good = stmts(x.listFrom, x.listN, ids);
+        if (good) out = list(TS::Group, ids);
+        free(ids.p);
+        return good;
+      }
+      case SKind::Block: {
+        u32 saved = scope, savedInit = initSinceSwitch;
+        scope++;
+        Vec<u32> ids;
+        bool good = stmts(x.listFrom, x.listN, ids);
+        popScope(saved);
+        initSinceSwitch = savedInit;
+        if (good) out = list(TS::Block, ids);
+        free(ids.p);
+        return good;
+      }
+      case SKind::If: {
+        line = x.line;
+        u32 c, th, el = NONE;
+        if (!cond(x.e, c) || !scoped(x.s1, th, false)) return false;
+        if (x.s2 != NONE && !scoped(x.s2, el, false)) return false;
+        out = mkS(TS::If);
+        prog.stmts[out].e = c;
+        prog.stmts[out].s1 = th;
+        prog.stmts[out].s2 = el;
+        return true;
+      }
+      case SKind::While: {
+        line = x.line;
+        u32 c, b;
+        if (!cond(x.e, c) || !scoped(x.s1, b, true)) return false;
+        out = mkS(TS::While);
+        prog.stmts[out].e = c;
+        prog.stmts[out].s1 = b;
+        return true;
+      }
+      case SKind::Do: {
+        line = x.line;
+        u32 c, b;
+        if (!scoped(x.s1, b, true) || !cond(x.e, c)) return false;
+        out = mkS(TS::Do);
+        prog.stmts[out].e = c;
+        prog.stmts[out].s1 = b;
+        return true;
+      }
+      case SKind::For: {
+        // [stmt.for]: the init-statement's names are in a scope enclosing the loop
+        line = x.line;
+        u32 saved = scope, savedInit = initSinceSwitch;
+        scope++;
+        u32 init = NONE, c = NONE, it = NONE, b;
+        bool good = x.s1 == NONE || stmt(x.s1, init);
+        if (good && x.e != NONE) good = cond(x.e, c);
+        if (good && x.e2 != NONE) {
+          R r;
+          good = expr(x.e2, r);
+          it = discard(r);
+        }
+        // the substatement's scope, whose declarations must not conflict with the
+        // init-statement's ([basic.scope.block]/2); a substatement that is a block has only that
+        // scope (/1, note)
+        if (good) {
+          u32 savedGuard = guarded;
+          guarded = scope + 1;
+          const Stmt& body = ast.stmts[x.s3];
+          if (body.kind == SKind::Block) {
+            u32 s0 = scope, i0 = initSinceSwitch;
+            scope++;
+            loops++;
+            breakable++;
+            Vec<u32> ids;
+            good = stmts(body.listFrom, body.listN, ids);
+            loops--;
+            breakable--;
+            popScope(s0);
+            initSinceSwitch = i0;
+            if (good) b = list(TS::Block, ids);
+            free(ids.p);
+          } else {
+            good = scoped(x.s3, b, true);
+          }
+          guarded = savedGuard;
+        }
+        popScope(saved);
+        initSinceSwitch = savedInit;
+        if (!good) return false;
+        u32 f = mkS(TS::For);
+        prog.stmts[f].s1 = init;
+        prog.stmts[f].e = c;
+        prog.stmts[f].e2 = it;
+        prog.stmts[f].s3 = b;
+        Vec<u32> one;
+        one.push(f);
+        out = list(TS::Block, one);
+        free(one.p);
+        return true;
+      }
+      case SKind::Return: {
+        line = x.line;
+        bool voidRet = types.isBasic(retTy, Basic::Void);
+        if (x.e == NONE) {
+          if (!voidRet) return err("a value must be returned");  // [stmt.return]/2
+          out = mkS(TS::Return);
+          return true;
+        }
+        if (voidRet) return err("a void function cannot return a value");
+        R r;
+        u32 v, unused;
+        const Expr& rx = ast.exprs[x.e];
+        bool ref = types[retTy].kind == TyKind::Ref;
+        if (rx.kind == EKind::Braced) {
+          const Init& in = ast.inits[rx.a];
+          if (ref) {
+            if (!singleExpr(in)) return err("a return statement binds the returned reference to a temporary");  // [stmt.return]/6
+            if (!expr(ast.inits[kids(in)[0]].e, r) || !bindRef(retTy, r, RefUse::Returned, v, unused)) return false;
+          } else {
+            // [stmt.return]/3: the destructor of the result object is potentially invoked
+            if (!dtorCheck(retTy)) return false;
+            // [stmt.return]/2: copy-list-initialization of the returned object
+            bool saved = inReturn;
+            inReturn = true;
+            bool good = listValue(retTy, rx.a, false, v);
+            inReturn = saved;
+            if (!good) return false;
+          }
+        } else {
+          bool saved = inReturn;
+          inReturn = rx.kind == EKind::BraceCast;
+          bool good = expr(x.e, r);
+          inReturn = saved;
+          if (!good) return false;
+          if (!ref && !dtorCheck(retTy)) return false;   // [stmt.return]/3
+          if (ref ? !bindRef(retTy, r, RefUse::Returned, v, unused) : !convertTo(retTy, r, v)) return false;
+        }
+        out = mkS(TS::Return);
+        prog.stmts[out].e = v;
+        return true;
+      }
+      case SKind::Break:
+      case SKind::Continue:
+        line = x.line;
+        // [stmt.break]/1: in an iteration statement or a switch
+        if (x.kind == SKind::Break ? breakable == 0 : loops == 0)
+          return err("'break' or 'continue' outside a loop or switch");
+        out = mkS(x.kind == SKind::Break ? TS::Break : TS::Continue);
+        return true;
+      case SKind::Switch: {
+        line = x.line;
+        // [stmt.switch]/2: an integral or enumeration condition, converted to its promoted
+        // type if it has one; a scoped enumeration is not promoted
+        R r;
+        u32 cv;
+        Basic cb;
+        if (!expr(x.e, r)) return false;
+        R cr = rvalue(r);
+        const EnumInfo* scopedEnum = enumOf(cr.ty);
+        if (scopedEnum && !scopedEnum->isScoped) scopedEnum = nullptr;
+        if (scopedEnum) {
+          cv = cr.e;
+          cb = scopedEnum->underlying;
+        } else if (!asInt(cr, cv, cb)) {
+          return false;
+        }
+        Basic p = scopedEnum ? cb : promote(t, cb);
+        u32 cnd = toInt(p, cb, cv);
+        Vec<u32> cases;
+        u32 defaults = 0;
+        labels(x.s1, cases, defaults);
+        bool good = defaults <= 1 || err("more than one default label");  // [stmt.switch]/3
+        u32 saved = scope, savedInit = initSinceSwitch;
+        bool savedIn = inSwitch;
+        Basic savedTy = switchTy;
+        const EnumInfo* savedEnum = switchEnum;
+        scope++;
+        inSwitch = true;
+        switchTy = p;
+        switchEnum = scopedEnum;
+        breakable++;
+        initSinceSwitch = 0;
+        Vec<u64> vals;
+        for (u32 i = 0; i < cases.n && good; i++) {
+          u64 v;
+          good = caseValue(p, cases[i], v);
+          for (u32 k = 0; good && k < vals.n; k++)
+            if (vals[k] == v) good = err("duplicate case value");  // [stmt.switch]/2
+          vals.push(v);
+        }
+        u32 body = NONE;
+        if (good) good = stmt(x.s1, body);
+        breakable--;
+        inSwitch = savedIn;
+        switchTy = savedTy;
+        switchEnum = savedEnum;
+        popScope(saved);
+        initSinceSwitch = savedInit;
+        if (good) {
+          out = mkS(TS::Switch);
+          prog.stmts[out].e = cnd;
+          prog.stmts[out].s1 = body;
+          prog.stmts[out].flag = defaults == 1;
+          prog.stmts[out].listFrom = prog.caseVals.n;
+          prog.stmts[out].listN = vals.n;
+          for (u32 i = 0; i < vals.n; i++) prog.caseVals.push(vals[i]);
+        }
+        free(cases.p);
+        free(vals.p);
+        return good;
+      }
+      case SKind::Case:
+      case SKind::Default: {
+        line = x.line;
+        if (!inSwitch) return err("a case or default label outside a switch");
+        // [stmt.dcl]/2: the jump to a label must not bypass an initialization
+        if (initSinceSwitch > 0) return err("the jump to this label bypasses an initialization");
+        u64 v = 0;
+        if (x.kind == SKind::Case && !caseValue(switchTy, x.e, v)) return false;
+        u32 inner;
+        if (!stmt(x.s1, inner)) return false;
+        out = mkS(x.kind == SKind::Case ? TS::CaseL : TS::DefaultL);
+        prog.stmts[out].s1 = inner;
+        prog.stmts[out].val = v;
+        return true;
+      }
+    }
+    return err("unsupported statement");
+  }
+
+  // Analyzes, in order, the top-level declarations parsed since the last call. The parser calls
+  // it at each declaration boundary, so a declaration is analyzed before the next is parsed
+  // (DESIGN.md, component 3); mirrors elabDecl in Elab.lean.
+  u32 nextTop = 0;
+  bool decls(const lookup::State& state) {
+    lk = &state;
+    // each declaration starts after the events of the one before (elabDecl in Elab.lean)
+    for (; nextTop < ast.top.n; nextTop++, point = point < lk->next() ? lk->next() : point) {
+      const TopDecl& td = ast.top[nextTop];
+      line = td.line;
+      if (td.enumDef != NONE) {
+        if (!elabEnum(ast.enums[td.enumDef])) return false;
+        continue;
+      }
+      if (td.classDef != NONE) {
+        if (!elabClassFull(ast.classes[td.classDef])) return false;
+        continue;
+      }
+      if (!td.isFunc) {
+        for (u32 k = 0; k < td.declsN; k++) {
+          const VarDecl& d = ast.decls[td.declsFrom + k];
+          if (d.member.v != NONE) {
+            if (!staticDef(d)) return false;
+            continue;
+          }
+          // [basic.scope.scope]/4, /6: a variable and a function of namespace scope with one name
+          // correspond and denote different entities
+          if (foundFunction(d.prior)) return err("a function is redeclared as a variable");
+          // [basic.link]/3, /4: a variable of namespace scope has linkage; its key is its target
+          // scope and name
+          if (d.id == NONE || lk->log[lookup::EventId{d.id}].tag != lookup::EventKind::Decl)
+            return err("internal: a variable without the event of its declaration");
+          const lookup::Event& ev = lk->log[lookup::EventId{d.id}];
+          lookup::VarId id;
+          u32 from, n;
+          TypeId ty;
+          bool zero;
+          HiddenVar tmp;
+          if (!var(d, true, lookup::VarKey::mkNamed(ev.scope, ev.name), id, ty, zero, from, n, tmp)) return false;
+          if (tmp.id.v != NONE) pushGlobal(TGlobal{Obj::ofTemp(tmp.id), tmp.ty, tmp.initFrom, 1});
+          pushGlobal(TGlobal{Obj::ofVar(id), ty, from, n});
+        }
+        continue;
+      }
+      const FunDef& f = ast.funs[td.func];
+      if (f.member.v != NONE) {
+        // [class.mfct]/2: the definition of a member function declared in its class
+        const ClassInfo* ci = nullptr;
+        for (u32 k = 0; k < classes.n; k++)
+          if (classes[k].id == f.member) ci = &classes[k];
+        if (!ci) return err("a member function of an incomplete class");
+        if (f.ctor || f.dtor) {
+          if (!elabMethod(f.member, f.name, f.ret, f.paramsFrom, f.paramsN, false, f.bodyFrom, f.bodyN, f.line, f.ctor,
+                          f.memInitsFrom, f.memInitsN, f.dtor))
+            return false;
+          continue;
+        }
+        if (f.name == Str("operator=")) {
+          if (!elabMethod(f.member, f.name, f.ret, f.paramsFrom, f.paramsN, f.c, f.bodyFrom, f.bodyN, f.line, false, 0, 0,
+                          false, false, f.rq))
+            return false;
+          continue;
+        }
+        // [dcl.meaning.general]/3: the member it defines is the overload whose parameter-type-list
+        // and qualifiers it has ([basic.scope.scope]/4)
+        const MethodInfo* m = nullptr;
+        for (u32 k = 0; k < ci->mN && !m; k++) {
+          const MethodInfo& o = methodInfos[ci->mFrom + k];
+          bool same = o.name == f.name && o.paramsN == f.paramsN && (o.isStatic || (o.c == f.c && o.rq == f.rq));
+          for (u32 i = 0; same && i < f.paramsN; i++) same = methodParams[o.paramsFrom + i] == ast.params[f.paramsFrom + i].ty;
+          if (same) m = &o;
+        }
+        if (!m) {
+          if (method(*ci, f.name)) return err("the definition of a member function does not match its declaration");
+          return err("no member function of that name is declared in the class");
+        }
+        if (!(m->ret == f.ret && m->c == f.c && m->rq == f.rq))
+          return err("the definition of a member function does not match its declaration");
+        if (!elabMethod(f.member, f.name, f.ret, f.paramsFrom, f.paramsN, f.c, f.bodyFrom, f.bodyN, f.line, false, 0, 0,
+                        false, m->isStatic, f.rq))
+          return false;
+        continue;
+      }
+      // [over.assign]/1: an assignment operator is a non-static member function
+      if (f.name == Str("operator=")) return err("an assignment operator is declared outside a class");
+      // [basic.scope.scope]/4, /6: a function corresponds to a variable or enumerator, or an
+      // enumeration's name, of the scope
+      if (anyEntity(f.prior)) return err("a variable is redeclared as a function");
+      if (isArray(f.ret)) return err("a function cannot return an array");  // [dcl.fct]
+      if (!checkTy(f.ret)) return false;
+      for (u32 k = 0; k < f.paramsN; k++)
+        if (!checkTy(ast.params[f.paramsFrom + k].ty)) return false;
+      // A function with C language linkage that the machine models counts as defined
+      // (DESIGN.md, component 10).
+      bool modelled = f.cLinkage && f.name == Str("putchar") && types.isBasic(f.ret, Basic::Int) &&
+                      f.paramsN == 1 && types.isBasic(ast.params[f.paramsFrom].ty, Basic::Int);
+      // [dcl.fct.default]/5: each default argument is checked as the copy-initialization of a
+      // variable of the parameter's type, where it appears, with the parameters before it and the
+      // parameter itself in scope ([basic.scope.param]; [basic.scope.pdecl]/1: its locus is after
+      // its declarator, before the default argument), each of which it names only in an
+      // unevaluated operand (/9)
+      for (u32 k = 0; k < f.paramsN; k++)
+        for (u32 q = k + 1; q < f.paramsN; q++)
+          if (ast.params[f.paramsFrom + k].name.n > 0 && ast.params[f.paramsFrom + k].name == ast.params[f.paramsFrom + q].name)
+            return err("redeclaration of a name");
+      Vec<u32> ds;
+      {
+        // the variables of the named parameters stay in the table, so no ID a default argument stores
+        // is given again
+        u32 savedScope = scope;
+        scope++;
+        bool good = true;
+        for (u32 k = 0; good && k < f.paramsN; k++) {
+          const Param& p = ast.params[f.paramsFrom + k];
+          if (types.isBasic(p.ty, Basic::Void)) good = err("a parameter cannot have type void");
+          level = 1;
+          lookup::VarId id;
+          if (good && p.name.n > 0 && p.id == NONE) good = err("internal: a parameter without the event of its declaration");
+          if (good && p.name.n > 0) good = declare(p.id, NONE, p.name, p.c, p.ty, false, lookup::VarKey::mkLocal(lookup::EventId{p.id}), id);
+          level = 0;
+          u32 d = NONE;
+          if (good && p.dflt != NONE) {
+            inDefaultArg = true;
+            good = arg(p.ty, p.dflt, d);
+            inDefaultArg = false;
+          }
+          ds.push(d);
+        }
+        popScope(savedScope);
+        if (!good) {
+          free(ds.p);
+          return false;
+        }
+      }
+      // [basic.scope.scope]/4: declarations of functions with the name correspond if they have the
+      // same parameter-type-list ([dcl.fct]/5); in one scope they declare the same function
+      // ([basic.link]/8), as do two declarations of the name with C language linkage
+      // ([dcl.link]/7); otherwise overloads. The function is decided from the declaration's key
+      // (Fun.same, MODEL.md 3).
+      lookup::FunId fid = declareFun(lookup::Fun::mkFree(f.name, declParams(f.paramsFrom, f.paramsN), f.cLinkage));
+      FunSig* old = nullptr;
+      u32 others = 0;
+      bool otherC = false;
+      // the other functions of that name are those the innermost lookup found
+      for (u32 i = 0; i < funs.n; i++) {
+        if (funs[i].fn == fid) {
+          old = &funs[i];
+          continue;
+        }
+        if (!funFound(i, f.prior)) continue;
+        others++;
+        otherC |= funs[i].cLinkage;
+      }
+      if (old) {
+        // [basic.link]/11: overloads may not differ only in their return types
+        if (old->ret != f.ret) { free(ds.p); return err("a function is redeclared with another return type"); }
+        bool sameParams = old->params.n == f.paramsN;
+        for (u32 k = 0; sameParams && k < f.paramsN; k++) sameParams = old->params[k] == ast.params[f.paramsFrom + k].ty;
+        if (!sameParams) { free(ds.p); return err("a function with C language linkage is redeclared with another type"); }
+        // [dcl.link]/6: the declarations of a function do not give it different language linkages
+        if (f.cLinkage && !old->cLinkage) { free(ds.p); return err("a function is redeclared with C language linkage"); }
+        if (old->defined && (f.hasBody || modelled)) { free(ds.p); return err("redefinition of a function"); }  // [basic.def.odr]/2
+        // [dcl.fct.default]/4: later declarations add default arguments, none supplied twice
+        // ([basic.def.odr]/2: a default argument is a definable item)
+        for (u32 k = 0; k < f.paramsN; k++) {
+          if (old->defaults[k] != NONE && ds[k] != NONE) { free(ds.p); return err("a default argument is supplied again"); }
+          if (ds[k] != NONE) old->defaults[k] = ds[k];
+        }
+        old->defined = old->defined || f.hasBody || modelled;
+        if (f.id != NONE) old->ids.push(f.id);
+        free(ds.p);
+      } else {
+        if (others > 0 && (f.cLinkage || otherC)) {
+          free(ds.p);
+          return err("overloading a function with C language linkage is not in the reference yet");
+        }
+        if (others > 0 && f.name == Str("main")) { free(ds.p); return err("overloading 'main' is not in the reference yet"); }
+        FunSig s{};
+        s.name = f.name;
+        s.ret = f.ret;
+        s.defined = f.hasBody || modelled;
+        for (u32 k = 0; k < f.paramsN; k++) s.params.push(ast.params[f.paramsFrom + k].ty);
+        s.fn = fid;
+        s.defaults = ds;
+        s.cLinkage = f.cLinkage;
+        if (f.id != NONE) s.ids.push(f.id);
+        funs.push(s);
+        old = &funs[funs.n - 1];
+      }
+      // [dcl.fct.default]/4: each parameter after one with a default argument has one
+      {
+        bool seen = false;
+        for (u32 k = 0; k < old->defaults.n; k++) {
+          if (old->defaults[k] != NONE) seen = true;
+          else if (seen) return err("a parameter after one with a default argument has none");
+        }
+      }
+      if (!f.hasBody) continue;
+      // [basic.start.main]/2
+      if (f.name == Str("main") && (!types.isBasic(f.ret, Basic::Int) || f.paramsN != 0))
+        return err("a 'main' other than 'int main()' is not in the reference yet");
+      // [dcl.fct.def.general]/2: the parameter and return types of a definition are complete
+      bool incompleteClass = isClass(f.ret) && !complete(f.ret);
+      for (u32 k = 0; k < f.paramsN; k++) {
+        TypeId pt = ast.params[f.paramsFrom + k].ty;
+        incompleteClass |= isClass(pt) && !complete(pt);
+      }
+      if (incompleteClass) return err("a function is defined with an incomplete parameter or return type");
+      // the parameters, bound to their declarations in the function parameter scope ([basic.scope.param])
+      u32 saved = scope;
+      scope++;
+      level = 1;
+      retTy = f.ret;
+      loops = 0;
+      breakable = 0;
+      inSwitch = false;
+      switchEnum = nullptr;
+      initSinceSwitch = 0;
+      TFun tf{fid, f.ret, prog.params.n, f.paramsN, 0, 0};
+      for (u32 k = 0; k < f.paramsN; k++) {
+        const Param& p = ast.params[f.paramsFrom + k];
+        if (types.isBasic(p.ty, Basic::Void)) return err("a parameter cannot have type void");
+        // an unnamed parameter is an object without a name in the scope, a variable keyed by its
+        // function and position ([dcl.fct]/20); a named one by the event of its declaration
+        lookup::VarId id;
+        if (p.name.n > 0) {
+          if (p.id == NONE) return err("internal: a parameter without the event of its declaration");
+          if (!declare(p.id, NONE, p.name, p.c, p.ty, false, lookup::VarKey::mkLocal(lookup::EventId{p.id}), id)) return false;
+        } else {
+          id = declareVar(lookup::VarKey::mkParam(fid, k));
+        }
+        prog.params.push(TParam{id, p.ty});
+      }
+      Vec<u32> body;
+      bool good = stmts(f.bodyFrom, f.bodyN, body);
+      popScope(saved);
+      if (!good) { free(body.p); return false; }
+      // [basic.start.main]/5: flowing off the end of main is a return with operand 0
+      if (f.name == Str("main")) {
+        u32 ret = mkS(TS::Return);
+        prog.stmts[ret].e = intLit(Basic::Int, 0);
+        body.push(ret);
+      }
+      tf.bodyFrom = prog.lists.n;
+      tf.bodyN = body.n;
+      for (u32 k = 0; k < body.n; k++) prog.lists.push(body[k]);
+      free(body.p);
+      level = 0;
+      prog.funs.push(tf);
+    }
+    return true;
+  }
+
+  // What is checked once the translation unit is complete; mirrors finish in Elab.lean.
+  bool finish() {
+    if (pathOverflow) return err("objects nested too deeply for the C++ implementation");
+    // the definitions by function, for the machine (Program.def?)
+    for (u32 i = 0; i < prog.functions.size(); i++) prog.defOf.push(NONE);
+    for (u32 i = 0; i < prog.funs.n; i++) prog.defOf[prog.funs[i].fn.v] = i;
+    // [basic.start.main]/1: the program defines `main`, a function of the global namespace
+    for (u32 i = 0; i < funs.n; i++)
+      if (funs[i].name == Str("main")) prog.main = funs[i].fn;
+    line = 0;
+    if (!prog.def(prog.main)) return err("no definition of 'main'");
+    // [basic.def.odr]/12: every function that is odr-used is defined (no diagnostic is
+    // required; the reference gives one)
+    for (u32 i = 0; i < prog.funs.n; i++) {
+      const TFun& f = prog.funs[i];
+      for (u32 k = 0; k < f.bodyN; k++)
+        if (!stmtCalls(prog.lists[f.bodyFrom + k])) return false;
+    }
+    for (u32 i = 0; i < prog.globals.n; i++)
+      for (u32 k = 0; k < prog.globals[i].initN; k++)
+        if (!exprCalls(prog.inits[prog.globals[i].initFrom + k].e)) return false;
+    // a destructor is odr-used where it is potentially invoked ([basic.def.odr]/9); here every
+    // user-provided destructor must be defined
+    for (u32 i = 0; i < classes.n; i++)
+      if (classes[i].userDtor && !isDefined(classes[i].dtor))
+        return err("a destructor is declared but not defined");
+    // [basic.def.odr]/12: a static data member that is odr-used is defined (no diagnostic
+    // required; the reference gives one). One that is not has no object; the machine still gets
+    // a variable for it, which nothing observes.
+    for (u32 i = 0; i < classes.n; i++)
+      for (u32 k = 0; k < classes[i].sN; k++) {
+        const StaticInfo& si = staticInfos[classes[i].sFrom + k];
+        if (si.isInline || staticDefined(si.id)) continue;
+        bool used = false;
+        for (u32 f = 0; f < prog.funs.n && !used; f++) {
+          const TFun& fn = prog.funs[f];
+          for (u32 j = 0; j < fn.bodyN && !used; j++) used = stmtOdrUses(prog.lists[fn.bodyFrom + j], si.id);
+          for (u32 j = 0; j < fn.initN && !used; j++) used = odrUses(prog.inits[fn.initFrom + j].e, si.id, 0, 1000000);
+        }
+        for (u32 g = 0; g < prog.globals.n && !used; g++)
+          for (u32 j = 0; j < prog.globals[g].initN && !used; j++)
+            used = odrUses(prog.inits[prog.globals[g].initFrom + j].e, si.id, 0, 1000000);
+        if (used) return err("a static data member is odr-used but not defined");
+      }
+    for (u32 i = 0; i < classes.n; i++)
+      for (u32 k = 0; k < classes[i].sN; k++) {
+        const StaticInfo& si = staticInfos[classes[i].sFrom + k];
+        if (!si.isInline && !si.hasInit && !staticDefined(si.id)) {
+          TGlobal g{Obj::ofVar(si.id), si.ty, prog.inits.n, 0};
+          g.constant = true;
+          prog.globals.push(g);
+        }
+      }
+    // [class.dtor]/13: the plan of destruction of each class whose destructor is not trivial: the
+    // direct non-variant members in the reverse order of their declaration, an array member's
+    // elements in the reverse order of their construction, then the base class subobject
+    for (u32 i = 0; i < classes.n; i++) {
+      if (classes[i].trivialDtor) continue;
+      DtorInfo d{classes[i].id, classes[i].userDtor ? classes[i].dtor : lookup::FunId{}};
+      d.partsFrom = prog.dtorParts.n;
+      const ClassLayout* c = prog.layouts.cls(classes[i].id);
+      if (c && !c->isUnion)
+        for (u32 k = c->membersN; k > 0; k--) dtorParts(Path().with(k - 1), prog.layouts.member(*c, k - 1), 1000);
+      d.partsN = prog.dtorParts.n - d.partsFrom;
+      prog.dtors.push(d);
+    }
+    return true;
+  }
+  // Whether a typed expression odr-uses the variable `id` ([basic.def.odr]/5); mirrors
+  // TExpr.odrUses in Elab.lean: `mode` 1 where the lvalue-to-rvalue conversion is applied to the
+  // expression, 2 where it is a discarded-value expression without one.
+  bool usableConst(lookup::VarId id) const {
+    for (u32 i = 0; i < consts.n; i++)
+      if (consts[i].id == id) return true;
+    return false;
+  }
+  bool odrUses(u32 e, lookup::VarId id, int mode, u32 fuel) const {
+    if (e == NONE || fuel == 0) return false;
+    const TExpr& x = prog.exprs[e];
+    switch (x.kind) {
+      case TK::Var: return x.obj == Obj::ofVar(id) && !(mode == 2 || (mode == 1 && usableConst(id)));
+      case TK::Load: return odrUses(x.a, id, 1, fuel - 1);
+      case TK::Member: return odrUses(x.a, id, mode, fuel - 1);
+      case TK::Deref:
+        if (prog.exprs[x.a].kind == TK::Index && prog.exprs[prog.exprs[x.a].a].kind == TK::Decay)
+          return odrUses(prog.exprs[prog.exprs[x.a].a].a, id, mode, fuel - 1) || odrUses(prog.exprs[x.a].b, id, 0, fuel - 1);
+        break;
+      case TK::Cond:
+        if (x.flag) return odrUses(x.a, id, 0, fuel - 1) || odrUses(x.b, id, mode, fuel - 1) || odrUses(x.c, id, mode, fuel - 1);
+        break;
+      case TK::Comma: return odrUses(x.a, id, 2, fuel - 1) || odrUses(x.b, id, mode, fuel - 1);
+      default: break;
+    }
+    if (x.kind == TK::Call || x.kind == TK::MCall || x.kind == TK::Ctor)
+      for (u32 i = 0; i < x.argsN; i++)
+        if (odrUses(prog.args[x.argsFrom + i], id, 0, fuel - 1)) return true;
+    if (x.kind == TK::Build)
+      for (u32 i = 0; i < x.argsN; i++)
+        if (odrUses(prog.inits[x.argsFrom + i].e, id, 0, fuel - 1)) return true;
+    return odrUses(x.a, id, 0, fuel - 1) || odrUses(x.b, id, 0, fuel - 1) || odrUses(x.c, id, 0, fuel - 1);
+  }
+  bool stmtOdrUses(u32 sid, lookup::VarId id) const {
+    if (sid == NONE) return false;
+    const TStmt& x = prog.stmts[sid];
+    if (x.kind == TS::Block || x.kind == TS::Group)
+      for (u32 i = 0; i < x.listN; i++)
+        if (stmtOdrUses(prog.lists[x.listFrom + i], id)) return true;
+    if (x.kind == TS::Decl)
+      for (u32 i = 0; i < x.listN; i++)
+        if (odrUses(prog.inits[x.listFrom + i].e, id, 0, 1000000)) return true;
+    // [stmt.expr]/1: the expression of an expression statement is a discarded-value expression
+    int mode = x.kind == TS::Expr ? 2 : 0;
+    return odrUses(x.e, id, mode, 1000000) || odrUses(x.e2, id, 0, 1000000) || stmtOdrUses(x.s1, id) ||
+           stmtOdrUses(x.s2, id) || stmtOdrUses(x.s3, id);
+  }
+
+  // Whether a function that is called is defined: a function that is not a member by one of its
+  // declarations (or modelled), another by its definition (isDefined in finish, Elab.lean).
+  bool calledDefined(lookup::FunId f) const {
+    for (u32 i = 0; i < funs.n; i++)
+      if (funs[i].fn == f) return funs[i].defined;
+    return isDefined(f);
+  }
+  // The functions a typed expression calls, those it odr-uses ([basic.def.odr]/8), must be
+  // defined (/12).
+  bool exprCalls(u32 e) {
+    if (e == NONE) return true;
+    const TExpr& x = prog.exprs[e];
+    if ((x.kind == TK::Call || x.kind == TK::MCall || x.kind == TK::Ctor) && !calledDefined(x.fn)) {
+      const lookup::Fun& k = prog.functions[x.fn];
+      return err(k.tag == lookup::FunKind::Ctor     ? "a constructor is called but not defined"
+                 : k.tag == lookup::FunKind::Free ? "a function is called but not defined"
+                 : k.isStatic                     ? "a static member function is called but not defined"
+                                                  : "a member function is called but not defined");
+    }
+    if (x.kind == TK::Call || x.kind == TK::MCall || x.kind == TK::Ctor)
+      for (u32 i = 0; i < x.argsN; i++)
+        if (!exprCalls(prog.args[x.argsFrom + i])) return false;
+    if (x.kind == TK::Build)
+      for (u32 i = 0; i < x.argsN; i++)
+        if (!exprCalls(prog.inits[x.argsFrom + i].e)) return false;
+    return exprCalls(x.a) && exprCalls(x.b) && exprCalls(x.c);
+  }
+  // The subobjects at `path` of type `ty` a destructor destroys, the last constructed first
+  // (mirrors DtorPlan.partsOf in Elab.lean).
+  bool classHasDtor(ClassId id) const {
+    for (u32 i = 0; i < classes.n; i++)
+      if (classes[i].id == id) return !classes[i].trivialDtor;
+    return false;
+  }
+  void dtorParts(const Path& path, TypeId ty, u32 fuel) {
+    if (fuel == 0) return;
+    if (types[ty].kind == TyKind::Class && classHasDtor(types[ty].cls)) {
+      if (path.overflow) pathOverflow = true;
+      prog.dtorParts.push(DtorPart{prog.paths.n, path.n, types[ty].cls});
+      for (u32 i = 0; i < path.n; i++) prog.paths.push(path.p[i]);
+    } else if (types[ty].kind == TyKind::Array) {
+      for (u32 i = types[ty].bound; i > 0; i--) dtorParts(path.with(i - 1), types[ty].inner, fuel - 1);
+    }
+  }
+  // [expr.call]/7, implementation-defined: whether a parameter of type `ty` is destroyed at the
+  // end of the full-expression containing the call (mirrors paramAtEnd in Sequencing.lean).
+  bool paramAtEnd(TypeId ty) const {
+    if (policy.paramEnd != ParamEnd::Itanium || types[ty].kind != TyKind::Class) return false;
+    for (u32 i = 0; i < prog.dtors.n; i++)
+      if (prog.dtors[i].cls == types[ty].cls) return true;
+    return false;
+  }
+
+  // The sequencing step (mirrors formal/Cxx/Sema/Sequencing.lean, which lists the constructs and
+  // their rules): every order the draft leaves open, an Unset Seq, becomes the policy's, so the
+  // machine executes an order semantic analysis chose. [intro.execution]/16: a constant
+  // initializer is evaluated as a core constant expression, in lexical order. It also decides
+  // by the policy when each parameter is destroyed ([expr.call]/7).
+  static bool openOrder(TK k) {
+    switch (k) {
+      // [intro.execution]/10: unsequenced operands
+      case TK::FArith: case TK::FCmp: case TK::Arith: case TK::Cmp: case TK::PtrAdd: case TK::PtrDiff:
+      case TK::PtrCmp:
+      // [expr.call]/8: indeterminately sequenced initializations of the parameters
+      case TK::Call: case TK::MCall: case TK::Ctor:
+        return true;
+      default: return false;
+    }
+  }
+  void seqExpr(u32 e, Seq o, u32 fuel) {
+    if (e == NONE || fuel == 0) return;
+    TExpr& x = prog.exprs[e];
+    if (openOrder(x.kind) && x.seq == Seq::Unset) x.seq = o;
+    if (x.kind == TK::Call || x.kind == TK::MCall || x.kind == TK::Ctor)
+      for (u32 i = 0; i < x.argsN; i++) seqExpr(prog.args[x.argsFrom + i], o, fuel - 1);
+    if (x.kind == TK::Build)
+      for (u32 i = 0; i < x.argsN; i++) seqExpr(prog.inits[x.argsFrom + i].e, o, fuel - 1);
+    seqExpr(x.a, o, fuel - 1);
+    seqExpr(x.b, o, fuel - 1);
+    seqExpr(x.c, o, fuel - 1);
+  }
+  void seqStmt(u32 id, Seq o) {
+    if (id == NONE) return;
+    const TStmt& x = prog.stmts[id];
+    if (x.kind == TS::Block || x.kind == TS::Group)
+      for (u32 i = 0; i < x.listN; i++) seqStmt(prog.lists[x.listFrom + i], o);
+    if (x.kind == TS::Decl)
+      for (u32 i = 0; i < x.listN; i++) seqExpr(prog.inits[x.listFrom + i].e, o, 1000000);
+    seqExpr(x.e, o, 1000000);
+    seqExpr(x.e2, o, 1000000);
+    seqStmt(x.s1, o);
+    seqStmt(x.s2, o);
+    seqStmt(x.s3, o);
+  }
+  bool sequence() {
+    Seq o = policy.order == Order::RightToLeft ? Seq::Reversed : Seq::Written;
+    for (u32 i = 0; i < prog.funs.n; i++) {
+      const TFun& f = prog.funs[i];
+      for (u32 k = 0; k < f.bodyN; k++) seqStmt(prog.lists[f.bodyFrom + k], o);
+      for (u32 k = 0; k < f.initN; k++) seqExpr(prog.inits[f.initFrom + k].e, o, 1000000);
+      for (u32 k = 0; k < f.paramsN; k++) prog.params[f.paramsFrom + k].atEnd = paramAtEnd(prog.params[f.paramsFrom + k].ty);
+    }
+    for (u32 i = 0; i < prog.globals.n; i++) {
+      const TGlobal& g = prog.globals[i];
+      for (u32 k = 0; k < g.initN; k++) seqExpr(prog.inits[g.initFrom + k].e, g.constant ? Seq::Written : o, 1000000);
+    }
+    return true;
+  }
+  bool stmtCalls(u32 id) {
+    if (id == NONE) return true;
+    const TStmt& x = prog.stmts[id];
+    if (x.kind == TS::Block || x.kind == TS::Group)
+      for (u32 i = 0; i < x.listN; i++)
+        if (!stmtCalls(prog.lists[x.listFrom + i])) return false;
+    if (x.kind == TS::Decl)
+      for (u32 i = 0; i < x.listN; i++)
+        if (!exprCalls(prog.inits[x.listFrom + i].e)) return false;
+    return exprCalls(x.e) && exprCalls(x.e2) && stmtCalls(x.s1) && stmtCalls(x.s2) && stmtCalls(x.s3);
+  }
+};
+
+}  // namespace
+
+namespace {
+struct SemaSink : DeclSink {
+  Sema& s;
+  explicit SemaSink(Sema& x) : s(x) {}
+  bool decls(const lookup::State& lk) override { return s.decls(lk); }
+};
+}  // namespace
+
+bool translate(const Target& t, const Dialect& dialect, const Policy& policy, const Vec<lex::Token>& toks,
+               Types& types, Ast& ast, Program& prog, Diag& diag, const LookupOptions* opts) {
+  Sema s(t, dialect, policy, ast, toks, types, prog, diag);
+  SemaSink sink(s);
+  // the orders the draft leaves open are decided by the policy once the program is complete
+  return parse(toks, types, ast, diag, &sink, opts) && s.finish() && s.sequence();
+}
+
+}  // namespace lang

@@ -1,0 +1,588 @@
+import Cxx.Sema.Access
+import Cxx.Sema.Events
+import Cxx.Query
+/-! Semantic analysis's declarations and its name lookup ([basic.lookup], [basic.lookup.unqual],
+[basic.lookup.qual], [class.member.lookup] for single inheritance, [basic.scope.hiding]).
+
+The declarations are events of the log (MODEL.md 2.1; DESIGN.md, "Translation state and
+visibility"), whose types `schema/events.schema` generates (`Events.lean`): the parser appends
+one at each point of declaration ([basic.scope.pdecl]): a declaration in a namespace, block or
+enumeration scope (`declare`), a member (`declareMember`), a class (`declareClass`), the start of
+its definition (`beginDefinition`) and its completion (`complete`); a scope is an event too, so a
+declaration names the scope it binds its name in. The log only grows. A state is the log up to a
+point, with the context there (MODEL.md 2.3): the chain of scopes, innermost first, and the access
+context. So a declaration precedes a point exactly when it is in the log of the state there
+([basic.lookup.general]/2), and a scope that has ended keeps its declarations in the log but is no
+longer on the chain. A class scope binds no names: its names are the members of its class, so a
+search in it from a point in the member-specification finds the members declared before that
+point, and from a complete-class context, parsed once the class is complete, every member
+([class.member.lookup]/3).
+
+Every question the parser asks about a name is answered by `classify` (DESIGN.md, component 3), a
+query (`Cxx/Query.lean`) that reads the log only through `Read`s: what it read, `classifyTraced`
+records, and an event that answers none of those reads leaves its answer unchanged (MODEL.md 5,
+tracked reuse; `Formal/Lookup.lean` proves it of `classify`). `Memo.valid` says when a remembered
+answer may be reused. Mirrored by `src/lang/lookup.h`. -/
+namespace Cxx.Lookup
+open Cxx.Query (Query ask)
+
+/-- A scope on the chain: the scope its event opened, with that event's region and guard. -/
+structure Scope where
+  id : ScopeId
+  region : Region
+  guard : Bool := false
+  deriving DecidableEq, Repr
+
+abbrev Log := List (EventId × Event)
+
+/-- The declarations before a point and the context there: the log, latest first, each event with
+its ID; the scope chain, innermost first, the last the namespace scope (the log's first event);
+and the access context (MODEL.md 2.3, α): the classes of which the point occurs in a direct member
+([class.access.base]/5), or `any` in a declaration whose access is checked again once the entity
+it declares is known ([class.access.general]/5). -/
+structure State where
+  log : Log := [(⟨0⟩, .scope .ns false)]
+  scopes : List Scope := [{ id := ⟨0⟩, region := .ns }]
+  access : List ClassId := []
+  any : Bool := false
+  /-- The tables of classes and enumerations, entities whose IDs the parser decides from their keys
+  before it stores them (MODEL.md 3, E1; `declareClassKey`, `declareEnumKey`). They grow with the
+  log, and a scope that ends keeps what they gained (`after`). -/
+  classes : Classes := #[]
+  enums : Enums := #[]
+
+/-- The number of events in the log: the next event's ID. -/
+def State.len (st : State) : Nat :=
+  match st.log with
+  | (i, _) :: _ => i.val + 1
+  | [] => 0
+
+/-- Appends an event. -/
+def State.add (st : State) (e : Event) : State := { st with log := (⟨st.len⟩, e) :: st.log }
+
+/-- The answer to a read: the events of the log that answer it, latest first (MODEL.md 5). -/
+def answer (log : Log) (r : Read) : Log := log.filter fun p => r.matches p.2
+
+def State.answer (st : State) (r : Read) : Log := Lookup.answer st.log r
+
+abbrev Q := Query Read Log
+
+/-! ### What is known of classes -/
+
+/-- A member of a class ([class.mem.general]/3): its name, what it is, its declared access, and its
+declaration. -/
+structure Member where
+  name : String
+  kind : Kind
+  access : Access
+  id : EventId
+
+/-- What the log says of a class: its name, the class-key `union` ([dcl.type.elab]/7), `final`
+([class.pre]/1), its direct base class and the access of the base-specifier
+([class.derived.general]/1, [class.access.base]/2), the class it is a member of ([class.nest]),
+whether its definition has begun, which declares its injected-class-name ([class.pre]/2), that
+event, and `head`, the classes of which a point at its class-head occurs in a direct member
+([class.access.base]/5): in its scope `R` occurs in a direct member of it and of those. -/
+structure ClassRec where
+  id : ClassId
+  name : String
+  isUnion : Bool := false
+  final : Bool := false
+  base : Option (ClassId × Access) := none
+  outer : Option ClassId := none
+  injected : Bool := false
+  head : List ClassId := []
+  defn : Option EventId := none
+
+/-- The record of class `c` from the events that answer `.cls c`, latest first: its declaration and
+the start of its latest definition. -/
+def ClassRec.ofEvents (c : ClassId) (evs : Log) : Option ClassRec :=
+  let decl := evs.findSome? fun p => match p.2 with
+    | .classDecl _ n u o => some (n, u, o)
+    | _ => none
+  decl.map fun (n, u, o) =>
+    let r : ClassRec := { id := c, name := n, isUnion := u, outer := o }
+    match evs.findSome? (fun p => match p.2 with
+      | .define _ b a f h => some (p.1, b, a, f, h)
+      | _ => none) with
+    | some (i, b, a, f, h) => { r with base := b.map (·, a), final := f, injected := true, head := h, defn := some i }
+    | none => r
+
+/-- The members of the events that answer `.member c n`, latest first. -/
+def membersOf (evs : Log) : List Member :=
+  evs.filterMap fun p => match p.2 with
+    | .member _ a n k => some { name := n, kind := k, access := a, id := p.1 }
+    | _ => none
+
+/-- The latest member of the events that answer `.member c n`. -/
+def memberOf (evs : Log) : Option Member := (membersOf evs).head?
+
+/-- The lookup set of a name in a class's own scope ([class.member.lookup]/3, [basic.lookup.general]/3):
+its members of that name of the kind of the latest, a type or not ([basic.scope.hiding]/2), latest
+first. More than one only for overloaded member functions ([over.load]). -/
+def memberSet (ms : List Member) : List EventId :=
+  match ms with
+  | m :: _ => (ms.filter (·.kind.isType == m.kind.isType)).map (·.id)
+  | [] => []
+
+def readCls (c : ClassId) : Q (Option ClassRec) := do pure (ClassRec.ofEvents c (← ask (.cls c)))
+
+/-- The member `n` declared in class `x` itself. -/
+def readOwn (x : ClassId) (n : String) : Q (Option Member) := do pure (memberOf (← ask (.member x n)))
+
+/-- The member `n` declared in class `x` itself, and the lookup set of `n` there. -/
+def readOwnSet (x : ClassId) (n : String) : Q (Option (Member × List EventId)) := do
+  let ms := membersOf (← ask (.member x n))
+  pure (ms.head?.map (·, memberSet ms))
+
+/-- The records of class `c` and of its base classes, nearest first. -/
+def readChain : Nat → ClassId → Q (List ClassRec)
+  | 0, _ => pure []
+  | fuel + 1, c => do
+    match ← readCls c with
+    | none => pure []
+    | some r =>
+      match r.base with
+      | some (b, _) => pure (r :: (← readChain fuel b))
+      | none => pure [r]
+
+/-- The records on the chains of base classes of each of `cs`. -/
+def readChains : List ClassId → Q (List ClassRec)
+  | [] => pure []
+  | c :: cs => do pure ((← readChain 1000 c) ++ (← readChains cs))
+
+/-- The access rules' view ([class.access.base]) over records read from the log, which must hold
+every class whose base the rules ask for: those on the chains of the naming class and of the
+classes of `inMember`. -/
+def viewOf (recs : List ClassRec) (inMember : List ClassId) (any : Bool) : Access.View :=
+  { base := fun x => (recs.find? (·.id == x)).bind (·.base), inMember := inMember, any := any }
+
+def ClassRec.injectedName (r : ClassRec) : Option String :=
+  if r.injected && r.name != "" then some r.name else none
+
+/-- [class.member.lookup]/3 to /5 for single inheritance, over any records of the classes: the
+lookup set of a name in class `c` is that of the nearest class on the chain of its base classes
+whose scope declares it, as `find` says. That class, the number of base class hops to it, and what
+`find` gives. The searches of the classification query search with it, those semantic analysis
+asks at its point included (`classifyAt`). -/
+def nearest {m : Type → Type} [Monad m] {α : Type} (v : Access.View) (c : ClassId) (find : ClassId → m (Option α)) :
+    m (Option (ClassId × Nat × α)) :=
+  go (v.chain 1000 c) 0
+where
+  go : List ClassId → Nat → m (Option (ClassId × Nat × α))
+    | [], _ => pure none
+    | x :: xs, k => do
+      match ← find x with
+      | some a => pure (some (x, k, a))
+      | none => go xs (k + 1)
+
+/-! ### The context of a query and the classification query
+
+Every question the parser asks about a name goes through `classify`: whether it names a type (and
+whether that is a typedef-name), something that is not a type, or nothing, as a given lookup finds
+it from a given point (MODEL.md 2.3). Template names and namespace names come with templates and
+namespaces. -/
+
+/-- The lookups the parser asks for. -/
+inductive Lookup where
+  /-- Unqualified name lookup ([basic.lookup.unqual]): the first scope, from the innermost, that
+  declares the name, a class scope with its base classes ([class.member.lookup]). -/
+  | unqual
+  /-- A lookup that considers only types: in an elaborated-type-specifier ([basic.lookup.elab]/1),
+  for the name before `::` ([basic.lookup.qual.general]/1) and in a base-specifier
+  ([class.derived.general]/2). -/
+  | typeOnly
+  /-- The innermost scope only: a declaration there that the new one would correspond to
+  ([basic.scope.scope]/4). -/
+  | innermost
+  /-- Qualified lookup in class `c` ([class.qual]/1): its scope, then its base classes nearest
+  first ([class.member.lookup]), where a base class's injected-class-name is a member. -/
+  | member (c : ClassId)
+  /-- The scope of class `c` alone, its injected-class-name included ([class.pre]/2, /3,
+  [class.mfct]/2). -/
+  | own (c : ClassId)
+  deriving DecidableEq, Repr
+
+/-- What a query may consult besides the log (MODEL.md 2.3): the scope chain σ, the access
+context α, and the kind of lookup. -/
+structure QCtx where
+  scopes : List Scope
+  access : List ClassId
+  any : Bool
+  lookup : Lookup
+  deriving DecidableEq, Repr
+
+structure Ctx where
+  /-- The lookup point: the declarations before it, and the context there. -/
+  st : State
+  lookup : Lookup := .unqual
+
+def Ctx.qctx (cx : Ctx) : QCtx :=
+  { scopes := cx.st.scopes, access := cx.st.access, any := cx.st.any, lookup := cx.lookup }
+
+/-- The scope chain at the lookup point, innermost first. -/
+def Ctx.scopes (cx : Ctx) : List Region := cx.st.scopes.map (·.region)
+
+structure Found where
+  kind : Kind := .none
+  /-- For a lookup in a class, the class whose scope declares the name. -/
+  decl : Option ClassId := none
+  /-- The declaration found: its event, a member's, or for an injected-class-name the start of
+  its class's definition ([class.pre]/2). -/
+  id : Option EventId := none
+  /-- The lookup set ([basic.lookup.general]/3): the declarations of the name the search found in
+  the scope or the class where it found it, of the kind of the one found, a type or not, since a
+  class or enumeration is hidden by a variable, function or enumerator of its scope
+  ([basic.scope.hiding]/2); latest first, `id` the first. More than one for overloaded functions
+  and for redeclarations. Semantic analysis binds the name to these (MODEL.md 14). -/
+  decls : List EventId := []
+  /-- For a member found by a search in the scope of a class, that class: the naming class
+  ([class.access.base]/5), whose scope the search found it in with its base classes'. -/
+  naming : Option ClassId := none
+  /-- Found by the innermost lookup in the parent scope of a guarded scope ([basic.scope.block]/2). -/
+  parent : Bool := false
+  /-- The name is an injected-class-name ([class.pre]/2) found as a member. -/
+  injected : Bool := false
+  /-- A member type found by a search in the scope of a class `d` from its base classes is not
+  accessible as named there, `R` occurring in a direct member of `d` ([class.access.base]/5):
+  naming it is ill-formed ([class.access.general]/4, access is checked after lookup). -/
+  inaccessible : Bool := false
+  deriving BEq, Repr
+
+/-- A search in the scope of class `c` for an unqualified name ([class.member.lookup]/3 to /5, for
+single inheritance): its own members, then its injected-class-name ([class.pre]/2), then those of
+its base classes nearest first, the lookup set being that of the first class that declares the
+name. With `typeOnly`, only types are considered. -/
+def searchClass (cx : QCtx) (c : ClassId) (n : String) (typeOnly : Bool) : Q (Option Found) := do
+  let heads := ((← readCls c).map (·.head)).getD []
+  let recs ← readChains (c :: heads ++ cx.access)
+  let view := viewOf recs cx.access cx.any
+  let v : Access.View := { view with inMember := c :: heads, any := false }
+  let wanted (k : Kind) := !typeOnly || k.isType
+  let r ← nearest view c fun x => do
+    let ok (acc : Access) := x == c || v.memberAccessible x acc 1000 c
+    match ← readOwnSet x n with
+    | some (m, ds) =>
+      pure (if !wanted m.kind then none
+        else some { kind := m.kind, decl := some x, id := some m.id, decls := ds, naming := some c,
+                    inaccessible := m.kind.isType && !ok m.access })
+    | none =>
+      let rx := recs.find? (·.id == x)
+      if (rx.bind (·.injectedName)) == some n then
+        pure (some { kind := .type (.classT x) false, decl := some x, id := rx.bind (·.defn),
+                     decls := (rx.bind (·.defn)).toList, naming := some c, injected := true,
+                     inaccessible := !ok .pub })
+      else pure none
+  pure (r.map (·.2.2))
+
+/-- The latest declaration among the events that answer `.names s n`, of a type if `typeOnly`,
+with the lookup set: those of its kind, a type or not ([basic.scope.hiding]/2). -/
+def declOf (evs : Log) (typeOnly : Bool) : Option Found :=
+  let ds := evs.filterMap fun p => match p.2 with
+    | .decl _ _ k => if !typeOnly || k.isType then some (p.1, k) else none
+    | _ => none
+  match ds with
+  | (i, k) :: _ => some { kind := k, id := some i, decls := (ds.filter (·.2.isType == k.isType)).map (·.1) }
+  | [] => none
+
+/-- A search in one scope ([basic.lookup.general]/3). -/
+def searchScope (cx : QCtx) (s : Scope) (n : String) (typeOnly : Bool) : Q (Option Found) := do
+  match declOf (← ask (.names s.id n)) typeOnly with
+  | some f => pure (some f)
+  | none =>
+    match s.region with
+    | .cls c | .complete c => searchClass cx c n typeOnly
+    | _ => pure none
+
+/-- The first scope of the chain, from the innermost, that declares the name. -/
+def searchChain (cx : QCtx) (n : String) (typeOnly : Bool) : List Scope → Q Found
+  | [] => pure {}
+  | s :: rest => do
+    match ← searchScope cx s n typeOnly with
+    | some f => pure f
+    | none => searchChain cx n typeOnly rest
+
+/-- A declaration of `n` in the scope `s` alone, its class's own members for a class scope. -/
+def inScope (s : Scope) (n : String) : Q (Option Found) := do
+  match declOf (← ask (.names s.id n)) false with
+  | some f => pure (some f)
+  | none =>
+    match s.region with
+    | .cls c | .complete c => do
+      pure ((← readOwnSet c n).map fun (m, ds) => { kind := m.kind, decl := some c, id := some m.id, decls := ds, naming := some c })
+    | _ => pure none
+
+/-- The classification query. -/
+def classifyQ (cx : QCtx) (n : String) : Q Found :=
+  match cx.lookup with
+  | .unqual => searchChain cx n false cx.scopes
+  | .typeOnly => searchChain cx n true cx.scopes
+  | .innermost =>
+    match cx.scopes with
+    | s :: rest => do
+      match ← inScope s n with
+      | some f => pure f
+      | none =>
+        -- [basic.scope.block]/2: and the parent scope of a guarded one
+        match s.guard, rest with
+        | true, p :: _ => do pure (((← inScope p n).map ({ · with parent := true })).getD {})
+        | _, _ => pure {}
+    | [] => pure {}
+  | .member c => do
+    let recs ← readChain 1000 c
+    let found ← nearest (viewOf recs cx.access cx.any) c fun x => do
+      match ← readOwnSet x n with
+      | some (m, ds) => pure (some ({ kind := m.kind, decl := some x, id := some m.id, decls := ds, naming := some c } : Found))
+      | none =>
+        let rx := recs.find? (·.id == x)
+        if x != c && (rx.bind (·.injectedName)) == some n then
+          pure (some { kind := .type (.classT x) false, decl := some x, id := rx.bind (·.defn),
+                       decls := (rx.bind (·.defn)).toList, naming := some c, injected := true })
+        else pure none
+    pure ((found.map (·.2.2)).getD {})
+  | .own c => do
+    match ← readOwnSet c n with
+    | some (m, ds) => pure { kind := m.kind, decl := some c, id := some m.id, decls := ds, naming := some c }
+    | none =>
+      let r ← readCls c
+      if (r.bind (·.injectedName)) == some n then
+        pure { kind := .type (.classT c) false, decl := some c, id := r.bind (·.defn), decls := (r.bind (·.defn)).toList,
+               naming := some c, injected := true }
+      else pure {}
+
+/-- The single classification query, answered at the lookup point. -/
+def classify (cx : Ctx) (n : String) : Found := Query.run cx.st.answer (classifyQ cx.qctx n)
+
+/-- The classification and the reads it made. -/
+def classifyTraced (cx : Ctx) (n : String) : Found × List Read := Query.runTraced cx.st.answer (classifyQ cx.qctx n)
+
+/-- Whether member `n` of class `c`, designated in `c`, can be named here ([class.access.base]/5);
+an injected-class-name is a public member ([class.pre]/2). -/
+def memberAccessibleQ (cx : QCtx) (c : ClassId) (n : String) : Q Bool := do
+  let f ← classifyQ { cx with lookup := .member c } n
+  match f.decl with
+  | some x =>
+    let acc ← if f.injected then pure .pub else do pure (((← readOwn x n).map (·.access)).getD .pub)
+    let recs ← readChains (c :: cx.access)
+    pure ((viewOf recs cx.access cx.any).memberAccessible x acc 1000 c)
+  | none => pure true
+
+/-! ### Completeness at a point (MODEL.md 2.3)
+
+A class or an enumeration is complete at a point once its completion precedes the point
+([basic.types.general]/5, [class.mem.general]/8, [dcl.enum]/6): its `complete` or `enumComplete`
+event is in the log before it. A complete-class context is parsed once its classes are complete
+([class.mem.general]/11, MODEL.md 2.4), so its point has them complete. Semantic analysis asks this
+of the log at the point it has reached (`Elab.Env.complete`); it is a query like `classify`, so its
+answer too depends only on what it read (`Formal/Lookup.lean`). -/
+
+def completeQ (c : ClassId) : Q Bool := do pure !(← ask (.complete c)).isEmpty
+def enumCompleteQ (e : EnumId) : Q Bool := do pure !(← ask (.enumComplete e)).isEmpty
+
+/-- The log at point `p`: its events before `p`. -/
+def upTo (log : Log) (p : Nat) : Log := log.filter (·.1.val < p)
+
+/-- Whether class `c` is complete at point `p` of the log. -/
+def isComplete (log : Log) (p : Nat) (c : ClassId) : Bool := Query.run (answer (upTo log p)) (completeQ c)
+
+/-- Whether enumeration `e` is complete at point `p` of the log. -/
+def isEnumComplete (log : Log) (p : Nat) (e : EnumId) : Bool := Query.run (answer (upTo log p)) (enumCompleteQ e)
+
+/-! ### Lookups semantic analysis asks at the point it has reached
+
+The lookup context of a member-qualified name is the type of its object expression
+([basic.lookup.qual.general]/2), which semantic analysis knows only once it has analysed that
+expression; so semantic analysis asks the lookup of the name after `.` and `->` itself, and so the
+lookup of a name after a nested-name-specifier that nominates a class (`C::m`, `&C::m`,
+[class.qual]/1) and of a designator's identifier in its aggregate ([dcl.init.aggr]/3.1). Each is a
+qualified name lookup in a class from the point where the name appears
+([basic.lookup.qual.general]/3, [class.member.lookup]): the same query as the parser's, `classifyQ`
+with `.member c`, run over the log up to the point analysis has reached (`upTo`, `Elab.Env.point`).
+
+That query reads neither the scope chain σ nor the access context: it reads the members of the name
+in each class of the chain of base classes and what is known of those classes (`readOwnSet`,
+`readCls`), and the view it builds of them answers only `chain`, which reads no access context
+(`viewOf`). The search in a class scope from within it (`searchClass`, of an unqualified name) also
+reads the class-heads (`ClassRec.head`), but only for the access of member types; `.member` and
+`.own` do not. So the least context that gives the same answer is the log at the point with σ
+empty; semantic analysis passes the access context of the construct as α, which the answer does not
+depend on and the access checks after lookup use ([class.access.general]/4). -/
+
+/-- The state at point `p` of the log as semantic analysis asks in it: the log up to `p`, no scope
+chain, and the access context `access` (the classes of which the construct occurs in a direct
+member, [class.access.base]/5). -/
+def State.at (log : Log) (p : Nat) (access : List ClassId) : State :=
+  { log := upTo log p, scopes := [], access := access, any := false }
+
+/-- The classification query with lookup `l` (`.member c` or `.own c`) at point `p` of the log. -/
+def classifyAt (log : Log) (p : Nat) (access : List ClassId) (l : Lookup) (n : String) : Found :=
+  classify { st := State.at log p access, lookup := l } n
+
+/-- And the reads it made. -/
+def classifyAtTraced (log : Log) (p : Nat) (access : List ClassId) (l : Lookup) (n : String) : Found × List Read :=
+  classifyTraced { st := State.at log p access, lookup := l } n
+
+/-- What the log at point `p` says of class `c`, by the read `.cls c` (`readCls`): its declaration
+and the start of its definition, so its base class ([class.derived.general]/2). -/
+def clsAt (log : Log) (p : Nat) (c : ClassId) : Option ClassRec := Query.run (answer (upTo log p)) (readCls c)
+
+/-- The base classes as the access rules see them at point `p` ([class.access.base]): those the
+`define` events before `p` give, as `viewOf` builds them from the records `readChains` reads; R
+occurring in a direct member of each class of `inMember`. -/
+def viewAt (log : Log) (p : Nat) (inMember : List ClassId) : Access.View :=
+  { base := fun x => (clsAt log p x).bind (·.base), inMember := inMember }
+
+/-! ### Reuse of a classification (MODEL.md 5, tracked)
+
+A remembered answer may be given again at a later point with the same context when no event
+committed since answers any read it made; `Formal/Lookup.lean` proves that the answer is then the
+same. Drivers can check this as they translate (`lookup.h`, `--check-reuse`). -/
+
+structure Memo where
+  cx : QCtx
+  name : String
+  /-- The length of the log when it was computed. -/
+  point : Nat
+  reads : List Read
+  found : Found
+
+def Memo.make (cx : Ctx) (n : String) : Memo :=
+  let (f, rs) := classifyTraced cx n
+  { cx := cx.qctx, name := n, point := cx.st.len, reads := rs, found := f }
+
+/-- The events committed since a point of the log. -/
+def State.since (st : State) (p : Nat) : Log := st.log.takeWhile (·.1.val ≥ p)
+
+/-- Whether the memo answers `n` in context `cx`, whose log extends the one it was made in: the
+same context and name, and no event since answers a read it made. -/
+def Memo.valid (m : Memo) (cx : Ctx) (n : String) : Bool :=
+  m.cx == cx.qctx && m.name == n && (cx.st.since m.point).all fun p => m.reads.all fun r => !r.matches p.2
+
+/-! ### Entering declarations
+
+Each appends to the log; none removes from it (`Formal/Lookup.lean`, `ops_extend`). -/
+
+/-- Declares `n` in the innermost scope. -/
+def State.declare (st : State) (n : String) (k : Kind) : State :=
+  match st.scopes with
+  | s :: _ => st.add (.decl s.id n k)
+  | [] => st.add (.decl ⟨0⟩ n k)
+
+/-- Declares `n` as a member of class `c` with access `acc` ([class.mem.general]/3). -/
+def State.declareMember (st : State) (c : ClassId) (acc : Access) (n : String) (k : Kind) : State :=
+  st.add (.member c acc n k)
+
+def State.cls? (st : State) (c : ClassId) : Option ClassRec := ClassRec.ofEvents c (st.answer (.cls c))
+
+def State.isUnion (st : State) (c : ClassId) : Bool := ((st.cls? c).map (·.isUnion)).getD false
+def State.isFinal (st : State) (c : ClassId) : Bool := ((st.cls? c).map (·.final)).getD false
+def State.outerClass (st : State) (c : ClassId) : Option ClassId := (st.cls? c).bind (·.outer)
+
+/-- Declares the class `c` named `n` (empty if unnamed) unless it is declared: with the class-key
+`union`, and as a member of `outer`. -/
+def State.declareClass (st : State) (c : ClassId) (n : String) (isUnion : Bool) (outer : Option ClassId := none) : State :=
+  if (st.cls? c).isSome then st else st.add (.classDecl c n isUnion outer)
+
+/-- The definition of class `c` begins: its base class, `final`, its injected-class-name
+([class.pre]/2), and the access context at its class-head ([class.access.base]/5). -/
+def State.beginDefinition (st : State) (c : ClassId) (base : Option (ClassId × Access)) (final : Bool) : State :=
+  st.add (.define c (base.map (·.1)) ((base.map (·.2)).getD .pub) final st.access)
+
+/-- Class `c` is complete ([class.mem.general]/8). -/
+def State.complete (st : State) (c : ClassId) : State := st.add (.complete c)
+
+/-- Enumeration `e` is complete ([dcl.enum]/6). -/
+def State.completeEnum (st : State) (e : EnumId) : State := st.add (.enumComplete e)
+
+/-- Opens a scope of the given kind; a class scope opens the access region of its class
+([class.access.general]/2). -/
+def State.enter (st : State) (r : Region) : State :=
+  { st.add (.scope r false) with
+    scopes := { id := ⟨st.len⟩, region := r } :: st.scopes,
+    access := match r with | .cls c | .complete c => c :: st.access | _ => st.access }
+
+/-- Enters again a scope that was opened earlier, a function parameter scope for the function's body
+([basic.scope.param]/1): it is on the chain again, and no event is committed. -/
+def State.reenter (st : State) (s : Scope) : State := { st with scopes := s :: st.scopes }
+
+/-- The innermost scope, which `reenter` can enter again. -/
+def State.innermost (st : State) : Scope := st.scopes.headD { id := ⟨0⟩, region := .ns }
+
+/-! ### Classes and enumerations as entities (MODEL.md 3)
+
+The parser decides the ID of a class or an enumeration from its key before it stores the ID
+anywhere (E1): equal keys declare one entity ([basic.scope.scope]/4, [basic.link]/8), so a
+declaration gets the entry of the table whose key it has, or else a new one. -/
+
+/-- The key of a class or an enumeration named `n` whose target scope is the innermost scope
+([basic.scope.scope]/2): a member of the class whose scope that is ([class.mem.general]/3), or of
+that namespace or block scope; unnamed (`n` empty), by the event of its first declaration, the next
+event committed here. -/
+def State.keyHere (st : State) (n : String) : ClassKey :=
+  if n == "" then .unnamed ⟨st.len⟩
+  else match st.innermost.region with
+    | .cls c | .complete c => .member c n
+    | _ => .named st.innermost.id n
+
+/-- The same key, for an enumeration. -/
+def ClassKey.toEnum : ClassKey → EnumKey
+  | .named s n => .named s n
+  | .member c n => .member c n
+  | .unnamed e => .unnamed e
+
+/-- The class a declaration with key `k` declares, and the state with the table after it. -/
+def State.declareClassKey (st : State) (k : ClassKey) : State × ClassId :=
+  let (t, c) := st.classes.declare k
+  ({ st with classes := t }, c)
+
+/-- The enumeration a declaration with key `k` declares, and the state with the table after it. -/
+def State.declareEnumKey (st : State) (k : EnumKey) : State × EnumId :=
+  let (t, e) := st.enums.declare k
+  ({ st with enums := t }, e)
+
+/-- Whether a class has key `k`, as an enumeration would have it: they would be one entity
+([basic.link]/8). -/
+def State.classHasKey (st : State) (k : ClassKey) : Bool := st.classes.contains k
+def State.enumHasKey (st : State) (k : EnumKey) : Bool := st.enums.contains k
+
+/-- Opens the block scope of the substatement of a `for` statement, or of the compound-statement of
+a function body, whose declarations also conflict with those of its parent scope, the
+init-statement's or the function parameter scope ([basic.scope.block]/1, /2). -/
+def State.enterGuarded (st : State) : State :=
+  { st.add (.scope .block true) with scopes := { id := ⟨st.len⟩, region := .block, guard := true } :: st.scopes }
+
+/-- After a scope that was entered from `outer` ends: the scopes and the access context of `outer`,
+and the log and the tables of `inner`, which only grew. -/
+def State.after (outer inner : State) : State :=
+  { outer with log := inner.log, classes := inner.classes, enums := inner.enums }
+
+/-- The context without the innermost scope: for a lookup that ignores it, as that of a
+mem-initializer-id ignores the constructor's parameters ([class.base.init]/2). -/
+def State.withoutInnermost (st : State) : State := { st with scopes := st.scopes.drop 1 }
+
+/-- The classes enclosing `c`, from `c` outwards ([class.nest]). -/
+def State.enclosing (st : State) : Nat → ClassId → List ClassId
+  | 0, _ => []
+  | fuel + 1, x => x :: ((st.outerClass x).map (st.enclosing fuel)).getD []
+
+/-- The scopes in which the portion of a declaration after a declarator-id naming a member of class
+`c` is looked up ([basic.scope.class]/1): the scope of `c`, then those of the classes it is nested
+in, then the namespace scope; and their private and protected members can be named
+([class.access.nest]/1). -/
+def State.inClass (st : State) (c : ClassId) : State :=
+  (st.enclosing 1000 c).reverse.foldl (fun s x => s.enter (.cls x)) st
+
+/-- The access regions of a member of class `c`: those of the class and of the classes enclosing it
+([class.access.nest]/1), without their scopes. -/
+def State.accessOf (st : State) (c : ClassId) : State :=
+  { st with access := st.enclosing 1000 c ++ st.access }
+
+/-- Whether member `n` of class `c`, designated in `c`, can be named here. -/
+def State.memberAccessible (st : State) (c : ClassId) (n : String) : Bool :=
+  Query.run st.answer (memberAccessibleQ { scopes := st.scopes, access := st.access, any := st.any, lookup := .unqual } c n)
+
+/-- The log in its text form, one event a line, in the order of commit, with each event's ID. -/
+def State.printLog (st : State) : String :=
+  String.join (st.log.reverse.map fun p => s!"{p.1.val} {p.2.print}\n")
+
+end Cxx.Lookup

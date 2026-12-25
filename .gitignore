@@ -1,0 +1,4 @@
+build/
+spec/draft/
+spec/*.pdf
+__pycache__/
