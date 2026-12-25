@@ -576,6 +576,12 @@ struct State {
   Found classify(Lookup l, Str n, ClassId c = ClassId{}) const { return classifyIn(here(), l, n, c); }
 
   // The start of the latest definition of class `c` in the log, if it has one.
+  // The `complete` event of class `c`, at the closing brace of its definition (Env.afterClass).
+  EventId completionOf(ClassId c) const {
+    for (u32 i = 0; i < classIdx.n; i++)
+      if (classIdx[i].id == c) return classIdx[i].done;
+    return EventId{};
+  }
   EventId definitionOf(ClassId c) const {
     for (u32 i = 0; i < classIdx.n; i++)
       if (classIdx[i].id == c) return classIdx[i].def;

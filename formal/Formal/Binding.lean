@@ -296,4 +296,43 @@ theorem clsAt_reuse (log log' : Log) (p p' : Nat) (c : ClassId) (ext : Log)
   simp only [run_bind, ask, run, run_pure]
   rw [hlog, LookupProps.answer_append ext _ _ hnone]
 
+/-- The member lookups of class member access, `C::m` and `&C::m` (`Elab.Env.memberLookup`), also in
+a class being defined, answer what `lookupMember` answers at the point, or stop
+([class.member.lookup]/6): so `lookupMember_bound` holds of what they bind, whether the class is
+complete or being defined (nothing in it asks for completeness). -/
+theorem memberLookup_found (env : Elab.Env) (c : ClassId) (n : String) (mf : Elab.MemberFound)
+    (h : env.memberLookup c n = .ok (some mf)) : env.lookupMember c n = some mf := by
+  unfold Elab.Env.memberLookup at h
+  simp only at h
+  split at h
+  · cases h
+  · exact Except.ok.inj h
+
+theorem memberLookup_bound (env : Elab.Env) (c : ClassId) (n : String) (mf : Elab.MemberFound)
+    (h : env.memberLookup c n = .ok (some mf)) :
+    mf.found.decl = some mf.decl ∧ Starts mf.found ∧
+    ∀ v, mf.ent = some v → ∃ i ∈ mf.found.decls, ∃ w, env.entity i.val = some w ∧ v.var = w.var ∧ v.ty = w.ty ∧
+      v.owner = w.owner :=
+  lookupMember_bound env c n mf (memberLookup_found env c n mf h)
+
+/-- A member has one entity from its declaration on (MODEL.md 14): the entities bound to the events
+of a class's members, each data member's at its point of declaration, pass the check at the closing
+brace (`Elab.Env.boundAre`) only if each is exactly the one `classEntities` gives from the complete
+class. -/
+theorem entities_checked (env : Elab.Env) (es : List (Nat × Elab.VarInfo)) (h : env.boundAre es = true) :
+    ∀ p ∈ es, env.entity p.1 = some p.2 := by
+  intro p hp
+  unfold Elab.Env.boundAre at h
+  have := List.all_eq_true.mp h p hp
+  simpa using this
+
+/-- The index a data member's entity carries is the one it was bound with: its position among the
+subobjects of its class (`Elab.dataEntity`, `Elab.anonEntity`). -/
+theorem dataEntity_field (cls : ClassId) (m : MemberDecl) (k : Nat) (w : Option Nat) :
+    (Elab.dataEntity cls m k w).field = some (k, none) := rfl
+
+theorem anonEntity_field (cls : ClassId) (am : MemberDecl) (k : Nat) (u : ClassId) (um : Elab.MemberInfo)
+    (j : Nat) : (Elab.anonEntity cls am k u um j).field = some (k, some j) ∧
+      (Elab.anonEntity cls am k u um j).anonOf = some (u, j) := ⟨rfl, rfl⟩
+
 end BindingProps

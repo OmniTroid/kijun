@@ -296,8 +296,9 @@ struct VarInfo {
   bool method = false;
   u32 level = 0;               // the function nesting of an automatic variable ([basic.def.odr]/10)
   u32 bit = 0xffffffffu;       // a data member that is a bit-field of this width ([class.bit]/1)
-  // A member of the anonymous union variable `var` ([class.union.anon]/1): the union and the
-  // member's index.
+  // A member of an anonymous union ([class.union.anon]/1): the union and the member's index in it;
+  // for a member of an anonymous union variable, `var` is that variable, and for a member of an
+  // anonymous union member, `field` says where that member is. Mirrors VarInfo.anonOf.
   ClassId anonUnion{};
   u32 anonIdx = 0;
   // A member of a base class found in the scope of a class: that class, the designating class,
@@ -308,10 +309,20 @@ struct VarInfo {
   // For a member, the class that declares it; a lookup that finds it by a search in the scope of a
   // class derived from it names it there (`viaCls`). Mirrors VarInfo.owner.
   ClassId owner{};
-  // A non-static data member of a complete class: its index among the subobjects of the class; for
-  // a member of an anonymous union member ([class.union.anon]/1), the index of that member, and
-  // the member's index in the union in `fieldIn`. Mirrors VarInfo.field.
+  // A non-static data member, from its point of declaration on ([basic.scope.pdecl]/1), so also in
+  // the member-specification of a class being defined: its index among the subobjects of the class,
+  // which the complete class's members have at the same index; for a member of an anonymous union
+  // member ([class.union.anon]/1), the index of that member, and the member's index in the union in
+  // `fieldIn`. Mirrors VarInfo.field.
   u32 field = 0xffffffffu, fieldIn = 0xffffffffu;
+  // The same entity: every field but `scope`, which the reference does not have (VarInfo's BEq).
+  bool same(const VarInfo& o) const {
+    return name == o.name && var == o.var && c == o.c && ty == o.ty && global == o.global &&
+           isEnumerator == o.isEnumerator && value == o.value && isType == o.isType && memberOf == o.memberOf &&
+           method == o.method && level == o.level && bit == o.bit && anonUnion == o.anonUnion &&
+           anonIdx == o.anonIdx && viaCls == o.viaCls && viaDecl == o.viaDecl && acc == o.acc && owner == o.owner &&
+           field == o.field && fieldIn == o.fieldIn;
+  }
 };
 // An enumeration ([dcl.enum]). Without a fixed underlying type its values are those in
 // [lo, hi] (/8).
@@ -724,10 +735,16 @@ struct Sema {
     return d.v != NONE && d.v < point;
   }
   // [expr.ref]/5: the class of an object expression is complete, unless the class member access
-  // appears in the definition of that class, which is not in the reference yet (incompleteAccess).
-  const char* incompleteAccess(ClassId c) const {
-    return beingDefined(c) ? "class member access in the definition of its class is not in the reference yet"
-                           : "member access into an incomplete class";
+  // appears in the definition of that class, which the definition of a class nested in it is part
+  // of (Env.accessOk, incompleteAccess).
+  bool accessOk(ClassId c) const { return classComplete(c) || beingDefined(c); }
+  static const char* incompleteAccess() { return "member access into an incomplete class"; }
+  // [expr.ref]/5 for a member function call: in the definition of the class the call is not in the
+  // reference yet, since overload resolution needs what the complete class says of its member
+  // functions (incompleteCall).
+  const char* incompleteCall(ClassId c) const {
+    return beingDefined(c) ? "a call of a member function of a class in its definition is not in the reference yet"
+                           : incompleteAccess();
   }
   // A class, if it is complete here, with what analysis recorded of it (Env.cls?).
   const ClassInfo* clsOf(TypeId ty) const {
@@ -808,6 +825,32 @@ struct Sema {
       }
     return true;
   }
+  // Class member lookup of `n` in class `c` from the point (lookupMember), for class member access,
+  // `C::m` and `&C::m`. [class.member.lookup]/6: if `c` is being defined, the program is ill-formed,
+  // no diagnostic required, when the declaration set found differs from that of a search from
+  // immediately after the class-specifier of `c` (/3); the log already holds the definition of `c`
+  // and its completion, so it is diagnosed. `found` is false if nothing is found. Mirrors
+  // Env.memberLookup.
+  bool memberLookup(ClassId c, Str n, MemberFound& out, bool& found) {
+    found = lookupMember(c, n, out);
+    if (!found || !beingDefined(c)) return true;
+    lookup::EventId done = lk->completionOf(c);
+    if (done.v == NONE) return true;
+    u32 saved = point;
+    point = done.v + 1;
+    MemberFound whole;
+    bool same = lookupMember(c, n, whole) && whole.setN == out.setN;
+    for (u32 i = 0; same && i < out.setN; i++) same = foundIds[whole.setFrom + i] == foundIds[out.setFrom + i];
+    point = saved;
+    if (!same)
+      return err("the name found in the class here is not what the complete class finds; the program is ill-formed, no diagnostic required ([class.member.lookup]/6)");
+    return true;
+  }
+  // The message for a member the search from the point does not find: in a class being defined, only
+  // those declared before the point are found ([class.member.lookup]/3). Mirrors Env.noMember.
+  const char* noMember(ClassId c) const {
+    return beingDefined(c) ? "no member of that name is declared before this point" : "no member of that name";
+  }
   // The subobject of class `c` that a designator `.n` designates in it ([dcl.init.aggr]/3.1, by the
   // lookup set of `n` in `c`): its index `k`, and `anon` if the designated member is a member of
   // the anonymous union member `k`; false unless it is a non-static data member of `c` itself.
@@ -819,28 +862,32 @@ struct Sema {
     anon = mf.ent.fieldIn != NONE;
     return true;
   }
-  // The base class subobject `hops` hops up from the object `e` of class `cls`.
+  // The base class subobject `hops` hops up from the object `e` of class `cls`: each the first
+  // subobject of its derived class ([class.derived.general]/2), the base class being the one the
+  // log's `define` events give (baseOf), so also for a class being defined (Env.toBase).
   u32 toBase(ClassId cls, u32 hops, u32 e) {
     for (; hops > 0; hops--) {
-      const ClassInfo* ci = classById(cls);
-      if (!ci || ci->base.v == NONE) break;
+      ClassId b;
+      Access a;
+      if (!baseOf(cls, b, a)) break;
       u32 m = un(TK::Member, e);
       prog.exprs[m].cls = cls;
       prog.exprs[m].value2 = 0;
       e = m;
-      cls = ci->base;
+      cls = b;
     }
     return e;
   }
   // The glvalue `e` of class `cls` as its base class subobject `hops` hops up ([dcl.init.ref]/5).
   u32 toBaseL(ClassId cls, u32 hops, u32 e) {
     for (; hops > 0; hops--) {
-      const ClassInfo* ci = classById(cls);
-      if (!ci || ci->base.v == NONE) break;
-      u32 b = un(TK::Base, e);
-      prog.exprs[b].cls = cls;
-      e = b;
-      cls = ci->base;
+      ClassId b;
+      Access a;
+      if (!baseOf(cls, b, a)) break;
+      u32 x = un(TK::Base, e);
+      prog.exprs[x].cls = cls;
+      e = x;
+      cls = b;
     }
     return e;
   }
@@ -972,57 +1019,71 @@ struct Sema {
     out = R{intLit(b, v.value), v.ty, false, false, false};
     return true;
   }
-  // The entities of the members of class `d` as names denote them ([class.member.lookup]/3), bound
-  // to the events that declare them once it is complete: its data members and the members of its
-  // anonymous union members ([class.union.anon]/1), with their places among the subobjects, and
-  // its member functions. Its static data members, as the variables they are
-  // ([class.static.general]/1, staticEntity), and the enumerators of its member enumerations
-  // ([class.mem.general]/5) are bound as they are declared, with what the complete class says of
-  // them. Mirrors classEntities in Elab.lean.
-  void bindClass(const ClassInfo& c, const ClassDef& d) {
-    VarInfo own{Str(), lookup::VarId{}, false, 0, false, scope};
-    own.owner = c.id;
+  // The entity of the non-static data member `m` of class `cls`, bound at its point of declaration
+  // ([basic.scope.pdecl]/1): the subobject `k` of the class, a bit-field of width `w` ([class.bit]/1).
+  // Mirrors dataEntity in Elab.lean.
+  VarInfo dataEntity(ClassId cls, const MemberDecl& m, u32 k, u32 w) const {
+    VarInfo v{m.name, lookup::VarId{}, m.c || arrayConst(m.ty), m.ty, false, scope};
+    v.memberOf = cls;
+    v.bit = w;
+    v.acc = m.access;
+    v.owner = cls;
+    v.field = k;
+    return v;
+  }
+  // The entity of the member `um`, at index `j`, of the union `u` of the anonymous union member `am`
+  // of class `cls`, the subobject `k` of the class ([class.union.anon]/1): named as a member of `cls`,
+  // with the access of `am` there. Mirrors anonEntity in Elab.lean.
+  VarInfo anonEntity(ClassId cls, const MemberDecl& am, u32 k, ClassId u, const MemberInfo& um, u32 j) const {
+    VarInfo v{um.name, lookup::VarId{}, um.c, um.ty, false, scope};
+    v.memberOf = cls;
+    v.bit = um.width;
+    v.acc = am.access;
+    v.owner = cls;
+    v.field = k;
+    v.fieldIn = j;
+    v.anonUnion = u;
+    v.anonIdx = j;
+    return v;
+  }
+  // The entity of the member function `m` of class `cls`, bound at the class-head (methodEntity).
+  VarInfo methodEntity(ClassId cls, const MethodDef& m) const {
+    VarInfo v{m.name, lookup::VarId{}, false, m.ret, false, scope};
+    v.memberOf = cls;
+    v.method = true;
+    v.owner = cls;
+    return v;
+  }
+  // Whether the entities of the members of class `d` bound to the events that declare them are what
+  // the complete class `c` says of them ([class.member.lookup]/3): its data members and the members
+  // of its anonymous union members ([class.union.anon]/1), with their places among the subobjects,
+  // and its member functions. They are bound earlier, each data member at its point of declaration
+  // (elabItems) and the member functions at the class-head; this is the check at the closing brace.
+  // Mirrors classEntities and Env.boundAre in Elab.lean.
+  bool entitiesBound(const ClassInfo& c, const ClassDef& d) const {
     // the subobjects of the class are its base class subobject, if it has a base class, then the
     // members of `d` in order: member `k` of `d` is subobject `k + nb`
     u32 nb = d.base.v != NONE ? 1 : 0;
+    auto is = [&](u32 id, const VarInfo& v) {
+      const VarInfo* b = entity(id);
+      return id == NONE || (b && b->same(v));
+    };
     for (u32 k = 0; k < d.n && k + nb < c.n; k++) {
       const MemberDecl& m = ast.members[d.from + k];
       if (m.anon) {
         // the members of the anonymous union and their events, in order
         const ClassInfo* u = clsOf(m.ty);
-        for (u32 j = 0; u && j < m.anonN && j < u->n; j++) {
-          const MemberInfo& um = mem(*u, j);
-          VarInfo v = own;
-          v.name = um.name;
-          v.c = um.c;
-          v.ty = um.ty;
-          v.memberOf = c.id;
-          v.field = k + nb;
-          v.fieldIn = j;
-          bind(ast.ids[m.anonFrom + j], v);
-        }
+        for (u32 j = 0; u && j < m.anonN && j < u->n; j++)
+          if (!is(ast.ids[m.anonFrom + j], anonEntity(c.id, m, k + nb, u->id, mem(*u, j), j))) return false;
         continue;
       }
-      const MemberInfo& mi = mem(c, k + nb);
-      VarInfo v = own;
-      v.name = m.name;
-      v.c = mi.c;
-      v.ty = mi.ty;
-      v.memberOf = c.id;
-      v.bit = mi.width;
-      v.acc = mi.access;
-      v.field = k + nb;
-      bind(m.id, v);
+      if (!is(m.id, dataEntity(c.id, m, k + nb, mem(c, k + nb).width))) return false;
     }
     for (u32 k = 0; k < d.methodsN; k++) {
       const MethodDef& m = ast.methods[d.methodsFrom + k];
-      VarInfo v = own;
-      v.name = m.name;
-      v.ty = m.ret;
-      v.memberOf = c.id;
-      v.method = true;
-      bind(m.id, v);
+      if (!is(m.id, methodEntity(c.id, m))) return false;
     }
+    return true;
   }
   // A static data member as names denote it: the variable it is (staticEntity in Elab.lean).
   VarInfo staticEntity(const StaticInfo& si, ClassId cls) const {
@@ -2297,20 +2358,22 @@ struct Sema {
 
   // Class member access to a data member ([expr.ref]): the object `obj` and the member `n` looked
   // up in class `desig`, which is the object's class or, named by a nested-name-specifier, a base
-  // class of it ([class.member.lookup]); reached through the base class subobjects, with its
-  // access checked as designated in `desig`. Mirrors memberAccess in Elab.lean.
+  // class of it ([class.member.lookup]). The class is complete, or the access appears in its
+  // definition (/5), where the search from the point finds the members declared before it (/3);
+  // either way the member is its entity, bound at its point of declaration (dataEntity, anonEntity).
+  // It is reached through the base class subobjects the log gives (toBase), with its access checked
+  // as designated in `desig`. Mirrors memberAccess in Elab.lean.
   bool memberAccess(R obj, Str n, R& out, ClassId desig = ClassId{}) {
     if (!isClass(obj.ty)) return err("the operand of '.' or '->' does not have class type");
-    if (!clsOf(obj.ty)) return err(incompleteAccess(types[obj.ty].cls));  // [expr.ref]/5
     ClassId cls = types[obj.ty].cls;
+    if (!accessOk(cls)) return err(incompleteAccess());  // [expr.ref]/5
     if (desig.v == NONE) desig = cls;
     // [basic.lookup.qual.general]/2, /3: the lookup context is the class of `E`, or the class the
     // nested-name-specifier nominates; the member is the entity of the lookup set
     MemberFound mf;
-    if (!lookupMember(desig, n, mf)) return err("no member of that name");
-    const ClassInfo* found = classById(mf.decl);
-    if (!found) return err("no member of that name");
-    const ClassInfo ci = *found;
+    bool found;
+    if (!memberLookup(desig, n, mf, found)) return false;
+    if (!found) return err(noMember(desig));
     u32 hops = mf.hops;
     // [class.static.general]/1: a static member named by member access; the object expression
     // is evaluated, its value discarded
@@ -2330,23 +2393,23 @@ struct Sema {
       obj.xv = true;
     }
     obj.e = toBase(cls, steps(cls, desig) + hops, obj.e);
-    obj.ty = types.classT(ci.id);
-    u32 k = mf.hasEnt ? mf.ent.field : NONE;
-    if (k == NONE || k >= ci.n) {
+    obj.ty = types.classT(mf.decl);
+    const VarInfo& v = mf.ent;
+    if (!mf.hasEnt || v.field == NONE) {
       // [expr.ref]/8: a member function is only the left operand of a call; a nested type is not
       // named by member access
       if (mf.method()) return err("a member function is not called");
       return err("the name names a type");
     }
-    if (mf.ent.fieldIn != NONE) {
-      // [class.union.anon]/1: a member of an anonymous union member, named as a member
-      const ClassInfo* u = clsOf(mem(ci, k).ty);
-      if (!u || mf.ent.fieldIn >= u->n) return err("internal: the union");
-      const ClassInfo uc = *u;
+    if (v.fieldIn != NONE) {
+      // [class.union.anon]/1: a member of an anonymous union member, named as a member: the
+      // anonymous union member, with its access, then its member, public in the union
+      if (v.anonUnion.v == NONE) return err("internal: the union");
       R ur;
-      return memberAt(obj, ci, k, ur, desig, cls) && memberAt(ur, uc, mf.ent.fieldIn, out, uc.id, uc.id);
+      return memberAt(obj, mf.decl, v.field, types.classT(v.anonUnion), false, NONE, v.acc, ur, desig, cls) &&
+             memberAt(ur, v.anonUnion, v.fieldIn, v.ty, v.c, v.bit, Access::Public, out, v.anonUnion, v.anonUnion);
     }
-    return memberAt(obj, ci, k, out, desig, cls);
+    return memberAt(obj, mf.decl, v.field, v.ty, v.c, v.bit, v.acc, out, desig, cls);
   }
   // [expr.cond]/4: the attempt to form an implicit conversion sequence from the operand `e1` to a
   // type related to the other operand `e2`, at least one of them of class type: not formed if none
@@ -2424,9 +2487,11 @@ struct Sema {
   }
   // The member `k` of class `ci` of the object `obj` ([expr.ref]), designated in class `desig`
   // for an object of class `objCls`.
-  bool memberAt(R obj, const ClassInfo& ci, u32 k, R& out, ClassId desig, ClassId objCls) {
-    const MemberInfo m = mem(ci, k);
-    if (!memberOk(ci.id, m.access, desig, objCls)) return err("the member is private or protected");
+  // The member `k` of class `cid` of the object `obj`, of type `ty`, `mc` its own qualification and
+  // `w` its width, declared with access `acc` in class `cid`, designated in class `desig` for an
+  // object of class `objCls` (memberAccess in Elab.lean).
+  bool memberAt(R obj, ClassId cid, u32 k, TypeId ty, bool mc, u32 w, Access acc, R& out, ClassId desig, ClassId objCls) {
+    if (!memberOk(cid, acc, desig, objCls)) return err("the member is private or protected");
     // [expr.ref]/2: the object expression is a glvalue; a prvalue is materialized
     u32 oe = obj.e;
     bool xv = obj.xv;
@@ -2436,22 +2501,22 @@ struct Sema {
       xv = true;
     }
     u32 e = un(TK::Member, oe);
-    prog.exprs[e].cls = ci.id;
+    prog.exprs[e].cls = cid;
     prog.exprs[e].value2 = k;
-    if (types[m.ty].kind == TyKind::Ref) {
+    if (types[ty].kind == TyKind::Ref) {
       // [expr.ref]/8: a reference member designates the object it is bound to
-      TypeId to = types[m.ty].inner;
-      bool rc = types[m.ty].c;
+      TypeId to = types[ty].inner;
+      bool rc = types[ty].c;
       u32 ld = typed(un(TK::Load, e), types.ptr(rc, to));
       out = R{un(TK::Deref, ld), to, true, rc, false};
       return true;
     }
     // the qualification is the union of the object's and the member's
-    bool c = obj.c || m.c;
-    if (isArray(m.ty)) out = R{e, c ? constArray(m.ty) : m.ty, !xv, false, false};
-    else out = R{e, m.ty, !xv, c, false};
+    bool c = obj.c || mc;
+    if (isArray(ty)) out = R{e, c ? constArray(ty) : ty, !xv, false, false};
+    else out = R{e, ty, !xv, c, false};
     out.xv = xv;
-    out.bit = m.width;   // [expr.ref]/8: `E1.E2` is a bit-field if `E2` designates one
+    out.bit = w;   // [expr.ref]/7: `E1.E2` is a bit-field if `E2` designates one
     return true;
   }
 
@@ -2601,7 +2666,7 @@ struct Sema {
   // class of it).
   bool accessCall(R obj, Str n, u32 argsFrom, u32 argsN, R& out, ClassId desig = ClassId{}) {
     if (!isClass(obj.ty)) return err("the operand of '.' or '->' does not have class type");
-    if (!clsOf(obj.ty)) return err(incompleteAccess(types[obj.ty].cls));  // [expr.ref]/5
+    if (!clsOf(obj.ty)) return err(incompleteCall(types[obj.ty].cls));  // [expr.ref]/5
     ClassId id = types[obj.ty].cls;
     if (desig.v == NONE) desig = id;
     if (steps(id, desig) == NONE) return err("the name is not a member of the object's class");
@@ -2780,36 +2845,34 @@ struct Sema {
         // of the member's type
         bool ptrToMember = op == Str("&") && operand.kind == EKind::MemberName && !operand.boolean;
         // the class of which the member is a member ([class.member.lookup]): the lookup set of the
-        // name in the class the nested-name-specifier nominates ([class.qual]/1)
+        // name in the class the nested-name-specifier nominates ([class.qual]/1). [expr.unary.op]/3
+        // asks for no complete class, so it is formed also in the definition of the class, from the
+        // member's entity, bound at its point of declaration
         MemberFound pm;
-        const ClassInfo* pmCls = nullptr;
-        if (ptrToMember && clsOf(operand.ty) && lookupMember(types[operand.ty].cls, operand.member, pm))
-          pmCls = classById(pm.decl);
-        // for a static member it is a pointer to the variable
-        if (ptrToMember && pmCls && pm.hasEnt && pm.ent.global) ptrToMember = false;
+        ClassId nn = types[operand.ty].cls;
         if (ptrToMember) {
-          // [expr.unary.op]/3 does not ask for a complete class
-          if (!clsOf(operand.ty))
-            return err(beingDefined(types[operand.ty].cls) ? "a pointer to member of a class in its definition is not in the reference yet"
-                                                         : "the class is incomplete here");
-          const ClassInfo* ci = pmCls;
-          if (!ci) return err("no member of that name");
-          u32 k = pm.hasEnt ? pm.ent.field : NONE;
-          if (k == NONE || k >= ci->n || pm.ent.fieldIn != NONE) {
+          if (!accessOk(nn)) return err("the class is incomplete here");
+          bool found;
+          if (!memberLookup(nn, operand.member, pm, found)) return false;
+          if (!found) return err(noMember(nn));
+          // for a static member it is a pointer to the variable
+          if (pm.hasEnt && pm.ent.global) ptrToMember = false;
+        }
+        if (ptrToMember) {
+          const VarInfo& v = pm.ent;
+          u32 k = pm.hasEnt ? v.field : NONE;
+          if (k == NONE || v.fieldIn != NONE) {
             if (pm.method()) return err("a pointer to member function is not in the reference yet");
-            if (k != NONE && pm.ent.fieldIn != NONE)
-              return err("a pointer to a member of an anonymous union is not in the reference yet");
+            if (k != NONE) return err("a pointer to a member of an anonymous union is not in the reference yet");
             return err("no member of that name");
           }
-          const MemberInfo& mi = mem(*ci, k);
           // [class.access.base]/5; [class.protected]/1: for a protected member the
           // nested-name-specifier designates a class through which access is granted
-          ClassId nn = types[operand.ty].cls;
-          if (!memberOk(ci->id, mi.access, nn, nn)) return err("the member is private or protected");
-          if (types[mi.ty].kind == TyKind::Ref) return err("a pointer to a member of reference type");  // [dcl.mptr]/4
-          if (mi.width != NONE) return err("a pointer to a bit-field member");   // [expr.unary.op]/3
+          if (!memberOk(pm.decl, v.acc, nn, nn)) return err("the member is private or protected");
+          if (v.bit != NONE) return err("a pointer to a bit-field member");   // [expr.unary.op]/3
+          if (types[v.ty].kind == TyKind::Ref) return err("a pointer to a member of reference type");  // [dcl.mptr]/4
           // [expr.unary.op]/3: of the class of which m is a member
-          r = R{intLit(Basic::Long, k), types.memPtr(ci->id, !isArray(mi.ty) && mi.c, mi.ty), false, false, false};
+          r = R{intLit(Basic::Long, k), types.memPtr(pm.decl, !isArray(v.ty) && v.c, v.ty), false, false, false};
         } else if (!expr(x.a, r)) {
           return false;
         }
@@ -3163,10 +3226,14 @@ struct Sema {
             mset = foundIds.p + mf.setFrom;
             msetN = mf.setN;
           }
+        } else if (f.kind == EKind::MemberName && beingDefined(types[f.ty].cls)) {
+          // [expr.ref]/5: `C::f()` in the definition of `C` is not in the reference yet (incompleteCall)
+          MemberFound mf;
+          if (lookupMember(types[f.ty].cls, f.member, mf) && mf.method()) return err(incompleteCall(types[f.ty].cls));
         }
         if (mcls.v != NONE) {
           const ClassInfo* mc = classById(mcls);
-          if (!mc) return err(incompleteAccess(mcls));  // [expr.ref]/5
+          if (!mc) return err(incompleteCall(mcls));  // [expr.ref]/5
           const ClassInfo c = *mc;
           // [over.call.func]/3: the implied object argument is (*this) where the current class is the
           // designating class or derived from it, else a contrived object
@@ -3305,7 +3372,7 @@ struct Sema {
         if (!object(x.a, x.boolean, obj)) return false;
         // the nested-name-specifier designates the class or a base class of it
         if (!isClass(obj.ty)) return err("the operand of '.' or '->' does not have class type");
-        if (!clsOf(obj.ty)) return err(incompleteAccess(types[obj.ty].cls));   // [expr.ref]/5
+        if (!accessOk(types[obj.ty].cls)) return err(incompleteAccess());   // [expr.ref]/5
         if (steps(types[obj.ty].cls, types[x.ty].cls) == NONE) return err("the name is not a member of the object's class");
         return memberAccess(obj, x.member, out, types[x.ty].cls);
       }
@@ -3366,12 +3433,12 @@ struct Sema {
         // search among the members declared before it ([class.member.lookup]/3)
         ClassId desig = types[x.ty].cls;
         MemberFound mf;
-        if (!lookupMember(desig, x.member, mf))
+        bool found;
+        if (!memberLookup(desig, x.member, mf, found)) return false;
+        if (!found)
           return err(clsOf(x.ty)              ? "no member of that name"
                      : beingDefined(desig) ? "no member of that name is declared before this point"
                                            : "the class is incomplete here");
-        const ClassInfo* sc = classById(mf.decl);
-        bool found;
         if (!staticMember(mf, desig, found, out)) return false;
         if (found) return true;
         // [expr.prim.id.general]/2: in a member function of X, with C X or a base class of X,
@@ -3383,31 +3450,14 @@ struct Sema {
         // [expr.prim.id.general]/4: a non-static data member is named without an object only
         // to form a pointer to member or in an unevaluated operand, where only its type counts
         if (!unevaluated) return err("a non-static member is named without an object");
-        if (!sc) {
-          // in a class not complete at the point, as its member-specification declared it
-          if (!mf.hasEnt) {
-            if (mf.f.kind != lookup::Found::Type)
-              return err("a member of an anonymous union named before its class is complete is not in the reference yet");
-            return err("no member of that name");
-          }
-          const VarInfo& v = mf.ent;
-          if (v.memberOf.v == NONE || v.method) return err("no member of that name");
-          if (types[v.ty].kind == TyKind::Ref) out = R{intLit(Basic::Int, 0), types[v.ty].inner, true, types[v.ty].c, false};
-          else out = R{intLit(Basic::Int, 0), v.ty, true, v.c, false};
-          if (types[v.ty].kind != TyKind::Ref) out.bit = v.bit;
-          return true;
-        }
-        const ClassInfo* ci = sc;
-        u32 k = mf.hasEnt ? mf.ent.field : NONE;
-        if (k != NONE && k < ci->n && mf.ent.fieldIn != NONE) {
-          ci = clsOf(mem(*ci, k).ty);
-          k = mf.ent.fieldIn;
-        }
-        if (!ci || k == NONE || k >= ci->n) return err("no member of that name");
-        const MemberInfo& mi = mem(*ci, k);
-        if (types[mi.ty].kind == TyKind::Ref) out = R{intLit(Basic::Int, 0), types[mi.ty].inner, true, types[mi.ty].c, false};
-        else out = R{intLit(Basic::Int, 0), mi.ty, true, mi.c, false};
-        if (types[mi.ty].kind != TyKind::Ref) out.bit = mi.width;
+        // its type, qualification and width, from its entity, bound at its point of declaration,
+        // whether the class is complete or not, a member of an anonymous union member included
+        // ([class.union.anon]/1)
+        const VarInfo& v = mf.ent;
+        if (!mf.hasEnt || v.field == NONE) return err("no member of that name");
+        if (types[v.ty].kind == TyKind::Ref) out = R{intLit(Basic::Int, 0), types[v.ty].inner, true, types[v.ty].c, false};
+        else out = R{intLit(Basic::Int, 0), v.ty, true, v.c, false};
+        if (types[v.ty].kind != TyKind::Ref) out.bit = v.bit;
         return true;
       }
       case EKind::SizeofExpr: {
@@ -3779,12 +3829,26 @@ struct Sema {
         if (!checkTy(m.ty)) { good = false; break; }
         // [class.mem.general]/20: a non-static data member does not have an incomplete type
         if (types[m.ty].kind != TyKind::Ref && !complete(m.ty)) { good = err("a member has an incomplete type"); break; }
-        // bound as a member from its declaration on ([basic.scope.pdecl]/1)
-        VarInfo mv{m.name, lookup::VarId{}, m.c || arrayConst(m.ty), m.ty, false, scope};
-        mv.memberOf = d.id;
-        mv.owner = d.id;
+        // its entity from its point of declaration on ([basic.scope.pdecl]/1), with its place among
+        // the subobjects of the class: after the base class subobject, the first
+        // ([class.derived.general]/2), and the members declared before it, of which an unnamed
+        // bit-field is none ([class.bit]/2); analysis reaches the point past its event, so a search
+        // from there finds it ([class.member.lookup]/3)
+        u32 k = (d.base.v != NONE ? 1 : 0) + (named ? mi - 1 : 0);
         if (m.width == NONE) {
-          if (!m.anon) bind(m.id, mv);
+          if (!m.anon) {
+            bind(m.id, dataEntity(d.id, m, k, NONE));
+            past(m.id);
+          } else if (const ClassInfo* u = clsOf(m.ty)) {
+            // [class.union.anon]/1: the names of the members of an anonymous union member are bound
+            // in the class scope, at its declaration; the union is complete at its closing brace
+            // ([class.mem.general]/11)
+            const ClassInfo uc = *u;
+            for (u32 j = 0; j < m.anonN && j < uc.n; j++) {
+              bind(ast.ids[m.anonFrom + j], anonEntity(d.id, m, k, uc.id, mem(uc, j), j));
+              past(ast.ids[m.anonFrom + j]);
+            }
+          }
           fields.push(Field{m.ty, NONE, true});
           continue;
         }
@@ -3810,8 +3874,10 @@ struct Sema {
         if (v == 0 && !unnamed) { good = err("a named bit-field has width zero"); break; }
         if (unnamed && m.c) { good = err("an unnamed bit-field with a const-qualified type"); break; }
         if (v > bitsOf(t, ub)) { good = err("a bit-field wider than its type is not in the reference yet"); break; }
-        mv.bit = static_cast<u32>(v);
-        bind(m.id, mv);
+        if (!unnamed) {
+          bind(m.id, dataEntity(d.id, m, k, static_cast<u32>(v)));
+          past(m.id);
+        }
         fields.push(Field{m.ty, static_cast<u32>(v), !unnamed});
         continue;
       }
@@ -3934,14 +4000,7 @@ struct Sema {
     if (lk) past(lk->definitionOf(d.id).v);
     // a name in the member-specification denotes a member declared before it
     // ([class.member.lookup]/3), its member functions among them
-    for (u32 k = 0; k < d.methodsN; k++) {
-      const MethodDef& m = ast.methods[d.methodsFrom + k];
-      VarInfo v{m.name, lookup::VarId{}, false, m.ret, false, scope};
-      v.memberOf = d.id;
-      v.method = true;
-      v.owner = d.id;
-      bind(m.id, v);
-    }
+    for (u32 k = 0; k < d.methodsN; k++) bind(ast.methods[d.methodsFrom + k].id, methodEntity(d.id, ast.methods[d.methodsFrom + k]));
     // the base class stays known until the class is complete
     bool itemsOk = elabItems(d, sts, ens, fields, fuel);
     if (!itemsOk) {
@@ -4633,9 +4692,10 @@ struct Sema {
     L.classes.push(cl);
     classes.push(ci);
     free(ms.p);
-    // complete at its closing brace ([class.mem.general]/8): its members are bound as such
+    // complete at its closing brace ([class.mem.general]/11); its members have had their entities
+    // from their points of declaration, and those are what the complete class says of them
     past(d.done);
-    bindClass(ci, d);
+    if (!entitiesBound(ci, d)) return err("internal: a member's entity differs from what the complete class says of it");
     // a copy constructor that is not trivial and not deleted, implicitly declared or defaulted,
     // copies member by member ([class.copy.ctor]/15): each such function has a definition of its own
     const ClassInfo c = *classById(d.id);

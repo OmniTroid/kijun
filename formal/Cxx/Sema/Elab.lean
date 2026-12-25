@@ -240,6 +240,9 @@ namespace Elab
 
 abbrev Err := String
 
+/-- Type identity is decidable, as the lawful `Ty.beq` decides it (`Ty.beq_iff`). -/
+instance : DecidableEq Ty := instDecidableEqOfLawfulBEq
+
 structure VarInfo where
   /-- The variable the name denotes (MODEL.md 3), for a variable; for a member of an anonymous union
   variable, that variable. -/
@@ -259,8 +262,9 @@ structure VarInfo where
   level : Nat := 0
   /-- A data member that is a bit-field of this width ([class.bit]/1). -/
   bit : Option Nat := none
-  /-- A member of the anonymous union variable `id` ([class.union.anon]/1): the union and the
-  member's index. -/
+  /-- A member of an anonymous union ([class.union.anon]/1): the union and the member's index in it;
+  for a member of an anonymous union variable, `var` is that variable, and for a member of an
+  anonymous union member, `field` says where that member is. -/
   anonOf : Option (ClassId × Nat) := none
   /-- A static member or an enumerator of a base class found in the scope of a class: that class,
 the designating class, and the class that declares it, with its declared access, which is checked
@@ -270,10 +274,13 @@ where it is named ([class.access.base]/5). -/
   /-- For a member, the class that declares it; a name lookup that finds it by a search in the
   scope of another class, a class derived from it, names it in that class (`via`). -/
   owner : Option ClassId := none
-  /-- A non-static data member of a complete class: its index among the subobjects of the class
-  (`ClassInfo.members`); for a member of an anonymous union member ([class.union.anon]/1), the
-  index of that member and the member's index in the union. -/
+  /-- A non-static data member, from its point of declaration on ([basic.scope.pdecl]/1), so also in
+  the member-specification of a class being defined: its index among the subobjects of the class,
+  which `ClassInfo.members` has at the same index once the class is complete; for a member of an
+  anonymous union member ([class.union.anon]/1), the index of that member and the member's index in
+  the union. -/
   field : Option (Nat × Option Nat) := none
+  deriving DecidableEq
 
 /-- An enumeration ([dcl.enum]). `lo` and `hi` bound its values (/8). -/
 structure EnumInfo where
@@ -625,18 +632,25 @@ class-head and past its `complete` event at its closing brace. -/
 def Env.beingDefined (env : Env) (id : ClassId) : Bool :=
   ((Lookup.clsAt env.log env.point id).bind (·.defn)).isSome && !env.classComplete id
 
-/-- [expr.ref]/5: the class of an object expression is complete, unless the class member access
-appears in the definition of that class, which is not in the reference yet. -/
-def incompleteAccess (env : Env) (id : ClassId) : String :=
-  if env.beingDefined id then "class member access in the definition of its class is not in the reference yet"
-  else "member access into an incomplete class"
-
 /-- An enumeration, if it is complete here ([dcl.enum]/6), with what analysis recorded of it. -/
 def Env.enum? (env : Env) (id : EnumId) : Option EnumInfo :=
   if env.enumComplete id then env.enums.find? (·.id == id) else none
 /-- A class, if it is complete here ([class.mem.general]/8), with what analysis recorded of it. -/
 def Env.cls? (env : Env) (id : ClassId) : Option ClassInfo :=
   if env.classComplete id then env.classes.find? (·.id == id) else none
+
+/-- [expr.ref]/5: the class of an object expression is complete, unless the class member access
+appears in the definition of that class (`Env.beingDefined`), which the definition of a class nested
+in it is part of. Whether the access may be made, and the message if not. -/
+def Env.accessOk (env : Env) (id : ClassId) : Bool := (env.cls? id).isSome || env.beingDefined id
+def incompleteAccess : String := "member access into an incomplete class"
+
+/-- [expr.ref]/5 for a member function call `E.f()`: the class is complete, or the call appears in
+its definition, where the call is not in the reference yet: overload resolution among its member
+functions needs what the complete class says of them (`ClassInfo.methods`). -/
+def incompleteCall (env : Env) (id : ClassId) : String :=
+  if env.beingDefined id then "a call of a member function of a class in its definition is not in the reference yet"
+  else incompleteAccess
 
 /-- The classes and the point of use as the access rules see them ([class.access.base]): the base
 classes the log's `define` events before the point give (`Lookup.viewAt`), and `R` occurring in a
@@ -671,6 +685,37 @@ def Env.lookupMember (env : Env) (c : ClassId) (n : String) : Option MemberFound
     { found := f, decl := x, hops := (env.steps c x).getD 0,
       ent := env.bound { decls := f.decls.map (·.val), naming := f.naming } }
 
+/-- The point immediately after the class-specifier of class `c`, the point of its `complete` event
+past, if the log has it: a search in its scope from a complete-class context is made from there
+([class.member.lookup]/3). -/
+def Env.afterClass (env : Env) (c : ClassId) : Option Nat :=
+  env.log.findSome? fun (i, e) => if e == .complete c then some (i.val + 1) else none
+
+/-- Whether `mf`, found by the search for `n` in class `c` from the point, differs from what the search
+from a complete-class context of `c` finds, `c` being defined ([class.member.lookup]/6). -/
+def Env.differsFromComplete (env : Env) (c : ClassId) (n : String) (mf : Option MemberFound) : Bool :=
+  match mf, (if env.beingDefined c then env.afterClass c else none) with
+  | some f, some p => (({ env with point := p } : Env).lookupMember c n).map (·.found.decls) != some f.found.decls
+  | _, _ => false
+
+/-- Class member lookup of `n` in class `c` from the point (`lookupMember`), for class member access,
+`C::m` and `&C::m` ([basic.lookup.qual.general]/3). [class.member.lookup]/6: if `c` is being
+defined, the program is ill-formed, no diagnostic required, when the declaration set found differs
+from that of a search in `c` from a complete-class context of `c` (/3, from immediately after its
+class-specifier). Analysis runs a top-level declaration once the parser has read all of it, so the
+log already holds the definition of `c` and its completion: the reference diagnoses it (MODEL.md 14,
+[I]). `none` if nothing is found. -/
+def Env.memberLookup (env : Env) (c : ClassId) (n : String) : Except Err (Option MemberFound) :=
+  let mf := env.lookupMember c n
+  if env.differsFromComplete c n mf then
+    err env s!"'{n}' found in the class here is not what the complete class finds; the program is ill-formed, no diagnostic required ([class.member.lookup]/6)"
+  else pure mf
+
+/-- The message for a member `n` of class `c` that the search from the point does not find: in a class
+being defined, only those declared before the point are found ([class.member.lookup]/3). -/
+def Env.noMember (env : Env) (c : ClassId) (n : String) : String :=
+  if env.beingDefined c then s!"no member named '{n}' is declared before this point" else s!"no member named '{n}'"
+
 /-- The index among the subobjects of class `c` of the direct non-static data member a designator
 `.n` designates in it ([dcl.init.aggr]/3.1, by the lookup set of `n` in `c`), if it is one that is
 not a member of an anonymous union member. -/
@@ -681,17 +726,19 @@ def Env.designated (env : Env) (c : ClassId) (n : String) : Option Nat :=
       | some (k, none) => some k
       | _ => none
 
-/-- The base class subobject `steps` hops up from the object `e` of class `cls`. -/
+/-- The base class subobject `steps` hops up from the object `e` of class `cls`: each the first
+subobject of its derived class ([class.derived.general]/2), the base class being the one the log's
+`define` events give (`Env.view`), so also for a class being defined. -/
 def Env.toBase (env : Env) (cls : ClassId) : Nat → TExpr → TExpr
   | 0, e => e
-  | k + 1, e => match (env.cls? cls).bind (·.base) with
+  | k + 1, e => match env.view.base cls with
     | some (b, _) => env.toBase b k (.member cls 0 e)
     | none => e
 
 /-- The glvalue `e` of class `cls` as its base class subobject `steps` hops up ([dcl.init.ref]/5). -/
 def Env.toBaseL (env : Env) (cls : ClassId) : Nat → TExpr → TExpr
   | 0, e => e
-  | k + 1, e => match (env.cls? cls).bind (·.base) with
+  | k + 1, e => match env.view.base cls with
     | some (b, _) => env.toBaseL b k (.base cls e)
     | none => e
 
@@ -1937,15 +1984,17 @@ def staticMember (env : Env) (mf : MemberFound) (desig : ClassId) (m : String) :
 
 /-- Class member access to a data member ([expr.ref]): the object `obj`, of class `cls`, and the
 member `n` looked up in class `desig`, which is `cls` or, named by a nested-name-specifier, a base
-class of it ([class.member.lookup]). The member is reached through the base class subobjects
-([class.derived.general]/2); its access is checked as designated in `desig`, with the object's
-class for [class.access.base]/6 and [class.protected]/1. -/
+class of it ([class.member.lookup]). The class is complete, or the access appears in its definition
+(/5), where the search from the point finds the members declared before it (/3); either way the
+member is its entity, bound at its point of declaration (`dataEntity`, `anonEntity`): its index among
+the subobjects, its type, qualification and width. The member is reached through the base class
+subobjects ([class.derived.general]/2) the log gives (`Env.toBase`); its access is checked as
+designated in `desig`, with the object's class for [class.access.base]/6 and [class.protected]/1. -/
 def memberAccess (env : Env) (obj : R) (cls desig : ClassId) (n : String) : Except Err R := do
-  if (env.cls? cls).isNone then return ← err env (incompleteAccess env cls)   -- [expr.ref]/5
+  if !env.accessOk cls then return ← err env incompleteAccess   -- [expr.ref]/5
   -- [basic.lookup.qual.general]/2, /3: the lookup context is the class of `E`, or the class the
   -- nested-name-specifier nominates; the member is the entity of the lookup set
-  let some mf := env.lookupMember desig n | err env s!"no member named '{n}'"
-  let some ci := env.cls? mf.decl | err env s!"no member named '{n}'"
+  let some mf ← env.memberLookup desig n | err env (env.noMember desig n)
   let k := mf.hops
   -- [class.static.general]/1: a static member named by member access; the object expression is
   -- evaluated, its value discarded
@@ -1959,36 +2008,38 @@ def memberAccess (env : Env) (obj : R) (cls desig : ClassId) (n : String) : Exce
     | .prvalue => (TExpr.temp obj.ty obj.e, Cat.xvalue)
     | c => (obj.e, c)
   let oe := env.toBase cls ((env.steps cls desig).getD 0 + k) oe
-  -- the member `j` of class `cid` of the object `oe`, declared with access `acc` in class `decl`
-  -- and designated in class `d` for an object of class `o`
-  let access (oe : TExpr) (const : Bool) (cid : ClassId) (j : Nat) (m : MemberInfo) (d o : ClassId) : Except Err R :=
-    if !env.memberOk cid m.access d (some o) then err env s!"'{n}' is a private or protected member"
-    else match m.ty with
+  -- the member `j` of class `cid` of the object `oe`, of type `ty`, `mc` its own qualification and
+  -- `w` its width, declared with access `acc` in class `cid` and designated in class `d` for an
+  -- object of class `o`
+  let access (oe : TExpr) (const : Bool) (cid : ClassId) (j : Nat) (ty : Ty) (mc : Bool) (w : Option Nat)
+      (acc : Access) (d o : ClassId) : Except Err R :=
+    if !env.memberOk cid acc d (some o) then err env s!"'{n}' is a private or protected member"
+    else match ty with
       -- [expr.ref]/8: a reference member designates the object it is bound to
       | .ref c t => pure { e := .deref (.load (.ptr c t) (.member cid j oe)), ty := t, cat := .lvalue, const := c }
       | t =>
         -- the qualification is the union of the object's and the member's
-        let c := const || m.const
+        let c := const || mc
         match t with
         | .array .. => pure { e := .member cid j oe, ty := if c then constArray t else t, cat := cat }
-        -- [expr.ref]/8: `E1.E2` is a bit-field if `E2` designates one
-        | _ => pure { e := .member cid j oe, ty := t, cat := cat, const := c, bit := m.width }
-  match mf.ent.bind (·.field) with
-  | some (j, none) =>
-    let some m := ci.members[j]? | err env "internal: the member"
-    access oe obj.const ci.id j m desig cls
-  | some (j, some jj) => do
-    -- [class.union.anon]/1: a member of an anonymous union member, named as a member
-    let some am := ci.members[j]? | err env "internal: the member"
-    let some u := (match am.ty with | .classT uid => env.cls? uid | _ => none) | err env "internal: the union"
-    let some um := u.members[jj]? | err env "internal: the member"
-    let r ← access oe obj.const ci.id j am desig cls
-    access r.e r.const u.id jj um u.id u.id
+        -- [expr.ref]/7: `E1.E2` is a bit-field if `E2` designates one
+        | _ => pure { e := .member cid j oe, ty := t, cat := cat, const := c, bit := w }
+  match mf.ent with
+  | some v => match v.field, v.anonOf with
+    | some (j, none), _ => access oe obj.const mf.decl j v.ty v.const v.bit v.access desig cls
+    | some (j, some _), some (u, jj) => do
+      -- [class.union.anon]/1: a member of an anonymous union member, named as a member: the
+      -- anonymous union member, with its access, then its member, public in the union
+      let r ← access oe obj.const mf.decl j (.classT u) false none v.access desig cls
+      access r.e r.const u jj v.ty v.const v.bit .pub u u
+    | _, _ =>
+      -- [expr.ref]/8: a member function is only the left operand of a call
+      if v.method then err env s!"the member function '{n}' is not called"
+      else if mf.found.kind.isType || v.isType then err env s!"'{n}' names a type"
+      else err env s!"no member named '{n}'"
   | none =>
-    -- [expr.ref]/8: a member function is only the left operand of a call; a nested type is not
-    -- named by member access
-    if mf.ent.any (·.method) then err env s!"the member function '{n}' is not called"
-    else if mf.found.kind.isType || mf.ent.any (·.isType) then err env s!"'{n}' names a type"
+    -- a nested type is not named by member access
+    if mf.found.kind.isType then err env s!"'{n}' names a type"
     else err env s!"no member named '{n}'"
 
 /-- [expr.cond]/4: the attempt to form an implicit conversion sequence from the operand `e1` to a
@@ -2164,44 +2215,38 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
       let rb ← elabExpr fuel env b
       -- [expr.comma]/1: the left expression is a discarded-value expression
       pure { rb with e := .comma (discard ra) rb.e, zeroLit := false }
-    | .unary "&" (.memberName id m false) =>
+    | .unary "&" (.memberName id m false) => do
       -- [expr.unary.op]/3: `&C::m` is a pointer to member of the class of which m is a member, of
-      -- the member's type
-      match env.cls? id, env.lookupMember id m with
-      | none, _ =>
-        -- [expr.unary.op]/3 does not ask for a complete class
-        if env.beingDefined id then err env "a pointer to member of a class in its definition is not in the reference yet"
-        else err env "the class is incomplete here"
-      | some _, none => err env s!"no member named '{m}'"
-      | some _, some mf => do
-        let some ci := env.cls? mf.decl | err env s!"no member named '{m}'"
-        -- for a static member it is a pointer to the variable
-        if mf.ent.any (·.global) then elabExpr fuel env (.unary "&" (.memberName id m true)) else
-        match mf.ent.bind (·.field) with
-        | some (_, some _) => err env "a pointer to a member of an anonymous union is not in the reference yet"
-        | none =>
-          if mf.ent.any (·.method) then err env "a pointer to member function is not in the reference yet"
-          else err env s!"no member named '{m}'"
-        | some (k, none) =>
-          let some mi := ci.members[k]? | err env "internal: the member"
-          -- [class.access.base]/5; [class.protected]/1: for a protected member the
-          -- nested-name-specifier designates a class through which access is granted
-          if !env.memberOk ci.id mi.access id (some id) then err env s!"'{m}' is a private or protected member"
-          else if mi.width.isSome then err env "a pointer to a bit-field member"   -- [expr.unary.op]/3
-          else match mi.ty with
-            | .ref .. => err env "a pointer to a member of reference type"           -- [dcl.mptr]/4
-            | t =>
-              let c := match t with | .array .. => false | _ => mi.const
-              pure { e := .intLit .long (Int.ofNat k), ty := .memPtr ci.id c t, cat := .prvalue }
+      -- the member's type; it asks for no complete class, so it is formed also in the definition of
+      -- `C`, from the member's entity, bound at its point of declaration
+      if !env.accessOk id then return ← err env "the class is incomplete here"
+      let some mf ← env.memberLookup id m | err env (env.noMember id m)
+      -- for a static member it is a pointer to the variable
+      if mf.ent.any (·.global) then elabExpr fuel env (.unary "&" (.memberName id m true)) else
+      match mf.ent.bind (·.field) with
+      | some (_, some _) => err env "a pointer to a member of an anonymous union is not in the reference yet"
+      | none =>
+        if mf.ent.any (·.method) then err env "a pointer to member function is not in the reference yet"
+        else err env s!"no member named '{m}'"
+      | some (k, none) =>
+        let some v := mf.ent | err env "internal: the member"
+        -- [class.access.base]/5; [class.protected]/1: for a protected member the
+        -- nested-name-specifier designates a class through which access is granted
+        if !env.memberOk mf.decl v.access id (some id) then err env s!"'{m}' is a private or protected member"
+        else if v.bit.isSome then err env "a pointer to a bit-field member"   -- [expr.unary.op]/3
+        else match v.ty with
+          | .ref .. => err env "a pointer to a member of reference type"           -- [dcl.mptr]/4
+          | t =>
+            let c := match t with | .array .. => false | _ => v.const
+            pure { e := .intLit .long (Int.ofNat k), ty := .memPtr mf.decl c t, cat := .prvalue }
     | .memberName id m _ => do
       -- [class.qual]/1: lookup in the class the nested-name-specifier nominates, from the point where
       -- the name appears ([basic.lookup.qual.general]/3): in a class not complete there, a search
       -- among the members declared before it ([class.member.lookup]/3)
-      let some mf := env.lookupMember id m
+      let some mf ← env.memberLookup id m
         | err env (if (env.cls? id).isSome then s!"no member named '{m}'"
                    else if env.beingDefined id then s!"no member named '{m}' is declared before this point"
                    else "the class is incomplete here")
-      let ci? := env.cls? mf.decl
       match ← staticMember env mf id m with
       | some r => pure r
       | none =>
@@ -2214,25 +2259,15 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
       -- to form a pointer to member or in an unevaluated operand, where only its type counts
       else if !env.unevaluated then err env s!"the non-static member '{m}' is named without an object"
       else
-        -- its type, qualification and width
-        let member? : Option (Ty × Bool × Option Nat) := match ci? with
-          | some ci => (match mf.ent.bind (·.field) with
-            | some (j, none) => ci.members[j]?
-            | some (j, some jj) => (ci.members[j]?).bind fun am => match am.ty with
-              | .classT u => (env.cls? u).bind (·.members[jj]?)
-              | _ => none
-            | none => none).map fun (mi : MemberInfo) => (mi.ty, mi.const, mi.width)
-          -- in a class not complete at the point, as its member-specification declared it
-          | none => mf.ent.bind fun v => if v.memberOf.isSome && !v.method then some (v.ty, v.const, v.bit) else none
-        match member? with
+        -- its type, qualification and width, from its entity, bound at its point of declaration,
+        -- whether the class is complete or not, a member of an anonymous union member included
+        -- ([class.union.anon]/1)
+        match mf.ent.bind fun v => if v.field.isSome then some (v.ty, v.const, v.bit) else none with
         | some (ty, c, w) =>
           match ty with
           | .ref c t => pure { e := .intLit .int 0, ty := t, cat := .lvalue, const := c }
           | t => pure { e := .intLit .int 0, ty := t, cat := .lvalue, const := c, bit := w }
-        | none =>
-          if ci?.isNone && mf.ent.isNone && !mf.found.kind.isType then
-            err env s!"a member of an anonymous union named before its class is complete is not in the reference yet"
-          else err env s!"no member named '{m}'"
+        | none => err env s!"no member named '{m}'"
     | .unary op a => do
       let r ← elabExpr fuel env a
       match op with
@@ -2501,6 +2536,12 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
           | some _, some mf => if mf.ent.any (·.method) then some (mf.decl, id, m, mf.found.decls.map (·.val)) else none
           | _, _ => none
         | _ => none
+      -- [expr.ref]/5: `C::f()` in the definition of `C` is not in the reference yet (`incompleteCall`)
+      let callInDef : Option ClassId := match f with
+        | .memberName id m _ =>
+          if env.beingDefined id && (env.lookupMember id m).any (·.ent.any (·.method)) then some id else none
+        | _ => none
+      if let some id := callInDef then err env (incompleteCall env id) else
       -- [over.call.func]/2, /3: overload resolution among the member functions of class `ci` whose
       -- declarations are in `set`, the lookup set ([class.member.lookup]) of the name `n` in the
       -- designating class `desig` ([over.match.funcs.general]/1), for the arguments and the implied
@@ -2584,7 +2625,7 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
       match member? with
       | some (cls, desig, n, set) =>
         match env.cls? cls with
-        | none => err env (incompleteAccess env cls)   -- [expr.ref]/5
+        | none => err env (incompleteCall env cls)   -- [expr.ref]/5
         | some ci =>
           -- [over.call.func]/3: the implied object argument is (*this) where the current class is the
           -- designating class or derived from it, else a contrived object
@@ -2604,7 +2645,7 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
           else pure r : Except Err R)
         match obj.ty with
         | .classT id =>
-          if (env.cls? id).isNone then return ← err env (incompleteAccess env id)   -- [expr.ref]/5
+          if (env.cls? id).isNone then return ← err env (incompleteCall env id)   -- [expr.ref]/5
           let desig := match f with | .memberQ _ q _ _ => q | _ => id
           let some _ := env.steps id desig | err env s!"'{n}' is not a member of the object's class"
           match env.lookupMember desig n with
@@ -3653,28 +3694,51 @@ def elabEnum (env : Env) (d : EnumDef) : Except Err Env := do
   else ((vals.zip d.outerIds).zip (d.outerPriors ++ List.replicate vals.length {})).foldlM (fun env (((n, v), i), prior) =>
     bind env n (some i) prior { const := true, ty := ety, global := false, enumerator := some v }) env
 
-/-- The entities of the members of class `d` as names denote them ([class.member.lookup]/3), by
-the events that declare them, once it is complete: its data members and the members of its
-anonymous union members ([class.union.anon]/1), with their places among the subobjects, and its
-member functions. Its static data members, as the variables they are ([class.static.general]/1,
-`staticEntity`), and the enumerators of its member enumerations ([class.mem.general]/5) are bound
-as they are declared, with what the complete class says of them. `anon u` gives the members of
-the anonymous union `u`. -/
+/-- The entity of the non-static data member `m` of class `cls` ([class.mem.general]), bound at its
+point of declaration ([basic.scope.pdecl]/1): the subobject `k` of the class, a bit-field of width
+`w` ([class.bit]/1); `const` also for an array of const elements. -/
+def dataEntity (cls : ClassId) (m : MemberDecl) (k : Nat) (w : Option Nat) : VarInfo :=
+  { const := m.const || arrayConst m.ty, ty := m.ty, global := false, memberOf := some cls, bit := w,
+    access := m.access, owner := some cls, field := some (k, none) }
+
+/-- The entity of the member `um`, at index `j`, of the union `u` of the anonymous union member `am` of
+class `cls`, the subobject `k` of the class ([class.union.anon]/1): named as a member of `cls`, with
+the access of `am` there, bound at the point of declaration of `am`, the union being complete at its
+own closing brace. -/
+def anonEntity (cls : ClassId) (am : MemberDecl) (k : Nat) (u : ClassId) (um : MemberInfo) (j : Nat) : VarInfo :=
+  { const := um.const, ty := um.ty, global := false, memberOf := some cls, bit := um.width,
+    access := am.access, owner := some cls, field := some (k, some j), anonOf := some (u, j) }
+
+/-- The entity of the member function `m` of class `cls`, bound at the class-head: a name in the
+member-specification denotes a member declared before it ([class.member.lookup]/3), which lookup at
+the point decides. -/
+def methodEntity (cls : ClassId) (m : MethodDef) : VarInfo :=
+  { const := false, ty := m.ret, global := false, memberOf := some cls, method := true, owner := some cls }
+
+/-- The entities of the members of class `d` as names denote them ([class.member.lookup]/3), by the
+events that declare them, as the complete class `ci` says of them: its data members and the members
+of its anonymous union members ([class.union.anon]/1), with their places among the subobjects, and its
+member functions. `d.members` are the subobjects of the class, as `ci.members` is: the member at index
+`k` of one is that of the other, and likewise the members of an anonymous union and their events.
+These are bound earlier, each data member at its point of declaration (`elabItems`) and the member
+functions at the class-head; at its closing brace `elabClass` checks that the entities bound are
+these, so a member has one entity from its declaration on (`Formal/Binding.lean`,
+`entities_checked`). Its static data members, as the variables they are ([class.static.general]/1,
+`staticEntity`), and the enumerators of its member enumerations ([class.mem.general]/5) are bound as
+they are declared. `anon u` gives the members of the anonymous union `u`. -/
 def classEntities (ci : ClassInfo) (d : ClassDef) (anon : ClassId → List MemberInfo) : List (Nat × VarInfo) :=
-  let own : VarInfo := { const := false, ty := .basic .void, global := false, owner := some ci.id }
-  -- `d.members` are the subobjects of the class, as `ci.members` is: the member at index `k` of one
-  -- is that of the other, and likewise the members of an anonymous union and their events
   d.members.zipIdx.flatMap (fun (m, k) =>
     if m.anon then
-      (m.anonIds.zip (match m.ty with | .classT u => (anon u).zipIdx | _ => [])).map fun (i, (um, j)) =>
-        (i, { own with const := um.const, ty := um.ty, memberOf := some ci.id, field := some (k, some j) })
+      match m.ty with
+      | .classT u => (m.anonIds.zip (anon u).zipIdx).map fun (i, (um, j)) => (i, anonEntity ci.id m k u um j)
+      | _ => []
     else match m.id, ci.members[k]? with
-      | some i, some mi =>
-        [(i, { own with const := mi.const, ty := mi.ty, memberOf := some ci.id, bit := mi.width, access := mi.access,
-                        field := some (k, none) })]
+      | some i, some mi => [(i, dataEntity ci.id m k mi.width)]
       | _, _ => []) ++
-  d.methods.filterMap (fun m => m.id.map fun i =>
-    (i, { own with ty := m.ret, memberOf := some ci.id, method := true }))
+  d.methods.filterMap (fun m => m.id.map fun i => (i, methodEntity ci.id m))
+
+/-- Whether the entities bound to the events of `es` are those it gives. -/
+def Env.boundAre (env : Env) (es : List (Nat × VarInfo)) : Bool := es.all fun (i, v) => env.entity i == some v
 
 /-- The access of the portion of a declaration after a declarator-id naming a member of class `cls`
 ([basic.scope.class]/1): the private members of the class and of the classes it is nested in can
@@ -3740,8 +3804,7 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
   let ienv := match (Lookup.ClassRec.ofEvents d.id (Lookup.answer env.log (.cls d.id))).bind (·.defn) with
     | some i => env.past i.val
     | none => env
-  let ienv := d.methods.foldl (fun env m => env.bind m.id
-    { const := false, ty := m.ret, global := false, memberOf := some d.id, method := true, owner := some d.id }) ienv
+  let ienv := d.methods.foldl (fun env m => env.bind m.id (methodEntity d.id m)) ienv
   let (env, others, staticInfos, fields) ←
     elabItems fuel ienv d [] [] [] (classItems d.members d.nested 0)
   -- the members: an unnamed bit-field is none ([class.bit]/2); an anonymous union member is one
@@ -4110,10 +4173,11 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
             | none, none => true)
            else ms.all (fun m => m.hasInit || env.emptyListOk m.ty))
         else !defaultDeleted }
-  -- complete at its closing brace ([class.mem.general]/8): its members are bound as such
+  -- complete at its closing brace ([class.mem.general]/11); its members have had their entities
+  -- from their points of declaration, and those are what the complete class says of them
   let env := { env with classes := info :: env.classes }.past d.done
-  let env := (classEntities info d fun u => ((env.cls? u).map (·.members)).getD []).foldl
-    (fun env (i, v) => env.bind (some i) v) env
+  if !env.boundAre (classEntities info d fun u => ((env.cls? u).map (·.members)).getD []) then
+    return ← err env "internal: a member's entity differs from what the complete class says of it"
   -- a copy constructor that is not trivial and not deleted, implicitly declared or defaulted,
   -- copies member by member ([class.copy.ctor]/15): each such function has a definition of its own
   let copyDef (env : Env) (c : CtorInfo) : Except Err Env := do
@@ -4220,13 +4284,27 @@ def elabItems (fuel : Nat) (env : Env) (d : ClassDef)
       match m.ty with
       | .ref .. => pure ()
       | t => if !env.complete t then return ← err env s!"the member '{m.name}' has an incomplete type"
-      -- bound as a member from its declaration on ([basic.scope.pdecl]/1)
-      let member (w : Option Nat) : VarInfo :=
-        { const := m.const || arrayConst m.ty, ty := m.ty, global := false, memberOf := some d.id, bit := w,
-          owner := some d.id }
+      -- its entity from its point of declaration on ([basic.scope.pdecl]/1), with its place among
+      -- the subobjects of the class: after the base class subobject, the first
+      -- ([class.derived.general]/2), and the members declared before it that are subobjects, which
+      -- are the named fields so far (an unnamed bit-field is none, [class.bit]/2); analysis reaches
+      -- the point past its event, so a search from there finds it ([class.member.lookup]/3)
+      let k := (if d.base.isSome then 1 else 0) + (fields.filter (·.named)).length
+      let declared (env : Env) (w : Option Nat) : Env :=
+        match m.id with
+        | some i => (env.bind (some i) (dataEntity d.id m k w)).past i
+        | none => env
       match m.width with
       | none =>
-        let env := if m.anon then env else env.bind m.id (member none)
+        -- [class.union.anon]/1: the names of the members of an anonymous union member are bound in
+        -- the class scope, at the anonymous union member's declaration; the union is complete at
+        -- its closing brace ([class.mem.general]/11)
+        let env := if !m.anon then declared env none else match m.ty with
+          | .classT u =>
+            let ums := ((env.cls? u).map (·.members)).getD []
+            (m.anonIds.zip ums.zipIdx).foldl (fun env (i, (um, j)) =>
+              (env.bind (some i) (anonEntity d.id m k u um j)).past i) env
+          | _ => env
         elabItems fuel env d others acc ({ ty := m.ty } :: fields) rest
       | some we => do
         -- [class.bit]/1: of integral or enumeration type, its width an integral constant
@@ -4249,7 +4327,7 @@ def elabItems (fuel : Nat) (env : Env) (d : ClassDef)
         if m.name == "" && m.const then return ← err env "an unnamed bit-field with a const-qualified type"
         if w.toNat > ub.bits env.target then
           return ← err env "a bit-field wider than its type is not in the reference yet"
-        elabItems fuel (env.bind m.id (member (some w.toNat))) d others acc ({ ty := m.ty, width := some w.toNat, named := m.name != "" } :: fields) rest
+        elabItems fuel (declared env (some w.toNat)) d others acc ({ ty := m.ty, width := some w.toNat, named := m.name != "" } :: fields) rest
     else do
       -- /3: a declaration that is not inline is not a definition and may have an incomplete type;
       -- /4: a const one of integral or enumeration type may have an initializer whose clauses are
