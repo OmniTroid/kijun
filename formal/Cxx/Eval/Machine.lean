@@ -28,9 +28,14 @@ inductive Val where
   /-- The record of the dynamic type of a subobject with a virtual table pointer of its own, in its
   first cell (`ClassLayout.vptr`): the class and the phase of its construction or destruction that
   the last step of a constructor or destructor recorded (`TExpr.setDynamic`, `DtorPlan.dynamic`),
-  and the path from the object of that class to this subobject. A cell without a value records that
-  the object is outside its lifetime and not under construction or destruction (MODEL.md 14). -/
-  | dyn : Lookup.ClassId → DynPhase → List Nat → Val
+  the path to this subobject from an object of that class, the canonical path in a most derived object
+  of the class (through the index of a virtual base class after its members, `Layouts.ownersComplete`),
+  and the path in the allocation of the object of that class whose constructor or destructor set it
+  (MODEL.md 14 [I]: for one run as a base class subobject's, its subobject of the most derived object,
+  as the Itanium construction virtual tables give a virtual base class subobject's way to it). A cell
+  without a value records that the object is outside its lifetime and not under construction or
+  destruction (MODEL.md 14). -/
+  | dyn : Lookup.ClassId → DynPhase → List Nat → List Nat → Val
 
 /-- An lvalue: an object, by allocation and path. -/
 structure Loc where
@@ -257,9 +262,9 @@ def setActive (alloc : Nat) (pre : List Nat) (k : Nat) : M Unit := do
 /-- The record of the dynamic type of the object at `l` of a polymorphic class (`Val.dyn`), in the
 first cell of the subobject down its primary bases that has a virtual table pointer of its own,
 whose record it shares (`Layouts.recordPath`, `ClassLayout.vptr`): the class, the phase, and the path
-from the object of that class to the record's subobject; `none` outside its lifetime when no
-construction or destruction is under way. -/
-def readDyn (l : Loc) : M (Option (Lookup.ClassId × DynPhase × List Nat)) := do
+from the object of that class to the record's subobject, and that object's path (`Val.dyn`); `none`
+outside its lifetime when no construction or destruction is under way. -/
+def readDyn (l : Loc) : M (Option (Lookup.ClassId × DynPhase × List Nat × List Nat)) := do
   let a ← getAlloc l.alloc
   let L := (← get).layouts
   let r := match L.typeAt a.ty l.path with
@@ -267,7 +272,7 @@ def readDyn (l : Loc) : M (Option (Lookup.ClassId × DynPhase × List Nat)) := d
     | _ => []
   let i := L.cellIndex a.ty (l.path ++ r)
   match a.cells[i]? with
-  | some (some (.dyn c ph q)) => pure (some (c, ph, q))
+  | some (some (.dyn c ph q o)) => pure (some (c, ph, q, o))
   | some _ => pure none
   | none => stop (.internal "bad cell")
 
@@ -311,7 +316,7 @@ def checkVirtual (l : Loc) (cls : Lookup.ClassId) (ptr : Bool) : M Unit := do
   | none =>
     if ptr then ub "[conv.ptr]/3, [basic.life]/7" "a pointer to an object outside its lifetime converted to a pointer to a virtual base class or a base class of one"
     else ub "[basic.life]/8" "a glvalue for an object outside its lifetime converted to a virtual base class or a base class of one"
-  | some (d, .started, _) =>
+  | some (d, .started, _, _) =>
     if d != cls && derivesFrom L 1000 d cls then
       ub "[class.cdtor]/3" "a conversion to a virtual base class through a base class subobject whose construction has not started"
     else pure ()
@@ -805,7 +810,7 @@ def destroyObj (fuel : Nat) (c : Ctx) (loc : Loc) (ty : Ty) (complete : Bool := 
       | some plan => do
         -- [class.cdtor]/4: during its destruction the object's dynamic type is its class, also in its
         -- virtual base class subobjects
-        (plan.dynamic ++ plan.vdynamic).forM fun q => do setDyn (← subLoc loc q) (some (.dyn id .destroying q))
+        (plan.dynamic ++ plan.vdynamic).forM fun q => do setDyn (← subLoc loc q) (some (.dyn id .destroying q loc.path))
         match plan.body with
         | some f =>
           match c.prog.def? f with
@@ -822,6 +827,32 @@ def destroyObj (fuel : Nat) (c : Ctx) (loc : Loc) (ty : Ty) (complete : Bool := 
         -- its destruction is over, and with it the record of its dynamic type ([basic.life]/1)
         (plan.dynamic ++ (if complete then plan.vdynamic else [])).forM fun q => do setDyn (← subLoc loc q) none
     | _ => pure ()
+
+/-- [conv.ptr]/3: a pointer to class `cls` converted to a pointer to its base class at the path of
+base-specifiers `n`: the null pointer value stays null; a pointer to an object of the class points to
+its base class subobject, through a virtual base class the subobject of the most derived object, for an
+object within its lifetime or its period of construction or destruction whose bases derived from the
+target have begun their construction ([class.cdtor]/3, `checkVirtualAll`). For the result of a final
+overrider with a covariant reference return type (`ptr` false), the base class subobject of the glvalue
+([dcl.init.ref]/5, [basic.life]/8: `checkVirtual` at each step through a virtual base class). -/
+def upcastPtr (cls : Lookup.ClassId) (n : List Nat) (p : Ptr) (ptr : Bool := true) : M Ptr := do
+  match p, allocOf p, objectPath p with
+  | .null, _, _ => pure .null
+  | _, some ai, some path => do
+    let a ← getAlloc ai
+    let L := (← get).layouts
+    if L.typeAt a.ty path != .classT cls then
+      ub "[conv.ptr]/3, [defns.undefined]" "a pointer that does not point to an object of the derived class converted to a base class"
+    else do
+      -- to a virtual base class or a base class of one: [conv.ptr]/3, [class.cdtor]/3
+      if ptr then
+        let tgt := L.typeAt a.ty (L.canon a.ty (path ++ n))
+        match tgt with
+        | .classT b => if crossesVirtual L cls n then checkVirtualAll { alloc := ai, path := path } cls b else pure ()
+        | _ => pure ()
+      let l ← stepsTo { alloc := ai, path := path } cls ptr n
+      pure (ptrTo L a.ty ai l.path)
+  | _, _, _ => stop (.limit "a pointer past the end of an object converted to a pointer to a base class is not modelled")
 
 def evalL (fuel : Nat) (c : Ctx) (e : TExpr) : M Loc :=
   match fuel with
@@ -996,25 +1027,8 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
       let p ← asPtr (← evalR fuel c e)
       pure (.ptr (← fromVoid t to p))
     | .upcast cls n e => do
-      -- [conv.ptr]/3: the null pointer value stays null; a pointer to an object of the class
-      -- points to its base class subobject
       let p ← asPtr (← evalR fuel c e)
-      match p, allocOf p, objectPath p with
-      | .null, _, _ => pure (.ptr .null)
-      | _, some ai, some path => do
-        let a ← getAlloc ai
-        let L := (← get).layouts
-        if L.typeAt a.ty path != .classT cls then
-          ub "[conv.ptr]/3, [defns.undefined]" "a pointer that does not point to an object of the derived class converted to a base class"
-        else do
-          -- to a virtual base class or a base class of one: [conv.ptr]/3, [class.cdtor]/3
-          let tgt := L.typeAt a.ty (L.canon a.ty (path ++ n))
-          match tgt with
-          | .classT b => if crossesVirtual L cls n then checkVirtualAll { alloc := ai, path := path } cls b else pure ()
-          | _ => pure ()
-          let l ← stepsTo { alloc := ai, path := path } cls true n
-          pure (.ptr (ptrTo L a.ty ai l.path))
-      | _, _, _ => stop (.limit "a pointer past the end of an object converted to a pointer to a base class is not modelled")
+      pure (.ptr (← upcastPtr cls n p))
     | .downcast cls n e => do
       -- [expr.static.cast]/10: to the object of the derived class whose base class subobject at the
       -- path semantic analysis recorded the pointer points to; the null pointer value stays null;
@@ -1157,7 +1171,7 @@ def evalInto (fuel : Nat) (c : Ctx) (e : TExpr) (loc : Loc) : M Unit :=
     | .call .. | .mcall .. => do
       let _ ← invoke fuel c e (some loc)
     -- a step of a constructor: the object's dynamic type is now its class, in this phase
-    | .setDynamic cls ph qs => qs.forM fun q => do setDyn (← subLoc loc q) (some (.dyn cls ph q))
+    | .setDynamic cls ph qs => qs.forM fun q => do setDyn (← subLoc loc q) (some (.dyn cls ph q loc.path))
     | .ctor _ f args o => ctorInto fuel c f args o loc true
     -- the initialization of a base class subobject of a class with a virtual base class: its
     -- constructor runs as that of a base class subobject, and zero-initialization reaches its
@@ -1277,7 +1291,7 @@ def invoke (fuel : Nat) (c : Ctx) (e : TExpr) (result : Option Loc) (complete : 
               if derivesFrom L 1000 d cls then pure (f0, loc.path, none)
               else ub "[class.base.init]/18" "a member function called before the mem-initializers for base classes have completed"
             | none, _ => pure (f0, loc.path, none)
-            | some v, some (some (d, _, q)) =>
+            | some v, some (some (d, _, q, o)) =>
               -- [class.cdtor]/4: during the construction or destruction of the object of class `d`, a
               -- virtual call through an explicit class member access whose object expression refers to
               -- an object of a class derived from `d` is undefined; through `(*this)`, [I] it calls
@@ -1285,13 +1299,14 @@ def invoke (fuel : Nat) (c : Ctx) (e : TExpr) (result : Option Loc) (complete : 
               if v.explicit && !derivesFrom L 1000 d v.cls then
                 ub "[class.cdtor]/4" "a virtual function called through an object expression that refers to the complete object of the object under construction or destruction, not to it or a base class subobject of it"
               else
-                -- the subobject of the function's class called on, by its path `sub` from the object
-                -- of the recorded class: the record's path without the way down the primary bases
-                -- from that subobject to the record
+                -- the subobject of the function's class called on, by its canonical path `sub` in a
+                -- most derived object of the recorded class (MODEL.md 14 [I]): the record's path
+                -- without the way down the primary bases from that subobject to the record; the
+                -- recorded class's object is at the record's `o`, and the subobject called on is its
+                -- subobject at `sub`, through a virtual base class the most derived object's
                 let r := L.recordPath 1000 cls
                 let sub := q.take (q.length - r.length)
-                let obj := loc.path.take (loc.path.length - sub.length)
-                if q.drop sub.length != r || loc.path.drop obj.length != sub then
+                if q.drop sub.length != r || L.canon a.ty (o ++ sub) != loc.path then
                   stop (.internal "a record of the dynamic type that does not belong to the object")
                 else
                 match (c.prog.vtables.find? (·.cls == d)).bind fun t => t.entries.find? fun e => e.fn == f0 && e.sub == sub with
@@ -1299,7 +1314,10 @@ def invoke (fuel : Nat) (c : Ctx) (e : TExpr) (result : Option Loc) (complete : 
                   -- [class.abstract]/6: a virtual call of a pure virtual function, from a
                   -- constructor or destructor of an abstract class
                   if e.pure then ub "[class.abstract]/6" "a virtual call of a pure virtual function"
-                  else pure (e.final, obj ++ e.this, e.ret)
+                  -- `this`: the final overrider's subobject of the recorded class's object, through a
+                  -- virtual base class the most derived object's (the Itanium `this` adjustment by the
+                  -- virtual base offset)
+                  else pure (e.final, L.canon a.ty (o ++ e.this), e.ret)
                 | none => ub "[class.cdtor]/4" "a virtual call during destruction of a function that the class under destruction does not have"
             | some _, _ => stop (.internal "a virtual call for an object of a class that is not polymorphic")
           match c.prog.def? fid with
@@ -1313,17 +1331,15 @@ def invoke (fuel : Nat) (c : Ctx) (e : TExpr) (result : Option Loc) (complete : 
             let r ← call fuel c f ps (.ptr p) result none complete
             modify fun s => { s with reads := before.reads, writes := before.writes }
             -- [class.virtual]/9: a covariant result converted to the return type of the function
-            -- selected, a pointer (or a reference) to a base class `n` hops up ([conv.ptr]/3)
+            -- selected, a pointer (or a reference) to its base class at the path `n`, by the
+            -- conversion [conv.ptr]/3 (or [dcl.init.ref]/5) makes, through a virtual base class by the
+            -- record of the result's object
             match adj, r with
             | some (x, n), .ptr q =>
-              match q, allocOf q, objectPath q with
-              | .null, _, _ => pure (.ptr .null)
-              | _, some ai, some path => do
-                let qa ← getAlloc ai
-                if L.typeAt qa.ty path != .classT x then
-                  ub "[conv.ptr]/3, [defns.undefined]" "a pointer that does not point to an object of the derived class converted to a base class"
-                else pure (.ptr (ptrTo L qa.ty ai (path ++ n)))
-              | _, _, _ => stop (.limit "a pointer past the end of an object converted to a pointer to a base class is not modelled")
+              let isRef := match (c.prog.def? f0).map (·.ret) with
+                | some (.ref ..) => true
+                | _ => false
+              pure (.ptr (← upcastPtr x n q !isRef))
             | _, _ => pure r
     | _ => stop (.internal "not a call")
 

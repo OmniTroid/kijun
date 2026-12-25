@@ -573,13 +573,25 @@ structure NVPart where
   baseOffs : List Nat
   offs : List Nat
 
+/-- [class.mi]/4, /6: the virtual base classes, direct and indirect, of a class with the direct bases
+`bases`, those of `virtualBases` virtual, in inheritance graph order (`ClassLayout.vbases`). -/
+def Layouts.vbasesOf (L : Layouts) (bases : List Lookup.ClassId) (virtualBases : List Nat) : List Lookup.ClassId :=
+  (bases.zipIdx.flatMap fun (b, k) => (if virtualBases.contains k then [b] else []) ++ ((L.cls? b).map (·.vbases)).getD []).eraseDups
+
+/-- The class of the subobject at the path of non-virtual base-specifiers `p` from an object of class `c`. -/
+def Layouts.baseClassAt (L : Layouts) : Nat → Lookup.ClassId → List Nat → Lookup.ClassId
+  | 0, c, _ => c
+  | _, c, [] => c
+  | fuel + 1, c, k :: p => match (L.cls? c).bind (·.members[k]?) with
+    | some (.classT b) => L.baseClassAt fuel b p
+    | _ => c
+
 def nvPart (t : Target) (L : Layouts) (fields : List Field) (bases : List Lookup.ClassId) (dynamic : Bool)
     (virtualBases : List Nat) : NVPart :=
   let isV (k : Nat) : Bool := virtualBases.contains k
   let nvIdx := (List.range bases.length).filter (!isV ·)
   -- [class.mi]/4, /6: its virtual base classes, direct and indirect, in inheritance graph order
-  let vbases : List Lookup.ClassId :=
-    (bases.zipIdx.flatMap fun (b, k) => (if isV k then [b] else []) ++ ((L.cls? b).map (·.vbases)).getD []).eraseDups
+  let vbases : List Lookup.ClassId := L.vbasesOf bases virtualBases
   let dynamic := dynamic || !vbases.isEmpty
   let primary := if dynamic then nvIdx.find? fun k => (((bases[k]?).bind L.cls?).map (·.dynamic)).getD false else none
   -- I-2b: the primary bases of its base classes, and the nearly empty virtual base classes

@@ -33,8 +33,11 @@ bool samePtr(const Ptr& a, const Ptr& b) {
 // subobject it selects in an object of its class, or the null member pointer value, `p` null.
 // Dyn: the record of the dynamic type of an object of a polymorphic class, in its first cell
 // (ClassLayout::vptr): the class and the phase that the last step of a constructor or destructor
-// recorded (Val.dyn in Machine.lean); a cell without a value records that the object is outside its
-// lifetime and not under construction or destruction.
+// recorded, in `p` the path to this subobject from an object of that class (its canonical path in a
+// most derived object of the class), and in the machine's `dynPaths` from `objFrom`, `objN` steps, the
+// path in the allocation of the object of that class whose constructor or destructor set it (Val.dyn in
+// Machine.lean); a cell without a value records that the object is outside its lifetime and not under
+// construction or destruction.
 enum class VK : u8 { Int, Ptr, Void, Obj, MemPtr, Dyn };
 struct Val {
   VK kind = VK::Void;
@@ -105,6 +108,9 @@ struct Machine {
   // The cells of class prvalues; an uninitialized one is where an unsigned char member
   // carries an erroneous value ([basic.indet]/2).
   Vec<Cell> objCells;
+  // the paths of the objects whose constructors and destructors set records of the dynamic type
+  // (Val::objFrom of a Dyn)
+  Vec<u32> dynPaths;
   Val thisVal;      // the value of `this` in the member function running ([expr.prim.this]/1)
   // In a function returning a class: the object its return statement initializes, the result
   // object of the call ([dcl.init.general]/16, [stmt.return]/2).
@@ -203,9 +209,10 @@ struct Machine {
   }
   // The record of the dynamic type of the object at `l` of a polymorphic class, in the first cell of
   // the subobject down its primary bases with a virtual table pointer of its own: the class, the
-  // phase, and in `q` the path from the object of that class to the record's subobject; false outside
-  // its lifetime when no construction or destruction is under way (readDyn in Machine.lean).
-  bool readDyn(const Loc& l, lookup::ClassId& c, DynPhase& ph, Ptr& q) const {
+  // phase, in `q` the path from the object of that class to the record's subobject, and in `o` (when
+  // given) that object's path; false outside its lifetime when no construction or destruction is under
+  // way (readDyn in Machine.lean).
+  bool readDyn(const Loc& l, lookup::ClassId& c, DynPhase& ph, Ptr& q, Loc* o = nullptr) const {
     const Alloc& a = allocs[l.alloc];
     Loc r = l;
     TypeId at = typeAt(a.ty, l.path, l.pathN);
@@ -215,6 +222,11 @@ struct Machine {
     c = x.v.dcls;
     ph = x.v.phase;
     q = x.v.p;
+    if (o) {
+      o->alloc = l.alloc;
+      o->pathN = x.v.objN;
+      for (u32 i = 0; i < x.v.objN && i < kMaxPath; i++) o->path[i] = dynPaths[x.v.objFrom + i];
+    }
     return true;
   }
   // Record `c` in phase `ph` as the dynamic type in each record of the object at `l`, at the paths
@@ -222,6 +234,9 @@ struct Machine {
   // a step of a constructor's or destructor's plan, not an access of the object (setDyn).
   void setDyn(const Loc& l, lookup::ClassId c, DynPhase ph, const u32* owners, u32 n, bool end = false) {
     const Alloc& a = allocs[l.alloc];
+    u32 objFrom = dynPaths.n;
+    if (!end)
+      for (u32 i = 0; i < l.pathN; i++) dynPaths.push(l.path[i]);
     for (u32 i = 0; i < n;) {
       u32 len = owners[i++];
       Loc r = l;
@@ -229,6 +244,8 @@ struct Machine {
       v.kind = VK::Dyn;
       v.dcls = c;
       v.phase = ph;
+      v.objFrom = objFrom;
+      v.objN = l.pathN;
       for (u32 j = 0; j < len && i < n; j++, i++) {
         if (r.pathN < kMaxPath) r.path[r.pathN++] = owners[i];
         if (v.p.pathN < kMaxPath) v.p.path[v.p.pathN++] = owners[i];
@@ -556,6 +573,43 @@ struct Machine {
     writes.push(key(l.alloc, ti));
   }
 
+  // [conv.ptr]/3: a pointer to class `cls` converted to a pointer to its base class at the path of
+  // base-specifiers `n` (`nN` steps), into `out`: the null pointer value stays null; a pointer to an
+  // object of the class points to its base class subobject, through a virtual base class the subobject of
+  // the most derived object, for an object within its lifetime or its period of construction or
+  // destruction whose bases derived from the target have begun their construction ([class.cdtor]/3); for
+  // the result of a final overrider with a covariant reference return type (`ptr` false), the base class
+  // subobject of the glvalue ([dcl.init.ref]/5, [basic.life]/8; upcastPtr in Machine.lean).
+  bool upcastPtr(lookup::ClassId cls, const u32* n, u32 nN, const Ptr& p, bool ptr, Ptr& out) {
+    if (p.kind == PK::Null) {
+      out = p;
+      return true;
+    }
+    Loc l;
+    if (!objectPath(p, l))
+      return stop("limit", "a pointer past the end of an object converted to a pointer to a base class is not modelled");
+    TypeId at = typeAt(allocs[l.alloc].ty, l.path, l.pathN);
+    if (types[at].kind != TyKind::Class || types[at].cls != cls)
+      return ub("[conv.ptr]/3, [defns.undefined]",
+                "a pointer that does not point to an object of the derived class converted to a base class");
+    // to a virtual base class or a base class of one: [conv.ptr]/3, [class.cdtor]/3
+    if (ptr && crossesVirtual(cls, n, nN)) {
+      Loc tgt;
+      if (!extend(l, n, nN, tgt)) return false;
+      TypeId bt = typeAt(allocs[tgt.alloc].ty, tgt.path, tgt.pathN);
+      if (types[bt].kind == TyKind::Class && !checkVirtualAll(l, cls, types[bt].cls)) return false;
+    }
+    for (u32 i = 0; i < nN; i++) {
+      u32 k = n[i];
+      Loc nl;
+      if (!stepTo(l, cls, k, ptr, nl)) return false;
+      const ClassLayout* c = L.cls(cls);
+      cls = c && k < c->membersN ? types[L.member(*c, k)].cls : cls;
+      l = nl;
+    }
+    out = addrOf(l);
+    return true;
+  }
   // The subobject at `q` (of length `m`) of the object at `base`.
   bool extend(const Loc& base, const u32* q, u32 m, Loc& out) {
     out = base;
@@ -1369,36 +1423,9 @@ struct Machine {
       case TK::Upcast: {
         // [conv.ptr]/3: the null pointer value stays null; a pointer to an object of the class
         // points to its base class subobject
-        Ptr p;
-        if (!evalPtr(x.a, old, rhs, p)) return false;
-        if (p.kind == PK::Null) {
-          out = ptrVal(p);
-          return true;
-        }
-        Loc l;
-        if (!objectPath(p, l))
-          return stop("limit", "a pointer past the end of an object converted to a pointer to a base class is not modelled");
-        TypeId at = typeAt(allocs[l.alloc].ty, l.path, l.pathN);
-        if (types[at].kind != TyKind::Class || types[at].cls != x.cls)
-          return ub("[conv.ptr]/3, [defns.undefined]",
-                    "a pointer that does not point to an object of the derived class converted to a base class");
-        // to a virtual base class or a base class of one: [conv.ptr]/3, [class.cdtor]/3
-        if (crossesVirtual(x.cls, prog.args.p + x.argsFrom, x.argsN)) {
-          Loc tgt;
-          if (!extend(l, prog.args.p + x.argsFrom, x.argsN, tgt)) return false;
-          TypeId bt = typeAt(allocs[tgt.alloc].ty, tgt.path, tgt.pathN);
-          if (types[bt].kind == TyKind::Class && !checkVirtualAll(l, x.cls, types[bt].cls)) return false;
-        }
-        lookup::ClassId cls = x.cls;
-        for (u32 i = 0; i < x.argsN; i++) {
-          u32 k = prog.args[x.argsFrom + i];
-          Loc nl;
-          if (!stepTo(l, cls, k, true, nl)) return false;
-          const ClassLayout* c = L.cls(cls);
-          cls = c && k < c->membersN ? types[L.member(*c, k)].cls : cls;
-          l = nl;
-        }
-        out = ptrVal(addrOf(l));
+        Ptr p, r;
+        if (!evalPtr(x.a, old, rhs, p) || !upcastPtr(x.cls, prog.args.p + x.argsFrom, x.argsN, p, true, r)) return false;
+        out = ptrVal(r);
         return true;
       }
       case TK::Downcast: {
@@ -1678,8 +1705,9 @@ struct Machine {
       lookup::ClassId dc{};
       DynPhase ph = DynPhase::Started;
       Ptr dq;
+      Loc dobj = l;   // the object of the recorded class
       if (hasDyn) {
-        dynSet = readDyn(l, dc, ph, dq);
+        dynSet = readDyn(l, dc, ph, dq, &dobj);
         // [basic.life]/7: outside its lifetime, and not under construction or destruction
         if (!dynSet) {
           free(params.p);
@@ -1717,19 +1745,30 @@ struct Machine {
           free(params.p);
           return ub("[class.cdtor]/4", "a virtual function called through an object expression that refers to the complete object of the object under construction or destruction, not to it or a base class subobject of it");
         }
-        // the subobject of the function's class called on, by its path `sub` from the object of the
-        // recorded class: the record's path without the way down the primary bases to the record
+        // the subobject of the function's class called on, by its canonical path `sub` in a most
+        // derived object of the recorded class (MODEL.md 14 [I]): the record's path without the way
+        // down the primary bases to the record; the recorded class's object is at the record's `dobj`,
+        // and the subobject called on is its subobject at `sub`, through a virtual base class the most
+        // derived object's
         Loc rp = l;
         rp.pathN = 0;
         recordPath(x.cls, rp);
-        if (dq.pathN < rp.pathN || l.pathN + rp.pathN < dq.pathN) {
+        if (dq.pathN < rp.pathN) {
           free(params.p);
           return internal("a record of the dynamic type that does not belong to the object");
         }
         u32 subN = dq.pathN - rp.pathN;
         bool fits = true;
         for (u32 i = 0; i < rp.pathN; i++) fits &= dq.path[subN + i] == rp.path[i];
-        for (u32 i = 0; i < subN; i++) fits &= l.path[l.pathN - subN + i] == dq.path[i];
+        Loc at;
+        if (fits) {
+          if (!extend(dobj, dq.path, subN, at)) {
+            free(params.p);
+            return false;
+          }
+          fits = at.alloc == l.alloc && at.pathN == l.pathN;
+          for (u32 i = 0; fits && i < l.pathN; i++) fits = at.path[i] == l.path[i];
+        }
         if (!fits) {
           free(params.p);
           return internal("a record of the dynamic type that does not belong to the object");
@@ -1755,9 +1794,12 @@ struct Machine {
           return ub("[class.abstract]/6", "a virtual call of a pure virtual function");
         }
         fid = entry->final_;
-        // the final overrider's subobject of the object of the recorded class
-        tl.pathN = l.pathN - subN;
-        for (u32 j = 0; j < entry->thisN && tl.pathN < kMaxPath; j++) tl.path[tl.pathN++] = entry->thisP[j];
+        // `this`: the final overrider's subobject of the recorded class's object, through a virtual base
+        // class the most derived object's (the Itanium `this` adjustment by the virtual base offset)
+        if (!extend(dobj, entry->thisP, entry->thisN, tl)) {
+          free(params.p);
+          return false;
+        }
       }
       f = prog.def(fid);
       if (!f) {
@@ -1798,20 +1840,15 @@ struct Machine {
       endParams(params);
     }
     free(params.p);
-    // [class.virtual]/9: a covariant result converted to the return type of the function selected,
-    // a pointer (or a reference) to its base class subobject at the path recorded ([conv.ptr]/3)
-    if (good && covariant && out.kind == VK::Ptr && out.p.kind != PK::Null) {
-      Loc l;
-      if (!objectPath(out.p, l))
-        return stop("limit", "a pointer past the end of an object converted to a pointer to a base class is not modelled");
-      TypeId at = typeAt(allocs[l.alloc].ty, l.path, l.pathN);
-      if (types[at].kind != TyKind::Class || types[at].cls != covariant->ret)
-        return ub("[conv.ptr]/3, [defns.undefined]", "a pointer that does not point to an object of the derived class converted to a base class");
-      for (u32 i = 0; i < covariant->retN; i++) {
-        if (l.pathN >= kMaxPath) return internal("subobjects nested too deeply");
-        l.path[l.pathN++] = covariant->retPath[i];
-      }
-      out = ptrVal(addrOf(l));
+    // [class.virtual]/9: a covariant result converted to the return type of the function selected, a
+    // pointer (or a reference) to its base class at the path recorded, by the conversion [conv.ptr]/3
+    // (or [dcl.init.ref]/5) makes, through a virtual base class by the record of the result's object
+    if (good && covariant && out.kind == VK::Ptr) {
+      const TFun* sel = prog.def(x.fn);
+      bool isRef = sel && types[sel->ret].kind == TyKind::Ref;
+      Ptr r;
+      if (!upcastPtr(covariant->ret, covariant->retPath, covariant->retN, out.p, !isRef, r)) return false;
+      out = ptrVal(r);
     }
     return good;
   }

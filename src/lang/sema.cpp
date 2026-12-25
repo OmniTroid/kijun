@@ -519,6 +519,96 @@ struct Virtual {
   ClassId retCls{};
   BasePath retPath = BasePath{};
 };
+// The canonical path in a most derived object of a class (`mlen` members, virtual base classes `vbs` in
+// the order of its layout) of the subobject at the canonical path `p` in a most derived object of its
+// direct base class `bl`, by the base-specifier `k`, virtual if `virt` (liftSub in Elab.lean): a subobject
+// in a virtual base class subobject of the base is in the class's subobject of that virtual base class;
+// the others are in the base class subobject, for a virtual base class the class's subobject of it.
+static BasePath liftSub(const Layouts& L, u32 mlen, const Vec<lookup::ClassId>& vbs, const ClassLayout& bl, u32 k, bool virt,
+                        const BasePath& p) {
+  auto vIdx = [&](lookup::ClassId v) {
+    u32 j = 0;
+    for (u32 i = 0; i < vbs.n; i++)
+      if (vbs[i] == v) {
+        j = i;
+        break;
+      }
+    return mlen + j;
+  };
+  BasePath r;
+  u32 from = 0;
+  if (p.n > 0 && p.k[0] >= bl.membersN) {
+    u32 j = p.k[0] - bl.membersN;
+    r.k[r.n++] = vIdx(j < bl.vbasesN ? L.vbase(bl, j) : bl.id);
+    from = 1;
+  } else {
+    r.k[r.n++] = virt ? vIdx(bl.id) : k;
+  }
+  for (u32 i = from; i < p.n && r.n < 32; i++) r.k[r.n++] = p.k[i];
+  return r;
+}
+// The class of the subobject at the path of non-virtual base-specifiers `p` from `from` on, from an
+// object of class `c` (Layouts.baseClassAt).
+static lookup::ClassId baseClassAt(const Types& types, const Layouts& L, lookup::ClassId c, const BasePath& p, u32 from) {
+  for (u32 i = from; i < p.n; i++) {
+    const ClassLayout* cl = L.cls(c);
+    if (!cl || p.k[i] >= cl->membersN) return c;
+    const Type& t = types[L.member(*cl, p.k[i])];
+    if (t.kind != TyKind::Class) return c;
+    c = t.cls;
+  }
+  return c;
+}
+// Whether the subobject at the canonical path `a` of a most derived object of a class (`mlen` members,
+// virtual base classes `vbs`, direct bases `bases`) is a base class subobject of the one at `b`, or is it
+// (subBelow in Elab.lean): both in the same virtual base class subobject, or both in the non-virtual part,
+// `b`'s path a prefix of `a`'s; or `a` in the subobject of a virtual base class of `b`'s class
+// ([class.mi]/6), which the class itself (`b` empty) has every one of.
+static bool subBelow(const Types& types, const Layouts& L, u32 mlen, const Vec<lookup::ClassId>& vbs, const lookup::ClassId* bases,
+                     u32 nbases, const BasePath& a, const BasePath& b) {
+  u32 va = a.n > 0 && a.k[0] >= mlen ? a.k[0] - mlen : NONE, vb = b.n > 0 && b.k[0] >= mlen ? b.k[0] - mlen : NONE;
+  u32 fa = va == NONE ? 0 : 1, fb = vb == NONE ? 0 : 1;
+  if (va == vb && b.n - fb <= a.n - fa) {
+    bool pre = true;
+    for (u32 i = 0; pre && i < b.n - fb; i++) pre = a.k[fa + i] == b.k[fb + i];
+    if (pre) return true;
+  }
+  if (va == NONE) return false;
+  lookup::ClassId bc{};
+  if (vb != NONE) {
+    if (vb >= vbs.n) return false;
+    bc = baseClassAt(types, L, vbs[vb], b, 1);
+  } else if (b.n == 0) {
+    return true;
+  } else {
+    if (b.k[0] >= nbases) return false;
+    bc = baseClassAt(types, L, bases[b.k[0]], b, 1);
+  }
+  if (va >= vbs.n) return false;
+  const ClassLayout* cl = L.cls(bc);
+  for (u32 j = 0; cl && j < cl->vbasesN; j++)
+    if (L.vbase(*cl, j) == vbs[va]) return true;
+  return false;
+}
+// [class.virtual]/2: the final overriders of one virtual function of one subobject among the candidates
+// the direct base classes give, [I] per subobject: each function with the subobject of its `this` once,
+// without those whose subobject is a base class subobject of another's (finalOverriders in Elab.lean).
+template <class Below>
+static void finalOverriders(const Vec<Virtual>& cands, Below below, Vec<Virtual>& out) {
+  auto same = [](const Virtual& x, const Virtual& c) { return x.over == c.over && x.thisP == c.thisP; };
+  Vec<Virtual> ds;
+  for (u32 i = 0; i < cands.n; i++) {
+    bool seen = false;
+    for (u32 j = 0; j < ds.n && !seen; j++) seen = same(ds[j], cands[i]);
+    if (!seen) ds.push(cands[i]);
+  }
+  for (u32 i = 0; i < ds.n; i++) {
+    bool overridden = false;
+    for (u32 j = 0; j < ds.n && !overridden; j++) overridden = !same(ds[j], ds[i]) && below(ds[i].thisP, ds[j].thisP);
+    if (!overridden) out.push(ds[i]);
+  }
+  free(ds.p);
+}
 // A static data member ([class.static.data]): one object with static storage duration, the
 // variable `id`, not a subobject of the class.
 struct StaticInfo {
@@ -4278,6 +4368,21 @@ struct Sema {
       if (!c.isUnion) break;
     }
   }
+  // [class.mi]/4, /6: the virtual base classes, direct and indirect, of the class `d` defines, in
+  // inheritance graph order (Layouts.vbasesOf in Types.lean).
+  void vbasesOf(const ClassDef& d, Vec<ClassId>& vbs) const {
+    const Layouts& L = prog.layouts;
+    auto addV = [&](ClassId v) {
+      for (u32 i = 0; i < vbs.n; i++)
+        if (vbs[i] == v) return;
+      vbs.push(v);
+    };
+    for (u32 k = 0; k < d.nbases; k++) {
+      if (d.baseVirtual[k]) addV(d.bases[k]);
+      const ClassLayout* b = L.cls(d.bases[k]);
+      for (u32 j = 0; b && j < b->vbasesN; j++) addV(L.vbase(*b, j));
+    }
+  }
   bool elabClass(const ClassDef& d, u32 fuel = 100000) {
     if (fuel == 0) return err("classes nested too deeply");
     line = d.line;
@@ -4430,26 +4535,28 @@ struct Sema {
       }
       methodInfos.push(mi);
     }
-    // [class.virtual]/2: the virtual functions of the base classes, each with its final overrider in
-    // the base class
     // [class.virtual]/2: the virtual functions of the base class subobjects, each entry with its final
-    // overrider in its base class, for its subobject of the base, now by its path from this class
+    // overrider in its base class, for its subobject of the base, now by its canonical path in a most
+    // derived object of this class (liftSub; MODEL.md 14 [I]), so a shared virtual base class subobject
+    // has the entries of each direct base class that has it
+    u32 mlen = d.nbases + d.n;
+    Vec<ClassId> vbaseOrder;
+    vbasesOf(d, vbaseOrder);
     Vec<Virtual> baseV;
     for (u32 b = 0; b < d.nbases; b++)
       if (const ClassInfo* bci = classById(d.bases[b]))
-        for (u32 i = 0; i < bci->vN; i++) {
-          Virtual v = virtuals[bci->vFrom + i];
-          auto prefix = [&](BasePath& p) {
-            if (p.n >= 32) return;
-            for (u32 q = p.n; q > 0; q--) p.k[q] = p.k[q - 1];
-            p.k[0] = b;
-            p.n++;
-          };
-          prefix(v.sub);
-          prefix(v.thisP);
-          baseV.push(v);
-        }
+        if (const ClassLayout* bl = prog.layouts.cls(d.bases[b]))
+          for (u32 i = 0; i < bci->vN; i++) {
+            Virtual v = virtuals[bci->vFrom + i];
+            v.sub = liftSub(prog.layouts, mlen, vbaseOrder, *bl, b, d.baseVirtual[b], v.sub);
+            v.thisP = liftSub(prog.layouts, mlen, vbaseOrder, *bl, b, d.baseVirtual[b], v.thisP);
+            baseV.push(v);
+          }
     u32 bvN = baseV.n;
+    // whether one subobject is a base class subobject of another, by their canonical paths
+    auto below = [&](const BasePath& a, const BasePath& b) {
+      return subBelow(types, prog.layouts, mlen, vbaseOrder, d.bases, d.nbases, a, b);
+    };
     // [class.virtual]/2: a member function that corresponds to a virtual function `v` of a base class
     // ([basic.scope.scope]/4) overrides it, whether or not `v` is visible (/3); [I] the object
     // parameters, `cv B&` and `cv D&`, are compared as `same` compares those of two declarations in
@@ -4599,8 +4706,77 @@ struct Sema {
       if (d.baseVirtual[k]) add(d.bases[k]);
     }
     u32 vinitN = vinitData.n - vinitFrom;
-    // virtual functions in a class with a virtual base class are not in the reference yet
-    if (poly && vinitN > 0) return err("a virtual function in a class with a virtual base class is not in the reference yet");
+    // [class.virtual]/2: the table of final overriders (overriderTable in Elab.lean): one entry for each
+    // virtual function of each base class subobject (groupSubs), whose final overrider is the class's own
+    // function that overrides it, else the one final overrider the direct base classes that have the
+    // subobject give (resolveEntry), then the class's own virtual functions, each its own final overrider
+    // (the destructor's by its function `dtorFn`); `conflict`, a function of a subobject with more than
+    // one final overrider (overriderConflicts)
+    auto buildTable = [&](lookup::FunId dtorFn, bool dtorDel, Vec<Virtual>& out, bool& conflict, bool& conflictDtor) {
+      Vec<Virtual> own;
+      for (u32 j = mFrom; j < methodInfos.n; j++) {
+        const MethodInfo& m = methodInfos[j];
+        if (m.virt) own.push(Virtual{m.fn, d.id, false, m.rq, m.ret, m.deleted, m.final_, m.pure, m.fn, d.id, m.ret, m.pure});
+      }
+      TypeId vt = types.basic(Basic::Void);
+      if (dtorVirtual) own.push(Virtual{dtorFn, d.id, true, -1, vt, dtorDel, dtorFinal, dtorPure, dtorFn, d.id, vt, dtorPure});
+      conflict = conflictDtor = false;
+      for (u32 i = 0; i < bvN; i++) {
+        bool first = true;
+        for (u32 j = 0; j < i && first; j++) first = !(baseV[j].fn == baseV[i].fn && baseV[j].sub == baseV[i].sub);
+        if (!first) continue;
+        Virtual v = baseV[i];
+        const Virtual* o = nullptr;
+        for (u32 q = 0; q < own.n && !o; q++)
+          if (v.dtor ? own[q].dtor : !own[q].dtor && corresponds(own[q].fn, v)) o = &own[q];
+        if (o) {
+          v.over = o->over;
+          v.overCls = o->overCls;
+          v.overRet = o->overRet;
+          v.overPure = o->overPure;
+        } else {
+          Vec<Virtual> cands, fin;
+          for (u32 j = i; j < bvN; j++)
+            if (baseV[j].fn == v.fn && baseV[j].sub == v.sub) cands.push(baseV[j]);
+          finalOverriders(cands, below, fin);
+          if (fin.n == 1) {
+            v.over = fin[0].over;
+            v.overCls = fin[0].overCls;
+            v.overRet = fin[0].overRet;
+            v.overPure = fin[0].overPure;
+            v.thisP = fin[0].thisP;
+            v.retCls = fin[0].retCls;
+            v.retPath = fin[0].retPath;
+          } else if (fin.n > 1 && !conflict) {
+            conflict = true;
+            conflictDtor = v.dtor;
+          }
+          free(cands.p);
+          free(fin.p);
+        }
+        out.push(v);
+      }
+      for (u32 q = 0; q < own.n; q++) out.push(own[q]);
+      free(own.p);
+    };
+    // [class.virtual]/2: a virtual function of a base class subobject with more than one final overrider,
+    // which only a shared virtual base class subobject can have, makes the class ill-formed, unless the
+    // class's own function overrides it (the examples of /14: `Error`, `Okay`); [class.abstract]/4:
+    // abstract if the final overrider of a virtual function, for some subobject, is pure
+    bool abstract = false;
+    {
+      Vec<Virtual> table0;
+      bool conflict, conflictDtor;
+      buildTable(lookup::FunId{0}, dtorDeclDeleted, table0, conflict, conflictDtor);
+      for (u32 i = 0; i < table0.n; i++) abstract |= table0[i].overPure;
+      free(table0.p);
+      if (conflict)
+        return err(conflictDtor ? "a virtual destructor of a base class subobject has more than one final overrider in the class"
+                                : "the virtual function of a base class subobject has more than one final overrider in the class");
+    }
+    // [special]/7: its potentially constructed subobjects include its virtual base classes only if it
+    // is not abstract (pcs in Elab.lean)
+    u32 pcsVN = abstract ? 0 : vinitN;
     // assignment operators ([over.assign], [class.copy.assign]): those the class declares
     auto isCopyParam = [&](TypeId pt) { return pt == cty || (types[pt].kind == TyKind::Ref && types[pt].inner == cty); };
     u32 nAssign = 0;
@@ -4641,9 +4817,9 @@ struct Sema {
       bm.virt = d.baseVirtual[i];
       ms.push(bm);
     }
-    // [special]/7: the virtual base classes are potentially constructed subobjects too (a class with a
-    // virtual base class is not abstract in the subset); the places of the direct ones stand for them
-    // among the members (pcs in Elab.lean)
+    // [special]/7: the virtual base classes are potentially constructed subobjects too, of a class that
+    // is not abstract (`pcsVN`); the places of the direct ones stand for them among the members (pcs in
+    // Elab.lean)
     auto vbaseDecl = [&](u32 i) {
       MemberDecl vm{Str("", 0), false, types.classT(vinitData[vinitFrom + i]), Access::Public, d.line, NONE, false};
       vm.base = true;
@@ -4691,7 +4867,9 @@ struct Sema {
       }
       if (mi.access != Access::Public) ci.aggregate = false;
       // [class.default.ctor]/2: members with a default member initializer do not count
-      if (!mi.hasInit && (ref || (mi.c && !constDefault(m.ty)) || defaultDeleted(m.ty) || defaultUnusable(d.id, mi))) ci.defaultDeleted = true;
+      // ([special]/7: the place of a virtual base class stands for none; pcs in Elab.lean)
+      if (!m.virt && !mi.hasInit && (ref || (mi.c && !constDefault(m.ty)) || defaultDeleted(m.ty) || defaultUnusable(d.id, mi)))
+        ci.defaultDeleted = true;
       // [dcl.init.general]/7: each member has a default member initializer or a
       // const-default-constructible class type
       if (!mi.hasInit && !constDefault(m.ty)) ci.constDefault = false;
@@ -4701,7 +4879,7 @@ struct Sema {
         if (fields[j].named && named++ == k - nb) mi.width = fields[j].width;
       memberInfos.push(mi);
     }
-    for (u32 i = 0; i < vinitN; i++) {
+    for (u32 i = 0; i < pcsVN; i++) {
       MemberInfo vi{Str("", 0), types.classT(vinitData[vinitFrom + i]), false, Access::Public};
       vi.base = true;
       if (defaultDeleted(vi.ty) || defaultUnusable(d.id, vi)) ci.defaultDeleted = true;
@@ -4753,9 +4931,9 @@ struct Sema {
     // member functions ([class.default.ctor]/2, [class.copy.ctor]/10, [class.dtor]/7); variant members
     // are excluded (a union member's class has a public, not deleted destructor here)
     bool subDtorUnusable = false;
-    for (u32 k = 0; k < ms.n + vinitN && !d.isUnion; k++) {
+    for (u32 k = 0; k < ms.n + pcsVN && !d.isUnion; k++) {
       MemberDecl mk = k < ms.n ? ms[k] : vbaseDecl(k - ms.n);
-      if (mk.anon) continue;
+      if (mk.anon || (k < ms.n && mk.virt)) continue;
       const ClassInfo* mc = clsOf(scalarOf(mk.ty));
       if (!mc) continue;
       ClassId mid = mc->id, sb = subBase, sd = subDerived;
@@ -4783,8 +4961,9 @@ struct Sema {
     }
     auto copyOkFor = [&](bool pc, bool& okOut) {
       okOut = true;
-      for (u32 k = 0; k < ms.n + vinitN; k++) {
+      for (u32 k = 0; k < ms.n + pcsVN; k++) {
         MemberDecl mk = k < ms.n ? ms[k] : vbaseDecl(k - ms.n);
+        if (k < ms.n && mk.virt) continue;
         const ClassInfo* mc = clsOf(scalarOf(mk.ty));
         if (!mc) continue;
         ClassId mid = mc->id, sb = subBase, sd = subDerived;
@@ -4812,7 +4991,8 @@ struct Sema {
     // subobject of a class type M (or array thereof) has a copy constructor whose first parameter is
     // of type `const M&`, else `X&`
     bool copyConst = true;
-    for (u32 k = 0; k < ms.n + vinitN; k++) {
+    for (u32 k = 0; k < ms.n + pcsVN; k++) {
+      if (k < ms.n && ms[k].virt) continue;
       const ClassInfo* mc = clsOf(scalarOf(k < ms.n ? ms[k].ty : vbaseDecl(k - ms.n).ty));
       if (!mc) continue;
       TypeId want = types.ref(true, types.classT(mc->id));
@@ -5024,16 +5204,7 @@ struct Sema {
     // [class.mi]/4, /6: its virtual base classes, direct and indirect, in inheritance graph order
     // (nvPart in Types.lean)
     Vec<ClassId> vbs;
-    auto addV = [&](ClassId v) {
-      for (u32 i = 0; i < vbs.n; i++)
-        if (vbs[i] == v) return;
-      vbs.push(v);
-    };
-    for (u32 k = 0; k < d.nbases; k++) {
-      if (d.baseVirtual[k]) addV(d.bases[k]);
-      const ClassLayout* b = L.cls(d.bases[k]);
-      for (u32 j = 0; b && j < b->vbasesN; j++) addV(L.vbase(*b, j));
-    }
+    vbasesOf(d, vbs);
     // Itanium C++ ABI 2.4 (classLayout, baseStep in Types.lean): a dynamic class (polymorphic, or with a
     // virtual base class) whose first dynamic non-virtual base, its primary base, shares that base's
     // virtual table pointer at offset 0; one without a primary base has one of its own there (size and
@@ -5368,29 +5539,10 @@ struct Sema {
     ci.dtorVirtual = dtorVirtual;
     ci.dtorPure = dtorPure;
     {
-      Vec<Virtual> own;
-      for (u32 j = mFrom; j < methodInfos.n; j++) {
-        const MethodInfo& m = methodInfos[j];
-        if (m.virt) own.push(Virtual{m.fn, d.id, false, m.rq, m.ret, m.deleted, m.final_, m.pure, m.fn, d.id, m.ret, m.pure});
-      }
-      TypeId vt = types.basic(Basic::Void);
-      if (dtorVirtual) own.push(Virtual{ci.dtor, d.id, true, -1, vt, ci.dtorDeleted, dtorFinal, dtorPure, ci.dtor, d.id, vt, dtorPure});
       ci.vFrom = virtuals.n;
-      for (u32 i = 0; i < bvN; i++) {
-        Virtual v = baseV[i];
-        for (u32 o = 0; o < own.n; o++)
-          if (v.dtor ? own[o].dtor : !own[o].dtor && corresponds(own[o].fn, v)) {
-            v.over = own[o].over;
-            v.overCls = own[o].overCls;
-            v.overRet = own[o].overRet;
-            v.overPure = own[o].overPure;
-            break;
-          }
-        virtuals.push(v);
-      }
-      for (u32 o = 0; o < own.n; o++) virtuals.push(own[o]);
+      bool conflict, conflictDtor;
+      buildTable(ci.dtor, ci.dtorDeleted, virtuals, conflict, conflictDtor);
       ci.vN = virtuals.n - ci.vFrom;
-      free(own.p);
       // for the entries whose final overrider is the class's own: how far up the virtual function's
       // class is, and the conversion of a covariant result ([class.virtual]/9)
       auto retClass = [&](TypeId t) {
@@ -5434,6 +5586,7 @@ struct Sema {
     classes.push(ci);
     free(ms.p);
     free(baseV.p);
+    free(vbaseOrder.p);
     // complete at its closing brace ([class.mem.general]/11); its members have had their entities
     // from their points of declaration, and those are what the complete class says of them
     past(d.done);
@@ -5483,10 +5636,12 @@ struct Sema {
     }
     if (good) dynStep(c, Path(), c.n, inits);
     // /15: the virtual base class subobjects first, once, each from the corresponding one of the
-    // parameter, which only the most derived object's constructor initializes ([class.base.init]/7)
+    // parameter, which only the most derived object's constructor initializes ([class.base.init]/7),
+    // never an abstract class's ([special]/7)
     Vec<TInit> vinits;
     if (good && prog.layouts.cls(c.id)->dynamic && c.vinitN > 0) vinits.push(at(Path(), setDyn(c, DynPhase::Started, true)));
-    for (u32 i = 0; good && i < c.vinitN; i++) {
+    bool abstract = isAbstract(cty);
+    for (u32 i = 0; good && !abstract && i < c.vinitN; i++) {
       ClassId v = vinitData[c.vinitFrom + i];
       BasePath p;
       if (!View(*this).virtualPath(d.id, v, p)) { good = err("internal: the path to a virtual base class"); break; }
@@ -6207,7 +6362,14 @@ struct Sema {
     if (!ci) return true;
     const ClassInfo c = *ci;
     // an aggregate copy-initialized from {} copy-initializes its members from {}
-    if (!c.userCtors) return members(c, path, out, copyList && c.aggregate, sub);
+    if (!c.userCtors) {
+      if (!members(c, path, out, copyList && c.aggregate, sub)) return false;
+      // [class.default.ctor]/2, [dcl.fct.def.delete]/2: the implicit default constructor of a base
+      // class subobject, which does not initialize its virtual base classes, may still be deleted by
+      // one of them (dmiInits in Elab.lean)
+      if (sub && c.defaultDeleted) return err("the default constructor of the class is deleted");
+      return true;
+    }
     // default-initialization calls the default constructor, selected by overload resolution
     // with no arguments ([dcl.init.general]/7, [over.match.ctor]/1)
     u32 k;
@@ -7631,8 +7793,11 @@ struct Sema {
     // /15: the virtual base class subobjects first, in the order of a depth-first left-to-right traversal
     // ([I] each after its own virtual base classes), each by its mem-initializer, else default-initialized
     // (/9), as a base class subobject; /7: only the most derived object's constructor performs them
-    // (vparts in Elab.lean; a class with a virtual base class is not abstract in the subset)
+    // (vparts in Elab.lean), and an abstract class's never does (/9, note; [special]/7): its
+    // mem-initializers of virtual base classes are checked, and it may omit them
     if (prog.layouts.cls(ci.id)->dynamic && ci.vinitN > 0) vout.push(at(Path(), setDyn(ci, DynPhase::Started, true)));
+    bool abstract = isAbstract(types.classT(ci.id));
+    u32 vkeep = vout.n;
     for (u32 i = 0; i < ci.vinitN; i++) {
       ClassId v = vinitData[ci.vinitFrom + i];
       ClassId sb = subBase, sd = subDerived;
@@ -7646,13 +7811,16 @@ struct Sema {
       if (found != NONE) {
         line = ast.memInits[found].line;
         good = memberInit(path, types.classT(v), ast.memInits[found].init, ast.memInits[found].paren, vout, true);
-      } else {
+      } else if (!abstract) {
         good = dmiInits(types.classT(v), path, vout, false, true);
+      } else {
+        good = true;
       }
       subBase = sb;
       subDerived = sd;
       if (!good) return false;
     }
+    if (abstract) vout.n = vkeep;
     return true;
   }
 

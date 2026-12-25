@@ -461,10 +461,13 @@ structure Virtual where
   overCls : ClassId
   overRet : Ty
   overPure : Bool := false
-  /-- The subobject of `cls` this entry is for, by its path from the class whose record this is, and
-  the path from that class to the final overrider's subobject, its `this`; for a covariant return
-  type the conversion of its result to `ret`'s class (`FinalOverrider.sub`, `.this`, `.ret`),
-  decided where the final overrider is (`ClassInfo.virtuals`). -/
+  /-- The subobject of `cls` this entry is for, by its canonical path in a most derived object of the
+  class whose record this is (`Layouts.canon`, MODEL.md 14 [I]: the index of the virtual base class
+  it is in after the class's members, if any, then the path of non-virtual base-specifiers; one entry
+  for a shared virtual base class subobject however many paths reach it), and the canonical path of
+  the final overrider's subobject, its `this`; for a covariant return type the conversion of its
+  result to `ret`'s class (`FinalOverrider.sub`, `.this`, `.ret`), decided where the final overrider
+  is (`ClassInfo.virtuals`). Without virtual base classes these are paths of base-specifiers. -/
   sub : List Nat := []
   this : List Nat := []
   retConv : Option (ClassId × List Nat) := none
@@ -478,14 +481,96 @@ def Virtual.overrides (o v : Virtual) : Bool :=
   else o.name != "~" && (Lookup.Fun.method v.cls o.name o.params o.const o.refQual false false).same
     (.method v.cls v.name v.params v.const v.refQual false false)
 
+/-- The entries of the direct base classes' tables (`base`, each with its final overrider in its base
+class, by the class's canonical paths), grouped by subobject and function: each group is the first
+entry of a function for a subobject with all the entries for that function and subobject, one from each
+direct base class that has the subobject (a shared virtual base class subobject is reached through
+several, [class.mi]/6). Without virtual base classes every group has one entry. -/
+def groupSubsN : Nat → List Virtual → List (Virtual × List Virtual)
+  | 0, _ => []
+  | _, [] => []
+  | n + 1, v :: vs => (v, v :: vs.filter fun x => x.fn == v.fn && x.sub == v.sub) ::
+      groupSubsN n (vs.filter fun x => !(x.fn == v.fn && x.sub == v.sub))
+
+def groupSubs (base : List Virtual) : List (Virtual × List Virtual) := groupSubsN base.length base
+
+/-- [class.virtual]/2: the final overriders of one virtual function of one subobject among those the
+direct base classes give (`cands`, each the final overrider in its base class), [I] taken per subobject:
+each function with the subobject of its `this` once, without those whose subobject is a base class
+subobject of another's (`below a b`: the subobject at canonical path `a` is one of the subobject at `b`),
+since that one's function, of a class derived from theirs, corresponds to the same virtual function and
+so overrides theirs. So in the examples of [class.virtual]/2 `A::f` is the final overrider for B's `A` of
+`D : B, C` though `C::f` overrides `A::f` for C's, and in /14 `VB1::f` and `VB2::f` are both final in
+`Error`. -/
+def finalOverriders (below : List Nat → List Nat → Bool) (cands : List Virtual) : List Virtual :=
+  let same (x c : Virtual) : Bool := x.over == c.over && x.this == c.this
+  let ds := cands.foldl (fun acc c => if acc.any (same · c) then acc else acc ++ [c]) []
+  ds.filter fun c => !ds.any fun x => !same x c && below c.this x.this
+
+/-- The entry for one group (`groupSubs`): the class's own function that overrides the virtual function
+if `over` gives one, else the one final overrider of the candidates, with the subobject of its `this`
+and the conversion of its result; a group with several is ill-formed (`overriderConflicts`). -/
+def resolveEntry (over : Virtual → Option Virtual) (below : List Nat → List Nat → Bool) (g : Virtual × List Virtual) :
+    Virtual :=
+  match over g.1 with
+  | some m => { g.1 with over := m.over, overCls := m.overCls, overRet := m.overRet, overPure := m.overPure }
+  | none => match finalOverriders below g.2 with
+    | [c] => { g.1 with over := c.over, overCls := c.overCls, overRet := c.overRet, overPure := c.overPure,
+                        this := c.this, retConv := c.retConv }
+    | _ => g.1
+
 /-- The virtual functions of a class, each with its final overrider in the class ([class.virtual]/2):
-those of its base class (`base`, each with its final overrider in the base class), whose final
-overrider becomes the class's own function that overrides it if `over` gives one, and the virtual
-functions the class declares (`own`, each its own final overrider). -/
-def overriderTable (base own : List Virtual) (over : Virtual → Option Virtual) : List Virtual :=
-  base.map (fun v => match over v with
-    | some m => { v with over := m.over, overCls := m.overCls, overRet := m.overRet, overPure := m.overPure }
-    | none => v) ++ own
+those of its base class subobjects (`base`, each with its final overrider in its direct base class),
+one entry for each function of each subobject (`groupSubs`), whose final overrider is the class's own
+function that overrides it if `over` gives one, else the one final overrider the direct base classes
+that have the subobject give (`resolveEntry`), and the virtual functions the class declares (`own`, each
+its own final overrider). -/
+def overriderTable (base own : List Virtual) (over : Virtual → Option Virtual)
+    (below : List Nat → List Nat → Bool) : List Virtual :=
+  (groupSubs base).map (resolveEntry over below) ++ own
+
+/-- [class.virtual]/2: the groups of the class's table whose function has more than one final overrider
+for its subobject, which make the class ill-formed: those the class's own function does not override. -/
+def overriderConflicts (base : List Virtual) (over : Virtual → Option Virtual) (below : List Nat → List Nat → Bool) :
+    List (Virtual × List Virtual) :=
+  (groupSubs base).filter fun g => (over g.1).isNone && (finalOverriders below g.2).length > 1
+
+/-- The canonical path in a most derived object of a class (`Layouts.canon`) of the subobject at the
+canonical path `p` in a most derived object of its direct base class `bl`, by the base-specifier `k`,
+virtual if `virt`: the class has `mlen` members and the virtual base classes `vbases`, in the order of
+its layout. A subobject in a virtual base class subobject of the base is in the class's subobject of
+that virtual base class; the others are in the base class subobject, which for a virtual base class is
+the class's subobject of it. -/
+def liftSub (mlen : Nat) (vbases : List ClassId) (bl : ClassLayout) (k : Nat) (virt : Bool) (p : List Nat) : List Nat :=
+  let vIdx (v : ClassId) : Nat := mlen + (vbases.idxOf? v).getD 0
+  match p with
+  | j :: rest =>
+    if j ≥ bl.members.length then vIdx (bl.vbases.getD (j - bl.members.length) bl.id) :: rest
+    else if virt then vIdx bl.id :: p else k :: p
+  | [] => if virt then [vIdx bl.id] else [k]
+
+/-- Whether the subobject at the canonical path `a` of a most derived object of a class (`mlen` members,
+virtual base classes `vbases`, direct bases `bases`) is a base class subobject of the one at `b`, or is
+it (`View.isBaseSub`, for canonical paths): both in the same virtual base class subobject, or both in
+the non-virtual part, `b`'s path a prefix of `a`'s; or `a` in the subobject of a virtual base class of
+`b`'s class ([class.mi]/6), which the class itself (`b` empty) has every one of. -/
+def subBelow (L : Layouts) (mlen : Nat) (vbases bases : List ClassId) (a b : List Nat) : Bool :=
+  let split (p : List Nat) : Option Nat × List Nat := match p with
+    | j :: rest => if j ≥ mlen then (some (j - mlen), rest) else (none, p)
+    | [] => (none, [])
+  let (va, pa) := split a
+  let (vb, pb) := split b
+  let bcls : Option ClassId := match vb, pb with
+    | some j, _ => (vbases[j]?).map (L.baseClassAt 1000 · pb)
+    | none, k :: rest => (bases[k]?).map (L.baseClassAt 1000 · rest)
+    | none, [] => none
+  (va == vb && pb.isPrefixOf pa) || match va, bcls with
+    | some j, some c => match vbases[j]? with
+      | some v => ((L.cls? c).map (·.vbases.contains v)).getD false
+      | none => false
+    | some _, none => vb.isNone && pb.isEmpty
+    | none, _ => false
+
 
 /-- A static data member ([class.static.data]): one object with static storage duration,
 the variable `id`, whose key is `member(class, name)`, not a subobject of the class. -/
@@ -1160,7 +1245,12 @@ def dmiInits (env : Env) (fuel : Nat) (ty : Ty) (path : List Nat) (copyList : Bo
             let one : List (List Nat × TExpr) := [(path, .ctor id c.fn [] .unset)]
             pure (if sub then asBaseInits ci path one else one)
         -- an aggregate copy-initialized from {} copy-initializes its members from {}
-        else members env fuel ci path (copyList && ci.aggregate) sub
+        else do
+          let r ← members env fuel ci path (copyList && ci.aggregate) sub
+          -- [class.default.ctor]/2, [dcl.fct.def.delete]/2: the implicit default constructor of a base
+          -- class subobject, which does not initialize its virtual base classes, may still be deleted
+          -- by one of them
+          if sub && ci.defaultDeleted then err env "the default constructor of the class is deleted" else pure r
     | _ => pure []
 where
   /-- The members of the object of class `ci` at `path`, initialized by its implicitly
@@ -4283,12 +4373,20 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
                 virt := m.virt, pure := m.pure, final := m.final } :: seen) ms
   let methodDefs := (withFn.filter fun (m, _) => !m.ctor && !m.dtor && m.name != "operator=").map (·.1)
   let methods ← checkM [] (withFn.filter fun (m, _) => !m.ctor && !m.dtor && m.name != "operator=")
-  -- [class.virtual]/2: the virtual functions of the base classes, each with its final overrider in
-  -- the base class
   -- [class.virtual]/2: the virtual functions of the base class subobjects, each entry with its final
-  -- overrider in its base class, for its subobject of the base, now by its path from this class
+  -- overrider in its base class, for its subobject of the base, now by its canonical path in a most
+  -- derived object of this class (`liftSub`; MODEL.md 14 [I]), so a shared virtual base class
+  -- subobject has the entries of each direct base class that has it
+  let mlen := d.members.length
+  let vbaseOrder := env.layouts.vbasesOf (d.bases.map (·.1)) d.virtualBases
   let baseVirtuals : List Virtual := d.bases.zipIdx.flatMap fun ((b, _), k) =>
-    (((env.cls? b).map (·.virtuals)).getD []).map fun v => { v with sub := k :: v.sub, this := k :: v.this }
+    match env.cls? b with
+    | some bci =>
+      let lift := liftSub mlen vbaseOrder bci.layout k (d.virtualBases.contains k)
+      bci.virtuals.map fun v => { v with sub := lift v.sub, this := lift v.this }
+    | none => []
+  -- whether one subobject is a base class subobject of another, by their canonical paths
+  let below := subBelow env.layouts mlen vbaseOrder (d.bases.map (·.1))
   -- [class.virtual]/2: a member function that corresponds to a virtual function `v` of a base class
   -- ([basic.scope.scope]/4) overrides it, whether or not `v` is visible (/3); [I] the object
   -- parameters, `cv B&` and `cv D&`, are compared as `Fun.same` compares those of two declarations
@@ -4357,10 +4455,29 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
   if d.isUnion && dtorVirtual then return ← err env "a union has no virtual functions"   -- [class.union.general]/4
   -- [class.virtual]/1: a polymorphic class, which has a virtual function, its own or a base class's
   let poly := !baseVirtuals.isEmpty || methods.any (·.virt) || dtorVirtual
-  -- virtual functions in a class with a virtual base class are not in the reference yet: final
-  -- overriders through shared subobjects ([class.virtual]/2) and the adjustments through them
-  if poly && !vinit.isEmpty then
-    return ← err env "a virtual function in a class with a virtual base class is not in the reference yet"
+  -- the virtual functions the class declares, each its own final overrider, the destructor's by its
+  -- function `dtorFn` (declared below, after the implicitly declared constructors)
+  let ownVirtuals (dtorFn : Lookup.FunId) : List Virtual := (methods.filter (·.virt)).map (fun m => ({
+      fn := m.fn, cls := d.id, name := m.name, params := m.params, const := m.const, refQual := m.refQual,
+        ret := m.ret, deleted := m.deleted, final := m.final, pure := m.pure, over := m.fn, overCls := d.id,
+        overRet := m.ret, overPure := m.pure } : Virtual)) ++
+    (if dtorVirtual then
+      [{ fn := dtorFn, cls := d.id, name := "~", params := [], ret := .basic .void, deleted := dtorDefs.any (·.deleted),
+         final := dtorDefs.any (·.final), pure := dtorPure, over := dtorFn, overCls := d.id, overRet := .basic .void,
+         overPure := dtorPure }]
+     else [])
+  -- [class.virtual]/2: a virtual function of a base class subobject with more than one final overrider,
+  -- which only a shared virtual base class subobject can have, makes the class ill-formed, unless the
+  -- class's own function overrides it (the examples of /14: `Error`, `Okay`)
+  let own0 := ownVirtuals ⟨0⟩
+  let over0 : Virtual → Option Virtual := fun v => own0.find? (·.overrides v)
+  match overriderConflicts baseVirtuals over0 below with
+  | (v, _) :: _ =>
+    return ← err env (if v.name == "~" then "a virtual destructor of a base class subobject has more than one final overrider in the class"
+      else s!"the virtual function '{v.name}' of a base class subobject has more than one final overrider in the class")
+  | [] => pure ()
+  -- [class.abstract]/4: abstract if the final overrider of a virtual function, for some subobject, is pure
+  let abstract := (overriderTable baseVirtuals own0 over0 below).any (·.overPure)
   -- user-provided: not defaulted or deleted on its first declaration ([dcl.fct.def.default]/5)
   let userDtor := dtorDefs.any fun m => !m.defaulted && !m.deleted
   let dtorAccess := (dtorDefs.head?.map (·.access)).getD .pub
@@ -4395,10 +4512,9 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
     { name := m.name, ty := m.ty, const := m.const || arrayConst m.ty, access := m.access, hasInit := m.init.isSome,
       width := w, anon := m.anon, base := m.base, virt := m.virt }
   -- [special]/7: its potentially constructed subobjects: its direct non-static data members, its
-  -- non-virtual direct base classes and, the class not being abstract (a class with a virtual base
-  -- class and a virtual function is not in the reference yet), its virtual base classes
+  -- non-virtual direct base classes and, if the class is not abstract, its virtual base classes
   let pcs : List MemberInfo := ms.filter (!·.virt) ++
-    vinit.map fun v => { name := "", ty := .classT v, const := false, access := .pub, base := true }
+    if abstract then [] else vinit.map fun v => { name := "", ty := .classT v, const := false, access := .pub, base := true }
   let isRef (t : Ty) : Bool := match t with | .ref .. => true | _ => false
   let elemCls (t : Ty) : Option ClassInfo := match scalarOf t with
     | .classT id => env.cls? id
@@ -4647,21 +4763,13 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
       -- is the class's own function that overrides it, if one does, else its final overrider in the
       -- base class; each virtual function the class declares is its own final overrider
       virtuals :=
-        let own : List Virtual := (methods.filter (·.virt)).map (fun m => ({
-            fn := m.fn, cls := d.id, name := m.name, params := m.params, const := m.const, refQual := m.refQual,
-              ret := m.ret, deleted := m.deleted, final := m.final, pure := m.pure, over := m.fn, overCls := d.id,
-              overRet := m.ret, overPure := m.pure } : Virtual)) ++
-          (if dtorVirtual then
-            [{ fn := dtorFn, cls := d.id, name := "~", params := [], ret := .basic .void, deleted := dtorDeleted,
-               final := dtorDefs.any (·.final), pure := dtorPure, over := dtorFn, overCls := d.id, overRet := .basic .void,
-               overPure := dtorPure }]
-           else [])
+        let own : List Virtual := (ownVirtuals dtorFn).map fun v => if v.name == "~" then { v with deleted := dtorDeleted } else v
         -- for the entries whose final overrider is the class's own: how far up the virtual function's
         -- class is, and the conversion of a covariant result ([class.virtual]/9)
         let retClass : Ty → Option ClassId
           | .ptr _ (.classT c) | .ref _ (.classT c) => some c
           | _ => none
-        (overriderTable baseVirtuals own fun v => own.find? (·.overrides v)).map fun v =>
+        (overriderTable baseVirtuals own (fun v => own.find? (·.overrides v)) below).map fun v =>
           if v.overCls != d.id then v
           else { v with this := []
                         retConv := match retClass v.overRet, retClass v.ret with
@@ -4723,8 +4831,9 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
         | some bci => if m.base then asBaseInits bci [k] is else is
         | none => is)
     -- /15: the virtual base class subobjects first, once, each from the corresponding one of the
-    -- parameter, which only the most derived object's constructor initializes ([class.base.init]/7)
-    let vparts ← vinit.flatMapM fun v => do
+    -- parameter, which only the most derived object's constructor initializes ([class.base.init]/7),
+    -- never an abstract class's ([special]/7)
+    let vparts ← (if abstract then [] else vinit).flatMapM fun v => do
       let some vci := env.cls? v | err env "internal: a virtual base class"
       let some p := env.view.virtualPath? d.id v | err env "internal: the path to a virtual base class"
       let is ← copyElem (senv { name := "", ty := .classT v, const := false, access := .pub, base := true } v) 100
@@ -5145,14 +5254,17 @@ def ctorInitsOf (env : Env) (ci : ClassInfo) (mis : List MemInit) : Except Err (
   -- /15: the virtual base class subobjects first, in the order of a depth-first left-to-right
   -- traversal ([I] each after its own virtual base classes), each by its mem-initializer, else
   -- default-initialized (/9), as a base class subobject; /7: only the most derived object's
-  -- constructor performs them, and an abstract class's never does (/9, note; [special]/7)
+  -- constructor performs them, and an abstract class's never does (/9, note; [special]/7): its
+  -- mem-initializers of virtual base classes are checked, and it may omit them, the virtual base classes
+  -- not being potentially constructed subobjects of it
+  let abstract := env.abstract (.classT ci.id)
   let vparts ← ci.vinit.flatMapM fun v => do
     let senv : Env := { env with subobject := some (v, ci.id) }
     let path := ci.vbasePath v
     match mis.find? (target · == some (.inr v)) with
     | some mi => memberInit { senv with line := mi.line } path (.classT v) mi.init mi.paren true
-    | none => dmiInits senv 1000 (.classT v) path false true
-  let vparts := if env.abstract (.classT ci.id) then [] else vparts
+    | none => if abstract then pure [] else dmiInits senv 1000 (.classT v) path false true
+  let vparts := if abstract then [] else vparts
   let vinits := if ci.layout.dynamic && !ci.vinit.isEmpty then
       ([], TExpr.setDynamic ci.id .started (ci.owners ++ ci.vowners)) :: vparts
     else vparts
