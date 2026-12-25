@@ -546,7 +546,10 @@ Where the work actually stands, and what was deliberately done out of order:
   the log's `complete` and `enumComplete` events (S7); the member lookups it makes itself (class
   member access, `C::m`, `&C::m`, designators) are the same query asked at the point it has
   reached, its mem-initializer-ids are bound by the parser's lookup, and the access rules' view of
-  base classes comes from the log (S9, MODEL 14).
+  base classes comes from the log (S9, MODEL 14). The members of a class being defined have their
+  entities at their point of declaration, with their places among the subobjects, so class member
+  access and `&C::m` in the class's own definition are built from them as in a complete class (S12,
+  MODEL 14); only member function calls there still wait for the class's records.
 - Step 4, the IR and backend, is deliberately deferred, and with it byte-level memory
   (component 7 holds memory as bits; the subset's machine holds one cell per scalar), while the
   subset runs in the abstract machine. Meanwhile the evaluator must only execute what semantic

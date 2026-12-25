@@ -114,7 +114,12 @@ DESIGN.md, build order).
   binding and completeness properties. Member access `E.m`, `E->m`, `E.C::m`, `C::m`, `&C::m`
   and designators are the same query, asked by semantic analysis at its point
   (`Lookup.classifyAt`, `.own`/`.member`, reads recorded; `Env.lookupMember`) and bound to the
-  entity of its lookup set; mem-initializer-ids are bound by the parser's `Ref`; the access rules'
+  entity of its lookup set. A data member's entity (type, qualification, width, access, index among
+  the subobjects) is bound at its point of declaration, analysis's point moving past it, and checked
+  at the closing brace against the complete class (`classEntities`, `Env.boundAre`), so `E.m`, `E->m`
+  and `&C::m` in the class's own definition run ([expr.ref]/5; Clang rejects `E.m` there, catalogue
+  `member-access-in-class-definition`), and a search there that differs from the complete class's is
+  diagnosed ([class.member.lookup]/6, MODEL 14 [I]); mem-initializer-ids are bound by the parser's `Ref`; the access rules'
   view of base classes comes from the log's `define` events (`Lookup.viewAt`); what still goes by
   name is in MODEL 14, [I]. Each parameter-declaration-clause has one function parameter
   scope, entered again for the body.
@@ -167,8 +172,6 @@ DESIGN.md, build order).
   `Formal/Entities.lean` proves redeclarations get one ID and the table's invariants, and the
   properties of every equality-keyed table once, with their corollaries for `Vars`; both tools print
   the tables of classes, enumerations, functions and variables after the log (`events` mode).
-- Next: members of a class still being defined get their place among the subobjects at their point
-  of declaration, so that `E.m` and `&C::m` inside the class's own definition run (they stop as not in
-  the reference yet today); then Clang's rejection of `E.m` there ([expr.ref]/5) in the catalogue with
-  a probe; then initializing a member of an anonymous union from a mem-initializer; then virtual
-  functions, then multiple and virtual inheritance, reference first, then C++.
+- Next: initializing a member of an anonymous union member from a mem-initializer ([class.base.init]/2,
+  [class.union.anon]/1); then virtual functions, then multiple and virtual inheritance, reference
+  first, then C++.

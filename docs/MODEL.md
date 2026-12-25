@@ -2097,9 +2097,10 @@ Interim simplifications, each to be replaced as the build order advances:
   found, [basic.lookup.general]/3, [basic.scope.hiding]/2; and the naming class of a member found in
   the scope of a class, [class.access.base]/5), and each declaration in the tree carries the ID of
   its own event. Semantic analysis keeps the entities by those IDs (`Env.decls`, C++ `entityOf`):
-  a variable, parameter, enumerator or enumeration name when it is declared, a member of a class as
-  it is declared in the member-specification and again, with what the complete class says of it,
-  at its closing brace (`classEntities`). A name denotes the entity of the first declaration of its
+  a variable, parameter, enumerator or enumeration name when it is declared, a member of a class at
+  its point of declaration in the member-specification (a member function at the class-head), with
+  what its declaration says of it, checked at the closing brace against what the complete class
+  says (`classEntities`, S12). A name denotes the entity of the first declaration of its
   lookup set that has one (`Env.bound`); a member found from a class derived from the one that
   declares it is named in the naming class (`via`); a call's candidates are the functions whose
   declarations are in the set ([over.call.func]/3). `Formal/Binding.lean` proves that the set
@@ -2140,7 +2141,8 @@ Interim simplifications, each to be replaced as the build order advances:
   in a class scope reads), so it is asked with no scope chain and the access context of the
   construct, and its reads are recorded like the parser's: `--check-reuse` covers it. The name is
   bound to the entity of its lookup set (`Env.bound`): a data member's entity carries its index
-  among the subobjects of its class (`VarInfo.field`, set by `classEntities` by position), a static
+  among the subobjects of its class (`VarInfo.field`, set at its point of declaration by its
+  position, S12), a static
   data member's is its variable, an enumerator's its value; the base class subobject path is the
   hops from the naming class to the class that declares the member; access is checked as named in
   the naming class ([class.access.base]/5); and a member call's candidates are the member functions
@@ -2177,13 +2179,77 @@ Interim simplifications, each to be replaced as the build order advances:
   here") until S9, though Clang and GCC accept them (probe `lookup-qualified-incomplete`). A static
   member or an enumerator so named is the entity its declaration bound; a data member gives the type
   it was declared with.
-- **[I]** Not in the reference yet, though the draft allows them: class member access `E.m` in the
-  definition of the class of `E`, which [expr.ref]/5 exempts from completeness (GCC accepts it,
-  Clang rejects it: a candidate for the catalogue once the reference runs it); `&C::m` there
-  ([expr.unary.op]/3 asks for no complete class); a member of an anonymous union member named by
-  `C::m` before `C` is complete; and a mem-initializer naming a member of an anonymous union member
-  ([class.base.init]/2, [class.union.anon]/1). Each needs the place among the subobjects of a member
-  of a class not complete yet, or the initialization of a variant member by a constructor. Before
+- **[D]** A non-static data member has its entity from its point of declaration ([basic.scope.pdecl]/1),
+  not from the completion of its class (S12): `elabItems` (C++ `elabItems`) binds it, as analysis
+  reaches the member, with its type, qualification (an array of const elements included), width
+  ([class.bit]/1), access, class and its index among the subobjects of the class: after the base
+  class subobject, the first ([class.derived.general]/2), and the members declared before it that are
+  subobjects (`dataEntity`); and moves the point past its event, so a search from there finds it
+  ([class.member.lookup]/3). A bit-field's event follows its width, which is analysed before it. The
+  members of an anonymous union member are bound at its declaration, the union being complete at its
+  own closing brace ([class.mem.general]/11), as members of the class with the anonymous union
+  member's access, the union and their index in it (`anonEntity`, `VarInfo.anonOf`). At the closing
+  brace the class checks that the entities bound to its members' events are what the complete class
+  says of them (`classEntities`, `Env.boundAre`; C++ `entitiesBound`), and stops with an internal
+  error if not; `Formal/Binding.lean` proves that a passing check means they are exactly those
+  (`entities_checked`). So class member access `E.m`, `E->m`, `E.C::m`, `C::m` and `&C::m` are built
+  from the member's entity, whether its class is complete or, in the definition of that class
+  ([expr.ref]/5; [expr.unary.op]/3 asks for no complete class), being defined, the definition of a
+  nested class included (`Env.beingDefined`, `Env.accessOk`); the base class subobjects come from
+  the log's `define` events (`Env.toBase` through `Env.view`, not `ClassInfo.base`, which a class being
+  defined does not have yet). A member declared after the point is not found: "no member named ...
+  declared before this point". `lookupMember_bound` holds for a class being defined as for a complete
+  one, and `memberLookup_found` carries it to the lookups these constructs make. Every program that
+  ran before translates as before, but for those [class.member.lookup]/6 makes ill-formed with no
+  diagnostic required, which are now diagnosed (below; no test had one); these did not run and now do, as GCC runs them (Clang rejects
+  `E.m` there, catalogue `member-access-in-class-definition`): `E.m` and `E->m` in the
+  member-specification of the class of `E`, `&C::m` there, and `C::m` naming a member of an anonymous
+  union member before `C` is complete. Bugs this fixed, in both implementations: `C::m` in a bit-field
+  width or a member enumerator's value naming a data member declared before was called ill-formed,
+  analysis's point not moving past data members; an unqualified name of a member of an anonymous
+  union member there was called undeclared; `sizeof` of such a member that is a bit-field, named
+  without an object, was accepted, its entity having no width ([expr.sizeof]/1).
+- **[I]** [class.member.lookup]/6: a search in the scope of a class `T` whose result differs from that
+  of a search in `T` from a complete-class context of `T` makes the program ill-formed, no diagnostic
+  required. The subset reaches such programs: `struct B { int x; }; struct S : B { static const int
+  n = sizeof(S::x); char x; };` finds `B::x` from the point and `S::x` from the complete class, and
+  so does `s.x` there; Clang and GCC accept the first. Policy: the reference diagnoses it where it
+  cheaply can, which is every member lookup semantic analysis makes in a class being defined (`E.m`,
+  `E->m`, `E.C::m`, `C::m`, `&C::m`): analysis runs a top-level declaration once the parser has read
+  all of it, so the log already holds the whole class and its `complete` event, and the search is
+  asked again from the point past that event and the declaration sets compared
+  (`Env.differsFromComplete`, `Env.memberLookup`; C++ `memberLookup`). The searches in a class scope
+  that the parser's unqualified lookups make in a member-specification are not compared, so
+  `int x; struct S { static const int n = sizeof(x); char x; };` runs, as the compilers run it
+  (`lookup-unqualified-differs-complete.cpp`); comparing them needs the parser to keep those
+  searches until the class is complete. A member function call cannot reach the case yet (below).
+  Tests of programs ill-formed with no diagnostic required say so in their expectation, and
+  `tests/run/run.py` then lets a compiler accept them.
+- **[D]** Where an expression of a member-specification is evaluated: one that must be a constant
+  expression at analysis time (a bit-field width, a member enumerator's value, the initializer of a
+  `const` static data member of integral or enumeration type, [class.static.data]/4) is evaluated by
+  constant evaluation, which reads constants and types only (`sizeof`), never a layout, so it needs
+  nothing of the class being defined but the types of its members; it cannot read the value of a
+  member of an object of that class, since no such object is usable in constant expressions there (a
+  variable of the class cannot be defined in it, and `s.a` of a `static S s;` declared there is not a
+  constant, [expr.const.core]/2, so it stops as any other value not usable in constant expressions:
+  "not a constant expression"). An inline static data member's initializer ([class.static.data]/4)
+  that is a constant initializer reads no layout either (`&S::b` is the member's index); any other is
+  dynamic initialization, run by the machine with the other non-block variables in their order
+  ([basic.start.dynamic]/3), after the class is complete, so its layout and the cells of subobjects
+  exist then; a default member initializer and a member function body are complete-class contexts.
+  So the machine needs nothing new for accesses built in a class's definition. (`E.m` for a static
+  member `m` is `(E, m)`, a constant expression when `m` is one: the comma's left operand, naming a
+  variable, evaluates nothing [expr.const.core]/2 excludes, [expr.comma]/1; both implementations
+  lacked the comma in constant evaluation before S12.)
+- **[I]** Not in the reference yet, though the draft allows them: a member function call `E.f()`,
+  `E->f()` or `C::f()` in the definition of the class, which needs overload resolution among the
+  member functions of a class whose records (`ClassInfo.methods`) exist only at its closing brace
+  ("a call of a member function of a class in its definition is not in the reference yet",
+  `incompleteCall`); a pointer to a member of an anonymous union member, `&C::m`, well-formed since
+  such a member is a direct member of `C` ([class.mem.general]/3, [expr.unary.op]/3: of type
+  `T C::*`), complete or not; and a mem-initializer naming a member of an anonymous union member
+  ([class.base.init]/2, [class.union.anon]/1), which needs the initialization of a variant member by a constructor. Before
   S9 they were called ill-formed.
 - **[I]** Not accepted yet: an opaque-enum-declaration, an enum-specifier
   after other specifiers or in a `for` statement, and a variable declared
