@@ -425,10 +425,12 @@ for classes with at most one non-virtual base class, bit-fields included (placed
 in bits), computed once per class at its definition. A base class subobject is
 the first subobject, at offset 0; an empty one takes no space, and the members of
 the derived class may take the tail padding of a base that is not POD for the
-purpose of layout (MODEL 14). A dynamic (polymorphic) class shares the virtual table
-pointer of a polymorphic base, its primary base, or has its own at offset 0, a base
-class subobject that is not empty then following it; it is not POD for layout. In the
-machine that pointer's place is a cell recording the object's dynamic type, set by
+purpose of layout (MODEL 14); with several bases the Itanium placement of 2.4 II
+(MODEL 14). A dynamic (polymorphic) class shares the virtual table pointer of its
+first dynamic base, its primary base, or has its own at offset 0, its base class
+subobjects then following it; a secondary dynamic base keeps its own; it is not POD
+for layout. In the machine each such pointer's place is a cell recording the
+dynamic type, with the path from the recorded class's object, set by
 the steps semantic analysis puts in constructors and plans of destruction, as a
 union's first cell records its active member; a virtual call reads it and runs the
 final overrider the class's table gives (MODEL 14). The layout also records, for each cell, whether it
@@ -537,11 +539,11 @@ Where the work actually stands, and what was deliberately done out of order:
   analyzes and runs in the abstract machine on the typed tree. Step 5 has started on top of it:
   classes with non-virtual inheritance from any number of base classes are in (lookup sets and
   ambiguous bases, access through several paths, the Itanium layout of several bases; S15), with
-  virtual functions under single inheritance (overriding, final overriders, virtual calls by the
+  virtual functions (overriding, final overriders per base class subobject, virtual calls by the
   dynamic type, also during construction and destruction, virtual destructors, pure virtual functions
-  and abstract classes, covariant return types; S14), and so is overloading of functions, member
-  functions, constructors and assignment operators (S3, S4); virtual functions in a class with
-  several bases, virtual inheritance and templates are not.
+  and abstract classes, covariant return types; S14, and with several bases S15), and so is
+  overloading of functions, member functions, constructors and assignment operators (S3, S4); virtual
+  inheritance and templates are not.
 - Step 1 is built for what the subset uses (S6):
   - the schema generator, with one schema, the event log and the tables of entities
     (`schema/events.schema`; "Storage" above says what it generates and what it must generate

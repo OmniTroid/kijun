@@ -66,10 +66,10 @@ DESIGN.md, build order).
   resolution; overloaded member functions with cv- and ref-qualifiers, static ones among them,
   constructors and assignment operators chosen by overload resolution; `?:` with operands of
   class type ([expr.cond]/4); deleted and non-public destructors, checked wherever one is
-  potentially invoked; and virtual functions with single inheritance (a class with several bases
-  that is polymorphic or has a polymorphic base stops as not in the reference yet): `virtual`, `override`,
+  potentially invoked; and virtual functions with those bases: `virtual`, `override`,
   `final` and pure-specifiers, overriding by correspondence and the table of final overriders of each
-  class, virtual calls by the dynamic type of the object, also during construction and destruction
+  class, one entry per base class subobject with the path of `this`, virtual calls by the dynamic type
+  recorded in each subobject that has its own virtual table pointer, also during construction and destruction
   ([class.cdtor]/4), virtual destructors, pure virtual functions and abstract classes, and covariant
   return types).
   `tests/run/run.py` checks each
@@ -188,21 +188,20 @@ DESIGN.md, build order).
   member of an anonymous union member), none for the null value (`TExpr.memPtr`, `Val.memPtr`; C++
   `TK::MemPtr`, `VK::MemPtr`); semantic analysis records how [expr.eq]/5 compares two of them
   (`.memPtrCmp`, by the paths' first steps: none for a union, one otherwise; `Formal/MemPtr.lean`).
-- Virtual functions (S14): semantic analysis decides at a class's closing brace what each member
+- Virtual functions (S14, S15): semantic analysis decides at a class's closing brace what each member
   function overrides ([class.virtual]/2, `Fun.same`'s correspondence with the class ignored, MODEL 14
-  [I]) and the class's table of final overriders (`ClassInfo.virtuals`, `overriderTable`), which goes into
-  the program by `FunId` (`Program.vtables`); a call is virtual unless qualified (`VCall` on `.mcall`).
-  The machine knows an object's dynamic type from a record in the first cell of a polymorphic class
-  without a primary base (`ClassLayout.vptr`, where the Itanium virtual table pointer is, `Val.dyn`),
-  set only by the steps semantic analysis puts in constructors (`withDynamic`, `setDynamic`) and plans
-  of destruction (`DtorPlan.dynamic`); a virtual call reads it and runs the table's final overrider,
+  [I]) and the class's table of final overriders (`ClassInfo.virtuals`, `overriderTable`), one entry per
+  virtual function of each base class subobject, by its path, with the path of the final overrider's
+  `this`, which goes into the program by `FunId` (`Program.vtables`); a call is virtual unless qualified
+  (`VCall` on `.mcall`). The machine knows the dynamic type from a record in the first cell of each
+  subobject whose class is dynamic without a primary base (`ClassLayout.vptr`, where the Itanium
+  virtual table pointers are, `Val.dyn`: the class and the path from its object to the record), set only
+  by the steps semantic analysis puts in constructors (`withDynamic`, `setDynamic` with the records'
+  paths, `Layouts.owners`) and plans of destruction (`DtorPlan.dynamic`); a virtual call reads the
+  record of the subobject called on, finds that subobject's entry and runs its final overrider,
   detecting [basic.life]/7, [class.base.init]/18 (for polymorphic classes), [class.cdtor]/4 and
   [class.abstract]/6. `Formal/Virtual.lean` proves the table's and the steps' cheap properties.
-- Next: virtual functions with several base classes (final overriders per base class subobject with
-  the adjustment of `this` along a path, a dynamic-type record in each secondary base's vptr cell set
-  by every constructor and destructor plan, abstractness per subobject, covariant returns through a
-  secondary base; [class.virtual]/2, /8, /9, [class.abstract]/4, [class.cdtor]/3, /4), reference first,
-  then C++; then virtual base classes (layout, construction by the most derived class
+- Next: virtual base classes, reference first, then C++ (layout, construction by the most derived class
   [class.base.init]/15, [conv.ptr]/3's undefined case, [class.virtual]/2's ambiguous final overriders,
   [class.member.lookup]/6 with shared subobjects, where subobject sets must identify shared
   subobjects instead of paths), then [conv.mem]/2 with S13's member-pointer paths and their comparison

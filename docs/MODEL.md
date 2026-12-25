@@ -591,9 +591,10 @@ with his invariants (a subobject's lifetime contains its enclosing object's;
 destruction order reverses construction order) as checks. Not yet compared by
 us against [class.cdtor].
 
-What the subset's machine has of this (S14, section 14): no `cstate` per subobject, but for an object
-of a polymorphic class its "dynamic type?", one record shared by the chain of polymorphic classes it
-begins with, which semantic analysis's constructors and destructors set: the class whose base class
+What the subset's machine has of this (S14, S15, section 14): no `cstate` per subobject, but for an
+object of a polymorphic class its "dynamic type?", one record for each of its subobjects with a virtual
+table pointer of its own, shared by the primary bases above it, each with the path from the object of
+the recorded class to it, which semantic analysis's constructors and destructors set: the class whose base class
 subobject is being initialized (between StartedConstructing and BasesConstructed), the class whose
 members and body run (BasesConstructed to Constructed), the class whose destructor runs
 (StartedDestructing to DestructingBases), and none outside the lifetime.
@@ -1993,13 +1994,10 @@ event's bases in `formal/Cxx/Sema/Lookup.lean`; `formal/Cxx/Sema/Access.lean`; `
   without running a user-provided copy constructor.
 - **[I]** Not accepted yet: casts to a
   reference type other than downcasts of lvalues and direct bindings, virtual base classes,
-  a class with more than one base class that is polymorphic or has a polymorphic base
-  (`later-virt-multibase.cpp`; final overriders per base class subobject and secondary virtual table
-  pointers are next), using-declarations, and conversions of pointers to members between a base and
+  using-declarations, and conversions of pointers to members between a base and
   a derived class ([conv.mem]/2).
 
-Virtual functions with single inheritance (S14; a class with more than one base class that is
-polymorphic or has a polymorphic base stops as not in the reference yet, S15; `virtSpecifiers`, `pureSpecifier` and `memberSpec` in
+Virtual functions (S14 with single inheritance, S15 with several base classes; `virtSpecifiers`, `pureSpecifier` and `memberSpec` in
 `formal/Cxx/Syntax/Parser.lean`; `Virtual`, `overriderTable`, `withDynamic`, `FinalOverrider` and the
 overriding in `elabClass`, `formal/Cxx/Sema/Elab.lean`; `classLayout` in `formal/Cxx/Sema/Types.lean`;
 `readDyn`, `setDyn` and the `.mcall` of `invoke` in `formal/Cxx/Eval/Machine.lean`; proofs in
@@ -2020,10 +2018,12 @@ overriding in `elabClass`, `formal/Cxx/Sema/Elab.lean`; `classLayout` in `formal
   A virtual assignment operator is not in the reference yet. The event log needs nothing new: these are
   properties of the member function's record, not of its key or of name lookup.
 - **[D]** Overriding ([class.virtual]/2, /3): at its closing brace a class has the virtual functions of
-  its base class, each with its final overrider there (`ClassInfo.virtuals`); a member function of the
-  class that corresponds to one overrides it, whether or not lookup would find it (/3, `D2` overrides
-  `B::f()` past `D::f(int)`), and a destructor overrides a virtual destructor of the base class,
-  declared or implicitly declared, both declaring destructors ([basic.scope.scope]/4). Checks: /4
+  each of its base class subobjects, each with its final overrider there (`ClassInfo.virtuals`); a
+  member function of the class that corresponds to one overrides it, whether or not lookup would find
+  it (/3, `D2` overrides `B::f()` past `D::f(int)`), so one that corresponds to virtual functions of two
+  bases, or to one function of two subobjects of one base, overrides all of them, and a destructor
+  overrides the virtual destructors of the base classes, declared or implicitly declared, both
+  declaring destructors ([basic.scope.scope]/4). Checks: /4
   (overriding a function marked `final`), /5 (`override` that overrides nothing), /7 (another
   ref-qualifier), /8 and /9 (a return type neither identical nor covariant), /17 (deleted against not
   deleted, implicitly deleted destructors included), [class.mem.general]/17 and /19.
@@ -2037,18 +2037,30 @@ overriding in `elabClass`, `formal/Cxx/Sema/Elab.lean`; `classLayout` in `formal
   corresponds to it ([basic.scope.scope]/4 compares object parameters only if both are non-static), so
   /2 says it overrides it, and /1 would make it virtual, which only a non-static member function is
   (notes [class.virtual]/11, [class.static.mfct]/2): ill-formed, as Clang and GCC say.
-- **[D]** The table of final overriders (`overriderTable`): in a class, the final overrider of each
-  virtual function of its base class is the class's own function that overrides it, else its final
-  overrider in the base class; each virtual function the class declares (an overrider too, "any virtual
-  function overrides itself") is its own. With single inheritance there is one each (the ill-formed case
-  of /2 needs two base classes). Each entry records how many base class hops the virtual function's
-  class is above the final overrider's, and for a covariant return type the conversion of the result.
+- **[D]** The table of final overriders (`overriderTable`): a class has one entry for each virtual
+  function of each of its base class subobjects, by the path of that subobject (`Virtual.sub`; each
+  base's entries prefixed with the index of its base-specifier), and one for each virtual function it
+  declares (an overrider too, "any virtual function overrides itself"), its own final overrider; the
+  final overrider of a base subobject's entry is the class's own function that overrides it, else its
+  final overrider in that base, so the B and C subobjects of the [class.virtual]/2 example (`D : B, C`
+  with `C::f` overriding `A::f`) have A::f and C::f. Each entry records the path from the class to the
+  final overrider's subobject (`this`) and for a covariant return type the conversion of the result.
+  Without virtual bases no subobject has more than one final overrider, so the ill-formed case of /2
+  does not arise (an argument, not a proof): a non-virtual base class subobject S is reached from the
+  most derived class by one path ([class.mi]/4), the classes on it each derived from the next; a
+  function of a class X overrides a virtual function of S's class only if X is derived from it, and the
+  candidates for S are the overriders declared on that path, each overriding those below it; the one
+  nearest the most derived class is the only final overrider, since a class off the path has S as no
+  base class subobject. (/2 reads "the most derived class ... has another member function that
+  overrides V"; its second example takes that per subobject: `D : B, C` has `C::f`, which overrides
+  `A::f`, yet `A::f` is the final overrider for B's A.)
   The tables go into the program by `FunId` (`Program.vtables`, `FinalOverrider`), like the plans of
   destruction; the machine never finds an overrider by name or signature. Proved in
-  `Formal/Virtual.lean`: every virtual function of the base class has an entry (`overriderTable_base`:
-  a virtual call never fails to find a final overrider in a class of which the object expression's class
-  is a base), each entry's final overrider is the class's or one the base class's table had, so one of
-  the class or of its base classes (`overriderTable_overCls`, `overriderTable_chain`), and a function the
+  `Formal/Virtual.lean`: every entry of each base class subobject has an entry for the same function and
+  subobject (`overriderTable_base`: a virtual call through any base class subobject never fails to find
+  a final overrider in a class of which the object expression's class is a base), each entry's final
+  overrider is the class's or one a base class subobject's table had, so one of the class or of its base
+  classes (`overriderTable_overCls`, `overriderTable_chain`), and a function the
   class declares is its own final overrider there (`overriderTable_own`).
 - **[D]** A polymorphic class ([class.virtual]/1) is not an aggregate ([dcl.init.aggr]/1: `A a = {1};`
   is then a constructor call, ill-formed), not standard-layout ([class.prop]/2), and its implicit or
@@ -2060,28 +2072,33 @@ overriding in `elabClass`, `formal/Cxx/Sema/Elab.lean`; `classLayout` in `formal
   destructor; the subset declares no class-specific `operator delete`, so the global one is found and
   neither rule applies.
 - **[I]** Layout (target policy, the Itanium C++ ABI 2.4, as Clang and GCC on x86-64 Linux and arm64
-  Darwin): a dynamic class (in the subset, a polymorphic one) whose base class is dynamic shares the
-  virtual table pointer of that primary base at offset 0; one without a primary base has a pointer of its
-  own at offset 0, of size and alignment 8, its base class subobject at offset 0 if it is empty (no
-  conflict is possible there) and otherwise at the next offset after the pointer aligned for it, so a
-  derived-to-base conversion to a base that is not polymorphic changes the address. A dynamic class is
+  Darwin): a dynamic class (in the subset, a polymorphic one) whose first dynamic base, its primary
+  base, may be declared after other bases, shares the virtual table pointer of that base at offset 0,
+  the primary base placed first; one without a primary base has a pointer of its own at offset 0, of
+  size and alignment 8, its base class subobjects after it (an empty one at offset 0 if no conflict),
+  so a derived-to-base conversion to a base that is not primary changes the address. A secondary
+  dynamic base keeps its own pointer (`virt-mb-layout-multi.cpp`, `virt-mb-primary-not-first.cpp`). A dynamic class is
   not POD for the purpose of layout (a derived class reuses its tail padding) and not empty. Classes that
   are not dynamic keep their layout. Probed for `sizeof`, base subobject addresses and tail padding
   (`virt-layout*.cpp`).
 - **[I]** How the machine knows the dynamic type ([defns.dynamic.type], MODEL 9.1's "dynamic type?"): a
-  dynamic class with a pointer of its own has, as its first cell, a record of the dynamic type of the
-  object, as a union's first cell records its active member (`ClassLayout.vptr`, `Val.dyn`); a class
-  with a primary base shares that record, which is the first cell of its base class subobject, so the
-  record of every class of a chain of polymorphic classes is one cell. It holds a class and a phase:
-  construction begun before the base class subobject is initialized, the class's own after it, or
-  destruction begun; no value means outside the lifetime with no construction or destruction under way
-  (zero-initialization leaves it without one). It is set only by steps of semantic analysis's plans:
-  the constructors' lists of initializations (`withDynamic`: `setDynamic c started` before the base
-  class subobject's initializations, `setDynamic c constructed` after them and before the members',
-  in user-provided, implicitly defined and inline default constructors and in the copy constructors
-  that copy member by member; a delegating constructor leaves it to its target) and the plans of
-  destruction (`DtorPlan.dynamic`: the class in phase destroying before the body, no value after the
-  base class subobject). Paths of subobjects (pointers to members, designators, mem-initializers) are
+  subobject whose class is dynamic and has a pointer of its own has, as its first cell, a record of the
+  dynamic type, as a union's first cell records its active member (`ClassLayout.vptr`, `Val.dyn`); a
+  class with a primary base shares the record of the subobject down its primary bases that has one
+  (`Layouts.recordPath`), and a secondary dynamic base subobject keeps its own, so an object has one
+  record for each subobject with a pointer of its own (`Layouts.owners`), replacing S14's single cell
+  for a chain of polymorphic classes. A record holds a class C, a phase (construction begun before the
+  base class subobjects are initialized, C's own after them, or destruction begun) and the path from
+  the object of class C to the record's subobject; no value means outside the lifetime with no
+  construction or destruction under way (zero-initialization leaves it without one). It is set only by
+  steps of semantic analysis's plans, which set every record of the object of the class whose
+  constructor or destructor runs, each with its own path: the constructors' lists of initializations
+  (`withDynamic`: `setDynamic c started owners` before the base class subobjects' initializations,
+  `setDynamic c constructed owners` after them and before the members', in user-provided, implicitly
+  defined and inline default constructors and in the copy constructors that copy member by member; a
+  delegating constructor leaves it to its target) and the plans of destruction (`DtorPlan.dynamic`, the
+  owners' paths: the class in phase destroying before the body, no value after the base class
+  subobjects). So while a base with a sibling is constructed or destroyed, its own records hold it. Paths of subobjects (pointers to members, designators, mem-initializers) are
   unchanged, the record being counted in `cellIndex` as a union's is; classes that are not polymorphic
   have no such cell. Assignment never changes it, nor does a copy (`B b = d;` records `B`). Proved in
   `Formal/Virtual.lean`: the step right before a constructor's members' initializations records the
@@ -2090,10 +2107,14 @@ overriding in `elabClass`, `formal/Cxx/Sema/Elab.lean`; `classLayout` in `formal
   (`VCall` on `.mcall`) unless its id-expression is a qualified-id (`b.B::f()`, `B::f()` in a member
   function, which is `(*this).B::f()`, [class.virtual]/16); `f()` in a member function is `(*this).f()`
   ([class.mfct.non.static]/2) and virtual. Access is checked on the function the call names
-  ([class.access.virt]/1, /2). The machine reads the record of the object the converted object
-  expression designates, looks up the selected function in the table of the recorded class, calls the
-  final overrider with `this` that many base class hops further up, and converts a covariant result to
-  the selected function's return type ([class.virtual]/9, [conv.ptr]/3), all as recorded; the result
+  ([class.access.virt]/1, /2). The machine reads the record of the subobject the converted object
+  expression designates (of the selected function's class), which gives the recorded class C and the
+  path `q` from C's object to the record; the called subobject's path from C's object is `q` without
+  the way down the primary bases to the record, and C's object is the called subobject's path without
+  that; it looks up the selected function for that subobject in C's table, calls the final overrider
+  with `this` the subobject at the entry's path from C's object, and converts a covariant result to the
+  selected function's return type along its recorded path ([class.virtual]/9, [conv.ptr]/3; one through
+  a secondary base changes the address, `virt-mb-covariant-secondary.cpp`), all as recorded; the result
   has the selected function's type ([expr.call]/4). During the construction or destruction of a class's
   subobject the record holds that class, so calls from the members' initializers and the body of a
   constructor, from a destructor's body and from the constructors and destructors of members go to its
@@ -2126,10 +2147,13 @@ overriding in `elabClass`, `formal/Cxx/Sema/Elab.lean`; `classLayout` in `formal
   odr-uses no function by naming it. An implicitly defined default constructor of a polymorphic class is
   constexpr ([class.default.ctor]/4), so the steps that record the dynamic type are part of a constant
   initialization ([basic.start.static]/2; `virt-constant-init.cpp`).
-- **[I]** Not accepted yet: virtual functions in a class with more than one base class, or with a base
-  class that has more than one (final overriders per base class subobject, secondary virtual table
-  pointers), virtual inheritance (with it the ambiguous final overriders of /2 and [class.cdtor]/3),
-  a virtual assignment operator, `virtual` after a type specifier,
+- **[D]** Not detected (no construction states, MODEL 9.1): a virtual call through a sibling of the base
+  class subobject under construction or destruction ([class.cdtor]/4: an object expression referring
+  to a base class subobject of the complete object that is neither it nor one of its bases), whose
+  record holds its own completed class; and [class.cdtor]/3's conversion to a base whose construction
+  has not started.
+- **[I]** Not accepted yet: virtual inheritance (with it the ambiguous final overriders of /2 and
+  [class.cdtor]/3's virtual case), a virtual assignment operator, `virtual` after a type specifier,
   `dynamic_cast` and `typeid`, delete-expressions and explicit destructor calls (through which a virtual
   destructor would be called virtually), pointers to member functions.
 
