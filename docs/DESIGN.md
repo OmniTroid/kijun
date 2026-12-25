@@ -66,6 +66,14 @@ section numbers below refer to it.
   ([basic.scope.class]/1), so no lookup point sees part of it, and the read `.cls c` already answers
   them. Two lists rather than a list of pairs because a field is an ID, an extern, `Bool`, `Nat` or
   `String`; the printed log changed accordingly (`bases=[..] baseAccess=[..]`) for every class.
+- `define` also records the indices of its base-specifiers that contain `virtual` (S16,
+  `virtualBases:Nat*~`). Reason: whether a base is virtual decides the subobjects ([class.mi]/4, /6),
+  so lookup sets, access and conversions need it at every point in the class scope, as they need the
+  bases; it is a property of the base-clause, committed with it at the `{`, and the read `.cls c`
+  answers it, so tracked reuse needs no new read. A list of indices rather than a third parallel list of
+  `Bool`s because it is empty for every class without a virtual base, and the schema's new form `*~`, a
+  list printed only when it is not empty, then leaves the printed log of every program without a virtual
+  base-specifier exactly as it was (the generator writes the test in both printers).
 - `table NAME of NODE id ID` declares a table of NODEs whose identity is equality of keys, indexed
   by ID. The generator writes for it, in Lean, an instance of the one table of `formal/Cxx/Table.lean`
   (`declare`, which finds the key or adds it at the end, `find?`, which finds it without adding it,
@@ -267,11 +275,17 @@ are unsupported.
 It starts as `formal/Cxx/Policy.lean`, mirrored by `src/policy.h`, beside the target's properties
 (`formal/Cxx/Target.lean`). Its entries so far: the order of the evaluations the draft leaves
 unsequenced or indeterminately sequenced, left to right or right to left (`--order ltr|rtl` of
-both tools); and when a parameter is destroyed ([expr.call]/7), as the Itanium C++ ABI does. The policy is read by semantic analysis, never by the evaluator: semantic analysis
+both tools); when a parameter is destroyed ([expr.call]/7), as the Itanium C++ ABI does; and whether
+an implicitly-defined assignment operator assigns a virtual base class subobject more than once
+([class.copy.assign]/12, unspecified; `--vbase-assign each|once` of both tools): `each`, the default and
+what Clang and GCC do, each implicit assignment of a direct base class that has it, or `once`, by the
+assignment of the object assigned, first (S16, MODEL 14). The policy is read by semantic analysis, never by the evaluator: semantic analysis
 records each decision in the typed tree. For the order, elaboration marks every construct whose
 order the draft leaves open, and one sequencing step (`formal/Cxx/Sema/Sequencing.lean`, which
 lists the constructs and the rules) writes the policy's order into each mark once the translation
-unit is complete (MODEL 14); the same step records, per parameter, when it is destroyed.
+unit is complete (MODEL 14); the same step records, per parameter, when it is destroyed. The
+assignment of virtual base classes is decided where the implicit assignment operators are defined
+(`Env.policy`), which record the choice in their bodies (`TFun.vbody`, `TExpr.asBase`).
 
 ### 2. Lexing and preprocessing
 - Phases 1 to 6 of [lex.phases] are a token-stream pipeline. Predefined macros,
@@ -312,12 +326,15 @@ completeness of the log at the point it has reached (`Lookup.isComplete`). The
 member named by a class member access, whose class only semantic analysis knows,
 is still found in its own records of complete classes (MODEL 14 lists these).
 
-Class member lookup ([class.member.lookup], MODEL 11) computes lookup sets for
-non-virtual inheritance: a declaration set and the subobjects, by their paths of
-base-specifiers, merged over the direct bases in order (`Lookup.lookupSet`,
-`LSet.merge`, which the parser's classification and semantic analysis's binding of
-members both use); virtual bases, whose subobjects are shared, will need the
-subobject sets to identify shared subobjects rather than paths. Its
+Class member lookup ([class.member.lookup], MODEL 11) computes lookup sets: a declaration set
+and the subobjects, merged over the direct bases in order (`Lookup.lookupSet`, `LSet.merge`,
+which the parser's classification and semantic analysis's binding of members both use). A
+subobject is identified as the virtual base class it is in, if any, and the path of non-virtual
+base-specifiers from there (`Access.Sub`, S16), so the subobject sets identify the shared subobject
+of a virtual base class however many paths reach it, and the merge's base-class-subobject relation
+knows that a virtual base class's subobject is a base class subobject of every subobject whose class
+has it as a virtual base (dominance, [class.member.lookup]/9); without virtual bases a subobject is
+its path of base-specifiers, as before. Its
 access rules for base classes and their members ([class.access.base],
 [class.protected]) are one pure module, `formal/Cxx/Sema/Access.lean`, mirrored
 by `src/lang/access.h`, which the parser (for member types) and semantic
@@ -421,8 +438,14 @@ emitted with a symbol.
 
 The subset's record layout is in `formal/Cxx/Sema/Types.lean` (`classLayout`,
 `Layouts`) and its mirror at the top of `src/lang/sema.cpp`: the Itanium rules
-for classes with at most one non-virtual base class, bit-fields included (placed
-in bits), computed once per class at its definition. A base class subobject is
+for classes with base classes, virtual ones included, bit-fields included (placed
+in bits), computed once per class at its definition. A class with a virtual base class
+has two shapes, its non-virtual part (nvsize, nvalign, its cells), which a base class
+subobject has, and a most derived object, whose virtual base class subobjects follow
+the non-virtual part in inheritance graph order, a primary or indirect primary one at
+the address of the subobject that shares it (`nvPart`, `vbaseAlloc`; MODEL 14); paths
+reach a most derived object's virtual base class subobjects by indices after its
+members, and a step through a virtual base class goes there (`Layouts.canon`). A base class subobject is
 the first subobject, at offset 0; an empty one takes no space, and the members of
 the derived class may take the tail padding of a base that is not POD for the
 purpose of layout (MODEL 14); with several bases the Itanium placement of 2.4 II
@@ -537,13 +560,15 @@ Where the work actually stands, and what was deliberately done out of order:
 - Step 2 is done for the preprocessor and phases 5 and 6 (reference and C++, four dialects).
 - Step 3 is done without the IR: the language subset (reference first, then C++) parses,
   analyzes and runs in the abstract machine on the typed tree. Step 5 has started on top of it:
-  classes with non-virtual inheritance from any number of base classes are in (lookup sets and
+  classes with inheritance from any number of base classes are in (lookup sets and
   ambiguous bases, access through several paths, the Itanium layout of several bases; S15), with
   virtual functions (overriding, final overriders per base class subobject, virtual calls by the
   dynamic type, also during construction and destruction, virtual destructors, pure virtual functions
-  and abstract classes, covariant return types; S14, and with several bases S15), and so is
-  overloading of functions, member functions, constructors and assignment operators (S3, S4); virtual
-  inheritance and templates are not.
+  and abstract classes, covariant return types; S14, and with several bases S15), virtual base classes
+  (shared subobjects in lookup and access, construction and destruction by the most derived class,
+  their Itanium layout, conversions through the record of the dynamic type; S16, virtual functions with
+  them not yet), and so is overloading of functions, member functions, constructors and assignment
+  operators (S3, S4); templates are not.
 - Step 1 is built for what the subset uses (S6):
   - the schema generator, with one schema, the event log and the tables of entities
     (`schema/events.schema`; "Storage" above says what it generates and what it must generate

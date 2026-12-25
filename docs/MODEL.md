@@ -591,9 +591,11 @@ with his invariants (a subobject's lifetime contains its enclosing object's;
 destruction order reverses construction order) as checks. Not yet compared by
 us against [class.cdtor].
 
-What the subset's machine has of this (S14, S15, section 14): no `cstate` per subobject, but for an
-object of a polymorphic class its "dynamic type?", one record for each of its subobjects with a virtual
-table pointer of its own, shared by the primary bases above it, each with the path from the object of
+What the subset's machine has of this (S14, S15, S16, section 14): no `cstate` per subobject, but for an
+object of a dynamic class (polymorphic, or with a virtual base class) its "dynamic type?", one record for
+each of its subobjects with a virtual table pointer of its own (its virtual base class subobjects'
+included, which the constructor of the most derived object records too, and a base class subobject's
+constructor once its own bases are initialized), shared by the primary bases above it, each with the path from the object of
 the recorded class to it, which semantic analysis's constructors and destructors set: the class whose base class
 subobject is being initialized (between StartedConstructing and BasesConstructed), the class whose
 members and body run (BasesConstructed to Constructed), the class whose destructor runs
@@ -1755,14 +1757,19 @@ union cases of the initializers in `formal/Cxx/Sema/Elab.lean`; `checkActive`, `
 - **[I]** Not accepted yet: a union member of a class type whose copy constructor, copy assignment
   operator or destructor is not trivial; anonymous unions at namespace scope (`static`).
 
-Non-virtual inheritance (S15 for several base classes; `baseSpecifier` and `baseClause` in
-`formal/Cxx/Syntax/Parser.lean`; `LSet`, `LSet.merge`, `lookupSet`, `searchClass` and the `define`
-event's bases in `formal/Cxx/Sema/Lookup.lean`; `formal/Cxx/Sema/Access.lean`; `lookupMember`,
-`basePath`, `toBase`, `memberAccess`, `initDesigList` and the base class subobjects in `elabClass`,
-`formal/Cxx/Sema/Elab.lean`; `classLayout` and `baseStep` in `formal/Cxx/Sema/Types.lean`):
+Inheritance (S15 for several base classes, S16 for virtual base classes; `baseSpecifier` and
+`baseClause` in `formal/Cxx/Syntax/Parser.lean`; `LSet`, `LSet.merge`, `lookupSet`, `searchClass`
+and the `define` event's bases in `formal/Cxx/Sema/Lookup.lean`; `Sub` and the rest of
+`formal/Cxx/Sema/Access.lean`; `lookupMember`, `basePath`, `toBase`, `memberAccess`, `initDesigList`,
+`ctorInitsOf`, `dmiInits`, `withDynamic` and the base class subobjects in `elabClass`,
+`formal/Cxx/Sema/Elab.lean`; `classLayout`, `nvPart`, `vbaseAlloc`, `baseStep` and `canon` in
+`formal/Cxx/Sema/Types.lean`; `stepTo`, `checkVirtual`, `ctorInto` and the modes of `call` and
+`destroyObj` in `formal/Cxx/Eval/Machine.lean`):
 
-- **[D]** A base-clause ([class.derived.general]/1) is a base-specifier-list; each base-specifier is
-  not virtual in the subset (a `virtual` one is not in the reference yet), has its own access,
+- **[D]** A base-clause ([class.derived.general]/1) is a base-specifier-list; each base-specifier
+  may contain `virtual`, before or after the access-specifier and at most once (`virtual public X`,
+  `public virtual X`; `virtual public virtual X` is ill-formed), and specifies a virtual base class if
+  it does ([class.mi]/4); each has its own access,
   private by default after `class` and public after `struct` ([class.access.base]/2), and its
   class-or-decltype is found by a type-only lookup outside the class scope, which begins after the
   base-clause ([basic.scope.class]/1), and denotes a complete class (/2), not the class being
@@ -1770,7 +1777,8 @@ event's bases in `formal/Cxx/Sema/Lookup.lean`; `formal/Cxx/Sema/Access.lean`; `
   ([class.union.general]/4). A class is not a direct base class twice, decided by the class, so also
   `struct Y : X, T` with `typedef X T` ([class.mi]/3); one that is both a direct and an indirect base
   class is well-formed (its note). `final` is accepted on any class. The `define` event records the
-  ordered list of bases with their accesses (`bases`, `baseAccess`; DESIGN.md "Storage"), and since
+  ordered list of bases with their accesses and the indices of the virtual ones (`bases`,
+  `baseAccess`, `virtualBases`; DESIGN.md "Storage"), and since
   it is committed at the `{`, every point in the class scope has all of them: [class.member.lookup]/4's
   note (an incomplete class considers only the base-specifiers before the point) holds by
   construction.
@@ -1786,6 +1794,33 @@ event's bases in `formal/Cxx/Sema/Lookup.lean`; `formal/Cxx/Sema/Access.lean`; `
   class, are not ordered ([expr.rel]/4), and the machine stops at `unspecified` there. A
   standard-layout class object is pointer-interconvertible with each of its base class subobjects
   and its first non-static data member ([basic.compound]/7).
+- **[I]** Subobjects with virtual base classes ([class.mi]/4, /6, /7). A most derived object has, for
+  each distinct occurrence of a non-virtual base class in its lattice, a subobject, and for each distinct
+  virtual base class one subobject, shared by every subobject that has it as a virtual base class.
+  Lookup sets and the access rules identify a subobject of class `C` by `Access.Sub`: the virtual base
+  class whose subobject it is or is in (the class reached by the last virtual base-specifier of any path
+  of base-specifiers to it), if any, and the path of non-virtual base-specifiers from there or from `C`
+  (`View.subOf`); so a declaration of a virtual base class reached by several paths is in one subobject,
+  and without virtual base classes `Sub` is the path of base-specifiers of S15 (proved,
+  `subOf_nonvirtual`, `under_nonvirtual`, `isBaseSub_nonvirtual`). One subobject is a base class
+  subobject of another if it extends the other's path in the same virtual base class or in none, or is
+  in a virtual base class of the other's class (`View.isBaseSub`). The typed tree and the machine use
+  paths of member indices as before: the direct bases, virtual ones included, are members 0 to n-1 and
+  the non-static data members follow (paths of members, designators, pointers to members `[k]`,
+  `[k, j]` and `cellIndex` keep their meaning), but the member of a virtual base-specifier is only a
+  place: an object of the class that is a base class subobject has its non-virtual part only (the
+  Itanium nvsize), and a most derived object has its virtual base class subobjects after its members,
+  at indices `members.length + j` in the order of `ClassLayout.vbases`. A step through the place of a
+  virtual base class, or through such an index from a base class subobject, goes to that virtual base
+  class subobject of the most derived object containing it: a member subobject and an array element
+  are most derived objects, a base class subobject is part of its derived class's ([intro.object]/6;
+  `Layouts.canon`). Every location the machine holds has a canonical path, so the shared subobject
+  reached through two paths is one object and pointers to it compare equal ([expr.eq]/3). `ClassLayout`
+  gives both shapes: `cells`, `bits`, `empties`, `size`, `align` of a most derived object, and the
+  non-virtual part (`nvCells`, `nvBits`, `nvEmpties`, `dsize`, `nvAlign`) that a base class subobject
+  has; `typeAt`, `cellIndex` and `offsetOf` read a virtual base class index after the members, and
+  count a base class member by its non-virtual cells. Classes without virtual base classes have
+  identical shapes and unchanged layouts (the snapshot of S16).
 - **[D]** [class.prop]/2 with base classes: standard-layout needs standard-layout bases, at most one
   base class subobject of any given type, the non-static data members and bit-fields of the class and
   its base classes declared in one class, and no base class whose type is in the set M of the class
@@ -1811,8 +1846,27 @@ event's bases in `formal/Cxx/Sema/Lookup.lean`; `formal/Cxx/Sema/Access.lean`; `
   protected as not POD; arm64 Darwin does not; the tests avoid such a base with tail padding. Checked
   with Clang for both targets and GCC on x86-64 (`base-layout.cpp`, `mb-layout.cpp`). The layout of
   every class with at most one base is what it was before S15.
+- **[I]** Layout with virtual base classes (target policy, the Itanium C++ ABI 2.4, as Clang and GCC on
+  x86-64 Linux and arm64 Darwin; `nvPart`, `vbaseAlloc`): a class with a virtual base class is dynamic, so
+  it has a virtual table pointer at offset 0 unless it has a primary base, the first dynamic non-virtual
+  base; without one, a nearly empty virtual base class (dynamic, with no data but its pointer; in the
+  subset a dynamic class of non-virtual size 8) can be its primary base, the first in inheritance graph
+  order that is not the primary base of another of its base classes, else the first (I-2b), which shares
+  the pointer at offset 0. The non-virtual part is laid out as before, each base class subobject by its
+  non-virtual size and alignment, giving nvsize and nvalign. Then a most derived object's virtual base
+  class subobjects, in inheritance graph order (preorder, each once, `ClassLayout.vbases`): one that is
+  the primary base of a subobject before it in that order is at that subobject's address (III, an
+  indirect primary base); the others as non-empty or empty non-virtual bases, at the data size aligned
+  for their non-virtual alignment, an empty one at offset 0 unless a subobject of its type is there
+  ([intro.object]/10). The size is the most derived object's ([expr.sizeof]/2), which differs from the
+  base class subobject's ([basic.align]/2). In the machine every dynamic subobject without a non-virtual
+  primary base has a record of its own, a primary virtual base class too, at the same address as the
+  class sharing its pointer: the two records are set by the same steps (below), so they never differ in
+  what a call could observe. Probed for `sizeof` and subobject addresses: a diamond, a virtual and a
+  non-virtual `V` in one object, empty and nearly empty virtual bases, tail padding before the virtual
+  bases, an indirect primary base, a class with only virtual bases (`vb-layout.cpp`).
 - **[D]** Member name lookup ([class.member.lookup]/2 to /6, `lookupSet`): the lookup set `S(N,C)` is a
-  declaration set and a set of subobjects of `C`, each by its path. If the search in the scope of `C`
+  declaration set and a set of subobjects of `C`, each a `Sub` (above). If the search in the scope of `C`
   (its own members of the name, then its injected-class-name) finds declarations, they are the
   declaration set with `C` itself as the subobject (/3), so a declaration of the derived class hides
   every base class's of that name, a data member hiding a member function and a member function
@@ -1820,8 +1874,12 @@ event's bases in `formal/Cxx/Sema/Lookup.lean`; `formal/Cxx/Sema/Access.lean`; `
   merged in the order of the base-specifiers (/4) by /5 (`LSet.merge`): an empty set changes nothing,
   a set whose subobjects are all base class subobjects of the other's is dropped (with non-virtual
   bases this never happens between two non-empty sets, the subobjects of different direct bases being
-  distinct), different declaration sets give an invalid one, and equal ones are shared with the union
-  of the subobjects. Declaration sets are compared with type declarations, injected-class-names
+  distinct; with virtual bases it is the dominance of /9: `B::f` hides `V::f` reached through `C`, the
+  `V` subobject being a base class subobject of `B`'s, and in the /6 example `S(x,D)`, invalid, is
+  dropped for `S(x,E)`), different declaration sets give an invalid one, and equal ones are shared with
+  the union of the subobjects, a subobject of both once, so a non-static member of a virtual base class
+  reached through two direct bases is in one subobject (/8: `pd->v`; merging a set with itself changes
+  nothing, `merge_self`). Declaration sets are compared with type declarations, injected-class-names
   included, replaced by the types they designate (/2), and the others as sets of events
   (`Found.sameDecls`), so a static member, an enumerator, a nested type or an injected-class-name found
   through two subobjects of one class is found unambiguously (/8, note), and so are two typedefs of
@@ -1849,7 +1907,11 @@ event's bases in `formal/Cxx/Sema/Lookup.lean`; `formal/Cxx/Sema/Access.lean`; `
   the greatest over the base-specifiers, so a static member or member type of `L` is public in
   `D : A, B` with `A : private L` and `B : public L`, `mb-access-paths.cpp`). With non-virtual bases a
   non-static member reached by two paths is in two subobjects, whose use is ill-formed anyway
-  ([expr.ref]/9), so the paths decide only for static members, member types and enumerators. A member
+  ([expr.ref]/9), so the paths decide only for static members, member types and enumerators; a
+  non-static member of a virtual base class reached by several paths is in one subobject, and its access
+  is that of the most accessible path (the [class.paths]/1 example: `W::f` through `A : public virtual
+  W` though `B : private virtual W`, `vb-paths-access.cpp`). A virtual base class reached by several
+  paths is not ambiguous (`View.subs`, `View.ambiguous`; [conv.ptr]/3). A member
   is accessible as designated in a class `N` by /5 (its last condition over every base class of `N`
   derived from the member's class), a base class by /4 (its class `S` any base class of `N` derived
   from the base); `R` occurs in a direct member of the classes in `env.access` (the class of the
@@ -1904,11 +1966,40 @@ event's bases in `formal/Cxx/Sema/Lookup.lean`; `formal/Cxx/Sema/Access.lean`; `
   qualified name (/3); naming an indirect base class, another class or a member of a base class is
   ill-formed (/2), and so is naming a base class twice (/5), by any names. A class that is both a
   direct and an indirect base class is named as the direct base, "a direct or virtual base"
-  (/2, `mb-meminit.cpp`); one that is only an indirect base is not. The base class subobjects are
-  initialized first, in the order of the base-specifiers whatever the order of the mem-initializers
-  ([class.base.init]/15), each by its mem-initializer as a direct-initialization (/7), else
-  default-initialized (/9); the members follow in declaration order, then the body, and destruction is
-  in the reverse order ([class.dtor]/13).
+  (/2, `mb-meminit.cpp`); one that is only an indirect base is not, unless it is a virtual base class,
+  which may be named directly or not (/2, `vb-meminit-indirect.cpp`); one that is a direct non-virtual
+  base class and an indirect virtual base class is ill-formed (/4, its example). The base class
+  subobjects are initialized first, in the order of the base-specifiers whatever the order of the
+  mem-initializers ([class.base.init]/15), each by its mem-initializer as a direct-initialization (/7),
+  else default-initialized (/9); the members follow in declaration order, then the body, and destruction
+  is in the reverse order ([class.dtor]/13).
+- **[D]** Construction by the most derived class ([class.base.init]/7, /15, [class.dtor]/13): the
+  virtual base class subobjects are initialized first, only by the constructor of the most derived
+  object, each by the mem-initializer that names it, else default-initialized, as a base class subobject;
+  a mem-initializer for a virtual base class in a constructor run for a base class subobject is ignored
+  and its expressions not evaluated (`vb-meminit-ignored.cpp`); then the direct non-virtual bases and
+  the members. The most derived object's destructor destroys the virtual base class subobjects last, in
+  the reverse order of their construction. An abstract class never initializes its virtual base classes
+  (/9, note; [special]/7); in the subset no class with a virtual base class is abstract (virtual functions
+  with them are not in the reference yet).
+- **[I]** The order of the virtual base classes ([class.base.init]/15, "the order they appear on a
+  depth-first left-to-right traversal of the directed acyclic graph of base classes"): each is listed once
+  the traversal has left it, after its own virtual base classes (`ClassInfo.vinit`: for `D : B, virtual
+  V1` with `B : virtual V3, virtual V2` and `V2 : virtual V1`, V3, V1, V2), as Clang and GCC initialize
+  them (`vb-order-dag.cpp`); a preorder reading would initialize V2 before its own virtual base V1, which
+  [class.cdtor]/3 would make undefined to convert to in V2's constructor. A candidate Core issue: the
+  draft's "appear" does not say which.
+- **[I]** Constructor modes (the Itanium C++ ABI's complete-object and base-object constructors and
+  destructors): semantic analysis records the mode in the tree, the machine follows it. A constructor's
+  definition has its initializations of the virtual base class subobjects apart (`TFun.vinits`), which the
+  machine runs only when the constructor runs for a most derived object; the initialization of a base
+  class subobject of a class with a virtual base class is marked `TExpr.asBase`, under which a
+  constructor runs as a base class subobject's (without `vinits`) and zero-initialization reaches only
+  the non-virtual part ([dcl.init.general]/6); a delegating constructor (`TFun.delegates`) runs its target
+  in its own mode. An implicitly defined default constructor performed in place (`dmiInits`) lists the
+  virtual base class subobjects only for a most derived object. A plan of destruction lists the base class
+  subobjects destroyed as such (`DtorPlan.subParts`) and the virtual base class subobjects
+  (`DtorPlan.vparts`), destroyed only for a most derived object.
 - **[D]** The implicitly defined special member functions are members of their class, so the
   constructors and assignment operators they call for its subobjects are accessed from the class
   ([class.access.base]/5); aggregate initialization accesses them from where it is
@@ -1916,7 +2007,29 @@ event's bases in `formal/Cxx/Sema/Lookup.lean`; `formal/Cxx/Sema/Access.lean`; `
   constructor of a subobject of class type, the base class subobject included, is not a usable
   candidate: none, ambiguous, deleted or inaccessible ([class.default.ctor]/2); likewise the copy
   constructor ([class.copy.ctor]/10) and the copy and move assignment operators
-  ([class.copy.assign]/7) for the subobject's copy constructor and assignment operator.
+  ([class.copy.assign]/7) for the subobject's copy constructor and assignment operator. The subobjects
+  of the default and copy constructors and of the destructor are the potentially constructed ones
+  ([special]/7), the virtual base classes, direct and indirect, included (`ill-vb-deleted-default.cpp`:
+  a defaulted default constructor is deleted though an intermediate class initializes the virtual base
+  itself); those of the assignment operators are the direct base classes and members (/7). Nothing is
+  trivial with a virtual base class ([class.default.ctor]/3, [class.copy.ctor]/12, [class.copy.assign]/9),
+  a class with one is not an aggregate ([dcl.init.aggr]/1, also for an indirect one) nor standard-layout
+  ([class.prop]/2), and value-initialization zero-initializes the object, its virtual base class
+  subobjects included, then runs the implicit default constructor. The implicit copy constructor copies
+  the virtual base class subobjects first, once, from the corresponding ones of its parameter
+  ([class.copy.ctor]/15).
+- **[I]** Policy ([class.copy.assign]/12, unspecified whether a virtual base class subobject is assigned
+  more than once; `Policy.vbaseAssign`, `--vbase-assign each|once` of both tools): `each` (the default,
+  as Clang and GCC do): each implicitly-defined assignment operator assigns its direct base classes,
+  virtual ones included, by their assignment operators, so the subobject is assigned once by each direct
+  base class that has it as a virtual base class, and by the class's own virtual base-specifier;
+  `once`: the implicitly-defined assignment operator of the class of the object assigned assigns each of
+  its virtual base class subobjects once, first, in the order of their initialization
+  (`TFun.vbody`), and its base classes', called for base class subobjects (`TExpr.asBase`), do not; a
+  user-provided assignment operator does what it says either way. The second rule of /12 (the move of a
+  virtual base class assigned by a later direct base's move assignment may see a moved-from value) needs
+  nothing: both choices assign as written. `vb-assign-policy.cpp` observes it, under both choices in
+  `tests/run/agreement.sh`.
 - **[I]** [class.protected]/1 for constructors and assignment operators, whose object expression the
   draft does not name: a constructor call has the object it constructs as its object, and the base
   class subobject that a constructor or an implicitly defined special member function of the
@@ -1970,8 +2083,27 @@ event's bases in `formal/Cxx/Sema/Lookup.lean`; `formal/Cxx/Sema/Access.lean`; `
   undefined, which the machine checks on the subobject path: the pointer's path ends with the recorded
   one and the rest designates an object of the derived class (`ub-mb-downcast-sibling.cpp`: the A of
   D's Y cast to X*). In this draft such a cast of a pointer to an object outside its
-  lifetime is not undefined ([basic.life]/7 lists only conversions to virtual base classes), and
-  neither is binding a reference to its non-virtual base (/8), so the machine does neither check.
+  lifetime is not undefined ([basic.life]/7 lists only conversions to transitively virtual base
+  classes), and neither is binding a reference to its non-virtual base (/8), so the machine does neither
+  check. A cast from a virtual base class, or a base class of one (a transitively virtual base class,
+  [class.mi]/4), to a derived class is ill-formed ([expr.static.cast]/2, /10; `View.transitivelyVirtual`),
+  and so is one in C-style notation, which [expr.cast]/4 allows only from a non-virtual base class.
+- **[D]** Conversions to a virtual base class or a base class of one (pointers [conv.ptr]/3, references
+  [dcl.init.ref]/5, copies, member access): semantic analysis records the path of base-specifiers as for
+  any base, through the place of the virtual base-specifier; the machine takes that step to the shared
+  subobject of the most derived object (`Layouts.canon`, [I] above), the role the Itanium vbase offset in
+  the virtual table plays, after checking the record of the dynamic type of the subobject it converts
+  from (`checkVirtual`): undefined if it has none, outside its lifetime and not under construction or
+  destruction ([conv.ptr]/3, [basic.life]/7 for a pointer, /8 for a glvalue, `ub-vb-convert-dead.cpp`).
+  For a pointer conversion it also checks the object's base class subobjects derived from the target:
+  undefined if one records the construction of a class derived from it begun, its own constructor not
+  yet ([class.cdtor]/3, its example: `E() : D(this)` converting E* to A* while D is not constructed,
+  `ub-vb-cdtor-convert.cpp`).
+- **[D]** Not detected: [class.cdtor]/3 where the records do not say it (a base class subobject whose
+  destruction has completed while a derived class's has not, its record being ended; a glvalue conversion,
+  checked on the subobject of each step only), and [conv.ptr]/3's "does not point to an object whose type
+  is similar to `D`" beyond the type check every conversion makes (MODEL 9.1's construction states would
+  give both).
 - **[I]** [conv.ptr]/3 defines the result for a pointer to an object of the derived class: the machine
   stops at a limit for a pointer past the end of an object, and reports undefined behavior, as the
   draft defines no result ([defns.undefined]), for a pointer to an object of another type, which only
@@ -1993,9 +2125,12 @@ event's bases in `formal/Cxx/Sema/Lookup.lean`; `formal/Cxx/Sema/Access.lean`; `
   operand evaluated (/7), a glvalue by the copy constructor; before S4 its cells were copied
   without running a user-provided copy constructor.
 - **[I]** Not accepted yet: casts to a
-  reference type other than downcasts of lvalues and direct bindings, virtual base classes,
-  using-declarations, and conversions of pointers to members between a base and
-  a derived class ([conv.mem]/2).
+  reference type other than downcasts of lvalues and direct bindings, using-declarations, conversions of
+  pointers to members between a base and a derived class ([conv.mem]/2), and virtual functions in a class
+  with a virtual base class (any class of the hierarchy declaring one, `later-vb-*.cpp`): final
+  overriders through shared subobjects ([class.virtual]/2, its ill-formed case of two) and the `this`
+  adjustments through them. The virtual table pointer a virtual base class alone needs is laid out, and
+  its record of the dynamic type is set and read, as for a polymorphic class.
 
 Virtual functions (S14 with single inheritance, S15 with several base classes; `virtSpecifiers`, `pureSpecifier` and `memberSpec` in
 `formal/Cxx/Syntax/Parser.lean`; `Virtual`, `overriderTable`, `withDynamic`, `FinalOverrider` and the
@@ -2045,7 +2180,9 @@ overriding in `elabClass`, `formal/Cxx/Sema/Elab.lean`; `classLayout` in `formal
   final overrider in that base, so the B and C subobjects of the [class.virtual]/2 example (`D : B, C`
   with `C::f` overriding `A::f`) have A::f and C::f. Each entry records the path from the class to the
   final overrider's subobject (`this`) and for a covariant return type the conversion of the result.
-  Without virtual bases no subobject has more than one final overrider, so the ill-formed case of /2
+  Without virtual bases (and a class with a virtual base class and a virtual function is not in the
+  reference yet, so this covers every polymorphic class the subset accepts) no subobject has more than one
+  final overrider, so the ill-formed case of /2
   does not arise (an argument, not a proof): a non-virtual base class subobject S is reached from the
   most derived class by one path ([class.mi]/4), the classes on it each derived from the next; a
   function of a class X overrides a virtual function of S's class only if X is derived from it, and the
@@ -2152,8 +2289,8 @@ overriding in `elabClass`, `formal/Cxx/Sema/Elab.lean`; `classLayout` in `formal
   to a base class subobject of the complete object that is neither it nor one of its bases), whose
   record holds its own completed class; and [class.cdtor]/3's conversion to a base whose construction
   has not started.
-- **[I]** Not accepted yet: virtual inheritance (with it the ambiguous final overriders of /2 and
-  [class.cdtor]/3's virtual case), a virtual assignment operator, `virtual` after a type specifier,
+- **[I]** Not accepted yet: virtual functions with virtual base classes (with them the ambiguous final
+  overriders of /2), a virtual assignment operator, `virtual` after a type specifier,
   `dynamic_cast` and `typeid`, delete-expressions and explicit destructor calls (through which a virtual
   destructor would be called virtually), pointers to member functions.
 

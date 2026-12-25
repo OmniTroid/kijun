@@ -71,11 +71,20 @@ DESIGN.md, build order).
   class, one entry per base class subobject with the path of `this`, virtual calls by the dynamic type
   recorded in each subobject that has its own virtual table pointer, also during construction and destruction
   ([class.cdtor]/4), virtual destructors, pure virtual functions and abstract classes, and covariant
-  return types).
+  return types; and virtual base classes: `virtual` base-specifiers, one subobject per virtual base
+  class shared by the subobjects that have it, identified in lookup sets and access by the virtual base
+  class and a non-virtual path (`Access.Sub`; dominance [class.member.lookup]/9, [class.paths]/1),
+  construction and destruction by the most derived class (mem-initializers of virtual bases ignored
+  elsewhere, constructors in complete-object and base-subobject modes recorded in the tree:
+  `TFun.vinits`, `TExpr.asBase`, `DtorPlan.vparts`), the potentially constructed subobjects of the
+  special members, the Itanium layout of virtual bases (nvsize, primary and indirect primary nearly
+  empty bases), and conversions to them by the most derived object's subobject, checked against the
+  record of the dynamic type ([conv.ptr]/3, [basic.life]/7, /8, part of [class.cdtor]/3); virtual
+  functions in a class with a virtual base class stop as not in the reference yet).
   `tests/run/run.py` checks each
   program's result against its expectation and against binaries built by the
   compilers.
-- Record layout for the subset (Itanium, bit-fields and base classes included) is in
+- Record layout for the subset (Itanium, bit-fields and base classes, virtual ones included) is in
   `formal/Cxx/Sema/Types.lean`, mirrored at the top of `src/lang/sema.cpp`; the
   machine uses it for the cells of subobjects, for pointer comparison, and for the
   width and memory location of bit-fields.
@@ -152,7 +161,10 @@ DESIGN.md, build order).
   into every node whose order is open; orders fixed by a rule are the node's own. The machine
   only follows the recorded order. `tests/run/run.py` and `agreement.sh` run every program under
   both orders; a program whose behaviour differs declares the second with `// expect rtl:`.
-  The policy also says when a parameter is destroyed ([expr.call]/7), recorded per parameter.
+  The policy also says when a parameter is destroyed ([expr.call]/7), recorded per parameter, and
+  whether an implicit assignment assigns a shared virtual base class subobject once per direct base
+  class (`each`, as Clang and GCC) or once (`--vbase-assign each|once`, [class.copy.assign]/12),
+  decided where the implicit assignment operators are defined.
 - Semantic analysis, not the machine, decides temporaries (discarded-value expressions are
   materialized, [expr.context]/2), each class's plan of destruction (`DtorPlan`,
   [class.dtor]/13) and `main`'s final `return 0`. What the machine still decides is listed in
@@ -201,11 +213,12 @@ DESIGN.md, build order).
   record of the subobject called on, finds that subobject's entry and runs its final overrider,
   detecting [basic.life]/7, [class.base.init]/18 (for polymorphic classes), [class.cdtor]/4 and
   [class.abstract]/6. `Formal/Virtual.lean` proves the table's and the steps' cheap properties.
-- Next: virtual base classes, reference first, then C++ (layout, construction by the most derived class
-  [class.base.init]/15, [conv.ptr]/3's undefined case, [class.virtual]/2's ambiguous final overriders,
-  [class.member.lookup]/6 with shared subobjects, where subobject sets must identify shared
-  subobjects instead of paths), then [conv.mem]/2 with S13's member-pointer paths and their comparison
-  revisited. Open from S12: member function calls in the class's own definition (`E.f()`, `C::f()`),
-  which need the member functions' records at their point of declaration. Open from S14:
-  [class.base.init]/18 for classes that are not polymorphic, which needs construction states (MODEL
-  9.1).
+- Next: virtual functions with virtual base classes, reference first, then C++ (S16 item 8: final
+  overriders per subobject with shared subobjects and [class.virtual]/2's ill-formed case of two, `this`
+  adjustments and covariant returns through the record, the records of the virtual bases during
+  construction and destruction for [class.cdtor]/4); then [conv.mem]/2 with S13's member-pointer paths and
+  their comparison revisited; construction states (MODEL 9.1: [class.base.init]/18 for classes that are
+  not polymorphic, the sibling case of [class.cdtor]/4, the rest of [class.cdtor]/3); member function
+  calls in the class's own definition (S12, `E.f()`, `C::f()`); then S14's list (`dynamic_cast` and
+  `typeid`, delete-expressions, a virtual assignment operator, pointers to member functions,
+  `sizeof(T())`).
