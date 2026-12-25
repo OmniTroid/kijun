@@ -8,7 +8,7 @@ by the policy when each parameter is destroyed ([expr.call]/7, `paramAtEnd`). Mi
 
 The constructs whose order is open, each a node with a `Seq` that elaboration leaves `unset`:
 - the operands of the arithmetic, comparison and pointer operators (`arith`, `cmp`, `farith`,
-  `fcmp`, `ptrAdd`, `ptrDiff`, `ptrCmp`): unsequenced ([intro.execution]/10);
+  `fcmp`, `ptrAdd`, `ptrDiff`, `ptrCmp`, `memPtrCmp`): unsequenced ([intro.execution]/10);
 - the initializations of the parameters of a call (`call`, `mcall`, and `ctor` for a
   parenthesized expression-list or a single initializer): indeterminately sequenced
   ([expr.call]/8, [intro.execution]/14).
@@ -41,7 +41,7 @@ def expr (o : Seq) : Nat → TExpr → TExpr
   | f + 1, e =>
     let go := expr o f
     match e with
-    | .intLit .. | .floatLit .. | .strLit .. | .nullPtr | .var .. | .old | .rhs | .thisPtr | .zero _ => e
+    | .intLit .. | .floatLit .. | .strLit .. | .nullPtr | .memPtr _ | .var .. | .old | .rhs | .thisPtr | .zero _ => e
     | .load t a => .load t (go a)
     | .decay a => .decay (go a)
     | .intConv b a => .intConv b (go a)
@@ -56,6 +56,7 @@ def expr (o : Seq) : Nat → TExpr → TExpr
     | .ptrAdd t sub x y s => .ptrAdd t sub (go x) (go y) (fix o s)
     | .ptrDiff x y s => .ptrDiff (go x) (go y) (fix o s)
     | .ptrCmp op x y s => .ptrCmp op (go x) (go y) (fix o s)
+    | .memPtrCmp ne n x y s => .memPtrCmp ne n (go x) (go y) (fix o s)
     | .neg b a => .neg b (go a)
     | .bitNot b a => .bitNot b (go a)
     | .logNot a => .logNot (go a)

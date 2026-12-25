@@ -22,6 +22,9 @@ inductive Val where
   /-- A prvalue of class type: the values of its cells in order, `none` where an unsigned
   char member carries an erroneous value ([basic.indet]/2). -/
   | obj : List (Option Val) → Val
+  /-- A pointer to data member value: the path of the subobject it selects in an object of its
+  class, or `none`, the null member pointer value (`TExpr.memPtr`, MODEL.md 14). -/
+  | memPtr : Option (List Nat) → Val
 
 /-- An lvalue: an object, by allocation and path. -/
 structure Loc where
@@ -78,7 +81,7 @@ def tick : M Unit := do
 
 def zeroOf : Ty → Val
   | .ptr .. | .ref .. => .ptr .null
-  | .memPtr .. => .int (-1)       -- the null member pointer value ([dcl.init.general]/5)
+  | .memPtr .. => .memPtr none    -- the null member pointer value ([dcl.init.general]/5)
   | .basic .nullptrT => .ptr .null
   | _ => .int 0
 
@@ -224,7 +227,7 @@ def checkActive (l : Loc) (read : Bool := true) : M Unit := do
 
 /-- Begin the lifetime of member `k` of the union object at `pre`, if it is not active: its
 storage holds an object of the member's type without a value, and the member active before, if
-any, is no longer within its lifetime ([basic.life]/1, [class.union.general]/6). -/
+any, is no longer within its lifetime ([basic.life]/2, [class.union.general]/5). -/
 def setActive (alloc : Nat) (pre : List Nat) (k : Nat) : M Unit := do
   let a ← liveAlloc alloc
   let L := (← get).layouts
@@ -574,6 +577,11 @@ def asInt (v : Val) : M Int :=
   | .int i => pure i
   | _ => stop (.internal "integer expected")
 
+def asMemPtr (v : Val) : M (Option (List Nat)) :=
+  match v with
+  | .memPtr p => pure p
+  | _ => stop (.internal "pointer to member expected")
+
 def asPtr (v : Val) : M Ptr :=
   match v with
   | .ptr p => pure p
@@ -707,7 +715,7 @@ def evalL (fuel : Nat) (c : Ctx) (e : TExpr) : M Loc :=
       modify fun s => { s with temps := a :: s.temps }
       pure { alloc := a, path := [] }
     | .activate ds x => do
-      -- [class.union.general]/6: after the value computation of the operands and before the
+      -- [class.union.general]/5: after the value computation of the operands and before the
       -- assignment, the union members the left operand nominates are created where they are
       -- not active, the outermost first
       let loc ← evalL fuel c x
@@ -733,13 +741,16 @@ def evalL (fuel : Nat) (c : Ctx) (e : TExpr) : M Loc :=
     | .memAccess cls obj mp => do
       -- [expr.mptr.oper]/4: E1 is sequenced before E2
       let loc ← evalL fuel c obj
-      let k ← asInt (← evalR fuel c mp)
+      let mp ← asMemPtr (← evalR fuel c mp)
       let a ← liveAlloc loc.alloc
       -- /4: an object of another type; /6: the null member pointer value
       if (← get).layouts.typeAt a.ty loc.path != .classT cls then
         ub "[expr.mptr.oper]/4" "a pointer to member applied to an object of another type"
-      else if k < 0 then ub "[expr.mptr.oper]/6" "a pointer to member that is the null member pointer value"
-      else pure { loc with path := loc.path ++ [k.toNat] }
+      else match mp with
+        | none => ub "[expr.mptr.oper]/6" "a pointer to member that is the null member pointer value"
+        -- the subobject the value's path selects: for a member of an anonymous union member, through
+        -- that union, whose active member an access checks as for `E1.E2`
+        | some path => pure { loc with path := loc.path ++ path }
     | .assign ty l r => do
       -- [expr.assign]/1: the right operand is sequenced before the left operand
       let v ← match ty, r with
@@ -820,6 +831,11 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
     | .intLit _ v => pure (.int v)
     | .floatLit _ v => pure (.int (Int.ofNat v))
     | .nullPtr => pure (.ptr .null)
+    | .memPtr p => pure (.memPtr p)
+    -- [expr.eq]/5: the comparison semantic analysis chose (`memPtrEq`)
+    | .memPtrCmp ne n a b o => do
+      let (x, y) ← unsequenced o (do asMemPtr (← evalR fuel c a)) (do asMemPtr (← evalR fuel c b))
+      pure (.int (if Elab.memPtrEq n x y != ne then 1 else 0))
     | .old => pure c.old
     | .rhs => pure c.rhs
     | .load ty l => do
@@ -1023,7 +1039,7 @@ def initSub (fuel : Nat) (c : Ctx) (loc : Loc) (e : TExpr) : M Unit :=
   | fuel + 1 => do
     let a ← getAlloc loc.alloc
     let L := (← get).layouts
-    -- initializing a member of a union begins its lifetime ([basic.life]/1, [dcl.init.aggr]/6)
+    -- initializing a member of a union begins its lifetime ([basic.life]/2, [dcl.init.aggr]/6)
     for (pre, k) in unionSteps L a.ty [] loc.path do setActive loc.alloc pre k
     match L.typeAt a.ty loc.path with
     | .classT _ => evalInto fuel c e loc

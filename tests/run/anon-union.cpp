@@ -1,5 +1,5 @@
 // expect: exit 255
-// [class.union.anon]/1, /4, [dcl.init.aggr]/5, /6, [class.union.general]/6: anonymous union members
+// [class.union.anon]/1, /4, [dcl.init.aggr]/5, /6, [class.union.general]/5: anonymous union members
 // of a class and anonymous union variables of a block
 struct S {
   int tag;

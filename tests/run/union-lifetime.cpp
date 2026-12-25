@@ -1,5 +1,5 @@
 // expect: exit 15
-// [class.union.general]/6 (its example): an assignment through member accesses creates the union
+// [class.union.general]/5 (its example): an assignment through member accesses creates the union
 // members it nominates; [class.union.general]/3, [basic.compound]/4: members share the address
 union A { int x; int y[4]; };
 struct B { A a; };

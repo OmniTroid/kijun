@@ -75,6 +75,16 @@ inductive TExpr where
   | index : Ty → Bool → TExpr → TExpr → TExpr
   | ptrDiff : TExpr → TExpr → Seq → TExpr
   | ptrCmp : CmpOp → TExpr → TExpr → Seq → TExpr
+  /-- A pointer to data member value ([basic.compound]/3, MODEL.md 14): the path of the subobject it
+  selects in an object of its class, `[k]` for the member `k` and `[k, j]` for the member `j` of the
+  anonymous union member `k` ([class.mem.general]/3), or `none` for the null member pointer value
+  ([conv.mem]/1). -/
+  | memPtr : Option (List Nat) → TExpr
+  /-- `==` (`ne` false) or `!=` of two pointers to data members of one class ([expr.eq]/5): equal if
+  both are null, unequal if one is, and otherwise equal if the first `n` steps of their paths are,
+  `n` being what semantic analysis decided from the class: 0 for a union, all of whose members
+  compare equal, 1 for another class, where the members of one anonymous union member do. -/
+  | memPtrCmp : Bool → Nat → TExpr → TExpr → Seq → TExpr
   | logAnd : TExpr → TExpr → TExpr
   | logOr : TExpr → TExpr → TExpr
   /-- Conditional: is the result an lvalue?, operands. [expr.cond] -/
@@ -111,9 +121,8 @@ inductive TExpr where
   | build : Ty → List (List Nat × TExpr) → TExpr
   /-- `static_cast` from a pointer to void to a pointer to the type ([expr.static.cast]/12). -/
   | fromVoid : Ty → TExpr → TExpr
-  /-- `E1.*E2` for a pointer to data member of class `cls`: the member of the object that
-  the member pointer value, its index, selects ([expr.mptr.oper]/2). A null member pointer
-  value is -1. -/
+  /-- `E1.*E2` for a pointer to data member of class `cls`: the subobject of the object that the
+  member pointer value, its path, selects ([expr.mptr.oper]/2). -/
   | memAccess : ClassId → TExpr → TExpr → TExpr
   /-- The value of `this` in a member function, [expr.prim.this]. -/
   | thisPtr : TExpr
@@ -134,7 +143,7 @@ inductive TExpr where
   [intro.execution]/14), as written for a braced-init-list ([dcl.init.list]/4). -/
   | ctor : ClassId → Lookup.FunId → List TExpr → Seq → TExpr
   /-- The left operand of an assignment that may begin the lifetime of union members
-  ([class.union.general]/6): the lvalue, then, for each union member it nominates (at these
+  ([class.union.general]/5): the lvalue, then, for each union member it nominates (at these
   distances from the end of its path) that is not active, an object of its type created without
   initialization, ending the lifetime of the member active before. -/
   | activate : List Nat → TExpr → TExpr
@@ -632,6 +641,17 @@ class-head and past its `complete` event at its closing brace. -/
 def Env.beingDefined (env : Env) (id : ClassId) : Bool :=
   ((Lookup.clsAt env.log env.point id).bind (·.defn)).isSome && !env.classComplete id
 
+/-- [expr.eq]/5: how many leading steps of the paths of two pointers to data members of class `c`
+that are not null decide their equality (`TExpr.memPtrCmp`). Pointers to (possibly different)
+members of the same union compare equal: for a union, every member pointer value of type `T c::*`
+selects a member of `c` ([conv.mem]/2 does not apply to unions, which have no base class), so none;
+for another class, the first, the member of `c` itself ([class.mem.general]/3), since the members of
+one of its anonymous union members, paths `[k, j]`, are members of the same union, and two members
+of the class that are not are distinct members of the same most derived object. The class-key is the
+log's, so this holds in the class's own definition too. -/
+def Env.memPtrDepth (env : Env) (c : ClassId) : Nat :=
+  if ((Lookup.clsAt env.log env.point c).map (·.isUnion)).getD false then 0 else 1
+
 /-- An enumeration, if it is complete here ([dcl.enum]/6), with what analysis recorded of it. -/
 def Env.enum? (env : Env) (id : EnumId) : Option EnumInfo :=
   if env.enumComplete id then env.enums.find? (·.id == id) else none
@@ -1054,7 +1074,7 @@ def toBool (env : Env) (r : R) : Except Err TExpr :=
     else err env "a condition must be convertible to bool"
   | .ptr _ _ => .ok (.ptrToBool r.e)
   -- [conv.bool]: the null member pointer value is false
-  | .memPtr .. => .ok (.cmp .ne .long r.e (.intLit .long (-1)) .unset)
+  | .memPtr .. => .ok (.memPtrCmp true 0 r.e (.memPtr none) .unset)
   | _ => err env "a condition must be convertible to bool"
 
 /-- Whether a pointer to `from` converts implicitly to a pointer to `to`: the same type
@@ -1343,9 +1363,9 @@ def convertStd (env : Env) (to : Ty) (r : R) : Except Err TExpr :=
   | .memPtr tcl tc tt, .memPtr fcl fc ft =>
     if tcl == fcl && tt == ft && (tc || !fc) then .ok r'.e
     else err env s!"cannot convert {r'.ty.describe} to {to.describe}"
-  | .memPtr .., .basic .nullptrT => .ok (.intLit .long (-1))
+  | .memPtr .., .basic .nullptrT => .ok (.memPtr none)
   | .memPtr .., .basic _ =>
-    if r.zeroLit then .ok (.intLit .long (-1))
+    if r.zeroLit then .ok (.memPtr none)
     else err env s!"cannot convert {r'.ty.describe} to {to.describe}"
   | .ptr _ _, .basic _ =>
     if r.zeroLit then .ok .nullPtr                                  -- [conv.ptr]/1
@@ -1520,14 +1540,14 @@ def convertDirect (env : Env) (to : Ty) (r : R) : Except Err TExpr :=
 
 
 /-- Whether an object of the type can be created by an assignment to a union member
-([class.union.general]/6): not of class or array type, of a class type with a trivial default
+([class.union.general]/5): not of class or array type, of a class type with a trivial default
 constructor that is not deleted, or an array of such. -/
 def Env.implicitLifetime (env : Env) : Ty → Bool
   | .array _ e _ => env.implicitLifetime e
   | .classT id => ((env.cls? id).map (·.trivialDefault)).getD false
   | _ => true
 
-/-- [class.union.general]/6: the union members `S(E)` contains for the lvalue `e`, as distances
+/-- [class.union.general]/5: the union members `S(E)` contains for the lvalue `e`, as distances
 from the end of the path of the object it designates: a member access `A.B` adds `A.B` if `B`
 is a union member whose type allows it, and `S(A)`; a built-in subscript of an array `A` gives
 `S(A)`; any other expression nothing. -/
@@ -1626,7 +1646,7 @@ def selectAssign (env : Env) (ci : ClassInfo) (obj : R) (arg : Arg) : Except Err
     let oe := if obj.cat == .prvalue then TExpr.temp xt obj.e else obj.e
     if a.inlined then
       -- trivial ([class.copy.assign]/9): the machine copies the cells of the argument; it may
-      -- begin the lifetime of union members ([class.union.general]/6)
+      -- begin the lifetime of union members ([class.union.general]/5)
       pure (.ok (a, { e := .assign xt (activateL env oe) (.load xt (.deref v)), ty := xt, cat := .lvalue }))
     else
       let call := TExpr.mcall ci.id a.fn oe [v] true .unset
@@ -1673,21 +1693,24 @@ def binaryOp (env : Env) (op : String) (l r : R) : Except Err R := do
   let r := promoteEnum env (bitPromote env r)
   let ptrdiff : Basic := t.sizeT.toSigned |> fun
     | .long => Basic.long | .llong => .llong | _ => .int
-  -- [expr.eq]/5: pointers to members of one class and type, or one and a null pointer
-  -- constant; there is no relational comparison of pointers to members ([expr.rel]/2)
+  -- [expr.eq]/5: pointers to members of one class and type, whose composite pointer type the
+  -- qualification conversions give ([expr.type]/5), or one and a null pointer constant
+  -- ([conv.mem]/1); there is no relational comparison of pointers to members ([expr.rel]/2).
+  -- Which comparison applies is decided here, from the class (`Env.memPtrDepth`)
   let memNull (x : R) : Bool := x.ty == .basic .nullptrT || x.zeroLit
+  let ne := op == "!="
   match l.ty, r.ty with
-  | .memPtr _ lcl lt, .memPtr _ rcl rt =>
-    if lcl == rcl && lt == rt && (op == "==" || op == "!=") then
-      return prInt .bool (.cmp ((cmpOp op).getD .eq) .long l.e r.e .unset)
+  | .memPtr lc _ lt, .memPtr rc _ rt =>
+    if lc == rc && lt == rt && (op == "==" || op == "!=") then
+      return prInt .bool (.memPtrCmp ne (env.memPtrDepth lc) l.e r.e .unset)
     else return ← err env s!"invalid operands to '{op}'"
-  | .memPtr .., _ =>
+  | .memPtr lc .., _ =>
     if memNull r && (op == "==" || op == "!=") then
-      return prInt .bool (.cmp ((cmpOp op).getD .eq) .long l.e (.intLit .long (-1)) .unset)
+      return prInt .bool (.memPtrCmp ne (env.memPtrDepth lc) l.e (.memPtr none) .unset)
     else return ← err env s!"invalid operands to '{op}'"
-  | _, .memPtr .. =>
+  | _, .memPtr rc .. =>
     if memNull l && (op == "==" || op == "!=") then
-      return prInt .bool (.cmp ((cmpOp op).getD .eq) .long (.intLit .long (-1)) r.e .unset)
+      return prInt .bool (.memPtrCmp ne (env.memPtrDepth rc) (.memPtr none) r.e .unset)
     else return ← err env s!"invalid operands to '{op}'"
   | _, _ => pure ()
   match l.ty, r.ty with
@@ -1773,6 +1796,14 @@ def constCell : Ty → List (List Nat × Int) → List Nat → List Nat → Opti
   | _, inits, [], done => some ((inits.lookup done.reverse).getD 0)
   | _, _, _ :: _, _ => none
 
+/-- [expr.eq]/5: whether two pointer to data member values compare equal, by the first `n` steps of
+their paths (`TExpr.memPtrCmp`, `Env.memPtrDepth`): two null member pointer values compare equal,
+a null one and another unequal. -/
+def memPtrEq (n : Nat) : Option (List Nat) → Option (List Nat) → Bool
+  | none, none => true
+  | some p, some q => p.take n == q.take n
+  | _, _ => false
+
 mutual
 /-- The value of an integral constant expression, if it is one ([expr.const.core]): no
 variable other than a const one with a constant initializer, and no undefined operation. -/
@@ -1841,6 +1872,22 @@ def constEval (t : Target) (consts : Consts) : TExpr → Option Int
   | .comma a b => do
     let _ ← constEval t consts a
     constEval t consts b
+  | .memPtrCmp ne n a b _ => do
+    let x ← constMemPtr t consts a
+    let y ← constMemPtr t consts b
+    pure (if memPtrEq n x y != ne then 1 else 0)
+  | _ => none
+/-- The value of a constant expression of pointer to data member type: a member pointer value,
+chosen by a conditional or a comma's right operand. -/
+def constMemPtr (t : Target) (consts : Consts) : TExpr → Option (Option (List Nat))
+  | .memPtr p => some p
+  | .cond false c a b => do
+    let x ← constEval t consts c
+    if x != 0 then constMemPtr t consts a else constMemPtr t consts b
+  | .comma (.var ..) b => constMemPtr t consts b
+  | .comma a b => do
+    let _ ← constEval t consts a
+    constMemPtr t consts b
   | _ => none
 /-- The variable and the path (innermost index first) of a subobject named by a variable
 and subscripts with constant indices; a comma's right operand, as `constEval` evaluates its left. -/
@@ -1945,7 +1992,7 @@ def initString (env : Env) (b : Basic) (n : Nat) (path : List Nat) (s : Lex.StrL
 def zeroValue (env : Env) : Ty → TExpr
   | .basic b => if b.isFloating then .floatLit b 0 else if b == .nullptrT then .nullPtr else .intLit b 0
   | .enumT id => .intLit (((env.enum? id).map (·.underlying)).getD .int) 0
-  | .memPtr .. => .intLit .long (-1)
+  | .memPtr .. => .memPtr none
   | _ => .nullPtr
 
 def isDesig : Init → Bool
@@ -2224,11 +2271,13 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
       -- for a static member it is a pointer to the variable
       if mf.ent.any (·.global) then elabExpr fuel env (.unary "&" (.memberName id m true)) else
       match mf.ent.bind (·.field) with
-      | some (_, some _) => err env "a pointer to a member of an anonymous union is not in the reference yet"
       | none =>
         if mf.ent.any (·.method) then err env "a pointer to member function is not in the reference yet"
         else err env s!"no member named '{m}'"
-      | some (k, none) =>
+      -- a member of an anonymous union member `k` is a direct member of the class
+      -- ([class.mem.general]/3), its member `j`, with the access of that member's
+      -- member-declaration ([class.union.anon]/1): the value selects the path `[k, j]`
+      | some (k, j) =>
         let some v := mf.ent | err env "internal: the member"
         -- [class.access.base]/5; [class.protected]/1: for a protected member the
         -- nested-name-specifier designates a class through which access is granted
@@ -2238,7 +2287,7 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
           | .ref .. => err env "a pointer to a member of reference type"           -- [dcl.mptr]/4
           | t =>
             let c := match t with | .array .. => false | _ => v.const
-            pure { e := .intLit .long (Int.ofNat k), ty := .memPtr mf.decl c t, cat := .prvalue }
+            pure { e := .memPtr (some (k :: j.toList)), ty := .memPtr mf.decl c t, cat := .prvalue }
     | .memberName id m _ => do
       -- [class.qual]/1: lookup in the class the nested-name-specifier nominates, from the point where
       -- the name appears ([basic.lookup.qual.general]/3): in a class not complete there, a search
@@ -4426,11 +4475,11 @@ def caseValue (env : Env) (p : Basic) (e : Expr) : Except Err Int := do
     if p.represents env.target v then pure v
     else err env "the case value does not fit the type of the switch condition"
 
-/-- The member `k` of the object, of type `ty`, direct-initialized by a mem-initializer
-([class.base.init]/7) with an expression-list (`paren`) or a braced-init-list. The object
-is not zeroed first, so a value-initialization writes its zeros. -/
-def memberInit (env : Env) (k : Nat) (ty : Ty) (args : List Init) (paren : Bool) : Except Err Inits :=
-  let path := [k]
+/-- The subobject at `path` of the object, of type `ty`, direct-initialized by a mem-initializer
+([class.base.init]/7) with an expression-list (`paren`) or a braced-init-list: a member `[k]`, or the
+member `j` of the anonymous union member `k`, `[k, j]`, whose lifetime that initialization begins
+([basic.life]/2). The object is not zeroed first, so a value-initialization writes its zeros. -/
+def memberInit (env : Env) (path : List Nat) (ty : Ty) (args : List Init) (paren : Bool) : Except Err Inits :=
   let zeroed (inits : Inits) : Inits :=
     match inits with
     | [(p, _)] => if p == path then inits else (path, .zero ty) :: inits
@@ -4469,6 +4518,13 @@ def memberInit (env : Env) (k : Nat) (ty : Ty) (args : List Init) (paren : Bool)
       | [.expr e] => do pure [(path, ← convertDirect env ty (← elabExpr 100000 env e))]
       | _ => err env "a scalar is initialized from one expression"
 
+/-- [class.base.init]/10: whether the members `a` and `b` a ctor-initializer of a class designates
+(`(k, none)` the member `k`, `(k, some j)` the member `j` of the anonymous union member `k`) are two
+different non-static data members of one union: of the class itself if it is a union (`isUnion`),
+or of one of its anonymous union members. -/
+def oneUnion (isUnion : Bool) (a b : Nat × Option Nat) : Bool :=
+  a != b && (isUnion || (a.1 == b.1 && a.2.isSome))
+
 /-- A constructor's initializations of its object before its body ([class.base.init]): by a
 target constructor if it delegates (/6), else member by member in declaration order (/15),
 by its mem-initializer, else its default member initializer, else default-initialization
@@ -4482,14 +4538,11 @@ def ctorInitsOf (env : Env) (ci : ClassInfo) (mis : List MemInit) : Except Err I
     | _, _ => false
   -- /2: a mem-initializer-id that is not a type names the entity of the declarations its lookup
   -- found (`MemInit.ref`): a non-static data member of the class itself, its index among the
-  -- subobjects
-  let fieldOf (mi : MemInit) : Option Nat :=
+  -- subobjects, and for a member of an anonymous union member, a variant member of the class
+  -- ([class.union.anon]/1, /4; [class.mem.general]/3), its index in that union too
+  let fieldOf (mi : MemInit) : Option (Nat × Option Nat) :=
     if mi.ty.isSome then none
-    else (env.bound mi.ref).bind fun v =>
-      if v.memberOf == some ci.id then match v.field with
-        | some (k, none) => some k
-        | _ => none
-      else none
+    else (env.bound mi.ref).bind fun v => if v.memberOf == some ci.id then v.field else none
   match mis with
   | [mi] =>
     if named mi then
@@ -4514,23 +4567,40 @@ def ctorInitsOf (env : Env) (ci : ClassInfo) (mis : List MemInit) : Except Err I
       if !isBase mi then return ← err env s!"'{mi.name}' is not a direct base class of the class"
       if (mis.filter isBase).length > 1 then return ← err env "the base class is initialized twice"
     | none =>
-      if (fieldOf mi).isNone then
-        -- [class.union.anon]/1: a member of an anonymous union member is a variant member of the
-        -- class, which a mem-initializer can initialize
-        if (env.bound mi.ref).any (fun v => v.memberOf == some ci.id && (v.field.bind (·.2)).isSome) then
-          return ← err env s!"a mem-initializer for the member '{mi.name}' of an anonymous union is not in the reference yet"
-        return ← err env s!"'{mi.name}' is not a member of the class"
+      let some f := fieldOf mi | return ← err env s!"'{mi.name}' is not a member of the class"
       if (mis.filter fun o => o.ty.isNone && o.name == mi.name).length > 1 then
         return ← err env s!"the member '{mi.name}' is initialized twice"
+      if mis.any (fun o => (fieldOf o).any (oneUnion ci.isUnion f)) then
+        return ← err env "more than one member of the union is initialized"
+  let designated := mis.filterMap fieldOf
   ci.members.zipIdx.flatMapM fun (m, k) =>
-    match (if m.base then mis.find? isBase else mis.find? fun mi => fieldOf mi == some k) with
-    | some mi =>
+    -- the subobject a mem-initializer designates: the base class subobject, the member `k`, or the
+    -- member `j` of the anonymous union member `k`, which /15 initializes at the place of `k`
+    let found : Option (MemInit × List Nat) :=
+      if m.base then (mis.find? isBase).map (·, [k])
+      else mis.findSome? fun mi => (fieldOf mi).bind fun (k', j) => if k' == k then some (mi, k :: j.toList) else none
+    match found with
+    | some (mi, path) => do
       -- the base class subobject is initialized by this constructor of the derived class
       let sub := if m.base then ci.base.map fun (b, _) => (b, ci.id) else none
-      memberInit { env with line := mi.line, subobject := sub } k m.ty mi.init mi.paren
+      let ty ← match path, m.ty with
+        | [_, j], .classT u => match (env.cls? u).bind (·.members[j]?) with
+          | some um => pure um.ty
+          | none => err env "internal: the member of the anonymous union"
+        | _, _ => pure m.ty
+      memberInit { env with line := mi.line, subobject := sub } path ty mi.init mi.paren
     | none =>
+      -- /9: a variant member of a union, or an anonymous union member of it, is initialized from a
+      -- default member initializer only if no variant member of the union is designated; otherwise
+      -- no initialization is performed (the anonymous union member's own members as
+      -- `dmiInits.members` says)
+      if ci.isUnion then
+        if designated.isEmpty && (m.hasInit || m.anon) then dmiInits.memberDefault env 1000 ci [] k else pure []
+      else
       -- [dcl.init.general]/9: not a reference; /7: a const object of a type that is
-      -- const-default-constructible
+      -- const-default-constructible. An anonymous union member none of whose members is designated
+      -- is initialized as `dmiInits.members` says: its member with a default member initializer if
+      -- it has one (/9), else not at all
       match m.ty with
       | .ref .. => if m.hasInit then dmiInits.memberDefault env 1000 ci [] k
                    else err env s!"the reference member '{m.name}' is not initialized"
@@ -4577,7 +4647,7 @@ def elabStmt (fuel : Nat) (env : Env) : Stmt → Except Err (Env × TStmt)
     | .decl line ds => do
       let (env, ss) ← elabVars { env with line := line } line ds []
       -- [stmt.dcl]/2: a jump does not pass a declaration whose initialization is not vacuous
-      -- ([basic.life]/1): one with an initializer, or default-initialization that does something
+      -- ([basic.life]/2): one with an initializer, or default-initialization that does something
       let nonVacuous (s : TStmt) : Bool := match s with
         | .decl _ _ _ zero inits => zero || !inits.isEmpty
         | _ => true
@@ -4871,7 +4941,7 @@ def constInit (t : Target) (consts : Consts) : Nat → TExpr → Bool
     | .addr x | .decay x => constAddr fuel x
     | .build _ inits => inits.all (constInit t consts fuel ·.2)
     | .inThis _ x => constInit t consts fuel x
-    | e => (constEval t consts e).isSome
+    | e => (constEval t consts e).isSome || (constMemPtr t consts e).isSome
 
 def _root_.Cxx.TGlobal.classify (t : Target) (consts : Consts) (g : TGlobal) : TGlobal :=
   { g with constant := g.inits.all (constInit t consts 1000 ·.2) }
@@ -5068,7 +5138,7 @@ def _root_.Cxx.TExpr.kids : TExpr → List TExpr
   | .bitNot _ a | .logNot a | .deref a | .addr a | .enumConv _ _ a | .temp _ a | .member _ _ a
   | .fromVoid _ a | .inThis _ a | .activate _ a | .base _ a | .upcast _ _ a | .downcast _ _ a => [a]
   | .farith _ _ a b _ | .fcmp _ _ a b _ | .arith _ _ a b _ | .shift _ _ a b | .cmp _ _ a b _ | .ptrAdd _ _ a b _
-  | .index _ _ a b | .ptrDiff a b _ | .ptrCmp _ a b _ | .logAnd a b | .logOr a b | .assign _ a b
+  | .index _ _ a b | .ptrDiff a b _ | .ptrCmp _ a b _ | .memPtrCmp _ _ a b _ | .logAnd a b | .logOr a b | .assign _ a b
   | .comma a b | .memAccess _ a b | .postIncr _ a b => [a, b]
   | .cond _ a b c | .compound _ a b c => [a, b, c]
   | .call _ args _ | .ctor _ _ args _ => args

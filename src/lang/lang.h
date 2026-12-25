@@ -406,9 +406,18 @@ enum class TK : u8 {
   Build,
   // static_cast of the pointer to void `a` to a pointer to `value` ([expr.static.cast]/12).
   FromVoid,
-  // `a.*b` for a pointer to data member of class `cls`: the member whose index the member
-  // pointer value `b` is; the null member pointer value is -1 ([expr.mptr.oper]/2).
+  // `a.*b` for a pointer to data member of class `cls`: the subobject the path of the member
+  // pointer value `b` selects ([expr.mptr.oper]/2).
   MemAccess,
+  // A pointer to data member value (MemPtr in Elab.lean, MODEL.md 14): with `flag`, the path in
+  // `paths` from `argsFrom`, `argsN` steps, of the subobject it selects in an object of its class,
+  // [k] for the member k and [k, j] for the member j of the anonymous union member k
+  // ([class.mem.general]/3); without, the null member pointer value ([conv.mem]/1).
+  MemPtr,
+  // `a == b` (`op` Eq) or `a != b` (Ne) of two pointers to data members of one class
+  // ([expr.eq]/5): equal if both are null, unequal if one is, otherwise equal if the first `value`
+  // steps of their paths are, which semantic analysis decided from the class (memPtrDepth).
+  MemPtrCmp,
   // The value of `this` in a member function, [expr.prim.this].
   ThisPtr,
   // A call of the non-static member function `fn`, of class `cls`, for the object the glvalue
@@ -426,7 +435,7 @@ enum class TK : u8 {
   // the constructor runs on the result object ([class.ctor.general]/5).
   Ctor,
   // The left operand `a` of an assignment that may begin the lifetime of union members
-  // ([class.union.general]/6): for each distance in `args` from `argsFrom`, from the end of the
+  // ([class.union.general]/5): for each distance in `args` from `argsFrom`, from the end of the
   // path of the object `a` designates, the union member there is created if it is not active.
   Activate,
   // The base class subobject of the object of class `cls` the glvalue `a` designates, which need
@@ -473,7 +482,7 @@ struct Obj {
 
 struct TExpr {
   TK kind;
-  // FArith, FCmp, Arith, Cmp, PtrAdd, PtrDiff, PtrCmp: the order of the operands; Call, MCall,
+  // FArith, FCmp, Arith, Cmp, PtrAdd, PtrDiff, PtrCmp, MemPtrCmp: the order of the operands; Call, MCall,
   // Ctor: of the initializations of the parameters
   Seq seq;
   Basic basic;     // the operation's type, or the target of a conversion

@@ -1266,16 +1266,35 @@ struct Sema {
     if (isFloatTy(r.ty)) { out = toArith(Basic::Bool, basicOf(r.ty), r.e); return true; }
     if (isPtr(r.ty)) { out = un(TK::PtrToBool, r.e); return true; }
     // [conv.bool]: the null member pointer value is false
-    if (types[r.ty].kind == TyKind::MemPtr) { out = memCmp(CmpOp::Ne, r.e, memNull()); return true; }
+    if (types[r.ty].kind == TyKind::MemPtr) { out = memCmp(CmpOp::Ne, 0, r.e, memNull()); return true; }
     return err("a condition must be convertible to bool");
   }
-  u32 memNull() { return intLit(Basic::Long, ~0ull); }
-  u32 memCmp(CmpOp o, u32 a, u32 b) {
-    u32 e = bin(TK::Cmp, a, b);
-    prog.exprs[e].op = static_cast<u8>(o);
-    prog.exprs[e].basic = Basic::Long;
+  // The null member pointer value ([conv.mem]/1), and the member pointer value that selects `path`
+  // (TK::MemPtr).
+  u32 memNull() { return mk(TK::MemPtr); }
+  u32 memPtrTo(const Path& path) {
+    if (path.overflow) pathOverflow = true;
+    u32 e = mk(TK::MemPtr);
+    prog.exprs[e].flag = true;
+    prog.exprs[e].argsFrom = prog.paths.n;
+    prog.exprs[e].argsN = path.n;
+    for (u32 i = 0; i < path.n; i++) prog.paths.push(path.p[i]);
     return e;
   }
+  // [expr.eq]/5: the comparison of two member pointer values by the first `depth` steps of their
+  // paths (memPtrDepth).
+  u32 memCmp(CmpOp o, u32 depth, u32 a, u32 b) {
+    u32 e = bin(TK::MemPtrCmp, a, b);
+    prog.exprs[e].op = static_cast<u8>(o);
+    prog.exprs[e].value = depth;
+    return e;
+  }
+  // [expr.eq]/5: how many leading steps of the paths of two member pointer values of class `c` that
+  // are not null decide their equality: none for a union, all of whose members compare equal; the
+  // first, the member of `c` itself, for another class, the members of one of its anonymous union
+  // members being members of the same union (Env.memPtrDepth in Elab.lean). The class-key is the
+  // log's.
+  u32 memPtrDepth(ClassId c) const { return lk && lk->isUnion(c) ? 0 : 1; }
 
   // Whether a pointer converts implicitly to another pointer type: the same pointee with at
   // least the qualification ([conv.qual]), or to void ([conv.ptr]/2).
@@ -1843,7 +1862,7 @@ struct Sema {
     return good;
   }
   // Whether an object of the type can be created by an assignment to a union member
-  // ([class.union.general]/6): not of class or array type, of a class type with a trivial default
+  // ([class.union.general]/5): not of class or array type, of a class type with a trivial default
   // constructor that is not deleted, or an array of such (Env.implicitLifetime in Elab.lean).
   bool implicitLifetime(TypeId ty) const {
     while (isArray(ty)) ty = types[ty].inner;
@@ -1851,7 +1870,7 @@ struct Sema {
     const ClassInfo* c = clsOf(ty);
     return c && c->trivialDefault;
   }
-  // [class.union.general]/6: the union members S(E) contains for the lvalue `e`, as distances
+  // [class.union.general]/5: the union members S(E) contains for the lvalue `e`, as distances
   // from the end of the path of the object it designates (unionChain in Elab.lean).
   void unionChain(u32 e, u32 d, Vec<u32>& out, u32 fuel = 1000) const {
     if (fuel == 0) return;
@@ -2018,7 +2037,7 @@ struct Sema {
     }
     if (a.inlined) {
       // trivial ([class.copy.assign]/9): the machine copies the cells of the argument; it may
-      // begin the lifetime of union members ([class.union.general]/6)
+      // begin the lifetime of union members ([class.union.general]/5)
       u32 ld = typed(un(TK::Load, un(TK::Deref, v)), xt);
       out = R{typed(bin(TK::Assign, activateL(oe), ld), xt), xt, true, false, false};
       return true;
@@ -2142,8 +2161,10 @@ struct Sema {
   bool binaryOp(Str op, R l, R r, R& out) {
     l = rvalue(l);
     r = rvalue(r);
-    // [expr.eq]/5: pointers to members of one class and type, or one and a null pointer
-    // constant; there is no relational comparison of pointers to members ([expr.rel]/2)
+    // [expr.eq]/5: pointers to members of one class and type, whose composite pointer type the
+    // qualification conversions give ([expr.type]/5), or one and a null pointer constant
+    // ([conv.mem]/1); there is no relational comparison of pointers to members ([expr.rel]/2).
+    // Which comparison applies is decided here, from the class (memPtrDepth)
     {
       bool lm = types[l.ty].kind == TyKind::MemPtr, rm = types[r.ty].kind == TyKind::MemPtr;
       bool eq = op == Str("=="), ne = op == Str("!=");
@@ -2154,11 +2175,12 @@ struct Sema {
         if (lm && rm) {
           if (types[l.ty].cls != types[r.ty].cls || types[l.ty].inner != types[r.ty].inner)
             return err("invalid operands to a binary operator");
-          out = prInt(Basic::Bool, memCmp(o, l.e, r.e));
+          out = prInt(Basic::Bool, memCmp(o, memPtrDepth(types[l.ty].cls), l.e, r.e));
           return true;
         }
         if (lm ? !isNull(r) : !isNull(l)) return err("invalid operands to a binary operator");
-        out = prInt(Basic::Bool, lm ? memCmp(o, l.e, memNull()) : memCmp(o, memNull(), r.e));
+        u32 d = memPtrDepth(types[lm ? l.ty : r.ty].cls);
+        out = prInt(Basic::Bool, lm ? memCmp(o, d, l.e, memNull()) : memCmp(o, d, memNull(), r.e));
         return true;
       }
     }
@@ -2861,9 +2883,8 @@ struct Sema {
         if (ptrToMember) {
           const VarInfo& v = pm.ent;
           u32 k = pm.hasEnt ? v.field : NONE;
-          if (k == NONE || v.fieldIn != NONE) {
+          if (k == NONE) {
             if (pm.method()) return err("a pointer to member function is not in the reference yet");
-            if (k != NONE) return err("a pointer to a member of an anonymous union is not in the reference yet");
             return err("no member of that name");
           }
           // [class.access.base]/5; [class.protected]/1: for a protected member the
@@ -2872,7 +2893,12 @@ struct Sema {
           if (v.bit != NONE) return err("a pointer to a bit-field member");   // [expr.unary.op]/3
           if (types[v.ty].kind == TyKind::Ref) return err("a pointer to a member of reference type");  // [dcl.mptr]/4
           // [expr.unary.op]/3: of the class of which m is a member
-          r = R{intLit(Basic::Long, k), types.memPtr(pm.decl, !isArray(v.ty) && v.c, v.ty), false, false, false};
+          // a member of an anonymous union member k is a direct member of the class
+          // ([class.mem.general]/3), its member fieldIn, with the access of that member's
+          // member-declaration ([class.union.anon]/1): the value selects the path [k, fieldIn]
+          Path mp = Path().with(k);
+          if (v.fieldIn != NONE) mp = mp.with(v.fieldIn);
+          r = R{memPtrTo(mp), types.memPtr(pm.decl, !isArray(v.ty) && v.c, v.ty), false, false, false};
         } else if (!expr(x.a, r)) {
           return false;
         }
@@ -3551,8 +3577,41 @@ struct Sema {
       // variable evaluates nothing [expr.const.core]/2 excludes, as in `E.m` for a static member `m`,
       // whose object expression is so evaluated ([expr.ref]/2)
       case TK::Comma: return constDiscarded(x.a) && constEval(x.b, out);
+      case TK::MemPtrCmp: {
+        u32 pa, pb;
+        if (!constMemPtr(x.a, pa) || !constMemPtr(x.b, pb)) return false;
+        out = memPtrEq(static_cast<u32>(x.value), pa, pb) != (static_cast<CmpOp>(x.op) == CmpOp::Ne);
+        return true;
+      }
       default: return false;
     }
+  }
+  // The member pointer value (a TK::MemPtr node) of a constant expression of pointer to data member
+  // type, chosen by a conditional or a comma's right operand (constMemPtr in Elab.lean).
+  bool constMemPtr(u32 e, u32& out) const {
+    const TExpr& x = prog.exprs[e];
+    u64 a;
+    switch (x.kind) {
+      case TK::MemPtr: out = e; return true;
+      case TK::Cond:
+        if (x.flag || !constEval(x.a, a)) return false;
+        return constMemPtr(a != 0 ? x.b : x.c, out);
+      case TK::Comma: return constDiscarded(x.a) && constMemPtr(x.b, out);
+      default: return false;
+    }
+  }
+  // [expr.eq]/5: whether the member pointer values of the TK::MemPtr nodes `a` and `b` compare
+  // equal by the first `n` steps of their paths (memPtrEq in Elab.lean).
+  bool memPtrEq(u32 n, u32 a, u32 b) const {
+    const TExpr& x = prog.exprs[a];
+    const TExpr& y = prog.exprs[b];
+    if (!x.flag || !y.flag) return x.flag == y.flag;
+    for (u32 i = 0; i < n; i++) {
+      bool inX = i < x.argsN, inY = i < y.argsN;
+      if (inX != inY) return false;
+      if (inX && prog.paths[x.argsFrom + i] != prog.paths[y.argsFrom + i]) return false;
+    }
+    return true;
   }
   // Whether the left operand `e` of a comma is a core constant expression (constEval in Elab.lean).
   bool constDiscarded(u32 e) const {
@@ -4819,7 +4878,8 @@ struct Sema {
       case TK::InThis: return constInit(x.a, fuel - 1);
       default: {
         u64 v;
-        return constEval(e, v);
+        u32 m;
+        return constEval(e, v) || constMemPtr(e, m);
       }
     }
   }
@@ -6400,16 +6460,17 @@ struct Sema {
     return true;
   }
 
-  // The member `k` of the object, of type `ty`, direct-initialized by a mem-initializer
+  // The subobject at `path` of the object, of type `ty`, direct-initialized by a mem-initializer
   // ([class.base.init]/7) with an expression-list (`paren`) or a braced-init-list, the list
-  // `init`. The object is not zeroed first, so a value-initialization writes its zeros.
-  bool memberInit(u32 k, TypeId ty, u32 init, bool paren, Vec<TInit>& out) {
+  // `init`: a member [k], or the member j of the anonymous union member k, [k, j], whose lifetime
+  // that initialization begins ([basic.life]/2). The object is not zeroed first, so a
+  // value-initialization writes its zeros.
+  bool memberInit(const Path& path, TypeId ty, u32 init, bool paren, Vec<TInit>& out) {
     const Init& in = ast.inits[init];
-    Path path = Path().with(k);
     u32 before = out.n;
     auto zeroed = [&] {
       // zeros first, unless one initialization covers the whole member
-      if (out.n - before == 1 && out[before].pathN == 1) return;
+      if (out.n - before == 1 && out[before].pathN == path.n) return;
       u32 z = mk(TK::Zero);
       prog.exprs[z].value = ty;
       out.push(at(path, z));
@@ -6500,11 +6561,15 @@ struct Sema {
     auto isBase = [&](const MemInit& mi) { return mi.ty != NONE && mi.ty == baseTy; };
     // /2: a mem-initializer-id that is not a type names the entity of the declarations its lookup
     // found (MemInit.ref): a non-static data member of the class itself, its index among the
-    // subobjects, else NONE
-    auto fieldOf = [&](const MemInit& mi) {
+    // subobjects, and for a member of an anonymous union member, a variant member of the class
+    // ([class.union.anon]/1, /4; [class.mem.general]/3), its index in that union too (`in`); else
+    // false
+    auto fieldOf = [&](const MemInit& mi, u32& k, u32& in) {
       VarInfo v;
-      if (mi.ty != NONE || !bound(mi.ref, v) || v.memberOf != ci.id || v.fieldIn != NONE) return NONE;
-      return v.field;
+      if (mi.ty != NONE || !bound(mi.ref, v) || v.memberOf != ci.id || v.field == NONE) return false;
+      k = v.field;
+      in = v.fieldIn;
+      return true;
     };
     if (n == 1 && ast.memInits[from].ty == self) {
       const MemInit& mi = ast.memInits[from];
@@ -6527,6 +6592,7 @@ struct Sema {
       subDerived = sd;
       if (!ok) return false;
     }
+    bool designated = false;
     for (u32 i = 0; i < n; i++) {
       const MemInit& mi = ast.memInits[from + i];
       line = mi.line;
@@ -6539,40 +6605,67 @@ struct Sema {
           if (isBase(ast.memInits[from + j])) return err("the base class is initialized twice");
         continue;
       }
-      if (fieldOf(mi) == NONE) {
-        // [class.union.anon]/1: a member of an anonymous union member is a variant member of the
-        // class, which a mem-initializer can initialize
-        VarInfo v;
-        if (mi.ty == NONE && bound(mi.ref, v) && v.memberOf == ci.id && v.fieldIn != NONE)
-          return err("a mem-initializer for a member of an anonymous union is not in the reference yet");
-        return err("a mem-initializer names no member of the class");
+      u32 k, in;
+      if (!fieldOf(mi, k, in)) return err("a mem-initializer names no member of the class");
+      designated = true;
+      for (u32 j = 0; j < n; j++)
+        if (j != i && ast.memInits[from + j].ty == NONE && ast.memInits[from + j].name == mi.name)
+          return err("a member is initialized twice");
+      // /10: two different members of one union designated: of the class itself if it is a union,
+      // or of one of its anonymous union members
+      for (u32 j = 0; j < n; j++) {
+        u32 k2, in2;
+        if (j == i || !fieldOf(ast.memInits[from + j], k2, in2) || (k2 == k && in2 == in)) continue;
+        if (ci.isUnion || (k2 == k && in != NONE)) return err("more than one member of the union is initialized");
       }
-      for (u32 j = 0; j < i; j++)
-        if (ast.memInits[from + j].ty == NONE && ast.memInits[from + j].name == mi.name) return err("a member is initialized twice");
     }
     for (u32 k = 0; k < ci.n; k++) {
       const MemberInfo m = mem(ci, k);
-      u32 found = NONE;
-      for (u32 i = 0; i < n; i++) {
+      // the subobject a mem-initializer designates: the base class subobject, the member k, or the
+      // member j of the anonymous union member k, which /15 initializes at the place of k
+      u32 found = NONE, j = NONE;
+      for (u32 i = 0; i < n && found == NONE; i++) {
         const MemInit& mi = ast.memInits[from + i];
-        if (m.base ? isBase(mi) : fieldOf(mi) == k) found = from + i;
+        u32 k2, in;
+        if (m.base ? isBase(mi) : fieldOf(mi, k2, in) && k2 == k) {
+          found = from + i;
+          j = m.base ? NONE : in;
+        }
       }
       if (found != NONE) {
         line = ast.memInits[found].line;
+        TypeId ty = m.ty;
+        Path path = Path().with(k);
+        if (j != NONE) {
+          const ClassInfo* u = clsOf(m.ty);
+          if (!u || j >= u->n) return err("internal: the member of the anonymous union");
+          ty = mem(*u, j).ty;
+          path = path.with(j);
+        }
         // the base class subobject is initialized by this constructor of the derived class
         ClassId sb = subBase, sd = subDerived;
         if (m.base) {
           subBase = ci.base;
           subDerived = ci.id;
         }
-        bool good = memberInit(k, m.ty, ast.memInits[found].init, ast.memInits[found].paren, out);
+        bool good = memberInit(path, ty, ast.memInits[found].init, ast.memInits[found].paren, out);
         subBase = sb;
         subDerived = sd;
         if (!good) return false;
         continue;
       }
+      // /9: a variant member of a union, or an anonymous union member of it, is initialized from a
+      // default member initializer only if no variant member of the union is designated; otherwise
+      // no initialization is performed (the anonymous union member's own members as `members`
+      // says)
+      if (ci.isUnion) {
+        if (!designated && (m.hasInit || m.anon) && !memberDefault(ci, Path(), k, out)) return false;
+        continue;
+      }
       // [dcl.init.general]/9: not a reference; /7: a const object of a type that is
-      // const-default-constructible
+      // const-default-constructible. An anonymous union member none of whose members is designated
+      // is initialized as `members` says: its member with a default member initializer if it has
+      // one (/9), else not at all
       if (!m.hasInit && types[m.ty].kind == TyKind::Ref) return err("a reference member is not initialized");
       if (!m.hasInit && m.c && !constDefault(m.ty)) return err("a const member is not initialized");
       if (!memberDefault(ci, Path(), k, out)) return false;
@@ -6754,7 +6847,7 @@ struct Sema {
         }
         if (good) out = ids.n == 1 ? ids[0] : list(TS::Group, ids);
         // [stmt.dcl]/2: a jump does not pass a declaration whose initialization is not vacuous
-        // ([basic.life]/1): one with an initializer, or default-initialization that does something
+        // ([basic.life]/2): one with an initializer, or default-initialization that does something
         for (u32 i = 0; good && i < ids.n; i++)
           initSinceSwitch += prog.stmts[ids[i]].flag || prog.stmts[ids[i]].listN > 0;
         free(ids.p);
@@ -7431,7 +7524,7 @@ struct Sema {
     switch (k) {
       // [intro.execution]/10: unsequenced operands
       case TK::FArith: case TK::FCmp: case TK::Arith: case TK::Cmp: case TK::PtrAdd: case TK::PtrDiff:
-      case TK::PtrCmp:
+      case TK::PtrCmp: case TK::MemPtrCmp:
       // [expr.call]/8: indeterminately sequenced initializations of the parameters
       case TK::Call: case TK::MCall: case TK::Ctor:
         return true;

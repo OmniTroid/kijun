@@ -29,7 +29,9 @@ bool samePtr(const Ptr& a, const Ptr& b) {
   return a.kind == PK::Elem ? a.idx == b.idx && a.bound == b.bound : a.past == b.past;
 }
 
-enum class VK : u8 { Int, Ptr, Void, Obj };
+// MemPtr: a pointer to data member value (Val.memPtr in Machine.lean), the path in `p` of the
+// subobject it selects in an object of its class, or the null member pointer value, `p` null.
+enum class VK : u8 { Int, Ptr, Void, Obj, MemPtr };
 struct Val {
   VK kind = VK::Void;
   u64 i = 0;   // bits, sign- or zero-extended per the value's type
@@ -374,8 +376,8 @@ struct Machine {
   }
   // Begin the lifetime of member `k` of the union object at the first `n` steps of `l`, if it is
   // not active: its storage holds an object of the member's type without a value, and the
-  // member active before, if any, is no longer within its lifetime ([basic.life]/1,
-  // [class.union.general]/6).
+  // member active before, if any, is no longer within its lifetime ([basic.life]/2,
+  // [class.union.general]/5).
   void setActive(const Loc& l, u32 n, u32 k) {
     const Alloc& a = allocs[l.alloc];
     u32 ti = cellIndex(a.ty, l.path, n);
@@ -436,7 +438,7 @@ struct Machine {
   // Initialize the object at `l` from `e`: in place for a class, else with its value.
   bool initSub(const Loc& l, u32 e) {
     if (l.alloc >= allocs.n) return internal("bad allocation");
-    // initializing a member of a union begins its lifetime ([basic.life]/1, [dcl.init.aggr]/6)
+    // initializing a member of a union begins its lifetime ([basic.life]/2, [dcl.init.aggr]/6)
     for (u32 i = 0; i < l.pathN; i++)
       if (unionAt(l, i)) setActive(l, i, l.path[i]);
     TypeId at = typeAt(allocs[l.alloc].ty, l.path, l.pathN);
@@ -524,7 +526,7 @@ struct Machine {
   // The definition of the function a Call, MCall or Ctor node calls (Program.def?).
   const TFun* callee(const TExpr& x) const { return prog.def(x.fn); }
   Val zeroOf(TypeId ty) const {
-    if (types[ty].kind == TyKind::MemPtr) return intVal(~0ull);  // the null member pointer value
+    if (types[ty].kind == TyKind::MemPtr) return memPtrVal(Ptr());  // the null member pointer value
     bool pointer = types[ty].kind == TyKind::Ptr || types[ty].kind == TyKind::Ref;
     return pointer || types.isBasic(ty, Basic::NullptrT) ? ptrVal(Ptr()) : intVal(0);
   }
@@ -943,6 +945,31 @@ struct Machine {
     v.p = p;
     return v;
   }
+  static Val memPtrVal(const Ptr& p) {
+    Val v;
+    v.kind = VK::MemPtr;
+    v.p = p;
+    return v;
+  }
+  bool evalMemPtr(u32 e, const Val& old, const Val& rhs, Ptr& out) {
+    Val v;
+    if (!evalR(e, old, rhs, v)) return false;
+    if (v.kind != VK::MemPtr) return internal("pointer to member expected");
+    out = v.p;
+    return true;
+  }
+  // [expr.eq]/5: whether two member pointer values compare equal by the first `n` steps of their
+  // paths (memPtrEq in Elab.lean).
+  static bool memPtrEq(u32 n, const Ptr& a, const Ptr& b) {
+    bool na = a.kind == PK::Null, nb = b.kind == PK::Null;
+    if (na || nb) return na == nb;
+    for (u32 i = 0; i < n; i++) {
+      bool inA = i < a.pathN, inB = i < b.pathN;
+      if (inA != inB) return false;
+      if (inA && a.path[i] != b.path[i]) return false;
+    }
+    return true;
+  }
 
   bool evalL(u32 e, const Val& old, const Val& rhs, Loc& l) {
     Depth d(*this);
@@ -991,7 +1018,7 @@ struct Machine {
         temps.push(l.alloc);
         return true;
       case TK::Activate: {
-        // [class.union.general]/6: after the value computation of the operands and before the
+        // [class.union.general]/5: after the value computation of the operands and before the
         // assignment, the union members the left operand nominates are created where they are
         // not active, the outermost first
         if (!evalL(x.a, old, rhs, l) || !live(l.alloc)) return false;
@@ -1027,15 +1054,19 @@ struct Machine {
       }
       case TK::MemAccess: {
         // [expr.mptr.oper]/4: E1 is sequenced before E2
-        u64 k;
-        if (!evalL(x.a, old, rhs, l) || !evalInt(x.b, old, rhs, k) || !live(l.alloc)) return false;
+        Ptr mp;
+        if (!evalL(x.a, old, rhs, l) || !evalMemPtr(x.b, old, rhs, mp) || !live(l.alloc)) return false;
         // /4: an object of another type; /6: the null member pointer value
         TypeId at = typeAt(allocs[l.alloc].ty, l.path, l.pathN);
         if (types[at].kind != TyKind::Class || types[at].cls != x.cls)
           return ub("[expr.mptr.oper]/4", "a pointer to member applied to an object of another type");
-        if (k == ~0ull) return ub("[expr.mptr.oper]/6", "a pointer to member that is the null member pointer value");
-        if (l.pathN >= kMaxPath) return internal("subobjects nested too deeply");
-        l.path[l.pathN++] = static_cast<u32>(k);
+        if (mp.kind == PK::Null) return ub("[expr.mptr.oper]/6", "a pointer to member that is the null member pointer value");
+        // the subobject the value's path selects: for a member of an anonymous union member, through
+        // that union, whose active member an access checks as for E1.E2
+        for (u32 i = 0; i < mp.pathN; i++) {
+          if (l.pathN >= kMaxPath) return internal("subobjects nested too deeply");
+          l.path[l.pathN++] = mp.path[i];
+        }
         return true;
       }
       case TK::Assign: {
@@ -1086,6 +1117,25 @@ struct Machine {
     switch (x.kind) {
       case TK::IntLit: out = intVal(x.value); return true;
       case TK::NullPtr: out = ptrVal(Ptr()); return true;
+      case TK::MemPtr: {
+        Ptr p;
+        if (x.flag) {
+          if (x.argsN > kMaxPath) return internal("subobjects nested too deeply");
+          p.kind = PK::Whole;
+          for (u32 i = 0; i < x.argsN; i++) p.path[i] = prog.paths[x.argsFrom + i];
+          p.pathN = x.argsN;
+        }
+        out = memPtrVal(p);
+        return true;
+      }
+      // [expr.eq]/5: the comparison semantic analysis chose (memPtrEq)
+      case TK::MemPtrCmp: {
+        Ptr p, q;
+        if (!unsequenced(x.seq, [&] { return evalMemPtr(x.a, old, rhs, p); }, [&] { return evalMemPtr(x.b, old, rhs, q); }))
+          return false;
+        out = intVal(memPtrEq(static_cast<u32>(x.value), p, q) != (static_cast<CmpOp>(x.op) == CmpOp::Ne));
+        return true;
+      }
       case TK::Old: out = old; return true;
       case TK::Rhs: out = rhs; return true;
       case TK::Load: {
