@@ -40,6 +40,9 @@ struct Out {
 struct Type {
   Str name;          // an id, an extern, Bool, Nat or String
   char mod = 0;      // 0, '?' optional, '*' list
+  // A list printed only when it is not empty (`TYPE*~`), so that a field added to an alternative
+  // leaves the text of every log without it as it was.
+  bool omitEmpty = false;
 };
 struct Field { Str name; Type ty; };
 struct Alt { Str name, doc; u32 from, n; };          // fields [from, from+n) of `fields`
@@ -136,6 +139,10 @@ u32 words(Str l, Str* w, u32 max, Str& doc) {
 
 Type parseType(const Schema& sc, Str t, u32 line) {
   Type r;
+  if (t.n > 1 && t.p[t.n - 1] == '~' && t.p[t.n - 2] == '*') {
+    r.omitEmpty = true;
+    t = Str(t.p, t.n - 1);
+  }
   r.name = t;
   if (t.n > 0 && (t.p[t.n - 1] == '?' || t.p[t.n - 1] == '*')) {
     r.mod = t.p[t.n - 1];
@@ -321,6 +328,12 @@ void leanSum(const Schema& sc, Out& o, Str name, Str doc, const Vec<u32>& altsFr
     o.s(" => \"").s(an).s("\"");
     for (u32 j = 0; j < fn; j++) {
       const Field& f = sc.fields[from + j];
+      if (f.ty.omitEmpty) {
+        o.s(" ++ (if x_").s(f.name).s(".isEmpty then \"\" else \" ").s(f.name).s("=\" ++ ");
+        leanPrinter(o, f.ty);
+        o.s(" x_").s(f.name).s(")");
+        continue;
+      }
       o.s(" ++ \" ").s(f.name).s("=\" ++ ");
       leanPrinter(o, f.ty);
       o.s(" x_").s(f.name);
@@ -527,12 +540,15 @@ void cppPrint(const Schema& sc, Out& o, Str name, Str table, u32 from, u32 n, bo
     o.s("      fputs(\"").s(an).s("\", f);\n");
     for (u32 j = 0; j < fn; j++) {
       const Field& fd = sc.fields[ff + j];
-      o.s("      fputs(\" ").s(fd.name).s("=\", f);\n      ");
+      const char* in = fd.ty.omitEmpty ? "        " : "      ";
+      if (fd.ty.omitEmpty) o.s("      if (x.").s(fd.name).s(".n) {\n");
+      o.s(in).s("fputs(\" ").s(fd.name).s("=\", f);\n").s(in);
       Out v;
       v.s("x.").s(fd.name);
       cppPrinter(sc, o, fd.ty, Str(v.b.p, v.b.n));
       free(v.b.p);
       o.s(";\n");
+      if (fd.ty.omitEmpty) o.s("      }\n");
     }
     o.s("      return;\n");
   }

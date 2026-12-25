@@ -2,11 +2,13 @@
 #include "lang.h"
 
 // Accessibility of base classes and of their members ([class.access.base], [class.paths],
-// [class.protected]), for non-virtual inheritance: each class has a list of direct base classes, and
-// each occurrence of a class in the lattice of bases is a distinct base class subobject
-// ([class.mi]/4), reached by a path of base-specifiers. Mirrors formal/Cxx/Sema/Access.lean; the
-// parser uses it for member types and semantic analysis for every other member, each with its own
-// view.
+// [class.protected]), and the base class subobjects of a class ([class.mi]/4): each class has a list
+// of direct base classes, some of them virtual; each occurrence of a non-virtual base class in the
+// lattice of bases is a distinct base class subobject, and each virtual base class one subobject
+// shared by all that have it as a virtual base class (/6). The access rules follow the paths of
+// base-specifiers ([class.paths]/1); a subobject is identified by `Sub`. Mirrors
+// formal/Cxx/Sema/Access.lean; the parser uses it for member types and semantic analysis for every
+// other member, each with its own view.
 namespace lang {
 using lookup::ClassId;
 
@@ -24,12 +26,23 @@ struct BasePath {
   }
 };
 
+// A subobject of an object of a class `d` that is `d`'s object or one of its base class subobjects
+// ([class.mi]/4, /6, /7; Sub in Access.lean): the virtual base class whose subobject it is or is in
+// (NONE if it is in none), and the path of non-virtual base-specifiers from there, or from `d`.
+struct Sub {
+  ClassId virt{};
+  BasePath path;
+  bool operator==(const Sub& o) const { return virt == o.virt && path == o.path; }
+};
+
 // What the rules need to know: the direct base classes of each class in the order of their
-// base-specifiers, with the access of each; and the classes of which the point of use R occurs in a
-// direct member.
+// base-specifiers, with the access of each, and which are virtual; and the classes of which the point
+// of use R occurs in a direct member.
 struct AccessView {
   virtual u32 baseCount(ClassId c) const = 0;
   virtual bool baseAt(ClassId c, u32 i, ClassId& b, Access& a) const = 0;
+  // The base-specifier `i` of class `c` contains `virtual` ([class.mi]/4).
+  virtual bool isVirtualBase(ClassId c, u32 i) const { (void)c; (void)i; return false; }
   virtual bool isIn(ClassId c) const = 0;          // R occurs in a direct member of class c
   virtual u32 inMemberN() const = 0;            // the classes of which it does
   virtual ClassId inMember(u32 i) const = 0;
@@ -64,8 +77,108 @@ struct AccessView {
   }
   // `d` is derived, directly or indirectly, from `b` ([class.derived.general]/2).
   bool derived(ClassId d, ClassId b) const { return d != b && paths(d, b) > 0; }
-  // The path from `d` to its base class subobject of class `b`, if there is exactly one.
-  bool path(ClassId d, ClassId b, BasePath& out) const { return paths(d, b, &out) == 1; }
+  // Every path from `d` to its base class subobjects of class `b`, in the order of `paths`.
+  void allPaths(ClassId d, ClassId b, Vec<BasePath>& out, const BasePath& pre = BasePath{}, u32 fuel = 1000) const {
+    if (fuel == 0) return;
+    if (d == b) out.push(pre);
+    u32 nb = baseCount(d);
+    for (u32 i = 0; i < nb; i++) {
+      BasePath p = pre;
+      if (p.n < 32) p.k[p.n++] = i;
+      allPaths(baseClass(d, i), b, out, p, fuel - 1);
+    }
+  }
+  // A subobject of an object of the direct base class `b`, the base-specifier `k` of `d`, as a
+  // subobject of `d`'s object (Sub.under).
+  static Sub under(const Sub& s, bool virt, ClassId b, u32 k) {
+    if (s.virt.v != NONE) return s;
+    Sub r;
+    if (virt) {
+      r.virt = b;
+      r.path = s.path;
+    } else {
+      r.path.k[0] = k;
+      r.path.n = 1;
+      for (u32 i = 0; i < s.path.n && r.path.n < 32; i++) r.path.k[r.path.n++] = s.path.k[i];
+    }
+    return r;
+  }
+  // The subobject of an object of class `d` reached by the path of base-specifiers `p` (View.subOf).
+  Sub subOf(ClassId d, const BasePath& p) const {
+    Sub s;
+    ClassId x = d;
+    for (u32 i = 0; i < p.n; i++) {
+      ClassId b;
+      Access a;
+      if (!baseAt(x, p.k[i], b, a)) return s;
+      if (isVirtualBase(x, p.k[i])) {
+        s = Sub{};
+        s.virt = b;
+      } else if (s.path.n < 32) {
+        s.path.k[s.path.n++] = p.k[i];
+      }
+      x = b;
+    }
+    return s;
+  }
+  // The class of the subobject `s` of an object of class `d` (View.classOf).
+  ClassId classOf(ClassId d, const Sub& s) const { return follow(s.virt.v != NONE ? s.virt : d, s.path); }
+  // Whether `w` is a virtual base class of class `d`, direct or indirect (View.virtualClasses).
+  bool hasVirtual(ClassId d, ClassId w) const {
+    Vec<ClassId> cl;
+    closure(d, cl);
+    bool r = false;
+    for (u32 i = 0; i < cl.n && !r; i++) {
+      u32 nb = baseCount(cl[i]);
+      for (u32 k = 0; k < nb; k++)
+        if (isVirtualBase(cl[i], k) && baseClass(cl[i], k) == w) r = true;
+    }
+    free(cl.p);
+    return r;
+  }
+  static bool prefixOf(const BasePath& a, const BasePath& b) {
+    if (a.n > b.n) return false;
+    for (u32 i = 0; i < a.n; i++)
+      if (a.k[i] != b.k[i]) return false;
+    return true;
+  }
+  // The subobject `x` of an object of class `d` is a base class subobject of its subobject `y`
+  // (View.isBaseSub).
+  bool isBaseSub(ClassId d, const Sub& x, const Sub& y) const {
+    if (x == y) return false;
+    if (x.virt.v != NONE) return (y.virt == x.virt && prefixOf(y.path, x.path)) || hasVirtual(classOf(d, y), x.virt);
+    return y.virt.v == NONE && prefixOf(y.path, x.path);
+  }
+  // The number of base class subobjects of class `b` of an object of class `d`, each once however
+  // many paths reach it, and in `first` the first path (View.subs).
+  u32 subs(ClassId d, ClassId b, BasePath* first = nullptr) const {
+    Vec<BasePath> ps;
+    allPaths(d, b, ps);
+    Vec<Sub> seen;
+    for (u32 i = 0; i < ps.n; i++) {
+      Sub s = subOf(d, ps[i]);
+      bool dup = false;
+      for (u32 j = 0; j < seen.n; j++) dup |= seen[j] == s;
+      if (!dup) seen.push(s);
+    }
+    if (first && ps.n > 0) *first = ps[0];
+    u32 n = seen.n;
+    free(ps.p);
+    free(seen.p);
+    return n;
+  }
+  // The path from `d` to its base class subobject of class `b`, if there is exactly one such subobject
+  // (View.path?): a virtual base reached by several paths is one ([class.mi]/6).
+  bool path(ClassId d, ClassId b, BasePath& out) const { return subs(d, b, &out) == 1; }
+  // `b` is a virtual base class of `d` or a base class of one ([class.mi]/4; View.transitivelyVirtual).
+  bool transitivelyVirtual(ClassId d, ClassId b) const {
+    Vec<BasePath> ps;
+    allPaths(d, b, ps);
+    bool r = false;
+    for (u32 i = 0; i < ps.n && !r; i++) r = subOf(d, ps[i]).virt.v != NONE;
+    free(ps.p);
+    return r;
+  }
   // The classes `c` and its base classes, each once, `c` first, then depth first in declaration
   // order (View.closure).
   void closure(ClassId c, Vec<ClassId>& out) const {

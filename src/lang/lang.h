@@ -191,6 +191,7 @@ struct ClassDef {
   static constexpr u32 maxBases = 64;
   lookup::ClassId bases[maxBases];
   Access baseAccess[maxBases];
+  bool baseVirtual[maxBases] = {};   // the base-specifier contains `virtual` ([class.mi]/4)
   u32 nbases = 0;
   bool final_ = false;                 // marked `final` ([class.pre]/1)
   u32 done = 0;   // the event of its completion ([class.mem.general]/8)

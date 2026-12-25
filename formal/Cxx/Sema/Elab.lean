@@ -4092,6 +4092,7 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
   | 0 => err env "classes nested too deeply"
   | fuel + 1 => do
   let env := { env with line := d.line }
+  if !d.virtualBases.isEmpty then return ← err env "virtual base classes are not in the reference yet"
   -- [basic.def.odr]/2: one definition in a translation unit
   if (env.cls? d.id).isSome then return ← err env s!"redefinition of '{d.name}'"
   -- [class.mem.general]/8: a member is not declared twice, static or not

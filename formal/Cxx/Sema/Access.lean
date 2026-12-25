@@ -1,10 +1,12 @@
 import Cxx.Syntax.Ast
 /-! Accessibility of base classes and of their members ([class.access.base], [class.paths],
-[class.protected]), for non-virtual inheritance: each class has a list of direct base classes, and
-each occurrence of a class in the lattice of bases is a distinct base class subobject
-([class.mi]/4), reached from the derived class by a path of base-specifiers. The parser uses these
-rules for member types and semantic analysis for every other member, each with its own view of the
-classes and of the point `R` where a name is used. -/
+[class.protected]), and the base class subobjects of a class ([class.mi]/4): each class has a list
+of direct base classes, some of them virtual; each occurrence of a non-virtual base class in the
+lattice of bases is a distinct base class subobject, and each virtual base class one subobject
+shared by all the subobjects that have it as a virtual base class (/6). The access rules follow the
+paths of base-specifiers ([class.paths]/1); a subobject is identified by `Sub`. The parser uses
+these rules for member types and semantic analysis for every other member, each with its own view
+of the classes and of the point `R` where a name is used. -/
 namespace Cxx.Access
 open Cxx.Lookup (ClassId)
 
@@ -14,6 +16,8 @@ the declared access of a member in the class that declares it; and the classes o
 in a direct member ([class.access.base]/4, /5; the subset has no friends). -/
 structure View where
   bases : ClassId → List (ClassId × Access)
+  /-- The indices of the base-specifiers of each class that contain `virtual` ([class.mi]/4). -/
+  virtualBases : ClassId → List Nat := fun _ => []
   inMember : List ClassId
   /-- Any member can be named at `R` (a declaration whose access is checked again later). -/
   any : Bool := false
@@ -52,16 +56,6 @@ def View.lattice (v : View) : Nat → ClassId → List ClassId
 /-- `d` is derived, directly or indirectly, from `b` ([class.derived.general]/2). -/
 def View.derived (v : View) (d b : ClassId) : Bool := d != b && !(v.paths 1000 d b).isEmpty
 
-/-- The path from `d` to its base class subobject of class `b`, if there is exactly one: `b` is `d`
-or an unambiguous base class of `d` ([class.member.lookup]/10). -/
-def View.path? (v : View) (d b : ClassId) : Option (List Nat) :=
-  match v.paths 1000 d b with
-  | [p] => some p
-  | _ => none
-
-/-- `b` is a base class of `d` of which `d` has more than one base class subobject: an ambiguous
-base class ([class.member.lookup]/10, [conv.ptr]/3). -/
-def View.ambiguous (v : View) (d b : ClassId) : Bool := (v.paths 1000 d b).length > 1
 
 /-- The class reached from `d` by following the path of base-specifiers `p`. -/
 def View.follow (v : View) : ClassId → List Nat → ClassId
@@ -79,6 +73,79 @@ def inherit (inner : Option Access) (spec : Access) : Option Access :=
   | some .prot, .pub => some .prot
   | some .prot, s => some s
   | _, _ => none
+
+/-- Whether the base-specifier `k` of class `d` specifies a virtual base class ([class.mi]/4). -/
+def View.isVirtual (v : View) (d : ClassId) (k : Nat) : Bool := (v.virtualBases d).contains k
+
+/-- A subobject of an object of a class `d` that is `d`'s object or one of its base class subobjects
+([class.mi]/4, /6, /7): for each distinct occurrence of a non-virtual base class in the lattice of
+`d` a distinct subobject, and for each distinct virtual base class one, shared by every subobject
+that has it as a virtual base class. Identified by the virtual base class whose subobject it is or
+is in, if it is in one (`virt`, the class reached by the last virtual base-specifier of any path of
+base-specifiers to it), and the path of non-virtual base-specifiers from there, or from `d`'s object
+if it is in none. Without virtual base classes `virt` is `none` and `path` is the path of
+base-specifiers (`View.paths`). -/
+structure Sub where
+  virt : Option ClassId := none
+  path : List Nat := []
+  deriving DecidableEq, Repr
+
+/-- A subobject of an object of a direct base class `b` of `d`, the base-specifier `k`, as a
+subobject of `d`'s object: one in a virtual base class of `b` is the one in `d`'s (/6); else, through
+a virtual base-specifier, it is in `d`'s virtual base class `b`, at the same path; else at the path
+through `k`. -/
+def Sub.under (virt : Bool) (b : ClassId) (k : Nat) (s : Sub) : Sub :=
+  match s.virt with
+  | some _ => s
+  | none => if virt then { virt := some b, path := s.path } else { s with path := k :: s.path }
+
+/-- The subobject of an object of class `d` reached by the path of base-specifiers `p`. -/
+def View.subOf (v : View) (d : ClassId) (p : List Nat) : Sub := go d p {}
+where
+  go : ClassId → List Nat → Sub → Sub
+    | _, [], s => s
+    | x, k :: p, s => match (v.bases x)[k]? with
+      | some (b, _) => if v.isVirtual x k then go b p { virt := some b } else go b p { s with path := s.path ++ [k] }
+      | none => s
+
+/-- The class of the subobject `s` of an object of class `d`. -/
+def View.classOf (v : View) (d : ClassId) (s : Sub) : ClassId := v.follow (s.virt.getD d) s.path
+
+/-- The virtual base classes of class `d` ([class.mi]/4), direct or indirect: those of the virtual
+base-specifiers of `d` and of its base classes. -/
+def View.virtualClasses (v : View) (d : ClassId) : List ClassId :=
+  ((v.closure d).flatMap fun x => (v.bases x).zipIdx.filterMap fun ((b, _), k) =>
+    if v.isVirtual x k then some b else none).eraseDups
+
+/-- The subobject `x` of an object of class `d` is a base class subobject of its subobject `y`: in
+the same virtual base class or in none, below it on the path; or in a virtual base class of `y`'s
+class, which `y` shares ([class.mi]/6). -/
+def View.isBaseSub (v : View) (d : ClassId) (x y : Sub) : Bool :=
+  x != y && match x.virt with
+    | some w => (y.virt == some w && y.path.isPrefixOf x.path) || (v.virtualClasses (v.classOf d y)).contains w
+    | none => y.virt.isNone && y.path.isPrefixOf x.path
+
+/-- The base class subobjects of class `b` of an object of class `d` (`d`'s object itself if `b` is
+`d`), each once however many paths of base-specifiers reach it. -/
+def View.subs (v : View) (d b : ClassId) : List Sub := ((v.paths 1000 d b).map (v.subOf d)).eraseDups
+
+/-- A path from `d` to its base class subobject of class `b`, if there is exactly one such subobject:
+`b` is `d` or an unambiguous base class of `d` ([class.member.lookup]/10); a virtual base class
+reached by several paths is one subobject ([class.mi]/6), and the first path reaches it. -/
+def View.path? (v : View) (d b : ClassId) : Option (List Nat) :=
+  match v.subs d b with
+  | [_] => (v.paths 1000 d b).head?
+  | _ => none
+
+/-- `b` is a base class of `d` of which `d` has more than one base class subobject: an ambiguous
+base class ([class.member.lookup]/10, [conv.ptr]/3). -/
+def View.ambiguous (v : View) (d b : ClassId) : Bool := (v.subs d b).length > 1
+
+/-- Some path from `d` to a base class subobject of class `b` passes through a virtual base-specifier:
+`b` is a virtual base class of `d` or a base class of one, a transitively virtual base class
+([class.mi]/4), for [expr.static.cast]/2, /10. -/
+def View.transitivelyVirtual (v : View) (d b : ClassId) : Bool :=
+  (v.subs d b).any (·.virt.isSome)
 
 /-- The greater of two accesses: public over protected over private over none. -/
 def more : Option Access → Option Access → Option Access

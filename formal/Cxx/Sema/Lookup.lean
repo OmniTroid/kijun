@@ -89,6 +89,8 @@ structure ClassRec where
   isUnion : Bool := false
   final : Bool := false
   bases : List (ClassId × Access) := []
+  /-- The indices of the base-specifiers that contain `virtual` ([class.mi]/4). -/
+  virtualBases : List Nat := []
   outer : Option ClassId := none
   injected : Bool := false
   head : List ClassId := []
@@ -103,9 +105,10 @@ def ClassRec.ofEvents (c : ClassId) (evs : Log) : Option ClassRec :=
   decl.map fun (n, u, o) =>
     let r : ClassRec := { id := c, name := n, isUnion := u, outer := o }
     match evs.findSome? (fun p => match p.2 with
-      | .define _ b a f h => some (p.1, b, a, f, h)
+      | .define _ b a v f h => some (p.1, b, a, v, f, h)
       | _ => none) with
-    | some (i, b, a, f, h) => { r with bases := b.zip a, final := f, injected := true, head := h, defn := some i }
+    | some (i, b, a, v, f, h) =>
+      { r with bases := b.zip a, virtualBases := v, final := f, injected := true, head := h, defn := some i }
     | none => r
 
 /-- The members of the events that answer `.member c n`, latest first. -/
@@ -157,7 +160,8 @@ def readChains (cs : List ClassId) : Q (List ClassRec) := readBases 100000 cs []
 every class whose bases the rules ask for: the naming class and the classes of `inMember`, with
 their base classes. -/
 def viewOf (recs : List ClassRec) (inMember : List ClassId) (any : Bool) : Access.View :=
-  { bases := fun x => ((recs.find? (·.id == x)).map (·.bases)).getD [], inMember := inMember, any := any }
+  { bases := fun x => ((recs.find? (·.id == x)).map (·.bases)).getD [],
+    virtualBases := fun x => ((recs.find? (·.id == x)).map (·.virtualBases)).getD [], inMember := inMember, any := any }
 
 def ClassRec.injectedName (r : ClassRec) : Option String :=
   if r.injected && r.name != "" then some r.name else none
@@ -257,53 +261,56 @@ def Found.sameDecls (a b : Found) : Bool :=
 
 /-- A lookup set `S(N, C)` ([class.member.lookup]/2): its declaration set, as what the search in
 the class that declares the members found (`Found`), or `none` for the invalid declaration set; and
-its subobject set, each subobject of `C` by its path of base-specifiers from `C` (`Access.View.paths`;
-`[]` for `C` itself), so the two `L` subobjects of the [class.mi]/3 example are distinct. Empty when
-the subobject set is. -/
+its subobject set, each a subobject of `C` (`Access.Sub`: `C` itself, a base class subobject by its
+path of base-specifiers, or one in a virtual base class, which is one subobject however many paths
+reach it, [class.mi]/6), so the two `L` subobjects of the [class.mi]/3 example are distinct and the
+`V` of [class.member.lookup]/8's `D` is one. Empty when the subobject set is. -/
 structure LSet where
   decls : Option Found := none
-  subs : List (List Nat) := []
+  subs : List Access.Sub := []
 
-/-- The lookup set of a direct base class subobject, the base-specifier `k` of `C`, as a set of
-subobjects of `C`. -/
-def LSet.under (s : LSet) (k : Nat) : LSet := { s with subs := s.subs.map (k :: ·) }
-
-/-- Subobject `x` is a base class subobject of subobject `y`, both by their paths from one class. -/
-def isBaseSub (x y : List Nat) : Bool := x != y && y.isPrefixOf x
+/-- The lookup set of a direct base class subobject, the base-specifier `k` of `C` (virtual or not)
+of class `b`, as a set of subobjects of `C` (`Access.Sub.under`). -/
+def LSet.under (s : LSet) (virt : Bool) (b : ClassId) (k : Nat) : LSet :=
+  { s with subs := s.subs.map (Access.Sub.under virt b k) }
 
 /-- [class.member.lookup]/5: merging the lookup set `b` of a base class subobject into the
-intermediate `s`. If each subobject of `b` is a base class subobject of one of `s`, or `b` is empty,
-`s` is unchanged; conversely `b` replaces `s`; otherwise, if the declaration sets differ, the
-declaration set is invalid (an invalid one differs from any other), else it is shared, and the
-subobject sets are united. A shared set of member types found through several subobjects is
-inaccessible only if each is ([I], [class.paths]/1). -/
-def LSet.merge (s b : LSet) : LSet :=
-  if b.subs.isEmpty || b.subs.all (fun x => s.subs.any (isBaseSub x ·)) then s
-  else if s.subs.isEmpty || s.subs.all (fun x => b.subs.any (isBaseSub x ·)) then b
+intermediate `s`, `isBase x y` saying that subobject `x` is a base class subobject of subobject `y`
+(`Access.View.isBaseSub`). If each subobject of `b` is a base class subobject of one of `s`, or `b`
+is empty, `s` is unchanged; conversely `b` replaces `s`; otherwise, if the declaration sets differ,
+the declaration set is invalid (an invalid one differs from any other), else it is shared, and the
+subobject sets are united, a subobject of both once. A shared set of member types found through
+several subobjects is inaccessible only if each is ([I], [class.paths]/1). -/
+def LSet.merge (isBase : Access.Sub → Access.Sub → Bool) (s b : LSet) : LSet :=
+  let union := s.subs ++ b.subs.filter (!s.subs.contains ·)
+  if b.subs.isEmpty || b.subs.all (fun x => s.subs.any (isBase x ·)) then s
+  else if s.subs.isEmpty || s.subs.all (fun x => b.subs.any (isBase x ·)) then b
   else match s.decls, b.decls with
     | some f, some g =>
-      if f.sameDecls g then { decls := some { f with inaccessible := f.inaccessible && g.inaccessible }, subs := s.subs ++ b.subs }
-      else { decls := none, subs := s.subs ++ b.subs }
-    | _, _ => { decls := none, subs := s.subs ++ b.subs }
+      if f.sameDecls g then { decls := some { f with inaccessible := f.inaccessible && g.inaccessible }, subs := union }
+      else { decls := none, subs := union }
+    | _, _ => { decls := none, subs := union }
 
-/-- Merges the lookup sets of the direct base class subobjects, `(class, index of its
-base-specifier)` in order, into `acc` ([class.member.lookup]/4), each computed by `sub`. -/
-def mergeBases (sub : ClassId → Q LSet) : List (ClassId × Nat) → LSet → Q LSet
+/-- Merges the lookup sets of the direct base class subobjects of class `c`, `(class, index of its
+base-specifier)` in order, into `acc` ([class.member.lookup]/4), each computed by `sub`, over the
+classes of `v`. -/
+def mergeBases (sub : ClassId → Q LSet) (v : Access.View) (c : ClassId) : List (ClassId × Nat) → LSet → Q LSet
   | [], acc => pure acc
-  | (b, k) :: bs, acc => do mergeBases sub bs (acc.merge ((← sub b).under k))
+  | (b, k) :: bs, acc => do mergeBases sub v c bs (acc.merge (v.isBaseSub c) ((← sub b).under (v.isVirtual c k) b k))
 
 /-- [class.member.lookup]/3, /4: the lookup set of a name in class `x`, over any records of the
-classes (`bases`): if the search in the scope of `x` finds declarations (`find`), they, with `x`
-itself as the subobject; otherwise the lookup sets of its direct base class subobjects merged in
-turn, in the order of their base-specifiers. An incomplete class has the bases of its `define`
-event, all of its base-specifiers, which precede every point in its scope ([basic.scope.class]/1),
-so only bases whose base-specifier precedes the point are considered (/4, note). -/
-def lookupSet (bases : ClassId → List ClassId) (find : ClassId → Q (Option Found)) : Nat → ClassId → Q LSet
+classes (`v`, their bases and which are virtual): if the search in the scope of `x` finds
+declarations (`find`), they, with `x` itself as the subobject; otherwise the lookup sets of its
+direct base class subobjects merged in turn, in the order of their base-specifiers. An incomplete
+class has the bases of its `define` event, all of its base-specifiers, which precede every point in
+its scope ([basic.scope.class]/1), so only bases whose base-specifier precedes the point are
+considered (/4, note). -/
+def lookupSet (v : Access.View) (find : ClassId → Q (Option Found)) : Nat → ClassId → Q LSet
   | 0, _ => pure {}
   | fuel + 1, x => do
     match ← find x with
-    | some f => pure { decls := some f, subs := [[]] }
-    | none => mergeBases (lookupSet bases find fuel) (bases x).zipIdx {}
+    | some f => pure { decls := some f, subs := [{}] }
+    | none => mergeBases (lookupSet v find fuel) v x ((v.bases x).map (·.1)).zipIdx {}
 
 /-- The result of a search in the scope of class `c` (/6): the declaration set of its lookup set,
 `ambiguous` if it is invalid, `none` if it is empty; the naming class `c` ([class.access.base]/5). -/
@@ -323,7 +330,7 @@ def searchClass (cx : QCtx) (c : ClassId) (n : String) (typeOnly : Bool) : Q (Op
   let view := viewOf recs cx.access cx.any
   let v : Access.View := { view with inMember := c :: heads, any := false }
   let wanted (k : Kind) := !typeOnly || k.isType
-  let s ← lookupSet (fun x => (view.bases x).map (·.1)) (fun x => do
+  let s ← lookupSet view (fun x => do
     let ok (acc : Access) := x == c || v.memberAccessible x acc 1000 c
     match ← readOwnSet x n with
     | some (m, ds) =>
@@ -395,7 +402,7 @@ def classifyQ (cx : QCtx) (n : String) : Q Found :=
   | .member c => do
     let recs ← readChain c
     let view := viewOf recs cx.access cx.any
-    let s ← lookupSet (fun x => (view.bases x).map (·.1)) (fun x => do
+    let s ← lookupSet view (fun x => do
       match ← readOwnSet x n with
       | some (m, ds) => pure (some ({ kind := m.kind, decl := some x, id := some m.id, decls := ds, naming := some c } : Found))
       | none =>
@@ -495,7 +502,8 @@ def clsAt (log : Log) (p : Nat) (c : ClassId) : Option ClassRec := Query.run (an
 `define` events before `p` give, as `viewOf` builds them from the records `readChains` reads; R
 occurring in a direct member of each class of `inMember`. -/
 def viewAt (log : Log) (p : Nat) (inMember : List ClassId) : Access.View :=
-  { bases := fun x => ((clsAt log p x).map (·.bases)).getD [], inMember := inMember }
+  { bases := fun x => ((clsAt log p x).map (·.bases)).getD [],
+    virtualBases := fun x => ((clsAt log p x).map (·.virtualBases)).getD [], inMember := inMember }
 
 /-! ### Reuse of a classification (MODEL.md 5, tracked)
 
@@ -551,8 +559,9 @@ def State.declareClass (st : State) (c : ClassId) (n : String) (isUnion : Bool) 
 /-- The definition of class `c` begins: its direct base classes with the accesses of their
 base-specifiers, `final`, its injected-class-name ([class.pre]/2), and the access context at its
 class-head ([class.access.base]/5). -/
-def State.beginDefinition (st : State) (c : ClassId) (bases : List (ClassId × Access)) (final : Bool) : State :=
-  st.add (.define c (bases.map (·.1)) (bases.map (·.2)) final st.access)
+def State.beginDefinition (st : State) (c : ClassId) (bases : List (ClassId × Access)) (final : Bool)
+    (virtualBases : List Nat := []) : State :=
+  st.add (.define c (bases.map (·.1)) (bases.map (·.2)) virtualBases final st.access)
 
 /-- Class `c` is complete ([class.mem.general]/8). -/
 def State.complete (st : State) (c : ClassId) : State := st.add (.complete c)

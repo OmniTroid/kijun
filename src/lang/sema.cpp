@@ -818,6 +818,7 @@ struct Sema {
   // (viewAt in Lookup.lean).
   u32 baseCountOf(ClassId c) const { return lk ? lk->baseCountAt(point, c) : 0; }
   bool baseAtOf(ClassId c, u32 i, ClassId& b, Access& a) const { return lk && lk->baseAtPoint(point, c, i, b, a); }
+  bool baseVirtualOf(ClassId c, u32 i) const { return lk && lk->baseVirtualAt(point, c, i); }
   // The classes and the point of use as the access rules see them ([class.access.base]): the base
   // classes the log gives at the point, and R occurring in a direct member of each class in
   // `access`. Mirrors Env.view.
@@ -826,6 +827,7 @@ struct Sema {
     explicit View(const Sema& x) : s(x) {}
     u32 baseCount(ClassId c) const override { return s.baseCountOf(c); }
     bool baseAt(ClassId c, u32 i, ClassId& b, Access& a) const override { return s.baseAtOf(c, i, b, a); }
+    bool isVirtualBase(ClassId c, u32 i) const override { return s.baseVirtualOf(c, i); }
     bool isIn(ClassId c) const override { return s.accessible(c); }
     u32 inMemberN() const override { return s.access.n; }
     ClassId inMember(u32 i) const override { return s.access[i]; }
@@ -4161,6 +4163,8 @@ struct Sema {
   bool elabClass(const ClassDef& d, u32 fuel = 100000) {
     if (fuel == 0) return err("classes nested too deeply");
     line = d.line;
+    for (u32 i = 0; i < d.nbases; i++)
+      if (d.baseVirtual[i]) return err("virtual base classes are not in the reference yet");
     // [basic.def.odr]/2: one definition in a translation unit
     for (u32 i = 0; i < classes.n; i++)
       if (classes[i].id == d.id) return err("redefinition of a class");

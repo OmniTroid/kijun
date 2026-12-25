@@ -1233,10 +1233,11 @@ def memberDeclarators (st : State) (cid : Lookup.ClassId) (fuel : Nat) (c : Bool
         let (_, ts) ← expect ";" ts
         pure ((out, st), ts)
 
-/-- One base-specifier ([class.derived.general]/1), not virtual in the subset: its class-or-decltype
-is found by a type-only lookup (/2). The class and the access of the base-specifier, private by
-default after `class` and public after `struct` ([class.access.base]/2). -/
-def baseSpecifier (st : State) (isClass : Bool) (ts : List Token) : Except Err ((Lookup.ClassId × Access) × List Token) := do
+/-- One base-specifier ([class.derived.general]/1): `virtual` before or after the access-specifier, at
+most once; its class-or-decltype is found by a type-only lookup (/2). The class, the access of the
+base-specifier, private by default after `class` and public after `struct` ([class.access.base]/2),
+and whether it specifies a virtual base class ([class.mi]/4). -/
+def baseSpecifier (st : State) (isClass : Bool) (ts : List Token) : Except Err ((Lookup.ClassId × Access) × Bool × List Token) := do
   let virt1 := isKw "virtual" ts
   let ts := if virt1 then ts.drop 1 else ts
   let (acc, ts) : Option Access × List Token := match ts with
@@ -1244,7 +1245,10 @@ def baseSpecifier (st : State) (isClass : Bool) (ts : List Token) : Except Err (
     | { tok := .keyword "protected", .. } :: r => (some .prot, r)
     | { tok := .keyword "private", .. } :: r => (some .priv, r)
     | r => (none, r)
-  if virt1 || isKw "virtual" ts then fail ts "virtual base classes are not in the reference yet" else
+  -- /1: `virtual access-specifier?` or `access-specifier virtual?`
+  let virt2 := !virt1 && acc.isSome && isKw "virtual" ts
+  let ts := if virt2 then ts.drop 1 else ts
+  if isKw "virtual" ts then fail ts "duplicate 'virtual' in a base-specifier" else
   let (t, ts) ← (match ts with
     | { tok := .ident _, .. } :: { tok := .punct "::", .. } :: _ => do
       match ← qualifiedType st ts with
@@ -1258,7 +1262,7 @@ def baseSpecifier (st : State) (isClass : Bool) (ts : List Token) : Except Err (
     | _ => fail ts "expected a base-specifier" : Except Err (Ty × List Token))
   if isPunct "..." ts then fail ts "a pack expansion outside a template"   -- [temp.variadic]/5
   else match t with
-    | .classT b => pure ((b, acc.getD (if isClass then .priv else .pub)), ts)
+    | .classT b => pure ((b, acc.getD (if isClass then .priv else .pub)), virt1 || virt2, ts)
     | _ => fail ts "a base-specifier does not denote a class"     -- [class.derived.general]/2
 
 /-- base-clause after the class-head-name ([class.derived.general]/1), at its `:`: a
@@ -1266,14 +1270,15 @@ base-specifier-list, each base-specifier with its own access, whose classes are 
 unions and not `final` ([class.derived.general]/2, [class.union.general]/4, [class.pre]/6), and
 none named twice ([class.mi]/3: by the class, so also through a typedef-name). The bases in the
 order of their base-specifiers. -/
-def baseClause (st : State) (isClass : Bool) (fuel : Nat) (acc : List (Lookup.ClassId × Access)) (ts : List Token) :
-    Except Err (List (Lookup.ClassId × Access) × List Token) := do
+def baseClause (st : State) (isClass : Bool) (fuel : Nat) (acc : List (Lookup.ClassId × Access)) (virt : List Nat)
+    (ts : List Token) : Except Err ((List (Lookup.ClassId × Access) × List Nat) × List Token) := do
   match fuel with
   | 0 => fail ts "too many base-specifiers"
   | fuel + 1 =>
-    let ((b, a), ts) ← baseSpecifier st isClass (ts.drop 1)
+    let ((b, a), v, ts) ← baseSpecifier st isClass (ts.drop 1)
+    let virt := if v then virt ++ [acc.length] else virt
     let acc := acc ++ [(b, a)]
-    if isPunct "," ts then baseClause st isClass fuel acc ts else pure (acc, ts)
+    if isPunct "," ts then baseClause st isClass fuel acc virt ts else pure ((acc, virt), ts)
 
 def isClassFwd : List Token → Bool
   | _ :: { tok := .ident _, .. } :: { tok := .punct ";", .. } :: _ => true
@@ -1541,8 +1546,8 @@ def classSpec (st : State) (enc : Option (Lookup.ClassId × Access)) (fuel : Nat
     | none => st
   -- the base-clause, its names checked as part of the declaration of the class
   -- ([class.access.general]/5)
-  let (baseSpec, ts) ← (if isPunct ":" ts then do
-      let (bs, ts) ← baseClause base isClass 10000 [] ts
+  let ((baseSpec, virtualBases), ts) ← (if isPunct ":" ts then do
+      let ((bs, vs), ts) ← baseClause base isClass 10000 [] [] ts
       if isUnion then fail ts "a union has no base classes"   -- [class.union.general]/4
       let rec check : List (Lookup.ClassId × Access) → List Lookup.ClassId → Except Err Unit
         | [], _ => pure ()
@@ -1552,13 +1557,13 @@ def classSpec (st : State) (enc : Option (Lookup.ClassId × Access)) (fuel : Nat
           else if seen.contains b then fail ts "a class is a direct base class more than once"   -- [class.mi]/3
           else check rest (b :: seen)
       check bs []
-      pure (bs, ts)
-    else pure ([], ts) : Except Err (List (Lookup.ClassId × Access) × List Token))
+      pure ((bs, vs), ts)
+    else pure (([], []), ts) : Except Err ((List (Lookup.ClassId × Access) × List Nat) × List Token))
   let (_, ts) ← expect "{" ts
   if qualified.isSome && isUnion != st.isUnion id then fail ts "the class-key does not agree with the class" else
   -- its definition begins: its base class, `final`, and its injected-class-name ([class.pre]/2);
   -- the members of the base classes are found in its scope after its own ([class.member.lookup]/4)
-  let base := base.beginDefinition id baseSpec final
+  let base := base.beginDefinition id baseSpec final virtualBases
   -- [class.access.general]/3: private by default after `class`, public after `struct` and `union`
   let ((ms, scope), ts) ← memberSpec (base.enter (.cls id)) name id fuel (if isClass then .priv else .pub) {} ts
   -- [class.mem.general]/8: complete at the closing brace
@@ -1566,7 +1571,7 @@ def classSpec (st : State) (enc : Option (Lookup.ClassId × Access)) (fuel : Nat
   let scope := scope.complete id
   let p : Pending := { dmis := ms.data.map (·.2), bodies := ms.methods.map (·.2), nested := ms.pending }
   let d : ClassDef := { id := id, name := name, isClass := isClass, members := ms.data.map (·.1), methods := ms.methods.map (·.1),
-                        line := line, nested := ms.nested, isUnion := isUnion, bases := baseSpec, final := final,
+                        line := line, nested := ms.nested, isUnion := isUnion, bases := baseSpec, virtualBases := virtualBases, final := final,
                         done := done,
                         outer := match qualified with | some (o, _, _, _) => some o | none => enc.map (·.1) }
   pure ((d, st.after scope, base.after scope, p), ts)

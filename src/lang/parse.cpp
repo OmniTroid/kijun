@@ -1320,17 +1320,18 @@ struct Parser {
   bool baseClause(bool isClass, ClassDef& d) {
     for (;;) {
       if (d.nbases == ClassDef::maxBases) return fail("too many base-specifiers");
-      if (!baseSpecifier(isClass, d.bases[d.nbases], d.baseAccess[d.nbases])) return false;
+      if (!baseSpecifier(isClass, d.bases[d.nbases], d.baseAccess[d.nbases], d.baseVirtual[d.nbases])) return false;
       d.nbases++;
       if (!isPunct(",")) return true;
     }
   }
-  // One base-specifier, not virtual in the subset; its class-or-decltype is found by a type-only
-  // lookup (/2). The class and the access of the base-specifier, private by default after `class`
-  // and public after `struct` ([class.access.base]/2).
-  bool baseSpecifier(bool isClass, ClassId& base, Access& acc) {
+  // One base-specifier: `virtual` before or after the access-specifier, at most once; its
+  // class-or-decltype is found by a type-only lookup (/2). The class, the access of the
+  // base-specifier, private by default after `class` and public after `struct`
+  // ([class.access.base]/2), and whether it specifies a virtual base class ([class.mi]/4).
+  bool baseSpecifier(bool isClass, ClassId& base, Access& acc, bool& virt) {
     pos++;
-    bool virt = false;
+    virt = false;
     if (isKw("virtual")) { virt = true; pos++; }
     bool given = true;
     if (isKw("public")) acc = Access::Public;
@@ -1339,7 +1340,9 @@ struct Parser {
     else given = false;
     if (given) pos++;
     else acc = isClass ? Access::Private : Access::Public;
-    if (virt || isKw("virtual")) return fail("virtual base classes are not in the reference yet");
+    if (!virt && given && isKw("virtual")) { virt = true; pos++; }
+    else if (isKw("virtual")) return fail("duplicate 'virtual' in a base-specifier");
+    if (isKw("virtual")) return fail("duplicate 'virtual' in a base-specifier");
     TypeId t;
     if (isIdent(pos) && isPunct("::", pos + 1)) {
       bool td;
@@ -2134,7 +2137,7 @@ struct Parser {
     if (!expect("{")) { lk.after(mark); return false; }
     // its definition begins: its base class, `final`, and its injected-class-name ([class.pre]/2);
     // the members of the base classes are found in its scope after its own ([class.member.lookup]/4)
-    lk.beginDefinition(d.id, d.bases, d.baseAccess, d.nbases, d.final_);
+    lk.beginDefinition(d.id, d.bases, d.baseAccess, d.baseVirtual, d.nbases, d.final_);
     lookup::Mark outerMark = lk.mark();
     lk.enter(Region::Class, d.id);
     Vec<MemberDecl> ms;

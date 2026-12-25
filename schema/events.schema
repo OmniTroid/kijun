@@ -20,7 +20,9 @@
 #                                    optional form by the value V
 #   node NAME -- doc                 a sum type, its alternatives indented below it:
 #     ALT FIELD:TYPE ... -- doc      TYPE is an id, an extern, Bool, Nat or String, or one of those
-#                                    followed by `?` (optional) or `*` (a list)
+#                                    followed by `?` (optional) or `*` (a list); `*~`, a list
+#                                    printed only when it is not empty, so that a field added
+#                                    later leaves the text of the logs without it unchanged
 #   table NAME of NODE id ID -- doc  a table of NODEs whose identity is equality of keys, indexed
 #                                    by ID: `declare` gives the entry whose key is the one
 #                                    declared, or else a new entry at the end; its key has no lists
@@ -50,7 +52,7 @@ node Event -- An effect of translation on the state (MODEL.md 2.1); the log only
   decl scope:ScopeId name:String kind:Kind -- A declaration binds `name` in `scope`, at its locus ([basic.scope.pdecl])
   member cls:ClassId access:Access name:String kind:Kind -- A member of class `cls` is declared, with its access ([class.mem.general]/3, [class.access.spec])
   classDecl cls:ClassId name:String isUnion:Bool outer:ClassId? -- A class is declared ([class.pre]/1, [dcl.type.elab]), a member of `outer` ([class.nest])
-  define cls:ClassId bases:ClassId* baseAccess:Access* isFinal:Bool head:ClassId* -- The definition of a class begins: its direct base classes in the order of their base-specifiers, with the access of each ([class.derived.general]/1, [class.access.base]/2), `final`, its injected-class-name ([class.pre]/2), and the classes `head` of which its class-head occurs in a member ([class.access.base]/5); the class scope begins after the base-clause ([basic.scope.class]/1), so every search in it sees all of them ([class.member.lookup]/4, note)
+  define cls:ClassId bases:ClassId* baseAccess:Access* virtualBases:Nat*~ isFinal:Bool head:ClassId* -- The definition of a class begins: its direct base classes in the order of their base-specifiers, with the access of each ([class.derived.general]/1, [class.access.base]/2) and the indices of the base-specifiers that contain `virtual` ([class.mi]/4), `final`, its injected-class-name ([class.pre]/2), and the classes `head` of which its class-head occurs in a member ([class.access.base]/5); the class scope begins after the base-clause ([basic.scope.class]/1), so every search in it sees all of them ([class.member.lookup]/4, note)
   complete cls:ClassId -- The class is complete, at the closing brace of its class-specifier ([class.mem.general]/8)
   enumComplete enm:EnumId -- The enumeration is complete: after its enum-base if its underlying type is fixed, else at the closing brace of its enum-specifier ([dcl.enum]/6)
 

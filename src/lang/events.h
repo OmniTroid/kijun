@@ -24,6 +24,7 @@ struct Event {
   ClassId outer{};
   Span bases{};
   Span baseAccess{};
+  Span virtualBases{};
   bool isFinal{};
   Span head{};
   EnumId enm{};
@@ -64,13 +65,14 @@ struct Event {
     x.outer = outer;
     return x;
   }
-  // The definition of a class begins: its direct base classes in the order of their base-specifiers, with the access of each ([class.derived.general]/1, [class.access.base]/2), `final`, its injected-class-name ([class.pre]/2), and the classes `head` of which its class-head occurs in a member ([class.access.base]/5); the class scope begins after the base-clause ([basic.scope.class]/1), so every search in it sees all of them ([class.member.lookup]/4, note).
-  static Event mkDefine(ClassId cls, Span bases, Span baseAccess, bool isFinal, Span head) {
+  // The definition of a class begins: its direct base classes in the order of their base-specifiers, with the access of each ([class.derived.general]/1, [class.access.base]/2) and the indices of the base-specifiers that contain `virtual` ([class.mi]/4), `final`, its injected-class-name ([class.pre]/2), and the classes `head` of which its class-head occurs in a member ([class.access.base]/5); the class scope begins after the base-clause ([basic.scope.class]/1), so every search in it sees all of them ([class.member.lookup]/4, note).
+  static Event mkDefine(ClassId cls, Span bases, Span baseAccess, Span virtualBases, bool isFinal, Span head) {
     Event x{};
     x.tag = EventKind::Define;
     x.cls = cls;
     x.bases = bases;
     x.baseAccess = baseAccess;
+    x.virtualBases = virtualBases;
     x.isFinal = isFinal;
     x.head = head;
     return x;
@@ -356,6 +358,7 @@ struct EventTable {
   Vec<Event> v;
   Vec<ClassId> poolClassId;
   Vec<Access> poolAccess;
+  Vec<u32> poolNat;
   u32 size() const { return v.n; }
   EventId push(const Event& e) {
     v.push(e);
@@ -498,6 +501,10 @@ inline void print(FILE* f, const Event& x, const EventTable& log, const PrintCx&
       printList(f, x.bases, [&](u32 i) { printId(f, log.poolClassId[i].v); });
       fputs(" baseAccess=", f);
       printList(f, x.baseAccess, [&](u32 i) { printAccess(f, log.poolAccess[i], cx); });
+      if (x.virtualBases.n) {
+        fputs(" virtualBases=", f);
+        printList(f, x.virtualBases, [&](u32 i) { printNat(f, log.poolNat[i], cx); });
+      }
       fputs(" isFinal=", f);
       printBool(f, x.isFinal, cx);
       fputs(" head=", f);

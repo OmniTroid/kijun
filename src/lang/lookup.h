@@ -89,30 +89,48 @@ inline void ambiguousMessage(char* buf, u32 cap, Str n) {
   snprintf(buf, cap, "'%.*s' is ambiguous: base class subobjects declare it differently", (int)n.n, n.p);
 }
 
-// A lookup set S(N, C) ([class.member.lookup]/2), as far as its result needs: the number of its
-// subobjects (none: empty), whether its declaration set is invalid, and otherwise that set as the
-// search in the class that declares the members found it (LSet in Lookup.lean). With non-virtual
-// bases the subobjects of two direct base classes are never base class subobjects of one another
-// ([class.mi]/4), so the first case of the merge (/5) applies only to an empty set, and the count
-// is all the merge needs of the subobject set.
+// A lookup set S(N, C) ([class.member.lookup]/2; LSet in Lookup.lean): its subobject set (empty: an
+// empty set), whether its declaration set is invalid, and otherwise that set as the search in the
+// class that declares the members found it. The subobjects are those of C (Sub), a virtual base
+// class's once however many paths reach it ([class.mi]/6). Its owner frees `subs`.
 struct LSet {
-  u32 subs = 0;
+  Vec<Sub> subs;
   bool invalid = false;
   Found f;
-  // [class.member.lookup]/5: merging the lookup set `b` of a base class subobject into this one.
-  void merge(const LSet& b) {
-    if (b.subs == 0) return;
-    if (subs == 0) {
+  void release() { free(subs.p); subs = Vec<Sub>{}; }
+  bool has(const Sub& s) const {
+    for (u32 i = 0; i < subs.n; i++)
+      if (subs[i] == s) return true;
+    return false;
+  }
+  // Each subobject of `a` is a base class subobject of one of `b`, subobjects of class `c`.
+  static bool allBelow(const AccessView& v, ClassId c, const LSet& a, const LSet& b) {
+    for (u32 i = 0; i < a.subs.n; i++) {
+      bool below = false;
+      for (u32 j = 0; j < b.subs.n && !below; j++) below = v.isBaseSub(c, a.subs[i], b.subs[j]);
+      if (!below) return false;
+    }
+    return true;
+  }
+  // [class.member.lookup]/5: merging the lookup set `b` of a base class subobject into this one, both
+  // sets of subobjects of class `c` (LSet.merge). Takes `b`'s subobjects.
+  void merge(const AccessView& v, ClassId c, LSet& b) {
+    if (b.subs.n == 0 || allBelow(v, c, b, *this)) { b.release(); return; }
+    if (subs.n == 0 || allBelow(v, c, *this, b)) {
+      release();
       *this = b;
+      b.subs = Vec<Sub>{};
       return;
     }
     if (!invalid && !b.invalid && f.sameDecls(b.f)) f.inaccessible = f.inaccessible && b.f.inaccessible;
     else invalid = true;
-    subs += b.subs;
+    for (u32 i = 0; i < b.subs.n; i++)
+      if (!has(b.subs[i])) subs.push(b.subs[i]);
+    b.release();
   }
   // /6: the result of the search in class `c`: false if empty.
   bool result(ClassId c, Found& out) const {
-    if (subs == 0) return false;
+    if (subs.n == 0) return false;
     if (invalid) {
       out = Found{};
       out.kind = Found::NonType;
@@ -135,12 +153,18 @@ LSet lookupSetOf(const AccessView& v, ClassId x, F& find, u32 fuel = 1000) {
   if (fuel == 0) return r;
   Found f;
   if (find(x, f)) {
-    r.subs = 1;
+    r.subs.push(Sub{});
     r.f = f;
     return r;
   }
   u32 nb = v.baseCount(x);
-  for (u32 i = 0; i < nb; i++) r.merge(lookupSetOf(v, v.baseClass(x, i), find, fuel - 1));
+  for (u32 i = 0; i < nb; i++) {
+    ClassId b = v.baseClass(x, i);
+    bool virt = v.isVirtualBase(x, i);
+    LSet s = lookupSetOf(v, b, find, fuel - 1);
+    for (u32 j = 0; j < s.subs.n; j++) s.subs[j] = AccessView::under(s.subs[j], virt, b, i);
+    r.merge(v, x, s);
+  }
   return r;
 }
 
@@ -284,6 +308,15 @@ struct State {
     a = log.poolAccess[log[r.def].baseAccess.from + i];
     return true;
   }
+  // The base-specifier `i` of class `c` contains `virtual` ([class.mi]/4; ClassRec.virtualBases).
+  bool baseVirtual(ClassId c, u32 i) const {
+    ClassIdx r;
+    if (!readCls(c, r) || r.def.v == NONE) return false;
+    Span vs = log[r.def].virtualBases;
+    for (u32 j = 0; j < vs.n; j++)
+      if (log.poolNat[vs.from + j] == i) return true;
+    return false;
+  }
   ClassId outerClass(ClassId c) const { ClassIdx r; return readCls(c, r) ? log[r.decl].outer : ClassId{}; }
   // The injected-class-name of class `x` ([class.pre]/2) if it is `n`: the start of its definition.
   EventId injectedName(ClassId x, Str n) const {
@@ -356,15 +389,19 @@ struct State {
   }
   // Its definition begins: its direct base classes with the accesses of their base-specifiers,
   // `final`, its injected-class-name, and the access context at its class-head.
-  void beginDefinition(ClassId c, const ClassId* bases, const Access* accs, u32 nb, bool final_) {
+  void beginDefinition(ClassId c, const ClassId* bases, const Access* accs, const bool* virt, u32 nb, bool final_) {
     Span bs{log.poolClassId.n, nb};
     for (u32 i = 0; i < nb; i++) log.poolClassId.push(bases[i]);
     Span as{log.poolAccess.n, nb};
     for (u32 i = 0; i < nb; i++) log.poolAccess.push(accs[i]);
+    // the indices of the virtual base-specifiers ([class.mi]/4)
+    Span vs{log.poolNat.n, 0};
+    for (u32 i = 0; i < nb; i++)
+      if (virt[i]) { log.poolNat.push(i); vs.n++; }
     // innermost first, as the reference's access context lists them
     Span head{log.poolClassId.n, access.n};
     for (u32 i = access.n; i > 0; i--) log.poolClassId.push(access[i - 1]);
-    add(Event::mkDefine(c, bs, as, final_, head));
+    add(Event::mkDefine(c, bs, as, vs, final_, head));
   }
   // [class.mem.general]/8: complete at the closing brace.
   void complete(ClassId c) { add(Event::mkComplete(c)); }
@@ -437,6 +474,7 @@ struct State {
     View(const State& st, ClassId x = ClassId{}, bool ctx = true) : s(st), extra(x), useAccess(ctx) {}
     u32 baseCount(ClassId c) const override { return s.baseCount(c); }
     bool baseAt(ClassId c, u32 i, ClassId& b, Access& a) const override { return s.baseAt(c, i, b, a); }
+    bool isVirtualBase(ClassId c, u32 i) const override { return s.baseVirtual(c, i); }
     bool any() const override { return useAccess && s.any; }
     u32 inMemberN() const override {
       if (useAccess) return s.access.n;
@@ -482,7 +520,10 @@ struct State {
       f.inaccessible = x != c && !v.memberAccessible(x, Access::Public, c);
       return true;
     };
-    return lookupSetOf(View(*this), c, find).result(c, out);
+    LSet set = lookupSetOf(View(*this), c, find);
+    bool r = set.result(c, out);
+    set.release();
+    return r;
   }
   // A search in the scope `si` ([basic.lookup.general]/3).
   bool searchScope(u32 si, Str n, bool typeOnly, Found& out) const {
@@ -556,7 +597,9 @@ struct State {
           g.injected = true;
           return true;
         };
-        lookupSetOf(View(*this), c, find).result(c, f);
+        LSet set = lookupSetOf(View(*this), c, find);
+        set.result(c, f);
+        set.release();
         return f;
       }
       case Lookup::Own: {
@@ -666,6 +709,13 @@ struct State {
     u32 saved = limit;
     limit = p;
     bool r = baseAt(c, i, b, a);
+    limit = saved;
+    return r;
+  }
+  bool baseVirtualAt(u32 p, ClassId c, u32 i) const {
+    u32 saved = limit;
+    limit = p;
+    bool r = baseVirtual(c, i);
     limit = saved;
     return r;
   }

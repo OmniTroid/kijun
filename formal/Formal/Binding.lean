@@ -167,8 +167,9 @@ theorem toList_head {α : Type} (o : Option α) : o.toList.head? = o := by cases
 
 /-- [class.member.lookup]/5: merging lookup sets keeps a declaration set one of theirs, so it still
 starts with the declaration a search found. -/
-theorem merge_starts (a b : LSet) (ha : ∀ f, a.decls = some f → Starts f) (hb : ∀ f, b.decls = some f → Starts f) :
-    ∀ f, (a.merge b).decls = some f → Starts f := by
+theorem merge_starts (isBase : Access.Sub → Access.Sub → Bool) (a b : LSet) (ha : ∀ f, a.decls = some f → Starts f)
+    (hb : ∀ f, b.decls = some f → Starts f) :
+    ∀ f, (a.merge isBase b).decls = some f → Starts f := by
   intro f h
   unfold LSet.merge at h
   split at h
@@ -182,10 +183,10 @@ theorem merge_starts (a b : LSet) (ha : ∀ f, a.decls = some f → Starts f) (h
         · cases h
       · cases h
 
-theorem mergeBases_starts (s : Read → Log) (sub : ClassId → Q LSet)
+theorem mergeBases_starts (s : Read → Log) (sub : ClassId → Q LSet) (v : Access.View) (c : ClassId)
     (hsub : ∀ x f, (run s (sub x)).decls = some f → Starts f) :
     ∀ (bs : List (ClassId × Nat)) (acc : LSet), (∀ f, acc.decls = some f → Starts f) →
-      ∀ f, (run s (mergeBases sub bs acc)).decls = some f → Starts f
+      ∀ f, (run s (mergeBases sub v c bs acc)).decls = some f → Starts f
   | [], acc, h => by
     intro f hf
     simp only [mergeBases, run_pure] at hf
@@ -194,11 +195,12 @@ theorem mergeBases_starts (s : Read → Log) (sub : ClassId → Q LSet)
     intro f hf
     simp only [mergeBases] at hf
     rw [run_bind] at hf
-    exact mergeBases_starts s sub hsub bs _ (merge_starts _ ((run s (sub b)).under k) h (fun g hg => hsub b g hg)) f hf
+    exact mergeBases_starts s sub v c hsub bs _
+      (merge_starts _ _ ((run s (sub b)).under (v.isVirtual c k) b k) h (fun g hg => hsub b g hg)) f hf
 
 /-- The lookup set of a name in a class ([class.member.lookup]/3, /4) has a declaration set that
 starts with the declaration the search in the scope of the class that declares it found. -/
-theorem lookupSet_starts (s : Read → Log) (bases : ClassId → List ClassId) (find : ClassId → Q (Option Found))
+theorem lookupSet_starts (s : Read → Log) (bases : Access.View) (find : ClassId → Q (Option Found))
     (hf : ∀ x a, run s (find x) = some a → Starts a) :
     ∀ (fuel : Nat) (x : ClassId) (f : Found), (run s (lookupSet bases find fuel x)).decls = some f → Starts f
   | 0, _, f, h => by simp [lookupSet, run_pure] at h
@@ -213,7 +215,7 @@ theorem lookupSet_starts (s : Read → Log) (bases : ClassId → List ClassId) (
       exact hf x a hx
     | none =>
       rw [hx] at h
-      exact mergeBases_starts s _ (fun y g hg => lookupSet_starts s bases find hf fuel y g hg) _ {}
+      exact mergeBases_starts s _ bases x (fun y g hg => lookupSet_starts s bases find hf fuel y g hg) _ {}
         (fun g hg => by cases hg) f h
 
 /-- The result of the search (/6), an invalid declaration set included, which has none. -/

@@ -368,6 +368,9 @@ structure ClassDef where
   /-- Its base-clause ([class.derived.general]/1): the direct base classes in the order of their
   base-specifiers, each with the access of its base-specifier ([class.access.base]/2). -/
   bases : List (Lookup.ClassId × Access) := []
+  /-- The indices of its base-specifiers that contain `virtual`, which specify virtual base classes
+  ([class.mi]/4). -/
+  virtualBases : List Nat := []
   /-- Marked `final` ([class.pre]/1). -/
   final : Bool := false
   /-- The event of its completion, at its closing brace ([class.mem.general]/8). -/

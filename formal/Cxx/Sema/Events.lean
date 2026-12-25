@@ -16,8 +16,8 @@ inductive Event where
   | member (cls : ClassId) (access : Access) (name : String) (kind : Kind)
   /-- A class is declared ([class.pre]/1, [dcl.type.elab]), a member of `outer` ([class.nest]) -/
   | classDecl (cls : ClassId) (name : String) (isUnion : Bool) (outer : Option ClassId)
-  /-- The definition of a class begins: its direct base classes in the order of their base-specifiers, with the access of each ([class.derived.general]/1, [class.access.base]/2), `final`, its injected-class-name ([class.pre]/2), and the classes `head` of which its class-head occurs in a member ([class.access.base]/5); the class scope begins after the base-clause ([basic.scope.class]/1), so every search in it sees all of them ([class.member.lookup]/4, note) -/
-  | define (cls : ClassId) (bases : List ClassId) (baseAccess : List Access) (isFinal : Bool) (head : List ClassId)
+  /-- The definition of a class begins: its direct base classes in the order of their base-specifiers, with the access of each ([class.derived.general]/1, [class.access.base]/2) and the indices of the base-specifiers that contain `virtual` ([class.mi]/4), `final`, its injected-class-name ([class.pre]/2), and the classes `head` of which its class-head occurs in a member ([class.access.base]/5); the class scope begins after the base-clause ([basic.scope.class]/1), so every search in it sees all of them ([class.member.lookup]/4, note) -/
+  | define (cls : ClassId) (bases : List ClassId) (baseAccess : List Access) (virtualBases : List Nat) (isFinal : Bool) (head : List ClassId)
   /-- The class is complete, at the closing brace of its class-specifier ([class.mem.general]/8) -/
   | complete (cls : ClassId)
   /-- The enumeration is complete: after its enum-base if its underlying type is fixed, else at the closing brace of its enum-specifier ([dcl.enum]/6) -/
@@ -29,7 +29,7 @@ def Event.print : Event → String
   | .decl x_scope x_name x_kind => "decl" ++ " scope=" ++ printScopeId x_scope ++ " name=" ++ printString x_name ++ " kind=" ++ printKind x_kind
   | .member x_cls x_access x_name x_kind => "member" ++ " cls=" ++ printClassId x_cls ++ " access=" ++ printAccess x_access ++ " name=" ++ printString x_name ++ " kind=" ++ printKind x_kind
   | .classDecl x_cls x_name x_isUnion x_outer => "classDecl" ++ " cls=" ++ printClassId x_cls ++ " name=" ++ printString x_name ++ " isUnion=" ++ printBool x_isUnion ++ " outer=" ++ (printOption printClassId) x_outer
-  | .define x_cls x_bases x_baseAccess x_isFinal x_head => "define" ++ " cls=" ++ printClassId x_cls ++ " bases=" ++ (printList printClassId) x_bases ++ " baseAccess=" ++ (printList printAccess) x_baseAccess ++ " isFinal=" ++ printBool x_isFinal ++ " head=" ++ (printList printClassId) x_head
+  | .define x_cls x_bases x_baseAccess x_virtualBases x_isFinal x_head => "define" ++ " cls=" ++ printClassId x_cls ++ " bases=" ++ (printList printClassId) x_bases ++ " baseAccess=" ++ (printList printAccess) x_baseAccess ++ (if x_virtualBases.isEmpty then "" else " virtualBases=" ++ (printList printNat) x_virtualBases) ++ " isFinal=" ++ printBool x_isFinal ++ " head=" ++ (printList printClassId) x_head
   | .complete x_cls => "complete" ++ " cls=" ++ printClassId x_cls
   | .enumComplete x_enm => "enumComplete" ++ " enm=" ++ printEnumId x_enm
 
@@ -189,7 +189,7 @@ def Read.matches : Read → Event → Bool
   | .names r_scope r_name, .decl e_scope e_name _ => r_scope == e_scope && r_name == e_name
   | .member r_cls r_name, .member e_cls _ e_name _ => r_cls == e_cls && r_name == e_name
   | .cls r_cls, .classDecl e_cls _ _ _ => r_cls == e_cls
-  | .cls r_cls, .define e_cls _ _ _ _ => r_cls == e_cls
+  | .cls r_cls, .define e_cls _ _ _ _ _ => r_cls == e_cls
   | .complete r_cls, .complete e_cls => r_cls == e_cls
   | .enumComplete r_enm, .enumComplete e_enm => r_enm == e_enm
   | _, _ => false
