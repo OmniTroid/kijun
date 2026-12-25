@@ -57,6 +57,15 @@ section numbers below refer to it.
   rewrites them and `make test` fails if they are stale. Types the schema names but does not define
   (`Kind`, `Region`, `Access`, `Ty`, `RefQual`) are written by hand in `EventTypes.lean` and
   `eventtypes.h`, with their printers.
+- The `define` event records a class's direct base classes as two lists of one length, `bases`
+  (`ClassId*`) and `baseAccess` (`Access*`), in the order of the base-specifiers (S15; before it,
+  `base:ClassId?` and one `baseAccess`). Reason: a class has any number of direct bases, each with its
+  own access, and the order is the order of their subobjects and of their merge in class member
+  lookup ([class.derived.general]/2, [class.member.lookup]/4); they stay in `define`, not one event
+  per base-specifier, since the class scope begins after the whole base-clause
+  ([basic.scope.class]/1), so no lookup point sees part of it, and the read `.cls c` already answers
+  them. Two lists rather than a list of pairs because a field is an ID, an extern, `Bool`, `Nat` or
+  `String`; the printed log changed accordingly (`bases=[..] baseAccess=[..]`) for every class.
 - `table NAME of NODE id ID` declares a table of NODEs whose identity is equality of keys, indexed
   by ID. The generator writes for it, in Lean, an instance of the one table of `formal/Cxx/Table.lean`
   (`declare`, which finds the key or adds it at the end, `find?`, which finds it without adding it,
@@ -303,11 +312,12 @@ completeness of the log at the point it has reached (`Lookup.isComplete`). The
 member named by a class member access, whose class only semantic analysis knows,
 is still found in its own records of complete classes (MODEL 14 lists these).
 
-Until the general class member lookup ([class.member.lookup], MODEL 11) is
-built, the language subset has single inheritance only: the lookup set of a name
-is that of the nearest class on the chain of base classes that declares it
-(`Lookup.nearest`, which the parser's classification and semantic analysis's
-binding of members both use). Its
+Class member lookup ([class.member.lookup], MODEL 11) computes lookup sets for
+non-virtual inheritance: a declaration set and the subobjects, by their paths of
+base-specifiers, merged over the direct bases in order (`Lookup.lookupSet`,
+`LSet.merge`, which the parser's classification and semantic analysis's binding of
+members both use); virtual bases, whose subobjects are shared, will need the
+subobject sets to identify shared subobjects rather than paths. Its
 access rules for base classes and their members ([class.access.base],
 [class.protected]) are one pure module, `formal/Cxx/Sema/Access.lean`, mirrored
 by `src/lang/access.h`, which the parser (for member types) and semantic
@@ -525,11 +535,13 @@ Where the work actually stands, and what was deliberately done out of order:
 - Step 2 is done for the preprocessor and phases 5 and 6 (reference and C++, four dialects).
 - Step 3 is done without the IR: the language subset (reference first, then C++) parses,
   analyzes and runs in the abstract machine on the typed tree. Step 5 has started on top of it:
-  classes with single inheritance are in, with virtual functions (overriding, final overriders,
-  virtual calls by the dynamic type, also during construction and destruction, virtual destructors,
-  pure virtual functions and abstract classes, covariant return types; S14), and so is overloading of
-  functions, member functions, constructors and assignment operators (S3, S4); multiple and virtual
-  inheritance and templates are not.
+  classes with non-virtual inheritance from any number of base classes are in (lookup sets and
+  ambiguous bases, access through several paths, the Itanium layout of several bases; S15), with
+  virtual functions under single inheritance (overriding, final overriders, virtual calls by the
+  dynamic type, also during construction and destruction, virtual destructors, pure virtual functions
+  and abstract classes, covariant return types; S14), and so is overloading of functions, member
+  functions, constructors and assignment operators (S3, S4); virtual functions in a class with
+  several bases, virtual inheritance and templates are not.
 - Step 1 is built for what the subset uses (S6):
   - the schema generator, with one schema, the event log and the tables of entities
     (`schema/events.schema`; "Storage" above says what it generates and what it must generate

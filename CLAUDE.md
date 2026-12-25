@@ -53,15 +53,21 @@ DESIGN.md, build order).
   bit-fields; and unions with their active member, anonymous unions included;
   variant members of anonymous union members initialized by mem-initializers and named by pointers to
   members, with the variant-member rules of [class.base.init] for unions' own constructors;
-  single non-virtual inheritance: base class subobjects and their layout,
-  aggregates with a base, member lookup in base classes and access through them,
-  base initializers and the special members of a derived class, derived-to-base
-  conversions, slicing copies and `static_cast` to a derived class; overloaded functions that
+  non-virtual inheritance from any number of base classes: base class subobjects in declaration
+  order and their Itanium layout (primary base, empty bases at offset 0 unless that conflicts, tail
+  padding), aggregates with bases and designators of their members, class member lookup by lookup
+  sets merged over the bases ([class.member.lookup]/3 to /6: invalid sets, members found through two
+  subobjects of one class) and access through several paths ([class.paths]), base initializers and
+  the special members of a derived class, derived-to-base conversions along the unique path to an
+  unambiguous base (ambiguous ones ill-formed: conversions, member access by [expr.ref]/9, `.*`,
+  `?:`, comparisons, `static_cast` down, and calls that select such a sequence), slicing copies and
+  `static_cast` to a derived class, checked by the machine on the recorded path; overloaded functions that
   are not members, with default arguments, implicit conversion sequences and overload
   resolution; overloaded member functions with cv- and ref-qualifiers, static ones among them,
   constructors and assignment operators chosen by overload resolution; `?:` with operands of
   class type ([expr.cond]/4); deleted and non-public destructors, checked wherever one is
-  potentially invoked; and virtual functions with that single inheritance: `virtual`, `override`,
+  potentially invoked; and virtual functions with single inheritance (a class with several bases
+  that is polymorphic or has a polymorphic base stops as not in the reference yet): `virtual`, `override`,
   `final` and pure-specifiers, overriding by correspondence and the table of final overriders of each
   class, virtual calls by the dynamic type of the object, also during construction and destruction
   ([class.cdtor]/4), virtual destructors, pure virtual functions and abstract classes, and covariant
@@ -192,9 +198,15 @@ DESIGN.md, build order).
   of destruction (`DtorPlan.dynamic`); a virtual call reads it and runs the table's final overrider,
   detecting [basic.life]/7, [class.base.init]/18 (for polymorphic classes), [class.cdtor]/4 and
   [class.abstract]/6. `Formal/Virtual.lean` proves the table's and the steps' cheap properties.
-- Next: multiple and virtual inheritance, reference first, then C++ (with [conv.mem]/2, and S13's paths
-  of member pointers and their comparison to revisit; ambiguous final overriders, [class.virtual]/2;
-  primary bases and virtual table pointers of several bases). Open from S12: member function calls in
-  the class's own definition (`E.f()`, `C::f()`), which need the member functions' records at their
-  point of declaration. Open from S14: [class.base.init]/18 for classes that are not polymorphic, which
-  needs construction states (MODEL 9.1).
+- Next: virtual functions with several base classes (final overriders per base class subobject with
+  the adjustment of `this` along a path, a dynamic-type record in each secondary base's vptr cell set
+  by every constructor and destructor plan, abstractness per subobject, covariant returns through a
+  secondary base; [class.virtual]/2, /8, /9, [class.abstract]/4, [class.cdtor]/3, /4), reference first,
+  then C++; then virtual base classes (layout, construction by the most derived class
+  [class.base.init]/15, [conv.ptr]/3's undefined case, [class.virtual]/2's ambiguous final overriders,
+  [class.member.lookup]/6 with shared subobjects, where subobject sets must identify shared
+  subobjects instead of paths), then [conv.mem]/2 with S13's member-pointer paths and their comparison
+  revisited. Open from S12: member function calls in the class's own definition (`E.f()`, `C::f()`),
+  which need the member functions' records at their point of declaration. Open from S14:
+  [class.base.init]/18 for classes that are not polymorphic, which needs construction states (MODEL
+  9.1).

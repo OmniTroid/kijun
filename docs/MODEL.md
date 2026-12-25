@@ -788,8 +788,9 @@ Covered: integer types and `bool`, the standard floating-point types,
 enumerations, pointers, arrays and lvalue references, classes with non-static
 data members, non-static member functions, constructors, destructors,
 assignment operators, static members, nested classes and member types,
-bit-fields and unions, anonymous ones included, single non-virtual inheritance (base class
-subobjects, layout, aggregates, member lookup and access through bases), virtual functions with it
+bit-fields and unions, anonymous ones included, non-virtual inheritance with any number of base
+classes (base class subobjects, layout, aggregates, lookup sets and access through bases, ambiguous
+bases), virtual functions with single inheritance
 (overriding, final overriders, virtual calls, the dynamic type during construction and destruction,
 virtual destructors, pure virtual functions and abstract classes, covariant return types), type aliases, braced
 and designated initializers,
@@ -1203,7 +1204,7 @@ parsed by `methodBodies` in `formal/Cxx/Syntax/Parser.lean`):
   the overload with its parameter-type-list and qualifiers. Each overload is a function of the table
   (section 3).
 - **[D]** A call of a member function ([over.call.func]/2, /3) is overload resolution among the member
-  functions that lookup finds ([class.member.lookup]: those of the nearest class that declares the
+  functions that lookup finds ([class.member.lookup]: the declaration set of the lookup set of the
   name), for an argument list with the implied object argument first: the object expression of a
   member access, `(*this)` for a name used without one in a member function of the designating class
   or of a class derived from it, and otherwise a contrived object. The implicit object parameter of a
@@ -1753,64 +1754,107 @@ union cases of the initializers in `formal/Cxx/Sema/Elab.lean`; `checkActive`, `
 - **[I]** Not accepted yet: a union member of a class type whose copy constructor, copy assignment
   operator or destructor is not trivial; anonymous unions at namespace scope (`static`).
 
-Single non-virtual inheritance (`baseClause`, `inheritedNames`, `qualFind` and the base keys of `Names`
-in `formal/Cxx/Syntax/Parser.lean`; `formal/Cxx/Sema/Access.lean`; `lookupMember`, `memberAccess`,
-`initDesigList` and the base class subobject in `elabClass`, `formal/Cxx/Sema/Elab.lean`;
-`classLayout` in `formal/Cxx/Sema/Types.lean`):
+Non-virtual inheritance (S15 for several base classes; `baseSpecifier` and `baseClause` in
+`formal/Cxx/Syntax/Parser.lean`; `LSet`, `LSet.merge`, `lookupSet`, `searchClass` and the `define`
+event's bases in `formal/Cxx/Sema/Lookup.lean`; `formal/Cxx/Sema/Access.lean`; `lookupMember`,
+`basePath`, `toBase`, `memberAccess`, `initDesigList` and the base class subobjects in `elabClass`,
+`formal/Cxx/Sema/Elab.lean`; `classLayout` and `baseStep` in `formal/Cxx/Sema/Types.lean`):
 
-- **[D]** A base-clause ([class.derived.general]/1) has one base-specifier in the subset, not
-  virtual. Its class-or-decltype is found by a type-only lookup and denotes a complete class (/2),
-  not the class being defined, not a union, and not one marked `final` ([class.pre]/6); a union has
-  no base class ([class.union.general]/4). The base-specifier is private by default after `class`
-  and public after `struct` ([class.access.base]/2). `final` is accepted on any class.
-- **[D]** The base class subobject is the first subobject of an object of the derived class, index 0
-  of the paths of its subobjects ([class.derived.general]/2), followed by the members. So it is the
-  first element of an aggregate ([dcl.init.aggr]/2), initialized first and destroyed last by the
-  implicit special member functions and destructors ([class.base.init]/13, [class.dtor]/13), copied
-  and assigned first ([class.copy.ctor]/15, [class.copy.assign]/12), and counts as a subobject for
-  their deletion. It is not a member: pointers into it and into a member of the derived class are
-  not ordered ([expr.rel]/4), and the machine stops at `unspecified` there. A standard-layout class
-  object is pointer-interconvertible with its base class subobject and its first non-static data
-  member ([basic.compound]/4).
-- **[D]** [class.prop]/2 with a base class: standard-layout needs a standard-layout base, the
-  non-static data members and bit-fields of the class and its base classes declared in one class,
-  and no base class whose type is in the set M of the class (the types that can be at offset 0
-  other than base classes).
-- **[I]** Target policy, the Itanium C++ ABI as on arm64 Darwin (the order of base class
-  subobjects is unspecified, [class.derived.general]/5; when a subobject has zero size is
-  implementation-defined, [intro.object]/10): the base class subobject is at offset 0 (after the
-  virtual table pointer of a polymorphic class whose base is not, below). An empty
+- **[D]** A base-clause ([class.derived.general]/1) is a base-specifier-list; each base-specifier is
+  not virtual in the subset (a `virtual` one is not in the reference yet), has its own access,
+  private by default after `class` and public after `struct` ([class.access.base]/2), and its
+  class-or-decltype is found by a type-only lookup outside the class scope, which begins after the
+  base-clause ([basic.scope.class]/1), and denotes a complete class (/2), not the class being
+  defined, not a union and not one marked `final` ([class.pre]/6); a union has no base class
+  ([class.union.general]/4). A class is not a direct base class twice, decided by the class, so also
+  `struct Y : X, T` with `typedef X T` ([class.mi]/3); one that is both a direct and an indirect base
+  class is well-formed (its note). `final` is accepted on any class. The `define` event records the
+  ordered list of bases with their accesses (`bases`, `baseAccess`; DESIGN.md "Storage"), and since
+  it is committed at the `{`, every point in the class scope has all of them: [class.member.lookup]/4's
+  note (an incomplete class considers only the base-specifiers before the point) holds by
+  construction.
+- **[D]** The base class subobjects are the first subobjects of an object of the derived class, in
+  the order of the base-specifiers, indices 0 to n-1 of the paths of its subobjects
+  ([class.derived.general]/2), followed by the members; each occurrence of a class in the lattice of
+  bases is a distinct subobject ([class.mi]/4), reached by a path of base-specifier indices
+  (`Access.View.paths`, which are also its subobject path). So they are the first elements of an
+  aggregate ([dcl.init.aggr]/2), initialized first and destroyed last by the implicit special member
+  functions and destructors ([class.base.init]/15, [class.dtor]/13), copied and assigned first, in
+  order ([class.copy.ctor]/15, [class.copy.assign]/12), and count as subobjects for their deletion.
+  They are not members: pointers into two of them, or into one and into a member of the derived
+  class, are not ordered ([expr.rel]/4), and the machine stops at `unspecified` there. A
+  standard-layout class object is pointer-interconvertible with each of its base class subobjects
+  and its first non-static data member ([basic.compound]/7).
+- **[D]** [class.prop]/2 with base classes: standard-layout needs standard-layout bases, at most one
+  base class subobject of any given type, the non-static data members and bit-fields of the class and
+  its base classes declared in one class, and no base class whose type is in the set M of the class
+  (the types that can be at offset 0 other than base classes).
+- **[I]** Target policy, the Itanium C++ ABI 2.4 as on arm64 Darwin and x86-64 Linux (the order of
+  base class subobjects is unspecified, [class.derived.general]/5; when a subobject has zero size is
+  implementation-defined, [intro.object]/10): a dynamic class's primary base (its first dynamic
+  base) goes first, at offset 0; then the other bases in declaration order (`baseStep`). An empty
   base class (no non-static data member, no unnamed bit-field of nonzero width, no base that is not
-  empty) takes no space, so the members start at offset 0; otherwise they start at the base's data
-  size, which is its size if it is POD for the purpose of layout and the end of its data otherwise,
-  so a derived class's members can take the tail padding of a base that is not POD. A member whose
-  empty class subobjects would be at the address of another subobject of the same class moves on by
-  its alignment until none is ([intro.object]/10: two subobjects of one type do not share an
-  address). The size covers the base class subobject's. A class is POD for the purpose of layout
-  unless it is dynamic (polymorphic), has a base class, a user-provided constructor, copy assignment operator or destructor,
-  a default member initializer, a member of reference type or of a class type (or array) that is
-  not POD, or non-static data members of different access. On x86-64 Linux, Clang and GCC also
-  count a class whose non-static data members are all private or all protected as not POD; arm64
-  Darwin does not; the tests avoid such a base with tail padding. Checked with Clang for both
-  targets and GCC on x86-64.
-- **[D]** Member name lookup ([class.member.lookup]/3, /4): with single inheritance the lookup set of
-  a name in a class is that of the nearest class on the chain of its base classes whose scope
-  declares it, so a declaration of the derived class hides the base's of that name, a data member
-  hiding a member function and a member function another of a different type. The names of the base
-  classes are in scope after the class's own wherever the class scope is: member function bodies,
-  default member initializers, bit-field widths, static member initializers, nested classes and the
-  parts of out-of-class definitions after the declarator-id. `B::m`, `D::B::m` (the
-  injected-class-name of a base class is a member, [class.pre]/2) and `E.B::m` name members of base
-  classes; the class of the nested-name-specifier is the designating class, which the object's
-  class must be or be derived from. `&D::m` for a member `m` of a base class `B` has type `T B::*`
-  ([expr.unary.op]/3), and `E1.*E2` accepts an object of a class derived from the member pointer's
-  class ([expr.mptr.oper]/2, /3).
-- **[D]** Access ([class.access.base], `formal/Cxx/Sema/Access.lean`): a member as a member of a
-  derived class has the access its base-specifier gives (/1), a private member of the base none.
-  A member is accessible as designated in a class `N` by /5, a base class by /4; `R` occurs in a
-  direct member of the classes in `env.access` (the class of the member function and those enclosing
-  it). A non-static member named by member access also needs the object expression to convert to a
-  pointer to the designating class (/6), and a protected one an object of a class through which
+  empty) goes at offset 0 unless an empty class subobject of the same type is already there, and
+  otherwise like one that is not empty; that goes at the data size so far, aligned for it, moved on by
+  its alignment while one of its empty class subobjects would be at the address of another of the
+  same class ([intro.object]/10: two subobjects of one type do not share an address), and extends the
+  data size to its end, its non-virtual size (`dsize`: its size if it is POD for the purpose of
+  layout, otherwise its size before the rounding to its alignment), so the next base or member can
+  take the tail padding of a base that is not POD. The members follow from the data size, a member
+  whose empty class subobjects would be at the address of another subobject of the same class moving
+  on by its alignment. The size covers the base class subobjects'. A class is POD for the purpose of
+  layout unless it is dynamic (polymorphic), has a base class, a user-provided constructor, copy
+  assignment operator or destructor, a default member initializer, a member of reference type or of a
+  class type (or array) that is not POD, or non-static data members of different access. On x86-64
+  Linux, Clang and GCC also count a class whose non-static data members are all private or all
+  protected as not POD; arm64 Darwin does not; the tests avoid such a base with tail padding. Checked
+  with Clang for both targets and GCC on x86-64 (`base-layout.cpp`, `mb-layout.cpp`). The layout of
+  every class with at most one base is what it was before S15.
+- **[D]** Member name lookup ([class.member.lookup]/2 to /6, `lookupSet`): the lookup set `S(N,C)` is a
+  declaration set and a set of subobjects of `C`, each by its path. If the search in the scope of `C`
+  (its own members of the name, then its injected-class-name) finds declarations, they are the
+  declaration set with `C` itself as the subobject (/3), so a declaration of the derived class hides
+  every base class's of that name, a data member hiding a member function and a member function
+  another of a different type. Otherwise the lookup sets of the direct base class subobjects are
+  merged in the order of the base-specifiers (/4) by /5 (`LSet.merge`): an empty set changes nothing,
+  a set whose subobjects are all base class subobjects of the other's is dropped (with non-virtual
+  bases this never happens between two non-empty sets, the subobjects of different direct bases being
+  distinct), different declaration sets give an invalid one, and equal ones are shared with the union
+  of the subobjects. Declaration sets are compared with type declarations, injected-class-names
+  included, replaced by the types they designate (/2), and the others as sets of events
+  (`Found.sameDecls`), so a static member, an enumerator, a nested type or an injected-class-name found
+  through two subobjects of one class is found unambiguously (/8, note), and so are two typedefs of
+  one type (GCC calls that ambiguous: catalogue entry lookup-typedef-same-type). An invalid
+  declaration set is ill-formed where the result is used (/6): in the parser, for a name in an
+  expression, a mem-initializer-id, a type specifier or a nested-name-specifier (`checkAmbiguous`),
+  and in semantic analysis for member access, `C::m`, `&C::m` and designators (`Env.memberLookup`);
+  the complete-class check of /6 (MODEL 14 [I] above) compares invalid sets too. A non-static member
+  found through two subobjects is unambiguous as a name, but its use is ill-formed by [expr.ref]/9
+  (below). The search is a recorded query like before: it reads the records of the classes and their
+  members (`readBases`, `readOwnSet`), and `Formal/Lookup.lean` (`classify_reuse`) and
+  `Formal/Binding.lean` (`lookupSet_starts`: the merged declaration set starts with the declaration a
+  search found) are proved of it. The names of the base classes are in scope after the class's own
+  wherever the class scope is: member function bodies, default member initializers, bit-field widths,
+  static member initializers, nested classes and the parts of out-of-class definitions after the
+  declarator-id. `B::m`, `D::B::m` (the injected-class-name of a base class is a member,
+  [class.pre]/2) and `E.B::m` name members of base classes; the class of the nested-name-specifier is
+  the designating class, which the object's class must be or be derived from. `&D::m` for a member `m`
+  of a base class `B` has type `T B::*` ([expr.unary.op]/3), and `E1.*E2` accepts an object of a class
+  of which the member pointer's class is an unambiguous and accessible base ([expr.mptr.oper]/2, /3).
+- **[D]** Access ([class.access.base], [class.paths], `formal/Cxx/Sema/Access.lean`, over the graph
+  of direct bases each class's `define` event gives): a member as a member of a derived class has the
+  access its base-specifier gives (/1), a private member of the base none, and a declaration reached
+  by several paths the access of the path that gives most access ([class.paths]/1; `memberAs` takes
+  the greatest over the base-specifiers, so a static member or member type of `L` is public in
+  `D : A, B` with `A : private L` and `B : public L`, `mb-access-paths.cpp`). With non-virtual bases a
+  non-static member reached by two paths is in two subobjects, whose use is ill-formed anyway
+  ([expr.ref]/9), so the paths decide only for static members, member types and enumerators. A member
+  is accessible as designated in a class `N` by /5 (its last condition over every base class of `N`
+  derived from the member's class), a base class by /4 (its class `S` any base class of `N` derived
+  from the base); `R` occurs in a direct member of the classes in `env.access` (the class of the
+  member function and those enclosing it). A non-static member named by member access also needs the
+  object expression to convert to a pointer to the designating class (/6, which also needs the
+  designating class to be an unambiguous base, [conv.ptr]/3), and a protected one an object of a class through which
   access is granted, or for a pointer to member a nested-name-specifier naming one
   ([class.protected]/1). The designating class is the class searched: the object's class, the
   class of a nested-name-specifier, or for an unqualified name the class in whose scope it was found.
@@ -1825,34 +1869,45 @@ in `formal/Cxx/Syntax/Parser.lean`; `formal/Cxx/Sema/Access.lean`; `lookupMember
   types are checked by the same rules. Before S2 an inaccessible inherited member type was entered
   as a name that is not a type, so `return T;` used a variable `T` of the namespace, and a
   type-only lookup went on past it to an outer class; both were accepted.
+- **[I]** Member types found through several subobjects with one declaration set ([class.member.lookup]/5:
+  two typedefs designating one type, or one declaration reached through two subobjects) are
+  inaccessible only if they are inaccessible through each; the draft judges the access of a name
+  ([class.access.general]/4) and [class.paths]/1 speaks of one declaration, so for two declarations
+  of one type this reads [class.paths]/1 as covering them.
 - **[I]** The first name of the nested-name-specifier of `E.C::m` is looked up as it would be outside
   the member access; [basic.lookup.qual.general]/2, /3 look it up in the class of the object
   expression first. The two differ only where that class's name is hidden or not visible there.
 - **[D]** Aggregates ([dcl.init.aggr]/1, /2): a class with a private or protected base class is not
-  one; the base class subobject is the first element, its braces may be elided (/15), and an
-  expression of the base class's type appertains to it. A base class without elements (an empty
-  one) takes the first clause.
-- **[D]** Designated initialization with a base class ([dcl.init.aggr]/4, /5): the
-  initializer-clauses before the designated ones each appertain to a base class subobject, so the
-  subset allows one, for the base class itself, not by brace elision for one of its elements (the
-  draft's "shall appertain to a (direct) base class subobject", read strictly); a designator may
-  name a non-static data member of a base class reached through aggregate bases, whose associated
-  element is the base class subobject, which is then copy-initialized from the
-  designated-initializer-list of those designators, in order; their element comes first
-  ([dcl.init.list]/3.1); the base class subobject is not initialized both ways; without either it is
-  initialized from its default member initializers or `{}` (/6). Clang and GCC lack the designators
+  one; the base class subobjects are the first elements, in order, their braces may be elided (/15),
+  and an expression of a base class's type appertains to it. A base class without elements (an empty
+  one) takes the next clause.
+- **[D]** Designated initialization with base classes ([dcl.init.aggr]/4, /5, [dcl.init.list]/3.1):
+  the initializer-clauses before the designated ones appertain to the base class subobjects in order,
+  each to the base class itself, not by brace elision for one of its elements (the draft's "shall
+  appertain to a (direct) base class subobject", read strictly), at most one per base; a designator
+  names a non-static data member of the class, or of a base class, by a lookup set with one
+  declaration and one subobject, whose class is an aggregate base (an invalid set, or a member of two
+  subobjects, is ill-formed), and its associated element is the class's member or the direct base
+  class subobject on the path to that subobject, which is then copy-initialized from the
+  designated-initializer-list of the designators associated with it, in order; the associated elements
+  are in non-decreasing element order (so the base classes' designators come first, in the order of
+  the bases); a base class subobject is not initialized both ways; without either it is initialized
+  from its default member initializers or `{}` (/6). Clang and GCC lack the designators
   of base members (catalogue entry designator-base-member) and GCC the clauses for bases
   (designator-base-clause, which Clang accepts as its C99 extension with the same meaning here).
 - **[D]** Construction ([class.base.init]): a mem-initializer-id is looked up in the scope of the
   class, then the enclosing scope, not among the parameters (/2), so `D(int B) : B(B)` names the
   base class `B` (Clang and GCC find the parameter, catalogue entry
   mem-initializer-parameter-scope); one that names a type names the
-  class itself (delegating, /6) or its direct base class, by its name, a typedef-name or a
+  class itself (delegating, /6) or a direct base class, by its name, a typedef-name or a
   qualified name (/3); naming an indirect base class, another class or a member of a base class is
-  ill-formed (/2), and so is naming the base class twice (/5). The base class subobject is
-  initialized first ([class.base.init]/13), by its mem-initializer as a direct-initialization (/7),
-  else default-initialized (/9); the members follow in declaration order, then the body, and
-  destruction is in the reverse order ([class.dtor]/13).
+  ill-formed (/2), and so is naming a base class twice (/5), by any names. A class that is both a
+  direct and an indirect base class is named as the direct base, "a direct or virtual base"
+  (/2, `mb-meminit.cpp`); one that is only an indirect base is not. The base class subobjects are
+  initialized first, in the order of the base-specifiers whatever the order of the mem-initializers
+  ([class.base.init]/15), each by its mem-initializer as a direct-initialization (/7), else
+  default-initialized (/9); the members follow in declaration order, then the body, and destruction is
+  in the reverse order ([class.dtor]/13).
 - **[D]** The implicitly defined special member functions are members of their class, so the
   constructors and assignment operators they call for its subobjects are accessed from the class
   ([class.access.base]/5); aggregate initialization accesses them from where it is
@@ -1877,18 +1932,43 @@ in `formal/Cxx/Syntax/Parser.lean`; `formal/Cxx/Sema/Access.lean`; `lookupMember
   of a base class initialized from one of a derived class is copied from its base class subobject by
   the base's constructors ([dcl.init.general]/16.6.2.1), in copy-, direct- and parenthesized
   initialization, in `T{d}` for an aggregate ([dcl.init.list]/3.2) and for an aggregate element
-  (/15). Each needs an accessible base class ([class.access.base]/4), except a cast in C-style or
-  functional notation ([expr.cast]/4). The composite pointer type of pointers to a class and to a
-  class derived from it points to the base class, in comparisons and `?:` ([expr.type]/4).
+  (/15). Each needs an unambiguous base class ([conv.ptr]/3, [dcl.init.ref]/5,
+  [class.member.lookup]/10), the conversion following the unique path of base-specifiers semantic
+  analysis records (`Env.basePath`; `.upcast d path`, `.base d k` for each step), and an accessible
+  one ([class.access.base]/4), except a cast in C-style or functional notation ([expr.cast]/4). An
+  ambiguous base is diagnosed before an inaccessible one. The composite pointer type of pointers to a
+  class and to a class derived from it points to the base class, in comparisons and `?:`
+  ([expr.type]/4), which converts the other operand and so is ill-formed for an ambiguous base; so is
+  `?:` with class operands whose conversion binds to one ([expr.cond]/4, note). Equality of pointers
+  to different base class subobjects compares their addresses after the conversion to the common
+  type ([expr.eq]/3, /4), so two bases of one object compare unequal as pointers to `void` and a
+  pointer to a base compares equal to the object's pointer converted to it.
+- **[D]** Member access ([expr.ref]/9, [class.access.base]/6): `E.m` for a non-static member `m` is
+  ill-formed if the class of which `m` is a direct member is an ambiguous base of the designating
+  class, or the designating class an ambiguous base of the object's class; so `c.next` is ill-formed
+  and `c.A::next` well-formed in the [class.mi]/3 example, and so is the implicit `(*this).next` in
+  `C::f` ([class.mi]/5). The object is converted along the path to the designating class, then along
+  the path from it to the member's class (`toMember`, a member function's `this` likewise). A static
+  member, an enumerator or a member type found through an ambiguous base is used without a conversion
+  ([class.member.lookup]/8). `E1.*E2` needs the member pointer's class to be an unambiguous base too
+  ([expr.mptr.oper]/2, /3).
 - **[D]** In overload resolution an argument of a derived class has a derived-to-base Conversion
-  ([over.best.ics.general]/7, [over.ics.ref]/1), of rank Conversion; two to the same base compare by
-  [over.ics.rank]/3.2.3 and /3.2.6, so an rvalue selects the move assignment operator, and to
-  different bases the nearer is better (/4.4).
-- **[D]** `static_cast` to a pointer or a reference to a derived class ([expr.static.cast]/2, /11),
-  with at least the qualification and an accessible base class (any base class for a cast in C-style
-  notation): the null pointer value to the null pointer value; a pointer to the base class subobject
-  of an object of the derived class to that object; anything else is undefined, which the machine
-  checks on the subobject path. In this draft such a cast of a pointer to an object outside its
+  ([over.best.ics.general]/7, [over.ics.ref]/1), of rank Conversion, also to an ambiguous base: the
+  sequence is formed, ambiguity like access being a property of the conversion that may make it
+  ill-formed in the final analysis (/2, note), and a call that selects it is ill-formed when the
+  argument is converted ([conv.ptr]/3). Two to the same base compare by [over.ics.rank]/3.2.3 and
+  /3.2.6, so an rvalue selects the move assignment operator; to different bases, the conversion to a
+  base derived from the other's target is better (/4.4; `Conv.toBase` and `.derivedToBase` carry the
+  target's base classes), so `f(B&)` beats `f(A&)` for a `D : B, C` with `B : A` and `C : A`, though
+  `A` is ambiguous, and `f(X*)`, `f(Y*)` are ambiguous for `D : X, Y`.
+- **[D]** `static_cast` to a pointer or a reference to a derived class ([expr.static.cast]/2, /10; S14
+  cited /11, another draft's number), with at least the qualification, a valid conversion back
+  ([conv.ptr]/3: an unambiguous base) and an accessible base class (any base class for a cast in
+  C-style notation): the null pointer value to the null pointer value; a pointer to the base class
+  subobject at the recorded path of an object of the derived class to that object; anything else is
+  undefined, which the machine checks on the subobject path: the pointer's path ends with the recorded
+  one and the rest designates an object of the derived class (`ub-mb-downcast-sibling.cpp`: the A of
+  D's Y cast to X*). In this draft such a cast of a pointer to an object outside its
   lifetime is not undefined ([basic.life]/7 lists only conversions to virtual base classes), and
   neither is binding a reference to its non-virtual base (/8), so the machine does neither check.
 - **[I]** [conv.ptr]/3 defines the result for a pointer to an object of the derived class: the machine
@@ -1912,11 +1992,14 @@ in `formal/Cxx/Syntax/Parser.lean`; `formal/Cxx/Sema/Access.lean`; `lookupMember
   operand evaluated (/7), a glvalue by the copy constructor; before S4 its cells were copied
   without running a user-provided copy constructor.
 - **[I]** Not accepted yet: casts to a
-  reference type other than downcasts of lvalues and direct bindings, virtual and multiple base
-  classes, using-declarations, and conversions of pointers to members between a base and a derived
-  class ([conv.mem]/2).
+  reference type other than downcasts of lvalues and direct bindings, virtual base classes,
+  a class with more than one base class that is polymorphic or has a polymorphic base
+  (`later-virt-multibase.cpp`; final overriders per base class subobject and secondary virtual table
+  pointers are next), using-declarations, and conversions of pointers to members between a base and
+  a derived class ([conv.mem]/2).
 
-Virtual functions with single inheritance (S14; `virtSpecifiers`, `pureSpecifier` and `memberSpec` in
+Virtual functions with single inheritance (S14; a class with more than one base class that is
+polymorphic or has a polymorphic base stops as not in the reference yet, S15; `virtSpecifiers`, `pureSpecifier` and `memberSpec` in
 `formal/Cxx/Syntax/Parser.lean`; `Virtual`, `overriderTable`, `withDynamic`, `FinalOverrider` and the
 overriding in `elabClass`, `formal/Cxx/Sema/Elab.lean`; `classLayout` in `formal/Cxx/Sema/Types.lean`;
 `readDyn`, `setDyn` and the `.mcall` of `invoke` in `formal/Cxx/Eval/Machine.lean`; proofs in
@@ -2043,8 +2126,10 @@ overriding in `elabClass`, `formal/Cxx/Sema/Elab.lean`; `classLayout` in `formal
   odr-uses no function by naming it. An implicitly defined default constructor of a polymorphic class is
   constexpr ([class.default.ctor]/4), so the steps that record the dynamic type are part of a constant
   initialization ([basic.start.static]/2; `virt-constant-init.cpp`).
-- **[I]** Not accepted yet: multiple and virtual inheritance (with them the ambiguous final overriders
-  of /2 and [class.cdtor]/3), a virtual assignment operator, `virtual` after a type specifier,
+- **[I]** Not accepted yet: virtual functions in a class with more than one base class, or with a base
+  class that has more than one (final overriders per base class subobject, secondary virtual table
+  pointers), virtual inheritance (with it the ambiguous final overriders of /2 and [class.cdtor]/3),
+  a virtual assignment operator, `virtual` after a type specifier,
   `dynamic_cast` and `typeid`, delete-expressions and explicit destructor calls (through which a virtual
   destructor would be called virtually), pointers to member functions.
 
@@ -2054,14 +2139,16 @@ is not a bit-field is placed at or after the end of the fields before it, at an
 offset aligned for it, also after moving past empty subobjects of its class; a bit-field no wider than its unit starts at or after the
 fields before it and lies within one aligned unit ([class.bit]/1 under the policy);
 a class has nonzero size that is a multiple of its alignment ([class.pre]/7,
-[expr.sizeof]/2); and the order on subobject paths behind [expr.rel]/4 is
+[expr.sizeof]/2), with any number of base classes (placing a base never lowers the alignment,
+`baseStep_align_ge`); and the order on subobject paths behind [expr.rel]/4 is
 irreflexive and antisymmetric.
 
 Proved in `formal/Formal/Access.lean`, of the access rules for base classes
 (`formal/Cxx/Sema/Access.lean`): a private member of a base class is not accessible as a member
 of the derived class; inheritance never makes a member more accessible than it is in the base nor
-than the base-specifier allows, so through any chain of base classes a member is at most as
-accessible as declared ([class.access.base]/1); a public base-specifier keeps the access; a class
+than the base-specifier allows, so through any path of base classes, and through the path that
+gives most access ([class.paths]/1, `best_mem`: it is the access of one of the paths), a member is
+at most as accessible as declared ([class.access.base]/1); a public base-specifier keeps the access; a class
 is an accessible base of itself (/4, /6); a public member is accessible designated in its class
 (/5); and [class.protected]/1 adds nothing for a member that is not protected in its designating
 class.
@@ -2240,9 +2327,9 @@ Interim simplifications, each to be replaced as the build order advances:
   typedef-name), another name, or nothing, with the declaration found (its event's ID; for an
   injected-class-name the start of its class's definition), the class that declares a member,
   whether it is an injected-class-name, and whether it is a member type not accessible where it is
-  named. A search in a class scope ([class.member.lookup]/3 to /5, single inheritance)
-  looks at the class's own members, then its injected-class-name, then those of its base classes
-  nearest first; a declaration in a nearer scope hides one in an enclosing scope
+  named. A search in a class scope ([class.member.lookup]/3 to /6) looks at the class's own
+  members, then its injected-class-name, and else merges the lookup sets of its base class
+  subobjects (below, "Non-virtual inheritance"); a declaration in a nearer scope hides one in an enclosing scope
   ([basic.scope.hiding]/1), and a variable, function or enumerator hides a class or enumeration of
   its scope (/2). The questions about entities (union, final, base class, enclosing class) read the
   class's events.
@@ -2343,7 +2430,8 @@ Interim simplifications, each to be replaced as the build order advances:
   `&C::m` and `E.C::m` ([class.qual]/1), and of a designator's identifier, whose lookup set "in C
   ([class.member.lookup])" decides what it designates ([dcl.init.aggr]/3.1). The query is the
   parser's, `classifyQ` with `.own c` and then `.member c` (a class's own members and its
-  injected-class-name, then its base classes nearest first, [class.member.lookup]/3 to /5), over
+  injected-class-name, then the merged lookup sets of its base classes, [class.member.lookup]/3 to
+  /6), over
   the log up to the point (`Lookup.classifyAt`, `Env.lookupMember`; C++ `State::classifyAt`,
   whose reads see the log up to the point, and `Sema::lookupMember`). It reads neither the scope
   chain nor the class-heads (which only the access of member types found by an unqualified search

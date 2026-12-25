@@ -8,6 +8,7 @@ import Formal.Floats
 import Formal.Classes
 import Formal.Access
 import Formal.Binding
+import Formal.MemberLookup
 import Formal.Entities
 import Formal.MemPtr
 import Formal.Virtual
