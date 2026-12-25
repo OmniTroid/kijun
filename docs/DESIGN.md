@@ -574,7 +574,9 @@ Where the work actually stands, and what was deliberately done out of order:
   their Itanium layout, conversions through the record of the dynamic type; S16), and virtual functions
   with them (final overriders per shared subobject with the ill-formed case of two, `this` adjustments
   and covariant results through the most derived object, the records of virtual base class subobjects
-  during construction and destruction, abstract classes with virtual bases; S17), and so is overloading of functions, member functions, constructors and assignment
+  during construction and destruction, abstract classes with virtual bases; S17), and conversions of
+  pointers to data members between base and derived classes (implicit, `static_cast` and cast notation,
+  their comparison and their constant evaluation, read per subobject; S18), and so is overloading of functions, member functions, constructors and assignment
   operators (S3, S4); templates are not.
 - Step 1 is built for what the subset uses (S6):
   - the schema generator, with one schema, the event log and the tables of entities
@@ -608,7 +610,12 @@ Where the work actually stands, and what was deliberately done out of order:
   members of anonymous union members are initialized by mem-initializers, with the variant-member
   rules of [class.base.init] for a union's own constructors as well, and named by pointers to
   members, whose value is the path of the subobject it selects, compared for equality as semantic
-  analysis decides from the class (S13, MODEL 14).
+  analysis decides from the class (S13, MODEL 14). Since S18 a pointer to data member's value also
+  has the class of its member and one of two paths of base-specifiers that relate that class to the
+  class of its type, after implicit conversions to derived classes ([conv.mem]/2) or `static_cast` to
+  base classes ([expr.static.cast]/11); semantic analysis records each conversion with its path, and
+  the machine and constant evaluation apply one module of pure functions to the values
+  (`formal/Cxx/Sema/MemPtr.lean`, `src/lang/memptr.h`), comparison included (MODEL 9.1, 14).
 - Step 4, the IR and backend, is deliberately deferred, and with it byte-level memory
   (component 7 holds memory as bits; the subset's machine holds one cell per scalar), while the
   subset runs in the abstract machine. Meanwhile the evaluator must only execute what semantic

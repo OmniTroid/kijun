@@ -572,12 +572,21 @@ ObjMap  = Alloc.id -> forest of (type, extent, cstate, active member?, dynamic t
 Ptr     = null | fn(f)
         | obj(a or unk(type), path, offset, past-the-end)                    [basic.compound]/3
         | amb(finite set of obj pointers sharing one address)
-MemPtr  = null | (member, derived-to-base path)                              [expr.eq]/5
+MemPtr  = null | (cls, member, up | down)                     [conv.mem]/2, [expr.static.cast]/11, [expr.eq]/5
 ```
 
 `unk(type)` is the unspecified object a reference binds to when it is not usable
 in constant expressions ([expr.const.core]). `err` bits carry a concrete
 payload; `indet` bits do not.
+
+**[I]** (S18, `MemPtrV` in `formal/Cxx/Sema/MemPtr.lean`, mirrored by `src/lang/memptr.h`) A pointer to
+data member value of type `T X::*` that is not null is the class `cls` of which the original member is
+a direct member, the member's path there (`[k]`, or `[k, j]` for the member `j` of an anonymous union
+member), and at most one of two paths of base-specifiers relating `X` to `cls`: `down`, from `X` to its
+base class subobject of class `cls`, after implicit conversions to derived classes ([conv.mem]/2), or
+`up`, from `cls` to its base class subobject of class `X`, after `static_cast` to base classes
+([expr.static.cast]/11). The steps are never virtual ([class.mi]/4: transitively virtual bases are
+excluded), so no canonical-path question arises. Section 14 says how each operation uses the value.
 
 **[P]** `cstate` is Ramananandro's construction-state chain:
 
@@ -1124,10 +1133,46 @@ layout in `formal/Cxx/Sema/Types.lean`):
   (`.memAccess`). Until S13 it was the index `k`, -1 for the null value, which could not select a
   member of an anonymous union member; nothing in the subset can observe the representation. The
   object representation is not modelled (an Itanium offset would be the same for every member of a
-  union).
+  union). **[I]** Since S18 the value (`MemPtrV`, section 9.1) also has the class `cls` of the member
+  and the parts that relate it to the class `X` of its type, at most one not empty: `down`, the path of
+  base-specifiers from `X` to its `cls` subobject, after implicit conversions ([conv.mem]/2), and `up`,
+  the path from `cls` to its `X` subobject, after `static_cast` ([expr.static.cast]/11). The value of
+  `&C::m` has neither and keeps its S13 meaning (`apply_memPtr`, `toDerived_memPtr` in
+  `Formal/MemPtr.lean`). Semantic analysis records each conversion with its path in the typed tree
+  (`.memPtrConv d p`, `.memPtrCast d p`; C++ `TK::MemPtrConv`, `TK::MemPtrCast`) and the machine and
+  constant evaluation only apply `MemPtr.toDerived` and `MemPtr.toBase`: a conversion to `D` by `p`
+  puts `p` before `down`, or cancels `p` against the end of `up`, either `up` ending with `p` (the rest
+  of `up` must lead from `cls` to a `D`) or `p` ending with `up` (the rest of `p`, which must lead from
+  `D` to a `cls`, becomes `down`), the classes checked by the layouts; a cast to the base class at `p`
+  puts `p` after `up`, or removes it from the start of `down`, or, if `down` is a proper start of `p`,
+  makes the rest of `p` the `up`. `E1.*E2` appends `down` and the member's path to `E1`'s path; with
+  `up` the object must be the `X` subobject at `up` of an object of class `cls` (its path ends with
+  `up` and the object there is of class `cls`), whose path is used instead, and otherwise its most
+  derived object does not contain the member ([expr.mptr.oper]/4). This is the Itanium arithmetic: the
+  offset of the member in `cls`, plus the offsets of `down`'s bases, minus those of `up`'s, applied to
+  `E1`'s address; the tests compare the selected subobjects by address with Clang's and GCC's binaries,
+  with bases at nonzero offsets. Proved in `Formal/MemPtr.lean`: applying a converted value to a `D`
+  is applying the original to its base class subobject at the path (`apply_toDerived`, [conv.mem]/2's
+  "the same as if indirecting ... with the B subobject of D"), the cast back gives the original value
+  (`toBase_toDerived`, [expr.static.cast]/11's "points to the original member"), and converting by `p`
+  then `q` is converting by `q ++ p` (`toDerived_toDerived`, for values without `up`). Conversions in
+  constant expressions are evaluated likewise (`constMemPtr`), an undefined one not being constant
+  ([expr.const.core]/2): `enum { E = static_cast<int B::*>(&D::y) != &B::x }`, a static const data
+  member's initializer and a const variable's (`memptr-conv-constant.cpp`), and a static data member of
+  pointer to member type is constant-initialized by a conversion (`memptr-conv-static-constant.cpp`).
+  GCC folds an undefined conversion as a constant (catalogue `memptr-conversion-undefined-constant`).
 - **[D]** [expr.eq]/5: two null member pointer values compare equal, a null one and another unequal;
   pointers to (possibly different) members of the same union compare equal; otherwise they compare
-  equal if they refer to the same member. Semantic analysis decides which comparison applies, from the
+  equal if they refer to the same member. Since S18 (`memPtrEq` in `formal/Cxx/Sema/MemPtr.lean`, C++
+  `memptr::eq`): the result is unspecified, and the machine stops (`unspecified-memptr-classes.cpp`, the
+  first example of /5), if both values refer to members of classes neither a base class of the other,
+  a value with `up` referring to a member of `cls` and one without to a member of the type's class
+  (below, [I]); otherwise they are equal if they select the same subobject of a hypothetical object of
+  the class: the same `up` and `down` and the same first `n` steps of the member's path, `n` as below.
+  So the second example, with data members, gives `pdl == pdr` false and `pb == pl` true
+  (`memptr-conv-eq-example.cpp`). As an unspecified result, the unspecified case is not a constant
+  expression ([expr.const.core]/2; Clang and GCC fold it, to `false` and `true`: catalogue
+  `memptr-unspecified-equal-constant`). The S13 rule follows. Semantic analysis decides which comparison applies, from the
   class of the operands' type, and records it in the typed tree (`.memPtrCmp ne n`, `Env.memPtrDepth`;
   C++ `TK::MemPtrCmp`, `memPtrDepth`): two values that are not null are equal if the first `n` steps of
   their paths are, with `n` 0 for a union (every value of type `T U::*` selects a member of `U`, which
@@ -1136,16 +1181,65 @@ layout in `formal/Cxx/Sema/Types.lean`):
   The class-key comes from the log, so the depth is known in the class's own definition. The machine
   only compares what it is given (`memPtrEq`, which constant evaluation shares, so `static const
   bool b = &S::a == &S::b;` is a constant expression). `Formal/MemPtr.lean` proves the equality
-  reflexive and symmetric, that a null value equals only a null one, and the two depths' meaning.
-  The operands' composite pointer type ([expr.type]/5) needs the same class and member type, the
-  qualification aside, and a null pointer constant converts to the other's type ([conv.mem]/1); a
-  relational comparison is ill-formed ([expr.rel]/2), and `?:` takes the two values unchanged
-  ([expr.cond]/7). Bugs fixed in S13: `&U::a == &U::b` for a union `U` was `false` in both
+  reflexive and symmetric, that a null value equals only a null one, and the two depths' meaning,
+  restated in S18 for the new values (and that values of one class with different parts are unequal,
+  `memPtrEq_parts`). The operands' composite pointer type ([expr.type]/3) needs the same member type,
+  the qualification aside, and the same class or a class and a class derived from it (reference-related,
+  [dcl.init.ref]/4), and is then the derived class's, qualification-combined: the other operand is
+  converted by [conv.mem]/2 (S18; ill-formed for an ambiguous, inaccessible or transitively virtual base
+  class or an incomplete derived class), and a null pointer constant converts to the other's type
+  ([conv.mem]/1); member types that are similar but not the same are not in the reference yet. A
+  relational comparison is ill-formed ([expr.rel]/2), and `?:` converts its operands likewise
+  ([expr.cond]/7.4; `memptr-conv-cond.cpp`). Bug fixed in S18: both implementations called `b ? p : q`
+  ill-formed for `p` of type `int S::*` and `q` of type `const int S::*`, whose composite pointer type is
+  `const int S::*` (`memptr-cond-qualification.cpp`). Bugs fixed in S13: `&U::a == &U::b` for a union `U` was `false` in both
   implementations, the values being different indices; the reference compared the operands' types'
   qualification instead of their class, so it accepted `&A::x == &B::y` and rejected
   `const int S::*` against `int S::*` (the C++ implementation was right on both). Clang's constant
   evaluation gets the union case wrong, though its generated code does not (catalogue
   `memptr-union-equal-constant`), so the programs in `tests/run` compare values passed to functions.
+- **[I]** Pointers to members between a base and a derived class are read per subobject (S18; candidate
+  Core issue). The draft speaks of classes: [conv.mem]/2 makes the conversion to `D` undefined "if class
+  `D` does not contain the original member and is not a base class of the class containing the original
+  member", yet "the result refers to the member in `D`'s instance of `B`" and "is the same as if
+  indirecting through the pointer to member of `B` with the `B` subobject of `D`"; [expr.static.cast]/11
+  defines the cast to `B` "if class `B` contains the original member, or is a base class of the class
+  containing the original member"; and [expr.mptr.oper]/4 makes `E1.*E2` undefined only if `E1`'s most
+  derived object "does not contain the member to which `E2` refers". Clang, GCC and the Itanium C++ ABI
+  follow subobjects: the value is an offset. We read "contains the original member" as containing the
+  original member's subobject, and "is a base class of the class containing it" as being that
+  subobject's base class subobject, along the paths the value records; a conversion or cast that leaves
+  them is undefined (`MemPtr.toDerived`, `MemPtr.toBase` give none), and `E1.*E2` with `up` is undefined
+  unless `E1` is the `X` subobject at `up` of an object of class `cls`. For values whose paths cancel
+  (all of them in programs that only convert along one chain) this is the class wording. The gaps,
+  where the class wording defines what we call undefined: (1) `A::a` reached through the B side of
+  `D : B, C` (both derived from `A`) as `int D::*`, then `static_cast<int C::*>`: C contains `A::a` by
+  inheritance, so the cast is defined by /11, but no member of C's subobjects is the original one; the
+  Itanium offset applied to the C subobject of a D selects the B side's `a` (GCC's constant evaluation
+  too, catalogue `memptr-cast-other-subobject-constant`), applied to a C that is not in a D it reads
+  outside the object, though C "contains" `A::a`; Clang's constant evaluation calls the cast not
+  constant, as we do (`ub-memptr-cast-diverging.cpp`). (2) `&D0::m` cast to `int X::*` through `L`, for
+  `D0 : L, R` with both derived from `X`, then converted to `int R::*`: R is a base class of D0, so
+  [conv.mem]/2 defines it, but R's X is not the X the value applies to, so no object makes the result
+  usable (`ub-memptr-conv-other-side.cpp`). (3) `E1.*E2` for a value cast to a base class applied to an
+  object that is not that base class subobject of an object of the member's class, whose most derived
+  object nevertheless contains the member by class (a C not in a D, as in (1)). Where the class wording
+  is undefined, so is our reading: a class neither containing the member nor a base class of its class
+  never meets the paths (`ub-memptr-cast-unrelated.cpp`, `ub-memptr-conv-unrelated.cpp`), and an object
+  of a class unrelated to the member's never ends with `up` at an object of that class
+  (`ub-memptr-cast-apply.cpp`, `ub-memptr-cast-apply-sibling.cpp`, the note of [expr.static.cast]/11).
+- **[I]** [expr.eq]/5's "refers to a member of class C1": a value converted to a derived class refers
+  to a member of the derived class, of the value's type ([conv.mem]/2: "it refers to the base class
+  member as if it were a member of the derived class"), and a value cast to a base class to a member of
+  the class it was cast from, the class `cls` of the member (S18; candidate Core issue, the wording does
+  not say which class a converted value's member is a member of). So `&C1::a` and `&C2::b` converted to
+  `int X::*` for `X : C1, C2` refer to members of X and compare unequal, as members of different
+  subobjects, not unspecified; after casts to a base class Y of E1 and of E2, `E2 : E1`, values referring
+  to `E1::a` and `E2::b` refer to members of classes one a base class of the other and compare unequal
+  (`memptr-conv-eq-derived-classes.cpp`); Clang and GCC agree. Only two values cast from classes neither
+  a base class of the other give the unspecified result; the machine finds the relation of the two
+  classes from the layouts (`MemPtr.related`), constant evaluation from those of the classes complete
+  at its point.
 - **[I]** [stmt.return]/6 uses "temporary expression", which the draft does
   not define. We read it as a glvalue reached, by the forms of
   [class.temporary]/6, from a temporary materialized in the operand of the
@@ -2089,7 +2183,15 @@ and the `define` event's bases in `formal/Cxx/Sema/Lookup.lean`; `Sub` and the r
   /3.2.6, so an rvalue selects the move assignment operator; to different bases, the conversion to a
   base derived from the other's target is better (/4.4; `Conv.toBase` and `.derivedToBase` carry the
   target's base classes), so `f(B&)` beats `f(A&)` for a `D : B, C` with `B : A` and `C : A`, though
-  `A` is ambiguous, and `f(X*)`, `f(Y*)` are ambiguous for `D : X, Y`.
+  `A` is ambiguous, and `f(X*)`, `f(Y*)` are ambiguous for `D : X, Y`. (In this draft that bullet is
+  /4.5; /4.4 is the one of `B*` to `void*`.) A pointer-to-member conversion to a derived class
+  ([conv.mem]/2, Conversion rank, [over.ics.scs]/3) is formed likewise for an ambiguous, inaccessible
+  or transitively virtual base class, the derived class being complete (`MemPtrConv.toDerived` with the
+  target's base classes; C++ `Conv::toDerived`), and the call that selects it is ill-formed
+  (`ill-memptr-conv-selected-private.cpp`); of two from one source, the conversion of `A::*` to `B::*`
+  is better than that of `A::*` to `C::*` for C derived from B (/4.5, S18; `over-memptr-conv-rank.cpp`).
+  /4.5's bullet of `B::*` to `C::*` against `A::*` to `C::*` compares different sources, which only the
+  second standard conversion sequences of conversion functions have, none in the subset.
 - **[D]** `static_cast` to a pointer or a reference to a derived class ([expr.static.cast]/2, /10; S14
   cited /11, another draft's number), with at least the qualification, a valid conversion back
   ([conv.ptr]/3: an unambiguous base) and an accessible base class (any base class for a cast in
@@ -2103,6 +2205,25 @@ and the `define` event's bases in `formal/Cxx/Sema/Lookup.lean`; `Sub` and the r
   check. A cast from a virtual base class, or a base class of one (a transitively virtual base class,
   [class.mi]/4), to a derived class is ill-formed ([expr.static.cast]/2, /10; `View.transitivelyVirtual`),
   and so is one in C-style notation, which [expr.cast]/4 allows only from a non-virtual base class.
+- **[D]** Pointers to data members between a base and a derived class (S18). `T B::*` converts
+  implicitly to `cv T D::*` for a complete class `D` derived from `B` ([conv.mem]/2, then [conv.qual]):
+  ill-formed if `B` is an ambiguous (`ill-memptr-conv-ambiguous.cpp`), an inaccessible
+  (`ill-memptr-conv-private.cpp`) or a transitively virtual base class of `D` ([class.mi]/4: a virtual
+  base class, `ill-memptr-conv-virtual.cpp`, or a base class of one, `ill-memptr-conv-virtual-base-of.cpp`),
+  or `D` incomplete (`ill-memptr-conv-incomplete.cpp`; in `D`'s own member-specification outside the
+  complete-class contexts too, which Clang accepts: catalogue `memptr-conversion-incomplete-class`); the
+  null member pointer value converts to the null member pointer value; unions take no part ([class.union]:
+  no base classes). `static_cast` converts `cv1 T D::*` to `cv2 T B::*` for a base class `B` of the
+  complete class `D` with cv2 at least cv1 ([expr.static.cast]/11; Clang removes the const: catalogue
+  `memptr-cast-away-const`), ill-formed unless the conversion back is valid (`ill-memptr-conv-virtual-cast.cpp`),
+  and `T B::*` to `T D::*` as the implicit conversion (/4; `ill-memptr-conv-private-static-cast.cpp`); in
+  C-style or functional notation both ignore the access ([expr.cast]/4: "a pointer to member of derived
+  class type may be explicitly converted to a pointer to member of an unambiguous non-virtual base class
+  type", and back; `memptr-conv-private-cast.cpp`), the order of [expr.cast]/4's interpretations being
+  kept (only `static_cast` interpretations exist in the subset). The checks come in the order of
+  `static_cast` to a derived class: completeness, transitively virtual, ambiguous, accessible
+  (`Env.memPtrToDerived`, C++ `memPtrToDerived`). A cast that removes const is ill-formed in every
+  notation, the subset having no `const_cast`. The undefined cases follow the [I] above.
 - **[D]** Conversions to a virtual base class or a base class of one (pointers [conv.ptr]/3, references
   [dcl.init.ref]/5, copies, member access): semantic analysis records the path of base-specifiers as for
   any base, through the place of the virtual base-specifier; the machine takes that step to the shared
@@ -2140,9 +2261,10 @@ and the `define` event's bases in `formal/Cxx/Sema/Lookup.lean`; `Sub` and the r
   operand evaluated (/7), a glvalue by the copy constructor; before S4 its cells were copied
   without running a user-provided copy constructor.
 - **[I]** Not accepted yet: casts to a
-  reference type other than downcasts of lvalues and direct bindings, using-declarations, and conversions
-  of pointers to members between a base and a derived class ([conv.mem]/2). Virtual functions in classes
-  with virtual base classes are in since S17 ("Virtual functions" below).
+  reference type other than downcasts of lvalues and direct bindings, and using-declarations.
+  Conversions of pointers to data members between a base and a derived class ([conv.mem]/2,
+  [expr.static.cast]/11, [expr.cast]/4) are in since S18 (above), and virtual functions in classes with
+  virtual base classes since S17 ("Virtual functions" below).
 
 Virtual functions (S14 with single inheritance, S15 with several base classes, S17 with virtual base
 classes; `virtSpecifiers`, `pureSpecifier` and `memberSpec` in `formal/Cxx/Syntax/Parser.lean`; `Virtual`,

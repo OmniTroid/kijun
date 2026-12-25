@@ -88,7 +88,13 @@ DESIGN.md, build order).
   is, so calls through a shared subobject and from constructors and destructors run in base-subobject
   mode find their entry and adjust `this` through the most derived object, covariant results converted
   by [conv.ptr]/3's conversion (`upcastPtr`), and abstract classes whose virtual base classes are not
-  potentially constructed subobjects ([special]/7)).
+  potentially constructed subobjects ([special]/7)); and conversions of pointers to data members
+  between base and derived classes: implicit ([conv.mem]/2, ill-formed through an ambiguous,
+  inaccessible or transitively virtual base or to an incomplete class), `static_cast` to a base class
+  ([expr.static.cast]/11) and the cast notation ignoring access ([expr.cast]/4), their ranking
+  ([over.ics.rank]/4.5), the composite pointer type of `==`, `!=` and `?:` ([expr.type]/3), equality
+  with its unspecified case ([expr.eq]/5), and their constant evaluation, read per subobject (MODEL 14
+  [I])).
   `tests/run/run.py` checks each
   program's result against its expectation and against binaries built by the
   compilers.
@@ -204,10 +210,16 @@ DESIGN.md, build order).
   `Formal/Entities.lean` proves redeclarations get one ID and the table's invariants, and the
   properties of every equality-keyed table once, with their corollaries for `Vars`; both tools print
   the tables of classes, enumerations, functions and variables after the log (`events` mode).
-- A pointer to data member's value is the path of the subobject it selects (`[k]`, or `[k, j]` for a
-  member of an anonymous union member), none for the null value (`TExpr.memPtr`, `Val.memPtr`; C++
-  `TK::MemPtr`, `VK::MemPtr`); semantic analysis records how [expr.eq]/5 compares two of them
-  (`.memPtrCmp`, by the paths' first steps: none for a union, one otherwise; `Formal/MemPtr.lean`).
+- A pointer to data member's value (`MemPtrV` in `formal/Cxx/Sema/MemPtr.lean`, mirrored by
+  `src/lang/memptr.h`; `TExpr.memPtr`, `Val.memPtr`; C++ `TK::MemPtr`, `VK::MemPtr`) is the class of
+  its member, the path of the subobject it selects there (`[k]`, or `[k, j]` for a member of an
+  anonymous union member) and at most one of two paths of base-specifiers relating that class to the
+  class of its type: `down` after implicit conversions ([conv.mem]/2, `.memPtrConv`), `up` after
+  `static_cast` to a base class ([expr.static.cast]/11, `.memPtrCast`); none for the null value. The
+  machine and constant evaluation apply that module's `toDerived`, `toBase`, `apply` and `memPtrEq`
+  (MODEL 9.1, 14: undefined where the paths do not cancel, read per subobject); semantic analysis
+  records how [expr.eq]/5 compares two values (`.memPtrCmp`, the parts and the paths' first steps: none
+  for a union, one otherwise; unspecified for members of two unrelated classes; `Formal/MemPtr.lean`).
 - Virtual functions (S14, S15): semantic analysis decides at a class's closing brace what each member
   function overrides ([class.virtual]/2, `Fun.same`'s correspondence with the class ignored, MODEL 14
   [I]) and the class's table of final overriders (`ClassInfo.virtuals`, `overriderTable`), one entry per
@@ -225,9 +237,9 @@ DESIGN.md, build order).
   `formal/Cxx/Sema/Elab.lean`, `buildTable` in `src/lang/sema.cpp`) and the record of the dynamic type
   (`Val.dyn`, C++ `VK::Dyn` with `dynPaths`) are described in MODEL 14, "Virtual functions";
   `Formal/Virtual.lean` proves that without virtual bases the table is S15's.
-- Next: [conv.mem]/2 with S13's member-pointer paths and their comparison revisited; construction states
-  (MODEL 9.1: [class.base.init]/18 for classes that are not polymorphic, the sibling case of
-  [class.cdtor]/4, the rest of [class.cdtor]/3, a call through a shared virtual base from a base-subobject
-  constructor's mem-initializers); member function calls in the class's own definition (S12, `E.f()`,
-  `C::f()`); then S14's list (`dynamic_cast` and `typeid`, delete-expressions, a virtual assignment
-  operator, pointers to member functions, `sizeof(T())`).
+- Next: construction states (MODEL 9.1: [class.base.init]/18 for classes that are not polymorphic, the
+  sibling case of [class.cdtor]/4, the rest of [class.cdtor]/3, a call through a shared virtual base from
+  a base-subobject constructor's mem-initializers); member function calls in the class's own definition
+  (S12, `E.f()`, `C::f()`); then S14's list (`dynamic_cast` and `typeid`, delete-expressions, a virtual
+  assignment operator, pointers to member functions, whose conversions reuse S18's representation,
+  `sizeof(T())`).
