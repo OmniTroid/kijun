@@ -588,6 +588,11 @@ def catalogue : List Entry := [
     standard := "Merging a lookup set whose subobjects are all base class subobjects of the intermediate set's leaves it unchanged, an invalid declaration set included: in the example of [class.member.lookup]/6, S(x,D) is invalid but its subobjects, in the virtual base class C, are base class subobjects of E, so S(x,F) is S(x,E) and `f.x` finds E::x."
     behavior := "GCC calls the reference to x ambiguous, keeping the invalid set of the virtual base class."
     switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "abstract-virtual-base-mem-initializer", kind := .extension, rules := ["[class.base.init]/7", "[class.base.init]/9", "[special]/7"]
+    standard := "A mem-initializer naming a virtual base class in a constructor of an abstract class is ignored during execution, the class never being a most derived class, but it is still a direct-initialization of the virtual base class that must be well-formed: `A() : V(nullptr)` with only `V(int)` is ill-formed."
+    behavior := "GCC accepts the constructor without checking the mem-initializer of the virtual base class of the abstract class."
+    switch := none
     clang := .lacks probed, gcc := .has probed, msvc := .unknown }
 ]
 
