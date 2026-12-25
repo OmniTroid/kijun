@@ -549,7 +549,11 @@ Where the work actually stands, and what was deliberately done out of order:
   base classes comes from the log (S9, MODEL 14). The members of a class being defined have their
   entities at their point of declaration, with their places among the subobjects, so class member
   access and `&C::m` in the class's own definition are built from them as in a complete class (S12,
-  MODEL 14); only member function calls there still wait for the class's records.
+  MODEL 14); only member function calls there still wait for the class's records. The variant
+  members of anonymous union members are initialized by mem-initializers, with the variant-member
+  rules of [class.base.init] for a union's own constructors as well, and named by pointers to
+  members, whose value is the path of the subobject it selects, compared for equality as semantic
+  analysis decides from the class (S13, MODEL 14).
 - Step 4, the IR and backend, is deliberately deferred, and with it byte-level memory
   (component 7 holds memory as bits; the subset's machine holds one cell per scalar), while the
   subset runs in the abstract machine. Meanwhile the evaluator must only execute what semantic

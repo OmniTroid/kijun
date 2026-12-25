@@ -51,6 +51,8 @@ DESIGN.md, build order).
   before dynamic initialization of static storage; nested classes, member types
   and type aliases, with qualified names and the access of nested classes;
   bit-fields; and unions with their active member, anonymous unions included;
+  variant members of anonymous union members initialized by mem-initializers and named by pointers to
+  members, with the variant-member rules of [class.base.init] for unions' own constructors;
   single non-virtual inheritance: base class subobjects and their layout,
   aggregates with a base, member lookup in base classes and access through them,
   base initializers and the special members of a derived class, derived-to-base
@@ -172,6 +174,10 @@ DESIGN.md, build order).
   `Formal/Entities.lean` proves redeclarations get one ID and the table's invariants, and the
   properties of every equality-keyed table once, with their corollaries for `Vars`; both tools print
   the tables of classes, enumerations, functions and variables after the log (`events` mode).
-- Next: initializing a member of an anonymous union member from a mem-initializer ([class.base.init]/2,
-  [class.union.anon]/1); then virtual functions, then multiple and virtual inheritance, reference
-  first, then C++.
+- A pointer to data member's value is the path of the subobject it selects (`[k]`, or `[k, j]` for a
+  member of an anonymous union member), none for the null value (`TExpr.memPtr`, `Val.memPtr`; C++
+  `TK::MemPtr`, `VK::MemPtr`); semantic analysis records how [expr.eq]/5 compares two of them
+  (`.memPtrCmp`, by the paths' first steps: none for a union, one otherwise; `Formal/MemPtr.lean`).
+- Next: virtual functions, reference first, then C++; then multiple and virtual inheritance. Open
+  from S12: member function calls in the class's own definition (`E.f()`, `C::f()`), which need the
+  member functions' records at their point of declaration.

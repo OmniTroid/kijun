@@ -1101,8 +1101,36 @@ layout in `formal/Cxx/Sema/Types.lean`):
   without an object is ill-formed except to form a pointer to member or in an
   unevaluated operand ([expr.prim.id.general]/4). **[I]** Target policy: a
   pointer to data member has size and alignment 8 (Itanium: a `ptrdiff_t`
-  offset). The machine holds the member's index, and -1 for the null value,
-  which nothing in the subset can observe.
+  offset). **[I]** The value (S13, `TExpr.memPtr`, `Val.memPtr`; C++ `TK::MemPtr`, `VK::MemPtr`) is
+  the path of the subobject it selects in an object of its class: `[k]` for the member at index `k`
+  among the class's subobjects, `[k, j]` for the member `j` of the anonymous union member `k`, a
+  direct member of the class too ([class.mem.general]/3); and no path for the null member pointer
+  value. Nothing finds the member by name at run time: `E1.*E2` appends the path to `E1`'s
+  (`.memAccess`). Until S13 it was the index `k`, -1 for the null value, which could not select a
+  member of an anonymous union member; nothing in the subset can observe the representation. The
+  object representation is not modelled (an Itanium offset would be the same for every member of a
+  union).
+- **[D]** [expr.eq]/5: two null member pointer values compare equal, a null one and another unequal;
+  pointers to (possibly different) members of the same union compare equal; otherwise they compare
+  equal if they refer to the same member. Semantic analysis decides which comparison applies, from the
+  class of the operands' type, and records it in the typed tree (`.memPtrCmp ne n`, `Env.memPtrDepth`;
+  C++ `TK::MemPtrCmp`, `memPtrDepth`): two values that are not null are equal if the first `n` steps of
+  their paths are, with `n` 0 for a union (every value of type `T U::*` selects a member of `U`, which
+  has no base class), and 1 for another class (the members of one anonymous union member, `[k, j]`
+  and `[k, j']`, are members of the same union; members at different places are different members).
+  The class-key comes from the log, so the depth is known in the class's own definition. The machine
+  only compares what it is given (`memPtrEq`, which constant evaluation shares, so `static const
+  bool b = &S::a == &S::b;` is a constant expression). `Formal/MemPtr.lean` proves the equality
+  reflexive and symmetric, that a null value equals only a null one, and the two depths' meaning.
+  The operands' composite pointer type ([expr.type]/5) needs the same class and member type, the
+  qualification aside, and a null pointer constant converts to the other's type ([conv.mem]/1); a
+  relational comparison is ill-formed ([expr.rel]/2), and `?:` takes the two values unchanged
+  ([expr.cond]/7). Bugs fixed in S13: `&U::a == &U::b` for a union `U` was `false` in both
+  implementations, the values being different indices; the reference compared the operands' types'
+  qualification instead of their class, so it accepted `&A::x == &B::y` and rejected
+  `const int S::*` against `int S::*` (the C++ implementation was right on both). Clang's constant
+  evaluation gets the union case wrong, though its generated code does not (catalogue
+  `memptr-union-equal-constant`), so the programs in `tests/run` compare values passed to functions.
 - **[I]** [stmt.return]/6 uses "temporary expression", which the draft does
   not define. We read it as a glvalue reached, by the forms of
   [class.temporary]/6, from a temporary materialized in the operand of the
@@ -1339,7 +1367,7 @@ Destructors and the end of lifetimes (`destroyObj`, `fullExprD` and `destroyAll`
   the call, as the Itanium C++ ABI and so Clang and GCC do; any other parameter's
   lifetime ends when the function returns.
 - **[D]** [stmt.dcl]/2: a jump into the scope of a variable is ill-formed unless
-  its initialization is vacuous ([basic.life]/1): default-initialization by a
+  its initialization is vacuous ([basic.life]/2): default-initialization by a
   trivial constructor. Since part 3 a non-trivial default constructor made it
   non-vacuous; the check now counts that.
 - **[I]** A destructor is odr-used where it is potentially invoked
@@ -1646,7 +1674,7 @@ union cases of the initializers in `formal/Cxx/Sema/Elab.lean`; `checkActive`, `
   ([dcl.init.general]/6); a mem-initializer that of its member. A const union is
   const-default-constructible only if exactly one member has a default member initializer
   ([dcl.init.general]/7).
-- **[D]** [class.union.general]/6: a built-in or trivial assignment `E1 = E2` creates, after the value
+- **[D]** [class.union.general]/5: a built-in or trivial assignment `E1 = E2` creates, after the value
   computation of both operands, each union member in `S(E1)` that is not active: member accesses and
   subscripts of arrays down to a member of a non-class type, of a class with a trivial default
   constructor that is not deleted, or an array of such; the member active before ends its lifetime.
@@ -1654,6 +1682,32 @@ union cases of the initializers in `formal/Cxx/Sema/Elab.lean`; `checkActive`, `
   outside its lifetime and undefined ([basic.life]/8). The record of the active member counts as part
   of the union's memory, so two unsequenced assignments that create members of one union are
   undefined ([intro.execution]/10).
+- **[D]** The variant members in a constructor ([class.base.init]; `ctorInitsOf`, `oneUnion`; C++
+  `ctorInitsOf`): a mem-initializer may name a variant member (/5), a member of the union whose
+  constructor it is or a member of an anonymous union member of the class, which is a direct member
+  of the class ([class.mem.general]/3, [class.union.anon]/4), bound by the parser's `Ref` (/2).
+  Designating two different members of one union, the class itself if it is a union or one of its
+  anonymous union members, is ill-formed (/10, "more than one member of the union is initialized"),
+  and the same member twice too (/5). A member not designated (/9): in a union, a variant member, or
+  an anonymous union member of it, is initialized from a default member initializer only if no
+  variant member of the union is designated, and otherwise not at all, whatever its type (no
+  default constructor runs, and a const one is not default-initialized, so [dcl.init.general]/7 does
+  not apply); in another class, an anonymous union member is initialized from the default member
+  initializer of its member that has one if none of its members is designated, and otherwise not at
+  all ("no initialization is performed"). A mem-initializer for a member that has a default member
+  initializer wins, and that initializer is not evaluated (/12). The member `j` of the anonymous
+  union member `k` that a mem-initializer designates is initialized at the place of `k` in the order
+  of declaration (/15), as a direct member would be (/7: direct-initialization from an
+  expression-list, list-initialization from a braced-init-list), at the path `[k, j]`, which makes it
+  the union's active member ([basic.life]/2), as a designator's path does in aggregate initialization
+  ([dcl.init.aggr]/5). Delegating constructors (/6) and the implicitly defined ones are unchanged.
+  Bugs fixed in S13, in both implementations: a constructor of a union that initialized two members
+  was accepted (and the second's initialization ended the first's lifetime); in a constructor of a
+  union, the default member initializer of a member was evaluated though another member was
+  designated, a variant member of class type without one was default-initialized (its default
+  constructor ran), and a const variant member without one was called uninitialized.
+  `Formal/MemPtr.lean` proves that designations the /10 check accepts name at most one member of each
+  anonymous union member, and in a union at most one member.
 - **[D]** The implicit default constructor of a union is not deleted by const or class-typed members
   ([class.default.ctor]/2); the implicit copy constructor and assignment copy the object
   representation, so the active member of the source is that of the copy ([class.copy.ctor]/16,
@@ -1675,11 +1729,19 @@ union cases of the initializers in `formal/Cxx/Sema/Elab.lean`; `checkActive`, `
   member-declaration) or as variables, and count for [class.mem.general]/8 and
   [basic.scope.scope]/6. It is an element of aggregate initialization, and a designator naming one
   of its members makes it the explicitly initialized element, initialized by `{D}`
-  ([dcl.init.aggr]/5). In a namespace with external linkage it would need `static` (/2), which the
-  subset does not have.
+  ([dcl.init.aggr]/5). Since S13 a mem-initializer may name one of its members, a variant member of
+  the class (above), and `&C::m` forms a pointer to one of its members, of type `T C::*` ([expr.unary.op]/3,
+  [class.mem.general]/3), whose value selects the path `[k, j]` (section on pointers to data members),
+  in a complete class and in the class's own definition alike, with the anonymous union member's
+  access and the checks for a bit-field ([class.bit]/3) and a reference member ([dcl.mptr]/4).
+  `E1.*E2` then designates that member of the union: reading it while another member is active is
+  undefined ([basic.life]/8), as for `E1.m`; and [class.union.general]/5 makes `E1.*E2 = v` create no
+  union member, its set S(E) being empty for a form other than `A.B` and `A[B]`, so storing to a
+  member that is not active is undefined too, unlike `E1.m = v` (`ub-memptr-anonymous-union-assign.cpp`,
+  `ub-memptr-union-assign.cpp`). In a namespace with external linkage it would need `static` (/2),
+  which the subset does not have.
 - **[I]** Not accepted yet: a union member of a class type whose copy constructor, copy assignment
-  operator or destructor is not trivial; anonymous unions at namespace scope (`static`); pointers to
-  members of anonymous unions.
+  operator or destructor is not trivial; anonymous unions at namespace scope (`static`).
 
 Single non-virtual inheritance (`baseClause`, `inheritedNames`, `qualFind` and the base keys of `Names`
 in `formal/Cxx/Syntax/Parser.lean`; `formal/Cxx/Sema/Access.lean`; `lookupMember`, `memberAccess`,
@@ -1999,7 +2061,9 @@ Interim simplifications, each to be replaced as the build order advances:
   objects are destroyed at the exit of a block, at the end of a full-expression and after
   `main` (by allocation, a destructor running where the class has a plan), and the elements of a
   complete object of array type in reverse order; that initializing a member of a union begins its
-  lifetime ([basic.life]/1, [class.union.general]/6), found from the path of the initialization;
+  lifetime ([basic.life]/2, [class.union.general]/5), found from the path of the initialization,
+  which semantic analysis chooses (for a mem-initializer naming the member `j` of the anonymous union
+  member `k`, the path `[k, j]`, since S13; the machine still finds the union in it);
   the value a store gives a bit-field ([expr.assign]/7, `bitValue`), from the layout; whether
   equal string literals share one object ([lex.string]/9, unspecified: they do), which belongs in
   the policy object. (The functions a call runs, which the machine found by key strings, are
@@ -2242,15 +2306,13 @@ Interim simplifications, each to be replaced as the build order advances:
   member `m` is `(E, m)`, a constant expression when `m` is one: the comma's left operand, naming a
   variable, evaluates nothing [expr.const.core]/2 excludes, [expr.comma]/1; both implementations
   lacked the comma in constant evaluation before S12.)
-- **[I]** Not in the reference yet, though the draft allows them: a member function call `E.f()`,
+- **[I]** Not in the reference yet, though the draft allows it: a member function call `E.f()`,
   `E->f()` or `C::f()` in the definition of the class, which needs overload resolution among the
   member functions of a class whose records (`ClassInfo.methods`) exist only at its closing brace
   ("a call of a member function of a class in its definition is not in the reference yet",
-  `incompleteCall`); a pointer to a member of an anonymous union member, `&C::m`, well-formed since
-  such a member is a direct member of `C` ([class.mem.general]/3, [expr.unary.op]/3: of type
-  `T C::*`), complete or not; and a mem-initializer naming a member of an anonymous union member
-  ([class.base.init]/2, [class.union.anon]/1), which needs the initialization of a variant member by a constructor. Before
-  S9 they were called ill-formed.
+  `incompleteCall`). Before S9 it was called ill-formed. The two other constructs listed here until
+  S13, a pointer to a member of an anonymous union member and a mem-initializer naming one, run
+  since S13 (the anonymous union entries above).
 - **[I]** Not accepted yet: an opaque-enum-declaration, an enum-specifier
   after other specifiers or in a `for` statement, and a variable declared
   before an enumeration of the same name in one scope.
