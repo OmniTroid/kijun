@@ -395,7 +395,7 @@ def catalogue : List Entry := [
     switch := none
     clang := .has probed, gcc := .lacks probed, msvc := .unknown },
   { id := "designator-base-member", kind := .missing, rules := ["[dcl.init.aggr]/4", "[dcl.init.aggr]/5"]
-    standard := "A designator names a non-static data member of the class or of an aggregate base class; the base class subobject is initialized from the designators of its members."
+    standard := "A designator names a non-static data member of the class or of an aggregate base class; the base class subobject is initialized from the designators of its members. Also a base class's member that a member using-declarator of the class names, the lookup set's one subobject being the class itself ([class.member.lookup]/3)."
     behavior := "A designator names only a direct non-static data member; one of a base class is rejected."
     switch := none
     clang := .has probed, gcc := .has probed, msvc := .unknown },
@@ -738,7 +738,27 @@ def catalogue : List Entry := [
     standard := "A using-declarator corresponds to no declaration ([basic.scope.scope]/4), so one in the outermost block of a function body that names `N::x` does not potentially conflict with the parameter `x` ([basic.scope.block]/2), and [namespace.udecl]/10 compares the declarations it names only with those whose host scope is the block, which a parameter's is not: it hides the parameter. [I] Possibly a Core issue: a variable `x` declared there is ill-formed."
     behavior := "Clang rejects the using-declaration as conflicting with the parameter; GCC accepts it."
     switch := none
-    clang := .has probed, gcc := .lacks probed, msvc := .unknown }
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown },
+  { id := "using-declarator-member-conflict", kind := .extension, rules := ["[namespace.udecl]/10", "[basic.scope.scope]/4", "[basic.scope.scope]/6"]
+    standard := "A declaration named by a member using-declarator and a member of the class of that name potentially conflict when they correspond and denote different entities, in either order: `struct D : B { using B::x; int x; };`, both data members, is ill-formed."
+    behavior := "Clang accepts a data member declared after a using-declarator that names a base class's data member of its name, the member hiding it; it rejects the other order."
+    switch := none
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown },
+  { id := "using-declarator-member-duplicate", kind := .extension, rules := ["[namespace.udecl]/8"]
+    standard := "A declaration named by two using-declarators that inhabit the same class scope makes the program ill-formed, also when the two name it through different base classes: in the example, `using D2::i;` after `using D1::i;`, both naming `C::i`."
+    behavior := "Clang accepts the second using-declarator when its nested-name-specifier differs from the first's; it rejects the same using-declarator twice."
+    switch := none
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown },
+  { id := "address-of-member-two-subobjects", kind := .missing, rules := ["[class.member.lookup]/5", "[class.member.lookup]/11", "[expr.unary.op]/3"]
+    standard := "A lookup set whose declarations are found through two base class subobjects of one class is the shared declaration set with both subobjects, not invalid, so `&D::i` naming `B1::i` through two `B1` subobjects is unambiguous and has type `int B1::*` (the example of [class.member.lookup]/11, \"Unambiguous\"); only its conversion to `int D::*` is ambiguous ([conv.mem]/2)."
+    behavior := "Clang and GCC reject `&D::i` as finding a non-static member in multiple base class subobjects."
+    switch := none
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "using-declarator-member-typedef", kind := .missing, rules := ["[namespace.udecl]/10", "[basic.scope.scope]/6", "[class.mem.general]/8"]
+    standard := "A member using-declarator naming a base class's type alias and a member typedef of the class of that name denoting the same type do not potentially conflict ([basic.scope.scope]/6: they do not denote different entities), and the using-declaration declares no member ([class.mem.general]/4), so the typedef is the class's only declaration of its name ([class.mem.general]/8). [I] Possibly a Core issue: compilers treat it as a redeclaration of the member."
+    behavior := "Clang and GCC reject the typedef as a redefinition of, or conflicting with, the name the using-declaration introduced."
+    switch := none
+    clang := .has probed, gcc := .has probed, msvc := .unknown }
 ]
 
 /-- The catalogue and the dialects agree: where an entry is modelled and a compiler's
