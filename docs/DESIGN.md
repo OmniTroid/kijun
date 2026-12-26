@@ -105,7 +105,14 @@ section numbers below refer to it.
   `inaccessibleQ`) for semantic analysis to apply to those the using-declarator names. S29 adds nothing to the
   log either: a using-declarator that names constructors ([class.qual]/1) binds no name ([namespace.udecl]/2),
   so no search may find it and no read needs it; constructors have no events, and semantic analysis takes it
-  from the class's definition (`ClassDef.inherits`) at the closing brace (MODEL.md 2.1).
+  from the class's definition (`ClassDef.inherits`) at the closing brace (MODEL.md 2.1). S30 adds nothing to the log
+  either: a using-declarator naming `operator=` names the result of the search for `operator=` in its base
+  class, which finds that class's implicitly declared copy and move assignment operators, members without
+  events, so the log cannot answer it, and nothing in the subset searches `operator=` in the log (`x = y` takes
+  its candidates from the complete classes' records); the parser records it on the class's definition
+  (`ClassDef.assignUsings`) and semantic analysis takes the set from the complete base class
+  (`ClassInfo.assignSet`) at the closing brace (MODEL.md 2.1). Events for implicitly declared members would
+  change every program's log.
 - A field of type `T?~` is an optional printed only when present (S24), as `T*~` is a list printed only
   when not empty: `Fun.free`'s namespace, `ns:NsId?~`, so that the printed table of functions of a
   program without a namespace-definition stays as it was. In C++ the test is the ID's `NONE`, or the
@@ -702,8 +709,11 @@ Where the work actually stands, and what was deliberately done out of order:
   initialization by a constructor with [over.match.funcs.general]/9's exclusion and the tie-breaker of
   [over.match.best.general]/2, access as for the base class subobject (/16), and the initialization by one a
   single call, as if by defaulted default constructors, with a plan decided by semantic analysis and the
-  invocation omitted for a virtual base class subobject not initialized there ([class.inhctor.init]; S29;
-  `using B::operator=;` is not in yet), and so is
+  invocation omitted for a virtual base class subobject not initialized there ([class.inhctor.init]; S29),
+  and those naming assignment operators: the member candidates of `=` the search for `operator=` finds, the
+  class's own and those its using-declarators name less those /11 hides, the implicitly declared ones hiding
+  too, with /12's implicit object parameter, the object converted to the operator's class, access through the
+  using-declarator, /8 and /14 after the hiding, no event and no new function (S30), and so is
   overloading of functions, member functions,
   constructors and assignment operators (S3, S4); templates are not.
 - Step 1 is built for what the subset uses (S6):

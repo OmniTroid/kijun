@@ -182,6 +182,22 @@ semantic analysis takes the using-declarator from the class's definition (`Class
 brace. A search for `B` in `D` after `using B::B;` finds `B`'s injected-class-name through the base class, as
 before. The log of every program is unchanged.
 
+**[I]** (S30) A using-declarator that names `operator=` ([namespace.udecl]/1: its unqualified-id is that
+operator-function-id) commits no event either, though it binds the name (/2, note). The set it names is the
+result of the search for `operator=` in its base class `B` ([class.member.lookup]), and that search finds `B`'s
+implicitly declared copy and move assignment operators ([class.copy.assign]/2, /4; [special]/1), which have no
+events (the table of functions holds them, section 3), so the log cannot answer it: a `memberUsing` event for
+each declared `operator=` of `B` the log has (option (a) of the plan) would record a part of the set, nothing
+for a `B` that declares none, and the parser's class search would there go on to `B`'s base classes, whose
+operators `B`'s implicit ones hide. Nothing in the subset searches `operator=` in the log: `x = y` takes its
+candidates from semantic analysis's records of complete classes ([over.match.oper]/3, section 7), `operator=`
+named explicitly is not in the subset, and the out-of-class definition of an assignment operator finds its
+declaration by its key (section 3). So the parser records the using-declarator on the class's definition
+(`ClassDef.assignUsings`, `AssignUsing`: the base class, the access, the line), after checking that its
+nested-name-specifier names a base class (/3); semantic analysis takes the set from the complete base class at
+the closing brace (`ClassInfo.assignSet`, `namedAssigns`) and checks /8, /11 and /14 there. Events for implicitly
+declared members (option (c)) would change every program's log. The log of every program is unchanged.
+
 A scope is an event so that a declaration can name the scope it inhabits without a second
 counter. In the subset every point is in one unit and no event carries an earlier point, so
 `precedes(X, p)` is `X` before `p` in the log, the state at `p` is `S(p)`, and the scope chain σ at
@@ -663,6 +679,14 @@ initialization selecting it carries that ID (`TExpr.inherit`, `TExpr.inherited`)
 class constructor's definition, and the table of functions gets no entry (`Formal/Entities.lean`:
 `inheritCtors_tables`, `inheritCtors_none`, `inheritedRaw_from_base`, `inheritedOf_from_base`).
 
+**[I]** (S30) An assignment operator a using-declarator names is no entity of the class either: it keeps its
+`FunId`, its record (`AssignInfo`) and its class, and the class lists it apart from its own assignment
+operators (`ClassInfo.usingAssigns`, `AssignCand` with `via`), not in `ClassInfo.assigns`, which stays what the
+class declares and implicitly declares ([class.mem.general]/4: a using-declaration declares no member), so the
+implicit declarations ([class.copy.assign]/2, /4), their deletedness (/7) and triviality (/9) and the memberwise
+definitions (/12) read what they read before. A call selecting it carries its `FunId` with the object converted
+to its class (`Formal/Entities.lean`: `usingAssigns_from_base`, `assignSet_own`).
+
 **[I]** Variables are entities with IDs too (S11): the entries of the table of the schema's `VarKey`
 node, `Vars`, an equality-keyed table indexed by `VarId` (`schema/events.schema`, `Events.lean`,
 `src/lang/events.h`). "A variable is introduced by an object declaration that is not the
@@ -934,6 +958,31 @@ is S28's (`betterCtor_none`; `Formal/Binding.lean`, `chooseCtorOf_none`, `ctorCa
 own constructor and an inherited one, the draft's example (`A(int = 0)` against `B()`). Catalogue
 `inherited-constructor-tie-break-types` (Clang prefers `D(long)` to an inherited `B(short)` for an `int`,
 ignoring the condition on the parameter types; the draft and GCC: ambiguous).
+
+**[D]** (S30) The member candidates of `x = y` for `x` of class type `T1` are "the result of a search for
+`operator=` in the scope of `T1`" ([over.match.oper]/3), not only `T1`'s own assignment operators: the class
+search of [class.member.lookup], which ends in `T1`'s scope, since `T1` always declares a copy assignment
+operator ([class.copy.assign]/2; /8: a base class's are hidden by them), with each using-declarator of `T1`
+replaced by the declarations it names ([basic.lookup.general]/3) less those /11 hides (section 11):
+`ClassInfo.assignSet`, the class's `assigns` then its `usingAssigns`, the candidates `assignCands` (C++
+`assignSetN`, `assignAt`). [over.match.funcs.general]/9 excludes a defaulted move assignment operator defined
+as deleted "in all contexts", so also one a using-declarator names (`mudecl-assign-deleted-move-excluded.cpp`).
+The implicit object parameter of one named by a using-declarator is a reference to cv `T1` (/4, "considered
+to be a member of the derived class"; [namespace.udecl]/12), so `icsObject` compares the object with `T1` for
+every candidate, and its parameter stays its own: the implicitly declared move assignment operator of `B` takes
+`B&&`. The object is converted to the selected operator's class along the unique path ([expr.ref]/9;
+ambiguous: /15's message, `ill-mudecl-assign-two-paths.cpp`), a trivial one assigning the cells of that
+subobject only, and the result is that operator's (`B&`, an lvalue of `B`, [expr.call]/15). `D`'s own copy
+assignment operator beats `B`'s for a `D` argument by [over.ics.rank]/3.2 (identity against a derived-to-base
+Conversion), deleted or not (`ill-mudecl-assign-own-deleted.cpp`); two using-declarators naming operators with
+one parameter type through two bases make `x = y` ambiguous (`ill-mudecl-assign-two-bases-same.cpp`; /10 lets
+functions named by two using-declarators coexist). The same `selectAssign` decides the deletedness of a
+defaulted assignment operator for a member or base class of class type `M` ([class.copy.assign]/7: "overload
+resolution ..., as applied to find `M`'s corresponding assignment operator"), so it sees `M`'s
+using-declarators' candidates (`ill-mudecl-assign-member-deleted.cpp`, and the deviation probes
+`trivial-assignment-*-using-declarator`, where only `B`'s operator named by `M`'s using-declarator is viable).
+Without such a using-declarator the candidates are S29's (`Formal/Binding.lean`: `assignCands_none`,
+`assignCands_in_set`).
 
 **Fact O2.** `>` is not transitive. That the lexicographic ladder permits a
 cycle even when every rule is asymmetric is proved (`Formal/Overload.lean`).
@@ -1486,6 +1535,38 @@ taken as "a declaration ... named by two using-declarators": read so, /8 would m
 calls well-formed, ill-formed at its definition. Candidate Core issue (/8 against [class.inhctor.init]/2's
 example).
 
+**[I]** (S30) [namespace.udecl]/11 for assignment operators. The set a using-declarator `using B::operator=;` of
+`D` names is the result of the search for `operator=` in `B` (`ClassInfo.assignSet` of the complete `B`: its own,
+the implicitly declared ones included, and those its own using-declarators name, so chains work,
+`mudecl-assign-further.cpp`), without those that, considered as members of `D`, correspond to one of `D`'s own
+assignment operators ([basic.scope.scope]/3, /4: the same parameter-type-list and corresponding object
+parameters; `AssignInfo.keyIn` with `Lookup.Fun.same`, the rule `correspondsIn` applies to the other member
+functions). `D`'s implicitly declared ones are declarations of functions in `D` ([special]/1), so they hide too:
+a `B::operator=(const D&)`, which would be `D`'s copy assignment operator if declared in `D`, is hidden by `D`'s
+implicit `D& operator=(const D&)`, and `d = e` calls `D`'s (`mudecl-assign-note-copy.cpp`, the note of
+[class.copy.assign]/8 made a program; Clang and GCC agree). `B::operator=(const B&)` considered as a member of
+`D` keeps its parameter `const B&`, which is not `D`'s implicit operator's `const D&`, so it is not hidden, and
+`d = b` assigns the `B` subobject (`mudecl-assign-base-copy.cpp`). [class.copy.assign]/8 says "a base class
+copy/move assignment operator is always hidden by the corresponding assignment operator of a derived class":
+read as name hiding by the class search ([class.member.lookup]/4: the derived class's own declarations of
+`operator=`, which it always has, end the search in its scope, [over.assign]/2, note), "corresponding" the
+analogous operator of the derived class, not [basic.scope.scope]/4's correspondence (which never holds between
+operators of the two classes' copy forms). The note that follows says the using-declaration does not suppress
+the derived class's implicit operator; it does not say the base class's stays hidden, and /11 names it. "Always"
+is then not true with a using-declarator: candidate Core issue (wording of [class.copy.assign]/8 against /11;
+Clang and GCC treat `B`'s as named, `mudecl-assign-own-deleted-base.cpp`). The hiding is decided at `D`'s closing
+brace, where `D`'s assignment operators are all declared; an assignment to an object of a class in its
+definition is not in the subset (section 14), so no search from a point within it is made. **[I]** /8 and /14 for
+these are semantic analysis's, at the closing brace, after the hiding (`checkAssignUsings`): the parser has
+neither the implicitly declared operators nor the sets, so /8 is read literally here ("a declaration ... named
+by two using-declarators", the hidden ones named by none), unlike S28's /8 for other member functions; a
+declaration named through two nested-name-specifiers counts (`using A::operator=; using C::operator=;` with
+`C`'s `using A::operator=;`: catalogue `using-declarator-function-duplicate`, which S28's functions share, Clang
+and GCC accepting the second). /14 asks each named declaration to be accessible as a member of the base class
+the nested-name-specifier names, from `D`'s member-specification, with the access as the search in that class
+found it (its own, or that of the base class's using-declarator, [class.access.general]/4:
+`ill-mudecl-assign-chain-private.cpp`).
+
 ## 12. Preprocessor
 
 The executable definition is `formal/Cxx/PP/` (phases 1 to 4 of [lex.phases]).
@@ -1583,8 +1664,9 @@ Error = ill-formed(message) | not in the reference yet(message)
   - (since S26, when using-declarations at namespace and block scope came into the subset)
     using-enum-declarations ("a using-enum-declaration",
     `later-enum-using.cpp`), `typename` in a using-declarator ("a using-declarator with 'typename'",
-    `later-udecl-typename.cpp`), a pack expansion `...` after one, and one naming an operator function or
-    a conversion function; from S25 to S26 every using-declaration stopped as "this using-declaration", at
+    `later-udecl-typename.cpp`), a pack expansion `...` after one, and one naming an operator function other
+    than `operator=` or a conversion function ("an operator function or a conversion function"; from S26 to
+    S30 also `operator=`, `mudecl-operator-assign.cpp`, which runs since S30); from S25 to S26 every using-declaration stopped as "this using-declaration", at
     namespace, block and class scope, and from S26 to S29 inheriting constructors stopped as "an inheriting
     constructor", recognized by a nested-name-specifier whose terminal name was the using-declarator's
     (`udecl-inheriting-ctor.cpp`, `mudecl-inheriting-ctor-bases.cpp`, which run since S29, when the test became
@@ -1646,8 +1728,13 @@ constructors, the implicitly declared ones included, /13's candidates with [over
 exclusion and [over.match.best.general]/2's tie-breaker, /16's access, and initialization by an inherited
 constructor ([class.inhctor.init]/1 to /3: a single call, as if by defaulted default constructors, the
 invocation omitted where its subobject is a virtual base class's not initialized there; sections 3, 7, 9.1
-and 11). Out of the subset there: default arguments of constructors, the ellipsis, rvalue references, templates
-and dependent using-declarators.
+and 11), and (S30) member using-declarations naming assignment operators: the member candidates of `=` as the
+search for `operator=` finds them, with /11's hiding by the class's assignment operators, the implicitly
+declared ones included, /12's implicit object parameter, the conversion of the object to the operator's class,
+access through the using-declarator, /8 and /14 after the hiding, and `using B::operator=;` at namespace or
+block scope ill-formed by /7 (sections 2.1, 3, 7 and 11). Out of the subset there: default arguments of
+constructors, the ellipsis, rvalue references, templates and dependent using-declarators, and `operator=` named
+explicitly.
 
 - **[D]** (S24, a fix) [dcl.link]/2: the declaration of a linkage-specification of the form
   `extern "C" declaration` may be a function definition; `extern "C" int f() { ... }` was ill-formed
@@ -2629,6 +2716,29 @@ Assignment operators (`AssignInfo`, `selectAssign` and the assignment operators 
   operator, and returns `*this` (/12, /13). Selecting a deleted or inaccessible
   operator is ill-formed ([dcl.fct.def.delete]/2, [class.access.general]/1); a
   user-provided one that is called must be defined ([basic.def.odr]/12).
+- **[D]** (S30) The candidates are those of the search for `operator=` in the class's scope
+  ([over.match.oper]/3; section 7): the class's assignment operators and those its using-declarators name
+  (`ClassInfo.assignSet`), not only `ClassInfo.assigns`, which was the search's result as long as no
+  using-declarator named `operator=` (the class's own declarations, the implicit ones included, always hiding
+  the base classes', [class.copy.assign]/8). Access is checked for the selected one only, as the member the
+  search found: through the using-declarator for one it names ([class.access.general]/4, [namespace.udecl]/16;
+  `specialOk` with the using-declarator's access, and a message of its own:
+  `ill-mudecl-assign-private-using.cpp`, `ill-mudecl-assign-protected-using.cpp`).
+- **[I]** (S30) Triviality ([class.copy.assign]/9) and the machine's copy of the cells. /9 asks of the operator
+  selected for a direct base class subobject that it be "a direct member of that base class and ... trivial", of
+  the one for a member only that it be trivial. The machine performs a trivial one as a copy of the cells
+  (`AssignInfo.inlined`), which is /12's memberwise assignment only when the operator selected for each
+  subobject assigns all of it; one a using-declarator of the subobject's class names assigns only its own
+  subobject of it. So a defaulted assignment operator is performed as a copy of the cells only when the operator
+  selected for each subobject of class type, base or member, is a direct member of that class and is performed
+  so (`memberAssign`); otherwise it is the memberwise definition (/12), which assigns the member as if by that
+  call. That differs from /9's triviality only where a member's selected operator is a base class's named by a
+  using-declarator (only an xvalue, for a move assignment operator, when the member's class has none and its
+  copy assignment operator takes a reference to non-const), and in the subset triviality is observed otherwise
+  only by unions with members of class type, which stop there as "not in the reference yet". Catalogue
+  `trivial-assignment-base-using-declarator` and `trivial-assignment-member-using-declarator` (Clang and GCC
+  call both trivial and copy the whole object; the latter a candidate Core issue: /9 calls trivial an
+  assignment that does not assign all of the member).
 - **[D]** The choice of assignment operator is overload resolution with the argument list of
   [over.match.oper]/2: the implied object argument `x` ([over.match.funcs.general]/4: a reference to
   cv X for the implicit object parameter, which binds an rvalue too, /5, and only by a standard
@@ -2656,7 +2766,8 @@ Assignment operators (`AssignInfo`, `selectAssign` and the assignment operators 
   none, since the subset has no conversion functions, and for operands of enumeration type the
   selected candidate is interpreted as the built-in operator (/7), which is what semantic analysis
   applies directly, without running that overload resolution.
-- **[I]** Not accepted yet: `operator=` named explicitly (`a.operator=(b)`), a defaulted assignment
+- **[I]** Not accepted yet: `operator=` named explicitly (`a.operator=(b)`, `&D::operator=`, also one a
+  using-declarator names), a virtual assignment operator, a defaulted assignment
   operator with a ref-qualifier, and an assignment operator defaulted or deleted outside its class.
   Ref-qualifiers on other assignment operators are accepted since S4 and bind the implicit object
   parameter as for any member function. Before S4

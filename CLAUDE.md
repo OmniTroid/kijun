@@ -111,7 +111,8 @@ DESIGN.md, build order).
   below); and named namespaces with qualified names and argument-dependent lookup (S24, below); and
   using-directives, unnamed and inline namespaces and namespace aliases (S25, below); and using-declarations
   at namespace and block scope (S26, below); and member using-declarations of members other than functions
-  (S27, below), and of member functions (S28, below); and inheriting constructors (S29, below).
+  (S27, below), and of member functions (S28, below); and inheriting constructors (S29, below), and member using-declarations naming assignment operators (S30,
+  below).
   `tests/run/run.py` checks each
   program's result against its expectation and against binaries built by the
   compilers.
@@ -477,15 +478,43 @@ DESIGN.md, build order).
   `using-declarator-constructor-terminal-name` (Clang and GCC), `inherited-constructor-tie-break-types`,
   `inherited-constructor-omitted-arguments` (Clang). Default arguments of constructors, the ellipsis, rvalue
   references and templates stay outside the subset.
-- Next: `using B::operator=;` (`later-mudecl-operator-assign.cpp`, with [class.copy.assign]'s note that a
-  using-declaration does not suppress the implicit copy assignment operator); then a member using-declarator naming a type
-  beside a member of its name that is not one ([basic.lookup.general]/4 in a class search,
-  `later-mudecl-type-beside-member.cpp`); then [namespace.udecl]/8 for functions in semantic analysis after
-  /11's hiding (MODEL 11 [I]); then the bug S29 found: a default member initializer that an implicitly defined
-  default constructor performed in place uses (`dmiInits.members`, and so an inherited constructor's plan) is not
-  a full-expression of its own, so its temporaries live to the end of the enclosing one ([intro.execution]/5;
-  `struct D { int y = S().v; M m; }; D d;`, with `~S()` printing `s` and `M()` `m`, prints `ms` where Clang and
-  GCC print `sm`); then a way to provide `<typeinfo>`'s declarations of `std::type_info` and `std::bad_cast` (DESIGN.md,
+- Member using-declarations naming assignment operators (S30, MODEL.md 2.1, 3, 7, 11 and 14): `using B::operator=;`
+  (an operator-function-id, [namespace.udecl]/1) is no event: the search for `operator=` in `B` finds `B`'s
+  implicitly declared copy and move assignment operators, which have no events, and nothing in the subset searches
+  `operator=` in the log, so the parser records it on the class (`ClassDef.assignUsings`, `AssignUsing`; C++
+  `ast.assignUsings`) after /3 (a base class), and at namespace or block scope it is ill-formed by /7, through a
+  namespace or an enumeration by the empty search ([over.assign]/1: `usingAssignNotMember`); every log is
+  unchanged. At the closing brace semantic analysis takes each named set from the complete base class
+  (`ClassInfo.assignSet`: its `assigns`, then its own `usingAssigns`, so chains work), less those that, considered
+  as members of the class, correspond to one of its own assignment operators, the implicitly declared ones
+  included (/11; `AssignInfo.keyIn` with `Fun.same`; C++ `assignCorresponds`), checks /14 (accessible as a member
+  of the base class, from the class) and /8 (literally, after the hiding) there (`namedAssigns`,
+  `checkAssignUsings`), and keeps them apart as `ClassInfo.usingAssigns` (`AssignCand`: the operator's record and
+  `FunId`, its class, the using-declarator's access, `via`); `ClassInfo.assigns`, and so [class.copy.assign]/2, /4,
+  /7's deletedness, /9 and the memberwise definitions, is unchanged; no new `FunId`. `selectAssign`'s candidates
+  are the search's ([over.match.oper]/3: `assignCands`; C++ `assignSetN`, `assignAt`), /9 of
+  [over.match.funcs.general] excluding a deleted defaulted move one of the base too, the implicit object
+  parameter the class's (/12), access through the using-declarator for the selected one only, the object
+  converted to the operator's class (/15's message if ambiguous), a trivial base operator copying the cells of
+  that subobject; [class.copy.assign]/7's overload resolution for members and bases is the same `selectAssign`.
+  [I] A defaulted operator is performed as a copy of the cells only when each subobject's selected operator is a
+  direct member of its class (/9 asks it of base classes, MODEL 14). [I] [class.copy.assign]/8's "always hidden"
+  read as name hiding by the class search, not [basic.scope.scope]/4's correspondence (MODEL 11, candidate Core
+  issue). `Formal/Binding.lean` (`assignCands_none`, `assignCands_in_set`, `namedAssigns_from_base`,
+  `checkAssignUsings_ok`, `namedCands_mem`, `checkAssignUsings_none`) and `Formal/Entities.lean`
+  (`usingAssigns_from_base`, `assignSet_own`) prove the cheap properties. `operator=` named explicitly, other
+  operator functions and conversion functions in a using-declarator, and a virtual assignment operator stop as not
+  in the reference yet. Catalogue: `using-declarator-function-duplicate`, `trivial-assignment-base-using-declarator`,
+  `trivial-assignment-member-using-declarator` (Clang and GCC), probes added to `using-declarator-hidden-inaccessible`
+  and `using-declarator-hidden-ref-qualifier`.
+- Next: a member using-declarator naming a type beside a member of its name that is not one
+  ([basic.lookup.general]/4 in a class search, `later-mudecl-type-beside-member.cpp`); then [namespace.udecl]/8 for
+  functions in semantic analysis after /11's hiding (MODEL 11 [I]; S30 does it so for `operator=`); then the bug S29
+  found: a default member initializer that an implicitly defined default constructor performed in place uses
+  (`dmiInits.members`, and so an inherited constructor's plan) is not a full-expression of its own, so its
+  temporaries live to the end of the enclosing one ([intro.execution]/5; `struct D { int y = S().v; M m; }; D d;`,
+  with `~S()` printing `s` and `M()` `m`, prints `ms` where Clang and GCC print `sm`); then a way to provide
+  `<typeinfo>`'s declarations of `std::type_info` and `std::bad_cast` (DESIGN.md,
   component 12, proposes a header of the implementation); then `dynamic_cast` to reference types and
   `typeid`, which then wait for nothing (`std::bad_cast` for [expr.dynamic.cast]/10 and `std::type_info`,
   which must be declared before a `typeid`, [expr.typeid]/8; [class.cdtor]/5 then reuses S22's checks); then
