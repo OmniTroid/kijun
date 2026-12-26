@@ -1140,9 +1140,12 @@ def Env.toBaseL (env : Env) (cls : ClassId) : List Nat → TExpr → TExpr
     | none => e
 
 /-- The classes of types `d` and `b` if the class of `b` is a base class of the class of `d`,
-ambiguous or not. -/
+ambiguous or not, and the class of `d` is complete: a pointer to `D` converts to a pointer to its base
+class `B` only where `D` is a complete class type ([conv.ptr]/3), and so a reference to `B` is
+reference-compatible with `D` only there ([dcl.init.ref]/4; in the definition of `D` it is not, as the
+C++ implementation has always said). -/
 def Env.baseSteps (env : Env) : Ty → Ty → Option (ClassId × ClassId)
-  | .classT d, .classT b => if env.view.derived d b then some (d, b) else none
+  | .classT d, .classT b => if (env.cls? d).isSome && env.view.derived d b then some (d, b) else none
   | _, _ => none
 
 /-- Whether the member declared in class `decl` with access `acc`, designated in class `n`, can be
@@ -2129,7 +2132,8 @@ def icsObject (env : Env) (x : ClassId) (c : Bool) (rq : Option Bool) (obj : R) 
   match obj.ty with
   | .classT d =>
     let steps : Option (List Overload.Step) :=
-      if d == x then some [] else if env.view.derived d x then some [{ conv := .derivedToBase d x (env.above x), src := obj.ty, dst := .classT x }] else none
+      -- [dcl.init.ref]/4, [conv.ptr]/3: a derived-to-base Conversion of an object of a complete class
+      if d == x then some [] else if (env.cls? d).isSome && env.view.derived d x then some [{ conv := .derivedToBase d x (env.above x), src := obj.ty, dst := .classT x }] else none
     let rv := obj.cat != .lvalue
     let binds := match rq with
       | none => true

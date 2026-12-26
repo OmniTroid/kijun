@@ -619,6 +619,11 @@ def catalogue : List Entry := [
     behavior := "Clang accepts the cast without a diagnostic, removing the const."
     switch := none
     clang := .has probed, gcc := .lacks probed, msvc := .unknown },
+  { id := "base-conversion-incomplete-class", kind := .extension, rules := ["[conv.ptr]/3", "[class.mem.general]/11"]
+    standard := "A pointer to a class D converts to a pointer to its base class B only where D is a complete class type; in the initializer of a static data member of D, not a complete-class context, D is incomplete, so `static inline B* p = &d;` there, for `static D d;`, is ill-formed."
+    behavior := "Clang accepts the conversion (GCC rejects it, D being incomplete)."
+    switch := none
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown },
   { id := "memptr-conversion-incomplete-class", kind := .extension, rules := ["[conv.mem]/2", "[expr.type]/3", "[class.mem.general]/8"]
     standard := "A pointer to member converts to one of a complete class derived from its class only; in the initializer of a static data member of D, not a complete-class context, D is incomplete, so `&B::x == &D::y` there, whose composite pointer type is `int D::*`, is ill-formed."
     behavior := "Clang accepts the comparison and evaluates it as a constant expression."

@@ -2261,7 +2261,8 @@ struct Sema {
     ics = overload::Ics();
     ics.s.src = obj.ty;
     if (d != x) {
-      if (!View(*this).derived(d, x)) return false;
+      // [dcl.init.ref]/4, [conv.ptr]/3: a derived-to-base Conversion of an object of a complete class
+      if (!classById(d) || !View(*this).derived(d, x)) return false;
       overload::Conv k = conv(overload::ConvKind::DerivedToBase);
       k.d = d;
       k.b = x;
