@@ -1644,8 +1644,25 @@ open and the compilers we can run agree:
   function-like macro name followed by either and then `(` is not an invocation.
 - **[I]** `intmax_t` is 64 bits; plain `char` and `wchar_t` are signed.
 - **[I]** A quoted `#include` searches the including file's directory, then the
-  search list; the angled form searches the list only ([cpp.include]/2, /3
-  leave both implementation-defined).
+  search list; the angled form searches the list only ([cpp.include]/1, /2
+  leave both implementation-defined; /4, /5 say which search each form makes).
+- **[I]** (S33) The search list (`Config.forMode`, a policy entry of DESIGN.md component 12): in the
+  preprocessor modes (`pp`, `pp-full`, `pp-tokens`, `tokens`, `lex`) the `-I` directories only, as before
+  (`Formal/Headers.lean`: `forMode_pp`); in the phase-7 modes (`run`, `events`) those, then the
+  implementation's headers, `lib/include` of the repository (by the executable's location, or
+  `--lib-include`), which only those modes see, so libc++'s and libstdc++'s own `#include <typeinfo>` still
+  resolve to theirs in `system-headers.sh`. There an angled `#include` that finds nothing and names a header of
+  the standard library ([headers]/2, /3 and [support.c.headers.general]/1: `libraryHeaders`) stops as not in
+  the reference yet, naming the header, a header the implementation does not provide yet rather than an
+  ill-formed program ([cpp.include]/6); any other name not found stays the preprocessor's error.
+- **[D]** (S33) The origin of a token (`PP.Origin`, C++ `pp::Origin`): the main file, a file the program
+  supplies (beside the including file or through `-I`), or a header of the implementation (found in an
+  implementation's directory, or beside one); a file found beside the including file has its origin, the
+  main file's being the program's. Phases 5 and 6 keep it (`Lex.Token.origin`, of the first
+  string-literal of a concatenation). **[I]** A token produced by macro replacement has the origin of the
+  invocation's name, as it has its line: the point of expansion, so a program's macro that expands to
+  `namespace std` is the program's ([cpp.replace], [cpp.rescan]). The renders, token records and every
+  preprocessor mode are unchanged; only the parser reads the origin (MODEL 14, S33).
 - **[I]** Any non-ASCII character is accepted in an identifier; the tables of
   [lex.name] are not checked yet. This is a gap of the reference, not a
   dialect.
@@ -3604,16 +3621,115 @@ and the `define` event's bases in `formal/Cxx/Sema/Lookup.lean`; `Sub` and the r
   `*.ce.cpp`, which the reference stops before running, constexpr constructors being outside the subset);
   they also accept the case of the [I] of MODEL 9.1 for a repeated base class (`ub-dyncast-cdtor-repeated.cpp`
   in a constant evaluation), which rests on that reading and is not in the catalogue.
-- **[I]** Not accepted yet: `dynamic_cast` to a reference type ("a dynamic_cast to a reference type is not
-  in the reference yet", `later-dyncast-reference.cpp`): a failed cast throws an exception of a type that
-  would match a handler of type `std::bad_cast` (/10); exceptions are in since S23 and named namespaces since
-  S24, and what remains is that type, which `<typeinfo>` declares in namespace `std` (DESIGN.md, component 12,
-  proposes how to provide it). `typeid`,
-  `reinterpret_cast` and `const_cast` stop in the parser as before ("this cast is not in the reference
-  yet"); a `typeid` expression needs a declaration of `std::type_info` from `<typeinfo>` before it, else
-  the program is ill-formed ([expr.typeid]/8), and the subset cannot include library headers, so no
-  `later-` test of it exists: every program of the subset with `typeid` is ill-formed, and Clang and GCC
-  reject it.
+- **[D]** (S33) `dynamic_cast` to an lvalue reference type (`dynCastRef` in `Elab.lean`, C++
+  `Sema::dynCastRef`; before S33 "a dynamic_cast to a reference type is not in the reference yet",
+  `later-dyncast-reference.cpp`, now `dyncast-ref-basic.cpp`). /1: `T` is a reference to a complete class type
+  (`ill-dyncast-ref-incomplete-target.cpp`, `-non-class-target`); /2: the operand is an lvalue of a complete
+  class type (`ill-dyncast-ref-int.cpp`, `-incomplete`, `-xvalue`; a prvalue, which GCC accepts: catalogue
+  `dynamic-cast-reference-prvalue`); /1: the cast does not cast away constness, checked after /2
+  (`ill-dyncast-ref-const.cpp`, `-const-up`). /3 and /4 are the implicit conversion of the reference binding
+  `B& b = d;` (`bindRefWith` with `convertStd`, the access checked at the point of the cast:
+  `dyncast-ref-upcast*.cpp`, `ill-dyncast-ref-up-*.cpp`), with or without `<typeinfo>` and a polymorphic
+  class. Otherwise /5 (`ill-dyncast-ref-not-polymorphic.cpp`), and the cast is `TExpr.dynCastRef d c` (C++
+  `TK::DynCastRef`) on the operand's address, the result an lvalue of the target class, const as `T` says.
+  The machine (`Eval.dynCastRef`) runs S22's `dynCastPtr` on that address, so the run-time check, the
+  construction states' checks of [class.cdtor]/6 and [class.base.init]/18 and the record's checks are the
+  pointer form's, with the glvalue's messages ([basic.life]/8; `Formal/DynCast.lean`: `dynCastRef_ptr`, the
+  same check, the same result, failure exactly where the pointer form gives the null pointer value); the
+  address of a glvalue is never null (an indirection through a null pointer is undefined first, and an
+  object outside its lifetime is reached first by the indirection's check, `ub-dyncast-ref-dead.cpp`). On
+  failure the machine evaluates the throw-expression semantic analysis decided for the program
+  (`Program.badCast`, below): `dyncast-ref-fail.cpp`, `-runtime-fail` (the example of /10, two objects of
+  the target class, non-public bases), `-cdtor`, `ub-dyncast-ref-cdtor.cpp`, `ub-dyncast-ref-base-init.cpp`,
+  `dyncast-ref-rethrow.cpp` (`catch (...)` and `throw;`), `terminate-dyncast-ref*.cpp`, `dyncast-ref-order.cpp`
+  (the cast among the arguments of a call). Clang's and GCC's binaries agree on every defined case. An
+  rvalue reference stops at the type-id, as rvalue references do (`later-dyncast-rvalue-reference.cpp`).
+- **[D]** (S33) The exception of a failed cast ([expr.dynamic.cast]/10: "an exception of a type that would
+  match a handler of type `std::bad_cast`"): the implementation throws a `std::bad_cast`, default-initialized,
+  the class of its `<typeinfo>` (DESIGN.md component 12). Semantic analysis decides it, not the machine: at
+  the end of translation, when the program has a `TExpr.dynCastRef` (`needsBadCast`), it elaborates
+  `throw std::bad_cast()` by the class its keys give (`Env.badCastClass`: `NsKey.named` of `std` in the
+  global namespace, `ClassKey.named` of `bad_cast` in its scope; no lookup), in a context where nothing is
+  accessible, as [except.throw]/5 asks of every throw-expression (`Program.badCast`, C++ `Program::badCast`,
+  sequenced as the functions are); `finish` reads it among the throw-expressions, so `Program.excClasses`
+  holds `std::bad_cast` with `std::exception` as an unambiguous public base class (`Formal/Except.lean`:
+  `badCast_thrown`, `badCast_matches_self`, `badCast_matches_base`). The C++ mirror elaborates it after the
+  unit's last declaration, while the parser's state exists (`DeclSink::end`), as S22 found it must.
+- **[D]** (S33) A program that has such a cast and does not include `<typeinfo>` by the end of the unit
+  ([using.headers]/3: it refers to no entity of the header, so it need not include it): the library's
+  definitions are a translation unit of the implementation, `lib/include/typeinfo` preprocessed on its own
+  (no macro and no `-I` directory of the program), and in this one-unit model its tokens are translated after
+  the program's last declaration (`translateWithLog`'s `lib`, C++ `parse`'s `programN`): its namespace and
+  classes get the keys, so the IDs, that an `#include` there would give them, the same entities
+  ([basic.link]/8), defined once in the program as [basic.def.odr]/15 allows a class defined in several
+  units; no lookup of the program sees them, every point of the program being earlier, so a program's logs,
+  outcomes and lookups are those of the program alone up to its end, and the events of the library's unit
+  follow in its log (`dyncast-ref-no-header.cpp`, `terminate-dyncast-ref-no-header.cpp`). A program that
+  includes it after the cast uses that inclusion's class (`dyncast-ref-header-after.cpp`: handlers of type
+  `std::bad_cast` and `std::exception` after the include match). Programs without a reference cast that may
+  throw, and programs that include `<typeinfo>` before the end, are translated as before. **[I]** A
+  declaration of the program that conflicts with the library's unit (`int std;` at global scope) is
+  [basic.link]/8, /12's ill-formed program with no diagnostic required when the two declare one entity (both
+  with external linkage) and a valid program otherwise (`const int std = 1;`, internal linkage): telling
+  them apart is not in the reference yet, so the program stops ("the implementation's <typeinfo>, added to
+  the translation unit ..."); no test can show it, GCC rejecting every such program (catalogue
+  `global-std-predeclared`).
+- **[I]** (S33) Constant evaluation: a reference cast is never evaluated in a constant expression in the
+  subset (no function is constexpr), so a cast that would throw, not a core constant expression
+  ([expr.const.core]/2), never arises in one.
+- **[I]** (S33) `typeid` stops in the parser ("a typeid expression is not in the reference yet", before S33
+  "this cast is not in the reference yet", no test having one): `<typeinfo>` declares `std::type_info` now
+  (`later-typeid-expression.cpp`), and what remains are the built-in hooks of each type's `type_info`
+  object. `reinterpret_cast` and `const_cast` stop as before ("this cast is not in the reference yet").
+- **[D]** (S33) The implementation's headers (DESIGN.md component 12): `<typeinfo>` and the internal
+  `<__kijun/exception>` it includes, written in the subset, the same in every dialect, with an include guard.
+  The parser and semantic analysis treat their tokens and classes differently only here: [namespace.std]/1's
+  stop does not apply to a namespace-definition of `std` whose identifier is of the implementation's origin
+  (`Parse.stdStop`; `Formal/Headers.lean`: `stdStop_program`, unchanged for the program's tokens); a
+  namespace-definition of the implementation's origin not at global scope, or in a linkage-specification, is
+  [using.headers]/3's header included inside a declaration, diagnosed (`ill-typeinfo-in-namespace.cpp`; in a
+  function body or a class the namespace-definition is ill-formed anyway, `ill-typeinfo-in-function.cpp`); the
+  noexcept-specifier `noexcept` without an operand is accepted on member functions and constructors of the
+  implementation's origin (`Parse.implNoexcept`, `MethodDef.noexcept`), giving a non-throwing exception
+  specification (`Program.nothrowFns`, `TFun.nothrow` by the sequencing step, [except.spec]/1, /2), and so
+  is the member `operator==` of `type_info` (a member function no expression calls); a class whose class-key
+  is of the implementation's origin is the implementation's (`ClassDef.impl`, `Env.implClasses`), and its
+  member functions, implicitly declared ones included, are the library's (`Env.implFun`).
+- **[D]** (S33) [except.spec]/5: a member function that overrides a virtual function with a non-throwing
+  exception specification and is not deleted has one too: in the subset only a destructor or a function
+  declared `noexcept`, which a program cannot write yet, so a program's overrider of `what()` is ill-formed
+  (`ill-typeinfo-override-throwing.cpp`; Clang and GCC agree) and one with `noexcept` stops at it
+  (`later-typeinfo-override-noexcept.cpp`). Destructors overriding `~exception()` are non-throwing, as every
+  destructor of the subset is.
+- **[I]** (S33) What the header leaves out of the draft's synopses, and how each use stops:
+  - `constexpr` on every member ([exception], [bad.cast], [bad.typeid], `type_info::operator==`): the subset
+    has no constexpr function. Wherever the subset finds an expression is not a constant expression, or a
+    variable's initialization dynamic, and the expression calls a function of the implementation's library
+    (`Env.constImpl`, `Env.classify`: enumerator values, bit-field widths, case labels, a static data member's
+    initializer, a const integer variable's, narrowing, the initialization of a variable with static storage
+    duration), the draft could find otherwise and the program stops ("the constant evaluation of a function
+    of the implementation's library ...": `later-typeinfo-const-init.cpp`, `-static-local`, `-derived-global`);
+    programs that use the header's classes only at run time run. Clang 21 with libstdc++ does not evaluate
+    `std::bad_cast().what()` in a constant expression (a missing feature of the compiler and library pair,
+    P3068's constexpr exceptions), so no test narrows through one.
+  - `type_info::name`, `before` and `hash_code` are declared and not defined, the library's: a call of one
+    stops at the end of translation, where [basic.def.odr]/12 asks for the definitions of the functions
+    called, after the program's own ("a call of 'std::type_info::name', a function of the implementation's
+    library its headers do not define ...": `later-typeinfo-name.cpp`, `-before`, `-hash-code`), so a call
+    in a function never called stops too; `hash_code`'s `size_t` is the target's `unsigned long`. `==` and
+    `!=` on an operand whose class or a base class has a member `operator==` stop ([over.match.oper]/3:
+    `later-typeinfo-eq.cpp`, `-ne`). `type_info`'s destructor is defined in the header, so the class is
+    complete and polymorphic, of the Itanium size (`typeinfo-sizes.cpp`); it has no constructor but its
+    deleted copy constructor, so no program creates one.
+  - The special members of `exception` are user-provided in the header (the draft declares them; whether a
+    library's are defaulted is unspecified, [member.functions]); `bad_cast`'s and `bad_typeid`'s are implicitly
+    declared ([exception]/2), recorded as potentially-throwing as every implicitly declared constructor and
+    assignment operator of the subset is (S23's [I]).
+  - **[I]** After `<typeinfo>` alone a program may name `std::exception`: [bad.cast]'s and [bad.typeid]'s
+    synopses define their classes with the base class `exception`, so the header declares that class
+    ([res.on.headers]/1); tests rely on nothing else a header includes. `what()` returns "std::exception",
+    "std::bad_cast" and "std::bad_typeid", the strings of libstdc++ and libc++ (implementation-defined,
+    [exception]/6, [bad.cast]/2, [bad.typeid]/2).
 Exceptions (S23; MODEL 9.1 for the machine):
 
 - **[D]** Syntax ([except.pre]/1, [expr.throw]): a try-block is a statement, its compound-statement a
@@ -3707,7 +3823,9 @@ Exceptions (S23; MODEL 9.1 for the machine):
   compiler's binary must die by SIGABRT, its output not compared (stdio's buffers are not flushed by
   `abort`); the two tools' outputs are compared by `agreement.sh`.
 - **[I]** Not accepted yet (S23): function-try-blocks; noexcept-specifiers and the noexcept operator, with
-  the implicit exception specifications of [except.spec]/7 to /9 they would need; `std::exception`, `std::uncaught_exceptions`,
+  the implicit exception specifications of [except.spec]/7 to /9 they would need (S33: only the
+  implementation's headers have `noexcept`, above); `<exception>` (`std::exception` itself is declared by
+  `<typeinfo>` since S33), `std::uncaught_exceptions`,
   `std::exception_ptr` and every library facility; constant evaluation of throw-expressions (no function of
   the subset is constexpr).
 - **[D]** Pointers to data members between a base and a derived class (S18). `T B::*` converts
@@ -4118,7 +4236,7 @@ classes; `virtSpecifiers`, `pureSpecifier` and `memberSpec` in `formal/Cxx/Synta
   which final overrider runs (candidate Core issue); the reference runs the recorded class's, as GCC does
   (Clang runs the most derived class's: `vb-cstate-shared-meminit.cpp`, whose output does not depend on it).
 - **[I]** Not accepted yet: a virtual assignment operator, `virtual` after a type specifier, `typeid`
-  and `dynamic_cast` to a reference type (`dynamic_cast` to a pointer type is in since S22, above),
+  (`dynamic_cast` is in since S22 for pointer types and S33 for lvalue reference types, above),
   delete-expressions and explicit destructor calls (through which a virtual destructor would be called
   virtually), pointers to member functions.
 

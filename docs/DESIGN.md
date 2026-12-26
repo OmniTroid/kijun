@@ -358,7 +358,10 @@ assignment of the object assigned, first (S16, MODEL 14); and how far the stack 
 itanium|full` of both tools): `itanium`, the default and what Clang and GCC do (probed with output written
 unbuffered before `abort`), not at all when no handler is found, and up to a function with a non-throwing
 exception specification whose body the search leaves, its own objects not destroyed; or `full`, every
-automatic object, those of that function included (S23, MODEL 9.1, 14). The policy is read by semantic analysis, never by the evaluator: semantic analysis
+automatic object, those of that function included (S23, MODEL 9.1, 14); and, of component 12 (S33): the
+angled search list of the phase-7 modes ends with the directory of the implementation's headers
+(`lib/include`, `--lib-include` of both tools), and the strings `what()` of `std::exception`,
+`std::bad_cast` and `std::bad_typeid` return, in the header. The policy is read by semantic analysis, never by the evaluator: semantic analysis
 records each decision in the typed tree. For the order, elaboration marks every construct whose
 order the draft leaves open, and one sequencing step (`formal/Cxx/Sema/Sequencing.lean`, which
 lists the constructs and the rules) writes the policy's order into each mark once the translation
@@ -587,24 +590,51 @@ behavior and cannot express Itanium exceptions.
 First target: libc++ on an Itanium platform. The builtins, attributes and
 extensions its headers need are enumerated up front and each is a policy entry.
 
-**Proposal, not built (S24): the declarations of `<typeinfo>` for the subset.** `dynamic_cast` to a
-reference type throws `std::bad_cast` ([expr.dynamic.cast]/10) and `typeid` needs `std::type_info`
-declared before it ([expr.typeid]/8), so the subset needs these classes long before it can compile
-libc++'s `<typeinfo>`. Proposal: a header of the implementation, `lib/include/typeinfo` in the
-repository, written in the subset itself and preprocessed like any header (`#include <typeinfo>`
-resolves to it through the include path, a policy entry): `namespace std { class type_info { ... };
-class bad_cast { ... }; class bad_typeid { ... }; }`, with the members [type.info], [bad.cast] and
-[bad.typeid] specify that the subset can express (`what()`, `==` by identity, `name()`) and a virtual
-destructor, so the classes are polymorphic and laid out as the Itanium ABI lays them out. Its
-declarations are those of a header of the implementation, not of the program: the rule that stops a
-namespace-definition of `std` in the program ([namespace.std]/1) does not apply to it, which the
-source manager says by the header's origin. What the header cannot say in the subset (the identity
-and name of the `type_info` object of each type, and the machine's `throw std::bad_cast()` on a
-failed cast) is a built-in hook the header names, `__builtin_*`, each a policy entry of this
-component; when the subset can compile libc++'s `<typeinfo>`, the hooks become the ones its headers
-use and the subset's header is retired. Rejected alternative: classes that semantic analysis declares
-without a header. Their declarations would have no events in the log and no point of declaration,
-so lookup of `std::type_info` would need a second source of declarations besides the log.
+**Built (S33, proposed in S24): the implementation's `<typeinfo>` for the subset.** `dynamic_cast` to a
+reference type throws `std::bad_cast` ([expr.dynamic.cast]/10) and `typeid` needs `std::type_info` declared
+before it ([expr.typeid]/8), so the subset needs these classes long before it can compile libc++'s
+`<typeinfo>`. They are a header of the implementation, written in the subset itself and preprocessed like
+any header, the same in every dialect:
+- `lib/include/typeinfo` defines `std::type_info`, `std::bad_cast` and `std::bad_typeid` ([typeinfo.syn],
+  [type.info], [bad.cast], [bad.typeid]) and includes the internal header of a reserved name
+  `lib/include/__kijun/exception`, which defines `std::exception` ([exception]); both have include guards.
+  `<exception>` is not provided: a partial one would make programs that use its other entities look
+  ill-formed, so it stops as every header of the library not provided does (below). Each class has the
+  members its clause specifies and a virtual destructor, so it is polymorphic and has the Itanium layout (8
+  bytes, `type_info` 16 with its name, a `const char*` member). Changed from the proposal: no built-in hook
+  is declared yet (none is needed before `typeid`), `type_info`'s `name()`, `before` and `hash_code` are
+  declared and not defined (a call stops, MODEL.md 14), and `bad_cast` derives from `std::exception`.
+- **Policy entries of this component** (component 1): the directory of the implementation's headers is
+  the last of the angled search list of the phase-7 modes, `run` and `events` ([cpp.include]/1: the places of
+  a header search are implementation-defined; `Config.forMode`, `pp::forMode`), never of the preprocessor
+  modes, so `system-headers.sh`, `pp-agreement.sh` and `tests/preprocessor` do not see it and libc++'s own
+  `#include <typeinfo>` still resolves to libc++'s. Both tools find it by their executable's location
+  (`formal/.lake/build/bin/kijunref` and `build/kijun`, each up to the repository, then `lib/include`), so
+  no flag is needed in `run.py`, `agreement.sh` or `events.sh`; `--lib-include DIR` overrides it. There an
+  angled `#include` of a header of the standard library ([headers]/2, /3, [support.c.headers.general]/1)
+  that the search does not find stops as not in the reference yet, naming the header; any other name not
+  found stays the preprocessor's error. The strings `what()` returns are libstdc++'s and libc++'s,
+  "std::exception", "std::bad_cast" and "std::bad_typeid" ([exception]/6, implementation-defined).
+- **Origin.** The declarations are the implementation's, not the program's, which the source manager says
+  by each token's origin (build order, step 1): [namespace.std]/1's stop does not apply to a
+  namespace-definition of `std` of the implementation's origin, and [using.headers]/3's header included
+  inside a declaration is diagnosed by it. What the subset cannot express is accepted only from the
+  implementation's headers by origin: the noexcept-specifier `noexcept`, recorded as a non-throwing
+  exception specification (`TFun.nothrow`), and the member `operator==` of `type_info`. A class of the
+  implementation's origin is the library's, and so are its member functions: the constant evaluation of one
+  (`constexpr` in the draft, not in the subset), a call of one the header does not define and `==` on
+  `type_info` stop as not in the reference yet (MODEL.md 14 lists each).
+- **The library's unit.** A program with a `dynamic_cast` to a reference type that may throw, which has not
+  included `<typeinfo>` by its end, gets the header's definitions as a unit of the library: the header
+  preprocessed on its own, its tokens translated after the program's last declaration, so its namespace and
+  classes have the IDs the keys give them, those an `#include` would give ([basic.link]/8), and no lookup of
+  the program sees them. Semantic analysis then elaborates `throw std::bad_cast()` by the class's keys and
+  records it in the program (`Program.badCast`), as it records the tables of virtual functions; the machine
+  follows that record (MODEL.md 14).
+- Rejected alternative: classes that semantic analysis declares without a header. Their declarations would
+  have no events in the log and no point of declaration, so lookup of `std::type_info` would need a second
+  source of declarations besides the log. When the subset can compile libc++'s `<typeinfo>`, its header and
+  hooks replace this one.
 
 ## Limits
 
@@ -733,7 +763,10 @@ Where the work actually stands, and what was deliberately done out of order:
   hidden from two using-declarators named by neither, and default member initializers used by constructors, the
   implicitly defined, defaulted and inherited ones performed in place included, each a full-expression of its
   own, marked by semantic analysis in the lists of initializations and followed by the machine, aggregate
-  initialization's part of the enclosing one ([intro.execution]/5; S32), and so
+  initialization's part of the enclosing one ([intro.execution]/5; S32), and the implementation's
+  `<typeinfo>` (component 12), with `dynamic_cast` to lvalue reference types, the pointer form's run-time
+  check on the operand's address and a `std::bad_cast` thrown on failure, which semantic analysis decides,
+  the library's unit added for a program that has not included the header (S33), and so
   is overloading of functions, member functions,
   constructors and assignment operators (S3, S4); templates are not.
 - Step 1 is built for what the subset uses (S6):
@@ -750,13 +783,20 @@ Where the work actually stands, and what was deliberately done out of order:
   - the query interface with read tracking (`formal/Cxx/Query.lean`), with name lookup as the
     first query that carries a context (MODEL 2.3), tracked reuse proved for it and checked in
     C++ ("Query reuse");
-  - the policy object (component 1) and the test harness, from earlier steps.
+  - the policy object (component 1) and the test harness, from earlier steps;
+  - the first piece of the source manager (S33): every preprocessing token, and every token of phases 5
+    and 6, carries its origin, the main file, a file the program supplies or a header of the
+    implementation (`PP.Origin`, `pp::Origin`), a token from macro replacement having the invocation's, so
+    the parser knows which declarations are the implementation's (component 12); renders, token records and
+    the preprocessor modes are unchanged.
 
   What remains of step 1: the other tables on the schema, with their generated routines (the
   order is in "Storage": the typed tree next, then types; it also says what the generator lacks for
   the table of functions), every entity of the subset having its ID from its key since S11;
   the source manager with 64-bit locations into a token store that records macro expansion;
-  failure values (MODEL 6); and reuse of answers, which nothing does yet. Semantic analysis binds
+  failure values (MODEL 6); and reuse of answers, which nothing does yet. The source manager has the
+origin of each token and lacks the rest: 64-bit locations into a lossless token store, the file of a token
+(messages say the line only, a header's line for a header's token), and the records of macro expansion. Semantic analysis binds
   every unqualified-id by the declaration IDs `classify` answered and decides completeness from
   the log's `complete` and `enumComplete` events (S7); the member lookups it makes itself (class
   member access, `C::m`, `&C::m`, designators) are the same query asked at the point it has

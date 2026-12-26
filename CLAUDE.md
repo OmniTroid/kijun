@@ -114,7 +114,8 @@ DESIGN.md, build order).
   (S27, below), and of member functions (S28, below); and inheriting constructors (S29, below), and member using-declarations naming assignment operators (S30,
   below); and a class or an enumeration beside other declarations of its name in one scope (S31, below); and
   [namespace.udecl]/8 for member functions after /11's hiding, and default member initializers as
-  full-expressions of their own (S32, below).
+  full-expressions of their own (S32, below); and the implementation's `<typeinfo>` with the origin of tokens,
+  and `dynamic_cast` to lvalue reference types (S33, below).
   `tests/run/run.py` checks each
   program's result against its expectation and against binaries built by the
   compilers.
@@ -574,23 +575,54 @@ DESIGN.md, build order).
   using-declarator whose functions are all hidden; possibly a Core issue), `using-declarator-ignored-class-duplicate`
   (Clang and GCC), `aggregate-default-member-initializer-temporary` (Clang), probes 3 and 4 of
   `using-declarator-function-duplicate`.
-- Next: a way to provide `<typeinfo>`'s declarations of `std::type_info` and `std::bad_cast` (DESIGN.md,
-  component 12, proposes a header of the implementation); then `dynamic_cast` to reference types and `typeid`,
-  which then wait for nothing (`std::bad_cast` for [expr.dynamic.cast]/10 and `std::type_info`, which must be
-  declared before a `typeid`, [expr.typeid]/8; [class.cdtor]/5 then reuses S22's checks); then `using enum`
-  ([enum.udecl]); then an anonymous union of a namespace with internal linkage ([class.union.anon]/2, GCC rejects
-  it); then the remaining items of S23's list: function-try-blocks and noexcept-specifiers, with the noexcept
-  operator and the implicit exception specifications of [except.spec]/7 to /9; the rest of S14's list
-  (delete-expressions, a virtual assignment operator and `operator=` named explicitly, `d.operator=(x)` and
-  `&D::operator=`, pointers to member functions, reusing S18's representation, `sizeof(T())`); S18's small gaps
-  (the composite type of member pointers with similar but not identical member types, class names in
-  `Ty.describe`); [class.cdtor]/2's unspecified values (the provenance of glvalues obtained from `this`); block
-  variables of reference type with static storage duration, and a block variable with static storage duration
-  first initialized during the destruction of static objects; the constant initialization of a pointer converted
-  to a base class (`B* p = &d;` and the `dynamic_cast`s of S22, dynamic in both implementations today,
-  [basic.start.static]/2); S24's small follow-ups (a redeclaration by a qualified name that is not a definition,
-  default arguments in block-scope function declarations, `extern` declarations, the C++ ill-formed messages that
-  still differ from the reference's); [class.member.lookup]/6 for unqualified names in a class being defined (only
-  the lookups semantic analysis makes are compared today; S31's `struct S { struct x {}; x a; int x; };` among
-  them); only after those, the performance of the states' lookups (each allocation's list is scanned) and of the
+- The implementation's `<typeinfo>` and `dynamic_cast` to lvalue reference types (S33, DESIGN.md component 12
+  and step 1, MODEL.md 12 and 14): every preprocessing token and every token of phases 5 and 6 carries its
+  origin (`PP.Origin`, `pp::Origin`: the main file, a file of the program, a header of the implementation; a
+  token from macro replacement the invocation's), the first piece of the source manager; renders and the
+  preprocessor modes are unchanged. `lib/include/typeinfo` (with the internal `lib/include/__kijun/exception`
+  for `std::exception`), written in the subset, defines `std::type_info`, `std::bad_cast`, `std::bad_typeid`
+  with virtual destructors (Itanium sizes 16, 8, 8, 8) and `what()` strings libstdc++'s and libc++'s; its
+  directory ends the angled search list of `run` and `events` only (`Config.forMode`, `pp::forMode`), found by
+  the executable's location or `--lib-include`; an angled `#include` of another header of the library
+  ([headers], [support.c.headers.general]) stops as not in the reference yet, naming it. By origin only:
+  [namespace.std]/1's stop does not apply (`Parse.stdStop`), [using.headers]/3 is diagnosed, bare `noexcept`
+  (`Parse.implNoexcept`, `Program.nothrowFns`, `TFun.nothrow`) and `type_info::operator==` are accepted, and
+  the classes' member functions are the library's (`ClassDef.impl`, `Env.implFun`): their constant evaluation
+  (constexpr in the draft; `Env.constImpl`, `Env.classify`), a call of `name`, `before` or `hash_code` (not
+  defined) and `==`/`!=` on `type_info` stop as not in the reference yet. [except.spec]/5: a program's
+  potentially-throwing override of `what()` is ill-formed. `dynamic_cast<T&>` (`dynCastRef`, `TExpr.dynCastRef`,
+  C++ `TK::DynCastRef`): /1, /2 (an lvalue of a complete class type), /3 and /4 as the reference binding, /5;
+  the machine runs S22's `dynCastPtr` on the address (glvalue messages) and on failure evaluates
+  `Program.badCast`, the `throw std::bad_cast()` semantic analysis elaborates at the end by the class's keys
+  (`Env.badCastClass`, no lookup; C++ in `DeclSink::end`, while the parser's state exists), which puts
+  `std::bad_cast` in `Program.excClasses`. A program with such a cast that has not included `<typeinfo>` gets
+  the library's unit: the header preprocessed on its own and translated after the program's last declaration
+  (`translateWithLog`'s `lib`, C++ `parse`'s `programN`), the same keys and IDs as an `#include`, seen by no
+  lookup of the program; a conflict with it (`int std;`) stops. Rvalue references, `typeid` ("a typeid
+  expression is not in the reference yet") and `<exception>` stop. No new event, read or schema change: logs
+  change only for programs that include the header or get the library's unit. Bugs found and fixed: the C++
+  `finish` read the parser's lookup state after it was gone (a crash, as S22 found; `DeclSink::end`,
+  `badCastCls`), and `typeid` was called a cast in the stop's message. `Formal/Headers.lean` (`forMode_pp`,
+  `forMode_dirs`, `indexed_program`, `forMode_indexed`, `withOrigin_main`, `stdStop_program`, `stdStop_main`),
+  `Formal/DynCast.lean` (`dynCastRef_ptr`, `dynCastRef_some`) and `Formal/Except.lean` (`badCast_thrown`,
+  `badCast_matches_self`, `badCast_matches_base`) prove the cheap properties. Catalogue:
+  `dynamic-cast-reference-prvalue`, `global-std-predeclared` (GCC).
+- Next: `typeid` with the built-in hooks for each type's `type_info` object (identity, `name()`, `before`,
+  `hash_code`, `==`; [expr.typeid], [class.cdtor]/5 reusing S22's checks, `std::bad_typeid` for /3); then
+  `using enum` ([enum.udecl]); then an anonymous union of a namespace with internal linkage
+  ([class.union.anon]/2, GCC rejects it); then the remaining items of S23's list: function-try-blocks and
+  noexcept-specifiers, with the noexcept operator and the implicit exception specifications of [except.spec]/7
+  to /9; the rest of S14's list (delete-expressions, a virtual assignment operator and `operator=` named
+  explicitly, `d.operator=(x)` and `&D::operator=`, pointers to member functions, reusing S18's representation,
+  `sizeof(T())`); S18's small gaps (the composite type of member pointers with similar but not identical member
+  types, class names in `Ty.describe`); [class.cdtor]/2's unspecified values (the provenance of glvalues
+  obtained from `this`); block variables of reference type with static storage duration, and a block variable
+  with static storage duration first initialized during the destruction of static objects; the constant
+  initialization of a pointer converted to a base class (`B* p = &d;` and the `dynamic_cast`s of S22, dynamic
+  in both implementations today, [basic.start.static]/2); S24's small follow-ups (a redeclaration by a
+  qualified name that is not a definition, default arguments in block-scope function declarations, `extern`
+  declarations, the C++ ill-formed messages that still differ from the reference's); [class.member.lookup]/6
+  for unqualified names in a class being defined (only the lookups semantic analysis makes are compared today;
+  S31's `struct S { struct x {}; x a; int x; };` among them); the source manager's file names in messages;
+  only after those, the performance of the states' lookups (each allocation's list is scanned) and of the
   log's reads.
