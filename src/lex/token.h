@@ -10,6 +10,9 @@ enum class TokKind : u8 { Keyword, Ident, Punct, Int, Float, Char, String, Bool,
 struct Token {
   TokKind kind;
   u32 line;
+  // The origin of the preprocessing token it was converted from (pp::Origin); of the first, for
+  // string-literals concatenated in phase 6.
+  pp::Origin origin = pp::Origin::Main;
   Str text;        // keyword, identifier, punctuator spelling; malformed number
   IntLit intLit;
   FloatLit floatLit;

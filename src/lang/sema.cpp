@@ -802,6 +802,26 @@ struct Sema {
   u32 point = 0;
   u32 scope = 0;        // the block nesting (Env.depth)
   Vec<FunSig> funs;
+  // The member functions declared `noexcept` (only in the implementation's headers), whose exception
+  // specification is non-throwing ([except.spec]/1, /2; Env.nothrowFns), and the classes the
+  // implementation's headers define, whose member functions are the library's (Env.implClasses).
+  Vec<lookup::FunId> nothrowFns;
+  Vec<ClassId> implClasses;
+  bool isNothrow(lookup::FunId f) const {
+    for (u32 i = 0; i < nothrowFns.n; i++)
+      if (nothrowFns[i] == f) return true;
+    return false;
+  }
+  // Whether `f` is a function of the implementation's library: a member function, implicitly declared
+  // or not, of a class its headers define (component 12; Env.implFun).
+  bool implFun(lookup::FunId f) const {
+    if (f.v >= prog.functions.size()) return false;
+    const lookup::Fun& k = prog.functions[f];
+    if (k.tag == lookup::FunKind::Free) return false;
+    for (u32 i = 0; i < implClasses.n; i++)
+      if (implClasses[i] == k.cls) return true;
+    return false;
+  }
   // The number of temporaries named so far whose lifetime a reference extends: the next one's ID
   // (Env.nextTemp). The table of variables is prog.vars (Env.vars).
   u32 nextTemp = 0;
@@ -1404,6 +1424,19 @@ struct Sema {
   // The view of this analysis, which [over.ics.rank]/4.4 asks whether one base class is derived from
   // another (Conv.above in Overload.lean: the base classes of the target).
   View selfView{*this};
+  // Whether `t` is a class that has a member function `operator==` of its own or of a base class, which
+  // only the implementation's `type_info` declares (Env.hasOperatorEq).
+  bool hasOperatorEq(TypeId t) const {
+    if (types[t].kind != TyKind::Class) return false;
+    Vec<ClassId> cl;
+    View(*this).closure(types[t].cls, cl);
+    bool found = false;
+    for (u32 j = 0; j < cl.n && !found; j++)
+      if (const ClassInfo* ci = classById(cl[j]))
+        for (u32 k = 0; k < ci->mN && !found; k++) found = methodInfos[ci->mFrom + k].name == Str("operator==");
+    free(cl.p);
+    return found;
+  }
   // Whether class `b` is class `d` or a base class of it, ambiguous or not (Env.reaches).
   bool reaches(ClassId d, ClassId b) const { return d == b || View(*this).derived(d, b); }
   // The path from class `d` to its base class subobject of class `b`, if `b` is `d` or an unambiguous
@@ -1935,6 +1968,8 @@ struct Sema {
                                : lookup::Fun::mkMethod(d.id, m.name, declParams(m.paramsFrom, m.paramsN), m.c, m.rq, m.isStatic, false);
     lookup::FunId f = declareFun(key);
     classFns.push(f);
+    // [except.spec]/1, /2: `noexcept` makes its exception specification non-throwing
+    if (m.noexcept_ && !isNothrow(f)) nothrowFns.push(f);
     if (m.ctor || m.dtor || m.id == NONE) return;
     bind(m.id, methodEntity(d.id, m));
     if (!(m.name == Str("operator="))) {
@@ -2810,6 +2845,121 @@ struct Sema {
     prog.exprs[e].cls = d;
     if (!toVoid) prog.exprs[e].vcls = types[tt].cls;
     out = R{e, to, false, false, false};
+    return true;
+  }
+  // `T()` for the type `ty` ([expr.type.conv]/2; EKind::ValueInit; also the `std::bad_cast()` of a
+  // failed dynamic_cast to a reference type, finish).
+  bool valueInitOf(TypeId ty, R& out) {
+    // [expr.type.conv]/2: T() value-initializes; [dcl.init.general]/8: zero-initialization,
+    // then the default constructor, which must not be deleted
+    if (!checkTy(ty) || !prvalueOk(ty)) return false;   // [basic.lval]/9
+    if (!complete(ty)) return err("the type is incomplete");
+    if (defaultDeleted(ty)) return err("the default constructor of the class is deleted");
+    if (types.isBasic(ty, Basic::Void)) return err("void() is not in the reference yet");
+    if (isClass(ty)) {
+      const ClassInfo c = *clsOf(ty);
+      // [dcl.init.general]/9: with a user-provided default constructor, default-initialization
+      if (c.userDefault) {
+        u32 k, ve;
+        if (!defaultCtor(c, k)) return false;
+        if (ctorAt(c, k).inh) {
+          if (!inheritExpr(c, ctorAt(c, k), nullptr, 0, Seq::Unset, ve)) return false;
+        } else {
+          ve = ctorCall(c.id, ctorAt(c, k).fn, nullptr, 0);
+        }
+        out = R{ve, ty, false, false, false};
+        return true;
+      }
+      // otherwise zero-initialization, then default-initialization
+      Vec<TInit> v;
+      bool good = dmiInits(ty, Path(), v);
+      if (good) out = R{build(ty, v.p, v.n), ty, false, false, false};
+      free(v.p);
+      return good;
+    }
+    out = R{zeroValue(ty), ty, false, false, false};
+    return true;
+  }
+  // The throw-expression `throw v` for the operand `r` ([expr.throw]/2, [except.throw]/3, /5): the
+  // exception object's type and its copy-initialization from the operand (EKind::Throw; also the
+  // `throw std::bad_cast()` of a failed dynamic_cast to a reference type, finish).
+  bool throwOf(R r, R& out) {
+    // [expr.throw]/2: the array-to-pointer conversion of the operand (the subset has no
+    // function-to-pointer conversion); the type of the exception object, without top-level
+    // cv-qualifiers
+    if (types[r.ty].kind == TyKind::Array) r = rvalue(r);
+    TypeId ety = r.ty;
+    if (types[ety].kind == TyKind::Func) return err("a throw-expression whose operand is a function is not in the reference yet");
+    // [except.throw]/3
+    if (!complete(ety)) return err("the exception object would have an incomplete type ([except.throw]/3)");
+    if (isAbstract(ety)) return err("the exception object would have an abstract class type ([except.throw]/3)");
+    if (types[ety].kind == TyKind::Ptr && !types.isBasic(types[ety].inner, Basic::Void) && !complete(types[ety].inner))
+      return err("the exception object would be a pointer to an incomplete type ([except.throw]/3)");
+    // [except.throw]/5: copy-initialization of the exception object's class from an lvalue of the
+    // class, const, in a context unrelated to it is well-formed; and its destructor is potentially
+    // invoked, [I] in the context of the throw-expression ([class.dtor]/14), where it is neither
+    // deleted nor inaccessible
+    if (isClass(ety)) {
+      Vec<ClassId> savedAccess = access;
+      access = Vec<ClassId>{};
+      ClassId sb = subBase, sd = subDerived;
+      subBase = subDerived = ClassId{};
+      Diag savedDiag = diag;
+      u32 unused;
+      bool copies = copyFrom(types[ety].cls, R{mk(TK::Caught), ety, true, true, false}, false, unused);
+      bool notYet = !copies && isNotYet(diag.msg);
+      if (!notYet) diag = savedDiag;
+      free(access.p);
+      access = savedAccess;
+      subBase = sb;
+      subDerived = sd;
+      if (notYet) return false;
+      if (!copies) return err("the exception object's class cannot be copy-initialized from an lvalue of its type, const ([except.throw]/5)");
+      savedDiag = diag;
+      if (!dtorCheck(ety)) {
+        diag = savedDiag;
+        return err("the destructor of the exception object's class is deleted or not accessible here ([except.throw]/5)");
+      }
+    }
+    // [except.handle]/3: the table of the class thrown, as an object or through a pointer
+    if (isClass(ety)) excTable(types[ety].cls);
+    else if (types[ety].kind == TyKind::Ptr && isClass(types[ety].inner)) excTable(types[types[ety].inner].cls);
+    // /2: the exception object is copy-initialized from the operand
+    u32 init;
+    if (!convertTo(ety, r, init)) return false;
+    u32 e = un(TK::ThrowE, init);
+    prog.exprs[e].value = ety;
+    out = R{e, types.basic(Basic::Void), false, false, false};
+    return true;
+  }
+  // dynamic_cast<T>(v) for an lvalue reference type T ([expr.dynamic.cast]; dynCastRef in Elab.lean): T is a
+  // reference to a complete class type (/1); v an lvalue of a complete class type (/2); the cast does not
+  // cast away constness (/1). To the same class (/3) or to a base class (/4), the implicit conversion of
+  // the reference binding `B& b = d;`; otherwise the operand's class is polymorphic (/5) and the run-time
+  // check is the machine's on the operand's address (TK::DynCastRef), an lvalue of the target class.
+  bool dynCastRef(TypeId to, R r, R& out) {
+    static const char* const badT =
+        "the type of a dynamic_cast is not a pointer or reference to a complete class type or a pointer to cv void ([expr.dynamic.cast]/1)";
+    static const char* const badV =
+        "the operand of a dynamic_cast to an lvalue reference type is not an lvalue of a complete class type ([expr.dynamic.cast]/2)";
+    TypeId tt = types[to].inner;
+    bool tc = types[to].c;
+    if (!isClass(tt) || !complete(tt)) return err(badT);
+    if (!isClass(r.ty) || !r.lvalue || r.xv || !complete(r.ty)) return err(badV);
+    if (r.c && !tc) return err("a dynamic_cast cannot cast away constness ([expr.dynamic.cast]/1)");
+    ClassId d = types[r.ty].cls;
+    // /3, /4: the implicit conversion of `B& b = d;`
+    if (types[tt].cls == d || baseSteps(r.ty, tt)) {
+      u32 p, temp;
+      if (!bindRef(to, r, RefUse::Argument, p, temp, true)) return false;
+      out = R{un(TK::Deref, p), tt, true, tc, false};
+      return true;
+    }
+    if (!polymorphic(d)) return err("the operand of a dynamic_cast is not a glvalue of a polymorphic class type ([expr.dynamic.cast]/5)");
+    u32 e = un(TK::DynCastRef, un(TK::Addr, r.e));
+    prog.exprs[e].cls = d;
+    prog.exprs[e].vcls = types[tt].cls;
+    out = R{un(TK::Deref, e), tt, true, tc, false};
     return true;
   }
   // Standard conversion of an expression to a type, as in copy-initialization
@@ -4267,6 +4417,16 @@ struct Sema {
           return true;
         }
         if (x.op == Str("<=>")) return err("'<=>' is not in the reference yet");
+        // [over.match.oper]/3: `x == y` and `x != y` have the member candidates `operator==` of either
+        // operand's class, reversed or rewritten (/3.4); only the implementation's `type_info` declares
+        // one (component 12), and overloaded operators are not in the subset
+        if ((x.op == Str("==") || x.op == Str("!=")) && (hasOperatorEq(a.ty) || hasOperatorEq(b.ty)))
+        {
+          char m[300];
+          snprintf(m, sizeof m, "'%.*s' on an object of a class with a member operator== ([over.match.oper]/3; std::type_info's, which needs the built-in hooks of typeid) is not in the reference yet",
+                   x.op.n, x.op.p);
+          return err(m);
+        }
         return binaryOp(x.op, a, b, out);
       }
       case EKind::Assign: {
@@ -4630,59 +4790,13 @@ struct Sema {
         }
         R r;
         if (!expr(x.a, r)) return false;
-        // [expr.throw]/2: the array-to-pointer conversion of the operand (the subset has no
-        // function-to-pointer conversion); the type of the exception object, without top-level
-        // cv-qualifiers
-        if (types[r.ty].kind == TyKind::Array) r = rvalue(r);
-        TypeId ety = r.ty;
-        if (types[ety].kind == TyKind::Func) return err("a throw-expression whose operand is a function is not in the reference yet");
-        // [except.throw]/3
-        if (!complete(ety)) return err("the exception object would have an incomplete type ([except.throw]/3)");
-        if (isAbstract(ety)) return err("the exception object would have an abstract class type ([except.throw]/3)");
-        if (types[ety].kind == TyKind::Ptr && !types.isBasic(types[ety].inner, Basic::Void) && !complete(types[ety].inner))
-          return err("the exception object would be a pointer to an incomplete type ([except.throw]/3)");
-        // [except.throw]/5: copy-initialization of the exception object's class from an lvalue of the
-        // class, const, in a context unrelated to it is well-formed; and its destructor is potentially
-        // invoked, [I] in the context of the throw-expression ([class.dtor]/14), where it is neither
-        // deleted nor inaccessible
-        if (isClass(ety)) {
-          Vec<ClassId> savedAccess = access;
-          access = Vec<ClassId>{};
-          ClassId sb = subBase, sd = subDerived;
-          subBase = subDerived = ClassId{};
-          Diag savedDiag = diag;
-          u32 unused;
-          bool copies = copyFrom(types[ety].cls, R{mk(TK::Caught), ety, true, true, false}, false, unused);
-          bool notYet = !copies && isNotYet(diag.msg);
-          if (!notYet) diag = savedDiag;
-          free(access.p);
-          access = savedAccess;
-          subBase = sb;
-          subDerived = sd;
-          if (notYet) return false;
-          if (!copies) return err("the exception object's class cannot be copy-initialized from an lvalue of its type, const ([except.throw]/5)");
-          savedDiag = diag;
-          if (!dtorCheck(ety)) {
-            diag = savedDiag;
-            return err("the destructor of the exception object's class is deleted or not accessible here ([except.throw]/5)");
-          }
-        }
-        // [except.handle]/3: the table of the class thrown, as an object or through a pointer
-        if (isClass(ety)) excTable(types[ety].cls);
-        else if (types[ety].kind == TyKind::Ptr && isClass(types[ety].inner)) excTable(types[types[ety].inner].cls);
-        // /2: the exception object is copy-initialized from the operand
-        u32 init;
-        if (!convertTo(ety, r, init)) return false;
-        u32 e = un(TK::ThrowE, init);
-        prog.exprs[e].value = ety;
-        out = R{e, types.basic(Basic::Void), false, false, false};
-        return true;
+        return throwOf(r, out);
       }
       case EKind::DynamicCast: {
-        // [expr.dynamic.cast]: to a reference type it throws on failure (/10), which needs exceptions
-        if (types[x.ty].kind == TyKind::Ref) return err("a dynamic_cast to a reference type is not in the reference yet");
         R r;
         if (!checkTy(x.ty) || !expr(x.a, r)) return false;
+        // [expr.dynamic.cast]: to an lvalue reference type, throwing on failure (/10)
+        if (types[x.ty].kind == TyKind::Ref) return dynCastRef(x.ty, r, out);
         return dynCast(x.ty, r, out);
       }
       case EKind::Cast: {
@@ -4850,37 +4964,7 @@ struct Sema {
         out = R{v, x.ty, false, false, false};
         return true;
       }
-      case EKind::ValueInit: {
-        // [expr.type.conv]/2: T() value-initializes; [dcl.init.general]/8: zero-initialization,
-        // then the default constructor, which must not be deleted
-        if (!checkTy(x.ty) || !prvalueOk(x.ty)) return false;   // [basic.lval]/9
-        if (!complete(x.ty)) return err("the type is incomplete");
-        if (defaultDeleted(x.ty)) return err("the default constructor of the class is deleted");
-        if (types.isBasic(x.ty, Basic::Void)) return err("void() is not in the reference yet");
-        if (isClass(x.ty)) {
-          const ClassInfo c = *clsOf(x.ty);
-          // [dcl.init.general]/9: with a user-provided default constructor, default-initialization
-          if (c.userDefault) {
-            u32 k, ve;
-            if (!defaultCtor(c, k)) return false;
-            if (ctorAt(c, k).inh) {
-              if (!inheritExpr(c, ctorAt(c, k), nullptr, 0, Seq::Unset, ve)) return false;
-            } else {
-              ve = ctorCall(c.id, ctorAt(c, k).fn, nullptr, 0);
-            }
-            out = R{ve, x.ty, false, false, false};
-            return true;
-          }
-          // otherwise zero-initialization, then default-initialization
-          Vec<TInit> v;
-          bool good = dmiInits(x.ty, Path(), v);
-          if (good) out = R{build(x.ty, v.p, v.n), x.ty, false, false, false};
-          free(v.p);
-          return good;
-        }
-        out = R{zeroValue(x.ty), x.ty, false, false, false};
-        return true;
-      }
+      case EKind::ValueInit: return valueInitOf(x.ty, out);
       case EKind::CtorCall: {
         // [expr.type.conv]/2: a direct-initialization of the result object
         if (!checkTy(x.ty) || !prvalueOk(x.ty)) return false;   // [basic.lval]/9
@@ -5159,7 +5243,7 @@ struct Sema {
         Basic b;
         if (!expr(en.init, r)) { good = false; break; }
         if (!intValue(rvalue(r), false, ev, b) || !constEval(ev, v)) {
-          good = err("an enumerator value must be an integral constant expression");
+          good = constImpl(rvalue(r).e) && err("an enumerator value must be an integral constant expression");
           break;
         }
         if (fixed) {
@@ -5413,7 +5497,7 @@ struct Sema {
         Basic wb;
         u64 v;
         if (!intValue(r, false, we, wb) || !constEval(we, v)) {
-          good = err("the width of a bit-field must be an integral constant expression");
+          good = constImpl(r.e) && err("the width of a bit-field must be an integral constant expression");
           break;
         }
         line = m.line;
@@ -5454,9 +5538,14 @@ struct Sema {
         if (!var(vd, true, lookup::VarKey::mkMember(d.id, m.name), id, ty, zero, from, n, tmp)) { good = false; break; }
         bool constant = false;
         for (u32 i = 0; i < consts.n; i++) constant |= consts[i].id == id;
-        if (!m.isInline && !constant) { good = err("the initializer of a static data member is not a constant expression"); break; }
-        if (tmp.id.v != NONE) pushGlobal(TGlobal{Obj::ofTemp(tmp.id), tmp.ty, tmp.initFrom, 1});
-        pushGlobal(TGlobal{Obj::ofVar(id), ty, from, n});
+        if (!m.isInline && !constant) {
+          for (u32 i = 0; i < n; i++)
+            if (!constImpl(prog.inits[from + i].e)) { good = false; break; }
+          if (good) good = err("the initializer of a static data member is not a constant expression");
+          break;
+        }
+        if (tmp.id.v != NONE && !pushGlobal(TGlobal{Obj::ofTemp(tmp.id), tmp.ty, tmp.initFrom, 1})) { good = false; break; }
+        if (!pushGlobal(TGlobal{Obj::ofVar(id), ty, from, n})) { good = false; break; }
         sts.push(StaticInfo{m.name, ty, m.c || arrayConst(ty), m.access, id, m.isInline, !m.isInline});
         bind(m.id, staticEntity(sts[sts.n - 1], d.id));
       } else {
@@ -5538,6 +5627,7 @@ struct Sema {
     // [basic.def.odr]/2: one definition in a translation unit
     for (u32 i = 0; i < classes.n; i++)
       if (classes[i].id == d.id) return err("redefinition of a class");
+    if (d.impl) implClasses.push(d.id);
     // [class.mem.general]/8: a member is not declared twice, static or not
     for (u32 k = 0; k < d.n + d.staticsN; k++) {
       const MemberDecl& m = k < d.n ? ast.members[d.from + k] : ast.members[d.staticsFrom + k - d.n];
@@ -5806,6 +5896,16 @@ struct Sema {
       if (md.pure && !virt) { methodInfos.n = mFrom; return err("a pure-specifier on a function that is not virtual"); }   // [class.mem.general]/17
       if ((md.override_ || md.final_) && !virt) { methodInfos.n = mFrom; return err("a virt-specifier on a function that is not virtual"); }   // /19
       if (md.override_ && !any) { methodInfos.n = mFrom; return err("a function marked override overrides no member function of a base class"); }   // [class.virtual]/5
+      // [except.spec]/5: an overrider of a virtual function with a non-throwing exception specification
+      // has one too, unless it is deleted. Only `noexcept` gives a member function other than a destructor
+      // one (/4), which a program cannot write yet, so a program's overrider without it is
+      // potentially-throwing: ill-formed, exactly
+      if (!md.noexcept_ && !md.deleted)
+        for (u32 i = 0; i < bvN; i++)
+          if (corresponds(m.fn, baseV[i]) && isNothrow(baseV[i].fn)) {
+            methodInfos.n = mFrom;
+            return err("a function has a potentially-throwing exception specification and overrides a virtual function with a non-throwing one ([except.spec]/4, /5)");
+          }
       for (u32 i = 0; i < bvN; i++) {
         const Virtual v = baseV[i];
         if (!corresponds(m.fn, v)) continue;
@@ -7023,9 +7123,8 @@ struct Sema {
     popScope(savedScope);
     access.n = savedAccess;
     if (!good) return false;
-    if (tmp.id.v != NONE) pushGlobal(TGlobal{Obj::ofTemp(tmp.id), tmp.ty, tmp.initFrom, 1});
-    pushGlobal(TGlobal{Obj::ofVar(id), ty, from, n});
-    return true;
+    if (tmp.id.v != NONE && !pushGlobal(TGlobal{Obj::ofTemp(tmp.id), tmp.ty, tmp.initFrom, 1})) return false;
+    return pushGlobal(TGlobal{Obj::ofVar(id), ty, from, n});
   }
   // Whether the initialization of a variable with static storage duration is constant
   // initialization ([basic.start.static]/2, [expr.const.init]); mirrors constInit in Elab.lean.
@@ -7067,10 +7166,156 @@ struct Sema {
       }
     }
   }
-  void pushGlobal(TGlobal g) {
+  // Whether `e` calls a function of the implementation's library (implFun), which the draft makes
+  // constexpr ([exception], [bad.cast], [bad.typeid]) and the subset does not (Env.callsImpl).
+  bool callsImpl(u32 e, u32 fuel = 100000) const {
+    if (e == NONE || fuel == 0) return false;
+    const TExpr& x = prog.exprs[e];
+    if ((x.kind == TK::Call || x.kind == TK::MCall || x.kind == TK::Ctor || x.kind == TK::Inherited || x.kind == TK::Inherit) &&
+        implFun(x.fn))
+      return true;
+    if (x.kind == TK::Call || x.kind == TK::MCall || x.kind == TK::Ctor || x.kind == TK::Inherit)
+      for (u32 i = 0; i < x.argsN; i++)
+        if (callsImpl(prog.args[x.argsFrom + i], fuel - 1)) return true;
+    if (x.kind == TK::Build)
+      for (u32 i = 0; i < x.argsN; i++)
+        if (callsImpl(prog.inits[x.argsFrom + i].e, fuel - 1)) return true;
+    if (x.kind == TK::Inherit) {
+      u64 lists[2] = {x.value, x.value2};
+      for (u64 list : lists)
+        for (u32 i = 0; i < u32(list); i++)
+          if (callsImpl(prog.inits[u32(list >> 32) + i].e, fuel - 1)) return true;
+    }
+    return callsImpl(x.a, fuel - 1) || callsImpl(x.b, fuel - 1) || callsImpl(x.c, fuel - 1);
+  }
+  // Whether an expression has a dynamic_cast to a reference type that is a run-time check
+  // (TK::DynCastRef), which may throw ([expr.dynamic.cast]/10; TExpr.refCasts).
+  bool refCasts(u32 e, u32 fuel = 1000000) const {
+    if (e == NONE || fuel == 0) return false;
+    const TExpr& x = prog.exprs[e];
+    if (x.kind == TK::DynCastRef) return true;
+    if (x.kind == TK::Call || x.kind == TK::MCall || x.kind == TK::Ctor || x.kind == TK::Inherit)
+      for (u32 i = 0; i < x.argsN; i++)
+        if (refCasts(prog.args[x.argsFrom + i], fuel - 1)) return true;
+    if (x.kind == TK::Build)
+      for (u32 i = 0; i < x.argsN; i++)
+        if (refCasts(prog.inits[x.argsFrom + i].e, fuel - 1)) return true;
+    if (x.kind == TK::Inherit) {
+      u64 lists[2] = {x.value, x.value2};
+      for (u64 list : lists)
+        for (u32 i = 0; i < u32(list); i++)
+          if (refCasts(prog.inits[u32(list >> 32) + i].e, fuel - 1)) return true;
+    }
+    return refCasts(x.a, fuel - 1) || refCasts(x.b, fuel - 1) || refCasts(x.c, fuel - 1);
+  }
+  bool stmtRefCasts(u32 id) const {
+    if (id == NONE) return false;
+    const TStmt& x = prog.stmts[id];
+    if (x.kind == TS::Block || x.kind == TS::Group || x.kind == TS::Try)
+      for (u32 i = 0; i < x.listN; i++)
+        if (stmtRefCasts(prog.lists[x.listFrom + i])) return true;
+    if (x.kind == TS::Try)
+      for (u32 i = 0; i < x.hN; i++) {
+        const THandler& h = prog.handlers[x.hFrom + i];
+        for (u32 k = 0; k < h.initN; k++)
+          if (refCasts(prog.inits[h.initFrom + k].e)) return true;
+        for (u32 k = 0; k < h.bodyN; k++)
+          if (stmtRefCasts(prog.lists[h.bodyFrom + k])) return true;
+      }
+    if (x.kind == TS::Decl)
+      for (u32 i = 0; i < x.listN; i++)
+        if (refCasts(prog.inits[x.listFrom + i].e)) return true;
+    return refCasts(x.e) || refCasts(x.e2) || stmtRefCasts(x.s1) || stmtRefCasts(x.s2) || stmtRefCasts(x.s3);
+  }
+  // Whether the program analyzed so far has a dynamic_cast to a reference type that may throw
+  // std::bad_cast ([expr.dynamic.cast]/10; needsBadCast in Elab.lean).
+  bool needsBadCast() const {
+    for (u32 i = 0; i < prog.funs.n; i++) {
+      const TFun& f = prog.funs[i];
+      for (u32 k = 0; k < f.bodyN; k++)
+        if (stmtRefCasts(prog.lists[f.bodyFrom + k])) return true;
+      for (u32 k = 0; k < f.vbodyN; k++)
+        if (stmtRefCasts(prog.lists[f.vbodyFrom + k])) return true;
+      for (u32 k = 0; k < f.initN; k++)
+        if (refCasts(prog.inits[f.initFrom + k].e)) return true;
+      for (u32 k = 0; k < f.vinitN; k++)
+        if (refCasts(prog.inits[f.vinitFrom + k].e)) return true;
+      for (u32 k = 0; k < f.finishN; k++)
+        if (refCasts(prog.inits[f.finishFrom + k].e)) return true;
+    }
+    for (u32 i = 0; i < prog.globals.n; i++)
+      for (u32 k = 0; k < prog.globals[i].initN; k++)
+        if (refCasts(prog.inits[prog.globals[i].initFrom + k].e)) return true;
+    return false;
+  }
+  // The class std::bad_cast of the implementation's <typeinfo>, if the unit has it, by its keys: the
+  // namespace std of the global namespace, the scope its decl event records, and the class bad_cast of
+  // that scope (Env.badCastClass); none otherwise.
+  ClassId badCastClass() const {
+    if (!lk) return ClassId{};
+    lookup::NsId ns = lk->namespaces.find(lookup::NsKey::mkNamed(lookup::ScopeId{0}, Str("std")));
+    if (ns.v == NONE) return ClassId{};
+    for (u32 i = lk->log.size(); i-- > 0;) {
+      const lookup::Event& e = lk->log.v[i];
+      if (e.tag != lookup::EventKind::Decl || e.scope.v != 0 || !(e.name == Str("std")) ||
+          e.kind.k != lookup::Kind::Namespace || !(e.kind.ns == ns))
+        continue;
+      ClassId c = lk->classes.find(lookup::ClassKey::mkNamed(e.kind.scope, Str("bad_cast")));
+      for (u32 k = 0; k < implClasses.n; k++)
+        if (implClasses[k] == c) return c;
+      return ClassId{};
+    }
+    return ClassId{};
+  }
+  // Whether the implementation's <typeinfo> must be added after the unit's last declaration for the
+  // std::bad_cast a dynamic_cast to a reference type throws (translateWithLog).
+  bool needsLibrary() {
+    if (badCastCls.v == NONE && implClasses.n > 0) badCastCls = badCastClass();
+    return needsBadCast() && badCastCls.v == NONE;
+  }
+  ClassId badCastCls{};   // badCastClass(), once the unit has it
+  // After the unit's last declaration, the parser's state still there (DeclSink::end): the exception a
+  // failed dynamic_cast to a reference type throws (finish in Elab.lean).
+  bool end() {
+    // [expr.dynamic.cast]/10: a failed cast to a reference type throws an exception of a type that would
+    // match a handler of type std::bad_cast: the implementation throws a std::bad_cast, default-initialized
+    // (component 12), whose class its keys give, the implementation's <typeinfo> being in the unit by
+    // then; its initialization, constructor and destructor are decided here, as for
+    // `throw std::bad_cast()` where nothing is accessible (finish in Elab.lean)
+    if (needsBadCast()) {
+      if (badCastCls.v == NONE && implClasses.n > 0) badCastCls = badCastClass();
+      ClassId bc = badCastCls;
+      if (bc.v == NONE) return err("internal: a dynamic_cast to a reference type without the implementation's std::bad_cast");
+      Vec<ClassId> savedAccess = access;
+      access = Vec<ClassId>{};
+      line = 0;
+      R v, t;
+      bool good = valueInitOf(types.classT(bc), v) && throwOf(v, t);
+      free(access.p);
+      access = savedAccess;
+      if (!good) return false;
+      prog.badCast = t.e;
+    }
+    return true;
+  }
+  // Where the subset finds that `e` is not a constant expression ([expr.const]): if it calls a function
+  // of the implementation's library, the draft could find that it is one, and its constant evaluation is
+  // not in the reference yet (Env.constImpl); false then.
+  bool constImpl(u32 e) {
+    if (callsImpl(e))
+      return err("the constant evaluation of a function of the implementation's library, constexpr in the draft ([exception], [bad.cast], [bad.typeid]), is not in the reference yet");
+    return true;
+  }
+  // Env.classify: a variable whose initialization the subset finds dynamic and which calls a function
+  // of the implementation's library could be constant-initialized ([basic.start.static]/2).
+  bool pushGlobal(TGlobal g) {
     g.constant = true;
     for (u32 k = 0; k < g.initN; k++) g.constant = g.constant && constInit(prog.inits[g.initFrom + k].e, 1000);
+    if (!g.constant)
+      for (u32 k = 0; k < g.initN; k++)
+        if (!constImpl(prog.inits[g.initFrom + k].e)) return false;
     prog.globals.push(g);
+    return true;
   }
   // [class.copy.assign]/7, /9: whether a defaulted copy (`pc`: its parameter refers to const) or
   // move assignment operator of the class being defined is deleted, for a reference member, a
@@ -7567,7 +7812,7 @@ struct Sema {
     } else if (!asInt(r, ev, eb)) {
       return false;
     }
-    if (!constEval(ev, v)) return err("a case label must be a constant expression");
+    if (!constEval(ev, v)) return constImpl(ev) && err("a case label must be a constant expression");
     if (!represents(p, eb, v)) return err("the case value does not fit the type of the switch condition");
     out = convertBits(t, p, v);
     return true;
@@ -8460,13 +8705,13 @@ struct Sema {
     const EnumInfo* en = enumOf(ty);
     R p = rvalue(r);
     if (en && direct && en->fixed && isIntTy(p.ty)) {
-      if (narrowing(types.basic(en->underlying), r)) return err("narrowing conversion in a braced initializer");
+      if (narrowing(types.basic(en->underlying), r)) return constImpl(rvalue(r).e) && err("narrowing conversion in a braced initializer");
       out.push(at(path, enumConv(*en, basicOf(p.ty), p.e)));
       return true;
     }
     if (!(direct ? convertDirect(ty, r, v) : convertTo(ty, r, v))) return false;
     // [dcl.init.list]/3; for an element of an aggregate see MODEL.md section 14
-    if (narrowing(ty, r)) return err("narrowing conversion in a braced initializer");
+    if (narrowing(ty, r)) return constImpl(rvalue(r).e) && err("narrowing conversion in a braced initializer");
     out.push(at(path, v));
     return true;
   }
@@ -8536,7 +8781,7 @@ struct Sema {
         if (!bindRef(pt, r, RefUse::Argument, out, unused)) return false;
         const TExpr& o = prog.exprs[out];
         if (o.kind == TK::Addr && prog.exprs[o.a].kind == TK::Temp && narrowing(t, r))
-          return err("narrowing conversion in a braced initializer");
+          return constImpl(rvalue(r).e) && err("narrowing conversion in a braced initializer");
         return true;
       }
     }
@@ -9315,7 +9560,7 @@ struct Sema {
       // [dcl.init.ref]/5: to the base class subobject, of a temporary materialized from a prvalue
       if (r.bit == NONE && (c || !r.c || (!r.lvalue && !r.xv)) && !asBase(to, r)) return false;
       if (!bindRef(ty, r, RefUse::Variable, p, v)) return false;
-      if (in.isList && !d.paren && v != NONE && narrowing(to, r)) return err("narrowing conversion in a braced initializer");
+      if (in.isList && !d.paren && v != NONE && narrowing(to, r)) return constImpl(rvalue(r).e) && err("narrowing conversion in a braced initializer");
       if (v == NONE && r.xv) {
         // [class.temporary]/6: the temporary of which the reference binds a subobject persists
         // for the lifetime of the reference
@@ -9410,7 +9655,7 @@ struct Sema {
       R r;
       good = expr(c.e, r);
       if (good && narrowing(types[pt].kind == TyKind::Ref ? types[pt].inner : pt, r))
-        good = err("narrowing conversion in a braced initializer");
+        good = constImpl(rvalue(r).e) && err("narrowing conversion in a braced initializer");
     }
     if (good) good = ctorInits(ci, k, vs, path, out, list);
     free(vs.p);
@@ -9810,6 +10055,9 @@ struct Sema {
       // in constant expressions
       u64 v = 0;
       if (d.c && isIntTy(ty) && (out.n == 0 || constEval(out[0].e, v))) consts.push(Const{id, v});
+      // the draft could make it usable in constant expressions through the implementation's library
+      else if (d.c && isIntTy(ty))
+        for (u32 i = 0; i < out.n && good; i++) good = constImpl(out[i].e);
       initFrom = prog.inits.n;
       initN = out.n;
       for (u32 i = 0; i < out.n; i++) prog.inits.push(out[i]);
@@ -9928,7 +10176,9 @@ struct Sema {
             if (good) {
               TGlobal g{Obj::ofVar(vid), ty, from, n};
               g.block = true;
-              pushGlobal(g);
+              good = pushGlobal(g);
+            }
+            if (good) {
               u32 s = mkS(TS::StaticInit);
               prog.stmts[s].obj = Obj::ofVar(vid);
               ids.push(s);
@@ -10399,6 +10649,9 @@ struct Sema {
   u32 nextTop = 0;
   bool decls(const lookup::State& state) {
     lk = &state;
+    // the implementation's std::bad_cast once the unit has it, found while the parser's state exists
+    // (finish runs after it is gone)
+    if (badCastCls.v == NONE && implClasses.n > 0) badCastCls = badCastClass();
     // each declaration starts after the events of the one before (elabDecl in Elab.lean)
     for (; nextTop < ast.top.n; nextTop++, point = point < lk->next() ? lk->next() : point) {
       const TopDecl& td = ast.top[nextTop];
@@ -10443,8 +10696,8 @@ struct Sema {
           bool zero;
           HiddenVar tmp;
           if (!var(d, true, lookup::VarKey::mkNamed(ev.scope, ev.name), id, ty, zero, from, n, tmp)) return false;
-          if (tmp.id.v != NONE) pushGlobal(TGlobal{Obj::ofTemp(tmp.id), tmp.ty, tmp.initFrom, 1});
-          pushGlobal(TGlobal{Obj::ofVar(id), ty, from, n});
+          if (tmp.id.v != NONE && !pushGlobal(TGlobal{Obj::ofTemp(tmp.id), tmp.ty, tmp.initFrom, 1})) return false;
+          if (!pushGlobal(TGlobal{Obj::ofVar(id), ty, from, n})) return false;
         }
         continue;
       }
@@ -10773,17 +11026,22 @@ struct Sema {
       return false;
     }
     // [basic.def.odr]/12: every function that is odr-used is defined (no diagnostic is
-    // required; the reference gives one)
-    for (u32 i = 0; i < prog.funs.n; i++) {
-      const TFun& f = prog.funs[i];
-      for (u32 k = 0; k < f.bodyN; k++)
-        if (!stmtCalls(prog.lists[f.bodyFrom + k])) return false;
-      for (u32 k = 0; k < f.vbodyN; k++)
-        if (!stmtCalls(prog.lists[f.vbodyFrom + k])) return false;
+    // required; the reference gives one); first those of the program, then the functions the
+    // implementation's headers declare and do not define (type_info's members), whose call is not in the
+    // reference yet
+    for (implCallPass = false;; implCallPass = true) {
+      for (u32 i = 0; i < prog.funs.n; i++) {
+        const TFun& f = prog.funs[i];
+        for (u32 k = 0; k < f.bodyN; k++)
+          if (!stmtCalls(prog.lists[f.bodyFrom + k])) return false;
+        for (u32 k = 0; k < f.vbodyN; k++)
+          if (!stmtCalls(prog.lists[f.vbodyFrom + k])) return false;
+      }
+      for (u32 i = 0; i < prog.globals.n; i++)
+        for (u32 k = 0; k < prog.globals[i].initN; k++)
+          if (!exprCalls(prog.inits[prog.globals[i].initFrom + k].e)) return false;
+      if (implCallPass) break;
     }
-    for (u32 i = 0; i < prog.globals.n; i++)
-      for (u32 k = 0; k < prog.globals[i].initN; k++)
-        if (!exprCalls(prog.inits[prog.globals[i].initFrom + k].e)) return false;
     // a destructor is odr-used where it is potentially invoked ([basic.def.odr]/9); here every
     // user-provided destructor must be defined
     for (u32 i = 0; i < classes.n; i++)
@@ -10971,6 +11229,7 @@ struct Sema {
 
   // Whether a function that is called is defined: a function that is not a member by one of its
   // declarations (or modelled), another by its definition (isDefined in finish, Elab.lean).
+  bool implCallPass = false;   // the second pass of finish's check, for the implementation's functions
   bool calledDefined(lookup::FunId f) const {
     for (u32 i = 0; i < funs.n; i++)
       if (funs[i].fn == f) return funs[i].defined;
@@ -10984,8 +11243,19 @@ struct Sema {
     // [basic.def.odr]/4, /8: a virtual call names the function it selects, which it odr-uses unless it
     // is pure; the others are all odr-used, as every virtual function that is not pure is (finish)
     if ((x.kind == TK::Call || (x.kind == TK::MCall && x.vcall == 0) || x.kind == TK::Ctor || x.kind == TK::Inherited) &&
-        !calledDefined(x.fn)) {
+        !calledDefined(x.fn) && implFun(x.fn) == implCallPass) {
       const lookup::Fun& k = prog.functions[x.fn];
+      if (implCallPass) {
+        // a function the implementation's headers declare and do not define (component 12)
+        // the class by its ID only: the parser's state, which completeness reads, is gone here
+        const ClassInfo* ci = nullptr;
+        for (u32 i = 0; i < classes.n; i++)
+          if (classes[i].id == k.cls) ci = &classes[i];
+        char m[300];
+        snprintf(m, sizeof m, "a call of 'std::%.*s::%.*s', a function of the implementation's library its headers do not define (it needs the built-in hooks of typeid), is not in the reference yet",
+                 ci ? ci->name.n : 0, ci ? ci->name.p : "", k.name.n, k.name.p);
+        return err(m);
+      }
       return err(k.tag == lookup::FunKind::Ctor     ? "a constructor is called but not defined"
                  : k.tag == lookup::FunKind::Free ? "a function is called but not defined"
                  : k.isStatic                     ? "a static member function is called but not defined"
@@ -11091,10 +11361,11 @@ struct Sema {
     prog.unwindUncaught = policy.terminateUnwind == TerminateUnwind::Full;
     for (u32 i = 0; i < prog.funs.n; i++) {
       TFun& f = prog.funs[i];
-      // [except.spec]/4, /8: a destructor's exception specification is non-throwing; where the search for
-      // a handler leaves its body, the policy says whether its own automatic objects are destroyed before
+      // [except.spec]/4, /8: a destructor's exception specification is non-throwing, and that of a function
+      // declared `noexcept` (/2; only the implementation's headers have one); where the search for a handler
+      // leaves its body, the policy says whether its own automatic objects are destroyed before
       // std::terminate ([except.handle]/7, [except.terminate]/2)
-      f.nothrow = lookup::nonThrowing(prog.functions[f.fn]) ? (policy.terminateUnwind == TerminateUnwind::Full ? 1 : 0) : -1;
+      f.nothrow = lookup::nonThrowing(prog.functions[f.fn]) || isNothrow(f.fn) ? (policy.terminateUnwind == TerminateUnwind::Full ? 1 : 0) : -1;
       for (u32 k = 0; k < f.bodyN; k++) seqStmt(prog.lists[f.bodyFrom + k], o);
       for (u32 k = 0; k < f.vbodyN; k++) seqStmt(prog.lists[f.vbodyFrom + k], o);
       for (u32 k = 0; k < f.initN; k++) seqExpr(prog.inits[f.initFrom + k].e, o, 1000000);
@@ -11105,6 +11376,8 @@ struct Sema {
       const TGlobal& g = prog.globals[i];
       for (u32 k = 0; k < g.initN; k++) seqExpr(prog.inits[g.initFrom + k].e, g.constant ? Seq::Written : o, 1000000);
     }
+    // the exception a failed dynamic_cast to a reference type throws, elaborated at the end
+    if (prog.badCast != NONE) seqExpr(prog.badCast, o, 1000000);
     return true;
   }
   bool stmtCalls(u32 id) {
@@ -11135,15 +11408,24 @@ struct SemaSink : DeclSink {
   Sema& s;
   explicit SemaSink(Sema& x) : s(x) {}
   bool decls(const lookup::State& lk) override { return s.decls(lk); }
+  bool needsLibrary() override { return s.needsLibrary(); }
+  bool end() override { return s.end(); }
 };
 }  // namespace
 
 bool translate(const Target& t, const Dialect& dialect, const Policy& policy, const Vec<lex::Token>& toks,
-               Types& types, Ast& ast, Program& prog, Diag& diag, const LookupOptions* opts) {
-  Sema s(t, dialect, policy, ast, toks, types, prog, diag);
+               Types& types, Ast& ast, Program& prog, Diag& diag, const LookupOptions* opts,
+               const Vec<lex::Token>* lib) {
+  // the program's tokens, then the library's unit's: one vector, since the typed tree names literals by
+  // their tokens' positions
+  Vec<lex::Token> all;
+  for (u32 i = 0; i < toks.n; i++) all.push(toks[i]);
+  if (lib)
+    for (u32 i = 0; i < lib->n; i++) all.push((*lib)[i]);
+  Sema s(t, dialect, policy, ast, all, types, prog, diag);
   SemaSink sink(s);
   // the orders the draft leaves open are decided by the policy once the program is complete
-  return parse(toks, types, ast, diag, &sink, opts) && s.finish() && s.sequence();
+  return parse(all, types, ast, diag, &sink, opts, toks.n) && s.finish() && s.sequence();
 }
 
 }  // namespace lang

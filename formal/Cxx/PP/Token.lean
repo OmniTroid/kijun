@@ -8,6 +8,15 @@ inductive Kind where
   | placemarker  -- exists only within phase 4, [cpp.concat]/2
   deriving BEq, Repr, DecidableEq
 
+/-- Where a token comes from (DESIGN.md, build order step 1: the first piece of the source manager): the
+main source file, a header or source file the program supplies (found beside the including file or through
+`-I`), or a header of the implementation (`lib/include`, at the end of the angled search list of the
+phase-7 modes; component 12). A token produced by macro replacement has the origin of the macro
+invocation it replaces, as it has its line ([cpp.replace], [cpp.rescan]): the point of expansion. -/
+inductive Origin where
+  | main | program | impl
+  deriving BEq, Repr, DecidableEq
+
 structure Token where
   kind : Kind
   text : String
@@ -16,6 +25,7 @@ structure Token where
   line : Nat := 0
   hide : List String := []    -- macro names no longer available for replacement, [cpp.rescan]/3
   directive : Bool := false   -- part of a pragma or other directive line kept in the output
+  origin : Origin := .main
   deriving Repr
 
 abbrev Err := String

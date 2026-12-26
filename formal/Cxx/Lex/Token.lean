@@ -24,6 +24,9 @@ inductive Tok where
 structure Token where
   tok : Tok
   line : Nat
+  /-- The origin of the preprocessing token it was converted from (`PP.Origin`); of the first, for
+  string-literals concatenated in phase 6. -/
+  origin : PP.Origin := .main
 
 /-- [lex.digraph]/2: an alternative token behaves as its primary spelling. -/
 def primary (s : String) : String :=
@@ -80,7 +83,7 @@ def convertGo (t : Target) (d : Dialect) (fuel : Nat) (ts : List PP.Token) (acc 
         if p.isPunct "(" then (if avail > 0 then avail + 1 else if prevAvail then 1 else 0)
         else if p.isPunct ")" then avail - 1 else avail
       let emit (k : Tok) (rest : List PP.Token) :=
-        convertGo t d fuel rest ({ tok := k, line := p.line } :: acc) (p.isIdent "availability") avail'
+        convertGo t d fuel rest ({ tok := k, line := p.line, origin := p.origin } :: acc) (p.isIdent "availability") avail'
       match p.kind with
       | .ident =>
         if p.text == "true" then emit (.bool true) rest

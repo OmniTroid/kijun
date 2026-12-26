@@ -264,7 +264,8 @@ def expand (env : Env) (fuel : Nat) (ts : List Token) (acc : List Token) :
             let items ← substBody env.dialect m [] [] (m.body.length + 1) m.body false []
             let out ← applyPastes env.dialect items []
             let out := hsadd (union t.hide [t.text]) (noPlacemarkers out)
-            let out := out.map fun u => { u with line := t.line }
+            -- the replacement's tokens have the invocation's line and origin (`Origin`)
+            let out := out.map fun u => { u with line := t.line, origin := t.origin }
             expand env fuel (setLead t.ws t.nl t.line out ++ rest) acc
           else
             match rest with
@@ -279,7 +280,7 @@ def expand (env : Env) (fuel : Nat) (ts : List Token) (acc : List Token) :
                   let out := hsadd (union (inter t.hide rp.hide) [t.text]) (noPlacemarkers out)
                   -- [cpp.predefined]/1 does not say which line of a multi-line invocation
                   let line := if env.dialect.lineRule == .closeParen then rp.line else t.line
-                  let out := out.map fun u => { u with line := line }
+                  let out := out.map fun u => { u with line := line, origin := t.origin }
                   expand env fuel (setLead t.ws t.nl line out ++ rest'') acc
                 | none => .error s!"line {t.line}: unterminated invocation of macro '{t.text}'"
               else expand env fuel rest (t :: acc)

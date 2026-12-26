@@ -27,7 +27,10 @@ done
 echo "programs $n, logs compared $logs, differences $bad"
 asked=0; reused=0; inval=0; mism=0
 for f in *.cpp; do
-  line=$($CXX run --check-reuse "$f" 2>&1 >/dev/null | grep '^reuse:' | tr -d ,)
+  out=$($CXX run --check-reuse "$f" 2>&1 >/dev/null)
+  line=$(echo "$out" | grep '^reuse:' | tr -d ,)
+  # phases 1 to 4 stopped at a header of the library not provided yet (MODEL.md 12): nothing was classified
+  case "$out" in "not in the reference yet: "*"#include <"*) [ -z "$line" ] && continue;; esac
   set -- $line
   [ -n "$line" ] || { mism=$((mism+1)); echo "NO REPORT $f"; continue; }
   asked=$((asked+$3)); reused=$((reused+$5)); inval=$((inval+$7)); m=$9

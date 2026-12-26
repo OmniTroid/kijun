@@ -1,0 +1,20 @@
+// std::exception ([exception]) for the implementation's headers (DESIGN.md, component 12), written in
+// the language subset. An internal header of a reserved name: <exception> itself is not provided, since
+// a partial one would make programs that use its other entities look ill-formed. The draft's members are
+// constexpr; the subset has no constexpr function, and semantic analysis stops every constant
+// evaluation that reaches one of these functions (MODEL.md 14). `noexcept` is accepted only in the
+// implementation's headers. what()'s string is libstdc++'s and libc++'s (implementation-defined,
+// [exception]/6; a policy entry of component 12).
+#ifndef __KIJUN_EXCEPTION
+#define __KIJUN_EXCEPTION
+namespace std {
+  class exception {
+  public:
+    exception() noexcept { }
+    exception(const exception&) noexcept { }
+    exception& operator=(const exception&) noexcept { return *this; }
+    virtual ~exception() { }
+    virtual const char* what() const noexcept { return "std::exception"; }
+  };
+}
+#endif

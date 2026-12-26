@@ -200,6 +200,9 @@ struct MethodDef {
   // ([class.mem.general]/1, [class.abstract]/2), and with the virt-specifiers `override` and `final`
   // ([class.mem.general]/19); whether it is virtual semantic analysis decides with the class.
   bool virt = false, pure = false, override_ = false, final_ = false;
+  // Declared with the noexcept-specifier `noexcept` ([except.spec]/1, /2): only in a header of the
+  // implementation (Parser::implNoexcept).
+  bool noexcept_ = false;
   // Its place in the member-specification: the numbers of data members (static ones and unnamed
   // bit-fields included) and of nested classes and enumerations declared before it, by which
   // semantic analysis reaches its point of declaration among them (MethodDef.place).
@@ -233,6 +236,9 @@ struct ClassDef {
   // in `inherits`: its using-declarators that name constructors of its direct base classes, in order
   u32 inheritsFrom = 0, inheritsN = 0;
   u32 assignUsingsFrom = 0, assignUsingsN = 0;   // in `assignUsings`: its using-declarators naming `operator=`
+  // Defined in a header of the implementation (pp::Origin::Impl, component 12): its member functions,
+  // the implicitly declared ones included, are the library's (Sema::implFun).
+  bool impl = false;
 };
 // A nested type defined in a member-specification ([class.mem.general]/5): a class (an index
 // in `classes`) or an enumeration (an index in `enums`, with the access of its
@@ -496,6 +502,12 @@ struct State;
 struct DeclSink {
   // `log` is the parser's lookup state there, whose event log holds the declarations so far.
   virtual bool decls(const lookup::State& log) = 0;
+  // After the program's last declaration: whether the library's unit of <typeinfo> is added to it
+  // (translateWithLog in Translate.lean).
+  virtual bool needsLibrary() { return false; }
+  // After the unit's last declaration, its library's unit included, while the parser's lookup state
+  // still exists (it does not during the checks of the unit as a whole).
+  virtual bool end() { return true; }
 };
 // What a driver asks of the parser's lookup state besides the parse (lookup.h): to check each
 // reuse of a classification, and to print the event log at the end (`events` of the drivers).
@@ -505,8 +517,11 @@ struct LookupOptions {
 };
 
 // Parses a translation unit, calling `sink` (if any) at each declaration boundary.
+// The tokens of the program are the first `programN` of `toks` (all of them by default); the rest, the
+// library's unit of <typeinfo>, are parsed after the program's last declaration only if the sink needs
+// them (DeclSink::needsLibrary).
 bool parse(const Vec<lex::Token>& toks, Types& types, Ast& ast, Diag& diag, DeclSink* sink = nullptr,
-           const LookupOptions* opts = nullptr);
+           const LookupOptions* opts = nullptr, u32 programN = ~0u);
 
 }  // namespace lang
 // The typed IDs and the table of functions (the schema's `Fun` node, DESIGN.md "Entities"), which
@@ -605,6 +620,11 @@ enum class TK : u8 {
   // pointed to and Program::dynClasses (dyncast::cast), the most derived object for void, else the
   // result of the check or the null pointer value.
   DynCast,
+  // dynamic_cast of an lvalue of the polymorphic class `cls` to an lvalue reference to class `vcls`, on the
+  // address `a` of the operand ([expr.dynamic.cast]/2, /7 to /10; TExpr.dynCastRef): the address of the
+  // result of DynCast's run-time check on it, never the null pointer value; on failure the exception
+  // semantic analysis decided for the program is thrown (Program::badCast, /10).
+  DynCastRef,
   // In a list of initializations of an object: the records of the dynamic type of the object of
   // polymorphic class `cls` at the path, one in each of its subobjects at the paths in `args` (each its
   // length, then its steps; Layouts.owners), set to `cls` in the phase `op` (DynPhase), each with its
@@ -1027,14 +1047,22 @@ struct Program {
   // Whether the stack is unwound before std::terminate when no handler is found, also for the
   // initialization of a non-block variable ([except.handle]/8; Program.unwindUncaught).
   bool unwindUncaught = false;
+  // The exception a failed dynamic_cast to a reference type throws ([expr.dynamic.cast]/10), if the
+  // program has such a cast: the throw-expression `throw std::bad_cast()` of the implementation's
+  // std::bad_cast (component 12), elaborated at the end of translation (Program.badCast); NONE otherwise.
+  u32 badCast = 0xffffffffu;
   const TFun* def(lookup::FunId f) const { return f.v < defOf.n && defOf[f.v] != NONE ? &funs[defOf[f.v]] : nullptr; }
 };
 
 // Phase 7 one declaration at a time: each top-level declaration is analyzed as soon as it is
 // parsed, then the translation unit is checked as a whole. Mirrors translate in
 // formal/Cxx/Translate.lean.
+// `lib`: the tokens of the library's unit of <typeinfo> (component 12), preprocessed on its own, added
+// after the program's last declaration when a dynamic_cast to a reference type needs std::bad_cast and
+// the unit has not included it (translateWithLog in Translate.lean).
 bool translate(const Target& t, const Dialect& dialect, const Policy& policy, const Vec<lex::Token>& toks,
-               Types& types, Ast& ast, Program& prog, Diag& diag, const LookupOptions* opts = nullptr);
+               Types& types, Ast& ast, Program& prog, Diag& diag, const LookupOptions* opts = nullptr,
+               const Vec<lex::Token>* lib = nullptr);
 
 // ---- execution -----------------------------------------------------------------------
 

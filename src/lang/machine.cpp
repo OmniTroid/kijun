@@ -1076,12 +1076,18 @@ struct Machine {
   // ([class.cdtor]/6, [class.base.init]/18), whose record of the dynamic type gives the most derived
   // object and the subobject's canonical path in it: for void that object (/8), else the result of the
   // check (dyncast::cast, /9) formed through the most derived object, or the null pointer value (/10).
-  bool dynCastPtr(lookup::ClassId cls, lookup::ClassId tgt, const Ptr& p, Ptr& out) {
+  // `glv`: the operand is a glvalue, `p` its address (dynCastRef); it selects the messages only.
+  bool dynCastPtr(lookup::ClassId cls, lookup::ClassId tgt, const Ptr& p, Ptr& out, bool glv = false) {
     auto outside = [&] {
-      return ub("[expr.dynamic.cast]/7, [basic.life]/7",
-                "the operand of a dynamic_cast points to an object outside its lifetime that is not under construction or destruction");
+      return glv ? ub("[expr.dynamic.cast]/7, [basic.life]/8",
+                      "the operand of a dynamic_cast refers to an object outside its lifetime that is not under construction or destruction")
+                 : ub("[expr.dynamic.cast]/7, [basic.life]/7",
+                      "the operand of a dynamic_cast points to an object outside its lifetime that is not under construction or destruction");
     };
-    auto notType = [&] { return ub("[expr.dynamic.cast]/7", "the operand of a dynamic_cast does not point to an object of its type"); };
+    auto notType = [&] {
+      return glv ? ub("[expr.dynamic.cast]/7", "the operand of a dynamic_cast does not refer to an object of its type")
+                 : ub("[expr.dynamic.cast]/7", "the operand of a dynamic_cast does not point to an object of its type");
+    };
     if (p.kind == PK::Null) {
       out = p;
       return true;
@@ -1113,8 +1119,10 @@ struct Machine {
       if (st == CState::Started)
         good = ub("[class.base.init]/18", "a dynamic_cast performed before the mem-initializers for base classes have completed");
       else if (!derivesFrom(cs[w], cls))
-        good = ub("[class.cdtor]/6",
-                  "the operand of a dynamic_cast refers to the object under construction or destruction and its static type is not a pointer to the constructor's or destructor's own class or one of its bases");
+        good = glv ? ub("[class.cdtor]/6",
+                        "the operand of a dynamic_cast refers to the object under construction or destruction and its static type is not the constructor's or destructor's own class or one of its bases")
+                   : ub("[class.cdtor]/6",
+                        "the operand of a dynamic_cast refers to the object under construction or destruction and its static type is not a pointer to the constructor's or destructor's own class or one of its bases");
       else if (!isBaseOrSelf(locs[w], cs[w], l))
         good = ub("[class.cdtor]/6",
                   "the operand of a dynamic_cast refers to a base class subobject of the complete object of the object under construction or destruction, not to it or a base class subobject of it");
@@ -2191,6 +2199,24 @@ struct Machine {
         if (!evalPtr(x.a, old, rhs, p) || !dynCastPtr(x.cls, x.vcls, p, r)) return false;
         out = ptrVal(r);
         return true;
+      }
+      case TK::DynCastRef: {
+        // [expr.dynamic.cast]/7 to /10 for a glvalue operand, at its address (dynCastRef in Machine.lean):
+        // DynCast's run-time check; its failure, the null pointer value, throws the exception semantic
+        // analysis decided (Program::badCast); the address of a glvalue is never null ([expr.unary.op]/1)
+        Ptr p, r;
+        if (!evalPtr(x.a, old, rhs, p)) return false;
+        if (p.kind == PK::Null)
+          return ub("[expr.unary.op]/1, [expr.dynamic.cast]/7", "the operand of a dynamic_cast does not refer to an object");
+        if (!dynCastPtr(x.cls, x.vcls, p, r, true)) return false;
+        if (r.kind != PK::Null) {
+          out = ptrVal(r);
+          return true;
+        }
+        if (prog.badCast == NONE) return internal("a failed dynamic_cast to a reference type without the exception it throws");
+        Val v;
+        if (!evalR(prog.badCast, old, rhs, v)) return false;
+        return internal("a throw-expression that completed");
       }
       case TK::Downcast: {
         // [expr.static.cast]/10: to the object of the derived class whose base class subobject the

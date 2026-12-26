@@ -1286,17 +1286,21 @@ object pointed to is not it or one of its base class subobjects. The record give
 object and the canonical path of the object pointed to in it (`recordSub`): for `void`, a pointer to
 that object (/8); else the result of the run-time check (`DynCast.cast`, /9), formed through the most
 derived object (`Layouts.canon`, as `upcastPtr` does), or the null pointer value (/10). -/
-def dynCastPtr (prog : Program) (cls : Lookup.ClassId) (tgt : Option Lookup.ClassId) (p : Ptr) : M Ptr := do
+def dynCastPtr (prog : Program) (cls : Lookup.ClassId) (tgt : Option Lookup.ClassId) (p : Ptr) (glv : Bool := false) : M Ptr := do
+  -- `glv`: the operand is a glvalue, `p` its address (`dynCastRef`); it selects the messages only
   let outside : M Ptr :=
-    ub "[expr.dynamic.cast]/7, [basic.life]/7" "the operand of a dynamic_cast points to an object outside its lifetime that is not under construction or destruction"
+    if glv then ub "[expr.dynamic.cast]/7, [basic.life]/8" "the operand of a dynamic_cast refers to an object outside its lifetime that is not under construction or destruction"
+    else ub "[expr.dynamic.cast]/7, [basic.life]/7" "the operand of a dynamic_cast points to an object outside its lifetime that is not under construction or destruction"
+  let otherType : M Ptr :=
+    if glv then ub "[expr.dynamic.cast]/7" "the operand of a dynamic_cast does not refer to an object of its type"
+    else ub "[expr.dynamic.cast]/7" "the operand of a dynamic_cast does not point to an object of its type"
   match p, allocOf p, objectPath p with
   | .null, _, _ => pure .null
   | _, some ai, some path => do
     let a ← getAlloc ai
     let L := (← get).layouts
     if !a.live then outside
-    else if L.typeAt a.ty path != .classT cls then
-      ub "[expr.dynamic.cast]/7" "the operand of a dynamic_cast does not point to an object of its type"
+    else if L.typeAt a.ty path != .classT cls then otherType
     else
     let l : Loc := { alloc := ai, path := path }
     match stateOf L a path with
@@ -1311,7 +1315,8 @@ def dynCastPtr (prog : Program) (cls : Lookup.ClassId) (tgt : Option Lookup.Clas
         if st == .started then
           ub "[class.base.init]/18" "a dynamic_cast performed before the mem-initializers for base classes have completed"
         else if !derivesFrom L 1000 xc cls then
-          ub "[class.cdtor]/6" "the operand of a dynamic_cast refers to the object under construction or destruction and its static type is not a pointer to the constructor's or destructor's own class or one of its bases"
+          if glv then ub "[class.cdtor]/6" "the operand of a dynamic_cast refers to the object under construction or destruction and its static type is not the constructor's or destructor's own class or one of its bases"
+          else ub "[class.cdtor]/6" "the operand of a dynamic_cast refers to the object under construction or destruction and its static type is not a pointer to the constructor's or destructor's own class or one of its bases"
         else if !(← isBaseOrSelf x xc l) then
           ub "[class.cdtor]/6" "the operand of a dynamic_cast refers to a base class subobject of the complete object of the object under construction or destruction, not to it or a base class subobject of it"
         else if d != xc || o != x.path then
@@ -1334,7 +1339,18 @@ def dynCastPtr (prog : Program) (cls : Lookup.ClassId) (tgt : Option Lookup.Clas
               | none => pure .null
             | none => stop (.internal "no table of a polymorphic class")
       | _ => stop (.internal "a record of the dynamic type that does not belong to the object")
-  | _, _, _ => ub "[expr.dynamic.cast]/7" "the operand of a dynamic_cast does not point to an object of its type"
+  | _, _, _ => otherType
+
+/-- [expr.dynamic.cast]/7 to /10 for a glvalue operand, at its address `p`: the run-time check of
+`dynCastPtr` on it (`Formal/DynCast.lean`: `dynCastRef_ptr`), `none` for its failure, the null pointer value,
+which a glvalue's address never is ([expr.unary.op]/1: an indirection through the null pointer value is
+undefined). -/
+def dynCastRef (prog : Program) (cls tgt : Lookup.ClassId) (p : Ptr) : M (Option Ptr) :=
+  match p with
+  | .null => ub "[expr.unary.op]/1, [expr.dynamic.cast]/7" "the operand of a dynamic_cast does not refer to an object"
+  | _ => do
+    let q ← dynCastPtr prog cls (some tgt) p true
+    pure (match q with | .null => none | _ => some q)
 
 def evalL (fuel : Nat) (c : Ctx) (e : TExpr) : M Loc :=
   match fuel with
@@ -1564,6 +1580,18 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
     | .dynCast cls tgt e => do
       let p ← asPtr (← evalR fuel c e)
       pure (.ptr (← dynCastPtr c.prog cls tgt p))
+    | .dynCastRef cls tgt e => do
+      let p ← asPtr (← evalR fuel c e)
+      match ← dynCastRef c.prog cls tgt p with
+      | some q => pure (.ptr q)
+      -- [expr.dynamic.cast]/10: a failed cast to a reference type throws the exception semantic analysis
+      -- decided (`Program.badCast`)
+      | none =>
+        match c.prog.badCast with
+        | some t => do
+          let _ ← evalR fuel c t
+          stop (.internal "a throw-expression that completed")
+        | none => stop (.internal "a failed dynamic_cast to a reference type without the exception it throws")
     | .downcast cls n e => do
       -- [expr.static.cast]/10: to the object of the derived class whose base class subobject at the
       -- path semantic analysis recorded the pointer points to; the null pointer value stays null;

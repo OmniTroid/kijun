@@ -1,0 +1,36 @@
+// The implementation's <typeinfo> ([typeinfo.syn], [type.info], [bad.cast], [bad.typeid]; DESIGN.md,
+// component 12), written in the language subset; the same in every dialect. The draft's constexpr is
+// left out (semantic analysis stops every constant evaluation that reaches one of these functions), and
+// type_info's operator==, before, hash_code and name are declared but not defined: they need typeid's
+// built-in hooks, so a call of one, and == on type_info, stop as not in the reference yet (MODEL.md 14).
+// hash_code's size_t is the target's unsigned long (LP64). The special members of bad_cast and
+// bad_typeid are implicitly declared ([exception]/2). The what() strings are libstdc++'s and libc++'s.
+#ifndef __KIJUN_TYPEINFO
+#define __KIJUN_TYPEINFO
+#include <__kijun/exception>
+namespace std {
+  class type_info {
+  public:
+    virtual ~type_info() { }
+    bool operator==(const type_info& rhs) const noexcept;
+    bool before(const type_info& rhs) const noexcept;
+    unsigned long hash_code() const noexcept;
+    const char* name() const noexcept;
+
+    type_info(const type_info&) = delete;
+    type_info& operator=(const type_info&) = delete;
+  private:
+    const char* __name;
+  };
+
+  class bad_cast : public exception {
+  public:
+    const char* what() const noexcept override { return "std::bad_cast"; }
+  };
+
+  class bad_typeid : public exception {
+  public:
+    const char* what() const noexcept override { return "std::bad_typeid"; }
+  };
+}
+#endif

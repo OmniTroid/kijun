@@ -31,7 +31,8 @@ const LaterDecl kLaterDeclarations[] = {
     {"concept", "a concept definition is not in the reference yet"}};
 
 struct Parser {
-  const Vec<Token>& ts;
+  // A view of the tokens, not owning them: the program's first, then with the library's unit (parse).
+  Vec<Token> ts;
   Types& types;
   Ast& ast;
   Diag& diag;
@@ -1433,8 +1434,9 @@ struct Parser {
       ast.exprs[r].a = e;
       return postfixRest(r);
     }
-    if (isKw("reinterpret_cast") || isKw("const_cast") || isKw("typeid"))
-      return fail("this cast is not in the reference yet");
+    if (isKw("reinterpret_cast") || isKw("const_cast")) return fail("this cast is not in the reference yet");
+    // [expr.typeid]: it needs the built-in hooks of each type's std::type_info object (component 12)
+    if (isKw("typeid")) return fail("a typeid expression is not in the reference yet");
     if (startsType(pos)) {
       // simple-type-specifier ( expression-list ): function-style cast, [expr.type.conv]
       bool c;
@@ -1747,6 +1749,15 @@ struct Parser {
     // operator-function-id for the assignment operator ([over.oper.general]/1, [over.assign])
     if (isKw("operator") && isPunct("=", pos + 1)) {
       name = Str("operator=");
+      pos += 2;
+      dc = c;
+      unknown = false;
+      return true;
+    }
+    // `operator==`, declared only by the implementation's `type_info` ([type.info]; component 12): a
+    // member function no expression of the subset calls, `==` on its class stopping (hasOperatorEq)
+    if (isKw("operator") && ts[pos].origin == pp::Origin::Impl && isPunct("==", pos + 1)) {
+      name = Str("operator==");
       pos += 2;
       dc = c;
       unknown = false;
@@ -2252,8 +2263,9 @@ struct Parser {
     if (rq >= 0) pos++;
     // [dcl.fct]/1: the cv-qualifier-seq comes before the ref-qualifier
     if (rq >= 0 && (isKw("const") || isKw("volatile"))) return fail("a cv-qualifier after the ref-qualifier");
-    // [except.spec]/1
-    if (isKw("noexcept")) return fail("a noexcept-specifier is not in the reference yet");
+    // [except.spec]/1; only the implementation's headers have one (implNoexcept)
+    if (isKw("noexcept") && (ts[pos].origin != pp::Origin::Impl || isPunct("(", pos + 1)))
+      return fail("a noexcept-specifier is not in the reference yet");
     static const char* const kws[] = {"volatile", "throw", "const"};
     for (const char* k : kws)
       if (isKw(k)) return fail("this specifier after a function declarator is not in the reference yet");
@@ -2266,6 +2278,17 @@ struct Parser {
     if (!member && pos < ts.n && ts[pos].kind == TokKind::Ident && (ts[pos].text == Str("override") || ts[pos].text == Str("final")))
       return fail("a virt-specifier outside the first declaration of a virtual member function");
     return true;
+  }
+
+  // The noexcept-specifier `noexcept`, without a constant-expression, of a member function declared in
+  // a header of the implementation ([except.spec]/1, /2: a non-throwing exception specification), which
+  // its token's origin says (component 12): programs have no noexcept-specifier in the subset yet.
+  bool implNoexcept() {
+    if (isKw("noexcept") && ts[pos].origin == pp::Origin::Impl && !isPunct("(", pos + 1)) {
+      pos++;
+      return true;
+    }
+    return false;
   }
 
   // The virt-specifier-seq after a member function declarator ([class.mem.general]/1): `override`
@@ -2479,6 +2502,7 @@ struct Parser {
         m.place = out.n;
         m.nplace = npos;
         if (!params(m.paramsFrom, m.paramsN, false, &m.paramScope) || !cvQualifiers(m.c, m.rq, true)) return false;
+        m.noexcept_ = implNoexcept();
         // member-declarator: declarator virt-specifier-seq? pure-specifier? ([class.mem.general]/1);
         // whether the function is virtual, which they need (/17, /19), is decided with the class
         if (!virtSpecifiers(m.override_, m.final_) || !pureSpecifier(m.pure)) return false;
@@ -2714,6 +2738,7 @@ struct Parser {
         m.nplace = nested.n;
         pos = at + 2;
         if (!params(m.paramsFrom, m.paramsN, false, &m.paramScope)) return false;
+        m.noexcept_ = implNoexcept();
         u32 start = NONE;
         if (isPunct("=") && (isKw("default", pos + 1) || isKw("delete", pos + 1))) {
           m.defaulted = isKw("default", pos + 1);
@@ -2892,6 +2917,8 @@ struct Parser {
     d.line = line();
     d.isClass = isKw("class");
     d.isUnion = isKw("union");
+    // defined in a header of the implementation (component 12), as its class-key's origin says
+    d.impl = pos < ts.n && ts[pos].origin == pp::Origin::Impl;
     pos++;
     d.name = Str("", 0);
     ClassId qualOuter;
@@ -3761,8 +3788,9 @@ struct Parser {
       return fail("an attribute-specifier-seq in a namespace-definition is not in the reference yet");
     if (!isIdent(pos)) return fail("expected the name of a namespace");
     Str n = ts[pos].text;
-    // [namespace.std]/1: namespace std is the library's, which the subset does not provide
-    if (n == Str("std") && lk.innermost().id.v == 0)
+    // [namespace.std]/1: namespace std is the library's; only the implementation's headers define it
+    // (component 12), which their tokens' origin says (pp::Origin)
+    if (n == Str("std") && lk.innermost().id.v == 0 && ts[pos].origin != pp::Origin::Impl)
       return fail("a namespace-definition of std is not in the reference yet: std is the library's namespace ([namespace.std]/1)");
     lookup::ScopeId here = lk.innermost().id;
     Found f = lk.classify(Lookup::Nominable, n, ClassId{}, here);
@@ -3855,7 +3883,12 @@ struct Parser {
         continue;
       }
       if (isKw("namespace")) {
-        if (isNamespaceAlias()) {
+        // [using.headers]/3: a header of the library is included outside of any declaration (no
+        // diagnostic is required; the reference gives one): its namespace-definitions are at global scope
+        bool impl = ts[pos].origin == pp::Origin::Impl;
+        if (impl && (inC || lk.innermost().id.v != 0))
+          return fail("a header of the standard library is included inside a declaration ([using.headers]/3)");
+        if (!impl && isNamespaceAlias()) {
           // a namespace-alias-definition ([namespace.alias])
           pos++;
           if (!namespaceAlias()) return false;
@@ -4240,11 +4273,27 @@ struct Parser {
 
 }  // namespace
 
-bool parse(const Vec<lex::Token>& toks, Types& types, Ast& ast, Diag& diag, DeclSink* sink, const LookupOptions* opts) {
+bool parse(const Vec<lex::Token>& toks, Types& types, Ast& ast, Diag& diag, DeclSink* sink, const LookupOptions* opts,
+           u32 programN) {
   Parser p(toks, types, ast, diag);
   p.sink = sink;
   if (opts) p.lk.check = opts->check;
+  // the program's tokens only: the parser never sees the library's unit while it parses the program
+  if (programN < toks.n) p.ts.n = programN;
   bool ok = p.translationUnit();
+  // [expr.dynamic.cast]/10: the library's unit of <typeinfo>, after the program's last declaration, if a
+  // dynamic_cast to a reference type needs std::bad_cast and the unit has not included it
+  // (translateWithLog in Translate.lean)
+  if (ok && programN < toks.n && sink && sink->needsLibrary()) {
+    p.ts.n = toks.n;
+    ok = p.translationUnit();
+    if (!ok) {
+      char m[sizeof diag.msg];
+      snprintf(m, sizeof m, "the implementation's <typeinfo>, added to the translation unit for the std::bad_cast a dynamic_cast to a reference type throws, is not in the reference yet with this program: %s", diag.msg);
+      memcpy(diag.msg, m, sizeof m);
+    }
+  }
+  if (ok && sink) ok = sink->end();
   // the log in its text form, then the tables of classes and enumerations
   if (ok && opts && opts->events) p.lk.printLog(opts->events);
   return ok;

@@ -1,4 +1,4 @@
-import Cxx.Sema.Elab
+import Cxx.Eval.Machine
 /-! `dynamic_cast` (MODEL.md 14; `DynCast.cast` in `Cxx/Sema/DynCast.lean`, `dynCast` in
 `Cxx/Sema/Elab.lean`).
 
@@ -165,3 +165,24 @@ theorem dynCast_copyInit (env : Env) (r : R) (tc : Bool) (t : Ty) :
   split <;> simp_all
 
 end Cxx.Elab
+
+/-! [expr.dynamic.cast]/7 to /10 for a glvalue operand (`Eval.dynCastRef`): the run-time check is the
+pointer form's on the operand's address. -/
+namespace Cxx.Eval
+
+/-- The reference form of the run-time check agrees with the pointer form on the address: the same
+check (`dynCastPtr`, `glv` selecting only the messages of its undefined cases), the same result where it
+succeeds, and failure exactly where the pointer form gives the null pointer value. -/
+theorem dynCastRef_ptr (prog : Program) (cls tgt : Lookup.ClassId) (p : Ptr) (h : p ≠ .null) :
+    dynCastRef prog cls tgt p =
+      (do let q ← dynCastPtr prog cls (some tgt) p true; pure (match q with | .null => none | _ => some q)) := by
+  cases p with
+  | null => exact absurd rfl h
+  | _ => rfl
+
+/-- ... so a result is never the null pointer value: an lvalue's address. -/
+theorem dynCastRef_some (q : Ptr) (h : (match q with | .null => (none : Option Ptr) | _ => some q) = some q) :
+    q ≠ .null := by
+  intro hq; subst hq; simp at h
+
+end Cxx.Eval

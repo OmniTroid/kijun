@@ -43,7 +43,32 @@ struct FileCtx {
   Str path;   // canonical path
   u32 dirIdx; // where in the search list it was found, for #include_next
   u32 frameDepth;
+  Origin origin;  // whose file it is: every token lexed from it has this origin
 };
+
+// The headers of the standard library (Directive.lean, `libraryHeaders`): the C++ library headers
+// ([headers]/2), the C++ headers for C library facilities ([headers]/3) and the C headers
+// ([support.c.headers.general]/1).
+const char* const kLibraryHeaders[] = {
+    "algorithm", "any", "array", "atomic", "barrier", "bit", "bitset", "charconv", "chrono", "compare",
+    "complex", "concepts", "condition_variable", "contracts", "coroutine", "debugging", "deque",
+    "exception", "execution", "expected", "filesystem", "flat_map", "flat_set", "format", "forward_list",
+    "fstream", "functional", "future", "generator", "hazard_pointer", "hive", "initializer_list",
+    "inplace_vector", "iomanip", "ios", "iosfwd", "iostream", "istream", "iterator", "latch", "limits",
+    "linalg", "list", "locale", "map", "mdspan", "memory", "memory_resource", "meta", "mutex", "new",
+    "numbers", "numeric", "optional", "ostream", "print", "queue", "random", "ranges", "ratio", "rcu",
+    "regex", "scoped_allocator", "semaphore", "set", "shared_mutex", "simd", "source_location", "span",
+    "spanstream", "sstream", "stack", "stacktrace", "stdexcept", "stdfloat", "stop_token", "streambuf",
+    "string", "string_view", "syncstream", "system_error", "text_encoding", "thread", "tuple",
+    "type_traits", "typeindex", "typeinfo", "unordered_map", "unordered_set", "utility", "valarray",
+    "variant", "vector", "version",
+    "cassert", "cctype", "cerrno", "cfenv", "cfloat", "cinttypes", "climits", "clocale", "cmath",
+    "csetjmp", "csignal", "cstdarg", "cstddef", "cstdint", "cstdio", "cstdlib", "cstring", "ctime",
+    "cuchar", "cwchar", "cwctype",
+    "assert.h", "complex.h", "ctype.h", "errno.h", "fenv.h", "float.h", "inttypes.h", "iso646.h",
+    "limits.h", "locale.h", "math.h", "setjmp.h", "signal.h", "stdalign.h", "stdarg.h", "stdatomic.h",
+    "stdbit.h", "stdbool.h", "stdckdint.h", "stddef.h", "stdint.h", "stdio.h", "stdlib.h", "string.h",
+    "tgmath.h", "time.h", "uchar.h", "wchar.h", "wctype.h"};
 
 template <u32 N>
 bool oneOf(Str s, const char* const (&list)[N]) {
@@ -447,7 +472,7 @@ struct PP {
   }
 
   // The result of replacing one macro invocation, ready for rescanning.
-  bool replacement(const Macro& m, const Args& a, u32 hide, bool ws, bool nl, u32 line, Toks& r) {
+  bool replacement(const Macro& m, const Args& a, u32 hide, bool ws, bool nl, u32 line, Origin origin, Toks& r) {
     Vec<Item> items;
     Toks pasted;
     bool good = substBody(m, a, span(m.body), items) && applyPastes(items, pasted);
@@ -457,7 +482,9 @@ struct PP {
         if (pasted[i].kind == Kind::Placemarker) continue;
         Token t = pasted[i];
         t.hide = hsUnion(t.hide, hide);
+        // the replacement's tokens have the invocation's line and origin
         t.line = line;
+        t.origin = origin;
         r.push(t);
       }
       setLead(r, 0, ws, nl, line);
@@ -558,7 +585,7 @@ struct PP {
         Toks rep;
         if (!m->funLike) {
           Args none;
-          if (!replacement(*m, none, hsWith(t.hide, t.text), t.ws, t.nl, t.line, rep)) return false;
+          if (!replacement(*m, none, hsWith(t.hide, t.text), t.ws, t.nl, t.line, t.origin, rep)) return false;
         } else {
           if (stack.n == 0 || !top(0).isPunct("(")) {
             result.push(t);
@@ -632,7 +659,7 @@ struct PP {
           // [cpp.predefined]/1 does not say which line of a multi-line invocation.
           u32 line = d.lineAtCloseParen ? rp.line : t.line;
           u32 hide = hsWith(hsInter(t.hide, rp.hide), t.text);
-          if (!replacement(*m, a, hide, t.ws, t.nl, line, rep)) return false;
+          if (!replacement(*m, a, hide, t.ws, t.nl, line, t.origin, rep)) return false;
         }
         for (u32 i = rep.n; i > 0; i--) stack.push(rep[i - 1]);
         free(rep.p);
@@ -1004,14 +1031,18 @@ struct PP {
   struct Found {
     Str shown, path;
     u32 dirIdx;
+    Origin origin;
   };
 
-  // Search for a header, [cpp.include]/2 and /3.
+  // Search for a header, [cpp.include]/1, /2, /4, /5, with the origin of what it finds: the
+  // implementation's from `implFrom` on, a file beside the including file of its origin (the main
+  // file's the program's), anything else the program's.
   bool findHeader(Str name, bool angled, bool next, Found& f) {
     const FileCtx* cur = files.n ? &files[files.n - 1] : nullptr;
     if (name.n > 0 && name[0] == '/') {
       f.shown = name;
       f.dirIdx = 0;
+      f.origin = Origin::Program;
       return resolve(name, f.path);
     }
     u32 from = 0;
@@ -1021,11 +1052,13 @@ struct PP {
     } else if (!angled && cur) {
       f.shown = join(dirOf(cur->shown), name);
       f.dirIdx = cur->dirIdx;
+      f.origin = cur->origin == Origin::Impl ? Origin::Impl : Origin::Program;
       if (resolve(f.shown, f.path)) return true;
     }
     for (u32 i = from; i < cfg.dirs.n; i++) {
       f.shown = join(cfg.dirs[i], name);
       f.dirIdx = i;
+      f.origin = cfg.implFrom != ~0u && cfg.implFrom <= i ? Origin::Impl : Origin::Program;
       if (resolve(f.shown, f.path)) return true;
     }
     return false;
@@ -1421,7 +1454,7 @@ struct PP {
   }
 
   bool directive(const Token& hash, Span ts);
-  bool processFile(Str shown, Str path, u32 dirIdx, Str src);
+  bool processFile(Str shown, Str path, u32 dirIdx, Str src, Origin origin);
 };
 
 // One directive line, after its `#`.
@@ -1509,25 +1542,32 @@ bool PP::directive(const Token& hash, Span ts) {
     bool angled = false;
     if (!headerOf(args, name, angled)) return false;
     Found f;
-    if (!findHeader(name, angled, next, f)) return fail("#include: file '%.*s' not found", name.n, name.p);
+    if (!findHeader(name, angled, next, f)) {
+      // a header of the standard library the implementation does not provide yet (component 12)
+      if (cfg.libraryStop && angled && !next && oneOf(name, kLibraryHeaders))
+        return fail("%.*s:%u: #include <%.*s>: the header <%.*s> of the C++ standard library is not in the reference yet ([headers], [cpp.include]/4)",
+                    files[files.n - 1].shown.n, files[files.n - 1].shown.p, hash.line, name.n, name.p, name.n, name.p);
+      return fail("#include: file '%.*s' not found", name.n, name.p);
+    }
     if (once.find(f.path)) return true;
     if (files.n >= cfg.maxDepth) return fail("#include nested too deeply");
     Str src;
     if (!readFile(f.path, src)) return fail("cannot read '%.*s'", f.path.n, f.path.p);
-    return processFile(f.shown, f.path, f.dirIdx, src);
+    return processFile(f.shown, f.path, f.dirIdx, src, f.origin);
   }
   return fail("invalid preprocessing directive #%.*s", w.n, w.p);
 }
 
 // Phase 4 of one file. Text lines accumulate so that a macro invocation can span lines
 // ([cpp.replace.general]/13); a directive or the end of the file ends the run.
-bool PP::processFile(Str shown, Str path, u32 dirIdx, Str src) {
+bool PP::processFile(Str shown, Str path, u32 dirIdx, Str src, Origin origin) {
   LexResult lr = lex(d, src, arena);
   if (!lr.ok) {
     free(lr.tokens.p);
     return fail("%.*s: line %u: %s", shown.n, shown.p, lr.errorLine, lr.error);
   }
-  files.push(FileCtx{shown, path, dirIdx, frames.n});
+  for (u32 k = 0; k < lr.tokens.n; k++) lr.tokens[k].origin = origin;
+  files.push(FileCtx{shown, path, dirIdx, frames.n, origin});
   Toks pending;
   const Toks& ts = lr.tokens;
   bool good = true;
@@ -1561,14 +1601,21 @@ bool PP::processFile(Str shown, Str path, u32 dirIdx, Str src) {
 
 }  // namespace
 
-Result preprocess(const Config& cfg, const char* predef, const char* path, Arena& arena) {
+void forMode(Config& cfg, bool phase7, Str lib) {
+  if (!phase7) return;
+  cfg.implFrom = cfg.dirs.n;
+  cfg.dirs.push(lib);
+  cfg.libraryStop = true;
+}
+
+Result preprocess(const Config& cfg, const char* predef, const char* path, Arena& arena, Origin origin) {
   Result r;
   PP pp(cfg, arena);
   bool good = true;
   if (predef) {
     Str src;
     good = pp.readFile(Str(predef), src) || pp.fail("cannot read '%s'", predef);
-    if (good) good = pp.processFile(Str("<predefined>"), Str("<predefined>"), 0, src);
+    if (good) good = pp.processFile(Str("<predefined>"), Str("<predefined>"), 0, src, Origin::Main);
     pp.out.n = 0;
     pp.afterPragma = false;
   }
@@ -1577,7 +1624,7 @@ Result preprocess(const Config& cfg, const char* predef, const char* path, Arena
     Str p(path);
     good = pp.readFile(p, src) || pp.fail("cannot read '%s'", path);
     if (!pp.resolve(p, canonical)) canonical = p;
-    if (good) good = pp.processFile(p, canonical, 0, src);
+    if (good) good = pp.processFile(p, canonical, 0, src, origin);
   }
   r.ok = good;
   if (!good) r.error = arena.copy(pp.err, static_cast<u32>(strlen(pp.err) + 1)).p;

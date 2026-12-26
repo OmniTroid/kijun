@@ -92,6 +92,7 @@ def expr (o : Seq) : Nat → TExpr → TExpr
     | .upcast c n a => .upcast c n (go a)
     | .downcast c n a => .downcast c n (go a)
     | .dynCast c t a => .dynCast c t (go a)
+    | .dynCastRef c t a => .dynCastRef c t (go a)
     | .memPtrConv c n a => .memPtrConv c n (go a)
     | .memPtrCast c n a => .memPtrCast c n (go a)
     | .asBase a => .asBase (go a)
@@ -139,13 +140,16 @@ def program (p : Policy) (prog : Program) : Program :=
       { f with body := f.body.map (stmt o 1000000), vbody := f.vbody.map (stmt o 1000000), inits := inits o f.inits,
                vinits := inits o f.vinits,
                paramsAtEnd := f.params.map fun (_, t) => paramAtEnd p prog t,
-               -- [except.spec]/4, /8: a destructor's exception specification is non-throwing; where the
+               -- [except.spec]/4, /8: a destructor's exception specification is non-throwing, and that of a
+               -- function declared `noexcept` (/2; only the implementation's headers have one); where the
                -- search for a handler leaves its body, the policy says whether its own automatic objects
                -- are destroyed before std::terminate ([except.handle]/7, [except.terminate]/2)
-               nothrow := if ((prog.functions.get? f.fn).map Lookup.Fun.nonThrowing).getD false
+               nothrow := if ((prog.functions.get? f.fn).map Lookup.Fun.nonThrowing).getD false || prog.nothrowFns.contains f.fn
                  then some p.terminateUnwind.own else none }
     -- [except.handle]/8, [except.terminate]/2: whether the stack is unwound when no handler is found
     unwindUncaught := p.terminateUnwind.uncaught
+    -- the exception a failed dynamic_cast to a reference type throws, elaborated at the end ([expr.dynamic.cast]/10)
+    badCast := prog.badCast.map (expr o 1000000)
     -- [intro.execution]/16: a constant initializer is evaluated as a core constant expression
     globals := prog.globals.map fun g => { g with inits := inits (if g.constant then .written else o) g.inits } }
 

@@ -36,6 +36,9 @@ structure Opts where
   /-- How often an implicit assignment assigns a virtual base class subobject (`Cxx.Policy`): `each` or `once`. -/
   vbaseAssign : String := "each"
   terminateUnwind : String := "itanium"
+  /-- The directory of the implementation's headers (component 12); by default `lib/include` of the
+  repository, found from the executable's location (`formal/.lake/build/bin/kijunref`). -/
+  lib : Option String := none
   file : Option String := none
 
 def parseArgs : List String → Opts → Except String Opts
@@ -47,6 +50,7 @@ def parseArgs : List String → Opts → Except String Opts
   | "--order" :: n :: r, o => parseArgs r { o with order := n }
   | "--vbase-assign" :: n :: r, o => parseArgs r { o with vbaseAssign := n }
   | "--terminate-unwind" :: n :: r, o => parseArgs r { o with terminateUnwind := n }
+  | "--lib-include" :: d :: r, o => parseArgs r { o with lib := some d }
   | a :: r, o =>
     if a.startsWith "-" then .error s!"unknown option {a}"
     else if o.file.isSome then .error "more than one input file"
@@ -58,6 +62,7 @@ def usage : String :=
   "              [--vbase-assign each|once] (run: how often an implicit assignment assigns a virtual base)\n" ++
   "              [--terminate-unwind itanium|full] (run: how far the stack is unwound before std::terminate)\n" ++
   "              (events: the event log of phase 7, one event a line, then the functions)\n" ++
+  "              [--lib-include dir] (run, events: the implementation's headers; by default lib/include beside formal/)\n" ++
   "              [-I dir]... [--predef file] [--answers file] FILE"
 
 def statusText : Cxx.Status → String
@@ -180,13 +185,30 @@ def main (args : List String) : IO UInt32 := do
             | ["absent", k] => absent := k :: absent
             | [k, v] => answers := answers.insert k v
             | _ => pure ()
-        let cfg : Config := { dialect := dialect, dirs := o.dirs, answers := answers, absent := absent }
+        -- the phase-7 modes search the implementation's headers last (`Config.forMode`)
+        let phase7 := mode == "run" || mode == "events"
+        let lib ← match o.lib with
+          | some d => pure d
+          | none => do
+            let app ← IO.appPath
+            let root := ((((app.parent.bind (·.parent)).bind (·.parent)).bind (·.parent)).bind (·.parent)).getD "."
+            pure (root / "lib" / "include").toString
+        let cfg : Config := Config.forMode { dialect := dialect, dirs := o.dirs, answers := answers, absent := absent } phase7 lib
+        -- the library's unit of <typeinfo> (component 12), preprocessed on its own, with the implementation's
+        -- headers only: added to a translation unit whose dynamic_cast to a reference type needs
+        -- std::bad_cast and which has not included it (`translateWithLog`)
+        let libTokens : List Cxx.Lex.Token ← if !phase7 then pure [] else do
+          let lcfg := Config.forMode { dialect := dialect, answers := answers, absent := absent } true lib
+          let lpath := lib ++ "/typeinfo"
+          match ← preprocess ioFS lcfg prelude lpath lpath .impl with
+          | .ok lr => pure ((Cxx.Lex.convert Cxx.Target.lp64 dialect lr.tokens).toOption.getD [])
+          | .error _ => pure []
         match ← preprocess ioFS cfg prelude path path with
         | .ok r =>
           if mode == "events" then
             -- the event log of phase 7 (`Sema/Lookup.lean`), one event a line
             let t := Cxx.Target.lp64
-            match (do Cxx.translateWithLog t dialect (← Cxx.Lex.convert t dialect r.tokens) { order := order, vbaseAssign := vbaseAssign, terminateUnwind := terminateUnwind }) with
+            match (do Cxx.translateWithLog t dialect (← Cxx.Lex.convert t dialect r.tokens) { order := order, vbaseAssign := vbaseAssign, terminateUnwind := terminateUnwind } libTokens) with
             | .error e =>
               if Cxx.isNotYet e then IO.eprintln s!"not in the reference yet: {e}"; return 4
               else IO.eprintln s!"ill-formed: {e}"; return 1
@@ -198,7 +220,7 @@ def main (args : List String) : IO UInt32 := do
             let t := Cxx.Target.lp64
             let result : Except String Cxx.Eval.Result := do
               let ts ← Cxx.Lex.convert t dialect r.tokens
-              let prog ← Cxx.translate t dialect ts { order := order, vbaseAssign := vbaseAssign, terminateUnwind := terminateUnwind }
+              let prog ← Cxx.translate t dialect ts { order := order, vbaseAssign := vbaseAssign, terminateUnwind := terminateUnwind } libTokens
               pure (Cxx.Eval.run t prog)
             -- the program's output goes to stdout, the outcome line to stderr
             match result with
@@ -233,5 +255,8 @@ def main (args : List String) : IO UInt32 := do
           for w in r.warnings do IO.eprintln s!"warning: {w}"
           IO.print (if mode == "pp-full" then renderFull r.tokens else render r.tokens (mode == "pp-tokens"))
           return 0
-        | .error e => IO.eprintln s!"error: {e}"; return 1
+        | .error e =>
+          -- a header of the standard library the implementation does not provide yet
+          if phase7 && Cxx.isNotYet e then IO.eprintln s!"not in the reference yet: {e}"; return 4
+          else IO.eprintln s!"error: {e}"; return 1
   | [] => IO.eprintln usage; return 2

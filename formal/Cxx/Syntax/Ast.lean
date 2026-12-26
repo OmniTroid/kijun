@@ -492,6 +492,9 @@ structure ClassDef where
   inherits : List InheritCtors := []
   /-- Its using-declarators naming `operator=`, in order (`AssignUsing`). -/
   assignUsings : List AssignUsing := []
+  /-- Defined in a header of the implementation (`PP.Origin.impl`, component 12): its member functions,
+the implicitly declared ones included, are the library's (`Env.implFun`). -/
+  impl : Bool := false
 
 /-- A nested type defined in a member-specification ([class.mem.general]/4): a class, or an
 enumeration with the access of its member-declaration. -/
@@ -542,6 +545,9 @@ structure MethodDef where
   pure : Bool := false
   override : Bool := false
   final : Bool := false
+  /-- Declared with the noexcept-specifier `noexcept` ([except.spec]/1, /2): only in a header of the
+  implementation (`Parse.implNoexcept`). -/
+  noexcept : Bool := false
   /-- Its place in the member-specification: the numbers of data members (static ones and unnamed
   bit-fields included) and of nested classes and enumerations declared before it, by which semantic
   analysis reaches its point of declaration among them ([basic.scope.pdecl]/1). -/

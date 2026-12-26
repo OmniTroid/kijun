@@ -207,3 +207,44 @@ theorem constInit_done (t : Target) (L : Layouts) (consts : Consts) (fuel : Nat)
   simp [constInit]
 
 end Cxx.Elab
+
+/-! The exception a failed `dynamic_cast` to a reference type throws ([expr.dynamic.cast]/10,
+`Program.badCast`): an exception object of the implementation's `std::bad_cast`, whose class
+`finish` puts in `Program.excClasses` (`badCast_thrown`), which matches a handler of type
+`std::bad_cast`, by value or by reference (`badCast_matches_self`), and one of type
+`std::exception`, an unambiguous public base class by the table (`badCast_matches_base`). -/
+namespace Cxx
+
+/-- The throw-expression semantic analysis decides for the failure throws an object of its class, which
+`finish` reads among the exceptions the program throws, for the table of the match. -/
+theorem badCast_thrown (bc : Lookup.ClassId) (init : TExpr) (n : Nat) :
+    Ty.classT bc ∈ (TExpr.throwE (.classT bc) init).throws (n + 1) := by
+  simp [TExpr.throws]
+
+namespace Catch
+open Cxx.Lookup (ClassId)
+
+/-- A handler of type `std::bad_cast`, `std::bad_cast&` or `const std::bad_cast&` matches it. -/
+theorem badCast_matches_self (tables : ClassId → Option ExcClass) (bc : ClassId) (c : Bool) :
+    matchConv tables (.classT bc) (.classT bc) = some .same ∧
+    matchConv tables (.ref c (.classT bc)) (.classT bc) = some .same :=
+  ⟨matchConv_same tables _ (fun _ _ h => by cases h), matchConv_ref_same tables c _⟩
+
+/-- A handler of type `std::exception`, `std::exception&` or `const std::exception&` matches it when the
+table of `std::bad_cast` lists `std::exception` as an unambiguous public base class, as `finish` writes it
+for a class with one public subobject of it ([class.member.lookup]/10, [except.handle]/3): through its
+base class subobject. -/
+theorem badCast_matches_base (tables : ClassId → Option ExcClass) (bc ex : ClassId) (c : Bool)
+    (e : ExcClass) (p : List Nat) (hne : ex ≠ bc) (ht : tables bc = some e)
+    (hb : e.bases.find? (·.1 == ex) = some (ex, p)) :
+    matchConv tables (.classT ex) (.classT bc) = some (.base p) ∧
+    matchConv tables (.ref c (.classT ex)) (.classT bc) = some (.base p) := by
+  have hbase : baseOf tables bc ex = some p := by simp [baseOf, ht, hb]
+  have hne' : (Ty.classT ex == Ty.classT bc) = false := by simp [hne]
+  constructor
+  · rw [matchConv_class tables ex bc hne, hbase]; rfl
+  · simp only [matchConv, hne']
+    simp [hbase]
+
+end Catch
+end Cxx

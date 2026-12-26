@@ -1,4 +1,6 @@
+#include <limits.h>
 #include <pthread.h>
+#include <unistd.h>
 
 #include "lang/lang.h"
 #include "lang/entities.h"
@@ -65,6 +67,33 @@ static bool readAnswers(const char* path, pp::Config& cfg, Arena& arena) {
   return true;
 }
 
+// The directory of the implementation's headers (component 12) by default: lib/include of the
+// repository, found from the executable's location (build/kijun), as kijunref finds it from its own.
+static const char* defaultLib(const char* argv0, Arena& arena) {
+  static char buf[PATH_MAX], real[PATH_MAX];
+  bool found = false;
+  if (strchr(argv0, '/')) found = realpath(argv0, real) != nullptr;
+  if (!found) {
+    ssize_t n = readlink("/proc/self/exe", buf, sizeof buf - 1);
+    if (n > 0) {
+      buf[n] = 0;
+      found = realpath(buf, real) != nullptr;
+    }
+  }
+  if (!found) return "lib/include";
+  // up from build/kijun to the repository
+  for (int k = 0; k < 2; k++) {
+    char* slash = strrchr(real, '/');
+    if (!slash) return "lib/include";
+    *slash = 0;
+  }
+  Str dir(real);
+  char* p = arena.alloc(dir.n + 13);
+  memcpy(p, dir.p, dir.n);
+  memcpy(p + dir.n, "/lib/include", 13);
+  return p;
+}
+
 static void print(const Vec<pp::Token>& ts, bool full) {
   for (u32 i = 0; i < ts.n; i++) {
     const pp::Token& t = ts[i];
@@ -79,6 +108,7 @@ struct RunJob {
   const Dialect* dialect;
   const Policy* policy;
   const Vec<lex::Token>* tokens;
+  const Vec<lex::Token>* lib;   // the library's unit of <typeinfo> (component 12)
   bool events;       // print the event log instead of running the program
   bool checkReuse;   // check each reuse of a classification (lookup.h)
   int status;
@@ -95,7 +125,7 @@ static void* runJob(void* p) {
   lang::LookupOptions opts;
   opts.check = &check;
   opts.events = job->events ? stdout : nullptr;
-  bool ok = lang::translate(*job->target, *job->dialect, *job->policy, *job->tokens, types, ast, prog, diag, &opts);
+  bool ok = lang::translate(*job->target, *job->dialect, *job->policy, *job->tokens, types, ast, prog, diag, &opts, job->lib);
   // --check-reuse: how often a remembered classification was asked for again, and whether each
   // one that was still valid gave the same answer
   if (check.on)
@@ -235,6 +265,7 @@ int main(int argc, char** argv) {
   const char* mode = argc > 1 ? argv[1] : "";
   const char* path = nullptr;
   const char* predef = nullptr;
+  const char* lib = nullptr;
   Policy policy;
   bool lexMode = strcmp(mode, "lex") == 0 || strcmp(mode, "lex-full") == 0;
   bool eventsMode = strcmp(mode, "events") == 0;
@@ -249,6 +280,8 @@ int main(int argc, char** argv) {
     if (strcmp(a, "--dialect") == 0 && more) bad = !dialectByName(argv[++i], cfg.dialect);
     else if (strcmp(a, "-I") == 0 && more) cfg.dirs.push(Str(argv[++i]));
     else if (strcmp(a, "--predef") == 0 && more) predef = argv[++i];
+    // the directory of the implementation's headers (component 12)
+    else if (strcmp(a, "--lib-include") == 0 && more) lib = argv[++i];
     // the order of the evaluations the draft leaves open (formal/Cxx/Policy.lean)
     else if (strcmp(a, "--order") == 0 && more) {
       const char* o = argv[++i];
@@ -282,6 +315,7 @@ int main(int argc, char** argv) {
             "           [--vbase-assign each|once] (run: how often an implicit assignment assigns a virtual base)\n"
             "           [--terminate-unwind itanium|full] (run: how far the stack is unwound before std::terminate)\n"
             "           (events: the event log of phase 7, one event a line, then the functions)\n"
+            "           [--lib-include dir] (run, events: the implementation's headers; by default lib/include beside build/)\n"
             "           [--check-reuse] (run, events: check each reuse of a name's classification)\n"
             "           [-I dir]... [--predef file] [--answers file] FILE\n");
     return 2;
@@ -301,8 +335,16 @@ int main(int argc, char** argv) {
     print(r.tokens, full);
     return 0;
   }
+  // the phase-7 modes search the implementation's headers last (pp::forMode)
+  if (!lib) lib = defaultLib(argv[0], arena);
+  pp::forMode(cfg, runMode, Str(lib));
   pp::Result r = pp::preprocess(cfg, predef, path, arena);
   if (!r.ok) {
+    // a header of the standard library the implementation does not provide yet
+    if (runMode && lang::isNotYet(r.error)) {
+      fprintf(stderr, "not in the reference yet: %s\n", r.error);
+      return 4;
+    }
     fprintf(stderr, "error: %s\n", r.error);
     return 1;
   }
@@ -318,12 +360,31 @@ int main(int argc, char** argv) {
       return notYet ? 4 : 1;
     }
     if (runMode) {
+      // the library's unit of <typeinfo> (component 12), preprocessed on its own, with the implementation's
+      // headers only: added to a translation unit whose dynamic_cast to a reference type needs
+      // std::bad_cast and which has not included it (translateWithLog in Translate.lean)
+      static lex::Tokens libTs;
+      {
+        pp::Config lcfg;
+        lcfg.dialect = cfg.dialect;
+        lcfg.answers = cfg.answers;
+        lcfg.absent = cfg.absent;
+        pp::forMode(lcfg, true, Str(lib));
+        Str dir(lib);
+        char* lpath = arena.alloc(dir.n + 10);
+        memcpy(lpath, dir.p, dir.n);
+        memcpy(lpath + dir.n, "/typeinfo", 10);
+        pp::Result lr = pp::preprocess(lcfg, predef, lpath, arena, pp::Origin::Impl);
+        if (lr.ok) lex::convert(target, cfg.dialect, lr.tokens, arena, libTs);
+        if (!lr.ok || !libTs.ok) libTs.tokens.n = 0;
+      }
       // phase 7 and execution in the abstract machine
       static RunJob job;
       job.target = &target;
       job.dialect = &cfg.dialect;
       job.policy = &policy;
       job.tokens = &ts.tokens;
+      job.lib = &libTs.tokens;
       job.events = eventsMode;
       job.checkReuse = checkReuse;
       // deep recursion is bounded by the machine's own limits, not the host stack

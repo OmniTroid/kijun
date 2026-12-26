@@ -16,6 +16,8 @@ structure FileCtx where
   path : String           -- canonical path
   dirIdx : Nat
   frameDepth : Nat
+  /-- Whose file it is (`Origin`): every token lexed from it has this origin. -/
+  origin : Origin := .main
 
 /-- Access to source files, abstract so that the semantics stays pure. `resolve` gives
 the canonical path of an existing regular file. -/
@@ -26,6 +28,13 @@ structure FS (m : Type → Type) where
 structure Config where
   dialect : Dialect := Dialect.standard
   dirs : List String := []                      -- search list for `<...>`, in order
+  /-- The position in `dirs` from which on its directories are the implementation's headers
+  (`lib/include`, component 12); `none` in the preprocessor modes, whose search list is `-I`'s only. -/
+  implFrom : Option Nat := none
+  /-- Whether an angled `#include` of a header of the standard library ([headers],
+  [support.c.headers.general]) that the search does not find stops as not in the reference yet (the
+  phase-7 modes) rather than as a header not found ([cpp.include]/6). -/
+  libraryStop : Bool := false
   answers : Std.HashMap String String := {}     -- feature-test answers (inputs)
   absent : List String := []                    -- built-in names not provided (input)
   limit : Nat := 4000000                        -- policy: macro replacement step limit
@@ -56,6 +65,32 @@ def splitLines : List Token → List Token → List (List Token) → List (List 
   | t :: rest, cur, acc =>
     if t.nl && !cur.isEmpty then splitLines rest [t] (cur.reverse :: acc)
     else splitLines rest (t :: cur) acc
+
+/-- The headers of the standard library: the C++ library headers ([headers]/2, table
+"C++ library headers"), the C++ headers for C library facilities ([headers]/3) and the C headers
+([support.c.headers.general]/1). An angled `#include` of one that the search does not find is a header
+the implementation does not provide yet (`Config.libraryStop`), not a program that is ill-formed. -/
+def libraryHeaders : List String :=
+  ["algorithm", "any", "array", "atomic", "barrier", "bit", "bitset", "charconv", "chrono",
+    "compare", "complex", "concepts", "condition_variable", "contracts", "coroutine", "debugging",
+    "deque", "exception", "execution", "expected", "filesystem", "flat_map", "flat_set", "format",
+    "forward_list", "fstream", "functional", "future", "generator", "hazard_pointer", "hive",
+    "initializer_list", "inplace_vector", "iomanip", "ios", "iosfwd", "iostream", "istream",
+    "iterator", "latch", "limits", "linalg", "list", "locale", "map", "mdspan", "memory",
+    "memory_resource", "meta", "mutex", "new", "numbers", "numeric", "optional", "ostream", "print",
+    "queue", "random", "ranges", "ratio", "rcu", "regex", "scoped_allocator", "semaphore", "set",
+    "shared_mutex", "simd", "source_location", "span", "spanstream", "sstream", "stack",
+    "stacktrace", "stdexcept", "stdfloat", "stop_token", "streambuf", "string", "string_view",
+    "syncstream", "system_error", "text_encoding", "thread", "tuple", "type_traits", "typeindex",
+    "typeinfo", "unordered_map", "unordered_set", "utility", "valarray", "variant", "vector",
+    "version",
+    "cassert", "cctype", "cerrno", "cfenv", "cfloat", "cinttypes", "climits", "clocale", "cmath",
+    "csetjmp", "csignal", "cstdarg", "cstddef", "cstdint", "cstdio", "cstdlib", "cstring", "ctime",
+    "cuchar", "cwchar", "cwctype",
+    "assert.h", "complex.h", "ctype.h", "errno.h", "fenv.h", "float.h", "inttypes.h", "iso646.h",
+    "limits.h", "locale.h", "math.h", "setjmp.h", "signal.h", "stdalign.h", "stdarg.h",
+    "stdatomic.h", "stdbit.h", "stdbool.h", "stdckdint.h", "stddef.h", "stdint.h", "stdio.h",
+    "stdlib.h", "string.h", "tgmath.h", "time.h", "uchar.h", "wchar.h", "wctype.h"]
 
 def reserved : List String :=
   ["defined", "__VA_ARGS__", "__VA_OPT__", "__has_include", "__has_embed", "__has_cpp_attribute"]
@@ -255,32 +290,48 @@ def headerOf (env : Env) (limit : Nat) (ts : List Token) : Except Err (String ×
 section
 variable {m : Type → Type} [Monad m]
 
-/-- Search for a header, [cpp.include]/2 and /3. Returns the name to show, the
-canonical path and the position in the search list. -/
-def searchDirs (fs : FS m) (name : String) : List (String × Nat) → m (Option (String × String × Nat))
+/-- Search for a header, [cpp.include]/1, /2, /4, /5. Returns the name to show, the
+canonical path, the position in the search list and the origin of what it found. -/
+def searchDirs (fs : FS m) (name : String) : List (String × Nat × Origin) → m (Option (String × String × Nat × Origin))
   | [] => pure none
-  | (d, i) :: rest => do
+  | (d, i, o) :: rest => do
     let cand := d ++ "/" ++ name
     match ← fs.resolve cand with
-    | some p => pure (some (cand, p, i))
+    | some p => pure (some (cand, p, i, o))
     | none => searchDirs fs name rest
 
+/-- The search list with each directory's origin: the implementation's from `implFrom` on, the
+program's before it. -/
+def Config.indexed (cfg : Config) : List (String × Nat × Origin) :=
+  (cfg.dirs.zip (List.range cfg.dirs.length)).map fun (d, i) =>
+    (d, i, if cfg.implFrom.any (· ≤ i) then .impl else .program)
+
+/-- The configuration of phases 1 to 4 for a mode (component 12, a policy entry: the search list is
+implementation-defined, [cpp.include]/1). In the phase-7 modes (`run`, `events`) the directory of the
+implementation's headers, `lib`, comes at the end of the angled search list, after every `-I`
+directory, and a header of the standard library it does not provide stops as not in the reference yet;
+the preprocessor modes keep the list they are given (`Formal/Lookup.lean`: `forMode_pp`). -/
+def Config.forMode (cfg : Config) (phase7 : Bool) (lib : String) : Config :=
+  if phase7 then { cfg with dirs := cfg.dirs ++ [lib], implFrom := some cfg.dirs.length, libraryStop := true }
+  else cfg
+
 def findHeader (fs : FS m) (cfg : Config) (st : State) (name : String) (angled next : Bool) :
-    m (Option (String × String × Nat)) := do
-  let indexed := cfg.dirs.zip (List.range cfg.dirs.length)
+    m (Option (String × String × Nat × Origin)) := do
+  let indexed := cfg.indexed
   let cur := st.files.head?
   if name.startsWith "/" then
     match ← fs.resolve name with
-    | some p => pure (some (name, p, 0))
+    | some p => pure (some (name, p, 0, .program))
     | none => pure none
   else if next then
     -- extension: #include_next continues after the directory of the current file
     let from' := match cur with | some f => f.dirIdx + 1 | none => 0
-    searchDirs fs name (indexed.filter (·.2 ≥ from'))
+    searchDirs fs name (indexed.filter (·.2.1 ≥ from'))
   else
-    let own : List (String × Nat) :=
+    -- a file beside the including file is of its origin, the main file's the program's
+    let own : List (String × Nat × Origin) :=
       match angled, cur with
-      | false, some f => [(dirOf f.shown, f.dirIdx)]
+      | false, some f => [(dirOf f.shown, f.dirIdx, if f.origin == .impl then .impl else .program)]
       | _, _ => []
     searchDirs fs name (own ++ indexed)
 
@@ -331,7 +382,7 @@ def evalCondition (fs : FS m) (cfg : Config) (st : State) (ts : List Token) : m 
 /-- What the driver must do after a directive. -/
 inductive Action where
   | none
-  | include (shown path : String) (dirIdx : Nat)
+  | include (shown path : String) (dirIdx : Nat) (origin : Origin)
 
 /-- [cpp.pragma.op]: destringize the argument of `_Pragma`. -/
 def destringize (s : String) : String :=
@@ -478,10 +529,18 @@ def directive (fs : FS m) (cfg : Config) (st : State) (hash : Token) (ts : List 
             | .error e => err e
             | .ok (name, angled) => do
               match ← findHeader fs cfg st name angled (other == "include_next") with
-              | some (shown, path, idx) => pure (.ok (st, .include shown path idx))
-              | none => err s!"#{other}: file '{name}' not found"
+              | some (shown, path, idx, o) => pure (.ok (st, .include shown path idx o))
+              | none =>
+                -- a header of the standard library the implementation does not provide yet (component 12)
+                if cfg.libraryStop && angled && other == "include" && libraryHeaders.contains name then
+                  err s!"#include <{name}>: the header <{name}> of the C++ standard library is not in the reference yet ([headers], [cpp.include]/4)"
+                else err s!"#{other}: file '{name}' not found"
           | "embed" | "import" | "module" | "export" => err s!"#{other} is not in the reference yet"
           | _ => err s!"invalid preprocessing directive #{other}"
+
+/-- The tokens lexed from a file of origin `o`. -/
+def withOrigin (o : Origin) (ts : List Token) : List Token :=
+  if o == .main then ts else ts.map fun t => { t with origin := o }
 
 def isDirective : List Token → Bool
   | t :: _ => t.nl && t.isHash
@@ -554,7 +613,7 @@ def run (fs : FS m) (cfg : Config) (fuel : Nat) (items : List Work) (st : State)
             match ← directive fs cfg st hash body with
             | .error e => pure (.error e)
             | .ok (st, .none) => run fs cfg fuel rest st []
-            | .ok (st, .include shown path idx) =>
+            | .ok (st, .include shown path idx o) =>
               if st.once.contains path then run fs cfg fuel rest st []
               else if st.files.length ≥ cfg.maxDepth then pure (.error "#include nested too deeply")
               else
@@ -564,8 +623,8 @@ def run (fs : FS m) (cfg : Config) (fuel : Nat) (items : List Work) (st : State)
                   match lex cfg.dialect src with
                   | .error e => pure (.error s!"{shown}: {e}")
                   | .ok ts =>
-                    let ctx : FileCtx := { shown := shown, path := path, dirIdx := idx, frameDepth := st.frames.length }
-                    let lines := (splitLines ts [] []).map Work.line
+                    let ctx : FileCtx := { shown := shown, path := path, dirIdx := idx, frameDepth := st.frames.length, origin := o }
+                    let lines := (splitLines (withOrigin o ts) [] []).map Work.line
                     run fs cfg fuel (lines ++ .pop :: rest) { st with files := ctx :: st.files } []
           | [] => run fs cfg fuel rest st []
       else if st.active then run fs cfg fuel rest st (l :: pendingRev)
@@ -577,14 +636,14 @@ structure Result where
 
 /-- Phases 1 to 4. `prelude` is processed first for its macro definitions (the
 predefined macros are an input, DESIGN.md component 2); its text output is dropped. -/
-def preprocess (fs : FS m) (cfg : Config) (prelude : Option String) (shown path : String) :
+def preprocess (fs : FS m) (cfg : Config) (prelude : Option String) (shown path : String) (origin : Origin := .main) :
     m (Except Err Result) := do
   let load (st : State) (shown path src : String) : m (Except Err State) :=
     match lex cfg.dialect src with
     | .error e => pure (.error s!"{shown}: {e}")
     | .ok ts =>
-      let ctx : FileCtx := { shown := shown, path := path, dirIdx := 0, frameDepth := 0 }
-      run fs cfg cfg.lineLimit ((splitLines ts [] []).map Work.line ++ [.pop])
+      let ctx : FileCtx := { shown := shown, path := path, dirIdx := 0, frameDepth := 0, origin := origin }
+      run fs cfg cfg.lineLimit ((splitLines (withOrigin origin ts) [] []).map Work.line ++ [.pop])
         { st with files := [ctx] } []
   let st0 : Except Err State ←
     match prelude with

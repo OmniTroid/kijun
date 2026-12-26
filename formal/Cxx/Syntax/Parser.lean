@@ -640,8 +640,8 @@ def declSpecs (st : State) (ts : List Token) (ks : List String) (c : Bool) (name
     | { tok := .ident n, .. } :: rest => do checkFound st ts true; .ok ((typeEntry st n).map (·, rest))
     | _ => .ok none
   match _hts : ts with
-  | { tok := .keyword "enum", line := l } :: rest@({ tok := .punct "::", .. } :: { tok := .ident n, .. } :: _)
-  | { tok := .keyword "enum", line := l } :: rest@({ tok := .ident n, .. } :: _) =>
+  | { tok := .keyword "enum", line := l, .. } :: rest@({ tok := .punct "::", .. } :: { tok := .ident n, .. } :: _)
+  | { tok := .keyword "enum", line := l, .. } :: rest@({ tok := .ident n, .. } :: _) =>
     match elabName rest with
     | .error e => .error e
     | .ok (some ((.enumT id, td), rest)) =>
@@ -649,7 +649,7 @@ def declSpecs (st : State) (ts : List Token) (ks : List String) (c : Bool) (name
       else if _h : ks.isEmpty && named.isNone && rest.length < ts.length then declSpecs st rest ks c (some (.enumT id))
       else .error s!"line {l}: invalid combination of type specifiers"
     | .ok _ => .error s!"line {l}: '{n}' does not name an enumeration"
-  | { tok := .keyword k, line := l } :: rest =>
+  | { tok := .keyword k, line := l, .. } :: rest =>
     if k == "struct" || k == "class" || k == "union" then
       -- elaborated-type-specifier: the class-key agrees in kind with a class ([dcl.type.elab]/7):
       -- `union` for a union, `struct` or `class` for another class
@@ -901,8 +901,10 @@ def postfixExpr (st : State) (fuel : Nat) : P Expr := fun ts =>
       let (e, ts) ← expression st fuel ts
       let (_, ts) ← expect ")" ts
       postfixRest st fuel (.cast kind c t e) ts
-    else if isKw "reinterpret_cast" ts || isKw "const_cast" ts || isKw "typeid" ts then
+    else if isKw "reinterpret_cast" ts || isKw "const_cast" ts then
       fail ts "this cast is not in the reference yet"
+    -- [expr.typeid]: it needs the built-in hooks of each type's std::type_info object (component 12)
+    else if isKw "typeid" ts then fail ts "a typeid expression is not in the reference yet"
     else if startsType st ts then do
       -- simple-type-specifier ( expression-list ): function-style cast, [expr.type.conv]
       let ((c, b), ts) ← declSpecs st ts [] false
@@ -1111,7 +1113,7 @@ def arraySuffix (c : Bool) (t : Ty) : List Token → Except Err (Ty × List Toke
   | { tok := .punct "[", .. } :: { tok := .int l, .. } :: { tok := .punct "]", .. } :: rest => do
     let (inner, ts) ← arraySuffix c t rest
     pure (.array c inner l.value, ts)
-  | { tok := .punct "[", line := l } :: _ => .error s!"line {l}: an array bound other than a literal is not in the reference yet"
+  | { tok := .punct "[", line := l, .. } :: _ => .error s!"line {l}: an array bound other than a literal is not in the reference yet"
   | ts => .ok (t, ts)
 
 /-- Whether the tokens begin a ptr-operator ([dcl.decl.general]/4): `*`, `&`, `&&`, or a
@@ -1155,6 +1157,9 @@ def declaratorN (fuel : Nat) (st : State) (c : Bool) (b : Ty) : P (String × Boo
     pure ((n, (match t' with | .array .. => false | _ => c), t', false), ts)
   -- operator-function-id for the assignment operator ([over.oper.general]/1, [over.assign])
   | { tok := .keyword "operator", .. } :: { tok := .punct "=", .. } :: rest => pure (("operator=", c, t, false), rest)
+  -- `operator==`, declared only by the implementation's `type_info` ([type.info]; component 12): a
+  -- member function no expression of the subset calls, `==` on its class stopping (`Env.laterOperator`)
+  | { tok := .keyword "operator", origin := .impl, .. } :: { tok := .punct "==", .. } :: rest => pure (("operator==", c, t, false), rest)
   | { tok := .keyword "operator", .. } :: _ =>
     fail ts "an operator function other than the assignment operator, or a conversion function, is not in the reference yet"
   | { tok := .punct "&&", .. } :: _ => fail ts "an rvalue reference is not in the reference yet"
@@ -1491,11 +1496,11 @@ def cvQualifiers (ts : List Token) (member : Bool := false) : Except Err (Bool �
   let (c, ts) := if isKw "const" ts then (true, ts.drop 1) else (false, ts)
   let (rq, ts) := if isPunct "&" ts then (some false, ts.drop 1) else if isPunct "&&" ts then (some true, ts.drop 1) else (none, ts)
   match ts with
-  | { tok := .keyword k, .. } :: _ =>
+  | { tok := .keyword k, origin := o, .. } :: _ =>
     -- [dcl.fct]/1: the cv-qualifier-seq comes before the ref-qualifier
     if rq.isSome && (k == "const" || k == "volatile") then fail ts "a cv-qualifier after the ref-qualifier"
-    -- [except.spec]/1
-    else if k == "noexcept" then fail ts "a noexcept-specifier is not in the reference yet"
+    -- [except.spec]/1; only the implementation's headers have one (`implNoexcept`)
+    else if k == "noexcept" && (o != .impl || isPunct "(" (ts.drop 1)) then fail ts "a noexcept-specifier is not in the reference yet"
     else if ["volatile", "throw", "const"].contains k then fail ts s!"'{k}' after a function declarator is not in the reference yet"
     else .ok (c, rq, ts)
   | { tok := .punct p, .. } :: _ =>
@@ -1510,6 +1515,15 @@ def cvQualifiers (ts : List Token) (member : Bool := false) : Except Err (Bool �
     if (n == "override" || n == "final") && !member then fail ts "a virt-specifier outside the first declaration of a virtual member function"
     else .ok (c, rq, ts)
   | _ => .ok (c, rq, ts)
+
+/-- The noexcept-specifier `noexcept`, without a constant-expression, of a member function declared in a
+header of the implementation ([except.spec]/1, /2: `noexcept(true)`, a non-throwing exception
+specification), which its token's origin says (`PP.Origin.impl`, component 12): programs have no
+noexcept-specifier in the subset yet. -/
+def implNoexcept (ts : List Token) : Bool × List Token :=
+  match ts with
+  | { tok := .keyword "noexcept", origin := .impl, .. } :: rest => if isPunct "(" rest then (false, ts) else (true, rest)
+  | _ => (false, ts)
 
 /-- The virt-specifier-seq after a member function declarator ([class.mem.general]/1): `override`
 and `final`, each at most once (/19). -/
@@ -1559,7 +1573,7 @@ def ctorTokens (fuel : Nat) (acc : List Token) : List Token → Except Err (List
       | { tok := .punct "{", .. } :: _ => do
         let (body, rest) ← balanced 0 [] ts
         pure (acc ++ body, rest)
-      | sep :: { tok := .ident n, line := l } :: rest =>
+      | sep :: { tok := .ident n, line := l, .. } :: rest =>
         if isPunct ":" [sep] || isPunct "," [sep] then do
           -- a qualified mem-initializer-id, a class-or-decltype ([class.base.init]/1)
           let rec qual : Nat → List Token → List Token × List Token
@@ -1574,7 +1588,7 @@ def ctorTokens (fuel : Nat) (acc : List Token) : List Token → Except Err (List
           let (g, rest) ← (if isPunct "(" rest then group "(" ")" 0 [] rest
             else if isPunct "{" rest then group "{" "}" 0 [] rest
             else fail rest "expected '(' or '{' after a mem-initializer-id")
-          ctorTokens fuel (acc ++ [sep, { tok := .ident n, line := l }] ++ q ++ g) rest
+          ctorTokens fuel (acc ++ [sep, { tok := .ident n, line := l, .. }] ++ q ++ g) rest
         else fail ts "expected a function body"
       | _ => fail ts "expected a function body"
 
@@ -1651,6 +1665,7 @@ def memberDeclarators (st : State) (cid : Lookup.ClassId) (fuel : Nat) (c : Bool
       if virt && n == "operator=" then fail ts "a virtual assignment operator is not in the reference yet" else
       let ((ps, st, psc), ts) ← paramClause st false (ts.drop 1)
       let (cq, rq, ts) ← cvQualifiers ts true
+      let (nx, ts) := implNoexcept ts
       -- member-declarator: declarator virt-specifier-seq? pure-specifier? ([class.mem.general]/1);
       -- whether the function is virtual, which they need (/17, /19), is decided with the class
       let (ovr, fin, ts) ← virtSpecifiers ts
@@ -1666,7 +1681,7 @@ def memberDeclarators (st : State) (cid : Lookup.ClassId) (fuel : Nat) (c : Bool
         else (false, false, ts)
       let m : MethodDef := { name := n, ret := t, params := ps, const := cq, access := acc, body := none, line := line,
                              deleted := del, defaulted := dft, static := stc, refQual := rq, id := some st.len,
-                             virt := virt, pure := isPure, override := ovr, final := fin,
+                             virt := virt, pure := isPure, override := ovr, final := fin, noexcept := nx,
                              place := (out.data.length, out.nested.length) }
       -- a member function's event, for [namespace.udecl]/8 (`State.memberFns`)
       let st := { st.declareMember cid acc n .nonType with memberFns := ⟨st.len⟩ :: st.memberFns }
@@ -1916,8 +1931,9 @@ def memberSpec (st : State) (cls : String) (cid : Lookup.ClassId) (fuel : Nat) (
         -- a constructor: its declarator-id is the injected-class-name ([class.ctor.general]/1)
         let line := lineOf ts'
         let ((ps, st, psc), ts) ← paramClause st false (ts'.drop 2)
+        let (nx, ts) := implNoexcept ts
         let m : MethodDef := { name := cls, ret := .basic .void, params := ps, const := false, access := acc,
-                               body := none, line := line, ctor := true, explicit := explicit,
+                               body := none, line := line, ctor := true, explicit := explicit, noexcept := nx,
                                place := (out.data.length, out.nested.length) }
         if isPunct "=" ts && isKw "default" (ts.drop 1) then do
           let (_, ts) ← expect ";" (ts.drop 2)
@@ -1936,7 +1952,7 @@ def memberSpec (st : State) (cls : String) (cid : Lookup.ClassId) (fuel : Nat) (
       else if isPunct "~" ts then
         -- a prospective destructor ([class.dtor]/1): `~` and the class name, no parameters
         match ts with
-        | _ :: { tok := .ident n, line := l } :: { tok := .punct "(", .. } :: rest => do
+        | _ :: { tok := .ident n, line := l, .. } :: { tok := .punct "(", .. } :: rest => do
           if n != cls then fail ts "the name after '~' is not the class's name"
           else
           let rest := if isKw "void" rest && isPunct ")" (rest.drop 1) then rest.drop 1 else rest
@@ -2008,6 +2024,8 @@ def classSpec (st : State) (enc : Option (Lookup.ClassId × Access)) (fuel : Nat
   let line := lineOf ts
   let isClass := isKw "class" ts
   let isUnion := isKw "union" ts
+  -- defined in a header of the implementation (component 12), as its class-key's origin says
+  let impl := match ts with | t :: _ => t.origin == .impl | [] => false
   let ts := ts.drop 1
   -- a qualified class-head-name: the class or namespace it designates, the name, the class, the rest
   let qualified ← (match ts with
@@ -2111,6 +2129,7 @@ def classSpec (st : State) (enc : Option (Lookup.ClassId × Access)) (fuel : Nat
   let d : ClassDef := { id := id, name := name, isClass := isClass, members := ms.data.map (·.1), methods := ms.methods.map (·.1),
                         line := line, nested := ms.nested, isUnion := isUnion, bases := baseSpec, virtualBases := virtualBases, final := final,
                         done := done, usings := ms.usings, inherits := ms.inherits, assignUsings := ms.assignUsings,
+                        impl := impl,
                         outer := match qualified with
                           | some (.ty (.classT o), _, _, _) => some o
                           | some _ => none
@@ -2531,7 +2550,7 @@ def ctorBody (st : State) (fuel : Nat) (toks : List Token) (endLen : Nat) : Exce
       -- the compound-statement's block scope, in the function parameter scope ([basic.scope.block]/2)
       let (body, inner, rest) ← block st.enterGuarded fuel [] rest
       if rest.length == endLen then pure (([], body), inner) else fail rest "expected the end of the constructor body"
-    | sep :: idt@{ tok := .ident n0, line := l } :: rest0 =>
+    | sep :: idt@{ tok := .ident n0, line := l, .. } :: rest0 =>
       if isPunct ":" [sep] || isPunct "," [sep] then do
         -- [class.base.init]/2: the mem-initializer-id is looked up in the scope of the class, then
         -- in the enclosing scope, not among the parameters; a qualified one is a
@@ -2641,6 +2660,12 @@ def Brace.isLinkage : Brace → Bool
   | .linkage => true
   | .ns _ => false
 
+/-- [namespace.std]/1: whether a namespace-definition of the identifier `n` (a token of origin `o`) in the
+scope `here` stops as not in the reference yet: one of `std` at global scope, but in the implementation's
+headers (component 12; `Formal/Headers.lean`, `stdStop_program`). -/
+def stdStop (n : String) (here : Lookup.ScopeId) (o : PP.Origin) : Bool :=
+  n == "std" && here == ⟨0⟩ && o != .impl
+
 /-- named-, unnamed- and nested-namespace-definition after `namespace`, up to and including `{`
 ([namespace.def.general]), `isInline` if `inline` precedes it (or the identifier, after `::`): the state
 in the scope of the namespace whose body follows. The identifier is looked up by the searches of the
@@ -2673,9 +2698,10 @@ def namespaceDef (st : State) (isInline : Bool) (fuel : Nat) (nested : Bool := f
     | none => pure ((st.introduceUnnamed isInline).1, r)
   | { tok := .punct "[", .. } :: { tok := .punct "[", .. } :: _ =>
     fail ts "an attribute-specifier-seq in a namespace-definition is not in the reference yet"
-  | { tok := .ident n, .. } :: rest => do
-    -- [namespace.std]/1: namespace std is the library's, which the subset does not provide
-    if n == "std" && st.innermost.id == ⟨0⟩ then
+  | { tok := .ident n, origin := o, .. } :: rest => do
+    -- [namespace.std]/1: namespace std is the library's; only the implementation's headers define it
+    -- (component 12), which their tokens' origin says (`PP.Origin`)
+    if stdStop n st.innermost.id o then
       fail ts "a namespace-definition of std is not in the reference yet: std is the library's namespace ([namespace.std]/1)" else
     let here := st.innermost.id
     let f := classify { st := st, lookup := .nominable here } n
@@ -2736,6 +2762,14 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
         -- the namespace-body ends: the scopes of the definition's own scope again
         | .ns outer :: bs => topLevel emit (outer.after st) fuel out bs rest
         | [] => fail ts "unexpected '}'"
+      -- [using.headers]/3: a header of the library is included outside of any declaration (no diagnostic
+      -- is required; the reference gives one): its namespace-definitions are at global scope
+      | { tok := .keyword "namespace", origin := .impl, .. } :: _ =>
+        if inC || st.innermost.id != ⟨0⟩ then
+          fail ts "a header of the standard library is included inside a declaration ([using.headers]/3)"
+        else do
+          let (inner, ts) ← namespaceDef st false 1000 false ts.tail
+          topLevel emit inner fuel out (.ns st :: braces) ts
       | { tok := .keyword "namespace", .. } :: rest =>
         if isNamespaceAlias ts then do
           -- a namespace-alias-definition ([namespace.alias])

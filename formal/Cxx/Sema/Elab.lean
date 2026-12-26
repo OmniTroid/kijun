@@ -254,6 +254,11 @@ inductive TExpr where
   program's tables of the polymorphic classes (`Program.dynClasses`, `DynCast.cast`), the most derived
   object for `void`, else the result of the check or the null pointer value. -/
   | dynCast : ClassId → Option ClassId → TExpr → TExpr
+  /-- `dynamic_cast` of an lvalue of the polymorphic class `cls` to an lvalue reference to class `c`
+  ([expr.dynamic.cast]/2, /7 to /10), on the address of the operand: the address of the result of the
+  run-time check `dynCast` makes on it, which is never the null pointer value; on failure the
+  exception semantic analysis decided for the program (`Program.badCast`) is thrown (/10). -/
+  | dynCastRef : ClassId → ClassId → TExpr → TExpr
   /-- [conv.mem]/2: a pointer to member of a base class of class `cls`, at the path of base-specifiers
   `p` from it (the unique one, not through a virtual base class), converted to a pointer to member of
   `cls` (`MemPtr.toDerived`); the null member pointer value to the null member pointer value. -/
@@ -519,6 +524,39 @@ structure Program where
   initialization of a non-block variable ([except.handle]/8, [except.terminate]/2; the policy's
   `terminateUnwind`). -/
   unwindUncaught : Bool := false
+  /-- The functions declared with the noexcept-specifier `noexcept`, which only the implementation's
+  headers have (component 12): their exception specification is non-throwing ([except.spec]/1, /2). -/
+  nothrowFns : List Lookup.FunId := []
+  /-- The exception a failed `dynamic_cast` to a reference type throws ([expr.dynamic.cast]/10), if the
+  program has such a cast: the throw-expression `throw std::bad_cast()` of the implementation's
+  `std::bad_cast` (component 12), which semantic analysis elaborates at the end of translation
+  (`Elab.finish`), its class, constructor and destructor decided there, not by the machine. -/
+  badCast : Option TExpr := none
+
+/-- The operands of a typed expression. -/
+def _root_.Cxx.TExpr.kids : TExpr → List TExpr
+  | .load _ a | .decay a | .intConv _ a | .ptrToBool a | .floatConv _ _ a | .fneg _ a | .neg _ a
+  | .bitNot _ a | .logNot a | .deref a | .addr a | .enumConv _ _ a | .temp _ a | .member _ _ a
+  | .fromVoid _ a | .inThis _ a | .activate _ a | .base _ _ a | .upcast _ _ a | .downcast _ _ a | .asBase a
+  | .target a | .memPtrConv _ _ a | .memPtrCast _ _ a | .dynCast _ _ a | .dynCastRef _ _ a | .throwE _ a => [a]
+  | .farith _ _ a b _ | .fcmp _ _ a b _ | .arith _ _ a b _ | .shift _ _ a b | .cmp _ _ a b _ | .ptrAdd _ _ a b _
+  | .index _ _ a b | .ptrDiff a b _ | .ptrCmp _ a b _ | .memPtrCmp _ _ a b _ | .logAnd a b | .logOr a b | .assign _ a b
+  | .comma a b | .memAccess _ a b | .postIncr _ a b => [a, b]
+  | .cond _ a b c | .compound _ a b c => [a, b, c]
+  | .call _ args _ | .ctor _ _ args _ => args
+  | .mcall _ _ o args _ _ _ => o :: args
+  | .build _ inits => inits.map (·.2)
+  | .inherit _ _ args _ _ full sub => args ++ full.map (·.2) ++ sub.map (·.2)
+  | _ => []
+
+/-- Every function a typed expression names in a call, a virtual call's included, a constructor's or an
+inherited constructor's. -/
+def _root_.Cxx.TExpr.callees : Nat → TExpr → List Lookup.FunId
+  | 0, _ => []
+  | fuel + 1, e =>
+    (match e with
+     | .call f _ _ | .mcall _ f _ _ _ _ _ | .ctor _ f _ _ | .inherited _ f | .inherit _ f _ _ _ _ _ => [f]
+     | _ => []) ++ e.kids.flatMap (TExpr.callees fuel)
 
 /-- The definition of function `f`, the one the machine runs when it calls `f`. -/
 def Program.def? (prog : Program) (f : Lookup.FunId) : Option TFun := prog.funs.find? (·.fn == f)
@@ -971,6 +1009,12 @@ structure Env where
   dialect : Dialect := Dialect.standard
   /-- The policy (DESIGN.md, component 1), for the choices semantic analysis records in the tree. -/
   policy : Policy := {}
+  /-- The member functions declared `noexcept` (`MethodDef.noexcept`: only in the implementation's
+  headers), whose exception specification is non-throwing ([except.spec]/1, /2). -/
+  nothrowFns : List Lookup.FunId := []
+  /-- The classes defined in the implementation's headers (`ClassDef.impl`, component 12): their member
+  functions are the library's (`Env.implFun`). -/
+  implClasses : List ClassId := []
   /-- The entities the declarations of the log declare, by the IDs of their events, latest first:
   a name is bound to the declarations its lookup found (`Ref`, MODEL.md 14). -/
   decls : List (Nat × VarInfo) := []
@@ -1111,6 +1155,13 @@ def Env.funName (env : Env) (f : Lookup.FunId) : String :=
   | some (.ctor k _) => clsName k
   | some (.dtor k) => "~" ++ clsName k
   | none => ""
+
+/-- Whether `f` is a function of the implementation's library: a member function, implicitly declared or
+not, of a class its headers define (`Env.implClasses`, component 12). -/
+def Env.implFun (env : Env) (f : Lookup.FunId) : Bool :=
+  match (env.fns.get? f).bind Lookup.Fun.cls? with
+  | some c => env.implClasses.contains c
+  | none => false
 
 /-- Binds the declaration with event `id` to the entity `v`. -/
 def Env.bind (env : Env) (id : Option Nat) (v : VarInfo) : Env :=
@@ -1287,6 +1338,18 @@ structure R where
   bit : Option Nat := none
 
 def err {α : Type} (env : Env) (msg : String) : Except Err α := .error s!"line {env.line}: {msg}"
+
+/-- Whether `e` calls a function of the implementation's library (`Env.implFun`), which the draft makes
+constexpr ([exception], [bad.cast], [bad.typeid]) and the subset does not (component 12). -/
+def Env.callsImpl (env : Env) (e : TExpr) : Bool := (e.callees 100000).any env.implFun
+
+/-- Where the subset finds that `e` is not a constant expression ([expr.const]): if it calls a function
+of the implementation's library, the draft could find that it is one, and its constant evaluation is not
+in the reference yet; otherwise nothing. -/
+def Env.constImpl (env : Env) (e : TExpr) : Except Err Unit :=
+  if env.callsImpl e then
+    err env "the constant evaluation of a function of the implementation's library, constexpr in the draft ([exception], [bad.cast], [bad.typeid]), is not in the reference yet"
+  else pure ()
 
 /-- A using-declarator at namespace or block scope ([namespace.udecl]), whose declarations the parser
 bound its name to: what only semantic analysis can tell of them. /7: through a class, it names only
@@ -1753,7 +1816,8 @@ def Env.layouts (env : Env) : Layouts :=
 def Env.after (outer inner : Env) : Env :=
   { outer with vars := inner.vars, nextTemp := inner.nextTemp, classes := inner.classes, enums := inner.enums,
                methods := inner.methods, defined := inner.defined, staticsDefined := inner.staticsDefined,
-               fns := inner.fns, decls := inner.decls, point := inner.point, staticGlobals := inner.staticGlobals }
+               fns := inner.fns, decls := inner.decls, point := inner.point, staticGlobals := inner.staticGlobals,
+               nothrowFns := inner.nothrowFns, implClasses := inner.implClasses }
 
 /-- Whether a type is complete here ([basic.types.general]/4, [class.mem.general]/11): a class or
 an enumeration is complete once its completion precedes the point (`Env.cls?`, `Env.enum?`). -/
@@ -2778,6 +2842,33 @@ def convertTo (env : Env) (to : Ty) (r : R) : Except Err TExpr :=
 def bindRef (env : Env) (c : Bool) (t : Ty) (r : R) (use : RefUse) : Except Err (TExpr × Option TExpr) :=
   bindRefWith (convertTo env) env c t r use
 
+/-- `dynamic_cast<T>(v)` for `T` an lvalue reference to `tc tt`, `r` the operand ([expr.dynamic.cast]):
+/1, `T` is a reference to a complete class type and the cast does not cast away constness (checked after
+/2, as for pointers); /2, `v` is an lvalue of a complete class type (an rvalue reference `T` is not in the
+subset); /3 and /4, the implicit conversion of the reference binding `B& b = d;` (`bindRefWith` with
+`convertStd`: the same node, the access checked at the point of the cast, an ambiguous or inaccessible
+base ill-formed); otherwise /5, the operand's class is polymorphic, and the cast is `TExpr.dynCastRef` on
+its address, an lvalue of the target class. -/
+def dynCastRef (env : Env) (tc : Bool) (tt : Ty) (r : R) : Except Err R :=
+  match tt with
+  | .classT c =>
+    if !env.complete tt then
+      err env "the type of a dynamic_cast is not a pointer or reference to a complete class type or a pointer to cv void ([expr.dynamic.cast]/1)"
+    else match r.ty with
+      | .classT d =>
+        if r.cat != .lvalue || !env.complete r.ty then
+          err env "the operand of a dynamic_cast to an lvalue reference type is not an lvalue of a complete class type ([expr.dynamic.cast]/2)"
+        else if r.const && !tc then err env "a dynamic_cast cannot cast away constness ([expr.dynamic.cast]/1)"
+        -- /3, /4: the implicit conversion of `B& b = d;`
+        else if c == d || (env.baseSteps (.classT d) tt).isSome then do
+          let (p, _) ← bindRefWith (convertStd env) env tc tt r .argument
+          pure { e := .deref p, ty := tt, cat := .lvalue, const := tc }
+        else if !env.polymorphic d then
+          err env "the operand of a dynamic_cast is not a glvalue of a polymorphic class type ([expr.dynamic.cast]/5)"
+        else pure { e := .deref (.dynCastRef d c (.addr r.e)), ty := tt, cat := .lvalue, const := tc }
+      | _ => err env "the operand of a dynamic_cast to an lvalue reference type is not an lvalue of a complete class type ([expr.dynamic.cast]/2)"
+  | _ => err env "the type of a dynamic_cast is not a pointer or reference to a complete class type or a pointer to cv void ([expr.dynamic.cast]/1)"
+
 /-- The argument `r` for a parameter of type `pt` ([expr.call]/7, [dcl.init.general]/15). -/
 def argConv (env : Env) (pt : Ty) (r : R) : Except Err TExpr :=
   match pt with
@@ -2966,6 +3057,13 @@ def prInt (b : Basic) (e : TExpr) : R := { e := e, ty := .basic b, cat := .prval
 def floatOp (s : String) : Option FloatOp :=
   match s with
   | "+" => some .add | "-" => some .sub | "*" => some .mul | "/" => some .div | _ => none
+
+/-- Whether `t` is a class that has a member function `operator==` of its own or of a base class, which
+only the implementation's `type_info` declares (`Parse.declarator`, component 12). -/
+def Env.hasOperatorEq (env : Env) (t : Ty) : Bool :=
+  match t with
+  | .classT c => (env.view.closure c).any fun k => ((env.cls? k).map (·.methods.any (·.name == "operator=="))).getD false
+  | _ => false
 
 /-- A binary operator applied to two prvalue operands ([expr.mul] to [expr.eq]). -/
 def binaryOp (env : Env) (op : String) (l r : R) : Except Err R := do
@@ -3774,6 +3872,11 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
         let cb ← toBool env rb
         pure (prInt .bool (if op == "&&" then .logAnd ca cb else .logOr ca cb))
       else if op == "<=>" then err env "'<=>' is not in the reference yet"
+      -- [over.match.oper]/3: `x == y` and `x != y` have the member candidates `operator==` of either
+      -- operand's class, reversed or rewritten (/3.4); only the implementation's `type_info` declares one
+      -- (component 12), and overloaded operators are not in the subset
+      else if (op == "==" || op == "!=") && (env.hasOperatorEq ra.ty || env.hasOperatorEq rb.ty) then
+        err env s!"'{op}' on an object of a class with a member operator== ([over.match.oper]/3; std::type_info's, which needs the built-in hooks of typeid) is not in the reference yet"
       else binaryOp env op ra rb
     | .assign op a b => do
       let l ← elabExpr fuel env a
@@ -4201,8 +4304,10 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
             | .ref c t => pure { e := .deref (.call sig.fn vs .unset), ty := t, cat := .lvalue, const := c }
             | _ => pure { e := .call sig.fn vs .unset, ty := sig.ret, cat := .prvalue }
       | _ => err env "a call of something other than a named function is not in the reference yet"
-    -- [expr.dynamic.cast]: to a reference type it throws on failure (/10), which needs exceptions
-    | .cast .dynamic _ (.ref ..) _ => err env "a dynamic_cast to a reference type is not in the reference yet"
+    -- [expr.dynamic.cast]: to an lvalue reference type, throwing on failure (/10)
+    | .cast .dynamic _ (.ref c t) a => do
+      checkTy env (.ref c t)
+      dynCastRef env c t (← elabExpr fuel env a)
     | .cast .dynamic _ to a => do
       checkTy env to
       dynCast env to (← elabExpr fuel env a)
@@ -4423,7 +4528,9 @@ def classArgs (fuel : Nat) (env : Env) (ci : ClassInfo) (args : List Init) (ctx 
       match a with
       | .expr e =>
         let target := match pt with | .ref _ t => t | t => t
-        if isList && narrowing env target (← elabExpr fuel env e) then
+        let re ← elabExpr fuel env e
+        if isList && narrowing env target re then
+          env.constImpl (rvalue re).e   -- a constant source would not narrow
           return ← err env "narrowing conversion in a braced initializer"
       | _ => pure ()
     ctorInits env ci c vs path isList
@@ -4449,7 +4556,7 @@ def elabArg (fuel : Nat) (env : Env) (pt : Ty) (a : Expr) : Except Err TExpr :=
       let (c, t) := match pt with | .ref c t => (c, t) | t => (false, t)
       let (p, _) ← bindRef env c t r .argument
       match p with
-      | .addr (.temp ..) => if narrowing env t r then err env "narrowing conversion in a braced initializer" else pure p
+      | .addr (.temp ..) => if narrowing env t r then do env.constImpl (rvalue r).e; err env "narrowing conversion in a braced initializer" else pure p
       | _ => pure p
     | none =>
     match a, pt with
@@ -4563,13 +4670,14 @@ def initScalar (fuel : Nat) (env : Env) (ty : Ty) (path : List Nat) (e : Expr) (
     | some i =>
       if direct && i.fixed && b.isInteger then
         if narrowing env (.basic i.underlying) r then
+          env.constImpl (rvalue r).e
           return ← err env "narrowing conversion in a braced initializer"
         else return [(path, .enumConv i.underlying none (rvalue r).e)]
     | none => pure ()
   | _, _ => pure ()
   let v ← if direct then convertDirect env ty r else convertTo env ty r
   -- [dcl.init.list]/3; for an element of an aggregate see MODEL.md section 14
-  if narrowing env ty r then err env "narrowing conversion in a braced initializer"
+  if narrowing env ty r then do env.constImpl (rvalue r).e; err env "narrowing conversion in a braced initializer"
   else pure [(path, v)]
 
 /-- Initialize the object at `path` from the front of a clause list in which braces may be
@@ -5067,7 +5175,7 @@ def elabVar (env : Env) (d : VarDecl) (global : Bool) (key : VarKey) :
       let r ← if r0.bit.isNone && (c || !r0.const || r0.cat == .prvalue) then env'.asBase t r0 else pure r0
       match ← bindRef env' c t r .variable with
       | (_, some v) =>
-        if list && narrowing env' t r then err env "narrowing conversion in a braced initializer"
+        if list && narrowing env' t r then do env.constImpl (rvalue r).e; err env "narrowing conversion in a braced initializer"
         else pure (.intLit .int 0, some (t, v, fun x => .addr x))
       | (p, none) =>
         if r.cat != .xvalue then pure (direct p)
@@ -5113,6 +5221,9 @@ def elabVar (env : Env) (d : VarDecl) (global : Bool) (key : VarKey) :
     -- a const integer variable or array with constant initializers is usable in constant
     -- expressions ([expr.const])
     let vals := inits.filterMap fun (p, e) => (constEval env'.target env'.layouts env'.consts e).map (p, ·)
+    -- the draft could make it usable in constant expressions through the implementation's library
+    if constObj && vals.length != inits.length then
+      for (_, e) in inits do env.constImpl e
     let env' := if constObj && vals.length == inits.length
       then { env' with consts := (id, ty, vals) :: env'.consts } else env'
     pure (env', id, ty, zero, inits, none)
@@ -5160,6 +5271,15 @@ def constInit (t : Target) (L : Layouts) (consts : Consts) : Nat → TExpr → B
 def _root_.Cxx.TGlobal.classify (t : Target) (L : Layouts) (consts : Consts) (g : TGlobal) : TGlobal :=
   { g with constant := g.inits.all (constInit t L consts 1000 ·.2) }
 
+/-- `TGlobal.classify` in the environment: a variable whose initialization the subset finds dynamic and
+which calls a function of the implementation's library, constexpr in the draft, could be
+constant-initialized ([basic.start.static]/2), which is not in the reference yet (`Env.constImpl`). -/
+def Env.classify (env : Env) (g : TGlobal) : Except Err TGlobal := do
+  let g := g.classify env.target env.layouts env.consts
+  if !g.constant then
+    for (_, e) in g.inits do env.constImpl e
+  pure g
+
 def elabVars (env : Env) (line : Nat) : List VarDecl → List TStmt → Except Err (Env × List TStmt)
   | [], acc => .ok (env, acc.reverse)
   | d :: ds, acc => do
@@ -5188,7 +5308,7 @@ def elabVars (env : Env) (line : Nat) : List VarDecl → List TStmt → Except E
       | _ => do
         let (env, id, ty, _, inits, _) ← elabVar env d true (.local ⟨ev⟩)
         -- [basic.start.static]/2: constant initialization if its initializer is constant here
-        let g : TGlobal := ({ id := .var id, ty := ty, inits := inits, line := line, block := true } : TGlobal).classify env.target env.layouts env.consts
+        let g : TGlobal ← env.classify ({ id := .var id, ty := ty, inits := inits, line := line, block := true } : TGlobal)
         elabVars { env with staticGlobals := g :: env.staticGlobals } line ds (.staticInit line (.var id) :: acc)
     else
     let (env, id, ty, zero, inits, tmp) ← elabVar env d false (.local ⟨ev⟩)
@@ -5230,10 +5350,10 @@ def elabEnum (env : Env) (d : EnumDef) : Except Err Env := do
         | some e => do
           let r := rvalue (← elabExpr 100000 env e)
           match intValue env r with
-          | none => err env "an enumerator value must be an integral constant expression"
+          | none => do env.constImpl r.e; err env "an enumerator value must be an integral constant expression"
           | some (ev, b) =>
             match constEval t env.layouts env.consts ev with
-            | none => err env "an enumerator value must be an integral constant expression"
+            | none => do env.constImpl ev; err env "an enumerator value must be an integral constant expression"
             | some v => if fixed then fit v else pure (v, b)
         | none =>
           match prev with
@@ -5602,6 +5722,7 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
   let env := { env with line := d.line }
   -- [basic.def.odr]/2: one definition in a translation unit
   if (env.cls? d.id).isSome then return ← err env s!"redefinition of '{d.name}'"
+  let env := if d.impl then { env with implClasses := d.id :: env.implClasses } else env
   -- [class.mem.general]/8: a member is not declared twice, static or not
   let rec dupData (seen : List String) : List MemberDecl → Except Err Unit
     | [] => pure ()
@@ -5639,6 +5760,8 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
   -- each member function is declared at its point of declaration among them (`Env.declareMethod`)
   let (env, others, staticInfos, fields, withFn) ←
     elabItems fuel ienv d d.methods [] (0, 0) [] [] [] (classItems d.members d.nested 0)
+  -- [except.spec]/1, /2: `noexcept` makes the exception specification of its functions non-throwing
+  let env := { env with nothrowFns := (withFn.filter (·.1.noexcept)).map (·.2) ++ env.nothrowFns }
   -- the members: an unnamed bit-field is none ([class.bit]/2); an anonymous union member is one
   let d := { d with members := d.members.filter fun m => !m.static && (m.name != "" || m.anon) }
   -- [class.union.anon]/1: the members of an anonymous union member are named as members, so
@@ -5770,6 +5893,12 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
       return ← err env s!"a virt-specifier on '{m.name}', which is not virtual"   -- [class.mem.general]/19
     if md.override && os.isEmpty then
       return ← err env s!"'{m.name}' is marked override and overrides no member function of a base class"   -- [class.virtual]/5
+    -- [except.spec]/5: an overrider of a virtual function with a non-throwing exception specification has
+    -- one too, unless it is deleted. Only `noexcept` gives a member function other than a destructor one
+    -- (/4: it is not defaulted on its first declaration, being an overrider), which a program cannot write
+    -- yet, so a program's overrider without it is potentially-throwing: ill-formed, exactly
+    if !md.noexcept && !md.deleted && os.any (env.nothrowFns.contains ·.fn) then
+      return ← err env s!"'{m.name}' has a potentially-throwing exception specification and overrides a virtual function with a non-throwing one ([except.spec]/4, /5)"
     for v in os do
       if v.final then return ← err env s!"'{m.name}' overrides a function marked final"   -- /4
       if v.refQual != m.refQual then return ← err env s!"the ref-qualifier of '{m.name}' differs from that of the function it overrides"   -- /7
@@ -6387,9 +6516,9 @@ def elabItems (fuel : Nat) (env : Env) (d : ClassDef)
         let wenv := { env with access := d.id :: env.access }
         let r := rvalue (← elabExpr 100000 wenv we)
         let w ← match intValue wenv r with
-          | none => err env "the width of a bit-field must be an integral constant expression"
+          | none => do env.constImpl r.e; err env "the width of a bit-field must be an integral constant expression"
           | some (ev, _) => match constEval env.target env.layouts env.consts ev with
-            | none => err env "the width of a bit-field must be an integral constant expression"
+            | none => do env.constImpl ev; err env "the width of a bit-field must be an integral constant expression"
             | some v => pure v
         if w < 0 then return ← err env "the width of a bit-field is negative"
         -- /2: only an unnamed bit-field may have width zero, and it is not cv-qualified
@@ -6417,6 +6546,7 @@ def elabItems (fuel : Nat) (env : Env) (d : ClassDef)
         -- [basic.link]/5, /8: a static data member is the variable of its class and name
         let (senv', id, ty, zero, inits, tmp) ← elabVar senv vd true (.member d.id m.name)
         if !m.inline && !(senv'.consts.any (·.1 == id)) then
+          for (_, e) in inits do senv.constImpl e
           return ← err senv s!"the initializer of '{m.name}' is not a constant expression"   -- /4
         let _ := zero   -- a variable with static storage duration is zero-initialized anyway
         let g : TGlobal := { id := .var id, ty := ty, line := m.line, inits := inits }
@@ -6498,7 +6628,7 @@ def caseValue (env : Env) (p : Basic) (e : Expr) : Except Err Int := do
                  else err env "the case value does not have the type of the switch condition"
     | none => asInt env r : Except Err (TExpr × Basic))
   match constEval env.target env.layouts env.consts ev with
-  | none => err env "a case label must be a constant expression"
+  | none => do env.constImpl ev; err env "a case label must be a constant expression"
   | some v =>
     if p.represents env.target v then pure v
     else err env "the case value does not fit the type of the switch condition"
@@ -7133,7 +7263,7 @@ def elabDecl1 (env : Env) (prog : Program) : TopDecl → Except Err (Env × Prog
     let env ← elabClassMethods 100000 env d
     -- the static data members it defined; a block variable of a member function's body is classified
     -- where it is declared
-    let gs := env.staticGlobals.map fun g => if g.block then g else g.classify env.target env.layouts env.consts
+    let gs ← env.staticGlobals.mapM fun g => if g.block then pure g else env.classify g
     pure ({ env with staticGlobals := [] }, { prog with globals := gs ++ prog.globals })
   | .vars line ds => do
     let env := { env with line := line }
@@ -7143,7 +7273,7 @@ def elabDecl1 (env : Env) (prog : Program) : TopDecl → Except Err (Env × Prog
         match d.member with
         | some cls => do
           let (env, gs) ← staticDef env d cls line
-          go env { prog with globals := gs.map (·.classify env.target env.layouts env.consts) ++ prog.globals } ds
+          go env { prog with globals := (← gs.mapM env.classify) ++ prog.globals } ds
         | none =>
         -- [basic.scope.scope]/4, /6: a variable and a function of namespace scope with one name
         -- correspond and denote different entities
@@ -7158,10 +7288,10 @@ def elabDecl1 (env : Env) (prog : Program) : TopDecl → Except Err (Env × Prog
         if key == .named ⟨0⟩ d.name && env.funs.any (fun (m, sg) => m == d.name && sg.cLinkage) then
           return ← err env s!"'{d.name}' is declared as a variable of the global scope and as a function with C language linkage ([dcl.link]/7)"
         let (env, id, ty, _, inits, tmp) ← elabVar env d true key
-        let gs := match tmp with
-          | some (tid, tty, v) => ({ id := .temp tid, ty := tty, inits := [([], v)], line := line } : TGlobal).classify env.target env.layouts env.consts :: prog.globals
-          | none => prog.globals
-        go env { prog with globals := ({ id := .var id, ty := ty, inits := inits, line := line } : TGlobal).classify env.target env.layouts env.consts :: gs } ds
+        let gs ← match tmp with
+          | some (tid, tty, v) => do pure ((← env.classify ({ id := .temp tid, ty := tty, inits := [([], v)], line := line } : TGlobal)) :: prog.globals)
+          | none => pure prog.globals
+        go env { prog with globals := (← env.classify ({ id := .var id, ty := ty, inits := inits, line := line } : TGlobal)) :: gs } ds
     let (env, prog) ← go env prog ds
     pure (env, prog)
   | .func f => do
@@ -7346,22 +7476,6 @@ def elabDecl (env : Env) (prog : Program) (d : TopDecl) (st : Lookup.State) : Ex
   let env := { env with staticGlobals := [] }
   pure ({ env with point := max env.point (match log with | (i, _) :: _ => i.val + 1 | [] => 0) }, prog)
 
-/-- The operands of a typed expression. -/
-def _root_.Cxx.TExpr.kids : TExpr → List TExpr
-  | .load _ a | .decay a | .intConv _ a | .ptrToBool a | .floatConv _ _ a | .fneg _ a | .neg _ a
-  | .bitNot _ a | .logNot a | .deref a | .addr a | .enumConv _ _ a | .temp _ a | .member _ _ a
-  | .fromVoid _ a | .inThis _ a | .activate _ a | .base _ _ a | .upcast _ _ a | .downcast _ _ a | .asBase a
-  | .target a | .memPtrConv _ _ a | .memPtrCast _ _ a | .dynCast _ _ a | .throwE _ a => [a]
-  | .farith _ _ a b _ | .fcmp _ _ a b _ | .arith _ _ a b _ | .shift _ _ a b | .cmp _ _ a b _ | .ptrAdd _ _ a b _
-  | .index _ _ a b | .ptrDiff a b _ | .ptrCmp _ a b _ | .memPtrCmp _ _ a b _ | .logAnd a b | .logOr a b | .assign _ a b
-  | .comma a b | .memAccess _ a b | .postIncr _ a b => [a, b]
-  | .cond _ a b c | .compound _ a b c => [a, b, c]
-  | .call _ args _ | .ctor _ _ args _ => args
-  | .mcall _ _ o args _ _ _ => o :: args
-  | .build _ inits => inits.map (·.2)
-  | .inherit _ _ args _ _ full sub => args ++ full.map (·.2) ++ sub.map (·.2)
-  | _ => []
-
 /-- The functions a typed expression calls: those it odr-uses, since unevaluated operands
 leave nothing behind ([basic.def.odr]/8). -/
 def _root_.Cxx.TExpr.calls : Nat → TExpr → List Lookup.FunId
@@ -7469,6 +7583,34 @@ def _root_.Cxx.TStmt.odrUses (usable : VarId → Bool) : Nat → TStmt → List 
 def start (t : Target) (dialect : Dialect) (policy : Policy := {}) : Env × Program :=
   ({ target := t, dialect := dialect, policy := policy }, { funs := [], globals := [] })
 
+/-- Whether a typed expression has a `dynamic_cast` to a reference type that is a run-time check
+(`TExpr.dynCastRef`), which may throw ([expr.dynamic.cast]/10). -/
+def _root_.Cxx.TExpr.refCasts : Nat → TExpr → Bool
+  | 0, _ => false
+  | fuel + 1, e => (match e with | .dynCastRef .. => true | _ => false) || e.kids.any (TExpr.refCasts fuel)
+
+/-- The expressions of the functions `funs` and of the initializations of `globals`. -/
+def programExprs (funs : List TFun) (globals : List TGlobal) : List TExpr :=
+  (funs.flatMap fun f => (f.vbody ++ f.body).flatMap (TStmt.exprs 1000000) ++ (f.vinits ++ f.inits ++ f.finish).map (·.2)) ++
+    globals.flatMap fun g => g.inits.map (·.2)
+
+/-- Whether the program analyzed so far has a `dynamic_cast` to a reference type that may throw
+`std::bad_cast` ([expr.dynamic.cast]/10). -/
+def needsBadCast (env : Env) (prog : Program) : Bool :=
+  (programExprs (prog.funs ++ env.methods) prog.globals).any (TExpr.refCasts 1000000)
+
+/-- The class `std::bad_cast` of the implementation's `<typeinfo>` (component 12), if the translation
+unit has it, by its keys: the namespace `std` of the global namespace (`NsKey.named`, the scope its first
+definition opened, which its `decl` event records) and the class `bad_cast` of that scope
+(`ClassKey.named`); a program cannot declare either (`Parse.stdStop`). -/
+def Env.badCastClass (env : Env) : Option ClassId := do
+  let ns ← env.nsKeys.find? (.named ⟨0⟩ "std")
+  let sc ← env.log.findSome? fun (_, ev) => match ev with
+    | .decl s n (.nspace ns' sc) => if s == ⟨0⟩ && n == "std" && ns' == ns then some sc else none
+    | _ => none
+  let c ← env.classKeys.find? (.named sc "bad_cast")
+  if env.implClasses.contains c then some c else none
+
 /-- What is checked once the translation unit is complete, and the program it makes. -/
 def finish (env : Env) (prog : Program) : Except Err Program := do
   let prog := { prog with funs := prog.funs.reverse, globals := prog.globals.reverse }
@@ -7487,9 +7629,14 @@ def finish (env : Env) (prog : Program) : Except Err Program := do
     let isDefined (f : Lookup.FunId) : Bool := match env.funs.find? (·.2.fn == f) with
       | some (_, s) => s.defined
       | none => env.defined.contains f
-    match called.find? (!isDefined ·) with
-    | some f => .error s!"'{env.funName f}' is called but not defined"
-    | none =>
+    match (called.filter (!isDefined ·)).partition (!env.implFun ·) with
+    | (f :: _, _) => .error s!"'{env.funName f}' is called but not defined"
+    -- a function the implementation's headers declare and do not define (component 12): `type_info`'s
+    -- members, which need the built-in hooks of `typeid`
+    | ([], f :: _) =>
+      let cls := (((env.fns.get? f).bind Lookup.Fun.cls?).bind fun k => (env.classes.find? (·.id == k)).map (·.name)).getD ""
+      .error s!"a call of 'std::{cls}::{env.funName f}', a function of the implementation's library its headers do not define (it needs the built-in hooks of typeid), is not in the reference yet"
+    | ([], []) =>
       -- a destructor is odr-used where it is potentially invoked ([basic.def.odr]/9); here
       -- every user-provided destructor must be defined
       match env.classes.find? fun ci => ci.userDtor && !env.defined.contains ci.dtor with
@@ -7555,8 +7702,18 @@ def finish (env : Env) (prog : Program) : Except Err Program := do
         -- [except.handle]/3: each class thrown, as an object or through a pointer, with its unambiguous
         -- public base classes: of each a single subobject ([class.member.lookup]/10), public by the path
         -- that gives most access ([class.paths]/1, `View.subAccess`), with a path of base-specifiers to it
-        let exprs := (funs.flatMap fun f => (f.vbody ++ f.body).flatMap (TStmt.exprs 1000000) ++
-            (f.vinits ++ f.inits ++ f.finish).map (·.2)) ++ prog.globals.flatMap fun g => g.inits.map (·.2)
+        -- [expr.dynamic.cast]/10: a failed cast to a reference type throws an exception of a type that
+        -- would match a handler of type std::bad_cast: the implementation throws a std::bad_cast,
+        -- default-initialized (component 12), whose class its keys give, the implementation's <typeinfo>
+        -- being in the translation unit by then (`translateWithLog`); its initialization, constructor and
+        -- destructor are decided here, as for `throw std::bad_cast()` where nothing is accessible
+        let badCast ← if !(programExprs funs prog.globals).any (TExpr.refCasts 1000000) then pure none else
+          match env.badCastClass with
+          | none => .error "internal: a dynamic_cast to a reference type without the implementation's std::bad_cast"
+          | some bc => do
+            let r ← elabExpr 1000 { env with access := [], subobject := none, line := 0 } (.throw (some (.valueInit (.classT bc))))
+            pure (some r.e)
+        let exprs := programExprs funs prog.globals ++ badCast.toList
         let thrown := ((exprs.flatMap (TExpr.throws 1000000)).filterMap fun t => match t with
           | .classT k | .ptr _ (.classT k) => some k
           | _ => none).eraseDups
@@ -7578,7 +7735,8 @@ def finish (env : Env) (prog : Program) : Except Err Program := do
         let nontrivialCtors := (env.classes.filter fun ci => ci.ctors.any (fun c => c.user || c.inh.isSome) || !ci.trivialDefault || !ci.trivialCopy).map (·.id)
         pure { prog with funs := funs, layouts := env.layouts, dtors := dtors, functions := env.fns, main := main,
                          vars := env.vars, vtables := vtables, dynClasses := dynClasses, globals := globals,
-                         nontrivialCtors := nontrivialCtors, excClasses := excClasses }
+                         nontrivialCtors := nontrivialCtors, excClasses := excClasses, nothrowFns := env.nothrowFns,
+                         badCast := badCast }
 
 end Elab
 end Cxx

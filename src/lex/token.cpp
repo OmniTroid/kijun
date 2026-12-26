@@ -112,6 +112,7 @@ void convert(const Target& t, const Dialect& d, const Vec<pp::Token>& in, Arena&
     }
     Token tok{};
     tok.line = p.line;
+    tok.origin = p.origin;
     tok.text = p.text;
     u32 next = i + 1;
     u32 availNext = avail;
