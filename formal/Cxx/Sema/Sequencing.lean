@@ -93,6 +93,11 @@ def expr (o : Seq) : Nat → TExpr → TExpr
     | .downcast c n a => .downcast c n (go a)
     | .dynCast c t a => .dynCast c t (go a)
     | .dynCastRef c t a => .dynCastRef c t (go a)
+    | .typeInfo _ => e
+    | .typeidDyn c star a => .typeidDyn c star (go a)
+    -- [over.match.oper]/2: the operands of an operator function called in operator notation are
+    -- sequenced as for the built-in operator, those of `==` and `!=` not at all ([intro.execution]/10)
+    | .opCall rev a s => .opCall rev (go a) (fix o s)
     | .memPtrConv c n a => .memPtrConv c n (go a)
     | .memPtrCast c n a => .memPtrCast c n (go a)
     | .asBase a => .asBase (go a)
@@ -150,6 +155,8 @@ def program (p : Policy) (prog : Program) : Program :=
     unwindUncaught := p.terminateUnwind.uncaught
     -- the exception a failed dynamic_cast to a reference type throws, elaborated at the end ([expr.dynamic.cast]/10)
     badCast := prog.badCast.map (expr o 1000000)
+    -- and the one a typeid of the null pointer value throws ([expr.typeid]/3)
+    badTypeid := prog.badTypeid.map (expr o 1000000)
     -- [intro.execution]/16: a constant initializer is evaluated as a core constant expression
     globals := prog.globals.map fun g => { g with inits := inits (if g.constant then .written else o) g.inits } }
 

@@ -267,4 +267,52 @@ theorem betterCtor_none (f g : List Cxx.Overload.Ics) :
     Cxx.Overload.betterCtor (f, none) (g, none) = Cxx.Overload.betterFunction f g := by
   simp [Cxx.Overload.betterCtor]
 
+
+/-- The tie-breakers of rewritten candidates ([over.match.best.general]/2) are asymmetric. -/
+theorem rewriteTie_asymm (a b : Cxx.Overload.Rewrite) (h : Cxx.Overload.rewriteTie a b = true) :
+    Cxx.Overload.rewriteTie b a = false := by
+  cases a with | mk ar av => cases b with | mk br bv =>
+  cases ar <;> cases av <;> cases br <;> cases bv <;> simp_all [Cxx.Overload.rewriteTie]
+
+/-- [over.match.best.general]/2 between candidates of an operator expression (`betterOperator`) is
+asymmetric, so O3 applies to the choice of an operator function. -/
+theorem betterOperator_asymm (f g : List Cxx.Overload.Ics × Cxx.Overload.Rewrite)
+    (h : Cxx.Overload.betterOperator f g = true) : Cxx.Overload.betterOperator g f = false := by
+  unfold Cxx.Overload.betterOperator at h ⊢
+  rcases Bool.or_eq_true_iff.mp h with hb | ht
+  · rw [betterFunction_asymm f.1 g.1 hb, notWorse_of_better f.1 g.1 hb]; rfl
+  · obtain ⟨hnw, htie⟩ := Bool.and_eq_true_iff.mp ht
+    have hgf : Cxx.Overload.betterFunction g.1 f.1 = false := by
+      cases hc : Cxx.Overload.betterFunction g.1 f.1
+      · rfl
+      · rw [notWorse_of_better g.1 f.1 hc] at hnw; exact absurd hnw (by simp)
+    rw [hgf, Bool.false_or, rewriteTie_asymm f.2 g.2 htie, Bool.and_false]
+
+/-- O3 for an operator expression: the candidate semantic analysis selects (`eqOperator`) is the one better
+than every other. -/
+theorem selectOperator_correct (ics : Nat → List Cxx.Overload.Ics × Cxx.Overload.Rewrite) (l : List Nat) (w : Nat) :
+    best (fun i j => Cxx.Overload.betterOperator (ics i) (ics j)) l = some w ↔
+      IsBest (fun i j => Cxx.Overload.betterOperator (ics i) (ics j)) l w :=
+  best_correct _ (fun a b h => betterOperator_asymm (ics a) (ics b) h) l w
+
+/-- No candidate is better than itself by its conversion sequences. -/
+theorem betterFunction_irrefl (f : List Cxx.Overload.Ics) : Cxx.Overload.betterFunction f f = false := by
+  cases h : Cxx.Overload.betterFunction f f
+  · rfl
+  · have := betterFunction_asymm f f h; rw [h] at this; exact this
+
+/-- A rewritten candidate never beats a candidate that is not rewritten with the same conversion sequences
+([over.match.best.general]/2: the tie-breaker prefers the one that is not rewritten). -/
+theorem rewritten_not_better (f : List Cxx.Overload.Ics) (a b : Cxx.Overload.Rewrite)
+    (ha : a.rewritten = true) (hb : b.rewritten = false) :
+    Cxx.Overload.betterOperator (f, a) (f, b) = false := by
+  unfold Cxx.Overload.betterOperator
+  rw [betterFunction_irrefl, Bool.false_or]
+  simp [Cxx.Overload.rewriteTie, ha, hb]
+
+/-- Between candidates neither of which is rewritten the choice is by the conversion sequences alone. -/
+theorem betterOperator_plain (f g : List Cxx.Overload.Ics) :
+    Cxx.Overload.betterOperator (f, ⟨false, false⟩) (g, ⟨false, false⟩) = Cxx.Overload.betterFunction f g := by
+  simp [Cxx.Overload.betterOperator, Cxx.Overload.rewriteTie]
+
 end Overload

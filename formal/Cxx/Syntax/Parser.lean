@@ -758,6 +758,44 @@ def group (o c : String) (depth : Nat) (acc : List Token) : List Token → Excep
       if depth ≤ 1 then .ok ((t :: acc).reverse, rest) else group o c (depth - 1) (t :: acc) rest
     else group o c depth (t :: acc) rest
 
+/-- The tokens after balanced groups `( ... )` and `[ ... ]`, as many as there are. -/
+def afterGroups : Nat → List Token → List Token
+  | 0, ts => ts
+  | fuel + 1, ts =>
+    if isPunct "(" ts then match group "(" ")" 0 [] ts with
+      | .ok (_, rest) => afterGroups fuel rest
+      | .error _ => ts
+    else if isPunct "[" ts then match group "[" "]" 0 [] ts with
+      | .ok (_, rest) => afterGroups fuel rest
+      | .error _ => ts
+    else ts
+
+/-- [dcl.ambig.res]/2 after `sizeof (` or `typeid (`: a type-specifier-seq with ptr-operators, then `(`
+beginning an abstract declarator or a parameter-declaration-clause (`)`, a ptr-operator, `...` or a
+type), and groups up to the closing `)`: a construct that could be a type-id, a function type or a
+parenthesized abstract declarator the subset's type-ids do not model yet (`T()` is one). -/
+def fnTypeIdFollows (st : State) (ts : List Token) : Bool :=
+  match declSpecs st ts [] false with
+  | .ok ((c, b), ts) =>
+    let r := ptrOps st ts c b
+    let u := r.2.drop 1
+    isPunct "(" r.2 && (isPunct ")" u || isPunct "*" u || isPunct "&" u || isPunct "&&" u || isPunct "..." u || startsType st u) &&
+      isPunct ")" (afterGroups 100 r.2)
+  | .error _ => false
+
+/-- The type-id `T()` or `T(void)` there: a function type with no parameters returning `T`
+([dcl.fct]/2, /3), the one function type the subset's type-ids model, for /2's `sizeof(T())` and
+`typeid(T())`; with the tokens after it. -/
+def fnTypeId (st : State) (ts : List Token) : Option (Ty × List Token) :=
+  match declSpecs st ts [] false with
+  | .ok ((c, b), ts) =>
+    let r := ptrOps st ts c b
+    let u := r.2.drop 1
+    if isPunct "(" r.2 && isPunct ")" u then some (.func r.1.2 [], u.drop 1)
+    else if isPunct "(" r.2 && isKw "void" u && isPunct ")" (u.drop 1) then some (.func r.1.2 [], u.drop 2)
+    else none
+  | .error _ => none
+
 /-- Whether the tokens, at a `[`, begin a lambda-expression ([expr.prim.lambda.general]/1): after
 the lambda-introducer comes what can follow one, so `{[1] = 2}` is not a lambda. -/
 def startsLambda (ts : List Token) : Bool :=
@@ -903,8 +941,24 @@ def postfixExpr (st : State) (fuel : Nat) : P Expr := fun ts =>
       postfixRest st fuel (.cast kind c t e) ts
     else if isKw "reinterpret_cast" ts || isKw "const_cast" ts then
       fail ts "this cast is not in the reference yet"
-    -- [expr.typeid]: it needs the built-in hooks of each type's std::type_info object (component 12)
-    else if isKw "typeid" ts then fail ts "a typeid expression is not in the reference yet"
+    -- typeid ( type-id ), typeid ( expression ), [expr.post.general]; [dcl.ambig.res]/2: what could
+    -- be a type-id is one, as for sizeof
+    else if isKw "typeid" ts then do
+      let (_, ts) ← expect "(" (ts.drop 1)
+      if startsType st ts && fnTypeIdFollows st ts then
+        match fnTypeId st ts with
+        | some (t, rest) => do
+          let (_, ts) ← expect ")" rest
+          postfixRest st fuel (.typeidType t) ts
+        | none => fail ts "a function type or a parenthesized abstract declarator in a type-id is not in the reference yet"
+      else if startsType st ts && typeIdInParens st ts then do
+        let ((_, t), ts) ← typeId st ts
+        let (_, ts) ← expect ")" ts
+        postfixRest st fuel (.typeidType t) ts
+      else do
+        let (e, ts) ← expression st fuel ts
+        let (_, ts) ← expect ")" ts
+        postfixRest st fuel (.typeidExpr e) ts
     else if startsType st ts then do
       -- simple-type-specifier ( expression-list ): function-style cast, [expr.type.conv]
       let ((c, b), ts) ← declSpecs st ts [] false
@@ -938,8 +992,15 @@ def unary (st : State) (fuel : Nat) : P Expr := fun ts =>
       else postfixExpr st fuel ts
     | { tok := .keyword "sizeof", .. } :: rest =>
       if isPunct "..." rest then fail rest "'sizeof...' is not in the reference yet" else
-      -- [dcl.ambig.res]/2: `sizeof(T{...})` and `sizeof(T(...))` are expressions
-      if isPunct "(" rest && startsType st (rest.drop 1) && typeIdInParens st (rest.drop 1) then do
+      -- [dcl.ambig.res]/2: `sizeof(T{...})` and `sizeof(T(...))` are expressions, unless what is in the
+      -- parentheses could be a type-id
+      if isPunct "(" rest && startsType st (rest.drop 1) && fnTypeIdFollows st (rest.drop 1) then
+        match fnTypeId st (rest.drop 1) with
+        | some (t, rest) => do
+          let (_, ts) ← expect ")" rest
+          pure (.sizeofType t, ts)
+        | none => fail (rest.drop 1) "a function type or a parenthesized abstract declarator in a type-id is not in the reference yet"
+      else if isPunct "(" rest && startsType st (rest.drop 1) && typeIdInParens st (rest.drop 1) then do
         let ((_, t), ts) ← typeId st (rest.drop 1)
         let (_, ts) ← expect ")" ts
         pure (.sizeofType t, ts)

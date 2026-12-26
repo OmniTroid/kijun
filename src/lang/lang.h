@@ -51,6 +51,9 @@ struct Types {
   TypeId classT(lookup::ClassId id) { return intern(Type{TyKind::Class, Basic::Void, false, 0, 0, id, {}}); }
   // Lvalue reference, [dcl.ref].
   TypeId ref(bool c, TypeId t) { return intern(Type{TyKind::Ref, Basic::Void, c, t, 0, {}, {}}); }
+  // A function type with no parameters returning `r` ([dcl.fct]), the one function type a type-id of the
+  // subset names (`T()` after sizeof or typeid, [dcl.ambig.res]/2).
+  TypeId func(TypeId r) { return intern(Type{TyKind::Func, Basic::Void, false, r, 0, {}, {}}); }
   const Type& operator[](TypeId i) const { return v[i]; }
   bool isBasic(TypeId i, Basic b) const { return v[i].kind == TyKind::Basic && v[i].basic == b; }
 };
@@ -75,6 +78,8 @@ enum class EKind : u8 {
   MemberQ,      // `a.C::member` or, with `boolean`, `a->C::member`: member access by a qualified-id
                 // whose nested-name-specifier designates the class `ty` ([expr.ref])
   DynamicCast,  // `dynamic_cast < ty > ( a )` ([expr.dynamic.cast]; CastKind.dynamic)
+  TypeidType,   // `typeid ( ty )` ([expr.typeid]/6)
+  TypeidExpr,   // `typeid ( a )` ([expr.typeid]/3 to /5), the parentheses of `a` dropped
   Throw         // throw-expression ([expr.throw]): `throw a`, or `throw` without an operand (`a` NONE)
 };
 
@@ -625,6 +630,19 @@ enum class TK : u8 {
   // result of DynCast's run-time check on it, never the null pointer value; on failure the exception
   // semantic analysis decided for the program is thrown (Program::badCast, /10).
   DynCastRef,
+  // An lvalue designating the type_info object of the type `value`, cv-unqualified and not a reference
+  // ([expr.typeid]/1, /5 to /7; TExpr.typeInfo): the object of Program::typeInfos for it, with static
+  // storage duration; nothing is evaluated.
+  TypeInfo,
+  // typeid of a glvalue of the polymorphic class `cls` ([expr.typeid]/4; TExpr.typeidDyn): a pointer to the
+  // type_info object of the class of the most derived object, which the record of its dynamic type gives
+  // ([class.cdtor]/5). With `flag` the operand is a possibly-parenthesized `*e` and `a` is `e`, the pointer,
+  // whose null pointer value throws Program::badTypeid (/3); otherwise `a` is the glvalue's address.
+  TypeidDyn,
+  // A call `a` (an MCall) of an operator function in operator notation whose operands are unsequenced, as
+  // the built-in operator's ([over.match.oper]/2; TExpr.opCall): with `flag` the left operand is the
+  // argument (a synthesized candidate with reversed parameters, /3.4); `seq` orders the operands.
+  OpCall,
   // In a list of initializations of an object: the records of the dynamic type of the object of
   // polymorphic class `cls` at the path, one in each of its subobjects at the paths in `args` (each its
   // length, then its steps; Layouts.owners), set to `cls` in the phase `op` (DynPhase), each with its
@@ -720,7 +738,14 @@ struct Obj {
     o.temp = t;
     return o;
   }
-  bool operator==(Obj o) const { return var == o.var && temp == o.temp; }
+  // The type_info object of entry `k` of Program::typeInfos ([expr.typeid]/1; Obj.typeInfo): no variable.
+  u32 typeInfo = 0xffffffffu;
+  static Obj ofTypeInfo(u32 k) {
+    Obj o;
+    o.typeInfo = k;
+    return o;
+  }
+  bool operator==(Obj o) const { return var == o.var && temp == o.temp && typeInfo == o.typeInfo; }
 };
 
 struct TExpr {
@@ -1051,6 +1076,12 @@ struct Program {
   // program has such a cast: the throw-expression `throw std::bad_cast()` of the implementation's
   // std::bad_cast (component 12), elaborated at the end of translation (Program.badCast); NONE otherwise.
   u32 badCast = 0xffffffffu;
+  // The exception a typeid of a possibly-parenthesized `*e` throws when `e` is the null pointer value
+  // ([expr.typeid]/3): `throw std::bad_typeid()`, decided as badCast is (Program.badTypeid); NONE otherwise.
+  u32 badTypeid = 0xffffffffu;
+  // The types of the type_info objects ([expr.typeid]/1; Program.typeInfos): entry `k` is the global
+  // Obj::ofTypeInfo(k), its name the Itanium mangled name in its initialization.
+  Vec<TypeId> typeInfos;
   const TFun* def(lookup::FunId f) const { return f.v < defOf.n && defOf[f.v] != NONE ? &funs[defOf[f.v]] : nullptr; }
 };
 

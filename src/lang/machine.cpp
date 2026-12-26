@@ -1838,6 +1838,75 @@ struct Machine {
   // An undefined operation of the shared integer arithmetic stops the machine.
   bool lift(bool ok, const Undefined& u) { return ok || ub(u.rule, u.what); }
 
+  // The type_info object of type `t` ([expr.typeid]/1; typeInfoLoc in Machine.lean): the object of
+  // Program::typeInfos semantic analysis decided for it, allocated at the program's start.
+  bool typeInfoLoc(TypeId t, Loc& l) {
+    for (u32 k = 0; k < prog.typeInfos.n; k++)
+      if (prog.typeInfos[k] == t) {
+        for (u32 i = 0; i < globals.n; i++)
+          if (globals[i].obj == Obj::ofTypeInfo(k)) {
+            l = Loc{globals[i].alloc, {}, 0};
+            return true;
+          }
+        return internal("a type_info object without its allocation");
+      }
+    return internal("no type_info object of the type");
+  }
+  // typeid of a glvalue of the polymorphic class `cls` at the address `p` ([expr.typeid]/4; typeidClass in
+  // Machine.lean): the class of the most derived object, which the record of its dynamic type gives, with
+  // dynCastPtr's checks: an object of its class within its lifetime or its period of construction or
+  // destruction ([basic.life]/8), and for the innermost object under construction or destruction of its
+  // lattice [class.base.init]/18 and [class.cdtor]/5.
+  bool typeidClass(lookup::ClassId cls, const Ptr& p, lookup::ClassId& out) {
+    auto outside = [&] {
+      return ub("[expr.typeid]/4, [basic.life]/8",
+                "the operand of typeid refers to an object outside its lifetime that is not under construction or destruction");
+    };
+    auto notType = [&] { return ub("[expr.typeid]/4", "the operand of typeid does not refer to an object of its type"); };
+    if (p.kind == PK::Null) return ub("[expr.unary.op]/1", "the operand of typeid does not refer to an object");
+    Loc l;
+    if (!objectPath(p, l)) return notType();
+    if (l.alloc >= allocs.n) return internal("bad allocation");
+    if (!allocs[l.alloc].live) return outside();
+    TypeId at = typeAt(allocs[l.alloc].ty, l.path, l.pathN);
+    if (types[at].kind != TyKind::Class || types[at].cls != cls) return notType();
+    CState s;
+    if (stateOf(l, s) && (s == CState::Unconstructed || s == CState::Destructed)) return outside();
+    lookup::ClassId d{};
+    DynPhase ph;
+    Ptr q;
+    Loc o;
+    if (!readDyn(l, d, ph, q, &o)) return outside();
+    Vec<Loc> locs;
+    Vec<lookup::ClassId> cs;
+    if (!latticeOf(l, locs, cs)) {
+      free(locs.p);
+      free(cs.p);
+      return internal("a typeid of an object of a class type in no lattice");
+    }
+    bool good = true;
+    u32 w;
+    CState st;
+    if (innermost(locs, cs, w, st)) {
+      if (st == CState::Started)
+        good = ub("[class.base.init]/18", "a typeid performed before the mem-initializers for base classes have completed");
+      else if (!derivesFrom(cs[w], cls))
+        good = ub("[class.cdtor]/5",
+                  "the operand of typeid refers to the object under construction or destruction and its static type is neither the constructor's or destructor's class nor one of its bases");
+      else if (!isBaseOrSelf(locs[w], cs[w], l))
+        good = ub("[class.cdtor]/5",
+                  "the operand of typeid refers to a base class subobject of the complete object of the object under construction or destruction, not to it or a base class subobject of it");
+      else if (!(d == cs[w]) || !samePathLoc(o, locs[w]))
+        good = internal("a record of the dynamic type that does not hold the object under construction or destruction");
+    } else if (!samePathLoc(o, locs[0])) {
+      good = internal("a record of the dynamic type that does not hold the most derived object");
+    }
+    free(locs.p);
+    free(cs.p);
+    if (!good) return false;
+    out = d;
+    return true;
+  }
   bool lookupVar(Obj id, bool global, u32& a) {
     if (global) {
       for (u32 i = 0; i < globals.n; i++)
@@ -1856,7 +1925,7 @@ struct Machine {
     const TExpr& x = prog.exprs[e];
     switch (x.kind) {
       case TK::Var: case TK::Deref: case TK::Assign: case TK::Compound: case TK::StrLit: case TK::Temp:
-      case TK::Member: case TK::MemAccess: case TK::Activate: case TK::Base: case TK::Caught:
+      case TK::Member: case TK::MemAccess: case TK::Activate: case TK::Base: case TK::Caught: case TK::TypeInfo:
         return true;
       case TK::Cond: return x.flag;
       case TK::Comma: return isLvalue(x.b);
@@ -1945,6 +2014,8 @@ struct Machine {
         l.pathN = 0;
         return true;
       }
+      // [expr.typeid]/1, /5 to /7: the object semantic analysis decided for the type
+      case TK::TypeInfo: return typeInfoLoc(static_cast<TypeId>(x.value), l);
       case TK::StrLit: {
         // [lex.string]/9: a string literal object has static storage duration; whether
         // equal literals share an object is unspecified. Policy: they do.
@@ -2437,6 +2508,30 @@ struct Machine {
         if (f && types[f->ret].kind == TyKind::Class) return noResult();
         return invoke(e, nullptr, out);
       }
+      // [over.match.oper]/2: an operator function called in operator notation, its operands unsequenced as
+      // the built-in operator's: the object expression first if it is the operand evaluated first
+      case TK::OpCall: {
+        if (prog.exprs[x.a].kind != TK::MCall) return internal("an operator call that is not a member function call");
+        return invoke(x.a, nullptr, out, true, ((x.seq == Seq::Reversed) != x.flag) ? 1 : 0);
+      }
+      // [expr.typeid]/4: the type_info object of the dynamic type; /3: the null pointer value as the operand
+      // of `*` throws the exception semantic analysis decided (Program::badTypeid)
+      case TK::TypeidDyn: {
+        Ptr p;
+        if (!evalPtr(x.a, old, rhs, p)) return false;
+        if (p.kind == PK::Null && x.flag) {
+          if (prog.badTypeid == NONE) return internal("a typeid of the null pointer value without the exception it throws");
+          Val v;
+          if (!evalR(prog.badTypeid, old, rhs, v)) return false;
+          return internal("a throw-expression that completed");
+        }
+        lookup::ClassId d;
+        if (!typeidClass(x.cls, p, d)) return false;
+        Loc l;
+        if (!typeInfoLoc(types.classT(d), l)) return false;
+        out = ptrVal(addrOf(l));
+        return true;
+      }
       case TK::ThrowE: {
         // [except.throw]/3: the exception object, an object with dynamic storage duration, copy-initialized
         // from the operand ([expr.throw]/2); /6: uncaught once its initialization is complete. One whose
@@ -2473,7 +2568,9 @@ struct Machine {
 
   // A call, [expr.call]: of a function, or of a member function for the object a glvalue
   // designates; a function returning a class initializes `*result`.
-  bool invoke(u32 e, const Loc* result, Val& out, bool complete = true) {
+  // `argsFirst`: 1 or 0 to override an MCall's own `flag`, for an operator function called in operator
+  // notation whose operands are unsequenced (TK::OpCall); -1 for the node's.
+  bool invoke(u32 e, const Loc* result, Val& out, bool complete = true, int argsFirst = -1) {
     Depth d(*this);
     if (!d.ok) return false;
     const TExpr x = prog.exprs[e];
@@ -2484,7 +2581,7 @@ struct Machine {
     // analysis recorded
     if (x.seq == Seq::Unset) return undecided();
     Vec<u32> params;
-    bool early = x.kind == TK::MCall && x.flag;
+    bool early = x.kind == TK::MCall && (argsFirst < 0 ? x.flag : argsFirst == 1);
     if (x.kind == TK::MCall) {
       // [expr.call]/8: the postfix-expression, with its object expression, is sequenced
       // before the arguments; in operator notation the operands are sequenced as for the
@@ -3194,7 +3291,8 @@ struct Machine {
           }
           if (!good) return false;
         }
-        if (phase == 1 && !g.block) constructed.push(i);
+        // a type_info object is never destroyed ([expr.typeid]/1: unspecified, as the Itanium C++ ABI's)
+        if (phase == 1 && !g.block && g.obj.typeInfo == NONE) constructed.push(i);
       }
     Vec<u32> none;
     Val r;

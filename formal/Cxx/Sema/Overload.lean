@@ -351,6 +351,27 @@ def betterCtor (f1 f2 : List Ics × Option CtorOrigin) : Bool :=
       | some a, some b => ctorTie a b
       | _, _ => false)
 
+/-- What [over.match.oper]/3 makes a candidate of an operator expression: a rewritten candidate (/3.4:
+for `!=` a non-rewritten candidate of `x == y`, for `==` and `!=` the synthesized candidate with the order
+of the two parameters reversed of one of `y == x`), and whether it is such a synthesized one. -/
+structure Rewrite where
+  rewritten : Bool
+  reversed : Bool
+  deriving DecidableEq, Repr
+
+/-- [over.match.best.general]/2's tie-breakers between candidates of an operator expression: "`F2` is a
+rewritten candidate and `F1` is not", or, if not that, "`F1` and `F2` are rewritten candidates, and `F2`
+is a synthesized candidate with reversed order of parameters and `F1` is not". -/
+def rewriteTie (a b : Rewrite) : Bool :=
+  (b.rewritten && !a.rewritten) || (a.rewritten && b.rewritten && b.reversed && !a.reversed)
+
+/-- [over.match.best.general]/2 for two viable candidates of an operator expression: better by the
+conversion sequences of the operands, or, if not that (none is worse either way), by the tie-breakers of
+rewritten candidates. The others concern conversion functions, function templates, constraints and
+constructors, which no operator function of the subset is or has. -/
+def betterOperator (f1 f2 : List Ics × Rewrite) : Bool :=
+  betterFunction f1.1 f2.1 || (notWorse f1.1 f2.1 && rewriteTie f1.2 f2.2)
+
 /-! [over.match.best.general]/3, footnote: a tournament finds the only candidate that can be best,
 and a second pass verifies it. Never by sorting: "better" is not transitive (MODEL.md, Fact O2).
 `Formal/Overload.lean` proves that this returns exactly the candidate better than every other one

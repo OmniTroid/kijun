@@ -1,10 +1,14 @@
 // The implementation's <typeinfo> ([typeinfo.syn], [type.info], [bad.cast], [bad.typeid]; DESIGN.md,
 // component 12), written in the language subset; the same in every dialect. The draft's constexpr is
-// left out (semantic analysis stops every constant evaluation that reaches one of these functions), and
-// type_info's operator==, before, hash_code and name are declared but not defined: they need typeid's
-// built-in hooks, so a call of one, and == on type_info, stop as not in the reference yet (MODEL.md 14).
-// hash_code's size_t is the target's unsigned long (LP64). The special members of bad_cast and
-// bad_typeid are implicitly declared ([exception]/2). The what() strings are libstdc++'s and libc++'s.
+// left out (semantic analysis stops every constant evaluation that reaches one of these functions).
+// The type_info objects are the implementation's ([expr.typeid]/1): semantic analysis creates one for
+// each type, with static storage duration, its __name the type's name, the Itanium C++ ABI's mangled
+// name (policy entries of component 12); no program creates one, the class having no constructor but
+// its deleted copy constructor. There is one object for each type, so == is identity; before collates
+// the names byte by byte, as libstdc++ does for names of types with external linkage; hash_code is a
+// hash of the name (FNV-1a), the same for objects that compare equal. hash_code's size_t is the
+// target's unsigned long (LP64). The special members of bad_cast and bad_typeid are implicitly
+// declared ([exception]/2). The what() strings are libstdc++'s and libc++'s.
 #ifndef __KIJUN_TYPEINFO
 #define __KIJUN_TYPEINFO
 #include <__kijun/exception>
@@ -12,10 +16,19 @@ namespace std {
   class type_info {
   public:
     virtual ~type_info() { }
-    bool operator==(const type_info& rhs) const noexcept;
-    bool before(const type_info& rhs) const noexcept;
-    unsigned long hash_code() const noexcept;
-    const char* name() const noexcept;
+    bool operator==(const type_info& rhs) const noexcept { return this == &rhs; }
+    bool before(const type_info& rhs) const noexcept {
+      const char* a = __name;
+      const char* b = rhs.__name;
+      while (*a != 0 && *a == *b) { ++a; ++b; }
+      return (unsigned char)*a < (unsigned char)*b;
+    }
+    unsigned long hash_code() const noexcept {
+      unsigned long h = 14695981039346656037ul;
+      for (const char* p = __name; *p != 0; ++p) h = (h ^ (unsigned char)*p) * 1099511628211ul;
+      return h;
+    }
+    const char* name() const noexcept { return __name; }
 
     type_info(const type_info&) = delete;
     type_info& operator=(const type_info&) = delete;

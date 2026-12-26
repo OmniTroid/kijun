@@ -341,6 +341,26 @@ inline bool betterCtor(Types& types, const Ics* f1, const CtorOrigin& o1, const 
   return notWorse(types, f1, f2, n) && o1.some && o2.some && ctorTie(o1, o2);
 }
 
+// What [over.match.oper]/3 makes a candidate of an operator expression (Overload.Rewrite): a rewritten
+// candidate, and whether it is a synthesized candidate with the order of its two parameters reversed.
+struct Rewrite {
+  bool rewritten = false;
+  bool reversed = false;
+};
+// [over.match.best.general]/2's tie-breakers between candidates of an operator expression
+// (Overload.rewriteTie): `F2` is a rewritten candidate and `F1` is not, or, if not that, both are and `F2`
+// is a synthesized candidate with reversed order of parameters and `F1` is not.
+inline bool rewriteTie(Rewrite a, Rewrite b) {
+  return (b.rewritten && !a.rewritten) || (a.rewritten && b.rewritten && b.reversed && !a.reversed);
+}
+// [over.match.best.general]/2 for two viable candidates of an operator expression (Overload.betterOperator):
+// better by the conversion sequences of the operands, or, if none is worse either way, by the tie-breakers
+// of rewritten candidates.
+inline bool betterOperator(Types& types, const Ics* f1, Rewrite r1, const Ics* f2, Rewrite r2, u32 n) {
+  if (betterFunction(types, f1, f2, n)) return true;
+  return notWorse(types, f1, f2, n) && rewriteTie(r1, r2);
+}
+
 // [over.match.best.general]/3, footnote: a tournament, then a verification pass; never by sorting.
 // The index of the candidate better than every other one, or NONE. Mirrors Overload.best.
 template <class Gt>

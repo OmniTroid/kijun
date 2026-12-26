@@ -1046,7 +1046,7 @@ structure Frame where
 /-- Whether a typed expression is an lvalue. -/
 def isLvalue : TExpr → Bool
   | .var .. | .deref .. | .assign .. | .compound .. | .strLit .. | .temp .. | .member .. | .memAccess .. | .activate ..
-  | .base .. | .caught => true
+  | .base .. | .caught | .typeInfo _ => true
   | .cond l .. => l
   | .comma _ b => isLvalue b
   | _ => false
@@ -1352,6 +1352,62 @@ def dynCastRef (prog : Program) (cls tgt : Lookup.ClassId) (p : Ptr) : M (Option
     let q ← dynCastPtr prog cls (some tgt) p true
     pure (match q with | .null => none | _ => some q)
 
+/-- The `type_info` object of type `t` ([expr.typeid]/1): the object of the program's table that semantic
+analysis decided for it (`Program.typeInfos`, `Obj.typeInfo`), allocated at the program's start. -/
+def typeInfoLoc (prog : Program) (t : Ty) : M Loc := do
+  match prog.typeInfos.findIdx? (·.1 == t) with
+  | some k => match (← get).globals.lookup (.typeInfo k) with
+    | some a => pure { alloc := a, path := [] }
+    | none => stop (.internal "a type_info object without its allocation")
+  | none => stop (.internal "no type_info object of the type")
+
+/-- `typeid` of a glvalue of the polymorphic class `cls` at the address `p` ([expr.typeid]/4): the class of
+the most derived object the glvalue refers to, which the record of its dynamic type gives (`readDyn`). As
+for `dynamic_cast` (`dynCastPtr`): the glvalue refers to an object of its class ([expr.typeid]/4: "the
+most derived object to which the glvalue refers"; undefined otherwise) within its lifetime or its period
+of construction or destruction ([basic.life]/8's bullet "the operand of typeid"); in the lattice of an
+object under construction or destruction, the innermost (`innermost`), the constructor's or destructor's
+class, which the record holds (checked; [class.cdtor]/5), undefined if that object has not completed its
+mem-initializers for base classes ([class.base.init]/18), if `cls` is neither its class nor one of its
+bases ([class.cdtor]/5), or [I] if the object referred to is not it or one of its base class subobjects
+(MODEL.md 9.1, as S22's /6). -/
+def typeidClass (cls : Lookup.ClassId) (p : Ptr) : M Lookup.ClassId := do
+  let outside : M Lookup.ClassId :=
+    ub "[expr.typeid]/4, [basic.life]/8" "the operand of typeid refers to an object outside its lifetime that is not under construction or destruction"
+  let otherType : M Lookup.ClassId :=
+    ub "[expr.typeid]/4" "the operand of typeid does not refer to an object of its type"
+  match p, allocOf p, objectPath p with
+  | .null, _, _ => ub "[expr.unary.op]/1" "the operand of typeid does not refer to an object"
+  | _, some ai, some path => do
+    let a ← getAlloc ai
+    let L := (← get).layouts
+    if !a.live then outside
+    else if L.typeAt a.ty path != .classT cls then otherType
+    else
+    let l : Loc := { alloc := ai, path := path }
+    match stateOf L a path with
+    | some .unconstructed | some .destructed => outside
+    | _ =>
+    match ← readDyn l with
+    | none => outside
+    | some (d, _, _, o) => do
+      let root := latticeRoot L a.ty path
+      match ← innermost L a (← withBases { l with path := root }) with
+      | some (x, xc, st) =>
+        if st == .started then
+          ub "[class.base.init]/18" "a typeid performed before the mem-initializers for base classes have completed"
+        else if !derivesFrom L 1000 xc cls then
+          ub "[class.cdtor]/5" "the operand of typeid refers to the object under construction or destruction and its static type is neither the constructor's or destructor's class nor one of its bases"
+        else if !(← isBaseOrSelf x xc l) then
+          ub "[class.cdtor]/5" "the operand of typeid refers to a base class subobject of the complete object of the object under construction or destruction, not to it or a base class subobject of it"
+        else if d != xc || o != x.path then
+          stop (.internal "a record of the dynamic type that does not hold the object under construction or destruction")
+        else pure d
+      | none =>
+        if o != root then stop (.internal "a record of the dynamic type that does not hold the most derived object")
+        else pure d
+  | _, _, _ => otherType
+
 def evalL (fuel : Nat) (c : Ctx) (e : TExpr) : M Loc :=
   match fuel with
   | 0 => stop (.limit "evaluation nested too deeply")
@@ -1369,6 +1425,8 @@ def evalL (fuel : Nat) (c : Ctx) (e : TExpr) : M Loc :=
         -- temporary it binds, which runs first ([class.temporary]/6), before its own lifetime begins
         -- ([basic.life]/3, /5; MODEL.md 9.1)
         | none => ub "[basic.life]/3, /5" "a reference used before its initialization is complete"
+    -- [expr.typeid]/1, /5 to /7: the object semantic analysis decided for the type
+    | .typeInfo t => typeInfoLoc c.prog t
     | .strLit b units => do
       -- [lex.string]/9: a string literal object has static storage duration; whether equal
       -- literals share an object is unspecified. Policy: they do.
@@ -1580,6 +1638,20 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
     | .dynCast cls tgt e => do
       let p ← asPtr (← evalR fuel c e)
       pure (.ptr (← dynCastPtr c.prog cls tgt p))
+    -- [expr.typeid]/4: the type_info object of the dynamic type; /3: the null pointer value as the operand
+    -- of `*` throws the exception semantic analysis decided (`Program.badTypeid`)
+    | .typeidDyn cls star e => do
+      let p ← asPtr (← evalR fuel c e)
+      match p, star with
+      | .null, true =>
+        match c.prog.badTypeid with
+        | some t => do
+          let _ ← evalR fuel c t
+          stop (.internal "a throw-expression that completed")
+        | none => stop (.internal "a typeid of the null pointer value without the exception it throws")
+      | _, _ => do
+        let d ← typeidClass cls p
+        pure (.ptr (← addrOf (← typeInfoLoc c.prog (.classT d))))
     | .dynCastRef cls tgt e => do
       let p ← asPtr (← evalR fuel c e)
       match ← dynCastRef c.prog cls tgt p with
@@ -1699,6 +1771,11 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
       match ((c.prog.def? f).map (·.ret) : Option Ty) with
       | some (Ty.classT _) => noResult
       | _ => invoke fuel c e none
+    -- [over.match.oper]/2: an operator function called in operator notation, its operands unsequenced as
+    -- the built-in operator's: the object expression first if it is the operand evaluated first
+    | .opCall rev (.mcall cls f obj args _ o vc) s =>
+      evalR fuel c (.mcall cls f obj args ((s == .reversed) != rev) o vc)
+    | .opCall .. => stop (.internal "an operator call that is not a member function call")
     | .throwE ty init => do
       -- [except.throw]/3: the exception object, an object with dynamic storage duration, copy-initialized
       -- from the operand ([expr.throw]/2); /6: uncaught once its initialization is complete. One whose
@@ -1741,7 +1818,7 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
     -- does not assign its virtual base class subobjects (`TFun.vbody`, policy `VBaseAssign.once`)
     | .asBase (e@(.mcall ..)) => invoke fuel c e none false
     | .asBase .. => stop (.internal "the initialization of a base class subobject outside an initialization")
-    | .var .. | .deref .. | .assign .. | .compound .. | .strLit .. | .temp .. | .member .. | .memAccess .. | .activate ..
+    | .var .. | .deref .. | .assign .. | .compound .. | .strLit .. | .typeInfo _ | .temp .. | .member .. | .memAccess .. | .activate ..
     | .base .. | .caught =>
       stop (.internal "lvalue used as a prvalue")
 
@@ -2473,8 +2550,11 @@ def run (t : Target) (prog : Program) (depth : Nat := 200000) : Result :=
           let (gd, r) ← guarded (fun gd => .init gd) (fullExprD depth c (initObject depth c a g.inits))
           terminateAt gd r
         -- [basic.start.term]/4: in the order of the definitions, a statically initialized object as
-        -- if dynamically initialized
-        modify fun s => { s with constructed := a :: s.constructed }
+        -- if dynamically initialized; a type_info object is never destroyed ([expr.typeid]/1:
+        -- unspecified, as the Itanium C++ ABI's)
+        match g.id with
+        | .typeInfo _ => pure ()
+        | _ => modify fun s => { s with constructed := a :: s.constructed }
       | none => pure ()
     match prog.main.bind prog.def? with
     | some f => do

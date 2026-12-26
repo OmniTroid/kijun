@@ -7,8 +7,9 @@
 # both orders of the policy for the evaluations the draft leaves open (--order ltr, rtl); the
 # programs that observe the policy's choice for the implicit assignment of a virtual base class
 # subobject ([class.copy.assign]/12, vb-assign-*.cpp) also under its other choice, --vbase-assign once;
-# the programs that throw or handle exceptions, a failed dynamic_cast to a reference type among the
-# throws ([expr.dynamic.cast]/10), also under the other choice of how far the stack is unwound before
+# the programs that throw or handle exceptions, a failed dynamic_cast to a reference type and a typeid of
+# the null pointer value among the throws ([expr.dynamic.cast]/10, [expr.typeid]/3), also under the other
+# choice of how far the stack is unwound before
 # std::terminate ([except.handle]/7, /8), --terminate-unwind full.
 cd "$(dirname "$0")"
 REF=${REF:-$PWD/../../formal/.lake/build/bin/kijunref}
@@ -31,7 +32,7 @@ for f in *.cpp; do compare standard "$f"; done
 for f in vb-assign-*.cpp; do
   for o in ltr rtl; do compare1 standard "$f" "$o" "--vbase-assign once"; done
 done
-for f in $(grep -l -e 'throw' -e 'catch' -e 'dynamic_cast<[^>]*&>' *.cpp); do
+for f in $(grep -l -e 'throw' -e 'catch' -e 'dynamic_cast<[^>]*&>' -e 'typeid' *.cpp); do
   for o in ltr rtl; do compare1 standard "$f" "$o" "--terminate-unwind full"; done
 done
 for f in ../deviations/*.sem.cpp; do

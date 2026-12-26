@@ -550,10 +550,10 @@ def catalogue : List Entry := [
     switch := none
     clang := .lacks probed, gcc := .has probed, msvc := .unknown },
   { id := "unevaluated-prvalue-destructor", kind := .missing, rules := ["[class.temporary]/1", "[class.dtor]/14", "[expr.sizeof]/1"]
-    standard := "[I] A class prvalue in an unevaluated operand that is not materialized creates no object, so its destructor is not potentially invoked: `sizeof(X())` is well-formed though `~X()` is deleted. A temporary that is materialized there, as in `sizeof(X().v)`, keeps the semantic restrictions ([class.temporary]/1)."
-    behavior := "Clang rejects `sizeof(X())` as a use of the deleted destructor."
+    standard := "[I] A class prvalue in an unevaluated operand that is not materialized creates no object, so its destructor is not potentially invoked: `sizeof(X{})` is well-formed though `~X()` is deleted. A temporary that is materialized there, as in `sizeof(X{}.v)` or the operand of `typeid(X{})` ([expr.typeid]/5), keeps the semantic restrictions ([class.temporary]/1). (Before S34 the probe was `sizeof(X())`, which [dcl.ambig.res]/2 makes the type-id \"function returning X\": `sizeof-function-type`.)"
+    behavior := "Clang and GCC reject `sizeof(X{})` as a use of the deleted destructor."
     switch := none
-    clang := .has probed, gcc := .lacks probed, msvc := .unknown },
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
   { id := "member-access-in-class-definition", kind := .missing, rules := ["[expr.ref]/5", "[class.member.lookup]/3"]
     standard := "The class of the object expression of `E.m` or `E->m` shall be complete unless the class member access appears in the definition of that class, a nested class's definition included; there the search from the point finds the members declared before it, so `struct S { int a; static S s; static const int n = sizeof(s.a); };` is well-formed, and so are member function calls `s.f()` and `p->f()` there of member functions declared before them."
     behavior := "Clang rejects any member access into a class not complete at the point (\"member access into incomplete type\"), also in the definition of that class, member function calls included."

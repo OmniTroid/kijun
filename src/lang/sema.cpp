@@ -8,6 +8,7 @@
 #include "dyncast.h"
 #include "except.h"
 #include "adl.h"
+#include "mangle.h"
 
 namespace lang {
 using lookup::ClassId;
@@ -1424,6 +1425,231 @@ struct Sema {
   // The view of this analysis, which [over.ics.rank]/4.4 asks whether one base class is derived from
   // another (Conv.above in Overload.lean: the base classes of the target).
   View selfView{*this};
+  // `x == y` and `x != y` where an operand has a class type with a member operator== ([over.match.oper]/3,
+  // /7, /8, /10; eqOperator in Elab.lean): the member candidates of a search for operator@ in the scope of
+  // the class of `x`; no non-member candidates in the subset (MODEL.md 14 [I]) and no built-in ones for an
+  // operand of a class without conversion functions; the rewritten candidates of /3.4, for != the member
+  // candidates of `x == y` that are rewrite targets with first operand `x` (/4), for both the synthesized
+  // ones with reversed parameters of `y == x`; best by overload::betterOperator; a call in operator
+  // notation with unsequenced operands (TK::OpCall), `!(x == y)` or `!(y == x)` for a rewritten !=.
+  bool eqOperator(bool ne, const R& x, const R& y, R& out) {
+    struct OpCand {
+      Cand c;
+      R o, a;
+      overload::Rewrite rw;
+    };
+    Vec<OpCand> cands;
+    Vec<Cand> ms;
+    Vec<u32> ks;
+    Vec<overload::Ics> icss;
+    Vec<overload::Rewrite> rws;
+    auto done = [&](bool r) {
+      free(cands.p);
+      free(ms.p);
+      free(ks.p);
+      free(icss.p);
+      free(rws.p);
+      return r;
+    };
+    // a search for `n` in the scope of the class of `o`, its member functions, into `ms`
+    auto members = [&](const R& o, Str n) {
+      ms.n = 0;
+      if (!isClass(o.ty)) return true;
+      ClassId c = types[o.ty].cls;
+      if (!accessOk(c)) return true;
+      MemberFound mf;
+      if (!lookupMember(c, n, mf)) return true;
+      if (!candidates(mf.decl, foundIds.p + mf.setFrom, mf.setN, mf.f.homesN ? &mf.f.home(0) : (const lookup::HomeRec*)nullptr,
+                      mf.f.homesN, ms))
+        return err(incompleteAccess());
+      return true;
+    };
+    // /4: a rewrite target with first operand `o` unless the search for operator!= in the scope of its
+    // class finds a function that would correspond to it ([basic.scope.scope]/4)
+    auto target = [&](const R& o, const Cand& c, bool& t) {
+      Vec<Cand> saved = ms;
+      ms = Vec<Cand>{};
+      bool good = members(o, Str("operator!="));
+      t = true;
+      for (u32 i = 0; good && i < ms.n; i++) {
+        const MethodInfo& d = ms[i].m;
+        bool same = d.paramsN == c.m.paramsN && d.c == c.m.c && d.rq == c.m.rq && d.isStatic == c.m.isStatic;
+        for (u32 k = 0; same && k < d.paramsN; k++) same = methodParams[d.paramsFrom + k] == methodParams[c.m.paramsFrom + k];
+        if (same) t = false;
+      }
+      free(ms.p);
+      ms = saved;
+      return good;
+    };
+    if (!members(x, ne ? Str("operator!=") : Str("operator=="))) return done(false);
+    for (u32 i = 0; i < ms.n; i++) cands.push(OpCand{ms[i], x, y, overload::Rewrite{false, false}});
+    if (ne) {
+      if (!members(x, Str("operator=="))) return done(false);
+      Vec<Cand> eqX = ms;
+      ms = Vec<Cand>{};
+      for (u32 i = 0; i < eqX.n; i++) {
+        bool t;
+        if (!target(x, eqX[i], t)) {
+          free(eqX.p);
+          return done(false);
+        }
+        if (t) cands.push(OpCand{eqX[i], x, y, overload::Rewrite{true, false}});
+      }
+      free(eqX.p);
+    }
+    if (!members(y, Str("operator=="))) return done(false);
+    {
+      Vec<Cand> eqY = ms;
+      ms = Vec<Cand>{};
+      for (u32 i = 0; i < eqY.n; i++) {
+        bool t;
+        if (!target(y, eqY[i], t)) {
+          free(eqY.p);
+          return done(false);
+        }
+        if (t) cands.push(OpCand{eqY[i], y, x, overload::Rewrite{true, true}});
+      }
+      free(eqY.p);
+    }
+    // [over.match.viable]: one parameter besides the object parameter, an implicit conversion sequence for
+    // each, in the order of the operands, the reversed candidate's parameters reversed
+    for (u32 k = 0; k < cands.n; k++) {
+      const OpCand& oc = cands[k];
+      const MethodInfo& m = oc.c.m;
+      if (m.paramsN != 1) continue;
+      TypeId pt = methodParams[m.paramsFrom];
+      bool ok = false;
+      overload::Ics ai;
+      bool good = types[pt].kind == TyKind::Ref ? icsRef(types[pt].c, types[pt].inner, oc.a, ok, ai) : icsValue(pt, oc.a, nullptr, ok, ai);
+      if (!good) return done(false);
+      overload::Ics oi;
+      bool oviable;
+      if (m.isStatic) {
+        oi = overload::Ics{};
+        oi.s.src = types.classT(oc.c.obj);
+        oi.s.anyObject = true;
+        oviable = true;
+      } else {
+        oviable = icsObject(oc.c.obj, m.c, m.rq, oc.o, oi);
+      }
+      if (!ok || !oviable) continue;
+      ks.push(k);
+      if (oc.rw.reversed) {
+        icss.push(ai);
+        icss.push(oi);
+      } else {
+        icss.push(oi);
+        icss.push(ai);
+      }
+      rws.push(oc.rw);
+    }
+    char nm[300];
+    const char* opn = ne ? "!=" : "==";
+    if (ks.n == 0) {
+      snprintf(nm, sizeof nm, "no operator function is viable for the operands of '%s' ([over.match.oper]/8)", opn);
+      return done(err(nm));
+    }
+    u32 w = overload::best(ks.n, [&](u32 i, u32 j) {
+      return overload::betterOperator(types, icss.p + i * 2, rws[i], icss.p + j * 2, rws[j], 2);
+    });
+    if (w == NONE) {
+      snprintf(nm, sizeof nm, "'%s' is ambiguous: no candidate is better than all the others ([over.match.best.general]/3)", opn);
+      return done(err(nm));
+    }
+    const OpCand sel = cands[ks[w]];
+    const MethodInfo m = sel.c.m;
+    const char* n = sel.rw.rewritten ? "operator==" : ne ? "operator!=" : "operator==";
+    ClassId oc = isClass(sel.o.ty) ? types[sel.o.ty].cls : sel.c.obj;
+    if (!memberOkIn(sel.c.homesFrom, sel.c.homesN, oc, m.isStatic ? ClassId{} : oc)) {
+      snprintf(nm, sizeof nm, "'%s' is a private or protected member", n);
+      return done(err(nm));
+    }
+    if (m.deleted) {
+      snprintf(nm, sizeof nm, "the member function '%s' is deleted", n);   // [dcl.fct.def.delete]/2
+      return done(err(nm));
+    }
+    // /10: a rewritten operator== returns cv bool
+    if (sel.rw.rewritten && !types.isBasic(m.ret, Basic::Bool))
+      return done(err("a rewritten operator== candidate selected for this operator does not return bool ([over.match.oper]/10)"));
+    if (m.isStatic) return done(err("a static operator function is not in the reference yet"));
+    if (isAbstract(methodParams[m.paramsFrom])) {
+      snprintf(nm, sizeof nm, "'%s' is called with a parameter of abstract class type", n);
+      return done(err(nm));
+    }
+    if (!prvalueOk(m.ret)) return done(false);
+    // [expr.call]/7: the implicit object parameter is initialized with the object, a prvalue materialized,
+    // converted to the member function's class along the unique path
+    u32 oe = sel.o.e;
+    if (!sel.o.lvalue && !sel.o.xv) {
+      if (!dtorCheck(sel.o.ty)) return done(false);   // [class.temporary]/1
+      oe = un(TK::Temp, sel.o.e);
+      prog.exprs[oe].value = sel.o.ty;
+    }
+    BasePath p;
+    if (!pathOf(oc, sel.c.cls, p)) {
+      snprintf(nm, sizeof nm, "'%s' is a member of an ambiguous base class of the class it is named in", n);
+      return done(err(nm));
+    }
+    oe = toBase(oc, p, oe);
+    u32 ae;
+    if (!argConv(methodParams[m.paramsFrom], sel.a, ae)) return done(false);
+    u32 e = un(TK::MCall, oe);
+    prog.exprs[e].cls = sel.c.cls;
+    prog.exprs[e].fn = m.fn;
+    prog.exprs[e].argsFrom = prog.args.n;
+    prog.exprs[e].argsN = 1;
+    prog.args.push(ae);
+    if (m.virt) {
+      prog.exprs[e].vcall = 2;
+      prog.exprs[e].vcls = oc;
+    }
+    u32 call = un(TK::OpCall, e);
+    prog.exprs[call].flag = sel.rw.reversed;
+    out = R{call, m.ret, false, false, false};
+    if (types[m.ret].kind == TyKind::Ref) out = R{un(TK::Deref, call), types[m.ret].inner, true, types[m.ret].c, false};
+    // /10: != by a rewritten candidate is !(x == y) or !(y == x)
+    if (ne && sel.rw.rewritten) out = prInt(Basic::Bool, un(TK::LogNot, rvalue(out).e));
+    return done(true);
+  }
+  // [expr.typeid]/6, /7: the type a type_info object represents for the type of a type-id or an
+  // expression: a reference's referenced type, cv-unqualified, an array's qualification its elements'
+  // (typeidTy in Elab.lean).
+  TypeId typeidTy(TypeId t) {
+    if (types[t].kind == TyKind::Ref) t = types[t].inner;
+    return unqualArray(t, 1000);
+  }
+  TypeId unqualArray(TypeId t, u32 fuel) {
+    if (fuel == 0 || types[t].kind != TyKind::Array) return t;
+    TypeId e = unqualArray(types[t].inner, fuel - 1);
+    return types.array(false, e, types[t].bound);
+  }
+  // The class `n` of the namespace std of the global namespace of the implementation's headers, if the
+  // unit has it, by its keys: the namespace std of the global namespace, the scope its decl event records,
+  // and the class `n` of that scope (Env.stdImplClass); none otherwise.
+  ClassId stdImplClass(Str n) const {
+    if (!lk) return ClassId{};
+    lookup::NsId ns = lk->namespaces.find(lookup::NsKey::mkNamed(lookup::ScopeId{0}, Str("std")));
+    if (ns.v == NONE) return ClassId{};
+    for (u32 i = 0; i < lk->log.size(); i++) {
+      const lookup::Event& e = lk->log.v[i];
+      if (e.tag != lookup::EventKind::Decl || e.scope.v != 0 || !(e.name == Str("std")) ||
+          e.kind.k != lookup::Kind::Namespace || !(e.kind.ns == ns))
+        continue;
+      ClassId c = lk->classes.find(lookup::ClassKey::mkNamed(e.kind.scope, n));
+      for (u32 k = 0; k < implClasses.n; k++)
+        if (implClasses[k] == c) return c;
+      return ClassId{};
+    }
+    return ClassId{};
+  }
+  // [expr.typeid]/8: std::type_info is not predefined; the class of the implementation's <typeinfo>,
+  // complete at analysis's point, which its declaration in the header precedes; else the program is
+  // ill-formed (typeInfoClass in Elab.lean).
+  bool typeInfoClass(ClassId& out) {
+    out = stdImplClass(Str("type_info"));
+    if (out.v != NONE && classComplete(out)) return true;
+    return err("a typeid expression without a standard library declaration of std::type_info before it ([expr.typeid]/8: include <typeinfo>)");
+  }
   // Whether `t` is a class that has a member function `operator==` of its own or of a base class, which
   // only the implementation's `type_info` declares (Env.hasOperatorEq).
   bool hasOperatorEq(TypeId t) const {
@@ -4419,14 +4645,9 @@ struct Sema {
         if (x.op == Str("<=>")) return err("'<=>' is not in the reference yet");
         // [over.match.oper]/3: `x == y` and `x != y` have the member candidates `operator==` of either
         // operand's class, reversed or rewritten (/3.4); only the implementation's `type_info` declares
-        // one (component 12), and overloaded operators are not in the subset
+        // one (component 12)
         if ((x.op == Str("==") || x.op == Str("!=")) && (hasOperatorEq(a.ty) || hasOperatorEq(b.ty)))
-        {
-          char m[300];
-          snprintf(m, sizeof m, "'%.*s' on an object of a class with a member operator== ([over.match.oper]/3; std::type_info's, which needs the built-in hooks of typeid) is not in the reference yet",
-                   x.op.n, x.op.p);
-          return err(m);
-        }
+          return eqOperator(x.op == Str("!="), a, b, out);
         return binaryOp(x.op, a, b, out);
       }
       case EKind::Assign: {
@@ -4781,6 +5002,55 @@ struct Sema {
         if (bound(f.ref, v)) return err("the called name is not a function");
         return callFree(f.ref, f.op, x.argsFrom, x.argsN, out);
       }
+      // [expr.typeid]/6, /7: the type-id's type, a reference's referenced type, cv-unqualified
+      case EKind::TypeidType: {
+        ClassId ti;
+        if (!typeInfoClass(ti) || !checkTy(x.ty)) return false;
+        TypeId t = typeidTy(x.ty);
+        // /2: a class type, or a reference to one, is completely defined
+        if (isClass(t) && !complete(t)) return err("typeid of an incomplete class type ([expr.typeid]/2)");
+        u32 e = mk(TK::TypeInfo);
+        prog.exprs[e].value = t;
+        out = R{e, types.classT(ti), true, true, false};
+        return true;
+      }
+      case EKind::TypeidExpr: {
+        ClassId ti;
+        if (!typeInfoClass(ti)) return false;
+        // /5: an unevaluated operand, unless /4 finds it a glvalue of a polymorphic class type
+        R ru;
+        bool saved = unevaluated;
+        unevaluated = true;
+        bool good = expr(x.a, ru);
+        unevaluated = saved;
+        if (!good) return false;
+        TypeId t = typeidTy(ru.ty);
+        if (isClass(t) && !complete(t)) return err("typeid of an expression of an incomplete class type ([expr.typeid]/2)");
+        if (isClass(ru.ty)) {
+          ClassId c = types[ru.ty].cls;
+          bool prv = !ru.lvalue && !ru.xv;
+          if (!prv && polymorphic(c)) {
+            // /4: the most derived object's type, the operand evaluated; /3: a possibly-parenthesized `*e`,
+            // its operand the pointer
+            R r;
+            if (!expr(x.a, r)) return false;
+            bool star = ast.exprs[x.a].kind == EKind::Unary && ast.exprs[x.a].op == Str("*") && prog.exprs[r.e].kind == TK::Deref;
+            u32 pe = star ? prog.exprs[r.e].a : un(TK::Addr, r.e);
+            u32 e = un(TK::TypeidDyn, pe);
+            prog.exprs[e].cls = c;
+            prog.exprs[e].flag = star;
+            out = R{un(TK::Deref, e), types.classT(ti), true, true, false};
+            return true;
+          }
+          // /5: a prvalue is materialized, a temporary whose destructor is potentially invoked though its
+          // creation is unevaluated ([class.temporary]/1)
+          if (prv && !dtorCheck(ru.ty)) return false;
+        }
+        u32 e = mk(TK::TypeInfo);
+        prog.exprs[e].value = t;
+        out = R{e, types.classT(ti), true, true, false};
+        return true;
+      }
       case EKind::Throw: {
         line = x.line;
         // [expr.throw]/3: rethrow the currently handled exception
@@ -4937,6 +5207,8 @@ struct Sema {
         if (!checkTy(x.ty)) return false;
         // [expr.sizeof]/1, [expr.alignof]/1: a complete type, or a reference to one
         TypeId ty = types[x.ty].kind == TyKind::Ref ? types[x.ty].inner : x.ty;
+        // [expr.sizeof]/1: nor a function type
+        if (x.kind == EKind::SizeofType && types[ty].kind == TyKind::Func) return err("sizeof applied to a function type ([expr.sizeof]/1)");
         if (!complete(ty)) return err("sizeof or alignof applied to an incomplete type");
         u64 v = x.kind == EKind::SizeofType ? sizeOf(x.ty) : alignOf(x.ty);
         out = prInt(Basic::ULong, intLit(Basic::ULong, v));  // [expr.sizeof]
@@ -7133,6 +7405,8 @@ struct Sema {
     const TExpr& x = prog.exprs[e];
     u64 v;
     if ((x.kind == TK::Var && x.flag) || x.kind == TK::StrLit) return true;
+    // a type_info object has static storage duration ([expr.typeid]/1)
+    if (x.kind == TK::TypeInfo) return true;
     if (x.kind == TK::Member) return constAddr(x.a, fuel - 1);
     if (x.kind == TK::Deref && prog.exprs[x.a].kind == TK::Index && prog.exprs[prog.exprs[x.a].a].kind == TK::Decay)
       return constAddr(prog.exprs[prog.exprs[x.a].a].a, fuel - 1) && constEval(prog.exprs[x.a].b, v);
@@ -7227,6 +7501,230 @@ struct Sema {
         if (refCasts(prog.inits[x.listFrom + i].e)) return true;
     return refCasts(x.e) || refCasts(x.e2) || stmtRefCasts(x.s1) || stmtRefCasts(x.s2) || stmtRefCasts(x.s3);
   }
+  // The types of the type_info objects an expression names statically, whether it has a typeid of a
+  // polymorphic glvalue, and one whose operand is a possibly-parenthesized `*e` (TExpr.typeInfoTys,
+  // TExpr.typeidDyns), over the same operands as refCasts.
+  struct TypeidUses {
+    Vec<TypeId> tys;
+    bool dyn = false, star = false;
+  };
+  void typeidUses(u32 e, TypeidUses& u, u32 fuel = 1000000) const {
+    if (e == NONE || fuel == 0) return;
+    const TExpr& x = prog.exprs[e];
+    if (x.kind == TK::TypeInfo) {
+      bool seen = false;
+      for (u32 i = 0; i < u.tys.n; i++) seen |= u.tys[i] == static_cast<TypeId>(x.value);
+      if (!seen) u.tys.push(static_cast<TypeId>(x.value));
+    }
+    if (x.kind == TK::TypeidDyn) {
+      u.dyn = true;
+      u.star |= x.flag;
+    }
+    if (x.kind == TK::Call || x.kind == TK::MCall || x.kind == TK::Ctor || x.kind == TK::Inherit)
+      for (u32 i = 0; i < x.argsN; i++) typeidUses(prog.args[x.argsFrom + i], u, fuel - 1);
+    if (x.kind == TK::Build)
+      for (u32 i = 0; i < x.argsN; i++) typeidUses(prog.inits[x.argsFrom + i].e, u, fuel - 1);
+    if (x.kind == TK::Inherit) {
+      u64 lists[2] = {x.value, x.value2};
+      for (u64 list : lists)
+        for (u32 i = 0; i < u32(list); i++) typeidUses(prog.inits[u32(list >> 32) + i].e, u, fuel - 1);
+    }
+    typeidUses(x.a, u, fuel - 1);
+    typeidUses(x.b, u, fuel - 1);
+    typeidUses(x.c, u, fuel - 1);
+  }
+  void stmtTypeidUses(u32 id, TypeidUses& u) const {
+    if (id == NONE) return;
+    const TStmt& x = prog.stmts[id];
+    if (x.kind == TS::Block || x.kind == TS::Group || x.kind == TS::Try)
+      for (u32 i = 0; i < x.listN; i++) stmtTypeidUses(prog.lists[x.listFrom + i], u);
+    if (x.kind == TS::Try)
+      for (u32 i = 0; i < x.hN; i++) {
+        const THandler& h = prog.handlers[x.hFrom + i];
+        for (u32 k = 0; k < h.initN; k++) typeidUses(prog.inits[h.initFrom + k].e, u);
+        for (u32 k = 0; k < h.bodyN; k++) stmtTypeidUses(prog.lists[h.bodyFrom + k], u);
+      }
+    if (x.kind == TS::Decl)
+      for (u32 i = 0; i < x.listN; i++) typeidUses(prog.inits[x.listFrom + i].e, u);
+    typeidUses(x.e, u);
+    typeidUses(x.e2, u);
+    stmtTypeidUses(x.s1, u);
+    stmtTypeidUses(x.s2, u);
+    stmtTypeidUses(x.s3, u);
+  }
+  // Those of the program analyzed so far (programExprs in Elab.lean).
+  void programTypeidUses(TypeidUses& u) const {
+    for (u32 i = 0; i < prog.funs.n; i++) {
+      const TFun& f = prog.funs[i];
+      for (u32 k = 0; k < f.bodyN; k++) stmtTypeidUses(prog.lists[f.bodyFrom + k], u);
+      for (u32 k = 0; k < f.vbodyN; k++) stmtTypeidUses(prog.lists[f.vbodyFrom + k], u);
+      for (u32 k = 0; k < f.initN; k++) typeidUses(prog.inits[f.initFrom + k].e, u);
+      for (u32 k = 0; k < f.vinitN; k++) typeidUses(prog.inits[f.vinitFrom + k].e, u);
+      for (u32 k = 0; k < f.finishN; k++) typeidUses(prog.inits[f.finishFrom + k].e, u);
+    }
+    for (u32 i = 0; i < prog.globals.n; i++)
+      for (u32 k = 0; k < prog.globals[i].initN; k++) typeidUses(prog.inits[prog.globals[i].initFrom + k].e, u);
+  }
+  // What the mangling of the names of the type_info objects knows of the program (Env.mangleCtx): each
+  // class and enumeration by its key, each namespace by its key; a local or unnamed one is not in the
+  // reference yet.
+  struct MangleCtx : mangle::Ctx {
+    const Sema& s;
+    explicit MangleCtx(const Sema& x) : s(x) {}
+    bool parentOf(lookup::ScopeId sc, const char* local, mangle::Parent& p, const char*& why) const {
+      if (sc.v == 0) {
+        p = mangle::Parent{mangle::PK::Global, NONE};
+        return true;
+      }
+      lookup::NsId n = s.nsOfScope(sc);
+      if (n.v != NONE) {
+        p = mangle::Parent{mangle::PK::Ns, n.v};
+        return true;
+      }
+      why = local;
+      return false;
+    }
+    bool cls(ClassId c, mangle::Ent& out, const char*& why) const override {
+      if (c.v >= s.lk->classes.size()) {
+        why = "internal: a class without a key";
+        return false;
+      }
+      const lookup::ClassKey& k = s.lk->classes.v[c.v];
+      out.name = k.name;
+      if (k.tag == lookup::ClassKeyKind::Named) return parentOf(k.scope, "a local class", out.parent, why);
+      if (k.tag == lookup::ClassKeyKind::Member) {
+        out.parent = mangle::Parent{mangle::PK::Cls, k.cls.v};
+        return true;
+      }
+      why = "an unnamed class";
+      return false;
+    }
+    bool enm(EnumId e, mangle::Ent& out, const char*& why) const override {
+      if (e.v >= s.lk->enums.size()) {
+        why = "internal: an enumeration without a key";
+        return false;
+      }
+      const lookup::EnumKey& k = s.lk->enums.v[e.v];
+      out.name = k.name;
+      if (k.tag == lookup::EnumKeyKind::Named) return parentOf(k.scope, "a local enumeration", out.parent, why);
+      if (k.tag == lookup::EnumKeyKind::Member) {
+        out.parent = mangle::Parent{mangle::PK::Cls, k.cls.v};
+        return true;
+      }
+      why = "an unnamed enumeration";
+      return false;
+    }
+    bool ns(lookup::NsId n, bool& named, Str& name, mangle::Parent& parent, const char*& why) const override {
+      if (n.v >= s.lk->namespaces.size()) {
+        why = "internal: a namespace without a key";
+        return false;
+      }
+      const lookup::NsKey& k = s.lk->namespaces.v[n.v];
+      named = k.tag == lookup::NsKeyKind::Named;
+      name = k.name;
+      return parentOf(k.scope, "a local namespace", parent, why);
+    }
+    bool isStd(lookup::NsId n) const override {
+      if (n.v >= s.lk->namespaces.size()) return false;
+      return s.lk->namespaces.v[n.v] == lookup::NsKey::mkNamed(lookup::ScopeId{0}, Str("std"));
+    }
+    bool fn(lookup::FunId, mangle::FunEnc&, const char*& why) const override {
+      why = "a local class";
+      return false;
+    }
+  };
+  // [expr.typeid]/1: the type_info objects (finish in Elab.lean), decided after the unit's last
+  // declaration, the parser's state still there; a name not in the reference yet is reported by finish
+  // where the reference reports it (typeInfoStop).
+  bool typeInfoObjects() {
+    TypeidUses u;
+    programTypeidUses(u);
+    // [expr.typeid]/3: the null pointer value as the operand of `*` throws a std::bad_typeid,
+    // default-initialized, of the implementation's <typeinfo>, which /8 asks to be included before the
+    // typeid, decided as badCast is
+    if (u.star) {
+      ClassId bt = stdImplClass(Str("bad_typeid"));
+      if (bt.v == NONE) {
+        free(u.tys.p);
+        return err("internal: a typeid without the implementation's std::bad_typeid");
+      }
+      Vec<ClassId> savedAccess = access;
+      access = Vec<ClassId>{};
+      line = 0;
+      R v, t;
+      bool good = valueInitOf(types.classT(bt), v) && throwOf(v, t);
+      free(access.p);
+      access = savedAccess;
+      if (!good) {
+        free(u.tys.p);
+        return false;
+      }
+      prog.badTypeid = t.e;
+    }
+    // one object for each cv-unqualified type a typeid names statically, and, with a typeid of a
+    // polymorphic glvalue, for each polymorphic class
+    if (u.dyn)
+      for (u32 i = 0; i < classes.n; i++)
+        if (classes[i].vN > 0) {
+          TypeId t = types.classT(classes[i].id);
+          bool seen = false;
+          for (u32 k = 0; k < u.tys.n; k++) seen |= u.tys[k] == t;
+          if (!seen) u.tys.push(t);
+        }
+    if (u.tys.n == 0) {
+      free(u.tys.p);
+      return true;
+    }
+    ClassId ti = stdImplClass(Str("type_info"));
+    const ClassInfo* ci = ti.v == NONE ? nullptr : classInfo(ti);
+    u32 k = NONE;
+    for (u32 i = 0; ci && i < ci->n; i++)
+      if (memberInfos[ci->from + i].name == Str("__name")) {
+        k = i;
+        break;
+      }
+    if (!ci || k == NONE) {
+      free(u.tys.p);
+      return err("internal: a typeid without the implementation's std::type_info");
+    }
+    MangleCtx mc(*this);
+    Vec<TGlobal> gs;
+    for (u32 i = 0; i < u.tys.n; i++) {
+      Vec<char> name;
+      const char* why = nullptr;
+      if (!mangle::mangle(types, mc, u.tys[i], name, why)) {
+        if (!typeInfoStop[0])
+          snprintf(typeInfoStop, sizeof typeInfoStop,
+                   "the name of the type_info object of a type with %s (its Itanium mangling not checked against Clang and GCC) is not in the reference yet",
+                   why);
+        free(name.p);
+        continue;
+      }
+      prog.typeInfos.push(u.tys[i]);
+      // its record of the dynamic type std::type_info's, its name the mangled name
+      TGlobal g{Obj::ofTypeInfo(prog.typeInfos.n - 1), types.classT(ti), prog.inits.n, 2};
+      g.constant = true;
+      u32 sd = setDyn(*ci, DynPhase::Constructed, false);
+      u32 str = mk(TK::StrLit);
+      prog.exprs[str].basic = Basic::Char;
+      prog.exprs[str].argsFrom = prog.units.n;
+      prog.exprs[str].argsN = name.n + 1;
+      for (u32 j = 0; j < name.n; j++) prog.units.push(static_cast<u8>(name[j]));
+      prog.units.push(0);
+      prog.inits.push(TInit{prog.paths.n, 0, sd});
+      prog.paths.push(k);
+      prog.inits.push(TInit{prog.paths.n - 1, 1, un(TK::Decay, str)});
+      gs.push(g);
+      free(name.p);
+    }
+    free(u.tys.p);
+    // the type_info objects first, initialized before any other initialization ([basic.start.static]/2)
+    for (u32 i = 0; i < prog.globals.n; i++) gs.push(prog.globals[i]);
+    free(prog.globals.p);
+    prog.globals = gs;
+    return true;
+  }
+  char typeInfoStop[400] = {};
   // Whether the program analyzed so far has a dynamic_cast to a reference type that may throw
   // std::bad_cast ([expr.dynamic.cast]/10; needsBadCast in Elab.lean).
   bool needsBadCast() const {
@@ -7296,7 +7794,7 @@ struct Sema {
       if (!good) return false;
       prog.badCast = t.e;
     }
-    return true;
+    return typeInfoObjects();
   }
   // Where the subset finds that `e` is not a constant expression ([expr.const]): if it calls a function
   // of the implementation's library, the draft could find that it is one, and its constant evaluation is
@@ -11074,6 +11572,14 @@ struct Sema {
             used = odrUses(prog.inits[prog.globals[g].initFrom + j].e, si.id, 0, 1000000);
         if (used) return err("a static data member is odr-used but not defined");
       }
+    // [expr.typeid]/1: a type_info object whose name is not in the reference yet (typeInfoObjects)
+    if (typeInfoStop[0]) {
+      if (diag.ok) {
+        diag.ok = false;
+        snprintf(diag.msg, sizeof diag.msg, "%s", typeInfoStop);
+      }
+      return false;
+    }
     for (u32 i = 0; i < classes.n; i++)
       for (u32 k = 0; k < classes[i].sN; k++) {
         const StaticInfo& si = staticInfos[classes[i].sFrom + k];
@@ -11315,6 +11821,9 @@ struct Sema {
       case TK::Call: case TK::MCall: case TK::Ctor:
       // [class.inhctor.init]/1: a single function call
       case TK::Inherit:
+      // [over.match.oper]/2: the operands of an operator function called in operator notation, unsequenced
+      // as those of the built-in == and != ([intro.execution]/10)
+      case TK::OpCall:
         return true;
       default: return false;
     }
@@ -11378,6 +11887,8 @@ struct Sema {
     }
     // the exception a failed dynamic_cast to a reference type throws, elaborated at the end
     if (prog.badCast != NONE) seqExpr(prog.badCast, o, 1000000);
+    // and the one a typeid of the null pointer value throws ([expr.typeid]/3)
+    if (prog.badTypeid != NONE) seqExpr(prog.badTypeid, o, 1000000);
     return true;
   }
   bool stmtCalls(u32 id) {

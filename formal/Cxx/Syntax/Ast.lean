@@ -232,6 +232,11 @@ inductive Expr where
   /-- throw-expression ([expr.throw]): `throw` with its operand, an assignment-expression, or without
   one, which rethrows the currently handled exception (/3). -/
   | throw : Option Expr → Expr
+  /-- `typeid ( type-id )` ([expr.typeid]/6): the type. -/
+  | typeidType : Ty → Expr
+  /-- `typeid ( expression )` ([expr.typeid]/3 to /5): the operand, its parentheses dropped, so a
+  possibly-parenthesized `*e` (/3) is `.unary "*" e`. -/
+  | typeidExpr : Expr → Expr
 
 /-- initializer-clause: an expression or a braced-init-list ([dcl.init.general]/1), or a
 designated-initializer-clause `.name brace-or-equal-initializer` inside a braced list. -/

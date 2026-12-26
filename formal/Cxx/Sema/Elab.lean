@@ -6,6 +6,7 @@ import Cxx.Sema.MemPtr
 import Cxx.Sema.DynCast
 import Cxx.Sema.Except
 import Cxx.Sema.Adl
+import Cxx.Sema.Mangle
 import Cxx.Dialect
 import Cxx.Policy
 /-! Semantic analysis of the subset: name lookup, types, value categories and the
@@ -34,6 +35,9 @@ static storage duration, else one in each execution of its block or call ([basic
 inductive Obj where
   | var : VarId → Obj
   | temp : TempId → Obj
+  /-- The `type_info` object of entry `k` of the program's table (`Program.typeInfos`; [expr.typeid]/1),
+  which the implementation creates: no variable, an object with static storage duration. -/
+  | typeInfo : Nat → Obj
   deriving DecidableEq, Repr
 
 /-- What a step of a constructor or destructor records of the dynamic type of an object of a
@@ -259,6 +263,23 @@ inductive TExpr where
   run-time check `dynCast` makes on it, which is never the null pointer value; on failure the
   exception semantic analysis decided for the program (`Program.badCast`) is thrown (/10). -/
   | dynCastRef : ClassId → ClassId → TExpr → TExpr
+  /-- An lvalue designating the `type_info` object of the type, cv-unqualified and not a reference
+  ([expr.typeid]/1, /5 to /7): the object of the program's table for it (`Program.typeInfos`), with static
+  storage duration; nothing is evaluated. -/
+  | typeInfo : Ty → TExpr
+  /-- A call of an operator function in operator notation whose operands are unsequenced, as those of the
+  built-in operator are ([over.match.oper]/2; `==` and `!=`, [intro.execution]/10): the call, a member
+  function call (`mcall`) for the object of one operand with the other as its argument, the left operand
+  being the argument if `rev` (a synthesized candidate with the order of its parameters reversed, /3.4);
+  the `Seq` orders the operands as written. -/
+  | opCall : Bool → TExpr → Seq → TExpr
+  /-- `typeid` of a glvalue of the polymorphic class `cls` ([expr.typeid]/4): a pointer to the `type_info`
+  object of the class of the most derived object the glvalue refers to, which the record of its dynamic
+  type gives ([class.cdtor]/5 for an object under construction or destruction). With `star` the operand
+  is a possibly-parenthesized `*e` and the expression is `e`, the pointer: its null pointer value throws
+  the exception semantic analysis decided (`Program.badTypeid`, /3); otherwise the expression is the
+  glvalue's address. -/
+  | typeidDyn : ClassId → Bool → TExpr → TExpr
   /-- [conv.mem]/2: a pointer to member of a base class of class `cls`, at the path of base-specifiers
   `p` from it (the unique one, not through a virtual base class), converted to a pointer to member of
   `cls` (`MemPtr.toDerived`); the null member pointer value to the null member pointer value. -/
@@ -532,13 +553,23 @@ structure Program where
   `std::bad_cast` (component 12), which semantic analysis elaborates at the end of translation
   (`Elab.finish`), its class, constructor and destructor decided there, not by the machine. -/
   badCast : Option TExpr := none
+  /-- The exception a `typeid` of a possibly-parenthesized `*e` throws when `e` is the null pointer value
+  ([expr.typeid]/3), if the program has such a `typeid` of a polymorphic glvalue: the throw-expression
+  `throw std::bad_typeid()` of the implementation's `std::bad_typeid`, decided as `badCast` is. -/
+  badTypeid : Option TExpr := none
+  /-- The `type_info` objects ([expr.typeid]/1), one for each cv-unqualified type a `typeid` names
+  statically (/5, /6) and, if the program has a `typeid` of a polymorphic glvalue (/4), for each
+  polymorphic class: the type and its name, `name()` (the Itanium C++ ABI's mangled name, `Mangle`; a
+  policy entry of component 12). Entry `k` is the object `Obj.typeInfo k`, a global of `globals`. -/
+  typeInfos : List (Ty × String) := []
 
 /-- The operands of a typed expression. -/
 def _root_.Cxx.TExpr.kids : TExpr → List TExpr
   | .load _ a | .decay a | .intConv _ a | .ptrToBool a | .floatConv _ _ a | .fneg _ a | .neg _ a
   | .bitNot _ a | .logNot a | .deref a | .addr a | .enumConv _ _ a | .temp _ a | .member _ _ a
   | .fromVoid _ a | .inThis _ a | .activate _ a | .base _ _ a | .upcast _ _ a | .downcast _ _ a | .asBase a
-  | .target a | .memPtrConv _ _ a | .memPtrCast _ _ a | .dynCast _ _ a | .dynCastRef _ _ a | .throwE _ a => [a]
+  | .target a | .memPtrConv _ _ a | .memPtrCast _ _ a | .dynCast _ _ a | .dynCastRef _ _ a | .throwE _ a
+  | .typeidDyn _ _ a | .opCall _ a _ => [a]
   | .farith _ _ a b _ | .fcmp _ _ a b _ | .arith _ _ a b _ | .shift _ _ a b | .cmp _ _ a b _ | .ptrAdd _ _ a b _
   | .index _ _ a b | .ptrDiff a b _ | .ptrCmp _ a b _ | .memPtrCmp _ _ a b _ | .logAnd a b | .logOr a b | .assign _ a b
   | .comma a b | .memAccess _ a b | .postIncr _ a b => [a, b]
@@ -3559,6 +3590,131 @@ def ofClass (x : ClassId) : Ty → Bool
   | .classT y | .ref _ (.classT y) => x == y
   | _ => false
 
+/-- `x == y` and `x != y` where an operand has a class type with a member `operator==`
+([over.match.oper]/3, /7, /8, /10; [expr.eq]): overload resolution among the member candidates, a search
+for `operator@` in the scope of the class of `x` (complete or being defined), the non-member candidates,
+which unqualified lookup of `operator@` and argument-dependent lookup cannot find in the subset (MODEL.md
+14 [I]: no program declares an operator function other than `operator=`, and the implementation's headers
+declare only members), the built-in candidates, to which an operand of a class type without a conversion
+function converts to none ([over.built]), and the rewritten candidates of /3.4: for `!=`, the member
+candidates of `x == y` that are rewrite targets with first operand `x` (/4), and for both, the synthesized
+candidates with reversed parameters of the members of `y == x` that are rewrite targets with first operand
+`y`; best by `Overload.betterOperator`. The selected candidate is a call in operator notation, its operands
+unsequenced (/2, `TExpr.opCall`); a rewritten one returns cv bool (/10), and for `!=` it is `!(x == y)` or
+`!(y == x)`. -/
+def eqOperator (env : Env) (op : String) (x y : R) : Except Err R := do
+  -- a search for `n` in the scope of the class of `o`, its member functions
+  let members (o : R) (n : String) : Except Err (List Cand) :=
+    match o.ty with
+    | .classT c =>
+      if (env.cls? c).isNone && !env.beingDefined c then pure [] else
+      match env.lookupMember c n with
+      | none => pure []
+      | some mf => match env.candidates mf.decl (mf.found.decls.map (·.val)) (homesNat mf.found.homes) with
+        | some cs => pure cs
+        | none => err env incompleteAccess
+    | _ => pure []
+  -- /4: a member operator== is a rewrite target with first operand `o` unless the search for operator!=
+  -- in the scope of the class of `o` finds a function that would correspond to it ([basic.scope.scope]/4:
+  -- the same parameter-type-list and object parameter)
+  let target (o : R) (c : Cand) : Except Err Bool := do
+    let ne ← members o "operator!="
+    pure !(ne.any fun d => d.m.params == c.m.params && d.m.const == c.m.const && d.m.refQual == c.m.refQual && d.m.static == c.m.static)
+  let direct ← members x s!"operator{op}"
+  let eqX ← if op == "!=" then (do (← members x "operator==").filterM (target x)) else pure []
+  let eqY ← (do (← members y "operator==").filterM (target y))
+  -- each candidate with its object, its argument, and what /3 makes of it
+  let cands : List (Cand × R × R × Overload.Rewrite) :=
+    direct.map (·, x, y, { rewritten := false, reversed := false }) ++
+    eqX.map (·, x, y, { rewritten := true, reversed := false }) ++
+    eqY.map (·, y, x, { rewritten := true, reversed := true })
+  -- [over.match.viable]: one parameter besides the object parameter, and an implicit conversion sequence for
+  -- each; the sequences in the order of the operands, the reversed candidate's parameters reversed
+  let anyObj (c : Cand) : Overload.Ics := .std { src := .classT c.obj, anyObject := true }
+  let tried ← cands.zipIdx.mapM fun ((c, o, a, rw), k) => do
+    match c.m.params with
+    | [pt] => do
+      let ai ← match pt with
+        | .ref q t => icsRef env q t a
+        | _ => icsValue env pt a
+      let oi := if c.m.static then some (anyObj c) else icsObject env c.obj c.m.const c.m.refQual o
+      pure (k, do let oi ← oi; let ai ← ai; pure ((if rw.reversed then [ai, oi] else [oi, ai]), rw))
+    | _ => pure (k, none)
+  let viable := tried.filterMap fun (k, x) => x.map (k, ·)
+  let icsOf (i : Nat) : List Overload.Ics × Overload.Rewrite :=
+    ((viable[i]?).map (·.2)).getD ([], { rewritten := false, reversed := false })
+  match viable with
+  | [] => err env s!"no operator function is viable for the operands of '{op}' ([over.match.oper]/8)"
+  | _ =>
+  match Overload.best (fun i j => Overload.betterOperator (icsOf i) (icsOf j)) (List.range viable.length) with
+  | none => err env s!"'{op}' is ambiguous: no candidate is better than all the others ([over.match.best.general]/3)"
+  | some i =>
+    let some k := (viable[i]?).map (·.1) | err env "internal: the selected operator function"
+    let some (c, o, a, rw) := cands[k]? | err env "internal: the selected operator function"
+    let m := c.m
+    let n := s!"operator{if rw.rewritten then "==" else op}"
+    let oc := match o.ty with | .classT k => k | _ => c.obj
+    if !env.memberOkIn c.homes oc (if m.static then none else some oc) then
+      return ← err env s!"'{n}' is a private or protected member"
+    if m.deleted then return ← err env s!"the member function '{n}' is deleted"          -- [dcl.fct.def.delete]/2
+    -- /10: a rewritten operator== returns cv bool
+    if rw.rewritten && !(match m.ret with | .basic .bool => true | _ => false) then
+      return ← err env "a rewritten operator== candidate selected for this operator does not return bool ([over.match.oper]/10)"
+    if m.static then return ← err env "a static operator function is not in the reference yet"
+    if m.params.any env.abstract then return ← err env s!"'{n}' is called with a parameter of abstract class type"
+    env.prvalueOk m.ret
+    -- [expr.call]/7: the implicit object parameter is initialized with the object, a prvalue materialized,
+    -- converted to the member function's class along the unique path
+    if o.cat == .prvalue then env.dtorCheck o.ty        -- [class.temporary]/1
+    let oe := match o.cat with
+      | .prvalue => TExpr.temp o.ty o.e
+      | _ => o.e
+    let some p := env.path? oc c.cls | return ← err env (memberAmbiguous n)
+    let oe := env.toBase oc p oe
+    let some pt := m.params.head? | err env "internal: the operator function's parameter"
+    let ae ← (Arg.ofR env a).conv pt false
+    let call := TExpr.mcall c.cls m.fn oe [ae] false .unset (if m.virt then some { cls := oc, explicit := true } else none)
+    let call := TExpr.opCall rw.reversed call .unset
+    let r : R := match m.ret with
+      | .ref q t => { e := .deref call, ty := t, cat := .lvalue, const := q }
+      | t => { e := call, ty := t, cat := .prvalue }
+    -- /10: `!=` by a rewritten candidate is `!(x == y)` or `!(y == x)`
+    if op == "!=" && rw.rewritten then pure { e := .logNot (rvalue r).e, ty := .basic .bool, cat := .prvalue } else pure r
+
+/-- The class `n` of the namespace `std` of the global namespace of the implementation's headers
+(component 12), if the translation unit has it, by its keys: the namespace `std` of the global
+namespace (`NsKey.named`, the scope its first definition opened, which its `decl` event records) and the
+class `n` of that scope (`ClassKey.named`); a program cannot declare either (`Parse.stdStop`). -/
+def Env.stdImplClass (env : Env) (n : String) : Option ClassId := do
+  let ns ← env.nsKeys.find? (.named ⟨0⟩ "std")
+  let sc ← env.log.findSome? fun (_, ev) => match ev with
+    | .decl s m (.nspace ns' sc) => if s == ⟨0⟩ && m == "std" && ns' == ns then some sc else none
+    | _ => none
+  let c ← env.classKeys.find? (.named sc n)
+  if env.implClasses.contains c then some c else none
+
+/-- [expr.typeid]/8: `std::type_info` is not predefined; the class of the implementation's `<typeinfo>`
+(`Env.stdImplClass`), complete at analysis's point, which its declaration in the header, the only
+standard library declaration of it, precedes ([basic.lookup.general]/2: the log up to the point); else the
+program is ill-formed. -/
+def typeInfoClass (env : Env) : Except Err ClassId :=
+  match env.stdImplClass "type_info" with
+  | some c => if env.classComplete c then pure c else err env typeInfoMissing
+  | none => err env typeInfoMissing
+where typeInfoMissing := "a typeid expression without a standard library declaration of std::type_info before it ([expr.typeid]/8: include <typeinfo>)"
+
+/-- [expr.typeid]/6, /7: the type a `type_info` object represents for the type of a type-id or an
+expression: a reference's referenced type, cv-unqualified (an array's qualification is its elements',
+[basic.type.qualifier]/3; `Ty` carries no top-level qualification). -/
+def typeidTy (t : Ty) : Ty :=
+  let rec unq : Nat → Ty → Ty
+    | 0, t => t
+    | fuel + 1, .array _ e n => .array false (unq fuel e) n
+    | _, t => t
+  match t with
+  | .ref _ u => unq 1000 u
+  | u => unq 1000 u
+
 def isScalarTy : Ty → Bool
   | .array .. | .classT _ => false
   | _ => true
@@ -3718,6 +3874,37 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
       -- /2: the exception object is copy-initialized from the operand
       let init ← convertTo env ety r
       pure { e := .throwE ety init, ty := .basic .void, cat := .prvalue }
+    -- [expr.typeid]/6, /7: the type-id's type, a reference's referenced type, cv-unqualified
+    | .typeidType ty => do
+      let ti ← typeInfoClass env
+      checkTy env ty
+      let t := typeidTy ty
+      -- /2: a class type, or a reference to one, is completely defined
+      if (match t with | .classT _ => !env.complete t | _ => false) then
+        err env "typeid of an incomplete class type ([expr.typeid]/2)"
+      else pure { e := .typeInfo t, ty := .classT ti, cat := .lvalue, const := true }
+    | .typeidExpr a => do
+      let ti ← typeInfoClass env
+      -- /5: an unevaluated operand, unless /4 finds it a glvalue of a polymorphic class type
+      let ru ← elabExpr fuel { env with unevaluated := true } a
+      let t := typeidTy ru.ty
+      if (match t with | .classT _ => !env.complete t | _ => false) then
+        return ← err env "typeid of an expression of an incomplete class type ([expr.typeid]/2)"
+      match ru.ty with
+      | .classT c =>
+        if ru.cat != .prvalue && env.polymorphic c then do
+          -- /4: the most derived object's type, the operand evaluated; /3: a possibly-parenthesized
+          -- `*e`, its operand the pointer
+          let r ← elabExpr fuel env a
+          let (star, pe) := match a, r.e with
+            | .unary "*" _, .deref p => (true, p)
+            | _, e => (false, .addr e)
+          return { e := .deref (.typeidDyn c star pe), ty := .classT ti, cat := .lvalue, const := true }
+        -- /5: a prvalue is materialized, a temporary whose destructor is potentially invoked though its
+        -- creation is unevaluated ([class.temporary]/1)
+        else if ru.cat == .prvalue then env.dtorCheck ru.ty
+      | _ => pure ()
+      pure { e := .typeInfo t, ty := .classT ti, cat := .lvalue, const := true }
     | .comma a b => do
       let ra ← elabExpr fuel env a
       let rb ← elabExpr fuel env b
@@ -3874,9 +4061,9 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
       else if op == "<=>" then err env "'<=>' is not in the reference yet"
       -- [over.match.oper]/3: `x == y` and `x != y` have the member candidates `operator==` of either
       -- operand's class, reversed or rewritten (/3.4); only the implementation's `type_info` declares one
-      -- (component 12), and overloaded operators are not in the subset
+      -- (component 12)
       else if (op == "==" || op == "!=") && (env.hasOperatorEq ra.ty || env.hasOperatorEq rb.ty) then
-        err env s!"'{op}' on an object of a class with a member operator== ([over.match.oper]/3; std::type_info's, which needs the built-in hooks of typeid) is not in the reference yet"
+        eqOperator env op ra rb
       else binaryOp env op ra rb
     | .assign op a b => do
       let l ← elabExpr fuel env a
@@ -4415,7 +4602,9 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
       checkTy env ty
       -- [expr.sizeof]/1: not an incomplete type
       let ty' := match ty with | .ref _ r => r | r => r
-      if !env.complete ty' then err env "sizeof applied to an incomplete type"
+      -- nor a function type
+      if (match ty' with | .func .. => true | _ => false) then err env "sizeof applied to a function type ([expr.sizeof]/1)"
+      else if !env.complete ty' then err env "sizeof applied to an incomplete type"
       else pure (prInt .ulong (.intLit .ulong (env.sizeOfTy ty)))     -- [expr.sizeof]
     | .alignofType ty => do
       checkTy env ty
@@ -5250,6 +5439,8 @@ def constInit (t : Target) (L : Layouts) (consts : Consts) : Nat → TExpr → B
       | 0, _ => false
       | fuel + 1, x => match x with
         | .var _ true | .strLit .. => true
+        -- a `type_info` object has static storage duration ([expr.typeid]/1)
+        | .typeInfo _ => true
         | .member _ _ a => constAddr fuel a
         | .deref (.index _ _ (.decay a) i) => constAddr fuel a && (constEval t L consts i).isSome
         | _ => false
@@ -7594,6 +7785,44 @@ def programExprs (funs : List TFun) (globals : List TGlobal) : List TExpr :=
   (funs.flatMap fun f => (f.vbody ++ f.body).flatMap (TStmt.exprs 1000000) ++ (f.vinits ++ f.inits ++ f.finish).map (·.2)) ++
     globals.flatMap fun g => g.inits.map (·.2)
 
+/-- The types of the `type_info` objects a typed expression names statically ([expr.typeid]/5, /6), in
+the order they appear. -/
+def _root_.Cxx.TExpr.typeInfoTys : Nat → TExpr → List Ty
+  | 0, _ => []
+  | fuel + 1, e => (match e with | .typeInfo t => [t] | _ => []) ++ e.kids.flatMap (TExpr.typeInfoTys fuel)
+
+/-- For each `typeid` of a polymorphic glvalue in a typed expression ([expr.typeid]/4), whether its
+operand is a possibly-parenthesized `*e` (/3). -/
+def _root_.Cxx.TExpr.typeidDyns : Nat → TExpr → List Bool
+  | 0, _ => []
+  | fuel + 1, e => (match e with | .typeidDyn _ star _ => [star] | _ => []) ++ e.kids.flatMap (TExpr.typeidDyns fuel)
+
+/-- What the mangling of the names of the `type_info` objects knows of the program (`Mangle.Ctx`): each
+class and enumeration by its key, each namespace by its key, `std` the namespace of the global namespace
+of that name. A local class or enumeration and an unnamed one are not in the reference yet. -/
+def Env.mangleCtx (env : Env) : Mangle.Ctx :=
+  let parentOf (sc : Lookup.ScopeId) (what : String) : Except String Mangle.Parent :=
+    if sc == ⟨0⟩ then pure .global else
+    match env.nsOfScope sc with
+    | some n => pure (.ns n)
+    | none => .error s!"a local {what}"
+  { cls := fun c => match env.classKeys.get? c with
+      | some (.named sc n) => do pure { name := n, parent := ← parentOf sc "class" }
+      | some (.member o n) => pure { name := n, parent := .cls o }
+      | some (.unnamed _) => .error "an unnamed class"
+      | none => .error "internal: a class without a key"
+    enm := fun e => match env.enumKeys.get? e with
+      | some (.named sc n) => do pure { name := n, parent := ← parentOf sc "enumeration" }
+      | some (.member o n) => pure { name := n, parent := .cls o }
+      | some (.unnamed _) => .error "an unnamed enumeration"
+      | none => .error "internal: an enumeration without a key"
+    ns := fun n => match env.nsKeys.get? n with
+      | some (.named sc m) => do pure (some m, ← parentOf sc "namespace")
+      | some (.unnamed sc) => do pure (none, ← parentOf sc "namespace")
+      | none => .error "internal: a namespace without a key"
+    isStd := fun n => env.nsKeys.get? n == some (.named ⟨0⟩ "std")
+    fn := fun _ => .error "a local class" }
+
 /-- Whether the program analyzed so far has a `dynamic_cast` to a reference type that may throw
 `std::bad_cast` ([expr.dynamic.cast]/10). -/
 def needsBadCast (env : Env) (prog : Program) : Bool :=
@@ -7603,13 +7832,10 @@ def needsBadCast (env : Env) (prog : Program) : Bool :=
 unit has it, by its keys: the namespace `std` of the global namespace (`NsKey.named`, the scope its first
 definition opened, which its `decl` event records) and the class `bad_cast` of that scope
 (`ClassKey.named`); a program cannot declare either (`Parse.stdStop`). -/
-def Env.badCastClass (env : Env) : Option ClassId := do
-  let ns ← env.nsKeys.find? (.named ⟨0⟩ "std")
-  let sc ← env.log.findSome? fun (_, ev) => match ev with
-    | .decl s n (.nspace ns' sc) => if s == ⟨0⟩ && n == "std" && ns' == ns then some sc else none
-    | _ => none
-  let c ← env.classKeys.find? (.named sc "bad_cast")
-  if env.implClasses.contains c then some c else none
+def Env.badCastClass (env : Env) : Option ClassId := env.stdImplClass "bad_cast"
+
+/-- The same for `std::bad_typeid` ([expr.typeid]/3). -/
+def Env.badTypeidClass (env : Env) : Option ClassId := env.stdImplClass "bad_typeid"
 
 /-- What is checked once the translation unit is complete, and the program it makes. -/
 def finish (env : Env) (prog : Program) : Except Err Program := do
@@ -7713,7 +7939,18 @@ def finish (env : Env) (prog : Program) : Except Err Program := do
           | some bc => do
             let r ← elabExpr 1000 { env with access := [], subobject := none, line := 0 } (.throw (some (.valueInit (.classT bc))))
             pure (some r.e)
-        let exprs := programExprs funs prog.globals ++ badCast.toList
+        -- [expr.typeid]/3: the null pointer value as the operand of `*` in a `typeid` of a polymorphic
+        -- glvalue throws an exception of a type that would match a handler of type std::bad_typeid: the
+        -- implementation throws a std::bad_typeid, default-initialized, of its <typeinfo>, which /8 asks to
+        -- be included before the typeid, decided as badCast is
+        let dyns := (programExprs funs prog.globals).flatMap (TExpr.typeidDyns 1000000)
+        let badTypeid ← if !dyns.any id then pure none else
+          match env.badTypeidClass with
+          | none => .error "internal: a typeid without the implementation's std::bad_typeid"
+          | some bt => do
+            let r ← elabExpr 1000 { env with access := [], subobject := none, line := 0 } (.throw (some (.valueInit (.classT bt))))
+            pure (some r.e)
+        let exprs := programExprs funs prog.globals ++ badCast.toList ++ badTypeid.toList
         let thrown := ((exprs.flatMap (TExpr.throws 1000000)).filterMap fun t => match t with
           | .classT k | .ptr _ (.classT k) => some k
           | _ => none).eraseDups
@@ -7731,12 +7968,34 @@ def finish (env : Env) (prog : Program) : Except Err Program := do
         -- initialization
         let globals := prog.globals.map fun g =>
           { g with unconstructed := if g.constant then [] else declUnconstructed g.inits }
+        -- [expr.typeid]/1: the type_info objects, one for each cv-unqualified type a typeid names
+        -- statically, and, with a typeid of a polymorphic glvalue, one for each polymorphic class; each
+        -- with static storage duration, initialized before any other initialization (static
+        -- initialization, [basic.start.static]/2), its name `name()` the Itanium C++ ABI's mangled name of
+        -- the type (component 12), its record of the dynamic type std::type_info itself's (/1 allows a
+        -- class derived from it, MODEL.md 14 [I]); never destroyed (/1: unspecified)
+        let polys := if dyns.isEmpty then [] else (env.classes.filter (!·.virtuals.isEmpty)).map fun ci => Ty.classT ci.id
+        let tys := ((programExprs funs prog.globals).flatMap (TExpr.typeInfoTys 1000000) ++ polys).eraseDups
+        let typeInfos ← tys.mapM fun t => match Mangle.mangle env.mangleCtx t with
+          | .ok n => pure (t, n)
+          | .error why => .error s!"the name of the type_info object of a type with {why} (its Itanium mangling not checked against Clang and GCC) is not in the reference yet"
+        let tiGlobals ← if typeInfos.isEmpty then pure [] else
+          match (env.stdImplClass "type_info").bind fun c => (env.classes.find? (·.id == c)).map (c, ·) with
+          | none => .error "internal: a typeid without the implementation's std::type_info"
+          | some (ti, ci) =>
+            match ci.members.findIdx? (·.name == "__name") with
+            | none => .error "internal: std::type_info without its name"
+            | some k => pure (typeInfos.zipIdx.map fun ((_, n), i) =>
+                ({ id := .typeInfo i, ty := .classT ti, line := 0, constant := true,
+                   inits := [([], .setDynamic ti .constructed ci.owners),
+                             ([k], .decay (.strLit .char (n.toUTF8.toList.map (·.toNat) ++ [0])))] } : TGlobal))
+        let globals := tiGlobals ++ globals
         -- [class.cdtor]/1: the classes of objects with a non-trivial constructor
         let nontrivialCtors := (env.classes.filter fun ci => ci.ctors.any (fun c => c.user || c.inh.isSome) || !ci.trivialDefault || !ci.trivialCopy).map (·.id)
         pure { prog with funs := funs, layouts := env.layouts, dtors := dtors, functions := env.fns, main := main,
                          vars := env.vars, vtables := vtables, dynClasses := dynClasses, globals := globals,
                          nontrivialCtors := nontrivialCtors, excClasses := excClasses, nothrowFns := env.nothrowFns,
-                         badCast := badCast }
+                         badCast := badCast, badTypeid := badTypeid, typeInfos := typeInfos }
 
 end Elab
 end Cxx

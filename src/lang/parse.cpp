@@ -1176,6 +1176,69 @@ struct Parser {
     return closed;
   }
 
+  // The position after balanced groups `( ... )` and `[ ... ]` from `at`, as many as there are
+  // (afterGroups in Parser.lean).
+  u32 afterGroups(u32 at) const {
+    for (u32 fuel = 100; fuel > 0; fuel--) {
+      const char* o = isPunct("(", at) ? "(" : isPunct("[", at) ? "[" : nullptr;
+      if (!o) return at;
+      const char* c = o[0] == '(' ? ")" : "]";
+      u32 depth = 0, i = at;
+      bool closed = false;
+      for (; i < ts.n; i++) {
+        if (isPunct(o, i)) depth++;
+        else if (isPunct(c, i)) {
+          if (depth <= 1) { closed = true; break; }
+          depth--;
+        }
+      }
+      if (!closed) return at;
+      at = i + 1;
+    }
+    return at;
+  }
+  // [dcl.ambig.res]/2 after `sizeof (` or `typeid (` at `at`: a type-specifier-seq with ptr-operators,
+  // then `(` beginning an abstract declarator or a parameter-declaration-clause, and groups up to the
+  // closing `)`: a construct that could be a type-id, a function type or a parenthesized abstract
+  // declarator (fnTypeIdFollows in Parser.lean).
+  bool fnTypeIdFollows(u32 at) {
+    u32 save = pos;
+    Diag saved = diag;
+    pos = at;
+    bool c;
+    TypeId t;
+    bool r = false;
+    if (declSpecs(c, t)) {
+      ptrOps(c, t);
+      u32 u = pos + 1;
+      r = isPunct("(") && (isPunct(")", u) || isPunct("*", u) || isPunct("&", u) || isPunct("&&", u) || isPunct("...", u) ||
+                           startsType(u)) &&
+          isPunct(")", afterGroups(pos));
+    }
+    pos = save;
+    diag = saved;
+    return r;
+  }
+  // The type-id `T()` or `T(void)` at `at`: a function type with no parameters returning `T` ([dcl.fct]/2,
+  // /3), and the position after it (fnTypeId in Parser.lean).
+  bool fnTypeId(u32 at, TypeId& out, u32& rest) {
+    u32 save = pos;
+    Diag saved = diag;
+    pos = at;
+    bool c;
+    TypeId t;
+    bool r = false;
+    if (declSpecs(c, t)) {
+      ptrOps(c, t);
+      if (isPunct("(") && isPunct(")", pos + 1)) { r = true; rest = pos + 2; }
+      else if (isPunct("(") && isKw("void", pos + 1) && isPunct(")", pos + 2)) { r = true; rest = pos + 3; }
+      if (r) out = types.func(t);
+    }
+    pos = save;
+    diag = saved;
+    return r;
+  }
+
   u32 mk(EKind k, u32 ln) {
     Expr e{};
     e.kind = k;
@@ -1435,8 +1498,36 @@ struct Parser {
       return postfixRest(r);
     }
     if (isKw("reinterpret_cast") || isKw("const_cast")) return fail("this cast is not in the reference yet");
-    // [expr.typeid]: it needs the built-in hooks of each type's std::type_info object (component 12)
-    if (isKw("typeid")) return fail("a typeid expression is not in the reference yet");
+    if (isKw("typeid")) {
+      // typeid ( type-id ), typeid ( expression ), [expr.post.general]; [dcl.ambig.res]/2: what could be a
+      // type-id is one, as for sizeof
+      pos++;
+      if (!expect("(")) return false;
+      if (startsType(pos) && fnTypeIdFollows(pos)) {
+        TypeId t;
+        u32 rest;
+        if (!fnTypeId(pos, t, rest))
+          return fail("a function type or a parenthesized abstract declarator in a type-id is not in the reference yet");
+        pos = rest;
+        if (!expect(")")) return false;
+        r = mk(EKind::TypeidType, ln);
+        ast.exprs[r].ty = t;
+        return postfixRest(r);
+      }
+      if (startsType(pos) && typeIdInParens(pos)) {
+        bool c;
+        TypeId t;
+        if (!typeId(c, t) || !expect(")")) return false;
+        r = mk(EKind::TypeidType, ln);
+        ast.exprs[r].ty = t;
+        return postfixRest(r);
+      }
+      u32 e;
+      if (!expression(e) || !expect(")")) return false;
+      r = mk(EKind::TypeidExpr, ln);
+      ast.exprs[r].a = e;
+      return postfixRest(r);
+    }
     if (startsType(pos)) {
       // simple-type-specifier ( expression-list ): function-style cast, [expr.type.conv]
       bool c;
@@ -1497,7 +1588,20 @@ struct Parser {
     if (isKw("sizeof")) {
       pos++;
       if (isPunct("...")) return fail("'sizeof...' is not in the reference yet");
-      // [dcl.ambig.res]/2: `sizeof(T{...})` and `sizeof(T(...))` are expressions
+      // [dcl.ambig.res]/2: `sizeof(T{...})` and `sizeof(T(...))` are expressions, unless what is in the
+      // parentheses could be a type-id
+      if (isPunct("(") && startsType(pos + 1) && fnTypeIdFollows(pos + 1)) {
+        pos++;
+        TypeId t;
+        u32 rest;
+        if (!fnTypeId(pos, t, rest))
+          return fail("a function type or a parenthesized abstract declarator in a type-id is not in the reference yet");
+        pos = rest;
+        if (!expect(")")) return false;
+        r = mk(EKind::SizeofType, ln);
+        ast.exprs[r].ty = t;
+        return true;
+      }
       if (isPunct("(") && startsType(pos + 1) && typeIdInParens(pos + 1)) {
         pos++;
         bool c;
