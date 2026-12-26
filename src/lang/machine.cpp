@@ -1670,9 +1670,24 @@ struct Machine {
           if (types[ot].kind != TyKind::Class || types[ot].cls != v.cls)
             return ub("[expr.mptr.oper]/4", "a pointer to member applied to an object whose most derived object does not contain the member");
         }
+        // [class.cdtor]/1, /3 (MODEL.md 14 [I]): the steps from the object the value applies to, through
+        // the base class subobjects of `down` to the member, checked as `E1.B::m`'s (checkMemPtrPath in
+        // Machine.lean); the subobject is MemPtr.apply's (apply_origin)
+        lookup::ClassId c = v.upN != 0 ? v.cls : x.cls;
         for (u32 i = v.upN; i < v.n(); i++) {
           if (l.pathN >= kMaxPath) return internal("subobjects nested too deeply");
-          l.path[l.pathN++] = v.steps[i];
+          Loc next;
+          if (!stepChecked(l, c, v.steps[i], next)) return false;
+          l = next;
+          TypeId nt = typeAt(allocs[l.alloc].ty, l.path, l.pathN);
+          if (types[nt].kind != TyKind::Class) {
+            for (u32 j = i + 1; j < v.n(); j++) {
+              if (l.pathN >= kMaxPath) return internal("subobjects nested too deeply");
+              l.path[l.pathN++] = v.steps[j];
+            }
+            break;
+          }
+          c = types[nt].cls;
         }
         return true;
       }

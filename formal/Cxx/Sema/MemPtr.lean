@@ -72,6 +72,15 @@ def apply (L : Layouts) (root : Ty) (obj : List Nat) (v : MemPtrV) : Option (Lis
     | some o => if L.typeAt root o == .classT v.cls then some (o ++ v.down ++ v.member) else none
     | none => none
 
+/-- The object `apply` starts from: the object `E1` designates, or with `up` the object of class `cls` of
+which it is the base class subobject at `up`; `apply`'s subobject is reached from it by `down` and
+`member` (`apply_origin` in `Formal/MemPtr.lean`), the steps the machine checks ([class.cdtor]/1, /3). -/
+def origin (L : Layouts) (root : Ty) (obj : List Nat) (v : MemPtrV) : Option (List Nat) :=
+  if v.up.isEmpty then some obj
+  else match cutSuffix obj v.up with
+    | some o => if L.typeAt root o == .classT v.cls then some o else none
+    | none => none
+
 /-- Whether two classes are one class or one a base class of the other ([class.derived.general]/2). -/
 def related (L : Layouts) (a b : ClassId) : Bool :=
   a == b || (L.baseClasses 1000 a).contains b || (L.baseClasses 1000 b).contains a

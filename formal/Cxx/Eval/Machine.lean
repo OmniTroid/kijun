@@ -547,6 +547,18 @@ def checkSibling (o : Loc) : M Unit := do
         ub "[class.cdtor]/4" "a virtual function called through an object expression that refers to a base class subobject of the complete object of the object under construction or destruction, not to it or a base class subobject of it"
   | none => pure ()
 
+/-- [class.cdtor]/1, /3 (MODEL.md 14 [I]) for `E1.*E2`: each step of the subobject a pointer to member
+selects, from the object at `l` of class `cls` (`MemPtr.origin`) through the base class subobjects of
+its `down` part to the member (`member`), is checked as the member accesses `E1.B::m` are
+(`stepChecked`): a base class of an object and then a non-static member of one referred to. -/
+def checkMemPtrPath (prog : Program) (l : Loc) (cls : Lookup.ClassId) : List Nat → M Unit
+  | [] => pure ()
+  | k :: ks => do
+    let l' ← stepChecked prog l cls k
+    match (← get).layouts.typeAt (← getAlloc l.alloc).ty l'.path with
+    | .classT c' => checkMemPtrPath prog l' c' ks
+    | _ => pure ()
+
 /-- The member or base class subobject `k` of the object of class `cls` that the glvalue designating the
 object at `loc` refers to (`TExpr.member`). -/
 def memberStep (prog : Program) (loc : Loc) (cls : Lookup.ClassId) (k : Nat) : M Loc := do
@@ -1170,11 +1182,15 @@ def evalL (fuel : Nat) (c : Ctx) (e : TExpr) : M Loc :=
         | none => ub "[expr.mptr.oper]/6" "a pointer to member that is the null member pointer value"
         -- the subobject the value selects (`MemPtr.apply`): for a member of an anonymous union member,
         -- through that union, whose active member an access checks as for `E1.E2`
-        | some v => match MemPtr.apply (← get).layouts a.ty loc.path v with
-          | some path => pure { loc with path := path }
+        | some v => match MemPtr.apply (← get).layouts a.ty loc.path v, MemPtr.origin (← get).layouts a.ty loc.path v with
+          | some path, some o => do
+            -- [class.cdtor]/1, /3 (MODEL.md 14 [I]): the steps from the object the value applies to,
+            -- checked as `E1.B::m`'s; the subobject is `apply`'s (`apply_origin`)
+            checkMemPtrPath c.prog { loc with path := o } (if v.up.isEmpty then cls else v.cls) (v.down ++ v.member)
+            pure { loc with path := path }
           -- /4: after a cast to a base class, an object that is not that base class subobject of an
           -- object of the member's class
-          | none => ub "[expr.mptr.oper]/4" "a pointer to member applied to an object whose most derived object does not contain the member"
+          | _, _ => ub "[expr.mptr.oper]/4" "a pointer to member applied to an object whose most derived object does not contain the member"
     | .assign ty l r => do
       -- [expr.assign]/1: the right operand is sequenced before the left operand
       let v ← match ty, r with

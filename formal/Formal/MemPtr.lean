@@ -255,4 +255,16 @@ theorem oneUnion_ok_union (fs : List (Nat × Option Nat)) (h : passes true fs)
   have := h _ hf _ hg
   simpa [oneUnion] using this
 
+/-- S20: `E1.*E2` designates the subobject reached from `origin` by the value's `down` and `member`, the
+steps the machine checks ([class.cdtor]/1, /3, `checkMemPtrPath`): when the checks pass, the result is
+`apply`'s, as before S20, and they apply exactly when `apply` gives one. -/
+theorem apply_origin (L : Layouts) (root : Ty) (obj : List Nat) (v : MemPtrV) :
+    apply L root obj v = (origin L root obj v).map (· ++ (v.down ++ v.member)) := by
+  unfold apply origin
+  split
+  · simp [List.append_assoc]
+  · split
+    · split <;> simp [List.append_assoc]
+    · rfl
+
 end MemPtrProps
