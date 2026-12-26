@@ -23,8 +23,16 @@
 namespace lang {
 namespace lookup {
 
-// A member of class `cls` ([class.mem.general]/3), and its declaration.
-struct Member { ClassId cls; Str name; Kind kind; Access access; EventId id; };
+// A member of class `cls` ([class.mem.general]/3), and its declaration; or, with `viaUsing`, the
+// declaration a member using-declarator of the class names, with the access of the
+// using-declarator's member-declaration ([namespace.udecl]/16, [class.access.general]/4; Member in
+// Lookup.lean).
+struct Member { ClassId cls; Str name; Kind kind; Access access; EventId id; bool viaUsing = false; };
+// Where a lookup set's declarations were found (Home in Lookup.lean), as access control needs it: a
+// record {cls, NONE} for each class in whose scope they were found, followed by one {cls, id, access}
+// for each declaration of the set a member using-declarator of that class names, with its access
+// ([class.member.lookup]/2, [class.access.general]/4).
+struct HomeRec { ClassId cls; EventId id; Access access; };
 // A scope on the chain: the scope its event opened, with that event's region and guard.
 struct Scope {
   ScopeId id;
@@ -141,6 +149,11 @@ struct Found {
   // `viaFrom` of `npool` (Found.named, Found.via in Lookup.lean).
   const Vec<Named>* npool = nullptr;
   u32 namedFrom = 0, namedN = 0, viaFrom = 0, viaN = 0;
+  // For a search in the scope of a class, where its lookup set was found (Found.homes in Lookup.lean):
+  // `homesN` records from `homesFrom` of `hpool` (State::homePool).
+  const Vec<HomeRec>* hpool = nullptr;
+  u32 homesFrom = 0, homesN = 0;
+  const HomeRec& home(u32 i) const { return (*hpool)[homesFrom + i]; }
   const Named& named(u32 i) const { return (*npool)[namedFrom + i]; }
   const Named& via(u32 i) const { return (*npool)[viaFrom + i]; }
   static Found of(Kind k, EventId id) {
@@ -164,6 +177,9 @@ struct Found {
       if (named(i).id != o.named(i).id || !sameKind(named(i).kind, o.named(i).kind)) return false;
     for (u32 i = 0; i < viaN; i++)
       if (via(i).id != o.via(i).id || !sameKind(via(i).kind, o.via(i).kind)) return false;
+    if (homesN != o.homesN) return false;
+    for (u32 i = 0; i < homesN; i++)
+      if (!(home(i).cls == o.home(i).cls) || home(i).id != o.home(i).id || home(i).access != o.home(i).access) return false;
     return kind == o.kind && ty == o.ty && typedef_ == o.typedef_ && ns == o.ns && nsScope == o.nsScope && set == o.set &&
            decl == o.decl && id == o.id &&
            injected == o.injected && inaccessible == o.inaccessible && in == o.in && naming == o.naming &&
@@ -173,6 +189,7 @@ struct Found {
   // types they designate (/2), other declarations as the sets of the members of one class
   // (Found.sameDecls in Lookup.lean; the members of the name in one class, of one kind, are one set
   // at a point, those of two classes disjoint).
+  // When a member using-declarator gave either set (`pool`), State::sameDeclsOf compares the sets.
   bool sameDecls(const Found& o) const {
     if (kind == Type || o.kind == Type) return kind == o.kind && ty == o.ty;
     return kind == o.kind && decl == o.decl;
@@ -224,6 +241,22 @@ inline void usingMemberMessage(char* buf, u32 cap, Str n) {
            (int)n.n, n.p);
 }
 
+// [namespace.udecl]/3, /8 and the reference's limit in a class: the messages (memberUsingNotBase,
+// memberUsingDuplicate, memberUsingMixed, memberUsingFunctionMessage in Lookup.lean).
+inline void memberUsingNotBase(char* buf, u32 cap, Str n) {
+  snprintf(buf, cap,
+           "the using-declarator names '%.*s', which is not an enumerator, through a nested-name-specifier that does not name a base class of the current class ([namespace.udecl]/3)",
+           (int)n.n, n.p);
+}
+inline void memberUsingDuplicate(char* buf, u32 cap, Str n) {
+  snprintf(buf, cap, "a declaration of '%.*s' is named by two using-declarators that inhabit the same class scope ([namespace.udecl]/8)",
+           (int)n.n, n.p);
+}
+inline const char* memberUsingMixed() {
+  return "a member using-declarator naming a type beside a member of its name that is not one, or the reverse, is not in the reference yet";
+}
+inline const char* memberUsingFunctionMessage() { return "a member using-declaration naming a member function is not in the reference yet"; }
+
 // A lookup set S(N, C) ([class.member.lookup]/2; LSet in Lookup.lean): its subobject set (empty: an
 // empty set), whether its declaration set is invalid, and otherwise that set as the search in the
 // class that declares the members found it. The subobjects are those of C (Sub), a virtual base
@@ -249,7 +282,10 @@ struct LSet {
   }
   // [class.member.lookup]/5: merging the lookup set `b` of a base class subobject into this one, both
   // sets of subobjects of class `c` (LSet.merge). Takes `b`'s subobjects.
-  void merge(const AccessView& v, ClassId c, LSet& b) {
+  // `same` compares two declaration sets (State::sameDeclsOf), `unite` unites the homes of two shared
+  // ones (State::uniteHomes).
+  template <class S, class U>
+  void merge(const AccessView& v, ClassId c, LSet& b, S& same, U& unite) {
     if (b.subs.n == 0 || allBelow(v, c, b, *this)) { b.release(); return; }
     if (subs.n == 0 || allBelow(v, c, *this, b)) {
       release();
@@ -257,8 +293,10 @@ struct LSet {
       b.subs = Vec<Sub>{};
       return;
     }
-    if (!invalid && !b.invalid && f.sameDecls(b.f)) f.inaccessible = f.inaccessible && b.f.inaccessible;
-    else invalid = true;
+    if (!invalid && !b.invalid && same(f, b.f)) {
+      f.inaccessible = f.inaccessible && b.f.inaccessible;
+      unite(f, b.f);
+    } else invalid = true;
     for (u32 i = 0; i < b.subs.n; i++)
       if (!has(b.subs[i])) subs.push(b.subs[i]);
     b.release();
@@ -282,8 +320,8 @@ struct LSet {
 // [class.member.lookup]/3, /4 (lookupSet in Lookup.lean): the lookup set of a name in class `x`:
 // what the search in its scope finds (`find(x, f)`), with `x` as the subobject, else the lookup
 // sets of its direct base class subobjects merged in turn, in the order of their base-specifiers.
-template <class F>
-LSet lookupSetOf(const AccessView& v, ClassId x, F& find, u32 fuel = 1000) {
+template <class F, class S, class U>
+LSet lookupSetOf(const AccessView& v, ClassId x, F& find, S& same, U& unite, u32 fuel = 1000) {
   LSet r;
   if (fuel == 0) return r;
   Found f;
@@ -296,9 +334,9 @@ LSet lookupSetOf(const AccessView& v, ClassId x, F& find, u32 fuel = 1000) {
   for (u32 i = 0; i < nb; i++) {
     ClassId b = v.baseClass(x, i);
     bool virt = v.isVirtualBase(x, i);
-    LSet s = lookupSetOf(v, b, find, fuel - 1);
+    LSet s = lookupSetOf(v, b, find, same, unite, fuel - 1);
     for (u32 j = 0; j < s.subs.n; j++) s.subs[j] = AccessView::under(s.subs[j], virt, b, i);
-    r.merge(v, x, s);
+    r.merge(v, x, s, same, unite);
   }
   return r;
 }
@@ -332,6 +370,8 @@ struct State {
   // The declarations with their kinds that results hold as Found.named and Found.via (Found::npool):
   // it only grows.
   mutable Vec<Named> namedPool;
+  // The homes that results of searches in class scopes hold (Found::hpool): it only grows.
+  mutable Vec<HomeRec> homePool;
   // The tables of classes and enumerations, entities whose IDs the parser decides from their keys
   // before it stores them (MODEL.md 3, E1; declareClassKey, declareEnumKey). They grow with the log,
   // and `restore` cuts them with it.
@@ -537,8 +577,97 @@ struct State {
         out = Member{x, e.name, e.kind, e.access, EventId{i - 1}};
         return true;
       }
+      // a member using-declarator, replaced by the declaration it names ([basic.lookup.general]/3)
+      if (e.tag == EventKind::MemberUsing && e.cls == x && e.name == n) {
+        out = Member{x, e.name, e.kind, e.access, e.target, true};
+        return true;
+      }
     }
     return false;
+  }
+  // The lookup set of `n` in class `x` itself and its home (readOwnSet in Lookup.lean): the latest
+  // member `m`, and `f` with what it found, its class `x` and its home (homeOf); if a member
+  // using-declarator gives any declaration of the set, the set in the pool (lookupSet).
+  bool readOwnSet(ClassId x, Str n, Member& m, Found& f) const {
+    if (!readOwn(x, n, m)) return false;
+    f = Found::of(m.kind, m.id);
+    f.decl = x;
+    f.hpool = &homePool;
+    f.homesFrom = homePool.n;
+    homePool.push(HomeRec{x, EventId{}, Access::Public});
+    bool type = m.kind.k == Kind::Type, any = false;
+    for (u32 i = end(); i > 0; i--) {
+      const Event& e = log.v[i - 1];
+      if (e.tag == EventKind::MemberUsing && e.cls == x && e.name == n && (e.kind.k == Kind::Type) == type) {
+        homePool.push(HomeRec{x, e.target, e.access});
+        any = true;
+      }
+    }
+    f.homesN = homePool.n - f.homesFrom;
+    if (any) {
+      f.pool = &unitedPool;
+      f.poolFrom = unitedPool.n;
+      for (u32 i = end(); i > 0; i--) {
+        const Event& e = log.v[i - 1];
+        if (!(e.cls == x) || !(e.name == n) || (e.kind.k == Kind::Type) != type) continue;
+        if (e.tag == EventKind::Member) unitedPool.push(i - 1);
+        else if (e.tag == EventKind::MemberUsing) unitedPool.push(e.target.v);
+      }
+      f.poolN = unitedPool.n - f.poolFrom;
+    }
+    return true;
+  }
+  // [class.member.lookup]/5: whether the declaration sets of two lookup sets of `n` are the same
+  // (Found.sameDecls): types by the types they designate; other declarations as sets, which differ for
+  // two classes unless a member using-declarator gave one of them.
+  bool sameDeclsOf(const Found& a, const Found& b, Str n) const {
+    if (a.kind == Found::Type || b.kind == Found::Type || (!a.pool && !b.pool)) return a.sameDecls(b);
+    Vec<u32> x, y;
+    lookupSet(a, n, x);
+    lookupSet(b, n, y);
+    bool same = true;
+    for (u32 i = 0; i < x.n && same; i++) {
+      bool in = false;
+      for (u32 j = 0; j < y.n && !in; j++) in = x[i] == y[j];
+      same = in;
+    }
+    for (u32 j = 0; j < y.n && same; j++) {
+      bool in = false;
+      for (u32 i = 0; i < x.n && !in; i++) in = x[i] == y[j];
+      same = in;
+    }
+    free(x.p);
+    free(y.p);
+    return same;
+  }
+  // The homes of a shared declaration set ([class.member.lookup]/5): those of `a`, then those of `b`
+  // that `a` does not have (LSet.merge).
+  void uniteHomes(Found& a, const Found& b) const {
+    if (b.homesN == 0) return;
+    u32 from = homePool.n;
+    for (u32 i = 0; i < a.homesN; i++) homePool.push(a.home(i));
+    // each home is its record {cls, NONE} and the records after it of the same class
+    u32 i = 0;
+    while (i < b.homesN) {
+      u32 j = i + 1;
+      while (j < b.homesN && b.home(j).id.v != NONE) j++;
+      // whether `a` has this home: the same class with the same records
+      bool has = false;
+      for (u32 k = 0; k < a.homesN && !has; k++) {
+        if (a.home(k).id.v != NONE || !(a.home(k).cls == b.home(i).cls)) continue;
+        u32 l = k + 1;
+        while (l < a.homesN && a.home(l).id.v != NONE) l++;
+        has = l - k == j - i;
+        for (u32 q = 0; has && q < j - i; q++)
+          has = a.home(k + q).id == b.home(i + q).id && a.home(k + q).access == b.home(i + q).access;
+      }
+      if (!has)
+        for (u32 q = i; q < j; q++) homePool.push(b.home(q));
+      i = j;
+    }
+    a.hpool = &homePool;
+    a.homesFrom = from;
+    a.homesN = homePool.n - from;
   }
 
   bool isUnion(ClassId c) const { ClassIdx r; return readCls(c, r) && log[r.decl].isUnion; }
@@ -654,6 +783,16 @@ struct State {
   }
   // [class.mem.general]/8: complete at the closing brace.
   void complete(ClassId c) { add(Event::mkComplete(c)); }
+  // A using-declarator that is a member-declaration of class `c` with access `a` binds `n` in the scope
+  // of `c` to the declarations `named`, at its locus ([basic.scope.pdecl]/4): one `memberUsing` event for
+  // each ([namespace.udecl]/1). It declares no member ([class.mem.general]/4). Mirrors
+  // State.declareMemberUsing.
+  void declareMemberUsing(ClassId c, Access a, Str n, const Named* named, u32 k) {
+    for (u32 i = 0; i < k; i++) add(Event::mkMemberUsing(c, a, n, named[i].kind, named[i].id));
+  }
+  // Whether class `b` is a base class of class `d` ([class.derived.general]/2), by the log's `define`
+  // events (isBaseOf in Parser.lean).
+  bool isBaseOf(ClassId d, ClassId b) const;
   // [dcl.enum]/6: an enumeration is complete.
   void completeEnum(EnumId e) { add(Event::mkEnumComplete(e)); }
 
@@ -959,10 +1098,8 @@ struct State {
     View v(*this, c, false);
     auto find = [&](ClassId x, Found& f) {
       Member m;
-      if (readOwn(x, n, m)) {
+      if (readOwnSet(x, n, m, f)) {
         if (typeOnly && m.kind.k != Kind::Type) return false;   // not considered: on to the base classes
-        f = Found::of(m.kind, m.id);
-        f.decl = x;
         f.naming = c;
         f.inaccessible = m.kind.k == Kind::Type && x != c && !v.memberAccessible(x, m.access, c);
         return true;
@@ -979,7 +1116,9 @@ struct State {
       f.inaccessible = x != c && !v.memberAccessible(x, Access::Public, c);
       return true;
     };
-    LSet set = lookupSetOf(View(*this), c, find);
+    auto same = [&](const Found& a, const Found& b) { return sameDeclsOf(a, b, n); };
+    auto unite = [&](Found& a, const Found& b) { uniteHomes(a, b); };
+    LSet set = lookupSetOf(View(*this), c, find, same, unite);
     bool r = set.result(c, out);
     set.release();
     return r;
@@ -1004,13 +1143,27 @@ struct State {
     const Scope& s = scopes[si];
     if (declOf(s.id, n, Want::All, false, out, via)) return true;
     if (s.region == Region::Class || s.region == Region::Complete) {
-      Member m;
-      if (readOwn(s.cls, n, m)) {
-        out = Found::of(m.kind, m.id);
-        out.decl = s.cls;
-        out.naming = s.cls;
-        return true;
+      // the class's own members; its member using-declarators correspond to none, the declarations
+      // they name reported in `via` ([namespace.udecl]/8, /10)
+      note(Read::mkMember(s.cls, n));
+      bool found = false;
+      for (u32 i = end(); i > 0; i--) {
+        const Event& e = log.v[i - 1];
+        if (!(e.cls == s.cls) || !(e.name == n)) continue;
+        if (e.tag == EventKind::MemberUsing) {
+          if (via) via->push(Named{e.target, e.kind});
+        } else if (e.tag == EventKind::Member && !found) {
+          out = Found::of(e.kind, EventId{i - 1});
+          out.decl = s.cls;
+          out.naming = s.cls;
+          out.hpool = &homePool;
+          out.homesFrom = homePool.n;
+          homePool.push(HomeRec{s.cls, EventId{}, Access::Public});
+          out.homesN = 1;
+          found = true;
+        }
       }
+      return found;
     }
     return false;
   }
@@ -1286,9 +1439,7 @@ struct State {
       case Lookup::Member: {
         auto find = [&](ClassId x, Found& g) {
           Member m;
-          if (readOwn(x, n, m)) {
-            g = Found::of(m.kind, m.id);
-            g.decl = x;
+          if (readOwnSet(x, n, m, g)) {
             g.naming = c;
             return true;
           }
@@ -1304,16 +1455,16 @@ struct State {
           g.injected = true;
           return true;
         };
-        LSet set = lookupSetOf(View(*this), c, find);
+        auto same = [&](const Found& a, const Found& b) { return sameDeclsOf(a, b, n); };
+        auto unite = [&](Found& a, const Found& b) { uniteHomes(a, b); };
+        LSet set = lookupSetOf(View(*this), c, find, same, unite);
         set.result(c, f);
         set.release();
         return f;
       }
       case Lookup::Own: {
         Member m;
-        if (readOwn(c, n, m)) {
-          f = Found::of(m.kind, m.id);
-          f.decl = c;
+        if (readOwnSet(c, n, m, f)) {
           f.naming = c;
           return f;
         }
@@ -1476,10 +1627,23 @@ struct State {
 
   // Whether member `n` of class `c`, designated in `c`, can be named here ([class.access.base]/5);
   // an injected-class-name is a public member ([class.pre]/2).
+  // In each class where the lookup set was found: the access of the using-declarator that names the
+  // declaration there, else of its member-declaration ([class.access.general]/4; memberAccessibleQ).
   bool memberAccessible(ClassId c, Str n) const {
     Found f = classifyFresh(Lookup::Member, n, c, ScopeId{});
     if (f.decl.v == NONE) return true;
-    return View(*this).memberAccessible(f.decl, f.injected ? Access::Public : declaredAccess(f.decl, n), c);
+    if (f.homesN == 0) return View(*this).memberAccessible(f.decl, f.injected ? Access::Public : declaredAccess(f.decl, n), c);
+    for (u32 i = 0; i < f.homesN; i++) {
+      if (f.home(i).id.v != NONE) continue;
+      ClassId y = f.home(i).cls;
+      Access acc = Access::Public;
+      bool viaUsing = false;
+      for (u32 j = i + 1; j < f.homesN && f.home(j).id.v != NONE; j++)
+        if (f.home(j).id == f.id) { acc = f.home(j).access; viaUsing = true; }
+      if (!viaUsing) acc = f.injected ? Access::Public : declaredAccess(y, n);
+      if (View(*this).memberAccessible(y, acc, c)) return true;
+    }
+    return false;
   }
 
   // The log in its text form (printLog in Lookup.lean), then the tables of namespaces, classes and
@@ -1496,6 +1660,8 @@ struct State {
     print(out, enums, cx);
   }
 };
+
+inline bool State::isBaseOf(ClassId d, ClassId b) const { return View(*this).derived(d, b); }
 
 }  // namespace lookup
 }  // namespace lang

@@ -138,6 +138,11 @@ instance : LawfulBEq Ty where
   eq_of_beq h := (Ty.beq_iff _ _).1 h
   rfl := (Ty.beq_iff _ _).2 rfl
 
+/-- Access to a member, [class.access]. -/
+inductive Access where
+  | pub | prot | priv
+  deriving DecidableEq, Repr
+
 /-- What the parser's name lookup answered for a name ([basic.lookup], `Lookup.classify`;
 MODEL.md 14): the declarations it found, by the IDs of their events in the log, latest first (the
 lookup set, [basic.lookup.general]/3), and, for a member found by a search in the scope of a class,
@@ -161,6 +166,11 @@ structure Ref where
   declarations named by the using-declarators of the innermost scope, which it must not potentially
   conflict with ([namespace.udecl]/10). -/
   via : List Nat := []
+  /-- For a member found by a search in the scope of a class, where its lookup set was found
+  (`Lookup.Found.homes`): each class in whose scope it was found, with the declarations a member
+  using-declarator of that class names and the access of that using-declarator, which access control is
+  applied to ([class.access.general]/4). -/
+  homes : List (Lookup.ClassId × List (Nat × Access)) := []
   deriving BEq, Repr
 
 /-- The notation of an explicit type conversion: C-style ([expr.cast]), functional ([expr.type.conv]),
@@ -230,11 +240,6 @@ inductive Init where
   | list : List Init → Init
   | desig : String → Init → Init
 end
-
-/-- Access to a member, [class.access]. -/
-inductive Access where
-  | pub | prot | priv
-  deriving DecidableEq, Repr
 
 structure Param where
   name : String
@@ -360,6 +365,24 @@ structure UsingDecl where
   prior : Ref := {}
   deriving Repr
 
+/-- A using-declarator that is a member-declaration ([namespace.udecl]/3): its terminal name, the access
+of its member-declaration (/16), the events of the declarations it names (/1), which the parser bound
+the name to in the class scope at its locus ([basic.scope.pdecl]/4), what the lookup for it found
+(`found`, whose ambiguity semantic analysis judges, [basic.lookup.general]/1), the class its
+nested-name-specifier names if it names a class, and whether that is a base class of the class (/3:
+otherwise it names only enumerators); its place in the member-specification (`MethodDef.place`). It
+declares no member ([class.mem.general]/4). -/
+structure MemberUsing where
+  name : String
+  access : Access
+  named : List Nat
+  found : Ref := {}
+  cls : Option Lookup.ClassId := none
+  base : Bool := false
+  line : Nat := 0
+  place : Nat × Nat := (0, 0)
+  deriving Repr
+
 mutual
 /-- Statements, [stmt]. -/
 inductive Stmt where
@@ -437,6 +460,8 @@ structure ClassDef where
   final : Bool := false
   /-- The event of its completion, at its closing brace ([class.mem.general]/8). -/
   done : Nat := 0
+  /-- Its member using-declarators ([namespace.udecl]/3), in order. -/
+  usings : List MemberUsing := []
 
 /-- A nested type defined in a member-specification ([class.mem.general]/4): a class, or an
 enumeration with the access of its member-declaration. -/

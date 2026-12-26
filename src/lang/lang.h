@@ -112,6 +112,9 @@ struct Ref {
   // the declarations named by the using-declarators of the innermost scope, which it must not
   // potentially conflict with ([namespace.udecl]/10), `viaN` event IDs from `viaFrom` in `ids`.
   u32 viaFrom = 0, viaN = 0;
+  // For a member found by a search in the scope of a class, where its lookup set was found
+  // (lookup::Found::hpool): `homesN` records from `homesFrom` in `homes` (Ref.homes in Ast.lean).
+  u32 homesFrom = 0, homesN = 0;
 };
 
 enum class SKind : u8 {
@@ -226,6 +229,7 @@ struct ClassDef {
   u32 nbases = 0;
   bool final_ = false;                 // marked `final` ([class.pre]/1)
   u32 done = 0;   // the event of its completion ([class.mem.general]/8)
+  u32 usingsFrom = 0, usingsN = 0;   // in `memberUsings`: its member using-declarators, in order
 };
 // A nested type defined in a member-specification ([class.mem.general]/5): a class (an index
 // in `classes`) or an enumeration (an index in `enums`, with the access of its
@@ -383,6 +387,30 @@ struct UsingDecl {
   u32 prior = 0xffffffffu;
 };
 
+// A record of the homes of a Ref (lookup::HomeRec): {cls, NONE} for each class where the lookup set
+// was found, followed by {cls, id, access} for each declaration a member using-declarator of it names.
+struct RefHome {
+  lookup::ClassId cls{};
+  u32 id = 0xffffffffu;
+  Access access = Access::Public;
+};
+
+// A using-declarator that is a member-declaration ([namespace.udecl]/3; MemberUsing in Ast.lean): its
+// terminal name, the access of its member-declaration (/16), the events of the declarations it names
+// (`namedN` from `namedFrom` in `ids`), what the lookup for it found (an index in `refs`), the class its
+// nested-name-specifier names if it names one, whether that is a base class of the class, its line and
+// its place in the member-specification. It declares no member ([class.mem.general]/4).
+struct MemberUsing {
+  Str name;
+  Access access = Access::Public;
+  u32 namedFrom = 0, namedN = 0;
+  u32 found = 0xffffffffu;
+  lookup::ClassId cls{};
+  bool base = false;
+  u32 line = 0;
+  u32 place = 0, nplace = 0;
+};
+
 struct TopDecl {
   bool isFunc;
   u32 line;
@@ -412,6 +440,8 @@ struct Ast {
   Vec<Handler> handlers;
   Vec<FunDef> funs;
   Vec<UsingDecl> usings;
+  Vec<MemberUsing> memberUsings;
+  Vec<RefHome> homes;
   Vec<TopDecl> top;
   Vec<Str> strs;
   Vec<Ref> refs;

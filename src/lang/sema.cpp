@@ -1361,9 +1361,46 @@ struct Sema {
   // the class whose scope declares them, the number of base class hops from `c` up to it, and the
   // entity the name denotes, that of the first declaration of the set that has one (as `bound`),
   // none for a member type or an injected-class-name.
+  // An access option of a member (MemberFound.homes in Elab.lean): a class as which access control
+  // sees the member, with its access there.
+  struct HomeOpt { ClassId cls; Access acc; };
+  Vec<HomeOpt> homeOpts;
+  // The classes and accesses as which access control sees the declaration `id`, of declared access
+  // `acc`, in the homes `h` (`hn` records, lookup::HomeRec or RefHome): in each home, the access of the
+  // member using-declarator of that class that names it ([class.access.general]/4,
+  // [namespace.udecl]/16), or else its own; with no homes, the class `x` that declares it. Appended to
+  // homeOpts (Env.homesOf).
+  template <class H>
+  void homesOf(const H* h, u32 hn, u32 id, ClassId x, Access acc, u32& from, u32& n) {
+    from = homeOpts.n;
+    if (hn == 0) homeOpts.push(HomeOpt{x, acc});
+    for (u32 i = 0; i < hn; i++) {
+      if (idOf(h[i]) != NONE) continue;
+      Access a = acc;
+      for (u32 j = i + 1; j < hn && idOf(h[j]) != NONE; j++)
+        if (idOf(h[j]) == id) a = h[j].access;
+      homeOpts.push(HomeOpt{h[i].cls, a});
+    }
+    n = homeOpts.n - from;
+  }
+  static u32 idOf(const lookup::HomeRec& h) { return h.id.v; }
+  static u32 idOf(const RefHome& h) { return h.id; }
+  // Whether a member that access control sees as the members `n` options from `from` of homeOpts,
+  // designated in class `nc`, can be named here: as one of them ([class.access.base]/5; [class.paths]/1)
+  // (Env.memberOkIn).
+  bool memberOkIn(u32 from, u32 n, ClassId nc, ClassId obj) const {
+    for (u32 i = 0; i < n; i++)
+      if (memberOk(homeOpts[from + i].cls, homeOpts[from + i].acc, nc, obj)) return true;
+    return false;
+  }
   struct MemberFound {
     lookup::Found f;
+    // the class of which the member is a direct member: its entity's owner, also when a member
+    // using-declarator of another class named it; else the class the search found it in
+    // (MemberFound.decl in Elab.lean)
     ClassId decl;
+    // as which members access control sees it (homeOpts)
+    u32 homesFrom = 0, homesN = 0;
     // the path from the class searched to its base class subobject of `decl`, if `decl` is an
     // unambiguous base of it ([expr.ref]/9)
     bool hasPath = false;
@@ -1387,20 +1424,25 @@ struct Sema {
     out = MemberFound{};
     out.f = f;
     out.decl = f.decl;
-    out.hasPath = pathOf(c, f.decl, out.path);
     out.setFrom = foundIds.n;
     lk->lookupSet(f, n, foundIds);
     out.setN = foundIds.n - out.setFrom;
+    u32 entId = NONE;
     for (u32 i = 0; i < out.setN; i++)
       if (const VarInfo* v = entity(foundIds[out.setFrom + i])) {
         out.hasEnt = true;
         out.ent = *v;
+        entId = foundIds[out.setFrom + i];
         if (f.naming.v != NONE && v->owner.v != NONE && f.naming != v->owner) {
           out.ent.viaCls = f.naming;
           out.ent.viaDecl = v->owner;
         }
+        if (v->owner.v != NONE) out.decl = v->owner;
         break;
       }
+    out.hasPath = pathOf(c, out.decl, out.path);
+    homesOf(f.homesN ? &f.home(0) : (const lookup::HomeRec*)nullptr, f.homesN, entId, f.decl, out.hasEnt ? out.ent.acc : Access::Public,
+            out.homesFrom, out.homesN);
     return true;
   }
   // Class member lookup of `n` in class `c` from the point (lookupMember), for class member access,
@@ -1616,14 +1658,14 @@ struct Sema {
     const VarInfo& v = mf.ent;
     if (v.global) {
       found = true;
-      if (!memberOk(mf.decl, v.acc, desig, ClassId{})) return err("the member is private or protected");
+      if (!memberOkIn(mf.homesFrom, mf.homesN, desig, ClassId{})) return err("the member is private or protected");
       if (v.var.v == NONE) return err("internal: a static data member without its variable");
       out = staticVar(StaticInfo{v.name, v.ty, v.c, v.acc, v.var, false, false});
       return true;
     }
     if (!v.isEnumerator) return true;
     found = true;
-    if (!memberOk(mf.decl, v.acc, desig, ClassId{})) return err("the member is private or protected");
+    if (!memberOkIn(mf.homesFrom, mf.homesN, desig, ClassId{})) return err("the member is private or protected");
     const EnumInfo* ei = enumOf(v.ty);
     Basic b = ei ? ei->underlying : types[v.ty].kind == TyKind::Basic ? types[v.ty].basic : Basic::Int;
     out = R{intLit(b, v.value), v.ty, false, false, false};
@@ -3296,10 +3338,10 @@ struct Sema {
       // anonymous union member, with its access, then its member, public in the union
       if (v.anonUnion.v == NONE) return err("internal: the union");
       R ur;
-      return memberAt(obj, mf.decl, v.field, types.classT(v.anonUnion), false, NONE, v.acc, ur, desig, cls) &&
+      return memberAt(obj, mf.decl, v.field, types.classT(v.anonUnion), false, NONE, v.acc, ur, desig, cls, mf.homesFrom, mf.homesN) &&
              memberAt(ur, v.anonUnion, v.fieldIn, v.ty, v.c, v.bit, Access::Public, out, v.anonUnion, v.anonUnion);
     }
-    return memberAt(obj, mf.decl, v.field, v.ty, v.c, v.bit, v.acc, out, desig, cls);
+    return memberAt(obj, mf.decl, v.field, v.ty, v.c, v.bit, v.acc, out, desig, cls, mf.homesFrom, mf.homesN);
   }
   // [expr.cond]/4: the attempt to form an implicit conversion sequence from the operand `e1` to a
   // type related to the other operand `e2`, at least one of them of class type: not formed if none
@@ -3378,10 +3420,13 @@ struct Sema {
   // The member `k` of class `ci` of the object `obj` ([expr.ref]), designated in class `desig`
   // for an object of class `objCls`.
   // The member `k` of class `cid` of the object `obj`, of type `ty`, `mc` its own qualification and
-  // `w` its width, declared with access `acc` in class `cid`, designated in class `desig` for an
-  // object of class `objCls` (memberAccess in Elab.lean).
-  bool memberAt(R obj, ClassId cid, u32 k, TypeId ty, bool mc, u32 w, Access acc, R& out, ClassId desig, ClassId objCls) {
-    if (!memberOk(cid, acc, desig, objCls)) return err("the member is private or protected");
+  // `w` its width, declared with access `acc` in class `cid`, or seen by access control as the `hN`
+  // members from `hFrom` of homeOpts (MemberFound.homes), designated in class `desig` for an object of
+  // class `objCls` (memberAccess in Elab.lean).
+  bool memberAt(R obj, ClassId cid, u32 k, TypeId ty, bool mc, u32 w, Access acc, R& out, ClassId desig, ClassId objCls,
+                u32 hFrom = 0, u32 hN = 0) {
+    if (hN > 0 ? !memberOkIn(hFrom, hN, desig, objCls) : !memberOk(cid, acc, desig, objCls))
+      return err("the member is private or protected");
     // [expr.ref]/2: the object expression is a glvalue; a prvalue is materialized
     u32 oe = obj.e;
     bool xv = obj.xv;
@@ -3673,8 +3718,15 @@ struct Sema {
           if (v->isType) return err("the name is a type");
           // a static member or an enumerator of a base class, designated in the class in whose
           // scope it was found ([class.access.base]/5)
-          if (v->viaCls.v != NONE && v->memberOf.v == NONE && !memberOk(v->viaDecl, v->acc, v->viaCls, ClassId{}))
-            return err("the member is private or protected");
+          if (v->viaCls.v != NONE && v->memberOf.v == NONE) {
+            const Ref& rr = ast.refs[x.ref];
+            u32 bid = NONE;
+            for (u32 i = 0; i < rr.n && bid == NONE; i++)
+              if (entity(ast.ids[rr.from + i])) bid = ast.ids[rr.from + i];
+            u32 hf, hn;
+            homesOf(rr.homesN ? &ast.homes[rr.homesFrom] : (const RefHome*)nullptr, rr.homesN, bid, v->viaDecl, v->acc, hf, hn);
+            if (!memberOkIn(hf, hn, v->viaCls, ClassId{})) return err("the member is private or protected");
+          }
           if (v->memberOf.v != NONE) {
             // [expr.prim.id.general]/2: a non-static member of a class C named where the current
             // class is C or a class derived from it is transformed into the member access (*this).n
@@ -3776,7 +3828,7 @@ struct Sema {
           }
           // [class.access.base]/5; [class.protected]/1: for a protected member the
           // nested-name-specifier designates a class through which access is granted
-          if (!memberOk(pm.decl, v.acc, nn, nn)) return err("the member is private or protected");
+          if (!memberOkIn(pm.homesFrom, pm.homesN, nn, nn)) return err("the member is private or protected");
           if (v.bit != NONE) return err("a pointer to a bit-field member");   // [expr.unary.op]/3
           if (types[v.ty].kind == TyKind::Ref) return err("a pointer to a member of reference type");  // [dcl.mptr]/4
           // [expr.unary.op]/3: of the class of which m is a member
@@ -5141,6 +5193,27 @@ struct Sema {
     // [class.derived.general]/2: each base class is a complete class
     for (u32 i = 0; i < d.nbases; i++)
       if (!classById(d.bases[i])) return err("the base class is incomplete here");
+    // its member using-declarators ([namespace.udecl]/3): what only semantic analysis tells of the
+    // declarations each names (elabClass in Elab.lean)
+    for (u32 ui = 0; ui < d.usingsN; ui++) {
+      const MemberUsing& u = ast.memberUsings[d.usingsFrom + ui];
+      line = u.line;
+      if (ambiguousRef(u.found)) return ambiguousRefErr(u.name);
+      bool notEnum = false, method = false;
+      for (u32 i = 0; i < u.namedN; i++) {
+        const VarInfo* v = entity(ast.ids[u.namedFrom + i]);
+        notEnum |= !v || !v->isEnumerator;
+        method |= v && v->method;
+      }
+      char m[400];
+      // /3: through a nested-name-specifier that names no base class, only enumerators
+      if (!u.base && notEnum) {
+        lookup::memberUsingNotBase(m, sizeof m, u.name);
+        return err(m);
+      }
+      if (method) return err(lookup::memberUsingFunctionMessage());
+    }
+    line = d.line;
     // the members in declaration order, with the nested classes and enumerations among them
     Vec<StaticInfo> sts;
     Vec<EnumMember> ens;
@@ -6309,6 +6382,47 @@ struct Sema {
     free(ms.p);
     free(baseV.p);
     free(vbaseOrder.p);
+    // [namespace.udecl]/10 in the class scope, where each declaration is reachable from the other: a
+    // declaration a member using-declarator names potentially conflicts neither with a member of the
+    // class of its name, in either order, nor with one another member using-declarator of the class
+    // names, the subset naming no member functions (elabClass in Elab.lean)
+    u32 savedLine = line;
+    for (u32 ui = 0; ui < d.usingsN; ui++) {
+      const MemberUsing& u = ast.memberUsings[d.usingsFrom + ui];
+      line = u.line;
+      bool withOwn = false, withOther = false;
+      for (u32 i = 0; i < u.namedN; i++) {
+        Denot a;
+        if (!denot(ast.ids[u.namedFrom + i], a)) continue;
+        for (u32 e = 0; e < lk->log.size(); e++) {
+          const lookup::Event& ev = lk->log.v[e];
+          if (ev.tag != lookup::EventKind::Member || !(ev.cls == d.id) || !(ev.name == u.name)) continue;
+          Denot b;
+          if (denot(e, b) && a.conflicts(b)) withOwn = true;
+        }
+        for (u32 vi = 0; vi < d.usingsN; vi++) {
+          const MemberUsing& w = ast.memberUsings[d.usingsFrom + vi];
+          if (vi == ui || !(w.name == u.name)) continue;
+          for (u32 j = 0; j < w.namedN; j++) {
+            u32 id = ast.ids[w.namedFrom + j];
+            bool mine = false;
+            for (u32 q = 0; q < u.namedN && !mine; q++) mine = ast.ids[u.namedFrom + q] == id;
+            Denot b;
+            if (!mine && denot(id, b) && a.conflicts(b) && !(a.isFn() && b.isFn())) withOther = true;
+          }
+        }
+      }
+      char m[400];
+      if (withOwn) {
+        lookup::usingNamesConflictMessage(m, sizeof m, u.name);
+        return err(m);
+      }
+      if (withOther) {
+        lookup::usingPairConflictMessage(m, sizeof m, u.name);
+        return err(m);
+      }
+    }
+    line = savedLine;
     // complete at its closing brace ([class.mem.general]/11); its members have had their entities
     // from their points of declaration, and those are what the complete class says of them
     past(d.done);

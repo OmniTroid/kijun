@@ -167,8 +167,8 @@ theorem run_pure {R V α : Type} (s : R → V) (a : α) : run s (pure a : Query 
 /-- The lookup set a search in one class records starts with the member it found. -/
 def Starts (f : Found) : Prop := f.decls.head? = f.id
 
-theorem readOwnSet_head (s : Read → Log) (x : ClassId) (n : String) (m : Member) (ds : List EventId)
-    (h : run s (readOwnSet x n) = some (m, ds)) : ds.head? = some m.id := by
+theorem readOwnSet_head (s : Read → Log) (x : ClassId) (n : String) (m : Member) (ds : List EventId) (hh : Home)
+    (h : run s (readOwnSet x n) = some (m, ds, hh)) : ds.head? = some m.id := by
   unfold readOwnSet at h
   rw [run_bind] at h
   simp only [ask, run] at h
@@ -178,7 +178,7 @@ theorem readOwnSet_head (s : Read → Log) (x : ClassId) (n : String) (m : Membe
   | nil => simp at h
   | cons m' rest =>
     simp only [List.head?_cons, Option.map_some, Option.some.injEq, Prod.mk.injEq] at h
-    obtain ⟨rfl, rfl⟩ := h
+    obtain ⟨rfl, rfl, -⟩ := h
     exact memberSet_head _ _
 
 theorem toList_head {α : Type} (o : Option α) : o.toList.head? = o := by cases o <;> rfl
@@ -262,11 +262,11 @@ theorem classifyQ_starts (s : Read → Log) (cx : QCtx) (n : String) (c : ClassI
     rw [run_bind] at ha
     cases ho : run s (readOwnSet x n) with
     | some p =>
-      obtain ⟨m, ds⟩ := p
+      obtain ⟨m, ds, hh⟩ := p
       rw [ho] at ha
       simp only [run_pure, Option.some.injEq] at ha
       subst ha
-      exact readOwnSet_head s x n m ds ho
+      exact readOwnSet_head s x n m ds hh ho
     | none =>
       rw [ho] at ha
       simp only at ha
@@ -279,10 +279,10 @@ theorem classifyQ_starts (s : Read → Log) (cx : QCtx) (n : String) (c : ClassI
     rw [run_bind]
     cases ho : run s (readOwnSet c n) with
     | some p =>
-      obtain ⟨m, ds⟩ := p
+      obtain ⟨m, ds, hh⟩ := p
       simp only [run_pure]
       intro _
-      exact readOwnSet_head s c n m ds ho
+      exact readOwnSet_head s c n m ds hh ho
     | none =>
       simp only
       rw [run_bind]
@@ -296,13 +296,15 @@ theorem classifyAt_starts (log : Log) (p : Nat) (acc : List ClassId) (l : Lookup
   classifyQ_starts _ { scopes := [], access := acc, any := false, lookup := l } n c hl h
 
 /-- Class member access binds the name to what the query answered (MODEL.md 14): the lookup set
-starts with the declaration the query found, in the class `decl` it found it in, and the entity the
-name denotes is the entity of a declaration of that set. -/
+starts with the declaration the query found in some class, the entity the name denotes is the entity
+of a declaration of that set, and the class `decl` of the member is the one that entity says declares
+it, also when the search found it through a member using-declarator of another class (S27). -/
 theorem lookupMember_bound (env : Elab.Env) (c : ClassId) (n : String) (mf : Elab.MemberFound)
     (h : env.lookupMember c n = some mf) :
-    mf.found.decl = some mf.decl ∧ Starts mf.found ∧
-    ∀ v, mf.ent = some v → ∃ i ∈ mf.found.decls, ∃ w, env.entity i.val = some w ∧ v.var = w.var ∧ v.ty = w.ty ∧
-      v.owner = w.owner := by
+    mf.found.decl.isSome ∧ Starts mf.found ∧
+    (∀ v, mf.ent = some v → ∃ i ∈ mf.found.decls, ∃ w, env.entity i.val = some w ∧ v.var = w.var ∧ v.ty = w.ty ∧
+      v.owner = w.owner) ∧
+    (∀ v o, mf.ent = some v → v.owner = some o → mf.decl = o) := by
   unfold Elab.Env.lookupMember at h
   simp only at h
   generalize hf : (if (classifyAt env.log env.point env.access (.own c) n).decl.isSome = true then
@@ -314,7 +316,7 @@ theorem lookupMember_bound (env : Elab.Env) (c : ClassId) (n : String) (mf : Ela
     rw [hd] at h
     simp only [Option.map_some, Option.some.injEq] at h
     subst h
-    refine ⟨hd, ?_, ?_⟩
+    refine ⟨by rw [hd]; rfl, ?_, ?_, ?_⟩
     · have hs : f.decl.isSome = true := by rw [hd]; rfl
       split at hf
       · subst hf; exact classifyAt_starts _ _ _ _ n c (.inr rfl) hs
@@ -323,6 +325,9 @@ theorem lookupMember_bound (env : Elab.Env) (c : ClassId) (n : String) (mf : Ela
       obtain ⟨i, hi, w, hw, h1, h2, h3⟩ := bound_some env _ v hv
       obtain ⟨j, hj, rfl⟩ := List.mem_map.mp hi
       exact ⟨j, hj, w, hw, h1, h2, h3⟩
+    · intro v o hv ho
+      simp only at hv
+      simp only [hv, Option.bind_some, ho, Option.getD_some]
 
 /-- The candidates of a member call are the member functions whose declarations the lookup set
 holds ([over.match.funcs.general]/1): each has its event among them. -/
@@ -370,9 +375,10 @@ theorem memberLookup_found (env : Elab.Env) (c : ClassId) (n : String) (mf : Ela
 
 theorem memberLookup_bound (env : Elab.Env) (c : ClassId) (n : String) (mf : Elab.MemberFound)
     (h : env.memberLookup c n = .ok (some mf)) :
-    mf.found.decl = some mf.decl ∧ Starts mf.found ∧
-    ∀ v, mf.ent = some v → ∃ i ∈ mf.found.decls, ∃ w, env.entity i.val = some w ∧ v.var = w.var ∧ v.ty = w.ty ∧
-      v.owner = w.owner :=
+    mf.found.decl.isSome ∧ Starts mf.found ∧
+    (∀ v, mf.ent = some v → ∃ i ∈ mf.found.decls, ∃ w, env.entity i.val = some w ∧ v.var = w.var ∧ v.ty = w.ty ∧
+      v.owner = w.owner) ∧
+    (∀ v o, mf.ent = some v → v.owner = some o → mf.decl = o) :=
   lookupMember_bound env c n mf (memberLookup_found env c n mf h)
 
 /-- A member has one entity from its declaration on (MODEL.md 14): the entities bound to the events

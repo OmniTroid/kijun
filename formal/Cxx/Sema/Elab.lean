@@ -1321,6 +1321,17 @@ def Env.basePath (env : Env) (d b : ClassId) : Except Err (List Nat) :=
   | [], _ | _, [] => err env "internal: not a base class"
   | _, _ => err env ambiguousBase
 
+/-- The classes and accesses as which access control sees the declaration of event `i`, of declared
+access `acc`, that a search in the scope of a class found in the homes `hs` (`Lookup.Found.homes`): in
+each, the access of the member using-declarator of that class that names it, applied to the
+using-declarator and not to the declaration that replaces it ([class.access.general]/4,
+[namespace.udecl]/16), or else, a member of that class, its own; with no homes, the class `x` that
+declares it. -/
+def Env.homesOf {α : Type} [BEq α] (hs : List (ClassId × List (α × Access))) (i : Option α) (x : ClassId) (acc : Access) :
+    List (ClassId × Access) :=
+  if hs.isEmpty then [(x, acc)]
+  else hs.map fun (y, us) => (y, ((i.bind fun i => us.lookup i)).getD acc)
+
 /-- What class member lookup found for a name in a class `c` ([class.member.lookup]): the lookup
 set (`Lookup.Found`: its declarations, latest first, and the naming class `c`), the class whose
 scope declares them, the path from `c` to its base class subobject of that class if it is an
@@ -1330,9 +1341,19 @@ static member, a member type or an enumerator may be found through, [class.membe
 has one (`Env.bound`), none for a member type or an injected-class-name. -/
 structure MemberFound where
   found : Lookup.Found
+  /-- The class of which the member is a direct member ([class.mem.general]/3): the class its entity
+  says declares it (`VarInfo.owner`), also when the search found it through a member using-declarator
+  of another class, which designates the base class member ([namespace.udecl]/15, note); for a member
+  type, an injected-class-name or an enumerator of an enumeration that is not a member, the class in
+  whose scope the search found it (`Found.decl`). -/
   decl : ClassId
   path : Option (List Nat)
   ent : Option VarInfo
+  /-- As which members access control sees it ([class.access.general]/4, [class.access.base]/5): for
+  each class in whose scope the search found the lookup set (`Found.homes`), that class with the access
+  of the using-declarator of the class that names the member, or else with the member's own declared
+  access. -/
+  homes : List (ClassId × Access) := []
 
 /-- Qualified name lookup of `n` in class `c` from the point analysis has reached
 ([basic.lookup.qual.general]/3, [class.qual]/1, [class.member.lookup]/3 to /5): the parser's
@@ -1344,8 +1365,11 @@ def Env.lookupMember (env : Env) (c : ClassId) (n : String) : Option MemberFound
   let f := ask (.own c)
   let f := if f.decl.isSome then f else ask (.member c)
   f.decl.map fun x =>
-    { found := f, decl := x, path := env.path? c x,
-      ent := env.bound { decls := f.decls.map (·.val), naming := f.naming } }
+    let ent := env.bound { decls := f.decls.map (·.val), naming := f.naming }
+    let owner := (ent.bind (·.owner)).getD x
+    { found := f, decl := owner, path := env.path? c owner, ent := ent,
+      homes := Env.homesOf f.homes (f.decls.find? fun i => (env.entity i.val).isSome)
+                 x ((ent.map (·.access)).getD .pub) }
 
 /-- The point immediately after the class-specifier of class `c`, the point of its `complete` event
 past, if the log has it: a search in its scope from a complete-class context is made from there
@@ -1432,6 +1456,12 @@ def Env.memberOk (env : Env) (decl : ClassId) (acc : Access) (n : ClassId) (obj 
   match obj with
   | some o => v.baseAccessible 1000 n o && v.protectedOk decl acc n o
   | none => true
+
+/-- Whether a member that access control sees as the members `homes` (`MemberFound.homes`), designated
+in class `n`, can be named here: as one of them ([class.access.base]/5; [class.paths]/1, the path that
+gives most access), with the object expression's class `obj` for /6 and [class.protected]/1. -/
+def Env.memberOkIn (env : Env) (homes : List (ClassId × Access)) (n : ClassId) (obj : Option ClassId) : Bool :=
+  homes.any fun (x, a) => env.memberOk x a n obj
 
 /-- Whether a constructor or assignment operator of class `cls` declared with access `acc` can be
 called here ([class.access.base]/5, [class.protected]/1): designated in its class, for an object of
@@ -2925,13 +2955,13 @@ def staticMember (env : Env) (mf : MemberFound) (desig : ClassId) (m : String) :
   match mf.ent with
   | some v =>
     if v.global then
-      if !env.memberOk mf.decl v.access desig none then err env s!"'{m}' is a private or protected member"
+      if !env.memberOkIn mf.homes desig none then err env s!"'{m}' is a private or protected member"
       else match v.var with
         | some id => pure (some (staticVar { name := m, ty := v.ty, const := v.const, access := v.access, id := id }))
         | none => err env "internal: a static data member without its variable"
     else match v.enumerator with
       | some val =>
-        if !env.memberOk mf.decl v.access desig none then err env s!"'{m}' is a private or protected member"
+        if !env.memberOkIn mf.homes desig none then err env s!"'{m}' is a private or protected member"
         else match v.ty with
           | .enumT id =>
             pure (some { e := .intLit (((env.enum? id).map (·.underlying)).getD .int) val, ty := v.ty, cat := .prvalue })
@@ -2980,11 +3010,12 @@ def memberAccess (env : Env) (obj : R) (cls desig : ClassId) (n : String) : Exce
     let some p2 := mf.path | err env (memberAmbiguous n)
     pure (env.toBase cls (p1 ++ p2) oe)
   -- the member `j` of class `cid` of the object `oe`, of type `ty`, `mc` its own qualification and
-  -- `w` its width, declared with access `acc` in class `cid` and designated in class `d` for an
-  -- object of class `o`
+  -- `w` its width, seen by access control as the members `hs` (`MemberFound.homes`: declared with its
+  -- access in class `cid`, or named by a using-declarator) and designated in class `d` for an object of
+  -- class `o`
   let access (oe : TExpr) (const : Bool) (cid : ClassId) (j : Nat) (ty : Ty) (mc : Bool) (w : Option Nat)
-      (acc : Access) (d o : ClassId) : Except Err R :=
-    if !env.memberOk cid acc d (some o) then err env s!"'{n}' is a private or protected member"
+      (hs : List (ClassId × Access)) (d o : ClassId) : Except Err R :=
+    if !env.memberOkIn hs d (some o) then err env s!"'{n}' is a private or protected member"
     else match ty with
       -- [expr.ref]/8: a reference member designates the object it is bound to
       | .ref c t => pure { e := .deref (.load (.ptr c t) (.member cid j oe)), ty := t, cat := .lvalue, const := c }
@@ -2997,12 +3028,12 @@ def memberAccess (env : Env) (obj : R) (cls desig : ClassId) (n : String) : Exce
         | _ => pure { e := .member cid j oe, ty := t, cat := cat, const := c, bit := w }
   match mf.ent with
   | some v => match v.field, v.anonOf with
-    | some (j, none), _ => do access (← toMember) obj.const mf.decl j v.ty v.const v.bit v.access desig cls
+    | some (j, none), _ => do access (← toMember) obj.const mf.decl j v.ty v.const v.bit mf.homes desig cls
     | some (j, some _), some (u, jj) => do
       -- [class.union.anon]/1: a member of an anonymous union member, named as a member: the
       -- anonymous union member, with its access, then its member, public in the union
-      let r ← access (← toMember) obj.const mf.decl j (.classT u) false none v.access desig cls
-      access r.e r.const u jj v.ty v.const v.bit .pub u u
+      let r ← access (← toMember) obj.const mf.decl j (.classT u) false none mf.homes desig cls
+      access r.e r.const u jj v.ty v.const v.bit [(u, .pub)] u u
     | _, _ =>
       -- [expr.ref]/8: a member function is only the left operand of a call
       if v.method then err env s!"the member function '{n}' is not called"
@@ -3131,7 +3162,10 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
         if v.isType then err env s!"'{n}' names a type" else
         -- a static member or an enumerator of a base class, designated in the class in whose
         -- scope it was found ([class.access.base]/5)
-        if (match v.via with | some (d, decl) => v.memberOf.isNone && !env.memberOk decl v.access d none | none => false) then
+        if (match v.via with
+            | some (d, decl) => v.memberOf.isNone &&
+                !env.memberOkIn (Env.homesOf r.homes (r.decls.find? fun i => (env.entity i).isSome) decl v.access) d none
+            | none => false) then
           err env s!"'{n}' is a private or protected member" else
         match v.memberOf with
         | some cls =>
@@ -3242,7 +3276,7 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
         let some v := mf.ent | err env "internal: the member"
         -- [class.access.base]/5; [class.protected]/1: for a protected member the
         -- nested-name-specifier designates a class through which access is granted
-        if !env.memberOk mf.decl v.access id (some id) then err env s!"'{m}' is a private or protected member"
+        if !env.memberOkIn mf.homes id (some id) then err env s!"'{m}' is a private or protected member"
         else if v.bit.isSome then err env "a pointer to a bit-field member"   -- [expr.unary.op]/3
         else match v.ty with
           | .ref .. => err env "a pointer to a member of reference type"           -- [dcl.mptr]/4
@@ -5056,6 +5090,16 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
   -- [class.derived.general]/2: each base class is a complete class
   for (b, _) in d.bases do
     if (env.cls? b).isNone then return ← err env "the base class is incomplete here"
+  -- its member using-declarators ([namespace.udecl]/3): what only semantic analysis tells of the
+  -- declarations each names
+  for u in d.usings do
+    let uenv := { env with line := u.line }
+    if env.ambiguousRef u.found then return ← err uenv (ambiguousRefMessage u.name)
+    -- /3: through a nested-name-specifier that names no base class, only enumerators
+    if !u.base && u.named.any (fun i => ((env.entity i).bind (·.enumerator)).isNone) then
+      return ← err uenv (Lookup.memberUsingNotBase u.name)
+    if u.named.any fun i => (env.entity i).any (·.method) then
+      return ← err uenv Lookup.memberUsingFunctionMessage
   -- the members in declaration order, with the nested classes and enumerations among them; a name
   -- in the member-specification denotes a member declared before it ([class.member.lookup]/3), its
   -- member functions among them
@@ -5567,6 +5611,22 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
             | none, none => true)
            else ms.all (fun m => m.hasInit || env.emptyListOk m.ty))
         else !defaultDeleted }
+  -- [namespace.udecl]/10 in the class scope, where each declaration is reachable from the other: a
+  -- declaration a member using-declarator names potentially conflicts neither with a member of the
+  -- class of its name ([basic.scope.scope]/4, /6: they correspond and denote different entities), in
+  -- either order, nor with one another member using-declarator of the class names, the subset naming no
+  -- member functions (the parser compares types by their kinds)
+  for (u, k) in d.usings.zipIdx do
+    let uenv := { env with line := u.line }
+    let own := (Lookup.answer env.log (.member d.id u.name)).filterMap fun (i, e) => match e with
+      | .member .. => some i.val
+      | _ => none
+    let named := u.named.filterMap env.denot
+    if named.any fun a => own.any fun j => (env.denot j).any a.conflicts then
+      return ← err uenv (Lookup.usingNamesConflictMessage u.name)
+    let rest := (d.usings.zipIdx.filter fun (v, k') => k' != k && v.name == u.name).flatMap (·.1.named)
+    if named.any fun a => (rest.filter (!u.named.contains ·)).any fun j => (env.denot j).any fun b => a.conflicts b && !(a.isFn && b.isFn) then
+      return ← err uenv (Lookup.usingPairConflictMessage u.name)
   -- complete at its closing brace ([class.mem.general]/11); its members have had their entities
   -- from their points of declaration, and those are what the complete class says of them
   let env := { env with classes := info :: env.classes }.past d.done

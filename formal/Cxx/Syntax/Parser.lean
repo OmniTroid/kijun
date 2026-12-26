@@ -46,7 +46,8 @@ open Cxx.Lookup (State Region Ctx Found classify)
 /-- What a lookup found, as the syntax tree records it for semantic analysis to bind the name to
 (`Ref`, MODEL.md 14). -/
 def refOf (f : Found) : Ref :=
-  { decls := f.decls.map (·.val), naming := f.naming, parent := f.parent, via := f.via.map (·.1.val) }
+  { decls := f.decls.map (·.val), naming := f.naming, parent := f.parent, via := f.via.map (·.1.val),
+    homes := f.homes.map fun (c, us) => (c, us.map fun (i, a) => (i.val, a)) }
 
 /-- The declarations an unqualified lookup of `n` finds ([basic.lookup.unqual]). -/
 def lookupRef (st : State) (n : String) : Ref := refOf (classify { st := st } n)
@@ -255,6 +256,9 @@ def notUsing (st : State) (n : String) (k : Lookup.Kind) (ts : List Token) : Exc
   let f := classify { st := st, lookup := .innermost } n
   if f.via.any fun (_, k') => kindsConflict k' k == some true then
     fail ts (Lookup.usingConflictMessage n)
+  -- in a class scope the search takes the members of the latest one's kind (`Lookup.memberSet`)
+  else if (match st.innermost.region with | .cls _ | .complete _ => true | _ => false) && f.via.any (·.2.isType != k.isType) then
+    fail ts Lookup.memberUsingMixed
   else pure ()
 
 /-- namespace-alias-definition after `namespace` ([namespace.alias]/1), up to and including `;`, in a
@@ -361,6 +365,106 @@ where
         pure ((((u :: acc).reverse), st), rest)
     | { tok := .keyword "operator", .. } :: _ =>
       fail ts' "a using-declarator naming an operator function or a conversion function is not in the reference yet"
+    | _ => fail ts' "expected an unqualified-id after the nested-name-specifier of the using-declarator"
+
+/-- Whether the using-declarator at the head of the tokens names a constructor: its nested-name-specifier's
+terminal name is its unqualified-id ([class.qual]/2, [namespace.udecl]/1). -/
+def inheritsCtor (ts : List Token) : Bool := go none ts
+where
+  go (prev : Option String) : List Token → Bool
+    | { tok := .ident a, .. } :: { tok := .punct "::", .. } :: rest => go (some a) rest
+    | { tok := .ident b, .. } :: _ => prev == some b
+    | _ => false
+
+/-- Whether class `b` is a base class of class `d` ([class.derived.general]/2), by the log's `define`
+events (`Lookup.viewOf` over the records `readChain` reads). -/
+def isBaseOf (st : State) (d b : Lookup.ClassId) : Bool :=
+  (Lookup.viewOf (Query.run st.answer (Lookup.readChain d)) [] false).derived d b
+
+/-- using-declaration after `using` as a member-declaration of class `cid` with access `acc`
+([namespace.udecl]/3, /16), up to and including `;`: each using-declarator of the using-declarator-list
+in turn (/1, footnote). Its lookup is qualified lookup from its point (/1): in the class its
+nested-name-specifier names ([class.qual]/1, [class.member.lookup]), which must be a base class of the
+current class unless the using-declarator names an enumerator (/3), in the enumeration it names, or in the
+namespace it nominates (only enumerators, /3, which semantic analysis checks of declarations that are not
+types); every declaration named accessible (/14). Nothing found, a namespace (/6) and a template-id (/5)
+are ill-formed. Each declaration it names must not be named by an earlier using-declarator of the class
+(/8), nor potentially conflict, as far as kinds tell, with a member of the class or a declaration an
+earlier using-declarator of the class names (/10; `kindsConflict`, semantic analysis comparing the
+others). At its locus, immediately after it ([basic.scope.pdecl]/4), it binds its terminal name in the
+scope of the class to those declarations: one `memberUsing` event for each, which a search in the class
+replaces by it ([basic.lookup.general]/3). It declares no member ([class.mem.general]/4). -/
+def memberUsingDeclaration (st : State) (cid : Lookup.ClassId) (acc : Access) (place : Nat × Nat) (ts : List Token) :
+    Except Err ((List MemberUsing × State) × List Token) :=
+  go st 1000 [] ts
+where
+  go (st : State) (fuel : Nat) (out : List MemberUsing) (ts : List Token) : Except Err ((List MemberUsing × State) × List Token) :=
+    match fuel with
+    | 0 => fail ts "a using-declaration too long"
+    | fuel + 1 => do
+    if isKw "typename" ts then fail ts "a using-declarator with 'typename' is not in the reference yet" else
+    if inheritsCtor ts then fail ts "an inheriting constructor is not in the reference yet" else
+    let line := lineOf ts
+    match ← nestedName st ts with
+    | none => match ts with
+      | { tok := .ident n, .. } :: _ =>
+        fail ts s!"'{n}': a using-declarator has a nested-name-specifier ([namespace.udecl]/1)"
+      | _ => fail ts "expected a nested-name-specifier"
+    | some (x, ts') =>
+    match ts' with
+    | { tok := .ident m, .. } :: rest => do
+      if isPunct "..." rest then fail rest "a pack expansion in a using-declarator is not in the reference yet" else
+      -- [namespace.udecl]/5: a using-declaration shall not name a template-id
+      if isPunct "<" rest then fail rest s!"a using-declaration names a template-id ('{m}<'), which it shall not ([namespace.udecl]/5)" else
+      let (f, cls, base) ← (match x with
+        | .ns sc => pure (classify { st := st, lookup := .inNs sc.id .all } m, none, false)
+        | .ty (.enumT e) =>
+          match Lookup.enumScopeOf st.log e with
+          | some s => pure (classify { st := st, lookup := .inScope s } m, none, false)
+          | none => fail ts' "the enumeration of the nested-name-specifier has no scope here"
+        | .ty (.classT c) => do
+          let f := classify { st := st, lookup := .member c } m
+          if f.ambiguous then fail ts' (f.ambiguityMessage m) else
+          if f.kind == .none then fail ts' s!"no member named '{m}' is declared in the class before this point ([class.qual]/1)" else
+          if f.injected then fail ts' "a member using-declarator naming an injected-class-name is not in the reference yet" else
+          -- [namespace.udecl]/14: every declaration named shall be accessible
+          if !st.memberAccessible c m then
+            fail ts' s!"the using-declarator names '{m}', which is not accessible here ([namespace.udecl]/14, [class.access.general]/4)" else
+          pure ({ f with named := f.decls.map (·, f.kind) }, some c, isBaseOf st cid c)
+        | .ty _ => fail ts' "the nested-name-specifier of a using-declarator names a namespace, a class or an enumeration ([namespace.udecl]/1)"
+        : Except Err (Found × Option Lookup.ClassId × Bool))
+      if f.ambiguous then fail ts' (f.ambiguityMessage m) else
+      if f.kind == .none then fail ts' s!"no declaration of '{m}' is found by the lookup for the using-declarator ([namespace.udecl]/1, [basic.lookup.general]/1)" else
+      if f.kind.isNamespace then fail ts' s!"a using-declaration names the namespace '{m}', which it shall not ([namespace.udecl]/6)" else
+      let named := f.named
+      -- [namespace.udecl]/3: without a base class, only enumerators: a type is none
+      if !base && named.any (·.2 != .nonType) then fail ts' (Lookup.memberUsingNotBase m) else
+      -- the class's own members of the name, and the declarations its earlier using-declarators name
+      let prior := classify { st := st, lookup := .innermost } m
+      let own := prior.decls.map (·, prior.kind)
+      -- [namespace.udecl]/8: a declaration named by two using-declarators of the class scope
+      if named.any fun (i, _) => prior.via.any (·.1 == i) then fail ts' (Lookup.memberUsingDuplicate m) else
+      -- [class.member.lookup]/3 takes the members of the latest one's kind, a type or not: the reference
+      -- does not yet hold a type and another declaration of one name in a class scope
+      let kinds := (named ++ own ++ prior.via).map (·.2.isType)
+      if kinds.any (· != kinds.headD false) then fail ts' Lookup.memberUsingMixed else
+      -- [namespace.udecl]/10, by the kinds (semantic analysis compares the declarations that are neither
+      -- types nor namespaces)
+      if named.any fun (_, k) => own.any fun (_, k') => kindsConflict k k' == some true then
+        fail ts' (Lookup.usingNamesConflictMessage m) else
+      if named.any fun (i, k) => prior.via.any fun (j, k') => i != j && kindsConflict k k' == some true then
+        fail ts' (Lookup.usingPairConflictMessage m) else
+      let u : MemberUsing := { name := m, access := acc, named := named.map (·.1.val), found := refOf f, cls := cls,
+                               base := base, line := line, place := place }
+      let st := st.declareMemberUsing cid acc m named
+      if isPunct "," rest then go st fuel (u :: out) (rest.drop 1)
+      else do
+        let (_, rest) ← expect ";" rest
+        pure (((u :: out).reverse, st), rest)
+    | { tok := .punct "~", .. } :: _ =>
+      fail ts' "a using-declarator names a destructor, which has no name, so no lookup finds it ([namespace.udecl]/4, note; [class.dtor]/1)"
+    | { tok := .keyword "operator", .. } :: _ =>
+      fail ts' "a member using-declarator naming an operator function or a conversion function is not in the reference yet"
     | _ => fail ts' "expected an unqualified-id after the nested-name-specifier of the using-declarator"
 
 /-- Whether the tokens begin a namespace-alias-definition: `namespace identifier =`. -/
@@ -993,15 +1097,6 @@ def isAliasDecl : List Token → Bool
   | { tok := .keyword "using", .. } :: { tok := .ident _, .. } :: { tok := .punct "=", .. } :: _ => true
   | _ => false
 
-/-- Whether the using-declarator at the head of the tokens names a constructor: its nested-name-specifier's
-terminal name is its unqualified-id ([class.qual]/2, [namespace.udecl]/1). -/
-def inheritsCtor (ts : List Token) : Bool := go none ts
-where
-  go (prev : Option String) : List Token → Bool
-    | { tok := .ident a, .. } :: { tok := .punct "::", .. } :: rest => go (some a) rest
-    | { tok := .ident b, .. } :: _ => prev == some b
-    | _ => false
-
 /-- Whether the tokens begin a using-declaration rather than an alias-declaration, a using-directive or a
 using-enum-declaration ([dcl.pre]/1). -/
 def isUsingDeclaration (ts : List Token) : Bool :=
@@ -1138,6 +1233,7 @@ def enumSpec (st : State) (enc : Option (Lookup.ClassId × Access × String) := 
       -- [class.mem.general]/25: not named as the class; /8: a member is declared once
       if name == cls && cls != "" then fail ts s!"a member type or enumerator named '{name}' as its class" else
       if (scopeEntry st name).isSome then fail ts s!"redeclaration of '{name}'" else
+      notUsing st name (.type (.enumT id) false) ts
       pure (st.declareMember cid acc name (.type (.enumT id) false)) : Except Err State)
   -- [dcl.enum]/5, /6: one whose underlying type is fixed, given or scoped, is complete here
   let fixed := isScoped || base.isSome
@@ -1396,10 +1492,12 @@ structure MemberAcc where
   methods : List (MethodDef × Option (Option Lookup.Scope × Body)) := []
   nested : List (Nat × NestedDef) := []
   pending : List Pending := []
+  usings : List MemberUsing := []
 
 /-- A member named `n`: [class.mem.general]/8, a member is not declared twice; one that would
 hide a member type of the same name ([basic.scope.hiding]/2) is not accepted yet. -/
-def freshMember (st : State) (n : String) (ts : List Token) : Except Err Unit :=
+def freshMember (st : State) (n : String) (ts : List Token) : Except Err Unit := do
+  notUsing st n .nonType ts
   match scopeEntry st n with
   | some (some _, true) => fail ts s!"redeclaration of '{n}'"
   | some (some _, false) => fail ts s!"a member with the name of a member type ('{n}') is not in the reference yet"
@@ -1583,7 +1681,7 @@ def memberSpec (st : State) (cls : String) (cid : Lookup.ClassId) (fuel : Nat) (
     match ts with
     | { tok := .punct "}", .. } :: rest =>
       .ok (({ data := out.data.reverse, methods := out.methods.reverse, nested := out.nested.reverse,
-              pending := out.pending.reverse }, st), rest)
+              pending := out.pending.reverse, usings := out.usings.reverse }, st), rest)
     | { tok := .punct ";", .. } :: rest => memberSpec st cls cid fuel acc out rest
     | { tok := .keyword "public", .. } :: { tok := .punct ":", .. } :: rest => memberSpec st cls cid fuel .pub out rest
     | { tok := .keyword "private", .. } :: { tok := .punct ":", .. } :: rest => memberSpec st cls cid fuel .priv out rest
@@ -1630,7 +1728,10 @@ def memberSpec (st : State) (cls : String) (cid : Lookup.ClassId) (fuel : Nat) (
       else if isKw "using" ts && isKw "enum" (ts.drop 1) then fail ts "a using-enum-declaration is not in the reference yet"
       else if isKw "using" ts && isKw "typename" (ts.drop 1) then fail ts "a using-declarator with 'typename' is not in the reference yet"
       else if isKw "using" ts && inheritsCtor (ts.drop 1) then fail ts "an inheriting constructor is not in the reference yet"
-      else if isKw "using" ts then fail ts "a member using-declaration is not in the reference yet"
+      else if isKw "using" ts then do
+        -- a using-declaration as a member-declaration ([namespace.udecl]/3)
+        let ((us, st), ts) ← memberUsingDeclaration st cid acc (out.data.length, out.nested.length) (ts.drop 1)
+        memberSpec st cls cid fuel acc { out with usings := us.reverse ++ out.usings } ts
       else if startsClassDef ts && isClassFwd ts then
         -- a nested class declared, to be defined later in the class or outside it ([class.nest]/2)
         match ts with
@@ -1644,8 +1745,9 @@ def memberSpec (st : State) (cls : String) (cid : Lookup.ClassId) (fuel : Nat) (
             else do
               let (_, st) ← keyedClass st (.member cid n) id ts
               memberSpec st cls cid fuel acc out rest
-          | none =>
+          | none => do
             let (st, id) := st.declareClassKey (.member cid n)
+            notUsing st n (.type (.classT id) false) ts
             memberSpec ((st.declareClass id n (isKw "union" ts) (some cid)).declareMember cid acc n (.type (.classT id) false))
               cls cid fuel acc out rest
           | some _ => fail ts s!"a class with the name of another declaration in its scope ('{n}') is not in the reference yet"
@@ -1682,6 +1784,7 @@ def memberSpec (st : State) (cls : String) (cid : Lookup.ClassId) (fuel : Nat) (
         ns.forM fun (n, _) => match scopeEntry st n with
           | some (some _, _) => fail ts s!"an enumerator with the name of a member type ('{n}') is not in the reference yet"
           | _ => pure ()
+        (enumNames.enumeratorNames d).forM fun (n, _) => notUsing st n .nonType ts
         let (d, st) := declareEnumerators st d (some (cid, acc))
         let out := { out with nested := (pos, .enm d acc) :: out.nested }
         let (c, ts) := if isKw "const" ts then (true, ts.drop 1) else (false, ts)
@@ -1850,7 +1953,7 @@ def classSpec (st : State) (enc : Option (Lookup.ClassId × Access)) (fuel : Nat
         else keyedClass st key id ts
       | none => do
         let (st, id) := st.declareClassKey key
-        if enc.isNone then notUsing st name (.type (.classT id) false) ts
+        notUsing st name (.type (.classT id) false) ts
         let st := st.declareClass id name isUnion (enc.map (·.1))
         pure (id, match enc with
           | some (cid, acc) => st.declareMember cid acc name (.type (.classT id) false)
@@ -1893,7 +1996,7 @@ def classSpec (st : State) (enc : Option (Lookup.ClassId × Access)) (fuel : Nat
   let p : Pending := { dmis := ms.data.map (·.2), bodies := ms.methods.map (·.2), nested := ms.pending }
   let d : ClassDef := { id := id, name := name, isClass := isClass, members := ms.data.map (·.1), methods := ms.methods.map (·.1),
                         line := line, nested := ms.nested, isUnion := isUnion, bases := baseSpec, virtualBases := virtualBases, final := final,
-                        done := done,
+                        done := done, usings := ms.usings,
                         outer := match qualified with
                           | some (.ty (.classT o), _, _, _) => some o
                           | some _ => none

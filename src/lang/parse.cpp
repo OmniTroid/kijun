@@ -101,6 +101,9 @@ struct Parser {
     r.viaFrom = ast.ids.n;
     for (u32 i = 0; i < f.viaN; i++) ast.ids.push(f.via(i).id.v);
     r.viaN = f.viaN;
+    r.homesFrom = ast.homes.n;
+    for (u32 i = 0; i < f.homesN; i++) ast.homes.push(RefHome{f.home(i).cls, f.home(i).id.v, f.home(i).access});
+    r.homesN = f.homesN;
     ast.refs.push(r);
     return ast.refs.n - 1;
   }
@@ -415,6 +418,11 @@ struct Parser {
         lookup::usingConflictMessage(m, sizeof m, n);
         return fail(m);
       }
+    // in a class scope the search takes the members of the latest one's kind (memberSet)
+    Region r = lk.innermost().region;
+    if (r == Region::Class || r == Region::Complete)
+      for (u32 i = 0; i < f.viaN; i++)
+        if (f.via(i).kind.isType() != k.isType()) return fail(lookup::memberUsingMixed());
     return true;
   }
   // The kind of the declarations a result holds (Found.kind in Lookup.lean).
@@ -562,6 +570,166 @@ struct Parser {
       ast.usings.push(u);
       out.push(ast.usings.n - 1);
       for (u32 i = 0; i < named.n; i++) lk.add(lookup::Event::mkUsingDecl(here, name, named[i].kind, named[i].id));
+      free(named.p);
+      pos++;
+      if (isPunct(",")) {
+        pos++;
+        continue;
+      }
+      return expect(";");
+    }
+  }
+  // using-declaration after `using` as a member-declaration of class `cid` with access `acc`
+  // ([namespace.udecl]/3, /16), up to and including `;`: each using-declarator in turn (/1, footnote),
+  // appended to `out`, at the place `place`, `nplace` of the member-specification. Its lookup is
+  // qualified lookup from its point (/1): in the class its nested-name-specifier names, which must be a
+  // base class of the current class unless it names an enumerator (/3), in the enumeration it names, or
+  // in the namespace it nominates (only enumerators, /3, which semantic analysis checks of declarations
+  // that are not types); every declaration named accessible (/14). Each declaration it names must not
+  // be named by an earlier using-declarator of the class (/8), nor potentially conflict, as far as kinds
+  // tell, with a member of the class or a declaration an earlier using-declarator of it names (/10). At
+  // its locus ([basic.scope.pdecl]/4) it binds its terminal name in the scope of the class: one
+  // `memberUsing` event for each declaration it names. It declares no member ([class.mem.general]/4).
+  // Mirrors memberUsingDeclaration in Parser.lean.
+  bool memberUsingDeclaration(ClassId cid, Access acc, u32 place, u32 nplace, Vec<MemberUsing>& out) {
+    char m[480];
+    for (u32 fuel = 1000;; fuel--) {
+      if (fuel == 0) return fail("a using-declaration too long");
+      if (isKw("typename")) return fail("a using-declarator with 'typename' is not in the reference yet");
+      if (inheritsCtor(pos)) return fail("an inheriting constructor is not in the reference yet");
+      u32 ln = line();
+      Nested x;
+      u32 rest = pos;
+      int k = nestedName(pos, x, rest, true);
+      if (k < 0) return false;
+      if (k == 0) {
+        if (isIdent(pos)) {
+          snprintf(m, sizeof m, "'%.*s': a using-declarator has a nested-name-specifier ([namespace.udecl]/1)", (int)ts[pos].text.n,
+                   ts[pos].text.p);
+          return fail(m);
+        }
+        return fail("expected a nested-name-specifier");
+      }
+      pos = rest;
+      if (isPunct("~"))
+        return fail("a using-declarator names a destructor, which has no name, so no lookup finds it ([namespace.udecl]/4, note; [class.dtor]/1)");
+      if (isKw("operator"))
+        return fail("a member using-declarator naming an operator function or a conversion function is not in the reference yet");
+      if (!isIdent(pos)) return fail("expected an unqualified-id after the nested-name-specifier of the using-declarator");
+      Str name = ts[pos].text;
+      if (isPunct("...", pos + 1)) {
+        pos++;
+        return fail("a pack expansion in a using-declarator is not in the reference yet");
+      }
+      // [namespace.udecl]/5: a using-declaration shall not name a template-id
+      if (isPunct("<", pos + 1)) {
+        pos++;
+        snprintf(m, sizeof m, "a using-declaration names a template-id ('%.*s<'), which it shall not ([namespace.udecl]/5)", (int)name.n, name.p);
+        return fail(m);
+      }
+      Found f;
+      ClassId cls{};
+      bool base = false;
+      if (x.isNs) {
+        f = lk.classify(Lookup::InNs, name, ClassId{}, x.sc.id);
+      } else if (types[x.ty].kind == TyKind::Enum) {
+        lookup::ScopeId s = lk.enumScopeOf(types[x.ty].enm);
+        if (s.v == NONE) return fail("the enumeration of the nested-name-specifier has no scope here");
+        f = lk.classify(Lookup::InScope, name, ClassId{}, s);
+      } else if (types[x.ty].kind == TyKind::Class) {
+        ClassId c = types[x.ty].cls;
+        f = lk.classify(Lookup::Member, name, c);
+        if (f.ambiguous) {
+          lookup::ambiguityMessage(f, m, sizeof m, name);
+          return fail(m);
+        }
+        if (f.kind == Found::None) {
+          snprintf(m, sizeof m, "no member named '%.*s' is declared in the class before this point ([class.qual]/1)", (int)name.n, name.p);
+          return fail(m);
+        }
+        if (f.injected) return fail("a member using-declarator naming an injected-class-name is not in the reference yet");
+        // [namespace.udecl]/14: every declaration named shall be accessible
+        if (!memberAccessible(c, name)) {
+          snprintf(m, sizeof m, "the using-declarator names '%.*s', which is not accessible here ([namespace.udecl]/14, [class.access.general]/4)",
+                   (int)name.n, name.p);
+          return fail(m);
+        }
+        cls = c;
+        base = lk.isBaseOf(cid, c);
+      } else {
+        return fail("the nested-name-specifier of a using-declarator names a namespace, a class or an enumeration ([namespace.udecl]/1)");
+      }
+      if (f.ambiguous) {
+        lookup::ambiguityMessage(f, m, sizeof m, name);
+        return fail(m);
+      }
+      if (f.kind == Found::None) {
+        snprintf(m, sizeof m, "no declaration of '%.*s' is found by the lookup for the using-declarator ([namespace.udecl]/1, [basic.lookup.general]/1)",
+                 (int)name.n, name.p);
+        return fail(m);
+      }
+      if (f.isNamespace()) {
+        snprintf(m, sizeof m, "a using-declaration names the namespace '%.*s', which it shall not ([namespace.udecl]/6)", (int)name.n, name.p);
+        return fail(m);
+      }
+      // the declarations it names: those found with their kinds; of a class, its lookup set
+      Vec<lookup::Named> named;
+      if (cls.v != NONE) {
+        Vec<u32> set;
+        lk.lookupSet(f, name, set);
+        for (u32 i = 0; i < set.n; i++) named.push(lookup::Named{EventId{set[i]}, kindOf(f)});
+        free(set.p);
+      } else {
+        for (u32 i = 0; i < f.namedN; i++) named.push(f.named(i));
+      }
+      // [namespace.udecl]/3: without a base class, only enumerators: a type is none
+      bool notBase = false;
+      for (u32 i = 0; i < named.n; i++) notBase |= !base && named[i].kind.k != Kind::NonType;
+      // the class's own members of the name, and the declarations its earlier using-declarators name
+      Found prior = lk.classify(Lookup::Innermost, name);
+      Kind ownKind = kindOf(prior);
+      bool hasOwn = prior.kind != Found::None;
+      bool dup = false, mixed = false, withOwn = false, withEarlier = false;
+      bool first = named.n > 0 ? named[0].kind.isType() : hasOwn ? ownKind.isType() : prior.viaN > 0 && prior.via(0).kind.isType();
+      for (u32 i = 0; i < named.n; i++) {
+        mixed |= named[i].kind.isType() != first;
+        for (u32 j = 0; j < prior.viaN; j++) {
+          dup |= named[i].id == prior.via(j).id;
+          withEarlier |= named[i].id != prior.via(j).id && kindsConflict(named[i].kind, prior.via(j).kind) == 1;
+        }
+        if (hasOwn) withOwn |= kindsConflict(named[i].kind, ownKind) == 1;
+      }
+      if (hasOwn) mixed |= ownKind.isType() != first;
+      for (u32 j = 0; j < prior.viaN; j++) mixed |= prior.via(j).kind.isType() != first;
+      if (notBase || dup || mixed || withOwn || withEarlier) {
+        free(named.p);
+        if (notBase) {
+          lookup::memberUsingNotBase(m, sizeof m, name);
+          return fail(m);
+        }
+        if (dup) {
+          lookup::memberUsingDuplicate(m, sizeof m, name);
+          return fail(m);
+        }
+        if (mixed) return fail(lookup::memberUsingMixed());
+        if (withOwn) lookup::usingNamesConflictMessage(m, sizeof m, name);
+        else lookup::usingPairConflictMessage(m, sizeof m, name);
+        return fail(m);
+      }
+      MemberUsing u;
+      u.name = name;
+      u.access = acc;
+      u.namedFrom = ast.ids.n;
+      for (u32 i = 0; i < named.n; i++) ast.ids.push(named[i].id.v);
+      u.namedN = named.n;
+      u.found = refOf(f, name);
+      u.cls = cls;
+      u.base = base;
+      u.line = ln;
+      u.place = place;
+      u.nplace = nplace;
+      out.push(u);
+      lk.declareMemberUsing(cid, acc, name, named.p, named.n);
       free(named.p);
       pos++;
       if (isPunct(",")) {
@@ -1642,6 +1810,7 @@ struct Parser {
         // [class.mem.general]/25: not named as the class; /8: a member is declared once
         if (cls.n > 0 && d.name == cls) return fail("a member type or enumerator named as its class");
         if (inScope(d.name).kind != Found::None) return fail("redeclaration of a member");
+        if (!notUsing(d.name, Kind::type(types.enumT(d.id)))) return false;
         declareMember(cid, acc, d.name, true, types.enumT(d.id));
       }
     }
@@ -1704,6 +1873,7 @@ struct Parser {
         for (u32 i = 0; good && i < ne; i++)
           if (inScope(es[i].name).kind == Found::Type)
             good = fail("an enumerator with the name of a member type is not in the reference yet");
+        for (u32 i = 0; good && i < ne; i++) good = notUsing(es[i].name, Kind::nonType());
         for (u32 i = 0; good && i < ne; i++) {
           priors.push(NONE);
           outer.push(lk.next());
@@ -2093,6 +2263,7 @@ struct Parser {
   // A member named `n`: [class.mem.general]/8, a member is not declared twice; one that would
   // hide a member type of the same name ([basic.scope.hiding]/2) is not accepted yet.
   bool freshMember(Str n) {
+    if (!notUsing(n, Kind::nonType())) return false;
     Found at = inScope(n);
     if (at.kind != Found::Type) return true;
     if (at.typedef_) return fail("redeclaration of a member");
@@ -2246,7 +2417,7 @@ struct Parser {
   // each data member, the position of its default member initializer and the end of it, or
   // NONE.
   bool memberSpec(Str cls, ClassId cid, Access acc, Vec<MemberDecl>& out, Vec<MethodDef>& meths, Vec<u32>& bodies,
-                  Vec<u32>& inits, Vec<NestedDef>& nested, Vec<u32>& kids) {
+                  Vec<u32>& inits, Vec<NestedDef>& nested, Vec<u32>& kids, Vec<MemberUsing>& usings) {
     for (;;) {
       if (isPunct("}")) { pos++; return true; }
       if (pos >= ts.n) return fail("expected '}'");
@@ -2270,7 +2441,12 @@ struct Parser {
       if (isKw("using") && isKw("enum", pos + 1)) return fail("a using-enum-declaration is not in the reference yet");
       if (isKw("using") && isKw("typename", pos + 1)) return fail("a using-declarator with 'typename' is not in the reference yet");
       if (isKw("using") && inheritsCtor(pos + 1)) return fail("an inheriting constructor is not in the reference yet");
-      if (isKw("using")) return fail("a member using-declaration is not in the reference yet");
+      if (isKw("using")) {
+        // a using-declaration as a member-declaration ([namespace.udecl]/3)
+        pos++;
+        if (!memberUsingDeclaration(cid, acc, out.n, nested.n, usings)) return false;
+        continue;
+      }
       if (laterDeclaration()) return false;
       if (startsClassDef() && isClassFwd()) {
         // a nested class declared, to be defined later in the class or outside it ([class.nest]/2)
@@ -2287,6 +2463,7 @@ struct Parser {
         if (at.kind != Found::None && !keyedClass(ClassKey::mkMember(cid, n), classInScope(n))) return false;
         if (at.kind == Found::None) {
           ClassId id = lk.declareClassKey(ClassKey::mkMember(cid, n));
+          if (!notUsing(n, Kind::type(types.classT(id)))) return false;
           lk.declareClass(id, n, isKw("union"), cid);
           declareMember(cid, acc, n, true, types.classT(id));
         }
@@ -2649,7 +2826,7 @@ struct Parser {
       } else {
         // [basic.scope.pdecl]/3: the class name is declared immediately after its identifier
         d.id = lk.declareClassKey(key);
-        if (encCls.v == NONE && !notUsing(d.name, Kind::type(types.classT(d.id)))) return false;
+        if (!notUsing(d.name, Kind::type(types.classT(d.id)))) return false;
         lk.declareClass(d.id, d.name, d.isUnion, encCls);
         if (encCls.v != NONE) declareMember(encCls, encAcc, d.name, true, types.classT(d.id));
         else declareType(d.name, types.classT(d.id));
@@ -2685,8 +2862,9 @@ struct Parser {
     Vec<MethodDef> meths;
     Vec<u32> bodies, inits, kids;
     Vec<NestedDef> nested;
+    Vec<MemberUsing> usings;
     // [class.access.general]/3: private by default after `class`, public after `struct` and `union`
-    bool good = memberSpec(d.name, d.id, d.isClass ? Access::Private : Access::Public, ms, meths, bodies, inits, nested, kids);
+    bool good = memberSpec(d.name, d.id, d.isClass ? Access::Private : Access::Public, ms, meths, bodies, inits, nested, kids, usings);
     if (good) {
       d.done = lk.next();
       lk.complete(d.id);   // [class.mem.general]/8: complete at the closing brace
@@ -2716,6 +2894,9 @@ struct Parser {
       d.nestedFrom = ast.nested.n;
       d.nestedN = nested.n;
       for (u32 i = 0; i < nested.n; i++) ast.nested.push(nested[i]);
+      d.usingsFrom = ast.memberUsings.n;
+      d.usingsN = usings.n;
+      for (u32 i = 0; i < usings.n; i++) ast.memberUsings.push(usings[i]);
       for (u32 i = 0; i < kids.n; i++) pendingKids.push(kids[i]);
       p.dmiN = deferredDmis.n - p.dmiFrom;
       p.bodyN = deferredBodies.n - p.bodyFrom;
@@ -2740,6 +2921,7 @@ struct Parser {
     free(inits.p);
     free(kids.p);
     free(nested.p);
+    free(usings.p);
     return good;
   }
 

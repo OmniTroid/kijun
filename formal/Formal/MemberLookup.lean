@@ -15,7 +15,12 @@ import Formal.Binding
 - `under_nonvirtual`, `isBaseSub_nonvirtual`, `subOf_nonvirtual`: without virtual base classes a
   subobject is its path of base-specifiers, as before S16: a base's subobject through base-specifier
   `k` is `k` followed by its path, one is a base class subobject of another exactly when its path
-  extends the other's, and the subobject a path reaches is that path. -/
+  extends the other's, and the subobject a path reaches is that path.
+- (S27) `membersOf_none`, `homeOf_none`, `readOwnSet_none`: with no member using-declarator among the
+  events a class search reads, the members it finds are the class's own, as before S27, and the home of
+  the lookup set is the class alone, every access the declared one; `membersOf_using_only` and
+  `membersOf_using`: a member using-declarator contributes only the declaration it names
+  ([basic.lookup.general]/3), never itself. -/
 namespace MemberLookupProps
 open Cxx Cxx.Lookup Cxx.Query BindingProps
 
@@ -48,7 +53,12 @@ theorem merge_self (isBase : Access.Sub → Access.Sub → Bool) (s : LSet) : s.
     | mk d subs =>
       cases d with
       | none => rfl
-      | some f => simp [sameDecls_self]
+      | some f =>
+        have hh : f.homes.filter (fun x => !decide (x ∈ f.homes)) = [] := by
+          rw [List.filter_eq_nil_iff]
+          intro x hx
+          simp [hx]
+        simp [sameDecls_self, hh]
 
 theorem under_nonvirtual (b : ClassId) (k : Nat) (p : List Nat) :
     Access.Sub.under false b k { path := p } = { path := k :: p } := rfl
@@ -145,5 +155,90 @@ theorem lookupSet_chain (s : Read → Log) (bases : Access.View) (find : ClassId
               simp [LSet.under]
             rw [empty_merge _ _ hne]
             exact ⟨.inr ⟨g, Access.Sub.under (bases.isVirtual x 0) b 0 p, rfl⟩, hd⟩
+
+/-! ### Member using-declarators (S27) -/
+
+/-- The events a class search reads hold no member using-declarator. -/
+def NoMemberUsing (evs : Log) : Prop := ∀ p ∈ evs, ∀ c a n k t, p.2 ≠ .memberUsing c a n k t
+
+/-- The members a class search finds in a log without member using-declarators are its `member` events,
+as before S27. -/
+theorem membersOf_none (evs : Log) (h : NoMemberUsing evs) :
+    membersOf evs = evs.filterMap fun p => match p.2 with
+      | .member _ a n k => some { name := n, kind := k, access := a, id := p.1 }
+      | _ => none := by
+  unfold membersOf
+  induction evs with
+  | nil => rfl
+  | cons p ps ih =>
+    have hp := h p (List.mem_cons_self ..)
+    have ih := ih (fun q hq => h q (List.mem_cons_of_mem _ hq))
+    simp only [List.filterMap_cons, ih]
+    cases hq : p.2 with
+    | memberUsing c a n k t => exact absurd hq (hp c a n k t)
+    | _ => rfl
+
+/-- And none of them comes through a using-declarator. -/
+theorem membersOf_none_viaUsing (evs : Log) (h : NoMemberUsing evs) : ∀ m ∈ membersOf evs, m.viaUsing = false := by
+  rw [membersOf_none evs h]
+  intro m hm
+  obtain ⟨p, -, hp⟩ := List.mem_filterMap.mp hm
+  split at hp
+  · simp only [Option.some.injEq] at hp; rw [← hp]
+  · simp at hp
+
+/-- The home of members none of which comes through a using-declarator is their class alone. -/
+theorem homeOf_none (x : ClassId) (ms : List Member) (h : ∀ m ∈ ms, m.viaUsing = false) : homeOf x ms = (x, []) := by
+  unfold homeOf
+  cases ms with
+  | nil => rfl
+  | cons m rest =>
+    simp only [Prod.mk.injEq, true_and]
+    rw [List.filterMap_eq_nil_iff]
+    intro y hy
+    have := h y (List.mem_filter.mp hy).1
+    simp [this]
+
+/-- So the class search's lookup set in one class is found there with its declared accesses. -/
+theorem readOwnSet_none (s : Read → Log) (x : ClassId) (n : String) (h : NoMemberUsing (s (.member x n)))
+    (m : Member) (ds : List EventId) (hh : Home) (ho : run s (readOwnSet x n) = some (m, ds, hh)) : hh = (x, []) := by
+  unfold readOwnSet at ho
+  rw [run_bind] at ho
+  simp only [ask, run, run_pure] at ho
+  have hv := membersOf_none_viaUsing _ h
+  generalize membersOf (s (.member x n)) = ms at ho hv
+  cases ms with
+  | nil => simp at ho
+  | cons m' rest =>
+    simp only [List.head?_cons, Option.map_some, Option.some.injEq, Prod.mk.injEq] at ho
+    obtain ⟨-, -, rfl⟩ := ho
+    exact homeOf_none x _ hv
+
+/-- A member using-declarator's event contributes, as a member, the declaration it names, with the
+access of its member-declaration, and marked as coming through a using-declarator
+([basic.lookup.general]/3: the search replaces it; [class.access.general]/4). -/
+theorem membersOf_using (evs : Log) (p : EventId × Event) (hp : p ∈ evs) (c : ClassId) (a : Access) (n : String)
+    (k : Lookup.Kind) (t : EventId) (he : p.2 = .memberUsing c a n k t) :
+    { name := n, kind := k, access := a, id := t, viaUsing := true } ∈ membersOf evs := by
+  unfold membersOf
+  apply List.mem_filterMap.mpr
+  exact ⟨p, hp, by rw [he]⟩
+
+/-- Every member that comes through a using-declarator is the declaration a member using-declarator
+event names, never that event itself. -/
+theorem membersOf_using_only (evs : Log) (m : Member) (hm : m ∈ membersOf evs) (hu : m.viaUsing = true) :
+    ∃ p ∈ evs, ∃ c, p.2 = .memberUsing c m.access m.name m.kind m.id := by
+  unfold membersOf at hm
+  obtain ⟨p, hp, he⟩ := List.mem_filterMap.mp hm
+  revert he
+  cases hq : p.2 with
+  | member c a n k =>
+    simp only [Option.some.injEq]
+    intro he; subst he; simp at hu
+  | memberUsing c a n k t =>
+    simp only [Option.some.injEq]
+    intro he; subst he
+    exact ⟨p, hp, c, hq⟩
+  | _ => simp
 
 end MemberLookupProps

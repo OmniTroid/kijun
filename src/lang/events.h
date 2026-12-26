@@ -8,7 +8,7 @@
 namespace lang {
 namespace lookup {
 
-enum class EventKind : u8 { Scope, Decl, Member, ClassDecl, Define, Complete, EnumComplete, UsingDecl, UsingDirective };
+enum class EventKind : u8 { Scope, Decl, Member, ClassDecl, Define, Complete, EnumComplete, UsingDecl, MemberUsing, UsingDirective };
 
 // An effect of translation on the state (MODEL.md 2.1); the log only grows.
 struct Event {
@@ -101,6 +101,17 @@ struct Event {
     Event x{};
     x.tag = EventKind::UsingDecl;
     x.scope = scope;
+    x.name = name;
+    x.kind = kind;
+    x.target = target;
+    return x;
+  }
+  // A using-declarator that is a member-declaration of class `cls`, with the access of that member-declaration ([namespace.udecl]/16), binds `name` in the scope of `cls` at its locus ([basic.scope.pdecl]/4), naming the declaration `target`, whose kind is `kind` ([namespace.udecl]/1): one such event for each declaration it names; a search in the scope of `cls` replaces it by them ([basic.lookup.general]/3), with `cls` as the subobject where they are found ([class.member.lookup]/2, /3); it declares no member ([class.mem.general]/4), so it is keyed by its class, as a member is, not by a scope that an out-of-class definition opens anew.
+  static Event mkMemberUsing(ClassId cls, Access access, Str name, lookup::Kind kind, EventId target) {
+    Event x{};
+    x.tag = EventKind::MemberUsing;
+    x.cls = cls;
+    x.access = access;
     x.name = name;
     x.kind = kind;
     x.target = target;
@@ -392,7 +403,7 @@ struct Read {
     x.name = name;
     return x;
   }
-  // The members named `name` that class `cls` declares itself.
+  // The members named `name` that class `cls` declares itself, and its member using-declarators that bind `name` ([class.member.lookup]/3: the single search in its scope).
   static Read mkMember(ClassId cls, Str name) {
     Read x{};
     x.tag = ReadKind::Member;
@@ -626,6 +637,19 @@ inline void print(FILE* f, const Event& x, const EventTable& log, const PrintCx&
       fputs("usingDecl", f);
       fputs(" scope=", f);
       printId(f, x.scope.v);
+      fputs(" name=", f);
+      printString(f, x.name, cx);
+      fputs(" kind=", f);
+      printKind(f, x.kind, cx);
+      fputs(" target=", f);
+      printId(f, x.target.v);
+      return;
+    case EventKind::MemberUsing:
+      fputs("memberUsing", f);
+      fputs(" cls=", f);
+      printId(f, x.cls.v);
+      fputs(" access=", f);
+      printAccess(f, x.access, cx);
       fputs(" name=", f);
       printString(f, x.name, cx);
       fputs(" kind=", f);
@@ -896,7 +920,8 @@ inline bool matches(const Read& r, const Event& e) {
       return (e.tag == EventKind::Decl && r.scope == e.scope && r.name == e.name) ||
             (e.tag == EventKind::UsingDecl && r.scope == e.scope && r.name == e.name);
     case ReadKind::Member:
-      return (e.tag == EventKind::Member && r.cls == e.cls && r.name == e.name);
+      return (e.tag == EventKind::Member && r.cls == e.cls && r.name == e.name) ||
+            (e.tag == EventKind::MemberUsing && r.cls == e.cls && r.name == e.name);
     case ReadKind::Cls:
       return (e.tag == EventKind::ClassDecl && r.cls == e.cls) ||
             (e.tag == EventKind::Define && r.cls == e.cls);

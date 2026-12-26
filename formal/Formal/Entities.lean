@@ -39,7 +39,10 @@ enumerations, `Classes` and `Enums` in `Events.lean`), once for all of them:
   entries.
 - (S26) `declareUsing_tables`, `usingDecl_env`: a using-declaration adds no entry to any table, the
   parser's (namespaces, classes, enumerations) or semantic analysis's (functions, variables): it
-  introduces no entity ([namespace.udecl]/2, note). -/
+  introduces no entity ([namespace.udecl]/2, note).
+- (S27) `declareMemberUsing_tables`: neither does a member using-declaration, which declares no member
+  ([class.mem.general]/4): the parser's tables are unchanged (semantic analysis's checks of it declare no
+  function or variable). -/
 namespace EntitiesProps
 open Cxx Cxx.Lookup
 
@@ -503,5 +506,15 @@ theorem usingDecl_env (env env' : Elab.Env) (u : UsingDecl) (h : env.usingDecl u
   simp only [bind, Except.bind, pure, Except.pure] at h
   repeat' (first | (split at h) | (simp only [Elab.err] at h; contradiction))
   all_goals (first | (simp only [Except.ok.injEq] at h; exact h.symm) | (simp [Elab.err] at h) | skip)
+
+theorem declareMemberUsing_tables (st : State) (c : ClassId) (a : Access) (m : String) (named : List (EventId × Lookup.Kind)) :
+    (st.declareMemberUsing c a m named).namespaces = st.namespaces ∧ (st.declareMemberUsing c a m named).classes = st.classes ∧
+      (st.declareMemberUsing c a m named).enums = st.enums := by
+  unfold State.declareMemberUsing
+  induction named generalizing st with
+  | nil => exact ⟨rfl, rfl, rfl⟩
+  | cons x xs ih =>
+    simp only [List.foldl_cons]
+    exact ih (st.add (.memberUsing c a m x.2 x.1))
 
 end EntitiesProps

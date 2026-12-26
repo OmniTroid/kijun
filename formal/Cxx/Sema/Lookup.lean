@@ -73,12 +73,16 @@ abbrev Q := Query Read Log
 /-! ### What is known of classes -/
 
 /-- A member of a class ([class.mem.general]/3): its name, what it is, its declared access, and its
-declaration. -/
+declaration; or, with `using`, a declaration a member using-declarator of the class names
+([namespace.udecl]/3), which a search in the class's scope replaces it by ([basic.lookup.general]/3):
+that declaration, a member of a base class or an enumerator, with the access of the using-declarator's
+member-declaration ([namespace.udecl]/16), which access control applies to ([class.access.general]/4). -/
 structure Member where
   name : String
   kind : Kind
   access : Access
   id : EventId
+  viaUsing : Bool := false
 
 /-- What the log says of a class: its name, the class-key `union` ([dcl.type.elab]/7), `final`
 ([class.pre]/1), its direct base classes in the order of their base-specifiers, each with the access
@@ -114,10 +118,15 @@ def ClassRec.ofEvents (c : ClassId) (evs : Log) : Option ClassRec :=
       { r with bases := b.zip a, virtualBases := v, final := f, injected := true, head := h, defn := some i }
     | none => r
 
-/-- The members of the events that answer `.member c n`, latest first. -/
+/-- The members of the events that answer `.member c n`, latest first: its members of the name, and
+for each member using-declarator binding it, the declaration it names, by which a single search replaces
+it ([basic.lookup.general]/3). A class names a declaration by at most one using-declarator
+([namespace.udecl]/8) and never its own member (/3: a member of a base class or an enumerator), so each
+declaration is there once. -/
 def membersOf (evs : Log) : List Member :=
   evs.filterMap fun p => match p.2 with
     | .member _ a n k => some { name := n, kind := k, access := a, id := p.1 }
+    | .memberUsing _ a n k t => some { name := n, kind := k, access := a, id := t, viaUsing := true }
     | _ => none
 
 /-- The latest member of the events that answer `.member c n`. -/
@@ -131,15 +140,31 @@ def memberSet (ms : List Member) : List EventId :=
   | m :: _ => (ms.filter (·.kind.isType == m.kind.isType)).map (·.id)
   | [] => []
 
+/-- Where a lookup set's declarations were found ([class.member.lookup]/2: "the subobjects where
+declarations of these members were found (possibly via using-declarations)"), as access control needs
+it ([class.access.general]/4: applied to the using-declarator, not to the declarations that replace
+it): the class in whose scope they were found, and the declarations of the set that a using-declarator
+of that class names, each with the access of that using-declarator; every other one is a member of
+that class, with its own declared access. -/
+abbrev Home := ClassId × List (EventId × Access)
+
+/-- The home of the members `ms` of the name in class `x`, the lookup set's declarations of the kind of
+the latest: those a using-declarator gives with its access. -/
+def homeOf (x : ClassId) (ms : List Member) : Home :=
+  match ms with
+  | m :: _ => (x, (ms.filter (·.kind.isType == m.kind.isType)).filterMap fun m => if m.viaUsing then some (m.id, m.access) else none)
+  | [] => (x, [])
+
 def readCls (c : ClassId) : Q (Option ClassRec) := do pure (ClassRec.ofEvents c (← ask (.cls c)))
 
 /-- The member `n` declared in class `x` itself. -/
 def readOwn (x : ClassId) (n : String) : Q (Option Member) := do pure (memberOf (← ask (.member x n)))
 
-/-- The member `n` declared in class `x` itself, and the lookup set of `n` there. -/
-def readOwnSet (x : ClassId) (n : String) : Q (Option (Member × List EventId)) := do
+/-- The member `n` declared in class `x` itself, the lookup set of `n` there, and its home
+(`homeOf`). -/
+def readOwnSet (x : ClassId) (n : String) : Q (Option (Member × List EventId × Home)) := do
   let ms := membersOf (← ask (.member x n))
-  pure (ms.head?.map (·, memberSet ms))
+  pure (ms.head?.map (·, memberSet ms, homeOf x ms))
 
 /-- The records of the classes of `cs` and of all their base classes, each read once: a class, then
 its bases depth first in the order of their base-specifiers, before the next class of `cs`. -/
@@ -308,6 +333,11 @@ structure Found where
   named by the using-declarators of the innermost scope, which correspond to no declaration
   ([basic.scope.scope]/4) but may potentially conflict with it ([namespace.udecl]/10). -/
   via : List (EventId × Kind) := []
+  /-- For a search in the scope of a class, where the declarations of the lookup set were found
+  (`Home`): each class of the subobject set in whose scope they were found, with the declarations a
+  using-declarator of that class names and its access ([class.member.lookup]/2, [class.access.general]/4).
+  One home unless the merge of [class.member.lookup]/5 shared the set of several subobjects. -/
+  homes : List Home := []
   deriving BEq, Repr
 
 /-- The message for a use of a name whose lookup is ambiguous. -/
@@ -326,6 +356,16 @@ def usingPairConflictMessage (n : String) : String :=
   s!"the using-declarator names a declaration of '{n}' that potentially conflicts with one an earlier using-declaration of the scope names, and they are not both functions ([namespace.udecl]/10)"
 def usingMemberMessage (n : String) : String :=
   s!"a using-declaration that is not a member-declaration names the class member '{n}', which is not an enumerator ([namespace.udecl]/7)"
+
+/-- [namespace.udecl]/3, /8 and the reference's limit in a class: the messages. -/
+def memberUsingNotBase (m : String) : String :=
+  s!"the using-declarator names '{m}', which is not an enumerator, through a nested-name-specifier that does not name a base class of the current class ([namespace.udecl]/3)"
+def memberUsingDuplicate (m : String) : String :=
+  s!"a declaration of '{m}' is named by two using-declarators that inhabit the same class scope ([namespace.udecl]/8)"
+def memberUsingMixed : String :=
+  "a member using-declarator naming a type beside a member of its name that is not one, or the reverse, is not in the reference yet"
+
+def memberUsingFunctionMessage : String := "a member using-declaration naming a member function is not in the reference yet"
 
 /-! ### Lookup sets ([class.member.lookup]/2 to /5) -/
 
@@ -369,7 +409,9 @@ def LSet.merge (isBase : Access.Sub → Access.Sub → Bool) (s b : LSet) : LSet
   else if s.subs.isEmpty || s.subs.all (fun x => b.subs.any (isBase x ·)) then b
   else match s.decls, b.decls with
     | some f, some g =>
-      if f.sameDecls g then { decls := some { f with inaccessible := f.inaccessible && g.inaccessible }, subs := union }
+      if f.sameDecls g then
+        { decls := some { f with inaccessible := f.inaccessible && g.inaccessible,
+                                 homes := f.homes ++ g.homes.filter (!f.homes.contains ·) }, subs := union }
       else { decls := none, subs := union }
     | _, _ => { decls := none, subs := union }
 
@@ -415,10 +457,10 @@ def searchClass (cx : QCtx) (c : ClassId) (n : String) (typeOnly : Bool) : Q (Op
   let s ← lookupSet view (fun x => do
     let ok (acc : Access) := x == c || v.memberAccessible x acc 1000 c
     match ← readOwnSet x n with
-    | some (m, ds) =>
+    | some (m, ds, h) =>
       pure (if !wanted m.kind then none
         else some { kind := m.kind, decl := some x, id := some m.id, decls := ds, naming := some c,
-                    inaccessible := m.kind.isType && !ok m.access })
+                    inaccessible := m.kind.isType && !ok m.access, homes := [h] })
     | none =>
       let rx := recs.find? (·.id == x)
       if (rx.bind (·.injectedName)) == some n then
@@ -666,7 +708,13 @@ def inScope (s : Scope) (n : String) : Q (Option Found × List (EventId × Kind)
   | none =>
     match s.region with
     | .cls c | .complete c => do
-      pure ((← readOwnSet c n).map fun (m, ds) => { kind := m.kind, decl := some c, id := some m.id, decls := ds, naming := some c }, via)
+      -- the class's own members; its member using-declarators correspond to none, the declarations
+      -- they name reported beside them ([namespace.udecl]/8, /10)
+      let ms := membersOf (← ask (.member c n))
+      let own := ms.filter (!·.viaUsing)
+      let named := (ms.filter (·.viaUsing)).map fun m => (m.id, m.kind)
+      pure (own.head?.map fun m => { kind := m.kind, decl := some c, id := some m.id, decls := memberSet own, naming := some c,
+                                     homes := [homeOf c own] }, via ++ named)
     | _ => pure (none, via)
 
 /-- The scope of the enumeration `e`, which qualified lookup in it searches ([basic.lookup.qual.general]/3):
@@ -725,7 +773,7 @@ def classifyQ (cx : QCtx) (n : String) : Q Found :=
     let view := viewOf recs cx.access cx.any
     let s ← lookupSet view (fun x => do
       match ← readOwnSet x n with
-      | some (m, ds) => pure (some ({ kind := m.kind, decl := some x, id := some m.id, decls := ds, naming := some c } : Found))
+      | some (m, ds, h) => pure (some ({ kind := m.kind, decl := some x, id := some m.id, decls := ds, naming := some c, homes := [h] } : Found))
       | none =>
         let rx := recs.find? (·.id == x)
         if x != c && (rx.bind (·.injectedName)) == some n then
@@ -735,7 +783,7 @@ def classifyQ (cx : QCtx) (n : String) : Q Found :=
     pure ((s.result c).getD {})
   | .own c => do
     match ← readOwnSet c n with
-    | some (m, ds) => pure { kind := m.kind, decl := some c, id := some m.id, decls := ds, naming := some c }
+    | some (m, ds, h) => pure { kind := m.kind, decl := some c, id := some m.id, decls := ds, naming := some c, homes := [h] }
     | none =>
       let r ← readCls c
       if (r.bind (·.injectedName)) == some n then
@@ -755,9 +803,16 @@ def memberAccessibleQ (cx : QCtx) (c : ClassId) (n : String) : Q Bool := do
   let f ← classifyQ { cx with lookup := .member c } n
   match f.decl with
   | some x =>
-    let acc ← if f.injected then pure .pub else do pure (((← readOwn x n).map (·.access)).getD .pub)
+    -- in each class where the lookup set was found: the access of the using-declarator that names
+    -- the declaration there, else of its member-declaration ([class.access.general]/4)
+    let homes := if f.homes.isEmpty then [(x, [])] else f.homes
+    let accs ← homes.mapM fun (y, us) => do
+      let acc ← if f.injected then pure .pub else match f.id.bind (fun i => us.lookup i) with
+        | some a => pure a
+        | none => do pure (((← readOwn y n).map (·.access)).getD .pub)
+      pure (y, acc)
     let recs ← readChains (c :: cx.access)
-    pure ((viewOf recs cx.access cx.any).memberAccessible x acc 1000 c)
+    pure (accs.any fun (y, acc) => (viewOf recs cx.access cx.any).memberAccessible y acc 1000 c)
   | none => pure true
 
 /-! ### Completeness at a point (MODEL.md 2.3)
@@ -911,6 +966,12 @@ def State.declareUsing (st : State) (n : String) (named : List (EventId × Kind)
   let here := st.innermost.id
   named.foldl (fun st (x : EventId × Kind) => st.add (.usingDecl here n x.2 x.1)) st
 
+/-- A using-declarator that is a member-declaration of class `c` with access `acc` binds `n` in the scope
+of `c` to the declarations `named`, with their kinds, at its locus ([basic.scope.pdecl]/4): one
+`memberUsing` event for each ([namespace.udecl]/1), which a search in the scope of `c` replaces it by
+([basic.lookup.general]/3). It declares no member ([class.mem.general]/4). -/
+def State.declareMemberUsing (st : State) (c : ClassId) (acc : Access) (n : String) (named : List (EventId × Kind)) : State :=
+  named.foldl (fun st (x : EventId × Kind) => st.add (.memberUsing c acc n x.2 x.1)) st
 
 /-! ### Classes and enumerations as entities (MODEL.md 3)
 
