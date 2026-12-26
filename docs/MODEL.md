@@ -79,6 +79,10 @@ define(class, base, final, head)    its definition begins, declaring its injecte
 complete(class)                 its closing brace                            [class.mem.general]/8
 enumComplete(enum)              after its enum-base if the underlying type is fixed, else its
                                 closing brace                                [dcl.enum]/6
+usingDecl(scope, name, kind, target)
+                                a using-declarator inhabits scope and binds name there, at its locus,
+                                naming the declaration target, of kind kind; one for each declaration it
+                                names                                      [namespace.udecl]/1
 usingDirective(scope, ns, nsScope, encl, isInline)
                                 a using-directive inhabits scope and nominates the namespace ns,
                                 whose scope is nsScope, inside the namespaces whose scopes are
@@ -132,6 +136,24 @@ changes. The inline namespace set of a namespace ([namespace.def.general]/7) is 
 closure of the namespaces its scope's directives with `isInline` nominate. A namespace alias is a `decl`
 of the kind `namespaceAlias(ns, s)`, the namespace it denotes and its scope ([namespace.alias]/3, /4),
 which introduces no entity (section 3).
+
+**[I]** (S26) A using-declarator ([namespace.udecl]) is a declaration that binds its terminal name in the
+scope it inhabits, at its locus, immediately after it ([basic.scope.pdecl]/4), and introduces no entity
+(section 3): the name "is bound to the using-declarator, which is replaced during name lookup with the
+declarations it names" (/2, note; [basic.lookup.general]/3). It commits one event of its own for each
+declaration it names, `usingDecl(scope, name, kind, target)`: the scope it inhabits, its name, and the
+named declaration's event and kind, the set being fixed at the using-declarator (/9: "does not name
+declarations added to the namespace after it"). The read `names(s, n)` is answered by these events as by
+the `decl`s of `n` in `s` (the schema lists both alternatives for the read, so `matches` is generated with
+them), so no new read is needed and a search of a scope reads its using-declarators where it reads its
+declarations. An event of its own rather than a `decl` with a new kind because the kind would have to
+hold the declarations it names with their kinds, a list of kinds inside a kind (the hand-written `Kind`
+has no lists, and a nested list has no flat C++ record), and because a `decl` binds a name to the
+declaration that event is, which every reader of `decl` assumes (`declScope`, the keys of variables, the
+binding of `Ref`s); one event per named declaration rather than one with a list so that the search reads
+each named declaration's kind where it reads a declaration's, the replacement being the event's `target`
+in place of its own ID. Every other event prints as before, and the log of a program without a
+using-declaration is unchanged.
 
 A scope is an event so that a declaration can name the scope it inhabits without a second
 counter. In the subset every point is in one unit and no event carries an earlier point, so
@@ -247,6 +269,45 @@ declaration it found, which differs only when N and an inline namespace of N bot
 the name. The search argument-dependent lookup makes of an associated namespace is the query too, the
 lookup `fnsIn(s)`, with the one read `names(s, n)`, from the point of the call (MODEL 14): a search,
 which follows no directive ([basic.lookup.argdep]/4).
+
+**[I]** (S26) Using-declarators in a single search. "If any such declaration is a using-declarator whose
+terminal name is not dependent, it is replaced by the declarations named by the using-declarator"
+([basic.lookup.general]/3): the search of a scope (`declsOf`, `declOf`) takes the `decl` events of the name
+there and, for each `usingDecl` event, its `target` with its kind, each declaration once (two
+using-declarators naming one declaration, or one naming a declaration of its own scope, give it once),
+before the restriction to the declarations a lookup considers (`Want`) and the discarding of /4. So every
+lookup that searches a scope sees the replacement: unqualified lookup (`unqualQ`, its searches of the
+nominated namespaces included), qualified lookup in a namespace (`qualNs`: `M::x` where `M` has
+`using N::x;` finds `N::x`, and [namespace.qual]/2's `BD::a`, S = {A::a, A::a}, is one declaration,
+`udecl-ns-qual-bd.cpp`) and argument-dependent lookup's search of an associated namespace (`fnsIn`, a
+search, [basic.lookup.argdep]/4). The declarations a using-declarator names are what a search found, so
+none is a using-declarator, and the replacement is idempotent (`Formal/Lookup.lean`, `declsOf_not_using`,
+`namesDecls_add`). Since S26 the discarding is /4 as written: "any declarations of classes or enumerations
+are discarded if any other declarations are found", so after `using B::x; using A::x;` (a class and a
+variable) the variable is found and `struct x` finds the class, in either order ([namespace.udecl]/10,
+example; `udecl-var-class.cpp`); before S26 the lookup set was the declarations of the latest one's kind, a
+type or not, which is the same unless a class or an enumeration is declared after a declaration of another
+kind of its name in one scope, which the parser does not accept (not in the reference yet). [I] /4 discards
+classes and enumerations, not type aliases; a type alias and a declaration of another kind of its name in
+one scope potentially conflict ([basic.scope.scope]/4, /6), so the reference discards every type, which
+differs only in programs that are ill-formed. With no using-declarator in the log every search is S25's
+(`declOf_none`, `declsOf_none`, `usingTargets_none`, in a log of distinct IDs with no class declared after
+another declaration of its name in one scope). Two lookups leave the using-declarators out instead of
+replacing them: the lookup of the declarations a new declaration corresponds to (`innermost`, for which
+"two declarations correspond ... unless either is a using-declarator", [basic.scope.scope]/4), which reports
+the declarations they name beside its answer (`Found.via`) for the checks of [namespace.udecl]/10; and the
+lookup of the declarations nominable in a namespace (`nominable`), since the declaration a using-declarator
+names inhabits its own target scope and the using-declarator corresponds to nothing, so `int N::f() { }`
+where `N` has only `using A::f;` corresponds to no declaration nominable in N ([dcl.meaning.general]/3,
+[basic.scope.scope]/7; `ill-udecl-qualified-definition.cpp`). The lookup for a using-declarator itself is
+qualified lookup ([basic.lookup.qual.general]/3, [namespace.udecl]/1) in the namespace its
+nested-name-specifier nominates (`inNs`), the global namespace for `::`, the class it names (`member`), or
+the enumeration it names, a search of the enumeration's scope (the lookup `inScope(s)`; the scope is the
+enumeration scope its enum-specifier opened after declaring its name, `enumScopeOf`, read from the log as
+`regionOf` reads it, not a name lookup); its answer keeps the classes and enumerations that /4 would
+discard (`Found.named`), which the using-declarator names too: "class and enumeration declarations that
+would be discarded are merely ignored when checking for ambiguity" (/1), so `using B::g;` where B declares
+`struct g` and `void g(char)` names both (`udecl-example-10.cpp`: `g('a')` and `struct g g1`).
 
 **[D]** Completeness: `complete(K, p) iff reach_from(def(K), p) or p is in a
 complete-class context of K` ([class.mem.general]/11).
@@ -490,6 +551,29 @@ program with no other has no `main`, `ill-ns-unnamed-main.cpp`); and [class.unio
 union in a namespace with external linkage must be `static`, which one of an unnamed namespace need not
 be: it stops as not in the reference yet (GCC rejects it, Clang accepts).
 
+**[I]** (S26) A using-declaration introduces no entity: "the unqualified-id in the using-declarator is
+bound to the using-declarator, which is replaced during name lookup with the declarations it names"
+([namespace.udecl]/2, note), and its names have no linkage ([basic.lookup.general]/2, note). Its events
+(section 2.1) add no entry to any table (`Formal/Entities.lean`, `declareUsing_tables`), semantic analysis
+of it leaves its environment unchanged (`usingDecl_env`), and a name found through it is bound to the
+entity of a declaration it names, by that declaration's event (`Env.decls`, the table of functions'
+`ids`; `Formal/Binding.lean`, `declOf_decls_origin`, `declOf_using_found`): a variable, function, class or
+enumerator named by a using-declaration is that same entity everywhere, with its `VarId`, `FunId`,
+`ClassId` or the value of its enumeration. The set is fixed at its locus (/9), by the event IDs the lookup
+for it found there: overloads added to the namespace later are not named (`udecl-example-9.cpp`), but the
+default arguments a later redeclaration in the namespace adds are, those of the function's declarations
+whose host scope is the namespace being available to a call ([dcl.fct.default]/12, note; the subset keeps a
+function's default arguments with its entry, `FunSig.defaults`; catalogue
+`using-declaration-later-default-argument`: Clang rejects such a call). An enumerator named through its
+enumeration (`using E::a;`, `using S::E::a;`) is named by its declaration in the enumeration's scope, which
+semantic analysis binds after the enumeration's closing brace with the enumeration's type ([dcl.enum]/5;
+before S26 those events were bound only inside the enumerator-list, with the enumerators' types there), so
+an unscoped enumerator named through its enumeration and through the enclosing scope is one entity, the
+enumerator of that name of that enumeration (`Env.oneEntity`). `extern "C"`: a using-declaration declares
+no function, so [dcl.link]/7 does not see it; the declaration it names keeps its key, and a
+using-declarator naming `N::f` with C language linkage beside the global `f` with C language linkage names
+that one function (`udecl-c-linkage.cpp`).
+
 **[I]** Variables are entities with IDs too (S11): the entries of the table of the schema's `VarKey`
 node, `Vars`, an equality-keyed table indexed by `VarId` (`schema/events.schema`, `Events.lean`,
 `src/lang/events.h`). "A variable is introduced by an object declaration that is not the
@@ -603,7 +687,11 @@ the `usingDirective` events that inhabit `s` (`Formal/Lookup.lean`, `directives_
 unqualified search reads for each namespace and block scope of the chain and for the scope of each
 nominated namespace, and qualified lookup for each namespace it enters and the elements of its inline
 namespace set; `matches` is generated with it, so `classify_reuse` covers the new lookups unchanged, and
-a directive invalidates exactly the classifications that read the directives of its scope.
+a directive invalidates exactly the classifications that read the directives of its scope. S26 adds no
+read: the read `names(s, n)` is also answered by the `usingDecl` events that bind `n` in `s`
+(`Formal/Lookup.lean`, `names_matches`), so `classify_reuse` covers the lookups that find a
+using-declarator, and a using-declarator invalidates exactly the classifications that searched its scope
+for its name.
 
 Reuse categories:
 
@@ -1229,9 +1317,16 @@ Error = ill-formed(message) | not in the reference yet(message)
 - **[D]** A construct outside the subset is recognized by how it starts, so that it stops as not
   in the reference yet instead of failing as something else and being called ill-formed. That
   covers:
+  - (since S26, when using-declarations at namespace and block scope came into the subset) member
+    using-declarations ("a member using-declaration", `later-ns-using-decl-class.cpp`,
+    `later-udecl-member-function.cpp`), inheriting constructors ("an inheriting constructor",
+    `later-udecl-inheriting-ctor.cpp`), using-enum-declarations ("a using-enum-declaration",
+    `later-enum-using.cpp`), `typename` in a using-declarator ("a using-declarator with 'typename'",
+    `later-udecl-typename.cpp`), a pack expansion `...` after one, and one naming an operator function or
+    a conversion function; from S25 to S26 every using-declaration stopped as "this using-declaration", at
+    namespace, block and class scope;
   - (since S25, when using-directives, unnamed and inline namespaces and namespace aliases came into the
-    subset) using-declarations ("this using-declaration", at namespace, block and class scope:
-    `later-ns-using-decl*.cpp`), attribute-specifier-seqs on a namespace-definition, named or unnamed,
+    subset) attribute-specifier-seqs on a namespace-definition, named or unnamed,
     and on a using-directive ("an attribute"), splice-specifiers in a using-directive or alias, and a
     namespace-definition of `std` at global scope, each with a message that says which; from S24 to S25
     inline namespaces, `namespace A::inline B`, unnamed namespaces, namespace aliases and
@@ -1280,7 +1375,8 @@ except `goto`, try-blocks included, every expression operator on those types, an
 namespace definitions, extended by later definitions, qualified names into them and `::`, definitions
 outside a namespace by qualified names, function declarations at block scope, and
 argument-dependent lookup (sections 2.1, 2.3, 3 and the entries below), and (S25) using-directives,
-unnamed and inline namespaces and namespace aliases.
+unnamed and inline namespaces and namespace aliases, and (S26) using-declarations at namespace and block
+scope.
 
 - **[D]** (S24, a fix) [dcl.link]/2: the declaration of a linkage-specification of the form
   `extern "C" declaration` may be a function definition; `extern "C" int f() { ... }` was ill-formed
@@ -1618,6 +1714,51 @@ and the tournament in `formal/Cxx/Sema/Overload.lean`, section 7):
   global scope and in a named namespace before S25 (catalogue `c-linkage-main`: Clang and GCC accept
   them). A function of an unnamed namespace has no language linkage (section 3), so `namespace { extern
   "C" int main(); }` is not such an entity (`ns-unnamed-c-main.cpp`).
+- **[D]** (S26) Both parsers parse a using-declaration at namespace and at block scope
+  (`Parse.usingDeclaration`, beside `usingDirective`), a using-declarator-list being a sequence of
+  using-declarations ([namespace.udecl]/1, footnote; `TopDecl.usingD`, `Stmt.usingD`, which does nothing at
+  run time). A using-declarator has a nested-name-specifier (the grammar), names no template-id (/5) and no
+  namespace (/6); one that finds nothing is ill-formed ([basic.lookup.general]/1); through a class it names
+  only an enumerator (/7: a static data member, a member function, a member type or a constructor is
+  ill-formed outside a member-declaration; the examples of /7 are `ill-udecl-example-7-*.cpp`), which must
+  be accessible (/14, `ill-udecl-private-enumerator.cpp`); its declarations found by several searches are
+  an overload set or one entity ([basic.lookup.general]/1, `Env.ambiguousRef`, which since S26 calls a set
+  whose declarations all denote one variable or one enumerator not ambiguous, `Env.oneEntity`).
+  `using T = int;` is an alias-declaration as before (`isUsingDeclaration`).
+- **[D]** (S26) [namespace.udecl]/10, both sentences. A declaration named by a using-declaration that
+  potentially conflicts with another declaration of the scope it inhabits ([basic.scope.scope]/6: they
+  correspond, /4, and denote different entities), each reachable from the other, makes the program
+  ill-formed, in either order: the using-declarator checks what it names against the declarations of the
+  scope before it (`innermost`'s answer), and each later declaration of the name there, of a variable, a
+  function, an enumerator, a class, an enumeration, a type alias, a namespace or a namespace alias, checks
+  itself against the declarations the scope's using-declarators name (`Found.via`, `Ref.via`). Two
+  declarations named by using-declarations of one scope that potentially conflict make it ill-formed unless
+  both are functions. The parser decides what the kinds tell (`Parse.kindsConflict`, `notUsing`: a class or
+  an enumeration and a variable, function or enumerator do not correspond; two types conflict unless they
+  are one type, a type alias denoting its type; a type alias and anything that is not a type conflict; a
+  namespace-name and anything conflict), semantic analysis the declarations of variables, functions and
+  enumerators (`Env.denot`, `Denot.conflicts`: two functions correspond only with one parameter-type-list,
+  and then conflict unless they are one function by `Fun.same`, so C language linkage makes `N::f` and `::f`
+  one; two variables unless one `VarId`; two enumerators unless of one enumeration; any two others), with
+  the rule in the messages. So its example runs (`udecl-example-10.cpp`, without the `static_cast` to a
+  pointer to function, which is not in the reference yet, and without the first example, of a
+  name-independent declaration `_`, which the subset does not have), and its errors are
+  `ill-udecl-example-10-*.cpp`. **[I]** "Inhabits the target scope of another declaration B" read as B's
+  host scope ([basic.scope.scope]/2: the scope it inhabits if that is a block scope, else its target scope):
+  a function declared at block scope has the innermost enclosing namespace as its target scope
+  ([dcl.meaning.general]/3), so the literal reading would not give the example's `void h(); using A::h; //
+  error: conflicts`, which Clang and GCC reject too (`ill-udecl-example-10-h.cpp`); candidate Core issue.
+  **[I]** A using-declarator in the outermost block of a function body naming `N::x` does not conflict with
+  a parameter `x`: it corresponds to no declaration ([basic.scope.scope]/4), so [basic.scope.block]/2 does
+  not apply, and /10 compares it with the declarations whose host scope is the block, which the parameter's
+  is not (the function parameter scope); so it hides the parameter (catalogue `using-declarator-parameter-name`:
+  Clang rejects it, GCC accepts; possibly a Core issue, a variable `x` there being ill-formed).
+- **[D]** (S26) Argument-dependent lookup's suppression ([basic.lookup.argdep]/1) reads the lookup set after
+  the replacement: a block-scope `using N::f;` names declarations that inhabit a namespace scope, so it does
+  not suppress it (`udecl-adl-not-suppressed.cpp`), while a function declared in the block beside it does
+  (`ill-udecl-adl-suppressed.cpp`); and its search of an associated namespace replaces that namespace's
+  using-declarators (`udecl-adl-search.cpp`). `Formal/Adl.lean`'s `fnsIn_sub` and `candidates_ordinary`
+  hold with them, given that each declaration has one kind whichever event finds it (`OneKind`).
 - **[I]** Not accepted yet: overloading a function with C language linkage ([dcl.link]) or `main`, a
   default argument of a member function (a complete-class context, [class.mem.general]/7), the
   composite pointer type of similar pointer types that differ below the first level ([expr.type]/4.6,
@@ -2314,7 +2455,8 @@ and `Env.inClass` in `formal/Cxx/Sema/Elab.lean`):
   member.
 - **[I]** Not accepted yet: a type alias of a const-qualified type other than an array (the
   declaration of a type name holds no top-level qualification), of a function type or of an array
-  of unknown bound; using-declarations and using-directives; a member, or an enumerator, with the
+  of unknown bound; member using-declarations (using-directives since S25 and using-declarations at
+  namespace and block scope since S26 are in); a member, or an enumerator, with the
   name of a member type of its class, which would hide it ([basic.scope.hiding]/2); a nested class
   defined with a qualified name in a block scope ([class.local]/3); `::name`; the
   injected-class-name named as a member (`A::A`); and a class defined in a typedef declaration.
@@ -3127,7 +3269,8 @@ Exceptions (S23; MODEL 9.1 for the machine):
   operand evaluated (/7), a glvalue by the copy constructor; before S4 its cells were copied
   without running a user-provided copy constructor.
 - **[I]** Not accepted yet: casts to a
-  reference type other than downcasts of lvalues and direct bindings, and using-declarations.
+  reference type other than downcasts of lvalues and direct bindings, and member using-declarations
+  (using-declarations at namespace and block scope are in since S26).
   Conversions of pointers to data members between a base and a derived class ([conv.mem]/2,
   [expr.static.cast]/11, [expr.cast]/4) are in since S18 (above), and virtual functions in classes with
   virtual base classes since S17 ("Virtual functions" below).

@@ -82,6 +82,14 @@ section numbers below refer to it.
   directive's effect depends on where it is and what precedes the point, as a declaration's does, so
   it belongs in the log, and tracked reuse needs a read that a directive answers. Programs without
   these constructs print the same log.
+- A using-declarator is an event of its own, `usingDecl(scope, name, kind, target)`, one for each
+  declaration it names (S26), and the read `names(scope, name)` answers it as it answers a `decl` of the
+  name there, so a search reads a scope's using-declarators where it reads its declarations and replaces
+  each by its `target` ([basic.lookup.general]/3), with no new read. Reason: the set it names is fixed at
+  its locus ([namespace.udecl]/9), so the events say all there is to know of it; a `decl` with a kind
+  holding the named declarations would need a list of kinds inside the hand-written `Kind`, and every
+  reader of `decl` takes its event to be the declaration of an entity. Programs without using-declarations
+  print the same log.
 - A field of type `T?~` is an optional printed only when present (S24), as `T*~` is a list printed only
   when not empty: `Fun.free`'s namespace, `ns:NsId?~`, so that the printed table of functions of a
   program without a namespace-definition stays as it was. In C++ the test is the ID's `NONE`, or the
@@ -176,7 +184,10 @@ section numbers below refer to it.
   event of the scope it inhabits (S25), the directives the draft inserts for unnamed and inline
   namespaces included, so which directives are active at a point is the log up to it with the chain
   there, as visibility of declarations is; unqualified and qualified lookup read them
-  (`directives(s)`), and the inline namespace set of a namespace is read from them too.
+  (`directives(s)`), and the inline namespace set of a namespace is read from them too. A
+  using-declarator is a declaration of the scope it inhabits, at its locus (S26): its events, one for each
+  declaration it names, bind its name there, and a single search replaces it by the declarations it names,
+  fixed when it was committed; it introduces no entity.
 - There is no single "visible" relation. Lookup uses `precedes` at one point,
   completeness and definitions use `reach` over the point set, and
   argument-dependent lookup uses its own rule. Each query states which.
@@ -657,7 +668,10 @@ Where the work actually stands, and what was deliberately done out of order:
   scope, and argument-dependent lookup, a pure function of the argument types and the tables, its
   searches the classification query (S24), and the rest of namespaces but using-declarations:
   using-directives, events of the log read by unqualified and qualified lookup, unnamed and inline
-  namespaces with the directives the draft inserts for them, and namespace aliases (S25), and so is
+  namespaces with the directives the draft inserts for them, and namespace aliases (S25), and
+  using-declarations at namespace and block scope, events of the log that a search replaces by the
+  declarations they name, with the conflicts of [namespace.udecl]/10 (S26; member using-declarations and
+  inheriting constructors are not in yet), and so is
   overloading of functions, member functions,
   constructors and assignment operators (S3, S4); templates are not.
 - Step 1 is built for what the subset uses (S6):
