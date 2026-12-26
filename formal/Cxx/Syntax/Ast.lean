@@ -157,6 +157,10 @@ structure Ref where
   /-- The point where the name appears, the length of the log there: argument-dependent lookup
   searches the associated namespaces from it ([basic.lookup.argdep]/4, [basic.lookup.general]/3). -/
   point : Nat := 0
+  /-- For the lookup of the declarations a new declaration corresponds to (`Lookup.Lookup.innermost`): the
+  declarations named by the using-declarators of the innermost scope, which it must not potentially
+  conflict with ([namespace.udecl]/10). -/
+  via : List Nat := []
   deriving BEq, Repr
 
 /-- The notation of an explicit type conversion: C-style ([expr.cast]), functional ([expr.type.conv]),
@@ -341,6 +345,21 @@ structure VarDecl where
   ([stmt.dcl]/3). -/
   static : Bool := false
 
+/-- A using-declarator at namespace or block scope ([namespace.udecl]): its terminal name, the events of
+the declarations it names (/1), which the parser bound the name to at its locus ([basic.scope.pdecl]/4),
+those the lookup for it found after discarding classes and enumerations ([basic.lookup.general]/4), whose
+ambiguity semantic analysis judges ([basic.lookup.general]/1), the class its nested-name-specifier names,
+if any (/7), and what the innermost lookup found of the name before it: the declarations of the scope and
+those named by its using-declarators (`Ref.via`), which those it names must not potentially conflict with
+(/10). -/
+structure UsingDecl where
+  name : String
+  named : List Nat
+  found : Ref := {}
+  member : Option Lookup.ClassId := none
+  prior : Ref := {}
+  deriving Repr
+
 mutual
 /-- Statements, [stmt]. -/
 inductive Stmt where
@@ -374,6 +393,9 @@ inductive Stmt where
   before it, and the innermost enclosing namespace, to which the function belongs (`none` for the
   global namespace). -/
   | funDecl : Nat → Ty → String → List Param → Nat → Ref → Option Lookup.NsId → Stmt
+  /-- A using-declaration at block scope, one using-declarator ([namespace.udecl]/1, footnote: one with
+  several is a sequence of using-declarations): it declares a name and does nothing at run time. -/
+  | usingD : Nat → UsingDecl → Stmt
 
 /-- handler ([except.pre]/1): `catch ( exception-declaration ) compound-statement`. The handler
 introduces one block scope, which its compound-statement does not repeat ([basic.scope.block]/1). -/
@@ -509,5 +531,7 @@ inductive TopDecl where
   | vars : Nat → List VarDecl → TopDecl
   | enumD : Nat → EnumDef → TopDecl
   | classD : Nat → ClassDef → TopDecl
+  /-- A using-declarator at namespace scope ([namespace.udecl]). -/
+  | usingD : Nat → UsingDecl → TopDecl
 
 end Cxx

@@ -108,6 +108,10 @@ struct Ref {
   bool qualified = false;
   bool paren = false;
   u32 point = 0;
+  // For the lookup of the declarations a new declaration corresponds to (lookup::Lookup::Innermost):
+  // the declarations named by the using-declarators of the innermost scope, which it must not
+  // potentially conflict with ([namespace.udecl]/10), `viaN` event IDs from `viaFrom` in `ids`.
+  u32 viaFrom = 0, viaN = 0;
 };
 
 enum class SKind : u8 {
@@ -123,7 +127,11 @@ enum class SKind : u8 {
   // with its line, return type, name, parameters, the event that binds its name in the block
   // scope, what the innermost lookup found before it, and the innermost enclosing namespace, to
   // which the function belongs (`ns`, NONE for the global namespace)
-  FunDecl
+  FunDecl,
+  // A using-declaration at block scope, one using-declarator ([namespace.udecl]/1, footnote: one with
+  // several is a sequence of using-declarations): `e` is its index in `usings`; it declares a name
+  // and does nothing at run time
+  Using
 };
 
 // Access to a member, [class.access].
@@ -359,6 +367,22 @@ struct FunDef {
   bool qualified = false;
 };
 
+// A using-declarator at namespace or block scope ([namespace.udecl]): its terminal name, the events
+// of the declarations it names (/1, `namedN` from `namedFrom` in `ids`), which the parser bound the
+// name to at its locus ([basic.scope.pdecl]/4), those the lookup for it found after discarding
+// classes and enumerations ([basic.lookup.general]/4), whose ambiguity semantic analysis judges
+// ([basic.lookup.general]/1; `found`, a `refs` index), the class its nested-name-specifier names, if
+// any (/7), and what the innermost lookup found of the name before it (`prior`, a `refs` index): the
+// declarations of the scope and those named by its using-declarators (Ref::viaFrom), which those it
+// names must not potentially conflict with (/10). Mirrors UsingDecl in Ast.lean.
+struct UsingDecl {
+  Str name;
+  u32 namedFrom = 0, namedN = 0;
+  u32 found = 0xffffffffu;
+  lookup::ClassId member{};
+  u32 prior = 0xffffffffu;
+};
+
 struct TopDecl {
   bool isFunc;
   u32 line;
@@ -366,6 +390,7 @@ struct TopDecl {
   u32 declsFrom, declsN;
   u32 enumDef = NONE;    // an enum-specifier instead: its index in `enums`
   u32 classDef = NONE;   // a class-specifier instead: its index in `classes`
+  u32 usingD = NONE;     // a using-declarator at namespace scope instead: its index in `usings`
 };
 
 struct Ast {
@@ -386,6 +411,7 @@ struct Ast {
   Vec<Param> params;
   Vec<Handler> handlers;
   Vec<FunDef> funs;
+  Vec<UsingDecl> usings;
   Vec<TopDecl> top;
   Vec<Str> strs;
   Vec<Ref> refs;

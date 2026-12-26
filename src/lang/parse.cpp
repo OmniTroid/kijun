@@ -98,6 +98,9 @@ struct Parser {
     r.n = ast.ids.n - r.from;
     r.naming = f.naming;
     r.parent = f.parent;
+    r.viaFrom = ast.ids.n;
+    for (u32 i = 0; i < f.viaN; i++) ast.ids.push(f.via(i).id.v);
+    r.viaN = f.viaN;
     ast.refs.push(r);
     return ast.refs.n - 1;
   }
@@ -159,6 +162,7 @@ struct Parser {
   // typedef-name `n` declared in the same scope.
   bool notTypedef(Str n) {
     if (!notNamespace(n)) return false;
+    if (!notUsing(n, Kind::nonType())) return false;
     if (inScope(n).typedef_) return fail("the name is declared as a typedef-name in this scope");
     return true;
   }
@@ -365,6 +369,7 @@ struct Parser {
     if (!nsSpecifier(ns, sc) || !expect(";")) return false;
     Found f = lk.classify(Lookup::Innermost, n);
     if (f.kind == Found::None) {
+      if (!notUsing(n, Kind::nsAlias(ns, sc))) return false;
       lk.declare(n, Kind::nsAlias(ns, sc));
       return true;
     }
@@ -378,6 +383,213 @@ struct Parser {
     snprintf(m, sizeof m, "'%.*s' is declared in this scope as other than a namespace-name, a different entity ([basic.scope.scope]/6)", (int)n.n, n.p);
     return fail(m);
   }
+  // ---- using-declarations ([namespace.udecl]) at namespace and block scope ----
+
+  // Whether a declaration of kind `a` and one of kind `b`, of one name, potentially conflict
+  // ([basic.scope.scope]/6) as far as their kinds tell: they correspond unless one declares a type
+  // that is not a type alias and the other declares a variable, a function or an enumerator (/4), and
+  // then they denote different entities unless they are types that are the same type (a type alias
+  // denotes its type, [dcl.typedef]) or namespace-names of one namespace ([namespace.alias]/4). -1
+  // for two declarations neither of a type nor of a namespace, which semantic analysis compares,
+  // knowing which are variables, functions and enumerators; else 1 or 0. Mirrors kindsConflict in
+  // Parser.lean.
+  static int kindsConflict(const Kind& a, const Kind& b) {
+    if (a.k == Kind::None || b.k == Kind::None) return 0;
+    if (a.k == Kind::NonType && b.k == Kind::NonType) return -1;
+    if (a.k == Kind::Type && b.k == Kind::Type) return a.ty != b.ty;
+    if (a.k == Kind::Type && b.k == Kind::NonType) return a.typedef_;
+    if (a.k == Kind::NonType && b.k == Kind::Type) return b.typedef_;
+    if (a.isNamespace() && b.isNamespace()) return a.ns != b.ns;
+    return 1;
+  }
+  // [namespace.udecl]/10: a declaration of `n` of kind `k` in the innermost scope, a namespace or
+  // block scope where a using-declaration before it names a declaration of `n` that potentially
+  // conflicts with it, is ill-formed (that declaration and the new one are each reachable from the
+  // other); by their kinds (kindsConflict), those of two declarations neither of a type nor of a
+  // namespace left to semantic analysis (Ref::viaFrom). Mirrors notUsing in Parser.lean.
+  bool notUsing(Str n, const Kind& k) {
+    Found f = lk.classify(Lookup::Innermost, n);
+    for (u32 i = 0; i < f.viaN; i++)
+      if (kindsConflict(f.via(i).kind, k) == 1) {
+        char m[400];
+        lookup::usingConflictMessage(m, sizeof m, n);
+        return fail(m);
+      }
+    return true;
+  }
+  // The kind of the declarations a result holds (Found.kind in Lookup.lean).
+  static Kind kindOf(const Found& f) {
+    Kind k;
+    k.k = (Kind::K)f.kind;
+    k.ty = f.ty;
+    k.typedef_ = f.typedef_;
+    k.ns = f.ns;
+    k.scope = f.nsScope;
+    return k;
+  }
+  // using-declaration after `using` ([namespace.udecl]), up to and including `;`, in a namespace or a
+  // block scope: each using-declarator of the using-declarator-list in turn, as a sequence of
+  // using-declarations (/1, footnote), its index in `ast.usings` appended to `out`. A
+  // using-declarator names the set of declarations that qualified lookup for it finds (/1): in the
+  // namespace its nested-name-specifier nominates ([namespace.qual]/1), in the enumeration it names (a
+  // search of its scope, [basic.lookup.qual.general]/3), or in the class it names ([class.qual]/1), of
+  // which it may name only an enumerator here (/7), accessible (/14); the classes and enumerations
+  // that would be discarded are among them (/1). Nothing found is ill-formed
+  // ([basic.lookup.general]/1), and so is a namespace (/6). Each declaration it names is checked
+  // against the declarations of the innermost scope and those its earlier using-declarators name
+  // (/10, by their kinds; semantic analysis compares the others). At its locus, immediately after it
+  // ([basic.scope.pdecl]/4), it binds its terminal name in the innermost scope to those
+  // declarations, fixed there (/9): one `usingDecl` event for each, which a search replaces by it
+  // ([basic.lookup.general]/3). It introduces no entity (MODEL.md 3). Mirrors usingDeclaration in
+  // Parser.lean.
+  bool usingDeclaration(Vec<u32>& out) {
+    char m[480];
+    for (u32 fuel = 1000;; fuel--) {
+      if (fuel == 0) return fail("a using-declaration too long");
+      if (isKw("typename")) return fail("a using-declarator with 'typename' is not in the reference yet");
+      Nested x;
+      u32 rest = pos;
+      int k = nestedName(pos, x, rest, true);
+      if (k < 0) return false;
+      if (k == 0) {
+        if (isIdent(pos)) {
+          snprintf(m, sizeof m, "'%.*s': a using-declarator has a nested-name-specifier ([namespace.udecl]/1)", (int)ts[pos].text.n,
+                   ts[pos].text.p);
+          return fail(m);
+        }
+        return fail("expected a nested-name-specifier");
+      }
+      pos = rest;
+      if (isKw("operator"))
+        return fail("a using-declarator naming an operator function or a conversion function is not in the reference yet");
+      if (!isIdent(pos)) return fail("expected an unqualified-id after the nested-name-specifier of the using-declarator");
+      Str name = ts[pos].text;
+      if (isPunct("...", pos + 1)) {
+        pos++;
+        return fail("a pack expansion in a using-declarator is not in the reference yet");
+      }
+      // [namespace.udecl]/5: a using-declaration shall not name a template-id
+      if (isPunct("<", pos + 1)) {
+        pos++;
+        snprintf(m, sizeof m, "a using-declaration names a template-id ('%.*s<'), which it shall not ([namespace.udecl]/5)", (int)name.n, name.p);
+        return fail(m);
+      }
+      Found f;
+      ClassId member{};
+      if (x.isNs) {
+        f = lk.classify(Lookup::InNs, name, ClassId{}, x.sc.id);
+      } else if (types[x.ty].kind == TyKind::Enum) {
+        lookup::ScopeId s = lk.enumScopeOf(types[x.ty].enm);
+        if (s.v == NONE) return fail("the enumeration of the nested-name-specifier has no scope here");
+        f = lk.classify(Lookup::InScope, name, ClassId{}, s);
+      } else if (types[x.ty].kind == TyKind::Class) {
+        ClassId c = types[x.ty].cls;
+        f = lk.classify(Lookup::Member, name, c);
+        if (f.ambiguous) {
+          lookup::ambiguityMessage(f, m, sizeof m, name);
+          return fail(m);
+        }
+        if (f.kind == Found::None) {
+          snprintf(m, sizeof m, "no member named '%.*s' is declared in the class before this point ([class.qual]/1)", (int)name.n, name.p);
+          return fail(m);
+        }
+        // [namespace.udecl]/7: a class member other than an enumerator is named only by a
+        // member-declaration; semantic analysis checks that a member that is not a type is an
+        // enumerator
+        if (f.injected || f.kind == Found::Type) {
+          lookup::usingMemberMessage(m, sizeof m, name);
+          return fail(m);
+        }
+        // [namespace.udecl]/14: every declaration named shall be accessible
+        if (!memberAccessible(c, name)) {
+          snprintf(m, sizeof m, "the using-declarator names '%.*s', which is not accessible here ([namespace.udecl]/14, [class.access.general]/4)",
+                   (int)name.n, name.p);
+          return fail(m);
+        }
+        member = c;
+      } else {
+        return fail("the nested-name-specifier of a using-declarator names a namespace, a class or an enumeration ([namespace.udecl]/1)");
+      }
+      if (f.ambiguous) {
+        lookup::ambiguityMessage(f, m, sizeof m, name);
+        return fail(m);
+      }
+      if (f.kind == Found::None) {
+        snprintf(m, sizeof m, "no declaration of '%.*s' is found by the lookup for the using-declarator ([namespace.udecl]/1, [basic.lookup.general]/1)",
+                 (int)name.n, name.p);
+        return fail(m);
+      }
+      if (f.isNamespace()) {
+        snprintf(m, sizeof m, "a using-declaration names the namespace '%.*s', which it shall not ([namespace.udecl]/6)", (int)name.n, name.p);
+        return fail(m);
+      }
+      // the declarations it names: those found with their kinds; of a class, its lookup set
+      Vec<lookup::Named> named;
+      if (member.v != NONE) {
+        Vec<u32> set;
+        lk.lookupSet(f, name, set);
+        for (u32 i = 0; i < set.n; i++) named.push(lookup::Named{EventId{set[i]}, kindOf(f)});
+        free(set.p);
+      } else {
+        for (u32 i = 0; i < f.namedN; i++) named.push(f.named(i));
+      }
+      // [namespace.udecl]/10: a declaration it names that potentially conflicts with a declaration of
+      // the scope it inhabits (whose host scope that is, [basic.scope.scope]/2; MODEL.md 14 [I]), or
+      // with one that an earlier using-declaration there names, unless both are functions; a
+      // using-declarator corresponds to no parameter ([basic.scope.scope]/4, [basic.scope.block]/2)
+      Found prior = lk.classify(Lookup::Innermost, name);
+      bool withDirect = false, withEarlier = false;
+      for (u32 i = 0; i < named.n; i++) {
+        for (u32 j = 0; !prior.parent && j < prior.namedN; j++) withDirect |= kindsConflict(named[i].kind, prior.named(j).kind) == 1;
+        for (u32 j = 0; j < prior.viaN; j++)
+          withEarlier |= named[i].id != prior.via(j).id && kindsConflict(named[i].kind, prior.via(j).kind) == 1;
+      }
+      if (withDirect || withEarlier) {
+        free(named.p);
+        if (withDirect) lookup::usingNamesConflictMessage(m, sizeof m, name);
+        else lookup::usingPairConflictMessage(m, sizeof m, name);
+        return fail(m);
+      }
+      lookup::ScopeId here = lk.innermost().id;
+      UsingDecl u;
+      u.name = name;
+      u.namedFrom = ast.ids.n;
+      for (u32 i = 0; i < named.n; i++) ast.ids.push(named[i].id.v);
+      u.namedN = named.n;
+      u.found = refOf(f, name);
+      u.member = member;
+      u.prior = refOf(prior, name);
+      ast.usings.push(u);
+      out.push(ast.usings.n - 1);
+      for (u32 i = 0; i < named.n; i++) lk.add(lookup::Event::mkUsingDecl(here, name, named[i].kind, named[i].id));
+      free(named.p);
+      pos++;
+      if (isPunct(",")) {
+        pos++;
+        continue;
+      }
+      return expect(";");
+    }
+  }
+  // Whether the using-declarator at `at` names a constructor: its nested-name-specifier's terminal
+  // name is its unqualified-id ([class.qual]/2, [namespace.udecl]/1). Mirrors inheritsCtor in
+  // Parser.lean.
+  bool inheritsCtor(u32 at) const {
+    bool has = false;
+    Str prev;
+    while (isIdent(at) && isPunct("::", at + 1)) {
+      prev = ts[at].text;
+      has = true;
+      at += 2;
+    }
+    return isIdent(at) && has && ts[at].text == prev;
+  }
+  // Whether the tokens at `pos` begin a using-declaration rather than an alias-declaration, a
+  // using-directive or a using-enum-declaration ([dcl.pre]/1). Mirrors isUsingDeclaration.
+  bool isUsingDeclaration() const {
+    return isKw("using") && !isAliasDecl() && !isKw("namespace", pos + 1) && !isKw("enum", pos + 1);
+  }
+
   // using-directive after `using namespace` ([namespace.udir]), up to and including `;`, in a
   // namespace or a block scope (/2): an event that inhabits the innermost scope and nominates the
   // namespace ([basic.lookup.unqual]/1). Mirrors usingDirective in Parser.lean.
@@ -1558,6 +1770,7 @@ struct Parser {
     } else {
       // [dcl.type.elab]/2: it declares the class in the scope it inhabits
       id = lk.declareClassKey(lk.keyHere(name));
+      if (!notUsing(name, Kind::type(types.classT(id)))) return false;
     }
     pos += 3;
     if (at.kind == Found::None) {
@@ -1652,6 +1865,7 @@ struct Parser {
     auto one = [&](Str n, bool c, TypeId t) -> bool {
       if (c && types[t].kind != TyKind::Array) return fail("a type alias of a const-qualified type is not in the reference yet");
       if (!notNamespace(n)) return false;
+      if (!notUsing(n, Kind::type(t, true))) return false;
       Found at = inScope(n);
       if (at.kind != Found::None) {
         if (at.kind != Found::Type) return fail("redeclaration of a name as a type alias");
@@ -1679,7 +1893,7 @@ struct Parser {
       return one(n, t != before ? false : c, t);
     }
     if (isKw("using") && isKw("namespace", pos + 1)) return fail("internal: a using-directive taken for an alias-declaration");
-    if (isKw("using")) return fail("this using-declaration is not in the reference yet");
+    if (isKw("using")) return fail("internal: a using-declaration taken for an alias-declaration");
     pos++;
     bool c;
     TypeId b;
@@ -2053,7 +2267,10 @@ struct Parser {
         return fail("a namespace-definition or namespace alias in a class, whose scope is not a namespace scope ([namespace.def.general]/1, [class.mem.general]/1)");
       // [namespace.udir]/2: a using-directive shall not appear in class scope
       if (isKw("using") && isKw("namespace", pos + 1)) return fail("a using-directive in a class scope ([namespace.udir]/2)");
-      if (isKw("using")) return fail("this using-declaration is not in the reference yet");
+      if (isKw("using") && isKw("enum", pos + 1)) return fail("a using-enum-declaration is not in the reference yet");
+      if (isKw("using") && isKw("typename", pos + 1)) return fail("a using-declarator with 'typename' is not in the reference yet");
+      if (isKw("using") && inheritsCtor(pos + 1)) return fail("an inheriting constructor is not in the reference yet");
+      if (isKw("using")) return fail("a member using-declaration is not in the reference yet");
       if (laterDeclaration()) return false;
       if (startsClassDef() && isClassFwd()) {
         // a nested class declared, to be defined later in the class or outside it ([class.nest]/2)
@@ -2432,6 +2649,7 @@ struct Parser {
       } else {
         // [basic.scope.pdecl]/3: the class name is declared immediately after its identifier
         d.id = lk.declareClassKey(key);
+        if (encCls.v == NONE && !notUsing(d.name, Kind::type(types.classT(d.id)))) return false;
         lk.declareClass(d.id, d.name, d.isUnion, encCls);
         if (encCls.v != NONE) declareMember(encCls, encAcc, d.name, true, types.classT(d.id));
         else declareType(d.name, types.classT(d.id));
@@ -2542,6 +2760,31 @@ struct Parser {
   bool simple(u32& r) {
     u32 ln = line();
     u32 start = pos;
+    if (isKw("using") && isKw("enum", pos + 1)) return fail("a using-enum-declaration is not in the reference yet");
+    if (isUsingDeclaration()) {
+      // a using-declaration ([namespace.udecl]), each using-declarator a statement
+      pos++;
+      Vec<u32> us;
+      bool good = usingDeclaration(us);
+      if (good && us.n == 1) {
+        r = mkStmt(SKind::Using, ln);
+        ast.stmts[r].e = us[0];
+      } else if (good) {
+        Vec<u32> ss;
+        for (u32 i = 0; i < us.n; i++) {
+          u32 x = mkStmt(SKind::Using, ln);
+          ast.stmts[x].e = us[i];
+          ss.push(x);
+        }
+        r = mkStmt(SKind::Seq, ln);
+        ast.stmts[r].listFrom = ast.lists.n;
+        ast.stmts[r].listN = ss.n;
+        for (u32 i = 0; i < ss.n; i++) ast.lists.push(ss[i]);
+        free(ss.p);
+      }
+      free(us.p);
+      return good;
+    }
     if (isKw("typedef") || isKw("using")) {
       // a type alias ([dcl.typedef])
       if (!aliasDecl()) return false;
@@ -3189,6 +3432,10 @@ struct Parser {
       }
       lk.inNamespace(f.nsScope);
     } else if (f.kind == Found::None) {
+      // the namespace its key gives ([namespace.def.general]/2), before the definition introduces it
+      lookup::NsId ns = lk.namespaces.find(lookup::NsKey::mkNamed(here, n));
+      if (ns.v == NONE) ns = lookup::NsId{lk.namespaces.size()};
+      if (!notUsing(n, Kind::nspace(ns, lookup::ScopeId{0}))) return false;
       lk.introduceNamespace(n, isInline);
     } else if (f.kind == Found::NsAlias) {
       snprintf(m, sizeof m, "'%.*s' is declared in this scope as a namespace alias, a different entity ([basic.scope.scope]/6)", (int)n.n, n.p);
@@ -3320,6 +3567,21 @@ struct Parser {
         continue;
       }
       if (laterDeclaration()) return false;
+      if (isKw("using") && isKw("enum", pos + 1)) return fail("a using-enum-declaration is not in the reference yet");
+      if (isUsingDeclaration()) {
+        // a using-declaration ([namespace.udecl]), each using-declarator a declaration
+        pos++;
+        Vec<u32> us;
+        bool good = usingDeclaration(us);
+        for (u32 i = 0; good && i < us.n; i++) {
+          TopDecl td{false, ln, 0, 0, 0};
+          td.usingD = us[i];
+          ast.top.push(td);
+        }
+        free(us.p);
+        if (!good) return false;
+        continue;
+      }
       if (isKw("typedef") || isKw("using")) {
         // a type alias ([dcl.typedef])
         if (!aliasDecl()) return false;

@@ -22,6 +22,8 @@ inductive Event where
   | complete (cls : ClassId)
   /-- The enumeration is complete: after its enum-base if its underlying type is fixed, else at the closing brace of its enum-specifier ([dcl.enum]/6) -/
   | enumComplete (enm : EnumId)
+  /-- A using-declarator inhabits `scope` and binds `name` there, at its locus ([basic.scope.pdecl]/4), naming the declaration `target`, whose kind is `kind` ([namespace.udecl]/1): it commits one such event for each declaration it names, the set fixed at its locus (/9), and a search replaces it by them ([basic.lookup.general]/3); it introduces no entity (MODEL.md 3) and corresponds to no declaration ([basic.scope.scope]/4) -/
+  | usingDecl (scope : ScopeId) (name : String) (kind : Kind) (target : EventId)
   /-- A using-directive inhabits `scope` and nominates the namespace `ns`, whose scope is `nsScope`, inside the namespaces whose scopes are `encl`, innermost first, the global scope last ([namespace.udir]/1, [basic.lookup.unqual]/2: which scopes contain it); also the one implicitly inserted into the enclosing namespace for an unnamed namespace ([namespace.unnamed]/1) and an inline namespace ([namespace.def.general]/6), at the definition that introduces it, with `isInline` for the latter: so the inline namespace set of a namespace is that of the directives with `isInline` in its scope, transitively (/7) -/
   | usingDirective (scope : ScopeId) (ns : NsId) (nsScope : ScopeId) (encl : List ScopeId) (isInline : Bool)
   deriving BEq, Repr
@@ -34,6 +36,7 @@ def Event.print : Event → String
   | .define x_cls x_bases x_baseAccess x_virtualBases x_isFinal x_head => "define" ++ " cls=" ++ printClassId x_cls ++ " bases=" ++ (printList printClassId) x_bases ++ " baseAccess=" ++ (printList printAccess) x_baseAccess ++ (if x_virtualBases.isEmpty then "" else " virtualBases=" ++ (printList printNat) x_virtualBases) ++ " isFinal=" ++ printBool x_isFinal ++ " head=" ++ (printList printClassId) x_head
   | .complete x_cls => "complete" ++ " cls=" ++ printClassId x_cls
   | .enumComplete x_enm => "enumComplete" ++ " enm=" ++ printEnumId x_enm
+  | .usingDecl x_scope x_name x_kind x_target => "usingDecl" ++ " scope=" ++ printScopeId x_scope ++ " name=" ++ printString x_name ++ " kind=" ++ printKind x_kind ++ " target=" ++ printEventId x_target
   | .usingDirective x_scope x_ns x_nsScope x_encl x_isInline => "usingDirective" ++ " scope=" ++ printScopeId x_scope ++ " ns=" ++ printNsId x_ns ++ " nsScope=" ++ printScopeId x_nsScope ++ " encl=" ++ (printList printScopeId) x_encl ++ " isInline=" ++ printBool x_isInline
 
 /-- The key of a class (MODEL.md 3): two declarations declare one class when their keys are equal, since they then correspond, both declaring a class of one name, and have the same target scope ([basic.scope.scope]/4, [basic.link]/8) -/
@@ -202,7 +205,7 @@ def Vars.print (t : Vars) : String := Table.print "var" VarKey.print t
 
 /-- What a query reads from the log (MODEL.md 5): the events that answer the read -/
 inductive Read where
-  /-- The declarations of `name` in `scope` ([basic.lookup.general]/3: a search) -/
+  /-- The declarations of `name` in `scope` and the using-declarators that bind it there ([basic.lookup.general]/3: a search) -/
   | names (scope : ScopeId) (name : String)
   /-- The members named `name` that class `cls` declares itself -/
   | member (cls : ClassId) (name : String)
@@ -228,6 +231,7 @@ def Read.print : Read → String
 fields. An event that does not answer a read cannot change its answer (`answer_append` in `Formal/Lookup.lean`). -/
 def Read.matches : Read → Event → Bool
   | .names r_scope r_name, .decl e_scope e_name _ => r_scope == e_scope && r_name == e_name
+  | .names r_scope r_name, .usingDecl e_scope e_name _ _ => r_scope == e_scope && r_name == e_name
   | .member r_cls r_name, .member e_cls _ e_name _ => r_cls == e_cls && r_name == e_name
   | .cls r_cls, .classDecl e_cls _ _ _ => r_cls == e_cls
   | .cls r_cls, .define e_cls _ _ _ _ _ => r_cls == e_cls

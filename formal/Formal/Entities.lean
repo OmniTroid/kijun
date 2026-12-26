@@ -36,7 +36,10 @@ enumerations, `Classes` and `Enums` in `Events.lean`), once for all of them:
   with `find?` (`staticDef` in `Elab.lean`), gets that declaration's variable and adds no entry
   ([class.static.data]/3, [basic.link]/8).
 - `vars_local_ne`: two variables without linkage keyed by the events of two declarations are two
-  entries. -/
+  entries.
+- (S26) `declareUsing_tables`, `usingDecl_env`: a using-declaration adds no entry to any table, the
+  parser's (namespaces, classes, enumerations) or semantic analysis's (functions, variables): it
+  introduces no entity ([namespace.udecl]/2, note). -/
 namespace EntitiesProps
 open Cxx Cxx.Lookup
 
@@ -463,10 +466,12 @@ theorem namespaceAlias_table (st st' : State) (ts rest : List Lex.Token) (h : Pa
     · split at h
       · simp at h
       · split at h
-        · simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
-          obtain ⟨rfl, -⟩ := h
-          unfold State.declare State.add
-          split <;> rfl
+        · split at h
+          · simp at h
+          · simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
+            obtain ⟨rfl, -⟩ := h
+            unfold State.declare State.add
+            split <;> rfl
         · split at h
           · simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
             obtain ⟨rfl, -⟩ := h
@@ -474,5 +479,29 @@ theorem namespaceAlias_table (st st' : State) (ts rest : List Lex.Token) (h : Pa
           · simp [Parse.fail] at h
         · simp [Parse.fail] at h
   · simp [Parse.fail] at h
+
+/-! ### Using-declarations (S26) -/
+
+/-- A using-declarator's events add no entry to any table of the parser's: committing the events that bind
+its name to the declarations it names (`State.declareUsing`, which `Parse.usingDeclaration` commits) leaves
+the tables of namespaces, classes and enumerations as they were (MODEL.md 3: it introduces no entity). -/
+theorem declareUsing_tables (st : State) (m : String) (named : List (EventId × Lookup.Kind)) :
+    (st.declareUsing m named).namespaces = st.namespaces ∧ (st.declareUsing m named).classes = st.classes ∧
+      (st.declareUsing m named).enums = st.enums := by
+  unfold State.declareUsing
+  generalize st.innermost.id = here
+  induction named generalizing st with
+  | nil => exact ⟨rfl, rfl, rfl⟩
+  | cons x xs ih =>
+    simp only [List.foldl_cons]
+    exact ih (st.add (.usingDecl here m x.2 x.1))
+
+/-- Nor does semantic analysis of it: it leaves its environment unchanged, so the tables of functions and
+variables, whose entries the declarations it names have (MODEL.md 3: the name denotes their entities). -/
+theorem usingDecl_env (env env' : Elab.Env) (u : UsingDecl) (h : env.usingDecl u = .ok env') : env' = env := by
+  unfold Elab.Env.usingDecl at h
+  simp only [bind, Except.bind, pure, Except.pure] at h
+  repeat' (first | (split at h) | (simp only [Elab.err] at h; contradiction))
+  all_goals (first | (simp only [Except.ok.injEq] at h; exact h.symm) | (simp [Elab.err] at h) | skip)
 
 end EntitiesProps

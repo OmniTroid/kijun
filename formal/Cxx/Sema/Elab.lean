@@ -1038,6 +1038,57 @@ def Env.bindAll (env : Env) (ids : List Nat) (v : VarInfo) : Env := ids.foldl (f
 to: a variable, a parameter, an enumerator, an enumeration's name, or a member that is not a type. -/
 def Env.entity (env : Env) (i : Nat) : Option VarInfo := env.decls.lookup i
 
+/-- What a declaration of a name that declares neither a type nor a namespace denotes, as far as
+[basic.scope.scope]/6 compares the declarations of one name: a variable (a parameter included), a
+function with its parameter-type-list, or an enumerator of an enumeration, which the name and the
+enumeration identify ([dcl.enum]/2: the enumerators of one enumeration have distinct names). -/
+inductive Denot where
+  | var (v : Option VarId)
+  | fn (f : Lookup.FunId) (params : List Ty)
+  | enumr (ty : Ty)
+
+/-- What the declaration with event `i` denotes, if it is a variable, a function that is not a member or
+an enumerator. -/
+def Env.denot (env : Env) (i : Nat) : Option Denot :=
+  match env.entity i with
+  | some v => if v.isType then none else match v.enumerator with
+    | some _ => some (.enumr v.ty)
+    | none => some (.var v.var)
+  | none => (env.funs.find? fun (_, s) => s.ids.contains i).map fun (_, s) => .fn s.fn s.params
+
+/-- [basic.scope.scope]/6: whether two declarations of one name potentially conflict: they correspond
+(/4: two functions only when they have the same parameter-type-list) and denote different entities. -/
+def Denot.conflicts : Denot → Denot → Bool
+  | .fn f p, .fn g q => p == q && f != g
+  | .var x, .var y => x != y || x.isNone || y.isNone
+  | .enumr t, .enumr u => t != u
+  | _, _ => true
+
+def Denot.isFn : Denot → Bool
+  | .fn .. => true
+  | _ => false
+
+/-- Whether two declarations denote one entity: one variable or one enumerator. -/
+def Denot.same : Denot → Denot → Bool
+  | .var (some x), .var (some y) => x == y
+  | .enumr t, .enumr u => t == u
+  | _, _ => false
+
+/-- Whether the declarations of events `ds` all denote one variable or one enumerator
+([basic.lookup.general]/1: then they are not ambiguous), as when a using-declarator names a declaration
+that another search finds too. -/
+def Env.oneEntity (env : Env) (ds : List Nat) : Bool :=
+  match ds.map env.denot with
+  | some a :: rest => rest.all fun d => match d with
+    | some b => a.same b
+    | none => false
+  | _ => false
+
+/-- Whether a declaration that denotes `d` potentially conflicts with one a using-declaration of its scope
+names, of the events `via` ([namespace.udecl]/10: each is reachable from the other). -/
+def Env.usingConflicts (env : Env) (via : List Nat) (d : Denot) : Bool :=
+  via.any fun i => (env.denot i).any (·.conflicts d)
+
 /-- The entity a name denotes: that of the declaration its lookup found ([basic.lookup]), the first
 of the lookup set that declares one, as named in the naming class of a member found in the scope
 of a class ([class.access.base]/5). -/
@@ -1089,7 +1140,7 @@ denote functions (an overload set) or are one declaration found more than once, 
 Two declarations of which one declares a variable, an enumerator or a parameter (`Env.entity`) are not
 of one entity: the subset declares each of those once. Not for a member found in a class scope. -/
 def Env.ambiguousRef (env : Env) (r : Ref) : Bool :=
-  r.naming.isNone && r.decls.length > 1 && r.decls.any fun i => (env.entity i).isSome
+  r.naming.isNone && r.decls.length > 1 && (r.decls.any fun i => (env.entity i).isSome) && !env.oneEntity r.decls
 
 /-- The message for it. -/
 def ambiguousRefMessage (n : String) : String :=
@@ -1142,6 +1193,29 @@ structure R where
   bit : Option Nat := none
 
 def err {α : Type} (env : Env) (msg : String) : Except Err α := .error s!"line {env.line}: {msg}"
+
+/-- A using-declarator at namespace or block scope ([namespace.udecl]), whose declarations the parser
+bound its name to: what only semantic analysis can tell of them. /7: through a class, it names only
+enumerators; [basic.lookup.general]/1: the declarations found are an overload set or one entity; /10: a
+declaration it names that is neither of a type nor of a namespace potentially conflicts neither with a
+declaration of the scope it inhabits (not a parameter, which it does not correspond to,
+[basic.scope.scope]/4, [basic.scope.block]/2; MODEL.md 14 [I]) nor, unless both are functions, with one
+an earlier using-declaration of the scope names (the parser compares the others by their kinds). It
+introduces no entity (MODEL.md 3): the declarations it names keep theirs. -/
+def Env.usingDecl (env : Env) (u : UsingDecl) : Except Err Env := do
+  if u.member.isSome && u.named.any (fun i => match env.entity i with
+      | some v => v.enumerator.isNone
+      | none => true) then
+    return ← err env (Lookup.usingMemberMessage u.name)
+  if env.ambiguousRef u.found then return ← err env (ambiguousRefMessage u.name)
+  let direct := if u.prior.parent then [] else u.prior.decls
+  let named := u.named.filterMap env.denot
+  if named.any fun a => direct.any fun j => (env.denot j).any a.conflicts then
+    return ← err env (Lookup.usingNamesConflictMessage u.name)
+  let earlier := u.prior.via.filter (!u.named.contains ·)
+  if named.any fun a => earlier.any fun j => (env.denot j).any fun b => a.conflicts b && !(a.isFn && b.isFn) then
+    return ← err env (Lookup.usingPairConflictMessage u.name)
+  pure env
 
 /-- A discarded-value expression ([expr.context]/2): the lvalue-to-rvalue conversion is not applied
 (the subset has no volatile glvalues), and a prvalue of class type is materialized: the temporary
@@ -4472,6 +4546,8 @@ def declare (env : Env) (id : Option Nat) (prior : Ref) (name : String) (c : Boo
   else if conflicts then err env s!"redeclaration of '{name}'"
   else
     let (env, x) := env.declareVar key
+    -- [namespace.udecl]/10
+    if env.usingConflicts prior.via (.var (some x)) then err env (Lookup.usingConflictMessage name) else
     let v : VarInfo := { var := some x, const := c, ty := ty, global := global, level := env.level }
     .ok (env.bind id v, x)
 
@@ -4805,12 +4881,19 @@ def elabEnum (env : Env) (d : EnumDef) : Except Err Env := do
   let info : EnumInfo := { id := d.id, nsScope := env.enumNs d.id, isScoped := d.isScoped, fixed := fixed, underlying := underlying,
                            lo := lo, hi := hi, enumerators := vals }
   let env := { env with enums := info :: env.enums }.past d.done
+  -- /5: after the closing brace each enumerator has the type of its enumeration, for a using-declarator
+  -- that names it through the enumeration ([namespace.udecl]/1), by its declaration in the enumeration's
+  -- scope
+  let ety : Ty := .enumT d.id
+  let env := (vals.zip d.ids).foldl (fun env ((_, v), i) =>
+    env.bind (some i) { const := true, ty := ety, global := false, enumerator := some v }) env
   -- [basic.scope.scope]/4: a declaration conflicts with a variable, an enumerator or an
   -- enumeration's name that the innermost lookup found before it
   let bind (env : Env) (n : String) (id : Option Nat) (prior : Ref) (v : VarInfo) : Except Err Env :=
     if prior.decls.any (env.entity · |>.isSome) then err env s!"redeclaration of '{n}'"
+    -- [namespace.udecl]/10
+    else if v.enumerator.isSome && env.usingConflicts prior.via (.enumr v.ty) then err env (Lookup.usingConflictMessage n)
     else pure (env.bind id v)
-  let ety : Ty := .enumT d.id
   let env ← (if d.name == "" then pure env
     else bind env d.name d.nameId d.namePrior { const := false, ty := ety, global := false, isType := true })
   -- /12: unscoped enumerators are also declared in the enclosing scope
@@ -6031,6 +6114,7 @@ def elabStmt (fuel : Nat) (env : Env) : Stmt → Except Err (Env × TStmt)
       let env ← elabDmis 100000 env d
       pure (← elabClassMethods fuel env d, .nop)
     | .classFwd .. | .alias _ => pure (env, .nop)
+    | .usingD line u => do pure (← { env with line := line }.usingDecl u, .nop)
     | .funDecl line ret n ps id prior ns => do
       let env := { env with line := line }
       -- [basic.scope.scope]/4, /6: a function corresponds to a variable or an enumerator of the block
@@ -6049,6 +6133,8 @@ def elabStmt (fuel : Nat) (env : Env) : Stmt → Except Err (Env × TStmt)
       -- declares the function of that namespace with its key ([basic.link]/8; its language linkage
       -- that of an earlier declaration, [dcl.link]/6)
       let (env, fid) := env.declareFun (.free n pts false ns)
+      -- [namespace.udecl]/10
+      if env.usingConflicts prior.via (.fn fid pts) then return ← err env (Lookup.usingConflictMessage n)
       match env.funs.find? fun (_, s) => s.fn == fid with
       | some (_, old) =>
         -- [basic.link]/11
@@ -6403,6 +6489,7 @@ def staticDef (env : Env) (d : VarDecl) (cls : ClassId) (line : Nat) : Except Er
 3): a class at its closing brace, after the parser has read its complete-class contexts; the
 functions and globals of `prog` are in reverse order until `finish`. -/
 def elabDecl1 (env : Env) (prog : Program) : TopDecl → Except Err (Env × Program)
+  | .usingD line u => do pure (← { env with line := line }.usingDecl u, prog)
   | .enumD _ d => do
     let env ← elabEnum env d
     pure (env, prog)
@@ -6557,6 +6644,8 @@ def elabDecl1 (env : Env) (prog : Program) : TopDecl → Except Err (Env × Prog
       if f.cLinkage && f.ns.isSome && (env.vars.find? (.named ⟨0⟩ f.name)).isSome then
         return ← err env s!"'{f.name}' is declared as a variable of the global scope and as a function with C language linkage ([dcl.link]/7)"
       let (env, fid) := env.declareFun key
+      -- [namespace.udecl]/10
+      if env.usingConflicts f.prior.via (.fn fid ps) then return ← err env (Lookup.usingConflictMessage f.name)
       -- the other functions of that name are those the innermost lookup found
       let found (s : FunSig) : Bool := s.ids.any f.prior.decls.contains
       let same := (env.funs.find? fun (_, s) => s.fn == fid).map (·.2)

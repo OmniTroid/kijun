@@ -8,7 +8,7 @@
 namespace lang {
 namespace lookup {
 
-enum class EventKind : u8 { Scope, Decl, Member, ClassDecl, Define, Complete, EnumComplete, UsingDirective };
+enum class EventKind : u8 { Scope, Decl, Member, ClassDecl, Define, Complete, EnumComplete, UsingDecl, UsingDirective };
 
 // An effect of translation on the state (MODEL.md 2.1); the log only grows.
 struct Event {
@@ -28,6 +28,7 @@ struct Event {
   bool isFinal{};
   Span head{};
   EnumId enm{};
+  EventId target{};
   NsId ns{};
   ScopeId nsScope{};
   Span encl{};
@@ -93,6 +94,16 @@ struct Event {
     Event x{};
     x.tag = EventKind::EnumComplete;
     x.enm = enm;
+    return x;
+  }
+  // A using-declarator inhabits `scope` and binds `name` there, at its locus ([basic.scope.pdecl]/4), naming the declaration `target`, whose kind is `kind` ([namespace.udecl]/1): it commits one such event for each declaration it names, the set fixed at its locus (/9), and a search replaces it by them ([basic.lookup.general]/3); it introduces no entity (MODEL.md 3) and corresponds to no declaration ([basic.scope.scope]/4).
+  static Event mkUsingDecl(ScopeId scope, Str name, lookup::Kind kind, EventId target) {
+    Event x{};
+    x.tag = EventKind::UsingDecl;
+    x.scope = scope;
+    x.name = name;
+    x.kind = kind;
+    x.target = target;
     return x;
   }
   // A using-directive inhabits `scope` and nominates the namespace `ns`, whose scope is `nsScope`, inside the namespaces whose scopes are `encl`, innermost first, the global scope last ([namespace.udir]/1, [basic.lookup.unqual]/2: which scopes contain it); also the one implicitly inserted into the enclosing namespace for an unnamed namespace ([namespace.unnamed]/1) and an inline namespace ([namespace.def.general]/6), at the definition that introduces it, with `isInline` for the latter: so the inline namespace set of a namespace is that of the directives with `isInline` in its scope, transitively (/7).
@@ -373,7 +384,7 @@ struct Read {
   Str name{};
   ClassId cls{};
   EnumId enm{};
-  // The declarations of `name` in `scope` ([basic.lookup.general]/3: a search).
+  // The declarations of `name` in `scope` and the using-declarators that bind it there ([basic.lookup.general]/3: a search).
   static Read mkNames(ScopeId scope, Str name) {
     Read x{};
     x.tag = ReadKind::Names;
@@ -610,6 +621,17 @@ inline void print(FILE* f, const Event& x, const EventTable& log, const PrintCx&
       fputs("enumComplete", f);
       fputs(" enm=", f);
       printId(f, x.enm.v);
+      return;
+    case EventKind::UsingDecl:
+      fputs("usingDecl", f);
+      fputs(" scope=", f);
+      printId(f, x.scope.v);
+      fputs(" name=", f);
+      printString(f, x.name, cx);
+      fputs(" kind=", f);
+      printKind(f, x.kind, cx);
+      fputs(" target=", f);
+      printId(f, x.target.v);
       return;
     case EventKind::UsingDirective:
       fputs("usingDirective", f);
@@ -871,7 +893,8 @@ inline void print(FILE* f, const Read& x, const EventTable& log, const PrintCx& 
 inline bool matches(const Read& r, const Event& e) {
   switch (r.tag) {
     case ReadKind::Names:
-      return (e.tag == EventKind::Decl && r.scope == e.scope && r.name == e.name);
+      return (e.tag == EventKind::Decl && r.scope == e.scope && r.name == e.name) ||
+            (e.tag == EventKind::UsingDecl && r.scope == e.scope && r.name == e.name);
     case ReadKind::Member:
       return (e.tag == EventKind::Member && r.cls == e.cls && r.name == e.name);
     case ReadKind::Cls:

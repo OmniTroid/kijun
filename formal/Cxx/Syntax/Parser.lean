@@ -45,7 +45,8 @@ open Cxx.Lookup (State Region Ctx Found classify)
 
 /-- What a lookup found, as the syntax tree records it for semantic analysis to bind the name to
 (`Ref`, MODEL.md 14). -/
-def refOf (f : Found) : Ref := { decls := f.decls.map (·.val), naming := f.naming, parent := f.parent }
+def refOf (f : Found) : Ref :=
+  { decls := f.decls.map (·.val), naming := f.naming, parent := f.parent, via := f.via.map (·.1.val) }
 
 /-- The declarations an unqualified lookup of `n` finds ([basic.lookup.unqual]). -/
 def lookupRef (st : State) (n : String) : Ref := refOf (classify { st := st } n)
@@ -226,6 +227,36 @@ where
     | _, { tok := .punct "[:", .. } :: _ => fail ts "a splice-specifier is not in the reference yet"
     | _, _ => fail ts "expected the name of a namespace"
 
+/-! ### Using-declarations ([namespace.udecl]) at namespace and block scope -/
+
+/-- Whether a declaration of kind `a` and one of kind `b`, of one name, potentially conflict
+([basic.scope.scope]/6) as far as their kinds tell: they correspond unless one declares a type that is not
+a type alias and the other declares a variable, a function or an enumerator (/4), and then they denote
+different entities unless they are types that are the same type (a type alias denotes its type,
+[dcl.typedef]) or namespace-names of one namespace ([namespace.alias]/4). `none` for two declarations
+neither of a type nor of a namespace, which semantic analysis compares, knowing which are variables,
+functions and enumerators (`Elab.Denot.conflicts`, `Elab.Env.usingDecl`, `Elab.Env.usingConflicts`). -/
+def kindsConflict (a b : Lookup.Kind) : Option Bool :=
+  match a, b with
+  | .none, _ | _, .none => some false
+  | .nonType, .nonType => none
+  | .type t _, .type u _ => some (t != u)
+  | .type _ td, .nonType | .nonType, .type _ td => some td
+  | _, _ => match a.nsOf?, b.nsOf? with
+    | some (x, _), some (y, _) => some (x != y)
+    | _, _ => some true
+
+/-- [namespace.udecl]/10: a declaration of `n` of kind `k` in the innermost scope, a namespace or block
+scope where a using-declaration before it names a declaration of `n` that potentially conflicts with it,
+is ill-formed (that declaration and the new one are each reachable from the other); by their kinds
+(`kindsConflict`), those of two declarations neither of a type nor of a namespace left to semantic
+analysis (`Ref.via`). -/
+def notUsing (st : State) (n : String) (k : Lookup.Kind) (ts : List Token) : Except Err Unit :=
+  let f := classify { st := st, lookup := .innermost } n
+  if f.via.any fun (_, k') => kindsConflict k' k == some true then
+    fail ts (Lookup.usingConflictMessage n)
+  else pure ()
+
 /-- namespace-alias-definition after `namespace` ([namespace.alias]/1), up to and including `;`, in a
 namespace or a block scope: the identifier becomes a namespace-alias whose underlying entity is the
 namespace the qualified-namespace-specifier denotes (/3, /4), bound in the innermost scope by a
@@ -238,7 +269,9 @@ def namespaceAlias (st : State) : List Token → Except Err (State × List Token
     let (_, rest) ← expect ";" rest
     let f := classify { st := st, lookup := .innermost } n
     match f.kind, f.kind.nsOf? with
-    | .none, _ => pure (st.declare n (.nsAlias ns sc), rest)
+    | .none, _ => do
+      notUsing st n (.nsAlias ns sc) rest
+      pure (st.declare n (.nsAlias ns sc), rest)
     | _, some (m, _) =>
       if m == ns then pure (st, rest)
       else fail rest s!"'{n}' is declared in this scope as a namespace-name of another namespace, a different entity ([basic.scope.scope]/6)"
@@ -252,6 +285,83 @@ def usingDirective (st : State) (ts : List Token) : Except Err (State × List To
   let ((ns, sc), rest) ← nsSpecifier st ts
   let (_, rest) ← expect ";" rest
   pure (st.usingDirective ns sc, rest)
+
+/-- using-declaration after `using` ([namespace.udecl]), up to and including `;`, in a namespace or a block
+scope: each using-declarator of the using-declarator-list in turn, as a sequence of using-declarations
+(/1, footnote). A using-declarator names the set of declarations that qualified lookup for it finds (/1):
+in the namespace its nested-name-specifier nominates ([namespace.qual]/1), in the enumeration it names (a
+search of its scope, [basic.lookup.qual.general]/3), or in the class it names ([class.qual]/1), of which it
+may name only an enumerator here (/7), accessible (/14); the classes and enumerations that would be
+discarded are among them (/1). Nothing found is ill-formed ([basic.lookup.general]/1), and so is a
+namespace (/6). Each declaration it names is checked against the declarations of the innermost scope and
+those its earlier using-declarators name (/10, by their kinds; semantic analysis compares the others).
+At its locus, immediately after it ([basic.scope.pdecl]/4), it binds its terminal name in the innermost
+scope to those declarations, fixed there (/9): one `usingDecl` event for each, which a search replaces
+by it ([basic.lookup.general]/3). It introduces no entity (MODEL.md 3). -/
+def usingDeclaration (st : State) (ts : List Token) : Except Err ((List UsingDecl × State) × List Token) :=
+  go st 1000 [] ts
+where
+  go (st : State) (fuel : Nat) (acc : List UsingDecl) (ts : List Token) : Except Err ((List UsingDecl × State) × List Token) :=
+    match fuel with
+    | 0 => fail ts "a using-declaration too long"
+    | fuel + 1 => do
+    if isKw "typename" ts then fail ts "a using-declarator with 'typename' is not in the reference yet" else
+    match ← nestedName st ts with
+    | none => match ts with
+      | { tok := .ident n, .. } :: _ =>
+        fail ts s!"'{n}': a using-declarator has a nested-name-specifier ([namespace.udecl]/1)"
+      | _ => fail ts "expected a nested-name-specifier"
+    | some (x, ts') =>
+    match ts' with
+    | { tok := .ident m, .. } :: rest => do
+      if isPunct "..." rest then fail rest "a pack expansion in a using-declarator is not in the reference yet" else
+      -- [namespace.udecl]/5: a using-declaration shall not name a template-id
+      if isPunct "<" rest then fail rest s!"a using-declaration names a template-id ('{m}<'), which it shall not ([namespace.udecl]/5)" else
+      let (f, member) ← (match x with
+        | .ns sc => pure (classify { st := st, lookup := .inNs sc.id .all } m, none)
+        | .ty (.enumT e) =>
+          match Lookup.enumScopeOf st.log e with
+          | some s => pure (classify { st := st, lookup := .inScope s } m, none)
+          | none => fail ts' "the enumeration of the nested-name-specifier has no scope here"
+        | .ty (.classT c) => do
+          let f := classify { st := st, lookup := .member c } m
+          if f.ambiguous then fail ts' (f.ambiguityMessage m) else
+          if f.kind == .none then fail ts' s!"no member named '{m}' is declared in the class before this point ([class.qual]/1)" else
+          -- [namespace.udecl]/7: a class member other than an enumerator is named only by a
+          -- member-declaration; semantic analysis checks that a member that is not a type is an
+          -- enumerator
+          if f.injected || f.kind.isType then
+            fail ts' (Lookup.usingMemberMessage m) else
+          -- [namespace.udecl]/14: every declaration named shall be accessible
+          if !st.memberAccessible c m then
+            fail ts' s!"the using-declarator names '{m}', which is not accessible here ([namespace.udecl]/14, [class.access.general]/4)" else
+          pure ({ f with named := f.decls.map (·, f.kind) }, some c)
+        | .ty _ => fail ts' "the nested-name-specifier of a using-declarator names a namespace, a class or an enumeration ([namespace.udecl]/1)"
+        : Except Err (Found × Option Lookup.ClassId))
+      if f.ambiguous then fail ts' (f.ambiguityMessage m) else
+      if f.kind == .none then fail ts' s!"no declaration of '{m}' is found by the lookup for the using-declarator ([namespace.udecl]/1, [basic.lookup.general]/1)" else
+      if f.kind.isNamespace then fail ts' s!"a using-declaration names the namespace '{m}', which it shall not ([namespace.udecl]/6)" else
+      let named := f.named
+      -- [namespace.udecl]/10: a declaration it names that potentially conflicts with a declaration of
+      -- the scope it inhabits (whose host scope that is, [basic.scope.scope]/2; MODEL.md 14 [I]), or
+      -- with one that an earlier using-declaration there names, unless both are functions; a
+      -- using-declarator corresponds to no parameter ([basic.scope.scope]/4, [basic.scope.block]/2)
+      let prior := classify { st := st, lookup := .innermost } m
+      let direct := if prior.parent then [] else prior.named
+      if named.any fun (_, k) => direct.any fun (_, k') => kindsConflict k k' == some true then
+        fail ts' (Lookup.usingNamesConflictMessage m) else
+      if named.any fun (i, k) => prior.via.any fun (j, k') => i != j && kindsConflict k k' == some true then
+        fail ts' (Lookup.usingPairConflictMessage m) else
+      let u : UsingDecl := { name := m, named := named.map (·.1.val), found := refOf f, member := member,
+                             prior := refOf prior }
+      let st := st.declareUsing m named
+      if isPunct "," rest then go st fuel (u :: acc) (rest.drop 1)
+      else do
+        let (_, rest) ← expect ";" rest
+        pure ((((u :: acc).reverse), st), rest)
+    | { tok := .keyword "operator", .. } :: _ =>
+      fail ts' "a using-declarator naming an operator function or a conversion function is not in the reference yet"
+    | _ => fail ts' "expected an unqualified-id after the nested-name-specifier of the using-declarator"
 
 /-- Whether the tokens begin a namespace-alias-definition: `namespace identifier =`. -/
 def isNamespaceAlias : List Token → Bool
@@ -873,6 +983,7 @@ def declarator (st : State) (c : Bool) (b : Ty) : P (String × Bool × Ty × Boo
 corresponds to, and conflicts with, a typedef-name `n` declared in the same scope. -/
 def notTypedef (st : State) (n : String) (ts : List Token) : Except Err Unit := do
   notNamespace st n ts
+  notUsing st n .nonType ts
   match scopeEntry st n with
   | some (_, true) => fail ts s!"'{n}' is declared as a typedef-name in this scope"
   | _ => pure ()
@@ -881,6 +992,20 @@ def notTypedef (st : State) (n : String) (ts : List Token) : Except Err Unit := 
 def isAliasDecl : List Token → Bool
   | { tok := .keyword "using", .. } :: { tok := .ident _, .. } :: { tok := .punct "=", .. } :: _ => true
   | _ => false
+
+/-- Whether the using-declarator at the head of the tokens names a constructor: its nested-name-specifier's
+terminal name is its unqualified-id ([class.qual]/2, [namespace.udecl]/1). -/
+def inheritsCtor (ts : List Token) : Bool := go none ts
+where
+  go (prev : Option String) : List Token → Bool
+    | { tok := .ident a, .. } :: { tok := .punct "::", .. } :: rest => go (some a) rest
+    | { tok := .ident b, .. } :: _ => prev == some b
+    | _ => false
+
+/-- Whether the tokens begin a using-declaration rather than an alias-declaration, a using-directive or a
+using-enum-declaration ([dcl.pre]/1). -/
+def isUsingDeclaration (ts : List Token) : Bool :=
+  isKw "using" ts && !isAliasDecl ts && !isKw "namespace" (ts.drop 1) && !isKw "enum" (ts.drop 1)
 
 /-- A typedef declaration or an alias-declaration ([dcl.typedef]/1, /2), up to and including
 `;`: the type aliases it declares. A redeclaration in the same scope must denote the same type
@@ -891,6 +1016,7 @@ def aliasDecl (st : State) (fuel : Nat) (inClass : Bool) : P (List (String × Ty
       fail ts "a type alias of a const-qualified type is not in the reference yet"
     else do
     notNamespace st n ts
+    notUsing st n (.type t true) ts
     match scopeEntry st n with
       | none => pure (some (n, t))
       | some (some t', _) =>
@@ -909,7 +1035,7 @@ def aliasDecl (st : State) (fuel : Nat) (inClass : Bool) : P (List (String × Ty
       pure (a.toList, rest)
     | _ => fail ts "expected an alias-declaration"
   else if isKw "using" ts && isKw "namespace" (ts.drop 1) then fail ts "internal: a using-directive taken for an alias-declaration"
-  else if isKw "using" ts then fail ts "this using-declaration is not in the reference yet"
+  else if isKw "using" ts then fail ts "internal: a using-declaration taken for an alias-declaration"
   else do
     let ((c, b), ts) ← declSpecs st (ts.drop 1) [] false
     -- [dcl.typedef]/1: at least one declarator
@@ -1501,7 +1627,10 @@ def memberSpec (st : State) (cls : String) (cid : Lookup.ClassId) (fuel : Nat) (
             if (scopeEntry st n).isSome then fail ts s!"redeclaration of '{n}'"
             decl (st.declareMember cid acc n (.type t true)) rest
         memberSpec (← decl st ns) cls cid fuel acc out ts'
-      else if isKw "using" ts then fail ts "this using-declaration is not in the reference yet"
+      else if isKw "using" ts && isKw "enum" (ts.drop 1) then fail ts "a using-enum-declaration is not in the reference yet"
+      else if isKw "using" ts && isKw "typename" (ts.drop 1) then fail ts "a using-declarator with 'typename' is not in the reference yet"
+      else if isKw "using" ts && inheritsCtor (ts.drop 1) then fail ts "an inheriting constructor is not in the reference yet"
+      else if isKw "using" ts then fail ts "a member using-declaration is not in the reference yet"
       else if startsClassDef ts && isClassFwd ts then
         -- a nested class declared, to be defined later in the class or outside it ([class.nest]/2)
         match ts with
@@ -1719,8 +1848,9 @@ def classSpec (st : State) (enc : Option (Lookup.ClassId × Access)) (fuel : Nat
       | some (some (.classT id), false) =>
         if isUnion != st.isUnion id then fail ts "the class-key does not agree with the class"   -- [dcl.type.elab]/7
         else keyedClass st key id ts
-      | none =>
+      | none => do
         let (st, id) := st.declareClassKey key
+        if enc.isNone then notUsing st name (.type (.classT id) false) ts
         let st := st.declareClass id name isUnion (enc.map (·.1))
         pure (id, match enc with
           | some (cid, acc) => st.declareMember cid acc name (.type (.classT id) false)
@@ -1787,9 +1917,10 @@ def classFwd (st : State) : P ((String × Lookup.ClassId) × State) := fun ts =>
       else do
         let (_, st) ← keyedClass st (st.keyHere n) id ts
         .ok (((n, id), st), rest)
-    | none =>
+    | none => do
       -- [dcl.type.elab]/2: it declares the class in the scope it inhabits
       let (st, id) := st.declareClassKey (st.keyHere n)
+      notUsing st n (.type (.classT id) false) ts
       .ok (((n, id), (st.declareClass id n union).declare n (.type (.classT id) false)), rest)
     | some (_, true) => fail ts s!"'{n}' is a typedef-name"   -- [dcl.typedef]/3
     | some _ => fail ts s!"a class with the name of another declaration in its scope ('{n}') is not in the reference yet"
@@ -2032,7 +2163,14 @@ def simple (st : State) (fuel : Nat) : P (Stmt × State) := fun ts =>
       let (e, ts) ← expression st depthLimit ts
       let (_, ts) ← expect ";" ts
       pure ((.expr line (some e), st), ts)
-    if isKw "typedef" ts || isKw "using" ts then do
+    if isKw "using" ts && isKw "enum" (ts.drop 1) then fail ts "a using-enum-declaration is not in the reference yet" else
+    if isUsingDeclaration ts then do
+      -- a using-declaration ([namespace.udecl])
+      let ((us, st), ts) ← usingDeclaration st (ts.drop 1)
+      pure ((match us with
+        | [u] => .usingD line u
+        | us => .seq (us.map (.usingD line ·)), st), ts)
+    else if isKw "typedef" ts || isKw "using" ts then do
       -- a type alias ([dcl.typedef])
       let (ns, ts) ← aliasDecl st 100000 false ts
       pure ((.alias line, declareAll st (aliasNames ns)), ts)
@@ -2333,7 +2471,10 @@ def namespaceDef (st : State) (isInline : Bool) (fuel : Nat) (nested : Bool := f
         else if isInline && !st.isInlineNs ns then
           fail ts s!"'inline' on a namespace-definition extending the namespace '{n}', which the definition that first declared it did not declare inline ([namespace.def.general]/4)"
         else pure (st.inNamespace sc)
-      | .none => pure (st.introduceNamespace n isInline).1
+      | .none => do
+        let (st', ns) := st.introduceNamespace n isInline
+        notUsing st n (.nspace ns ⟨0⟩) ts
+        pure st'
       | .nsAlias .. => fail ts s!"'{n}' is declared in this scope as a namespace alias, a different entity ([basic.scope.scope]/6)"
       | _ =>
         if (classify { st := st, lookup := .innermost } n).kind != .none then
@@ -2424,6 +2565,14 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
       match laterDeclaration ts with
       | some what => fail ts s!"{what} is not in the reference yet"
       | none =>
+      if isKw "using" ts && isKw "enum" (ts.drop 1) then fail ts "a using-enum-declaration is not in the reference yet" else
+      if isUsingDeclaration ts then do
+        -- a using-declaration ([namespace.udecl])
+        let line := lineOf ts
+        let ((us, st), ts) ← usingDeclaration st (ts.drop 1)
+        let out ← us.foldlM (fun out u => emit out (.usingD line u) st) out
+        topLevel emit st fuel out braces ts
+      else
       if isKw "typedef" ts || isKw "using" ts then do
         -- a type alias ([dcl.typedef])
         let (ns, ts) ← aliasDecl st 100000 false ts

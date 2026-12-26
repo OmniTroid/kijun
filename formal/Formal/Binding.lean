@@ -32,25 +32,29 @@ completeness of the log (MODEL.md 14; `Cxx/Sema/Elab.lean`, `Cxx/Sema/Lookup.lea
   is one entity with it (S25).
 - `notAmbiguous_single`: a lookup set found by several searches that semantic analysis does not call
   ambiguous and that has a declaration of a variable, an enumerator or a parameter has only that one
-  ([basic.lookup.general]/1), so the name is bound to it (S25).
+  ([basic.lookup.general]/1), or (S26) declarations that all denote that entity, so the name is bound to
+  it (S25).
+- (S26) `declOf_decls_origin`, `declOf_using_found`: a name found by a search is bound to declarations of
+  the scope or to those its using-declarators name, never to a using-declarator, so to the entity of a
+  declaration a using-declarator names; `notAmbiguous_single` with one entity found twice.
 - `classifyAt_reuse`, `clsAt_reuse`: those lookups, and the base classes the access rules' view
   reads (`Lookup.viewAt`), are reusable as the parser's classifications are (`classify_reuse`). -/
 namespace BindingProps
 open Cxx Cxx.Lookup Cxx.Query
 
 /-- The declaration a search in a scope finds is the first of its lookup set. -/
-theorem declOf_head (evs : Log) (t : Want) (f : Found) (h : declOf evs t = some f) :
+theorem declOf_head (evs : Log) (t : Want) (r : Bool) (f : Found) (h : declOf evs t r = some f) :
     f.decls.head? = f.id := by
   unfold declOf at h
   simp only at h
-  generalize List.filterMap _ evs = ds at h
-  cases ds with
-  | nil => simp at h
-  | cons x rest =>
-    obtain ⟨i, k⟩ := x
+  split at h
+  · rename_i i k tail heq
     simp only [Option.some.injEq] at h
     subst h
-    simp
+    simp only
+    rw [heq]
+    rfl
+  · simp at h
 
 /-- In a class, the member found is the first of the lookup set. -/
 theorem memberSet_head (m : Member) (ms : List Member) : (memberSet (m :: ms)).head? = some m.id := by
@@ -452,10 +456,10 @@ theorem unite_starts (fs : List Found) (h : ∀ f ∈ fs, Starts f) (g : Found) 
 
 /-- The results `searchAll` gives and records come from searches of scopes, so they start with the
 declaration found. -/
-theorem searchAll_starts (sa : Read → Log) (n : String) (w : Want) :
+theorem searchAll_starts (sa : Read → Log) (n : String) (w : Want) (r : Bool) :
     ∀ (xs : List ScopeId) (done : List (ScopeId × Option Found)), (∀ p ∈ done, ∀ f, p.2 = some f → Starts f) →
-      (∀ o ∈ (run sa (searchAll n w xs done)).1, ∀ f, o = some f → Starts f) ∧
-      (∀ p ∈ (run sa (searchAll n w xs done)).2, ∀ f, p.2 = some f → Starts f) := by
+      (∀ o ∈ (run sa (searchAll n w r xs done)).1, ∀ f, o = some f → Starts f) ∧
+      (∀ p ∈ (run sa (searchAll n w r xs done)).2, ∀ f, p.2 = some f → Starts f) := by
   intro xs
   induction xs with
   | nil => intro done h; simp only [searchAll, LookupProps.run_pure]; exact ⟨by simp, h⟩
@@ -490,8 +494,8 @@ theorem searchAll_starts (sa : Read → Log) (n : String) (w : Want) :
         · exact h1 o ho f hf, h2⟩
     | none =>
       simp only [searchAll, hl, LookupProps.run_bind, LookupProps.run_pure, searchNs, LookupProps.run_ask]
-      have hr : ∀ f, declOf (sa (.names x n)) w = some f → Starts f := fun f hf => declOf_head _ _ f hf
-      have hd : ∀ p ∈ done ++ [(x, declOf (sa (.names x n)) w)], ∀ f, p.2 = some f → Starts f := by
+      have hr : ∀ f, declOf (sa (.names x n)) w r = some f → Starts f := fun f hf => declOf_head _ _ _ f hf
+      have hd : ∀ p ∈ done ++ [(x, declOf (sa (.names x n)) w r)], ∀ f, p.2 = some f → Starts f := by
         intro p hp f hf
         simp only [List.mem_append, List.mem_singleton] at hp
         rcases hp with hp | hp
@@ -536,8 +540,8 @@ theorem qualNs_starts (sa : Read → Log) (n : String) (w : Want) : ∀ fuel,
     have p1 : ∀ x q, (∀ p ∈ q.done, ∀ f, p.2 = some f → Starts f) → QStarts (run sa (qualNs n w (k + 1) x q)) := by
       intro x q hq
       simp only [qualNs, LookupProps.run_bind]
-      obtain ⟨h1, h2⟩ := searchAll_starts sa n w (run sa (inlineSet 1000 [x] [x])) q.done hq
-      have hh : ∀ f ∈ (run sa (searchAll n w (run sa (inlineSet 1000 [x] [x])) q.done)).1.filterMap id, Starts f := by
+      obtain ⟨h1, h2⟩ := searchAll_starts sa n w true (run sa (inlineSet 1000 [x] [x])) q.done hq
+      have hh : ∀ f ∈ (run sa (searchAll n w true (run sa (inlineSet 1000 [x] [x])) q.done)).1.filterMap id, Starts f := by
         intro f hf
         obtain ⟨o, ho, hof⟩ := List.mem_filterMap.mp hf
         exact h1 o ho f (by simpa using hof)
@@ -582,22 +586,83 @@ theorem alias_nsOf (ns : NsId) (s s' : ScopeId) :
 
 /-- [basic.lookup.general]/1 as semantic analysis checks it (`Elab.Env.ambiguousRef`): a lookup set,
 not of a class member, that is not ambiguous and has a declaration of an entity other than a function
-(a variable, an enumerator, a parameter) has only that declaration, so the name is bound to it. -/
+(a variable, an enumerator, a parameter) has only that declaration, or (S26) declarations that all denote
+one variable or one enumerator, as when a using-declarator names a declaration another search finds too
+(`Elab.Env.oneEntity`); so the name is bound to that entity. -/
 theorem notAmbiguous_single (env : Elab.Env) (r : Ref) (hn : r.naming = none) (ha : env.ambiguousRef r = false)
-    (i : Nat) (hi : i ∈ r.decls) (he : (env.entity i).isSome) : r.decls = [i] := by
-  unfold Elab.Env.ambiguousRef at ha
-  rw [hn] at ha
-  have hany : (r.decls.any fun i => (env.entity i).isSome) = true := List.any_eq_true.mpr ⟨i, hi, he⟩
-  rw [hany] at ha
-  simp only [Option.isNone_none, Bool.true_and, Bool.and_true, decide_eq_false_iff_not, Nat.not_lt] at ha
-  match hd : r.decls, ha with
-  | [x], _ => rw [hd] at hi; simp at hi; subst hi; rfl
-  | [], _ => rw [hd] at hi; simp at hi
-  | _ :: _ :: _, h => simp at h
+    (i : Nat) (hi : i ∈ r.decls) (he : (env.entity i).isSome) : r.decls = [i] ∨ env.oneEntity r.decls = true := by
+  by_cases ho : env.oneEntity r.decls = true
+  · exact .inr ho
+  · left
+    unfold Elab.Env.ambiguousRef at ha
+    rw [hn] at ha
+    have hany : (r.decls.any fun i => (env.entity i).isSome) = true := List.any_eq_true.mpr ⟨i, hi, he⟩
+    rw [hany] at ha
+    rw [Bool.not_eq_true] at ho
+    rw [ho] at ha
+    simp only [Option.isNone_none, Bool.true_and, Bool.and_true, Bool.not_false, decide_eq_false_iff_not, Nat.not_lt] at ha
+    match hd : r.decls, ha with
+    | [x], _ => rw [hd] at hi; simp at hi; subst hi; rfl
+    | [], _ => rw [hd] at hi; simp at hi
+    | _ :: _ :: _, h => simp at h
 
 /-- Binding reads only the lookup set: whether the name was qualified or parenthesized, and the point
 argument-dependent lookup searches from, do not change the entity a name is bound to. -/
 theorem bound_flags (env : Elab.Env) (r : Ref) (q pa : Bool) (pt : Nat) :
     env.bound { r with qualified := q, paren := pa, point := pt } = env.bound r := rfl
+
+/-! ### Names found through using-declarators (S26) -/
+
+/-- The lookup set of a search is drawn from the declarations `declsOf` gives. -/
+theorem declOf_decls_sub (evs : Log) (w : Want) (r : Bool) (f : Found) (h : declOf evs w r = some f) :
+    ∀ i ∈ f.decls, ∃ x ∈ declsOf evs w r, x.1 = i := by
+  unfold declOf at h
+  simp only at h
+  split at h
+  · rename_i j k tail heq
+    simp only [Option.some.injEq] at h
+    subst h
+    intro i hi
+    simp only [List.mem_map] at hi
+    obtain ⟨x, hx, rfl⟩ := hi
+    refine ⟨x, ?_, rfl⟩
+    split at hx
+    · exact (List.mem_filter.mp hx).1
+    · exact hx
+  · simp at h
+
+/-- A name found by a search is bound to the declarations of the scope's own events or to those its
+using-declarators name ([basic.lookup.general]/3), never to a using-declarator's event: so, by `bound_some`,
+the entity it denotes is the entity of a declaration the using-declarator names (the using-declaration
+introduces none, MODEL.md 3). -/
+theorem declOf_decls_origin (evs : Log) (w : Want) (r : Bool) (f : Found) (h : declOf evs w r = some f) :
+    ∀ i ∈ f.decls, (∃ p ∈ evs, p.1 = i ∧ ∃ s n k, p.2 = .decl s n k) ∨
+      (∃ p ∈ evs, ∃ s n k, p.2 = .usingDecl s n k i) := by
+  intro i hi
+  obtain ⟨x, hx, rfl⟩ := declOf_decls_sub evs w r f h i hi
+  rcases LookupProps.declsOf_origin evs w r x hx with ⟨p, hp, h1, s, n, h2⟩ | ⟨p, hp, s, n, h2⟩
+  · exact .inl ⟨p, hp, h1, s, n, x.2, h2⟩
+  · exact .inr ⟨p, hp, s, n, x.2, h2⟩
+
+/-- And a using-declarator of the scope that names a declaration of a kind the search considers has it
+found: the lookup set of an unqualified or qualified search that finds the using-declarator's name has
+the declaration it names (when that is of the kind of the set, [basic.lookup.general]/4). -/
+theorem declOf_using_found (evs : Log) (w : Want) (p : EventId × Event) (hp : p ∈ evs) (s : ScopeId) (n : String)
+    (k : Lookup.Kind) (t : EventId) (he : p.2 = .usingDecl s n k t) (hw : w.ok k = true) :
+    ∃ f, declOf evs w = some f ∧ ∃ y ∈ f.named, y.1 = t := by
+  obtain ⟨y, hy, hyt⟩ := LookupProps.declsOf_using evs w p hp s n k t he hw
+  unfold declOf
+  simp only
+  split
+  · rename_i j k' tail heq
+    exact ⟨_, rfl, y, hy, hyt⟩
+  · rename_i heq
+    exfalso
+    split at heq
+    · rename_i hany
+      obtain ⟨z, hz, hzt⟩ := List.any_eq_true.mp hany
+      have : z ∈ (declsOf evs w true).filter (fun x => !x.2.isType) := List.mem_filter.mpr ⟨hz, hzt⟩
+      rw [heq] at this; simp at this
+    · rw [heq] at hy; simp at hy
 
 end BindingProps

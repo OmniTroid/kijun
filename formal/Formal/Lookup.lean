@@ -19,7 +19,15 @@ MODEL.md 2.1 and 5).
   namespace the search of its scope, S24's lookups (MODEL.md 2.3's [I] before S25, as theorems).
 - `qualNs_ok`, `classify_inNs_ok`: qualified lookup in a namespace through using-directives makes
   each namespace the root of at most one qualified lookup, so it ends on a cycle of directives, and
-  searches each scope at most once ([namespace.qual]/1, /3). -/
+  searches each scope at most once ([namespace.qual]/1, /3).
+- (S26) `names_matches`: the read of a name's declarations in a scope is answered by its `decl` and
+  `usingDecl` events, so `classify_reuse` covers the lookups that find a using-declarator with no new read;
+  `declsOf_none`, `declOf_none`, `usingTargets_none`: with no using-declarator, every search is S25's (in a
+  log of distinct IDs where no class is declared after another declaration of its name in one scope);
+  `declsOf_origin`, `declsOf_using`: a search finds the scope's declarations and the ones its
+  using-declarators name, each in place of the using-declarator ([basic.lookup.general]/3);
+  `declsOf_not_using`, `namesDecls_add`: replacement is idempotent, no declaration a search finds being a
+  using-declarator when those of the log name declarations that are not; `declareUsing_extends`. -/
 namespace LookupProps
 open Cxx Cxx.Lookup Cxx.Query
 
@@ -306,9 +314,9 @@ theorem lookup_none_not_mem {α β : Type} [BEq α] [LawfulBEq α] (x : α) :
       exact ⟨fun e => by subst e; simp at hx, ih h⟩
 
 /-- `searchAll` records a result only for a scope it has none for, so each scope is searched once. -/
-theorem searchAll_done (sa : Read → Log) (n : String) (w : Want) :
+theorem searchAll_done (sa : Read → Log) (n : String) (w : Want) (r : Bool) :
     ∀ (xs : List ScopeId) (done : List (ScopeId × Option Found)), (done.map (·.1)).Nodup →
-      ((run sa (searchAll n w xs done)).2.map (·.1)).Nodup := by
+      ((run sa (searchAll n w r xs done)).2.map (·.1)).Nodup := by
   intro xs
   induction xs with
   | nil => intro done h; exact h
@@ -360,7 +368,7 @@ theorem qualNs_ok (sa : Read → Log) (n : String) (w : Want) : ∀ fuel,
       have hr : (q.roots ++ [x]).Nodup := by
         rw [List.nodup_append]
         exact ⟨hq.1, by simp, fun a ha b hb => by simp at hb; subst hb; intro e; subst e; exact hx ha⟩
-      have hd := searchAll_done sa n w (run sa (inlineSet 1000 [x] [x])) q.done hq.2
+      have hd := searchAll_done sa n w true (run sa (inlineSet 1000 [x] [x])) q.done hq.2
       split
       · simp only [run_pure]; exact ⟨hr, hd⟩
       · simp only [run_bind]
@@ -387,6 +395,17 @@ theorem classify_inNs_ok (sa : Read → Log) (n : String) (w : Want) (s : ScopeI
 theorem usingDirective_extends (st : State) (ns : NsId) (s : ScopeId) (i : Bool) :
     Extends (st.usingDirective ns s i) st := add_extends _ _
 
+/-- A using-declarator only appends its events (S26). -/
+theorem declareUsing_extends (st : State) (n : String) (named : List (EventId × Lookup.Kind)) :
+    Extends (st.declareUsing n named) st := by
+  unfold State.declareUsing
+  generalize st.innermost.id = here
+  induction named generalizing st with
+  | nil => exact extends_refl st
+  | cons x xs ih =>
+    simp only [List.foldl_cons]
+    exact extends_trans (ih _) (add_extends _ _)
+
 theorem introduceNamespace_inline_extends (st : State) (n : String) (i : Bool) :
     Extends (st.introduceNamespace n i).1 st := by
   unfold State.introduceNamespace
@@ -401,5 +420,256 @@ theorem introduceUnnamed_extends (st : State) (i : Bool) : Extends (st.introduce
   generalize st.namespaces.declare (.unnamed st.innermost.id) = r
   obtain ⟨t, ns⟩ := r
   exact ⟨[_, _], rfl⟩
+
+end LookupProps
+
+/-! ### Using-declarators (S26) -/
+
+namespace LookupProps
+open Cxx Cxx.Lookup Cxx.Query
+
+/-- The read of the declarations of a name in a scope is answered by the `decl` events and the
+`usingDecl` events that bind that name there, and by no other event: a using-declarator is a declaration
+of the scope it inhabits ([basic.scope.pdecl]/4), so `classify_reuse` covers the lookups that find one,
+with no new read. -/
+theorem names_matches (s : ScopeId) (n : String) (e : Event) :
+    (Read.names s n).matches e = true ↔
+      (∃ k, e = .decl s n k) ∨ (∃ k t, e = .usingDecl s n k t) := by
+  cases e <;> simp [Read.matches]
+  · constructor
+    · rintro ⟨rfl, rfl⟩; simp
+    · rintro ⟨rfl, rfl, -⟩; simp
+  · constructor
+    · rintro ⟨rfl, rfl⟩; simp
+    · rintro ⟨rfl, rfl, -⟩; simp
+
+/-- A log without using-declarators. -/
+def NoUsing (evs : Log) : Prop := ∀ p ∈ evs, ∀ s n k t, p.2 ≠ .usingDecl s n k t
+
+/-- The declarations of the events `evs` that `w` considers, S25's way: no using-declarator among them. -/
+def directDecls (evs : Log) (w : Want) : List (EventId × Lookup.Kind) :=
+  evs.filterMap fun p => match p.2 with
+    | .decl _ _ k => if w.ok k then some (p.1, k) else none
+    | _ => none
+
+/-- S25's search of a scope (`declOf` before S26): the latest declaration, with those of its kind, a type
+or not. -/
+def declOfS25 (evs : Log) (w : Want) : Option Found :=
+  let ds := directDecls evs w
+  match ds with
+  | (i, k) :: _ => some { kind := k, id := some i, decls := (ds.filter (·.2.isType == k.isType)).map (·.1) }
+  | [] => none
+
+theorem dedupDecls_of_nodup : ∀ l : List (EventId × Lookup.Kind), (l.map (·.1)).Nodup → dedupDecls l = l
+  | [], _ => rfl
+  | x :: xs, h => by
+    simp only [List.map_cons, List.nodup_cons, List.mem_map] at h
+    simp only [dedupDecls, dedupDecls_of_nodup xs h.2]
+    congr 1
+    apply List.filter_eq_self.mpr
+    intro y hy
+    simp only [bne_iff_ne, ne_eq, decide_eq_true_eq]
+    intro e
+    exact h.1 ⟨y, hy, e⟩
+
+theorem filterMap_ids_nodup {β : Type} (g : EventId × Event → Option (EventId × β))
+    (hg : ∀ p x, g p = some x → x.1 = p.1) : ∀ evs : Log, (evs.map (·.1)).Nodup → ((evs.filterMap g).map (·.1)).Nodup
+  | [], _ => by simp
+  | p :: ps, h => by
+    simp only [List.map_cons, List.nodup_cons] at h
+    rw [List.filterMap_cons]
+    cases hp : g p with
+    | none => exact filterMap_ids_nodup g hg ps h.2
+    | some x =>
+      simp only [List.map_cons, List.nodup_cons]
+      refine ⟨fun hm => ?_, filterMap_ids_nodup g hg ps h.2⟩
+      obtain ⟨y, hy, hyx⟩ := List.mem_map.mp hm
+      obtain ⟨q, hq, hqy⟩ := List.mem_filterMap.mp hy
+      exact h.1 (List.mem_map.mpr ⟨q, hq, by rw [← hg q y hqy, hyx, hg p x hp]⟩)
+
+theorem directDecls_ids (evs : Log) (w : Want) (h : (evs.map (·.1)).Nodup) : ((directDecls evs w).map (·.1)).Nodup :=
+  filterMap_ids_nodup _ (fun p x hx => by
+    split at hx
+    · split at hx
+      · cases hx; rfl
+      · cases hx
+    · cases hx) evs h
+
+/-- Without using-declarators the declarations a search considers are S25's. -/
+theorem filterMap_congr_mem {α β : Type} {f g : α → Option β} :
+    ∀ (l : List α), (∀ x ∈ l, f x = g x) → l.filterMap f = l.filterMap g
+  | [], _ => rfl
+  | x :: xs, h => by
+    rw [List.filterMap_cons, List.filterMap_cons, h x List.mem_cons_self,
+      filterMap_congr_mem xs (fun y hy => h y (List.mem_cons_of_mem _ hy))]
+
+theorem declsOf_none (evs : Log) (w : Want) (r : Bool) (h : NoUsing evs) (hn : (evs.map (·.1)).Nodup) :
+    declsOf evs w r = directDecls evs w := by
+  unfold declsOf
+  rw [← dedupDecls_of_nodup (directDecls evs w) (directDecls_ids evs w hn)]
+  congr 1
+  unfold directDecls
+  apply filterMap_congr_mem
+  intro p hp
+  cases hq : p.2 with
+  | usingDecl s n k t => exact absurd hq (h p hp s n k t)
+  | _ => rfl
+
+/-- [basic.lookup.general]/3, /4 without using-declarators: in a log whose events have distinct IDs (every
+log `State.add` builds) and where no class or enumeration is declared after a declaration of another kind
+of its name in one scope (which the parser does not accept: "a class with the name of another declaration
+in its scope is not in the reference yet"), every search finds what S25's did, the same declaration and
+lookup set (MODEL.md 2.3: the old behaviour as a theorem). -/
+theorem declOf_none (evs : Log) (w : Want) (r : Bool) (h : NoUsing evs) (hn : (evs.map (·.1)).Nodup)
+    (hcat : ∀ i k rest, directDecls evs w = (i, k) :: rest → k.isType = true → ∀ x ∈ rest, x.2.isType = true) :
+    (declOf evs w r).map (fun f => (f.kind, f.id, f.decls)) = (declOfS25 evs w).map (fun f => (f.kind, f.id, f.decls)) := by
+  unfold declOf declOfS25
+  simp only
+  rw [declsOf_none evs w r h hn]
+  generalize hd : directDecls evs w = ds
+  cases ds with
+  | nil => simp
+  | cons x rest =>
+    obtain ⟨i, k⟩ := x
+    cases hk : k.isType with
+    | false =>
+      have hany : (((i, k) :: rest).any fun x => !x.2.isType) = true := by simp [hk]
+      simp only [hany, ↓reduceIte, List.filter_cons, hk, Bool.not_false, beq_self_eq_true, Option.map_some]
+      congr 2
+    | true =>
+      have hall := hcat i k rest hd hk
+      have hany : (((i, k) :: rest).any fun x => !x.2.isType) = false := by
+        apply List.any_eq_false.mpr
+        intro x hx
+        simp only [List.mem_cons] at hx
+        rcases hx with rfl | hx
+        · simp [hk]
+        · simp [hall x hx]
+      simp only [hany, Bool.false_eq_true, ↓reduceIte, List.filter_cons, hk, beq_self_eq_true, Option.map_some]
+      rw [List.filter_eq_self.mpr (fun x hx => by simp [hall x hx])]
+
+/-- And no declaration is found through a using-declarator for the [namespace.udecl]/10 checks. -/
+theorem usingTargets_none (evs : Log) (h : NoUsing evs) : usingTargets evs = [] := by
+  unfold usingTargets
+  generalize hl : List.filterMap _ evs = l
+  have : l = [] := by
+    rw [← hl]
+    apply List.filterMap_eq_nil_iff.mpr
+    intro p hp
+    cases hq : p.2 with
+    | usingDecl s n k t => exact absurd hq (h p hp s n k t)
+    | _ => rfl
+  rw [this]; rfl
+
+theorem dedupDecls_sub : ∀ (l : List (EventId × Lookup.Kind)) (y : EventId × Lookup.Kind), y ∈ dedupDecls l → y ∈ l
+  | [], _, h => by simp [dedupDecls] at h
+  | x :: xs, y, h => by
+    simp only [dedupDecls, List.mem_cons, List.mem_filter] at h
+    rcases h with h | ⟨h, -⟩
+    · exact h ▸ List.mem_cons_self
+    · exact List.mem_cons_of_mem _ (dedupDecls_sub xs y h)
+
+/-- Where a declaration a search finds comes from: the event of a declaration of the scope, or a
+using-declarator of the scope that names it ([basic.lookup.general]/3: replaced by it). -/
+theorem declsOf_origin (evs : Log) (w : Want) (r : Bool) (x : EventId × Lookup.Kind) (hx : x ∈ declsOf evs w r) :
+    (∃ p ∈ evs, p.1 = x.1 ∧ ∃ s n, p.2 = .decl s n x.2) ∨ (∃ p ∈ evs, ∃ s n, p.2 = .usingDecl s n x.2 x.1) := by
+  have hx' := dedupDecls_sub _ _ hx
+  obtain ⟨p, hp, hpx⟩ := List.mem_filterMap.mp hx'
+  revert hpx
+  cases hq : p.2 with
+  | decl s n k =>
+    simp only
+    split
+    · rintro ⟨⟩; exact .inl ⟨p, hp, rfl, s, n, hq⟩
+    · simp
+  | usingDecl s n k t =>
+    simp only
+    split
+    · rintro ⟨⟩; exact .inr ⟨p, hp, s, n, hq⟩
+    · simp
+  | _ => simp
+
+/-- Removing repeated declarations keeps one of each: one with the same event. -/
+theorem dedupDecls_covers : ∀ (l : List (EventId × Lookup.Kind)) (x : EventId × Lookup.Kind), x ∈ l → ∃ y ∈ dedupDecls l, y.1 = x.1
+  | [], _, h => by simp at h
+  | z :: zs, x, h => by
+    simp only [List.mem_cons] at h
+    rcases h with h | h
+    · exact ⟨z, by simp [dedupDecls], by rw [h]⟩
+    · by_cases e : x.1 = z.1
+      · exact ⟨z, by simp [dedupDecls], e.symm⟩
+      · obtain ⟨y, hy, hyx⟩ := dedupDecls_covers zs x h
+        refine ⟨y, ?_, hyx⟩
+        simp only [dedupDecls, List.mem_cons, List.mem_filter]
+        exact .inr ⟨hy, by rw [hyx]; simpa using e⟩
+
+/-- A using-declarator of a scope is replaced by the declaration it names: a search of the scope that
+considers its kind finds that declaration ([basic.lookup.general]/3), not the using-declarator's event. -/
+theorem declsOf_using (evs : Log) (w : Want) (p : EventId × Event) (hp : p ∈ evs) (s : ScopeId) (n : String)
+    (k : Lookup.Kind) (t : EventId) (he : p.2 = .usingDecl s n k t) (hw : w.ok k = true) :
+    ∃ y ∈ declsOf evs w true, y.1 = t := by
+  have hm : (t, k) ∈ evs.filterMap (fun p => match p.2 with
+      | .decl _ _ k => if w.ok k then some (p.1, k) else none
+      | .usingDecl _ _ k t => if true && w.ok k then some (t, k) else none
+      | _ => none) := List.mem_filterMap.mpr ⟨p, hp, by rw [he]; simp [hw]⟩
+  exact dedupDecls_covers _ _ hm
+
+/-- Every using-declarator of the log names the event of a declaration that is not a using-declarator,
+as `Parse.usingDeclaration` commits them: the declarations it names are what a search found, replaced
+already (`declsOf_not_using`). -/
+def NamesDecls (log : Log) : Prop :=
+  ∀ p ∈ log, ∀ s n k t, p.2 = .usingDecl s n k t → ∀ q ∈ log, q.1 = t → ∀ s' n' k' t', q.2 ≠ .usingDecl s' n' k' t'
+
+theorem eq_of_ids {p q : EventId × Event} : ∀ {log : Log}, (log.map (·.1)).Nodup → p ∈ log → q ∈ log → p.1 = q.1 → p = q
+  | [], _, hp, _, _ => by simp at hp
+  | x :: xs, hn, hp, hq, he => by
+    simp only [List.map_cons, List.nodup_cons] at hn
+    simp only [List.mem_cons] at hp hq
+    rcases hp with rfl | hp <;> rcases hq with rfl | hq
+    · rfl
+    · exact absurd (List.mem_map.mpr ⟨q, hq, he.symm⟩) hn.1
+    · exact absurd (List.mem_map.mpr ⟨p, hp, he⟩) hn.1
+    · exact eq_of_ids hn.2 hp hq he
+
+/-- Replacement is idempotent ([basic.lookup.general]/3): in a log whose events have distinct IDs and whose
+using-declarators name declarations that are not using-declarators, no declaration a search finds, in any
+read's answer, is a using-declarator; so a using-declarator named by another (`using N::x;` where `N` has
+`using M::x;`) names what that one names, and the declarations it commits are again of that kind
+(`namesDecls_add`). -/
+theorem declsOf_not_using (log : Log) (hn : (log.map (·.1)).Nodup) (hl : NamesDecls log) (r : Read) (w : Want)
+    (rep : Bool) (x : EventId × Lookup.Kind) (hx : x ∈ declsOf (answer log r) w rep) :
+    ∀ q ∈ log, q.1 = x.1 → ∀ s n k t, q.2 ≠ .usingDecl s n k t := by
+  intro q hq hqx
+  have sub : ∀ p ∈ answer log r, p ∈ log := fun p hp => (List.mem_filter.mp hp).1
+  rcases declsOf_origin _ w rep x hx with ⟨p, hp, hpx, s, n, hd⟩ | ⟨p, hp, s, n, hu⟩
+  · have := eq_of_ids hn (sub p hp) hq (hpx.trans hqx.symm)
+    subst this
+    intro s' n' k' t' h
+    rw [hd] at h
+    cases h
+  · exact hl p (sub p hp) s n x.2 x.1 hu q hq hqx
+
+/-- Committing a using-declarator that names an earlier declaration of the log that is not a
+using-declarator keeps the property, when every using-declarator of the log names an earlier event. -/
+theorem namesDecls_add (st : State) (s : ScopeId) (n : String) (k : Lookup.Kind) (t : EventId) (hl : NamesDecls st.log)
+    (ht : ∀ q ∈ st.log, q.1 = t → ∀ s' n' k' t', q.2 ≠ .usingDecl s' n' k' t')
+    (hnew : t.val < st.len) (hearlier : ∀ p ∈ st.log, ∀ s n k t, p.2 = .usingDecl s n k t → t.val < st.len) :
+    NamesDecls (st.add (.usingDecl s n k t)).log := by
+  intro p hp s1 n1 k1 t1 he q hq hqt
+  simp only [State.add, List.mem_cons] at hp hq
+  rcases hp with rfl | hp
+  · simp only [Event.usingDecl.injEq] at he
+    obtain ⟨-, -, -, rfl⟩ := he
+    rcases hq with rfl | hq
+    · simp only at hqt
+      rw [← hqt] at hnew
+      exact absurd hnew (Nat.lt_irrefl _)
+    · exact ht q hq hqt
+  · rcases hq with rfl | hq
+    · have h1 := hearlier p hp s1 n1 k1 t1 he
+      simp only at hqt
+      rw [← hqt] at h1
+      exact absurd h1 (Nat.lt_irrefl _)
+    · exact hl p hp s1 n1 k1 t1 he q hq hqt
 
 end LookupProps

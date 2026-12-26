@@ -67,6 +67,10 @@ enum class Lookup : u8 {
   // ([basic.lookup.argdep]/4): every declaration of the name there that does not declare a type,
   // whatever kind the latest has (adl.h).
   FnsIn,
+  // Qualified name lookup in an enumeration whose scope is `s` ([basic.lookup.qual.general]/3): a
+  // search of its scope, for a using-declarator that names an enumerator through its enumeration
+  // ([namespace.udecl]/1).
+  InScope,
 };
 
 // Which declarations a search considers (Want in Lookup.lean): all; only types, in a type-only
@@ -83,6 +87,13 @@ inline bool wantOk(Want w, const Kind& k) {
     case Want::Ns: return k.isNamespace();
   }
   return true;
+}
+
+// A declaration with its kind (EventId × Kind in Lookup.lean): an element of Found.named and
+// Found.via.
+struct Named { EventId id; Kind kind; };
+inline bool sameKind(const Kind& a, const Kind& b) {
+  return a.k == b.k && a.ty == b.ty && a.typedef_ == b.typedef_ && a.ns == b.ns && a.scope == b.scope;
 }
 
 struct Found {
@@ -119,6 +130,19 @@ struct Found {
   // `poolN` declarations from `poolFrom` of `pool` (State::unitedPool), instead of the read `in`.
   const Vec<u32>* pool = nullptr;
   u32 poolFrom = 0, poolN = 0;
+  // Every declaration the search found, with its kind, latest first, before the classes and
+  // enumerations among them are discarded because of other declarations ([basic.lookup.general]/4):
+  // the set a using-declarator names, in which "class and enumeration declarations that would be
+  // discarded are merely ignored when checking for ambiguity" ([namespace.udecl]/1); `namedN` from
+  // `namedFrom` of `npool` (State::namedPool).
+  // For the lookup of the declarations a new one corresponds to (Innermost), the declarations named
+  // by the using-declarators of the innermost scope, which correspond to no declaration
+  // ([basic.scope.scope]/4) but may potentially conflict with it ([namespace.udecl]/10): `viaN` from
+  // `viaFrom` of `npool` (Found.named, Found.via in Lookup.lean).
+  const Vec<Named>* npool = nullptr;
+  u32 namedFrom = 0, namedN = 0, viaFrom = 0, viaN = 0;
+  const Named& named(u32 i) const { return (*npool)[namedFrom + i]; }
+  const Named& via(u32 i) const { return (*npool)[viaFrom + i]; }
   static Found of(Kind k, EventId id) {
     Found f;
     f.kind = (K)k.k;
@@ -135,6 +159,11 @@ struct Found {
     if ((pool != nullptr) != (o.pool != nullptr) || poolN != o.poolN) return false;
     for (u32 i = 0; pool && i < poolN; i++)
       if ((*pool)[poolFrom + i] != (*o.pool)[o.poolFrom + i]) return false;
+    if (namedN != o.namedN || viaN != o.viaN) return false;
+    for (u32 i = 0; i < namedN; i++)
+      if (named(i).id != o.named(i).id || !sameKind(named(i).kind, o.named(i).kind)) return false;
+    for (u32 i = 0; i < viaN; i++)
+      if (via(i).id != o.via(i).id || !sameKind(via(i).kind, o.via(i).kind)) return false;
     return kind == o.kind && ty == o.ty && typedef_ == o.typedef_ && ns == o.ns && nsScope == o.nsScope && set == o.set &&
            decl == o.decl && id == o.id &&
            injected == o.injected && inaccessible == o.inaccessible && in == o.in && naming == o.naming &&
@@ -168,6 +197,31 @@ inline void ambiguityMessage(const Found& f, char* buf, u32 cap, Str n) {
     snprintf(buf, cap, "'%.*s' is ambiguous: lookup finds declarations of it that do not denote one entity ([basic.lookup.general]/1)",
              (int)n.n, n.p);
   else ambiguousMessage(buf, cap, n);
+}
+// [namespace.udecl]/10: the messages for a declaration that potentially conflicts with one a
+// using-declaration of its scope names, and for a using-declarator that names one that potentially
+// conflicts with a declaration of its scope or with one an earlier using-declaration there names
+// (usingConflictMessage, usingNamesConflictMessage, usingPairConflictMessage); /7: for one that names
+// a class member that is not an enumerator (usingMemberMessage).
+inline void usingConflictMessage(char* buf, u32 cap, Str n) {
+  snprintf(buf, cap,
+           "'%.*s' is declared in a scope where a using-declaration names a declaration of it that potentially conflicts with this one ([namespace.udecl]/10, [basic.scope.scope]/6)",
+           (int)n.n, n.p);
+}
+inline void usingNamesConflictMessage(char* buf, u32 cap, Str n) {
+  snprintf(buf, cap,
+           "the using-declarator names a declaration of '%.*s' that potentially conflicts with a declaration of the scope it inhabits ([namespace.udecl]/10, [basic.scope.scope]/6)",
+           (int)n.n, n.p);
+}
+inline void usingPairConflictMessage(char* buf, u32 cap, Str n) {
+  snprintf(buf, cap,
+           "the using-declarator names a declaration of '%.*s' that potentially conflicts with one an earlier using-declaration of the scope names, and they are not both functions ([namespace.udecl]/10)",
+           (int)n.n, n.p);
+}
+inline void usingMemberMessage(char* buf, u32 cap, Str n) {
+  snprintf(buf, cap,
+           "a using-declaration that is not a member-declaration names the class member '%.*s', which is not an enumerator ([namespace.udecl]/7)",
+           (int)n.n, n.p);
 }
 
 // A lookup set S(N, C) ([class.member.lookup]/2; LSet in Lookup.lean): its subobject set (empty: an
@@ -275,6 +329,9 @@ struct State {
   Vec<EnumIdx> enumsDone;
   // The lookup sets of results united from several searches (unite; Found::pool): it only grows.
   mutable Vec<u32> unitedPool;
+  // The declarations with their kinds that results hold as Found.named and Found.via (Found::npool):
+  // it only grows.
+  mutable Vec<Named> namedPool;
   // The tables of classes and enumerations, entities whose IDs the parser decides from their keys
   // before it stores them (MODEL.md 3, E1; declareClassKey, declareEnumKey). They grow with the log,
   // and `restore` cuts them with it.
@@ -358,24 +415,108 @@ struct State {
       }
     return false;
   }
-  // The latest declaration of `n` in scope `s` that `w` considers; NONE if none (declOf).
-  EventId readNames(ScopeId s, Str n, Want w) const {
+  // The declarations among the events that answer `.names s n` that `w` considers, latest first,
+  // each with its kind (declsOf): the declarations of the name in the scope and, if `replace`, for
+  // each using-declarator binding it there, the declaration it names, which a single search replaces
+  // it by ([basic.lookup.general]/3), each declaration once (`using A::x; using A::x;` name one, and
+  // a declaration of the scope a using-declarator there names is found once). Without `replace` the
+  // using-declarators are left out: for the declarations a new declaration corresponds to, which a
+  // using-declarator never is ([basic.scope.scope]/4), and for those nominable in a namespace, which
+  // a declaration a using-declarator names is not unless the namespace is its target scope
+  // ([basic.scope.scope]/7). Appended to namedPool; whether a using-declarator gave one (`replaced`);
+  // with `via`, the declarations named by the using-declarators, latest first, each once, appended
+  // to it (usingTargets).
+  void readNames(ScopeId s, Str n, Want w, bool replace, bool& replaced, Vec<Named>* via = nullptr) const {
     note(Read::mkNames(s, n));
+    u32 from = namedPool.n;
+    replaced = false;
     for (u32 i = end(); i > 0; i--) {
       const Event& e = log.v[i - 1];
-      if (e.tag == EventKind::Decl && e.scope == s && e.name == n && wantOk(w, e.kind)) return EventId{i - 1};
+      if (!(e.scope == s) || !(e.name == n)) continue;
+      if (e.tag == EventKind::UsingDecl && via) {
+        bool seen = false;
+        for (u32 k = 0; k < via->n && !seen; k++) seen = (*via)[k].id == e.target;
+        if (!seen) via->push(Named{e.target, e.kind});
+      }
+      EventId id;
+      if (e.tag == EventKind::Decl) id = EventId{i - 1};
+      else if (e.tag == EventKind::UsingDecl && replace) id = e.target;
+      else continue;
+      if (!wantOk(w, e.kind)) continue;
+      bool seen = false;
+      for (u32 k = from; k < namedPool.n && !seen; k++) seen = namedPool[k].id == id;
+      if (seen) continue;
+      replaced |= e.tag == EventKind::UsingDecl;
+      namedPool.push(Named{id, e.kind});
     }
-    return EventId{};
   }
-  // The latest declaration of `n` in scope `s` that is of something other than a type or a
-  // namespace (the search of fnsIn); NONE if none.
-  EventId readFns(ScopeId s, Str n) const {
+  // The latest declaration among the events that answer `.names s n` that `w` considers, with the
+  // lookup set ([basic.lookup.general]/3, /4; declOf): the declarations readNames gives, those of
+  // types discarded if any other is found, so a class or an enumeration is hidden by a variable, a
+  // function or an enumerator ([basic.scope.hiding]/2); all of them as Found.named. Without a
+  // using-declarator among them the lookup set is the events of the scope's declarations of the
+  // found kind, a type or not, up to the one found (`in`, `set`; lookupSet), else in the pool.
+  bool declOf(ScopeId s, Str n, Want w, bool replace, Found& out, Vec<Named>* via = nullptr) const {
+    u32 from = namedPool.n;
+    bool replaced;
+    readNames(s, n, w, replace, replaced, via);
+    if (namedPool.n == from) return false;
+    bool anyNonType = false;
+    for (u32 k = from; k < namedPool.n; k++) anyNonType |= !namedPool[k].kind.isType();
+    u32 h = from;
+    while (anyNonType && namedPool[h].kind.isType()) h++;
+    out = Found::of(namedPool[h].kind, namedPool[h].id);
+    out.in = s.v;
+    out.npool = &namedPool;
+    out.namedFrom = from;
+    out.namedN = namedPool.n - from;
+    if (replaced) {
+      out.pool = &unitedPool;
+      out.poolFrom = unitedPool.n;
+      for (u32 k = from; k < namedPool.n; k++)
+        if (!anyNonType || !namedPool[k].kind.isType()) unitedPool.push(namedPool[k].id.v);
+      out.poolN = unitedPool.n - out.poolFrom;
+    } else if ((w == Want::Nested || w == Want::Ns) && out.isNamespace()) {
+      out.set = 2;
+    }
+    return true;
+  }
+  // The declarations of `n` in scope `s` that are of something other than a type or a namespace,
+  // latest first, each once (the search of fnsIn), a using-declarator replaced by the declarations it
+  // names ([basic.lookup.general]/3); false if none. Without a using-declarator among them the lookup
+  // set is the events of the scope's such declarations up to the latest (`in`, `set` 1; lookupSet),
+  // else in the pool.
+  bool readFns(ScopeId s, Str n, Found& out) const {
     note(Read::mkNames(s, n));
+    u32 from = unitedPool.n;
+    bool replaced = false;
     for (u32 i = end(); i > 0; i--) {
       const Event& e = log.v[i - 1];
-      if (e.tag == EventKind::Decl && e.scope == s && e.name == n && e.kind.k == Kind::NonType) return EventId{i - 1};
+      if (!(e.scope == s) || !(e.name == n) || e.kind.k != Kind::NonType) continue;
+      EventId id;
+      if (e.tag == EventKind::Decl) id = EventId{i - 1};
+      else if (e.tag == EventKind::UsingDecl) id = e.target;
+      else continue;
+      bool seen = false;
+      for (u32 k = from; k < unitedPool.n && !seen; k++) seen = unitedPool[k] == id.v;
+      if (seen) continue;
+      replaced |= e.tag == EventKind::UsingDecl;
+      unitedPool.push(id.v);
     }
-    return EventId{};
+    if (unitedPool.n == from) return false;
+    out = Found{};
+    out.kind = Found::NonType;
+    out.id = EventId{unitedPool[from]};
+    out.in = s.v;
+    out.set = 1;
+    if (replaced) {
+      out.pool = &unitedPool;
+      out.poolFrom = from;
+      out.poolN = unitedPool.n - from;
+    } else {
+      unitedPool.n = from;
+    }
+    return true;
   }
   // The using-directives that inhabit scope `s`, latest first, by their events (directivesOf over
   // the read `.directives s`): what each nominates, the scopes that contain it, and whether it is
@@ -595,6 +736,23 @@ struct State {
     if (s.v >= log.size() || log.v[s.v].tag != EventKind::Scope) return false;
     r = log.v[s.v].region;
     return true;
+  }
+  // The scope of the enumeration `e`, which qualified lookup in it searches
+  // ([basic.lookup.qual.general]/3): the enumeration scope its enum-specifier opens
+  // ([basic.scope.enum]/1), the first after the declaration of the enumeration's name, which the
+  // enum-specifier commits before it ([basic.scope.pdecl]/3); NONE for an unnamed enumeration, which
+  // no nested-name-specifier names (enumScopeOf). It reads the log as regionOf does.
+  ScopeId enumScopeOf(EnumId e) const {
+    u32 i = 0;
+    for (; i < log.size(); i++) {
+      const Event& ev = log.v[i];
+      if ((ev.tag == EventKind::Decl || ev.tag == EventKind::Member) && ev.kind.k == Kind::Type && !ev.kind.typedef_ &&
+          (*types)[ev.kind.ty].kind == TyKind::Enum && (*types)[ev.kind.ty].enm == e)
+        break;
+    }
+    for (i++; i < log.size(); i++)
+      if (log.v[i].tag == EventKind::Scope && log.v[i].region.r == Region::Enum) return ScopeId{i};
+    return ScopeId{};
   }
   // The scope of the namespace `s` and those of the namespaces enclosing it, innermost first, the
   // global scope last (nsScopes); `s` is a namespace scope.
@@ -830,34 +988,21 @@ struct State {
   // A class scope has no namespaces among its members, so Want::Nested considers its types.
   bool searchScope(u32 si, Str n, Want w, Found& out) const {
     const Scope& s = scopes[si];
-    EventId d = readNames(s.id, n, w);
-    if (d.v != NONE) {
-      out = found(d, s.id, w);
-      return true;
-    }
+    if (declOf(s.id, n, w, true, out)) return true;
     // a class has no namespaces among its members: a search that considers only namespaces
     // ([basic.lookup.udir]/1) finds nothing there
     if ((s.region == Region::Class || s.region == Region::Complete) && w != Want::Ns)
       return searchClass(s.cls, n, w != Want::All, out);
     return false;
   }
-  // The declaration `d` found by a search of scope `s` that considers what `w` does, with its
-  // lookup set (declOf).
-  Found found(EventId d, ScopeId s, Want w) const {
-    Found f = Found::of(log[d].kind, d);
-    f.in = s.v;
-    if ((w == Want::Nested || w == Want::Ns) && f.isNamespace()) f.set = 2;
-    return f;
-  }
-  // A declaration of `n` in the scope `si` alone, its class's own members for a class scope.
-  bool inScope(u32 si, Str n, Found& out) const {
+  // A declaration of `n` in the scope `si` alone, its class's own members for a class scope, which a
+  // new declaration of `n` there would correspond to: the using-declarators that bind `n` there
+  // correspond to none ([basic.scope.scope]/4), so they are left out; and, appended to `via` if
+  // given, the declarations they name, which [namespace.udecl]/10 checks the new declaration against
+  // (inScope).
+  bool inScope(u32 si, Str n, Found& out, Vec<Named>* via = nullptr) const {
     const Scope& s = scopes[si];
-    EventId d = readNames(s.id, n, Want::All);
-    if (d.v != NONE) {
-      out = Found::of(log[d].kind, d);
-      out.in = s.id.v;
-      return true;
-    }
+    if (declOf(s.id, n, Want::All, false, out, via)) return true;
     if (s.region == Region::Class || s.region == Region::Complete) {
       Member m;
       if (readOwn(s.cls, n, m)) {
@@ -956,16 +1101,25 @@ struct State {
     out.poolN = unitedPool.n - out.poolFrom;
     out.id = out.poolN > 0 ? EventId{unitedPool[out.poolFrom]} : EventId{};
     free(all.p);
+    // the declarations found, with their kinds, each once
+    Vec<Named> named;
+    for (u32 i = 0; i < fs.n; i++)
+      for (u32 k = 0; k < fs[i].namedN; k++) {
+        const Named& x = fs[i].named(k);
+        bool seen = false;
+        for (u32 j = 0; j < named.n && !seen; j++) seen = named[j].id == x.id;
+        if (!seen) named.push(x);
+      }
+    out.npool = &namedPool;
+    out.namedFrom = namedPool.n;
+    for (u32 i = 0; i < named.n; i++) namedPool.push(named[i]);
+    out.namedN = named.n;
+    free(named.p);
     return true;
   }
-  // The search of the scope of a namespace ([basic.lookup.general]/3): what declOf finds there
-  // (searchNs).
-  bool searchNs(ScopeId x, Str n, Want w, Found& out) const {
-    EventId d = readNames(x, n, w);
-    if (d.v == NONE) return false;
-    out = found(d, x, w);
-    return true;
-  }
+  // The search of the scope of a namespace ([basic.lookup.general]/3): what declOf finds there, its
+  // using-declarators replaced unless `replace` is false (Nominable) (searchNs).
+  bool searchNs(ScopeId x, Str n, Want w, Found& out, bool replace = true) const { return declOf(x, n, w, replace, out); }
   // Unqualified name lookup ([basic.lookup.unqual]/1 to /3; unqualQ): for each scope S of the chain,
   // from the innermost, the unqualified search of S: the search of S and those of the namespaces
   // contained by S that are nominated by a using-directive active in a scope between the point and S
@@ -1028,13 +1182,13 @@ struct State {
   struct Searched { ScopeId s; bool has; Found f; };
   // The searches of the scopes `xs`, each made once: a scope already searched (`done`) gives its
   // earlier result; what they found appended to `out` (searchAll).
-  void searchAll(Str n, Want w, const Vec<ScopeId>& xs, Vec<Searched>& done, Vec<Found>& out) const {
+  void searchAll(Str n, Want w, bool replace, const Vec<ScopeId>& xs, Vec<Searched>& done, Vec<Found>& out) const {
     for (u32 i = 0; i < xs.n; i++) {
       u32 k = 0;
       while (k < done.n && done[k].s != xs[i]) k++;
       if (k == done.n) {
         Searched d{xs[i], false, Found{}};
-        d.has = searchNs(xs[i], n, w, d.f);
+        d.has = searchNs(xs[i], n, w, d.f, replace);
         done.push(d);
       }
       if (done[k].has) out.push(done[k].f);
@@ -1052,7 +1206,7 @@ struct State {
     inlineSet(s, set);
     roots.push(s);
     u32 from = out.n;
-    searchAll(n, w, set, done, out);
+    searchAll(n, w, true, set, done, out);
     if (out.n > from) {
       free(set.p);
       return;
@@ -1097,31 +1251,38 @@ struct State {
         inlineSet(sc, set);
         Vec<Searched> done;
         Vec<Found> fs;
-        searchAll(n, Want::All, set, done, fs);
+        searchAll(n, Want::All, false, set, done, fs);
         if (!unite(fs, n, f)) f = Found{};
         free(set.p);
         free(done.p);
         free(fs.p);
         return f;
       }
-      case Lookup::FnsIn: {
-        EventId d = readFns(sc, n);
-        if (d.v == NONE) return Found{};
-        f.kind = Found::NonType;
-        f.id = d;
-        f.in = sc.v;
-        f.set = 1;
+      case Lookup::FnsIn:
+        // a search: a using-declarator replaced by the declarations it names ([basic.lookup.general]/3)
+        if (!readFns(sc, n, f)) return Found{};
+        return f;
+      case Lookup::InScope:
+        if (!searchNs(sc, n, Want::All, f)) return Found{};
+        return f;
+      case Lookup::Innermost: {
+        if (scopes.n == 0) return Found{};
+        Vec<Named> via;
+        if (!inScope(scopes.n - 1, n, f, &via)) {
+          f = Found{};
+          // [basic.scope.block]/2: and the parent scope of a guarded one
+          if (scopes[scopes.n - 1].guard && scopes.n > 1 && inScope(scopes.n - 2, n, f)) f.parent = true;
+          else f = Found{};
+        }
+        if (via.n > 0) {
+          f.npool = &namedPool;
+          f.viaFrom = namedPool.n;
+          for (u32 i = 0; i < via.n; i++) namedPool.push(via[i]);
+          f.viaN = via.n;
+        }
+        free(via.p);
         return f;
       }
-      case Lookup::Innermost:
-        if (scopes.n == 0) return Found{};
-        if (inScope(scopes.n - 1, n, f)) return f;
-        // [basic.scope.block]/2: and the parent scope of a guarded one
-        if (scopes[scopes.n - 1].guard && scopes.n > 1 && inScope(scopes.n - 2, n, f)) {
-          f.parent = true;
-          return f;
-        }
-        return Found{};
       case Lookup::Member: {
         auto find = [&](ClassId x, Found& g) {
           Member m;

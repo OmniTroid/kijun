@@ -9,7 +9,9 @@ import Cxx.Sema.Elab
   innermost enclosing namespaces of the associated entities (S25: and the elements of their inline
   namespace sets, [basic.lookup.argdep]/4).
 - `fnsIn_sub`: the search of a namespace scope for argument-dependent lookup finds no declaration
-  that the ordinary search of that scope, when it finds a function there, does not.
+  that the ordinary search of that scope, when it finds a function there, does not; since S26 both
+  replace the scope's using-declarators by the declarations they name, given that each declaration has
+  one kind whichever event finds it (`OneKind`).
 - `candidates_ordinary`: so when every associated namespace is the one in whose scope ordinary
   lookup found the functions (in a program without namespace-definitions, every associated
   namespace is the global one, and ordinary lookup of a function that is not a member finds it in
@@ -88,36 +90,68 @@ theorem namespaces_no_inline (tb : Adl.Tables) (h1 : ∀ s, tb.inlineParent s = 
   simp only [Adl.namespaces, nonInline_none tb h1, inlineSet_none tb h2]
   rw [List.flatMap_singleton', dedup_of_nodup _ (dedup_nodup _)]
 
+theorem mem_dedupIds : ∀ (l : List EventId) (x : EventId), x ∈ dedupIds l ↔ x ∈ l
+  | [], _ => by simp [dedupIds]
+  | y :: ys, x => by
+    simp only [dedupIds, List.mem_cons, List.mem_filter, mem_dedupIds ys x, bne_iff_ne, ne_eq]
+    by_cases h : x = y
+    · simp [h]
+    · simp [h]
+
+/-- The declarations among the events that answer a search's read, a using-declarator's replaced by the
+declaration it names ([basic.lookup.general]/3), each with its kind, before repeated ones are removed. -/
+def searched (evs : Log) : List (EventId × Lookup.Kind) :=
+  evs.filterMap fun p => match p.2 with
+    | .decl _ _ k => if Want.all.ok k then some (p.1, k) else none
+    | .usingDecl _ _ k t => if true && Want.all.ok k then some (t, k) else none
+    | _ => none
+
+/-- Every declaration has one kind, whichever event finds it: its own, or a using-declarator's that names
+it, which records its kind (`Parse.usingDeclaration`). -/
+def OneKind (evs : Log) : Prop := ∀ a ∈ searched evs, ∀ b ∈ searched evs, a.1 = b.1 → a.2 = b.2
+
 /-- The search argument-dependent lookup makes of a scope finds only declarations that are not of
 types; when the ordinary search of that scope finds a declaration that is not a type there, its
-lookup set has every one of them. -/
+lookup set has every one of them, the declarations using-declarators there name included. -/
 theorem fnsIn_sub (evs : Log) (f : Found) (h : declOf evs .all = some f) (hk : f.kind.isType = false)
-    (i : EventId) (hi : i ∈ evs.filterMap fun p => match p.2 with | .decl _ _ .nonType => some p.1 | _ => none) :
+    (hone : OneKind evs) (i : EventId)
+    (hi : i ∈ dedupIds (evs.filterMap fun p => match p.2 with
+      | .decl _ _ .nonType => some p.1
+      | .usingDecl _ _ .nonType t => some t
+      | _ => none)) :
     i ∈ f.decls := by
+  rw [mem_dedupIds] at hi
   obtain ⟨⟨j, e⟩, hp, hpi⟩ := List.mem_filterMap.mp hi
-  have hmem : (i, Kind.nonType) ∈ evs.filterMap (fun p => match p.2 with
-      | .decl _ _ k => if Want.all.ok k then some (p.1, k) else none
-      | _ => none) := by
+  have hmem : (i, Lookup.Kind.nonType) ∈ searched evs := by
     apply List.mem_filterMap.mpr
     refine ⟨(j, e), hp, ?_⟩
     cases e <;> simp at hpi
-    rename_i sc nm k
-    cases k <;> simp at hpi
-    subst hpi
-    simp [Want.ok]
+    · rename_i sc nm k
+      cases k <;> simp at hpi
+      subst hpi
+      simp [Want.ok]
+    · rename_i sc nm k t
+      cases k <;> simp at hpi
+      subst hpi
+      simp [Want.ok]
+  obtain ⟨y, hy, hyi⟩ := LookupProps.dedupDecls_covers _ _ hmem
+  have hyk : y.2 = .nonType := hone y (LookupProps.dedupDecls_sub _ _ hy) _ hmem hyi
+  have hyd : y ∈ declsOf evs .all true := hy
   unfold declOf at h
-  generalize List.filterMap _ evs = ds at h hmem
+  simp only at h
+  have hany : ((declsOf evs .all true).any fun x => !x.2.isType) = true :=
+    List.any_eq_true.mpr ⟨y, hyd, by rw [hyk]; rfl⟩
+  rw [hany] at h
+  simp only [↓reduceIte] at h
+  generalize hds : (declsOf evs .all true).filter (fun x => !x.2.isType) = ds at h
+  have hyds : y ∈ ds := hds ▸ List.mem_filter.mpr ⟨hyd, by rw [hyk]; rfl⟩
   cases ds with
-  | nil => simp at hmem
+  | nil => simp at hyds
   | cons x rest =>
     obtain ⟨j', k⟩ := x
     simp only [Option.some.injEq] at h
     subst h
-    simp only at hk
-    apply List.mem_map.mpr
-    refine ⟨(i, .nonType), List.mem_filter.mpr ⟨hmem, ?_⟩, rfl⟩
-    simp only [Kind.isType] at hk ⊢
-    rw [hk]; rfl
+    exact List.mem_map.mpr ⟨y, hyds, hyi⟩
 
 /-- The candidates of a call are those of the declarations' functions: adding declarations each of
 which is among them already adds none. -/
@@ -138,10 +172,13 @@ theorem candidates_union (funs : List (String × Elab.FunSig)) (o a : List Nat) 
 /-- The search of a scope for argument-dependent lookup at point `p` finds the declarations of the
 name there that are not of types. -/
 theorem fnsIn_decls (log : Log) (p : Nat) (s : ScopeId) (n : String) :
-    (classifyAt log p [] (.fnsIn s) n).decls = (answer (upTo log p) (.names s n)).filterMap fun q =>
-      match q.2 with | .decl _ _ .nonType => some q.1 | _ => none := by
+    (classifyAt log p [] (.fnsIn s) n).decls = dedupIds ((answer (upTo log p) (.names s n)).filterMap fun q =>
+      match q.2 with
+      | .decl _ _ .nonType => some q.1
+      | .usingDecl _ _ .nonType t => some t
+      | _ => none) := by
   simp only [classifyAt, classify, Ctx.qctx, State.at, classifyQ, ask, bind, Query.bind, pure, run, State.answer]
-  generalize List.filterMap _ _ = ds
+  generalize dedupIds _ = ds
   cases ds <;> rfl
 
 /-- [I] of MODEL.md 14 as a theorem: when ordinary lookup found the functions of the call in the
@@ -150,7 +187,8 @@ associated namespace is the one of scope `s`, argument-dependent lookup, which s
 same point, adds no candidate: the candidates are ordinary lookup's. -/
 theorem candidates_ordinary (funs : List (String × Elab.FunSig)) (log : Log) (p : Nat) (s : ScopeId)
     (n : String) (f : Found) (h : declOf (answer (upTo log p) (.names s n)) .all = some f)
-    (hk : f.kind.isType = false) (nss : List ScopeId) (hs : ∀ t ∈ nss, t = s) :
+    (hk : f.kind.isType = false) (hone : OneKind (answer (upTo log p) (.names s n)))
+    (nss : List ScopeId) (hs : ∀ t ∈ nss, t = s) :
     Elab.callCandidates funs (f.decls.map (·.val) ++
       Adl.found (fun sc => (classifyAt log p [] (.fnsIn sc) n).decls.map (·.val)) nss) =
     Elab.callCandidates funs (f.decls.map (·.val)) := by
@@ -161,6 +199,6 @@ theorem candidates_ordinary (funs : List (String × Elab.FunSig)) (log : Log) (p
   obtain ⟨i, hi, rfl⟩ := List.mem_map.mp hxt
   refine List.mem_map.mpr ⟨i, ?_, rfl⟩
   rw [fnsIn_decls] at hi
-  exact fnsIn_sub _ f h hk i hi
+  exact fnsIn_sub _ f h hk hone i hi
 
 end AdlProps

@@ -1058,7 +1058,138 @@ struct Sema {
   bool ambiguousRef(u32 ref) const {
     if (ref == NONE) return false;
     const Ref& r = ast.refs[ref];
-    return r.naming.v == NONE && r.n > 1 && anyEntity(ref);
+    return r.naming.v == NONE && r.n > 1 && anyEntity(ref) && !oneEntity(&ast.ids[r.from], r.n);
+  }
+  // What a declaration of a name that declares neither a type nor a namespace denotes, as far as
+  // [basic.scope.scope]/6 compares the declarations of one name: a variable (a parameter included),
+  // a function with its parameter-type-list, or an enumerator of an enumeration, which the name and
+  // the enumeration identify ([dcl.enum]/2: the enumerators of one enumeration have distinct names).
+  // Mirrors Denot in Elab.lean.
+  struct Denot {
+    enum K : u8 { Var, Fn, Enumr } k = Var;
+    lookup::VarId var{};
+    lookup::FunId fn{};
+    const Vec<TypeId>* params = nullptr;
+    TypeId ty = 0;
+    static Denot ofVar(lookup::VarId v) { Denot d; d.var = v; return d; }
+    static Denot ofFn(lookup::FunId f, const Vec<TypeId>* ps) { Denot d; d.k = Fn; d.fn = f; d.params = ps; return d; }
+    static Denot ofEnumr(TypeId t) { Denot d; d.k = Enumr; d.ty = t; return d; }
+    bool isFn() const { return k == Fn; }
+    // [basic.scope.scope]/6: whether two declarations of one name potentially conflict: they
+    // correspond (/4: two functions only when they have the same parameter-type-list) and denote
+    // different entities (Denot.conflicts).
+    bool conflicts(const Denot& o) const {
+      if (k == Fn && o.k == Fn) {
+        bool same = params->n == o.params->n;
+        for (u32 i = 0; same && i < params->n; i++) same = (*params)[i] == (*o.params)[i];
+        return same && fn != o.fn;
+      }
+      if (k == Var && o.k == Var) return var != o.var || var.v == NONE || o.var.v == NONE;
+      if (k == Enumr && o.k == Enumr) return ty != o.ty;
+      return true;
+    }
+    // Whether two declarations denote one entity: one variable or one enumerator (Denot.same).
+    bool same(const Denot& o) const {
+      if (k == Var && o.k == Var) return var.v != NONE && o.var.v != NONE && var == o.var;
+      if (k == Enumr && o.k == Enumr) return ty == o.ty;
+      return false;
+    }
+  };
+  // What the declaration with event `i` denotes, if it is a variable, a function that is not a member
+  // or an enumerator (Env.denot).
+  bool denot(u32 i, Denot& out) const {
+    if (const VarInfo* v = entity(i)) {
+      if (v->isType) return false;
+      out = v->isEnumerator ? Denot::ofEnumr(v->ty) : Denot::ofVar(v->var);
+      return true;
+    }
+    for (u32 f = 0; f < funs.n; f++)
+      for (u32 k = 0; k < funs[f].ids.n; k++)
+        if (funs[f].ids[k] == i) {
+          out = Denot::ofFn(funs[f].fn, &funs[f].params);
+          return true;
+        }
+    return false;
+  }
+  // Whether the declarations of events `ds` all denote one variable or one enumerator
+  // ([basic.lookup.general]/1: then they are not ambiguous), as when a using-declarator names a
+  // declaration that another search finds too (Env.oneEntity).
+  bool oneEntity(const u32* ds, u32 n) const {
+    Denot a;
+    if (n == 0 || !denot(ds[0], a)) return false;
+    for (u32 i = 1; i < n; i++) {
+      Denot b;
+      if (!denot(ds[i], b) || !a.same(b)) return false;
+    }
+    return true;
+  }
+  // Whether a declaration that denotes `d` potentially conflicts with one a using-declaration of its
+  // scope names, of the events `via` of the lookup `ref` ([namespace.udecl]/10: each is reachable from
+  // the other) (Env.usingConflicts).
+  bool usingConflicts(u32 ref, const Denot& d) const {
+    if (ref == NONE) return false;
+    const Ref& r = ast.refs[ref];
+    for (u32 i = 0; i < r.viaN; i++) {
+      Denot b;
+      if (denot(ast.ids[r.viaFrom + i], b) && b.conflicts(d)) return true;
+    }
+    return false;
+  }
+  bool usingConflictErr(Str n) {
+    char m[300];
+    lookup::usingConflictMessage(m, sizeof m, n);
+    return err(m);
+  }
+  // A using-declarator at namespace or block scope ([namespace.udecl]), whose declarations the parser
+  // bound its name to: what only semantic analysis can tell of them. /7: through a class, it names
+  // only enumerators; [basic.lookup.general]/1: the declarations found are an overload set or one
+  // entity; /10: a declaration it names that is neither of a type nor of a namespace potentially
+  // conflicts neither with a declaration of the scope it inhabits (not a parameter, which it does not
+  // correspond to, [basic.scope.scope]/4, [basic.scope.block]/2; MODEL.md 14 [I]) nor, unless both
+  // are functions, with one an earlier using-declaration of the scope names (the parser compares the
+  // others by their kinds). It introduces no entity (MODEL.md 3): the declarations it names keep
+  // theirs. Mirrors Env.usingDecl.
+  bool usingDecl(const UsingDecl& u) {
+    char m[300];
+    if (u.member.v != NONE)
+      for (u32 i = 0; i < u.namedN; i++) {
+        const VarInfo* v = entity(ast.ids[u.namedFrom + i]);
+        if (!v || !v->isEnumerator) {
+          lookup::usingMemberMessage(m, sizeof m, u.name);
+          return err(m);
+        }
+      }
+    if (ambiguousRef(u.found)) return ambiguousRefErr(u.name);
+    const Ref& prior = ast.refs[u.prior];
+    Vec<Denot> named;
+    for (u32 i = 0; i < u.namedN; i++) {
+      Denot a;
+      if (denot(ast.ids[u.namedFrom + i], a)) named.push(a);
+    }
+    bool withDirect = false, withEarlier = false;
+    for (u32 i = 0; i < named.n && !withDirect; i++)
+      for (u32 j = 0; !prior.parent && j < prior.n && !withDirect; j++) {
+        Denot b;
+        withDirect = denot(ast.ids[prior.from + j], b) && named[i].conflicts(b);
+      }
+    for (u32 i = 0; i < named.n && !withDirect && !withEarlier; i++)
+      for (u32 j = 0; j < prior.viaN && !withEarlier; j++) {
+        u32 e = ast.ids[prior.viaFrom + j];
+        bool mine = false;
+        for (u32 k = 0; k < u.namedN && !mine; k++) mine = ast.ids[u.namedFrom + k] == e;
+        Denot b;
+        withEarlier = !mine && denot(e, b) && named[i].conflicts(b) && !(named[i].isFn() && b.isFn());
+      }
+    free(named.p);
+    if (withDirect) {
+      lookup::usingNamesConflictMessage(m, sizeof m, u.name);
+      return err(m);
+    }
+    if (withEarlier) {
+      lookup::usingPairConflictMessage(m, sizeof m, u.name);
+      return err(m);
+    }
+    return true;
   }
   bool ambiguousRefErr(Str n) {
     char m[300];
@@ -4732,12 +4863,23 @@ struct Sema {
       prog.layouts.enums.push(Layouts::EnumBase{d.id, info.underlying});
       // [basic.scope.scope]/4: a declaration conflicts with a variable, an enumerator or an
       // enumeration's name that the innermost lookup found before it
+      TypeId ety = types.enumT(d.id);
+      // /5: after the closing brace each enumerator has the type of its enumeration, for a
+      // using-declarator that names it through the enumeration ([namespace.udecl]/1), by its
+      // declaration in the enumeration's scope
+      for (u32 k = 0; k < info.es.n && k < d.n; k++) {
+        VarInfo v{info.es[k].name, lookup::VarId{}, true, ety, false, scope};
+        v.isEnumerator = true;
+        v.value = info.es[k].v;
+        bind(ast.ids[d.idsFrom + k], v);
+      }
       auto bindNew = [&](u32 id, u32 prior, VarInfo v) {
         if (anyEntity(prior)) return err("redeclaration of a name");
+        // [namespace.udecl]/10
+        if (v.isEnumerator && usingConflicts(prior, Denot::ofEnumr(v.ty))) return usingConflictErr(v.name);
         bind(id, v);
         return true;
       };
-      TypeId ety = types.enumT(d.id);
       if (d.name.n > 0) {
         VarInfo v{d.name, lookup::VarId{}, false, ety, false, scope};
         v.isType = true;
@@ -6865,6 +7007,8 @@ struct Sema {
     }
     if (conflicts) return err("redeclaration of a name");
     id = declareVar(key);
+    // [namespace.udecl]/10
+    if (usingConflicts(prior, Denot::ofVar(id))) return usingConflictErr(name);
     VarInfo v{name, id, c, ty, global, scope};
     v.level = level;
     bind(eid, v);
@@ -8887,6 +9031,11 @@ struct Sema {
       case SKind::ClassFwd:
         out = mkS(TS::Nop);
         return true;
+      case SKind::Using:
+        line = x.line;
+        if (!usingDecl(ast.usings[x.e])) return false;
+        out = mkS(TS::Nop);
+        return true;
       case SKind::FunDecl: {
         // a function declaration at block scope ([dcl.meaning.general]/3)
         const FunDef& f = ast.funs[x.e];
@@ -8923,6 +9072,14 @@ struct Sema {
         // declares the function of that namespace with its key ([basic.link]/8; its language linkage
         // that of an earlier declaration, [dcl.link]/6)
         lookup::FunId fid = declareFun(lookup::Fun::mkFree(f.name, declParams(f.paramsFrom, f.paramsN), false, f.ns));
+        {
+          // [namespace.udecl]/10
+          Vec<TypeId> pts;
+          for (u32 k = 0; k < f.paramsN; k++) pts.push(ast.params[f.paramsFrom + k].ty);
+          bool bad = usingConflicts(f.prior, Denot::ofFn(fid, &pts));
+          free(pts.p);
+          if (bad) return usingConflictErr(f.name);
+        }
         FunSig* old = nullptr;
         for (u32 i = 0; i < funs.n; i++)
           if (funs[i].fn == fid) old = &funs[i];
@@ -9302,6 +9459,10 @@ struct Sema {
       line = td.line;
       // the namespace the declaration inhabits ([basic.scope.namespace]/1)
       nsHere = lk->innermostNs().id.v;
+      if (td.usingD != NONE) {
+        if (!usingDecl(ast.usings[td.usingD])) return false;
+        continue;
+      }
       if (td.enumDef != NONE) {
         if (!elabEnum(ast.enums[td.enumDef])) return false;
         continue;
@@ -9510,6 +9671,17 @@ struct Sema {
         return cLinkVarErr(f.name);
       }
       lookup::FunId fid = declareFun(key);
+      {
+        // [namespace.udecl]/10
+        Vec<TypeId> pts;
+        for (u32 k = 0; k < f.paramsN; k++) pts.push(ast.params[f.paramsFrom + k].ty);
+        bool bad = usingConflicts(f.prior, Denot::ofFn(fid, &pts));
+        free(pts.p);
+        if (bad) {
+          free(ds.p);
+          return usingConflictErr(f.name);
+        }
+      }
       FunSig* old = nullptr;
       u32 others = 0;
       bool otherC = false;

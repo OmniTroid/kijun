@@ -235,6 +235,9 @@ inductive Lookup where
   ([basic.lookup.argdep]/4): every declaration of the name there that does not declare a type,
   whatever kind the latest has, so the functions among them (`Found.decls`; `Adl.lean`). -/
   | fnsIn (s : ScopeId)
+  /-- Qualified name lookup in an enumeration whose scope is `s` ([basic.lookup.qual.general]/3): a search
+  of its scope, for a using-declarator that names an enumerator through its enumeration ([namespace.udecl]/1). -/
+  | inScope (s : ScopeId)
   deriving DecidableEq, Repr
 
 /-- What a query may consult besides the log (MODEL.md 2.3): the scope chain σ, the access
@@ -296,12 +299,33 @@ structure Found where
   functions, decides between an overload set, one entity found twice and an ambiguity
   (`Env.ambiguousRef`). -/
   nsAmbiguous : Bool := false
+  /-- Every declaration the search found, with its kind, latest first, before the classes and
+  enumerations among them are discarded because of other declarations ([basic.lookup.general]/4):
+  the set a using-declarator names, in which "class and enumeration declarations that would be
+  discarded are merely ignored when checking for ambiguity" ([namespace.udecl]/1). -/
+  named : List (EventId × Kind) := []
+  /-- For the lookup of the declarations a new one corresponds to (`innermost`), the declarations
+  named by the using-declarators of the innermost scope, which correspond to no declaration
+  ([basic.scope.scope]/4) but may potentially conflict with it ([namespace.udecl]/10). -/
+  via : List (EventId × Kind) := []
   deriving BEq, Repr
 
 /-- The message for a use of a name whose lookup is ambiguous. -/
 def Found.ambiguityMessage (f : Found) (n : String) : String :=
   if f.nsAmbiguous then s!"'{n}' is ambiguous: lookup finds declarations of it that do not denote one entity ([basic.lookup.general]/1)"
   else s!"'{n}' is ambiguous: base class subobjects declare it differently"
+
+/-- [namespace.udecl]/10: the messages for a declaration that potentially conflicts with one a
+using-declaration of its scope names, and for a using-declarator that names one that potentially
+conflicts with a declaration of its scope or with one an earlier using-declaration there names. -/
+def usingConflictMessage (n : String) : String :=
+  s!"'{n}' is declared in a scope where a using-declaration names a declaration of it that potentially conflicts with this one ([namespace.udecl]/10, [basic.scope.scope]/6)"
+def usingNamesConflictMessage (n : String) : String :=
+  s!"the using-declarator names a declaration of '{n}' that potentially conflicts with a declaration of the scope it inhabits ([namespace.udecl]/10, [basic.scope.scope]/6)"
+def usingPairConflictMessage (n : String) : String :=
+  s!"the using-declarator names a declaration of '{n}' that potentially conflicts with one an earlier using-declaration of the scope names, and they are not both functions ([namespace.udecl]/10)"
+def usingMemberMessage (n : String) : String :=
+  s!"a using-declaration that is not a member-declaration names the class member '{n}', which is not an enumerator ([namespace.udecl]/7)"
 
 /-! ### Lookup sets ([class.member.lookup]/2 to /5) -/
 
@@ -405,15 +429,47 @@ def searchClass (cx : QCtx) (c : ClassId) (n : String) (typeOnly : Bool) : Q (Op
   pure (s.result c)
 
 
-/-- The latest declaration among the events that answer `.names s n` that `w` considers, with the
-lookup set: those of its kind, a type or not ([basic.scope.hiding]/2). -/
-def declOf (evs : Log) (w : Want) : Option Found :=
-  let ds := evs.filterMap fun p => match p.2 with
+/-- Removes the repeated declarations of a list, keeping the first of each. -/
+def dedupDecls : List (EventId × Kind) → List (EventId × Kind)
+  | [] => []
+  | x :: xs => x :: (dedupDecls xs).filter (·.1 != x.1)
+
+/-- The declarations among the events that answer `.names s n` that `w` considers, latest first, each
+with its kind: the declarations of the name in the scope and, if `replace`, for each using-declarator
+binding it there, the declaration it names, which a single search replaces it by
+([basic.lookup.general]/3), each declaration once (`using A::x; using A::x;` name one, and a declaration
+of the scope a using-declarator there names is found once). Without `replace` the using-declarators are
+left out: for the declarations a new declaration corresponds to, which a using-declarator never is
+([basic.scope.scope]/4), and for those nominable in a namespace, which a declaration a using-declarator
+names is not unless the namespace is its target scope ([basic.scope.scope]/7). -/
+def declsOf (evs : Log) (w : Want) (replace : Bool) : List (EventId × Kind) :=
+  dedupDecls (evs.filterMap fun p => match p.2 with
     | .decl _ _ k => if w.ok k then some (p.1, k) else none
-    | _ => none
+    | .usingDecl _ _ k t => if replace && w.ok k then some (t, k) else none
+    | _ => none)
+
+/-- The latest declaration among the events that answer `.names s n` that `w` considers, with the
+lookup set ([basic.lookup.general]/3, /4): the declarations `declsOf` gives, those of types discarded if
+any other is found, so a class or an enumeration is hidden by a variable, a function or an enumerator
+([basic.scope.hiding]/2). [I] /4 discards the declarations of classes and enumerations, not those of
+type aliases; a type alias and a declaration of another kind of its name in one scope correspond and
+potentially conflict (/4, /6), so they are never both found in a program that is not ill-formed.
+Before S26 the lookup set was the declarations of the latest one's kind, a type or not, which is the
+same unless a class or an enumeration is declared after a declaration of another kind of its name in
+one scope, which the parser does not accept ("not in the reference yet"). -/
+def declOf (evs : Log) (w : Want) (replace : Bool := true) : Option Found :=
+  let all := declsOf evs w replace
+  let ds := if all.any (!·.2.isType) then all.filter (!·.2.isType) else all
   match ds with
-  | (i, k) :: _ => some { kind := k, id := some i, decls := (ds.filter (·.2.isType == k.isType)).map (·.1) }
+  | (i, k) :: _ => some { kind := k, id := some i, decls := ds.map (·.1), named := all }
   | [] => none
+
+/-- The declarations named by the using-declarators among the events that answer `.names s n`, latest
+first, each once. -/
+def usingTargets (evs : Log) : List (EventId × Kind) :=
+  dedupDecls (evs.filterMap fun p => match p.2 with
+    | .usingDecl _ _ k t => some (t, k)
+    | _ => none)
 
 /-- A search in one scope ([basic.lookup.general]/3); a class scope has no namespaces among its
 members, so `nested` considers its types. -/
@@ -515,12 +571,13 @@ def unite (fs : List Found) : Option Found :=
   | f :: rest =>
     let decls := dedupIds (fs.flatMap (·.decls))
     if fs.all (·.kind == .nonType) || rest.all (·.kind.sameEntity f.kind) then
-      some { f with decls := decls, id := decls.head? }
+      some { f with decls := decls, id := decls.head?, named := dedupDecls (fs.flatMap (·.named)) }
     else some { kind := .nonType, ambiguous := true, nsAmbiguous := true }
 
-/-- The search of the scope of a namespace ([basic.lookup.general]/3): what `declOf` finds there. -/
-def searchNs (s : ScopeId) (n : String) (w : Want) : Q (Option Found) := do
-  pure (declOf (← ask (.names s n)) w)
+/-- The search of the scope of a namespace ([basic.lookup.general]/3): what `declOf` finds there, its
+using-declarators replaced unless `replace` is false (`nominable`). -/
+def searchNs (s : ScopeId) (n : String) (w : Want) (replace : Bool := true) : Q (Option Found) := do
+  pure (declOf (← ask (.names s n)) w replace)
 
 /-- Unqualified name lookup ([basic.lookup.unqual]/1 to /3): for each scope `S` of the chain, from the
 innermost, the unqualified search of `S`: the search of `S` and those of the namespaces contained by
@@ -552,15 +609,15 @@ def inlineSet : Nat → List ScopeId → List ScopeId → Q (List ScopeId)
 
 /-- The searches of the scopes `xs`, each made once: a scope already searched (`done`) gives its
 earlier result. -/
-def searchAll (n : String) (w : Want) : List ScopeId → List (ScopeId × Option Found) → Q (List (Option Found) × List (ScopeId × Option Found))
+def searchAll (n : String) (w : Want) (replace : Bool) : List ScopeId → List (ScopeId × Option Found) → Q (List (Option Found) × List (ScopeId × Option Found))
   | [], done => pure ([], done)
   | x :: xs, done => do
     let (r, done) ← match done.lookup x with
       | some r => pure (r, done)
       | none => do
-        let r ← searchNs x n w
+        let r ← searchNs x n w replace
         pure (r, done ++ [(x, r)])
-    let (rs, done) ← searchAll n w xs done
+    let (rs, done) ← searchAll n w replace xs done
     pure (r :: rs, done)
 
 /-- The state of a qualified lookup in a namespace: the namespaces in which a qualified lookup has been
@@ -581,7 +638,7 @@ def qualNs (n : String) (w : Want) : Nat → ScopeId → QualState → Q (List F
   | fuel + 1, s, q => do
     let set ← inlineSet 1000 [s] [s]
     let q := { q with roots := q.roots ++ [s] }
-    let (rs, done) ← searchAll n w set q.done
+    let (rs, done) ← searchAll n w true set q.done
     let q := { q with done := done }
     let here := rs.filterMap id
     if !here.isEmpty then pure (here, q)
@@ -597,15 +654,36 @@ where
         let (r, q) ← qualNs n w fuel m q
         qualEach n w fuel ms (acc ++ r, q)
 
-/-- A declaration of `n` in the scope `s` alone, its class's own members for a class scope. -/
-def inScope (s : Scope) (n : String) : Q (Option Found) := do
-  match declOf (← ask (.names s.id n)) .all with
-  | some f => pure (some f)
+/-- A declaration of `n` in the scope `s` alone, its class's own members for a class scope, which a new
+declaration of `n` there would correspond to: the using-declarators that bind `n` there correspond to
+none ([basic.scope.scope]/4), so they are left out; and the declarations they name, which
+[namespace.udecl]/10 checks the new declaration against. -/
+def inScope (s : Scope) (n : String) : Q (Option Found × List (EventId × Kind)) := do
+  let evs ← ask (.names s.id n)
+  let via := usingTargets evs
+  match declOf evs .all false with
+  | some f => pure (some f, via)
   | none =>
     match s.region with
     | .cls c | .complete c => do
-      pure ((← readOwnSet c n).map fun (m, ds) => { kind := m.kind, decl := some c, id := some m.id, decls := ds, naming := some c })
-    | _ => pure none
+      pure ((← readOwnSet c n).map fun (m, ds) => { kind := m.kind, decl := some c, id := some m.id, decls := ds, naming := some c }, via)
+    | _ => pure (none, via)
+
+/-- The scope of the enumeration `e`, which qualified lookup in it searches ([basic.lookup.qual.general]/3):
+the enumeration scope its enum-specifier opens ([basic.scope.enum]/1), the first after the declaration of
+the enumeration's name, which the enum-specifier commits before it ([basic.scope.pdecl]/3); `none` for an
+unnamed enumeration, which no nested-name-specifier names. This holds while an enumeration has one
+declaration of its name, its enum-specifier's (an opaque-enum-declaration is not in the reference yet). -/
+def enumScopeOf (log : Log) (e : EnumId) : Option ScopeId :=
+  let inOrder := log.reverse
+  let isName (ev : Event) : Bool := match ev with
+    | .decl _ _ (.type (.enumT x) false) | .member _ _ _ (.type (.enumT x) false) => x == e
+    | _ => false
+  match inOrder.dropWhile (fun p => !isName p.2) with
+  | _ :: rest => rest.findSome? fun p => match p.2 with
+    | .scope .enm _ => some ⟨p.1.val⟩
+    | _ => none
+  | [] => none
 
 /-- The classification query. -/
 def classifyQ (cx : QCtx) (n : String) : Q Found :=
@@ -617,25 +695,30 @@ def classifyQ (cx : QCtx) (n : String) : Q Found :=
   | .inNs s w => do pure ((unite (← qualNs n w 1000 s {}).1).getD {})
   | .nominable s => do
     let set ← inlineSet 1000 [s] [s]
-    let (rs, _) ← searchAll n .all set []
+    let (rs, _) ← searchAll n .all false set []
     pure ((unite (rs.filterMap id)).getD {})
   | .fnsIn s => do
-    let ds := (← ask (.names s n)).filterMap fun p => match p.2 with
+    -- a search: a using-declarator replaced by the declarations it names ([basic.lookup.general]/3)
+    let ds := dedupIds ((← ask (.names s n)).filterMap fun p => match p.2 with
       | .decl _ _ .nonType => some p.1
-      | _ => none
+      | .usingDecl _ _ .nonType t => some t
+      | _ => none)
     pure (match ds with
       | i :: _ => { kind := .nonType, id := some i, decls := ds }
       | [] => {})
+  | .inScope s => do pure ((← searchNs s n .all).getD {})
   | .innermost =>
     match cx.scopes with
     | s :: rest => do
-      match ← inScope s n with
-      | some f => pure f
-      | none =>
-        -- [basic.scope.block]/2: and the parent scope of a guarded one
-        match s.guard, rest with
-        | true, p :: _ => do pure (((← inScope p n).map ({ · with parent := true })).getD {})
-        | _, _ => pure {}
+      let (here, via) ← inScope s n
+      let f ← match here with
+        | some f => pure f
+        | none =>
+          -- [basic.scope.block]/2: and the parent scope of a guarded one
+          match s.guard, rest with
+          | true, p :: _ => do pure ((((← inScope p n).1).map ({ · with parent := true })).getD {})
+          | _, _ => pure {}
+      pure (if via.isEmpty then f else { f with via := via })
     | [] => pure {}
   | .member c => do
     let recs ← readChain c
@@ -820,6 +903,14 @@ def State.reenter (st : State) (s : Scope) : State := { st with scopes := s :: s
 
 /-- The innermost scope, which `reenter` can enter again. -/
 def State.innermost (st : State) : Scope := st.scopes.headD { id := ⟨0⟩, region := .ns }
+
+/-- A using-declarator inhabiting the innermost scope binds `n` there to the declarations `named`, with
+their kinds, at its locus ([basic.scope.pdecl]/4): one `usingDecl` event for each ([namespace.udecl]/1),
+which a search replaces it by ([basic.lookup.general]/3). -/
+def State.declareUsing (st : State) (n : String) (named : List (EventId × Kind)) : State :=
+  let here := st.innermost.id
+  named.foldl (fun st (x : EventId × Kind) => st.add (.usingDecl here n x.2 x.1)) st
+
 
 /-! ### Classes and enumerations as entities (MODEL.md 3)
 
