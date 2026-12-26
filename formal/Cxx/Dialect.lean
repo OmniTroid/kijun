@@ -728,7 +728,17 @@ def catalogue : List Entry := [
     standard := "A program that declares an entity named `main` with C language linkage, in any namespace, is ill-formed, and the main function shall not be declared with a linkage-specification other than `\"C++\"`: `namespace N { extern \"C\" int main(); }` and `extern \"C\" int main() { }` are ill-formed."
     behavior := "Clang and GCC accept both."
     switch := none
-    clang := .has probed, gcc := .has probed, msvc := .unknown }
+    clang := .has probed, gcc := .has probed, msvc := .unknown  },
+  { id := "using-declaration-later-default-argument", kind := .missing, rules := ["[namespace.udecl]/9", "[dcl.fct.default]/12"]
+    standard := "A using-declarator names the declarations of a function that precede it, and the default arguments a later redeclaration in the namespace adds are considered ([namespace.udecl]/9, note): when an overload set contains a declaration of a function whose host scope is the namespace, the default arguments of every reachable declaration with that host scope are available to the call ([dcl.fct.default]/12, notes). After `namespace N { int f(int a, int b = 2); } using N::f; namespace N { int f(int a = 5, int b); }`, the call `f()` is `N::f(5, 2)`."
+    behavior := "Clang rejects the call, using only the default arguments of the declarations the using-declarator names."
+    switch := none
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown },
+  { id := "using-declarator-parameter-name", kind := .missing, rules := ["[basic.scope.block]/2", "[basic.scope.scope]/4", "[namespace.udecl]/10"]
+    standard := "A using-declarator corresponds to no declaration ([basic.scope.scope]/4), so one in the outermost block of a function body that names `N::x` does not potentially conflict with the parameter `x` ([basic.scope.block]/2), and [namespace.udecl]/10 compares the declarations it names only with those whose host scope is the block, which a parameter's is not: it hides the parameter. [I] Possibly a Core issue: a variable `x` declared there is ill-formed."
+    behavior := "Clang rejects the using-declaration as conflicting with the parameter; GCC accepts it."
+    switch := none
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown }
 ]
 
 /-- The catalogue and the dialects agree: where an entry is modelled and a compiler's
