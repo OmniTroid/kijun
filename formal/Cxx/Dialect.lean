@@ -555,8 +555,8 @@ def catalogue : List Entry := [
     switch := none
     clang := .has probed, gcc := .lacks probed, msvc := .unknown },
   { id := "member-access-in-class-definition", kind := .missing, rules := ["[expr.ref]/5", "[class.member.lookup]/3"]
-    standard := "The class of the object expression of `E.m` or `E->m` shall be complete unless the class member access appears in the definition of that class, a nested class's definition included; there the search from the point finds the members declared before it, so `struct S { int a; static S s; static const int n = sizeof(s.a); };` is well-formed."
-    behavior := "Clang rejects any member access into a class not complete at the point (\"member access into incomplete type\"), also in the definition of that class."
+    standard := "The class of the object expression of `E.m` or `E->m` shall be complete unless the class member access appears in the definition of that class, a nested class's definition included; there the search from the point finds the members declared before it, so `struct S { int a; static S s; static const int n = sizeof(s.a); };` is well-formed, and so are member function calls `s.f()` and `p->f()` there of member functions declared before them."
+    behavior := "Clang rejects any member access into a class not complete at the point (\"member access into incomplete type\"), also in the definition of that class, member function calls included."
     switch := none
     clang := .has probed, gcc := .lacks probed, msvc := .unknown },
   { id := "memptr-union-equal-constant", kind := .nonconforming, rules := ["[expr.eq]/5", "[expr.const.core]/2"]

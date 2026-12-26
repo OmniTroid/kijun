@@ -171,6 +171,10 @@ struct MethodDef {
   // ([class.mem.general]/1, [class.abstract]/2), and with the virt-specifiers `override` and `final`
   // ([class.mem.general]/19); whether it is virtual semantic analysis decides with the class.
   bool virt = false, pure = false, override_ = false, final_ = false;
+  // Its place in the member-specification: the numbers of data members (static ones and unnamed
+  // bit-fields included) and of nested classes and enumerations declared before it, by which
+  // semantic analysis reaches its point of declaration among them (MethodDef.place).
+  u32 place = 0, nplace = 0;
 };
 // class-specifier, [class.pre].
 struct ClassDef {

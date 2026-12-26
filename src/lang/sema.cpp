@@ -820,6 +820,10 @@ struct Sema {
   // The functions the class being completed declares, in the order of its member-specification;
   // a stack, for the classes nested in it.
   Vec<lookup::FunId> classFns;
+  // The records of the member functions of the classes being defined, other than constructors,
+  // destructors and assignment operators, each bound at its point of declaration, with its event in
+  // `id` (Env.recs in Elab.lean).
+  Vec<MethodInfo> recs;
   // The parameter-type-list of a declaration, for its key.
   lookup::Span declParams(u32 from, u32 n) {
     lookup::Span sp{prog.functions.poolTy.n, n};
@@ -979,13 +983,6 @@ struct Sema {
   // of (Env.accessOk, incompleteAccess).
   bool accessOk(ClassId c) const { return classComplete(c) || beingDefined(c); }
   static const char* incompleteAccess() { return "member access into an incomplete class"; }
-  // [expr.ref]/5 for a member function call: in the definition of the class the call is not in the
-  // reference yet, since overload resolution needs what the complete class says of its member
-  // functions (incompleteCall).
-  const char* incompleteCall(ClassId c) const {
-    return beingDefined(c) ? "a call of a member function of a class in its definition is not in the reference yet"
-                           : incompleteAccess();
-  }
   // A class, if it is complete here, with what analysis recorded of it (Env.cls?).
   const ClassInfo* clsOf(TypeId ty) const {
     if (types[ty].kind != TyKind::Class || !classComplete(types[ty].cls)) return nullptr;
@@ -1348,13 +1345,90 @@ struct Sema {
     v.anonIdx = j;
     return v;
   }
-  // The entity of the member function `m` of class `cls`, bound at the class-head (methodEntity).
+  // The entity of the member function `m` of class `cls`, bound at its point of declaration
+  // (methodEntity).
   VarInfo methodEntity(ClassId cls, const MethodDef& m) const {
     VarInfo v{m.name, lookup::VarId{}, false, m.ret, false, scope};
     v.memberOf = cls;
     v.method = true;
     v.owner = cls;
     return v;
+  }
+  // [class.virtual]/2: whether the member function `m` corresponds to the virtual function `v` of a
+  // base class ([basic.scope.scope]/4) and so overrides it; [I] the object parameters, `cv B&` and
+  // `cv D&`, are compared as `same` compares those of two declarations in one class, without their
+  // classes (overridesVirtual in Elab.lean).
+  bool overridesVirtual(lookup::FunId m, const Virtual& v) const {
+    if (v.dtor) return false;
+    lookup::Fun a = prog.functions.v[m.v];
+    a.cls = v.cls;
+    return lookup::same(prog.functions, a, prog.functions.v[v.fn.v]);
+  }
+  // The member function `m` of class `d` at its point of declaration ([basic.scope.pdecl]/1): the
+  // function of its key, decided before any ID naming it is stored (MODEL.md 3), appended to
+  // `classFns`; for one that lookup finds by name, its entity, and the point past its event
+  // ([class.member.lookup]/3); and for one that is not a constructor, a destructor or an assignment
+  // operator, its record in `recs`, virtual if declared `virtual` or if it overrides a virtual
+  // function of a base class ([class.virtual]/1, /2), the base classes being complete. Mirrors
+  // Env.declareMethod in Elab.lean.
+  void declareMethod(const ClassDef& d, const MethodDef& m) {
+    lookup::Fun key = m.ctor   ? lookup::Fun::mkCtor(d.id, declParams(m.paramsFrom, m.paramsN))
+                      : m.dtor ? lookup::Fun::mkDtor(d.id)
+                               : lookup::Fun::mkMethod(d.id, m.name, declParams(m.paramsFrom, m.paramsN), m.c, m.rq, m.isStatic, false);
+    lookup::FunId f = declareFun(key);
+    classFns.push(f);
+    if (m.ctor || m.dtor || m.id == NONE) return;
+    bind(m.id, methodEntity(d.id, m));
+    if (!(m.name == Str("operator="))) {
+      MethodInfo mi{m.name, m.ret, methodParams.n, m.paramsN, m.c, m.access, m.deleted, m.isStatic, m.rq, f, m.id};
+      for (u32 i = 0; i < m.paramsN; i++) methodParams.push(ast.params[m.paramsFrom + i].ty);
+      mi.virt = m.virt;
+      for (u32 b = 0; b < d.nbases && !mi.virt; b++)
+        if (const ClassInfo* bci = classById(d.bases[b]))
+          for (u32 i = 0; i < bci->vN && !mi.virt; i++) mi.virt = overridesVirtual(f, virtuals[bci->vFrom + i]);
+      recs.push(mi);
+    }
+    past(m.id);
+  }
+  // Whether the records of the member functions of the complete class `c`, bound at their points of
+  // declaration, are what the class says of them, but for whether each is pure or `final`
+  // (Env.recordsAre in Elab.lean).
+  bool recordsBound(const ClassInfo& c) const {
+    for (u32 k = 0; k < c.mN; k++) {
+      const MethodInfo& m = methodInfos[c.mFrom + k];
+      if (m.id == NONE) continue;
+      const MethodInfo* r = nullptr;
+      for (u32 i = recs.n; i-- > 0;)
+        if (recs[i].id == m.id) { r = &recs[i]; break; }
+      if (!r || !(r->name == m.name) || r->ret != m.ret || r->paramsN != m.paramsN || r->c != m.c ||
+          r->access != m.access || r->deleted != m.deleted || r->isStatic != m.isStatic || r->rq != m.rq ||
+          r->fn.v != m.fn.v || r->virt != m.virt)
+        return false;
+      for (u32 i = 0; i < m.paramsN; i++)
+        if (methodParams[r->paramsFrom + i] != methodParams[m.paramsFrom + i]) return false;
+    }
+    return true;
+  }
+  // The candidate functions of a call of a member function of class `cls` whose lookup set holds the
+  // declarations `set` ([over.call.func]/2, /3, [over.match.funcs.general]/1), in declaration order:
+  // those of a complete class as it says of them, those of a class being defined the records bound at
+  // their points of declaration ([expr.ref]/5, [class.member.lookup]/3). False if the class is
+  // neither (Env.candidates in Elab.lean).
+  bool candidates(ClassId cls, const u32* set, u32 setN, Vec<MethodInfo>& ms) const {
+    auto in = [&](u32 id) {
+      for (u32 i = 0; i < setN; i++)
+        if (set[i] == id) return true;
+      return false;
+    };
+    if (const ClassInfo* ci = classById(cls)) {
+      for (u32 k = 0; k < ci->mN; k++)
+        if (in(methodInfos[ci->mFrom + k].id)) ms.push(methodInfos[ci->mFrom + k]);
+      return true;
+    }
+    if (!beingDefined(cls)) return false;
+    for (u32 i = 0; i < recs.n; i++)
+      if (in(recs[i].id)) ms.push(recs[i]);
+    return true;
   }
   // Whether the entities of the members of class `d` bound to the events that declare them are what
   // the complete class `c` says of them ([class.member.lookup]/3): its data members and the members
@@ -2916,21 +2990,14 @@ struct Sema {
     return true;
   }
 
-  // [over.call.func]/2, /3: overload resolution among the member functions of class `ci` whose
-  // declarations are in `set` (its `setN` events), the lookup set ([class.member.lookup]) of the
+  // [over.call.func]/2, /3: overload resolution among the candidates `ms` (candidates), the member
+  // functions of class `cls` whose declarations are in the lookup set ([class.member.lookup]) of the
   // name in the designating class `desig` ([over.match.funcs.general]/1), for the arguments and
   // the implied object argument `obj`, an expression of class `oc` (null: a contrived object).
   // `pre`: the object expression of a member access, evaluated also for a static member function
-  // ([class.static.general]/1). Mirrors memberCall in Elab.lean.
-  bool memberCall(const ClassInfo& ci, ClassId desig, const u32* set, u32 setN, const R* obj, ClassId oc, bool pre, bool qualified,
+  // ([class.static.general]/1). Frees `ms`. Mirrors memberCall in Elab.lean.
+  bool memberCall(ClassId cls, Vec<MethodInfo>& ms, ClassId desig, const R* obj, ClassId oc, bool pre, bool qualified,
                   u32 argsFrom, u32 argsN, R& out) {
-    Vec<u32> ms;
-    for (u32 k = 0; k < ci.mN; k++)
-      for (u32 i = 0; i < setN; i++)
-        if (methodInfos[ci.mFrom + k].id == set[i]) {
-          ms.push(ci.mFrom + k);
-          break;
-        }
     Vec<R> rs;
     Vec<u32> ks;
     Vec<overload::Ics> icss;
@@ -2953,19 +3020,19 @@ struct Sema {
     // [over.match.funcs.general]/4: the implicit object parameter of a static member function, and
     // the contrived object argument, match any object ([over.best.ics.general]/8)
     overload::Ics anyObj;
-    anyObj.s.src = types.classT(ci.id);
+    anyObj.s.src = types.classT(cls);
     anyObj.s.anyObject = true;
     auto objIcs = [&](const MethodInfo& m, overload::Ics& o) {
       if (m.isStatic || !obj) {
         o = anyObj;
         return true;
       }
-      return icsObject(ci.id, m.c, m.rq, *obj, o);
+      return icsObject(cls, m.c, m.rq, *obj, o);
     };
     // [over.match.viable]/2: as many parameters as arguments (no default arguments for member
     // functions in the subset); /4: an implicit conversion sequence for each argument
     for (u32 k = 0; k < ms.n; k++) {
-      const MethodInfo m = methodInfos[ms[k]];
+      const MethodInfo m = ms[k];
       if (m.paramsN != argsN) continue;
       u32 from = icss.n;
       overload::Ics o;
@@ -2990,10 +3057,14 @@ struct Sema {
     if (ch.kind == Choice::Ambiguous) return done(err("the call is ambiguous"));   // [over.match.best.general]/3
     if (ch.kind == Choice::None) {
       if (ms.n > 1) return done(err("no member function of the name is viable for the arguments"));   // [over.match.viable]
-      const MethodInfo m = methodInfos[ms[0]];
+      const MethodInfo m = ms[0];
       if (argsN != m.paramsN) return done(err("wrong number of arguments"));
       overload::Ics o;
       if (!objIcs(m, o)) {
+        // [dcl.init.ref]/4, [conv.ptr]/3: an object of a class not complete here, in its definition,
+        // does not convert to its base class
+        if (isClass(obj->ty) && types[obj->ty].cls != cls && !classById(types[obj->ty].cls))
+          return done(err("the object expression does not convert to the base class that declares the member function, its class being incomplete here"));
         if (obj->c && !m.c) return done(err("a non-const member function is called for a const object"));
         return done(err("the ref-qualifier of the member function does not admit this object expression"));
       }
@@ -3004,9 +3075,9 @@ struct Sema {
       }
       return done(err("no implicit conversion sequence converts the arguments"));
     }
-    const MethodInfo m = methodInfos[ms[ch.k]];
+    const MethodInfo m = ms[ch.k];
     // the access of the selected function ([class.access.general]/4, [class.access.base]/5, /6)
-    if (!memberOk(ci.id, m.access, desig, m.isStatic || !obj ? ClassId{} : oc)) return done(err("the member is private or protected"));
+    if (!memberOk(cls, m.access, desig, m.isStatic || !obj ? ClassId{} : oc)) return done(err("the member is private or protected"));
     if (m.deleted) return done(err("the member function is deleted"));   // [dcl.fct.def.delete]/2
     // [expr.call]/15: a prvalue result has a complete type
     if (isClass(m.ret) && !complete(m.ret)) return done(err("the function returns an incomplete class type"));
@@ -3053,11 +3124,11 @@ struct Sema {
     // object's class, to the member function's class, an unambiguous base of it
     BasePath p1, p2;
     if (!pathOf(oc, desig, p1)) return done(err("the class the member is named in is an ambiguous base class of the object's class"));
-    if (!pathOf(desig, ci.id, p2)) return done(err("the member is a member of an ambiguous base class of the class it is named in"));
+    if (!pathOf(desig, cls, p2)) return done(err("the member is a member of an ambiguous base class of the class it is named in"));
     oe = toBase(desig, p2, toBase(oc, p1, oe));
     if (!args()) return done(false);
     u32 e = un(TK::MCall, oe);
-    prog.exprs[e].cls = ci.id;
+    prog.exprs[e].cls = cls;
     prog.exprs[e].fn = m.fn;
     prog.exprs[e].argsFrom = prog.args.n;
     prog.exprs[e].argsN = vs.n;
@@ -3078,18 +3149,21 @@ struct Sema {
   bool accessCall(R obj, Str n, u32 argsFrom, u32 argsN, R& out, ClassId desig = ClassId{}) {
     bool qualified = desig.v != NONE;
     if (!isClass(obj.ty)) return err("the operand of '.' or '->' does not have class type");
-    if (!clsOf(obj.ty)) return err(incompleteCall(types[obj.ty].cls));  // [expr.ref]/5
+    // [expr.ref]/5: the class is complete, or the call appears in its definition
+    if (!accessOk(types[obj.ty].cls)) return err(incompleteAccess());
     ClassId id = types[obj.ty].cls;
     if (desig.v == NONE) desig = id;
     if (!reaches(id, desig)) return err("the name is not a member of the object's class");
     MemberFound mf;
     bool found;
     if (!memberLookup(desig, n, mf, found)) return false;
-    if (!found) return err("no member of that name");
-    const ClassInfo* ci = classById(mf.decl);
-    if (!ci) return err("no member of that name");
-    const ClassInfo c = *ci;
-    return memberCall(c, desig, foundIds.p + mf.setFrom, mf.setN, &obj, id, true, qualified, argsFrom, argsN, out);
+    if (!found) return err(noMember(desig));
+    Vec<MethodInfo> ms;
+    if (!candidates(mf.decl, foundIds.p + mf.setFrom, mf.setN, ms)) {
+      free(ms.p);
+      return err("no member of that name");
+    }
+    return memberCall(mf.decl, ms, desig, &obj, id, true, qualified, argsFrom, argsN, out);
   }
 
   // An expression ([expr]). A prvalue of class type, where it is evaluated, initializes an object
@@ -3404,6 +3478,10 @@ struct Sema {
           // [over.match.oper]/2, [over.assign]: for an operand of class type `x = y` is
           // `x.operator=(y)`, and there is no compound assignment operator in the subset
           if (!(x.op == Str("="))) return err("invalid operands to a compound assignment");
+          // [over.match.oper]/3: in the definition of the class, a class currently being defined, the
+          // member candidates are those a search in its scope finds; assignment operators have no
+          // records before the closing brace (MODEL.md 14, [I])
+          if (beingDefined(types[l.ty].cls)) return err("an assignment to an object of a class in its definition is not in the reference yet");
           const ClassInfo* found = clsOf(l.ty);
           if (!found) return err("the class is incomplete here");
           const ClassInfo c = *found;
@@ -3676,21 +3754,34 @@ struct Sema {
             msetN = mf.setN;
           }
         } else if (f.kind == EKind::MemberName && beingDefined(types[f.ty].cls)) {
-          // [expr.ref]/5: `C::f()` in the definition of `C` is not in the reference yet (incompleteCall)
+          // `C::f()` in the definition of `C` ([expr.ref]/5): the search from the point finds the
+          // members declared before it ([class.member.lookup]/3), and one whose result differs from
+          // the complete class's is diagnosed (/6, memberLookup)
           MemberFound mf;
-          if (lookupMember(types[f.ty].cls, f.member, mf) && mf.method()) return err(incompleteCall(types[f.ty].cls));
+          bool found;
+          if (!memberLookup(types[f.ty].cls, f.member, mf, found)) return false;
+          if (!found) return err(noMember(types[f.ty].cls));
+          if (mf.method()) {
+            mcls = mf.decl;
+            mdesig = types[f.ty].cls;
+            mset = foundIds.p + mf.setFrom;
+            msetN = mf.setN;
+          }
         }
         if (mcls.v != NONE) {
-          const ClassInfo* mc = classById(mcls);
-          if (!mc) return err(incompleteCall(mcls));  // [expr.ref]/5
-          const ClassInfo c = *mc;
+          Vec<MethodInfo> ms;
+          if (!candidates(mcls, mset, msetN, ms)) {
+            free(ms.p);
+            return err(incompleteAccess());  // [expr.ref]/5
+          }
           // [over.call.func]/3: the implied object argument is (*this) where the current class is the
-          // designating class or derived from it, else a contrived object
+          // designating class or derived from it, else a contrived object (in the member-specification
+          // outside a complete-class context there is no `this`, [expr.prim.this]/4, /6)
           if (hasThis && reaches(thisCls, mdesig)) {
             R self = thisObject();
-            return memberCall(c, mdesig, mset, msetN, &self, thisCls, false, f.kind == EKind::MemberName, x.argsFrom, x.argsN, out);
+            return memberCall(mcls, ms, mdesig, &self, thisCls, false, f.kind == EKind::MemberName, x.argsFrom, x.argsN, out);
           }
-          return memberCall(c, mdesig, mset, msetN, nullptr, ClassId{}, false, f.kind == EKind::MemberName, x.argsFrom, x.argsN, out);
+          return memberCall(mcls, ms, mdesig, nullptr, ClassId{}, false, f.kind == EKind::MemberName, x.argsFrom, x.argsN, out);
         }
         if (f.kind == EKind::Member) {
           R obj;
@@ -4308,10 +4399,17 @@ struct Sema {
     lookup::VarId savedIncomplete = incomplete;
     scope++;
     access.push(d.id);
-    u32 total = d.n + d.staticsN + d.unnamedN, ni = 0, mi = 0, si = 0, ui = 0;
+    u32 total = d.n + d.staticsN + d.unnamedN, ni = 0, mi = 0, si = 0, ui = 0, fi = 0;
     bool good = true;
+    // the member functions declared before the next item, after `k` data members and `n` nested
+    // definitions (MethodDef.place), at their points of declaration ([basic.scope.pdecl]/1)
+    auto reach = [&](u32 k, u32 n) {
+      while (fi < d.methodsN && ast.methods[d.methodsFrom + fi].place <= k && ast.methods[d.methodsFrom + fi].nplace <= n)
+        declareMethod(d, ast.methods[d.methodsFrom + fi++]);
+    };
     for (u32 k = 0; good; k++) {
       while (good && ni < d.nestedN && ast.nested[d.nestedFrom + ni].pos <= k) {
+        reach(k, ni);
         const NestedDef nd = ast.nested[d.nestedFrom + ni++];
         if (nd.isClass) {
           good = elabClass(ast.classes[nd.index], fuel - 1);
@@ -4339,6 +4437,7 @@ struct Sema {
         }
       }
       if (!good || k == total) break;
+      reach(k, ni);
       bool named = mi < d.n && ast.members[d.from + mi].order == k;
       bool unnamed = !named && ui < d.unnamedN && ast.members[d.unnamedFrom + ui].order == k;
       bool isStatic = !named && !unnamed;
@@ -4441,6 +4540,7 @@ struct Sema {
         bind(m.id, staticEntity(sts[sts.n - 1], d.id));
       }
     }
+    if (good) reach(NONE, NONE);
     popScope(savedScope);
     access.n = savedAccess;
     incomplete = savedIncomplete;
@@ -4535,9 +4635,11 @@ struct Sema {
     // (View), precedes the point ([class.derived.general]/2)
     if (lk) past(lk->definitionOf(d.id).v);
     // a name in the member-specification denotes a member declared before it
-    // ([class.member.lookup]/3), its member functions among them
-    for (u32 k = 0; k < d.methodsN; k++) bind(ast.methods[d.methodsFrom + k].id, methodEntity(d.id, ast.methods[d.methodsFrom + k]));
-    // the base class stays known until the class is complete
+    // ([class.member.lookup]/3), its member functions among them, each declared at its point of
+    // declaration among the members (declareMethod); [basic.link]/8: each member function the class
+    // declares is a function of the table, decided from its key there, before any ID naming it is
+    // stored (MODEL.md 3), in declaration order; the implicitly declared ones follow (below)
+    u32 fnsFrom = classFns.n;
     bool itemsOk = elabItems(d, sts, ens, fields, fuel);
     if (!itemsOk) {
       free(sts.p);
@@ -4595,17 +4697,6 @@ struct Sema {
     u32 sN = sts.n;
     free(sts.p);
     free(ens.p);
-    // [basic.link]/8: each member function the class declares is a function of the table, decided
-    // from its key before any ID naming it is stored (MODEL.md 3), in declaration order; the
-    // implicitly declared ones follow (below)
-    u32 fnsFrom = classFns.n;
-    for (u32 k = 0; k < d.methodsN; k++) {
-      const MethodDef& m = ast.methods[d.methodsFrom + k];
-      lookup::Fun key = m.ctor   ? lookup::Fun::mkCtor(d.id, declParams(m.paramsFrom, m.paramsN))
-                        : m.dtor ? lookup::Fun::mkDtor(d.id)
-                                 : lookup::Fun::mkMethod(d.id, m.name, declParams(m.paramsFrom, m.paramsN), m.c, m.rq, m.isStatic, false);
-      classFns.push(declareFun(key));
-    }
     // member functions: [class.mem.general]/8, a member is not declared twice;
     // [basic.scope.scope]/6, a function does not share its name with a data member;
     // [basic.scope.scope]/3, /4: two member functions of one name with the same parameter-type-list
@@ -4679,16 +4770,9 @@ struct Sema {
     auto below = [&](const BasePath& a, const BasePath& b) {
       return subBelow(types, prog.layouts, mlen, vbaseOrder, d.bases, d.nbases, a, b);
     };
-    // [class.virtual]/2: a member function that corresponds to a virtual function `v` of a base class
-    // ([basic.scope.scope]/4) overrides it, whether or not `v` is visible (/3); [I] the object
-    // parameters, `cv B&` and `cv D&`, are compared as `same` compares those of two declarations in
-    // one class, without their classes
-    auto corresponds = [&](lookup::FunId m, const Virtual& v) {
-      if (v.dtor) return false;
-      lookup::Fun a = prog.functions.v[m.v];
-      a.cls = v.cls;
-      return lookup::same(prog.functions, a, prog.functions.v[v.fn.v]);
-    };
+    // [class.virtual]/2: a member function that corresponds to a virtual function of a base class
+    // overrides it (overridesVirtual)
+    auto corresponds = [&](lookup::FunId m, const Virtual& v) { return overridesVirtual(m, v); };
     // /8: the return type of an overrider is the overridden function's, or covariant with it: pointers
     // or lvalue references to classes, the overridden function's class the overrider's or an
     // unambiguous base class of it accessible in the overrider's class, no more cv-qualified than
@@ -5713,6 +5797,9 @@ struct Sema {
     // from their points of declaration, and those are what the complete class says of them
     past(d.done);
     if (!entitiesBound(ci, d)) return err("internal: a member's entity differs from what the complete class says of it");
+    // the records of its member functions, bound at their points of declaration, are what the
+    // complete class says of them
+    if (!recordsBound(ci)) return err("internal: a member function's record differs from what the complete class says of it");
     // a copy constructor that is not trivial and not deleted, implicitly declared or defaulted,
     // copies member by member ([class.copy.ctor]/15): each such function has a definition of its own
     const ClassInfo c = *classById(d.id);

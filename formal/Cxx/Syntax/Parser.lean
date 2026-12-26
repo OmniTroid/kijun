@@ -1168,7 +1168,8 @@ def memberDeclarators (st : State) (cid : Lookup.ClassId) (fuel : Nat) (c : Bool
         else (false, false, ts)
       let m : MethodDef := { name := n, ret := t, params := ps, const := cq, access := acc, body := none, line := line,
                              deleted := del, defaulted := dft, static := stc, refQual := rq, id := some st.len,
-                             virt := virt, pure := isPure, override := ovr, final := fin }
+                             virt := virt, pure := isPure, override := ovr, final := fin,
+                             place := (out.data.length, out.nested.length) }
       let st := st.declareMember cid acc n .nonType
       if isPunct "{" ts then
         -- function-definition: a member-declaration of its own ([class.mem.general]/1)
@@ -1402,7 +1403,8 @@ def memberSpec (st : State) (cls : String) (cid : Lookup.ClassId) (fuel : Nat) (
         let line := lineOf ts'
         let ((ps, st, psc), ts) ← paramClause st false (ts'.drop 2)
         let m : MethodDef := { name := cls, ret := .basic .void, params := ps, const := false, access := acc,
-                               body := none, line := line, ctor := true, explicit := explicit }
+                               body := none, line := line, ctor := true, explicit := explicit,
+                               place := (out.data.length, out.nested.length) }
         if isPunct "=" ts && isKw "default" (ts.drop 1) then do
           let (_, ts) ← expect ";" (ts.drop 2)
           memberSpec st cls cid fuel acc { out with methods := ({ m with defaulted := true }, none) :: out.methods } ts
@@ -1431,7 +1433,8 @@ def memberSpec (st : State) (cls : String) (cid : Lookup.ClassId) (fuel : Nat) (
           let (isPure, ts) ← pureSpecifier ts
           if isPure && isPunct "{" ts then fail ts "a function declaration with both a pure-specifier and a definition" else
           let m : MethodDef := { name := "~" ++ cls, ret := .basic .void, params := [], const := false, access := acc,
-                                 body := none, line := l, dtor := true, virt := virt, pure := isPure, override := ovr, final := fin }
+                                 body := none, line := l, dtor := true, virt := virt, pure := isPure, override := ovr, final := fin,
+                                 place := (out.data.length, out.nested.length) }
           if isPunct "=" ts && isKw "default" (ts.drop 1) then do
             let (_, ts) ← expect ";" (ts.drop 2)
             memberSpec st cls cid fuel acc { out with methods := ({ m with defaulted := true }, none) :: out.methods } ts

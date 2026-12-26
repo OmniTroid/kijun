@@ -536,6 +536,7 @@ structure MethodInfo where
   virt : Bool := false
   pure : Bool := false
   final : Bool := false
+  deriving DecidableEq
 
 /-- A virtual function of a class or of one of its base classes ([class.virtual]/1), with what
 overriding asks of its declaration (/2, /4, /7, /8, /17), and its final overrider in the class whose
@@ -815,6 +816,11 @@ structure Env where
   /-- The entities the declarations of the log declare, by the IDs of their events, latest first:
   a name is bound to the declarations its lookup found (`Ref`, MODEL.md 14). -/
   decls : List (Nat × VarInfo) := []
+  /-- The records of the member functions of the classes being defined, other than constructors,
+  destructors and assignment operators, by the events that declare them, latest first: each bound
+  at its point of declaration ([basic.scope.pdecl]/1), so a call in the member-specification of its
+  class has its candidates before the class is complete (`Env.candidates`, MODEL.md 14). -/
+  recs : List (Nat × MethodInfo) := []
   /-- The event log at the end of the top-level declaration being analyzed, and the point in it
   analysis has reached (MODEL.md 2.1), at which completeness is asked (`Lookup.isComplete`). -/
   log : Lookup.Log := []
@@ -1013,12 +1019,18 @@ in it is part of. Whether the access may be made, and the message if not. -/
 def Env.accessOk (env : Env) (id : ClassId) : Bool := (env.cls? id).isSome || env.beingDefined id
 def incompleteAccess : String := "member access into an incomplete class"
 
-/-- [expr.ref]/5 for a member function call `E.f()`: the class is complete, or the call appears in
-its definition, where the call is not in the reference yet: overload resolution among its member
-functions needs what the complete class says of them (`ClassInfo.methods`). -/
-def incompleteCall (env : Env) (id : ClassId) : String :=
-  if env.beingDefined id then "a call of a member function of a class in its definition is not in the reference yet"
-  else incompleteAccess
+/-- The candidate functions of a call of a member function of class `cls` whose lookup set holds the
+declarations `set` ([over.call.func]/2, /3, [over.match.funcs.general]/1): its member functions whose
+declarations are in the set, in declaration order. Those of a complete class are what the class says
+of them (`ClassInfo.methods`); in the definition of a class being defined ([expr.ref]/5), they are the
+records bound at their points of declaration (`Env.recs`), those the search from the point finds
+being declared before it ([class.member.lookup]/3). `none` if the class is neither. -/
+def Env.candidates (env : Env) (cls : ClassId) (set : List Nat) : Option (List MethodInfo) :=
+  match env.cls? cls with
+  | some ci => some (ci.methods.filter fun m => m.id.any set.contains)
+  | none =>
+    if env.beingDefined cls then some ((env.recs.reverse.filter fun (i, _) => set.contains i).map (·.2))
+    else none
 
 /-- The classes and the point of use as the access rules see them ([class.access.base]): the base
 classes the log's `define` events before the point give (`Lookup.viewAt`), and `R` occurring in a
@@ -2999,6 +3011,11 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
         -- [over.match.oper]/2, [over.assign]: for an operand of class type `x = y` is
         -- `x.operator=(y)`, and there is no compound assignment operator in the subset
         if op != "=" then return ← err env s!"invalid operands to '{op}'"
+        -- [over.match.oper]/3: in the definition of the class, a class currently being defined, the
+        -- member candidates are those a search in its scope finds; assignment operators have no
+        -- records before the closing brace (MODEL.md 14, [I])
+        if env.beingDefined id then
+          return ← err env "an assignment to an object of a class in its definition is not in the reference yet"
         let some ci := env.cls? id | return ← err env "the class is incomplete here"
         let arg : Arg ← match b with
           | .braced cs =>
@@ -3170,43 +3187,43 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
       | .ptr c pt, .ptrAdd et false p i _ =>
         pure { e := .deref (.index et intFirst p i), ty := pt, cat := cat, const := c }
       | _, _ => err env "subscript requires a pointer or array and an integer"
-    | .call f args =>
+    | .call f args => do
       -- [expr.prim.id.general]/2: a member function named without an object expression, where
       -- the current class is the designating class or derived from it, is called for (*this);
       -- the class that declares it, the designating class, its name, and the lookup set
-      let member? : Option (ClassId × ClassId × String × List Nat) := match f with
-        | .ident n r => (env.bound r).bind fun v =>
-            if v.method then v.memberOf.map fun c => (c, (v.via.map (·.1)).getD c, n, r.decls) else none
+      let member? ← (match f with
+        | .ident n r => pure ((env.bound r).bind fun v =>
+            if v.method then v.memberOf.map fun c => (c, (v.via.map (·.1)).getD c, n, r.decls) else none)
         | .memberName id m _ =>
-          match env.cls? id, env.lookupMember id m with
-          | some _, some mf => if mf.ent.any (·.method) then some (mf.decl, id, m, mf.found.decls.map (·.val)) else none
-          | _, _ => none
-        | _ => none
-      -- [expr.ref]/5: `C::f()` in the definition of `C` is not in the reference yet (`incompleteCall`)
-      let callInDef : Option ClassId := match f with
-        | .memberName id m _ =>
-          if env.beingDefined id && (env.lookupMember id m).any (·.ent.any (·.method)) then some id else none
-        | _ => none
-      if let some id := callInDef then err env (incompleteCall env id) else
+          if env.beingDefined id then do
+            -- `C::f()` in the definition of `C` ([expr.ref]/5): the search from the point finds the
+            -- members declared before it ([class.member.lookup]/3), and one whose result differs from
+            -- the complete class's is diagnosed (/6, `Env.memberLookup`)
+            match ← env.memberLookup id m with
+            | some mf => pure (if mf.ent.any (·.method) then some (mf.decl, id, m, mf.found.decls.map (·.val)) else none)
+            | none => err env (env.noMember id m)
+          else pure (match env.cls? id, env.lookupMember id m with
+            | some _, some mf => if mf.ent.any (·.method) then some (mf.decl, id, m, mf.found.decls.map (·.val)) else none
+            | _, _ => none)
+        | _ => pure none : Except Err (Option (ClassId × ClassId × String × List Nat)))
       -- [over.call.func]/2, /3: overload resolution among the member functions of class `ci` whose
       -- declarations are in `set`, the lookup set ([class.member.lookup]) of the name `n` in the
       -- designating class `desig` ([over.match.funcs.general]/1), for the arguments and the implied
       -- object argument `obj`, an expression of class `oc` (`none`: a contrived object). `pre`: the
       -- object expression of a member access, evaluated also for a static member function
-      -- ([class.static.general]/1).
-      let memberCall (ci : ClassInfo) (desig : ClassId) (n : String) (set : List Nat) (obj : Option (R × ClassId)) (pre : Bool) : Except Err R := do
-        let ms := ci.methods.filter fun m => m.id.any set.contains
+      -- ([class.static.general]/1). `ms` are the candidates (`Env.candidates`), in class `cls`.
+      let memberCall (cls : ClassId) (ms : List MethodInfo) (desig : ClassId) (n : String) (obj : Option (R × ClassId)) (pre : Bool) : Except Err R := do
         if ms.isEmpty then return ← err env s!"the member '{n}' is not a function"
         let as ← args.mapM fun a => match a with
           | .braced cs => pure (Sum.inr cs)
           | e => do pure (Sum.inl (← elabExpr fuel env e))
         -- [over.match.funcs.general]/4: the implicit object parameter of a static member function,
         -- and the contrived object argument, match any object ([over.best.ics.general]/8)
-        let anyObj : Overload.Ics := .std { src := .classT ci.id, anyObject := true }
+        let anyObj : Overload.Ics := .std { src := .classT cls, anyObject := true }
         let objIcs (m : MethodInfo) : Option Overload.Ics :=
           if m.static then some anyObj
           else match obj with
-            | some (r, _) => icsObject env ci.id m.const m.refQual r
+            | some (r, _) => icsObject env cls m.const m.refQual r
             | none => some anyObj
         -- [over.match.viable]/2: as many parameters as arguments (no default arguments for member
         -- functions in the subset); /4: an implicit conversion sequence for each argument
@@ -3227,7 +3244,11 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
             else if (objIcs m).isNone then
               match obj with
               | some (r, _) =>
-                if r.const && !m.const then err env s!"the non-const member function '{n}' is called for a const object"
+                -- [dcl.init.ref]/4, [conv.ptr]/3: an object of a class not complete here, in its
+                -- definition, does not convert to its base class
+                if (match r.ty with | .classT x => x != cls && (env.cls? x).isNone | _ => false) then
+                  err env s!"the object expression of '{n}' does not convert to the base class that declares it, its class being incomplete here"
+                else if r.const && !m.const then err env s!"the non-const member function '{n}' is called for a const object"
                 else err env s!"the ref-qualifier of '{n}' does not admit this object expression"
               | none => err env "internal: a contrived object"
             else do
@@ -3238,7 +3259,7 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
         | .best k =>
           let some m := ms[k]? | err env "internal: the selected member function"
           -- the access of the selected function ([class.access.general]/4, [class.access.base]/5, /6)
-          if !env.memberOk ci.id m.access desig (if m.static then none else obj.map (·.2)) then
+          if !env.memberOk cls m.access desig (if m.static then none else obj.map (·.2)) then
             return ← err env s!"'{n}' is a private or protected member"
           if m.deleted then return ← err env s!"the member function '{n}' is deleted"        -- [dcl.fct.def.delete]/2
           if !(match m.ret with | .classT _ => env.complete m.ret | _ => true) then
@@ -3271,7 +3292,7 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
               -- [class.access.base]/6, [expr.ref]/9: through the designating class, an unambiguous base
               -- of the object's class, to the member function's class, an unambiguous base of it
               let some p1 := env.path? oc desig | return ← err env (designatingAmbiguous n)
-              let some p2 := env.path? desig ci.id | return ← err env (memberAmbiguous n)
+              let some p2 := env.path? desig cls | return ← err env (memberAmbiguous n)
               let oe := env.toBase oc (p1 ++ p2) oe
               let vs ← (args.zip m.params).mapM fun (a, pt) => elabArg fuel env pt a
               -- [expr.call]/2: a call of a virtual function is a virtual call unless the id-expression
@@ -3279,17 +3300,18 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
               -- in a member function ([class.mfct.non.static]/2)
               let qualified := match f with | .memberName .. | .memberQ .. => true | _ => false
               let vc : Option VCall := if m.virt && !qualified then some { cls := oc, explicit := pre } else none
-              pure (result (.mcall ci.id m.fn oe vs false .unset vc))
+              pure (result (.mcall cls m.fn oe vs false .unset vc))
       match member? with
       | some (cls, desig, n, set) =>
-        match env.cls? cls with
-        | none => err env (incompleteCall env cls)   -- [expr.ref]/5
-        | some ci =>
+        match env.candidates cls set with
+        | none => err env incompleteAccess   -- [expr.ref]/5
+        | some ms =>
           -- [over.call.func]/3: the implied object argument is (*this) where the current class is the
-          -- designating class or derived from it, else a contrived object
+          -- designating class or derived from it, else a contrived object (in the member-specification
+          -- outside a complete-class context there is no `this`, [expr.prim.this]/4, /6)
           let self : Option (R × ClassId) := env.this?.bind fun (x, c) =>
             if env.reaches x desig then some ({ e := .deref .thisPtr, ty := .classT x, cat := .lvalue, const := c }, x) else none
-          memberCall ci desig n set self false
+          memberCall cls ms desig n self false
       | none =>
       match f with
       | .member a n arrow | .memberQ a _ n arrow => do
@@ -3303,15 +3325,16 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
           else pure r : Except Err R)
         match obj.ty with
         | .classT id =>
-          if (env.cls? id).isNone then return ← err env (incompleteCall env id)   -- [expr.ref]/5
+          -- [expr.ref]/5: the class is complete, or the call appears in its definition
+          if !env.accessOk id then return ← err env incompleteAccess
           let desig := match f with | .memberQ _ q _ _ => q | _ => id
           if !env.reaches id desig then return ← err env s!"'{n}' is not a member of the object's class"
           match ← env.memberLookup desig n with
-          | none => err env s!"no member named '{n}'"
+          | none => err env (env.noMember desig n)
           | some mf =>
-            match env.cls? mf.decl with
+            match env.candidates mf.decl (mf.found.decls.map (·.val)) with
             | none => err env s!"no member named '{n}'"
-            | some ci => memberCall ci desig n (mf.found.decls.map (·.val)) (some (obj, id)) true
+            | some ms => memberCall mf.decl ms desig n (some (obj, id)) true
         | _ => err env s!"the operand of '{if arrow then "->" else "."}' does not have class type"
       | .ident n r =>
         match env.bound r with
@@ -4476,19 +4499,66 @@ def anonEntity (cls : ClassId) (am : MemberDecl) (k : Nat) (u : ClassId) (um : M
   { const := um.const, ty := um.ty, global := false, memberOf := some cls, bit := um.width,
     access := am.access, owner := some cls, field := some (k, some j), anonOf := some (u, j) }
 
-/-- The entity of the member function `m` of class `cls`, bound at the class-head: a name in the
-member-specification denotes a member declared before it ([class.member.lookup]/3), which lookup at
-the point decides. -/
+/-- The entity of the member function `m` of class `cls`, bound at its point of declaration
+([basic.scope.pdecl]/1, `Env.declareMethod`): a name in the member-specification denotes a member
+declared before it ([class.member.lookup]/3), which lookup at the point decides. -/
 def methodEntity (cls : ClassId) (m : MethodDef) : VarInfo :=
   { const := false, ty := m.ret, global := false, memberOf := some cls, method := true, owner := some cls }
+
+/-- The key of the member function `m` of class `cls` ([basic.link]/8, MODEL.md 3). -/
+def methodKey (cls : ClassId) (m : MethodDef) : Lookup.Fun :=
+  if m.ctor then .ctor cls (m.params.map (·.ty))
+  else if m.dtor then .dtor cls
+  else .method cls m.name (m.params.map (·.ty)) m.const m.refQual m.static false
+
+/-- [class.virtual]/2: a member function `m` that corresponds to a virtual function `v` of a base class
+([basic.scope.scope]/4) overrides it, whether or not `v` is visible (/3); [I] the object parameters,
+`cv B&` and `cv D&`, are compared as `Fun.same` compares those of two declarations in one class,
+without their classes, since read strictly /3 would never find them the same. -/
+def overridesVirtual (m : MethodInfo) (v : Virtual) : Bool :=
+  v.name != "~" && (Lookup.Fun.method v.cls m.name m.params m.const m.refQual m.static false).same
+    (.method v.cls v.name v.params v.const v.refQual false false)
+
+/-- The record of the member function `m`, the function `f`, as its declaration gives it: its name,
+return and parameter types, cv- and ref-qualifiers, `static`, access, `deleted` and event, and whether
+it is declared `virtual`. -/
+def methodRecord (m : MethodDef) (f : Lookup.FunId) : MethodInfo :=
+  { name := m.name, ret := m.ret, params := m.params.map (·.ty), const := m.const, access := m.access,
+    deleted := m.deleted, static := m.static, refQual := m.refQual, fn := f, id := m.id, virt := m.virt }
+
+/-- The member function `m` of class `d` at its point of declaration ([basic.scope.pdecl]/1): the
+function of its key, decided before any ID naming it is stored (MODEL.md 3, `Funs.declare`); for one
+that lookup finds by name, its entity, and analysis's point past its event, so a search from there
+finds it ([class.member.lookup]/3); and for one that is not a constructor, a destructor or an
+assignment operator, its record (`Env.recs`), virtual if declared `virtual` or if it overrides a
+virtual function of a base class ([class.virtual]/1, /2), the base classes being complete at the
+base-clause ([class.derived.general]/2). Whether it is pure or `final`, and the class's table of final
+overriders, are decided at the closing brace. -/
+def Env.declareMethod (env : Env) (d : ClassDef) (m : MethodDef) : Env × Lookup.FunId :=
+  let (env, f) := env.declareFun (methodKey d.id m)
+  if m.ctor || m.dtor then (env, f) else
+  match m.id with
+  | none => (env, f)
+  | some i =>
+    let env := env.bind (some i) (methodEntity d.id m)
+    if m.name == "operator=" then (env.past i, f) else
+    let bases : List Virtual := d.bases.flatMap fun (b, _) => ((env.cls? b).map (·.virtuals)).getD []
+    let r := methodRecord m f
+    ({ env with recs := (i, { r with virt := m.virt || bases.any (overridesVirtual r) }) :: env.recs }.past i, f)
+
+/-- The member functions `ms` of class `d` declared in order (`Env.declareMethod`), each with its
+function appended to `fns`. -/
+def Env.declareMethods (env : Env) (d : ClassDef) (ms : List MethodDef) (fns : List (MethodDef × Lookup.FunId)) :
+    Env × List (MethodDef × Lookup.FunId) :=
+  ms.foldl (fun (env, fns) m => let (env, f) := env.declareMethod d m; (env, fns ++ [(m, f)])) (env, fns)
 
 /-- The entities of the members of class `d` as names denote them ([class.member.lookup]/3), by the
 events that declare them, as the complete class `ci` says of them: its data members and the members
 of its anonymous union members ([class.union.anon]/1), with their places among the subobjects, and its
 member functions. `d.members` are the subobjects of the class, as `ci.members` is: the member at index
 `k` of one is that of the other, and likewise the members of an anonymous union and their events.
-These are bound earlier, each data member at its point of declaration (`elabItems`) and the member
-functions at the class-head; at its closing brace `elabClass` checks that the entities bound are
+These are bound earlier, each data member and member function at its point of declaration
+(`elabItems`, `Env.declareMethod`); at its closing brace `elabClass` checks that the entities bound are
 these, so a member has one entity from its declaration on (`Formal/Binding.lean`,
 `entities_checked`). Its static data members, as the variables they are ([class.static.general]/1,
 `staticEntity`), and the enumerators of its member enumerations ([class.mem.general]/5) are bound as
@@ -4506,6 +4576,12 @@ def classEntities (ci : ClassInfo) (d : ClassDef) (anon : ClassId → List Membe
 
 /-- Whether the entities bound to the events of `es` are those it gives. -/
 def Env.boundAre (env : Env) (es : List (Nat × VarInfo)) : Bool := es.all fun (i, v) => env.entity i == some v
+
+/-- Whether the records bound to the events of the member functions `ms` of a complete class, at their
+points of declaration (`Env.declareMethod`), are what the complete class says of them, but for what
+is decided at its closing brace: whether each is pure or `final`. -/
+def Env.recordsAre (env : Env) (ms : List MethodInfo) : Bool :=
+  ms.all fun m => m.id.all fun i => env.recs.lookup i == some { m with pure := false, final := false }
 
 /-- The access of the portion of a declaration after a declarator-id naming a member of class `cls`
 ([basic.scope.class]/1): the private members of the class and of the classes it is nested in can
@@ -4571,9 +4647,9 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
   let ienv := match (Lookup.ClassRec.ofEvents d.id (Lookup.answer env.log (.cls d.id))).bind (·.defn) with
     | some i => env.past i.val
     | none => env
-  let ienv := d.methods.foldl (fun env m => env.bind m.id (methodEntity d.id m)) ienv
-  let (env, others, staticInfos, fields) ←
-    elabItems fuel ienv d [] [] [] (classItems d.members d.nested 0)
+  -- each member function is declared at its point of declaration among them (`Env.declareMethod`)
+  let (env, others, staticInfos, fields, withFn) ←
+    elabItems fuel ienv d d.methods [] (0, 0) [] [] [] (classItems d.members d.nested 0)
   -- the members: an unnamed bit-field is none ([class.bit]/2); an anonymous union member is one
   let d := { d with members := d.members.filter fun m => !m.static && (m.name != "" || m.anon) }
   -- [class.union.anon]/1: the members of an anonymous union member are named as members, so
@@ -4619,16 +4695,8 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
         | none => false then
       return ← err env "a union member of a class with a non-trivial copy, assignment or destructor, or a deleted or non-public destructor, is not in the reference yet"
   -- [basic.link]/8: each member function the class declares is a function of the table, decided
-  -- from its key before any ID naming it is stored (MODEL.md 3), in declaration order; the
-  -- implicitly declared ones follow (below)
-  let keyOf (m : MethodDef) : Lookup.Fun :=
-    if m.ctor then .ctor d.id (m.params.map (·.ty))
-    else if m.dtor then .dtor d.id
-    else .method d.id m.name (m.params.map (·.ty)) m.const m.refQual m.static false
-  let (env, userFns) := d.methods.foldl (fun (acc : Env × List Lookup.FunId) m =>
-    let (e, f) := acc.1.declareFun (keyOf m)
-    (e, acc.2 ++ [f])) (env, [])
-  let withFn := d.methods.zip userFns
+  -- from its key at its point of declaration, before any ID naming it is stored (MODEL.md 3,
+  -- `elabItems`); the implicitly declared ones follow (below)
   -- member functions: [class.mem.general]/8, a member is not declared twice;
   -- [basic.scope.scope]/6, a function does not share its name with a data member
   -- [basic.scope.scope]/3, /4: two member functions of one name with the same parameter-type-list
@@ -4674,13 +4742,9 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
     | none => []
   -- whether one subobject is a base class subobject of another, by their canonical paths
   let below := subBelow env.layouts mlen vbaseOrder (d.bases.map (·.1))
-  -- [class.virtual]/2: a member function that corresponds to a virtual function `v` of a base class
-  -- ([basic.scope.scope]/4) overrides it, whether or not `v` is visible (/3); [I] the object
-  -- parameters, `cv B&` and `cv D&`, are compared as `Fun.same` compares those of two declarations
-  -- in one class, without their classes, since read strictly /3 would never find them the same
-  let corresponds (m : MethodInfo) (v : Virtual) : Bool :=
-    v.name != "~" && (Lookup.Fun.method v.cls m.name m.params m.const m.refQual m.static false).same
-      (.method v.cls v.name v.params v.const v.refQual false false)
+  -- [class.virtual]/2: a member function that corresponds to a virtual function of a base class
+  -- overrides it (`overridesVirtual`)
+  let corresponds := overridesVirtual
   -- (a static member function is not virtual, so `Virtual.overrides` of the table does not meet one)
   -- /8: the return type of an overrider is the overridden function's, or covariant with it: pointers
   -- or lvalue references to classes (the subset has no other cv-qualification of them), the
@@ -5091,6 +5155,10 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
   let env := { env with classes := info :: env.classes }.past d.done
   if !env.boundAre (classEntities info d fun u => ((env.cls? u).map (·.members)).getD []) then
     return ← err env "internal: a member's entity differs from what the complete class says of it"
+  -- the records of its member functions, bound at their points of declaration, are what the complete
+  -- class says of them
+  if !env.recordsAre methods then
+    return ← err env "internal: a member function's record differs from what the complete class says of it"
   -- a copy constructor that is not trivial and not deleted, implicitly declared or defaulted,
   -- copies member by member ([class.copy.ctor]/15): each such function has a definition of its own
   let copyDef (env : Env) (c : CtorInfo) : Except Err Env := do
@@ -5200,17 +5268,28 @@ members are bound as they are declared, so that the initializers of static data 
 enumerators, which are not complete-class contexts, and the widths of bit-fields, find those before
 them ([class.member.lookup]/3). Returns the enumerators and the static data members. -/
 def elabItems (fuel : Nat) (env : Env) (d : ClassDef)
+    (pend : List MethodDef) (fns : List (MethodDef × Lookup.FunId)) (place : Nat × Nat)
     (others : List (String × VarInfo × Access)) (acc : List StaticInfo) (fields : List Field) :
-    List (MemberDecl ⊕ NestedDef) → Except Err (Env × List (String × VarInfo × Access) × List StaticInfo × List Field)
-  | [] => pure (env, others.reverse, acc.reverse, fields.reverse)
+    List (MemberDecl ⊕ NestedDef) →
+      Except Err (Env × List (String × VarInfo × Access) × List StaticInfo × List Field × List (MethodDef × Lookup.FunId))
+  | [] =>
+    let (env, fns) := env.declareMethods d pend fns
+    pure (env, others.reverse, acc.reverse, fields.reverse, fns)
   | item :: rest =>
+  -- the member functions declared before the item, after `place`'s data members and nested
+  -- definitions (`MethodDef.place`), at their points of declaration ([basic.scope.pdecl]/1)
+  let (now, pend) := pend.span fun m => m.place.1 ≤ place.1 && m.place.2 ≤ place.2
+  let (env, fns) := env.declareMethods d now fns
+  let place := match item with
+    | .inl _ => (place.1 + 1, place.2)
+    | .inr _ => (place.1, place.2 + 1)
   match fuel with
   | 0 => err env "class too long"
   | fuel + 1 =>
   match item with
   | .inr (.cls nd) => do
     let nenv ← elabClass fuel { env with access := d.id :: env.access } nd
-    elabItems fuel (env.afterNested nenv) d others acc fields rest
+    elabItems fuel (env.afterNested nenv) d pend fns place others acc fields rest
   | .inr (.enm ed a) => do
     let eenv ← elabEnum { env with access := d.id :: env.access } ed
     let new : List (String × VarInfo) := if ed.isScoped then [] else
@@ -5221,7 +5300,7 @@ def elabItems (fuel : Nat) (env : Env) (d : ClassDef)
     | some (n, _) => err env s!"duplicate member '{n}'"
     | none =>
       let eenv := (new.zip ed.outerIds).foldl (fun env ((_, v), i) => env.bind (some i) { v with access := a, owner := some d.id }) eenv
-      elabItems fuel { env.after eenv with consts := eenv.consts } d
+      elabItems fuel { env.after eenv with consts := eenv.consts } d pend fns place
         ((new.map fun (n, v) => (n, v, a)).reverse ++ others) acc fields rest
   | .inl m =>
     if !m.static then do
@@ -5255,7 +5334,7 @@ def elabItems (fuel : Nat) (env : Env) (d : ClassDef)
             (m.anonIds.zip ums.zipIdx).foldl (fun env (i, (um, j)) =>
               (env.bind (some i) (anonEntity d.id m k u um j)).past i) env
           | _ => env
-        elabItems fuel env d others acc ({ ty := m.ty } :: fields) rest
+        elabItems fuel env d pend fns place others acc ({ ty := m.ty } :: fields) rest
       | some we => do
         -- [class.bit]/1: of integral or enumeration type, its width an integral constant
         -- expression, evaluated in the class scope as declared so far
@@ -5277,7 +5356,7 @@ def elabItems (fuel : Nat) (env : Env) (d : ClassDef)
         if m.name == "" && m.const then return ← err env "an unnamed bit-field with a const-qualified type"
         if w.toNat > ub.bits env.target then
           return ← err env "a bit-field wider than its type is not in the reference yet"
-        elabItems fuel (declared env (some w.toNat)) d others acc ({ ty := m.ty, width := some w.toNat, named := m.name != "" } :: fields) rest
+        elabItems fuel (declared env (some w.toNat)) d pend fns place others acc ({ ty := m.ty, width := some w.toNat, named := m.name != "" } :: fields) rest
     else do
       -- /3: a declaration that is not inline is not a definition and may have an incomplete type;
       -- /4: a const one of integral or enumeration type may have an initializer whose clauses are
@@ -5306,13 +5385,13 @@ def elabItems (fuel : Nat) (env : Env) (d : ClassDef)
         let si : StaticInfo := { name := m.name, ty := ty, const := m.const || arrayConst ty, access := m.access, id := id,
                                  inline := m.inline, hasInit := !m.inline }
         let env := { env.after senv' with consts := senv'.consts, staticGlobals := gs ++ env.staticGlobals }
-        elabItems fuel (env.bind m.id (staticEntity si d.id)) d others (si :: acc) fields rest
+        elabItems fuel (env.bind m.id (staticEntity si d.id)) d pend fns place others (si :: acc) fields rest
       else
         -- a declaration only: the variable of its key, which its definition declares again
         -- ([class.static.data]/3, [basic.link]/8)
         let (env, id) := env.declareVar (.member d.id m.name)
         let si : StaticInfo := { name := m.name, ty := m.ty, const := m.const || arrayConst m.ty, access := m.access, id := id }
-        elabItems fuel (env.bind m.id (staticEntity si d.id)) d others (si :: acc) fields rest
+        elabItems fuel (env.bind m.id (staticEntity si d.id)) d pend fns place others (si :: acc) fields rest
 
 end
 

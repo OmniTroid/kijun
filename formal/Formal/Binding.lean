@@ -14,6 +14,11 @@ completeness of the log (MODEL.md 14; `Cxx/Sema/Elab.lean`, `Cxx/Sema/Lookup.lea
   log has its `complete` event before that point; `isComplete_mono`: once complete, it stays
   complete at every later point of every longer log (MODEL.md 2.1, monotone);
   `isComplete_reuse`: the answer is unchanged by events that do not complete that class.
+- `records_checked`, `candidates_defined_in_set`, `candidates_complete`: a member function's record,
+  bound at its point of declaration, is what the complete class says of it once the check at the
+  closing brace passes; a call in the definition of a class has as candidates records whose events
+  are in the lookup set, and a call of a member function of a complete class has the candidates it
+  had before (S21).
 - `classifyQ_starts`, `lookupMember_bound`: the member lookups semantic analysis asks at its point
   (`Lookup.classifyAt`, `Elab.Env.lookupMember`) answer a lookup set that starts with the member
   found, in the class it was found in, and the member class member access binds is the entity of
@@ -376,5 +381,45 @@ theorem dataEntity_field (cls : ClassId) (m : MemberDecl) (k : Nat) (w : Option 
 theorem anonEntity_field (cls : ClassId) (am : MemberDecl) (k : Nat) (u : ClassId) (um : Elab.MemberInfo)
     (j : Nat) : (Elab.anonEntity cls am k u um j).field = some (k, some j) ∧
       (Elab.anonEntity cls am k u um j).anonOf = some (u, j) := ⟨rfl, rfl⟩
+
+/-- A member function has one record from its declaration on (MODEL.md 14, S21): the records bound to
+the events of a class's member functions at their points of declaration (`Elab.Env.declareMethod`)
+pass the check at the closing brace (`Elab.Env.recordsAre`) only if each is exactly what the complete
+class says of the function, but for whether it is pure or `final`, which the closing brace decides. -/
+theorem records_checked (env : Elab.Env) (ms : List Elab.MethodInfo) (h : env.recordsAre ms = true) :
+    ∀ m ∈ ms, ∀ i, m.id = some i → env.recs.lookup i = some { m with pure := false, final := false } := by
+  intro m hm i hi
+  unfold Elab.Env.recordsAre at h
+  have := List.all_eq_true.mp h m hm
+  simpa [hi] using this
+
+/-- The candidates of a call of a member function of a class being defined are records bound at
+their points of declaration whose events are in the lookup set ([over.match.funcs.general]/1,
+[class.member.lookup]/3). -/
+theorem candidates_defined_in_set (env : Elab.Env) (c : ClassId) (set : List Nat) (ms : List Elab.MethodInfo)
+    (hc : env.cls? c = none) (h : env.candidates c set = some ms) :
+    ∀ m ∈ ms, ∃ i, i ∈ set ∧ (i, m) ∈ env.recs := by
+  intro m hm
+  unfold Elab.Env.candidates at h
+  rw [hc] at h
+  simp only at h
+  split at h
+  · simp only [Option.some.injEq] at h
+    subst h
+    rw [List.mem_map] at hm
+    obtain ⟨⟨i, r⟩, hp, rfl⟩ := hm
+    rw [List.mem_filter] at hp
+    obtain ⟨hp, hs⟩ := hp
+    exact ⟨i, by simpa using hs, List.mem_reverse.mp hp⟩
+  · simp at h
+
+/-- For a complete class the candidates are what they were before S21: its member functions, as the
+complete class says of them, whose declarations are in the lookup set; so `candidates_in_set` holds
+of them. -/
+theorem candidates_complete (env : Elab.Env) (c : ClassId) (ci : Elab.ClassInfo) (set : List Nat)
+    (hc : env.cls? c = some ci) :
+    env.candidates c set = some (ci.methods.filter fun m => m.id.any set.contains) := by
+  unfold Elab.Env.candidates
+  rw [hc]
 
 end BindingProps

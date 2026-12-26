@@ -1625,7 +1625,7 @@ struct Parser {
   // member-declarator-list after the decl-specifier-seq, up to and including `;`
   // ([class.mem.general]). Each member's name is declared in the class scope of `cid`.
   bool memberDeclarators(ClassId cid, bool c, TypeId b, Access acc, bool st, bool inl, Vec<MemberDecl>& out,
-                         Vec<MethodDef>& meths, Vec<u32>& bodies, Vec<u32>& inits, bool virt = false) {
+                         Vec<MethodDef>& meths, Vec<u32>& bodies, Vec<u32>& inits, u32 npos, bool virt = false) {
     for (bool first = true;; first = false) {
       u32 ln = line();
       Str name;
@@ -1668,6 +1668,8 @@ struct Parser {
         m.line = ln;
         m.isStatic = st;
         m.virt = virt;
+        m.place = out.n;
+        m.nplace = npos;
         if (!params(m.paramsFrom, m.paramsN, false, &m.paramScope) || !cvQualifiers(m.c, m.rq, true)) return false;
         // member-declarator: declarator virt-specifier-seq? pure-specifier? ([class.mem.general]/1);
         // whether the function is virtual, which they need (/17, /19), is decided with the class
@@ -1852,7 +1854,7 @@ struct Parser {
             (ast.enums[nd.index].isScoped || ast.enums[nd.index].n == 0))
           return fail("a member declaration that declares nothing");
         if (isPunct(";")) { pos++; continue; }
-        if (!memberDeclarators(cid, c, ty, acc, false, false, out, meths, bodies, inits)) return false;
+        if (!memberDeclarators(cid, c, ty, acc, false, false, out, meths, bodies, inits, nested.n)) return false;
         continue;
       }
       // the function-specifier `virtual`, at most once, only in a function declaration
@@ -1882,6 +1884,8 @@ struct Parser {
         m.access = acc;
         m.ctor = true;
         m.explicit_ = explicit_;
+        m.place = out.n;
+        m.nplace = nested.n;
         pos = at + 2;
         if (!params(m.paramsFrom, m.paramsN, false, &m.paramScope)) return false;
         u32 start = NONE;
@@ -1916,6 +1920,8 @@ struct Parser {
         m.access = acc;
         m.dtor = true;
         m.virt = virt;
+        m.place = out.n;
+        m.nplace = nested.n;
         pos += 3;
         if (isKw("void") && isPunct(")", pos + 1)) pos++;
         if (!isPunct(")")) return fail("a destructor has no parameters");
@@ -1979,7 +1985,7 @@ struct Parser {
       // [class.mem.general]/17: the member-declarator-list is omitted only after a
       // class-specifier or an enum-specifier
       if (isPunct(";")) return fail("a member declaration that declares nothing");
-      if (!memberDeclarators(cid, c, b, acc, st, inl, out, meths, bodies, inits, virt)) return false;
+      if (!memberDeclarators(cid, c, b, acc, st, inl, out, meths, bodies, inits, nested.n, virt)) return false;
     }
   }
 

@@ -431,6 +431,10 @@ structure MethodDef where
   pure : Bool := false
   override : Bool := false
   final : Bool := false
+  /-- Its place in the member-specification: the numbers of data members (static ones and unnamed
+  bit-fields included) and of nested classes and enumerations declared before it, by which semantic
+  analysis reaches its point of declaration among them ([basic.scope.pdecl]/1). -/
+  place : Nat × Nat := (0, 0)
 
 end
 
