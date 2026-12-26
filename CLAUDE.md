@@ -107,7 +107,8 @@ DESIGN.md, build order).
   and `E1.*E2` checked along the path `MemPtr.apply` takes, [class.cdtor]/1, /3 (`checkMemPtrPath`,
   `MemPtr.origin`); a virtual call `f()` from a base class's destructor through a shared record goes to
   that base class's final overrider (`recordSub`, `overriddenEntry`)); and `dynamic_cast` to pointer
-  types, with [class.cdtor]/6 checked by the construction states (S22, below).
+  types, with [class.cdtor]/6 checked by the construction states (S22, below); and exceptions (S23,
+  below).
   `tests/run/run.py` checks each
   program's result against its expectation and against binaries built by the
   compilers.
@@ -191,7 +192,9 @@ DESIGN.md, build order).
   The policy also says when a parameter is destroyed ([expr.call]/7), recorded per parameter, and
   whether an implicit assignment assigns a shared virtual base class subobject once per direct base
   class (`each`, as Clang and GCC) or once (`--vbase-assign each|once`, [class.copy.assign]/12),
-  decided where the implicit assignment operators are defined.
+  decided where the implicit assignment operators are defined; and how far the stack is unwound before
+  `std::terminate` (`--terminate-unwind itanium|full`, [except.handle]/7, /8), recorded by the
+  sequencing step (S23).
 - Semantic analysis, not the machine, decides temporaries (discarded-value expressions are
   materialized, [expr.context]/2), each class's plan of destruction (`DtorPlan`,
   [class.dtor]/13) and `main`'s final `return 0`. What the machine still decides is listed in
@@ -279,16 +282,45 @@ DESIGN.md, build order).
   construction or destruction, which the record holds as the most derived object (MODEL 9.1).
   `Formal/DynCast.lean` proves the cheap properties. `dynamic_cast` to reference types, `typeid`,
   `reinterpret_cast` and `const_cast` stop as not in the reference yet.
-- Next: `dynamic_cast` to reference types and `typeid`, which wait for exceptions (a failed cast to a
-  reference throws `std::bad_cast`, [expr.dynamic.cast]/10: throw-expressions, handlers, unwinding) and
-  for `<typeinfo>` (`std::type_info` must be declared before a `typeid`, [expr.typeid]/8, which needs
-  namespaces and library headers; [class.cdtor]/5 then reuses S22's checks); the rest of S14's list
-  (delete-expressions, a virtual assignment operator, pointers to member functions, reusing S18's
-  representation, `sizeof(T())`); S18's small gaps (the composite type of member pointers with similar
-  but not identical member types, class names in `Ty.describe`); [class.cdtor]/2's unspecified values
-  (the provenance of glvalues obtained from `this`); block variables of reference type with static
-  storage duration, and a block variable with static storage duration first initialized during the
-  destruction of static objects; the constant initialization of a pointer converted to a base class
-  (`B* p = &d;` and the `dynamic_cast`s of S22, dynamic in both implementations today,
-  [basic.start.static]/2); only after those, the performance of the states' lookups (each allocation's
-  list is scanned).
+- Exceptions (S23, MODEL 9.1 and 14): try-blocks with handler-seqs (each handler one block scope with its
+  compound-statement, both control-flow-limited, [except.pre]/3) and throw-expressions as
+  assignment-expressions (`?:` operands, [expr.cond]/2 narrowed; `,`) in both parsers; semantic analysis
+  checks [except.throw]/3, /5 (today's `copyFrom` and `dtorCheck` in a context unrelated to the class),
+  [except.handle]/1, /2, /5, gives each handler a variable entity (`local(event)`, or the new key
+  `handler(scope)` of an unnamed one) and its initialization from the exception object (`TExpr.caught`,
+  `.caughtValue`; `THandler`), and records `TExpr.throwE` with the exception object's type and
+  copy-initialization. The match ([except.handle]/3) is one pure module, `formal/Cxx/Sema/Except.lean`
+  (namespace `Catch`), mirrored by `src/lang/except.h`, reading `Program.excClasses` (each class thrown, its
+  unambiguous public base classes by S22's `View.subAccess`, with paths). Destructors have non-throwing
+  exception specifications and every other function potentially-throwing (`Lookup.Fun.nonThrowing`,
+  recorded as `TFun.nothrow`). The machine's exceptions are a result of `M` of their own (`Stop.thrown`,
+  C++ `Machine::Exc`): the search runs at the throw over a stack of guards (try blocks, non-throwing
+  bodies, non-block variables' initializations, handlers' variables' initializations, [except.throw]/9),
+  the cleanup points (full-expressions, blocks, calls' parameters, handlers) destroy on its way through the
+  construction states, a stack of active handlers gives `throw;` its exception, the exception object is
+  destroyed at its last point of potential destruction, and `std::terminate` is an outcome
+  (`terminate: <situation>`; `run.py`'s `terminate` expectation wants SIGABRT from the binaries). The policy
+  entry `terminateUnwind` (`--terminate-unwind itanium|full`) says how far the stack is unwound before
+  `std::terminate` ([except.handle]/7, /8), recorded by the sequencing step; its default is what Clang and
+  GCC do. [stmt.dcl]/3's retry is modelled. [except.ctor]/3: semantic analysis records in each list of
+  initializations which subobjects are known to be initialized (`TExpr.done`, C++ `TK::Done`, after each
+  base, member, virtual base or element: `Env.doneAt`, `memberDone`), and the machine destroys those whose
+  initialization completed when an exception ends the initialization (`initKnown`, `State.known`);
+  [except.ctor]/4 (delegating constructors) too. `Formal/Except.lean` proves the cheap
+  properties. Function-try-blocks, noexcept-specifiers and the noexcept operator stop as not in the
+  reference yet, each saying which. Catalogue: `throw-copy-initialization`, `catch-pointer-reference`,
+  `aggregate-member-destructor-unwind` (GCC).
+- Next: `dynamic_cast` to reference types and `typeid`, which now wait only for namespaces and `<typeinfo>`
+  (`std::bad_cast` for [expr.dynamic.cast]/10 and `std::type_info`, which must be declared before a
+  `typeid`, [expr.typeid]/8: namespace definitions, qualified names into them, and a way to provide the
+  library's declarations of `<typeinfo>`; [class.cdtor]/5 then reuses S22's checks); function-try-blocks
+  and noexcept-specifiers, with the noexcept operator and the implicit exception specifications of
+  [except.spec]/7 to /9; the rest of S14's list (delete-expressions, a virtual assignment operator,
+  pointers to member functions, reusing S18's representation, `sizeof(T())`); S18's small gaps (the
+  composite type of member pointers with similar but not identical member types, class names in
+  `Ty.describe`); [class.cdtor]/2's unspecified values (the provenance of glvalues obtained from `this`);
+  block variables of reference type with static storage duration, and a block variable with static
+  storage duration first initialized during the destruction of static objects; the constant
+  initialization of a pointer converted to a base class (`B* p = &d;` and the `dynamic_cast`s of S22,
+  dynamic in both implementations today, [basic.start.static]/2); only after those, the performance of
+  the states' lookups (each allocation's list is scanned).

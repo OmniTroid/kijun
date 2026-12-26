@@ -279,13 +279,21 @@ both tools); when a parameter is destroyed ([expr.call]/7), as the Itanium C++ A
 an implicitly-defined assignment operator assigns a virtual base class subobject more than once
 ([class.copy.assign]/12, unspecified; `--vbase-assign each|once` of both tools): `each`, the default and
 what Clang and GCC do, each implicit assignment of a direct base class that has it, or `once`, by the
-assignment of the object assigned, first (S16, MODEL 14). The policy is read by semantic analysis, never by the evaluator: semantic analysis
+assignment of the object assigned, first (S16, MODEL 14); and how far the stack is unwound before
+`std::terminate` ([except.handle]/7, /8, [except.terminate]/2, implementation-defined; `--terminate-unwind
+itanium|full` of both tools): `itanium`, the default and what Clang and GCC do (probed with output written
+unbuffered before `abort`), not at all when no handler is found, and up to a function with a non-throwing
+exception specification whose body the search leaves, its own objects not destroyed; or `full`, every
+automatic object, those of that function included (S23, MODEL 9.1, 14). The policy is read by semantic analysis, never by the evaluator: semantic analysis
 records each decision in the typed tree. For the order, elaboration marks every construct whose
 order the draft leaves open, and one sequencing step (`formal/Cxx/Sema/Sequencing.lean`, which
 lists the constructs and the rules) writes the policy's order into each mark once the translation
 unit is complete (MODEL 14); the same step records, per parameter, when it is destroyed. The
 assignment of virtual base classes is decided where the implicit assignment operators are defined
-(`Env.policy`), which record the choice in their bodies (`TFun.vbody`, `TExpr.asBase`).
+(`Env.policy`), which record the choice in their bodies (`TFun.vbody`, `TExpr.asBase`). The sequencing
+step also records the unwinding before `std::terminate`: per function with a non-throwing exception
+specification whether its own objects are destroyed (`TFun.nothrow`), and for the program whether the
+stack is unwound when no handler is found (`Program.unwindUncaught`).
 
 ### 2. Lexing and preprocessing
 - Phases 1 to 6 of [lex.phases] are a token-stream pipeline. Predefined macros,
@@ -592,7 +600,12 @@ Where the work actually stands, and what was deliberately done out of order:
   storage duration, which S20 added to the subset, and array elements) and to `E1.*E2` (S20), and
   `dynamic_cast` to pointer types, its run-time check a pure function of the tables of the polymorphic
   classes semantic analysis writes into the program, during construction and destruction by the
-  construction states ([class.cdtor]/6; S22), and so is overloading of functions, member functions,
+  construction states ([class.cdtor]/6; S22), and exceptions: throw-expressions, try blocks and their
+  handlers matched by a pure function of the types and a table of the classes thrown, `throw;`, stack
+  unwinding of temporaries, block variables and parameters through the construction states, the exception
+  specifications of the subset and `std::terminate` as an outcome, with the unwinding before it a policy
+  entry, and the destruction of the subobjects known to be initialized when an exception ends an
+  initialization, which semantic analysis records in the lists of initializations (S23), and so is overloading of functions, member functions,
   constructors and assignment operators (S3, S4); templates are not.
 - Step 1 is built for what the subset uses (S6):
   - the schema generator, with one schema, the event log and the tables of entities

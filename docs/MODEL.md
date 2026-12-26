@@ -324,6 +324,10 @@ param(function, k)    a parameter of the definition of `function` that no event 
                       parameter of the constructor"; [class.copy.assign]/12)
 anon(class)           the anonymous union variable that the anonymous union `class` defines, an
                       unnamed object ([class.union.anon]/1), one per anonymous union
+handler(scope)        (S23) the variable of a handler whose exception-declaration has no
+                      declarator-id, an unnamed object the exception object initializes
+                      ([except.handle]/15), by the event of the block scope the handler introduces
+                      ([basic.scope.block]/1); a named one is local(event)
 ```
 
 The unnamed parameters and those of implicitly defined functions are variables with keys of their own,
@@ -777,6 +781,85 @@ subobject is being initialized (between StartedConstructing and BasesConstructed
 members and body run (BasesConstructed to Constructed), the class whose destructor runs
 (StartedDestructing to DestructingBases), and none outside the lifetime.
 
+**[D]** (S23) Exceptions ([except]; `Machine.lean`: `Stop.thrown`, `Unwind`, `Guard`, `raise`, `handle`,
+`State.guards`, `State.caught`; C++ `Machine::Exc`, `Guard`, `raise`, `handle`). An exception in flight is a
+result of the machine's monad distinct from every stop, `Stop.thrown a u`: `a` is the allocation of its
+exception object, an object with dynamic storage duration of its own ([except.throw]/3), and `u` where it
+goes. It is caught only by the cleanup points and by the try block whose handler the search found; every
+other construct passes it on unchanged.
+
+- The search for a handler happens at the throw, before anything is destroyed, as the Itanium C++ ABI's two
+  phases do: `State.guards` holds, newest first, the try blocks whose compound-statement control is in, with
+  their handlers' types ([except.throw]/2: "most recently entered ... and not yet exited"), the bodies of the
+  functions with a non-throwing exception specification being executed (`TFun.nothrow`, with their call
+  depth), the dynamic initialization of a non-block variable ([basic.start.dynamic]/8) and the
+  initialization of a handler's variable ([except.throw]/9). `raise` takes the first guard that ends the
+  search: a try block with a handler that matches (`Catch.select`), or any other guard; none at all is the
+  case of [except.handle]/8. That guard is recorded in the exception (`Unwind.guard`), with the call depth
+  from which the frames' objects are destroyed on the way (`Unwind.depth`) and, for a guard that invokes
+  `std::terminate`, its situation (`Unwind.term`). When the policy recorded that the stack is not unwound
+  (no handler found; the initialization of a non-block variable with no handler), `raise` stops at once with
+  `std::terminate`.
+- Unwinding ([except.ctor]/1, /2): the cleanup points catch the exception, destroy what they own if the
+  frame's call depth is at least `Unwind.depth` (`unwinds`), and throw it on: a full-expression its
+  temporaries (`fullExprD`, the reverse order of the completion of their initialization, as when it
+  completes), a block its variables constructed and not yet destroyed (`execSeq`; one whose own
+  initialization the exception left is not constructed: its allocation ends, nothing is destroyed), a call
+  the parameters whose lifetime ends when it exits ([expr.call]/7, by the policy's per-parameter record; the
+  others are temporaries of the caller's full-expression), a handler its variable and the exception object
+  (below). A temporary, a parameter or an exception object whose initialization the exception left is not
+  constructed. Every destructor runs as at any other time, so its construction states, the records of the
+  dynamic type and all the checks of [basic.life] and [class.cdtor] hold during unwinding (the virtual call
+  from a base class's destructor runs the base class's overrider).
+- A guard that invokes `std::terminate` receives the exception after the unwinding it allows and stops
+  with `Stop.terminate`, an outcome of its own (`Outcome.terminate`, printed `terminate: <situation>`): the
+  body of a non-throwing function after the objects of the functions it called and, as the policy recorded,
+  its own; the initialization of a handler's variable after the copy constructor's frames, which exit via
+  the exception (as Clang and GCC do); the program itself, when the policy unwinds the stack with no handler.
+  `std::terminate` also ends a `throw;` with no handled exception ([expr.throw]/3). Output written before it
+  stays; the objects with static storage duration are not destroyed ([support.start.term]: `std::abort`).
+- A try block whose handler the search found (`Catch.select` gives the handler and the match's conversion,
+  `Catch.Conv`) runs it (`handle`): its variable, a block variable of the handler's block scope, is allocated
+  and initialized from the exception object or its base class subobject ([except.handle]/15: `TExpr.caught`,
+  `TExpr.caughtValue`, in the context `Ctx.caught`) under the guard of [except.throw]/9; then the handler is
+  active and its exception object is pushed on `State.caught`, whose first is the currently handled
+  exception ([except.handle]/9, /10), which `throw;` raises again with the same exception object
+  ([expr.throw]/3). When the handler exits, its compound-statement's objects are destroyed, then its
+  variable, then it leaves `State.caught`, and then, unless it exits by rethrowing its own exception object
+  and while no other active handler has it (a nested handler of the same rethrown exception), the exception
+  object is destroyed ([except.throw]/4: the last of its points of potential destruction).
+- [stmt.dcl]/3: a block variable with static storage duration whose initialization exits via an exception is
+  not initialized: `staticBusy` loses it and the paths `TGlobal.unconstructed` return to Unconstructed, so the
+  next pass through its declaration tries again (`except-static-retry.cpp`).
+- **[D]** (S23) [except.ctor]/3: "If the initialization of an object other than by delegating constructor is
+  terminated by an exception, the destructor is invoked for each of the object's subobjects that were known
+  to be initialized by the object's initialization and whose initialization has completed", in the reverse
+  order of that completion. Semantic analysis records it, not the machine: in each list of initializations,
+  after the initializations of each subobject known to be initialized, a step `TExpr.done ty complete` (C++
+  `TK::Done`) at the subobject's path, for a type with a destructor to run (`Env.doneAt`, `Env.memberDone`):
+  each base class subobject and member a constructor's list initializes ([class.base.init]), the virtual base
+  class subobjects of a most derived object included (/3's note), those of an implicitly defined copy
+  constructor ([class.copy.ctor]) and of an implicitly defined default constructor whose list is inlined,
+  each member of an aggregate initialization ([dcl.init.aggr]), designated ones and those from default member
+  initializers or `{}` included, and each element of an array ([dcl.init.general]: default-, value- and
+  copy-list-initialization), also within a member. Not an anonymous union member or a union's variant member
+  (the subset has no union member with a destructor to run), nor the place of a virtual base class in a
+  base class subobject. A subobject destroyed as a base class subobject of a class with a virtual base class
+  is marked so (`complete` false), as its plan of destruction destroys it. The machine keeps, for each
+  initialization of an object by a list in progress, the subobjects whose steps it has passed
+  (`State.known`, C++ `Machine::known`; `initKnown` around a constructor's list and body, a declared object's
+  list, `initObject`, and a `build` prvalue's), a subobject's step superseding those within it (an aggregate
+  member's own members are destroyed by its destruction, its user-provided destructor first: GCC destroys
+  the members without it, catalogue `aggregate-member-destructor-unwind`), and when an exception that unwinds
+  that frame terminates the initialization, destroys them, the last completed first, by their plans
+  (`except-ctor-*.cpp`). A member default-initialized by a trivial default constructor, which has no
+  initialization of its own in the list, is still known to be initialized (`except-ctor-no-own-init.cpp`):
+  the machine could not infer it from the paths of a flattened list. The object itself is not destroyed,
+  its storage ending with it (a block static's is tried again, below). [except.ctor]/4: the
+  compound-statement of a delegating constructor exiting via an exception destroys the object by its plan of
+  destruction (`except-ctor-delegating.cpp`); its target, a constructor of the object, destroys what it
+  initialized.
+
 ### 9.2 Constant evaluation
 
 **[D]** [expr.const.core]/2: `E` is a core constant expression unless its
@@ -952,16 +1035,23 @@ Error = ill-formed(message) | not in the reference yet(message)
   - attributes, and static_assert-, asm- and export-declarations;
   - the decl-specifiers of `laterSpecifiers`, which make a statement a declaration;
   - rvalue references;
-  - noexcept-specifiers, trailing return types and deleted functions that are not members;
+  - noexcept-specifiers ("a noexcept-specifier is not in the reference yet", since S23; before, "'noexcept'
+    after a function declarator") and the noexcept operator ("the noexcept operator", `later-noexcept-operator.cpp`),
+    function-try-blocks ("a function-try-block", `later-function-try-block*.cpp`; before S23 `int f() try {`
+    was ill-formed, "expected '{'"), trailing return types and deleted functions that are not members;
   - `if constexpr`, conditions that declare a variable, init-statements of `if` and `switch`,
     range-based `for`, and labels;
   - `sizeof...`, and an array type in a type-id.
 
   Before, most of these were reported ill-formed, `namespace N { ... }` as an invalid
   combination of type specifiers.
-- **[I]** [expr.cond]/2: two operands of type void, which give a prvalue of type void, are not in
-  the reference yet; one alone is ill-formed, since the throw-expression that would make it valid
-  is not accepted yet. Before, both were reported ill-formed.
+- **[I]** [expr.cond]/2 (narrowed in S23): an operand of type void is valid when the other is a
+  throw-expression, possibly parenthesized (the parser keeps no parentheses), the result having the type and
+  value category of the other, a bit-field if it is one (`except-cond.cpp`: an lvalue assigned to); and when
+  both have type void and both are throw-expressions, a prvalue of type void (the note). Two operands of
+  type void neither of which is a throw-expression, which give a prvalue of type void too, stay not in the
+  reference yet (`later-ternary-void.cpp`), only because programs without `throw` keep their outcomes in
+  S23; one operand of type void and the other neither void nor a throw-expression is ill-formed, as before.
 
 Covered: integer types and `bool`, the standard floating-point types,
 enumerations, pointers, arrays and lvalue references, classes with non-static
@@ -975,7 +1065,8 @@ virtual destructors, pure virtual functions and abstract classes, covariant retu
 and designated initializers,
 string literals, variables with static or automatic storage, functions, overloaded functions that
 are not members and their default arguments, all statements
-except `goto`, and every expression operator on those types.
+except `goto`, try-blocks included, every expression operator on those types, and throw-expressions
+(exceptions, S23: MODEL 9.1 and the entries below).
 
 - **[D]** One arithmetic kernel (`IntArith`) defines each integer operation as
   a value or the rule that makes it undefined. Execution and constant
@@ -2489,12 +2580,109 @@ and the `define` event's bases in `formal/Cxx/Sema/Lookup.lean`; `Sub` and the r
   in a constant evaluation), which rests on that reading and is not in the catalogue.
 - **[I]** Not accepted yet: `dynamic_cast` to a reference type ("a dynamic_cast to a reference type is not
   in the reference yet", `later-dyncast-reference.cpp`): a failed cast throws an exception of a type that
-  would match a handler of type `std::bad_cast` (/10), which needs exceptions and `<typeinfo>`. `typeid`,
+  would match a handler of type `std::bad_cast` (/10); exceptions are in since S23, and what remains is that
+  type, which `<typeinfo>` declares in namespace `std`. `typeid`,
   `reinterpret_cast` and `const_cast` stop in the parser as before ("this cast is not in the reference
   yet"); a `typeid` expression needs a declaration of `std::type_info` from `<typeinfo>` before it, else
   the program is ill-formed ([expr.typeid]/8), and the subset cannot include library headers, so no
   `later-` test of it exists: every program of the subset with `typeid` is ill-formed, and Clang and GCC
   reject it.
+Exceptions (S23; MODEL 9.1 for the machine):
+
+- **[D]** Syntax ([except.pre]/1, [expr.throw]): a try-block is a statement, its compound-statement a
+  block, and a handler-seq of one handler or more; each handler is one block scope with its compound-statement
+  ([basic.scope.block]/1), so `catch (int e) { int e; }` redeclares `e` (`ill-except-handler-redeclared.cpp`).
+  An exception-declaration is a type-specifier-seq with a declarator or an abstract-declarator, read as a
+  parameter is (an array bound included; `&&`, an rvalue reference, is ill-formed by [except.handle]/1, a
+  parenthesized declarator not in the reference yet), or `...`. A throw-expression is an
+  assignment-expression: an operand of `?:`, of `,`, of an initializer-clause, never of a unary or binary
+  operator (`ill-except-throw-operand.cpp`); its operand is absent where what follows cannot begin an
+  expression. `try` before a function body, a function-try-block, is not in the reference yet.
+- **[D]** [except.pre]/3: the compound-statements of a try block and of its handlers are control-flow-limited
+  ([stmt.label]/3): a case or default label in them whose switch statement is outside is ill-formed
+  (`Env.limited`, `ill-except-case-in-try.cpp`, `ill-except-default-in-handler.cpp`); `break`, `continue`
+  and `return` leave them, destroying their variables (`except-pre-break.cpp`, the example's `goto lab`).
+- **[D]** A throw-expression with an operand (`TExpr.throwE`): the operand's array-to-pointer conversion
+  (the subset has no function-to-pointer conversion), the exception object's type without top-level
+  cv-qualifiers ([expr.throw]/2), ill-formed when that is an incomplete type (void included), an abstract
+  class or a pointer to an incomplete type other than cv void ([except.throw]/3); for a class `T`, the
+  copy-initialization of a `T` from an lvalue of type const `T`, checked by today's `copyFrom` in a context
+  unrelated to `T` (no access to its members, no subobject), is well-formed ([except.throw]/5), and its
+  destructor, potentially invoked, is neither deleted nor inaccessible: **[I]** in the context of the
+  throw-expression ([class.dtor]/14: "the context of the invocation"; /5's "context unrelated to T" qualifies
+  only the copy-initialization), so `throw S()` in a member function of `S` with a private destructor is
+  well-formed (`except-dtor-private-member.cpp`), as Clang and GCC agree; and the exception object is copy-initialized from the operand by
+  `convertTo` (a prvalue of the class initializes it itself). Clang and GCC check only the initialization
+  performed and accept `throw S()` for a class with a deleted or private copy constructor (catalogue
+  `throw-copy-initialization`, their bug: the strict reading). [I] The selected constructor is odr-used
+  (/5) but its definition is not required where the throw does not call it (no diagnostic is required,
+  [basic.def.odr]/12). The copy of `throw x` for a local `x` that [class.copy.elision]/1 lets an
+  implementation omit is always performed, as for a returned local; tests do not observe it. Without an
+  operand (`TExpr.rethrow`) it rethrows ([expr.throw]/3). The type is void.
+- **[D]** A handler ([except.handle]/1, /2, /5; `THandler`): its type adjusted from an array to a pointer
+  (/2), ill-formed if it denotes an incomplete type, an abstract class type, an rvalue reference, or a pointer
+  or reference to an incomplete type other than a pointer to cv void (/1); a `...` handler is the last (/5).
+  Its variable, named or not, is a variable entity of its block scope (MODEL.md 3): keyed `local(event)` by
+  the event that declares its name, and an unnamed one, which Clang and GCC also copy into, `handler(scope)`
+  by the event of the handler's block scope (a key of its own in `schema/events.schema`). Semantic analysis
+  writes its initialization from the exception object ([except.handle]/15): for a class `T`, a
+  copy-initialization from an lvalue of type `T` (`TExpr.caught`, the exception object or its base class
+  subobject), with today's checks of the selected constructor and of the destructor, potentially invoked
+  where the handler is ([class.dtor]/14); for a reference, the binding to that lvalue; for another type, the
+  exception object's value converted (`TExpr.caughtValue`); for a reference to const of a pointer or
+  pointer-to-member type, a temporary holding the converted value where the match converts by a conversion
+  the reference cannot bind through ([dcl.init.ref]/5, `Catch.Conv.direct`).
+- **[D]** The match ([except.handle]/3) is one pure module, `formal/Cxx/Sema/Except.lean` (namespace
+  `Cxx.Catch`), mirrored by `src/lang/except.h`: `matchConv` of the handler's type and the exception object's
+  type gives the conversion that initializes the variable: the same type (the top-level cv-qualifiers are not
+  part of `Ty` at the top); an unambiguous public base class; for `cv T` or `const T&` with `T` a pointer or
+  pointer-to-member type, a qualification conversion, a conversion to a pointer to void or to a pointer to an
+  unambiguous public base class (then a qualification conversion), and `std::nullptr_t`. A pointer-to-member
+  conversion ([conv.mem]) is not among the bullet's conversions, so `int B::*` does not match `int D::*`,
+  which Clang and GCC agree with (`terminate-memptr-no-match.cpp`). `throw 0` does not match a pointer
+  (`except-match-zero.cpp`, the note). The base-class part reads a table semantic analysis writes into the
+  program (`Program.excClasses`, as S22's `dynClasses`): for each class thrown as an object or through a
+  pointer, its base classes of which it has one subobject ([class.member.lookup]/10) that is public by the
+  path that gives most access ([class.paths]/1, S22's `View.subAccess`, virtual bases included), with the first
+  path of base-specifiers to it (`View.path?`). The reference builds it in `finish` from the throw-expressions
+  of the program, the C++ mirror at each throw-expression (the parser's view of the bases is gone at the end,
+  as S22 found); the classes are the same, the order of the lists is not, and `Formal/Except.lean` proves that
+  the order does not matter. The machine never searches classes by name: `Catch.select` takes the first
+  handler that matches ([except.handle]/4). Clang and GCC let `catch (B*&)` match a thrown `D*`, which the
+  third bullet's `cv T` or `const T&` excludes (catalogue `catch-pointer-reference`, their bug: the Itanium
+  C++ ABI matches type_info objects of the referenced type).
+- **[D]** Exception specifications ([except.spec]): the subset has no noexcept-specifier, so a destructor's is
+  non-throwing (/4: as specified below; /8: potentially-throwing only if a potentially constructed
+  subobject's destructor is, which by induction none is), and every other function's potentially-throwing
+  (/4). `Lookup.Fun.nonThrowing` gives it from the key in the table of functions, and the sequencing step
+  records it in each definition (`TFun.nothrow`), which the machine reads ([except.handle]/7). **[I]** An
+  implicitly-declared constructor or assignment operator whose invocations are all non-throwing is
+  non-throwing by /7 and /9; it is recorded as potentially-throwing, which changes no execution: nothing it
+  invokes can exit via an exception unless it is potentially-throwing itself (every user-provided function
+  and every throw-expression is), and then so is the implicit one.
+- **[D]** Policy (DESIGN.md component 1; `TerminateUnwind`, `--terminate-unwind itanium|full` of both tools):
+  whether the stack is unwound before `std::terminate` when no handler is found ([except.handle]/8,
+  [except.terminate]/2: implementation-defined), also for the initialization of a non-block variable (a
+  search that finds no handler: [I] the situation of [basic.start.dynamic]/8 is read as one where no handler
+  is found, as Clang and GCC treat it, rather than as "the function exits via an exception", which would
+  imply unwinding its frames), and how far when the search leaves the body of a function with a
+  non-throwing exception specification (unwound, partially, or not). Probes with an output written
+  unbuffered (`write`, since `abort` does not flush stdio) show what Clang 21 and GCC 16 do on x86-64 Linux:
+  with no handler nothing is destroyed; leaving a destructor, the objects of the functions it called are
+  destroyed and its own are not; a copy constructor initializing a handler's variable that exits via an
+  exception has its frames destroyed, as [except.throw]/9's "exits" says, the try block's objects having been
+  destroyed before it, and nothing more ([except.terminate]/2: "the stack shall not be unwound" further). The
+  default `itanium` does that (`Formal/Except.lean`: `default_uncaught`, `default_own`); `full` destroys every
+  automatic object up to main's (or the initialization's) first, and the non-throwing function's own. Semantic
+  analysis records the choice (`Program.unwindUncaught`, `TFun.nothrow`) and the machine follows it.
+  `agreement.sh` runs the programs with `throw` or `catch` under both. `terminate-unwind-*.cpp` show both.
+- **[D]** `run.py`'s expectation `terminate`: the reference's outcome is `terminate: <situation>`, and each
+  compiler's binary must die by SIGABRT, its output not compared (stdio's buffers are not flushed by
+  `abort`); the two tools' outputs are compared by `agreement.sh`.
+- **[I]** Not accepted yet (S23): function-try-blocks; noexcept-specifiers and the noexcept operator, with
+  the implicit exception specifications of [except.spec]/7 to /9 they would need; `std::exception`, `std::uncaught_exceptions`,
+  `std::exception_ptr` and every library facility; constant evaluation of throw-expressions (no function of
+  the subset is constexpr).
 - **[D]** Pointers to data members between a base and a derived class (S18). `T B::*` converts
   implicitly to `cv T D::*` for a complete class `D` derived from `B` ([conv.mem]/2, then [conv.qual]):
   ill-formed if `B` is an ambiguous (`ill-memptr-conv-ambiguous.cpp`), an inaccessible
