@@ -108,7 +108,8 @@ DESIGN.md, build order).
   `MemPtr.origin`); a virtual call `f()` from a base class's destructor through a shared record goes to
   that base class's final overrider (`recordSub`, `overriddenEntry`)); and `dynamic_cast` to pointer
   types, with [class.cdtor]/6 checked by the construction states (S22, below); and exceptions (S23,
-  below); and named namespaces with qualified names and argument-dependent lookup (S24, below).
+  below); and named namespaces with qualified names and argument-dependent lookup (S24, below); and
+  using-directives, unnamed and inline namespaces and namespace aliases (S25, below).
   `tests/run/run.py` checks each
   program's result against its expectation and against binaries built by the
   compilers.
@@ -329,24 +330,59 @@ DESIGN.md, build order).
   (`Env.adlTables`, `ClassInfo.nsScope`, `Env.classNs`), searching each associated namespace from the call's
   point (`Ref.point`), suppressed by `Ref.qualified`, `Ref.paren`, a class member, a block-scope function or a
   non-function; its functions join the candidates (`callCandidates`). `Formal/Entities.lean`,
-  `Formal/Lookup.lean`, `Formal/Binding.lean` and `Formal/Adl.lean` prove the cheap properties. Inline and
-  unnamed namespaces, aliases, using-directives, using-declarations, attributes on namespaces and a
-  namespace-definition of `std` stop as not in the reference yet, each saying which. Catalogue:
-  `qualified-definition-block-declaration`, `c-linkage-global-variable` (GCC).
-- Next: the rest of namespaces: inline and unnamed namespaces (and `A::inline B`), namespace aliases,
-  using-directives with [basic.lookup.udir] and [namespace.qual]'s search of nominated namespaces, and
-  using-declarations; then a way to provide `<typeinfo>`'s declarations of `std::type_info` and
-  `std::bad_cast` (DESIGN.md, component 12, proposes a header of the implementation); then
-  `dynamic_cast` to reference types and `typeid`, which then wait for nothing (`std::bad_cast` for
-  [expr.dynamic.cast]/10 and `std::type_info`, which must be declared before a `typeid`, [expr.typeid]/8;
-  [class.cdtor]/5 then reuses S22's checks); then the remaining items of S23's list: function-try-blocks
-  and noexcept-specifiers, with the noexcept operator and the implicit exception specifications of
-  [except.spec]/7 to /9; the rest of S14's list (delete-expressions, a virtual assignment operator,
-  pointers to member functions, reusing S18's representation, `sizeof(T())`); S18's small gaps (the
-  composite type of member pointers with similar but not identical member types, class names in
-  `Ty.describe`); [class.cdtor]/2's unspecified values (the provenance of glvalues obtained from `this`);
-  block variables of reference type with static storage duration, and a block variable with static
-  storage duration first initialized during the destruction of static objects; the constant
-  initialization of a pointer converted to a base class (`B* p = &d;` and the `dynamic_cast`s of S22,
-  dynamic in both implementations today, [basic.start.static]/2); only after those, the performance of
-  the states' lookups (each allocation's list is scanned).
+  `Formal/Lookup.lean`, `Formal/Binding.lean` and `Formal/Adl.lean` prove the cheap properties.
+  Catalogue: `qualified-definition-block-declaration`, `c-linkage-global-variable` (GCC).
+- Using-directives, unnamed and inline namespaces, namespace aliases (S25, MODEL 2.1, 2.3, 3, 5 and 14): a
+  using-directive is an event, `usingDirective(scope, ns, nsScope, encl, isInline)`, with the scopes of
+  the namespaces enclosing the nominated one, and the read `directives(scope)` answers it; the
+  definitions of an unnamed namespace (key `NsKey.unnamed(scope)`, one ID per scope,
+  `State.introduceUnnamed`) and of an inline namespace (`introduceNamespace` with `isInline`) commit the
+  directive the draft inserts ([namespace.unnamed]/1, [namespace.def.general]/6), which records that the
+  namespace is inline (/4, `State.isInlineNs`); an alias is a `decl` of kind `namespaceAlias(ns, scope)`,
+  no entity. Unqualified lookup is `unqualQ`: [basic.lookup.unqual]/1, /2 (`activeFrom`, `activeIn`: the
+  directives active in the scopes passed, transitively; each nominated namespace searched with the scope
+  of the chain that contains it), the searches united by `unite` (no discarding across searches;
+  [basic.lookup.general]/1: two types or namespaces that are not one, or a type or namespace with
+  anything else, are `Found.nsAmbiguous`; declarations of other kinds go to semantic analysis together,
+  which calls them ambiguous unless they are functions or one declaration, `Env.ambiguousRef`).
+  Qualified lookup in a namespace is `qualNs` ([namespace.qual]/1: the namespace and its inline namespace
+  set, `inlineSet`, then the namespaces nominated there, each a root once and each scope searched once,
+  `searchAll`); the lookups `nsName`, `inNs(s, w)` with `Want.ns` ([basic.lookup.udir]/1) and
+  `nominable(s)` ([basic.scope.scope]/7: for qualified declarator-ids and class-head-names, whose target
+  scope is that of the declaration found, and for [namespace.def.general]/2). Both parsers parse unnamed
+  and inline definitions, `A::inline B`, aliases and using-directives at namespace and block scope
+  (`Parse.namespaceDef`, `nsSpecifier`, `namespaceAlias`, `usingDirective`); a using-directive or alias in
+  a class is ill-formed. Argument-dependent lookup's associated namespaces are the innermost enclosing
+  non-inline namespaces and their inline namespace sets (`Adl.nonInline`, `Adl.inlineSet`). A function of
+  an unnamed namespace has internal linkage and so no C language linkage ([basic.link]/4, [dcl.link]/5;
+  `Env.internalNs`), and `main` with C language linkage is ill-formed ([basic.start.main]/3).
+  `Formal/Lookup.lean` proves that without directives the lookups are S24's and that `qualNs` ends on a
+  cycle and searches each scope once; `Formal/Binding.lean`, `Formal/Entities.lean` and `Formal/Adl.lean`
+  the binding, table and ADL properties. Using-declarations, attributes on namespaces and on
+  using-directives, splice-specifiers and a namespace-definition of `std` stop as not in the reference
+  yet, each saying which; so does an anonymous union of a namespace with internal linkage. Catalogue:
+  `namespace-alias-own-name` (Clang), `using-directive-undeclared-std`, `namespace-alias-undeclared-std`
+  (GCC), `namespace-definition-ambiguous-inline` (Clang), `qualified-definition-two-target-scopes`
+  (Clang), `c-linkage-internal`, `c-linkage-main`.
+- Next: using-declarations ([namespace.udecl]): at namespace and block scope first (the declarations
+  a using-declarator names replace it in a search, [basic.lookup.general]/3; conflicts,
+  [namespace.udecl]/10, /11; [namespace.qual]/2's `BD::a` example), then member using-declarations in
+  classes (inheriting constructors left for later); then a way to provide `<typeinfo>`'s declarations
+  of `std::type_info` and `std::bad_cast` (DESIGN.md, component 12, proposes a header of the
+  implementation); then `dynamic_cast` to reference types and `typeid`, which then wait for nothing
+  (`std::bad_cast` for [expr.dynamic.cast]/10 and `std::type_info`, which must be declared before a
+  `typeid`, [expr.typeid]/8; [class.cdtor]/5 then reuses S22's checks); then an anonymous union of a
+  namespace with internal linkage ([class.union.anon]/2, GCC rejects it); then the remaining items of
+  S23's list: function-try-blocks and noexcept-specifiers, with the noexcept operator and the implicit
+  exception specifications of [except.spec]/7 to /9; the rest of S14's list (delete-expressions, a
+  virtual assignment operator, pointers to member functions, reusing S18's representation,
+  `sizeof(T())`); S18's small gaps (the composite type of member pointers with similar but not identical
+  member types, class names in `Ty.describe`); [class.cdtor]/2's unspecified values (the provenance of
+  glvalues obtained from `this`); block variables of reference type with static storage duration, and a
+  block variable with static storage duration first initialized during the destruction of static
+  objects; the constant initialization of a pointer converted to a base class (`B* p = &d;` and the
+  `dynamic_cast`s of S22, dynamic in both implementations today, [basic.start.static]/2); S24's small
+  follow-ups (a redeclaration by a qualified name that is not a definition, default arguments in
+  block-scope function declarations, `extern` declarations, the C++ ill-formed messages that still
+  differ from the reference's); only after those, the performance of the states' lookups (each
+  allocation's list is scanned) and of the log's reads.

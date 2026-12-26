@@ -74,6 +74,14 @@ section numbers below refer to it.
   `Bool`s because it is empty for every class without a virtual base, and the schema's new form `*~`, a
   list printed only when it is not empty, then leaves the printed log of every program without a virtual
   base-specifier exactly as it was (the generator writes the test in both printers).
+- A using-directive is an event, `usingDirective` (S25), with the scopes of the namespaces enclosing the
+  one it nominates (`encl:ScopeId*`), and the read `directives(scope)` answers it, so the search of
+  [basic.lookup.unqual]/2, which asks which scopes contain a nominated namespace, and the inline
+  namespace set, from the directives the draft inserts for inline namespaces (`isInline`), read the log
+  only through reads; `NsKey` has `unnamed(scope)` for the unnamed namespace of a scope. Reason: a
+  directive's effect depends on where it is and what precedes the point, as a declaration's does, so
+  it belongs in the log, and tracked reuse needs a read that a directive answers. Programs without
+  these constructs print the same log.
 - A field of type `T?~` is an optional printed only when present (S24), as `T*~` is a list printed only
   when not empty: `Fun.free`'s namespace, `ns:NsId?~`, so that the printed table of functions of a
   program without a namespace-definition stays as it was. In C++ the test is the ID's `NONE`, or the
@@ -122,10 +130,13 @@ section numbers below refer to it.
   to the entity ([dcl.fct.default], [basic.link]/11).
 - A second definition of one entity runs the [basic.def.odr] comparison. It is
   on by default.
-- In the language subset the entities with IDs are the named namespaces, the functions, the classes,
-  the enumerations and the variables (MODEL 3). The parser decides a namespace's ID from its key, the
-  scope of the enclosing namespace and its name, at the definition that introduces its name; a
-  definition that extends it finds it by lookup, and the key must give the same ID (S24). The global
+- In the language subset the entities with IDs are the namespaces other than the global one, the
+  functions, the classes, the enumerations and the variables (MODEL 3). The parser decides a
+  namespace's ID from its key, the scope of the enclosing namespace and its name, at the definition
+  that introduces its name; a definition that extends it finds it by lookup, and the key must give the
+  same ID (S24); the unnamed namespace of a scope has the key of the scope alone, so every
+  unnamed-namespace-definition there gets one ID (S25). A namespace alias is a declaration without an
+  entity: it denotes its namespace by that namespace's ID (S25). The global
   namespace has no declaration and no ID; keys name it by the scope the log's first event opens. The functions are free functions, member functions, static member functions,
   constructors, destructors and assignment operators, those implicitly declared included; semantic
   analysis decides each declaration's function from its key before it stores the ID, so the
@@ -161,7 +172,11 @@ section numbers below refer to it.
   A namespace scope is one scope however many definitions the namespace has: the first opens it
   with an event, each later one enters it again without one, as a function body enters its
   parameter scope again (S24, MODEL 2.1); a class scope, by contrast, is opened anew for each
-  out-of-class definition and complete-class context and named by its class.
+  out-of-class definition and complete-class context and named by its class. A using-directive is an
+  event of the scope it inhabits (S25), the directives the draft inserts for unnamed and inline
+  namespaces included, so which directives are active at a point is the log up to it with the chain
+  there, as visibility of declarations is; unqualified and qualified lookup read them
+  (`directives(s)`), and the inline namespace set of a namespace is read from them too.
 - There is no single "visible" relation. Lookup uses `precedes` at one point,
   completeness and definitions use `reach` over the point set, and
   argument-dependent lookup uses its own rule. Each query states which.
@@ -640,7 +655,10 @@ Where the work actually stands, and what was deliberately done out of order:
   namespaces: named and nested namespace definitions with their extension, qualified names into
   them and `::`, definitions outside a namespace by qualified names, function declarations at block
   scope, and argument-dependent lookup, a pure function of the argument types and the tables, its
-  searches the classification query (S24), and so is overloading of functions, member functions,
+  searches the classification query (S24), and the rest of namespaces but using-declarations:
+  using-directives, events of the log read by unqualified and qualified lookup, unnamed and inline
+  namespaces with the directives the draft inserts for them, and namespace aliases (S25), and so is
+  overloading of functions, member functions,
   constructors and assignment operators (S3, S4); templates are not.
 - Step 1 is built for what the subset uses (S6):
   - the schema generator, with one schema, the event log and the tables of entities

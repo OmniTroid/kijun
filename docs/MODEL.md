@@ -79,6 +79,10 @@ define(class, base, final, head)    its definition begins, declaring its injecte
 complete(class)                 its closing brace                            [class.mem.general]/8
 enumComplete(enum)              after its enum-base if the underlying type is fixed, else its
                                 closing brace                                [dcl.enum]/6
+usingDirective(scope, ns, nsScope, encl, isInline)
+                                a using-directive inhabits scope and nominates the namespace ns,
+                                whose scope is nsScope, inside the namespaces whose scopes are
+                                encl (innermost first, the global scope last) [namespace.udir]/1
 ```
 
 A scope's region is the namespace scope of the global namespace, that of a named namespace, a block
@@ -107,6 +111,27 @@ lookup of the identifier in the enclosing namespace's scope, whose answer, the `
 it; nothing else records which definitions a namespace has. The global namespace has no declaration
 ([basic.namespace.general]/3): its scope is the one the log's first event opens, with the region
 `namespace` as before, so the logs of programs without a namespace-definition are unchanged.
+
+**[I]** (S25) A using-directive is an event of its own at its point, `usingDirective`, which inhabits the
+innermost scope (a namespace or a block scope, [namespace.udir]/2), so which directives precede a point
+and which scope each inhabits are read from the log as declarations are, by the read `directives(s)`
+(section 5). The directives the draft inserts implicitly are such events too, committed by the
+definition that introduces the namespace: an unnamed-namespace-definition is `inline`(opt) `namespace
+unique { }`, `using namespace unique;`, `namespace unique { body }` ([namespace.unnamed]/1), so its first
+definition commits `scope(namespace(ns))`, then `usingDirective(A, ns, s, ...)` in the enclosing
+namespace A, and binds no name (the unique identifier is not a name of the program); an inline
+namespace's directive "is implicitly inserted into the enclosing namespace as for an unnamed namespace"
+([namespace.def.general]/6), so an inline named namespace's first definition commits its `decl`, its
+`scope`, then the directive, with `isInline`. A directive records the scopes of the namespaces
+enclosing the one it nominates (`encl`), which say which scopes contain that namespace
+([basic.lookup.unqual]/2: "each namespace contained by S"), so the search reads no table; the parser
+computes them from the table of namespaces when it commits the event, and they never change. A later
+unnamed-namespace-definition of the same scope commits no second directive: the first precedes every
+point the second's would, inhabits the same scope and nominates the same namespace, so no lookup
+changes. The inline namespace set of a namespace ([namespace.def.general]/7) is then the transitive
+closure of the namespaces its scope's directives with `isInline` nominate. A namespace alias is a `decl`
+of the kind `namespaceAlias(ns, s)`, the namespace it denotes and its scope ([namespace.alias]/3, /4),
+which introduces no entity (section 3).
 
 A scope is an event so that a declaration can name the scope it inhabits without a second
 counter. In the subset every point is in one unit and no event carries an earlier point, so
@@ -156,26 +181,72 @@ adl_vis(D, C) = union over p in Π of the rule of [basic.lookup.argdep]/4, with 
 
 ```
 search(S, N, p) = { X | precedes(X, p) and N is bound to X in scope S }
-unqual(S, p)    = search(S, N, p) u (searches of namespaces nominated by active using-directives)
-                  if nonempty, else unqual(parent(S), p)           [basic.lookup.unqual]
+unqual(S, p)    = search(S, N, p) u (searches of namespaces contained by S nominated by
+                  using-directives active in a scope between p and S)
+                  if nonempty, else unqual(parent(S), p)           [basic.lookup.unqual]/2
 ```
 
-**[I]** (S24) In the subset the chain σ holds the namespace scopes the point is in, from the
-innermost: the scope of each enclosing named namespace, then the global scope, last
-([basic.lookup.unqual]/2: with no using-directives, `unqual` is the search of each scope of the chain
-in turn). Qualified lookup in a namespace ([namespace.qual]/1, without inline namespaces and
-using-directives) is `search(S_N, N', p)` of the one scope of the namespace: the classification
-query with the lookup `inNs(s, nested)`, whose only read is `names(s, N')` (`Formal/Lookup.lean`,
-`inNs_reads`); `nested` keeps only namespaces and types, for a name followed by `::`, as the
-unqualified lookup `nested` does ([basic.lookup.qual.general]/1). After the declarator-id of a
+**[I]** (S24, S25) In the subset the chain σ holds the scopes the point is in, from the innermost: block,
+function parameter and class scopes, the scope of each enclosing namespace, the global scope last.
+Unqualified lookup is `unqualQ` (`Lookup.lean`), [basic.lookup.unqual]/1 and /2 as written: for each
+scope S of the chain from the innermost, the unqualified search of S is the search of S and the
+searches of each namespace contained by S (its scope is S or `encl` of the directive holds S) that is
+nominated by a using-directive active in a scope U between the point and S; a directive is active in U
+at the point if it precedes the point and inhabits U or the scope of a namespace nominated by a
+directive active in U (/1), which `activeFrom` closes transitively from the `directives(U)` reads, each
+scope's read once, so a cycle of directives ends. The directives of the scopes passed accumulate
+(`pending`), only namespace and block scopes being read (no directive inhabits another,
+[namespace.udir]/2); a namespace searched for an inner S, having found nothing, is not searched again
+for an outer one, nor is S searched again when a directive nominates it. If the searches find nothing
+the lookup goes on to the parent scope. The note of [namespace.udir]/3 ("as if declared in the nearest
+enclosing namespace which contains both the using-directive and the designated namespace") follows from
+/2 for a directive that inhabits a scope of the chain; for one active transitively, /2 searches the
+nominated namespace with the innermost scope of the chain that contains it, whatever the scope of the
+directive that made it active, and so do Clang and GCC (`udir-nominated-not-contained.cpp`). The
+results of the searches of one unqualified search are united (`unite`) without discarding across
+searches: [basic.lookup.general]/4 discards classes and enumerations within a search (`declOf`), and
+"class and enumeration declarations are not discarded because of other declarations found in other
+searches" ([namespace.qual]/4, note). By [basic.lookup.general]/1 the declarations found are an overload
+set if they all denote functions, and otherwise ambiguous unless they all denote one entity: the parser
+decides what it can tell from the kinds (two types are one entity when they are one type, a typedef-name
+denoting its type; two namespace-names when they denote one namespace, an alias its namespace; a type
+or a namespace with anything else, two others, are ambiguous: `Found.nsAmbiguous`, ill-formed where the
+name is used); declarations of neither kind found by several searches are all handed to semantic
+analysis, which knows which are functions (`Env.ambiguousRef`: a variable, an enumerator or a parameter
+with any other declaration is ambiguous). With no using-directive in the log, `unqualQ` is S24's
+`searchChain`, the search of each scope in turn (`Formal/Lookup.lean`, `unqualQ_none`,
+`classify_unqual_none`: S24's [I] as a theorem).
+
+Qualified lookup in a namespace N is `qualNs` ([namespace.qual]/1): the searches of N's scope and of the
+scope of every element of N's inline namespace set (`inlineSet`, by the directives with `isInline`,
+[namespace.def.general]/6, /7: "will include members of the inline namespace even if there are
+declarations of that name in the enclosing namespace", so `N::x` finding `N::x` and `N::I::x` is
+ambiguous), and if they find nothing the qualified lookups in each namespace nominated by a directive
+that inhabits N or an element of its inline namespace set (in the log up to the point, so preceding it),
+the results of all united. A namespace in which a qualified lookup has already been made is not entered
+again ("if a using-directive refers to a namespace that has already been considered, it does not affect
+the result", the note; /3's cycle of A and B), and every scope's search is made once, a second request
+taking its recorded result (`searchAll`), so the semantics is that of the recursion of /1 with each
+namespace searched at most once (`Formal/Lookup.lean`, `qualNs_ok`); with no directives it is S24's
+search of N's scope (`classify_inNs_none`). The lookup `nominable(s)` is the searches of N and of its
+inline namespace set without directives: the declarations nominable in N ([basic.scope.scope]/7), to
+which a qualified declarator-id or class-head-name corresponds ([dcl.meaning.general]/3, [class.pre]/3)
+and in which a namespace-definition's identifier is looked up ([namespace.def.general]/2). In a
+using-directive and a namespace-alias-definition the lookups of the namespace-name and of the names of
+its nested-name-specifier consider only namespace names ([basic.lookup.udir]/1): the lookup `nsName`,
+unqualified, and `inNs(s, ns)`, the filter `Want.ns` beside `nested`. After the declarator-id of a
 declaration whose declarator-id is qualified, or the class-head-name of a class-specifier whose
-class-head-name is, the declaration is in the scope of the namespace or class the
-nested-name-specifier nominates ([basic.scope.namespace]/1, [basic.scope.class]/1), so the chain there
-is that scope, the scopes of the namespaces (and classes) enclosing it up to the innermost namespace
-of the chain at the declaration, then the rest of the chain (`State.inNamespace`, `State.inClass`);
-the namespace scopes are entered again, without events. The search argument-dependent lookup makes
-of an associated namespace is the query too, the lookup `fnsIn(s)`, with the same one read, from the
-point of the call (MODEL 14).
+class-head-name is, the declaration is in the scope of its target namespace or class
+([basic.scope.namespace]/1, [basic.scope.class]/1: "whose target scope is or is contained by the scope"),
+so the chain there is that scope, the scopes of the namespaces (and classes) enclosing it up to the
+innermost namespace of the chain at the declaration, then the rest of the chain (`State.inNamespace`,
+`State.inClass`); the namespace scopes are entered again, without events. **[I]** For a function defined
+by a qualified name, the target namespace is the one whose declaration its declarator corresponds to,
+which semantic analysis decides; the parser takes for the chain the scope of the first nominable
+declaration it found, which differs only when N and an inline namespace of N both declare functions of
+the name. The search argument-dependent lookup makes of an associated namespace is the query too, the
+lookup `fnsIn(s)`, with the one read `names(s, n)`, from the point of the call (MODEL 14): a search,
+which follows no directive ([basic.lookup.argdep]/4).
 
 **[D]** Completeness: `complete(K, p) iff reach_from(def(K), p) or p is in a
 complete-class context of K` ([class.mem.general]/11).
@@ -364,6 +435,8 @@ key is
 ```
 named(scope, name)    the namespace named `name` of the namespace whose scope is `scope` (the global
                       scope for one of the global namespace)       [namespace.def.general]/2
+unnamed(scope)        (S25) the unnamed namespace of the namespace whose scope is `scope`: every
+                      unnamed-namespace-definition there names it   [namespace.unnamed]/1
 ```
 
 The definition that introduces the name gets the entry of its key, a new one; a definition that
@@ -376,6 +449,46 @@ definition gets the ID of its first one (`namespace_extend_id`) and that a decla
 of a namespace has the key of a corresponding one in an earlier part, so gets its entity
 (`later_part_class`, `later_part_fun`). The table is printed after the event log, before the tables
 of classes and enumerations, only when it is not empty, by both implementations alike.
+
+**[I]** (S25) [namespace.unnamed]/1 replaces every unnamed-namespace-definition by `namespace unique`
+with one identifier `unique` per translation unit, so all those of one scope extend one namespace: its
+key is the scope, `unnamed(scope)`, and the first definition there gets a new entry, each later one the
+entry `find?` gives (`Formal/Entities.lean`, `unnamed_extend_id`); the subset has one translation unit,
+so the unique identifier "differs from all other identifiers in the program" by having no name at all.
+Whether a namespace is inline is decided by the definition that introduces it ([namespace.def.general]/4)
+and recorded by the using-directive that definition inserts into the enclosing namespace (`isInline`,
+section 2.1), not in the key or the table, which must not distinguish an inline definition from the
+extension of one (both have one key), nor in the `decl` event, which an unnamed namespace does not
+have: the directive is what makes the inline namespace's members usable in the enclosing namespace (/6)
+and what the inline namespace set (/7), qualified lookup and argument-dependent lookup read, so one
+event carries the fact and its effect. A definition with `inline` that extends a namespace whose
+first definition had none is ill-formed (/4), checked against that directive (`State.isInlineNs`,
+`State.insertedDirective`); one without `inline` extends an inline namespace and it stays inline. A
+namespace alias ([namespace.alias]) is a declaration that introduces no entity: its `decl` binds the
+name to the namespace it denotes, its underlying entity (/4), by that namespace's `NsId`, and the table
+is unchanged by it (`namespaceAlias_table`), as by a using-directive (`usingDirective_table`). Two
+declarations of a name in one scope that are a namespace-definition or alias and an alias denote one
+entity when their `NsId`s are equal, and then do not potentially conflict ([basic.scope.scope]/6, its
+example: `namespace B = A; namespace B = A; namespace B = B; namespace A = B;` have no effect, so the
+parser commits no event for them); an alias of another namespace, a namespace-definition of an alias's
+name, or a variable, function, class or enumeration of an alias's name conflicts, in either order
+(`Parse.namespaceAlias`, `Parse.notNamespace`). Catalogue `namespace-alias-own-name`: Clang rejects
+`namespace A = B;`.
+
+**[I]** (S25) Linkage. An unnamed namespace and every namespace declared in it have internal linkage, and
+so do the names of their members that would otherwise have external linkage ([basic.link]/4). In one
+translation unit linkage is observed only through the rules that use it, and in the subset those are:
+[dcl.link]/5, a linkage-specification gives C language linkage only to functions and variables whose
+names have external linkage, so a function declared with `extern "C"` in an unnamed namespace has no
+language linkage, its key has `cLinkage` false (`Env.internalNs`), and by [dcl.link]/7 it is not one
+entity with a function with C language linkage of its name in another namespace, nor with a global
+variable of its name (catalogue `c-linkage-internal`: Clang and GCC give it C language linkage, and
+reject the program; possibly a Core issue); [basic.start.main]/3, an entity named `main` with C language
+linkage in any namespace makes the program ill-formed, which such a function is not, and `main` in an
+unnamed or inline namespace does not belong to the global scope, so it is not the main function (a
+program with no other has no `main`, `ill-ns-unnamed-main.cpp`); and [class.union.anon]/2, an anonymous
+union in a namespace with external linkage must be `static`, which one of an unnamed namespace need not
+be: it stops as not in the reference yet (GCC rejects it, Clang accepts).
 
 **[I]** Variables are entities with IDs too (S11): the entries of the table of the schema's `VarKey`
 node, `Vars`, an equality-keyed table indexed by `VarId` (`schema/events.schema`, `Events.lean`,
@@ -485,7 +598,12 @@ construction; its reads are recorded by hand, and `--check-reuse` tests them (DE
 "Query reuse"). The lookups S24 added (`nested`, `inNs`, `fnsIn`) are kinds of lookup of the same query
 and read the log only through the same reads, so `classify_reuse` covers them with no new read and no
 change to `matches`: a namespace scope is a scope whose declarations are `decl` events, which the
-`names` read answers, in every part of the namespace (`inNs_reads`, `inNs_reuse`).
+`names` read answers, in every part of the namespace. S25 adds one read, `directives(s)`, answered by
+the `usingDirective` events that inhabit `s` (`Formal/Lookup.lean`, `directives_matches`), which the
+unqualified search reads for each namespace and block scope of the chain and for the scope of each
+nominated namespace, and qualified lookup for each namespace it enters and the elements of its inline
+namespace set; `matches` is generated with it, so `classify_reuse` covers the new lookups unchanged, and
+a directive invalidates exactly the classifications that read the directives of its scope.
 
 Reuse categories:
 
@@ -1111,12 +1229,15 @@ Error = ill-formed(message) | not in the reference yet(message)
 - **[D]** A construct outside the subset is recognized by how it starts, so that it stops as not
   in the reference yet instead of failing as something else and being called ill-formed. That
   covers:
-  - (since S24, when named namespaces, nested-namespace-definitions, `::` and qualified names into
-    namespaces came into the subset) inline namespaces, `namespace A::inline B`, unnamed namespaces,
-    namespace aliases, using-directives, using-declarations, attribute-specifier-seqs on a
-    namespace-definition, and a namespace-definition of `std` at global scope, each with a message
-    that says which (`later-ns-*.cpp`); before S24 every namespace-definition and alias stopped as "a
-    namespace definition or namespace alias", and `::x` as "a name qualified by '::' alone";
+  - (since S25, when using-directives, unnamed and inline namespaces and namespace aliases came into the
+    subset) using-declarations ("this using-declaration", at namespace, block and class scope:
+    `later-ns-using-decl*.cpp`), attribute-specifier-seqs on a namespace-definition, named or unnamed,
+    and on a using-directive ("an attribute"), splice-specifiers in a using-directive or alias, and a
+    namespace-definition of `std` at global scope, each with a message that says which; from S24 to S25
+    inline namespaces, `namespace A::inline B`, unnamed namespaces, namespace aliases and
+    using-directives stopped too, each with its message, and before S24 every namespace-definition and
+    alias stopped as "a namespace definition or namespace alias", and `::x` as "a name qualified by
+    '::' alone";
   - templates and concepts;
   - operator functions other than the assignment operator, and conversion functions;
   - lambda-expressions: a lambda-introducer followed by what can follow one, so `{[1] = 2}`
@@ -1158,7 +1279,8 @@ except `goto`, try-blocks included, every expression operator on those types, an
 (exceptions, S23: MODEL 9.1 and the entries below), and named namespaces (S24): named and nested
 namespace definitions, extended by later definitions, qualified names into them and `::`, definitions
 outside a namespace by qualified names, function declarations at block scope, and
-argument-dependent lookup (sections 2.1, 2.3, 3 and the entries below).
+argument-dependent lookup (sections 2.1, 2.3, 3 and the entries below), and (S25) using-directives,
+unnamed and inline namespaces and namespace aliases.
 
 - **[D]** (S24, a fix) [dcl.link]/2: the declaration of a linkage-specification of the form
   `extern "C" declaration` may be a function definition; `extern "C" int f() { ... }` was ill-formed
@@ -1400,8 +1522,15 @@ and the tournament in `formal/Cxx/Sema/Overload.lean`, section 7):
   without a namespace-definition (all classes, enumerations and functions belong to the global
   namespace, and ordinary lookup of a function that is not a member finds it in the global scope),
   the candidates are ordinary lookup's (`candidates_ordinary`): the old [I], that it would add
-  nothing there, as a theorem. Friends, templates, inline namespace sets and modules, the other
-  parts of /3 and /4, are not in the subset.
+  nothing there, as a theorem. Since S25 the associated namespaces are the innermost enclosing
+  non-inline namespaces of the associated entities and every element of their inline namespace sets
+  ([basic.lookup.argdep]/4; `Adl.nonInline`, `Adl.inlineSet`, over what the log's directives say,
+  `Env.inlineParent`, `Env.inlinesOf`), so a class of an inline namespace finds a function of the
+  enclosing namespace and the other way round (`ns-inline-adl.cpp`); each is searched by a search,
+  which follows no using-directive (`ill-adl-ignores-directive.cpp`); a class of an unnamed namespace
+  has that namespace, which is not inline unless declared so; with no inline namespace the associated
+  namespaces are S24's (`namespaces_no_inline`). Friends, templates and modules, the other parts of /3
+  and /4, are not in the subset.
 - **[I]** (S24) When ordinary lookup finds nothing, the call's arguments are analyzed before the name
   is called undeclared, since argument-dependent lookup needs their types; an argument that is
   ill-formed then leaves the call with the message "'f' was not declared", as before S24, rather than
@@ -1415,12 +1544,13 @@ and the tournament in `formal/Cxx/Sema/Overload.lean`, section 7):
   block scope is ill-formed ([dcl.fct.def.general]/2). Before S24 every one stopped as "a declaration
   of a function in this form is not in the reference yet".
 - **[D]** (S24) A namespace-definition inhabits a namespace scope ([namespace.def.general]/1): in a
-  class or a block it is ill-formed (a namespace alias in a block stops as not in the reference yet).
-  Its identifier is looked up in the scope of the enclosing namespace (/2): a namespace found is
+  class or a block it is ill-formed, `inline namespace` included (S25). Its identifier is looked up in
+  the scope of the enclosing namespace and (S25) of every element of its inline namespace set (/2,
+  `nominable`): a namespace found is
   extended, nothing found introduces the name, anything else is another entity of the name in that
   scope ([basic.scope.scope]/6), as is any declaration other than a namespace-definition of a name a
   namespace has there, in either order (`Parse.notNamespace`). `namespace A::B { }` is `namespace A {
-  namespace B { } }` (/9), its one `}` closing both. A namespace-name not followed by `::` is not an
+  namespace B { } }` (/8; S24 called it /9), its one `}` closing both. A namespace-name not followed by `::` is not an
   expression, and the lookup of a name followed by `::` considers only namespaces and types
   ([basic.lookup.qual.general]/1).
 - **[D]** (S24) A declaration whose declarator-id or class-head-name has a nested-name-specifier that
@@ -1441,6 +1571,53 @@ and the tournament in `formal/Cxx/Sema/Overload.lean`, section 7):
 - **[I]** (S24) An anonymous union at the scope of a named namespace, which has external linkage
   ([basic.link]/4), must be `static` ([class.union.anon]/2), as at global scope; `static` at namespace
   scope is not in the reference yet, so every such program is ill-formed or stops.
+- **[D]** (S25) Both parsers parse unnamed- and inline namespace-definitions (`inline namespace N`,
+  `inline namespace { }`), `inline` in an enclosing-namespace-specifier (`namespace A::inline B::C`, /8;
+  `inline` before a nested-namespace-definition is ill-formed, the grammar of /1), namespace-alias-
+  definitions and using-directives at namespace and block scope (`Parse.namespaceAlias`,
+  `Parse.usingDirective`, `Parse.nsSpecifier`; at block scope the statement is the alias statement,
+  which does nothing at run time). A using-directive in a class is ill-formed ([namespace.udir]/2), and
+  so is a namespace-alias-definition ([class.mem.general]/1: not a member-declaration). A
+  namespace-definition whose identifier is found in an inline namespace of the enclosing namespace A
+  extends that namespace, its target scope (/2), and the chain in its body is that namespace's scope and
+  those between it and A; one that finds two namespaces, in A and in an inline namespace of A, is
+  ambiguous (catalogue `namespace-definition-ambiguous-inline`: Clang accepts). **[I]** /2 says what the
+  definition does when the lookup finds a namespace-definition or nothing, not when it finds only a
+  declaration of another kind in an inline namespace of A: such a definition is ill-formed, as one
+  finding it in A is ([basic.scope.scope]/6).
+- **[D]** (S25) A qualified declarator-id `N::f` and a qualified class-head-name `N::C` correspond to
+  declarations nominable in N, those of N's scope and of the elements of its inline namespace set
+  ([basic.scope.scope]/7, [dcl.meaning.general]/3, [class.pre]/3; Clang and GCC accept, as the draft
+  does, `ns-inline-define-qualified.cpp`), all of one target scope, the declaration's: a definition that
+  corresponds to `N::f(int)` and `N::I::f(int)` is ill-formed (catalogue
+  `qualified-definition-two-target-scopes`: Clang accepts), and one whose only corresponding declaration
+  is in a namespace N nominates by a using-directive corresponds to none (`ill-udir-qual-definition.cpp`).
+  Semantic analysis decides the target namespace from the lookup set the parser hands it (the
+  nominable search), trying the key of the function in each namespace whose scope binds one of its
+  declarations (`hits`).
+- **[D]** (S25) The lookups of the namespace-name of a using-directive or a namespace-alias-definition and
+  of the names of its nested-name-specifier consider only namespaces ([basic.lookup.udir]/1): a variable
+  of the block does not hide the namespace (`udir-namespace-only.cpp`), nor does a member type of an
+  enclosing class, a class scope having no namespace members (`udir-class-member-type.cpp`), and a class
+  or a variable of the name is not found (`ill-udir-class.cpp`, `ill-ns-alias-not-namespace.cpp`). With no declaration of
+  `std`, `using namespace std;` and `namespace s = std;` are ill-formed: nothing is found, and the
+  implicit declarations of the allocation functions do not introduce `std`
+  ([basic.stc.dynamic.general]/2, note; catalogue `using-directive-undeclared-std`, Clang and GCC, and
+  `namespace-alias-undeclared-std`, GCC).
+- **[I]** (S25) Declarations that are neither types nor namespaces found by several searches reach
+  semantic analysis together (`Ref.decls`, in the order of the searches, each latest first, a
+  declaration found twice once), which calls them ambiguous where the name is used
+  (`Env.ambiguousRef`, at an id-expression and at the name of a call) unless none is a variable, an
+  enumerator or a parameter, or there is only one: the functions among them form one overload set
+  ([namespace.udir]/8: no function is excluded because another has the same signature, so two such are
+  an ambiguous call, `ill-udir-overload-example-f.cpp`), and a function with C language linkage
+  declared in two namespaces is one candidate (`udir-names-example.cpp`).
+- **[D]** (S25, a fix) [basic.start.main]/3: a program that declares an entity named `main` with C
+  language linkage, in any namespace, is ill-formed, as is the main function declared with a
+  linkage-specification other than `"C++"`; both implementations accepted `extern "C" int main()` at
+  global scope and in a named namespace before S25 (catalogue `c-linkage-main`: Clang and GCC accept
+  them). A function of an unnamed namespace has no language linkage (section 3), so `namespace { extern
+  "C" int main(); }` is not such an entity (`ns-unnamed-c-main.cpp`).
 - **[I]** Not accepted yet: overloading a function with C language linkage ([dcl.link]) or `main`, a
   default argument of a member function (a complete-class context, [class.mem.general]/7), the
   composite pointer type of similar pointer types that differ below the first level ([expr.type]/4.6,
