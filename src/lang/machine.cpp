@@ -3,6 +3,7 @@
 #include "lang.h"
 #include "memptr.h"
 #include "dyncast.h"
+#include "except.h"
 
 namespace lang {
 namespace {
@@ -116,6 +117,49 @@ struct Machine {
 
   bool stopped = false;
   char stopMsg[600];
+  // An exception in flight ([except.throw]; Stop.thrown and Unwind in Machine.lean): the allocation of
+  // its exception object, the guard that receives it (NONE for the program, where no handler was found),
+  // the call depth from which the objects of the frames are destroyed on its way, and the situation in
+  // which the guard invokes std::terminate instead of a handler getting control (nullptr for none).
+  struct Exc {
+    bool active = false;
+    u32 alloc = 0, guard = NONE, depth = 0;
+    const char* term = nullptr;
+  };
+  Exc exc;
+  // What ends the search for a handler ([except.handle]; Guard in Machine.lean), oldest first, each
+  // identified by its index: a try block whose compound-statement control is in (TS::Try, its statement);
+  // the body of a function with a non-throwing exception specification at a call depth, and whether its own
+  // objects are destroyed before std::terminate (/7); the initialization of a non-block variable
+  // ([basic.start.dynamic]/8); the initialization of a handler's variable, at a call depth
+  // ([except.throw]/9).
+  enum class GK : u8 { Try, Nothrow, Init, Mechanism };
+  struct Guard {
+    GK kind;
+    u32 stmt, depth;
+    bool own;
+  };
+  Vec<Guard> guards;
+  // The exception objects of the active handlers, the most recently activated last: that one is the
+  // currently handled exception ([except.handle]/9, /10; State.caught).
+  Vec<u32> caughtObjs;
+  // The depth of calls (Ctx.depth): 0 at the program's start, one more in each function called.
+  u32 callDepth = 0;
+  // In the initialization of a handler's variable: the exception object and how the handler matched it
+  // (TK::Caught, TK::CaughtValue; Ctx.caught).
+  bool inCaught = false;
+  u32 caughtAlloc = 0;
+  except::Conv caughtConv;
+  // For each initialization of an object by a list in progress, from its mark in `known` on: its
+  // subobjects known to be initialized whose initialization completed (TK::Done), the last completed last,
+  // with their types and whether each is destroyed as a complete object ([except.ctor]/3; State.known).
+  struct Known {
+    Loc l;
+    TypeId ty;
+    bool complete;
+  };
+  Vec<Known> known;
+  Vec<u32> knownMarks;
   // String literal objects created so far, and the bytes the program wrote.
   struct StrObj { Basic b; u32 from, n, alloc; };
   Vec<StrObj> strings;
@@ -160,7 +204,114 @@ struct Machine {
     return stop("undefined", m);
   }
   bool internal(const char* msg) { return stop("internal", msg); }
-
+  // std::terminate ([except.terminate]) in the situation the message names.
+  bool terminate(const char* msg) { return stop("terminate", msg); }
+  // Whether an execution that stopped destroys the objects of a frame at call depth `d` on its way: an
+  // exception in flight whose unwinding reaches that frame ([except.ctor]/1, /2; unwinds).
+  bool unwinds(u32 d) const { return !stopped && exc.active && d >= exc.depth; }
+  // Runs the cleanup `f` on the way of the exception in flight, which it leaves as it was (an exception
+  // the cleanup throws and handles is its own); the exception goes on.
+  template <class F>
+  bool cleanup(F f) {
+    Exc saved = exc;
+    exc = Exc{};
+    if (!f()) return false;
+    exc = saved;
+    return false;
+  }
+  // The situations of std::terminate the search for a handler ends in ([except.terminate]/1).
+  static constexpr const char* termNoHandler = "no handler matches the exception ([except.handle]/8)";
+  static constexpr const char* termNothrow =
+      "the search for a handler leaves the body of a function with a non-throwing exception specification ([except.handle]/7)";
+  static constexpr const char* termInit =
+      "the initialization of a non-block variable with static storage duration exits via an exception ([basic.start.dynamic]/8)";
+  static constexpr const char* termMechanism =
+      "the initialization of a handler's variable, which the exception handling mechanism invokes, exits via an exception ([except.throw]/9)";
+  except::Tables excTables() const { return except::Tables{&prog.excClasses, &prog.excBases}; }
+  // The first handler of the try block `sid` that matches an exception object of type `e`
+  // ([except.handle]/3, /4; Catch.select).
+  bool select(u32 sid, TypeId e, u32& k, except::Conv& conv) const {
+    const TStmt& s = prog.stmts[sid];
+    except::Tables tab = excTables();
+    for (u32 i = 0; i < s.hN; i++) {
+      const THandler& h = prog.handlers[s.hFrom + i];
+      if (except::handles(types, tab, h.any, h.ty, e, conv)) {
+        k = i;
+        return true;
+      }
+    }
+    return false;
+  }
+  bool throwTo(u32 a, u32 g, u32 d, const char* term) {
+    exc = Exc{true, a, g, d, term};
+    return false;
+  }
+  // Throwing the exception object at allocation `a` ([except.throw]/2; raise in Machine.lean): the
+  // search for the nearest handler that matches, among the guards, newest first, decides where control
+  // goes and how far the stack is unwound on the way.
+  bool raise(u32 a) {
+    TypeId e = allocs[a].ty;
+    for (u32 i = guards.n; i > 0; i--) {
+      const Guard& g = guards[i - 1];
+      u32 k;
+      except::Conv conv;
+      switch (g.kind) {
+        case GK::Try:
+          if (select(g.stmt, e, k, conv)) return throwTo(a, i - 1, 0, nullptr);
+          break;
+        case GK::Nothrow: return throwTo(a, i - 1, g.own ? g.depth : g.depth + 1, termNothrow);
+        case GK::Mechanism: return throwTo(a, i - 1, g.depth + 1, termMechanism);
+        case GK::Init: return prog.unwindUncaught ? throwTo(a, i - 1, 0, termInit) : terminate(termInit);
+      }
+    }
+    return prog.unwindUncaught ? throwTo(a, NONE, 0, termNoHandler) : terminate(termNoHandler);
+  }
+  // The guard `g`, just removed, received the outcome of what it guarded: an exception for which it
+  // invokes std::terminate does so (terminateAt).
+  bool terminateAt(u32 g, bool good) {
+    if (good || stopped || !exc.active || exc.guard != g) return good;
+    if (!exc.term) return internal("an exception for a handler at a guard that has none");
+    return terminate(exc.term);
+  }
+  // [except.ctor]/3: the subobject at `l`, of type `ty`, of the object the innermost list of
+  // initializations in progress initializes, is known to be initialized and its initialization complete
+  // (TK::Done); those within it are destroyed with it, by its destruction (knownDone).
+  void knownDone(const Loc& l, TypeId ty, bool complete) {
+    if (knownMarks.n == 0) return;
+    u32 mark = knownMarks[knownMarks.n - 1], w = mark;
+    for (u32 i = mark; i < known.n; i++) {
+      const Loc& x = known[i].l;
+      bool inner = x.alloc == l.alloc && x.pathN > l.pathN;
+      for (u32 k = 0; inner && k < l.pathN; k++) inner = x.path[k] == l.path[k];
+      if (!inner) known[w++] = known[i];
+    }
+    known.n = w;
+    known.push(Known{l, ty, complete});
+  }
+  // An initialization of an object by a list: the subobjects it records as known to be initialized are
+  // destroyed, the last completed first, when an exception terminates it ([except.ctor]/3; initKnown).
+  template <class F>
+  bool initKnown(F f) {
+    knownMarks.push(known.n);
+    bool good = f();
+    u32 mark = knownMarks[knownMarks.n - 1];
+    knownMarks.n--;
+    if (!good && unwinds(callDepth)) {
+      Exc saved = exc;
+      exc = Exc{};
+      bool ok = true;
+      for (u32 i = known.n; ok && i > mark; i--) {
+        Known k = known[i - 1];
+        ok = destroyObj(k.l, k.ty, k.complete);
+      }
+      known.n = mark;
+      if (!ok) return false;
+      exc = saved;
+      return false;
+    }
+    known.n = mark;
+    return good;
+  }
   u32 scalarCount(TypeId ty) const { return L.cellCount(types, ty); }
   // The type of the object at `path`.
   TypeId typeAt(TypeId ty, const u32* path, u32 n) const { return L.typeAt(types, ty, path, n); }
@@ -1030,6 +1181,11 @@ struct Machine {
   // initialization is sequenced before the next ([dcl.init.aggr]/8, [dcl.init.list]/4);
   // `fresh` starts the accesses of each anew, for the initialization of a declared object.
   bool initList(const Loc& base, u32 from, u32 n, bool fresh, bool asBase = false) {
+    // the initialization of a declared object (initObject in Machine.lean)
+    if (fresh) return initKnown([&] { return initItems(base, from, n, fresh, asBase); });
+    return initItems(base, from, n, fresh, asBase);
+  }
+  bool initItems(const Loc& base, u32 from, u32 n, bool fresh, bool asBase) {
     for (u32 i = 0; i < n; i++) {
       const TInit in = prog.inits[from + i];
       Loc target;
@@ -1039,6 +1195,10 @@ struct Machine {
       if (x.kind == TK::SetState) {
         // a step that records construction states: not an initialization of the subobject
         good = setStates(target, x);
+      } else if (x.kind == TK::Done) {
+        // [except.ctor]/3: the subobject is known to be initialized
+        knownDone(target, static_cast<TypeId>(x.value), x.flag);
+        good = true;
       } else if (x.kind == TK::InThis) {
         // [expr.prim.this]/5: in a default member initializer, `this` points to the object
         // whose member it initializes
@@ -1134,7 +1294,8 @@ struct Machine {
       case TK::AsBase: return evalInto(x.a, l, true);
       case TK::Build:
         // zero-initialized, then the values written in element order ([dcl.init.aggr]/8)
-        return storeVal(l, zeroObj(static_cast<TypeId>(x.value))) && initList(l, x.argsFrom, x.argsN, false);
+        if (!storeVal(l, zeroObj(static_cast<TypeId>(x.value)))) return false;
+        return initKnown([&] { return initList(l, x.argsFrom, x.argsN, false); });
       case TK::Cond: {
         if (x.flag) break;
         u64 c;
@@ -1178,7 +1339,12 @@ struct Machine {
   }
   void endParams(const Vec<u32>& params) {
     for (u32 i = 0; i < params.n; i++)
-      if (params[i] != NONE) allocs[params[i]].live = false;
+      if (params[i] != NONE) {
+        // (one destroyed at the end of the full-expression is one of its temporaries already)
+        bool temp = false;
+        for (u32 k = 0; k < temps.n && !temp; k++) temp = temps[k] == params[i];
+        if (!temp) allocs[params[i]].live = false;
+      }
   }
   // A class prvalue reached as a value: semantic analysis gives every evaluated class prvalue
   // its result object, an object it initializes or a temporary it materializes
@@ -1198,6 +1364,19 @@ struct Machine {
   bool full(F f) {
     u32 mark = temps.n;
     bool good = f();
+    // [except.ctor]/2: an exception leaving it destroys the temporaries constructed then
+    if (!good && unwinds(callDepth)) {
+      Exc saved = exc;
+      exc = Exc{};
+      bool ok = true;
+      for (u32 i = temps.n; ok && i > mark; i--)
+        if (allocs[temps[i - 1]].live && needsDtor(allocs[temps[i - 1]].ty)) ok = destroyObj(Loc{temps[i - 1], {}, 0}, allocs[temps[i - 1]].ty);
+      for (u32 i = mark; ok && i < temps.n; i++) allocs[temps[i]].live = false;
+      temps.n = mark;
+      if (!ok) return false;
+      exc = saved;
+      return false;
+    }
     // [class.temporary]/4, /8: the temporaries are destroyed in the reverse order of their
     // construction, and their lifetimes end
     for (u32 i = temps.n; good && i > mark; i--)
@@ -1585,7 +1764,7 @@ struct Machine {
     const TExpr& x = prog.exprs[e];
     switch (x.kind) {
       case TK::Var: case TK::Deref: case TK::Assign: case TK::Compound: case TK::StrLit: case TK::Temp:
-      case TK::Member: case TK::MemAccess: case TK::Activate: case TK::Base:
+      case TK::Member: case TK::MemAccess: case TK::Activate: case TK::Base: case TK::Caught:
         return true;
       case TK::Cond: return x.flag;
       case TK::Comma: return isLvalue(x.b);
@@ -1703,7 +1882,11 @@ struct Machine {
       case TK::Temp:
         // [conv.rval]: the prvalue initializes the temporary, its result object
         l = Loc{alloc(static_cast<TypeId>(x.value), false), {}, 0};
-        if (!initSub(l, x.a)) return false;
+        // one whose initialization an exception leaves is not constructed, and is not destroyed
+        if (!initSub(l, x.a)) {
+          if (unwinds(callDepth)) allocs[l.alloc].live = false;
+          return false;
+        }
         // [class.temporary]/11: temporaries are destroyed in the reverse order of their
         // initialization, so one is listed once its initialization is complete
         temps.push(l.alloc);
@@ -1805,6 +1988,23 @@ struct Machine {
       }
       case TK::Comma:
         return evalDiscard(x.a, old, rhs) && evalL(x.b, old, rhs, l);
+      // [except.handle]/15: the exception object, or its base class subobject the handler is of
+      case TK::Caught: {
+        if (!inCaught) return internal("the exception object outside the initialization of a handler's variable");
+        if (caughtConv.kind == except::ConvKind::Base) {
+          Ptr q;
+          return upcastPtr(caughtConv.cls, caughtConv.base->path, caughtConv.base->pathN, addrOf(Loc{caughtAlloc, {}, 0}), true, q) &&
+                 derefPtr(q, l);
+        }
+        l = Loc{caughtAlloc, {}, 0};
+        return true;
+      }
+      // an operand of `?:` that is a throw-expression ([expr.cond]/2): it does not complete
+      case TK::ThrowE: case TK::Rethrow: {
+        Val v;
+        if (!evalR(e, old, rhs, v)) return false;
+        return internal("a throw-expression that completed");
+      }
       default:
         return internal("not an lvalue");
     }
@@ -2127,6 +2327,24 @@ struct Machine {
         if (f && types[f->ret].kind == TyKind::Class) return noResult();
         return invoke(e, nullptr, out);
       }
+      case TK::ThrowE: {
+        // [except.throw]/3: the exception object, an object with dynamic storage duration, copy-initialized
+        // from the operand ([expr.throw]/2); /6: uncaught once its initialization is complete. One whose
+        // initialization an exception leaves is not constructed: that exception goes on
+        u32 a = alloc(static_cast<TypeId>(x.value), false);
+        if (!initSub(Loc{a, {}, 0}, x.a)) {
+          if (unwinds(callDepth)) allocs[a].live = false;
+          return false;
+        }
+        return raise(a);
+      }
+      case TK::Rethrow:
+        // [expr.throw]/3: the currently handled exception ([except.handle]/10) is rethrown, with its
+        // exception object, and is uncaught again ([except.throw]/7)
+        if (caughtObjs.n == 0) return terminate("a throw-expression with no operand is evaluated when no exception is being handled ([expr.throw]/3)");
+        return raise(caughtObjs[caughtObjs.n - 1]);
+      // [except.handle]/15: the value of the exception object, converted by the match ([except.handle]/3)
+      case TK::CaughtValue: return caughtValue(static_cast<TypeId>(x.value), out);
       case TK::ThisPtr: out = thisVal; return true;
       case TK::Ctor: return noResult();
       case TK::SetDynamic: case TK::SetState: return internal("a step of construction outside an initialization");
@@ -2431,22 +2649,49 @@ struct Machine {
     hasResult = result != nullptr;
     if (result) resultLoc = *result;
     bool good = true;
-    // a constructor first initializes its object, each initialization a full-expression
-    // ([class.base.init]/7, /15)
-    if (obj) {
-      Loc o = *obj;
-      // [class.base.init]/7, /15: the virtual base class subobjects first, by the constructor of the most
-      // derived object only; a delegating constructor's target runs as it does
-      for (u32 i = 0; complete && i < f->vinitN && good; i++) good = full([&] { return initList(o, f->vinitFrom + i, 1, false); });
-      bool asBase = f->delegates && !complete;
-      for (u32 i = 0; i < f->initN && good; i++) good = full([&] { return initList(o, f->initFrom + i, 1, false, asBase); });
+    callDepth++;
+    // [except.handle]/7: the search for a handler that leaves the body of a function with a non-throwing
+    // exception specification ends there, in std::terminate
+    u32 gid = guards.n;
+    if (f->nothrow >= 0) guards.push(Guard{GK::Nothrow, NONE, callDepth, f->nothrow == 1});
+    TypeId oty = obj ? typeAt(allocs[obj->alloc].ty, obj->path, obj->pathN) : 0;
+    {
+      // [except.ctor]/3: the initialization of the object by the constructor, its list and its body, an
+      // exception terminating it destroying the subobjects known to be initialized (initKnown)
+      auto run = [&] {
+        bool g = true;
+        // a constructor first initializes its object, each initialization a full-expression
+        // ([class.base.init]/7, /15)
+        if (obj) {
+          Loc o = *obj;
+          // [class.base.init]/7, /15: the virtual base class subobjects first, by the constructor of the most
+          // derived object only; a delegating constructor's target runs as it does
+          for (u32 i = 0; complete && i < f->vinitN && g; i++) g = full([&] { return initList(o, f->vinitFrom + i, 1, false); });
+          bool asBase = f->delegates && !complete;
+          for (u32 i = 0; i < f->initN && g; i++) g = full([&] { return initList(o, f->initFrom + i, 1, false, asBase); });
+          if (!g) return false;
+        }
+        // an implicit assignment's virtual base class subobjects, for the object assigned only (TFun.vbody)
+        if (g && complete && f->vbodyN > 0) g = execBlock(f->vbodyFrom, f->vbodyN, flow, ret);
+        if (g) g = execBlock(f->bodyFrom, f->bodyN, flow, ret);
+        // [except.ctor]/4: the compound-statement of a delegating constructor exits via an exception: the
+        // object's destructor is invoked
+        if (!g && obj && unwinds(callDepth) && f->delegates) {
+          Loc o = *obj;
+          g = cleanup([&] { return destroyObj(o, oty, complete); });
+        }
+        return g;
+      };
+      good = obj ? initKnown(run) : run();
     }
-    // an implicit assignment's virtual base class subobjects, for the object assigned only (TFun.vbody)
-    if (good && complete && f->vbodyN > 0) good = execBlock(f->vbodyFrom, f->vbodyN, flow, ret);
-    if (good) good = execBlock(f->bodyFrom, f->bodyN, flow, ret);
     // a constructor's steps after its body: its object's construction is complete, unless it runs as a
     // delegating constructor's target (MODEL.md 9.1)
     if (good && obj && finish) good = initList(*obj, f->finishFrom, f->finishN, false);
+    if (f->nothrow >= 0) {
+      guards.n = gid;
+      good = terminateAt(gid, good);
+    }
+    callDepth--;
     thisVal = savedThis;
     hasResult = savedHas;
     resultLoc = savedResult;
@@ -2468,8 +2713,10 @@ struct Machine {
     Vec<u32> made;
     bool good = execSeq(prog.lists.p + from, n, made, flow, ret);
     // [stmt.dcl]/2: the block's variables are destroyed in the reverse order of their
-    // construction when control leaves it
+    // construction when control leaves it; [except.ctor]/2: also when an exception leaves it, those
+    // constructed and not yet destroyed, in the reverse order of the completion of their construction
     if (good) good = destroyAll(made.p, made.n);
+    else if (unwinds(callDepth)) good = cleanup([&] { return destroyAll(made.p, made.n); });
     free(made.p);
     locals.n = savedLocals;
     return good;
@@ -2486,8 +2733,13 @@ struct Machine {
         // a jump past the declaration leaves the object uninitialized ([stmt.dcl]/2)
         u32 a = alloc(s.ty, s.flag && !seeking);
         locals.push(Bind{s.obj, a});
+        if (!seeking && !full([&] { return initList(Loc{a, {}, 0}, s.listFrom, s.listN, true); })) {
+          // the variable is not constructed and is not destroyed (its subobjects known to be initialized
+          // are, [except.ctor]/3, initKnown)
+          if (unwinds(callDepth)) allocs[a].live = false;
+          return false;
+        }
         made.push(a);
-        if (!seeking && !full([&] { return initList(Loc{a, {}, 0}, s.listFrom, s.listN, true); })) return false;
       } else if (s.kind == TS::Group) {
         if (!execSeq(prog.lists.p + s.listFrom, s.listN, made, flow, ret)) return false;
         if (flow != Flow::Normal) return true;
@@ -2563,8 +2815,16 @@ struct Machine {
         const TGlobal& g = prog.globals[gi];
         // its dynamic initialization, in the context of its declaration ([basic.start.static]/2: a
         // constant-initialized one was initialized at the program's start)
-        if (!g.constant && !full([&] { return initList(Loc{globals[gi].alloc, {}, 0}, g.initFrom, g.initN, true); }))
+        if (!g.constant && !full([&] { return initList(Loc{globals[gi].alloc, {}, 0}, g.initFrom, g.initN, true); })) {
+          if (unwinds(callDepth)) {
+            // [stmt.dcl]/3: an initialization that exits via an exception is not complete, and is tried
+            // again the next time control enters the declaration: the object has not begun its
+            // construction (MODEL.md 9.1)
+            staticPhase[gi] = 0;
+            if (g.unconstructed != NONE) setStates(Loc{globals[gi].alloc, {}, 0}, prog.exprs[g.unconstructed]);
+          }
           return false;
+        }
         // [I] constructed, for the order of destruction ([basic.start.term]/4), when its initialization
         // completes, a constant-initialized one as if dynamically initialized
         staticPhase[gi] = 2;
@@ -2595,6 +2855,7 @@ struct Machine {
         u32 savedLocals = locals.n;
         Vec<u32> made;
         bool good = execSeq(&one, 1, made, flow, ret);
+        if (!good && unwinds(callDepth)) good = cleanup([&] { return destroyAll(made.p, made.n); });
         for (u32 i = 0; i < made.n; i++) allocs[made[i]].live = false;
         free(made.p);
         locals.n = savedLocals;
@@ -2619,6 +2880,7 @@ struct Machine {
         bool good = execSeq(&init, 1, made, flow, ret);
         if (good && flow == Flow::Normal) good = loop(s.e, s.e2, s.s3, true, flow, ret);
         if (good) good = destroyAll(made.p, made.n);
+        else if (unwinds(callDepth)) good = cleanup([&] { return destroyAll(made.p, made.n); });
         free(made.p);
         locals.n = savedLocals;
         return good;
@@ -2635,8 +2897,136 @@ struct Machine {
         return full([&] { return evalR(s.e, Val(), Val(), ret); });
       case TS::Break: flow = Flow::Break; return true;
       case TS::Continue: flow = Flow::Continue; return true;
+      case TS::Try: {
+        // [except.throw]/2: the try block is the nearest while control is in its compound-statement
+        u32 g = guards.n;
+        guards.push(Guard{GK::Try, id, 0, false});
+        bool good = execBlock(s.listFrom, s.listN, flow, ret);
+        guards.n = g;
+        if (good || stopped || !exc.active || exc.guard != g) return good;
+        // [except.handle]/4: its first handler that matches
+        u32 k;
+        except::Conv conv;
+        u32 a = exc.alloc;
+        if (!select(id, allocs[a].ty, k, conv)) return internal("a try block that the search found without a handler that matches");
+        exc = Exc{};
+        return handle(a, conv, prog.handlers[s.hFrom + k], flow, ret);
+      }
     }
     return internal("bad statement");
+  }
+
+  // The handler `h` gets control for the exception object at `a`, which it matches by `conv`
+  // ([except.handle]/3; handle in Machine.lean): its variable, a block variable of its scope, is
+  // initialized from the exception object ([except.handle]/15) by the exception handling mechanism
+  // ([except.throw]/9); the handler is then active and the exception the currently handled one (/9, /10)
+  // until the handler exits, when its variable is destroyed after the objects of its compound-statement,
+  // and then, unless the handler exits by rethrowing and while no other active handler is for it, the
+  // exception object ([except.throw]/4).
+  bool handle(u32 a, const except::Conv& conv, const THandler& h, Flow& flow, Val& ret) {
+    u32 savedLocals = locals.n;
+    Vec<u32> made;
+    bool good = true;
+    if (h.hasVar) {
+      u32 v = alloc(h.varTy, false);
+      locals.push(Bind{h.var, v});
+      reads.n = 0;
+      writes.n = 0;
+      u32 g = guards.n;
+      guards.push(Guard{GK::Mechanism, NONE, callDepth, false});
+      bool savedIn = inCaught;
+      u32 savedA = caughtAlloc;
+      except::Conv savedConv = caughtConv;
+      inCaught = true;
+      caughtAlloc = a;
+      caughtConv = conv;
+      u32 tmp = NONE;
+      if (h.hasTemp && !except::direct(conv)) {
+        // [dcl.init.ref]/5: a temporary holding the converted value, which the reference binds to
+        tmp = alloc(h.tempTy, false);
+        Val cv;
+        good = caughtValue(h.tempTy, cv) && storeVal(Loc{tmp, {}, 0}, cv) && storeVal(Loc{v, {}, 0}, ptrVal(addrOf(Loc{tmp, {}, 0})));
+      } else {
+        good = full([&] { return initList(Loc{v, {}, 0}, h.initFrom, h.initN, true); });
+      }
+      inCaught = savedIn;
+      caughtAlloc = savedA;
+      caughtConv = savedConv;
+      guards.n = g;
+      good = terminateAt(g, good);
+      if (!good) {
+        locals.n = savedLocals;
+        free(made.p);
+        return false;
+      }
+      if (tmp != NONE) {
+        locals.push(Bind{h.temp, tmp});
+        made.push(tmp);
+      }
+      made.push(v);
+    }
+    // [except.handle]/9: the handler is active
+    caughtObjs.push(a);
+    good = execBlock(h.bodyFrom, h.bodyN, flow, ret);
+    // /15: the variable's lifetime ends when the handler exits, after the objects of the handler
+    bool exits = good || unwinds(callDepth);
+    bool rethrown = !good && !stopped && exc.active && exc.alloc == a;
+    if (exits) {
+      Exc saved = exc;
+      exc = Exc{};
+      // (the variable first, then the temporary it binds: `made` is in the order of construction)
+      bool ok = destroyAll(made.p, made.n);
+      if (!ok) {
+        free(made.p);
+        locals.n = savedLocals;
+        return false;
+      }
+      exc = saved;
+    }
+    for (u32 i = caughtObjs.n; i > 0; i--)
+      if (caughtObjs[i - 1] == a) {
+        for (u32 j = i - 1; j + 1 < caughtObjs.n; j++) caughtObjs[j] = caughtObjs[j + 1];
+        caughtObjs.n--;
+        break;
+      }
+    // [except.throw]/4: a point of potential destruction of the exception object, unless the handler exits
+    // by rethrowing; the last of them destroys it
+    bool other = false;
+    for (u32 i = 0; i < caughtObjs.n; i++) other |= caughtObjs[i] == a;
+    if (exits && !rethrown && !other) {
+      Exc saved = exc;
+      exc = Exc{};
+      bool ok = destroyAll(&a, 1);
+      if (!ok) {
+        free(made.p);
+        locals.n = savedLocals;
+        return false;
+      }
+      exc = saved;
+    }
+    free(made.p);
+    locals.n = savedLocals;
+    return good;
+  }
+  // The exception object's value converted by the match (TK::CaughtValue), for a temporary of type `ty`.
+  bool caughtValue(TypeId ty, Val& out) {
+    if (!inCaught) return internal("the exception object outside the initialization of a handler's variable");
+    Val v;
+    if (!readAt(Loc{caughtAlloc, {}, 0}, allocs[caughtAlloc].ty, v)) return false;
+    switch (caughtConv.kind) {
+      case except::ConvKind::PtrBase: {
+        Ptr q;
+        if (!upcastPtr(caughtConv.cls, caughtConv.base->path, caughtConv.base->pathN, v.p, true, q)) return false;
+        out = ptrVal(q);
+        return true;
+      }
+      case except::ConvKind::Null:
+        out = types[ty].kind == TyKind::MemPtr ? memPtrVal(Ptr()) : ptrVal(Ptr());
+        return true;
+      default:
+        out = v;
+        return true;
+    }
   }
 
   // Iteration, [stmt.while], [stmt.do], [stmt.for]. `test` says whether the condition is
@@ -2677,16 +3067,30 @@ struct Machine {
     for (int phase = 0; phase < 2; phase++)
       for (u32 i = 0; i < prog.globals.n; i++) {
         const TGlobal& g = prog.globals[i];
-        if (g.constant == (phase == 0) && !(phase == 1 && g.block) &&
-            !full([&] { return initList(Loc{globals[i].alloc, {}, 0}, g.initFrom, g.initN, true); }))
-          return false;
+        if (g.constant == (phase == 0) && !(phase == 1 && g.block)) {
+          // [basic.start.dynamic]/8: a dynamic initialization that exits via an exception invokes
+          // std::terminate
+          u32 gd = guards.n;
+          if (phase == 1) guards.push(Guard{GK::Init, NONE, 0, false});
+          bool good = full([&] { return initList(Loc{globals[i].alloc, {}, 0}, g.initFrom, g.initN, true); });
+          if (phase == 1) {
+            guards.n = gd;
+            good = terminateAt(gd, good);
+          }
+          if (!good) return false;
+        }
         if (phase == 1 && !g.block) constructed.push(i);
       }
     Vec<u32> none;
     Val r;
     const TFun* f = prog.def(prog.main);
     if (!f) return internal("no main");
-    if (!call(f, none, Val(), nullptr, r)) return false;
+    if (!call(f, none, Val(), nullptr, r)) {
+      // the stack unwound when no handler is found ([except.handle]/8, the policy)
+      if (!stopped && exc.active && exc.term) return terminate(exc.term);
+      if (!stopped && exc.active) return internal("an exception for a handler that left the program");
+      return false;
+    }
     // [basic.start.term]/1, /4: returning from main destroys the constructed objects with static storage
     // duration, in the reverse order of their deemed construction; [stmt.dcl]/4: a block variable only
     // if it was constructed
@@ -2718,7 +3122,12 @@ int run(const Target& t, const Program& prog, const Types& types, FILE* out, FIL
     fprintf(outcome, "exit %lld\n", static_cast<long long>(v));
     return 0;
   }
+  if (!m.stopped) {
+    fprintf(outcome, "internal: an exception outside the program\n");
+    return 3;
+  }
   fprintf(outcome, "%s\n", m.stopMsg);
+  if (strncmp(m.stopMsg, "not in the reference yet", 24) == 0) return 4;
   return strncmp(m.stopMsg, "internal", 8) == 0 ? 3 : 1;
 }
 

@@ -24,8 +24,18 @@ enum class ParamEnd : u8 { Itanium };
 // once, first; those of its base classes, called for base class subobjects, do not.
 enum class VBaseAssign : u8 { EachBase, Once };
 
+// [except.handle]/7, /8, [except.terminate]/2, implementation-defined: whether the stack is unwound before
+// std::terminate when no matching handler is found, and how far when the search for a handler leaves
+// the body of a function with a non-throwing exception specification (TerminateUnwind in Policy.lean).
+// Itanium: as Clang and GCC do on the Itanium C++ ABI, not unwound when no handler is found, unwound up
+// to the non-throwing function, its own automatic objects not destroyed. Full: unwound, up to main's
+// objects or those of the initialization of a non-block variable when no handler is found, and the
+// non-throwing function's own automatic objects too.
+enum class TerminateUnwind : u8 { Itanium, Full };
+
 struct Policy {
   Order order = Order::LeftToRight;
   ParamEnd paramEnd = ParamEnd::Itanium;
   VBaseAssign vbaseAssign = VBaseAssign::EachBase;
+  TerminateUnwind terminateUnwind = TerminateUnwind::Itanium;
 };

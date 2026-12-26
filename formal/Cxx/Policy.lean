@@ -49,6 +49,38 @@ def VBaseAssign.byName : String → Option VBaseAssign
   | "once" => some .once
   | _ => none
 
+/-- [except.handle]/7, /8, [except.terminate]/2, implementation-defined: whether the stack is unwound
+before `std::terminate` is invoked when no matching handler is found, and how far when the search for a
+handler leaves the body of a function with a non-throwing exception specification (unwound, unwound
+partially, or not at all). Every other situation that invokes `std::terminate` does not unwind the
+stack further (/2). -/
+inductive TerminateUnwind where
+  /-- As Clang and GCC do on the Itanium C++ ABI (MODEL.md 14, the probes): when no handler is found,
+  the stack is not unwound; when the search leaves a non-throwing function, it is unwound up to that
+  function: the objects of the functions it called are destroyed, its own automatic objects are not. -/
+  | itanium
+  /-- The stack is unwound: when no handler is found, every automatic object is destroyed, up to those
+  of `main` or of the initialization of a non-block variable; when the search leaves a non-throwing
+  function, its own automatic objects too. -/
+  | full
+  deriving BEq, Repr, DecidableEq
+
+def TerminateUnwind.byName : String → Option TerminateUnwind
+  | "itanium" => some .itanium
+  | "full" => some .full
+  | _ => none
+
+/-- Whether the stack is unwound when no handler is found. -/
+def TerminateUnwind.uncaught : TerminateUnwind → Bool
+  | .itanium => false
+  | .full => true
+
+/-- Whether the automatic objects of the non-throwing function whose body the search leaves are
+destroyed before `std::terminate`; those of the functions it called are in either case. -/
+def TerminateUnwind.own : TerminateUnwind → Bool
+  | .itanium => false
+  | .full => true
+
 structure Policy where
   /-- The order of the evaluations the draft leaves unsequenced or indeterminately sequenced. -/
   order : Order := .leftToRight
@@ -56,6 +88,8 @@ structure Policy where
   paramEnd : ParamEnd := .itanium
   /-- How often an implicitly-defined assignment operator assigns a virtual base class subobject. -/
   vbaseAssign : VBaseAssign := .eachBase
+  /-- How far the stack is unwound before `std::terminate`. -/
+  terminateUnwind : TerminateUnwind := .itanium
   deriving Repr
 
 def Policy.default : Policy := {}

@@ -263,6 +263,13 @@ int main(int argc, char** argv) {
       else if (strcmp(o, "once") == 0) policy.vbaseAssign = VBaseAssign::Once;
       else bad = true;
     }
+    // how far the stack is unwound before std::terminate (formal/Cxx/Policy.lean)
+    else if (strcmp(a, "--terminate-unwind") == 0 && more) {
+      const char* o = argv[++i];
+      if (strcmp(o, "itanium") == 0) policy.terminateUnwind = TerminateUnwind::Itanium;
+      else if (strcmp(o, "full") == 0) policy.terminateUnwind = TerminateUnwind::Full;
+      else bad = true;
+    }
     else if (strcmp(a, "--answers") == 0 && more) bad = !readAnswers(argv[++i], cfg, arena);
     else if (strcmp(a, "--check-reuse") == 0 && runMode) checkReuse = true;
     else if (a[0] != '-' && !path) path = a;
@@ -273,6 +280,7 @@ int main(int argc, char** argv) {
             "usage: kijun (lex | lex-full | pp-tokens | pp-full | tokens | run | events | floats) [--dialect standard|clang|gcc|msvc]\n"
             "           [--order ltr|rtl] (run: the order of evaluations the draft leaves open)\n"
             "           [--vbase-assign each|once] (run: how often an implicit assignment assigns a virtual base)\n"
+            "           [--terminate-unwind itanium|full] (run: how far the stack is unwound before std::terminate)\n"
             "           (events: the event log of phase 7, one event a line, then the functions)\n"
             "           [--check-reuse] (run, events: check each reuse of a name's classification)\n"
             "           [-I dir]... [--predef file] [--answers file] FILE\n");

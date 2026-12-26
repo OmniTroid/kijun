@@ -55,13 +55,44 @@ structure Alloc where
   lifetime. Not a cell: layouts, `cellIndex` and the records of the dynamic type do not see it. -/
   states : List (List Nat × CState) := []
 
-/-- Why an execution stopped. -/
+/-- An exception in flight ([except.throw]): where the search for a handler ended, at the throw
+(`raise`), and how far the stack is unwound on the way there ([except.ctor]). `guard` is the guard that
+receives it (`Guard`), `none` for the program itself, where no handler was found; the objects of the
+frames at call depth `depth` and deeper are destroyed on the way (`unwinds`); `term` is the situation in
+which the guard invokes `std::terminate` instead of a handler getting control. -/
+structure Unwind where
+  guard : Option Nat
+  depth : Nat
+  term : Option String
+
+/-- Why an execution stopped, or an exception in flight. -/
 inductive Stop where
   | undefined : String → Stop        -- an operation with undefined behavior
   | erroneous : String → Stop        -- an operation with erroneous behavior ([intro.abstract]/6: may terminate)
   | unspecified : String → Stop      -- a result the draft leaves unspecified that the executor does not choose
   | limit : String → Stop            -- a policy limit
   | internal : String → Stop
+  /-- An exception thrown and not yet handled: the allocation of its exception object ([except.throw]/3)
+  and where it goes. Not an error: the cleanup points destroy objects on its way ([except.ctor]) and the
+  try block of the handler the search found gives it control ([except.handle]). -/
+  | thrown : Nat → Unwind → Stop
+  /-- `std::terminate` invoked ([except.terminate]), in the situation the message names. -/
+  | terminate : String → Stop
+  /-- An execution that reaches what the reference does not model yet. -/
+  | notYet : String → Stop
+
+/-- What ends the search for a handler ([except.handle]), newest first in `State.guards`, each with an
+identity (its position from the bottom of the stack): a try block whose compound-statement control is
+in, with the types of its handlers ([except.throw]/2: the most recently entered and not yet exited);
+the body of a function with a non-throwing exception specification at a call depth, and whether its own
+objects are destroyed before `std::terminate` (/7, `TFun.nothrow`); the initialization of a non-block
+variable ([basic.start.dynamic]/8); the initialization of a handler's variable, which the exception
+handling mechanism invokes ([except.throw]/9), at a call depth. -/
+inductive Guard where
+  | tryB : Nat → List (Option Ty) → Guard
+  | nothrow : Nat → Nat → Bool → Guard
+  | init : Nat → Guard
+  | mechanism : Nat → Nat → Guard
 
 structure State where
   allocs : Array Alloc := #[]
@@ -95,12 +126,41 @@ structure State where
   terminating : Bool := false
   layouts : Layouts := {}
   target : Target := {}
+  /-- The guards of the search for a handler, newest first (`Guard`). -/
+  guards : List Guard := []
+  /-- The exception objects of the active handlers, the most recently activated first: the first is
+  the currently handled exception ([except.handle]/9, /10). -/
+  caught : List Nat := []
+  /-- For each initialization of an object by a list in progress, newest first: its subobjects known to
+  be initialized whose initialization completed (`TExpr.done`), the last completed first, with their
+  types and whether each is destroyed as a complete object ([except.ctor]/3). -/
+  known : List (List (Loc × Ty × Bool)) := []
 
 /-- The machine's monad. A stop keeps the state reached, so the output written before it
 survives ([intro.abstract]/8: the observable behavior up to that point). -/
 abbrev M := EStateM Stop State
 
 def stop {α : Type} (s : Stop) : M α := throw s
+
+/-- The outcome of `m`: its value, or why it stopped, with the state it reached. -/
+def attempt {α : Type} (m : M α) : M (Except Stop α) :=
+  tryCatch (do pure (.ok (← m))) (fun e => pure (.error e))
+
+/-- Whether an execution that stopped with `e` destroys the objects of a frame at call depth `d` on its
+way: an exception in flight whose unwinding reaches that frame ([except.ctor]/1, /2). -/
+def unwinds (d : Nat) : Stop → Bool
+  | .thrown _ u => d ≥ u.depth
+  | _ => false
+
+/-- Runs `m` with the guard `mk g` on top of the stack, `g` its identity: the outcome of `m`, the guard
+removed whatever it is. -/
+def guarded {α : Type} (mk : Nat → Guard) (m : M α) : M (Nat × Except Stop α) := do
+  let saved := (← get).guards
+  let g := saved.length
+  modify fun s => { s with guards := mk g :: saved }
+  let r ← attempt m
+  modify fun s => { s with guards := saved }
+  pure (g, r)
 def ub {α : Type} (rule msg : String) : M α := stop (.undefined s!"{msg} {rule}")
 
 def tick : M Unit := do
@@ -986,7 +1046,7 @@ structure Frame where
 /-- Whether a typed expression is an lvalue. -/
 def isLvalue : TExpr → Bool
   | .var .. | .deref .. | .assign .. | .compound .. | .strLit .. | .temp .. | .member .. | .memAccess .. | .activate ..
-  | .base .. => true
+  | .base .. | .caught => true
   | .cond l .. => l
   | .comma _ b => isLvalue b
   | _ => false
@@ -1002,6 +1062,11 @@ structure Ctx where
   /-- In a function returning a class: the object its return statement initializes, the
   result object of the call ([dcl.init.general]/16, [stmt.return]/2). -/
   result : Option Loc := none
+  /-- The depth of calls: 0 at the program's start, one more in each function called. -/
+  depth : Nat := 0
+  /-- In the initialization of a handler's variable: the exception object and how the handler matched
+  it (`TExpr.caught`, `TExpr.caughtValue`; [except.handle]/15). -/
+  caught : Option (Nat × Catch.Conv) := none
 
 /-- Whether objects of the type have a destructor to run: a class whose destructor is not
 trivial, or an array of them ([class.dtor]/8). -/
@@ -1010,17 +1075,91 @@ def needsDtor (p : Program) : Ty → Bool
   | .array _ et _ => needsDtor p et
   | _ => false
 
+/-- The table of the classes thrown (`Program.excClasses`), for the match ([except.handle]/3). -/
+def excTables (p : Program) (k : Lookup.ClassId) : Option Catch.ExcClass := p.excClasses.find? (·.cls == k)
+
+/-- Whether a guard ends the search for a handler of an exception object of type `e`: a try block with
+a handler that matches ([except.handle]/3, /6), anything else that the search does not pass. -/
+def Guard.ends (p : Program) (e : Ty) : Guard → Bool
+  | .tryB _ hs => (Catch.select (excTables p) hs e).isSome
+  | _ => true
+
+/-- The situations of `std::terminate` the search for a handler ends in ([except.terminate]/1). -/
+def termNoHandler : String := "no handler matches the exception ([except.handle]/8)"
+def termNothrow : String :=
+  "the search for a handler leaves the body of a function with a non-throwing exception specification ([except.handle]/7)"
+def termInit : String :=
+  "the initialization of a non-block variable with static storage duration exits via an exception ([basic.start.dynamic]/8)"
+def termMechanism : String :=
+  "the initialization of a handler's variable, which the exception handling mechanism invokes, exits via an exception ([except.throw]/9)"
+
+/-- Throwing the exception object at allocation `a` ([except.throw]/2): the search for the nearest handler
+that matches, among the guards, newest first, decides where control goes and how far the stack is
+unwound on the way: to a try block's handler, every object since its compound-statement was entered
+([except.ctor]/2); to a function with a non-throwing exception specification, `std::terminate` after the
+objects of the functions it called and, as the policy recorded (`TFun.nothrow`), its own
+([except.handle]/7, [except.terminate]/2); to the initialization of a handler's variable,
+`std::terminate` after the functions that initialization called ([except.throw]/9: they exit via the
+exception); no handler (/8), also for the initialization of a non-block variable, `std::terminate`, the
+stack unwound first or not as the policy recorded (`Program.unwindUncaught`). -/
+def raise {α : Type} (p : Program) (a : Nat) : M α := do
+  let st ← get
+  let al ← getAlloc a
+  match st.guards.find? (·.ends p al.ty) with
+  | some (.tryB g _) => throw (.thrown a { guard := some g, depth := 0, term := none })
+  | some (.nothrow g d own) => throw (.thrown a { guard := some g, depth := if own then d else d + 1, term := some termNothrow })
+  | some (.mechanism g d) => throw (.thrown a { guard := some g, depth := d + 1, term := some termMechanism })
+  | some (.init g) =>
+    if p.unwindUncaught then throw (.thrown a { guard := some g, depth := 0, term := some termInit })
+    else stop (.terminate termInit)
+  | none =>
+    if p.unwindUncaught then throw (.thrown a { guard := none, depth := 0, term := some termNoHandler })
+    else stop (.terminate termNoHandler)
+
+/-- The guard `g` received what `r` gives: an exception for which it invokes `std::terminate` does so;
+anything else goes on. -/
+def terminateAt {α : Type} (g : Nat) (r : Except Stop α) : M α :=
+  match r with
+  | .ok v => pure v
+  | .error (.thrown a u) =>
+    if u.guard == some g then
+      match u.term with
+      | some m => stop (.terminate m)
+      | none => stop (.internal "an exception for a handler at a guard that has none")
+    else throw (.thrown a u)
+  | .error e => throw e
+
+/-- [except.ctor]/3: the subobject at `l`, of type `ty`, of the object the innermost list of
+initializations in progress initializes, is known to be initialized and its initialization complete
+(`TExpr.done`); those within it are destroyed with it, by its destruction. -/
+def knownDone (l : Loc) (ty : Ty) (complete : Bool) : M Unit :=
+  modify fun s => match s.known with
+    | f :: rest =>
+      let inner (x : Loc × Ty × Bool) : Bool := x.1.alloc == l.alloc && l.path.isPrefixOf x.1.path && x.1.path != l.path
+      { s with known := ((l, ty, complete) :: f.filter (!inner ·)) :: rest }
+    | [] => s
+
 mutual
 
 /-- Runs a full-expression: the temporaries it creates are destroyed as its last step, in the
-reverse order of their construction, and their lifetimes end ([class.temporary]/4, /8). -/
+reverse order of their construction, and their lifetimes end ([class.temporary]/4, /8); also when an
+exception leaves it, those constructed then, on the way of the exception ([except.ctor]/2). -/
 def fullExprD {α : Type} (fuel : Nat) (c : Ctx) (m : M α) : M α :=
   match fuel with
   | 0 => stop (.limit "evaluation nested too deeply")
   | fuel + 1 => do
-    let (r, made) ← withTemps m
-    destroyAll fuel c made
-    pure r
+    let outer := (← get).temps
+    modify fun s => { s with temps := [] }
+    let r ← attempt m
+    let made := (← get).temps
+    modify fun s => { s with temps := outer }
+    match r with
+    | .ok r => do
+      destroyAll fuel c made
+      pure r
+    | .error e => do
+      if unwinds c.depth e then destroyAll fuel c made
+      throw e
 
 /-- Destroy the objects of the allocations, in order, and end their lifetimes. -/
 def destroyAll (fuel : Nat) (c : Ctx) (allocs : List Nat) : M Unit :=
@@ -1208,7 +1347,12 @@ def evalL (fuel : Nat) (c : Ctx) (e : TExpr) : M Loc :=
     | .temp ty e => do
       -- [conv.rval]: the prvalue initializes the temporary, its result object
       let a ← alloc ty (noCells (← get).layouts ty)
-      initSub fuel c { alloc := a, path := [] } e
+      -- one whose initialization an exception leaves is not constructed, and is not destroyed
+      match ← attempt (initSub fuel c { alloc := a, path := [] } e) with
+      | .ok _ => pure ()
+      | .error x => do
+        if unwinds c.depth x then kill [a]
+        throw x
       -- [class.temporary]/11: temporaries are destroyed in the reverse order of their
       -- initialization, so one is listed once its initialization is complete
       modify fun s => { s with temps := a :: s.temps }
@@ -1275,6 +1419,19 @@ def evalL (fuel : Nat) (c : Ctx) (e : TExpr) : M Loc :=
     | .comma a b => do
       evalDiscard fuel c a
       evalL fuel c b
+    -- [except.handle]/15: the exception object, or its base class subobject the handler is of
+    | .caught =>
+      match c.caught with
+      | some (a, .base n) => do
+        match (← getAlloc a).ty with
+        | .classT d => derefPtr (← upcastPtr c.prog d n (← addrOf { alloc := a, path := [] }))
+        | _ => stop (.internal "a base class subobject of an exception object not of class type")
+      | some (a, _) => pure { alloc := a, path := [] }
+      | none => stop (.internal "the exception object outside the initialization of a handler's variable")
+    -- an operand of `?:` that is a throw-expression ([expr.cond]/2): it does not complete
+    | .throwE .. | .rethrow => do
+      let _ ← evalR fuel c e
+      stop (.internal "a throw-expression that completed")
     | _ => stop (.internal "not an lvalue")
 
 def evalDiscard (fuel : Nat) (c : Ctx) (e : TExpr) : M Unit :=
@@ -1295,7 +1452,16 @@ def initParams (fuel : Nat) (c : Ctx) (items : List ((Ty × Bool) × TExpr)) (ac
     match items with
     | ((ty, atEnd), a) :: items => do
       let p ← alloc ty (noCells (← get).layouts ty)
-      initSub fuel c { alloc := p, path := [] } a
+      -- a parameter whose initialization an exception leaves is not constructed; those before it
+      -- that the function would destroy when it exits end now ([expr.call]/7)
+      match ← attempt (initSub fuel c { alloc := p, path := [] } a) with
+      | .ok _ => pure ()
+      | .error x => do
+        -- (those destroyed at the end of the full-expression are its temporaries already)
+        if unwinds c.depth x then do
+          let ts := (← get).temps
+          kill (p :: acc.filter (!ts.contains ·))
+        throw x
       -- [expr.call]/7, implementation-defined, decided by semantic analysis (`paramAtEnd`): a
       -- parameter destroyed at the end of the full-expression of the call is one of its
       -- temporaries; the others end when the function exits. Either way in the reverse order of
@@ -1481,20 +1647,48 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
       match ((c.prog.def? f).map (·.ret) : Option Ty) with
       | some (Ty.classT _) => noResult
       | _ => invoke fuel c e none
+    | .throwE ty init => do
+      -- [except.throw]/3: the exception object, an object with dynamic storage duration, copy-initialized
+      -- from the operand ([expr.throw]/2); /6: uncaught once its initialization is complete. One whose
+      -- initialization an exception leaves is not constructed: that exception goes on
+      let a ← alloc ty (noCells (← get).layouts ty)
+      match ← attempt (initSub fuel c { alloc := a, path := [] } init) with
+      | .ok _ => raise c.prog a
+      | .error x => do
+        if unwinds c.depth x then kill [a]
+        throw x
+    | .rethrow => do
+      -- [expr.throw]/3: the currently handled exception ([except.handle]/10) is rethrown, with its
+      -- exception object, and is uncaught again ([except.throw]/7)
+      match (← get).caught with
+      | a :: _ => raise c.prog a
+      | [] => stop (.terminate "a throw-expression with no operand is evaluated when no exception is being handled ([expr.throw]/3)")
+    | .caughtValue ty =>
+      -- [except.handle]/15: the value of the exception object, converted by the match ([except.handle]/3)
+      match c.caught with
+      | some (a, conv) => do
+        let al ← getAlloc a
+        let v ← readAt { alloc := a, path := [] } al.ty
+        match conv, ty with
+        | .ptrBase d n, _ => pure (.ptr (← upcastPtr c.prog d n (← asPtr v)))
+        | .null, .memPtr .. => pure (.memPtr none)
+        | .null, _ => pure (.ptr .null)
+        | _, _ => pure v
+      | none => stop (.internal "the exception object outside the initialization of a handler's variable")
     | .thisPtr => pure c.this
     | .zero ty =>
       match ty with
       | .array .. | .classT _ => do pure (.obj (zeroList (← get).layouts 1000 ty))
       | t => pure (zeroOf t)
     | .inThis .. => stop (.internal "a default member initializer outside an initialization")
-    | .setDynamic .. | .setState .. => stop (.internal "a step of construction outside an initialization")
+    | .setDynamic .. | .setState .. | .done .. => stop (.internal "a step of construction outside an initialization")
     | .target .. => stop (.internal "the initialization by a target constructor outside an initialization")
     -- the assignment of a base class subobject by an implicitly-defined assignment operator, which
     -- does not assign its virtual base class subobjects (`TFun.vbody`, policy `VBaseAssign.once`)
     | .asBase (e@(.mcall ..)) => invoke fuel c e none false
     | .asBase .. => stop (.internal "the initialization of a base class subobject outside an initialization")
     | .var .. | .deref .. | .assign .. | .compound .. | .strLit .. | .temp .. | .member .. | .memAccess .. | .activate ..
-    | .base .. =>
+    | .base .. | .caught =>
       stop (.internal "lvalue used as a prvalue")
 
 /-- Initialize the object at `loc` with the prvalue `e` of class type: the object is the
@@ -1507,7 +1701,7 @@ def evalInto (fuel : Nat) (c : Ctx) (e : TExpr) (loc : Loc) : M Unit :=
     | .build ty inits => do
       -- zero-initialized, then the values written in element order ([dcl.init.aggr]/8)
       storeVal loc (.obj (zeroList (← get).layouts 1000 ty))
-      initList fuel c loc inits
+      initKnown fuel c (initList fuel c loc inits)
     | .cond _ cnd a b => do
       let cv ← asInt (← evalR fuel c cnd)
       evalInto fuel c (if cv != 0 then a else b) loc
@@ -1561,6 +1755,8 @@ def initList (fuel : Nat) (c : Ctx) (loc : Loc) : List (List Nat × TExpr) → M
       match e with
       -- a step that records construction states: not an initialization of the subobject
       | .setState st qs => qs.forM fun q => do setStateAt (← subLoc target q) st
+      -- [except.ctor]/3: the subobject is known to be initialized
+      | .done ty complete => knownDone target ty complete
       | .inThis p x => do
         -- [expr.prim.this]/5: in a default member initializer, `this` points to the object
         -- whose member it initializes
@@ -1739,27 +1935,60 @@ def call (fuel : Nat) (c : Ctx) (f : TFun) (params : List Nat) (this : Val) (res
   | fuel + 1 => do
     tick
     let locals := (f.params.map (Obj.var ·.1)).zip params
-    let c' := { c with frame := { locals := locals.reverse }, this := this, result := result }
-    -- a constructor first initializes its object, each initialization a full-expression
-    -- ([class.base.init]/7, /15)
-    match obj with
-    | some o => do
-      -- [class.base.init]/7, /15: the virtual base class subobjects first, by the constructor of the
-      -- most derived object only; a delegating constructor's target runs as it does
-      if complete then f.vinits.forM fun i => fullExprD fuel c (initList fuel c' o [i])
-      let inits := if f.delegates && !complete then f.inits.map fun (p, e) => (p, TExpr.asBase e) else f.inits
-      inits.forM fun i => fullExprD fuel c (initList fuel c' o [i])
-    | none => pure ()
-    -- an implicit assignment's virtual base class subobjects, for the object assigned only
-    -- (`TFun.vbody`)
-    let (flow, _) ← execBlock fuel c' (if complete then f.vbody ++ f.body else f.body)
-    -- a constructor's steps after its body: its object's construction is complete, unless it runs as a
-    -- delegating constructor's target (MODEL.md 9.1)
-    match obj with
-    | some o => if finish then f.finish.forM fun i => initList fuel c' o [i]
-    | none => pure ()
-    -- [expr.call]/7: the parameters semantic analysis did not give to the full-expression
-    kill ((f.paramsAtEnd.zip params).filterMap fun (atEnd, p) => if atEnd then none else some p)
+    let c' := { c with frame := { locals := locals.reverse }, this := this, result := result, depth := c.depth + 1,
+                       caught := none }
+    -- [expr.call]/7: the parameters semantic analysis did not give to the full-expression, whose lifetime
+    -- ends when the function exits, also via an exception
+    let own := (f.paramsAtEnd.zip params).filterMap fun (atEnd, p) => if atEnd then none else some p
+    let run : M Flow := do
+      let ty ← match obj with
+        | some o => do pure ((← get).layouts.typeAt (← getAlloc o.alloc).ty o.path)
+        | none => pure (Ty.basic .void)
+      -- [except.ctor]/3: the initialization of the object by the constructor, its list and its body, an
+      -- exception terminating it destroying the subobjects known to be initialized (`initKnown`)
+      let known : M Flow → M Flow := if obj.isSome then initKnown fuel c' else id
+      let flow ← known do
+        -- a constructor first initializes its object, each initialization a full-expression
+        -- ([class.base.init]/7, /15)
+        match obj with
+        | some o => do
+          -- [class.base.init]/7, /15: the virtual base class subobjects first, by the constructor of the
+          -- most derived object only; a delegating constructor's target runs as it does
+          if complete then f.vinits.forM fun i => fullExprD fuel c' (initList fuel c' o [i])
+          let inits := if f.delegates && !complete then f.inits.map fun (p, e) => (p, TExpr.asBase e) else f.inits
+          inits.forM fun i => fullExprD fuel c' (initList fuel c' o [i])
+        | none => pure ()
+        -- an implicit assignment's virtual base class subobjects, for the object assigned only
+        -- (`TFun.vbody`)
+        match ← attempt (execBlock fuel c' (if complete then f.vbody ++ f.body else f.body)) with
+        | .ok (flow, _) => pure flow
+        | .error x => do
+          match obj with
+          | some o =>
+            -- [except.ctor]/4: the compound-statement of a delegating constructor exits via an
+            -- exception: the object's destructor is invoked
+            if unwinds c'.depth x && f.delegates then destroyObj fuel c' o ty complete
+          | none => pure ()
+          throw x
+      -- a constructor's steps after its body: its object's construction is complete, unless it runs as a
+      -- delegating constructor's target (MODEL.md 9.1)
+      match obj with
+      | some o => if finish then f.finish.forM fun i => initList fuel c' o [i]
+      | none => pure ()
+      pure flow
+    -- [except.handle]/7: the search for a handler that leaves the body of a function with a
+    -- non-throwing exception specification ends there, in `std::terminate`
+    let r ← match f.nothrow with
+      | none => attempt run
+      | some ownObjs => do
+        let (g, r) ← guarded (fun g => .nothrow g c'.depth ownObjs) run
+        attempt (terminateAt g r)
+    match r with
+    | .error x => do
+      if unwinds c'.depth x then kill own
+      throw x
+    | .ok flow => do
+    kill own
     match flow with
     | .ret v => pure v
     | _ =>
@@ -1771,13 +2000,36 @@ sequenced before the next ([dcl.init.aggr]/8, [dcl.init.list]/4). -/
 def initObject (fuel : Nat) (c : Ctx) (a : Nat) (inits : List (List Nat × TExpr)) : M Unit :=
   match fuel with
   | 0 => stop (.limit "evaluation nested too deeply")
+  | fuel + 1 => initKnown fuel c (initItems fuel c a inits)
+
+/-- The initializations of `initObject`, each sequenced before the next. -/
+def initItems (fuel : Nat) (c : Ctx) (a : Nat) (inits : List (List Nat × TExpr)) : M Unit :=
+  match fuel with
+  | 0 => stop (.limit "evaluation nested too deeply")
   | fuel + 1 =>
     match inits with
     | [] => pure ()
     | (path, e) :: rest => do
       initList fuel c { alloc := a, path := [] } [(path, e)]
       modify fun s => { s with reads := [], writes := [] }
-      initObject fuel c a rest
+      initItems fuel c a rest
+
+/-- An initialization of an object by a list: the subobjects it records as known to be initialized are
+destroyed, the last completed first, when an exception terminates it ([except.ctor]/3; the
+initializations of an object by a delegating constructor's target are the target's). -/
+def initKnown {α : Type} (fuel : Nat) (c : Ctx) (m : M α) : M α :=
+  match fuel with
+  | 0 => stop (.limit "evaluation nested too deeply")
+  | fuel + 1 => do
+    modify fun s => { s with known := [] :: s.known }
+    let r ← attempt m
+    let frame := (← get).known.headD []
+    modify fun s => { s with known := s.known.drop 1 }
+    match r with
+    | .ok v => pure v
+    | .error x => do
+      if unwinds c.depth x then frame.forM fun (l, ty, complete) => destroyObj fuel c l ty complete
+      throw x
 /-- Statements of a block; returns the flow and the frame. Variables declared in the block
 die at its end ([basic.stc.auto]/1). -/
 def execBlock (fuel : Nat) (c : Ctx) (ss : List TStmt) : M (Flow × Frame) :=
@@ -1805,14 +2057,28 @@ def execSeq (fuel : Nat) (c : Ctx) (ss : List TStmt) (made : List Nat) : M (Flow
       let L := (← get).layouts
       let a ← alloc ty (if zero && !seeking then zeroCells L ty else noCells L ty)
       let c := { c with frame := { locals := (id, a) :: c.frame.locals } }
-      if !seeking then fullExprD fuel c (initObject fuel c a inits)
+      if !seeking then
+        match ← attempt (fullExprD fuel c (initObject fuel c a inits)) with
+        | .ok _ => pure ()
+        | .error x => do
+          if unwinds c.depth x then
+            -- the variable is not constructed and is not destroyed (its subobjects known to be
+            -- initialized are, [except.ctor]/3, `initObject`); [except.ctor]/2: those of the block
+            -- constructed before it are, in the reverse order
+            kill [a]
+            destroyAll fuel c made
+          throw x
       execSeq fuel c rest (a :: made)
     | .group ss :: rest => execSeq fuel c (ss ++ rest) made
     | s :: rest => do
-      let flow ← exec fuel c s
-      match flow with
-      | .normal => execSeq fuel c rest made
-      | f => pure (f, c, made)
+      match ← attempt (exec fuel c s) with
+      | .ok .normal => execSeq fuel c rest made
+      | .ok f => pure (f, c, made)
+      | .error x => do
+        -- [except.ctor]/2: an exception leaving the block destroys its variables constructed and not yet
+        -- destroyed, in the reverse order of the completion of their construction
+        if unwinds c.depth x then destroyAll fuel c made
+        throw x
 
 def exec (fuel : Nat) (c : Ctx) (s : TStmt) : M Flow :=
   match fuel with
@@ -1886,7 +2152,17 @@ def exec (fuel : Nat) (c : Ctx) (s : TStmt) : M Flow :=
           modify fun s => { s with staticBusy := id :: s.staticBusy }
           -- its dynamic initialization, in the context of its declaration ([basic.start.static]/2:
           -- a constant-initialized one was initialized at the program's start)
-          if !g.constant then fullExprD fuel c (initObject fuel c a g.inits)
+          if !g.constant then
+            match ← attempt (fullExprD fuel c (initObject fuel c a g.inits)) with
+            | .ok _ => pure ()
+            | .error x => do
+              if unwinds c.depth x then do
+                -- [stmt.dcl]/3: an initialization that exits via an exception is not complete, and is
+                -- tried again the next time control enters the declaration: the object has not begun its
+                -- construction (MODEL.md 9.1)
+                modify fun s => { s with staticBusy := s.staticBusy.erase id }
+                g.unconstructed.forM fun p => setStateAt { alloc := a, path := p } .unconstructed
+              throw x
           -- [I] it is constructed, for the order of destruction ([basic.start.term]/4), when its
           -- initialization completes, or for a constant-initialized one as if dynamically initialized
           modify fun s => { s with staticBusy := s.staticBusy.erase id, staticDone := id :: s.staticDone,
@@ -1949,6 +2225,76 @@ def exec (fuel : Nat) (c : Ctx) (s : TStmt) : M Flow :=
       | none, _ => pure (.ret .void)
     | .brk => pure .brk
     | .cont => pure .cont
+    | .tryS body hs => do
+      -- [except.throw]/2: the try block is the nearest while control is in its compound-statement
+      let (g, r) ← guarded (fun g => .tryB g (hs.map (·.ty))) do
+        let (flow, _) ← execBlock fuel c body
+        pure flow
+      match r with
+      | .ok flow => pure flow
+      | .error (.thrown a u) =>
+        if u.guard != some g then throw (.thrown a u)
+        else
+          -- [except.handle]/4: its first handler that matches
+          match Catch.select (excTables c.prog) (hs.map (·.ty)) (← getAlloc a).ty with
+          | some (k, conv) => match hs[k]? with
+            | some h => handle fuel c a conv h
+            | none => stop (.internal "the handler the search found")
+          | none => stop (.internal "a try block that the search found without a handler that matches")
+      | .error e => throw e
+
+/-- The handler `h` of a try block gets control for the exception object at `a`, which it matches by
+`conv` ([except.handle]/3): its variable, a block variable of its scope, is initialized from the
+exception object ([except.handle]/15) by the exception handling mechanism ([except.throw]/9); the
+handler is then active and the exception the currently handled one (/9, /10) until the handler exits,
+when its variable is destroyed after the objects of its compound-statement, and then, unless the handler
+exits by rethrowing and while no other active handler is for it, the exception object
+([except.throw]/4). -/
+def handle (fuel : Nat) (c : Ctx) (a : Nat) (conv : Catch.Conv) (h : THandler) : M Flow :=
+  match fuel with
+  | 0 => stop (.limit "evaluation nested too deeply")
+  | fuel + 1 => do
+    let (c', made) ← match h.var with
+      | none => pure (c, [])
+      | some (o, vty) => do
+        let L := (← get).layouts
+        let v ← alloc vty (noCells L vty)
+        let cv := { c with frame := { locals := (o, v) :: c.frame.locals }, caught := some (a, conv) }
+        modify fun s => { s with reads := [], writes := [] }
+        let (g, r) ← guarded (fun g => .mechanism g c.depth) do
+          match h.temp with
+          | some (t, tty) =>
+            if conv.direct then do fullExprD fuel cv (initObject fuel cv v h.inits); pure []
+            else do
+              -- [dcl.init.ref]/5: a temporary holding the converted value, which the reference binds to
+              let tmp ← alloc tty (noCells L tty)
+              storeVal { alloc := tmp, path := [] } (← evalR fuel cv (.caughtValue tty))
+              storeVal { alloc := v, path := [] } (.ptr (← addrOf { alloc := tmp, path := [] }))
+              pure [(t, tmp)]
+          | none => do fullExprD fuel cv (initObject fuel cv v h.inits); pure []
+        let temps ← terminateAt g r
+        -- destroyed when the handler exits: the variable, then the temporary it binds
+        pure ({ c with frame := { locals := temps ++ (o, v) :: c.frame.locals } }, v :: temps.map (·.2))
+    -- [except.handle]/9: the handler is active
+    modify fun s => { s with caught := a :: s.caught }
+    let r ← attempt do
+      let (flow, _) ← execBlock fuel c' h.body
+      pure flow
+    -- /15: the variable's lifetime ends when the handler exits, after the objects of the handler
+    let exits := match r with
+      | .ok _ => true
+      | .error x => unwinds c.depth x
+    if exits then destroyAll fuel c made
+    modify fun s => { s with caught := s.caught.erase a }
+    -- [except.throw]/4: a point of potential destruction of the exception object, unless the handler
+    -- exits by rethrowing; the last of them destroys it
+    let rethrown := match r with
+      | .error (.thrown b _) => b == a
+      | _ => false
+    if exits && !rethrown && !(← get).caught.contains a then destroyAll fuel c [a]
+    match r with
+    | .ok flow => pure flow
+    | .error x => throw x
 
 /-- Iteration, [stmt.while], [stmt.do], [stmt.for]. `test` says whether the condition is
 checked before the next body. -/
@@ -1978,10 +2324,12 @@ def loop (fuel : Nat) (c : Ctx) (cnd it : Option TExpr) (body : TStmt) (test : B
 
 end
 
-/-- The outcome of running a program. -/
+/-- The outcome of running a program: `std::terminate` ends it ([except.terminate], [support.start.term]:
+`std::abort`), in the situation its message names. -/
 inductive Outcome where
   | exit : Int → Outcome
   | stopped : Stop → Outcome
+  | terminate : String → Outcome
 
 /-- The outcome and the bytes the program wrote before it. -/
 structure Result where
@@ -2010,7 +2358,10 @@ def run (t : Target) (prog : Program) (depth : Nat := 200000) : Result :=
     for g in prog.globals.filter (!·.block) do
       match (← get).globals.lookup g.id with
       | some a => do
-        if !g.constant then fullExprD depth c (initObject depth c a g.inits)
+        if !g.constant then do
+          -- [basic.start.dynamic]/8: an initialization that exits via an exception invokes std::terminate
+          let (gd, r) ← guarded (fun gd => .init gd) (fullExprD depth c (initObject depth c a g.inits))
+          terminateAt gd r
         -- [basic.start.term]/4: in the order of the definitions, a statically initialized object as
         -- if dynamically initialized
         modify fun s => { s with constructed := a :: s.constructed }
@@ -2037,6 +2388,10 @@ def run (t : Target) (prog : Program) (depth : Nat := 200000) : Result :=
   match go.run { layouts := prog.layouts, target := t } with
   | .ok (.int v) s => { outcome := .exit v, output := s.output.reverse }
   | .ok _ s => { outcome := .stopped (.internal "main did not return an int"), output := s.output.reverse }
+  | .error (.terminate m) s => { outcome := .terminate m, output := s.output.reverse }
+  -- the stack unwound when no handler is found ([except.handle]/8, the policy)
+  | .error (.thrown _ { term := some m, .. }) s => { outcome := .terminate m, output := s.output.reverse }
+  | .error (.thrown ..) s => { outcome := .stopped (.internal "an exception for a handler that left the program"), output := s.output.reverse }
   | .error e s => { outcome := .stopped e, output := s.output.reverse }
 
 end Cxx.Eval

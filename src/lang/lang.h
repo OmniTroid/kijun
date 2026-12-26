@@ -74,7 +74,8 @@ enum class EKind : u8 {
                 // and the clauses as a list in `a` (an id in `inits`)
   MemberQ,      // `a.C::member` or, with `boolean`, `a->C::member`: member access by a qualified-id
                 // whose nested-name-specifier designates the class `ty` ([expr.ref])
-  DynamicCast   // `dynamic_cast < ty > ( a )` ([expr.dynamic.cast]; CastKind.dynamic)
+  DynamicCast,  // `dynamic_cast < ty > ( a )` ([expr.dynamic.cast]; CastKind.dynamic)
+  Throw         // throw-expression ([expr.throw]): `throw a`, or `throw` without an operand (`a` NONE)
 };
 
 struct Expr {
@@ -106,7 +107,10 @@ enum class SKind : u8 {
   Enum,   // an enum-specifier: `e` is its index in `enums`
   Seq,    // several statements in the enclosing scope, in `lists`
   Class,  // a class-specifier: `e` is its index in `classes`
-  ClassFwd  // `class-key identifier ;`
+  ClassFwd,  // `class-key identifier ;`
+  // try-block ([except.pre]/1): its compound-statement, a block of its own, in `lists` (listFrom, listN),
+  // and its handlers in `handlers` (from s1, s2 of them)
+  Try
 };
 
 // Access to a member, [class.access].
@@ -302,6 +306,18 @@ struct Param {
   u32 id = NONE;     // the event that declares it in its function parameter scope; NONE if unnamed
 };
 
+// handler ([except.pre]/1), in Ast::handlers: its exception-declaration, declared as a parameter is,
+// or `...` (`any`); the event that opened its block scope, by which a variable without a name is keyed;
+// and the statements of its compound-statement, in `lists`, in that scope ([basic.scope.block]/1).
+// Mirrors Handler in Ast.lean.
+struct Handler {
+  u32 line;
+  bool any;
+  Param decl;
+  u32 scope;
+  u32 bodyFrom, bodyN;
+};
+
 struct FunDef {
   u32 line;
   TypeId ret;
@@ -348,6 +364,7 @@ struct Ast {
   Vec<MethodDef> methods;
   Vec<MemInit> memInits;
   Vec<Param> params;
+  Vec<Handler> handlers;
   Vec<FunDef> funs;
   Vec<TopDecl> top;
   Vec<Str> strs;
@@ -503,7 +520,27 @@ enum class TK : u8 {
   // In a delegating constructor's list of initializations: the initialization `a` by its target
   // constructor ([class.base.init]/6), which leaves the step after its body (TFun::finish) to the
   // delegating constructor. Mirrors TExpr.target.
-  Target
+  Target,
+  // A throw-expression with an operand ([expr.throw]/2, [except.throw]/3): an exception object of type
+  // `value`, with dynamic storage duration, copy-initialized by `a` (its result object, for a class
+  // prvalue); then control passes to the nearest handler that matches (except::matchConv). A prvalue of
+  // type void. Mirrors TExpr.throwE.
+  ThrowE,
+  // A throw-expression without an operand ([expr.throw]/3): the currently handled exception rethrown, or
+  // std::terminate if there is none (TExpr.rethrow).
+  Rethrow,
+  // In the initialization of a handler's variable ([except.handle]/15): an lvalue designating the
+  // exception object or, for a handler of a base class of its class, the base class subobject
+  // (TExpr.caught).
+  Caught,
+  // In the initialization of a handler's variable of a type `value` that is not a class: the exception
+  // object's value converted by the match (TExpr.caughtValue).
+  CaughtValue,
+  // In a list of initializations of an object: its subobject at the path, of type `value`, is known to be
+  // initialized and its initialization complete ([except.ctor]/3; TExpr.done): if an exception terminates
+  // the initialization of the object, it is destroyed, as a complete object with `flag`, else as a base
+  // class subobject of a class with a virtual base class.
+  Done
 };
 // The construction state of a class object (CState in Elab.lean, MODEL.md 9.1), Ramananandro's chain.
 enum class CState : u8 { Unconstructed, Started, BasesConstructed, Constructed, StartedDestructing, DestructingBases, Destructed };
@@ -574,7 +611,9 @@ struct TExpr {
 
 // StaticInit: the declaration of a block variable with static storage duration (TGlobal::block), `obj`:
 // its dynamic initialization the first time control passes through it ([stmt.dcl]/3).
-enum class TS : u8 { Expr, Decl, Block, Group, If, While, Do, For, Return, Break, Continue, Nop, Switch, CaseL, DefaultL, StaticInit };
+// Try: a try-block ([except.pre]): its compound-statement, a block, in `lists` (listFrom, listN), and its
+// handlers in Program::handlers (hFrom, hN), in order ([except.handle]/4).
+enum class TS : u8 { Expr, Decl, Block, Group, If, While, Do, For, Return, Break, Continue, Nop, Switch, CaseL, DefaultL, StaticInit, Try };
 
 struct TStmt {
   TS kind;
@@ -587,6 +626,27 @@ struct TStmt {
   u64 val;               // CaseL: the case constant
   u32 s1, s2, s3;        // If: then, else; loops: body; For: init, body
   u32 e2;                // For: iteration expression
+  u32 hFrom = 0, hN = 0; // Try: its handlers in Program::handlers
+};
+
+// A handler ([except.pre]/1) as semantic analysis decides it (THandler in Elab.lean): the type it
+// matches after [except.handle]/2 (a reference type for a reference), or `any` for `...`; its variable,
+// named or not, of type `varTy`, a block variable of the handler's block scope; the variable's
+// initialization from the exception object ([except.handle]/15), in `inits`, in which TK::Caught and
+// TK::CaughtValue stand for it; for a reference to const of a pointer or pointer-to-member type, the
+// temporary of type `tempTy` it binds to, holding the converted value, where the match converts
+// ([dcl.init.ref]/5); and its compound-statement, in `lists`.
+struct THandler {
+  bool any = false;
+  TypeId ty = 0;
+  bool hasVar = false;
+  Obj var{};
+  TypeId varTy = 0;
+  u32 initFrom = 0, initN = 0;
+  bool hasTemp = false;
+  Obj temp{};
+  TypeId tempTy = 0;
+  u32 bodyFrom = 0, bodyN = 0;
 };
 
 // The definition of the function `fn` ([dcl.fct.def.general]).
@@ -612,6 +672,11 @@ struct TFun {
   // ([class.base.init]/11; CState::Constructed), unless it runs as a delegating constructor's target
   // (TFun.finish).
   u32 finishFrom = 0, finishN = 0;
+  // Its exception specification ([except.spec]/1; TFun.nothrow): -1 potentially-throwing; 0 or 1
+  // non-throwing, a destructor's ([except.spec]/4, /8), where the search for a handler that leaves its
+  // body invokes std::terminate ([except.handle]/7) after the stack is unwound up to it, its own
+  // automatic objects included with 1 (the policy's terminateUnwind, [except.terminate]/2).
+  int nothrow = -1;
 };
 // A class whose destructor is not trivial ([class.dtor]/8), and its user-provided destructor, if it
 // has one (NONE otherwise): destroying an object of it runs that function's body, then destroys the
@@ -800,6 +865,10 @@ namespace dyncast {
 struct DynClass;
 struct DynSub;
 }
+namespace except {
+struct ExcClass;
+struct ExcBase;
+}
 
 struct Program {
   Layouts layouts;
@@ -830,6 +899,15 @@ struct Program {
   // dynamic_cast ([expr.dynamic.cast]/9; Program.dynClasses, dyncast.h).
   Vec<dyncast::DynClass> dynClasses;
   Vec<dyncast::DynSub> dynSubs;
+  // The handlers of the try blocks (TS::Try).
+  Vec<THandler> handlers;
+  // The classes thrown as objects or through pointers, each with its unambiguous public base classes
+  // in `excBases`, for the match of handlers ([except.handle]/3; Program.excClasses, except.h).
+  Vec<except::ExcClass> excClasses;
+  Vec<except::ExcBase> excBases;
+  // Whether the stack is unwound before std::terminate when no handler is found, also for the
+  // initialization of a non-block variable ([except.handle]/8; Program.unwindUncaught).
+  bool unwindUncaught = false;
   const TFun* def(lookup::FunId f) const { return f.v < defOf.n && defOf[f.v] != NONE ? &funs[defOf[f.v]] : nullptr; }
 };
 

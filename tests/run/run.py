@@ -7,6 +7,9 @@ unless the expectation is `ill-formed (no diagnostic required)`: the reference d
 draft makes ill-formed with no diagnostic required, and a compiler may accept it.
 A program expected `not in the reference yet` uses a construct the subset does not model; it is
 well-formed, so each compiler must accept it, and the reference must not call it ill-formed.
+A program expected `terminate` ends by invoking std::terminate ([except.terminate]): each compiler's
+binary must die by SIGABRT (std::abort, [support.start.term]); its output is not compared, since abort
+does not flush the output that stdio buffers, while the two tools' outputs still are (agreement.sh).
 
 Every program runs under both orders of the policy (`--order ltr` and `--order rtl`) for the
 evaluations the draft leaves unsequenced or indeterminately sequenced (MODEL.md 14). A program
@@ -67,6 +70,13 @@ for path in sorted(glob.glob(os.path.join(here, '*.cpp'))):
                 if (b.returncode, b.stdout) not in allowed:
                     fail(f'{name}: {c} binary exits {b.returncode} printing {b.stdout!r}; the reference allows '
                          + ' or '.join(f'exit {x} printing {o!r}' for x, o in dict.fromkeys(allowed)))
+        elif want.startswith('terminate'):
+            if not built:
+                fail(f'{name}: {c} rejects a well-formed program')
+            elif all(g.startswith('terminate') for g, _ in runs.values()):
+                b = subprocess.run([exe], capture_output=True)
+                if b.returncode != -6:
+                    fail(f'{name}: {c} binary exits {b.returncode}; std::terminate raises SIGABRT')
         elif want.startswith('ill-formed') and built and not ndr:
             fail(f'{name}: {c} accepts an ill-formed program')
         elif want.startswith('not in the reference yet') and not built:

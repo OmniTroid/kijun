@@ -47,6 +47,17 @@ def Fun.cls? : Fun → Option ClassId
   | .method k .. | .ctor k _ | .dtor k => some k
   | .free .. => none
 
+/-- [except.spec]/1, /4, /8: whether a function of the subset, which has no noexcept-specifier, has a
+non-throwing exception specification: a destructor does, every one in the subset (/8: none of the
+destructors of its potentially constructed subobjects is potentially-throwing, by induction); every
+other function is potentially-throwing (/4). [I] The implicitly-declared constructors and assignment
+operators whose invocations are all non-throwing are non-throwing by /7 and /9 (MODEL.md 14): none of
+them invokes anything an exception can leave, so recording them as potentially-throwing changes no
+execution. -/
+def Fun.nonThrowing : Fun → Bool
+  | .dtor _ => true
+  | _ => false
+
 /-- The table in its text form, one function a line after its ID, as both implementations print it
 (`tests/run/events.sh`). -/
 def Funs.print (t : Funs) : String :=

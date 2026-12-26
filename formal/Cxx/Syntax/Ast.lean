@@ -206,6 +206,9 @@ inductive Expr where
   /-- `E.C::name` or, with `true`, `E->C::name`: class member access by a qualified-id whose
   nested-name-specifier designates the class `C` ([expr.ref], [class.access.base]/5). -/
   | memberQ : Expr → Lookup.ClassId → String → Bool → Expr
+  /-- throw-expression ([expr.throw]): `throw` with its operand, an assignment-expression, or without
+  one, which rethrows the currently handled exception (/3). -/
+  | throw : Option Expr → Expr
 
 /-- initializer-clause: an expression or a braced-init-list ([dcl.init.general]/1), or a
 designated-initializer-clause `.name brace-or-equal-initializer` inside a braced list. -/
@@ -355,6 +358,21 @@ inductive Stmt where
   | seq : List Stmt → Stmt
   /-- A type alias declaration ([dcl.typedef]): it declares names and does nothing else. -/
   | alias : Nat → Stmt
+  /-- try-block ([except.pre]/1, /2): its compound-statement, a block of its own, and its handler-seq. -/
+  | tryS : Nat → List Stmt → List Handler → Stmt
+
+/-- handler ([except.pre]/1): `catch ( exception-declaration ) compound-statement`. The handler
+introduces one block scope, which its compound-statement does not repeat ([basic.scope.block]/1). -/
+structure Handler where
+  line : Nat
+  /-- The exception-declaration: a type-specifier-seq with a declarator or an abstract-declarator,
+  declared as a parameter is (its name, if any, in the handler's scope, by the event `id`); `none` for
+  `...` ([except.handle]/5). -/
+  decl : Option Param
+  /-- The event that opened the handler's block scope, by which a variable without a name is keyed
+  (MODEL.md 3). -/
+  scope : Nat
+  body : List Stmt
 
 /-- class-specifier, [class.pre]. -/
 structure ClassDef where

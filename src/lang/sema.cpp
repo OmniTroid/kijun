@@ -6,6 +6,7 @@
 #include "entities.h"
 #include "memptr.h"
 #include "dyncast.h"
+#include "except.h"
 
 namespace lang {
 using lookup::ClassId;
@@ -769,6 +770,9 @@ struct Sema {
   TypeId retTy = 0;
   u32 loops = 0;
   u32 breakable = 0;          // enclosing loops and switches, for `break`
+  // In the compound-statement of a try block or of a handler of a statement of a switch statement
+  // outside it: a control-flow-limited statement ([except.pre]/3, [stmt.label]/3; Env.limited).
+  bool limited = false;
   bool inSwitch = false;      // and the promoted type of the innermost switch condition
   Basic switchTy = Basic::Int;
   u32 initSinceSwitch = 0;    // initialized declarations in scope since the switch began ([stmt.dcl]/2)
@@ -2132,6 +2136,33 @@ struct Sema {
     free(cl.p);
     dc.n = prog.dynSubs.n - dc.from;
     prog.dynClasses.push(dc);
+  }
+  // [except.handle]/3: a class thrown, as an object or through a pointer, with its unambiguous public base
+  // classes: of each a single subobject ([class.member.lookup]/10), public by the path that gives most
+  // access ([class.paths]/1, AccessView::subAccess), with a path of base-specifiers to it, the first
+  // (Program.excClasses, built in finish in Elab.lean; here at the throw-expression, the class complete).
+  void excTable(ClassId d) {
+    for (u32 i = 0; i < prog.excClasses.n; i++)
+      if (prog.excClasses[i].cls == d) return;
+    View view(*this);
+    except::ExcClass ec;
+    ec.cls = d;
+    ec.from = prog.excBases.n;
+    Vec<ClassId> cl;
+    view.closure(d, cl);
+    for (u32 j = 1; j < cl.n; j++) {
+      BasePath first;
+      if (view.subs(d, cl[j], &first) != 1) continue;
+      Sub sb = view.subOf(d, first);
+      if (view.subAccess(d, sb) != (int)Access::Public) continue;
+      except::ExcBase b;
+      b.cls = cl[j];
+      for (u32 t = 0; t < first.n && b.pathN < kMaxPath; t++) b.path[b.pathN++] = first.k[t];
+      prog.excBases.push(b);
+    }
+    free(cl.p);
+    ec.n = prog.excBases.n - ec.from;
+    prog.excClasses.push(ec);
   }
   // Whether class `id` is polymorphic ([class.virtual]/1), which its table of final overriders says
   // (Env.polymorphic).
@@ -3623,12 +3654,6 @@ struct Sema {
         R c, a, b;
         u32 cc;
         if (!expr(x.a, c) || !toBool(c, cc) || !expr(x.b, a) || !expr(x.c, b)) return false;
-        // [expr.cond]/2: two operands of type void give a prvalue of type void; one alone is
-        // ill-formed unless the other is a throw-expression, which the parser does not accept yet
-        if (types.isBasic(a.ty, Basic::Void) && types.isBasic(b.ty, Basic::Void))
-          return err("a conditional expression of type void is not in the reference yet");
-        if (types.isBasic(a.ty, Basic::Void) || types.isBasic(b.ty, Basic::Void))
-          return err("one operand of '?:' has type void");
         auto node = [&](bool lv, u32 ea, u32 eb) {
           u32 e = mk(TK::Cond);
           prog.exprs[e].flag = lv;
@@ -3637,6 +3662,28 @@ struct Sema {
           prog.exprs[e].c = eb;
           return e;
         };
+        // [expr.cond]/2: an operand of type void: the other is a throw-expression (possibly
+        // parenthesized; the parser keeps no parentheses), and the result has the type and value category
+        // of the other, and is a bit-field if it is one; or both have type void, which gives a prvalue of
+        // type void, both throw-expressions included (its note)
+        if (types.isBasic(a.ty, Basic::Void) || types.isBasic(b.ty, Basic::Void)) {
+          bool ta = ast.exprs[x.b].kind == EKind::Throw, tb = ast.exprs[x.c].kind == EKind::Throw;
+          if (ta && tb) {
+            out = R{node(false, a.e, b.e), types.basic(Basic::Void), false, false, false};
+            return true;
+          }
+          if (ta || tb) {
+            R o = ta ? b : a;
+            o.e = node(o.lvalue || o.xv, a.e, b.e);
+            o.zeroLit = false;
+            out = o;
+            return true;
+          }
+          // [I] two operands of type void neither of which is a throw-expression (MODEL.md 14)
+          if (types.isBasic(a.ty, Basic::Void) && types.isBasic(b.ty, Basic::Void))
+            return err("a conditional expression of type void is not in the reference yet");
+          return err("one operand of '?:' has type void");
+        }
         // [expr.cond]/4: operands of different types, one of class type, are converted to each
         // other's type where exactly one implicit conversion sequence can be formed
         if ((isClass(a.ty) || isClass(b.ty)) && (a.ty != b.ty || a.c != b.c)) {
@@ -3878,6 +3925,63 @@ struct Sema {
         VarInfo v;
         if (bound(f.ref, v)) return err("the called name is not a function");
         return callFree(f.ref, x.argsFrom, x.argsN, out);
+      }
+      case EKind::Throw: {
+        line = x.line;
+        // [expr.throw]/3: rethrow the currently handled exception
+        if (x.a == NONE) {
+          out = R{mk(TK::Rethrow), types.basic(Basic::Void), false, false, false};
+          return true;
+        }
+        R r;
+        if (!expr(x.a, r)) return false;
+        // [expr.throw]/2: the array-to-pointer conversion of the operand (the subset has no
+        // function-to-pointer conversion); the type of the exception object, without top-level
+        // cv-qualifiers
+        if (types[r.ty].kind == TyKind::Array) r = rvalue(r);
+        TypeId ety = r.ty;
+        if (types[ety].kind == TyKind::Func) return err("a throw-expression whose operand is a function is not in the reference yet");
+        // [except.throw]/3
+        if (!complete(ety)) return err("the exception object would have an incomplete type ([except.throw]/3)");
+        if (isAbstract(ety)) return err("the exception object would have an abstract class type ([except.throw]/3)");
+        if (types[ety].kind == TyKind::Ptr && !types.isBasic(types[ety].inner, Basic::Void) && !complete(types[ety].inner))
+          return err("the exception object would be a pointer to an incomplete type ([except.throw]/3)");
+        // [except.throw]/5: copy-initialization of the exception object's class from an lvalue of the
+        // class, const, in a context unrelated to it is well-formed; and its destructor is potentially
+        // invoked, [I] in the context of the throw-expression ([class.dtor]/14), where it is neither
+        // deleted nor inaccessible
+        if (isClass(ety)) {
+          Vec<ClassId> savedAccess = access;
+          access = Vec<ClassId>{};
+          ClassId sb = subBase, sd = subDerived;
+          subBase = subDerived = ClassId{};
+          Diag savedDiag = diag;
+          u32 unused;
+          bool copies = copyFrom(types[ety].cls, R{mk(TK::Caught), ety, true, true, false}, false, unused);
+          bool notYet = !copies && isNotYet(diag.msg);
+          if (!notYet) diag = savedDiag;
+          free(access.p);
+          access = savedAccess;
+          subBase = sb;
+          subDerived = sd;
+          if (notYet) return false;
+          if (!copies) return err("the exception object's class cannot be copy-initialized from an lvalue of its type, const ([except.throw]/5)");
+          savedDiag = diag;
+          if (!dtorCheck(ety)) {
+            diag = savedDiag;
+            return err("the destructor of the exception object's class is deleted or not accessible here ([except.throw]/5)");
+          }
+        }
+        // [except.handle]/3: the table of the class thrown, as an object or through a pointer
+        if (isClass(ety)) excTable(types[ety].cls);
+        else if (types[ety].kind == TyKind::Ptr && isClass(types[ety].inner)) excTable(types[types[ety].inner].cls);
+        // /2: the exception object is copy-initialized from the operand
+        u32 init;
+        if (!convertTo(ety, r, init)) return false;
+        u32 e = un(TK::ThrowE, init);
+        prog.exprs[e].value = ety;
+        out = R{e, types.basic(Basic::Void), false, false, false};
+        return true;
       }
       case EKind::DynamicCast: {
         // [expr.dynamic.cast]: to a reference type it throws on failure (/10), which needs exceptions
@@ -5934,6 +6038,8 @@ struct Sema {
       u32 from = inits.n;
       good = copyElem(mem(c, k).ty, m, Path().with(k), inits, pc);
       if (good && mem(c, k).base) asBaseInits(*clsOf(mem(c, k).ty), Path().with(k), inits, from);
+      // [except.ctor]/3: each subobject, once copied, is known to be initialized
+      if (good) memberDone(c, Path(), k, inits);
     }
     if (good) {
       dynStep(c, Path(), c.n, inits);
@@ -5956,6 +6062,7 @@ struct Sema {
       Path vp = Path().with(vbaseIndex(c, v));
       good = copyElem(types.classT(v), toBase(d.id, p, src), vp, vinits, pc);
       if (good) asBaseInits(*classById(v), vp, vinits, from);
+      if (good) doneAt(vp, types.classT(v), false, vinits);
     }
     // the most derived object's construction begins before its virtual base class subobjects'
     if (good && c.vinitN > 0) startSteps(Path(), vinits, 0);
@@ -6046,6 +6153,8 @@ struct Sema {
       case TK::SetDynamic: return true;
       // the construction states are part of it too (MODEL.md 9.1)
       case TK::SetState: return true;
+      // and what is known to be initialized ([except.ctor]/3)
+      case TK::Done: return true;
       case TK::Addr: case TK::Decay: return constAddr(x.a, fuel - 1);
       case TK::Build:
         for (u32 i = 0; i < x.argsN; i++)
@@ -6248,6 +6357,8 @@ struct Sema {
         u32 ix = bin(TK::Index, un(TK::Decay, x), intLit(Basic::Long, i));
         prog.exprs[ix].basic2 = Basic::Long;
         if (!copyElem(et, un(TK::Deref, ix), path.with(i), out, pc)) return false;
+        // [except.ctor]/3: each element, once copied, is known to be initialized
+        doneAt(path.with(i), et, true, out);
       }
       return true;
     }
@@ -6666,8 +6777,12 @@ struct Sema {
       u32 before = out.n;
       if (!dmiInits(types[ty].inner, path.with(0), out, copyList)) return false;
       if (out.n == before) return true;
-      for (u32 i = 1; i < types[ty].bound; i++)
+      // [except.ctor]/3: each element, once initialized, is known to be initialized
+      doneAt(path.with(0), types[ty].inner, true, out);
+      for (u32 i = 1; i < types[ty].bound; i++) {
         if (!dmiInits(types[ty].inner, path.with(i), out, copyList)) return false;
+        doneAt(path.with(i), types[ty].inner, true, out);
+      }
       return true;
     }
     const ClassInfo* ci = clsOf(ty);
@@ -6726,6 +6841,7 @@ struct Sema {
       subBase = sb;
       subDerived = sd;
       if (!good) return false;
+      doneAt(path.with(vbaseIndex(c, v)), types.classT(v), false, out);
     }
     return true;
   }
@@ -6945,6 +7061,36 @@ struct Sema {
   }
   // The members of the object of class `ci` at `path`, initialized by its implicitly declared
   // or defaulted default constructor ([class.default.ctor]/4, [class.base.init]/9).
+  // Whether objects of the type have a destructor to run: a class whose destructor is not trivial, or an
+  // array of them ([class.dtor]/8; Env.needsDestroy).
+  bool needsDestroy(TypeId ty) const {
+    while (types[ty].kind == TyKind::Array) ty = types[ty].inner;
+    if (types[ty].kind != TyKind::Class) return false;
+    const ClassInfo* c = classById(types[ty].cls);
+    return c && !c->trivialDtor;
+  }
+  // [except.ctor]/3: after the initializations of the subobject at `path`, of type `ty`, the step that
+  // records that it is known to be initialized (TK::Done), if it has a destructor to run (Env.doneAt).
+  void doneAt(const Path& path, TypeId ty, bool complete, Vec<TInit>& out) {
+    if (!needsDestroy(ty)) return;
+    u32 e = mk(TK::Done);
+    prog.exprs[e].value = ty;
+    prog.exprs[e].flag = complete;
+    out.push(at(path, e));
+  }
+  // The same for the member `k` of the object of class `ci` at `path` (Env.memberDone): a base class
+  // subobject destroyed as one if its class has a virtual base class; not for an anonymous union member, a
+  // union's variant member or the place of a virtual base class.
+  void memberDone(const ClassInfo& ci, const Path& path, u32 k, Vec<TInit>& out) {
+    const MemberInfo m = mem(ci, k);
+    if (m.anon || m.virt || ci.isUnion) return;
+    bool viaVirtual = false;
+    if (m.base) {
+      const ClassInfo* b = classById(types[m.ty].cls);
+      viaVirtual = b && b->vinitN > 0;
+    }
+    doneAt(path.with(k), m.ty, !viaVirtual, out);
+  }
   bool members(const ClassInfo& c, const Path& path, Vec<TInit>& out, bool copyList = false, bool sub = false) {
     // the implicitly defined default constructor is a member of its class; aggregate
     // initialization happens where it is ([dcl.init.aggr]/1, note)
@@ -6973,6 +7119,8 @@ struct Sema {
       if (k == 0 && !sub && !vbasesDefault(c, path, out)) return false;
       if (states) basesStep(c, path, k, out);
       if (!memberDefault(c, path, k, out, copyList)) return false;
+      // [except.ctor]/3: each subobject, once initialized, is known to be initialized
+      memberDone(c, path, k, out);
     }
     dynStep(c, path, c.n, out, !sub);
     if (states) {
@@ -7465,11 +7613,16 @@ struct Sema {
         u32 before = out.n;
         if (!dmiInits(et, path.with(k), out, true)) return false;
         if (out.n == before) return true;
-        for (u32 j = k + 1; j < count; j++)
+        doneAt(path.with(k), et, true, out);
+        for (u32 j = k + 1; j < count; j++) {
           if (!dmiInits(et, path.with(j), out, true)) return false;
+          doneAt(path.with(j), et, true, out);
+        }
         return true;
       }
       if (!initElided(et, path.with(k), cs, n, i, out)) return false;
+      // [except.ctor]/3: the element, once initialized, is known to be initialized
+      doneAt(path.with(k), et, true, out);
     }
     return true;
   }
@@ -7491,11 +7644,15 @@ struct Sema {
         for (u32 j = k; j < ci.n; j++)
           if (!mem(ci, j).hasInit && !emptyListOk(mem(ci, j).ty))
             return err("a member without an initializer cannot be initialized from {}");
-        for (u32 j = k; j < ci.n; j++)
+        for (u32 j = k; j < ci.n; j++) {
           if (!memberDefault(ci, path, j, out, true)) return false;
+          memberDone(ci, path, j, out);
+        }
         return true;
       }
       if (!initElided(mt, path.with(k), cs, n, i, out)) return false;
+      // [except.ctor]/3: the member, once initialized, is known to be initialized
+      memberDone(ci, path, k, out);
     }
     return true;
   }
@@ -7578,6 +7735,8 @@ struct Sema {
       } else {
         good = err("the base class subobject is initialized both by an initializer-clause and by designators");
       }
+      // [except.ctor]/3: the base class subobject, once initialized, is known to be initialized
+      if (good) memberDone(ci, path, j, out);
     }
     free(as.p);
     return good && initDesig(ci, path, cs + pre + nbcs, n - pre - nbcs, out, nb);
@@ -7591,8 +7750,10 @@ struct Sema {
     };
     // the members a designator skips, from their default member initializers or from {}
     auto omitted = [&](u32 upto) {
-      for (u32 j = next; j < upto; j++)
+      for (u32 j = next; j < upto; j++) {
         if (!memberDefault(ci, path, j, out, true)) return false;
+        memberDone(ci, path, j, out);
+      }
       return true;
     };
     for (u32 i = 0; i < n; i++) {
@@ -7630,6 +7791,7 @@ struct Sema {
         if (!omitted(k)) return false;
       }
       if (!initDesignated(mem(ci, k).ty, path.with(k), c.e, out)) return false;
+      memberDone(ci, path, k, out);
       next = k + 1;
     }
     // a union's members other than the one designated are not initialized ([dcl.init.aggr]/6)
@@ -8233,6 +8395,8 @@ struct Sema {
         subBase = sb;
         subDerived = sd;
         if (!good) return false;
+        // [except.ctor]/3: each subobject, once initialized by the constructor, is known to be initialized
+        memberDone(ci, Path(), k, out);
         continue;
       }
       // /9: a variant member of a union, or an anonymous union member of it, is initialized from a
@@ -8250,6 +8414,7 @@ struct Sema {
       if (!m.hasInit && types[m.ty].kind == TyKind::Ref) return err("a reference member is not initialized");
       if (!m.hasInit && m.c && !constDefault(m.ty)) return err("a const member is not initialized");
       if (!memberDefault(ci, Path(), k, out)) return false;
+      memberDone(ci, Path(), k, out);
     }
     dynStep(ci, Path(), ci.n, out);
     basesStep(ci, Path(), ci.n, out);
@@ -8284,6 +8449,7 @@ struct Sema {
       subBase = sb;
       subDerived = sd;
       if (!good) return false;
+      doneAt(path, types.classT(v), false, vout);
     }
     if (abstract) vout.n = vkeep;
     // the most derived object's construction begins before its virtual base class subobjects'
@@ -8717,9 +8883,14 @@ struct Sema {
         free(vals.p);
         return good;
       }
+      case SKind::Try: return tryStmt(x, out);
       case SKind::Case:
       case SKind::Default: {
         line = x.line;
+        // [except.pre]/3, [stmt.label]/3: in a try block or a handler, a label of a switch statement
+        // outside it
+        if (!inSwitch && limited)
+          return err("a case or default label in a try block or handler is not associated with a switch statement within it ([except.pre]/3, [stmt.label]/3)");
         if (!inSwitch) return err("a case or default label outside a switch");
         // [stmt.dcl]/2: the jump to a label must not bypass an initialization
         if (initSinceSwitch > 0) return err("the jump to this label bypasses an initialization");
@@ -8734,6 +8905,112 @@ struct Sema {
       }
     }
     return err("unsupported statement");
+  }
+
+  // A try-block ([except.pre]; the case of elabStmt in Elab.lean): its compound-statement and its
+  // handlers, each in a block scope of its own, control-flow-limited ([except.pre]/3: a case or default
+  // label in them is associated with a switch statement in them; `break`, `continue` and `return` may
+  // leave them).
+  bool tryStmt(const Stmt& x, u32& out) {
+    line = x.line;
+    bool savedLimited = limited, savedIn = inSwitch;
+    u32 saved = scope, savedInit = initSinceSwitch;
+    limited = savedLimited || savedIn;
+    inSwitch = false;
+    scope++;
+    Vec<u32> ids;
+    bool good = stmts(x.listFrom, x.listN, ids);
+    popScope(saved);
+    initSinceSwitch = savedInit;
+    // [except.handle]/5: a `...` handler is the last of its try block
+    for (u32 i = 0; good && i + 1 < x.s2; i++)
+      if (ast.handlers[x.s1 + i].any) good = err("a handler with '...' is not the last handler of its try block ([except.handle]/5)");
+    Vec<THandler> hs;
+    for (u32 i = 0; good && i < x.s2; i++) {
+      const Handler& h = ast.handlers[x.s1 + i];
+      line = h.line;
+      THandler th{};
+      scope++;
+      if (h.any) {
+        th.any = true;
+      } else {
+        // [except.handle]/2: a handler of array type is adjusted to a pointer
+        TypeId t = h.decl.ty;
+        if (types[t].kind == TyKind::Array) t = types.ptr(types[t].c, types[t].inner);
+        good = checkTy(t);
+        // [except.handle]/1
+        bool isRef = types[t].kind == TyKind::Ref;
+        TypeId referred = isRef ? types[t].inner : t;
+        if (good && !complete(referred))
+          good = err(isRef ? "the exception-declaration of a handler denotes a reference to an incomplete type ([except.handle]/1)"
+                           : "the exception-declaration of a handler denotes an incomplete type ([except.handle]/1)");
+        if (good && isAbstract(t)) good = err("the exception-declaration of a handler denotes an abstract class type ([except.handle]/1)");
+        if (good && types[t].kind == TyKind::Ptr && !types.isBasic(types[t].inner, Basic::Void) && !complete(types[t].inner))
+          good = err("the exception-declaration of a handler denotes a pointer to an incomplete type ([except.handle]/1)");
+        // its variable, a block variable of the handler's block scope: one that a declaration names, or
+        // an unnamed object ([except.handle]/15, MODEL.md 3)
+        lookup::VarId vid{};
+        if (good) {
+          if (h.decl.id != NONE) good = declare(h.decl.id, NONE, h.decl.name, h.decl.c, t, false, lookup::VarKey::mkLocal(lookup::EventId{h.decl.id}), vid);
+          else vid = declareVar(lookup::VarKey::mkHandler(lookup::ScopeId{h.scope}));
+        }
+        // [except.handle]/15: copy-initialized from an lvalue designating the exception object or its base
+        // class subobject (TK::Caught); [class.dtor]/14: its destructor is potentially invoked
+        u32 init = NONE;
+        if (good) {
+          if (isClass(t)) {
+            good = dtorCheck(t) && copyFrom(types[t].cls, R{mk(TK::Caught), t, true, false, false}, false, init);
+          } else if (isRef) {
+            init = un(TK::Addr, mk(TK::Caught));
+            // a reference to const of a pointer or pointer-to-member type binds to a temporary holding
+            // the converted value where the match converts ([dcl.init.ref]/5)
+            TyKind rk = types[referred].kind;
+            if (types[t].c && (rk == TyKind::Ptr || rk == TyKind::MemPtr)) {
+              th.hasTemp = true;
+              th.temp = Obj::ofTemp(newTemp());
+              th.tempTy = referred;
+            }
+          } else {
+            init = mk(TK::CaughtValue);
+            prog.exprs[init].value = t;
+          }
+        }
+        if (good) {
+          th.ty = t;
+          th.hasVar = true;
+          th.var = Obj::ofVar(vid);
+          th.varTy = t;
+          th.initFrom = prog.inits.n;
+          th.initN = 1;
+          prog.inits.push(TInit{prog.paths.n, 0, init});
+        }
+      }
+      Vec<u32> bids;
+      if (good) good = stmts(h.bodyFrom, h.bodyN, bids);
+      popScope(saved);
+      initSinceSwitch = savedInit;
+      if (good) {
+        th.bodyFrom = prog.lists.n;
+        th.bodyN = bids.n;
+        for (u32 k = 0; k < bids.n; k++) prog.lists.push(bids[k]);
+        hs.push(th);
+      }
+      free(bids.p);
+    }
+    limited = savedLimited;
+    inSwitch = savedIn;
+    if (good) {
+      out = mkS(TS::Try);
+      prog.stmts[out].listFrom = prog.lists.n;
+      prog.stmts[out].listN = ids.n;
+      for (u32 k = 0; k < ids.n; k++) prog.lists.push(ids[k]);
+      prog.stmts[out].hFrom = prog.handlers.n;
+      prog.stmts[out].hN = hs.n;
+      for (u32 k = 0; k < hs.n; k++) prog.handlers.push(hs[k]);
+    }
+    free(ids.p);
+    free(hs.p);
+    return good;
   }
 
   // Analyzes, in order, the top-level declarations parsed since the last call. The parser calls
@@ -9175,9 +9452,17 @@ struct Sema {
   bool stmtOdrUses(u32 sid, lookup::VarId id) const {
     if (sid == NONE) return false;
     const TStmt& x = prog.stmts[sid];
-    if (x.kind == TS::Block || x.kind == TS::Group)
+    if (x.kind == TS::Block || x.kind == TS::Group || x.kind == TS::Try)
       for (u32 i = 0; i < x.listN; i++)
         if (stmtOdrUses(prog.lists[x.listFrom + i], id)) return true;
+    if (x.kind == TS::Try)
+      for (u32 i = 0; i < x.hN; i++) {
+        const THandler& h = prog.handlers[x.hFrom + i];
+        for (u32 k = 0; k < h.initN; k++)
+          if (odrUses(prog.inits[h.initFrom + k].e, id, 0, 1000000)) return true;
+        for (u32 k = 0; k < h.bodyN; k++)
+          if (stmtOdrUses(prog.lists[h.bodyFrom + k], id)) return true;
+      }
     if (x.kind == TS::Decl)
       for (u32 i = 0; i < x.listN; i++)
         if (odrUses(prog.inits[x.listFrom + i].e, id, 0, 1000000)) return true;
@@ -9273,8 +9558,14 @@ struct Sema {
   void seqStmt(u32 id, Seq o) {
     if (id == NONE) return;
     const TStmt& x = prog.stmts[id];
-    if (x.kind == TS::Block || x.kind == TS::Group)
+    if (x.kind == TS::Block || x.kind == TS::Group || x.kind == TS::Try)
       for (u32 i = 0; i < x.listN; i++) seqStmt(prog.lists[x.listFrom + i], o);
+    if (x.kind == TS::Try)
+      for (u32 i = 0; i < x.hN; i++) {
+        const THandler& h = prog.handlers[x.hFrom + i];
+        for (u32 k = 0; k < h.initN; k++) seqExpr(prog.inits[h.initFrom + k].e, o, 1000000);
+        for (u32 k = 0; k < h.bodyN; k++) seqStmt(prog.lists[h.bodyFrom + k], o);
+      }
     if (x.kind == TS::Decl)
       for (u32 i = 0; i < x.listN; i++) seqExpr(prog.inits[x.listFrom + i].e, o, 1000000);
     seqExpr(x.e, o, 1000000);
@@ -9285,8 +9576,14 @@ struct Sema {
   }
   bool sequence() {
     Seq o = policy.order == Order::RightToLeft ? Seq::Reversed : Seq::Written;
+    // [except.handle]/8, [except.terminate]/2: whether the stack is unwound when no handler is found
+    prog.unwindUncaught = policy.terminateUnwind == TerminateUnwind::Full;
     for (u32 i = 0; i < prog.funs.n; i++) {
-      const TFun& f = prog.funs[i];
+      TFun& f = prog.funs[i];
+      // [except.spec]/4, /8: a destructor's exception specification is non-throwing; where the search for
+      // a handler leaves its body, the policy says whether its own automatic objects are destroyed before
+      // std::terminate ([except.handle]/7, [except.terminate]/2)
+      f.nothrow = lookup::nonThrowing(prog.functions[f.fn]) ? (policy.terminateUnwind == TerminateUnwind::Full ? 1 : 0) : -1;
       for (u32 k = 0; k < f.bodyN; k++) seqStmt(prog.lists[f.bodyFrom + k], o);
       for (u32 k = 0; k < f.vbodyN; k++) seqStmt(prog.lists[f.vbodyFrom + k], o);
       for (u32 k = 0; k < f.initN; k++) seqExpr(prog.inits[f.initFrom + k].e, o, 1000000);
@@ -9302,9 +9599,17 @@ struct Sema {
   bool stmtCalls(u32 id) {
     if (id == NONE) return true;
     const TStmt& x = prog.stmts[id];
-    if (x.kind == TS::Block || x.kind == TS::Group)
+    if (x.kind == TS::Block || x.kind == TS::Group || x.kind == TS::Try)
       for (u32 i = 0; i < x.listN; i++)
         if (!stmtCalls(prog.lists[x.listFrom + i])) return false;
+    if (x.kind == TS::Try)
+      for (u32 i = 0; i < x.hN; i++) {
+        const THandler& h = prog.handlers[x.hFrom + i];
+        for (u32 k = 0; k < h.initN; k++)
+          if (!exprCalls(prog.inits[h.initFrom + k].e)) return false;
+        for (u32 k = 0; k < h.bodyN; k++)
+          if (!stmtCalls(prog.lists[h.bodyFrom + k])) return false;
+      }
     if (x.kind == TS::Decl)
       for (u32 i = 0; i < x.listN; i++)
         if (!exprCalls(prog.inits[x.listFrom + i].e)) return false;

@@ -35,6 +35,7 @@ structure Opts where
   order : String := "ltr"
   /-- How often an implicit assignment assigns a virtual base class subobject (`Cxx.Policy`): `each` or `once`. -/
   vbaseAssign : String := "each"
+  terminateUnwind : String := "itanium"
   file : Option String := none
 
 def parseArgs : List String → Opts → Except String Opts
@@ -45,6 +46,7 @@ def parseArgs : List String → Opts → Except String Opts
   | "--dialect" :: n :: r, o => parseArgs r { o with dialect := n }
   | "--order" :: n :: r, o => parseArgs r { o with order := n }
   | "--vbase-assign" :: n :: r, o => parseArgs r { o with vbaseAssign := n }
+  | "--terminate-unwind" :: n :: r, o => parseArgs r { o with terminateUnwind := n }
   | a :: r, o =>
     if a.startsWith "-" then .error s!"unknown option {a}"
     else if o.file.isSome then .error "more than one input file"
@@ -54,6 +56,7 @@ def usage : String :=
   "usage: kijunref (pp | pp-tokens | pp-full | tokens | run | events | lex | lex-full | catalogue | floats) [--dialect standard|clang|gcc|msvc]\n" ++
   "              [--order ltr|rtl] (run: the order of evaluations the draft leaves open)\n" ++
   "              [--vbase-assign each|once] (run: how often an implicit assignment assigns a virtual base)\n" ++
+  "              [--terminate-unwind itanium|full] (run: how far the stack is unwound before std::terminate)\n" ++
   "              (events: the event log of phase 7, one event a line, then the functions)\n" ++
   "              [-I dir]... [--predef file] [--answers file] FILE"
 
@@ -156,6 +159,8 @@ def main (args : List String) : IO UInt32 := do
         | (do IO.eprintln s!"unknown order '{o.order}'"; return 2)
       let some vbaseAssign := Cxx.VBaseAssign.byName o.vbaseAssign
         | (do IO.eprintln s!"unknown virtual base assignment '{o.vbaseAssign}'"; return 2)
+      let some terminateUnwind := Cxx.TerminateUnwind.byName o.terminateUnwind
+        | (do IO.eprintln s!"unknown unwinding before std::terminate '{o.terminateUnwind}'"; return 2)
       if mode == "lex" || mode == "lex-full" then
         -- [lex.phases]/1, phase 1: a UTF-8 file shall be well-formed
         let some src ← ioFS.read path
@@ -181,7 +186,7 @@ def main (args : List String) : IO UInt32 := do
           if mode == "events" then
             -- the event log of phase 7 (`Sema/Lookup.lean`), one event a line
             let t := Cxx.Target.lp64
-            match (do Cxx.translateWithLog t dialect (← Cxx.Lex.convert t dialect r.tokens) { order := order, vbaseAssign := vbaseAssign }) with
+            match (do Cxx.translateWithLog t dialect (← Cxx.Lex.convert t dialect r.tokens) { order := order, vbaseAssign := vbaseAssign, terminateUnwind := terminateUnwind }) with
             | .error e =>
               if Cxx.isNotYet e then IO.eprintln s!"not in the reference yet: {e}"; return 4
               else IO.eprintln s!"ill-formed: {e}"; return 1
@@ -193,7 +198,7 @@ def main (args : List String) : IO UInt32 := do
             let t := Cxx.Target.lp64
             let result : Except String Cxx.Eval.Result := do
               let ts ← Cxx.Lex.convert t dialect r.tokens
-              let prog ← Cxx.translate t dialect ts { order := order, vbaseAssign := vbaseAssign }
+              let prog ← Cxx.translate t dialect ts { order := order, vbaseAssign := vbaseAssign, terminateUnwind := terminateUnwind }
               pure (Cxx.Eval.run t prog)
             -- the program's output goes to stdout, the outcome line to stderr
             match result with
@@ -212,6 +217,11 @@ def main (args : List String) : IO UInt32 := do
               | .stopped (.unspecified m) => IO.eprintln s!"unspecified: {m}"; return 1
               | .stopped (.limit m) => IO.eprintln s!"limit: {m}"; return 1
               | .stopped (.internal m) => IO.eprintln s!"internal: {m}"; return 3
+              | .stopped (.notYet m) => IO.eprintln s!"not in the reference yet: {m}"; return 4
+              | .stopped (.terminate m) => IO.eprintln s!"terminate: {m}"; return 1
+              | .stopped (.thrown ..) => IO.eprintln "internal: an exception outside the program"; return 3
+              -- [except.terminate]: std::terminate, which ends the program ([support.start.term]: abort)
+              | .terminate m => IO.eprintln s!"terminate: {m}"; return 1
           else if mode == "tokens" then
             -- phases 5 and 6
             match Cxx.Lex.convert Cxx.Target.lp64 dialect r.tokens with

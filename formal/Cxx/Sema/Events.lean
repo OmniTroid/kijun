@@ -93,6 +93,8 @@ inductive VarKey where
   | param (fn : FunId) (index : Nat)
   /-- The anonymous union variable that anonymous union `cls` defines, an unnamed object ([class.union.anon]/1) -/
   | anon (cls : ClassId)
+  /-- The variable of a handler whose exception-declaration has no declarator-id, an unnamed object initialized from the exception object ([except.handle]/15), by the block scope the handler introduces ([basic.scope.block]/1) -/
+  | handler (scope : ScopeId)
   deriving DecidableEq, Repr
 
 def VarKey.print : VarKey → String
@@ -101,6 +103,7 @@ def VarKey.print : VarKey → String
   | .local x_decl => "local" ++ " decl=" ++ printEventId x_decl
   | .param x_fn x_index => "param" ++ " fn=" ++ printFunId x_fn ++ " index=" ++ printNat x_index
   | .anon x_cls => "anon" ++ " cls=" ++ printClassId x_cls
+  | .handler x_scope => "handler" ++ " scope=" ++ printScopeId x_scope
 
 /-- The table of classes, in the order of their first declarations -/
 abbrev Classes := Array ClassKey

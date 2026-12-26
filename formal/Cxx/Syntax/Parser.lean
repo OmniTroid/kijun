@@ -526,8 +526,13 @@ def unary (st : State) (fuel : Nat) : P Expr := fun ts =>
       let ((_, t), ts) ← typeId st ts
       let (_, ts) ← expect ")" ts
       pure (.alignofType t, ts)
+    -- [expr.throw]: a throw-expression is an assignment-expression ([expr.assign]/1), not the operand
+    -- of a unary or binary operator
+    | { tok := .keyword "throw", .. } :: _ => fail ts "a throw-expression is an assignment-expression, not the operand of this operator ([expr.assign]/1)"
     | { tok := .keyword k, .. } :: _ =>
-      if ["new", "delete", "noexcept", "co_await", "co_yield", "throw"].contains k then
+      -- [expr.unary.noexcept]
+      if k == "noexcept" then fail ts "the noexcept operator is not in the reference yet"
+      else if ["new", "delete", "co_await", "co_yield"].contains k then
         fail ts s!"'{k}' is not in the reference yet"
       else postfixExpr st fuel ts
     | _ => postfixExpr st fuel ts
@@ -577,7 +582,22 @@ def binaryRest (st : State) (fuel : Nat) (lvl : Nat) (l : Expr) : P Expr := fun 
 def assignment (st : State) (fuel : Nat) : P Expr := fun ts =>
   match fuel with
   | 0 => fail ts "expression too deeply nested"
-  | fuel + 1 => do
+  | fuel + 1 =>
+    match ts with
+    -- throw-expression ([expr.throw]): `throw` and an optional assignment-expression, absent where
+    -- what follows cannot begin one
+    | { tok := .keyword "throw", .. } :: rest =>
+      match rest with
+      | [] => .ok (.throw none, rest)
+      | { tok := .punct p, .. } :: _ =>
+        if [";", ")", "]", "}", ",", ":"].contains p then .ok (.throw none, rest)
+        else do
+          let (e, ts) ← assignment st fuel rest
+          pure (.throw (some e), ts)
+      | _ => do
+        let (e, ts) ← assignment st fuel rest
+        pure (.throw (some e), ts)
+    | _ => do
     let (c, ts) ← binary st fuel 0 ts
     match ts with
     | { tok := .punct "?", .. } :: rest => do
@@ -1007,7 +1027,9 @@ def cvQualifiers (ts : List Token) (member : Bool := false) : Except Err (Bool �
   | { tok := .keyword k, .. } :: _ =>
     -- [dcl.fct]/1: the cv-qualifier-seq comes before the ref-qualifier
     if rq.isSome && (k == "const" || k == "volatile") then fail ts "a cv-qualifier after the ref-qualifier"
-    else if ["volatile", "noexcept", "throw", "const"].contains k then fail ts s!"'{k}' after a function declarator is not in the reference yet"
+    -- [except.spec]/1
+    else if k == "noexcept" then fail ts "a noexcept-specifier is not in the reference yet"
+    else if ["volatile", "throw", "const"].contains k then fail ts s!"'{k}' after a function declarator is not in the reference yet"
     else .ok (c, rq, ts)
   | { tok := .punct p, .. } :: _ =>
     if p == "&" || p == "&&" then fail ts "a second ref-qualifier"
@@ -1160,6 +1182,8 @@ def memberDeclarators (st : State) (cid : Lookup.ClassId) (fuel : Nat) (c : Bool
       -- whether the function is virtual, which they need (/17, /19), is decided with the class
       let (ovr, fin, ts) ← virtSpecifiers ts
       let (isPure, ts) ← pureSpecifier ts
+      -- [except.pre]/1
+      if isKw "try" ts then fail ts "a function-try-block is not in the reference yet" else
       -- [class.abstract]/2 (note): no declaration has both a pure-specifier and a definition
       if isPure && isPunct "{" ts then fail ts "a function declaration with both a pure-specifier and a definition" else
       -- function-body `= delete ;` or `= default ;` ([dcl.fct.def.general]/1)
@@ -1413,6 +1437,7 @@ def memberSpec (st : State) (cls : String) (cid : Lookup.ClassId) (fuel : Nat) (
           let (_, ts) ← expect ";" (ts.drop 2)
           memberSpec st cls cid fuel acc { out with methods := ({ m with deleted := true }, none) :: out.methods } ts
         else if isPunct ";" ts then memberSpec st cls cid fuel acc { out with methods := (m, none) :: out.methods } (ts.drop 1)
+        else if isKw "try" ts then fail ts "a function-try-block is not in the reference yet"
         else if isPunct ":" ts || isPunct "{" ts then do
           let (_, rest) ← ctorTokens 100000 [] ts
           memberSpec st cls cid fuel acc { out with methods := (m, some (some psc, (ts, rest.length))) :: out.methods } rest
@@ -1432,6 +1457,7 @@ def memberSpec (st : State) (cls : String) (cid : Lookup.ClassId) (fuel : Nat) (
           -- virt-specifier-seq ([class.mem.general]/1)
           let (ovr, fin, ts) ← virtSpecifiers ts
           let (isPure, ts) ← pureSpecifier ts
+          if isKw "try" ts then fail ts "a function-try-block is not in the reference yet" else
           if isPure && isPunct "{" ts then fail ts "a function declaration with both a pure-specifier and a definition" else
           let m : MethodDef := { name := "~" ++ cls, ret := .basic .void, params := [], const := false, access := acc,
                                  body := none, line := l, dtor := true, virt := virt, pure := isPure, override := ovr, final := fin,
@@ -1673,8 +1699,12 @@ subset does not model yet: a noexcept-specifier ([except.spec]), a requires-clau
 attribute. -/
 def funTail (ts : List Token) : Except Err Unit :=
   match ts with
+  -- [except.pre]/1
+  | { tok := .keyword "try", .. } :: _ => fail ts "a function-try-block is not in the reference yet"
   | { tok := .keyword k, .. } :: _ =>
-    if ["noexcept", "throw", "requires"].contains k then fail ts s!"'{k}' after a function declarator is not in the reference yet"
+    -- [except.spec]/1
+    if k == "noexcept" then fail ts "a noexcept-specifier is not in the reference yet"
+    else if ["throw", "requires"].contains k then fail ts s!"'{k}' after a function declarator is not in the reference yet"
     else pure ()
   | { tok := .punct "->", .. } :: _ => fail ts "a trailing return type is not in the reference yet"
   | { tok := .punct "=", .. } :: r =>
@@ -1799,8 +1829,15 @@ def statement (st : State) (fuel : Nat) : P (Stmt × State) := fun ts =>
     | { tok := .keyword "continue", .. } :: rest => do
       let (_, ts) ← expect ";" rest
       pure ((.cont line, st), ts)
+    | { tok := .keyword "try", .. } :: rest => do
+      -- try-block ([except.pre]/1): a compound-statement, a block of its own, and a handler-seq
+      let (_, ts) ← expect "{" rest
+      let (body, inner, ts) ← block (st.enter .block) fuel [] ts
+      let ((hs, st), ts) ← handlers (st.after inner) fuel [] ts
+      if hs.isEmpty then fail ts "expected 'catch'" else
+      pure ((.tryS line body hs, st), ts)
     | { tok := .keyword k, .. } :: _ =>
-      if ["goto", "try", "throw", "co_return"].contains k then
+      if ["goto", "co_return"].contains k then
         fail ts s!"'{k}' is not in the reference yet"
       else simple st fuel ts
     -- labeled-statement with an identifier ([stmt.label]/1), for `goto`
@@ -1885,6 +1922,38 @@ def simple (st : State) (fuel : Nat) : P (Stmt × State) := fun ts =>
         | .ok r => .ok r
         | .error _ => .error e
     else asExpr
+
+/-- handler-seq ([except.pre]/1): each handler in a block scope of its own, entered from `st`, which its
+exception-declaration and the statements of its compound-statement inhabit ([basic.scope.block]/1). -/
+def handlers (st : State) (fuel : Nat) (acc : List Handler) : P (List Handler × State) := fun ts =>
+  match fuel with
+  | 0 => fail ts "statements too deeply nested"
+  | fuel + 1 =>
+    match ts with
+    | { tok := .keyword "catch", line := l, .. } :: rest => do
+      let (_, ts) ← expect "(" rest
+      let hst := st.enter .block
+      let scope := st.len
+      let ((decl, hst), ts) ← (if isPunct "..." ts then pure ((none, hst), ts.drop 1) else do
+          -- exception-declaration: a type-specifier-seq with a declarator or an abstract-declarator
+          let ((c, b), ts) ← declSpecs hst ts [] false
+          let ((c, t), ts) := ptrOps hst ts c b
+          -- [except.handle]/1
+          if isPunct "&&" ts then fail ts "the exception-declaration of a handler denotes an rvalue reference type ([except.handle]/1)" else
+          let (name, ts) := match ts with
+            | { tok := .ident n, .. } :: rest => (n, rest)
+            | _ => ("", ts)
+          if isPunct "(" ts then fail ts "a parenthesized declarator or a function type in an exception-declaration is not in the reference yet" else
+          let (t, ts) ← arraySuffix c t ts
+          -- declared in the handler's block scope, at its locus after the declarator ([basic.scope.pdecl]/1)
+          let (id, hst) := if name == "" then (none, hst) else (some hst.len, hst.declare name .nonType)
+          pure ((some ({ name := name, const := c, ty := t, id := id } : Param), hst), ts) :
+          Except Err ((Option Param × State) × List Token))
+      let (_, ts) ← expect ")" ts
+      let (_, ts) ← expect "{" ts
+      let (body, inner, ts) ← block hst fuel [] ts
+      handlers (st.after inner) fuel ({ line := l, decl := decl, scope := scope, body := body } :: acc) ts
+    | _ => .ok ((acc.reverse, st), ts)
 
 /-- The statements of a compound-statement, after its `{` ([stmt.block]). -/
 def block (st : State) (fuel : Nat) (acc : List Stmt) : List Token → Except Err (List Stmt × State × List Token) := fun ts =>
@@ -2097,6 +2166,7 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
         -- a destructor defined outside its class ([class.mfct]/2)
         let ctn := st.inClass id
         if isPunct "=" ts then fail ts "a destructor defaulted outside its class is not in the reference yet" else
+        if isKw "try" ts then fail ts "a function-try-block is not in the reference yet" else
         let (_, ts) ← expect "{" ts
         let (body, inner, ts) ← block (ctn.enter .block) depthLimit [] ts
         let f : FunDef := { line := line, ret := .basic .void, name := "~" ++ n, params := [],
@@ -2107,6 +2177,7 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
         let ctn := st.inClass id
         let ((ps, ctn, psc), ts) ← paramClause ctn false ts
         if isPunct "=" ts then fail ts "a constructor defaulted or deleted outside its class is not in the reference yet" else
+        if isKw "try" ts then fail ts "a function-try-block is not in the reference yet" else
         let (_, rest) ← ctorTokens 100000 [] ts
         let ((inits, body), inner) ← ctorBody (ctn.reenter psc) depthLimit ts rest.length
         let ts := rest
@@ -2140,6 +2211,7 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
           -- [class.mem.general]/9: a redeclaration outside the class is a definition
           if isPunct ";" ts then fail ts "a member function is redeclared outside its class only by its definition" else
           if isPunct "=" ts then fail ts "a member function defaulted or deleted outside its class is not in the reference yet" else
+          if isKw "try" ts then fail ts "a function-try-block is not in the reference yet" else
           let (_, ts) ← expect "{" ts
           let (body, inner, ts) ← block (bodyScope ctn psc) depthLimit [] ts
           let f : FunDef := { line := line, ret := qt, name := m, params := ps, body := some body,
@@ -2161,6 +2233,7 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
         let (cq, rq, ts) ← cvQualifiers ts
         if isPunct ";" ts then fail ts "a member function is redeclared outside its class only by its definition" else
         if isPunct "=" ts then fail ts "a member function defaulted or deleted outside its class is not in the reference yet" else
+        if isKw "try" ts then fail ts "a function-try-block is not in the reference yet" else
         let (_, ts) ← expect "{" ts
         let (body, inner, ts) ← block (bodyScope ctn psc) depthLimit [] ts
         let f : FunDef := { line := line, ret := qt, name := "operator=", params := ps, body := some body,

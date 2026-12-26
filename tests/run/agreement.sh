@@ -6,7 +6,9 @@
 # program probes (tests/deviations/*.sem.cpp) run in every dialect. Each comparison is made under
 # both orders of the policy for the evaluations the draft leaves open (--order ltr, rtl); the
 # programs that observe the policy's choice for the implicit assignment of a virtual base class
-# subobject ([class.copy.assign]/12, vb-assign-*.cpp) also under its other choice, --vbase-assign once.
+# subobject ([class.copy.assign]/12, vb-assign-*.cpp) also under its other choice, --vbase-assign once;
+# the programs that throw or handle exceptions also under the other choice of how far the stack is
+# unwound before std::terminate ([except.handle]/7, /8), --terminate-unwind full.
 cd "$(dirname "$0")"
 REF=${REF:-$PWD/../../formal/.lake/build/bin/kijunref}
 CXX=$PWD/../../build/kijun
@@ -27,6 +29,9 @@ compare1() {
 for f in *.cpp; do compare standard "$f"; done
 for f in vb-assign-*.cpp; do
   for o in ltr rtl; do compare1 standard "$f" "$o" "--vbase-assign once"; done
+done
+for f in $(grep -l -e 'throw' -e 'catch' *.cpp); do
+  for o in ltr rtl; do compare1 standard "$f" "$o" "--terminate-unwind full"; done
 done
 for f in ../deviations/*.sem.cpp; do
   for d in standard clang gcc msvc; do compare "$d" "$f"; done

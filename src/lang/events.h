@@ -237,7 +237,7 @@ struct Fun {
   }
 };
 
-enum class VarKeyKind : u8 { Named, Member, Local, Param, Anon };
+enum class VarKeyKind : u8 { Named, Member, Local, Param, Anon, Handler };
 
 // The key of a variable (MODEL.md 3): two declarations declare one variable when their keys are equal ([basic.link]/8); a non-static data member is not a variable ([basic.pre]/7) and has none.
 struct VarKey {
@@ -286,6 +286,13 @@ struct VarKey {
     x.cls = cls;
     return x;
   }
+  // The variable of a handler whose exception-declaration has no declarator-id, an unnamed object initialized from the exception object ([except.handle]/15), by the block scope the handler introduces ([basic.scope.block]/1).
+  static VarKey mkHandler(ScopeId scope) {
+    VarKey x{};
+    x.tag = VarKeyKind::Handler;
+    x.scope = scope;
+    return x;
+  }
   bool operator==(const VarKey& o) const {
     if (tag != o.tag) return false;
     switch (tag) {
@@ -299,6 +306,8 @@ struct VarKey {
         return fn == o.fn && index == o.index;
       case VarKeyKind::Anon:
         return cls == o.cls;
+      case VarKeyKind::Handler:
+        return scope == o.scope;
     }
     return false;
   }
@@ -654,6 +663,11 @@ inline void print(FILE* f, const VarKey& x, const Vars& log, const PrintCx& cx) 
       fputs("anon", f);
       fputs(" cls=", f);
       printId(f, x.cls.v);
+      return;
+    case VarKeyKind::Handler:
+      fputs("handler", f);
+      fputs(" scope=", f);
+      printId(f, x.scope.v);
       return;
   }
 }

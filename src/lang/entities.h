@@ -51,6 +51,11 @@ inline FunId declare(FunTable& t, const Fun& k) {
   return t.push(k);
 }
 
+// [except.spec]/1, /4, /8: whether a function of the subset, which has no noexcept-specifier, has a
+// non-throwing exception specification: a destructor does; every other function is potentially-throwing
+// (Fun.nonThrowing in Entities.lean, with its [I] on the implicit ones of /7 and /9).
+inline bool nonThrowing(const Fun& f) { return f.tag == FunKind::Dtor; }
+
 // The table in its text form, one function a line after its ID (Funs.print).
 inline void printFuns(FILE* out, const FunTable& t, const PrintCx& cx) {
   for (u32 i = 0; i < t.size(); i++) {

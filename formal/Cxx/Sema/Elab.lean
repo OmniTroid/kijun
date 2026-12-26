@@ -4,6 +4,7 @@ import Cxx.Sema.Entities
 import Cxx.Sema.Overload
 import Cxx.Sema.MemPtr
 import Cxx.Sema.DynCast
+import Cxx.Sema.Except
 import Cxx.Dialect
 import Cxx.Policy
 /-! Semantic analysis of the subset: name lookup, types, value categories and the
@@ -270,7 +271,32 @@ inductive TExpr where
   constructor ([class.base.init]/6), which leaves the state after its body (`TFun.finish`) to the
   delegating constructor, whose body runs once the target returns. -/
   | target : TExpr → TExpr
+  /-- A throw-expression with an operand ([expr.throw]/2, [except.throw]/3): an exception object of this
+  type (the operand's after the array-to-pointer conversion, without top-level cv-qualifiers), an object
+  with dynamic storage duration copy-initialized by the expression (its result object, for a prvalue of
+  class type); then control passes to the nearest handler that matches (/2, `Catch.select`). A prvalue
+  of type void. -/
+  | throwE : Ty → TExpr → TExpr
+  /-- A throw-expression without an operand ([expr.throw]/3): the currently handled exception is
+  rethrown, or `std::terminate` is invoked if there is none. -/
+  | rethrow : TExpr
+  /-- In the initialization of a handler's variable ([except.handle]/15): an lvalue designating the
+  exception object or, for a handler of a class that is a base class of its type, the corresponding
+  base class subobject, by the path the match gives (`Catch.Conv.base`). -/
+  | caught : TExpr
+  /-- In the initialization of a handler's variable of a type that is not a class: the value of the
+  exception object converted to the type by the match's conversion ([except.handle]/3, `Catch.Conv`). -/
+  | caughtValue : Ty → TExpr
+  /-- In a list of initializations of an object: its subobject at this path, of this type, whose
+  initialization the list's initializations before it complete, is known to be initialized
+  ([except.ctor]/3: by [class.base.init], [class.copy.ctor], [dcl.init.aggr] or [dcl.init.general] for
+  an array's elements): if an exception terminates the initialization of the object, it is destroyed, in
+  the reverse order of the completion of such initializations, as a complete object or, `false`, as a base
+  class subobject of a class with a virtual base class, without its virtual base class subobjects. Only
+  for a type with a destructor to run. Not an initialization of the subobject. -/
+  | done : Ty → Bool → TExpr
 
+mutual
 inductive TStmt where
   | expr : Nat → TExpr → TStmt
   /-- Declaration of a variable, or of the temporary a reference variable declared after it binds
@@ -296,6 +322,24 @@ inductive TStmt where
   the program allocates: its dynamic initialization, the first time control passes through it
   ([stmt.dcl]/3). -/
   | staticInit : Nat → Obj → TStmt
+  /-- A try-block ([except.pre]): its compound-statement, a block, and its handlers in order
+  ([except.handle]/4). -/
+  | tryS : List TStmt → List THandler → TStmt
+
+/-- A handler ([except.pre]/1) as semantic analysis decides it: the type it matches, after the
+adjustment of [except.handle]/2 (a reference type for a reference), `none` for `...`; its variable,
+named or not, with the variable's type, a block variable of the handler's block scope; the variable's
+initialization from the exception object ([except.handle]/15), in which `TExpr.caught` and
+`TExpr.caughtValue` stand for it; for a reference to const of a pointer or pointer-to-member type, the
+temporary of that type it binds to, holding the converted value, where the match converts
+([dcl.init.ref]/5, `Catch.Conv.direct`); and its compound-statement. -/
+structure THandler where
+  ty : Option Ty
+  var : Option (Obj × Ty) := none
+  inits : List (List Nat × TExpr) := []
+  temp : Option (Obj × Ty) := none
+  body : List TStmt
+end
 
 /-- The definition of a function, the function with ID `fn` ([dcl.fct.def.general]). -/
 structure TFun where
@@ -327,6 +371,11 @@ structure TFun where
   ([class.base.init]/11, [basic.life]/2; `CState.constructed`), unless it runs as the target of a
   delegating constructor (`TExpr.target`), which takes them after its own body. -/
   finish : List (List Nat × TExpr) := []
+  /-- Its exception specification ([except.spec]/1): `none` potentially-throwing; `some own`
+  non-throwing, a destructor's ([except.spec]/4, /8; MODEL.md 14), where the search for a handler that
+  leaves its body invokes `std::terminate` ([except.handle]/7) after the stack is unwound up to it, its
+  own automatic objects included if `own` (the policy's `terminateUnwind`, [except.terminate]/2). -/
+  nothrow : Option Bool := none
 
 /-- A variable with static storage duration, or the temporary a reference with static storage duration
 binds ([class.temporary]/6), with its initialization. -/
@@ -430,6 +479,13 @@ structure Program where
   /-- The classes with a constructor that is not trivial ([class.default.ctor]/3, [class.copy.ctor]/11;
   [class.cdtor]/1: "an object with a non-trivial constructor"), for the machine's messages. -/
   nontrivialCtors : List ClassId := []
+  /-- The classes thrown as objects or through pointers, each with its unambiguous public base classes,
+  for the match of handlers ([except.handle]/3, `Catch.matchConv`). -/
+  excClasses : List Catch.ExcClass := []
+  /-- Whether the stack is unwound before `std::terminate` when no handler is found, also for the
+  initialization of a non-block variable ([except.handle]/8, [except.terminate]/2; the policy's
+  `terminateUnwind`). -/
+  unwindUncaught : Bool := false
 
 /-- The definition of function `f`, the one the machine runs when it calls `f`. -/
 def Program.def? (prog : Program) (f : Lookup.FunId) : Option TFun := prog.funs.find? (·.fn == f)
@@ -900,6 +956,9 @@ structure Env where
   /-- A default argument is being elaborated, where a parameter is named only in an unevaluated
   operand ([dcl.fct.default]/9). -/
   inDefaultArg : Bool := false
+  /-- In the compound-statement of a try block or of a handler of a statement of a switch statement
+  outside it: a control-flow-limited statement ([except.pre]/3, [stmt.label]/3). -/
+  limited : Bool := false
 
 /-- The function a declaration with key `k` declares ([basic.link]/8, `Funs.declare`). -/
 def Env.declareFun (env : Env) (k : Lookup.Fun) : Env × Lookup.FunId :=
@@ -1212,6 +1271,31 @@ def Env.dtorCheck (env : Env) (t : Ty) : Except Err Unit :=
     | none => pure ()
   | _ => pure ()
 
+/-- Whether objects of the type have a destructor to run: a class whose destructor is not trivial, or an
+array of them ([class.dtor]/8). -/
+def Env.needsDestroy (env : Env) : Ty → Bool
+  | .classT id => ((env.cls? id).map (!·.trivialDtor)).getD false
+  | .array _ e _ => env.needsDestroy e
+  | _ => false
+
+/-- The step after the initializations of the subobject at `path`, of type `ty`, that records that it is
+known to be initialized ([except.ctor]/3, `TExpr.done`), if it has a destructor to run. -/
+def Env.doneAt (env : Env) (path : List Nat) (ty : Ty) (complete : Bool := true) : List (List Nat × TExpr) :=
+  if env.needsDestroy ty then [(path, .done ty complete)] else []
+
+/-- The same for the member `k` of the object of class `ci` at `path`, a base class subobject destroyed as
+one if its class has a virtual base class; not for an anonymous union member or a union's variant member
+([except.ctor]/3: "not an anonymous union member"; a union's destructor destroys no member), nor for the
+place of a virtual base class. -/
+def Env.memberDone (env : Env) (ci : ClassInfo) (path : List Nat) (k : Nat) : List (List Nat × TExpr) :=
+  match ci.members[k]? with
+  | some m =>
+    if m.anon || m.virt || ci.isUnion then []
+    else
+      let viaVirtual := m.base && ((m.baseCls.bind env.cls?).map (!·.vinit.isEmpty)).getD false
+      env.doneAt (path ++ [k]) m.ty !viaVirtual
+  | none => []
+
 /-- The access of the members of class `cls`, and of the classes it is nested in: `R` occurs in a
 direct member of each, as in its implicitly defined special member functions ([class.access.base]/5). -/
 def Env.memberCtx (env : Env) (cls : ClassId) : Env :=
@@ -1420,7 +1504,9 @@ def dmiInits (env : Env) (fuel : Nat) (ty : Ty) (path : List Nat) (copyList : Bo
     | .array _ et n => do
       let one ← dmiInits env fuel et (path ++ [0]) copyList
       if one.isEmpty then pure []
-      else (List.range n).flatMapM fun i => dmiInits env fuel et (path ++ [i]) copyList
+      -- [except.ctor]/3: each element, once initialized, is known to be initialized
+      else (List.range n).flatMapM fun i => do
+        pure ((← dmiInits env fuel et (path ++ [i]) copyList) ++ env.doneAt (path ++ [i]) et)
     | .classT id =>
       match env.cls? id with
       | none => pure []
@@ -1460,12 +1546,15 @@ where
       | some (_, k) => memberDefault env fuel ci path k copyList
       | none => if copyList && !ci.members.isEmpty then memberDefault env fuel ci path 0 copyList else pure []
     else do
-    let parts ← ci.members.zipIdx.mapM fun (_, k) => memberDefault env fuel ci path k copyList
+    -- [except.ctor]/3: each subobject, once initialized, is known to be initialized
+    let parts ← ci.members.zipIdx.mapM fun (_, k) => do
+      pure ((← memberDefault env fuel ci path k copyList) ++ env.memberDone ci path k)
     -- [class.base.init]/15: the virtual base class subobjects first, each default-initialized as a
     -- base class subobject, which the class's constructor initializes ([class.protected]/1)
     let vparts ← if sub then pure none else do
-      let vs ← ci.vinit.flatMapM fun v =>
-        dmiInits { env with subobject := some (v, ci.id) } fuel (.classT v) (path ++ ci.vbasePath v) false true
+      let vs ← ci.vinit.flatMapM fun v => do
+        pure ((← dmiInits { env with subobject := some (v, ci.id) } fuel (.classT v) (path ++ ci.vbasePath v) false true) ++
+          env.doneAt (path ++ ci.vbasePath v) (.classT v) false)
       pure (some vs)
     -- a default constructor that is not trivial records the object's construction states; aggregate
     -- initialization from `{}` (`copyList`) runs no constructor
@@ -2900,6 +2989,42 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
         | some val => .ok { e := .intLit i.underlying val, ty := .enumT id, cat := .prvalue }
         | none => err env s!"the enumeration has no enumerator '{m}'"
       | none => err env "the enumeration is not complete here"
+    -- [expr.throw]/3: rethrow the currently handled exception
+    | .throw none => .ok { e := .rethrow, ty := .basic .void, cat := .prvalue }
+    | .throw (some a) => do
+      let r ← elabExpr fuel env a
+      -- [expr.throw]/2: the array-to-pointer conversion of the operand (the subset has no
+      -- function-to-pointer conversion); the type of the exception object, without top-level
+      -- cv-qualifiers, which `Ty` does not carry at the top
+      let r := match r.ty with
+        | .array .. => rvalue r
+        | _ => r
+      let ety := r.ty
+      if (match ety with | .func .. => true | _ => false) then
+        return ← err env "a throw-expression whose operand is a function is not in the reference yet"
+      -- [except.throw]/3
+      if !env.complete ety then return ← err env "the exception object would have an incomplete type ([except.throw]/3)"
+      if env.abstract ety then return ← err env "the exception object would have an abstract class type ([except.throw]/3)"
+      if (match ety with | .ptr _ x => x != .basic .void && !env.complete x | _ => false : Bool) then
+        return ← err env "the exception object would be a pointer to an incomplete type ([except.throw]/3)"
+      -- [except.throw]/5: copy-initialization of the exception object's class from an lvalue of the
+      -- class, const, in a context unrelated to it is well-formed; and its destructor is potentially
+      -- invoked, [I] in the context of the throw-expression ([class.dtor]/14), where it is neither
+      -- deleted nor inaccessible
+      match ety with
+      | .classT x =>
+        let u : Env := { env with access := [], subobject := none }
+        match copyFrom u x { e := .caught, ty := ety, cat := .lvalue, const := true } false with
+        | .error e =>
+          if isNotYet e then return ← .error e
+          else return ← err env "the exception object's class cannot be copy-initialized from an lvalue of its type, const ([except.throw]/5)"
+        | .ok _ => pure ()
+        if (match env.dtorCheck ety with | .ok _ => false | .error _ => true) then
+          return ← err env "the destructor of the exception object's class is deleted or not accessible here ([except.throw]/5)"
+      | _ => pure ()
+      -- /2: the exception object is copy-initialized from the operand
+      let init ← convertTo env ety r
+      pure { e := .throwE ety init, ty := .basic .void, cat := .prvalue }
     | .comma a b => do
       let ra ← elabExpr fuel env a
       let rb ← elabExpr fuel env b
@@ -3106,12 +3231,21 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
       let cc ← toBool env (← elabExpr fuel env c)
       let ra ← elabExpr fuel env a
       let rb ← elabExpr fuel env b
-      -- [expr.cond]/2: two operands of type void give a prvalue of type void; one alone is
-      -- ill-formed unless the other is a throw-expression, which the parser does not accept yet
-      if ra.ty == .basic .void && rb.ty == .basic .void then
-        return ← err env "a conditional expression of type void is not in the reference yet"
+      -- [expr.cond]/2: an operand of type void: the other is a throw-expression (possibly
+      -- parenthesized; the parser keeps no parentheses), and the result has the type and value
+      -- category of the other, and is a bit-field if it is one; or both have type void, which gives
+      -- a prvalue of type void, both throw-expressions included (its note)
+      let isThrow (x : Expr) : Bool := match x with | .throw _ => true | _ => false
       if ra.ty == .basic .void || rb.ty == .basic .void then
-        return ← err env "one operand of '?:' has type void"
+        match isThrow a, isThrow b with
+        | true, true => return { e := .cond false cc ra.e rb.e, ty := .basic .void, cat := .prvalue }
+        | true, false => return { rb with e := .cond (rb.cat != .prvalue) cc ra.e rb.e, zeroLit := false }
+        | false, true => return { ra with e := .cond (ra.cat != .prvalue) cc ra.e rb.e, zeroLit := false }
+        | false, false =>
+          -- [I] two operands of type void neither of which is a throw-expression (MODEL.md 14)
+          if ra.ty == .basic .void && rb.ty == .basic .void then
+            return ← err env "a conditional expression of type void is not in the reference yet"
+          else return ← err env "one operand of '?:' has type void"
       -- [expr.cond]/4: operands of different types, one of class type, are converted to each
       -- other's type where exactly one implicit conversion sequence can be formed
       let isClass (r : R) : Bool := match r.ty with | .classT _ => true | _ => false
@@ -3870,12 +4004,14 @@ def initElems (fuel : Nat) (env : Env) (et : Ty) (n : Nat) (path : List Nat) (i 
         -- copy-initialized from {}: value-initialized, so zero, then default member initializers
         let one ← dmiInits env 1000 et (path ++ [i]) true
         if one.isEmpty then pure ([], cs)
-        else do pure ((← (List.range (n - i)).flatMapM fun j => dmiInits env 1000 et (path ++ [i + j]) true), cs)
+        else do pure ((← (List.range (n - i)).flatMapM fun j => do
+          pure ((← dmiInits env 1000 et (path ++ [i + j]) true) ++ env.doneAt (path ++ [i + j]) et)), cs)
       else err env "an element without an initializer cannot be initialized from {}"
     else do
       let (a, cs) ← initElided fuel env et (path ++ [i]) cs
       let (b, cs) ← initElems fuel env et n path (i + 1) cs
-      pure (a ++ b, cs)
+      -- [except.ctor]/3: the element, once initialized, is known to be initialized
+      pure (a ++ env.doneAt (path ++ [i]) et ++ b, cs)
 /-- Members `k` and up of a class aggregate, in declaration order ([dcl.init.aggr]/2, /8);
 those without a clause are initialized from their default member initializer, else
 copy-initialized from `{}`, which a reference cannot be (/6). -/
@@ -3898,13 +4034,14 @@ def initMembers (fuel : Nat) (env : Env) (ci : ClassInfo) (path : List Nat) (k :
     | m :: _ =>
       if cs.isEmpty then
         if (ci.members.drop k).all (fun m => m.hasInit || env.emptyListOk m.ty) then do
-          pure ((← (List.range (ci.members.length - k)).flatMapM fun j =>
-            dmiInits.memberDefault env 1000 ci path (k + j) true), cs)
+          pure ((← (List.range (ci.members.length - k)).flatMapM fun j => do
+            pure ((← dmiInits.memberDefault env 1000 ci path (k + j) true) ++ env.memberDone ci path (k + j))), cs)
         else err env "a member without an initializer cannot be initialized from {}"
       else do
         let (a, cs) ← initElided fuel env m.ty (path ++ [k]) cs
         let (b, cs) ← initMembers fuel env ci path (k + 1) cs
-        pure (a ++ b, cs)
+        -- [except.ctor]/3: the member, once initialized, is known to be initialized
+        pure (a ++ env.memberDone ci path k ++ b, cs)
 /-- The clauses of a designated-initializer-list ([dcl.init.aggr]/4, /5). The subset has no
 base classes, so a clause without a designator appertains to nothing. `next` is the first
 member a designator may still name. -/
@@ -3917,7 +4054,8 @@ def initDesig (fuel : Nat) (env : Env) (ci : ClassInfo) (path : List Nat) (next 
       ((ci.members.drop next).take (upto - next)).all fun m => m.hasInit || env.emptyListOk m.ty
     -- the members a designator skips, from their default member initializers or from {}
     let omitted (upto : Nat) : Except Err Inits :=
-      (List.range (upto - next)).flatMapM fun j => dmiInits.memberDefault env 1000 ci path (next + j) true
+      (List.range (upto - next)).flatMapM fun j => do
+        pure ((← dmiInits.memberDefault env 1000 ci path (next + j) true) ++ env.memberDone ci path (next + j))
     match cs with
     | [] =>
       -- a union's members other than the one designated are not initialized ([dcl.init.aggr]/6)
@@ -3955,7 +4093,7 @@ def initDesig (fuel : Nat) (env : Env) (ci : ClassInfo) (path : List Nat) (next 
           let skipped := if ci.isUnion && k > 0 && !isScalarTy m.ty then [(path ++ [k], TExpr.zero m.ty)] else skipped
           let a ← initDesignated fuel env m.ty (path ++ [k]) i
           let b ← initDesig fuel env ci path (k + 1) rest
-          pure (skipped ++ a ++ b)
+          pure (skipped ++ a ++ env.memberDone ci path k ++ b)
     | _ :: _ => err env "an initializer-clause without a designator appertains to no base class"
 /-- A designated-initializer-list for the aggregate class `ci` ([dcl.init.aggr]/4): the
 initializer-clauses of its initializer-list, before the designated ones, each appertain to a base
@@ -4007,10 +4145,12 @@ def initDesigList (fuel : Nat) (env : Env) (ci : ClassInfo) (path : List Nat) (c
       if pre.length > nb then return ← err env "more initializer-clauses without a designator than base classes"
       let baseInits ← (List.range nb).flatMapM fun j => do
         let some (b, _) := ci.bases[j]? | err env "internal: the base class"
+        -- [except.ctor]/3: the base class subobject, once initialized, is known to be initialized
+        let done := env.memberDone ci path j
         let some bi := env.cls? b | err env "internal: the base class"
         let bt : Ty := .classT b
         let mine := (bcs.filter (·.2 == j)).map (·.1)
-        match pre[j]?, mine with
+        (· ++ done) <$> match pre[j]?, mine with
         | none, [] => dmiInits.memberDefault env 1000 ci path j true
         | none, _ => initBraced fuel env bt (path ++ [j]) mine
         | some c, [] => do
@@ -4383,8 +4523,9 @@ def constInit (t : Target) (L : Layouts) (consts : Consts) : Nat → TExpr → B
     -- an implicitly defined default constructor of a polymorphic class is constexpr
     -- ([class.default.ctor]/4): recording the dynamic type is part of a constant initialization
     | .setDynamic .. => true
-    -- the construction states are part of it too (MODEL.md 9.1)
-    | .setState .. => true
+    -- the construction states are part of it too (MODEL.md 9.1), and what is known to be initialized
+    -- ([except.ctor]/3)
+    | .setState .. | .done .. => true
     | .addr x | .decay x => constAddr fuel x
     | .build _ inits => inits.all (constInit t L consts fuel ·.2)
     | .inThis _ x => constInit t L consts fuel x
@@ -5230,17 +5371,20 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
         match t with
         | .ref c rt => pure [(path, .load (.ptr c rt) x)]
         | .classT m => do pure [(path, ← copyFrom cenv m { e := x, ty := t, cat := .lvalue, const := pc } true)]
-        | .array _ et n => (List.range n).flatMapM fun i =>
-            copyElem cenv fuel et (.deref (.index et false (.decay x) (.intLit .long (Int.ofNat i)))) (path ++ [i])
+        | .array _ et n => (List.range n).flatMapM fun i => do
+            -- [except.ctor]/3: each element, once copied, is known to be initialized
+            pure ((← copyElem cenv fuel et (.deref (.index et false (.decay x) (.intLit .long (Int.ofNat i)))) (path ++ [i])) ++
+              env.doneAt (path ++ [i]) et)
         | t => pure [(path, .load t x)]
     -- in the context of the class, which copies its base class subobject; a base class subobject as
     -- one, without its virtual base class subobjects
     let parts ← ms.zipIdx.mapM fun (m, k) =>
       if m.virt then pure [] else do
       let is ← copyElem (senv m (match scalarOf m.ty with | .classT id => id | _ => d.id)) 100 m.ty (.member d.id k src) [k]
-      pure (match m.baseCls.bind env.cls? with
+      -- [except.ctor]/3: each subobject, once copied, is known to be initialized
+      pure ((match m.baseCls.bind env.cls? with
         | some bci => if m.base then asBaseInits bci [k] is else is
-        | none => is)
+        | none => is) ++ env.memberDone info [] k)
     -- /15: the virtual base class subobjects first, once, each from the corresponding one of the
     -- parameter, which only the most derived object's constructor initializes ([class.base.init]/7),
     -- never an abstract class's ([special]/7)
@@ -5249,7 +5393,7 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
       let some p := env.view.virtualPath? d.id v | err env "internal: the path to a virtual base class"
       let is ← copyElem (senv { name := "", ty := .classT v, const := false, access := .pub, base := true } v) 100
         (.classT v) (env.toBase d.id p src) (info.vbasePath v)
-      pure (asBaseInits vci (info.vbasePath v) is)
+      pure (asBaseInits vci (info.vbasePath v) is ++ env.doneAt (info.vbasePath v) (.classT v) false)
     let vinits := if layout.dynamic && !vinit.isEmpty then
         ([], TExpr.setDynamic d.id .started (info.owners ++ info.vowners)) :: vparts
       else vparts
@@ -5681,10 +5825,12 @@ def ctorInitsOf (env : Env) (ci : ClassInfo) (mis : List MemInit) : Except Err (
   -- mem-initializers of virtual base classes are checked, and it may omit them, the virtual base classes
   -- not being potentially constructed subobjects of it
   let abstract := env.abstract (.classT ci.id)
+  -- [except.ctor]/3: each subobject, once initialized by the constructor, is known to be initialized
+  let parts := parts.zipIdx.map fun (p, k) => p ++ env.memberDone ci [] k
   let vparts ← ci.vinit.flatMapM fun v => do
     let senv : Env := { env with subobject := some (v, ci.id) }
     let path := ci.vbasePath v
-    match mis.find? (target · == some (.inr v)) with
+    (· ++ env.doneAt path (.classT v) false) <$> match mis.find? (target · == some (.inr v)) with
     | some mi => memberInit { senv with line := mi.line } path (.classT v) mi.init mi.paren true
     | none => if abstract then pure [] else dmiInits senv 1000 (.classT v) path false true
   let vparts := if abstract then [] else vparts
@@ -5862,7 +6008,11 @@ def elabStmt (fuel : Nat) (env : Env) : Stmt → Except Err (Env × TStmt)
     | .caseS line e s => do
       let env := { env with line := line }
       match env.switchTy with
-      | none => err env "'case' outside a switch"
+      | none =>
+        -- [except.pre]/3, [stmt.label]/3: in a try block or a handler, a label of a switch statement
+        -- outside it
+        if env.limited then err env "a case or default label in a try block or handler is not associated with a switch statement within it ([except.pre]/3, [stmt.label]/3)"
+        else err env "'case' outside a switch"
       | some p =>
         -- [stmt.dcl]/2: the jump to a label must not bypass an initialization
         if env.initSinceSwitch > 0 then err env "the jump to this label bypasses an initialization"
@@ -5872,7 +6022,9 @@ def elabStmt (fuel : Nat) (env : Env) : Stmt → Except Err (Env × TStmt)
           pure (env, .caseL v ts)
     | .defaultS line s => do
       let env := { env with line := line }
-      if env.switchTy.isNone then err env "'default' outside a switch"
+      if env.switchTy.isNone then
+        if env.limited then err env "a case or default label in a try block or handler is not associated with a switch statement within it ([except.pre]/3, [stmt.label]/3)"
+        else err env "'default' outside a switch"
       else if env.initSinceSwitch > 0 then err env "the jump to this label bypasses an initialization"
       else
         let (env, ts) ← elabStmt fuel env s
@@ -5880,6 +6032,72 @@ def elabStmt (fuel : Nat) (env : Env) : Stmt → Except Err (Env × TStmt)
     | .cont line =>
       if env.loops == 0 then err { env with line := line } "'continue' outside a loop"
       else pure (env, .cont)
+    | .tryS line body hs => do
+      let env := { env with line := line }
+      -- [except.pre]/3: the compound-statements of a try block and of its handlers are
+      -- control-flow-limited ([stmt.label]/3): a case or default label in them is associated with a
+      -- switch statement in them; `break`, `continue` and `return` may leave them
+      let limit (e : Env) : Env := { e with depth := env.depth + 1, switchTy := none, switchEnum := none,
+                                            limited := env.limited || env.switchTy.isSome }
+      let (e1, tb) ← elabBlock fuel (limit env) body []
+      let env := env.after e1
+      -- [except.handle]/5: a `...` handler is the last of its try block
+      if hs.dropLast.any (·.decl.isNone) then
+        return ← err env "a handler with '...' is not the last handler of its try block ([except.handle]/5)"
+      let mut env := env
+      let mut ths : List THandler := []
+      for h in hs do
+        let henv := limit { env with line := h.line }
+        match h.decl with
+        | none =>
+          let (e1, b) ← elabBlock fuel henv h.body []
+          env := env.after e1
+          ths := ths ++ [{ ty := none, body := b }]
+        | some p =>
+          -- [except.handle]/2: a handler of array type is adjusted to a pointer
+          let t := match p.ty with
+            | .array c et _ => Ty.ptr c et
+            | t => t
+          checkTy henv t
+          -- [except.handle]/1
+          let referred := match t with
+            | .ref _ x => x
+            | x => x
+          if !henv.complete referred then
+            return ← err henv (match t with
+              | .ref .. => "the exception-declaration of a handler denotes a reference to an incomplete type ([except.handle]/1)"
+              | _ => "the exception-declaration of a handler denotes an incomplete type ([except.handle]/1)")
+          if henv.abstract t then
+            return ← err henv "the exception-declaration of a handler denotes an abstract class type ([except.handle]/1)"
+          if (match t with | .ptr _ x => x != .basic .void && !henv.complete x | _ => false : Bool) then
+            return ← err henv "the exception-declaration of a handler denotes a pointer to an incomplete type ([except.handle]/1)"
+          -- its variable, a block variable of the handler's block scope: one that a declaration names,
+          -- or an unnamed object ([except.handle]/15, MODEL.md 3)
+          let (henv, x) ← match p.id with
+            | some ev => declare henv p.id {} p.name p.const t false (.local ⟨ev⟩)
+            | none => pure (henv.declareVar (.handler ⟨h.scope⟩))
+          -- [except.handle]/15: copy-initialized from an lvalue designating the exception object or its
+          -- base class subobject (`TExpr.caught`); [class.dtor]/14: its destructor is potentially invoked
+          let (henv, inits, temp) ← match t with
+            | .classT k => do
+              henv.dtorCheck t
+              let e ← copyFrom henv k { e := .caught, ty := t, cat := .lvalue } false
+              pure (henv, [(([] : List Nat), e)], none)
+            | .ref c u =>
+              -- a reference to const of a pointer or pointer-to-member type binds to a temporary
+              -- holding the converted value where the match converts ([dcl.init.ref]/5)
+              match u with
+              | .ptr .. | .memPtr .. =>
+                if c then
+                  let (henv, tid) := henv.newTemp
+                  pure (henv, [([], .addr .caught)], some (Obj.temp tid, u))
+                else pure (henv, [([], .addr .caught)], none)
+              | _ => pure (henv, [([], .addr .caught)], none)
+            | _ => pure (henv, [([], .caughtValue t)], none)
+          let (e1, b) ← elabBlock fuel henv h.body []
+          env := env.after e1
+          ths := ths ++ [{ ty := some t, var := some (.var x, t), inits := inits, temp := temp, body := b }]
+      pure (env, .tryS tb ths)
 
 def elabBlock (fuel : Nat) (env : Env) (ss : List Stmt) (acc : List TStmt) : Except Err (Env × List TStmt) :=
   match fuel with
@@ -6213,7 +6431,7 @@ def _root_.Cxx.TExpr.kids : TExpr → List TExpr
   | .load _ a | .decay a | .intConv _ a | .ptrToBool a | .floatConv _ _ a | .fneg _ a | .neg _ a
   | .bitNot _ a | .logNot a | .deref a | .addr a | .enumConv _ _ a | .temp _ a | .member _ _ a
   | .fromVoid _ a | .inThis _ a | .activate _ a | .base _ _ a | .upcast _ _ a | .downcast _ _ a | .asBase a
-  | .target a | .memPtrConv _ _ a | .memPtrCast _ _ a | .dynCast _ _ a => [a]
+  | .target a | .memPtrConv _ _ a | .memPtrCast _ _ a | .dynCast _ _ a | .throwE _ a => [a]
   | .farith _ _ a b _ | .fcmp _ _ a b _ | .arith _ _ a b _ | .shift _ _ a b | .cmp _ _ a b _ | .ptrAdd _ _ a b _
   | .index _ _ a b | .ptrDiff a b _ | .ptrCmp _ a b _ | .memPtrCmp _ _ a b _ | .logAnd a b | .logOr a b | .assign _ a b
   | .comma a b | .memAccess _ a b | .postIncr _ a b => [a, b]
@@ -6254,6 +6472,37 @@ def _root_.Cxx.TStmt.calls : Nat → TStmt → List Lookup.FunId
     | .caseL _ b | .defaultL b => TStmt.calls fuel b
     -- a block variable's initializations are its global's (`Program.globals`)
     | .brk | .cont | .nop | .staticInit .. => []
+    | .tryS b hs => b.flatMap (TStmt.calls fuel) ++
+      hs.flatMap fun h => h.inits.flatMap (ex ·.2) ++ h.body.flatMap (TStmt.calls fuel)
+
+/-- The types of the exception objects the throw-expressions in a typed expression throw ([expr.throw]/2). -/
+def _root_.Cxx.TExpr.throws : Nat → TExpr → List Ty
+  | 0, _ => []
+  | fuel + 1, e =>
+    (match e with
+     | .throwE t _ => [t]
+     | _ => []) ++ e.kids.flatMap (TExpr.throws fuel)
+
+/-- The expressions of a statement and of the statements in it. -/
+def _root_.Cxx.TStmt.exprs : Nat → TStmt → List TExpr
+  | 0, _ => []
+  | fuel + 1, s =>
+    let opt (o : Option TExpr) := o.toList
+    let st (o : Option TStmt) := (o.map (TStmt.exprs fuel)).getD []
+    match s with
+    | .expr _ e => [e]
+    | .decl _ _ _ _ inits => inits.map (·.2)
+    | .block ss | .group ss => ss.flatMap (TStmt.exprs fuel)
+    | .ifS c t e => c :: TStmt.exprs fuel t ++ st e
+    | .whileS c b => c :: TStmt.exprs fuel b
+    | .doS b c => TStmt.exprs fuel b ++ [c]
+    | .forS i c it b => st i ++ opt c ++ opt it ++ TStmt.exprs fuel b
+    | .ret _ e => opt e
+    | .switchS c _ _ b => c :: TStmt.exprs fuel b
+    | .caseL _ b | .defaultL b => TStmt.exprs fuel b
+    | .brk | .cont | .nop | .staticInit .. => []
+    | .tryS b hs => b.flatMap (TStmt.exprs fuel) ++
+      hs.flatMap fun h => h.inits.map (·.2) ++ h.body.flatMap (TStmt.exprs fuel)
 
 /-- The variables a typed expression odr-uses ([basic.def.odr]/5): each it names, unless the
 name is a potential result (/3: through a subscript of an array, a member access, the operands
@@ -6292,6 +6541,8 @@ def _root_.Cxx.TStmt.odrUses (usable : VarId → Bool) : Nat → TStmt → List 
     | .switchS c _ _ b => ex c ++ TStmt.odrUses usable fuel b
     | .caseL _ b | .defaultL b => TStmt.odrUses usable fuel b
     | .brk | .cont | .nop | .staticInit .. => []
+    | .tryS b hs => b.flatMap (TStmt.odrUses usable fuel) ++
+      hs.flatMap fun h => h.inits.flatMap (ex ·.2) ++ h.body.flatMap (TStmt.odrUses usable fuel)
 
 /-- The state semantic analysis starts a translation unit with. -/
 def start (t : Target) (dialect : Dialect) (policy : Policy := {}) : Env × Program :=
@@ -6377,6 +6628,19 @@ def finish (env : Env) (prog : Program) : Except Err Program := do
           ({ cls := ci.id, subs := ((view.closure ci.id).drop 1).flatMap fun b => (view.subs ci.id b).map fun sb =>
               { sub := sb, cls := b, pub := view.subAccess ci.id sb == some .pub,
                 path := (match sb.virt with | some w => ci.vbasePath w | none => []) ++ sb.path } } : DynCast.DynClass)
+        -- [except.handle]/3: each class thrown, as an object or through a pointer, with its unambiguous
+        -- public base classes: of each a single subobject ([class.member.lookup]/10), public by the path
+        -- that gives most access ([class.paths]/1, `View.subAccess`), with a path of base-specifiers to it
+        let exprs := (funs.flatMap fun f => (f.vbody ++ f.body).flatMap (TStmt.exprs 1000000) ++
+            (f.vinits ++ f.inits ++ f.finish).map (·.2)) ++ prog.globals.flatMap fun g => g.inits.map (·.2)
+        let thrown := ((exprs.flatMap (TExpr.throws 1000000)).filterMap fun t => match t with
+          | .classT k | .ptr _ (.classT k) => some k
+          | _ => none).eraseDups
+        let excClasses := thrown.map fun d =>
+          ({ cls := d, bases := ((view.closure d).drop 1).filterMap fun b =>
+              match view.subs d b with
+              | [sb] => if view.subAccess d sb == some .pub then (view.path? d b).map (b, ·) else none
+              | _ => none } : Catch.ExcClass)
         -- MODEL.md 9.1: an object with static storage duration that a constructor initializes
         -- dynamically, or an element of an array or a member of an aggregate that one does, has not begun
         -- its construction until then ([basic.life]/7, its note: before the dynamic initialization;
@@ -6390,7 +6654,7 @@ def finish (env : Env) (prog : Program) : Except Err Program := do
         let nontrivialCtors := (env.classes.filter fun ci => ci.ctors.any (·.user) || !ci.trivialDefault || !ci.trivialCopy).map (·.id)
         pure { prog with funs := funs, layouts := env.layouts, dtors := dtors, functions := env.fns, main := main,
                          vars := env.vars, vtables := vtables, dynClasses := dynClasses, globals := globals,
-                         nontrivialCtors := nontrivialCtors }
+                         nontrivialCtors := nontrivialCtors, excClasses := excClasses }
 
 end Elab
 end Cxx

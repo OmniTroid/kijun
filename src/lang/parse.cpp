@@ -762,7 +762,12 @@ struct Parser {
       ast.exprs[r].ty = t;
       return true;
     }
-    static const char* const later[] = {"new", "delete", "noexcept", "co_await", "co_yield", "throw"};
+    // [expr.throw]: a throw-expression is an assignment-expression ([expr.assign]/1), not the operand
+    // of a unary or binary operator
+    if (isKw("throw")) return fail("a throw-expression is an assignment-expression, not the operand of this operator ([expr.assign]/1)");
+    // [expr.unary.noexcept]
+    if (isKw("noexcept")) return fail("the noexcept operator is not in the reference yet");
+    static const char* const later[] = {"new", "delete", "co_await", "co_yield"};
     for (const char* k : later)
       if (isKw(k)) return fail("this expression is not in the reference yet");
     return postfix(r);
@@ -823,6 +828,20 @@ struct Parser {
     Depth d(*this);
     if (!d.ok) return false;
     u32 ln = line();
+    if (isKw("throw")) {
+      // throw-expression ([expr.throw]): `throw` and an optional assignment-expression, absent where
+      // what follows cannot begin one
+      pos++;
+      u32 a = NONE;
+      bool none = pos >= ts.n;
+      static const char* const ends[] = {";", ")", "]", "}", ",", ":"};
+      for (const char* e : ends)
+        if (isPunct(e)) none = true;
+      if (!none && !assignment(a)) return false;
+      r = mk(EKind::Throw, ln);
+      ast.exprs[r].a = a;
+      return true;
+    }
     u32 c;
     if (!binary(0, c)) return false;
     if (isPunct("?")) {
@@ -1464,7 +1483,9 @@ struct Parser {
     if (rq >= 0) pos++;
     // [dcl.fct]/1: the cv-qualifier-seq comes before the ref-qualifier
     if (rq >= 0 && (isKw("const") || isKw("volatile"))) return fail("a cv-qualifier after the ref-qualifier");
-    static const char* const kws[] = {"volatile", "noexcept", "throw", "const"};
+    // [except.spec]/1
+    if (isKw("noexcept")) return fail("a noexcept-specifier is not in the reference yet");
+    static const char* const kws[] = {"volatile", "throw", "const"};
     for (const char* k : kws)
       if (isKw(k)) return fail("this specifier after a function declarator is not in the reference yet");
     if (isPunct("&") || isPunct("&&")) return fail("a second ref-qualifier");
@@ -1688,6 +1709,8 @@ struct Parser {
         // member-declarator: declarator virt-specifier-seq? pure-specifier? ([class.mem.general]/1);
         // whether the function is virtual, which they need (/17, /19), is decided with the class
         if (!virtSpecifiers(m.override_, m.final_) || !pureSpecifier(m.pure)) return false;
+        // [except.pre]/1
+        if (isKw("try")) return fail("a function-try-block is not in the reference yet");
         // [class.abstract]/2 (note): no declaration has both a pure-specifier and a definition
         if (m.pure && isPunct("{")) return fail("a function declaration with both a pure-specifier and a definition");
         // function-body `= delete ;` or `= default ;` ([dcl.fct.def.general]/1)
@@ -1910,6 +1933,8 @@ struct Parser {
           if (!expect(";")) return false;
         } else if (isPunct(";")) {
           pos++;
+        } else if (isKw("try")) {
+          return fail("a function-try-block is not in the reference yet");
         } else if (isPunct(":") || isPunct("{")) {
           start = pos;
           if (!skipCtorBody()) return false;
@@ -1944,6 +1969,7 @@ struct Parser {
         // [class.dtor]/11: it may be declared virtual and with a pure-specifier, after a
         // virt-specifier-seq ([class.mem.general]/1)
         if (!virtSpecifiers(m.override_, m.final_) || !pureSpecifier(m.pure)) return false;
+        if (isKw("try")) return fail("a function-try-block is not in the reference yet");
         if (m.pure && isPunct("{")) return fail("a function declaration with both a pure-specifier and a definition");
         u32 start = NONE;
         if (isPunct("=") && isKw("default", pos + 1)) {
@@ -2598,7 +2624,61 @@ struct Parser {
       r = mkStmt(brk ? SKind::Break : SKind::Continue, ln);
       return true;
     }
-    static const char* const later[] = {"goto", "try", "throw", "co_return"};
+    if (isKw("try")) {
+      // try-block ([except.pre]/1): a compound-statement, a block of its own, and a handler-seq
+      pos++;
+      u32 from, n;
+      if (!expect("{") || !block(from, n)) return false;
+      // (the handlers of try blocks in their compound-statements come first in `handlers`)
+      Vec<Handler> hs;
+      while (isKw("catch")) {
+        // handler: in a block scope of its own, which its exception-declaration and the statements of
+        // its compound-statement inhabit ([basic.scope.block]/1)
+        Handler h{};
+        h.line = line();
+        pos++;
+        if (!expect("(")) return false;
+        lookup::Mark mark = lk.mark();
+        lk.enter(Region::Block);
+        h.scope = lk.innermost().id.v;
+        if (isPunct("...")) {
+          pos++;
+          h.any = true;
+        } else {
+          // exception-declaration: a type-specifier-seq with a declarator or an abstract-declarator
+          bool c;
+          TypeId t;
+          if (!declSpecs(c, t)) return false;
+          ptrOps(c, t);
+          // [except.handle]/1
+          if (isPunct("&&")) return fail("the exception-declaration of a handler denotes an rvalue reference type ([except.handle]/1)");
+          Str name("", 0);
+          if (pos < ts.n && ts[pos].kind == TokKind::Ident) name = ts[pos++].text;
+          if (isPunct("(")) return fail("a parenthesized declarator or a function type in an exception-declaration is not in the reference yet");
+          if (!arraySuffix(c, t)) return false;
+          // declared in the handler's block scope, at its locus after the declarator ([basic.scope.pdecl]/1)
+          u32 id = name.n > 0 ? declareId(name) : NONE;
+          h.decl = Param{name, c, t, NONE};
+          h.decl.id = id;
+        }
+        u32 bf, bn;
+        if (!expect(")") || !expect("{") || !block(bf, bn, false)) return false;
+        lk.after(mark);
+        h.bodyFrom = bf;
+        h.bodyN = bn;
+        hs.push(h);
+      }
+      if (hs.n == 0) return fail("expected 'catch'");
+      r = mkStmt(SKind::Try, ln);
+      ast.stmts[r].listFrom = from;
+      ast.stmts[r].listN = n;
+      ast.stmts[r].s1 = ast.handlers.n;
+      ast.stmts[r].s2 = hs.n;
+      for (u32 i = 0; i < hs.n; i++) ast.handlers.push(hs[i]);
+      free(hs.p);
+      return true;
+    }
+    static const char* const later[] = {"goto", "co_return"};
     for (const char* k : later)
       if (isKw(k)) return fail("this statement is not in the reference yet");
     // labeled-statement with an identifier ([stmt.label]/1), for `goto`
@@ -2678,7 +2758,11 @@ struct Parser {
   // ([dcl.decl.general]/4), a trailing return type ([dcl.fct]/2), `= delete`
   // ([dcl.fct.def.delete]), an attribute. Mirrors funTail in Parser.lean.
   bool funTail() {
-    static const char* const kws[] = {"noexcept", "throw", "requires"};
+    // [except.pre]/1
+    if (isKw("try")) return fail("a function-try-block is not in the reference yet");
+    // [except.spec]/1
+    if (isKw("noexcept")) return fail("a noexcept-specifier is not in the reference yet");
+    static const char* const kws[] = {"throw", "requires"};
     for (const char* k : kws)
       if (isKw(k)) return fail("this specifier after a function declarator is not in the reference yet");
     if (isPunct("->")) return fail("a trailing return type is not in the reference yet");
@@ -2812,6 +2896,7 @@ struct Parser {
           f.paramsFrom = ast.params.n;
           pos = rest + 4;
           if (isPunct("=")) return fail("a destructor defaulted outside its class is not in the reference yet");
+          if (isKw("try")) return fail("a function-try-block is not in the reference yet");
           lookup::Mark mark = lk.mark();
           lk.inClass(id);
           if (!expect("{") || !body(NONE, f.bodyFrom, f.bodyN)) return false;
@@ -2835,6 +2920,7 @@ struct Parser {
           MethodDef m{};
           if (!params(f.paramsFrom, f.paramsN, false, &m.paramScope)) return false;
           if (isPunct("=")) return fail("a constructor defaulted or deleted outside its class is not in the reference yet");
+          if (isKw("try")) return fail("a function-try-block is not in the reference yet");
           m.paramsFrom = f.paramsFrom;
           m.paramsN = f.paramsN;
           u32 start = pos;
@@ -2922,6 +3008,7 @@ struct Parser {
         // [class.mem.general]/9: a redeclaration outside the class is a definition
         if (isPunct(";")) return fail("a member function is redeclared outside its class only by its definition");
         if (isPunct("=")) return fail("a member function defaulted or deleted outside its class is not in the reference yet");
+        if (isKw("try")) return fail("a function-try-block is not in the reference yet");
         if (!expect("{") || !body(psc, f.bodyFrom, f.bodyN)) return false;
         lk.after(mark);
         f.hasBody = true;

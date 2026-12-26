@@ -42,7 +42,7 @@ def expr (o : Seq) : Nat → TExpr → TExpr
     let go := expr o f
     match e with
     | .intLit .. | .floatLit .. | .strLit .. | .nullPtr | .memPtr _ | .var .. | .old | .rhs | .thisPtr | .zero _
-    | .setDynamic .. | .setState .. => e
+    | .setDynamic .. | .setState .. | .done .. => e
     | .load t a => .load t (go a)
     | .decay a => .decay (go a)
     | .intConv b a => .intConv b (go a)
@@ -92,6 +92,8 @@ def expr (o : Seq) : Nat → TExpr → TExpr
     | .memPtrCast c n a => .memPtrCast c n (go a)
     | .asBase a => .asBase (go a)
     | .target a => .target (go a)
+    | .throwE t a => .throwE t (go a)
+    | .rethrow | .caught | .caughtValue _ => e
 
 def inits (o : Seq) (is : List (List Nat × TExpr)) : List (List Nat × TExpr) :=
   is.map fun (p, x) => (p, expr o 1000000 x)
@@ -115,6 +117,7 @@ def stmt (o : Seq) : Nat → TStmt → TStmt
     | .caseL v b => .caseL v (go b)
     | .defaultL b => .defaultL (go b)
     | .brk | .cont | .nop | .staticInit .. => s
+    | .tryS b hs => .tryS (b.map go) (hs.map fun h => { h with inits := inits o h.inits, body := h.body.map go })
 
 /-- [expr.call]/7, implementation-defined: whether a parameter of type `ty` is destroyed at the end
 of the full-expression containing the call. -/
@@ -131,7 +134,14 @@ def program (p : Policy) (prog : Program) : Program :=
     funs := prog.funs.map fun f =>
       { f with body := f.body.map (stmt o 1000000), vbody := f.vbody.map (stmt o 1000000), inits := inits o f.inits,
                vinits := inits o f.vinits,
-               paramsAtEnd := f.params.map fun (_, t) => paramAtEnd p prog t }
+               paramsAtEnd := f.params.map fun (_, t) => paramAtEnd p prog t,
+               -- [except.spec]/4, /8: a destructor's exception specification is non-throwing; where the
+               -- search for a handler leaves its body, the policy says whether its own automatic objects
+               -- are destroyed before std::terminate ([except.handle]/7, [except.terminate]/2)
+               nothrow := if ((prog.functions.get? f.fn).map Lookup.Fun.nonThrowing).getD false
+                 then some p.terminateUnwind.own else none }
+    -- [except.handle]/8, [except.terminate]/2: whether the stack is unwound when no handler is found
+    unwindUncaught := p.terminateUnwind.uncaught
     -- [intro.execution]/16: a constant initializer is evaluated as a core constant expression
     globals := prog.globals.map fun g => { g with inits := inits (if g.constant then .written else o) g.inits } }
 

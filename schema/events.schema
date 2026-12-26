@@ -81,6 +81,7 @@ node VarKey -- The key of a variable (MODEL.md 3): two declarations declare one 
   local decl:EventId -- A variable without linkage that a declaration binds a name to, by that declaration's event: a variable of block scope ([basic.link]/7) or a named parameter, whose function parameter scope gives no two declarations one entity ([basic.link]/8)
   param fn:FunId index:Nat -- A parameter of the definition of function `fn` that no event declares, by its position in the parameter-declaration-clause: an unnamed one, still a parameter of the definition ([dcl.fct]/20), or the parameter of an implicitly defined copy constructor or assignment operator ([class.copy.ctor]/15, [class.copy.assign]/12)
   anon cls:ClassId -- The anonymous union variable that anonymous union `cls` defines, an unnamed object ([class.union.anon]/1)
+  handler scope:ScopeId -- The variable of a handler whose exception-declaration has no declarator-id, an unnamed object initialized from the exception object ([except.handle]/15), by the block scope the handler introduces ([basic.scope.block]/1)
 
 table Vars of VarKey id VarId -- The table of variables, in the order in which semantic analysis meets their first declarations
 
