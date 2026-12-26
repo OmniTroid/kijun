@@ -117,7 +117,12 @@ section numbers below refer to it.
   `names(scope, name)` and `member(cls, name)` answer it; only what the searches keep of the events they read
   changed ([basic.lookup.general]/4), so `Read.matches` and the reuse theorem are unchanged. The members of
   anonymous unions, which a class of their name conflicts with although the log records them as non-types,
-  are a list the parser keeps beside the log (`State.anonMembers`), cut with it.
+  are a list the parser keeps beside the log (`State.anonMembers`), cut with it. S32 adds nothing to the log or
+  the reads either: [namespace.udecl]/8 for member functions moved to semantic analysis, after /11's hiding, and
+  the parser tells member functions from the other non-types by a second list beside the log
+  (`State.memberFns`); a program the parser rejected before gains only the second using-declarator's
+  `memberUsing` events, which the read `member(cls, name)` already answers, and the class search, a function of
+  what it reads, gives each declaration once (`onceEach`), so `Read.matches` and the reuse theorem are unchanged.
 - A field of type `T?~` is an optional printed only when present (S24), as `T*~` is a list printed only
   when not empty: `Fun.free`'s namespace, `ns:NsId?~`, so that the printed table of functions of a
   program without a namespace-definition stays as it was. In C++ the test is the ID's `NONE`, or the
@@ -723,7 +728,12 @@ Where the work actually stands, and what was deliberately done out of order:
   order and in namespace, block and class scopes: [basic.lookup.general]/4 in every single search, class
   searches included (after the replacement of member using-declarators and a type-only restriction), the
   hidden class or enumeration reported by the innermost lookup so a declaration of it redeclares it, and
-  qualified elaborated-type-specifiers and nested-name-specifiers type-only, no event and no read (S31), and so
+  qualified elaborated-type-specifiers and nested-name-specifiers type-only, no event and no read (S31), and
+  [namespace.udecl]/8 for member functions after /11's hiding, at the class's closing brace, a member function
+  hidden from two using-declarators named by neither, and default member initializers used by constructors, the
+  implicitly defined, defaulted and inherited ones performed in place included, each a full-expression of its
+  own, marked by semantic analysis in the lists of initializations and followed by the machine, aggregate
+  initialization's part of the enclosing one ([intro.execution]/5; S32), and so
   is overloading of functions, member functions,
   constructors and assignment operators (S3, S4); templates are not.
 - Step 1 is built for what the subset uses (S6):

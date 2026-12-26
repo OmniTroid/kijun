@@ -1199,7 +1199,7 @@ base class subobject were to be initialized as part of the `D` object" (/1). Sem
 each inherited constructor (`Inherited.plan`, `inheritInits`): the list of initializations of a most derived
 `D` and the list of a `D` base class subobject (without its virtual base class subobjects), each as
 `dmiInits.members` writes a defaulted default constructor's, with its construction states and records of the
-dynamic type, except that the `B` subobject (by its canonical path, the last of each way the constructor was
+dynamic type and, since S32, its default member initializers each a full-expression of its own, except that the `B` subobject (by its canonical path, the last of each way the constructor was
 inherited, `Env.inheritPath`) is `TExpr.inherited` and each base class subobject on a way is initialized so, as
 a base class subobject, recursively (the example's `X() = delete` not invoked: `inhctor-example-wxyz.cpp`). The
 parts initialized as a defaulted default constructor would must not make it deleted
@@ -1541,11 +1541,23 @@ the use and `using B::f;` after it agree). Hiding never changes the merge of /5:
 are of one class or have no own functions (a home's own functions are members of it, and the other home's
 using-declarator would have to name them through a base), so the parser's merge before hiding and a merge
 after it decide alike. The hidden functions are not named, so /14 does not ask them to be accessible
-(below) and [namespace.udecl]/10 does not compare them. **[I]** /8 is still checked by the parser at the
-second using-declarator, before /11's hiding is known, so a base member function named by two
-using-declarators of the class and hidden by one of its functions is reported as /8's duplicate, where the
-literal reading ("a declaration ... named by two using-declarators") would exempt it, the hidden function
-being named by neither; to be moved to semantic analysis as /14 was (CLAUDE.md, "Next"). Static member functions take part: a static
+(below), [namespace.udecl]/10 does not compare them, and /8 does not count them. **[I]** (S32) /8 for member
+functions is read literally, as for `operator=` (S30): "If a declaration is named by two using-declarators
+that inhabit the same class scope, the program is ill-formed", a hidden function being named by neither. The
+parser has no signatures, so it checks /8 only for the declarations that are not member functions (types,
+data members, enumerators), telling them apart by a list of the member functions' events kept beside the log
+(`State.memberFns`, C++ `Lookup::memberFns`; the log records both as non-types), and semantic analysis checks
+it for member functions at the class's closing brace, after the hiding by all of the class's functions
+(`checkUsingDuplicates`, sharing `usingHidden` with /14's check), at the second using-declarator, with the
+parser's message. A pair of using-declarators whose search finds both a class and a function of a name names
+both ([namespace.udecl]/1, S31): the class twice is the parser's error even where the function is hidden
+(catalogue `using-declarator-ignored-class-duplicate`, Clang and GCC accepting it). Two using-declarators
+naming a hidden function commit their events, so the class search finds it through both: it gives each
+declaration once (`onceEach` in `membersOf`, C++ `namedLater`; [basic.lookup.general]/3, a search's result is
+a set of declarations), with the latest using-declarator's access, which nothing asks of a hidden function.
+A using-declarator repeated with the same nested-name-specifier is accepted when every function it names is
+hidden; Clang and GCC reject it as a redeclaration (catalogue `using-declarator-hidden-duplicate`), possibly a
+Core issue if /8 is meant to forbid the repetition itself. Static member functions take part: a static
 and a non-static function with one parameter-type-list correspond (`mudecl-fn-hide-static.cpp`); the
 object parameters decide otherwise (`mudecl-fn-hide-qualifiers.cpp`; catalogue
 `using-declarator-hidden-ref-qualifier`, GCC not hiding `B::g() &` behind `D::g()`, nor `B::k() const`
@@ -1598,7 +1610,7 @@ brace, where `D`'s assignment operators are all declared; an assignment to an ob
 definition is not in the subset (section 14), so no search from a point within it is made. **[I]** /8 and /14 for
 these are semantic analysis's, at the closing brace, after the hiding (`checkAssignUsings`): the parser has
 neither the implicitly declared operators nor the sets, so /8 is read literally here ("a declaration ... named
-by two using-declarators", the hidden ones named by none), unlike S28's /8 for other member functions; a
+by two using-declarators", the hidden ones named by none), as it is for other member functions since S32; a
 declaration named through two nested-name-specifiers counts (`using A::operator=; using C::operator=;` with
 `C`'s `using A::operator=;`: catalogue `using-declarator-function-duplicate`, which S28's functions share, Clang
 and GCC accepting the second). /14 asks each named declaration to be accessible as a member of the base class
@@ -2562,6 +2574,26 @@ Default member initializers (`dmiInits` and `elabClass` in
   happen in declaration order (/8), each with `this` pointing to the object
   whose member it initializes. A copy copies the member, it does not re-run the
   initializer.
+- **[D]** (S32) [intro.execution]/5: a default member initializer that a constructor uses is a
+  full-expression of its own ("an expression that is not a subexpression of another expression and that is
+  not otherwise part of a full-expression": it is lexically in the class, outside the full-expression that
+  invokes the constructor), so its temporaries are destroyed at its end ([class.temporary]/4), before the
+  next member is initialized; for a user-provided constructor, an implicitly defined or defaulted one
+  performed in place (`dmiInits.members`: `D d;`, `D()`, `D d = D();`, `X x{}` of a class that is not an
+  aggregate, a member, a base class subobject, a virtual base class subobject, an array's elements) and an
+  inherited constructor's plan (`inheritInits`, [class.inhctor.init]/1). One that aggregate initialization
+  uses ([dcl.init.aggr]/6: `D d{};`, `D d = {};`, a member copy-initialized from `{}` that is an aggregate)
+  is part of the enclosing full-expression ("including evaluating default member initializers of an
+  aggregate"; catalogue `aggregate-default-member-initializer-temporary`, Clang). Semantic analysis marks
+  the first kind (`fullExpr` in `dmiInits.memberDefault` unless `copyList`; `TExpr.fullStart`,
+  `TExpr.fullEnd`, C++ `TK::FullStart`, `TK::FullEnd`), the machine follows the marks, and nothing else in
+  the lists changes (`Formal/Construction.lean`, `unmarkFull_fullExpr`, `memberDefault_dmi`). Before S32 the
+  machine ran a user-provided constructor's list one step at a time, each in a full-expression of its own,
+  which gave a braced default member initializer or mem-initializer of several steps (`A x = {S().v,
+  S().v};`, `x{S().v, S().v}`) a full-expression per step, and an in-place implicit constructor's list in the
+  enclosing full-expression; a mem-initializer of several steps is marked too since (`fullSteps`).
+  Constant initialization ([basic.start.static]/2) is unchanged: the marks are no values (`constInit`), and a
+  temporary with a non-trivial destructor makes the initialization dynamic anyway.
 - **[D]** A member with a default member initializer does not make the default
   constructor deleted ([class.default.ctor]/2) and counts toward
   const-default-constructibility ([dcl.init.general]/7); a class with one is
@@ -2627,7 +2659,8 @@ Constructors (`selectCtor`, `copyFrom`, `classArgs`, `ctorInitsOf` and `elabClas
   its mem-initializer as a direct-initialization (/7), else its default member
   initializer (/9, /12), else by default-initialization, which is ill-formed for
   a reference or a const member of a type that is not const-default-constructible
-  ([dcl.init.general]/7, /9). Each of these is a full-expression (/7). Then the
+  ([dcl.init.general]/7, /9). Each of these is a full-expression (/7, note; [intro.execution]/5: a
+  default member initializer as one of its own, S32, above). Then the
   body runs, with `this` pointing to the object, not to const. A mem-initializer
   names a direct member, the direct base class or the class, once (/2, /5); a delegating one stands
   alone (/6); one that binds a reference member to a temporary is ill-formed
@@ -4281,7 +4314,11 @@ Interim simplifications, each to be replaced as the build order advances:
   given by ID since S8: section 3. The final overrider a virtual call runs, the `this` it gets and the
   conversion of its result, and the steps that record an object's dynamic type, are semantic
   analysis's since S14: the machine only reads the record and the table; so are the steps that record
-  the construction states of an object a constructor initializes, since S19.)
+  the construction states of an object a constructor initializes, since S19; and, since S32, which
+  initializations of a list are a full-expression of their own, a default member initializer a constructor
+  uses or a mem-initializer of several steps (`TExpr.fullStart`, `TExpr.fullEnd`): the machine runs what the
+  marks enclose in one `fullExprD` (`splitFull`, `fullItems`), and still runs each other step of a
+  constructor's list in one of its own, which only a mem-initializer of one step can need.)
 - **[D]** Phase 7 runs one top-level declaration at a time (`formal/Cxx/Translate.lean`,
   `lang::translate`): the parser hands each to semantic analysis as soon as it is parsed, and
   it is analyzed before the next is parsed. A class goes at its closing brace, once the

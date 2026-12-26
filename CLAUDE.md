@@ -112,7 +112,9 @@ DESIGN.md, build order).
   using-directives, unnamed and inline namespaces and namespace aliases (S25, below); and using-declarations
   at namespace and block scope (S26, below); and member using-declarations of members other than functions
   (S27, below), and of member functions (S28, below); and inheriting constructors (S29, below), and member using-declarations naming assignment operators (S30,
-  below); and a class or an enumeration beside other declarations of its name in one scope (S31, below).
+  below); and a class or an enumeration beside other declarations of its name in one scope (S31, below); and
+  [namespace.udecl]/8 for member functions after /11's hiding, and default member initializers as
+  full-expressions of their own (S32, below).
   `tests/run/run.py` checks each
   program's result against its expectation and against binaries built by the
   compilers.
@@ -440,7 +442,7 @@ DESIGN.md, build order).
   `Formal/Entities.lean` (`pastUsings_point`) and `Formal/Virtual.lean` (`baseVirtualsAt_later`,
   `declareMethod_later`: a record does not depend on how far the point has moved, so the table of final
   overriders is that of the class without its using-declarators) prove the cheap properties. `&D::f` stops
-  with the other pointers to member functions. [I] /8 is still the parser's, before the hiding (MODEL 11).
+  with the other pointers to member functions. /8 was still the parser's, before the hiding, until S32 (MODEL 11).
   Catalogue: `using-declarator-hidden-inaccessible` (Clang and GCC), `using-declarator-hidden-inaccessible-earlier`
   (Clang), `using-declarator-hidden-ref-qualifier` (GCC).
 - Inheriting constructors (S29, MODEL 2.1, 3, 7, 9.1, 11 and 14): a using-declarator names a constructor when
@@ -538,28 +540,57 @@ DESIGN.md, build order).
   `keptMembers_one_kind`, `wantedMembers_types`, `kept_types`, `memberOf_same`) prove the cheap properties.
   Catalogue: `anonymous-union-member-beside-class`, `using-declarator-type-beside-member`,
   `class-named-like-parameter` (GCC), `parameter-hides-class-in-body` (Clang).
-- Next: [namespace.udecl]/8 for member functions in semantic analysis after /11's hiding (MODEL 11 [I]; S30 does
-  it so for `operator=`); then the bug S29 found: a default member initializer that an implicitly defined default
-  constructor performed in place uses (`dmiInits.members`, and so an inherited constructor's plan) is not a
-  full-expression of its own, so its temporaries live to the end of the enclosing one ([intro.execution]/5;
-  `struct D { int y = S().v; M m; }; D d;`, with `~S()` printing `s` and `M()` `m`, prints `ms` where Clang and
-  GCC print `sm`; probe `~/s29/dmitemp.cpp`); then a way to provide `<typeinfo>`'s declarations of
-  `std::type_info` and `std::bad_cast` (DESIGN.md, component 12, proposes a header of the implementation); then
-  `dynamic_cast` to reference types and `typeid`, which then wait for nothing (`std::bad_cast` for
-  [expr.dynamic.cast]/10 and `std::type_info`, which must be declared before a `typeid`, [expr.typeid]/8;
-  [class.cdtor]/5 then reuses S22's checks); then `using enum` ([enum.udecl]); then an anonymous union of a
-  namespace with internal linkage ([class.union.anon]/2, GCC rejects it); then the remaining items of S23's list:
-  function-try-blocks and noexcept-specifiers, with the noexcept operator and the implicit exception
-  specifications of [except.spec]/7 to /9; the rest of S14's list (delete-expressions, a virtual assignment
-  operator and `operator=` named explicitly, `d.operator=(x)` and `&D::operator=`, pointers to member functions,
-  reusing S18's representation, `sizeof(T())`); S18's small gaps (the composite type of member pointers with
-  similar but not identical member types, class names in `Ty.describe`); [class.cdtor]/2's unspecified values
-  (the provenance of glvalues obtained from `this`); block variables of reference type with static storage
-  duration, and a block variable with static storage duration first initialized during the destruction of
-  static objects; the constant initialization of a pointer converted to a base class (`B* p = &d;` and the
-  `dynamic_cast`s of S22, dynamic in both implementations today, [basic.start.static]/2); S24's small follow-ups
-  (a redeclaration by a qualified name that is not a definition, default arguments in block-scope function
-  declarations, `extern` declarations, the C++ ill-formed messages that still differ from the reference's);
-  [class.member.lookup]/6 for unqualified names in a class being defined (only the lookups semantic analysis
-  makes are compared today; S31's `struct S { struct x {}; x a; int x; };` among them); only after those, the
-  performance of the states' lookups (each allocation's list is scanned) and of the log's reads.
+- [namespace.udecl]/8 after /11's hiding, and default member initializers as full-expressions of their own
+  (S32, MODEL.md 11 and the default member initializer entries of 14): /8 is read literally for member functions,
+  as S30 does for `operator=`: a base member function that /11 hides from the class's using-declarators is named
+  by none, so two that would name it make no program ill-formed. The parser keeps /8 for the other declarations,
+  telling member functions from data members and enumerators (all non-types in the log) by a list of their
+  events beside the log (`State.memberFns`, C++ `Lookup::memberFns`, cut by `restore`); semantic analysis checks
+  member functions at the closing brace, with the parser's message, at the second using-declarator
+  (`checkUsingDuplicates`, sharing `usingHidden` with /14's check). The class search gives each declaration once
+  when two using-declarators of a class name it ([basic.lookup.general]/3: `onceEach` in `membersOf`, C++
+  `namedLater` in `readOwnSet` and `ownNamed`), so the lookup sets, homes, `Env.hide` and the candidates hold it
+  once. No new event and no new read: rejected programs that are now accepted gain only the second
+  using-declarator's `memberUsing` events, and the reuse theorem is unchanged. [intro.execution]/5: a default
+  member initializer a constructor uses is a full-expression of its own, its temporaries destroyed before the next
+  initialization ([class.temporary]/4): semantic analysis marks it in the lists of initializations
+  (`TExpr.fullStart`, `TExpr.fullEnd`, C++ `TK::FullStart`, `TK::FullEnd`; `fullExpr` in
+  `dmiInits.memberDefault` unless `copyList`), so the implicitly defined and defaulted default constructors
+  performed in place, inherited constructors' plans and user-provided constructors' lists all have it, and the
+  machine runs what the marks enclose in one `fullExprD` (`splitFull`, `fullItems`, C++ `itemLen`); one used by
+  aggregate initialization ([dcl.init.aggr]/6) stays part of the enclosing full-expression; constant
+  initialization is unchanged (`constInit`). Bugs found and fixed: the well-formed programs called ill-formed by
+  /8 (`using A::f; using B::f;` with `D::f(int)` before, between or after them), and their variants (two bases,
+  static functions, qualifiers, overload sets all hidden, further derived classes); `struct D { int y = S().v; M
+  m; }; D d;` printing `ms` for `sm`, also with `D()`, `D d = D();`, nested, base class, virtual base class and
+  array element objects, block variables with static storage duration and inherited constructors; and, in
+  user-provided constructors, a braced default member initializer or mem-initializer of several steps (`A x =
+  {S().v, S().v};`, `x{S().v, S().v}`) run as one full-expression per step (`cscs` for `ccss`): a mem-initializer
+  of several steps is marked as one too (`fullSteps`). `Formal/MemberLookup.lean` (`onceEach_sub`,
+  `onceEach_none`, `onceEach_keeps`, `checkUsingDuplicates_disjoint`, `checkUsingDuplicates_hidden`,
+  `checkUsingDuplicates_all_hidden`) and `Formal/Construction.lean` (`unmarkFull_fullExpr`, `fullExpr_sublist`,
+  `unmarkFull_fullSteps`, `unmarkFull_unmarked`, `memberDefault_dmi`, `splitFull_unmarked`, `fullItems_fullExpr`)
+  prove the cheap properties. Catalogue: `using-declarator-hidden-duplicate` (Clang and GCC reject a repeated
+  using-declarator whose functions are all hidden; possibly a Core issue), `using-declarator-ignored-class-duplicate`
+  (Clang and GCC), `aggregate-default-member-initializer-temporary` (Clang), probes 3 and 4 of
+  `using-declarator-function-duplicate`.
+- Next: a way to provide `<typeinfo>`'s declarations of `std::type_info` and `std::bad_cast` (DESIGN.md,
+  component 12, proposes a header of the implementation); then `dynamic_cast` to reference types and `typeid`,
+  which then wait for nothing (`std::bad_cast` for [expr.dynamic.cast]/10 and `std::type_info`, which must be
+  declared before a `typeid`, [expr.typeid]/8; [class.cdtor]/5 then reuses S22's checks); then `using enum`
+  ([enum.udecl]); then an anonymous union of a namespace with internal linkage ([class.union.anon]/2, GCC rejects
+  it); then the remaining items of S23's list: function-try-blocks and noexcept-specifiers, with the noexcept
+  operator and the implicit exception specifications of [except.spec]/7 to /9; the rest of S14's list
+  (delete-expressions, a virtual assignment operator and `operator=` named explicitly, `d.operator=(x)` and
+  `&D::operator=`, pointers to member functions, reusing S18's representation, `sizeof(T())`); S18's small gaps
+  (the composite type of member pointers with similar but not identical member types, class names in
+  `Ty.describe`); [class.cdtor]/2's unspecified values (the provenance of glvalues obtained from `this`); block
+  variables of reference type with static storage duration, and a block variable with static storage duration
+  first initialized during the destruction of static objects; the constant initialization of a pointer converted
+  to a base class (`B* p = &d;` and the `dynamic_cast`s of S22, dynamic in both implementations today,
+  [basic.start.static]/2); S24's small follow-ups (a redeclaration by a qualified name that is not a definition,
+  default arguments in block-scope function declarations, `extern` declarations, the C++ ill-formed messages that
+  still differ from the reference's); [class.member.lookup]/6 for unqualified names in a class being defined (only
+  the lookups semantic analysis makes are compared today; S31's `struct S { struct x {}; x a; int x; };` among
+  them); only after those, the performance of the states' lookups (each allocation's list is scanned) and of the
+  log's reads.
