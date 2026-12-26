@@ -2318,6 +2318,23 @@ struct Parser {
       ast.lists.push(ds);
       return true;
     }
+    if (isKw("static")) {
+      // [dcl.stc]/4: a block variable declared `static` has static storage duration
+      // ([basic.stc.static]/1); the storage-class-specifier first, then the type
+      pos++;
+      if (!startsClassDef() && !startsEnumDef() && startsType(pos)) {
+        bool c;
+        TypeId b;
+        u32 from, n;
+        if (!declSpecs(c, b) || !initDeclarators(c, b, false, Str(), false, 0, false, from, n)) return false;
+        for (u32 i = 0; i < n; i++) ast.decls[from + i].isStatic = true;
+        r = mkStmt(SKind::Decl, ln);
+        ast.stmts[r].declsFrom = from;
+        ast.stmts[r].declsN = n;
+        return true;
+      }
+      pos--;
+    }
     if (startsType(pos)) {
       u32 exprs = ast.exprs.n, decls = ast.decls.n, args = ast.args.n;
       lookup::FullMark declared = lk.fullMark();

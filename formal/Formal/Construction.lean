@@ -190,3 +190,67 @@ theorem destructionStates_reverse : destructionStates = constructionStates.rever
 theorem mirror_mirror (s : CState) : s.mirror.mirror = s := by cases s <;> rfl
 
 end Cxx.Elab.ConstructionProps
+
+namespace Cxx.Elab.ConstructionProps
+
+/-- S20: semantic analysis records a declared object's subobject unconstructed only where its
+initializations initialize that subobject by a constructor (`declUnconstructed`). -/
+theorem declUnconstructed_byCtor (inits : List (List Nat × TExpr)) (p : List Nat) (h : p ∈ declUnconstructed inits) :
+    ∃ e, (p, e) ∈ inits ∧ e.byCtor = true := by
+  unfold declUnconstructed at h
+  have hm := (List.mem_filter.mp h).1
+  obtain ⟨⟨q, e⟩, hx, he⟩ := List.mem_filterMap.mp hm
+  by_cases hb : e.byCtor = true
+  · simp [hb] at he
+    exact ⟨e, he ▸ hx, hb⟩
+  · simp [hb] at he
+
+/-- S20: in particular the declared object itself is recorded unconstructed only when a constructor
+initializes it as a whole, as for an object with static storage duration (S19's rule, `p == [] && e.byCtor`). -/
+theorem declUnconstructed_whole (inits : List (List Nat × TExpr)) (h : [] ∈ declUnconstructed inits) :
+    ∃ e, ([], e) ∈ inits ∧ e.byCtor = true :=
+  declUnconstructed_byCtor inits [] h
+
+/-- S20: the elements of an array whose elements constructors initialize, in order ([dcl.init.aggr]/2, /8),
+get one entry each, in that order. -/
+theorem declUnconstructed_elements (n : Nat) (es : Nat → TExpr) (h : ∀ i, (es i).byCtor = true) :
+    declUnconstructed ((List.range n).map fun i => ([i], es i)) = (List.range n).map fun i => [i] := by
+  unfold declUnconstructed
+  rw [List.filterMap_map]
+  have hf : (List.range n).filterMap ((fun x : List Nat × TExpr => if x.2.byCtor = true then some x.1 else none) ∘
+      fun i => ([i], es i)) = (List.range n).map fun i => [i] := by
+    rw [← List.filterMap_eq_map]
+    congr 1
+    funext i
+    simp [h i]
+  rw [hf]
+  apply List.filter_eq_self.mpr
+  intro p hp
+  obtain ⟨i, _, rfl⟩ := List.mem_map.mp hp
+  simp only [Bool.not_eq_true', List.any_eq_false]
+  intro q hq
+  obtain ⟨j, _, rfl⟩ := List.mem_map.mp hq
+  simp
+
+/-- S20: the step is only inserted: without it the declaration's initializations are S19's. -/
+theorem declSteps_sublist (inits : List (List Nat × TExpr)) : inits.Sublist (declSteps inits) := by
+  unfold declSteps
+  split
+  · exact List.Sublist.refl _
+  · exact List.sublist_cons_self _ _
+
+/-- S20: a declaration that nothing in it initializes by a constructor is unchanged. -/
+theorem declSteps_none (inits : List (List Nat × TExpr)) (h : ∀ x ∈ inits, x.2.byCtor = false) :
+    declSteps inits = inits := by
+  have : declUnconstructed inits = [] := by
+    unfold declUnconstructed
+    have : inits.filterMap (fun (x : List Nat × TExpr) => if x.2.byCtor = true then some x.1 else none) = [] := by
+      rw [List.filterMap_eq_nil_iff]
+      intro x hx
+      simp [h x hx]
+    rw [this]
+    rfl
+  unfold declSteps
+  rw [this]
+
+end Cxx.Elab.ConstructionProps

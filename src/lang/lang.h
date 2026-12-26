@@ -258,6 +258,9 @@ struct VarDecl {
   // members' names, in `ids`.
   u32 id = 0xffffffffu, prior = 0xffffffffu;
   u32 anonFrom = 0, anonN = 0;
+  // A block variable declared `static`: static storage duration ([basic.stc.static]/1), dynamically
+  // initialized the first time control passes through its declaration ([stmt.dcl]/3).
+  bool isStatic = false;
 };
 // mem-initializer, [class.base.init]/1: the mem-initializer-id, and its expression-list
 // (`paren`) or braced-init-list, as a list in `init` (an id in `inits`).
@@ -557,7 +560,9 @@ struct TExpr {
   lookup::ClassId vcls{};
 };
 
-enum class TS : u8 { Expr, Decl, Block, Group, If, While, Do, For, Return, Break, Continue, Nop, Switch, CaseL, DefaultL };
+// StaticInit: the declaration of a block variable with static storage duration (TGlobal::block), `obj`:
+// its dynamic initialization the first time control passes through it ([stmt.dcl]/3).
+enum class TS : u8 { Expr, Decl, Block, Group, If, While, Do, For, Return, Break, Continue, Nop, Switch, CaseL, DefaultL, StaticInit };
 
 struct TStmt {
   TS kind;
@@ -671,9 +676,14 @@ struct TGlobal {
   // Its initialization is constant initialization ([basic.start.static]/2), which happens
   // before every dynamic initialization.
   bool constant = false;
-  // Its object, of class type, has not begun its construction from the program's start until its
-  // dynamic initialization by a constructor (TGlobal.unconstructed, MODEL.md 9.1).
-  bool unconstructed = false;
+  // The step (TK::SetState, CState::Unconstructed) whose paths are the subobjects of its object (itself,
+  // or the elements of an array and the members of an aggregate) that have not begun their construction
+  // from the program's start until its dynamic initialization reaches their constructors, or NONE
+  // (TGlobal.unconstructed, MODEL.md 9.1).
+  u32 unconstructed = NONE;
+  // A block variable declared `static` ([dcl.stc]/4): dynamically initialized the first time control
+  // passes through its declaration (TS::StaticInit, [stmt.dcl]/3), not at the program's start.
+  bool block = false;
 };
 // The initialization of a subobject of an object, by its path (array indices and member
 // indices, in Program::paths): from a value, or in place for a class ([dcl.init.general]/16).

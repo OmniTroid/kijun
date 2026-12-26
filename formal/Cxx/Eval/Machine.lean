@@ -82,6 +82,17 @@ structure State where
   writes : List (Nat × Nat) := []
   /-- Temporaries of the full-expression being evaluated. -/
   temps : List Nat := []
+  /-- The block variables with static storage duration (`TGlobal.block`) whose initialization is under
+  way, those initialized, and those whose destruction has begun ([stmt.dcl]/3, /4,
+  [basic.start.term]/5). -/
+  staticBusy : List Obj := []
+  staticDone : List Obj := []
+  staticGone : List Obj := []
+  /-- The objects with static storage duration in the order of their deemed construction, newest first:
+  the program's in the order of their definitions, a block variable when its initialization completes,
+  destroyed in the reverse order ([basic.start.term]/4); and whether that destruction has begun. -/
+  constructed : List Nat := []
+  terminating : Bool := false
   layouts : Layouts := {}
   target : Target := {}
 
@@ -1100,7 +1111,10 @@ def evalL (fuel : Nat) (c : Ctx) (e : TExpr) : M Loc :=
       else
         match c.frame.locals.lookup id with
         | some a => pure { alloc := a, path := [] }
-        | none => stop (.internal "unknown local")
+        -- only a reference whose declaration has not run yet: named in the initializer of the
+        -- temporary it binds, which runs first ([class.temporary]/6), before its own lifetime begins
+        -- ([basic.life]/3, /5; MODEL.md 9.1)
+        | none => ub "[basic.life]/3, /5" "a reference used before its initialization is complete"
     | .strLit b units => do
       -- [lex.string]/9: a string literal object has static storage duration; whether equal
       -- literals share an object is unspecified. Policy: they do.
@@ -1773,6 +1787,30 @@ def exec (fuel : Nat) (c : Ctx) (s : TStmt) : M Flow :=
     | none =>
     match s with
     | .nop => pure .normal
+    | .staticInit _ id => do
+      tick
+      let st ← get
+      -- [basic.start.term]/5: control passes through the definition of a block variable destroyed
+      if st.staticGone.contains id then
+        ub "[basic.start.term]/5" "control passes through the definition of a block variable with static storage duration that has been destroyed"
+      -- [stmt.dcl]/3: initialized the first time control passes through its declaration, once
+      else if st.staticDone.contains id then pure .normal
+      else if st.staticBusy.contains id then
+        ub "[stmt.dcl]/3" "control re-enters the declaration of a block variable with static storage duration recursively while it is being initialized"
+      else if st.terminating then
+        stop (.limit "the initialization of a block variable with static storage duration during the destruction of the objects with static storage duration is not modelled")
+      else match c.prog.globals.find? (·.id == id), st.globals.lookup id with
+        | some g, some a => do
+          modify fun s => { s with staticBusy := id :: s.staticBusy }
+          -- its dynamic initialization, in the context of its declaration ([basic.start.static]/2:
+          -- a constant-initialized one was initialized at the program's start)
+          if !g.constant then fullExprD fuel c (initObject fuel c a g.inits)
+          -- [I] it is constructed, for the order of destruction ([basic.start.term]/4), when its
+          -- initialization completes, or for a constant-initialized one as if dynamically initialized
+          modify fun s => { s with staticBusy := s.staticBusy.erase id, staticDone := id :: s.staticDone,
+                                   constructed := a :: s.constructed }
+          pure .normal
+        | _, _ => stop (.internal "a block variable with static storage duration without its object")
     | .caseL _ inner | .defaultL inner => exec fuel c inner       -- [stmt.switch]/6
     | .switchS cnd vals hasDefault body => do
       tick
@@ -1876,22 +1914,41 @@ def run (t : Target) (prog : Program) (depth : Nat := 200000) : Result :=
       let a ← alloc g.ty (zeroCells prog.layouts g.ty)
       modify fun s => { s with globals := (g.id, a) :: s.globals }
       -- MODEL.md 9.1: outside its lifetime until its dynamic initialization ([basic.life]/7, its note)
-      if g.unconstructed then setStateAt { alloc := a, path := [] } .unconstructed
+      g.unconstructed.forM fun p => setStateAt { alloc := a, path := p } .unconstructed
     let c : Ctx := { target := t, prog := prog, frame := {} }
     -- [basic.start.static]/2: zero-initialization (the allocation) and constant initialization
     -- strongly happen before any dynamic initialization; [basic.start.dynamic]/3: the ordered
     -- dynamic initializations of one translation unit happen in the order of the definitions,
     -- here all before `main` ([basic.start.dynamic]/5, implementation-defined)
-    for g in prog.globals.filter (·.constant) ++ prog.globals.filter (!·.constant) do
+    -- [stmt.dcl]/3: a block variable's dynamic initialization is not one of these
+    for g in prog.globals.filter (·.constant) do
       match (← get).globals.lookup g.id with
       | some a => fullExprD depth c (initObject depth c a g.inits)
+      | none => pure ()
+    for g in prog.globals.filter (!·.block) do
+      match (← get).globals.lookup g.id with
+      | some a => do
+        if !g.constant then fullExprD depth c (initObject depth c a g.inits)
+        -- [basic.start.term]/4: in the order of the definitions, a statically initialized object as
+        -- if dynamically initialized
+        modify fun s => { s with constructed := a :: s.constructed }
       | none => pure ()
     match prog.main.bind prog.def? with
     | some f => do
       let r ← call depth c f [] .void none
-      -- [basic.start.term]/1, /3: returning from main destroys the objects with static
-      -- storage duration, in the reverse order of their initialization
-      destroyAll depth c (((← get).globals.map (·.2)))
+      -- [basic.start.term]/1, /4: returning from main destroys the constructed objects with static
+      -- storage duration, in the reverse order of their deemed construction; [stmt.dcl]/4: a block
+      -- variable only if it was constructed
+      modify fun s => { s with terminating := true }
+      for a in (← get).constructed do
+        let blockVar := ((← get).globals.find? (·.2 == a)).bind fun (id, _) =>
+          if (prog.globals.find? (·.id == id)).any (·.block) then some id else none
+        match blockVar with
+        | some id => modify fun s => { s with staticGone := id :: s.staticGone }
+        | none => pure ()
+        let al ← getAlloc a
+        if al.live && needsDtor c.prog al.ty then destroyObj depth c { alloc := a, path := [] } al.ty
+      kill ((← get).globals.map (·.2))
       pure r
     | none => stop (.internal "no main")
   -- the state is kept when the machine stops, so that the output written so far survives

@@ -322,6 +322,10 @@ structure VarDecl where
   id : Option Nat := none
   prior : Ref := {}
   anonIds : List Nat := []
+  /-- A block variable declared `static`: it has static storage duration ([basic.stc.static]/1), and
+  its dynamic initialization is performed the first time control passes through its declaration
+  ([stmt.dcl]/3). -/
+  static : Bool := false
 
 mutual
 /-- Statements, [stmt]. -/

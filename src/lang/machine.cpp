@@ -99,6 +99,13 @@ struct Machine {
   // Mirrors State.globals and Frame.locals in Machine.lean.
   struct Bind { Obj obj; u32 alloc; };
   Vec<Bind> globals;
+  // Per global (TGlobal::block): 0 not initialized, 1 its initialization under way, 2 initialized, 3 its
+  // destruction begun (State.staticBusy, staticDone, staticGone in Machine.lean); and the objects with
+  // static storage duration by the indices of their globals, in the order of their deemed construction
+  // (State.constructed, oldest first here), with whether their destruction has begun.
+  Vec<u8> staticPhase;
+  Vec<u32> constructed;
+  bool terminating = false;
   Vec<Bind> locals;      // the current frame starts at frameBase
   u32 frameBase = 0;
   u64 steps = 0;
@@ -1479,7 +1486,9 @@ struct Machine {
     }
     for (u32 i = locals.n; i > frameBase; i--)
       if (locals[i - 1].obj == id) { a = locals[i - 1].alloc; return true; }
-    return internal("unknown local");
+    // only a reference whose declaration has not run yet: named in the initializer of the temporary it
+    // binds, which runs first ([class.temporary]/6), before its own lifetime begins ([basic.life]/3, /5)
+    return ub("[basic.life]/3, /5", "a reference used before its initialization is complete");
   }
 
   // Whether a typed expression is an lvalue.
@@ -2425,6 +2434,33 @@ struct Machine {
     }
     switch (s.kind) {
       case TS::Nop: return true;
+      case TS::StaticInit: {
+        if (!tick()) return false;
+        u32 gi = NONE;
+        for (u32 i = 0; i < prog.globals.n && gi == NONE; i++)
+          if (prog.globals[i].obj == s.obj) gi = i;
+        if (gi == NONE || gi >= globals.n) return internal("a block variable with static storage duration without its object");
+        // [basic.start.term]/5: control passes through the definition of a block variable destroyed
+        if (staticPhase[gi] == 3)
+          return ub("[basic.start.term]/5", "control passes through the definition of a block variable with static storage duration that has been destroyed");
+        // [stmt.dcl]/3: initialized the first time control passes through its declaration, once
+        if (staticPhase[gi] == 2) return true;
+        if (staticPhase[gi] == 1)
+          return ub("[stmt.dcl]/3", "control re-enters the declaration of a block variable with static storage duration recursively while it is being initialized");
+        if (terminating)
+          return stop("limit", "the initialization of a block variable with static storage duration during the destruction of the objects with static storage duration is not modelled");
+        staticPhase[gi] = 1;
+        const TGlobal& g = prog.globals[gi];
+        // its dynamic initialization, in the context of its declaration ([basic.start.static]/2: a
+        // constant-initialized one was initialized at the program's start)
+        if (!g.constant && !full([&] { return initList(Loc{globals[gi].alloc, {}, 0}, g.initFrom, g.initN, true); }))
+          return false;
+        // [I] constructed, for the order of destruction ([basic.start.term]/4), when its initialization
+        // completes, a constant-initialized one as if dynamically initialized
+        staticPhase[gi] = 2;
+        constructed.push(gi);
+        return true;
+      }
       case TS::CaseL: case TS::DefaultL: return exec(s.s1, flow, ret);   // [stmt.switch]/6
       case TS::Switch: {
         u64 v;
@@ -2522,26 +2558,36 @@ struct Machine {
       const TGlobal& g = prog.globals[i];
       globals.push(Bind{g.obj, alloc(g.ty, true)});
       // MODEL.md 9.1: outside its lifetime until its dynamic initialization ([basic.life]/7, its note)
-      if (g.unconstructed) setStateAt(Loc{globals[globals.n - 1].alloc, {}, 0}, CState::Unconstructed);
+      if (g.unconstructed != NONE && !setStates(Loc{globals[globals.n - 1].alloc, {}, 0}, prog.exprs[g.unconstructed])) return false;
+      staticPhase.push(0);
     }
+    // [stmt.dcl]/3: a block variable's dynamic initialization is not one of these; [basic.start.term]/4:
+    // the others are constructed in the order of their definitions, a statically initialized one as if
+    // dynamically initialized
     for (int phase = 0; phase < 2; phase++)
       for (u32 i = 0; i < prog.globals.n; i++) {
         const TGlobal& g = prog.globals[i];
-        if (g.constant != (phase == 0)) continue;
-        if (!full([&] { return initList(Loc{globals[i].alloc, {}, 0}, g.initFrom, g.initN, true); })) return false;
+        if (g.constant == (phase == 0) && !(phase == 1 && g.block) &&
+            !full([&] { return initList(Loc{globals[i].alloc, {}, 0}, g.initFrom, g.initN, true); }))
+          return false;
+        if (phase == 1 && !g.block) constructed.push(i);
       }
     Vec<u32> none;
     Val r;
     const TFun* f = prog.def(prog.main);
     if (!f) return internal("no main");
     if (!call(f, none, Val(), nullptr, r)) return false;
-    // [basic.start.term]/1, /3: returning from main destroys the objects with static storage
-    // duration, in the reverse order of their initialization
-    Vec<u32> gs;
-    for (u32 i = 0; i < globals.n; i++) gs.push(globals[i].alloc);
-    bool good = destroyAll(gs.p, gs.n);
-    free(gs.p);
-    if (!good) return false;
+    // [basic.start.term]/1, /4: returning from main destroys the constructed objects with static storage
+    // duration, in the reverse order of their deemed construction; [stmt.dcl]/4: a block variable only
+    // if it was constructed
+    terminating = true;
+    for (u32 k = constructed.n; k > 0; k--) {
+      u32 gi = constructed[k - 1];
+      if (prog.globals[gi].block) staticPhase[gi] = 3;
+      u32 a = globals[gi].alloc;
+      if (allocs[a].live && needsDtor(allocs[a].ty) && !destroyObj(Loc{a, {}, 0}, allocs[a].ty)) return false;
+    }
+    for (u32 i = 0; i < globals.n; i++) allocs[globals[i].alloc].live = false;
     if (r.kind != VK::Int) return internal("main did not return an int");
     exitValue = r.i;
     return true;

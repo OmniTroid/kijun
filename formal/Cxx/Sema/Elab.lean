@@ -285,6 +285,10 @@ inductive TStmt where
   | switchS : TExpr → List Int → Bool → TStmt → TStmt
   | caseL : Int → TStmt → TStmt
   | defaultL : TStmt → TStmt
+  /-- The declaration of a block variable with static storage duration (`TGlobal.block`), whose object
+  the program allocates: its dynamic initialization, the first time control passes through it
+  ([stmt.dcl]/3). -/
+  | staticInit : Nat → Obj → TStmt
 
 /-- The definition of a function, the function with ID `fn` ([dcl.fct.def.general]). -/
 structure TFun where
@@ -327,11 +331,16 @@ structure TGlobal where
   /-- Its initialization is constant initialization ([basic.start.static]/2), which happens
   before every dynamic initialization. -/
   constant : Bool := false
-  /-- Its object, of class type, has not begun its construction from the program's start until its
-  dynamic initialization by a constructor, which records its states (`TExpr.setState`; [basic.life]/7,
-  its note: before the dynamic initialization of an object with static storage duration;
-  [class.cdtor]/1; MODEL.md 9.1). -/
-  unconstructed : Bool := false
+  /-- The subobjects of its object, by their paths (`declUnconstructed`: the object itself, or the
+  elements of an array and the members of an aggregate), that have not begun their construction from the
+  program's start until its dynamic initialization reaches their constructors, which record their states
+  (`TExpr.setState`; [basic.life]/7, its note: before the dynamic initialization of an object with static
+  storage duration; [class.cdtor]/1; MODEL.md 9.1). -/
+  unconstructed : List (List Nat) := []
+  /-- A block variable declared `static` ([dcl.stc]/4): its dynamic initialization is not part of the
+  program's start but performed the first time control passes through its declaration
+  (`TStmt.staticInit`, [stmt.dcl]/3). -/
+  block : Bool := false
 
 /-- How an object of a class whose destructor is not trivial ([class.dtor]/8) is destroyed, as
 semantic analysis decides it ([class.dtor]/13): the body of its user-provided destructor, the
@@ -1213,7 +1222,7 @@ def Env.layouts (env : Env) : Layouts :=
 def Env.after (outer inner : Env) : Env :=
   { outer with vars := inner.vars, nextTemp := inner.nextTemp, classes := inner.classes, enums := inner.enums,
                methods := inner.methods, defined := inner.defined, staticsDefined := inner.staticsDefined,
-               fns := inner.fns, decls := inner.decls, point := inner.point }
+               fns := inner.fns, decls := inner.decls, point := inner.point, staticGlobals := inner.staticGlobals }
 
 /-- Whether a type is complete here ([basic.types.general]/4, [class.mem.general]/11): a class or
 an enumeration is complete once its completion precedes the point (`Env.cls?`, `Env.enum?`). -/
@@ -1295,6 +1304,25 @@ constructors (`TExpr.byCtor`): their construction has not begun when the object'
 def stateResets (path : List Nat) (inits : List (List Nat × TExpr)) : List (List Nat) :=
   (inits.filterMap fun (q, e) =>
     if q.length > path.length && path.isPrefixOf q && e.byCtor then some (q.drop path.length) else none).eraseDups
+
+/-- The subobjects of a declared object, by their paths, that its initializations `inits` initialize by
+constructors (`TExpr.byCtor`) and that are not within another such subobject: the object itself when a
+constructor initializes it as a whole (`S s(1);`), else each element of an array of class type and each
+member of an aggregate that a constructor initializes ([dcl.init.aggr]/2, /8: in the element order).
+Their construction has not begun when the object's storage is obtained, and begins with their
+constructors ([basic.life]/2, /7; [class.cdtor]/1; MODEL.md 9.1); a subobject within one of them inherits
+its state (`inheritState`). -/
+def declUnconstructed (inits : List (List Nat × TExpr)) : List (List Nat) :=
+  let ps := inits.filterMap fun (p, e) => if e.byCtor then some p else none
+  ps.filter fun p => !ps.any fun q => q.length < p.length && q.isPrefixOf p
+
+/-- A declaration's initializations with its construction states (MODEL.md 9.1): first the step that
+records the subobjects constructors initialize unconstructed (`declUnconstructed`), when there are any;
+the rest are unchanged. -/
+def declSteps (inits : List (List Nat × TExpr)) : List (List Nat × TExpr) :=
+  match declUnconstructed inits with
+  | [] => inits
+  | ps => ([], .setState .unconstructed ps) :: inits
 
 /-- The steps at the start of the construction of the object at `path` by a constructor: its
 construction has begun (`CState.started`), and that of the subobjects the list `inits` initializes by
@@ -4252,6 +4280,36 @@ def elabVar (env : Env) (d : VarDecl) (global : Bool) (key : VarKey) :
       -- the default member initializers of its members and of theirs ([class.base.init]/9)
       else do pure (env', id, ty, false, ← dmiInits env 1000 ty [], none)
 
+/-- Whether the initialization of a variable with static storage duration is constant
+initialization ([basic.start.static]/2, [expr.const.init]): every value it writes is a constant
+expression. The subset recognizes literals, integral and floating-point constant expressions,
+null pointer values, the addresses of objects with static storage duration (and their
+subobjects) and of string literals, and aggregates of these. -/
+def constInit (t : Target) (L : Layouts) (consts : Consts) : Nat → TExpr → Bool
+  | 0, _ => false
+  | fuel + 1, e =>
+    let rec constAddr : Nat → TExpr → Bool
+      | 0, _ => false
+      | fuel + 1, x => match x with
+        | .var _ true | .strLit .. => true
+        | .member _ _ a => constAddr fuel a
+        | .deref (.index _ _ (.decay a) i) => constAddr fuel a && (constEval t L consts i).isSome
+        | _ => false
+    match e with
+    | .intLit .. | .floatLit .. | .nullPtr | .zero _ => true
+    -- an implicitly defined default constructor of a polymorphic class is constexpr
+    -- ([class.default.ctor]/4): recording the dynamic type is part of a constant initialization
+    | .setDynamic .. => true
+    -- the construction states are part of it too (MODEL.md 9.1)
+    | .setState .. => true
+    | .addr x | .decay x => constAddr fuel x
+    | .build _ inits => inits.all (constInit t L consts fuel ·.2)
+    | .inThis _ x => constInit t L consts fuel x
+    | e => (constEval t L consts e).isSome || (constMemPtr t L consts e).isSome
+
+def _root_.Cxx.TGlobal.classify (t : Target) (L : Layouts) (consts : Consts) (g : TGlobal) : TGlobal :=
+  { g with constant := g.inits.all (constInit t L consts 1000 ·.2) }
+
 def elabVars (env : Env) (line : Nat) : List VarDecl → List TStmt → Except Err (Env × List TStmt)
   | [], acc => .ok (env, acc.reverse)
   | d :: ds, acc => do
@@ -4270,11 +4328,26 @@ def elabVars (env : Env) (line : Nat) : List VarDecl → List TStmt → Except E
     else
     -- [basic.link]/7: a variable of block scope has no linkage; its key is its declaration
     let some ev := d.id | err env "internal: a variable without the event of its declaration"
+    if d.static then
+      -- [dcl.stc]/4: a block variable with static storage duration, an object of the program
+      -- ([basic.stc.static]/1), zero- or constant-initialized at its start ([basic.start.static]/2)
+      -- and dynamically initialized the first time control passes through its declaration
+      -- ([stmt.dcl]/3)
+      match d.ty with
+      | .ref .. => err env "a block variable of reference type with static storage duration is not in the reference yet"
+      | _ => do
+        let (env, id, ty, _, inits, _) ← elabVar env d true (.local ⟨ev⟩)
+        -- [basic.start.static]/2: constant initialization if its initializer is constant here
+        let g : TGlobal := ({ id := .var id, ty := ty, inits := inits, line := line, block := true } : TGlobal).classify env.target env.layouts env.consts
+        elabVars { env with staticGlobals := g :: env.staticGlobals } line ds (.staticInit line (.var id) :: acc)
+    else
     let (env, id, ty, zero, inits, tmp) ← elabVar env d false (.local ⟨ev⟩)
     let acc := match tmp with
       | some (tid, tty, v) => .decl line (.temp tid) tty false [([], v)] :: acc
       | none => acc
-    elabVars env line ds (.decl line (.var id) ty zero inits :: acc)
+    -- MODEL.md 9.1: what constructors initialize has not begun its construction until they do
+    -- ([basic.life]/7: its storage is obtained when the declaration runs, [basic.stc.auto]/1)
+    elabVars env line ds (.decl line (.var id) ty zero (declSteps inits) :: acc)
 
 def bitsFor (n : Nat) : Nat := if n == 0 then 0 else Nat.log2 n + 1
 
@@ -5801,36 +5874,6 @@ def staticDef (env : Env) (d : VarDecl) (cls : ClassId) (line : Nat) : Except Er
       | none => [g]
     pure ({ env.after denv' with consts := denv'.consts }, gs)
 
-/-- Whether the initialization of a variable with static storage duration is constant
-initialization ([basic.start.static]/2, [expr.const.init]): every value it writes is a constant
-expression. The subset recognizes literals, integral and floating-point constant expressions,
-null pointer values, the addresses of objects with static storage duration (and their
-subobjects) and of string literals, and aggregates of these. -/
-def constInit (t : Target) (L : Layouts) (consts : Consts) : Nat → TExpr → Bool
-  | 0, _ => false
-  | fuel + 1, e =>
-    let rec constAddr : Nat → TExpr → Bool
-      | 0, _ => false
-      | fuel + 1, x => match x with
-        | .var _ true | .strLit .. => true
-        | .member _ _ a => constAddr fuel a
-        | .deref (.index _ _ (.decay a) i) => constAddr fuel a && (constEval t L consts i).isSome
-        | _ => false
-    match e with
-    | .intLit .. | .floatLit .. | .nullPtr | .zero _ => true
-    -- an implicitly defined default constructor of a polymorphic class is constexpr
-    -- ([class.default.ctor]/4): recording the dynamic type is part of a constant initialization
-    | .setDynamic .. => true
-    -- the construction states are part of it too (MODEL.md 9.1)
-    | .setState .. => true
-    | .addr x | .decay x => constAddr fuel x
-    | .build _ inits => inits.all (constInit t L consts fuel ·.2)
-    | .inThis _ x => constInit t L consts fuel x
-    | e => (constEval t L consts e).isSome || (constMemPtr t L consts e).isSome
-
-def _root_.Cxx.TGlobal.classify (t : Target) (L : Layouts) (consts : Consts) (g : TGlobal) : TGlobal :=
-  { g with constant := g.inits.all (constInit t L consts 1000 ·.2) }
-
 /-- Semantic analysis of one top-level declaration, as soon as it is parsed (DESIGN.md, component
 3): a class at its closing brace, after the parser has read its complete-class contexts; the
 functions and globals of `prog` are in reverse order until `finish`. -/
@@ -5847,7 +5890,9 @@ def elabDecl1 (env : Env) (prog : Program) : TopDecl → Except Err (Env × Prog
     let env := env.afterNested (← elabClass 100000 { cenv with staticGlobals := [] } d)
     let env ← elabDmis 100000 env d
     let env ← elabClassMethods 100000 env d
-    let gs := env.staticGlobals.map (·.classify env.target env.layouts env.consts)
+    -- the static data members it defined; a block variable of a member function's body is classified
+    -- where it is declared
+    let gs := env.staticGlobals.map fun g => if g.block then g else g.classify env.target env.layouts env.consts
     pure ({ env with staticGlobals := [] }, { prog with globals := gs ++ prog.globals })
   | .vars line ds => do
     let env := { env with line := line }
@@ -6018,6 +6063,10 @@ where the previous declaration ended and advances past the events of the declara
 reaches; after it, past all its events. -/
 def elabDecl (env : Env) (prog : Program) (d : TopDecl) (log : Lookup.Log) : Except Err (Env × Program) := do
   let (env, prog) ← elabDecl1 { env with log := log } prog d
+  -- the block variables with static storage duration its function bodies declared, globals of the
+  -- program ([basic.stc.static]/1)
+  let prog := { prog with globals := env.staticGlobals ++ prog.globals }
+  let env := { env with staticGlobals := [] }
   pure ({ env with point := max env.point (match log with | (i, _) :: _ => i.val + 1 | [] => 0) }, prog)
 
 /-- The operands of a typed expression. -/
@@ -6064,7 +6113,8 @@ def _root_.Cxx.TStmt.calls : Nat → TStmt → List Lookup.FunId
     | .ret _ e => opt e
     | .switchS c _ _ b => ex c ++ TStmt.calls fuel b
     | .caseL _ b | .defaultL b => TStmt.calls fuel b
-    | .brk | .cont | .nop => []
+    -- a block variable's initializations are its global's (`Program.globals`)
+    | .brk | .cont | .nop | .staticInit .. => []
 
 /-- The variables a typed expression odr-uses ([basic.def.odr]/5): each it names, unless the
 name is a potential result (/3: through a subscript of an array, a member access, the operands
@@ -6102,7 +6152,7 @@ def _root_.Cxx.TStmt.odrUses (usable : VarId → Bool) : Nat → TStmt → List 
     | .ret _ e => opt e
     | .switchS c _ _ b => ex c ++ TStmt.odrUses usable fuel b
     | .caseL _ b | .defaultL b => TStmt.odrUses usable fuel b
-    | .brk | .cont | .nop => []
+    | .brk | .cont | .nop | .staticInit .. => []
 
 /-- The state semantic analysis starts a translation unit with. -/
 def start (t : Target) (dialect : Dialect) (policy : Policy := {}) : Env × Program :=
@@ -6179,15 +6229,15 @@ def finish (env : Env) (prog : Program) : Except Err Program := do
         let vtables := (env.classes.filter (!·.virtuals.isEmpty)).map fun ci =>
           ({ cls := ci.id, entries := ci.virtuals.map fun v =>
               { fn := v.fn, sub := v.sub, final := v.over, this := v.this, pure := v.overPure, ret := v.retConv } } : VTable)
-        -- MODEL.md 9.1: an object of class type with static storage duration that a constructor
-        -- initializes dynamically has not begun its construction until then ([basic.life]/7, its note:
-        -- before the dynamic initialization; [class.cdtor]/1), the constructor recording its states; [I]
-        -- one initialized otherwise, or constant-initialized, is within its lifetime from the program's
-        -- start, as [basic.start.static]/3's example reads a zero-initialized object before its dynamic
+        -- MODEL.md 9.1: an object with static storage duration that a constructor initializes
+        -- dynamically, or an element of an array or a member of an aggregate that one does, has not begun
+        -- its construction until then ([basic.life]/7, its note: before the dynamic initialization;
+        -- [class.cdtor]/1), the constructor recording its states; [I] one initialized otherwise, or
+        -- constant-initialized, is within its lifetime from the program's start, as
+        -- [basic.start.static]/3's example reads a zero-initialized object before its dynamic
         -- initialization
-        let globals := prog.globals.map fun g => match g.ty with
-          | .classT _ => { g with unconstructed := !g.constant && g.inits.any fun (p, e) => p == [] && e.byCtor }
-          | _ => g
+        let globals := prog.globals.map fun g =>
+          { g with unconstructed := if g.constant then [] else declUnconstructed g.inits }
         -- [class.cdtor]/1: the classes of objects with a non-trivial constructor
         let nontrivialCtors := (env.classes.filter fun ci => ci.ctors.any (·.user) || !ci.trivialDefault || !ci.trivialCopy).map (·.id)
         pure { prog with funs := funs, layouts := env.layouts, dtors := dtors, functions := env.fns, main := main,

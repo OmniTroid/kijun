@@ -1861,6 +1861,12 @@ def simple (st : State) (fuel : Nat) : P (Stmt × State) := fun ts =>
       else do
         let ((ds, st), ts) ← initDeclarators st depthLimit c (.enumT d.id) none [] ts
         pure ((.seq [.enumS line d, .decl line ds], st), ts)
+    else if isKw "static" ts && !startsClassDef (ts.drop 1) && !startsEnumDef (ts.drop 1) && startsType st (ts.drop 1) then do
+      -- [dcl.stc]/4: a block variable declared `static` has static storage duration
+      -- ([basic.stc.static]/1); the storage-class-specifier first, then the type
+      let ((c, b), ts) ← declSpecs st (ts.drop 1) [] false
+      let ((ds, st), ts) ← initDeclarators st depthLimit c b none [] ts
+      pure ((.decl line (ds.map fun d => { d with static := true }), st), ts)
     else if startsType st ts then
       let asDecl : Except Err ((Stmt × State) × List Token) := do
         let ((c, b), ts) ← declSpecs st ts [] false

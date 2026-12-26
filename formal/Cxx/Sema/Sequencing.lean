@@ -113,7 +113,7 @@ def stmt (o : Seq) : Nat → TStmt → TStmt
     | .switchS c vs d b => .switchS (ex c) vs d (go b)
     | .caseL v b => .caseL v (go b)
     | .defaultL b => .defaultL (go b)
-    | .brk | .cont | .nop => s
+    | .brk | .cont | .nop | .staticInit .. => s
 
 /-- [expr.call]/7, implementation-defined: whether a parameter of type `ty` is destroyed at the end
 of the full-expression containing the call. -/

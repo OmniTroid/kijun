@@ -6609,6 +6609,49 @@ struct Sema {
       default: return false;
     }
   }
+  // The subobjects of a declared object, as a step's paths (len, indices...), that its initializations
+  // prog.inits[from, from + n) initialize by constructors and that are not within another such
+  // subobject, in the order of the items (declUnconstructed in Elab.lean): the step that records them
+  // unconstructed, or NONE when there are none (MODEL.md 9.1).
+  u32 declUnconstructed(u32 from, u32 n) {
+    Vec<u32> ps;
+    for (u32 i = 0; i < n; i++) {
+      const TInit in = prog.inits[from + i];
+      if (!byCtor(in.e)) continue;
+      ps.push(in.pathN);
+      for (u32 j = 0; j < in.pathN; j++) ps.push(prog.paths[in.pathFrom + j]);
+    }
+    Vec<u32> kept;
+    for (u32 r = 0; r < ps.n; r += 1 + ps[r]) {
+      bool within = false;
+      for (u32 t = 0; t < ps.n && !within; t += 1 + ps[t]) {
+        if (ps[t] >= ps[r]) continue;
+        bool prefix = true;
+        for (u32 j = 0; j < ps[t] && prefix; j++) prefix = ps[t + 1 + j] == ps[r + 1 + j];
+        within = prefix;
+      }
+      if (within) continue;
+      for (u32 j = 0; j <= ps[r]; j++) kept.push(ps[r + j]);
+    }
+    u32 st = kept.n > 0 ? setState(CState::Unconstructed, &kept) : NONE;
+    free(ps.p);
+    free(kept.p);
+    return st;
+  }
+  // A declaration's initializations with its construction states (declSteps in Elab.lean): the step of
+  // declUnconstructed first, when there is one, then the items; `from` and `n` are updated.
+  void declSteps(u32& from, u32& n) {
+    u32 st = declUnconstructed(from, n);
+    if (st == NONE) return;
+    u32 nf = prog.inits.n;
+    prog.inits.push(at(Path(), st));
+    for (u32 i = 0; i < n; i++) {
+      TInit in = prog.inits[from + i];
+      prog.inits.push(in);
+    }
+    from = nf;
+    n++;
+  }
   // The steps at the start of the construction of the object at `path`, inserted at out[from] before
   // the items from there (startSteps in Elab.lean): its construction begun, and that of the subobjects
   // those items initialize by constructors not (stateResets), each once, in the order of the items.
@@ -8223,6 +8266,26 @@ struct Sema {
           }
           // [basic.link]/7: a variable of block scope has no linkage; its key is its declaration
           if (d.id == NONE) { good = err("internal: a variable without the event of its declaration"); break; }
+          if (d.isStatic) {
+            // [dcl.stc]/4: a block variable with static storage duration, an object of the program
+            // ([basic.stc.static]/1), zero- or constant-initialized at its start ([basic.start.static]/2)
+            // and dynamically initialized the first time control passes through its declaration
+            // ([stmt.dcl]/3)
+            if (types[d.ty].kind == TyKind::Ref) {
+              good = err("a block variable of reference type with static storage duration is not in the reference yet");
+              break;
+            }
+            good = var(d, true, lookup::VarKey::mkLocal(lookup::EventId{d.id}), vid, ty, zero, from, n, tmp);
+            if (good) {
+              TGlobal g{Obj::ofVar(vid), ty, from, n};
+              g.block = true;
+              pushGlobal(g);
+              u32 s = mkS(TS::StaticInit);
+              prog.stmts[s].obj = Obj::ofVar(vid);
+              ids.push(s);
+            }
+            continue;
+          }
           good = var(d, false, lookup::VarKey::mkLocal(lookup::EventId{d.id}), vid, ty, zero, from, n, tmp);
           if (good && tmp.id.v != NONE) {
             u32 s = mkS(TS::Decl);
@@ -8234,6 +8297,9 @@ struct Sema {
             ids.push(s);
           }
           if (good) {
+            // MODEL.md 9.1: what constructors initialize has not begun its construction until they do
+            // ([basic.life]/7: its storage is obtained when the declaration runs, [basic.stc.auto]/1)
+            declSteps(from, n);
             u32 s = mkS(TS::Decl);
             prog.stmts[s].obj = Obj::ofVar(vid);
             prog.stmts[s].ty = ty;
@@ -8853,14 +8919,13 @@ struct Sema {
       d.vpartsN = prog.dtorParts.n - d.vpartsFrom;
       prog.dtors.push(d);
     }
-    // MODEL.md 9.1: an object of class type with static storage duration that a constructor initializes
-    // dynamically has not begun its construction until then; [I] one initialized otherwise, or
-    // constant-initialized, is within its lifetime from the program's start (TGlobal.unconstructed)
+    // MODEL.md 9.1: an object with static storage duration that a constructor initializes dynamically, or
+    // an element of an array or a member of an aggregate that one does, has not begun its construction
+    // until then; [I] one initialized otherwise, or constant-initialized, is within its lifetime from the
+    // program's start (TGlobal.unconstructed, declUnconstructed)
     for (u32 i = 0; i < prog.globals.n; i++) {
       TGlobal& g = prog.globals[i];
-      if (g.constant || types[g.ty].kind != TyKind::Class) continue;
-      for (u32 k = 0; k < g.initN && !g.unconstructed; k++)
-        g.unconstructed = prog.inits[g.initFrom + k].pathN == 0 && byCtor(prog.inits[g.initFrom + k].e);
+      if (!g.constant) g.unconstructed = declUnconstructed(g.initFrom, g.initN);
     }
     // [class.cdtor]/1: the classes of objects with a non-trivial constructor (Program.nontrivialCtors)
     for (u32 i = 0; i < classes.n; i++) {
