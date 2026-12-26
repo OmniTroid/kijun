@@ -40,8 +40,8 @@ section numbers below refer to it.
   macro-expansion tree.
 - The generator is `build/schemagen` (`src/schema/gen.cpp`, C++20 without the standard library).
   So far its one schema is `schema/events.schema`: the event log of the language subset and the
-  tables of entities, classes, enumerations, functions and variables. From it it writes the typed
-  IDs (`EventId`, `ScopeId`, `ClassId`, `EnumId`, `FunId`, `VarId`, and `TempId`, which numbers the
+  tables of entities, namespaces, classes, enumerations, functions and variables. From it it writes the typed
+  IDs (`EventId`, `ScopeId`, `NsId`, `ClassId`, `EnumId`, `FunId`, `VarId`, and `TempId`, which numbers the
   temporaries a reference extends and indexes no table) to `formal/Cxx/Ids.lean` and
   `src/lang/ids.h`, and the rest to `formal/Cxx/Sema/Events.lean` and `src/lang/events.h`: the event
   type and the keys of entities (`ClassKey`, `EnumKey`, `Fun`, `VarKey`) with their constructors (one flat C++
@@ -74,6 +74,10 @@ section numbers below refer to it.
   `Bool`s because it is empty for every class without a virtual base, and the schema's new form `*~`, a
   list printed only when it is not empty, then leaves the printed log of every program without a virtual
   base-specifier exactly as it was (the generator writes the test in both printers).
+- A field of type `T?~` is an optional printed only when present (S24), as `T*~` is a list printed only
+  when not empty: `Fun.free`'s namespace, `ns:NsId?~`, so that the printed table of functions of a
+  program without a namespace-definition stays as it was. In C++ the test is the ID's `NONE`, or the
+  extern's `none` value.
 - `table NAME of NODE id ID` declares a table of NODEs whose identity is equality of keys, indexed
   by ID. The generator writes for it, in Lean, an instance of the one table of `formal/Cxx/Table.lean`
   (`declare`, which finds the key or adds it at the end, `find?`, which finds it without adding it,
@@ -82,7 +86,8 @@ section numbers below refer to it.
   which is why a key has no lists. The tables of classes and enumerations are such tables (S10): the
   parser decides each class's and enumeration's ID from its key and keeps the tables with the log in
   its lookup state (`Lookup.State.classes`, `.enums`), which a parse hypothesis that fails truncates
-  with the log. So is the table of variables (S11), which semantic analysis keeps (`Env.vars`,
+  with the log, and so is the table of named namespaces (S24, `Namespaces` of `NsKey`, `.namespaces`).
+  So is the table of variables (S11), which semantic analysis keeps (`Env.vars`,
   `Program.vars`; "Entities"). A field of a node is an ID, an extern, `Bool`, `Nat` (a position, as
   in a parameter's key) or `String`, optional or a list.
 - The table of functions is not such a table: two keys are of one function when the declarations
@@ -117,8 +122,11 @@ section numbers below refer to it.
   to the entity ([dcl.fct.default], [basic.link]/11).
 - A second definition of one entity runs the [basic.def.odr] comparison. It is
   on by default.
-- In the language subset the entities with IDs are the functions, the classes, the enumerations and
-  the variables (MODEL 3). The functions are free functions, member functions, static member functions,
+- In the language subset the entities with IDs are the named namespaces, the functions, the classes,
+  the enumerations and the variables (MODEL 3). The parser decides a namespace's ID from its key, the
+  scope of the enclosing namespace and its name, at the definition that introduces its name; a
+  definition that extends it finds it by lookup, and the key must give the same ID (S24). The global
+  namespace has no declaration and no ID; keys name it by the scope the log's first event opens. The functions are free functions, member functions, static member functions,
   constructors, destructors and assignment operators, those implicitly declared included; semantic
   analysis decides each declaration's function from its key before it stores the ID, so the
   declarations of one function share one ID; the typed tree names the function a call, a
@@ -150,6 +158,10 @@ section numbers below refer to it.
   context), so a declaration precedes a point exactly when it is in the log of the state there.
   When a scope ends its declarations stay in the log and the scope leaves the chain. A parse
   hypothesis that fails was never committed: its events are dropped with it (see "Speculation").
+  A namespace scope is one scope however many definitions the namespace has: the first opens it
+  with an event, each later one enters it again without one, as a function body enters its
+  parameter scope again (S24, MODEL 2.1); a class scope, by contrast, is opened anew for each
+  out-of-class definition and complete-class context and named by its class.
 - There is no single "visible" relation. Lookup uses `precedes` at one point,
   completeness and definitions use `reach` over the point set, and
   argument-dependent lookup uses its own rule. Each query states which.
@@ -513,6 +525,25 @@ behavior and cannot express Itanium exceptions.
 First target: libc++ on an Itanium platform. The builtins, attributes and
 extensions its headers need are enumerated up front and each is a policy entry.
 
+**Proposal, not built (S24): the declarations of `<typeinfo>` for the subset.** `dynamic_cast` to a
+reference type throws `std::bad_cast` ([expr.dynamic.cast]/10) and `typeid` needs `std::type_info`
+declared before it ([expr.typeid]/8), so the subset needs these classes long before it can compile
+libc++'s `<typeinfo>`. Proposal: a header of the implementation, `lib/include/typeinfo` in the
+repository, written in the subset itself and preprocessed like any header (`#include <typeinfo>`
+resolves to it through the include path, a policy entry): `namespace std { class type_info { ... };
+class bad_cast { ... }; class bad_typeid { ... }; }`, with the members [type.info], [bad.cast] and
+[bad.typeid] specify that the subset can express (`what()`, `==` by identity, `name()`) and a virtual
+destructor, so the classes are polymorphic and laid out as the Itanium ABI lays them out. Its
+declarations are those of a header of the implementation, not of the program: the rule that stops a
+namespace-definition of `std` in the program ([namespace.std]/1) does not apply to it, which the
+source manager says by the header's origin. What the header cannot say in the subset (the identity
+and name of the `type_info` object of each type, and the machine's `throw std::bad_cast()` on a
+failed cast) is a built-in hook the header names, `__builtin_*`, each a policy entry of this
+component; when the subset can compile libc++'s `<typeinfo>`, the hooks become the ones its headers
+use and the subset's header is retired. Rejected alternative: classes that semantic analysis declares
+without a header. Their declarations would have no events in the log and no point of declaration,
+so lookup of `std::type_info` would need a second source of declarations besides the log.
+
 ## Limits
 
 - **Conformance is not provable.** The draft has open Core issues and
@@ -605,7 +636,11 @@ Where the work actually stands, and what was deliberately done out of order:
   unwinding of temporaries, block variables and parameters through the construction states, the exception
   specifications of the subset and `std::terminate` as an outcome, with the unwinding before it a policy
   entry, and the destruction of the subobjects known to be initialized when an exception ends an
-  initialization, which semantic analysis records in the lists of initializations (S23), and so is overloading of functions, member functions,
+  initialization, which semantic analysis records in the lists of initializations (S23), and named
+  namespaces: named and nested namespace definitions with their extension, qualified names into
+  them and `::`, definitions outside a namespace by qualified names, function declarations at block
+  scope, and argument-dependent lookup, a pure function of the argument types and the tables, its
+  searches the classification query (S24), and so is overloading of functions, member functions,
   constructors and assignment operators (S3, S4); templates are not.
 - Step 1 is built for what the subset uses (S6):
   - the schema generator, with one schema, the event log and the tables of entities

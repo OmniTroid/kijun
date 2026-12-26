@@ -108,7 +108,7 @@ DESIGN.md, build order).
   `MemPtr.origin`); a virtual call `f()` from a base class's destructor through a shared record goes to
   that base class's final overrider (`recordSub`, `overriddenEntry`)); and `dynamic_cast` to pointer
   types, with [class.cdtor]/6 checked by the construction states (S22, below); and exceptions (S23,
-  below).
+  below); and named namespaces with qualified names and argument-dependent lookup (S24, below).
   `tests/run/run.py` checks each
   program's result against its expectation and against binaries built by the
   compilers.
@@ -310,10 +310,36 @@ DESIGN.md, build order).
   properties. Function-try-blocks, noexcept-specifiers and the noexcept operator stop as not in the
   reference yet, each saying which. Catalogue: `throw-copy-initialization`, `catch-pointer-reference`,
   `aggregate-member-destructor-unwind` (GCC).
-- Next: `dynamic_cast` to reference types and `typeid`, which now wait only for namespaces and `<typeinfo>`
-  (`std::bad_cast` for [expr.dynamic.cast]/10 and `std::type_info`, which must be declared before a
-  `typeid`, [expr.typeid]/8: namespace definitions, qualified names into them, and a way to provide the
-  library's declarations of `<typeinfo>`; [class.cdtor]/5 then reuses S22's checks); function-try-blocks
+- Namespaces (S24, MODEL 2.1, 2.3, 3 and 14): named and nested namespace-definitions at namespace scope,
+  in both parsers (`namespaceDef`, `topLevel` with a stack of `Brace`s); a namespace is an entity of the
+  schema's table `Namespaces`, keyed by `NsKey` `named(scope, name)` with `NsId`, decided by the parser
+  (`State.introduceNamespace`): its first definition binds the name (`decl` of kind `namespace(ns, scope)`)
+  and opens its scope (region `namespace(ns)`), and each later definition enters that scope again without an
+  event, as a function body its parameter scope, so every key that names a target scope by its `ScopeId`
+  gives one entity across the parts; `Fun.free` has the namespace (`ns:NsId?~`, printed only when present,
+  the generator's new `?~`), and [dcl.link]/7 across namespaces. `classify` has the lookups `nested` (a
+  name before `::`), `inNs(s, nested)` (qualified lookup in a namespace, [namespace.qual]/1) and `fnsIn(s)`
+  (argument-dependent lookup's search), each reading one `names` read; `nestedName` gives a namespace or a
+  type (`Nested`), with `::` for the global namespace; after a qualified declarator-id or class-head-name
+  the chain has that namespace's scopes (`State.inNamespace`, `State.inClass`), and [expr.prim.id.qual]/3's
+  enclosure is checked (`State.encloses`). Definitions by qualified names (`R N::f() {}`) redeclare a
+  nominable function of the namespace ([dcl.meaning.general]/3, [basic.scope.scope]/7). Function
+  declarations at block scope (`Stmt.funDecl`). Argument-dependent lookup ([basic.lookup.argdep]) is a pure
+  module, `formal/Cxx/Sema/Adl.lean`, mirrored by `src/lang/adl.h`, of the argument types and the tables
+  (`Env.adlTables`, `ClassInfo.nsScope`, `Env.classNs`), searching each associated namespace from the call's
+  point (`Ref.point`), suppressed by `Ref.qualified`, `Ref.paren`, a class member, a block-scope function or a
+  non-function; its functions join the candidates (`callCandidates`). `Formal/Entities.lean`,
+  `Formal/Lookup.lean`, `Formal/Binding.lean` and `Formal/Adl.lean` prove the cheap properties. Inline and
+  unnamed namespaces, aliases, using-directives, using-declarations, attributes on namespaces and a
+  namespace-definition of `std` stop as not in the reference yet, each saying which. Catalogue:
+  `qualified-definition-block-declaration`, `c-linkage-global-variable` (GCC).
+- Next: the rest of namespaces: inline and unnamed namespaces (and `A::inline B`), namespace aliases,
+  using-directives with [basic.lookup.udir] and [namespace.qual]'s search of nominated namespaces, and
+  using-declarations; then a way to provide `<typeinfo>`'s declarations of `std::type_info` and
+  `std::bad_cast` (DESIGN.md, component 12, proposes a header of the implementation); then
+  `dynamic_cast` to reference types and `typeid`, which then wait for nothing (`std::bad_cast` for
+  [expr.dynamic.cast]/10 and `std::type_info`, which must be declared before a `typeid`, [expr.typeid]/8;
+  [class.cdtor]/5 then reuses S22's checks); then the remaining items of S23's list: function-try-blocks
   and noexcept-specifiers, with the noexcept operator and the implicit exception specifications of
   [except.spec]/7 to /9; the rest of S14's list (delete-expressions, a virtual assignment operator,
   pointers to member functions, reusing S18's representation, `sizeof(T())`); S18's small gaps (the

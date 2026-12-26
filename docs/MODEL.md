@@ -81,9 +81,32 @@ enumComplete(enum)              after its enum-base if the underlying type is fi
                                 closing brace                                [dcl.enum]/6
 ```
 
-A scope's region is the namespace scope, a block scope, a class scope, a complete-class context, an
-enumeration scope, or a function parameter scope ([basic.scope.param]/1), which the function body
-enters again without a new event.
+A scope's region is the namespace scope of the global namespace, that of a named namespace, a block
+scope, a class scope, a complete-class context, an enumeration scope, or a function parameter scope
+([basic.scope.param]/1), which the function body enters again without a new event.
+
+**[I]** (S24) Namespaces follow the second of the two patterns the log has for a scope that a
+construct enters more than once, that of the function parameter scope, not that of the class scope
+(which the parser opens anew, a `scope` event each time, for each complete-class context and each
+out-of-class definition, and names by its class): the namespace scope of a named namespace includes
+the namespace-body of every definition of the namespace ([basic.scope.namespace]/1), so it is one
+scope with one `ScopeId`, the event its first definition commits, and each later definition enters
+that same scope again without an event (`State.reenter`). The definition that introduces the name
+([namespace.def.general]/2) commits two events:
+
+```
+decl(A, N, namespace(ns, s))    N is bound in the scope A of the enclosing namespace to the
+                                namespace ns, whose scope is s, the next event  [basic.scope.pdecl]/15
+scope(namespace(ns), false)     its namespace scope opens (event s)              [basic.scope.namespace]/1
+```
+
+so the declarations of every part of a namespace are `decl` events of one scope, a search of the
+namespace is one `names` read, and the keys that name a target scope by its `ScopeId` (section 3)
+give one entity for declarations in two parts. The parser finds the scope to enter again by the
+lookup of the identifier in the enclosing namespace's scope, whose answer, the `decl` event, records
+it; nothing else records which definitions a namespace has. The global namespace has no declaration
+([basic.namespace.general]/3): its scope is the one the log's first event opens, with the region
+`namespace` as before, so the logs of programs without a namespace-definition are unchanged.
 
 A scope is an event so that a declaration can name the scope it inhabits without a second
 counter. In the subset every point is in one unit and no event carries an earlier point, so
@@ -136,6 +159,23 @@ search(S, N, p) = { X | precedes(X, p) and N is bound to X in scope S }
 unqual(S, p)    = search(S, N, p) u (searches of namespaces nominated by active using-directives)
                   if nonempty, else unqual(parent(S), p)           [basic.lookup.unqual]
 ```
+
+**[I]** (S24) In the subset the chain σ holds the namespace scopes the point is in, from the
+innermost: the scope of each enclosing named namespace, then the global scope, last
+([basic.lookup.unqual]/2: with no using-directives, `unqual` is the search of each scope of the chain
+in turn). Qualified lookup in a namespace ([namespace.qual]/1, without inline namespaces and
+using-directives) is `search(S_N, N', p)` of the one scope of the namespace: the classification
+query with the lookup `inNs(s, nested)`, whose only read is `names(s, N')` (`Formal/Lookup.lean`,
+`inNs_reads`); `nested` keeps only namespaces and types, for a name followed by `::`, as the
+unqualified lookup `nested` does ([basic.lookup.qual.general]/1). After the declarator-id of a
+declaration whose declarator-id is qualified, or the class-head-name of a class-specifier whose
+class-head-name is, the declaration is in the scope of the namespace or class the
+nested-name-specifier nominates ([basic.scope.namespace]/1, [basic.scope.class]/1), so the chain there
+is that scope, the scopes of the namespaces (and classes) enclosing it up to the innermost namespace
+of the chain at the declaration, then the rest of the chain (`State.inNamespace`, `State.inClass`);
+the namespace scopes are entered again, without events. The search argument-dependent lookup makes
+of an associated namespace is the query too, the lookup `fnsIn(s)`, with the same one read, from the
+point of the call (MODEL 14).
 
 **[D]** Completeness: `complete(K, p) iff reach_from(def(K), p) or p is in a
 complete-class context of K` ([class.mem.general]/11).
@@ -201,12 +241,13 @@ its first enumerator.
 **[I]** In the language subset the entities with IDs are the functions (S8), the classes and
 enumerations (S10), and the variables (S11), the last two below. The table of functions,
 whose entries are the keys of the schema's `Fun` node (`schema/events.schema`), indexed by `FunId`
-(`formal/Cxx/Sema/Entities.lean`, `src/lang/entities.h`). The subset has one translation unit, no
-modules and one namespace, so a key is
+(`formal/Cxx/Sema/Entities.lean`, `src/lang/entities.h`). The subset has one translation unit and no
+modules, so a key is
 
 ```
-free(name, parameter-type-list, cLinkage)         a function that is not a member, of the global
-                                                  namespace ([dcl.fct]/5 for the list)
+free(name, parameter-type-list, cLinkage, ns)     a function that is not a member, of the namespace
+                                                  ns, none for the global namespace ([dcl.fct]/5 for
+                                                  the list; ns since S24)
 method(class, name, parameter-type-list,          a member function other than a constructor or
        cv, ref-qualifier, static, move)           destructor, assignment operators included
 ctor(class, parameter-type-list)                  a constructor
@@ -215,9 +256,24 @@ dtor(class)                                       the destructor
 
 and two keys are of one function (`Fun.same`) when the declarations correspond
 ([basic.scope.scope]/4: the same parameter-type-list and, for two non-static member functions,
-corresponding object parameters, /3), their target scope being the key's class or the global
-namespace ([basic.link]/8), or when both give the name C language linkage ([dcl.link]/7; the
-types must then be the same, [basic.link]/11). `cLinkage` is that of the first declaration, which a
+corresponding object parameters, /3), their target scope being the key's class or its namespace
+([basic.link]/8), or when both give the name C language linkage, in whatever namespaces
+([dcl.link]/7; the types must then be the same, [basic.link]/11). **[I]** (S24) `ns` is printed only
+when it is present (the schema's `?~`, an optional printed only when present, as `*~` is a list
+printed only when not empty), so the table of functions of a program without a namespace-definition
+prints as before. The global namespace is `none` rather than an ID because it has no declaration and
+so no key ([basic.namespace.general]/3); the keys of classes, enumerations and variables name it by
+the `ScopeId` of its scope instead, as they name every target scope. A function's target scope is the
+namespace whose scope its declaration inhabits; a function declared at block scope belongs to the
+innermost enclosing namespace ([dcl.meaning.general]/3), and a definition by a qualified name
+(`void N::f() { }`) to the namespace it nominates, and must have the key of a declaration nominable
+there, one that precedes it and does not inhabit a block scope ([dcl.meaning.general]/3,
+[basic.scope.scope]/7; catalogue `qualified-definition-block-declaration`: Clang and GCC accept one
+declared only at block scope). A function with C language linkage in a named namespace and a
+variable of the global scope with its name would be one entity ([dcl.link]/7): semantic analysis
+rejects them in either order (catalogue `c-linkage-global-variable`, GCC). `main` is the function
+`free("main", [], _, none)` ([basic.start.main]/3: the function of the global scope; `N::main` is an
+ordinary function). `cLinkage` is that of the first declaration, which a
 redeclaration without a linkage specification keeps ([dcl.link]/6). `move` marks the implicitly
 declared move assignment operator, whose parameter `X&&` the subset has no type for. Semantic
 analysis decides each declaration's function from its key before it stores the ID (E1): the first
@@ -258,7 +314,10 @@ translation unit, no modules and no templates, a key is
 
 ```
 named(scope, name)    a class or enumeration whose target scope is a namespace or block scope,
-                      identified by the ScopeId of the event that opened it ([basic.scope.scope]/2)
+                      identified by the ScopeId of the event that opened it ([basic.scope.scope]/2):
+                      for a named namespace, its first definition's, which every part shares
+                      (section 2.1), so a class declared in one part and defined in another, or by
+                      `struct N::C { ... };` ([class.pre]/3), is one class
 member(class, name)   a member class or enumeration, whose target scope is the scope of `class`
                       ([class.mem.general]/3), one defined by `struct A::B { ... };` included
                       ([class.pre]/3: the target scope is the class the nested-name-specifier names)
@@ -296,14 +355,36 @@ never change, so that an ID stays valid as the table grows, and that no two entr
 Both tables are printed after the event log (`events` mode), and both implementations must print the
 same (`tests/run/events.sh`).
 
+**[I]** Named namespaces are entities with IDs too (S24): the entries of the table of the schema's
+`NsKey` node, `Namespaces`, an equality-keyed table indexed by `NsId` (`schema/events.schema`), which
+the parser keeps with the log in its lookup state, as it keeps the tables of classes and
+enumerations, and decides from the key before it stores the ID (E1; `State.introduceNamespace`). A
+key is
+
+```
+named(scope, name)    the namespace named `name` of the namespace whose scope is `scope` (the global
+                      scope for one of the global namespace)       [namespace.def.general]/2
+```
+
+The definition that introduces the name gets the entry of its key, a new one; a definition that
+extends the namespace finds its declaration by the lookup of [namespace.def.general]/2 (the search of
+the enclosing namespace's scope, the `innermost` classification), which records the namespace and its
+scope, and the parser checks that the key gives the same namespace (`Parse.namespaceDef`, an internal
+error otherwise, as `keyedClass` does for classes). The global namespace has no key and no ID
+([basic.namespace.general]/3). `Formal/Entities.lean` proves that a namespace extended by a later
+definition gets the ID of its first one (`namespace_extend_id`) and that a declaration in a later part
+of a namespace has the key of a corresponding one in an earlier part, so gets its entity
+(`later_part_class`, `later_part_fun`). The table is printed after the event log, before the tables
+of classes and enumerations, only when it is not empty, by both implementations alike.
+
 **[I]** Variables are entities with IDs too (S11): the entries of the table of the schema's `VarKey`
 node, `Vars`, an equality-keyed table indexed by `VarId` (`schema/events.schema`, `Events.lean`,
 `src/lang/events.h`). "A variable is introduced by an object declaration that is not the
 parameter-declaration of a template-parameter and does not declare a non-static member"
 ([basic.pre]/7), so a non-static data member gets no entry; a variable need not have a name (an
 unnamed parameter of a definition, [dcl.fct]/20; an anonymous union variable, "an unnamed object",
-[class.union.anon]/1). With one translation unit, one namespace and no `extern`
-(`later-extern-var.cpp`), a key is
+[class.union.anon]/1). With one translation unit and no `extern` (`later-extern-var.cpp`,
+`later-ns-extern-var.cpp`), a key is
 
 ```
 named(scope, name)    a variable that belongs to a namespace scope: its name has linkage
@@ -401,7 +482,10 @@ class declares, and what is known of a class. A read's answer is the events that
 classification unchanged, given the same σ, α and kind of lookup (`classify_reuse`, proved in
 `Formal/Lookup.lean`, with `memo_valid` for a remembered answer). C++ has no such guarantee by
 construction; its reads are recorded by hand, and `--check-reuse` tests them (DESIGN.md,
-"Query reuse").
+"Query reuse"). The lookups S24 added (`nested`, `inNs`, `fnsIn`) are kinds of lookup of the same query
+and read the log only through the same reads, so `classify_reuse` covers them with no new read and no
+change to `matches`: a namespace scope is a scope whose declarations are `decl` events, which the
+`names` read answers, in every part of the namespace (`inNs_reads`, `inNs_reuse`).
 
 Reuse categories:
 
@@ -1027,7 +1111,12 @@ Error = ill-formed(message) | not in the reference yet(message)
 - **[D]** A construct outside the subset is recognized by how it starts, so that it stops as not
   in the reference yet instead of failing as something else and being called ill-formed. That
   covers:
-  - namespace definitions, aliases and using-directives, and `::x`;
+  - (since S24, when named namespaces, nested-namespace-definitions, `::` and qualified names into
+    namespaces came into the subset) inline namespaces, `namespace A::inline B`, unnamed namespaces,
+    namespace aliases, using-directives, using-declarations, attribute-specifier-seqs on a
+    namespace-definition, and a namespace-definition of `std` at global scope, each with a message
+    that says which (`later-ns-*.cpp`); before S24 every namespace-definition and alias stopped as "a
+    namespace definition or namespace alias", and `::x` as "a name qualified by '::' alone";
   - templates and concepts;
   - operator functions other than the assignment operator, and conversion functions;
   - lambda-expressions: a lambda-introducer followed by what can follow one, so `{[1] = 2}`
@@ -1066,7 +1155,14 @@ and designated initializers,
 string literals, variables with static or automatic storage, functions, overloaded functions that
 are not members and their default arguments, all statements
 except `goto`, try-blocks included, every expression operator on those types, and throw-expressions
-(exceptions, S23: MODEL 9.1 and the entries below).
+(exceptions, S23: MODEL 9.1 and the entries below), and named namespaces (S24): named and nested
+namespace definitions, extended by later definitions, qualified names into them and `::`, definitions
+outside a namespace by qualified names, function declarations at block scope, and
+argument-dependent lookup (sections 2.1, 2.3, 3 and the entries below).
+
+- **[D]** (S24, a fix) [dcl.link]/2: the declaration of a linkage-specification of the form
+  `extern "C" declaration` may be a function definition; `extern "C" int f() { ... }` was ill-formed
+  ("expected ';'") before S24 in both implementations (`link-c-definition.cpp`).
 
 - **[D]** One arithmetic kernel (`IntArith`) defines each integer operation as
   a value or the rule that makes it undefined. Execution and constant
@@ -1278,11 +1374,73 @@ and the tournament in `formal/Cxx/Sema/Overload.lean`, section 7):
   that whether the argument is a bit-field is ignored; candidate Core issue. GCC ranks it as the
   bit-field's declared type and calls such a call ambiguous (catalogue entry
   `overload-bit-field-promotion`).
-- **[I]** Argument-dependent lookup ([basic.lookup.argdep]) is not built. In the subset it would add
-  nothing: every class and function belongs to the global namespace and there are no friend
-  declarations, so the associated namespaces hold only the functions declared before the call that
-  ordinary lookup finds, and where a block-scope variable hides them no argument-dependent lookup is
-  performed (/1).
+- **[D]** (S24, replacing the [I] that argument-dependent lookup was not built) Argument-dependent
+  lookup ([basic.lookup.argdep]) is built in semantic analysis, for a call whose postfix-expression is
+  an unqualified-id that is not parenthesized (`Ref.qualified`, `Ref.paren`, which the parser records):
+  it is suppressed (/1) when the lookup set `classify` recorded (`Ref`) has a declaration of a class
+  member (`Ref.naming`, found in a class scope; a member call is not this call at all), a function
+  declaration that inhabits a block scope (`Env.inBlockScope`, by the scope of its `decl` event), or a
+  declaration that is not of a function (`Env.bound`: a variable, an enumerator, a parameter, which
+  makes the call ill-formed as before). Otherwise the associated entities of the arguments' types and
+  their associated namespaces (/3, /4) are one pure function of the types and of what the tables say
+  of classes and enumerations, the class each is a member of, a complete class's bases and the
+  innermost enclosing namespace of each (`formal/Cxx/Sema/Adl.lean`, `src/lang/adl.h`; `Env.adlTables`):
+  a class, the class it is a member of and, if complete, its direct and indirect bases; an
+  enumeration and its class; those of a pointer's, an array's or a reference's element or referred
+  type, of a function type's parameters and result, of a pointer to data member's member type and
+  class. Each associated namespace is searched for the name from the point of the call (`Ref.point`,
+  the length of the log where the name appears: [basic.lookup.general]/3, so a function declared
+  after the call is not found) by the classification query with the lookup `fnsIn(s)`, so its read,
+  `names(s, n)`, is recorded and its reuse checked like the others (`--check-reuse`); the functions
+  of the declarations it finds join ordinary lookup's as candidates of the one overload resolution
+  (`callCandidates`, `choose`), so an ambiguity between `::f` and `N::f` is diagnosed
+  (`ill-adl-ambiguous.cpp`). `Formal/Adl.lean` proves that what it finds depends neither on the order
+  of the associated namespaces nor on that of the arguments, and that when every associated
+  namespace is the one in whose scope ordinary lookup found the functions, as it is in every program
+  without a namespace-definition (all classes, enumerations and functions belong to the global
+  namespace, and ordinary lookup of a function that is not a member finds it in the global scope),
+  the candidates are ordinary lookup's (`candidates_ordinary`): the old [I], that it would add
+  nothing there, as a theorem. Friends, templates, inline namespace sets and modules, the other
+  parts of /3 and /4, are not in the subset.
+- **[I]** (S24) When ordinary lookup finds nothing, the call's arguments are analyzed before the name
+  is called undeclared, since argument-dependent lookup needs their types; an argument that is
+  ill-formed then leaves the call with the message "'f' was not declared", as before S24, rather than
+  its own. Where ordinary lookup finds functions, the arguments are analyzed as before, so no message
+  of a program without namespaces changed.
+- **[D]** (S24) Function declarations at block scope (`int f(int);` in a block) are in the subset
+  ([dcl.meaning.general]/3): the name is bound in the block scope (a `decl` event there), the function
+  belongs to the innermost enclosing namespace, whose key it has (section 3), and such a declaration
+  suppresses argument-dependent lookup. Default arguments in them ([dcl.fct.default]/4: a set of
+  their own per scope) and several declarators stop as not in the reference yet; a definition at
+  block scope is ill-formed ([dcl.fct.def.general]/2). Before S24 every one stopped as "a declaration
+  of a function in this form is not in the reference yet".
+- **[D]** (S24) A namespace-definition inhabits a namespace scope ([namespace.def.general]/1): in a
+  class or a block it is ill-formed (a namespace alias in a block stops as not in the reference yet).
+  Its identifier is looked up in the scope of the enclosing namespace (/2): a namespace found is
+  extended, nothing found introduces the name, anything else is another entity of the name in that
+  scope ([basic.scope.scope]/6), as is any declaration other than a namespace-definition of a name a
+  namespace has there, in either order (`Parse.notNamespace`). `namespace A::B { }` is `namespace A {
+  namespace B { } }` (/9), its one `}` closing both. A namespace-name not followed by `::` is not an
+  expression, and the lookup of a name followed by `::` considers only namespaces and types
+  ([basic.lookup.qual.general]/1).
+- **[D]** (S24) A declaration whose declarator-id or class-head-name has a nested-name-specifier that
+  nominates a namespace or a class inhabits a scope that contains the entity it redeclares
+  ([expr.prim.id.qual]/3; `State.encloses`; a block scope contains none, so a qualified class-head-name in
+  a block is ill-formed, which stopped as not in the reference yet before S24), and the portion after its
+  declarator-id is in the scope
+  of the namespace or class, whose names are found first ([basic.scope.namespace]/1,
+  [basic.scope.class]/1; section 2.3). A function `R N::f(...) { ... }` redeclares a function of `N`
+  nominable there ([dcl.meaning.general]/3; section 3), binds no name and commits no `decl` event,
+  as `R C::f() { }` does not; a redeclaration by a qualified name that is not a definition stops as
+  not in the reference yet. A variable of a namespace is declared only by its definition in the subset
+  (an `extern` declaration stops as not in the reference yet), so `int N::v = 1;` redeclares no
+  variable that is not a definition and is ill-formed ([dcl.meaning.general]/3, [basic.def.odr]/1).
+- **[I]** (S24) A namespace-definition of `std` at global scope stops as not in the reference yet: the
+  namespace is the library's, which the subset does not have, and a program that adds declarations to
+  it has undefined behaviour ([namespace.std]/1).
+- **[I]** (S24) An anonymous union at the scope of a named namespace, which has external linkage
+  ([basic.link]/4), must be `static` ([class.union.anon]/2), as at global scope; `static` at namespace
+  scope is not in the reference yet, so every such program is ill-formed or stops.
 - **[I]** Not accepted yet: overloading a function with C language linkage ([dcl.link]) or `main`, a
   default argument of a member function (a complete-class context, [class.mem.general]/7), the
   composite pointer type of similar pointer types that differ below the first level ([expr.type]/4.6,
@@ -2580,8 +2738,9 @@ and the `define` event's bases in `formal/Cxx/Sema/Lookup.lean`; `Sub` and the r
   in a constant evaluation), which rests on that reading and is not in the catalogue.
 - **[I]** Not accepted yet: `dynamic_cast` to a reference type ("a dynamic_cast to a reference type is not
   in the reference yet", `later-dyncast-reference.cpp`): a failed cast throws an exception of a type that
-  would match a handler of type `std::bad_cast` (/10); exceptions are in since S23, and what remains is that
-  type, which `<typeinfo>` declares in namespace `std`. `typeid`,
+  would match a handler of type `std::bad_cast` (/10); exceptions are in since S23 and named namespaces since
+  S24, and what remains is that type, which `<typeinfo>` declares in namespace `std` (DESIGN.md, component 12,
+  proposes how to provide it). `typeid`,
   `reinterpret_cast` and `const_cast` stop in the parser as before ("this cast is not in the reference
   yet"); a `typeid` expression needs a declaration of `std::type_info` from `<typeinfo>` before it, else
   the program is ill-formed ([expr.typeid]/8), and the subset cannot include library headers, so no
