@@ -839,6 +839,16 @@ def catalogue : List Entry := [
     behavior := "Clang finds the parameter, as if the parameters and the class were bound in one scope where the variable hides the class, and gives the size of `int`. GCC rejects the class (`class-named-like-parameter`), so the probe does not tell what its lookup would find."
     switch := none
     clang := .has probed, gcc := .unknown, msvc := .unknown },
+  { id := "sizeof-function-type", kind := .extension, rules := ["[expr.sizeof]/1", "[dcl.ambig.res]/2"]
+    standard := "In `sizeof(X())` the construct that could be a type-id is one, the type \"function returning X\" ([dcl.ambig.res]/2), and sizeof shall not be applied to a function type ([expr.sizeof]/1): the program is ill-formed."
+    behavior := "GCC accepts sizeof applied to a function type, giving 1, with only a warning (-Wpointer-arith)."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "typeid-member-without-object", kind := .missing, rules := ["[expr.prim.id.general]/4", "[expr.typeid]/5"]
+    standard := "A non-static data member may be named without an object in an unevaluated operand, which the operand of typeid is when it is not a glvalue of a polymorphic class type: `typeid(m)` in a static member function is well-formed, as `sizeof(m)` is."
+    behavior := "GCC rejects `typeid(m)` in a static member function (\"invalid use of member in static member function\"), though it accepts `sizeof(m)` there."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
   { id := "dynamic-cast-reference-prvalue", kind := .extension, rules := ["[expr.dynamic.cast]/2"]
     standard := "If T is an lvalue reference type, the operand of `dynamic_cast<T>(v)` shall be an lvalue of a complete class type: `dynamic_cast<B&>(A())` and `dynamic_cast<const A&>(B())` (whose operand is a prvalue) are ill-formed, whether the cast is a run-time check or /4's conversion to a base class."
     behavior := "GCC accepts a prvalue operand of a cast to an lvalue reference type (probe 1: the run-time check, which then fails and throws; probe 2: to a base class)."
