@@ -638,6 +638,11 @@ on the path to the member's class (/3; catalogue `designator-base-member`, probe
 is not unique ("the element of T that contains M" is not one), the designator is ill-formed, as one naming
 a member of more than one base class subobject; candidate Core issue.
 
+**[I]** (S28) A member function a member using-declarator names keeps its `FunId`, its record and its
+definition: a call selecting it through the using-declarator carries that ID (`Cand.m.fn`), the machine runs
+that function's definition with `this` converted to its class's subobject, and no table gets an entry
+(`Formal/Binding.lean`, `candidates_in_set`; `Formal/Entities.lean`, `pastUsings_point`).
+
 **[I]** Variables are entities with IDs too (S11): the entries of the table of the schema's `VarKey`
 node, `Vars`, an equality-keyed table indexed by `VarId` (`schema/events.schema`, `Events.lean`,
 `src/lang/events.h`). "A variable is introduced by an object declaration that is not the
@@ -852,10 +857,27 @@ asymmetric, provided no single rule favours both of two mutually not-worse
 candidates. Rule `r_1` meets that condition (proved); for `r_2` to `r_13` it is
 read off the draft's wording.
 
-**[I]** (S27) [namespace.udecl]/12 and [over.match.funcs.general]/4 (the functions a using-declaration in a
-derived class names are candidates as members of the derived class, the implicit object parameter
-referring to it) are not in the reference yet: a member using-declarator that names a member function stops
-as "a member using-declaration naming a member function is not in the reference yet".
+**[D]** (S28) [namespace.udecl]/12 (a note) and [over.match.funcs.general]/4: "for non-conversion functions
+that are implicit object member functions nominated by a using-declaration in a derived class, the function
+is considered to be a member of the derived class for the purpose of defining the type of the implicit
+object parameter". Each candidate of a member call records the class of which it is a direct member and the
+class of its implicit object parameter (`Cand.cls`, `Cand.obj`; C++ `Cand`): for a non-static function a
+member using-declarator of a class `x` names, `x`, the class in whose scope the search found the
+using-declarator (`Found.homes`), so `icsObject` compares the implied object argument with `cv x&`; for every
+other candidate its own class; a static member function's matches any object, as before. Otherwise the
+function stays the base's ("in all other respects the function remains part of the base class"): its type,
+its `FunId` and its definition, and once it is selected `this` is converted from the object's class to the
+designating class and from there to the class of which the function is a direct member, along the unique
+path ([expr.call]/7; [expr.ref]/9: ill-formed if that class is an ambiguous base of the designating class, so
+a using-declarator, which designates a base class member and not a subobject, does not resolve an inherited
+ambiguity, [namespace.udecl]/15's note: `ill-mudecl-example-15.cpp`, `ill-mudecl-lookup-example-11-this.cpp`).
+The implicit object parameter decides overloads as for the class's own functions (`mudecl-fn-tie-derived.cpp`:
+`B::g()` beats `D::g() const` for a non-const `D`; `mudecl-fn-tie-further.cpp`: for an `E` derived from `D`,
+`B::f()` named in `D` beats `D::f() const` by [over.ics.rank]/3.2.6, where `B&` would have lost by /4.4).
+**[I]** A function named by member using-declarators of two classes whose lookup sets the merge of
+[class.member.lookup]/5 shares (two classes `D1`, `D2` with `using A::f;`, `A` a virtual base) takes the first
+home's class as its implicit object parameter's; the draft says only "a derived class", and the call converts
+`this` to `A` either way.
 
 **Fact O2.** `>` is not transitive. That the lexicographic ladder permits a
 cycle even when every rule is asymmetric is proved (`Formal/Overload.lean`).
@@ -1308,7 +1330,38 @@ through several subobjects, so we implement the draft's merge.
 using-declarations" (/2): a search in `C`'s scope that finds a member using-declarator of `C` has `C` as its
 subobject (section 2.3, S27), and the declaration sets /5 compares are those after the replacement. The
 hiding of /11 (base member functions that correspond to a function of `C` are not in the set a
-using-declarator of `C` names) is not in yet, with member functions named by member using-declarators.
+using-declarator of `C` names) came in with member functions named by member using-declarators (S28, below).
+
+**[I]** (S28) [namespace.udecl]/11: "the set of declarations named by a using-declarator that inhabits a
+class `C` does not include member functions ... of a base class that, when considered as members of `C`,
+correspond to a declaration of a function ... in `C`". The parser has no function signatures, so the
+hiding is semantic analysis's, applied to each lookup set a search answers (`Env.hide`, `Env.hideFound`;
+C++ `hidden`, in `lookupMember` and `candidates`): a declaration a using-declarator of a home class `x`
+names (`Found.homes`) is left out when its record (`Env.methodOf`) corresponds, with `x` as its class, to the
+record of a member function of `x` in the set (`correspondsIn`: `Fun.same` of the two keys in `x`, so the
+same name and parameter-type-list and, if both are non-static, corresponding object parameters,
+[basic.scope.scope]/3, /4). The set holds the class's own members of the name the search found, so in a
+complete class the hiding is that of all of `C`'s declarations, which is the set the using-declarator names
+there; in the class being defined it is that of the declarations before the point, which is what the
+using-declarators name there (the set fixed by the declarations reachable from the point,
+[basic.scope.pdecl]/4); a search that differs from the complete class's is [class.member.lookup]/6's
+ill-formed program, diagnosed where semantic analysis compares (`ill-mudecl-fn-in-definition-hidden.cpp`:
+`D::f(0)` between `using B::f;` and `D::f(int)`), and the complete class's search, made during the
+definition, hides with the records declared so far, which suffices: a set whose own functions are not all
+declared before the point differs from it anyway (`mudecl-fn-in-definition-same.cpp`: `D::f(int)` before
+the use and `using B::f;` after it agree). Hiding never changes the merge of /5: two homes of one shared set
+are of one class or have no own functions (a home's own functions are members of it, and the other home's
+using-declarator would have to name them through a base), so the parser's merge before hiding and a merge
+after it decide alike. The hidden functions are not named, so /14 does not ask them to be accessible
+(below) and [namespace.udecl]/10 does not compare them. **[I]** /8 is still checked by the parser at the
+second using-declarator, before /11's hiding is known, so a base member function named by two
+using-declarators of the class and hidden by one of its functions is reported as /8's duplicate, where the
+literal reading ("a declaration ... named by two using-declarators") would exempt it, the hidden function
+being named by neither; to be moved to semantic analysis as /14 was (CLAUDE.md, "Next"). Static member functions take part: a static
+and a non-static function with one parameter-type-list correspond (`mudecl-fn-hide-static.cpp`); the
+object parameters decide otherwise (`mudecl-fn-hide-qualifiers.cpp`; catalogue
+`using-declarator-hidden-ref-qualifier`, GCC not hiding `B::g() &` behind `D::g()`, nor `B::k() const`
+behind `D::k() const &` for a const object).
 
 ## 12. Preprocessor
 
@@ -1395,13 +1448,15 @@ Error = ill-formed(message) | not in the reference yet(message)
   in the reference yet instead of failing as something else and being called ill-formed. That
   covers:
   - (since S27, when member using-declarations of members other than functions came into the subset)
-    member using-declarators naming member functions ("a member using-declaration naming a member
-    function", decided by semantic analysis at the class, `later-ns-using-decl-class.cpp`,
-    `later-udecl-member-function.cpp`, `later-mudecl-example-11.cpp`, `later-mudecl-virtual-example.cpp`),
-    ones naming an operator function or a conversion function (`later-mudecl-operator-assign.cpp`) or an
-    injected-class-name, and a type beside a member of its name that is not one, or the reverse
-    (`later-mudecl-type-beside-member.cpp`); from S26 to S27 every member using-declaration stopped as "a
-    member using-declaration";
+    member using-declarators naming an operator function or a conversion function
+    (`later-mudecl-operator-assign.cpp`) or an injected-class-name, and a type beside a member of its name
+    that is not one, or the reverse (`later-mudecl-type-beside-member.cpp`); from S26 to S27 every member
+    using-declaration stopped as "a member using-declaration", and from S27 to S28 those naming member
+    functions stopped as "a member using-declaration naming a member function", decided by semantic
+    analysis at the class (`ns-using-decl-class.cpp`, `udecl-member-function.cpp`,
+    `mudecl-example-11.cpp` and `mudecl-virtual-example.cpp`, which run since S28); `&D::f` for a member
+    function a using-declarator names stops with the other pointers to member functions ("a pointer to
+    member function", `later-mudecl-fn-member-pointer.cpp`);
   - (since S26, when using-declarations at namespace and block scope came into the subset) inheriting
     constructors ("an inheriting constructor", `later-udecl-inheriting-ctor.cpp`, and from several base
     classes, `later-mudecl-inheriting-ctor-bases.cpp`), using-enum-declarations ("a using-enum-declaration",
@@ -1879,6 +1934,49 @@ and the tournament in `formal/Cxx/Sema/Overload.lean`, section 7):
   [class.protected]/1 checks the object expression against the class granting access
   (`ill-mudecl-protected.cpp`, `mudecl-protected-ok.cpp`). A set shared by the merge of /5 through several
   classes is accessible if it is through one of them ([class.paths]/1, the path that gives most access).
+- **[D]** (S28) Member using-declarations naming member functions. A member using-declarator names the
+  base member functions its lookup found, less those /11 hides (section 11), and semantic analysis no longer
+  stops at it. The candidates of a member call (`Env.candidates`, `Cand`; C++ `candidates`) are the member
+  functions of the lookup set after the hiding, of every class that declares one, each the record its class
+  holds for its declaration (`Env.methodOf`: the complete class's `ClassInfo.methods`, or in a class being
+  defined the record bound at its point of declaration, `Env.recs`), in declaration order class by class,
+  the class's own first when its declaration is the set's latest; with the class of its implicit object
+  parameter (section 7). No `FunId` is added: the call carries the named function's, and the machine runs
+  its definition (MODEL 3; `Formal/Binding.lean`, `candidates_in_set`). All the forms of a call reach it:
+  `f()` in a member function, `this->f()`, `d.f()`, `p->f()`, `d.D::f()`, `D::f()` and, through the base,
+  `B::f()` (`mudecl-fn-call-forms.cpp`); from a static member function of `D` a static one with the
+  contrived object of [over.call.func]/3, a non-static one ill-formed (`ill-mudecl-fn-static-contrived.cpp`);
+  from `D`'s constructors and destructor, virtual calls by [class.cdtor]/4 (`mudecl-fn-ctor-dtor.cpp`,
+  `mudecl-fn-calls.cpp`); from a class derived from `D` through `D`'s set (`mudecl-fn-further-derived.cpp`);
+  through a `dynamic_cast` and in a handler (`mudecl-fn-dyncast-handler.cpp`). [namespace.udecl]/14 is
+  checked at the class's closing brace for the declarations the using-declarator names, after /11's hiding:
+  the parser records those of the lookup set not accessible at its locus (`MemberUsing.inaccessible`,
+  `Lookup.inaccessibleQ`, each declaration judged as the set's first was before), and semantic analysis
+  reports one that is not hidden, with the parser's former message (`ill-mudecl-example-16.cpp`; a private
+  overload hidden by the class's function is not named, `using-declarator-hidden-inaccessible`, Clang and
+  GCC rejecting it, and `using-declarator-hidden-inaccessible-earlier`, Clang). [namespace.udecl]/10 in a
+  class: a member function a using-declarator names conflicts with no member function of the class (both
+  non-static, their object parameters are references to different classes, [basic.scope.scope]/3;
+  otherwise, with one parameter-type-list, /11 hides it) and with none another using-declarator names,
+  both being functions (`Denot.mfn`): two using-declarators naming `B1::f(int)` and `B2::f(int)` are
+  well-formed (`mudecl-fn-two-bases-same.cpp`), a call that cannot choose between them ambiguous
+  ([over.match.best.general]/3, `ill-mudecl-fn-two-bases-same.cpp`). /8 for functions as for other members
+  (`ill-mudecl-fn-duplicate.cpp`). A member using-declarator's events are passed by analysis's point at its
+  place in the member-specification, as member functions' are (`Env.pastUsings`, C++ `pastUsing`): S27 never
+  moved the point past them, so a search in the class after a using-declarator that followed the class's
+  last member before it did not see it; with S27's members the same declaration was found through the base
+  class, so only `homes` differed, and no outcome of `tests/run` changed; with functions it made a search
+  differ from the complete class's (found by `mudecl-fn-in-definition.cpp`, fixed here, both tools).
+- **[I]** (S28) Access for functions named by member using-declarators ([class.access.general]/4: "for an
+  overload set, access control is applied only to the function selected by overload resolution"): each
+  candidate carries as which members access control sees it (`Cand.homes`, `Env.homesOf`), the
+  using-declarator's class and access for one found through it, and only the selected one is checked
+  (`mudecl-fn-access.cpp`: a private `using B::f;` beside a public `E::f(double)` leaves `e.f(0.5)`
+  accessible; `ill-mudecl-fn-access-private.cpp`: `e.f(0)` selects `B::f(int)` through it), with
+  [class.protected]/1 against the using-declarator's class (`ill-mudecl-fn-protected.cpp`,
+  `mudecl-fn-access-further.cpp`, `ill-mudecl-fn-access-further.cpp`, `ill-mudecl-fn-access-made-private.cpp`,
+  `mudecl-example-16.cpp`). The C++ mirror's messages of member calls and of [class.member.lookup]/6, which
+  were generic, are now the reference's (`memberCall`, `differsErr`).
 - **[I]** Not accepted yet: overloading a function with C language linkage ([dcl.link]) or `main`, a
   default argument of a member function (a complete-class context, [class.mem.general]/7), the
   composite pointer type of similar pointer types that differ below the first level ([expr.type]/4.6,
@@ -3405,6 +3503,18 @@ classes; `virtSpecifiers`, `pureSpecifier` and `memberSpec` in `formal/Cxx/Synta
 `upcastPtr` and the `.mcall` of `invoke` in `formal/Cxx/Eval/Machine.lean`; proofs in
 `formal/Formal/Virtual.lean`):
 
+- **[D]** (S28) A using-declaration declares no member function ([class.virtual]/2), so it overrides
+  nothing and the table of final overriders does not see it: the override decision and `overriderTable`
+  read the class's own member functions' records and the bases' tables, which a member using-declarator
+  changes only by moving analysis's point (`Formal/Virtual.lean`, `declareMethod_later`;
+  `Formal/Entities.lean`, `pastUsings_point`). A virtual function a using-declarator names keeps its record
+  (`virt`): an unqualified call, `d.f()` or `p->f()`, is virtual, through the record of the subobject of the
+  function's class that `this` is converted to, and a qualified one, `d.D::f()` or `r.D::f()`, is not
+  ([class.virtual]/16) and runs the named function. The example of /2 runs (`mudecl-virtual-example.cpp`:
+  `c.f()` calls the final overrider `B::f` through the shared `A` subobject's entry, `c.C::f()` calls `A::f`);
+  in /11's example `D::f(int)` overrides `B::f(int)` by its own declaration and hides it from the set
+  (`mudecl-example-11.cpp`, `mudecl-fn-hide-virtual.cpp`); a pure virtual function a using-declarator names
+  leaves the class abstract ([class.abstract]/4; `mudecl-fn-pure.cpp`, `ill-mudecl-fn-pure-abstract.cpp`).
 - **[D]** Declarations ([dcl.fct.spec], [class.mem.general]/1, /17, /19): `virtual` before the other
   decl-specifiers of a member declaration (with `static` and `inline`, in any order; after a type
   specifier it is not in the reference yet), at most once ([dcl.fct.spec]/1); the virt-specifiers
@@ -4079,7 +4189,14 @@ Interim simplifications, each to be replaced as the build order advances:
   (`ill-member-call-in-class-differs-complete.cpp`, `ill-member-call-in-class-object-differs-complete.cpp`),
   while an unqualified `f()` is bound by the parser's lookup, which is not compared, so
   `static int f(long); static inline int x = f(1); static int f(int);` calls `f(long)`, as Clang and
-  GCC do (`member-call-in-class-unqualified-differs-complete.cpp`).
+  GCC do (`member-call-in-class-unqualified-differs-complete.cpp`). Since S28 the sets compared are
+  those after [namespace.udecl]/11's hiding (section 11), and member using-declarators naming functions
+  take part: `D::f(0)` before `using B::f;` and `D::f(char)`, or between the using-declarator and a
+  `D::f(int)` that hides `B::f(int)`, is diagnosed (`ill-mudecl-fn-in-definition-differs.cpp`,
+  `ill-mudecl-fn-in-definition-hidden.cpp`), an unqualified `f(0)` there runs as the compilers run it
+  (`mudecl-fn-in-definition-unqualified-differs.cpp`), and a search after both, from a default member
+  initializer or a member function body, agrees (`mudecl-fn-in-definition.cpp`,
+  `mudecl-fn-in-definition-before-after.cpp`).
   Tests of programs ill-formed with no diagnostic required say so in their expectation, and
   `tests/run/run.py` then lets a compiler accept them.
 - **[D]** Where an expression of a member-specification is evaluated: one that must be a constant

@@ -98,7 +98,11 @@ section numbers below refer to it.
   complete-class context and out-of-class definition, so a class's scope is not one `ScopeId`, while its
   members are one set by its class; and not a `member` with a new kind, since a using-declaration declares
   no member ([class.mem.general]/4) and every reader of `member` takes its event for a member of the class.
-  Programs without member using-declarations print the same log.
+  Programs without member using-declarations print the same log. S28 adds nothing to the log: the parser
+  has no function signatures, so /11's hiding of base member functions is semantic analysis's, applied to
+  the lookup set each search answers (`Env.hide`), and a member using-declarator's /14 check, which depends
+  on it, records the declarations not accessible at its locus (`MemberUsing.inaccessible`, the query
+  `inaccessibleQ`) for semantic analysis to apply to those the using-declarator names.
 - A field of type `T?~` is an optional printed only when present (S24), as `T*~` is a list printed only
   when not empty: `Fun.free`'s namespace, `ns:NsId?~`, so that the printed table of functions of a
   program without a namespace-definition stays as it was. In C++ the test is the ID's `NONE`, or the
@@ -684,8 +688,13 @@ Where the work actually stands, and what was deliberately done out of order:
   using-declarations at namespace and block scope, events of the log that a search replaces by the
   declarations they name, with the conflicts of [namespace.udecl]/10 (S26), and member using-declarations of
   members other than functions, events of the log a class search replaces by the base class members they
-  name, with their access, /3, /8 and /10 in the class (S27; member using-declarations of member functions
-  and inheriting constructors are not in yet), and so is
+  name, with their access, /3, /8 and /10 in the class (S27), and those naming member functions, the set a
+  using-declarator names without the base member functions that correspond to one of the class's (/11,
+  applied by semantic analysis to each lookup set, the parser having no function signatures), candidates
+  with the derived class's implicit object parameter and `this` converted to the named function's class
+  along the unique path (/12, /15), /14 for the functions named and access applied to the using-declarator
+  for the function selected, and no overriding (S28; inheriting constructors and `using B::operator=;` are
+  not in yet), and so is
   overloading of functions, member functions,
   constructors and assignment operators (S3, S4); templates are not.
 - Step 1 is built for what the subset uses (S6):
