@@ -653,6 +653,21 @@ def catalogue : List Entry := [
     standard := "A variable is declared before its initializer, so the initializer can name it; for an object with a non-trivial constructor, forming a pointer to one of its non-static members there, before its constructor begins, has undefined behavior, so it is not a core constant expression: `constexpr S s(&s.a);`, and a local `S s(&s.a);` in a function called by a constant expression, are ill-formed."
     behavior := "Clang's and GCC's constant evaluations accept both (both diagnose calling a member function of the object, reading its member, or applying a pointer to member to it there)."
     switch := none
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "dynamic-cast-cdtor-constant", kind := .extension, rules := ["[class.cdtor]/6", "[expr.const.core]/2"]
+    standard := "During the construction or destruction of D's base class subobject B, a dynamic_cast whose operand points to B's sibling A, of static type A*, neither B nor a base of B, has undefined behavior, so it is not a core constant expression."
+    behavior := "Clang's and GCC's constant evaluations accept the cast, in the constructor and in the destructor."
+    switch := none
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "dynamic-cast-cdtor-derived-constant", kind := .extension, rules := ["[class.cdtor]/6", "[expr.const.core]/2"]
+    standard := "During the construction of D's base class subobject B, a dynamic_cast whose operand, of static type D*, points to the D under construction has undefined behavior (D is neither B nor a base of B), so it is not a core constant expression."
+    behavior := "GCC's constant evaluation accepts the cast; Clang's diagnoses it."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "dynamic-cast-base-init-constant", kind := .extension, rules := ["[class.base.init]/18", "[expr.const.core]/2"]
+    standard := "A dynamic_cast whose operand refers to the object under construction, during its ctor-initializer before all the mem-initializers for its base classes have completed, has undefined behavior, so it is not a core constant expression."
+    behavior := "Clang's and GCC's constant evaluations accept the cast, giving the object whose base class subobject the operand points to."
+    switch := none
     clang := .has probed, gcc := .has probed, msvc := .unknown }
 ]
 
