@@ -674,6 +674,17 @@ struct AssignInfo {
   // performs as a copy of the cells (/12).
   bool inlined = true;
 };
+// A declaration the search for `operator=` in the scope of a class finds ([over.match.oper]/3,
+// [class.member.lookup]; AssignCand in Elab.lean): an assignment operator (an index in Sema::assignInfos),
+// the class of which it is a direct member, and as which member access control sees it in the class
+// searched: one of the class's own, with its declared access, or one a using-declarator of the class names
+// (`via`), with the using-declarator's access ([class.access.general]/4, [namespace.udecl]/16).
+struct AssignCand {
+  u32 a = 0;
+  lookup::ClassId cls{};
+  Access access = Access::Public;
+  bool via = false;
+};
 // A complete class, with the properties the rules ask about.
 struct ClassInfo {
   ClassId id;
@@ -704,6 +715,9 @@ struct ClassInfo {
   // Its assignment operators, the implicitly declared ones included ([class.copy.assign]/2, /4),
   // in Sema::assignInfos.
   u32 aFrom = 0, aN = 0;
+  // The assignment operators its using-declarators name ([namespace.udecl]/1, /11), in Sema::assignCands: no
+  // assignment operators of the class ([class.mem.general]/4), so not among its own.
+  u32 uaFrom = 0, uaN = 0;
   u32 sFrom = 0, sN = 0;  // its static data members, in Sema::staticInfos
   ClassId outer{};        // the class it is a member of ([class.nest])
   // The scope of its innermost enclosing namespace ([basic.lookup.argdep]/4, Sema::classNs).
@@ -821,6 +835,7 @@ struct Sema {
   Vec<ClassId> tieBases, blockedVData;
   Vec<char> msgData;
   Vec<AssignInfo> assignInfos;
+  Vec<AssignCand> assignCands;
   Vec<StaticInfo> staticInfos;
   struct AnonName { Str name; TypeId ty; bool c; };
   Vec<AnonName> anonNames;
@@ -3080,33 +3095,58 @@ struct Sema {
     }
   };
 
+  // The result of the search for `operator=` in the scope of the complete class `ci` (ClassInfo.assignSet in
+  // Elab.lean): its own assignment operators, those implicitly declared included, so the search ends in its
+  // scope ([class.member.lookup]/4, [class.copy.assign]/2, /8), then those its using-declarators name
+  // ([basic.lookup.general]/3).
+  u32 assignSetN(const ClassInfo& ci) const { return ci.aN + ci.uaN; }
+  AssignCand assignAt(const ClassInfo& ci, u32 k) const {
+    if (k < ci.aN) return AssignCand{ci.aFrom + k, ci.id, assignInfos[ci.aFrom + k].access, false};
+    return assignCands[ci.uaFrom + k - ci.aN];
+  }
+  // [namespace.udecl]/11, [basic.scope.scope]/3, /4: whether the assignment operators `b` and `a`, considered as
+  // members of one class, correspond: their keys in it are the same function's (AssignInfo.keyIn and Fun.same
+  // in Elab.lean, as correspondsIn).
+  static bool assignCorresponds(const AssignInfo& b, const AssignInfo& a) {
+    return b.param == a.param && b.move == a.move && lookup::objectCorresponds(b.c, a.c, b.rq, a.rq);
+  }
+
   // Overload resolution for `x = y` with `x` of class type, which is `x.operator=(y)`
-  // ([over.match.oper]/2, /3; [over.assign]/1, note); mirrors selectAssign in Elab.lean. The
-  // candidates are the class's assignment operators, a defaulted move assignment operator defined
-  // as deleted excepted ([over.match.funcs.general]/9); the non-member candidates are none for `=`
-  // (/3.2) and no built-in candidate is viable, since only standard conversions convert the left
-  // operand ([over.best.ics.general]/9) and the subset has no conversion functions. The argument
-  // list is the implied object argument `x`, converted to the implicit object parameter
-  // (icsObject), and `y`; the best viable function by the tournament ([over.match.best]). Returns
-  // false to pass on an error (the reference does not model a case); otherwise `bad` says why the
-  // program is ill-formed (no viable or best candidate, a deleted or inaccessible one), or is null
-  // and `out` is the call.
+  // ([over.match.oper]/2, /3; [over.assign]/1, note); mirrors selectAssign in Elab.lean. The member
+  // candidates are the result of the search for `operator=` in the scope of the class (assignAt: its
+  // assignment operators and those its using-declarators name), a defaulted move assignment operator
+  // defined as deleted excepted ([over.match.funcs.general]/9, in all contexts); the non-member candidates
+  // are none for `=` (/3.2) and no built-in candidate is viable, since only standard conversions convert
+  // the left operand ([over.best.ics.general]/9) and the subset has no conversion functions. The argument
+  // list is the implied object argument `x`, converted to the implicit object parameter (icsObject), a
+  // reference to the class also for a function a using-declarator names ([namespace.udecl]/12,
+  // [over.match.funcs.general]/4), and `y`; the best viable function by the tournament ([over.match.best]).
+  // Access is checked for the selected one only, through the using-declarator for one it names
+  // ([class.access.general]/4); the object is converted to the class of which it is a direct member
+  // ([expr.ref]/9, [namespace.udecl]/15). Returns false to pass on an error (the reference does not model a
+  // case); otherwise `bad` says why the program is ill-formed (no viable or best candidate, a deleted or
+  // inaccessible one, an ambiguous base class), or is null and `out` is the call; `chosen` is the index of
+  // the selected one in the set (assignAt).
   template <class A>
   bool selectAssign(const ClassInfo& ci, const R& obj, A& arg, u32& chosen, R& out, const char*& bad) {
     bad = nullptr;
     TypeId xt = types.classT(ci.id);
-    // the implicitly declared move assignment operator takes `X&&` ([class.copy.assign]/4)
-    auto pt = [&](const AssignInfo& a) { return a.move ? types.ref(false, xt) : a.param; };
+    // the implicitly declared move assignment operator of class X takes `X&&` ([class.copy.assign]/4)
+    auto pt = [&](const AssignCand& c) {
+      const AssignInfo& a = assignInfos[c.a];
+      return a.move ? types.ref(false, types.classT(c.cls)) : a.param;
+    };
     Vec<u32> ks;
     Vec<overload::Ics> icss;
-    for (u32 k = 0; k < ci.aN; k++) {
-      const AssignInfo a = assignInfos[ci.aFrom + k];
+    for (u32 k = 0, n = assignSetN(ci); k < n; k++) {
+      const AssignCand c = assignAt(ci, k);
+      const AssignInfo a = assignInfos[c.a];
       if (a.move && a.deleted) continue;
       overload::Ics o;
       if (!icsObject(ci.id, a.c, a.rq, obj, o)) continue;
       bool ok = false;
       overload::Ics s;
-      if (!arg.ics(pt(a), a.move, ok, s)) {
+      if (!arg.ics(pt(c), a.move, ok, s)) {
         free(ks.p);
         free(icss.p);
         return false;
@@ -3128,20 +3168,23 @@ struct Sema {
       return true;
     }
     chosen = ch.k;
-    const AssignInfo a = assignInfos[ci.aFrom + chosen];
+    const AssignCand c = assignAt(ci, chosen);
+    const AssignInfo a = assignInfos[c.a];
     if (a.deleted) {
       bad = "the selected assignment operator is deleted";   // [dcl.fct.def.delete]/2
       return true;
     }
     // [class.access.base]/5, [class.protected]/1: the object of an assignment of a base class
-    // subobject by an implicitly defined assignment operator is `*this`, of the derived class ([I])
-    if (!specialOk(ci.id, a.access)) {
-      bad = "the selected assignment operator is private or protected";   // [class.access.general]/1
+    // subobject by an implicitly defined assignment operator is `*this`, of the derived class ([I]);
+    // [class.access.general]/4: for one a using-declarator names, the using-declarator's access
+    if (!specialOk(ci.id, c.access)) {
+      bad = c.via ? "the selected assignment operator is named through a using-declarator that is not accessible here ([class.access.general]/4, [namespace.udecl]/16)"
+                  : "the selected assignment operator is private or protected";   // [class.access.general]/1
       return true;
     }
     u32 v;
     Diag d;
-    if (!attempt([&] { return arg.conv(pt(a), a.move, v); }, d)) {
+    if (!attempt([&] { return arg.conv(pt(c), a.move, v); }, d)) {
       if (isNotYet(d.msg)) {
         diag = d;
         return false;
@@ -3154,15 +3197,27 @@ struct Sema {
       oe = un(TK::Temp, obj.e);
       prog.exprs[oe].value = xt;
     }
+    // [expr.call]/7, [expr.ref]/9: the object converted to the class of which the operator is a direct
+    // member; [namespace.udecl]/15: a using-declarator designates a base class member, not a subobject
+    if (!(c.cls == ci.id)) {
+      BasePath p;
+      if (!pathOf(ci.id, c.cls, p)) {
+        bad = "'operator=' is selected through a using-declarator, which designates a base class member and not a subobject, and its class is an ambiguous base class of the class it is named in ([expr.ref]/9, [namespace.udecl]/15)";
+        return true;
+      }
+      oe = toBase(ci.id, p, oe);
+    }
+    TypeId ct = types.classT(c.cls);
     if (a.inlined) {
-      // trivial ([class.copy.assign]/9): the machine copies the cells of the argument; it may
-      // begin the lifetime of union members ([class.union.general]/5)
-      u32 ld = typed(un(TK::Load, un(TK::Deref, v)), xt);
-      out = R{typed(bin(TK::Assign, activateL(oe), ld), xt), xt, true, false, false};
+      // trivial ([class.copy.assign]/9): the machine copies the cells of the argument, those of the
+      // subobject of the operator's class; it may begin the lifetime of union members
+      // ([class.union.general]/5)
+      u32 ld = typed(un(TK::Load, un(TK::Deref, v)), ct);
+      out = R{typed(bin(TK::Assign, activateL(oe), ld), ct), ct, true, false, false};
       return true;
     }
     u32 e = un(TK::MCall, oe);
-    prog.exprs[e].cls = ci.id;
+    prog.exprs[e].cls = c.cls;
     prog.exprs[e].fn = a.fn;
     prog.exprs[e].flag = true;
     prog.exprs[e].argsFrom = prog.args.n;
@@ -6246,6 +6301,48 @@ struct Sema {
       AssignInfo& a = assignInfos[i];
       a.fn = declareFun(lookup::Fun::mkMethod(d.id, Str("operator="), paramsOf(&a.param, 1), false, -1, false, a.move));
     }
+    // [namespace.udecl]/1, /11: the assignment operators its using-declarators name, not its own: for each, the
+    // result of the search for `operator=` in its base class, complete, without those that, considered as
+    // members of the class, correspond to one of the class's own, the implicitly declared ones included
+    // (namedAssigns in Elab.lean); /14: each accessible at the using-declarator, as a member of the base class,
+    // from the class's member-specification; /8: none named by two of them (checkAssignUsings)
+    ci.uaFrom = assignCands.n;
+    if (d.assignUsingsN > 0) {
+      access.push(d.id);
+      for (u32 ui = 0; ui < d.assignUsingsN; ui++) {
+        const AssignUsing& u = ast.assignUsings[d.assignUsingsFrom + ui];
+        const ClassInfo* b = classById(u.base);
+        if (!b) continue;
+        const ClassInfo bci = *b;
+        u32 from = assignCands.n;
+        for (u32 k = 0, n = assignSetN(bci); k < n; k++) {
+          AssignCand c = assignAt(bci, k);
+          bool hidden = false;
+          for (u32 j = 0; j < ci.aN && !hidden; j++) hidden = assignCorresponds(assignInfos[c.a], assignInfos[ci.aFrom + j]);
+          if (!hidden) assignCands.push(c);
+        }
+        char m[400];
+        bool inaccessible = false, dup = false;
+        for (u32 k = from; k < assignCands.n; k++) {
+          const AssignCand& c = assignCands[k];
+          inaccessible |= !memberOk(u.base, c.access, u.base, ClassId{});
+          for (u32 j = ci.uaFrom; j < from; j++) dup |= assignInfos[assignCands[j].a].fn == assignInfos[c.a].fn;
+        }
+        if (inaccessible || dup) {
+          access.n--;
+          line = u.line;
+          if (inaccessible) lookup::usingInaccessibleMessage(m, sizeof m, Str("operator="));
+          else lookup::memberUsingDuplicate(m, sizeof m, Str("operator="));
+          return err(m);
+        }
+        for (u32 k = from; k < assignCands.n; k++) {
+          assignCands[k].access = u.access;
+          assignCands[k].via = true;
+        }
+      }
+      access.n--;
+    }
+    ci.uaN = assignCands.n - ci.uaFrom;
     ci.dtor = lookup::FunId{};
     for (u32 k = 0; k < d.methodsN && ci.dtor.v == NONE; k++)
       if (ast.methods[d.methodsFrom + k].dtor) ci.dtor = classFns[fnsFrom + k];
@@ -6975,7 +7072,10 @@ struct Sema {
       subDerived = sd;
       if (!good) return false;
       if (bad) del = true, triv = false;
-      else if (!assignInfos[mci.aFrom + chosen].inlined) triv = false;
+      // /9: for a base class subobject, the operator selected is a direct member of the base class; [I] for a
+      // member too: one a using-declarator of the member's class names assigns only its own subobject of the
+      // member (/12), not all its cells (MODEL.md 14)
+      else if (!assignInfos[assignAt(mci, chosen).a].inlined || !(assignAt(mci, chosen).cls == mci.id)) triv = false;
     }
     return true;
   }

@@ -374,6 +374,17 @@ where
       else do
         let (_, rest) ← expect ";" rest
         pure ((((u :: acc).reverse), st), rest)
+    | { tok := .keyword "operator", .. } :: { tok := .punct "=", .. } :: rest =>
+      if isPunct "..." rest then fail rest "a pack expansion in a using-declarator is not in the reference yet" else
+      if isPunct "<" rest then fail rest "a using-declaration names a template-id ('operator=<'), which it shall not ([namespace.udecl]/5)" else
+      match x with
+      -- [namespace.udecl]/7: the assignment operators of a class, its copy assignment operator at least
+      -- ([class.copy.assign]/2), are class members that are not enumerators
+      | .ty (.classT _) => fail ts' (Lookup.usingMemberMessage "operator=")
+      -- [over.assign]/1: an assignment operator is a non-static member function, so a search in a namespace or
+      -- an enumeration finds none
+      | .ns _ | .ty (.enumT _) => fail ts' Lookup.usingAssignNotMember
+      | .ty _ => fail ts' "the nested-name-specifier of a using-declarator names a namespace, a class or an enumeration ([namespace.udecl]/1)"
     | { tok := .keyword "operator", .. } :: _ =>
       fail ts' "a using-declarator naming an operator function or a conversion function is not in the reference yet"
     | _ => fail ts' "expected an unqualified-id after the nested-name-specifier of the using-declarator"
@@ -397,12 +408,12 @@ others). At its locus, immediately after it ([basic.scope.pdecl]/4), it binds it
 scope of the class to those declarations: one `memberUsing` event for each, which a search in the class
 replaces by it ([basic.lookup.general]/3). It declares no member ([class.mem.general]/4). -/
 def memberUsingDeclaration (st : State) (cid : Lookup.ClassId) (acc : Access) (place : Nat × Nat)
-    (inh : List InheritCtors) (ts : List Token) :
-    Except Err ((List MemberUsing × List InheritCtors × State) × List Token) :=
-  go st 1000 [] inh ts
+    (inh : List InheritCtors) (asg : List AssignUsing) (ts : List Token) :
+    Except Err ((List MemberUsing × List InheritCtors × List AssignUsing × State) × List Token) :=
+  go st 1000 [] inh asg ts
 where
-  go (st : State) (fuel : Nat) (out : List MemberUsing) (inh : List InheritCtors) (ts : List Token) :
-      Except Err ((List MemberUsing × List InheritCtors × State) × List Token) :=
+  go (st : State) (fuel : Nat) (out : List MemberUsing) (inh : List InheritCtors) (asg : List AssignUsing) (ts : List Token) :
+      Except Err ((List MemberUsing × List InheritCtors × List AssignUsing × State) × List Token) :=
     match fuel with
     | 0 => fail ts "a using-declaration too long"
     | fuel + 1 => do
@@ -431,10 +442,10 @@ where
         if !(((st.cls? cid).map (·.bases.any (·.1 == c))).getD false) then fail ts' (Lookup.inheritNotDirect m) else
         if inh.any (·.base == c) then fail ts' (Lookup.inheritDuplicate m) else
         let inh := { base := c, line := line : InheritCtors } :: inh
-        if isPunct "," rest then go st fuel out inh (rest.drop 1)
+        if isPunct "," rest then go st fuel out inh asg (rest.drop 1)
         else do
           let (_, rest) ← expect ";" rest
-          pure (((out.reverse, inh, st)), rest)
+          pure (((out.reverse, inh, asg, st)), rest)
       | none =>
       let (f, cls, base) ← (match x with
         | .ns sc => pure (classify { st := st, lookup := .inNs sc.id .all } m, none, false)
@@ -479,12 +490,31 @@ where
       let u : MemberUsing := { name := m, access := acc, named := named.map (·.1.val), found := refOf f, cls := cls,
                                base := base, line := line, place := place, inaccessible := inaccessible }
       let st := st.declareMemberUsing cid acc m named
-      if isPunct "," rest then go st fuel (u :: out) inh (rest.drop 1)
+      if isPunct "," rest then go st fuel (u :: out) inh asg (rest.drop 1)
       else do
         let (_, rest) ← expect ";" rest
-        pure (((u :: out).reverse, inh, st), rest)
+        pure (((u :: out).reverse, inh, asg, st), rest)
     | { tok := .punct "~", .. } :: _ =>
       fail ts' "a using-declarator names a destructor, which has no name, so no lookup finds it ([namespace.udecl]/4, note; [class.dtor]/1)"
+    -- an operator-function-id ([namespace.udecl]/1, [over.oper.general]/1): `operator=`, which names the
+    -- assignment operators the search in the class finds, its implicitly declared ones included
+    -- ([class.copy.assign]/2, /4), which have no events: no event, the set taken by semantic analysis from
+    -- the complete class (`AssignUsing`); the nested-name-specifier names a base class (/3)
+    | { tok := .keyword "operator", .. } :: { tok := .punct "=", .. } :: rest =>
+      if isPunct "..." rest then fail rest "a pack expansion in a using-declarator is not in the reference yet" else
+      if isPunct "<" rest then fail rest "a using-declaration names a template-id ('operator=<'), which it shall not ([namespace.udecl]/5)" else
+      match x with
+      | .ty (.classT c) =>
+        if !isBaseOf st cid c then fail ts' (Lookup.memberUsingNotBase "operator=") else
+        let asg := { base := c, access := acc, line := line : AssignUsing } :: asg
+        if isPunct "," rest then go st fuel out inh asg (rest.drop 1)
+        else do
+          let (_, rest) ← expect ";" rest
+          pure (((out.reverse, inh, asg, st)), rest)
+      -- [over.assign]/1: an assignment operator is a non-static member function, so a search in a namespace or
+      -- an enumeration finds none
+      | .ns _ | .ty (.enumT _) => fail ts' Lookup.usingAssignNotMember
+      | .ty _ => fail ts' "the nested-name-specifier of a using-declarator names a namespace, a class or an enumeration ([namespace.udecl]/1)"
     | { tok := .keyword "operator", .. } :: _ =>
       fail ts' "a member using-declarator naming an operator function or a conversion function is not in the reference yet"
     | _ => fail ts' "expected an unqualified-id after the nested-name-specifier of the using-declarator"
@@ -1516,6 +1546,7 @@ structure MemberAcc where
   pending : List Pending := []
   usings : List MemberUsing := []
   inherits : List InheritCtors := []
+  assignUsings : List AssignUsing := []
 
 /-- A member named `n`: [class.mem.general]/8, a member is not declared twice; one that would
 hide a member type of the same name ([basic.scope.hiding]/2) is not accepted yet. -/
@@ -1704,7 +1735,8 @@ def memberSpec (st : State) (cls : String) (cid : Lookup.ClassId) (fuel : Nat) (
     match ts with
     | { tok := .punct "}", .. } :: rest =>
       .ok (({ data := out.data.reverse, methods := out.methods.reverse, nested := out.nested.reverse,
-              pending := out.pending.reverse, usings := out.usings.reverse, inherits := out.inherits.reverse }, st), rest)
+              pending := out.pending.reverse, usings := out.usings.reverse, inherits := out.inherits.reverse,
+              assignUsings := out.assignUsings.reverse }, st), rest)
     | { tok := .punct ";", .. } :: rest => memberSpec st cls cid fuel acc out rest
     | { tok := .keyword "public", .. } :: { tok := .punct ":", .. } :: rest => memberSpec st cls cid fuel .pub out rest
     | { tok := .keyword "private", .. } :: { tok := .punct ":", .. } :: rest => memberSpec st cls cid fuel .priv out rest
@@ -1752,8 +1784,9 @@ def memberSpec (st : State) (cls : String) (cid : Lookup.ClassId) (fuel : Nat) (
       else if isKw "using" ts && isKw "typename" (ts.drop 1) then fail ts "a using-declarator with 'typename' is not in the reference yet"
       else if isKw "using" ts then do
         -- a using-declaration as a member-declaration ([namespace.udecl]/3)
-        let ((us, inh, st), ts) ← memberUsingDeclaration st cid acc (out.data.length, out.nested.length) out.inherits (ts.drop 1)
-        memberSpec st cls cid fuel acc { out with usings := us.reverse ++ out.usings, inherits := inh } ts
+        let ((us, inh, asg, st), ts) ← memberUsingDeclaration st cid acc (out.data.length, out.nested.length) out.inherits
+          out.assignUsings (ts.drop 1)
+        memberSpec st cls cid fuel acc { out with usings := us.reverse ++ out.usings, inherits := inh, assignUsings := asg } ts
       else if startsClassDef ts && isClassFwd ts then
         -- a nested class declared, to be defined later in the class or outside it ([class.nest]/2)
         match ts with
@@ -2018,7 +2051,7 @@ def classSpec (st : State) (enc : Option (Lookup.ClassId × Access)) (fuel : Nat
   let p : Pending := { dmis := ms.data.map (·.2), bodies := ms.methods.map (·.2), nested := ms.pending }
   let d : ClassDef := { id := id, name := name, isClass := isClass, members := ms.data.map (·.1), methods := ms.methods.map (·.1),
                         line := line, nested := ms.nested, isUnion := isUnion, bases := baseSpec, virtualBases := virtualBases, final := final,
-                        done := done, usings := ms.usings, inherits := ms.inherits,
+                        done := done, usings := ms.usings, inherits := ms.inherits, assignUsings := ms.assignUsings,
                         outer := match qualified with
                           | some (.ty (.classT o), _, _, _) => some o
                           | some _ => none

@@ -259,6 +259,12 @@ inline void inheritDuplicate(char* buf, u32 cap, Str n) {
            (int)n.n, n.p);
 }
 
+// [namespace.udecl]/1, [over.assign]/1: `operator=` named through a namespace or an enumeration, whose
+// search finds no assignment operator (usingAssignNotMember in Lookup.lean).
+inline const char* usingAssignNotMember() {
+  return "the lookup for the using-declarator finds no declaration of 'operator=': an assignment operator is a non-static member function, which no namespace or enumeration declares ([namespace.udecl]/1, [over.assign]/1)";
+}
+
 // [namespace.udecl]/3, /8 and the reference's limit in a class: the messages (memberUsingNotBase,
 // memberUsingDuplicate, memberUsingMixed, memberUsingFunctionMessage in Lookup.lean).
 inline void memberUsingNotBase(char* buf, u32 cap, Str n) {

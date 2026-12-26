@@ -369,6 +369,11 @@ def inheritNotDirect (n : String) : String :=
 def inheritDuplicate (n : String) : String :=
   s!"the constructors of '{n}' are named by two using-declarators that inhabit the same class scope ([namespace.udecl]/8)"
 
+/-- [namespace.udecl]/1, [over.assign]/1: a using-declarator naming `operator=` through a namespace or an
+enumeration, whose search finds no assignment operator, a non-static member function. -/
+def usingAssignNotMember : String :=
+  "the lookup for the using-declarator finds no declaration of 'operator=': an assignment operator is a non-static member function, which no namespace or enumeration declares ([namespace.udecl]/1, [over.assign]/1)"
+
 /-- [namespace.udecl]/3, /8 and the reference's limit in a class: the messages. -/
 def memberUsingNotBase (m : String) : String :=
   s!"the using-declarator names '{m}', which is not an enumerator, through a nested-name-specifier that does not name a base class of the current class ([namespace.udecl]/3)"

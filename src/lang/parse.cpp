@@ -468,6 +468,22 @@ struct Parser {
         return fail("expected a nested-name-specifier");
       }
       pos = rest;
+      if (isKw("operator") && isPunct("=", pos + 1)) {
+        pos += 2;
+        if (isPunct("...")) return fail("a pack expansion in a using-declarator is not in the reference yet");
+        if (isPunct("<")) return fail("a using-declaration names a template-id ('operator=<'), which it shall not ([namespace.udecl]/5)");
+        pos -= 2;
+        // [namespace.udecl]/7: the assignment operators of a class, its copy assignment operator at least
+        // ([class.copy.assign]/2), are class members that are not enumerators
+        if (!x.isNs && types[x.ty].kind == TyKind::Class) {
+          lookup::usingMemberMessage(m, sizeof m, Str("operator="));
+          return fail(m);
+        }
+        // [over.assign]/1: an assignment operator is a non-static member function, so a search in a
+        // namespace or an enumeration finds none
+        if (x.isNs || types[x.ty].kind == TyKind::Enum) return fail(lookup::usingAssignNotMember());
+        return fail("the nested-name-specifier of a using-declarator names a namespace, a class or an enumeration ([namespace.udecl]/1)");
+      }
       if (isKw("operator"))
         return fail("a using-declarator naming an operator function or a conversion function is not in the reference yet");
       if (!isIdent(pos)) return fail("expected an unqualified-id after the nested-name-specifier of the using-declarator");
@@ -596,7 +612,8 @@ struct Parser {
   // its locus ([basic.scope.pdecl]/4) it binds its terminal name in the scope of the class: one
   // `memberUsing` event for each declaration it names. It declares no member ([class.mem.general]/4).
   // Mirrors memberUsingDeclaration in Parser.lean.
-  bool memberUsingDeclaration(ClassId cid, Access acc, u32 place, u32 nplace, Vec<MemberUsing>& out, Vec<InheritCtors>& inh) {
+  bool memberUsingDeclaration(ClassId cid, Access acc, u32 place, u32 nplace, Vec<MemberUsing>& out, Vec<InheritCtors>& inh,
+                              Vec<AssignUsing>& asg) {
     char m[480];
     for (u32 fuel = 1000;; fuel--) {
       if (fuel == 0) return fail("a using-declaration too long");
@@ -617,6 +634,33 @@ struct Parser {
       pos = rest;
       if (isPunct("~"))
         return fail("a using-declarator names a destructor, which has no name, so no lookup finds it ([namespace.udecl]/4, note; [class.dtor]/1)");
+      // an operator-function-id ([namespace.udecl]/1, [over.oper.general]/1): `operator=`, which names the
+      // assignment operators the search in the class finds, its implicitly declared ones included
+      // ([class.copy.assign]/2, /4), which have no events: no event, the set taken by semantic analysis from
+      // the complete class (AssignUsing); the nested-name-specifier names a base class (/3)
+      if (isKw("operator") && isPunct("=", pos + 1)) {
+        pos += 2;
+        if (isPunct("...")) return fail("a pack expansion in a using-declarator is not in the reference yet");
+        if (isPunct("<")) return fail("a using-declaration names a template-id ('operator=<'), which it shall not ([namespace.udecl]/5)");
+        pos -= 2;
+        if (!x.isNs && types[x.ty].kind == TyKind::Class) {
+          if (!lk.isBaseOf(cid, types[x.ty].cls)) {
+            lookup::memberUsingNotBase(m, sizeof m, Str("operator="));
+            return fail(m);
+          }
+          asg.push(AssignUsing{types[x.ty].cls, acc, ln});
+          pos += 2;
+          if (isPunct(",")) {
+            pos++;
+            continue;
+          }
+          return expect(";");
+        }
+        // [over.assign]/1: an assignment operator is a non-static member function, so a search in a
+        // namespace or an enumeration finds none
+        if (x.isNs || types[x.ty].kind == TyKind::Enum) return fail(lookup::usingAssignNotMember());
+        return fail("the nested-name-specifier of a using-declarator names a namespace, a class or an enumeration ([namespace.udecl]/1)");
+      }
       if (isKw("operator"))
         return fail("a member using-declarator naming an operator function or a conversion function is not in the reference yet");
       if (!isIdent(pos)) return fail("expected an unqualified-id after the nested-name-specifier of the using-declarator");
@@ -2450,7 +2494,7 @@ struct Parser {
   // NONE.
   bool memberSpec(Str cls, ClassId cid, Access acc, Vec<MemberDecl>& out, Vec<MethodDef>& meths, Vec<u32>& bodies,
                   Vec<u32>& inits, Vec<NestedDef>& nested, Vec<u32>& kids, Vec<MemberUsing>& usings,
-                  Vec<InheritCtors>& inh) {
+                  Vec<InheritCtors>& inh, Vec<AssignUsing>& asg) {
     for (;;) {
       if (isPunct("}")) { pos++; return true; }
       if (pos >= ts.n) return fail("expected '}'");
@@ -2476,7 +2520,7 @@ struct Parser {
       if (isKw("using")) {
         // a using-declaration as a member-declaration ([namespace.udecl]/3)
         pos++;
-        if (!memberUsingDeclaration(cid, acc, out.n, nested.n, usings, inh)) return false;
+        if (!memberUsingDeclaration(cid, acc, out.n, nested.n, usings, inh, asg)) return false;
         continue;
       }
       if (laterDeclaration()) return false;
@@ -2896,8 +2940,10 @@ struct Parser {
     Vec<NestedDef> nested;
     Vec<MemberUsing> usings;
     Vec<InheritCtors> inh;
+    Vec<AssignUsing> asg;
     // [class.access.general]/3: private by default after `class`, public after `struct` and `union`
-    bool good = memberSpec(d.name, d.id, d.isClass ? Access::Private : Access::Public, ms, meths, bodies, inits, nested, kids, usings, inh);
+    bool good = memberSpec(d.name, d.id, d.isClass ? Access::Private : Access::Public, ms, meths, bodies, inits, nested, kids, usings, inh,
+                           asg);
     if (good) {
       d.done = lk.next();
       lk.complete(d.id);   // [class.mem.general]/8: complete at the closing brace
@@ -2933,6 +2979,9 @@ struct Parser {
       d.inheritsFrom = ast.inherits.n;
       d.inheritsN = inh.n;
       for (u32 i = 0; i < inh.n; i++) ast.inherits.push(inh[i]);
+      d.assignUsingsFrom = ast.assignUsings.n;
+      d.assignUsingsN = asg.n;
+      for (u32 i = 0; i < asg.n; i++) ast.assignUsings.push(asg[i]);
       for (u32 i = 0; i < kids.n; i++) pendingKids.push(kids[i]);
       p.dmiN = deferredDmis.n - p.dmiFrom;
       p.bodyN = deferredBodies.n - p.bodyFrom;
@@ -2959,6 +3008,7 @@ struct Parser {
     free(nested.p);
     free(usings.p);
     free(inh.p);
+    free(asg.p);
     return good;
   }
 

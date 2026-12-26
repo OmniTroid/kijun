@@ -232,6 +232,7 @@ struct ClassDef {
   u32 usingsFrom = 0, usingsN = 0;   // in `memberUsings`: its member using-declarators, in order
   // in `inherits`: its using-declarators that name constructors of its direct base classes, in order
   u32 inheritsFrom = 0, inheritsN = 0;
+  u32 assignUsingsFrom = 0, assignUsingsN = 0;   // in `assignUsings`: its using-declarators naming `operator=`
 };
 // A nested type defined in a member-specification ([class.mem.general]/5): a class (an index
 // in `classes`) or an enumeration (an index in `enums`, with the access of its
@@ -424,6 +425,17 @@ struct InheritCtors {
   u32 line = 0;
 };
 
+// A using-declarator that is a member-declaration and names `operator=` ([namespace.udecl]/1): the
+// assignment operators the search in its base class `base` finds (/3), with the access of its
+// member-declaration (/16). The search finds the implicitly declared ones too, which have no events, so it is
+// no event: semantic analysis takes the set from the complete class (MODEL.md 2.1). Mirrors AssignUsing in
+// Ast.lean.
+struct AssignUsing {
+  lookup::ClassId base{};
+  Access access = Access::Public;
+  u32 line = 0;
+};
+
 struct TopDecl {
   bool isFunc;
   u32 line;
@@ -455,6 +467,7 @@ struct Ast {
   Vec<UsingDecl> usings;
   Vec<MemberUsing> memberUsings;
   Vec<InheritCtors> inherits;
+  Vec<AssignUsing> assignUsings;
   Vec<RefHome> homes;
   Vec<TopDecl> top;
   Vec<Str> strs;

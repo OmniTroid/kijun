@@ -833,6 +833,25 @@ structure AssignInfo where
   performs as a copy of the cells (/12). -/
   inlined : Bool := true
 
+/-- The key of the assignment operator `a` considered as a member of class `x` ([namespace.udecl]/11,
+[basic.scope.scope]/3, /4): its parameter-type-list and object parameter, as the table of functions keys
+an assignment operator (`Lookup.Fun.method`; the implicitly declared move assignment operator by `move`).
+Two of them correspond in `x` when their keys are the same function's (`Lookup.Fun.same`), the rule
+`correspondsIn` applies to the other member functions. -/
+def AssignInfo.keyIn (x : ClassId) (a : AssignInfo) : Lookup.Fun :=
+  .method x "operator=" [a.param] a.const a.refQual false a.move
+
+/-- A declaration the search for `operator=` in the scope of a class finds ([over.match.oper]/3,
+[class.member.lookup]): an assignment operator, the class of which it is a direct member
+([class.mem.general]/3), and as which member access control sees it in the class searched
+([class.access.general]/4): one of the class's own, with its declared access, or one a using-declarator of
+the class names (`via`), with the access of the using-declarator ([namespace.udecl]/16). -/
+structure AssignCand where
+  a : AssignInfo
+  cls : ClassId
+  access : Access
+  via : Bool := false
+
 /-- A complete class, with the properties the rules ask about. -/
 structure ClassInfo where
   id : ClassId
@@ -873,6 +892,10 @@ structure ClassInfo where
   constDefault : Bool
   /-- Its assignment operators, those implicitly declared included ([class.copy.assign]/2, /4). -/
   assigns : List AssignInfo := []
+  /-- The assignment operators its using-declarators name ([namespace.udecl]/1, /11; `namedAssigns`), in the
+  order of the using-declarators, each with the access of the one that names it: no assignment operator of
+  the class ([class.mem.general]/4), so not in `assigns`. -/
+  usingAssigns : List AssignCand := []
   /-- Its static data members ([class.static.data]). -/
   statics : List StaticInfo := []
   /-- The class it is a member of ([class.nest]). -/
@@ -1326,6 +1349,14 @@ def Env.memPtrDepth (env : Env) (c : ClassId) : Nat :=
 /-- An enumeration, if it is complete here ([dcl.enum]/6), with what analysis recorded of it. -/
 def Env.enum? (env : Env) (id : EnumId) : Option EnumInfo :=
   if env.enumComplete id then env.enums.find? (·.id == id) else none
+/-- The result of the search for `operator=` in the scope of the complete class `ci` ([over.match.oper]/3,
+[class.member.lookup]/3, /4): its own assignment operators, those implicitly declared included, a copy
+assignment operator at least ([class.copy.assign]/2), so the declaration set of its scope is never empty and
+the search ends there, the base classes' hidden ([class.copy.assign]/8); with each using-declarator of the
+class replaced by the declarations it names ([basic.lookup.general]/3, `ClassInfo.usingAssigns`). -/
+def ClassInfo.assignSet (ci : ClassInfo) : List AssignCand :=
+  ci.assigns.map (fun a => { a := a, cls := ci.id, access := a.access }) ++ ci.usingAssigns
+
 /-- A class, if it is complete here ([class.mem.general]/8), with what analysis recorded of it. -/
 def Env.cls? (env : Env) (id : ClassId) : Option ClassInfo :=
   if env.classComplete id then env.classes.find? (·.id == id) else none
@@ -2807,46 +2838,75 @@ def Arg.ofR (env : Env) (r : R) : Arg :=
       | .ref c t => do pure (← bindRef env (c || rv) t r .argument).1
       | _ => convertTo env pt r }
 
+/-- [expr.ref]/9, [namespace.udecl]/15: the message for a function a using-declarator named whose class is
+an ambiguous base class of the class it is named in. -/
+def usingSubobjectAmbiguous (n : String) : String :=
+  s!"'{n}' is selected through a using-declarator, which designates a base class member and not a subobject, and its class is an ambiguous base class of the class it is named in ([expr.ref]/9, [namespace.udecl]/15)"
+
+/-- The candidates of an assignment to an object of class `ci`, with their places in `ClassInfo.assignSet`: the
+result of the search for `operator=` in its scope without a defaulted move assignment operator defined as
+deleted ([over.match.funcs.general]/9). -/
+def assignCands (ci : ClassInfo) : List (AssignCand × Nat) :=
+  ci.assignSet.zipIdx.filter fun (c, _) => !(c.a.move && c.a.deleted)
+
 /-- Overload resolution for `x = y` with `x` of class type, which is `x.operator=(y)`
-([over.match.oper]/2, /3; [over.assign]/1, note): the candidates are the class's assignment
-operators, a defaulted move assignment operator defined as deleted excepted
-([over.match.funcs.general]/9); the non-member candidates are none for `=` (/3.2) and no built-in
-candidate is viable, since only standard conversions convert the left operand
-([over.best.ics.general]/9) and the subset has no conversion functions. The argument list is the
-implied object argument `x`, converted to the implicit object parameter (`icsObject`), and `y`; the
-best viable function by the tournament ([over.match.best]). Returns the operator and the call, the
-inner error making the program ill-formed (no viable or best candidate, a deleted or inaccessible
-one); the outer one says that the reference does not model a case. -/
-def selectAssign (env : Env) (ci : ClassInfo) (obj : R) (arg : Arg) : Except Err (Except Err (AssignInfo × R)) := do
+([over.match.oper]/2, /3; [over.assign]/1, note): the member candidates are the result of the search for
+`operator=` in the scope of the class (`ClassInfo.assignSet`: its assignment operators and those its
+using-declarators name), a defaulted move assignment operator defined as deleted excepted
+([over.match.funcs.general]/9, in all contexts, so also one a using-declarator names); the non-member
+candidates are none for `=` (/3.2) and no built-in candidate is viable, since only standard conversions
+convert the left operand ([over.best.ics.general]/9) and the subset has no conversion functions. The
+argument list is the implied object argument `x`, converted to the implicit object parameter (`icsObject`),
+a reference to the class also for a function a using-declarator names ([namespace.udecl]/12,
+[over.match.funcs.general]/4), and `y`; the best viable function by the tournament ([over.match.best]).
+Access is checked for the selected one only, as which member the search found it: through the
+using-declarator for one it names ([class.access.general]/4). The object is converted to the class of which
+the selected operator is a direct member along the unique path ([expr.ref]/9; ambiguous: [namespace.udecl]/15)
+and the call is of that operator, its result its return type's ([expr.call]/15). Returns the selected
+candidate and the call, the inner error making the program ill-formed (no viable or best candidate, a
+deleted or inaccessible one, an ambiguous base class); the outer one says that the reference does not
+model a case. -/
+def selectAssign (env : Env) (ci : ClassInfo) (obj : R) (arg : Arg) : Except Err (Except Err (AssignCand × R)) := do
   let xt : Ty := .classT ci.id
-  let cands := (ci.assigns.zipIdx.filter fun (a, _) => !(a.move && a.deleted))
-  -- the implicitly declared move assignment operator takes `X&&` ([class.copy.assign]/4)
-  let pt (a : AssignInfo) : Ty := if a.move then .ref false xt else a.param
-  let tried ← cands.mapM fun (a, k) => do
-    match icsObject env ci.id a.const a.refQual obj with
+  let set := ci.assignSet
+  let cands := assignCands ci
+  -- the implicitly declared move assignment operator of class `X` takes `X&&` ([class.copy.assign]/4)
+  let pt (c : AssignCand) : Ty := if c.a.move then .ref false (.classT c.cls) else c.a.param
+  let tried ← cands.mapM fun (c, k) => do
+    match icsObject env ci.id c.a.const c.a.refQual obj with
     | none => pure none
-    | some o => do pure ((← arg.ics (pt a) a.move).map fun s => (k, [o, s]))
+    | some o => do pure ((← arg.ics (pt c) c.a.move).map fun s => (k, [o, s]))
   match choose (tried.filterMap id) with
   | .none => pure (.error "no assignment operator of the class can assign this operand")    -- [over.match.viable]
   | .ambiguous => pure (.error "the assignment is ambiguous")                               -- [over.match.best.general]/3
   | .best k =>
-    let some a := ci.assigns[k]? | err env "internal: the selected assignment operator"
+    let some c := set[k]? | err env "internal: the selected assignment operator"
+    let a := c.a
     if a.deleted then return .error "the selected assignment operator is deleted"           -- [dcl.fct.def.delete]/2
     -- [class.access.base]/5, [class.protected]/1: the object of an assignment of a base class
-    -- subobject by an implicitly defined assignment operator is `*this`, of the derived class ([I])
-    if !env.specialOk ci.id a.access then
-      return .error "the selected assignment operator is private or protected"
-    let v ← match arg.conv (pt a) a.move with
+    -- subobject by an implicitly defined assignment operator is `*this`, of the derived class ([I]);
+    -- [class.access.general]/4: for one a using-declarator names, the using-declarator's access
+    if !env.specialOk ci.id c.access then
+      return .error (if c.via then "the selected assignment operator is named through a using-declarator that is not accessible here ([class.access.general]/4, [namespace.udecl]/16)"
+        else "the selected assignment operator is private or protected")
+    let v ← match arg.conv (pt c) a.move with
       | .ok v => pure v
       | .error e => if isNotYet e then .error e else return .error e
     let oe := if obj.cat == .prvalue then TExpr.temp xt obj.e else obj.e
+    -- [expr.call]/7, [expr.ref]/9: the object converted to the class of which the operator is a direct
+    -- member; [namespace.udecl]/15: a using-declarator designates a base class member, not a subobject
+    let oe ← if c.cls == ci.id then pure oe else match env.path? ci.id c.cls with
+      | some p => pure (env.toBase ci.id p oe)
+      | none => return .error (usingSubobjectAmbiguous "operator=")
+    let ct : Ty := .classT c.cls
     if a.inlined then
-      -- trivial ([class.copy.assign]/9): the machine copies the cells of the argument; it may
-      -- begin the lifetime of union members ([class.union.general]/5)
-      pure (.ok (a, { e := .assign xt (activateL env oe) (.load xt (.deref v)), ty := xt, cat := .lvalue }))
+      -- trivial ([class.copy.assign]/9): the machine copies the cells of the argument, those of the
+      -- subobject of the operator's class; it may begin the lifetime of union members
+      -- ([class.union.general]/5)
+      pure (.ok (c, { e := .assign ct (activateL env oe) (.load ct (.deref v)), ty := ct, cat := .lvalue }))
     else
-      let call := TExpr.mcall ci.id a.fn oe [v] true .unset none
-      pure (.ok (a, match a.ret with
+      let call := TExpr.mcall c.cls a.fn oe [v] true .unset none
+      pure (.ok (c, match a.ret with
         | .ref c t => { e := .deref call, ty := t, cat := .lvalue, const := c }
         | t => { e := call, ty := t, cat := .prvalue }))
 
@@ -3242,11 +3302,6 @@ def staticMember (env : Env) (mf : MemberFound) (desig : ClassId) (m : String) :
 /-- [expr.ref]/9: the class of which a non-static member is a direct member is an ambiguous base of
 its designating class. -/
 def memberAmbiguous (n : String) : String := s!"'{n}' is a member of an ambiguous base class of the class it is named in"
-
-/-- [expr.ref]/9, [namespace.udecl]/15: the message for a function a using-declarator named whose class is
-an ambiguous base class of the class it is named in. -/
-def usingSubobjectAmbiguous (n : String) : String :=
-  s!"'{n}' is selected through a using-declarator, which designates a base class member and not a subobject, and its class is an ambiguous base class of the class it is named in ([expr.ref]/9, [namespace.udecl]/15)"
 
 /-- [class.access.base]/6: the object expression of a member access does not convert to a pointer to
 the designating class, an ambiguous base of its class. -/
@@ -5366,6 +5421,49 @@ def inheritedRaw (env : Env) (d : ClassDef) (own : List CtorInfo) : List (CtorIn
                    (match c.inh with | some h => h.ways | none => [[]]).map (j :: ·))
     | _, _ => []
 
+/-- [namespace.udecl]/1, /11: the assignment operators each using-declarator of `us`, which inhabit class `x`,
+names, `own` being the class's own assignment operators, those implicitly declared included: the result of
+the search for `operator=` in its base class (`ClassInfo.assignSet`, complete: a base class is,
+[class.derived.general]/2), so also those that class's using-declarators name, without those that,
+considered as members of `x`, correspond to one of `own` (`AssignInfo.keyIn`, [basic.scope.scope]/3, /4). The
+implicitly declared ones are declarations of functions in `x` ([special]/1), so a base class's operator with
+`x`'s parameter-type-list and object parameter is hidden by them; a base class's copy or move assignment
+operator keeps its parameter, which is not `x`'s, and stays named ([class.copy.assign]/8, note). Each named
+one as the search in the base class found it: its class, and its access there (its own, or that of the base
+class's using-declarator, [class.access.general]/4), which /14 checks. -/
+def namedAssigns (env : Env) (x : ClassId) (own : List AssignInfo) (us : List AssignUsing) :
+    List (AssignUsing × List AssignCand) :=
+  us.map fun u => (u, ((((env.cls? u.base).map (·.assignSet)).getD []).filter fun c =>
+    !own.any fun o => (c.a.keyIn x).same (o.keyIn x)))
+
+/-- The checks of the using-declarators naming `operator=` of the class `x` (`named`, by `namedAssigns`), at
+its closing brace, where the sets they name are known, `seen` the functions earlier ones name:
+[namespace.udecl]/14, every declaration named is accessible at the using-declarator, as a member of its base
+class (the naming class, [class.access.base]/5), from the class's member-specification; /8, no declaration is
+named by two of them. The hidden ones (/11) are not named, so neither is asked of them. -/
+def assignUsingsOk (env : Env) (x : ClassId) : List (AssignUsing × List AssignCand) → List Lookup.FunId → Except Err Unit
+  | [], _ => pure ()
+  | (u, cs) :: rest, seen =>
+    let aenv := { env with access := x :: env.access }
+    if cs.any fun c => !aenv.memberOk u.base c.access u.base none then
+      err { env with line := u.line } (Lookup.usingInaccessibleMessage "operator=")
+    else if cs.any fun c => seen.contains c.a.fn then
+      err { env with line := u.line } (Lookup.memberUsingDuplicate "operator=")
+    else assignUsingsOk env x rest (seen ++ cs.map (·.a.fn))
+
+/-- The assignment operators the using-declarators of `named` name, each with the access of the one that names
+it (/16, [class.access.general]/4). -/
+def namedCands (named : List (AssignUsing × List AssignCand)) : List AssignCand :=
+  named.flatMap fun (u, cs) => cs.map fun c => { c with access := u.access, via := true }
+
+/-- The using-declarators naming `operator=` of class `x`, checked (`assignUsingsOk`), and the assignment
+operators they name (`ClassInfo.usingAssigns`). -/
+def checkAssignUsings (env : Env) (x : ClassId) (named : List (AssignUsing × List AssignCand)) :
+    Except Err (List AssignCand) :=
+  match assignUsingsOk env x named [] with
+  | .ok () => .ok (namedCands named)
+  | .error e => .error e
+
 /-- The constructors the class inherits (`inheritCtors`), each once, from `inheritedRaw`. -/
 def inheritedOf (env : Env) (d : ClassDef) (info : ClassInfo) (own : List CtorInfo) : List CtorInfo :=
   let raw := inheritedRaw env d own
@@ -5861,8 +5959,12 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
           let objR : R := { e := .intLit .int 0, ty := mt, cat := .lvalue, const := mc }
           let argR : R := { e := .intLit .int 0, ty := mt, cat := if move then .xvalue else .lvalue,
                             const := mc || (pc && !move) }
+          -- /9: for a base class subobject, the operator selected is a direct member of the base class;
+          -- [I] for a member too, though /9 does not ask it there: one a using-declarator of the member's
+          -- class names assigns only its own subobject of the member (/12), not all its cells
+          -- (MODEL.md 14)
           match ← selectAssign aenv mci objR (Arg.ofR aenv argR) with
-          | .ok (a, _) => pure (some a.inlined)
+          | .ok (c, _) => pure (some (c.a.inlined && c.cls == mid))
           | .error _ => pure none
       | _ => pure (if mc then none else some true)
   let defaultedOp (move pc : Bool) : Except Err (Bool × Bool) := do
@@ -5919,6 +6021,8 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
     | some (_, f) => (env, f)
     | none => env.declareFun (.dtor d.id)
   let assigns := userAssigns ++ implicitCopyA ++ implicitMoveA
+  -- [namespace.udecl]/1, /8, /11, /14: the assignment operators its using-declarators name, not its own
+  let usingAssigns ← checkAssignUsings env d.id (namedAssigns env d.id assigns d.assignUsings)
   let ctors := userInfos ++ implicitDefault ++ implicitCopy
   let defaultCtor? := ctors.find? (·.params.isEmpty)
   let defaultDeleted := match defaultCtor? with
@@ -5980,6 +6084,7 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
           | .classT id => ((env.cls? id).map (·.trivialDefault)).getD false
           | _ => true
       assigns := assigns
+      usingAssigns := usingAssigns
       -- [dcl.init.aggr]/6: for a union, only the member with a default member initializer or the first
       emptyListOk := if aggregate then
           (if d.isUnion then (match ms.find? (·.hasInit), ms.head? with

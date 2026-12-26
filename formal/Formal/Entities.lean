@@ -45,6 +45,10 @@ enumerations, `Classes` and `Enums` in `Events.lean`), once for all of them:
   function or variable). - (S28) `pastUsings_point`: moving analysis's point past member using-declarators changes nothing but
   the point, no table, entity or record, so a member using-declarator naming a member function adds no
   entry to any table and calls through it carry the named function's `FunId` (`candidates_in_set`).
+- (S30) `usingAssigns_from_base`: a using-declarator naming `operator=` adds no function either: each
+  assignment operator it names is one of its base class's search for `operator=`, with that operator's
+  `FunId` and class; `assignSet_own`: the class's own part of its search is its `assigns`, which the
+  using-declarators leave as they are.
 -/
 namespace EntitiesProps
 open Cxx Cxx.Lookup
@@ -618,5 +622,48 @@ theorem inheritedOf_from_base (env : Elab.Env) (d : ClassDef) (info : Elab.Class
   obtain ⟨x, hx, hfn, hps, _⟩ := inheritedOf_from_raw env d info own c hc
   obtain ⟨u, hu, bi, hb, hm, hn⟩ := inheritedRaw_from_base env d own x hx
   exact ⟨u, hu, bi, x.1, hb, hm, hfn, hps, hn⟩
+
+/-! ### Using-declarators naming `operator=` (S30) -/
+
+/-- A using-declarator naming `operator=` adds no function to the table (MODEL.md 3): each assignment operator
+the checked using-declarators of class `x` name is one of the result of the search for `operator=` in the base
+class its nested-name-specifier names, complete, with that operator's record, its `FunId` among it, and its
+class, and none corresponds to one of the class's own as a member of `x` ([namespace.udecl]/11). -/
+theorem usingAssigns_from_base (env : Elab.Env) (x : ClassId) (own : List Elab.AssignInfo) (us : List AssignUsing)
+    (cs : List Elab.AssignCand) (h : Elab.checkAssignUsings env x (Elab.namedAssigns env x own us) = .ok cs) :
+    ∀ c ∈ cs, ∃ u ∈ us, ∃ bi, env.cls? u.base = some bi ∧ ∃ c' ∈ bi.assignSet, c.a = c'.a ∧ c.cls = c'.cls ∧
+      c.via = true ∧ ¬ (own.any fun o => (c.a.keyIn x).same (o.keyIn x)) := by
+  intro c hc
+  unfold Elab.checkAssignUsings at h
+  split at h
+  · simp only [Except.ok.injEq] at h
+    subst h
+    unfold Elab.namedCands at hc
+    obtain ⟨⟨u, l⟩, hu, hm⟩ := List.mem_flatMap.mp hc
+    obtain ⟨c', hc', he⟩ := List.mem_map.mp hm
+    unfold Elab.namedAssigns at hu
+    obtain ⟨u', hu', hue⟩ := List.mem_map.mp hu
+    simp only [Prod.mk.injEq] at hue
+    obtain ⟨rfl, rfl⟩ := hue
+    have hf := List.mem_filter.mp hc'
+    cases hb : env.cls? u'.base with
+    | none => simp [hb] at hf
+    | some bi =>
+      refine ⟨u', hu', bi, hb, c', by simpa [hb] using hf.1, by rw [← he], by rw [← he], by rw [← he], ?_⟩
+      rw [← he]
+      simpa using hf.2
+  · simp at h
+
+/-- The class's own part of the result of the search for `operator=` is its `assigns`, the assignment operators
+it declares and implicitly declares, when those its using-declarators name are marked as such (as
+`usingAssigns_from_base` says they are): a using-declarator adds nothing to `assigns`, which triviality,
+deletedness, [class.copy.assign]/2, /4 and the memberwise definitions read. -/
+theorem assignSet_own (ci : Elab.ClassInfo) (h : ∀ c ∈ ci.usingAssigns, c.via = true) :
+    (ci.assignSet.filter (!·.via)).map (·.a) = ci.assigns := by
+  unfold Elab.ClassInfo.assignSet
+  rw [List.filter_append, List.map_append]
+  have h2 : ci.usingAssigns.filter (!·.via) = [] := List.filter_eq_nil_iff.mpr fun c hc => by simp [h c hc]
+  rw [h2, List.map_nil, List.append_nil, List.filter_map]
+  simp [Function.comp_def]
 
 end EntitiesProps

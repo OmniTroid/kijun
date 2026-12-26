@@ -396,6 +396,18 @@ structure InheritCtors where
   line : Nat := 0
   deriving Repr
 
+/-- A using-declarator that is a member-declaration and names `operator=` ([namespace.udecl]/1, an
+operator-function-id): the assignment operators the search in the class `base` its nested-name-specifier
+names finds ([class.member.lookup]), a base class of the current class (/3), with the access of its
+member-declaration (/16). The search finds the implicitly declared ones too ([class.copy.assign]/2, /4),
+which have no events, so it is no event of the log: semantic analysis takes the set from the complete class
+`base` at the closing brace (`ClassInfo.assignSet`) and checks /8, /11 and /14 there (MODEL.md 2.1). -/
+structure AssignUsing where
+  base : Lookup.ClassId
+  access : Access
+  line : Nat := 0
+  deriving Repr
+
 mutual
 /-- Statements, [stmt]. -/
 inductive Stmt where
@@ -478,6 +490,8 @@ structure ClassDef where
   /-- Its using-declarators that name constructors of its direct base classes ([namespace.udecl]/2,
   /3), in order. -/
   inherits : List InheritCtors := []
+  /-- Its using-declarators naming `operator=`, in order (`AssignUsing`). -/
+  assignUsings : List AssignUsing := []
 
 /-- A nested type defined in a member-specification ([class.mem.general]/4): a class, or an
 enumeration with the access of its member-declaration. -/

@@ -40,7 +40,13 @@ completeness of the log (MODEL.md 14; `Cxx/Sema/Elab.lean`, `Cxx/Sema/Lookup.lea
   the scope or to those its using-declarators name, never to a using-declarator, so to the entity of a
   declaration a using-declarator names; `notAmbiguous_single` with one entity found twice.
 - `classifyAt_reuse`, `clsAt_reuse`: those lookups, and the base classes the access rules' view
-  reads (`Lookup.viewAt`), are reusable as the parser's classifications are (`classify_reuse`). -/
+  reads (`Lookup.viewAt`), are reusable as the parser's classifications are (`classify_reuse`).
+- (S30) `assignCands_none`: without a using-declarator naming `operator=` in the class, the candidates of
+  an assignment are S29's, the class's own assignment operators; `assignCands_in_set`: every candidate is
+  one of the class's own or one its using-declarators name; `namedAssigns_from_base`: [namespace.udecl]/11
+  only removes, each operator a using-declarator names being one the search in its base class finds and
+  corresponding to none of the class's own; `checkAssignUsings_ok`, `namedCands_mem`: once checked, they are
+  the named ones with the using-declarator's access; `checkAssignUsings_none`: no using-declarator, none. -/
 namespace BindingProps
 open Cxx Cxx.Lookup Cxx.Query
 
@@ -771,5 +777,70 @@ theorem chooseCtorOf_none (viable : List (Nat × List Overload.Ics)) :
   · rename_i i _
     cases viable[i]? <;> simp
   · simp
+
+/-! ### Using-declarators naming `operator=` (S30) -/
+
+/-- Without a using-declarator naming `operator=` in the class, the candidates of an assignment are S29's: the
+class's own assignment operators, a defaulted move assignment operator defined as deleted excepted, each a
+direct member of the class with its declared access, at its place in `ClassInfo.assigns`. -/
+theorem assignCands_none (ci : Elab.ClassInfo) (h : ci.usingAssigns = []) :
+    Elab.assignCands ci = (ci.assigns.zipIdx.filter fun (a, _) => !(a.move && a.deleted)).map
+      fun (a, k) => (({ a := a, cls := ci.id, access := a.access } : Elab.AssignCand), k) := by
+  unfold Elab.assignCands Elab.ClassInfo.assignSet
+  rw [h, List.append_nil, List.zipIdx_map, List.filter_map]
+  rfl
+
+/-- Every candidate of an assignment is in the result of the search for `operator=` in the class: one of the
+class's own assignment operators, or one its using-declarators name. -/
+theorem assignCands_in_set (ci : Elab.ClassInfo) (c : Elab.AssignCand × Nat) (hc : c ∈ Elab.assignCands ci) :
+    (c.1.a ∈ ci.assigns ∧ c.1.cls = ci.id ∧ c.1.via = false) ∨ c.1 ∈ ci.usingAssigns := by
+  unfold Elab.assignCands at hc
+  have hm : c.1 ∈ ci.assignSet := (List.mem_zipIdx (List.mem_filter.mp hc).1).2.2 ▸ List.getElem_mem _
+  unfold Elab.ClassInfo.assignSet at hm
+  rcases List.mem_append.mp hm with h | h
+  · obtain ⟨a, ha, he⟩ := List.mem_map.mp h
+    left
+    rw [← he]
+    exact ⟨ha, rfl, rfl⟩
+  · exact .inr h
+
+/-- [namespace.udecl]/11 only removes: each assignment operator a using-declarator of class `x` names is one the
+search in its base class finds, and none of them corresponds, as a member of `x`, to one of the class's own. -/
+theorem namedAssigns_from_base (env : Elab.Env) (x : ClassId) (own : List Elab.AssignInfo) (us : List AssignUsing)
+    (u : AssignUsing) (cs : List Elab.AssignCand) (hu : (u, cs) ∈ Elab.namedAssigns env x own us) :
+    u ∈ us ∧ ∀ c ∈ cs, (∃ bi, env.cls? u.base = some bi ∧ c ∈ bi.assignSet) ∧
+      ¬ (own.any fun o => (c.a.keyIn x).same (o.keyIn x)) := by
+  unfold Elab.namedAssigns at hu
+  obtain ⟨u', hu', he⟩ := List.mem_map.mp hu
+  simp only [Prod.mk.injEq] at he
+  obtain ⟨rfl, rfl⟩ := he
+  refine ⟨hu', fun c hc => ?_⟩
+  have hf := List.mem_filter.mp hc
+  refine ⟨?_, by simpa using hf.2⟩
+  cases hb : env.cls? u'.base with
+  | none => simp [hb] at hf
+  | some bi => exact ⟨bi, rfl, by simpa [hb] using hf.1⟩
+
+/-- The using-declarators' assignment operators, once checked, are those `namedCands` gives: those named, each
+with the access of its using-declarator, marked as found through one. -/
+theorem checkAssignUsings_ok (env : Elab.Env) (x : ClassId) (named : List (AssignUsing × List Elab.AssignCand))
+    (cs : List Elab.AssignCand) (h : Elab.checkAssignUsings env x named = .ok cs) : cs = Elab.namedCands named := by
+  unfold Elab.checkAssignUsings at h
+  split at h <;> simp_all
+
+/-- Each assignment operator a using-declarator names is one it names (same function, `FunId`, and class), with
+the using-declarator's access, and found through it: no new function (MODEL.md 3). -/
+theorem namedCands_mem (named : List (AssignUsing × List Elab.AssignCand)) (c : Elab.AssignCand)
+    (hc : c ∈ Elab.namedCands named) :
+    ∃ u cs, (u, cs) ∈ named ∧ ∃ c' ∈ cs, c.a = c'.a ∧ c.cls = c'.cls ∧ c.access = u.access ∧ c.via = true := by
+  unfold Elab.namedCands at hc
+  obtain ⟨⟨u, cs⟩, hu, hm⟩ := List.mem_flatMap.mp hc
+  obtain ⟨c', hc', he⟩ := List.mem_map.mp hm
+  exact ⟨u, cs, hu, c', hc', by rw [← he], by rw [← he], by rw [← he], by rw [← he]⟩
+
+/-- Without using-declarators naming `operator=`, the class names none. -/
+theorem checkAssignUsings_none (env : Elab.Env) (x : ClassId) :
+    Elab.checkAssignUsings env x (Elab.namedAssigns env x [] []) = .ok [] := by
+  simp [Elab.checkAssignUsings, Elab.namedAssigns, Elab.assignUsingsOk, Elab.namedCands, pure, Except.pure]
 
 end BindingProps
