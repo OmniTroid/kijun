@@ -14,16 +14,18 @@ completeness of the log (MODEL.md 14; `Cxx/Sema/Elab.lean`, `Cxx/Sema/Lookup.lea
   log has its `complete` event before that point; `isComplete_mono`: once complete, it stays
   complete at every later point of every longer log (MODEL.md 2.1, monotone);
   `isComplete_reuse`: the answer is unchanged by events that do not complete that class.
-- `records_checked`, `candidates_defined_in_set`, `candidates_complete`: a member function's record,
-  bound at its point of declaration, is what the complete class says of it once the check at the
-  closing brace passes; a call in the definition of a class has as candidates records whose events
-  are in the lookup set, and a call of a member function of a complete class has the candidates it
-  had before (S21).
+- `records_checked`: a member function's record, bound at its point of declaration, is what the
+  complete class says of it once the check at the closing brace passes (S21).
 - `classifyQ_starts`, `lookupMember_bound`: the member lookups semantic analysis asks at its point
   (`Lookup.classifyAt`, `Elab.Env.lookupMember`) answer a lookup set that starts with the member
   found, in the class it was found in, and the member class member access binds is the entity of
-  a declaration of that set; `candidates_in_set`: a member call's candidates are member functions
-  whose declarations are in the set.
+  a declaration of that set, after [namespace.udecl]/11's hiding, which keeps the class found and the
+  set's first declaration first and only removes declarations (`hideFound_decl`, `hideFound_starts`,
+  `hideFound_sub`; S28); `candidates_in_set`: a member call's candidates are member functions whose
+  declarations are in the set, each the record the class that declares it holds for its event, what
+  the complete class says of it or the record bound at its point of declaration in a class being
+  defined (S21), so one a member using-declarator names is its own record with its own `FunId`
+  (S28, MODEL.md 3).
 - `inNs_starts`, `bound_flags`: a qualified name of a namespace member (`N::x`, `::x`) is bound as an
   unqualified one is: its lookup set, from the searches of the namespace's scope, of its inline
   namespace set and of the namespaces using-directives nominate (`unite_starts`, `searchAll_starts`,
@@ -295,10 +297,29 @@ theorem classifyAt_starts (log : Log) (p : Nat) (acc : List ClassId) (l : Lookup
     Starts (classifyAt log p acc l n) :=
   classifyQ_starts _ { scopes := [], access := acc, any := false, lookup := l } n c hl h
 
+/-- (S28) The hiding of [namespace.udecl]/11 keeps where the lookup set was found and its first declaration
+first (`Starts`), and only removes declarations. -/
+theorem hideFound_decl (env : Elab.Env) (f : Found) : (env.hideFound f).decl = f.decl := by
+  unfold Elab.Env.hideFound; dsimp only; split <;> rfl
+
+theorem hideFound_starts (env : Elab.Env) (f : Found) (h : Starts f) : Starts (env.hideFound f) := by
+  unfold Elab.Env.hideFound; dsimp only; split
+  · exact h
+  · rfl
+
+theorem hideFound_sub (env : Elab.Env) (f : Found) : ∀ i ∈ (env.hideFound f).decls, i ∈ f.decls := by
+  intro i hi
+  unfold Elab.Env.hideFound at hi
+  dsimp only at hi
+  split at hi
+  · exact hi
+  · exact (List.mem_filter.mp hi).1
+
 /-- Class member access binds the name to what the query answered (MODEL.md 14): the lookup set
 starts with the declaration the query found in some class, the entity the name denotes is the entity
 of a declaration of that set, and the class `decl` of the member is the one that entity says declares
-it, also when the search found it through a member using-declarator of another class (S27). -/
+it, also when the search found it through a member using-declarator of another class (S27); the set is
+the query's after [namespace.udecl]/11's hiding, whose declarations it found (S28). -/
 theorem lookupMember_bound (env : Elab.Env) (c : ClassId) (n : String) (mf : Elab.MemberFound)
     (h : env.lookupMember c n = some mf) :
     mf.found.decl.isSome ∧ Starts mf.found ∧
@@ -309,7 +330,8 @@ theorem lookupMember_bound (env : Elab.Env) (c : ClassId) (n : String) (mf : Ela
   simp only at h
   generalize hf : (if (classifyAt env.log env.point env.access (.own c) n).decl.isSome = true then
       classifyAt env.log env.point env.access (.own c) n
-    else classifyAt env.log env.point env.access (.member c) n) = f at h
+    else classifyAt env.log env.point env.access (.member c) n) = f0 at h
+  generalize hg : env.hideFound f0 = f at h
   cases hd : f.decl with
   | none => rw [hd] at h; simp at h
   | some x =>
@@ -317,7 +339,9 @@ theorem lookupMember_bound (env : Elab.Env) (c : ClassId) (n : String) (mf : Ela
     simp only [Option.map_some, Option.some.injEq] at h
     subst h
     refine ⟨by rw [hd]; rfl, ?_, ?_, ?_⟩
-    · have hs : f.decl.isSome = true := by rw [hd]; rfl
+    · have hs : f0.decl.isSome = true := by rw [← hideFound_decl env f0, hg, hd]; rfl
+      rw [← hg]
+      apply hideFound_starts
       split at hf
       · subst hf; exact classifyAt_starts _ _ _ _ n c (.inr rfl) hs
       · subst hf; exact classifyAt_starts _ _ _ _ n c (.inl rfl) hs
@@ -329,16 +353,81 @@ theorem lookupMember_bound (env : Elab.Env) (c : ClassId) (n : String) (mf : Ela
       simp only at hv
       simp only [hv, Option.bind_some, ho, Option.getD_some]
 
-/-- The candidates of a member call are the member functions whose declarations the lookup set
-holds ([over.match.funcs.general]/1): each has its event among them. -/
-theorem candidates_in_set (ms : List Elab.MethodInfo) (set : List Nat) :
-    ∀ m ∈ ms.filter (fun m => m.id.any set.contains), ∃ i, m.id = some i ∧ i ∈ set := by
-  intro m hm
-  rw [List.mem_filter] at hm
-  obtain ⟨-, h⟩ := hm
-  cases hid : m.id with
-  | none => rw [hid] at h; simp at h
-  | some i => rw [hid] at h; exact ⟨i, rfl, by simpa using h⟩
+/-- A list `mapM` gives in `Option` holds only results of its function on elements of the list. -/
+theorem mapM_some_mem {α β : Type} (f : α → Option β) :
+    ∀ (l : List α) (r : List β), l.mapM f = some r → ∀ y ∈ r, ∃ x ∈ l, f x = some y
+  | [], r, h => by
+    simp only [List.mapM_nil] at h
+    cases h
+    simp
+  | a :: l, r, h => by
+    rw [List.mapM_cons] at h
+    cases ha : f a with
+    | none => simp [ha] at h
+    | some b =>
+      cases hl : l.mapM f with
+      | none => simp [ha, hl] at h
+      | some bs =>
+        simp [ha, hl] at h
+        subst h
+        intro y hy
+        rcases List.mem_cons.mp hy with rfl | hy
+        · exact ⟨a, List.mem_cons_self .., ha⟩
+        · obtain ⟨x, hx, hfx⟩ := mapM_some_mem f l bs hl y hy
+          exact ⟨x, List.mem_cons_of_mem _ hx, hfx⟩
+
+/-- (S28) The candidates of a member call are the member functions whose declarations the lookup set
+holds after [namespace.udecl]/11's hiding ([over.match.funcs.general]/1), each the record the class that
+declares it (`Cand.cls`) holds for its declaration's event: what the complete class says of it, or the
+record bound at its point of declaration in a class being defined. A function a using-declarator names
+is so bound to its own record, the FunId of the named function (MODEL.md 3: no new one). -/
+theorem candidates_in_set (env : Elab.Env) (cls : ClassId) (set : List Nat)
+    (homes : List (ClassId × List (Nat × Access))) (cs : List Elab.Cand) (h : env.candidates cls set homes = some cs) :
+    ∀ c ∈ cs, ∃ i ∈ set, (∃ ci, env.cls? c.cls = some ci ∧ c.m ∈ ci.methods ∧ c.m.id = some i) ∨ (i, c.m) ∈ env.recs := by
+  intro c hc
+  unfold Elab.Env.candidates at h
+  simp only at h
+  generalize hset : env.hide homes set = set' at h
+  obtain ⟨r, hm, rfl⟩ := Option.map_eq_some_iff.mp h
+  · obtain ⟨y, hy, hcy⟩ := List.mem_flatten.mp hc
+    obtain ⟨o, -, ho⟩ := mapM_some_mem _ _ r hm y hy
+    try simp only at ho
+    cases hms : env.ofClass set' o with
+    | none => rw [hms] at ho; simp at ho
+    | some ms =>
+      rw [hms] at ho
+      simp only [Option.map_some, Option.some.injEq] at ho
+      subst ho
+      obtain ⟨m, hmm, rfl⟩ := List.mem_map.mp hcy
+      have hsub : ∀ i ∈ set', i ∈ set := by rw [← hset]; intro i hi; unfold Elab.Env.hide at hi; exact (List.mem_filter.mp hi).1
+      unfold Elab.Env.ofClass at hms
+      cases hci : env.cls? o with
+      | some ci =>
+        rw [hci] at hms
+        simp only [Option.some.injEq] at hms
+        subst hms
+        rw [List.mem_filter] at hmm
+        obtain ⟨hmm, hin⟩ := hmm
+        cases hid : m.id with
+        | none => rw [hid] at hin; simp at hin
+        | some i =>
+          rw [hid] at hin
+          refine ⟨i, hsub i (by simpa using hin), .inl ⟨ci, ?_, hmm, ?_⟩⟩
+          · simp [Elab.mkCand, hci]
+          · simp [Elab.mkCand, hid]
+      | none =>
+        rw [hci] at hms
+        simp only at hms
+        split at hms
+        · simp only [Option.some.injEq] at hms
+          subst hms
+          rw [List.mem_map] at hmm
+          obtain ⟨⟨i, r⟩, hp, rfl⟩ := hmm
+          rw [List.mem_filter] at hp
+          obtain ⟨hp, hs⟩ := hp
+          simp only [Bool.and_eq_true] at hs
+          exact ⟨i, hsub i (by simpa using hs.1), .inr (by simpa [Elab.mkCand] using List.mem_reverse.mp hp)⟩
+        · simp at hms
 
 /-- Tracked reuse of the lookups semantic analysis asks (MODEL.md 5): `classify_reuse` covers them.
 At a later point, whose log up to it is the earlier one with events `ext` appended, none of which
@@ -411,35 +500,6 @@ theorem records_checked (env : Elab.Env) (ms : List Elab.MethodInfo) (h : env.re
   unfold Elab.Env.recordsAre at h
   have := List.all_eq_true.mp h m hm
   simpa [hi] using this
-
-/-- The candidates of a call of a member function of a class being defined are records bound at
-their points of declaration whose events are in the lookup set ([over.match.funcs.general]/1,
-[class.member.lookup]/3). -/
-theorem candidates_defined_in_set (env : Elab.Env) (c : ClassId) (set : List Nat) (ms : List Elab.MethodInfo)
-    (hc : env.cls? c = none) (h : env.candidates c set = some ms) :
-    ∀ m ∈ ms, ∃ i, i ∈ set ∧ (i, m) ∈ env.recs := by
-  intro m hm
-  unfold Elab.Env.candidates at h
-  rw [hc] at h
-  simp only at h
-  split at h
-  · simp only [Option.some.injEq] at h
-    subst h
-    rw [List.mem_map] at hm
-    obtain ⟨⟨i, r⟩, hp, rfl⟩ := hm
-    rw [List.mem_filter] at hp
-    obtain ⟨hp, hs⟩ := hp
-    exact ⟨i, by simpa using hs, List.mem_reverse.mp hp⟩
-  · simp at h
-
-/-- For a complete class the candidates are what they were before S21: its member functions, as the
-complete class says of them, whose declarations are in the lookup set; so `candidates_in_set` holds
-of them. -/
-theorem candidates_complete (env : Elab.Env) (c : ClassId) (ci : Elab.ClassInfo) (set : List Nat)
-    (hc : env.cls? c = some ci) :
-    env.candidates c set = some (ci.methods.filter fun m => m.id.any set.contains) := by
-  unfold Elab.Env.candidates
-  rw [hc]
 
 /-! ### Namespaces (S24) -/
 

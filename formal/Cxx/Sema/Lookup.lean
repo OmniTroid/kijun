@@ -365,7 +365,9 @@ def memberUsingDuplicate (m : String) : String :=
 def memberUsingMixed : String :=
   "a member using-declarator naming a type beside a member of its name that is not one, or the reverse, is not in the reference yet"
 
-def memberUsingFunctionMessage : String := "a member using-declaration naming a member function is not in the reference yet"
+/-- [namespace.udecl]/14: the message for a using-declarator naming a declaration that is not accessible. -/
+def usingInaccessibleMessage (m : String) : String :=
+  s!"the using-declarator names '{m}', which is not accessible here ([namespace.udecl]/14, [class.access.general]/4)"
 
 /-! ### Lookup sets ([class.member.lookup]/2 to /5) -/
 
@@ -815,6 +817,28 @@ def memberAccessibleQ (cx : QCtx) (c : ClassId) (n : String) : Q Bool := do
     pure (accs.any fun (y, acc) => (viewOf recs cx.access cx.any).memberAccessible y acc 1000 c)
   | none => pure true
 
+/-- The declarations of the lookup set of `n` in class `c`, designated in `c`, that cannot be named here
+([class.access.base]/5), each as `memberAccessibleQ` judges the set's first: in each class where the set
+was found, with the access of the using-declarator of that class that names it, else of its own
+member-declaration ([class.access.general]/4). [namespace.udecl]/14 asks it of every declaration a member
+using-declarator names, which only semantic analysis knows, /11 leaving out the base member functions that
+correspond to a function of the class (`MemberUsing.inaccessible`). -/
+def inaccessibleQ (cx : QCtx) (c : ClassId) (n : String) : Q (List EventId) := do
+  let f ← classifyQ { cx with lookup := .member c } n
+  match f.decl with
+  | some x =>
+    let homes := if f.homes.isEmpty then [(x, [])] else f.homes
+    let recs ← readChains (c :: cx.access)
+    let v := viewOf recs cx.access cx.any
+    f.decls.filterM fun i => do
+      let accs ← homes.mapM fun (y, us) => do
+        let acc ← if f.injected then pure .pub else match us.lookup i with
+          | some a => pure a
+          | none => do pure ((((membersOf (← ask (.member y n))).find? (·.id == i)).map (·.access)).getD .pub)
+        pure (y, acc)
+      pure !(accs.any fun (y, acc) => v.memberAccessible y acc 1000 c)
+  | none => pure []
+
 /-! ### Completeness at a point (MODEL.md 2.3)
 
 A class or an enumeration is complete at a point once its completion precedes the point
@@ -1178,6 +1202,10 @@ def State.accessOf (st : State) (c : ClassId) : State :=
 /-- Whether member `n` of class `c`, designated in `c`, can be named here. -/
 def State.memberAccessible (st : State) (c : ClassId) (n : String) : Bool :=
   Query.run st.answer (memberAccessibleQ { scopes := st.scopes, access := st.access, any := st.any, lookup := .unqual } c n)
+
+/-- The declarations of the lookup set of `n` in class `c` that cannot be named here (`inaccessibleQ`). -/
+def State.inaccessible (st : State) (c : ClassId) (n : String) : List EventId :=
+  Query.run st.answer (inaccessibleQ { scopes := st.scopes, access := st.access, any := st.any, lookup := .unqual } c n)
 
 /-- The log in its text form, one event a line, in the order of commit, with each event's ID. -/
 def State.printLog (st : State) : String :=

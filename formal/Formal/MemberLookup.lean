@@ -20,7 +20,12 @@ import Formal.Binding
   events a class search reads, the members it finds are the class's own, as before S27, and the home of
   the lookup set is the class alone, every access the declared one; `membersOf_using_only` and
   `membersOf_using`: a member using-declarator contributes only the declaration it names
-  ([basic.lookup.general]/3), never itself. -/
+  ([basic.lookup.general]/3), never itself.
+- (S28) `hide_sub`, `hide_removed`, `hide_none`: [namespace.udecl]/11's hiding (`Elab.Env.hide`) only
+  removes declarations, each a member function a using-declarator of a class where the set was found
+  names that corresponds, as a member of that class, to one of the class's member functions in the set;
+  with no member using-declarator naming a member function it removes nothing, so the lookup sets and the
+  candidates are S27's. -/
 namespace MemberLookupProps
 open Cxx Cxx.Lookup Cxx.Query BindingProps
 
@@ -240,5 +245,61 @@ theorem membersOf_using_only (evs : Log) (m : Member) (hm : m ∈ membersOf evs)
     intro he; subst he
     exact ⟨p, hp, c, hq⟩
   | _ => simp
+
+/-! ### Member using-declarators naming member functions (S28) -/
+
+/-- [namespace.udecl]/11's hiding only removes declarations. -/
+theorem hide_sub (env : Elab.Env) (hs : List (ClassId × List (Nat × Access))) (ds : List Nat) :
+    ∀ i ∈ env.hide hs ds, i ∈ ds := by
+  intro i hi
+  unfold Elab.Env.hide at hi
+  exact (List.mem_filter.mp hi).1
+
+/-- With no member using-declarator of the lookup set's homes naming a member function, nothing is
+hidden: the sets, and so the candidates, are S27's. -/
+theorem hide_none (env : Elab.Env) (hs : List (ClassId × List (Nat × Access))) (ds : List Nat)
+    (h : ∀ x us, (x, us) ∈ hs → ∀ p ∈ us, env.methodOf p.1 = none) : env.hide hs ds = ds := by
+  unfold Elab.Env.hide
+  apply List.filter_eq_self.mpr
+  intro i _
+  simp only [Bool.not_eq_true']
+  apply List.any_eq_false.mpr
+  intro ⟨x, us⟩ hxu
+  simp only [Bool.and_eq_true, not_and]
+  intro hu
+  obtain ⟨p, hp, hpi⟩ := List.any_eq_true.mp hu
+  have hpi : p.1 = i := by simpa using hpi
+  rw [← hpi, h x us hxu p hp]
+  simp
+
+/-- A declaration the hiding leaves out is a member function a using-declarator of a home class `x`
+names, which corresponds, as a member of `x`, to a member function of `x` in the set: only base
+member functions hidden by /11 are removed. -/
+theorem hide_removed (env : Elab.Env) (hs : List (ClassId × List (Nat × Access))) (ds : List Nat) (i : Nat)
+    (hi : i ∈ ds) (hn : i ∉ env.hide hs ds) :
+    ∃ x us, (x, us) ∈ hs ∧ (∃ p ∈ us, p.1 = i) ∧ ∃ b, (env.methodOf i).map (·.2) = some b ∧
+      ∃ j ∈ ds, ∃ m, env.methodOf j = some (x, m) ∧ Elab.correspondsIn x b m = true := by
+  unfold Elab.Env.hide at hn
+  rw [List.mem_filter] at hn
+  simp only [hi, true_and, Bool.not_eq_true', Bool.not_eq_false] at hn
+  obtain ⟨⟨x, us⟩, hxu, hh⟩ := List.any_eq_true.mp hn
+  simp only [Bool.and_eq_true] at hh
+  obtain ⟨hu, hm⟩ := hh
+  obtain ⟨p, hp, hpi⟩ := List.any_eq_true.mp hu
+  refine ⟨x, us, hxu, ⟨p, hp, by simpa using hpi⟩, ?_⟩
+  cases hb : env.methodOf i with
+  | none => rw [hb] at hm; simp at hm
+  | some ob =>
+    rw [hb] at hm
+    simp only at hm
+    obtain ⟨j, hj, hjm⟩ := List.any_eq_true.mp hm
+    cases hmj : env.methodOf j with
+    | none => rw [hmj] at hjm; simp at hjm
+    | some om =>
+      rw [hmj] at hjm
+      simp only [Bool.and_eq_true, beq_iff_eq] at hjm
+      obtain ⟨hx, hc⟩ := hjm
+      refine ⟨ob.2, rfl, j, hj, om.2, ?_, hc⟩
+      rw [hmj, ← hx]
 
 end MemberLookupProps

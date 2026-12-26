@@ -409,6 +409,9 @@ struct MemberUsing {
   bool base = false;
   u32 line = 0;
   u32 place = 0, nplace = 0;
+  // the declarations found that cannot be named at its point, in `ids` ([namespace.udecl]/14, which
+  // semantic analysis applies to those it names, /11)
+  u32 inacFrom = 0, inacN = 0;
 };
 
 struct TopDecl {

@@ -42,7 +42,10 @@ enumerations, `Classes` and `Enums` in `Events.lean`), once for all of them:
   introduces no entity ([namespace.udecl]/2, note).
 - (S27) `declareMemberUsing_tables`: neither does a member using-declaration, which declares no member
   ([class.mem.general]/4): the parser's tables are unchanged (semantic analysis's checks of it declare no
-  function or variable). -/
+  function or variable). - (S28) `pastUsings_point`: moving analysis's point past member using-declarators changes nothing but
+  the point, no table, entity or record, so a member using-declarator naming a member function adds no
+  entry to any table and calls through it carry the named function's `FunId` (`candidates_in_set`).
+-/
 namespace EntitiesProps
 open Cxx Cxx.Lookup
 
@@ -516,5 +519,33 @@ theorem declareMemberUsing_tables (st : State) (c : ClassId) (a : Access) (m : S
   | cons x xs ih =>
     simp only [List.foldl_cons]
     exact ih (st.add (.memberUsing c a m x.2 x.1))
+
+/-- (S28) Moving analysis's point past member using-declarators (`Elab.Env.pastUsings`) changes nothing
+but the point: no entry of any table, no entity, no record (MODEL.md 3: a using-declaration introduces
+no entity). -/
+theorem past_point (env : Elab.Env) (i : Nat) : env.past i = { env with point := max env.point (i + 1) } := rfl
+
+theorem foldl_past (is : List Nat) : ∀ env : Elab.Env, ∃ p, is.foldl Elab.Env.past env = { env with point := p } := by
+  induction is with
+  | nil => intro env; exact ⟨env.point, rfl⟩
+  | cons i is ih =>
+    intro env
+    obtain ⟨p, hp⟩ := ih (env.past i)
+    refine ⟨p, ?_⟩
+    rw [List.foldl_cons, hp]
+    rfl
+
+theorem pastUsings_point (env : Elab.Env) (c : ClassId) (us : List MemberUsing) :
+    ∃ p, env.pastUsings c us = { env with point := p } := by
+  unfold Elab.Env.pastUsings
+  induction us generalizing env with
+  | nil => exact ⟨env.point, rfl⟩
+  | cons u us ih =>
+    simp only [List.foldl_cons]
+    obtain ⟨p, hp⟩ := foldl_past (env.usingEvents c u) env
+    obtain ⟨q, hq⟩ := ih (List.foldl Elab.Env.past env (env.usingEvents c u))
+    refine ⟨q, ?_⟩
+    rw [hq, hp]
+    try rfl
 
 end EntitiesProps

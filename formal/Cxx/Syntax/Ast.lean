@@ -370,8 +370,10 @@ of its member-declaration (/16), the events of the declarations it names (/1), w
 the name to in the class scope at its locus ([basic.scope.pdecl]/4), what the lookup for it found
 (`found`, whose ambiguity semantic analysis judges, [basic.lookup.general]/1), the class its
 nested-name-specifier names if it names a class, and whether that is a base class of the class (/3:
-otherwise it names only enumerators); its place in the member-specification (`MethodDef.place`). It
-declares no member ([class.mem.general]/4). -/
+otherwise it names only enumerators); its place in the member-specification (`MethodDef.place`); and the
+declarations found that cannot be named at its point (`Lookup.State.inaccessible`), of which
+[namespace.udecl]/14 forbids those it names: semantic analysis decides which, /11 leaving out base member
+functions that correspond to one of the class. It declares no member ([class.mem.general]/4). -/
 structure MemberUsing where
   name : String
   access : Access
@@ -381,6 +383,7 @@ structure MemberUsing where
   base : Bool := false
   line : Nat := 0
   place : Nat × Nat := (0, 0)
+  inaccessible : List Nat := []
   deriving Repr
 
 mutual

@@ -427,12 +427,14 @@ where
           if f.ambiguous then fail ts' (f.ambiguityMessage m) else
           if f.kind == .none then fail ts' s!"no member named '{m}' is declared in the class before this point ([class.qual]/1)" else
           if f.injected then fail ts' "a member using-declarator naming an injected-class-name is not in the reference yet" else
-          -- [namespace.udecl]/14: every declaration named shall be accessible
-          if !st.memberAccessible c m then
-            fail ts' s!"the using-declarator names '{m}', which is not accessible here ([namespace.udecl]/14, [class.access.general]/4)" else
           pure ({ f with named := f.decls.map (·, f.kind) }, some c, isBaseOf st cid c)
         | .ty _ => fail ts' "the nested-name-specifier of a using-declarator names a namespace, a class or an enumeration ([namespace.udecl]/1)"
         : Except Err (Found × Option Lookup.ClassId × Bool))
+      -- [namespace.udecl]/14: every declaration named shall be accessible; which are named, /11 leaving out
+      -- base member functions that correspond to one of the class, semantic analysis decides
+      let inaccessible := match cls with
+        | some c => (st.inaccessible c m).map (·.val)
+        | none => []
       if f.ambiguous then fail ts' (f.ambiguityMessage m) else
       if f.kind == .none then fail ts' s!"no declaration of '{m}' is found by the lookup for the using-declarator ([namespace.udecl]/1, [basic.lookup.general]/1)" else
       if f.kind.isNamespace then fail ts' s!"a using-declaration names the namespace '{m}', which it shall not ([namespace.udecl]/6)" else
@@ -455,7 +457,7 @@ where
       if named.any fun (i, k) => prior.via.any fun (j, k') => i != j && kindsConflict k k' == some true then
         fail ts' (Lookup.usingPairConflictMessage m) else
       let u : MemberUsing := { name := m, access := acc, named := named.map (·.1.val), found := refOf f, cls := cls,
-                               base := base, line := line, place := place }
+                               base := base, line := line, place := place, inaccessible := inaccessible }
       let st := st.declareMemberUsing cid acc m named
       if isPunct "," rest then go st fuel (u :: out) (rest.drop 1)
       else do

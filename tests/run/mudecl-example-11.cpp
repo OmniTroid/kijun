@@ -1,4 +1,4 @@
-// expect: not in the reference yet
+// expect: exit 0
 // [namespace.udecl]/11: the example without i and j (explicit object parameters) and D1, D2
 // (inheriting constructors): the set named by a using-declarator in D leaves out the base member
 // functions that correspond to a function declared in D

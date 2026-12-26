@@ -1066,7 +1066,8 @@ struct Sema {
   // the enumeration identify ([dcl.enum]/2: the enumerators of one enumeration have distinct names).
   // Mirrors Denot in Elab.lean.
   struct Denot {
-    enum K : u8 { Var, Fn, Enumr } k = Var;
+    // Mfn: a member function, which only a member using-declarator names beside the class's members
+    enum K : u8 { Var, Fn, Enumr, Mfn } k = Var;
     lookup::VarId var{};
     lookup::FunId fn{};
     const Vec<TypeId>* params = nullptr;
@@ -1074,7 +1075,7 @@ struct Sema {
     static Denot ofVar(lookup::VarId v) { Denot d; d.var = v; return d; }
     static Denot ofFn(lookup::FunId f, const Vec<TypeId>* ps) { Denot d; d.k = Fn; d.fn = f; d.params = ps; return d; }
     static Denot ofEnumr(TypeId t) { Denot d; d.k = Enumr; d.ty = t; return d; }
-    bool isFn() const { return k == Fn; }
+    bool isFn() const { return k == Fn || k == Mfn; }
     // [basic.scope.scope]/6: whether two declarations of one name potentially conflict: they
     // correspond (/4: two functions only when they have the same parameter-type-list) and denote
     // different entities (Denot.conflicts).
@@ -1086,6 +1087,10 @@ struct Sema {
       }
       if (k == Var && o.k == Var) return var != o.var || var.v == NONE || o.var.v == NONE;
       if (k == Enumr && o.k == Enumr) return ty != o.ty;
+      // a base member function a member using-declarator of `C` names and a member function of `C` do
+      // not correspond, or the using-declarator does not name it ([namespace.udecl]/11); two such are
+      // both functions (/10)
+      if (k == Mfn && o.k == Mfn) return false;
       return true;
     }
     // Whether two declarations denote one entity: one variable or one enumerator (Denot.same).
@@ -1100,6 +1105,11 @@ struct Sema {
   bool denot(u32 i, Denot& out) const {
     if (const VarInfo* v = entity(i)) {
       if (v->isType) return false;
+      if (v->method) {
+        out = Denot{};
+        out.k = Denot::Mfn;
+        return true;
+      }
       out = v->isEnumerator ? Denot::ofEnumr(v->ty) : Denot::ofVar(v->var);
       return true;
     }
@@ -1393,6 +1403,120 @@ struct Sema {
       if (memberOk(homeOpts[from + i].cls, homeOpts[from + i].acc, nc, obj)) return true;
     return false;
   }
+  // The record of the member function whose member-declaration is the event `i`, with the class that
+  // declares it (its entity's owner): what its complete class says of it, or in the definition of a
+  // class being defined its record bound at its point of declaration (Env.methodOf in Elab.lean).
+  const MethodInfo* methodOf(u32 i, ClassId& owner) const {
+    const VarInfo* v = entity(i);
+    if (!v || !v->method || v->owner.v == NONE) return nullptr;
+    owner = v->owner;
+    if (const ClassInfo* ci = classInfo(v->owner))
+      for (u32 k = 0; k < ci->mN; k++)
+        if (methodInfos[ci->mFrom + k].id == i) return &methodInfos[ci->mFrom + k];
+    for (u32 j = 0; j < recs.n; j++)
+      if (recs[j].id == i) return &recs[j];
+    return nullptr;
+  }
+  // [basic.scope.scope]/3, /4: whether the member functions `b` and `m`, considered as members of one
+  // class, correspond (correspondsIn in Elab.lean).
+  bool correspondsIn(const MethodInfo& b, const MethodInfo& m) const {
+    if (!(b.name == m.name) || b.paramsN != m.paramsN) return false;
+    for (u32 i = 0; i < b.paramsN; i++)
+      if (methodParams[b.paramsFrom + i] != methodParams[m.paramsFrom + i]) return false;
+    return b.isStatic || m.isStatic || lookup::objectCorresponds(b.c, m.c, b.rq, m.rq);
+  }
+  // [namespace.udecl]/11: whether the declaration `i` of the lookup set `set`, found in the classes of
+  // the `hn` homes `h`, is a base member function a using-declarator of a home class `x` names that,
+  // considered as a member of `x`, corresponds to a function `x` declares in the set (Env.hide).
+  template <class H>
+  bool hidden(const H* h, u32 hn, const u32* set, u32 setN, u32 i) const {
+    ClassId bo;
+    const MethodInfo* b = methodOf(i, bo);
+    if (!b) return false;
+    for (u32 k = 0; k < hn; k++) {
+      if (idOf(h[k]) != NONE) continue;
+      bool named = false;
+      for (u32 j = k + 1; j < hn && idOf(h[j]) != NONE; j++) named |= idOf(h[j]) == i;
+      if (!named) continue;
+      for (u32 j = 0; j < setN; j++) {
+        ClassId o;
+        const MethodInfo* m = methodOf(set[j], o);
+        if (m && o == h[k].cls && correspondsIn(*b, *m)) return true;
+      }
+    }
+    return false;
+  }
+  // A candidate function of a call of a member function (Cand in Elab.lean): its record, the class of
+  // which it is a direct member, the class of its implicit object parameter ([over.match.funcs.general]/4,
+  // [namespace.udecl]/12), whether a using-declarator named it, and as which members access control sees
+  // it (homeOpts).
+  struct Cand {
+    MethodInfo m;
+    ClassId cls, obj;
+    bool via = false;
+    u32 homesFrom = 0, homesN = 0;
+  };
+  // The candidate functions of a call of a member function whose lookup set holds the declarations
+  // `set`, found in the classes of the homes `h` ([over.call.func]/2, /3, [over.match.funcs.general]/1):
+  // the member functions of the set after /11's hiding, of each class that declares one, in declaration
+  // order, those of a complete class as it says of them, those of a class being defined the records
+  // bound at their points of declaration ([expr.ref]/5, [class.member.lookup]/3); those a
+  // using-declarator of a class names as members of that class (/12). With no function in the set, those
+  // of class `cls`, none. False if a class is neither (Env.candidates in Elab.lean).
+  template <class H>
+  bool candidates(ClassId cls, const u32* set0, u32 setN0, const H* h, u32 hn, Vec<Cand>& cs) {
+    Vec<u32> set;
+    Vec<ClassId> owners;
+    auto done = [&](bool r) {
+      free(set.p);
+      free(owners.p);
+      return r;
+    };
+    for (u32 i = 0; i < setN0; i++)
+      if (!hidden(h, hn, set0, setN0, set0[i])) set.push(set0[i]);
+    auto in = [&](u32 id) {
+      for (u32 i = 0; i < set.n; i++)
+        if (set[i] == id) return true;
+      return false;
+    };
+    for (u32 i = 0; i < set.n; i++) {
+      ClassId o;
+      if (!methodOf(set[i], o)) continue;
+      bool seen = false;
+      for (u32 k = 0; k < owners.n; k++) seen |= owners[k] == o;
+      if (!seen) owners.push(o);
+    }
+    if (owners.n == 0) owners.push(cls);
+    auto add = [&](const MethodInfo& m, ClassId c) {
+      Cand k{m, c, c, false, 0, 0};
+      for (u32 a = 0; a < hn && !k.via; a++) {
+        if (idOf(h[a]) != NONE) continue;
+        for (u32 j = a + 1; j < hn && idOf(h[j]) != NONE; j++)
+          if (idOf(h[j]) == m.id) {
+            k.via = true;
+            if (!m.isStatic) k.obj = h[a].cls;
+            break;
+          }
+      }
+      homesOf(h, hn, m.id, c, m.access, k.homesFrom, k.homesN);
+      cs.push(k);
+    };
+    for (u32 o = 0; o < owners.n; o++) {
+      ClassId c = owners[o];
+      if (const ClassInfo* ci = classById(c)) {
+        for (u32 k = 0; k < ci->mN; k++)
+          if (in(methodInfos[ci->mFrom + k].id)) add(methodInfos[ci->mFrom + k], c);
+      } else if (beingDefined(c)) {
+        for (u32 j = 0; j < recs.n; j++) {
+          ClassId ro;
+          if (in(recs[j].id) && methodOf(recs[j].id, ro) && ro == c) add(recs[j], c);
+        }
+      } else {
+        return done(false);
+      }
+    }
+    return done(true);
+  }
   struct MemberFound {
     lookup::Found f;
     // the class of which the member is a direct member: its entity's owner, also when a member
@@ -1427,6 +1551,18 @@ struct Sema {
     out.setFrom = foundIds.n;
     lk->lookupSet(f, n, foundIds);
     out.setN = foundIds.n - out.setFrom;
+    // [namespace.udecl]/11: the set a using-declarator names leaves out the base member functions that
+    // correspond to a function of its class
+    if (f.homesN > 0) {
+      Vec<u32> kept;
+      for (u32 i = 0; i < out.setN; i++)
+        if (!hidden(&f.home(0), f.homesN, foundIds.p + out.setFrom, out.setN, foundIds[out.setFrom + i]))
+          kept.push(foundIds[out.setFrom + i]);
+      for (u32 i = 0; i < kept.n; i++) foundIds[out.setFrom + i] = kept[i];
+      foundIds.n = out.setFrom + kept.n;
+      out.setN = kept.n;
+      free(kept.p);
+    }
     u32 entId = NONE;
     for (u32 i = 0; i < out.setN; i++)
       if (const VarInfo* v = entity(foundIds[out.setFrom + i])) {
@@ -1451,6 +1587,13 @@ struct Sema {
   // immediately after the class-specifier of `c` (/3); the log already holds the definition of `c`
   // and its completion, so it is diagnosed. `found` is false if nothing is found. Mirrors
   // Env.memberLookup.
+  bool differsErr(Str n) {
+    char buf[400];
+    snprintf(buf, sizeof buf,
+             "'%.*s' found in the class here is not what the complete class finds; the program is ill-formed, no diagnostic required ([class.member.lookup]/6)",
+             (int)n.n, n.p);
+    return err(buf);
+  }
   bool memberLookup(ClassId c, Str n, MemberFound& out, bool& found) {
     found = lookupMember(c, n, out);
     if (!found) {
@@ -1463,7 +1606,7 @@ struct Sema {
           lookup::Found a = lk->classifyAt(point, access.p, access.n, lookup::Lookup::Member, n, c);
           lookup::Found b = lk->classifyAt(done.v + 1, access.p, access.n, lookup::Lookup::Member, n, c);
           if (!(a == b) && (a.ambiguous || b.ambiguous))
-            return err("the name found in the class here is not what the complete class finds; the program is ill-formed, no diagnostic required ([class.member.lookup]/6)");
+            return differsErr(n);
         }
       }
       if (here) {
@@ -1483,7 +1626,7 @@ struct Sema {
     for (u32 i = 0; same && i < out.setN; i++) same = foundIds[whole.setFrom + i] == foundIds[out.setFrom + i];
     point = saved;
     if (!same)
-      return err("the name found in the class here is not what the complete class finds; the program is ill-formed, no diagnostic required ([class.member.lookup]/6)");
+      return differsErr(n);
     return true;
   }
   // The message for a member the search from the point does not find: in a class being defined, only
@@ -1760,27 +1903,6 @@ struct Sema {
       for (u32 i = 0; i < m.paramsN; i++)
         if (methodParams[r->paramsFrom + i] != methodParams[m.paramsFrom + i]) return false;
     }
-    return true;
-  }
-  // The candidate functions of a call of a member function of class `cls` whose lookup set holds the
-  // declarations `set` ([over.call.func]/2, /3, [over.match.funcs.general]/1), in declaration order:
-  // those of a complete class as it says of them, those of a class being defined the records bound at
-  // their points of declaration ([expr.ref]/5, [class.member.lookup]/3). False if the class is
-  // neither (Env.candidates in Elab.lean).
-  bool candidates(ClassId cls, const u32* set, u32 setN, Vec<MethodInfo>& ms) const {
-    auto in = [&](u32 id) {
-      for (u32 i = 0; i < setN; i++)
-        if (set[i] == id) return true;
-      return false;
-    };
-    if (const ClassInfo* ci = classById(cls)) {
-      for (u32 k = 0; k < ci->mN; k++)
-        if (in(methodInfos[ci->mFrom + k].id)) ms.push(methodInfos[ci->mFrom + k]);
-      return true;
-    }
-    if (!beingDefined(cls)) return false;
-    for (u32 i = 0; i < recs.n; i++)
-      if (in(recs[i].id)) ms.push(recs[i]);
     return true;
   }
   // Whether the entities of the members of class `d` bound to the events that declare them are what
@@ -3456,17 +3578,23 @@ struct Sema {
   }
 
   // [over.call.func]/2, /3: overload resolution among the candidates `ms` (candidates), the member
-  // functions of class `cls` whose declarations are in the lookup set ([class.member.lookup]) of the
-  // name in the designating class `desig` ([over.match.funcs.general]/1), for the arguments and
-  // the implied object argument `obj`, an expression of class `oc` (null: a contrived object).
-  // `pre`: the object expression of a member access, evaluated also for a static member function
-  // ([class.static.general]/1). Frees `ms`. Mirrors memberCall in Elab.lean.
-  bool memberCall(ClassId cls, Vec<MethodInfo>& ms, ClassId desig, const R* obj, ClassId oc, bool pre, bool qualified,
+  // functions of the lookup set ([class.member.lookup]) of the name in the designating class `desig`
+  // ([over.match.funcs.general]/1), for the arguments and the implied object argument `obj`, an
+  // expression of class `oc` (null: a contrived object). `pre`: the object expression of a member
+  // access, evaluated also for a static member function ([class.static.general]/1). Frees `ms`.
+  // Mirrors memberCall in Elab.lean.
+  bool memberCall(Vec<Cand>& ms, Str n, ClassId desig, const R* obj, ClassId oc, bool pre, bool qualified,
                   u32 argsFrom, u32 argsN, R& out) {
     Vec<R> rs;
     Vec<u32> ks;
     Vec<overload::Ics> icss;
     Vec<u32> vs;
+    // the reference's messages, which name the function
+    char nm[512];
+    auto named = [&](const char* pre, const char* post) {
+      snprintf(nm, sizeof nm, "%s%.*s%s", pre, (int)n.n, n.p, post);
+      return err(nm);
+    };
     auto done = [&](bool r) {
       free(ms.p);
       free(rs.p);
@@ -3475,7 +3603,7 @@ struct Sema {
       free(vs.p);
       return r;
     };
-    if (ms.n == 0) return done(err("the member is not a function"));
+    if (ms.n == 0) return done(named("the member '", "' is not a function"));
     for (u32 i = 0; i < argsN; i++) {
       R r{};
       u32 a = ast.args[argsFrom + i];
@@ -3483,25 +3611,25 @@ struct Sema {
       rs.push(r);
     }
     // [over.match.funcs.general]/4: the implicit object parameter of a static member function, and
-    // the contrived object argument, match any object ([over.best.ics.general]/8)
-    overload::Ics anyObj;
-    anyObj.s.src = types.classT(cls);
-    anyObj.s.anyObject = true;
-    auto objIcs = [&](const MethodInfo& m, overload::Ics& o) {
-      if (m.isStatic || !obj) {
-        o = anyObj;
+    // the contrived object argument, match any object ([over.best.ics.general]/8); [namespace.udecl]/12:
+    // that of a function a using-declarator of a derived class names refers to that class (Cand.obj)
+    auto objIcs = [&](const Cand& c, overload::Ics& o) {
+      if (c.m.isStatic || !obj) {
+        o = overload::Ics{};
+        o.s.src = types.classT(c.obj);
+        o.s.anyObject = true;
         return true;
       }
-      return icsObject(cls, m.c, m.rq, *obj, o);
+      return icsObject(c.obj, c.m.c, c.m.rq, *obj, o);
     };
     // [over.match.viable]/2: as many parameters as arguments (no default arguments for member
     // functions in the subset); /4: an implicit conversion sequence for each argument
     for (u32 k = 0; k < ms.n; k++) {
-      const MethodInfo m = ms[k];
+      const MethodInfo m = ms[k].m;
       if (m.paramsN != argsN) continue;
       u32 from = icss.n;
       overload::Ics o;
-      bool viable = objIcs(m, o);
+      bool viable = objIcs(ms[k], o);
       icss.push(o);
       for (u32 i = 0; i < argsN; i++) {
         TypeId pt = methodParams[m.paramsFrom + i];
@@ -3519,36 +3647,42 @@ struct Sema {
       else icss.n = from;
     }
     Choice ch = choose(ks, icss, argsN + 1);
-    if (ch.kind == Choice::Ambiguous) return done(err("the call is ambiguous"));   // [over.match.best.general]/3
+    if (ch.kind == Choice::Ambiguous) return done(named("the call of '", "' is ambiguous"));   // [over.match.best.general]/3
     if (ch.kind == Choice::None) {
-      if (ms.n > 1) return done(err("no member function of the name is viable for the arguments"));   // [over.match.viable]
-      const MethodInfo m = ms[0];
-      if (argsN != m.paramsN) return done(err("wrong number of arguments"));
+      if (ms.n > 1) return done(named("no member function '", "' is viable for the arguments"));   // [over.match.viable]
+      const MethodInfo m = ms[0].m;
+      if (argsN != m.paramsN) {
+        snprintf(nm, sizeof nm, "'%.*s' takes %u argument(s), %u given", (int)n.n, n.p, m.paramsN, argsN);
+        return done(err(nm));
+      }
       overload::Ics o;
-      if (!objIcs(m, o)) {
+      if (!objIcs(ms[0], o)) {
         // [dcl.init.ref]/4, [conv.ptr]/3: an object of a class not complete here, in its definition,
         // does not convert to its base class
-        if (isClass(obj->ty) && types[obj->ty].cls != cls && !classById(types[obj->ty].cls))
-          return done(err("the object expression does not convert to the base class that declares the member function, its class being incomplete here"));
-        if (obj->c && !m.c) return done(err("a non-const member function is called for a const object"));
-        return done(err("the ref-qualifier of the member function does not admit this object expression"));
+        if (isClass(obj->ty) && types[obj->ty].cls != ms[0].obj && !classById(types[obj->ty].cls))
+          return done(named("the object expression of '", "' does not convert to the base class that declares it, its class being incomplete here"));
+        if (obj->c && !m.c) return done(named("the non-const member function '", "' is called for a const object"));
+        return done(named("the ref-qualifier of '", "' does not admit this object expression"));
       }
       // the conversion of an argument says why the one candidate is not viable
       for (u32 i = 0; i < argsN; i++) {
         u32 v;
         if (!arg(methodParams[m.paramsFrom + i], ast.args[argsFrom + i], v)) return done(false);
       }
-      return done(err("no implicit conversion sequence converts the arguments"));
+      return done(named("no implicit conversion sequence converts the arguments of '", "'"));
     }
-    const MethodInfo m = ms[ch.k];
-    // the access of the selected function ([class.access.general]/4, [class.access.base]/5, /6)
-    if (!memberOk(cls, m.access, desig, m.isStatic || !obj ? ClassId{} : oc)) return done(err("the member is private or protected"));
-    if (m.deleted) return done(err("the member function is deleted"));   // [dcl.fct.def.delete]/2
+    const Cand sel = ms[ch.k];
+    const MethodInfo m = sel.m;
+    ClassId cls = sel.cls;
+    // the access of the selected function ([class.access.general]/4, [class.access.base]/5, /6),
+    // applied to the using-declarator if one named it
+    if (!memberOkIn(sel.homesFrom, sel.homesN, desig, m.isStatic || !obj ? ClassId{} : oc)) return done(named("'", "' is a private or protected member"));
+    if (m.deleted) return done(named("the member function '", "' is deleted"));   // [dcl.fct.def.delete]/2
     // [expr.call]/15: a prvalue result has a complete type
-    if (isClass(m.ret) && !complete(m.ret)) return done(err("the function returns an incomplete class type"));
+    if (isClass(m.ret) && !complete(m.ret)) return done(named("'", "' returns an incomplete class type"));
     // [expr.call]/7: no parameter of abstract class type; [basic.lval]/9: nor a prvalue result
     for (u32 i = 0; i < m.paramsN; i++)
-      if (isAbstract(methodParams[m.paramsFrom + i])) return done(err("a function is called with a parameter of abstract class type"));
+      if (isAbstract(methodParams[m.paramsFrom + i])) return done(named("'", "' is called with a parameter of abstract class type"));
     if (!prvalueOk(m.ret)) return done(false);
     auto result = [&](u32 call) {
       out = R{call, m.ret, false, false, false};
@@ -3575,7 +3709,7 @@ struct Sema {
       return done(true);
     }
     // [over.call.func]/3: a non-static member function selected for a contrived object
-    if (!obj) return done(err("a member function is called without an object"));   // [expr.prim.id.general]/4
+    if (!obj) return done(named("the member function '", "' is called without an object"));   // [expr.prim.id.general]/4
     // [expr.call]/7: the implicit object parameter is initialized with the object expression, a
     // glvalue, a prvalue being materialized, converted to the class of the member function;
     // [over.match.funcs.general]/5: an rvalue binds to it even for a function that is not const
@@ -3588,8 +3722,18 @@ struct Sema {
     // [class.access.base]/6, [expr.ref]/9: through the designating class, an unambiguous base of the
     // object's class, to the member function's class, an unambiguous base of it
     BasePath p1, p2;
-    if (!pathOf(oc, desig, p1)) return done(err("the class the member is named in is an ambiguous base class of the object's class"));
-    if (!pathOf(desig, cls, p2)) return done(err("the member is a member of an ambiguous base class of the class it is named in"));
+    if (!pathOf(oc, desig, p1)) return done(named("the class '", "' is named in is an ambiguous base class of the object's class"));
+    // [namespace.udecl]/15: a using-declarator designates a base class member, not a subobject
+    if (!pathOf(desig, cls, p2)) {
+      if (sel.via) {
+        char msg[400];
+        snprintf(msg, sizeof msg,
+                 "'%.*s' is selected through a using-declarator, which designates a base class member and not a subobject, and its class is an ambiguous base class of the class it is named in ([expr.ref]/9, [namespace.udecl]/15)",
+                 (int)n.n, n.p);
+        return done(err(msg));
+      }
+      return done(named("'", "' is a member of an ambiguous base class of the class it is named in"));
+    }
     oe = toBase(desig, p2, toBase(oc, p1, oe));
     if (!args()) return done(false);
     u32 e = un(TK::MCall, oe);
@@ -3623,12 +3767,13 @@ struct Sema {
     bool found;
     if (!memberLookup(desig, n, mf, found)) return false;
     if (!found) return err(noMember(desig));
-    Vec<MethodInfo> ms;
-    if (!candidates(mf.decl, foundIds.p + mf.setFrom, mf.setN, ms)) {
+    Vec<Cand> ms;
+    if (!candidates(mf.decl, foundIds.p + mf.setFrom, mf.setN, mf.f.homesN ? &mf.f.home(0) : (const lookup::HomeRec*)nullptr,
+                    mf.f.homesN, ms)) {
       free(ms.p);
       return err("no member of that name");
     }
-    return memberCall(mf.decl, ms, desig, &obj, id, true, qualified, argsFrom, argsN, out);
+    return memberCall(ms, n, desig, &obj, id, true, qualified, argsFrom, argsN, out);
   }
 
   // An expression ([expr]). A prvalue of class type, where it is evaluated, initializes an object
@@ -4226,6 +4371,12 @@ struct Sema {
         ClassId mcls, mdesig;
         const u32* mset = nullptr;
         u32 msetN = 0;
+        // where the lookup set was found (Ref.homes, Found.homes)
+        const RefHome* rhomes = nullptr;
+        u32 rhomesN = 0;
+        MemberFound mf;
+        bool fromFound = false;
+        Str mname = f.kind == EKind::Ident ? f.op : f.member;
         if (f.kind == EKind::Ident) {
           VarInfo v;
           if (bound(f.ref, v) && v.method) {
@@ -4233,20 +4384,21 @@ struct Sema {
             mdesig = v.viaCls.v != NONE ? v.viaCls : mcls;
             mset = ast.ids.p + ast.refs[f.ref].from;
             msetN = ast.refs[f.ref].n;
+            rhomes = ast.refs[f.ref].homesN ? &ast.homes[ast.refs[f.ref].homesFrom] : nullptr;
+            rhomesN = ast.refs[f.ref].homesN;
           }
         } else if (f.kind == EKind::MemberName && clsOf(f.ty)) {
-          MemberFound mf;
           if (lookupMember(types[f.ty].cls, f.member, mf) && mf.method()) {
             mcls = mf.decl;
             mdesig = types[f.ty].cls;
             mset = foundIds.p + mf.setFrom;
             msetN = mf.setN;
+            fromFound = true;
           }
         } else if (f.kind == EKind::MemberName && beingDefined(types[f.ty].cls)) {
           // `C::f()` in the definition of `C` ([expr.ref]/5): the search from the point finds the
           // members declared before it ([class.member.lookup]/3), and one whose result differs from
           // the complete class's is diagnosed (/6, memberLookup)
-          MemberFound mf;
           bool found;
           if (!memberLookup(types[f.ty].cls, f.member, mf, found)) return false;
           if (!found) return err(noMember(types[f.ty].cls));
@@ -4255,11 +4407,14 @@ struct Sema {
             mdesig = types[f.ty].cls;
             mset = foundIds.p + mf.setFrom;
             msetN = mf.setN;
+            fromFound = true;
           }
         }
         if (mcls.v != NONE) {
-          Vec<MethodInfo> ms;
-          if (!candidates(mcls, mset, msetN, ms)) {
+          Vec<Cand> ms;
+          bool ok = fromFound ? candidates(mcls, mset, msetN, mf.f.homesN ? &mf.f.home(0) : (const lookup::HomeRec*)nullptr, mf.f.homesN, ms)
+                              : candidates(mcls, mset, msetN, rhomes, rhomesN, ms);
+          if (!ok) {
             free(ms.p);
             return err(incompleteAccess());  // [expr.ref]/5
           }
@@ -4268,9 +4423,9 @@ struct Sema {
           // outside a complete-class context there is no `this`, [expr.prim.this]/4, /6)
           if (hasThis && reaches(thisCls, mdesig)) {
             R self = thisObject();
-            return memberCall(mcls, ms, mdesig, &self, thisCls, false, f.kind == EKind::MemberName, x.argsFrom, x.argsN, out);
+            return memberCall(ms, mname, mdesig, &self, thisCls, false, f.kind == EKind::MemberName, x.argsFrom, x.argsN, out);
           }
-          return memberCall(mcls, ms, mdesig, nullptr, ClassId{}, false, f.kind == EKind::MemberName, x.argsFrom, x.argsN, out);
+          return memberCall(ms, mname, mdesig, nullptr, ClassId{}, false, f.kind == EKind::MemberName, x.argsFrom, x.argsN, out);
         }
         if (f.kind == EKind::Member) {
           R obj;
@@ -4960,6 +5115,21 @@ struct Sema {
   // A non-static data member or an unnamed bit-field, for layout (Field in Types.lean): its
   // width if it is a bit-field, else NONE.
   struct Field { TypeId ty; u32 width; bool named; };
+  // The point advanced past the events of the member using-declarator `u` of class `c`, one `memberUsing`
+  // event for each declaration it names: analysis has reached its locus ([basic.scope.pdecl]/4), so a
+  // search from there finds it ([class.member.lookup]/3; Env.pastUsings in Elab.lean).
+  void pastUsing(ClassId c, const MemberUsing& u) {
+    if (!lk) return;
+    for (u32 i = 0; i < lk->log.size(); i++) {
+      const lookup::Event& e = lk->log.v[i];
+      if (e.tag != lookup::EventKind::MemberUsing || e.cls != c || !(e.name == u.name)) continue;
+      for (u32 j = 0; j < u.namedN; j++)
+        if (ast.ids[u.namedFrom + j] == e.target.v) {
+          past(i);
+          break;
+        }
+    }
+  }
   bool elabItems(const ClassDef& d, Vec<StaticInfo>& sts, Vec<EnumMember>& ens, Vec<Field>& fields, u32 fuel) {
     u32 savedScope = scope, savedAccess = access.n;
     lookup::VarId savedIncomplete = incomplete;
@@ -4969,9 +5139,13 @@ struct Sema {
     bool good = true;
     // the member functions declared before the next item, after `k` data members and `n` nested
     // definitions (MethodDef.place), at their points of declaration ([basic.scope.pdecl]/1)
+    // and the member using-declarators before it at their loci (/4)
+    u32 uj = 0;
     auto reach = [&](u32 k, u32 n) {
       while (fi < d.methodsN && ast.methods[d.methodsFrom + fi].place <= k && ast.methods[d.methodsFrom + fi].nplace <= n)
         declareMethod(d, ast.methods[d.methodsFrom + fi++]);
+      while (uj < d.usingsN && ast.memberUsings[d.usingsFrom + uj].place <= k && ast.memberUsings[d.usingsFrom + uj].nplace <= n)
+        pastUsing(d.id, ast.memberUsings[d.usingsFrom + uj++]);
     };
     for (u32 k = 0; good; k++) {
       while (good && ni < d.nestedN && ast.nested[d.nestedFrom + ni].pos <= k) {
@@ -5198,20 +5372,37 @@ struct Sema {
     for (u32 ui = 0; ui < d.usingsN; ui++) {
       const MemberUsing& u = ast.memberUsings[d.usingsFrom + ui];
       line = u.line;
+      char m[400];
+      // /14: every declaration it names is accessible at its point; /11: it does not name the base
+      // member functions that, considered as members of the class, correspond to a function the class
+      // declares
+      for (u32 i = 0; i < u.inacN; i++) {
+        ClassId bo;
+        const MethodInfo* b = methodOf(ast.ids[u.inacFrom + i], bo);
+        bool hide = false;
+        for (u32 k = 0; b && k < d.methodsN && !hide; k++) {
+          const MethodDef& md = ast.methods[d.methodsFrom + k];
+          if (md.ctor || md.dtor || !(md.name == b->name) || md.paramsN != b->paramsN) continue;
+          bool same = true;
+          for (u32 p = 0; same && p < md.paramsN; p++) same = ast.params[md.paramsFrom + p].ty == methodParams[b->paramsFrom + p];
+          hide = same && (md.isStatic || b->isStatic || lookup::objectCorresponds(md.c, b->c, md.rq, b->rq));
+        }
+        if (!hide) {
+          lookup::usingInaccessibleMessage(m, sizeof m, u.name);
+          return err(m);
+        }
+      }
       if (ambiguousRef(u.found)) return ambiguousRefErr(u.name);
-      bool notEnum = false, method = false;
+      bool notEnum = false;
       for (u32 i = 0; i < u.namedN; i++) {
         const VarInfo* v = entity(ast.ids[u.namedFrom + i]);
         notEnum |= !v || !v->isEnumerator;
-        method |= v && v->method;
       }
-      char m[400];
       // /3: through a nested-name-specifier that names no base class, only enumerators
       if (!u.base && notEnum) {
         lookup::memberUsingNotBase(m, sizeof m, u.name);
         return err(m);
       }
-      if (method) return err(lookup::memberUsingFunctionMessage());
     }
     line = d.line;
     // the members in declaration order, with the nested classes and enumerations among them

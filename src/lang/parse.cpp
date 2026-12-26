@@ -648,12 +648,6 @@ struct Parser {
           return fail(m);
         }
         if (f.injected) return fail("a member using-declarator naming an injected-class-name is not in the reference yet");
-        // [namespace.udecl]/14: every declaration named shall be accessible
-        if (!memberAccessible(c, name)) {
-          snprintf(m, sizeof m, "the using-declarator names '%.*s', which is not accessible here ([namespace.udecl]/14, [class.access.general]/4)",
-                   (int)name.n, name.p);
-          return fail(m);
-        }
         cls = c;
         base = lk.isBaseOf(cid, c);
       } else {
@@ -722,6 +716,16 @@ struct Parser {
       u.namedFrom = ast.ids.n;
       for (u32 i = 0; i < named.n; i++) ast.ids.push(named[i].id.v);
       u.namedN = named.n;
+      // [namespace.udecl]/14: every declaration named shall be accessible; which are named, /11 leaving
+      // out base member functions that correspond to one of the class, semantic analysis decides
+      if (cls.v != NONE) {
+        Vec<u32> bad;
+        lk.inaccessible(cls, name, bad);
+        u.inacFrom = ast.ids.n;
+        for (u32 i = 0; i < bad.n; i++) ast.ids.push(bad[i]);
+        u.inacN = bad.n;
+        free(bad.p);
+      }
       u.found = refOf(f, name);
       u.cls = cls;
       u.base = base;

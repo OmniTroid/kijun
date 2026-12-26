@@ -1,4 +1,4 @@
-// expect: not in the reference yet
+// expect: exit 0
 // [class.virtual]/2: a using-declaration declares no member function, so it overrides nothing: c.f()
 // calls the final overrider B::f, c.C::f() calls A::f
 struct A { virtual int f() { return 1; } };

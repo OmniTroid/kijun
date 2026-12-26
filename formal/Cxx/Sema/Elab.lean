@@ -1046,12 +1046,14 @@ inductive Denot where
   | var (v : Option VarId)
   | fn (f : Lookup.FunId) (params : List Ty)
   | enumr (ty : Ty)
+  /-- A member function, which only a member using-declarator names beside the class's members. -/
+  | mfn
 
 /-- What the declaration with event `i` denotes, if it is a variable, a function that is not a member or
 an enumerator. -/
 def Env.denot (env : Env) (i : Nat) : Option Denot :=
   match env.entity i with
-  | some v => if v.isType then none else match v.enumerator with
+  | some v => if v.isType then none else if v.method then some .mfn else match v.enumerator with
     | some _ => some (.enumr v.ty)
     | none => some (.var v.var)
   | none => (env.funs.find? fun (_, s) => s.ids.contains i).map fun (_, s) => .fn s.fn s.params
@@ -1060,12 +1062,18 @@ def Env.denot (env : Env) (i : Nat) : Option Denot :=
 (/4: two functions only when they have the same parameter-type-list) and denote different entities. -/
 def Denot.conflicts : Denot → Denot → Bool
   | .fn f p, .fn g q => p == q && f != g
+  -- a base member function a member using-declarator of `C` names and a member function of `C` do not
+  -- correspond: both non-static, their object parameters are references to different classes (/3);
+  -- otherwise, with the same parameter-type-list, the base one corresponds to `C`'s as a member of `C`
+  -- and the using-declarator does not name it ([namespace.udecl]/11); two such base member functions
+  -- are both functions ([namespace.udecl]/10)
+  | .mfn, .mfn => false
   | .var x, .var y => x != y || x.isNone || y.isNone
   | .enumr t, .enumr u => t != u
   | _, _ => true
 
 def Denot.isFn : Denot → Bool
-  | .fn .. => true
+  | .fn .. | .mfn => true
   | _ => false
 
 /-- Whether two declarations denote one entity: one variable or one enumerator. -/
@@ -1281,19 +1289,6 @@ in it is part of. Whether the access may be made, and the message if not. -/
 def Env.accessOk (env : Env) (id : ClassId) : Bool := (env.cls? id).isSome || env.beingDefined id
 def incompleteAccess : String := "member access into an incomplete class"
 
-/-- The candidate functions of a call of a member function of class `cls` whose lookup set holds the
-declarations `set` ([over.call.func]/2, /3, [over.match.funcs.general]/1): its member functions whose
-declarations are in the set, in declaration order. Those of a complete class are what the class says
-of them (`ClassInfo.methods`); in the definition of a class being defined ([expr.ref]/5), they are the
-records bound at their points of declaration (`Env.recs`), those the search from the point finds
-being declared before it ([class.member.lookup]/3). `none` if the class is neither. -/
-def Env.candidates (env : Env) (cls : ClassId) (set : List Nat) : Option (List MethodInfo) :=
-  match env.cls? cls with
-  | some ci => some (ci.methods.filter fun m => m.id.any set.contains)
-  | none =>
-    if env.beingDefined cls then some ((env.recs.reverse.filter fun (i, _) => set.contains i).map (·.2))
-    else none
-
 /-- The classes and the point of use as the access rules see them ([class.access.base]): the base
 classes the log's `define` events before the point give (`Lookup.viewAt`), and `R` occurring in a
 direct member of each class in `env.access`. -/
@@ -1332,6 +1327,98 @@ def Env.homesOf {α : Type} [BEq α] (hs : List (ClassId × List (α × Access))
   if hs.isEmpty then [(x, acc)]
   else hs.map fun (y, us) => (y, ((i.bind fun i => us.lookup i)).getD acc)
 
+/-- The record of the member function whose member-declaration is the event `i`, with the class that
+declares it (its entity's `owner`): what its complete class says of it (`ClassInfo.methods`), or, in the
+definition of a class being defined, its record bound at its point of declaration (`Env.recs`). -/
+def Env.methodOf (env : Env) (i : Nat) : Option (ClassId × MethodInfo) :=
+  match (env.entity i).bind (fun v => if v.method then v.owner else none) with
+  | some o =>
+    match (env.classes.find? (·.id == o)).bind (fun ci => ci.methods.find? (·.id == some i)) with
+    | some m => some (o, m)
+    | none => (env.recs.lookup i).map (o, ·)
+  | none => none
+
+/-- [basic.scope.scope]/3, /4: whether the member functions `b` and `m`, considered as members of class
+`x`, correspond: the same name and parameter-type-list and, if both are non-static, corresponding object
+parameters, their keys in `x` being the same function's (`Lookup.Fun.same`). -/
+def correspondsIn (x : ClassId) (b m : MethodInfo) : Bool :=
+  (Lookup.Fun.method x b.name b.params b.const b.refQual b.static false).same
+    (.method x m.name m.params m.const m.refQual m.static false)
+
+/-- [namespace.udecl]/11: the declarations of `decls`, a lookup set found in the scopes of the classes of
+`homes` (`Lookup.Found.homes`), without the base member functions a using-declarator of a home class `x`
+names that, considered as members of `x`, correspond to a function `x` declares, which is in the set too
+(the class's own members of the name, [class.member.lookup]/3). The set is the search's, from its point:
+in a complete class every declaration of the class, so the hiding is that of the complete class; in a
+class being defined those declared before the point, so it is that of the using-declarators there (MODEL.md
+11, [I]). With no member using-declarator naming a function, nothing is left out. -/
+def Env.hide (env : Env) (homes : List (ClassId × List (Nat × Access))) (decls : List Nat) : List Nat :=
+  decls.filter fun i =>
+    !(homes.any fun (x, us) => us.any (·.1 == i) &&
+      match env.methodOf i with
+      | some (_, b) => decls.any fun j => match env.methodOf j with
+          | some (o, m) => o == x && correspondsIn x b m
+          | none => false
+      | none => false)
+
+/-- A lookup set's homes with plain event numbers. -/
+def homesNat (hs : List Lookup.Home) : List (ClassId × List (Nat × Access)) :=
+  hs.map fun (x, us) => (x, us.map fun (i, a) => (i.val, a))
+
+/-- The lookup set `f` of a search in the scope of a class without the declarations /11 leaves out
+(`Env.hide`), its first declaration the first of those left. -/
+def Env.hideFound (env : Env) (f : Lookup.Found) : Lookup.Found :=
+  let kept := env.hide (homesNat f.homes) (f.decls.map (·.val))
+  if kept.length == f.decls.length then f
+  else let ds := f.decls.filter (kept.contains ·.val); { f with decls := ds, id := ds.head? }
+
+/-- A candidate function of a call of a member function ([over.match.funcs.general]/1): its record; the
+class of which it is a direct member, to whose subobject the object is converted when it is called
+([expr.call]/7, [expr.ref]/9); the class of its implicit object parameter (/4: for a non-conversion implicit
+object member function that a using-declaration in a derived class names, that class, [namespace.udecl]/12;
+otherwise its own); whether a using-declarator named it; and as which members access control sees it
+(`Env.homesOf`: the using-declarator, [class.access.general]/4). -/
+structure Cand where
+  m : MethodInfo
+  cls : ClassId
+  obj : ClassId
+  via : Bool := false
+  homes : List (ClassId × Access)
+
+/-- The member functions of class `c` whose declarations are in `set`, in declaration order: what the
+complete class says of them (`ClassInfo.methods`), or in the definition of a class being defined the
+records bound at their points of declaration (`Env.recs`). `none` if the class is neither. -/
+def Env.ofClass (env : Env) (set : List Nat) (c : ClassId) : Option (List MethodInfo) :=
+  match env.cls? c with
+  | some ci => some (ci.methods.filter fun m => m.id.any set.contains)
+  | none =>
+    if env.beingDefined c then
+      some ((env.recs.reverse.filter fun (i, _) => set.contains i && ((env.methodOf i).map (·.1)) == some c).map (·.2))
+    else none
+
+/-- The candidate that the member function `m` of class `c` is, found in the classes of `homes`: as a
+member of the class whose using-declarator names it, if one does ([namespace.udecl]/12). -/
+def mkCand (homes : List (ClassId × List (Nat × Access))) (c : ClassId) (m : MethodInfo) : Cand :=
+  let x := (homes.find? fun (_, us) => us.any fun (i, _) => m.id == some i).map (·.1)
+  { m := m, cls := c, obj := if m.static then c else x.getD c, via := x.isSome,
+    homes := Env.homesOf homes m.id c m.access }
+
+/-- The candidate functions of a call of a member function whose lookup set holds the declarations `set`,
+found in the classes of `homes` ([over.call.func]/2, /3, [over.match.funcs.general]/1): the member functions
+whose declarations are in the set after /11's hiding (`Env.hide`), of each class that declares one, in
+declaration order: those of a complete class are what the class says of them (`ClassInfo.methods`); in the
+definition of a class being defined ([expr.ref]/5), they are the records bound at their points of
+declaration (`Env.recs`), those the search from the point finds being declared before it
+([class.member.lookup]/3). The functions a using-declarator of a class `x` names are candidates as members
+of `x` ([namespace.udecl]/12). With no function in the set, those of class `cls`, none. `none` if a class is
+neither complete nor being defined. -/
+def Env.candidates (env : Env) (cls : ClassId) (set : List Nat) (homes : List (ClassId × List (Nat × Access))) :
+    Option (List Cand) :=
+  let set := env.hide homes set
+  let owners := (set.filterMap fun i => (env.methodOf i).map (·.1)).eraseDups
+  ((if owners.isEmpty then [cls] else owners).mapM fun c => (env.ofClass set c).map (·.map (mkCand homes c))).map
+    List.flatten
+
 /-- What class member lookup found for a name in a class `c` ([class.member.lookup]): the lookup
 set (`Lookup.Found`: its declarations, latest first, and the naming class `c`), the class whose
 scope declares them, the path from `c` to its base class subobject of that class if it is an
@@ -1363,7 +1450,9 @@ before those of its base classes, which `.member c` adds. -/
 def Env.lookupMember (env : Env) (c : ClassId) (n : String) : Option MemberFound :=
   let ask (l : Lookup.Lookup) := Lookup.classifyAt env.log env.point env.access l n
   let f := ask (.own c)
-  let f := if f.decl.isSome then f else ask (.member c)
+  -- [namespace.udecl]/11: the set a using-declarator names leaves out the base member functions that
+  -- correspond to a function of its class
+  let f := env.hideFound (if f.decl.isSome then f else ask (.member c))
   f.decl.map fun x =>
     let ent := env.bound { decls := f.decls.map (·.val), naming := f.naming }
     let owner := (ent.bind (·.owner)).getD x
@@ -2974,6 +3063,11 @@ def staticMember (env : Env) (mf : MemberFound) (desig : ClassId) (m : String) :
 its designating class. -/
 def memberAmbiguous (n : String) : String := s!"'{n}' is a member of an ambiguous base class of the class it is named in"
 
+/-- [expr.ref]/9, [namespace.udecl]/15: the message for a function a using-declarator named whose class is
+an ambiguous base class of the class it is named in. -/
+def usingSubobjectAmbiguous (n : String) : String :=
+  s!"'{n}' is selected through a using-declarator, which designates a base class member and not a subobject, and its class is an ambiguous base class of the class it is named in ([expr.ref]/9, [namespace.udecl]/15)"
+
 /-- [class.access.base]/6: the object expression of a member access does not convert to a pointer to
 the designating class, an ambiguous base of its class. -/
 def designatingAmbiguous (n : String) : String := s!"the class '{n}' is named in is an ambiguous base class of the object's class"
@@ -3605,60 +3699,64 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
       -- the class that declares it, the designating class, its name, and the lookup set
       let member? ← (match f with
         | .ident n r => pure ((env.bound r).bind fun v =>
-            if v.method then v.memberOf.map fun c => (c, (v.via.map (·.1)).getD c, n, r.decls) else none)
+            if v.method then v.memberOf.map fun c => (c, (v.via.map (·.1)).getD c, n, r.decls, r.homes) else none)
         | .memberName id m _ =>
           if env.beingDefined id then do
             -- `C::f()` in the definition of `C` ([expr.ref]/5): the search from the point finds the
             -- members declared before it ([class.member.lookup]/3), and one whose result differs from
             -- the complete class's is diagnosed (/6, `Env.memberLookup`)
             match ← env.memberLookup id m with
-            | some mf => pure (if mf.ent.any (·.method) then some (mf.decl, id, m, mf.found.decls.map (·.val)) else none)
+            | some mf => pure (if mf.ent.any (·.method) then some (mf.decl, id, m, mf.found.decls.map (·.val), homesNat mf.found.homes) else none)
             | none => err env (env.noMember id m)
           else pure (match env.cls? id, env.lookupMember id m with
-            | some _, some mf => if mf.ent.any (·.method) then some (mf.decl, id, m, mf.found.decls.map (·.val)) else none
+            | some _, some mf => if mf.ent.any (·.method) then some (mf.decl, id, m, mf.found.decls.map (·.val), homesNat mf.found.homes) else none
             | _, _ => none)
-        | _ => pure none : Except Err (Option (ClassId × ClassId × String × List Nat)))
-      -- [over.call.func]/2, /3: overload resolution among the member functions of class `ci` whose
-      -- declarations are in `set`, the lookup set ([class.member.lookup]) of the name `n` in the
-      -- designating class `desig` ([over.match.funcs.general]/1), for the arguments and the implied
-      -- object argument `obj`, an expression of class `oc` (`none`: a contrived object). `pre`: the
-      -- object expression of a member access, evaluated also for a static member function
-      -- ([class.static.general]/1). `ms` are the candidates (`Env.candidates`), in class `cls`.
-      let memberCall (cls : ClassId) (ms : List MethodInfo) (desig : ClassId) (n : String) (obj : Option (R × ClassId)) (pre : Bool) : Except Err R := do
+        | _ => pure none : Except Err (Option (ClassId × ClassId × String × List Nat × List (ClassId × List (Nat × Access)))))
+      -- [over.call.func]/2, /3: overload resolution among the candidates `cs` (`Env.candidates`), the
+      -- member functions of the lookup set ([class.member.lookup]) of the name `n` in the designating
+      -- class `desig` ([over.match.funcs.general]/1), for the arguments and the implied object argument
+      -- `obj`, an expression of class `oc` (`none`: a contrived object). `pre`: the object expression of a
+      -- member access, evaluated also for a static member function ([class.static.general]/1).
+      let memberCall (cs : List Cand) (desig : ClassId) (n : String) (obj : Option (R × ClassId)) (pre : Bool) : Except Err R := do
+        let ms := cs.map (·.m)
         if ms.isEmpty then return ← err env s!"the member '{n}' is not a function"
         let as ← args.mapM fun a => match a with
           | .braced cs => pure (Sum.inr cs)
           | e => do pure (Sum.inl (← elabExpr fuel env e))
         -- [over.match.funcs.general]/4: the implicit object parameter of a static member function,
         -- and the contrived object argument, match any object ([over.best.ics.general]/8)
-        let anyObj : Overload.Ics := .std { src := .classT cls, anyObject := true }
-        let objIcs (m : MethodInfo) : Option Overload.Ics :=
-          if m.static then some anyObj
+        -- [namespace.udecl]/12: the implicit object parameter of a function a using-declarator of a
+        -- derived class names refers to that class (`Cand.obj`)
+        let anyObj (c : Cand) : Overload.Ics := .std { src := .classT c.obj, anyObject := true }
+        let objIcs (c : Cand) : Option Overload.Ics :=
+          if c.m.static then some (anyObj c)
           else match obj with
-            | some (r, _) => icsObject env cls m.const m.refQual r
-            | none => some anyObj
+            | some (r, _) => icsObject env c.obj c.m.const c.m.refQual r
+            | none => some (anyObj c)
         -- [over.match.viable]/2: as many parameters as arguments (no default arguments for member
         -- functions in the subset); /4: an implicit conversion sequence for each argument
-        let tried ← ms.zipIdx.mapM fun (m, k) => do
+        let tried ← cs.zipIdx.mapM fun (c, k) => do
+          let m := c.m
           if m.params.length != args.length then pure (k, none) else do
           let icss ← (m.params.zip as).mapM fun (pt, a) => match a, pt with
             | .inl r, .ref c t => icsRef env c t r
             | .inl r, _ => icsValue env pt r
             | .inr cs, _ => icsList fuel env pt cs
-          pure (k, do let o ← objIcs m; let s ← icss.mapM id; pure (o :: s))
+          pure (k, do let o ← objIcs c; let s ← icss.mapM id; pure (o :: s))
         match choose (tried.filterMap fun (k, x) => x.map (k, ·)) with
         | .ambiguous => err env s!"the call of '{n}' is ambiguous"                        -- [over.match.best.general]/3
         | .none =>
-          match ms with
-          | [m] =>
+          match cs with
+          | [c] =>
+            let m := c.m
             if args.length != m.params.length then
               err env s!"'{n}' takes {m.params.length} argument(s), {args.length} given"
-            else if (objIcs m).isNone then
+            else if (objIcs c).isNone then
               match obj with
               | some (r, _) =>
                 -- [dcl.init.ref]/4, [conv.ptr]/3: an object of a class not complete here, in its
                 -- definition, does not convert to its base class
-                if (match r.ty with | .classT x => x != cls && (env.cls? x).isNone | _ => false) then
+                if (match r.ty with | .classT x => x != c.obj && (env.cls? x).isNone | _ => false) then
                   err env s!"the object expression of '{n}' does not convert to the base class that declares it, its class being incomplete here"
                 else if r.const && !m.const then err env s!"the non-const member function '{n}' is called for a const object"
                 else err env s!"the ref-qualifier of '{n}' does not admit this object expression"
@@ -3669,9 +3767,12 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
               err env s!"no implicit conversion sequence converts the arguments of '{n}'"
           | _ => err env s!"no member function '{n}' is viable for the arguments"          -- [over.match.viable]
         | .best k =>
-          let some m := ms[k]? | err env "internal: the selected member function"
-          -- the access of the selected function ([class.access.general]/4, [class.access.base]/5, /6)
-          if !env.memberOk cls m.access desig (if m.static then none else obj.map (·.2)) then
+          let some c := cs[k]? | err env "internal: the selected member function"
+          let m := c.m
+          let cls := c.cls
+          -- the access of the selected function ([class.access.general]/4, [class.access.base]/5, /6),
+          -- applied to the using-declarator if one named it
+          if !env.memberOkIn c.homes desig (if m.static then none else obj.map (·.2)) then
             return ← err env s!"'{n}' is a private or protected member"
           if m.deleted then return ← err env s!"the member function '{n}' is deleted"        -- [dcl.fct.def.delete]/2
           if !(match m.ret with | .classT _ => env.complete m.ret | _ => true) then
@@ -3704,7 +3805,8 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
               -- [class.access.base]/6, [expr.ref]/9: through the designating class, an unambiguous base
               -- of the object's class, to the member function's class, an unambiguous base of it
               let some p1 := env.path? oc desig | return ← err env (designatingAmbiguous n)
-              let some p2 := env.path? desig cls | return ← err env (memberAmbiguous n)
+              -- [namespace.udecl]/15: a using-declarator designates a base class member, not a subobject
+              let some p2 := env.path? desig cls | return ← err env (if c.via then usingSubobjectAmbiguous n else memberAmbiguous n)
               let oe := env.toBase oc (p1 ++ p2) oe
               let vs ← (args.zip m.params).mapM fun (a, pt) => elabArg fuel env pt a
               -- [expr.call]/2: a call of a virtual function is a virtual call unless the id-expression
@@ -3714,8 +3816,8 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
               let vc : Option VCall := if m.virt && !qualified then some { cls := oc, explicit := pre } else none
               pure (result (.mcall cls m.fn oe vs false .unset vc))
       match member? with
-      | some (cls, desig, n, set) =>
-        match env.candidates cls set with
+      | some (cls, desig, n, set, homes) =>
+        match env.candidates cls set homes with
         | none => err env incompleteAccess   -- [expr.ref]/5
         | some ms =>
           -- [over.call.func]/3: the implied object argument is (*this) where the current class is the
@@ -3723,7 +3825,7 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
           -- outside a complete-class context there is no `this`, [expr.prim.this]/4, /6)
           let self : Option (R × ClassId) := env.this?.bind fun (x, c) =>
             if env.reaches x desig then some ({ e := .deref .thisPtr, ty := .classT x, cat := .lvalue, const := c }, x) else none
-          memberCall cls ms desig n self false
+          memberCall ms desig n self false
       | none =>
       match f with
       | .member a n arrow | .memberQ a _ n arrow => do
@@ -3744,9 +3846,9 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
           match ← env.memberLookup desig n with
           | none => err env (env.noMember desig n)
           | some mf =>
-            match env.candidates mf.decl (mf.found.decls.map (·.val)) with
+            match env.candidates mf.decl (mf.found.decls.map (·.val)) (homesNat mf.found.homes) with
             | none => err env s!"no member named '{n}'"
-            | some ms => memberCall mf.decl ms desig n (some (obj, id)) true
+            | some ms => memberCall ms desig n (some (obj, id)) true
         | _ => err env s!"the operand of '{if arrow then "->" else "."}' does not have class type"
       | .ident n r =>
         if env.ambiguousRef r then err env (ambiguousRefMessage n) else
@@ -4977,6 +5079,12 @@ def methodRecord (m : MethodDef) (f : Lookup.FunId) : MethodInfo :=
   { name := m.name, ret := m.ret, params := m.params.map (·.ty), const := m.const, access := m.access,
     deleted := m.deleted, static := m.static, refQual := m.refQual, fn := f, id := m.id, virt := m.virt }
 
+/-- The virtual functions of the direct base classes of class `d` that are complete at the point `p` of the
+log (`Env.cls?`): their tables, the bases being complete at the base-clause ([class.derived.general]/2). -/
+def baseVirtualsAt (log : Lookup.Log) (p : Nat) (classes : List ClassInfo) (d : ClassDef) : List Virtual :=
+  d.bases.flatMap fun (b, _) =>
+    ((if Lookup.isComplete log p b then classes.find? (·.id == b) else none).map (·.virtuals)).getD []
+
 /-- The member function `m` of class `d` at its point of declaration ([basic.scope.pdecl]/1): the
 function of its key, decided before any ID naming it is stored (MODEL.md 3, `Funs.declare`); for one
 that lookup finds by name, its entity, and analysis's point past its event, so a search from there
@@ -4993,7 +5101,7 @@ def Env.declareMethod (env : Env) (d : ClassDef) (m : MethodDef) : Env × Lookup
   | some i =>
     let env := env.bind (some i) (methodEntity d.id m)
     if m.name == "operator=" then (env.past i, f) else
-    let bases : List Virtual := d.bases.flatMap fun (b, _) => ((env.cls? b).map (·.virtuals)).getD []
+    let bases := baseVirtualsAt env.log env.point env.classes d
     let r := methodRecord m f
     ({ env with recs := (i, { r with virt := m.virt || bases.any (overridesVirtual r) }) :: env.recs }.past i, f)
 
@@ -5094,12 +5202,17 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
   -- declarations each names
   for u in d.usings do
     let uenv := { env with line := u.line }
+    -- /14: every declaration it names is accessible at its point; /11: it does not name the base member
+    -- functions that, considered as members of the class, correspond to a function the class declares
+    let hidden (i : Nat) : Bool := match env.methodOf i with
+      | some (_, b) => d.methods.any fun m => !m.ctor && !m.dtor &&
+          (methodKey d.id m).same (.method d.id b.name b.params b.const b.refQual b.static false)
+      | none => false
+    if u.inaccessible.any (!hidden ·) then return ← err uenv (Lookup.usingInaccessibleMessage u.name)
     if env.ambiguousRef u.found then return ← err uenv (ambiguousRefMessage u.name)
     -- /3: through a nested-name-specifier that names no base class, only enumerators
     if !u.base && u.named.any (fun i => ((env.entity i).bind (·.enumerator)).isNone) then
       return ← err uenv (Lookup.memberUsingNotBase u.name)
-    if u.named.any fun i => (env.entity i).any (·.method) then
-      return ← err uenv Lookup.memberUsingFunctionMessage
   -- the members in declaration order, with the nested classes and enumerations among them; a name
   -- in the member-specification denotes a member declared before it ([class.member.lookup]/3), its
   -- member functions among them
@@ -5614,8 +5727,9 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
   -- [namespace.udecl]/10 in the class scope, where each declaration is reachable from the other: a
   -- declaration a member using-declarator names potentially conflicts neither with a member of the
   -- class of its name ([basic.scope.scope]/4, /6: they correspond and denote different entities), in
-  -- either order, nor with one another member using-declarator of the class names, the subset naming no
-  -- member functions (the parser compares types by their kinds)
+  -- either order, nor with one another member using-declarator of the class names, unless both are
+  -- functions (`Denot.conflicts`: a member function it names conflicts with no member function, /11
+  -- leaving out those that correspond to one of the class's; the parser compares types by their kinds)
   for (u, k) in d.usings.zipIdx do
     let uenv := { env with line := u.line }
     let own := (Lookup.answer env.log (.member d.id u.name)).filterMap fun (i, e) => match e with
@@ -5739,6 +5853,17 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
 def staticEntity (si : StaticInfo) (cls : ClassId) : VarInfo :=
   { var := some si.id, const := si.const, ty := si.ty, global := true, access := si.access, owner := some cls }
 
+/-- The events of the member using-declarator `u` of class `c`, one `memberUsing` event for each declaration
+it names ([namespace.udecl]/1), and the point advanced past those of the using-declarators `us`: analysis
+has reached their loci ([basic.scope.pdecl]/4), so a search from there finds them
+([class.member.lookup]/3). -/
+def Env.usingEvents (env : Env) (c : ClassId) (u : MemberUsing) : List Nat :=
+  env.log.filterMap fun (i, e) => match e with
+    | .memberUsing c' _ n _ t => if c' == c && n == u.name && u.named.contains t.val then some i.val else none
+    | _ => none
+def Env.pastUsings (env : Env) (c : ClassId) (us : List MemberUsing) : Env :=
+  us.foldl (fun env u => (env.usingEvents c u).foldl Env.past env) env
+
 /-- The members of class `d` in declaration order, with the nested classes and enumerations it
 defines among them ([class.mem.general]): a non-static data member has a complete type (/20); a
 static data member's initializer is elaborated where it is ([class.static.data]); a nested class
@@ -5754,12 +5879,15 @@ def elabItems (fuel : Nat) (env : Env) (d : ClassDef)
       Except Err (Env × List (String × VarInfo × Access) × List StaticInfo × List Field × List (MethodDef × Lookup.FunId))
   | [] =>
     let (env, fns) := env.declareMethods d pend fns
+    let env := env.pastUsings d.id d.usings
     pure (env, others.reverse, acc.reverse, fields.reverse, fns)
   | item :: rest =>
   -- the member functions declared before the item, after `place`'s data members and nested
-  -- definitions (`MethodDef.place`), at their points of declaration ([basic.scope.pdecl]/1)
+  -- definitions (`MethodDef.place`), at their points of declaration ([basic.scope.pdecl]/1), and the
+  -- member using-declarators before it at their loci (/4)
   let (now, pend) := pend.span fun m => m.place.1 ≤ place.1 && m.place.2 ≤ place.2
   let (env, fns) := env.declareMethods d now fns
+  let env := env.pastUsings d.id (d.usings.filter fun u => u.place.1 ≤ place.1 && u.place.2 ≤ place.2)
   let place := match item with
     | .inl _ => (place.1 + 1, place.2)
     | .inr _ => (place.1, place.2 + 1)

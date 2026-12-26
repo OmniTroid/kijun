@@ -255,7 +255,10 @@ inline void memberUsingDuplicate(char* buf, u32 cap, Str n) {
 inline const char* memberUsingMixed() {
   return "a member using-declarator naming a type beside a member of its name that is not one, or the reverse, is not in the reference yet";
 }
-inline const char* memberUsingFunctionMessage() { return "a member using-declaration naming a member function is not in the reference yet"; }
+// [namespace.udecl]/14 (usingInaccessibleMessage in Lookup.lean).
+inline void usingInaccessibleMessage(char* m, u32 cap, Str n) {
+  snprintf(m, cap, "the using-declarator names '%.*s', which is not accessible here ([namespace.udecl]/14, [class.access.general]/4)", (int)n.n, n.p);
+}
 
 // A lookup set S(N, C) ([class.member.lookup]/2; LSet in Lookup.lean): its subobject set (empty: an
 // empty set), whether its declaration set is invalid, and otherwise that set as the search in the
@@ -1644,6 +1647,38 @@ struct State {
       if (View(*this).memberAccessible(y, acc, c)) return true;
     }
     return false;
+  }
+
+  // The declarations of the lookup set of `n` in class `c`, designated in `c`, that cannot be named here,
+  // each judged as memberAccessible judges the set's first: in each class where the set was found, with
+  // the access of the using-declarator of that class that names it, else of its own member-declaration
+  // ([class.access.general]/4); [namespace.udecl]/14 asks it of the declarations a member
+  // using-declarator names, which semantic analysis decides (inaccessibleQ in Lookup.lean).
+  void inaccessible(ClassId c, Str n, Vec<u32>& out) const {
+    Found f = classifyFresh(Lookup::Member, n, c, ScopeId{});
+    if (f.decl.v == NONE) return;
+    Vec<u32> set;
+    lookupSet(f, n, set);
+    auto own = [&](ClassId y, u32 i) {
+      if (f.injected) return Access::Public;
+      const Event& e = log.v[i];
+      return e.tag == EventKind::Member && e.cls == y ? e.access : Access::Public;
+    };
+    for (u32 k = 0; k < set.n; k++) {
+      u32 i = set[k];
+      bool ok = false;
+      if (f.homesN == 0) ok = View(*this).memberAccessible(f.decl, own(f.decl, i), c);
+      for (u32 h = 0; h < f.homesN && !ok; h++) {
+        if (f.home(h).id.v != NONE) continue;
+        ClassId y = f.home(h).cls;
+        Access acc = own(y, i);
+        for (u32 j = h + 1; j < f.homesN && f.home(j).id.v != NONE; j++)
+          if (!f.injected && f.home(j).id.v == i) acc = f.home(j).access;
+        ok = View(*this).memberAccessible(y, acc, c);
+      }
+      if (!ok) out.push(i);
+    }
+    free(set.p);
   }
 
   // The log in its text form (printLog in Lookup.lean), then the tables of namespaces, classes and

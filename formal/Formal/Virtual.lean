@@ -1,5 +1,6 @@
 import Cxx.Sema.Elab
 import Cxx.Eval.Machine
+import Formal.Binding
 /-! Virtual functions: the table of final overriders of a class and the steps of construction that
 record the dynamic type (MODEL.md 14; `overriderTable`, `groupSubs`, `resolveEntry`, `liftSub`,
 `withDynamic` in `Cxx/Sema/Elab.lean`).
@@ -31,7 +32,14 @@ classes have it) and resolves each group (`resolveEntry`, [class.virtual]/2).
 - `recordSub_within`, `recordSub_self` (S20): a virtual call finds the subobject it is for in the
   recorded class's object as before S20 wherever the record holds the class called on or a class derived
   from it, the cases S17 handled (`recordSub` in `Cxx/Eval/Machine.lean`); only a record shared with a
-  base class whose destructor set it takes the new case. -/
+  base class whose destructor set it takes the new case.
+- `baseVirtualsAt_later`, `declareMethod_later` (S28): a member function's record, whether it is virtual
+  included, is the same however far analysis's point has moved past its point of declaration, the base
+  classes being complete there; the only thing a member using-declarator does to the environment the
+  records are built in is to move that point (`EntitiesProps.pastUsings_point`), and the table of final
+  overriders is built from the records and the bases' tables, so it is the table of the class without its
+  member using-declarators: a using-declaration declares no member function and overrides nothing
+  ([class.virtual]/2). -/
 namespace VirtualProps
 open Cxx Cxx.Elab
 
@@ -299,5 +307,55 @@ theorem recordSub_within (q r : List Nat) (h : q.drop (q.length - r.length) = r)
 own path to its record: the subobject is the recorded object. -/
 theorem recordSub_self (r : List Nat) : Eval.recordSub r r = some (.inl []) := by
   simp [Eval.recordSub]
+
+/-! ### Member using-declarators (S28)
+
+A using-declaration declares no member function ([class.virtual]/2, [namespace.udecl]/1), so it overrides
+nothing: the table of final overriders a class's closing brace builds (`overriderTable`) takes the class's
+own member functions' records (`Env.declareMethod`) and its direct bases' tables, and a member
+using-declarator is neither. What a member using-declarator does to the environment `elabClass` builds the
+records in is to move analysis's point past its events (`Env.pastUsings`, `EntitiesProps.pastUsings_point`);
+`declareMethod_later` shows that the record of a member function, whether it is virtual included, is the same
+however far the point has moved, the base classes being complete at the class-head. So the table of a class
+is that of the class without its member using-declarators. -/
+
+theorem flatMap_congr' {α β : Type} {f g : α → List β} : ∀ {l : List α}, (∀ x ∈ l, f x = g x) → l.flatMap f = l.flatMap g
+  | [], _ => rfl
+  | a :: l, h => by
+    simp only [List.flatMap_cons, h a (List.mem_cons_self ..), flatMap_congr' (fun x hx => h x (List.mem_cons_of_mem _ hx))]
+
+/-- The bases' tables a record is decided from are the same at any later point, the bases being complete
+at the earlier one. -/
+theorem baseVirtualsAt_later (log : Lookup.Log) (q p : Nat) (hp : q ≤ p) (classes : List ClassInfo) (d : ClassDef)
+    (hb : ∀ x ∈ d.bases, Lookup.isComplete log q x.1 = true) :
+    baseVirtualsAt log p classes d = baseVirtualsAt log q classes d := by
+  unfold baseVirtualsAt
+  apply flatMap_congr'
+  intro x hx
+  have h1 := hb x hx
+  have h2 := BindingProps.isComplete_mono log [] q p x.1 hp h1
+  simp only [List.nil_append] at h2
+  simp only [h1, h2]
+
+/-- The record `Env.declareMethod` binds for a member function, and its function and entity, do not
+depend on how far analysis's point has moved past its point, the direct base classes being complete there
+([class.derived.general]/2). -/
+theorem declareMethod_later (env : Env) (p : Nat) (hp : env.point ≤ p) (d : ClassDef) (m : MethodDef)
+    (hb : ∀ x ∈ d.bases, env.classComplete x.1 = true) :
+    (({ env with point := p } : Env).declareMethod d m).1.recs = (env.declareMethod d m).1.recs ∧
+    (({ env with point := p } : Env).declareMethod d m).2 = (env.declareMethod d m).2 ∧
+    (({ env with point := p } : Env).declareMethod d m).1.decls = (env.declareMethod d m).1.decls := by
+  have hv := baseVirtualsAt_later env.log env.point p hp env.classes d hb
+  unfold Env.declareMethod Env.declareFun
+  cases hi : m.id with
+  | none => simp
+  | some i =>
+    simp only [Env.bind, Env.past]
+    split
+    · simp
+    · split
+      · simp
+      · simp only [hv]
+        exact ⟨trivial, trivial, trivial⟩
 
 end VirtualProps
