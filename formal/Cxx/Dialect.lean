@@ -773,7 +773,22 @@ def catalogue : List Entry := [
     standard := "`B::g() &`, considered as a member of `D`, corresponds to `D::g()`: exactly one of them has no ref-qualifier and their object parameters, `D&` and `D&`, are the same after removing references ([basic.scope.scope]/3), so `using B::g;` does not name it (/11) and `d.g()` calls `D::g()`; likewise `B::k() const` and `D::k() const &` (probe 2)."
     behavior := "GCC keeps `B::g() &` among the candidates and calls `d.g()` ambiguous, and `c.k()` for a const `D`; Clang hides them."
     switch := none
-    clang := .lacks probed, gcc := .has probed, msvc := .unknown }
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "using-declarator-constructor-terminal-name", kind := .extension, rules := ["[class.qual]/1", "[namespace.udecl]/1"]
+    standard := "A using-declarator names a constructor when the search in the class its nested-name-specifier names finds that class's injected-class-name, or, only for a dependent terminal name, when that name is the nested-name-specifier's terminal name: with `using T = B;`, `using T::T;` in `D : B` searches `B` for `T`, finds nothing and is ill-formed (`using T::B;` names `B`'s constructors)."
+    behavior := "Clang and GCC take `using T::T;` to name `B`'s constructors, as C++11 to C++17 said of a using-declarator that is a member-declaration whose name is the last component of its nested-name-specifier."
+    switch := none
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "inherited-constructor-tie-break-types", kind := .extension, rules := ["[over.match.best.general]/2", "[over.match.best.general]/3"]
+    standard := "A constructor `D(long)` of `D` is better than the inherited `B(short)` only if their conversion sequences say so, or, if not that, the parameters for all arguments have the same type: for an `int` both are conversions, the types differ, and `D d(1);` is ambiguous."
+    behavior := "Clang prefers the constructor of the derived class to the inherited one whatever their parameter types (it does not implement the condition on them), and calls `D(long)`."
+    switch := none
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown },
+  { id := "inherited-constructor-omitted-arguments", kind := .missing, rules := ["[class.inhctor.init]/1"]
+    standard := "The invocation of an inherited constructor, including the evaluation of any arguments, is omitted if its base class subobject is not to be initialized as part of the object: in the second example of [class.inhctor.init]/1, `B() : A(bar()) {}` does not call `bar` for `C c;` (nor for `B b;`), the virtual base class `V` being initialized by the most derived object."
+    behavior := "Clang evaluates the arguments (`bar()` is called) and omits only the call of `V(int)`; GCC omits both."
+    switch := none
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown }
 ]
 
 /-- The catalogue and the dialects agree: where an entry is modelled and a compiler's
