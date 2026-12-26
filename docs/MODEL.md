@@ -198,6 +198,20 @@ nested-name-specifier names a base class (/3); semantic analysis takes the set f
 the closing brace (`ClassInfo.assignSet`, `namedAssigns`) and checks /8, /11 and /14 there. Events for implicitly
 declared members (option (c)) would change every program's log. The log of every program is unchanged.
 
+**[I]** (S35) A using-enum-declaration ([enum.udecl]) "is equivalent to a using-declaration for each
+enumerator" (/2), so it commits what those using-declarations would: for each enumerator `a` of the
+enumeration its using-enum-declarator designates, in the order of the enumerator-list, the events of the
+using-declarator `E::a`, whose lookup is the search of the enumeration's scope (`inScope`), so it names the
+enumerator's declaration in that scope: one `usingDecl` event at namespace or block scope, one `memberUsing`
+event with the access of its member-declaration in a class. No event kind or field is new: nothing tells these
+using-declarators from those of a using-declaration, and none needs to (/8 counts them alike, the messages are
+those of the equivalent using-declarators). Their loci are immediately after the using-enum-declaration
+([basic.scope.pdecl] gives a using-enum-declaration no locus of its own; [I] each equivalent using-declarator's,
+/4, there, nothing being between them). The parser keeps no table of names, so the enumerators come from the
+log through a new read, `declsIn(s)`, answered by the `decl` events of the enumeration's scope `s` (section 5),
+which the lookup `enumerators(s)` makes (section 2.3). An enumeration without enumerators commits nothing. The
+log of a program without a using-enum-declaration is unchanged.
+
 A scope is an event so that a declaration can name the scope it inhabits without a second
 counter. In the subset every point is in one unit and no event carries an earlier point, so
 `precedes(X, p)` is `X` before `p` in the log, the state at `p` is `S(p)`, and the scope chain σ at
@@ -420,6 +434,20 @@ With the class's own members of one kind its answer is S30's (`inScope_class_sam
 legitimately hidden: it corresponds to any other declaration of its name, so none is reported. No event and
 no read is new: the reads `names(scope, name)` and `member(cls, name)` answer the same events, so the reuse
 theorem is unchanged (`--check-reuse`).
+
+**[I]** (S35) The lookup for a using-enum-declarator ([enum.udecl]/1: "the set of declarations found by type-only
+lookup ... for the using-enum-declarator") is type-only: `typeOnly` for an identifier, `inNs(s, types)` and
+`memberTypes(c)` for a qualified one, the member enumeration's access checked as S31's elaborated-type-specifiers
+check it (`State.memberTypeAccessible`), so a variable, function or data member of the enumeration's name does not
+hide it (/1's example, `enum-udecl-*`; catalogue `using-enum-type-only-lookup`: GCC finds the hiding declaration),
+and a typedef-name designates the type it denotes. Nothing found is ill-formed ([basic.lookup.general]/1), so is a
+type that is not an enumeration (/1); a simple-template-id and a splice-type-specifier stop. Then the lookup
+`enumerators(s)` of the classification query gives the enumerators of the enumeration whose scope is `s`
+(`enumScopeOf`, as for `using E::a;`) with their names, in the order of the enumerator-list (`Found.enumerators`;
+C++ `Found.named`, the names read from the events): every `decl` event of `s`, the one read `declsIn(s)`
+(`Formal/Lookup.lean`, `enumerators_found`, `enumerators_mem`, `enumerators_complete`). The name asked is not
+read. Each enumerator is then looked up as the using-declarator `E::a` (`inScope`), so every search afterwards
+sees the using-declarators as S26's and S27's (`declsOf_usings_only`).
 
 **[D]** Completeness: `complete(K, p) iff reach_from(def(K), p) or p is in a
 complete-class context of K` ([class.mem.general]/11).
@@ -686,6 +714,12 @@ no function, so [dcl.link]/7 does not see it; the declaration it names keeps its
 using-declarator naming `N::f` with C language linkage beside the global `f` with C language linkage names
 that one function (`udecl-c-linkage.cpp`).
 
+**[I]** (S35) Nor does a using-enum-declaration: its using-declarators (section 2.1) name the enumerators by their
+declarations in the enumeration's scope, so a name found through one is bound to the enumerator, the same entity
+as through the enumeration (`E::a`) or, for an unscoped one, through the scope its name is also bound in
+(`Env.oneEntity`); no table gains an entry (`Formal/Entities.lean`, `usingEnumDeclaration_tables`,
+`memberUsingEnumDeclaration_tables`).
+
 **[I]** (S27) A member using-declaration introduces no entity either and declares no member
 ([class.mem.general]/4): its events add no entry to any table (`Formal/Entities.lean`,
 `declareMemberUsing_tables`), and a name found through it is bound to the named member's entity, with that
@@ -846,6 +880,12 @@ using-declarator, and a using-declarator invalidates exactly the classifications
 for its name. S27 adds no read either: the read `member(c, n)` is also answered by the `memberUsing` events of
 class `c` that bind `n` (the generated `matches`), so a member using-declarator invalidates exactly the
 classifications that searched its class for its name, `classify_reuse` covering them unchanged.
+S35 adds one read, `declsIn(s)`, answered by the `decl` events that bind a name in scope `s`
+(`Formal/Lookup.lean`, `declsIn_matches`), which the lookup of an enumeration's enumerators makes for the
+enumeration's scope and nothing else (`enumerators_reads`); `matches` is generated with it, so `classify_reuse`
+covers that lookup unchanged, and a declaration invalidates exactly the remembered enumerator lists of its scope
+(an enumeration scope gains declarations only in its own enumerator-list, before any using-enum-declaration can
+name it, so in the subset none is invalidated).
 
 Reuse categories:
 
@@ -1729,9 +1769,13 @@ Error = ill-formed(message) | not in the reference yet(message)
     `mudecl-example-11.cpp` and `mudecl-virtual-example.cpp`, which run since S28); `&D::f` for a member
     function a using-declarator names stops with the other pointers to member functions ("a pointer to
     member function", `later-mudecl-fn-member-pointer.cpp`);
+  - (since S35, when using-enum-declarations came into the subset) a using-enum-declarator that is a
+    simple-template-id ("a using-enum-declarator that is a simple-template-id", `later-enum-udecl-template.cpp`, which
+    stops earlier at the template declaration) or a splice-type-specifier ("... a splice-type-specifier"), and an
+    opaque-enum-declaration as before; from S26 to S35 every using-enum-declaration stopped ("a using-enum-declaration",
+    `later-enum-using.cpp`, now `enum-udecl-block-scoped.cpp`, which runs);
   - (since S26, when using-declarations at namespace and block scope came into the subset)
-    using-enum-declarations ("a using-enum-declaration",
-    `later-enum-using.cpp`), `typename` in a using-declarator ("a using-declarator with 'typename'",
+    `typename` in a using-declarator ("a using-declarator with 'typename'",
     `later-udecl-typename.cpp`), a pack expansion `...` after one, and one naming an operator function other
     than `operator=` or a conversion function ("an operator function or a conversion function"; from S26 to
     S30 also `operator=`, `mudecl-operator-assign.cpp`, which runs since S30); from S25 to S26 every using-declaration stopped as "this using-declaration", at
@@ -3692,6 +3736,70 @@ and the `define` event's bases in `formal/Cxx/Sema/Lookup.lean`; `Sub` and the r
   both reject it), and GCC's acceptance of `sizeof(X())` is the entry `sizeof-function-type`; `sizeof(void(*)(int))`,
   which was called ill-formed ("expected an expression"), stops as not in the reference yet.
   `reinterpret_cast` and `const_cast` stop as before ("this cast is not in the reference yet").
+- **[D]** (S35) Using-enum-declarations ([enum.udecl]) at namespace, block and class scope ([dcl.pre]/1: a
+  block-declaration; [class.mem.general]/1: a member-declaration), in both parsers (`Parse.usingEnumDeclaration`,
+  `memberUsingEnumDeclaration`, `usingEnumDeclarator`; C++ the same names), replacing S26's three stops: the
+  declarator by type-only lookup (section 2.3), then for each enumerator the using-declarator `E::a`
+  (`usingDeclarator`, `memberUsingDeclarator`, the tails of S26's and S27's using-declarations, factored out so
+  both paths run the same checks), so the syntax tree holds one `UsingDecl` or `MemberUsing` per enumerator and
+  semantic analysis needs no change for them: names are bound to the enumerators' entities by their events in the
+  enumeration's scope (S26), `s.orange`, `S::orange` and `p->orange` reach them through `Env.lookupMember` as for
+  `using E::a;` ([enum.udecl]/3's example, `enum-udecl-example-3.cpp`), and a derived class finds them through the
+  base class's using-declarators ([class.member.lookup]/3 to /5: `enum-udecl-class-derived.cpp`, two bases
+  naming one enumerator share the set, catalogue `using-declarator-enumerator-two-bases`, GCC; two naming different
+  enumerators are invalid, `ill-enum-udecl-class-merge.cpp`). [namespace.udecl]/10 as for using-declarations, in
+  both orders and for both sentences: by kinds in the parser, between enumerators, variables and functions by
+  `Denot.conflicts` (two enumerators conflict unless of one enumeration): /4's example at block, namespace and class
+  scope (`ill-enum-udecl-example-4*.cpp`), and with a variable, a function, an enumerator, a type alias or a data
+  member of the name; a class of the name does not correspond ([basic.scope.scope]/4, `enum-udecl-beside-class.cpp`);
+  `using enum E;` twice at namespace or block scope, or beside `using E::a;`, names one entity, no conflict
+  (`enum-udecl-twice.cpp`, `enum-udecl-with-using-declaration.cpp`); in a class twice, or beside `using E::a;` in
+  either order, /8 (`ill-enum-udecl-class-twice.cpp`; catalogue `using-enum-declarator-duplicate`, Clang accepting
+  the mixed pair). /3 holds (enumerators need no base class); /14: the enumeration's name is checked by the
+  declarator's lookup ([I] below). Not an init-statement ([stmt.pre]/1): `for (using enum E; ;)` is ill-formed, and
+  so, since S35, are `for (using N::x; ;)`, which was accepted, and `for (using namespace N; ;)`, which was rejected
+  with an internal message (`ill-udecl-for-init.cpp`, `ill-udir-for-init.cpp`, `ill-enum-udecl-for-init.cpp`).
+  ADL is unaffected (`enum-udecl-adl.cpp`). `Formal/Entities.lean` (`usingEnumDeclaration_state`,
+  `memberUsingEnumDeclaration_state`, `usingEnumDeclaration_tables`, `memberUsingEnumDeclaration_tables`,
+  `usingDeclarator_state`, `memberUsingDeclarator_state`) proves that it commits using-declarator events of the
+  innermost scope, or of its class with its access, and nothing else, no table changed.
+- **[I]** (S35) The locus of a using-enum-declaration's using-declarators: [basic.scope.pdecl] gives a
+  using-enum-declaration none, and /2 makes it equivalent to using-declarations, whose loci are immediately after
+  each using-declarator (/4); they are taken to be immediately after the using-enum-declaration, all of them, the
+  order of the enumerator-list among their events. Nothing can appear between them, so no lookup tells.
+- **[I]** (S35) `using enum E;` where the unscoped enumeration's own enumerators are bound (its enclosing namespace,
+  block or class, [dcl.enum]/12): each using-declarator names the enumerator whose name is bound there, "another
+  declaration B" of [namespace.udecl]/10 being that same declaration, so they do not potentially conflict
+  ([basic.scope.scope]/6: the same entity): well-formed in each scope (`enum-udecl-own-scope.cpp`,
+  `enum-udecl-namespace-own.cpp`; catalogue `using-declarator-own-member-enumerator`: GCC rejects the class form,
+  `using E::a;` as well as `using enum E;`). An unscoped enumerator `a` of another enumeration in the scope, by
+  contrast, potentially conflicts with the one the using-declarator names, in either order: S26's [I] reads "inhabits
+  the target scope of another declaration B" as B's host scope, and an unscoped enumerator's target scope is its
+  enumeration's scope, so [I] the scope where B binds its name, the enclosing one included ([basic.scope.scope]/2's
+  note, [dcl.enum]/12), is read; candidate Core issue (catalogue `using-declarator-later-enumerator`: Clang accepts
+  the enumerator after the using-declaration, GCC rejects both orders).
+- **[I]** (S35) [namespace.udecl]/14 for a using-enum-declaration: the declarations named are the enumerators, named
+  through the enumeration's scope, which no class search makes ([class.access.base]/5's naming class is that of a
+  search in a class scope), so no access check applies to them beyond that of the enumeration's name, which the
+  declarator's type-only lookup checks (`ill-enum-udecl-class-private-enumeration.cpp`,
+  `enum-udecl-class-protected-enumeration.cpp`); an unscoped member enumeration's enumerators, members of its class with the
+  enumeration's access ([class.mem.general]/3), are then accessible as its name is, and a public typedef of a private
+  member enumeration names its enumerators unchecked (`enum-udecl-typedef-private-enumeration.cpp`; Clang and GCC
+  agree). As for S26's `using B::E::a;`.
+- **[I]** (S35) [class.mem.general]/4 does not list a using-enum-declaration among the member-declarations that declare
+  no member, whose other member-declarations "shall either declare at least one member name of the class or declare at
+  least one unnamed bit-field"; read with [enum.udecl]/2, one of an enumeration without enumerators is equivalent to no
+  using-declaration and well-formed, also twice (`enum-udecl-class-single-empty.cpp`; catalogue
+  `using-enum-empty-duplicate`: Clang rejects the second as a redeclaration). Candidate Core issue.
+- **[D]** (S35) Bugs found and fixed: [namespace.udecl]/3 in semantic analysis called an enumerator of the class's own
+  member enumeration "not an enumerator" (`struct S { enum E { a }; using E::a; };`, since S27, both tools), its entity
+  being bound only when analysis reaches the enumeration among the members; it is recognized by its event, a
+  declaration in an enumeration scope, until then (`Env.namesEnumerator`, C++ `namesEnumerator`); an unqualified name
+  found in a class scope through a member using-declarator naming an enumerator that is no class member was not
+  access-checked (`struct B { using E::a; }; struct D : private B {}; struct D2 : D { int f() { return (int)a; } };`,
+  since S27; the qualified `D2::a` was): `Env.bound` now names it as found in the class, so `Env.memberOkIn` applies the
+  using-declarator's access (`Formal/Binding.lean`, `bound_without_using`, `bound_via_using`;
+  `ill-udecl-class-private-base-enumerator.cpp`); and the init-statements above.
 - **[D]** (S34) Semantic analysis of `typeid` ([expr.typeid]; `.typeidType`, `.typeidExpr` in `elabExprCore`,
   C++ `EKind::TypeidType`, `TypeidExpr`): /8 first, `std::type_info` the class of the implementation's
   `<typeinfo>` found by its keys as `Env.badCastClass` finds `bad_cast` (`Env.stdImplClass`, `typeInfoClass`)

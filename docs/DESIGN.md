@@ -123,6 +123,16 @@ section numbers below refer to it.
   (`State.memberFns`); a program the parser rejected before gains only the second using-declarator's
   `memberUsing` events, which the read `member(cls, name)` already answers, and the class search, a function of
   what it reads, gives each declaration once (`onceEach`), so `Read.matches` and the reuse theorem are unchanged.
+- A using-enum-declaration adds a read and no event (S35): it is equivalent to a using-declaration for each
+  enumerator ([enum.udecl]/2), so it commits the `usingDecl` or `memberUsing` events of those using-declarators,
+  which the reads `names` and `member` already answer; but the parser keeps no table of names, so to know the
+  enumerators it reads the log through `declsIn(scope)`, answered by every `decl` event of a scope (the
+  enumerators of an enumeration scope, in the order of the enumerator-list), the lookup `enumerators(s)` of the
+  classification query making it. Reason: the enumerators are declarations of the log, so their list must be a
+  read for tracked reuse to cover it (`Formal/Lookup.lean`, `declsIn_matches`, `enumerators_reads`); a read keyed
+  by the scope rather than by the enumeration because the enumeration scope is what the enumerators' events name,
+  and `enumScopeOf` gives it as for `using E::a;`. The generator needed no change: a read alternative may match on
+  a subset of an event's fields. Programs without a using-enum-declaration print the same log.
 - A field of type `T?~` is an optional printed only when present (S24), as `T*~` is a list printed only
   when not empty: `Fun.free`'s namespace, `ns:NsId?~`, so that the printed table of functions of a
   program without a namespace-definition stays as it was. In C++ the test is the ID's `NONE`, or the
@@ -796,7 +806,11 @@ Where the work actually stands, and what was deliberately done out of order:
   `type_info` objects semantic analysis creates, one per type, named by the Itanium mangling of the
   subset's types, the dynamic type read from the record with the construction states' checks
   ([class.cdtor]/5), `std::bad_typeid` decided as `std::bad_cast` is, and `==` and `!=` on them by
-  [over.match.oper]/3 with rewritten and reversed candidates and their tie-breakers (S34), and so
+  [over.match.oper]/3 with rewritten and reversed candidates and their tie-breakers (S34), and
+  using-enum-declarations at namespace, block and class scope: the enumeration designated by type-only lookup, then
+  a using-declarator `E::a` for each enumerator, read from the log in the order of the enumerator-list by a new
+  read, so their events, lookups, conflicts, /8 and access are S26's and S27's, no event kind and no entity new
+  ([enum.udecl]; S35), and so
   is overloading of functions, member functions,
   constructors and assignment operators (S3, S4); templates are not.
 - Step 1 is built for what the subset uses (S6):

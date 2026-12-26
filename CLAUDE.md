@@ -116,7 +116,7 @@ DESIGN.md, build order).
   [namespace.udecl]/8 for member functions after /11's hiding, and default member initializers as
   full-expressions of their own (S32, below); and the implementation's `<typeinfo>` with the origin of tokens,
   and `dynamic_cast` to lvalue reference types (S33, below); and `typeid` with the `type_info` objects, and `==`
-  and `!=` on them by [over.match.oper]/3 (S34, below).
+  and `!=` on them by [over.match.oper]/3 (S34, below); and using-enum-declarations (S35, below).
   `tests/run/run.py` checks each
   program's result against its expectation and against binaries built by the
   compilers.
@@ -642,7 +642,39 @@ DESIGN.md, build order).
   `Formal/Overload.lean` (`rewriteTie_asymm`, `betterOperator_asymm`, `selectOperator_correct`,
   `rewritten_not_better`, `betterOperator_plain`) prove the cheap properties. Catalogue: `sizeof-function-type` (GCC),
   `typeid-member-without-object` (GCC), `unevaluated-prvalue-destructor` (now Clang and GCC).
-- Next: `using enum` ([enum.udecl]); then an anonymous union of a namespace with internal linkage
+- Using-enum-declarations (S35, MODEL.md 2.1, 2.3, 3, 5 and 14): `using enum` using-enum-declarator `;` at namespace,
+  block and class scope in both parsers (`Parse.usingEnumDeclaration`, `memberUsingEnumDeclaration`,
+  `usingEnumDeclarator`), replacing S26's three stops. The declarator by type-only lookup ([enum.udecl]/1: `.typeOnly`,
+  `inNs(s, types)`, `memberTypes(c)` with `State.memberTypeAccessible`), so a variable, function or data member of the
+  name does not hide the enumeration and a typedef-name designates its enumeration; nothing found, a class, `int` or a
+  namespace ill-formed with the rule in the message; a simple-template-id and a splice-type-specifier stop. It is
+  equivalent to a using-declaration for each enumerator (/2): the parser reads the enumerators from the log with the
+  new read `declsIn(scope)` (the `decl` events of the enumeration's scope, `enumScopeOf`), through the lookup
+  `.enumerators s` (`Found.enumerators`; C++ `Lookup::Enumerators`, `Found.named`), and runs for each, in the order of
+  the enumerator-list, the using-declarator `E::a` (`usingDeclarator`, `memberUsingDeclarator`, the tails of S26's and
+  S27's using-declarations factored out): one `usingDecl` event, or in a class one `memberUsing` event with the
+  member-declaration's access, per enumerator, no new event kind or field, schema read generated with no generator
+  change. So lookup, member access (`s.orange`, `S::orange`, `p->orange`, derived classes), /8, /10 (both sentences,
+  both orders; /4's example) and access are S26's and S27's, and semantic analysis needs no change for them. [I] the
+  loci are immediately after the using-enum-declaration; [I] `using enum E;` where E's unscoped enumerators are bound
+  names those same enumerators, no conflict, while another enumeration's unscoped enumerator of the name conflicts in
+  either order (S26's host-scope reading extended to the scope an unscoped enumerator binds its name in, [dcl.enum]/12;
+  candidate Core issue); [I] /14 adds no check beyond the enumeration's name's; [I] an enumeration without enumerators
+  is equivalent to no using-declaration ([class.mem.general]/4 omits using-enum-declarations; candidate Core issue).
+  Bugs found and fixed: [namespace.udecl]/3 called an enumerator of the class's own member enumeration not an
+  enumerator (`struct S { enum E { a }; using E::a; };`, since S27; `Env.namesEnumerator`); an unqualified name found
+  through a base class's member using-declarator naming a non-member enumerator was not access-checked (since S27;
+  `Env.bound`); `for (using N::x; ;)` was accepted and `for (using namespace N; ;)` rejected with an internal message
+  ([stmt.pre]/1). Every log of a program without a using-enum-declaration is unchanged. `Formal/Lookup.lean`
+  (`declsIn_matches`, `enumerators_reads`, `enumerators_found`, `enumerators_mem`, `enumerators_complete`,
+  `declsOf_usings_only`), `Formal/Entities.lean` (`usingEnumDeclaration_state`, `memberUsingEnumDeclaration_state`,
+  `usingEnumDeclaration_tables`, `memberUsingEnumDeclaration_tables`, `usingDeclarator_state`,
+  `memberUsingDeclarator_state`) and `Formal/Binding.lean` (`bound_without_using`, `bound_via_using`) prove the cheap
+  properties. Catalogue: `using-enum-type-only-lookup`, `using-declarator-own-member-enumerator`,
+  `using-declarator-enumerator-two-bases` (GCC), `using-enum-empty-duplicate`, `using-enum-declarator-duplicate`,
+  `using-declarator-later-enumerator` (Clang), and probes 2 of `using-declarator-member-conflict` and
+  `using-declarator-parameter-name`.
+- Next: an anonymous union of a namespace with internal linkage
   ([class.union.anon]/2, GCC rejects it); then the names of the `type_info` objects of local classes and
   enumerations (<local-name>, the mangler has it: it needs the function each is declared in; only when the function's
   local entities of that name are one, discriminators differing between Clang and GCC; not in constructors and
@@ -658,7 +690,9 @@ DESIGN.md, build order).
   initialization of a pointer converted to a base class (`B* p = &d;` and the `dynamic_cast`s of S22, dynamic in both
   implementations today, [basic.start.static]/2); S24's small follow-ups (a redeclaration by a qualified name that is
   not a definition, default arguments in block-scope function declarations, `extern` declarations, the C++
-  ill-formed messages that still differ from the reference's); [class.member.lookup]/6 for unqualified names in a
+  ill-formed messages that still differ from the reference's, among them the access messages of member names); the
+  using-enum-declarators S35 leaves out (a simple-template-id and a splice-type-specifier, with templates and
+  reflection; an opaque-enum-declaration's enumeration); [class.member.lookup]/6 for unqualified names in a
   class being defined (only the lookups semantic analysis makes are compared today; S31's `struct S { struct x {};
   x a; int x; };` among them); the source manager's file names in messages; only after those, the performance of the
   states' lookups (each allocation's list is scanned) and of the log's reads.
