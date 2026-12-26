@@ -623,7 +623,27 @@ def catalogue : List Entry := [
     standard := "A pointer to member converts to one of a complete class derived from its class only; in the initializer of a static data member of D, not a complete-class context, D is incomplete, so `&B::x == &D::y` there, whose composite pointer type is `int D::*`, is ill-formed."
     behavior := "Clang accepts the comparison and evaluates it as a constant expression."
     switch := none
-    clang := .has probed, gcc := .lacks probed, msvc := .unknown }
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown },
+  { id := "base-init-call-constant", kind := .extension, rules := ["[class.base.init]/18", "[expr.const.core]/2"]
+    standard := "A member function called for an object under construction in its ctor-initializer before all the mem-initializers for its base classes have completed has undefined behavior, so it is not a core constant expression: a constexpr variable of class B whose constructor is `constexpr B() : A(f()) {}`, f a constexpr member function of B, is ill-formed, and so is one of [class.base.init]/18's D with `C(f())`."
+    behavior := "Clang's and GCC's constant evaluations accept both (Clang diagnoses the call when the function called is a member of the base class A not yet initialized, GCC does not)."
+    switch := none
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "cdtor-before-construction-constant", kind := .extension, rules := ["[class.cdtor]/1", "[class.cdtor]/3", "[expr.const.core]/2"]
+    standard := "Converting a pointer to an object to a pointer to its base class, or forming a pointer to its direct non-static member, before its construction has started, or converting through a base class subobject whose construction has not started, has undefined behavior, so it is not a core constant expression: in a constexpr variable's initialization, a mem-initializer converting a pointer to a later member to its base class, forming a pointer to that member's member, or converting `this` to a base class through a later base class, is ill-formed."
+    behavior := "Clang's and GCC's constant evaluations accept them (both diagnose a call of a member function of the member whose construction has not started)."
+    switch := none
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "cdtor-after-destruction-constant", kind := .extension, rules := ["[class.cdtor]/3", "[expr.const.core]/2"]
+    standard := "Converting a pointer to an object to a pointer to its base class through a base class subobject whose destruction has completed has undefined behavior, so it is not a core constant expression: in a constant evaluation, a destructor of D's base class B converting D* to A* through D's base class C, derived from A and destroyed before B, is ill-formed."
+    behavior := "Clang's and GCC's constant evaluations accept the conversion."
+    switch := none
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "cdtor-virtual-sibling-constant", kind := .extension, rules := ["[class.cdtor]/4", "[expr.const.core]/2"]
+    standard := "During the destruction of D's base class subobject B, a virtual call through an explicit class member access whose object expression refers to B's sibling A, a base class subobject of the complete object that is neither B nor a base of B, has undefined behavior, so it is not a core constant expression."
+    behavior := "Clang's and GCC's constant evaluations accept the call, Clang running A's own function and GCC D's final overrider."
+    switch := none
+    clang := .has probed, gcc := .has probed, msvc := .unknown }
 ]
 
 /-- The catalogue and the dialects agree: where an entry is modelled and a compiler's

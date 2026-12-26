@@ -12,6 +12,11 @@ Probes NAME.sem.cpp and NAME.N.sem.cpp are programs: the abstract machine in the
 dialect must give the outcome on the first line (`// expect: ...`); a compiler has the
 deviation if it accepts a program expected to be ill-formed, or exits otherwise than
 expected; where the entry is modelled its binary must exit as the dialect says.
+Probes NAME.ce.cpp and NAME.N.ce.cpp are translation units the draft makes ill-formed because
+a constant expression's evaluation has undefined behavior ([expr.const.core]/2), through
+constructs outside the subset (constexpr functions): the standard dialect must stop them as
+`not in the reference yet` or `ill-formed`, never run them; a compiler has the deviation if it
+accepts one.
 Pragma lines are not compared.
 """
 import os, shutil, subprocess, sys
@@ -123,6 +128,22 @@ for row in rows:
             if built:
                 os.remove(out)
     if sems:
+        continue
+    ces = sorted(f for f in os.listdir(here)
+                 if f.endswith('.ce.cpp') and f.split('.')[0] == name)
+    for src in ces:
+        checked += 1
+        got = run([ref, 'run', '--dialect', 'standard', src]).stderr.decode().strip()
+        if not (got.startswith('not in the reference yet') or got.startswith('ill-formed')):
+            fail(f'{src}: standard dialect gives "{got}", expected a stop before running it')
+        for c, exe in compilers.items():
+            has = run([exe, '-std=c++2c', '-fsyntax-only', '-w', src]).returncode == 0
+            claim = status[c]
+            if claim.endswith('probed') and claim.startswith('has') != has:
+                fail(f'{src}: catalogue says {c} {claim}, but {exe} {"accepts" if has else "rejects"} it')
+            if modelled == 'modelled':
+                fail(f'{src}: a constant-evaluation probe of an entry the reference models')
+    if ces:
         continue
     if not os.path.exists(os.path.join(here, name + '.cpp')):
         # literal entries are probed by tests/literals, through cases tagged with the id
