@@ -758,7 +758,22 @@ def catalogue : List Entry := [
     standard := "A member using-declarator naming a base class's type alias and a member typedef of the class of that name denoting the same type do not potentially conflict ([basic.scope.scope]/6: they do not denote different entities), and the using-declaration declares no member ([class.mem.general]/4), so the typedef is the class's only declaration of its name ([class.mem.general]/8). [I] Possibly a Core issue: compilers treat it as a redeclaration of the member."
     behavior := "Clang and GCC reject the typedef as a redefinition of, or conflicting with, the name the using-declaration introduced."
     switch := none
-    clang := .has probed, gcc := .has probed, msvc := .unknown }
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "using-declarator-hidden-inaccessible", kind := .missing, rules := ["[namespace.udecl]/11", "[namespace.udecl]/14", "[basic.scope.scope]/4"]
+    standard := "The set a member using-declarator of `D` names leaves out the base member functions that, considered as members of `D`, correspond to a function `D` declares (/11), so only the declarations left must be accessible (/14): `using B::f;` with `B::f(char)` private and `D::f(char)` declared after it is well-formed."
+    behavior := "Clang and GCC reject the using-declarator, `B::f(char)` being private, though `D::f(char)` hides it."
+    switch := none
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "using-declarator-hidden-inaccessible-earlier", kind := .missing, rules := ["[namespace.udecl]/11", "[namespace.udecl]/14"]
+    standard := "As `using-declarator-hidden-inaccessible`, with `D::f(char)` declared before the using-declarator: the private `B::f(char)` is hidden, not named, and need not be accessible."
+    behavior := "Clang rejects the using-declarator as naming the private `B::f(char)`; GCC accepts it when the hiding declaration precedes it."
+    switch := none
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown },
+  { id := "using-declarator-hidden-ref-qualifier", kind := .missing, rules := ["[namespace.udecl]/11", "[basic.scope.scope]/3", "[basic.scope.scope]/4"]
+    standard := "`B::g() &`, considered as a member of `D`, corresponds to `D::g()`: exactly one of them has no ref-qualifier and their object parameters, `D&` and `D&`, are the same after removing references ([basic.scope.scope]/3), so `using B::g;` does not name it (/11) and `d.g()` calls `D::g()`; likewise `B::k() const` and `D::k() const &` (probe 2)."
+    behavior := "GCC keeps `B::g() &` among the candidates and calls `d.g()` ambiguous, and `c.k()` for a const `D`; Clang hides them."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown }
 ]
 
 /-- The catalogue and the dialects agree: where an entry is modelled and a compiler's
