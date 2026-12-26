@@ -33,7 +33,14 @@ MODEL.md 2.1 and 5).
   home are S30's (`memberSetS30`, `homeOfS30`, the members of the latest one's kind): every program without a
   type and a non-type of one name in a class scope keeps its lookup sets; `inScope_class_same`: and the
   innermost lookup there finds what it found before. The reuse theorem (`classify_reuse`) is unchanged: S31
-  adds no event and no read, the reads `names` and `member` answering the same events. -/
+  adds no event and no read, the reads `names` and `member` answering the same events.
+- (S35) `declsIn_matches`: the new read of the declarations of a scope is answered by exactly the `decl`
+  events that bind a name there, so `classify_reuse` covers the lookup of an enumeration's enumerators
+  (`enumerators`) with `matches` as generated; `enumerators_reads`: that lookup makes only that read;
+  `enumerators_found`, `enumerators_mem`, `enumerators_complete`: it gives exactly the enumerators the log
+  declares in the enumeration's scope, with their names, in the order of the enumerator-list;
+  `declsOf_usings_only`: a search whose events are the using-declarators a using-enum-declaration commits
+  finds the declarations they name. -/
 namespace LookupProps
 open Cxx Cxx.Lookup Cxx.Query
 
@@ -747,5 +754,69 @@ theorem inScope_class_same (s : Read → Log) (sc : Scope) (c : ClassId) (n : St
   generalize (membersOf (s (.member c n))).filter (!·.viaUsing) = own at h ⊢
   rw [keptMembers_same own h, memberSet_same own h, homeOf_same c own h]
   cases own <;> rfl
+
+
+/-! ### Using-enum-declarations (S35) -/
+
+/-- The read of the declarations of scope `s` is answered by the `decl` events that bind a name in `s`, and by
+no other event: for an enumeration scope, its enumerators ([basic.scope.enum]/1). So `classify_reuse` covers
+the lookup of an enumeration's enumerators, and a declaration invalidates exactly the classifications that
+read the declarations of its scope. -/
+theorem declsIn_matches (s : ScopeId) (e : Event) :
+    (Read.declsIn s).matches e = true ↔ ∃ n k, e = .decl s n k := by
+  cases e <;> simp [Read.matches]
+  constructor
+  · rintro rfl; simp
+  · rintro ⟨rfl, -⟩; rfl
+
+/-- The lookup of the enumerators of the enumeration whose scope is `s` makes one read, `declsIn s`, and
+reads neither σ nor α. -/
+theorem enumerators_reads (cx : Ctx) (s : ScopeId) (n : String) (h : cx.lookup = .enumerators s) :
+    (classifyTraced cx n).2 = [.declsIn s] := by
+  simp [classifyTraced, runTraced, Ctx.qctx, h, classifyQ, trace, ask, bind, Query.bind, pure]
+
+/-- What the lookup of the enumerators gives: the `decl` events of the scope `s` in the log, each with its
+name, in the order of the log (the order of the enumerator-list, MODEL.md 2.1), and nothing else. -/
+theorem enumerators_found (cx : Ctx) (s : ScopeId) (n : String) (h : cx.lookup = .enumerators s) :
+    (classify cx n).enumerators =
+      ((cx.st.log.filter fun p => (Read.declsIn s).matches p.2).filterMap fun p => match p.2 with
+        | .decl _ m _ => some (p.1, m)
+        | _ => none).reverse := by
+  unfold classify Ctx.qctx
+  rw [h]
+  rfl
+
+/-- So an enumerator the lookup gives is a declaration of the scope `s` in the log, with its name. -/
+theorem enumerators_mem (cx : Ctx) (s : ScopeId) (n : String) (h : cx.lookup = .enumerators s)
+    (i : EventId) (m : String) (hm : (i, m) ∈ (classify cx n).enumerators) :
+    ∃ k, (i, Event.decl s m k) ∈ cx.st.log := by
+  rw [enumerators_found cx s n h, List.mem_reverse, List.mem_filterMap] at hm
+  obtain ⟨⟨j, e⟩, hp, he⟩ := hm
+  rw [List.mem_filter] at hp
+  obtain ⟨n', k, rfl⟩ := (declsIn_matches s e).mp hp.2
+  simp only [Option.some.injEq, Prod.mk.injEq] at he
+  obtain ⟨rfl, rfl⟩ := he
+  exact ⟨k, hp.1⟩
+
+/-- Conversely, every declaration of the scope `s` in the log is among them. -/
+theorem enumerators_complete (cx : Ctx) (s : ScopeId) (n : String) (h : cx.lookup = .enumerators s)
+    (i : EventId) (m : String) (k : Lookup.Kind) (hm : (i, Event.decl s m k) ∈ cx.st.log) :
+    (i, m) ∈ (classify cx n).enumerators := by
+  rw [enumerators_found cx s n h, List.mem_reverse, List.mem_filterMap]
+  exact ⟨(i, .decl s m k), List.mem_filter.mpr ⟨hm, (declsIn_matches s _).mpr ⟨m, k, rfl⟩⟩, rfl⟩
+
+/-- A search of a scope whose events of the name are using-declarators only (those a using-enum-declaration
+commits, S35) gives the declarations they name ([basic.lookup.general]/3), each once: the enumerators. -/
+theorem declsOf_usings_only (evs : Log) (w : Want)
+    (h : ∀ p ∈ evs, ∃ s n k t, p.2 = .usingDecl s n k t) :
+    declsOf evs w true = dedupDecls (evs.filterMap fun p => match p.2 with
+      | .usingDecl _ _ k t => if w.ok k then some (t, k) else none
+      | _ => none) := by
+  unfold declsOf
+  congr 1
+  apply filterMap_congr_mem
+  intro p hp
+  obtain ⟨s, n, k, t, he⟩ := h p hp
+  simp [he]
 
 end LookupProps

@@ -509,6 +509,71 @@ struct Parser {
     k.scope = f.nsScope;
     return k;
   }
+  // One using-declarator at namespace or block scope, with terminal name `name`, after the lookup for it
+  // found `f` (`member`: the class its nested-name-specifier names, if it names one), its index in
+  // `ast.usings` appended to `out`: nothing found is ill-formed ([basic.lookup.general]/1), and so is a
+  // namespace ([namespace.udecl]/6). Each declaration it names is checked against the declarations of the
+  // innermost scope and those its earlier using-declarators name (/10, by their kinds; semantic analysis
+  // compares the others). At its locus, immediately after it ([basic.scope.pdecl]/4), it binds `name` in the
+  // innermost scope to those declarations, fixed there (/9): one `usingDecl` event for each. Errors are
+  // reported at `pos`. Mirrors usingDeclarator in Parser.lean.
+  bool usingDeclarator(Str name, const Found& f, ClassId member, Vec<u32>& out) {
+    char m[480];
+    if (f.ambiguous) {
+      lookup::ambiguityMessage(f, m, sizeof m, name);
+      return fail(m);
+    }
+    if (f.kind == Found::None) {
+      snprintf(m, sizeof m, "no declaration of '%.*s' is found by the lookup for the using-declarator ([namespace.udecl]/1, [basic.lookup.general]/1)",
+               (int)name.n, name.p);
+      return fail(m);
+    }
+    if (f.isNamespace()) {
+      snprintf(m, sizeof m, "a using-declaration names the namespace '%.*s', which it shall not ([namespace.udecl]/6)", (int)name.n, name.p);
+      return fail(m);
+    }
+    // the declarations it names: those found with their kinds; of a class, its lookup set
+    Vec<lookup::Named> named;
+    if (member.v != NONE) {
+      Vec<u32> set;
+      lk.lookupSet(f, name, set);
+      for (u32 i = 0; i < set.n; i++) named.push(lookup::Named{EventId{set[i]}, kindOf(f)});
+      free(set.p);
+    } else {
+      for (u32 i = 0; i < f.namedN; i++) named.push(f.named(i));
+    }
+    // [namespace.udecl]/10: a declaration it names that potentially conflicts with a declaration of
+    // the scope it inhabits (whose host scope that is, [basic.scope.scope]/2; MODEL.md 14 [I]), or
+    // with one that an earlier using-declaration there names, unless both are functions; a
+    // using-declarator corresponds to no parameter ([basic.scope.scope]/4, [basic.scope.block]/2)
+    Found prior = lk.classify(Lookup::Innermost, name);
+    bool withDirect = false, withEarlier = false;
+    for (u32 i = 0; i < named.n; i++) {
+      for (u32 j = 0; !prior.parent && j < prior.namedN; j++) withDirect |= kindsConflict(named[i].kind, prior.named(j).kind) == 1;
+      for (u32 j = 0; j < prior.viaN; j++)
+        withEarlier |= named[i].id != prior.via(j).id && kindsConflict(named[i].kind, prior.via(j).kind) == 1;
+    }
+    if (withDirect || withEarlier) {
+      free(named.p);
+      if (withDirect) lookup::usingNamesConflictMessage(m, sizeof m, name);
+      else lookup::usingPairConflictMessage(m, sizeof m, name);
+      return fail(m);
+    }
+    lookup::ScopeId here = lk.innermost().id;
+    UsingDecl u;
+    u.name = name;
+    u.namedFrom = ast.ids.n;
+    for (u32 i = 0; i < named.n; i++) ast.ids.push(named[i].id.v);
+    u.namedN = named.n;
+    u.found = refOf(f, name);
+    u.member = member;
+    u.prior = refOf(prior, name);
+    ast.usings.push(u);
+    out.push(ast.usings.n - 1);
+    for (u32 i = 0; i < named.n; i++) lk.add(lookup::Event::mkUsingDecl(here, name, named[i].kind, named[i].id));
+    free(named.p);
+    return true;
+  }
   // using-declaration after `using` ([namespace.udecl]), up to and including `;`, in a namespace or a
   // block scope: each using-declarator of the using-declarator-list in turn, as a sequence of
   // using-declarations (/1, footnote), its index in `ast.usings` appended to `out`. A
@@ -613,59 +678,7 @@ struct Parser {
       } else {
         return fail("the nested-name-specifier of a using-declarator names a namespace, a class or an enumeration ([namespace.udecl]/1)");
       }
-      if (f.ambiguous) {
-        lookup::ambiguityMessage(f, m, sizeof m, name);
-        return fail(m);
-      }
-      if (f.kind == Found::None) {
-        snprintf(m, sizeof m, "no declaration of '%.*s' is found by the lookup for the using-declarator ([namespace.udecl]/1, [basic.lookup.general]/1)",
-                 (int)name.n, name.p);
-        return fail(m);
-      }
-      if (f.isNamespace()) {
-        snprintf(m, sizeof m, "a using-declaration names the namespace '%.*s', which it shall not ([namespace.udecl]/6)", (int)name.n, name.p);
-        return fail(m);
-      }
-      // the declarations it names: those found with their kinds; of a class, its lookup set
-      Vec<lookup::Named> named;
-      if (member.v != NONE) {
-        Vec<u32> set;
-        lk.lookupSet(f, name, set);
-        for (u32 i = 0; i < set.n; i++) named.push(lookup::Named{EventId{set[i]}, kindOf(f)});
-        free(set.p);
-      } else {
-        for (u32 i = 0; i < f.namedN; i++) named.push(f.named(i));
-      }
-      // [namespace.udecl]/10: a declaration it names that potentially conflicts with a declaration of
-      // the scope it inhabits (whose host scope that is, [basic.scope.scope]/2; MODEL.md 14 [I]), or
-      // with one that an earlier using-declaration there names, unless both are functions; a
-      // using-declarator corresponds to no parameter ([basic.scope.scope]/4, [basic.scope.block]/2)
-      Found prior = lk.classify(Lookup::Innermost, name);
-      bool withDirect = false, withEarlier = false;
-      for (u32 i = 0; i < named.n; i++) {
-        for (u32 j = 0; !prior.parent && j < prior.namedN; j++) withDirect |= kindsConflict(named[i].kind, prior.named(j).kind) == 1;
-        for (u32 j = 0; j < prior.viaN; j++)
-          withEarlier |= named[i].id != prior.via(j).id && kindsConflict(named[i].kind, prior.via(j).kind) == 1;
-      }
-      if (withDirect || withEarlier) {
-        free(named.p);
-        if (withDirect) lookup::usingNamesConflictMessage(m, sizeof m, name);
-        else lookup::usingPairConflictMessage(m, sizeof m, name);
-        return fail(m);
-      }
-      lookup::ScopeId here = lk.innermost().id;
-      UsingDecl u;
-      u.name = name;
-      u.namedFrom = ast.ids.n;
-      for (u32 i = 0; i < named.n; i++) ast.ids.push(named[i].id.v);
-      u.namedN = named.n;
-      u.found = refOf(f, name);
-      u.member = member;
-      u.prior = refOf(prior, name);
-      ast.usings.push(u);
-      out.push(ast.usings.n - 1);
-      for (u32 i = 0; i < named.n; i++) lk.add(lookup::Event::mkUsingDecl(here, name, named[i].kind, named[i].id));
-      free(named.p);
+      if (!usingDeclarator(name, f, member, out)) return false;
       pos++;
       if (isPunct(",")) {
         pos++;
@@ -673,6 +686,97 @@ struct Parser {
       }
       return expect(";");
     }
+  }
+  // One using-declarator that is a member-declaration of class `cid` with access `acc`, at the place
+  // `place`, `nplace` and line `ln`, with terminal name `name`, after the lookup for it found `f` (`cls`: the
+  // class its nested-name-specifier names, if it names one, `base` whether that is a base class of `cid`),
+  // appended to `out`: nothing found, a namespace (/6) and, without a base class, a type (/3) are ill-formed.
+  // Each declaration it names must not be named by an earlier using-declarator of the class (/8), nor
+  // potentially conflict, as far as kinds tell, with a member of the class or a declaration an earlier
+  // using-declarator of it names (/10). At its locus ([basic.scope.pdecl]/4) it binds `name` in the scope of
+  // the class: one `memberUsing` event for each declaration it names. Errors are reported at `pos`. Mirrors
+  // memberUsingDeclarator in Parser.lean.
+  bool memberUsingDeclarator(ClassId cid, Access acc, u32 place, u32 nplace, u32 ln, Str name, const Found& f, ClassId cls,
+                             bool base, Vec<MemberUsing>& out) {
+    char m[480];
+    if (f.ambiguous) {
+      lookup::ambiguityMessage(f, m, sizeof m, name);
+      return fail(m);
+    }
+    if (f.kind == Found::None) {
+      snprintf(m, sizeof m, "no declaration of '%.*s' is found by the lookup for the using-declarator ([namespace.udecl]/1, [basic.lookup.general]/1)",
+               (int)name.n, name.p);
+      return fail(m);
+    }
+    if (f.isNamespace()) {
+      snprintf(m, sizeof m, "a using-declaration names the namespace '%.*s', which it shall not ([namespace.udecl]/6)", (int)name.n, name.p);
+      return fail(m);
+    }
+    // the declarations it names: those found with their kinds; of a class, every member of the name
+    // of the class where they were found ([namespace.udecl]/1: "class and enumeration declarations
+    // that would be discarded are merely ignored when checking for ambiguity", [basic.lookup.general]/4)
+    Vec<lookup::Named> named;
+    if (cls.v != NONE) {
+      lk.ownNamed(f.decl, name, named);
+    } else {
+      for (u32 i = 0; i < f.namedN; i++) named.push(f.named(i));
+    }
+    // [namespace.udecl]/3: without a base class, only enumerators: a type is none
+    bool notBase = false;
+    for (u32 i = 0; i < named.n; i++) notBase |= !base && named[i].kind.k != Kind::NonType;
+    // the class's own members of the name, and the declarations its earlier using-declarators name
+    Found prior = lk.classify(Lookup::Innermost, name);
+    Kind ownKind = kindOf(prior);
+    bool hasOwn = prior.kind != Found::None;
+    bool dup = false, withOwn = false, withEarlier = false;
+    for (u32 i = 0; i < named.n; i++) {
+      for (u32 j = 0; j < prior.viaN; j++) {
+        // [namespace.udecl]/8; for a member function semantic analysis's, after /11's hiding
+        dup |= named[i].id == prior.via(j).id && !lk.isMemberFn(named[i].id);
+        withEarlier |= named[i].id != prior.via(j).id && kindsConflict(named[i].kind, prior.via(j).kind) == 1;
+      }
+      if (hasOwn) withOwn |= kindsConflict(named[i].kind, ownKind) == 1;
+    }
+    if (notBase || dup || withOwn || withEarlier) {
+      free(named.p);
+      if (notBase) {
+        lookup::memberUsingNotBase(m, sizeof m, name);
+        return fail(m);
+      }
+      if (dup) {
+        lookup::memberUsingDuplicate(m, sizeof m, name);
+        return fail(m);
+      }
+      if (withOwn) lookup::usingNamesConflictMessage(m, sizeof m, name);
+      else lookup::usingPairConflictMessage(m, sizeof m, name);
+      return fail(m);
+    }
+    MemberUsing u;
+    u.name = name;
+    u.access = acc;
+    u.namedFrom = ast.ids.n;
+    for (u32 i = 0; i < named.n; i++) ast.ids.push(named[i].id.v);
+    u.namedN = named.n;
+    // [namespace.udecl]/14: every declaration named shall be accessible; which are named, /11 leaving
+    // out base member functions that correspond to one of the class, semantic analysis decides
+    if (cls.v != NONE) {
+      Vec<u32> bad;
+      lk.inaccessible(cls, name, bad);
+      u.inacFrom = ast.ids.n;
+      for (u32 i = 0; i < bad.n; i++) ast.ids.push(bad[i]);
+      u.inacN = bad.n;
+      free(bad.p);
+    }
+    u.found = refOf(f, name);
+    u.cls = cls;
+    u.base = base;
+    u.line = ln;
+    u.place = place;
+    u.nplace = nplace;
+    out.push(u);
+    lk.declareMemberUsing(cid, acc, name, named.p, named.n);
+    free(named.p);
+    return true;
   }
   // using-declaration after `using` as a member-declaration of class `cid` with access `acc`
   // ([namespace.udecl]/3, /16), up to and including `;`: each using-declarator in turn (/1, footnote),
@@ -804,83 +908,7 @@ struct Parser {
       } else {
         return fail("the nested-name-specifier of a using-declarator names a namespace, a class or an enumeration ([namespace.udecl]/1)");
       }
-      if (f.ambiguous) {
-        lookup::ambiguityMessage(f, m, sizeof m, name);
-        return fail(m);
-      }
-      if (f.kind == Found::None) {
-        snprintf(m, sizeof m, "no declaration of '%.*s' is found by the lookup for the using-declarator ([namespace.udecl]/1, [basic.lookup.general]/1)",
-                 (int)name.n, name.p);
-        return fail(m);
-      }
-      if (f.isNamespace()) {
-        snprintf(m, sizeof m, "a using-declaration names the namespace '%.*s', which it shall not ([namespace.udecl]/6)", (int)name.n, name.p);
-        return fail(m);
-      }
-      // the declarations it names: those found with their kinds; of a class, every member of the name
-      // of the class where they were found ([namespace.udecl]/1: "class and enumeration declarations
-      // that would be discarded are merely ignored when checking for ambiguity", [basic.lookup.general]/4)
-      Vec<lookup::Named> named;
-      if (cls.v != NONE) {
-        lk.ownNamed(f.decl, name, named);
-      } else {
-        for (u32 i = 0; i < f.namedN; i++) named.push(f.named(i));
-      }
-      // [namespace.udecl]/3: without a base class, only enumerators: a type is none
-      bool notBase = false;
-      for (u32 i = 0; i < named.n; i++) notBase |= !base && named[i].kind.k != Kind::NonType;
-      // the class's own members of the name, and the declarations its earlier using-declarators name
-      Found prior = lk.classify(Lookup::Innermost, name);
-      Kind ownKind = kindOf(prior);
-      bool hasOwn = prior.kind != Found::None;
-      bool dup = false, withOwn = false, withEarlier = false;
-      for (u32 i = 0; i < named.n; i++) {
-        for (u32 j = 0; j < prior.viaN; j++) {
-          // [namespace.udecl]/8; for a member function semantic analysis's, after /11's hiding
-          dup |= named[i].id == prior.via(j).id && !lk.isMemberFn(named[i].id);
-          withEarlier |= named[i].id != prior.via(j).id && kindsConflict(named[i].kind, prior.via(j).kind) == 1;
-        }
-        if (hasOwn) withOwn |= kindsConflict(named[i].kind, ownKind) == 1;
-      }
-      if (notBase || dup || withOwn || withEarlier) {
-        free(named.p);
-        if (notBase) {
-          lookup::memberUsingNotBase(m, sizeof m, name);
-          return fail(m);
-        }
-        if (dup) {
-          lookup::memberUsingDuplicate(m, sizeof m, name);
-          return fail(m);
-        }
-        if (withOwn) lookup::usingNamesConflictMessage(m, sizeof m, name);
-        else lookup::usingPairConflictMessage(m, sizeof m, name);
-        return fail(m);
-      }
-      MemberUsing u;
-      u.name = name;
-      u.access = acc;
-      u.namedFrom = ast.ids.n;
-      for (u32 i = 0; i < named.n; i++) ast.ids.push(named[i].id.v);
-      u.namedN = named.n;
-      // [namespace.udecl]/14: every declaration named shall be accessible; which are named, /11 leaving
-      // out base member functions that correspond to one of the class, semantic analysis decides
-      if (cls.v != NONE) {
-        Vec<u32> bad;
-        lk.inaccessible(cls, name, bad);
-        u.inacFrom = ast.ids.n;
-        for (u32 i = 0; i < bad.n; i++) ast.ids.push(bad[i]);
-        u.inacN = bad.n;
-        free(bad.p);
-      }
-      u.found = refOf(f, name);
-      u.cls = cls;
-      u.base = base;
-      u.line = ln;
-      u.place = place;
-      u.nplace = nplace;
-      out.push(u);
-      lk.declareMemberUsing(cid, acc, name, named.p, named.n);
-      free(named.p);
+      if (!memberUsingDeclarator(cid, acc, place, nplace, ln, name, f, cls, base, out)) return false;
       pos++;
       if (isPunct(",")) {
         pos++;
@@ -888,6 +916,161 @@ struct Parser {
       }
       return expect(";");
     }
+  }
+  // [enum.udecl]/1: the message for a using-enum-declarator whose type-only lookup finds no type
+  // (usingEnumNoType in Parser.lean).
+  bool usingEnumNoType(Str n) {
+    char m[320];
+    snprintf(m, sizeof m,
+             "no type named '%.*s' is found by the type-only lookup for the using-enum-declarator ([enum.udecl]/1, [basic.lookup.general]/1, /4)",
+             (int)n.n, n.p);
+    return fail(m);
+  }
+  // using-enum-declarator at `pos`, after `using enum`, up to and including the `;` of its
+  // using-enum-declaration ([enum.udecl]): the scope of the enumeration it designates in `s`. It names the
+  // set of declarations type-only lookup finds for it (/1; [basic.lookup.general]/4): unqualified lookup for
+  // an identifier, qualified lookup in the namespace or class its nested-name-specifier names for a
+  // qualified one (InNsTypes, MemberTypes, the member's access checked), so a variable, function or data
+  // member of the name does not hide the enumeration, and a typedef-name designates the type it denotes.
+  // Nothing found is ill-formed ([basic.lookup.general]/1), and so is a type that is not an enumeration (/1).
+  // A simple-template-id and a splice-type-specifier stop. Mirrors usingEnumDeclarator in Parser.lean.
+  bool usingEnumDeclarator(lookup::ScopeId& s) {
+    const char* templ = "a using-enum-declarator that is a simple-template-id is not in the reference yet";
+    if (isPunct("[:")) return fail("a using-enum-declarator that is a splice-type-specifier is not in the reference yet");
+    u32 start = pos;
+    TypeId t = 0;
+    Str n;
+    if (startsNested(pos)) {
+      Nested x;
+      u32 rest = pos;
+      int k = nestedName(pos, x, rest, true);
+      if (k < 0) return false;
+      if (k == 0) return fail("the nested-name-specifier of the using-enum-declarator names no namespace or type ([basic.lookup.qual.general]/1)");
+      pos = rest;
+      if (!isIdent(pos)) return fail("expected an identifier after the nested-name-specifier of the using-enum-declarator");
+      n = ts[pos].text;
+      if (isPunct("<", pos + 1)) {
+        pos++;
+        return fail(templ);
+      }
+      char m[320];
+      if (x.isNs) {
+        Found f = lk.classify(Lookup::InNsTypes, n, ClassId{}, x.sc.id);
+        if (f.ambiguous || f.nsAmbiguous) {
+          lookup::ambiguityMessage(f, m, sizeof m, n);
+          return fail(m);
+        }
+        if (f.kind != Found::Type) return usingEnumNoType(n);
+        t = f.ty;
+      } else if (types[x.ty].kind == TyKind::Class) {
+        ClassId c = types[x.ty].cls;
+        Found f = lk.classify(Lookup::MemberTypes, n, c);
+        if (f.ambiguous) {
+          lookup::ambiguityMessage(f, m, sizeof m, n);
+          return fail(m);
+        }
+        if (f.kind != Found::Type) return usingEnumNoType(n);
+        if (!lk.memberAccessible(c, n, true)) {
+          snprintf(m, sizeof m, "'%.*s' is a private or protected member", (int)n.n, n.p);
+          return fail(m);
+        }
+        t = f.ty;
+      } else {
+        // an enumeration's scope declares only enumerators
+        return usingEnumNoType(n);
+      }
+    } else {
+      if (!isIdent(pos)) return fail("expected a using-enum-declarator");
+      n = ts[pos].text;
+      if (isPunct("<", pos + 1)) {
+        pos++;
+        return fail(templ);
+      }
+      Found f = lk.classify(Lookup::TypeOnly, n);
+      char m[320];
+      if (f.ambiguous) {
+        lookup::ambiguityMessage(f, m, sizeof m, n);
+        return fail(m);
+      }
+      if (f.kind != Found::Type) return usingEnumNoType(n);
+      if (f.inaccessible) {
+        snprintf(m, sizeof m, "'%.*s' is a private or protected member", (int)n.n, n.p);
+        return fail(m);
+      }
+      t = f.ty;
+    }
+    pos++;
+    u32 after = pos;
+    pos = start;
+    if (types[t].kind != TyKind::Enum) {
+      char m[320];
+      snprintf(m, sizeof m,
+               "the using-enum-declarator '%.*s' designates a type that is not an enumeration ([enum.udecl]/1: a non-dependent type with a reachable enum-specifier)",
+               (int)n.n, n.p);
+      return fail(m);
+    }
+    s = lk.enumScopeOf(types[t].enm);
+    if (s.v == NONE) return fail("the enumeration of the using-enum-declarator has no scope here");
+    pos = after;
+    return expect(";");
+  }
+  // The enumerators of the enumeration whose scope is `s`, in the order of its enumerator-list: the
+  // declarations that bind their names in that scope ([basic.scope.enum]/1), by the classification query
+  // (Lookup::Enumerators, the read declsIn(s)). Mirrors enumeratorsOf in Parser.lean.
+  void enumeratorsOf(lookup::ScopeId s, Vec<u32>& out) {
+    Found es = lk.classify(Lookup::Enumerators, Str(""), ClassId{}, s);
+    for (u32 i = 0; i < es.namedN; i++) out.push(es.named(i).id.v);
+  }
+  // using-enum-declaration at `pos`, after `using enum` ([enum.udecl]), up to and including `;`, in a
+  // namespace or a block scope ([dcl.pre]/1): equivalent to a using-declaration for each enumerator of the
+  // enumeration its using-enum-declarator designates (/2), in the order of the enumerator-list, the
+  // using-declarator `E::a` for the enumerator `a`, whose lookup is the search of the enumeration's scope
+  // (InScope), with the checks of [namespace.udecl]/10 (usingDeclarator); each index in `ast.usings`
+  // appended to `out`. Mirrors usingEnumDeclaration in Parser.lean.
+  bool usingEnumDeclaration(Vec<u32>& out) {
+    u32 start = pos;
+    lookup::ScopeId s;
+    if (!usingEnumDeclarator(s)) return false;
+    u32 after = pos;
+    Vec<u32> es;
+    enumeratorsOf(s, es);
+    bool good = true;
+    for (u32 i = 0; good && i < es.n; i++) {
+      Str name = lk.log.v[es[i]].name;
+      Found f = lk.classify(Lookup::InScope, name, ClassId{}, s);
+      pos = start;
+      good = usingDeclarator(name, f, ClassId{}, out);
+    }
+    free(es.p);
+    if (!good) return false;
+    pos = after;
+    return true;
+  }
+  // using-enum-declaration at `pos`, after `using enum`, as a member-declaration of class `cid` with access
+  // `acc` ([class.mem.general]/1), at the place `place`, `nplace`, up to and including `;`: equivalent to a
+  // member using-declaration for each enumerator (/2), each a using-declarator `E::a` naming an enumerator,
+  // which needs no base class ([namespace.udecl]/3), with the access of the member-declaration (/16) and the
+  // checks of /8 and /10 (memberUsingDeclarator), appended to `out`. Mirrors memberUsingEnumDeclaration in
+  // Parser.lean.
+  bool memberUsingEnumDeclaration(ClassId cid, Access acc, u32 place, u32 nplace, Vec<MemberUsing>& out) {
+    u32 start = pos;
+    u32 ln = line();
+    lookup::ScopeId s;
+    if (!usingEnumDeclarator(s)) return false;
+    u32 after = pos;
+    Vec<u32> es;
+    enumeratorsOf(s, es);
+    bool good = true;
+    for (u32 i = 0; good && i < es.n; i++) {
+      Str name = lk.log.v[es[i]].name;
+      Found f = lk.classify(Lookup::InScope, name, ClassId{}, s);
+      pos = start;
+      good = memberUsingDeclarator(cid, acc, place, nplace, ln, name, f, ClassId{}, false, out);
+    }
+    free(es.p);
+    if (!good) return false;
+    pos = after;
+    return true;
   }
   // Whether the search in the class `c` for the terminal name `n` of a using-declarator whose
   // nested-name-specifier names `c` finds the injected-class-name of `c` ([class.pre]/2): the scope of `c`
@@ -2729,7 +2912,12 @@ struct Parser {
         return fail("a namespace-definition or namespace alias in a class, whose scope is not a namespace scope ([namespace.def.general]/1, [class.mem.general]/1)");
       // [namespace.udir]/2: a using-directive shall not appear in class scope
       if (isKw("using") && isKw("namespace", pos + 1)) return fail("a using-directive in a class scope ([namespace.udir]/2)");
-      if (isKw("using") && isKw("enum", pos + 1)) return fail("a using-enum-declaration is not in the reference yet");
+      if (isKw("using") && isKw("enum", pos + 1)) {
+        // a using-enum-declaration as a member-declaration ([class.mem.general]/1, [enum.udecl])
+        pos += 2;
+        if (!memberUsingEnumDeclaration(cid, acc, out.n, nested.n, usings)) return false;
+        continue;
+      }
       if (isKw("using") && isKw("typename", pos + 1)) return fail("a using-declarator with 'typename' is not in the reference yet");
       if (isKw("using")) {
         // a using-declaration as a member-declaration ([namespace.udecl]/3)
@@ -3241,12 +3429,13 @@ struct Parser {
   bool simple(u32& r) {
     u32 ln = line();
     u32 start = pos;
-    if (isKw("using") && isKw("enum", pos + 1)) return fail("a using-enum-declaration is not in the reference yet");
-    if (isUsingDeclaration()) {
-      // a using-declaration ([namespace.udecl]), each using-declarator a statement
-      pos++;
+    bool isEnum = isKw("using") && isKw("enum", pos + 1);
+    if (isEnum || isUsingDeclaration()) {
+      // a using-declaration ([namespace.udecl]), each using-declarator a statement; a
+      // using-enum-declaration ([enum.udecl], [dcl.pre]/1), each of its using-declarators one
+      pos += isEnum ? 2 : 1;
       Vec<u32> us;
-      bool good = usingDeclaration(us);
+      bool good = isEnum ? usingEnumDeclaration(us) : usingDeclaration(us);
       if (good && us.n == 1) {
         r = mkStmt(SKind::Using, ln);
         ast.stmts[r].e = us[0];
@@ -3622,6 +3811,10 @@ struct Parser {
       if (isPunct(";")) pos++;
       else if (startsEnumDef() || startsClassDef())
         return fail("an enumeration or class defined in a for statement is not in the reference yet");
+      // [stmt.pre]/1: an init-statement is an expression-statement, a simple-declaration or an
+      // alias-declaration, not a using-declaration, a using-enum-declaration or a using-directive
+      else if (isKw("using") && !isAliasDecl())
+        return fail("the init-statement of a for statement is an expression-statement, a simple-declaration or an alias-declaration, not a using-declaration, a using-enum-declaration or a using-directive ([stmt.pre]/1)");
       else if (!simple(init)) return false;
       if (!isPunct(";") && !expression(c)) return false;
       if (!expect(";")) return false;
@@ -4058,12 +4251,13 @@ struct Parser {
         continue;
       }
       if (laterDeclaration()) return false;
-      if (isKw("using") && isKw("enum", pos + 1)) return fail("a using-enum-declaration is not in the reference yet");
-      if (isUsingDeclaration()) {
-        // a using-declaration ([namespace.udecl]), each using-declarator a declaration
-        pos++;
+      bool isEnum = isKw("using") && isKw("enum", pos + 1);
+      if (isEnum || isUsingDeclaration()) {
+        // a using-declaration ([namespace.udecl]), each using-declarator a declaration; a
+        // using-enum-declaration ([enum.udecl], [dcl.pre]/1), each of its using-declarators one
+        pos += isEnum ? 2 : 1;
         Vec<u32> us;
-        bool good = usingDeclaration(us);
+        bool good = isEnum ? usingEnumDeclaration(us) : usingDeclaration(us);
         for (u32 i = 0; good && i < us.n; i++) {
           TopDecl td{false, ln, 0, 0, 0};
           td.usingD = us[i];

@@ -324,6 +324,33 @@ def namesCtor (st : State) (c : Lookup.ClassId) (m : String) : Bool :=
   let f := classify { st := st, lookup := .own c } m
   f.injected && f.decl == some c
 
+/-- One using-declarator at namespace or block scope, with terminal name `m`, after the lookup for it found
+`f` (`member`: the class its nested-name-specifier names, if it names one): nothing found is ill-formed
+([basic.lookup.general]/1), and so is a namespace ([namespace.udecl]/6). Each declaration it names is checked
+against the declarations of the innermost scope and those its earlier using-declarators name (/10, by their
+kinds; semantic analysis compares the others). At its locus, immediately after it ([basic.scope.pdecl]/4), it
+binds `m` in the innermost scope to those declarations, fixed there (/9): one `usingDecl` event for each, which a
+search replaces by it ([basic.lookup.general]/3). Errors are reported at `ts`. -/
+def usingDeclarator (st : State) (m : String) (f : Found) (member : Option Lookup.ClassId) (ts : List Token) :
+    Except Err (UsingDecl × State) := do
+  if f.ambiguous then fail ts (f.ambiguityMessage m) else
+  if f.kind == .none then fail ts s!"no declaration of '{m}' is found by the lookup for the using-declarator ([namespace.udecl]/1, [basic.lookup.general]/1)" else
+  if f.kind.isNamespace then fail ts s!"a using-declaration names the namespace '{m}', which it shall not ([namespace.udecl]/6)" else
+  let named := f.named
+  -- [namespace.udecl]/10: a declaration it names that potentially conflicts with a declaration of
+  -- the scope it inhabits (whose host scope that is, [basic.scope.scope]/2; MODEL.md 14 [I]), or
+  -- with one that an earlier using-declaration there names, unless both are functions; a
+  -- using-declarator corresponds to no parameter ([basic.scope.scope]/4, [basic.scope.block]/2)
+  let prior := classify { st := st, lookup := .innermost } m
+  let direct := if prior.parent then [] else prior.named
+  if named.any fun (_, k) => direct.any fun (_, k') => kindsConflict k k' == some true then
+    fail ts (Lookup.usingNamesConflictMessage m) else
+  if named.any fun (i, k) => prior.via.any fun (j, k') => i != j && kindsConflict k k' == some true then
+    fail ts (Lookup.usingPairConflictMessage m) else
+  let u : UsingDecl := { name := m, named := named.map (·.1.val), found := refOf f, member := member,
+                         prior := refOf prior }
+  pure (u, st.declareUsing m named)
+
 /-- using-declaration after `using` ([namespace.udecl]), up to and including `;`, in a namespace or a block
 scope: each using-declarator of the using-declarator-list in turn, as a sequence of using-declarations
 (/1, footnote). A using-declarator names the set of declarations that qualified lookup for it finds (/1):
@@ -378,23 +405,7 @@ where
           pure ({ f with named := f.decls.map (·, f.kind) }, some c)
         | .ty _ => fail ts' "the nested-name-specifier of a using-declarator names a namespace, a class or an enumeration ([namespace.udecl]/1)"
         : Except Err (Found × Option Lookup.ClassId))
-      if f.ambiguous then fail ts' (f.ambiguityMessage m) else
-      if f.kind == .none then fail ts' s!"no declaration of '{m}' is found by the lookup for the using-declarator ([namespace.udecl]/1, [basic.lookup.general]/1)" else
-      if f.kind.isNamespace then fail ts' s!"a using-declaration names the namespace '{m}', which it shall not ([namespace.udecl]/6)" else
-      let named := f.named
-      -- [namespace.udecl]/10: a declaration it names that potentially conflicts with a declaration of
-      -- the scope it inhabits (whose host scope that is, [basic.scope.scope]/2; MODEL.md 14 [I]), or
-      -- with one that an earlier using-declaration there names, unless both are functions; a
-      -- using-declarator corresponds to no parameter ([basic.scope.scope]/4, [basic.scope.block]/2)
-      let prior := classify { st := st, lookup := .innermost } m
-      let direct := if prior.parent then [] else prior.named
-      if named.any fun (_, k) => direct.any fun (_, k') => kindsConflict k k' == some true then
-        fail ts' (Lookup.usingNamesConflictMessage m) else
-      if named.any fun (i, k) => prior.via.any fun (j, k') => i != j && kindsConflict k k' == some true then
-        fail ts' (Lookup.usingPairConflictMessage m) else
-      let u : UsingDecl := { name := m, named := named.map (·.1.val), found := refOf f, member := member,
-                             prior := refOf prior }
-      let st := st.declareUsing m named
+      let (u, st) ← usingDeclarator st m f member ts'
       if isPunct "," rest then go st fuel (u :: acc) (rest.drop 1)
       else do
         let (_, rest) ← expect ";" rest
@@ -418,6 +429,41 @@ where
 events (`Lookup.viewOf` over the records `readChain` reads). -/
 def isBaseOf (st : State) (d b : Lookup.ClassId) : Bool :=
   (Lookup.viewOf (Query.run st.answer (Lookup.readChain d)) [] false).derived d b
+
+/-- One using-declarator that is a member-declaration of class `cid` with access `acc`, at `place` and `line`,
+with terminal name `m`, after the lookup for it found `f` (`cls`: the class its nested-name-specifier names, if
+it names one, `base` whether that is a base class of `cid`; `inaccessible`, the declarations found that cannot
+be named at its point, [namespace.udecl]/14): nothing found, a namespace (/6) and, without a base class, a type
+(/3) are ill-formed. Each declaration it names must not be named by an earlier using-declarator of the class
+(/8), nor potentially conflict, as far as kinds tell, with a member of the class or a declaration an earlier
+using-declarator of the class names (/10; `kindsConflict`, semantic analysis comparing the others). At its
+locus, immediately after it ([basic.scope.pdecl]/4), it binds `m` in the scope of the class to those
+declarations: one `memberUsing` event for each. Errors are reported at `ts`. -/
+def memberUsingDeclarator (st : State) (cid : Lookup.ClassId) (acc : Access) (place : Nat × Nat) (line : Nat)
+    (m : String) (f : Found) (cls : Option Lookup.ClassId) (base : Bool) (inaccessible : List Nat) (ts : List Token) :
+    Except Err (MemberUsing × State) := do
+  if f.ambiguous then fail ts (f.ambiguityMessage m) else
+  if f.kind == .none then fail ts s!"no declaration of '{m}' is found by the lookup for the using-declarator ([namespace.udecl]/1, [basic.lookup.general]/1)" else
+  if f.kind.isNamespace then fail ts s!"a using-declaration names the namespace '{m}', which it shall not ([namespace.udecl]/6)" else
+  let named := f.named
+  -- [namespace.udecl]/3: without a base class, only enumerators: a type is none
+  if !base && named.any (·.2 != .nonType) then fail ts (Lookup.memberUsingNotBase m) else
+  -- the class's own members of the name, and the declarations its earlier using-declarators name
+  let prior := classify { st := st, lookup := .innermost } m
+  let own := prior.decls.map (·, prior.kind)
+  -- [namespace.udecl]/8: a declaration named by two using-declarators of the class scope; for a member
+  -- function semantic analysis decides it at the closing brace, after /11's hiding (`checkUsingDuplicates`)
+  if named.any fun (i, _) => !st.memberFns.contains i && prior.via.any (·.1 == i) then
+    fail ts (Lookup.memberUsingDuplicate m) else
+  -- [namespace.udecl]/10, by the kinds (semantic analysis compares the declarations that are neither
+  -- types nor namespaces)
+  if named.any fun (_, k) => own.any fun (_, k') => kindsConflict k k' == some true then
+    fail ts (Lookup.usingNamesConflictMessage m) else
+  if named.any fun (i, k) => prior.via.any fun (j, k') => i != j && kindsConflict k k' == some true then
+    fail ts (Lookup.usingPairConflictMessage m) else
+  let u : MemberUsing := { name := m, access := acc, named := named.map (·.1.val), found := refOf f, cls := cls,
+                           base := base, line := line, place := place, inaccessible := inaccessible }
+  pure (u, st.declareMemberUsing cid acc m named)
 
 /-- using-declaration after `using` as a member-declaration of class `cid` with access `acc`
 ([namespace.udecl]/3, /16), up to and including `;`: each using-declarator of the using-declarator-list
@@ -493,28 +539,7 @@ where
       let inaccessible := match cls with
         | some c => (st.inaccessible c m).map (·.val)
         | none => []
-      if f.ambiguous then fail ts' (f.ambiguityMessage m) else
-      if f.kind == .none then fail ts' s!"no declaration of '{m}' is found by the lookup for the using-declarator ([namespace.udecl]/1, [basic.lookup.general]/1)" else
-      if f.kind.isNamespace then fail ts' s!"a using-declaration names the namespace '{m}', which it shall not ([namespace.udecl]/6)" else
-      let named := f.named
-      -- [namespace.udecl]/3: without a base class, only enumerators: a type is none
-      if !base && named.any (·.2 != .nonType) then fail ts' (Lookup.memberUsingNotBase m) else
-      -- the class's own members of the name, and the declarations its earlier using-declarators name
-      let prior := classify { st := st, lookup := .innermost } m
-      let own := prior.decls.map (·, prior.kind)
-      -- [namespace.udecl]/8: a declaration named by two using-declarators of the class scope; for a member
-      -- function semantic analysis decides it at the closing brace, after /11's hiding (`checkUsingDuplicates`)
-      if named.any fun (i, _) => !st.memberFns.contains i && prior.via.any (·.1 == i) then
-        fail ts' (Lookup.memberUsingDuplicate m) else
-      -- [namespace.udecl]/10, by the kinds (semantic analysis compares the declarations that are neither
-      -- types nor namespaces)
-      if named.any fun (_, k) => own.any fun (_, k') => kindsConflict k k' == some true then
-        fail ts' (Lookup.usingNamesConflictMessage m) else
-      if named.any fun (i, k) => prior.via.any fun (j, k') => i != j && kindsConflict k k' == some true then
-        fail ts' (Lookup.usingPairConflictMessage m) else
-      let u : MemberUsing := { name := m, access := acc, named := named.map (·.1.val), found := refOf f, cls := cls,
-                               base := base, line := line, place := place, inaccessible := inaccessible }
-      let st := st.declareMemberUsing cid acc m named
+      let (u, st) ← memberUsingDeclarator st cid acc place line m f cls base inaccessible ts'
       if isPunct "," rest then go st fuel (u :: out) inh asg (rest.drop 1)
       else do
         let (_, rest) ← expect ";" rest
@@ -543,6 +568,102 @@ where
     | { tok := .keyword "operator", .. } :: _ =>
       fail ts' "a member using-declarator naming an operator function or a conversion function is not in the reference yet"
     | _ => fail ts' "expected an unqualified-id after the nested-name-specifier of the using-declarator"
+
+/-! ### Using-enum-declarations ([enum.udecl]) -/
+
+/-- [enum.udecl]/1: the message for a using-enum-declarator whose type-only lookup finds no type. -/
+def usingEnumNoType (m : String) : String :=
+  s!"no type named '{m}' is found by the type-only lookup for the using-enum-declarator ([enum.udecl]/1, [basic.lookup.general]/1, /4)"
+
+/-- using-enum-declarator after `using enum`, up to and including the `;` of its using-enum-declaration
+([enum.udecl]): the enumeration it designates and that enumeration's scope. It names the set of declarations
+type-only lookup finds for it (/1; [basic.lookup.general]/4: only types are considered): unqualified lookup
+for an identifier ([basic.lookup.unqual]), qualified lookup in the namespace or class its
+nested-name-specifier names for a qualified one ([basic.lookup.qual]: `inNs(s, types)`, `memberTypes(c)`,
+the member's access checked, [class.access.general]/4), so a variable, function or data member of the name
+does not hide the enumeration (/1's example `int E; using enum E;`), and a typedef-name designates the type
+it denotes (`using F = E; using enum F;`). Nothing found is ill-formed ([basic.lookup.general]/1), and so is a
+type that is not an enumeration (/1: "a non-dependent type with a reachable enum-specifier"; every
+enumeration of the subset has its enum-specifier before any point that can name it, opaque-enum-declarations
+not being in the reference yet). A simple-template-id and a splice-type-specifier stop. -/
+def usingEnumDeclarator (st : State) (ts : List Token) : Except Err ((Lookup.EnumId × Lookup.ScopeId) × List Token) := do
+  let templ := "a using-enum-declarator that is a simple-template-id is not in the reference yet"
+  if isPunct "[:" ts then fail ts "a using-enum-declarator that is a splice-type-specifier is not in the reference yet" else
+  let ((t, n), rest) ← (if startsNested ts then do
+      match ← nestedName st ts with
+      | some (x, ts'@({ tok := .ident m, .. } :: rest)) =>
+        if isPunct "<" rest then fail rest templ else
+        match x with
+        | .ty (.classT c) =>
+          let f := classify { st := st, lookup := .memberTypes c } m
+          if f.ambiguous then fail ts' (f.ambiguityMessage m) else
+          match f.kind with
+          | .type t _ =>
+            if !st.memberTypeAccessible c m then fail ts' s!"'{m}' is a private or protected member" else pure ((t, m), rest)
+          | _ => fail ts' (usingEnumNoType m)
+        | .ns sc =>
+          let f := classify { st := st, lookup := .inNs sc.id .types } m
+          if f.ambiguous || f.nsAmbiguous then fail ts' (f.ambiguityMessage m) else
+          match f.kind with
+          | .type t _ => pure ((t, m), rest)
+          | _ => fail ts' (usingEnumNoType m)
+        -- an enumeration's scope declares only enumerators
+        | .ty _ => fail ts' (usingEnumNoType m)
+      | some (_, ts') => fail ts' "expected an identifier after the nested-name-specifier of the using-enum-declarator"
+      | none => fail ts "the nested-name-specifier of the using-enum-declarator names no namespace or type ([basic.lookup.qual.general]/1)"
+    else match ts with
+      | { tok := .ident m, .. } :: rest =>
+        if isPunct "<" rest then fail rest templ else
+        let f := classify { st := st, lookup := .typeOnly } m
+        if f.ambiguous then fail ts (f.ambiguityMessage m) else
+        match f.kind with
+        | .type t _ => if f.inaccessible then fail ts s!"'{m}' is a private or protected member" else pure ((t, m), rest)
+        | _ => fail ts (usingEnumNoType m)
+      | _ => fail ts "expected a using-enum-declarator" : Except Err ((Ty × String) × List Token))
+  match t with
+  | .enumT e =>
+    match Lookup.enumScopeOf st.log e with
+    | some s => do
+      let (_, rest) ← expect ";" rest
+      pure ((e, s), rest)
+    | none => fail ts "the enumeration of the using-enum-declarator has no scope here"
+  | _ => fail ts s!"the using-enum-declarator '{n}' designates a type that is not an enumeration ([enum.udecl]/1: a non-dependent type with a reachable enum-specifier)"
+
+/-- The enumerators of the enumeration whose scope is `s`, in the order of its enumerator-list, each with the
+declaration that binds its name in that scope ([basic.scope.enum]/1): the log's answer to the read
+`declsIn(s)`, through the classification query (`.enumerators`). -/
+def enumeratorsOf (st : State) (s : Lookup.ScopeId) : List (Lookup.EventId × String) :=
+  (classify { st := st, lookup := .enumerators s } "").enumerators
+
+/-- using-enum-declaration after `using enum` ([enum.udecl]), up to and including `;`, in a namespace or a
+block scope ([dcl.pre]/1: a block-declaration): equivalent to a using-declaration for each enumerator of the
+enumeration its using-enum-declarator designates (/2), in the order of the enumerator-list: the
+using-declarator `E::a` for the enumerator `a`, whose lookup is the search of the enumeration's scope
+([basic.lookup.qual.general]/3, `inScope`), so the declaration it names is the enumerator's in that scope, with
+the checks of [namespace.udecl]/10 (`usingDeclarator`). [I] Their loci are immediately after the
+using-enum-declaration ([basic.scope.pdecl]/4 for each equivalent using-declarator; nothing is between them). -/
+def usingEnumDeclaration (st : State) (ts : List Token) : Except Err ((List UsingDecl × State) × List Token) := do
+  let ((_, s), rest) ← usingEnumDeclarator st ts
+  let (us, st) ← (enumeratorsOf st s).foldlM (fun (acc, st) (_, m) => do
+      let (u, st) ← usingDeclarator st m (classify { st := st, lookup := .inScope s } m) none ts
+      pure (u :: acc, st)) ([], st)
+  pure ((us.reverse, st), rest)
+
+/-- using-enum-declaration after `using enum` as a member-declaration of class `cid` with access `acc`
+([class.mem.general]/1), up to and including `;`: equivalent to a member using-declaration for each enumerator
+(/2), each a using-declarator `E::a` naming an enumerator, which needs no base class ([namespace.udecl]/3), with
+the access of the member-declaration (/16) and the checks of /8 and /10 (`memberUsingDeclarator`); the
+enumerators are available via member lookup (/3, note). [I] /14: the enumerators are named through the
+enumeration's scope, which no class search makes, so no access check applies to them beyond that of the
+enumeration's name, checked by the declarator's lookup. -/
+def memberUsingEnumDeclaration (st : State) (cid : Lookup.ClassId) (acc : Access) (place : Nat × Nat) (ts : List Token) :
+    Except Err ((List MemberUsing × State) × List Token) := do
+  let line := lineOf ts
+  let ((_, s), rest) ← usingEnumDeclarator st ts
+  let (us, st) ← (enumeratorsOf st s).foldlM (fun (acc', st) (_, m) => do
+      let (u, st) ← memberUsingDeclarator st cid acc place line m (classify { st := st, lookup := .inScope s } m) none false [] ts
+      pure (u :: acc', st)) ([], st)
+  pure ((us.reverse, st), rest)
 
 /-- Whether the tokens begin a namespace-alias-definition: `namespace identifier =`. -/
 def isNamespaceAlias : List Token → Bool
@@ -1919,7 +2040,10 @@ def memberSpec (st : State) (cls : String) (cid : Lookup.ClassId) (fuel : Nat) (
             if (scopeEntry st n).isSome then fail ts s!"redeclaration of '{n}'"
             decl (st.declareMember cid acc n (.type t true)) rest
         memberSpec (← decl st ns) cls cid fuel acc out ts'
-      else if isKw "using" ts && isKw "enum" (ts.drop 1) then fail ts "a using-enum-declaration is not in the reference yet"
+      else if isKw "using" ts && isKw "enum" (ts.drop 1) then do
+        -- a using-enum-declaration as a member-declaration ([class.mem.general]/1, [enum.udecl])
+        let ((us, st), ts) ← memberUsingEnumDeclaration st cid acc (out.data.length, out.nested.length) (ts.drop 2)
+        memberSpec st cls cid fuel acc { out with usings := us.reverse ++ out.usings } ts
       else if isKw "using" ts && isKw "typename" (ts.drop 1) then fail ts "a using-declarator with 'typename' is not in the reference yet"
       else if isKw "using" ts then do
         -- a using-declaration as a member-declaration ([namespace.udecl]/3)
@@ -2268,6 +2392,10 @@ def condition (st : State) (initOk : Bool) (ts : List Token) : Except Err (Expr 
     if !isNotYet e && startsType st ts then fail ts "a condition that declares a variable is not in the reference yet"
     else .error e
 
+/-- [stmt.pre]/1: the message for a for-init-statement that starts with `using` and is not an alias-declaration. -/
+def forInitUsing : String :=
+  "the init-statement of a for statement is an expression-statement, a simple-declaration or an alias-declaration, not a using-declaration, a using-enum-declaration or a using-directive ([stmt.pre]/1)"
+
 /-- Whether what follows the `(` of a `for` statement is a for-range-declaration and its `:`
 ([stmt.ranged]/1): a `:` outside brackets, not that of a conditional operator, before any `;`. -/
 def rangeFor (depth q : Nat) : List Token → Bool
@@ -2371,6 +2499,9 @@ def statement (st : State) (fuel : Nat) : P (Stmt × State) := fun ts =>
       let ((init, st), ts) ← (
         if isPunct ";" ts then pure ((none, st), ts.drop 1)
         else if startsEnumDef ts || startsClassDef ts then fail ts "an enumeration or class defined in a for statement is not in the reference yet"
+        -- [stmt.pre]/1: an init-statement is an expression-statement, a simple-declaration or an
+        -- alias-declaration, not a using-declaration, a using-enum-declaration or a using-directive
+        else if isKw "using" ts && !isAliasDecl ts then fail ts forInitUsing
         else do
           let ((s, st), ts) ← simple st fuel ts
           pure ((some s, st), ts) : Except Err ((Option Stmt × State) × List Token))
@@ -2455,7 +2586,13 @@ def simple (st : State) (fuel : Nat) : P (Stmt × State) := fun ts =>
       let (e, ts) ← expression st depthLimit ts
       let (_, ts) ← expect ";" ts
       pure ((.expr line (some e), st), ts)
-    if isKw "using" ts && isKw "enum" (ts.drop 1) then fail ts "a using-enum-declaration is not in the reference yet" else
+    if isKw "using" ts && isKw "enum" (ts.drop 1) then do
+      -- a using-enum-declaration ([enum.udecl], [dcl.pre]/1)
+      let ((us, st), ts) ← usingEnumDeclaration st (ts.drop 2)
+      pure ((match us with
+        | [u] => .usingD line u
+        | us => .seq (us.map (.usingD line ·)), st), ts)
+    else
     if isUsingDeclaration ts then do
       -- a using-declaration ([namespace.udecl])
       let ((us, st), ts) ← usingDeclaration st (ts.drop 1)
@@ -2877,7 +3014,13 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
       match laterDeclaration ts with
       | some what => fail ts s!"{what} is not in the reference yet"
       | none =>
-      if isKw "using" ts && isKw "enum" (ts.drop 1) then fail ts "a using-enum-declaration is not in the reference yet" else
+      if isKw "using" ts && isKw "enum" (ts.drop 1) then do
+        -- a using-enum-declaration ([enum.udecl], [dcl.pre]/1)
+        let line := lineOf ts
+        let ((us, st), ts) ← usingEnumDeclaration st (ts.drop 2)
+        let out ← us.foldlM (fun out u => emit out (.usingD line u) st) out
+        topLevel emit st fuel out braces ts
+      else
       if isUsingDeclaration ts then do
         -- a using-declaration ([namespace.udecl])
         let line := lineOf ts

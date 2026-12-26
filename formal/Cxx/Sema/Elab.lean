@@ -1272,6 +1272,10 @@ def Env.bound (env : Env) (r : Ref) : Option VarInfo :=
   (r.decls.findSome? env.entity).map fun v =>
     match r.naming, v.owner with
     | some n, some o => if n != o then { v with via := some (n, o) } else v
+    -- an enumerator that is no class member, found in the scope of class `n` through a member
+    -- using-declarator: access control is applied to the using-declarator ([class.access.general]/4,
+    -- [namespace.udecl]/16), as which the homes see it (before S35 it was not applied)
+    | some n, none => if r.homes.any (!·.2.isEmpty) then { v with via := some (n, n) } else v
     | _, _ => v
 
 /-- The namespace whose scope is `s`, none for the global scope, by the event that opened it. -/
@@ -1285,6 +1289,19 @@ def Env.declScopeOf (env : Env) (i : Nat) : Option Lookup.ScopeId :=
   match env.log.lookup ⟨i⟩ with
   | some (.decl sc _ _) => some sc
   | _ => none
+
+/-- Whether the declaration of event `i` is an enumerator ([dcl.enum]/2): its entity says so, or, before analysis
+has bound it, its event is a declaration in an enumeration scope ([basic.scope.enum]/1). The second is an
+enumerator of a member enumeration of the class being defined, which a using-declarator of that class names
+through its enumeration (`using E::a;`, `using enum E;`) and which analysis binds only when it reaches the
+enumeration among the members; before S35 [namespace.udecl]/3's check called it not an enumerator. -/
+def Env.namesEnumerator (env : Env) (i : Nat) : Bool :=
+  ((env.entity i).bind (·.enumerator)).isSome ||
+    (match env.declScopeOf i with
+     | some s => match env.log.lookup ⟨s.val⟩ with
+       | some (.scope .enm _) => true
+       | _ => false
+     | none => false)
 
 /-- Whether namespace `ns` has internal linkage ([basic.link]/4): it is an unnamed namespace or one
 declared, directly or indirectly, within one; the global namespace (none) does not. -/
@@ -5938,7 +5955,7 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
     if u.inaccessible.any (!usingHidden env d ·) then return ← err uenv (Lookup.usingInaccessibleMessage u.name)
     if env.ambiguousRef u.found then return ← err uenv (ambiguousRefMessage u.name)
     -- /3: through a nested-name-specifier that names no base class, only enumerators
-    if !u.base && u.named.any (fun i => ((env.entity i).bind (·.enumerator)).isNone) then
+    if !u.base && u.named.any (!env.namesEnumerator ·) then
       return ← err uenv (Lookup.memberUsingNotBase u.name)
   -- the members in declaration order, with the nested classes and enumerations among them; a name
   -- in the member-specification denotes a member declared before it ([class.member.lookup]/3), its

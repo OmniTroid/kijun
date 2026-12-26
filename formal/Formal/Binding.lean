@@ -46,7 +46,10 @@ completeness of the log (MODEL.md 14; `Cxx/Sema/Elab.lean`, `Cxx/Sema/Lookup.lea
   one of the class's own or one its using-declarators name; `namedAssigns_from_base`: [namespace.udecl]/11
   only removes, each operator a using-declarator names being one the search in its base class finds and
   corresponding to none of the class's own; `checkAssignUsings_ok`, `namedCands_mem`: once checked, they are
-  the named ones with the using-declarator's access; `checkAssignUsings_none`: no using-declarator, none. -/
+  the named ones with the using-declarator's access; `checkAssignUsings_none`: no using-declarator, none.
+- (S35) `bound_without_using`: without a member using-declarator among a name's homes the binding is S34's;
+  `bound_via_using`: an enumerator that is no class member, found in a class through one, is named as found in
+  that class, so access control applies to the using-declarator ([class.access.general]/4). -/
 namespace BindingProps
 open Cxx Cxx.Lookup Cxx.Query
 
@@ -846,5 +849,40 @@ theorem namedCands_mem (named : List (AssignUsing × List Elab.AssignCand)) (c :
 theorem checkAssignUsings_none (env : Elab.Env) (x : ClassId) :
     Elab.checkAssignUsings env x (Elab.namedAssigns env x [] []) = .ok [] := by
   simp [Elab.checkAssignUsings, Elab.namedAssigns, Elab.assignUsingsOk, Elab.namedCands, pure, Except.pure]
+
+
+/-! ### Access through member using-declarators naming enumerators (S35) -/
+
+/-- (S35) Without a member using-declarator among the homes of a name found in a class scope, the binding is
+S34's: only an enumerator that is no class member and that a class's using-declarator names (`using E::a;`,
+`using enum E;`) is now seen as found in that class, so access control applies to the using-declarator
+([class.access.general]/4, [namespace.udecl]/16). -/
+theorem bound_without_using (env : Elab.Env) (r : Ref) (h : ∀ x ∈ r.homes, x.2 = []) :
+    env.bound r = (r.decls.findSome? env.entity).map fun v =>
+      match r.naming, v.owner with
+      | some n, some o => if n != o then { v with via := some (n, o) } else v
+      | _, _ => v := by
+  have hh : r.homes.any (fun x => !x.2.isEmpty) = false := by
+    rw [List.any_eq_false]
+    intro x hx
+    simp [h x hx]
+  unfold Elab.Env.bound
+  congr 1
+  funext v
+  split
+  · rename_i h1 h2; simp only [h1, h2]
+  · rename_i h1 h2; simp only [h1, h2, hh, Bool.false_eq_true, ite_false]
+  · rename_i hno _
+    split
+    · rename_i n o h4 h5; exact absurd h5 (hno n o h4)
+    · rfl
+
+/-- (S35) And one found through a member using-declarator of the class it was found in is named as found in
+that class: `Env.memberOkIn` checks it with the using-declarators' accesses (`Env.homesOf`). -/
+theorem bound_via_using (env : Elab.Env) (r : Ref) (n : ClassId) (v : Elab.VarInfo)
+    (hv : r.decls.findSome? env.entity = some v) (hn : r.naming = some n) (ho : v.owner = none)
+    (hu : r.homes.any (fun x => !x.2.isEmpty) = true) :
+    env.bound r = some { v with via := some (n, n) } := by
+  simp [Elab.Env.bound, hv, hn, ho, hu]
 
 end BindingProps

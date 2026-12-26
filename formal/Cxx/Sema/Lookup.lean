@@ -307,6 +307,11 @@ inductive Lookup where
   /-- Qualified name lookup in an enumeration whose scope is `s` ([basic.lookup.qual.general]/3): a search
   of its scope, for a using-declarator that names an enumerator through its enumeration ([namespace.udecl]/1). -/
   | inScope (s : ScopeId)
+  /-- The enumerators of the enumeration whose scope is `s`, which a using-enum-declaration names, one
+  using-declarator for each ([enum.udecl]/2): every declaration that binds a name in its scope
+  ([basic.scope.enum]/1), in the order of the enumerator-list (`Found.enumerators`); the name asked is
+  not read. -/
+  | enumerators (s : ScopeId)
   deriving DecidableEq, Repr
 
 /-- What a query may consult besides the log (MODEL.md 2.3): the scope chain σ, the access
@@ -386,6 +391,9 @@ structure Found where
   using-declarator of that class names and its access ([class.member.lookup]/2, [class.access.general]/4).
   One home unless the merge of [class.member.lookup]/5 shared the set of several subobjects. -/
   homes : List Home := []
+  /-- For the lookup of the enumerators of an enumeration (`enumerators`), each enumerator's declaration in
+  the enumeration's scope with its name, in the order of the enumerator-list ([enum.udecl]/2). -/
+  enumerators : List (EventId × String) := []
   deriving BEq, Repr
 
 /-- The message for a use of a name whose lookup is ambiguous. -/
@@ -826,6 +834,12 @@ def classifyQ (cx : QCtx) (n : String) : Q Found :=
       | i :: _ => { kind := .nonType, id := some i, decls := ds }
       | [] => {})
   | .inScope s => do pure ((← searchNs s n .all).getD {})
+  | .enumerators s => do
+    -- the declarations of the enumeration's scope, latest first: its enumerators ([basic.scope.enum]/1)
+    let es := (← ask (.declsIn s)).filterMap fun p => match p.2 with
+      | .decl _ m _ => some (p.1, m)
+      | _ => none
+    pure { enumerators := es.reverse }
   | .innermost =>
     match cx.scopes with
     | s :: rest => do

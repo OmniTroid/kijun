@@ -957,6 +957,16 @@ struct Sema {
         if (r.naming.v != NONE && v->owner.v != NONE && r.naming != v->owner) {
           out.viaCls = r.naming;
           out.viaDecl = v->owner;
+        } else if (r.naming.v != NONE && v->owner.v == NONE) {
+          // an enumerator that is no class member, found in the scope of a class through a member
+          // using-declarator: access control is applied to the using-declarator
+          // ([class.access.general]/4, [namespace.udecl]/16), as which the homes see it
+          for (u32 k = 0; k < r.homesN; k++)
+            if (ast.homes[r.homesFrom + k].id != NONE) {
+              out.viaCls = r.naming;
+              out.viaDecl = r.naming;
+              break;
+            }
         }
         return true;
       }
@@ -1083,6 +1093,17 @@ struct Sema {
   lookup::ScopeId declScopeOf(u32 i) const {
     if (!lk || i >= lk->log.size() || lk->log.v[i].tag != lookup::EventKind::Decl) return lookup::ScopeId{};
     return lk->log.v[i].scope;
+  }
+  // Whether the declaration of event `i` is an enumerator ([dcl.enum]/2): its entity says so, or, before
+  // analysis has bound it, its event is a declaration in an enumeration scope ([basic.scope.enum]/1): an
+  // enumerator of a member enumeration of the class being defined, named by a using-declarator of that class
+  // through its enumeration (Env.namesEnumerator).
+  bool namesEnumerator(u32 i) const {
+    const VarInfo* v = entity(i);
+    if (v && v->isEnumerator) return true;
+    lookup::ScopeId s = declScopeOf(i);
+    lookup::ScopeRegion r;
+    return s.v != NONE && lk->regionOf(s, r) && r.r == lookup::Region::Enum;
   }
   // Whether namespace `ns` has internal linkage ([basic.link]/4): it is an unnamed namespace or one
   // declared, directly or indirectly, within one; the global namespace (NONE) does not
@@ -5969,10 +5990,7 @@ struct Sema {
       }
       if (ambiguousRef(u.found)) return ambiguousRefErr(u.name);
       bool notEnum = false;
-      for (u32 i = 0; i < u.namedN; i++) {
-        const VarInfo* v = entity(ast.ids[u.namedFrom + i]);
-        notEnum |= !v || !v->isEnumerator;
-      }
+      for (u32 i = 0; i < u.namedN; i++) notEnum |= !namesEnumerator(ast.ids[u.namedFrom + i]);
       // /3: through a nested-name-specifier that names no base class, only enumerators
       if (!u.base && notEnum) {
         lookup::memberUsingNotBase(m, sizeof m, u.name);

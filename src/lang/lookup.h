@@ -86,6 +86,11 @@ enum class Lookup : u8 {
   // search of its scope, for a using-declarator that names an enumerator through its enumeration
   // ([namespace.udecl]/1).
   InScope,
+  // The enumerators of the enumeration whose scope is `s`, which a using-enum-declaration names, one
+  // using-declarator for each ([enum.udecl]/2): every declaration that binds a name in its scope
+  // ([basic.scope.enum]/1), in the order of the enumerator-list, as Found.named (Found.enumerators in
+  // Lookup.lean, whose names are the events'); the name asked is not read.
+  Enumerators,
 };
 
 // Which declarations a search considers (Want in Lookup.lean): all; only types, in a type-only
@@ -1529,6 +1534,17 @@ struct State {
       case Lookup::InScope:
         if (!searchNs(sc, n, Want::All, f)) return Found{};
         return f;
+      case Lookup::Enumerators: {
+        // the declarations of the enumeration's scope: its enumerators ([basic.scope.enum]/1), in the
+        // order of the enumerator-list
+        note(Read::mkDeclsIn(sc));
+        f.npool = &namedPool;
+        f.namedFrom = namedPool.n;
+        for (u32 i = 0; i < end(); i++)
+          if (log.v[i].tag == EventKind::Decl && log.v[i].scope == sc) namedPool.push(Named{EventId{i}, log.v[i].kind});
+        f.namedN = namedPool.n - f.namedFrom;
+        return f;
+      }
       case Lookup::Innermost: {
         if (scopes.n == 0) return Found{};
         Vec<Named> via;

@@ -45,6 +45,10 @@ enumerations, `Classes` and `Enums` in `Events.lean`), once for all of them:
   function or variable). - (S28) `pastUsings_point`: moving analysis's point past member using-declarators changes nothing but
   the point, no table, entity or record, so a member using-declarator naming a member function adds no
   entry to any table and calls through it carry the named function's `FunId` (`candidates_in_set`).
+- (S35) `usingEnumDeclaration_state`, `memberUsingEnumDeclaration_state`, `usingEnumDeclaration_tables`,
+  `memberUsingEnumDeclaration_tables`: a using-enum-declaration commits using-declarator events only, of the
+  innermost scope or of its class with its access, one using-declarator for each enumerator, and adds no entry
+  to any table ([enum.udecl]/2; `usingDeclarator_state`, `memberUsingDeclarator_state`).
 - (S30) `usingAssigns_from_base`: a using-declarator naming `operator=` adds no function either: each
   assignment operator it names is one of its base class's search for `operator=`, with that operator's
   `FunId` and class; `assignSet_own`: the class's own part of its search is its `assigns`, which the
@@ -665,5 +669,171 @@ theorem assignSet_own (ci : Elab.ClassInfo) (h : ∀ c ∈ ci.usingAssigns, c.vi
   have h2 : ci.usingAssigns.filter (!·.via) = [] := List.filter_eq_nil_iff.mpr fun c hc => by simp [h c hc]
   rw [h2, List.map_nil, List.append_nil, List.filter_map]
   simp [Function.comp_def]
+
+/-! ### Using-enum-declarations (S35) -/
+
+/-- A conditional failure that succeeded took its other branch. -/
+theorem ite_ok {α ε : Type} {c : Prop} [Decidable c] {e : ε} {y : Except ε α} {v : α}
+    (h : (if c then Except.error e else y) = Except.ok v) : y = Except.ok v := by
+  by_cases hc : c
+  · simp [hc] at h
+  · simpa [hc] using h
+
+/-- `State.declareUsing`'s fold appends `usingDecl` events of its scope and name only, and changes nothing
+but the log. -/
+theorem foldl_usingDecl (here : ScopeId) (m : String) : ∀ (named : List (EventId × Lookup.Kind)) (st : State),
+    ∃ ext, named.foldl (fun st (x : EventId × Lookup.Kind) => st.add (.usingDecl here m x.2 x.1)) st = { st with log := ext ++ st.log } ∧
+      ∀ p ∈ ext, ∃ k t, p.2 = .usingDecl here m k t
+  | [], st => ⟨[], by simp, by simp⟩
+  | x :: xs, st => by
+    obtain ⟨ext, h1, h2⟩ := foldl_usingDecl here m xs (st.add (.usingDecl here m x.2 x.1))
+    refine ⟨ext ++ [(⟨st.len⟩, .usingDecl here m x.2 x.1)], ?_, ?_⟩
+    · simp only [List.foldl_cons]; rw [h1]; simp [State.add]
+    · intro p hp
+      rcases List.mem_append.mp hp with hp | hp
+      · exact h2 p hp
+      · simp at hp; subst hp; exact ⟨_, _, rfl⟩
+
+/-- `State.declareMemberUsing`'s fold appends `memberUsing` events of its class, access and name only, and
+changes nothing but the log. -/
+theorem foldl_memberUsing (c : ClassId) (a : Access) (m : String) : ∀ (named : List (EventId × Lookup.Kind)) (st : State),
+    ∃ ext, named.foldl (fun st (x : EventId × Lookup.Kind) => st.add (.memberUsing c a m x.2 x.1)) st = { st with log := ext ++ st.log } ∧
+      ∀ p ∈ ext, ∃ k t, p.2 = .memberUsing c a m k t
+  | [], st => ⟨[], by simp, by simp⟩
+  | x :: xs, st => by
+    obtain ⟨ext, h1, h2⟩ := foldl_memberUsing c a m xs (st.add (.memberUsing c a m x.2 x.1))
+    refine ⟨ext ++ [(⟨st.len⟩, .memberUsing c a m x.2 x.1)], ?_, ?_⟩
+    · simp only [List.foldl_cons]; rw [h1]; simp [State.add]
+    · intro p hp
+      rcases List.mem_append.mp hp with hp | hp
+      · exact h2 p hp
+      · simp at hp; subst hp; exact ⟨_, _, rfl⟩
+
+/-- A using-declarator at namespace or block scope that the parser accepts binds its name to the declarations
+its lookup found, by `State.declareUsing` and nothing else ([namespace.udecl]/1, [basic.scope.pdecl]/4). -/
+theorem usingDeclarator_state (st : State) (m : String) (f : Found) (c : Option ClassId) (ts : List Lex.Token)
+    (u : UsingDecl) (st' : State) (h : Parse.usingDeclarator st m f c ts = .ok (u, st')) :
+    st' = st.declareUsing m f.named := by
+  unfold Parse.usingDeclarator at h
+  simp only [Parse.fail, pure, Except.pure] at h
+  repeat (replace h := ite_ok h)
+  cases h; rfl
+
+/-- So does a member using-declarator, by `State.declareMemberUsing`. -/
+theorem memberUsingDeclarator_state (st : State) (cid : ClassId) (acc : Access) (place : Nat × Nat) (line : Nat)
+    (m : String) (f : Found) (cls : Option ClassId) (base : Bool) (inac : List Nat) (ts : List Lex.Token)
+    (u : MemberUsing) (st' : State) (h : Parse.memberUsingDeclarator st cid acc place line m f cls base inac ts = .ok (u, st')) :
+    st' = st.declareMemberUsing cid acc m f.named := by
+  unfold Parse.memberUsingDeclarator at h
+  simp only [Parse.fail, pure, Except.pure] at h
+  repeat (replace h := ite_ok h)
+  cases h; rfl
+
+/-- A fold whose every step only appends events of a kind to the log does so as a whole. -/
+theorem foldlM_logOnly {α β : Type} (P : List Scope → Event → Prop) (g : α × State → β → Except Parse.Err (α × State))
+    (hg : ∀ a st x r, g (a, st) x = .ok r → ∃ ext, r.2 = { st with log := ext ++ st.log } ∧ ∀ p ∈ ext, P st.scopes p.2) :
+    ∀ (xs : List β) (a : α) (st : State) (r : α × State), xs.foldlM g (a, st) = .ok r →
+      ∃ ext, r.2 = { st with log := ext ++ st.log } ∧ ∀ p ∈ ext, P st.scopes p.2
+  | [], a, st, r, h => by
+    simp only [List.foldlM_nil, pure, Except.pure, Except.ok.injEq] at h
+    subst h; exact ⟨[], by simp, by simp⟩
+  | x :: xs, a, st, r, h => by
+    simp only [List.foldlM_cons, bind, Except.bind] at h
+    cases hx : g (a, st) x with
+    | error e => rw [hx] at h; cases h
+    | ok r1 =>
+      rw [hx] at h
+      obtain ⟨ext1, h1, p1⟩ := hg a st x r1 hx
+      obtain ⟨a1, st1⟩ := r1
+      obtain ⟨ext2, h2, p2⟩ := foldlM_logOnly P g hg xs a1 st1 r h
+      simp only at h1; subst h1
+      refine ⟨ext2 ++ ext1, ?_, ?_⟩
+      · rw [h2]; simp
+      · intro p hp
+        rcases List.mem_append.mp hp with hp | hp
+        · exact p2 p hp
+        · exact p1 p hp
+
+/-- (S35) A using-enum-declaration at namespace or block scope ([enum.udecl]/2: a using-declaration for each
+enumerator) commits `usingDecl` events of the innermost scope and nothing else: the scopes, the access
+context and every table are as they were. -/
+theorem usingEnumDeclaration_state (st : State) (ts : List Lex.Token) (us : List UsingDecl) (st' : State)
+    (rest : List Lex.Token) (h : Parse.usingEnumDeclaration st ts = .ok ((us, st'), rest)) :
+    ∃ ext, st' = { st with log := ext ++ st.log } ∧ ∀ p ∈ ext, ∃ m k t, p.2 = .usingDecl st.innermost.id m k t := by
+  unfold Parse.usingEnumDeclaration at h
+  simp only [bind, Except.bind] at h
+  split at h
+  · cases h
+  rename_i v _
+  split at h
+  · cases h
+  rename_i r hr
+  simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
+  obtain ⟨⟨-, rfl⟩, -⟩ := h
+  have := foldlM_logOnly (fun scs e => ∃ m k t, e = .usingDecl (scs.headD { id := ⟨0⟩, region := .ns }).id m k t) _ ?_ _ _ _ _ hr
+  · exact this
+  intro a st x r hx
+  simp only at hx
+  split at hx
+  · cases hx
+  rename_i v hv
+  simp only [pure, Except.pure, Except.ok.injEq] at hx
+  subst hx
+  obtain ⟨u, st1⟩ := v
+  have hs := usingDeclarator_state _ _ _ _ _ _ _ hv
+  subst hs
+  obtain ⟨ext, he, hp⟩ := foldl_usingDecl st.innermost.id x.2
+    (classify { st := st, lookup := .inScope v.1.2 } x.2).named st
+  refine ⟨ext, ?_, fun p hp' => ?_⟩
+  · exact he
+  · obtain ⟨k, t, hk⟩ := hp p hp'
+    exact ⟨x.2, k, t, hk⟩
+
+/-- (S35) A using-enum-declaration that is a member-declaration commits `memberUsing` events of its class with
+the access of its member-declaration ([namespace.udecl]/16) and nothing else. -/
+theorem memberUsingEnumDeclaration_state (st : State) (cid : ClassId) (acc : Access) (place : Nat × Nat)
+    (ts : List Lex.Token) (us : List MemberUsing) (st' : State) (rest : List Lex.Token)
+    (h : Parse.memberUsingEnumDeclaration st cid acc place ts = .ok ((us, st'), rest)) :
+    ∃ ext, st' = { st with log := ext ++ st.log } ∧ ∀ p ∈ ext, ∃ m k t, p.2 = .memberUsing cid acc m k t := by
+  unfold Parse.memberUsingEnumDeclaration at h
+  simp only [bind, Except.bind] at h
+  split at h
+  · cases h
+  rename_i v _
+  split at h
+  · cases h
+  rename_i r hr
+  simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
+  obtain ⟨⟨-, rfl⟩, -⟩ := h
+  refine foldlM_logOnly (fun _ e => ∃ m k t, e = .memberUsing cid acc m k t) _ ?_ _ _ _ _ hr
+  intro a st x r hx
+  simp only at hx
+  split at hx
+  · cases hx
+  rename_i v hv
+  simp only [pure, Except.pure, Except.ok.injEq] at hx
+  subst hx
+  obtain ⟨u, st1⟩ := v
+  have hs := memberUsingDeclarator_state _ _ _ _ _ _ _ _ _ _ _ _ _ hv
+  subst hs
+  obtain ⟨ext, he, hp⟩ := foldl_memberUsing cid acc x.2 _ st
+  refine ⟨ext, he, fun p hp' => ?_⟩
+  obtain ⟨k, t, hk⟩ := hp p hp'
+  exact ⟨x.2, k, t, hk⟩
+
+/-- (S35) So neither adds an entry to the tables of namespaces, classes or enumerations: a using-enum-declaration
+introduces no entity ([namespace.udecl]/2, note; MODEL.md 3). -/
+theorem usingEnumDeclaration_tables (st : State) (ts : List Lex.Token) (us : List UsingDecl) (st' : State)
+    (rest : List Lex.Token) (h : Parse.usingEnumDeclaration st ts = .ok ((us, st'), rest)) :
+    st'.namespaces = st.namespaces ∧ st'.classes = st.classes ∧ st'.enums = st.enums := by
+  obtain ⟨ext, rfl, -⟩ := usingEnumDeclaration_state st ts us st' rest h
+  exact ⟨rfl, rfl, rfl⟩
+
+theorem memberUsingEnumDeclaration_tables (st : State) (cid : ClassId) (acc : Access) (place : Nat × Nat)
+    (ts : List Lex.Token) (us : List MemberUsing) (st' : State) (rest : List Lex.Token)
+    (h : Parse.memberUsingEnumDeclaration st cid acc place ts = .ok ((us, st'), rest)) :
+    st'.namespaces = st.namespaces ∧ st'.classes = st.classes ∧ st'.enums = st.enums := by
+  obtain ⟨ext, rfl, -⟩ := memberUsingEnumDeclaration_state st cid acc place ts us st' rest h
+  exact ⟨rfl, rfl, rfl⟩
 
 end EntitiesProps

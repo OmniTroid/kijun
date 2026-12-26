@@ -220,6 +220,8 @@ inductive Read where
   | enumComplete (enm : EnumId)
   /-- The using-directives that inhabit `scope` ([basic.lookup.unqual]/1, [namespace.qual]/1), and with them the inline namespaces of a namespace scope ([namespace.def.general]/6, /7) -/
   | directives (scope : ScopeId)
+  /-- Every declaration that binds a name in `scope`: for an enumeration scope, its enumerators ([basic.scope.enum]/1), which a using-enum-declaration names, one using-declarator for each in the order of the enumerator-list ([enum.udecl]/2) -/
+  | declsIn (scope : ScopeId)
   deriving BEq, Repr
 
 def Read.print : Read → String
@@ -229,6 +231,7 @@ def Read.print : Read → String
   | .complete x_cls => "complete" ++ " cls=" ++ printClassId x_cls
   | .enumComplete x_enm => "enumComplete" ++ " enm=" ++ printEnumId x_enm
   | .directives x_scope => "directives" ++ " scope=" ++ printScopeId x_scope
+  | .declsIn x_scope => "declsIn" ++ " scope=" ++ printScopeId x_scope
 
 /-- Whether the event answers the read: it is of an alternative the read lists, with the read's
 fields. An event that does not answer a read cannot change its answer (`answer_append` in `Formal/Lookup.lean`). -/
@@ -242,6 +245,7 @@ def Read.matches : Read → Event → Bool
   | .complete r_cls, .complete e_cls => r_cls == e_cls
   | .enumComplete r_enm, .enumComplete e_enm => r_enm == e_enm
   | .directives r_scope, .usingDirective e_scope _ _ _ _ => r_scope == e_scope
+  | .declsIn r_scope, .decl e_scope _ _ => r_scope == e_scope
   | _, _ => false
 
 end Cxx.Lookup

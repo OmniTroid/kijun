@@ -103,3 +103,4 @@ read Read of Event -- What a query reads from the log (MODEL.md 5): the events t
   complete cls:ClassId = complete(cls) -- Whether class `cls` is complete ([class.mem.general]/8)
   enumComplete enm:EnumId = enumComplete(enm) -- Whether enumeration `enm` is complete ([dcl.enum]/6)
   directives scope:ScopeId = usingDirective(scope) -- The using-directives that inhabit `scope` ([basic.lookup.unqual]/1, [namespace.qual]/1), and with them the inline namespaces of a namespace scope ([namespace.def.general]/6, /7)
+  declsIn scope:ScopeId = decl(scope) -- Every declaration that binds a name in `scope`: for an enumeration scope, its enumerators ([basic.scope.enum]/1), which a using-enum-declaration names, one using-declarator for each in the order of the enumerator-list ([enum.udecl]/2)

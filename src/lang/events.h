@@ -386,7 +386,7 @@ struct VarKey {
   }
 };
 
-enum class ReadKind : u8 { Names, Member, Cls, Complete, EnumComplete, Directives };
+enum class ReadKind : u8 { Names, Member, Cls, Complete, EnumComplete, Directives, DeclsIn };
 
 // What a query reads from the log (MODEL.md 5): the events that answer the read.
 struct Read {
@@ -436,6 +436,13 @@ struct Read {
   static Read mkDirectives(ScopeId scope) {
     Read x{};
     x.tag = ReadKind::Directives;
+    x.scope = scope;
+    return x;
+  }
+  // Every declaration that binds a name in `scope`: for an enumeration scope, its enumerators ([basic.scope.enum]/1), which a using-enum-declaration names, one using-declarator for each in the order of the enumerator-list ([enum.udecl]/2).
+  static Read mkDeclsIn(ScopeId scope) {
+    Read x{};
+    x.tag = ReadKind::DeclsIn;
     x.scope = scope;
     return x;
   }
@@ -910,6 +917,11 @@ inline void print(FILE* f, const Read& x, const EventTable& log, const PrintCx& 
       fputs(" scope=", f);
       printId(f, x.scope.v);
       return;
+    case ReadKind::DeclsIn:
+      fputs("declsIn", f);
+      fputs(" scope=", f);
+      printId(f, x.scope.v);
+      return;
   }
 }
 
@@ -931,6 +943,8 @@ inline bool matches(const Read& r, const Event& e) {
       return (e.tag == EventKind::EnumComplete && r.enm == e.enm);
     case ReadKind::Directives:
       return (e.tag == EventKind::UsingDirective && r.scope == e.scope);
+    case ReadKind::DeclsIn:
+      return (e.tag == EventKind::Decl && r.scope == e.scope);
   }
   return false;
 }
