@@ -50,6 +50,13 @@ struct VarId {
   bool operator!=(VarId o) const { return v != o.v; }
 };
 
+// A named namespace, an entity (MODEL.md 3): its index in the table of namespaces, decided by the parser from the key of the namespace-definition that introduces its name ([namespace.def.general]/2); the definitions that extend it have it. The global namespace has no declaration ([basic.namespace.general]/3) and no NsId.
+struct NsId {
+  u32 v = 0xffffffffu;
+  bool operator==(NsId o) const { return v == o.v; }
+  bool operator!=(NsId o) const { return v != o.v; }
+};
+
 // A temporary object whose lifetime a reference extends ([class.temporary]/6), which the typed tree names: an object, not an entity, numbered by semantic analysis from a counter of its own.
 struct TempId {
   u32 v = 0xffffffffu;

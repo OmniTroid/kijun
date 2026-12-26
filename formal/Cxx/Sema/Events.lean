@@ -63,10 +63,19 @@ def EnumKey.print : EnumKey → String
   | .member x_cls x_name => "member" ++ " cls=" ++ printClassId x_cls ++ " name=" ++ printString x_name
   | .unnamed x_first => "unnamed" ++ " first=" ++ printEventId x_first
 
+/-- The key of a named namespace (MODEL.md 3): the namespace-definitions with equal keys define one namespace, the first introducing its name and each later one extending it ([namespace.def.general]/2, [basic.link]/8) -/
+inductive NsKey where
+  /-- A namespace named `name` of the namespace whose scope is `scope`: the scope its first definition opened, the log's first event for the global namespace ([basic.scope.namespace]/1) -/
+  | named (scope : ScopeId) (name : String)
+  deriving DecidableEq, Repr
+
+def NsKey.print : NsKey → String
+  | .named x_scope x_name => "named" ++ " scope=" ++ printScopeId x_scope ++ " name=" ++ printString x_name
+
 /-- A function (MODEL.md 3) by its key: a declaration of a function declares the function of the table whose key it has (`Fun.same`: they correspond, [basic.scope.scope]/4, in the same scope, [basic.link]/8), or else a new one; the table only grows -/
 inductive Fun where
-  /-- A function that is not a member, of the global namespace: its name and parameter-type-list ([dcl.fct]/5), and whether its first declaration gives it C language linkage, which makes its name alone its key ([dcl.link]/7) -/
-  | free (name : String) (params : List Ty) (cLinkage : Bool)
+  /-- A function that is not a member: its name and parameter-type-list ([dcl.fct]/5), whether its first declaration gives it C language linkage, which makes its name alone its key in every namespace ([dcl.link]/7), and its target scope, the namespace `ns`, none for the global namespace ([basic.link]/8) -/
+  | free (name : String) (params : List Ty) (cLinkage : Bool) (ns : Option NsId)
   /-- A member function of class `cls` other than a constructor or destructor, an assignment operator included: its name, parameter-type-list and object parameter ([basic.scope.scope]/3); `move` for the implicitly declared move assignment operator, whose parameter `X&&` the subset has no type for (its `params` are `[X]`) -/
   | method (cls : ClassId) (name : String) (params : List Ty) (isConst : Bool) (refQual : RefQual) (isStatic : Bool) (move : Bool)
   /-- A constructor of class `cls` ([class.ctor.general]): its parameter-type-list -/
@@ -76,7 +85,7 @@ inductive Fun where
   deriving BEq, Repr
 
 def Fun.print : Fun → String
-  | .free x_name x_params x_cLinkage => "free" ++ " name=" ++ printString x_name ++ " params=" ++ (printList printTy) x_params ++ " cLinkage=" ++ printBool x_cLinkage
+  | .free x_name x_params x_cLinkage x_ns => "free" ++ " name=" ++ printString x_name ++ " params=" ++ (printList printTy) x_params ++ " cLinkage=" ++ printBool x_cLinkage ++ (if x_ns.isNone then "" else " ns=" ++ (printOption printNsId) x_ns)
   | .method x_cls x_name x_params x_isConst x_refQual x_isStatic x_move => "method" ++ " cls=" ++ printClassId x_cls ++ " name=" ++ printString x_name ++ " params=" ++ (printList printTy) x_params ++ " isConst=" ++ printBool x_isConst ++ " refQual=" ++ printRefQual x_refQual ++ " isStatic=" ++ printBool x_isStatic ++ " move=" ++ printBool x_move
   | .ctor x_cls x_params => "ctor" ++ " cls=" ++ printClassId x_cls ++ " params=" ++ (printList printTy) x_params
   | .dtor x_cls => "dtor" ++ " cls=" ++ printClassId x_cls
@@ -104,6 +113,26 @@ def VarKey.print : VarKey → String
   | .param x_fn x_index => "param" ++ " fn=" ++ printFunId x_fn ++ " index=" ++ printNat x_index
   | .anon x_cls => "anon" ++ " cls=" ++ printClassId x_cls
   | .handler x_scope => "handler" ++ " scope=" ++ printScopeId x_scope
+
+/-- The table of named namespaces, in the order of the definitions that introduce their names -/
+abbrev Namespaces := Array NsKey
+
+/-- The entry a declaration with key `k` declares, and the table after it: the entry whose key is
+`k`, or else a new entry at the end (`Table.declare`). -/
+def Namespaces.declare (t : Namespaces) (k : NsKey) : Namespaces × NsId :=
+  let r := Table.declare t k
+  (r.1, ⟨r.2⟩)
+
+/-- The entry whose key is `k`, if there is one (`Table.find?`): what `declare` gives without adding
+an entry. -/
+def Namespaces.find? (t : Namespaces) (k : NsKey) : Option NsId :=
+  (Table.find? t k).map (⟨·⟩)
+
+/-- The key of entry `i`. -/
+def Namespaces.get? (t : Namespaces) (i : NsId) : Option NsKey := t[i.val]?
+
+/-- The table in its text form, one entry a line after its ID, as both implementations print it. -/
+def Namespaces.print (t : Namespaces) : String := Table.print "ns" NsKey.print t
 
 /-- The table of classes, in the order of their first declarations -/
 abbrev Classes := Array ClassKey

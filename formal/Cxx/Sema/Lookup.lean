@@ -50,6 +50,9 @@ structure State where
   log, and a scope that ends keeps what they gained (`after`). -/
   classes : Classes := #[]
   enums : Enums := #[]
+  /-- The table of named namespaces, whose IDs the parser decides from their keys likewise
+  (`introduceNamespace`, [namespace.def.general]/2). -/
+  namespaces : Namespaces := #[]
 
 /-- The number of events in the log: the next event's ID. -/
 def State.len (st : State) : Nat :=
@@ -169,9 +172,8 @@ def ClassRec.injectedName (r : ClassRec) : Option String :=
 /-! ### The context of a query and the classification query
 
 Every question the parser asks about a name goes through `classify`: whether it names a type (and
-whether that is a typedef-name), something that is not a type, or nothing, as a given lookup finds
-it from a given point (MODEL.md 2.3). Template names and namespace names come with templates and
-namespaces. -/
+whether that is a typedef-name), a namespace, something else, or nothing, as a given lookup finds
+it from a given point (MODEL.md 2.3). Template names come with templates. -/
 
 /-- The lookups the parser asks for. -/
 inductive Lookup where
@@ -192,6 +194,18 @@ inductive Lookup where
   /-- The scope of class `c` alone, its injected-class-name included ([class.pre]/2, /3,
   [class.mfct]/2). -/
   | own (c : ClassId)
+  /-- Unqualified name lookup of a name followed by `::`, which considers only namespaces and types
+  ([basic.lookup.qual.general]/1). -/
+  | nested
+  /-- Qualified name lookup in the namespace whose scope is `s` ([namespace.qual]/1, without inline
+  namespaces and using-directives, which the subset does not have): a search of its scope
+  ([basic.lookup.qual.general]/3), which `nested` restricts to namespaces and types, for a name
+  followed by `::` (/1). -/
+  | inNs (s : ScopeId) (nested : Bool)
+  /-- The search of the namespace whose scope is `s` that argument-dependent lookup makes for a name
+  ([basic.lookup.argdep]/4): every declaration of the name there that does not declare a type,
+  whatever kind the latest has, so the functions among them (`Found.decls`; `Adl.lean`). -/
+  | fnsIn (s : ScopeId)
   deriving DecidableEq, Repr
 
 /-- What a query may consult besides the log (MODEL.md 2.3): the scope chain σ, the access
@@ -346,36 +360,51 @@ def searchClass (cx : QCtx) (c : ClassId) (n : String) (typeOnly : Bool) : Q (Op
       else pure none) 1000 c
   pure (s.result c)
 
-/-- The latest declaration among the events that answer `.names s n`, of a type if `typeOnly`,
-with the lookup set: those of its kind, a type or not ([basic.scope.hiding]/2). -/
-def declOf (evs : Log) (typeOnly : Bool) : Option Found :=
+/-- Which declarations a search considers: all; only types, in a type-only lookup
+([basic.lookup.general]/4, [basic.lookup.elab]/1); or only namespaces and types, for a name
+followed by `::` ([basic.lookup.qual.general]/1). -/
+inductive Want where
+  | all
+  | types
+  | nested
+  deriving DecidableEq, Repr
+
+def Want.ok : Want → Kind → Bool
+  | .all, _ => true
+  | .types, k => k.isType
+  | .nested, k => k.isType || k.isNamespace
+
+/-- The latest declaration among the events that answer `.names s n` that `w` considers, with the
+lookup set: those of its kind, a type or not ([basic.scope.hiding]/2). -/
+def declOf (evs : Log) (w : Want) : Option Found :=
   let ds := evs.filterMap fun p => match p.2 with
-    | .decl _ _ k => if !typeOnly || k.isType then some (p.1, k) else none
+    | .decl _ _ k => if w.ok k then some (p.1, k) else none
     | _ => none
   match ds with
   | (i, k) :: _ => some { kind := k, id := some i, decls := (ds.filter (·.2.isType == k.isType)).map (·.1) }
   | [] => none
 
-/-- A search in one scope ([basic.lookup.general]/3). -/
-def searchScope (cx : QCtx) (s : Scope) (n : String) (typeOnly : Bool) : Q (Option Found) := do
-  match declOf (← ask (.names s.id n)) typeOnly with
+/-- A search in one scope ([basic.lookup.general]/3); a class scope has no namespaces among its
+members, so `nested` considers its types. -/
+def searchScope (cx : QCtx) (s : Scope) (n : String) (w : Want) : Q (Option Found) := do
+  match declOf (← ask (.names s.id n)) w with
   | some f => pure (some f)
   | none =>
     match s.region with
-    | .cls c | .complete c => searchClass cx c n typeOnly
+    | .cls c | .complete c => searchClass cx c n (w != .all)
     | _ => pure none
 
 /-- The first scope of the chain, from the innermost, that declares the name. -/
-def searchChain (cx : QCtx) (n : String) (typeOnly : Bool) : List Scope → Q Found
+def searchChain (cx : QCtx) (n : String) (w : Want) : List Scope → Q Found
   | [] => pure {}
   | s :: rest => do
-    match ← searchScope cx s n typeOnly with
+    match ← searchScope cx s n w with
     | some f => pure f
-    | none => searchChain cx n typeOnly rest
+    | none => searchChain cx n w rest
 
 /-- A declaration of `n` in the scope `s` alone, its class's own members for a class scope. -/
 def inScope (s : Scope) (n : String) : Q (Option Found) := do
-  match declOf (← ask (.names s.id n)) false with
+  match declOf (← ask (.names s.id n)) .all with
   | some f => pure (some f)
   | none =>
     match s.region with
@@ -386,8 +415,17 @@ def inScope (s : Scope) (n : String) : Q (Option Found) := do
 /-- The classification query. -/
 def classifyQ (cx : QCtx) (n : String) : Q Found :=
   match cx.lookup with
-  | .unqual => searchChain cx n false cx.scopes
-  | .typeOnly => searchChain cx n true cx.scopes
+  | .unqual => searchChain cx n .all cx.scopes
+  | .typeOnly => searchChain cx n .types cx.scopes
+  | .nested => searchChain cx n .nested cx.scopes
+  | .inNs s p => do pure ((declOf (← ask (.names s n)) (if p then .nested else .all)).getD {})
+  | .fnsIn s => do
+    let ds := (← ask (.names s n)).filterMap fun p => match p.2 with
+      | .decl _ _ .nonType => some p.1
+      | _ => none
+    pure (match ds with
+      | i :: _ => { kind := .nonType, id := some i, decls := ds }
+      | [] => {})
   | .innermost =>
     match cx.scopes with
     | s :: rest => do
@@ -629,11 +667,84 @@ def State.enterGuarded (st : State) : State :=
 /-- After a scope that was entered from `outer` ends: the scopes and the access context of `outer`,
 and the log and the tables of `inner`, which only grew. -/
 def State.after (outer inner : State) : State :=
-  { outer with log := inner.log, classes := inner.classes, enums := inner.enums }
+  { outer with log := inner.log, classes := inner.classes, enums := inner.enums, namespaces := inner.namespaces }
 
 /-- The context without the innermost scope: for a lookup that ignores it, as that of a
 mem-initializer-id ignores the constructor's parameters ([class.base.init]/2). -/
 def State.withoutInnermost (st : State) : State := { st with scopes := st.scopes.drop 1 }
+
+/-! ### Namespaces (MODEL.md 2.1, 3)
+
+A named namespace is an entity whose ID the parser decides from its key, the scope of the namespace
+its definition inhabits and its name ([namespace.def.general]/2). The definition that introduces
+the name binds it there to a declaration of kind `nspace`, which records the namespace and its
+scope, and opens that scope with the next event; a definition that extends the namespace enters
+the same scope again without an event, as a function body enters its function parameter scope
+again ([basic.scope.namespace]/1: the scope includes the namespace-body of every definition). So
+the declarations of every part of a namespace are bound in one scope, and a search of it reads
+one `names` read. The global namespace has no declaration ([basic.namespace.general]/3): its scope
+is the one the log's first event opens. -/
+
+/-- The region of scope `s`, from the event that opened it. -/
+def State.regionOf (st : State) (s : ScopeId) : Option Region :=
+  match st.log.lookup ⟨s.val⟩ with
+  | some (.scope r _) => some r
+  | _ => none
+
+/-- The scope of the namespace `s` and those of the namespaces enclosing it, innermost first, the
+global scope last; `s` is a namespace scope. -/
+def State.nsScopes (st : State) : Nat → ScopeId → List Scope
+  | 0, _ => []
+  | fuel + 1, s =>
+    match st.regionOf s with
+    | some (.namedNs ns) =>
+      { id := s, region := .namedNs ns } ::
+        (match st.namespaces.get? ns with
+         | some (.named p _) => st.nsScopes fuel p
+         | none => [])
+    | _ => [{ id := s, region := .ns }]
+
+/-- The innermost namespace scope on the chain. -/
+def State.innermostNs (st : State) : Scope :=
+  (st.scopes.find? fun s => match s.region with | .ns | .namedNs _ => true | _ => false).getD { id := ⟨0⟩, region := .ns }
+
+/-- Whether the innermost namespace scope of the chain contains the scope of the namespace `s`
+([expr.prim.id.qual]/3: a declaration that uses a declarative nested-name-specifier inhabits a
+scope that contains the entity it redeclares). -/
+def State.encloses (st : State) (s : ScopeId) : Bool :=
+  (st.nsScopes 1000 s).any (·.id == st.innermostNs.id)
+
+/-- The scopes in which the portion of a declaration after a declarator-id or class-head-name that
+names a member of the namespace `s` is looked up ([basic.scope.namespace]/1): the scope of `s`,
+then those of the namespaces enclosing it, up to the innermost namespace scope of the chain, which
+contains it ([expr.prim.id.qual]/3); each entered again, without an event. -/
+def State.inNamespace (st : State) (s : ScopeId) : State :=
+  let here := st.innermostNs.id
+  ((st.nsScopes 1000 s).takeWhile (·.id != here)).reverse.foldl (fun st sc => st.reenter sc) st
+
+/-- The namespace scope of class `c`'s key, through the classes it is a member of: the target scope
+of the outermost of them, if that is a namespace scope (MODEL.md 3). -/
+def State.classNsScope (st : State) : Nat → ClassId → Option ScopeId
+  | 0, _ => none
+  | fuel + 1, c =>
+    match st.classes.get? c with
+    | some (.member o _) => st.classNsScope fuel o
+    | some (.named s _) =>
+      match st.regionOf s with
+      | some .ns | some (.namedNs _) => some s
+      | _ => none
+    | _ => none
+
+/-- Introduces `n` as a namespace-name into the innermost scope, a namespace scope, and enters the
+namespace's scope ([namespace.def.general]/2): the namespace of key `named(scope, n)`, the
+declaration binding `n` to it, then its scope, which the next event opens. -/
+def State.introduceNamespace (st : State) (n : String) : State × NsId :=
+  let here := st.innermost.id
+  let (t, ns) := st.namespaces.declare (.named here n)
+  let st := { st with namespaces := t }
+  let st := st.add (.decl here n (.nspace ns ⟨st.len + 1⟩))
+  let sc : Scope := { id := ⟨st.len⟩, region := .namedNs ns }
+  ({ st.add (.scope sc.region false) with scopes := sc :: st.scopes }, ns)
 
 /-- The classes enclosing `c`, from `c` outwards ([class.nest]). -/
 def State.enclosing (st : State) : Nat → ClassId → List ClassId
@@ -642,9 +753,12 @@ def State.enclosing (st : State) : Nat → ClassId → List ClassId
 
 /-- The scopes in which the portion of a declaration after a declarator-id naming a member of class
 `c` is looked up ([basic.scope.class]/1): the scope of `c`, then those of the classes it is nested
-in, then the namespace scope; and their private and protected members can be named
-([class.access.nest]/1). -/
+in, then those of the namespaces enclosing them ([basic.scope.namespace]/1, `inNamespace`); and
+their private and protected members can be named ([class.access.nest]/1). -/
 def State.inClass (st : State) (c : ClassId) : State :=
+  let st := match st.classNsScope 1000 c with
+    | some s => st.inNamespace s
+    | none => st
   (st.enclosing 1000 c).reverse.foldl (fun s x => s.enter (.cls x)) st
 
 /-- The access regions of a member of class `c`: those of the class and of the classes enclosing it

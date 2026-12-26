@@ -6,25 +6,32 @@
 namespace lang {
 namespace lookup {
 
-// The kind of scope (Region in EventTypes.lean): the namespace scope, a block scope, a class
-// scope, a complete-class context of a class ([class.mem.general]/7), an enumeration scope
+// The kind of scope (Region in EventTypes.lean): the namespace scope of the global namespace
+// ([basic.scope.namespace]/1), the scope of a named namespace, a block scope, a class scope, a
+// complete-class context of a class ([class.mem.general]/7), an enumeration scope
 // ([basic.scope.enum]/1), or the function parameter scope of a parameter-declaration-clause
 // ([basic.scope.param]/1), entered again for the function body.
-enum class Region : u8 { Namespace, Block, Class, Complete, Enum, Param };
-// A region with its class, as the reference's Region holds it: the schema's `Region`.
+enum class Region : u8 { Namespace, Block, Class, Complete, Enum, Param, NamedNs };
+// A region with its class or its namespace, as the reference's Region holds it: the schema's `Region`.
 struct ScopeRegion {
   Region r = Region::Namespace;
   ClassId cls;
+  NsId ns;
 };
 
 // What a name is, as far as the parser needs to know: a type-name (and whether a typedef-name),
-// something that is not a type, or nothing.
+// something that is not a type, a namespace-name ([namespace.def.general]/2: the namespace, and
+// the scope its first definition opened, which every definition extending it enters again,
+// [basic.scope.namespace]/1), or nothing.
 struct Kind {
-  enum K : u8 { None, Type, NonType } k = None;
+  enum K : u8 { None, Type, NonType, Namespace } k = None;
   TypeId ty = 0;
   bool typedef_ = false;
+  NsId ns;
+  ScopeId scope;
   static Kind type(TypeId t, bool td = false) { Kind x; x.k = Type; x.ty = t; x.typedef_ = td; return x; }
   static Kind nonType() { Kind x; x.k = NonType; return x; }
+  static Kind nspace(NsId n, ScopeId s) { Kind x; x.k = Namespace; x.ns = n; x.scope = s; return x; }
 };
 
 // The ref-qualifier of a member function ([dcl.fct]/1): 0 for `&`, 1 for `&&`, -1 for none
@@ -91,6 +98,7 @@ inline void printRefQual(FILE* f, RefQual q, const PrintCx&) { fputs(q < 0 ? "no
 inline void printKind(FILE* f, const Kind& k, const PrintCx& cx) {
   if (k.k == Kind::None) { fputs("none", f); return; }
   if (k.k == Kind::NonType) { fputs("nontype", f); return; }
+  if (k.k == Kind::Namespace) { fprintf(f, "namespace(%u,%u)", k.ns.v, k.scope.v); return; }
   fputs(k.typedef_ ? "typedef(" : "type(", f);
   printTy(f, k.ty, cx);
   fputs(")", f);
@@ -99,6 +107,7 @@ inline void printKind(FILE* f, const Kind& k, const PrintCx& cx) {
 inline void printRegion(FILE* f, ScopeRegion r, const PrintCx&) {
   switch (r.r) {
     case Region::Namespace: fputs("namespace", f); return;
+    case Region::NamedNs: fprintf(f, "namespace(%u)", r.ns.v); return;
     case Region::Block: fputs("block", f); return;
     case Region::Class: fprintf(f, "class(%u)", r.cls.v); return;
     case Region::Complete: fprintf(f, "complete(%u)", r.cls.v); return;

@@ -143,11 +143,20 @@ MODEL.md 14): the declarations it found, by the IDs of their events in the log, 
 lookup set, [basic.lookup.general]/3), and, for a member found by a search in the scope of a class,
 the naming class ([class.access.base]/5); `parent` for a declaration found by the innermost lookup
 in the parent scope of a guarded scope ([basic.scope.block]/2). Empty if lookup found nothing.
-Semantic analysis binds the name to these declarations. -/
+Semantic analysis binds the name to these declarations. `qualified` for the terminal name of a
+qualified-id whose nested-name-specifier designates a namespace, found by qualified lookup in it
+([namespace.qual]/1), and `paren` for an unqualified-id in parentheses: neither is the
+unqualified-id of a postfix-expression that argument-dependent lookup applies to
+([basic.lookup.argdep]/1). -/
 structure Ref where
   decls : List Nat := []
   naming : Option Lookup.ClassId := none
   parent : Bool := false
+  qualified : Bool := false
+  paren : Bool := false
+  /-- The point where the name appears, the length of the log there: argument-dependent lookup
+  searches the associated namespaces from it ([basic.lookup.argdep]/4, [basic.lookup.general]/3). -/
+  point : Nat := 0
   deriving BEq, Repr
 
 /-- The notation of an explicit type conversion: C-style ([expr.cast]), functional ([expr.type.conv]),
@@ -360,6 +369,11 @@ inductive Stmt where
   | alias : Nat → Stmt
   /-- try-block ([except.pre]/1, /2): its compound-statement, a block of its own, and its handler-seq. -/
   | tryS : Nat → List Stmt → List Handler → Stmt
+  /-- A function declaration at block scope ([dcl.meaning.general]/3): its line, return type, name and
+  parameters, the event that binds its name in the block scope and what the innermost lookup found
+  before it, and the innermost enclosing namespace, to which the function belongs (`none` for the
+  global namespace). -/
+  | funDecl : Nat → Ty → String → List Param → Nat → Ref → Option Lookup.NsId → Stmt
 
 /-- handler ([except.pre]/1): `catch ( exception-declaration ) compound-statement`. The handler
 introduces one block scope, which its compound-statement does not repeat ([basic.scope.block]/1). -/
@@ -478,6 +492,13 @@ structure FunDef where
   memInits : List MemInit := []
   /-- An out-of-class destructor definition `C::~C()`. -/
   dtor : Bool := false
+  /-- For a function that is not a member, its target scope: the namespace it belongs to, `none` for
+  the global namespace, and that namespace's scope ([basic.scope.scope]/2, [dcl.meaning.general]/3). -/
+  ns : Option Lookup.NsId := none
+  nsScope : Lookup.ScopeId := ⟨0⟩
+  /-- Its declarator-id is a qualified-id that nominates that namespace ([dcl.meaning.general]/3): it
+  redeclares a function declared there, and binds no name. -/
+  qualified : Bool := false
   /-- For a function that is not a member, the event that declares it ([basic.scope.pdecl]/1), and
   what the innermost lookup found of its name before it ([basic.scope.scope]/4). -/
   id : Option Nat := none

@@ -9,13 +9,21 @@ inductive Kind where
   /-- A type-name, and whether it is a typedef-name ([dcl.typedef]). -/
   | type (t : Ty) (typedef : Bool)
   | nonType
+  /-- A namespace-name ([namespace.def.general]/2): the namespace, and its scope, the one its first
+  definition opened, which every definition extending it enters again ([basic.scope.namespace]/1). -/
+  | nspace (ns : NsId) (scope : ScopeId)
   deriving BEq, Repr
 
 def Kind.isType : Kind → Bool
   | .type .. => true
   | _ => false
 
-/-- The kind of scope (MODEL.md 2.3, 2.4): the namespace scope, a block scope, the scope of a class
+def Kind.isNamespace : Kind → Bool
+  | .nspace .. => true
+  | _ => false
+
+/-- The kind of scope (MODEL.md 2.3, 2.4): the global scope, the namespace scope of the global
+namespace ([basic.scope.namespace]/1), the scope of a named namespace, a block scope, the scope of a class
 from a point in its member-specification that is not a complete-class context, a complete-class
 context of a class ([class.mem.general]/7), whose scope is searched from after the class
 ([class.member.lookup]/3), an enumeration scope ([basic.scope.enum]/1), or the function parameter
@@ -23,6 +31,7 @@ scope of a parameter-declaration-clause ([basic.scope.param]/1), entered again f
 body. -/
 inductive Region where
   | ns
+  | namedNs (ns : NsId)
   | block
   | cls (c : ClassId)
   | complete (c : ClassId)
@@ -81,9 +90,11 @@ def printKind : Kind → String
   | .none => "none"
   | .type t td => (if td then "typedef(" else "type(") ++ printTy t ++ ")"
   | .nonType => "nontype"
+  | .nspace n s => "namespace(" ++ printNsId n ++ "," ++ printScopeId s ++ ")"
 
 def printRegion : Region → String
   | .ns => "namespace"
+  | .namedNs n => "namespace(" ++ printNsId n ++ ")"
   | .block => "block"
   | .cls c => "class(" ++ printClassId c ++ ")"
   | .complete c => "complete(" ++ printClassId c ++ ")"

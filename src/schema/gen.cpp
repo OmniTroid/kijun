@@ -40,8 +40,9 @@ struct Out {
 struct Type {
   Str name;          // an id, an extern, Bool, Nat or String
   char mod = 0;      // 0, '?' optional, '*' list
-  // A list printed only when it is not empty (`TYPE*~`), so that a field added to an alternative
-  // leaves the text of every log without it as it was.
+  // A list printed only when it is not empty (`TYPE*~`), or an optional printed only when it is
+  // present (`TYPE?~`), so that a field added to an alternative leaves the text of every log
+  // without it as it was.
   bool omitEmpty = false;
 };
 struct Field { Str name; Type ty; };
@@ -139,7 +140,7 @@ u32 words(Str l, Str* w, u32 max, Str& doc) {
 
 Type parseType(const Schema& sc, Str t, u32 line) {
   Type r;
-  if (t.n > 1 && t.p[t.n - 1] == '~' && t.p[t.n - 2] == '*') {
+  if (t.n > 1 && t.p[t.n - 1] == '~' && (t.p[t.n - 2] == '*' || t.p[t.n - 2] == '?')) {
     r.omitEmpty = true;
     t = Str(t.p, t.n - 1);
   }
@@ -329,7 +330,7 @@ void leanSum(const Schema& sc, Out& o, Str name, Str doc, const Vec<u32>& altsFr
     for (u32 j = 0; j < fn; j++) {
       const Field& f = sc.fields[from + j];
       if (f.ty.omitEmpty) {
-        o.s(" ++ (if x_").s(f.name).s(".isEmpty then \"\" else \" ").s(f.name).s("=\" ++ ");
+        o.s(" ++ (if x_").s(f.name).s(f.ty.mod == '?' ? ".isNone" : ".isEmpty").s(" then \"\" else \" ").s(f.name).s("=\" ++ ");
         leanPrinter(o, f.ty);
         o.s(" x_").s(f.name).s(")");
         continue;
@@ -541,7 +542,9 @@ void cppPrint(const Schema& sc, Out& o, Str name, Str table, u32 from, u32 n, bo
     for (u32 j = 0; j < fn; j++) {
       const Field& fd = sc.fields[ff + j];
       const char* in = fd.ty.omitEmpty ? "        " : "      ";
-      if (fd.ty.omitEmpty) o.s("      if (x.").s(fd.name).s(".n) {\n");
+      if (fd.ty.omitEmpty && fd.ty.mod == '?')
+        o.s("      if (x.").s(fd.name).s(sc.id(fd.ty.name) ? Str(".v != NONE") : Str(" != ")).s(sc.id(fd.ty.name) ? Str("") : sc.ext(fd.ty.name)->none).s(") {\n");
+      else if (fd.ty.omitEmpty) o.s("      if (x.").s(fd.name).s(".n) {\n");
       o.s(in).s("fputs(\" ").s(fd.name).s("=\", f);\n").s(in);
       Out v;
       v.s("x.").s(fd.name);

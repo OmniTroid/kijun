@@ -5,6 +5,7 @@ import Cxx.Sema.Overload
 import Cxx.Sema.MemPtr
 import Cxx.Sema.DynCast
 import Cxx.Sema.Except
+import Cxx.Sema.Adl
 import Cxx.Dialect
 import Cxx.Policy
 /-! Semantic analysis of the subset: name lookup, types, value categories and the
@@ -539,6 +540,8 @@ where it is named ([class.access.base]/5). -/
 /-- An enumeration ([dcl.enum]). `lo` and `hi` bound its values (/8). -/
 structure EnumInfo where
   id : EnumId
+  /-- The scope of its innermost enclosing namespace ([basic.lookup.argdep]/4, `Env.enumNs`). -/
+  nsScope : Lookup.ScopeId := ⟨0⟩
   isScoped : Bool
   fixed : Bool
   underlying : Basic
@@ -827,6 +830,8 @@ structure ClassInfo where
   statics : List StaticInfo := []
   /-- The class it is a member of ([class.nest]). -/
   outer : Option ClassId := none
+  /-- The scope of its innermost enclosing namespace ([basic.lookup.argdep]/4, `Env.classNs`). -/
+  nsScope : Lookup.ScopeId := ⟨0⟩
   /-- A union ([class.union.general]/1). -/
   isUnion : Bool := false
   /-- Its default constructor is trivial and not deleted ([class.default.ctor]/3). -/
@@ -892,6 +897,14 @@ structure Env where
   analysis has reached (MODEL.md 2.1), at which completeness is asked (`Lookup.isComplete`). -/
   log : Lookup.Log := []
   point : Nat := 0
+  /-- The parser's tables of classes and enumerations at the end of the top-level declaration being
+  analyzed (MODEL.md 3): the keys, so the target scopes, of the classes and enumerations. -/
+  classKeys : Lookup.Classes := #[]
+  enumKeys : Lookup.Enums := #[]
+  /-- The scope of the innermost namespace enclosing what is being analyzed: the namespace a
+  declaration of namespace scope inhabits, or the target namespace of the function or of the class
+  of the member function whose body it is ([basic.scope.namespace]/1). -/
+  nsHere : Lookup.ScopeId := ⟨0⟩
   /-- The block nesting: one more in each block scope. -/
   depth : Nat := 0
   funs : List (String × FunSig) := []
@@ -960,6 +973,33 @@ structure Env where
   outside it: a control-flow-limited statement ([except.pre]/3, [stmt.label]/3). -/
   limited : Bool := false
 
+/-- Whether scope `s` is a namespace scope, the global scope included, by the event that opened it. -/
+def Env.isNsScope (env : Env) (s : Lookup.ScopeId) : Bool :=
+  match env.log.lookup ⟨s.val⟩ with
+  | some (.scope .ns _) | some (.scope (.namedNs _) _) => true
+  | _ => false
+
+/-- The scope of the innermost enclosing namespace of class `c` ([basic.lookup.argdep]/4): the
+namespace scope its key names, through the classes it is a member of; for a class of a block scope
+or an unnamed class, the namespace analysis was in when it defined the class (`ClassInfo.nsScope`),
+or else the one it is in. -/
+def Env.classNs (env : Env) : Nat → ClassId → Lookup.ScopeId
+  | 0, _ => env.nsHere
+  | fuel + 1, c =>
+    let recorded := ((env.classes.find? (·.id == c)).map (·.nsScope)).getD env.nsHere
+    match env.classKeys.get? c with
+    | some (.member o _) => env.classNs fuel o
+    | some (.named s _) => if env.isNsScope s then s else recorded
+    | _ => recorded
+
+/-- The same for enumeration `e`, by its key. -/
+def Env.enumNs (env : Env) (e : EnumId) : Lookup.ScopeId :=
+  let recorded := ((env.enums.find? (·.id == e)).map (·.nsScope)).getD env.nsHere
+  match env.enumKeys.get? e with
+  | some (.member o _) => env.classNs 1000 o
+  | some (.named s _) => if env.isNsScope s then s else recorded
+  | _ => recorded
+
 /-- The function a declaration with key `k` declares ([basic.link]/8, `Funs.declare`). -/
 def Env.declareFun (env : Env) (k : Lookup.Fun) : Env × Lookup.FunId :=
   let (t, f) := env.fns.declare k
@@ -1003,6 +1043,31 @@ def Env.bound (env : Env) (r : Ref) : Option VarInfo :=
     match r.naming, v.owner with
     | some n, some o => if n != o then { v with via := some (n, o) } else v
     | _, _ => v
+
+/-- What argument-dependent lookup reads of the program's classes and enumerations at the point
+analysis has reached ([basic.lookup.argdep]/3, /4; `Adl.Tables`): the class each is a member of, as
+the log declares it, the direct base classes of a complete class, and the namespaces enclosing
+them. -/
+def Env.adlTables (env : Env) : Adl.Tables :=
+  { outer := fun c => (Lookup.clsAt env.log env.point c).bind (·.outer) <|> (env.classes.find? (·.id == c)).bind (·.outer)
+    enumOuter := fun e => match env.enumKeys.get? e with
+      | some (.member o _) => some o
+      | _ => none
+    bases := fun c => ((env.classes.find? (·.id == c)).map fun ci => ci.bases.map (·.1)).getD []
+    classNs := env.classNs 1000
+    enumNs := env.enumNs }
+
+/-- Whether the declaration of event `i` binds a name in a scope that is not a namespace scope: for a
+function, a declaration at block scope ([basic.lookup.argdep]/1, [dcl.meaning.general]/3). -/
+def Env.inBlockScope (env : Env) (i : Nat) : Bool :=
+  match env.log.lookup ⟨i⟩ with
+  | some (.decl sc _ _) => !env.isNsScope sc
+  | _ => false
+
+/-- [over.call.func]/3: the candidates of a call of a function that is not a member: the functions
+of which `decls`, the declarations the lookups found, declare one ([basic.lookup.argdep]/1). -/
+def callCandidates (funs : List (String × FunSig)) (decls : List Nat) : List FunSig :=
+  (funs.filter fun (_, s) => s.ids.any decls.contains).map (·.2)
 
 /-- Whether the lookup found a function that is not a member. -/
 def Env.foundFunction (env : Env) (r : Ref) : Bool := env.funs.any fun (_, s) => s.ids.any r.decls.contains
@@ -3525,15 +3590,32 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
         match env.bound r with
         | some _ => err env s!"'{n}' is not a function"
         | none =>
-        -- [over.call.func]/3: the candidates are the functions lookup finds, those of the namespace
-        -- scope declared before the call ([basic.lookup.general]); the subset declares functions
+        -- [over.call.func]/3: the candidates are the functions lookup finds, those of namespace
+        -- scopes declared before the call ([basic.lookup.general]); the subset declares functions
         -- only there, and a variable of the namespace scope with the name conflicts with them
-        let cands := (env.funs.filter fun (_, s) => s.ids.any r.decls.contains).map (·.2)
-        if cands.isEmpty then err env s!"'{n}' was not declared" else do
-        let m := args.length
-        let as ← args.mapM fun a => match a with
+        let elabArgs : Except Err (List (Sum R (List Init))) := args.mapM fun a => match a with
           | .braced cs => pure (Sum.inr cs)
           | e => do pure (Sum.inl (← elabExpr fuel env e))
+        -- the arguments are analyzed before the candidates are complete, which argument-dependent
+        -- lookup adds; with no function found by ordinary lookup, an argument that is ill-formed
+        -- leaves the name undeclared
+        let as ← (if r.decls.isEmpty then
+            match elabArgs with
+            | .ok as => pure as
+            | .error _ => err env s!"'{n}' was not declared"
+          else elabArgs)
+        -- [basic.lookup.argdep]/1: an unqualified-id that is not parenthesized, whose ordinary lookup
+        -- finds no declaration of a class member, of a function at block scope
+        -- or of anything other than a function (`env.bound`), also looks the name up in the
+        -- associated namespaces of the arguments' types, from the point of the call (/3, /4,
+        -- `Adl.lean`); those functions are candidates too ([over.call.func]/3)
+        let adl := !r.qualified && !r.paren && r.naming.isNone && !r.decls.any env.inBlockScope
+        let argTys := as.filterMap fun a => match a with | .inl x => some x.ty | .inr _ => none
+        let nss := if adl then Adl.namespaces env.adlTables argTys else []
+        let decls := r.decls ++ Adl.found (fun sc => (Lookup.classifyAt env.log r.point [] (.fnsIn sc) n).decls.map (·.val)) nss
+        let cands := callCandidates env.funs decls
+        if cands.isEmpty then err env s!"'{n}' was not declared" else do
+        let m := args.length
         -- [over.match.viable]/2: as many parameters as arguments, or more with default arguments
         -- for the rest (the declarations of the subset's functions all have the namespace scope as
         -- their host scope); /4: an implicit conversion sequence for each argument
@@ -4665,7 +4747,7 @@ def elabEnum (env : Env) (d : EnumDef) : Except Err Env := do
     else
       let m := max (bitsFor mx.toNat) (bitsFor (-mn - 1).toNat)
       (-(2 ^ m), 2 ^ m - 1)
-  let info : EnumInfo := { id := d.id, isScoped := d.isScoped, fixed := fixed, underlying := underlying,
+  let info : EnumInfo := { id := d.id, nsScope := env.enumNs d.id, isScoped := d.isScoped, fixed := fixed, underlying := underlying,
                            lo := lo, hi := hi, enumerators := vals }
   let env := { env with enums := info :: env.enums }.past d.done
   -- [basic.scope.scope]/4: a declaration conflicts with a variable, an enumerator or an
@@ -5299,7 +5381,7 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
     else classLayout env.target env.layouts d.id fields standard (d.bases.map (·.1)) pod poly d.virtualBases
   let info : ClassInfo :=
     { id := d.id, name := d.name, members := ms, methods := methods, ctors := ctors, statics := staticInfos
-      outer := d.outer
+      outer := d.outer, nsScope := env.classNs 1000 d.id
       userCtors := userCtors, userDefault := userDefault, trivialCopy := trivialCopy
       userDtor := userDtor, trivialDtor := trivialDtor, dtorDeleted := dtorDeleted, dtorAccess := dtorAccess, dtor := dtorFn
       layout := layout, bases := d.bases, ownFields := !fields.isEmpty
@@ -5894,6 +5976,33 @@ def elabStmt (fuel : Nat) (env : Env) : Stmt → Except Err (Env × TStmt)
       let env ← elabDmis 100000 env d
       pure (← elabClassMethods fuel env d, .nop)
     | .classFwd .. | .alias _ => pure (env, .nop)
+    | .funDecl line ret n ps id prior ns => do
+      let env := { env with line := line }
+      -- [basic.scope.scope]/4, /6: a function corresponds to a variable or an enumerator of the block
+      -- scope, a different entity
+      if prior.decls.any (env.entity · |>.isSome) then return ← err env s!"'{n}' redeclared as a function"
+      checkTy env ret
+      ps.forM fun p => checkTy env p.ty
+      match ret with
+      | .array .. => err env "a function cannot return an array"           -- [dcl.fct]
+      | _ => pure ()
+      -- the named parameters are variables of the table, as those of a declaration of namespace scope
+      let (penv, _) ← bindParams { env with depth := env.depth + 1, level := env.level + 1 } none 0 [] ps
+      let env := { env with vars := penv.vars }
+      let pts := ps.map (·.ty)
+      -- [dcl.meaning.general]/3: its target scope is the innermost enclosing namespace scope, so it
+      -- declares the function of that namespace with its key ([basic.link]/8; its language linkage
+      -- that of an earlier declaration, [dcl.link]/6)
+      let (env, fid) := env.declareFun (.free n pts false ns)
+      match env.funs.find? fun (_, s) => s.fn == fid with
+      | some (_, old) =>
+        -- [basic.link]/11
+        if old.ret != ret then err env s!"'{n}' is redeclared with another return type"
+        else if old.params != pts then err env s!"'{n}' with C language linkage is redeclared with another type"
+        else pure ({ env with funs := (n, { old with ids := id :: old.ids }) :: env.funs.filter fun (_, s) => s.fn != fid }, .nop)
+      | none =>
+        pure ({ env with funs := (n, { ret := ret, params := pts, defined := false, fn := fid,
+                                       defaults := pts.map fun _ => none, ids := [id] }) :: env.funs }, .nop)
     | .seq ss => do
       let (env, ts) ← elabBlock fuel env ss []
       pure (env, .group ts)
@@ -6118,6 +6227,10 @@ def elabMethod (fuel : Nat) (env : Env) (cls : ClassId) (m : MethodDef) (body : 
   | fuel + 1 => do
     let env := { env with line := m.line }
     let some ci := env.cls? cls | err env "internal: the class of a member function"
+    -- [basic.scope.namespace]/1: the body is in the scope of the class's namespace; the namespace
+    -- of what follows the body is the one before it
+    let outerNs := env.nsHere
+    let env := { env with nsHere := ci.nsScope }
     -- [dcl.fct.def.general]/2: within the body the parameter and return types are complete
     let incompleteClass (t : Ty) : Bool := match t with | .classT _ => !env.complete t | _ => false
     if incompleteClass m.ret || m.params.any (incompleteClass ·.ty) then
@@ -6164,7 +6277,7 @@ def elabMethod (fuel : Nat) (env : Env) (cls : ClassId) (m : MethodDef) (body : 
     let (fenv, ts) ← elabBlock fuel fenv body []
     let tf : TFun := { fn := key, ret := m.ret, params := ps, body := ts, line := m.line, inits := inits,
                        vinits := vinits, delegates := delegates, finish := if m.ctor then finishSteps else [] }
-    pure { env.after fenv with methods := tf :: fenv.methods, defined := key :: fenv.defined }
+    pure { env.after fenv with methods := tf :: fenv.methods, defined := key :: fenv.defined, nsHere := outerNs }
 
 /-- The member functions a class defines in its member-specification, elaborated at its
 closing brace, where the class is complete ([class.mem.general]/11). -/
@@ -6269,6 +6382,10 @@ def elabDecl1 (env : Env) (prog : Program) : TopDecl → Except Err (Env × Prog
         let key ← match d.id.bind fun i => (env.log.lookup ⟨i⟩) with
           | some (.decl sc n _) => pure (VarKey.named sc n)
           | _ => err env "internal: a variable without the event of its declaration"
+        -- [dcl.link]/7: a variable that belongs to the global scope and a function with C language
+        -- linkage of its name, in any namespace, declare the same entity
+        if key == .named ⟨0⟩ d.name && env.funs.any (fun (m, sg) => m == d.name && sg.cLinkage) then
+          return ← err env s!"'{d.name}' is declared as a variable of the global scope and as a function with C language linkage ([dcl.link]/7)"
         let (env, id, ty, _, inits, tmp) ← elabVar env d true key
         let gs := match tmp with
           | some (tid, tty, v) => ({ id := .temp tid, ty := tty, inits := [([], v)], line := line } : TGlobal).classify env.target env.layouts env.consts :: prog.globals
@@ -6356,7 +6473,17 @@ def elabDecl1 (env : Env) (prog : Program) : TopDecl → Except Err (Env × Prog
       -- qualification); in one scope they declare the same function ([basic.link]/8), as do two
       -- declarations of the name with C language linkage ([dcl.link]/7); otherwise they declare
       -- overloads. The function is decided from the declaration's key (`Fun.same`, MODEL.md 3).
-      let (env, fid) := env.declareFun (.free f.name ps f.cLinkage)
+      let key : Lookup.Fun := .free f.name ps f.cLinkage f.ns
+      -- [dcl.link]/7: a function with C language linkage and a variable that belongs to the global
+      -- scope, of one name, declare the same entity
+      if f.cLinkage && f.ns.isSome && (env.vars.find? (.named ⟨0⟩ f.name)).isSome then
+        return ← err env s!"'{f.name}' is declared as a variable of the global scope and as a function with C language linkage ([dcl.link]/7)"
+      -- [dcl.meaning.general]/3: a qualified declarator-id corresponds to a declaration nominable in
+      -- the namespace it nominates: declared before it, not inhabiting a block scope
+      -- ([basic.scope.scope]/7)
+      if f.qualified && !env.funs.any (fun (_, sg) => ((env.fns.get? sg.fn).any (·.same key)) && sg.ids.any (!env.inBlockScope ·)) then
+        return ← err env s!"no function '{f.name}' of this type is declared in the namespace before its definition by a qualified name ([dcl.meaning.general]/3)"
+      let (env, fid) := env.declareFun key
       -- the other functions of that name are those the innermost lookup found
       let found (s : FunSig) : Bool := s.ids.any f.prior.decls.contains
       let same := (env.funs.find? fun (_, s) => s.fn == fid).map (·.2)
@@ -6381,7 +6508,7 @@ def elabDecl1 (env : Env) (prog : Program) : TopDecl → Except Err (Env × Prog
         | none =>
           if !others.isEmpty && (f.cLinkage || others.any (·.2.cLinkage)) then
             err env s!"overloading the function '{f.name}' with C language linkage is not in the reference yet"
-          else if !others.isEmpty && f.name == "main" then
+          else if !others.isEmpty && f.name == "main" && f.ns.isNone then
             err env "overloading 'main' is not in the reference yet"
           else
             pure { env with funs := (f.name, { ret := f.ret, params := ps, defined := f.body.isSome || modelled,
@@ -6396,7 +6523,7 @@ def elabDecl1 (env : Env) (prog : Program) : TopDecl → Except Err (Env × Prog
       | none => pure (env, prog)
       | some body => do
         -- [basic.start.main]/2
-        if f.name == "main" && (f.ret != .basic .int || !f.params.isEmpty) then
+        if f.name == "main" && f.ns.isNone && (f.ret != .basic .int || !f.params.isEmpty) then
           err env "a 'main' other than 'int main()' is not in the reference yet"
         -- [dcl.fct.def.general]/2: the parameter and return types of a definition are complete
         let incompleteClass (t : Ty) : Bool := match t with | .classT _ => !env.complete t | _ => false
@@ -6406,20 +6533,21 @@ def elabDecl1 (env : Env) (prog : Program) : TopDecl → Except Err (Env × Prog
         if env.abstract f.ret || f.params.any (env.abstract ·.ty) then
           return ← err env s!"'{f.name}' is defined with a parameter or return type of abstract class type"
         -- the parameters, bound to their declarations in the function parameter scope ([basic.scope.param])
-        let fenv := { env with depth := env.depth + 1, retTy := f.ret, loops := 0, breakable := 0,
+        let fenv := { env with depth := env.depth + 1, retTy := f.ret, loops := 0, breakable := 0, nsHere := f.nsScope,
                                switchTy := none, initSinceSwitch := 0, switchEnum := none, level := env.level + 1 }
         let (fenv, pids) ← bindParams fenv (some sig.fn) 0 [] f.params
         let (fenv, ts) ← elabBlock 100000 fenv body []
         -- [basic.start.main]/5: flowing off the end of main is a return with operand 0
-        let ts := if f.name == "main" then ts ++ [.ret f.line (some (.intLit .int 0))] else ts
+        let ts := if f.name == "main" && f.ns.isNone then ts ++ [.ret f.line (some (.intLit .int 0))] else ts
         let tf : TFun := { fn := sig.fn, ret := f.ret, params := pids, body := ts, line := f.line }
         pure ((env.after fenv), { prog with funs := tf :: prog.funs })
 
 /-- Semantic analysis of one top-level declaration, with the log at its end: the point starts
 where the previous declaration ended and advances past the events of the declarations analysis
 reaches; after it, past all its events. -/
-def elabDecl (env : Env) (prog : Program) (d : TopDecl) (log : Lookup.Log) : Except Err (Env × Program) := do
-  let (env, prog) ← elabDecl1 { env with log := log } prog d
+def elabDecl (env : Env) (prog : Program) (d : TopDecl) (st : Lookup.State) : Except Err (Env × Program) := do
+  let log := st.log
+  let (env, prog) ← elabDecl1 { env with log := log, classKeys := st.classes, enumKeys := st.enums, nsHere := st.innermostNs.id } prog d
   -- the block variables with static storage duration its function bodies declared, globals of the
   -- program ([basic.stc.static]/1)
   let prog := { prog with globals := env.staticGlobals ++ prog.globals }
@@ -6553,7 +6681,10 @@ def finish (env : Env) (prog : Program) : Except Err Program := do
   let prog := { prog with funs := prog.funs.reverse, globals := prog.globals.reverse }
   let funs := prog.funs ++ env.methods.reverse
   -- [basic.start.main]/1: the program defines `main`, a function of the global namespace
-  let main := (env.funs.find? (·.1 == "main")).map (·.2.fn)
+  -- [basic.start.main]/3: main is the function of the global namespace; the name is not otherwise
+  -- reserved
+  let main := (env.funs.find? fun (n, sg) => n == "main" &&
+    (match env.fns.get? sg.fn with | some (.free _ _ _ none) => true | _ => false)).map (·.2.fn)
   if !(main.any fun m => funs.any (·.fn == m)) then .error "no definition of 'main'"
   else
     -- [basic.def.odr]/12: every function that is odr-used is defined (no diagnostic is

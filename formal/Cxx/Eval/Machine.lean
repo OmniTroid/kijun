@@ -1792,7 +1792,7 @@ def invoke (fuel : Nat) (c : Ctx) (e : TExpr) (result : Option Loc) (complete : 
         -- ([dcl.link]/7): C's putchar writes the argument converted to unsigned char and returns it
         let vs ← evalArgs fuel c o args
         match c.prog.functions.get? f, vs with
-        | some (.free "putchar" _ true), [.int v] => do
+        | some (.free "putchar" _ true _), [.int v] => do
           tick
           let b := (v.emod 256).toNat
           modify fun s => { s with output := UInt8.ofNat b :: s.output }

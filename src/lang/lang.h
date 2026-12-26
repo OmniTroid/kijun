@@ -96,10 +96,18 @@ struct Expr {
 // [basic.lookup.general]/3), in `ids`; for a member found by a search in the scope of a class, the
 // naming class ([class.access.base]/5); and `parent` for one found by the innermost lookup in the
 // parent scope of a guarded scope ([basic.scope.block]/2). Mirrors Ref in Ast.lean.
+// `qualified` for the terminal name of a qualified-id whose nested-name-specifier designates a
+// namespace, found by qualified lookup in it ([namespace.qual]/1), and `paren` for an
+// unqualified-id in parentheses: neither is the unqualified-id of a postfix-expression that
+// argument-dependent lookup applies to ([basic.lookup.argdep]/1). `point`: where the name appears,
+// the length of the log there, from which argument-dependent lookup searches (/4).
 struct Ref {
   u32 from = 0, n = 0;
   lookup::ClassId naming{};
   bool parent = false;
+  bool qualified = false;
+  bool paren = false;
+  u32 point = 0;
 };
 
 enum class SKind : u8 {
@@ -110,7 +118,12 @@ enum class SKind : u8 {
   ClassFwd,  // `class-key identifier ;`
   // try-block ([except.pre]/1): its compound-statement, a block of its own, in `lists` (listFrom, listN),
   // and its handlers in `handlers` (from s1, s2 of them)
-  Try
+  Try,
+  // A function declaration at block scope ([dcl.meaning.general]/3): `e` is its index in `funs`,
+  // with its line, return type, name, parameters, the event that binds its name in the block
+  // scope, what the innermost lookup found before it, and the innermost enclosing namespace, to
+  // which the function belongs (`ns`, NONE for the global namespace)
+  FunDecl
 };
 
 // Access to a member, [class.access].
@@ -337,6 +350,13 @@ struct FunDef {
   // For a function that is not a member, the event that declares it and what the innermost lookup
   // found of its name before it (a `refs` index).
   u32 id = NONE, prior = NONE;
+  // For a function that is not a member, its target scope: the namespace it belongs to, NONE for the
+  // global namespace, and that namespace's scope ([basic.scope.scope]/2, [dcl.meaning.general]/3).
+  lookup::NsId ns{};
+  u32 nsScope = 0;
+  // Its declarator-id is a qualified-id that nominates that namespace ([dcl.meaning.general]/3): it
+  // redeclares a function declared there, and binds no name.
+  bool qualified = false;
 };
 
 struct TopDecl {

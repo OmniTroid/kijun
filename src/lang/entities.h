@@ -26,7 +26,10 @@ inline bool sameParams(const FunTable& t, Span a, Span b) {
 inline bool same(const FunTable& t, const Fun& a, const Fun& b) {
   if (a.tag != b.tag) return false;
   switch (a.tag) {
-    case FunKind::Free: return a.name == b.name && (sameParams(t, a.params, b.params) || (a.cLinkage && b.cLinkage));
+    // the same target scope, the namespace ([basic.link]/8), unless both have C language linkage
+    // ([dcl.link]/7)
+    case FunKind::Free:
+      return a.name == b.name && ((sameParams(t, a.params, b.params) && a.ns == b.ns) || (a.cLinkage && b.cLinkage));
     case FunKind::Method:
       return a.cls == b.cls && a.name == b.name && sameParams(t, a.params, b.params) && a.move == b.move &&
              (a.isStatic || b.isStatic || objectCorresponds(a.isConst, b.isConst, a.refQual, b.refQual));

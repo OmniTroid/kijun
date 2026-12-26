@@ -86,7 +86,14 @@ def scopeEntry (st : State) (n : String) : Option (Option Ty × Bool) :=
   match (classify { st := st, lookup := .innermost } n).kind with
   | .none => none
   | .type t td => some (some t, td)
-  | .nonType => some (none, false)
+  | .nonType | .nspace .. => some (none, false)
+
+/-- [basic.scope.scope]/6: a declaration of `n` other than a namespace-definition corresponds to, and
+conflicts with, a namespace-name `n` of the same scope ([namespace.def.general]/2). -/
+def notNamespace (st : State) (n : String) (ts : List Token) : Except Err Unit :=
+  match (classify { st := st, lookup := .innermost } n).kind with
+  | .nspace .. => fail ts s!"'{n}' is declared as a namespace in this scope, a different entity ([basic.scope.scope]/6)"
+  | _ => pure ()
 
 /-- Qualified lookup of `n` in class `cls`: `some t` with the type it names if it is a type member,
 `some none` for another member, `none` for no member. -/
@@ -94,7 +101,7 @@ def qualMember (st : State) (cls : Lookup.ClassId) (n : String) : Option (Option
   let f := classify { st := st, lookup := .member cls } n
   match f.kind with
   | .type t _ => some (some t)
-  | .nonType => some none
+  | .nonType | .nspace .. => some none
   | .none => none
 
 /-- The private or protected member type that an unqualified lookup of the name at the head of
@@ -117,39 +124,74 @@ def checkAmbiguous (st : State) (ts : List Token) (typeOnly : Bool := false) : E
     else pure ()
   | _ => pure ()
 
-/-- nested-name-specifier ([expr.prim.id.qual]) at an identifier followed by `::`: the first
-name found by a lookup that considers only types ([basic.lookup.qual]/1), each later one a
-member type of the class before it ([class.qual]/1), whose access is checked
-([class.access.general]/1). The type it designates and the tokens after its last `::`; `none`
-if the tokens do not start with a type name and `::`. -/
-def nestedName (st : State) (ts : List Token) : Except Err (Option (Ty × List Token)) :=
+/-- What a nested-name-specifier designates ([expr.prim.id.qual]/4): a namespace, by its scope (the
+global namespace's for `::`), or a type. -/
+inductive Nested where
+  | ns (s : Lookup.Scope)
+  | ty (t : Ty)
+
+/-- The scope of the global namespace, which the log's first event opens
+([basic.scope.namespace]/1). -/
+def globalScope : Lookup.Scope := { id := ⟨0⟩, region := .ns }
+
+/-- The namespace of a namespace scope, `none` for the global namespace's. -/
+def nsOf (sc : Lookup.Scope) : Option Lookup.NsId :=
+  match sc.region with
+  | .namedNs n => some n
+  | _ => none
+
+/-- Whether the tokens start a nested-name-specifier: `::`, or an identifier and `::`. -/
+def startsNested : List Token → Bool
+  | { tok := .punct "::", .. } :: { tok := .ident _, .. } :: _ => true
+  | { tok := .ident _, .. } :: { tok := .punct "::", .. } :: _ => true
+  | _ => false
+
+/-- nested-name-specifier ([expr.prim.id.qual]): `::`, which designates the global namespace (/4), or
+a first name found by a lookup that considers only namespaces and types
+([basic.lookup.qual.general]/1), each later one a namespace or a type found in the namespace before
+it ([namespace.qual]/1) or a member type of the class before it ([class.qual]/1), whose access is
+checked ([class.access.general]/1). What it designates and the tokens after its last `::`; `none`
+if the tokens do not start with `::` or a namespace or type name and `::`. -/
+def nestedName (st : State) (ts : List Token) : Except Err (Option (Nested × List Token)) :=
   match ts with
+  | { tok := .punct "::", .. } :: rest@({ tok := .ident _, .. } :: _) => (go (.ns globalScope) rest).map some
   | { tok := .ident n, .. } :: { tok := .punct "::", .. } :: rest =>
-    match typeOnly st n with
-    | some t => do checkFound st ts true; (go t rest).map some
-    | none => do checkAmbiguous st ts true; .ok none
+    let f := classify { st := st, lookup := .nested } n
+    match f.kind with
+    | .type t _ => if f.inaccessible then fail ts s!"'{n}' is a private or protected member" else (go (.ty t) rest).map some
+    | .nspace ns sc => (go (.ns { id := sc, region := .namedNs ns }) rest).map some
+    | _ => if f.ambiguous then fail ts (Lookup.ambiguousMessage n) else .ok none
   | _ => .ok none
 where
-  go (t : Ty) : List Token → Except Err (Ty × List Token)
+  go (x : Nested) : List Token → Except Err (Nested × List Token)
     | ts@({ tok := .ident m, .. } :: { tok := .punct "::", .. } :: rest) =>
-      match t with
-      | .classT c =>
+      match x with
+      | .ty (.classT c) =>
         match qualMember st c m with
         | some (some t') =>
-          if st.memberAccessible c m then go t' rest else fail ts s!"'{m}' is a private or protected member"
-        | _ => .ok (t, ts)
-      | _ => .ok (t, ts)
-    | ts => .ok (t, ts)
+          if st.memberAccessible c m then go (.ty t') rest else fail ts s!"'{m}' is a private or protected member"
+        | _ => .ok (x, ts)
+      | .ns sc =>
+        match (classify { st := st, lookup := .inNs sc.id true } m).kind with
+        | .type t _ => go (.ty t) rest
+        | .nspace ns s => go (.ns { id := s, region := .namedNs ns }) rest
+        | _ => .ok (x, ts)
+      | _ => .ok (x, ts)
+    | ts => .ok (x, ts)
 
-/-- A qualified name of a type, `C::...::n` ([dcl.type.simple]): the type and the tokens after
-it, and whether it is a typedef-name. -/
+/-- A qualified name of a type, `C::...::n` or `N::...::n` ([dcl.type.simple]): the type and the
+tokens after it, and whether it is a typedef-name. -/
 def qualifiedType (st : State) (ts : List Token) : Except Err (Option ((Ty × Bool) × List Token)) := do
   match ← nestedName st ts with
-  | some (.classT c, ts'@({ tok := .ident m, .. } :: rest)) =>
+  | some (.ty (.classT c), ts'@({ tok := .ident m, .. } :: rest)) =>
     match (classify { st := st, lookup := .member c } m).kind with
     | .type t td =>
       if !st.memberAccessible c m then fail ts' s!"'{m}' is a private or protected member"
       else pure (some ((t, td), rest))
+    | _ => pure none
+  | some (.ns sc, { tok := .ident m, .. } :: rest) =>
+    match (classify { st := st, lookup := .inNs sc.id false } m).kind with
+    | .type t td => pure (some ((t, td), rest))
     | _ => pure none
   | _ => pure none
 
@@ -163,7 +205,7 @@ def laterSpecifiers : List String :=
 /-- The declarations the subset does not model yet, by the keyword they start with, and what to
 call them ([dcl.pre]/1, [namespace.def], [temp.pre], [dcl.pre]/10, [dcl.asm], [module.interface]). -/
 def laterDeclarations : List (String × String) :=
-  [("namespace", "a namespace definition or namespace alias"), ("template", "a template declaration"),
+  [("namespace", "a namespace alias"), ("template", "a template declaration"),
    ("static_assert", "a static_assert-declaration"), ("asm", "an asm-declaration"),
    ("export", "an export-declaration"), ("concept", "a concept definition")]
 
@@ -182,8 +224,9 @@ def startsType (st : State) : List Token → Bool
   | { tok := .keyword k, .. } :: _ =>
     typeKeywords.contains k || k == "const" || k == "enum" || k == "struct" || k == "class" || k == "union" ||
     laterSpecifiers.contains k
-  -- `C::n` starts a type when it names a member type; otherwise it is a qualified-id
-  | ts@({ tok := .ident _, .. } :: { tok := .punct "::", .. } :: _) =>
+  -- `C::n` and `N::n` start a type when they name one; otherwise it is a qualified-id
+  | ts@({ tok := .ident _, .. } :: { tok := .punct "::", .. } :: _)
+  | ts@({ tok := .punct "::", .. } :: { tok := .ident _, .. } :: _) =>
     match qualifiedType { st with any := true } ts with
     | .ok (some _) => true
     | _ => false
@@ -234,10 +277,12 @@ def declSpecs (st : State) (ts : List Token) (ks : List String) (c : Bool) (name
   -- qualified name; a typedef-name there is ill-formed ([dcl.type.elab]/6)
   let elabName (ts : List Token) : Except Err (Option ((Ty × Bool) × List Token)) :=
     match ts with
-    | { tok := .ident _, .. } :: { tok := .punct "::", .. } :: _ => qualifiedType st ts
+    | { tok := .ident _, .. } :: { tok := .punct "::", .. } :: _
+    | { tok := .punct "::", .. } :: { tok := .ident _, .. } :: _ => qualifiedType st ts
     | { tok := .ident n, .. } :: rest => do checkFound st ts true; .ok ((typeEntry st n).map (·, rest))
     | _ => .ok none
   match _hts : ts with
+  | { tok := .keyword "enum", line := l } :: rest@({ tok := .punct "::", .. } :: { tok := .ident n, .. } :: _)
   | { tok := .keyword "enum", line := l } :: rest@({ tok := .ident n, .. } :: _) =>
     match elabName rest with
     | .error e => .error e
@@ -251,6 +296,7 @@ def declSpecs (st : State) (ts : List Token) (ks : List String) (c : Bool) (name
       -- elaborated-type-specifier: the class-key agrees in kind with a class ([dcl.type.elab]/7):
       -- `union` for a union, `struct` or `class` for another class
       match _hr : rest with
+      | { tok := .punct "::", .. } :: { tok := .ident n, .. } :: _
       | { tok := .ident n, .. } :: _ =>
         match elabName rest with
         | .error e => .error e
@@ -279,7 +325,8 @@ def declSpecs (st : State) (ts : List Token) (ks : List String) (c : Bool) (name
     else if laterSpecifiers.contains k || k == "typedef" then
       .error s!"line {l}: '{k}' is not in the reference yet"
     else finish
-  | { tok := .ident _, .. } :: { tok := .punct "::", .. } :: _ =>
+  | { tok := .ident _, .. } :: { tok := .punct "::", .. } :: _
+  | { tok := .punct "::", .. } :: { tok := .ident _, .. } :: _ =>
     -- a qualified type name, [dcl.type.simple]; otherwise the declarator-id of a member
     if !ks.isEmpty || named.isSome then finish
     else match qualifiedType st ts with
@@ -314,9 +361,10 @@ def ptrOps (st : State) (ts : List Token) (c : Bool) (t : Ty) : (Bool × Ty) × 
   | { tok := .punct "&", .. } :: rest => ptrOps st rest false (.ref c t)
   -- [dcl.mptr]/2: nested-name-specifier `*`, where it designates a class (an inaccessible
   -- member type in it leaves the tokens to fail as a declarator)
-  | { tok := .ident _, .. } :: { tok := .punct "::", .. } :: _ =>
+  | { tok := .ident _, .. } :: { tok := .punct "::", .. } :: _
+  | { tok := .punct "::", .. } :: { tok := .ident _, .. } :: _ =>
     match nestedName st ts with
-    | .ok (some (.classT id, { tok := .punct "*", .. } :: rest)) =>
+    | .ok (some (.ty (.classT id), { tok := .punct "*", .. } :: rest)) =>
       if _h : rest.length < ts.length then
         if isKw "const" rest then ptrOps st (rest.drop 1) true (.memPtr id c t)
         else ptrOps st rest false (.memPtr id c t)
@@ -389,16 +437,31 @@ def primary (st : State) (fuel : Nat) : P Expr := fun ts =>
     | { tok := .nullptr, .. } :: rest => .ok (.nullptr, rest)
     -- a qualified-id: a nested-name-specifier and the name of a member of the class, or of an
     -- enumerator of the enumeration, it designates ([expr.prim.id.qual])
-    | { tok := .ident n, .. } :: { tok := .punct "::", .. } :: _ =>
+    | { tok := .ident _, .. } :: { tok := .punct "::", .. } :: _
+    | { tok := .punct "::", .. } :: { tok := .ident _, .. } :: _ =>
       match nestedName st ts with
       | .error e => .error e
-      | .ok (some (.classT id, { tok := .ident m, .. } :: rest)) => .ok (.memberName id m false, rest)
-      | .ok (some (.enumT id, { tok := .ident m, .. } :: rest)) => .ok (.qual id m, rest)
+      | .ok (some (.ty (.classT id), { tok := .ident m, .. } :: rest)) => .ok (.memberName id m false, rest)
+      | .ok (some (.ty (.enumT id), { tok := .ident m, .. } :: rest)) => .ok (.qual id m, rest)
+      -- a name of a namespace, found by qualified lookup in it ([namespace.qual]/1); finding nothing is
+      -- ill-formed ([basic.lookup.general]/1)
+      | .ok (some (.ns sc, ts'@({ tok := .ident m, .. } :: rest))) =>
+        if isPunct "::" rest then fail ts' s!"'{m}' is not a namespace, a class or an enumeration ([basic.lookup.qual.general]/1)" else
+        let f := classify { st := st, lookup := .inNs sc.id false } m
+        match f.kind with
+        | .none => fail ts' s!"no member named '{m}' is declared in the namespace before this point ([namespace.qual]/1)"
+        | .nspace .. => fail ts' s!"the namespace '{m}' is not an expression"
+        | _ => .ok (.ident m { refOf f with qualified := true }, rest)
       | .ok (some _) => fail ts "expected a member name after '::'"
-      | .ok none => fail ts s!"'{n}' is not a class or an enumeration"
+      | .ok none => match ts with
+        | { tok := .ident n, .. } :: _ => fail ts s!"'{n}' is not a class or an enumeration"
+        | _ => fail ts "expected a name after '::'"
     | { tok := .ident n, .. } :: rest => do
       checkAmbiguous st ts
-      .ok (.ident n (lookupRef st n), rest)
+      let f := classify { st := st } n
+      -- [basic.lookup.qual.general]/1: a namespace-name is followed by `::`
+      if f.kind.isNamespace then fail ts s!"the namespace '{n}' is not an expression" else
+      .ok (.ident n { refOf f with point := st.len }, rest)
     | { tok := .keyword "this", .. } :: rest => .ok (.this, rest)       -- [expr.prim.this]
     | { tok := .punct "[", .. } :: _ =>
       if startsLambda ts then fail ts "a lambda-expression is not in the reference yet"   -- [expr.prim.lambda]
@@ -410,6 +473,8 @@ def primary (st : State) (fuel : Nat) : P Expr := fun ts =>
       let (_, ts) ← expect ")" ts
       match e with
       | .memberName id m _ => pure (.memberName id m true, ts)
+      -- [basic.lookup.argdep]/1: a parenthesized name is not the unqualified-id of a call
+      | .ident n r => pure (.ident n { r with paren := true }, ts)
       | e => pure (e, ts)
     | { tok := .udl _ _ _, .. } :: _ => fail ts "user-defined literals are not in the reference yet"
     | { tok := .badNumber s, .. } :: _ => fail ts s!"'{s}' is not a valid literal"
@@ -453,7 +518,7 @@ def postfixRest (st : State) (fuel : Nat) (e : Expr) : P Expr := fun ts =>
       if p != "." && p != "->" then .ok (e, ts) else
       match nestedName st rest with
       | .error err => .error err
-      | .ok (some (.classT c, { tok := .ident m, .. } :: rest')) => postfixRest st fuel (.memberQ e c m (p == "->")) rest'
+      | .ok (some (.ty (.classT c), { tok := .ident m, .. } :: rest')) => postfixRest st fuel (.memberQ e c m (p == "->")) rest'
       | .ok _ => fail ts "this member access is not in the reference yet"
     -- class member access, [expr.ref]
     | { tok := .punct ".", .. } :: { tok := .ident n, .. } :: rest => postfixRest st fuel (.member e n false) rest
@@ -742,7 +807,8 @@ def declarator (st : State) (c : Bool) (b : Ty) : P (String × Bool × Ty × Boo
 
 /-- [basic.scope.scope]/4, /6: a declaration of a variable, function or enumerator `n`
 corresponds to, and conflicts with, a typedef-name `n` declared in the same scope. -/
-def notTypedef (st : State) (n : String) (ts : List Token) : Except Err Unit :=
+def notTypedef (st : State) (n : String) (ts : List Token) : Except Err Unit := do
+  notNamespace st n ts
   match scopeEntry st n with
   | some (_, true) => fail ts s!"'{n}' is declared as a typedef-name in this scope"
   | _ => pure ()
@@ -759,7 +825,9 @@ def aliasDecl (st : State) (fuel : Nat) (inClass : Bool) : P (List (String × Ty
   let one (st : State) (n : String) (c : Bool) (t : Ty) (ts : List Token) : Except Err (Option (String × Ty)) :=
     if c && !(match t with | .array .. => true | _ => false) then
       fail ts "a type alias of a const-qualified type is not in the reference yet"
-    else match scopeEntry st n with
+    else do
+    notNamespace st n ts
+    match scopeEntry st n with
       | none => pure (some (n, t))
       | some (some t', _) =>
         -- [class.mem.general]/8: in a class, not even as the same type
@@ -932,6 +1000,7 @@ def startsClassDef : List Token → Bool
     (k == "struct" || k == "class" || k == "union") &&
     match rest with
     | { tok := .ident _, .. } :: { tok := .punct "::", .. } :: _ => qualHead rest
+    | { tok := .punct "::", .. } :: r@({ tok := .ident _, .. } :: { tok := .punct "::", .. } :: _) => qualHead r
     | { tok := .ident _, .. } :: { tok := .ident "final", .. } :: r => isPunct "{" r || isPunct ":" r
     | { tok := .ident _, .. } :: r => isPunct "{" r || isPunct ";" r || isPunct ":" r
     | r => isPunct "{" r
@@ -1276,7 +1345,8 @@ def baseSpecifier (st : State) (isClass : Bool) (ts : List Token) : Except Err (
   let ts := if virt2 then ts.drop 1 else ts
   if isKw "virtual" ts then fail ts "duplicate 'virtual' in a base-specifier" else
   let (t, ts) ← (match ts with
-    | { tok := .ident _, .. } :: { tok := .punct "::", .. } :: _ => do
+    | { tok := .ident _, .. } :: { tok := .punct "::", .. } :: _
+    | { tok := .punct "::", .. } :: { tok := .ident _, .. } :: _ => do
       match ← qualifiedType st ts with
       | some ((t, _), rest) => pure (t, rest)
       | none => fail ts "expected the name of a class"
@@ -1329,6 +1399,9 @@ def memberSpec (st : State) (cls : String) (cid : Lookup.ClassId) (fuel : Nat) (
     | { tok := .keyword "private", .. } :: { tok := .punct ":", .. } :: rest => memberSpec st cls cid fuel .priv out rest
     | { tok := .keyword "protected", .. } :: { tok := .punct ":", .. } :: rest => memberSpec st cls cid fuel .prot out rest
     | _ =>
+      -- [class.mem.general]/1: a member-declaration is not a namespace-definition, which inhabits a
+      -- namespace scope ([namespace.def.general]/1), nor a namespace-alias-definition
+      if isKw "namespace" ts then fail ts "a namespace-definition or namespace alias in a class, whose scope is not a namespace scope ([namespace.def.general]/1, [class.mem.general]/1)" else
       match laterDeclaration ts with
       | some what => fail ts s!"{what} is not in the reference yet"
       | none =>
@@ -1520,21 +1593,34 @@ def classSpec (st : State) (enc : Option (Lookup.ClassId × Access)) (fuel : Nat
   let isClass := isKw "class" ts
   let isUnion := isKw "union" ts
   let ts := ts.drop 1
-  -- a qualified class-head-name: the class it designates, the name, the class, the rest
+  -- a qualified class-head-name: the class or namespace it designates, the name, the class, the rest
   let qualified ← (match ts with
-    | { tok := .ident _, .. } :: { tok := .punct "::", .. } :: _ => do
+    | { tok := .ident _, .. } :: { tok := .punct "::", .. } :: _
+    | { tok := .punct "::", .. } :: { tok := .ident _, .. } :: _ => do
       if enc.isSome then fail ts "a class-specifier with a nested-name-specifier in a class"   -- [class.pre]/3
       else match ← nestedName { st with any := true } ts with
-        | some (.classT o, { tok := .ident n, .. } :: rest) =>
+        | some (.ty (.classT o), { tok := .ident n, .. } :: rest) =>
+          -- [expr.prim.id.qual]/3: in a scope that contains the class
+          if (match st.classNsScope 1000 o with | some sc => !st.encloses sc | none => false) then
+            fail ts s!"the class '{n}' is defined in a scope that does not contain it ([expr.prim.id.qual]/3)" else
           let f := classify { st := st, lookup := .own o } n
           match f.kind with
           | .type (.classT id) td =>
             if f.injected then fail ts s!"no class '{n}' is declared in the class the nested-name-specifier designates"
             else if td then fail ts s!"'{n}' is a typedef-name"   -- [dcl.typedef]/3
-            else pure (some (o, n, id, rest))
+            else pure (some (Nested.ty (.classT o), n, id, rest))
           | _ => fail ts s!"no class '{n}' is declared in the class the nested-name-specifier designates"
+        | some (.ns sc, { tok := .ident n, .. } :: rest) =>
+          -- [class.pre]/3: the class of that name declared in the namespace, by a declaration that
+          -- inhabits a scope that contains it ([expr.prim.id.qual]/3)
+          if !st.encloses sc.id then fail ts s!"the class '{n}' is defined in a scope that does not contain it ([expr.prim.id.qual]/3)" else
+          match (classify { st := st, lookup := .inNs sc.id false } n).kind with
+          | .type (.classT id) td =>
+            if td then fail ts s!"'{n}' is a typedef-name"   -- [dcl.typedef]/3
+            else pure (some (Nested.ns sc, n, id, rest))
+          | _ => fail ts s!"no class '{n}' is declared in the namespace the nested-name-specifier designates ([class.pre]/3)"
         | _ => fail ts "expected a class name"
-    | _ => pure none : Except Err (Option (Lookup.ClassId × String × Lookup.ClassId × List Token)))
+    | _ => pure none : Except Err (Option (Nested × String × Lookup.ClassId × List Token)))
   let (name, ts) := match qualified, ts with
     | some (_, n, _, rest), _ => (n, rest)
     | none, { tok := .ident n, .. } :: rest => (n, rest)
@@ -1547,13 +1633,16 @@ def classSpec (st : State) (enc : Option (Lookup.ClassId × Access)) (fuel : Nat
   -- its key: a member of the class the nested-name-specifier designates or of the class it is in,
   -- or of the scope it inhabits ([class.pre]/3, [basic.scope.scope]/2)
   let key : Lookup.ClassKey := match qualified, enc with
-    | some (o, n, _, _), _ => .member o n
+    | some (.ty (.classT o), n, _, _), _ => .member o n
+    | some (.ns sc, n, _, _), _ => .named sc.id n
+    | some (_, n, _, _), _ => .named ⟨0⟩ n
     | none, some (cid, _) => if name == "" then .unnamed ⟨st.len⟩ else .member cid name
     | none, none => st.keyHere name
   let (id, st) ← (match qualified with
     | some (_, _, id, _) => keyedClass st key id ts
     | none =>
-      if name == "" then pure (st.declareClassKey key).swap else
+      if name == "" then pure (st.declareClassKey key).swap else do
+      notNamespace st name ts
       -- [basic.link]/8, /11: an enumeration of its key is the same entity, a type of another kind
       if st.enumHasKey key.toEnum then fail ts s!"'{name}' is declared as an enumeration in this scope, a type of another kind" else
       match scopeEntry st name with
@@ -1572,8 +1661,10 @@ def classSpec (st : State) (enc : Option (Lookup.ClassId × Access)) (fuel : Nat
   let st := st.declareClass id name isUnion (enc.map (·.1))
   -- the scope of the members: of the class, inside that of the class it is a member of
   let base := match qualified with
-    | some (o, _, _, _) => st.inClass o
-    | none => st
+    | some (.ty (.classT o), _, _, _) => st.inClass o
+    -- [basic.scope.namespace]/1: after the class-head-name, in the scope of the namespace
+    | some (.ns sc, _, _, _) => st.inNamespace sc.id
+    | _ => st
   -- the base-clause, its names checked as part of the declaration of the class
   -- ([class.access.general]/5)
   let ((baseSpec, virtualBases), ts) ← (if isPunct ":" ts then do
@@ -1603,7 +1694,10 @@ def classSpec (st : State) (enc : Option (Lookup.ClassId × Access)) (fuel : Nat
   let d : ClassDef := { id := id, name := name, isClass := isClass, members := ms.data.map (·.1), methods := ms.methods.map (·.1),
                         line := line, nested := ms.nested, isUnion := isUnion, bases := baseSpec, virtualBases := virtualBases, final := final,
                         done := done,
-                        outer := match qualified with | some (o, _, _, _) => some o | none => enc.map (·.1) }
+                        outer := match qualified with
+                          | some (.ty (.classT o), _, _, _) => some o
+                          | some _ => none
+                          | none => enc.map (·.1) }
   pure ((d, st.after scope, base.after scope, p), ts)
 end
 
@@ -1612,7 +1706,8 @@ is declared in the same scope ([dcl.type.elab]/2, [basic.scope.pdecl]/7). -/
 def classFwd (st : State) : P ((String × Lookup.ClassId) × State) := fun ts =>
   let union := isKw "union" ts
   match ts with
-  | _ :: { tok := .ident n, .. } :: { tok := .punct ";", .. } :: rest =>
+  | _ :: { tok := .ident n, .. } :: { tok := .punct ";", .. } :: rest => do
+    notNamespace st n ts
     -- [basic.link]/8, /11: an enumeration of its key is the same entity, a type of another kind
     if st.enumHasKey (st.keyHere n).toEnum then fail ts s!"'{n}' is declared as an enumeration in this scope, a type of another kind" else
     match scopeEntry st n with
@@ -1727,6 +1822,10 @@ def statement (st : State) (fuel : Nat) : P (Stmt × State) := fun ts =>
       else do
         let ((s, inner), ts) ← statement (st.enter .block) fuel ts
         pure ((s, st.after inner), ts)
+    -- [namespace.def.general]/1: a namespace-definition inhabits a namespace scope; a namespace alias
+    -- is a block-declaration ([dcl.pre]/1)
+    if isKw "namespace" ts && !(match ts with | _ :: { tok := .ident _, .. } :: { tok := .punct "=", .. } :: _ => true | _ => false) then
+      fail ts "a namespace-definition in a block scope, not a namespace scope ([namespace.def.general]/1)" else
     match laterDeclaration ts with
     | some what => fail ts s!"{what} is not in the reference yet"
     | none =>
@@ -1864,8 +1963,9 @@ def simple (st : State) (fuel : Nat) : P (Stmt × State) := fun ts =>
         let (((n, id), st), ts) ← classFwd st ts
         pure ((.classFwd line n id, st), ts)
       else match ts with
-      | _ :: { tok := .ident _, .. } :: { tok := .punct "::", .. } :: _ =>
-        fail ts "a class-specifier with a nested-name-specifier in a block scope is not in the reference yet"
+      | _ :: { tok := .ident _, .. } :: { tok := .punct "::", .. } :: _
+      | _ :: { tok := .punct "::", .. } :: { tok := .ident _, .. } :: _ =>
+        fail ts "a class-specifier with a nested-name-specifier in a block scope, which contains no member of a class or namespace ([expr.prim.id.qual]/3)"
       | _ => do
         -- a simple-declaration whose decl-specifier-seq is a class-specifier; its default member
         -- initializers and member function bodies are parsed once it is complete
@@ -1911,6 +2011,26 @@ def simple (st : State) (fuel : Nat) : P (Stmt × State) := fun ts =>
     else if startsType st ts then
       let asDecl : Except Err ((Stmt × State) × List Token) := do
         let ((c, b), ts) ← declSpecs st ts [] false
+        -- [dcl.meaning.general]/3: a function declaration at block scope, whose name is bound in the
+        -- block scope and whose target scope is the innermost enclosing namespace scope
+        let fn ← (match declarator st c b ts with
+          | .ok ((n, _, t, false), r@({ tok := .punct "(", .. } :: r1)) =>
+            if isPunct ")" r1 || isPunct "..." r1 || startsType st r1 then do
+              notTypedef st n r
+              let ((ps, st', _), ts) ← paramClause st true r1
+              funTail ts
+              if ps.any (·.dflt.isSome) then fail r "a default argument in a function declaration at block scope is not in the reference yet" else
+              if isPunct "{" ts then fail ts "a function definition at block scope ([dcl.fct.def.general]/2)" else
+              if isPunct "," ts then fail ts "a declaration of a function with other declarators is not in the reference yet" else
+              let (_, ts) ← expect ";" ts
+              let prior := priorRef st' n
+              let (st', id) := declareId st' n .nonType
+              pure (some ((Stmt.funDecl line t n ps id prior (nsOf st.innermostNs), st'), ts))
+            else pure none
+          | _ => pure none : Except Err (Option ((Stmt × State) × List Token)))
+        match fn with
+        | some r => pure r
+        | none =>
         let ((ds, st), ts) ← initDeclarators st depthLimit c b none [] ts
         pure ((.decl line ds, st), ts)
       match asDecl with
@@ -2078,26 +2198,85 @@ def resolveNested (fuel : Nat) (scope : State) (ns : List (Nat × NestedDef)) (p
 
 end
 
+/-- What a `}` at namespace scope closes: the braced declaration-seq of a linkage-specification
+([dcl.link]/2), or a namespace-body ([namespace.def.general]), entered from the state `outer`. -/
+inductive Brace where
+  | linkage
+  | ns (outer : State)
+
+def Brace.isLinkage : Brace → Bool
+  | .linkage => true
+  | .ns _ => false
+
+/-- named-namespace-definition and nested-namespace-definition after `namespace`, up to and including
+`{` ([namespace.def.general]): the state in the scope of the namespace whose body follows. The
+identifier is looked up in the scope of the namespace in which the definition appears: a
+namespace-definition found makes the definition extend that namespace, whose scope it enters again;
+nothing found introduces the name there (/2); anything else is another entity of the name in that
+scope ([basic.scope.scope]/6). `namespace A::B { }` is `namespace A { namespace B { } }` (/9). -/
+def namespaceDef (st : State) (fuel : Nat) : P State := fun ts =>
+  match fuel with
+  | 0 => fail ts "namespaces nested too deeply"
+  | fuel + 1 =>
+  match ts with
+  | { tok := .ident _, .. } :: { tok := .punct "=", .. } :: _ => fail ts "a namespace alias is not in the reference yet"
+  | { tok := .punct "{", .. } :: _ => fail ts "an unnamed namespace is not in the reference yet"
+  | { tok := .punct "[", .. } :: { tok := .punct "[", .. } :: _ =>
+    fail ts "an attribute-specifier-seq in a namespace-definition is not in the reference yet"
+  | { tok := .keyword "inline", .. } :: _ => fail ts "an inline namespace is not in the reference yet"
+  | { tok := .ident n, .. } :: rest => do
+    -- [namespace.std]/1: namespace std is the library's, which the subset does not provide
+    if n == "std" && st.innermost.id == ⟨0⟩ then
+      fail ts "a namespace-definition of std is not in the reference yet: std is the library's namespace ([namespace.std]/1)" else
+    let f := classify { st := st, lookup := .innermost } n
+    let inner ← (match f.kind with
+      | .nspace ns sc =>
+        -- the key gives the namespace lookup found (MODEL.md 3)
+        if st.namespaces.find? (.named st.innermost.id n) != some ns then
+          fail ts s!"internal: lookup finds namespace {ns.val} where its key gives another"
+        else pure (st.reenter { id := sc, region := .namedNs ns })
+      | .none => pure (st.introduceNamespace n).1
+      | _ => fail ts s!"'{n}' is declared in this scope as other than a namespace, a different entity ([basic.scope.scope]/6)"
+      : Except Err State)
+    match rest with
+    | { tok := .punct "{", .. } :: r => pure (inner, r)
+    | { tok := .punct "::", .. } :: r => namespaceDef inner fuel r
+    | _ => fail rest "expected '{'"
+  | _ => fail ts "expected the name of a namespace"
+
 /-- translation-unit: function definitions and declarations, and variable declarations
-([basic.link], [dcl.pre], [dcl.fct.def]), one declaration at a time: each top-level declaration
-goes to `emit` as soon as it is parsed, a class once its complete-class contexts are parsed, so
-semantic analysis of it can run before the next one is parsed (DESIGN.md, component 3). Returns
-what `emit` made and the lookup state at the end, whose log holds every declaration. -/
-def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st : State) (fuel : Nat) (out : σ) (inC : Nat := 0) :
+([basic.link], [dcl.pre], [dcl.fct.def]), one declaration at a time: each declaration of namespace
+scope goes to `emit` as soon as it is parsed, a class once its complete-class contexts are parsed, so
+semantic analysis of it can run before the next one is parsed (DESIGN.md, component 3); a
+namespace-definition's declarations each so ([namespace.def.general]). `braces` are what the `}`s to
+come close, innermost first. Returns what `emit` made and the lookup state at the end, whose log
+holds every declaration. -/
+def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st : State) (fuel : Nat) (out : σ) (braces : List Brace := []) :
     List Token → Except Err (σ × State)
-  | [] => if inC > 0 then .error "expected '}' to close the linkage-specification" else .ok (out, st)
+  | [] => match braces with
+    | .linkage :: _ => .error "expected '}' to close the linkage-specification"
+    | .ns _ :: _ => .error "expected '}' to close the namespace-body"
+    | [] => .ok (out, st)
   | ts =>
     match fuel with
     | 0 => fail ts "translation unit too long"
     | fuel + 1 => do
       let line := lineOf ts
+      let inC := braces.any (·.isLinkage)
       -- linkage-specification, [dcl.link]: `extern "C"` before a declaration or a braced group
       let isC (s : Lex.StrLit) : Bool := s.kind == .ordinary && s.units == [67, 0]
       match ts with
       | { tok := .punct "}", .. } :: rest =>
-        if inC > 0 then topLevel emit st fuel out (inC - 1) rest else fail ts "unexpected '}'"
+        match braces with
+        | .linkage :: bs => topLevel emit st fuel out bs rest
+        -- the namespace-body ends: the scopes of the definition's own scope again
+        | .ns outer :: bs => topLevel emit (outer.after st) fuel out bs rest
+        | [] => fail ts "unexpected '}'"
+      | { tok := .keyword "namespace", .. } :: rest => do
+        let (inner, ts) ← namespaceDef st 1000 rest
+        topLevel emit inner fuel out (.ns st :: braces) ts
       | { tok := .keyword "extern", .. } :: { tok := .string s, .. } :: { tok := .punct "{", .. } :: rest =>
-        if isC s then topLevel emit st fuel out (inC + 1) rest
+        if isC s then topLevel emit st fuel out (.linkage :: braces) rest
         else fail ts "a language linkage other than \"C\" is not in the reference yet"
       | { tok := .keyword "extern", .. } :: { tok := .string s, .. } :: rest =>
         if !isC s then fail ts "a language linkage other than \"C\" is not in the reference yet" else do
@@ -2105,15 +2284,23 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
         let ((n, _, t, _), ts) ← declarator st c b ts
         notTypedef st n ts
         let (_, ts) ← expect "(" ts
-        let ((ps, st, _), ts) ← paramClause st true ts
+        let ((ps, st, psc), ts) ← paramClause st true ts
         funTail ts
-        let (_, ts) ← expect ";" ts
         let prior := priorRef st n
         let (st, id) := declareId st n .nonType
-        let f : FunDef := { line := line, ret := t, name := n, params := ps, body := none, cLinkage := true, id := some id, prior := prior }
-        topLevel emit st fuel (← emit out (.func f) st) inC ts
+        if isPunct "{" ts then do
+          -- [dcl.link]/2: the declaration of a linkage-specification is a function definition too
+          let (body, inner, ts) ← block (bodyScope st psc) depthLimit [] (ts.drop 1)
+          let f : FunDef := { line := line, ret := t, name := n, params := ps, body := some body, cLinkage := true, id := some id,
+                              prior := prior, ns := nsOf st.innermostNs, nsScope := st.innermostNs.id }
+          topLevel emit (st.after inner) fuel (← emit out (.func f) (st.after inner)) braces ts
+        else do
+        let (_, ts) ← expect ";" ts
+        let f : FunDef := { line := line, ret := t, name := n, params := ps, body := none, cLinkage := true, id := some id, prior := prior,
+                            ns := nsOf st.innermostNs, nsScope := st.innermostNs.id }
+        topLevel emit st fuel (← emit out (.func f) st) braces ts
       -- empty-declaration, [dcl.pre]
-      | { tok := .punct ";", .. } :: rest => topLevel emit st fuel out inC rest
+      | { tok := .punct ";", .. } :: rest => topLevel emit st fuel out braces rest
       | _ =>
       match laterDeclaration ts with
       | some what => fail ts s!"{what} is not in the reference yet"
@@ -2121,11 +2308,11 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
       if isKw "typedef" ts || isKw "using" ts then do
         -- a type alias ([dcl.typedef])
         let (ns, ts) ← aliasDecl st 100000 false ts
-        topLevel emit (declareAll st (aliasNames ns)) fuel out inC ts
+        topLevel emit (declareAll st (aliasNames ns)) fuel out braces ts
       else if startsClassDef ts then
         if isClassFwd ts then do
           let ((_, st), ts) ← classFwd st ts
-          topLevel emit st fuel out inC ts
+          topLevel emit st fuel out braces ts
         else do
           let ((d, st, base, p), ts) ← classSpec st none 1000000 ts
           let (d, resolved) ← resolveClass depthLimit base d p
@@ -2136,31 +2323,38 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
           if isPunct ";" ts && d.name == "" then
             if d.isUnion then fail ts "an anonymous union at namespace scope must be static"
             else fail ts "a declaration of an unnamed class that declares nothing"
-          else if isPunct ";" ts then topLevel emit st fuel (← emit out (.classD line d) st) inC (ts.drop 1)
+          else if isPunct ";" ts then topLevel emit st fuel (← emit out (.classD line d) st) braces (ts.drop 1)
           else do
             let ((ds, st), ts) ← initDeclarators st depthLimit c (.classT d.id) none [] ts
-            topLevel emit st fuel (← emit (← emit out (.classD line d) st) (.vars line ds) st) inC ts
+            topLevel emit st fuel (← emit (← emit out (.classD line d) st) (.vars line ds) st) braces ts
       else if startsEnumDef ts then do
         let ((d, st), ts) ← enumSpec st none ts
         (enumNames.enumeratorNames d).forM fun (n, _) => notTypedef st n ts
         let (c, ts) := if isKw "const" ts then (true, ts.drop 1) else (false, ts)
         if isPunct ";" ts && (enumNames d).isEmpty then fail ts "a declaration that declares nothing" else   -- [dcl.pre]/6
         let (d, st) := declareEnumerators st d
-        if isPunct ";" ts then topLevel emit st fuel (← emit out (.enumD line d) st) inC (ts.drop 1)
+        if isPunct ";" ts then topLevel emit st fuel (← emit out (.enumD line d) st) braces (ts.drop 1)
         else do
           let ((ds, st), ts) ← initDeclarators st depthLimit c (.enumT d.id) none [] ts
-          topLevel emit st fuel (← emit (← emit out (.enumD line d) st) (.vars line ds) st) inC ts
+          topLevel emit st fuel (← emit (← emit out (.enumD line d) st) (.vars line ds) st) braces ts
       else
       -- the declarator-id of a constructor or destructor defined outside its class: a
       -- nested-name-specifier and the class's injected-class-name ([class.mfct]/2, [class.qual]/2)
       let special : Option (Lookup.ClassId × String × Bool × List Token) := match nestedName { st with any := true } ts with
-        | .ok (some (.classT id, rest)) => match rest with
+        | .ok (some (.ty (.classT id), rest)) => match rest with
           | { tok := .ident m, .. } :: { tok := .punct "(", .. } :: r =>
             if (classify { st := st, lookup := .own id } m).injected then some (id, m, false, r) else none
           | { tok := .punct "~", .. } :: { tok := .ident m, .. } :: { tok := .punct "(", .. } :: { tok := .punct ")", .. } :: r =>
             if (classify { st := st, lookup := .own id } m).injected then some (id, m, true, r) else none
           | _ => none
         | _ => none
+      -- [expr.prim.id.qual]/3: a declaration with a declarative nested-name-specifier inhabits a scope
+      -- that contains the entity it redeclares: the namespace of a class's members
+      let notEnclosing (id : Lookup.ClassId) : Bool := match st.classNsScope 1000 id with
+        | some sc => !st.encloses sc
+        | none => false
+      let enclosingMsg := "the member is redeclared in a scope that does not contain it ([expr.prim.id.qual]/3)"
+      if (match special with | some (id, _, _, _) => notEnclosing id | none => false) then fail ts enclosingMsg else
       match special with
       | some (id, n, true, ts) => do
         -- a destructor defined outside its class ([class.mfct]/2)
@@ -2171,7 +2365,7 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
         let (body, inner, ts) ← block (ctn.enter .block) depthLimit [] ts
         let f : FunDef := { line := line, ret := .basic .void, name := "~" ++ n, params := [],
                             body := some body, member := some id, dtor := true }
-        topLevel emit (st.after inner) fuel (← emit out (.func f) (st.after inner)) inC ts
+        topLevel emit (st.after inner) fuel (← emit out (.func f) (st.after inner)) braces ts
       | some (id, n, false, ts) => do
         -- a constructor defined outside its class ([class.mfct]/2), without a return type
         let ctn := st.inClass id
@@ -2183,7 +2377,7 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
         let ts := rest
         let f : FunDef := { line := line, ret := .basic .void, name := n, params := ps, body := some body,
                             member := some id, ctor := true, memInits := inits }
-        topLevel emit (st.after inner) fuel (← emit out (.func f) (st.after inner)) inC ts
+        topLevel emit (st.after inner) fuel (← emit out (.func f) (st.after inner)) braces ts
       | none => do
       -- names in the decl-specifier-seq and the declarator before the declarator-id have their
       -- access checked as part of the declaration of the entity, a member if the declarator-id
@@ -2192,8 +2386,37 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
       let ((qc, qt), qts) := ptrOps { st with any := true } ts1 c b
       -- a declarator-id `C::name` declares a member of class C outside its class
       let qual : Option (Lookup.ClassId × List Token) := match nestedName { st with any := true } qts with
-        | .ok (some (.classT id, rest)) => some (id, rest)
+        | .ok (some (.ty (.classT id), rest)) => some (id, rest)
         | _ => none
+      -- a declarator-id `N::name` redeclares a member of namespace N outside it ([dcl.meaning.general]/3)
+      let qualNs : Option (Lookup.Scope × List Token) := match nestedName { st with any := true } qts with
+        | .ok (some (.ns sc, rest)) => some (sc, rest)
+        | _ => none
+      if (match qual with | some (id, _) => notEnclosing id | none => false) then fail qts enclosingMsg else
+      match qualNs with
+      | some (sc, { tok := .ident m, .. } :: rest) =>
+        if !st.encloses sc.id then fail qts "the declaration is in a scope that does not contain the namespace its qualified name nominates ([expr.prim.id.qual]/3)" else
+        -- [dcl.meaning.general]/3: the terminal name is not looked up; the declarator corresponds to
+        -- declarations nominable in the namespace, which semantic analysis finds by the function's key
+        let prior := classify { st := st, lookup := .inNs sc.id false } m
+        if isPunct "(" rest then do
+          -- [basic.scope.namespace]/1: after the declarator-id, in the scope of the namespace
+          let nst := st.inNamespace sc.id
+          let ((ps, nst, psc), ts) ← paramClause nst true (rest.drop 1)
+          funTail ts
+          if isPunct ";" ts then fail ts "a redeclaration by a qualified name that is not a definition is not in the reference yet" else
+          let (_, ts) ← expect "{" ts
+          let (body, inner, ts) ← block (bodyScope nst psc) depthLimit [] ts
+          let f : FunDef := { line := line, ret := qt, name := m, params := ps, body := some body, cLinkage := inC,
+                              prior := refOf prior, ns := nsOf sc, nsScope := sc.id, qualified := true }
+          topLevel emit (st.after inner) fuel (← emit out (.func f) (st.after inner)) braces ts
+        else
+          -- a variable of the subset's namespace scope is declared by its definition (an extern
+          -- declaration is not in the reference yet), so a definition by a qualified name redeclares
+          -- no variable that is not defined
+          fail rest s!"the definition of '{m}' by a qualified name redeclares no declaration of a variable that is not a definition in the namespace ([dcl.meaning.general]/3, [basic.def.odr]/1)"
+      | some (_, rest) => fail rest "expected the name of a member of the namespace"
+      | none =>
       let atn := match qual with
         | some (id, _) => st.accessOf id
         | none => st
@@ -2216,7 +2439,7 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
           let (body, inner, ts) ← block (bodyScope ctn psc) depthLimit [] ts
           let f : FunDef := { line := line, ret := qt, name := m, params := ps, body := some body,
                               member := some id, const := cq, refQual := rq }
-          topLevel emit (st.after inner) fuel (← emit out (.func f) (st.after inner)) inC ts
+          topLevel emit (st.after inner) fuel (← emit out (.func f) (st.after inner)) braces ts
         else do
           -- `T C::name` not followed by `(`: the definition of a static data member at namespace
           -- scope; its initializer is in the scope of the class ([class.static.data]/3)
@@ -2225,7 +2448,7 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
           let ((ds, inner), ts) ← initDeclarators ctn depthLimit qc qt (some (m, qc, qt, false)) [] rest
           match ds with
           -- it declares the member again, which it does not conflict with ([class.static.data]/3)
-          | [d] => topLevel emit (st.after inner) fuel (← emit out (.vars line [{ d with member := some id, prior := {} }]) (st.after inner)) inC ts
+          | [d] => topLevel emit (st.after inner) fuel (← emit out (.vars line [{ d with member := some id, prior := {} }]) (st.after inner)) braces ts
           | _ => fail ts "a definition of a static data member with other declarators is not in the reference yet"
       | some (id, { tok := .keyword "operator", .. } :: { tok := .punct "=", .. } :: { tok := .punct "(", .. } :: rest) => do
         let ctn := st.inClass id
@@ -2238,7 +2461,7 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
         let (body, inner, ts) ← block (bodyScope ctn psc) depthLimit [] ts
         let f : FunDef := { line := line, ret := qt, name := "operator=", params := ps, body := some body,
                             member := some id, const := cq, refQual := rq }
-        topLevel emit (st.after inner) fuel (← emit out (.func f) (st.after inner)) inC ts
+        topLevel emit (st.after inner) fuel (← emit out (.func f) (st.after inner)) braces ts
       | some (_, rest) =>
         if isKw "operator" rest then
           fail rest "an operator function other than the assignment operator, or a conversion function, is not in the reference yet"
@@ -2258,20 +2481,20 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
         let (st, id) := declareId st n .nonType
         if isPunct ";" ts then
           let f : FunDef := { line := line, ret := t, name := n, params := ps, body := none,
-                              cLinkage := inC > 0, id := some id, prior := prior }
-          topLevel emit st fuel (← emit out (.func f) st) inC (ts.drop 1)
+                              cLinkage := inC, id := some id, prior := prior, ns := nsOf st.innermostNs, nsScope := st.innermostNs.id }
+          topLevel emit st fuel (← emit out (.func f) st) braces (ts.drop 1)
         else do
           let (_, ts) ← expect "{" ts
           -- the body is in the function parameter scope
           let (body, inner, ts) ← block (bodyScope st psc) depthLimit [] ts
           let f : FunDef := { line := line, ret := t, name := n, params := ps, body := some body,
-                              cLinkage := inC > 0, id := some id, prior := prior }
-          topLevel emit (st.after inner) fuel (← emit out (.func f) (st.after inner)) inC ts
+                              cLinkage := inC, id := some id, prior := prior, ns := nsOf st.innermostNs, nsScope := st.innermostNs.id }
+          topLevel emit (st.after inner) fuel (← emit out (.func f) (st.after inner)) braces ts
       else do
         let ((ds, st), ts) ← initDeclarators st depthLimit c b (some (n, dc, t, unknown)) [] ts
-        topLevel emit st fuel (← emit out (.vars line ds) st) inC ts
+        topLevel emit st fuel (← emit out (.vars line ds) st) braces ts
 
 def translationUnit (ts : List Token) : Except Err (List TopDecl) :=
-  (topLevel (fun acc d _ => pure (d :: acc)) {} (ts.length + 1) [] 0 ts).map (·.1.reverse)
+  (topLevel (fun acc d _ => pure (d :: acc)) {} (ts.length + 1) [] [] ts).map (·.1.reverse)
 
 end Cxx.Parse

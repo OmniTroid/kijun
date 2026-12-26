@@ -31,6 +31,7 @@ struct Scope {
   Region region;
   ClassId cls;
   bool guard;
+  NsId ns{};   // the namespace of a NamedNs scope
 };
 
 // The lookups the parser asks for (Lookup in Lookup.lean).
@@ -41,12 +42,44 @@ enum class Lookup : u8 {
   Innermost,  // the innermost scope only ([basic.scope.scope]/4)
   Member,     // qualified lookup in class `cls` and its bases ([class.qual]/1, [class.member.lookup])
   Own,        // the scope of class `cls` alone, its injected-class-name included
+  // Unqualified name lookup of a name followed by `::`, which considers only namespaces and types
+  // ([basic.lookup.qual.general]/1).
+  Nested,
+  // Qualified name lookup in the namespace whose scope is `s` ([namespace.qual]/1, without inline
+  // namespaces and using-directives, which the subset does not have): a search of its scope
+  // ([basic.lookup.qual.general]/3); InNsNested restricts it to namespaces and types, for a name
+  // followed by `::` (/1).
+  InNs,
+  InNsNested,
+  // The search of the namespace whose scope is `s` that argument-dependent lookup makes for a name
+  // ([basic.lookup.argdep]/4): every declaration of the name there that does not declare a type,
+  // whatever kind the latest has (adl.h).
+  FnsIn,
 };
 
+// Which declarations a search considers (Want in Lookup.lean): all; only types, in a type-only
+// lookup ([basic.lookup.general]/4, [basic.lookup.elab]/1); or only namespaces and types, for a
+// name followed by `::` ([basic.lookup.qual.general]/1).
+enum class Want : u8 { All, Types, Nested };
+inline bool wantOk(Want w, const Kind& k) {
+  switch (w) {
+    case Want::All: return true;
+    case Want::Types: return k.k == Kind::Type;
+    case Want::Nested: return k.k == Kind::Type || k.k == Kind::Namespace;
+  }
+  return true;
+}
+
 struct Found {
-  enum K : u8 { None, Type, NonType } kind = None;
+  enum K : u8 { None, Type, NonType, Namespace } kind = None;
   TypeId ty = 0;
   bool typedef_ = false;
+  NsId ns;          // a namespace-name: the namespace and its scope
+  ScopeId nsScope;
+  // Which declarations of the name in the scope `in` its lookup set holds: those of the found kind,
+  // a type or not (0); only those of namespaces, for a search that considers only namespaces and
+  // types (2); only those of other non-types, argument-dependent lookup's (1).
+  u8 set = 0;
   ClassId decl;               // for a lookup in a class, the class whose scope declares the name
   EventId id;                 // the declaration found ([class.pre]/2: a definition's start for an
                               // injected-class-name)
@@ -66,11 +99,14 @@ struct Found {
     f.kind = (K)k.k;
     f.ty = k.ty;
     f.typedef_ = k.typedef_;
+    f.ns = k.ns;
+    f.nsScope = k.scope;
     f.id = id;
     return f;
   }
   bool operator==(const Found& o) const {
-    return kind == o.kind && ty == o.ty && typedef_ == o.typedef_ && decl == o.decl && id == o.id &&
+    return kind == o.kind && ty == o.ty && typedef_ == o.typedef_ && ns == o.ns && nsScope == o.nsScope && set == o.set &&
+           decl == o.decl && id == o.id &&
            injected == o.injected && inaccessible == o.inaccessible && in == o.in && naming == o.naming &&
            parent == o.parent && ambiguous == o.ambiguous;
   }
@@ -170,7 +206,7 @@ LSet lookupSetOf(const AccessView& v, ClassId x, F& find, u32 fuel = 1000) {
 
 // Where the context is at a point (State::after restores to it), and with the log (State::restore).
 struct Mark { u32 scopes, access; bool any; };
-struct FullMark { Mark m; u32 log, classIdx, enumsDone, classes, enums; };
+struct FullMark { Mark m; u32 log, classIdx, enumsDone, classes, enums, namespaces; };
 
 // What a driver asks of the lookup state besides lookups: to check each reuse of a
 // classification (--check-reuse), with the counts reported at the end.
@@ -197,6 +233,9 @@ struct State {
   // and `restore` cuts them with it.
   Classes classes;
   Enums enums;
+  // The table of named namespaces, whose IDs the parser decides from their keys likewise
+  // (introduceNamespace, [namespace.def.general]/2).
+  Namespaces namespaces;
   // The reads of the classification being answered, when recorded.
   mutable Vec<Read>* reads = nullptr;
   ReuseCheck* check = nullptr;
@@ -209,11 +248,13 @@ struct State {
     types = &t;
     ScopeRegion ns{};
     log.push(Event::mkScope(ns, false));
-    scopes.push(Scope{ScopeId{0}, Region::Namespace, ClassId{}, false});
+    scopes.push(Scope{ScopeId{0}, Region::Namespace, ClassId{}, false, NsId{}});
   }
 
   Mark mark() const { return Mark{scopes.n, access.n, any}; }
-  FullMark fullMark() const { return FullMark{mark(), log.size(), classIdx.n, enumsDone.n, classes.size(), enums.size()}; }
+  FullMark fullMark() const {
+    return FullMark{mark(), log.size(), classIdx.n, enumsDone.n, classes.size(), enums.size(), namespaces.size()};
+  }
   // After scopes entered since `m` end: the context of `m`; the log keeps what they declared.
   void after(const Mark& m) {
     scopes.n = m.scopes;
@@ -228,6 +269,7 @@ struct State {
     enumsDone.n = m.enumsDone;
     classes.truncate(m.classes);
     enums.truncate(m.enums);
+    namespaces.truncate(m.namespaces);
     for (u32 i = 0; i < classIdx.n; i++)
       if (classIdx[i].done.v != NONE && classIdx[i].done.v >= m.log) classIdx[i].done = EventId{};
     // a definition begun since `m` of a class declared before it
@@ -269,13 +311,22 @@ struct State {
       }
     return false;
   }
-  // The latest declaration of `n` in scope `s`, of a type if `typeOnly`; NONE if none.
-  EventId readNames(ScopeId s, Str n, bool typeOnly) const {
+  // The latest declaration of `n` in scope `s` that `w` considers; NONE if none (declOf).
+  EventId readNames(ScopeId s, Str n, Want w) const {
     note(Read::mkNames(s, n));
     for (u32 i = end(); i > 0; i--) {
       const Event& e = log.v[i - 1];
-      if (e.tag == EventKind::Decl && e.scope == s && e.name == n && (!typeOnly || e.kind.k == Kind::Type))
-        return EventId{i - 1};
+      if (e.tag == EventKind::Decl && e.scope == s && e.name == n && wantOk(w, e.kind)) return EventId{i - 1};
+    }
+    return EventId{};
+  }
+  // The latest declaration of `n` in scope `s` that is of something other than a type or a
+  // namespace (the search of fnsIn); NONE if none.
+  EventId readFns(ScopeId s, Str n) const {
+    note(Read::mkNames(s, n));
+    for (u32 i = end(); i > 0; i--) {
+      const Event& e = log.v[i - 1];
+      if (e.tag == EventKind::Decl && e.scope == s && e.name == n && e.kind.k == Kind::NonType) return EventId{i - 1};
     }
     return EventId{};
   }
@@ -432,13 +483,16 @@ struct State {
       const Event& e = log.v[i - 1];
       bool match = f.in != NONE ? e.tag == EventKind::Decl && e.scope.v == f.in && e.name == n
                                 : e.tag == EventKind::Member && e.cls == f.decl && e.name == n;
-      if (match && (e.kind.k == Kind::Type) == type) out.push(i - 1);
+      bool kind = f.set == 1 ? e.kind.k == Kind::NonType
+                  : f.set == 2 ? e.kind.k == Kind::Namespace
+                               : (e.kind.k == Kind::Type) == type;
+      if (match && kind) out.push(i - 1);
     }
   }
   void enter(Region r, ClassId c = ClassId{}) {
-    ScopeRegion sr{r, r == Region::Class || r == Region::Complete ? c : ClassId{}};
+    ScopeRegion sr{r, r == Region::Class || r == Region::Complete ? c : ClassId{}, NsId{}};
     EventId id = add(Event::mkScope(sr, false));
-    scopes.push(Scope{ScopeId{id.v}, r, sr.cls, false});
+    scopes.push(Scope{ScopeId{id.v}, r, sr.cls, false, NsId{}});
     if (r == Region::Class || r == Region::Complete) access.push(c);
   }
   // Enters again a scope opened earlier, a function parameter scope for the body
@@ -448,16 +502,113 @@ struct State {
   // The block scope of a `for` statement's substatement, or of a function body's compound-statement,
   // whose declarations also conflict with its parent scope's ([basic.scope.block]/1, /2).
   void enterGuarded() {
-    ScopeRegion sr{Region::Block, ClassId{}};
+    ScopeRegion sr{Region::Block, ClassId{}, NsId{}};
     EventId id = add(Event::mkScope(sr, true));
-    scopes.push(Scope{ScopeId{id.v}, Region::Block, ClassId{}, true});
+    scopes.push(Scope{ScopeId{id.v}, Region::Block, ClassId{}, true, NsId{}});
   }
   // The scopes after a declarator-id naming a member of class `c` ([basic.scope.class]/1): the
   // classes enclosing it, outermost first, then `c`, each with its access region.
-  void inClass(ClassId c, u32 fuel = 1000) {
+  // Then those of the namespaces enclosing them ([basic.scope.namespace]/1, inNamespace), entered
+  // first.
+  void inClass(ClassId c) {
+    ScopeId s = classNsScope(c);
+    if (s.v != NONE) inNamespace(s);
+    inClasses(c);
+  }
+  void inClasses(ClassId c, u32 fuel = 1000) {
     if (fuel == 0 || c.v == NONE) return;
-    inClass(outerClass(c), fuel - 1);
+    inClasses(outerClass(c), fuel - 1);
     enter(Region::Class, c);
+  }
+
+  // ---- namespaces (MODEL.md 2.1, 3; Lookup.lean) ----
+  // A named namespace is an entity whose ID the parser decides from its key, the scope of the
+  // namespace its definition inhabits and its name ([namespace.def.general]/2). The definition that
+  // introduces the name binds it there to a declaration of kind Namespace, which records the
+  // namespace and its scope, and opens that scope with the next event; a definition that extends
+  // the namespace enters the same scope again without an event ([basic.scope.namespace]/1). The
+  // global namespace has no declaration ([basic.namespace.general]/3): its scope is the one the
+  // log's first event opens.
+  // The region of scope `s`, from the event that opened it (regionOf); false if none.
+  bool regionOf(ScopeId s, ScopeRegion& r) const {
+    if (s.v >= log.size() || log.v[s.v].tag != EventKind::Scope) return false;
+    r = log.v[s.v].region;
+    return true;
+  }
+  // The scope of the namespace `s` and those of the namespaces enclosing it, innermost first, the
+  // global scope last (nsScopes); `s` is a namespace scope.
+  void nsScopes(ScopeId s, Vec<Scope>& out, u32 fuel = 1000) const {
+    for (; fuel > 0; fuel--) {
+      ScopeRegion r;
+      if (regionOf(s, r) && r.r == Region::NamedNs) {
+        out.push(Scope{s, Region::NamedNs, ClassId{}, false, r.ns});
+        if (r.ns.v >= namespaces.size()) return;
+        s = namespaces[r.ns].scope;
+        continue;
+      }
+      out.push(Scope{s, Region::Namespace, ClassId{}, false, NsId{}});
+      return;
+    }
+  }
+  // The innermost namespace scope on the chain.
+  Scope innermostNs() const {
+    for (u32 i = scopes.n; i > 0; i--)
+      if (scopes[i - 1].region == Region::Namespace || scopes[i - 1].region == Region::NamedNs) return scopes[i - 1];
+    return Scope{ScopeId{0}, Region::Namespace, ClassId{}, false, NsId{}};
+  }
+  // Whether the innermost namespace scope of the chain contains the scope of the namespace `s`
+  // ([expr.prim.id.qual]/3: a declaration that uses a declarative nested-name-specifier inhabits a
+  // scope that contains the entity it redeclares).
+  bool encloses(ScopeId s) const {
+    Vec<Scope> ss;
+    nsScopes(s, ss);
+    ScopeId here = innermostNs().id;
+    bool r = false;
+    for (u32 i = 0; i < ss.n; i++) r |= ss[i].id == here;
+    free(ss.p);
+    return r;
+  }
+  // The scopes in which the portion of a declaration after a declarator-id or class-head-name that
+  // names a member of the namespace `s` is looked up ([basic.scope.namespace]/1): the scope of `s`,
+  // then those of the namespaces enclosing it, up to the innermost namespace scope of the chain,
+  // which contains it ([expr.prim.id.qual]/3); each entered again, without an event.
+  void inNamespace(ScopeId s) {
+    Vec<Scope> ss;
+    nsScopes(s, ss);
+    ScopeId here = innermostNs().id;
+    u32 k = 0;
+    while (k < ss.n && ss[k].id != here) k++;
+    for (u32 i = k; i > 0; i--) reenter(ss[i - 1]);
+    free(ss.p);
+  }
+  // The namespace scope of class `c`'s key, through the classes it is a member of: the target scope
+  // of the outermost of them, if that is a namespace scope (classNsScope); NONE otherwise.
+  ScopeId classNsScope(ClassId c, u32 fuel = 1000) const {
+    for (; fuel > 0; fuel--) {
+      if (c.v == NONE || c.v >= classes.size()) return ScopeId{};
+      const ClassKey& k = classes.v[c.v];
+      if (k.tag == ClassKeyKind::Member) {
+        c = k.cls;
+        continue;
+      }
+      if (k.tag != ClassKeyKind::Named) return ScopeId{};
+      ScopeRegion r;
+      if (regionOf(k.scope, r) && (r.r == Region::Namespace || r.r == Region::NamedNs)) return k.scope;
+      return ScopeId{};
+    }
+    return ScopeId{};
+  }
+  // Introduces `n` as a namespace-name into the innermost scope, a namespace scope, and enters the
+  // namespace's scope ([namespace.def.general]/2): the namespace of key `named(scope, n)`, the
+  // declaration binding `n` to it, then its scope, which the next event opens.
+  NsId introduceNamespace(Str n) {
+    ScopeId here = innermost().id;
+    NsId ns = namespaces.declare(NsKey::mkNamed(here, n));
+    add(Event::mkDecl(here, n, Kind::nspace(ns, ScopeId{next() + 1})));
+    ScopeRegion sr{Region::NamedNs, ClassId{}, ns};
+    EventId id = add(Event::mkScope(sr, false));
+    scopes.push(Scope{ScopeId{id.v}, Region::NamedNs, ClassId{}, false, ns});
+    return ns;
   }
   // The access regions of a member of class `c` and of the classes enclosing it
   // ([class.access.nest]/1), without their scopes.
@@ -526,21 +677,29 @@ struct State {
     return r;
   }
   // A search in the scope `si` ([basic.lookup.general]/3).
-  bool searchScope(u32 si, Str n, bool typeOnly, Found& out) const {
+  // A class scope has no namespaces among its members, so Want::Nested considers its types.
+  bool searchScope(u32 si, Str n, Want w, Found& out) const {
     const Scope& s = scopes[si];
-    EventId d = readNames(s.id, n, typeOnly);
+    EventId d = readNames(s.id, n, w);
     if (d.v != NONE) {
-      out = Found::of(log[d].kind, d);
-      out.in = s.id.v;
+      out = found(d, s.id, w);
       return true;
     }
-    if (s.region == Region::Class || s.region == Region::Complete) return searchClass(s.cls, n, typeOnly, out);
+    if (s.region == Region::Class || s.region == Region::Complete) return searchClass(s.cls, n, w != Want::All, out);
     return false;
+  }
+  // The declaration `d` found by a search of scope `s` that considers what `w` does, with its
+  // lookup set (declOf).
+  Found found(EventId d, ScopeId s, Want w) const {
+    Found f = Found::of(log[d].kind, d);
+    f.in = s.v;
+    if (w == Want::Nested && f.kind == Found::Namespace) f.set = 2;
+    return f;
   }
   // A declaration of `n` in the scope `si` alone, its class's own members for a class scope.
   bool inScope(u32 si, Str n, Found& out) const {
     const Scope& s = scopes[si];
-    EventId d = readNames(s.id, n, false);
+    EventId d = readNames(s.id, n, Want::All);
     if (d.v != NONE) {
       out = Found::of(log[d].kind, d);
       out.in = s.id.v;
@@ -559,14 +718,33 @@ struct State {
   }
 
   // The classification query (classifyQ in Lookup.lean).
-  Found classifyFresh(Lookup l, Str n, ClassId c) const {
+  Found classifyFresh(Lookup l, Str n, ClassId c, ScopeId sc) const {
     Found f;
     switch (l) {
       case Lookup::Unqual:
       case Lookup::TypeOnly:
+      case Lookup::Nested: {
+        Want w = l == Lookup::Unqual ? Want::All : l == Lookup::TypeOnly ? Want::Types : Want::Nested;
         for (u32 i = scopes.n; i > 0; i--)
-          if (searchScope(i - 1, n, l == Lookup::TypeOnly, f)) return f;
+          if (searchScope(i - 1, n, w, f)) return f;
         return Found{};
+      }
+      case Lookup::InNs:
+      case Lookup::InNsNested: {
+        Want w = l == Lookup::InNs ? Want::All : Want::Nested;
+        EventId d = readNames(sc, n, w);
+        if (d.v == NONE) return Found{};
+        return found(d, sc, w);
+      }
+      case Lookup::FnsIn: {
+        EventId d = readFns(sc, n);
+        if (d.v == NONE) return Found{};
+        f.kind = Found::NonType;
+        f.id = d;
+        f.in = sc.v;
+        f.set = 1;
+        return f;
+      }
       case Lookup::Innermost:
         if (scopes.n == 0) return Found{};
         if (inScope(scopes.n - 1, n, f)) return f;
@@ -630,6 +808,7 @@ struct State {
   struct Memo {
     Lookup l;
     ClassId c;
+    ScopeId sc;
     Str name;
     u32 scopesFrom, scopesN, accessFrom, accessN;
     bool any;
@@ -654,14 +833,14 @@ struct State {
   QCtx here() const { return QCtx{scopes.p, scopes.n, access.p, access.n, any}; }
   // Whether the memo was made in context `q`, at a point no later than the log's end: Memo.valid
   // compares a memo only with a log that extends the one it was made in.
-  bool sameContext(const Memo& m, Lookup l, Str n, ClassId c, const QCtx& q) const {
-    if (m.l != l || m.c != c || !(m.name == n) || m.any != q.any || m.scopesN != q.scopesN || m.accessN != q.accessN)
+  bool sameContext(const Memo& m, Lookup l, Str n, ClassId c, ScopeId sc, const QCtx& q) const {
+    if (m.l != l || m.c != c || m.sc != sc || !(m.name == n) || m.any != q.any || m.scopesN != q.scopesN || m.accessN != q.accessN)
       return false;
     if (m.point > end()) return false;
     for (u32 i = 0; i < q.scopesN; i++) {
       const Scope& a = memoScopes[m.scopesFrom + i];
       const Scope& b = q.scopes[i];
-      if (a.id != b.id || a.region != b.region || a.cls != b.cls || a.guard != b.guard) return false;
+      if (a.id != b.id || a.region != b.region || a.cls != b.cls || a.guard != b.guard || a.ns != b.ns) return false;
     }
     for (u32 i = 0; i < q.accessN; i++)
       if (memoAccess[m.accessFrom + i] != q.access[i]) return false;
@@ -683,7 +862,7 @@ struct State {
   }
 
   // The single classification query (classify in Lookup.lean).
-  Found classify(Lookup l, Str n, ClassId c = ClassId{}) const { return classifyIn(here(), l, n, c); }
+  Found classify(Lookup l, Str n, ClassId c = ClassId{}, ScopeId sc = ScopeId{}) const { return classifyIn(here(), l, n, c, sc); }
 
   // The start of the latest definition of class `c` in the log, if it has one.
   // The `complete` event of class `c`, at the closing brace of its definition (Env.afterClass).
@@ -722,26 +901,26 @@ struct State {
 
   // The classification query semantic analysis asks at point `p` of the log (classifyAt in
   // Lookup.lean): over the log up to `p`, with no scope chain and the access context `acc`. Only
-  // `Member` and `Own`, which read neither σ nor the class-heads.
-  Found classifyAt(u32 p, const ClassId* acc, u32 accN, Lookup l, Str n, ClassId c) const {
+  // `Member`, `Own` and `FnsIn`, which read neither σ nor the class-heads.
+  Found classifyAt(u32 p, const ClassId* acc, u32 accN, Lookup l, Str n, ClassId c, ScopeId sc = ScopeId{}) const {
     u32 saved = limit;
     limit = p;
-    Found f = classifyIn(QCtx{nullptr, 0, acc, accN, false}, l, n, c);
+    Found f = classifyIn(QCtx{nullptr, 0, acc, accN, false}, l, n, c, sc);
     limit = saved;
     return f;
   }
 
   // The classification in context `q`, its reuse checked when `check->on`.
-  Found classifyIn(const QCtx& q, Lookup l, Str n, ClassId c) const {
-    if (!check || !check->on) return classifyFresh(l, n, c);
+  Found classifyIn(const QCtx& q, Lookup l, Str n, ClassId c, ScopeId sc) const {
+    if (!check || !check->on) return classifyFresh(l, n, c, sc);
     Vec<Read> rs;
     reads = &rs;
-    Found f = classifyFresh(l, n, c);
+    Found f = classifyFresh(l, n, c, sc);
     reads = nullptr;
     check->asked++;
     for (u32 i = memo.n; i > 0; i--) {
       Memo& m = memo[i - 1];
-      if (!sameContext(m, l, n, c, q)) continue;
+      if (!sameContext(m, l, n, c, sc, q)) continue;
       if (stillValid(m)) {
         check->reused++;
         if (!(m.found == f)) {
@@ -757,7 +936,7 @@ struct State {
       memo.n--;
       break;
     }
-    Memo m{l, c, n, memoScopes.n, q.scopesN, memoAccess.n, q.accessN, q.any, end(), memoReads.n, rs.n, f};
+    Memo m{l, c, sc, n, memoScopes.n, q.scopesN, memoAccess.n, q.accessN, q.any, end(), memoReads.n, rs.n, f};
     for (u32 i = 0; i < q.scopesN; i++) memoScopes.push(q.scopes[i]);
     for (u32 i = 0; i < q.accessN; i++) memoAccess.push(q.access[i]);
     for (u32 i = 0; i < rs.n; i++) memoReads.push(rs[i]);
@@ -769,13 +948,13 @@ struct State {
   // Whether member `n` of class `c`, designated in `c`, can be named here ([class.access.base]/5);
   // an injected-class-name is a public member ([class.pre]/2).
   bool memberAccessible(ClassId c, Str n) const {
-    Found f = classifyFresh(Lookup::Member, n, c);
+    Found f = classifyFresh(Lookup::Member, n, c, ScopeId{});
     if (f.decl.v == NONE) return true;
     return View(*this).memberAccessible(f.decl, f.injected ? Access::Public : declaredAccess(f.decl, n), c);
   }
 
-  // The log in its text form (printLog in Lookup.lean), then the tables of classes and
-  // enumerations (Classes.print, Enums.print).
+  // The log in its text form (printLog in Lookup.lean), then the tables of namespaces, classes and
+  // enumerations (Namespaces.print, Classes.print, Enums.print).
   void printLog(FILE* out) const {
     PrintCx cx{types};
     for (u32 i = 0; i < log.size(); i++) {
@@ -783,6 +962,7 @@ struct State {
       print(out, log.v[i], log, cx);
       fputc('\n', out);
     }
+    print(out, namespaces, cx);
     print(out, classes, cx);
     print(out, enums, cx);
   }

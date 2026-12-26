@@ -47,6 +47,13 @@ structure VarId where
 
 def printVarId (i : VarId) : String := toString i.val
 
+/-- A named namespace, an entity (MODEL.md 3): its index in the table of namespaces, decided by the parser from the key of the namespace-definition that introduces its name ([namespace.def.general]/2); the definitions that extend it have it. The global namespace has no declaration ([basic.namespace.general]/3) and no NsId -/
+structure NsId where
+  val : Nat
+  deriving DecidableEq, Repr, Hashable
+
+def printNsId (i : NsId) : String := toString i.val
+
 /-- A temporary object whose lifetime a reference extends ([class.temporary]/6), which the typed tree names: an object, not an entity, numbered by semantic analysis from a counter of its own -/
 structure TempId where
   val : Nat

@@ -7,6 +7,7 @@
 #include "memptr.h"
 #include "dyncast.h"
 #include "except.h"
+#include "adl.h"
 
 namespace lang {
 using lookup::ClassId;
@@ -441,6 +442,8 @@ struct EnumInfo {
   u64 hi;
   struct Enumerator { Str name; u64 v; };
   Vec<Enumerator> es;
+  // The scope of its innermost enclosing namespace ([basic.lookup.argdep]/4, Sema::enumNs).
+  u32 nsScope = 0;
 };
 // A function that is not a member ([dcl.fct]), the function `fn` ([basic.link]/8); mirrors FunSig
 // in Elab.lean. `defaults` holds, per parameter, the default argument supplied so far converted to
@@ -684,6 +687,8 @@ struct ClassInfo {
   u32 aFrom = 0, aN = 0;
   u32 sFrom = 0, sN = 0;  // its static data members, in Sema::staticInfos
   ClassId outer{};        // the class it is a member of ([class.nest])
+  // The scope of its innermost enclosing namespace ([basic.lookup.argdep]/4, Sema::classNs).
+  u32 nsScope = 0;
   bool isUnion = false;          // [class.union.general]/1
   bool trivialDefault = false;   // its default constructor is trivial and not deleted ([class.default.ctor]/3)
   // The number of its direct base classes, its first subobjects in the order of their
@@ -866,6 +871,14 @@ struct Sema {
     return false;
   }
 
+  // [dcl.link]/7: a variable of the global scope and a function with C language linkage of one name.
+  bool cLinkVarErr(Str n) {
+    char m[300];
+    snprintf(m, sizeof m, "'%.*s' is declared as a variable of the global scope and as a function with C language linkage ([dcl.link]/7)",
+             (int)n.n, n.p);
+    return err(m);
+  }
+
   // Binds the declaration with event `id` to the entity `v` (Env.bind).
   void bind(u32 id, const VarInfo& v) {
     if (id == NONE) return;
@@ -905,6 +918,101 @@ struct Sema {
     for (u32 i = 0; i < r.n; i++)
       for (u32 k = 0; k < funs[fi].ids.n; k++)
         if (funs[fi].ids[k] == ast.ids[r.from + i]) return true;
+    return false;
+  }
+  // ---- namespaces and argument-dependent lookup (Elab.lean) ----
+  // The scope of the innermost namespace enclosing what is being analyzed: the namespace a
+  // declaration of namespace scope inhabits, or the target namespace of the function or of the class
+  // of the member function whose body it is ([basic.scope.namespace]/1; Env.nsHere).
+  u32 nsHere = 0;
+  // Whether scope `s` is a namespace scope, the global scope included, by the event that opened it
+  // (Env.isNsScope).
+  bool isNsScope(u32 s) const {
+    lookup::ScopeRegion r;
+    return lk && lk->regionOf(lookup::ScopeId{s}, r) && (r.r == lookup::Region::Namespace || r.r == lookup::Region::NamedNs);
+  }
+  const ClassInfo* classInfo(ClassId c) const {
+    for (u32 i = 0; i < classes.n; i++)
+      if (classes[i].id == c) return &classes[i];
+    return nullptr;
+  }
+  const EnumInfo* enumInfo(EnumId e) const {
+    for (u32 i = 0; i < enums.n; i++)
+      if (enums[i].id == e) return &enums[i];
+    return nullptr;
+  }
+  // The scope of the innermost enclosing namespace of class `c` ([basic.lookup.argdep]/4): the
+  // namespace scope its key names, through the classes it is a member of; for a class of a block
+  // scope or an unnamed class, the namespace analysis was in when it defined the class
+  // (ClassInfo::nsScope), or else the one it is in (Env.classNs).
+  u32 classNs(ClassId c, u32 fuel = 1000) const {
+    for (; fuel > 0; fuel--) {
+      const ClassInfo* ci = classInfo(c);
+      u32 recorded = ci ? ci->nsScope : nsHere;
+      if (!lk || c.v == NONE || c.v >= lk->classes.size()) return recorded;
+      const lookup::ClassKey& k = lk->classes.v[c.v];
+      if (k.tag == lookup::ClassKeyKind::Member) {
+        c = k.cls;
+        continue;
+      }
+      if (k.tag == lookup::ClassKeyKind::Named) return isNsScope(k.scope.v) ? k.scope.v : recorded;
+      return recorded;
+    }
+    return nsHere;
+  }
+  // The same for enumeration `e`, by its key (Env.enumNs).
+  u32 enumNs(EnumId e) const {
+    const EnumInfo* ei = enumInfo(e);
+    u32 recorded = ei ? ei->nsScope : nsHere;
+    if (!lk || e.v == NONE || e.v >= lk->enums.size()) return recorded;
+    const lookup::EnumKey& k = lk->enums.v[e.v];
+    if (k.tag == lookup::EnumKeyKind::Member) return classNs(k.cls);
+    if (k.tag == lookup::EnumKeyKind::Named) return isNsScope(k.scope.v) ? k.scope.v : recorded;
+    return recorded;
+  }
+  // What argument-dependent lookup reads of the program's classes and enumerations at the point
+  // analysis has reached ([basic.lookup.argdep]/3, /4; Env.adlTables): the class each is a member
+  // of, as the log declares it, the direct base classes of a complete class, and the namespaces
+  // enclosing them.
+  struct AdlTables : adl::Tables {
+    const Sema& s;
+    explicit AdlTables(const Sema& x) : s(x) {}
+    ClassId outer(ClassId c) const override {
+      u32 saved = s.lk->limit;
+      s.lk->limit = s.point;
+      ClassId o = s.lk->outerClass(c);
+      s.lk->limit = saved;
+      if (o.v != NONE) return o;
+      const ClassInfo* ci = s.classInfo(c);
+      return ci ? ci->outer : ClassId{};
+    }
+    ClassId enumOuter(EnumId e) const override {
+      if (e.v == NONE || e.v >= s.lk->enums.size()) return ClassId{};
+      const lookup::EnumKey& k = s.lk->enums.v[e.v];
+      return k.tag == lookup::EnumKeyKind::Member ? k.cls : ClassId{};
+    }
+    u32 baseCount(ClassId c) const override { return s.classInfo(c) ? s.lk->baseCount(c) : 0; }
+    ClassId base(ClassId c, u32 i) const override {
+      ClassId b;
+      Access a;
+      return s.lk->baseAt(c, i, b, a) ? b : ClassId{};
+    }
+    lookup::ScopeId classNs(ClassId c) const override { return lookup::ScopeId{s.classNs(c)}; }
+    lookup::ScopeId enumNs(EnumId e) const override { return lookup::ScopeId{s.enumNs(e)}; }
+  };
+  // Whether the declaration of event `i` binds a name in a scope that is not a namespace scope: for
+  // a function, a declaration at block scope ([basic.lookup.argdep]/1, [dcl.meaning.general]/3;
+  // Env.inBlockScope).
+  bool inBlockScope(u32 i) const {
+    if (!lk || i >= lk->log.size()) return false;
+    const lookup::Event& e = lk->log.v[i];
+    return e.tag == lookup::EventKind::Decl && !isNsScope(e.scope.v);
+  }
+  // Whether function `fi` is among the declarations `ids` (callCandidates).
+  bool funAmong(u32 fi, const Vec<u32>& ids) const {
+    for (u32 i = 0; i < ids.n; i++)
+      for (u32 k = 0; k < funs[fi].ids.n; k++)
+        if (funs[fi].ids[k] == ids[i]) return true;
     return false;
   }
   // Whether the lookup found a function that is not a member (Env.foundFunction).
@@ -3924,7 +4032,7 @@ struct Sema {
         if (f.kind != EKind::Ident) return err("a call of something other than a named function is not in the reference yet");
         VarInfo v;
         if (bound(f.ref, v)) return err("the called name is not a function");
-        return callFree(f.ref, x.argsFrom, x.argsN, out);
+        return callFree(f.ref, f.op, x.argsFrom, x.argsN, out);
       }
       case EKind::Throw: {
         line = x.line;
@@ -4514,6 +4622,7 @@ struct Sema {
       prog.layouts.enums.n--;
     }
     EnumInfo info{d.id, d.isScoped, fixed, u0, 0, 0, {}};
+    info.nsScope = enumNs(d.id);
     if (good) {
       // /7 and /8: an empty list is as a single enumerator with value 0
       u64 mn = 0, mx = 0;
@@ -5931,6 +6040,7 @@ struct Sema {
     ci.sFrom = sFrom;
     ci.sN = sN;
     ci.outer = d.outer;
+    ci.nsScope = classNs(d.id);
     ci.nbases = d.nbases;
     ci.ownFields = d.n + d.unnamedN > 0;
     // [class.virtual]/2: the final overrider in the class of each virtual function of a base class is
@@ -6445,6 +6555,10 @@ struct Sema {
       if (classes[i].id == cls) found = &classes[i];
     if (!found) return err("internal: the class of a member function");
     const ClassInfo ci = *found;
+    // [basic.scope.namespace]/1: the body is in the scope of the class's namespace; the namespace
+    // of what follows the body is the one before it
+    struct Restore { u32& r; u32 v; ~Restore() { r = v; } } restore{nsHere, nsHere};
+    nsHere = ci.nsScope;
     // [dcl.fct.def.general]/2: within the body the parameter and return types are complete
     bool incompleteClass = isClass(ret) && !complete(ret);
     for (u32 k = 0; k < paramsN; k++) {
@@ -7288,16 +7402,8 @@ struct Sema {
   // resolution ([over.call.func], [over.match.viable], [over.match.best]), then the conversion of
   // the arguments and the default arguments of the other parameters. Mirrors the call of a name in
   // elabExpr (Elab.lean).
-  bool callFree(u32 ref, u32 argsFrom, u32 m, R& out) {
-    // [over.call.func]/3: the candidates are the functions lookup finds, those of the namespace scope
-    // declared before the call
+  bool callFree(u32 ref, Str calleeName, u32 argsFrom, u32 m, R& out) {
     Vec<u32> cands;
-    for (u32 i = 0; i < funs.n; i++)
-      if (funFound(i, ref)) cands.push(i);
-    if (cands.n == 0) {
-      free(cands.p);
-      return err("the called function was not declared");
-    }
     Vec<R> rs;
     Vec<u32> viable;
     Vec<overload::Ics> icss;
@@ -7308,12 +7414,51 @@ struct Sema {
       free(icss.p);
       return r;
     };
+    const Ref& rf = ast.refs[ref];
+    // the arguments are analyzed before the candidates are complete, which argument-dependent lookup
+    // adds; with no function found by ordinary lookup, an argument that is ill-formed leaves the name
+    // undeclared
     for (u32 i = 0; i < m; i++) {
       R r{};
       u32 a = ast.args[argsFrom + i];
-      if (ast.exprs[a].kind != EKind::Braced && !expr(a, r)) return done(false);
+      if (ast.exprs[a].kind != EKind::Braced && !expr(a, r)) {
+        if (rf.n == 0) {
+          diag.ok = true;
+          err("the called function was not declared");
+        }
+        return done(false);
+      }
       rs.push(r);
     }
+    // [over.call.func]/3: the candidates are the functions lookup finds, those of namespace scopes
+    // declared before the call ([basic.lookup.general]). [basic.lookup.argdep]/1: an unqualified-id
+    // that is not parenthesized, whose ordinary lookup finds no declaration of a class member, of a
+    // function at block scope or of anything other than a function (`bound`), also looks the name up
+    // in the associated namespaces of the arguments' types, from the point of the call (/3, /4,
+    // adl.h); those functions are candidates too
+    Vec<u32> decls;
+    for (u32 i = 0; i < rf.n; i++) decls.push(ast.ids[rf.from + i]);
+    bool adlOn = !rf.qualified && !rf.paren && rf.naming.v == NONE;
+    for (u32 i = 0; adlOn && i < rf.n; i++) adlOn = !inBlockScope(ast.ids[rf.from + i]);
+    if (adlOn) {
+      Vec<TypeId> argTys;
+      for (u32 i = 0; i < m; i++)
+        if (ast.exprs[ast.args[argsFrom + i]].kind != EKind::Braced) argTys.push(rs[i].ty);
+      AdlTables tb(*this);
+      Vec<lookup::ScopeId> nss;
+      adl::namespaces(tb, types, argTys.p, argTys.n, nss);
+      auto search = [&](lookup::ScopeId sc, Vec<u32>& acc) {
+        lookup::Found f = lk->classifyAt(rf.point, nullptr, 0, lookup::Lookup::FnsIn, calleeName, ClassId{}, sc);
+        lk->lookupSet(f, calleeName, acc);
+      };
+      adl::found(search, nss, decls);
+      free(argTys.p);
+      free(nss.p);
+    }
+    for (u32 i = 0; i < funs.n; i++)
+      if (funAmong(i, decls)) cands.push(i);
+    free(decls.p);
+    if (cands.n == 0) return done(err("the called function was not declared"));
     // [over.match.viable]/2: as many parameters as arguments, or more with default arguments for
     // the rest; /4: an implicit conversion sequence for each argument
     for (u32 c = 0; c < cands.n; c++) {
@@ -8673,6 +8818,69 @@ struct Sema {
       case SKind::ClassFwd:
         out = mkS(TS::Nop);
         return true;
+      case SKind::FunDecl: {
+        // a function declaration at block scope ([dcl.meaning.general]/3)
+        const FunDef& f = ast.funs[x.e];
+        line = f.line;
+        // [basic.scope.scope]/4, /6: a function corresponds to a variable or an enumerator of the block
+        // scope, a different entity
+        if (anyEntity(f.prior)) return err("a variable is redeclared as a function");
+        if (!checkTy(f.ret)) return false;
+        for (u32 k = 0; k < f.paramsN; k++)
+          if (!checkTy(ast.params[f.paramsFrom + k].ty)) return false;
+        if (isArray(f.ret)) return err("a function cannot return an array");  // [dcl.fct]
+        // the named parameters are variables of the table, as those of a declaration of namespace scope
+        {
+          u32 savedScope = scope;
+          scope++;
+          level++;
+          bool good = true;
+          for (u32 k = 0; good && k < f.paramsN; k++) {
+            const Param& p = ast.params[f.paramsFrom + k];
+            if (types.isBasic(p.ty, Basic::Void)) { good = err("a parameter cannot have type void"); break; }
+            for (u32 q = k + 1; good && q < f.paramsN; q++)
+              if (p.name.n > 0 && p.name == ast.params[f.paramsFrom + q].name) good = err("redeclaration of a name");
+            if (!good) break;
+            if (p.name.n == 0) continue;
+            if (p.id == NONE) { good = err("internal: a parameter without the event of its declaration"); break; }
+            lookup::VarId id;
+            good = declare(p.id, NONE, p.name, p.c, p.ty, false, lookup::VarKey::mkLocal(lookup::EventId{p.id}), id);
+          }
+          level--;
+          popScope(savedScope);
+          if (!good) return false;
+        }
+        // [dcl.meaning.general]/3: its target scope is the innermost enclosing namespace scope, so it
+        // declares the function of that namespace with its key ([basic.link]/8; its language linkage
+        // that of an earlier declaration, [dcl.link]/6)
+        lookup::FunId fid = declareFun(lookup::Fun::mkFree(f.name, declParams(f.paramsFrom, f.paramsN), false, f.ns));
+        FunSig* old = nullptr;
+        for (u32 i = 0; i < funs.n; i++)
+          if (funs[i].fn == fid) old = &funs[i];
+        if (old) {
+          // [basic.link]/11
+          if (old->ret != f.ret) return err("a function is redeclared with another return type");
+          bool sameParams = old->params.n == f.paramsN;
+          for (u32 k = 0; sameParams && k < f.paramsN; k++) sameParams = old->params[k] == ast.params[f.paramsFrom + k].ty;
+          if (!sameParams) return err("a function with C language linkage is redeclared with another type");
+          old->ids.push(f.id);
+        } else {
+          FunSig sg{};
+          sg.name = f.name;
+          sg.ret = f.ret;
+          sg.defined = false;
+          for (u32 k = 0; k < f.paramsN; k++) {
+            sg.params.push(ast.params[f.paramsFrom + k].ty);
+            sg.defaults.push(NONE);
+          }
+          sg.fn = fid;
+          sg.cLinkage = false;
+          sg.ids.push(f.id);
+          funs.push(sg);
+        }
+        out = mkS(TS::Nop);
+        return true;
+      }
       case SKind::Seq: {
         Vec<u32> ids;
         bool good = stmts(x.listFrom, x.listN, ids);
@@ -9023,6 +9231,8 @@ struct Sema {
     for (; nextTop < ast.top.n; nextTop++, point = point < lk->next() ? lk->next() : point) {
       const TopDecl& td = ast.top[nextTop];
       line = td.line;
+      // the namespace the declaration inhabits ([basic.scope.namespace]/1)
+      nsHere = lk->innermostNs().id.v;
       if (td.enumDef != NONE) {
         if (!elabEnum(ast.enums[td.enumDef])) return false;
         continue;
@@ -9046,6 +9256,11 @@ struct Sema {
           if (d.id == NONE || lk->log[lookup::EventId{d.id}].tag != lookup::EventKind::Decl)
             return err("internal: a variable without the event of its declaration");
           const lookup::Event& ev = lk->log[lookup::EventId{d.id}];
+          // [dcl.link]/7: a variable that belongs to the global scope and a function with C language
+          // linkage of its name, in any namespace, declare the same entity
+          if (ev.scope.v == 0 && ev.name == d.name)
+            for (u32 i = 0; i < funs.n; i++)
+              if (funs[i].name == d.name && funs[i].cLinkage) return cLinkVarErr(d.name);
           lookup::VarId id;
           u32 from, n;
           TypeId ty;
@@ -9152,7 +9367,32 @@ struct Sema {
       // ([basic.link]/8), as do two declarations of the name with C language linkage
       // ([dcl.link]/7); otherwise overloads. The function is decided from the declaration's key
       // (Fun.same, MODEL.md 3).
-      lookup::FunId fid = declareFun(lookup::Fun::mkFree(f.name, declParams(f.paramsFrom, f.paramsN), f.cLinkage));
+      lookup::Fun key = lookup::Fun::mkFree(f.name, declParams(f.paramsFrom, f.paramsN), f.cLinkage, f.ns);
+      // [dcl.link]/7: a function with C language linkage and a variable that belongs to the global
+      // scope, of one name, declare the same entity
+      if (f.cLinkage && f.ns.v != NONE && prog.vars.find(lookup::VarKey::mkNamed(lookup::ScopeId{0}, f.name)).v != NONE) {
+        free(ds.p);
+        return cLinkVarErr(f.name);
+      }
+      // [dcl.meaning.general]/3: a qualified declarator-id corresponds to a declaration nominable in
+      // the namespace it nominates: declared before it, not inhabiting a block scope
+      // ([basic.scope.scope]/7)
+      if (f.qualified) {
+        bool nominable = false;
+        for (u32 i = 0; i < funs.n && !nominable; i++) {
+          if (funs[i].fn.v >= prog.functions.size() || !lookup::same(prog.functions, prog.functions.v[funs[i].fn.v], key)) continue;
+          for (u32 k = 0; k < funs[i].ids.n && !nominable; k++) nominable = !inBlockScope(funs[i].ids[k]);
+        }
+        if (!nominable) {
+          free(ds.p);
+          char m[300];
+          snprintf(m, sizeof m,
+                   "no function '%.*s' of this type is declared in the namespace before its definition by a qualified name ([dcl.meaning.general]/3)",
+                   (int)f.name.n, f.name.p);
+          return err(m);
+        }
+      }
+      lookup::FunId fid = declareFun(key);
       FunSig* old = nullptr;
       u32 others = 0;
       bool otherC = false;
@@ -9189,7 +9429,7 @@ struct Sema {
           free(ds.p);
           return err("overloading a function with C language linkage is not in the reference yet");
         }
-        if (others > 0 && f.name == Str("main")) { free(ds.p); return err("overloading 'main' is not in the reference yet"); }
+        if (others > 0 && f.name == Str("main") && f.ns.v == NONE) { free(ds.p); return err("overloading 'main' is not in the reference yet"); }
         FunSig s{};
         s.name = f.name;
         s.ret = f.ret;
@@ -9212,7 +9452,7 @@ struct Sema {
       }
       if (!f.hasBody) continue;
       // [basic.start.main]/2
-      if (f.name == Str("main") && (!types.isBasic(f.ret, Basic::Int) || f.paramsN != 0))
+      if (f.name == Str("main") && f.ns.v == NONE && (!types.isBasic(f.ret, Basic::Int) || f.paramsN != 0))
         return err("a 'main' other than 'int main()' is not in the reference yet");
       // [dcl.fct.def.general]/2: the parameter and return types of a definition are complete
       bool incompleteClass = isClass(f.ret) && !complete(f.ret);
@@ -9251,11 +9491,15 @@ struct Sema {
         prog.params.push(TParam{id, p.ty});
       }
       Vec<u32> body;
+      // [basic.scope.namespace]/1: the body is in the scope of the function's namespace
+      u32 savedNs = nsHere;
+      nsHere = f.nsScope;
       bool good = stmts(f.bodyFrom, f.bodyN, body);
+      nsHere = savedNs;
       popScope(saved);
       if (!good) { free(body.p); return false; }
       // [basic.start.main]/5: flowing off the end of main is a return with operand 0
-      if (f.name == Str("main")) {
+      if (f.name == Str("main") && f.ns.v == NONE) {
         u32 ret = mkS(TS::Return);
         prog.stmts[ret].e = intLit(Basic::Int, 0);
         body.push(ret);
@@ -9277,8 +9521,13 @@ struct Sema {
     for (u32 i = 0; i < prog.functions.size(); i++) prog.defOf.push(NONE);
     for (u32 i = 0; i < prog.funs.n; i++) prog.defOf[prog.funs[i].fn.v] = i;
     // [basic.start.main]/1: the program defines `main`, a function of the global namespace
-    for (u32 i = 0; i < funs.n; i++)
-      if (funs[i].name == Str("main")) prog.main = funs[i].fn;
+    // [basic.start.main]/3: main is the function of the global namespace; the name is not otherwise
+    // reserved
+    for (u32 i = 0; i < funs.n; i++) {
+      if (!(funs[i].name == Str("main")) || funs[i].fn.v >= prog.functions.size()) continue;
+      const lookup::Fun& k = prog.functions.v[funs[i].fn.v];
+      if (k.tag == lookup::FunKind::Free && k.ns.v == NONE) prog.main = funs[i].fn;
+    }
     line = 0;
     if (!prog.def(prog.main)) return err("no definition of 'main'");
     // [basic.def.odr]/12: every function that is odr-used is defined (no diagnostic is

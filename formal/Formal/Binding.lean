@@ -24,13 +24,16 @@ completeness of the log (MODEL.md 14; `Cxx/Sema/Elab.lean`, `Cxx/Sema/Lookup.lea
   found, in the class it was found in, and the member class member access binds is the entity of
   a declaration of that set; `candidates_in_set`: a member call's candidates are member functions
   whose declarations are in the set.
+- `inNs_starts`, `bound_flags`: a qualified name of a namespace member (`N::x`, `::x`) is bound as an
+  unqualified one is: its lookup set, from the search of the namespace's scope, starts with the
+  declaration found, and binding reads only the set (S24).
 - `classifyAt_reuse`, `clsAt_reuse`: those lookups, and the base classes the access rules' view
   reads (`Lookup.viewAt`), are reusable as the parser's classifications are (`classify_reuse`). -/
 namespace BindingProps
 open Cxx Cxx.Lookup Cxx.Query
 
 /-- The declaration a search in a scope finds is the first of its lookup set. -/
-theorem declOf_head (evs : Log) (t : Bool) (f : Found) (h : declOf evs t = some f) :
+theorem declOf_head (evs : Log) (t : Want) (f : Found) (h : declOf evs t = some f) :
     f.decls.head? = f.id := by
   unfold declOf at h
   simp only at h
@@ -421,5 +424,20 @@ theorem candidates_complete (env : Elab.Env) (c : ClassId) (ci : Elab.ClassInfo)
     env.candidates c set = some (ci.methods.filter fun m => m.id.any set.contains) := by
   unfold Elab.Env.candidates
   rw [hc]
+
+/-! ### Namespaces (S24) -/
+
+/-- The declaration qualified lookup in a namespace finds is the first of the lookup set it records. -/
+theorem inNs_starts (st : State) (s : ScopeId) (p : Bool) (n : String) :
+    (classify { st := st, lookup := .inNs s p } n).decls.head? = (classify { st := st, lookup := .inNs s p } n).id := by
+  simp only [classify, Ctx.qctx, classifyQ, ask, bind, Query.bind, pure, run]
+  cases h : declOf (st.answer (.names s n)) (if p then .nested else .all) with
+  | none => rfl
+  | some f => exact declOf_head _ _ f h
+
+/-- Binding reads only the lookup set: whether the name was qualified or parenthesized, and the point
+argument-dependent lookup searches from, do not change the entity a name is bound to. -/
+theorem bound_flags (env : Elab.Env) (r : Ref) (q pa : Bool) (pt : Nat) :
+    env.bound { r with qualified := q, paren := pa, point := pt } = env.bound r := rfl
 
 end BindingProps

@@ -185,6 +185,31 @@ struct EnumKey {
   }
 };
 
+enum class NsKeyKind : u8 { Named };
+
+// The key of a named namespace (MODEL.md 3): the namespace-definitions with equal keys define one namespace, the first introducing its name and each later one extending it ([namespace.def.general]/2, [basic.link]/8).
+struct NsKey {
+  NsKeyKind tag;
+  ScopeId scope{};
+  Str name{};
+  // A namespace named `name` of the namespace whose scope is `scope`: the scope its first definition opened, the log's first event for the global namespace ([basic.scope.namespace]/1).
+  static NsKey mkNamed(ScopeId scope, Str name) {
+    NsKey x{};
+    x.tag = NsKeyKind::Named;
+    x.scope = scope;
+    x.name = name;
+    return x;
+  }
+  bool operator==(const NsKey& o) const {
+    if (tag != o.tag) return false;
+    switch (tag) {
+      case NsKeyKind::Named:
+        return scope == o.scope && name == o.name;
+    }
+    return false;
+  }
+};
+
 enum class FunKind : u8 { Free, Method, Ctor, Dtor };
 
 // A function (MODEL.md 3) by its key: a declaration of a function declares the function of the table whose key it has (`Fun.same`: they correspond, [basic.scope.scope]/4, in the same scope, [basic.link]/8), or else a new one; the table only grows.
@@ -193,18 +218,20 @@ struct Fun {
   Str name{};
   Span params{};
   bool cLinkage{};
+  NsId ns{};
   ClassId cls{};
   bool isConst{};
   RefQual refQual{};
   bool isStatic{};
   bool move{};
-  // A function that is not a member, of the global namespace: its name and parameter-type-list ([dcl.fct]/5), and whether its first declaration gives it C language linkage, which makes its name alone its key ([dcl.link]/7).
-  static Fun mkFree(Str name, Span params, bool cLinkage) {
+  // A function that is not a member: its name and parameter-type-list ([dcl.fct]/5), whether its first declaration gives it C language linkage, which makes its name alone its key in every namespace ([dcl.link]/7), and its target scope, the namespace `ns`, none for the global namespace ([basic.link]/8).
+  static Fun mkFree(Str name, Span params, bool cLinkage, NsId ns) {
     Fun x{};
     x.tag = FunKind::Free;
     x.name = name;
     x.params = params;
     x.cLinkage = cLinkage;
+    x.ns = ns;
     return x;
   }
   // A member function of class `cls` other than a constructor or destructor, an assignment operator included: its name, parameter-type-list and object parameter ([basic.scope.scope]/3); `move` for the implicitly declared move assignment operator, whose parameter `X&&` the subset has no type for (its `params` are `[X]`).
@@ -423,6 +450,29 @@ struct Enums {
   void truncate(u32 n) { v.n = n; }
 };
 
+// The table of named namespaces, in the order of the definitions that introduce their names.
+// Its entries are keys compared by equality (Namespaces.declare in Events.lean); it only grows,
+// except that a parse hypothesis that fails drops what it added (`truncate`).
+struct Namespaces {
+  Vec<NsKey> v;
+  u32 size() const { return v.n; }
+  // The entry whose key is `k`, or else a new entry at the end.
+  NsId declare(const NsKey& k) {
+    for (u32 i = 0; i < v.n; i++)
+      if (v[i] == k) return NsId{i};
+    v.push(k);
+    return NsId{v.n - 1};
+  }
+  // The entry whose key is `k`, if there is one, or else NONE: what `declare` gives without adding one.
+  NsId find(const NsKey& k) const {
+    for (u32 i = 0; i < v.n; i++)
+      if (v[i] == k) return NsId{i};
+    return NsId{};
+  }
+  const NsKey& operator[](NsId i) const { return v[i.v]; }
+  void truncate(u32 n) { v.n = n; }
+};
+
 // The table of Fun nodes, indexed by FunId; it only grows, except that a parse hypothesis
 // that fails drops what it added (`truncate`). Lists are ranges of the pools, which never shrink.
 struct FunTable {
@@ -584,6 +634,20 @@ inline void print(FILE* f, const EnumKey& x, const Enums& log, const PrintCx& cx
   }
 }
 
+inline void print(FILE* f, const NsKey& x, const Namespaces& log, const PrintCx& cx) {
+  (void)log;
+  (void)cx;
+  switch (x.tag) {
+    case NsKeyKind::Named:
+      fputs("named", f);
+      fputs(" scope=", f);
+      printId(f, x.scope.v);
+      fputs(" name=", f);
+      printString(f, x.name, cx);
+      return;
+  }
+}
+
 inline void print(FILE* f, const Fun& x, const FunTable& log, const PrintCx& cx) {
   (void)log;
   (void)cx;
@@ -596,6 +660,10 @@ inline void print(FILE* f, const Fun& x, const FunTable& log, const PrintCx& cx)
       printList(f, x.params, [&](u32 i) { printTy(f, log.poolTy[i], cx); });
       fputs(" cLinkage=", f);
       printBool(f, x.cLinkage, cx);
+      if (x.ns.v != NONE) {
+        fputs(" ns=", f);
+        printOption(f, x.ns.v != NONE, [&] { printId(f, x.ns.v); });
+      }
       return;
     case FunKind::Method:
       fputs("method", f);
@@ -669,6 +737,15 @@ inline void print(FILE* f, const VarKey& x, const Vars& log, const PrintCx& cx) 
       fputs(" scope=", f);
       printId(f, x.scope.v);
       return;
+  }
+}
+
+// The table in its text form, one entry a line after its ID (Namespaces.print in Events.lean).
+inline void print(FILE* f, const Namespaces& t, const PrintCx& cx) {
+  for (u32 i = 0; i < t.size(); i++) {
+    fprintf(f, "ns %u ", i);
+    print(f, t.v[i], t, cx);
+    fputc('\n', f);
   }
 }
 

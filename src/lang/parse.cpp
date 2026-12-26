@@ -24,7 +24,7 @@ const char* const kLaterSpecifiers[] = {"volatile", "static",   "extern",   "inl
 // The declarations the subset does not model yet, by the keyword they start with (laterDeclarations).
 struct LaterDecl { const char* kw; const char* what; };
 const LaterDecl kLaterDeclarations[] = {
-    {"namespace", "a namespace definition or namespace alias is not in the reference yet"},
+    {"namespace", "a namespace alias is not in the reference yet"},
     {"template", "a template declaration is not in the reference yet"},
     {"static_assert", "a static_assert-declaration is not in the reference yet"},
     {"asm", "an asm-declaration is not in the reference yet"},
@@ -159,57 +159,126 @@ struct Parser {
   // [basic.scope.scope]/4, /6: a variable, function or enumerator `n` conflicts with a
   // typedef-name `n` declared in the same scope.
   bool notTypedef(Str n) {
+    if (!notNamespace(n)) return false;
     if (inScope(n).typedef_) return fail("the name is declared as a typedef-name in this scope");
     return true;
+  }
+  // [basic.scope.scope]/6: a declaration of `n` other than a namespace-definition corresponds to, and
+  // conflicts with, a namespace-name `n` of the same scope ([namespace.def.general]/2).
+  bool notNamespace(Str n) {
+    if (inScope(n).kind != Found::Namespace) return true;
+    char m[320];
+    snprintf(m, sizeof m, "'%.*s' is declared as a namespace in this scope, a different entity ([basic.scope.scope]/6)", (int)n.n, n.p);
+    return fail(m);
   }
   // Declares `n` as a member of class `cls` with access `acc` ([class.mem.general]/3).
   void declareMember(ClassId cls, Access acc, Str n, bool isType, TypeId ty, bool td = false) {
     lk.declareMember(cls, acc, n, isType ? Kind::type(ty, td) : Kind::nonType());
   }
   bool memberAccessible(ClassId cls, Str n) const { return lk.memberAccessible(cls, n); }
-  // nested-name-specifier ([expr.prim.id.qual]) at `at`: the first name found by a lookup that
-  // considers only types ([basic.lookup.qual]/1), each later one a member type of the class before
-  // it ([class.qual]/1), whose access is checked ([class.access.general]/1). 0 if the tokens do not
-  // start with a type name and `::`; 1 with the type and the position after the last `::`; -1 for
-  // an inaccessible member type (failing if `report`).
-  int nestedName(u32 at, TypeId& t, u32& rest, bool report) {
-    if (!isIdent(at) || !isPunct("::", at + 1)) return 0;
-    if (!typeOnly(ts[at].text, t)) {
-      // [class.member.lookup]/6: an invalid declaration set
-      if (lk.classify(Lookup::TypeOnly, ts[at].text).ambiguous) {
-        if (report) checkAmbiguous(at, true);
-        return -1;
+  // What a nested-name-specifier designates ([expr.prim.id.qual]/4; Nested in Parser.lean): a
+  // namespace, by its scope (the global namespace's for `::`), or a type.
+  struct Nested {
+    bool isNs = false;
+    TypeId ty = 0;
+    lookup::Scope sc{};
+    bool isClass(const Types& t) const { return !isNs && t[ty].kind == TyKind::Class; }
+    ClassId cls(const Types& t) const { return isClass(t) ? t[ty].cls : ClassId{}; }
+  };
+  static Nested nestedNs(lookup::ScopeId id, lookup::NsId ns) {
+    Nested x;
+    x.isNs = true;
+    x.sc = lookup::Scope{id, ns.v == NONE ? Region::Namespace : Region::NamedNs, ClassId{}, false, ns};
+    return x;
+  }
+  static Nested nestedTy(TypeId t) {
+    Nested x;
+    x.ty = t;
+    return x;
+  }
+  // The namespace of a namespace scope, NONE for the global namespace's (nsOf).
+  static lookup::NsId nsOf(const lookup::Scope& sc) { return sc.region == Region::NamedNs ? sc.ns : lookup::NsId{}; }
+  // nested-name-specifier ([expr.prim.id.qual]) at `at`: `::`, which designates the global
+  // namespace (/4), or a first name found by a lookup that considers only namespaces and types
+  // ([basic.lookup.qual.general]/1), each later one a namespace or a type found in the namespace
+  // before it ([namespace.qual]/1) or a member type of the class before it ([class.qual]/1), whose
+  // access is checked ([class.access.general]/1). 0 if the tokens do not start with `::` or a
+  // namespace or type name and `::`; 1 with what it designates and the position after the last
+  // `::`; -1 for an error (failing if `report`).
+  int nestedName(u32 at, Nested& t, u32& rest, bool report) {
+    if (isPunct("::", at) && isIdent(at + 1)) {
+      t = nestedNs(lookup::ScopeId{0}, lookup::NsId{});
+      at += 1;
+    } else {
+      if (!isIdent(at) || !isPunct("::", at + 1)) return 0;
+      Found f = lk.classify(Lookup::Nested, ts[at].text);
+      if (f.kind == Found::Type) {
+        if (f.inaccessible) {
+          if (report) { pos = at; fail("a private or protected member is named"); }
+          return -1;
+        }
+        t = nestedTy(f.ty);
+      } else if (f.kind == Found::Namespace) {
+        t = nestedNs(f.nsScope, f.ns);
+      } else {
+        // [class.member.lookup]/6: an invalid declaration set
+        if (f.ambiguous) {
+          if (report) {
+            pos = at;
+            char buf[256];
+            lookup::ambiguousMessage(buf, sizeof buf, ts[at].text);
+            fail(buf);
+          }
+          return -1;
+        }
+        return 0;
       }
-      return 0;
+      at += 2;
     }
-    if (lk.classify(Lookup::TypeOnly, ts[at].text).inaccessible) {
-      if (report) { pos = at; fail("a private or protected member is named"); }
-      return -1;
-    }
-    at += 2;
-    while (isIdent(at) && isPunct("::", at + 1) && types[t].kind == TyKind::Class) {
-      ClassId c = types[t].cls;
-      Found m = lk.classify(Lookup::Member, ts[at].text, c);
-      if (m.kind != Found::Type) break;
-      TypeId mt = m.ty;
-      if (!memberAccessible(c, ts[at].text)) {
-        if (report) { pos = at; fail("a private or protected member is named"); }
-        return -1;
+    while (isIdent(at) && isPunct("::", at + 1)) {
+      if (t.isNs) {
+        Found m = lk.classify(Lookup::InNsNested, ts[at].text, ClassId{}, t.sc.id);
+        if (m.kind == Found::Type) t = nestedTy(m.ty);
+        else if (m.kind == Found::Namespace) t = nestedNs(m.nsScope, m.ns);
+        else break;
+      } else if (types[t.ty].kind == TyKind::Class) {
+        ClassId c = types[t.ty].cls;
+        Found m = lk.classify(Lookup::Member, ts[at].text, c);
+        if (m.kind != Found::Type) break;
+        TypeId mt = m.ty;
+        if (!memberAccessible(c, ts[at].text)) {
+          if (report) { pos = at; fail("a private or protected member is named"); }
+          return -1;
+        }
+        t = nestedTy(mt);
+      } else {
+        break;
       }
-      t = mt;
       at += 2;
     }
     rest = at;
     return 1;
   }
-  // A qualified name of a type, `C::...::n` ([dcl.type.simple]): as `nestedName`, with the type,
-  // whether it is a typedef-name, and the position after it.
+  // Whether the tokens at `at` start a nested-name-specifier: `::` and an identifier, or an
+  // identifier and `::`.
+  bool startsNested(u32 at) const { return (isPunct("::", at) && isIdent(at + 1)) || (isIdent(at) && isPunct("::", at + 1)); }
+  // A qualified name of a type, `C::...::n` or `N::...::n` ([dcl.type.simple]): as `nestedName`,
+  // with the type, whether it is a typedef-name, and the position after it.
   int qualifiedType(u32 at, TypeId& t, bool& td, u32& rest, bool report) {
-    TypeId cls;
-    int r = nestedName(at, cls, rest, report);
+    Nested q;
+    int r = nestedName(at, q, rest, report);
     if (r <= 0) return r;
-    if (types[cls].kind != TyKind::Class || !isIdent(rest)) return 0;
-    ClassId c = types[cls].cls;
+    if (!isIdent(rest)) return 0;
+    if (q.isNs) {
+      Found m = lk.classify(Lookup::InNs, ts[rest].text, ClassId{}, q.sc.id);
+      if (m.kind != Found::Type) return 0;
+      t = m.ty;
+      td = m.typedef_;
+      rest++;
+      return 1;
+    }
+    if (types[q.ty].kind != TyKind::Class) return 0;
+    ClassId c = types[q.ty].cls;
     Found m = lk.classify(Lookup::Member, ts[rest].text, c);
     if (m.kind != Found::Type) return 0;
     t = m.ty;
@@ -242,9 +311,19 @@ struct Parser {
     if (typeKeyword(at) || isKw("const", at) || isKw("enum", at) || isKw("struct", at) || isKw("class", at) ||
         isKw("union", at) || laterSpecifier(at))
       return true;
+    if (isPunct("::", at) && isIdent(at + 1)) {
+      // `::N::n` starts a type when it names one
+      bool saved = lk.any, td;
+      lk.any = true;
+      TypeId t;
+      u32 rest;
+      int r = qualifiedType(at, t, td, rest, false);
+      lk.any = saved;
+      return r == 1;
+    }
     if (at >= ts.n || ts[at].kind != TokKind::Ident) return false;
     if (isPunct("::", at + 1)) {
-      // `C::n` starts a type when it names a member type; otherwise it is a qualified-id
+      // `C::n` and `N::n` start a type when they name one; otherwise it is a qualified-id
       bool saved = lk.any, td;
       lk.any = true;
       TypeId t;
@@ -313,12 +392,12 @@ struct Parser {
       // the name in an elaborated-type-specifier: type-only lookup ([basic.lookup.elab]/1), or a
       // qualified name; a typedef-name there is ill-formed ([dcl.type.elab]/6)
       auto elabName = [&](u32 at, u32& after) -> int {
-        if (isPunct("::", at + 1)) return qualifiedType(at, ty, td, after, true);
+        if (startsNested(at)) return qualifiedType(at, ty, td, after, true);
         after = at + 1;
         if (!checkFound(at, true)) return -1;
         return typeOnly(ts[at].text, ty, &td) ? 1 : 0;
       };
-      if (isKw("enum") && isIdent(pos + 1)) {
+      if (isKw("enum") && (isIdent(pos + 1) || (isPunct("::", pos + 1) && isIdent(pos + 2)))) {
         u32 after;
         int r = elabName(pos + 1, after);
         if (r < 0) { good = false; break; }
@@ -335,7 +414,7 @@ struct Parser {
         // elaborated-type-specifier: the class-key agrees in kind with a class ([dcl.type.elab]/7):
         // `union` for a union, `struct` or `class` for another class
         bool unionKey = isKw("union");
-        if (!isIdent(pos + 1)) {
+        if (!isIdent(pos + 1) && !(isPunct("::", pos + 1) && isIdent(pos + 2))) {
           good = fail("a class defined other than at the start of a declaration is not in the reference yet");
           break;
         }
@@ -364,7 +443,7 @@ struct Parser {
       } else if (isKw("enum")) {
         good = fail("an enumeration defined other than at the start of a declaration is not in the reference yet");
         break;
-      } else if (isIdent(pos) && isPunct("::", pos + 1)) {
+      } else if (startsNested(pos)) {
         // a qualified type name, [dcl.type.simple]; otherwise the declarator-id of a member
         if (ks.n > 0 || named) break;
         u32 after;
@@ -411,13 +490,13 @@ struct Parser {
   // ptr-operator sequence: `*` with optional `const` ([dcl.ptr]) and `&` ([dcl.ref]).
   void ptrOps(bool& c, TypeId& t) {
     for (;;) {
-      TypeId cls;
+      Nested cls;
       u32 rest;
       // [dcl.mptr]/2: nested-name-specifier `*`, where it designates a class (an inaccessible
       // member type in it leaves the tokens to fail as a declarator)
-      if (nestedName(pos, cls, rest, false) == 1 && types[cls].kind == TyKind::Class && isPunct("*", rest)) {
+      if (nestedName(pos, cls, rest, false) == 1 && cls.isClass(types) && isPunct("*", rest)) {
         pos = rest + 1;
-        t = types.memPtr(types[cls].cls, c, t);
+        t = types.memPtr(cls.cls(types), c, t);
         c = false;
         if (isKw("const")) { c = true; pos++; }
         continue;
@@ -494,30 +573,25 @@ struct Parser {
       case TokKind::Bool: r = mk(EKind::Bool, ln); ast.exprs[r].boolean = t.boolean; pos++; return true;
       case TokKind::Nullptr: r = mk(EKind::Nullptr, ln); pos++; return true;
       case TokKind::Ident:
-        if (isPunct("::", pos + 1)) {
-          // a qualified-id: a nested-name-specifier and the name of a member of the class, or of
-          // an enumerator of the enumeration, it designates ([expr.prim.id.qual])
-          TypeId q;
-          u32 rest;
-          int k = nestedName(pos, q, rest, true);
-          if (k < 0) return false;
-          if (k == 0) return fail("the name before '::' is not a class or an enumeration");
-          if (!isIdent(rest) || (types[q].kind != TyKind::Class && types[q].kind != TyKind::Enum)) {
-            pos = rest;
-            return fail("expected a member name after '::'");
+        if (isPunct("::", pos + 1)) return qualifiedId(r, ln);
+        {
+          if (!checkAmbiguous(pos)) return false;
+          Found f = lk.classify(Lookup::Unqual, t.text);
+          // [basic.lookup.qual.general]/1: a namespace-name is followed by `::`
+          if (f.kind == Found::Namespace) {
+            char m[300];
+            snprintf(m, sizeof m, "the namespace '%.*s' is not an expression", (int)t.text.n, t.text.p);
+            return fail(m);
           }
-          r = mk(types[q].kind == TyKind::Class ? EKind::MemberName : EKind::Qual, ln);
-          ast.exprs[r].ty = q;
-          ast.exprs[r].member = ts[rest].text;
-          pos = rest + 1;
+          r = mk(EKind::Ident, ln);
+          ast.exprs[r].op = t.text;
+          ast.exprs[r].ref = refOf(f, t.text);
+          // the point where the name appears, from which argument-dependent lookup searches
+          // ([basic.lookup.argdep]/4)
+          ast.refs[ast.exprs[r].ref].point = lk.next();
+          pos++;
           return true;
         }
-        if (!checkAmbiguous(pos)) return false;
-        r = mk(EKind::Ident, ln);
-        ast.exprs[r].op = t.text;
-        ast.exprs[r].ref = lookupRef(t.text);
-        pos++;
-        return true;
       case TokKind::Keyword:
         if (t.text == Str("this")) {   // [expr.prim.this]
           r = mk(EKind::This, ln);
@@ -534,11 +608,58 @@ struct Parser {
       pos++;
       if (!expression(r) || !expect(")")) return false;
       if (ast.exprs[r].kind == EKind::MemberName) ast.exprs[r].boolean = true;
+      // [basic.lookup.argdep]/1: a parenthesized name is not the unqualified-id of a call
+      if (ast.exprs[r].kind == EKind::Ident && ast.exprs[r].ref != NONE) ast.refs[ast.exprs[r].ref].paren = true;
       return true;
     }
     if (isPunct("[") && startsLambda(pos)) return fail("a lambda-expression is not in the reference yet");  // [expr.prim.lambda]
+    if (isPunct("::") && isIdent(pos + 1)) return qualifiedId(r, ts[pos].line);
     if (isPunct("::")) return fail("a name qualified by '::' alone is not in the reference yet");
     return fail("expected an expression");
+  }
+  // A qualified-id: a nested-name-specifier and the name of a member of the class, or of an
+  // enumerator of the enumeration, it designates, or of the namespace ([expr.prim.id.qual]).
+  bool qualifiedId(u32& r, u32 ln) {
+    Nested q;
+    u32 rest;
+    int k = nestedName(pos, q, rest, true);
+    if (k < 0) return false;
+    if (k == 0) return fail("the name before '::' is not a class or an enumeration");
+    if (q.isNs && isIdent(rest)) {
+      // a name of a namespace, found by qualified lookup in it ([namespace.qual]/1); finding nothing
+      // is ill-formed ([basic.lookup.general]/1)
+      Str m = ts[rest].text;
+      char msg[320];
+      pos = rest;
+      if (isPunct("::", rest + 1)) {
+        snprintf(msg, sizeof msg, "'%.*s' is not a namespace, a class or an enumeration ([basic.lookup.qual.general]/1)", (int)m.n, m.p);
+        return fail(msg);
+      }
+      Found f = lk.classify(Lookup::InNs, m, ClassId{}, q.sc.id);
+      if (f.kind == Found::None) {
+        snprintf(msg, sizeof msg, "no member named '%.*s' is declared in the namespace before this point ([namespace.qual]/1)", (int)m.n, m.p);
+        return fail(msg);
+      }
+      if (f.kind == Found::Namespace) {
+        snprintf(msg, sizeof msg, "the namespace '%.*s' is not an expression", (int)m.n, m.p);
+        return fail(msg);
+      }
+      r = mk(EKind::Ident, ln);
+      ast.exprs[r].op = m;
+      ast.exprs[r].ref = refOf(f, m);
+      ast.refs[ast.exprs[r].ref].qualified = true;
+      pos = rest + 1;
+      return true;
+    }
+    if (q.isNs || !isIdent(rest) || (types[q.ty].kind != TyKind::Class && types[q.ty].kind != TyKind::Enum)) {
+      pos = rest;
+      return fail("expected a member name after '::'");
+    }
+    r = mk(types[q.ty].kind == TyKind::Class ? EKind::MemberName : EKind::Qual, ln);
+    ast.exprs[r].ty = q.ty;
+    ast.exprs[r].member = ts[rest].text;
+    pos = rest + 1;
+    return true;
   }
   // Whether the tokens at `at`, a `[`, begin a lambda-expression ([expr.prim.lambda.general]/1):
   // after the lambda-introducer comes what can follow one. Mirrors startsLambda in Parser.lean.
@@ -598,15 +719,15 @@ struct Parser {
       } else if ((isPunct(".") || isPunct("->")) && isIdent(pos + 1) && isPunct("::", pos + 2)) {
         // class member access by a qualified-id, [expr.ref]: [I] the nested-name-specifier's first
         // name is found by the lookup that finds it outside the member access
-        TypeId c;
+        Nested c;
         u32 rest;
         int k = nestedName(pos + 1, c, rest, true);
         if (k < 0) return false;
-        if (k == 0 || types[c].kind != TyKind::Class || !isIdent(rest)) return fail("this member access is not in the reference yet");
+        if (k == 0 || !c.isClass(types) || !isIdent(rest)) return fail("this member access is not in the reference yet");
         u32 r = mk(EKind::MemberQ, ln);
         ast.exprs[r].a = e;
         ast.exprs[r].boolean = isPunct("->");
-        ast.exprs[r].ty = c;
+        ast.exprs[r].ty = c.ty;
         ast.exprs[r].member = ts[rest].text;
         pos = rest + 1;
         e = r;
@@ -1294,6 +1415,7 @@ struct Parser {
   bool startsClassDef() const {
     if (!isKw("struct") && !isKw("class") && !isKw("union")) return false;
     u32 at = pos + 1;
+    if (isPunct("::", at) && isIdent(at + 1) && isPunct("::", at + 2)) at++;
     if (isIdent(at) && isPunct("::", at + 1)) {
       while (isIdent(at) && isPunct("::", at + 1)) at += 2;
       if (!isIdent(at)) return false;
@@ -1316,6 +1438,7 @@ struct Parser {
   bool classFwd(Str& name, ClassId& id) {
     name = ts[pos + 1].text;
     bool isUnion = isKw("union");
+    if (!notNamespace(name)) return false;
     // [basic.link]/8, /11: an enumeration of its key is the same entity, a type of another kind
     if (lk.enumHasKey(lookup::State::toEnum(lk.keyHere(name))))
       return fail("the name is declared as an enumeration in this scope, a type of another kind");
@@ -1377,7 +1500,7 @@ struct Parser {
     else if (isKw("virtual")) return fail("duplicate 'virtual' in a base-specifier");
     if (isKw("virtual")) return fail("duplicate 'virtual' in a base-specifier");
     TypeId t;
-    if (isIdent(pos) && isPunct("::", pos + 1)) {
+    if (startsNested(pos)) {
       bool td;
       u32 rest;
       int r = qualifiedType(pos, t, td, rest, true);
@@ -1424,6 +1547,7 @@ struct Parser {
   bool aliasDecl(ClassId cid = ClassId{}, Access acc = Access::Public, Str cls = Str()) {
     auto one = [&](Str n, bool c, TypeId t) -> bool {
       if (c && types[t].kind != TyKind::Array) return fail("a type alias of a const-qualified type is not in the reference yet");
+      if (!notNamespace(n)) return false;
       Found at = inScope(n);
       if (at.kind != Found::None) {
         if (at.kind != Found::Type) return fail("redeclaration of a name as a type alias");
@@ -1578,7 +1702,7 @@ struct Parser {
   bool ctorBody(MethodDef& m) {
     lookup::Mark mark = lk.mark();
     // the ctor-initializer is in the function parameter scope ([basic.scope.param]/1)
-    lk.reenter(lookup::Scope{lookup::ScopeId{m.paramScope}, Region::Param, ClassId{}, false});
+    lk.reenter(lookup::Scope{lookup::ScopeId{m.paramScope}, Region::Param, ClassId{}, false, lookup::NsId{}});
     Vec<MemInit> mis;
     bool good = true;
     while (good && (isPunct(":") || isPunct(","))) {
@@ -1820,6 +1944,10 @@ struct Parser {
         continue;
       }
       if (isKw("using")) return fail("this using-declaration is not in the reference yet");
+      // [class.mem.general]/1: a member-declaration is not a namespace-definition, which inhabits a
+      // namespace scope ([namespace.def.general]/1), nor a namespace-alias-definition
+      if (isKw("namespace"))
+        return fail("a namespace-definition or namespace alias in a class, whose scope is not a namespace scope ([namespace.def.general]/1, [class.mem.general]/1)");
       if (laterDeclaration()) return false;
       if (startsClassDef() && isClassFwd()) {
         // a nested class declared, to be defined later in the class or outside it ([class.nest]/2)
@@ -2106,23 +2234,59 @@ struct Parser {
     pos++;
     d.name = Str("", 0);
     ClassId qualOuter;
-    if (isIdent(pos) && isPunct("::", pos + 1)) {
+    // a class-head-name qualified by a namespace: its scope ([class.pre]/3)
+    bool qualNs = false;
+    lookup::Scope qualSc{};
+    if (startsNested(pos)) {
       if (encCls.v != NONE) return fail("a class-specifier with a nested-name-specifier in a class");   // [class.pre]/3
       bool saved = lk.any;
       lk.any = true;
-      TypeId o;
+      Nested o;
       u32 rest;
       int r = nestedName(pos, o, rest, false);
       lk.any = saved;
-      if (r != 1 || types[o].kind != TyKind::Class || !isIdent(rest)) return fail("expected a class name");
-      Found m = lk.classify(Lookup::Own, ts[rest].text, types[o].cls);
-      if (m.kind != Found::Type || m.injected || types[m.ty].kind != TyKind::Class)
-        return fail("no class of that name is declared in the class the nested-name-specifier designates");
-      if (m.typedef_) return fail("the name is a typedef-name");   // [dcl.typedef]/3
-      qualOuter = types[o].cls;
-      d.id = types[m.ty].cls;
-      d.name = ts[rest].text;
-      pos = rest + 1;
+      if (r == 1 && o.isNs && isIdent(rest)) {
+        Str n = ts[rest].text;
+        char m[320];
+        // [class.pre]/3: the class of that name declared in the namespace, by a declaration that
+        // inhabits a scope that contains it ([expr.prim.id.qual]/3)
+        if (!lk.encloses(o.sc.id)) {
+          snprintf(m, sizeof m, "the class '%.*s' is defined in a scope that does not contain it ([expr.prim.id.qual]/3)", (int)n.n, n.p);
+          return fail(m);
+        }
+        Found f = lk.classify(Lookup::InNs, n, ClassId{}, o.sc.id);
+        if (f.kind != Found::Type || types[f.ty].kind != TyKind::Class) {
+          snprintf(m, sizeof m, "no class '%.*s' is declared in the namespace the nested-name-specifier designates ([class.pre]/3)", (int)n.n, n.p);
+          return fail(m);
+        }
+        if (f.typedef_) {
+          snprintf(m, sizeof m, "'%.*s' is a typedef-name", (int)n.n, n.p);
+          return fail(m);   // [dcl.typedef]/3
+        }
+        qualNs = true;
+        qualSc = o.sc;
+        d.id = types[f.ty].cls;
+        d.name = n;
+        pos = rest + 1;
+      } else {
+        if (r != 1 || !o.isClass(types) || !isIdent(rest)) return fail("expected a class name");
+        // [expr.prim.id.qual]/3: a declaration that uses a declarative nested-name-specifier inhabits a
+        // scope that contains the entity it redeclares
+        if (notEnclosing(o.cls(types))) {
+          Str n = ts[rest].text;
+          char m[320];
+          snprintf(m, sizeof m, "the class '%.*s' is defined in a scope that does not contain it ([expr.prim.id.qual]/3)", (int)n.n, n.p);
+          return fail(m);
+        }
+        Found m = lk.classify(Lookup::Own, ts[rest].text, o.cls(types));
+        if (m.kind != Found::Type || m.injected || types[m.ty].kind != TyKind::Class)
+          return fail("no class of that name is declared in the class the nested-name-specifier designates");
+        if (m.typedef_) return fail("the name is a typedef-name");   // [dcl.typedef]/3
+        qualOuter = o.cls(types);
+        d.id = types[m.ty].cls;
+        d.name = ts[rest].text;
+        pos = rest + 1;
+      }
     } else if (isIdent(pos)) {
       d.name = ts[pos++].text;
     }
@@ -2135,14 +2299,16 @@ struct Parser {
     // or of the scope it inhabits ([class.pre]/3, [basic.scope.scope]/2); which class it is, lookup
     // also says, and the two must agree (keyedClass)
     ClassKey key = qualOuter.v != NONE ? ClassKey::mkMember(qualOuter, d.name)
+                   : qualNs            ? ClassKey::mkNamed(qualSc.id, d.name)
                    : encCls.v == NONE  ? lk.keyHere(d.name)
                    : d.name.n == 0     ? ClassKey::mkUnnamed(EventId{lk.next()})
                                        : ClassKey::mkMember(encCls, d.name);
-    if (qualOuter.v != NONE) {
+    if (qualOuter.v != NONE || qualNs) {
       if (!keyedClass(key, d.id)) return false;
     } else if (d.name.n == 0) {
       d.id = lk.declareClassKey(key);
     } else {
+      if (!notNamespace(d.name)) return false;
       // [basic.link]/8, /11: an enumeration of its key is the same entity, a type of another kind
       if (lk.enumHasKey(lookup::State::toEnum(key)))
         return fail("the name is declared as an enumeration in this scope, a type of another kind");
@@ -2169,6 +2335,8 @@ struct Parser {
     // class ([class.access.general]/5), is in it
     lookup::Mark mark = lk.mark();
     if (qualOuter.v != NONE) lk.inClass(qualOuter);
+    // [basic.scope.namespace]/1: after the class-head-name, in the scope of the namespace
+    if (qualNs) lk.inNamespace(qualSc.id);
     if (isPunct(":")) {
       if (!baseClause(d.isClass, d)) { lk.after(mark); return false; }
       if (d.isUnion) { lk.after(mark); return fail("a union has no base classes"); }   // [class.union.general]/4
@@ -2179,7 +2347,7 @@ struct Parser {
           if (d.bases[j] == d.bases[i]) { lk.after(mark); return fail("a class is a direct base class more than once"); }   // [class.mi]/3
       }
     }
-    if (qualOuter.v != NONE && d.isUnion != lk.isUnion(d.id)) { lk.after(mark); return fail("the class-key does not agree with the class"); }
+    if ((qualOuter.v != NONE || qualNs) && d.isUnion != lk.isUnion(d.id)) { lk.after(mark); return fail("the class-key does not agree with the class"); }
     if (!expect("{")) { lk.after(mark); return false; }
     // its definition begins: its base class, `final`, and its injected-class-name ([class.pre]/2);
     // the members of the base classes are found in its scope after its own ([class.member.lookup]/4)
@@ -2279,8 +2447,8 @@ struct Parser {
         r = mkStmt(SKind::ClassFwd, ln);
         return true;
       }
-      if (isIdent(pos + 1) && isPunct("::", pos + 2))
-        return fail("a class-specifier with a nested-name-specifier in a block scope is not in the reference yet");
+      if ((isIdent(pos + 1) && isPunct("::", pos + 2)) || (isPunct("::", pos + 1) && isIdent(pos + 2)))
+        return fail("a class-specifier with a nested-name-specifier in a block scope, which contains no member of a class or namespace ([expr.prim.id.qual]/3)");
       // a simple-declaration whose decl-specifier-seq is a class-specifier; its default member
       // initializers and member function bodies are parsed once it is complete
       u32 d, pend;
@@ -2387,7 +2555,13 @@ struct Parser {
       bool c;
       TypeId b;
       u32 from, n;
-      if (declSpecs(c, b) && initDeclarators(c, b, false, Str(), false, 0, false, from, n)) {
+      int fn = 0;
+      if (declSpecs(c, b)) {
+        // [dcl.meaning.general]/3: a function declaration at block scope
+        fn = blockFunDecl(c, b, ln, r);
+        if (fn == 1) return true;
+      }
+      if (fn == 0 && diag.ok && initDeclarators(c, b, false, Str(), false, 0, false, from, n)) {
         r = mkStmt(SKind::Decl, ln);
         ast.stmts[r].declsFrom = from;
         ast.stmts[r].declsN = n;
@@ -2418,6 +2592,49 @@ struct Parser {
     r = mkStmt(SKind::Expr, ln);
     ast.stmts[r].e = e;
     return true;
+  }
+
+  // [dcl.meaning.general]/3: a function declaration at block scope, after its decl-specifiers, whose
+  // name is bound in the block scope and whose target scope is the innermost enclosing namespace
+  // scope: 1 when parsed, -1 when it fails, 0 (the tokens left as they were) when the declaration
+  // is not one. Mirrors the `funDecl` case of simple in Parser.lean.
+  int blockFunDecl(bool c, TypeId b, u32 ln, u32& r) {
+    u32 save = pos;
+    Diag saved = diag;
+    lookup::NsId ns = nsOf(lk.innermostNs());
+    Str name;
+    bool dc, unknown = false;
+    TypeId t;
+    bool ok = declarator(c, b, name, dc, t, unknown);
+    if (!ok || unknown || !isPunct("(") || !(isPunct(")", pos + 1) || isPunct("...", pos + 1) || startsType(pos + 1))) {
+      pos = save;
+      diag = saved;
+      return 0;
+    }
+    u32 at = pos;
+    if (!notTypedef(name)) return -1;
+    pos++;
+    FunDef f{};
+    f.line = ln;
+    f.ret = t;
+    f.name = name;
+    f.member = ClassId{};
+    if (!params(f.paramsFrom, f.paramsN, true) || !funTail()) return -1;
+    for (u32 i = 0; i < f.paramsN; i++)
+      if (ast.params[f.paramsFrom + i].dflt != NONE) {
+        pos = at;
+        return fail("a default argument in a function declaration at block scope is not in the reference yet") ? 1 : -1;
+      }
+    if (isPunct("{")) return fail("a function definition at block scope ([dcl.fct.def.general]/2)") ? 1 : -1;
+    if (isPunct(",")) return fail("a declaration of a function with other declarators is not in the reference yet") ? 1 : -1;
+    if (!expect(";")) return -1;
+    f.prior = priorRef(name);
+    f.id = declareId(name);
+    f.ns = ns;
+    ast.funs.push(f);
+    r = mkStmt(SKind::FunDecl, ln);
+    ast.stmts[r].e = ast.funs.n - 1;
+    return 1;
   }
 
   // The statements of a compound-statement, after its `{` ([stmt.block]).
@@ -2487,6 +2704,10 @@ struct Parser {
 
   bool statementBody(u32& r) {
     u32 ln = line();
+    // [namespace.def.general]/1: a namespace-definition inhabits a namespace scope; a namespace alias
+    // is a block-declaration ([dcl.pre]/1)
+    if (isKw("namespace") && !(isIdent(pos + 1) && isPunct("=", pos + 2)))
+      return fail("a namespace-definition in a block scope, not a namespace scope ([namespace.def.general]/1)");
     if (laterDeclaration()) return false;
     if (isPunct("{")) {
       pos++;
@@ -2747,7 +2968,7 @@ struct Parser {
   // `scope` entered again, whose declarations also conflict with the parameters'
   // ([basic.scope.block]/2); bodyScope in Parser.lean.
   void bodyScope(u32 scope) {
-    lk.reenter(lookup::Scope{lookup::ScopeId{scope}, Region::Param, ClassId{}, false});
+    lk.reenter(lookup::Scope{lookup::ScopeId{scope}, Region::Param, ClassId{}, false, lookup::NsId{}});
     lk.enterGuarded();
   }
 
@@ -2771,26 +2992,104 @@ struct Parser {
     return true;
   }
 
+  // [expr.prim.id.qual]/3: a declaration with a declarative nested-name-specifier inhabits a scope
+  // that contains the entity it redeclares: the namespace of a class's members.
+  static constexpr const char* kEnclosingMsg = "the member is redeclared in a scope that does not contain it ([expr.prim.id.qual]/3)";
+  bool notEnclosing(ClassId id) const {
+    lookup::ScopeId sc = lk.classNsScope(id);
+    return sc.v != NONE && !lk.encloses(sc);
+  }
+
   // The semantic analysis each top-level declaration goes to once parsed, if any.
   DeclSink* sink = nullptr;
   // Hands the declarations parsed since the last call to the sink.
   bool declBoundary() { return !sink || sink->decls(lk); }
 
+  // named-namespace-definition and nested-namespace-definition after `namespace`, up to and
+  // including `{` ([namespace.def.general]): enters the scope of the namespace whose body follows.
+  // The identifier is looked up in the scope of the namespace in which the definition appears: a
+  // namespace-definition found makes the definition extend that namespace, whose scope it enters
+  // again; nothing found introduces the name there (/2); anything else is another entity of the
+  // name in that scope ([basic.scope.scope]/6). `namespace A::B { }` is
+  // `namespace A { namespace B { } }` (/9). Mirrors namespaceDef in Parser.lean.
+  bool namespaceDef(u32 fuel) {
+    if (fuel == 0) return fail("namespaces nested too deeply");
+    if (isIdent(pos) && isPunct("=", pos + 1)) return fail("a namespace alias is not in the reference yet");
+    if (isPunct("{")) return fail("an unnamed namespace is not in the reference yet");
+    if (isPunct("[") && isPunct("[", pos + 1))
+      return fail("an attribute-specifier-seq in a namespace-definition is not in the reference yet");
+    if (isKw("inline")) return fail("an inline namespace is not in the reference yet");
+    if (!isIdent(pos)) return fail("expected the name of a namespace");
+    Str n = ts[pos].text;
+    // [namespace.std]/1: namespace std is the library's, which the subset does not provide
+    if (n == Str("std") && lk.innermost().id.v == 0)
+      return fail("a namespace-definition of std is not in the reference yet: std is the library's namespace ([namespace.std]/1)");
+    Found f = lk.classify(Lookup::Innermost, n);
+    if (f.kind == Found::Namespace) {
+      // the key gives the namespace lookup found (MODEL.md 3)
+      if (lk.namespaces.find(lookup::NsKey::mkNamed(lk.innermost().id, n)) != f.ns) {
+        char m[128];
+        snprintf(m, sizeof m, "internal: lookup finds namespace %u where its key gives another", f.ns.v);
+        return fail(m);
+      }
+      lk.reenter(lookup::Scope{f.nsScope, Region::NamedNs, ClassId{}, false, f.ns});
+    } else if (f.kind == Found::None) {
+      lk.introduceNamespace(n);
+    } else {
+      char m[320];
+      snprintf(m, sizeof m, "'%.*s' is declared in this scope as other than a namespace, a different entity ([basic.scope.scope]/6)", (int)n.n, n.p);
+      return fail(m);
+    }
+    pos++;
+    if (isPunct("{")) {
+      pos++;
+      return true;
+    }
+    if (isPunct("::")) {
+      pos++;
+      return namespaceDef(fuel - 1);
+    }
+    return fail("expected '{'");
+  }
+
+  // What a `}` at namespace scope closes: the braced declaration-seq of a linkage-specification
+  // ([dcl.link]/2), or a namespace-body ([namespace.def.general]), entered from the context `outer`
+  // (Brace in Parser.lean).
+  struct Brace {
+    bool linkage;
+    lookup::Mark outer;
+  };
+  Vec<Brace> braces;
+  bool inLinkage() const {
+    for (u32 i = 0; i < braces.n; i++)
+      if (braces[i].linkage) return true;
+    return false;
+  }
+
   bool translationUnit() {
-    u32 inC = 0;
-    // each iteration parses one declaration (or opens or closes a linkage-specification); the
-    // declarations it adds are analyzed before the next one is parsed
+    // each iteration parses one declaration (or opens or closes a linkage-specification or a
+    // namespace-body); the declarations it adds are analyzed before the next one is parsed
     while (declBoundary() && pos < ts.n) {
       u32 ln = line();
       bool c, dc, unknown = false;
       TypeId b;
       Str name;
       TypeId t;
+      bool inC = inLinkage();
       // linkage-specification, [dcl.link]: `extern "C"` before a declaration or a braced group
       if (isPunct("}")) {
-        if (inC == 0) return fail("unexpected '}'");
-        inC--;
+        if (braces.n == 0) return fail("unexpected '}'");
+        Brace br = braces[--braces.n];
+        // the namespace-body ends: the scopes of the definition's own scope again
+        if (!br.linkage) lk.after(br.outer);
         pos++;
+        continue;
+      }
+      if (isKw("namespace")) {
+        lookup::Mark outer = lk.mark();
+        pos++;
+        if (!namespaceDef(1000)) return false;
+        braces.push(Brace{false, outer});
         continue;
       }
       if (isKw("extern") && pos + 1 < ts.n && ts[pos + 1].kind == TokKind::String) {
@@ -2800,7 +3099,7 @@ struct Parser {
         pos += 2;
         if (isPunct("{")) {
           pos++;
-          inC++;
+          braces.push(Brace{true, lk.mark()});
           continue;
         }
         FunDef f{};
@@ -2810,9 +3109,20 @@ struct Parser {
         f.name = name;
         f.cLinkage = true;
         f.member = ClassId{};
-        if (!notTypedef(name) || !params(f.paramsFrom, f.paramsN, true) || !funTail() || !expect(";")) return false;
+        u32 psc;
+        if (!notTypedef(name) || !params(f.paramsFrom, f.paramsN, true, &psc) || !funTail()) return false;
         f.prior = priorRef(name);
         f.id = declareId(name);
+        f.ns = nsOf(lk.innermostNs());
+        f.nsScope = lk.innermostNs().id.v;
+        if (isPunct("{")) {
+          // [dcl.link]/2: the declaration of a linkage-specification is a function definition too
+          pos++;
+          if (!body(psc, f.bodyFrom, f.bodyN)) return false;
+          f.hasBody = true;
+        } else if (!expect(";")) {
+          return false;
+        }
         ast.funs.push(f);
         ast.top.push(TopDecl{true, ln, ast.funs.n - 1, 0, 0});
         continue;
@@ -2877,15 +3187,16 @@ struct Parser {
       {
         // the declarator-id of a constructor or destructor defined outside its class: a
         // nested-name-specifier and the class's injected-class-name ([class.mfct]/2, [class.qual]/2)
-        TypeId cls;
+        Nested cls;
         u32 rest;
         bool saved = lk.any;
         lk.any = true;
         int r = nestedName(pos, cls, rest, false);
         lk.any = saved;
-        ClassId id = r == 1 && types[cls].kind == TyKind::Class ? types[cls].cls : ClassId{};
+        ClassId id = r == 1 ? cls.cls(types) : ClassId{};
         if (id.v != NONE && isPunct("~", rest) && isIdent(rest + 1) && isPunct("(", rest + 2) && isPunct(")", rest + 3) &&
             lk.classify(Lookup::Own, ts[rest + 1].text, id).injected) {
+          if (notEnclosing(id)) return fail(kEnclosingMsg);
           // a destructor defined outside its class ([class.mfct]/2)
           FunDef f{};
           f.line = ln;
@@ -2907,6 +3218,7 @@ struct Parser {
           continue;
         }
         if (id.v != NONE && isIdent(rest) && isPunct("(", rest + 1) && lk.classify(Lookup::Own, ts[rest].text, id).injected) {
+          if (notEnclosing(id)) return fail(kEnclosingMsg);
           // a constructor defined outside its class ([class.mfct]/2), without a return type
           FunDef f{};
           f.line = ln;
@@ -2948,12 +3260,61 @@ struct Parser {
       if (!declSpecs(c, b)) { lk.any = false; return false; }
       u32 afterSpecs = pos;
       bool qc = c;
-      TypeId qt = b, cls;
+      TypeId qt = b;
+      Nested cls;
       ptrOps(qc, qt);
       u32 qpos = pos, rest;
       int qr = nestedName(pos, cls, rest, false);
       lk.any = false;
-      ClassId member = qr == 1 && types[cls].kind == TyKind::Class ? types[cls].cls : ClassId{};
+      ClassId member = qr == 1 ? cls.cls(types) : ClassId{};
+      if (member.v != NONE && notEnclosing(member)) return fail(kEnclosingMsg);
+      if (qr == 1 && cls.isNs) {
+        // a declarator-id `N::name` redeclares a member of namespace N outside it ([dcl.meaning.general]/3)
+        if (!isIdent(rest)) {
+          pos = rest;
+          return fail("expected the name of a member of the namespace");
+        }
+        if (!lk.encloses(cls.sc.id))
+          return fail("the declaration is in a scope that does not contain the namespace its qualified name nominates ([expr.prim.id.qual]/3)");
+        Str m = ts[rest].text;
+        // [dcl.meaning.general]/3: the terminal name is not looked up; the declarator corresponds to
+        // declarations nominable in the namespace, which semantic analysis finds by the function's key
+        Found prior = lk.classify(Lookup::InNs, m, ClassId{}, cls.sc.id);
+        pos = rest + 1;
+        if (!isPunct("(")) {
+          // a variable of the subset's namespace scope is declared by its definition (an extern
+          // declaration is not in the reference yet), so a definition by a qualified name redeclares
+          // no variable that is not defined
+          char msg[400];
+          snprintf(msg, sizeof msg,
+                   "the definition of '%.*s' by a qualified name redeclares no declaration of a variable that is not a definition in the namespace ([dcl.meaning.general]/3, [basic.def.odr]/1)",
+                   (int)m.n, m.p);
+          return fail(msg);
+        }
+        pos++;
+        // [basic.scope.namespace]/1: after the declarator-id, in the scope of the namespace
+        lookup::Mark mark = lk.mark();
+        lk.inNamespace(cls.sc.id);
+        FunDef f{};
+        f.line = ln;
+        f.ret = qt;
+        f.name = m;
+        f.member = ClassId{};
+        f.cLinkage = inC;
+        u32 psc;
+        if (!params(f.paramsFrom, f.paramsN, true, &psc) || !funTail()) return false;
+        if (isPunct(";")) return fail("a redeclaration by a qualified name that is not a definition is not in the reference yet");
+        if (!expect("{") || !body(psc, f.bodyFrom, f.bodyN)) return false;
+        lk.after(mark);
+        f.hasBody = true;
+        f.prior = refOf(prior, m);
+        f.ns = nsOf(cls.sc);
+        f.nsScope = cls.sc.id.v;
+        f.qualified = true;
+        ast.funs.push(f);
+        ast.top.push(TopDecl{true, ln, ast.funs.n - 1, 0, 0});
+        continue;
+      }
       {
         lookup::Mark mark = lk.mark();
         if (member.v != NONE) lk.accessOf(member);
@@ -3028,13 +3389,15 @@ struct Parser {
         f.line = ln;
         f.ret = t;
         f.name = name;
-        f.cLinkage = inC > 0;
+        f.cLinkage = inC;
         f.member = ClassId{};
         u32 psc;
         if (!notTypedef(name) || !params(f.paramsFrom, f.paramsN, true, &psc) || !funTail()) return false;
         // [basic.scope.pdecl]/1: the function's name is declared after its declarator
         f.prior = priorRef(name);
         f.id = declareId(name);
+        f.ns = nsOf(lk.innermostNs());
+        f.nsScope = lk.innermostNs().id.v;
         if (isPunct(";")) {
           pos++;
         } else {
@@ -3051,7 +3414,12 @@ struct Parser {
       }
     }
     if (!diag.ok) return false;   // the analysis of a declaration failed
-    if (inC > 0) return fail("expected '}' to close the linkage-specification");
+    if (braces.n > 0 && braces[braces.n - 1].linkage) return fail("expected '}' to close the linkage-specification");
+    if (braces.n > 0) {
+      diag.ok = false;
+      snprintf(diag.msg, sizeof diag.msg, "expected '}' to close the namespace-body");
+      return false;
+    }
     return true;
   }
 };

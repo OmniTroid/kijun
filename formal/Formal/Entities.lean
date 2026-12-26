@@ -1,5 +1,6 @@
 import Formal.Overload
 import Cxx.Sema.Elab
+import Cxx.Syntax.Parser
 /-! Functions as entities with IDs (MODEL.md 3; `Cxx/Sema/Entities.lean`, `Cxx/Sema/Elab.lean`).
 
 - `same_refl`, `same_symm`: the rule of identity of keys (`Fun.same`) is reflexive and symmetric.
@@ -48,8 +49,8 @@ theorem objectCorresponds_symm (c c' : Bool) (q q' : RefQual) :
 
 theorem same_symm (a b : Fun) : a.same b = b.same a := by
   cases a <;> cases b <;> simp only [Fun.same]
-  case free.free n ps c n' ps' c' =>
-    rw [Bool.beq_comm (a := n), Bool.beq_comm (a := ps), Bool.and_comm c]
+  case free.free n ps c ns n' ps' c' ns' =>
+    rw [Bool.beq_comm (a := n), Bool.beq_comm (a := ps), Bool.beq_comm (a := ns), Bool.and_comm c]
   case method.method k n ps c q s m k' n' ps' c' q' s' m' =>
     rw [objectCorresponds_symm c c' q q', Bool.beq_comm (a := k), Bool.beq_comm (a := n),
       Bool.beq_comm (a := ps), Bool.beq_comm (a := m), Bool.or_comm s]
@@ -244,6 +245,27 @@ theorem find?_declare (t : Array κ) (k : κ) (i : Nat) (h : find? t k = some i)
   simp only [find?] at h
   simp [declare, h]
 
+/-- On a table without repeated keys, `find?` finds the entry of a key. -/
+theorem find?_found (t : Array κ) (k : κ) (h : Distinct t) (i : Nat) (hi : i < t.size) (he : t[i] = k) :
+    find? t k = some i := by
+  apply Array.findIdx?_eq_some_iff_getElem.mpr
+  refine ⟨hi, by simp [he], fun j hji => ?_⟩
+  have hne := h j i (by omega) hi hji
+  rw [he] at hne
+  simpa using hne
+
+/-- After a declaration, `find?` finds its key at the ID it got. -/
+theorem find?_after_declare (t : Array κ) (k : κ) (h : Distinct t) :
+    find? (declare t k).1 k = some (declare t k).2 := by
+  have hg := declare_get t k
+  have hlt : (declare t k).2 < (declare t k).1.size := by
+    rcases Nat.lt_or_ge (declare t k).2 (declare t k).1.size with h | h
+    · exact h
+    · rw [Array.getElem?_eq_none h] at hg; cases hg
+  apply find?_found _ k (declare_distinct t k h) _ hlt
+  rw [Array.getElem?_eq_some_iff] at hg
+  exact hg.2
+
 /-- Declarations of two different keys, one after the other, get two different IDs. -/
 theorem declare_ne (t : Array κ) (k k' : κ) (hk : k ≠ k') :
     (declare t k).2 ≠ (declare (declare t k).1 k').2 := by
@@ -327,5 +349,72 @@ theorem vars_local_ne (t : Vars) (e e' : EventId) (h : e ≠ e') :
   intro heq
   apply Table.declare_ne t (VarKey.local e) (VarKey.local e') (fun hk => h (VarKey.local.inj hk))
   simpa [Vars.declare] using congrArg VarId.val heq
+
+
+/-! ### Namespaces (S24)
+
+A namespace is an entity whose ID the parser decides from its key, the scope of the namespace its
+definition inhabits and its name (`State.introduceNamespace`, `Parse.namespaceDef`). -/
+
+theorem namespaces_declare_get (t : Namespaces) (k : NsKey) :
+    (t.declare k).1.get? (t.declare k).2 = some k := Table.declare_get t k
+
+theorem namespaces_declare_distinct (t : Namespaces) (k : NsKey) (h : Table.Distinct t) :
+    Table.Distinct (t.declare k).1 := Table.declare_distinct t k h
+
+/-- The definition that introduces a namespace puts its key in the table at the ID it gets
+([namespace.def.general]/2). -/
+theorem introduceNamespace_table (st : State) (n : String) :
+    (st.introduceNamespace n).1.namespaces = (st.namespaces.declare (.named st.innermost.id n)).1 ∧
+    (st.introduceNamespace n).2 = (st.namespaces.declare (.named st.innermost.id n)).2 := by
+  unfold State.introduceNamespace
+  dsimp only
+  generalize st.namespaces.declare (.named st.innermost.id n) = r
+  obtain ⟨t, ns⟩ := r
+  exact ⟨rfl, rfl⟩
+
+/-- A namespace extended by a later definition gets the ID of its first one: a definition of the
+name in the same scope has the key the first one put in the table, which `find?` finds at that ID
+(the parser's check of the namespace its lookup found, `Parse.namespaceDef`), and declaring it again
+adds no entry ([namespace.def.general]/2, [basic.link]/8). -/
+theorem namespace_extend_id (st : State) (n : String) (h : Table.Distinct st.namespaces) :
+    let st' := (st.introduceNamespace n).1
+    let ns := (st.introduceNamespace n).2
+    st'.namespaces.find? (.named st.innermost.id n) = some ns ∧
+    st'.namespaces.declare (.named st.innermost.id n) = (st'.namespaces, ns) := by
+  obtain ⟨ht, hn⟩ := introduceNamespace_table st n
+  simp only [ht, hn]
+  have hf := Table.find?_after_declare st.namespaces (NsKey.named st.innermost.id n) h
+  refine ⟨by simp [Namespaces.find?, Namespaces.declare, hf], ?_⟩
+  simp only [Namespaces.declare]
+  rw [Table.find?_declare _ _ _ hf]
+
+/-- A namespace scope entered again is the innermost scope, and the innermost namespace scope. -/
+theorem reenter_innermost (st : State) (sc : Scope) : (st.reenter sc).innermost = sc := rfl
+
+theorem reenter_innermostNs (st : State) (sc : Scope) (ns : NsId) (h : sc.region = .namedNs ns) :
+    (st.reenter sc).innermostNs = sc := by
+  simp [State.innermostNs, State.reenter, List.find?, h]
+
+/-- A declaration in a later part of a namespace gets the entity of a corresponding declaration in an
+earlier part: the scope of every part is the one the first definition opened, entered again, so a
+class (or an enumeration, by `ClassKey.toEnum`) named there has the key `named(scope, name)` of the
+earlier part's ([basic.scope.namespace]/1, [basic.link]/8), and a declaration with that key gets the
+earlier entry's ID. -/
+theorem later_part_class (st : State) (sc : Scope) (ns : NsId) (h : sc.region = .namedNs ns) (n : String)
+    (hn : n ≠ "") (hd : Table.Distinct st.classes) (c : ClassId) (hc : st.classes.find? (.named sc.id n) = some c) :
+    ((st.reenter sc).keyHere n = .named sc.id n) ∧ ((st.reenter sc).declareClassKey (.named sc.id n)).2 = c := by
+  constructor
+  · simp [State.keyHere, State.reenter, State.innermost, h, hn]
+  · simp only [Classes.find?, Option.map_eq_some_iff] at hc
+    obtain ⟨i, hi, rfl⟩ := hc
+    simp [State.declareClassKey, State.reenter, Classes.declare, Table.find?_declare _ _ _ hi]
+
+/-- And a function declared in a later part has the key of the earlier part's declaration: its
+namespace is the innermost namespace scope's, the one entered again ([basic.link]/8). -/
+theorem later_part_fun (st : State) (sc : Scope) (ns : NsId) (h : sc.region = .namedNs ns) :
+    Parse.nsOf (st.reenter sc).innermostNs = some ns := by
+  rw [reenter_innermostNs st sc ns h]
+  simp [Parse.nsOf, h]
 
 end EntitiesProps

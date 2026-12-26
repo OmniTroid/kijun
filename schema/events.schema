@@ -1,5 +1,5 @@
-# The schema of the event log and of the tables of entities: classes, enumerations, functions and
-# variables
+# The schema of the event log and of the tables of entities: namespaces, classes, enumerations,
+# functions and variables
 # (DESIGN.md, "Storage: one schema, typed IDs", "Translation state and visibility" and "Entities";
 # MODEL.md 2.1, 3 and 5). `build/schemagen` generates from it
 #   formal/Cxx/Ids.lean           the typed IDs, for the reference,
@@ -21,7 +21,8 @@
 #   node NAME -- doc                 a sum type, its alternatives indented below it:
 #     ALT FIELD:TYPE ... -- doc      TYPE is an id, an extern, Bool, Nat or String, or one of those
 #                                    followed by `?` (optional) or `*` (a list); `*~`, a list
-#                                    printed only when it is not empty, so that a field added
+#                                    printed only when it is not empty, and `?~`, an optional
+#                                    printed only when it is present, so that a field added
 #                                    later leaves the text of the logs without it unchanged
 #   table NAME of NODE id ID -- doc  a table of NODEs whose identity is equality of keys, indexed
 #                                    by ID: `declare` gives the entry whose key is the one
@@ -39,6 +40,7 @@ id ClassId -- A class, an entity (MODEL.md 3): its index in the table of classes
 id EnumId -- An enumeration, an entity (MODEL.md 3): its index in the table of enumerations, decided by the parser from the key of its enum-specifier ([dcl.enum]/5, [basic.link]/8)
 id FunId -- A function, an entity (MODEL.md 3): its index in the table of functions, in the order in which semantic analysis meets their first declarations; every declaration of the function has it ([basic.link]/8)
 id VarId -- A variable, an entity (MODEL.md 3): its index in the table of variables, decided by semantic analysis from the key of its declaration ([basic.pre]/7, [basic.link]/8); the declaration of a static data member in its class and its definition outside it have it
+id NsId -- A named namespace, an entity (MODEL.md 3): its index in the table of namespaces, decided by the parser from the key of the namespace-definition that introduces its name ([namespace.def.general]/2); the definitions that extend it have it. The global namespace has no declaration ([basic.namespace.general]/3) and no NsId
 id TempId -- A temporary object whose lifetime a reference extends ([class.temporary]/6), which the typed tree names: an object, not an entity, numbered by semantic analysis from a counter of its own
 
 extern Kind lean=Kind cpp=lookup::Kind -- What a name denotes, as far as the parser needs to know (Lookup.lean)
@@ -66,11 +68,16 @@ node EnumKey -- The key of an enumeration (MODEL.md 3), as that of a class: equa
   member cls:ClassId name:String -- A member enumeration of class `cls` ([class.mem.general]/3)
   unnamed first:EventId -- An unnamed enumeration: its own entity, by the first event of its enum-specifier ([dcl.enum]/12 gives it a name for linkage purposes, which matters only between translation units)
 
+node NsKey -- The key of a named namespace (MODEL.md 3): the namespace-definitions with equal keys define one namespace, the first introducing its name and each later one extending it ([namespace.def.general]/2, [basic.link]/8)
+  named scope:ScopeId name:String -- A namespace named `name` of the namespace whose scope is `scope`: the scope its first definition opened, the log's first event for the global namespace ([basic.scope.namespace]/1)
+
+table Namespaces of NsKey id NsId -- The table of named namespaces, in the order of the definitions that introduce their names
+
 table Classes of ClassKey id ClassId -- The table of classes, in the order of their first declarations
 table Enums of EnumKey id EnumId -- The table of enumerations, in the order of their enum-specifiers
 
 node Fun -- A function (MODEL.md 3) by its key: a declaration of a function declares the function of the table whose key it has (`Fun.same`: they correspond, [basic.scope.scope]/4, in the same scope, [basic.link]/8), or else a new one; the table only grows
-  free name:String params:Ty* cLinkage:Bool -- A function that is not a member, of the global namespace: its name and parameter-type-list ([dcl.fct]/5), and whether its first declaration gives it C language linkage, which makes its name alone its key ([dcl.link]/7)
+  free name:String params:Ty* cLinkage:Bool ns:NsId?~ -- A function that is not a member: its name and parameter-type-list ([dcl.fct]/5), whether its first declaration gives it C language linkage, which makes its name alone its key in every namespace ([dcl.link]/7), and its target scope, the namespace `ns`, none for the global namespace ([basic.link]/8)
   method cls:ClassId name:String params:Ty* isConst:Bool refQual:RefQual isStatic:Bool move:Bool -- A member function of class `cls` other than a constructor or destructor, an assignment operator included: its name, parameter-type-list and object parameter ([basic.scope.scope]/3); `move` for the implicitly declared move assignment operator, whose parameter `X&&` the subset has no type for (its `params` are `[X]`)
   ctor cls:ClassId params:Ty* -- A constructor of class `cls` ([class.ctor.general]): its parameter-type-list
   dtor cls:ClassId -- The destructor of class `cls` ([class.dtor])

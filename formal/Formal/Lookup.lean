@@ -114,14 +114,39 @@ theorem enter_extends (st : State) (r : Region) : Extends (st.enter r) st :=
 theorem enterGuarded_extends (st : State) : Extends st.enterGuarded st :=
   ⟨[(⟨st.len⟩, .scope .block true)], rfl⟩
 
+/-- Entering a scope again commits no event. -/
+theorem reenter_log (st : State) (sc : Scope) : (st.reenter sc).log = st.log := rfl
+
+theorem foldl_reenter_log (l : List Scope) (st : State) :
+    (l.foldl (fun st sc => st.reenter sc) st).log = st.log := by
+  induction l generalizing st with
+  | nil => rfl
+  | cons x xs ih => exact (ih (st.reenter x)).trans (reenter_log st x)
+
+/-- Entering the scopes of a namespace and of those enclosing it again commits no event. -/
+theorem inNamespace_log (st : State) (s : ScopeId) : (st.inNamespace s).log = st.log := by
+  unfold State.inNamespace
+  exact foldl_reenter_log _ _
+
+theorem foldl_enter_extends (cs : List ClassId) (s0 st : State) (h : Extends s0 st) :
+    Extends (cs.foldl (fun s x => s.enter (.cls x)) s0) st := by
+  induction cs generalizing s0 with
+  | nil => exact h
+  | cons x xs ih => exact ih _ (extends_trans (enter_extends s0 _) h)
+
 theorem inClass_extends (st : State) (c : ClassId) : Extends (st.inClass c) st := by
   unfold State.inClass
-  generalize (st.enclosing 1000 c).reverse = cs
-  suffices h : ∀ (s : State), Extends s st → Extends (cs.foldl (fun s x => s.enter (.cls x)) s) st from
-    h st (extends_refl st)
-  induction cs with
-  | nil => intro s hs; exact hs
-  | cons x xs ih => intro s hs; exact ih _ (extends_trans (enter_extends s _) hs)
+  apply foldl_enter_extends
+  split
+  · exact ⟨[], by rw [inNamespace_log]; rfl⟩
+  · exact extends_refl st
+
+/-- Introducing a namespace appends its declaration and the event that opens its scope. -/
+theorem introduceNamespace_extends (st : State) (n : String) : Extends (st.introduceNamespace n).1 st := by
+  unfold State.introduceNamespace
+  generalize st.namespaces.declare (.named st.innermost.id n) = r
+  obtain ⟨t, ns⟩ := r
+  exact ⟨[_, _], rfl⟩
 
 /-- After a scope ends, the state has the log of the inner state. -/
 theorem after_log (outer inner : State) : (outer.after inner).log = inner.log := rfl
@@ -131,5 +156,36 @@ theorem after_extends (outer inner : State) (h : Extends inner outer) : Extends 
 /-- Leaving out the innermost scope, or adding access regions, changes only the context. -/
 theorem withoutInnermost_log (st : State) : st.withoutInnermost.log = st.log := rfl
 theorem accessOf_log (st : State) (c : ClassId) : (st.accessOf c).log = st.log := rfl
+
+end LookupProps
+
+/-! ### Namespaces (S24) -/
+
+namespace LookupProps
+open Cxx Cxx.Lookup Cxx.Query
+
+/-- A qualified lookup in a namespace ([namespace.qual]/1) reads only the declarations of the name
+in the scope of the namespace it names. -/
+theorem inNs_reads (cx : Ctx) (s : ScopeId) (p : Bool) (n : String) (h : cx.lookup = .inNs s p) :
+    (classifyTraced cx n).2 = [.names s n] := by
+  simp [classifyTraced, runTraced, Ctx.qctx, h, classifyQ, trace, ask, bind, Query.bind, pure]
+
+/-- So does the search of an associated namespace that argument-dependent lookup makes
+([basic.lookup.argdep]/4). -/
+theorem fnsIn_reads (cx : Ctx) (s : ScopeId) (n : String) (h : cx.lookup = .fnsIn s) :
+    (classifyTraced cx n).2 = [.names s n] := by
+  simp [classifyTraced, runTraced, Ctx.qctx, h, classifyQ, trace, ask, bind, Query.bind, pure]
+
+/-- Hence its answer is unchanged by every event that does not declare the name in that scope
+(`classify_reuse` with the one read). -/
+theorem inNs_reuse (cx cx' : Ctx) (s : ScopeId) (p : Bool) (n : String) (ext : Log)
+    (h : cx.lookup = .inNs s p) (hlog : cx'.st.log = ext ++ cx.st.log) (hcx : cx'.qctx = cx.qctx)
+    (hnone : ∀ q ∈ ext, (Read.names s n).matches q.2 = false) :
+    classify cx' n = classify cx n :=
+  classify_reuse cx cx' n ext hlog hcx fun q hq r hr => by
+    rw [inNs_reads cx s p n h] at hr
+    simp only [List.mem_singleton] at hr
+    subst hr
+    exact hnone q hq
 
 end LookupProps

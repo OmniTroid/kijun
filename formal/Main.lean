@@ -192,7 +192,7 @@ def main (args : List String) : IO UInt32 := do
               else IO.eprintln s!"ill-formed: {e}"; return 1
             -- then the tables of classes and enumerations, whose IDs the parser decided, and the
             -- table of functions (`Sema/Entities.lean`), one entity a line
-            | .ok (prog, st) => IO.print (st.printLog ++ st.classes.print ++ st.enums.print ++ prog.functions.print ++ prog.vars.print); return 0
+            | .ok (prog, st) => IO.print (st.printLog ++ st.namespaces.print ++ st.classes.print ++ st.enums.print ++ prog.functions.print ++ prog.vars.print); return 0
           else if mode == "run" then
             -- phases 5 to 7 and execution in the abstract machine
             let t := Cxx.Target.lp64

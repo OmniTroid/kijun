@@ -18,11 +18,11 @@ def objectCorresponds (c c' : Bool) (q q' : RefQual) : Bool :=
 /-- Whether a declaration with key `b` declares the function whose key is `a`: they correspond
 ([basic.scope.scope]/4: the same name, or both constructors, or both destructors, of the same
 non-object-parameter-type-list, and if both are non-static members with corresponding object
-parameters, /3) and have the same target scope, the class or the global namespace ([basic.link]/8);
-or both declare the name with C language linkage, whatever their types ([dcl.link]/7; their types
-must then be the same, [basic.link]/11, which the caller checks). -/
+parameters, /3) and have the same target scope, the class or the namespace ([basic.link]/8);
+or both declare the name with C language linkage, whatever their types and namespaces ([dcl.link]/7;
+their types must then be the same, [basic.link]/11, which the caller checks). -/
 def Fun.same : Fun → Fun → Bool
-  | .free n ps c, .free n' ps' c' => n == n' && (ps == ps' || (c && c'))
+  | .free n ps c ns, .free n' ps' c' ns' => n == n' && ((ps == ps' && ns == ns') || (c && c'))
   | .method k n ps c q s m, .method k' n' ps' c' q' s' m' =>
     k == k' && n == n' && ps == ps' && m == m' && (s || s' || objectCorresponds c c' q q')
   | .ctor k ps, .ctor k' ps' => k == k' && ps == ps'
