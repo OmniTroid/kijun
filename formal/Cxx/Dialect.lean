@@ -858,7 +858,37 @@ def catalogue : List Entry := [
     standard := "A translation unit that includes no header may declare `std` in the global namespace as other than a namespace when the declaration does not declare the same entity as the library's namespace `std` ([basic.link]/8: a variable with internal linkage, `const int std = 1;`, [basic.link]/3): no declaration of the namespace precedes it in the unit."
     behavior := "GCC declares the namespace `std` in every translation unit, and rejects the variable as a redeclaration of `std` as a different kind of entity."
     switch := none
-    clang := .lacks probed, gcc := .has probed, msvc := .unknown }
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "using-enum-type-only-lookup", kind := .missing, rules := ["[enum.udecl]/1", "[basic.lookup.general]/4"]
+    standard := "A using-enum-declarator names the declarations type-only lookup finds for it, so a variable, a function or a data member of the enumeration's name does not hide the enumeration: /1's example `int E; using enum E;` in a block is OK, as are `int E();` beside `enum class E` at namespace scope (probe 2), a data member `int E;` of the class whose member enumeration `S::E` is named (probes 3 and 5) and a variable `N::E` beside the enumeration `N::E` (probe 4)."
+    behavior := "GCC's lookup for a using-enum-declarator finds the declaration that hides the enumeration and rejects it (\"'E' is not a type\"); Clang follows the draft."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "using-declarator-own-member-enumerator", kind := .missing, rules := ["[namespace.udecl]/3", "[namespace.udecl]/10", "[basic.scope.scope]/6", "[enum.udecl]/2"]
+    standard := "A member using-declarator may name an enumerator of the class's own member enumeration (/3: it names an enumerator), and naming an unscoped one, whose name is also bound in the class scope ([dcl.enum]/12), denotes the same entity as that binding, so nothing potentially conflicts: `struct S { enum E { a }; using E::a; };` and `struct S { enum E { a }; using enum E; };` are well-formed."
+    behavior := "GCC rejects the using-declarator as conflicting with the enumerator's own binding in the class (\"'using S::E::a' conflicts with a previous declaration\"); Clang follows the draft."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "using-declarator-enumerator-two-bases", kind := .missing, rules := ["[class.member.lookup]/5", "[namespace.udecl]/2", "[enum.udecl]/2"]
+    standard := "When the using-declarators of two base classes name one enumerator, the lookup sets of the two base class subobjects have the same declaration set, so the merge shares it ([class.member.lookup]/5) and `D::a` names the enumerator: with `using enum E;` (probe 1) and with `using E::a;` (probe 2) in each base."
+    behavior := "GCC rejects the name as ambiguous (\"reference to 'a' is ambiguous\"); Clang follows the draft."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "using-enum-empty-duplicate", kind := .missing, rules := ["[enum.udecl]/2", "[namespace.udecl]/8"]
+    standard := "A using-enum-declaration is equivalent to a using-declaration for each enumerator (/2), so two of one enumeration without enumerators in a class name no declaration twice ([namespace.udecl]/8): well-formed. [I] [class.mem.general]/4 does not list a using-enum-declaration among the member-declarations that declare no member, read with /2 (MODEL.md 14); possibly a Core issue."
+    behavior := "Clang rejects the second using-enum-declaration as a redeclaration of the first (\"redeclaration of using-enum declaration\"); GCC accepts it."
+    switch := none
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown },
+  { id := "using-enum-declarator-duplicate", kind := .extension, rules := ["[namespace.udecl]/8", "[enum.udecl]/2"]
+    standard := "A using-enum-declaration in a class is equivalent to a using-declaration for each enumerator (/2), whose using-declarators inhabit the class scope, so `using enum E;` and `using E::a;` in one class name the enumerator `E::a` twice, in either order: ill-formed ([namespace.udecl]/8)."
+    behavior := "Clang accepts a using-declarator and a using-enum-declaration of one class that name one enumerator, in either order (probes 1 and 2); it rejects two using-enum-declarations of one enumeration. GCC follows the draft."
+    switch := none
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown },
+  { id := "using-declarator-later-enumerator", kind := .extension, rules := ["[namespace.udecl]/10", "[dcl.enum]/12", "[enum.udecl]/2"]
+    standard := "[I] (MODEL.md 14) An unscoped enumerator binds its name in the scope that contains its enum-specifier ([dcl.enum]/12), and [namespace.udecl]/10's \"inhabits the target scope of another declaration B\" is read as the scope where B binds its name (S26's host scope, and for an unscoped enumerator that scope too): a using-declaration naming `E::a` and an unscoped enumerator `a` of another enumeration in one scope potentially conflict in either order, ill-formed. Candidate Core issue: literally the enumerator's target scope is its enumeration's scope, and a using-declarator corresponds to no declaration ([basic.scope.scope]/4), so neither /10 nor [basic.scope.scope]/6 would apply."
+    behavior := "Clang accepts the enumerator declared after the using-declaration (probe 1: `using E::a;`, probe 2: `using enum E;`) and rejects the other order; GCC rejects both orders."
+    switch := none
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown }
 ]
 
 /-- The catalogue and the dialects agree: where an entry is modelled and a compiler's
