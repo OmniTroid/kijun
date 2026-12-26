@@ -838,7 +838,17 @@ def catalogue : List Entry := [
     standard := "The compound-statement of a function body has a block scope of its own, nested in the function parameter scope, so an unqualified name used in the body after a class of its name declared there finds the class before the parameter: `sizeof(x)` is the size of the class."
     behavior := "Clang finds the parameter, as if the parameters and the class were bound in one scope where the variable hides the class, and gives the size of `int`. GCC rejects the class (`class-named-like-parameter`), so the probe does not tell what its lookup would find."
     switch := none
-    clang := .has probed, gcc := .unknown, msvc := .unknown }
+    clang := .has probed, gcc := .unknown, msvc := .unknown },
+  { id := "dynamic-cast-reference-prvalue", kind := .extension, rules := ["[expr.dynamic.cast]/2"]
+    standard := "If T is an lvalue reference type, the operand of `dynamic_cast<T>(v)` shall be an lvalue of a complete class type: `dynamic_cast<B&>(A())` and `dynamic_cast<const A&>(B())` (whose operand is a prvalue) are ill-formed, whether the cast is a run-time check or /4's conversion to a base class."
+    behavior := "GCC accepts a prvalue operand of a cast to an lvalue reference type (probe 1: the run-time check, which then fails and throws; probe 2: to a base class)."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "global-std-predeclared", kind := .nonconforming, rules := ["[basic.scope.scope]/6", "[basic.link]/8", "[namespace.std]/1"]
+    standard := "A translation unit that includes no header may declare `std` in the global namespace as other than a namespace when the declaration does not declare the same entity as the library's namespace `std` ([basic.link]/8: a variable with internal linkage, `const int std = 1;`, [basic.link]/3): no declaration of the namespace precedes it in the unit."
+    behavior := "GCC declares the namespace `std` in every translation unit, and rejects the variable as a redeclaration of `std` as a different kind of entity."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown }
 ]
 
 /-- The catalogue and the dialects agree: where an entry is modelled and a compiler's
