@@ -3677,10 +3677,119 @@ and the `define` event's bases in `formal/Cxx/Sema/Lookup.lean`; `Sub` and the r
 - **[I]** (S33) Constant evaluation: a reference cast is never evaluated in a constant expression in the
   subset (no function is constexpr), so a cast that would throw, not a core constant expression
   ([expr.const.core]/2), never arises in one.
-- **[I]** (S33) `typeid` stops in the parser ("a typeid expression is not in the reference yet", before S33
-  "this cast is not in the reference yet", no test having one): `<typeinfo>` declares `std::type_info` now
-  (`later-typeid-expression.cpp`), and what remains are the built-in hooks of each type's `type_info`
-  object. `reinterpret_cast` and `const_cast` stop as before ("this cast is not in the reference yet").
+- **[D]** (S34, replacing S33's [I] "`typeid` stops in the parser") `typeid ( type-id )` and `typeid (
+  expression )` are postfix-expressions of both parsers (`Expr.typeidType`, `.typeidExpr`; C++
+  `EKind::TypeidType`, `TypeidExpr`), the ambiguity resolved as for `sizeof` ([dcl.ambig.res]/2: a construct
+  that could be a type-id is one, `typeIdInParens`), with no new event or read. The one function type the
+  subset's type-ids model is `T()` or `T(void)` (`Parse.fnTypeId`, C++ `Types::func`), which /2 makes the
+  type-id of `typeid(T())` and `sizeof(T())`; any other parenthesized abstract declarator or
+  parameter-declaration-clause there (`fnTypeIdFollows`: `(` then `)`, a ptr-operator, `...` or a type, and
+  groups up to the closing `)`) stops ("a function type or a parenthesized abstract declarator in a type-id
+  is not in the reference yet", `later-typeid-function-parameters.cpp`). **Bug found and fixed**:
+  `sizeof(X())` was analyzed as the size of a value-initialized `X`, so an ill-formed program ran (sizeof of
+  a function type, [expr.sizeof]/1, now "sizeof applied to a function type"), and the catalogue entry
+  `unevaluated-prvalue-destructor` rested on that reading; its probe is `sizeof(X{})` now (Clang and GCC
+  both reject it), and GCC's acceptance of `sizeof(X())` is the entry `sizeof-function-type`; `sizeof(void(*)(int))`,
+  which was called ill-formed ("expected an expression"), stops as not in the reference yet.
+  `reinterpret_cast` and `const_cast` stop as before ("this cast is not in the reference yet").
+- **[D]** (S34) Semantic analysis of `typeid` ([expr.typeid]; `.typeidType`, `.typeidExpr` in `elabExprCore`,
+  C++ `EKind::TypeidType`, `TypeidExpr`): /8 first, `std::type_info` the class of the implementation's
+  `<typeinfo>` found by its keys as `Env.badCastClass` finds `bad_cast` (`Env.stdImplClass`, `typeInfoClass`)
+  and complete at analysis's point (`Env.classComplete`, the log up to the point: the header's declaration
+  precedes the typeid, [basic.lookup.general]/2), else ill-formed (`ill-typeid-no-header.cpp`,
+  `-header-after`); /6, /7 the type a reference's referenced type, cv-unqualified (`typeidTy`, an array's
+  qualification its elements', [basic.type.qualifier]/3); /2 a class completely defined
+  (`ill-typeid-incomplete*.cpp`, `-in-class`). For an expression the operand is first analyzed as an
+  unevaluated operand; if it is a glvalue of a polymorphic class type (/4) it is analyzed again, evaluated,
+  and the node is `TExpr.typeidDyn cls star e` (C++ `TK::TypeidDyn`), `e` the glvalue's address, or for a
+  possibly-parenthesized `*p` (/3; parentheses are not in the tree) the pointer `p`; otherwise (/5) the node
+  is `TExpr.typeInfo t` (C++ `TK::TypeInfo`) with the type only, the operand's tree dropped, so it odr-uses
+  nothing ([basic.def.odr]/3), and a prvalue of class type is the materialized temporary of /5 whose
+  destructor [class.temporary]/1 checks (`dtorCheck`: `ill-typeid-prvalue-deleted-destructor.cpp`,
+  `-private-destructor`; Clang and GCC agree). The result is an lvalue of `const std::type_info`
+  (`typeid-polymorphic.cpp`, `-evaluated.cpp`: `i++`, a call returning a reference to a class that is not
+  polymorphic and a pointer are not evaluated; `typeid-unevaluated-member.cpp`: a non-static data member
+  named without an object, catalogue `typeid-member-without-object`, GCC).
+- **[D]** (S34) The `type_info` objects ([expr.typeid]/1; replacing DESIGN.md 12's "no built-in hook is
+  declared yet"): semantic analysis decides them at the end of translation (`finish`, C++
+  `Sema::typeInfoObjects` in `DeclSink::end`), one for each cv-unqualified type a static `typeid` names
+  (`TExpr.typeInfoTys`) and, when the program has a `typeid` of a polymorphic glvalue (`TExpr.typeidDyns`),
+  one for each polymorphic class of the program (`Program.typeInfos`, type and name, C++ the types). Entry
+  `k` is a global of its own, the object `Obj.typeInfo k` (C++ `Obj::ofTypeInfo`), first among the globals,
+  constant-initialized ([basic.start.static]/2: before any other initialization): its record of the
+  dynamic type set to `std::type_info` (`setDynamic`) and its private member `__name` to the decayed string
+  literal of its name ([objects.within.classes]). The machine finds an object by its type in the table
+  (`typeInfoLoc`), never by name; a static `typeid` evaluates nothing. Proved (`Formal/Typeid.lean`):
+  `typeidTy` of a reference is its referenced type's and of a const array the unqualified array's, and is
+  idempotent, so `T`, `const T` and `const T&` share one entry (`typeid-example.cpp`, /7's example). **[I]**
+  Constant evaluation ([expr.const]): a static `typeid` is the address of an object with static storage
+  duration, so `const std::type_info& r = typeid(T);` at namespace scope is constant initialization
+  (`constInit`; `typeid-static.cpp` reads it in a constructor run by a dynamic initialization); a `typeid` of
+  a polymorphic glvalue is never evaluated in a constant expression (dynamic initialization, as
+  `dynamic_cast`, S22's [I]); and a call of the header's member functions (`==`, `name()`) in one stops as
+  S33's constexpr gap does (`Env.constImpl`). A block variable of reference type with static storage
+  duration stops as before.
+- **[I]** (S34) The dynamic type of a `type_info` object is `std::type_info` itself, which /1 allows ("or
+  ... an implementation-defined class publicly derived from it"); Itanium's are `__cxxabiv1` classes, which
+  `typeid(typeid(x))` observes (`__fundamental_type_info`, ...), so no test prints the name of a `type_info`
+  object's own dynamic type. The objects are never destroyed (/1: whether the destructor is called is
+  unspecified; the Itanium C++ ABI's are not): the machine leaves them out of the objects destroyed at the
+  end of the program (`constructed`). One object per type (a policy entry, component 12): `&typeid(int) ==
+  &typeid(const int&)`, which the Itanium C++ ABI gives for types with external linkage and the tests show.
+- **[I]** (S34) `name()` is the Itanium C++ ABI's mangled name of the type (<type>, 5.1.5; a policy entry of
+  component 12), as Clang and GCC give it for types with external linkage (libstdc++ strips GCC's `*` of
+  names with internal linkage): `formal/Cxx/Sema/Mangle.lean`, mirrored by `src/lang/mangle.h`, the builtin
+  codes, `K`, `P`, `R`, `A<n>_`, `F<ret>vE` (the subset's function types have no parameters), `M`,
+  <source-name>s, nested names `N...E` through named, unnamed (`12_GLOBAL__N_1`) and inline namespaces and
+  classes, `St` for `std`, and the substitutions `S_`, `S<seq-id>_` of every candidate (types other than
+  builtin ones, const-qualified types, classes and enumerations as types and as prefixes, namespaces as
+  prefixes), each form checked against both compilers (`typeid-name-*.cpp`: substitutions of classes, namespaces and
+  const-qualified types in pointers to members and nested names; the substitutions in parameter lists, of
+  function types with parameters, were probed too, though no type-id of the subset names one yet). Proved:
+  distinct fundamental types have distinct names (`mangle_basic_injective`). Not in the reference yet,
+  never a wrong name (the program stops at the end when it has a `type_info` object of such a type): a
+  local class or enumeration (<local-name>: Clang and GCC agree when the function's local classes of that
+  name are one, and differ on discriminators, `Z3twovE1A` against `Z3twovE1A_0`, and in constructors and
+  destructors, `C1`/`C4`), an unnamed class or enumeration (Clang's `$_0` against GCC's `._anon_` at
+  namespace scope; a typedef name for linkage purposes, [dcl.typedef]/4, is not modelled), an array of
+  unknown bound (`later-typeid-local-class.cpp`, `-unnamed-class`). The mangler already has <local-name>
+  for the first case (`Mangle.encoding`), which needs the function a local class is declared in.
+- **[I]** (S34) `before` collates the names byte by byte (`std::type_info::before` in the header), as
+  libstdc++ does for names of types with external linkage; libc++ on arm64 Darwin compares the addresses of
+  the names of types with external linkage, so tests show only that it is irreflexive and asymmetric
+  (`typeid-before-hash.cpp`). `hash_code` is FNV-1a of the name, unspecified; tests compare it only for
+  equality. `operator==` is identity, one object per type.
+- **[D]** (S34) The machine ([expr.typeid]/3, /4, [class.cdtor]/5; `TExpr.typeidDyn`, `Eval.typeidClass`, C++
+  `Machine::typeidClass`): the pointer evaluated; for /3's form its null pointer value evaluates the
+  throw-expression semantic analysis decided (`Program.badTypeid`, `throw std::bad_typeid()` by the class's
+  keys where nothing is accessible, as `Program.badCast`, in `excClasses`: `typeid-null.cpp`,
+  `terminate-typeid-null.cpp`; `p[0]` is the undefined subscript, `ub-typeid-subscript-null.cpp`); otherwise
+  S22's checks of `dynCastPtr` with typeid's messages: an object of the operand's class
+  (`ub-typeid-dead.cpp`: [basic.life]/8's bullet for typeid), in the lattice of an object under construction
+  or destruction the innermost one, [class.base.init]/18 (`ub-typeid-base-init.cpp`), [class.cdtor]/5 when the
+  static type is neither its class nor a base of it (`ub-typeid-cdtor.cpp`, the example's `typeid(*a)`), and
+  S22's [I] for a sibling subobject; then the class of the record of the dynamic type, which during
+  construction and destruction is the constructor's or destructor's class (`typeid-cdtor.cpp`: the example's
+  `*this` and `*v`, a default member initializer, a mem-initializer and functions called from constructors
+  and destructors), and that class's object. Proved: the exception matches handlers of `std::bad_typeid` and
+  `std::exception` (`badTypeid_matches_self`, `badTypeid_matches_base`).
+- **[D]** (S34) `==` and `!=` on an operand of a class with a member `operator==` (replacing S33's stop) by
+  [over.match.oper]/3 (`eqOperator`, C++ `Sema::eqOperator`): the member candidates of a search for
+  `operator@` in the scope of the left operand's class; the rewritten candidates of /3.4, for `!=` the
+  member `operator==`s of `x == y` that are rewrite targets with first operand `x` (/4: no corresponding
+  `operator!=` in the class), and for both the synthesized candidates with reversed parameters of those of
+  `y == x`; overload resolution with the tie-breakers of [over.match.best.general]/2 for rewritten and
+  reversed candidates (`Overload.rewriteTie`, `betterOperator`; proved asymmetric, and a rewritten candidate
+  never better than one that is not with the same sequences: `rewritten_not_better`); a rewritten candidate
+  returns bool (/10) and `!=` by one is `!(x == y)` or `!(y == x)`. The call is `TExpr.opCall rev call seq`
+  (C++ `TK::OpCall`): [over.match.oper]/2's operands sequenced as the built-in operator's, unsequenced for
+  `==` and `!=`, so the sequencing step writes the policy's order and the machine evaluates the object or
+  the argument first by it (`typeid-order.cpp`, `// expect rtl:`; Clang evaluates the left operand first,
+  GCC the right). **[I]** The non-member candidates, unqualified lookup of `operator@` and argument-dependent
+  lookup, are empty in the subset without being searched: no program can declare an operator function other
+  than `operator=` (they stop) and the implementation's headers declare only members; the built-in
+  candidates are empty for an operand of class type without a conversion function ([over.built]:
+  `ill-typeid-compare-int.cpp`). Programs' own operator functions still stop.
 - **[D]** (S33) The implementation's headers (DESIGN.md component 12): `<typeinfo>` and the internal
   `<__kijun/exception>` it includes, written in the subset, the same in every dialect, with an include guard.
   The parser and semantic analysis treat their tokens and classes differently only here: [namespace.std]/1's
@@ -3712,15 +3821,15 @@ and the `define` event's bases in `formal/Cxx/Sema/Lookup.lean`; `Sub` and the r
     programs that use the header's classes only at run time run. Clang 21 with libstdc++ does not evaluate
     `std::bad_cast().what()` in a constant expression (a missing feature of the compiler and library pair,
     P3068's constexpr exceptions), so no test narrows through one.
-  - `type_info::name`, `before` and `hash_code` are declared and not defined, the library's: a call of one
-    stops at the end of translation, where [basic.def.odr]/12 asks for the definitions of the functions
-    called, after the program's own ("a call of 'std::type_info::name', a function of the implementation's
-    library its headers do not define ...": `later-typeinfo-name.cpp`, `-before`, `-hash-code`), so a call
-    in a function never called stops too; `hash_code`'s `size_t` is the target's `unsigned long`. `==` and
-    `!=` on an operand whose class or a base class has a member `operator==` stop ([over.match.oper]/3:
-    `later-typeinfo-eq.cpp`, `-ne`). `type_info`'s destructor is defined in the header, so the class is
-    complete and polymorphic, of the Itanium size (`typeinfo-sizes.cpp`); it has no constructor but its
-    deleted copy constructor, so no program creates one.
+  - (S34) `type_info::name`, `operator==`, `before` and `hash_code` are defined in the header, in the
+    subset (above: `__name`, identity, byte by byte, FNV-1a), so a call of one runs (`typeinfo-name-uncalled.cpp`,
+    `-before-`, `-hash-code-`, `-eq-`, `-ne-uncalled.cpp`, before S34 `later-typeinfo-*.cpp`); the stop for a
+    function of the library its headers do not define stays for any other (none today); `hash_code`'s
+    `size_t` is the target's `unsigned long`. The logs of the programs that include `<typeinfo>` gained the
+    events of those bodies (their block scopes and local variables), nothing else. `type_info`'s destructor
+    is defined in the header, so the class is complete and polymorphic, of the Itanium size
+    (`typeinfo-sizes.cpp`); it has no constructor but its deleted copy constructor, so no program creates one
+    (`ill-typeid-copy.cpp`, `-assign.cpp`).
   - The special members of `exception` are user-provided in the header (the draft declares them; whether a
     library's are defaulted is unspecified, [member.functions]); `bad_cast`'s and `bad_typeid`'s are implicitly
     declared ([exception]/2), recorded as potentially-throwing as every implicitly declared constructor and

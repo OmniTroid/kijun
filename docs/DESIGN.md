@@ -361,7 +361,9 @@ exception specification whose body the search leaves, its own objects not destro
 automatic object, those of that function included (S23, MODEL 9.1, 14); and, of component 12 (S33): the
 angled search list of the phase-7 modes ends with the directory of the implementation's headers
 (`lib/include`, `--lib-include` of both tools), and the strings `what()` of `std::exception`,
-`std::bad_cast` and `std::bad_typeid` return, in the header. The policy is read by semantic analysis, never by the evaluator: semantic analysis
+`std::bad_cast` and `std::bad_typeid` return, in the header; and (S34) of the `type_info` objects: one per
+type, `name()` the Itanium mangled name, `before` the names' byte-by-byte collation, `hash_code` FNV-1a of
+the name, their dynamic type `std::type_info` itself, and that they are never destroyed (component 12). The policy is read by semantic analysis, never by the evaluator: semantic analysis
 records each decision in the typed tree. For the order, elaboration marks every construct whose
 order the draft leaves open, and one sequencing step (`formal/Cxx/Sema/Sequencing.lean`, which
 lists the constructs and the rules) writes the policy's order into each mark once the translation
@@ -466,8 +468,12 @@ the point of use.
   conversions of `?:` operands of class type ([expr.cond]/4). The ambiguous
   conversion sequence ([over.best.ics.general]/12) is one of the sequence values.
   There is one implementation of the ranking; operators other than `=` cannot
-  name operator functions in the subset, so [over.match.oper] has only built-in
-  candidates there, whose interpretation is the built-in operator's.
+  name operator functions of programs in the subset, so [over.match.oper] has only built-in
+  candidates there, whose interpretation is the built-in operator's, except `==` and `!=`
+  on an operand of a class with a member `operator==`, only `std::type_info` today (S34):
+  its member candidates and the rewritten and reversed candidates of /3.4, with the
+  tie-breakers of [over.match.best.general]/2 for them (`Overload.betterOperator`), the
+  call's operands unsequenced as the built-in operator's ([over.match.oper]/2).
 
 ### 6. Constraints (MODEL 8)
 - Normalization precedes satisfaction, except for concept-dependent
@@ -601,9 +607,11 @@ any header, the same in every dialect:
   `<exception>` is not provided: a partial one would make programs that use its other entities look
   ill-formed, so it stops as every header of the library not provided does (below). Each class has the
   members its clause specifies and a virtual destructor, so it is polymorphic and has the Itanium layout (8
-  bytes, `type_info` 16 with its name, a `const char*` member). Changed from the proposal: no built-in hook
-  is declared yet (none is needed before `typeid`), `type_info`'s `name()`, `before` and `hash_code` are
-  declared and not defined (a call stops, MODEL.md 14), and `bad_cast` derives from `std::exception`.
+  bytes, `type_info` 16 with its name, a `const char*` member). Changed from the proposal: `bad_cast` derives from `std::exception`, and
+  (S34) the built-in hooks are not declared in the header: the `type_info` objects are the
+  implementation's, which semantic analysis creates (below), and `type_info`'s `name()`, `operator==`,
+  `before` and `hash_code` are defined in the header in the subset, reading the private member `__name`
+  ([objects.within.classes]).
 - **Policy entries of this component** (component 1): the directory of the implementation's headers is
   the last of the angled search list of the phase-7 modes, `run` and `events` ([cpp.include]/1: the places of
   a header search are implementation-defined; `Config.forMode`, `pp::forMode`), never of the preprocessor
@@ -631,6 +639,24 @@ any header, the same in every dialect:
   the program sees them. Semantic analysis then elaborates `throw std::bad_cast()` by the class's keys and
   records it in the program (`Program.badCast`), as it records the tables of virtual functions; the machine
   follows that record (MODEL.md 14).
+- **The `type_info` objects (S34; [expr.typeid]/1).** Semantic analysis decides them at the end of
+  translation, one for each cv-unqualified type a static `typeid` names and, when the program has a
+  `typeid` of a polymorphic glvalue, one for each polymorphic class (`Program.typeInfos`): each a global of
+  its own (`Obj.typeInfo`), constant-initialized before any other initialization, its record of the dynamic
+  type `std::type_info`'s and its `__name` the type's name; the machine finds one by its type, never by
+  name, and never destroys one. `typeid` of a polymorphic glvalue reads the record of the dynamic type, with
+  S22's checks of the construction states ([class.cdtor]/5), and `std::bad_typeid` is the
+  `throw std::bad_typeid()` semantic analysis elaborates at the end by the class's keys
+  (`Program.badTypeid`), as `Program.badCast` is; `<typeinfo>` is included by then ([expr.typeid]/8), so no
+  library unit is needed. `==` and `!=` on them are [over.match.oper]/3's overload resolution with rewritten
+  and reversed candidates (component 5).
+- **Policy entries of the hooks** (component 1, S34): one object per type (so `operator==` is identity);
+  `name()` the Itanium C++ ABI's mangled name of the type, as Clang and GCC give it
+  (`formal/Cxx/Sema/Mangle.lean`, `src/lang/mangle.h`; a form not checked against both stops, MODEL.md 14);
+  `before` the byte-by-byte collation of the names (libstdc++'s for types with external linkage);
+  `hash_code` FNV-1a of the name; the dynamic type of the objects `std::type_info` itself ([expr.typeid]/1
+  allows a derived class; Itanium's are `__cxxabiv1` classes); the objects never destroyed (unspecified,
+  /1).
 - Rejected alternative: classes that semantic analysis declares without a header. Their declarations would
   have no events in the log and no point of declaration, so lookup of `std::type_info` would need a second
   source of declarations besides the log. When the subset can compile libc++'s `<typeinfo>`, its header and
@@ -766,7 +792,11 @@ Where the work actually stands, and what was deliberately done out of order:
   initialization's part of the enclosing one ([intro.execution]/5; S32), and the implementation's
   `<typeinfo>` (component 12), with `dynamic_cast` to lvalue reference types, the pointer form's run-time
   check on the operand's address and a `std::bad_cast` thrown on failure, which semantic analysis decides,
-  the library's unit added for a program that has not included the header (S33), and so
+  the library's unit added for a program that has not included the header (S33), and `typeid`: the
+  `type_info` objects semantic analysis creates, one per type, named by the Itanium mangling of the
+  subset's types, the dynamic type read from the record with the construction states' checks
+  ([class.cdtor]/5), `std::bad_typeid` decided as `std::bad_cast` is, and `==` and `!=` on them by
+  [over.match.oper]/3 with rewritten and reversed candidates and their tie-breakers (S34), and so
   is overloading of functions, member functions,
   constructors and assignment operators (S3, S4); templates are not.
 - Step 1 is built for what the subset uses (S6):

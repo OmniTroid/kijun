@@ -115,7 +115,8 @@ DESIGN.md, build order).
   below); and a class or an enumeration beside other declarations of its name in one scope (S31, below); and
   [namespace.udecl]/8 for member functions after /11's hiding, and default member initializers as
   full-expressions of their own (S32, below); and the implementation's `<typeinfo>` with the origin of tokens,
-  and `dynamic_cast` to lvalue reference types (S33, below).
+  and `dynamic_cast` to lvalue reference types (S33, below); and `typeid` with the `type_info` objects, and `==`
+  and `!=` on them by [over.match.oper]/3 (S34, below).
   `tests/run/run.py` checks each
   program's result against its expectation and against binaries built by the
   compilers.
@@ -607,22 +608,57 @@ DESIGN.md, build order).
   `Formal/DynCast.lean` (`dynCastRef_ptr`, `dynCastRef_some`) and `Formal/Except.lean` (`badCast_thrown`,
   `badCast_matches_self`, `badCast_matches_base`) prove the cheap properties. Catalogue:
   `dynamic-cast-reference-prvalue`, `global-std-predeclared` (GCC).
-- Next: `typeid` with the built-in hooks for each type's `type_info` object (identity, `name()`, `before`,
-  `hash_code`, `==`; [expr.typeid], [class.cdtor]/5 reusing S22's checks, `std::bad_typeid` for /3); then
-  `using enum` ([enum.udecl]); then an anonymous union of a namespace with internal linkage
-  ([class.union.anon]/2, GCC rejects it); then the remaining items of S23's list: function-try-blocks and
-  noexcept-specifiers, with the noexcept operator and the implicit exception specifications of [except.spec]/7
-  to /9; the rest of S14's list (delete-expressions, a virtual assignment operator and `operator=` named
-  explicitly, `d.operator=(x)` and `&D::operator=`, pointers to member functions, reusing S18's representation,
-  `sizeof(T())`); S18's small gaps (the composite type of member pointers with similar but not identical member
-  types, class names in `Ty.describe`); [class.cdtor]/2's unspecified values (the provenance of glvalues
-  obtained from `this`); block variables of reference type with static storage duration, and a block variable
-  with static storage duration first initialized during the destruction of static objects; the constant
-  initialization of a pointer converted to a base class (`B* p = &d;` and the `dynamic_cast`s of S22, dynamic
-  in both implementations today, [basic.start.static]/2); S24's small follow-ups (a redeclaration by a
-  qualified name that is not a definition, default arguments in block-scope function declarations, `extern`
-  declarations, the C++ ill-formed messages that still differ from the reference's); [class.member.lookup]/6
-  for unqualified names in a class being defined (only the lookups semantic analysis makes are compared today;
-  S31's `struct S { struct x {}; x a; int x; };` among them); the source manager's file names in messages;
-  only after those, the performance of the states' lookups (each allocation's list is scanned) and of the
-  log's reads.
+- `typeid` (S34, DESIGN.md component 12, MODEL.md 14): `typeid ( type-id )` and `typeid ( expression )` in both
+  parsers, [dcl.ambig.res]/2 as for `sizeof`, with the type-id `T()` (`Parse.fnTypeId`, C++ `Types::func`; other
+  function types and parenthesized abstract declarators there stop); no new event or read. Semantic analysis:
+  /8 by the keys of the implementation's `std::type_info` complete at the point (`Env.stdImplClass`,
+  `typeInfoClass`), /2, /6, /7 (`typeidTy`); a glvalue of a polymorphic class is `TExpr.typeidDyn` (C++
+  `TK::TypeidDyn`), evaluated, with /3's `*e` form recorded; otherwise `TExpr.typeInfo t` (C++ `TK::TypeInfo`), the
+  operand an unevaluated operand whose prvalue is materialized for [class.temporary]/1. At the end semantic analysis
+  decides the `type_info` objects (`Program.typeInfos`: one per cv-unqualified type a static `typeid` names, and every
+  polymorphic class when a polymorphic `typeid` exists; `Obj.typeInfo`, C++ `Obj::ofTypeInfo`; constant-initialized
+  first, `__name` the Itanium mangled name, the record of the dynamic type `std::type_info`'s, never destroyed) and
+  `Program.badTypeid` (`throw std::bad_typeid()` by the class's keys, as `badCast`; C++ `Sema::typeInfoObjects` in
+  `DeclSink::end`). The Itanium mangling of the subset's types is a pure module, `formal/Cxx/Sema/Mangle.lean`,
+  mirrored by `src/lang/mangle.h` (builtin codes, `K`, `P`, `R`, `A`, `F`, `M`, nested names through named, unnamed and
+  inline namespaces and classes, `St`, substitutions), every form checked against Clang and GCC; local and unnamed
+  classes and enumerations stop (never a wrong name). The header defines `name()`, `operator==` (identity), `before`
+  (byte by byte) and `hash_code` (FNV-1a) in the subset, which adds their events to the logs of programs that include
+  it. `==`/`!=` on `type_info` are [over.match.oper]/3 (`eqOperator`, C++ `Sema::eqOperator`): member candidates,
+  the rewritten candidates of /3.4 (rewrite targets, /4) and the synthesized reversed ones, the tie-breakers of
+  [over.match.best.general]/2 in `Overload.lean` (`Rewrite`, `rewriteTie`, `betterOperator`; C++ `overload.h`),
+  `!(x == y)` for a rewritten `!=`, and the call in operator notation with unsequenced operands (`TExpr.opCall`, C++
+  `TK::OpCall`, ordered by the sequencing step). The machine: a static `typeid` is the table's object
+  (`typeInfoLoc`); a polymorphic one checks S22's conditions with typeid's messages ([basic.life]/8,
+  [class.base.init]/18, [class.cdtor]/5; `typeidClass`), reads the record and gives that class's object, and throws
+  `Program.badTypeid` for /3's null pointer. Policy entries of component 12: one object per type, `name()` the
+  mangled name, `before`'s collation, `hash_code`, the objects' dynamic type and their never being destroyed.
+  `agreement.sh` runs programs with `typeid` under `--terminate-unwind full` too. Bugs found and fixed: `sizeof(X())`
+  ran as the size of an `X` though [dcl.ambig.res]/2 makes it sizeof of a function type, ill-formed (S14's open
+  item) (and the catalogue
+  entry `unevaluated-prvalue-destructor` rested on that reading; its probe is `sizeof(X{})` now); `sizeof(void(*)(int))`
+  was called ill-formed and stops now. `Formal/Typeid.lean` (`typeidTy_ref`, `typeidTy_const_array`, `typeidTy_idem`,
+  `mangle_basic_injective`, `typeInfoTys_none`, `badTypeid_matches_self`, `badTypeid_matches_base`) and
+  `Formal/Overload.lean` (`rewriteTie_asymm`, `betterOperator_asymm`, `selectOperator_correct`,
+  `rewritten_not_better`, `betterOperator_plain`) prove the cheap properties. Catalogue: `sizeof-function-type` (GCC),
+  `typeid-member-without-object` (GCC), `unevaluated-prvalue-destructor` (now Clang and GCC).
+- Next: `using enum` ([enum.udecl]); then an anonymous union of a namespace with internal linkage
+  ([class.union.anon]/2, GCC rejects it); then the names of the `type_info` objects of local classes and
+  enumerations (<local-name>, the mangler has it: it needs the function each is declared in; only when the function's
+  local entities of that name are one, discriminators differing between Clang and GCC; not in constructors and
+  destructors) and of unnamed ones in classes (`Ut_`, with typedef names for linkage purposes, [dcl.typedef]/4); then
+  function types with parameters and parenthesized abstract declarators in type-ids; then the remaining items of S23's
+  list: function-try-blocks and noexcept-specifiers, with the noexcept operator and the implicit exception
+  specifications of [except.spec]/7 to /9; the rest of S14's list (delete-expressions, a virtual assignment operator
+  and `operator=` named explicitly, `d.operator=(x)` and `&D::operator=`, pointers to member functions, reusing S18's
+  representation); S18's small gaps (the composite type of member pointers with similar but not
+  identical member types, class names in `Ty.describe`); [class.cdtor]/2's unspecified values (the provenance of
+  glvalues obtained from `this`); block variables of reference type with static storage duration, and a block
+  variable with static storage duration first initialized during the destruction of static objects; the constant
+  initialization of a pointer converted to a base class (`B* p = &d;` and the `dynamic_cast`s of S22, dynamic in both
+  implementations today, [basic.start.static]/2); S24's small follow-ups (a redeclaration by a qualified name that is
+  not a definition, default arguments in block-scope function declarations, `extern` declarations, the C++
+  ill-formed messages that still differ from the reference's); [class.member.lookup]/6 for unqualified names in a
+  class being defined (only the lookups semantic analysis makes are compared today; S31's `struct S { struct x {};
+  x a; int x; };` among them); the source manager's file names in messages; only after those, the performance of the
+  states' lookups (each allocation's list is scanned) and of the log's reads.
