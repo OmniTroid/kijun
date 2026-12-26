@@ -693,7 +693,42 @@ def catalogue : List Entry := [
     standard := "A declaration of a function with C language linkage and a declaration of a variable that belongs to the global scope, of one name, declare the same entity, whatever namespace the function's declaration is in; a function and a variable cannot be one entity, so the program is ill-formed (the example of [dcl.link]/7: `A::x`)."
     behavior := "GCC accepts a function with C language linkage declared in a namespace with the name of a variable of the global scope, in either order."
     switch := none
-    clang := .lacks probed, gcc := .has probed, msvc := .unknown }
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "namespace-alias-own-name", kind := .missing, rules := ["[basic.scope.scope]/6", "[namespace.alias]/4"]
+    standard := "A namespace-alias-definition whose name is that of a namespace of the same scope and whose qualified-namespace-specifier denotes that namespace (`namespace A {} namespace B = A; namespace A = B;`) declares the name again for the entity it already denotes, so the declarations do not potentially conflict (the example of [basic.scope.scope]/6: \"OK, no effect\")."
+    behavior := "Clang rejects the alias as a redefinition of the namespace."
+    switch := none
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown },
+  { id := "using-directive-undeclared-std", kind := .extension, rules := ["[namespace.udir]/1", "[basic.lookup.udir]/1", "[basic.lookup.general]/1"]
+    standard := "The namespace-name of a using-directive is looked up considering only namespaces, and the program is ill-formed if nothing is found: `using namespace std;` with no declaration of `std` (no header included) is ill-formed; the implicit declarations of the global allocation functions do not introduce `std` ([basic.stc.dynamic.general]/2, note)."
+    behavior := "Clang and GCC accept `using namespace std;` when no namespace `std` is declared, as if it were."
+    switch := none
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "namespace-alias-undeclared-std", kind := .extension, rules := ["[namespace.alias]/1", "[basic.lookup.udir]/1", "[basic.lookup.general]/1"]
+    standard := "The qualified-namespace-specifier of a namespace-alias-definition must denote a namespace found by lookup: `namespace s = std;` with no declaration of `std` is ill-formed."
+    behavior := "GCC accepts the alias, as if `std` were declared."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "namespace-definition-ambiguous-inline", kind := .extension, rules := ["[namespace.def.general]/2", "[basic.lookup.general]/1"]
+    standard := "The identifier of a named-namespace-definition is looked up in the namespace where it appears and in every element of that namespace's inline namespace set; when it finds two namespaces of the name, one there and one in an inline namespace, the lookup is ambiguous and the program is ill-formed."
+    behavior := "Clang accepts the definition, extending one of the two namespaces."
+    switch := none
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown },
+  { id := "c-linkage-internal", kind := .missing, rules := ["[basic.link]/4", "[dcl.link]/5", "[dcl.link]/7"]
+    standard := "A function declared in an unnamed namespace has internal linkage, and a linkage-specification gives C language linkage only to functions and variables whose names have external linkage, so `namespace { extern \"C\" int g() { } }` has no language linkage and is not the same entity as a function with C language linkage of the name in another namespace: both can be defined. [I] Possibly a Core issue: the strict reading separates the two, which then cannot both have the unmangled name the C language linkage of the other gives."
+    behavior := "Clang rejects the second definition as a redefinition of the function; GCC accepts the source and fails to assemble it, both definitions having the symbol of the name."
+    switch := none
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "qualified-definition-two-target-scopes", kind := .extension, rules := ["[dcl.meaning.general]/3", "[basic.scope.scope]/7"]
+    standard := "A declarator whose declarator-id is qualified corresponds to declarations nominable in the namespace, those of its inline namespace set included, and they shall all have the same target scope: `int N::f(int)` when `N` and its inline namespace `I` both declare `int f(int)` is ill-formed."
+    behavior := "Clang accepts the definition, as of one of the two functions."
+    switch := none
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown },
+  { id := "c-linkage-main", kind := .extension, rules := ["[basic.start.main]/3", "[dcl.link]/5"]
+    standard := "A program that declares an entity named `main` with C language linkage, in any namespace, is ill-formed, and the main function shall not be declared with a linkage-specification other than `\"C++\"`: `namespace N { extern \"C\" int main(); }` and `extern \"C\" int main() { }` are ill-formed."
+    behavior := "Clang and GCC accept both."
+    switch := none
+    clang := .has probed, gcc := .has probed, msvc := .unknown }
 ]
 
 /-- The catalogue and the dialects agree: where an entry is modelled and a compiler's
