@@ -172,6 +172,16 @@ than a `member` with a new kind because a using-declaration declares no member (
 every reader of `member` takes the event for a member of the class (`declaredAccess`, the binding of member
 entities, `enumScopeOf`). The log of a program without a member using-declaration is unchanged.
 
+**[I]** (S29) A using-declarator that names a constructor ([class.qual]/1: the search in the class `C` its
+nested-name-specifier names finds `C`'s injected-class-name, the parser's `namesCtor` with the lookup `.own C`)
+commits no event. It "declares that the class inherits the named set of constructor declarations"
+([namespace.udecl]/2) and binds no name (/2's note binds the unqualified-id only "otherwise"), so no search
+may find it, and no read needs answering: constructors themselves have no events (section 3), the set named
+is that of the nominated base class's constructors when the class is complete (/13 with [class.qual]/1), and
+semantic analysis takes the using-declarator from the class's definition (`ClassDef.inherits`) at its closing
+brace. A search for `B` in `D` after `using B::B;` finds `B`'s injected-class-name through the base class, as
+before. The log of every program is unchanged.
+
 A scope is an event so that a declaration can name the scope it inhabits without a second
 counter. In the subset every point is in one unit and no event carries an earlier point, so
 `precedes(X, p)` is `X` before `p` in the log, the state at `p` is `S(p)`, and the scope chain σ at
@@ -643,6 +653,16 @@ definition: a call selecting it through the using-declarator carries that ID (`C
 that function's definition with `this` converted to its class's subobject, and no table gets an entry
 (`Formal/Binding.lean`, `candidates_in_set`; `Formal/Entities.lean`, `pastUsings_point`).
 
+**[I]** (S29) An inherited constructor is no entity of the class that inherits it: [namespace.udecl]/13 treats
+the constructors a using-declarator names "as though they were constructors of the derived class" only when
+looking up the derived class's constructors and forming candidates, and [class.inhctor.init]/1 speaks of "a
+constructor for type `B`" invoked to initialize a `D`. The class's record lists it among its constructors
+(`ClassInfo.ctors`, after its own, so their indices are unchanged) with the base class constructor's `FunId`,
+parameters, `explicit`, deletedness and access and how it was inherited (`CtorInfo.inh`, `Inherited`); an
+initialization selecting it carries that ID (`TExpr.inherit`, `TExpr.inherited`), the machine runs the base
+class constructor's definition, and the table of functions gets no entry (`Formal/Entities.lean`:
+`inheritCtors_tables`, `inheritCtors_none`, `inheritedRaw_from_base`, `inheritedOf_from_base`).
+
 **[I]** Variables are entities with IDs too (S11): the entries of the table of the schema's `VarKey`
 node, `Vars`, an equality-keyed table indexed by `VarId` (`schema/events.schema`, `Events.lean`,
 `src/lang/events.h`). "A variable is introduced by an object declaration that is not the
@@ -879,6 +899,42 @@ The implicit object parameter decides overloads as for the class's own functions
 home's class as its implicit object parameter's; the draft says only "a derived class", and the call converts
 `this` to `A` either way.
 
+**[D]** (S29) [namespace.udecl]/13: "constructors that are named by a using-declaration are treated as though
+they were constructors of the derived class when looking up the constructors of the derived class
+([class.qual]) or forming a set of overload candidates ([over.match.ctor], [over.match.copy],
+[over.match.list])": the candidates of every initialization of a class `D` by a constructor (`ctorCands`, C++
+`ctorCand`) are its own and those it inherits (`ClassInfo.ctors`), in direct-, copy- and list-initialization
+and in the user-defined conversion sequences by a converting constructor (`userByCtor`), `explicit` keeping its
+meaning, a deleted one a candidate, ill-formed if selected. [over.match.funcs.general]/9 excludes "a
+constructor inherited from class type `C` that has a first parameter of type 'reference to cv1 `P`' ... when
+constructing an object of type cv2 `D` if the argument list has exactly one argument and `C` is
+reference-related to `P` and `P` is reference-related to `D`" (`Inherited.exclSingle`, decided at `D`'s closing
+brace): so `B(const B&)` never initializes a `D` from one argument (`ill-inhctor-copy-base.cpp`). **[I]** For a
+constructor inherited through a chain (`C : B { using B::B; }`, `B : A { using A::A; }`), `C` is the class whose
+constructor it is, `A` ([class.inhctor.init]/1's "a constructor for type `B`"), not the intermediate class
+`B`, which is not reference-related to `A`: `C c(a);` for an `A a` is ill-formed, as Clang and GCC decide
+(`ill-inhctor-chain-copy.cpp`).
+
+**[D]** (S29) [over.match.best.general]/2's tie-breaker "`F1` is a constructor for a class `D`, `F2` is a
+constructor for a base class `B` of `D`, and for all arguments the corresponding parameters of `F1` and `F2`
+have the same type", read as written: `D` is the class of `F1`, not the class initialized. It is reachable
+without default arguments, between two inherited constructors: for `D : C, E` with `C : A { C(int); }` and
+`E : A { using A::A; }`, `D`'s `using C::C; using E::E;` give `C(int)` and `A(int)`, and `C(int)` is better
+(`inhctor-tie-break.cpp`; Clang and GCC agree). Between one of `D`'s own constructors and an inherited one it
+cannot apply in the subset: parameters of the same type for all arguments, with no default arguments, make
+the two correspond, and /11 has hidden the inherited one. Each inherited candidate carries its class, the
+classes it derives from, its height in the graph of base classes and its parameter types
+(`Overload.CtorOrigin`, `Inherited.tie`); `Overload.betterCtor` is /2 by the conversion sequences or, if no
+sequence is worse either way, by this tie-breaker (the ones between them in /2 concern conversion functions,
+templates and constraints, which no constructor of the subset has), and the choice is the tournament of O3 with
+it (`chooseCtorOf`; C++ `chooseCtor`). It is asymmetric (`Formal/Overload.lean`, `betterCtor_asymm`, the height
+strictly smaller for a base class), so `selectCtor_correct` holds, and without inherited candidates the choice
+is S28's (`betterCtor_none`; `Formal/Binding.lean`, `chooseCtorOf_none`, `ctorCands_no_inherited`,
+`ctorCands_sublist`). With default arguments of constructors (not in the subset) it decides between a class's
+own constructor and an inherited one, the draft's example (`A(int = 0)` against `B()`). Catalogue
+`inherited-constructor-tie-break-types` (Clang prefers `D(long)` to an inherited `B(short)` for an `int`,
+ignoring the condition on the parameter types; the draft and GCC: ambiguous).
+
 **Fact O2.** `>` is not transitive. That the lexicographic ladder permits a
 cycle even when every rule is asymmetric is proved (`Formal/Overload.lean`).
 The C++ instance: verified with Apple clang 21, each pair below has a winner and the three
@@ -1045,6 +1101,50 @@ delegating constructor's body runs: its lifetime has begun (/11's note), but it 
 for [class.cdtor]/4 and [class.base.init]/18 (the call is "from a constructor", and the object's own
 mem-initializers for its bases have completed); no check distinguishes within the lifetime from under
 construction after the bases, so the earlier start of the lifetime is not lost.
+
+**[I]** (S29) Initialization by an inherited constructor ([class.inhctor.init]). "When a constructor for type `B`
+is invoked to initialize an object of a different type `D` ..., initialization proceeds as if a defaulted
+default constructor were used to initialize the `D` object and each base class subobject from which the
+constructor was inherited, except that the `B` subobject is initialized by the inherited constructor if the
+base class subobject were to be initialized as part of the `D` object" (/1). Semantic analysis decides it at
+`D`'s closing brace, and again once `D`'s default member initializers are elaborated (`elabDmis`), as a plan for
+each inherited constructor (`Inherited.plan`, `inheritInits`): the list of initializations of a most derived
+`D` and the list of a `D` base class subobject (without its virtual base class subobjects), each as
+`dmiInits.members` writes a defaulted default constructor's, with its construction states and records of the
+dynamic type, except that the `B` subobject (by its canonical path, the last of each way the constructor was
+inherited, `Env.inheritPath`) is `TExpr.inherited` and each base class subobject on a way is initialized so, as
+a base class subobject, recursively (the example's `X() = delete` not invoked: `inhctor-example-wxyz.cpp`). The
+parts initialized as a defaulted default constructor would must not make it deleted
+([class.default.ctor]/2; `ClassInfo.defaultBlocked`, `defaultBlockedV`, `dtorBlocked`, the subobjects that do,
+less those the plan initializes otherwise): `D2 f(1.0)` of the example is ill-formed
+(`ill-inhctor-member-no-default.cpp`), and an intermediate class's virtual base class that is the `B` subobject
+does not count (`W` in the example). An initialization by an inherited constructor is `TExpr.inherit`
+(C++ `TK::Inherit`): "the complete initialization is considered to be a single function call; in particular,
+unless omitted, the initialization of the inherited constructor's parameters is sequenced before the
+initialization of any part of the `D` object", so the machine initializes the base class constructor's
+parameters from the arguments first, in the order the sequencing step recorded ([expr.call]/8), then runs the
+list, where `TExpr.inherited` runs the constructor on those parameters, once (no second copy:
+`inhctor-params.cpp`), and they end as a call's do ([expr.call]/7: those of a class with a non-trivial
+destructor at the end of the full-expression, the others when the initialization ends, not when `B`'s
+constructor returns; `call`'s `keep`). "The invocation of the inherited constructor, including the evaluation
+of any arguments, is omitted if the `B` subobject is not to be initialized as part of the `D` object": a `D`
+initialized as a base class subobject (`TExpr.asBase`) whose `B` subobject is within a virtual base class
+subobject (`omits`) runs the second list, which does not reach `B`, and evaluates no argument
+(`Formal/Construction.lean`, `inherit_omitted`; `inhctor-vbase-modes.cpp`, `inhctor-example-vbase.cpp`;
+catalogue `inherited-constructor-omitted-arguments`, Clang evaluating them). [class.inhctor.init]/3: "the
+initialization of the object is complete when the initialization of all subobjects is complete": the list's
+last step records `D` constructed (`inheritInits_last`); there is no body of `D`'s. The states and the records
+behave as for `D`'s own constructor calling `B`'s: `D`'s construction begins after the parameters'
+initializations (so `D d(d.get())` is undefined by [class.cdtor]/1, `ub-inhctor-own-init.cpp`), `B`'s constructor
+runs with `B` as the dynamic type ([class.cdtor]/4, /6: `inhctor-virtual.cpp`, `inhctor-dynamic-cast.cpp`), and
+[except.ctor]/3 destroys the subobjects known to be initialized when an exception ends the initialization
+(`inhctor-throw-base.cpp`, `inhctor-throw-member.cpp`). A delegating constructor whose target is an inherited
+constructor ([class.base.init]/6) has the plan without its last step (`dropConstructed`), its own body after it
+(`inhctor-delegating.cpp`). /2: "if the constructor was inherited from multiple base class subobjects of type
+`B`, the program is ill-formed": **[I]** checked when the constructor is selected, not when it is named: /2
+speaks of "the constructor" invoked in /1, the example's error is at `D1 d1(0)`, and the class `D1` itself is
+well-formed (Clang and GCC agree); `Inherited.subs`, the `B` subobjects its ways reach, one for `D2` of the
+example, whose `B` is a virtual base class (`ill-inhctor-example-2.cpp`, `inhctor-example-2.cpp`).
 
 **[I]** Objects no constructor initializes: aggregate initialization, value- and zero-initialization, vacuous
 initialization, copies of trivially copyable classes and union members made active by assignment get no
@@ -1363,6 +1463,29 @@ object parameters decide otherwise (`mudecl-fn-hide-qualifiers.cpp`; catalogue
 `using-declarator-hidden-ref-qualifier`, GCC not hiding `B::g() &` behind `D::g()`, nor `B::k() const`
 behind `D::k() const &` for a const object).
 
+**[I]** (S29) [namespace.udecl]/11 for constructors: a constructor of the base class that, considered as a member
+of `D`, corresponds to "a declaration of a function ... in `D`" is not in the set a using-declarator naming
+constructors names. Two constructors correspond when they have the same parameter-type-list
+([basic.scope.scope]/4: "both declare constructors", and their object parameters, `D`'s as members of `D`,
+correspond, /3), so the test is equal parameter lists (`inheritedRaw`). `D`'s implicitly declared constructors
+are declarations of functions in `D` too ("is implicitly declared", [class.default.ctor]/1, [class.copy.ctor]/6;
+[special]/1), so `D`'s implicit default constructor hides `B()` (`inhctor-hide-default.cpp`: a protected
+`B()` used for `D d;` by `D`'s default constructor, which inherited it would not be), while `B(const B&)`,
+whose parameter is not `D`'s, stays named ([class.copy.ctor]/11, note: the using-declaration never suppresses
+`D`'s implicit copy constructor) and is excluded from one-argument candidates instead (MODEL 7). A
+using-declarator naming constructors is not a user-declared constructor, so `D`'s default constructor is still
+implicitly declared ([class.default.ctor]/1), deleted when `B` has none (/2; `ill-inhctor-default-deleted.cpp`);
+where `D` declares a constructor of its own, it has no implicit default constructor and an inherited `B()` is
+its default constructor (`inhctor-default-inherited.cpp`). The hiding is decided at `D`'s closing brace, where
+`D`'s constructors are all declared; the set is that of the base class's constructors with its own inherited
+ones (/13 with [class.qual]/1), so constructors are inherited through chains (`inhctor-chain.cpp`). Clang and
+GCC agree on every probe. **[I]** [namespace.udecl]/8 for constructors: two using-declarators of a class
+naming the constructors of one base class are ill-formed (`ill-inhctor-duplicate.cpp`); a constructor named
+through two different direct base classes, each inheriting it ([class.inhctor.init]/2's `D1`, `D2`), is not
+taken as "a declaration ... named by two using-declarators": read so, /8 would make the example's `D2`, which it
+calls well-formed, ill-formed at its definition. Candidate Core issue (/8 against [class.inhctor.init]/2's
+example).
+
 ## 12. Preprocessor
 
 The executable definition is `formal/Cxx/PP/` (phases 1 to 4 of [lex.phases]).
@@ -1457,13 +1580,15 @@ Error = ill-formed(message) | not in the reference yet(message)
     `mudecl-example-11.cpp` and `mudecl-virtual-example.cpp`, which run since S28); `&D::f` for a member
     function a using-declarator names stops with the other pointers to member functions ("a pointer to
     member function", `later-mudecl-fn-member-pointer.cpp`);
-  - (since S26, when using-declarations at namespace and block scope came into the subset) inheriting
-    constructors ("an inheriting constructor", `later-udecl-inheriting-ctor.cpp`, and from several base
-    classes, `later-mudecl-inheriting-ctor-bases.cpp`), using-enum-declarations ("a using-enum-declaration",
+  - (since S26, when using-declarations at namespace and block scope came into the subset)
+    using-enum-declarations ("a using-enum-declaration",
     `later-enum-using.cpp`), `typename` in a using-declarator ("a using-declarator with 'typename'",
     `later-udecl-typename.cpp`), a pack expansion `...` after one, and one naming an operator function or
     a conversion function; from S25 to S26 every using-declaration stopped as "this using-declaration", at
-    namespace, block and class scope;
+    namespace, block and class scope, and from S26 to S29 inheriting constructors stopped as "an inheriting
+    constructor", recognized by a nested-name-specifier whose terminal name was the using-declarator's
+    (`udecl-inheriting-ctor.cpp`, `mudecl-inheriting-ctor-bases.cpp`, which run since S29, when the test became
+    [class.qual]/1's lookup);
   - (since S25, when using-directives, unnamed and inline namespaces and namespace aliases came into the
     subset) attribute-specifier-seqs on a namespace-definition, named or unnamed,
     and on a using-directive ("an attribute"), splice-specifiers in a using-directive or alias, and a
@@ -1515,7 +1640,14 @@ namespace definitions, extended by later definitions, qualified names into them 
 outside a namespace by qualified names, function declarations at block scope, and
 argument-dependent lookup (sections 2.1, 2.3, 3 and the entries below), and (S25) using-directives,
 unnamed and inline namespaces and namespace aliases, and (S26) using-declarations at namespace and block
-scope.
+scope, (S27, S28) member using-declarations, and (S29) inheriting constructors: using-declarators that name
+the constructors of a direct base class ([namespace.udecl]/1 to /3, [class.qual]/1), /11's hiding by the class's
+constructors, the implicitly declared ones included, /13's candidates with [over.match.funcs.general]/9's
+exclusion and [over.match.best.general]/2's tie-breaker, /16's access, and initialization by an inherited
+constructor ([class.inhctor.init]/1 to /3: a single call, as if by defaulted default constructors, the
+invocation omitted where its subobject is a virtual base class's not initialized there; sections 3, 7, 9.1
+and 11). Out of the subset there: default arguments of constructors, the ellipsis, rvalue references, templates
+and dependent using-declarators.
 
 - **[D]** (S24, a fix) [dcl.link]/2: the declaration of a linkage-specification of the form
   `extern "C" declaration` may be a function definition; `extern "C" int f() { ... }` was ill-formed
@@ -3118,6 +3250,22 @@ and the `define` event's bases in `formal/Cxx/Sema/Lookup.lean`; `Sub` and the r
   constructor or assignment operator of the base class is usable for the base class subobject, and
   a protected constructor does not construct a complete object of the base class in a member of the
   derived class, as Clang and GCC both decide.
+- **[I]** (S29) [namespace.udecl]/16: "base-class constructors considered because of a using-declarator are
+  accessible if they would be accessible when used to construct an object of the base class; the
+  accessibility of the using-declaration is ignored". The object of the base class is read as the base class
+  subobject of the `D` object being initialized (it is "an object of the base class"), constructed where `D` is
+  initialized: the constructor is designated in its own class ([class.access.base]/5) and, by the [I] above,
+  has the `D` object as its object for [class.protected]/1 (`Env.ctorAccessOk`, C++ `ctorAccessOk`), as for the
+  base class subobject a constructor of `D` initializes; the object's conversion to its class is not checked
+  (/6 concerns class member access operators), so a private base class does not make the inherited public
+  constructors inaccessible (`inhctor-access-ignored.cpp`). So a protected `B(int)` initializes a `D` in a
+  member of `D` (`inhctor-protected-member.cpp`) and not outside (`ill-inhctor-protected-outside.cpp`), nor in a
+  member of a class derived from `D` (`ill-inhctor-protected-further.cpp`), and a private one only in `B`'s
+  members and friends (`ill-inhctor-private.cpp`): exactly what Clang and GCC do, so no catalogue entry. Read as a
+  complete object of class `B` constructed there, the protected `B(int)` would not initialize a `D` even in `D`'s
+  members, contradicting both. A constructor inherited through a chain is accessed as its own class's (`A`'s for
+  `C : B : A`). No access check is performed at a using-declarator that names constructors ([namespace.udecl]/14),
+  so naming private constructors is well-formed.
 - **[D]** Derived-to-base conversions: a pointer to a complete class converts to a pointer to a base
   class, with at least the qualification: the null pointer value to the null pointer value, a
   pointer to an object of the class to its base class subobject ([conv.ptr]/3). A reference to a

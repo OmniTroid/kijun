@@ -102,7 +102,10 @@ section numbers below refer to it.
   has no function signatures, so /11's hiding of base member functions is semantic analysis's, applied to
   the lookup set each search answers (`Env.hide`), and a member using-declarator's /14 check, which depends
   on it, records the declarations not accessible at its locus (`MemberUsing.inaccessible`, the query
-  `inaccessibleQ`) for semantic analysis to apply to those the using-declarator names.
+  `inaccessibleQ`) for semantic analysis to apply to those the using-declarator names. S29 adds nothing to the
+  log either: a using-declarator that names constructors ([class.qual]/1) binds no name ([namespace.udecl]/2),
+  so no search may find it and no read needs it; constructors have no events, and semantic analysis takes it
+  from the class's definition (`ClassDef.inherits`) at the closing brace (MODEL.md 2.1).
 - A field of type `T?~` is an optional printed only when present (S24), as `T*~` is a list printed only
   when not empty: `Fun.free`'s namespace, `ns:NsId?~`, so that the printed table of functions of a
   program without a namespace-definition stays as it was. In C++ the test is the ID's `NONE`, or the
@@ -693,8 +696,14 @@ Where the work actually stands, and what was deliberately done out of order:
   applied by semantic analysis to each lookup set, the parser having no function signatures), candidates
   with the derived class's implicit object parameter and `this` converted to the named function's class
   along the unique path (/12, /15), /14 for the functions named and access applied to the using-declarator
-  for the function selected, and no overriding (S28; inheriting constructors and `using B::operator=;` are
-  not in yet), and so is
+  for the function selected, and no overriding (S28), and inheriting constructors: using-declarators that
+  name a direct base class's constructors by [class.qual]/1's lookup, no event of the log, the constructors
+  inherited at the class's closing brace without those its own constructors hide (/11), candidates of every
+  initialization by a constructor with [over.match.funcs.general]/9's exclusion and the tie-breaker of
+  [over.match.best.general]/2, access as for the base class subobject (/16), and the initialization by one a
+  single call, as if by defaulted default constructors, with a plan decided by semantic analysis and the
+  invocation omitted for a virtual base class subobject not initialized there ([class.inhctor.init]; S29;
+  `using B::operator=;` is not in yet), and so is
   overloading of functions, member functions,
   constructors and assignment operators (S3, S4); templates are not.
 - Step 1 is built for what the subset uses (S6):

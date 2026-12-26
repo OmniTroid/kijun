@@ -111,7 +111,7 @@ DESIGN.md, build order).
   below); and named namespaces with qualified names and argument-dependent lookup (S24, below); and
   using-directives, unnamed and inline namespaces and namespace aliases (S25, below); and using-declarations
   at namespace and block scope (S26, below); and member using-declarations of members other than functions
-  (S27, below), and of member functions (S28, below).
+  (S27, below), and of member functions (S28, below); and inheriting constructors (S29, below).
   `tests/run/run.py` checks each
   program's result against its expectation and against binaries built by the
   compilers.
@@ -442,13 +442,50 @@ DESIGN.md, build order).
   with the other pointers to member functions. [I] /8 is still the parser's, before the hiding (MODEL 11).
   Catalogue: `using-declarator-hidden-inaccessible` (Clang and GCC), `using-declarator-hidden-inaccessible-earlier`
   (Clang), `using-declarator-hidden-ref-qualifier` (GCC).
-- Next: inheriting constructors ([class.inhctor.init], [namespace.udecl]/13, /16's constructor part,
-  [over.match.best]'s tie-break for constructors of a derived class, the notes of [class.default.ctor] and
-  [class.copy.ctor]; `later-udecl-inheriting-ctor.cpp`, `later-mudecl-inheriting-ctor-bases.cpp`); then
-  `using B::operator=;` (`later-mudecl-operator-assign.cpp`); then a member using-declarator naming a type
+- Inheriting constructors (S29, MODEL 2.1, 3, 7, 9.1, 11 and 14): a using-declarator names a constructor when
+  the search in the class `C` its nested-name-specifier names finds `C`'s injected-class-name ([class.qual]/1;
+  the lookup `.own C`, `namesCtor` in both parsers, replacing S26's textual `inheritsCtor`), so `using T::B;`
+  through an alias does and `using T::T;` finds nothing (catalogue `using-declarator-constructor-terminal-name`,
+  Clang and GCC); at namespace or block scope it is ill-formed by [namespace.udecl]/7, in a class it names a
+  direct base class (/3) once (/8), with no access check (/14), and it is no event: it binds no name (/2), so the
+  log of every program is unchanged (`ClassDef.inherits`, C++ `ast.inherits`). At the closing brace semantic
+  analysis computes the constructors the class inherits (`inheritCtors`, `inheritedRaw`, `inheritedOf`; C++
+  `inheritCtors`): each nominated base class's, its inherited ones included (chains), less those with the
+  parameters of one of the class's own, the implicitly declared ones included (/11), each once by its `FunId`
+  with its ways and base class subobjects (`CtorInfo.inh`, `Inherited`), appended to `ClassInfo.ctors`; no new
+  `FunId`. They are candidates of every initialization by a constructor (/13: `ctorCands`, `chooseCtor`,
+  `userByCtor`, `copyFrom`, `defaultCtor`), `explicit` and deletedness kept, but not for one argument when
+  [over.match.funcs.general]/9 excludes them (`exclSingle`, [I] `C` the class whose constructor it is); the
+  tie-breaker of [over.match.best.general]/2 between constructors of a class and of its base class is
+  `Overload.betterCtor` (`CtorOrigin`, `chooseCtorOf`), reachable between two inherited ones; access is /16's,
+  [I] as for the base class subobject of the object initialized (`Env.ctorAccessOk`); a class with them is not
+  an aggregate ([dcl.init.aggr]/1), and one without a default constructor of its own has an inherited one as its
+  default constructor. An initialization by one is `TExpr.inherit` (C++ `TK::Inherit`) with the class's plan,
+  decided at the closing brace and again after its default member initializers (`Inherited.plan`,
+  `inheritInits`): the lists of a most derived object and of a base class subobject, as defaulted default
+  constructors would initialize the class and each base class subobject on a way, the constructor's subobject
+  `TExpr.inherited`, with their construction states, records of the dynamic type and `TExpr.done` steps, the
+  parts not making them deleted ([class.default.ctor]/2: `ClassInfo.defaultBlocked`); /2 (two base class
+  subobjects of the constructor's class) is ill-formed when selected. The machine initializes the parameters
+  first, once, then runs the list, the constructor on those parameters (`inheritInto`, `inheritedInto`, `call`'s
+  `keep`); as a base class subobject whose constructor's subobject is a virtual base class's, the arguments are
+  not evaluated (`omits`; catalogue `inherited-constructor-omitted-arguments`, Clang). `Formal/Overload.lean`
+  (`betterCtor_asymm`, `selectCtor_correct`, `betterCtor_none`), `Formal/Entities.lean` (`inheritCtors_tables`,
+  `inheritCtors_none`, `inheritedOf_from_base`), `Formal/Binding.lean` (`ctorCands_sublist`,
+  `ctorCands_no_inherited`, `chooseCtorOf_none`) and `Formal/Construction.lean` (`inheritInits_last`,
+  `inheritExpr_plan`, `inheritInto_params_first`, `inherit_omitted`) prove the cheap properties. Catalogue:
+  `using-declarator-constructor-terminal-name` (Clang and GCC), `inherited-constructor-tie-break-types`,
+  `inherited-constructor-omitted-arguments` (Clang). Default arguments of constructors, the ellipsis, rvalue
+  references and templates stay outside the subset.
+- Next: `using B::operator=;` (`later-mudecl-operator-assign.cpp`, with [class.copy.assign]'s note that a
+  using-declaration does not suppress the implicit copy assignment operator); then a member using-declarator naming a type
   beside a member of its name that is not one ([basic.lookup.general]/4 in a class search,
   `later-mudecl-type-beside-member.cpp`); then [namespace.udecl]/8 for functions in semantic analysis after
-  /11's hiding (MODEL 11 [I]); then a way to provide `<typeinfo>`'s declarations of `std::type_info` and `std::bad_cast` (DESIGN.md,
+  /11's hiding (MODEL 11 [I]); then the bug S29 found: a default member initializer that an implicitly defined
+  default constructor performed in place uses (`dmiInits.members`, and so an inherited constructor's plan) is not
+  a full-expression of its own, so its temporaries live to the end of the enclosing one ([intro.execution]/5;
+  `struct D { int y = S().v; M m; }; D d;`, with `~S()` printing `s` and `M()` `m`, prints `ms` where Clang and
+  GCC print `sm`); then a way to provide `<typeinfo>`'s declarations of `std::type_info` and `std::bad_cast` (DESIGN.md,
   component 12, proposes a header of the implementation); then `dynamic_cast` to reference types and
   `typeid`, which then wait for nothing (`std::bad_cast` for [expr.dynamic.cast]/10 and `std::type_info`,
   which must be declared before a `typeid`, [expr.typeid]/8; [class.cdtor]/5 then reuses S22's checks); then
