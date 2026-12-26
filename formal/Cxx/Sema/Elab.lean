@@ -901,6 +901,9 @@ structure Env where
   analyzed (MODEL.md 3): the keys, so the target scopes, of the classes and enumerations. -/
   classKeys : Lookup.Classes := #[]
   enumKeys : Lookup.Enums := #[]
+  /-- The parser's table of namespaces, keyed by their enclosing namespace's scope ([namespace.def.general]/2,
+  [namespace.unnamed]/1). -/
+  nsKeys : Lookup.Namespaces := #[]
   /-- The scope of the innermost namespace enclosing what is being analyzed: the namespace a
   declaration of namespace scope inhabits, or the target namespace of the function or of the class
   of the member function whose body it is ([basic.scope.namespace]/1). -/
@@ -1044,6 +1047,54 @@ def Env.bound (env : Env) (r : Ref) : Option VarInfo :=
     | some n, some o => if n != o then { v with via := some (n, o) } else v
     | _, _ => v
 
+/-- The namespace whose scope is `s`, none for the global scope, by the event that opened it. -/
+def Env.nsOfScope (env : Env) (s : Lookup.ScopeId) : Option Lookup.NsId :=
+  match env.log.lookup ⟨s.val⟩ with
+  | some (.scope (.namedNs n) _) => some n
+  | _ => none
+
+/-- The scope a declaration's event binds its name in. -/
+def Env.declScopeOf (env : Env) (i : Nat) : Option Lookup.ScopeId :=
+  match env.log.lookup ⟨i⟩ with
+  | some (.decl sc _ _) => some sc
+  | _ => none
+
+/-- Whether namespace `ns` has internal linkage ([basic.link]/4): it is an unnamed namespace or one
+declared, directly or indirectly, within one; the global namespace (none) does not. -/
+def Env.internalNs (env : Env) : Nat → Option Lookup.NsId → Bool
+  | 0, _ => false
+  | _ + 1, none => false
+  | fuel + 1, some ns => match env.nsKeys.get? ns with
+    | some (.unnamed _) => true
+    | some (.named p _) => env.internalNs fuel (env.nsOfScope p)
+    | none => false
+
+/-- The scopes of the inline namespaces of the namespace whose scope is `s`, by the directives of
+inline namespaces inserted there ([namespace.def.general]/6, /7). -/
+def Env.inlinesOf (env : Env) (s : Lookup.ScopeId) : List Lookup.ScopeId :=
+  (Lookup.answer env.log (.directives s)).filterMap fun e => match e.2 with
+    | .usingDirective _ _ t _ true => some t
+    | _ => none
+
+/-- For the scope of an inline namespace, the scope of the namespace enclosing it, where its first
+definition inserted the directive that records it inline ([namespace.def.general]/4, /6). -/
+def Env.inlineParent (env : Env) (s : Lookup.ScopeId) : Option Lookup.ScopeId :=
+  match (env.nsOfScope s).bind env.nsKeys.get? with
+  | some (.named p _) | some (.unnamed p) => if (env.inlinesOf p).contains s then some p else none
+  | none => none
+
+/-- [basic.lookup.general]/1 for the declarations neither of types nor of namespaces that a lookup found
+by several searches (`Lookup.unite`), which only semantic analysis can tell apart: unless they all
+denote functions (an overload set) or are one declaration found more than once, they are ambiguous.
+Two declarations of which one declares a variable, an enumerator or a parameter (`Env.entity`) are not
+of one entity: the subset declares each of those once. Not for a member found in a class scope. -/
+def Env.ambiguousRef (env : Env) (r : Ref) : Bool :=
+  r.naming.isNone && r.decls.length > 1 && r.decls.any fun i => (env.entity i).isSome
+
+/-- The message for it. -/
+def ambiguousRefMessage (n : String) : String :=
+  s!"'{n}' is ambiguous: lookup finds declarations of it that do not denote one entity and are not all of functions ([basic.lookup.general]/1)"
+
 /-- What argument-dependent lookup reads of the program's classes and enumerations at the point
 analysis has reached ([basic.lookup.argdep]/3, /4; `Adl.Tables`): the class each is a member of, as
 the log declares it, the direct base classes of a complete class, and the namespaces enclosing
@@ -1055,7 +1106,9 @@ def Env.adlTables (env : Env) : Adl.Tables :=
       | _ => none
     bases := fun c => ((env.classes.find? (·.id == c)).map fun ci => ci.bases.map (·.1)).getD []
     classNs := env.classNs 1000
-    enumNs := env.enumNs }
+    enumNs := env.enumNs
+    inlineParent := env.inlineParent
+    inlines := env.inlinesOf }
 
 /-- Whether the declaration of event `i` binds a name in a scope that is not a namespace scope: for a
 function, a declaration at block scope ([basic.lookup.argdep]/1, [dcl.meaning.general]/3). -/
@@ -2997,6 +3050,7 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
       | some (id, c) => .ok { e := .thisPtr, ty := .ptr c (.classT id), cat := .prvalue }
       | none => err env "'this' outside a member function"
     | .ident n r =>
+      if env.ambiguousRef r then err env (ambiguousRefMessage n) else
       -- bound to the declaration lookup found (MODEL.md 14)
       match env.bound r with
       | some v =>
@@ -3587,6 +3641,7 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
             | some ms => memberCall mf.decl ms desig n (some (obj, id)) true
         | _ => err env s!"the operand of '{if arrow then "->" else "."}' does not have class type"
       | .ident n r =>
+        if env.ambiguousRef r then err env (ambiguousRefMessage n) else
         match env.bound r with
         | some _ => err env s!"'{n}' is not a function"
         | none =>
@@ -6433,6 +6488,16 @@ def elabDecl1 (env : Env) (prog : Program) : TopDecl → Except Err (Env × Prog
             let env ← elabMethod 100000 env cls md (f.body.getD [])
             pure (env, prog)
     | none => do
+      -- [basic.link]/4: a function of a namespace with internal linkage has internal linkage, so a
+      -- linkage-specification gives it no language linkage ([dcl.link]/5: only to functions and
+      -- variables whose names have external linkage), and [dcl.link]/7 makes it one entity with no
+      -- other declaration
+      let f := if f.cLinkage && env.internalNs 1000 f.ns then { f with cLinkage := false } else f
+      -- [basic.start.main]/3: a program that declares an entity named main with C language linkage, in
+      -- any namespace, is ill-formed (and the main function is declared with no linkage-specification
+      -- other than "C++")
+      if f.name == "main" && f.cLinkage then
+        return ← err env "an entity named 'main' is declared with C language linkage ([basic.start.main]/3)"
       -- A function with C language linkage that the machine models counts as defined
       -- (DESIGN.md, component 10).
       let modelled := f.cLinkage && f.name == "putchar" && f.ret == .basic .int &&
@@ -6473,16 +6538,24 @@ def elabDecl1 (env : Env) (prog : Program) : TopDecl → Except Err (Env × Prog
       -- qualification); in one scope they declare the same function ([basic.link]/8), as do two
       -- declarations of the name with C language linkage ([dcl.link]/7); otherwise they declare
       -- overloads. The function is decided from the declaration's key (`Fun.same`, MODEL.md 3).
+      -- [dcl.meaning.general]/3: a qualified declarator-id corresponds to declarations nominable in the
+      -- namespace it nominates (`f.prior`: declared before it, not inhabiting a block scope, of its
+      -- scope or of an element of its inline namespace set, [basic.scope.scope]/7), all of one target
+      -- scope, the declaration's
+      let f ← if !f.qualified then pure f else do
+        let nss := (f.prior.decls.filterMap fun i => (env.declScopeOf i).map fun s => (env.nsOfScope s, s)).foldl
+          (fun l x => if l.any (·.1 == x.1) then l else l ++ [x]) []
+        let hits := nss.filter fun (ns, _) => env.funs.any fun (_, sg) =>
+          ((env.fns.get? sg.fn).any (·.same (.free f.name ps f.cLinkage ns))) && sg.ids.any f.prior.decls.contains
+        match hits with
+        | [] => err env s!"no function '{f.name}' of this type is declared in the namespace before its definition by a qualified name ([dcl.meaning.general]/3)"
+        | [(ns, s)] => pure { f with ns := ns, nsScope := s }
+        | _ => err env s!"the definition of '{f.name}' by a qualified name corresponds to declarations of more than one namespace ([dcl.meaning.general]/3: they shall have the same target scope)"
       let key : Lookup.Fun := .free f.name ps f.cLinkage f.ns
       -- [dcl.link]/7: a function with C language linkage and a variable that belongs to the global
       -- scope, of one name, declare the same entity
       if f.cLinkage && f.ns.isSome && (env.vars.find? (.named ⟨0⟩ f.name)).isSome then
         return ← err env s!"'{f.name}' is declared as a variable of the global scope and as a function with C language linkage ([dcl.link]/7)"
-      -- [dcl.meaning.general]/3: a qualified declarator-id corresponds to a declaration nominable in
-      -- the namespace it nominates: declared before it, not inhabiting a block scope
-      -- ([basic.scope.scope]/7)
-      if f.qualified && !env.funs.any (fun (_, sg) => ((env.fns.get? sg.fn).any (·.same key)) && sg.ids.any (!env.inBlockScope ·)) then
-        return ← err env s!"no function '{f.name}' of this type is declared in the namespace before its definition by a qualified name ([dcl.meaning.general]/3)"
       let (env, fid) := env.declareFun key
       -- the other functions of that name are those the innermost lookup found
       let found (s : FunSig) : Bool := s.ids.any f.prior.decls.contains
@@ -6547,7 +6620,8 @@ where the previous declaration ended and advances past the events of the declara
 reaches; after it, past all its events. -/
 def elabDecl (env : Env) (prog : Program) (d : TopDecl) (st : Lookup.State) : Except Err (Env × Program) := do
   let log := st.log
-  let (env, prog) ← elabDecl1 { env with log := log, classKeys := st.classes, enumKeys := st.enums, nsHere := st.innermostNs.id } prog d
+  let (env, prog) ← elabDecl1 { env with log := log, classKeys := st.classes, enumKeys := st.enums, nsKeys := st.namespaces,
+                                          nsHere := st.innermostNs.id } prog d
   -- the block variables with static storage duration its function bodies declared, globals of the
   -- program ([basic.stc.static]/1)
   let prog := { prog with globals := env.staticGlobals ++ prog.globals }

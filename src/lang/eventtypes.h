@@ -7,7 +7,7 @@ namespace lang {
 namespace lookup {
 
 // The kind of scope (Region in EventTypes.lean): the namespace scope of the global namespace
-// ([basic.scope.namespace]/1), the scope of a named namespace, a block scope, a class scope, a
+// ([basic.scope.namespace]/1), the scope of a namespace other than the global one (named or unnamed), a block scope, a class scope, a
 // complete-class context of a class ([class.mem.general]/7), an enumeration scope
 // ([basic.scope.enum]/1), or the function parameter scope of a parameter-declaration-clause
 // ([basic.scope.param]/1), entered again for the function body.
@@ -22,9 +22,11 @@ struct ScopeRegion {
 // What a name is, as far as the parser needs to know: a type-name (and whether a typedef-name),
 // something that is not a type, a namespace-name ([namespace.def.general]/2: the namespace, and
 // the scope its first definition opened, which every definition extending it enters again,
-// [basic.scope.namespace]/1), or nothing.
+// [basic.scope.namespace]/1), a namespace alias ([namespace.alias]/3: the namespace it denotes, its
+// underlying entity, /4, and that namespace's scope; an alias introduces no entity, MODEL.md 3), or
+// nothing.
 struct Kind {
-  enum K : u8 { None, Type, NonType, Namespace } k = None;
+  enum K : u8 { None, Type, NonType, Namespace, NsAlias } k = None;
   TypeId ty = 0;
   bool typedef_ = false;
   NsId ns;
@@ -32,6 +34,11 @@ struct Kind {
   static Kind type(TypeId t, bool td = false) { Kind x; x.k = Type; x.ty = t; x.typedef_ = td; return x; }
   static Kind nonType() { Kind x; x.k = NonType; return x; }
   static Kind nspace(NsId n, ScopeId s) { Kind x; x.k = Namespace; x.ns = n; x.scope = s; return x; }
+  static Kind nsAlias(NsId n, ScopeId s) { Kind x; x.k = NsAlias; x.ns = n; x.scope = s; return x; }
+  bool isType() const { return k == Type; }
+  // A namespace-name: a namespace's or a namespace alias's ([namespace.def.general]/1, the grammar;
+  // Kind.isNamespace). Its namespace and scope are `ns` and `scope` (Kind.nsOf?).
+  bool isNamespace() const { return k == Namespace || k == NsAlias; }
 };
 
 // The ref-qualifier of a member function ([dcl.fct]/1): 0 for `&`, 1 for `&&`, -1 for none
@@ -99,6 +106,7 @@ inline void printKind(FILE* f, const Kind& k, const PrintCx& cx) {
   if (k.k == Kind::None) { fputs("none", f); return; }
   if (k.k == Kind::NonType) { fputs("nontype", f); return; }
   if (k.k == Kind::Namespace) { fprintf(f, "namespace(%u,%u)", k.ns.v, k.scope.v); return; }
+  if (k.k == Kind::NsAlias) { fprintf(f, "namespaceAlias(%u,%u)", k.ns.v, k.scope.v); return; }
   fputs(k.typedef_ ? "typedef(" : "type(", f);
   printTy(f, k.ty, cx);
   fputs(")", f);

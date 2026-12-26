@@ -50,7 +50,7 @@ struct VarId {
   bool operator!=(VarId o) const { return v != o.v; }
 };
 
-// A named namespace, an entity (MODEL.md 3): its index in the table of namespaces, decided by the parser from the key of the namespace-definition that introduces its name ([namespace.def.general]/2); the definitions that extend it have it. The global namespace has no declaration ([basic.namespace.general]/3) and no NsId.
+// A namespace other than the global one, an entity (MODEL.md 3): its index in the table of namespaces, decided by the parser from the key of the namespace-definition that introduces its name ([namespace.def.general]/2), or of the first unnamed-namespace-definition of its scope ([namespace.unnamed]/1); the definitions that extend it have it. The global namespace has no declaration ([basic.namespace.general]/3) and no NsId.
 struct NsId {
   u32 v = 0xffffffffu;
   bool operator==(NsId o) const { return v == o.v; }

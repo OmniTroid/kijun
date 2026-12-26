@@ -4,9 +4,10 @@ call's arguments (/3) and their associated namespaces (/4), as one pure function
 what the tables of the program say of classes and enumerations. The search of each associated
 namespace for the name is the classification query (`Lookup.Lookup.fnsIn`), so its reads are
 recorded; semantic analysis adds the functions it finds to the candidates overload resolution ranks
-(`Elab.lean`, MODEL.md 14). The subset has no templates, friends, inline namespaces or modules, so
-the template arguments of /3, the friends and the module rule of /4 and the inline namespace sets do
-not arise. Mirrored by `src/lang/adl.h`. -/
+(`Elab.lean`, MODEL.md 14). The subset has no templates, friends or modules, so the template
+arguments of /3 and the friends and the module rule of /4 do not arise; inline namespaces do (since
+S25): the associated namespaces are the innermost enclosing non-inline namespaces of the associated
+entities and the elements of their inline namespace sets (/4). Mirrored by `src/lang/adl.h`. -/
 namespace Cxx.Adl
 open Cxx.Lookup (ClassId EnumId ScopeId)
 
@@ -21,6 +22,11 @@ structure Tables where
   bases : ClassId → List ClassId
   classNs : ClassId → ScopeId
   enumNs : EnumId → ScopeId
+  /-- For the scope of an inline namespace, that of the namespace enclosing it; none for any other
+  namespace ([namespace.def.general]/4, /6). -/
+  inlineParent : ScopeId → Option ScopeId := fun _ => none
+  /-- The scopes of the inline namespaces of a namespace, by its scope ([namespace.def.general]/7). -/
+  inlines : ScopeId → List ScopeId := fun _ => []
 
 /-- An associated entity ([basic.lookup.argdep]/3): a class or an enumeration. -/
 inductive Entity where
@@ -66,11 +72,29 @@ def dedup {α : Type} [DecidableEq α] : List α → List α
   | [] => []
   | x :: xs => x :: (dedup xs).filter (· ≠ x)
 
+/-- The innermost enclosing non-inline namespace of the namespace whose scope is `s`, by its scope: the
+namespace itself, unless it is inline, and then that of the namespace enclosing it
+([basic.lookup.argdep]/4). -/
+def nonInline (tb : Tables) : Nat → ScopeId → ScopeId
+  | 0, s => s
+  | fuel + 1, s => match tb.inlineParent s with
+    | some p => nonInline tb fuel p
+    | none => s
+
+/-- The scopes `acc` with the inline namespace sets of the namespaces of the scopes `todo`, the
+transitive closure of their inline namespaces ([namespace.def.general]/7), each once. -/
+def inlineSet (tb : Tables) : Nat → List ScopeId → List ScopeId → List ScopeId
+  | 0, _, acc => acc
+  | _ + 1, [], acc => acc
+  | fuel + 1, s :: rest, acc =>
+    let new := (tb.inlines s).foldl (fun l x => if (acc ++ l).contains x then l else l ++ [x]) []
+    inlineSet tb fuel (rest ++ new) (acc ++ new)
+
 /-- [basic.lookup.argdep]/4: the associated namespaces of a call, by their scopes: the innermost
-enclosing namespaces of the associated entities of its arguments' types, each once (the inline
-namespace sets of the subset are empty). -/
+enclosing non-inline namespaces of the associated entities of its arguments' types and every element
+of their inline namespace sets, each once. -/
 def namespaces (tb : Tables) (args : List Ty) : List ScopeId :=
-  dedup ((args.flatMap (entities tb)).map (·.ns tb))
+  dedup ((dedup ((args.flatMap (entities tb)).map fun e => nonInline tb 1000 (e.ns tb))).flatMap fun s => inlineSet tb 1000 [s] [s])
 
 /-- The declarations argument-dependent lookup finds, given what the search of each associated
 namespace finds (`search`, the classification query `fnsIn` at the point of the call): those of

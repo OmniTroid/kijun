@@ -8,7 +8,7 @@
 namespace lang {
 namespace lookup {
 
-enum class EventKind : u8 { Scope, Decl, Member, ClassDecl, Define, Complete, EnumComplete };
+enum class EventKind : u8 { Scope, Decl, Member, ClassDecl, Define, Complete, EnumComplete, UsingDirective };
 
 // An effect of translation on the state (MODEL.md 2.1); the log only grows.
 struct Event {
@@ -28,6 +28,10 @@ struct Event {
   bool isFinal{};
   Span head{};
   EnumId enm{};
+  NsId ns{};
+  ScopeId nsScope{};
+  Span encl{};
+  bool isInline{};
   // A scope is entered for the first time ([basic.scope.scope]/1); `guard` for one whose declarations also conflict with its parent's ([basic.scope.block]/2).
   static Event mkScope(lookup::ScopeRegion region, bool guard) {
     Event x{};
@@ -89,6 +93,17 @@ struct Event {
     Event x{};
     x.tag = EventKind::EnumComplete;
     x.enm = enm;
+    return x;
+  }
+  // A using-directive inhabits `scope` and nominates the namespace `ns`, whose scope is `nsScope`, inside the namespaces whose scopes are `encl`, innermost first, the global scope last ([namespace.udir]/1, [basic.lookup.unqual]/2: which scopes contain it); also the one implicitly inserted into the enclosing namespace for an unnamed namespace ([namespace.unnamed]/1) and an inline namespace ([namespace.def.general]/6), at the definition that introduces it, with `isInline` for the latter: so the inline namespace set of a namespace is that of the directives with `isInline` in its scope, transitively (/7).
+  static Event mkUsingDirective(ScopeId scope, NsId ns, ScopeId nsScope, Span encl, bool isInline) {
+    Event x{};
+    x.tag = EventKind::UsingDirective;
+    x.scope = scope;
+    x.ns = ns;
+    x.nsScope = nsScope;
+    x.encl = encl;
+    x.isInline = isInline;
     return x;
   }
 };
@@ -185,9 +200,9 @@ struct EnumKey {
   }
 };
 
-enum class NsKeyKind : u8 { Named };
+enum class NsKeyKind : u8 { Named, Unnamed };
 
-// The key of a named namespace (MODEL.md 3): the namespace-definitions with equal keys define one namespace, the first introducing its name and each later one extending it ([namespace.def.general]/2, [basic.link]/8).
+// The key of a namespace other than the global one (MODEL.md 3): the namespace-definitions with equal keys define one namespace, the first introducing its name and each later one extending it ([namespace.def.general]/2, [basic.link]/8).
 struct NsKey {
   NsKeyKind tag;
   ScopeId scope{};
@@ -200,11 +215,20 @@ struct NsKey {
     x.name = name;
     return x;
   }
+  // The unnamed namespace of the namespace whose scope is `scope`: every unnamed-namespace-definition there names it, one unique identifier per translation unit ([namespace.unnamed]/1).
+  static NsKey mkUnnamed(ScopeId scope) {
+    NsKey x{};
+    x.tag = NsKeyKind::Unnamed;
+    x.scope = scope;
+    return x;
+  }
   bool operator==(const NsKey& o) const {
     if (tag != o.tag) return false;
     switch (tag) {
       case NsKeyKind::Named:
         return scope == o.scope && name == o.name;
+      case NsKeyKind::Unnamed:
+        return scope == o.scope;
     }
     return false;
   }
@@ -340,7 +364,7 @@ struct VarKey {
   }
 };
 
-enum class ReadKind : u8 { Names, Member, Cls, Complete, EnumComplete };
+enum class ReadKind : u8 { Names, Member, Cls, Complete, EnumComplete, Directives };
 
 // What a query reads from the log (MODEL.md 5): the events that answer the read.
 struct Read {
@@ -386,6 +410,13 @@ struct Read {
     x.enm = enm;
     return x;
   }
+  // The using-directives that inhabit `scope` ([basic.lookup.unqual]/1, [namespace.qual]/1), and with them the inline namespaces of a namespace scope ([namespace.def.general]/6, /7).
+  static Read mkDirectives(ScopeId scope) {
+    Read x{};
+    x.tag = ReadKind::Directives;
+    x.scope = scope;
+    return x;
+  }
 };
 
 // The table of Event nodes, indexed by EventId; it only grows, except that a parse hypothesis
@@ -395,6 +426,7 @@ struct EventTable {
   Vec<ClassId> poolClassId;
   Vec<Access> poolAccess;
   Vec<u32> poolNat;
+  Vec<ScopeId> poolScopeId;
   u32 size() const { return v.n; }
   EventId push(const Event& e) {
     v.push(e);
@@ -450,7 +482,7 @@ struct Enums {
   void truncate(u32 n) { v.n = n; }
 };
 
-// The table of named namespaces, in the order of the definitions that introduce their names.
+// The table of namespaces other than the global one, in the order of the definitions that introduce them.
 // Its entries are keys compared by equality (Namespaces.declare in Events.lean); it only grows,
 // except that a parse hypothesis that fails drops what it added (`truncate`).
 struct Namespaces {
@@ -579,6 +611,19 @@ inline void print(FILE* f, const Event& x, const EventTable& log, const PrintCx&
       fputs(" enm=", f);
       printId(f, x.enm.v);
       return;
+    case EventKind::UsingDirective:
+      fputs("usingDirective", f);
+      fputs(" scope=", f);
+      printId(f, x.scope.v);
+      fputs(" ns=", f);
+      printId(f, x.ns.v);
+      fputs(" nsScope=", f);
+      printId(f, x.nsScope.v);
+      fputs(" encl=", f);
+      printList(f, x.encl, [&](u32 i) { printId(f, log.poolScopeId[i].v); });
+      fputs(" isInline=", f);
+      printBool(f, x.isInline, cx);
+      return;
   }
 }
 
@@ -644,6 +689,11 @@ inline void print(FILE* f, const NsKey& x, const Namespaces& log, const PrintCx&
       printId(f, x.scope.v);
       fputs(" name=", f);
       printString(f, x.name, cx);
+      return;
+    case NsKeyKind::Unnamed:
+      fputs("unnamed", f);
+      fputs(" scope=", f);
+      printId(f, x.scope.v);
       return;
   }
 }
@@ -809,6 +859,11 @@ inline void print(FILE* f, const Read& x, const EventTable& log, const PrintCx& 
       fputs(" enm=", f);
       printId(f, x.enm.v);
       return;
+    case ReadKind::Directives:
+      fputs("directives", f);
+      fputs(" scope=", f);
+      printId(f, x.scope.v);
+      return;
   }
 }
 
@@ -826,6 +881,8 @@ inline bool matches(const Read& r, const Event& e) {
       return (e.tag == EventKind::Complete && r.cls == e.cls);
     case ReadKind::EnumComplete:
       return (e.tag == EventKind::EnumComplete && r.enm == e.enm);
+    case ReadKind::Directives:
+      return (e.tag == EventKind::UsingDirective && r.scope == e.scope);
   }
   return false;
 }

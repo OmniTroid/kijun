@@ -86,13 +86,14 @@ def scopeEntry (st : State) (n : String) : Option (Option Ty × Bool) :=
   match (classify { st := st, lookup := .innermost } n).kind with
   | .none => none
   | .type t td => some (some t, td)
-  | .nonType | .nspace .. => some (none, false)
+  | .nonType | .nspace .. | .nsAlias .. => some (none, false)
 
 /-- [basic.scope.scope]/6: a declaration of `n` other than a namespace-definition corresponds to, and
 conflicts with, a namespace-name `n` of the same scope ([namespace.def.general]/2). -/
 def notNamespace (st : State) (n : String) (ts : List Token) : Except Err Unit :=
   match (classify { st := st, lookup := .innermost } n).kind with
   | .nspace .. => fail ts s!"'{n}' is declared as a namespace in this scope, a different entity ([basic.scope.scope]/6)"
+  | .nsAlias .. => fail ts s!"'{n}' is declared as a namespace alias in this scope, a different entity ([basic.scope.scope]/6)"
   | _ => pure ()
 
 /-- Qualified lookup of `n` in class `cls`: `some t` with the type it names if it is a type member,
@@ -101,7 +102,7 @@ def qualMember (st : State) (cls : Lookup.ClassId) (n : String) : Option (Option
   let f := classify { st := st, lookup := .member cls } n
   match f.kind with
   | .type t _ => some (some t)
-  | .nonType | .nspace .. => some none
+  | .nonType | .nspace .. | .nsAlias .. => some none
   | .none => none
 
 /-- The private or protected member type that an unqualified lookup of the name at the head of
@@ -120,7 +121,8 @@ classes being ambiguous (/5), is ill-formed where its result is used. -/
 def checkAmbiguous (st : State) (ts : List Token) (typeOnly : Bool := false) : Except Err Unit :=
   match ts with
   | { tok := .ident n, .. } :: _ =>
-    if (classify { st := st, lookup := if typeOnly then .typeOnly else .unqual } n).ambiguous then fail ts (Lookup.ambiguousMessage n)
+    let f := classify { st := st, lookup := if typeOnly then .typeOnly else .unqual } n
+    if f.ambiguous then fail ts (f.ambiguityMessage n)
     else pure ()
   | _ => pure ()
 
@@ -159,8 +161,8 @@ def nestedName (st : State) (ts : List Token) : Except Err (Option (Nested × Li
     let f := classify { st := st, lookup := .nested } n
     match f.kind with
     | .type t _ => if f.inaccessible then fail ts s!"'{n}' is a private or protected member" else (go (.ty t) rest).map some
-    | .nspace ns sc => (go (.ns { id := sc, region := .namedNs ns }) rest).map some
-    | _ => if f.ambiguous then fail ts (Lookup.ambiguousMessage n) else .ok none
+    | .nspace ns sc | .nsAlias ns sc => (go (.ns { id := sc, region := .namedNs ns }) rest).map some
+    | _ => if f.ambiguous then fail ts (f.ambiguityMessage n) else .ok none
   | _ => .ok none
 where
   go (x : Nested) : List Token → Except Err (Nested × List Token)
@@ -172,10 +174,11 @@ where
           if st.memberAccessible c m then go (.ty t') rest else fail ts s!"'{m}' is a private or protected member"
         | _ => .ok (x, ts)
       | .ns sc =>
-        match (classify { st := st, lookup := .inNs sc.id true } m).kind with
+        let f := classify { st := st, lookup := .inNs sc.id .nested } m
+        match f.kind with
         | .type t _ => go (.ty t) rest
-        | .nspace ns s => go (.ns { id := s, region := .namedNs ns }) rest
-        | _ => .ok (x, ts)
+        | .nspace ns s | .nsAlias ns s => go (.ns { id := s, region := .namedNs ns }) rest
+        | _ => if f.nsAmbiguous then fail ts (f.ambiguityMessage m) else .ok (x, ts)
       | _ => .ok (x, ts)
     | ts => .ok (x, ts)
 
@@ -190,10 +193,70 @@ def qualifiedType (st : State) (ts : List Token) : Except Err (Option ((Ty × Bo
       else pure (some ((t, td), rest))
     | _ => pure none
   | some (.ns sc, { tok := .ident m, .. } :: rest) =>
-    match (classify { st := st, lookup := .inNs sc.id false } m).kind with
+    match (classify { st := st, lookup := .inNs sc.id .all } m).kind with
     | .type t td => pure (some ((t, td), rest))
     | _ => pure none
   | _ => pure none
+
+/-- The namespace a qualified-namespace-specifier ([namespace.alias]/1) or the namespace-name of a
+using-directive ([namespace.udir]) denotes, with its scope, and the tokens after it:
+nested-name-specifier(opt) namespace-name, the lookup of the namespace-name and of every name of the
+nested-name-specifier considering only namespace names ([basic.lookup.udir]/1), qualified lookup in
+the namespace before each `::` ([namespace.qual]/1), `::` designating the global namespace
+([expr.prim.id.qual]/4). -/
+def nsSpecifier (st : State) (ts : List Token) : Except Err ((Lookup.NsId × Lookup.ScopeId) × List Token) :=
+  match ts with
+  | { tok := .punct "::", .. } :: rest => go (some globalScope.id) 64 rest
+  | _ => go none 64 ts
+where
+  go (sc : Option Lookup.ScopeId) (fuel : Nat) (ts : List Token) : Except Err ((Lookup.NsId × Lookup.ScopeId) × List Token) :=
+    match fuel, ts with
+    | 0, _ => fail ts "a nested-name-specifier too long"
+    | fuel + 1, { tok := .ident m, .. } :: rest =>
+      let f := match sc with
+        | none => classify { st := st, lookup := .nsName } m
+        | some s => classify { st := st, lookup := .inNs s .ns } m
+      if f.ambiguous then fail ts (f.ambiguityMessage m) else
+      match f.kind.nsOf?, rest with
+      | some (_, s), { tok := .punct "::", .. } :: r => go (some s) fuel r
+      | some x, _ => .ok (x, rest)
+      | none, _ => match sc with
+        | none => fail ts s!"no namespace named '{m}' is found: the lookup of a name in a using-directive or a namespace-alias-definition considers only namespaces ([basic.lookup.udir]/1)"
+        | some _ => fail ts s!"no namespace named '{m}' is declared in the namespace before this point ([namespace.qual]/1, [basic.lookup.udir]/1)"
+    | _, { tok := .punct "[:", .. } :: _ => fail ts "a splice-specifier is not in the reference yet"
+    | _, _ => fail ts "expected the name of a namespace"
+
+/-- namespace-alias-definition after `namespace` ([namespace.alias]/1), up to and including `;`, in a
+namespace or a block scope: the identifier becomes a namespace-alias whose underlying entity is the
+namespace the qualified-namespace-specifier denotes (/3, /4), bound in the innermost scope by a
+declaration that introduces no entity (MODEL.md 3). Another declaration of the name in the scope
+potentially conflicts with it unless it denotes the same namespace, an alias of it or the
+namespace-definition of it, which has no effect ([basic.scope.scope]/6, example). -/
+def namespaceAlias (st : State) : List Token → Except Err (State × List Token)
+  | { tok := .ident n, .. } :: { tok := .punct "=", .. } :: rest => do
+    let ((ns, sc), rest) ← nsSpecifier st rest
+    let (_, rest) ← expect ";" rest
+    let f := classify { st := st, lookup := .innermost } n
+    match f.kind, f.kind.nsOf? with
+    | .none, _ => pure (st.declare n (.nsAlias ns sc), rest)
+    | _, some (m, _) =>
+      if m == ns then pure (st, rest)
+      else fail rest s!"'{n}' is declared in this scope as a namespace-name of another namespace, a different entity ([basic.scope.scope]/6)"
+    | _, none => fail rest s!"'{n}' is declared in this scope as other than a namespace-name, a different entity ([basic.scope.scope]/6)"
+  | ts => fail ts "expected a namespace-alias-definition"
+
+/-- using-directive after `using namespace` ([namespace.udir]), up to and including `;`, in a namespace
+or a block scope (/2): an event that inhabits the innermost scope and nominates the namespace
+([basic.lookup.unqual]/1). -/
+def usingDirective (st : State) (ts : List Token) : Except Err (State × List Token) := do
+  let ((ns, sc), rest) ← nsSpecifier st ts
+  let (_, rest) ← expect ";" rest
+  pure (st.usingDirective ns sc, rest)
+
+/-- Whether the tokens begin a namespace-alias-definition: `namespace identifier =`. -/
+def isNamespaceAlias : List Token → Bool
+  | { tok := .keyword "namespace", .. } :: { tok := .ident _, .. } :: { tok := .punct "=", .. } :: _ => true
+  | _ => false
 
 /-- The decl-specifiers ([dcl.spec.general]/1) the subset does not model yet outside the places
 that take them (`static` and `inline` on members, `explicit` on constructors): a declaration that
@@ -205,17 +268,17 @@ def laterSpecifiers : List String :=
 /-- The declarations the subset does not model yet, by the keyword they start with, and what to
 call them ([dcl.pre]/1, [namespace.def], [temp.pre], [dcl.pre]/10, [dcl.asm], [module.interface]). -/
 def laterDeclarations : List (String × String) :=
-  [("namespace", "a namespace alias"), ("template", "a template declaration"),
+  [("template", "a template declaration"),
    ("static_assert", "a static_assert-declaration"), ("asm", "an asm-declaration"),
    ("export", "an export-declaration"), ("concept", "a concept definition")]
 
 /-- What the tokens start that the subset does not model yet at the start of a declaration or a
-statement, if anything: a declaration of `laterDeclarations`, an inline namespace, or an attribute
-([dcl.attr.grammar]/1). -/
+statement, if anything: a declaration of `laterDeclarations`, or an attribute ([dcl.attr.grammar]/1).
+Namespace-definitions and namespace-alias-definitions, `inline namespace` included, are recognized
+where they start, before it is asked. -/
 def laterDeclaration : List Token → Option String
   | { tok := .keyword k, .. } :: rest =>
-    if k == "inline" && isKw "namespace" rest then some "an inline namespace"
-    else if k == "extern" && isKw "template" rest then some "an explicit instantiation"
+    if k == "extern" && isKw "template" rest then some "an explicit instantiation"
     else (laterDeclarations.lookup k)
   | { tok := .punct "[", .. } :: { tok := .punct "[", .. } :: _ => some "an attribute"
   | _ => none
@@ -447,10 +510,11 @@ def primary (st : State) (fuel : Nat) : P Expr := fun ts =>
       -- ill-formed ([basic.lookup.general]/1)
       | .ok (some (.ns sc, ts'@({ tok := .ident m, .. } :: rest))) =>
         if isPunct "::" rest then fail ts' s!"'{m}' is not a namespace, a class or an enumeration ([basic.lookup.qual.general]/1)" else
-        let f := classify { st := st, lookup := .inNs sc.id false } m
+        let f := classify { st := st, lookup := .inNs sc.id .all } m
+        if f.ambiguous then fail ts' (f.ambiguityMessage m) else
         match f.kind with
         | .none => fail ts' s!"no member named '{m}' is declared in the namespace before this point ([namespace.qual]/1)"
-        | .nspace .. => fail ts' s!"the namespace '{m}' is not an expression"
+        | .nspace .. | .nsAlias .. => fail ts' s!"the namespace '{m}' is not an expression"
         | _ => .ok (.ident m { refOf f with qualified := true }, rest)
       | .ok (some _) => fail ts "expected a member name after '::'"
       | .ok none => match ts with
@@ -844,7 +908,7 @@ def aliasDecl (st : State) (fuel : Nat) (inClass : Bool) : P (List (String × Ty
       let a ← one st n (match t' with | .array .. => false | _ => c) t' rest
       pure (a.toList, rest)
     | _ => fail ts "expected an alias-declaration"
-  else if isKw "using" ts && isKw "namespace" (ts.drop 1) then fail ts "a using-directive is not in the reference yet"
+  else if isKw "using" ts && isKw "namespace" (ts.drop 1) then fail ts "internal: a using-directive taken for an alias-declaration"
   else if isKw "using" ts then fail ts "this using-declaration is not in the reference yet"
   else do
     let ((c, b), ts) ← declSpecs st (ts.drop 1) [] false
@@ -1401,7 +1465,9 @@ def memberSpec (st : State) (cls : String) (cid : Lookup.ClassId) (fuel : Nat) (
     | _ =>
       -- [class.mem.general]/1: a member-declaration is not a namespace-definition, which inhabits a
       -- namespace scope ([namespace.def.general]/1), nor a namespace-alias-definition
-      if isKw "namespace" ts then fail ts "a namespace-definition or namespace alias in a class, whose scope is not a namespace scope ([namespace.def.general]/1, [class.mem.general]/1)" else
+      if isKw "namespace" ts || (isKw "inline" ts && isKw "namespace" (ts.drop 1)) then fail ts "a namespace-definition or namespace alias in a class, whose scope is not a namespace scope ([namespace.def.general]/1, [class.mem.general]/1)" else
+      -- [namespace.udir]/2: a using-directive shall not appear in class scope
+      if isKw "using" ts && isKw "namespace" (ts.drop 1) then fail ts "a using-directive in a class scope ([namespace.udir]/2)" else
       match laterDeclaration ts with
       | some what => fail ts s!"{what} is not in the reference yet"
       | none =>
@@ -1614,10 +1680,14 @@ def classSpec (st : State) (enc : Option (Lookup.ClassId × Access)) (fuel : Nat
           -- [class.pre]/3: the class of that name declared in the namespace, by a declaration that
           -- inhabits a scope that contains it ([expr.prim.id.qual]/3)
           if !st.encloses sc.id then fail ts s!"the class '{n}' is defined in a scope that does not contain it ([expr.prim.id.qual]/3)" else
-          match (classify { st := st, lookup := .inNs sc.id false } n).kind with
+          -- the declarations nominable in the namespace: of its scope or of an element of its inline
+          -- namespace set ([basic.scope.scope]/7), whose scope is the target scope
+          let f := classify { st := st, lookup := .nominable sc.id } n
+          let tsc := ((f.id.bind st.declScope).bind fun t => (st.nsScopes 1000 t).head?).getD sc
+          match f.kind with
           | .type (.classT id) td =>
             if td then fail ts s!"'{n}' is a typedef-name"   -- [dcl.typedef]/3
-            else pure (some (Nested.ns sc, n, id, rest))
+            else pure (some (Nested.ns tsc, n, id, rest))
           | _ => fail ts s!"no class '{n}' is declared in the namespace the nested-name-specifier designates ([class.pre]/3)"
         | _ => fail ts "expected a class name"
     | _ => pure none : Except Err (Option (Nested × String × Lookup.ClassId × List Token)))
@@ -1824,8 +1894,16 @@ def statement (st : State) (fuel : Nat) : P (Stmt × State) := fun ts =>
         pure ((s, st.after inner), ts)
     -- [namespace.def.general]/1: a namespace-definition inhabits a namespace scope; a namespace alias
     -- is a block-declaration ([dcl.pre]/1)
-    if isKw "namespace" ts && !(match ts with | _ :: { tok := .ident _, .. } :: { tok := .punct "=", .. } :: _ => true | _ => false) then
+    if (isKw "namespace" ts && !isNamespaceAlias ts) || (isKw "inline" ts && isKw "namespace" (ts.drop 1)) then
       fail ts "a namespace-definition in a block scope, not a namespace scope ([namespace.def.general]/1)" else
+    -- a namespace-alias-definition and a using-directive are block-declarations ([dcl.pre]/1;
+    -- [namespace.udir]/2)
+    if isNamespaceAlias ts then do
+      let (st, ts) ← namespaceAlias st (ts.drop 1)
+      pure ((.alias line, st), ts) else
+    if isKw "using" ts && isKw "namespace" (ts.drop 1) then do
+      let (st, ts) ← usingDirective st (ts.drop 2)
+      pure ((.alias line, st), ts) else
     match laterDeclaration ts with
     | some what => fail ts s!"{what} is not in the reference yet"
     | none =>
@@ -2208,39 +2286,67 @@ def Brace.isLinkage : Brace → Bool
   | .linkage => true
   | .ns _ => false
 
-/-- named-namespace-definition and nested-namespace-definition after `namespace`, up to and including
-`{` ([namespace.def.general]): the state in the scope of the namespace whose body follows. The
-identifier is looked up in the scope of the namespace in which the definition appears: a
-namespace-definition found makes the definition extend that namespace, whose scope it enters again;
-nothing found introduces the name there (/2); anything else is another entity of the name in that
-scope ([basic.scope.scope]/6). `namespace A::B { }` is `namespace A { namespace B { } }` (/9). -/
-def namespaceDef (st : State) (fuel : Nat) : P State := fun ts =>
+/-- named-, unnamed- and nested-namespace-definition after `namespace`, up to and including `{`
+([namespace.def.general]), `isInline` if `inline` precedes it (or the identifier, after `::`): the state
+in the scope of the namespace whose body follows. The identifier is looked up by the searches of the
+namespace A in which the definition appears and of every element of A's inline namespace set (/2,
+`nominable`): a namespace-definition found makes the definition extend that namespace, whose scope it
+enters again, the scopes of the namespaces between it and A included ([basic.scope.namespace]/1: the
+target scope is the scope to which the namespace belongs); nothing found introduces the name in A;
+anything else is another entity of the name in A ([basic.scope.scope]/6), or not a
+namespace-definition (/2). `inline` on an extension requires that the namespace's first definition was
+inline (/4). `namespace A::B { }` is `namespace A { namespace B { } }`, `namespace A::inline B { }`
+`namespace A { inline namespace B { } }` (/8). An unnamed-namespace-definition is `inline`(opt)
+`namespace unique { }`, `using namespace unique;`, `namespace unique { body }` ([namespace.unnamed]/1):
+the unnamed namespace of A, whose first definition introduces it with its using-directive. -/
+def namespaceDef (st : State) (isInline : Bool) (fuel : Nat) (nested : Bool := false) : P State := fun ts =>
   match fuel with
   | 0 => fail ts "namespaces nested too deeply"
   | fuel + 1 =>
   match ts with
-  | { tok := .ident _, .. } :: { tok := .punct "=", .. } :: _ => fail ts "a namespace alias is not in the reference yet"
-  | { tok := .punct "{", .. } :: _ => fail ts "an unnamed namespace is not in the reference yet"
+  | { tok := .punct "{", .. } :: r =>
+    if nested then fail ts "expected the name of a namespace" else
+    let here := st.innermost.id
+    match st.namespaces.find? (.unnamed here) with
+    | some ns =>
+      match st.insertedDirective here ns with
+      | some (sc, wasInline) =>
+        if isInline && !wasInline then
+          fail ts "'inline' on an unnamed-namespace-definition extending the unnamed namespace, which its first definition did not declare inline ([namespace.unnamed]/1, [namespace.def.general]/4)"
+        else pure (st.inNamespace sc, r)
+      | none => fail ts "internal: an unnamed namespace without its using-directive"
+    | none => pure ((st.introduceUnnamed isInline).1, r)
   | { tok := .punct "[", .. } :: { tok := .punct "[", .. } :: _ =>
     fail ts "an attribute-specifier-seq in a namespace-definition is not in the reference yet"
-  | { tok := .keyword "inline", .. } :: _ => fail ts "an inline namespace is not in the reference yet"
   | { tok := .ident n, .. } :: rest => do
     -- [namespace.std]/1: namespace std is the library's, which the subset does not provide
     if n == "std" && st.innermost.id == ⟨0⟩ then
       fail ts "a namespace-definition of std is not in the reference yet: std is the library's namespace ([namespace.std]/1)" else
-    let f := classify { st := st, lookup := .innermost } n
+    let here := st.innermost.id
+    let f := classify { st := st, lookup := .nominable here } n
+    if f.nsAmbiguous then fail ts (f.ambiguityMessage n) else
     let inner ← (match f.kind with
       | .nspace ns sc =>
-        -- the key gives the namespace lookup found (MODEL.md 3)
-        if st.namespaces.find? (.named st.innermost.id n) != some ns then
+        -- the key gives the namespace lookup found (MODEL.md 3): its name in the scope that binds it
+        if (f.id.bind st.declScope).map (fun p => st.namespaces.find? (.named p n)) != some (some ns) then
           fail ts s!"internal: lookup finds namespace {ns.val} where its key gives another"
-        else pure (st.reenter { id := sc, region := .namedNs ns })
-      | .none => pure (st.introduceNamespace n).1
-      | _ => fail ts s!"'{n}' is declared in this scope as other than a namespace, a different entity ([basic.scope.scope]/6)"
+        else if isInline && !st.isInlineNs ns then
+          fail ts s!"'inline' on a namespace-definition extending the namespace '{n}', which the definition that first declared it did not declare inline ([namespace.def.general]/4)"
+        else pure (st.inNamespace sc)
+      | .none => pure (st.introduceNamespace n isInline).1
+      | .nsAlias .. => fail ts s!"'{n}' is declared in this scope as a namespace alias, a different entity ([basic.scope.scope]/6)"
+      | _ =>
+        if (classify { st := st, lookup := .innermost } n).kind != .none then
+          fail ts s!"'{n}' is declared in this scope as other than a namespace, a different entity ([basic.scope.scope]/6)"
+        else fail ts s!"the lookup of '{n}' in an inline namespace of the enclosing namespace finds a declaration that is not a namespace-definition ([namespace.def.general]/2)"
       : Except Err State)
     match rest with
     | { tok := .punct "{", .. } :: r => pure (inner, r)
-    | { tok := .punct "::", .. } :: r => namespaceDef inner fuel r
+    | { tok := .punct "::", .. } :: r =>
+      if isInline && !nested then fail ts "'inline' before a nested-namespace-definition: only an identifier after '::' may be inline ([namespace.def.general]/1, the grammar)" else
+      match r with
+      | { tok := .keyword "inline", .. } :: r' => namespaceDef inner true fuel true r'
+      | _ => namespaceDef inner false fuel true r
     | _ => fail rest "expected '{'"
   | _ => fail ts "expected the name of a namespace"
 
@@ -2272,9 +2378,22 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
         -- the namespace-body ends: the scopes of the definition's own scope again
         | .ns outer :: bs => topLevel emit (outer.after st) fuel out bs rest
         | [] => fail ts "unexpected '}'"
-      | { tok := .keyword "namespace", .. } :: rest => do
-        let (inner, ts) ← namespaceDef st 1000 rest
+      | { tok := .keyword "namespace", .. } :: rest =>
+        if isNamespaceAlias ts then do
+          -- a namespace-alias-definition ([namespace.alias])
+          let (st, ts) ← namespaceAlias st rest
+          topLevel emit st fuel out braces ts
+        else do
+          let (inner, ts) ← namespaceDef st false 1000 false rest
+          topLevel emit inner fuel out (.ns st :: braces) ts
+      -- an inline namespace-definition ([namespace.def.general]/4)
+      | { tok := .keyword "inline", .. } :: { tok := .keyword "namespace", .. } :: rest => do
+        let (inner, ts) ← namespaceDef st true 1000 false rest
         topLevel emit inner fuel out (.ns st :: braces) ts
+      -- a using-directive at namespace scope ([namespace.udir]/2)
+      | { tok := .keyword "using", .. } :: { tok := .keyword "namespace", .. } :: rest => do
+        let (st, ts) ← usingDirective st rest
+        topLevel emit st fuel out braces ts
       | { tok := .keyword "extern", .. } :: { tok := .string s, .. } :: { tok := .punct "{", .. } :: rest =>
         if isC s then topLevel emit st fuel out (.linkage :: braces) rest
         else fail ts "a language linkage other than \"C\" is not in the reference yet"
@@ -2321,7 +2440,11 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
           -- [dcl.pre]/6: a declaration without declarators introduces a name; [class.union.anon]/2:
           -- an anonymous union in a namespace with external linkage is static
           if isPunct ";" ts && d.name == "" then
-            if d.isUnion then fail ts "an anonymous union at namespace scope must be static"
+            -- [class.union.anon]/2: static in a namespace with external linkage; one of a namespace
+            -- with internal linkage ([basic.link]/4) need not be
+            if d.isUnion && st.internalNs st.innermost.id then
+              fail ts "an anonymous union at the scope of a namespace with internal linkage is not in the reference yet"
+            else if d.isUnion then fail ts "an anonymous union at namespace scope must be static"
             else fail ts "a declaration of an unnamed class that declares nothing"
           else if isPunct ";" ts then topLevel emit st fuel (← emit out (.classD line d) st) braces (ts.drop 1)
           else do
@@ -2397,11 +2520,16 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
       | some (sc, { tok := .ident m, .. } :: rest) =>
         if !st.encloses sc.id then fail qts "the declaration is in a scope that does not contain the namespace its qualified name nominates ([expr.prim.id.qual]/3)" else
         -- [dcl.meaning.general]/3: the terminal name is not looked up; the declarator corresponds to
-        -- declarations nominable in the namespace, which semantic analysis finds by the function's key
-        let prior := classify { st := st, lookup := .inNs sc.id false } m
+        -- declarations nominable in the namespace, of its scope or of an element of its inline
+        -- namespace set ([basic.scope.scope]/7), among which semantic analysis finds the function by
+        -- its key
+        let prior := classify { st := st, lookup := .nominable sc.id } m
+        -- [I] the target scope, for the scope chain: that of the first nominable declaration found
+        let tsc := ((prior.id.bind st.declScope).bind fun t => (st.nsScopes 1000 t).head?).getD sc
         if isPunct "(" rest then do
-          -- [basic.scope.namespace]/1: after the declarator-id, in the scope of the namespace
-          let nst := st.inNamespace sc.id
+          -- [basic.scope.namespace]/1: after the declarator-id, in the scope of the target namespace
+          -- and of those enclosing it
+          let nst := st.inNamespace tsc.id
           let ((ps, nst, psc), ts) ← paramClause nst true (rest.drop 1)
           funTail ts
           if isPunct ";" ts then fail ts "a redeclaration by a qualified name that is not a definition is not in the reference yet" else

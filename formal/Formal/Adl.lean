@@ -5,6 +5,9 @@ import Cxx.Sema.Elab
 
 - `found_mem`, `found_order`: what it finds does not depend on the order of the associated
   namespaces, and `namespaces_order`: those do not depend on the order of the arguments.
+- `namespaces_no_inline`: with no inline namespace, the associated namespaces are S24's, the
+  innermost enclosing namespaces of the associated entities (S25: and the elements of their inline
+  namespace sets, [basic.lookup.argdep]/4).
 - `fnsIn_sub`: the search of a namespace scope for argument-dependent lookup finds no declaration
   that the ordinary search of that scope, when it finds a function there, does not.
 - `candidates_ordinary`: so when every associated namespace is the one in whose scope ordinary
@@ -36,10 +39,54 @@ theorem mem_dedup {α : Type} [DecidableEq α] (l : List α) (x : α) : x ∈ Ad
 /-- The associated namespaces do not depend on the order of the arguments. -/
 theorem namespaces_order (tb : Adl.Tables) (a b : List Ty) (h : ∀ t, t ∈ a ↔ t ∈ b) (s : ScopeId) :
     s ∈ Adl.namespaces tb a ↔ s ∈ Adl.namespaces tb b := by
-  simp only [Adl.namespaces, mem_dedup, List.mem_map, List.mem_flatMap]
+  simp only [Adl.namespaces, mem_dedup, List.mem_flatMap, List.mem_map]
   constructor
-  · rintro ⟨e, ⟨t, ht, he⟩, rfl⟩; exact ⟨e, ⟨t, (h t).1 ht, he⟩, rfl⟩
-  · rintro ⟨e, ⟨t, ht, he⟩, rfl⟩; exact ⟨e, ⟨t, (h t).2 ht, he⟩, rfl⟩
+  · rintro ⟨x, ⟨e, ⟨t, ht, he⟩, rfl⟩, hs⟩; exact ⟨_, ⟨e, ⟨t, (h t).1 ht, he⟩, rfl⟩, hs⟩
+  · rintro ⟨x, ⟨e, ⟨t, ht, he⟩, rfl⟩, hs⟩; exact ⟨_, ⟨e, ⟨t, (h t).2 ht, he⟩, rfl⟩, hs⟩
+
+/-- Without inline namespaces a namespace is its own innermost enclosing non-inline namespace. -/
+theorem nonInline_none (tb : Adl.Tables) (h : ∀ s, tb.inlineParent s = none) : ∀ fuel s, Adl.nonInline tb fuel s = s := by
+  intro fuel
+  induction fuel with
+  | zero => intro s; rfl
+  | succ k _ => intro s; simp [Adl.nonInline, h]
+
+/-- And its inline namespace set is empty: `inlineSet` gives what it started with. -/
+theorem inlineSet_none (tb : Adl.Tables) (h : ∀ s, tb.inlines s = []) : ∀ fuel todo acc, Adl.inlineSet tb fuel todo acc = acc := by
+  intro fuel
+  induction fuel with
+  | zero => intro todo acc; rfl
+  | succ k ih =>
+    intro todo acc
+    cases todo with
+    | nil => rfl
+    | cons x xs => simp only [Adl.inlineSet, h, List.foldl_nil, List.append_nil]; exact ih _ _
+
+theorem dedup_nodup {α : Type} [DecidableEq α] : ∀ l : List α, (Adl.dedup l).Nodup := by
+  intro l
+  induction l with
+  | nil => exact List.nodup_nil
+  | cons x xs ih =>
+    simp only [Adl.dedup]
+    exact List.nodup_cons.mpr ⟨by simp, ih.filter _⟩
+
+theorem dedup_of_nodup {α : Type} [DecidableEq α] : ∀ l : List α, l.Nodup → Adl.dedup l = l := by
+  intro l
+  induction l with
+  | nil => intro _; rfl
+  | cons x xs ih =>
+    intro h
+    obtain ⟨hx, hxs⟩ := List.nodup_cons.mp h
+    simp only [Adl.dedup, ih hxs]
+    congr 1
+    exact List.filter_eq_self.mpr fun y hy => by simp; intro e; subst e; exact hx hy
+
+/-- With no inline namespace ([basic.lookup.argdep]/4), the associated namespaces are S24's: the
+innermost enclosing namespaces of the associated entities, each once. -/
+theorem namespaces_no_inline (tb : Adl.Tables) (h1 : ∀ s, tb.inlineParent s = none) (h2 : ∀ s, tb.inlines s = [])
+    (args : List Ty) : Adl.namespaces tb args = Adl.dedup ((args.flatMap (Adl.entities tb)).map (·.ns tb)) := by
+  simp only [Adl.namespaces, nonInline_none tb h1, inlineSet_none tb h2]
+  rw [List.flatMap_singleton', dedup_of_nodup _ (dedup_nodup _)]
 
 /-- The search argument-dependent lookup makes of a scope finds only declarations that are not of
 types; when the ordinary search of that scope finds a declaration that is not a type there, its

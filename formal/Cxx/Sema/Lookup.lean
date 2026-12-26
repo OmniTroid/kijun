@@ -175,6 +175,24 @@ Every question the parser asks about a name goes through `classify`: whether it 
 whether that is a typedef-name), a namespace, something else, or nothing, as a given lookup finds
 it from a given point (MODEL.md 2.3). Template names come with templates. -/
 
+/-- Which declarations a search considers: all; only types, in a type-only lookup
+([basic.lookup.general]/4, [basic.lookup.elab]/1); only namespaces and types, for a name followed by
+`::` ([basic.lookup.qual.general]/1); or only namespaces, for the namespace-name of a using-directive
+or a namespace-alias-definition and the names of its nested-name-specifier
+([basic.lookup.udir]/1). -/
+inductive Want where
+  | all
+  | types
+  | nested
+  | ns
+  deriving DecidableEq, Repr
+
+def Want.ok : Want → Kind → Bool
+  | .all, _ => true
+  | .types, k => k.isType
+  | .nested, k => k.isType || k.isNamespace
+  | .ns, k => k.isNamespace
+
 /-- The lookups the parser asks for. -/
 inductive Lookup where
   /-- Unqualified name lookup ([basic.lookup.unqual]): the first scope, from the innermost, that
@@ -197,11 +215,22 @@ inductive Lookup where
   /-- Unqualified name lookup of a name followed by `::`, which considers only namespaces and types
   ([basic.lookup.qual.general]/1). -/
   | nested
-  /-- Qualified name lookup in the namespace whose scope is `s` ([namespace.qual]/1, without inline
-  namespaces and using-directives, which the subset does not have): a search of its scope
-  ([basic.lookup.qual.general]/3), which `nested` restricts to namespaces and types, for a name
-  followed by `::` (/1). -/
-  | inNs (s : ScopeId) (nested : Bool)
+  /-- Unqualified name lookup of the namespace-name of a using-directive or a
+  namespace-alias-definition, or of the first name of its nested-name-specifier, which considers only
+  namespace names ([basic.lookup.udir]/1). -/
+  | nsName
+  /-- Qualified name lookup in the namespace whose scope is `s` ([namespace.qual]/1): the searches of
+  its scope and of the scopes of its inline namespace set ([namespace.def.general]/7), and if they
+  find nothing the qualified lookups in the namespaces that the using-directives inhabiting those
+  scopes nominate, each at most once; `w` restricts them to namespaces and types for a name followed
+  by `::` ([basic.lookup.qual.general]/1), to namespaces in a using-directive or alias
+  ([basic.lookup.udir]/1). -/
+  | inNs (s : ScopeId) (w : Want)
+  /-- The declarations nominable in the namespace whose scope is `s` ([basic.scope.scope]/7): the
+  searches of its scope and of those of its inline namespace set, without using-directives; those a
+  qualified declarator-id or class-head-name corresponds to ([dcl.meaning.general]/3, [class.pre]/3),
+  and those a namespace-definition's identifier finds ([namespace.def.general]/2). -/
+  | nominable (s : ScopeId)
   /-- The search of the namespace whose scope is `s` that argument-dependent lookup makes for a name
   ([basic.lookup.argdep]/4): every declaration of the name there that does not declare a type,
   whatever kind the latest has, so the functions among them (`Found.decls`; `Adl.lean`). -/
@@ -255,9 +284,24 @@ structure Found where
   /-- A search in the scope of a class whose lookup set has an invalid declaration set: the merge
   of the lookup sets of two base class subobjects found different declarations
   ([class.member.lookup]/5). The program is ill-formed where the result is used (/6); `kind` is
-  `.nonType`, with no declarations. -/
+  `.nonType`, with no declarations. Also set with `nsAmbiguous`. -/
   ambiguous : Bool := false
+  /-- The results of two or more searches (of a scope and the namespaces using-directives nominate,
+  [basic.lookup.unqual]/2; of a namespace, its inline namespace set and the namespaces it nominates,
+  [namespace.qual]/1) do not all denote one entity and are not all of declarations that are neither
+  types nor namespaces: a type and something else, two types, a namespace and something else, or two
+  namespaces ([basic.lookup.general]/1; classes are not discarded across searches, [namespace.qual]/4,
+  note). Ill-formed where it is used; `kind` is `.nonType`, with no declarations. Declarations of
+  neither kind found by several searches are all in `decls`: semantic analysis, which knows which are
+  functions, decides between an overload set, one entity found twice and an ambiguity
+  (`Env.ambiguousRef`). -/
+  nsAmbiguous : Bool := false
   deriving BEq, Repr
+
+/-- The message for a use of a name whose lookup is ambiguous. -/
+def Found.ambiguityMessage (f : Found) (n : String) : String :=
+  if f.nsAmbiguous then s!"'{n}' is ambiguous: lookup finds declarations of it that do not denote one entity ([basic.lookup.general]/1)"
+  else s!"'{n}' is ambiguous: base class subobjects declare it differently"
 
 /-! ### Lookup sets ([class.member.lookup]/2 to /5) -/
 
@@ -360,19 +404,6 @@ def searchClass (cx : QCtx) (c : ClassId) (n : String) (typeOnly : Bool) : Q (Op
       else pure none) 1000 c
   pure (s.result c)
 
-/-- Which declarations a search considers: all; only types, in a type-only lookup
-([basic.lookup.general]/4, [basic.lookup.elab]/1); or only namespaces and types, for a name
-followed by `::` ([basic.lookup.qual.general]/1). -/
-inductive Want where
-  | all
-  | types
-  | nested
-  deriving DecidableEq, Repr
-
-def Want.ok : Want → Kind → Bool
-  | .all, _ => true
-  | .types, k => k.isType
-  | .nested, k => k.isType || k.isNamespace
 
 /-- The latest declaration among the events that answer `.names s n` that `w` considers, with the
 lookup set: those of its kind, a type or not ([basic.scope.hiding]/2). -/
@@ -391,16 +422,180 @@ def searchScope (cx : QCtx) (s : Scope) (n : String) (w : Want) : Q (Option Foun
   | some f => pure (some f)
   | none =>
     match s.region with
-    | .cls c | .complete c => searchClass cx c n (w != .all)
+    -- a class has no namespaces among its members: a search that considers only namespaces
+    -- ([basic.lookup.udir]/1) finds nothing there
+    | .cls c | .complete c => if w == .ns then pure none else searchClass cx c n (w != .all)
     | _ => pure none
 
-/-- The first scope of the chain, from the innermost, that declares the name. -/
+/-- The first scope of the chain, from the innermost, that declares the name: unqualified lookup
+without using-directives, as it was before S25 (`Formal/Lookup.lean`, `unqual_no_directives`). -/
 def searchChain (cx : QCtx) (n : String) (w : Want) : List Scope → Q Found
   | [] => pure {}
   | s :: rest => do
     match ← searchScope cx s n w with
     | some f => pure f
     | none => searchChain cx n w rest
+
+/-! ### Using-directives and inline namespaces ([basic.lookup.unqual]/1, /2, [namespace.qual]/1)
+
+A using-directive is an event of its own at its point (`usingDirective`), the one implicitly inserted
+for an unnamed or an inline namespace included, and the read `.directives s` answers those that
+inhabit scope `s`. So which directives are active, and the inline namespace set of a namespace, are
+read from the log like its declarations, and an event that answers none of a lookup's reads leaves
+it unchanged (MODEL.md 5). -/
+
+/-- A namespace a using-directive nominates: its scope, and those of the namespaces enclosing it,
+innermost first, the global scope last, which say which scopes contain it. -/
+structure Nominated where
+  scope : ScopeId
+  encl : List ScopeId
+  deriving DecidableEq, Repr
+
+/-- Whether scope `s` contains the namespace ([basic.lookup.unqual]/2: "each namespace contained by
+S"): it is its scope or that of a namespace enclosing it. -/
+def Nominated.containedBy (d : Nominated) (s : ScopeId) : Bool := d.scope == s || d.encl.contains s
+
+/-- The namespaces the using-directives among the events that answer `.directives s` nominate,
+latest first, each with whether it is the directive of an inline namespace
+([namespace.def.general]/6). -/
+def directivesOf (evs : Log) : List (Nominated × Bool) :=
+  evs.filterMap fun p => match p.2 with
+    | .usingDirective _ _ t e i => some ({ scope := t, encl := e }, i)
+    | _ => none
+
+/-- [basic.lookup.unqual]/1: the namespaces nominated by the using-directives active in the scopes
+`todo`, given those already found, `acc`, whose directives have been read: the directives that inhabit
+each scope and, transitively, those that inhabit the scope of a namespace one of them nominates. Each
+scope's directives are read once; a cycle of directives ends. -/
+def activeFrom : Nat → List ScopeId → List Nominated → Q (List Nominated)
+  | 0, _, acc => pure acc
+  | _ + 1, [], acc => pure acc
+  | fuel + 1, s :: rest, acc => do
+    let ds := (directivesOf (← ask (.directives s))).map (·.1)
+    let new := ds.foldl (fun l d => if (acc ++ l).any (·.scope == d.scope) then l else l ++ [d]) []
+    activeFrom fuel (rest ++ new.map (·.scope)) (acc ++ new)
+
+/-- Whether a scope of the chain can be inhabited by a using-directive ([namespace.udir]/2: a namespace
+or a block scope); the others' directives are not read. -/
+def Scope.directed (s : Scope) : Bool :=
+  match s.region with
+  | .ns | .namedNs _ | .block => true
+  | _ => false
+
+/-- The namespaces nominated by the using-directives active at a point in scope `s` of the chain, or in
+one inside it (`pending`, [basic.lookup.unqual]/2: a scope U between the point and S): those of
+`pending` and those `activeFrom` finds from `s`'s own directives. -/
+def activeIn (s : Scope) (pending : List Nominated) : Q (List Nominated) :=
+  if s.directed then activeFrom 1000 [s.id] pending else pure pending
+
+/-- Whether two kinds denote one entity ([basic.lookup.general]/1) as far as the parser can tell: two
+types that are the same type ([dcl.typedef]: a typedef-name denotes its type), two namespace-names of
+one namespace (an alias denotes its namespace, [namespace.alias]/4). -/
+def Kind.sameEntity : Kind → Kind → Bool
+  | .type t _, .type u _ => t == u
+  | a, b => match a.nsOf?, b.nsOf? with
+    | some (x, _), some (y, _) => x == y
+    | _, _ => false
+
+/-- Removes repeated declarations, keeping the first of each. -/
+def dedupIds : List EventId → List EventId
+  | [] => []
+  | x :: xs => x :: (dedupIds xs).filter (· != x)
+
+/-- The results of several searches as one lookup's ([basic.lookup.unqual]/2, [namespace.qual]/1),
+the first that of the scope itself: nothing if none finds anything; one search's result alone;
+otherwise their declarations together, without discarding a class or an enumeration because of a
+declaration another search found ([namespace.qual]/4, note), if they all denote one entity or are all
+of declarations neither of a type nor of a namespace (functions among them, which semantic analysis
+tells: [basic.lookup.general]/1); else an ambiguous result (`nsAmbiguous`). -/
+def unite (fs : List Found) : Option Found :=
+  match fs with
+  | [] => none
+  | [f] => some f
+  | f :: rest =>
+    let decls := dedupIds (fs.flatMap (·.decls))
+    if fs.all (·.kind == .nonType) || rest.all (·.kind.sameEntity f.kind) then
+      some { f with decls := decls, id := decls.head? }
+    else some { kind := .nonType, ambiguous := true, nsAmbiguous := true }
+
+/-- The search of the scope of a namespace ([basic.lookup.general]/3): what `declOf` finds there. -/
+def searchNs (s : ScopeId) (n : String) (w : Want) : Q (Option Found) := do
+  pure (declOf (← ask (.names s n)) w)
+
+/-- Unqualified name lookup ([basic.lookup.unqual]/1 to /3): for each scope `S` of the chain, from the
+innermost, the unqualified search of `S`: the search of `S` and those of the namespaces contained by
+`S` that are nominated by a using-directive active in a scope `U` between the point and `S` (the
+directives of the scopes already passed, `pending`, with those of `S`), each searched once
+(`searched`; the scope `S` itself is searched as `S`), united by `unite`; the parent scope's if it
+finds nothing. With no using-directive in the log it is `searchChain` (`Formal/Lookup.lean`). -/
+def unqualQ (cx : QCtx) (n : String) (w : Want) : List Scope → List Nominated → List ScopeId → Q Found
+  | [], _, _ => pure {}
+  | s :: rest, pending, searched => do
+    let pending ← activeIn s pending
+    let here ← searchScope cx s n w
+    let nss := (pending.filter fun d => d.containedBy s.id && d.scope != s.id && !searched.contains d.scope).map (·.scope)
+    let more ← nss.mapM fun x => searchNs x n w
+    match unite (here.toList ++ more.filterMap id) with
+    | some f => pure f
+    | none => unqualQ cx n w rest pending (searched ++ nss)
+
+/-- The inline namespace set of the namespace whose scope is the first of `todo` ([namespace.def.general]/7):
+the transitive closure of its inline namespaces, by the directives of inline namespaces that inhabit
+its scope and theirs (/6); `acc` holds the scopes already in the set, the namespace's own first. -/
+def inlineSet : Nat → List ScopeId → List ScopeId → Q (List ScopeId)
+  | 0, _, acc => pure acc
+  | _ + 1, [], acc => pure acc
+  | fuel + 1, s :: rest, acc => do
+    let ins := ((directivesOf (← ask (.directives s))).filter (·.2)).map (·.1.scope)
+    let new := ins.foldl (fun l x => if (acc ++ l).contains x then l else l ++ [x]) []
+    inlineSet fuel (rest ++ new) (acc ++ new)
+
+/-- The searches of the scopes `xs`, each made once: a scope already searched (`done`) gives its
+earlier result. -/
+def searchAll (n : String) (w : Want) : List ScopeId → List (ScopeId × Option Found) → Q (List (Option Found) × List (ScopeId × Option Found))
+  | [], done => pure ([], done)
+  | x :: xs, done => do
+    let (r, done) ← match done.lookup x with
+      | some r => pure (r, done)
+      | none => do
+        let r ← searchNs x n w
+        pure (r, done ++ [(x, r)])
+    let (rs, done) ← searchAll n w xs done
+    pure (r :: rs, done)
+
+/-- The state of a qualified lookup in a namespace: the namespaces in which a qualified lookup has been
+made (`roots`: a using-directive that nominates one of them does not affect the result, [namespace.qual]/1,
+note), and the result of each search made (`done`). -/
+structure QualState where
+  roots : List ScopeId := []
+  done : List (ScopeId × Option Found) := []
+
+/-- [namespace.qual]/1: qualified name lookup in the namespace whose scope is `s`: the searches of `s`
+and of every element of its inline namespace set; if they find nothing, the qualified lookups in each
+namespace nominated by a using-directive that inhabits `s` or an element of its inline namespace set
+(the log up to the point holds only those that precede it), except those already made, so each
+namespace is a root once and a cycle of directives ends (/3); the results of all those found. Each
+scope is searched at most once (`searchAll`). -/
+def qualNs (n : String) (w : Want) : Nat → ScopeId → QualState → Q (List Found × QualState)
+  | 0, _, q => pure ([], q)
+  | fuel + 1, s, q => do
+    let set ← inlineSet 1000 [s] [s]
+    let q := { q with roots := q.roots ++ [s] }
+    let (rs, done) ← searchAll n w set q.done
+    let q := { q with done := done }
+    let here := rs.filterMap id
+    if !here.isEmpty then pure (here, q)
+    else do
+      let noms ← set.mapM fun x => do pure ((directivesOf (← ask (.directives x))).map (·.1.scope))
+      qualEach n w fuel noms.flatten ([], q)
+where
+  qualEach (n : String) (w : Want) (fuel : Nat) : List ScopeId → List Found × QualState → Q (List Found × QualState)
+    | [], acc => pure acc
+    | m :: ms, (acc, q) =>
+      if q.roots.contains m then qualEach n w fuel ms (acc, q)
+      else do
+        let (r, q) ← qualNs n w fuel m q
+        qualEach n w fuel ms (acc ++ r, q)
 
 /-- A declaration of `n` in the scope `s` alone, its class's own members for a class scope. -/
 def inScope (s : Scope) (n : String) : Q (Option Found) := do
@@ -415,10 +610,15 @@ def inScope (s : Scope) (n : String) : Q (Option Found) := do
 /-- The classification query. -/
 def classifyQ (cx : QCtx) (n : String) : Q Found :=
   match cx.lookup with
-  | .unqual => searchChain cx n .all cx.scopes
-  | .typeOnly => searchChain cx n .types cx.scopes
-  | .nested => searchChain cx n .nested cx.scopes
-  | .inNs s p => do pure ((declOf (← ask (.names s n)) (if p then .nested else .all)).getD {})
+  | .unqual => unqualQ cx n .all cx.scopes [] []
+  | .typeOnly => unqualQ cx n .types cx.scopes [] []
+  | .nested => unqualQ cx n .nested cx.scopes [] []
+  | .nsName => unqualQ cx n .ns cx.scopes [] []
+  | .inNs s w => do pure ((unite (← qualNs n w 1000 s {}).1).getD {})
+  | .nominable s => do
+    let set ← inlineSet 1000 [s] [s]
+    let (rs, _) ← searchAll n .all set []
+    pure ((unite (rs.filterMap id)).getD {})
   | .fnsIn s => do
     let ds := (← ask (.names s n)).filterMap fun p => match p.2 with
       | .decl _ _ .nonType => some p.1
@@ -700,7 +900,7 @@ def State.nsScopes (st : State) : Nat → ScopeId → List Scope
     | some (.namedNs ns) =>
       { id := s, region := .namedNs ns } ::
         (match st.namespaces.get? ns with
-         | some (.named p _) => st.nsScopes fuel p
+         | some (.named p _) | some (.unnamed p) => st.nsScopes fuel p
          | none => [])
     | _ => [{ id := s, region := .ns }]
 
@@ -735,16 +935,73 @@ def State.classNsScope (st : State) : Nat → ClassId → Option ScopeId
       | _ => none
     | _ => none
 
+/-- The scopes of the namespaces enclosing the namespace whose scope is `s`, innermost first, the
+global scope last: the `encl` of a using-directive that nominates it. -/
+def State.enclosingNs (st : State) (s : ScopeId) : List ScopeId := ((st.nsScopes 1000 s).drop 1).map (·.id)
+
+/-- A using-directive inhabiting the innermost scope that nominates the namespace `ns` whose scope is
+`s` ([namespace.udir]/1); `isInline` for the one implicitly inserted for an inline namespace
+([namespace.def.general]/6). -/
+def State.usingDirective (st : State) (ns : NsId) (s : ScopeId) (isInline : Bool := false) : State :=
+  st.add (.usingDirective st.innermost.id ns s (st.enclosingNs s) isInline)
+
 /-- Introduces `n` as a namespace-name into the innermost scope, a namespace scope, and enters the
 namespace's scope ([namespace.def.general]/2): the namespace of key `named(scope, n)`, the
-declaration binding `n` to it, then its scope, which the next event opens. -/
-def State.introduceNamespace (st : State) (n : String) : State × NsId :=
+declaration binding `n` to it, then its scope, which the next event opens; an inline namespace
+(/4), then the using-directive implicitly inserted into the enclosing namespace (/6), which records
+that it is inline. -/
+def State.introduceNamespace (st : State) (n : String) (isInline : Bool := false) : State × NsId :=
   let here := st.innermost.id
   let (t, ns) := st.namespaces.declare (.named here n)
   let st := { st with namespaces := t }
   let st := st.add (.decl here n (.nspace ns ⟨st.len + 1⟩))
   let sc : Scope := { id := ⟨st.len⟩, region := .namedNs ns }
-  ({ st.add (.scope sc.region false) with scopes := sc :: st.scopes }, ns)
+  let st := st.add (.scope sc.region false)
+  let st := if isInline then st.add (.usingDirective here ns sc.id (st.enclosingNs sc.id) true) else st
+  ({ st with scopes := sc :: st.scopes }, ns)
+
+/-- Introduces the unnamed namespace of the innermost scope, a namespace scope, and enters its scope
+([namespace.unnamed]/1): the namespace of key `unnamed(scope)`, its scope, which the next event
+opens, then the using-directive that nominates it in the enclosing namespace, `isInline` if the
+definition is inline. No name is bound: the unique identifier is not a name of the program. -/
+def State.introduceUnnamed (st : State) (isInline : Bool) : State × NsId :=
+  let here := st.innermost.id
+  let (t, ns) := st.namespaces.declare (.unnamed here)
+  let st := { st with namespaces := t }
+  let sc : Scope := { id := ⟨st.len⟩, region := .namedNs ns }
+  let st := st.add (.scope sc.region false)
+  let st := st.add (.usingDirective here ns sc.id (st.enclosingNs sc.id) isInline)
+  ({ st with scopes := sc :: st.scopes }, ns)
+
+/-- The directive the definition that introduced the namespace `ns` inserted in its enclosing
+namespace whose scope is `p`, if it inserted one: whether `ns` is inline ([namespace.def.general]/4,
+/6), by the read `.directives p`. -/
+def State.insertedDirective (st : State) (p : ScopeId) (ns : NsId) : Option (ScopeId × Bool) :=
+  (st.answer (.directives p)).findSome? fun e => match e.2 with
+    | .usingDirective _ m t _ i => if m == ns then some (t, i) else none
+    | _ => none
+
+/-- Whether the namespace `ns` is inline: its first definition was ([namespace.def.general]/4), as the
+directive it inserted into its enclosing namespace records. -/
+def State.isInlineNs (st : State) (ns : NsId) : Bool :=
+  match st.namespaces.get? ns with
+  | some (.named p _) | some (.unnamed p) => ((st.insertedDirective p ns).map (·.2)).getD false
+  | none => false
+
+/-- Whether the namespace whose scope is `s` has internal linkage ([basic.link]/4): it is an unnamed
+namespace or declared, directly or indirectly, within one. -/
+def State.internalNs (st : State) (s : ScopeId) : Bool :=
+  (st.nsScopes 1000 s).any fun sc => match sc.region with
+    | .namedNs ns => match st.namespaces.get? ns with
+      | some (.unnamed _) => true
+      | _ => false
+    | _ => false
+
+/-- The scope a declaration's event binds its name in. -/
+def State.declScope (st : State) (e : EventId) : Option ScopeId :=
+  match st.log.lookup e with
+  | some (.decl s _ _) => some s
+  | _ => none
 
 /-- The classes enclosing `c`, from `c` outwards ([class.nest]). -/
 def State.enclosing (st : State) : Nat → ClassId → List ClassId

@@ -417,4 +417,62 @@ theorem later_part_fun (st : State) (sc : Scope) (ns : NsId) (h : sc.region = .n
   rw [reenter_innermostNs st sc ns h]
   simp [Parse.nsOf, h]
 
+/-! ### Unnamed namespaces, aliases and using-directives (S25) -/
+
+/-- The first unnamed-namespace-definition of a scope puts the key `unnamed(scope)` in the table at the
+ID it gets ([namespace.unnamed]/1). -/
+theorem introduceUnnamed_table (st : State) (i : Bool) :
+    (st.introduceUnnamed i).1.namespaces = (st.namespaces.declare (.unnamed st.innermost.id)).1 ∧
+    (st.introduceUnnamed i).2 = (st.namespaces.declare (.unnamed st.innermost.id)).2 := by
+  unfold State.introduceUnnamed
+  dsimp only
+  generalize st.namespaces.declare (.unnamed st.innermost.id) = r
+  obtain ⟨t, ns⟩ := r
+  exact ⟨rfl, rfl⟩
+
+/-- Every unnamed-namespace-definition of one scope names one namespace: after the first, the key of the
+scope's unnamed namespace is found at its ID, which is what a later definition there gets
+(`Parse.namespaceDef` finds it with `find?`), and declaring it again adds no entry
+([namespace.unnamed]/1: one unique identifier per translation unit). -/
+theorem unnamed_extend_id (st : State) (i : Bool) (h : Table.Distinct st.namespaces) :
+    let st' := (st.introduceUnnamed i).1
+    let ns := (st.introduceUnnamed i).2
+    st'.namespaces.find? (.unnamed st.innermost.id) = some ns ∧
+    st'.namespaces.declare (.unnamed st.innermost.id) = (st'.namespaces, ns) := by
+  obtain ⟨ht, hn⟩ := introduceUnnamed_table st i
+  simp only [ht, hn]
+  have hf := Table.find?_after_declare st.namespaces (NsKey.unnamed st.innermost.id) h
+  refine ⟨by simp [Namespaces.find?, Namespaces.declare, hf], ?_⟩
+  simp only [Namespaces.declare]
+  rw [Table.find?_declare _ _ _ hf]
+
+/-- A using-directive declares no namespace: the table is unchanged by it ([namespace.udir]/4, note: it
+introduces no name). -/
+theorem usingDirective_table (st : State) (ns : NsId) (s : ScopeId) (i : Bool) :
+    (st.usingDirective ns s i).namespaces = st.namespaces := rfl
+
+/-- A namespace alias introduces no namespace: the table after a namespace-alias-definition is the one
+before it ([namespace.alias]/4: its underlying entity is the namespace it denotes). -/
+theorem namespaceAlias_table (st st' : State) (ts rest : List Lex.Token) (h : Parse.namespaceAlias st ts = .ok (st', rest)) :
+    st'.namespaces = st.namespaces := by
+  unfold Parse.namespaceAlias at h
+  split at h
+  · simp only [bind, Except.bind] at h
+    split at h
+    · simp at h
+    · split at h
+      · simp at h
+      · split at h
+        · simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
+          obtain ⟨rfl, -⟩ := h
+          unfold State.declare State.add
+          split <;> rfl
+        · split at h
+          · simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
+            obtain ⟨rfl, -⟩ := h
+            rfl
+          · simp [Parse.fail] at h
+        · simp [Parse.fail] at h
+  · simp [Parse.fail] at h
+
 end EntitiesProps

@@ -12,15 +12,25 @@ inductive Kind where
   /-- A namespace-name ([namespace.def.general]/2): the namespace, and its scope, the one its first
   definition opened, which every definition extending it enters again ([basic.scope.namespace]/1). -/
   | nspace (ns : NsId) (scope : ScopeId)
+  /-- A namespace alias ([namespace.alias]/3): the namespace it denotes, its underlying entity (/4),
+  and that namespace's scope. An alias introduces no entity (MODEL.md 3). -/
+  | nsAlias (ns : NsId) (scope : ScopeId)
   deriving BEq, Repr
 
 def Kind.isType : Kind → Bool
   | .type .. => true
   | _ => false
 
+/-- A namespace-name: a namespace's or a namespace alias's ([namespace.def.general]/1, the grammar). -/
 def Kind.isNamespace : Kind → Bool
-  | .nspace .. => true
+  | .nspace .. | .nsAlias .. => true
   | _ => false
+
+/-- The namespace a namespace-name denotes, and its scope: the namespace of a namespace-definition, or
+the underlying entity of an alias ([namespace.alias]/4). -/
+def Kind.nsOf? : Kind → Option (NsId × ScopeId)
+  | .nspace n s | .nsAlias n s => some (n, s)
+  | _ => Option.none
 
 /-- The kind of scope (MODEL.md 2.3, 2.4): the global scope, the namespace scope of the global
 namespace ([basic.scope.namespace]/1), the scope of a named namespace, a block scope, the scope of a class
@@ -31,6 +41,7 @@ scope of a parameter-declaration-clause ([basic.scope.param]/1), entered again f
 body. -/
 inductive Region where
   | ns
+  /-- The scope of a namespace other than the global one, named or unnamed. -/
   | namedNs (ns : NsId)
   | block
   | cls (c : ClassId)
@@ -91,6 +102,7 @@ def printKind : Kind → String
   | .type t td => (if td then "typedef(" else "type(") ++ printTy t ++ ")"
   | .nonType => "nontype"
   | .nspace n s => "namespace(" ++ printNsId n ++ "," ++ printScopeId s ++ ")"
+  | .nsAlias n s => "namespaceAlias(" ++ printNsId n ++ "," ++ printScopeId s ++ ")"
 
 def printRegion : Region → String
   | .ns => "namespace"

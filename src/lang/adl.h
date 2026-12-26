@@ -6,10 +6,11 @@
 // of what the tables of the program say of classes and enumerations. The search of each associated
 // namespace for the name is the classification query (lookup::Lookup::FnsIn), so its reads are
 // recorded; semantic analysis adds the functions it finds to the candidates overload resolution
-// ranks (sema.cpp, MODEL.md 14). The subset has no templates, friends, inline namespaces or modules,
-// so the template arguments of /3, the friends and the module rule of /4 and the inline namespace
-// sets do not arise. Mirrors formal/Cxx/Sema/Adl.lean; the results are lists in the reference's
-// order.
+// ranks (sema.cpp, MODEL.md 14). The subset has no templates, friends or modules, so the template
+// arguments of /3 and the friends and the module rule of /4 do not arise; inline namespaces do: the
+// associated namespaces are the innermost enclosing non-inline namespaces of the associated entities
+// and the elements of their inline namespace sets (/4). Mirrors formal/Cxx/Sema/Adl.lean; the
+// results are lists in the reference's order.
 namespace lang {
 namespace adl {
 
@@ -29,6 +30,12 @@ struct Tables {
   virtual ClassId base(ClassId c, u32 i) const = 0;
   virtual ScopeId classNs(ClassId c) const = 0;
   virtual ScopeId enumNs(EnumId e) const = 0;
+  // For the scope of an inline namespace, that of the namespace enclosing it; NONE for any other
+  // namespace ([namespace.def.general]/4, /6).
+  virtual ScopeId inlineParent(ScopeId) const { return ScopeId{}; }
+  // The scopes of the inline namespaces of a namespace, by its scope, appended to `out`
+  // ([namespace.def.general]/7).
+  virtual void inlines(ScopeId, Vec<ScopeId>&) const {}
   virtual ~Tables() {}
 };
 
@@ -114,18 +121,65 @@ inline void entities(const Tables& tb, const Types& types, TypeId t, Vec<Entity>
 // The innermost enclosing namespace of an associated entity, by its scope.
 inline ScopeId nsOf(const Tables& tb, const Entity& e) { return e.isEnum ? tb.enumNs(e.enm) : tb.classNs(e.cls); }
 
+// The innermost enclosing non-inline namespace of the namespace whose scope is `s`, by its scope:
+// the namespace itself, unless it is inline, and then that of the namespace enclosing it
+// ([basic.lookup.argdep]/4; nonInline).
+inline ScopeId nonInline(const Tables& tb, ScopeId s) {
+  for (u32 fuel = 1000; fuel > 0; fuel--) {
+    ScopeId p = tb.inlineParent(s);
+    if (p.v == NONE) return s;
+    s = p;
+  }
+  return s;
+}
+
+inline bool contains(const Vec<ScopeId>& v, ScopeId s, u32 from = 0) {
+  for (u32 i = from; i < v.n; i++)
+    if (v[i] == s) return true;
+  return false;
+}
+
+// The scope `s` with the inline namespace set of its namespace, the transitive closure of its
+// inline namespaces ([namespace.def.general]/7), each once, appended to `out` (inlineSet, from
+// [s] [s]).
+inline void inlineSet(const Tables& tb, ScopeId s, Vec<ScopeId>& out) {
+  u32 base = out.n;
+  out.push(s);
+  u32 head = base;
+  for (u32 fuel = 1000; fuel > 0 && head < out.n; fuel--) {
+    ScopeId x = out[head++];
+    Vec<ScopeId> ins;
+    tb.inlines(x, ins);
+    // each new scope once: against the set so far and those this step adds (`acc ++ l`), the work
+    // list the scopes after `head`
+    for (u32 i = 0; i < ins.n; i++) {
+      bool before = false;
+      for (u32 k = base; k < out.n && !before; k++) before = out[k] == ins[i];
+      if (!before) out.push(ins[i]);
+    }
+    free(ins.p);
+  }
+}
+
 // [basic.lookup.argdep]/4: the associated namespaces of a call, by their scopes, appended to `out`:
-// the innermost enclosing namespaces of the associated entities of its arguments' types, each once,
-// the first occurrence kept (dedup; the inline namespace sets of the subset are empty).
+// the innermost enclosing non-inline namespaces of the associated entities of its arguments' types
+// and every element of their inline namespace sets, each once, the first occurrence kept (dedup).
 inline void namespaces(const Tables& tb, const Types& types, const TypeId* args, u32 n, Vec<ScopeId>& out) {
   Vec<Entity> es;
   for (u32 i = 0; i < n; i++) entities(tb, types, args[i], es);
+  Vec<ScopeId> firsts;
   for (u32 i = 0; i < es.n; i++) {
-    ScopeId s = nsOf(tb, es[i]);
-    bool seen = false;
-    for (u32 k = 0; k < out.n && !seen; k++) seen = out[k] == s;
-    if (!seen) out.push(s);
+    ScopeId s = nonInline(tb, nsOf(tb, es[i]));
+    if (!contains(firsts, s)) firsts.push(s);
   }
+  for (u32 i = 0; i < firsts.n; i++) {
+    Vec<ScopeId> set;
+    inlineSet(tb, firsts[i], set);
+    for (u32 k = 0; k < set.n; k++)
+      if (!contains(out, set[k])) out.push(set[k]);
+    free(set.p);
+  }
+  free(firsts.p);
   free(es.p);
 }
 

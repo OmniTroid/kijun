@@ -40,7 +40,7 @@ id ClassId -- A class, an entity (MODEL.md 3): its index in the table of classes
 id EnumId -- An enumeration, an entity (MODEL.md 3): its index in the table of enumerations, decided by the parser from the key of its enum-specifier ([dcl.enum]/5, [basic.link]/8)
 id FunId -- A function, an entity (MODEL.md 3): its index in the table of functions, in the order in which semantic analysis meets their first declarations; every declaration of the function has it ([basic.link]/8)
 id VarId -- A variable, an entity (MODEL.md 3): its index in the table of variables, decided by semantic analysis from the key of its declaration ([basic.pre]/7, [basic.link]/8); the declaration of a static data member in its class and its definition outside it have it
-id NsId -- A named namespace, an entity (MODEL.md 3): its index in the table of namespaces, decided by the parser from the key of the namespace-definition that introduces its name ([namespace.def.general]/2); the definitions that extend it have it. The global namespace has no declaration ([basic.namespace.general]/3) and no NsId
+id NsId -- A namespace other than the global one, an entity (MODEL.md 3): its index in the table of namespaces, decided by the parser from the key of the namespace-definition that introduces its name ([namespace.def.general]/2), or of the first unnamed-namespace-definition of its scope ([namespace.unnamed]/1); the definitions that extend it have it. The global namespace has no declaration ([basic.namespace.general]/3) and no NsId
 id TempId -- A temporary object whose lifetime a reference extends ([class.temporary]/6), which the typed tree names: an object, not an entity, numbered by semantic analysis from a counter of its own
 
 extern Kind lean=Kind cpp=lookup::Kind -- What a name denotes, as far as the parser needs to know (Lookup.lean)
@@ -57,6 +57,7 @@ node Event -- An effect of translation on the state (MODEL.md 2.1); the log only
   define cls:ClassId bases:ClassId* baseAccess:Access* virtualBases:Nat*~ isFinal:Bool head:ClassId* -- The definition of a class begins: its direct base classes in the order of their base-specifiers, with the access of each ([class.derived.general]/1, [class.access.base]/2) and the indices of the base-specifiers that contain `virtual` ([class.mi]/4), `final`, its injected-class-name ([class.pre]/2), and the classes `head` of which its class-head occurs in a member ([class.access.base]/5); the class scope begins after the base-clause ([basic.scope.class]/1), so every search in it sees all of them ([class.member.lookup]/4, note)
   complete cls:ClassId -- The class is complete, at the closing brace of its class-specifier ([class.mem.general]/8)
   enumComplete enm:EnumId -- The enumeration is complete: after its enum-base if its underlying type is fixed, else at the closing brace of its enum-specifier ([dcl.enum]/6)
+  usingDirective scope:ScopeId ns:NsId nsScope:ScopeId encl:ScopeId* isInline:Bool -- A using-directive inhabits `scope` and nominates the namespace `ns`, whose scope is `nsScope`, inside the namespaces whose scopes are `encl`, innermost first, the global scope last ([namespace.udir]/1, [basic.lookup.unqual]/2: which scopes contain it); also the one implicitly inserted into the enclosing namespace for an unnamed namespace ([namespace.unnamed]/1) and an inline namespace ([namespace.def.general]/6), at the definition that introduces it, with `isInline` for the latter: so the inline namespace set of a namespace is that of the directives with `isInline` in its scope, transitively (/7)
 
 node ClassKey -- The key of a class (MODEL.md 3): two declarations declare one class when their keys are equal, since they then correspond, both declaring a class of one name, and have the same target scope ([basic.scope.scope]/4, [basic.link]/8)
   named scope:ScopeId name:String -- A class of a namespace or block scope, its target scope: the scope the class-specifier inhabits, or that `class-key identifier ;` does ([basic.scope.scope]/2, [dcl.type.elab]/2)
@@ -68,10 +69,11 @@ node EnumKey -- The key of an enumeration (MODEL.md 3), as that of a class: equa
   member cls:ClassId name:String -- A member enumeration of class `cls` ([class.mem.general]/3)
   unnamed first:EventId -- An unnamed enumeration: its own entity, by the first event of its enum-specifier ([dcl.enum]/12 gives it a name for linkage purposes, which matters only between translation units)
 
-node NsKey -- The key of a named namespace (MODEL.md 3): the namespace-definitions with equal keys define one namespace, the first introducing its name and each later one extending it ([namespace.def.general]/2, [basic.link]/8)
+node NsKey -- The key of a namespace other than the global one (MODEL.md 3): the namespace-definitions with equal keys define one namespace, the first introducing its name and each later one extending it ([namespace.def.general]/2, [basic.link]/8)
   named scope:ScopeId name:String -- A namespace named `name` of the namespace whose scope is `scope`: the scope its first definition opened, the log's first event for the global namespace ([basic.scope.namespace]/1)
+  unnamed scope:ScopeId -- The unnamed namespace of the namespace whose scope is `scope`: every unnamed-namespace-definition there names it, one unique identifier per translation unit ([namespace.unnamed]/1)
 
-table Namespaces of NsKey id NsId -- The table of named namespaces, in the order of the definitions that introduce their names
+table Namespaces of NsKey id NsId -- The table of namespaces other than the global one, in the order of the definitions that introduce them
 
 table Classes of ClassKey id ClassId -- The table of classes, in the order of their first declarations
 table Enums of EnumKey id EnumId -- The table of enumerations, in the order of their enum-specifiers
@@ -98,3 +100,4 @@ read Read of Event -- What a query reads from the log (MODEL.md 5): the events t
   cls cls:ClassId = classDecl(cls) define(cls) -- What is known of class `cls` as an entity: its declaration and the start of its definition
   complete cls:ClassId = complete(cls) -- Whether class `cls` is complete ([class.mem.general]/8)
   enumComplete enm:EnumId = enumComplete(enm) -- Whether enumeration `enm` is complete ([dcl.enum]/6)
+  directives scope:ScopeId = usingDirective(scope) -- The using-directives that inhabit `scope` ([basic.lookup.unqual]/1, [namespace.qual]/1), and with them the inline namespaces of a namespace scope ([namespace.def.general]/6, /7)

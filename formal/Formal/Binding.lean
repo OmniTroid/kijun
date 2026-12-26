@@ -25,8 +25,14 @@ completeness of the log (MODEL.md 14; `Cxx/Sema/Elab.lean`, `Cxx/Sema/Lookup.lea
   a declaration of that set; `candidates_in_set`: a member call's candidates are member functions
   whose declarations are in the set.
 - `inNs_starts`, `bound_flags`: a qualified name of a namespace member (`N::x`, `::x`) is bound as an
-  unqualified one is: its lookup set, from the search of the namespace's scope, starts with the
-  declaration found, and binding reads only the set (S24).
+  unqualified one is: its lookup set, from the searches of the namespace's scope, of its inline
+  namespace set and of the namespaces using-directives nominate (`unite_starts`, `searchAll_starts`,
+  `qualNs_starts`), starts with the declaration found, and binding reads only the set (S24, S25).
+- `alias_nsOf`: a namespace alias designates its namespace wherever a namespace-name is looked up, and
+  is one entity with it (S25).
+- `notAmbiguous_single`: a lookup set found by several searches that semantic analysis does not call
+  ambiguous and that has a declaration of a variable, an enumerator or a parameter has only that one
+  ([basic.lookup.general]/1), so the name is bound to it (S25).
 - `classifyAt_reuse`, `clsAt_reuse`: those lookups, and the base classes the access rules' view
   reads (`Lookup.viewAt`), are reusable as the parser's classifications are (`classify_reuse`). -/
 namespace BindingProps
@@ -427,13 +433,167 @@ theorem candidates_complete (env : Elab.Env) (c : ClassId) (ci : Elab.ClassInfo)
 
 /-! ### Namespaces (S24) -/
 
-/-- The declaration qualified lookup in a namespace finds is the first of the lookup set it records. -/
-theorem inNs_starts (st : State) (s : ScopeId) (p : Bool) (n : String) :
-    (classify { st := st, lookup := .inNs s p } n).decls.head? = (classify { st := st, lookup := .inNs s p } n).id := by
-  simp only [classify, Ctx.qctx, classifyQ, ask, bind, Query.bind, pure, run]
-  cases h : declOf (st.answer (.names s n)) (if p then .nested else .all) with
+/-- The lookup set of the results of several searches united ([basic.lookup.unqual]/2,
+[namespace.qual]/1; `Lookup.unite`) starts with the declaration it found, as each search's does. -/
+theorem unite_starts (fs : List Found) (h : ∀ f ∈ fs, Starts f) (g : Found) (hg : unite fs = some g) : Starts g := by
+  unfold unite at hg
+  split at hg
+  · simp at hg
+  · simp only [Option.some.injEq] at hg
+    subst hg
+    exact h _ (by simp)
+  · split at hg
+    · simp only [Option.some.injEq] at hg
+      subst hg
+      rfl
+    · simp only [Option.some.injEq] at hg
+      subst hg
+      rfl
+
+/-- The results `searchAll` gives and records come from searches of scopes, so they start with the
+declaration found. -/
+theorem searchAll_starts (sa : Read → Log) (n : String) (w : Want) :
+    ∀ (xs : List ScopeId) (done : List (ScopeId × Option Found)), (∀ p ∈ done, ∀ f, p.2 = some f → Starts f) →
+      (∀ o ∈ (run sa (searchAll n w xs done)).1, ∀ f, o = some f → Starts f) ∧
+      (∀ p ∈ (run sa (searchAll n w xs done)).2, ∀ f, p.2 = some f → Starts f) := by
+  intro xs
+  induction xs with
+  | nil => intro done h; simp only [searchAll, LookupProps.run_pure]; exact ⟨by simp, h⟩
+  | cons x xs ih =>
+    intro done h
+    cases hl : done.lookup x with
+    | some r =>
+      simp only [searchAll, hl, LookupProps.run_bind, LookupProps.run_pure]
+      have hr : ∀ f, r = some f → Starts f := by
+        intro f hf
+        subst hf
+        have : ∃ p ∈ done, p.1 = x ∧ p.2 = some f := by
+          clear ih h
+          induction done with
+          | nil => simp at hl
+          | cons q qs ihq =>
+            obtain ⟨a, b⟩ := q
+            simp only [List.lookup] at hl
+            by_cases hx : (x == a) = true
+            · rw [hx] at hl; simp at hl; subst hl
+              exact ⟨(a, some f), by simp, by simpa using (beq_iff_eq.mp hx).symm, rfl⟩
+            · rw [Bool.not_eq_true] at hx; rw [hx] at hl
+              obtain ⟨p, hp, h1, h2⟩ := ihq hl
+              exact ⟨p, by simp [hp], h1, h2⟩
+        obtain ⟨p, hp, -, h2⟩ := this
+        exact h p hp f h2
+      obtain ⟨h1, h2⟩ := ih done h
+      exact ⟨fun o ho f hf => by
+        simp only [List.mem_cons] at ho
+        rcases ho with ho | ho
+        · subst ho; exact hr f hf
+        · exact h1 o ho f hf, h2⟩
+    | none =>
+      simp only [searchAll, hl, LookupProps.run_bind, LookupProps.run_pure, searchNs, LookupProps.run_ask]
+      have hr : ∀ f, declOf (sa (.names x n)) w = some f → Starts f := fun f hf => declOf_head _ _ f hf
+      have hd : ∀ p ∈ done ++ [(x, declOf (sa (.names x n)) w)], ∀ f, p.2 = some f → Starts f := by
+        intro p hp f hf
+        simp only [List.mem_append, List.mem_singleton] at hp
+        rcases hp with hp | hp
+        · exact h p hp f hf
+        · subst hp; exact hr f hf
+      obtain ⟨h1, h2⟩ := ih _ hd
+      exact ⟨fun o ho f hf => by
+        simp only [List.mem_cons] at ho
+        rcases ho with ho | ho
+        · subst ho; exact hr f hf
+        · exact h1 o ho f hf, h2⟩
+
+/-- What qualified lookup in a namespace keeps and gives starts with the declarations found. -/
+def QStarts (r : List Found × QualState) : Prop :=
+  (∀ f ∈ r.1, Starts f) ∧ ∀ p ∈ r.2.done, ∀ f, p.2 = some f → Starts f
+
+theorem qualNs_starts (sa : Read → Log) (n : String) (w : Want) : ∀ fuel,
+    (∀ x q, (∀ p ∈ q.done, ∀ f, p.2 = some f → Starts f) → QStarts (run sa (qualNs n w fuel x q))) ∧
+    (∀ ms acc q, QStarts (acc, q) → QStarts (run sa (qualNs.qualEach n w fuel ms (acc, q)))) := by
+  intro fuel
+  induction fuel with
+  | zero =>
+    have p0 : ∀ x q, (∀ p ∈ q.done, ∀ f, p.2 = some f → Starts f) → QStarts (run sa (qualNs n w 0 x q)) :=
+      fun _ _ h => by simp only [qualNs, LookupProps.run_pure]; exact ⟨by simp, h⟩
+    refine ⟨p0, ?_⟩
+    intro ms
+    induction ms with
+    | nil => intro acc q h; simp only [qualNs.qualEach, LookupProps.run_pure]; exact h
+    | cons m ms ih =>
+      intro acc q h
+      simp only [qualNs.qualEach]
+      split
+      · exact ih _ _ h
+      · simp only [LookupProps.run_bind]
+        have := p0 m q h.2
+        exact ih _ _ ⟨fun f hf => by
+          simp only [List.mem_append] at hf
+          rcases hf with hf | hf
+          · exact h.1 f hf
+          · exact this.1 f hf, this.2⟩
+  | succ k ih =>
+    have p1 : ∀ x q, (∀ p ∈ q.done, ∀ f, p.2 = some f → Starts f) → QStarts (run sa (qualNs n w (k + 1) x q)) := by
+      intro x q hq
+      simp only [qualNs, LookupProps.run_bind]
+      obtain ⟨h1, h2⟩ := searchAll_starts sa n w (run sa (inlineSet 1000 [x] [x])) q.done hq
+      have hh : ∀ f ∈ (run sa (searchAll n w (run sa (inlineSet 1000 [x] [x])) q.done)).1.filterMap id, Starts f := by
+        intro f hf
+        obtain ⟨o, ho, hof⟩ := List.mem_filterMap.mp hf
+        exact h1 o ho f (by simpa using hof)
+      split
+      · simp only [LookupProps.run_pure]; exact ⟨hh, h2⟩
+      · simp only [LookupProps.run_bind]
+        exact ih.2 _ _ _ ⟨by simp, h2⟩
+    refine ⟨p1, ?_⟩
+    intro ms
+    induction ms with
+    | nil => intro acc q h; simp only [qualNs.qualEach, LookupProps.run_pure]; exact h
+    | cons m ms ihm =>
+      intro acc q h
+      simp only [qualNs.qualEach]
+      split
+      · exact ihm _ _ h
+      · simp only [LookupProps.run_bind]
+        have := p1 m q h.2
+        exact ihm _ _ ⟨fun f hf => by
+          simp only [List.mem_append] at hf
+          rcases hf with hf | hf
+          · exact h.1 f hf
+          · exact this.1 f hf, this.2⟩
+
+/-- The declaration qualified lookup in a namespace finds, through its inline namespace set and the
+namespaces using-directives nominate ([namespace.qual]/1), is the first of the lookup set it records:
+so a qualified name of a namespace member is bound as an unqualified one is. -/
+theorem inNs_starts (st : State) (s : ScopeId) (w : Want) (n : String) :
+    (classify { st := st, lookup := .inNs s w } n).decls.head? = (classify { st := st, lookup := .inNs s w } n).id := by
+  simp only [classify, Ctx.qctx, classifyQ, LookupProps.run_bind, LookupProps.run_pure]
+  have := ((qualNs_starts st.answer n w 1000).1 s {} (by simp)).1
+  cases hu : unite (run st.answer (qualNs n w 1000 s {})).1 with
   | none => rfl
-  | some f => exact declOf_head _ _ f h
+  | some g => exact unite_starts _ this g hu
+
+/-- An alias denotes its namespace ([namespace.alias]/4): a nested-name-specifier, a using-directive or
+another alias that names it designates the namespace, as its namespace-name would, and two
+namespace-names of one namespace denote one entity, which `unite` does not call ambiguous. -/
+theorem alias_nsOf (ns : NsId) (s s' : ScopeId) :
+    (Kind.nsAlias ns s).nsOf? = (Kind.nspace ns s).nsOf? ∧ (Kind.nsAlias ns s).sameEntity (.nspace ns s') = true := by
+  simp [Kind.nsOf?, Kind.sameEntity]
+
+/-- [basic.lookup.general]/1 as semantic analysis checks it (`Elab.Env.ambiguousRef`): a lookup set,
+not of a class member, that is not ambiguous and has a declaration of an entity other than a function
+(a variable, an enumerator, a parameter) has only that declaration, so the name is bound to it. -/
+theorem notAmbiguous_single (env : Elab.Env) (r : Ref) (hn : r.naming = none) (ha : env.ambiguousRef r = false)
+    (i : Nat) (hi : i ∈ r.decls) (he : (env.entity i).isSome) : r.decls = [i] := by
+  unfold Elab.Env.ambiguousRef at ha
+  rw [hn] at ha
+  have hany : (r.decls.any fun i => (env.entity i).isSome) = true := List.any_eq_true.mpr ⟨i, hi, he⟩
+  rw [hany] at ha
+  simp only [Option.isNone_none, Bool.true_and, Bool.and_true, decide_eq_false_iff_not, Nat.not_lt] at ha
+  match hd : r.decls, ha with
+  | [x], _ => rw [hd] at hi; simp at hi; subst hi; rfl
+  | [], _ => rw [hd] at hi; simp at hi
+  | _ :: _ :: _, h => simp at h
 
 /-- Binding reads only the lookup set: whether the name was qualified or parenthesized, and the point
 argument-dependent lookup searches from, do not change the entity a name is bound to. -/

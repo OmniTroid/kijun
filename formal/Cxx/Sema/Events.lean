@@ -22,6 +22,8 @@ inductive Event where
   | complete (cls : ClassId)
   /-- The enumeration is complete: after its enum-base if its underlying type is fixed, else at the closing brace of its enum-specifier ([dcl.enum]/6) -/
   | enumComplete (enm : EnumId)
+  /-- A using-directive inhabits `scope` and nominates the namespace `ns`, whose scope is `nsScope`, inside the namespaces whose scopes are `encl`, innermost first, the global scope last ([namespace.udir]/1, [basic.lookup.unqual]/2: which scopes contain it); also the one implicitly inserted into the enclosing namespace for an unnamed namespace ([namespace.unnamed]/1) and an inline namespace ([namespace.def.general]/6), at the definition that introduces it, with `isInline` for the latter: so the inline namespace set of a namespace is that of the directives with `isInline` in its scope, transitively (/7) -/
+  | usingDirective (scope : ScopeId) (ns : NsId) (nsScope : ScopeId) (encl : List ScopeId) (isInline : Bool)
   deriving BEq, Repr
 
 def Event.print : Event → String
@@ -32,6 +34,7 @@ def Event.print : Event → String
   | .define x_cls x_bases x_baseAccess x_virtualBases x_isFinal x_head => "define" ++ " cls=" ++ printClassId x_cls ++ " bases=" ++ (printList printClassId) x_bases ++ " baseAccess=" ++ (printList printAccess) x_baseAccess ++ (if x_virtualBases.isEmpty then "" else " virtualBases=" ++ (printList printNat) x_virtualBases) ++ " isFinal=" ++ printBool x_isFinal ++ " head=" ++ (printList printClassId) x_head
   | .complete x_cls => "complete" ++ " cls=" ++ printClassId x_cls
   | .enumComplete x_enm => "enumComplete" ++ " enm=" ++ printEnumId x_enm
+  | .usingDirective x_scope x_ns x_nsScope x_encl x_isInline => "usingDirective" ++ " scope=" ++ printScopeId x_scope ++ " ns=" ++ printNsId x_ns ++ " nsScope=" ++ printScopeId x_nsScope ++ " encl=" ++ (printList printScopeId) x_encl ++ " isInline=" ++ printBool x_isInline
 
 /-- The key of a class (MODEL.md 3): two declarations declare one class when their keys are equal, since they then correspond, both declaring a class of one name, and have the same target scope ([basic.scope.scope]/4, [basic.link]/8) -/
 inductive ClassKey where
@@ -63,14 +66,17 @@ def EnumKey.print : EnumKey → String
   | .member x_cls x_name => "member" ++ " cls=" ++ printClassId x_cls ++ " name=" ++ printString x_name
   | .unnamed x_first => "unnamed" ++ " first=" ++ printEventId x_first
 
-/-- The key of a named namespace (MODEL.md 3): the namespace-definitions with equal keys define one namespace, the first introducing its name and each later one extending it ([namespace.def.general]/2, [basic.link]/8) -/
+/-- The key of a namespace other than the global one (MODEL.md 3): the namespace-definitions with equal keys define one namespace, the first introducing its name and each later one extending it ([namespace.def.general]/2, [basic.link]/8) -/
 inductive NsKey where
   /-- A namespace named `name` of the namespace whose scope is `scope`: the scope its first definition opened, the log's first event for the global namespace ([basic.scope.namespace]/1) -/
   | named (scope : ScopeId) (name : String)
+  /-- The unnamed namespace of the namespace whose scope is `scope`: every unnamed-namespace-definition there names it, one unique identifier per translation unit ([namespace.unnamed]/1) -/
+  | unnamed (scope : ScopeId)
   deriving DecidableEq, Repr
 
 def NsKey.print : NsKey → String
   | .named x_scope x_name => "named" ++ " scope=" ++ printScopeId x_scope ++ " name=" ++ printString x_name
+  | .unnamed x_scope => "unnamed" ++ " scope=" ++ printScopeId x_scope
 
 /-- A function (MODEL.md 3) by its key: a declaration of a function declares the function of the table whose key it has (`Fun.same`: they correspond, [basic.scope.scope]/4, in the same scope, [basic.link]/8), or else a new one; the table only grows -/
 inductive Fun where
@@ -114,7 +120,7 @@ def VarKey.print : VarKey → String
   | .anon x_cls => "anon" ++ " cls=" ++ printClassId x_cls
   | .handler x_scope => "handler" ++ " scope=" ++ printScopeId x_scope
 
-/-- The table of named namespaces, in the order of the definitions that introduce their names -/
+/-- The table of namespaces other than the global one, in the order of the definitions that introduce them -/
 abbrev Namespaces := Array NsKey
 
 /-- The entry a declaration with key `k` declares, and the table after it: the entry whose key is
@@ -206,6 +212,8 @@ inductive Read where
   | complete (cls : ClassId)
   /-- Whether enumeration `enm` is complete ([dcl.enum]/6) -/
   | enumComplete (enm : EnumId)
+  /-- The using-directives that inhabit `scope` ([basic.lookup.unqual]/1, [namespace.qual]/1), and with them the inline namespaces of a namespace scope ([namespace.def.general]/6, /7) -/
+  | directives (scope : ScopeId)
   deriving BEq, Repr
 
 def Read.print : Read → String
@@ -214,6 +222,7 @@ def Read.print : Read → String
   | .cls x_cls => "cls" ++ " cls=" ++ printClassId x_cls
   | .complete x_cls => "complete" ++ " cls=" ++ printClassId x_cls
   | .enumComplete x_enm => "enumComplete" ++ " enm=" ++ printEnumId x_enm
+  | .directives x_scope => "directives" ++ " scope=" ++ printScopeId x_scope
 
 /-- Whether the event answers the read: it is of an alternative the read lists, with the read's
 fields. An event that does not answer a read cannot change its answer (`answer_append` in `Formal/Lookup.lean`). -/
@@ -224,6 +233,7 @@ def Read.matches : Read → Event → Bool
   | .cls r_cls, .define e_cls _ _ _ _ _ => r_cls == e_cls
   | .complete r_cls, .complete e_cls => r_cls == e_cls
   | .enumComplete r_enm, .enumComplete e_enm => r_enm == e_enm
+  | .directives r_scope, .usingDirective e_scope _ _ _ _ => r_scope == e_scope
   | _, _ => false
 
 end Cxx.Lookup

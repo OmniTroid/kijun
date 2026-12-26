@@ -45,12 +45,24 @@ enum class Lookup : u8 {
   // Unqualified name lookup of a name followed by `::`, which considers only namespaces and types
   // ([basic.lookup.qual.general]/1).
   Nested,
-  // Qualified name lookup in the namespace whose scope is `s` ([namespace.qual]/1, without inline
-  // namespaces and using-directives, which the subset does not have): a search of its scope
-  // ([basic.lookup.qual.general]/3); InNsNested restricts it to namespaces and types, for a name
-  // followed by `::` (/1).
+  // Unqualified name lookup of the namespace-name of a using-directive or a
+  // namespace-alias-definition, or of the first name of its nested-name-specifier, which considers
+  // only namespace names ([basic.lookup.udir]/1).
+  NsName,
+  // Qualified name lookup in the namespace whose scope is `s` ([namespace.qual]/1): the searches of
+  // its scope and of the scopes of its inline namespace set ([namespace.def.general]/7), and if they
+  // find nothing the qualified lookups in the namespaces that the using-directives inhabiting those
+  // scopes nominate, each at most once (qualNs). InNsNested restricts them to namespaces and types,
+  // for a name followed by `::` ([basic.lookup.qual.general]/1), InNsNs to namespaces, in a
+  // using-directive or alias ([basic.lookup.udir]/1) (inNs s w in Lookup.lean).
   InNs,
   InNsNested,
+  InNsNs,
+  // The declarations nominable in the namespace whose scope is `s` ([basic.scope.scope]/7): the
+  // searches of its scope and of those of its inline namespace set, without using-directives; those
+  // a qualified declarator-id or class-head-name corresponds to ([dcl.meaning.general]/3,
+  // [class.pre]/3), and those a namespace-definition's identifier finds ([namespace.def.general]/2).
+  Nominable,
   // The search of the namespace whose scope is `s` that argument-dependent lookup makes for a name
   // ([basic.lookup.argdep]/4): every declaration of the name there that does not declare a type,
   // whatever kind the latest has (adl.h).
@@ -58,27 +70,30 @@ enum class Lookup : u8 {
 };
 
 // Which declarations a search considers (Want in Lookup.lean): all; only types, in a type-only
-// lookup ([basic.lookup.general]/4, [basic.lookup.elab]/1); or only namespaces and types, for a
-// name followed by `::` ([basic.lookup.qual.general]/1).
-enum class Want : u8 { All, Types, Nested };
+// lookup ([basic.lookup.general]/4, [basic.lookup.elab]/1); only namespaces and types, for a name
+// followed by `::` ([basic.lookup.qual.general]/1); or only namespaces, for the namespace-name of a
+// using-directive or a namespace-alias-definition and the names of its nested-name-specifier
+// ([basic.lookup.udir]/1).
+enum class Want : u8 { All, Types, Nested, Ns };
 inline bool wantOk(Want w, const Kind& k) {
   switch (w) {
     case Want::All: return true;
-    case Want::Types: return k.k == Kind::Type;
-    case Want::Nested: return k.k == Kind::Type || k.k == Kind::Namespace;
+    case Want::Types: return k.isType();
+    case Want::Nested: return k.isType() || k.isNamespace();
+    case Want::Ns: return k.isNamespace();
   }
   return true;
 }
 
 struct Found {
-  enum K : u8 { None, Type, NonType, Namespace } kind = None;
+  enum K : u8 { None, Type, NonType, Namespace, NsAlias } kind = None;   // as Kind::K
   TypeId ty = 0;
   bool typedef_ = false;
   NsId ns;          // a namespace-name: the namespace and its scope
   ScopeId nsScope;
   // Which declarations of the name in the scope `in` its lookup set holds: those of the found kind,
-  // a type or not (0); only those of namespaces, for a search that considers only namespaces and
-  // types (2); only those of other non-types, argument-dependent lookup's (1).
+  // a type or not (0); only those of namespaces and namespace aliases, for a search that considers
+  // only namespaces (and types) (2); only those of other non-types, argument-dependent lookup's (1).
   u8 set = 0;
   ClassId decl;               // for a lookup in a class, the class whose scope declares the name
   EventId id;                 // the declaration found ([class.pre]/2: a definition's start for an
@@ -92,8 +107,18 @@ struct Found {
   ClassId naming;             // for a member found in the scope of a class, that class ([class.access.base]/5)
   bool parent = false;        // found by the innermost lookup in the parent of a guarded scope
   // A search in a class scope whose lookup set has an invalid declaration set
-  // ([class.member.lookup]/5, /6): kind NonType, no declarations.
+  // ([class.member.lookup]/5, /6): kind NonType, no declarations. Also set with `nsAmbiguous`.
   bool ambiguous = false;
+  // The results of two or more searches (of a scope and the namespaces using-directives nominate,
+  // [basic.lookup.unqual]/2; of a namespace, its inline namespace set and the namespaces it
+  // nominates, [namespace.qual]/1) do not all denote one entity and are not all of declarations
+  // that are neither types nor namespaces ([basic.lookup.general]/1; unite): kind NonType, no
+  // declarations.
+  bool nsAmbiguous = false;
+  // The lookup set of a result united from several searches (unite), which spans several scopes:
+  // `poolN` declarations from `poolFrom` of `pool` (State::unitedPool), instead of the read `in`.
+  const Vec<u32>* pool = nullptr;
+  u32 poolFrom = 0, poolN = 0;
   static Found of(Kind k, EventId id) {
     Found f;
     f.kind = (K)k.k;
@@ -104,11 +129,16 @@ struct Found {
     f.id = id;
     return f;
   }
+  // A namespace-name was found (Kind.isNamespace): its namespace and scope are `ns` and `nsScope`.
+  bool isNamespace() const { return kind == Namespace || kind == NsAlias; }
   bool operator==(const Found& o) const {
+    if ((pool != nullptr) != (o.pool != nullptr) || poolN != o.poolN) return false;
+    for (u32 i = 0; pool && i < poolN; i++)
+      if ((*pool)[poolFrom + i] != (*o.pool)[o.poolFrom + i]) return false;
     return kind == o.kind && ty == o.ty && typedef_ == o.typedef_ && ns == o.ns && nsScope == o.nsScope && set == o.set &&
            decl == o.decl && id == o.id &&
            injected == o.injected && inaccessible == o.inaccessible && in == o.in && naming == o.naming &&
-           parent == o.parent && ambiguous == o.ambiguous;
+           parent == o.parent && ambiguous == o.ambiguous && nsAmbiguous == o.nsAmbiguous;
   }
   // [class.member.lookup]/5: the declaration sets of two lookup sets are the same: types by the
   // types they designate (/2), other declarations as the sets of the members of one class
@@ -118,11 +148,26 @@ struct Found {
     if (kind == Type || o.kind == Type) return kind == o.kind && ty == o.ty;
     return kind == o.kind && decl == o.decl;
   }
+  // Whether the kinds of two results denote one entity ([basic.lookup.general]/1) as far as the
+  // parser can tell (Kind.sameEntity): two types that are the same type ([dcl.typedef]: a
+  // typedef-name denotes its type), two namespace-names of one namespace (an alias denotes its
+  // namespace, [namespace.alias]/4).
+  bool sameEntity(const Found& o) const {
+    if (kind == Type && o.kind == Type) return ty == o.ty;
+    return isNamespace() && o.isNamespace() && ns == o.ns;
+  }
 };
 
 // [class.member.lookup]/6: the message for a search whose declaration set is invalid.
 inline void ambiguousMessage(char* buf, u32 cap, Str n) {
   snprintf(buf, cap, "'%.*s' is ambiguous: base class subobjects declare it differently", (int)n.n, n.p);
+}
+// The message for a use of a name whose lookup is ambiguous (Found.ambiguityMessage).
+inline void ambiguityMessage(const Found& f, char* buf, u32 cap, Str n) {
+  if (f.nsAmbiguous)
+    snprintf(buf, cap, "'%.*s' is ambiguous: lookup finds declarations of it that do not denote one entity ([basic.lookup.general]/1)",
+             (int)n.n, n.p);
+  else ambiguousMessage(buf, cap, n);
 }
 
 // A lookup set S(N, C) ([class.member.lookup]/2; LSet in Lookup.lean): its subobject set (empty: an
@@ -228,13 +273,15 @@ struct State {
   // The completions of the enumerations ([dcl.enum]/6), likewise an index into the log.
   struct EnumIdx { EnumId id; EventId done; };
   Vec<EnumIdx> enumsDone;
+  // The lookup sets of results united from several searches (unite; Found::pool): it only grows.
+  mutable Vec<u32> unitedPool;
   // The tables of classes and enumerations, entities whose IDs the parser decides from their keys
   // before it stores them (MODEL.md 3, E1; declareClassKey, declareEnumKey). They grow with the log,
   // and `restore` cuts them with it.
   Classes classes;
   Enums enums;
-  // The table of named namespaces, whose IDs the parser decides from their keys likewise
-  // (introduceNamespace, [namespace.def.general]/2).
+  // The table of namespaces other than the global one, whose IDs the parser decides from their keys
+  // likewise (introduceNamespace, introduceUnnamed; [namespace.def.general]/2, [namespace.unnamed]/1).
   Namespaces namespaces;
   // The reads of the classification being answered, when recorded.
   mutable Vec<Read>* reads = nullptr;
@@ -329,6 +376,16 @@ struct State {
       if (e.tag == EventKind::Decl && e.scope == s && e.name == n && e.kind.k == Kind::NonType) return EventId{i - 1};
     }
     return EventId{};
+  }
+  // The using-directives that inhabit scope `s`, latest first, by their events (directivesOf over
+  // the read `.directives s`): what each nominates, the scopes that contain it, and whether it is
+  // the directive of an inline namespace ([basic.lookup.unqual]/1, [namespace.def.general]/6).
+  void readDirectives(ScopeId s, Vec<u32>& out) const {
+    note(Read::mkDirectives(s));
+    for (u32 i = end(); i > 0; i--) {
+      const Event& e = log.v[i - 1];
+      if (e.tag == EventKind::UsingDirective && e.scope == s) out.push(i - 1);
+    }
   }
   // The member `n` declared in class `x` itself.
   bool readOwn(ClassId x, Str n, Member& out) const {
@@ -476,6 +533,10 @@ struct State {
   // found in the scope or the class where it was found, of the kind found ([basic.scope.hiding]/2),
   // latest first.
   void lookupSet(const Found& f, Str n, Vec<u32>& out) const {
+    if (f.pool) {
+      for (u32 i = 0; i < f.poolN; i++) out.push((*f.pool)[f.poolFrom + i]);
+      return;
+    }
     if (f.kind == Found::None || f.id.v == NONE) return;
     if (f.injected) { out.push(f.id.v); return; }
     bool type = f.kind == Found::Type;
@@ -484,7 +545,7 @@ struct State {
       bool match = f.in != NONE ? e.tag == EventKind::Decl && e.scope.v == f.in && e.name == n
                                 : e.tag == EventKind::Member && e.cls == f.decl && e.name == n;
       bool kind = f.set == 1 ? e.kind.k == Kind::NonType
-                  : f.set == 2 ? e.kind.k == Kind::Namespace
+                  : f.set == 2 ? e.kind.isNamespace()
                                : (e.kind.k == Kind::Type) == type;
       if (match && kind) out.push(i - 1);
     }
@@ -598,17 +659,106 @@ struct State {
     }
     return ScopeId{};
   }
+  // The scopes of the namespaces enclosing the namespace whose scope is `s`, innermost first, the
+  // global scope last: the `encl` of a using-directive that nominates it (enclosingNs), in the log's
+  // pool.
+  Span enclosingNs(ScopeId s) {
+    Vec<Scope> ss;
+    nsScopes(s, ss);
+    Span sp{log.poolScopeId.n, 0};
+    for (u32 i = 1; i < ss.n; i++) {
+      log.poolScopeId.push(ss[i].id);
+      sp.n++;
+    }
+    free(ss.p);
+    return sp;
+  }
+  // A using-directive inhabiting the innermost scope that nominates the namespace `ns` whose scope
+  // is `s` ([namespace.udir]/1); `isInline` for the one implicitly inserted for an inline namespace
+  // ([namespace.def.general]/6) (usingDirective).
+  void usingDirective(NsId ns, ScopeId s, bool isInline = false) {
+    ScopeId here = innermost().id;
+    Span encl = enclosingNs(s);
+    add(Event::mkUsingDirective(here, ns, s, encl, isInline));
+  }
   // Introduces `n` as a namespace-name into the innermost scope, a namespace scope, and enters the
   // namespace's scope ([namespace.def.general]/2): the namespace of key `named(scope, n)`, the
-  // declaration binding `n` to it, then its scope, which the next event opens.
-  NsId introduceNamespace(Str n) {
+  // declaration binding `n` to it, then its scope, which the next event opens; an inline namespace
+  // (/4), then the using-directive implicitly inserted into the enclosing namespace (/6), which
+  // records that it is inline.
+  NsId introduceNamespace(Str n, bool isInline = false) {
     ScopeId here = innermost().id;
     NsId ns = namespaces.declare(NsKey::mkNamed(here, n));
     add(Event::mkDecl(here, n, Kind::nspace(ns, ScopeId{next() + 1})));
     ScopeRegion sr{Region::NamedNs, ClassId{}, ns};
     EventId id = add(Event::mkScope(sr, false));
+    if (isInline) add(Event::mkUsingDirective(here, ns, ScopeId{id.v}, enclosingNs(ScopeId{id.v}), true));
     scopes.push(Scope{ScopeId{id.v}, Region::NamedNs, ClassId{}, false, ns});
     return ns;
+  }
+  // Introduces the unnamed namespace of the innermost scope, a namespace scope, and enters its scope
+  // ([namespace.unnamed]/1): the namespace of key `unnamed(scope)`, its scope, which the next event
+  // opens, then the using-directive that nominates it in the enclosing namespace, `isInline` if the
+  // definition is inline. No name is bound: the unique identifier is not a name of the program
+  // (introduceUnnamed).
+  NsId introduceUnnamed(bool isInline) {
+    ScopeId here = innermost().id;
+    NsId ns = namespaces.declare(NsKey::mkUnnamed(here));
+    ScopeRegion sr{Region::NamedNs, ClassId{}, ns};
+    EventId id = add(Event::mkScope(sr, false));
+    add(Event::mkUsingDirective(here, ns, ScopeId{id.v}, enclosingNs(ScopeId{id.v}), isInline));
+    scopes.push(Scope{ScopeId{id.v}, Region::NamedNs, ClassId{}, false, ns});
+    return ns;
+  }
+  // The directive the definition that introduced the namespace `ns` inserted in its enclosing
+  // namespace whose scope is `p`, if it inserted one: the namespace's scope and whether it is inline
+  // ([namespace.def.general]/4, /6), by the events that answer `.directives p` (insertedDirective).
+  bool insertedDirective(ScopeId p, NsId ns, ScopeId& sc, bool& isInline) const {
+    for (u32 i = log.size(); i > 0; i--) {
+      const Event& e = log.v[i - 1];
+      if (e.tag == EventKind::UsingDirective && e.scope == p && e.ns == ns) {
+        sc = e.nsScope;
+        isInline = e.isInline;
+        return true;
+      }
+    }
+    return false;
+  }
+  // Whether the namespace `ns` is inline: its first definition was ([namespace.def.general]/4), as
+  // the directive it inserted into its enclosing namespace records (isInlineNs).
+  bool isInlineNs(NsId ns) const {
+    if (ns.v >= namespaces.size()) return false;
+    ScopeId sc;
+    bool inl = false;
+    return insertedDirective(namespaces[ns].scope, ns, sc, inl) && inl;
+  }
+  // Whether the namespace whose scope is `s` has internal linkage ([basic.link]/4): it is an unnamed
+  // namespace or declared, directly or indirectly, within one (internalNs).
+  bool internalNs(ScopeId s) const {
+    Vec<Scope> ss;
+    nsScopes(s, ss);
+    bool r = false;
+    for (u32 i = 0; i < ss.n && !r; i++)
+      r = ss[i].region == Region::NamedNs && ss[i].ns.v < namespaces.size() && namespaces[ss[i].ns].tag == NsKeyKind::Unnamed;
+    free(ss.p);
+    return r;
+  }
+  // The scope a declaration's event binds its name in; NONE if it is not a declaration (declScope).
+  ScopeId declScope(EventId e) const {
+    if (e.v == NONE || e.v >= log.size() || log.v[e.v].tag != EventKind::Decl) return ScopeId{};
+    return log.v[e.v].scope;
+  }
+  // [I] The target scope of a qualified declarator-id or class-head-name that nominates the
+  // namespace scope `sc`, for the scope chain: that of the first nominable declaration `f` found
+  // (the head of nsScopes of its scope), else `sc` itself.
+  Scope targetScope(const Found& f, const Scope& sc) const {
+    ScopeId t = declScope(f.id);
+    if (t.v == NONE) return sc;
+    Vec<Scope> ss;
+    nsScopes(t, ss);
+    Scope r = ss.n > 0 ? ss[0] : sc;
+    free(ss.p);
+    return r;
   }
   // The access regions of a member of class `c` and of the classes enclosing it
   // ([class.access.nest]/1), without their scopes.
@@ -685,7 +835,10 @@ struct State {
       out = found(d, s.id, w);
       return true;
     }
-    if (s.region == Region::Class || s.region == Region::Complete) return searchClass(s.cls, n, w != Want::All, out);
+    // a class has no namespaces among its members: a search that considers only namespaces
+    // ([basic.lookup.udir]/1) finds nothing there
+    if ((s.region == Region::Class || s.region == Region::Complete) && w != Want::Ns)
+      return searchClass(s.cls, n, w != Want::All, out);
     return false;
   }
   // The declaration `d` found by a search of scope `s` that considers what `w` does, with its
@@ -693,7 +846,7 @@ struct State {
   Found found(EventId d, ScopeId s, Want w) const {
     Found f = Found::of(log[d].kind, d);
     f.in = s.v;
-    if (w == Want::Nested && f.kind == Found::Namespace) f.set = 2;
+    if ((w == Want::Nested || w == Want::Ns) && f.isNamespace()) f.set = 2;
     return f;
   }
   // A declaration of `n` in the scope `si` alone, its class's own members for a class scope.
@@ -717,24 +870,239 @@ struct State {
     return false;
   }
 
+  // ---- using-directives and inline namespaces ([basic.lookup.unqual]/1, /2, [namespace.qual]/1) ----
+  // A using-directive is an event of its own at its point (UsingDirective), the one implicitly
+  // inserted for an unnamed or an inline namespace included, and the read `.directives s` answers
+  // those that inhabit scope `s`; so which directives are active, and the inline namespace set of a
+  // namespace, are read from the log like its declarations (MODEL.md 5). A nominated namespace is
+  // held as its directive's event: its scope `nsScope` and the scopes `encl` that contain it.
+
+  // Whether scope `s` contains the namespace the directive `d` nominates ([basic.lookup.unqual]/2:
+  // "each namespace contained by S"): it is its scope or that of a namespace enclosing it
+  // (Nominated.containedBy).
+  bool containedBy(u32 d, ScopeId s) const {
+    const Event& e = log.v[d];
+    if (e.nsScope == s) return true;
+    for (u32 i = 0; i < e.encl.n; i++)
+      if (log.poolScopeId[e.encl.from + i] == s) return true;
+    return false;
+  }
+  static bool hasScope(const Vec<ScopeId>& v, ScopeId s, u32 from = 0) {
+    for (u32 i = from; i < v.n; i++)
+      if (v[i] == s) return true;
+    return false;
+  }
+  // [basic.lookup.unqual]/1: the namespaces nominated by the using-directives active in scope
+  // `start`, appended to those already found, `acc`, whose directives have been read: the directives
+  // that inhabit it and, transitively, those that inhabit the scope of a namespace one of them
+  // nominates. Each scope's directives are read once; a cycle of directives ends (activeFrom).
+  void activeFrom(ScopeId start, Vec<u32>& acc) const {
+    Vec<ScopeId> todo;
+    todo.push(start);
+    u32 head = 0;
+    for (u32 fuel = 1000; fuel > 0 && head < todo.n; fuel--) {
+      ScopeId x = todo[head++];
+      Vec<u32> ds;
+      readDirectives(x, ds);
+      u32 from = acc.n;
+      for (u32 i = 0; i < ds.n; i++) {
+        bool seen = false;
+        for (u32 k = 0; k < acc.n && !seen; k++) seen = log.v[acc[k]].nsScope == log.v[ds[i]].nsScope;
+        if (!seen) acc.push(ds[i]);
+      }
+      for (u32 k = from; k < acc.n; k++) todo.push(log.v[acc[k]].nsScope);
+      free(ds.p);
+    }
+    free(todo.p);
+  }
+  // Whether a scope of the chain can be inhabited by a using-directive ([namespace.udir]/2: a
+  // namespace or a block scope); the others' directives are not read (Scope.directed).
+  static bool directed(const Scope& s) {
+    return s.region == Region::Namespace || s.region == Region::NamedNs || s.region == Region::Block;
+  }
+  // The results `fs` of several searches as one lookup's ([basic.lookup.unqual]/2,
+  // [namespace.qual]/1), the first that of the scope itself (unite): nothing if none finds anything;
+  // one search's result alone; otherwise their declarations together, each once, the first kept,
+  // without discarding a class or an enumeration because of a declaration another search found
+  // ([namespace.qual]/4, note), if they all denote one entity or are all of declarations neither of
+  // a type nor of a namespace (functions among them, which semantic analysis tells:
+  // [basic.lookup.general]/1); else an ambiguous result (`nsAmbiguous`).
+  bool unite(const Vec<Found>& fs, Str n, Found& out) const {
+    if (fs.n == 0) return false;
+    if (fs.n == 1) {
+      out = fs[0];
+      return true;
+    }
+    bool allNonType = true, same = true;
+    for (u32 i = 0; i < fs.n; i++) allNonType = allNonType && fs[i].kind == Found::NonType;
+    for (u32 i = 1; i < fs.n; i++) same = same && fs[i].sameEntity(fs[0]);
+    if (!allNonType && !same) {
+      out = Found{};
+      out.kind = Found::NonType;
+      out.ambiguous = true;
+      out.nsAmbiguous = true;
+      return true;
+    }
+    Vec<u32> all;
+    for (u32 i = 0; i < fs.n; i++) lookupSet(fs[i], n, all);
+    out = fs[0];
+    out.pool = &unitedPool;
+    out.poolFrom = unitedPool.n;
+    for (u32 i = 0; i < all.n; i++) {
+      bool seen = false;
+      for (u32 k = out.poolFrom; k < unitedPool.n && !seen; k++) seen = unitedPool[k] == all[i];
+      if (!seen) unitedPool.push(all[i]);
+    }
+    out.poolN = unitedPool.n - out.poolFrom;
+    out.id = out.poolN > 0 ? EventId{unitedPool[out.poolFrom]} : EventId{};
+    free(all.p);
+    return true;
+  }
+  // The search of the scope of a namespace ([basic.lookup.general]/3): what declOf finds there
+  // (searchNs).
+  bool searchNs(ScopeId x, Str n, Want w, Found& out) const {
+    EventId d = readNames(x, n, w);
+    if (d.v == NONE) return false;
+    out = found(d, x, w);
+    return true;
+  }
+  // Unqualified name lookup ([basic.lookup.unqual]/1 to /3; unqualQ): for each scope S of the chain,
+  // from the innermost, the unqualified search of S: the search of S and those of the namespaces
+  // contained by S that are nominated by a using-directive active in a scope between the point and S
+  // (`pending`, the directives of the scopes already passed with those of S), each searched once
+  // (`searched`; S itself is searched as S), united; the parent scope's if it finds nothing.
+  Found unqualQ(Str n, Want w) const {
+    Vec<u32> pending;
+    Vec<ScopeId> searched;
+    Vec<Found> fs;
+    Vec<ScopeId> nss;
+    Found r;
+    bool got = false;
+    for (u32 i = scopes.n; i > 0 && !got; i--) {
+      const Scope& s = scopes[i - 1];
+      if (directed(s)) activeFrom(s.id, pending);
+      fs.n = 0;
+      nss.n = 0;
+      Found here;
+      if (searchScope(i - 1, n, w, here)) fs.push(here);
+      for (u32 k = 0; k < pending.n; k++) {
+        ScopeId x = log.v[pending[k]].nsScope;
+        if (containedBy(pending[k], s.id) && x != s.id && !hasScope(searched, x)) nss.push(x);
+      }
+      for (u32 k = 0; k < nss.n; k++) {
+        Found g;
+        if (searchNs(nss[k], n, w, g)) fs.push(g);
+      }
+      got = unite(fs, n, r);
+      for (u32 k = 0; k < nss.n; k++) searched.push(nss[k]);
+    }
+    free(pending.p);
+    free(searched.p);
+    free(fs.p);
+    free(nss.p);
+    return got ? r : Found{};
+  }
+  // The inline namespace set of the namespace whose scope is `s` ([namespace.def.general]/7),
+  // appended to `acc`, the namespace's own scope first: the transitive closure of its inline
+  // namespaces, by the directives of inline namespaces that inhabit its scope and theirs (/6)
+  // (inlineSet).
+  void inlineSet(ScopeId s, Vec<ScopeId>& acc) const {
+    u32 base = acc.n;
+    acc.push(s);
+    Vec<ScopeId> todo;
+    todo.push(s);
+    u32 head = 0;
+    for (u32 fuel = 1000; fuel > 0 && head < todo.n; fuel--) {
+      ScopeId x = todo[head++];
+      Vec<u32> ds;
+      readDirectives(x, ds);
+      u32 from = acc.n;
+      for (u32 i = 0; i < ds.n; i++)
+        if (log.v[ds[i]].isInline && !hasScope(acc, log.v[ds[i]].nsScope, base)) acc.push(log.v[ds[i]].nsScope);
+      for (u32 k = from; k < acc.n; k++) todo.push(acc[k]);
+      free(ds.p);
+    }
+    free(todo.p);
+  }
+  // A search made by a qualified lookup in a namespace, remembered (QualState.done).
+  struct Searched { ScopeId s; bool has; Found f; };
+  // The searches of the scopes `xs`, each made once: a scope already searched (`done`) gives its
+  // earlier result; what they found appended to `out` (searchAll).
+  void searchAll(Str n, Want w, const Vec<ScopeId>& xs, Vec<Searched>& done, Vec<Found>& out) const {
+    for (u32 i = 0; i < xs.n; i++) {
+      u32 k = 0;
+      while (k < done.n && done[k].s != xs[i]) k++;
+      if (k == done.n) {
+        Searched d{xs[i], false, Found{}};
+        d.has = searchNs(xs[i], n, w, d.f);
+        done.push(d);
+      }
+      if (done[k].has) out.push(done[k].f);
+    }
+  }
+  // [namespace.qual]/1: qualified name lookup in the namespace whose scope is `s` (qualNs): the
+  // searches of `s` and of every element of its inline namespace set; if they find nothing, the
+  // qualified lookups in each namespace nominated by a using-directive that inhabits `s` or an
+  // element of its inline namespace set, except those already made (`roots`), so each namespace is
+  // a root once and a cycle of directives ends (/3); the results of all those found, appended to
+  // `out`. Each scope is searched at most once (`done`).
+  void qualNs(Str n, Want w, u32 fuel, ScopeId s, Vec<ScopeId>& roots, Vec<Searched>& done, Vec<Found>& out) const {
+    if (fuel == 0) return;
+    Vec<ScopeId> set;
+    inlineSet(s, set);
+    roots.push(s);
+    u32 from = out.n;
+    searchAll(n, w, set, done, out);
+    if (out.n > from) {
+      free(set.p);
+      return;
+    }
+    Vec<ScopeId> noms;
+    for (u32 i = 0; i < set.n; i++) {
+      Vec<u32> ds;
+      readDirectives(set[i], ds);
+      for (u32 k = 0; k < ds.n; k++) noms.push(log.v[ds[k]].nsScope);
+      free(ds.p);
+    }
+    free(set.p);
+    for (u32 i = 0; i < noms.n; i++)
+      if (!hasScope(roots, noms[i])) qualNs(n, w, fuel - 1, noms[i], roots, done, out);
+    free(noms.p);
+  }
+
   // The classification query (classifyQ in Lookup.lean).
   Found classifyFresh(Lookup l, Str n, ClassId c, ScopeId sc) const {
     Found f;
     switch (l) {
-      case Lookup::Unqual:
-      case Lookup::TypeOnly:
-      case Lookup::Nested: {
-        Want w = l == Lookup::Unqual ? Want::All : l == Lookup::TypeOnly ? Want::Types : Want::Nested;
-        for (u32 i = scopes.n; i > 0; i--)
-          if (searchScope(i - 1, n, w, f)) return f;
-        return Found{};
-      }
+      case Lookup::Unqual: return unqualQ(n, Want::All);
+      case Lookup::TypeOnly: return unqualQ(n, Want::Types);
+      case Lookup::Nested: return unqualQ(n, Want::Nested);
+      case Lookup::NsName: return unqualQ(n, Want::Ns);
       case Lookup::InNs:
-      case Lookup::InNsNested: {
-        Want w = l == Lookup::InNs ? Want::All : Want::Nested;
-        EventId d = readNames(sc, n, w);
-        if (d.v == NONE) return Found{};
-        return found(d, sc, w);
+      case Lookup::InNsNested:
+      case Lookup::InNsNs: {
+        Want w = l == Lookup::InNs ? Want::All : l == Lookup::InNsNested ? Want::Nested : Want::Ns;
+        Vec<ScopeId> roots;
+        Vec<Searched> done;
+        Vec<Found> fs;
+        qualNs(n, w, 1000, sc, roots, done, fs);
+        if (!unite(fs, n, f)) f = Found{};
+        free(roots.p);
+        free(done.p);
+        free(fs.p);
+        return f;
+      }
+      case Lookup::Nominable: {
+        Vec<ScopeId> set;
+        inlineSet(sc, set);
+        Vec<Searched> done;
+        Vec<Found> fs;
+        searchAll(n, Want::All, set, done, fs);
+        if (!unite(fs, n, f)) f = Found{};
+        free(set.p);
+        free(done.p);
+        free(fs.p);
+        return f;
       }
       case Lookup::FnsIn: {
         EventId d = readFns(sc, n);

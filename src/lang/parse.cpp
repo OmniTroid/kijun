@@ -24,7 +24,6 @@ const char* const kLaterSpecifiers[] = {"volatile", "static",   "extern",   "inl
 // The declarations the subset does not model yet, by the keyword they start with (laterDeclarations).
 struct LaterDecl { const char* kw; const char* what; };
 const LaterDecl kLaterDeclarations[] = {
-    {"namespace", "a namespace alias is not in the reference yet"},
     {"template", "a template declaration is not in the reference yet"},
     {"static_assert", "a static_assert-declaration is not in the reference yet"},
     {"asm", "an asm-declaration is not in the reference yet"},
@@ -142,8 +141,8 @@ struct Parser {
     Found f = lk.classify(typeOnlyLookup ? Lookup::TypeOnly : Lookup::Unqual, ts[at].text);
     if (f.ambiguous) {
       pos = at;
-      char buf[256];
-      lookup::ambiguousMessage(buf, sizeof buf, ts[at].text);
+      char buf[320];
+      lookup::ambiguityMessage(f, buf, sizeof buf, ts[at].text);
       return fail(buf);
     }
     return true;
@@ -166,9 +165,12 @@ struct Parser {
   // [basic.scope.scope]/6: a declaration of `n` other than a namespace-definition corresponds to, and
   // conflicts with, a namespace-name `n` of the same scope ([namespace.def.general]/2).
   bool notNamespace(Str n) {
-    if (inScope(n).kind != Found::Namespace) return true;
+    Found f = inScope(n);
+    if (!f.isNamespace()) return true;
     char m[320];
-    snprintf(m, sizeof m, "'%.*s' is declared as a namespace in this scope, a different entity ([basic.scope.scope]/6)", (int)n.n, n.p);
+    snprintf(m, sizeof m, f.kind == Found::NsAlias ? "'%.*s' is declared as a namespace alias in this scope, a different entity ([basic.scope.scope]/6)"
+                                                   : "'%.*s' is declared as a namespace in this scope, a different entity ([basic.scope.scope]/6)",
+             (int)n.n, n.p);
     return fail(m);
   }
   // Declares `n` as a member of class `cls` with access `acc` ([class.mem.general]/3).
@@ -218,15 +220,16 @@ struct Parser {
           return -1;
         }
         t = nestedTy(f.ty);
-      } else if (f.kind == Found::Namespace) {
+      } else if (f.isNamespace()) {
         t = nestedNs(f.nsScope, f.ns);
       } else {
-        // [class.member.lookup]/6: an invalid declaration set
+        // [class.member.lookup]/6: an invalid declaration set; [basic.lookup.general]/1: results of
+        // several searches that do not denote one entity
         if (f.ambiguous) {
           if (report) {
             pos = at;
-            char buf[256];
-            lookup::ambiguousMessage(buf, sizeof buf, ts[at].text);
+            char buf[320];
+            lookup::ambiguityMessage(f, buf, sizeof buf, ts[at].text);
             fail(buf);
           }
           return -1;
@@ -239,8 +242,16 @@ struct Parser {
       if (t.isNs) {
         Found m = lk.classify(Lookup::InNsNested, ts[at].text, ClassId{}, t.sc.id);
         if (m.kind == Found::Type) t = nestedTy(m.ty);
-        else if (m.kind == Found::Namespace) t = nestedNs(m.nsScope, m.ns);
-        else break;
+        else if (m.isNamespace()) t = nestedNs(m.nsScope, m.ns);
+        else if (m.nsAmbiguous) {
+          if (report) {
+            pos = at;
+            char buf[320];
+            lookup::ambiguityMessage(m, buf, sizeof buf, ts[at].text);
+            fail(buf);
+          }
+          return -1;
+        } else break;
       } else if (types[t.ty].kind == TyKind::Class) {
         ClassId c = types[t.ty].cls;
         Found m = lk.classify(Lookup::Member, ts[at].text, c);
@@ -290,17 +301,106 @@ struct Parser {
     rest++;
     return 1;
   }
+  // The namespace a qualified-namespace-specifier ([namespace.alias]/1) or the namespace-name of a
+  // using-directive ([namespace.udir]) at `pos` denotes, with its scope, `pos` moved past it:
+  // nested-name-specifier(opt) namespace-name, the lookup of the namespace-name and of every name of
+  // the nested-name-specifier considering only namespace names ([basic.lookup.udir]/1), qualified
+  // lookup in the namespace before each `::` ([namespace.qual]/1), `::` designating the global
+  // namespace ([expr.prim.id.qual]/4). Mirrors nsSpecifier in Parser.lean.
+  bool nsSpecifier(lookup::NsId& ns, lookup::ScopeId& sc) {
+    bool qualified = false;
+    lookup::ScopeId in{0};
+    if (isPunct("::")) {
+      pos++;
+      qualified = true;
+    }
+    for (u32 fuel = 64;; fuel--) {
+      if (fuel == 0) return fail("a nested-name-specifier too long");
+      if (isIdent(pos)) {
+        Str m = ts[pos].text;
+        Found f = qualified ? lk.classify(Lookup::InNsNs, m, ClassId{}, in) : lk.classify(Lookup::NsName, m);
+        char msg[400];
+        if (f.ambiguous) {
+          lookup::ambiguityMessage(f, msg, sizeof msg, m);
+          return fail(msg);
+        }
+        if (f.isNamespace()) {
+          if (isPunct("::", pos + 1)) {
+            in = f.nsScope;
+            qualified = true;
+            pos += 2;
+            continue;
+          }
+          ns = f.ns;
+          sc = f.nsScope;
+          pos++;
+          return true;
+        }
+        if (!qualified)
+          snprintf(msg, sizeof msg,
+                   "no namespace named '%.*s' is found: the lookup of a name in a using-directive or a namespace-alias-definition considers only namespaces ([basic.lookup.udir]/1)",
+                   (int)m.n, m.p);
+        else
+          snprintf(msg, sizeof msg, "no namespace named '%.*s' is declared in the namespace before this point ([namespace.qual]/1, [basic.lookup.udir]/1)",
+                   (int)m.n, m.p);
+        return fail(msg);
+      }
+      if (isPunct("[:")) return fail("a splice-specifier is not in the reference yet");
+      return fail("expected the name of a namespace");
+    }
+  }
+  // namespace-alias-definition after `namespace` ([namespace.alias]/1), up to and including `;`, in
+  // a namespace or a block scope: the identifier becomes a namespace-alias whose underlying entity is
+  // the namespace the qualified-namespace-specifier denotes (/3, /4), bound in the innermost scope by
+  // a declaration that introduces no entity (MODEL.md 3). Another declaration of the name in the
+  // scope potentially conflicts with it unless it denotes the same namespace, an alias of it or the
+  // namespace-definition of it, which has no effect ([basic.scope.scope]/6, example). Mirrors
+  // namespaceAlias in Parser.lean.
+  bool namespaceAlias() {
+    if (!isIdent(pos) || !isPunct("=", pos + 1)) return fail("expected a namespace-alias-definition");
+    Str n = ts[pos].text;
+    pos += 2;
+    lookup::NsId ns;
+    lookup::ScopeId sc;
+    if (!nsSpecifier(ns, sc) || !expect(";")) return false;
+    Found f = lk.classify(Lookup::Innermost, n);
+    if (f.kind == Found::None) {
+      lk.declare(n, Kind::nsAlias(ns, sc));
+      return true;
+    }
+    char m[320];
+    if (f.isNamespace()) {
+      if (f.ns == ns) return true;
+      snprintf(m, sizeof m, "'%.*s' is declared in this scope as a namespace-name of another namespace, a different entity ([basic.scope.scope]/6)",
+               (int)n.n, n.p);
+      return fail(m);
+    }
+    snprintf(m, sizeof m, "'%.*s' is declared in this scope as other than a namespace-name, a different entity ([basic.scope.scope]/6)", (int)n.n, n.p);
+    return fail(m);
+  }
+  // using-directive after `using namespace` ([namespace.udir]), up to and including `;`, in a
+  // namespace or a block scope (/2): an event that inhabits the innermost scope and nominates the
+  // namespace ([basic.lookup.unqual]/1). Mirrors usingDirective in Parser.lean.
+  bool usingDirective() {
+    lookup::NsId ns;
+    lookup::ScopeId sc;
+    if (!nsSpecifier(ns, sc) || !expect(";")) return false;
+    lk.usingDirective(ns, sc);
+    return true;
+  }
+  // Whether the tokens at `pos` begin a namespace-alias-definition: `namespace identifier =`.
+  bool isNamespaceAlias() const { return isKw("namespace") && isIdent(pos + 1) && isPunct("=", pos + 2); }
   bool laterSpecifier(u32 at) const {
     for (const char* k : kLaterSpecifiers)
       if (isKw(k, at)) return true;
     return false;
   }
   // What the tokens at `pos` start that the subset does not model yet at the start of a
-  // declaration or a statement: a declaration of kLaterDeclarations, an inline namespace, an
-  // explicit instantiation, or an attribute ([dcl.attr.grammar]/1); fails saying so. Mirrors
-  // laterDeclaration in Parser.lean.
+  // declaration or a statement: a declaration of kLaterDeclarations, an explicit instantiation, or
+  // an attribute ([dcl.attr.grammar]/1); fails saying so. Namespace-definitions and
+  // namespace-alias-definitions, `inline namespace` included, are recognized where they start,
+  // before it is asked. Mirrors laterDeclaration in Parser.lean.
   bool laterDeclaration() {
-    if (isKw("inline") && isKw("namespace", pos + 1)) return !fail("an inline namespace is not in the reference yet");
     if (isKw("extern") && isKw("template", pos + 1)) return !fail("an explicit instantiation is not in the reference yet");
     for (const LaterDecl& d : kLaterDeclarations)
       if (isKw(d.kw)) return !fail(d.what);
@@ -578,7 +678,7 @@ struct Parser {
           if (!checkAmbiguous(pos)) return false;
           Found f = lk.classify(Lookup::Unqual, t.text);
           // [basic.lookup.qual.general]/1: a namespace-name is followed by `::`
-          if (f.kind == Found::Namespace) {
+          if (f.isNamespace()) {
             char m[300];
             snprintf(m, sizeof m, "the namespace '%.*s' is not an expression", (int)t.text.n, t.text.p);
             return fail(m);
@@ -636,11 +736,15 @@ struct Parser {
         return fail(msg);
       }
       Found f = lk.classify(Lookup::InNs, m, ClassId{}, q.sc.id);
+      if (f.ambiguous) {
+        lookup::ambiguityMessage(f, msg, sizeof msg, m);
+        return fail(msg);
+      }
       if (f.kind == Found::None) {
         snprintf(msg, sizeof msg, "no member named '%.*s' is declared in the namespace before this point ([namespace.qual]/1)", (int)m.n, m.p);
         return fail(msg);
       }
-      if (f.kind == Found::Namespace) {
+      if (f.isNamespace()) {
         snprintf(msg, sizeof msg, "the namespace '%.*s' is not an expression", (int)m.n, m.p);
         return fail(msg);
       }
@@ -1574,7 +1678,7 @@ struct Parser {
       if (!arraySuffix(c, t) || !expect(";")) return false;
       return one(n, t != before ? false : c, t);
     }
-    if (isKw("using") && isKw("namespace", pos + 1)) return fail("a using-directive is not in the reference yet");
+    if (isKw("using") && isKw("namespace", pos + 1)) return fail("internal: a using-directive taken for an alias-declaration");
     if (isKw("using")) return fail("this using-declaration is not in the reference yet");
     pos++;
     bool c;
@@ -1943,11 +2047,13 @@ struct Parser {
         if (!aliasDecl(cid, acc, cls)) return false;
         continue;
       }
-      if (isKw("using")) return fail("this using-declaration is not in the reference yet");
       // [class.mem.general]/1: a member-declaration is not a namespace-definition, which inhabits a
       // namespace scope ([namespace.def.general]/1), nor a namespace-alias-definition
-      if (isKw("namespace"))
+      if (isKw("namespace") || (isKw("inline") && isKw("namespace", pos + 1)))
         return fail("a namespace-definition or namespace alias in a class, whose scope is not a namespace scope ([namespace.def.general]/1, [class.mem.general]/1)");
+      // [namespace.udir]/2: a using-directive shall not appear in class scope
+      if (isKw("using") && isKw("namespace", pos + 1)) return fail("a using-directive in a class scope ([namespace.udir]/2)");
+      if (isKw("using")) return fail("this using-declaration is not in the reference yet");
       if (laterDeclaration()) return false;
       if (startsClassDef() && isClassFwd()) {
         // a nested class declared, to be defined later in the class or outside it ([class.nest]/2)
@@ -2254,7 +2360,10 @@ struct Parser {
           snprintf(m, sizeof m, "the class '%.*s' is defined in a scope that does not contain it ([expr.prim.id.qual]/3)", (int)n.n, n.p);
           return fail(m);
         }
-        Found f = lk.classify(Lookup::InNs, n, ClassId{}, o.sc.id);
+        // the declarations nominable in the namespace: of its scope or of an element of its inline
+        // namespace set ([basic.scope.scope]/7), whose scope is the target scope
+        Found f = lk.classify(Lookup::Nominable, n, ClassId{}, o.sc.id);
+        lookup::Scope tsc = lk.targetScope(f, o.sc);
         if (f.kind != Found::Type || types[f.ty].kind != TyKind::Class) {
           snprintf(m, sizeof m, "no class '%.*s' is declared in the namespace the nested-name-specifier designates ([class.pre]/3)", (int)n.n, n.p);
           return fail(m);
@@ -2264,7 +2373,7 @@ struct Parser {
           return fail(m);   // [dcl.typedef]/3
         }
         qualNs = true;
-        qualSc = o.sc;
+        qualSc = tsc;
         d.id = types[f.ty].cls;
         d.name = n;
         pos = rest + 1;
@@ -2706,8 +2815,22 @@ struct Parser {
     u32 ln = line();
     // [namespace.def.general]/1: a namespace-definition inhabits a namespace scope; a namespace alias
     // is a block-declaration ([dcl.pre]/1)
-    if (isKw("namespace") && !(isIdent(pos + 1) && isPunct("=", pos + 2)))
+    if ((isKw("namespace") && !isNamespaceAlias()) || (isKw("inline") && isKw("namespace", pos + 1)))
       return fail("a namespace-definition in a block scope, not a namespace scope ([namespace.def.general]/1)");
+    // a namespace-alias-definition and a using-directive are block-declarations ([dcl.pre]/1;
+    // [namespace.udir]/2)
+    if (isNamespaceAlias()) {
+      pos++;
+      if (!namespaceAlias()) return false;
+      r = mkStmt(SKind::Expr, ln);
+      return true;
+    }
+    if (isKw("using") && isKw("namespace", pos + 1)) {
+      pos += 2;
+      if (!usingDirective()) return false;
+      r = mkStmt(SKind::Expr, ln);
+      return true;
+    }
     if (laterDeclaration()) return false;
     if (isPunct("{")) {
       pos++;
@@ -3005,50 +3128,95 @@ struct Parser {
   // Hands the declarations parsed since the last call to the sink.
   bool declBoundary() { return !sink || sink->decls(lk); }
 
-  // named-namespace-definition and nested-namespace-definition after `namespace`, up to and
-  // including `{` ([namespace.def.general]): enters the scope of the namespace whose body follows.
-  // The identifier is looked up in the scope of the namespace in which the definition appears: a
-  // namespace-definition found makes the definition extend that namespace, whose scope it enters
-  // again; nothing found introduces the name there (/2); anything else is another entity of the
-  // name in that scope ([basic.scope.scope]/6). `namespace A::B { }` is
-  // `namespace A { namespace B { } }` (/9). Mirrors namespaceDef in Parser.lean.
-  bool namespaceDef(u32 fuel) {
+  // named-, unnamed- and nested-namespace-definition after `namespace`, up to and including `{`
+  // ([namespace.def.general]), `isInline` if `inline` precedes it (or the identifier, after `::`):
+  // enters the scope of the namespace whose body follows. The identifier is looked up by the
+  // searches of the namespace A in which the definition appears and of every element of A's inline
+  // namespace set (/2, Nominable): a namespace-definition found makes the definition extend that
+  // namespace, whose scope it enters again, the scopes of the namespaces between it and A included
+  // ([basic.scope.namespace]/1); nothing found introduces the name in A; anything else is another
+  // entity of the name in A ([basic.scope.scope]/6), or not a namespace-definition (/2). `inline` on
+  // an extension requires that the namespace's first definition was inline (/4).
+  // `namespace A::B { }` is `namespace A { namespace B { } }`, `namespace A::inline B { }`
+  // `namespace A { inline namespace B { } }` (/8). An unnamed-namespace-definition is the unnamed
+  // namespace of A, whose first definition introduces it with its using-directive
+  // ([namespace.unnamed]/1). Mirrors namespaceDef in Parser.lean.
+  bool namespaceDef(bool isInline, u32 fuel, bool nested = false) {
     if (fuel == 0) return fail("namespaces nested too deeply");
-    if (isIdent(pos) && isPunct("=", pos + 1)) return fail("a namespace alias is not in the reference yet");
-    if (isPunct("{")) return fail("an unnamed namespace is not in the reference yet");
+    if (isPunct("{")) {
+      if (nested) return fail("expected the name of a namespace");
+      lookup::ScopeId here = lk.innermost().id;
+      lookup::NsId ns = lk.namespaces.find(lookup::NsKey::mkUnnamed(here));
+      if (ns.v != NONE) {
+        lookup::ScopeId sc;
+        bool wasInline = false;
+        if (!lk.insertedDirective(here, ns, sc, wasInline)) return fail("internal: an unnamed namespace without its using-directive");
+        if (isInline && !wasInline)
+          return fail("'inline' on an unnamed-namespace-definition extending the unnamed namespace, which its first definition did not declare inline ([namespace.unnamed]/1, [namespace.def.general]/4)");
+        lk.inNamespace(sc);
+      } else {
+        lk.introduceUnnamed(isInline);
+      }
+      pos++;
+      return true;
+    }
     if (isPunct("[") && isPunct("[", pos + 1))
       return fail("an attribute-specifier-seq in a namespace-definition is not in the reference yet");
-    if (isKw("inline")) return fail("an inline namespace is not in the reference yet");
     if (!isIdent(pos)) return fail("expected the name of a namespace");
     Str n = ts[pos].text;
     // [namespace.std]/1: namespace std is the library's, which the subset does not provide
     if (n == Str("std") && lk.innermost().id.v == 0)
       return fail("a namespace-definition of std is not in the reference yet: std is the library's namespace ([namespace.std]/1)");
-    Found f = lk.classify(Lookup::Innermost, n);
+    lookup::ScopeId here = lk.innermost().id;
+    Found f = lk.classify(Lookup::Nominable, n, ClassId{}, here);
+    char m[400];
+    if (f.nsAmbiguous) {
+      lookup::ambiguityMessage(f, m, sizeof m, n);
+      return fail(m);
+    }
     if (f.kind == Found::Namespace) {
-      // the key gives the namespace lookup found (MODEL.md 3)
-      if (lk.namespaces.find(lookup::NsKey::mkNamed(lk.innermost().id, n)) != f.ns) {
-        char m[128];
+      // the key gives the namespace lookup found (MODEL.md 3): its name in the scope that binds it
+      lookup::ScopeId p = lk.declScope(f.id);
+      if (p.v == NONE || lk.namespaces.find(lookup::NsKey::mkNamed(p, n)) != f.ns) {
         snprintf(m, sizeof m, "internal: lookup finds namespace %u where its key gives another", f.ns.v);
         return fail(m);
       }
-      lk.reenter(lookup::Scope{f.nsScope, Region::NamedNs, ClassId{}, false, f.ns});
+      if (isInline && !lk.isInlineNs(f.ns)) {
+        snprintf(m, sizeof m,
+                 "'inline' on a namespace-definition extending the namespace '%.*s', which the definition that first declared it did not declare inline ([namespace.def.general]/4)",
+                 (int)n.n, n.p);
+        return fail(m);
+      }
+      lk.inNamespace(f.nsScope);
     } else if (f.kind == Found::None) {
-      lk.introduceNamespace(n);
-    } else {
-      char m[320];
+      lk.introduceNamespace(n, isInline);
+    } else if (f.kind == Found::NsAlias) {
+      snprintf(m, sizeof m, "'%.*s' is declared in this scope as a namespace alias, a different entity ([basic.scope.scope]/6)", (int)n.n, n.p);
+      return fail(m);
+    } else if (lk.classify(Lookup::Innermost, n).kind != Found::None) {
       snprintf(m, sizeof m, "'%.*s' is declared in this scope as other than a namespace, a different entity ([basic.scope.scope]/6)", (int)n.n, n.p);
       return fail(m);
+    } else {
+      snprintf(m, sizeof m,
+               "the lookup of '%.*s' in an inline namespace of the enclosing namespace finds a declaration that is not a namespace-definition ([namespace.def.general]/2)",
+               (int)n.n, n.p);
+      return fail(m);
     }
-    pos++;
-    if (isPunct("{")) {
-      pos++;
+    if (isPunct("{", pos + 1)) {
+      pos += 2;
       return true;
     }
-    if (isPunct("::")) {
-      pos++;
-      return namespaceDef(fuel - 1);
+    if (isPunct("::", pos + 1)) {
+      if (isInline && !nested)
+        return fail("'inline' before a nested-namespace-definition: only an identifier after '::' may be inline ([namespace.def.general]/1, the grammar)");
+      pos += 2;
+      if (isKw("inline")) {
+        pos++;
+        return namespaceDef(true, fuel - 1, true);
+      }
+      return namespaceDef(false, fuel - 1, true);
     }
+    pos++;
     return fail("expected '{'");
   }
 
@@ -3086,10 +3254,30 @@ struct Parser {
         continue;
       }
       if (isKw("namespace")) {
+        if (isNamespaceAlias()) {
+          // a namespace-alias-definition ([namespace.alias])
+          pos++;
+          if (!namespaceAlias()) return false;
+          continue;
+        }
         lookup::Mark outer = lk.mark();
         pos++;
-        if (!namespaceDef(1000)) return false;
+        if (!namespaceDef(false, 1000)) return false;
         braces.push(Brace{false, outer});
+        continue;
+      }
+      // an inline namespace-definition ([namespace.def.general]/4)
+      if (isKw("inline") && isKw("namespace", pos + 1)) {
+        lookup::Mark outer = lk.mark();
+        pos += 2;
+        if (!namespaceDef(true, 1000)) return false;
+        braces.push(Brace{false, outer});
+        continue;
+      }
+      // a using-directive at namespace scope ([namespace.udir]/2)
+      if (isKw("using") && isKw("namespace", pos + 1)) {
+        pos += 2;
+        if (!usingDirective()) return false;
         continue;
       }
       if (isKw("extern") && pos + 1 < ts.n && ts[pos + 1].kind == TokKind::String) {
@@ -3153,9 +3341,14 @@ struct Parser {
         if (c) pos++;
         // [dcl.pre]/6: a declaration without declarators introduces a name; [class.union.anon]/2:
         // an anonymous union in a namespace with external linkage is static
-        if (isPunct(";") && ast.classes[d].name.n == 0)
+        if (isPunct(";") && ast.classes[d].name.n == 0) {
+          // [class.union.anon]/2: static in a namespace with external linkage; one of a namespace
+          // with internal linkage ([basic.link]/4) need not be
+          if (ast.classes[d].isUnion && lk.internalNs(lk.innermost().id))
+            return fail("an anonymous union at the scope of a namespace with internal linkage is not in the reference yet");
           return fail(ast.classes[d].isUnion ? "an anonymous union at namespace scope must be static"
                                              : "a declaration of an unnamed class that declares nothing");
+        }
         if (isPunct(";")) {
           pos++;
           continue;
@@ -3278,8 +3471,12 @@ struct Parser {
           return fail("the declaration is in a scope that does not contain the namespace its qualified name nominates ([expr.prim.id.qual]/3)");
         Str m = ts[rest].text;
         // [dcl.meaning.general]/3: the terminal name is not looked up; the declarator corresponds to
-        // declarations nominable in the namespace, which semantic analysis finds by the function's key
-        Found prior = lk.classify(Lookup::InNs, m, ClassId{}, cls.sc.id);
+        // declarations nominable in the namespace, of its scope or of an element of its inline
+        // namespace set ([basic.scope.scope]/7), among which semantic analysis finds the function by
+        // its key
+        Found prior = lk.classify(Lookup::Nominable, m, ClassId{}, cls.sc.id);
+        // [I] the target scope, for the scope chain: that of the first nominable declaration found
+        lookup::Scope tsc = lk.targetScope(prior, cls.sc);
         pos = rest + 1;
         if (!isPunct("(")) {
           // a variable of the subset's namespace scope is declared by its definition (an extern
@@ -3292,9 +3489,10 @@ struct Parser {
           return fail(msg);
         }
         pos++;
-        // [basic.scope.namespace]/1: after the declarator-id, in the scope of the namespace
+        // [basic.scope.namespace]/1: after the declarator-id, in the scope of the target namespace
+        // and of those enclosing it
         lookup::Mark mark = lk.mark();
-        lk.inNamespace(cls.sc.id);
+        lk.inNamespace(tsc.id);
         FunDef f{};
         f.line = ln;
         f.ret = qt;
