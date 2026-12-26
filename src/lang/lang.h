@@ -230,6 +230,8 @@ struct ClassDef {
   bool final_ = false;                 // marked `final` ([class.pre]/1)
   u32 done = 0;   // the event of its completion ([class.mem.general]/8)
   u32 usingsFrom = 0, usingsN = 0;   // in `memberUsings`: its member using-declarators, in order
+  // in `inherits`: its using-declarators that name constructors of its direct base classes, in order
+  u32 inheritsFrom = 0, inheritsN = 0;
 };
 // A nested type defined in a member-specification ([class.mem.general]/5): a class (an index
 // in `classes`) or an enumeration (an index in `enums`, with the access of its
@@ -414,6 +416,14 @@ struct MemberUsing {
   u32 inacFrom = 0, inacN = 0;
 };
 
+// A using-declarator that is a member-declaration and names a constructor ([namespace.udecl]/1, [class.qual]/1):
+// the class inherits the constructors of its direct base class `base` (/2, /3). It binds no name (/2, note), so
+// it is no event; its access is ignored (/16) and not checked (/14). Mirrors InheritCtors in Ast.lean.
+struct InheritCtors {
+  lookup::ClassId base{};
+  u32 line = 0;
+};
+
 struct TopDecl {
   bool isFunc;
   u32 line;
@@ -444,6 +454,7 @@ struct Ast {
   Vec<FunDef> funs;
   Vec<UsingDecl> usings;
   Vec<MemberUsing> memberUsings;
+  Vec<InheritCtors> inherits;
   Vec<RefHome> homes;
   Vec<TopDecl> top;
   Vec<Str> strs;
@@ -619,7 +630,18 @@ enum class TK : u8 {
   // initialized and its initialization complete ([except.ctor]/3; TExpr.done): if an exception terminates
   // the initialization of the object, it is destroyed, as a complete object with `flag`, else as a base
   // class subobject of a class with a virtual base class.
-  Done
+  Done,
+  // A prvalue of class `cls` initialized by the inherited constructor `fn`, a constructor of a base class
+  // ([namespace.udecl]/2, /13; [class.inhctor.init]/1; TExpr.inherit): one function call, the constructor's
+  // parameters initialized from the arguments in `args` (ordered by `seq`) before any part of the object,
+  // then the object initialized by the list in `inits` at `value` (its start in the high 32 bits, its length
+  // in the low ones), as if by its defaulted default constructor, with the base class subobject of the
+  // constructor's class initialized by it (Inherited); `value2` the list for a base class subobject (under
+  // AsBase), and with `flag` the invocation, including the evaluation of the arguments, is omitted there.
+  Inherit,
+  // In the lists of an Inherit: the base class subobject of class `cls` initialized by the inherited
+  // constructor `fn` on its parameters, already initialized (TExpr.inherited).
+  Inherited
 };
 // The construction state of a class object (CState in Elab.lean, MODEL.md 9.1), Ramananandro's chain.
 enum class CState : u8 { Unconstructed, Started, BasesConstructed, Constructed, StartedDestructing, DestructingBases, Destructed };

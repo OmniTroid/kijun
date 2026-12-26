@@ -492,6 +492,11 @@ struct Parser {
         f = lk.classify(Lookup::InScope, name, ClassId{}, s);
       } else if (types[x.ty].kind == TyKind::Class) {
         ClassId c = types[x.ty].cls;
+        // [class.qual]/1: the constructors of the class, which are class members
+        if (namesCtor(c, name)) {
+          lookup::usingCtorMessage(m, sizeof m, name);
+          return fail(m);
+        }
         f = lk.classify(Lookup::Member, name, c);
         if (f.ambiguous) {
           lookup::ambiguityMessage(f, m, sizeof m, name);
@@ -591,12 +596,11 @@ struct Parser {
   // its locus ([basic.scope.pdecl]/4) it binds its terminal name in the scope of the class: one
   // `memberUsing` event for each declaration it names. It declares no member ([class.mem.general]/4).
   // Mirrors memberUsingDeclaration in Parser.lean.
-  bool memberUsingDeclaration(ClassId cid, Access acc, u32 place, u32 nplace, Vec<MemberUsing>& out) {
+  bool memberUsingDeclaration(ClassId cid, Access acc, u32 place, u32 nplace, Vec<MemberUsing>& out, Vec<InheritCtors>& inh) {
     char m[480];
     for (u32 fuel = 1000;; fuel--) {
       if (fuel == 0) return fail("a using-declaration too long");
       if (isKw("typename")) return fail("a using-declarator with 'typename' is not in the reference yet");
-      if (inheritsCtor(pos)) return fail("an inheriting constructor is not in the reference yet");
       u32 ln = line();
       Nested x;
       u32 rest = pos;
@@ -626,6 +630,35 @@ struct Parser {
         pos++;
         snprintf(m, sizeof m, "a using-declaration names a template-id ('%.*s<'), which it shall not ([namespace.udecl]/5)", (int)name.n, name.p);
         return fail(m);
+      }
+      // [class.qual]/1: the search in the class finds its injected-class-name, so the using-declarator names
+      // the constructors of the class ([namespace.udecl]/1); the class inherits them (/2), which binds no
+      // name: no event. Its nested-name-specifier names a direct base class (/3), whose constructors no
+      // other using-declarator of the class names (/8); no access check is performed (/14).
+      if (!x.isNs && types[x.ty].kind == TyKind::Class && namesCtor(types[x.ty].cls, name)) {
+        ClassId c = types[x.ty].cls;
+        bool direct = false;
+        for (u32 i = 0, nb = lk.baseCount(cid); i < nb; i++) {
+          ClassId b{};
+          Access a{};
+          direct |= lk.baseAt(cid, i, b, a) && b == c;
+        }
+        if (!direct) {
+          lookup::inheritNotDirect(m, sizeof m, name);
+          return fail(m);
+        }
+        for (u32 i = 0; i < inh.n; i++)
+          if (inh[i].base == c) {
+            lookup::inheritDuplicate(m, sizeof m, name);
+            return fail(m);
+          }
+        inh.push(InheritCtors{c, ln});
+        pos++;
+        if (isPunct(",")) {
+          pos++;
+          continue;
+        }
+        return expect(";");
       }
       Found f;
       ClassId cls{};
@@ -743,18 +776,13 @@ struct Parser {
       return expect(";");
     }
   }
-  // Whether the using-declarator at `at` names a constructor: its nested-name-specifier's terminal
-  // name is its unqualified-id ([class.qual]/2, [namespace.udecl]/1). Mirrors inheritsCtor in
-  // Parser.lean.
-  bool inheritsCtor(u32 at) const {
-    bool has = false;
-    Str prev;
-    while (isIdent(at) && isPunct("::", at + 1)) {
-      prev = ts[at].text;
-      has = true;
-      at += 2;
-    }
-    return isIdent(at) && has && ts[at].text == prev;
+  // Whether the search in the class `c` for the terminal name `n` of a using-declarator whose
+  // nested-name-specifier names `c` finds the injected-class-name of `c` ([class.pre]/2): the scope of `c`
+  // alone, its own members of the name first. Then the name is considered to name the constructor of `c`
+  // ([class.qual]/1). Mirrors namesCtor in Parser.lean.
+  bool namesCtor(ClassId c, Str n) {
+    Found f = lk.classify(Lookup::Own, n, c);
+    return f.injected && f.decl == c;
   }
   // Whether the tokens at `pos` begin a using-declaration rather than an alias-declaration, a
   // using-directive or a using-enum-declaration ([dcl.pre]/1). Mirrors isUsingDeclaration.
@@ -2421,7 +2449,8 @@ struct Parser {
   // each data member, the position of its default member initializer and the end of it, or
   // NONE.
   bool memberSpec(Str cls, ClassId cid, Access acc, Vec<MemberDecl>& out, Vec<MethodDef>& meths, Vec<u32>& bodies,
-                  Vec<u32>& inits, Vec<NestedDef>& nested, Vec<u32>& kids, Vec<MemberUsing>& usings) {
+                  Vec<u32>& inits, Vec<NestedDef>& nested, Vec<u32>& kids, Vec<MemberUsing>& usings,
+                  Vec<InheritCtors>& inh) {
     for (;;) {
       if (isPunct("}")) { pos++; return true; }
       if (pos >= ts.n) return fail("expected '}'");
@@ -2444,11 +2473,10 @@ struct Parser {
       if (isKw("using") && isKw("namespace", pos + 1)) return fail("a using-directive in a class scope ([namespace.udir]/2)");
       if (isKw("using") && isKw("enum", pos + 1)) return fail("a using-enum-declaration is not in the reference yet");
       if (isKw("using") && isKw("typename", pos + 1)) return fail("a using-declarator with 'typename' is not in the reference yet");
-      if (isKw("using") && inheritsCtor(pos + 1)) return fail("an inheriting constructor is not in the reference yet");
       if (isKw("using")) {
         // a using-declaration as a member-declaration ([namespace.udecl]/3)
         pos++;
-        if (!memberUsingDeclaration(cid, acc, out.n, nested.n, usings)) return false;
+        if (!memberUsingDeclaration(cid, acc, out.n, nested.n, usings, inh)) return false;
         continue;
       }
       if (laterDeclaration()) return false;
@@ -2867,8 +2895,9 @@ struct Parser {
     Vec<u32> bodies, inits, kids;
     Vec<NestedDef> nested;
     Vec<MemberUsing> usings;
+    Vec<InheritCtors> inh;
     // [class.access.general]/3: private by default after `class`, public after `struct` and `union`
-    bool good = memberSpec(d.name, d.id, d.isClass ? Access::Private : Access::Public, ms, meths, bodies, inits, nested, kids, usings);
+    bool good = memberSpec(d.name, d.id, d.isClass ? Access::Private : Access::Public, ms, meths, bodies, inits, nested, kids, usings, inh);
     if (good) {
       d.done = lk.next();
       lk.complete(d.id);   // [class.mem.general]/8: complete at the closing brace
@@ -2901,6 +2930,9 @@ struct Parser {
       d.usingsFrom = ast.memberUsings.n;
       d.usingsN = usings.n;
       for (u32 i = 0; i < usings.n; i++) ast.memberUsings.push(usings[i]);
+      d.inheritsFrom = ast.inherits.n;
+      d.inheritsN = inh.n;
+      for (u32 i = 0; i < inh.n; i++) ast.inherits.push(inh[i]);
       for (u32 i = 0; i < kids.n; i++) pendingKids.push(kids[i]);
       p.dmiN = deferredDmis.n - p.dmiFrom;
       p.bodyN = deferredBodies.n - p.bodyFrom;
@@ -2926,6 +2958,7 @@ struct Parser {
     free(kids.p);
     free(nested.p);
     free(usings.p);
+    free(inh.p);
     return good;
   }
 

@@ -731,4 +731,45 @@ theorem declOf_using_found (evs : Log) (w : Want) (p : EventId × Event) (hp : p
       rw [heq] at this; simp at this
     · rw [heq] at hy; simp at hy
 
+/-! (S29) Constructor candidates with inheriting constructors ([namespace.udecl]/13, [over.match.funcs.general]/9,
+[over.match.best.general]/2). -/
+
+/-- The candidates for `n` arguments are constructors of the class, each with its index: the exclusion of
+[over.match.funcs.general]/9 and `explicit` in copy-initialization only remove candidates. -/
+theorem ctorCands_sublist (ci : Elab.ClassInfo) (n : Nat) (ctx : Elab.InitCtx) :
+    (Elab.ctorCands ci n ctx).Sublist ci.ctors.zipIdx :=
+  List.filter_sublist
+
+/-- Without inherited constructors the candidates are S28's: those with `n` parameters, the explicit ones
+not in a copy-initialization. -/
+theorem ctorCands_no_inherited (ci : Elab.ClassInfo) (n : Nat) (ctx : Elab.InitCtx)
+    (h : ∀ c ∈ ci.ctors, c.inh = none) :
+    Elab.ctorCands ci n ctx = ci.ctors.zipIdx.filter fun (c, _) => c.params.length == n && (ctx != .copy || !c.explicit) := by
+  unfold Elab.ctorCands
+  apply List.filter_congr
+  intro x hx
+  have hc : x.1 ∈ ci.ctors := (List.mem_zipIdx hx).2.2 ▸ List.getElem_mem _
+  simp [h x.1 hc]
+
+/-- Without a class for any candidate (no inherited constructor among them), the choice among constructors is
+S28's, by the conversion sequences alone (`Overload.betterCtor` is then `betterFunction`). -/
+theorem chooseCtorOf_none (viable : List (Nat × List Overload.Ics)) :
+    Elab.chooseCtorOf (viable.map fun x => (x.1, x.2, none)) = Elab.choose viable := by
+  unfold Elab.chooseCtorOf Elab.choose
+  simp only [List.length_map, List.getElem?_map, Option.map_map]
+  have hg : (fun (i j : Nat) => Overload.betterCtor
+            ((Option.map ((fun (x : Nat × List Overload.Ics × Option Overload.CtorOrigin) => x.snd) ∘
+              fun (x : Nat × List Overload.Ics) => (x.fst, x.snd, (none : Option Overload.CtorOrigin))) viable[i]?).getD ([], none))
+            ((Option.map ((fun (x : Nat × List Overload.Ics × Option Overload.CtorOrigin) => x.snd) ∘
+              fun (x : Nat × List Overload.Ics) => (x.fst, x.snd, (none : Option Overload.CtorOrigin))) viable[j]?).getD ([], none))) =
+      (fun (i j : Nat) => Overload.betterFunction ((Option.map (fun (x : Nat × List Overload.Ics) => x.snd) viable[i]?).getD [])
+            ((Option.map (fun (x : Nat × List Overload.Ics) => x.snd) viable[j]?).getD [])) := by
+    funext i j
+    cases viable[i]? <;> cases viable[j]? <;> simp [Overload.betterCtor, Overload.betterFunction]
+  rw [hg]
+  split
+  · rename_i i _
+    cases viable[i]? <;> simp
+  · simp
+
 end BindingProps

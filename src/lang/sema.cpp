@@ -640,6 +640,20 @@ struct CtorInfo {
   // members as dmiInits says, or a trivial copy constructor, which copies the cells
   // ([class.default.ctor]/4, [class.copy.ctor]/11, /15).
   bool inlined = true;
+  // A constructor of a base class that the class inherits ([namespace.udecl]/13; CtorInfo.inh and Inherited
+  // in Elab.lean): the class whose constructor it is, the ways it was inherited (in Sema::wayData, each its
+  // length, then its base-specifiers), how many base class subobjects of that class they reach, the
+  // exclusion of [over.match.funcs.general]/9, its class for [over.match.best.general]/2 (the classes it
+  // derives from in Sema::tieBases, its height), and its plan: with `planOk` the lists of TK::Inherit in
+  // prog.inits and whether the invocation is omitted for a base class subobject, else the message in
+  // Sema::msgData.
+  bool inh = false;
+  ClassId origin{};
+  u32 waysFrom = 0, waysN = 0, subsN = 0;
+  bool exclSingle = false;
+  u32 tieFrom = 0, tieN = 0, height = 0;
+  bool planOk = false, omits = false;
+  u32 fullFrom = 0, fullN = 0, subFrom = 0, subN = 0, msgFrom = 0;
 };
 // An assignment operator of a class ([over.assign], [class.copy.assign]), declared by the
 // program or implicitly.
@@ -670,7 +684,12 @@ struct ClassInfo {
   bool emptyListOk;       // copy-initialization from {} ([dcl.init.aggr]/6) is possible
   u32 mFrom = 0, mN = 0;  // member functions, in Sema::methodInfos
   Str name = Str();
-  u32 cFrom = 0, cN = 0;  // constructors, the implicitly declared ones included, in Sema::ctorInfos
+  u32 cFrom = 0, cN = 0;  // constructors, the implicitly declared ones included, then the inherited ones, in Sema::ctorInfos
+  // [class.default.ctor]/2: the potentially constructed subobjects that make a defaulted default
+  // constructor deleted, by their indices among the members (Sema::blockedData), its virtual base classes
+  // that do (Sema::blockedVData), and whether a destructor does (ClassInfo.defaultBlocked in Elab.lean)
+  u32 blockedFrom = 0, blockedN = 0, blockedVFrom = 0, blockedVN = 0;
+  bool dtorBlocked = false;
   // It has a user-declared constructor ([dcl.init.aggr]/1), and a user-provided default
   // constructor, so value-initialization does not zero it ([dcl.init.general]/9).
   bool userCtors = false, userDefault = false;
@@ -798,6 +817,9 @@ struct Sema {
   Vec<MethodInfo> methodInfos;
   Vec<Virtual> virtuals;
   Vec<CtorInfo> ctorInfos;
+  Vec<u32> wayData, blockedData;
+  Vec<ClassId> tieBases, blockedVData;
+  Vec<char> msgData;
   Vec<AssignInfo> assignInfos;
   Vec<StaticInfo> staticInfos;
   struct AnonName { Str name; TypeId ty; bool c; };
@@ -1740,6 +1762,19 @@ struct Sema {
   // Whether a constructor or assignment operator of class `cls` declared with access `acc` can be
   // called here ([class.access.base]/5, [class.protected]/1); mirrors Env.specialOk.
   bool specialOk(ClassId cls, Access acc) const { return memberOk(cls, acc, cls, subBase == cls ? subDerived : cls); }
+  // Whether the constructor `c` of class `ci`, which overload resolution selected, can be called here: one of
+  // the class's as specialOk says; one it inherits ([namespace.udecl]/16) as if it initialized the base class
+  // subobject of the object of class `ci` being initialized, designated in its own class, with that object
+  // for [class.protected]/1 (MODEL.md 14 [I]). Mirrors Env.ctorAccessOk.
+  bool ctorAccessOk(const ClassInfo& ci, const CtorInfo& c) const {
+    if (!c.inh) return specialOk(ci.id, c.access);
+    View v(*this);
+    return v.memberAccessible(c.origin, c.access, c.origin) && v.protectedOk(c.origin, c.access, c.origin, ci.id);
+  }
+  static const char* ctorAccessMessage(const CtorInfo& c) {
+    return c.inh ? "the inherited constructor selected is not accessible as it would be in constructing an object of its class ([namespace.udecl]/16, [class.access.base]/5)"
+                 : "the selected constructor is private or protected";
+  }
   // [class.dtor]/14: a destructor that is potentially invoked, that of an object of type `t` or of
   // its elements, is not deleted ([dcl.fct.def.delete]/2) and is accessible from the context of the
   // invocation, here ([class.access.base]/5, [class.protected]/1 as specialOk). Not while a
@@ -2429,7 +2464,11 @@ struct Sema {
   // copy-initialization; an implicitly deleted one is a candidate ([class.copy.ctor]/10, note);
   // those with `n` parameters only, since the subset's constructors have no default arguments
   // ([over.match.viable]/2). Mirrors ctorCands.
-  bool ctorCand(const CtorInfo& c, u32 n, Ctx ctx) const { return c.paramsN == n && (ctx != Ctx::Copy || !c.explicit_); }
+  // The constructors the class inherits are among them ([namespace.udecl]/13), but not, for one argument, one
+  // excluded by [over.match.funcs.general]/9 (CtorInfo::exclSingle).
+  bool ctorCand(const CtorInfo& c, u32 n, Ctx ctx) const {
+    return c.paramsN == n && (ctx != Ctx::Copy || !c.explicit_) && !(n == 1 && c.inh && c.exclSingle);
+  }
 
   // [over.match.ctor], [over.match.copy], [over.match.list] (its second phase: the subset has no
   // initializer-list constructors): overload resolution among the constructors of class `ci` for
@@ -2458,7 +2497,30 @@ struct Sema {
       if (good && viable) ks.push(k);
       else all.n = from;
     }
-    if (good) out = choose(ks, all, n);
+    if (good) {
+      // [over.match.best.general]/3 with the tie-breaker between constructors of a class and of its base
+      // class, which only inherited constructors carry a class for (chooseCtorOf in Elab.lean)
+      Vec<overload::CtorOrigin> org;
+      for (u32 i = 0; i < ks.n; i++) {
+        const CtorInfo& c = ctorAt(ci, ks[i]);
+        overload::CtorOrigin o;
+        if (c.inh) {
+          o.some = true;
+          o.cls = c.origin;
+          o.bases = tieBases.p + c.tieFrom;
+          o.basesN = c.tieN;
+          o.height = c.height;
+          o.params = methodParams.p + c.paramsFrom;
+          o.paramsN = c.paramsN;
+        }
+        org.push(o);
+      }
+      u32 w = overload::best(ks.n, [&](u32 i, u32 j) {
+        return overload::betterCtor(types, all.p + i * n, org[i], all.p + j * n, org[j], n);
+      });
+      out = w != NONE ? Choice{Choice::Best, ks[w]} : Choice{ks.n == 0 ? Choice::None : Choice::Ambiguous, 0};
+      free(org.p);
+    }
     free(ks.p);
     free(all.p);
     return good;
@@ -2547,8 +2609,12 @@ struct Sema {
     if (ch.kind == Choice::Ambiguous) return err("the choice of constructor is ambiguous");  // [over.match.best.general]/3
     const CtorInfo c = ctorAt(ci, ch.k);
     if (c.deleted) return err("the selected constructor is deleted");  // [dcl.fct.def.delete]/2
-    if (!specialOk(cls, c.access)) return err("the selected constructor is private or protected");
+    if (!ctorAccessOk(ci, c)) return err(ctorAccessMessage(c));
     if (c.paramsN != 1) return err("internal: a copy by a constructor");
+    if (c.inh) {
+      u32 a;
+      return copyArg(ctorParam(c, 0), r, a) && inheritExpr(ci, c, &a, 1, Seq::Unset, out);
+    }
     if (c.inlined) {
       if (!asBase(xt, r)) return false;
       out = typed(un(TK::Load, r.e), xt);
@@ -2558,6 +2624,47 @@ struct Sema {
     if (!copyArg(ctorParam(c, 0), r, a)) return false;
     out = ctorCall(cls, c.fn, &a, 1);
     return true;
+  }
+  // The initialization of an object of class `ci` by the inherited constructor `c` with the arguments `vs`
+  // (TK::Inherit), by its plan, which says why it is ill-formed if it is. Mirrors inheritExpr.
+  bool inheritExpr(const ClassInfo& ci, const CtorInfo& c, const u32* vs, u32 n, Seq o, u32& out) {
+    if (!c.planOk) return err(msgData.p + c.msgFrom);
+    u32 e = mk(TK::Inherit);
+    u32 from = prog.args.n;
+    for (u32 i = 0; i < n; i++) prog.args.push(vs[i]);
+    TExpr& x = prog.exprs[e];
+    x.cls = ci.id;
+    x.fn = c.fn;
+    x.argsFrom = from;
+    x.argsN = n;
+    x.seq = o;
+    x.flag = c.omits;
+    x.value = (u64(c.fullFrom) << 32) | c.fullN;
+    x.value2 = (u64(c.subFrom) << 32) | c.subN;
+    out = e;
+    return true;
+  }
+  // The Inherit `e` with its lists without their last step, at the object's own path, that records its
+  // construction complete (dropConstructed in Elab.lean).
+  u32 dropConstructed(u32 e) {
+    TExpr x = prog.exprs[e];
+    auto drop = [&](u64 list) {
+      u32 from = prog.inits.n;
+      for (u32 i = 0; i < u32(list); i++) {
+        TInit in = prog.inits[u32(list >> 32) + i];
+        const TExpr& y = prog.exprs[in.e];
+        if (in.pathN == 0 && y.kind == TK::SetState && static_cast<CState>(y.op) == CState::Constructed && y.argsN == 1 &&
+            prog.args[y.argsFrom] == 0)
+          continue;
+        prog.inits.push(in);
+      }
+      return (u64(from) << 32) | (prog.inits.n - from);
+    };
+    x.value = drop(x.value);
+    x.value2 = drop(x.value2);
+    u32 r = mk(TK::Inherit);
+    prog.exprs[r] = x;
+    return r;
   }
   u32 ctorCall(ClassId cls, lookup::FunId fn, const u32* args, u32 n) {
     u32 e = mk(TK::Ctor);
@@ -2777,7 +2884,7 @@ struct Sema {
       vs.push(v);
     }
     if (c.deleted) return err("the selected constructor is deleted");  // [dcl.fct.def.delete]/2
-    if (!specialOk(ci.id, c.access)) return err("the selected constructor is private or protected");  // [class.access.base]/5
+    if (!ctorAccessOk(ci, c)) return err(ctorAccessMessage(c));  // [class.access.base]/5
     if (ctx == Ctx::ListCopy && c.explicit_) return err("copy-list-initialization selects an explicit constructor");  // [over.match.list]/1
     return true;
   }
@@ -2789,6 +2896,12 @@ struct Sema {
   bool ctorInits(const ClassInfo& ci, u32 k, const Vec<u32>& vs, const Path& path, Vec<TInit>& out,
                  bool braced = false) {
     const CtorInfo& c = ctorAt(ci, k);
+    if (c.inh) {
+      u32 e;
+      if (!inheritExpr(ci, c, vs.p, vs.n, braced ? Seq::Written : Seq::Unset, e)) return false;
+      out.push(at(path, e));
+      return true;
+    }
     if (!c.inlined) {
       u32 e = ctorCall(ci.id, c.fn, vs.p, vs.n);
       if (braced) prog.exprs[e].seq = Seq::Written;
@@ -4681,9 +4794,14 @@ struct Sema {
           const ClassInfo c = *clsOf(x.ty);
           // [dcl.init.general]/9: with a user-provided default constructor, default-initialization
           if (c.userDefault) {
-            u32 k;
+            u32 k, ve;
             if (!defaultCtor(c, k)) return false;
-            out = R{ctorCall(c.id, ctorAt(c, k).fn, nullptr, 0), x.ty, false, false, false};
+            if (ctorAt(c, k).inh) {
+              if (!inheritExpr(c, ctorAt(c, k), nullptr, 0, Seq::Unset, ve)) return false;
+            } else {
+              ve = ctorCall(c.id, ctorAt(c, k).fn, nullptr, 0);
+            }
+            out = R{ve, x.ty, false, false, false};
             return true;
           }
           // otherwise zero-initialization, then default-initialization
@@ -5834,6 +5952,7 @@ struct Sema {
     // base class of a type of the set M of the class
     // [class.prop]/2: no virtual functions either; a dynamic class is not POD (Itanium C++ ABI 1.1)
     bool standard = !poly && vinitN == 0, sameAccess = true, pod = d.nbases == 0 && !poly;
+    ci.blockedFrom = blockedData.n;
     for (u32 k = 0; k < ms.n; k++) {
       const MemberDecl& m = ms[k];
       MemberInfo mi{m.name, m.ty, m.c || arrayConst(m.ty), m.access};
@@ -5852,8 +5971,10 @@ struct Sema {
       if (mi.access != Access::Public) ci.aggregate = false;
       // [class.default.ctor]/2: members with a default member initializer do not count
       // ([special]/7: the place of a virtual base class stands for none; pcs in Elab.lean)
-      if (!m.virt && !mi.hasInit && (ref || (mi.c && !constDefault(m.ty)) || defaultDeleted(m.ty) || defaultUnusable(d.id, mi)))
+      if (!m.virt && !mi.hasInit && (ref || (mi.c && !constDefault(m.ty)) || defaultDeleted(m.ty) || defaultUnusable(d.id, mi))) {
         ci.defaultDeleted = true;
+        blockedData.push(k);
+      }
       // [dcl.init.general]/7: each member has a default member initializer or a
       // const-default-constructible class type
       if (!mi.hasInit && !constDefault(m.ty)) ci.constDefault = false;
@@ -5863,11 +5984,17 @@ struct Sema {
         if (fields[j].named && named++ == k - nb) mi.width = fields[j].width;
       memberInfos.push(mi);
     }
+    ci.blockedN = blockedData.n - ci.blockedFrom;
+    ci.blockedVFrom = blockedVData.n;
     for (u32 i = 0; i < pcsVN; i++) {
       MemberInfo vi{Str("", 0), types.classT(vinitData[vinitFrom + i]), false, Access::Public};
       vi.base = true;
-      if (defaultDeleted(vi.ty) || defaultUnusable(d.id, vi)) ci.defaultDeleted = true;
+      if (defaultDeleted(vi.ty) || defaultUnusable(d.id, vi)) {
+        ci.defaultDeleted = true;
+        blockedVData.push(vinitData[vinitFrom + i]);
+      }
     }
+    ci.blockedVN = blockedVData.n - ci.blockedVFrom;
     if (d.nbases > 0) {
       // the base classes, each once, and the set M of the class's first member; at most one base
       // class subobject of any given type
@@ -5907,7 +6034,8 @@ struct Sema {
       free(all.p);
     }
     // [dcl.init.aggr]/1: no user-declared constructors, and no virtual functions or virtual base classes
-    if (ci.userCtors || poly || vinitN > 0) ci.aggregate = false;
+    // and no inherited ones
+    if (ci.userCtors || poly || vinitN > 0 || d.inheritsN > 0) ci.aggregate = false;
     // [class.copy.ctor]/11: trivial if the members' copy constructors are; /10: deleted if a
     // member cannot be copied from a const object
     // for a union only a reference member would (/2.1, which [class.union.general]/4 excludes)
@@ -5933,6 +6061,7 @@ struct Sema {
       subDerived = sd;
     }
     bool implicitDefaultDeleted = !d.isUnion && (subDtorUnusable || ci.defaultDeleted);
+    ci.dtorBlocked = subDtorUnusable;
     // [class.copy.ctor]/11: trivial if the members' copy constructors are; /10: a defaulted copy
     // constructor is deleted if a subobject cannot be copied from an lvalue of its type, const if the
     // constructor's parameter refers to const (`pc`): no usable copy constructor, deleted or
@@ -6621,12 +6750,16 @@ struct Sema {
     // the records of its member functions, bound at their points of declaration, are what the
     // complete class says of them
     if (!recordsBound(ci)) return err("internal: a member function's record differs from what the complete class says of it");
+    // [namespace.udecl]/2, /13: the constructors it inherits
+    if (d.inheritsN > 0)
+      for (u32 i = 0; i < classes.n; i++)
+        if (classes[i].id == d.id && !inheritCtors(d, i, false)) return false;
     // a copy constructor that is not trivial and not deleted, implicitly declared or defaulted,
     // copies member by member ([class.copy.ctor]/15): each such function has a definition of its own
     const ClassInfo c = *classById(d.id);
     for (u32 k = 0; k < c.cN; k++) {
       const CtorInfo& x = ctorAt(c, k);
-      if (!x.user && !x.inlined && !x.deleted && !synthCopyCtor(d, c, x.fn, types[ctorParam(x, 0)].c)) return false;
+      if (!x.user && !x.inlined && !x.deleted && !x.inh && !synthCopyCtor(d, c, x.fn, types[ctorParam(x, 0)].c)) return false;
     }
     // a copy or move assignment operator that is not trivial and not deleted, implicitly declared
     // or defaulted, assigns member by member: a definition of its own
@@ -7255,6 +7388,11 @@ struct Sema {
         mi++;
       }
     }
+    // the plans of the constructors it inherits, which initialize its members as its defaulted default
+    // constructor would, by their default member initializers ([class.inhctor.init]/1)
+    if (d.inheritsN > 0)
+      for (u32 i = 0; i < classes.n; i++)
+        if (classes[i].id == d.id) return inheritCtors(d, i, true);
     return true;
   }
 
@@ -7434,6 +7572,14 @@ struct Sema {
     u32 k;
     if (!defaultCtor(c, k)) return false;
     if (copyList && ctorAt(c, k).explicit_) return err("copy-list-initialization selects an explicit constructor");
+    // [namespace.udecl]/13: a default constructor the class inherits
+    if (ctorAt(c, k).inh) {
+      u32 e, from = out.n;
+      if (!inheritExpr(c, ctorAt(c, k), nullptr, 0, Seq::Unset, e)) return false;
+      out.push(at(path, e));
+      if (sub) asBaseInits(c, path, out, from);
+      return true;
+    }
     if (ctorAt(c, k).inlined) return members(c, path, out, false, sub);
     u32 from = out.n;
     out.push(at(path, ctorCall(c.id, ctorAt(c, k).fn, nullptr, 0)));
@@ -7449,7 +7595,7 @@ struct Sema {
       bool same = true;
       for (u32 j = 0; j < path.n && same; j++) same = prog.paths[out[i].pathFrom + j] == path.p[j];
       TK kd = prog.exprs[out[i].e].kind;
-      if (same && (kd == TK::Ctor || kd == TK::Zero)) out[i].e = un(TK::AsBase, out[i].e);
+      if (same && (kd == TK::Ctor || kd == TK::Zero || kd == TK::Inherit)) out[i].e = un(TK::AsBase, out[i].e);
     }
   }
   // The path of the virtual base class subobject of class `v` of a most derived object of class `c`
@@ -7528,7 +7674,7 @@ struct Sema {
     if (e == NONE || fuel == 0) return false;
     const TExpr& x = prog.exprs[e];
     switch (x.kind) {
-      case TK::Ctor: return true;
+      case TK::Ctor: case TK::Inherit: case TK::Inherited: return true;
       case TK::SetState: return static_cast<CState>(x.op) == CState::Started;
       case TK::AsBase:
       case TK::InThis:
@@ -7631,6 +7777,9 @@ struct Sema {
         if (x.kind == TK::SetState && static_cast<CState>(x.op) == CState::Constructed && x.argsN == 1 && prog.args[x.argsFrom] == 0)
           continue;
         if (x.kind == TK::Ctor) in.e = un(TK::Target, in.e);
+        // an inherited constructor's: its last step, the object's construction complete
+        // ([class.inhctor.init]/3), is the delegating constructor's
+        if (x.kind == TK::Inherit) in.e = un(TK::Target, dropConstructed(in.e));
       }
       out[w++] = in;
     }
@@ -7762,6 +7911,333 @@ struct Sema {
     }
     return true;
   }
+  // The paths, in a most derived object of class `d`, of the base class subobjects along the way `w` (`wn`
+  // base-specifiers) of an inherited constructor: through a virtual base class to the most derived object's
+  // subobject of it ([class.mi]/4). The last is that of the constructor's class. Mirrors Env.inheritPath.
+  bool inheritPath(const ClassInfo& d, const u32* w, u32 wn, Vec<Path>& out) {
+    const ClassInfo* x = &d;
+    Path p;
+    for (u32 i = 0; i < wn; i++) {
+      if (w[i] >= x->nbases) return false;
+      ClassId b = types[mem(*x, w[i]).ty].cls;
+      Path q = x->isVirtualBase(w[i]) ? Path().with(vbaseIndex(d, b)) : p.with(w[i]);
+      out.push(q);
+      x = classById(b);
+      if (!x) return false;
+      p = q;
+    }
+    return true;
+  }
+  // The length of the longest chain of base classes below class `c` (Env.height).
+  u32 height(ClassId c, u32 fuel = 1000) const {
+    const ClassInfo* ci = fuel ? classById(c) : nullptr;
+    if (!ci) return 0;
+    u32 h = 0;
+    for (u32 k = 0; k < ci->nbases; k++) {
+      u32 b = height(types[mem(*ci, k).ty].cls, fuel - 1) + 1;
+      if (b > h) h = b;
+    }
+    return h;
+  }
+  static bool samePath(const Path& a, const Path& b) {
+    if (a.n != b.n) return false;
+    for (u32 i = 0; i < a.n; i++)
+      if (a.p[i] != b.p[i]) return false;
+    return true;
+  }
+  // [class.inhctor.init]/1: the initializations of the object of class `c` at `path` in an object of class
+  // `d`, as membersIn says with its construction states, except that the base class subobject at `tgt` is
+  // initialized by `call` (TK::Inherited) and those at `ways` as this says of them; a most derived object's
+  // virtual base class subobjects first, not a base class subobject's (`sub`). The defaulted default
+  // constructors are not deleted for the parts they initialize so ([class.default.ctor]/2). Mirrors
+  // inheritInits in Elab.lean.
+  bool inheritInits(const ClassInfo& d, const ClassInfo& c, const Path& path, bool sub, const Vec<Path>& ways, const Path& tgt,
+                    u32 call, Vec<TInit>& out, u32 fuel = 1000) {
+    if (fuel == 0) return err("initializer nested too deeply");
+    // the defaulted default constructor is a member of its class
+    u32 savedAccess = access.n;
+    pushMemberCtx(c.id);
+    bool good = inheritIn(d, c, path, sub, ways, tgt, call, out, fuel);
+    access.n = savedAccess;
+    return good;
+  }
+  bool inheritIn(const ClassInfo& d, const ClassInfo& c, const Path& path, bool sub, const Vec<Path>& ways, const Path& tgt,
+                 u32 call, Vec<TInit>& out, u32 fuel) {
+    auto exempt = [&](const Path& q) {
+      if (samePath(q, tgt)) return true;
+      for (u32 i = 0; i < ways.n; i++)
+        if (samePath(q, ways[i])) return true;
+      return false;
+    };
+    bool blocked = c.dtorBlocked;
+    for (u32 i = 0; i < c.blockedN && !blocked; i++) blocked = !exempt(path.with(blockedData[c.blockedFrom + i]));
+    for (u32 i = 0; i < c.blockedVN && !blocked; i++) blocked = !exempt(Path().with(vbaseIndex(d, blockedVData[c.blockedVFrom + i])));
+    if (blocked) {
+      char m[300];
+      snprintf(m, sizeof m,
+               "the inherited constructor initializes the other parts of '%.*s' as its defaulted default constructor would, which is deleted for them ([class.inhctor.init]/1, [class.default.ctor]/2)",
+               (int)c.name.n, c.name.p);
+      return err(m);
+    }
+    // the subobject of class `b` at `p`: by the inherited constructor, as a base class subobject if `b` has
+    // virtual base classes; on a way, as this says; otherwise as the defaulted default constructor would
+    auto special = [&](ClassId b, const Path& p, bool& done) {
+      done = true;
+      const ClassInfo* bi = classById(b);
+      if (!bi) return err("internal: the class of a base class subobject");
+      if (samePath(p, tgt)) {
+        out.push(at(p, bi->vinitN == 0 ? call : un(TK::AsBase, call)));
+        return true;
+      }
+      bool on = false;
+      for (u32 i = 0; i < ways.n && !on; i++) on = samePath(p, ways[i]);
+      if (on) {
+        const ClassInfo bc = *bi;
+        return inheritInits(d, bc, p, true, ways, tgt, call, out, fuel - 1);
+      }
+      done = false;
+      return true;
+    };
+    u32 from = out.n;
+    for (u32 k = 0; k < c.n; k++) {
+      dynStep(c, path, k, out, !sub);
+      // [class.base.init]/15: a most derived object's virtual base class subobjects first
+      if (k == 0 && !sub)
+        for (u32 i = 0; i < c.vinitN; i++) {
+          ClassId v = vinitData[c.vinitFrom + i];
+          Path p = path.with(vbaseIndex(c, v));
+          ClassId sb = subBase, sd = subDerived;
+          subBase = v;
+          subDerived = c.id;
+          bool done;
+          bool good = special(v, p, done) && (done || dmiInits(types.classT(v), p, out, false, true));
+          subBase = sb;
+          subDerived = sd;
+          if (!good) return false;
+          doneAt(p, types.classT(v), false, out);
+        }
+      basesStep(c, path, k, out);
+      const MemberInfo m = mem(c, k);
+      bool done = false;
+      if (m.base && !m.virt) {
+        ClassId sb = subBase, sd = subDerived;
+        subBase = types[m.ty].cls;
+        subDerived = c.id;
+        bool good = special(types[m.ty].cls, path.with(k), done);
+        subBase = sb;
+        subDerived = sd;
+        if (!good) return false;
+      }
+      if (!done && !memberDefault(c, path, k, out)) return false;
+      // [except.ctor]/3: each subobject, once initialized, is known to be initialized
+      memberDone(c, path, k, out);
+    }
+    dynStep(c, path, c.n, out, !sub);
+    basesStep(c, path, c.n, out);
+    startSteps(path, out, from);
+    out.push(at(path, setState(CState::Constructed)));
+    return true;
+  }
+  // [namespace.udecl]/2, /13: the constructors the class `classes[ix]` of the definition `d` inherits, at its
+  // closing brace (`replan` false: appended to its constructors) or once its default member initializers are
+  // elaborated (`replan`: their plans again), as inheritCtors in Elab.lean says.
+  bool inheritCtors(const ClassDef& d, u32 ix, bool replan) {
+    ClassInfo info = classes[ix];
+    u32 ownN = 0;
+    while (ownN < info.cN && !ctorAt(info, ownN).inh) ownN++;
+    if (!replan && ctorInfos.n != info.cFrom + info.cN) return err("internal: the constructors of a class are not together");
+    // the constructors of each nominated direct base class, without those that correspond to one of its own
+    struct Raw { u32 c; ClassId origin; u32 waysFrom, waysN; };
+    Vec<Raw> raw;
+    Vec<u32> ws;   // the ways, each its length, then its base-specifiers
+    for (u32 ui = 0; ui < d.inheritsN; ui++) {
+      ClassId b = ast.inherits[d.inheritsFrom + ui].base;
+      u32 j = NONE;
+      for (u32 k = 0; k < d.nbases && j == NONE; k++)
+        if (d.bases[k] == b) j = k;
+      const ClassInfo* bi = classById(b);
+      if (j == NONE || !bi) continue;
+      for (u32 k = 0; k < bi->cN; k++) {
+        const CtorInfo& c = ctorAt(*bi, k);
+        bool hidden = false;
+        for (u32 o = 0; o < ownN && !hidden; o++) {
+          const CtorInfo& own = ctorAt(info, o);
+          if (own.paramsN != c.paramsN) continue;
+          bool same = true;
+          for (u32 i = 0; i < c.paramsN && same; i++) same = ctorParam(own, i) == ctorParam(c, i);
+          hidden = same;
+        }
+        if (hidden) continue;
+        Raw r{bi->cFrom + k, c.inh ? c.origin : b, ws.n, 0};
+        if (c.inh) {
+          for (u32 w = 0, at0 = c.waysFrom; w < c.waysN; w++) {
+            u32 len = wayData[at0];
+            ws.push(len + 1);
+            ws.push(j);
+            for (u32 i = 0; i < len; i++) ws.push(wayData[at0 + 1 + i]);
+            at0 += 1 + len;
+            r.waysN++;
+          }
+        } else {
+          ws.push(1);
+          ws.push(j);
+          r.waysN = 1;
+        }
+        raw.push(r);
+      }
+    }
+    // T1 is reference-related to T2 ([dcl.init.ref]/4)
+    View v(*this);
+    auto refRel = [&](ClassId t1, ClassId t2) { return t1 == t2 || v.derived(t2, t1); };
+    u32 g = 0;
+    bool good = true;
+    for (u32 ri = 0; ri < raw.n && good; ri++) {
+      lookup::FunId fn = ctorInfos[raw[ri].c].fn;
+      bool seen = false;
+      for (u32 q = 0; q < ri && !seen; q++) seen = ctorInfos[raw[q].c].fn == fn;
+      if (seen) continue;
+      CtorInfo n = ctorInfos[raw[ri].c];
+      ClassId origin = raw[ri].origin;
+      n.inh = true;
+      n.origin = origin;
+      n.inlined = false;
+      n.user = false;
+      n.copy = false;
+      // every way it was inherited, each once
+      n.waysFrom = wayData.n;
+      n.waysN = 0;
+      for (u32 q = ri; q < raw.n; q++) {
+        if (!(ctorInfos[raw[q].c].fn == fn)) continue;
+        for (u32 w = 0, at0 = raw[q].waysFrom; w < raw[q].waysN; w++) {
+          u32 len = ws[at0];
+          bool dup = false;
+          for (u32 e = 0, at1 = n.waysFrom; e < n.waysN && !dup; e++) {
+            u32 l1 = wayData[at1];
+            bool same = l1 == len;
+            for (u32 i = 0; i < len && same; i++) same = wayData[at1 + 1 + i] == ws[at0 + 1 + i];
+            dup = same;
+            at1 += 1 + l1;
+          }
+          if (!dup) {
+            for (u32 i = 0; i <= len; i++) wayData.push(ws[at0 + i]);
+            n.waysN++;
+          }
+          at0 += 1 + len;
+        }
+      }
+      // its base class subobjects (/2) and the subobjects along its ways
+      Vec<Path> subs, mids;
+      bool pathsOk = true;
+      for (u32 w = 0, at0 = n.waysFrom; w < n.waysN; w++) {
+        u32 len = wayData[at0];
+        Vec<Path> ps;
+        if (inheritPath(info, wayData.p + at0 + 1, len, ps) && ps.n > 0) {
+          bool dup = false;
+          for (u32 i = 0; i < subs.n && !dup; i++) dup = samePath(subs[i], ps[ps.n - 1]);
+          if (!dup) subs.push(ps[ps.n - 1]);
+          for (u32 i = 0; i + 1 < ps.n; i++) {
+            bool d2 = false;
+            for (u32 e = 0; e < mids.n && !d2; e++) d2 = samePath(mids[e], ps[i]);
+            if (!d2) mids.push(ps[i]);
+          }
+        } else {
+          pathsOk = false;
+        }
+        free(ps.p);
+        at0 += 1 + len;
+      }
+      (void)pathsOk;
+      n.subsN = subs.n;
+      // [over.match.funcs.general]/9: a first parameter of type reference to cv P, C reference-related to P
+      // and P to the class
+      n.exclSingle = false;
+      if (n.paramsN > 0) {
+        const Type& pt = types[ctorParam(n, 0)];
+        if (pt.kind == TyKind::Ref && types[pt.inner].kind == TyKind::Class) {
+          ClassId p = types[pt.inner].cls;
+          n.exclSingle = refRel(origin, p) && refRel(p, d.id);
+        }
+      }
+      // its class for [over.match.best.general]/2
+      Vec<ClassId> cl;
+      v.closure(origin, cl);
+      n.tieFrom = tieBases.n;
+      for (u32 i = 0; i < cl.n; i++)
+        if (!(cl[i] == origin)) tieBases.push(cl[i]);
+      n.tieN = tieBases.n - n.tieFrom;
+      free(cl.p);
+      n.height = height(origin);
+      // its plan
+      n.planOk = false;
+      n.msgFrom = msgData.n;
+      if (subs.n == 1) {
+        u32 call = mk(TK::Inherited);
+        prog.exprs[call].cls = origin;
+        prog.exprs[call].fn = fn;
+        Vec<TInit> full, sub;
+        Diag dd;
+        bool ok = attempt([&] { return inheritInits(info, info, Path(), false, mids, subs[0], call, full); }, dd) &&
+                  attempt([&] { return inheritInits(info, info, Path(), true, mids, subs[0], call, sub); }, dd);
+        if (ok) {
+          n.planOk = true;
+          n.omits = subs[0].n > 0 && subs[0].p[0] >= info.n;
+          n.fullFrom = prog.inits.n;
+          n.fullN = full.n;
+          for (u32 i = 0; i < full.n; i++) prog.inits.push(full[i]);
+          n.subFrom = prog.inits.n;
+          n.subN = sub.n;
+          for (u32 i = 0; i < sub.n; i++) prog.inits.push(sub[i]);
+        } else {
+          // without the line of its message
+          const char* msg = dd.msg;
+          const char* colon = nullptr;
+          for (const char* q = msg; *q && !colon; q++)
+            if (q[0] == ':' && q[1] == ' ') colon = q;
+          if (colon) msg = colon + 2;
+          for (const char* q = msg; *q; q++) msgData.push(*q);
+          msgData.push(0);
+        }
+        free(full.p);
+        free(sub.p);
+      } else {
+        const ClassInfo* oc = classById(origin);
+        char m[300];
+        snprintf(m, sizeof m, "the constructor of '%.*s' is inherited from several base class subobjects of that class ([class.inhctor.init]/2)",
+                 oc ? (int)oc->name.n : 0, oc ? oc->name.p : "");
+        for (const char* q = m; *q; q++) msgData.push(*q);
+        msgData.push(0);
+      }
+      free(subs.p);
+      free(mids.p);
+      if (replan) ctorInfos[info.cFrom + ownN + g] = n;
+      else ctorInfos.push(n);
+      g++;
+    }
+    free(raw.p);
+    free(ws.p);
+    if (!good) return false;
+    ClassInfo& ci = classes[ix];
+    ci.cN = ownN + g;
+    // where the class has no default constructor of its own, an inherited one is its default constructor
+    bool ownDefault = false;
+    for (u32 o = 0; o < ownN; o++) ownDefault |= ctorAt(ci, o).paramsN == 0;
+    if (!ownDefault) {
+      u32 zero = 0, k0 = 0;
+      for (u32 k = ownN; k < ci.cN; k++)
+        if (ctorAt(ci, k).paramsN == 0) {
+          zero++;
+          k0 = k;
+        }
+      if (zero > 0) {
+        bool deleted = zero > 1 || ctorAt(ci, k0).deleted || !ctorAt(ci, k0).planOk;
+        ci.userDefault = true;
+        ci.trivialDefault = false;
+        ci.defaultDeleted = deleted;
+        ci.emptyListOk = !deleted;
+      }
+    }
+    return true;
+  }
   // The default constructor of a class: the one constructor without parameters, which must not
   // be deleted ([dcl.fct.def.delete]/2) and must be accessible ([class.access.general]/1).
   bool defaultCtor(const ClassInfo& c, u32& k) {
@@ -7771,7 +8247,8 @@ struct Sema {
     if (count == 0) return err("the class has no default constructor");
     if (count > 1) return err("the class has several default constructors");
     if (ctorAt(c, k).deleted) return err("the default constructor of the class is deleted");
-    if (!specialOk(c.id, ctorAt(c, k).access)) return err("the default constructor of the class is private or protected");
+    if (!ctorAccessOk(c, ctorAt(c, k)))
+      return err(ctorAt(c, k).inh ? ctorAccessMessage(ctorAt(c, k)) : "the default constructor of the class is private or protected");
     return true;
   }
   // Member `k` of the object of class `ci` at `path`, without an initializer of its own: from
@@ -10237,7 +10714,7 @@ struct Sema {
     for (u32 i = 0; i < classes.n; i++) {
       const ClassInfo& ci = classes[i];
       bool user = false;
-      for (u32 k = 0; k < ci.cN; k++) user |= ctorAt(ci, k).user;
+      for (u32 k = 0; k < ci.cN; k++) user |= ctorAt(ci, k).user || ctorAt(ci, k).inh;
       if (user || !ci.trivialDefault || !ci.trivialCopy) prog.nontrivialCtors.push(ci.id);
     }
     // [class.virtual]/2: the final overriders in each polymorphic class, for the machine's virtual
@@ -10291,12 +10768,18 @@ struct Sema {
       case TK::Comma: return odrUses(x.a, id, 2, fuel - 1) || odrUses(x.b, id, mode, fuel - 1);
       default: break;
     }
-    if (x.kind == TK::Call || x.kind == TK::MCall || x.kind == TK::Ctor)
+    if (x.kind == TK::Call || x.kind == TK::MCall || x.kind == TK::Ctor || x.kind == TK::Inherit)
       for (u32 i = 0; i < x.argsN; i++)
         if (odrUses(prog.args[x.argsFrom + i], id, 0, fuel - 1)) return true;
     if (x.kind == TK::Build)
       for (u32 i = 0; i < x.argsN; i++)
         if (odrUses(prog.inits[x.argsFrom + i].e, id, 0, fuel - 1)) return true;
+    if (x.kind == TK::Inherit) {
+      u64 lists[2] = {x.value, x.value2};
+      for (u64 list : lists)
+        for (u32 i = 0; i < u32(list); i++)
+          if (odrUses(prog.inits[u32(list >> 32) + i].e, id, 0, fuel - 1)) return true;
+    }
     return odrUses(x.a, id, 0, fuel - 1) || odrUses(x.b, id, 0, fuel - 1) || odrUses(x.c, id, 0, fuel - 1);
   }
   bool stmtOdrUses(u32 sid, lookup::VarId id) const {
@@ -10336,19 +10819,26 @@ struct Sema {
     const TExpr& x = prog.exprs[e];
     // [basic.def.odr]/4, /8: a virtual call names the function it selects, which it odr-uses unless it
     // is pure; the others are all odr-used, as every virtual function that is not pure is (finish)
-    if ((x.kind == TK::Call || (x.kind == TK::MCall && x.vcall == 0) || x.kind == TK::Ctor) && !calledDefined(x.fn)) {
+    if ((x.kind == TK::Call || (x.kind == TK::MCall && x.vcall == 0) || x.kind == TK::Ctor || x.kind == TK::Inherited) &&
+        !calledDefined(x.fn)) {
       const lookup::Fun& k = prog.functions[x.fn];
       return err(k.tag == lookup::FunKind::Ctor     ? "a constructor is called but not defined"
                  : k.tag == lookup::FunKind::Free ? "a function is called but not defined"
                  : k.isStatic                     ? "a static member function is called but not defined"
                                                   : "a member function is called but not defined");
     }
-    if (x.kind == TK::Call || x.kind == TK::MCall || x.kind == TK::Ctor)
+    if (x.kind == TK::Call || x.kind == TK::MCall || x.kind == TK::Ctor || x.kind == TK::Inherit)
       for (u32 i = 0; i < x.argsN; i++)
         if (!exprCalls(prog.args[x.argsFrom + i])) return false;
     if (x.kind == TK::Build)
       for (u32 i = 0; i < x.argsN; i++)
         if (!exprCalls(prog.inits[x.argsFrom + i].e)) return false;
+    if (x.kind == TK::Inherit) {
+      u64 lists[2] = {x.value, x.value2};
+      for (u64 list : lists)
+        for (u32 i = 0; i < u32(list); i++)
+          if (!exprCalls(prog.inits[u32(list >> 32) + i].e)) return false;
+    }
     return exprCalls(x.a) && exprCalls(x.b) && exprCalls(x.c);
   }
   // The subobjects at `path` of type `ty` a destructor destroys, the last constructed first
@@ -10389,6 +10879,8 @@ struct Sema {
       case TK::PtrCmp: case TK::MemPtrCmp:
       // [expr.call]/8: indeterminately sequenced initializations of the parameters
       case TK::Call: case TK::MCall: case TK::Ctor:
+      // [class.inhctor.init]/1: a single function call
+      case TK::Inherit:
         return true;
       default: return false;
     }
@@ -10397,10 +10889,15 @@ struct Sema {
     if (e == NONE || fuel == 0) return;
     TExpr& x = prog.exprs[e];
     if (openOrder(x.kind) && x.seq == Seq::Unset) x.seq = o;
-    if (x.kind == TK::Call || x.kind == TK::MCall || x.kind == TK::Ctor)
+    if (x.kind == TK::Call || x.kind == TK::MCall || x.kind == TK::Ctor || x.kind == TK::Inherit)
       for (u32 i = 0; i < x.argsN; i++) seqExpr(prog.args[x.argsFrom + i], o, fuel - 1);
     if (x.kind == TK::Build)
       for (u32 i = 0; i < x.argsN; i++) seqExpr(prog.inits[x.argsFrom + i].e, o, fuel - 1);
+    if (x.kind == TK::Inherit) {
+      u64 lists[2] = {x.value, x.value2};
+      for (u64 list : lists)
+        for (u32 i = 0; i < u32(list); i++) seqExpr(prog.inits[u32(list >> 32) + i].e, o, fuel - 1);
+    }
     seqExpr(x.a, o, fuel - 1);
     seqExpr(x.b, o, fuel - 1);
     seqExpr(x.c, o, fuel - 1);

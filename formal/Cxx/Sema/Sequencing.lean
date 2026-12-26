@@ -75,6 +75,10 @@ def expr (o : Seq) : Nat → TExpr → TExpr
     | .call n args s => .call n (args.map go) (fix o s)
     | .mcall c n obj args first s v => .mcall c n (go obj) (args.map go) first (fix o s) v
     | .ctor c k args s => .ctor c k (args.map go) (fix o s)
+    -- [class.inhctor.init]/1: a single function call, whose parameters are initialized as a call's
+    | .inherit c k args s omits full sub =>
+      .inherit c k (args.map go) (fix o s) omits (full.map fun (p, x) => (p, go x)) (sub.map fun (p, x) => (p, go x))
+    | .inherited .. => e
     | .comma x y => .comma (go x) (go y)
     | .enumConv b r a => .enumConv b r (go a)
     | .temp t a => .temp t (go a)

@@ -213,4 +213,58 @@ theorem select_correct (ics : Nat → List Cxx.Overload.Ics) (l : List Nat) (w :
       IsBest (fun i j => Cxx.Overload.betterFunction (ics i) (ics j)) l w :=
   best_correct _ (fun a b h => betterFunction_asymm (ics a) (ics b) h) l w
 
+/-- A conversion sequence of `f` better than `g`'s makes `g`'s not "not worse". -/
+theorem notWorse_of_better (f g : List Cxx.Overload.Ics)
+    (h : Cxx.Overload.betterFunction f g = true) : Cxx.Overload.notWorse g f = false := by
+  unfold Cxx.Overload.betterFunction at h
+  unfold Cxx.Overload.notWorse
+  obtain ⟨_, hany⟩ := Bool.and_eq_true_iff.mp h
+  obtain ⟨⟨a, b⟩, hm, hb⟩ := List.any_eq_true.mp hany
+  have hab : Cxx.Overload.compare a b = .better := by simpa [beq_iff_eq] using hb
+  have hw : Cxx.Overload.compare b a = .worse := by rw [compare_flip, hab]; rfl
+  apply List.all_eq_false.mpr
+  exact ⟨(b, a), mem_zip_swap hm, by simp [hw]⟩
+
+/-- [over.match.best.general]/2 between constructors (`betterCtor`), the tie-breaker between a
+constructor of a class and one of its base class included, is asymmetric, so O3 applies to the choice of
+a constructor too. -/
+theorem betterCtor_asymm (f g : List Cxx.Overload.Ics × Option Cxx.Overload.CtorOrigin)
+    (h : Cxx.Overload.betterCtor f g = true) : Cxx.Overload.betterCtor g f = false := by
+  unfold Cxx.Overload.betterCtor at h ⊢
+  rcases Bool.or_eq_true_iff.mp h with hb | ht
+  · rw [betterFunction_asymm f.1 g.1 hb, notWorse_of_better f.1 g.1 hb]; rfl
+  · obtain ⟨hnw, htie⟩ := Bool.and_eq_true_iff.mp ht
+    have hgf : Cxx.Overload.betterFunction g.1 f.1 = false := by
+      cases hc : Cxx.Overload.betterFunction g.1 f.1
+      · rfl
+      · rw [notWorse_of_better g.1 f.1 hc] at hnw; exact absurd hnw (by simp)
+    rw [hgf, Bool.false_or]
+    match hf : f.2, hg : g.2 with
+    | some a, some b =>
+      rw [hf, hg] at htie
+      have h1 : b.height < a.height := by
+        unfold Cxx.Overload.ctorTie at htie
+        simp only [Bool.and_eq_true, decide_eq_true_eq] at htie
+        exact htie.1.1
+      have h2 : Cxx.Overload.ctorTie b a = false := by
+        unfold Cxx.Overload.ctorTie
+        have : ¬ a.height < b.height := Nat.lt_asymm h1
+        simp [this]
+      simp [h2]
+    | some _, none => rw [hf, hg] at htie; simp at htie
+    | none, _ => rw [hf] at htie; simp at htie
+
+/-- O3 for the choice of a constructor: the candidate semantic analysis selects among the viable ones
+(by their conversion sequences and classes, `betterCtor`) is the one better than every other. -/
+theorem selectCtor_correct (ics : Nat → List Cxx.Overload.Ics × Option Cxx.Overload.CtorOrigin) (l : List Nat) (w : Nat) :
+    best (fun i j => Cxx.Overload.betterCtor (ics i) (ics j)) l = some w ↔
+      IsBest (fun i j => Cxx.Overload.betterCtor (ics i) (ics j)) l w :=
+  best_correct _ (fun a b h => betterCtor_asymm (ics a) (ics b) h) l w
+
+/-- Without classes of constructors (every candidate that is not a constructor), the choice is
+[over.match.best.general]/2 by the conversion sequences alone. -/
+theorem betterCtor_none (f g : List Cxx.Overload.Ics) :
+    Cxx.Overload.betterCtor (f, none) (g, none) = Cxx.Overload.betterFunction f g := by
+  simp [Cxx.Overload.betterCtor]
+
 end Overload

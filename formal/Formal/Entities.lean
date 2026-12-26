@@ -548,4 +548,75 @@ theorem pastUsings_point (env : Elab.Env) (c : ClassId) (us : List MemberUsing) 
     rw [hq, hp]
     try rfl
 
+/-! (S29) Inheriting constructors ([namespace.udecl]/2, /13; MODEL.md 3: no entity). -/
+
+/-- Computing the constructors a class inherits changes no table: the functions, the variables and the
+other entities' tables are as they were; only the class's record gains them. -/
+theorem inheritCtors_tables (env env' : Elab.Env) (d : ClassDef) (info : Elab.ClassInfo) (own : List Elab.CtorInfo)
+    (h : Elab.inheritCtors env d info own = .ok env') :
+    env'.fns = env.fns ∧ env'.vars = env.vars ∧ env'.methods = env.methods := by
+  unfold Elab.inheritCtors at h
+  split at h
+  · simp only [pure, Except.pure, Except.ok.injEq] at h
+    subst h
+    exact ⟨rfl, rfl, rfl⟩
+  · simp only [pure, Except.pure, bind, Except.bind, Except.ok.injEq] at h
+    subst h
+    exact ⟨rfl, rfl, rfl⟩
+
+/-- Without a using-declarator that names constructors, the class inherits none: the environment is S28's. -/
+theorem inheritCtors_none (env : Elab.Env) (d : ClassDef) (info : Elab.ClassInfo) (own : List Elab.CtorInfo)
+    (h : d.inherits = []) : Elab.inheritCtors env d info own = .ok env := by
+  unfold Elab.inheritCtors
+  simp [h, pure, Except.pure]
+
+/-- Each constructor the class inherits through a base class is a constructor of that base class, with its
+`FunId` and its parameters (MODEL.md 3: no new function; the machine runs the base class's definition), and
+none corresponds to one of the class's own constructors ([namespace.udecl]/11: hiding only removes). -/
+theorem inheritedRaw_from_base (env : Elab.Env) (d : ClassDef) (own : List Elab.CtorInfo)
+    (x : Elab.CtorInfo × ClassId × List (List Nat)) (hx : x ∈ Elab.inheritedRaw env d own) :
+    ∃ u ∈ d.inherits, ∃ bi, env.cls? u.base = some bi ∧ x.1 ∈ bi.ctors ∧ ¬ (own.any (·.params == x.1.params)) := by
+  unfold Elab.inheritedRaw at hx
+  obtain ⟨u, hu, hm⟩ := List.mem_flatMap.mp hx
+  refine ⟨u, hu, ?_⟩
+  split at hm
+  · rename_i j bi _ hb
+    obtain ⟨c, hc, hf⟩ := List.mem_filterMap.mp hm
+    refine ⟨bi, hb, ?_⟩
+    split at hf
+    · contradiction
+    · rename_i hnot
+      simp only [Option.some.injEq] at hf
+      subst hf
+      exact ⟨hc, hnot⟩
+  · simp at hm
+
+/-- The constructors the class inherits are those `inheritedRaw` gives, by their functions: each has the
+function, the parameters, `explicit` and deletedness of a constructor of a base class
+(`inheritedRaw_from_base`), so no function is added. -/
+theorem inheritedOf_from_raw (env : Elab.Env) (d : ClassDef) (info : Elab.ClassInfo) (own : List Elab.CtorInfo)
+    (c : Elab.CtorInfo) (hc : c ∈ Elab.inheritedOf env d info own) :
+    ∃ x ∈ Elab.inheritedRaw env d own, c.fn = x.1.fn ∧ c.params = x.1.params ∧ c.explicit = x.1.explicit ∧
+      c.deleted = x.1.deleted ∧ c.access = x.1.access := by
+  unfold Elab.inheritedOf at hc
+  obtain ⟨f, _, hf⟩ := List.mem_filterMap.mp hc
+  simp only at hf
+  match hh : (List.filter (fun x => x.1.fn == f) (Elab.inheritedRaw env d own)).head? with
+  | none => rw [hh] at hf; simp at hf
+  | some y =>
+    rw [hh] at hf
+    simp only [Option.map_some, Option.some.injEq] at hf
+    subst hf
+    have hy : y ∈ List.filter (fun x => x.1.fn == f) (Elab.inheritedRaw env d own) := List.mem_of_mem_head? hh
+    exact ⟨y, (List.mem_filter.mp hy).1, rfl, rfl, rfl, rfl, rfl⟩
+
+/-- So every inherited constructor is a base class's constructor, which no constructor of the class hides. -/
+theorem inheritedOf_from_base (env : Elab.Env) (d : ClassDef) (info : Elab.ClassInfo) (own : List Elab.CtorInfo)
+    (c : Elab.CtorInfo) (hc : c ∈ Elab.inheritedOf env d info own) :
+    ∃ u ∈ d.inherits, ∃ bi c', env.cls? u.base = some bi ∧ c' ∈ bi.ctors ∧ c.fn = c'.fn ∧ c.params = c'.params ∧
+      ¬ (own.any (·.params == c'.params)) := by
+  obtain ⟨x, hx, hfn, hps, _⟩ := inheritedOf_from_raw env d info own c hc
+  obtain ⟨u, hu, bi, hb, hm, hn⟩ := inheritedRaw_from_base env d own x hx
+  exact ⟨u, hu, bi, x.1, hb, hm, hfn, hps, hn⟩
+
 end EntitiesProps

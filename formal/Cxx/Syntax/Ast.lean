@@ -386,6 +386,16 @@ structure MemberUsing where
   inaccessible : List Nat := []
   deriving Repr
 
+/-- A using-declarator that is a member-declaration and names a constructor ([namespace.udecl]/1,
+[class.qual]/1: the search in the class `base` its nested-name-specifier names finds the
+injected-class-name of `base`): the class inherits the constructors of its direct base class `base`
+(/2, /3; [class.inhctor.init]). It binds no name (/2, note), so it is no event of the log, and its access
+is ignored (/16); no access check is performed for it (/14). -/
+structure InheritCtors where
+  base : Lookup.ClassId
+  line : Nat := 0
+  deriving Repr
+
 mutual
 /-- Statements, [stmt]. -/
 inductive Stmt where
@@ -465,6 +475,9 @@ structure ClassDef where
   done : Nat := 0
   /-- Its member using-declarators ([namespace.udecl]/3), in order. -/
   usings : List MemberUsing := []
+  /-- Its using-declarators that name constructors of its direct base classes ([namespace.udecl]/2,
+  /3), in order. -/
+  inherits : List InheritCtors := []
 
 /-- A nested type defined in a member-specification ([class.mem.general]/4): a class, or an
 enumeration with the access of its member-declaration. -/

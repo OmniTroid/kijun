@@ -1,4 +1,4 @@
-// expect: not in the reference yet
+// expect: exit 0
 // [namespace.udecl]/13, [class.inhctor.init]: inheriting constructors from two base classes, the calls
 // selecting one of each
 struct B1 { int a; B1(int x) : a(x) { } B1() : a(0) { } };

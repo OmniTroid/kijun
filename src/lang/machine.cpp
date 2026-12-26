@@ -181,6 +181,10 @@ struct Machine {
   Vec<StateEntry> stateEntries;
   Vec<u32> statePaths;
   Val thisVal;      // the value of `this` in the member function running ([expr.prim.this]/1)
+  // In the lists of an initialization by an inherited constructor (TK::Inherit): that constructor's
+  // definition and its parameters, already initialized ([class.inhctor.init]/1; Ctx.inherited).
+  const TFun* inhFun = nullptr;
+  const Vec<u32>* inhParams = nullptr;
   // In a function returning a class: the object its return statement initializes, the result
   // object of the call ([dcl.init.general]/16, [stmt.return]/2).
   bool hasResult = false;
@@ -1282,6 +1286,13 @@ struct Machine {
     // constructor runs as that of a base class subobject, and zero-initialization reaches its
     // non-virtual part ([class.base.init]/7, [dcl.init.general]/5; TExpr.asBase)
     if (asBase && x.kind == TK::Ctor) return ctorInto(x, l, false);
+    // as a base class subobject whose constructor's base class subobject is within a virtual base class
+    // subobject, the invocation and the evaluation of the arguments are omitted ([class.inhctor.init]/1)
+    if (asBase && x.kind == TK::Inherit) {
+      if (x.flag) return initKnown([&] { return initList(l, u32(x.value2 >> 32), u32(x.value2), false); });
+      return inheritInto(x, l, x.value2);
+    }
+    if (asBase && x.kind == TK::Inherited) return inheritedInto(x, l, false);
     if (asBase && x.kind == TK::Zero) {
       Val v;
       v.kind = VK::Obj;
@@ -1310,10 +1321,58 @@ struct Machine {
       case TK::SetDynamic: setDyn(l, x.cls, static_cast<DynPhase>(x.op), prog.args.p + x.argsFrom, x.argsN); return true;
       case TK::SetState: return setStates(l, x);
       case TK::Ctor: return ctorInto(x, l, true);
+      // [class.inhctor.init]/1: an initialization by an inherited constructor, a single call
+      case TK::Inherit: return inheritInto(x, l, x.value);
+      // the base class subobject that the inherited constructor initializes, on its parameters
+      case TK::Inherited: return inheritedInto(x, l, true);
       default: break;
     }
     Val v;
     return evalR(e, Val(), Val(), v) && storeVal(l, v);
+  }
+  // [class.inhctor.init]/1: the object at `l` initialized by the inherited constructor of `x` with its
+  // arguments, by the list at `list` (TExpr.inherit's): the complete initialization is a single function
+  // call, the constructor's parameters initialized before any part of the object and destroyed as a call's
+  // ([expr.call]/7); [except.ctor]/3 for the subobjects known to be initialized. Mirrors inheritInto.
+  bool inheritInto(const TExpr& x, const Loc& l, u64 list) {
+    const TFun* f = prog.def(x.fn);
+    if (!f) return internal("no definition of the inherited constructor");
+    Vec<u32> params;
+    bool good = initParams(x, f, params);
+    if (good) {
+      const TFun* savedF = inhFun;
+      const Vec<u32>* savedP = inhParams;
+      inhFun = f;
+      inhParams = &params;
+      good = initKnown([&] { return initList(l, u32(list >> 32), u32(list), false); });
+      inhFun = savedF;
+      inhParams = savedP;
+    }
+    endParams(params);
+    free(params.p);
+    return good;
+  }
+  // The base class subobject at `l` initialized by the inherited constructor of the enclosing Inherit, on
+  // the parameters initialized there, as the constructor of a most derived object (`complete`) or of a base
+  // class subobject; they stay until that initialization ends. Mirrors inheritedInto.
+  bool inheritedInto(const TExpr& x, const Loc& l, bool complete) {
+    if (!inhFun || !(inhFun->fn == x.fn)) return internal("an inherited constructor outside its initialization");
+    const TFun* f = inhFun;
+    const Vec<u32>* ps = inhParams;
+    inhFun = nullptr;
+    inhParams = nullptr;
+    Vec<u64> r0, w0;
+    for (u32 i = 0; i < reads.n; i++) r0.push(reads[i]);
+    for (u32 i = 0; i < writes.n; i++) w0.push(writes[i]);
+    Val unused;
+    bool good = call(f, *ps, ptrVal(addrOf(l)), nullptr, unused, &l, complete, true, true);
+    free(reads.p);
+    free(writes.p);
+    reads = r0;
+    writes = w0;
+    inhFun = f;
+    inhParams = ps;
+    return good;
   }
   // The parameters of the call `x` of `f`, each a new object initialized with its argument
   // ([expr.call]/7), in the order semantic analysis recorded: [expr.call]/8, the
@@ -2346,7 +2405,8 @@ struct Machine {
       // [except.handle]/15: the value of the exception object, converted by the match ([except.handle]/3)
       case TK::CaughtValue: return caughtValue(static_cast<TypeId>(x.value), out);
       case TK::ThisPtr: out = thisVal; return true;
-      case TK::Ctor: return noResult();
+      case TK::Ctor: case TK::Inherit: return noResult();
+      case TK::Inherited: return internal("an inherited constructor outside its initialization");
       case TK::SetDynamic: case TK::SetState: return internal("a step of construction outside an initialization");
       case TK::Target: return internal("the initialization by a target constructor outside an initialization");
       // the assignment of a base class subobject by an implicitly-defined assignment operator, which
@@ -2633,7 +2693,7 @@ struct Machine {
   // Function call, [expr.call]: the body runs with the parameters, already initialized.
   // `obj`: for a constructor, the object it initializes before its body.
   bool call(const TFun* f, const Vec<u32>& params, const Val& self, const Loc* result, Val& out,
-            const Loc* obj = nullptr, bool complete = true, bool finish = true) {
+            const Loc* obj = nullptr, bool complete = true, bool finish = true, bool keepParams = false) {
     Depth d(*this);
     if (!d.ok) return false;
     if (!tick()) return false;
@@ -2695,7 +2755,7 @@ struct Machine {
     thisVal = savedThis;
     hasResult = savedHas;
     resultLoc = savedResult;
-    for (u32 i = 0; i < params.n; i++)
+    for (u32 i = 0; i < params.n && !keepParams; i++)
       if (!prog.params[f->paramsFrom + i].atEnd) allocs[params[i]].live = false;
     locals.n = savedLocals;
     frameBase = savedBase;

@@ -317,6 +317,40 @@ none of which a call of a function the subset can declare has, so they never app
 def betterFunction (f1 f2 : List Ics) : Bool :=
   (f1.zip f2).all (fun (a, b) => compare a b != .worse) && (f1.zip f2).any (fun (a, b) => compare a b == .better)
 
+/-- No argument's implicit conversion sequence of `f1` is worse than that of `f2`
+([over.match.best.general]/2, its first condition). -/
+def notWorse (f1 f2 : List Ics) : Bool :=
+  (f1.zip f2).all (fun (a, b) => compare a b != .worse)
+
+/-- A candidate constructor's class for the tie-breaker of [over.match.best.general]/2 between
+constructors: the class whose constructor it is (for an inherited constructor, the base class it was
+inherited from, [class.inhctor.init]/1), the classes of which it is a derived class, its height (the
+length of the longest chain of base classes below it, greater than each of its base classes'), and the
+types of its parameters. -/
+structure CtorOrigin where
+  cls : Nat
+  bases : List Nat
+  height : Nat
+  params : List Ty
+  deriving Repr
+
+/-- [over.match.best.general]/2: "`F1` is a constructor for a class `D`, `F2` is a constructor for a base
+class `B` of `D`, and for all arguments the corresponding parameters of `F1` and `F2` have the same type"
+(the subset's constructors have no default arguments, so a candidate has a parameter for each argument
+and no other). The height, smaller for a base class, makes the relation asymmetric by construction. -/
+def ctorTie (a b : CtorOrigin) : Bool :=
+  decide (b.height < a.height) && a.bases.contains b.cls && a.params == b.params
+
+/-- [over.match.best.general]/2 for two viable constructors: better by the conversion sequences, or, if
+not that (no sequence is worse either way, so all are indistinguishable), by the tie-breaker between
+constructors of a class and of its base class. The tie-breakers between them concern conversion
+functions, function templates and constraints, which no constructor of the subset has. -/
+def betterCtor (f1 f2 : List Ics × Option CtorOrigin) : Bool :=
+  betterFunction f1.1 f2.1 ||
+    (notWorse f1.1 f2.1 && match f1.2, f2.2 with
+      | some a, some b => ctorTie a b
+      | _, _ => false)
+
 /-! [over.match.best.general]/3, footnote: a tournament finds the only candidate that can be best,
 and a second pass verifies it. Never by sorting: "better" is not transitive (MODEL.md, Fact O2).
 `Formal/Overload.lean` proves that this returns exactly the candidate better than every other one

@@ -296,6 +296,22 @@ inductive TExpr where
   class subobject of a class with a virtual base class, without its virtual base class subobjects. Only
   for a type with a destructor to run. Not an initialization of the subobject. -/
   | done : Ty → Bool → TExpr
+  /-- A prvalue of class `cls` initialized by the inherited constructor with this ID, a constructor of a
+  base class of `cls` ([namespace.udecl]/2, /13; [class.inhctor.init]/1): one function call, the
+  constructor's parameters initialized with the arguments first (the `Seq` ordering them as for `.ctor`),
+  before any part of the object; then the object initialized as by the first list, as if by its defaulted
+  default constructor, the base class subobject of the constructor's class initialized by the constructor on
+  those parameters (`.inherited`), and each base class subobject from which it was inherited as if by its
+  defaulted default constructor. The second list initializes the object as a base class subobject
+  (`.asBase`, without its virtual base class subobjects); with `omits` the constructor's base class
+  subobject is within one of those, is not initialized as part of the object, and the invocation,
+  including the evaluation of the arguments, is omitted. The parameters are destroyed as those of a call
+  ([expr.call]/7). -/
+  | inherit : ClassId → Lookup.FunId → List TExpr → Seq → Bool → List (List Nat × TExpr) → List (List Nat × TExpr) → TExpr
+  /-- In the lists of an initialization by an inherited constructor (`.inherit`): the base class subobject
+  of class `cls` initialized by that constructor, with this ID, on its parameters, already initialized
+  ([class.inhctor.init]/1: no second copy). As the constructor of a base class subobject under `.asBase`. -/
+  | inherited : ClassId → Lookup.FunId → TExpr
 
 mutual
 inductive TStmt where
@@ -751,6 +767,26 @@ structure StaticInfo where
   /-- A const static data member of integral or enumeration type initialized in its class (/4). -/
   hasInit : Bool := false
 
+/-- How a class inherits a constructor of a base class ([namespace.udecl]/2, /13): the class `B` of the
+constructor ([class.inhctor.init]/1), the ways it was inherited (each the base-specifiers from the class:
+a direct base class whose constructors a using-declarator of the class names, then one of that class, ...,
+the last naming `B`), the base class subobjects of class `B` these reach in a most derived object of the
+class, by their paths (`inheritPath`; more than one is [class.inhctor.init]/2), whether the constructor is
+excluded from the candidates for one argument ([over.match.funcs.general]/9), and its class for the
+tie-breaker of [over.match.best.general]/2. -/
+structure Inherited where
+  origin : ClassId
+  ways : List (List Nat)
+  subs : List (List Nat)
+  exclSingle : Bool := false
+  tie : Overload.CtorOrigin
+  /-- The initialization of an object of the class by it, decided at the class's closing brace, where its
+  parts are known (`inheritInits`): the lists of `TExpr.inherit` for a most derived object and for a base
+  class subobject, and whether the invocation is omitted for a base class subobject; or why the program
+  that selects it is ill-formed ([class.inhctor.init]/2; a defaulted default constructor that would be
+  deleted for the other parts, /1 with [class.default.ctor]/2). -/
+  plan : Except String (List (List Nat × TExpr) × List (List Nat × TExpr) × Bool) := .error ""
+
 /-- A constructor ([class.ctor]), declared by the program or implicitly. -/
 structure CtorInfo where
   params : List Ty
@@ -768,6 +804,10 @@ structure CtorInfo where
   copy : Bool := false
   /-- User-provided ([dcl.fct.def.default]/5). -/
   user : Bool := false
+  /-- A constructor of a base class that the class inherits ([namespace.udecl]/13: treated as one of the
+  class's in looking up its constructors and forming candidates), with its own parameters, `explicit`,
+  deletedness, access and ID; never inlined. -/
+  inh : Option Inherited := none
 
 /-- An assignment operator of a class ([over.assign], [class.copy.assign]), declared by the
 program or implicitly. -/
@@ -800,8 +840,15 @@ structure ClassInfo where
   members : List MemberInfo
   methods : List MethodInfo := []
   /-- Its constructors, those implicitly declared included ([class.default.ctor]/1,
-  [class.copy.ctor]/6). -/
+  [class.copy.ctor]/6), then those it inherits ([namespace.udecl]/13, `CtorInfo.inh`). -/
   ctors : List CtorInfo := []
+  /-- [class.default.ctor]/2: the potentially constructed subobjects that make a defaulted default
+  constructor of the class deleted, by their indices among its members, and its virtual base classes that
+  do; whether a destructor does (`dtorBlocked`). An inherited constructor initializes the parts but those
+  as such a constructor would ([class.inhctor.init]/1, `inheritInits`). -/
+  defaultBlocked : List Nat := []
+  defaultBlockedV : List ClassId := []
+  dtorBlocked : Bool := false
   /-- It has a user-declared constructor ([dcl.init.aggr]/1), and a user-provided default
   constructor, so value-initialization does not zero it ([dcl.init.general]/9). -/
   userCtors : Bool := false
@@ -1562,6 +1609,22 @@ def Env.specialOk (env : Env) (cls : ClassId) (acc : Access) : Bool :=
     | none => cls
   env.memberOk cls acc cls (some obj)
 
+/-- Whether the constructor `c` of class `ci`, which overload resolution selected, can be called here: one of
+the class's as `specialOk` says; one it inherits ([namespace.udecl]/16) "if [it] would be accessible when used
+to construct an object of the base class", [I] the base class subobject of the object of class `ci` being
+initialized (MODEL.md 14): designated in its own class, with the object of class `ci` as the object for
+[class.protected]/1, as for a base class subobject a constructor of class `ci` initializes; the access of
+the using-declaration is ignored. -/
+def Env.ctorAccessOk (env : Env) (ci : ClassInfo) (c : CtorInfo) : Bool :=
+  match c.inh with
+  | none => env.specialOk ci.id c.access
+  | some h => env.view.memberAccessible h.origin c.access 1000 h.origin && env.view.protectedOk h.origin c.access h.origin ci.id
+
+/-- The message for a selected constructor that cannot be called here (`ctorAccessOk`). -/
+def ctorAccessMessage (c : CtorInfo) : String :=
+  if c.inh.isSome then "the inherited constructor selected is not accessible as it would be in constructing an object of its class ([namespace.udecl]/16, [class.access.base]/5)"
+  else "the selected constructor is private or protected"
+
 /-- [class.dtor]/14: a destructor that is potentially invoked, that of an object of type `t` or of
 its elements, is not deleted ([dcl.fct.def.delete]/2) and is accessible from the context of the
 invocation, here ([class.access.base]/5, [class.protected]/1 as `specialOk`). Not while a conversion
@@ -1679,13 +1742,23 @@ def Env.alignOfTy (env : Env) : Ty → Nat
   | .ref _ t => (env.layouts.sizeAlign env.target t).2
   | t => (env.layouts.sizeAlign env.target t).2
 
+/-- The initialization of an object of class `ci` by the inherited constructor `c` with the arguments `vs`
+(`TExpr.inherit`), by its plan, which says why it is ill-formed if it is. -/
+def inheritExpr (env : Env) (ci : ClassInfo) (c : CtorInfo) (vs : List TExpr) (o : Seq) : Except Err TExpr :=
+  match c.inh with
+  | none => err env "internal: not an inherited constructor"
+  | some h => match h.plan with
+    | .ok (full, sub, omits) => pure (.inherit ci.id c.fn vs o omits full sub)
+    | .error msg => err env msg
+
 /-- The default constructor of a class: the one constructor without parameters, which must
 not be deleted ([dcl.fct.def.delete]/2) and must be accessible ([class.access.general]/1). -/
 def defaultCtor (env : Env) (ci : ClassInfo) : Except Err CtorInfo :=
   match ci.ctors.filter (·.params.isEmpty) with
   | [c] =>
     if c.deleted then err env "the default constructor of the class is deleted"
-    else if !env.specialOk ci.id c.access then err env "the default constructor of the class is private or protected"
+    else if !env.ctorAccessOk ci c then
+      err env (if c.inh.isSome then ctorAccessMessage c else "the default constructor of the class is private or protected")
     else pure c
   | [] => err env "the class has no default constructor"
   | _ => err env "the class has several default constructors"
@@ -1715,7 +1788,7 @@ def withDynamic (ci : ClassInfo) (path : List Nat) (parts : List (List (List Nat
 subobject's own construction states: a call of a constructor, in either mode, or the start of an inline
 default constructor's list (`withStates`), also from a default member initializer. -/
 def _root_.Cxx.TExpr.byCtor : TExpr → Bool
-  | .ctor .. | .setState .started _ => true
+  | .ctor .. | .setState .started _ | .inherit .. | .inherited .. => true
   | .asBase e | .inThis _ e | .target e => e.byCtor
   | _ => false
 
@@ -1768,6 +1841,11 @@ def withStates (ci : ClassInfo) (path : List Nat) (parts : List (List (List Nat 
 /-- The steps after a constructor's body: its object's construction is complete. -/
 def finishSteps : List (List Nat × TExpr) := [([], .setState .constructed [[]])]
 
+/-- A list of initializations of an object without its last step, at the object's own path, that records
+its construction complete. -/
+def dropConstructed (inits : List (List Nat × TExpr)) : List (List Nat × TExpr) :=
+  inits.filter fun (q, e) => !(q == [] && match e with | .setState .constructed [[]] => true | _ => false)
+
 /-- A delegating constructor's initialization of its object by its target constructor
 ([class.base.init]/6): the target leaves the state after its body to the delegating constructor
 (`TExpr.target`; an inline target's last step dropped). -/
@@ -1776,6 +1854,9 @@ def targetInits (inits : List (List Nat × TExpr)) : List (List Nat × TExpr) :=
     if q == [] then match e with
       | .setState .constructed [[]] => none
       | .ctor .. => some (q, .target e)
+      -- an inherited constructor's: its last step, the object's construction complete
+      -- ([class.inhctor.init]/3), is the delegating constructor's
+      | .inherit d f args o omits full sub => some (q, .target (.inherit d f args o omits (dropConstructed full) (dropConstructed sub)))
       | _ => some (q, e)
     else some (q, e)
 
@@ -1789,7 +1870,7 @@ base class runs as one of a base class subobject (`TExpr.asBase`). -/
 def asBaseInits (ci : ClassInfo) (path : List Nat) (inits : List (List Nat × TExpr)) : List (List Nat × TExpr) :=
   if ci.vinit.isEmpty then inits
   else inits.map fun (p, e) => if p == path then (p, match e with
-      | .ctor .. | .zero _ => .asBase e
+      | .ctor .. | .zero _ | .inherit .. => .asBase e
       | e => e) else (p, e)
 
 /-- The initialization of the object at `path` as a whole, if the list is that: by a constructor or a
@@ -1827,6 +1908,10 @@ def dmiInits (env : Env) (fuel : Nat) (ty : Ty) (path : List Nat) (copyList : Bo
           -- resolution with no arguments ([dcl.init.general]/7, [over.match.ctor]/1)
           let c ← defaultCtor env ci
           if copyList && c.explicit then err env "copy-list-initialization selects an explicit constructor"
+          -- [namespace.udecl]/13: a default constructor the class inherits
+          else if c.inh.isSome then do
+            let one : List (List Nat × TExpr) := [(path, ← inheritExpr env ci c [] .unset)]
+            pure (if sub then asBaseInits ci path one else one)
           else if c.inlined then members env fuel ci path false sub
           else
             let one : List (List Nat × TExpr) := [(path, .ctor id c.fn [] .unset)]
@@ -1895,6 +1980,84 @@ where
               | .inThis p x => .inThis (mp ++ p) x
               | x => .inThis path x))
       else dmiInits env fuel m.ty (path ++ [k]) copyList m.base
+
+/-- Without the line of an error's message. -/
+def stripLine (e : String) : String :=
+  match e.splitOn ": " with
+  | _ :: rest@(_ :: _) => ": ".intercalate rest
+  | _ => e
+
+/-- The paths, in a most derived object of class `d`, of the base class subobjects along the way `w` of an
+inherited constructor (`Inherited.ways`): each step a base-specifier of the class reached, through a virtual
+base class to the most derived object's subobject of it (`ClassInfo.vbasePath`, [class.mi]/4). The last is
+the subobject of the constructor's class. -/
+def Env.inheritPath (env : Env) (d : ClassInfo) (w : List Nat) : Option (List (List Nat)) :=
+  go 1000 d [] w
+where
+  go : Nat → ClassInfo → List Nat → List Nat → Option (List (List Nat))
+    | 0, _, _, _ => none
+    | _, _, _, [] => some []
+    | fuel + 1, x, p, j :: rest => do
+      let (b, _) ← x.bases[j]?
+      let bi ← env.cls? b
+      let q := if x.virtualBases.contains j then d.vbasePath b else p ++ [j]
+      pure (q :: (← go fuel bi q rest))
+
+/-- The length of the longest chain of base classes below class `c`: greater than each base class's
+(`Overload.CtorOrigin.height`). -/
+def Env.height (env : Env) : Nat → ClassId → Nat
+  | 0, _ => 0
+  | fuel + 1, c => match env.cls? c with
+    | some ci => (ci.bases.map fun (b, _) => env.height fuel b + 1).foldl max 0
+    | none => 0
+
+/-- [class.inhctor.init]/1: "initialization proceeds as if a defaulted default constructor were used to
+initialize the `D` object and each base class subobject from which the constructor was inherited, except
+that the `B` subobject is initialized by the inherited constructor if the base class subobject were to be
+initialized as part of the `D` object": the initializations of the object of class `ci` at `path` in an
+object of class `d` (`d` itself at `[]`), as `dmiInits.members` says, its construction states included,
+except that the base class subobject at `tgt` is initialized by `call` (`TExpr.inherited`) and those at
+`ways` as this says of them; a most derived object's virtual base class subobjects first, not a base class
+subobject's (`sub`, [class.base.init]/7, /15). The defaulted default constructors are not deleted for the
+parts they initialize so ([class.default.ctor]/2; the example's `D2 f(1.0)`: a member of a class without
+a default constructor). -/
+def inheritInits (env : Env) (fuel : Nat) (d ci : ClassInfo) (path : List Nat) (sub : Bool)
+    (ways : List (List Nat)) (tgt : List Nat) (call : TExpr) : Except Err (List (List Nat × TExpr)) :=
+  match fuel with
+  | 0 => err env "initializer nested too deeply"
+  | fuel + 1 => do
+    -- the defaulted default constructor is a member of its class
+    let env := env.memberCtx ci.id
+    let exempt (q : List Nat) : Bool := q == tgt || ways.contains q
+    if ci.dtorBlocked || ci.defaultBlocked.any (fun k => !exempt (path ++ [k])) ||
+        ci.defaultBlockedV.any (fun v => !exempt (d.vbasePath v)) then
+      err env s!"the inherited constructor initializes the other parts of '{ci.name}' as its defaulted default constructor would, which is deleted for them ([class.inhctor.init]/1, [class.default.ctor]/2)"
+    else
+    -- the subobject of class `b` at `p`: by the inherited constructor, as a base class subobject if `b`
+    -- has virtual base classes; on a way, as this says; otherwise as the defaulted default constructor
+    -- would, by `other`
+    let special (env : Env) (b : ClassId) (p : List Nat) (other : Except Err (List (List Nat × TExpr))) :
+        Except Err (List (List Nat × TExpr)) :=
+      match env.cls? b with
+      | none => err env "internal: the class of a base class subobject"
+      | some bi =>
+        if p == tgt then pure [(p, if bi.vinit.isEmpty then call else .asBase call)]
+        else if ways.contains p then inheritInits env fuel d bi p true ways tgt call
+        else other
+    -- [except.ctor]/3: each subobject, once initialized, is known to be initialized
+    let parts ← ci.members.zipIdx.mapM fun (m, k) => do
+      let one ← match m.base, m.virt, m.baseCls with
+        | true, false, some b =>
+          special { env with subobject := some (b, ci.id) } b (path ++ [k]) (dmiInits.memberDefault env fuel ci path k)
+        | _, _, _ => dmiInits.memberDefault env fuel ci path k
+      pure (one ++ env.memberDone ci path k)
+    let vparts ← if sub then pure none else do
+      let vs ← ci.vinit.flatMapM fun v => do
+        let p := path ++ ci.vbasePath v
+        let venv := { env with subobject := some (v, ci.id) }
+        pure ((← special venv v p (dmiInits venv fuel (.classT v) p false true)) ++ env.doneAt p (.classT v) false)
+      pure (some vs)
+    pure (withStates ci path parts vparts ++ [(path, .setState .constructed [[]])])
 
 /-- [dcl.init.general]/7. -/
 def Env.constDefault (env : Env) : Ty → Bool
@@ -2204,9 +2367,25 @@ def choose (viable : List (Nat × List Overload.Ics)) : Choice :=
 [over.match.copy]/1, [over.match.list]/1): all of them, but only the non-explicit ones in a
 copy-initialization; an implicitly deleted one is a candidate ([class.copy.ctor]/10, note); with
 their indices, those with `n` parameters only, since the subset's constructors have no default
-arguments ([over.match.viable]/2). -/
+arguments ([over.match.viable]/2). The constructors the class inherits are among them ([namespace.udecl]/13),
+but not, for one argument, one whose first parameter is a reference to a class related to its own class and
+to the class constructed ([over.match.funcs.general]/9, `Inherited.exclSingle`). -/
 def ctorCands (ci : ClassInfo) (n : Nat) (ctx : InitCtx) : List (CtorInfo × Nat) :=
-  ci.ctors.zipIdx.filter fun (c, _) => c.params.length == n && (ctx != .copy || !c.explicit)
+  ci.ctors.zipIdx.filter fun (c, _) => c.params.length == n && (ctx != .copy || !c.explicit) &&
+    !(n == 1 && (c.inh.map (·.exclSingle)).getD false)
+
+/-- [over.match.best.general]/3 among viable constructors: as `choose`, with the tie-breaker between a
+constructor of a class and one of its base class (`Overload.betterCtor`), which only inherited
+constructors carry a class for (`Inherited.tie`): one of the class's own constructors with the same
+parameters as an inherited one corresponds to it and hides it ([namespace.udecl]/11), so the tie-breaker
+can only decide between two inherited ones. -/
+def chooseCtorOf (viable : List (Nat × List Overload.Ics × Option Overload.CtorOrigin)) : Choice :=
+  let candOf (i : Nat) : List Overload.Ics × Option Overload.CtorOrigin := ((viable[i]?).map (·.2)).getD ([], none)
+  match Overload.best (fun i j => Overload.betterCtor (candOf i) (candOf j)) (List.range viable.length) with
+  | some i => match viable[i]? with
+    | some (k, _) => .best k
+    | none => .none
+  | none => if viable.isEmpty then .none else .ambiguous
 
 /-- [over.match.ctor], [over.match.copy], [over.match.list] (its second phase: the subset has no
 initializer-list constructors): overload resolution among the constructors of class `ci` for `n`
@@ -2218,8 +2397,8 @@ def chooseCtor (ci : ClassInfo) (n : Nat) (ctx : InitCtx)
     (ics : Ty → Nat → Except Err (Option Overload.Ics)) : Except Err Choice := do
   let tried ← (ctorCands ci n ctx).mapM fun (c, k) => do
     let s ← c.params.zipIdx.mapM fun (pt, i) => ics pt i
-    pure (k, s.mapM id)
-  pure (choose (tried.filterMap fun (k, o) => o.map (k, ·)))
+    pure (k, s.mapM id, c.inh.map (·.tie))
+  pure (chooseCtorOf (tried.filterMap fun (k, o, t) => o.map (k, ·, t)))
 
 /-- [over.ics.user], [over.match.copy]: the user-defined conversion sequence of `r` to class `x` by a
 converting constructor, its argument by standard conversions only ([over.best.ics.general]/4), with
@@ -2275,10 +2454,11 @@ def copyFrom (env : Env) (id : ClassId) (r : R) (direct : Bool) : Except Err TEx
       | .best k =>
         let some c := ci.ctors[k]? | err env "internal: the selected constructor"
         if c.deleted then err env "the selected constructor is deleted"               -- [dcl.fct.def.delete]/2
-        else if !env.specialOk id c.access then err env "the selected constructor is private or protected"
+        else if !env.ctorAccessOk ci c then err env (ctorAccessMessage c)
         else match c.params with
           | [pt] =>
-            if c.inlined then do pure (.load (.classT id) (← env.asBase (.classT id) r).e)
+            if c.inh.isSome then do inheritExpr env ci c [← copyArg env pt r] .unset
+            else if c.inlined then do pure (.load (.classT id) (← env.asBase (.classT id) r).e)
             else do pure (.ctor id c.fn [← copyArg env pt r] .unset)
           | _ => err env "internal: a copy by a constructor"
 
@@ -2481,8 +2661,7 @@ def selectCtor (env : Env) (ci : ClassInfo) (n : Nat) (ctx : InitCtx)
     let some c := ci.ctors[k]? | err env "internal: the selected constructor"
     let vs ← c.params.zipIdx.mapM fun (pt, i) => conv pt i
     if c.deleted then err env "the selected constructor is deleted"                         -- [dcl.fct.def.delete]/2
-    else if !env.specialOk ci.id c.access then
-      err env "the selected constructor is private or protected"                            -- [class.access.base]/5
+    else if !env.ctorAccessOk ci c then err env (ctorAccessMessage c)                       -- [class.access.base]/5
     else if ctx == .list false && c.explicit then
       err env "copy-list-initialization selects an explicit constructor"                    -- [over.match.list]/1
     else pure (c, vs)
@@ -2493,7 +2672,8 @@ in the order written ([dcl.init.list]/4); the others are the arguments of a call
 draft leaves open ([expr.call]/8, [intro.execution]/14). -/
 def ctorInits (env : Env) (ci : ClassInfo) (c : CtorInfo) (vs : List TExpr) (path : List Nat)
     (braced : Bool := false) : Except Err (List (List Nat × TExpr)) :=
-  if !c.inlined then pure [(path, .ctor ci.id c.fn vs (if braced then .written else .unset))]
+  if c.inh.isSome then do pure [(path, ← inheritExpr env ci c vs (if braced then .written else .unset))]
+  else if !c.inlined then pure [(path, .ctor ci.id c.fn vs (if braced then .written else .unset))]
   else match vs with
     | [] => dmiInits.members env 1000 ci path
     | [v] => pure [(path, .load (.classT ci.id) (.deref v))]
@@ -4082,7 +4262,8 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
           | some ci =>
             if ci.userDefault then do
               let c ← defaultCtor env ci
-              pure { e := .ctor id c.fn [] .unset, ty := ty, cat := .prvalue }
+              let e ← if c.inh.isSome then inheritExpr env ci c [] .unset else pure (.ctor id c.fn [] .unset)
+              pure { e := e, ty := ty, cat := .prvalue }
             -- otherwise zero-initialization, then default-initialization
             else do pure { e := .build ty (← dmiInits env 1000 ty []), ty := ty, cat := .prvalue }
           | none => err env "the type is incomplete"
@@ -5172,6 +5353,80 @@ def classItems : List MemberDecl → List (Nat × NestedDef) → Nat → List (M
 termination_by ms ns => ms.length + ns.length
 
 
+/-- [namespace.udecl]/2, /11, /13: the constructors of each direct base class a using-declarator of the class
+`d` names, the base class's own and those it inherits ([class.qual]/1 with /13), without those that correspond
+to one of the class's own constructors `own`, each with the class whose constructor it is and the ways it was
+inherited through that base class. -/
+def inheritedRaw (env : Env) (d : ClassDef) (own : List CtorInfo) : List (CtorInfo × ClassId × List (List Nat)) :=
+  d.inherits.flatMap fun u =>
+    match d.bases.findIdx? (·.1 == u.base), env.cls? u.base with
+    | some j, some bi => bi.ctors.filterMap fun c =>
+        if own.any (·.params == c.params) then none
+        else some (c, (match c.inh with | some h => h.origin | none => u.base),
+                   (match c.inh with | some h => h.ways | none => [[]]).map (j :: ·))
+    | _, _ => []
+
+/-- The constructors the class inherits (`inheritCtors`), each once, from `inheritedRaw`. -/
+def inheritedOf (env : Env) (d : ClassDef) (info : ClassInfo) (own : List CtorInfo) : List CtorInfo :=
+  let raw := inheritedRaw env d own
+  -- T1 is reference-related to T2 ([dcl.init.ref]/4)
+  let refRel (t1 t2 : ClassId) : Bool := t1 == t2 || env.view.derived t2 t1
+  (raw.map (·.1.fn)).eraseDups.filterMap fun f =>
+    let occ := raw.filter (·.1.fn == f)
+    occ.head?.map fun (c, origin, _) =>
+      let ways := (occ.flatMap (·.2.2)).eraseDups
+      let paths := ways.filterMap (env.inheritPath info)
+      let subs := (paths.filterMap (·.getLast?)).eraseDups
+      let exclSingle := match c.params.head? with
+        | some (.ref _ (.classT p)) => refRel origin p && refRel p d.id
+        | _ => false
+      let tie : Overload.CtorOrigin :=
+        { cls := origin.val, bases := ((env.view.closure origin).filter (· != origin)).map (·.val),
+          height := env.height 1000 origin, params := c.params }
+      let plan : Except String (List (List Nat × TExpr) × List (List Nat × TExpr) × Bool) :=
+        match subs with
+        | [tgt] =>
+          let mids := (paths.flatMap (·.dropLast)).eraseDups
+          let call := TExpr.inherited origin c.fn
+          match inheritInits env 1000 info info [] false mids tgt call, inheritInits env 1000 info info [] true mids tgt call with
+          | .ok full, .ok sub => Except.ok (full, sub, tgt.head?.any (· ≥ info.members.length))
+          | .error e, _ => Except.error (stripLine e)
+          | _, .error e => Except.error (stripLine e)
+        | _ =>
+          let n := ((env.cls? origin).map (·.name)).getD ""
+          .error s!"the constructor of '{n}' is inherited from several base class subobjects of that class ([class.inhctor.init]/2)"
+      { c with inlined := false, user := false, copy := false,
+               inh := some { origin := origin, ways := ways, subs := subs, exclSingle := exclSingle, tie := tie, plan := plan } }
+
+/-- [namespace.udecl]/2, /13: the constructors the class `info` of the definition `d` inherits, at its
+closing brace, its own constructors `own` (declared and implicitly declared) being known: those of each
+direct base class a using-declarator of it names, the base class's own and those it inherits, without
+those that, considered as members of the class, correspond to one of its own constructors (/11; a
+constructor corresponds to one with the same parameter-type-list, [basic.scope.scope]/4, the implicitly
+declared ones included, so the implicit default constructor hides `B()`, while `B(const B&)` keeps a
+parameter that is not the class's, [class.copy.ctor]/11, note). Each once, by its function, with every way
+it was inherited (/1: the set of declarations named), its base class subobjects (/2), the exclusion of
+[over.match.funcs.general]/9 (`C`, the class whose constructor it is, reference-related to `P`, and `P` to
+the class), its class for [over.match.best.general]/2 and its plan (`inheritInits`). No function is added
+to the table (MODEL.md 3): the machine runs the base class's constructor. The class's default constructor
+is an inherited one where it declares none ([class.default.ctor]/1: it has user-declared constructors);
+then value-initialization default-initializes ([dcl.init.general]/9: no default constructor of its own),
+and it is not const-default-constructible by it (/7). The class goes into the environment with them. -/
+def inheritCtors (env : Env) (d : ClassDef) (info : ClassInfo) (own : List CtorInfo) : Except Err Env :=
+  if d.inherits.isEmpty then pure env else do
+  let inh := inheritedOf env d info own
+  let ctors := info.ctors ++ inh
+  -- where the class has no default constructor of its own, an inherited one is its default constructor
+  let info := if own.any (·.params.isEmpty) then { info with ctors := ctors }
+    else match inh.filter (·.params.isEmpty) with
+      | [] => { info with ctors := ctors }
+      | [c] =>
+        let deleted := c.deleted || (match c.inh.map (·.plan) with | some (Except.ok _) => false | _ => true)
+        { info with ctors := ctors, userDefault := true, trivialDefault := false, defaultDeleted := deleted,
+                    emptyListOk := !deleted }
+      | _ => { info with ctors := ctors, userDefault := true, trivialDefault := false, defaultDeleted := true, emptyListOk := false }
+  pure { env with classes := env.classes.map fun ci => if ci.id == info.id then info else ci }
+
 mutual
 /-- A class-specifier ([class.pre], [class.mem.general]) up to its closing brace: the members,
 its nested classes and enumerations, the layout, and the properties of the class that later
@@ -5479,8 +5734,8 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
     -- at most one base class subobject of any given type
     baseSubs.length == baseSubs.eraseDups.length &&
     !baseInfos.any (fun bi => mOfS.contains (.classT bi.id))
-  -- [dcl.init.aggr]/1: no user-declared constructors, and no virtual functions
-  let aggregate := !userCtors && !poly && vinit.isEmpty && ms.all (·.access == .pub)
+  -- [dcl.init.aggr]/1: no user-declared or inherited constructors, and no virtual functions
+  let aggregate := !userCtors && d.inherits.isEmpty && !poly && vinit.isEmpty && ms.all (·.access == .pub)
   -- [class.default.ctor]/2: members with a default member initializer do not count
   -- for a union only a reference member would (/2.1, which [class.union.general]/4 excludes)
   -- the context of the class's implicitly defined special member functions, for the subobject
@@ -5506,8 +5761,14 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
       | .error _ => true
     | _ => false
   let subDtorUnusable := !d.isUnion && pcs.any dtorUnusable
-  let implicitDefaultDeleted := !d.isUnion && (subDtorUnusable || pcs.any fun m =>
-    !m.hasInit && (isRef m.ty || (m.const && !env.constDefault m.ty) || env.defaultDeleted m.ty || defaultUnusable m))
+  let blocks (m : MemberInfo) : Bool :=
+    !m.hasInit && (isRef m.ty || (m.const && !env.constDefault m.ty) || env.defaultDeleted m.ty || defaultUnusable m)
+  let implicitDefaultDeleted := !d.isUnion && (subDtorUnusable || pcs.any blocks)
+  -- the subobjects that make it deleted, for the constructors a class derived from it inherits
+  -- ([class.inhctor.init]/1): by their indices, the virtual base classes by their classes
+  let defaultBlocked := (ms.zipIdx.filter fun (m, _) => !m.virt && blocks m).map (·.2)
+  let defaultBlockedV := (pcs.drop (ms.filter (!·.virt)).length).filterMap fun m =>
+    if blocks m then match m.ty with | .classT v => some v | _ => none else none
   -- [class.copy.ctor]/11: trivial if the members' copy constructors are; /10: a defaulted copy
   -- constructor is deleted if a subobject cannot be copied from an lvalue of its type, const if the
   -- constructor's parameter refers to const (`pc`): no usable copy constructor, deleted or
@@ -5701,6 +5962,9 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
                           | some x, some y => if x == y then none else (env.path? x y).map (x, ·)
                           | _, _ => none }
       aggregate := aggregate
+      defaultBlocked := defaultBlocked
+      defaultBlockedV := defaultBlockedV
+      dtorBlocked := subDtorUnusable
       defaultDeleted := defaultDeleted
       -- [dcl.init.general]/7: default-initialization calls a user-provided constructor, or
       -- each member has a default member initializer or a const-default-constructible type;
@@ -5750,6 +6014,8 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
   -- class says of them
   if !env.recordsAre methods then
     return ← err env "internal: a member function's record differs from what the complete class says of it"
+  -- [namespace.udecl]/2, /13: the constructors it inherits
+  let env ← inheritCtors env d info ctors
   -- a copy constructor that is not trivial and not deleted, implicitly declared or defaulted,
   -- copies member by member ([class.copy.ctor]/15): each such function has a definition of its own
   let copyDef (env : Env) (c : CtorInfo) : Except Err Env := do
@@ -6046,7 +6312,14 @@ def elabDmis (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
           if j == k then { mi with dmi := some (inits.getD []), dmiTemp := inits.isNone } else mi }
         go { env with classes := env.classes.map fun c => if c.id == d.id then ci' else c } (k + 1) rest
   -- the base class subobjects are the first members
-  go env d.bases.length (classItems d.members d.nested 0)
+  let env ← go env d.bases.length (classItems d.members d.nested 0)
+  -- the plans of the constructors it inherits, which initialize its members as its defaulted default
+  -- constructor would, by their default member initializers ([class.inhctor.init]/1)
+  match env.cls? d.id with
+  | some ci =>
+    if d.inherits.isEmpty then pure env
+    else let own := ci.ctors.filter (·.inh.isNone); inheritCtors env d { ci with ctors := own } own
+  | none => pure env
 
 /-- The value of a case label: a converted constant expression of the adjusted type of
 the switch condition ([stmt.switch]/2), so it must fit that type. -/
@@ -6230,7 +6503,7 @@ def ctorInitsOf (env : Env) (ci : ClassInfo) (mis : List MemInit) : Except Err (
   -- traversal ([I] each after its own virtual base classes), each by its mem-initializer, else
   -- default-initialized (/9), as a base class subobject; /7: only the most derived object's
   -- constructor performs them, and an abstract class's never does (/9, note; [special]/7): its
-  -- mem-initializers of virtual base classes are checked, and it may omit them, the virtual base classes
+  -- mem-initializers of virtual base classes are checked, and it may omits them, the virtual base classes
   -- not being potentially constructed subobjects of it
   let abstract := env.abstract (.classT ci.id)
   -- [except.ctor]/3: each subobject, once initialized by the constructor, is known to be initialized
@@ -6918,6 +7191,7 @@ def _root_.Cxx.TExpr.kids : TExpr → List TExpr
   | .call _ args _ | .ctor _ _ args _ => args
   | .mcall _ _ o args _ _ _ => o :: args
   | .build _ inits => inits.map (·.2)
+  | .inherit _ _ args _ _ full sub => args ++ full.map (·.2) ++ sub.map (·.2)
   | _ => []
 
 /-- The functions a typed expression calls: those it odr-uses, since unevaluated operands
@@ -6926,7 +7200,7 @@ def _root_.Cxx.TExpr.calls : Nat → TExpr → List Lookup.FunId
   | 0, _ => []
   | fuel + 1, e =>
     (match e with
-     | .call f _ _ | .mcall _ f _ _ _ _ none | .ctor _ f _ _ => [f]
+     | .call f _ _ | .mcall _ f _ _ _ _ none | .ctor _ f _ _ | .inherited _ f => [f]
      -- [basic.def.odr]/4, /8: a virtual call names the function it selects, which it odr-uses
      -- unless it is pure; the others are all odr-used, as every virtual function that is not pure
      -- is (checked in `finish`)
@@ -7133,7 +7407,7 @@ def finish (env : Env) (prog : Program) : Except Err Program := do
         let globals := prog.globals.map fun g =>
           { g with unconstructed := if g.constant then [] else declUnconstructed g.inits }
         -- [class.cdtor]/1: the classes of objects with a non-trivial constructor
-        let nontrivialCtors := (env.classes.filter fun ci => ci.ctors.any (·.user) || !ci.trivialDefault || !ci.trivialCopy).map (·.id)
+        let nontrivialCtors := (env.classes.filter fun ci => ci.ctors.any (fun c => c.user || c.inh.isSome) || !ci.trivialDefault || !ci.trivialCopy).map (·.id)
         pure { prog with funs := funs, layouts := env.layouts, dtors := dtors, functions := env.fns, main := main,
                          vars := env.vars, vtables := vtables, dynClasses := dynClasses, globals := globals,
                          nontrivialCtors := nontrivialCtors, excClasses := excClasses }

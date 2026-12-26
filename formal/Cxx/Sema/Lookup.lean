@@ -357,6 +357,18 @@ def usingPairConflictMessage (n : String) : String :=
 def usingMemberMessage (n : String) : String :=
   s!"a using-declaration that is not a member-declaration names the class member '{n}', which is not an enumerator ([namespace.udecl]/7)"
 
+/-- [namespace.udecl]/7 for a using-declarator that names a constructor ([class.qual]/1), at namespace or
+block scope: the message. -/
+def usingCtorMessage (n : String) : String :=
+  s!"a using-declaration that is not a member-declaration names the constructors of '{n}', class members that are not enumerators ([namespace.udecl]/7, [class.qual]/1)"
+
+/-- [namespace.udecl]/3 and /8 for a using-declarator that names constructors ([class.qual]/1): the
+messages. -/
+def inheritNotDirect (n : String) : String :=
+  s!"the using-declarator names the constructors of '{n}', which is not a direct base class of the current class ([namespace.udecl]/3)"
+def inheritDuplicate (n : String) : String :=
+  s!"the constructors of '{n}' are named by two using-declarators that inhabit the same class scope ([namespace.udecl]/8)"
+
 /-- [namespace.udecl]/3, /8 and the reference's limit in a class: the messages. -/
 def memberUsingNotBase (m : String) : String :=
   s!"the using-declarator names '{m}', which is not an enumerator, through a nested-name-specifier that does not name a base class of the current class ([namespace.udecl]/3)"

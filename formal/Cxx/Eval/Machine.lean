@@ -1067,6 +1067,9 @@ structure Ctx where
   /-- In the initialization of a handler's variable: the exception object and how the handler matched
   it (`TExpr.caught`, `TExpr.caughtValue`; [except.handle]/15). -/
   caught : Option (Nat × Catch.Conv) := none
+  /-- In the lists of an initialization by an inherited constructor (`TExpr.inherit`): that constructor's
+  definition and its parameters, already initialized ([class.inhctor.init]/1). -/
+  inherited : Option (TFun × List Nat) := none
 
 /-- Whether objects of the type have a destructor to run: a class whose destructor is not
 trivial, or an array of them ([class.dtor]/8). -/
@@ -1530,7 +1533,7 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
       let loc ← evalL fuel c l
       let a ← getAlloc loc.alloc
       pure (.ptr (.elem loc.alloc loc.path 0 (arrayLen ((← get).layouts.typeAt a.ty loc.path))))
-    | .build .. | .ctor .. => noResult
+    | .build .. | .ctor .. | .inherit .. => noResult
     | .fromVoid to e => do
       let p ← asPtr (← evalR fuel c e)
       pure (.ptr (← fromVoid t to p))
@@ -1683,6 +1686,7 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
     | .inThis .. => stop (.internal "a default member initializer outside an initialization")
     | .setDynamic .. | .setState .. | .done .. => stop (.internal "a step of construction outside an initialization")
     | .target .. => stop (.internal "the initialization by a target constructor outside an initialization")
+    | .inherited .. => stop (.internal "an inherited constructor outside its initialization")
     -- the assignment of a base class subobject by an implicitly-defined assignment operator, which
     -- does not assign its virtual base class subobjects (`TFun.vbody`, policy `VBaseAssign.once`)
     | .asBase (e@(.mcall ..)) => invoke fuel c e none false
@@ -1713,6 +1717,16 @@ def evalInto (fuel : Nat) (c : Ctx) (e : TExpr) (loc : Loc) : M Unit :=
     -- a step of a constructor: the object's dynamic type is now its class, in this phase
     | .setDynamic cls ph qs => qs.forM fun q => do setDyn (← subLoc loc q) (some (.dyn cls ph q loc.path))
     | .ctor _ f args o => ctorInto fuel c f args o loc true
+    -- [class.inhctor.init]/1: an initialization by an inherited constructor, a single call; as a base
+    -- class subobject whose constructor's base class subobject is within a virtual base class subobject,
+    -- the invocation and the evaluation of the arguments are omitted
+    | .inherit _ f args o _ full _ => inheritInto fuel c f args o full loc
+    | .asBase (.inherit _ f args o omits _ sub) =>
+      if omits then initKnown fuel c (initList fuel { c with inherited := none } loc sub)
+      else inheritInto fuel c f args o sub loc
+    -- the base class subobject that the inherited constructor initializes, on its parameters
+    | .inherited _ f => inheritedInto fuel c f loc true
+    | .asBase (.inherited _ f) => inheritedInto fuel c f loc false
     -- the initialization of a base class subobject of a class with a virtual base class: its
     -- constructor runs as that of a base class subobject, and zero-initialization reaches its
     -- non-virtual part ([class.base.init]/7, [dcl.init.general]/5)
@@ -1743,6 +1757,44 @@ def ctorInto (fuel : Nat) (c : Ctx) (f : Lookup.FunId) (args : List TExpr) (o : 
       let before ← get
       let _ ← call fuel c f ps (.ptr self) none (some loc) complete finish
       modify fun s => { s with reads := before.reads, writes := before.writes }
+
+/-- [class.inhctor.init]/1: the object at `loc` initialized by the inherited constructor `f` with the
+arguments, by the list `inits`: "the complete initialization is considered to be a single function call";
+the initialization of the constructor's parameters is sequenced before the initialization of any part of
+the object, and they are destroyed as a call's ([expr.call]/7: at the end of the full-expression, or when
+the initialization, the function call, ends); [except.ctor]/3 for the subobjects known to be initialized. -/
+def inheritInto (fuel : Nat) (c : Ctx) (f : Lookup.FunId) (args : List TExpr) (o : Seq) (inits : List (List Nat × TExpr))
+    (loc : Loc) : M Unit :=
+  match fuel with
+  | 0 => stop (.limit "evaluation nested too deeply")
+  | fuel + 1 =>
+    match c.prog.def? f with
+    | none => stop (.internal "no definition of the inherited constructor")
+    | some fd => do
+      let ps ← evalParams fuel c o fd args
+      let own := (fd.paramsAtEnd.zip ps).filterMap fun (atEnd, p) => if atEnd then none else some p
+      match ← attempt (initKnown fuel c (initList fuel { c with inherited := some (fd, ps) } loc inits)) with
+      | .ok _ => kill own
+      | .error x => do
+        if unwinds (c.depth + 1) x then kill own
+        throw x
+
+/-- The base class subobject at `loc` initialized by the inherited constructor `f` of the enclosing
+initialization (`inheritInto`), on the parameters initialized there, as the constructor of a most derived
+object (`complete`) or of a base class subobject. -/
+def inheritedInto (fuel : Nat) (c : Ctx) (f : Lookup.FunId) (loc : Loc) (complete : Bool) : M Unit :=
+  match fuel with
+  | 0 => stop (.limit "evaluation nested too deeply")
+  | fuel + 1 =>
+    match c.inherited with
+    | some (fd, ps) =>
+      if fd.fn != f then stop (.internal "an inherited constructor outside its initialization")
+      else do
+        let self ← addrOf loc
+        let before ← get
+        let _ ← call fuel { c with inherited := none } fd ps (.ptr self) none (some loc) complete true true
+        modify fun s => { s with reads := before.reads, writes := before.writes }
+    | none => stop (.internal "an inherited constructor outside its initialization")
 
 /-- The initializations of the subobjects of the object at `loc`, in order. -/
 def initList (fuel : Nat) (c : Ctx) (loc : Loc) : List (List Nat × TExpr) → M Unit
@@ -1929,7 +1981,7 @@ def invoke (fuel : Nat) (c : Ctx) (e : TExpr) (result : Option Loc) (complete : 
 
 /-- Function call, [expr.call]: the body runs with the parameters, already initialized. -/
 def call (fuel : Nat) (c : Ctx) (f : TFun) (params : List Nat) (this : Val) (result : Option Loc)
-    (obj : Option Loc := none) (complete : Bool := true) (finish : Bool := true) : M Val :=
+    (obj : Option Loc := none) (complete : Bool := true) (finish : Bool := true) (keep : Bool := false) : M Val :=
   match fuel with
   | 0 => stop (.limit "evaluation nested too deeply")
   | fuel + 1 => do
@@ -1939,7 +1991,8 @@ def call (fuel : Nat) (c : Ctx) (f : TFun) (params : List Nat) (this : Val) (res
                        caught := none }
     -- [expr.call]/7: the parameters semantic analysis did not give to the full-expression, whose lifetime
     -- ends when the function exits, also via an exception
-    let own := (f.paramsAtEnd.zip params).filterMap fun (atEnd, p) => if atEnd then none else some p
+    -- an inherited constructor's parameters end with the initialization by it (`keep`, `inheritInto`)
+    let own := if keep then [] else (f.paramsAtEnd.zip params).filterMap fun (atEnd, p) => if atEnd then none else some p
     let run : M Flow := do
       let ty ← match obj with
         | some o => do pure ((← get).layouts.typeAt (← getAlloc o.alloc).ty o.path)

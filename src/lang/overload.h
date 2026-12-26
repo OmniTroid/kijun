@@ -303,6 +303,44 @@ inline bool betterFunction(Types& types, const Ics* f1, const Ics* f2, u32 n) {
   return some;
 }
 
+// No argument's implicit conversion sequence of `f1` is worse than that of `f2` (Overload.notWorse).
+inline bool notWorse(Types& types, const Ics* f1, const Ics* f2, u32 n) {
+  for (u32 i = 0; i < n; i++)
+    if (compare(types, f1[i], f2[i]) == Order::Worse) return false;
+  return true;
+}
+
+// A candidate constructor's class for the tie-breaker of [over.match.best.general]/2 between constructors
+// (Overload.CtorOrigin): the class whose constructor it is, the classes it derives from (`basesFrom`, `basesN`
+// in the caller's pool), its height in the graph of base classes, and its parameter types (`paramsFrom`,
+// `paramsN`); `none` for a candidate that has none.
+struct CtorOrigin {
+  bool some = false;
+  lookup::ClassId cls{};
+  const lookup::ClassId* bases = nullptr;
+  u32 basesN = 0;
+  u32 height = 0;
+  const TypeId* params = nullptr;
+  u32 paramsN = 0;
+};
+// [over.match.best.general]/2: "F1 is a constructor for a class D, F2 is a constructor for a base class B of D,
+// and for all arguments the corresponding parameters of F1 and F2 have the same type" (Overload.ctorTie).
+inline bool ctorTie(const CtorOrigin& a, const CtorOrigin& b) {
+  if (!(b.height < a.height) || a.paramsN != b.paramsN) return false;
+  bool base = false;
+  for (u32 i = 0; i < a.basesN && !base; i++) base = a.bases[i] == b.cls;
+  if (!base) return false;
+  for (u32 i = 0; i < a.paramsN; i++)
+    if (a.params[i] != b.params[i]) return false;
+  return true;
+}
+// [over.match.best.general]/2 for two viable constructors: by the conversion sequences, or, if not that, by
+// the tie-breaker between a constructor of a class and one of its base class (Overload.betterCtor).
+inline bool betterCtor(Types& types, const Ics* f1, const CtorOrigin& o1, const Ics* f2, const CtorOrigin& o2, u32 n) {
+  if (betterFunction(types, f1, f2, n)) return true;
+  return notWorse(types, f1, f2, n) && o1.some && o2.some && ctorTie(o1, o2);
+}
+
 // [over.match.best.general]/3, footnote: a tournament, then a verification pass; never by sorting.
 // The index of the candidate better than every other one, or NONE. Mirrors Overload.best.
 template <class Gt>

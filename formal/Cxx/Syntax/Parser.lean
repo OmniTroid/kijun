@@ -290,6 +290,15 @@ def usingDirective (st : State) (ts : List Token) : Except Err (State × List To
   let (_, rest) ← expect ";" rest
   pure (st.usingDirective ns sc, rest)
 
+/-- Whether the search in the class `c` for the terminal name `m` of a using-declarator whose
+nested-name-specifier names `c` finds the injected-class-name of `c` ([class.pre]/2): the scope of `c`
+alone, its own members of the name first. Then the name is instead considered to name the constructor of
+`c` ([class.qual]/1; [namespace.udecl]/1: a terminal name that is not dependent), and the using-declarator
+names the constructors of `c`. -/
+def namesCtor (st : State) (c : Lookup.ClassId) (m : String) : Bool :=
+  let f := classify { st := st, lookup := .own c } m
+  f.injected && f.decl == some c
+
 /-- using-declaration after `using` ([namespace.udecl]), up to and including `;`, in a namespace or a block
 scope: each using-declarator of the using-declarator-list in turn, as a sequence of using-declarations
 (/1, footnote). A using-declarator names the set of declarations that qualified lookup for it finds (/1):
@@ -328,6 +337,8 @@ where
           | some s => pure (classify { st := st, lookup := .inScope s } m, none)
           | none => fail ts' "the enumeration of the nested-name-specifier has no scope here"
         | .ty (.classT c) => do
+          -- [class.qual]/1: the constructors of the class, which are class members
+          if namesCtor st c m then fail ts' (Lookup.usingCtorMessage m) else
           let f := classify { st := st, lookup := .member c } m
           if f.ambiguous then fail ts' (f.ambiguityMessage m) else
           if f.kind == .none then fail ts' s!"no member named '{m}' is declared in the class before this point ([class.qual]/1)" else
@@ -367,15 +378,6 @@ where
       fail ts' "a using-declarator naming an operator function or a conversion function is not in the reference yet"
     | _ => fail ts' "expected an unqualified-id after the nested-name-specifier of the using-declarator"
 
-/-- Whether the using-declarator at the head of the tokens names a constructor: its nested-name-specifier's
-terminal name is its unqualified-id ([class.qual]/2, [namespace.udecl]/1). -/
-def inheritsCtor (ts : List Token) : Bool := go none ts
-where
-  go (prev : Option String) : List Token → Bool
-    | { tok := .ident a, .. } :: { tok := .punct "::", .. } :: rest => go (some a) rest
-    | { tok := .ident b, .. } :: _ => prev == some b
-    | _ => false
-
 /-- Whether class `b` is a base class of class `d` ([class.derived.general]/2), by the log's `define`
 events (`Lookup.viewOf` over the records `readChain` reads). -/
 def isBaseOf (st : State) (d b : Lookup.ClassId) : Bool :=
@@ -394,16 +396,17 @@ earlier using-declarator of the class names (/10; `kindsConflict`, semantic anal
 others). At its locus, immediately after it ([basic.scope.pdecl]/4), it binds its terminal name in the
 scope of the class to those declarations: one `memberUsing` event for each, which a search in the class
 replaces by it ([basic.lookup.general]/3). It declares no member ([class.mem.general]/4). -/
-def memberUsingDeclaration (st : State) (cid : Lookup.ClassId) (acc : Access) (place : Nat × Nat) (ts : List Token) :
-    Except Err ((List MemberUsing × State) × List Token) :=
-  go st 1000 [] ts
+def memberUsingDeclaration (st : State) (cid : Lookup.ClassId) (acc : Access) (place : Nat × Nat)
+    (inh : List InheritCtors) (ts : List Token) :
+    Except Err ((List MemberUsing × List InheritCtors × State) × List Token) :=
+  go st 1000 [] inh ts
 where
-  go (st : State) (fuel : Nat) (out : List MemberUsing) (ts : List Token) : Except Err ((List MemberUsing × State) × List Token) :=
+  go (st : State) (fuel : Nat) (out : List MemberUsing) (inh : List InheritCtors) (ts : List Token) :
+      Except Err ((List MemberUsing × List InheritCtors × State) × List Token) :=
     match fuel with
     | 0 => fail ts "a using-declaration too long"
     | fuel + 1 => do
     if isKw "typename" ts then fail ts "a using-declarator with 'typename' is not in the reference yet" else
-    if inheritsCtor ts then fail ts "an inheriting constructor is not in the reference yet" else
     let line := lineOf ts
     match ← nestedName st ts with
     | none => match ts with
@@ -416,6 +419,23 @@ where
       if isPunct "..." rest then fail rest "a pack expansion in a using-declarator is not in the reference yet" else
       -- [namespace.udecl]/5: a using-declaration shall not name a template-id
       if isPunct "<" rest then fail rest s!"a using-declaration names a template-id ('{m}<'), which it shall not ([namespace.udecl]/5)" else
+      -- [class.qual]/1: the search in the class finds its injected-class-name, so the using-declarator
+      -- names the constructors of the class ([namespace.udecl]/1); the class inherits them (/2), which binds
+      -- no name: no event. Its nested-name-specifier names a direct base class (/3), whose constructors no
+      -- other using-declarator of the class names (/8); no access check is performed (/14).
+      let ctorOf : Option Lookup.ClassId := match x with
+        | .ty (.classT c) => if namesCtor st c m then some c else none
+        | _ => none
+      match ctorOf with
+      | some c =>
+        if !(((st.cls? cid).map (·.bases.any (·.1 == c))).getD false) then fail ts' (Lookup.inheritNotDirect m) else
+        if inh.any (·.base == c) then fail ts' (Lookup.inheritDuplicate m) else
+        let inh := { base := c, line := line : InheritCtors } :: inh
+        if isPunct "," rest then go st fuel out inh (rest.drop 1)
+        else do
+          let (_, rest) ← expect ";" rest
+          pure (((out.reverse, inh, st)), rest)
+      | none =>
       let (f, cls, base) ← (match x with
         | .ns sc => pure (classify { st := st, lookup := .inNs sc.id .all } m, none, false)
         | .ty (.enumT e) =>
@@ -459,10 +479,10 @@ where
       let u : MemberUsing := { name := m, access := acc, named := named.map (·.1.val), found := refOf f, cls := cls,
                                base := base, line := line, place := place, inaccessible := inaccessible }
       let st := st.declareMemberUsing cid acc m named
-      if isPunct "," rest then go st fuel (u :: out) (rest.drop 1)
+      if isPunct "," rest then go st fuel (u :: out) inh (rest.drop 1)
       else do
         let (_, rest) ← expect ";" rest
-        pure (((u :: out).reverse, st), rest)
+        pure (((u :: out).reverse, inh, st), rest)
     | { tok := .punct "~", .. } :: _ =>
       fail ts' "a using-declarator names a destructor, which has no name, so no lookup finds it ([namespace.udecl]/4, note; [class.dtor]/1)"
     | { tok := .keyword "operator", .. } :: _ =>
@@ -1495,6 +1515,7 @@ structure MemberAcc where
   nested : List (Nat × NestedDef) := []
   pending : List Pending := []
   usings : List MemberUsing := []
+  inherits : List InheritCtors := []
 
 /-- A member named `n`: [class.mem.general]/8, a member is not declared twice; one that would
 hide a member type of the same name ([basic.scope.hiding]/2) is not accepted yet. -/
@@ -1683,7 +1704,7 @@ def memberSpec (st : State) (cls : String) (cid : Lookup.ClassId) (fuel : Nat) (
     match ts with
     | { tok := .punct "}", .. } :: rest =>
       .ok (({ data := out.data.reverse, methods := out.methods.reverse, nested := out.nested.reverse,
-              pending := out.pending.reverse, usings := out.usings.reverse }, st), rest)
+              pending := out.pending.reverse, usings := out.usings.reverse, inherits := out.inherits.reverse }, st), rest)
     | { tok := .punct ";", .. } :: rest => memberSpec st cls cid fuel acc out rest
     | { tok := .keyword "public", .. } :: { tok := .punct ":", .. } :: rest => memberSpec st cls cid fuel .pub out rest
     | { tok := .keyword "private", .. } :: { tok := .punct ":", .. } :: rest => memberSpec st cls cid fuel .priv out rest
@@ -1729,11 +1750,10 @@ def memberSpec (st : State) (cls : String) (cid : Lookup.ClassId) (fuel : Nat) (
         memberSpec (← decl st ns) cls cid fuel acc out ts'
       else if isKw "using" ts && isKw "enum" (ts.drop 1) then fail ts "a using-enum-declaration is not in the reference yet"
       else if isKw "using" ts && isKw "typename" (ts.drop 1) then fail ts "a using-declarator with 'typename' is not in the reference yet"
-      else if isKw "using" ts && inheritsCtor (ts.drop 1) then fail ts "an inheriting constructor is not in the reference yet"
       else if isKw "using" ts then do
         -- a using-declaration as a member-declaration ([namespace.udecl]/3)
-        let ((us, st), ts) ← memberUsingDeclaration st cid acc (out.data.length, out.nested.length) (ts.drop 1)
-        memberSpec st cls cid fuel acc { out with usings := us.reverse ++ out.usings } ts
+        let ((us, inh, st), ts) ← memberUsingDeclaration st cid acc (out.data.length, out.nested.length) out.inherits (ts.drop 1)
+        memberSpec st cls cid fuel acc { out with usings := us.reverse ++ out.usings, inherits := inh } ts
       else if startsClassDef ts && isClassFwd ts then
         -- a nested class declared, to be defined later in the class or outside it ([class.nest]/2)
         match ts with
@@ -1998,7 +2018,7 @@ def classSpec (st : State) (enc : Option (Lookup.ClassId × Access)) (fuel : Nat
   let p : Pending := { dmis := ms.data.map (·.2), bodies := ms.methods.map (·.2), nested := ms.pending }
   let d : ClassDef := { id := id, name := name, isClass := isClass, members := ms.data.map (·.1), methods := ms.methods.map (·.1),
                         line := line, nested := ms.nested, isUnion := isUnion, bases := baseSpec, virtualBases := virtualBases, final := final,
-                        done := done, usings := ms.usings,
+                        done := done, usings := ms.usings, inherits := ms.inherits,
                         outer := match qualified with
                           | some (.ty (.classT o), _, _, _) => some o
                           | some _ => none

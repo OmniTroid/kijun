@@ -241,6 +241,24 @@ inline void usingMemberMessage(char* buf, u32 cap, Str n) {
            (int)n.n, n.p);
 }
 
+// [namespace.udecl]/7 for a using-declarator that names a constructor ([class.qual]/1), at namespace or block
+// scope, and /3, /8 for one in a class: the messages (usingCtorMessage, inheritNotDirect, inheritDuplicate in
+// Lookup.lean).
+inline void usingCtorMessage(char* buf, u32 cap, Str n) {
+  snprintf(buf, cap,
+           "a using-declaration that is not a member-declaration names the constructors of '%.*s', class members that are not enumerators ([namespace.udecl]/7, [class.qual]/1)",
+           (int)n.n, n.p);
+}
+inline void inheritNotDirect(char* buf, u32 cap, Str n) {
+  snprintf(buf, cap,
+           "the using-declarator names the constructors of '%.*s', which is not a direct base class of the current class ([namespace.udecl]/3)",
+           (int)n.n, n.p);
+}
+inline void inheritDuplicate(char* buf, u32 cap, Str n) {
+  snprintf(buf, cap, "the constructors of '%.*s' are named by two using-declarators that inhabit the same class scope ([namespace.udecl]/8)",
+           (int)n.n, n.p);
+}
+
 // [namespace.udecl]/3, /8 and the reference's limit in a class: the messages (memberUsingNotBase,
 // memberUsingDuplicate, memberUsingMixed, memberUsingFunctionMessage in Lookup.lean).
 inline void memberUsingNotBase(char* buf, u32 cap, Str n) {

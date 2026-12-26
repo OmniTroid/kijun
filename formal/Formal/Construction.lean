@@ -1,4 +1,5 @@
 import Cxx.Sema.Elab
+import Cxx.Eval.Machine
 /-! Construction states (MODEL.md 9.1; `CState`, `withStates`, `startSteps`, `stateResets` in
 `Cxx/Sema/Elab.lean`): the steps semantic analysis writes into a constructor's list of initializations
 and the order of a plan of destruction's states.
@@ -13,7 +14,13 @@ and the order of a plan of destruction's states.
   `constructionStates`, in the chain's order (`constructionStates_ranks`).
 - `destructionStates_reverse`: a plan of destruction's states are construction's in the reverse order,
   each at the mirrored place ([class.dtor]/13: in the reverse order of construction), and the chain's
-  ranks increase through both. -/
+  ranks increase through both.
+- (S29) Initialization by an inherited constructor ([class.inhctor.init]): `inheritInits_last`, the object's
+  construction complete after all its subobjects' (/3); `inheritExpr_plan`, the lists are the class's plan,
+  decided at its closing brace without the arguments; `inheritInto_params_first`, the parameters'
+  initializations come first, before any part of the object (/1: a single function call);
+  `inherit_omitted`, as a base class subobject whose constructor's base class subobject is within a virtual
+  base class subobject, no argument is evaluated (/1, the invocation omitted). -/
 namespace Cxx.Elab.ConstructionProps
 
 /-- The states a list of initializations records for the object at `path` itself. -/
@@ -252,5 +259,66 @@ theorem declSteps_none (inits : List (List Nat × TExpr)) (h : ∀ x ∈ inits, 
     rfl
   unfold declSteps
   rw [this]
+
+/-- [class.inhctor.init]/3: the initialization of an object by an inherited constructor (and of each base class
+subobject from which it was inherited, as by its defaulted default constructor) ends with the step that records
+the object constructed, after the initializations of all its subobjects. -/
+theorem inheritInits_last (env : Env) (fuel : Nat) (d ci : ClassInfo) (path : List Nat) (sub : Bool) (ways : List (List Nat))
+    (tgt : List Nat) (call : TExpr) (l : List (List Nat × TExpr))
+    (h : inheritInits env fuel d ci path sub ways tgt call = .ok l) :
+    l.getLast? = some (path, .setState .constructed [[]]) := by
+  unfold inheritInits at h
+  split at h
+  · simp [err] at h
+  · simp only [bind, Except.bind, pure, Except.pure] at h
+    split at h
+    · simp [err] at h
+    · repeat' (first | (split at h) | (simp at h; done))
+      all_goals (try simp only [Except.ok.injEq] at h)
+      all_goals (try (subst h; simp))
+      all_goals (try contradiction)
+
+/-- An initialization by an inherited constructor is the class's plan for it, the same for every use and
+decided without the arguments, which are only the call's ([class.inhctor.init]/1). -/
+theorem inheritExpr_plan (env : Env) (ci : ClassInfo) (c : CtorInfo) (vs : List TExpr) (o : Seq) (e : TExpr)
+    (h : inheritExpr env ci c vs o = .ok e) :
+    ∃ i full sub om, c.inh = some i ∧ i.plan = .ok (full, sub, om) ∧ e = .inherit ci.id c.fn vs o om full sub := by
+  unfold inheritExpr at h
+  split at h
+  · simp [err] at h
+  · rename_i i hi
+    split at h
+    · rename_i full sub om hp
+      simp only [pure, Except.pure, Except.ok.injEq] at h
+      exact ⟨i, full, sub, om, hi, hp, h.symm⟩
+    · simp [err] at h
+
+/-- [class.inhctor.init]/1: "the complete initialization is considered to be a single function call; in
+particular, unless omitted, the initialization of the inherited constructor's parameters is sequenced before
+the initialization of any part of the `D` object": the machine first initializes the parameters, and only then
+runs the object's list, on them. -/
+theorem inheritInto_params_first (fuel : Nat) (c : Cxx.Eval.Ctx) (f : Lookup.FunId) (args : List TExpr) (o : Seq)
+    (inits : List (List Nat × TExpr)) (loc : Cxx.Eval.Loc) (fd : TFun) (h : c.prog.def? f = some fd) :
+    ∃ k : List Nat → Cxx.Eval.M Unit, Cxx.Eval.inheritInto (fuel + 1) c f args o inits loc = Cxx.Eval.evalParams fuel c o fd args >>= k ∧
+      ∀ ps, ∃ k' : _ → Cxx.Eval.M Unit,
+        k ps = Cxx.Eval.attempt (Cxx.Eval.initKnown fuel c (Cxx.Eval.initList fuel { c with inherited := some (fd, ps) } loc inits)) >>= k' :=
+  ⟨_, by simp only [Cxx.Eval.inheritInto, h]; rfl, fun _ => ⟨_, rfl⟩⟩
+
+/-- [class.inhctor.init]/1: "the invocation of the inherited constructor, including the evaluation of any
+arguments, is omitted if the `B` subobject is not to be initialized as part of the `D` object": as a base class
+subobject (`asBase`) with the constructor's base class subobject within a virtual base class subobject
+(`omits`), the initialization is that of the second list alone; the arguments are not evaluated. -/
+theorem inherit_omitted (fuel : Nat) (c : Cxx.Eval.Ctx) (d : Lookup.ClassId) (f : Lookup.FunId) (args : List TExpr) (o : Seq)
+    (full sub : List (List Nat × TExpr)) (loc : Cxx.Eval.Loc) :
+    Cxx.Eval.evalInto (fuel + 1) c (.asBase (.inherit d f args o true full sub)) loc =
+      Cxx.Eval.initKnown fuel c (Cxx.Eval.initList fuel { c with inherited := none } loc sub) := by
+  simp [Cxx.Eval.evalInto]
+
+/-- And otherwise the initialization by the inherited constructor runs, as a most derived object by the first
+list. -/
+theorem inherit_complete (fuel : Nat) (c : Cxx.Eval.Ctx) (d : Lookup.ClassId) (f : Lookup.FunId) (args : List TExpr) (o : Seq)
+    (om : Bool) (full sub : List (List Nat × TExpr)) (loc : Cxx.Eval.Loc) :
+    Cxx.Eval.evalInto (fuel + 1) c (.inherit d f args o om full sub) loc = Cxx.Eval.inheritInto fuel c f args o full loc := by
+  simp [Cxx.Eval.evalInto]
 
 end Cxx.Elab.ConstructionProps
