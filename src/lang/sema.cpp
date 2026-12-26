@@ -5556,6 +5556,42 @@ struct Sema {
       if (!classById(d.bases[i])) return err("the base class is incomplete here");
     // its member using-declarators ([namespace.udecl]/3): what only semantic analysis tells of the
     // declarations each names (elabClass in Elab.lean)
+    // /11: whether a using-declarator of the class names none of the base member function of event `i`:
+    // considered as a member of the class, it corresponds to a function the class declares (usingHidden in
+    // Elab.lean)
+    auto usingHidden = [&](u32 i) {
+      ClassId bo;
+      const MethodInfo* b = methodOf(i, bo);
+      bool hide = false;
+      for (u32 k = 0; b && k < d.methodsN && !hide; k++) {
+        const MethodDef& md = ast.methods[d.methodsFrom + k];
+        if (md.ctor || md.dtor || !(md.name == b->name) || md.paramsN != b->paramsN) continue;
+        bool same = true;
+        for (u32 p = 0; same && p < md.paramsN; p++) same = ast.params[md.paramsFrom + p].ty == methodParams[b->paramsFrom + p];
+        hide = same && (md.isStatic || b->isStatic || lookup::objectCorresponds(md.c, b->c, md.rq, b->rq));
+      }
+      return hide;
+    };
+    // /8 for the member functions they name, after /11's hiding (checkUsingDuplicates in Elab.lean): a member
+    // function named by two of them, at the second; a hidden one is named by neither
+    for (u32 ui = 0; ui < d.usingsN; ui++) {
+      const MemberUsing& u = ast.memberUsings[d.usingsFrom + ui];
+      for (u32 i = 0; i < u.namedN; i++) {
+        u32 f = ast.ids[u.namedFrom + i];
+        ClassId bo;
+        if (!methodOf(f, bo) || usingHidden(f)) continue;
+        for (u32 uj = 0; uj < ui; uj++) {
+          const MemberUsing& w = ast.memberUsings[d.usingsFrom + uj];
+          for (u32 j = 0; j < w.namedN; j++)
+            if (ast.ids[w.namedFrom + j] == f) {
+              line = u.line;
+              char m[400];
+              lookup::memberUsingDuplicate(m, sizeof m, u.name);
+              return err(m);
+            }
+        }
+      }
+    }
     for (u32 ui = 0; ui < d.usingsN; ui++) {
       const MemberUsing& u = ast.memberUsings[d.usingsFrom + ui];
       line = u.line;
@@ -5564,17 +5600,7 @@ struct Sema {
       // member functions that, considered as members of the class, correspond to a function the class
       // declares
       for (u32 i = 0; i < u.inacN; i++) {
-        ClassId bo;
-        const MethodInfo* b = methodOf(ast.ids[u.inacFrom + i], bo);
-        bool hide = false;
-        for (u32 k = 0; b && k < d.methodsN && !hide; k++) {
-          const MethodDef& md = ast.methods[d.methodsFrom + k];
-          if (md.ctor || md.dtor || !(md.name == b->name) || md.paramsN != b->paramsN) continue;
-          bool same = true;
-          for (u32 p = 0; same && p < md.paramsN; p++) same = ast.params[md.paramsFrom + p].ty == methodParams[b->paramsFrom + p];
-          hide = same && (md.isStatic || b->isStatic || lookup::objectCorresponds(md.c, b->c, md.rq, b->rq));
-        }
-        if (!hide) {
+        if (!usingHidden(ast.ids[u.inacFrom + i])) {
           lookup::usingInaccessibleMessage(m, sizeof m, u.name);
           return err(m);
         }
@@ -7025,6 +7051,8 @@ struct Sema {
       case TK::SetState: return true;
       // and what is known to be initialized ([except.ctor]/3)
       case TK::Done: return true;
+      // the marks of full-expressions of its own ([intro.execution]/5)
+      case TK::FullStart: case TK::FullEnd: return true;
       case TK::Addr: case TK::Decay: return constAddr(x.a, fuel - 1);
       case TK::Build:
         for (u32 i = 0; i < x.argsN; i++)
@@ -8388,14 +8416,31 @@ struct Sema {
     // the class has them all (policy for CWG 2335)
     if (!m.dmiDone) return err("a default member initializer is used before the end of its class");
     Path mp = path.with(k);
+    // [intro.execution]/5: used by a constructor, a full-expression of its own; by aggregate initialization
+    // (`copyList`), part of the enclosing one (fullExpr in Elab.lean)
+    if (!copyList) out.push(at(path, mk(TK::FullStart)));
     for (u32 i = 0; i < m.dmiN; i++) {
       const TInit in = dmis[m.dmiFrom + i];
       const TExpr x = prog.exprs[in.e];
-      Path base = x.kind == TK::InThis ? mp.then(prog.paths.p + x.argsFrom, x.argsN) : path;
-      u32 e = inThis(base, x.kind == TK::InThis ? x.a : in.e);
+      u32 e = in.e;
+      if (x.kind != TK::FullStart && x.kind != TK::FullEnd) {
+        Path base = x.kind == TK::InThis ? mp.then(prog.paths.p + x.argsFrom, x.argsN) : path;
+        e = inThis(base, x.kind == TK::InThis ? x.a : in.e);
+      }
       out.push(at(mp.then(prog.paths.p + in.pathFrom, in.pathN), e));
     }
+    if (!copyList) out.push(at(path, mk(TK::FullEnd)));
     return true;
+  }
+  // The initializations of a mem-initializer from `from` in `out`, a full-expression ([intro.execution]/5):
+  // marked as one when they are several steps, which a constructor would run each as one (fullSteps in
+  // Elab.lean).
+  void fullSteps(Vec<TInit>& out, u32 from) {
+    if (out.n - from < 2) return;
+    out.push(TInit{});
+    for (u32 i = out.n - 1; i > from; i--) out[i] = out[i - 1];
+    out[from] = at(Path(), mk(TK::FullStart));
+    out.push(at(Path(), mk(TK::FullEnd)));
   }
   u32 inThis(const Path& path, u32 e) {
     u32 r = un(TK::InThis, e);
@@ -9645,10 +9690,13 @@ struct Sema {
           subBase = types[m.ty].cls;
           subDerived = ci.id;
         }
+        u32 partFrom = out.n;
         bool good = memberInit(path, ty, ast.memInits[found].init, ast.memInits[found].paren, out, m.base);
         subBase = sb;
         subDerived = sd;
         if (!good) return false;
+        // [intro.execution]/5: the mem-initializer is a full-expression; with several steps, marked as one
+        fullSteps(out, partFrom);
         // [except.ctor]/3: each subobject, once initialized by the constructor, is known to be initialized
         memberDone(ci, Path(), k, out);
         continue;
@@ -9694,7 +9742,9 @@ struct Sema {
       bool good;
       if (found != NONE) {
         line = ast.memInits[found].line;
+        u32 partFrom = vout.n;
         good = memberInit(path, types.classT(v), ast.memInits[found].init, ast.memInits[found].paren, vout, true);
+        if (good) fullSteps(vout, partFrom);
       } else if (!abstract) {
         good = dmiInits(types.classT(v), path, vout, false, true);
       } else {

@@ -654,7 +654,12 @@ enum class TK : u8 {
   Inherit,
   // In the lists of an Inherit: the base class subobject of class `cls` initialized by the inherited
   // constructor `fn` on its parameters, already initialized (TExpr.inherited).
-  Inherited
+  Inherited,
+  // In a list of initializations: the start and the end of a full-expression of its own ([intro.execution]/5;
+  // TExpr.fullStart, TExpr.fullEnd): the temporaries the initializations between them create are destroyed
+  // at its end ([class.temporary]/4). Around a default member initializer a constructor uses, and around a
+  // mem-initializer of several steps; not an initialization of the subobject at its path.
+  FullStart, FullEnd
 };
 // The construction state of a class object (CState in Elab.lean, MODEL.md 9.1), Ramananandro's chain.
 enum class CState : u8 { Unconstructed, Started, BasesConstructed, Constructed, StartedDestructing, DestructingBases, Destructed };

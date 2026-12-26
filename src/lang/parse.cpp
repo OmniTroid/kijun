@@ -835,7 +835,8 @@ struct Parser {
       bool dup = false, withOwn = false, withEarlier = false;
       for (u32 i = 0; i < named.n; i++) {
         for (u32 j = 0; j < prior.viaN; j++) {
-          dup |= named[i].id == prior.via(j).id;
+          // [namespace.udecl]/8; for a member function semantic analysis's, after /11's hiding
+          dup |= named[i].id == prior.via(j).id && !lk.isMemberFn(named[i].id);
           withEarlier |= named[i].id != prior.via(j).id && kindsConflict(named[i].kind, prior.via(j).kind) == 1;
         }
         if (hasOwn) withOwn |= kindsConflict(named[i].kind, ownKind) == 1;
@@ -2492,6 +2493,8 @@ struct Parser {
           pos += 2;
         }
         m.id = lk.next();
+        // a member function's event, for [namespace.udecl]/8 (State.memberFns)
+        lk.memberFns.push(EventId{lk.next()});
         declareMember(cid, acc, name, false, 0);
         if (isPunct("{")) {
           // function-definition: a member-declaration of its own ([class.mem.general]/1)

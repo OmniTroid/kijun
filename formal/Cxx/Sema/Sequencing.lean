@@ -97,7 +97,7 @@ def expr (o : Seq) : Nat → TExpr → TExpr
     | .asBase a => .asBase (go a)
     | .target a => .target (go a)
     | .throwE t a => .throwE t (go a)
-    | .rethrow | .caught | .caughtValue _ => e
+    | .rethrow | .caught | .caughtValue _ | .fullStart | .fullEnd => e
 
 def inits (o : Seq) (is : List (List Nat × TExpr)) : List (List Nat × TExpr) :=
   is.map fun (p, x) => (p, expr o 1000000 x)

@@ -426,6 +426,15 @@ struct State {
       if (anonMembers[i] == e) return true;
     return false;
   }
+  // The declarations of member functions, by their events, in increasing order: [namespace.udecl]/8 for
+  // a member function is semantic analysis's, after /11's hiding (S32); the parser checks it for every
+  // other declaration (State.memberFns in Lookup.lean). `restore` cuts it with the log.
+  Vec<EventId> memberFns;
+  bool isMemberFn(EventId e) const {
+    for (u32 i = 0; i < memberFns.n; i++)
+      if (memberFns[i] == e) return true;
+    return false;
+  }
   // The reads of the classification being answered, when recorded.
   mutable Vec<Read>* reads = nullptr;
   ReuseCheck* check = nullptr;
@@ -461,6 +470,7 @@ struct State {
     enums.truncate(m.enums);
     namespaces.truncate(m.namespaces);
     while (anonMembers.n > 0 && anonMembers[anonMembers.n - 1].v >= m.log) anonMembers.n--;
+    while (memberFns.n > 0 && memberFns[memberFns.n - 1].v >= m.log) memberFns.n--;
     for (u32 i = 0; i < classIdx.n; i++)
       if (classIdx[i].done.v != NONE && classIdx[i].done.v >= m.log) classIdx[i].done = EventId{};
     // a definition begun since `m` of a class declared before it
@@ -641,6 +651,17 @@ struct State {
     }
     return found;
   }
+  // Whether the member using-declarator event `i` names a declaration a later one of its class and name
+  // names: the search gives each declaration once, the latest using-declarator's (onceEach in
+  // Lookup.lean; [basic.lookup.general]/3, [namespace.udecl]/8 after /11's hiding, S32).
+  bool namedLater(u32 i) const {
+    const Event& e = log.v[i];
+    for (u32 j = i + 1; j < end(); j++) {
+      const Event& o = log.v[j];
+      if (o.tag == EventKind::MemberUsing && o.cls == e.cls && o.name == e.name && o.target == e.target) return true;
+    }
+    return false;
+  }
   // Every member of `n` in class `x` itself, latest first, with its kind, a member using-declarator
   // replaced by the declaration it names, before the discarding of [basic.lookup.general]/4
   // (Found.named of a class search in Lookup.lean); with `own`, only the class's own members.
@@ -650,7 +671,7 @@ struct State {
       const Event& e = log.v[i - 1];
       if (!(e.cls == x) || !(e.name == n)) continue;
       if (e.tag == EventKind::Member) out.push(Named{EventId{i - 1}, e.kind});
-      else if (e.tag == EventKind::MemberUsing && !own) out.push(Named{e.target, e.kind});
+      else if (e.tag == EventKind::MemberUsing && !own && !namedLater(i - 1)) out.push(Named{e.target, e.kind});
     }
   }
   // The lookup set of `n` in class `x` itself and its home (readOwnSet in Lookup.lean): the member `m`
@@ -668,7 +689,8 @@ struct State {
     bool type = m.kind.k == Kind::Type, any = false;
     for (u32 i = end(); i > 0; i--) {
       const Event& e = log.v[i - 1];
-      if (e.tag == EventKind::MemberUsing && e.cls == x && e.name == n && (e.kind.k == Kind::Type) == type) {
+      if (e.tag == EventKind::MemberUsing && e.cls == x && e.name == n && (e.kind.k == Kind::Type) == type &&
+          !namedLater(i - 1)) {
         homePool.push(HomeRec{x, e.target, e.access});
         any = true;
       }
@@ -681,7 +703,7 @@ struct State {
         const Event& e = log.v[i - 1];
         if (!(e.cls == x) || !(e.name == n) || (e.kind.k == Kind::Type) != type) continue;
         if (e.tag == EventKind::Member) unitedPool.push(i - 1);
-        else if (e.tag == EventKind::MemberUsing) unitedPool.push(e.target.v);
+        else if (e.tag == EventKind::MemberUsing && !namedLater(i - 1)) unitedPool.push(e.target.v);
       }
       f.poolN = unitedPool.n - f.poolFrom;
     }

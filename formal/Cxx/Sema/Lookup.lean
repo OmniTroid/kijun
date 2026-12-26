@@ -58,6 +58,11 @@ structure State where
   one corresponds to it and potentially conflicts with it ([basic.scope.scope]/4: "non-static data member
   other than of an anonymous union", /6). The log records them as declarations of non-types only. -/
   anonMembers : List EventId := []
+  /-- The declarations of member functions, by their events: [namespace.udecl]/8 for a member function is
+  semantic analysis's, after /11's hiding, which needs the functions' signatures (S32); the parser checks
+  it for every other declaration a using-declarator names. The log records member functions as
+  declarations of non-types only. -/
+  memberFns : List EventId := []
 
 /-- The number of events in the log: the next event's ID. -/
 def State.len (st : State) : Nat :=
@@ -123,16 +128,26 @@ def ClassRec.ofEvents (c : ClassId) (evs : Log) : Option ClassRec :=
       { r with bases := b.zip a, virtualBases := v, final := f, injected := true, head := h, defn := some i }
     | none => r
 
+/-- The members of a list after the first of those that come through a using-declarator, each declaration
+once: a later one naming a declaration an earlier one names is left out. -/
+def onceEach (seen : List EventId) : List Member → List Member
+  | [] => []
+  | m :: ms =>
+    if m.viaUsing && seen.contains m.id then onceEach seen ms
+    else m :: onceEach (if m.viaUsing then m.id :: seen else seen) ms
+
 /-- The members of the events that answer `.member c n`, latest first: its members of the name, and
 for each member using-declarator binding it, the declaration it names, by which a single search replaces
-it ([basic.lookup.general]/3). A class names a declaration by at most one using-declarator
-([namespace.udecl]/8) and never its own member (/3: a member of a base class or an enumerator), so each
-declaration is there once. -/
+it ([basic.lookup.general]/3), each declaration once (`onceEach`; the result of a search is a set of
+declarations). A class never names its own member by a using-declarator (/3: a member of a base class
+or an enumerator), and two of its using-declarators name one declaration only if /11 hides it from both
+(a base member function corresponding to one of the class, [namespace.udecl]/8, S32); the latest is
+kept, with its access, which nothing asks of a hidden function. -/
 def membersOf (evs : Log) : List Member :=
-  evs.filterMap fun p => match p.2 with
+  onceEach [] (evs.filterMap fun p => match p.2 with
     | .member _ a n k => some { name := n, kind := k, access := a, id := p.1 }
     | .memberUsing _ a n k t => some { name := n, kind := k, access := a, id := t, viaUsing := true }
-    | _ => none
+    | _ => none)
 
 /-- The members `ms` of a name in one class scope after [basic.lookup.general]/4: "any declarations of
 classes or enumerations are discarded if any other declarations are found", so a class or an enumeration
@@ -1104,7 +1119,7 @@ def State.enterGuarded (st : State) : State :=
 and the log and the tables of `inner`, which only grew. -/
 def State.after (outer inner : State) : State :=
   { outer with log := inner.log, classes := inner.classes, enums := inner.enums, namespaces := inner.namespaces,
-               anonMembers := inner.anonMembers }
+               anonMembers := inner.anonMembers, memberFns := inner.memberFns }
 
 /-- The context without the innermost scope: for a lookup that ignores it, as that of a
 mem-initializer-id ignores the constructor's parameters ([class.base.init]/2). -/

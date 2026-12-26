@@ -20,7 +20,8 @@ import Formal.Binding
   events a class search reads, the members it finds are the class's own, as before S27, and the home of
   the lookup set is the class alone, every access the declared one; `membersOf_using_only` and
   `membersOf_using`: a member using-declarator contributes only the declaration it names
-  ([basic.lookup.general]/3), never itself.
+  ([basic.lookup.general]/3), never itself; (S32) once however many using-declarators name it (`onceEach_sub`,
+  `onceEach_none`, `onceEach_keeps`).
 - (S28) `hide_sub`, `hide_removed`, `hide_none`: [namespace.udecl]/11's hiding (`Elab.Env.hide`) only
   removes declarations, each a member function a using-declarator of a class where the set was found
   names that corresponds, as a member of that class, to one of the class's member functions in the set;
@@ -171,6 +172,64 @@ theorem lookupSet_chain (s : Read → Log) (bases : Access.View) (find : ClassId
 /-- The events a class search reads hold no member using-declarator. -/
 def NoMemberUsing (evs : Log) : Prop := ∀ p ∈ evs, ∀ c a n k t, p.2 ≠ .memberUsing c a n k t
 
+/-- (S32) Each declaration once (`onceEach`) only leaves members out. -/
+theorem onceEach_sub : ∀ (seen : List EventId) (l : List Member), ∀ m ∈ onceEach seen l, m ∈ l := by
+  intro seen l
+  induction l generalizing seen with
+  | nil => intro m hm; simp [onceEach] at hm
+  | cons x xs ih =>
+    intro m hm
+    unfold onceEach at hm
+    split at hm
+    · exact List.mem_cons_of_mem _ (ih _ m hm)
+    · cases hm with
+      | head => exact List.mem_cons_self ..
+      | tail _ h => exact List.mem_cons_of_mem _ (ih _ m h)
+
+/-- And none of the members that do not come through a using-declarator. -/
+theorem onceEach_none : ∀ (seen : List EventId) (l : List Member), (∀ m ∈ l, m.viaUsing = false) →
+    onceEach seen l = l := by
+  intro seen l
+  induction l generalizing seen with
+  | nil => intro; rfl
+  | cons x xs ih =>
+    intro h
+    have hx := h x (List.mem_cons_self ..)
+    unfold onceEach
+    simp only [hx, Bool.false_and, Bool.false_eq_true, ite_false]
+    rw [ih _ (fun m hm => h m (List.mem_cons_of_mem _ hm))]
+
+/-- A declaration a using-declarator names is kept, unless an earlier member gave it (`seen`). -/
+theorem onceEach_keeps : ∀ (seen : List EventId) (l : List Member) (m : Member), m ∈ l → m.viaUsing = true →
+    m.id ∈ seen ∨ ∃ m' ∈ onceEach seen l, m'.id = m.id ∧ m'.viaUsing = true := by
+  intro seen l
+  induction l generalizing seen with
+  | nil => intro m hm; simp at hm
+  | cons x xs ih =>
+    intro m hm hu
+    by_cases hc : (x.viaUsing && seen.contains x.id) = true
+    · have he : onceEach seen (x :: xs) = onceEach seen xs := by simp only [onceEach, hc, ite_true]
+      rw [he]
+      rcases List.mem_cons.mp hm with hx | hx
+      · subst hx
+        exact Or.inl (List.elem_iff.mp (Bool.and_eq_true _ _ |>.mp hc).2)
+      · exact ih seen m hx hu
+    · have he : onceEach seen (x :: xs) = x :: onceEach (if x.viaUsing then x.id :: seen else seen) xs := by
+        simp only [onceEach, hc, Bool.false_eq_true, ite_false]
+      rw [he]
+      rcases List.mem_cons.mp hm with hx | hx
+      · subst hx
+        exact Or.inr ⟨m, List.mem_cons_self .., rfl, hu⟩
+      · rcases ih (if x.viaUsing then x.id :: seen else seen) m hx hu with hs | ⟨m', hm', hq, hv⟩
+        · by_cases hv : x.viaUsing = true
+          · simp only [hv, ↓reduceIte] at hs
+            rcases List.mem_cons.mp hs with hs | hs
+            · exact Or.inr ⟨x, List.mem_cons_self .., hs.symm, hv⟩
+            · exact Or.inl hs
+          · simp only [hv, Bool.false_eq_true, ↓reduceIte] at hs
+            exact Or.inl hs
+        · exact Or.inr ⟨m', List.mem_cons_of_mem _ hm', hq, hv⟩
+
 /-- The members a class search finds in a log without member using-declarators are its `member` events,
 as before S27. -/
 theorem membersOf_none (evs : Log) (h : NoMemberUsing evs) :
@@ -178,6 +237,15 @@ theorem membersOf_none (evs : Log) (h : NoMemberUsing evs) :
       | .member _ a n k => some { name := n, kind := k, access := a, id := p.1 }
       | _ => none := by
   unfold membersOf
+  rw [onceEach_none]
+  rotate_left
+  · intro m hm
+    obtain ⟨p, hp, he⟩ := List.mem_filterMap.mp hm
+    revert he
+    cases hq : p.2 with
+    | member c a n k => simp only [Option.some.injEq]; intro he; rw [← he]
+    | memberUsing c a n k t => exact absurd hq (h p hp c a n k t)
+    | _ => simp
   induction evs with
   | nil => rfl
   | cons p ps ih =>
@@ -237,22 +305,28 @@ theorem readOwnSet_none (s : Read → Log) (x : ClassId) (n : String) (t : Bool)
     obtain ⟨-, -, rfl, -⟩ := ho
     exact homeOf_none x _ hw
 
-/-- A member using-declarator's event contributes, as a member, the declaration it names, with the
-access of its member-declaration, and marked as coming through a using-declarator
-([basic.lookup.general]/3: the search replaces it; [class.access.general]/4). -/
+/-- A member using-declarator's event contributes, as a member, the declaration it names, marked as coming
+through a using-declarator ([basic.lookup.general]/3: the search replaces it; [class.access.general]/4),
+once however many using-declarators name it (S32: `onceEach`; with the access of the latest). -/
 theorem membersOf_using (evs : Log) (p : EventId × Event) (hp : p ∈ evs) (c : ClassId) (a : Access) (n : String)
     (k : Lookup.Kind) (t : EventId) (he : p.2 = .memberUsing c a n k t) :
-    { name := n, kind := k, access := a, id := t, viaUsing := true } ∈ membersOf evs := by
+    ∃ m ∈ membersOf evs, m.id = t ∧ m.viaUsing = true := by
   unfold membersOf
-  apply List.mem_filterMap.mpr
-  exact ⟨p, hp, by rw [he]⟩
+  have hm : ({ name := n, kind := k, access := a, id := t, viaUsing := true } : Member) ∈
+      evs.filterMap (fun p => match p.2 with
+        | .member _ a n k => some { name := n, kind := k, access := a, id := p.1 }
+        | .memberUsing _ a n k t => some { name := n, kind := k, access := a, id := t, viaUsing := true }
+        | _ => none) := List.mem_filterMap.mpr ⟨p, hp, by rw [he]⟩
+  rcases onceEach_keeps [] _ _ hm rfl with h | h
+  · simp at h
+  · exact h
 
 /-- Every member that comes through a using-declarator is the declaration a member using-declarator
 event names, never that event itself. -/
 theorem membersOf_using_only (evs : Log) (m : Member) (hm : m ∈ membersOf evs) (hu : m.viaUsing = true) :
     ∃ p ∈ evs, ∃ c, p.2 = .memberUsing c m.access m.name m.kind m.id := by
   unfold membersOf at hm
-  obtain ⟨p, hp, he⟩ := List.mem_filterMap.mp hm
+  obtain ⟨p, hp, he⟩ := List.mem_filterMap.mp (onceEach_sub _ _ m hm)
   revert he
   cases hq : p.2 with
   | member c a n k =>
@@ -349,5 +423,59 @@ latest member, S30's. -/
 theorem memberOf_same (evs : Log) (h : LookupProps.OneKind (membersOf evs)) : memberOf evs = (membersOf evs).head? := by
   unfold memberOf
   rw [LookupProps.keptMembers_same _ h]
+
+/-! ### [namespace.udecl]/8 after /11's hiding (S32) -/
+
+/-- The check rejects nothing when no two using-declarators of the class name one declaration and none
+names one of `seen`. -/
+theorem checkUsingDuplicates_disjoint (env : Elab.Env) (d : ClassDef) :
+    ∀ (us : List MemberUsing) (seen : List Nat), (∀ u ∈ us, ∀ i ∈ u.named, i ∉ seen) →
+      us.Pairwise (fun a b => ∀ i ∈ a.named, i ∉ b.named) → Elab.checkUsingDuplicates env d us seen = .ok () := by
+  intro us
+  induction us with
+  | nil => intro _ _ _; rfl
+  | cons u us ih =>
+    intro seen h hp
+    have hn : ((u.named.filter fun i => (env.methodOf i).isSome && !Elab.usingHidden env d i).any
+        fun i => seen.contains i) = false := by
+      rw [List.any_eq_false]
+      intro i hi hs
+      exact h u (List.mem_cons_self ..) i (List.mem_filter.mp hi).1 (List.elem_iff.mp hs)
+    unfold Elab.checkUsingDuplicates
+    simp only [hn, Bool.false_eq_true, ite_false]
+    apply ih
+    · intro u' hu' i hi hs
+      rcases List.mem_append.mp hs with hs | hs
+      · exact h u' (List.mem_cons_of_mem _ hu') i hi hs
+      · exact (List.rel_of_pairwise_cons hp hu') i (List.mem_filter.mp hs).1 hi
+    · exact hp.of_cons
+
+/-- A member function /11 hides is never reported: without the functions /11 hides from every
+using-declarator of the class, the check answers the same. -/
+theorem checkUsingDuplicates_hidden (env : Elab.Env) (d : ClassDef) :
+    ∀ (us : List MemberUsing) (seen : List Nat),
+      Elab.checkUsingDuplicates env d (us.map fun u => { u with named := u.named.filter (!Elab.usingHidden env d ·) }) seen =
+      Elab.checkUsingDuplicates env d us seen := by
+  intro us
+  induction us with
+  | nil => intro; rfl
+  | cons u us ih =>
+    intro seen
+    have hf : ((u.named.filter (!Elab.usingHidden env d ·)).filter fun i => (env.methodOf i).isSome && !Elab.usingHidden env d i) =
+        u.named.filter fun i => (env.methodOf i).isSome && !Elab.usingHidden env d i := by
+      rw [List.filter_filter]
+      apply List.filter_congr
+      intro i _
+      cases (env.methodOf i).isSome <;> cases Elab.usingHidden env d i <;> rfl
+    simp only [List.map_cons, Elab.checkUsingDuplicates, hf, ih]
+
+/-- So a program none of whose member functions named by two using-declarators of a class escapes /11's
+hiding passes the check: every one of them is hidden, and without them the sets are disjoint. -/
+theorem checkUsingDuplicates_all_hidden (env : Elab.Env) (d : ClassDef) (us : List MemberUsing)
+    (h : (us.map fun u => { u with named := u.named.filter (!Elab.usingHidden env d ·) }).Pairwise
+      (fun a b => ∀ i ∈ a.named, i ∉ b.named)) :
+    Elab.checkUsingDuplicates env d us [] = .ok () := by
+  rw [← checkUsingDuplicates_hidden]
+  exact checkUsingDuplicates_disjoint env d _ [] (fun _ _ _ _ h => by simp at h) h
 
 end MemberLookupProps

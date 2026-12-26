@@ -1189,6 +1189,22 @@ struct Machine {
     if (fresh) return initKnown([&] { return initItems(base, from, n, fresh, asBase); });
     return initItems(base, from, n, fresh, asBase);
   }
+  // The number of initializations of the item at `from + i` of the list from `from`, `n` long, run as one
+  // (fullItems in Machine.lean): one, or a full-expression of its own with its marks, TK::FullStart to the
+  // TK::FullEnd at its depth ([intro.execution]/5).
+  u32 itemLen(u32 from, u32 n, u32 i) const {
+    if (prog.exprs[prog.inits[from + i].e].kind != TK::FullStart) return 1;
+    u32 depth = 0;
+    for (u32 j = i + 1; j < n; j++) {
+      TK k = prog.exprs[prog.inits[from + j].e].kind;
+      if (k == TK::FullStart) depth++;
+      else if (k == TK::FullEnd) {
+        if (depth == 0) return j - i + 1;
+        depth--;
+      }
+    }
+    return n - i;
+  }
   bool initItems(const Loc& base, u32 from, u32 n, bool fresh, bool asBase) {
     for (u32 i = 0; i < n; i++) {
       const TInit in = prog.inits[from + i];
@@ -1196,7 +1212,16 @@ struct Machine {
       if (!extend(base, prog.paths.p + in.pathFrom, in.pathN, target)) return false;
       const TExpr& x = prog.exprs[in.e];
       bool good;
-      if (x.kind == TK::SetState) {
+      if (x.kind == TK::FullStart) {
+        // [intro.execution]/5: a full-expression of its own, which semantic analysis marked: its temporaries
+        // are destroyed at its end ([class.temporary]/4), before the next initialization
+        u32 len = itemLen(from, n, i);
+        u32 inner = len >= 2 && prog.exprs[prog.inits[from + i + len - 1].e].kind == TK::FullEnd ? len - 2 : len - 1;
+        good = full([&] { return initItems(base, from + i + 1, inner, false, asBase); });
+        i += len - 1;
+      } else if (x.kind == TK::FullEnd) {
+        return internal("the end of a full-expression that did not begin");
+      } else if (x.kind == TK::SetState) {
         // a step that records construction states: not an initialization of the subobject
         good = setStates(target, x);
       } else if (x.kind == TK::Done) {
@@ -2409,6 +2434,7 @@ struct Machine {
       case TK::Inherited: return internal("an inherited constructor outside its initialization");
       case TK::SetDynamic: case TK::SetState: return internal("a step of construction outside an initialization");
       case TK::Target: return internal("the initialization by a target constructor outside an initialization");
+      case TK::FullStart: case TK::FullEnd: return internal("the mark of a full-expression outside a list of initializations");
       // the assignment of a base class subobject by an implicitly-defined assignment operator, which
       // does not assign its virtual base class subobjects (TFun.vbody, policy VBaseAssign::Once)
       case TK::AsBase:
@@ -2726,9 +2752,12 @@ struct Machine {
           Loc o = *obj;
           // [class.base.init]/7, /15: the virtual base class subobjects first, by the constructor of the most
           // derived object only; a delegating constructor's target runs as it does
-          for (u32 i = 0; complete && i < f->vinitN && g; i++) g = full([&] { return initList(o, f->vinitFrom + i, 1, false); });
+          // an item is one initialization, or a full-expression of its own (itemLen)
+          for (u32 i = 0; complete && i < f->vinitN && g; i += itemLen(f->vinitFrom, f->vinitN, i))
+            g = full([&] { return initList(o, f->vinitFrom + i, itemLen(f->vinitFrom, f->vinitN, i), false); });
           bool asBase = f->delegates && !complete;
-          for (u32 i = 0; i < f->initN && g; i++) g = full([&] { return initList(o, f->initFrom + i, 1, false, asBase); });
+          for (u32 i = 0; i < f->initN && g; i += itemLen(f->initFrom, f->initN, i))
+            g = full([&] { return initList(o, f->initFrom + i, itemLen(f->initFrom, f->initN, i), false, asBase); });
           if (!g) return false;
         }
         // an implicit assignment's virtual base class subobjects, for the object assigned only (TFun.vbody)

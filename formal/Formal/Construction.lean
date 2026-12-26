@@ -20,7 +20,12 @@ and the order of a plan of destruction's states.
   decided at its closing brace without the arguments; `inheritInto_params_first`, the parameters'
   initializations come first, before any part of the object (/1: a single function call);
   `inherit_omitted`, as a base class subobject whose constructor's base class subobject is within a virtual
-  base class subobject, no argument is evaluated (/1, the invocation omitted). -/
+  base class subobject, no argument is evaluated (/1, the invocation omitted).
+- (S32) Default member initializers as full-expressions of their own ([intro.execution]/5): the marks are only
+  inserted (`unmarkFull_fullExpr`, `fullExpr_sublist`, `unmarkFull_fullSteps`: without them the lists, those of
+  user-provided constructors included, are S31's), only around a default member initializer a constructor uses
+  and not aggregate initialization (`memberDefault_dmi`), and the machine runs what they enclose as one item
+  (`splitFull_unmarked`, `fullItems_fullExpr`). -/
 namespace Cxx.Elab.ConstructionProps
 
 /-- The states a list of initializations records for the object at `path` itself. -/
@@ -320,5 +325,75 @@ theorem inherit_complete (fuel : Nat) (c : Cxx.Eval.Ctx) (d : Lookup.ClassId) (f
     (om : Bool) (full sub : List (List Nat × TExpr)) (loc : Cxx.Eval.Loc) :
     Cxx.Eval.evalInto (fuel + 1) c (.inherit d f args o om full sub) loc = Cxx.Eval.inheritInto fuel c f args o full loc := by
   simp [Cxx.Eval.evalInto]
+
+/-! ### Default member initializers as full-expressions of their own (S32, [intro.execution]/5) -/
+
+/-- An entry that is not a mark of a full-expression. -/
+def Unmarked (x : List Nat × TExpr) : Prop := (match x.2 with | .fullStart | .fullEnd => false | _ => true) = true
+
+/-- The marks are only inserted: without them a full-expression's list is its initializations. -/
+theorem unmarkFull_fullExpr (path : List Nat) (l : List (List Nat × TExpr)) :
+    unmarkFull (fullExpr path l) = unmarkFull l := by
+  simp [unmarkFull, fullExpr, List.filter_append]
+
+theorem fullExpr_sublist (path : List Nat) (l : List (List Nat × TExpr)) : l.Sublist (fullExpr path l) := by
+  unfold fullExpr
+  exact List.Sublist.cons _ (List.sublist_append_left _ _)
+
+/-- A mem-initializer's steps are marked or not, never changed. -/
+theorem unmarkFull_fullSteps (path : List Nat) (l : List (List Nat × TExpr)) :
+    unmarkFull (fullSteps path l) = unmarkFull l := by
+  unfold fullSteps
+  split
+  · rfl
+  · rfl
+  · exact unmarkFull_fullExpr path l
+
+/-- A list without marks is its own unmarked list. -/
+theorem unmarkFull_unmarked (l : List (List Nat × TExpr)) (h : ∀ x ∈ l, Unmarked x) : unmarkFull l = l := by
+  unfold unmarkFull
+  rw [List.filter_eq_self]
+  intro x hx
+  exact h x hx
+
+/-- The marks are only around default member initializers: a member initialized from its default member
+initializer is marked as a full-expression of its own exactly when a constructor initializes it, not
+aggregate initialization (`copyList`, [dcl.init.aggr]/6), and without the marks it is the initializer's list
+rebased as before S32. -/
+theorem memberDefault_dmi (env : Env) (fuel : Nat) (ci : ClassInfo) (path : List Nat) (k : Nat) (copyList : Bool)
+    (m : MemberInfo) (inits : List (List Nat × TExpr)) (hm : ci.members[k]? = some m) (hv : m.virt = false)
+    (ht : m.dmiTemp = false) (hi : m.hasInit = true) (hd : m.dmi = some inits) :
+    dmiInits.memberDefault env fuel ci path k copyList =
+      let one := inits.map fun (q, e) => (path ++ [k] ++ q, match e with
+        | .inThis p x => .inThis (path ++ [k] ++ p) x
+        | .fullStart => .fullStart
+        | .fullEnd => .fullEnd
+        | x => .inThis path x)
+      .ok (if copyList then one else fullExpr path one) := by
+  rw [dmiInits.memberDefault]
+  simp [hm, hv, ht, hi, hd]
+  rfl
+
+/-- The machine runs what the marks enclose as the full-expression: the initializations up to the end
+mark, the rest after it (`Eval.splitFull`), when no full-expression is nested in them. -/
+theorem splitFull_unmarked (p : List Nat) (r : List (List Nat × TExpr)) :
+    ∀ (l : List (List Nat × TExpr)), (∀ x ∈ l, Unmarked x) → Cxx.Eval.splitFull 0 (l ++ (p, .fullEnd) :: r) = (l, r) := by
+  intro l
+  induction l with
+  | nil => intro; simp [Cxx.Eval.splitFull]
+  | cons x xs ih =>
+    intro h
+    have hx := h x (List.mem_cons_self ..)
+    have ih := ih (fun y hy => h y (List.mem_cons_of_mem _ hy))
+    obtain ⟨q, e⟩ := x
+    unfold Unmarked at hx
+    cases e <;> simp_all [Cxx.Eval.splitFull]
+
+/-- And one item of the list it runs as one (`Eval.fullItems`). -/
+theorem fullItems_fullExpr (fuel : Nat) (p : List Nat) (l r : List (List Nat × TExpr)) (h : ∀ x ∈ l, Unmarked x) :
+    Cxx.Eval.fullItems (fuel + 1) (fullExpr p l ++ r) = fullExpr p l :: Cxx.Eval.fullItems fuel r := by
+  have hs := splitFull_unmarked p r l h
+  simp only [fullExpr, List.cons_append, List.append_assoc]
+  simp only [Cxx.Eval.fullItems, List.nil_append, hs, List.cons_append]
 
 end Cxx.Elab.ConstructionProps

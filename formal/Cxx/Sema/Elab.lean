@@ -312,6 +312,22 @@ inductive TExpr where
   of class `cls` initialized by that constructor, with this ID, on its parameters, already initialized
   ([class.inhctor.init]/1: no second copy). As the constructor of a base class subobject under `.asBase`. -/
   | inherited : ClassId → Lookup.FunId → TExpr
+  /-- In a list of initializations: the start of a full-expression of its own ([intro.execution]/5), which
+  the next `fullEnd` at the same depth ends; the initializations between them are its, and the temporaries
+  they create are destroyed at its end ([class.temporary]/4), also when an exception leaves it. Semantic
+  analysis writes the two around the initialization of a member by its default member initializer that a
+  constructor performs, an implicitly defined or defaulted one performed in place (`dmiInits.members`), an
+  inherited constructor's plan (`inheritInits`) or a user-provided one's list (`ctorInitsOf`): the
+  default member initializer is "an expression that is not a subexpression of another expression and that
+  is not otherwise part of a full-expression", lexically outside the full-expression that invokes the
+  constructor; and around a mem-initializer whose initialization has several steps ("an init-declarator
+  ... or a mem-initializer, including the constituent expressions of the initializer"; [class.base.init]/7,
+  note), whose single steps the constructor runs each as one. Not around one that aggregate initialization
+  uses, which is part of the enclosing full-expression (/5: "including evaluating default member
+  initializers of an aggregate"; [dcl.init.aggr]/6). Not an initialization of the subobject at its path. -/
+  | fullStart : TExpr
+  /-- In a list of initializations: the end of the full-expression the matching `fullStart` began. -/
+  | fullEnd : TExpr
 
 mutual
 inductive TStmt where
@@ -1911,6 +1927,24 @@ def wholeInit (path : List Nat) : List (List Nat × TExpr) → Option TExpr
   | [(p, e)] => if p == path && !(match e with | .setDynamic .. => true | _ => false) then some e else none
   | _ => none
 
+/-- The initializations `inits` as one full-expression of their own (`TExpr.fullStart`, `TExpr.fullEnd`),
+marked at the path of the object whose list they are part of. -/
+def fullExpr (path : List Nat) (inits : List (List Nat × TExpr)) : List (List Nat × TExpr) :=
+  (path, .fullStart) :: inits ++ [(path, .fullEnd)]
+
+/-- The initializations of a mem-initializer, a full-expression ([intro.execution]/5): marked as one when
+they are several steps, which a constructor would run each as one (`fullExpr`). -/
+def fullSteps (path : List Nat) (inits : List (List Nat × TExpr)) : List (List Nat × TExpr) :=
+  match inits with
+  | [] | [_] => inits
+  | _ => fullExpr path inits
+
+/-- A list of initializations without the marks of full-expressions (`fullExpr`): what it was before S32. -/
+def unmarkFull (inits : List (List Nat × TExpr)) : List (List Nat × TExpr) :=
+  inits.filter fun (_, e) => match e with
+    | .fullStart | .fullEnd => false
+    | _ => true
+
 /-- The initializations the default member initializers make in default-initializing the
 subobject at `path` (of type `ty`) of an object, in declaration order: those of its members
 and, for members without one, of their own subobjects ([class.base.init]/9,
@@ -2006,10 +2040,15 @@ where
         | none => err env s!"the default member initializer of '{m.name}' is used before the end of its class"
         | some inits =>
           let mp := path ++ [k]
-          pure (inits.map fun (q, e) =>
+          let one := inits.map fun (q, e) =>
             (mp ++ q, match e with
               | .inThis p x => .inThis (mp ++ p) x
-              | x => .inThis path x))
+              | .fullStart => .fullStart
+              | .fullEnd => .fullEnd
+              | x => .inThis path x)
+          -- [intro.execution]/5: used by a constructor, a full-expression of its own; by aggregate
+          -- initialization (`copyList`), part of the enclosing one
+          pure (if copyList then one else fullExpr path one)
       else dmiInits env fuel m.ty (path ++ [k]) copyList m.base
 
 /-- Without the line of an error's message. -/
@@ -5111,6 +5150,8 @@ def constInit (t : Target) (L : Layouts) (consts : Consts) : Nat → TExpr → B
     -- the construction states are part of it too (MODEL.md 9.1), and what is known to be initialized
     -- ([except.ctor]/3)
     | .setState .. | .done .. => true
+    -- the marks of full-expressions of its own ([intro.execution]/5)
+    | .fullStart | .fullEnd => true
     | .addr x | .decay x => constAddr fuel x
     | .build _ inits => inits.all (constInit t L consts fuel ·.2)
     | .inThis _ x => constInit t L consts fuel x
@@ -5300,6 +5341,28 @@ def methodKey (cls : ClassId) (m : MethodDef) : Lookup.Fun :=
   if m.ctor then .ctor cls (m.params.map (·.ty))
   else if m.dtor then .dtor cls
   else .method cls m.name (m.params.map (·.ty)) m.const m.refQual m.static false
+
+/-- [namespace.udecl]/11: whether the base member function of the event `i` is left out of the set every
+using-declarator of the class of definition `d` names, at its closing brace: considered as a member of the
+class, it corresponds to a member function the class declares ([basic.scope.scope]/3, /4). -/
+def usingHidden (env : Env) (d : ClassDef) (i : Nat) : Bool :=
+  match env.methodOf i with
+  | some (_, b) => d.methods.any fun m => !m.ctor && !m.dtor &&
+      (methodKey d.id m).same (.method d.id b.name b.params b.const b.refQual b.static false)
+  | none => false
+
+/-- [namespace.udecl]/8 for member functions, at the class's closing brace, after /11's hiding (S32): "If a
+declaration is named by two using-declarators that inhabit the same class scope, the program is
+ill-formed". A base member function the class's own hides (`usingHidden`) is named by neither, so two
+using-declarators that would name it do not make the program ill-formed; any other named by two does, at
+the second (`seen`: the member functions the earlier ones name). Other declarations the parser checks
+(`State.memberFns`), `operator=` `checkAssignUsings`. -/
+def checkUsingDuplicates (env : Env) (d : ClassDef) : List MemberUsing → List Nat → Except Err Unit
+  | [], _ => pure ()
+  | u :: us, seen =>
+    let fns := u.named.filter fun i => (env.methodOf i).isSome && !usingHidden env d i
+    if fns.any seen.contains then err { env with line := u.line } (Lookup.memberUsingDuplicate u.name)
+    else checkUsingDuplicates env d us (seen ++ fns)
 
 /-- [class.virtual]/2: a member function `m` that corresponds to a virtual function `v` of a base class
 ([basic.scope.scope]/4) overrides it, whether or not `v` is visible (/3); [I] the object parameters,
@@ -5554,15 +5617,13 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
     if (env.cls? b).isNone then return ← err env "the base class is incomplete here"
   -- its member using-declarators ([namespace.udecl]/3): what only semantic analysis tells of the
   -- declarations each names
+  -- /8 for the member functions they name, after /11's hiding
+  checkUsingDuplicates env d d.usings []
   for u in d.usings do
     let uenv := { env with line := u.line }
     -- /14: every declaration it names is accessible at its point; /11: it does not name the base member
     -- functions that, considered as members of the class, correspond to a function the class declares
-    let hidden (i : Nat) : Bool := match env.methodOf i with
-      | some (_, b) => d.methods.any fun m => !m.ctor && !m.dtor &&
-          (methodKey d.id m).same (.method d.id b.name b.params b.const b.refQual b.static false)
-      | none => false
-    if u.inaccessible.any (!hidden ·) then return ← err uenv (Lookup.usingInaccessibleMessage u.name)
+    if u.inaccessible.any (!usingHidden env d ·) then return ← err uenv (Lookup.usingInaccessibleMessage u.name)
     if env.ambiguousRef u.found then return ← err uenv (ambiguousRefMessage u.name)
     -- /3: through a nested-name-specifier that names no base class, only enumerators
     if !u.base && u.named.any (fun i => ((env.entity i).bind (·.enumerator)).isNone) then
@@ -6586,7 +6647,8 @@ def ctorInitsOf (env : Env) (ci : ClassInfo) (mis : List MemInit) : Except Err (
           | some um => pure um.ty
           | none => err env "internal: the member of the anonymous union"
         | _, _ => pure m.ty
-      memberInit { env with line := mi.line, subobject := sub } path ty mi.init mi.paren m.base
+      -- [intro.execution]/5: the mem-initializer is a full-expression; with several steps, marked as one
+      fullSteps [] <$> memberInit { env with line := mi.line, subobject := sub } path ty mi.init mi.paren m.base
     | none =>
       -- /9: a variant member of a union, or an anonymous union member of it, is initialized from a
       -- default member initializer only if no variant member of the union is designated; otherwise
@@ -6618,7 +6680,7 @@ def ctorInitsOf (env : Env) (ci : ClassInfo) (mis : List MemInit) : Except Err (
     let senv : Env := { env with subobject := some (v, ci.id) }
     let path := ci.vbasePath v
     (· ++ env.doneAt path (.classT v) false) <$> match mis.find? (target · == some (.inr v)) with
-    | some mi => memberInit { senv with line := mi.line } path (.classT v) mi.init mi.paren true
+    | some mi => fullSteps [] <$> memberInit { senv with line := mi.line } path (.classT v) mi.init mi.paren true
     | none => if abstract then pure [] else dmiInits senv 1000 (.classT v) path false true
   let vparts := if abstract then [] else vparts
   let vinits := if ci.layout.dynamic && !ci.vinit.isEmpty then

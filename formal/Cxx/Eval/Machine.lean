@@ -1132,6 +1132,27 @@ def terminateAt {α : Type} (g : Nat) (r : Except Stop α) : M α :=
     else throw (.thrown a u)
   | .error e => throw e
 
+/-- The initializations of a list up to the `TExpr.fullEnd` that ends the full-expression a `TExpr.fullStart`
+before them began (at depth `d` of the full-expressions begun since), and those after it. -/
+def splitFull : Nat → List (List Nat × TExpr) → List (List Nat × TExpr) × List (List Nat × TExpr)
+  | _, [] => ([], [])
+  | d, x :: xs =>
+    match x.2, d with
+    | .fullEnd, 0 => ([], xs)
+    | .fullEnd, d + 1 => let (a, b) := splitFull d xs; (x :: a, b)
+    | .fullStart, d => let (a, b) := splitFull (d + 1) xs; (x :: a, b)
+    | _, d => let (a, b) := splitFull d xs; (x :: a, b)
+
+/-- The items of a list of initializations, each run as one: an initialization, or a full-expression of its
+own with its marks (`TExpr.fullStart` to its `TExpr.fullEnd`, [intro.execution]/5). -/
+def fullItems : Nat → List (List Nat × TExpr) → List (List (List Nat × TExpr))
+  | 0, l => [l]
+  | _ + 1, [] => []
+  | fuel + 1, x :: xs =>
+    match x.2 with
+    | .fullStart => let (a, b) := splitFull 0 xs; (x :: a ++ [(x.1, .fullEnd)]) :: fullItems fuel b
+    | _ => [x] :: fullItems fuel xs
+
 /-- [except.ctor]/3: the subobject at `l`, of type `ty`, of the object the innermost list of
 initializations in progress initializes, is known to be initialized and its initialization complete
 (`TExpr.done`); those within it are destroyed with it, by its destruction. -/
@@ -1685,6 +1706,7 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
       | t => pure (zeroOf t)
     | .inThis .. => stop (.internal "a default member initializer outside an initialization")
     | .setDynamic .. | .setState .. | .done .. => stop (.internal "a step of construction outside an initialization")
+    | .fullStart | .fullEnd => stop (.internal "the mark of a full-expression outside a list of initializations")
     | .target .. => stop (.internal "the initialization by a target constructor outside an initialization")
     | .inherited .. => stop (.internal "an inherited constructor outside its initialization")
     -- the assignment of a base class subobject by an implicitly-defined assignment operator, which
@@ -1814,6 +1836,13 @@ def initList (fuel : Nat) (c : Ctx) (loc : Loc) : List (List Nat × TExpr) → M
         -- whose member it initializes
         let self ← addrOf (← subLoc loc p)
         initSub fuel { c with this := .ptr self } target x
+      -- [intro.execution]/5: a full-expression of its own, which semantic analysis marked: its temporaries
+      -- are destroyed at its end ([class.temporary]/4), before the next initialization
+      | .fullStart => do
+        let (seg, after) := splitFull 0 rest
+        fullExprD fuel c (initList fuel c loc seg)
+        return ← initList fuel c loc after
+      | .fullEnd => stop (.internal "the end of a full-expression that did not begin")
       | _ => initSub fuel c target e
       initList fuel c loc rest
 
@@ -2007,9 +2036,11 @@ def call (fuel : Nat) (c : Ctx) (f : TFun) (params : List Nat) (this : Val) (res
         | some o => do
           -- [class.base.init]/7, /15: the virtual base class subobjects first, by the constructor of the
           -- most derived object only; a delegating constructor's target runs as it does
-          if complete then f.vinits.forM fun i => fullExprD fuel c' (initList fuel c' o [i])
-          let inits := if f.delegates && !complete then f.inits.map fun (p, e) => (p, TExpr.asBase e) else f.inits
-          inits.forM fun i => fullExprD fuel c' (initList fuel c' o [i])
+          if complete then (fullItems 1000000 f.vinits).forM fun i => fullExprD fuel c' (initList fuel c' o i)
+          let inits := if f.delegates && !complete then f.inits.map fun (p, e) => (p, match e with
+              | .fullStart | .fullEnd => e
+              | e => TExpr.asBase e) else f.inits
+          (fullItems 1000000 inits).forM fun i => fullExprD fuel c' (initList fuel c' o i)
         | none => pure ()
         -- an implicit assignment's virtual base class subobjects, for the object assigned only
         -- (`TFun.vbody`)
@@ -2060,12 +2091,10 @@ def initItems (fuel : Nat) (c : Ctx) (a : Nat) (inits : List (List Nat × TExpr)
   match fuel with
   | 0 => stop (.limit "evaluation nested too deeply")
   | fuel + 1 =>
-    match inits with
-    | [] => pure ()
-    | (path, e) :: rest => do
-      initList fuel c { alloc := a, path := [] } [(path, e)]
+    -- an item is one initialization, or a full-expression of its own (`fullItems`)
+    (fullItems 1000000 inits).forM fun item => do
+      initList fuel c { alloc := a, path := [] } item
       modify fun s => { s with reads := [], writes := [] }
-      initItems fuel c a rest
 
 /-- An initialization of an object by a list: the subobjects it records as known to be initialized are
 destroyed, the last completed first, when an exception terminates it ([except.ctor]/3; the

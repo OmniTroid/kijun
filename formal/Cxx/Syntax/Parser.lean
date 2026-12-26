@@ -502,8 +502,10 @@ where
       -- the class's own members of the name, and the declarations its earlier using-declarators name
       let prior := classify { st := st, lookup := .innermost } m
       let own := prior.decls.map (·, prior.kind)
-      -- [namespace.udecl]/8: a declaration named by two using-declarators of the class scope
-      if named.any fun (i, _) => prior.via.any (·.1 == i) then fail ts' (Lookup.memberUsingDuplicate m) else
+      -- [namespace.udecl]/8: a declaration named by two using-declarators of the class scope; for a member
+      -- function semantic analysis decides it at the closing brace, after /11's hiding (`checkUsingDuplicates`)
+      if named.any fun (i, _) => !st.memberFns.contains i && prior.via.any (·.1 == i) then
+        fail ts' (Lookup.memberUsingDuplicate m) else
       -- [namespace.udecl]/10, by the kinds (semantic analysis compares the declarations that are neither
       -- types nor namespaces)
       if named.any fun (_, k) => own.any fun (_, k') => kindsConflict k k' == some true then
@@ -1666,7 +1668,8 @@ def memberDeclarators (st : State) (cid : Lookup.ClassId) (fuel : Nat) (c : Bool
                              deleted := del, defaulted := dft, static := stc, refQual := rq, id := some st.len,
                              virt := virt, pure := isPure, override := ovr, final := fin,
                              place := (out.data.length, out.nested.length) }
-      let st := st.declareMember cid acc n .nonType
+      -- a member function's event, for [namespace.udecl]/8 (`State.memberFns`)
+      let st := { st.declareMember cid acc n .nonType with memberFns := ⟨st.len⟩ :: st.memberFns }
       if isPunct "{" ts then
         -- function-definition: a member-declaration of its own ([class.mem.general]/1)
         if !first then fail ts "a function definition cannot follow other declarators"
