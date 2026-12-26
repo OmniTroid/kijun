@@ -173,6 +173,22 @@ def View.memberAs (v : View) (decl : ClassId) (acc : Access) : Nat → ClassId �
     if x == decl then some acc
     else best ((v.bases x).map fun (b, spec) => inherit (v.memberAs decl acc fuel b) spec)
 
+/-- The access of an invented public member of the base class subobject reached from class `d` by the
+path of base-specifiers `p`, as a member of `d` ([class.access.base]/1, through each base-specifier):
+`some .pub` when every base-specifier on the path is public; `none` where it is not accessible. -/
+def View.pathAccess (v : View) : ClassId → List Nat → Option Access
+  | _, [] => some .pub
+  | d, k :: p => match (v.bases d)[k]? with
+    | some (b, spec) => inherit (v.pathAccess b p) spec
+    | none => none
+
+/-- The access of the base class subobject `s` of an object of class `d`: that of the path of
+base-specifiers to it that gives most access ([class.paths]/1), a virtual base class subobject being
+reached by every path to its virtual base class ([class.mi]/6; MODEL.md 14 [I]). `s` is a public base
+class subobject of `d` ([expr.dynamic.cast]/9) when it is `some .pub`. -/
+def View.subAccess (v : View) (d : ClassId) (s : Sub) : Option Access :=
+  best (((v.paths 1000 d (v.classOf d s)).filter (v.subOf d · == s)).map (v.pathAccess d))
+
 /-- The proper base classes of `n` derived from `b`: the classes `S` of /4's last condition. -/
 def View.between (v : View) (n b : ClassId) : List ClassId :=
   ((v.closure n).drop 1).filter fun s => s != b && v.derived s b

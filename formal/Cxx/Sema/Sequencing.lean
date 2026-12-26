@@ -87,6 +87,7 @@ def expr (o : Seq) : Nat → TExpr → TExpr
     | .base c k a => .base c k (go a)
     | .upcast c n a => .upcast c n (go a)
     | .downcast c n a => .downcast c n (go a)
+    | .dynCast c t a => .dynCast c t (go a)
     | .memPtrConv c n a => .memPtrConv c n (go a)
     | .memPtrCast c n a => .memPtrCast c n (go a)
     | .asBase a => .asBase (go a)

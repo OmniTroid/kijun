@@ -3,6 +3,7 @@ import Cxx.Sema.Lookup
 import Cxx.Sema.Entities
 import Cxx.Sema.Overload
 import Cxx.Sema.MemPtr
+import Cxx.Sema.DynCast
 import Cxx.Dialect
 import Cxx.Policy
 /-! Semantic analysis of the subset: name lookup, types, value categories and the
@@ -245,6 +246,12 @@ inductive TExpr where
   to `cls`: to the object of class `cls` of which it points to the base class subobject at `p`, the
   null pointer value to the null pointer value ([expr.static.cast]/10). -/
   | downcast : ClassId → List Nat → TExpr → TExpr
+  /-- `dynamic_cast` of a pointer to the polymorphic class `cls` to a pointer to class `c` (`some c`) or
+  to cv void (`none`) by the run-time check ([expr.dynamic.cast]/6 to /10): the null pointer value to the
+  null pointer value; otherwise, by the record of the dynamic type of the object pointed to and the
+  program's tables of the polymorphic classes (`Program.dynClasses`, `DynCast.cast`), the most derived
+  object for `void`, else the result of the check or the null pointer value. -/
+  | dynCast : ClassId → Option ClassId → TExpr → TExpr
   /-- [conv.mem]/2: a pointer to member of a base class of class `cls`, at the path of base-specifiers
   `p` from it (the unique one, not through a virtual base class), converted to a pointer to member of
   `cls` (`MemPtr.toDerived`); the null member pointer value to the null member pointer value. -/
@@ -416,6 +423,10 @@ structure Program where
   dtors : List DtorPlan := []
   /-- The polymorphic classes, with the final overriders in each ([class.virtual]/2). -/
   vtables : List VTable := []
+  /-- The polymorphic classes, each with its base class subobjects, their classes, canonical paths and
+  whether each is public, for the run-time check of `dynamic_cast` ([expr.dynamic.cast]/9,
+  `DynCast.cast`). -/
+  dynClasses : List DynCast.DynClass := []
   /-- The classes with a constructor that is not trivial ([class.default.ctor]/3, [class.copy.ctor]/11;
   [class.cdtor]/1: "an object with a non-trivial constructor"), for the machine's messages. -/
   nontrivialCtors : List ClassId := []
@@ -1947,6 +1958,46 @@ def convertStd (env : Env) (to : Ty) (r : R) : Except Err TExpr :=
   | _, _ => err env s!"cannot convert {r'.ty.describe} to {to.describe}"
 
 
+/-- Whether class `id` is polymorphic ([class.virtual]/1: it declares or inherits a virtual function),
+which its table of final overriders says. -/
+def Env.polymorphic (env : Env) (id : ClassId) : Bool := ((env.cls? id).map (!·.virtuals.isEmpty)).getD false
+
+/-- `dynamic_cast<T>(v)` for a pointer type `T` ([expr.dynamic.cast]), `v` analyzed as `r`: `T` is a
+pointer to a complete class type or to cv void (/1); `v`, converted to a prvalue ([basic.lval]/6), a
+pointer to a complete class type (/2); the cast does not cast away constness (/1, [expr.const.cast]/6).
+To the same class (/3) or to a base class (/4: "equivalent to `B* bp = dp;`"), the implicit conversion
+([conv.qual], [conv.ptr]/3), ill-formed for an ambiguous or an inaccessible base class; otherwise the
+operand's class is polymorphic (/5) and the run-time check is the machine's (`TExpr.dynCast`, /6 to /10). -/
+def dynCast (env : Env) (to : Ty) (r : R) : Except Err R :=
+  let pr := rvalue r
+  let badT : Except Err R :=
+    err env "the type of a dynamic_cast is not a pointer or reference to a complete class type or a pointer to cv void ([expr.dynamic.cast]/1)"
+  let badV : Except Err R :=
+    err env "the operand of a dynamic_cast to a pointer type is not a prvalue of a pointer to a complete class type ([expr.dynamic.cast]/2)"
+  let notPoly : Except Err R :=
+    err env "the operand of a dynamic_cast is not a pointer to a polymorphic class ([expr.dynamic.cast]/5)"
+  match to with
+  | .ptr tc tt =>
+    if !(match tt with
+        | .classT _ => env.complete tt
+        | .basic .void => true
+        | _ => false) then badT
+    else match pr.ty with
+      | .ptr fc (.classT d) =>
+        if !env.complete (.classT d) then badV
+        else if fc && !tc then err env "a dynamic_cast cannot cast away constness ([expr.dynamic.cast]/1)"
+        else match tt with
+          | .classT c =>
+            -- /3, /4: the implicit conversion of `B* bp = dp;`
+            if c == d || (env.baseSteps (.classT d) tt).isSome then do
+              let e ← convertStd env to r
+              pure { e := e, ty := to, cat := .prvalue }
+            else if !env.polymorphic d then notPoly
+            else pure { e := .dynCast d (some c) pr.e, ty := to, cat := .prvalue }
+          | _ => if !env.polymorphic d then notPoly else pure { e := .dynCast d none pr.e, ty := to, cat := .prvalue }
+      | _ => badV
+  | _ => badT
+
 /-- [dcl.array]/1: an array bound is greater than zero. [dcl.ref]/5: no references to
 
 references, arrays of references or pointers to references; /1: no reference to void. -/
@@ -3395,6 +3446,11 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
             | .ref c t => pure { e := .deref (.call sig.fn vs .unset), ty := t, cat := .lvalue, const := c }
             | _ => pure { e := .call sig.fn vs .unset, ty := sig.ret, cat := .prvalue }
       | _ => err env "a call of something other than a named function is not in the reference yet"
+    -- [expr.dynamic.cast]: to a reference type it throws on failure (/10), which needs exceptions
+    | .cast .dynamic _ (.ref ..) _ => err env "a dynamic_cast to a reference type is not in the reference yet"
+    | .cast .dynamic _ to a => do
+      checkTy env to
+      dynCast env to (← elabExpr fuel env a)
     | .cast kind _ to a => do
       checkTy env to
       -- [basic.lval]/9: the result of a cast to a class type is a prvalue of it
@@ -6157,7 +6213,7 @@ def _root_.Cxx.TExpr.kids : TExpr → List TExpr
   | .load _ a | .decay a | .intConv _ a | .ptrToBool a | .floatConv _ _ a | .fneg _ a | .neg _ a
   | .bitNot _ a | .logNot a | .deref a | .addr a | .enumConv _ _ a | .temp _ a | .member _ _ a
   | .fromVoid _ a | .inThis _ a | .activate _ a | .base _ _ a | .upcast _ _ a | .downcast _ _ a | .asBase a
-  | .target a | .memPtrConv _ _ a | .memPtrCast _ _ a => [a]
+  | .target a | .memPtrConv _ _ a | .memPtrCast _ _ a | .dynCast _ _ a => [a]
   | .farith _ _ a b _ | .fcmp _ _ a b _ | .arith _ _ a b _ | .shift _ _ a b | .cmp _ _ a b _ | .ptrAdd _ _ a b _
   | .index _ _ a b | .ptrDiff a b _ | .ptrCmp _ a b _ | .memPtrCmp _ _ a b _ | .logAnd a b | .logOr a b | .assign _ a b
   | .comma a b | .memAccess _ a b | .postIncr _ a b => [a, b]
@@ -6312,6 +6368,15 @@ def finish (env : Env) (prog : Program) : Except Err Program := do
         let vtables := (env.classes.filter (!·.virtuals.isEmpty)).map fun ci =>
           ({ cls := ci.id, entries := ci.virtuals.map fun v =>
               { fn := v.fn, sub := v.sub, final := v.over, this := v.this, pure := v.overPure, ret := v.retConv } } : VTable)
+        -- [expr.dynamic.cast]/9: the base class subobjects of each polymorphic class, each once, with its
+        -- class, its canonical path in a most derived object (through the index of a virtual base class
+        -- after the members, `ClassInfo.vbasePath`) and whether it is a public base class subobject, by
+        -- the path that gives most access ([class.paths]/1, `View.subAccess`; MODEL.md 14 [I])
+        let view := env.view
+        let dynClasses := (env.classes.filter (!·.virtuals.isEmpty)).map fun ci =>
+          ({ cls := ci.id, subs := ((view.closure ci.id).drop 1).flatMap fun b => (view.subs ci.id b).map fun sb =>
+              { sub := sb, cls := b, pub := view.subAccess ci.id sb == some .pub,
+                path := (match sb.virt with | some w => ci.vbasePath w | none => []) ++ sb.path } } : DynCast.DynClass)
         -- MODEL.md 9.1: an object with static storage duration that a constructor initializes
         -- dynamically, or an element of an array or a member of an aggregate that one does, has not begun
         -- its construction until then ([basic.life]/7, its note: before the dynamic initialization;
@@ -6324,7 +6389,8 @@ def finish (env : Env) (prog : Program) : Except Err Program := do
         -- [class.cdtor]/1: the classes of objects with a non-trivial constructor
         let nontrivialCtors := (env.classes.filter fun ci => ci.ctors.any (·.user) || !ci.trivialDefault || !ci.trivialCopy).map (·.id)
         pure { prog with funs := funs, layouts := env.layouts, dtors := dtors, functions := env.fns, main := main,
-                         vars := env.vars, vtables := vtables, globals := globals, nontrivialCtors := nontrivialCtors }
+                         vars := env.vars, vtables := vtables, dynClasses := dynClasses, globals := globals,
+                         nontrivialCtors := nontrivialCtors }
 
 end Elab
 end Cxx

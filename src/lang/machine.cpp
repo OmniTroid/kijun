@@ -2,6 +2,7 @@
 // Every operation the draft makes undefined stops the execution with the rule it violates.
 #include "lang.h"
 #include "memptr.h"
+#include "dyncast.h"
 
 namespace lang {
 namespace {
@@ -912,6 +913,94 @@ struct Machine {
     out = addrOf(l);
     return true;
   }
+  // dynamic_cast of the pointer `p` to the polymorphic class `cls` to a pointer to class `tgt`, or to cv
+  // void (`tgt` none), by the run-time check ([expr.dynamic.cast]/6 to /10; dynCastPtr in Machine.lean):
+  // the null pointer value to the null pointer value (/6); otherwise a pointer to an object of class
+  // `cls` within its lifetime or its period of construction or destruction (/7, [basic.life]/7), the
+  // innermost object under construction or destruction of its lattice considered the most derived object
+  // ([class.cdtor]/6, [class.base.init]/18), whose record of the dynamic type gives the most derived
+  // object and the subobject's canonical path in it: for void that object (/8), else the result of the
+  // check (dyncast::cast, /9) formed through the most derived object, or the null pointer value (/10).
+  bool dynCastPtr(lookup::ClassId cls, lookup::ClassId tgt, const Ptr& p, Ptr& out) {
+    auto outside = [&] {
+      return ub("[expr.dynamic.cast]/7, [basic.life]/7",
+                "the operand of a dynamic_cast points to an object outside its lifetime that is not under construction or destruction");
+    };
+    auto notType = [&] { return ub("[expr.dynamic.cast]/7", "the operand of a dynamic_cast does not point to an object of its type"); };
+    if (p.kind == PK::Null) {
+      out = p;
+      return true;
+    }
+    Loc l;
+    if (!objectPath(p, l)) return notType();
+    if (l.alloc >= allocs.n) return internal("bad allocation");
+    if (!allocs[l.alloc].live) return outside();
+    TypeId at = typeAt(allocs[l.alloc].ty, l.path, l.pathN);
+    if (types[at].kind != TyKind::Class || types[at].cls != cls) return notType();
+    CState s;
+    if (stateOf(l, s) && (s == CState::Unconstructed || s == CState::Destructed)) return outside();
+    lookup::ClassId d{};
+    DynPhase ph;
+    Ptr q;
+    Loc o;
+    if (!readDyn(l, d, ph, q, &o)) return outside();
+    Vec<Loc> locs;
+    Vec<lookup::ClassId> cs;
+    if (!latticeOf(l, locs, cs)) {
+      free(locs.p);
+      free(cs.p);
+      return internal("a dynamic_cast of a pointer to an object of a class type in no lattice");
+    }
+    bool good = true;
+    u32 w;
+    CState st;
+    if (innermost(locs, cs, w, st)) {
+      if (st == CState::Started)
+        good = ub("[class.base.init]/18", "a dynamic_cast performed before the mem-initializers for base classes have completed");
+      else if (!derivesFrom(cs[w], cls))
+        good = ub("[class.cdtor]/6",
+                  "the operand of a dynamic_cast refers to the object under construction or destruction and its static type is not a pointer to the constructor's or destructor's own class or one of its bases");
+      else if (!isBaseOrSelf(locs[w], cs[w], l))
+        good = ub("[class.cdtor]/6",
+                  "the operand of a dynamic_cast refers to a base class subobject of the complete object of the object under construction or destruction, not to it or a base class subobject of it");
+      else if (!(d == cs[w]) || !samePathLoc(o, locs[w]))
+        good = internal("a record of the dynamic type that does not hold the object under construction or destruction");
+    } else if (!samePathLoc(o, locs[0])) {
+      good = internal("a record of the dynamic type that does not hold the most derived object");
+    }
+    free(locs.p);
+    free(cs.p);
+    if (!good) return false;
+    // the subobject's canonical path in the most derived object (recordSub's first case): the record's
+    // path without the way down the primary bases from the subobject to the record
+    Loc rp = l;
+    rp.pathN = 0;
+    recordPath(cls, rp);
+    bool ends = q.pathN >= rp.pathN;
+    for (u32 i = 0; ends && i < rp.pathN; i++) ends = q.path[q.pathN - rp.pathN + i] == rp.path[i];
+    if (!ends) return internal("a record of the dynamic type that does not belong to the object");
+    u32 subN = q.pathN - rp.pathN;
+    Loc back;
+    if (!extend(o, q.path, subN, back)) return false;
+    if (!samePathLoc(back, l)) return internal("a record of the dynamic type that does not belong to the object");
+    if (tgt.v == NONE) {
+      out = addrOf(o);
+      return true;
+    }
+    dyncast::Tables T{&prog.dynClasses, &prog.dynSubs};
+    const dyncast::DynClass* m = T.find(d);
+    if (!m) return internal("no table of a polymorphic class");
+    u32 rpath[kMaxPath];
+    u32 rn = 0;
+    if (!dyncast::cast(T, *m, q.path, subN, tgt, rpath, rn)) {
+      out = Ptr{};
+      return true;
+    }
+    Loc res;
+    if (!extend(o, rpath, rn, res)) return false;
+    out = addrOf(res);
+    return true;
+  }
   // The subobject at `q` (of length `m`) of the object at `base`.
   bool extend(const Loc& base, const u32* q, u32 m, Loc& out) {
     out = base;
@@ -1810,6 +1899,12 @@ struct Machine {
         // points to its base class subobject
         Ptr p, r;
         if (!evalPtr(x.a, old, rhs, p) || !upcastPtr(x.cls, prog.args.p + x.argsFrom, x.argsN, p, true, r)) return false;
+        out = ptrVal(r);
+        return true;
+      }
+      case TK::DynCast: {
+        Ptr p, r;
+        if (!evalPtr(x.a, old, rhs, p) || !dynCastPtr(x.cls, x.vcls, p, r)) return false;
         out = ptrVal(r);
         return true;
       }

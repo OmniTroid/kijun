@@ -72,8 +72,9 @@ enum class EKind : u8 {
   This,         // the keyword `this`, [expr.prim.this]
   CtorCall,     // `T(e1, e2, ...)` with two or more initializer-clauses ([expr.type.conv]/2): `ty`,
                 // and the clauses as a list in `a` (an id in `inits`)
-  MemberQ       // `a.C::member` or, with `boolean`, `a->C::member`: member access by a qualified-id
+  MemberQ,      // `a.C::member` or, with `boolean`, `a->C::member`: member access by a qualified-id
                 // whose nested-name-specifier designates the class `ty` ([expr.ref])
+  DynamicCast   // `dynamic_cast < ty > ( a )` ([expr.dynamic.cast]; CastKind.dynamic)
 };
 
 struct Expr {
@@ -478,6 +479,12 @@ enum class TK : u8 {
   // to `cls`: to the object of which it points to the base class subobject at that path
   // ([expr.static.cast]/10).
   Downcast,
+  // dynamic_cast of a pointer `a` to the polymorphic class `cls` to a pointer to class `vcls`, or to cv
+  // void (`vcls` none), by the run-time check ([expr.dynamic.cast]/6 to /10; TExpr.dynCast): the null
+  // pointer value to the null pointer value; otherwise, by the record of the dynamic type of the object
+  // pointed to and Program::dynClasses (dyncast::cast), the most derived object for void, else the
+  // result of the check or the null pointer value.
+  DynCast,
   // In a list of initializations of an object: the records of the dynamic type of the object of
   // polymorphic class `cls` at the path, one in each of its subobjects at the paths in `args` (each its
   // length, then its steps; Layouts.owners), set to `cls` in the phase `op` (DynPhase), each with its
@@ -560,6 +567,7 @@ struct TExpr {
   Obj obj{};             // Var: the object named
   // MCall: 0 for a call that is not virtual, 1 for a virtual call through `(*this)`, 2 for one written
   // as a class member access ([class.cdtor]/4); and the class of its object expression as written
+  // (DynCast: the target class, none for cv void)
   u8 vcall = 0;
   lookup::ClassId vcls{};
 };
@@ -788,6 +796,11 @@ struct Layouts {
   void emptiesOf(const Target& t, const Types& types, TypeId ty, u64 at, Vec<u64>& off, Vec<lookup::ClassId>& cls) const;
 };
 
+namespace dyncast {
+struct DynClass;
+struct DynSub;
+}
+
 struct Program {
   Layouts layouts;
   Vec<TExpr> exprs;
@@ -813,6 +826,10 @@ struct Program {
   lookup::Vars vars;    // the table of variables, each by its key (MODEL.md 3)
   // The classes with a constructor that is not trivial ([class.cdtor]/1; Program.nontrivialCtors).
   Vec<lookup::ClassId> nontrivialCtors;
+  // The polymorphic classes, each with its base class subobjects in `dynSubs`, for the run-time check of
+  // dynamic_cast ([expr.dynamic.cast]/9; Program.dynClasses, dyncast.h).
+  Vec<dyncast::DynClass> dynClasses;
+  Vec<dyncast::DynSub> dynSubs;
   const TFun* def(lookup::FunId f) const { return f.v < defOf.n && defOf[f.v] != NONE ? &funs[defOf[f.v]] : nullptr; }
 };
 

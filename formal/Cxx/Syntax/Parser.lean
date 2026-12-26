@@ -467,16 +467,17 @@ def postfixExpr (st : State) (fuel : Nat) : P Expr := fun ts =>
   match fuel with
   | 0 => fail ts "expression too deeply nested"
   | fuel + 1 =>
-    if isKw "static_cast" ts then do
+    -- static_cast < type-id > ( expression ), dynamic_cast < type-id > ( expression ), [expr.post.general]
+    if isKw "static_cast" ts || isKw "dynamic_cast" ts then do
+      let kind := if isKw "static_cast" ts then CastKind.static else CastKind.dynamic
       let (_, ts) ← expect "<" (ts.drop 1)
       let ((c, t), ts) ← typeId st ts
       let (_, ts) ← expect ">" ts
       let (_, ts) ← expect "(" ts
       let (e, ts) ← expression st fuel ts
       let (_, ts) ← expect ")" ts
-      postfixRest st fuel (.cast .static c t e) ts
-    else if isKw "reinterpret_cast" ts || isKw "const_cast" ts || isKw "dynamic_cast" ts ||
-        isKw "typeid" ts then
+      postfixRest st fuel (.cast kind c t e) ts
+    else if isKw "reinterpret_cast" ts || isKw "const_cast" ts || isKw "typeid" ts then
       fail ts "this cast is not in the reference yet"
     else if startsType st ts then do
       -- simple-type-specifier ( expression-list ): function-style cast, [expr.type.conv]

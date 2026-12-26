@@ -263,6 +263,27 @@ struct AccessView {
     }
     return r;
   }
+  // The access of an invented public member of the base class subobject reached from `d` by the path
+  // `p`, as a member of `d` ([class.access.base]/1 through each base-specifier; View.pathAccess), or -1.
+  int pathAccess(ClassId d, const BasePath& p, u32 from = 0) const {
+    if (from >= p.n) return (int)Access::Public;
+    ClassId b;
+    Access spec;
+    if (!baseAt(d, p.k[from], b, spec)) return -1;
+    return inherit(pathAccess(b, p, from + 1), spec);
+  }
+  // The access of the base class subobject `s` of an object of class `d`: that of the path to it that
+  // gives most access ([class.paths]/1; View.subAccess); public makes it a public base class subobject
+  // ([expr.dynamic.cast]/9).
+  int subAccess(ClassId d, const Sub& s) const {
+    Vec<BasePath> ps;
+    allPaths(d, classOf(d, s), ps);
+    int r = -1;
+    for (u32 i = 0; i < ps.n; i++)
+      if (subOf(d, ps[i]) == s) r = more(r, pathAccess(d, ps[i]));
+    free(ps.p);
+    return r;
+  }
   static bool nonPublic(int a) { return a == (int)Access::Private || a == (int)Access::Protected; }
   // The proper base classes of `n` derived from `b` (View.between).
   void between(ClassId n, ClassId b, Vec<ClassId>& out) const {

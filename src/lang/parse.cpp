@@ -660,7 +660,21 @@ struct Parser {
       ast.exprs[r].boolean = true;   // static_cast, not C-style or functional notation
       return postfixRest(r);
     }
-    if (isKw("reinterpret_cast") || isKw("const_cast") || isKw("dynamic_cast") || isKw("typeid"))
+    if (isKw("dynamic_cast")) {
+      // dynamic_cast < type-id > ( expression ), [expr.post.general]
+      pos++;
+      bool c;
+      TypeId t;
+      u32 e;
+      if (!expect("<") || !typeId(c, t) || !expect(">") || !expect("(") || !expression(e) || !expect(")"))
+        return false;
+      r = mk(EKind::DynamicCast, ln);
+      ast.exprs[r].tyConst = c;
+      ast.exprs[r].ty = t;
+      ast.exprs[r].a = e;
+      return postfixRest(r);
+    }
+    if (isKw("reinterpret_cast") || isKw("const_cast") || isKw("typeid"))
       return fail("this cast is not in the reference yet");
     if (startsType(pos)) {
       // simple-type-specifier ( expression-list ): function-style cast, [expr.type.conv]

@@ -1110,6 +1110,69 @@ def upcastPtr (prog : Program) (cls : Lookup.ClassId) (n : List Nat) (p : Ptr) (
       pure (ptrTo L a.ty ai l.path)
   | _, _, _ => stop (.limit "a pointer past the end of an object converted to a pointer to a base class is not modelled")
 
+/-- `dynamic_cast` of the pointer `p` to the polymorphic class `cls` to a pointer to class `tgt`, or to cv
+void (`none`), by the run-time check ([expr.dynamic.cast]/6 to /10). The null pointer value gives the
+null pointer value (/6). Otherwise the pointer points to an object of class `cls` within its lifetime or
+its period of construction or destruction (/7, [basic.life]/7), which the record of its dynamic type says
+(`readDyn`) and the construction states (MODEL.md 9.1). If the object is in the lattice of an object under
+construction or destruction, the innermost (`innermost`), that object is considered the most derived
+object, of its constructor's or destructor's class ([class.cdtor]/6), which is what the record holds
+(checked); undefined if that object has not completed its mem-initializers for base classes
+([class.base.init]/18), if `cls` is not its class or a base class of it ([class.cdtor]/6), or [I] if the
+object pointed to is not it or one of its base class subobjects. The record gives the most derived
+object and the canonical path of the object pointed to in it (`recordSub`): for `void`, a pointer to
+that object (/8); else the result of the run-time check (`DynCast.cast`, /9), formed through the most
+derived object (`Layouts.canon`, as `upcastPtr` does), or the null pointer value (/10). -/
+def dynCastPtr (prog : Program) (cls : Lookup.ClassId) (tgt : Option Lookup.ClassId) (p : Ptr) : M Ptr := do
+  let outside : M Ptr :=
+    ub "[expr.dynamic.cast]/7, [basic.life]/7" "the operand of a dynamic_cast points to an object outside its lifetime that is not under construction or destruction"
+  match p, allocOf p, objectPath p with
+  | .null, _, _ => pure .null
+  | _, some ai, some path => do
+    let a ← getAlloc ai
+    let L := (← get).layouts
+    if !a.live then outside
+    else if L.typeAt a.ty path != .classT cls then
+      ub "[expr.dynamic.cast]/7" "the operand of a dynamic_cast does not point to an object of its type"
+    else
+    let l : Loc := { alloc := ai, path := path }
+    match stateOf L a path with
+    | some .unconstructed | some .destructed => outside
+    | _ =>
+    match ← readDyn l with
+    | none => outside
+    | some (d, _, q, o) => do
+      let root := latticeRoot L a.ty path
+      match ← innermost L a (← withBases { l with path := root }) with
+      | some (x, xc, st) =>
+        if st == .started then
+          ub "[class.base.init]/18" "a dynamic_cast performed before the mem-initializers for base classes have completed"
+        else if !derivesFrom L 1000 xc cls then
+          ub "[class.cdtor]/6" "the operand of a dynamic_cast refers to the object under construction or destruction and its static type is not a pointer to the constructor's or destructor's own class or one of its bases"
+        else if !(← isBaseOrSelf x xc l) then
+          ub "[class.cdtor]/6" "the operand of a dynamic_cast refers to a base class subobject of the complete object of the object under construction or destruction, not to it or a base class subobject of it"
+        else if d != xc || o != x.path then
+          stop (.internal "a record of the dynamic type that does not hold the object under construction or destruction")
+        else pure ()
+      | none =>
+        if o != root then stop (.internal "a record of the dynamic type that does not hold the most derived object")
+        else pure ()
+      match recordSub q (L.recordPath 1000 cls) with
+      | some (.inl sub) =>
+        if L.canon a.ty (o ++ sub) != path then
+          stop (.internal "a record of the dynamic type that does not belong to the object")
+        else match tgt with
+          | none => pure (ptrTo L a.ty ai o)
+          | some c =>
+            let tables (k : Lookup.ClassId) : Option DynCast.DynClass := prog.dynClasses.find? (·.cls == k)
+            match tables d with
+            | some m => match DynCast.cast tables m sub c with
+              | some rp => pure (ptrTo L a.ty ai (L.canon a.ty (o ++ rp)))
+              | none => pure .null
+            | none => stop (.internal "no table of a polymorphic class")
+      | _ => stop (.internal "a record of the dynamic type that does not belong to the object")
+  | _, _, _ => ub "[expr.dynamic.cast]/7" "the operand of a dynamic_cast does not point to an object of its type"
+
 def evalL (fuel : Nat) (c : Ctx) (e : TExpr) : M Loc :=
   match fuel with
   | 0 => stop (.limit "evaluation nested too deeply")
@@ -1308,6 +1371,9 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
     | .upcast cls n e => do
       let p ← asPtr (← evalR fuel c e)
       pure (.ptr (← upcastPtr c.prog cls n p))
+    | .dynCast cls tgt e => do
+      let p ← asPtr (← evalR fuel c e)
+      pure (.ptr (← dynCastPtr c.prog cls tgt p))
     | .downcast cls n e => do
       -- [expr.static.cast]/10: to the object of the derived class whose base class subobject at the
       -- path semantic analysis recorded the pointer points to; the null pointer value stays null;

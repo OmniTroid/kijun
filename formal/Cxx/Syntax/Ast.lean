@@ -150,8 +150,10 @@ structure Ref where
   parent : Bool := false
   deriving BEq, Repr
 
+/-- The notation of an explicit type conversion: C-style ([expr.cast]), functional ([expr.type.conv]),
+`static_cast` ([expr.static.cast]) or `dynamic_cast` ([expr.dynamic.cast]). -/
 inductive CastKind where
-  | cstyle | functional | static
+  | cstyle | functional | static | dynamic
   deriving BEq, Repr
 
 mutual

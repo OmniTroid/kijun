@@ -5,6 +5,7 @@
 #include "overload.h"
 #include "entities.h"
 #include "memptr.h"
+#include "dyncast.h"
 
 namespace lang {
 using lookup::ClassId;
@@ -2094,6 +2095,88 @@ struct Sema {
     return e;
   }
 
+  // [expr.dynamic.cast]/9: the base class subobjects of a polymorphic class, each once, with its class,
+  // its canonical path in a most derived object (through the index of a virtual base class after the
+  // members) and whether it is a public base class subobject, by the path that gives most access
+  // ([class.paths]/1, AccessView::subAccess; MODEL.md 14 [I]): Program.dynClasses, recorded at the
+  // class's closing brace, where the view of its bases is the log's.
+  void dynTable(const ClassInfo& ci) {
+    if (ci.vN == 0) return;
+    View view(*this);
+    dyncast::DynClass dc;
+    dc.cls = ci.id;
+    dc.from = prog.dynSubs.n;
+    Vec<ClassId> cl;
+    view.closure(ci.id, cl);
+    for (u32 j = 1; j < cl.n; j++) {
+      Vec<BasePath> ps;
+      view.allPaths(ci.id, cl[j], ps);
+      Vec<Sub> seen;
+      for (u32 q = 0; q < ps.n; q++) {
+        Sub sb = view.subOf(ci.id, ps[q]);
+        bool dup = false;
+        for (u32 t = 0; t < seen.n; t++) dup |= seen[t] == sb;
+        if (dup) continue;
+        seen.push(sb);
+        dyncast::DynSub e;
+        e.sub = sb;
+        e.cls = cl[j];
+        e.pub = view.subAccess(ci.id, sb) == (int)Access::Public;
+        if (sb.virt.v != NONE) e.path[e.pathN++] = vbaseIndex(ci, sb.virt);
+        for (u32 t = 0; t < sb.path.n && e.pathN < kMaxPath; t++) e.path[e.pathN++] = sb.path.k[t];
+        prog.dynSubs.push(e);
+      }
+      free(ps.p);
+      free(seen.p);
+    }
+    free(cl.p);
+    dc.n = prog.dynSubs.n - dc.from;
+    prog.dynClasses.push(dc);
+  }
+  // Whether class `id` is polymorphic ([class.virtual]/1), which its table of final overriders says
+  // (Env.polymorphic).
+  bool polymorphic(ClassId id) const {
+    const ClassInfo* ci = classById(id);
+    return ci && ci->vN > 0;
+  }
+  // dynamic_cast<T>(v) for a pointer type T ([expr.dynamic.cast]; dynCast in Elab.lean): T is a pointer
+  // to a complete class type or to cv void (/1); v, converted to a prvalue ([basic.lval]/6), a pointer
+  // to a complete class type (/2); the cast does not cast away constness (/1). To the same class (/3)
+  // or to a base class (/4), the implicit conversion; otherwise the operand's class is polymorphic (/5)
+  // and the run-time check is the machine's (TK::DynCast, /6 to /10).
+  bool dynCast(TypeId to, R r, R& out) {
+    static const char* const badT =
+        "the type of a dynamic_cast is not a pointer or reference to a complete class type or a pointer to cv void ([expr.dynamic.cast]/1)";
+    static const char* const badV =
+        "the operand of a dynamic_cast to a pointer type is not a prvalue of a pointer to a complete class type ([expr.dynamic.cast]/2)";
+    static const char* const notPoly =
+        "the operand of a dynamic_cast is not a pointer to a polymorphic class ([expr.dynamic.cast]/5)";
+    R pr = rvalue(r);
+    if (!isPtr(to)) return err(badT);
+    TypeId tt = types[to].inner;
+    bool toVoid = types.isBasic(tt, Basic::Void);
+    if (!toVoid && !(isClass(tt) && complete(tt))) return err(badT);
+    if (!isPtr(pr.ty)) return err(badV);
+    TypeId ft = types[pr.ty].inner;
+    if (!isClass(ft) || !complete(ft)) return err(badV);
+    if (types[pr.ty].c && !types[to].c) return err("a dynamic_cast cannot cast away constness ([expr.dynamic.cast]/1)");
+    ClassId d = types[ft].cls;
+    if (!toVoid) {
+      // /3, /4: the implicit conversion of `B* bp = dp;`
+      if (types[tt].cls == d || baseSteps(ft, tt)) {
+        u32 e;
+        if (!convertStd(to, r, e)) return false;
+        out = R{e, to, false, false, false};
+        return true;
+      }
+    }
+    if (!polymorphic(d)) return err(notPoly);
+    u32 e = un(TK::DynCast, pr.e);
+    prog.exprs[e].cls = d;
+    if (!toVoid) prog.exprs[e].vcls = types[tt].cls;
+    out = R{e, to, false, false, false};
+    return true;
+  }
   // Standard conversion of an expression to a type, as in copy-initialization
   // ([dcl.init.general]/15, [conv]); for a class only the copy of an object of the class.
   bool convertStd(TypeId to, R r, u32& out) {
@@ -3795,6 +3878,13 @@ struct Sema {
         VarInfo v;
         if (bound(f.ref, v)) return err("the called name is not a function");
         return callFree(f.ref, x.argsFrom, x.argsN, out);
+      }
+      case EKind::DynamicCast: {
+        // [expr.dynamic.cast]: to a reference type it throws on failure (/10), which needs exceptions
+        if (types[x.ty].kind == TyKind::Ref) return err("a dynamic_cast to a reference type is not in the reference yet");
+        R r;
+        if (!checkTy(x.ty) || !expr(x.a, r)) return false;
+        return dynCast(x.ty, r, out);
       }
       case EKind::Cast: {
         R r;
@@ -5790,6 +5880,7 @@ struct Sema {
       }
     ci.vownersN = ownerData.n - ci.vownersFrom;
     classes.push(ci);
+    dynTable(classes[classes.n - 1]);
     free(ms.p);
     free(baseV.p);
     free(vbaseOrder.p);
@@ -9047,6 +9138,7 @@ struct Sema {
     }
     return true;
   }
+
   // Whether a typed expression odr-uses the variable `id` ([basic.def.odr]/5); mirrors
   // TExpr.odrUses in Elab.lean: `mode` 1 where the lvalue-to-rvalue conversion is applied to the
   // expression, 2 where it is a discarded-value expression without one.
