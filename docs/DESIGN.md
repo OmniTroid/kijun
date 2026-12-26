@@ -589,9 +589,11 @@ Where the work actually stands, and what was deliberately done out of order:
   their comparison and their constant evaluation, read per subobject; S18), and construction states of
   class objects with the checks of [basic.life], [class.base.init]/18 and [class.cdtor]/1, /3, /4 for every
   class (S19), extended to objects used in their own initializer (locals, block variables with static
-  storage duration, which S20 added to the subset, and array elements) and to `E1.*E2` (S20), and so is
-  overloading of functions, member functions, constructors and assignment
-  operators (S3, S4); templates are not.
+  storage duration, which S20 added to the subset, and array elements) and to `E1.*E2` (S20), and
+  `dynamic_cast` to pointer types, its run-time check a pure function of the tables of the polymorphic
+  classes semantic analysis writes into the program, during construction and destruction by the
+  construction states ([class.cdtor]/6; S22), and so is overloading of functions, member functions,
+  constructors and assignment operators (S3, S4); templates are not.
 - Step 1 is built for what the subset uses (S6):
   - the schema generator, with one schema, the event log and the tables of entities
     (`schema/events.schema`; "Storage" above says what it generates and what it must generate

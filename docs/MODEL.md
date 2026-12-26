@@ -729,6 +729,36 @@ one itself (`latticeRoot`): a complete object or a member subobject. [intro.obje
 base class subobject, long constructed, of an object of which `x`'s object is a member; the reference reads
 it as that lattice's root (candidate wording issue).
 
+**[D]** (S22) `dynamic_cast` ([class.cdtor]/6, [class.base.init]/18) among the checks of the states, after
+[expr.dynamic.cast]/7's (section 14): if the lattice of the object the operand points to has an object under construction or
+destruction, the innermost `x` (`innermost`, the [I] above, as for /4), the operand "refers to the object
+under construction or destruction" ([I]: as /4's sibling case, any base class subobject of that lattice
+does, the draft's example's `a` pointing to `B`'s sibling `A`), and: if `x` is in StartedConstructing,
+the cast is performed during its ctor-initializer before all the mem-initializers for its base classes
+have completed, undefined by [class.base.init]/18 ("a dynamic_cast performed before the mem-initializers
+for base classes have completed", `ub-dyncast-base-init.cpp`; read, as for member function calls, of the
+object the operation is for, not of every function called from a ctor-initializer); else if the operand's
+static class is neither `x`'s class nor one of its base classes, undefined by [class.cdtor]/6's second
+sentence (its example's `dynamic_cast<B*>(a)`, `ub-dyncast-cdtor-example.cpp`; `ub-dyncast-cdtor-sibling.cpp`,
+`-dtor-sibling.cpp`, `-derived.cpp`, the operand of the most derived class's type); else **[I]** if the
+object pointed to is not `x` or one of its base class subobjects, which only a repeated base class allows
+(an `A*` to `L`'s `A` in `R`'s constructor, `D : L, R`, both derived from `A`), undefined too: the first
+sentence considers `x` a most derived object of its class, which does not contain the object, so the draft
+defines no result ([defns.undefined]; Clang and GCC give `L`'s subobject, whose record holds `L`;
+`ub-dyncast-cdtor-repeated.cpp`). Otherwise `x` is considered a most derived object of its constructor's or
+destructor's class (/6's first sentence): the record of the dynamic type of the subobject holds exactly
+that class at `x`'s place, in every mode (a base class subobject constructed or destroyed as such, with
+virtual base classes the records of S17: the shared `V` holds `B` at the place of `D`'s `B`), which the
+machine checks (an internal error otherwise), so the run-time check runs on `x`'s class and table:
+`dyncast-cdtor-example.cpp` (the example's defined casts: `dynamic_cast<B*>(v)` gives `B`'s subobject, a cast
+to `D` or `A` fails), `dyncast-cdtor-base.cpp` (a downcast of `this` from a base class's constructor and
+destructor fails, and `void*` gives the base class subobject, also at a nonzero offset),
+`dyncast-cdtor-called.cpp` (from a function the constructor calls), `dyncast-cdtor-virtual-dtor.cpp` (in a
+destructor run for a base class subobject with a shared virtual base), `dyncast-cdtor-delegating.cpp` (a
+delegating constructor's body, BasesConstructed), `dyncast-cdtor-member.cpp` (from a member's constructor,
+the enclosing object after its bases), `dyncast-base-init-ok.cpp` (a member's mem-initializer). Clang and GCC
+agree on every defined case.
+
 Proved in `formal/Formal/Construction.lean`: the steps are only inserted (`withDynamic`'s list is a sublist
 of `withStates`'s); BasesConstructed comes after every base class subobject's initialization and before every
 member's; the states a constructor's list records for its object are StartedConstructing, then
@@ -2360,6 +2390,111 @@ and the `define` event's bases in `formal/Cxx/Sema/Lookup.lean`; `Sub` and the r
   check. A cast from a virtual base class, or a base class of one (a transitively virtual base class,
   [class.mi]/4), to a derived class is ill-formed ([expr.static.cast]/2, /10; `View.transitivelyVirtual`),
   and so is one in C-style notation, which [expr.cast]/4 allows only from a non-virtual base class.
+- **[D]** `dynamic_cast` to a pointer type (S22; `CastKind.dynamic` in both parsers, `dynCast` in
+  `formal/Cxx/Sema/Elab.lean`, C++ `Sema::dynCast`). [expr.dynamic.cast]/1: `T` is a pointer to a
+  complete class type or to cv void, else ill-formed ("the type of a dynamic_cast is not a pointer or
+  reference to a complete class type or a pointer to cv void ([expr.dynamic.cast]/1)":
+  `ill-dyncast-int-target.cpp`, `-void-pointer-target`, `-not-pointer-target`, `-class-target`,
+  `-incomplete-target`); /2: the operand, converted to a prvalue ([basic.lval]/6: an array decays), is a
+  pointer to a complete class type, else ill-formed (`ill-dyncast-int-operand.cpp`, `-void-operand`,
+  `-nullptr-operand`, `-zero-operand`, `-object-operand`, `-incomplete-operand`); /1: the cast does not cast
+  away constness ([expr.const.cast]/6: the subset's pointers have one level of qualification, so `const`
+  in the operand's pointee and not in `T`'s; `ill-dyncast-cast-away-const*.cpp`, also for a cast that /3 or
+  /4 would make an implicit conversion and to `void*`), checked after /2 and before the rest. /3 and /4
+  ("equivalent to `B* bp = dp;`") are the implicit conversion, `convertStd`, the same node (`.upcast`
+  along the unique path, or the operand itself for /3) and the same messages, the access checked at the
+  point of the cast as for an implicit conversion, not as for the cast notation ([expr.cast]/4): an
+  ambiguous or an inaccessible base class is ill-formed, not a run-time check (`ill-dyncast-up-*.cpp`, the
+  example's last line in `ill-dyncast-example-private.cpp`; a private base class in a member of the
+  derived class converts, `dyncast-upcast.cpp`), whether or not the classes are polymorphic. Otherwise
+  /5: the operand's class is polymorphic ([class.virtual]/1: its table of final overriders is not empty;
+  a class with only a virtual base class is not), else ill-formed (`ill-dyncast-not-polymorphic*.cpp`),
+  and the cast is `TExpr.dynCast cls (some c | none) e` (C++ `TK::DynCast`, `cls`, `vcls`), the
+  operand's static class and the target class or void. Proved (`Formal/DynCast.lean`,
+  `dynCast_upcast`, `dynCast_same`, `dynCast_copyInit`): /4's and /3's casts are `convertStd`, which is
+  the conversion copy-initialization makes to a pointer type.
+- **[D]** The run-time check ([expr.dynamic.cast]/8, /9) is one pure function, `DynCast.cast` in
+  `formal/Cxx/Sema/DynCast.lean`, mirrored by `src/lang/dyncast.h`, of a table semantic analysis writes
+  into the program for each polymorphic class (`Program.dynClasses`, C++ `Program::dynClasses` and
+  `dynSubs`; built at the program's end in the reference and at each class's closing brace in C++, where
+  the C++ access view of its bases is the log's, the bases being the same): its base class subobjects,
+  each once ([class.mi]/6: a virtual base class however many paths reach it), each with its identity
+  (`Access.Sub`), its canonical path in a most derived object (`Layouts.canon`: through the index of a
+  virtual base class after the members), its class, and whether it is a public base class subobject
+  (`View.subAccess`, [I] below). The machine never searches classes by name: the function takes the
+  table of the most derived object's class and the canonical path, in that object, of the subobject the
+  operand points to, as the record of the dynamic type gives them (`recordSub`, below), and returns the
+  canonical path of the result in that object or failure. /9's first step: the objects of the target
+  class C among the most derived object and its base class subobjects of which the subobject is a base
+  class subobject, by the table of C (its subobjects as subobjects of that object, `DynCast.within`: one
+  in a virtual base class is the most derived object's shared one); if there is exactly one ("only one
+  object of type C is derived from the subobject"), and the subobject is a public base class subobject of
+  it, the result is that object; otherwise the second step: if the subobject is a public base class
+  subobject of the most derived object, and that object has exactly one base class subobject of class C
+  ("unambiguous", [class.member.lookup]/10), public, the result is it; otherwise the check fails, which
+  gives the null pointer value (/10). The order is the draft's; Clang's and GCC's binaries (Itanium's
+  `__dynamic_cast`) agree with every result of `dyncast-*.cpp`, private and repeated base classes
+  included (`dyncast-example.cpp`, `-repeated`, `-paths`, `-protected-step`, `-private-subobject`). Proved (`Formal/DynCast.lean`):
+  when the most derived object is of class C and the subobject is public in it, the result is the whole
+  object (`cast_self`); a result is of class C and either has the subobject as a public base class
+  subobject by C's table (the first step) or both are base class subobjects of the most derived object,
+  the one pointed to public and the result public (`cast_some`); the result does not depend on the order
+  of the tables' lists (`cast_perm`).
+- **[I]** "Public base class subobject" ([expr.dynamic.cast]/9) for a subobject reached by several paths
+  of base-specifiers, which only a virtual base class subobject or a subobject in one is: an invented
+  public member of its class would be a public member of the object along the path that gives most
+  access ([class.paths]/1, [class.access.base]/1 through each base-specifier: `View.pathAccess`,
+  `View.subAccess`, C++ `AccessView::pathAccess`, `subAccess`), as for `W::f` in [class.paths]/1's
+  example; so `W` with `A : private virtual W` and `B : public virtual W` is a public base class
+  subobject of `C : A, B` but not of `A` (`dyncast-paths.cpp`), and a subobject in a virtual base class
+  takes that base's most accessible path followed by its own. A non-virtual subobject has one path. The
+  count of "only one object of type C is derived from the subobject" counts every such object, public or
+  not (`dyncast-repeated.cpp`: two C sharing V, one through a private base, fail the first step). Clang
+  and GCC agree on every case tested.
+- **[D]** The machine (`dynCastPtr` in `formal/Cxx/Eval/Machine.lean`, C++ `Machine::dynCastPtr`): the null
+  pointer value gives the null pointer value (/6, `dyncast-null.cpp`). Otherwise the operand points to an
+  object of its class (/7: "an object whose type is similar to U"; a pointer cast from `void*` to an object
+  of another class, or past the end of an object, is undefined: "the operand of a dynamic_cast does not
+  point to an object of its type", `ub-dyncast-other-type.cpp`) within its lifetime or its period of
+  construction or destruction (/7, [basic.life]/7's bullet "the pointer is used as the operand of a
+  dynamic_cast"): undefined for released storage, an object whose construction has not begun or whose
+  destruction has completed (the construction states, MODEL 9.1), or without a record of its dynamic type
+  ("the operand of a dynamic_cast points to an object outside its lifetime that is not under construction
+  or destruction": `ub-dyncast-dead.cpp`, `-destroyed.cpp`, `-own-init.cpp`, `-before-dynamic-init.cpp`).
+  Then [class.cdtor]/6 and [class.base.init]/18 by the construction states (MODEL 9.1). The record of the
+  dynamic type of the subobject, read as a virtual call reads it, gives the most derived object, its
+  class `d` and place `o`, and the record's path `q` from it; the subobject's canonical path in it is `q`
+  without the way down the primary bases to the record (`recordSub`'s first case, checked: the subobject
+  is `o`'s subobject there, through a virtual base class the most derived object's). For `void` the result
+  points to the object at `o` (/8: the most derived object, a complete object, a member subobject or an
+  array element, [intro.object]/6; `dyncast-void.cpp`); for a class the result of `DynCast.cast` is formed
+  through the most derived object (`Layouts.canon` of `o` and the result's path, as `upcastPtr` does for
+  [conv.ptr]/3), or the null pointer value. Without an object under construction or destruction in the
+  operand's lattice, the record holds the class of the lattice's root at its place (checked; an internal
+  error otherwise).
+- **[I]** Constant evaluation: functions are not `constexpr` in the subset, so a `dynamic_cast` is
+  never evaluated in a constant expression: in a namespace-scope initializer the run-time cast makes it
+  dynamic initialization (`constInit` knows no `.dynCast`), as `B* p = &d;` is (the gap of S21's [I] on `B* S::p = &S::s;` below),
+  while the draft makes `dynamic_cast<void*>(&d)` and a downcast of `&d` there constant expressions and the
+  variable constant-initialized ([basic.start.static]/2; [expr.const.core]/2 excludes only a `dynamic_cast`
+  whose operand is a glvalue whose dynamic type is constexpr-unknown and one that would throw, neither
+  possible for an address of an object with static storage duration). /3's and /4's casts are the implicit
+  conversion's node and are classified as it is. Both implementations agree; no test reads such a
+  variable before its dynamic initialization (`dyncast-contexts.cpp` reads them in `main`). Clang's and
+  GCC's constant evaluations accept the undefined casts of [class.cdtor]/6 and [class.base.init]/18 in
+  `constexpr` constructors and destructors (catalogue `dynamic-cast-cdtor-constant`, `dynamic-cast-cdtor-derived-constant`,
+  GCC only for the operand of the derived class's type, and `dynamic-cast-base-init-constant`; probes
+  `*.ce.cpp`, which the reference stops before running, constexpr constructors being outside the subset);
+  they also accept the case of the [I] of MODEL 9.1 for a repeated base class (`ub-dyncast-cdtor-repeated.cpp`
+  in a constant evaluation), which rests on that reading and is not in the catalogue.
+- **[I]** Not accepted yet: `dynamic_cast` to a reference type ("a dynamic_cast to a reference type is not
+  in the reference yet", `later-dyncast-reference.cpp`): a failed cast throws an exception of a type that
+  would match a handler of type `std::bad_cast` (/10), which needs exceptions and `<typeinfo>`. `typeid`,
+  `reinterpret_cast` and `const_cast` stop in the parser as before ("this cast is not in the reference
+  yet"); a `typeid` expression needs a declaration of `std::type_info` from `<typeinfo>` before it, else
+  the program is ill-formed ([expr.typeid]/8), and the subset cannot include library headers, so no
+  `later-` test of it exists: every program of the subset with `typeid` is ill-formed, and Clang and GCC
+  reject it.
 - **[D]** Pointers to data members between a base and a derived class (S18). `T B::*` converts
   implicitly to `cv T D::*` for a complete class `D` derived from `B` ([conv.mem]/2, then [conv.qual]):
   ill-formed if `B` is an ambiguous (`ill-memptr-conv-ambiguous.cpp`), an inaccessible
@@ -2753,9 +2888,10 @@ classes; `virtSpecifiers`, `pureSpecifier` and `memberSpec` in `formal/Cxx/Synta
   concerns calls for the object under construction (above), V being constructed. The draft does not say
   which final overrider runs (candidate Core issue); the reference runs the recorded class's, as GCC does
   (Clang runs the most derived class's: `vb-cstate-shared-meminit.cpp`, whose output does not depend on it).
-- **[I]** Not accepted yet: a virtual assignment operator, `virtual` after a type specifier,
-  `dynamic_cast` and `typeid`, delete-expressions and explicit destructor calls (through which a virtual
-  destructor would be called virtually), pointers to member functions.
+- **[I]** Not accepted yet: a virtual assignment operator, `virtual` after a type specifier, `typeid`
+  and `dynamic_cast` to a reference type (`dynamic_cast` to a pointer type is in since S22, above),
+  delete-expressions and explicit destructor calls (through which a virtual destructor would be called
+  virtually), pointers to member functions.
 
 Proved in `formal/Formal/Classes.lean`: rounding up to an alignment does not
 move backwards, adds less than the alignment and satisfies it; each member that
@@ -3240,7 +3376,11 @@ Interim simplifications, each to be replaced as the build order advances:
   only addresses without a conversion (`constInit`, `constAddr`), so they initialize it dynamically,
   and a variable initialized before it that reads it reads a null pointer, where Clang and GCC read the
   address. No test depends on it; the fix must keep a conversion to a virtual base class, whose result
-  depends on the object ([conv.ptr]/3), out of constant initialization.
+  depends on the object ([conv.ptr]/3), out of constant initialization. **[I]** (S22) The same gap holds
+  for a `dynamic_cast` in such an initializer: `B* p = dynamic_cast<B*>(&d);` is that conversion's node
+  ([expr.dynamic.cast]/4), and `void* v = dynamic_cast<void*>(&d);` or a downcast of `&d` is a run-time
+  cast (`TExpr.dynCast`), which `constInit` does not recognize, so all are initialized dynamically, though
+  the draft makes them constant expressions (the `dynamic_cast` entries above).
 - **[I]** The two other constructs listed here as not in the reference yet until S13, a pointer to a
   member of an anonymous union member and a mem-initializer naming one, run since S13 (the anonymous
   union entries above).

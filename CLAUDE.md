@@ -106,7 +106,8 @@ DESIGN.md, build order).
   declaration, [stmt.dcl]/3, destroyed in the reverse order of deemed construction, [basic.start.term]/4);
   and `E1.*E2` checked along the path `MemPtr.apply` takes, [class.cdtor]/1, /3 (`checkMemPtrPath`,
   `MemPtr.origin`); a virtual call `f()` from a base class's destructor through a shared record goes to
-  that base class's final overrider (`recordSub`, `overriddenEntry`)).
+  that base class's final overrider (`recordSub`, `overriddenEntry`)); and `dynamic_cast` to pointer
+  types, with [class.cdtor]/6 checked by the construction states (S22, below).
   `tests/run/run.py` checks each
   program's result against its expectation and against binaries built by the
   compilers.
@@ -266,12 +267,28 @@ DESIGN.md, build order).
   order of the member-specification (MODEL 3 [D]). A derived-to-base conversion needs the derived
   class complete in both implementations ([conv.ptr]/3, [dcl.init.ref]/4). Assignments to an object of
   a class in its definition and default arguments of member functions stop as not in the reference yet.
-- Next: S14's list (`dynamic_cast` and `typeid`, whose [class.cdtor]/5, /6 rules use the construction
-  states, delete-expressions, a virtual assignment operator, pointers to member functions, reusing S18's
+- `dynamic_cast` to pointer types (S22): parsed as `CastKind.dynamic` (C++ `EKind::DynamicCast`) and
+  analyzed by `dynCast` (Elab.lean, `Sema::dynCast`): [expr.dynamic.cast]/1, /2, /5 with the rules in
+  the messages, /3 and /4 the implicit conversion `convertStd` (access as for it), otherwise
+  `TExpr.dynCast` (C++ `TK::DynCast`) with the operand's class and the target class or void. The run-time
+  check of /9 is one pure module, `formal/Cxx/Sema/DynCast.lean`, mirrored by `src/lang/dyncast.h`, of the
+  table of each polymorphic class's base class subobjects in the program (`Program.dynClasses`: identity,
+  canonical path, class, public by the most accessible path, `View.subAccess`; MODEL 14 [I]) and of what
+  the record of the dynamic type gives (`dynCastPtr`, `recordSub`); the machine checks /7 ([basic.life]/7)
+  and, by the construction states, [class.cdtor]/6 and [class.base.init]/18 for the innermost object under
+  construction or destruction, which the record holds as the most derived object (MODEL 9.1).
+  `Formal/DynCast.lean` proves the cheap properties. `dynamic_cast` to reference types, `typeid`,
+  `reinterpret_cast` and `const_cast` stop as not in the reference yet.
+- Next: `dynamic_cast` to reference types and `typeid`, which wait for exceptions (a failed cast to a
+  reference throws `std::bad_cast`, [expr.dynamic.cast]/10: throw-expressions, handlers, unwinding) and
+  for `<typeinfo>` (`std::type_info` must be declared before a `typeid`, [expr.typeid]/8, which needs
+  namespaces and library headers; [class.cdtor]/5 then reuses S22's checks); the rest of S14's list
+  (delete-expressions, a virtual assignment operator, pointers to member functions, reusing S18's
   representation, `sizeof(T())`); S18's small gaps (the composite type of member pointers with similar
   but not identical member types, class names in `Ty.describe`); [class.cdtor]/2's unspecified values
   (the provenance of glvalues obtained from `this`); block variables of reference type with static
   storage duration, and a block variable with static storage duration first initialized during the
   destruction of static objects; the constant initialization of a pointer converted to a base class
-  (`B* p = &d;`, dynamic in both implementations today, [basic.start.static]/2); only after those, the
-  performance of the states' lookups (each allocation's list is scanned).
+  (`B* p = &d;` and the `dynamic_cast`s of S22, dynamic in both implementations today,
+  [basic.start.static]/2); only after those, the performance of the states' lookups (each allocation's
+  list is scanned).
