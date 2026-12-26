@@ -668,7 +668,22 @@ def catalogue : List Entry := [
     standard := "A dynamic_cast whose operand refers to the object under construction, during its ctor-initializer before all the mem-initializers for its base classes have completed, has undefined behavior, so it is not a core constant expression."
     behavior := "Clang's and GCC's constant evaluations accept the cast, giving the object whose base class subobject the operand points to."
     switch := none
-    clang := .has probed, gcc := .has probed, msvc := .unknown }
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "throw-copy-initialization", kind := .extension, rules := ["[except.throw]/5"]
+    standard := "Copy-initialization of an object of the exception object's class T from an lvalue of type const T, in a context unrelated to T, shall be well-formed, and T's destructor is potentially invoked there: `throw S()` is ill-formed when S's copy constructor is deleted or inaccessible, though the prvalue initializes the exception object itself."
+    behavior := "Clang and GCC check only the initialization the throw-expression performs, and accept `throw S()` for a class whose copy constructor is deleted or private."
+    switch := none
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "catch-pointer-reference", kind := .nonconforming, rules := ["[except.handle]/3"]
+    standard := "A handler of type `B*&`, a reference to a pointer that is not const, matches an exception object of pointer type only if its type is `B*`: the standard pointer conversion from `D*` makes a match only for a handler of type `cv B*` or `B* const&` (the third bullet: `cv T` or `const T&`)."
+    behavior := "Clang and GCC (the Itanium C++ ABI's matching of type_info objects, which sees the referenced type only) let `catch (B*&)` match a thrown `D*`."
+    switch := none
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "aggregate-member-destructor-unwind", kind := .nonconforming, rules := ["[except.ctor]/3", "[dcl.init.aggr]"]
+    standard := "When an exception terminates an aggregate initialization, the destructor is invoked for each member whose initialization completed: for a member of a class with a user-provided destructor, that destructor, which then destroys the member's own members."
+    behavior := "GCC destroys such a member's members without invoking its destructor."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown }
 ]
 
 /-- The catalogue and the dialects agree: where an entry is modelled and a compiler's
