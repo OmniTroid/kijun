@@ -526,10 +526,14 @@ def checkSibling (o : Loc) : M Unit := do
   let a ← getAlloc o.alloc
   if !a.states.any (·.2.underway) then return
   let L := (← get).layouts
-  match ← innermost L a (← withBases { o with path := latticeRoot L a.ty o.path }) with
+  let root := latticeRoot L a.ty o.path
+  match ← innermost L a (← withBases { o with path := root }) with
   | some (x, xc, _) =>
     if !(← isBaseOrSelf x xc o) then
-      ub "[class.cdtor]/4" "a virtual function called through an object expression that refers to a base class subobject of the complete object of the object under construction or destruction, not to it or a base class subobject of it"
+      if o.path == root then
+        ub "[class.cdtor]/4" "a virtual function called through an object expression that refers to the complete object of the object under construction or destruction, not to it or a base class subobject of it"
+      else
+        ub "[class.cdtor]/4" "a virtual function called through an object expression that refers to a base class subobject of the complete object of the object under construction or destruction, not to it or a base class subobject of it"
   | none => pure ()
 
 /-- The member or base class subobject `k` of the object of class `cls` that the glvalue designating the
@@ -561,6 +565,28 @@ def crossesVirtual (L : Layouts) : Lookup.ClassId → List Nat → Bool
       | some (.classT b) => crossesVirtual L b p
       | _ => false
     | none => false
+
+/-- Where the subobject a virtual call is for stands to the object of the class a record of the dynamic
+type holds (MODEL.md 14 [I]), from `q`, the record's path from that object, and `r`, the path from the
+subobject called on to its record (`Layouts.recordPath` of its class): `.inl sub` when the subobject is
+the recorded object's subobject at `sub` (`q` is `sub` then `r`: the record holds the subobject's class
+or a class derived from it); `.inr rel` when the subobject contains the recorded object, at `rel` from it
+(`r` is `rel` then `q`: the record, shared down the primary base classes, holds a base class whose
+constructor or destructor set it last); `none` otherwise. -/
+def recordSub (q r : List Nat) : Option (List Nat ⊕ List Nat) :=
+  if q.drop (q.length - r.length) == r then some (.inl (q.take (q.length - r.length)))
+  else if r.drop (r.length - q.length) == q then some (.inr (r.take (r.length - q.length)))
+  else none
+
+/-- [I] (MODEL.md 14) The entry a virtual call of `f0` finds in the table `dt` of the class whose
+destructor set the record shared by the subobject called on, which contains that class's object: the
+entry, for a subobject along the primary base classes from that object down to the record (at a prefix
+of the record's path `q`), of a function `f0` overrides, as the table `ct` of `f0`'s class says (its
+final overrider there is `f0`): the final overrider in the class being destroyed of the function the
+call names ([class.cdtor]/4's first sentence). -/
+def overriddenEntry (dt : List FinalOverrider) (ct : List FinalOverrider) (f0 : Lookup.FunId) (q : List Nat) :
+    Option FinalOverrider :=
+  dt.find? fun e => e.sub.isPrefixOf q && ct.any fun c => c.fn == e.fn && c.final == f0
 
 /-- The subobject reached from the one at `l`, of class `cls`, by the path of base-specifiers `p`
 (`stepTo` at each). -/
@@ -1547,20 +1573,37 @@ def invoke (fuel : Nat) (c : Ctx) (e : TExpr) (result : Option Loc) (complete : 
                 -- without the way down the primary bases from that subobject to the record; the
                 -- recorded class's object is at the record's `o`, and the subobject called on is its
                 -- subobject at `sub`, through a virtual base class the most derived object's
-                let r := L.recordPath 1000 cls
-                let sub := q.take (q.length - r.length)
-                if q.drop sub.length != r || L.canon a.ty (o ++ sub) != loc.path then
-                  stop (.internal "a record of the dynamic type that does not belong to the object")
-                else
-                match (c.prog.vtables.find? (·.cls == d)).bind fun t => t.entries.find? fun e => e.fn == f0 && e.sub == sub with
-                | some e =>
+                let table (k : Lookup.ClassId) : List FinalOverrider :=
+                  ((c.prog.vtables.find? (·.cls == k)).map (·.entries)).getD []
+                let found ← match recordSub q (L.recordPath 1000 cls) with
+                  | some (.inl sub) =>
+                    if L.canon a.ty (o ++ sub) != loc.path then
+                      stop (.internal "a record of the dynamic type that does not belong to the object")
+                    else pure (((table d).find? fun e => e.fn == f0 && e.sub == sub).map (·, true))
+                  -- [I] (MODEL.md 14) the record, shared down the primary base classes, holds a base
+                  -- class whose destructor runs, reached through a call of a member function of the
+                  -- class called on (`f()` in it, not an explicit class member access, which /4 makes
+                  -- undefined above): the final overrider in that base class of the function `f0`
+                  -- overrides there ([class.cdtor]/4's first sentence)
+                  | some (.inr rel) =>
+                    if d == cls || !derivesFrom L 1000 cls d || L.canon a.ty (loc.path ++ rel) != L.canon a.ty o then
+                      stop (.internal "a record of the dynamic type that does not belong to the object")
+                    else match overriddenEntry (table d) (table cls) f0 q with
+                      | some e =>
+                        if (c.prog.def? e.final).map (·.ret) != (c.prog.def? f0).map (·.ret) then
+                          stop (.limit "a virtual call during destruction whose final overrider in the class under destruction has another return type is not modelled")
+                        else pure (some (e, false))
+                      | none => pure none
+                  | none => stop (.internal "a record of the dynamic type that does not belong to the object")
+                match found with
+                | some (e, conv) =>
                   -- [class.abstract]/6: a virtual call of a pure virtual function, from a
                   -- constructor or destructor of an abstract class
                   if e.pure then ub "[class.abstract]/6" "a virtual call of a pure virtual function"
                   -- `this`: the final overrider's subobject of the recorded class's object, through a
                   -- virtual base class the most derived object's (the Itanium `this` adjustment by the
                   -- virtual base offset)
-                  else pure (e.final, L.canon a.ty (o ++ e.this), e.ret)
+                  else pure (e.final, L.canon a.ty (o ++ e.this), if conv then e.ret else none)
                 | none => ub "[class.cdtor]/4" "a virtual call during destruction of a function that the class under destruction does not have"
             | some _, _ => stop (.internal "a virtual call for an object of a class that is not polymorphic")
           -- the construction states (MODEL.md 9.1), for every class: [class.base.init]/18 for the object the

@@ -1,4 +1,5 @@
 import Cxx.Sema.Elab
+import Cxx.Eval.Machine
 /-! Virtual functions: the table of final overriders of a class and the steps of construction that
 record the dynamic type (MODEL.md 14; `overriderTable`, `groupSubs`, `resolveEntry`, `liftSub`,
 `withDynamic` in `Cxx/Sema/Elab.lean`).
@@ -26,7 +27,11 @@ classes have it) and resolves each group (`resolveEntry`, [class.virtual]/2).
   (polymorphic, or with a virtual base class) makes, for a most derived object or a base class
   subobject, the step right before those of its members records the constructor's class as the dynamic
   type in every record of the object, its virtual base class subobjects' included ([class.cdtor]/4),
-  after the initializations of the base class subobjects. -/
+  after the initializations of the base class subobjects.
+- `recordSub_within`, `recordSub_self` (S20): a virtual call finds the subobject it is for in the
+  recorded class's object as before S20 wherever the record holds the class called on or a class derived
+  from it, the cases S17 handled (`recordSub` in `Cxx/Eval/Machine.lean`); only a record shared with a
+  base class whose destructor set it takes the new case. -/
 namespace VirtualProps
 open Cxx Cxx.Elab
 
@@ -282,5 +287,17 @@ theorem withDynamic_noBase (ci : ClassInfo) (path : List Nat) (parts : List (Lis
       (path, .setDynamic ci.id .constructed (ci.owners ++ ci.vowners)) :: vparts.getD [] ++ parts.flatten := by
   unfold withDynamic
   simp [dyn, hb]
+
+/-- S20: where the record's path `q` from the recorded class's object ends with the path `r` from the
+subobject called on to its record, the record holding the subobject's class or a class derived from it,
+the subobject is the one S17's computation gave: `q` without `r`. -/
+theorem recordSub_within (q r : List Nat) (h : q.drop (q.length - r.length) = r) :
+    Eval.recordSub q r = some (.inl (q.take (q.length - r.length))) := by
+  simp [Eval.recordSub, h]
+
+/-- S20: a record that holds the class called on itself, whose path from that object is the subobject's
+own path to its record: the subobject is the recorded object. -/
+theorem recordSub_self (r : List Nat) : Eval.recordSub r r = some (.inl []) := by
+  simp [Eval.recordSub]
 
 end VirtualProps

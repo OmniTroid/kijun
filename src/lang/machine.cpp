@@ -622,8 +622,14 @@ struct Machine {
     bool good = true;
     u32 w;
     CState s;
-    if (latticeOf(o, locs, cs) && innermost(locs, cs, w, s) && !isBaseOrSelf(locs[w], cs[w], o))
-      good = ub("[class.cdtor]/4", "a virtual function called through an object expression that refers to a base class subobject of the complete object of the object under construction or destruction, not to it or a base class subobject of it");
+    if (latticeOf(o, locs, cs) && innermost(locs, cs, w, s) && !isBaseOrSelf(locs[w], cs[w], o)) {
+      // the object expression refers to the lattice's root, the complete object (MODEL.md 9.1 [I]), or
+      // to one of its base class subobjects
+      bool root = locs[0].pathN == o.pathN;
+      for (u32 i = 0; root && i < o.pathN; i++) root = locs[0].path[i] == o.path[i];
+      good = root ? ub("[class.cdtor]/4", "a virtual function called through an object expression that refers to the complete object of the object under construction or destruction, not to it or a base class subobject of it")
+                  : ub("[class.cdtor]/4", "a virtual function called through an object expression that refers to a base class subobject of the complete object of the object under construction or destruction, not to it or a base class subobject of it");
+    }
     free(locs.p);
     free(cs.p);
     return good;
@@ -2097,6 +2103,7 @@ struct Machine {
       lookup::FunId fid = x.fn;
       Loc tl = l;   // the object `this` points to
       const FinalOverrider* entry = nullptr;
+      bool conv = true;   // the entry's conversion of a covariant result applies
       if (x.vcall == 0) {
         // [class.base.init]/18: a class whose constructor has not yet initialized its base class
         // subobject (its dynamic type is still a base class's)
@@ -2132,35 +2139,82 @@ struct Machine {
         Loc rp = l;
         rp.pathN = 0;
         recordPath(x.cls, rp);
-        if (dq.pathN < rp.pathN) {
-          free(params.p);
-          return internal("a record of the dynamic type that does not belong to the object");
-        }
-        u32 subN = dq.pathN - rp.pathN;
-        bool fits = true;
-        for (u32 i = 0; i < rp.pathN; i++) fits &= dq.path[subN + i] == rp.path[i];
-        Loc at;
-        if (fits) {
+        // where the subobject called on stands to the recorded class's object (recordSub in
+        // Machine.lean): `dq` is `sub` then `rp`, the subobject being the object's subobject at `sub`;
+        // or `rp` is `rel` then `dq`, the subobject containing the object at `rel`
+        auto endsWith = [](const u32* a, u32 an, const u32* b, u32 bn) {
+          if (an < bn) return false;
+          for (u32 i = 0; i < bn; i++)
+            if (a[an - bn + i] != b[i]) return false;
+          return true;
+        };
+        if (endsWith(dq.path, dq.pathN, rp.path, rp.pathN)) {
+          u32 subN = dq.pathN - rp.pathN;
+          Loc at;
           if (!extend(dobj, dq.path, subN, at)) {
             free(params.p);
             return false;
           }
-          fits = at.alloc == l.alloc && at.pathN == l.pathN;
+          bool fits = at.alloc == l.alloc && at.pathN == l.pathN;
           for (u32 i = 0; fits && i < l.pathN; i++) fits = at.path[i] == l.path[i];
-        }
-        if (!fits) {
+          if (!fits) {
+            free(params.p);
+            return internal("a record of the dynamic type that does not belong to the object");
+          }
+          for (u32 i = 0; i < prog.vtables.n && !entry; i++) {
+            const VTable& vt = prog.vtables[i];
+            if (!(vt.cls == dc)) continue;
+            for (u32 k = 0; k < vt.n && !entry; k++) {
+              const FinalOverrider& o = prog.overriders[vt.from + k];
+              bool same = o.fn == x.fn && o.subN == subN;
+              for (u32 j = 0; same && j < subN; j++) same = o.sub[j] == dq.path[j];
+              if (same) entry = &o;
+            }
+          }
+        } else if (endsWith(rp.path, rp.pathN, dq.path, dq.pathN)) {
+          // [I] (MODEL.md 14) the record, shared down the primary base classes, holds a base class whose
+          // destructor runs, reached through a call of a member function of the class called on (`f()`
+          // in it, not an explicit class member access, which /4 makes undefined above): the final
+          // overrider in that base class of the function `x.fn` overrides there ([class.cdtor]/4's first
+          // sentence; overriddenEntry in Machine.lean)
+          u32 relN = rp.pathN - dq.pathN;
+          Loc at, ob;
+          bool fits = !(dc == x.cls) && derivesFrom(x.cls, dc) && extend(l, rp.path, relN, at) && extend(dobj, nullptr, 0, ob);
+          fits = fits && at.alloc == ob.alloc && at.pathN == ob.pathN;
+          for (u32 i = 0; fits && i < at.pathN; i++) fits = at.path[i] == ob.path[i];
+          if (!fits) {
+            free(params.p);
+            return internal("a record of the dynamic type that does not belong to the object");
+          }
+          const VTable* dt = nullptr;
+          const VTable* ct = nullptr;
+          for (u32 i = 0; i < prog.vtables.n; i++) {
+            if (!dt && prog.vtables[i].cls == dc) dt = &prog.vtables[i];
+            if (!ct && prog.vtables[i].cls == x.cls) ct = &prog.vtables[i];
+          }
+          for (u32 k = 0; dt && k < dt->n && !entry; k++) {
+            const FinalOverrider& o = prog.overriders[dt->from + k];
+            bool prefix = o.subN <= dq.pathN;
+            for (u32 j = 0; prefix && j < o.subN; j++) prefix = o.sub[j] == dq.path[j];
+            bool overrides = false;
+            for (u32 m = 0; prefix && ct && m < ct->n && !overrides; m++) {
+              const FinalOverrider& c = prog.overriders[ct->from + m];
+              overrides = c.fn == o.fn && c.final_ == x.fn;
+            }
+            if (prefix && overrides) entry = &o;
+          }
+          if (entry) {
+            const TFun* fe = prog.def(entry->final_);
+            const TFun* f0 = prog.def(x.fn);
+            if ((fe == nullptr) != (f0 == nullptr) || (fe && !(fe->ret == f0->ret))) {
+              free(params.p);
+              return stop("limit", "a virtual call during destruction whose final overrider in the class under destruction has another return type is not modelled");
+            }
+            conv = false;
+          }
+        } else {
           free(params.p);
           return internal("a record of the dynamic type that does not belong to the object");
-        }
-        for (u32 i = 0; i < prog.vtables.n && !entry; i++) {
-          const VTable& vt = prog.vtables[i];
-          if (!(vt.cls == dc)) continue;
-          for (u32 k = 0; k < vt.n && !entry; k++) {
-            const FinalOverrider& o = prog.overriders[vt.from + k];
-            bool same = o.fn == x.fn && o.subN == subN;
-            for (u32 j = 0; same && j < subN; j++) same = o.sub[j] == dq.path[j];
-            if (same) entry = &o;
-          }
         }
         if (!entry) {
           free(params.p);
@@ -2195,7 +2249,7 @@ struct Machine {
       // [expr.call]/7: the implicit object parameter refers to the object; `this` points to it, for
       // the final overrider to its object of the final overrider's class
       self = ptrVal(addrOf(tl));
-      covariant = entry && entry->ret.v != NONE ? entry : nullptr;
+      covariant = entry && conv && entry->ret.v != NONE ? entry : nullptr;
     } else if (!f) {
       // the one external function the machine models, by its name with C language linkage
       // ([dcl.link]/7): C's putchar writes the argument converted to unsigned char and returns it
