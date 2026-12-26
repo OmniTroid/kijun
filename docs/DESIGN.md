@@ -112,7 +112,12 @@ section numbers below refer to it.
   its candidates from the complete classes' records); the parser records it on the class's definition
   (`ClassDef.assignUsings`) and semantic analysis takes the set from the complete base class
   (`ClassInfo.assignSet`) at the closing brace (MODEL.md 2.1). Events for implicitly declared members would
-  change every program's log.
+  change every program's log. S31 adds nothing to the log or the reads: a class or an enumeration declared
+  beside a declaration of another kind of its name is a `decl` or `member` event as before, and the reads
+  `names(scope, name)` and `member(cls, name)` answer it; only what the searches keep of the events they read
+  changed ([basic.lookup.general]/4), so `Read.matches` and the reuse theorem are unchanged. The members of
+  anonymous unions, which a class of their name conflicts with although the log records them as non-types,
+  are a list the parser keeps beside the log (`State.anonMembers`), cut with it.
 - A field of type `T?~` is an optional printed only when present (S24), as `T*~` is a list printed only
   when not empty: `Fun.free`'s namespace, `ns:NsId?~`, so that the printed table of functions of a
   program without a namespace-definition stays as it was. In C++ the test is the ID's `NONE`, or the
@@ -713,8 +718,13 @@ Where the work actually stands, and what was deliberately done out of order:
   and those naming assignment operators: the member candidates of `=` the search for `operator=` finds, the
   class's own and those its using-declarators name less those /11 hides, the implicitly declared ones hiding
   too, with /12's implicit object parameter, the object converted to the operator's class, access through the
-  using-declarator, /8 and /14 after the hiding, no event and no new function (S30), and so is
-  overloading of functions, member functions,
+  using-declarator, /8 and /14 after the hiding, no event and no new function (S30), and a class or an
+  enumeration beside a variable, data member, function or enumerator of its name in one scope, in either
+  order and in namespace, block and class scopes: [basic.lookup.general]/4 in every single search, class
+  searches included (after the replacement of member using-declarators and a type-only restriction), the
+  hidden class or enumeration reported by the innermost lookup so a declaration of it redeclares it, and
+  qualified elaborated-type-specifiers and nested-name-specifiers type-only, no event and no read (S31), and so
+  is overloading of functions, member functions,
   constructors and assignment operators (S3, S4); templates are not.
 - Step 1 is built for what the subset uses (S6):
   - the schema generator, with one schema, the event log and the tables of entities

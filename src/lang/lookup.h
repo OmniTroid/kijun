@@ -148,8 +148,12 @@ struct Found {
   // Every declaration the search found, with its kind, latest first, before the classes and
   // enumerations among them are discarded because of other declarations ([basic.lookup.general]/4):
   // the set a using-declarator names, in which "class and enumeration declarations that would be
-  // discarded are merely ignored when checking for ambiguity" ([namespace.udecl]/1); `namedN` from
-  // `namedFrom` of `npool` (State::namedPool).
+  // discarded are merely ignored when checking for ambiguity" ([namespace.udecl]/1); and for the lookup
+  // of the declarations a new one corresponds to (Innermost), the class or enumeration of the scope a
+  // declaration of another kind hides there, which a declaration of it redeclares
+  // ([basic.scope.scope]/4; Parser::hiddenType); `namedN` from `namedFrom` of `npool`
+  // (State::namedPool). The class search of a member using-declarator's lookup takes every member it
+  // found from the log instead (State::ownNamed).
   // For the lookup of the declarations a new one corresponds to (Innermost), the declarations named
   // by the using-declarators of the innermost scope, which correspond to no declaration
   // ([basic.scope.scope]/4) but may potentially conflict with it ([namespace.udecl]/10): `viaN` from
@@ -536,7 +540,7 @@ struct State {
   // The latest declaration among the events that answer `.names s n` that `w` considers, with the
   // lookup set ([basic.lookup.general]/3, /4; declOf): the declarations readNames gives, those of
   // types discarded if any other is found, so a class or an enumeration is hidden by a variable, a
-  // function or an enumerator ([basic.scope.hiding]/2); all of them as Found.named. Without a
+  // function or an enumerator ([basic.lookup.general]/4); all of them as Found.named. Without a
   // using-declarator among them the lookup set is the events of the scope's declarations of the
   // found kind, a type or not, up to the one found (`in`, `set`; lookupSet), else in the pool.
   bool declOf(ScopeId s, Str n, Want w, bool replace, Found& out, Vec<Named>* via = nullptr) const {
@@ -882,7 +886,7 @@ struct State {
   }
 
   // The lookup set of a classification (Found.decls in Lookup.lean): the declarations of the name
-  // found in the scope or the class where it was found, of the kind found ([basic.scope.hiding]/2),
+  // found in the scope or the class where it was found, of the kind found ([basic.lookup.general]/4),
   // latest first.
   void lookupSet(const Found& f, Str n, Vec<u32>& out) const {
     if (f.pool) {

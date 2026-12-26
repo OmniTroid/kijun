@@ -2416,8 +2416,6 @@ struct Parser {
     }
   }
 
-  // A member named `n`: [class.mem.general]/8, a member is not declared twice; one that would
-  // hide a member type of the same name ([basic.scope.hiding]/2) is not accepted yet.
   // A member named `n` that is not a type: [class.mem.general]/8, a member is not declared twice, and
   // a typedef-name of its name conflicts with it ([basic.scope.scope]/4, /6). A member class or
   // enumeration of its name does not correspond to a data member or a member function, which hides it

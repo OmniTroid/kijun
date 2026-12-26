@@ -330,7 +330,7 @@ are discarded if any other declarations are found", so after `using B::x; using 
 variable) the variable is found and `struct x` finds the class, in either order ([namespace.udecl]/10,
 example; `udecl-var-class.cpp`); before S26 the lookup set was the declarations of the latest one's kind, a
 type or not, which is the same unless a class or an enumeration is declared after a declaration of another
-kind of its name in one scope, which the parser does not accept (not in the reference yet). [I] /4 discards
+kind of its name in one scope, which the parser accepts since S31 (below). [I] /4 discards
 classes and enumerations, not type aliases; a type alias and a declaration of another kind of its name in
 one scope potentially conflict ([basic.scope.scope]/4, /6), so the reference discards every type, which
 differs only in programs that are ill-formed. With no using-declarator in the log every search is S25's
@@ -362,11 +362,16 @@ make invalid (`mudecl-decides-ambiguity.cpp`), a class derived from `D` finds `D
 (`mudecl-further-derived.cpp`), and the merge of /5 compares the declaration sets after the replacement:
 `using A::s;` in two bases found through both is the one set `{A::s}` (`mudecl-same-through-two.cpp`;
 `Found.sameDecls` compares sets, and the C++ mirror, whose lookup sets without using-declarators are the
-members of one class, compares the sets when a using-declarator gave either, `sameDeclsOf`). The lookup set
-keeps the kind of the latest member (`memberSet`), which /4 as written gives as long as a class scope holds
-no type and no other declaration of one name; the reference does not accept a member using-declarator
-naming a type beside a member of its name that is not one, or the reverse, yet ("not in the reference yet",
-`later-mudecl-type-beside-member.cpp`). Where the declarations were found is recorded beside the set
+members of one class, compares the sets when a using-declarator gave either, `sameDeclsOf`). Since S31 the
+lookup set is [basic.lookup.general]/4's after the replacement (`keptMembers`; section 2.3, S31): a
+using-declarator naming a member class beside a data member of the class, or a data member beside a member
+class, in either order, gives the data member to the search and the class to a type-only one
+(`mudecl-type-beside-member.cpp`, `mudecl-data-beside-class.cpp`); before S31 it kept the kind of the latest
+member and the reference did not accept a type beside a non-type in a class scope. The lookup for a member
+using-declarator names every declaration its search found, the classes and enumerations /4 would discard
+included (`Found.named` of the class search, [namespace.udecl]/1: "merely ignored when checking for
+ambiguity"), so `using B::g;` where `B` declares `struct g` and `int g(int)` names both
+(`mudecl-class-and-function.cpp`). Where the declarations were found is recorded beside the set
 (`Found.homes`, `Home`: each class of the subobject set in whose scope the set was found, with the
 declarations a using-declarator of that class names and its access), since access control is applied to the
 using-declarator, not to the declarations that replace it ([class.access.general]/4); a merge that shares a
@@ -381,6 +386,40 @@ nested-name-specifier names (`member`), which must be a base class of the curren
 declarations named are enumerators (/3: "shall either name an enumerator or have a nested-name-specifier
 naming a base class"), in the enumeration it names (`inScope`; /3's `using button::up;`), or in a namespace
 (`inNs`, only enumerators); every declaration named accessible (/14).
+
+**[I]** (S31) [basic.lookup.general]/4 in every single search. "After any such restriction, any declarations
+of classes or enumerations are discarded if any other declarations are found"; the note: "a type (but not a
+type alias or template) is therefore hidden by any other entity in its scope". A class or an enumeration
+does not correspond to a variable, a non-static data member other than of an anonymous union, an enumerator
+or a function of its name ([basic.scope.scope]/4), so they may inhabit one scope in either order, in
+namespace, block and class scopes. Every single search applies /4 to the declarations it found after the
+replacement of using-declarators (/3) and after the restriction a lookup makes: `declOf` in namespace and
+block scopes (S26), and since S31 the search in a class scope ([class.member.lookup]/3 is a single search):
+`keptMembers` keeps the members of the name that are not types if there is one, else all, and `memberSet`,
+`homeOf` and the member found (`memberOf`, `readOwnSet`) are those, latest first; with members of one kind
+they are S30's (`Formal/Lookup.lean`, `memberSet_same`, `homeOf_same`), and the lookup set never holds both
+(`Formal/MemberLookup.lean`, `keptMembers_one_kind`). A type-only lookup restricts first
+([basic.lookup.general]/4: "only declarations of types ... are considered"): the class search with `typeOnly`
+(`wantedMembers`) for an elaborated-type-specifier's identifier ([basic.lookup.elab]/1) and a name before
+`::` ([basic.lookup.qual.general]/1), and the qualified lookups `memberTypes(c)` and `inNs(s, types)` for a
+qualified terminal name of an elaborated-type-specifier ([basic.lookup.elab]/2), which finds a class or an
+enumeration that a declaration of another kind hides, or nothing, which is ill-formed ("if the name lookup
+does not find a previously declared type-name, the elaborated-type-specifier is ill-formed"); a name before
+`::` in a class uses `memberTypes` too. So `struct x`, `struct A::x`, `struct D::x` and `x::v` find the hidden
+class, and a type-only search in a class whose members of the name are all non-types goes on to its
+injected-class-name and to its base classes, as /4 of [class.member.lookup] says of an empty declaration
+set (`struct D::T` finds the base class's member class where `D` declares a data member `T`;
+`struct S` in `S`'s scope finds the injected-class-name beside a data member `S`, [class.mem.general]/25
+allowing one in a class without a user-declared constructor). The lookup of the declarations a new one
+corresponds to (`innermost`) reports every declaration of the scope it found, the hidden classes and
+enumerations among them (`Found.named`, in class scopes too), so a declaration of the class or enumeration
+redeclares it (`hiddenType`): `struct S;` after `int S;` redeclares the class of the scope ([class.name]/2,
+note; [dcl.type.elab]/2), a class-specifier defines it (once, [basic.def.odr]/2), and an enum-specifier of a
+hidden enumeration's name defines it again, which is ill-formed; with no hidden class, it declares a new one.
+With the class's own members of one kind its answer is S30's (`inScope_class_same`). [I] A type alias is never
+legitimately hidden: it corresponds to any other declaration of its name, so none is reported. No event and
+no read is new: the reads `names(scope, name)` and `member(cls, name)` answer the same events, so the reuse
+theorem is unchanged (`--check-reuse`).
 
 **[D]** Completeness: `complete(K, p) iff reach_from(def(K), p) or p is in a
 complete-class context of K` ([class.mem.general]/11).
@@ -2918,8 +2957,7 @@ and `Env.inClass` in `formal/Cxx/Sema/Elab.lean`):
   declaration of a type name holds no top-level qualification), of a function type or of an array
   of unknown bound; member using-declarations naming member functions (using-directives since S25,
   using-declarations at namespace and block scope since S26 and member using-declarations of other
-  members since S27 are in); a member, or an enumerator, with the
-  name of a member type of its class, which would hide it ([basic.scope.hiding]/2); a nested class
+  members since S27 are in); a nested class
   defined with a qualified name in a block scope ([class.local]/3); `::name`; the
   injected-class-name named as a member (`A::A`); and a class defined in a typedef declaration.
 
@@ -4124,11 +4162,31 @@ Interim simplifications, each to be replaced as the build order advances:
   `T (*f)(int)`); in a parameter, a parenthesized declarator, an array type, a default argument
   of a member function ([dcl.fct.default]) and `...`. Before, a parameter written so was rejected
   as ill-formed, which `int x(int(a));` is not ([dcl.ambig.res]/1).
-- **[I]** Not accepted yet: an elaborated-type-specifier that would declare a class other than
-  in `class-key identifier ;`, a class declared after a variable of the same
-  name in one scope, a class defined in a `for` statement or after other
-  specifiers, parenthesized initializers, a braced list after a compound
-  assignment, and `void()`.
+- **[I]** Not accepted yet: an elaborated-type-specifier without a nested-name-specifier that would declare a
+  class other than in `class-key identifier ;` (one with a nested-name-specifier whose type-only lookup finds
+  no type-name is ill-formed since S31, [basic.lookup.elab]/2), a class defined in a `for` statement or after
+  other specifiers, parenthesized initializers, a braced list after a compound
+  assignment, and `void()`. A class declared after a variable, a function or an enumerator of its name in one
+  scope is accepted since S31 (section 2.3).
+- **[I]** (S31) [basic.scope.scope]/4, /6 by kinds in the parser: a type alias corresponds to every other
+  declaration of its name and conflicts with it unless it denotes the same type (`notTypedef`, `aliasDecl`,
+  `freshMember`, `kindsConflict`'s `td`, unchanged); a class or an enumeration and a variable, a data member,
+  a function or an enumerator of its name do not correspond (`kindsConflict` gives `some false`, both orders),
+  and the checks that went by the kind the innermost lookup found now ask what it hides: the enumeration's
+  name in semantic analysis conflicts only with another enumeration's name (`enum E { E };`, `int E; enum E {
+  a };`), a function only with a variable or an enumerator (`enum E { a }; int E();`), before S31 called
+  "redeclaration of 'E'" and "'E' redeclared as a function" (correctness bugs). A class or an enumeration and
+  a member of an anonymous union of its name correspond ("non-static data member other than of an anonymous
+  union"): the log records those members as non-types, so the parser keeps their events beside it
+  (`State.anonMembers`) and rejects the pair in either order with the rule in the message (catalogue
+  `anonymous-union-member-beside-class`, GCC accepting). Two types of one name are [basic.link]/11's, as
+  before, also when a declaration of another kind hides the first.
+- **[I]** (S31) [class.member.lookup]/6: `struct S { struct x {}; x a; int x; };` is ill-formed, no diagnostic
+  required (the search for `x` at `x a` differs from the complete class's). The reference does not diagnose it:
+  the parser would have to remember, per class being defined, each name it classified as a member type in
+  that class's scope and compare it with every later member of the name, which is the open item of comparing
+  unqualified lookups in a class being defined with the complete class's (CLAUDE.md, "Next"); Clang and GCC
+  accept it too.
 - **[I]** A reference member bound to a temporary in aggregate
   initialization, which [class.temporary]/6 would extend, is rejected as not
   in the reference yet; so is a reference variable bound to a subobject of a
@@ -4254,8 +4312,9 @@ Interim simplifications, each to be replaced as the build order advances:
   named. A search in a class scope ([class.member.lookup]/3 to /6) looks at the class's own
   members, then its injected-class-name, and else merges the lookup sets of its base class
   subobjects (below, "Non-virtual inheritance"); a declaration in a nearer scope hides one in an enclosing scope
-  ([basic.scope.hiding]/1), and a variable, function or enumerator hides a class or enumeration of
-  its scope (/2). The questions about entities (union, final, base class, enclosing class) read the
+  ([basic.lookup.unqual]/2: the parent scope is searched only if the search finds nothing), and a
+  variable, function or enumerator hides a class or enumeration of its scope ([basic.lookup.general]/4;
+  earlier drafts' [basic.scope.hiding], which this draft moved into [basic.lookup], xrefdelta). The questions about entities (union, final, base class, enclosing class) read the
   class's events.
 - **[D]** [basic.scope.block]/1: each substatement of a selection or iteration statement has its
   own block scope, one that is a compound-statement only that one (the note); so
@@ -4314,7 +4373,7 @@ Interim simplifications, each to be replaced as the build order advances:
 - **[D]** Semantic analysis binds each unqualified-id in an expression to what the parser's lookup
   answered there, not by a search of its own: the syntax tree records with the name the lookup set
   `classify` found (`Ref`: the IDs of the declarations' events, latest first, those of the kind
-  found, [basic.lookup.general]/3, [basic.scope.hiding]/2; and the naming class of a member found in
+  found, [basic.lookup.general]/3, /4; and the naming class of a member found in
   the scope of a class, [class.access.base]/5), and each declaration in the tree carries the ID of
   its own event. Semantic analysis keeps the entities by those IDs (`Env.decls`, C++ `entityOf`):
   a variable, parameter, enumerator or enumeration name when it is declared, a member of a class at

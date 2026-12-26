@@ -112,7 +112,7 @@ DESIGN.md, build order).
   using-directives, unnamed and inline namespaces and namespace aliases (S25, below); and using-declarations
   at namespace and block scope (S26, below); and member using-declarations of members other than functions
   (S27, below), and of member functions (S28, below); and inheriting constructors (S29, below), and member using-declarations naming assignment operators (S30,
-  below).
+  below); and a class or an enumeration beside other declarations of its name in one scope (S31, below).
   `tests/run/run.py` checks each
   program's result against its expectation and against binaries built by the
   compilers.
@@ -507,29 +507,59 @@ DESIGN.md, build order).
   in the reference yet. Catalogue: `using-declarator-function-duplicate`, `trivial-assignment-base-using-declarator`,
   `trivial-assignment-member-using-declarator` (Clang and GCC), probes added to `using-declarator-hidden-inaccessible`
   and `using-declarator-hidden-ref-qualifier`.
-- Next: a member using-declarator naming a type beside a member of its name that is not one
-  ([basic.lookup.general]/4 in a class search, `later-mudecl-type-beside-member.cpp`); then [namespace.udecl]/8 for
-  functions in semantic analysis after /11's hiding (MODEL 11 [I]; S30 does it so for `operator=`); then the bug S29
-  found: a default member initializer that an implicitly defined default constructor performed in place uses
-  (`dmiInits.members`, and so an inherited constructor's plan) is not a full-expression of its own, so its
-  temporaries live to the end of the enclosing one ([intro.execution]/5; `struct D { int y = S().v; M m; }; D d;`,
-  with `~S()` printing `s` and `M()` `m`, prints `ms` where Clang and GCC print `sm`); then a way to provide
-  `<typeinfo>`'s declarations of `std::type_info` and `std::bad_cast` (DESIGN.md,
-  component 12, proposes a header of the implementation); then `dynamic_cast` to reference types and
-  `typeid`, which then wait for nothing (`std::bad_cast` for [expr.dynamic.cast]/10 and `std::type_info`,
-  which must be declared before a `typeid`, [expr.typeid]/8; [class.cdtor]/5 then reuses S22's checks); then
-  `using enum` ([enum.udecl]); then an anonymous union of a namespace with internal linkage
-  ([class.union.anon]/2, GCC rejects it); then the remaining items of S23's list: function-try-blocks and
-  noexcept-specifiers, with the noexcept operator and the implicit exception specifications of
-  [except.spec]/7 to /9; the rest of S14's list (delete-expressions, a virtual assignment operator, pointers
-  to member functions, reusing S18's representation, `sizeof(T())`); S18's small gaps (the composite type of
-  member pointers with similar but not identical member types, class names in `Ty.describe`);
-  [class.cdtor]/2's unspecified values (the provenance of glvalues obtained from `this`); block variables of
-  reference type with static storage duration, and a block variable with static storage duration first
-  initialized during the destruction of static objects; the constant initialization of a pointer converted
-  to a base class (`B* p = &d;` and the `dynamic_cast`s of S22, dynamic in both implementations today,
-  [basic.start.static]/2); S24's small follow-ups (a redeclaration by a qualified name that is not a
-  definition, default arguments in block-scope function declarations, `extern` declarations, the C++
-  ill-formed messages that still differ from the reference's); [class.member.lookup]/6 for unqualified
-  names in a class being defined (only the lookups semantic analysis makes are compared today); only after
-  those, the performance of the states' lookups (each allocation's list is scanned) and of the log's reads.
+- A class or an enumeration and other declarations of its name in one scope (S31, MODEL.md 2.3, 11 and 14): a
+  class or an enumeration does not correspond to a variable, a non-static data member other than of an anonymous
+  union, an enumerator or a function of its name ([basic.scope.scope]/4), so both tools accept them in either
+  order in namespace, block and class scopes. [basic.lookup.general]/4 is applied by every single search, the
+  class search included ([class.member.lookup]/3): after the replacement of member using-declarators and a
+  type-only restriction, classes and enumerations are discarded if any other declaration is found
+  (`keptMembers`, `memberSet`, `homeOf`, `memberOf`, `readOwnSet` with `typeOnly`, `wantedMembers`; C++
+  `readOwn`, `readOwnSet`), so `d.x`, `D::x`, `&D::x`, designators and mem-initializer-ids find the data member
+  with no change in semantic analysis; type-only lookups find the hidden class: `struct x`, `x::` (in a class
+  too, `memberTypes(c)`, C++ `Lookup::MemberTypes`), and qualified elaborated-type-specifiers, `struct A::x`
+  (`inNs(s, types)`, C++ `InNsTypes`) and `struct D::x`, ill-formed when they find no type-name
+  ([basic.lookup.elab]/2), with the member type's access (`State.memberTypeAccessible`). The innermost lookup
+  reports the hidden class or enumeration (`Found.named`, in class scopes too), so a class declaration after a
+  non-type of its name redeclares it or declares a new one (`hiddenType`, `classRedeclared` in both parsers, the
+  same keys), an enum-specifier of a hidden enumeration is a second definition ([basic.def.odr]/2), and a
+  member using-declarator names every declaration its search found ([namespace.udecl]/1, "merely ignored").
+  Conflicts by kind: a type alias with any other declaration (unchanged), a class or an enumeration with a
+  member of an anonymous union of its name (`State.anonMembers`, C++ `anonMembers`, cut by `restore`), two types
+  of one name [basic.link]/11's (unchanged). No new event and no new read: every log of an accepted program is
+  unchanged and the reuse theorem holds as it was. Bugs found and fixed: `int E; enum E { a };` at namespace
+  and block scope and as members (`enum` and `enum class`), `enum E { E };` at namespace and block scope,
+  `enum { E }; enum E { a };`, and `enum E { a }; int E();` were called ill-formed ("redeclaration of 'E'",
+  "'E' redeclared as a function"; semantic analysis's conflicts went by any entity, now by kind); and the C++
+  tool crashed on a member class defined twice (`struct S { struct x {}; struct x {}; };`): its index of
+  classes kept the latest completion of a class, which made the first definition incomplete inside itself; it
+  keeps the first now (`classIdx.done`). [I] [class.member.lookup]/6's `struct S { struct x {}; x a; int x; };`
+  (ill-formed, no diagnostic required) is not diagnosed (MODEL 14). `Formal/Lookup.lean` (`keptMembers_same`,
+  `memberSet_same`, `homeOf_same`, `inScope_class_same`) and `Formal/MemberLookup.lean` (`keptMembers_sub`,
+  `keptMembers_one_kind`, `wantedMembers_types`, `kept_types`, `memberOf_same`) prove the cheap properties.
+  Catalogue: `anonymous-union-member-beside-class`, `using-declarator-type-beside-member`,
+  `class-named-like-parameter` (GCC), `parameter-hides-class-in-body` (Clang).
+- Next: [namespace.udecl]/8 for member functions in semantic analysis after /11's hiding (MODEL 11 [I]; S30 does
+  it so for `operator=`); then the bug S29 found: a default member initializer that an implicitly defined default
+  constructor performed in place uses (`dmiInits.members`, and so an inherited constructor's plan) is not a
+  full-expression of its own, so its temporaries live to the end of the enclosing one ([intro.execution]/5;
+  `struct D { int y = S().v; M m; }; D d;`, with `~S()` printing `s` and `M()` `m`, prints `ms` where Clang and
+  GCC print `sm`; probe `~/s29/dmitemp.cpp`); then a way to provide `<typeinfo>`'s declarations of
+  `std::type_info` and `std::bad_cast` (DESIGN.md, component 12, proposes a header of the implementation); then
+  `dynamic_cast` to reference types and `typeid`, which then wait for nothing (`std::bad_cast` for
+  [expr.dynamic.cast]/10 and `std::type_info`, which must be declared before a `typeid`, [expr.typeid]/8;
+  [class.cdtor]/5 then reuses S22's checks); then `using enum` ([enum.udecl]); then an anonymous union of a
+  namespace with internal linkage ([class.union.anon]/2, GCC rejects it); then the remaining items of S23's list:
+  function-try-blocks and noexcept-specifiers, with the noexcept operator and the implicit exception
+  specifications of [except.spec]/7 to /9; the rest of S14's list (delete-expressions, a virtual assignment
+  operator and `operator=` named explicitly, `d.operator=(x)` and `&D::operator=`, pointers to member functions,
+  reusing S18's representation, `sizeof(T())`); S18's small gaps (the composite type of member pointers with
+  similar but not identical member types, class names in `Ty.describe`); [class.cdtor]/2's unspecified values
+  (the provenance of glvalues obtained from `this`); block variables of reference type with static storage
+  duration, and a block variable with static storage duration first initialized during the destruction of
+  static objects; the constant initialization of a pointer converted to a base class (`B* p = &d;` and the
+  `dynamic_cast`s of S22, dynamic in both implementations today, [basic.start.static]/2); S24's small follow-ups
+  (a redeclaration by a qualified name that is not a definition, default arguments in block-scope function
+  declarations, `extern` declarations, the C++ ill-formed messages that still differ from the reference's);
+  [class.member.lookup]/6 for unqualified names in a class being defined (only the lookups semantic analysis
+  makes are compared today; S31's `struct S { struct x {}; x a; int x; };` among them); only after those, the
+  performance of the states' lookups (each allocation's list is scanned) and of the log's reads.

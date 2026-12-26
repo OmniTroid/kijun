@@ -323,8 +323,8 @@ structure Found where
   id : Option EventId := none
   /-- The lookup set ([basic.lookup.general]/3): the declarations of the name the search found in
   the scope or the class where it found it, of the kind of the one found, a type or not, since a
-  class or enumeration is hidden by a variable, function or enumerator of its scope
-  ([basic.scope.hiding]/2); latest first, `id` the first. More than one for overloaded functions
+  class or enumeration is discarded beside a variable, function or enumerator of its scope
+  ([basic.lookup.general]/4); latest first, `id` the first. More than one for overloaded functions
   and for redeclarations. Semantic analysis binds the name to these (MODEL.md 14). -/
   decls : List EventId := []
   /-- For a member found by a search in the scope of a class, that class: the naming class
@@ -356,7 +356,11 @@ structure Found where
   /-- Every declaration the search found, with its kind, latest first, before the classes and
   enumerations among them are discarded because of other declarations ([basic.lookup.general]/4):
   the set a using-declarator names, in which "class and enumeration declarations that would be
-  discarded are merely ignored when checking for ambiguity" ([namespace.udecl]/1). -/
+  discarded are merely ignored when checking for ambiguity" ([namespace.udecl]/1), from a namespace, a
+  block or a class scope; and for the lookup of the declarations a new one corresponds to
+  (`innermost`), the class or enumeration of the scope that a declaration of another kind of its name
+  hides there, which a declaration of the class or enumeration corresponds to and so redeclares
+  ([basic.scope.scope]/4; `Parse.hiddenType`). -/
   named : List (EventId × Kind) := []
   /-- For the lookup of the declarations a new one corresponds to (`innermost`), the declarations
   named by the using-declarators of the innermost scope, which correspond to no declaration
@@ -539,12 +543,13 @@ def declsOf (evs : Log) (w : Want) (replace : Bool) : List (EventId × Kind) :=
 /-- The latest declaration among the events that answer `.names s n` that `w` considers, with the
 lookup set ([basic.lookup.general]/3, /4): the declarations `declsOf` gives, those of types discarded if
 any other is found, so a class or an enumeration is hidden by a variable, a function or an enumerator
-([basic.scope.hiding]/2). [I] /4 discards the declarations of classes and enumerations, not those of
+(/4's note). [I] /4 discards the declarations of classes and enumerations, not those of
 type aliases; a type alias and a declaration of another kind of its name in one scope correspond and
 potentially conflict (/4, /6), so they are never both found in a program that is not ill-formed.
 Before S26 the lookup set was the declarations of the latest one's kind, a type or not, which is the
 same unless a class or an enumeration is declared after a declaration of another kind of its name in
-one scope, which the parser does not accept ("not in the reference yet"). -/
+one scope, which the parser accepts since S31; the class search applies /4 likewise since S31
+(`keptMembers`). -/
 def declOf (evs : Log) (w : Want) (replace : Bool := true) : Option Found :=
   let all := declsOf evs w replace
   let ds := if all.any (!·.2.isType) then all.filter (!·.2.isType) else all
