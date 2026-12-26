@@ -620,7 +620,10 @@ Where the work actually stands, and what was deliberately done out of order:
   base classes comes from the log (S9, MODEL 14). The members of a class being defined have their
   entities at their point of declaration, with their places among the subobjects, so class member
   access and `&C::m` in the class's own definition are built from them as in a complete class (S12,
-  MODEL 14); only member function calls there still wait for the class's records. The variant
+  MODEL 14); since S21 its member functions have their records (with their `FunId`s) at their points
+  of declaration too, so member function calls there, `C::f()`, `f()`, `E.f()` and `E->f()`, are
+  resolved among the functions declared before them, and only assignments and default arguments of
+  member functions there still wait for the class's closing brace. The variant
   members of anonymous union members are initialized by mem-initializers, with the variant-member
   rules of [class.base.init] for a union's own constructors as well, and named by pointers to
   members, whose value is the path of the subobject it selects, compared for equality as semantic

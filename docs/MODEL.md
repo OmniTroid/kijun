@@ -222,10 +222,23 @@ redeclaration without a linkage specification keeps ([dcl.link]/6). `move` marks
 declared move assignment operator, whose parameter `X&&` the subset has no type for. Semantic
 analysis decides each declaration's function from its key before it stores the ID (E1): the first
 entry whose key it has, or else a new entry at the end (`Funs.declare`). A class's member functions
-get theirs at its completion, those it declares in the order of its member-specification, then
-those implicitly declared: the default constructor, the copy constructor, the copy and move
-assignment operators and the destructor ([class.default.ctor]/1, [class.copy.ctor]/6,
-[class.copy.assign]/2, /4, [class.dtor]/2). `Fun.same` is not transitive (C language linkage,
+that it declares get theirs at their points of declaration ([basic.scope.pdecl]/1), as analysis
+reaches them among its members (`Env.declareMethod`; C++ `declareMethod`), constructors, destructors
+and assignment operators included; the parser records each one's place among the data members and
+nested definitions (`MethodDef.place`), since a constructor or destructor has no event. Those it
+declares implicitly get theirs at its completion: the default constructor, the copy constructor, the
+copy and move assignment operators and the destructor ([class.default.ctor]/1, [class.copy.ctor]/6,
+[class.copy.assign]/2, /4, [class.dtor]/2). **[D]** (S21) The table is therefore in the order of the
+member-specification, the functions of a nested class, declared and implicit, where that class is.
+Until S20 a class decided its declared functions' IDs at its closing brace, after the functions of
+the classes nested in it; a member function's record now carries its `FunId` from its point of
+declaration, for calls in the class's own definition (MODEL 14), so where a member function precedes
+a nested class the table's entries come in another order and the IDs printed in it (and in the
+variables' `param` keys) differ. Nothing orders the IDs, and no outcome, message or event of the log
+changed: in S21 the `events` output of nine programs of `tests/run` changed only in that order
+(`base-access`, `base-lookup`, `base-scopes`, `complete-nested-defined-later-in-body`,
+`entity-class-in-member-body`, `lookup-ccc-nested-class-later`, `nest-basic`, `nest-lookup`,
+`translate-class-then-use`), identically in both implementations. `Fun.same` is not transitive (C language linkage,
 ref-qualifiers), as `correspond` is not; the table only gets an entry that no earlier entry's key
 corresponds to (`Reduced`), and where corresponding is not transitive the program is ill-formed or
 not in the reference before an ID matters. `Formal/Entities.lean` proves that a declaration's ID names
@@ -3011,7 +3024,7 @@ Interim simplifications, each to be replaced as the build order advances:
   the scope of a class, [class.access.base]/5), and each declaration in the tree carries the ID of
   its own event. Semantic analysis keeps the entities by those IDs (`Env.decls`, C++ `entityOf`):
   a variable, parameter, enumerator or enumeration name when it is declared, a member of a class at
-  its point of declaration in the member-specification (a member function at the class-head), with
+  its point of declaration in the member-specification (a member function too since S21), with
   what its declaration says of it, checked at the closing brace against what the complete class
   says (`classEntities`, S12). A name denotes the entity of the first declaration of its
   lookup set that has one (`Env.bound`); a member found from a class derived from the one that
@@ -3136,7 +3149,12 @@ Interim simplifications, each to be replaced as the build order advances:
   that the parser's unqualified lookups make in a member-specification are not compared, so
   `int x; struct S { static const int n = sizeof(x); char x; };` runs, as the compilers run it
   (`lookup-unqualified-differs-complete.cpp`); comparing them needs the parser to keep those
-  searches until the class is complete. A member function call cannot reach the case yet (below).
+  searches until the class is complete. Member function calls reach the case since S21: `C::f()`,
+  `E.f()` and `E->f()` are compared as data members are
+  (`ill-member-call-in-class-differs-complete.cpp`, `ill-member-call-in-class-object-differs-complete.cpp`),
+  while an unqualified `f()` is bound by the parser's lookup, which is not compared, so
+  `static int f(long); static inline int x = f(1); static int f(int);` calls `f(long)`, as Clang and
+  GCC do (`member-call-in-class-unqualified-differs-complete.cpp`).
   Tests of programs ill-formed with no diagnostic required say so in their expectation, and
   `tests/run/run.py` then lets a compiler accept them.
 - **[D]** Where an expression of a member-specification is evaluated: one that must be a constant
@@ -3152,17 +3170,80 @@ Interim simplifications, each to be replaced as the build order advances:
   dynamic initialization, run by the machine with the other non-block variables in their order
   ([basic.start.dynamic]/3), after the class is complete, so its layout and the cells of subobjects
   exist then; a default member initializer and a member function body are complete-class contexts.
-  So the machine needs nothing new for accesses built in a class's definition. (`E.m` for a static
+  So the machine needs nothing new for accesses built in a class's definition, nor for the member
+  function calls built there since S21: one in an inline static data member's initializer is part of
+  its dynamic initialization, run once the class is complete, and runs the definition of its `FunId`
+  (`Program.def?`), a virtual one by the record of the dynamic type, as any call does; S19's checks
+  apply, so `s.g()` there for `S::s`, defined after the member and so initialized after it
+  ([basic.start.dynamic]/3), is undefined if S has a non-trivial constructor ([basic.life]/7,
+  `ub-member-call-in-class-before-ctor.cpp`) and runs if its constructor is trivial. (`E.m` for a static
   member `m` is `(E, m)`, a constant expression when `m` is one: the comma's left operand, naming a
   variable, evaluates nothing [expr.const.core]/2 excludes, [expr.comma]/1; both implementations
   lacked the comma in constant evaluation before S12.)
-- **[I]** Not in the reference yet, though the draft allows it: a member function call `E.f()`,
-  `E->f()` or `C::f()` in the definition of the class, which needs overload resolution among the
-  member functions of a class whose records (`ClassInfo.methods`) exist only at its closing brace
-  ("a call of a member function of a class in its definition is not in the reference yet",
-  `incompleteCall`). Before S9 it was called ill-formed. The two other constructs listed here until
-  S13, a pointer to a member of an anonymous union member and a mem-initializer naming one, run
-  since S13 (the anonymous union entries above).
+- **[D]** A member function has its record from its point of declaration ([basic.scope.pdecl]/1),
+  not from the completion of its class (S21), as a data member has its entity (S12). As analysis
+  reaches a member function among the members (`elabItems`, by `MethodDef.place`), `Env.declareMethod`
+  (C++ `declareMethod`) decides its function from its key (section 3), binds its entity, moves the
+  point past its event, and, for one that is not a constructor, a destructor or an assignment
+  operator, binds its record (`Env.recs`, by its event): its name, return and parameter types, cv- and
+  ref-qualifiers, `static`, access, `deleted`, its `FunId`, and whether it is virtual, declared
+  `virtual` or overriding a virtual function of a base class ([class.virtual]/1, /2), the base classes
+  being complete at the base-clause ([class.derived.general]/2). Whether it is pure or `final`, the
+  checks of its declaration (`checkM`) and of overriding, and the class's table of final overriders
+  stay at the closing brace, with their messages; there the class checks that the records bound are
+  what the complete class says of its member functions but for pure and `final` (`Env.recordsAre`;
+  C++ `recordsBound`), with an internal error if not. `Formal/Binding.lean` proves that a passing check
+  means the records are exactly those (`records_checked`). A call of a member function in the
+  definition of its class ([expr.ref]/5) takes as candidates the records whose events are in the
+  lookup set (`Env.candidates`; `candidates_defined_in_set`); in a complete class it takes those of
+  `ClassInfo.methods`, as before (`candidates_complete`), so a complete class keeps its path exactly.
+  `C::f()` in the member-specification is looked up from the point with the comparison of
+  [class.member.lookup]/6 (`Env.memberLookup`), a member declared later giving "no member named ...
+  declared before this point"; `C::f()` and an unqualified `f()` where there is no `this` (outside a
+  complete-class context, [expr.prim.this]/4, /6) take the contrived object of [over.call.func]/3, so
+  a non-static member function selected for one makes the call ill-formed, in an unevaluated operand
+  too, since only a non-static data member may be named there without an object
+  ([expr.prim.id.general]/4): "the member function ... is called without an object". `E.f()` and
+  `E->f()` take `E` (/2). A call of a function that returns the class being defined is a prvalue of an
+  incomplete class type, ill-formed even in `sizeof` ([expr.call]/15, [basic.lval]/9). The call node
+  carries the selected function's `FunId` and, for a virtual function called without qualification, a
+  `VCall`. Constant evaluation evaluates no call (no function of the subset is constexpr,
+  [expr.const.core]/2): a call in a bit-field width, a member enumerator's value or a const static data
+  member's initializer is "not a constant expression" with the existing messages. Every program that
+  ran before translates as before, its `events` output but for the order of the table of functions
+  (section 3); these stopped as not in the reference yet and now run or are ill-formed: `S::f()` in
+  `sizeof` there (`member-call-in-class-sizeof.cpp`, formerly `later-member-call-in-class.cpp`),
+  calls in inline static data members' initializers, of the class's own functions, a base class's and
+  an enclosing class's, overloads, private and protected ones; and `E.f()`, `E->f()` there, which GCC
+  runs and Clang rejects (catalogue `member-access-in-class-definition`, probes 17 to 24). Not in the
+  reference yet, as before: an assignment `s = t` to an object of a class in its definition (the member
+  candidates are a search in its scope, [over.match.oper]/3, and assignment operators have no records
+  before the closing brace; before S21 it was called ill-formed, "the class is incomplete here",
+  though with a user-declared `operator=` declared before it the draft makes it well-formed; Clang and
+  GCC reject it, Clang as any member access into the class there, GCC calling `S::s` of incomplete
+  type: a catalogue entry once the reference runs it); default arguments of member functions (`later-default-arg-member.cpp`). A
+  constructor call `S(1)` there is a prvalue of an incomplete class type, ill-formed as before
+  ([basic.lval]/9).
+- **[D]** A derived-to-base conversion needs the derived class complete: a pointer to `D` converts to
+  a pointer to its base class `B` only where `D` is a complete class type ([conv.ptr]/3), and so `B`
+  is reference-compatible with `D` only there ([dcl.init.ref]/4), the implicit object parameter of a
+  member function of `B` included ([over.match.funcs.general]/4, /5). The C++ implementation required
+  it (`baseSteps` through the class's record); the reference did not (`Env.baseSteps`, `icsObject`), so
+  until S21 it accepted `static inline B* p = &d;` and `f(d)` for `int f(B&)` in the definition of `D`,
+  which the C++ implementation calls ill-formed; no test had either. Both now require it, and `d.h()`
+  there, `h` a non-static member function of `B`, is ill-formed: "the object expression ... does not
+  convert to the base class that declares it" (GCC agrees; Clang accepts `&d` converted there,
+  catalogue `base-conversion-incomplete-class`, and rejects the others).
+- **[I]** Found in S21, not yet fixed: a variable with static storage duration initialized by a
+  pointer converted to a base class, `B* S::p = &S::s;`, is an address constant and so
+  constant-initialized ([basic.start.static]/2, [expr.const.core]); both implementations recognize
+  only addresses without a conversion (`constInit`, `constAddr`), so they initialize it dynamically,
+  and a variable initialized before it that reads it reads a null pointer, where Clang and GCC read the
+  address. No test depends on it; the fix must keep a conversion to a virtual base class, whose result
+  depends on the object ([conv.ptr]/3), out of constant initialization.
+- **[I]** The two other constructs listed here as not in the reference yet until S13, a pointer to a
+  member of an anonymous union member and a mem-initializer naming one, run since S13 (the anonymous
+  union entries above).
 - **[I]** Not accepted yet: an opaque-enum-declaration, an enum-specifier
   after other specifiers or in a `for` statement, and a variable declared
   before an enumeration of the same name in one scope.

@@ -256,10 +256,22 @@ DESIGN.md, build order).
   `formal/Cxx/Sema/Elab.lean`, `buildTable` in `src/lang/sema.cpp`) and the record of the dynamic type
   (`Val.dyn`, C++ `VK::Dyn` with `dynPaths`) are described in MODEL 14, "Virtual functions";
   `Formal/Virtual.lean` proves that without virtual bases the table is S15's.
-- Next: member function calls in the class's own definition (S12, `E.f()`, `C::f()`); then S14's list
-  (`dynamic_cast` and `typeid`, whose [class.cdtor]/5, /6 rules use the construction states,
-  delete-expressions, a virtual assignment operator, pointers to member functions, reusing S18's
-  representation, `sizeof(T())`); S18's small gaps (the composite type of member pointers with similar but
-  not identical member types, class names in `Ty.describe`); [class.cdtor]/2's unspecified values (the
-  provenance of glvalues obtained from `this`); block variables of reference type with static storage
-  duration; only after those, the performance of the states' lookups (each allocation's list is scanned).
+- Member function calls in the class's own definition (S21): each member function has its record
+  (`Env.recs`, C++ `recs`: name, types, qualifiers, `static`, access, `deleted`, `virt`, its `FunId`)
+  at its point of declaration, reached by its place among the members (`MethodDef.place`,
+  `Env.declareMethod`), and checked at the closing brace against the complete class
+  (`Env.recordsAre`); `C::f()`, `f()`, `E.f()` and `E->f()` there take their candidates from those
+  records (`Env.candidates`), with the contrived object of [over.call.func]/3 where there is no `this`
+  and [class.member.lookup]/6 compared for `C::f()` and `E.f()`. The table of functions is in the
+  order of the member-specification (MODEL 3 [D]). A derived-to-base conversion needs the derived
+  class complete in both implementations ([conv.ptr]/3, [dcl.init.ref]/4). Assignments to an object of
+  a class in its definition and default arguments of member functions stop as not in the reference yet.
+- Next: S14's list (`dynamic_cast` and `typeid`, whose [class.cdtor]/5, /6 rules use the construction
+  states, delete-expressions, a virtual assignment operator, pointers to member functions, reusing S18's
+  representation, `sizeof(T())`); S18's small gaps (the composite type of member pointers with similar
+  but not identical member types, class names in `Ty.describe`); [class.cdtor]/2's unspecified values
+  (the provenance of glvalues obtained from `this`); block variables of reference type with static
+  storage duration, and a block variable with static storage duration first initialized during the
+  destruction of static objects; the constant initialization of a pointer converted to a base class
+  (`B* p = &d;`, dynamic in both implementations today, [basic.start.static]/2); only after those, the
+  performance of the states' lookups (each allocation's list is scanned).
