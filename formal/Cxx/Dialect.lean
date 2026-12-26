@@ -643,6 +643,11 @@ def catalogue : List Entry := [
     standard := "During the destruction of D's base class subobject B, a virtual call through an explicit class member access whose object expression refers to B's sibling A, a base class subobject of the complete object that is neither B nor a base of B, has undefined behavior, so it is not a core constant expression."
     behavior := "Clang's and GCC's constant evaluations accept the call, Clang running A's own function and GCC D's final overrider."
     switch := none
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "cdtor-own-initializer-constant", kind := .extension, rules := ["[basic.scope.pdecl]/1", "[class.cdtor]/1", "[class.cdtor]/3", "[expr.const.core]/2"]
+    standard := "A variable is declared before its initializer, so the initializer can name it; for an object with a non-trivial constructor, forming a pointer to one of its non-static members there, before its constructor begins, has undefined behavior, so it is not a core constant expression: `constexpr S s(&s.a);`, and a local `S s(&s.a);` in a function called by a constant expression, are ill-formed."
+    behavior := "Clang's and GCC's constant evaluations accept both (both diagnose calling a member function of the object, reading its member, or applying a pointer to member to it there)."
+    switch := none
     clang := .has probed, gcc := .has probed, msvc := .unknown }
 ]
 
