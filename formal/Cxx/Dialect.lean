@@ -803,7 +803,27 @@ def catalogue : List Entry := [
     standard := "For `X { M m; }`, with `M` as in `trivial-assignment-base-using-declarator`, overload resolution for the xvalue member selects `B`'s move assignment operator named by `M`'s using-declarator, so `X`'s implicit move assignment operator assigns `m` as if by that call (/12): its `B` subobject only. [I] /9 calls it trivial, the operator selected for a member needing only to be trivial (for a base class subobject it must also be a direct member of that class), which is possibly a Core issue: a trivial assignment that does not assign all of the object."
     behavior := "Clang and GCC copy the whole member, `M::w` included, as for a trivial assignment of the whole object."
     switch := none
-    clang := .has probed, gcc := .has probed, msvc := .unknown }
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "anonymous-union-member-beside-class", kind := .extension, rules := ["[basic.scope.scope]/4", "[basic.scope.scope]/6", "[class.union.anon]/1"]
+    standard := "A class or an enumeration and a member of an anonymous union of its name, bound in one scope, correspond (/4 exempts from correspondence a type beside a \"non-static data member other than of an anonymous union\") and denote different entities, so they potentially conflict and the program is ill-formed: in a class, in either order (probes 1, 2, 4 for an enumeration), and in a block (probe 3)."
+    behavior := "GCC accepts the class or enumeration and the member; Clang rejects them (\"redefinition of 'x' as different kind of symbol\", \"member of anonymous union redeclares 'x'\")."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "using-declarator-type-beside-member", kind := .missing, rules := ["[namespace.udecl]/10", "[basic.scope.scope]/4", "[basic.lookup.general]/3", "[basic.lookup.general]/4"]
+    standard := "`using B::x;` naming the member class `B::x` and a data member `int x` of the class do not correspond, so they do not conflict in either order; the class search replaces the using-declarator by the class and discards it beside the data member, so `d.x` is the data member and `struct D::x` the class; in a class derived from it, `x` finds that data member too (probe 2)."
+    behavior := "GCC rejects the using-declarator after the data member (\"'B::x' invalid in 'struct D' because of local member 'int D::x' with same name\"), and in the further derived class takes `x` for the type; Clang follows the draft."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "class-named-like-parameter", kind := .missing, rules := ["[basic.scope.block]/2", "[basic.scope.scope]/4"]
+    standard := "A class declared in the outermost block of a function body with the name of a parameter does not correspond to the parameter (a type and a variable), so it does not potentially conflict with it, and /2 does not make the program ill-formed."
+    behavior := "GCC rejects the class (\"declaration of 'struct f(int)::x' shadows a parameter\")."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "parameter-hides-class-in-body", kind := .nonconforming, rules := ["[basic.scope.param]/1", "[basic.scope.block]/1", "[basic.lookup.unqual]/2"]
+    standard := "The compound-statement of a function body has a block scope of its own, nested in the function parameter scope, so an unqualified name used in the body after a class of its name declared there finds the class before the parameter: `sizeof(x)` is the size of the class."
+    behavior := "Clang finds the parameter, as if the parameters and the class were bound in one scope where the variable hides the class, and gives the size of `int`. GCC rejects the class (`class-named-like-parameter`), so the probe does not tell what its lookup would find."
+    switch := none
+    clang := .has probed, gcc := .unknown, msvc := .unknown }
 ]
 
 /-- The catalogue and the dialects agree: where an entry is modelled and a compiler's
