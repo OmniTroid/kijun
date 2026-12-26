@@ -791,9 +791,24 @@ def catalogue : List Entry := [
     clang := .has probed, gcc := .lacks probed, msvc := .unknown },
   { id := "using-declarator-function-duplicate", kind := .extension, rules := ["[namespace.udecl]/8"]
     standard := "A member function named by two using-declarators that inhabit the same class scope makes the program ill-formed, also when they name it through different nested-name-specifiers: `using C1::f; using C2::f;` both naming `A::f` through two base classes of `A`, and `using A::operator=; using C::operator=;` both naming `A::operator=(int)`, the second through `C`'s using-declarator (probe 2)."
-    behavior := "Clang and GCC accept the second using-declarator when its nested-name-specifier differs from the first's (GCC rejects it for a data member, `using-declarator-member-duplicate`)."
+    behavior := "Clang and GCC accept the second using-declarator when its nested-name-specifier differs from the first's (GCC rejects it for a data member, `using-declarator-member-duplicate`), also when /11 hides from both some of the functions they name but not the others: `A::f(double)` beside a hidden `A::f(int)` (probe 3), and `A::f() const`, which does not correspond to `D::f()` (probe 4)."
     switch := none
     clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "using-declarator-hidden-duplicate", kind := .missing, rules := ["[namespace.udecl]/8", "[namespace.udecl]/11"]
+    standard := "A base member function that, considered as a member of `D`, corresponds to a function `D` declares is not in the set any using-declarator of `D` names (/11), so it is named by none, and two using-declarators that would name it do not make the program ill-formed (/8: \"if a declaration is named by two using-declarators\"): `using B::f; using B::f;` beside `D::f(int)`, which hides `B::f(int)`. [I] Read literally (MODEL.md 11); possibly a Core issue, /8 being meant to forbid a using-declarator repeated in a class."
+    behavior := "Clang and GCC reject the second using-declarator as a redeclaration of the first when their nested-name-specifiers are the same (they accept it when they differ)."
+    switch := none
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "using-declarator-ignored-class-duplicate", kind := .extension, rules := ["[namespace.udecl]/1", "[namespace.udecl]/8", "[basic.lookup.general]/4"]
+    standard := "A using-declarator names the set of declarations its lookup finds, a class that [basic.lookup.general]/4 would discard included (/1: \"merely ignored when checking for ambiguity\"), so two using-declarators of a class whose lookups find the class `A::g` beside the function `A::g` both name the class, and the program is ill-formed (/8), though `D::g(int)` hides the function (/11)."
+    behavior := "Clang and GCC accept the second using-declarator: the class they do not count as named."
+    switch := none
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "aggregate-default-member-initializer-temporary", kind := .nonconforming, rules := ["[intro.execution]/5", "[dcl.init.aggr]/6", "[class.temporary]/4"]
+    standard := "In aggregate initialization (`D d{};`, `D d = {};`, [dcl.init.list]/3), \"performing the initialization of the entity (including evaluating default member initializers of an aggregate) is also considered part of the full-expression\" ([intro.execution]/5), so a temporary a default member initializer creates is destroyed at the end of the init-declarator, after the later members are initialized ([class.temporary]/4); also for an aggregate member copy-initialized from `{}` (probe 3). A default member initializer a constructor uses is a full-expression of its own."
+    behavior := "Clang destroys the temporary at the end of the default member initializer, before the next member is initialized, as for a constructor."
+    switch := none
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown },
   { id := "trivial-assignment-base-using-declarator", kind := .nonconforming, rules := ["[class.copy.assign]/7", "[class.copy.assign]/9", "[class.copy.assign]/12", "[namespace.udecl]/12"]
     standard := "For `Y : M`, where `M` declares only `M& operator=(M&)` (so no move assignment operator, /4) and `using B::operator=;`, overload resolution for the xvalue `M` subobject selects `B`'s move assignment operator, which is not a direct member of `M`: `Y`'s implicit move assignment operator is not trivial (/9) and assigns the `B` subobject of its `M` subobject only (/12), leaving `M::w` as it was."
     behavior := "Clang and GCC take `Y`'s move assignment operator for trivial (`__is_trivially_assignable(Y&, Y&&)`) and copy the whole object, `M::w` included."
