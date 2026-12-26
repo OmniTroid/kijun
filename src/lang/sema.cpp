@@ -5744,6 +5744,7 @@ struct Sema {
     access.push(d.id);
     for (u32 k = 0; good && k < c.n; k++) {
       dynStep(c, Path(), k, inits);
+      basesStep(c, Path(), k, inits);
       // a base class subobject as one, without its virtual base class subobjects
       if (mem(c, k).virt) continue;
       u32 m = un(TK::Member, src);
@@ -5755,7 +5756,11 @@ struct Sema {
       good = copyElem(mem(c, k).ty, m, Path().with(k), inits, pc);
       if (good && mem(c, k).base) asBaseInits(*clsOf(mem(c, k).ty), Path().with(k), inits, from);
     }
-    if (good) dynStep(c, Path(), c.n, inits);
+    if (good) {
+      dynStep(c, Path(), c.n, inits);
+      basesStep(c, Path(), c.n, inits);
+      startSteps(Path(), inits, 0);
+    }
     // /15: the virtual base class subobjects first, once, each from the corresponding one of the
     // parameter, which only the most derived object's constructor initializes ([class.base.init]/7),
     // never an abstract class's ([special]/7)
@@ -5773,6 +5778,8 @@ struct Sema {
       good = copyElem(types.classT(v), toBase(d.id, p, src), vp, vinits, pc);
       if (good) asBaseInits(*classById(v), vp, vinits, from);
     }
+    // the most derived object's construction begins before its virtual base class subobjects'
+    if (good && c.vinitN > 0) startSteps(Path(), vinits, 0);
     access.n = savedAccess;
     subBase = sb;
     subDerived = sd;
@@ -5785,6 +5792,7 @@ struct Sema {
       tf.vinitFrom = prog.inits.n;
       tf.vinitN = vinits.n;
       for (u32 i = 0; i < vinits.n; i++) prog.inits.push(vinits[i]);
+      finishSteps(tf);
       prog.funs.push(tf);
       defined.push(fn);
     }
@@ -5857,6 +5865,8 @@ struct Sema {
       // an implicitly defined default constructor of a polymorphic class is constexpr
       // ([class.default.ctor]/4): recording the dynamic type is part of a constant initialization
       case TK::SetDynamic: return true;
+      // the construction states are part of it too (MODEL.md 9.1)
+      case TK::SetState: return true;
       case TK::Addr: case TK::Decay: return constAddr(x.a, fuel - 1);
       case TK::Build:
         for (u32 i = 0; i < x.argsN; i++)
@@ -6253,6 +6263,7 @@ struct Sema {
       tf.vinitN = vinits.n;
       for (u32 i = 0; i < vinits.n; i++) prog.inits.push(vinits[i]);
       tf.delegates = delegates;
+      if (ctor) finishSteps(tf);
     }
     free(inits.p);
     free(vinits.p);
@@ -6562,6 +6573,99 @@ struct Sema {
     if (c.nbases > 0 && k == 0) out.push(at(path, setDyn(c, DynPhase::Started, complete)));
     if (k == c.nbases) out.push(at(path, setDyn(c, DynPhase::Constructed, true)));
   }
+  // A step that records the construction state `st` (MODEL.md 9.1) of the subobjects at the paths
+  // `rels` (each its length, then its steps) from the object at the item's path (TExpr.setState); with
+  // `rels` null, the object itself.
+  u32 setState(CState st, const Vec<u32>* rels = nullptr) {
+    u32 e = mk(TK::SetState);
+    prog.exprs[e].op = static_cast<u8>(st);
+    prog.exprs[e].argsFrom = prog.args.n;
+    if (rels) {
+      prog.exprs[e].argsN = rels->n;
+      for (u32 i = 0; i < rels->n; i++) prog.args.push((*rels)[i]);
+    } else {
+      prog.exprs[e].argsN = 1;
+      prog.args.push(0);
+    }
+    return e;
+  }
+  // The step that records the base class subobjects of the object of class `c` at `path` initialized
+  // (CState::BasesConstructed), made before the initialization of its subobject `k` = c.nbases, after
+  // dynStep's (withStates in Elab.lean: inserted among the parts before the first member).
+  void basesStep(const ClassInfo& c, const Path& path, u32 k, Vec<TInit>& out) {
+    if (k == c.nbases) out.push(at(path, setState(CState::BasesConstructed)));
+  }
+  // Whether the initialization `e` is by a constructor, which records the subobject's own construction
+  // states (TExpr.byCtor).
+  bool byCtor(u32 e, u32 fuel = 1000) const {
+    if (e == NONE || fuel == 0) return false;
+    const TExpr& x = prog.exprs[e];
+    switch (x.kind) {
+      case TK::Ctor: return true;
+      case TK::SetState: return static_cast<CState>(x.op) == CState::Started;
+      case TK::AsBase:
+      case TK::InThis:
+      case TK::Target: return byCtor(x.a, fuel - 1);
+      default: return false;
+    }
+  }
+  // The steps at the start of the construction of the object at `path`, inserted at out[from] before
+  // the items from there (startSteps in Elab.lean): its construction begun, and that of the subobjects
+  // those items initialize by constructors not (stateResets), each once, in the order of the items.
+  void startSteps(const Path& path, Vec<TInit>& out, u32 from) {
+    Vec<u32> rels;
+    for (u32 i = from; i < out.n; i++) {
+      const TInit& in = out[i];
+      if (in.pathN <= path.n || !byCtor(in.e)) continue;
+      bool prefix = true;
+      for (u32 j = 0; j < path.n && prefix; j++) prefix = prog.paths[in.pathFrom + j] == path.p[j];
+      if (!prefix) continue;
+      u32 len = in.pathN - path.n;
+      const u32* q = prog.paths.p + in.pathFrom + path.n;
+      bool dup = false;
+      for (u32 r = 0; r < rels.n && !dup; r += 1 + rels[r]) {
+        if (rels[r] != len) continue;
+        bool same = true;
+        for (u32 j = 0; j < len && same; j++) same = rels[r + 1 + j] == q[j];
+        dup = same;
+      }
+      if (dup) continue;
+      rels.push(len);
+      for (u32 j = 0; j < len; j++) rels.push(q[j]);
+    }
+    TInit steps[2];
+    u32 n = 0;
+    steps[n++] = at(path, setState(CState::Started));
+    if (rels.n > 0) steps[n++] = at(path, setState(CState::Unconstructed, &rels));
+    free(rels.p);
+    for (u32 i = 0; i < n; i++) out.push(TInit{});
+    for (u32 i = out.n; i-- > from + n;) out[i] = out[i - n];
+    for (u32 i = 0; i < n; i++) out[from + i] = steps[i];
+  }
+  // A constructor's steps after its body: its object's construction complete (finishSteps in Elab.lean).
+  void finishSteps(TFun& tf) {
+    TInit in = at(Path(), setState(CState::Constructed));
+    tf.finishFrom = prog.inits.n;
+    tf.finishN = 1;
+    prog.inits.push(in);
+  }
+  // A delegating constructor's initialization by its target ([class.base.init]/6; targetInits in
+  // Elab.lean): a target constructor called leaves the step after its body to the delegating
+  // constructor (TK::Target), and an inline target's last step goes.
+  void targetInits(Vec<TInit>& out) {
+    u32 w = 0;
+    for (u32 i = 0; i < out.n; i++) {
+      TInit in = out[i];
+      if (in.pathN == 0) {
+        const TExpr& x = prog.exprs[in.e];
+        if (x.kind == TK::SetState && static_cast<CState>(x.op) == CState::Constructed && x.argsN == 1 && prog.args[x.argsFrom] == 0)
+          continue;
+        if (x.kind == TK::Ctor) in.e = un(TK::Target, in.e);
+      }
+      out[w++] = in;
+    }
+    out.n = w;
+  }
   // A subobject in inheritance graph order (Layouts.graphOrder): its class, the virtual base class whose
   // subobject holds it (NONE for the non-virtual part of the most derived object), its offset there.
   struct GraphNode { ClassId cls, cont; u64 off; };
@@ -6637,13 +6741,23 @@ struct Sema {
         if (mem(c, k).hasInit) return memberDefault(c, path, k, out, copyList);
       return copyList && c.n > 0 ? memberDefault(c, path, 0, out, copyList) : true;
     }
+    // a default constructor that is not trivial records the object's construction states (withStates
+    // in Elab.lean); aggregate initialization from {} (`copyList`) runs no constructor
+    bool states = !copyList && !c.trivialDefault;
+    u32 from = out.n;
     for (u32 k = 0; k < c.n; k++) {
       dynStep(c, path, k, out, !sub);
       // [class.base.init]/15: a most derived object's virtual base class subobjects first
       if (k == 0 && !sub && !vbasesDefault(c, path, out)) return false;
+      if (states) basesStep(c, path, k, out);
       if (!memberDefault(c, path, k, out, copyList)) return false;
     }
     dynStep(c, path, c.n, out, !sub);
+    if (states) {
+      basesStep(c, path, c.n, out);
+      startSteps(path, out, from);
+      out.push(at(path, setState(CState::Constructed)));
+    }
     return true;
   }
   // The default constructor of a class: the one constructor without parameters, which must not
@@ -7805,8 +7919,10 @@ struct Sema {
       delegates = true;
       // the target constructor, by overload resolution: a direct-initialization
       const Init& in = ast.inits[mi.init];
-      if (mi.paren) return classArgs(ci, kids(in), in.n, Ctx::Direct, Path(), out);
-      return initBraced(types.classT(ci.id), Path(), kids(in), in.n, out, true);
+      bool good = mi.paren ? classArgs(ci, kids(in), in.n, Ctx::Direct, Path(), out)
+                           : initBraced(types.classT(ci.id), Path(), kids(in), in.n, out, true);
+      if (good) targetInits(out);
+      return good;
     }
     // [class.base.init]/14: a non-delegating constructor potentially invokes the destructor of each
     // subobject of class type (the base class subobject's for `*this`, [class.protected]/1)
@@ -7857,8 +7973,10 @@ struct Sema {
         if (ci.isUnion || (k2 == k && in != NONE)) return err("more than one member of the union is initialized");
       }
     }
+    u32 outFrom = out.n;
     for (u32 k = 0; k < ci.n; k++) {
       dynStep(ci, Path(), k, out);
+      basesStep(ci, Path(), k, out);
       const MemberInfo m = mem(ci, k);
       // the subobject a mem-initializer designates: the base class subobject, the member k, or the
       // member j of the anonymous union member k, which /15 initializes at the place of k
@@ -7912,6 +8030,9 @@ struct Sema {
       if (!memberDefault(ci, Path(), k, out)) return false;
     }
     dynStep(ci, Path(), ci.n, out);
+    basesStep(ci, Path(), ci.n, out);
+    // the construction states (MODEL.md 9.1)
+    startSteps(Path(), out, outFrom);
     // /15: the virtual base class subobjects first, in the order of a depth-first left-to-right traversal
     // ([I] each after its own virtual base classes), each by its mem-initializer, else default-initialized
     // (/9), as a base class subobject; /7: only the most derived object's constructor performs them
@@ -7943,6 +8064,8 @@ struct Sema {
       if (!good) return false;
     }
     if (abstract) vout.n = vkeep;
+    // the most derived object's construction begins before its virtual base class subobjects'
+    if (ci.vinitN > 0) startSteps(Path(), vout, 0);
     return true;
   }
 
@@ -8717,6 +8840,9 @@ struct Sema {
             for (u32 q = before; q < prog.dtorParts.n; q++) prog.dtorParts[q].sub = true;
         }
       d.partsN = prog.dtorParts.n - d.partsFrom;
+      // the members first, then the base class subobjects (DtorPlan.members)
+      for (u32 q = d.partsFrom; c && q < prog.dtorParts.n; q++)
+        if (prog.paths[prog.dtorParts[q].pathFrom] >= c->nbases) d.members++;
       // [class.dtor]/13: the virtual base class subobjects last, in the reverse order of their
       // construction, by the most derived object's destructor (DtorPlan.vparts)
       d.vpartsFrom = prog.dtorParts.n;
@@ -8726,6 +8852,22 @@ struct Sema {
       }
       d.vpartsN = prog.dtorParts.n - d.vpartsFrom;
       prog.dtors.push(d);
+    }
+    // MODEL.md 9.1: an object of class type with static storage duration that a constructor initializes
+    // dynamically has not begun its construction until then; [I] one initialized otherwise, or
+    // constant-initialized, is within its lifetime from the program's start (TGlobal.unconstructed)
+    for (u32 i = 0; i < prog.globals.n; i++) {
+      TGlobal& g = prog.globals[i];
+      if (g.constant || types[g.ty].kind != TyKind::Class) continue;
+      for (u32 k = 0; k < g.initN && !g.unconstructed; k++)
+        g.unconstructed = prog.inits[g.initFrom + k].pathN == 0 && byCtor(prog.inits[g.initFrom + k].e);
+    }
+    // [class.cdtor]/1: the classes of objects with a non-trivial constructor (Program.nontrivialCtors)
+    for (u32 i = 0; i < classes.n; i++) {
+      const ClassInfo& ci = classes[i];
+      bool user = false;
+      for (u32 k = 0; k < ci.cN; k++) user |= ctorAt(ci, k).user;
+      if (user || !ci.trivialDefault || !ci.trivialCopy) prog.nontrivialCtors.push(ci.id);
     }
     // [class.virtual]/2: the final overriders in each polymorphic class, for the machine's virtual
     // calls ([expr.call]/2): how far up the final overrider's object is from the object of the

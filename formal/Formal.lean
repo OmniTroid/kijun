@@ -12,3 +12,4 @@ import Formal.MemberLookup
 import Formal.Entities
 import Formal.MemPtr
 import Formal.Virtual
+import Formal.Construction

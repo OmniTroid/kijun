@@ -480,8 +480,23 @@ enum class TK : u8 {
   // virtual base class, which has the non-virtual part of its class only: a constructor runs as that
   // of a base class subobject, without the virtual base class subobjects ([class.base.init]/7, /15),
   // and zero-initialization reaches the non-virtual part ([dcl.init.general]/5). Mirrors TExpr.asBase.
-  AsBase
+  AsBase,
+  // In a list of initializations of an object: its subobjects at the paths in `args` (each its length,
+  // then its steps) from the object at the path, by their canonical paths, enter the construction state
+  // `op` (CState, MODEL.md 9.1): a step of a constructor (Sema::withStates, TFun::finish). Mirrors
+  // TExpr.setState.
+  SetState,
+  // In a delegating constructor's list of initializations: the initialization `a` by its target
+  // constructor ([class.base.init]/6), which leaves the step after its body (TFun::finish) to the
+  // delegating constructor. Mirrors TExpr.target.
+  Target
 };
+// The construction state of a class object (CState in Elab.lean, MODEL.md 9.1), Ramananandro's chain.
+enum class CState : u8 { Unconstructed, Started, BasesConstructed, Constructed, StartedDestructing, DestructingBases, Destructed };
+// Under construction or destruction ([class.cdtor]: CState.underway).
+inline bool underway(CState s) {
+  return s == CState::Started || s == CState::BasesConstructed || s == CState::StartedDestructing || s == CState::DestructingBases;
+}
 // What a step of a constructor or destructor records of the dynamic type of an object of a
 // polymorphic class (DynPhase in Elab.lean): its construction begun, its base class subobject not yet
 // initialized; that subobject initialized, so the class is the dynamic type; its destruction begun.
@@ -576,6 +591,10 @@ struct TFun {
   // An implicitly-defined assignment operator's assignments of the virtual base class subobjects, in
   // `lists`, before the body, for the object assigned only (TFun.vbody, policy VBaseAssign::Once).
   u32 vbodyFrom = 0, vbodyN = 0;
+  // A constructor's steps after its body, in `inits`: its object's construction is complete
+  // ([class.base.init]/11; CState::Constructed), unless it runs as a delegating constructor's target
+  // (TFun.finish).
+  u32 finishFrom = 0, finishN = 0;
 };
 // A class whose destructor is not trivial ([class.dtor]/8), and its user-provided destructor, if it
 // has one (NONE otherwise): destroying an object of it runs that function's body, then destroys the
@@ -597,6 +616,10 @@ struct DtorInfo {
   // (DtorPlan.vdynamic).
   u32 vpartsFrom = 0, vpartsN = 0;
   u32 vownersFrom = 0, vownersN = 0;
+  // How many of the parts are members, destroyed before the base class subobjects; the destruction
+  // records the object's construction states before the body, after the members and at the end
+  // (DtorPlan.members, destructionStates).
+  u32 members = 0;
 };
 // The final overrider in a class of one of the virtual functions `fn` of it and of its base classes
 // ([class.virtual]/2), for the subobject of `fn`'s class at the path `sub` from the class: the function a
@@ -648,6 +671,9 @@ struct TGlobal {
   // Its initialization is constant initialization ([basic.start.static]/2), which happens
   // before every dynamic initialization.
   bool constant = false;
+  // Its object, of class type, has not begun its construction from the program's start until its
+  // dynamic initialization by a constructor (TGlobal.unconstructed, MODEL.md 9.1).
+  bool unconstructed = false;
 };
 // The initialization of a subobject of an object, by its path (array indices and member
 // indices, in Program::paths): from a value, or in place for a class ([dcl.init.general]/16).
@@ -771,6 +797,8 @@ struct Program {
   Vec<u32> defOf;
   lookup::FunId main;   // the function `main` ([basic.start.main]/1)
   lookup::Vars vars;    // the table of variables, each by its key (MODEL.md 3)
+  // The classes with a constructor that is not trivial ([class.cdtor]/1; Program.nontrivialCtors).
+  Vec<lookup::ClassId> nontrivialCtors;
   const TFun* def(lookup::FunId f) const { return f.v < defOf.n && defOf[f.v] != NONE ? &funs[defOf[f.v]] : nullptr; }
 };
 

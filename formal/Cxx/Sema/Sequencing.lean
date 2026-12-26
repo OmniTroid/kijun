@@ -42,7 +42,7 @@ def expr (o : Seq) : Nat → TExpr → TExpr
     let go := expr o f
     match e with
     | .intLit .. | .floatLit .. | .strLit .. | .nullPtr | .memPtr _ | .var .. | .old | .rhs | .thisPtr | .zero _
-    | .setDynamic .. => e
+    | .setDynamic .. | .setState .. => e
     | .load t a => .load t (go a)
     | .decay a => .decay (go a)
     | .intConv b a => .intConv b (go a)
@@ -90,6 +90,7 @@ def expr (o : Seq) : Nat → TExpr → TExpr
     | .memPtrConv c n a => .memPtrConv c n (go a)
     | .memPtrCast c n a => .memPtrCast c n (go a)
     | .asBase a => .asBase (go a)
+    | .target a => .target (go a)
 
 def inits (o : Seq) (is : List (List Nat × TExpr)) : List (List Nat × TExpr) :=
   is.map fun (p, x) => (p, expr o 1000000 x)

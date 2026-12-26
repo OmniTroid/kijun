@@ -66,6 +66,17 @@ struct Alloc {
   TypeId ty;
   bool live;
   u32 cellFrom, cellN;
+  // The object map's construction states (Alloc.states in Machine.lean, MODEL.md 9.1): the first of
+  // the entries of its subobjects whose state a step of semantic analysis set, in Machine::stateEntries
+  // (NONE for none). Not a cell.
+  u32 states = 0xffffffffu;
+};
+// A subobject's construction state, by its canonical path (in Machine::statePaths), and the next
+// entry of its allocation.
+struct StateEntry {
+  u32 next;
+  u32 pathFrom, pathN;
+  CState st;
 };
 
 enum class Flow : u8 { Normal, Break, Continue, Return };
@@ -96,7 +107,7 @@ struct Machine {
   const u32 depthLimit = 200000;
 
   bool stopped = false;
-  char stopMsg[300];
+  char stopMsg[600];
   // String literal objects created so far, and the bytes the program wrote.
   struct StrObj { Basic b; u32 from, n, alloc; };
   Vec<StrObj> strings;
@@ -114,6 +125,9 @@ struct Machine {
   // the paths of the objects whose constructors and destructors set records of the dynamic type
   // (Val::objFrom of a Dyn)
   Vec<u32> dynPaths;
+  // the construction states of the allocations' subobjects (Alloc::states)
+  Vec<StateEntry> stateEntries;
+  Vec<u32> statePaths;
   Val thisVal;      // the value of `this` in the member function running ([expr.prim.this]/1)
   // In a function returning a class: the object its return statement initializes, the result
   // object of the call ([dcl.init.general]/16, [stmt.return]/2).
@@ -133,7 +147,7 @@ struct Machine {
     return false;
   }
   bool ub(const char* rule, const char* msg) {
-    char m[200];
+    char m[400];
     snprintf(m, sizeof m, "%s %s", msg, rule);
     return stop("undefined", m);
   }
@@ -349,6 +363,267 @@ struct Machine {
       const ClassLayout* sc = L.cls(cs[i]);
       if (!(cs[i] == b) && derivesFrom(cs[i], b) && sc && sc->dynamic) good = checkVirtual(locs[i], cs[i], true);
     }
+    free(locs.p);
+    free(cs.p);
+    return good;
+  }
+  // ---- construction states (MODEL.md 9.1; stateOf and the checks after it in Machine.lean) ----
+  // The entry of the subobject at the first `n` steps of `path` of the allocation, if it has one.
+  bool stateEntry(u32 alloc, const u32* path, u32 n, CState& st) const {
+    for (u32 i = allocs[alloc].states; i != NONE; i = stateEntries[i].next) {
+      const StateEntry& e = stateEntries[i];
+      if (e.pathN != n) continue;
+      bool same = true;
+      for (u32 j = 0; j < n && same; j++) same = statePaths[e.pathFrom + j] == path[j];
+      if (same) {
+        st = e.st;
+        return true;
+      }
+    }
+    return false;
+  }
+  // Whether step `i` of `l`'s path goes to a base class subobject (baseStep).
+  bool baseStep(const Loc& l, u32 i) const {
+    u32 m = membersAt(l, i);
+    return m != NONE && (l.path[i] < basesAt(l, i) || l.path[i] >= m);
+  }
+  // The state of a subobject without an entry of its own, from that of the object it is a direct
+  // subobject of (inheritState).
+  static CState inheritState(bool base, CState s) {
+    if (s == CState::Unconstructed) return s;
+    if (s == CState::Started) return base ? CState::Constructed : CState::Unconstructed;
+    if (s == CState::Destructed) return s;
+    return CState::Constructed;
+  }
+  // The construction state of the subobject at `l` (by its canonical path): false where neither it nor
+  // an object containing it has an entry (stateOf).
+  bool stateOf(const Loc& l, CState& out) const {
+    if (allocs[l.alloc].states == NONE) return false;
+    CState cur = CState::Constructed;
+    bool has = stateEntry(l.alloc, l.path, 0, cur);
+    for (u32 i = 0; i < l.pathN; i++) {
+      CState e;
+      if (stateEntry(l.alloc, l.path, i + 1, e)) {
+        cur = e;
+        has = true;
+      } else if (has) {
+        cur = inheritState(baseStep(l, i), cur);
+      }
+    }
+    out = cur;
+    return has;
+  }
+  // The subobject at `l` enters state `st`: a step of semantic analysis's (setStateAt).
+  void setStateAt(const Loc& l, CState st) {
+    for (u32 i = allocs[l.alloc].states; i != NONE; i = stateEntries[i].next) {
+      StateEntry& e = stateEntries[i];
+      if (e.pathN != l.pathN) continue;
+      bool same = true;
+      for (u32 j = 0; j < l.pathN && same; j++) same = statePaths[e.pathFrom + j] == l.path[j];
+      if (same) {
+        e.st = st;
+        return;
+      }
+    }
+    StateEntry e{allocs[l.alloc].states, statePaths.n, l.pathN, st};
+    for (u32 j = 0; j < l.pathN; j++) statePaths.push(l.path[j]);
+    stateEntries.push(e);
+    allocs[l.alloc].states = stateEntries.n - 1;
+  }
+  // The entries of the subobjects strictly inside the one at the first `n` steps of `l`'s path go: a
+  // new union member object (setActive).
+  void clearStatesBelow(const Loc& l, u32 n) {
+    u32* link = &allocs[l.alloc].states;
+    while (*link != NONE) {
+      StateEntry& e = stateEntries[*link];
+      bool below = e.pathN > n;
+      for (u32 j = 0; j < n && below; j++) below = statePaths[e.pathFrom + j] == l.path[j];
+      if (below) *link = e.next;
+      else link = &e.next;
+    }
+  }
+  bool anyUnderway(u32 alloc) const {
+    for (u32 i = allocs[alloc].states; i != NONE; i = stateEntries[i].next)
+      if (underway(stateEntries[i].st)) return true;
+    return false;
+  }
+  static bool samePathLoc(const Loc& a, const Loc& b) {
+    if (a.pathN != b.pathN) return false;
+    for (u32 i = 0; i < a.pathN; i++)
+      if (a.path[i] != b.path[i]) return false;
+    return true;
+  }
+  // The base class subobjects of the object at `l` of class `cls` (baseSubobjects): its non-virtual
+  // part's, depth first, then its virtual base class subobjects and theirs.
+  void baseSubobjects(const Loc& l, lookup::ClassId cls, Vec<Loc>& locs, Vec<lookup::ClassId>& cs) {
+    nvSubs(l, cls, locs, cs, 100);
+    if (const ClassLayout* c = L.cls(cls))
+      for (u32 j = 0; j < c->vbasesN; j++) {
+        u32 k = c->membersN + j;
+        Loc s;
+        if (!extend(l, &k, 1, s)) break;
+        locs.push(s);
+        cs.push(L.vbase(*c, j));
+        nvSubs(s, L.vbase(*c, j), locs, cs, 100);
+      }
+  }
+  // Whether the object at `o` is the one at `s`, of class `c`, or one of its base class subobjects
+  // (isBaseOrSelf); `count`, if given, receives the number of `s`'s base class subobjects.
+  bool isBaseOrSelf(const Loc& s, lookup::ClassId c, const Loc& o, u32* count = nullptr) {
+    Vec<Loc> locs;
+    Vec<lookup::ClassId> cs;
+    baseSubobjects(s, c, locs, cs);
+    bool r = samePathLoc(s, o);
+    for (u32 i = 0; i < locs.n && !r; i++) r = samePathLoc(locs[i], o);
+    if (count) *count = locs.n;
+    free(locs.p);
+    free(cs.p);
+    return r;
+  }
+  // The object of which the subobject at `l` is a base class subobject and which is not one itself
+  // (latticeRoot), with its base class subobjects (withBases).
+  bool latticeOf(const Loc& l, Vec<Loc>& locs, Vec<lookup::ClassId>& cs) {
+    Loc r = l;
+    while (r.pathN > 0 && baseStep(r, r.pathN - 1)) r.pathN--;
+    TypeId at = typeAt(allocs[r.alloc].ty, r.path, r.pathN);
+    if (types[at].kind != TyKind::Class) return false;
+    locs.push(r);
+    cs.push(types[at].cls);
+    baseSubobjects(r, types[at].cls, locs, cs);
+    return true;
+  }
+  // [I] The object under construction or destruction among the candidates whose constructor or
+  // destructor runs innermost, the one with the fewest base class subobjects (innermost).
+  bool innermost(const Vec<Loc>& locs, const Vec<lookup::ClassId>& cs, u32& which, CState& st) {
+    bool found = false;
+    u32 best = 0;
+    for (u32 i = 0; i < locs.n; i++) {
+      CState s;
+      if (!stateOf(locs[i], s) || !underway(s)) continue;
+      Vec<Loc> bl;
+      Vec<lookup::ClassId> bc;
+      baseSubobjects(locs[i], cs[i], bl, bc);
+      u32 n = bl.n;
+      free(bl.p);
+      free(bc.p);
+      if (!found || n < best) {
+        found = true;
+        best = n;
+        which = i;
+        st = s;
+      }
+    }
+    return found;
+  }
+  // [class.base.init]/18 (checkBaseInit): a member function called for the object the object expression
+  // refers to, under construction and before the mem-initializers for its base classes have completed.
+  bool checkBaseInit(const Loc& l) {
+    CState s;
+    if (stateOf(l, s) && s == CState::Started)
+      return ub("[class.base.init]/18", "a member function called before the mem-initializers for base classes have completed");
+    return true;
+  }
+  // [basic.life]/7, /8 (checkLifetimeCall): a member function called for an object outside its lifetime
+  // that is not under construction or destruction.
+  bool checkLifetimeCall(const Loc& l) {
+    CState s;
+    if (stateOf(l, s) && (s == CState::Unconstructed || s == CState::Destructed))
+      return ub("[basic.life]/7", "a member function called for an object outside its lifetime");
+    return true;
+  }
+  bool nontrivialCtor(lookup::ClassId c) const {
+    for (u32 i = 0; i < prog.nontrivialCtors.n; i++)
+      if (prog.nontrivialCtors[i] == c) return true;
+    return false;
+  }
+  bool hasPlan(lookup::ClassId c) const {
+    for (u32 i = 0; i < prog.dtors.n; i++)
+      if (prog.dtors[i].cls == c) return true;
+    return false;
+  }
+  // [class.cdtor]/3 (checkDerivedBases): converting the object at `l` of class `cls` to its base class
+  // `b`, each base class subobject of a class derived from `b` has begun its construction and not
+  // completed its destruction.
+  bool checkDerivedBases(const Loc& l, lookup::ClassId cls, lookup::ClassId b) {
+    if (allocs[l.alloc].states == NONE) return true;
+    Vec<Loc> locs;
+    Vec<lookup::ClassId> cs;
+    baseSubobjects(l, cls, locs, cs);
+    bool good = true;
+    for (u32 i = 0; i < locs.n && good; i++) {
+      if (cs[i] == b || !derivesFrom(cs[i], b)) continue;
+      CState s;
+      if (!stateOf(locs[i], s)) continue;
+      if (s == CState::Unconstructed)
+        good = ub("[class.cdtor]/3", "a conversion to a base class through a base class subobject whose construction has not started");
+      else if (s == CState::Destructed)
+        good = ub("[class.cdtor]/3", "a conversion to a base class through a base class subobject whose destruction has completed");
+    }
+    free(locs.p);
+    free(cs.p);
+    return good;
+  }
+  // [class.cdtor]/1, /3 (checkStarted): an expression refers to a member or (`base`) a base class
+  // subobject of the object at `l` of class `cls`.
+  bool checkStarted(const Loc& l, lookup::ClassId cls, bool base) {
+    CState s;
+    if (!stateOf(l, s)) return true;
+    if (s == CState::Unconstructed) {
+      if (nontrivialCtor(cls))
+        return ub("[class.cdtor]/1", base ? "a base class of an object referred to before its constructor begins"
+                                          : "a non-static member of an object referred to before its constructor begins");
+      return ub("[class.cdtor]/3", base ? "a conversion to a base class of an object whose construction has not started"
+                                        : "a pointer to or the value of a non-static member of an object whose construction has not started");
+    }
+    if (s == CState::Destructed) {
+      if (hasPlan(cls))
+        return ub("[class.cdtor]/1", base ? "a base class of an object referred to after its destructor finished"
+                                          : "a non-static member of an object referred to after its destructor finished");
+      return ub("[class.cdtor]/3", base ? "a conversion to a base class of an object whose destruction has completed"
+                                        : "a pointer to or the value of a non-static member of an object whose destruction has completed");
+    }
+    return true;
+  }
+  // The member or base class subobject `k` of the object at `l`, of class `cls`, that an expression
+  // refers to (stepChecked).
+  bool stepChecked(const Loc& l, lookup::ClassId cls, u32 k, Loc& out) {
+    if (!stepTo(l, cls, k, false, out)) return false;
+    const ClassLayout* c = L.cls(cls);
+    if (!c) return true;
+    bool base = k < c->nbases || k >= c->membersN;
+    if (!checkStarted(l, cls, base)) return false;
+    if (c->isVirtualSlot(k) || k >= c->membersN) {
+      TypeId bt = typeAt(allocs[out.alloc].ty, out.path, out.pathN);
+      if (types[bt].kind == TyKind::Class && !checkDerivedBases(l, cls, types[bt].cls)) return false;
+    }
+    return true;
+  }
+  // The member or base class subobject `k` of the object of class `cls` that the glvalue designating
+  // the object at `l` refers to (memberStep).
+  bool memberStep(Loc& l, lookup::ClassId cls, u32 k) {
+    if (!live(l.alloc)) return false;
+    // [expr.ref]/10: the object expression designates an object of its class
+    TypeId at = typeAt(allocs[l.alloc].ty, l.path, l.pathN);
+    if (types[at].kind != TyKind::Class || types[at].cls != cls)
+      return ub("[expr.ref]/10", "member access through a glvalue that does not designate an object of the class");
+    if (l.pathN >= kMaxPath) return internal("subobjects nested too deeply");
+    Loc nl;
+    if (!stepChecked(l, cls, k, nl)) return false;
+    l = nl;
+    return true;
+  }
+  // [class.cdtor]/4 (checkSibling): a virtual call through an explicit class member access whose object
+  // expression refers to the object at `o`, in the lattice of the object under construction or
+  // destruction whose constructor or destructor runs innermost, but not it or one of its bases.
+  bool checkSibling(const Loc& o) {
+    if (!anyUnderway(o.alloc)) return true;
+    Vec<Loc> locs;
+    Vec<lookup::ClassId> cs;
+    bool good = true;
+    u32 w;
+    CState s;
+    if (latticeOf(o, locs, cs) && innermost(locs, cs, w, s) && !isBaseOrSelf(locs[w], cs[w], o))
+      good = ub("[class.cdtor]/4", "a virtual function called through an object expression that refers to a base class subobject of the complete object of the object under construction or destruction, not to it or a base class subobject of it");
     free(locs.p);
     free(cs.p);
     return good;
@@ -573,6 +848,8 @@ struct Machine {
     c = Cell{true, intVal(k)};
     u32 count = L.cellCount(types, typeAt(a.ty, l.path, n));
     for (u32 j = 1; j < count; j++) cells[a.cellFrom + ti + j] = Cell{false, Val()};
+    // a new object: the construction states of the members' objects before are gone (MODEL.md 9.1)
+    clearStatesBelow(l, n);
     writes.push(key(l.alloc, ti));
   }
 
@@ -595,6 +872,8 @@ struct Machine {
     if (types[at].kind != TyKind::Class || types[at].cls != cls)
       return ub("[conv.ptr]/3, [defns.undefined]",
                 "a pointer that does not point to an object of the derived class converted to a base class");
+    const Loc from = l;
+    const lookup::ClassId fromCls = cls;
     // to a virtual base class or a base class of one: [conv.ptr]/3, [class.cdtor]/3
     if (ptr && crossesVirtual(cls, n, nN)) {
       Loc tgt;
@@ -609,6 +888,13 @@ struct Machine {
       const ClassLayout* c = L.cls(cls);
       cls = c && k < c->membersN ? types[L.member(*c, k)].cls : cls;
       l = nl;
+    }
+    // [class.cdtor]/1, /3: the object's construction has begun and its destruction has not completed,
+    // and so for its base class subobjects derived from the target (MODEL.md 9.1)
+    if (nN > 0) {
+      if (!checkStarted(from, fromCls, true)) return false;
+      TypeId bt = typeAt(allocs[l.alloc].ty, l.path, l.pathN);
+      if (types[bt].kind == TyKind::Class && !checkDerivedBases(from, fromCls, types[bt].cls)) return false;
     }
     out = addrOf(l);
     return true;
@@ -648,7 +934,10 @@ struct Machine {
       if (!extend(base, prog.paths.p + in.pathFrom, in.pathN, target)) return false;
       const TExpr& x = prog.exprs[in.e];
       bool good;
-      if (x.kind == TK::InThis) {
+      if (x.kind == TK::SetState) {
+        // a step that records construction states: not an initialization of the subobject
+        good = setStates(target, x);
+      } else if (x.kind == TK::InThis) {
         // [expr.prim.this]/5: in a default member initializer, `this` points to the object
         // whose member it initializes
         Loc self;
@@ -679,9 +968,21 @@ struct Machine {
     Val v;
     return evalR(e, Val(), Val(), v) && storeVal(l, v);
   }
+  // The subobjects at the paths of the step `x` (TK::SetState) from the object at `l` enter its state.
+  bool setStates(const Loc& l, const TExpr& x) {
+    for (u32 i = 0; i < x.argsN;) {
+      u32 len = prog.args[x.argsFrom + i++];
+      Loc s;
+      if (!extend(l, prog.args.p + x.argsFrom + i, len, s)) return false;
+      i += len;
+      setStateAt(s, static_cast<CState>(x.op));
+    }
+    return true;
+  }
   // [class.ctor.general]/5: the constructor initializes the object at `l`, `this` pointing to it, as
-  // the constructor of a most derived object (`complete`) or of a base class subobject (ctorInto).
-  bool ctorInto(const TExpr& x, const Loc& l, bool complete) {
+  // the constructor of a most derived object (`complete`) or of a base class subobject (ctorInto); a
+  // delegating constructor's target leaves the steps after its body (`finish`) to it.
+  bool ctorInto(const TExpr& x, const Loc& l, bool complete, bool finish = true) {
     const TFun* f = prog.def(x.fn);
     if (!f) return internal("no definition of the constructor");
     Vec<u32> params;
@@ -691,7 +992,7 @@ struct Machine {
       for (u32 i = 0; i < reads.n; i++) r0.push(reads[i]);
       for (u32 i = 0; i < writes.n; i++) w0.push(writes[i]);
       Val unused;
-      good = call(f, params, ptrVal(addrOf(l)), nullptr, unused, &l, complete);
+      good = call(f, params, ptrVal(addrOf(l)), nullptr, unused, &l, complete, finish);
       free(reads.p);
       free(writes.p);
       reads = r0;
@@ -708,6 +1009,13 @@ struct Machine {
     Depth d(*this);
     if (!d.ok) return false;
     const TExpr& x = prog.exprs[e];
+    // a delegating constructor's target constructor, which leaves the steps after its body to the
+    // delegating constructor ([class.base.init]/6; TExpr.target)
+    if (x.kind == TK::Target) {
+      const TExpr& y = prog.exprs[x.a];
+      if (y.kind == TK::Ctor) return ctorInto(y, l, !asBase, false);
+      return evalInto(x.a, l, asBase);
+    }
     // the initialization of a base class subobject of a class with a virtual base class: its
     // constructor runs as that of a base class subobject, and zero-initialization reaches its
     // non-virtual part ([class.base.init]/7, [dcl.init.general]/5; TExpr.asBase)
@@ -737,6 +1045,7 @@ struct Machine {
       }
       // a step of a constructor: the object's dynamic type is now its class, in this phase
       case TK::SetDynamic: setDyn(l, x.cls, static_cast<DynPhase>(x.op), prog.args.p + x.argsFrom, x.argsN); return true;
+      case TK::SetState: return setStates(l, x);
       case TK::Ctor: return ctorInto(x, l, true);
       default: break;
     }
@@ -834,6 +1143,9 @@ struct Machine {
     // base class subobjects
     if (plan->ownersN > 0) setDyn(l, cls, DynPhase::Destroying, prog.args.p + plan->ownersFrom, plan->ownersN);
     if (plan->vownersN > 0) setDyn(l, cls, DynPhase::Destroying, prog.args.p + plan->vownersFrom, plan->vownersN);
+    // its construction states ([class.dtor]/13, MODEL.md 9.1: destructionStates): its destructor's body
+    // runs, then its members are destroyed, then its base class subobjects
+    setStateAt(l, CState::StartedDestructing);
     if (plan->body.v != NONE) {
       const TFun* f = prog.def(plan->body);
       if (!f) return internal("no definition of the destructor");
@@ -850,10 +1162,12 @@ struct Machine {
       if (!good) return false;
     }
     for (u32 i = 0; i < plan->partsN; i++) {
+      if (i == plan->members) setStateAt(l, CState::DestructingBases);
       const DtorPart& part = prog.dtorParts[plan->partsFrom + i];
       Loc m;
       if (!extend(l, prog.paths.p + part.pathFrom, part.pathN, m) || !destroyClass(m, part.cls, !part.sub)) return false;
     }
+    if (plan->members >= plan->partsN) setStateAt(l, CState::DestructingBases);
     // [class.dtor]/13: the virtual base class subobjects last, by the most derived object's destructor
     for (u32 i = 0; complete && i < plan->vpartsN; i++) {
       const DtorPart& part = prog.dtorParts[plan->vpartsFrom + i];
@@ -863,6 +1177,7 @@ struct Machine {
     // its destruction is over, and with it the record of its dynamic type ([basic.life]/1)
     if (plan->ownersN > 0) setDyn(l, cls, DynPhase::Destroying, prog.args.p + plan->ownersFrom, plan->ownersN, true);
     if (complete && plan->vownersN > 0) setDyn(l, cls, DynPhase::Destroying, prog.args.p + plan->vownersFrom, plan->vownersN, true);
+    setStateAt(l, CState::Destructed);
     return true;
   }
   // Destroy the objects of the allocations, the last first, and end their lifetimes.
@@ -1302,18 +1617,7 @@ struct Machine {
         }
         return true;
       }
-      case TK::Member: {
-        if (!evalL(x.a, old, rhs, l) || !live(l.alloc)) return false;
-        // [expr.ref]/10: the object expression designates an object of its class
-        TypeId at = typeAt(allocs[l.alloc].ty, l.path, l.pathN);
-        if (types[at].kind != TyKind::Class || types[at].cls != x.cls)
-          return ub("[expr.ref]/10", "member access through a glvalue that does not designate an object of the class");
-        if (l.pathN >= kMaxPath) return internal("subobjects nested too deeply");
-        Loc nl;
-        if (!stepTo(l, x.cls, static_cast<u32>(x.value2), false, nl)) return false;
-        l = nl;
-        return true;
-      }
+      case TK::Member: return evalL(x.a, old, rhs, l) && memberStep(l, x.cls, static_cast<u32>(x.value2));
       case TK::Base: {
         // [dcl.init.ref]/5: the base class subobject of the object, which need not be within its
         // lifetime ([basic.life]/8)
@@ -1324,7 +1628,7 @@ struct Machine {
                     "the base class subobject of a glvalue that does not designate an object of the derived class");
         if (l.pathN >= kMaxPath) return internal("subobjects nested too deeply");
         Loc nl;
-        if (!stepTo(l, x.cls, static_cast<u32>(x.value2), false, nl)) return false;
+        if (!stepChecked(l, x.cls, static_cast<u32>(x.value2), nl)) return false;
         l = nl;
         return true;
       }
@@ -1700,7 +2004,8 @@ struct Machine {
       }
       case TK::ThisPtr: out = thisVal; return true;
       case TK::Ctor: return noResult();
-      case TK::SetDynamic: return internal("a step of construction outside an initialization");
+      case TK::SetDynamic: case TK::SetState: return internal("a step of construction outside an initialization");
+      case TK::Target: return internal("the initialization by a target constructor outside an initialization");
       // the assignment of a base class subobject by an implicitly-defined assignment operator, which
       // does not assign its virtual base class subobjects (TFun.vbody, policy VBaseAssign::Once)
       case TK::AsBase:
@@ -1737,8 +2042,24 @@ struct Machine {
           return false;
         }
       }
-      Loc l;
-      bool ok = evalL(x.a, Val(), Val(), l) && live(l.alloc);
+      // the object the object expression refers to, then its conversions to the class of the selected
+      // function, the member accesses of base class subobjects semantic analysis applied for the call
+      // ([class.base.init]/18, [class.cdtor]/4; peelBases in Machine.lean)
+      Vec<u32> peeled;
+      u32 oe = x.a;
+      while (peeled.n < 1000 && prog.exprs[oe].kind == TK::Member) {
+        const ClassLayout* pc = L.cls(prog.exprs[oe].cls);
+        if (!pc || prog.exprs[oe].value2 >= pc->nbases) break;
+        peeled.push(oe);
+        oe = prog.exprs[oe].a;
+      }
+      Loc l, ol;
+      bool ok = evalL(oe, Val(), Val(), l);
+      ol = l;
+      for (u32 i = peeled.n; ok && i > 0; i--)
+        ok = memberStep(l, prog.exprs[peeled[i - 1]].cls, static_cast<u32>(prog.exprs[peeled[i - 1]].value2));
+      free(peeled.p);
+      ok = ok && live(l.alloc);
       TypeId at = ok ? typeAt(allocs[l.alloc].ty, l.path, l.pathN) : 0;
       if (!ok) {
         free(params.p);
@@ -1796,6 +2117,13 @@ struct Machine {
           free(params.p);
           return ub("[class.cdtor]/4", "a virtual function called through an object expression that refers to the complete object of the object under construction or destruction, not to it or a base class subobject of it");
         }
+        // [class.base.init]/18: the record, shared with a base class subobject, holds that base class
+        // constructed: the object's own constructor has not completed its base class subobjects'
+        // initializations
+        if (ph == DynPhase::Constructed && !(dc == x.cls) && derivesFrom(x.cls, dc)) {
+          free(params.p);
+          return ub("[class.base.init]/18", "a member function called before the mem-initializers for base classes have completed");
+        }
         // the subobject of the function's class called on, by its canonical path `sub` in a most
         // derived object of the recorded class (MODEL.md 14 [I]): the record's path without the way
         // down the primary bases to the record; the recorded class's object is at the record's `dobj`,
@@ -1852,6 +2180,13 @@ struct Machine {
           return false;
         }
       }
+      // the construction states (MODEL.md 9.1), for every class: [class.base.init]/18 for the object the
+      // object expression refers to, [basic.life]/7 for the one called on, and [class.cdtor]/4 for a
+      // virtual call through a sibling of the object under construction or destruction
+      if (!checkBaseInit(ol) || !checkLifetimeCall(l) || (x.vcall == 2 && !checkSibling(ol))) {
+        free(params.p);
+        return false;
+      }
       f = prog.def(fid);
       if (!f) {
         free(params.p);
@@ -1907,7 +2242,7 @@ struct Machine {
   // Function call, [expr.call]: the body runs with the parameters, already initialized.
   // `obj`: for a constructor, the object it initializes before its body.
   bool call(const TFun* f, const Vec<u32>& params, const Val& self, const Loc* result, Val& out,
-            const Loc* obj = nullptr, bool complete = true) {
+            const Loc* obj = nullptr, bool complete = true, bool finish = true) {
     Depth d(*this);
     if (!d.ok) return false;
     if (!tick()) return false;
@@ -1936,6 +2271,9 @@ struct Machine {
     // an implicit assignment's virtual base class subobjects, for the object assigned only (TFun.vbody)
     if (good && complete && f->vbodyN > 0) good = execBlock(f->vbodyFrom, f->vbodyN, flow, ret);
     if (good) good = execBlock(f->bodyFrom, f->bodyN, flow, ret);
+    // a constructor's steps after its body: its object's construction is complete, unless it runs as a
+    // delegating constructor's target (MODEL.md 9.1)
+    if (good && obj && finish) good = initList(*obj, f->finishFrom, f->finishN, false);
     thisVal = savedThis;
     hasResult = savedHas;
     resultLoc = savedResult;
@@ -2129,6 +2467,8 @@ struct Machine {
     for (u32 i = 0; i < prog.globals.n; i++) {
       const TGlobal& g = prog.globals[i];
       globals.push(Bind{g.obj, alloc(g.ty, true)});
+      // MODEL.md 9.1: outside its lifetime until its dynamic initialization ([basic.life]/7, its note)
+      if (g.unconstructed) setStateAt(Loc{globals[globals.n - 1].alloc, {}, 0}, CState::Unconstructed);
     }
     for (int phase = 0; phase < 2; phase++)
       for (u32 i = 0; i < prog.globals.n; i++) {

@@ -44,6 +44,58 @@ inductive DynPhase where
   | destroying
   deriving DecidableEq, Repr, BEq
 
+/-- The construction state of a class object (MODEL.md 9.1), Ramananandro's chain: its construction
+has not begun; its constructor has begun and its base class subobjects are being initialized
+([class.base.init]/15, /18); they are initialized and its members and body run; its initialization is
+complete and it is within its lifetime ([basic.life]/2, [class.base.init]/11); its destructor's body
+runs ([class.dtor]/13); its members are destroyed and its base class subobjects are being destroyed;
+its destruction has completed. [I] A delegating constructor's body runs in the state after the
+bases, the object being under construction until the delegating constructor returns ([class.cdtor]/4:
+called from a constructor), though its lifetime began when the target constructor returned. -/
+inductive CState where
+  | unconstructed
+  | started
+  | basesConstructed
+  | constructed
+  | startedDestructing
+  | destructingBases
+  | destructed
+  deriving DecidableEq, Repr, BEq
+
+/-- The position of a state in the chain. -/
+def CState.rank : CState → Nat
+  | .unconstructed => 0
+  | .started => 1
+  | .basesConstructed => 2
+  | .constructed => 3
+  | .startedDestructing => 4
+  | .destructingBases => 5
+  | .destructed => 6
+
+/-- Under construction or destruction ([class.cdtor]): a constructor or destructor of the object runs. -/
+def CState.underway : CState → Bool
+  | .started | .basesConstructed | .startedDestructing | .destructingBases => true
+  | _ => false
+
+/-- The state of destruction at the place of a state of construction in the reverse order: before
+the body for after it, after the members for before them, after the bases for before them. -/
+def CState.mirror : CState → CState
+  | .started => .destructed
+  | .basesConstructed => .destructingBases
+  | .constructed => .startedDestructing
+  | .startedDestructing => .constructed
+  | .destructingBases => .basesConstructed
+  | .destructed => .started
+  | .unconstructed => .unconstructed
+
+/-- The states a constructor's steps set, in order: at its start, after the base class subobjects'
+initializations, after its body ([class.base.init]/15). -/
+def constructionStates : List CState := [.started, .basesConstructed, .constructed]
+
+/-- The states a plan of destruction sets, in order: before the body, after the members, at its end
+([class.dtor]/13). -/
+def destructionStates : List CState := [.startedDestructing, .destructingBases, .destructed]
+
 /-- A virtual function call ([expr.call]/2): the class of the object expression as written, before
 its conversion to the class of the selected function, and whether the call is written as a class
 member access (`E.f()`, `E->f()`) rather than `f()` in a member function, which is `(*this).f()`
@@ -161,6 +213,10 @@ inductive TExpr where
   virtual table pointer of its own (`Layouts.owners`), set to `cls` in this phase (`DynPhase`), each
   with its own path, by its constructor ([class.cdtor]/4). -/
   | setDynamic : ClassId → DynPhase → List (List Nat) → TExpr
+  /-- In a list of initializations of an object: its subobjects at these paths from the object at
+  this path (`[]` the object itself), by their canonical paths, enter this construction state
+  (`CState`, MODEL.md 9.1), a step of a constructor (`withStates`, `TFun.finish`). -/
+  | setState : CState → List (List Nat) → TExpr
   /-- In a list of initializations of an object: the expression, evaluated with `this`
   pointing to the subobject at this path of the object, whose default member initializer it
   comes from ([expr.prim.this]/5). -/
@@ -203,6 +259,10 @@ inductive TExpr where
   ([class.base.init]/7, /15; the Itanium C++ ABI's base object constructor), and zero-initialization
   does not reach them ([dcl.init.general]/5). -/
   | asBase : TExpr → TExpr
+  /-- In a delegating constructor's list of initializations: the initialization by its target
+  constructor ([class.base.init]/6), which leaves the state after its body (`TFun.finish`) to the
+  delegating constructor, whose body runs once the target returns. -/
+  | target : TExpr → TExpr
 
 inductive TStmt where
   | expr : Nat → TExpr → TStmt
@@ -252,6 +312,10 @@ structure TFun where
   before `body`, which it performs only for the object assigned, not for a base class subobject of it
   (policy `VBaseAssign.once`, [class.copy.assign]/12). -/
   vbody : List TStmt := []
+  /-- A constructor's steps after its body: its object's construction is complete
+  ([class.base.init]/11, [basic.life]/2; `CState.constructed`), unless it runs as the target of a
+  delegating constructor (`TExpr.target`), which takes them after its own body. -/
+  finish : List (List Nat × TExpr) := []
 
 /-- A variable with static storage duration, or the temporary a reference with static storage duration
 binds ([class.temporary]/6), with its initialization. -/
@@ -263,6 +327,11 @@ structure TGlobal where
   /-- Its initialization is constant initialization ([basic.start.static]/2), which happens
   before every dynamic initialization. -/
   constant : Bool := false
+  /-- Its object, of class type, has not begun its construction from the program's start until its
+  dynamic initialization by a constructor, which records its states (`TExpr.setState`; [basic.life]/7,
+  its note: before the dynamic initialization of an object with static storage duration;
+  [class.cdtor]/1; MODEL.md 9.1). -/
+  unconstructed : Bool := false
 
 /-- How an object of a class whose destructor is not trivial ([class.dtor]/8) is destroyed, as
 semantic analysis decides it ([class.dtor]/13): the body of its user-provided destructor, the
@@ -288,6 +357,10 @@ structure DtorPlan where
   ([class.cdtor]/4, `DynPhase.destroying`), and its end, after the subobjects, ends the records
   ([basic.life]/1). Empty for a class that is not polymorphic. -/
   dynamic : List (List Nat) := []
+  /-- How many of `parts` are members, destroyed before the base class subobjects; the destruction
+  records the object's states (`destructionStates`): before the body, after the members, at the end
+  ([class.dtor]/13, MODEL.md 9.1). -/
+  members : Nat := 0
 
 /-- The final overrider in a class `C` of one of the virtual functions `fn` of `C` and of its base
 classes, for the subobject of `fn`'s class at the path `sub` from `C` ([class.virtual]/2: each base
@@ -334,6 +407,9 @@ structure Program where
   dtors : List DtorPlan := []
   /-- The polymorphic classes, with the final overriders in each ([class.virtual]/2). -/
   vtables : List VTable := []
+  /-- The classes with a constructor that is not trivial ([class.default.ctor]/3, [class.copy.ctor]/11;
+  [class.cdtor]/1: "an object with a non-trivial constructor"), for the machine's messages. -/
+  nontrivialCtors : List ClassId := []
 
 /-- The definition of function `f`, the one the machine runs when it calls `f`. -/
 def Program.def? (prog : Program) (f : Lookup.FunId) : Option TFun := prog.funs.find? (·.fn == f)
@@ -1205,6 +1281,55 @@ def withDynamic (ci : ClassInfo) (path : List Nat) (parts : List (List (List Nat
       (parts.take ci.bases.length).flatten ++
       [(path, .setDynamic ci.id .constructed all)] ++ (parts.drop ci.bases.length).flatten
 
+/-- Whether the initialization `e` of the subobject at its path is by a constructor, which records the
+subobject's own construction states: a call of a constructor, in either mode, or the start of an inline
+default constructor's list (`withStates`), also from a default member initializer. -/
+def _root_.Cxx.TExpr.byCtor : TExpr → Bool
+  | .ctor .. | .setState .started _ => true
+  | .asBase e | .inThis _ e | .target e => e.byCtor
+  | _ => false
+
+/-- The subobjects, by their paths from the object at `path`, that the list `inits` initializes by
+constructors (`TExpr.byCtor`): their construction has not begun when the object's has
+([class.cdtor]/1, MODEL.md 9.1). -/
+def stateResets (path : List Nat) (inits : List (List Nat × TExpr)) : List (List Nat) :=
+  (inits.filterMap fun (q, e) =>
+    if q.length > path.length && path.isPrefixOf q && e.byCtor then some (q.drop path.length) else none).eraseDups
+
+/-- The steps at the start of the construction of the object at `path` by a constructor: its
+construction has begun (`CState.started`), and that of the subobjects the list `inits` initializes by
+constructors has not. -/
+def startSteps (path : List Nat) (inits : List (List Nat × TExpr)) : List (List Nat × TExpr) :=
+  (path, .setState .started [[]]) ::
+    (match stateResets path inits with
+     | [] => []
+     | rs => [(path, .setState .unconstructed rs)])
+
+/-- A constructor's list of initializations of the object of class `ci` at `path` (`withDynamic`) with
+its construction states (MODEL.md 9.1): begun (`startSteps`) before the virtual base class subobjects'
+and base class subobjects' initializations, the base class subobjects initialized
+(`CState.basesConstructed`) after them and before the members' ([class.base.init]/15, /18). The state
+after the body is `TFun.finish`'s, or for an inline default constructor its caller's last step. -/
+def withStates (ci : ClassInfo) (path : List Nat) (parts : List (List (List Nat × TExpr)))
+    (vparts : Option (List (List Nat × TExpr)) := none) : List (List Nat × TExpr) :=
+  startSteps path (vparts.getD [] ++ parts.flatten) ++
+    withDynamic ci path (parts.take ci.bases.length ++ [[(path, .setState .basesConstructed [[]])]] ++
+      parts.drop ci.bases.length) vparts
+
+/-- The steps after a constructor's body: its object's construction is complete. -/
+def finishSteps : List (List Nat × TExpr) := [([], .setState .constructed [[]])]
+
+/-- A delegating constructor's initialization of its object by its target constructor
+([class.base.init]/6): the target leaves the state after its body to the delegating constructor
+(`TExpr.target`; an inline target's last step dropped). -/
+def targetInits (inits : List (List Nat × TExpr)) : List (List Nat × TExpr) :=
+  inits.filterMap fun (q, e) =>
+    if q == [] then match e with
+      | .setState .constructed [[]] => none
+      | .ctor .. => some (q, .target e)
+      | _ => some (q, e)
+    else some (q, e)
+
 /-- The path of the virtual base class subobject of class `v` of a most derived object of class `ci`:
 after its members, in the order of its layout's `vbases` (`Layouts.canon`). -/
 def ClassInfo.vbasePath (ci : ClassInfo) (v : ClassId) : List Nat :=
@@ -1288,7 +1413,10 @@ where
       let vs ← ci.vinit.flatMapM fun v =>
         dmiInits { env with subobject := some (v, ci.id) } fuel (.classT v) (path ++ ci.vbasePath v) false true
       pure (some vs)
-    pure (withDynamic ci path parts vparts)
+    -- a default constructor that is not trivial records the object's construction states; aggregate
+    -- initialization from `{}` (`copyList`) runs no constructor
+    if !copyList && !ci.trivialDefault then pure (withStates ci path parts vparts ++ [(path, .setState .constructed [[]])])
+    else pure (withDynamic ci path parts vparts)
   /-- Member `k` of the object of class `ci` at `path`, without an initializer of its own: from
   its default member initializer if it has one ([dcl.init.aggr]/6, [class.base.init]/9),
   else as `dmiInits` says. -/
@@ -4924,9 +5052,10 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
     let vinits := if layout.dynamic && !vinit.isEmpty then
         ([], TExpr.setDynamic d.id .started (info.owners ++ info.vowners)) :: vparts
       else vparts
-    let inits := withDynamic info [] parts
+    let vinits := if vinit.isEmpty then vinits else startSteps [] vparts ++ vinits
+    let inits := withStates info [] parts
     let tf : TFun := { fn := c.fn, ret := .basic .void, params := [(pid, .ref pc cty)],
-                       body := [], line := d.line, inits := inits, vinits := vinits }
+                       body := [], line := d.line, inits := inits, vinits := vinits, finish := finishSteps }
     pure { env with methods := tf :: env.methods, defined := tf.fn :: env.defined }
   let env ← (ctors.filter fun c => !c.user && !c.inlined && !c.deleted).foldlM copyDef env
   -- a copy or move assignment operator that is not trivial and not deleted, implicitly
@@ -5262,8 +5391,8 @@ def ctorInitsOf (env : Env) (ci : ClassInfo) (mis : List MemInit) : Except Err (
     if named mi then
       let env := { env with line := mi.line }
       -- the target constructor, by overload resolution: a direct-initialization
-      if mi.paren then return ([], ← classArgs 1000000 env ci mi.init .direct [], true)
-      else return ([], ← initBraced 1000000 env (.classT ci.id) [] mi.init true, true)
+      if mi.paren then return ([], targetInits (← classArgs 1000000 env ci mi.init .direct []), true)
+      else return ([], targetInits (← initBraced 1000000 env (.classT ci.id) [] mi.init true), true)
   | _ => pure ()
   -- [class.base.init]/14: a non-delegating constructor potentially invokes the destructor of each
   -- subobject of class type (the base class subobject's for `*this`, [class.protected]/1), the
@@ -5350,7 +5479,10 @@ def ctorInitsOf (env : Env) (ci : ClassInfo) (mis : List MemInit) : Except Err (
   let vinits := if ci.layout.dynamic && !ci.vinit.isEmpty then
       ([], TExpr.setDynamic ci.id .started (ci.owners ++ ci.vowners)) :: vparts
     else vparts
-  pure (vinits, withDynamic ci [] parts, false)
+  -- the construction states (MODEL.md 9.1): the most derived object's construction begins before
+  -- its virtual base class subobjects' initializations
+  let vinits := if ci.vinit.isEmpty then vinits else startSteps [] vparts ++ vinits
+  pure (vinits, withStates ci [] parts, false)
 
 /-- The parameters of a function declaration, from position `k`, declared in its function parameter
 scope ([basic.scope.param]): for the definition of function `fn`, all of them, variables
@@ -5601,7 +5733,7 @@ def elabMethod (fuel : Nat) (env : Env) (cls : ClassId) (m : MethodDef) (body : 
     let (vinits, inits, delegates) ← if m.ctor then ctorInitsOf fenv ci m.memInits else pure ([], [], false)
     let (fenv, ts) ← elabBlock fuel fenv body []
     let tf : TFun := { fn := key, ret := m.ret, params := ps, body := ts, line := m.line, inits := inits,
-                       vinits := vinits, delegates := delegates }
+                       vinits := vinits, delegates := delegates, finish := if m.ctor then finishSteps else [] }
     pure { env.after fenv with methods := tf :: fenv.methods, defined := key :: fenv.defined }
 
 /-- The member functions a class defines in its member-specification, elaborated at its
@@ -5689,6 +5821,8 @@ def constInit (t : Target) (L : Layouts) (consts : Consts) : Nat → TExpr → B
     -- an implicitly defined default constructor of a polymorphic class is constexpr
     -- ([class.default.ctor]/4): recording the dynamic type is part of a constant initialization
     | .setDynamic .. => true
+    -- the construction states are part of it too (MODEL.md 9.1)
+    | .setState .. => true
     | .addr x | .decay x => constAddr fuel x
     | .build _ inits => inits.all (constInit t L consts fuel ·.2)
     | .inThis _ x => constInit t L consts fuel x
@@ -5891,7 +6025,7 @@ def _root_.Cxx.TExpr.kids : TExpr → List TExpr
   | .load _ a | .decay a | .intConv _ a | .ptrToBool a | .floatConv _ _ a | .fneg _ a | .neg _ a
   | .bitNot _ a | .logNot a | .deref a | .addr a | .enumConv _ _ a | .temp _ a | .member _ _ a
   | .fromVoid _ a | .inThis _ a | .activate _ a | .base _ _ a | .upcast _ _ a | .downcast _ _ a | .asBase a
-  | .memPtrConv _ _ a | .memPtrCast _ _ a => [a]
+  | .target a | .memPtrConv _ _ a | .memPtrCast _ _ a => [a]
   | .farith _ _ a b _ | .fcmp _ _ a b _ | .arith _ _ a b _ | .shift _ _ a b | .cmp _ _ a b _ | .ptrAdd _ _ a b _
   | .index _ _ a b | .ptrDiff a b _ | .ptrCmp _ a b _ | .memPtrCmp _ _ a b _ | .logAnd a b | .logOr a b | .assign _ a b
   | .comma a b | .memAccess _ a b | .postIncr _ a b => [a, b]
@@ -6035,7 +6169,9 @@ def finish (env : Env) (prog : Program) : Except Err Program := do
           ({ cls := ci.id, body := if ci.userDtor then some ci.dtor else none,
              parts := parts, subParts := subParts, vparts := vparts,
              dynamic := if ci.layout.dynamic then ci.owners else [],
-             vdynamic := if ci.layout.dynamic then ci.vowners else [] } : DtorPlan)
+             vdynamic := if ci.layout.dynamic then ci.vowners else [],
+             -- the members first, then the base class subobjects ([class.dtor]/13)
+             members := (parts.filter fun (p, _) => p.headD 0 ≥ ci.bases.length).length } : DtorPlan)
         -- [class.virtual]/2: the final overriders in each polymorphic class, for the machine's
         -- virtual calls ([expr.call]/2): how far up the final overrider's object is from the object
         -- of the virtual function's class, and, for a covariant return type, the conversion of its
@@ -6043,8 +6179,19 @@ def finish (env : Env) (prog : Program) : Except Err Program := do
         let vtables := (env.classes.filter (!·.virtuals.isEmpty)).map fun ci =>
           ({ cls := ci.id, entries := ci.virtuals.map fun v =>
               { fn := v.fn, sub := v.sub, final := v.over, this := v.this, pure := v.overPure, ret := v.retConv } } : VTable)
+        -- MODEL.md 9.1: an object of class type with static storage duration that a constructor
+        -- initializes dynamically has not begun its construction until then ([basic.life]/7, its note:
+        -- before the dynamic initialization; [class.cdtor]/1), the constructor recording its states; [I]
+        -- one initialized otherwise, or constant-initialized, is within its lifetime from the program's
+        -- start, as [basic.start.static]/3's example reads a zero-initialized object before its dynamic
+        -- initialization
+        let globals := prog.globals.map fun g => match g.ty with
+          | .classT _ => { g with unconstructed := !g.constant && g.inits.any fun (p, e) => p == [] && e.byCtor }
+          | _ => g
+        -- [class.cdtor]/1: the classes of objects with a non-trivial constructor
+        let nontrivialCtors := (env.classes.filter fun ci => ci.ctors.any (·.user) || !ci.trivialDefault || !ci.trivialCopy).map (·.id)
         pure { prog with funs := funs, layouts := env.layouts, dtors := dtors, functions := env.fns, main := main,
-                         vars := env.vars, vtables := vtables }
+                         vars := env.vars, vtables := vtables, globals := globals, nontrivialCtors := nontrivialCtors }
 
 end Elab
 end Cxx
