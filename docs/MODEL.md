@@ -652,16 +652,52 @@ entry and so are within their lifetime as far as the states say (that of their a
 enclosing object's state gives them). An aggregate being aggregate-initialized may be used in its own
 initializer (`S s{1, s.a}`, `T t{1, t.g()}`), as Clang's and GCC's constant evaluators accept: no
 constructor runs, so [class.cdtor] does not apply, and reading a member not yet initialized is an erroneous
-value, which the cells say. An object with static storage duration of class type that a constructor
-initializes dynamically is Unconstructed from the program's start until then (`TGlobal.unconstructed`;
-[basic.life]/7, its note: "before the dynamic initialization of an object with static storage duration";
-[class.cdtor]/1's first example); one constant-initialized, or initialized otherwise (an aggregate with a
+value, which the cells say. One constant-initialized, or initialized otherwise (an aggregate with a
 dynamic initializer, a call), is within its lifetime from the start, as [basic.start.static]/3's example
 reads a zero-initialized object before its dynamic initialization ("dynamically initialized to 0.0 if `d1`
 is dynamically initialized"; the deviation probe `member-access-in-class-definition.11.sem.cpp` depends on
-it). Variables with automatic storage duration, temporaries and parameters get no initial state: one used
-in its own initializer before its constructor begins is not detected, unless its class is dynamic (section
-14).
+it).
+
+**[D]** (S20) Which objects start Unconstructed: a variable's locus is before its initializer
+([basic.scope.pdecl]/1, its example: "the initializer accesses the second `x` outside its lifetime"), so
+the initializer can name it while its storage is obtained and its construction has not begun
+([basic.life]/7). Semantic analysis records Unconstructed, for each declared object, every subobject its
+initializations initialize by a constructor (`TExpr.byCtor`) that is not within another one
+(`declUnconstructed`): the object itself when a constructor initializes it as a whole (`S s(1);`), else
+each element of an array of class type ([dcl.init.aggr]/2: in increasing subscript order, /8: each
+element's initialization sequenced before the next's) and each member of an aggregate that a constructor
+initializes, at any depth (`T t = {1, S(2)}`; an array member's elements). For a variable with automatic
+storage duration it is the first step of its declaration's initializations (`declSteps`, the step
+`TExpr.setState .unconstructed paths` the constructors' lists use; C++ `declSteps`), run when the
+declaration runs and its storage is obtained ([basic.stc.auto]/1); for an object with static storage
+duration, the program's start until its dynamic initialization reaches the constructors
+(`TGlobal.unconstructed`, now those paths; [basic.life]/7, its note: "before the dynamic initialization of an
+object with static storage duration"; [class.cdtor]/1's first example), a block variable with static storage
+duration included, until control first passes through its declaration ([stmt.dcl]/3). Each constructor then
+records its own states. So `S s(s.f());` ([basic.life]/7), `S s(s.a);` and `S s(&s.a);` ([class.cdtor]/1, S
+with a non-trivial constructor), `S a[2] = {S(1), S(a[1].f())};` ([basic.life]/7 for `a[1]`), a member of
+an aggregate used in an earlier member's initializer, a global array whose element an earlier variable's
+dynamic initializer uses, and `static S s(s.f());` are undefined (`ub-cstate-local-*.cpp`,
+`ub-cstate-global-array-*.cpp`, `ub-cstate-aggregate-member-call.cpp`, `ub-cstate-static-local-own-init.cpp`),
+while a later element's constructor may read earlier elements (`cstate-array-earlier-elements.cpp`) and
+`S s(t.f())`, `&s` and `sizeof(s)` stay defined (`cstate-local-own-init-ok.cpp`). Proved in
+`Formal/Construction.lean`: only constructor-initialized subobjects are recorded, the declared object only when
+a constructor initializes it as a whole, as for the static objects of S19 (`declUnconstructed_byCtor`,
+`declUnconstructed_whole`); an array's elements get one entry each, in order (`declUnconstructed_elements`);
+the step is only inserted, and a declaration nothing in which a constructor initializes is unchanged
+(`declSteps_sublist`, `declSteps_none`).
+
+**[D]** (S20) Temporaries and parameters need no initial state: neither can be referred to before its
+constructor begins. A temporary has no name; the only expression that could designate one in its own
+initializer is the reference it binds, which is declared before it and named there, but whose lifetime begins
+only when its initialization, after the temporary's, is complete ([basic.life]/3; /5: properties apply only
+during the lifetime): `const S& r = S(r.a);` for a local is undefined as the use of a reference outside its
+lifetime (`ub-ref-own-init-temporary.cpp`; before S20 both tools stopped with an internal error, the reference
+having no object yet), and one with static storage duration binds a temporary that is a program object of its
+own (`TGlobal`, S19's state). A prvalue whose result object is a variable is that variable's initializer
+(above). A parameter cannot be named in a default argument ([dcl.fct.default]/9: "A parameter shall not appear
+as a potentially evaluated expression in a default argument", ill-formed, `ill-over-default-parameter.cpp`), is
+not in scope at the call where its argument is evaluated, and is initialized before the function's body runs.
 
 **[I]** A subobject without an entry inherits from the object it is a direct subobject of (`inheritState`):
 Unconstructed and Destructed pass down; a member or an element of an object in StartedConstructing is
@@ -1553,7 +1589,7 @@ Destructors and the end of lifetimes (`destroyObj`, `fullExprD` and `destroyAll`
   construction ([class.temporary]/4, /8), except one bound to a reference, which
   is a variable declared before it (/6); for the objects with static storage
   duration after `main` returns, in the reverse order of their initialization
-  ([basic.start.term]/1, /3). A prvalue that initializes an object is not a
+  ([basic.start.term]/1, /4). A prvalue that initializes an object is not a
   temporary ([dcl.init.general]/16.6.1); a discarded one is
   ([expr.context]/2). Use of an object after its lifetime ended is undefined
   ([basic.life]/7).
@@ -1712,9 +1748,29 @@ Static members (`StaticInfo`, `staticDef`, `staticMember` and the static data me
   the order of the definitions ([basic.start.dynamic]/3), static data members with
   the other variables, an inline one at its definition in the class. Destruction
   follows the reverse order of definition, a constant-initialized object counting as
-  if dynamically initialized ([basic.start.term]/3). Before this step the machine
+  if dynamically initialized ([basic.start.term]/4). Before this step the machine
   ran every initialization in order, so a dynamic initializer that read a later
   constant-initialized variable saw zero.
+- **[D]** (S20) Block variables with static storage duration ([dcl.stc]/4: `static` before the type of
+  a block variable; [basic.stc.static]/1): an object of the program (`TGlobal.block`, C++ `TGlobal::block`;
+  its key is its declaration, [basic.link]/7), zero- or constant-initialized at the program's start with
+  the others ([basic.start.static]/2, classified as constant where it is declared, with the constants in
+  scope there), whose dynamic initialization is performed the first time control passes through its
+  declaration (`TStmt.staticInit`, C++ `TS::StaticInit`; [stmt.dcl]/3), in that execution's context
+  (parameters and `this` included): a jump past it ([stmt.dcl]/2 concerns automatic variables only) or a
+  return before it leaves it uninitialized (`static-local-second-pass.cpp`). Control re-entering the
+  declaration recursively while it is being initialized is undefined ([stmt.dcl]/3, its example:
+  `ub-static-local-recursive.cpp`). The objects with static storage duration are destroyed after `main` in
+  the reverse order of their deemed construction ([basic.start.term]/4): those of namespace scope in the
+  order of their definitions, a block variable when its initialization completes, so one initialized during
+  a global's dynamic initialization is destroyed after that global (`static-local-order.cpp`); a block
+  variable is destroyed only if it was constructed ([stmt.dcl]/4), and control passing through the
+  definition of one destroyed is undefined ([basic.start.term]/5, `ub-static-local-after-destruction.cpp`).
+  **[I]** A constant-initialized block variable is destroyed "as if dynamically initialized" (/4): in the
+  order of the first time control passes through its declaration, and not at all if it never does, as
+  Clang and GCC register its destructor there. Not modelled: a block variable first initialized during the
+  destruction of the objects with static storage duration (a policy limit stop), and one of reference type
+  (not in the reference yet: the temporary it binds would need the same first-pass initialization).
 - **[I]** Constant initialization is recognized for initializers made of literals,
   integral and floating-point constant expressions, null pointer values, the
   addresses of objects with static storage duration and their subobjects, string
@@ -2347,11 +2403,37 @@ and the `define` event's bases in `formal/Cxx/Sema/Lookup.lean`; `Sub` and the r
   class"), checked first because it is the conversion of `x` to W: the draft names /1 first, but /8 makes
   the same conversion undefined (x is outside its lifetime, not under construction, and bound to a virtual
   base class), and every message of a program accepted before stays (`ub-cstate-cdtor1-example2.cpp`).
-- **[D]** Not detected: [conv.ptr]/3's "does not point to an object whose type is similar to `D`" beyond the
-  type check every conversion makes; [class.cdtor]/2's unspecified value of a subobject accessed during an
-  object's initialization through a glvalue not obtained from the constructor's `this` (the machine reads
-  the value the cells hold); pointers to members applied to objects outside their construction (`E1.*E2`
-  checks the lifetime of the allocation and the active member only).
+- **[D]** Not detected: [class.cdtor]/2's unspecified value of a subobject accessed during an object's
+  initialization through a glvalue not obtained from the constructor's `this` (the machine reads the value
+  the cells hold).
+- **[D]** (S20) `E1.*E2` for a pointer to data member ([expr.mptr.oper]/2) after its checks of /4 and /6,
+  whose messages stay first: the subobject `MemPtr.apply` selects is reached from the object the value
+  applies to (`MemPtr.origin`: `E1`'s object, or with an `up` part the object of the member's class of
+  which it is that base class subobject) through the base class subobjects of the `down` part to the member,
+  and each step is checked as the member accesses of `E1.B::m` are (`checkMemPtrPath`, `stepChecked`;
+  [class.cdtor]/1 for an object with a non-trivial constructor or destructor, /3 otherwise). **[I]** So
+  reaching a base class's member through `.*` refers to that base class of the object ("referring to any
+  non-static member or base class of the object", /1: "a base class of an object referred to before its
+  constructor begins", or /3's conversion message for a class with trivial ones), as the implicit
+  conversion `E1.B::m` makes does, and then to a non-static member of the base class subobject; with `up`, to
+  a non-static member of the enclosing object. The result is `apply`'s (`apply_origin` in
+  `Formal/MemPtr.lean`: `apply` is `origin` followed by `down` and `member`). Tests: `ub-cstate-memptr-*.cpp`
+  (before a constructor begins, through a converted value to a base's member, after a member's destructor
+  finished from a sibling's destructor, through a `B*` kept into a destroyed D with a value cast to B);
+  `cstate-memptr-ok.cpp` (through `this` in a constructor after the member is initialized, in a destructor's
+  body, from a member's destructor to one destroyed after it).
+- **[D]** (S20) [conv.ptr]/3 to a transitively virtual base class: "does not point to an object whose type is
+  similar to `D` and that is within its lifetime or within its period of construction or destruction". The
+  lifetime part is the record's (`checkVirtual`, `checkVirtualAll`; a glvalue's, [basic.life]/8): undefined
+  for a `D*` cast back from `void*` after the object's destruction (`ub-vb-convert-void-destroyed.cpp`). The
+  type part is the check every conversion makes (`upcastPtr`: the pointer must point to an object of class
+  `D`, cv-qualification aside): undefined for a `D*` cast from a `void*` that points to an object of an
+  unrelated class (`ub-vb-convert-void-other-type.cpp`) or to an object of a class E derived from D, which is
+  not D's type nor similar to it and, E not being standard-layout, is not pointer-interconvertible with its D
+  subobject, so the cast leaves the pointer pointing to the E ([expr.static.cast]/12, [basic.compound]/7:
+  `ub-vb-convert-void-derived-object.cpp`); a pointer to the D subobject of an E points to an object of type D
+  and converts (`vb-convert-void-ok.cpp`, with `const D*` and from D's constructor and destructor). Nothing
+  of [conv.ptr]/3 remains undetected.
 - **[I]** [conv.ptr]/3 defines the result for a pointer to an object of the derived class: the machine
   stops at a limit for a pointer past the end of an object, and reports undefined behavior, as the
   draft defines no result ([defns.undefined]), for a pointer to an object of another type, which only
@@ -2564,16 +2646,32 @@ classes; `virtSpecifiers`, `pureSpecifier` and `memberSpec` in `formal/Cxx/Synta
   class member access, an object expression of a class derived from the recorded one ([class.cdtor]/4:
   it refers to the complete object, or an intermediate base, of the object under construction or
   destruction, not to it or one of its bases); a final overrider that is pure ([class.abstract]/6).
-- **[I]** A virtual call through `(*this)` for an object of a class derived from the one whose destructor
-  is running, reached through a call of a member function of the derived class from the base class's
-  destructor (which [class.cdtor]/6 allows), is not covered by the undefined case of [class.cdtor]/4,
-  which needs an explicit class member access; the reference calls the final overrider in the class
-  being destroyed, as /4's first sentence says for the object under destruction and as Clang and GCC do,
-  and stops as undefined if that class has none. Not yet where the derived class shares the record of its
-  primary base class (`D : B`, both dynamic, B's destructor calling a function of D that calls D's
-  override of B's virtual function through `(*this)`): the record holds B for D's object, and both tools
-  stop with an internal error (found in S19, not fixed: the call must go to B's final overrider of the
-  function D's overrides).
+- **[I]** A virtual call `f()` (which is `(*this).f()`, [class.mfct.non.static]/2, but not an explicit
+  class member access) for an object of a class D derived from the one whose destructor is running, B,
+  reached through a call of a member function of D from B's destructor (which [class.cdtor]/4's first
+  sentence allows: "Member functions ... can be called during construction or destruction"), is not covered
+  by the undefined case of [class.cdtor]/4, which needs an explicit class member access (`(*this).f()` and
+  `this->f()` written so are undefined: `ub-virt-cdtor-this-explicit.cpp`, `-arrow.cpp`,
+  `ub-virt-mb-cdtor-this-explicit.cpp`). The reference calls the final overrider in the class whose
+  constructor or destructor set the record of the dynamic type of the subobject called on, as the Itanium
+  virtual table pointers give and Clang and GCC do: where D shares B's record (`D : B`), the one B's destructor
+  set, so B's final overrider of the function D's `f` overrides (`recordSub`'s second case,
+  `overriddenEntry`: the entry of B's table, at a subobject down the primary bases to the record, whose
+  function D's table says `f` overrides; `virt-cdtor-this-shared-record.cpp`, `-shared-chain.cpp` with
+  `E : D : B` from D's and B's destructors, `-overridden-base.cpp` for a function of B's primary base A),
+  undefined if B has none ([class.cdtor]/4, `ub-virt-cdtor-this-no-overrider.cpp`, D's `f` overriding no
+  function of B); where B has a record of its own (`D : A, B`, `virt-mb-cdtor-this-own-record.cpp`; `D :
+  virtual B` with B not nearly empty, `vb-virt-cdtor-this.cpp`), D's record still holds D, under destruction
+  ([class.dtor]/13), and D's final overrider runs. Before S20 the first case stopped both tools with an
+  internal error (found in S19). Read literally, /4's first sentence names the destructor's class only when
+  the call applies to the object under destruction, and D is one too (its destructor destroys its bases), so
+  D's overrider would run in every case; Clang and GCC call B's where the record is shared: candidate Core
+  issue. Where the reference's records differ from the Itanium virtual table pointers so do the results:
+  for `D : virtual B` with B nearly empty, B is D's primary base and shares D's pointer in Itanium, so Clang
+  and GCC run B::f, while the reference gives the nearly empty virtual base its own record (S16, above) and
+  runs D::f (no test: its output differs from the compilers'). Proved (`Formal/Virtual.lean`,
+  `recordSub_within`, `recordSub_self`): where the record holds the class called on or a class derived from
+  it, the subobject is computed as before S20.
 - **[D]** Undefined behavior the construction states give for a member function call on an object of
   every class (S19, MODEL 9.1; after the records' checks above, whose messages stay): [class.base.init]/18
   when the object the object expression refers to (before the conversions to the selected function's class,
@@ -2600,7 +2698,12 @@ classes; `virtSpecifiers`, `pureSpecifier` and `memberSpec` in `formal/Cxx/Synta
   `base-init-call-constant`, `cdtor-before-construction-constant`, `cdtor-after-destruction-constant`,
   `cdtor-virtual-sibling-constant`, probes `*.ce.cpp`: constexpr constructors being outside the subset, the
   reference stops them as not in the reference yet); both diagnose a member function called for a member
-  not yet constructed or already destroyed.
+  not yet constructed or already destroyed. S20's cases (an object used in its own initializer, array
+  elements, `.*`): both constant evaluators diagnose a member function call, a member read and `.*` applied
+  to an object in its own initializer, a later array element used by an earlier one's initializer and `.*`
+  after a member's destruction, but accept forming a pointer to a member of an object in its own initializer
+  (`constexpr S s(&s.a);`, and a local so in a function a constant expression calls), which [class.cdtor]/1,
+  /3 make undefined (catalogue `cdtor-own-initializer-constant`, their bug).
 - **[D]** Abstract classes ([class.abstract]/2, /4): a class whose final overrider of a virtual function
   is pure. No object of one is created except as a base class subobject: not a variable or an array of
   them ([basic.def]/5), not a non-static data member ([class.mem.general]/20), not a parameter or return
@@ -2621,7 +2724,8 @@ classes; `virtSpecifiers`, `pureSpecifier` and `memberSpec` in `formal/Cxx/Synta
   virtual base class there, so one is constant-initialized too, as GCC does and Clang does not (catalogue
   entry constexpr-virtual-base, found in S17; the reference has done so since S16).
 - **[D]** [class.cdtor]/4's sibling case (S19, MODEL 9.1): a virtual call through an explicit class member
-  access whose object expression refers to a base class subobject of the lattice of the object `x` under
+  access whose object expression refers to the lattice's root (S20: with /4's message for the complete
+  object, `ub-virt-mb-cdtor-this-explicit.cpp`) or a base class subobject of the lattice of the object `x` under
   construction or destruction (`innermost`, MODEL 9.1 [I]) that is neither `x` nor one of its base class
   subobjects, whose record holds its own completed class, is undefined ("a virtual function called through
   an object expression that refers to a base class subobject of the complete object of the object under
@@ -2792,11 +2896,12 @@ Interim simplifications, each to be replaced as the build order advances:
   comes from `Env.nextTemp`. Nothing compares or orders these IDs. The order of constant and dynamic
   initialization and of destruction of objects with static storage duration is that of
   `Program.globals`, the order of their definitions ([basic.start.static]/2, [basic.start.dynamic]/3,
-  [basic.start.term]/3), and a block's objects are destroyed in the reverse order of their
+  [basic.start.term]/4), and a block's objects are destroyed in the reverse order of their
   allocation, as before; every program gives the outcome and messages it gave before S11.
 - **[I]** The machine still decides, to be made explicit with the IR's cleanups: which complete
   objects are destroyed at the exit of a block, at the end of a full-expression and after
-  `main` (by allocation, a destructor running where the class has a plan), and the elements of a
+  `main` (by allocation, a destructor running where the class has a plan; after `main` in the reverse order
+  of their deemed construction, S20, which the machine records as initializations complete), and the elements of a
   complete object of array type in reverse order; that initializing a member of a union begins its
   lifetime ([basic.life]/2, [class.union.general]/5), found from the path of the initialization,
   which semantic analysis chooses (for a mem-initializer naming the member `j` of the anonymous union

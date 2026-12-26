@@ -398,8 +398,10 @@ constant-evaluated, constant and not.
   machine the object map's lifetime part is the construction state of each class object
   (MODEL 9.1, S19): a list per allocation from a subobject's canonical path to its state, beside
   the cells and not one of them, which steps of semantic analysis set (a constructor's list of
-  initializations and the step after its body, a plan of destruction) and the checks of
-  [basic.life], [class.base.init]/18 and [class.cdtor]/1, /3, /4 read; a subobject without an entry
+  initializations and the step after its body, a plan of destruction, and since S20 the first step of a
+  declaration and the start of the program, which record unconstructed what constructors will initialize:
+  a variable, an array's elements, an aggregate's members) and the checks of [basic.life],
+  [class.base.init]/18 and [class.cdtor]/1, /3, /4 read, `E1.*E2` included; a subobject without an entry
   inherits its enclosing object's.
 - Constant mode implements each entry of [expr.const.core]/2 as a separately
   cited check. The undefined-behavior entry is tracked against every
@@ -416,7 +418,9 @@ constant-evaluated, constant and not.
   (subobject path, expression), so `this` in a constructor or default member
   initializer is the object's address. Destruction happens at block exit,
   at the end of each full-expression for its temporaries, and after `main`
-  for static objects; a class object is destroyed by the plan semantic analysis makes for its
+  for static objects (in the reverse order of their deemed construction, a block variable with static
+  storage duration, initialized the first time control passes through its declaration, among them; S20); a
+  class object is destroyed by the plan semantic analysis makes for its
   class (the destructor's body, then the subobjects in order, [class.dtor]/13), and a temporary
   exists only where semantic analysis applies the temporary materialization conversion. Objects with static storage duration are zero-initialized,
   then constant-initialized, then dynamically initialized in the order of their
@@ -584,7 +588,9 @@ Where the work actually stands, and what was deliberately done out of order:
   pointers to data members between base and derived classes (implicit, `static_cast` and cast notation,
   their comparison and their constant evaluation, read per subobject; S18), and construction states of
   class objects with the checks of [basic.life], [class.base.init]/18 and [class.cdtor]/1, /3, /4 for every
-  class (S19), and so is overloading of functions, member functions, constructors and assignment
+  class (S19), extended to objects used in their own initializer (locals, block variables with static
+  storage duration, which S20 added to the subset, and array elements) and to `E1.*E2` (S20), and so is
+  overloading of functions, member functions, constructors and assignment
   operators (S3, S4); templates are not.
 - Step 1 is built for what the subset uses (S6):
   - the schema generator, with one schema, the event log and the tables of entities

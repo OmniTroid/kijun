@@ -99,7 +99,14 @@ DESIGN.md, build order).
   (`TExpr.setState` in constructors' lists, `withStates`, `startSteps`; `TFun.finish` after the body;
   `TExpr.target` for a delegating constructor's target; `DtorPlan.members`; `TGlobal.unconstructed`), with
   the checks of [basic.life]/7, [class.base.init]/18, [class.cdtor]/1, /3 and /4's sibling case for every
-  class).
+  class; since S20 also for objects used in their own initializer: what a declaration's constructors
+  initialize (the variable, an array's elements, an aggregate's members; `declUnconstructed`, `declSteps`)
+  starts unconstructed, for locals, globals and block variables with static storage duration, which are in
+  the subset (`TGlobal.block`, `TStmt.staticInit`: initialized the first time control passes through the
+  declaration, [stmt.dcl]/3, destroyed in the reverse order of deemed construction, [basic.start.term]/4);
+  and `E1.*E2` checked along the path `MemPtr.apply` takes, [class.cdtor]/1, /3 (`checkMemPtrPath`,
+  `MemPtr.origin`); a virtual call `f()` from a base class's destructor through a shared record goes to
+  that base class's final overrider (`recordSub`, `overriddenEntry`)).
   `tests/run/run.py` checks each
   program's result against its expectation and against binaries built by the
   compilers.
@@ -249,10 +256,10 @@ DESIGN.md, build order).
   `formal/Cxx/Sema/Elab.lean`, `buildTable` in `src/lang/sema.cpp`) and the record of the dynamic type
   (`Val.dyn`, C++ `VK::Dyn` with `dynPaths`) are described in MODEL 14, "Virtual functions";
   `Formal/Virtual.lean` proves that without virtual bases the table is S15's.
-- Next: the internal error of a virtual call through `(*this)` from a base class's destructor for a
-  derived class that shares its record (MODEL 14 [I], found in S19); member function calls in the class's
-  own definition (S12, `E.f()`, `C::f()`); then S14's list (`dynamic_cast` and `typeid`, whose
-  [class.cdtor]/5, /6 rules use the construction states, delete-expressions, a virtual assignment
-  operator, pointers to member functions, reusing S18's representation, `sizeof(T())`); S18's small gaps
-  (the composite type of member pointers with similar but not identical member types, class names in
-  `Ty.describe`).
+- Next: member function calls in the class's own definition (S12, `E.f()`, `C::f()`); then S14's list
+  (`dynamic_cast` and `typeid`, whose [class.cdtor]/5, /6 rules use the construction states,
+  delete-expressions, a virtual assignment operator, pointers to member functions, reusing S18's
+  representation, `sizeof(T())`); S18's small gaps (the composite type of member pointers with similar but
+  not identical member types, class names in `Ty.describe`); [class.cdtor]/2's unspecified values (the
+  provenance of glvalues obtained from `this`); block variables of reference type with static storage
+  duration; only after those, the performance of the states' lookups (each allocation's list is scanned).
