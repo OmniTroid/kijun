@@ -110,7 +110,8 @@ DESIGN.md, build order).
   types, with [class.cdtor]/6 checked by the construction states (S22, below); and exceptions (S23,
   below); and named namespaces with qualified names and argument-dependent lookup (S24, below); and
   using-directives, unnamed and inline namespaces and namespace aliases (S25, below); and using-declarations
-  at namespace and block scope (S26, below).
+  at namespace and block scope (S26, below); and member using-declarations of members other than functions
+  (S27, below).
   `tests/run/run.py` checks each
   program's result against its expectation and against binaries built by the
   compilers.
@@ -390,25 +391,60 @@ DESIGN.md, build order).
   using-declarations, inheriting constructors, `using enum`, `typename` and `...` in a using-declarator stop
   as not in the reference yet, each saying which. Catalogue: `using-declaration-later-default-argument`,
   `using-declarator-parameter-name` (Clang).
-- Next: member using-declarations in classes ([namespace.udecl]/3, /8, /11 to /16: the set named by a
-  using-declarator in a class, the hiding of base member functions by the class's own, the duplicate rule of
-  /8, access of the using-declaration, [class.member.lookup] with using-declarators, the implicit object
-  parameter of /15), then inheriting constructors ([class.inhctor.init], [namespace.udecl]/16, /17's
-  constructor part); then a way to provide `<typeinfo>`'s declarations of `std::type_info` and
-  `std::bad_cast` (DESIGN.md, component 12, proposes a header of the implementation); then `dynamic_cast` to
-  reference types and `typeid`, which then wait for nothing (`std::bad_cast` for [expr.dynamic.cast]/10 and
-  `std::type_info`, which must be declared before a `typeid`, [expr.typeid]/8; [class.cdtor]/5 then reuses
-  S22's checks); then `using enum` ([enum.udecl]); then an anonymous union of a namespace with internal
-  linkage ([class.union.anon]/2, GCC rejects it); then the remaining items of S23's list:
-  function-try-blocks and noexcept-specifiers, with the noexcept operator and the implicit exception
-  specifications of [except.spec]/7 to /9; the rest of S14's list (delete-expressions, a virtual assignment
-  operator, pointers to member functions, reusing S18's representation, `sizeof(T())`); S18's small gaps
-  (the composite type of member pointers with similar but not identical member types, class names in
-  `Ty.describe`); [class.cdtor]/2's unspecified values (the provenance of glvalues obtained from `this`);
-  block variables of reference type with static storage duration, and a block variable with static storage
-  duration first initialized during the destruction of static objects; the constant initialization of a
-  pointer converted to a base class (`B* p = &d;` and the `dynamic_cast`s of S22, dynamic in both
-  implementations today, [basic.start.static]/2); S24's small follow-ups (a redeclaration by a qualified
-  name that is not a definition, default arguments in block-scope function declarations, `extern`
-  declarations, the C++ ill-formed messages that still differ from the reference's); only after those, the
-  performance of the states' lookups (each allocation's list is scanned) and of the log's reads.
+- Member using-declarations of members other than functions (S27, MODEL 2.1, 2.3, 3, 11 and 14): a
+  using-declarator that is a member-declaration is an event of its own, `memberUsing(cls, access, name,
+  kind, target)`, one for each declaration it names, committed at its locus by both parsers
+  (`Parse.memberUsingDeclaration`, `State.declareMemberUsing`; `ClassDef.usings`), keyed by the class as
+  members are; the read `member(cls, name)` answers it too. The class search replaces it by its target
+  (`membersOf`, `Member.viaUsing`), so the declaration set of `S(N, C)` holds the named base members with `C`
+  as the subobject ([class.member.lookup]/2, /3) and /5's merge compares the sets after the replacement
+  (`Found.sameDecls`; C++ `sameDeclsOf`); `Found.homes` (`Home`) records where a set was found, with the
+  using-declarators' accesses, so access control is applied to the using-declarator
+  ([class.access.general]/4; `MemberFound.homes`, `Env.memberOkIn`, `Ref.homes`, C++ `homeOpts`); a member
+  found through one is its own entity with its own class (`MemberFound.decl` is the entity's `owner`), reached
+  by the unique path to it ([expr.ref]/9, [namespace.udecl]/15), `&D::m` of type `int B::*`. Checked: /3 (a
+  base class, or enumerators only), /4 (a destructor), /5, /6, /8 (by the declarations named, both forms),
+  /10 in the class in both orders (the parser by kinds, `notUsing`, semantic analysis by `Denot.conflicts` at
+  the closing brace), /14. The `innermost` lookup leaves a class's using-declarators out and reports their
+  targets in `via`. `Formal/MemberLookup.lean` (`membersOf_none`, `homeOf_none`, `readOwnSet_none`,
+  `membersOf_using`, `membersOf_using_only`), `Formal/Binding.lean` (`lookupMember_bound` with the owner) and
+  `Formal/Entities.lean` (`declareMemberUsing_tables`) prove the cheap properties. Member using-declarators
+  naming member functions stop as "a member using-declaration naming a member function" (semantic analysis,
+  at the class), operator and conversion function names, injected-class-names, a type beside a member of its
+  name that is not one, inheriting constructors, `using enum`, `typename` and `...` as not in the reference
+  yet, each saying which. Catalogue: `using-declarator-member-conflict`, `using-declarator-member-duplicate`
+  (Clang), `using-declarator-member-typedef`, `address-of-member-two-subobjects` (Clang and GCC), and
+  `designator-base-member` (probe 3).
+- Next: member using-declarations naming member functions ([namespace.udecl]/11: the set leaves out the base
+  member functions that correspond to one of the class's, decided at the closing brace or at each search
+  (record which in MODEL 11); /12 with [over.match.funcs.general]/4: candidates with the derived class's
+  implicit object parameter, `this` converted to the selected function's class along the unique path, /15
+  ambiguous otherwise; access per selected function, [class.access.general]/4; `Env.candidates` and S21's
+  records seeing using-declarators at their points; [class.virtual]/2: they override nothing, a qualified call
+  through one non-virtual; `Formal/Virtual.lean`: the table of final overriders independent of them; the
+  probes are in `later-udecl-member-function.cpp`, `later-ns-using-decl-class.cpp`,
+  `later-mudecl-example-11.cpp`, `later-mudecl-virtual-example.cpp`); then inheriting constructors
+  ([class.inhctor.init], [namespace.udecl]/13, /16's constructor part, [over.match.best]'s tie-break for
+  constructors of a derived class, the notes of [class.default.ctor] and [class.copy.ctor];
+  `later-udecl-inheriting-ctor.cpp`, `later-mudecl-inheriting-ctor-bases.cpp`); then `using B::operator=;`
+  (`later-mudecl-operator-assign.cpp`); then a member using-declarator naming a type beside a member of its
+  name that is not one ([basic.lookup.general]/4 in a class search, `later-mudecl-type-beside-member.cpp`);
+  then a way to provide `<typeinfo>`'s declarations of `std::type_info` and `std::bad_cast` (DESIGN.md,
+  component 12, proposes a header of the implementation); then `dynamic_cast` to reference types and
+  `typeid`, which then wait for nothing (`std::bad_cast` for [expr.dynamic.cast]/10 and `std::type_info`,
+  which must be declared before a `typeid`, [expr.typeid]/8; [class.cdtor]/5 then reuses S22's checks); then
+  `using enum` ([enum.udecl]); then an anonymous union of a namespace with internal linkage
+  ([class.union.anon]/2, GCC rejects it); then the remaining items of S23's list: function-try-blocks and
+  noexcept-specifiers, with the noexcept operator and the implicit exception specifications of
+  [except.spec]/7 to /9; the rest of S14's list (delete-expressions, a virtual assignment operator, pointers
+  to member functions, reusing S18's representation, `sizeof(T())`); S18's small gaps (the composite type of
+  member pointers with similar but not identical member types, class names in `Ty.describe`);
+  [class.cdtor]/2's unspecified values (the provenance of glvalues obtained from `this`); block variables of
+  reference type with static storage duration, and a block variable with static storage duration first
+  initialized during the destruction of static objects; the constant initialization of a pointer converted
+  to a base class (`B* p = &d;` and the `dynamic_cast`s of S22, dynamic in both implementations today,
+  [basic.start.static]/2); S24's small follow-ups (a redeclaration by a qualified name that is not a
+  definition, default arguments in block-scope function declarations, `extern` declarations, the C++
+  ill-formed messages that still differ from the reference's); [class.member.lookup]/6 for unqualified
+  names in a class being defined (only the lookups semantic analysis makes are compared today); only after
+  those, the performance of the states' lookups (each allocation's list is scanned) and of the log's reads.

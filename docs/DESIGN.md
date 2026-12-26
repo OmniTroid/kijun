@@ -90,6 +90,15 @@ section numbers below refer to it.
   holding the named declarations would need a list of kinds inside the hand-written `Kind`, and every
   reader of `decl` takes its event to be the declaration of an entity. Programs without using-declarations
   print the same log.
+- A member using-declarator is an event of its own, `memberUsing(cls, access, name, kind, target)`, one for
+  each declaration it names (S27), and the read `member(cls, name)` answers it as it answers the class's
+  `member` events of the name, so a search in a class's scope reads its using-declarators where it reads
+  its members and replaces each by its `target`, with the using-declarator's access, no new read. Keyed by
+  the `ClassId`, as members are, not by a `ScopeId`: the parser opens a class scope anew for each
+  complete-class context and out-of-class definition, so a class's scope is not one `ScopeId`, while its
+  members are one set by its class; and not a `member` with a new kind, since a using-declaration declares
+  no member ([class.mem.general]/4) and every reader of `member` takes its event for a member of the class.
+  Programs without member using-declarations print the same log.
 - A field of type `T?~` is an optional printed only when present (S24), as `T*~` is a list printed only
   when not empty: `Fun.free`'s namespace, `ns:NsId?~`, so that the printed table of functions of a
   program without a namespace-definition stays as it was. In C++ the test is the ID's `NONE`, or the
@@ -187,7 +196,10 @@ section numbers below refer to it.
   (`directives(s)`), and the inline namespace set of a namespace is read from them too. A
   using-declarator is a declaration of the scope it inhabits, at its locus (S26): its events, one for each
   declaration it names, bind its name there, and a single search replaces it by the declarations it names,
-  fixed when it was committed; it introduces no entity.
+  fixed when it was committed; it introduces no entity. A member using-declarator likewise binds its name in
+  its class's scope (S27), which a search there sees from its locus on and from every complete-class context
+  of the class; a lookup set records where its declarations were found (`Found.homes`), so access control is
+  applied to the using-declarator ([class.access.general]/4).
 - There is no single "visible" relation. Lookup uses `precedes` at one point,
   completeness and definitions use `reach` over the point set, and
   argument-dependent lookup uses its own rule. Each query states which.
@@ -670,8 +682,10 @@ Where the work actually stands, and what was deliberately done out of order:
   using-directives, events of the log read by unqualified and qualified lookup, unnamed and inline
   namespaces with the directives the draft inserts for them, and namespace aliases (S25), and
   using-declarations at namespace and block scope, events of the log that a search replaces by the
-  declarations they name, with the conflicts of [namespace.udecl]/10 (S26; member using-declarations and
-  inheriting constructors are not in yet), and so is
+  declarations they name, with the conflicts of [namespace.udecl]/10 (S26), and member using-declarations of
+  members other than functions, events of the log a class search replaces by the base class members they
+  name, with their access, /3, /8 and /10 in the class (S27; member using-declarations of member functions
+  and inheriting constructors are not in yet), and so is
   overloading of functions, member functions,
   constructors and assignment operators (S3, S4); templates are not.
 - Step 1 is built for what the subset uses (S6):

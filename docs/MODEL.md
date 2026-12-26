@@ -83,6 +83,10 @@ usingDecl(scope, name, kind, target)
                                 a using-declarator inhabits scope and binds name there, at its locus,
                                 naming the declaration target, of kind kind; one for each declaration it
                                 names                                      [namespace.udecl]/1
+memberUsing(class, access, name, kind, target)
+                                a member using-declarator of class, with access, binds name in its
+                                scope, naming the declaration target, of kind kind; one for each
+                                declaration it names                        [namespace.udecl]/3
 usingDirective(scope, ns, nsScope, encl, isInline)
                                 a using-directive inhabits scope and nominates the namespace ns,
                                 whose scope is nsScope, inside the namespaces whose scopes are
@@ -154,6 +158,19 @@ binding of `Ref`s); one event per named declaration rather than one with a list 
 each named declaration's kind where it reads a declaration's, the replacement being the event's `target`
 in place of its own ID. Every other event prints as before, and the log of a program without a
 using-declaration is unchanged.
+
+**[I]** (S27) A using-declarator that is a member-declaration ([namespace.udecl]/3) commits one event of its
+own for each declaration it names, `memberUsing(class, access, name, kind, target)`: the class, the access
+of its member-declaration (/16), its name, and the named declaration's event and kind, at its locus
+([basic.scope.pdecl]/4). The read `member(class, name)`, which a search in the class's scope makes, is
+answered by these events as by the class's `member` events of the name (the schema lists both alternatives
+for the read), so a class search reads its using-declarators where it reads its members, and no new read
+is needed. Keyed by the class, not by a `ScopeId` as `usingDecl` is, because a class's members are keyed by
+its `ClassId` (a class scope is opened anew, with a new `scope` event, for each complete-class context and
+each out-of-class definition, so its scopes are many and its members one set), and a separate event rather
+than a `member` with a new kind because a using-declaration declares no member ([class.mem.general]/4):
+every reader of `member` takes the event for a member of the class (`declaredAccess`, the binding of member
+entities, `enumScopeOf`). The log of a program without a member using-declaration is unchanged.
 
 A scope is an event so that a declaration can name the scope it inhabits without a second
 counter. In the subset every point is in one unit and no event carries an earlier point, so
@@ -308,6 +325,36 @@ enumeration scope its enum-specifier opened after declaring its name, `enumScope
 discard (`Found.named`), which the using-declarator names too: "class and enumeration declarations that
 would be discarded are merely ignored when checking for ambiguity" (/1), so `using B::g;` where B declares
 `struct g` and `void g(char)` names both (`udecl-example-10.cpp`: `g('a')` and `struct g g1`).
+
+**[I]** (S27) Member using-declarators in a class search. The search in the scope of a class `C`
+([class.member.lookup]/3, a single search) replaces each of its member using-declarators of the name by the
+declaration it names (`membersOf`: the `memberUsing` event's `target`, marked `viaUsing`, with the
+using-declarator's access), so the declaration set of `S(N, C)` holds the named base class members with `C`
+itself as the subobject: the subobjects "where declarations of these members were found (possibly via
+using-declarations)" (/2). So `using B1::x;` in `D : B1, B2` decides a name the merge of the two bases would
+make invalid (`mudecl-decides-ambiguity.cpp`), a class derived from `D` finds `D`'s using-declarator
+(`mudecl-further-derived.cpp`), and the merge of /5 compares the declaration sets after the replacement:
+`using A::s;` in two bases found through both is the one set `{A::s}` (`mudecl-same-through-two.cpp`;
+`Found.sameDecls` compares sets, and the C++ mirror, whose lookup sets without using-declarators are the
+members of one class, compares the sets when a using-declarator gave either, `sameDeclsOf`). The lookup set
+keeps the kind of the latest member (`memberSet`), which /4 as written gives as long as a class scope holds
+no type and no other declaration of one name; the reference does not accept a member using-declarator
+naming a type beside a member of its name that is not one, or the reverse, yet ("not in the reference yet",
+`later-mudecl-type-beside-member.cpp`). Where the declarations were found is recorded beside the set
+(`Found.homes`, `Home`: each class of the subobject set in whose scope the set was found, with the
+declarations a using-declarator of that class names and its access), since access control is applied to the
+using-declarator, not to the declarations that replace it ([class.access.general]/4); a merge that shares a
+set keeps the homes of both. The lookup of the declarations a new declaration corresponds to (`innermost`)
+leaves a class's member using-declarators out, as it leaves out those of a namespace or block scope
+([basic.scope.scope]/4), and reports the declarations they name (`Found.via`) for the checks of
+[namespace.udecl]/8 and /10. With no member using-declarator in the log every class search is S26's
+(`Formal/MemberLookup.lean`: `membersOf_none`, `homeOf_none`, `readOwnSet_none`), and a member using-declarator
+contributes only the declaration it names, never itself (`membersOf_using`, `membersOf_using_only`). The
+lookup for a member using-declarator is qualified lookup from its point: in the class its
+nested-name-specifier names (`member`), which must be a base class of the current class unless the
+declarations named are enumerators (/3: "shall either name an enumerator or have a nested-name-specifier
+naming a base class"), in the enumeration it names (`inScope`; /3's `using button::up;`), or in a namespace
+(`inNs`, only enumerators); every declaration named accessible (/14).
 
 **[D]** Completeness: `complete(K, p) iff reach_from(def(K), p) or p is in a
 complete-class context of K` ([class.mem.general]/11).
@@ -574,6 +621,23 @@ no function, so [dcl.link]/7 does not see it; the declaration it names keeps its
 using-declarator naming `N::f` with C language linkage beside the global `f` with C language linkage names
 that one function (`udecl-c-linkage.cpp`).
 
+**[I]** (S27) A member using-declaration introduces no entity either and declares no member
+([class.mem.general]/4): its events add no entry to any table (`Formal/Entities.lean`,
+`declareMemberUsing_tables`), and a name found through it is bound to the named member's entity, with that
+member's own class (`MemberFound.decl`, the entity's `owner`: `Formal/Binding.lean`, `lookupMember_bound`),
+its place among that class's subobjects and its type, no new `VarId` or `FunId`. A non-static data member is
+reached through the path from the class it is named in to the base class subobject that declares it, which
+must be unique ([expr.ref]/9; [namespace.udecl]/15: a using-declarator designates a base class member, not a
+subobject, so `using D1::i;` naming `C::i` through an ambiguous `C` makes `d.i` ill-formed,
+`ill-mudecl-ambiguous-base-data.cpp`). `&D::m` has the type `int B::*` of the class of which `m` is a member
+([expr.unary.op]/3; `mudecl-member-pointer.cpp`). A class's aggregate-ness and layout do not see its
+using-declarations (`mudecl-aggregate.cpp`). A designator `.x` for a member a using-declarator of the class
+names designates it ([dcl.init.aggr]/4: the lookup set is the one non-static data member with the one
+subobject, the class, an aggregate base of itself), and its associated element is the base class subobject
+on the path to the member's class (/3; catalogue `designator-base-member`, probe 3). **[I]** When that path
+is not unique ("the element of T that contains M" is not one), the designator is ill-formed, as one naming
+a member of more than one base class subobject; candidate Core issue.
+
 **[I]** Variables are entities with IDs too (S11): the entries of the table of the schema's `VarKey`
 node, `Vars`, an equality-keyed table indexed by `VarId` (`schema/events.schema`, `Events.lean`,
 `src/lang/events.h`). "A variable is introduced by an object declaration that is not the
@@ -691,7 +755,9 @@ a directive invalidates exactly the classifications that read the directives of 
 read: the read `names(s, n)` is also answered by the `usingDecl` events that bind `n` in `s`
 (`Formal/Lookup.lean`, `names_matches`), so `classify_reuse` covers the lookups that find a
 using-declarator, and a using-declarator invalidates exactly the classifications that searched its scope
-for its name.
+for its name. S27 adds no read either: the read `member(c, n)` is also answered by the `memberUsing` events of
+class `c` that bind `n` (the generated `matches`), so a member using-declarator invalidates exactly the
+classifications that searched its class for its name, `classify_reuse` covering them unchanged.
 
 Reuse categories:
 
@@ -785,6 +851,11 @@ F > G iff nw(F, G) and exists k. r_k(F, G) and for all j < k. not r_j(F, G) and 
 asymmetric, provided no single rule favours both of two mutually not-worse
 candidates. Rule `r_1` meets that condition (proved); for `r_2` to `r_13` it is
 read off the draft's wording.
+
+**[I]** (S27) [namespace.udecl]/12 and [over.match.funcs.general]/4 (the functions a using-declaration in a
+derived class names are candidates as members of the derived class, the implicit object parameter
+referring to it) are not in the reference yet: a member using-declarator that names a member function stops
+as "a member using-declaration naming a member function is not in the reference yet".
 
 **Fact O2.** `>` is not transitive. That the lexicographic ladder permits a
 cycle even when every rule is asymmetric is proved (`Formal/Overload.lean`).
@@ -1233,6 +1304,12 @@ set), computed by merging the direct bases' results. The published models
 draft is strictly more permissive when the same declarations are reached
 through several subobjects, so we implement the draft's merge.
 
+**[I]** (S27) The subobject set holds the subobjects where the declarations were found "possibly via
+using-declarations" (/2): a search in `C`'s scope that finds a member using-declarator of `C` has `C` as its
+subobject (section 2.3, S27), and the declaration sets /5 compares are those after the replacement. The
+hiding of /11 (base member functions that correspond to a function of `C` are not in the set a
+using-declarator of `C` names) is not in yet, with member functions named by member using-declarators.
+
 ## 12. Preprocessor
 
 The executable definition is `formal/Cxx/PP/` (phases 1 to 4 of [lex.phases]).
@@ -1317,10 +1394,17 @@ Error = ill-formed(message) | not in the reference yet(message)
 - **[D]** A construct outside the subset is recognized by how it starts, so that it stops as not
   in the reference yet instead of failing as something else and being called ill-formed. That
   covers:
-  - (since S26, when using-declarations at namespace and block scope came into the subset) member
-    using-declarations ("a member using-declaration", `later-ns-using-decl-class.cpp`,
-    `later-udecl-member-function.cpp`), inheriting constructors ("an inheriting constructor",
-    `later-udecl-inheriting-ctor.cpp`), using-enum-declarations ("a using-enum-declaration",
+  - (since S27, when member using-declarations of members other than functions came into the subset)
+    member using-declarators naming member functions ("a member using-declaration naming a member
+    function", decided by semantic analysis at the class, `later-ns-using-decl-class.cpp`,
+    `later-udecl-member-function.cpp`, `later-mudecl-example-11.cpp`, `later-mudecl-virtual-example.cpp`),
+    ones naming an operator function or a conversion function (`later-mudecl-operator-assign.cpp`) or an
+    injected-class-name, and a type beside a member of its name that is not one, or the reverse
+    (`later-mudecl-type-beside-member.cpp`); from S26 to S27 every member using-declaration stopped as "a
+    member using-declaration";
+  - (since S26, when using-declarations at namespace and block scope came into the subset) inheriting
+    constructors ("an inheriting constructor", `later-udecl-inheriting-ctor.cpp`, and from several base
+    classes, `later-mudecl-inheriting-ctor-bases.cpp`), using-enum-declarations ("a using-enum-declaration",
     `later-enum-using.cpp`), `typename` in a using-declarator ("a using-declarator with 'typename'",
     `later-udecl-typename.cpp`), a pack expansion `...` after one, and one naming an operator function or
     a conversion function; from S25 to S26 every using-declaration stopped as "this using-declaration", at
@@ -1759,6 +1843,42 @@ and the tournament in `formal/Cxx/Sema/Overload.lean`, section 7):
   (`ill-udecl-adl-suppressed.cpp`); and its search of an associated namespace replaces that namespace's
   using-declarators (`udecl-adl-search.cpp`). `Formal/Adl.lean`'s `fnsIn_sub` and `candidates_ordinary`
   hold with them, given that each declaration has one kind whichever event finds it (`OneKind`).
+- **[D]** (S27) Member using-declarations of members other than functions. Both parsers parse a
+  using-declaration as a member-declaration, with the access of its member-declaration and a sequence of
+  using-declarators ([namespace.udecl]/1, footnote; `Parse.memberUsingDeclaration`, `ClassDef.usings`). The
+  checks, with the rule in each message: /3 (through a class that is not a base class of the current class,
+  or a namespace, only enumerators: the parser rejects types, semantic analysis declarations that are not
+  enumerators; /3's two examples run, `mudecl-example-3-up.cpp`, `mudecl-example-3-data.cpp` without
+  `B::f`, and `using C::f;` is `ill-mudecl-example-3-not-base.cpp`); /4 (a destructor has no name,
+  `ill-mudecl-destructor.cpp`); /5, /6 and nothing found as at namespace scope; /8 (a declaration named by
+  two using-declarators of one class scope, by the declarations they name, so also through two different
+  bases: `ill-mudecl-example-8-duplicate.cpp`, catalogue `using-declarator-member-duplicate`, Clang
+  accepting the second form); /10 in the class, in either order (the parser by kinds at the
+  using-declarator and at each later member, `notUsing`; semantic analysis, for variables, data members,
+  functions and enumerators, at the class's closing brace, where each declaration is reachable from the
+  other: `Denot.conflicts` between each declaration named and each member of the class of its name, and
+  between the declarations two using-declarators of the class name; `ill-mudecl-member-then-data.cpp`,
+  `ill-mudecl-two-data.cpp`, catalogue `using-declarator-member-conflict`, Clang accepting a data member
+  after the using-declarator); /14 at the using-declarator (`ill-mudecl-private-member.cpp`). A
+  using-declarator naming a type alias beside a member typedef of the class denoting the same type does not
+  conflict (catalogue `using-declarator-member-typedef`: Clang and GCC reject it). The locus is immediately
+  after the using-declarator ([basic.scope.pdecl]/4): a search in the class before it finds the base's
+  member through the base class, after it through the using-declarator, the same declaration
+  (`mudecl-before-after.cpp`); one that differs from the complete class's is diagnosed where semantic
+  analysis looks up ([class.member.lookup]/6, `ill-mudecl-search-differs-enumerator.cpp`).
+- **[I]** (S27) Access through member using-declarators ([namespace.udecl]/16, [class.access.general]/4):
+  "when a using-declarator is named, access control is applied to it, not to the declarations that replace
+  it", so a member found through a using-declarator of `D` is seen by [class.access.base]/5 as a member of
+  `D` with the using-declaration's access (`MemberFound.homes`, `Env.memberOkIn`, `View.memberAccessible`
+  and `protectedOk` given that class and access): a protected member made public
+  (`mudecl-access-public.cpp`, `mudecl-protected-public.cpp`, where [class.protected]/1 no longer applies)
+  and a public one made private (`ill-mudecl-access-private.cpp`), the last bullet of /5 not reaching the
+  declaration in `B`, which the using-declarator is not; named in `B` itself, `b.A::x`, it has its own
+  access (`mudecl-access-private-qualified.cpp`); further derived classes see it through the
+  using-declarator's access (`mudecl-access-further.cpp`, `ill-mudecl-access-further-private.cpp`); and
+  [class.protected]/1 checks the object expression against the class granting access
+  (`ill-mudecl-protected.cpp`, `mudecl-protected-ok.cpp`). A set shared by the merge of /5 through several
+  classes is accessible if it is through one of them ([class.paths]/1, the path that gives most access).
 - **[I]** Not accepted yet: overloading a function with C language linkage ([dcl.link]) or `main`, a
   default argument of a member function (a complete-class context, [class.mem.general]/7), the
   composite pointer type of similar pointer types that differ below the first level ([expr.type]/4.6,
@@ -2455,8 +2575,9 @@ and `Env.inClass` in `formal/Cxx/Sema/Elab.lean`):
   member.
 - **[I]** Not accepted yet: a type alias of a const-qualified type other than an array (the
   declaration of a type name holds no top-level qualification), of a function type or of an array
-  of unknown bound; member using-declarations (using-directives since S25 and using-declarations at
-  namespace and block scope since S26 are in); a member, or an enumerator, with the
+  of unknown bound; member using-declarations naming member functions (using-directives since S25,
+  using-declarations at namespace and block scope since S26 and member using-declarations of other
+  members since S27 are in); a member, or an enumerator, with the
   name of a member type of its class, which would hide it ([basic.scope.hiding]/2); a nested class
   defined with a qualified name in a block scope ([class.local]/3); `::name`; the
   injected-class-name named as a member (`A::A`); and a class defined in a typedef declaration.
@@ -3269,8 +3390,9 @@ Exceptions (S23; MODEL 9.1 for the machine):
   operand evaluated (/7), a glvalue by the copy constructor; before S4 its cells were copied
   without running a user-provided copy constructor.
 - **[I]** Not accepted yet: casts to a
-  reference type other than downcasts of lvalues and direct bindings, and member using-declarations
-  (using-declarations at namespace and block scope are in since S26).
+  reference type other than downcasts of lvalues and direct bindings, and member using-declarations naming
+  member functions (using-declarations at namespace and block scope are in since S26, member
+  using-declarations of other members since S27).
   Conversions of pointers to data members between a base and a derived class ([conv.mem]/2,
   [expr.static.cast]/11, [expr.cast]/4) are in since S18 (above), and virtual functions in classes with
   virtual base classes since S17 ("Virtual functions" below).
