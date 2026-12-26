@@ -760,7 +760,7 @@ def catalogue : List Entry := [
     switch := none
     clang := .has probed, gcc := .has probed, msvc := .unknown },
   { id := "using-declarator-hidden-inaccessible", kind := .missing, rules := ["[namespace.udecl]/11", "[namespace.udecl]/14", "[basic.scope.scope]/4"]
-    standard := "The set a member using-declarator of `D` names leaves out the base member functions that, considered as members of `D`, correspond to a function `D` declares (/11), so only the declarations left must be accessible (/14): `using B::f;` with `B::f(char)` private and `D::f(char)` declared after it is well-formed."
+    standard := "The set a member using-declarator of `D` names leaves out the base member functions that, considered as members of `D`, correspond to a function `D` declares (/11), so only the declarations left must be accessible (/14): `using B::f;` with `B::f(char)` private and `D::f(char)` declared after it is well-formed; likewise `using B::operator=;` with `B::operator=(int)` private behind `D::operator=(int)` (probe 2)."
     behavior := "Clang and GCC reject the using-declarator, `B::f(char)` being private, though `D::f(char)` hides it."
     switch := none
     clang := .has probed, gcc := .has probed, msvc := .unknown },
@@ -770,7 +770,7 @@ def catalogue : List Entry := [
     switch := none
     clang := .has probed, gcc := .lacks probed, msvc := .unknown },
   { id := "using-declarator-hidden-ref-qualifier", kind := .missing, rules := ["[namespace.udecl]/11", "[basic.scope.scope]/3", "[basic.scope.scope]/4"]
-    standard := "`B::g() &`, considered as a member of `D`, corresponds to `D::g()`: exactly one of them has no ref-qualifier and their object parameters, `D&` and `D&`, are the same after removing references ([basic.scope.scope]/3), so `using B::g;` does not name it (/11) and `d.g()` calls `D::g()`; likewise `B::k() const` and `D::k() const &` (probe 2)."
+    standard := "`B::g() &`, considered as a member of `D`, corresponds to `D::g()`: exactly one of them has no ref-qualifier and their object parameters, `D&` and `D&`, are the same after removing references ([basic.scope.scope]/3), so `using B::g;` does not name it (/11) and `d.g()` calls `D::g()`; likewise `B::k() const` and `D::k() const &` (probe 2), and `B::operator=(int) &` behind `D::operator=(int)` (probe 3)."
     behavior := "GCC keeps `B::g() &` among the candidates and calls `d.g()` ambiguous, and `c.k()` for a const `D`; Clang hides them."
     switch := none
     clang := .lacks probed, gcc := .has probed, msvc := .unknown },
@@ -788,7 +788,22 @@ def catalogue : List Entry := [
     standard := "The invocation of an inherited constructor, including the evaluation of any arguments, is omitted if its base class subobject is not to be initialized as part of the object: in the second example of [class.inhctor.init]/1, `B() : A(bar()) {}` does not call `bar` for `C c;` (nor for `B b;`), the virtual base class `V` being initialized by the most derived object."
     behavior := "Clang evaluates the arguments (`bar()` is called) and omits only the call of `V(int)`; GCC omits both."
     switch := none
-    clang := .has probed, gcc := .lacks probed, msvc := .unknown }
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown },
+  { id := "using-declarator-function-duplicate", kind := .extension, rules := ["[namespace.udecl]/8"]
+    standard := "A member function named by two using-declarators that inhabit the same class scope makes the program ill-formed, also when they name it through different nested-name-specifiers: `using C1::f; using C2::f;` both naming `A::f` through two base classes of `A`, and `using A::operator=; using C::operator=;` both naming `A::operator=(int)`, the second through `C`'s using-declarator (probe 2)."
+    behavior := "Clang and GCC accept the second using-declarator when its nested-name-specifier differs from the first's (GCC rejects it for a data member, `using-declarator-member-duplicate`)."
+    switch := none
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "trivial-assignment-base-using-declarator", kind := .nonconforming, rules := ["[class.copy.assign]/7", "[class.copy.assign]/9", "[class.copy.assign]/12", "[namespace.udecl]/12"]
+    standard := "For `Y : M`, where `M` declares only `M& operator=(M&)` (so no move assignment operator, /4) and `using B::operator=;`, overload resolution for the xvalue `M` subobject selects `B`'s move assignment operator, which is not a direct member of `M`: `Y`'s implicit move assignment operator is not trivial (/9) and assigns the `B` subobject of its `M` subobject only (/12), leaving `M::w` as it was."
+    behavior := "Clang and GCC take `Y`'s move assignment operator for trivial (`__is_trivially_assignable(Y&, Y&&)`) and copy the whole object, `M::w` included."
+    switch := none
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "trivial-assignment-member-using-declarator", kind := .nonconforming, rules := ["[class.copy.assign]/7", "[class.copy.assign]/9", "[class.copy.assign]/12"]
+    standard := "For `X { M m; }`, with `M` as in `trivial-assignment-base-using-declarator`, overload resolution for the xvalue member selects `B`'s move assignment operator named by `M`'s using-declarator, so `X`'s implicit move assignment operator assigns `m` as if by that call (/12): its `B` subobject only. [I] /9 calls it trivial, the operator selected for a member needing only to be trivial (for a base class subobject it must also be a direct member of that class), which is possibly a Core issue: a trivial assignment that does not assign all of the object."
+    behavior := "Clang and GCC copy the whole member, `M::w` included, as for a trivial assignment of the whole object."
+    switch := none
+    clang := .has probed, gcc := .has probed, msvc := .unknown }
 ]
 
 /-- The catalogue and the dialects agree: where an entry is modelled and a compiler's
