@@ -94,7 +94,12 @@ DESIGN.md, build order).
   ([expr.static.cast]/11) and the cast notation ignoring access ([expr.cast]/4), their ranking
   ([over.ics.rank]/4.5), the composite pointer type of `==`, `!=` and `?:` ([expr.type]/3), equality
   with its unspecified case ([expr.eq]/5), and their constant evaluation, read per subobject (MODEL 14
-  [I])).
+  [I]); and construction states of class objects (MODEL 9.1): Ramananandro's chain (`CState`), kept by the
+  machine per allocation by canonical path (`Alloc.states`) and set only by steps semantic analysis writes
+  (`TExpr.setState` in constructors' lists, `withStates`, `startSteps`; `TFun.finish` after the body;
+  `TExpr.target` for a delegating constructor's target; `DtorPlan.members`; `TGlobal.unconstructed`), with
+  the checks of [basic.life]/7, [class.base.init]/18, [class.cdtor]/1, /3 and /4's sibling case for every
+  class).
   `tests/run/run.py` checks each
   program's result against its expectation and against binaries built by the
   compilers.
@@ -183,7 +188,7 @@ DESIGN.md, build order).
   materialized, [expr.context]/2), each class's plan of destruction (`DtorPlan`,
   [class.dtor]/13) and `main`'s final `return 0`. What the machine still decides is listed in
   MODEL.md 14 (block-exit and full-expression cleanups, union member lifetimes on
-  initialization, bit-field store values, string literal sharing).
+  initialization and the construction states they end, bit-field store values, string literal sharing).
 - Functions, classes, enumerations and variables are entities with IDs (MODEL 3; S8, S10, S11). Classes and
   enumerations are entries of equality-keyed tables of the schema (`ClassKey` with `ClassId`,
   `EnumKey` with `EnumId`): the parser decides each ID from its key (name and target scope, or for an
@@ -233,13 +238,21 @@ DESIGN.md, build order).
   record of the subobject called on, finds that subobject's entry and runs its final overrider,
   detecting [basic.life]/7, [class.base.init]/18 (for polymorphic classes), [class.cdtor]/4 and
   [class.abstract]/6. `Formal/Virtual.lean` proves the table's and the steps' cheap properties.
+- Construction states (S19, MODEL 9.1 and 14): a subobject without an entry inherits its enclosing
+  object's (`inheritState`); objects no constructor initializes are not tracked ([I]: an aggregate may be
+  used during its aggregate initialization; a static object with a dynamic initializer that is not a
+  constructor's is within its lifetime from the start). The object under construction or destruction of
+  [class.cdtor]/4 is the innermost in the lattice of the object expression's object (`innermost`); /18 is
+  checked on that object before its conversions (`peelBases`). The records' checks run first and keep
+  their messages. `Formal/Construction.lean` proves the steps' order and that they are only inserted.
 - Virtual functions with virtual base classes (S17): the table of final overriders (`overriderTable` in
   `formal/Cxx/Sema/Elab.lean`, `buildTable` in `src/lang/sema.cpp`) and the record of the dynamic type
   (`Val.dyn`, C++ `VK::Dyn` with `dynPaths`) are described in MODEL 14, "Virtual functions";
   `Formal/Virtual.lean` proves that without virtual bases the table is S15's.
-- Next: construction states (MODEL 9.1: [class.base.init]/18 for classes that are not polymorphic, the
-  sibling case of [class.cdtor]/4, the rest of [class.cdtor]/3, a call through a shared virtual base from
-  a base-subobject constructor's mem-initializers); member function calls in the class's own definition
-  (S12, `E.f()`, `C::f()`); then S14's list (`dynamic_cast` and `typeid`, delete-expressions, a virtual
-  assignment operator, pointers to member functions, whose conversions reuse S18's representation,
-  `sizeof(T())`).
+- Next: the internal error of a virtual call through `(*this)` from a base class's destructor for a
+  derived class that shares its record (MODEL 14 [I], found in S19); member function calls in the class's
+  own definition (S12, `E.f()`, `C::f()`); then S14's list (`dynamic_cast` and `typeid`, whose
+  [class.cdtor]/5, /6 rules use the construction states, delete-expressions, a virtual assignment
+  operator, pointers to member functions, reusing S18's representation, `sizeof(T())`); S18's small gaps
+  (the composite type of member pointers with similar but not identical member types, class names in
+  `Ty.describe`).

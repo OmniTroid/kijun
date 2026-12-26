@@ -394,7 +394,13 @@ the point of use.
 ### 7. Abstract machine (MODEL 9)
 One evaluator, three modes: reference execution, constant and manifestly
 constant-evaluated, constant and not.
-- Memory is bits with a state each, plus an object map for typing and lifetime.
+- Memory is bits with a state each, plus an object map for typing and lifetime. In the subset's
+  machine the object map's lifetime part is the construction state of each class object
+  (MODEL 9.1, S19): a list per allocation from a subobject's canonical path to its state, beside
+  the cells and not one of them, which steps of semantic analysis set (a constructor's list of
+  initializations and the step after its body, a plan of destruction) and the checks of
+  [basic.life], [class.base.init]/18 and [class.cdtor]/1, /3, /4 read; a subobject without an entry
+  inherits its enclosing object's.
 - Constant mode implements each entry of [expr.const.core]/2 as a separately
   cited check. The undefined-behavior entry is tracked against every
   "undefined" and "erroneous" statement in the core clauses; the draft's annex
@@ -576,7 +582,9 @@ Where the work actually stands, and what was deliberately done out of order:
   and covariant results through the most derived object, the records of virtual base class subobjects
   during construction and destruction, abstract classes with virtual bases; S17), and conversions of
   pointers to data members between base and derived classes (implicit, `static_cast` and cast notation,
-  their comparison and their constant evaluation, read per subobject; S18), and so is overloading of functions, member functions, constructors and assignment
+  their comparison and their constant evaluation, read per subobject; S18), and construction states of
+  class objects with the checks of [basic.life], [class.base.init]/18 and [class.cdtor]/1, /3, /4 for every
+  class (S19), and so is overloading of functions, member functions, constructors and assignment
   operators (S3, S4); templates are not.
 - Step 1 is built for what the subset uses (S6):
   - the schema generator, with one schema, the event log and the tables of entities

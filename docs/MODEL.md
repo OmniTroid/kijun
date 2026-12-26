@@ -588,20 +588,106 @@ base class subobject of class `cls`, after implicit conversions to derived class
 ([expr.static.cast]/11). The steps are never virtual ([class.mi]/4: transitively virtual bases are
 excluded), so no canonical-path question arises. Section 14 says how each operation uses the value.
 
-**[P]** `cstate` is Ramananandro's construction-state chain:
+**[D]** (S19) `cstate` is Ramananandro's construction-state chain, compared with the draft:
 
 ```
 Unconstructed < StartedConstructing < BasesConstructed < Constructed
              < StartedDestructing < DestructingBases < Destructed
-lifetime(o) = the states where cstate(o) = Constructed
 ```
 
-with his invariants (a subobject's lifetime contains its enclosing object's;
-destruction order reverses construction order) as checks. Not yet compared by
-us against [class.cdtor].
+(`CState` in `formal/Cxx/Sema/Elab.lean`, mirrored in `src/lang/lang.h`). The draft's words map onto it:
+"before the constructor begins execution" ([class.cdtor]/1) is Unconstructed, "after the destructor
+finishes execution" is Destructed; "the construction of X ... shall have started and the destruction ...
+shall not have completed" ([class.cdtor]/3) is the states from StartedConstructing to DestructingBases
+(Constructed included); "before all the mem-initializers for base classes have completed"
+([class.base.init]/18) is StartedConstructing, the virtual base class subobjects' and the base class
+subobjects' initializations ([class.base.init]/15); "under construction or destruction" ([class.cdtor]/4,
+[basic.life]/7, /8) is StartedConstructing, BasesConstructed, StartedDestructing and DestructingBases
+(`CState.underway`); the lifetime ([basic.life]/2: "its initialization ... is complete"; for a class type
+it ends "when the destructor call starts") is Constructed. StartedDestructing is the destructor's body,
+DestructingBases the destruction of the base class subobjects after the members ([class.dtor]/13). The
+chain's invariants become checks where the draft makes their violation undefined (section 14).
 
-What the subset's machine has of this (S14, S15, S16, section 14): no `cstate` per subobject, but for an
-object of a dynamic class (polymorphic, or with a virtual base class) its "dynamic type?", one record for
+**[D]** Which objects have one: every class object, complete or a subobject, may; the machine's object map
+holds entries only where a step of semantic analysis set one, and a subobject without one has the state
+its enclosing object's gives it (below). The objects that get entries are those a constructor that is not
+trivial initializes (user-provided, implicitly defined, inline default constructors that are not trivial,
+member-by-member copy constructors, delegating ones through their targets) and those a destructor that is
+not trivial destroys (`DtorPlan`); [class.cdtor]/1 speaks of exactly those ("an object with a non-trivial
+constructor", "... destructor"), while /3 and [basic.life] speak of all classes, which the inheritance
+below covers.
+
+**[D]** Where it lives: in the machine's object map, a list per allocation from the canonical path of the
+subobject (`Layouts.canon`, so one entry for a shared virtual base class subobject) to its state
+(`Alloc.states`, C++ `Alloc::states` and `StateEntry`), beside the cells. It is not a cell: `cellIndex`,
+the layouts, the events and the records of the dynamic type do not change. `Val.dyn` stays the Itanium
+virtual table pointer's role: its phases are not the object's state (section 14 [I]), and merging the two
+is not done.
+
+**[D]** Semantic analysis sets the states and the machine only follows them (DESIGN.md component 7): the
+steps `TExpr.setState state paths` (C++ `TK::SetState`) in a constructor's list of initializations, next to
+`withDynamic`'s (`withStates`): StartedConstructing for the object and Unconstructed for the subobjects the
+list initializes by constructors (`startSteps`, `stateResets`, `TExpr.byCtor`) before the virtual base class
+subobjects' (in `vinits`, for a most derived object) and the base class subobjects' initializations;
+BasesConstructed after them and before the members'; Constructed after the body, which is not in the list
+but runs after it, in `TFun.finish` (an inline default constructor, whose body is empty, ends its list with
+it). A plan of destruction records StartedDestructing before the body, DestructingBases after the members
+(`DtorPlan.members` of its parts) and Destructed at its end, after the virtual base class subobjects for a
+most derived object (`destructionStates`). A union member made active by an assignment or an initialization
+is a new object: the entries inside it go ([class.union.general]/5).
+
+**[D]** Delegating constructors ([class.base.init]/6, /11): "an object's initialization is considered
+complete when a non-delegating constructor for that object returns". The target constructor records
+StartedConstructing and BasesConstructed; a delegating constructor's initialization by its target
+(`TExpr.target`, `targetInits`) leaves the step after the target's body to the delegating constructor,
+which records Constructed after its own body. **[I]** So the object stays in BasesConstructed while a
+delegating constructor's body runs: its lifetime has begun (/11's note), but it is still under construction
+for [class.cdtor]/4 and [class.base.init]/18 (the call is "from a constructor", and the object's own
+mem-initializers for its bases have completed); no check distinguishes within the lifetime from under
+construction after the bases, so the earlier start of the lifetime is not lost.
+
+**[I]** Objects no constructor initializes: aggregate initialization, value- and zero-initialization, vacuous
+initialization, copies of trivially copyable classes and union members made active by assignment get no
+entry and so are within their lifetime as far as the states say (that of their allocation, or the one their
+enclosing object's state gives them). An aggregate being aggregate-initialized may be used in its own
+initializer (`S s{1, s.a}`, `T t{1, t.g()}`), as Clang's and GCC's constant evaluators accept: no
+constructor runs, so [class.cdtor] does not apply, and reading a member not yet initialized is an erroneous
+value, which the cells say. An object with static storage duration of class type that a constructor
+initializes dynamically is Unconstructed from the program's start until then (`TGlobal.unconstructed`;
+[basic.life]/7, its note: "before the dynamic initialization of an object with static storage duration";
+[class.cdtor]/1's first example); one constant-initialized, or initialized otherwise (an aggregate with a
+dynamic initializer, a call), is within its lifetime from the start, as [basic.start.static]/3's example
+reads a zero-initialized object before its dynamic initialization ("dynamically initialized to 0.0 if `d1`
+is dynamically initialized"; the deviation probe `member-access-in-class-definition.11.sem.cpp` depends on
+it). Variables with automatic storage duration, temporaries and parameters get no initial state: one used
+in its own initializer before its constructor begins is not detected, unless its class is dynamic (section
+14).
+
+**[I]** A subobject without an entry inherits from the object it is a direct subobject of (`inheritState`):
+Unconstructed and Destructed pass down; a member or an element of an object in StartedConstructing is
+Unconstructed (members are initialized after the bases, [class.base.init]/15); every other state gives
+Constructed, the subobject's own initialization or destruction not being tracked (an aggregate member during
+the members' initializations, a trivially destructible member after the members' destruction): those
+undefined cases are not detected, and no defined program is called undefined.
+
+**[I]** Which object is "the object under construction or destruction" `x` of [class.cdtor]/4 and of the
+[I] below: constructors and destructors of the subobjects of one object run nested, each inside those of
+the objects it is a base class subobject of, so `x` is the object under construction or destruction with
+the fewest base class subobjects among those of the lattice of the object the call's object expression
+refers to (`innermost`), whose root is the object of which it is a base class subobject and which is not
+one itself (`latticeRoot`): a complete object or a member subobject. [intro.object]/5's "complete object of
+`x`" is the complete object containing members too; read literally, /4 would make undefined a call through a
+base class subobject, long constructed, of an object of which `x`'s object is a member; the reference reads
+it as that lattice's root (candidate wording issue).
+
+Proved in `formal/Formal/Construction.lean`: the steps are only inserted (`withDynamic`'s list is a sublist
+of `withStates`'s); BasesConstructed comes after every base class subobject's initialization and before every
+member's; the states a constructor's list records for its object are StartedConstructing, then
+BasesConstructed, each once (an inline default constructor's, with its last step, `constructionStates`); a
+plan of destruction's states are construction's in the reverse order, each at the mirrored place, the ranks
+increasing through both.
+
+What the subset's machine has of the dynamic type besides (S14 to S17, section 14): for an object of a dynamic class (polymorphic, or with a virtual base class) its "dynamic type?", one record for
 each of its subobjects with a virtual table pointer of its own (its virtual base class subobjects'
 included, which the constructor of the most derived object records too, and a base class subobject's
 constructor once its own bases are initialized), shared by the primary bases above it, each with the path to it from an
@@ -2235,11 +2321,37 @@ and the `define` event's bases in `formal/Cxx/Sema/Lookup.lean`; `Sub` and the r
   undefined if one records the construction of a class derived from it begun, its own constructor not
   yet ([class.cdtor]/3, its example: `E() : D(this)` converting E* to A* while D is not constructed,
   `ub-vb-cdtor-convert.cpp`).
-- **[D]** Not detected: [class.cdtor]/3 where the records do not say it (a base class subobject whose
-  destruction has completed while a derived class's has not, its record being ended; a glvalue conversion,
-  checked on the subobject of each step only), and [conv.ptr]/3's "does not point to an object whose type
-  is similar to `D`" beyond the type check every conversion makes (MODEL 9.1's construction states would
-  give both).
+- **[D]** [class.cdtor]/3 where the records do not say it, and for every class (S19, by the construction
+  states of MODEL 9.1, after the records' checks above, whose messages stay): a conversion of a pointer
+  (`upcastPtr`) or of a glvalue (`TExpr.member`, `TExpr.base` to a base class subobject) designating an
+  object of class X to its base class B is undefined if X's construction has not started or its destruction
+  has completed ([class.cdtor]/1 for a class with a non-trivial constructor or destructor: "a base class of
+  an object referred to before its constructor begins" / "after its destructor finished"; /3 otherwise:
+  "a conversion to a base class of an object whose construction has not started" / "... destruction has
+  completed"), or if one of X's base class subobjects of a class derived from B has not started or has
+  completed its destruction ("a conversion to a base class through a base class subobject whose
+  construction has not started" / "... destruction has completed": `ub-cstate-convert-base-not-started.cpp`,
+  `ub-cstate-convert-base-destroyed.cpp`, the base destroyed while the derived class's destruction goes
+  on; for a glvalue, at the step through a virtual base class, its base class subobjects derived from it).
+  /3's example's `D((C*)this)` and `X(this)` stay defined (`cstate-cdtor3-example-ok.cpp`). Forming a
+  pointer to or accessing a direct non-static member of an object (`TExpr.member` to a member) whose
+  construction has not started or whose destruction has completed is undefined likewise ("a non-static
+  member of an object referred to before its constructor begins" / "after its destructor finished", /1; "a
+  pointer to or the value of a non-static member of an object whose construction has not started" / "...
+  destruction has completed", /3: `ub-cstate-member-unconstructed.cpp`, `ub-cstate-member-of-member.cpp`,
+  `ub-cstate-member-destroyed-access.cpp`). [class.cdtor]/1's first example (`ub-cstate-cdtor1-example-*.cpp`,
+  without `extern`, which the subset lacks: functions declared before `bobj` and defined after it) stops at
+  each undefined line with /1, its well-defined lines run (`cstate-cdtor1-example-ok.cpp`). **[D]** Its
+  second example (`Y() : p(&x.j)`, x of a class with a virtual base class) keeps its outcome before S19,
+  the records' [basic.life]/8 ("a glvalue for an object outside its lifetime converted to a virtual base
+  class"), checked first because it is the conversion of `x` to W: the draft names /1 first, but /8 makes
+  the same conversion undefined (x is outside its lifetime, not under construction, and bound to a virtual
+  base class), and every message of a program accepted before stays (`ub-cstate-cdtor1-example2.cpp`).
+- **[D]** Not detected: [conv.ptr]/3's "does not point to an object whose type is similar to `D`" beyond the
+  type check every conversion makes; [class.cdtor]/2's unspecified value of a subobject accessed during an
+  object's initialization through a glvalue not obtained from the constructor's `this` (the machine reads
+  the value the cells hold); pointers to members applied to objects outside their construction (`E1.*E2`
+  checks the lifetime of the allocation and the active member only).
 - **[I]** [conv.ptr]/3 defines the result for a pointer to an object of the derived class: the machine
   stops at a limit for a pointer past the end of an object, and reports undefined behavior, as the
   draft defines no result ([defns.undefined]), for a pointer to an object of another type, which only
@@ -2413,7 +2525,7 @@ classes; `virtSpecifiers`, `pureSpecifier` and `memberSpec` in `formal/Cxx/Synta
   the example of [class.cdtor]/4 without its undefined call). A nearly empty primary virtual base class
   has its own record at its class's address (S16), so while a sibling's constructor sets the shared
   V's record its holder keeps its own; only a call through that sibling could tell, the undefined case
-  of [class.cdtor]/4 this does not detect (below). Paths of subobjects (pointers to members, designators, mem-initializers) are
+  of [class.cdtor]/4 the construction states detect (S19, below). Paths of subobjects (pointers to members, designators, mem-initializers) are
   unchanged, the record being counted in `cellIndex` as a union's is; classes that are not polymorphic
   have no such cell. Assignment never changes it, nor does a copy (`B b = d;` records `B`). Proved in
   `Formal/Virtual.lean`: the step right before a constructor's members' initializations records the
@@ -2457,9 +2569,38 @@ classes; `virtSpecifiers`, `pureSpecifier` and `memberSpec` in `formal/Cxx/Synta
   destructor (which [class.cdtor]/6 allows), is not covered by the undefined case of [class.cdtor]/4,
   which needs an explicit class member access; the reference calls the final overrider in the class
   being destroyed, as /4's first sentence says for the object under destruction and as Clang and GCC do,
-  and stops as undefined if that class has none.
-- **[D]** [class.base.init]/18 for classes that are not polymorphic is not detected: they have no record
-  of construction. (MODEL 9.1's construction states would give it.)
+  and stops as undefined if that class has none. Not yet where the derived class shares the record of its
+  primary base class (`D : B`, both dynamic, B's destructor calling a function of D that calls D's
+  override of B's virtual function through `(*this)`): the record holds B for D's object, and both tools
+  stop with an internal error (found in S19, not fixed: the call must go to B's final overrider of the
+  function D's overrides).
+- **[D]** Undefined behavior the construction states give for a member function call on an object of
+  every class (S19, MODEL 9.1; after the records' checks above, whose messages stay): [class.base.init]/18
+  when the object the object expression refers to (before the conversions to the selected function's class,
+  `Env.toBase`'s member accesses of base class subobjects, `peelBases`) is in StartedConstructing (its
+  example: `B() : A(f())` and `D() : C(f())`, `f` B's, the latter for D though its B is constructed;
+  `ub-cstate-base-init-*.cpp`, `j(f())`, `i(f())` and the bodies defined, `cstate-base-init-example-ok.cpp`);
+  [basic.life]/7 when the object called on has not begun its construction or has completed its destruction
+  (`ub-cstate-static-before-init.cpp`, a static object before its dynamic initialization;
+  `ub-cstate-member-destroyed-call.cpp`, a member after its destruction, from a base's destructor), with the
+  polymorphic cases' message; and [class.cdtor]/4's sibling case below. Also (S19, from the records): a
+  virtual call through `(*this)` for an object whose record, shared with its primary base class, still holds
+  that base class constructed is [class.base.init]/18 (`ub-cstate-base-init-virtual.cpp`; before S19 both
+  tools stopped with an internal error). **[I]** /18 concerns calls for "an object under construction"
+  during its ctor-initializer, which its example shows is the object the object expression designates
+  (`f()` is `(*this).f()` for D, the B it converts to being constructed), not a subobject already
+  constructed that a pointer designates, and not the object whose own mem-initializers are complete though
+  a more derived class's are not (a base class's constructor body, a delegating constructor's body:
+  `cstate-delegating.cpp`); read literally ("or in a function called directly or indirectly from a
+  ctor-initializer"), every call in a base class's constructor would be undefined.
+- **[D]** Constant evaluation: the construction states' steps are part of a constant initialization
+  (`virt-constant-init.cpp` unchanged); in the subset no undefined case above can arise in one, constant
+  initializers calling no constructor with mem-initializers. Clang's and GCC's constant evaluators accept
+  several of these cases, which [expr.const.core]/2 makes not constant expressions (catalogue
+  `base-init-call-constant`, `cdtor-before-construction-constant`, `cdtor-after-destruction-constant`,
+  `cdtor-virtual-sibling-constant`, probes `*.ce.cpp`: constexpr constructors being outside the subset, the
+  reference stops them as not in the reference yet); both diagnose a member function called for a member
+  not yet constructed or already destroyed.
 - **[D]** Abstract classes ([class.abstract]/2, /4): a class whose final overrider of a virtual function
   is pure. No object of one is created except as a base class subobject: not a variable or an array of
   them ([basic.def]/5), not a non-static data member ([class.mem.general]/20), not a parameter or return
@@ -2479,16 +2620,22 @@ classes; `virtSpecifiers`, `pureSpecifier` and `memberSpec` in `formal/Cxx/Synta
   initialization ([basic.start.static]/2; `virt-constant-init.cpp`); this draft excludes no class with a
   virtual base class there, so one is constant-initialized too, as GCC does and Clang does not (catalogue
   entry constexpr-virtual-base, found in S17; the reference has done so since S16).
-- **[D]** Not detected (no construction states, MODEL 9.1): a virtual call through a sibling of the base
-  class subobject under construction or destruction ([class.cdtor]/4: an object expression referring
-  to a base class subobject of the complete object that is neither it nor one of its bases), whose
-  record holds its own completed class; and [class.cdtor]/3's conversion to a base whose construction
-  has not started. With virtual base classes also: a virtual call through a V* to a shared virtual base
-  class subobject from the mem-initializers for the base classes of a class constructed as a base class
-  subobject (before it sets the records of its virtual base class subobjects, which still hold the
-  class constructed before it, V's or a sibling's, as the Itanium virtual table pointers do); the draft
-  says nothing explicit of that call ([class.base.init]/18 concerns the object under construction, here
-  a complete subobject of it), and the reference runs the recorded class's final overrider.
+- **[D]** [class.cdtor]/4's sibling case (S19, MODEL 9.1): a virtual call through an explicit class member
+  access whose object expression refers to a base class subobject of the lattice of the object `x` under
+  construction or destruction (`innermost`, MODEL 9.1 [I]) that is neither `x` nor one of its base class
+  subobjects, whose record holds its own completed class, is undefined ("a virtual function called through
+  an object expression that refers to a base class subobject of the complete object of the object under
+  construction or destruction, not to it or a base class subobject of it": the whole example of /4, its
+  `a->f()`, `ub-cstate-cdtor4-example.cpp`; `ub-cstate-cdtor4-ctor-sibling.cpp`;
+  `ub-cstate-cdtor4-dtor-sibling.cpp`, B's destructor calling through an A* to its sibling, destroyed after
+  it). The calls through `x` and its bases stay defined (`cstate-cdtor4-ok.cpp`).
+- **[I]** A virtual call through a V* to a shared virtual base class subobject from the mem-initializers for
+  the base classes of a class B constructed as a base class subobject (before B sets the records of its
+  virtual base class subobjects, which still hold the class constructed before it, V's or a sibling's) is
+  defined: V is a base class of B, so [class.cdtor]/4 does not make it undefined, and [class.base.init]/18
+  concerns calls for the object under construction (above), V being constructed. The draft does not say
+  which final overrider runs (candidate Core issue); the reference runs the recorded class's, as GCC does
+  (Clang runs the most derived class's: `vb-cstate-shared-meminit.cpp`, whose output does not depend on it).
 - **[I]** Not accepted yet: a virtual assignment operator, `virtual` after a type specifier,
   `dynamic_cast` and `typeid`, delete-expressions and explicit destructor calls (through which a virtual
   destructor would be called virtually), pointers to member functions.
@@ -2653,13 +2800,18 @@ Interim simplifications, each to be replaced as the build order advances:
   complete object of array type in reverse order; that initializing a member of a union begins its
   lifetime ([basic.life]/2, [class.union.general]/5), found from the path of the initialization,
   which semantic analysis chooses (for a mem-initializer naming the member `j` of the anonymous union
-  member `k`, the path `[k, j]`, since S13; the machine still finds the union in it);
+  member `k`, the path `[k, j]`, since S13; the machine still finds the union in it), and with it the
+  end of the construction states recorded inside the member active before (S19, MODEL 9.1);
+  that an object with static storage duration of class type that a constructor initializes
+  dynamically starts Unconstructed, from `TGlobal.unconstructed`, and the places of a plan of
+  destruction's states (before the body, after `DtorPlan.members` of its parts, at the end);
   the value a store gives a bit-field ([expr.assign]/7, `bitValue`), from the layout; whether
   equal string literals share one object ([lex.string]/9, unspecified: they do), which belongs in
   the policy object. (The functions a call runs, which the machine found by key strings, are
   given by ID since S8: section 3. The final overrider a virtual call runs, the `this` it gets and the
   conversion of its result, and the steps that record an object's dynamic type, are semantic
-  analysis's since S14: the machine only reads the record and the table.)
+  analysis's since S14: the machine only reads the record and the table; so are the steps that record
+  the construction states of an object a constructor initializes, since S19.)
 - **[D]** Phase 7 runs one top-level declaration at a time (`formal/Cxx/Translate.lean`,
   `lang::translate`): the parser hands each to semantic analysis as soon as it is parsed, and
   it is analyzed before the next is parsed. A class goes at its closing brace, once the
