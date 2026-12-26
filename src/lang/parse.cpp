@@ -161,6 +161,78 @@ struct Parser {
     if (f.kind != Found::Type || types[f.ty].kind != TyKind::Class) return ClassId{};
     return types[f.ty].cls;
   }
+  // The class or enumeration named `n` of the innermost scope that a declaration of another kind of
+  // its name there hides ([basic.lookup.general]/4), which the innermost lookup reports among the
+  // declarations it found (Found.named): whether there is one, and its type. A declaration of the class or enumeration
+  // there corresponds to it, and not to the variable, data member, function or enumerator
+  // ([basic.scope.scope]/4). Mirrors hiddenType in Parser.lean.
+  bool hiddenType(Str n, TypeId& t) const {
+    Found f = inScope(n);
+    if (f.kind == Found::Type || f.parent) return false;
+    for (u32 i = 0; i < f.namedN; i++) {
+      const lookup::Kind& k = f.named(i).kind;
+      if (k.k == lookup::Kind::Type && !k.typedef_) {
+        t = k.ty;
+        return true;
+      }
+    }
+    return false;
+  }
+  // Whether the innermost lookup of `n` finds a member of an anonymous union ([class.union.anon]/1),
+  // which a class or an enumeration of its name corresponds to and potentially conflicts with
+  // ([basic.scope.scope]/4, /6). Mirrors anonMemberHere.
+  bool anonMemberHere(Str n) const {
+    Found f = inScope(n);
+    Vec<u32> set;
+    lk.lookupSet(f, n, set);
+    bool r = false;
+    for (u32 i = 0; i < set.n && !r; i++) r = lk.isAnonMember(EventId{set[i]});
+    free(set.p);
+    return r;
+  }
+  bool anonConflict(Str n) {
+    char m[400];
+    snprintf(m, sizeof m, "a class or an enumeration named '%.*s' and a member of an anonymous union of that name inhabit one scope: they correspond and potentially conflict ([basic.scope.scope]/4, /6)",
+             (int)n.n, n.p);
+    return fail(m);
+  }
+  // The class a declaration of a class named `n` in the innermost scope redeclares, in `id`: 1, or 0
+  // for a new one, -1 if it is ill-formed ([class.pre]/1, [dcl.type.elab]/2, [basic.scope.scope]/4):
+  // the class of that name declared there, also when a variable, a data member, a function or an
+  // enumerator of its name hides it ([basic.lookup.general]/4, hiddenType), whose class-key agrees with
+  // it in kind ([dcl.type.elab]/7). A typedef-name ([dcl.typedef]/3) and a member of an anonymous
+  // union of the name ([basic.scope.scope]/4, /6) conflict with it; an enumeration of its key is
+  // [basic.link]/11's, checked before. Mirrors classRedeclared in Parser.lean.
+  // [basic.scope.scope]/4: an enumeration does not correspond to a variable, a data member, a function
+  // or an enumerator of its name, which hide it ([basic.lookup.general]/4); it does to an enumeration of
+  // its name they hide, defined once ([basic.def.odr]/2), and to a member of an anonymous union of its
+  // name (/6). Mirrors besideOthers in enumSpec.
+  bool enumBesideOthers(Str n) {
+    TypeId h;
+    if (hiddenType(n, h) && types[h].kind == TyKind::Enum) {
+      char m[300];
+      snprintf(m, sizeof m, "redeclaration of '%.*s': an enumeration is defined once in a translation unit ([basic.def.odr]/2)", (int)n.n, n.p);
+      return fail(m);
+    }
+    if (anonMemberHere(n)) return anonConflict(n);
+    return true;
+  }
+  int classRedeclared(Str n, bool isUnion, ClassId& id) {
+    Found at = inScope(n);
+    if (at.kind == Found::None) return 0;
+    if (at.kind == Found::Type && at.typedef_) return fail("the name is a typedef-name") ? 0 : -1;   // [dcl.typedef]/3
+    TypeId t = at.ty;
+    bool has = at.kind == Found::Type || hiddenType(n, t);
+    if (at.kind == Found::Type && types[t].kind != TyKind::Class)
+      return fail("the name is declared as an enumeration in this scope, a type of another kind") ? 0 : -1;
+    if (!has || types[t].kind != TyKind::Class) {
+      if (anonMemberHere(n)) return anonConflict(n) ? 0 : -1;
+      return 0;
+    }
+    id = types[t].cls;
+    if (isUnion != lk.isUnion(id)) return fail("the class-key does not agree with the class") ? 0 : -1;   // [dcl.type.elab]/7
+    return 1;
+  }
   // [basic.scope.scope]/4, /6: a variable, function or enumerator `n` conflicts with a
   // typedef-name `n` declared in the same scope.
   bool notTypedef(Str n) {
@@ -261,10 +333,12 @@ struct Parser {
         } else break;
       } else if (types[t.ty].kind == TyKind::Class) {
         ClassId c = types[t.ty].cls;
-        Found m = lk.classify(Lookup::Member, ts[at].text, c);
+        // [basic.lookup.qual.general]/1: a name followed by `::` considers only types (and namespaces,
+        // which no class has as members)
+        Found m = lk.classify(Lookup::MemberTypes, ts[at].text, c);
         if (m.kind != Found::Type) break;
         TypeId mt = m.ty;
-        if (!memberAccessible(c, ts[at].text)) {
+        if (!lk.memberAccessible(c, ts[at].text, true)) {
           if (report) { pos = at; fail("a private or protected member is named"); }
           return -1;
         }
@@ -281,14 +355,17 @@ struct Parser {
   // identifier and `::`.
   bool startsNested(u32 at) const { return (isPunct("::", at) && isIdent(at + 1)) || (isIdent(at) && isPunct("::", at + 1)); }
   // A qualified name of a type, `C::...::n` or `N::...::n` ([dcl.type.simple]): as `nestedName`,
-  // with the type, whether it is a typedef-name, and the position after it.
-  int qualifiedType(u32 at, TypeId& t, bool& td, u32& rest, bool report) {
+  // with the type, whether it is a typedef-name, and the position after it. With `elaborated`, the
+  // terminal name of an elaborated-type-specifier, whose lookup is type-only ([basic.lookup.elab]/2),
+  // so it finds a class or an enumeration a declaration of another kind of its name hides
+  // ([basic.lookup.general]/4).
+  int qualifiedType(u32 at, TypeId& t, bool& td, u32& rest, bool report, bool elaborated = false) {
     Nested q;
     int r = nestedName(at, q, rest, report);
     if (r <= 0) return r;
     if (!isIdent(rest)) return 0;
     if (q.isNs) {
-      Found m = lk.classify(Lookup::InNs, ts[rest].text, ClassId{}, q.sc.id);
+      Found m = lk.classify(elaborated ? Lookup::InNsTypes : Lookup::InNs, ts[rest].text, ClassId{}, q.sc.id);
       if (m.kind != Found::Type) return 0;
       t = m.ty;
       td = m.typedef_;
@@ -297,11 +374,12 @@ struct Parser {
     }
     if (types[q.ty].kind != TyKind::Class) return 0;
     ClassId c = types[q.ty].cls;
-    Found m = lk.classify(Lookup::Member, ts[rest].text, c);
+    Found m = lk.classify(elaborated ? Lookup::MemberTypes : Lookup::Member, ts[rest].text, c);
     if (m.kind != Found::Type) return 0;
     t = m.ty;
     td = m.typedef_;
-    if (!memberAccessible(c, ts[rest].text)) {
+    // the access of the member type found ([class.access.base]/5), hidden or not
+    if (!lk.memberAccessible(c, ts[rest].text, elaborated)) {
       if (report) { pos = rest; fail("a private or protected member is named"); }
       return -1;
     }
@@ -418,11 +496,6 @@ struct Parser {
         lookup::usingConflictMessage(m, sizeof m, n);
         return fail(m);
       }
-    // in a class scope the search takes the members of the latest one's kind (memberSet)
-    Region r = lk.innermost().region;
-    if (r == Region::Class || r == Region::Complete)
-      for (u32 i = 0; i < f.viaN; i++)
-        if (f.via(i).kind.isType() != k.isType()) return fail(lookup::memberUsingMixed());
     return true;
   }
   // The kind of the declarations a result holds (Found.kind in Lookup.lean).
@@ -743,13 +816,12 @@ struct Parser {
         snprintf(m, sizeof m, "a using-declaration names the namespace '%.*s', which it shall not ([namespace.udecl]/6)", (int)name.n, name.p);
         return fail(m);
       }
-      // the declarations it names: those found with their kinds; of a class, its lookup set
+      // the declarations it names: those found with their kinds; of a class, every member of the name
+      // of the class where they were found ([namespace.udecl]/1: "class and enumeration declarations
+      // that would be discarded are merely ignored when checking for ambiguity", [basic.lookup.general]/4)
       Vec<lookup::Named> named;
       if (cls.v != NONE) {
-        Vec<u32> set;
-        lk.lookupSet(f, name, set);
-        for (u32 i = 0; i < set.n; i++) named.push(lookup::Named{EventId{set[i]}, kindOf(f)});
-        free(set.p);
+        lk.ownNamed(f.decl, name, named);
       } else {
         for (u32 i = 0; i < f.namedN; i++) named.push(f.named(i));
       }
@@ -760,19 +832,15 @@ struct Parser {
       Found prior = lk.classify(Lookup::Innermost, name);
       Kind ownKind = kindOf(prior);
       bool hasOwn = prior.kind != Found::None;
-      bool dup = false, mixed = false, withOwn = false, withEarlier = false;
-      bool first = named.n > 0 ? named[0].kind.isType() : hasOwn ? ownKind.isType() : prior.viaN > 0 && prior.via(0).kind.isType();
+      bool dup = false, withOwn = false, withEarlier = false;
       for (u32 i = 0; i < named.n; i++) {
-        mixed |= named[i].kind.isType() != first;
         for (u32 j = 0; j < prior.viaN; j++) {
           dup |= named[i].id == prior.via(j).id;
           withEarlier |= named[i].id != prior.via(j).id && kindsConflict(named[i].kind, prior.via(j).kind) == 1;
         }
         if (hasOwn) withOwn |= kindsConflict(named[i].kind, ownKind) == 1;
       }
-      if (hasOwn) mixed |= ownKind.isType() != first;
-      for (u32 j = 0; j < prior.viaN; j++) mixed |= prior.via(j).kind.isType() != first;
-      if (notBase || dup || mixed || withOwn || withEarlier) {
+      if (notBase || dup || withOwn || withEarlier) {
         free(named.p);
         if (notBase) {
           lookup::memberUsingNotBase(m, sizeof m, name);
@@ -782,7 +850,6 @@ struct Parser {
           lookup::memberUsingDuplicate(m, sizeof m, name);
           return fail(m);
         }
-        if (mixed) return fail(lookup::memberUsingMixed());
         if (withOwn) lookup::usingNamesConflictMessage(m, sizeof m, name);
         else lookup::usingPairConflictMessage(m, sizeof m, name);
         return fail(m);
@@ -948,7 +1015,17 @@ struct Parser {
       // the name in an elaborated-type-specifier: type-only lookup ([basic.lookup.elab]/1), or a
       // qualified name; a typedef-name there is ill-formed ([dcl.type.elab]/6)
       auto elabName = [&](u32 at, u32& after) -> int {
-        if (startsNested(at)) return qualifiedType(at, ty, td, after, true);
+        if (startsNested(at)) {
+          // [basic.lookup.elab]/2: a qualified terminal name is looked up type-only, and must find a
+          // type-name
+          int r = qualifiedType(at, ty, td, after, true, true);
+          if (r == 0) {
+            pos = at;
+            fail("the qualified name of the elaborated-type-specifier names no type: its type-only lookup finds no previously declared type-name ([basic.lookup.elab]/2)");
+            return -1;
+          }
+          return r;
+        }
         after = at + 1;
         if (!checkFound(at, true)) return -1;
         return typeOnly(ts[at].text, ty, &td) ? 1 : 0;
@@ -1881,11 +1958,15 @@ struct Parser {
         if (!notTypedef(d.name)) return false;
         // [basic.link]/8, /11: a class of its key is the same entity, a type of another kind
         if (lk.classHasKey(key)) return fail("the name is declared as a class in this scope, a type of another kind");
+        if (!enumBesideOthers(d.name)) return false;
         declareType(d.name, types.enumT(d.id));
       } else {
         // [class.mem.general]/25: not named as the class; /8: a member is declared once
         if (cls.n > 0 && d.name == cls) return fail("a member type or enumerator named as its class");
-        if (inScope(d.name).kind != Found::None) return fail("redeclaration of a member");
+        if (inScope(d.name).kind == Found::Type) return fail("redeclaration of a member");
+        // [basic.link]/8, /11: a member class of its key, hidden by a member of its name
+        if (lk.classHasKey(key)) return fail("the name is declared as a class in this scope, a type of another kind");
+        if (!enumBesideOthers(d.name)) return false;
         if (!notUsing(d.name, Kind::type(types.enumT(d.id)))) return false;
         declareMember(cid, acc, d.name, true, types.enumT(d.id));
       }
@@ -1946,9 +2027,13 @@ struct Parser {
         // [dcl.enum]/12), not named as the class (/25)
         for (u32 i = 0; good && i < ne; i++)
           if (cls.n > 0 && es[i].name == cls) good = fail("a member type or enumerator named as its class");
-        for (u32 i = 0; good && i < ne; i++)
-          if (inScope(es[i].name).kind == Found::Type)
-            good = fail("an enumerator with the name of a member type is not in the reference yet");
+        // [basic.scope.scope]/4, /6: an enumerator and a typedef-name of its name conflict; a member
+        // class or enumeration of its name, its own enumeration's included ([dcl.enum]/2), does not
+        // correspond to it
+        for (u32 i = 0; good && i < ne; i++) {
+          Found at = inScope(es[i].name);
+          if (at.kind == Found::Type && at.typedef_) good = fail("the name is declared as a typedef-name in this scope");
+        }
         for (u32 i = 0; good && i < ne; i++) good = notUsing(es[i].name, Kind::nonType());
         for (u32 i = 0; good && i < ne; i++) {
           priors.push(NONE);
@@ -2004,14 +2089,9 @@ struct Parser {
     // [basic.link]/8, /11: an enumeration of its key is the same entity, a type of another kind
     if (lk.enumHasKey(lookup::State::toEnum(lk.keyHere(name))))
       return fail("the name is declared as an enumeration in this scope, a type of another kind");
-    Found at = inScope(name);
-    if (at.typedef_) return fail("the name is a typedef-name");   // [dcl.typedef]/3
-    if (at.kind != Found::None && classInScope(name).v == NONE)
-      return fail("a class with the name of another declaration in its scope is not in the reference yet");
-    if (at.kind != Found::None) {
-      id = classInScope(name);
-      // [dcl.type.elab]/7: the class-key agrees in kind with the class
-      if (isUnion != lk.isUnion(id)) return fail("the class-key does not agree with the class");
+    int r = classRedeclared(name, isUnion, id);
+    if (r < 0) return false;
+    if (r > 0) {
       if (!keyedClass(lk.keyHere(name), id)) return false;
     } else {
       // [dcl.type.elab]/2: it declares the class in the scope it inhabits
@@ -2019,7 +2099,7 @@ struct Parser {
       if (!notUsing(name, Kind::type(types.classT(id)))) return false;
     }
     pos += 3;
-    if (at.kind == Found::None) {
+    if (r == 0) {
       lk.declareClass(id, name, isUnion);
       declareType(name, types.classT(id));
     }
@@ -2338,12 +2418,17 @@ struct Parser {
 
   // A member named `n`: [class.mem.general]/8, a member is not declared twice; one that would
   // hide a member type of the same name ([basic.scope.hiding]/2) is not accepted yet.
-  bool freshMember(Str n) {
+  // A member named `n` that is not a type: [class.mem.general]/8, a member is not declared twice, and
+  // a typedef-name of its name conflicts with it ([basic.scope.scope]/4, /6). A member class or
+  // enumeration of its name does not correspond to a data member or a member function, which hides it
+  // ([basic.scope.scope]/4, [basic.lookup.general]/4), but does to a member of an anonymous union
+  // (`anon`). Mirrors freshMember in Parser.lean.
+  bool freshMember(Str n, bool anon = false) {
     if (!notUsing(n, Kind::nonType())) return false;
     Found at = inScope(n);
     if (at.kind != Found::Type) return true;
     if (at.typedef_) return fail("redeclaration of a member");
-    return fail("a member with the name of a member type is not in the reference yet");
+    return anon ? anonConflict(n) : true;
   }
 
   // member-declarator-list after the decl-specifier-seq, up to and including `;`
@@ -2531,13 +2616,11 @@ struct Parser {
         // [basic.link]/8, /11: a member enumeration of its name is the same entity
         if (lk.enumHasKey(lookup::EnumKey::mkMember(cid, n)))
           return fail("the name is declared as an enumeration in this scope, a type of another kind");
-        Found at = inScope(n);
-        if (at.kind != Found::None && (at.typedef_ || classInScope(n).v == NONE))
-          return fail("a class with the name of another declaration in its scope is not in the reference yet");
-        if (at.kind != Found::None && isKw("union") != lk.isUnion(classInScope(n)))
-          return fail("the class-key does not agree with the class");   // [dcl.type.elab]/7
-        if (at.kind != Found::None && !keyedClass(ClassKey::mkMember(cid, n), classInScope(n))) return false;
-        if (at.kind == Found::None) {
+        ClassId old;
+        int r = classRedeclared(n, isKw("union"), old);
+        if (r < 0) return false;
+        if (r > 0 && !keyedClass(ClassKey::mkMember(cid, n), old)) return false;
+        if (r == 0) {
           ClassId id = lk.declareClassKey(ClassKey::mkMember(cid, n));
           if (!notUsing(n, Kind::type(types.classT(id)))) return false;
           lk.declareClass(id, n, isKw("union"), cid);
@@ -2575,7 +2658,7 @@ struct Parser {
           for (u32 j = 0; j < u.n; j++) {
             Str n = ast.members[u.from + j].name;
             if (cls.n > 0 && n == cls) return fail("a member type or enumerator named as its class");   // [class.mem.general]/25
-            if (!freshMember(n)) return false;
+            if (!freshMember(n, true)) return false;
           }
           MemberDecl m{Str("", 0), false, types.classT(u.id), acc, line(), NONE, false};
           m.anon = true;
@@ -2583,6 +2666,7 @@ struct Parser {
           m.anonN = u.n;
           for (u32 j = 0; j < u.n; j++) {
             ast.ids.push(lk.next());
+            lk.anonMembers.push(EventId{lk.next()});
             declareMember(cid, acc, ast.members[ast.classes[nd.index].from + j].name, false, 0);
           }
           inits.push(NONE);
@@ -2891,13 +2975,9 @@ struct Parser {
       // [basic.link]/8, /11: an enumeration of its key is the same entity, a type of another kind
       if (lk.enumHasKey(lookup::State::toEnum(key)))
         return fail("the name is declared as an enumeration in this scope, a type of another kind");
-      Found found = inScope(d.name);
-      if (found.typedef_) return fail("the name is a typedef-name");   // [dcl.typedef]/3
-      if (found.kind != Found::None && classInScope(d.name).v == NONE)
-        return fail("a class with the name of another declaration in its scope is not in the reference yet");
-      if (found.kind != Found::None) {
-        d.id = classInScope(d.name);
-        if (d.isUnion != lk.isUnion(d.id)) return fail("the class-key does not agree with the class");   // [dcl.type.elab]/7
+      int r = classRedeclared(d.name, d.isUnion, d.id);
+      if (r < 0) return false;
+      if (r > 0) {
         if (!keyedClass(key, d.id)) return false;
       } else {
         // [basic.scope.pdecl]/3: the class name is declared immediately after its identifier
@@ -3087,7 +3167,10 @@ struct Parser {
         for (u32 j = 0; j < u.n; j++) {
           Str n = ast.members[u.from + j].name;
           if (!notTypedef(n)) return false;
-          if (inScope(n).kind != Found::None) return fail("redeclaration of a name");
+          Found at = inScope(n);
+          // [basic.scope.scope]/4, /6: a class or an enumeration of its name corresponds to it
+          if (at.kind == Found::Type && !at.typedef_) return anonConflict(n);
+          if (at.kind != Found::None) return fail("redeclaration of a name");
         }
         VarDecl v{Str("", 0), false, types.classT(u.id), NONE, false, false, false};
         v.anon = true;
@@ -3095,6 +3178,7 @@ struct Parser {
         v.anonN = u.n;
         for (u32 j = 0; j < u.n; j++) {
           ast.ids.push(lk.next());
+          lk.anonMembers.push(EventId{lk.next()});
           declareName(ast.members[u.from + j].name);
         }
         pos++;

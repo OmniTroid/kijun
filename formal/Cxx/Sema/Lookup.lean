@@ -53,6 +53,11 @@ structure State where
   /-- The table of named namespaces, whose IDs the parser decides from their keys likewise
   (`introduceNamespace`, [namespace.def.general]/2). -/
   namespaces : Namespaces := #[]
+  /-- The declarations of the members of anonymous unions, by their events ([class.union.anon]/1: their
+  names are bound in the scope the union declaration inhabits): a class or an enumeration of the name of
+  one corresponds to it and potentially conflicts with it ([basic.scope.scope]/4: "non-static data member
+  other than of an anonymous union", /6). The log records them as declarations of non-types only. -/
+  anonMembers : List EventId := []
 
 /-- The number of events in the log: the next event's ID. -/
 def State.len (st : State) : Nat :=
@@ -129,16 +134,27 @@ def membersOf (evs : Log) : List Member :=
     | .memberUsing _ a n k t => some { name := n, kind := k, access := a, id := t, viaUsing := true }
     | _ => none
 
-/-- The latest member of the events that answer `.member c n`. -/
-def memberOf (evs : Log) : Option Member := (membersOf evs).head?
+/-- The members `ms` of a name in one class scope after [basic.lookup.general]/4: "any declarations of
+classes or enumerations are discarded if any other declarations are found", so a class or an enumeration
+is hidden by a data member, a member function or an enumerator of its name in its scope (the note: "a
+type (but not a type alias or template) is therefore hidden by any other entity in its scope"). [I] As
+`declOf` does, every type is discarded, a type alias too, which differs only in programs that are
+ill-formed (a type alias and a declaration of another kind of its name in one scope potentially
+conflict, [basic.scope.scope]/4, /6). Latest first. Before S31 the lookup set was the members of the
+latest one's kind, the same while a class scope never holds a type and a non-type of one name. -/
+def keptMembers (ms : List Member) : List Member :=
+  if ms.any (!·.kind.isType) then ms.filter (!·.kind.isType) else ms
 
-/-- The lookup set of a name in a class's own scope ([class.member.lookup]/3, [basic.lookup.general]/3):
-its members of that name of the kind of the latest, a type or not ([basic.scope.hiding]/2), latest
-first. More than one only for overloaded member functions ([over.load]). -/
-def memberSet (ms : List Member) : List EventId :=
-  match ms with
-  | m :: _ => (ms.filter (·.kind.isType == m.kind.isType)).map (·.id)
-  | [] => []
+/-- The member found among the events that answer `.member c n`: the latest of the lookup set
+(`keptMembers`, [basic.lookup.general]/4), the latest member unless a class or an enumeration is
+declared after a declaration of another kind of its name. -/
+def memberOf (evs : Log) : Option Member := (keptMembers (membersOf evs)).head?
+
+/-- The lookup set of a name in a class's own scope ([class.member.lookup]/3, [basic.lookup.general]/3,
+/4): its members of that name after the replacement of member using-declarators (`membersOf`), the
+classes and enumerations among them discarded if any other is found (`keptMembers`), latest first. More
+than one only for overloaded member functions ([over.load]). -/
+def memberSet (ms : List Member) : List EventId := (keptMembers ms).map (·.id)
 
 /-- Where a lookup set's declarations were found ([class.member.lookup]/2: "the subobjects where
 declarations of these members were found (possibly via using-declarations)"), as access control needs
@@ -148,23 +164,31 @@ of that class names, each with the access of that using-declarator; every other 
 that class, with its own declared access. -/
 abbrev Home := ClassId × List (EventId × Access)
 
-/-- The home of the members `ms` of the name in class `x`, the lookup set's declarations of the kind of
-the latest: those a using-declarator gives with its access. -/
+/-- The home of the members `ms` of the name in class `x`, the lookup set's declarations (`keptMembers`):
+those a using-declarator gives with its access. -/
 def homeOf (x : ClassId) (ms : List Member) : Home :=
-  match ms with
-  | m :: _ => (x, (ms.filter (·.kind.isType == m.kind.isType)).filterMap fun m => if m.viaUsing then some (m.id, m.access) else none)
-  | [] => (x, [])
+  (x, (keptMembers ms).filterMap fun m => if m.viaUsing then some (m.id, m.access) else none)
+
+/-- The members of the events that answer `.member c n` that a search considers: all, or with `typeOnly`
+only those of types ([basic.lookup.general]/4: "if a lookup is type-only, only declarations of types ...
+are considered"; [basic.lookup.elab]/1, /2, [basic.lookup.qual.general]/1), before the discarding. -/
+def wantedMembers (evs : Log) (typeOnly : Bool) : List Member :=
+  if typeOnly then (membersOf evs).filter (·.kind.isType) else membersOf evs
 
 def readCls (c : ClassId) : Q (Option ClassRec) := do pure (ClassRec.ofEvents c (← ask (.cls c)))
 
-/-- The member `n` declared in class `x` itself. -/
-def readOwn (x : ClassId) (n : String) : Q (Option Member) := do pure (memberOf (← ask (.member x n)))
+/-- The member `n` declared in class `x` itself that a search finds (`memberOf`); with `typeOnly`, the
+latest of its member types of the name. -/
+def readOwn (x : ClassId) (n : String) (typeOnly : Bool := false) : Q (Option Member) := do
+  pure ((keptMembers (wantedMembers (← ask (.member x n)) typeOnly)).head?)
 
-/-- The member `n` declared in class `x` itself, the lookup set of `n` there, and its home
-(`homeOf`). -/
-def readOwnSet (x : ClassId) (n : String) : Q (Option (Member × List EventId × Home)) := do
-  let ms := membersOf (← ask (.member x n))
-  pure (ms.head?.map (·, memberSet ms, homeOf x ms))
+/-- The member `n` declared in class `x` itself that a search finds, the latest of the lookup set of `n`
+there, the lookup set, its home (`homeOf`), and every member the search considered with its kind, before
+the discarding of [basic.lookup.general]/4 (`Found.named`); with `typeOnly`, only types are considered. -/
+def readOwnSet (x : ClassId) (n : String) (typeOnly : Bool := false) :
+    Q (Option (Member × List EventId × Home × List (EventId × Kind))) := do
+  let ms := wantedMembers (← ask (.member x n)) typeOnly
+  pure ((keptMembers ms).head?.map (·, memberSet ms, homeOf x ms, ms.map fun m => (m.id, m.kind)))
 
 /-- The records of the classes of `cs` and of all their base classes, each read once: a class, then
 its bases depth first in the order of their base-specifiers, before the next class of `cs`. -/
@@ -234,6 +258,11 @@ inductive Lookup where
   of its base classes ([class.member.lookup]), where a base class's injected-class-name is a
   member. -/
   | member (c : ClassId)
+  /-- Qualified lookup in class `c` that considers only types ([basic.lookup.general]/4): for the terminal
+  name of an elaborated-type-specifier ([basic.lookup.elab]/2) and a name followed by `::`
+  ([basic.lookup.qual.general]/1), which find a member class or enumeration that a data member, a member
+  function or an enumerator of its name hides from `member`. -/
+  | memberTypes (c : ClassId)
   /-- The scope of class `c` alone, its injected-class-name included ([class.pre]/2, /3,
   [class.mfct]/2). -/
   | own (c : ClassId)
@@ -374,13 +403,11 @@ enumeration, whose search finds no assignment operator, a non-static member func
 def usingAssignNotMember : String :=
   "the lookup for the using-declarator finds no declaration of 'operator=': an assignment operator is a non-static member function, which no namespace or enumeration declares ([namespace.udecl]/1, [over.assign]/1)"
 
-/-- [namespace.udecl]/3, /8 and the reference's limit in a class: the messages. -/
+/-- [namespace.udecl]/3, /8: the messages. -/
 def memberUsingNotBase (m : String) : String :=
   s!"the using-declarator names '{m}', which is not an enumerator, through a nested-name-specifier that does not name a base class of the current class ([namespace.udecl]/3)"
 def memberUsingDuplicate (m : String) : String :=
   s!"a declaration of '{m}' is named by two using-declarators that inhabit the same class scope ([namespace.udecl]/8)"
-def memberUsingMixed : String :=
-  "a member using-declarator naming a type beside a member of its name that is not one, or the reverse, is not in the reference yet"
 
 /-- [namespace.udecl]/14: the message for a using-declarator naming a declaration that is not accessible. -/
 def usingInaccessibleMessage (m : String) : String :=
@@ -466,20 +493,20 @@ def LSet.result (s : LSet) (c : ClassId) : Option Found :=
 /-- A search in the scope of class `c` for an unqualified name ([class.member.lookup]/3 to /6): in
 each class, its own members, then its injected-class-name ([class.pre]/2); the lookup sets of its
 base class subobjects merged where it declares neither. With `typeOnly`, only types are
-considered. -/
+considered, before the discarding of [basic.lookup.general]/4 (`readOwnSet`), so a type-only lookup finds
+a class hidden by a data member of its name, and the injected-class-name of a class with a data member
+of its name ([class.mem.general]/25 allows one without a user-declared constructor). -/
 def searchClass (cx : QCtx) (c : ClassId) (n : String) (typeOnly : Bool) : Q (Option Found) := do
   let heads := ((← readCls c).map (·.head)).getD []
   let recs ← readChains (c :: heads ++ cx.access)
   let view := viewOf recs cx.access cx.any
   let v : Access.View := { view with inMember := c :: heads, any := false }
-  let wanted (k : Kind) := !typeOnly || k.isType
   let s ← lookupSet view (fun x => do
     let ok (acc : Access) := x == c || v.memberAccessible x acc 1000 c
-    match ← readOwnSet x n with
-    | some (m, ds, h) =>
-      pure (if !wanted m.kind then none
-        else some { kind := m.kind, decl := some x, id := some m.id, decls := ds, naming := some c,
-                    inaccessible := m.kind.isType && !ok m.access, homes := [h] })
+    match ← readOwnSet x n typeOnly with
+    | some (m, ds, h, all) =>
+      pure (some { kind := m.kind, decl := some x, id := some m.id, decls := ds, naming := some c,
+                   inaccessible := m.kind.isType && !ok m.access, homes := [h], named := all })
     | none =>
       let rx := recs.find? (·.id == x)
       if (rx.bind (·.injectedName)) == some n then
@@ -732,8 +759,13 @@ def inScope (s : Scope) (n : String) : Q (Option Found × List (EventId × Kind)
       let ms := membersOf (← ask (.member c n))
       let own := ms.filter (!·.viaUsing)
       let named := (ms.filter (·.viaUsing)).map fun m => (m.id, m.kind)
-      pure (own.head?.map fun m => { kind := m.kind, decl := some c, id := some m.id, decls := memberSet own, naming := some c,
-                                     homes := [homeOf c own] }, via ++ named)
+      -- the class's own members after [basic.lookup.general]/4, and all of them (`Found.named`): a
+      -- class or an enumeration a data member, a member function or an enumerator hides, which a
+      -- declaration of the class or enumeration redeclares ([basic.scope.scope]/4)
+      let found := (keptMembers own).head?.map fun m =>
+        ({ kind := m.kind, decl := some c, id := some m.id, decls := memberSet own, naming := some c,
+           homes := [homeOf c own], named := own.map (fun m => (m.id, m.kind)) } : Found)
+      pure (found, via ++ named)
     | _ => pure (none, via)
 
 /-- The scope of the enumeration `e`, which qualified lookup in it searches ([basic.lookup.qual.general]/3):
@@ -787,12 +819,26 @@ def classifyQ (cx : QCtx) (n : String) : Q Found :=
           | _, _ => pure {}
       pure (if via.isEmpty then f else { f with via := via })
     | [] => pure {}
-  | .member c => do
+  | .member c => memberQ cx c n false
+  | .memberTypes c => memberQ cx c n true
+  | .own c => do
+    match ← readOwnSet c n with
+    | some (m, ds, h, all) => pure { kind := m.kind, decl := some c, id := some m.id, decls := ds, naming := some c, homes := [h], named := all }
+    | none =>
+      let r ← readCls c
+      if (r.bind (·.injectedName)) == some n then
+        pure { kind := .type (.classT c) false, decl := some c, id := r.bind (·.defn), decls := (r.bind (·.defn)).toList,
+               naming := some c, injected := true }
+      else pure {}
+where
+  /-- Qualified lookup in class `c` ([class.qual]/1, [class.member.lookup]), with `typeOnly` considering
+  only types ([basic.lookup.general]/4). -/
+  memberQ (cx : QCtx) (c : ClassId) (n : String) (typeOnly : Bool) : Q Found := do
     let recs ← readChain c
     let view := viewOf recs cx.access cx.any
     let s ← lookupSet view (fun x => do
-      match ← readOwnSet x n with
-      | some (m, ds, h) => pure (some ({ kind := m.kind, decl := some x, id := some m.id, decls := ds, naming := some c, homes := [h] } : Found))
+      match ← readOwnSet x n typeOnly with
+      | some (m, ds, h, all) => pure (some ({ kind := m.kind, decl := some x, id := some m.id, decls := ds, naming := some c, homes := [h], named := all } : Found))
       | none =>
         let rx := recs.find? (·.id == x)
         if x != c && (rx.bind (·.injectedName)) == some n then
@@ -800,15 +846,6 @@ def classifyQ (cx : QCtx) (n : String) : Q Found :=
                        decls := (rx.bind (·.defn)).toList, naming := some c, injected := true })
         else pure none) 1000 c
     pure ((s.result c).getD {})
-  | .own c => do
-    match ← readOwnSet c n with
-    | some (m, ds, h) => pure { kind := m.kind, decl := some c, id := some m.id, decls := ds, naming := some c, homes := [h] }
-    | none =>
-      let r ← readCls c
-      if (r.bind (·.injectedName)) == some n then
-        pure { kind := .type (.classT c) false, decl := some c, id := r.bind (·.defn), decls := (r.bind (·.defn)).toList,
-               naming := some c, injected := true }
-      else pure {}
 
 /-- The single classification query, answered at the lookup point. -/
 def classify (cx : Ctx) (n : String) : Found := Query.run cx.st.answer (classifyQ cx.qctx n)
@@ -817,9 +854,10 @@ def classify (cx : Ctx) (n : String) : Found := Query.run cx.st.answer (classify
 def classifyTraced (cx : Ctx) (n : String) : Found × List Read := Query.runTraced cx.st.answer (classifyQ cx.qctx n)
 
 /-- Whether member `n` of class `c`, designated in `c`, can be named here ([class.access.base]/5);
-an injected-class-name is a public member ([class.pre]/2). -/
-def memberAccessibleQ (cx : QCtx) (c : ClassId) (n : String) : Q Bool := do
-  let f ← classifyQ { cx with lookup := .member c } n
+an injected-class-name is a public member ([class.pre]/2). With `typeOnly`, the member type a type-only
+lookup finds ([basic.lookup.general]/4). -/
+def memberAccessibleQ (cx : QCtx) (c : ClassId) (n : String) (typeOnly : Bool := false) : Q Bool := do
+  let f ← classifyQ { cx with lookup := if typeOnly then .memberTypes c else .member c } n
   match f.decl with
   | some x =>
     -- in each class where the lookup set was found: the access of the using-declarator that names
@@ -828,7 +866,7 @@ def memberAccessibleQ (cx : QCtx) (c : ClassId) (n : String) : Q Bool := do
     let accs ← homes.mapM fun (y, us) => do
       let acc ← if f.injected then pure .pub else match f.id.bind (fun i => us.lookup i) with
         | some a => pure a
-        | none => do pure (((← readOwn y n).map (·.access)).getD .pub)
+        | none => do pure (((← readOwn y n typeOnly).map (·.access)).getD .pub)
       pure (y, acc)
     let recs ← readChains (c :: cx.access)
     pure (accs.any fun (y, acc) => (viewOf recs cx.access cx.any).memberAccessible y acc 1000 c)
@@ -1060,7 +1098,8 @@ def State.enterGuarded (st : State) : State :=
 /-- After a scope that was entered from `outer` ends: the scopes and the access context of `outer`,
 and the log and the tables of `inner`, which only grew. -/
 def State.after (outer inner : State) : State :=
-  { outer with log := inner.log, classes := inner.classes, enums := inner.enums, namespaces := inner.namespaces }
+  { outer with log := inner.log, classes := inner.classes, enums := inner.enums, namespaces := inner.namespaces,
+               anonMembers := inner.anonMembers }
 
 /-- The context without the innermost scope: for a lookup that ignores it, as that of a
 mem-initializer-id ignores the constructor's parameters ([class.base.init]/2). -/
@@ -1219,6 +1258,10 @@ def State.accessOf (st : State) (c : ClassId) : State :=
 /-- Whether member `n` of class `c`, designated in `c`, can be named here. -/
 def State.memberAccessible (st : State) (c : ClassId) (n : String) : Bool :=
   Query.run st.answer (memberAccessibleQ { scopes := st.scopes, access := st.access, any := st.any, lookup := .unqual } c n)
+
+/-- Whether the member type `n` of class `c` that a type-only lookup finds can be named here. -/
+def State.memberTypeAccessible (st : State) (c : ClassId) (n : String) : Bool :=
+  Query.run st.answer (memberAccessibleQ { scopes := st.scopes, access := st.access, any := st.any, lookup := .unqual } c n true)
 
 /-- The declarations of the lookup set of `n` in class `c` that cannot be named here (`inaccessibleQ`). -/
 def State.inaccessible (st : State) (c : ClassId) (n : String) : List EventId :=

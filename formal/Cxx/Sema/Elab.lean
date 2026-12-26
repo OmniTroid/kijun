@@ -5259,10 +5259,11 @@ def elabEnum (env : Env) (d : EnumDef) : Except Err Env := do
   let ety : Ty := .enumT d.id
   let env := (vals.zip d.ids).foldl (fun env ((_, v), i) =>
     env.bind (some i) { const := true, ty := ety, global := false, enumerator := some v }) env
-  -- [basic.scope.scope]/4: a declaration conflicts with a variable, an enumerator or an
-  -- enumeration's name that the innermost lookup found before it
+  -- [basic.scope.scope]/4: an enumerator conflicts with a variable or an enumerator, and an enumeration's
+  -- name with an enumeration's name, that the innermost lookup found before it; an enumeration and a
+  -- variable, a data member or an enumerator of its name do not correspond (`enum E { E };`)
   let bind (env : Env) (n : String) (id : Option Nat) (prior : Ref) (v : VarInfo) : Except Err Env :=
-    if prior.decls.any (env.entity · |>.isSome) then err env s!"redeclaration of '{n}'"
+    if prior.decls.any (fun i => ((env.entity i).map (·.isType == v.isType)).getD false) then err env s!"redeclaration of '{n}'"
     -- [namespace.udecl]/10
     else if v.enumerator.isSome && env.usingConflicts prior.via (.enumr v.ty) then err env (Lookup.usingConflictMessage n)
     else pure (env.bind id v)
@@ -6684,8 +6685,8 @@ def elabStmt (fuel : Nat) (env : Env) : Stmt → Except Err (Env × TStmt)
     | .funDecl line ret n ps id prior ns => do
       let env := { env with line := line }
       -- [basic.scope.scope]/4, /6: a function corresponds to a variable or an enumerator of the block
-      -- scope, a different entity
-      if prior.decls.any (env.entity · |>.isSome) then return ← err env s!"'{n}' redeclared as a function"
+      -- scope, a different entity, not to an enumeration
+      if prior.decls.any (fun i => ((env.entity i).map (!·.isType)).getD false) then return ← err env s!"'{n}' redeclared as a function"
       checkTy env ret
       ps.forM fun p => checkTy env p.ty
       match ret with
@@ -7160,9 +7161,9 @@ def elabDecl1 (env : Env) (prog : Program) : TopDecl → Except Err (Env × Prog
       checkTy env f.ret
       f.params.forM fun p => checkTy env p.ty
       let ps := f.params.map (·.ty)
-      -- [basic.scope.scope]/4, /6: a function corresponds to a variable or enumerator, or an
-      -- enumeration's name, of the scope
-      if f.prior.decls.any (env.entity · |>.isSome) then err env s!"'{f.name}' redeclared as a function" else
+      -- [basic.scope.scope]/4, /6: a function corresponds to a variable or enumerator of the scope, not
+      -- to an enumeration
+      if f.prior.decls.any (fun i => ((env.entity i).map (!·.isType)).getD false) then err env s!"'{f.name}' redeclared as a function" else
       match f.ret with
       | .array .. => err env "a function cannot return an array"           -- [dcl.fct]
       | _ => pure ()

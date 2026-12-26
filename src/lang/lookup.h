@@ -49,6 +49,11 @@ enum class Lookup : u8 {
               // in a base-specifier ([class.derived.general]/2)
   Innermost,  // the innermost scope only ([basic.scope.scope]/4)
   Member,     // qualified lookup in class `cls` and its bases ([class.qual]/1, [class.member.lookup])
+  // Qualified lookup in class `cls` that considers only types ([basic.lookup.general]/4): the terminal
+  // name of an elaborated-type-specifier ([basic.lookup.elab]/2) and a name followed by `::`
+  // ([basic.lookup.qual.general]/1) find a member class or enumeration a declaration of another kind
+  // of its name hides from Member.
+  MemberTypes,
   Own,        // the scope of class `cls` alone, its injected-class-name included
   // Unqualified name lookup of a name followed by `::`, which considers only namespaces and types
   // ([basic.lookup.qual.general]/1).
@@ -61,10 +66,12 @@ enum class Lookup : u8 {
   // its scope and of the scopes of its inline namespace set ([namespace.def.general]/7), and if they
   // find nothing the qualified lookups in the namespaces that the using-directives inhabiting those
   // scopes nominate, each at most once (qualNs). InNsNested restricts them to namespaces and types,
-  // for a name followed by `::` ([basic.lookup.qual.general]/1), InNsNs to namespaces, in a
+  // for a name followed by `::` ([basic.lookup.qual.general]/1), InNsTypes to types, for the terminal
+  // name of an elaborated-type-specifier ([basic.lookup.elab]/2), InNsNs to namespaces, in a
   // using-directive or alias ([basic.lookup.udir]/1) (inNs s w in Lookup.lean).
   InNs,
   InNsNested,
+  InNsTypes,
   InNsNs,
   // The declarations nominable in the namespace whose scope is `s` ([basic.scope.scope]/7): the
   // searches of its scope and of those of its inline namespace set, without using-directives; those
@@ -266,7 +273,7 @@ inline const char* usingAssignNotMember() {
 }
 
 // [namespace.udecl]/3, /8 and the reference's limit in a class: the messages (memberUsingNotBase,
-// memberUsingDuplicate, memberUsingMixed, memberUsingFunctionMessage in Lookup.lean).
+// memberUsingDuplicate, memberUsingFunctionMessage in Lookup.lean).
 inline void memberUsingNotBase(char* buf, u32 cap, Str n) {
   snprintf(buf, cap,
            "the using-declarator names '%.*s', which is not an enumerator, through a nested-name-specifier that does not name a base class of the current class ([namespace.udecl]/3)",
@@ -275,9 +282,6 @@ inline void memberUsingNotBase(char* buf, u32 cap, Str n) {
 inline void memberUsingDuplicate(char* buf, u32 cap, Str n) {
   snprintf(buf, cap, "a declaration of '%.*s' is named by two using-declarators that inhabit the same class scope ([namespace.udecl]/8)",
            (int)n.n, n.p);
-}
-inline const char* memberUsingMixed() {
-  return "a member using-declarator naming a type beside a member of its name that is not one, or the reverse, is not in the reference yet";
 }
 // [namespace.udecl]/14 (usingInaccessibleMessage in Lookup.lean).
 inline void usingInaccessibleMessage(char* m, u32 cap, Str n) {
@@ -385,8 +389,9 @@ struct State {
   Vec<Scope> scopes;     // innermost last; [0] is the namespace scope, the log's first event
   Vec<ClassId> access;   // the access context: R occurs in a direct member of these
   bool any = false;      // access is checked again later ([class.access.general]/5)
-  // An index of the classes into the log: each class's declaration and the start of its latest
-  // definition. It holds nothing the log does not; `restore` cuts it with the log.
+  // An index of the classes into the log: each class's declaration, the start of its latest
+  // definition and its first completion. It holds nothing the log does not; `restore` cuts it with
+  // the log.
   struct ClassIdx { ClassId id; EventId decl, def, done; };
   Vec<ClassIdx> classIdx;
   // The completions of the enumerations ([dcl.enum]/6), likewise an index into the log.
@@ -407,6 +412,16 @@ struct State {
   // The table of namespaces other than the global one, whose IDs the parser decides from their keys
   // likewise (introduceNamespace, introduceUnnamed; [namespace.def.general]/2, [namespace.unnamed]/1).
   Namespaces namespaces;
+  // The declarations of the members of anonymous unions, by their events, in increasing order
+  // ([class.union.anon]/1): a class or an enumeration of the name of one corresponds to it and
+  // potentially conflicts with it ([basic.scope.scope]/4, /6); the log records them as declarations
+  // of non-types only (State.anonMembers in Lookup.lean). `restore` cuts it with the log.
+  Vec<EventId> anonMembers;
+  bool isAnonMember(EventId e) const {
+    for (u32 i = 0; i < anonMembers.n; i++)
+      if (anonMembers[i] == e) return true;
+    return false;
+  }
   // The reads of the classification being answered, when recorded.
   mutable Vec<Read>* reads = nullptr;
   ReuseCheck* check = nullptr;
@@ -441,6 +456,7 @@ struct State {
     classes.truncate(m.classes);
     enums.truncate(m.enums);
     namespaces.truncate(m.namespaces);
+    while (anonMembers.n > 0 && anonMembers[anonMembers.n - 1].v >= m.log) anonMembers.n--;
     for (u32 i = 0; i < classIdx.n; i++)
       if (classIdx[i].done.v != NONE && classIdx[i].done.v >= m.log) classIdx[i].done = EventId{};
     // a definition begun since `m` of a class declared before it
@@ -595,28 +611,51 @@ struct State {
       if (e.tag == EventKind::UsingDirective && e.scope == s) out.push(i - 1);
     }
   }
-  // The member `n` declared in class `x` itself.
-  bool readOwn(ClassId x, Str n, Member& out) const {
+  // The member `n` declared in class `x` itself that a search finds (memberOf, readOwn in Lookup.lean):
+  // the latest of its lookup set, after [basic.lookup.general]/4 (keptMembers): the latest member that
+  // is not a type if there is one, classes and enumerations being discarded, else the latest type;
+  // with `typeOnly`, only types are considered.
+  bool readOwn(ClassId x, Str n, Member& out, bool typeOnly = false) const {
+    note(Read::mkMember(x, n));
+    bool found = false;
+    for (u32 i = end(); i > 0; i--) {
+      const Event& e = log.v[i - 1];
+      if (!(e.cls == x) || !(e.name == n)) continue;
+      Member m;
+      if (e.tag == EventKind::Member) m = Member{x, e.name, e.kind, e.access, EventId{i - 1}};
+      // a member using-declarator, replaced by the declaration it names ([basic.lookup.general]/3)
+      else if (e.tag == EventKind::MemberUsing) m = Member{x, e.name, e.kind, e.access, e.target, true};
+      else continue;
+      bool type = m.kind.k == Kind::Type;
+      if (typeOnly && !type) continue;
+      if (!type) {
+        out = m;
+        return true;
+      }
+      if (!found) out = m;
+      found = true;
+    }
+    return found;
+  }
+  // Every member of `n` in class `x` itself, latest first, with its kind, a member using-declarator
+  // replaced by the declaration it names, before the discarding of [basic.lookup.general]/4
+  // (Found.named of a class search in Lookup.lean); with `own`, only the class's own members.
+  void ownNamed(ClassId x, Str n, Vec<Named>& out, bool own = false) const {
     note(Read::mkMember(x, n));
     for (u32 i = end(); i > 0; i--) {
       const Event& e = log.v[i - 1];
-      if (e.tag == EventKind::Member && e.cls == x && e.name == n) {
-        out = Member{x, e.name, e.kind, e.access, EventId{i - 1}};
-        return true;
-      }
-      // a member using-declarator, replaced by the declaration it names ([basic.lookup.general]/3)
-      if (e.tag == EventKind::MemberUsing && e.cls == x && e.name == n) {
-        out = Member{x, e.name, e.kind, e.access, e.target, true};
-        return true;
-      }
+      if (!(e.cls == x) || !(e.name == n)) continue;
+      if (e.tag == EventKind::Member) out.push(Named{EventId{i - 1}, e.kind});
+      else if (e.tag == EventKind::MemberUsing && !own) out.push(Named{e.target, e.kind});
     }
-    return false;
   }
-  // The lookup set of `n` in class `x` itself and its home (readOwnSet in Lookup.lean): the latest
-  // member `m`, and `f` with what it found, its class `x` and its home (homeOf); if a member
-  // using-declarator gives any declaration of the set, the set in the pool (lookupSet).
-  bool readOwnSet(ClassId x, Str n, Member& m, Found& f) const {
-    if (!readOwn(x, n, m)) return false;
+  // The lookup set of `n` in class `x` itself and its home (readOwnSet in Lookup.lean): the member `m`
+  // found (readOwn), and `f` with what it found, its class `x` and its home (homeOf); the set is the
+  // members of the found kind, a type or not ([basic.lookup.general]/4: if a member that is not a type
+  // is found, those that are types are discarded); if a member using-declarator gives any declaration
+  // of the set, the set in the pool (lookupSet). With `typeOnly`, only types are considered.
+  bool readOwnSet(ClassId x, Str n, Member& m, Found& f, bool typeOnly = false) const {
+    if (!readOwn(x, n, m, typeOnly)) return false;
     f = Found::of(m.kind, m.id);
     f.decl = x;
     f.hpool = &homePool;
@@ -734,9 +773,9 @@ struct State {
     ClassIdx r;
     return readCls(c, r) && r.def.v != NONE ? log[r.def].head : Span{};
   }
-  Access declaredAccess(ClassId x, Str n) const {
+  Access declaredAccess(ClassId x, Str n, bool typeOnly = false) const {
     Member m;
-    return readOwn(x, n, m) ? m.access : Access::Public;
+    return readOwn(x, n, m, typeOnly) ? m.access : Access::Public;
   }
 
   // ---- Entering declarations ----
@@ -745,7 +784,13 @@ struct State {
     if (e.tag == EventKind::ClassDecl) classIdx.push(ClassIdx{e.cls, id, EventId{}, EventId{}});
     if (e.tag == EventKind::Define || e.tag == EventKind::Complete)
       for (u32 i = 0; i < classIdx.n; i++)
-        if (classIdx[i].id == e.cls) (e.tag == EventKind::Define ? classIdx[i].def : classIdx[i].done) = id;
+        if (classIdx[i].id == e.cls) {
+          // the start of the latest definition; the first completion, since a class is complete at a
+          // point once any of its completions precedes it (completeQ in Lookup.lean), also where a
+          // second definition, ill-formed ([basic.def.odr]/2), follows
+          if (e.tag == EventKind::Define) classIdx[i].def = id;
+          else if (classIdx[i].done.v == NONE) classIdx[i].done = id;
+        }
     if (e.tag == EventKind::EnumComplete) enumsDone.push(EnumIdx{e.enm, id});
     return id;
   }
@@ -1125,8 +1170,8 @@ struct State {
     View v(*this, c, false);
     auto find = [&](ClassId x, Found& f) {
       Member m;
-      if (readOwnSet(x, n, m, f)) {
-        if (typeOnly && m.kind.k != Kind::Type) return false;   // not considered: on to the base classes
+      // with `typeOnly` only types are considered, before the discarding of [basic.lookup.general]/4
+      if (readOwnSet(x, n, m, f, typeOnly)) {
         f.naming = c;
         f.inaccessible = m.kind.k == Kind::Type && x != c && !v.memberAccessible(x, m.access, c);
         return true;
@@ -1171,26 +1216,35 @@ struct State {
     if (declOf(s.id, n, Want::All, false, out, via)) return true;
     if (s.region == Region::Class || s.region == Region::Complete) {
       // the class's own members; its member using-declarators correspond to none, the declarations
-      // they name reported in `via` ([namespace.udecl]/8, /10)
+      // they name reported in `via` ([namespace.udecl]/8, /10). The member found is the latest after
+      // [basic.lookup.general]/4, the latest that is not a type if there is one; all of them are
+      // `named`, a class or an enumeration a data member, a member function or an enumerator hides
+      // among them, which a declaration of the class or enumeration redeclares ([basic.scope.scope]/4)
       note(Read::mkMember(s.cls, n));
-      bool found = false;
+      u32 from = namedPool.n;
+      u32 at = NONE;
       for (u32 i = end(); i > 0; i--) {
         const Event& e = log.v[i - 1];
         if (!(e.cls == s.cls) || !(e.name == n)) continue;
         if (e.tag == EventKind::MemberUsing) {
           if (via) via->push(Named{e.target, e.kind});
-        } else if (e.tag == EventKind::Member && !found) {
-          out = Found::of(e.kind, EventId{i - 1});
-          out.decl = s.cls;
-          out.naming = s.cls;
-          out.hpool = &homePool;
-          out.homesFrom = homePool.n;
-          homePool.push(HomeRec{s.cls, EventId{}, Access::Public});
-          out.homesN = 1;
-          found = true;
+        } else if (e.tag == EventKind::Member) {
+          if (at == NONE || (namedPool[at].kind.isType() && !e.kind.isType())) at = namedPool.n;
+          namedPool.push(Named{EventId{i - 1}, e.kind});
         }
       }
-      return found;
+      if (at == NONE) return false;
+      out = Found::of(namedPool[at].kind, namedPool[at].id);
+      out.decl = s.cls;
+      out.naming = s.cls;
+      out.hpool = &homePool;
+      out.homesFrom = homePool.n;
+      homePool.push(HomeRec{s.cls, EventId{}, Access::Public});
+      out.homesN = 1;
+      out.npool = &namedPool;
+      out.namedFrom = from;
+      out.namedN = namedPool.n - from;
+      return true;
     }
     return false;
   }
@@ -1414,8 +1468,12 @@ struct State {
       case Lookup::NsName: return unqualQ(n, Want::Ns);
       case Lookup::InNs:
       case Lookup::InNsNested:
+      case Lookup::InNsTypes:
       case Lookup::InNsNs: {
-        Want w = l == Lookup::InNs ? Want::All : l == Lookup::InNsNested ? Want::Nested : Want::Ns;
+        Want w = l == Lookup::InNs          ? Want::All
+                 : l == Lookup::InNsNested  ? Want::Nested
+                 : l == Lookup::InNsTypes   ? Want::Types
+                                            : Want::Ns;
         Vec<ScopeId> roots;
         Vec<Searched> done;
         Vec<Found> fs;
@@ -1463,10 +1521,12 @@ struct State {
         free(via.p);
         return f;
       }
-      case Lookup::Member: {
+      case Lookup::Member:
+      case Lookup::MemberTypes: {
+        bool typeOnly = l == Lookup::MemberTypes;
         auto find = [&](ClassId x, Found& g) {
           Member m;
-          if (readOwnSet(x, n, m, g)) {
+          if (readOwnSet(x, n, m, g, typeOnly)) {
             g.naming = c;
             return true;
           }
@@ -1656,10 +1716,12 @@ struct State {
   // an injected-class-name is a public member ([class.pre]/2).
   // In each class where the lookup set was found: the access of the using-declarator that names the
   // declaration there, else of its member-declaration ([class.access.general]/4; memberAccessibleQ).
-  bool memberAccessible(ClassId c, Str n) const {
-    Found f = classifyFresh(Lookup::Member, n, c, ScopeId{});
+  // With `typeOnly`, the member type a type-only lookup finds ([basic.lookup.general]/4).
+  bool memberAccessible(ClassId c, Str n, bool typeOnly = false) const {
+    Found f = classifyFresh(typeOnly ? Lookup::MemberTypes : Lookup::Member, n, c, ScopeId{});
     if (f.decl.v == NONE) return true;
-    if (f.homesN == 0) return View(*this).memberAccessible(f.decl, f.injected ? Access::Public : declaredAccess(f.decl, n), c);
+    if (f.homesN == 0)
+      return View(*this).memberAccessible(f.decl, f.injected ? Access::Public : declaredAccess(f.decl, n, typeOnly), c);
     for (u32 i = 0; i < f.homesN; i++) {
       if (f.home(i).id.v != NONE) continue;
       ClassId y = f.home(i).cls;
@@ -1667,7 +1729,7 @@ struct State {
       bool viaUsing = false;
       for (u32 j = i + 1; j < f.homesN && f.home(j).id.v != NONE; j++)
         if (f.home(j).id == f.id) { acc = f.home(j).access; viaUsing = true; }
-      if (!viaUsing) acc = f.injected ? Access::Public : declaredAccess(y, n);
+      if (!viaUsing) acc = f.injected ? Access::Public : declaredAccess(y, n, typeOnly);
       if (View(*this).memberAccessible(y, acc, c)) return true;
     }
     return false;

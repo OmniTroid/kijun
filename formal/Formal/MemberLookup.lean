@@ -25,7 +25,12 @@ import Formal.Binding
   removes declarations, each a member function a using-declarator of a class where the set was found
   names that corresponds, as a member of that class, to one of the class's member functions in the set;
   with no member using-declarator naming a member function it removes nothing, so the lookup sets and the
-  candidates are S27's. -/
+  candidates are S27's.
+- (S31) `keptMembers_sub`: [basic.lookup.general]/4 in a class scope only discards members; with members of one
+  kind it discards none and the lookup set and its home are S30's (`Formal/Lookup.lean`,
+  `memberSet_same`, `homeOf_same`), and so is the member found (`memberOf_same`). `keptMembers_one_kind`: the lookup set never
+  holds both a type and a non-type. `wantedMembers_types`, `kept_types`: a type-only search considers, and
+  so finds, only types. -/
 namespace MemberLookupProps
 open Cxx Cxx.Lookup Cxx.Query BindingProps
 
@@ -192,32 +197,45 @@ theorem membersOf_none_viaUsing (evs : Log) (h : NoMemberUsing evs) : ∀ m ∈ 
   · simp only [Option.some.injEq] at hp; rw [← hp]
   · simp at hp
 
+/-- [basic.lookup.general]/4 only discards members: those it keeps are among the members. -/
+theorem keptMembers_sub (ms : List Member) : ∀ m ∈ keptMembers ms, m ∈ ms := by
+  intro m hm
+  unfold keptMembers at hm
+  split at hm
+  · exact (List.mem_filter.mp hm).1
+  · exact hm
+
 /-- The home of members none of which comes through a using-declarator is their class alone. -/
 theorem homeOf_none (x : ClassId) (ms : List Member) (h : ∀ m ∈ ms, m.viaUsing = false) : homeOf x ms = (x, []) := by
   unfold homeOf
-  cases ms with
-  | nil => rfl
-  | cons m rest =>
-    simp only [Prod.mk.injEq, true_and]
-    rw [List.filterMap_eq_nil_iff]
-    intro y hy
-    have := h y (List.mem_filter.mp hy).1
-    simp [this]
+  simp only [Prod.mk.injEq, true_and]
+  rw [List.filterMap_eq_nil_iff]
+  intro y hy
+  have := h y (keptMembers_sub ms y hy)
+  simp [this]
 
 /-- So the class search's lookup set in one class is found there with its declared accesses. -/
-theorem readOwnSet_none (s : Read → Log) (x : ClassId) (n : String) (h : NoMemberUsing (s (.member x n)))
-    (m : Member) (ds : List EventId) (hh : Home) (ho : run s (readOwnSet x n) = some (m, ds, hh)) : hh = (x, []) := by
+theorem readOwnSet_none (s : Read → Log) (x : ClassId) (n : String) (t : Bool) (h : NoMemberUsing (s (.member x n)))
+    (m : Member) (ds : List EventId) (hh : Home) (al : List (EventId × Lookup.Kind))
+    (ho : run s (readOwnSet x n t) = some (m, ds, hh, al)) : hh = (x, []) := by
   unfold readOwnSet at ho
   rw [run_bind] at ho
   simp only [ask, run, run_pure] at ho
   have hv := membersOf_none_viaUsing _ h
-  generalize membersOf (s (.member x n)) = ms at ho hv
-  cases ms with
-  | nil => simp at ho
-  | cons m' rest =>
-    simp only [List.head?_cons, Option.map_some, Option.some.injEq, Prod.mk.injEq] at ho
-    obtain ⟨-, -, rfl⟩ := ho
-    exact homeOf_none x _ hv
+  have hw : ∀ m ∈ wantedMembers (s (.member x n)) t, m.viaUsing = false := by
+    intro m hm
+    unfold wantedMembers at hm
+    split at hm
+    · exact hv m (List.mem_filter.mp hm).1
+    · exact hv m hm
+  generalize wantedMembers (s (.member x n)) t = ms at ho hw
+  cases hk : (keptMembers ms).head? with
+  | none => rw [hk] at ho; simp at ho
+  | some m' =>
+    rw [hk] at ho
+    simp only [Option.map_some, Option.some.injEq, Prod.mk.injEq] at ho
+    obtain ⟨-, -, rfl, -⟩ := ho
+    exact homeOf_none x _ hw
 
 /-- A member using-declarator's event contributes, as a member, the declaration it names, with the
 access of its member-declaration, and marked as coming through a using-declarator
@@ -301,5 +319,35 @@ theorem hide_removed (env : Elab.Env) (hs : List (ClassId × List (Nat × Access
       obtain ⟨hx, hc⟩ := hjm
       refine ⟨ob.2, rfl, j, hj, om.2, ?_, hc⟩
       rw [hmj, ← hx]
+
+/-! ### A class or an enumeration beside other declarations of its name (S31) -/
+
+/-- The lookup set in a class scope never holds both a type and a non-type ([basic.lookup.general]/4). -/
+theorem keptMembers_one_kind (ms : List Member) : LookupProps.OneKind (keptMembers ms) := by
+  intro a ha b hb
+  unfold keptMembers at ha hb
+  by_cases hn : (ms.any fun x => !x.kind.isType) = true
+  · simp only [hn, ↓reduceIte] at ha hb
+    simp only [List.mem_filter, Bool.not_eq_true'] at ha hb
+    rw [ha.2, hb.2]
+  · simp only [hn, Bool.false_eq_true, ↓reduceIte] at ha hb
+    simp only [List.any_eq_true, Bool.not_eq_true', not_exists, not_and, Bool.not_eq_false] at hn
+    rw [hn a ha, hn b hb]
+
+/-- A type-only search considers only the members that are types ([basic.lookup.general]/4). -/
+theorem wantedMembers_types (evs : Log) : ∀ m ∈ wantedMembers evs true, m.kind.isType = true := by
+  intro m hm
+  simp only [wantedMembers, ite_true, List.mem_filter] at hm
+  exact hm.2
+
+/-- So what it finds, the lookup set, holds only types. -/
+theorem kept_types (evs : Log) : ∀ m ∈ keptMembers (wantedMembers evs true), m.kind.isType = true :=
+  fun m hm => wantedMembers_types evs m (keptMembers_sub _ m hm)
+
+/-- And the member a search finds is the latest of its lookup set, which with members of one kind is the
+latest member, S30's. -/
+theorem memberOf_same (evs : Log) (h : LookupProps.OneKind (membersOf evs)) : memberOf evs = (membersOf evs).head? := by
+  unfold memberOf
+  rw [LookupProps.keptMembers_same _ h]
 
 end MemberLookupProps

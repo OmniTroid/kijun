@@ -941,6 +941,18 @@ struct Sema {
       }
     return false;
   }
+  // Whether a declaration the lookup `ref` found has an entity that is (`type`) or is not a type name,
+  // or with `any` either: [basic.scope.scope]/4, a type and a variable, a function or an enumerator do
+  // not correspond.
+  bool anyEntityOf(u32 ref, bool type) const {
+    if (ref == NONE) return false;
+    const Ref& r = ast.refs[ref];
+    for (u32 i = 0; i < r.n; i++) {
+      const VarInfo* v = entity(ast.ids[r.from + i]);
+      if (v && v->isType == type) return true;
+    }
+    return false;
+  }
   bool anyEntity(u32 ref) const {
     if (ref == NONE) return false;
     const Ref& r = ast.refs[ref];
@@ -5241,8 +5253,10 @@ struct Sema {
         info.es.push(EnumInfo::Enumerator{vals[k].name, convertBits(t, info.underlying, vals[k].v)});
       enums.push(info);
       prog.layouts.enums.push(Layouts::EnumBase{d.id, info.underlying});
-      // [basic.scope.scope]/4: a declaration conflicts with a variable, an enumerator or an
-      // enumeration's name that the innermost lookup found before it
+      // [basic.scope.scope]/4: an enumerator conflicts with a variable or an enumerator, and an
+      // enumeration's name with an enumeration's name, that the innermost lookup found before it; an
+      // enumeration and a variable, a data member or an enumerator of its name do not correspond
+      // (`enum E { E };`)
       TypeId ety = types.enumT(d.id);
       // /5: after the closing brace each enumerator has the type of its enumeration, for a
       // using-declarator that names it through the enumeration ([namespace.udecl]/1), by its
@@ -5254,7 +5268,7 @@ struct Sema {
         bind(ast.ids[d.idsFrom + k], v);
       }
       auto bindNew = [&](u32 id, u32 prior, VarInfo v) {
-        if (anyEntity(prior)) return err("redeclaration of a name");
+        if (anyEntityOf(prior, v.isType)) return err("redeclaration of a name");
         // [namespace.udecl]/10
         if (v.isEnumerator && usingConflicts(prior, Denot::ofEnumr(v.ty))) return usingConflictErr(v.name);
         bind(id, v);
@@ -9923,8 +9937,8 @@ struct Sema {
         const FunDef& f = ast.funs[x.e];
         line = f.line;
         // [basic.scope.scope]/4, /6: a function corresponds to a variable or an enumerator of the block
-        // scope, a different entity
-        if (anyEntity(f.prior)) return err("a variable is redeclared as a function");
+        // scope, a different entity, not to an enumeration
+        if (anyEntityOf(f.prior, false)) return err("a variable is redeclared as a function");
         if (!checkTy(f.ret)) return false;
         for (u32 k = 0; k < f.paramsN; k++)
           if (!checkTy(ast.params[f.paramsFrom + k].ty)) return false;
@@ -10437,9 +10451,9 @@ struct Sema {
         return err("an entity named 'main' is declared with C language linkage ([basic.start.main]/3)");
       // [over.assign]/1: an assignment operator is a non-static member function
       if (f.name == Str("operator=")) return err("an assignment operator is declared outside a class");
-      // [basic.scope.scope]/4, /6: a function corresponds to a variable or enumerator, or an
-      // enumeration's name, of the scope
-      if (anyEntity(f.prior)) return err("a variable is redeclared as a function");
+      // [basic.scope.scope]/4, /6: a function corresponds to a variable or enumerator of the scope, not
+      // to an enumeration
+      if (anyEntityOf(f.prior, false)) return err("a variable is redeclared as a function");
       if (isArray(f.ret)) return err("a function cannot return an array");  // [dcl.fct]
       if (!checkTy(f.ret)) return false;
       for (u32 k = 0; k < f.paramsN; k++)

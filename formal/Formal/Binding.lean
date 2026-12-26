@@ -64,9 +64,11 @@ theorem declOf_head (evs : Log) (t : Want) (r : Bool) (f : Found) (h : declOf ev
     rfl
   · simp at h
 
-/-- In a class, the member found is the first of the lookup set. -/
-theorem memberSet_head (m : Member) (ms : List Member) : (memberSet (m :: ms)).head? = some m.id := by
-  simp [memberSet]
+/-- In a class, the member found, the first that [basic.lookup.general]/4 keeps, is the first of the
+lookup set. -/
+theorem memberSet_head (m : Member) (ms : List Member) (h : (keptMembers ms).head? = some m) :
+    (memberSet ms).head? = some m.id := by
+  simp [memberSet, List.head?_map, h]
 
 /-- The syntax tree records the lookup set as the parser's lookup found it. -/
 theorem refOf_decls (f : Found) : (Parse.refOf f).decls = f.decls.map (·.val) := rfl
@@ -175,19 +177,21 @@ theorem run_pure {R V α : Type} (s : R → V) (a : α) : run s (pure a : Query 
 /-- The lookup set a search in one class records starts with the member it found. -/
 def Starts (f : Found) : Prop := f.decls.head? = f.id
 
-theorem readOwnSet_head (s : Read → Log) (x : ClassId) (n : String) (m : Member) (ds : List EventId) (hh : Home)
-    (h : run s (readOwnSet x n) = some (m, ds, hh)) : ds.head? = some m.id := by
+theorem readOwnSet_head (s : Read → Log) (x : ClassId) (n : String) (t : Bool) (m : Member) (ds : List EventId)
+    (hh : Home) (al : List (EventId × Lookup.Kind))
+    (h : run s (readOwnSet x n t) = some (m, ds, hh, al)) : ds.head? = some m.id := by
   unfold readOwnSet at h
   rw [run_bind] at h
   simp only [ask, run] at h
-  generalize membersOf (s (.member x n)) = ms at h
+  generalize wantedMembers (s (.member x n)) t = ms at h
   rw [run_pure] at h
-  cases ms with
-  | nil => simp at h
-  | cons m' rest =>
-    simp only [List.head?_cons, Option.map_some, Option.some.injEq, Prod.mk.injEq] at h
-    obtain ⟨rfl, rfl, -⟩ := h
-    exact memberSet_head _ _
+  cases hk : (keptMembers ms).head? with
+  | none => rw [hk] at h; simp at h
+  | some m' =>
+    rw [hk] at h
+    simp only [Option.map_some, Option.some.injEq, Prod.mk.injEq] at h
+    obtain ⟨rfl, rfl, -, -⟩ := h
+    exact memberSet_head _ _ hk
 
 theorem toList_head {α : Type} (o : Option α) : o.toList.head? = o := by cases o <;> rfl
 
@@ -261,20 +265,20 @@ theorem classifyQ_starts (s : Read → Log) (cx : QCtx) (n : String) (c : ClassI
     (hl : cx.lookup = .member c ∨ cx.lookup = .own c) :
     (run s (classifyQ cx n)).decl.isSome = true → Starts (run s (classifyQ cx n)) := by
   rcases hl with hl | hl
-  · simp only [classifyQ, hl]
+  · simp only [classifyQ, hl, classifyQ.memberQ]
     rw [run_bind, run_bind, run_pure]
     intro _
     apply result_starts
     apply lookupSet_starts
     intro x a ha
     rw [run_bind] at ha
-    cases ho : run s (readOwnSet x n) with
+    cases ho : run s (readOwnSet x n false) with
     | some p =>
-      obtain ⟨m, ds, hh⟩ := p
+      obtain ⟨m, ds, hh, al⟩ := p
       rw [ho] at ha
       simp only [run_pure, Option.some.injEq] at ha
       subst ha
-      exact readOwnSet_head s x n m ds hh ho
+      exact readOwnSet_head s x n false m ds hh al ho
     | none =>
       rw [ho] at ha
       simp only at ha
@@ -287,10 +291,10 @@ theorem classifyQ_starts (s : Read → Log) (cx : QCtx) (n : String) (c : ClassI
     rw [run_bind]
     cases ho : run s (readOwnSet c n) with
     | some p =>
-      obtain ⟨m, ds, hh⟩ := p
+      obtain ⟨m, ds, hh, al⟩ := p
       simp only [run_pure]
       intro _
-      exact readOwnSet_head s c n m ds hh ho
+      exact readOwnSet_head s c n false m ds hh al ho
     | none =>
       simp only
       rw [run_bind]

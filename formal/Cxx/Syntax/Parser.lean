@@ -90,6 +90,28 @@ def scopeEntry (st : State) (n : String) : Option (Option Ty × Bool) :=
   | .type t td => some (some t, td)
   | .nonType | .nspace .. | .nsAlias .. => some (none, false)
 
+/-- The class or enumeration named `n` of the innermost scope that a declaration of another kind of its
+name there hides ([basic.lookup.general]/4), which the innermost lookup reports among the declarations it
+found (`Found.named`); a declaration of the class or enumeration there corresponds to it, and not to the
+variable, data member, function or enumerator ([basic.scope.scope]/4). -/
+def hiddenType (st : State) (n : String) : Option Ty :=
+  let f := classify { st := st, lookup := .innermost } n
+  if f.kind.isType || f.parent then none
+  else f.named.findSome? fun (_, k) => match k with
+    | .type t false => some t
+    | _ => none
+
+/-- Whether the innermost lookup of `n` finds a member of an anonymous union ([class.union.anon]/1), which
+a class or an enumeration of its name corresponds to and potentially conflicts with ([basic.scope.scope]/4:
+"non-static data member other than of an anonymous union", /6). -/
+def anonMemberHere (st : State) (n : String) : Bool :=
+  (classify { st := st, lookup := .innermost } n).decls.any st.anonMembers.contains
+
+/-- [basic.scope.scope]/4, /6: the message for a class or an enumeration and a member of an anonymous union
+of one name in one scope. -/
+def anonConflictMessage (n : String) : String :=
+  s!"a class or an enumeration named '{n}' and a member of an anonymous union of that name inhabit one scope: they correspond and potentially conflict ([basic.scope.scope]/4, /6)"
+
 /-- [basic.scope.scope]/6: a declaration of `n` other than a namespace-definition corresponds to, and
 conflicts with, a namespace-name `n` of the same scope ([namespace.def.general]/2). -/
 def notNamespace (st : State) (n : String) (ts : List Token) : Except Err Unit :=
@@ -100,8 +122,8 @@ def notNamespace (st : State) (n : String) (ts : List Token) : Except Err Unit :
 
 /-- Qualified lookup of `n` in class `cls`: `some t` with the type it names if it is a type member,
 `some none` for another member, `none` for no member. -/
-def qualMember (st : State) (cls : Lookup.ClassId) (n : String) : Option (Option Ty) :=
-  let f := classify { st := st, lookup := .member cls } n
+def qualMember (st : State) (cls : Lookup.ClassId) (n : String) (typeOnly : Bool := false) : Option (Option Ty) :=
+  let f := classify { st := st, lookup := if typeOnly then .memberTypes cls else .member cls } n
   match f.kind with
   | .type t _ => some (some t)
   | .nonType | .nspace .. | .nsAlias .. => some none
@@ -171,9 +193,11 @@ where
     | ts@({ tok := .ident m, .. } :: { tok := .punct "::", .. } :: rest) =>
       match x with
       | .ty (.classT c) =>
-        match qualMember st c m with
+        -- [basic.lookup.qual.general]/1: a name followed by `::` considers only types (and namespaces,
+        -- which no class has as members)
+        match qualMember st c m true with
         | some (some t') =>
-          if st.memberAccessible c m then go (.ty t') rest else fail ts s!"'{m}' is a private or protected member"
+          if st.memberTypeAccessible c m then go (.ty t') rest else fail ts s!"'{m}' is a private or protected member"
         | _ => .ok (x, ts)
       | .ns sc =>
         let f := classify { st := st, lookup := .inNs sc.id .nested } m
@@ -185,17 +209,21 @@ where
     | ts => .ok (x, ts)
 
 /-- A qualified name of a type, `C::...::n` or `N::...::n` ([dcl.type.simple]): the type and the
-tokens after it, and whether it is a typedef-name. -/
-def qualifiedType (st : State) (ts : List Token) : Except Err (Option ((Ty × Bool) × List Token)) := do
+tokens after it, and whether it is a typedef-name. With `elaborated`, the terminal name of an
+elaborated-type-specifier, whose lookup is type-only ([basic.lookup.elab]/2), so it finds a class or an
+enumeration that a declaration of another kind of its name hides ([basic.lookup.general]/4). -/
+def qualifiedType (st : State) (ts : List Token) (elaborated : Bool := false) : Except Err (Option ((Ty × Bool) × List Token)) := do
   match ← nestedName st ts with
   | some (.ty (.classT c), ts'@({ tok := .ident m, .. } :: rest)) =>
-    match (classify { st := st, lookup := .member c } m).kind with
+    match (classify { st := st, lookup := if elaborated then .memberTypes c else .member c } m).kind with
     | .type t td =>
-      if !st.memberAccessible c m then fail ts' s!"'{m}' is a private or protected member"
+      -- the access of the member type found ([class.access.base]/5), hidden or not
+      if !(if elaborated then st.memberTypeAccessible c m else st.memberAccessible c m) then
+        fail ts' s!"'{m}' is a private or protected member"
       else pure (some ((t, td), rest))
     | _ => pure none
   | some (.ns sc, { tok := .ident m, .. } :: rest) =>
-    match (classify { st := st, lookup := .inNs sc.id .all } m).kind with
+    match (classify { st := st, lookup := .inNs sc.id (if elaborated then .types else .all) } m).kind with
     | .type t td => pure (some ((t, td), rest))
     | _ => pure none
   | _ => pure none
@@ -256,9 +284,6 @@ def notUsing (st : State) (n : String) (k : Lookup.Kind) (ts : List Token) : Exc
   let f := classify { st := st, lookup := .innermost } n
   if f.via.any fun (_, k') => kindsConflict k' k == some true then
     fail ts (Lookup.usingConflictMessage n)
-  -- in a class scope the search takes the members of the latest one's kind (`Lookup.memberSet`)
-  else if (match st.innermost.region with | .cls _ | .complete _ => true | _ => false) && f.via.any (·.2.isType != k.isType) then
-    fail ts Lookup.memberUsingMixed
   else pure ()
 
 /-- namespace-alias-definition after `namespace` ([namespace.alias]/1), up to and including `;`, in a
@@ -458,7 +483,9 @@ where
           if f.ambiguous then fail ts' (f.ambiguityMessage m) else
           if f.kind == .none then fail ts' s!"no member named '{m}' is declared in the class before this point ([class.qual]/1)" else
           if f.injected then fail ts' "a member using-declarator naming an injected-class-name is not in the reference yet" else
-          pure ({ f with named := f.decls.map (·, f.kind) }, some c, isBaseOf st cid c)
+          -- every declaration the search found ([namespace.udecl]/1: "class and enumeration declarations
+          -- that would be discarded are merely ignored when checking for ambiguity", [basic.lookup.general]/4)
+          pure (f, some c, isBaseOf st cid c)
         | .ty _ => fail ts' "the nested-name-specifier of a using-declarator names a namespace, a class or an enumeration ([namespace.udecl]/1)"
         : Except Err (Found × Option Lookup.ClassId × Bool))
       -- [namespace.udecl]/14: every declaration named shall be accessible; which are named, /11 leaving out
@@ -477,10 +504,6 @@ where
       let own := prior.decls.map (·, prior.kind)
       -- [namespace.udecl]/8: a declaration named by two using-declarators of the class scope
       if named.any fun (i, _) => prior.via.any (·.1 == i) then fail ts' (Lookup.memberUsingDuplicate m) else
-      -- [class.member.lookup]/3 takes the members of the latest one's kind, a type or not: the reference
-      -- does not yet hold a type and another declaration of one name in a class scope
-      let kinds := (named ++ own ++ prior.via).map (·.2.isType)
-      if kinds.any (· != kinds.headD false) then fail ts' Lookup.memberUsingMixed else
       -- [namespace.udecl]/10, by the kinds (semantic analysis compares the declarations that are neither
       -- types nor namespaces)
       if named.any fun (_, k) => own.any fun (_, k') => kindsConflict k k' == some true then
@@ -607,7 +630,11 @@ def declSpecs (st : State) (ts : List Token) (ks : List String) (c : Bool) (name
   let elabName (ts : List Token) : Except Err (Option ((Ty × Bool) × List Token)) :=
     match ts with
     | { tok := .ident _, .. } :: { tok := .punct "::", .. } :: _
-    | { tok := .punct "::", .. } :: { tok := .ident _, .. } :: _ => qualifiedType st ts
+    | { tok := .punct "::", .. } :: { tok := .ident _, .. } :: _ => do
+      -- [basic.lookup.elab]/2: a qualified terminal name is looked up type-only, and must find a type-name
+      match ← qualifiedType st ts true with
+      | some r => .ok (some r)
+      | none => fail ts "the qualified name of the elaborated-type-specifier names no type: its type-only lookup finds no previously declared type-name ([basic.lookup.elab]/2)"
     | { tok := .ident n, .. } :: rest => do checkFound st ts true; .ok ((typeEntry st n).map (·, rest))
     | _ => .ok none
   match _hts : ts with
@@ -1275,16 +1302,27 @@ def enumSpec (st : State) (enc : Option (Lookup.ClassId × Access × String) := 
   let (st, id) := st.declareEnumKey key.toEnum
   let prior := priorRef st name
   let nameId := if name == "" then none else some st.len
+  -- [basic.scope.scope]/4: the enumeration does not correspond to a variable, a data member, a function or
+  -- an enumerator of its name, which hide it ([basic.lookup.general]/4); it does to an enumeration of its
+  -- name they hide, defined once ([basic.def.odr]/2), and to a member of an anonymous union of its name (/6)
+  let besideOthers : Except Err Unit := do
+    if (match hiddenType st name with | some (.enumT _) => true | _ => false) then
+      fail ts s!"redeclaration of '{name}': an enumeration is defined once in a translation unit ([basic.def.odr]/2)"
+    if anonMemberHere st name then fail ts (anonConflictMessage name)
   let st ← (if name == "" then pure st else match enc with
     | none => do
       notTypedef st name ts
       -- [basic.link]/8, /11: a class of its key is the same entity, a type of another kind
       if st.classHasKey key then fail ts s!"'{name}' is declared as a class in this scope, a type of another kind" else
+      besideOthers
       pure (st.declare name (.type (.enumT id) false))
     | some (cid, acc, cls) => do
       -- [class.mem.general]/25: not named as the class; /8: a member is declared once
       if name == cls && cls != "" then fail ts s!"a member type or enumerator named '{name}' as its class" else
-      if (scopeEntry st name).isSome then fail ts s!"redeclaration of '{name}'" else
+      if (match scopeEntry st name with | some (some _, _) => true | _ => false) then fail ts s!"redeclaration of '{name}'" else
+      -- [basic.link]/8, /11: a member class of its key, hidden by a member of its name
+      if st.classHasKey key then fail ts s!"'{name}' is declared as a class in this scope, a type of another kind" else
+      besideOthers
       notUsing st name (.type (.enumT id) false) ts
       pure (st.declareMember cid acc name (.type (.enumT id) false)) : Except Err State)
   -- [dcl.enum]/5, /6: one whose underlying type is fixed, given or scoped, is complete here
@@ -1329,6 +1367,26 @@ def keyedClass (st : State) (k : Lookup.ClassKey) (id : Lookup.ClassId) (ts : Li
   let (st', id') := st.declareClassKey k
   if id' == id then pure (id, st')
   else fail ts s!"internal: lookup finds class {id.val} where the key {k.print} gives class {id'.val}"
+
+/-- The class a declaration of a class named `n` in the innermost scope redeclares, `none` for a new one
+([class.pre]/1, [dcl.type.elab]/2, [basic.scope.scope]/4): the class of that name declared there, also when a
+variable, a data member, a function or an enumerator of its name hides it ([basic.lookup.general]/4,
+`hiddenType`), whose class-key agrees with it in kind ([dcl.type.elab]/7). A typedef-name ([dcl.typedef]/3)
+and a member of an anonymous union of the name ([basic.scope.scope]/4, /6) conflict with it; an enumeration
+of its key is [basic.link]/11's, checked before. -/
+def classRedeclared (st : State) (n : String) (isUnion : Bool) (ts : List Token) : Except Err (Option Lookup.ClassId) :=
+  let agree (id : Lookup.ClassId) : Except Err (Option Lookup.ClassId) :=
+    if isUnion != st.isUnion id then fail ts "the class-key does not agree with the class"   -- [dcl.type.elab]/7
+    else pure (some id)
+  match scopeEntry st n with
+  | some (some (.classT id), false) => agree id
+  | none => pure none
+  | some (_, true) => fail ts s!"'{n}' is a typedef-name"   -- [dcl.typedef]/3
+  | some (none, _) =>
+    match hiddenType st n with
+    | some (.classT id) => agree id
+    | _ => if anonMemberHere st n then fail ts (anonConflictMessage n) else pure none
+  | some (some _, false) => fail ts s!"'{n}' is declared as an enumeration in this scope, a type of another kind"
 
 /-- Whether the tokens begin a class-specifier or a declaration `class-key identifier ;`
 rather than a use of a class name ([class.pre]/1, [dcl.type.elab]/2). The class-head-name may
@@ -1548,13 +1606,15 @@ structure MemberAcc where
   inherits : List InheritCtors := []
   assignUsings : List AssignUsing := []
 
-/-- A member named `n`: [class.mem.general]/8, a member is not declared twice; one that would
-hide a member type of the same name ([basic.scope.hiding]/2) is not accepted yet. -/
-def freshMember (st : State) (n : String) (ts : List Token) : Except Err Unit := do
+/-- A member named `n` that is not a type: [class.mem.general]/8, a member is not declared twice, and a
+typedef-name of its name conflicts with it ([basic.scope.scope]/4, /6). A member class or enumeration of its
+name does not correspond to a data member or a member function, which hides it ([basic.scope.scope]/4,
+[basic.lookup.general]/4), but does to a member of an anonymous union (`anon`). -/
+def freshMember (st : State) (n : String) (ts : List Token) (anon : Bool := false) : Except Err Unit := do
   notUsing st n .nonType ts
   match scopeEntry st n with
   | some (some _, true) => fail ts s!"redeclaration of '{n}'"
-  | some (some _, false) => fail ts s!"a member with the name of a member type ('{n}') is not in the reference yet"
+  | some (some _, false) => if anon then fail ts (anonConflictMessage n) else pure ()
   | _ => pure ()
 
 /-- member-declarator-list after the decl-specifier-seq, up to and including `;`
@@ -1794,18 +1854,15 @@ def memberSpec (st : State) (cls : String) (cid : Lookup.ClassId) (fuel : Nat) (
           notClassName n
           -- [basic.link]/8, /11: a member enumeration of its name is the same entity
           if st.enumHasKey (.member cid n) then fail ts s!"'{n}' is declared as an enumeration in this scope, a type of another kind" else
-          match scopeEntry st n with
-          | some (some (.classT id), false) =>
-            if isKw "union" ts != st.isUnion id then fail ts "the class-key does not agree with the class"   -- [dcl.type.elab]/7
-            else do
-              let (_, st) ← keyedClass st (.member cid n) id ts
-              memberSpec st cls cid fuel acc out rest
+          match ← classRedeclared st n (isKw "union" ts) ts with
+          | some id => do
+            let (_, st) ← keyedClass st (.member cid n) id ts
+            memberSpec st cls cid fuel acc out rest
           | none => do
             let (st, id) := st.declareClassKey (.member cid n)
             notUsing st n (.type (.classT id) false) ts
             memberSpec ((st.declareClass id n (isKw "union" ts) (some cid)).declareMember cid acc n (.type (.classT id) false))
               cls cid fuel acc out rest
-          | some _ => fail ts s!"a class with the name of another declaration in its scope ('{n}') is not in the reference yet"
         | _ => fail ts "expected a class declaration"
       else if startsClassDef ts then do
         -- a nested class defined in the class ([class.nest]), optionally declaring members of it
@@ -1819,9 +1876,10 @@ def memberSpec (st : State) (cls : String) (cid : Lookup.ClassId) (fuel : Nat) (
             -- an anonymous union member: its members are named in the class scope, with the
             -- access of its member-declaration ([class.union.anon]/1)
             let names ← anonUnionOk d ts
-            names.forM fun n => do notClassName n; freshMember st n ts
+            names.forM fun n => do notClassName n; freshMember st n ts true
             let ids := (List.range names.length).map (st.len + ·)
             let st := names.foldl (fun st n => st.declareMember cid acc n .nonType) st
+            let st := { st with anonMembers := ids.map (⟨·⟩) ++ st.anonMembers }
             let m : MemberDecl := { name := "", const := false, ty := .classT d.id, access := acc, line := lineOf ts, anon := true,
                                     anonIds := ids }
             memberSpec st cls cid fuel acc { out with data := (m, none) :: out.data } (ts.drop 1)
@@ -1836,8 +1894,10 @@ def memberSpec (st : State) (cls : String) (cid : Lookup.ClassId) (fuel : Nat) (
         let ((d, st), ts) ← enumSpec st (some (cid, acc, cls)) ts
         let ns := enumNames.enumeratorNames d
         ns.forM fun (n, _) => notClassName n
+        -- [basic.scope.scope]/4, /6: an enumerator and a typedef-name of its name conflict; a member class or
+        -- enumeration of its name, its own enumeration's included ([dcl.enum]/2), does not correspond to it
         ns.forM fun (n, _) => match scopeEntry st n with
-          | some (some _, _) => fail ts s!"an enumerator with the name of a member type ('{n}') is not in the reference yet"
+          | some (_, true) => fail ts s!"'{n}' is declared as a typedef-name in this scope"
           | _ => pure ()
         (enumNames.enumeratorNames d).forM fun (n, _) => notUsing st n .nonType ts
         let (d, st) := declareEnumerators st d (some (cid, acc))
@@ -2002,10 +2062,8 @@ def classSpec (st : State) (enc : Option (Lookup.ClassId × Access)) (fuel : Nat
       notNamespace st name ts
       -- [basic.link]/8, /11: an enumeration of its key is the same entity, a type of another kind
       if st.enumHasKey key.toEnum then fail ts s!"'{name}' is declared as an enumeration in this scope, a type of another kind" else
-      match scopeEntry st name with
-      | some (some (.classT id), false) =>
-        if isUnion != st.isUnion id then fail ts "the class-key does not agree with the class"   -- [dcl.type.elab]/7
-        else keyedClass st key id ts
+      match ← classRedeclared st name isUnion ts with
+      | some id => keyedClass st key id ts
       | none => do
         let (st, id) := st.declareClassKey key
         notUsing st name (.type (.classT id) false) ts
@@ -2013,8 +2071,6 @@ def classSpec (st : State) (enc : Option (Lookup.ClassId × Access)) (fuel : Nat
         pure (id, match enc with
           | some (cid, acc) => st.declareMember cid acc name (.type (.classT id) false)
           | none => st.declare name (.type (.classT id) false))
-      | some (_, true) => fail ts s!"'{name}' is a typedef-name"   -- [dcl.typedef]/3
-      | some _ => fail ts s!"a class with the name of another declaration in its scope ('{name}') is not in the reference yet"
     : Except Err (Lookup.ClassId × State))
   let st := st.declareClass id name isUnion (enc.map (·.1))
   -- the scope of the members: of the class, inside that of the class it is a member of
@@ -2068,20 +2124,15 @@ def classFwd (st : State) : P ((String × Lookup.ClassId) × State) := fun ts =>
     notNamespace st n ts
     -- [basic.link]/8, /11: an enumeration of its key is the same entity, a type of another kind
     if st.enumHasKey (st.keyHere n).toEnum then fail ts s!"'{n}' is declared as an enumeration in this scope, a type of another kind" else
-    match scopeEntry st n with
-    | some (some (.classT id), false) =>
-      -- [dcl.type.elab]/7: the class-key agrees in kind with the class
-      if union != st.isUnion id then fail ts "the class-key does not agree with the class"
-      else do
-        let (_, st) ← keyedClass st (st.keyHere n) id ts
-        .ok (((n, id), st), rest)
+    match ← classRedeclared st n union ts with
+    | some id => do
+      let (_, st) ← keyedClass st (st.keyHere n) id ts
+      .ok (((n, id), st), rest)
     | none => do
       -- [dcl.type.elab]/2: it declares the class in the scope it inhabits
       let (st, id) := st.declareClassKey (st.keyHere n)
       notUsing st n (.type (.classT id) false) ts
       .ok (((n, id), (st.declareClass id n union).declare n (.type (.classT id) false)), rest)
-    | some (_, true) => fail ts s!"'{n}' is a typedef-name"   -- [dcl.typedef]/3
-    | some _ => fail ts s!"a class with the name of another declaration in its scope ('{n}') is not in the reference yet"
   | _ => fail ts "expected a class declaration"
 
 /-- init-declarator-list ending in `;` ([dcl.pre]). `first` is an already parsed declarator. Each
@@ -2355,10 +2406,15 @@ def simple (st : State) (fuel : Nat) : P (Stmt × State) := fun ts =>
             let names ← anonUnionOk d ts
             names.forM fun n => do
               notTypedef st n ts
-              if (scopeEntry st n).isSome then fail ts s!"redeclaration of '{n}'"
-            let v : VarDecl := { name := "", const := false, ty := .classT d.id, init := none, anon := true,
-                                 anonIds := (List.range names.length).map (st.len + ·) }
-            pure ((.seq [.classS line d, .decl line [v]], declareAll st (names.map (·, .nonType))), ts.drop 1)
+              match scopeEntry st n with
+              -- [basic.scope.scope]/4, /6: a class or an enumeration of its name corresponds to it
+              | some (some _, false) => fail ts (anonConflictMessage n)
+              | some _ => fail ts s!"redeclaration of '{n}'"
+              | none => pure ()
+            let ids := (List.range names.length).map (st.len + ·)
+            let v : VarDecl := { name := "", const := false, ty := .classT d.id, init := none, anon := true, anonIds := ids }
+            let st := declareAll st (names.map (·, .nonType))
+            pure ((.seq [.classS line d, .decl line [v]], { st with anonMembers := ids.map (⟨·⟩) ++ st.anonMembers }), ts.drop 1)
           else fail ts "a declaration of an unnamed class that declares nothing"
         else if isPunct ";" ts then pure ((.classS line d, st), ts.drop 1)
         else do

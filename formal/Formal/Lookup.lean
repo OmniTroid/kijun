@@ -27,7 +27,13 @@ MODEL.md 2.1 and 5).
   `declsOf_origin`, `declsOf_using`: a search finds the scope's declarations and the ones its
   using-declarators name, each in place of the using-declarator ([basic.lookup.general]/3);
   `declsOf_not_using`, `namesDecls_add`: replacement is idempotent, no declaration a search finds being a
-  using-declarator when those of the log name declarations that are not; `declareUsing_extends`. -/
+  using-declarator when those of the log name declarations that are not; `declareUsing_extends`.
+- (S31) `keptMembers_same`, `memberSet_same`, `homeOf_same`: when the members of a name in a class are all
+  types or all non-types, [basic.lookup.general]/4 in the class search discards none, so the lookup set and its
+  home are S30's (`memberSetS30`, `homeOfS30`, the members of the latest one's kind): every program without a
+  type and a non-type of one name in a class scope keeps its lookup sets; `inScope_class_same`: and the
+  innermost lookup there finds what it found before. The reuse theorem (`classify_reuse`) is unchanged: S31
+  adds no event and no read, the reads `names` and `member` answering the same events. -/
 namespace LookupProps
 open Cxx Cxx.Lookup Cxx.Query
 
@@ -671,5 +677,75 @@ theorem namesDecls_add (st : State) (s : ScopeId) (n : String) (k : Lookup.Kind)
       rw [← hqt] at h1
       exact absurd h1 (Nat.lt_irrefl _)
     · exact hl p hp s1 n1 k1 t1 he q hq hqt
+
+/-! ### A class or an enumeration beside other declarations of its name (S31) -/
+
+/-- S30's lookup set in a class scope: the members of the name of the latest one's kind. -/
+def memberSetS30 (ms : List Member) : List EventId :=
+  match ms with
+  | m :: _ => (ms.filter (·.kind.isType == m.kind.isType)).map (·.id)
+  | [] => []
+
+/-- S30's home: the declarations of the latest one's kind a using-declarator gives. -/
+def homeOfS30 (x : ClassId) (ms : List Member) : Home :=
+  match ms with
+  | m :: _ => (x, (ms.filter (·.kind.isType == m.kind.isType)).filterMap fun m => if m.viaUsing then some (m.id, m.access) else none)
+  | [] => (x, [])
+
+/-- The members of a name are of one kind, all types or all non-types. -/
+def OneKind (ms : List Member) : Prop := ∀ a ∈ ms, ∀ b ∈ ms, a.kind.isType = b.kind.isType
+
+/-- With members of one kind, [basic.lookup.general]/4 discards none. -/
+theorem keptMembers_same (ms : List Member) (h : OneKind ms) : keptMembers ms = ms := by
+  unfold keptMembers
+  split
+  · rename_i hn
+    obtain ⟨a, ha, hat⟩ := List.any_eq_true.mp hn
+    rw [List.filter_eq_self]
+    intro b hb
+    have := h a ha b hb
+    simp only [Bool.not_eq_true'] at hat ⊢
+    rw [← this]; exact hat
+  · rfl
+
+/-- And a filter by the kind of a member keeps all of them. -/
+theorem filter_kind_self (ms : List Member) (m : Member) (hm : m ∈ ms) (h : OneKind ms) :
+    ms.filter (·.kind.isType == m.kind.isType) = ms := by
+  rw [List.filter_eq_self]
+  intro b hb
+  simp [h b hb m hm]
+
+/-- So the lookup set is S30's. -/
+theorem memberSet_same (ms : List Member) (h : OneKind ms) : memberSet ms = memberSetS30 ms := by
+  unfold memberSet memberSetS30
+  rw [keptMembers_same ms h]
+  cases ms with
+  | nil => rfl
+  | cons m rest => simp only; rw [filter_kind_self _ m (List.mem_cons_self ..) h]
+
+/-- And so is its home. -/
+theorem homeOf_same (x : ClassId) (ms : List Member) (h : OneKind ms) : homeOf x ms = homeOfS30 x ms := by
+  unfold homeOf homeOfS30
+  rw [keptMembers_same ms h]
+  cases ms with
+  | nil => rfl
+  | cons m rest => simp only; rw [filter_kind_self _ m (List.mem_cons_self ..) h]
+
+
+/-- (S31) The innermost lookup in a class scope where the class's own members of the name are of one kind
+(no class or enumeration hidden there) finds what S30's did: the latest of them, the lookup set and home of
+its kind ([basic.scope.scope]/4); the hidden declarations it also reports (`Found.named`) are new. -/
+theorem inScope_class_same (s : Read → Log) (sc : Scope) (c : ClassId) (n : String) (hr : sc.region = .cls c)
+    (hd : declOf (s (.names sc.id n)) .all false = none)
+    (h : OneKind ((membersOf (s (.member c n))).filter (!·.viaUsing))) :
+    ((run s (inScope sc n)).1.map fun f => (f.kind, f.id, f.decls, f.homes)) =
+      (((membersOf (s (.member c n))).filter (!·.viaUsing)).head?.map fun m =>
+        (m.kind, some m.id, memberSetS30 ((membersOf (s (.member c n))).filter (!·.viaUsing)),
+         [homeOfS30 c ((membersOf (s (.member c n))).filter (!·.viaUsing))])) := by
+  unfold inScope
+  simp only [run_bind, ask, run, hd, hr, run_pure]
+  generalize (membersOf (s (.member c n))).filter (!·.viaUsing) = own at h ⊢
+  rw [keptMembers_same own h, memberSet_same own h, homeOf_same c own h]
+  cases own <;> rfl
 
 end LookupProps
