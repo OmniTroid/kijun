@@ -683,6 +683,16 @@ def catalogue : List Entry := [
     standard := "When an exception terminates an aggregate initialization, the destructor is invoked for each member whose initialization completed: for a member of a class with a user-provided destructor, that destructor, which then destroys the member's own members."
     behavior := "GCC destroys such a member's members without invoking its destructor."
     switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "qualified-definition-block-declaration", kind := .nonconforming, rules := ["[dcl.meaning.general]/3", "[basic.scope.scope]/7"]
+    standard := "A definition whose declarator-id is a qualified-id that nominates a namespace corresponds to declarations nominable in it, which precede it and do not inhabit a block scope: a function declared only at block scope belongs to the namespace, but the definition is ill-formed (the example of [dcl.meaning.general]/3: `r` cannot be declared by qualified-id)."
+    behavior := "Clang and GCC accept the definition by a qualified name of a function of a namespace declared only at block scope."
+    switch := none
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "c-linkage-global-variable", kind := .nonconforming, rules := ["[dcl.link]/7"]
+    standard := "A declaration of a function with C language linkage and a declaration of a variable that belongs to the global scope, of one name, declare the same entity, whatever namespace the function's declaration is in; a function and a variable cannot be one entity, so the program is ill-formed (the example of [dcl.link]/7: `A::x`)."
+    behavior := "GCC accepts a function with C language linkage declared in a namespace with the name of a variable of the global scope, in either order."
+    switch := none
     clang := .lacks probed, gcc := .has probed, msvc := .unknown }
 ]
 
