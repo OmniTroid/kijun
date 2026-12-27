@@ -158,6 +158,8 @@ struct MemberDecl {
   // A static data member ([class.static.data]), and declared `inline`. Its initializer is
   // parsed where it appears: it is not a complete-class context ([class.mem.general]/10).
   bool isStatic = false, isInline = false;
+  // Declared `constexpr` ([dcl.constexpr]/1): a static data member, implicitly inline.
+  bool isConstexpr = false;
   // Its position among the class's data members, static ones and unnamed bit-fields included,
   // in declaration order.
   u32 order = 0;
@@ -326,6 +328,10 @@ struct VarDecl {
   // dynamically initialized the first time control passes through its declaration ([stmt.dcl]/3); one of
   // namespace scope has internal linkage ([basic.link]/3), which nothing in the subset observes.
   bool isStatic = false;
+  // Declared `constexpr` ([dcl.constexpr]/1, /6): the object is const, which `c` and `ty` already say (the
+  // parser makes a non-reference object const as if `const` were spelled, constexprObj); declared
+  // `inline` ([dcl.inline]/2), an inline variable at namespace scope. VarDecl.constexpr and .inline in Ast.lean.
+  bool isConstexpr = false, isInline = false;
 };
 // mem-initializer, [class.base.init]/1: the mem-initializer-id, and its expression-list
 // (`paren`) or braced-init-list, as a list in `init` (an id in `inits`).
@@ -406,6 +412,9 @@ struct FunDef {
   // Declared `static` at namespace scope ([dcl.stc]/4): its name has internal linkage ([basic.link]/3),
   // as every declaration of the function gives it ([dcl.stc]/6).
   bool isStatic = false;
+  // Declared `inline` ([dcl.inline]/2): an inline function, which a definition before its first inline
+  // declaration makes ill-formed (/4).
+  bool isInline = false;
 };
 
 // A using-declarator at namespace or block scope ([namespace.udecl]): its terminal name, the events

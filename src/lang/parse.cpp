@@ -21,6 +21,18 @@ const u32 kDepthLimit = 4000;  // policy: nesting limit
 const char* const kLaterSpecifiers[] = {"volatile", "static",   "extern",   "inline",    "constexpr", "auto",
                                         "register", "thread_local", "decltype", "typename", "consteval",
                                         "constinit", "mutable", "virtual", "friend", "alignas"};
+// [dcl.constexpr]/1, [dcl.inline]/1: the messages for `constexpr` on a declaration that is neither the definition
+// of a variable nor the declaration of a function, for `inline` on one of neither a function nor a variable, and
+// on a block scope declaration, and the stop for a constexpr function (constexprNotVariable, inlineNotVariable,
+// inlineInBlock and constexprFunction in Parser.lean).
+const char* const kConstexprNotVariable =
+    "'constexpr' applies only to the definition of a variable or the declaration of a function ([dcl.constexpr]/1)";
+const char* const kInlineNotVariable = "'inline' applies only to the declaration of a function or a variable ([dcl.inline]/1)";
+const char* const kInlineInBlock = "'inline' on a block scope declaration ([dcl.inline]/1)";
+const char* const kConstexprFunction = "a constexpr function is not in the reference yet";
+const char* const kConstexprTwice =
+    "at most one of 'constexpr', 'consteval' and 'constinit' in a decl-specifier-seq ([dcl.spec.general]/2)";
+const char* const kConstexprMember = "'constexpr' on a non-static data member, which is not a variable ([dcl.constexpr]/1)";
 // [dcl.stc]/1: the message for `static` in a simple-declaration without init-declarators that is not an
 // anonymous union (staticNoDeclarator in Parser.lean).
 const char* const kStaticNoDeclarator =
@@ -1196,6 +1208,124 @@ struct Parser {
     }
     pos--;
     unrotateStatic(q);
+    return true;
+  }
+  // How many of the leading keywords from `pos` that takeSpecs reads past are `kw` (`constexpr` or `inline`).
+  u32 specCount(const char* kw) const {
+    u32 n = 0;
+    for (u32 q = pos; q < ts.n; q++) {
+      if (isKw("constexpr", q) || isKw("inline", q)) {
+        n += isKw(kw, q);
+        continue;
+      }
+      if (!isKw("static", q) && !staticScanKw(q)) break;
+    }
+    return n;
+  }
+  // specChecks in Parser.lean ([dcl.spec.general]/2, [dcl.constexpr]/1, [dcl.inline]/1, [basic.def]/2), on the
+  // tokens from `pos`, after the `constexpr` and `inline` specifiers takeSpecsDecl took.
+  bool specChecks(u32 cx, u32 inl) {
+    if (cx > 1) return fail(kConstexprTwice);
+    if (inl > 1) return fail("at most one 'inline' in a decl-specifier-seq ([dcl.spec.general]/2)");
+    bool td = false, ext = false;
+    for (u32 q = pos; q < ts.n && (isKw("static", q) || staticScanKw(q)); q++) {
+      td |= isKw("typedef", q);
+      ext |= isKw("extern", q);
+    }
+    if (td) return fail(cx > 0 ? kConstexprNotVariable : kInlineNotVariable);
+    if (cx > 0 && ext) {
+      // whether the declaration has an initializer: a `=` or a `{` before its `;`, outside parentheses
+      bool init = false;
+      u32 d = 0;
+      for (u32 q = pos; q < ts.n; q++) {
+        if (isPunct("(", q)) d++;
+        else if (isPunct(")", q)) d = d > 0 ? d - 1 : 0;
+        else if (d == 0 && (isPunct("=", q) || isPunct("{", q))) { init = true; break; }
+        else if (d == 0 && isPunct(";", q)) break;
+      }
+      if (!init)
+        return fail("'constexpr' on a declaration with 'extern' and no initializer, which is not a definition ([dcl.constexpr]/1, [basic.def]/2)");
+    }
+    return true;
+  }
+  // takeSpecs and leadingSpecs in Parser.lean ([dcl.constexpr]/1, [dcl.inline]/1): the `constexpr` and `inline`
+  // specifiers among the leading keywords from `pos`, all of specScan (`static` and staticScan): moved before
+  // `pos`, and `pos` past them, when what follows starts a type or (`qualified`) a qualified name; otherwise they
+  // stay where they were. False on a failed check.
+  bool takeSpecsDecl(bool qualified, bool& cx, bool& inl) {
+    cx = inl = false;
+    Vec<u32> qs;
+    u32 ncx = 0, ninl = 0;
+    for (u32 q = pos; q < ts.n; q++) {
+      if (isKw("constexpr", q) || isKw("inline", q)) {
+        qs.push(q);
+        if (isKw("constexpr", q)) ncx++;
+        else ninl++;
+        continue;
+      }
+      if (!isKw("static", q) && !staticScanKw(q)) break;
+    }
+    if (qs.n == 0) {
+      free(qs.p);
+      return true;
+    }
+    for (u32 i = 0; i < qs.n; i++) {
+      rotateStatic(qs[i]);
+      pos++;
+    }
+    if (!specChecks(ncx, ninl)) {
+      free(qs.p);
+      return false;
+    }
+    if (startsType(pos) || (qualified && ((isIdent(pos) && isPunct("::", pos + 1)) || isPunct("::")))) {
+      cx = ncx > 0;
+      inl = ninl > 0;
+    } else {
+      for (u32 i = qs.n; i > 0; i--) {
+        pos--;
+        unrotateStatic(qs[i - 1]);
+      }
+    }
+    free(qs.p);
+    return true;
+  }
+  // constexprObj and withSpecs in Parser.lean ([dcl.constexpr]/6): the declared variables from `from` with the
+  // leading specifiers of their declaration; a constexpr object const as if `const` qualified it at its top level,
+  // an array's const in its elements ([basic.type.qualifier]/3), a reference not.
+  void withSpecs(u32 from, u32 n, bool stat, bool cx, bool inl) {
+    for (u32 i = 0; i < n; i++) {
+      VarDecl& d = ast.decls[from + i];
+      d.isStatic = stat;
+      d.isInline = inl;
+      if (!cx) continue;
+      d.isConstexpr = true;
+      if (types[d.ty].kind == TyKind::Ref) continue;
+      if (types[d.ty].kind == TyKind::Array) d.ty = constOver(d.ty);
+      else d.c = true;
+    }
+  }
+  // typedefScan and typedefFirst in Parser.lean ([dcl.spec.general]/1): a `typedef` after other leading
+  // decl-specifiers, among keywords of staticScan, class-keys, `enum`, identifiers and `::`, moved to `pos`.
+  void typedefFirst() {
+    for (u32 q = pos; q < ts.n; q++) {
+      if (isKw("typedef", q)) {
+        if (q > pos) rotateStatic(q);
+        return;
+      }
+      bool scan = staticScanKw(q) || isKw("struct", q) || isKw("class", q) || isKw("union", q) || isKw("enum", q) ||
+                  isIdent(q) || isPunct("::", q);
+      if (!scan) return;
+    }
+  }
+  // definedSpecChecks in Parser.lean ([dcl.constexpr]/1, [dcl.inline]/1): a declaration with `constexpr` (`cx`) or
+  // `inline` (`inl`) whose decl-specifier-seq defines a class or an enumeration, at `pos` after the specifier.
+  bool definedSpecChecks(bool cx, bool inl, bool anon, bool td) {
+    if (!cx && !inl) return true;
+    if (td || isKw("typedef")) return fail(cx ? kConstexprNotVariable : kInlineNotVariable);
+    if (isPunct(";")) {
+      if (anon) return fail("'constexpr' or 'inline' on an anonymous union is not in the reference yet");
+      return fail(cx ? kConstexprNotVariable : kInlineNotVariable);
+    }
     return true;
   }
   bool startsType(u32 at) {
@@ -3011,7 +3141,8 @@ struct Parser {
   // member-declarator-list after the decl-specifier-seq, up to and including `;`
   // ([class.mem.general]). Each member's name is declared in the class scope of `cid`.
   bool memberDeclarators(ClassId cid, bool c, TypeId b, Access acc, bool st, bool inl, Vec<MemberDecl>& out,
-                         Vec<MethodDef>& meths, Vec<u32>& bodies, Vec<u32>& inits, u32 npos, bool virt = false) {
+                         Vec<MethodDef>& meths, Vec<u32>& bodies, Vec<u32>& inits, u32 npos, bool virt = false,
+                         bool cx = false) {
     for (bool first = true;; first = false) {
       u32 ln = line();
       Str name;
@@ -3027,6 +3158,7 @@ struct Parser {
         if (isPunct(":")) {
           if (virt) return fail("'virtual' in the declaration of a data member");   // [dcl.fct.spec]/1
           if (st) return fail("a bit-field shall not be a static member");   // [class.bit]/1
+          if (cx) return fail(kConstexprMember);
           pos++;
           MemberDecl m{Str("", 0), uc, ut, acc, ln, NONE, false};
           if (!conditional(m.width)) return false;
@@ -3044,6 +3176,7 @@ struct Parser {
       if (!freshMember(name)) return false;
       if (isPunct("(")) {
         // a member function, [class.mfct]
+        if (cx) return fail(kConstexprFunction);
         if (unknown) return fail("a function cannot return an array");   // [dcl.fct]/11
         if (virt && name == Str("operator=")) return fail("a virtual assignment operator is not in the reference yet");
         pos++;
@@ -3095,15 +3228,27 @@ struct Parser {
         if (isPunct(":") && st) return fail("a bit-field shall not be a static member");   // [class.bit]/1
         // [dcl.inline]/5: `inline` on a variable that is not a static data member here
         if (inl && !st) return fail("an inline non-static data member");
+        // [dcl.constexpr]/1: a non-static data member is not a variable ([basic.pre]/7)
+        if (cx && !st) return fail(kConstexprMember);
         if (st) {
           // a static data member: its initializer is not a complete-class context
           // ([class.mem.general]/10), so it is parsed here, after the name ([basic.scope.pdecl]/1)
           u32 mid = lk.next();
           declareMember(cid, acc, name, false, 0);
-          MemberDecl m{name, dc, t, acc, ln, NONE, isPunct("{")};
+          // [dcl.constexpr]/1: one declared `constexpr` is implicitly inline; /6: the object is const
+          bool mc = dc;
+          TypeId mt = t;
+          if (cx && types[t].kind == TyKind::Array) {
+            mc = false;
+            mt = constOver(t);
+          } else if (cx && types[t].kind != TyKind::Ref) {
+            mc = true;
+          }
+          MemberDecl m{name, mc, mt, acc, ln, NONE, isPunct("{")};
           m.id = mid;
           m.isStatic = true;
-          m.isInline = inl;
+          m.isInline = inl || cx;
+          m.isConstexpr = cx;
           if (isPunct("=")) {
             pos++;
             if (!initClause(m.init, 1000000)) return false;
@@ -3172,6 +3317,7 @@ struct Parser {
       }
       // [dcl.typedef]/4: a typedef declaration whose decl-specifier-seq defines a class or an enumeration
       bool td, lc;
+      typedefFirst();
       leading(td, lc);
       if (!td && (isKw("typedef") || isAliasDecl())) {
         // a member typedef or alias-declaration ([class.mem.general]/5)
@@ -3396,13 +3542,13 @@ struct Parser {
         bodies.push(start);
         continue;
       }
-      static const char* const later[] = {"friend", "mutable", "constexpr"};
+      static const char* const later[] = {"friend", "mutable"};
       for (const char* k : later)
         if (isKw(k)) return fail("this member declaration is not in the reference yet");
-      // `static` ([class.static]), `inline` ([dcl.inline]) and `virtual` ([dcl.fct.spec]) before the
-      // type specifiers
-      bool st = false, inl = false;
-      for (u32 i = 0; i < 4; i++) {
+      // `static` ([class.static]), `inline` ([dcl.inline]), `constexpr` ([dcl.constexpr]) and `virtual`
+      // ([dcl.fct.spec]) before the type specifiers
+      bool st = false, inl = false, cx = false;
+      for (u32 i = 0; i < 5; i++) {
         if (isKw("static")) {
           if (st) return fail("duplicate 'static'");   // [dcl.spec.general]/2
           st = true;
@@ -3410,6 +3556,10 @@ struct Parser {
         } else if (isKw("inline")) {
           if (inl) return fail("duplicate 'inline'");
           inl = true;
+          pos++;
+        } else if (isKw("constexpr")) {
+          if (cx) return fail(kConstexprTwice);
+          cx = true;
           pos++;
         } else if (isKw("virtual")) {
           if (virt) return fail("duplicate 'virtual'");   // [dcl.fct.spec]/1
@@ -3419,6 +3569,8 @@ struct Parser {
       }
       // [dcl.fct.spec]/2: `virtual` only on a non-static member function
       if (st && virt) return fail("a static member function cannot be virtual");
+      // [dcl.constexpr]/1: a member declaration with `constexpr` declares a static data member or a member function
+      if (cx && (isKw("typedef") || isKw("using"))) return fail(kConstexprNotVariable);
       // [class.union.anon]/2: an anonymous union at class scope has no storage-class-specifier
       if (st && isKw("union") && isPunct("{", pos + 1)) {
         u32 q = pos + 1, depth = 0;
@@ -3429,7 +3581,10 @@ struct Parser {
         if (q < ts.n && isPunct(";", q + 1))
           return fail("an anonymous union declaration at class scope has a storage-class-specifier ([class.union.anon]/2)");
       }
-      if ((st || inl) && (startsClassDef() || startsEnumDef() || isPunct("~") ||
+      if (cx && (isPunct("~") ||
+                 (cls.n > 0 && pos + 1 < ts.n && ts[pos].kind == TokKind::Ident && ts[pos].text == cls && isPunct("(", pos + 1))))
+        return fail("a constexpr constructor or destructor is not in the reference yet");
+      if ((st || inl || cx) && (startsClassDef() || startsEnumDef() || isPunct("~") ||
                           (cls.n > 0 && pos + 1 < ts.n && ts[pos].kind == TokKind::Ident && ts[pos].text == cls && isPunct("(", pos + 1))))
         return fail("'static' or 'inline' here is not in the reference yet");
       bool c;
@@ -3438,7 +3593,7 @@ struct Parser {
       // [class.mem.general]/17: the member-declarator-list is omitted only after a
       // class-specifier or an enum-specifier
       if (isPunct(";")) return fail("a member declaration that declares nothing");
-      if (!memberDeclarators(cid, c, b, acc, st, inl, out, meths, bodies, inits, nested.n, virt)) return false;
+      if (!memberDeclarators(cid, c, b, acc, st, inl, out, meths, bodies, inits, nested.n, virt, cx)) return false;
     }
   }
 
@@ -3739,6 +3894,11 @@ struct Parser {
     u32 ln = line();
     // [dcl.stc]/4: `static` among the leading decl-specifiers of a declaration of a block variable or an
     // anonymous union ([class.union.anon]/2); before anything that starts no type it stays and stops
+    // [dcl.constexpr]/1, [dcl.inline]/1: `constexpr` and `inline` among the leading decl-specifiers; `inline` on
+    // no block scope declaration
+    bool cx, inl;
+    if (!takeSpecsDecl(false, cx, inl)) return false;
+    if (inl) return fail(kInlineInBlock);
     bool stat;
     if (!takeStaticDecl(false, stat)) return false;
     u32 start = pos;
@@ -3770,6 +3930,7 @@ struct Parser {
     }
     // [dcl.typedef]/4: a typedef declaration whose decl-specifier-seq defines a class or an enumeration
     bool td, lc;
+    typedefFirst();
     leading(td, lc);
     if (!td && (isKw("typedef") || isKw("using"))) {
       // a type alias ([dcl.typedef])
@@ -3780,6 +3941,7 @@ struct Parser {
     if (startsClassDef() || (td && startsUnnamedBase(pos))) {
       if (isClassFwd()) {
         if (stat) return fail(kStaticNoDeclarator);
+        if (cx) return fail(kConstexprNotVariable);
         Str name;
         ClassId id;
         if (!classFwd(name, id)) return false;
@@ -3797,6 +3959,7 @@ struct Parser {
       ast.stmts[cs].e = d;
       bool c;
       if (!trailingConst(lc, c)) return false;
+      if (!definedSpecChecks(cx, false, ast.classes[d].isUnion && ast.classes[d].name.n == 0, td)) return false;
       if (td || isKw("typedef")) {
         bool h;
         Str n;
@@ -3841,7 +4004,7 @@ struct Parser {
       }
       u32 from, n;
       if (!initDeclarators(c, types.classT(ast.classes[d].id), false, Str(), false, 0, false, from, n)) return false;
-      for (u32 i = 0; i < n; i++) ast.decls[from + i].isStatic = stat;
+      withSpecs(from, n, stat, cx, false);
       u32 ds = mkStmt(SKind::Decl, ln);
       ast.stmts[ds].declsFrom = from;
       ast.stmts[ds].declsN = n;
@@ -3860,6 +4023,7 @@ struct Parser {
       ast.stmts[es].e = d;
       bool c;
       if (!trailingConst(lc, c)) return false;
+      if (!definedSpecChecks(cx, false, false, td)) return false;
       if (td || isKw("typedef")) {
         bool h;
         Str n;
@@ -3883,7 +4047,7 @@ struct Parser {
       }
       u32 from, n;
       if (!initDeclarators(c, types.enumT(ast.enums[d].id), false, Str(), false, 0, false, from, n)) return false;
-      for (u32 i = 0; i < n; i++) ast.decls[from + i].isStatic = stat;
+      withSpecs(from, n, stat, cx, false);
       u32 ds = mkStmt(SKind::Decl, ln);
       ast.stmts[ds].declsFrom = from;
       ast.stmts[ds].declsN = n;
@@ -3913,7 +4077,7 @@ struct Parser {
         pos = at;
       }
       if (!initDeclarators(c, b, false, Str(), false, 0, false, from, n)) return false;
-      for (u32 i = 0; i < n; i++) ast.decls[from + i].isStatic = true;
+      withSpecs(from, n, true, cx, false);
       r = mkStmt(SKind::Decl, ln);
       ast.stmts[r].declsFrom = from;
       ast.stmts[r].declsN = n;
@@ -3928,10 +4092,11 @@ struct Parser {
       int fn = 0;
       if (declSpecs(c, b)) {
         // [dcl.meaning.general]/3: a function declaration at block scope
-        fn = blockFunDecl(c, b, ln, r);
+        fn = blockFunDecl(c, b, ln, r, cx);
         if (fn == 1) return true;
       }
       if (fn == 0 && diag.ok && initDeclarators(c, b, false, Str(), false, 0, false, from, n)) {
+        withSpecs(from, n, false, cx, false);
         r = mkStmt(SKind::Decl, ln);
         ast.stmts[r].declsFrom = from;
         ast.stmts[r].declsN = n;
@@ -3968,7 +4133,7 @@ struct Parser {
   // name is bound in the block scope and whose target scope is the innermost enclosing namespace
   // scope: 1 when parsed, -1 when it fails, 0 (the tokens left as they were) when the declaration
   // is not one. Mirrors the `funDecl` case of simple in Parser.lean.
-  int blockFunDecl(bool c, TypeId b, u32 ln, u32& r) {
+  int blockFunDecl(bool c, TypeId b, u32 ln, u32& r, bool cx) {
     u32 save = pos;
     Diag saved = diag;
     lookup::NsId ns = nsOf(lk.innermostNs());
@@ -3982,6 +4147,10 @@ struct Parser {
       return 0;
     }
     u32 at = pos;
+    if (cx) {
+      fail(kConstexprFunction);
+      return -1;
+    }
     if (!notTypedef(name)) return -1;
     pos++;
     FunDef f{};
@@ -4152,19 +4321,9 @@ struct Parser {
       u32 init = NONE, c = NONE, it = NONE, b;
       lookup::Mark mark = lk.mark();
       lk.enter(Region::Block);   // the for statement's own block scope ([basic.scope.block]/1)
-      // init-statement: an expression-statement or a simple-declaration
-      bool afterConst = false;
-      if (isKw("const") || isKw("typedef")) {
-        // after `const` too (leading in its `const` case)
-        u32 at = pos;
-        bool td, lc;
-        leading(td, lc);
-        afterConst = lc;
-        pos = at;
-      }
+      // init-statement: an expression-statement or a simple-declaration, which may define a class or an
+      // enumeration in the for statement's own block scope ([stmt.for]/1)
       if (isPunct(";")) pos++;
-      else if (startsEnumDef() || startsClassDef() || afterConst)
-        return fail("an enumeration or class defined in a for statement is not in the reference yet");
       // [stmt.pre]/1: an init-statement is an expression-statement, a simple-declaration or an
       // alias-declaration, not a using-declaration, a using-enum-declaration or a using-directive
       else if (isKw("using") && !isAliasDecl())
@@ -4328,6 +4487,12 @@ struct Parser {
         if (isPunct("...")) { good = fail("a variadic function is not in the reference yet"); break; }
         // [dcl.stc]/4: no static function parameters
         if (staticAt() != NONE) { good = fail("a function parameter declared 'static' ([dcl.stc]/4)"); break; }
+        // [dcl.constexpr]/1 (note: function parameters cannot be declared constexpr), [dcl.inline]/1
+        if (specCount("constexpr") > 0) {
+          good = fail("a function parameter declared 'constexpr', which is not the definition of a variable ([dcl.constexpr]/1)");
+          break;
+        }
+        if (specCount("inline") > 0) { good = fail("'inline' on the declaration of a function parameter ([dcl.inline]/1)"); break; }
         if (!declSpecs(c, t)) { good = false; break; }
         ptrOps(c, t);
         if (isPunct("&&")) { good = fail("an rvalue reference is not in the reference yet"); break; }
@@ -4629,6 +4794,10 @@ struct Parser {
       // function or an anonymous union; before anything that starts no type or qualified name (the
       // declarator-id of a constructor or destructor defined outside its class) it stays and stops
       bool stat;
+      // [dcl.constexpr]/1, [dcl.inline]/1: `constexpr` and `inline` among the leading decl-specifiers of a
+      // declaration of a variable or a function
+      bool cx, inl;
+      if (!takeSpecsDecl(true, cx, inl)) return false;
       if (!takeStaticDecl(true, stat)) return false;
       if (laterDeclaration()) return false;
       bool isEnum = isKw("using") && isKw("enum", pos + 1);
@@ -4649,6 +4818,7 @@ struct Parser {
       }
       // [dcl.typedef]/4: a typedef declaration whose decl-specifier-seq defines a class or an enumeration
       bool tdef, lc;
+      typedefFirst();
       leading(tdef, lc);
       if (!tdef && (isKw("typedef") || isKw("using"))) {
         // a type alias ([dcl.typedef])
@@ -4658,6 +4828,7 @@ struct Parser {
       if (startsClassDef() || (tdef && startsUnnamedBase(pos))) {
         if (isClassFwd()) {
           if (stat) return fail(kStaticNoDeclarator);
+          if (cx || inl) return fail(cx ? kConstexprNotVariable : kInlineNotVariable);
           Str name;
           ClassId id;
           if (!classFwd(name, id)) return false;
@@ -4669,6 +4840,7 @@ struct Parser {
         td.classDef = d;
         ast.top.push(td);
         if (!trailingConst(lc, c)) return false;
+        if (!definedSpecChecks(cx, inl, ast.classes[d].isUnion && ast.classes[d].name.n == 0, tdef)) return false;
         if (tdef || isKw("typedef")) {
           bool h;
           Str n;
@@ -4708,7 +4880,7 @@ struct Parser {
         }
         u32 from, n;
         if (!initDeclarators(c, types.classT(ast.classes[d].id), false, Str(), false, 0, false, from, n)) return false;
-        for (u32 i = 0; i < n; i++) ast.decls[from + i].isStatic = stat;
+        withSpecs(from, n, stat, cx, inl);
         ast.top.push(TopDecl{false, ln, 0, from, n});
         continue;
       }
@@ -4719,6 +4891,7 @@ struct Parser {
         td.enumDef = d;
         ast.top.push(td);
         if (!trailingConst(lc, c)) return false;
+        if (!definedSpecChecks(cx, inl, false, tdef)) return false;
         if (tdef || isKw("typedef")) {
           bool h;
           Str n;
@@ -4740,7 +4913,7 @@ struct Parser {
         }
         u32 from, n;
         if (!initDeclarators(c, types.enumT(ast.enums[d].id), false, Str(), false, 0, false, from, n)) return false;
-        for (u32 i = 0; i < n; i++) ast.decls[from + i].isStatic = stat;
+        withSpecs(from, n, stat, cx, inl);
         ast.top.push(TopDecl{false, ln, 0, from, n});
         continue;
       }
@@ -4758,6 +4931,7 @@ struct Parser {
             lk.classify(Lookup::Own, ts[rest + 1].text, id).injected) {
           if (notEnclosing(id)) return fail(kEnclosingMsg);
           if (stat) return fail(kStaticMemberOutside);
+          if (cx) return fail("a constexpr constructor or destructor is not in the reference yet");
           // a destructor defined outside its class ([class.mfct]/2)
           FunDef f{};
           f.line = ln;
@@ -4781,6 +4955,7 @@ struct Parser {
         if (id.v != NONE && isIdent(rest) && isPunct("(", rest + 1) && lk.classify(Lookup::Own, ts[rest].text, id).injected) {
           if (notEnclosing(id)) return fail(kEnclosingMsg);
           if (stat) return fail(kStaticMemberOutside);
+          if (cx) return fail("a constexpr constructor or destructor is not in the reference yet");
           // a constructor defined outside its class ([class.mfct]/2), without a return type
           FunDef f{};
           f.line = ln;
@@ -4857,6 +5032,7 @@ struct Parser {
                    (int)m.n, m.p);
           return fail(msg);
         }
+        if (cx) return fail(kConstexprFunction);
         pos++;
         // [basic.scope.namespace]/1: after the declarator-id, in the scope of the target namespace
         // and of those enclosing it
@@ -4880,6 +5056,7 @@ struct Parser {
         f.nsScope = cls.sc.id.v;
         f.qualified = true;
         f.isStatic = stat;
+        f.isInline = inl;
         ast.funs.push(f);
         ast.top.push(TopDecl{true, ln, ast.funs.n - 1, 0, 0});
         continue;
@@ -4918,12 +5095,14 @@ struct Parser {
           ast.decls[from].member = member;
           // it declares the member again, which it does not conflict with ([class.static.data]/3)
           ast.decls[from].prior = NONE;
+          withSpecs(from, n, false, cx, inl);
           ast.top.push(TopDecl{false, ln, 0, from, n});
           continue;
         }
         if (!opAssign && isKw("operator"))
           return fail("an operator function other than the assignment operator, or a conversion function, is not in the reference yet");
         if (!opAssign && !isIdent(pos)) return fail("expected the name of a member");
+        if (cx) return fail(kConstexprFunction);
         // the definition of a member function ([class.mfct]/2); after the declarator-id the
         // names of the class scope are found ([basic.scope.class]/1)
         FunDef f{};
@@ -4944,6 +5123,7 @@ struct Parser {
         if (!expect("{") || !body(psc, f.bodyFrom, f.bodyN)) return false;
         lk.after(mark);
         f.hasBody = true;
+        f.isInline = inl;
         ast.funs.push(f);
         ast.top.push(TopDecl{true, ln, ast.funs.n - 1, 0, 0});
         continue;
@@ -4955,6 +5135,9 @@ struct Parser {
       bool function = isPunct("(") && (isPunct(")", pos + 1) || isPunct("...", pos + 1) || startsType(pos + 1));
       if (isPunct("(") && unknown) return fail("a function cannot return an array");  // [dcl.fct]
       if (function) {
+        // [basic.start.main]/3: a program that declares main constexpr is ill-formed
+        if (cx && name == Str("main") && nsOf(lk.innermostNs()).v == NONE) return fail("'main' is declared constexpr ([basic.start.main]/3)");
+        if (cx) return fail(kConstexprFunction);
         pos++;
         FunDef f{};
         f.line = ln;
@@ -4971,6 +5154,7 @@ struct Parser {
         f.ns = nsOf(lk.innermostNs());
         f.nsScope = lk.innermostNs().id.v;
         f.isStatic = stat;
+        f.isInline = inl;
         if (isPunct(";")) {
           pos++;
         } else {
@@ -4983,7 +5167,7 @@ struct Parser {
       } else {
         u32 from, n;
         if (!initDeclarators(c, b, true, name, dc, t, unknown, from, n)) return false;
-        for (u32 i = 0; i < n; i++) ast.decls[from + i].isStatic = stat;
+        withSpecs(from, n, stat, cx, inl);
         ast.top.push(TopDecl{false, ln, 0, from, n});
       }
     }

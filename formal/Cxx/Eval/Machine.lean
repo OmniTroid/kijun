@@ -2394,6 +2394,10 @@ def exec (fuel : Nat) (c : Ctx) (s : TStmt) : M Flow :=
         -- the declaration's scope is the whole loop ([stmt.for])
         let (flow, _) ← execBlock fuel c [.decl l id ty z i, .forS none cnd it body]
         pure flow
+      -- a simple-declaration with several declarators, or one that defines a class or an enumeration
+      | some (.group ss) => do
+        let (flow, _) ← execBlock fuel c (ss ++ [.forS none cnd it body])
+        pure flow
       | some i => do
         let f ← exec fuel c i
         match f with

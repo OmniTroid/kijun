@@ -271,6 +271,9 @@ structure MemberDecl where
   parsed where it appears: it is not a complete-class context ([class.mem.general]/10). -/
   static : Bool := false
   inline : Bool := false
+  /-- Declared `constexpr` ([dcl.constexpr]/1): a static data member, implicitly inline, its declaration in
+  the class its definition. -/
+  constexpr : Bool := false
   /-- A bit-field ([class.bit]/1): the constant-expression of its width. An unnamed bit-field
   has the name "" and is not a member (/2). -/
   width : Option Expr := none
@@ -360,6 +363,12 @@ structure VarDecl where
   `static` ([class.union.anon]/2). One of namespace scope has internal linkage ([basic.link]/3), which
   nothing in the subset observes. -/
   static : Bool := false
+  /-- Declared `constexpr` ([dcl.constexpr]/1, /6): the object is const, which `const` and `ty` already
+  say (the parser makes a non-reference object const as if `const` were spelled, `constexprObj`), of literal
+  type, initialized, constant-initializable and with constant destruction, as semantic analysis checks. -/
+  constexpr : Bool := false
+  /-- Declared `inline` ([dcl.inline]/2): an inline variable, at namespace scope. -/
+  inline : Bool := false
 
 /-- A using-declarator at namespace or block scope ([namespace.udecl]): its terminal name, the events of
 the declarations it names (/1), which the parser bound the name to at its locus ([basic.scope.pdecl]/4),
@@ -613,6 +622,9 @@ structure FunDef where
   /-- Declared `static` at namespace scope ([dcl.stc]/4): its name has internal linkage
   ([basic.link]/3), as every declaration of the function gives it ([dcl.stc]/6). -/
   static : Bool := false
+  /-- Declared `inline` ([dcl.inline]/2): an inline function, which a definition before its first inline
+  declaration makes ill-formed (/4). -/
+  inline : Bool := false
 
 inductive TopDecl where
   | func : FunDef → TopDecl

@@ -589,6 +589,14 @@ def _root_.Cxx.TExpr.callees : Nat → TExpr → List Lookup.FunId
      | .call f _ _ | .mcall _ f _ _ _ _ _ | .ctor _ f _ _ | .inherited _ f | .inherit _ f _ _ _ _ _ => [f]
      | _ => []) ++ e.kids.flatMap (TExpr.callees fuel)
 
+/-- Every variable a typed expression names. -/
+def _root_.Cxx.TExpr.varsRead : Nat → TExpr → List VarId
+  | 0, _ => []
+  | fuel + 1, e =>
+    (match e with
+     | .var (.var id) _ => [id]
+     | _ => []) ++ e.kids.flatMap (TExpr.varsRead fuel)
+
 /-- The definition of function `f`, the one the machine runs when it calls `f`. -/
 def Program.def? (prog : Program) (f : Lookup.FunId) : Option TFun := prog.funs.find? (·.fn == f)
 
@@ -861,6 +869,9 @@ structure StaticInfo where
   inline : Bool := false
   /-- A const static data member of integral or enumeration type initialized in its class (/4). -/
   hasInit : Bool := false
+  /-- Declared `constexpr` in its class ([dcl.constexpr]/1: implicitly inline), so it may be redeclared outside
+  the class without an initializer ([basic.def]/2, [class.static.data]/4, [depr.static.constexpr]). -/
+  constexpr : Bool := false
 
 /-- How a class inherits a constructor of a base class ([namespace.udecl]/2, /13): the class `B` of the
 constructor ([class.inhctor.init]/1), the ways it was inherited (each the base-specifiers from the class:
@@ -1062,6 +1073,8 @@ structure FunSig where
   /-- A declaration of it with internal linkage is in a linkage-specification of C language linkage, which
   gives it none ([dcl.link]/5): its <encoding> differs between Clang and GCC (`Env.mangleCtx`). -/
   cSpec : Bool := false
+  /-- A declaration of it so far is declared `inline` ([dcl.inline]/2): an inline function. -/
+  inline : Bool := false
 
 /-- [dcl.link]/5: the language linkage a declaration in a linkage-specification (`inSpec`) gives a
 function: C language linkage only if its name has external linkage (`internal` false). -/
@@ -1150,6 +1163,18 @@ structure Env where
   /-- Const integer variables and arrays usable in constant expressions: id, type and the
   constant value of each explicitly initialized scalar (the others are zero). -/
   consts : List (VarId × Ty × List (List Nat × Int)) := []
+  /-- The potentially-constant variables declared so far with their initializers ([expr.const.init]/6:
+  constexpr, or of non-volatile const-qualified integral or enumeration type), each with whether it may be
+  constant-initialized (/5): false when a rule of [expr.const.core]/2 makes its initialization not a constant
+  expression (`whyNot`). A variable not here is not usable in constant expressions (/7). -/
+  potential : List (VarId × Bool) := []
+  /-- The constexpr variables whose values the subset's constant evaluation does not represent (pointers,
+  references, objects with such parts): usable in constant expressions in the draft, so an expression that
+  reads one where a constant expression is needed is not in the reference yet (`Env.constImpl`). -/
+  unread : List VarId := []
+  /-- The constexpr variables, each constant-initialized ([dcl.constexpr]/6), so constant initialization
+  ([basic.start.static]/2) for those with static storage duration (`Env.classify`). -/
+  cxVars : List VarId := []
   /-- A variable whose array bound is not yet known, inside its own initializer. -/
   incomplete : Option VarId := none
   enums : List EnumInfo := []
@@ -1491,6 +1516,9 @@ in the reference yet; otherwise nothing. -/
 def Env.constImpl (env : Env) (e : TExpr) : Except Err Unit :=
   if env.callsImpl e then
     err env "the constant evaluation of a function of the implementation's library, constexpr in the draft ([exception], [bad.cast], [bad.typeid]), is not in the reference yet"
+  -- a constexpr variable is usable in constant expressions ([expr.const.init]/7) whatever its type
+  else if (e.varsRead 100000).any env.unread.contains then
+    err env "the constant evaluation of a constexpr variable whose value the subset's constant evaluation does not represent (MODEL.md 9.2) is not in the reference yet"
   else pure ()
 
 /-- A using-declarator at namespace or block scope ([namespace.udecl]), whose declarations the parser
@@ -1961,6 +1989,12 @@ def Env.after (outer inner : Env) : Env :=
                fns := inner.fns, decls := inner.decls, point := inner.point, staticGlobals := inner.staticGlobals,
                nothrowFns := inner.nothrowFns, implClasses := inner.implClasses, funs := inner.funs,
                locals := inner.locals }
+
+/-- `outer` with what the constant evaluation of `inner` knows of its variables (`consts`, `potential`,
+`unread`, `cxVars`), where the declarations of a class or of its static data members, at namespace scope,
+outlive the elaboration that made them. -/
+def Env.withConstsOf (outer inner : Env) : Env :=
+  { outer with consts := inner.consts, potential := inner.potential, unread := inner.unread, cxVars := inner.cxVars }
 
 /-- A local entity declared here, in the body of the function being analyzed (`Env.fnHere`); nothing
 outside a function body. -/
@@ -3328,6 +3362,13 @@ def binaryOp (env : Env) (op : String) (l r : R) : Except Err R := do
       | _, _ => err env s!"operator '{op}' is not in the reference yet"
   | _, _ => err env s!"invalid operands to '{op}'"
 
+/-- Whether a conversion from `from` to `to` casts away constness ([expr.const.cast]/8), for the pointer and
+pointer to member types of the subset: some level of `to` drops a const of `from`. -/
+def castsAwayConst : Ty → Ty → Bool
+  | .ptr tc tt, .ptr fc ft => (fc && !tc) || castsAwayConst tt ft
+  | .memPtr _ tc tt, .memPtr _ fc ft => (fc && !tc) || castsAwayConst tt ft
+  | _, _ => false
+
 /-- An lvalue that can be assigned to ([expr.assign]/1: a modifiable lvalue). -/
 def modifiable (env : Env) (r : R) : Except Err Unit :=
   if r.cat != .lvalue then err env "the left operand is not an lvalue"
@@ -3340,11 +3381,25 @@ abbrev Inits := List (List Nat × TExpr)
 
 abbrev Consts := List (VarId × Ty × List (List Nat × Int))
 
-/-- The value of the scalar at `path` in a constant object, if the path is in bounds. -/
-def constCell : Ty → List (List Nat × Int) → List Nat → List Nat → Option Int
+/-- The value of the scalar at `path` in a constant object, if the path is in bounds: through the
+elements of arrays and the subobjects of classes (`L`), a union's only if it is its active member, the one
+the object's values write to, or its first if they write to none ([class.union.general]/2, [dcl.init.general]/6);
+not a bit-field, whose value the machine decides (MODEL.md 14). -/
+def constCell (L : Layouts) : Ty → List (List Nat × Int) → List Nat → List Nat → Option Int
   | .array _ et n, inits, i :: rest, done =>
-    if i < n then constCell et inits rest (i :: done) else none
+    if i < n then constCell L et inits rest (i :: done) else none
   | .array .., _, [], _ => none
+  | .classT c, inits, k :: rest, done =>
+    match L.cls? c with
+    | some cl =>
+      let pre := done.reverse
+      let active := (inits.findSome? fun (p, _) => if pre.isPrefixOf p then p[pre.length]? else none).getD 0
+      if cl.isUnion && k != active then none
+      else match cl.members[k]?, cl.widths[k]? with
+        | some mt, none | some mt, some none => constCell L mt inits rest (k :: done)
+        | _, _ => none
+    | none => none
+  | .classT _, _, [], _ => none
   | _, inits, [], done => some ((inits.lookup done.reverse).getD 0)
   | _, _, _ :: _, _ => none
 
@@ -3376,7 +3431,7 @@ def constEval (t : Target) (L : Layouts) (consts : Consts) : TExpr → Option In
   | .load _ lv => do
     let (id, path) ← constPath t L consts lv
     let (ty, inits) ← consts.lookup id
-    constCell ty inits path.reverse []
+    constCell L ty inits path.reverse []
   | .intConv to a => (constEval t L consts a).map (convertInt t to)
   | .neg ty a => do
     let v ← constEval t L consts a
@@ -3456,6 +3511,10 @@ def constPath (t : Target) (L : Layouts) (consts : Consts) : TExpr → Option (V
     let (id, path) ← constPath t L consts a
     let iv ← constEval t L consts i
     if iv < 0 then none else some (id, iv.toNat :: path)
+  -- a member subobject or a base class subobject, by its index among the subobjects ([expr.ref]/8)
+  | .member _ k a | .base _ k a => do
+    let (id, path) ← constPath t L consts a
+    some (id, k :: path)
   | _ => none
 end
 
@@ -4620,6 +4679,10 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
       -- [expr.static.cast], [expr.cast], [expr.type.conv] for conversions that are also implicit,
       -- plus the conversion from void* ([expr.static.cast]/12)
       let pr := rvalue r
+      -- [expr.cast]/4, [expr.type.conv]/2: in C-style or functional notation the conversion may be a const_cast,
+      -- one that casts away constness ([expr.const.cast]/8), outside the subset
+      if kind != .static && (castsAwayConst to pr.ty || (match to with | .ref false _ => r.const | _ => false)) then
+        return ← err env "a cast in C-style or functional notation that casts away constness (a const_cast, [expr.cast]/4, [expr.const.cast]) is not in the reference yet"
       let byDirect : Except Err R := do
         let v ← convertDirect env to r
         -- [expr.static.cast]/4, [expr.type]/2: a prvalue of type `const T` for a class `T`
@@ -5445,6 +5508,299 @@ def parenInit (env : Env) (ty : Ty) (i : Init) : Except Err (Bool × Inits) :=
   | _, .list [.expr e] => do pure (false, [([], ← convertDirect env ty (← elabExpr 100000 env e))])
   | _, _ => err env "a scalar is initialized from one expression"
 
+/-- Whether the initialization of a variable with static storage duration is constant
+initialization ([basic.start.static]/2, [expr.const.init]): every value it writes is a constant
+expression. The subset recognizes literals, integral and floating-point constant expressions,
+null pointer values, the addresses of objects with static storage duration (and their
+subobjects) and of string literals, and aggregates of these. -/
+def constInit (t : Target) (L : Layouts) (consts : Consts) : Nat → TExpr → Bool
+  | 0, _ => false
+  | fuel + 1, e =>
+    let rec constAddr : Nat → TExpr → Bool
+      | 0, _ => false
+      | fuel + 1, x => match x with
+        | .var _ true | .strLit .. => true
+        -- a `type_info` object has static storage duration ([expr.typeid]/1)
+        | .typeInfo _ => true
+        | .member _ _ a => constAddr fuel a
+        | .deref (.index _ _ (.decay a) i) => constAddr fuel a && (constEval t L consts i).isSome
+        | _ => false
+    match e with
+    | .intLit .. | .floatLit .. | .nullPtr | .zero _ => true
+    -- an implicitly defined default constructor of a polymorphic class is constexpr
+    -- ([class.default.ctor]/4): recording the dynamic type is part of a constant initialization
+    | .setDynamic .. => true
+    -- the construction states are part of it too (MODEL.md 9.1), and what is known to be initialized
+    -- ([except.ctor]/3)
+    | .setState .. | .done .. => true
+    -- the marks of full-expressions of its own ([intro.execution]/5)
+    | .fullStart | .fullEnd => true
+    | .addr x | .decay x => constAddr fuel x
+    | .build _ inits => inits.all (constInit t L consts fuel ·.2)
+    | .inThis _ x => constInit t L consts fuel x
+    | e => (constEval t L consts e).isSome || (constMemPtr t L consts e).isSome
+
+/-- Why the initialization of a constexpr variable that the subset's constant evaluation does not find constant
+is not a constant expression ([dcl.constexpr]/6, [expr.const.init]/4): a rule of [expr.const.core]/2 the
+evaluation meets, the representability of [expr.const.init]/3, or `unknown` where the subset cannot decide
+(MODEL.md 9.2), which is not in the reference yet, never ill-formed. -/
+inductive NotConstant where
+  /-- [expr.const.core]/2: "an invocation of a non-constexpr function" (no function the program declares is
+  constexpr in the subset). -/
+  | call
+  /-- "an lvalue-to-rvalue conversion unless it is applied to ... a non-volatile glvalue that refers to an
+  object that is usable in constant expressions": a variable that is not ([expr.const.init]/7). -/
+  | read
+  /-- "a construction of an exception object, unless the exception object ... [is] destroyed within the
+  evaluation of E", and "a throw-expression with no operand, unless there is a currently handled exception
+  whose exception object was constructed within the evaluation of E". -/
+  | exception
+  /-- "a modification of an object ... unless it is applied to a non-volatile lvalue of literal type that
+  refers to a non-volatile object whose lifetime began within the evaluation of E". -/
+  | modification
+  /-- "an operation that would have undefined or erroneous behavior", and an arithmetic expression whose
+  operands are finite and whose result is not. -/
+  | undefined
+  /-- [expr.const.init]/4, /3: a variable with static storage duration is constexpr-representable at the
+  nearest point of namespace scope after it, where an object with automatic storage duration is not
+  constexpr-referenceable (/2). -/
+  | automatic
+  /-- "an lvalue-to-rvalue conversion that is applied to a glvalue that refers to a non-active member of a union
+  or a subobject thereof". -/
+  | inactive
+  | unknown
+  deriving DecidableEq, Repr
+
+/-- The rule a `NotConstant` names, for the message. -/
+def NotConstant.message : NotConstant → String
+  | .call => "it invokes a non-constexpr function ([expr.const.core]/2)"
+  | .read => "it applies the lvalue-to-rvalue conversion to a variable that is not usable in constant expressions ([expr.const.core]/2, [expr.const.init]/7)"
+  | .exception => "it constructs an exception object that its evaluation does not destroy, or rethrows ([expr.const.core]/2)"
+  | .modification => "it modifies an object whose lifetime did not begin within its evaluation ([expr.const.core]/2)"
+  | .undefined => "an operation it evaluates has undefined behavior, or a finite arithmetic operation gives a result that is not ([expr.const.core]/2)"
+  | .automatic => "the address of an object with automatic storage duration is not constexpr-representable at namespace scope ([expr.const.init]/2, /3, /4)"
+  | .inactive => "it applies the lvalue-to-rvalue conversion to a non-active member of a union ([expr.const.core]/2)"
+  | .unknown => "the subset cannot decide"
+
+/-- Why `constCell` finds no value at a path of a constant object: an index out of the bounds of its array,
+whose subscript has undefined behavior ([expr.sub]/1, [expr.add]/4), or a non-active member of a union;
+`unknown` otherwise (a bit-field). -/
+def cellWhy (L : Layouts) : Ty → List (List Nat × Int) → List Nat → List Nat → NotConstant
+  | .array _ et n, inits, i :: rest, done =>
+    if i < n then cellWhy L et inits rest (i :: done) else .undefined
+  | .classT c, inits, k :: rest, done =>
+    match L.cls? c with
+    | some cl =>
+      let pre := done.reverse
+      let active := (inits.findSome? fun (p, _) => if pre.isPrefixOf p then p[pre.length]? else none).getD 0
+      if cl.isUnion && k != active then .inactive
+      else match cl.members[k]?, cl.widths[k]? with
+        | some mt, none | some mt, some none => cellWhy L mt inits rest (k :: done)
+        | _, _ => .unknown
+    | none => .unknown
+  | _, _, _, _ => .unknown
+
+mutual
+/-- The first rule `NotConstant` names that the evaluation of `e` meets, in the order of the evaluation
+`constEval` follows, for an expression it does not find constant: an operand it does not find constant
+first, then the node itself. `notUsable` says that a variable is not usable in constant expressions
+([expr.const.init]/7), `userFn` that a function is the program's (not constexpr in the subset); `unknown`
+wherever the subset does not know. -/
+def whyNot (t : Target) (L : Layouts) (consts : Consts) (notUsable : VarId → Bool) (userFn : Lookup.FunId → Bool) :
+    Nat → TExpr → NotConstant
+  | 0, _ => .unknown
+  | fuel + 1, e =>
+    let first (xs : List TExpr) (own : NotConstant) : NotConstant :=
+      match xs.find? fun a => (constEval t L consts a).isNone with
+      | some a => whyNot t L consts notUsable userFn fuel a
+      | none => own
+    match e with
+    | .call f _ _ | .mcall _ f _ _ _ _ _ | .ctor _ f _ _ | .inherit _ f _ _ _ _ _ =>
+      if userFn f then .call else .unknown
+    | .throwE .. | .rethrow => .exception
+    | .assign .. | .compound .. | .postIncr .. => .modification
+    | .load _ lv =>
+      match constPath t L consts lv with
+      | some (id, path) =>
+        if notUsable id then .read
+        else match consts.lookup id with
+          | some (ty, vals) => cellWhy L ty vals path.reverse []
+          | none => .unknown
+      | none => whyNotL t L consts notUsable userFn fuel lv
+    | .intConv _ a | .bitNot _ a | .logNot a | .floatConv _ _ a => first [a] .unknown
+    | .neg _ a | .fneg _ a | .enumConv _ _ a => first [a] .undefined
+    | .arith _ _ a b _ | .shift _ _ a b | .farith _ _ a b _ => first [a, b] .undefined
+    | .cmp _ _ a b _ | .fcmp _ _ a b _ => first [a, b] .unknown
+    | .logAnd a b | .logOr a b => first [a] (whyNot t L consts notUsable userFn fuel b)
+    | .cond false c a b =>
+      match constEval t L consts c with
+      | none => whyNot t L consts notUsable userFn fuel c
+      | some x => whyNot t L consts notUsable userFn fuel (if x != 0 then a else b)
+    | .comma (.var ..) b => whyNot t L consts notUsable userFn fuel b
+    | .comma a b => first [a] (whyNot t L consts notUsable userFn fuel b)
+    | .addr x | .decay x | .temp _ x | .inThis _ x => whyNotL t L consts notUsable userFn fuel x
+    | .build _ inits =>
+      match inits.find? fun (_, x) => !(constInit t L consts 1000 x) with
+      | some (_, x) => whyNot t L consts notUsable userFn fuel x
+      | none => .unknown
+    | _ => .unknown
+/-- `whyNot` for a glvalue: its subscripts first. -/
+def whyNotL (t : Target) (L : Layouts) (consts : Consts) (notUsable : VarId → Bool) (userFn : Lookup.FunId → Bool) :
+    Nat → TExpr → NotConstant
+  | 0, _ => .unknown
+  | fuel + 1, e =>
+    match e with
+    | .deref (.index _ _ (.decay a) i) =>
+      if (constEval t L consts i).isNone then whyNot t L consts notUsable userFn fuel i
+      else whyNotL t L consts notUsable userFn fuel a
+    | .member _ _ a | .base _ _ a => whyNotL t L consts notUsable userFn fuel a
+    | .var .. | .strLit .. | .typeInfo _ => .unknown
+    | e => whyNot t L consts notUsable userFn fuel e
+end
+
+/-- `constInit` for a constexpr variable, as far as the subset's constant evaluation finds: also a copy of an
+object of a constant variable whose values it represents (by its cells, a constexpr variable's implicitly
+defined copy constructor being constexpr, [class.copy.ctor]/12), and for a variable with automatic storage
+duration (`auto`) the address of an object with automatic storage duration, constexpr-representable
+immediately after its declaration, the smallest enclosing scopes of both that are not block scopes being one
+function parameter scope ([expr.const.init]/2, /3; the subset has no lambdas and no requires-expressions). -/
+def constInitCx (t : Target) (L : Layouts) (consts : Consts) (auto : Bool) : Nat → TExpr → Bool
+  | 0, _ => false
+  | fuel + 1, e =>
+    let rec autoAddr : Nat → TExpr → Bool
+      | 0, _ => false
+      | fuel + 1, x => match x with
+        | .var .. | .strLit .. | .typeInfo _ => true
+        | .member _ _ a => autoAddr fuel a
+        | .deref (.index _ _ (.decay a) i) => autoAddr fuel a && (constEval t L consts i).isSome
+        | _ => false
+    constInit t L consts (fuel + 1) e || match e with
+      | .addr x | .decay x => auto && autoAddr fuel x
+      | .build _ inits => inits.all (constInitCx t L consts auto fuel ·.2)
+      | .inThis _ x => constInitCx t L consts auto fuel x
+      | .load (.classT _) lv => match constPath t L consts lv with
+        | some (id, _) => consts.any (·.1 == id)
+        | none => false
+      | _ => false
+
+/-- Whether the glvalue designates an object with automatic storage duration or a subobject of one. -/
+def autoRoot : Nat → TExpr → Bool
+  | 0, _ => false
+  | fuel + 1, x => match x with
+    | .var _ g => !g
+    | .member _ _ a | .base _ _ a | .deref (.index _ _ (.decay a) _) => autoRoot fuel a
+    | _ => false
+
+/-- Whether an expression of an initialization takes the address of an object with automatic storage duration. -/
+def autoAddrOf : Nat → TExpr → Bool
+  | 0, _ => false
+  | fuel + 1, e => (match e with
+    | .addr x | .decay x => autoRoot 1000 x
+    | _ => false) || e.kids.any (autoAddrOf fuel)
+
+/-- [dcl.constexpr]/6, [expr.const.init]/4: the verdict on the initialization `inits` of a constexpr variable,
+with static storage duration if `static`: `none` if it is constant-initializable as far as the subset's
+constant evaluation finds (`constInit`, or `constInitAuto` for automatic storage duration), otherwise the
+first rule that makes one of its expressions not a constant expression, or `unknown`. -/
+def constexprVerdict (t : Target) (L : Layouts) (consts : Consts) (notUsable : VarId → Bool) (userFn : Lookup.FunId → Bool)
+    (static : Bool) (inits : Inits) : Option NotConstant :=
+  inits.findSome? fun (_, e) =>
+    if constInit t L consts 1000 e then none
+    else if constInitCx t L consts (!static) 1000 e then none
+    else some (match whyNot t L consts notUsable userFn 1000 e with
+      | .unknown => if static && autoAddrOf 1000 e then .automatic else .unknown
+      | r => r)
+
+/-- The values a constant initialization writes to the scalars of an object, by their paths, in the order of
+the writes: a scalar's by `constEval`, a prvalue of class type built by aggregate or value initialization by its
+parts, a copy of an object of a constant variable by its cells; the steps that record construction states
+and dynamic types write none. `none` if a value is not one the subset's constant evaluation represents
+(a pointer, a pointer to member, a reference). -/
+def constVals (t : Target) (L : Layouts) (consts : Consts) : Nat → Inits → Option (List (List Nat × Int))
+  | 0, _ => none
+  | _ + 1, [] => some []
+  | fuel + 1, (p, e) :: rest => do
+    let here ← (match e with
+      | .setDynamic .. | .setState .. | .done .. | .fullStart | .fullEnd | .zero _ => some []
+      | .build _ inits => (constVals t L consts fuel inits).map (·.map fun (q, v) => (p ++ q, v))
+      | .inThis _ x => constVals t L consts fuel [(p, x)]
+      | .load (.classT _) lv => do
+        let (id, path) ← constPath t L consts lv
+        let (_, vs) ← consts.lookup id
+        let pre := path.reverse
+        some (vs.reverse.filterMap fun (q, v) => if pre.isPrefixOf q then some (p ++ q.drop pre.length, v) else none)
+      | e => (constEval t L consts e).map fun v => [(p, v)] : Option (List (List Nat × Int)))
+    let more ← constVals t L consts fuel rest
+    pure (here ++ more)
+
+/-- [dcl.constexpr]/6: the rule a constexpr variable's type breaks, if any: [basic.types.general]/9, a literal
+type, with the subset's constructors and destructors: an implicitly declared or defaulted one is constexpr
+when defined ([class.default.ctor]/4, [class.copy.ctor]/12, [class.dtor]/10: "A defaulted destructor is a
+constexpr destructor"; [dcl.fct.def.default]/3), a user-provided one never (the subset has no constexpr
+function), an inherited one when its base class's is. -/
+def Env.literal (env : Env) : Nat → Ty → Bool
+  | 0, _ => false
+  | fuel + 1, ty => match ty with
+    | .array _ e _ => env.literal fuel e
+    | .classT id => match env.cls? id with
+      | none => false
+      | some ci =>
+        let constexprCtor (c : CtorInfo) : Bool :=
+          !c.deleted && !c.copy && match c.inh with
+            | none => !c.user
+            | some h => (env.cls? h.origin).any fun b => b.ctors.any fun c' => c'.fn == c.fn && !c'.user && c'.inh.isNone
+        -- an aggregate union type: no variant members, or one of non-volatile literal type
+        let unionOk (u : ClassInfo) : Bool := u.members.isEmpty || u.members.any (env.literal fuel ·.ty)
+        let memberOk (m : MemberInfo) : Bool :=
+          if m.anon then match m.ty with
+            | .classT u => (env.cls? u).any unionOk
+            | _ => false
+          else env.literal fuel m.ty
+        -- a constexpr destructor
+        !ci.userDtor && !ci.dtorDeleted &&
+          (if ci.isUnion then (ci.aggregate && unionOk ci) || ci.ctors.any constexprCtor
+           else ci.members.all memberOk && (ci.aggregate || ci.ctors.any constexprCtor))
+    | _ => true
+
+/-- Whether the function is one the program declares, which is not constexpr in the subset: a function that
+is not a member, a member function, or a user-provided constructor, assignment operator or destructor. -/
+def Env.userFn (env : Env) (f : Lookup.FunId) : Bool :=
+  env.funs.any (·.2.fn == f) || env.recs.any (·.2.fn == f) ||
+    env.classes.any fun ci => ci.methods.any (·.fn == f) || ci.ctors.any (fun c => c.fn == f && c.user && c.inh.isNone) ||
+      ci.assigns.any (fun a => a.fn == f && a.user) || (ci.userDtor && ci.dtor == f)
+
+/-- [expr.const.init]/7: a variable is not usable in constant expressions here unless it is potentially-constant
+and declared with an initializer that may make it constant-initialized (`Env.potential`). -/
+def Env.notUsable (env : Env) (id : VarId) : Bool :=
+  match env.potential.lookup id with
+  | some ok => !ok
+  | none => true
+
+/-- [dcl.constexpr]/6, [expr.const.init]: the constexpr variable `id`, named `n`, of type `ty`, with static storage
+duration if `static`, initialized by `inits` in `env'` (from `env`): ill-formed with the rule in the message where
+one of [expr.const.core]/2 or [expr.const.init]/4 makes the initialization not constant, not in the reference yet
+where the subset cannot decide (`constexprVerdict`); otherwise constant-initialized and usable in constant
+expressions (/5, /7: `Env.potential`, `Env.cxVars`), with its values in `Env.consts` if the subset's constant
+evaluation represents them (`constVals`), else `Env.unread`. A literal type has constant destruction in the
+subset: its destructor and those of its subobjects are defaulted, and destroy nothing a constant expression
+cannot. -/
+def Env.constexprVar (env env' : Env) (n : String) (id : VarId) (ty : Ty) (static : Bool) (inits : Inits) : Except Err Env := do
+  let L := env'.layouts
+  match constexprVerdict env'.target L env'.consts env'.notUsable env'.userFn static inits with
+  | some r =>
+    for (_, e) in inits do env.constImpl e
+    if r == .unknown then err env s!"the constant evaluation of the initializer of the constexpr variable '{n}' is not in the reference yet"
+    else err env s!"the constexpr variable '{n}' is not constant-initializable: {r.message} ([dcl.constexpr]/6)"
+  | none =>
+    let env' := { env' with potential := (id, true) :: env'.potential, cxVars := id :: env'.cxVars }
+    if env'.consts.any (·.1 == id) then pure env' else
+    match ty with
+    | .ref .. => pure { env' with unread := id :: env'.unread }
+    | _ => match constVals env'.target L env'.consts 1000 inits with
+      -- the last write first, which `constCell` reads
+      | some vals => pure { env' with consts := (id, ty, vals.reverse) :: env'.consts }
+      | none => pure { env' with unread := id :: env'.unread }
+
 /-- A declared variable, of key `key`: its variable, completed type, whether it is zeroed first, and the
 values written to it. A reference bound to a temporary comes with that temporary, an object with an
 ID of its own declared first, which persists for the lifetime of the reference ([class.temporary]/6). -/
@@ -5466,6 +5822,17 @@ def elabVar (env : Env) (d : VarDecl) (global : Bool) (key : VarKey) :
     -- [class.dtor]/14: the variable's destructor is invoked at the exit of its block, or at
     -- termination for static storage duration, in the context of its construction
     env.dtorCheck ty
+  -- [dcl.constexpr]/6: a constexpr variable is initialized, and of literal type
+  -- without an initializer, a class type (or an array of one) whose default-initialization initializes every
+  -- subobject: const-default-constructible ([dcl.init.general]/7; constant-initialized, [expr.const.init]/5)
+  let rec ofClass : Ty → Bool
+    | .classT _ => true
+    | .array _ e _ => ofClass e
+    | _ => false
+  if d.constexpr && d.init.isNone && !(ofClass ty && env.constDefault ty) then
+    return ← err env s!"the constexpr variable '{d.name}' is not initialized ([dcl.constexpr]/6: it shall be initialized)"
+  if d.constexpr && !env.literal 1000 ty then
+    return ← err env s!"the constexpr variable '{d.name}' does not have a literal type ([dcl.constexpr]/6, [basic.types.general]/9)"
   -- [basic.scope.pdecl]/1: the name is in scope in its own initializer
   let (env', id) ← declare (match d.id with | some i => env.past i | none => env) d.id d.prior d.name d.const ty global key
   match ty with
@@ -5506,9 +5873,13 @@ def elabVar (env : Env) (d : VarDecl) (global : Bool) (key : VarKey) :
       | some (.desig ..) => err env "internal: a designator"
       : Except Err (TExpr × Option (Ty × TExpr × (TExpr → TExpr))))
     match bound with
-    | (p, none) => return (env', id, ty, false, [([], p)], none)
+    | (p, none) =>
+      let env' ← if d.constexpr then env.constexprVar env' d.name id ty global [([], p)] else pure env'
+      return (env', id, ty, false, [([], p)], none)
     | (_, some (tt, v, w)) =>
       let (env', tmp) := env'.newTemp
+      -- [dcl.constexpr]/6: the temporary a constexpr reference is bound to is part of its constant initialization
+      let env' ← if d.constexpr then env.constexprVar env' d.name id ty global [([], v), ([], w (.var (.temp tmp) global))] else pure env'
       return (env', id, ty, false, [([], w (.var (.temp tmp) global))], some (tmp, tt, v))
   | _ => pure ()
   -- [expr.const.init]/6: potentially-constant, of const-qualified integral type
@@ -5527,6 +5898,18 @@ def elabVar (env : Env) (d : VarDecl) (global : Bool) (key : VarKey) :
       for (_, e) in inits do env.constImpl e
     let env' := if constObj && vals.length == inits.length
       then { env' with consts := (id, ty, vals) :: env'.consts } else env'
+    -- [expr.const.init]/6: potentially-constant, of const-qualified integral or enumeration type; it may be
+    -- constant-initialized unless a rule of [expr.const.core]/2 makes its initialization not constant
+    let potential := match ty with
+      | .basic b => d.const && b.isInteger
+      | .enumT _ => d.const
+      | _ => false
+    let env' := if potential && !d.constexpr then
+        let ok := inits.all fun (_, e) => (constEval env'.target env'.layouts env'.consts e).isSome ||
+          whyNot env'.target env'.layouts env'.consts env'.notUsable env'.userFn 1000 e == .unknown
+        { env' with potential := (id, ok) :: env'.potential }
+      else env'
+    let env' ← if d.constexpr then env.constexprVar env' d.name id ty global inits else pure env'
     pure (env', id, ty, zero, inits, none)
   | none =>
     -- [dcl.init.general]/6: default-initialization of a class calls its default constructor,
@@ -5537,48 +5920,67 @@ def elabVar (env : Env) (d : VarDecl) (global : Bool) (key : VarKey) :
       let constElem := match ty with | .array c _ _ => c | _ => d.const
       if constElem && !env.constDefault ty then err env s!"const variable '{d.name}' needs an initializer"
       -- the default member initializers of its members and of theirs ([class.base.init]/9)
-      else do pure (env', id, ty, false, ← dmiInits env 1000 ty [], none)
-
-/-- Whether the initialization of a variable with static storage duration is constant
-initialization ([basic.start.static]/2, [expr.const.init]): every value it writes is a constant
-expression. The subset recognizes literals, integral and floating-point constant expressions,
-null pointer values, the addresses of objects with static storage duration (and their
-subobjects) and of string literals, and aggregates of these. -/
-def constInit (t : Target) (L : Layouts) (consts : Consts) : Nat → TExpr → Bool
-  | 0, _ => false
-  | fuel + 1, e =>
-    let rec constAddr : Nat → TExpr → Bool
-      | 0, _ => false
-      | fuel + 1, x => match x with
-        | .var _ true | .strLit .. => true
-        -- a `type_info` object has static storage duration ([expr.typeid]/1)
-        | .typeInfo _ => true
-        | .member _ _ a => constAddr fuel a
-        | .deref (.index _ _ (.decay a) i) => constAddr fuel a && (constEval t L consts i).isSome
-        | _ => false
-    match e with
-    | .intLit .. | .floatLit .. | .nullPtr | .zero _ => true
-    -- an implicitly defined default constructor of a polymorphic class is constexpr
-    -- ([class.default.ctor]/4): recording the dynamic type is part of a constant initialization
-    | .setDynamic .. => true
-    -- the construction states are part of it too (MODEL.md 9.1), and what is known to be initialized
-    -- ([except.ctor]/3)
-    | .setState .. | .done .. => true
-    -- the marks of full-expressions of its own ([intro.execution]/5)
-    | .fullStart | .fullEnd => true
-    | .addr x | .decay x => constAddr fuel x
-    | .build _ inits => inits.all (constInit t L consts fuel ·.2)
-    | .inThis _ x => constInit t L consts fuel x
-    | e => (constEval t L consts e).isSome || (constMemPtr t L consts e).isSome
+      else do
+        let inits ← dmiInits env 1000 ty []
+        let env' ← if d.constexpr then env.constexprVar env' d.name id ty global inits else pure env'
+        pure (env', id, ty, false, inits, none)
 
 def _root_.Cxx.TGlobal.classify (t : Target) (L : Layouts) (consts : Consts) (g : TGlobal) : TGlobal :=
   { g with constant := g.inits.all (constInit t L consts 1000 ·.2) }
+
+/-- The type of the subobject at `path` of an object of type `ty`. -/
+def cellTy (L : Layouts) : Ty → List Nat → Option Ty
+  | .array _ et _, _ :: rest => cellTy L et rest
+  | .classT c, k :: rest => do
+    let cl ← L.cls? c
+    let mt ← cl.members[k]?
+    cellTy L mt rest
+  | t, [] => some t
+  | _, _ :: _ => none
+
+/-- Whether an expression names an object with automatic storage duration. -/
+def autoRead : Nat → TExpr → Bool
+  | 0, _ => false
+  | fuel + 1, e => (match e with
+    | .var _ g => !g
+    | _ => false) || e.kids.any (autoRead fuel)
+
+/-- A literal of the scalar type with the value the constant evaluation gives it (`constEval`): its bits for a
+floating-point type, the underlying type's value for an enumeration. -/
+def Env.litOf (env : Env) (t : Ty) (v : Int) : Option TExpr :=
+  match t with
+  | .basic b => some (if b.isFloating then .floatLit b v.toNat else .intLit b v)
+  | .enumT id => some (.intLit (((env.enum? id).map (·.underlying)).getD .int) v)
+  | _ => none
+
+/-- [basic.start.static]/2: a constant initialization of a variable with static storage duration happens at the
+program's start, so one that reads an object with automatic storage duration usable in constant expressions (of
+a block variable declared before it, [expr.const.init]/7), which does not exist then, writes its values as
+literals; `none` if the subset's constant evaluation does not represent them. -/
+def Env.foldInit (env : Env) (ty : Ty) (pe : List Nat × TExpr) : Option (List (List Nat × TExpr)) :=
+  if !autoRead 100000 pe.2 then some [pe] else do
+    let vals ← constVals env.target env.layouts env.consts 1000 [pe]
+    vals.mapM fun (q, v) => do
+      let t ← cellTy env.layouts ty q
+      let x ← env.litOf t v
+      pure (q, x)
 
 /-- `TGlobal.classify` in the environment: a variable whose initialization the subset finds dynamic and
 which calls a function of the implementation's library, constexpr in the draft, could be
 constant-initialized ([basic.start.static]/2), which is not in the reference yet (`Env.constImpl`). -/
 def Env.classify (env : Env) (g : TGlobal) : Except Err TGlobal := do
   let g := g.classify env.target env.layouts env.consts
+  -- [dcl.constexpr]/6: a constexpr variable is constant-initialized ([expr.const.init]/5), so its
+  -- initialization is constant initialization ([basic.start.static]/2) where the subset's `constInit` does not
+  -- find it constant: a copy of a constant object's cells, or the temporary of a constexpr reference
+  let g := match g.id with
+    | .var id => if env.cxVars.contains id then { g with constant := true } else g
+    | _ => g
+  let g ← if g.constant && g.inits.any (fun (_, e) => autoRead 100000 e) then
+      match g.inits.mapM (env.foldInit g.ty) with
+      | some is => pure { g with inits := is.flatten }
+      | none => err env "a constant initialization of a variable with static storage duration that reads an object with automatic storage duration whose value the subset's constant evaluation does not represent is not in the reference yet"
+    else pure g
   if !g.constant then
     for (_, e) in g.inits do env.constImpl e
   pure g
@@ -5620,7 +6022,11 @@ def elabVars (env : Env) (line : Nat) : List VarDecl → List TStmt → Except E
       -- and dynamically initialized the first time control passes through its declaration
       -- ([stmt.dcl]/3)
       match d.ty with
-      | .ref .. => err env "a block variable of reference type with static storage duration is not in the reference yet"
+      | .ref .. => do
+        -- a constexpr one is checked first ([dcl.constexpr]/6, [expr.const.init]/4)
+        if d.constexpr then
+          let _ ← elabVar (env.addLocal d.name (.var ev)) d true (.local ⟨ev⟩)
+        err env "a block variable of reference type with static storage duration is not in the reference yet"
       | _ => do
         let (env, id, ty, _, inits, _) ← elabVar (env.addLocal d.name (.var ev)) d true (.local ⟨ev⟩)
         -- [basic.start.static]/2: constant initialization if its initializer is constant here
@@ -5894,7 +6300,7 @@ def Env.inClass (env : Env) (cls : ClassId) : Env :=
 /-- After a class nested in another: what `Env.after` keeps, and the static data members and
 constants it defined. -/
 def Env.afterNested (outer inner : Env) : Env :=
-  { outer.after inner with consts := inner.consts, staticGlobals := inner.staticGlobals }
+  { (outer.after inner).withConstsOf inner with staticGlobals := inner.staticGlobals }
 
 /-- The members of a class in declaration order, with its nested classes and enumerations among
 them: each nested definition after as many data members as were declared before it. -/
@@ -6828,7 +7234,7 @@ def elabItems (fuel : Nat) (env : Env) (d : ClassDef)
     | some (n, _) => err env s!"duplicate member '{n}'"
     | none =>
       let eenv := (new.zip ed.outerIds).foldl (fun env ((_, v), i) => env.bind (some i) { v with access := a, owner := some d.id }) eenv
-      elabItems fuel { env.after eenv with consts := eenv.consts } d pend fns place
+      elabItems fuel ((env.after eenv).withConstsOf eenv) d pend fns place
         ((new.map fun (n, v) => (n, v, a)).reverse ++ others) acc fields rest
   | .inl m =>
     if !m.static then do
@@ -6897,7 +7303,8 @@ def elabItems (fuel : Nat) (env : Env) (d : ClassDef)
         | .basic b => b.isInteger
         | .enumT _ => true
         | _ => false
-      let vd : VarDecl := { name := m.name, const := m.const, ty := m.ty, init := m.init, direct := m.direct, id := m.id }
+      let vd : VarDecl := { name := m.name, const := m.const, ty := m.ty, init := m.init, direct := m.direct, id := m.id,
+                            constexpr := m.constexpr }
       if m.inline || m.init.isSome then
         if !m.inline && !(m.const && integral) then
           return ← err senv s!"the static data member '{m.name}' is initialized in its class but is neither inline nor a const integral"
@@ -6912,8 +7319,8 @@ def elabItems (fuel : Nat) (env : Env) (d : ClassDef)
           | some (tid, tty, v) => [g, { id := .temp tid, ty := tty, inits := [([], v)], line := m.line }]
           | none => [g]
         let si : StaticInfo := { name := m.name, ty := ty, const := m.const || arrayConst ty, access := m.access, id := id,
-                                 inline := m.inline, hasInit := !m.inline }
-        let env := { env.after senv' with consts := senv'.consts, staticGlobals := gs ++ env.staticGlobals }
+                                 inline := m.inline, hasInit := !m.inline, constexpr := m.constexpr }
+        let env := { (env.after senv').withConstsOf senv' with staticGlobals := gs ++ env.staticGlobals }
         elabItems fuel (env.bind m.id (staticEntity si d.id)) d pend fns place others (si :: acc) fields rest
       else
         -- a declaration only: the variable of its key, which its definition declares again
@@ -7584,6 +7991,12 @@ def staticDef (env : Env) (d : VarDecl) (cls : ClassId) (line : Nat) : Except Er
     | err env s!"no static data member '{d.name}' is declared in the class"
   let some si := ci.statics.find? (·.id == vid)
     | err env s!"no static data member '{d.name}' is declared in the class"
+  -- [basic.def]/2: a declaration outside the class of one defined in it with `constexpr` is not a definition
+  -- (deprecated, [depr.static.constexpr]); [class.static.data]/4: without an initializer
+  if si.constexpr && d.init.isNone then
+    if d.ty != si.ty || (d.const || arrayConst d.ty) != si.const then
+      return ← err env s!"the redeclaration of '{d.name}' does not have the type of its declaration"   -- [basic.link]/11
+    return (env, [])
   -- [basic.def.odr]/2: one definition; an inline one is defined in its class
   if si.inline || env.staticsDefined.contains si.id then return ← err env s!"redefinition of '{d.name}'"
   if d.ty != si.ty || (d.const || arrayConst d.ty) != si.const then
@@ -7602,7 +8015,7 @@ def staticDef (env : Env) (d : VarDecl) (cls : ClassId) (line : Nat) : Except Er
     let gs := match tmp with
       | some (tid, tty, v) => [g, { id := .temp tid, ty := tty, inits := [([], v)], line := line }]
       | none => [g]
-    pure ({ env.after denv' with consts := denv'.consts }, gs)
+    pure ((env.after denv').withConstsOf denv', gs)
 
 /-- Semantic analysis of one top-level declaration, as soon as it is parsed (DESIGN.md, component
 3): a class at its closing brace, after the parser has read its complete-class contexts; the
@@ -7704,6 +8117,9 @@ def elabDecl1 (env : Env) (prog : Program) : TopDecl → Except Err (Env × Prog
       -- [basic.start.main]/3: a program that declares main static is ill-formed
       if f.static && f.name == "main" && f.ns.isNone then
         return ← err env "'main' is declared static ([basic.start.main]/3)"
+      -- and one that declares main inline
+      if f.inline && f.name == "main" && f.ns.isNone then
+        return ← err env "'main' is declared inline ([basic.start.main]/3)"
       -- [basic.link]/4: a function of a namespace with internal linkage has internal linkage, and so has
       -- one explicitly declared static (/3), in this declaration or an earlier one of the function
       -- ([dcl.stc]/6, its note and example; MODEL.md 14 [I]); so a linkage-specification gives it no
@@ -7796,6 +8212,9 @@ def elabDecl1 (env : Env) (prog : Program) : TopDecl → Except Err (Env × Prog
           else if !old.linkageOk f.static then
             err env s!"'{f.name}' is declared static after a declaration that gives its name external linkage ([dcl.stc]/6)"
           else if old.defined && (f.body.isSome || modelled) then err env s!"redefinition of '{f.name}'"   -- [basic.def.odr]/2
+          -- [dcl.inline]/4: no definition is reachable at the first declaration as inline
+          else if f.inline && !old.inline && old.defined then
+            err env s!"the first declaration of '{f.name}' as inline follows its definition ([dcl.inline]/4)"
           else do
             -- [dcl.fct.default]/4: later declarations add default arguments, and none is supplied
             -- twice ([basic.def.odr]/2: a default argument is a definable item)
@@ -7803,7 +8222,7 @@ def elabDecl1 (env : Env) (prog : Program) : TopDecl → Except Err (Env × Prog
               | some _, some _ => err env s!"a default argument of '{f.name}' is supplied again"
               | a, b => pure (a <|> b)
             let sig := old.redeclared (old.defined || f.body.isSome || modelled) merged (f.id.toList ++ old.ids)
-            let sig := { sig with cSpec := sig.cSpec || (inCSpec && sig.internal) }
+            let sig := { sig with cSpec := sig.cSpec || (inCSpec && sig.internal), inline := sig.inline || f.inline }
             pure { env with funs := (f.name, sig) :: env.funs.filter fun (_, s) => s.fn != fid }
         | none =>
           if !others.isEmpty && (f.cLinkage || others.any (·.2.cLinkage)) then
@@ -7814,7 +8233,8 @@ def elabDecl1 (env : Env) (prog : Program) : TopDecl → Except Err (Env × Prog
             pure { env with funs := (f.name, { ret := f.ret, retConst := f.retConst, params := ps, defined := f.body.isSome || modelled,
                                                fn := fid, defaults := ds, cLinkage := f.cLinkage, ids := f.id.toList,
                                                internal := f.static || env.internalNs 1000 f.ns,
-                                               cSpec := inCSpec && (f.static || env.internalNs 1000 f.ns) }) :: env.funs }
+                                               cSpec := inCSpec && (f.static || env.internalNs 1000 f.ns),
+                                               inline := f.inline }) :: env.funs }
       -- [dcl.fct.default]/4: in a declaration, each parameter after one with a default argument has
       -- one, supplied by it or an earlier declaration
       let sig := ((env.funs.find? fun (_, s) => s.fn == fid).map (·.2)).getD
@@ -8164,8 +8584,13 @@ def finish (env : Env) (prog : Program) : Except Err Program := do
     let isDefined (f : Lookup.FunId) : Bool := match env.funs.find? (·.2.fn == f) with
       | some (_, s) => s.defined
       | none => env.defined.contains f
+    let isInline (f : Lookup.FunId) : Bool := env.funs.any fun (_, s) => s.fn == f && s.inline
     match (called.filter (!isDefined ·)).partition (!env.implFun ·) with
-    | (f :: _, _) => .error s!"'{env.funName f}' is called but not defined"
+    -- [basic.def.odr]/13: a definition of an inline function odr-used is reachable from the end of the
+    -- definition domain (a diagnostic is required)
+    | (f :: _, _) =>
+      if isInline f then .error s!"the inline function '{env.funName f}' is odr-used but not defined in the translation unit ([basic.def.odr]/13)"
+      else .error s!"'{env.funName f}' is called but not defined"
     -- a function the implementation's headers declare and do not define (component 12): `type_info`'s
     -- members, which need the built-in hooks of `typeid`
     | ([], f :: _) =>
@@ -8187,7 +8612,8 @@ def finish (env : Env) (prog : Program) : Except Err Program := do
       -- gets a variable for it, which nothing observes.
       let undefined := env.classes.flatMap fun ci => (ci.statics.filter fun si =>
         !si.inline && !env.staticsDefined.contains si.id).map (ci, ·)
-      let usable (id : VarId) : Bool := env.consts.any (·.1 == id)
+      -- [expr.const.init]/7: a constexpr variable is usable in constant expressions whatever its type
+      let usable (id : VarId) : Bool := env.consts.any (·.1 == id) || env.cxVars.contains id
       let odr := (funs.flatMap fun f => (f.vbody ++ f.body).flatMap (TStmt.odrUses usable 1000000) ++
           (f.vinits ++ f.inits).flatMap (·.2.odrUses usable 1000000 0)) ++
         prog.globals.flatMap fun g => g.inits.flatMap (·.2.odrUses usable 1000000 0)

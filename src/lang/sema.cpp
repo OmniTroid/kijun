@@ -472,6 +472,7 @@ struct FunSig {
   // A declaration of it with internal linkage is in a linkage-specification of C language linkage, which
   // gives it none ([dcl.link]/5): its <encoding> differs between Clang and GCC (FunSig.cSpec).
   bool cSpec = false;
+  bool isInline = false;   // a declaration of it so far is declared `inline` ([dcl.inline]/2; FunSig.inline)
 };
 // What a function's body declares that has a name relative to the function (<local-name>, Itanium C++
 // ABI 5.1.7; [class.local]/1, [stmt.dcl]/3): a class or an enumeration whose declaration inhabits one of
@@ -654,6 +655,9 @@ struct StaticInfo {
   lookup::VarId id;   // its variable, whose key is member(class, name)
   bool isInline;   // its declaration in the class is its definition (/3)
   bool hasInit;    // a const integral one initialized in its class (/4)
+  // declared `constexpr` in its class ([dcl.constexpr]/1), so redeclared outside it without an initializer
+  // ([basic.def]/2, [depr.static.constexpr]; StaticInfo.constexpr)
+  bool isConstexpr = false;
 };
 // A constructor ([class.ctor]), declared by the program or implicitly.
 struct CtorInfo {
@@ -883,8 +887,23 @@ struct Sema {
   bool inSwitch = false;      // and the promoted type of the innermost switch condition
   Basic switchTy = Basic::Int;
   u32 initSinceSwitch = 0;    // initialized declarations in scope since the switch began ([stmt.dcl]/2)
-  struct Const { lookup::VarId id; u64 v; };
-  Vec<Const> consts;          // const integer variables usable in constant expressions
+  // A variable usable in constant expressions whose values constant evaluation reads (Env.consts): a scalar
+  // (`scalar`, `v`), or an object of type `ty` with its scalars' values by their paths, the last write first, in
+  // constCells from `cellsFrom` (`cellsN`).
+  struct Const { lookup::VarId id; u64 v; bool scalar = true; TypeId ty = 0; u32 cellsFrom = 0, cellsN = 0; };
+  // NotConstant in Elab.lean: why the initialization of a constexpr variable is not a constant expression.
+  enum class NotConst : u8 { Call, Read, Exception, Modification, Undefined, Automatic, Inactive, Unknown };
+  struct ConstCell { u32 pathFrom, pathN; u64 v; };
+  Vec<Const> consts;          // variables usable in constant expressions whose values constant evaluation reads
+  // Env.consts' values of objects: each Const's cells (`scalar` false), their paths in constPaths
+  Vec<ConstCell> constCells;
+  Vec<u32> constPaths;
+  // Env.potential, Env.unread and Env.cxVars in Elab.lean: the potentially-constant variables declared with an
+  // initializer and whether they may be constant-initialized ([expr.const.init]/5, /6), the constexpr variables
+  // whose values constant evaluation does not represent, and the constexpr variables
+  struct Potential { lookup::VarId id; bool ok; };
+  Vec<Potential> potential;
+  Vec<lookup::VarId> unread, cxVars;
   lookup::VarId incomplete;   // a variable whose array bound is not yet known, in its initializer
   Vec<EnumInfo> enums;
   const EnumInfo* switchEnum = nullptr;   // the scoped enumeration type of the innermost switch condition
@@ -5197,6 +5216,10 @@ struct Sema {
           return true;
         }
         R pr = rvalue(r);
+        // [expr.cast]/4, [expr.type.conv]/2: in C-style or functional notation the conversion may be a const_cast,
+        // one that casts away constness ([expr.const.cast]/8), outside the subset (castsAwayConst in Elab.lean)
+        if (!x.boolean && (castsAwayConst(x.ty, pr.ty) || (types[x.ty].kind == TyKind::Ref && !types[x.ty].c && r.c)))
+          return err("a cast in C-style or functional notation that casts away constness (a const_cast, [expr.cast]/4, [expr.const.cast]) is not in the reference yet");
         if (isPtr(x.ty) && isPtr(pr.ty) && types.isBasic(types[pr.ty].inner, Basic::Void)) {
           if (types[x.ty].c || !types[pr.ty].c) {
             u32 e = pr.e;
@@ -5456,17 +5479,11 @@ struct Sema {
         out = cmpFloat(formatOf(t, x.basic), static_cast<CmpOp>(x.op), a, b);
         return true;
       case TK::Load: {
-        u32 g = x.a;
-        // a comma's right operand, its left evaluated as constEval does (TK::Comma)
-        while (prog.exprs[g].kind == TK::Comma) {
-          if (!constDiscarded(prog.exprs[g].a)) return false;
-          g = prog.exprs[g].b;
-        }
-        const TExpr& v = prog.exprs[g];
-        if (v.kind != TK::Var) return false;
-        for (u32 i = consts.n; i > 0; i--)
-          if (consts[i - 1].id == v.obj.var) { out = consts[i - 1].v; return true; }
-        return false;
+        lookup::VarId id;
+        Path path;
+        if (!constPath(x.a, id, path)) return false;
+        const Const* k = constOf(id);
+        return k && constCell(*k, path, out);
       }
       case TK::IntConv: if (!constEval(x.a, a)) return false; out = convertBits(t, x.basic, a); return true;
       case TK::Neg: return constEval(x.a, a) && negInt(t, x.basic, a, out, u);
@@ -5539,6 +5556,97 @@ struct Sema {
   bool constDiscarded(u32 e) const {
     u64 v;
     return prog.exprs[e].kind == TK::Var || constEval(e, v);
+  }
+  // The entry of Env.consts for the variable, the latest.
+  const Const* constOf(lookup::VarId id) const {
+    for (u32 i = consts.n; i > 0; i--)
+      if (consts[i - 1].id == id) return &consts[i - 1];
+    return nullptr;
+  }
+  // constPath in Elab.lean: the variable and the path (outermost first) of a subobject named by a variable and
+  // subscripts with constant indices, member and base class subobjects, and a comma's right operand.
+  bool constPath(u32 e, lookup::VarId& id, Path& path) const {
+    const TExpr& x = prog.exprs[e];
+    switch (x.kind) {
+      case TK::Var:
+        if (x.obj.var.v == NONE) return false;
+        id = x.obj.var;
+        path = Path();
+        return true;
+      case TK::Comma: return constDiscarded(x.a) && constPath(x.b, id, path);
+      case TK::Deref: {
+        const TExpr& ix = prog.exprs[x.a];
+        if (ix.kind != TK::Index || prog.exprs[ix.a].kind != TK::Decay) return false;
+        u64 v;
+        if (!constPath(prog.exprs[ix.a].a, id, path) || !constEval(ix.b, v)) return false;
+        if (isSignedBasic(t, ix.basic2) && static_cast<long long>(v) < 0) return false;
+        path = path.with(v > 0xffffffffull ? 0xffffffffu : static_cast<u32>(v));
+        return !path.overflow;
+      }
+      // a member subobject or a base class subobject, by its index among the subobjects ([expr.ref]/8)
+      case TK::Member: case TK::Base:
+        if (!constPath(x.a, id, path)) return false;
+        path = path.with(static_cast<u32>(x.value2));
+        return !path.overflow;
+      default: return false;
+    }
+  }
+  // The active member of the union at `pre` (its first `n` steps) of a constant object: the member its last
+  // write writes to, or its first (constCell in Elab.lean).
+  u32 constActive(const Const& k, const Path& pre, u32 n) const {
+    for (u32 c = 0; c < k.cellsN; c++) {
+      const ConstCell& cell = constCells[k.cellsFrom + c];
+      if (cell.pathN <= n) continue;
+      bool prefix = true;
+      for (u32 i = 0; i < n && prefix; i++) prefix = constPaths[cell.pathFrom + i] == pre.p[i];
+      if (prefix) return constPaths[cell.pathFrom + n];
+    }
+    return 0;
+  }
+  // constCell and cellWhy in Elab.lean: the value of the scalar at `path` in a constant object, or why there is
+  // none (`why`): an index out of bounds (Undefined), a non-active member of a union (Inactive), else Unknown.
+  bool constCell(const Const& k, const Path& path, u64& out, NotConst* why = nullptr) const {
+    if (why) *why = NotConst::Unknown;
+    if (k.scalar) {
+      if (path.n != 0) return false;
+      out = k.v;
+      return true;
+    }
+    TypeId ty = k.ty;
+    for (u32 i = 0; i < path.n; i++) {
+      const Type& x = types[ty];
+      if (x.kind == TyKind::Array) {
+        if (path.p[i] >= x.bound) {
+          if (why) *why = NotConst::Undefined;
+          return false;
+        }
+        ty = x.inner;
+      } else if (x.kind == TyKind::Class) {
+        const ClassLayout* c = prog.layouts.cls(x.cls);
+        if (!c) return false;
+        if (c->isUnion && path.p[i] != constActive(k, path, i)) {
+          if (why) *why = NotConst::Inactive;
+          return false;
+        }
+        if (path.p[i] >= c->membersN || prog.layouts.memberWidths[c->widthsFrom + path.p[i]] != 0) return false;
+        ty = prog.layouts.member(*c, path.p[i]);
+      } else {
+        return false;
+      }
+    }
+    if (types[ty].kind == TyKind::Array || types[ty].kind == TyKind::Class) return false;
+    out = 0;
+    for (u32 c = 0; c < k.cellsN; c++) {
+      const ConstCell& cell = constCells[k.cellsFrom + c];
+      if (cell.pathN != path.n) continue;
+      bool same = true;
+      for (u32 i = 0; i < path.n && same; i++) same = constPaths[cell.pathFrom + i] == path.p[i];
+      if (same) {
+        out = cell.v;
+        break;
+      }
+    }
+    return true;
   }
 
   // The case and default labels of a switch body, not entering nested switches
@@ -5933,6 +6041,7 @@ struct Sema {
           break;
         }
         VarDecl vd{m.name, m.c, m.ty, m.init, false, m.direct, false};
+        vd.isConstexpr = m.isConstexpr;
         vd.id = m.id;
         lookup::VarId id;
         u32 from, n;
@@ -5951,7 +6060,7 @@ struct Sema {
         }
         if (tmp.id.v != NONE && !pushGlobal(TGlobal{Obj::ofTemp(tmp.id), tmp.ty, tmp.initFrom, 1})) { good = false; break; }
         if (!pushGlobal(TGlobal{Obj::ofVar(id), ty, from, n})) { good = false; break; }
-        sts.push(StaticInfo{m.name, ty, m.c || arrayConst(ty), m.access, id, m.isInline, !m.isInline});
+        sts.push(StaticInfo{m.name, ty, m.c || arrayConst(ty), m.access, id, m.isInline, !m.isInline, m.isConstexpr});
         bind(m.id, staticEntity(sts[sts.n - 1], d.id));
       } else {
         // a declaration only: the variable of its key, which its definition declares again
@@ -7527,6 +7636,13 @@ struct Sema {
       if (staticInfos[ci.sFrom + k].id == vid) sp = &staticInfos[ci.sFrom + k];
     if (!sp) return err("no static data member of that name is declared in the class");
     const StaticInfo si = *sp;
+    // [basic.def]/2: a declaration outside the class of one defined in it with `constexpr` is not a definition
+    // (deprecated, [depr.static.constexpr]); [class.static.data]/4: without an initializer
+    if (si.isConstexpr && d.init == NONE) {
+      if (d.ty != si.ty || (d.c || arrayConst(d.ty)) != si.c)
+        return err("the redeclaration of a static data member does not have the type of its declaration");   // [basic.link]/11
+      return true;
+    }
     // [basic.def.odr]/2: one definition; an inline one is defined in its class
     if (si.isInline || staticDefined(si.id)) return err("redefinition of a static data member");
     if (d.ty != si.ty || (d.c || arrayConst(d.ty)) != si.c)
@@ -7597,6 +7713,428 @@ struct Sema {
         return constEval(e, v) || constMemPtr(e, null, m);
       }
     }
+  }
+  // The operands of a typed expression (TExpr.kids in Elab.lean), as callsImpl visits them.
+  void kidsOf(u32 e, Vec<u32>& out) const {
+    const TExpr& x = prog.exprs[e];
+    if (x.kind == TK::Call || x.kind == TK::MCall || x.kind == TK::Ctor || x.kind == TK::Inherit)
+      for (u32 i = 0; i < x.argsN; i++) out.push(prog.args[x.argsFrom + i]);
+    if (x.kind == TK::Build)
+      for (u32 i = 0; i < x.argsN; i++) out.push(prog.inits[x.argsFrom + i].e);
+    if (x.kind == TK::Inherit) {
+      u64 lists[2] = {x.value, x.value2};
+      for (u64 list : lists)
+        for (u32 i = 0; i < u32(list); i++) out.push(prog.inits[u32(list >> 32) + i].e);
+    }
+    u32 abc[3] = {x.a, x.b, x.c};
+    for (u32 k : abc)
+      if (k != NONE) out.push(k);
+  }
+  // TExpr.varsRead in Elab.lean: whether the expression names one of the variables.
+  bool readsAny(u32 e, const Vec<lookup::VarId>& ids, u32 fuel = 100000) const {
+    if (e == NONE || fuel == 0) return false;
+    const TExpr& x = prog.exprs[e];
+    if (x.kind == TK::Var && x.obj.var.v != NONE)
+      for (u32 i = 0; i < ids.n; i++)
+        if (ids[i] == x.obj.var) return true;
+    Vec<u32> ks;
+    kidsOf(e, ks);
+    bool r = false;
+    for (u32 i = 0; i < ks.n && !r; i++) r = readsAny(ks[i], ids, fuel - 1);
+    free(ks.p);
+    return r;
+  }
+  // autoRead in Elab.lean: whether the expression names an object with automatic storage duration.
+  bool autoRead(u32 e, u32 fuel = 100000) const {
+    if (e == NONE || fuel == 0) return false;
+    const TExpr& x = prog.exprs[e];
+    if (x.kind == TK::Var && !x.flag) return true;
+    Vec<u32> ks;
+    kidsOf(e, ks);
+    bool r = false;
+    for (u32 i = 0; i < ks.n && !r; i++) r = autoRead(ks[i], fuel - 1);
+    free(ks.p);
+    return r;
+  }
+  // autoRoot and autoAddrOf in Elab.lean: whether the glvalue designates an object with automatic storage
+  // duration or a subobject of one, and whether an expression takes the address of one.
+  bool autoRoot(u32 e, u32 fuel) const {
+    if (fuel == 0) return false;
+    const TExpr& x = prog.exprs[e];
+    if (x.kind == TK::Var) return !x.flag;
+    if (x.kind == TK::Member || x.kind == TK::Base) return autoRoot(x.a, fuel - 1);
+    if (x.kind == TK::Deref && prog.exprs[x.a].kind == TK::Index && prog.exprs[prog.exprs[x.a].a].kind == TK::Decay)
+      return autoRoot(prog.exprs[prog.exprs[x.a].a].a, fuel - 1);
+    return false;
+  }
+  bool autoAddrOf(u32 e, u32 fuel) const {
+    if (e == NONE || fuel == 0) return false;
+    const TExpr& x = prog.exprs[e];
+    if ((x.kind == TK::Addr || x.kind == TK::Decay) && autoRoot(x.a, 1000)) return true;
+    Vec<u32> ks;
+    kidsOf(e, ks);
+    bool r = false;
+    for (u32 i = 0; i < ks.n && !r; i++) r = autoAddrOf(ks[i], fuel - 1);
+    free(ks.p);
+    return r;
+  }
+  // Env.notUsable in Elab.lean ([expr.const.init]/7).
+  bool notUsable(lookup::VarId id) const {
+    for (u32 i = potential.n; i > 0; i--)
+      if (potential[i - 1].id == id) return !potential[i - 1].ok;
+    return true;
+  }
+  // Env.userFn in Elab.lean: a function the program declares, not constexpr in the subset.
+  bool userFn(lookup::FunId f) const {
+    for (u32 i = 0; i < funs.n; i++)
+      if (funs[i].fn == f) return true;
+    for (u32 i = 0; i < recs.n; i++)
+      if (recs[i].fn == f) return true;
+    for (u32 c = 0; c < classes.n; c++) {
+      const ClassInfo& ci = classes[c];
+      for (u32 i = 0; i < ci.mN; i++)
+        if (methodInfos[ci.mFrom + i].fn == f) return true;
+      for (u32 i = 0; i < ci.cN; i++) {
+        const CtorInfo& k = ctorInfos[ci.cFrom + i];
+        if (k.fn == f && k.user && !k.inh) return true;
+      }
+      for (u32 i = 0; i < ci.aN; i++)
+        if (assignInfos[ci.aFrom + i].fn == f && assignInfos[ci.aFrom + i].user) return true;
+      if (ci.userDtor && ci.dtor == f) return true;
+    }
+    return false;
+  }
+  // whyNot and whyNotL in Elab.lean: the first rule of NotConstant the evaluation of `e` meets.
+  NotConst whyNot(u32 e, u32 fuel) const {
+    if (fuel == 0) return NotConst::Unknown;
+    const TExpr& x = prog.exprs[e];
+    u64 v;
+    // the first of the operands that constant evaluation does not find constant, else `own`
+    auto first = [&](u32 a, u32 b, NotConst own) {
+      if (!constEval(a, v)) return whyNot(a, fuel - 1);
+      if (b != NONE && !constEval(b, v)) return whyNot(b, fuel - 1);
+      return own;
+    };
+    switch (x.kind) {
+      case TK::Call: case TK::MCall: case TK::Ctor: case TK::Inherit:
+        return userFn(x.fn) ? NotConst::Call : NotConst::Unknown;
+      case TK::ThrowE: case TK::Rethrow: return NotConst::Exception;
+      case TK::Assign: case TK::Compound: case TK::PostIncr: return NotConst::Modification;
+      case TK::Load: {
+        lookup::VarId id;
+        Path path;
+        if (!constPath(x.a, id, path)) return whyNotL(x.a, fuel - 1);
+        if (notUsable(id)) return NotConst::Read;
+        const Const* k = constOf(id);
+        if (!k) return NotConst::Unknown;
+        NotConst why;
+        u64 o;
+        if (constCell(*k, path, o, &why)) return NotConst::Unknown;
+        return why;
+      }
+      case TK::IntConv: case TK::BitNot: case TK::LogNot: case TK::FloatConv: return first(x.a, NONE, NotConst::Unknown);
+      case TK::Neg: case TK::FNeg: case TK::EnumConv: return first(x.a, NONE, NotConst::Undefined);
+      case TK::Arith: case TK::Shift: case TK::FArith: return first(x.a, x.b, NotConst::Undefined);
+      case TK::Cmp: case TK::FCmp: return first(x.a, x.b, NotConst::Unknown);
+      case TK::LogAnd: case TK::LogOr: return first(x.a, NONE, whyNot(x.b, fuel - 1));
+      case TK::Cond:
+        if (x.flag) return NotConst::Unknown;
+        if (!constEval(x.a, v)) return whyNot(x.a, fuel - 1);
+        return whyNot(v != 0 ? x.b : x.c, fuel - 1);
+      case TK::Comma:
+        if (prog.exprs[x.a].kind == TK::Var) return whyNot(x.b, fuel - 1);
+        return first(x.a, NONE, whyNot(x.b, fuel - 1));
+      case TK::Addr: case TK::Decay: case TK::Temp: case TK::InThis: return whyNotL(x.a, fuel - 1);
+      case TK::Build:
+        for (u32 i = 0; i < x.argsN; i++)
+          if (!constInit(prog.inits[x.argsFrom + i].e, 1000)) return whyNot(prog.inits[x.argsFrom + i].e, fuel - 1);
+        return NotConst::Unknown;
+      default: return NotConst::Unknown;
+    }
+  }
+  NotConst whyNotL(u32 e, u32 fuel) const {
+    if (fuel == 0) return NotConst::Unknown;
+    const TExpr& x = prog.exprs[e];
+    u64 v;
+    if (x.kind == TK::Deref && prog.exprs[x.a].kind == TK::Index && prog.exprs[prog.exprs[x.a].a].kind == TK::Decay) {
+      if (!constEval(prog.exprs[x.a].b, v)) return whyNot(prog.exprs[x.a].b, fuel - 1);
+      return whyNotL(prog.exprs[prog.exprs[x.a].a].a, fuel - 1);
+    }
+    if (x.kind == TK::Member || x.kind == TK::Base) return whyNotL(x.a, fuel - 1);
+    if (x.kind == TK::Var || x.kind == TK::StrLit || x.kind == TK::TypeInfo) return NotConst::Unknown;
+    return whyNot(e, fuel - 1);
+  }
+  // constInitCx in Elab.lean: constInit for a constexpr variable, also a copy of an object of a constant
+  // variable whose values constant evaluation represents, and (`automatic`) the address of an object with
+  // automatic storage duration ([expr.const.init]/2, /3).
+  bool autoAddr(u32 e, u32 fuel) const {
+    if (fuel == 0) return false;
+    const TExpr& x = prog.exprs[e];
+    u64 v;
+    if (x.kind == TK::Var || x.kind == TK::StrLit || x.kind == TK::TypeInfo) return true;
+    if (x.kind == TK::Member) return autoAddr(x.a, fuel - 1);
+    if (x.kind == TK::Deref && prog.exprs[x.a].kind == TK::Index && prog.exprs[prog.exprs[x.a].a].kind == TK::Decay)
+      return autoAddr(prog.exprs[prog.exprs[x.a].a].a, fuel - 1) && constEval(prog.exprs[x.a].b, v);
+    return false;
+  }
+  bool constInitCx(u32 e, bool automatic, u32 fuel) const {
+    if (fuel == 0) return false;
+    if (constInit(e, fuel)) return true;
+    const TExpr& x = prog.exprs[e];
+    switch (x.kind) {
+      case TK::Addr: case TK::Decay: return automatic && autoAddr(x.a, fuel - 1);
+      case TK::Build:
+        for (u32 i = 0; i < x.argsN; i++)
+          if (!constInitCx(prog.inits[x.argsFrom + i].e, automatic, fuel - 1)) return false;
+        return true;
+      case TK::InThis: return constInitCx(x.a, automatic, fuel - 1);
+      case TK::Load: {
+        if (!isClass(static_cast<TypeId>(x.value))) return false;
+        lookup::VarId id;
+        Path path;
+        return constPath(x.a, id, path) && constOf(id) != nullptr;
+      }
+      default: return false;
+    }
+  }
+  // constexprVerdict in Elab.lean ([dcl.constexpr]/6, [expr.const.init]/4): none (true) if the initialization
+  // is constant-initializable as far as constant evaluation finds, else the first rule that makes one of its
+  // expressions not a constant expression.
+  bool constexprVerdict(bool isStatic, const TInit* inits, u32 n, NotConst& r) const {
+    for (u32 i = 0; i < n; i++) {
+      u32 e = inits[i].e;
+      if (constInit(e, 1000) || constInitCx(e, !isStatic, 1000)) continue;
+      r = whyNot(e, 1000);
+      if (r == NotConst::Unknown && isStatic && autoAddrOf(e, 1000)) r = NotConst::Automatic;
+      return false;
+    }
+    return true;
+  }
+  // castsAwayConst in Elab.lean ([expr.const.cast]/8): some level of `to` drops a const of `from`.
+  bool castsAwayConst(TypeId to, TypeId from) const {
+    for (u32 k = 0; k < 64; k++) {
+      const Type& a = types[to];
+      const Type& b = types[from];
+      bool ptrs = a.kind == TyKind::Ptr && b.kind == TyKind::Ptr;
+      bool mems = a.kind == TyKind::MemPtr && b.kind == TyKind::MemPtr;
+      if (!ptrs && !mems) return false;
+      if (b.c && !a.c) return true;
+      to = a.inner;
+      from = b.inner;
+    }
+    return false;
+  }
+  // NotConstant.message in Elab.lean.
+  static const char* notConstMessage(NotConst r) {
+    switch (r) {
+      case NotConst::Call: return "it invokes a non-constexpr function ([expr.const.core]/2)";
+      case NotConst::Read: return "it applies the lvalue-to-rvalue conversion to a variable that is not usable in constant expressions ([expr.const.core]/2, [expr.const.init]/7)";
+      case NotConst::Exception: return "it constructs an exception object that its evaluation does not destroy, or rethrows ([expr.const.core]/2)";
+      case NotConst::Modification: return "it modifies an object whose lifetime did not begin within its evaluation ([expr.const.core]/2)";
+      case NotConst::Undefined: return "an operation it evaluates has undefined behavior, or a finite arithmetic operation gives a result that is not ([expr.const.core]/2)";
+      case NotConst::Automatic: return "the address of an object with automatic storage duration is not constexpr-representable at namespace scope ([expr.const.init]/2, /3, /4)";
+      case NotConst::Inactive: return "it applies the lvalue-to-rvalue conversion to a non-active member of a union ([expr.const.core]/2)";
+      default: return "the subset cannot decide";
+    }
+  }
+  // constVals in Elab.lean: the values a constant initialization writes to the scalars of an object, by their
+  // paths, in the order of the writes, appended to `out` (paths in `paths`); false if one is not a value constant
+  // evaluation represents.
+  struct CellVal { Path path; u64 v; };
+  bool constVals(const TInit* inits, u32 n, const Path& prefix, Vec<CellVal>& out, u32 fuel) const {
+    if (fuel == 0) return false;
+    for (u32 i = 0; i < n; i++) {
+      Path p = prefix.then(prog.paths.p + inits[i].pathFrom, inits[i].pathN);
+      if (p.overflow) return false;
+      const TExpr& x = prog.exprs[inits[i].e];
+      switch (x.kind) {
+        case TK::SetDynamic: case TK::SetState: case TK::Done: case TK::FullStart: case TK::FullEnd: case TK::Zero: break;
+        case TK::Build:
+          if (!constVals(prog.inits.p + x.argsFrom, x.argsN, p, out, fuel - 1)) return false;
+          break;
+        case TK::InThis: {
+          TInit one{0, 0, x.a};
+          if (!constVals(&one, 1, p, out, fuel - 1)) return false;
+          break;
+        }
+        default: {
+          if (x.kind == TK::Load && isClass(static_cast<TypeId>(x.value))) {
+            lookup::VarId id;
+            Path src;
+            if (!constPath(x.a, id, src)) return false;
+            const Const* k = constOf(id);
+            if (!k) return false;
+            if (k->scalar) {
+              if (src.n == 0) out.push(CellVal{p, k->v});
+              break;
+            }
+            // the source's cells in the order of their writes (stored last first)
+            for (u32 c = k->cellsN; c > 0; c--) {
+              const ConstCell& cell = constCells[k->cellsFrom + c - 1];
+              if (cell.pathN < src.n) continue;
+              bool prefixOk = true;
+              for (u32 j = 0; j < src.n && prefixOk; j++) prefixOk = constPaths[cell.pathFrom + j] == src.p[j];
+              if (!prefixOk) continue;
+              Path q = p.then(constPaths.p + cell.pathFrom + src.n, cell.pathN - src.n);
+              if (q.overflow) return false;
+              out.push(CellVal{q, cell.v});
+            }
+            break;
+          }
+          u64 v;
+          if (!constEval(inits[i].e, v)) return false;
+          out.push(CellVal{p, v});
+        }
+      }
+    }
+    return true;
+  }
+  // Env.literal in Elab.lean ([dcl.constexpr]/6, [basic.types.general]/9).
+  bool literal(TypeId ty, u32 fuel) const {
+    if (fuel == 0) return false;
+    if (types[ty].kind == TyKind::Array) return literal(types[ty].inner, fuel - 1);
+    if (types[ty].kind != TyKind::Class) return true;
+    const ClassInfo* ci = classById(types[ty].cls);
+    if (!ci) return false;
+    auto constexprCtor = [&](const CtorInfo& c) {
+      if (c.deleted || c.copy) return false;
+      if (!c.inh) return !c.user;
+      const ClassInfo* b = classById(c.origin);
+      if (!b) return false;
+      for (u32 i = 0; i < b->cN; i++) {
+        const CtorInfo& k = ctorInfos[b->cFrom + i];
+        if (k.fn == c.fn && !k.user && !k.inh) return true;
+      }
+      return false;
+    };
+    auto unionOk = [&](const ClassInfo& u) {
+      if (u.n == 0) return true;
+      for (u32 i = 0; i < u.n; i++)
+        if (literal(memberInfos[u.from + i].ty, fuel - 1)) return true;
+      return false;
+    };
+    bool anyCtor = false;
+    for (u32 i = 0; i < ci->cN; i++) anyCtor = anyCtor || constexprCtor(ctorInfos[ci->cFrom + i]);
+    if (ci->userDtor || ci->dtorDeleted) return false;
+    if (ci->isUnion) return (ci->aggregate && unionOk(*ci)) || anyCtor;
+    for (u32 i = 0; i < ci->n; i++) {
+      const MemberInfo& m = memberInfos[ci->from + i];
+      if (m.anon) {
+        const ClassInfo* u = isClass(m.ty) ? classById(types[m.ty].cls) : nullptr;
+        if (!u || !unionOk(*u)) return false;
+      } else if (!literal(m.ty, fuel - 1)) {
+        return false;
+      }
+    }
+    return ci->aggregate || anyCtor;
+  }
+  // Env.constexprVar in Elab.lean ([dcl.constexpr]/6, [expr.const.init]): the constexpr variable `id` of type `ty`,
+  // with static storage duration if `isStatic`, initialized by `inits`.
+  bool constexprVar(lookup::VarId id, TypeId ty, bool isStatic, const TInit* inits, u32 n) {
+    NotConst r = NotConst::Unknown;
+    if (!constexprVerdict(isStatic, inits, n, r)) {
+      for (u32 i = 0; i < n; i++)
+        if (!constImpl(inits[i].e)) return false;
+      if (r == NotConst::Unknown) return err("the constant evaluation of the initializer of the constexpr variable is not in the reference yet");
+      char m[600];
+      snprintf(m, sizeof m, "the constexpr variable is not constant-initializable: %s ([dcl.constexpr]/6)", notConstMessage(r));
+      return err(m);
+    }
+    potential.push(Potential{id, true});
+    cxVars.push(id);
+    if (constOf(id)) return true;
+    if (types[ty].kind == TyKind::Ref) {
+      unread.push(id);
+      return true;
+    }
+    Vec<CellVal> vals;
+    if (!constVals(inits, n, Path(), vals, 1000)) {
+      free(vals.p);
+      unread.push(id);
+      return true;
+    }
+    Const k{id, 0, false, ty, constCells.n, vals.n};
+    if (vals.n == 1 && vals[0].path.n == 0 && types[ty].kind != TyKind::Array && types[ty].kind != TyKind::Class) {
+      k.scalar = true;
+      k.v = vals[0].v;
+      k.cellsN = 0;
+    } else {
+      // the last write first, which constCell reads
+      for (u32 i = vals.n; i > 0; i--) {
+        constCells.push(ConstCell{constPaths.n, vals[i - 1].path.n, vals[i - 1].v});
+        for (u32 j = 0; j < vals[i - 1].path.n; j++) constPaths.push(vals[i - 1].path.p[j]);
+      }
+    }
+    free(vals.p);
+    consts.push(k);
+    return true;
+  }
+  // cellTy, Env.litOf and Env.foldInit in Elab.lean ([basic.start.static]/2): a constant initialization of a
+  // variable with static storage duration that reads an object with automatic storage duration writes its values
+  // as literals; false if constant evaluation does not represent them.
+  bool cellTy(TypeId ty, const Path& p, TypeId& out) {
+    for (u32 i = 0; i < p.n; i++) {
+      if (types[ty].kind == TyKind::Array) {
+        ty = types[ty].inner;
+      } else if (types[ty].kind == TyKind::Class) {
+        const ClassLayout* c = prog.layouts.cls(types[ty].cls);
+        if (!c || p.p[i] >= c->membersN) return false;
+        ty = prog.layouts.member(*c, p.p[i]);
+      } else {
+        return false;
+      }
+    }
+    out = ty;
+    return true;
+  }
+  bool litOf(TypeId ty, u64 v, u32& out) {
+    if (types[ty].kind == TyKind::Basic) {
+      Basic b = types[ty].basic;
+      if (isFloating(b)) {
+        out = mk(TK::FloatLit);
+        prog.exprs[out].basic = b;
+        prog.exprs[out].value = v;
+      } else {
+        out = intLit(b, v);
+      }
+      return true;
+    }
+    if (types[ty].kind == TyKind::Enum) {
+      const EnumInfo* i = enumOf(ty);
+      out = intLit(i ? i->underlying : Basic::Int, v);
+      return true;
+    }
+    return false;
+  }
+  bool foldInit(TGlobal& g) {
+    bool any = false;
+    for (u32 k = 0; k < g.initN; k++) any = any || autoRead(prog.inits[g.initFrom + k].e);
+    if (!any) return true;
+    Vec<TInit> out;
+    bool good = true;
+    for (u32 k = 0; good && k < g.initN; k++) {
+      TInit in = prog.inits[g.initFrom + k];
+      if (!autoRead(in.e)) {
+        out.push(in);
+        continue;
+      }
+      Vec<CellVal> vals;
+      good = constVals(&in, 1, Path(), vals, 1000);
+      for (u32 i = 0; good && i < vals.n; i++) {
+        TypeId t;
+        u32 lit;
+        good = cellTy(g.ty, vals[i].path, t) && litOf(t, vals[i].v, lit);
+        if (good) out.push(at(vals[i].path, lit));
+      }
+      free(vals.p);
+    }
+    if (good) {
+      g.initFrom = prog.inits.n;
+      g.initN = out.n;
+      for (u32 i = 0; i < out.n; i++) prog.inits.push(out[i]);
+    }
+    free(out.p);
+    return good || err("a constant initialization of a variable with static storage duration that reads an object with automatic storage duration whose value the subset's constant evaluation does not represent is not in the reference yet");
   }
   // Whether `e` calls a function of the implementation's library (implFun), which the draft makes
   // constexpr ([exception], [bad.cast], [bad.typeid]) and the subset does not (Env.callsImpl).
@@ -8178,6 +8716,9 @@ struct Sema {
   bool constImpl(u32 e) {
     if (callsImpl(e))
       return err("the constant evaluation of a function of the implementation's library, constexpr in the draft ([exception], [bad.cast], [bad.typeid]), is not in the reference yet");
+    // a constexpr variable is usable in constant expressions ([expr.const.init]/7) whatever its type
+    if (unread.n > 0 && readsAny(e, unread))
+      return err("the constant evaluation of a constexpr variable whose value the subset's constant evaluation does not represent (MODEL.md 9.2) is not in the reference yet");
     return true;
   }
   // elabAnon in Elab.lean: the anonymous union variable `d` declares ([class.union.anon]/1), a variable
@@ -8214,6 +8755,10 @@ struct Sema {
   bool pushGlobal(TGlobal g) {
     g.constant = true;
     for (u32 k = 0; k < g.initN; k++) g.constant = g.constant && constInit(prog.inits[g.initFrom + k].e, 1000);
+    // [dcl.constexpr]/6: a constexpr variable is constant-initialized ([expr.const.init]/5), so its initialization is
+    // constant initialization ([basic.start.static]/2) (Env.classify in Elab.lean)
+    for (u32 i = 0; i < cxVars.n && g.obj.var.v != NONE; i++) g.constant = g.constant || cxVars[i] == g.obj.var;
+    if (g.constant && !foldInit(g)) return false;
     if (!g.constant)
       for (u32 k = 0; k < g.initN; k++)
         if (!constImpl(prog.inits[g.initFrom + k].e)) return false;
@@ -10929,13 +11474,29 @@ struct Sema {
     // [class.dtor]/14: the variable's destructor is invoked at the exit of its block, or at
     // termination for static storage duration, in the context of its construction
     if (types[ty].kind != TyKind::Ref && !dtorCheck(ty)) return false;
+    // [dcl.constexpr]/6: a constexpr variable is initialized (without an initializer, a class type, or an array of
+    // one, that is const-default-constructible, [dcl.init.general]/7), and of literal type
+    if (d.isConstexpr && d.init == NONE) {
+      TypeId e = ty;
+      while (types[e].kind == TyKind::Array) e = types[e].inner;
+      if (!isClass(e) || !constDefault(ty)) return err("the constexpr variable is not initialized ([dcl.constexpr]/6: it shall be initialized)");
+    }
+    if (d.isConstexpr && !literal(ty, 1000))
+      return err("the constexpr variable does not have a literal type ([dcl.constexpr]/6, [basic.types.general]/9)");
     // [basic.scope.pdecl]/1: the name is in scope in its own initializer
     past(d.id);
     if (!declare(d.id, d.prior, d.name, d.c, ty, global, key, id)) return false;
     zero = false;
     initFrom = prog.inits.n;
     initN = 0;
-    if (types[ty].kind == TyKind::Ref) return refVar(d, global, ty, initFrom, initN, tmp);
+    if (types[ty].kind == TyKind::Ref) {
+      if (!refVar(d, global, ty, initFrom, initN, tmp)) return false;
+      if (!d.isConstexpr) return true;
+      // [dcl.constexpr]/6: the temporary a constexpr reference is bound to is part of its constant initialization
+      if (tmp.id.v == NONE) return constexprVar(id, ty, global, prog.inits.p + initFrom, initN);
+      TInit both[2] = {prog.inits[tmp.initFrom], prog.inits[initFrom]};
+      return constexprVar(id, ty, global, both, 2);
+    }
     if (d.init == NONE) {
       // [dcl.init.general]/6: default-initialization of a class calls its default constructor,
       // which must not be deleted ([class.default.ctor]/2)
@@ -10949,6 +11510,7 @@ struct Sema {
       initN = out.n;
       for (u32 i = 0; i < out.n; i++) prog.inits.push(out[i]);
       free(out.p);
+      if (good && d.isConstexpr) good = constexprVar(id, ty, global, prog.inits.p + initFrom, initN);
       return good;
     }
     Vec<TInit> out;
@@ -10964,6 +11526,14 @@ struct Sema {
       // the draft could make it usable in constant expressions through the implementation's library
       else if (d.c && isIntTy(ty))
         for (u32 i = 0; i < out.n && good; i++) good = constImpl(out[i].e);
+      // [expr.const.init]/6: potentially-constant, of const-qualified integral or enumeration type; it may be
+      // constant-initialized unless a rule of [expr.const.core]/2 makes its initialization not constant
+      if (good && d.c && !d.isConstexpr && (isIntTy(ty) || types[ty].kind == TyKind::Enum)) {
+        bool ok = true;
+        for (u32 i = 0; i < out.n && ok; i++) ok = constEval(out[i].e, v) || whyNot(out[i].e, 1000) == NotConst::Unknown;
+        potential.push(Potential{id, ok});
+      }
+      if (good && d.isConstexpr) good = constexprVar(id, ty, global, out.p, out.n);
       initFrom = prog.inits.n;
       initN = out.n;
       for (u32 i = 0; i < out.n; i++) prog.inits.push(out[i]);
@@ -11070,6 +11640,14 @@ struct Sema {
             // and dynamically initialized the first time control passes through its declaration
             // ([stmt.dcl]/3)
             if (types[d.ty].kind == TyKind::Ref) {
+              // a constexpr one is checked first ([dcl.constexpr]/6, [expr.const.init]/4)
+              if (d.isConstexpr) {
+                addLocal(d.name, LocalKind::Var, d.id);
+                if (!var(d, true, lookup::VarKey::mkLocal(lookup::EventId{d.id}), vid, ty, zero, from, n, tmp)) {
+                  good = false;
+                  break;
+                }
+              }
               good = err("a block variable of reference type with static storage duration is not in the reference yet");
               break;
             }
@@ -11663,6 +12241,8 @@ struct Sema {
       }
       // [basic.start.main]/3: a program that declares main static is ill-formed
       if (f.isStatic && f.name == Str("main") && f.ns.v == NONE) return err("'main' is declared static ([basic.start.main]/3)");
+      // and one that declares main inline
+      if (f.isInline && f.name == Str("main") && f.ns.v == NONE) return err("'main' is declared inline ([basic.start.main]/3)");
       // [basic.link]/4: a function of a namespace with internal linkage has internal linkage, and so has
       // one explicitly declared static (/3), in this declaration or an earlier one of the function
       // ([dcl.stc]/6, its note and example; MODEL.md 14 [I]); so a linkage-specification gives it no
@@ -11842,6 +12422,11 @@ struct Sema {
           return err(m);
         }
         if (old->defined && (f.hasBody || modelled)) { free(ds.p); return err("redefinition of a function"); }  // [basic.def.odr]/2
+        // [dcl.inline]/4: no definition is reachable at the first declaration as inline
+        if (f.isInline && !old->isInline && old->defined) {
+          free(ds.p);
+          return err("the first declaration of a function as inline follows its definition ([dcl.inline]/4)");
+        }
         // [dcl.fct.default]/4: later declarations add default arguments, none supplied twice
         // ([basic.def.odr]/2: a default argument is a definable item)
         for (u32 k = 0; k < f.paramsN; k++) {
@@ -11851,6 +12436,7 @@ struct Sema {
         old->defined = old->defined || f.hasBody || modelled;
         if (f.id != NONE) old->ids.push(f.id);
         old->cSpec = old->cSpec || (inCSpec && old->internal);
+        old->isInline = old->isInline || f.isInline;
         free(ds.p);
       } else {
         if (others > 0 && (f.cLinkage || otherC)) {
@@ -11870,6 +12456,7 @@ struct Sema {
         if (f.id != NONE) s.ids.push(f.id);
         s.internal = f.isStatic || internalNs(f.ns);
         s.cSpec = inCSpec && s.internal;
+        s.isInline = f.isInline;
         funs.push(s);
         old = &funs[funs.n - 1];
       }
@@ -12125,6 +12712,9 @@ struct Sema {
   bool usableConst(lookup::VarId id) const {
     for (u32 i = 0; i < consts.n; i++)
       if (consts[i].id == id) return true;
+    // [expr.const.init]/7: a constexpr variable is usable in constant expressions whatever its type
+    for (u32 i = 0; i < cxVars.n; i++)
+      if (cxVars[i] == id) return true;
     return false;
   }
   bool odrUses(u32 e, lookup::VarId id, int mode, u32 fuel) const {
@@ -12210,6 +12800,11 @@ struct Sema {
                  ci ? ci->name.n : 0, ci ? ci->name.p : "", k.name.n, k.name.p);
         return err(m);
       }
+      // [basic.def.odr]/13: a definition of an inline function odr-used is reachable from the end of the
+      // definition domain (a diagnostic is required)
+      for (u32 i = 0; i < funs.n; i++)
+        if (funs[i].fn == x.fn && funs[i].isInline)
+          return err("the inline function is odr-used but not defined in the translation unit ([basic.def.odr]/13)");
       return err(k.tag == lookup::FunKind::Ctor     ? "a constructor is called but not defined"
                  : k.tag == lookup::FunKind::Free ? "a function is called but not defined"
                  : k.isStatic                     ? "a static member function is called but not defined"
