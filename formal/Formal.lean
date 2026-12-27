@@ -19,3 +19,4 @@ import Formal.Adl
 import Formal.Headers
 import Formal.Typeid
 import Formal.LocalName
+import Formal.TypedefLink

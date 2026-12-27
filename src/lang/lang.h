@@ -244,6 +244,16 @@ struct ClassDef {
   // Defined in a header of the implementation (pp::Origin::Impl, component 12): its member functions,
   // the implicitly declared ones included, are the library's (Sema::implFun).
   bool impl = false;
+  // The number of type aliases its member-specification declares ([class.mem.general]/5: nested types,
+  // members other than member classes and enumerations, which [dcl.typedef]/5 restricts); Lean's
+  // ClassDef.typeAliases has their names.
+  u32 typeAliases = 0;
+  // For an unnamed class defined in a typedef declaration, its typedef name for linkage purposes
+  // ([dcl.typedef]/4): the first typedef-name the declaration declares to be of its type, and the line of
+  // that declarator (Parser::aliasDeclarators).
+  bool hasLink = false;
+  Str linkName;
+  u32 linkLine = 0;
 };
 // A nested type defined in a member-specification ([class.mem.general]/5): a class (an index
 // in `classes`) or an enumeration (an index in `enums`, with the access of its
@@ -275,6 +285,10 @@ struct EnumDef {
   u32 nameId = 0xffffffffu, namePrior = 0xffffffffu;
   u32 idsFrom = 0, outerFrom = 0, outerN = 0, outerPriorsFrom = 0;
   u32 done = 0;
+  // For an unnamed enumeration defined in a typedef declaration, its typedef name for linkage purposes
+  // ([dcl.typedef]/4), as ClassDef's.
+  bool hasLink = false;
+  Str linkName;
 };
 
 // initializer-clause: an expression or a braced-init-list ([dcl.init.general]/1), or a

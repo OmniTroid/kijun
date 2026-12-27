@@ -1398,6 +1398,91 @@ def notTypedef (st : State) (n : String) (ts : List Token) : Except Err Unit := 
   | some (_, true) => fail ts s!"'{n}' is declared as a typedef-name in this scope"
   | _ => pure ()
 
+/-- Whether the tokens begin an enum-specifier or an opaque-enum-declaration rather than
+a use of an enumeration's name. -/
+def startsEnumDef : List Token → Bool
+  | { tok := .keyword "enum", .. } :: rest =>
+    let rest := if isKw "class" rest || isKw "struct" rest then rest.drop 1 else rest
+    let rest := match rest with
+      | { tok := .ident _, .. } :: r => r
+      | r => r
+    isPunct "{" rest || isPunct ":" rest
+  | _ => false
+
+/-- Whether the tokens begin a class-specifier or a declaration `class-key identifier ;`
+rather than a use of a class name ([class.pre]/1, [dcl.type.elab]/2). The class-head-name may
+be qualified ([class.pre]/3). -/
+def startsClassDef : List Token → Bool
+  | { tok := .keyword k, .. } :: rest =>
+    (k == "struct" || k == "class" || k == "union") &&
+    match rest with
+    | { tok := .ident _, .. } :: { tok := .punct "::", .. } :: _ => qualHead rest
+    | { tok := .punct "::", .. } :: r@({ tok := .ident _, .. } :: { tok := .punct "::", .. } :: _) => qualHead r
+    | { tok := .ident _, .. } :: { tok := .ident "final", .. } :: r => isPunct "{" r || isPunct ":" r
+    | { tok := .ident _, .. } :: r => isPunct "{" r || isPunct ";" r || isPunct ":" r
+    | r => isPunct "{" r
+  | _ => false
+where
+  qualHead : List Token → Bool
+    | { tok := .ident _, .. } :: { tok := .punct "::", .. } :: r => qualHead r
+    | { tok := .ident _, .. } :: { tok := .ident "final", .. } :: r => isPunct "{" r || isPunct ":" r
+    | { tok := .ident _, .. } :: r => isPunct "{" r || isPunct ":" r
+    | _ => false
+
+def isClassFwd : List Token → Bool
+  | _ :: { tok := .ident _, .. } :: { tok := .punct ";", .. } :: _ => true
+  | _ => false
+
+/-- Whether the tokens begin the class-specifier of an unnamed class with a base-clause, `class-key :`
+([class.pre]/1), taken only after `typedef` (`typedefDefines`): elsewhere it stops as a class defined
+other than at the start of a declaration. -/
+def startsUnnamedBase : List Token → Bool
+  | { tok := .keyword k, .. } :: { tok := .punct ":", .. } :: _ => k == "struct" || k == "class" || k == "union"
+  | _ => false
+
+/-- One type alias `n` of type `t` (`c` its top-level const) that a typedef declaration or an
+alias-declaration declares: none for a redeclaration in the same scope, which must denote the same type
+([basic.scope.scope]/6) and declares nothing new; in a class not even that ([class.mem.general]/8). -/
+def aliasOne (st : State) (inClass : Bool) (n : String) (c : Bool) (t : Ty) (ts : List Token) : Except Err (Option (String × Ty)) :=
+  if c && !(match t with | .array .. => true | _ => false) then
+    fail ts "a type alias of a const-qualified type is not in the reference yet"
+  else do
+  notNamespace st n ts
+  notUsing st n (.type t true) ts
+  match scopeEntry st n with
+    | none => pure (some (n, t))
+    | some (some t', _) =>
+      -- [class.mem.general]/8: in a class, not even as the same type
+      if t' == t && !inClass then pure none else fail ts s!"'{n}' is redeclared as a type alias"
+    | some (none, _) => fail ts s!"redeclaration of '{n}'"
+
+/-- The declarators of a typedef declaration over the decl-specifier-seq's type `b` (`c` its const), up
+to and including `;` ([dcl.typedef]/1): the type aliases it declares, each with the line of its
+declarator, in order. -/
+def aliasDeclarators (st : State) (fuel : Nat) (inClass : Bool) (c : Bool) (b : Ty) (acc : List (String × Ty × Nat) := []) :
+    P (List (String × Ty × Nat)) := fun ts =>
+  match fuel with
+  | 0 => fail ts "declaration too long"
+  | fuel + 1 => do
+    let l := lineOf ts
+    let ((n, dc, t, unknown), ts) ← declarator st c b ts
+    if unknown then fail ts "a type alias of an array of unknown bound is not in the reference yet" else
+    if isPunct "(" ts then fail ts "a type alias of a function type is not in the reference yet" else
+    let a ← aliasOne st inClass n dc t ts
+    let acc := (a.map fun (n, t) => (n, t, l)).toList ++ acc
+    let st := match a with | some (n, t) => st.declare n (.type t true) | none => st
+    if isPunct "," ts then aliasDeclarators st fuel inClass c b acc (ts.drop 1)
+    else do
+      let (_, ts) ← expect ";" ts
+      pure (acc.reverse, ts)
+
+/-- [dcl.typedef]/4: the typedef name for linkage purposes of an unnamed class or enumeration of type `b`
+defined in a typedef declaration whose type aliases are `ns`: the first typedef-name the declaration
+declares to be of type `b`, with the line of its declarator; none if every declarator gives another type
+(`typedef struct { } *P;`). -/
+def linkageName (b : Ty) (ns : List (String × Ty × Nat)) : Option (String × Nat) :=
+  (ns.find? (·.2.1 == b)).map fun (n, _, l) => (n, l)
+
 /-- Whether the tokens begin an alias-declaration `using identifier =` ([dcl.pre]/1). -/
 def isAliasDecl : List Token → Bool
   | { tok := .keyword "using", .. } :: { tok := .ident _, .. } :: { tok := .punct "=", .. } :: _ => true
@@ -1410,29 +1495,28 @@ def isUsingDeclaration (ts : List Token) : Bool :=
 
 /-- A typedef declaration or an alias-declaration ([dcl.typedef]/1, /2), up to and including
 `;`: the type aliases it declares. A redeclaration in the same scope must denote the same type
-([basic.scope.scope]/6) and declares nothing new. -/
+([basic.scope.scope]/6) and declares nothing new. A class-specifier or enum-specifier at the start of a
+typedef declaration's decl-specifier-seq is the caller's (`typedefDefines`); one in an alias-declaration
+stops: whether its class or enumeration has a typedef name for linkage purposes is unsettled (MODEL.md 14
+[I]). -/
 def aliasDecl (st : State) (fuel : Nat) (inClass : Bool) : P (List (String × Ty)) := fun ts =>
-  let one (st : State) (n : String) (c : Bool) (t : Ty) (ts : List Token) : Except Err (Option (String × Ty)) :=
-    if c && !(match t with | .array .. => true | _ => false) then
-      fail ts "a type alias of a const-qualified type is not in the reference yet"
-    else do
-    notNamespace st n ts
-    notUsing st n (.type t true) ts
-    match scopeEntry st n with
-      | none => pure (some (n, t))
-      | some (some t', _) =>
-        -- [class.mem.general]/8: in a class, not even as the same type
-        if t' == t && !inClass then pure none else fail ts s!"'{n}' is redeclared as a type alias"
-      | some (none, _) => fail ts s!"redeclaration of '{n}'"
   if isAliasDecl ts then
     match ts with
     | _ :: { tok := .ident n, .. } :: _ :: rest => do
+      -- [dcl.typedef]/2, /4: an alias-declaration "has the same semantics as if it were introduced by the
+      -- typedef specifier", but /4 and [basic.link]/4 speak of a class "defined in a typedef declaration"
+      if (startsClassDef rest && !isClassFwd rest) || startsEnumDef rest then
+        if (match rest.drop 1 with | { tok := .ident _, .. } :: _ => true | _ => false) &&
+           !(startsEnumDef rest && (isKw "class" (rest.drop 1) || isKw "struct" (rest.drop 1)))
+        then fail rest "a class or enumeration defined in an alias-declaration is not in the reference yet"
+        else fail rest "an unnamed class or enumeration defined in an alias-declaration is not in the reference yet: whether it has a typedef name for linkage purposes is unsettled ([dcl.typedef]/2, /4; Clang names it by the alias, GCC does not)"
+      else
       -- [dcl.typedef]/2: the identifier is not looked up; the defining-type-id follows
       let ((c, b), rest) ← declSpecs st rest [] false
       let ((c, t), rest) := ptrOps st rest c b
       let (t', rest) ← arraySuffix c t rest
       let (_, rest) ← expect ";" rest
-      let a ← one st n (match t' with | .array .. => false | _ => c) t' rest
+      let a ← aliasOne st inClass n (match t' with | .array .. => false | _ => c) t' rest
       pure (a.toList, rest)
     | _ => fail ts "expected an alias-declaration"
   else if isKw "using" ts && isKw "namespace" (ts.drop 1) then fail ts "internal: a using-directive taken for an alias-declaration"
@@ -1441,22 +1525,31 @@ def aliasDecl (st : State) (fuel : Nat) (inClass : Bool) : P (List (String × Ty
     let ((c, b), ts) ← declSpecs st (ts.drop 1) [] false
     -- [dcl.typedef]/1: at least one declarator
     if isPunct ";" ts then fail ts "a typedef declaration without a declarator" else
-    let rec go (st : State) (fuel : Nat) (acc : List (String × Ty)) (ts : List Token) :
-        Except Err (List (String × Ty) × List Token) :=
-      match fuel with
-      | 0 => fail ts "declaration too long"
-      | fuel + 1 => do
-        let ((n, dc, t, unknown), ts) ← declarator st c b ts
-        if unknown then fail ts "a type alias of an array of unknown bound is not in the reference yet" else
-        if isPunct "(" ts then fail ts "a type alias of a function type is not in the reference yet" else
-        let a ← one st n dc t ts
-        let acc := a.toList ++ acc
-        let st := match a with | some (n, t) => st.declare n (.type t true) | none => st
-        if isPunct "," ts then go st fuel acc (ts.drop 1)
-        else do
-          let (_, ts) ← expect ";" ts
-          pure (acc.reverse, ts)
-    go st fuel [] ts
+    let (ns, ts) ← aliasDeclarators st fuel inClass c b [] ts
+    pure (ns.map fun (n, t, _) => (n, t), ts)
+
+/-- Whether the tokens begin a typedef declaration whose decl-specifier-seq starts with a class-specifier
+or an enum-specifier, which defines the class or enumeration ([dcl.typedef]/4). -/
+def typedefDefines (ts : List Token) : Bool :=
+  isKw "typedef" ts && ((startsClassDef (ts.drop 1) && !isClassFwd (ts.drop 1)) || startsUnnamedBase (ts.drop 1) ||
+    startsEnumDef (ts.drop 1))
+
+/-- The rest of a typedef declaration whose decl-specifier-seq defines the class or enumeration `b`, after
+the class-specifier or enum-specifier and the `const` after it (`c`): the type aliases its declarators
+declare, and for an unnamed class or enumeration (`unnamed`) its typedef name for linkage purposes
+([dcl.typedef]/4, `linkageName`). `td` says whether `typedef` came before the specifier; otherwise it
+comes here (`struct { } typedef T;`, [dcl.spec.general]/1: decl-specifiers in any order), and none other
+(/2). -/
+def typedefDefinition (st : State) (inClass : Bool) (td : Bool) (c : Bool) (b : Ty) (unnamed : Bool) :
+    P (List (String × Ty) × Option (String × Nat)) := fun ts => do
+  let ts ← (if isKw "typedef" ts then
+      if td then fail ts "duplicate 'typedef' ([dcl.spec.general]/2)" else pure (ts.drop 1)
+    else pure ts : Except Err (List Token))
+  if isKw "typedef" ts then fail ts "duplicate 'typedef' ([dcl.spec.general]/2)" else
+  -- [dcl.typedef]/1: at least one declarator
+  if isPunct ";" ts then fail ts "a typedef declaration without a declarator" else
+  let (ns, ts) ← aliasDeclarators st 100000 inClass c b [] ts
+  pure ((ns.map fun (n, t, _) => (n, t), if unnamed then linkageName b ns else none), ts)
 
 /-- Declares names in the innermost scope, in order. -/
 def declareAll (st : State) (ns : List (String × Lookup.Kind)) : State := ns.foldl (fun st (n, k) => st.declare n k) st
@@ -1487,17 +1580,6 @@ def enumerators (st : State) (fuel : Nat) (acc : List ((String × Option Expr) �
         let (_, ts) ← expect "}" ts
         pure ((acc.reverse, st), ts)
     | _ => fail ts "expected an enumerator"
-
-/-- Whether the tokens begin an enum-specifier or an opaque-enum-declaration rather than
-a use of an enumeration's name. -/
-def startsEnumDef : List Token → Bool
-  | { tok := .keyword "enum", .. } :: rest =>
-    let rest := if isKw "class" rest || isKw "struct" rest then rest.drop 1 else rest
-    let rest := match rest with
-      | { tok := .ident _, .. } :: r => r
-      | r => r
-    isPunct "{" rest || isPunct ":" rest
-  | _ => false
 
 /-- enum-specifier ([dcl.enum]), at `enum`, in the class `enc` (with the access of the
 member-declaration, and the class's name) for a member enumeration. The enumeration is the entity of
@@ -1614,26 +1696,6 @@ def classRedeclared (st : State) (n : String) (isUnion : Bool) (ts : List Token)
     | some (.classT id) => agree id
     | _ => if anonMemberHere st n then fail ts (anonConflictMessage n) else pure none
   | some (some _, false) => fail ts s!"'{n}' is declared as an enumeration in this scope, a type of another kind"
-
-/-- Whether the tokens begin a class-specifier or a declaration `class-key identifier ;`
-rather than a use of a class name ([class.pre]/1, [dcl.type.elab]/2). The class-head-name may
-be qualified ([class.pre]/3). -/
-def startsClassDef : List Token → Bool
-  | { tok := .keyword k, .. } :: rest =>
-    (k == "struct" || k == "class" || k == "union") &&
-    match rest with
-    | { tok := .ident _, .. } :: { tok := .punct "::", .. } :: _ => qualHead rest
-    | { tok := .punct "::", .. } :: r@({ tok := .ident _, .. } :: { tok := .punct "::", .. } :: _) => qualHead r
-    | { tok := .ident _, .. } :: { tok := .ident "final", .. } :: r => isPunct "{" r || isPunct ":" r
-    | { tok := .ident _, .. } :: r => isPunct "{" r || isPunct ";" r || isPunct ":" r
-    | r => isPunct "{" r
-  | _ => false
-where
-  qualHead : List Token → Bool
-    | { tok := .ident _, .. } :: { tok := .punct "::", .. } :: r => qualHead r
-    | { tok := .ident _, .. } :: { tok := .ident "final", .. } :: r => isPunct "{" r || isPunct ":" r
-    | { tok := .ident _, .. } :: r => isPunct "{" r || isPunct ":" r
-    | _ => false
 
 /-- parameter-declaration-clause, after `(` ([dcl.fct]). With `defaults`, a parameter-declaration
 may have a default argument ([dcl.fct.default]/1), parsed with the parameters declared before it
@@ -1866,6 +1928,8 @@ structure MemberAcc where
   usings : List MemberUsing := []
   inherits : List InheritCtors := []
   assignUsings : List AssignUsing := []
+  /-- The names of the member type aliases declared so far, latest first (`ClassDef.typeAliases`). -/
+  aliases : List String := []
 
 /-- A member named `n` that is not a type: [class.mem.general]/8, a member is not declared twice, and a
 typedef-name of its name conflicts with it ([basic.scope.scope]/4, /6). A member class or enumeration of its
@@ -2041,10 +2105,6 @@ def baseClause (st : State) (isClass : Bool) (fuel : Nat) (acc : List (Lookup.Cl
     let acc := acc ++ [(b, a)]
     if isPunct "," ts then baseClause st isClass fuel acc virt ts else pure ((acc, virt), ts)
 
-def isClassFwd : List Token → Bool
-  | _ :: { tok := .ident _, .. } :: { tok := .punct ";", .. } :: _ => true
-  | _ => false
-
 mutual
 /-- member-specification after `{`, up to and including `}` ([class.mem.general]): data
 member and member function declarations, access-specifiers ([class.access.spec]) and
@@ -2059,7 +2119,7 @@ def memberSpec (st : State) (cls : String) (cid : Lookup.ClassId) (fuel : Nat) (
     | { tok := .punct "}", .. } :: rest =>
       .ok (({ data := out.data.reverse, methods := out.methods.reverse, nested := out.nested.reverse,
               pending := out.pending.reverse, usings := out.usings.reverse, inherits := out.inherits.reverse,
-              assignUsings := out.assignUsings.reverse }, st), rest)
+              assignUsings := out.assignUsings.reverse, aliases := out.aliases.reverse }, st), rest)
     | { tok := .punct ";", .. } :: rest => memberSpec st cls cid fuel acc out rest
     | { tok := .keyword "public", .. } :: { tok := .punct ":", .. } :: rest => memberSpec st cls cid fuel .pub out rest
     | { tok := .keyword "private", .. } :: { tok := .punct ":", .. } :: rest => memberSpec st cls cid fuel .priv out rest
@@ -2092,17 +2152,21 @@ def memberSpec (st : State) (cls : String) (cid : Lookup.ClassId) (fuel : Nat) (
       let notClassName (n : String) : Except Err Unit :=
         if n == cls && cls != "" then fail ts s!"a member type or enumerator named '{n}' as its class" else pure ()
       let pos := out.data.length
-      if isKw "typedef" ts || isAliasDecl ts then do
-        -- a member typedef or alias-declaration ([class.mem.general]/5); [class.mem.general]/8: a
-        -- member is declared once
+      -- a member typedef or alias-declaration ([class.mem.general]/5); [class.mem.general]/8: a
+      -- member is declared once
+      let rec decl (st : State) : List (String × Ty) → Except Err State
+        | [] => pure st
+        | (n, t) :: rest => do
+          notClassName n
+          if (scopeEntry st n).isSome then fail ts s!"redeclaration of '{n}'"
+          decl (st.declareMember cid acc n (.type t true)) rest
+      let aliased (out : MemberAcc) (ns : List (String × Ty)) : MemberAcc :=
+        { out with aliases := (ns.map (·.1)).reverse ++ out.aliases }
+      -- [dcl.typedef]/4: a typedef declaration whose decl-specifier-seq defines a class or an enumeration
+      let (td, ts) := if typedefDefines ts then (true, ts.drop 1) else (false, ts)
+      if !td && (isKw "typedef" ts || isAliasDecl ts) then do
         let (ns, ts') ← aliasDecl st 100000 true ts
-        let rec decl (st : State) : List (String × Ty) → Except Err State
-          | [] => pure st
-          | (n, t) :: rest => do
-            notClassName n
-            if (scopeEntry st n).isSome then fail ts s!"redeclaration of '{n}'"
-            decl (st.declareMember cid acc n (.type t true)) rest
-        memberSpec (← decl st ns) cls cid fuel acc out ts'
+        memberSpec (← decl st ns) cls cid fuel acc (aliased out ns) ts'
       else if isKw "using" ts && isKw "enum" (ts.drop 1) then do
         -- a using-enum-declaration as a member-declaration ([class.mem.general]/1, [enum.udecl])
         let ((us, st), ts) ← memberUsingEnumDeclaration st cid acc (out.data.length, out.nested.length) (ts.drop 2)
@@ -2130,12 +2194,18 @@ def memberSpec (st : State) (cls : String) (cid : Lookup.ClassId) (fuel : Nat) (
             memberSpec ((st.declareClass id n (isKw "union" ts) (some cid)).declareMember cid acc n (.type (.classT id) false))
               cls cid fuel acc out rest
         | _ => fail ts "expected a class declaration"
-      else if startsClassDef ts then do
+      else if startsClassDef ts || (td && startsUnnamedBase ts) then do
         -- a nested class defined in the class ([class.nest]), optionally declaring members of it
         let ((d, st, _, p), ts) ← classSpec st (some (cid, acc)) fuel ts
         notClassName d.name
-        let out := { out with nested := (pos, .cls d) :: out.nested, pending := p :: out.pending }
         let (c, ts) := if isKw "const" ts then (true, ts.drop 1) else (false, ts)
+        if td || isKw "typedef" ts then do
+          -- the member type aliases of a typedef declaration that defines the class ([dcl.typedef]/4)
+          let ((ns, link), ts) ← typedefDefinition st true td c (.classT d.id) (d.name == "") ts
+          let out := { out with nested := (pos, .cls { d with linkName := link }) :: out.nested, pending := p :: out.pending }
+          memberSpec (← decl st ns) cls cid fuel acc (aliased out ns) ts
+        else
+        let out := { out with nested := (pos, .cls d) :: out.nested, pending := p :: out.pending }
         -- [class.mem.general]/4: a member-declaration declares a member name
         if isPunct ";" ts && d.name == "" then
           if d.isUnion then do
@@ -2167,8 +2237,14 @@ def memberSpec (st : State) (cls : String) (cid : Lookup.ClassId) (fuel : Nat) (
           | _ => pure ()
         (enumNames.enumeratorNames d).forM fun (n, _) => notUsing st n .nonType ts
         let (d, st) := declareEnumerators st d (some (cid, acc))
-        let out := { out with nested := (pos, .enm d acc) :: out.nested }
         let (c, ts) := if isKw "const" ts then (true, ts.drop 1) else (false, ts)
+        if td || isKw "typedef" ts then do
+          -- the member type aliases of a typedef declaration that defines the enumeration ([dcl.typedef]/4)
+          let ((ns, link), ts) ← typedefDefinition st true td c (.enumT d.id) (d.name == "") ts
+          let out := { out with nested := (pos, .enm { d with linkName := link.map (·.1) } acc) :: out.nested }
+          memberSpec (← decl st ns) cls cid fuel acc (aliased out ns) ts
+        else
+        let out := { out with nested := (pos, .enm d acc) :: out.nested }
         if isPunct ";" ts && (enumNames d).isEmpty then fail ts "a member declaration that declares nothing"   -- [class.mem.general]/4
         else if isPunct ";" ts then memberSpec st cls cid fuel acc out (ts.drop 1)
         else do
@@ -2382,7 +2458,7 @@ def classSpec (st : State) (enc : Option (Lookup.ClassId × Access)) (fuel : Nat
   let d : ClassDef := { id := id, name := name, isClass := isClass, members := ms.data.map (·.1), methods := ms.methods.map (·.1),
                         line := line, nested := ms.nested, isUnion := isUnion, bases := baseSpec, virtualBases := virtualBases, final := final,
                         done := done, usings := ms.usings, inherits := ms.inherits, assignUsings := ms.assignUsings,
-                        impl := impl,
+                        impl := impl, typeAliases := ms.aliases,
                         outer := match qualified with
                           | some (.ty (.classT o), _, _, _) => some o
                           | some _ => none
@@ -2672,11 +2748,14 @@ def simple (st : State) (fuel : Nat) : P (Stmt × State) := fun ts =>
       pure ((match us with
         | [u] => .usingD line u
         | us => .seq (us.map (.usingD line ·)), st), ts)
-    else if isKw "typedef" ts || isKw "using" ts then do
+    else
+    -- [dcl.typedef]/4: a typedef declaration whose decl-specifier-seq defines a class or an enumeration
+    let (td, ts) := if typedefDefines ts then (true, ts.drop 1) else (false, ts)
+    if !td && (isKw "typedef" ts || isKw "using" ts) then do
       -- a type alias ([dcl.typedef])
       let (ns, ts) ← aliasDecl st 100000 false ts
       pure ((.alias line, declareAll st (aliasNames ns)), ts)
-    else if startsClassDef ts then
+    else if startsClassDef ts || (td && startsUnnamedBase ts) then
       if isClassFwd ts then do
         if stat then fail ts staticNoDeclarator else
         let (((n, id), st), ts) ← classFwd st ts
@@ -2692,6 +2771,10 @@ def simple (st : State) (fuel : Nat) : P (Stmt × State) := fun ts =>
         let (d, resolved) ← resolveClass fuel base d p
         let st := st.after resolved
         let (c, ts) := if isKw "const" ts then (true, ts.drop 1) else (false, ts)
+        if td || isKw "typedef" ts then do
+          let ((ns, link), ts) ← typedefDefinition st false td c (.classT d.id) (d.name == "") ts
+          pure ((.seq [.classS line { d with linkName := link }, .alias line], declareAll st (aliasNames ns)), ts)
+        else
         -- [dcl.pre]/6: a declaration without declarators introduces a name
         if isPunct ";" ts && d.name == "" then
           if d.isUnion then do
@@ -2712,6 +2795,11 @@ def simple (st : State) (fuel : Nat) : P (Stmt × State) := fun ts =>
       let ((d, st), ts) ← enumSpec st none ts
       (enumNames.enumeratorNames d).forM fun (n, _) => notTypedef st n ts
       let (c, ts) := if isKw "const" ts then (true, ts.drop 1) else (false, ts)
+      if td || isKw "typedef" ts then do
+        let (d, st) := declareEnumerators st d
+        let ((ns, link), ts) ← typedefDefinition st false td c (.enumT d.id) (d.name == "") ts
+        pure ((.seq [.enumS line { d with linkName := link.map (·.1) }, .alias line], declareAll st (aliasNames ns)), ts)
+      else
       if isPunct ";" ts && (enumNames d).isEmpty then fail ts "a declaration that declares nothing"   -- [dcl.pre]/6
       else
       if isPunct ";" ts && stat then fail ts staticNoDeclarator else
@@ -3124,11 +3212,13 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
         let out ← us.foldlM (fun out u => emit out (.usingD line u) st) out
         topLevel emit st fuel out braces ts
       else
-      if isKw "typedef" ts || isKw "using" ts then do
+      -- [dcl.typedef]/4: a typedef declaration whose decl-specifier-seq defines a class or an enumeration
+      let (td, ts) := if typedefDefines ts then (true, ts.drop 1) else (false, ts)
+      if !td && (isKw "typedef" ts || isKw "using" ts) then do
         -- a type alias ([dcl.typedef])
         let (ns, ts) ← aliasDecl st 100000 false ts
         topLevel emit (declareAll st (aliasNames ns)) fuel out braces ts
-      else if startsClassDef ts then
+      else if startsClassDef ts || (td && startsUnnamedBase ts) then
         if isClassFwd ts then do
           if stat then fail ts staticNoDeclarator else
           let ((_, st), ts) ← classFwd st ts
@@ -3138,6 +3228,11 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
           let (d, resolved) ← resolveClass depthLimit base d p
           let st := st.after resolved
           let (c, ts) := if isKw "const" ts then (true, ts.drop 1) else (false, ts)
+          if td || isKw "typedef" ts then do
+            let ((ns, link), ts) ← typedefDefinition st false td c (.classT d.id) (d.name == "") ts
+            let st := declareAll st (aliasNames ns)
+            topLevel emit st fuel (← emit out (.classD line { d with linkName := link }) st) braces ts
+          else
           -- [dcl.pre]/6: a declaration without declarators introduces a name; [class.union.anon]/2:
           -- an anonymous union in a namespace with external linkage is static
           if isPunct ";" ts && d.name == "" then
@@ -3161,6 +3256,12 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
         let ((d, st), ts) ← enumSpec st none ts
         (enumNames.enumeratorNames d).forM fun (n, _) => notTypedef st n ts
         let (c, ts) := if isKw "const" ts then (true, ts.drop 1) else (false, ts)
+        if td || isKw "typedef" ts then do
+          let (d, st) := declareEnumerators st d
+          let ((ns, link), ts) ← typedefDefinition st false td c (.enumT d.id) (d.name == "") ts
+          let st := declareAll st (aliasNames ns)
+          topLevel emit st fuel (← emit out (.enumD line { d with linkName := link.map (·.1) }) st) braces ts
+        else
         if isPunct ";" ts && (enumNames d).isEmpty then fail ts "a declaration that declares nothing" else   -- [dcl.pre]/6
         if isPunct ";" ts && stat then fail ts staticNoDeclarator else
         let (d, st) := declareEnumerators st d

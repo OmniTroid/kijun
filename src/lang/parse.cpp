@@ -2588,41 +2588,88 @@ struct Parser {
   // Whether the tokens begin an alias-declaration `using identifier =` ([dcl.pre]/1).
   bool isAliasDecl() const { return isKw("using") && isIdent(pos + 1) && isPunct("=", pos + 2); }
 
-  // A typedef declaration or an alias-declaration ([dcl.typedef]/1, /2), up to and including
-  // `;`, declaring its type aliases: in the class `cid` as members with access `acc`, or else in
-  // the innermost scope, where a redeclaration must denote the same type
-  // ([basic.scope.scope]/6) and declares nothing new; in a class not even that
-  // ([class.mem.general]/8), and none is named as the class (/25).
-  bool aliasDecl(ClassId cid = ClassId{}, Access acc = Access::Public, Str cls = Str()) {
-    auto one = [&](Str n, bool c, TypeId t) -> bool {
-      if (c && types[t].kind != TyKind::Array) return fail("a type alias of a const-qualified type is not in the reference yet");
-      if (!notNamespace(n)) return false;
-      if (!notUsing(n, Kind::type(t, true))) return false;
-      Found at = inScope(n);
-      if (at.kind != Found::None) {
-        if (at.kind != Found::Type) return fail("redeclaration of a name as a type alias");
-        if (at.ty != t || cid.v != NONE) return fail("the name is redeclared as a type alias");
-        return true;
-      }
-      if (cid.v == NONE) {
-        declareType(n, t, true);
-        return true;
-      }
-      if (cls.n > 0 && n == cls) return fail("a member type or enumerator named as its class");
-      declareMember(cid, acc, n, true, t, true);
+  // One type alias `n` of type `t` (`c` its top-level const) that a typedef declaration or an
+  // alias-declaration declares: in the class `cid` as a member with access `acc`, or else in the innermost
+  // scope, where a redeclaration must denote the same type ([basic.scope.scope]/6) and declares nothing new;
+  // in a class not even that ([class.mem.general]/8), and none is named as the class (/25). `fresh` says
+  // whether it declared the name (Lean's aliasOne returning some).
+  bool aliasOne(ClassId cid, Access acc, Str cls, Str n, bool c, TypeId t, bool& fresh) {
+    fresh = false;
+    if (c && types[t].kind != TyKind::Array) return fail("a type alias of a const-qualified type is not in the reference yet");
+    if (!notNamespace(n)) return false;
+    if (!notUsing(n, Kind::type(t, true))) return false;
+    Found at = inScope(n);
+    if (at.kind != Found::None) {
+      if (at.kind != Found::Type) return fail("redeclaration of a name as a type alias");
+      if (at.ty != t || cid.v != NONE) return fail("the name is redeclared as a type alias");
       return true;
-    };
+    }
+    fresh = true;
+    if (cid.v == NONE) {
+      declareType(n, t, true);
+      return true;
+    }
+    if (cls.n > 0 && n == cls) return fail("a member type or enumerator named as its class");
+    declareMember(cid, acc, n, true, t, true);
+    return true;
+  }
+
+  // The declarators of a typedef declaration over the decl-specifier-seq's type `b` (`c` its const), up
+  // to and including `;` ([dcl.typedef]/1), each declaring its type alias (aliasOne); `count` counts those
+  // it declares. With `link`, the typedef name for linkage purposes of the unnamed class or enumeration
+  // `b` the declaration defines ([dcl.typedef]/4, Lean's linkageName): the first typedef-name it declares
+  // to be of type `b`, and the line of its declarator; `*hasLink` false if every declarator gives another
+  // type.
+  bool aliasDeclarators(ClassId cid, Access acc, Str cls, bool c, TypeId b, u32* count = nullptr, bool* hasLink = nullptr,
+                        Str* link = nullptr, u32* linkLine = nullptr) {
+    if (hasLink) *hasLink = false;
+    for (;;) {
+      u32 l = line();
+      Str n;
+      bool dc, unknown, fresh;
+      TypeId t;
+      if (!declarator(c, b, n, dc, t, unknown)) return false;
+      if (unknown) return fail("a type alias of an array of unknown bound is not in the reference yet");
+      if (isPunct("(")) return fail("a type alias of a function type is not in the reference yet");
+      if (!aliasOne(cid, acc, cls, n, dc, t, fresh)) return false;
+      if (fresh && count) ++*count;
+      if (fresh && hasLink && !*hasLink && t == b) {
+        *hasLink = true;
+        *link = n;
+        *linkLine = l;
+      }
+      if (isPunct(",")) { pos++; continue; }
+      return expect(";");
+    }
+  }
+
+  // A typedef declaration or an alias-declaration ([dcl.typedef]/1, /2), up to and including
+  // `;`, declaring its type aliases (aliasOne). A class-specifier or enum-specifier at the start of a
+  // typedef declaration's decl-specifier-seq is the caller's (typedefDefines); one in an
+  // alias-declaration stops: whether its class or enumeration has a typedef name for linkage purposes is
+  // unsettled (MODEL.md 14 [I]).
+  bool aliasDecl(ClassId cid = ClassId{}, Access acc = Access::Public, Str cls = Str(), u32* count = nullptr) {
     if (isAliasDecl()) {
-      // [dcl.typedef]/2: the identifier is not looked up; the defining-type-id follows
+      // [dcl.typedef]/2, /4: an alias-declaration "has the same semantics as if it were introduced by the
+      // typedef specifier", but /4 and [basic.link]/4 speak of a class "defined in a typedef declaration"
       Str n = ts[pos + 1].text;
       pos += 3;
+      if ((startsClassDef() && !isClassFwd()) || startsEnumDef()) {
+        if (isIdent(pos + 1) && !(startsEnumDef() && (isKw("class", pos + 1) || isKw("struct", pos + 1))))
+          return fail("a class or enumeration defined in an alias-declaration is not in the reference yet");
+        return fail("an unnamed class or enumeration defined in an alias-declaration is not in the reference yet: whether it has a typedef name for linkage purposes is unsettled ([dcl.typedef]/2, /4; Clang names it by the alias, GCC does not)");
+      }
+      // [dcl.typedef]/2: the identifier is not looked up; the defining-type-id follows
       bool c;
       TypeId t;
       if (!declSpecs(c, t)) return false;
       ptrOps(c, t);
       TypeId before = t;
       if (!arraySuffix(c, t) || !expect(";")) return false;
-      return one(n, t != before ? false : c, t);
+      bool fresh;
+      if (!aliasOne(cid, acc, cls, n, t != before ? false : c, t, fresh)) return false;
+      if (fresh && count) ++*count;
+      return true;
     }
     if (isKw("using") && isKw("namespace", pos + 1)) return fail("internal: a using-directive taken for an alias-declaration");
     if (isKw("using")) return fail("internal: a using-declaration taken for an alias-declaration");
@@ -2632,17 +2679,50 @@ struct Parser {
     if (!declSpecs(c, b)) return false;
     // [dcl.typedef]/1: at least one declarator
     if (isPunct(";")) return fail("a typedef declaration without a declarator");
-    for (;;) {
-      Str n;
-      bool dc, unknown;
-      TypeId t;
-      if (!declarator(c, b, n, dc, t, unknown)) return false;
-      if (unknown) return fail("a type alias of an array of unknown bound is not in the reference yet");
-      if (isPunct("(")) return fail("a type alias of a function type is not in the reference yet");
-      if (!one(n, dc, t)) return false;
-      if (isPunct(",")) { pos++; continue; }
-      return expect(";");
+    return aliasDeclarators(cid, acc, cls, c, b, count);
+  }
+
+  // Whether the tokens at `at` begin the class-specifier of an unnamed class with a base-clause,
+  // `class-key :` ([class.pre]/1), taken only after `typedef` (typedefDefines).
+  bool startsUnnamedBase(u32 at) const {
+    return (isKw("struct", at) || isKw("class", at) || isKw("union", at)) && isPunct(":", at + 1);
+  }
+
+  // Whether the tokens begin a typedef declaration whose decl-specifier-seq starts with a class-specifier
+  // or an enum-specifier, which defines the class or enumeration ([dcl.typedef]/4).
+  bool typedefDefines() {
+    if (!isKw("typedef")) return false;
+    pos++;
+    bool r = (startsClassDef() && !isClassFwd()) || startsUnnamedBase(pos) || startsEnumDef();
+    pos--;
+    return r;
+  }
+
+  // The rest of a typedef declaration whose decl-specifier-seq defines the class or enumeration `b`, after
+  // the class-specifier or enum-specifier and the `const` after it (`c`): its declarators' type aliases,
+  // in the class `cid` as members, and for an unnamed class or enumeration (`unnamed`) its typedef name for
+  // linkage purposes ([dcl.typedef]/4). `td` says whether `typedef` came before the specifier; otherwise it
+  // comes here (`struct { } typedef T;`, [dcl.spec.general]/1), and none other (/2).
+  bool typedefDefinition(ClassId cid, Access acc, Str cls, bool td, bool c, TypeId b, bool unnamed, bool& hasLink, Str& link,
+                         u32& linkLine, u32* count = nullptr) {
+    hasLink = false;
+    if (isKw("typedef")) {
+      if (td) return fail("duplicate 'typedef' ([dcl.spec.general]/2)");
+      pos++;
     }
+    if (isKw("typedef")) return fail("duplicate 'typedef' ([dcl.spec.general]/2)");
+    // [dcl.typedef]/1: at least one declarator
+    if (isPunct(";")) return fail("a typedef declaration without a declarator");
+    bool h;
+    Str n;
+    u32 l = 0;
+    if (!aliasDeclarators(cid, acc, cls, c, b, count, &h, &n, &l)) return false;
+    if (unnamed && h) {
+      hasLink = true;
+      link = n;
+      linkLine = l;
+    }
+    return true;
   }
 
   // What follows the parameters of a member function declarator: the cv-qualifier-seq (only
@@ -2998,7 +3078,7 @@ struct Parser {
   // NONE.
   bool memberSpec(Str cls, ClassId cid, Access acc, Vec<MemberDecl>& out, Vec<MethodDef>& meths, Vec<u32>& bodies,
                   Vec<u32>& inits, Vec<NestedDef>& nested, Vec<u32>& kids, Vec<MemberUsing>& usings,
-                  Vec<InheritCtors>& inh, Vec<AssignUsing>& asg) {
+                  Vec<InheritCtors>& inh, Vec<AssignUsing>& asg, u32& aliases) {
     for (;;) {
       if (isPunct("}")) { pos++; return true; }
       if (pos >= ts.n) return fail("expected '}'");
@@ -3008,9 +3088,12 @@ struct Parser {
         pos += 2;
         continue;
       }
-      if (isKw("typedef") || isAliasDecl()) {
+      // [dcl.typedef]/4: a typedef declaration whose decl-specifier-seq defines a class or an enumeration
+      bool td = typedefDefines();
+      if (td) pos++;
+      if (!td && (isKw("typedef") || isAliasDecl())) {
         // a member typedef or alias-declaration ([class.mem.general]/5)
-        if (!aliasDecl(cid, acc, cls)) return false;
+        if (!aliasDecl(cid, acc, cls, &aliases)) return false;
         continue;
       }
       // [class.mem.general]/1: a member-declaration is not a namespace-definition, which inhabits a
@@ -3053,10 +3136,10 @@ struct Parser {
         pos += 3;
         continue;
       }
-      if (startsClassDef() || startsEnumDef()) {
+      if (startsClassDef() || startsEnumDef() || (td && startsUnnamedBase(pos))) {
         // a nested class or a member enumeration defined in the class, optionally declaring
         // members of it ([class.nest], [class.mem.general]/5)
-        NestedDef nd{out.n, startsClassDef(), 0, acc};
+        NestedDef nd{out.n, startsClassDef() || startsUnnamedBase(pos), 0, acc};
         TypeId ty;
         if (nd.isClass) {
           u32 pend;
@@ -3072,6 +3155,24 @@ struct Parser {
         nested.push(nd);
         bool c = isKw("const");
         if (c) pos++;
+        if (td || isKw("typedef")) {
+          // the member type aliases of a typedef declaration that defines the class or enumeration
+          // ([dcl.typedef]/4)
+          bool h;
+          Str n;
+          u32 l;
+          bool unnamed = nd.isClass ? ast.classes[nd.index].name.n == 0 : ast.enums[nd.index].name.n == 0;
+          if (!typedefDefinition(cid, acc, cls, td, c, ty, unnamed, h, n, l, &aliases)) return false;
+          if (nd.isClass) {
+            ast.classes[nd.index].hasLink = h;
+            ast.classes[nd.index].linkName = n;
+            ast.classes[nd.index].linkLine = l;
+          } else {
+            ast.enums[nd.index].hasLink = h;
+            ast.enums[nd.index].linkName = n;
+          }
+          continue;
+        }
         // [class.mem.general]/4: a member-declaration declares a member name
         if (isPunct(";") && nd.isClass && ast.classes[nd.index].name.n == 0) {
           const ClassDef& u = ast.classes[nd.index];
@@ -3459,9 +3560,11 @@ struct Parser {
     Vec<InheritCtors> inh;
     Vec<AssignUsing> asg;
     // [class.access.general]/3: private by default after `class`, public after `struct` and `union`
+    u32 aliases = 0;
     bool good = memberSpec(d.name, d.id, d.isClass ? Access::Private : Access::Public, ms, meths, bodies, inits, nested, kids, usings, inh,
-                           asg);
+                           asg, aliases);
     if (good) {
+      d.typeAliases = aliases;
       d.done = lk.next();
       lk.complete(d.id);   // [class.mem.general]/8: complete at the closing brace
       d.from = ast.members.n;
@@ -3576,13 +3679,16 @@ struct Parser {
       free(us.p);
       return good;
     }
-    if (isKw("typedef") || isKw("using")) {
+    // [dcl.typedef]/4: a typedef declaration whose decl-specifier-seq defines a class or an enumeration
+    bool td = typedefDefines();
+    if (td) pos++;
+    if (!td && (isKw("typedef") || isKw("using"))) {
       // a type alias ([dcl.typedef])
       if (!aliasDecl()) return false;
       r = mkStmt(SKind::Expr, ln);
       return true;
     }
-    if (startsClassDef()) {
+    if (startsClassDef() || (td && startsUnnamedBase(pos))) {
       if (isClassFwd()) {
         if (stat) return fail(kStaticNoDeclarator);
         Str name;
@@ -3602,6 +3708,19 @@ struct Parser {
       ast.stmts[cs].e = d;
       bool c = isKw("const");
       if (c) pos++;
+      if (td || isKw("typedef")) {
+        bool h;
+        Str n;
+        u32 l;
+        if (!typedefDefinition(ClassId{}, Access::Public, Str(), td, c, types.classT(ast.classes[d].id), ast.classes[d].name.n == 0,
+                               h, n, l))
+          return false;
+        ast.classes[d].hasLink = h;
+        ast.classes[d].linkName = n;
+        ast.classes[d].linkLine = l;
+        r = cs;
+        return true;
+      }
       // [dcl.pre]/6: a declaration without declarators introduces a name
       if (isPunct(";") && ast.classes[d].name.n == 0) {
         const ClassDef& u = ast.classes[d];
@@ -3650,6 +3769,17 @@ struct Parser {
       ast.stmts[es].e = d;
       bool c = isKw("const");
       if (c) pos++;
+      if (td || isKw("typedef")) {
+        bool h;
+        Str n;
+        u32 l;
+        if (!typedefDefinition(ClassId{}, Access::Public, Str(), td, c, types.enumT(ast.enums[d].id), ast.enums[d].name.n == 0, h, n, l))
+          return false;
+        ast.enums[d].hasLink = h;
+        ast.enums[d].linkName = n;
+        r = es;
+        return true;
+      }
       if (isPunct(";") && ast.enums[d].name.n == 0 && ast.enums[d].n == 0)
         return fail("a declaration that declares nothing");   // [dcl.pre]/6
       if (isPunct(";") && stat) return fail(kStaticNoDeclarator);
@@ -4412,12 +4542,15 @@ struct Parser {
         if (!good) return false;
         continue;
       }
-      if (isKw("typedef") || isKw("using")) {
+      // [dcl.typedef]/4: a typedef declaration whose decl-specifier-seq defines a class or an enumeration
+      bool tdef = typedefDefines();
+      if (tdef) pos++;
+      if (!tdef && (isKw("typedef") || isKw("using"))) {
         // a type alias ([dcl.typedef])
         if (!aliasDecl()) return false;
         continue;
       }
-      if (startsClassDef()) {
+      if (startsClassDef() || (tdef && startsUnnamedBase(pos))) {
         if (isClassFwd()) {
           if (stat) return fail(kStaticNoDeclarator);
           Str name;
@@ -4432,6 +4565,18 @@ struct Parser {
         ast.top.push(td);
         c = isKw("const");
         if (c) pos++;
+        if (tdef || isKw("typedef")) {
+          bool h;
+          Str n;
+          u32 l;
+          if (!typedefDefinition(ClassId{}, Access::Public, Str(), tdef, c, types.classT(ast.classes[d].id), ast.classes[d].name.n == 0,
+                                 h, n, l))
+            return false;
+          ast.classes[d].hasLink = h;
+          ast.classes[d].linkName = n;
+          ast.classes[d].linkLine = l;
+          continue;
+        }
         // [dcl.pre]/6: a declaration without declarators introduces a name; [class.union.anon]/2:
         // an anonymous union in a namespace with external linkage is static
         if (isPunct(";") && ast.classes[d].name.n == 0) {
@@ -4469,6 +4614,16 @@ struct Parser {
         ast.top.push(td);
         c = isKw("const");
         if (c) pos++;
+        if (tdef || isKw("typedef")) {
+          bool h;
+          Str n;
+          u32 l;
+          if (!typedefDefinition(ClassId{}, Access::Public, Str(), tdef, c, types.enumT(ast.enums[d].id), ast.enums[d].name.n == 0, h, n, l))
+            return false;
+          ast.enums[d].hasLink = h;
+          ast.enums[d].linkName = n;
+          continue;
+        }
         if (isPunct(";") && ast.enums[d].name.n == 0 && ast.enums[d].n == 0)
           return fail("a declaration that declares nothing");   // [dcl.pre]/6
         if (isPunct(";") && stat) return fail(kStaticNoDeclarator);

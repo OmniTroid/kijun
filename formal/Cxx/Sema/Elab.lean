@@ -652,6 +652,9 @@ structure EnumInfo where
   /-- The class it is a member of ([class.mem.general]/3), for an unnamed member enumeration's
   <unnamed-type-name> (`Env.unnamedIndex`). -/
   outer : Option ClassId := none
+  /-- Its typedef name for linkage purposes ([dcl.typedef]/4, `EnumDef.linkName`), by which an unnamed one
+  is named (`Env.mangleCtx`). -/
+  linkName : Option String := none
 
 /-- A non-static data member ([class.mem.general]); `const` also when it is an array of
 const elements. -/
@@ -988,6 +991,13 @@ structure ClassInfo where
   statics : List StaticInfo := []
   /-- The class it is a member of ([class.nest]). -/
   outer : Option ClassId := none
+  /-- Its typedef name for linkage purposes ([dcl.typedef]/4, `ClassDef.linkName`), by which an unnamed
+  class is named (`Env.mangleCtx`). -/
+  linkName : Option String := none
+  /-- The typedef name for linkage purposes, with the line of its declarator, of the unnamed class that
+  [dcl.typedef]/5 restricts it as: its own, or that of a class it is a member class of, recursively
+  (`Env.linkRoot`). -/
+  linkRoot : Option (String × Nat) := none
   /-- The scope of its innermost enclosing namespace ([basic.lookup.argdep]/4, `Env.classNs`). -/
   nsScope : Lookup.ScopeId := ⟨0⟩
   /-- A union ([class.union.general]/1). -/
@@ -1073,6 +1083,8 @@ structure LocalEnt where
   fn : Lookup.FunId
   name : String
   what : LocalWhat
+  /-- An unnamed class or enumeration with a typedef name for linkage purposes ([dcl.typedef]/4), `name`. -/
+  linked : Bool := false
   deriving Repr
 
 structure Env where
@@ -1152,6 +1164,9 @@ structure Env where
   /-- The function whose body is being analyzed, by its `FunId` (MODEL.md 3): the innermost one, a
   member function of a local class's body included. -/
   fnHere : Option Lookup.FunId := none
+  /-- While a member class of an unnamed class with a typedef name for linkage purposes is analyzed, that
+  name and the line of its declarator: [dcl.typedef]/5 applies to every member class, recursively. -/
+  linkedBy : Option (String × Nat) := none
   /-- The local entities analyzed so far, in the order of their declarations (`LocalEnt`): for the
   <local-name> of the names of the `type_info` objects (`Env.mangleCtx`). -/
   locals : List LocalEnt := []
@@ -1924,9 +1939,9 @@ def Env.after (outer inner : Env) : Env :=
 
 /-- A local entity declared here, in the body of the function being analyzed (`Env.fnHere`); nothing
 outside a function body. -/
-def Env.addLocal (env : Env) (name : String) (what : LocalWhat) : Env :=
+def Env.addLocal (env : Env) (name : String) (what : LocalWhat) (linked : Bool := false) : Env :=
   match env.fnHere with
-  | some f => { env with locals := env.locals ++ [{ fn := f, name := name, what := what }] }
+  | some f => { env with locals := env.locals ++ [{ fn := f, name := name, what := what, linked := linked }] }
   | none => env
 
 /-- Whether a type is complete here ([basic.types.general]/4, [class.mem.general]/11): a class or
@@ -5695,7 +5710,7 @@ def elabEnum (env : Env) (d : EnumDef) : Except Err Env := do
       let m := max (bitsFor mx.toNat) (bitsFor (-mn - 1).toNat)
       (-(2 ^ m), 2 ^ m - 1)
   let info : EnumInfo := { id := d.id, nsScope := env.enumNs d.id, isScoped := d.isScoped, fixed := fixed, underlying := underlying,
-                           lo := lo, hi := hi, enumerators := vals }
+                           lo := lo, hi := hi, enumerators := vals, linkName := d.linkName }
   let env := { env with enums := info :: env.enums }.past d.done
   -- /5: after the closing brace each enumerator has the type of its enumeration, for a using-declarator
   -- that names it through the enumeration ([namespace.udecl]/1), by its declaration in the enumeration's
@@ -5992,6 +6007,38 @@ def inheritCtors (env : Env) (d : ClassDef) (info : ClassInfo) (own : List CtorI
       | _ => { info with ctors := ctors, userDefault := true, trivialDefault := false, defaultDeleted := true, emptyListOk := false }
   pure { env with classes := env.classes.map fun ci => if ci.id == info.id then info else ci }
 
+/-- [dcl.typedef]/5: what the definition of class `d` declares or has that the paragraph forbids an unnamed
+class with a typedef name for linkage purposes and its member classes, if anything: members other than
+non-static data members, member enumerations and member classes ([class.mem.general]/3, /5: member
+functions, static data members, type aliases), base classes and default member initializers. A
+using-declaration declares no member ([class.mem.general]/4), nor does an unnamed bit-field; an anonymous
+union is a member class and the unnamed object a non-static data member (/6); [I] the enumerators of an
+unscoped member enumeration, members of the class (/5), are part of declaring the member enumeration
+(MODEL.md 14). -/
+def linkageViolation (d : ClassDef) : Option String :=
+  if !d.methods.isEmpty then some "declares a member function"
+  else if d.members.any (·.static) then some "declares a static data member"
+  else if !d.typeAliases.isEmpty then some "declares a type alias"
+  else if !d.bases.isEmpty then some "has a base class"
+  else if d.members.any fun m => !m.static && m.init.isSome then some "has a default member initializer"
+  else none
+
+/-- [dcl.typedef]/5's diagnostic for class `d`, restricted as the unnamed class with the typedef name for
+linkage purposes `root` (`Env.linkRoot`), if its definition breaks the paragraph: the line of that
+typedef-name's declarator and the message, which names the rule. -/
+def linkageError (root : Option (String × Nat)) (d : ClassDef) : Option (Nat × String) :=
+  match root, linkageViolation d with
+  | some (t, l), some what => some (l, if d.linkName.isSome
+      then s!"the unnamed class with the typedef name for linkage purposes '{t}' {what} ([dcl.typedef]/5)"
+      else s!"a member class of the unnamed class with the typedef name for linkage purposes '{t}' {what} ([dcl.typedef]/5, recursively)")
+  | _, _ => none
+
+/-- The typedef name for linkage purposes, with its line, of the unnamed class that [dcl.typedef]/5
+restricts class `d` as: its own; else, for a member class, its enclosing class's, given while that class
+is analyzed (`Env.linkedBy`) or recorded (`ClassInfo.linkRoot`) for one defined outside it. -/
+def Env.linkRoot (env : Env) (d : ClassDef) : Option (String × Nat) :=
+  d.linkName <|> env.linkedBy <|> (d.outer.bind fun o => (env.classes.find? (·.id == o)).bind (·.linkRoot))
+
 mutual
 /-- A class-specifier ([class.pre], [class.mem.general]) up to its closing brace: the members,
 its nested classes and enumerations, the layout, and the properties of the class that later
@@ -6016,6 +6063,12 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
   -- [class.static.data]/2: not in a local or unnamed class
   if allData.any (·.static) && (env.level > 0 || d.name == "") then
     return ← err env "a local or unnamed class cannot have a static data member"
+  -- [dcl.typedef]/5: an unnamed class with a typedef name for linkage purposes, and its member classes
+  -- recursively, declare only non-static data members, member enumerations and member classes, and have
+  -- no base class or default member initializer
+  match linkageError (env.linkRoot d) d with
+  | some (l, m) => return ← err { env with line := l } m
+  | none => pure ()
   -- [class.derived.general]/2: each base class is a complete class
   for (b, _) in d.bases do
     if (env.cls? b).isNone then return ← err env "the base class is incomplete here"
@@ -6515,7 +6568,7 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
     else classLayout env.target env.layouts d.id fields standard (d.bases.map (·.1)) pod poly d.virtualBases
   let info : ClassInfo :=
     { id := d.id, name := d.name, members := ms, methods := methods, ctors := ctors, statics := staticInfos
-      outer := d.outer, nsScope := env.classNs 1000 d.id
+      outer := d.outer, nsScope := env.classNs 1000 d.id, linkName := d.linkName.map (·.1), linkRoot := env.linkRoot d
       userCtors := userCtors, userDefault := userDefault, trivialCopy := trivialCopy
       userDtor := userDtor, trivialDtor := trivialDtor, dtorDeleted := dtorDeleted, dtorAccess := dtorAccess, dtor := dtorFn
       layout := layout, bases := d.bases, ownFields := !fields.isEmpty
@@ -6741,7 +6794,7 @@ def elabItems (fuel : Nat) (env : Env) (d : ClassDef)
   | fuel + 1 =>
   match item with
   | .inr (.cls nd) => do
-    let nenv ← elabClass fuel { env with access := d.id :: env.access } nd
+    let nenv ← elabClass fuel { env with access := d.id :: env.access, linkedBy := env.linkRoot d } nd
     elabItems fuel (env.afterNested nenv) d pend fns place others acc fields rest
   | .inr (.enm ed a) => do
     let eenv ← elabEnum { env with access := d.id :: env.access } ed
@@ -7152,9 +7205,9 @@ def elabStmt (fuel : Nat) (env : Env) : Stmt → Except Err (Env × TStmt)
       let inits := (ss.filter nonVacuous).length
       pure ({ env with initSinceSwitch := env.initSinceSwitch + inits },
             match ss with | [s] => s | ss => .group ss)
-    | .enumS _ d => do pure (← elabEnum (env.addLocal d.name (.enm d.id)) d, .nop)
+    | .enumS _ d => do pure (← elabEnum (env.addLocal (d.linkName.getD d.name) (.enm d.id) d.linkName.isSome) d, .nop)
     | .classS _ d => do
-      let env ← elabClass 100000 (env.addLocal d.name (.cls d.id)) d
+      let env ← elabClass 100000 (env.addLocal ((d.linkName.map (·.1)).getD d.name) (.cls d.id) d.linkName.isSome) d
       let env ← elabDmis 100000 env d
       pure (← elabClassMethods fuel env d, .nop)
     | .classFwd _ n c => pure (env.addLocal n (.cls c), .nop)
@@ -7937,15 +7990,26 @@ def Env.isLocalClass (env : Env) : Nat → ClassId → Bool
       | _ => (env.localFnOf (.cls c)).isSome
     | none => false
 
+/-- The typedef name for linkage purposes of class `c` ([dcl.typedef]/4, `ClassInfo.linkName`). -/
+def Env.classLink (env : Env) (c : ClassId) : Option String :=
+  (env.classes.find? (·.id == c)).bind (·.linkName)
+
+/-- The typedef name for linkage purposes of enumeration `e` ([dcl.typedef]/4, `EnumInfo.linkName`). -/
+def Env.enumLink (env : Env) (e : EnumId) : Option String :=
+  (env.enums.find? (·.id == e)).bind (·.linkName)
+
 /-- The events of the first declarations of the unnamed classes and enumerations that are members of
 class `o`: the `classDecl` events of unnamed classes whose `outer` is `o`, anonymous unions among them, and
-the first events of the unnamed enumerations analysis met as members of `o` (`EnumInfo.outer`). -/
+the first events of the unnamed enumerations analysis met as members of `o` (`EnumInfo.outer`); without
+those that have a typedef name for linkage purposes ([dcl.typedef]/4), which are named by it, as Clang
+and GCC leave them out of the numbering (`struct S { struct { } m; typedef struct { } N; struct { } k; };`:
+`N1SUt_E`, `N1S1NE`, `N1SUt0_E`). -/
 def Env.unnamedOf (env : Env) (o : ClassId) : List Nat :=
   env.log.filterMap (fun (i, e) => match e with
-    | .classDecl _ n _ (some o') => if n == "" && o' == o then some i.val else none
+    | .classDecl c n _ (some o') => if n == "" && o' == o && (env.classLink c).isNone then some i.val else none
     | _ => none) ++
   env.enums.filterMap fun ei =>
-    if ei.outer == some o then match env.enumKeys.get? ei.id with | some (.unnamed f) => some f.val | _ => none
+    if ei.outer == some o && ei.linkName.isNone then match env.enumKeys.get? ei.id with | some (.unnamed f) => some f.val | _ => none
     else none
 
 /-- The number of the unnamed class or enumeration whose first declaration is the event `ev` among the
@@ -7982,6 +8046,17 @@ def Env.mangleCtx (env : Env) : Mangle.Ctx :=
       else .error s!"a local {what} whose function declares another local entity of its name (the discriminator, which Clang and GCC number differently)"
   let named (sc : Lookup.ScopeId) (n : String) (w : LocalWhat) (what : String) : Except String Mangle.Parent :=
     if sc == ⟨0⟩ || (env.nsOfScope sc).isSome then parentOf sc what else localParent n w what
+  -- [dcl.typedef]/4: an unnamed class or enumeration with a typedef name for linkage purposes is named by
+  -- it, at namespace scope by the scope of its innermost enclosing namespace, which it inhabits; a local
+  -- one relative to its function, alone of the function's unnamed classes and enumerations with one
+  -- (Clang numbers those together, in the order it mangles them, GCC by name)
+  let linked (n : String) (w : LocalWhat) (sc : Lookup.ScopeId) (what : String) : Except String Mangle.Ent :=
+    match env.localFnOf w with
+    | some f =>
+      if ((env.locals.filter fun l => l.fn == f && l.linked).map (·.what)).eraseDups.length != 1 then
+        .error s!"a local unnamed {what} with a typedef name for linkage purposes whose function declares another unnamed class or enumeration with one (the discriminator: Clang numbers them together in the order it mangles them, GCC by name)"
+      else do pure { name := n, parent := ← localParent n w what }
+    | none => do pure { name := n, parent := ← parentOf sc what }
   let member (o : ClassId) (ev : Nat) (what : String) : Except String Mangle.Ent :=
     if env.isLocalClass 1000 o then .error s!"an unnamed {what} of a local class (Clang's `$_<n>` against GCC's `Ut_`)"
     -- [basic.link]/4: a class of an unnamed namespace has internal linkage
@@ -7991,17 +8066,23 @@ def Env.mangleCtx (env : Env) : Mangle.Ctx :=
   { cls := fun c => match env.classKeys.get? c with
       | some (.named sc n) => do pure { name := n, parent := ← named sc n (.cls c) "class" }
       | some (.member o n) => pure { name := n, parent := .cls o }
-      | some (.unnamed ev) => match env.log.lookup ev with
-        | some (.classDecl _ _ _ (some o)) => member o ev.val "class"
-        | _ => if (env.localFnOf (.cls c)).isSome then .error "an unnamed local class (Clang's `$_<n>` against GCC's `Ut_`)"
+      | some (.unnamed ev) => match env.log.lookup ev, env.classLink c with
+        -- [dcl.typedef]/4: a member by its typedef name for linkage purposes, also of a local class or a
+        -- class of an unnamed namespace (both compilers: `Z1fvEN1L1AE`, `N12_GLOBAL__N_11X1ME`)
+        | some (.classDecl _ _ _ (some o)), some t => pure { name := t, parent := .cls o }
+        | some (.classDecl _ _ _ (some o)), none => member o ev.val "class"
+        | _, some t => linked t (.cls c) (((env.classes.find? (·.id == c)).map (·.nsScope)).getD ⟨0⟩) "class"
+        | _, none => if (env.localFnOf (.cls c)).isSome then .error "an unnamed local class (Clang's `$_<n>` against GCC's `Ut_`)"
                else .error "an unnamed class of a namespace (Clang's `$_<n>` against GCC's `._anon_<n>`)"
       | none => .error "internal: a class without a key"
     enm := fun e => match env.enumKeys.get? e with
       | some (.named sc n) => do pure { name := n, parent := ← named sc n (.enm e) "enumeration" }
       | some (.member o n) => pure { name := n, parent := .cls o }
-      | some (.unnamed ev) => match (env.enums.find? (·.id == e)).bind (·.outer) with
-        | some o => member o ev.val "enumeration"
-        | none => if (env.localFnOf (.enm e)).isSome then .error "an unnamed local enumeration (Clang's `$_<n>` against GCC's `Ut_`)"
+      | some (.unnamed ev) => match (env.enums.find? (·.id == e)).bind (·.outer), env.enumLink e with
+        | some o, some t => pure { name := t, parent := .cls o }
+        | some o, none => member o ev.val "enumeration"
+        | none, some t => linked t (.enm e) (((env.enums.find? (·.id == e)).map (·.nsScope)).getD ⟨0⟩) "enumeration"
+        | none, none => if (env.localFnOf (.enm e)).isSome then .error "an unnamed local enumeration (Clang's `$_<n>` against GCC's `Ut_`)"
                   else .error "an unnamed enumeration of a namespace (Clang's `$_<n>` against GCC's `Ue`)"
       | none => .error "internal: an enumeration without a key"
     ns := fun n => match env.nsKeys.get? n with

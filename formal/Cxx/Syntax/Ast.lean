@@ -311,6 +311,9 @@ structure EnumDef where
   outerIds : List Nat := []
   outerPriors : List Ref := []
   done : Nat := 0
+  /-- For an unnamed enumeration defined in a typedef declaration, its typedef name for linkage purposes
+  ([dcl.typedef]/4): the first typedef-name the declaration declares to be of its type (`linkageName`). -/
+  linkName : Option String := none
 
 /-- mem-initializer, [class.base.init]/1: the mem-initializer-id, and its expression-list
 (`paren`, as a list of initializer-clauses) or braced-init-list. -/
@@ -502,6 +505,13 @@ structure ClassDef where
   /-- Defined in a header of the implementation (`PP.Origin.impl`, component 12): its member functions,
 the implicitly declared ones included, are the library's (`Env.implFun`). -/
   impl : Bool := false
+  /-- The names of the type aliases its member-specification declares ([class.mem.general]/5: nested
+  types, members other than member classes and enumerations, which [dcl.typedef]/5 restricts), in order. -/
+  typeAliases : List String := []
+  /-- For an unnamed class defined in a typedef declaration, its typedef name for linkage purposes
+  ([dcl.typedef]/4): the first typedef-name the declaration declares to be of its type, with the line of
+  that declarator (`linkageName`). -/
+  linkName : Option (String × Nat) := none
 
 /-- A nested type defined in a member-specification ([class.mem.general]/4): a class, or an
 enumeration with the access of its member-declaration. -/

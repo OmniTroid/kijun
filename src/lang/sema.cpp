@@ -447,6 +447,10 @@ struct EnumInfo {
   u32 nsScope = 0;
   // The class it is a member of, for an unnamed member enumeration's name (EnumInfo.outer, unnamedIndex).
   ClassId outer{};
+  // Its typedef name for linkage purposes ([dcl.typedef]/4, EnumInfo.linkName), by which an unnamed one is
+  // named (MangleCtx).
+  bool hasLink = false;
+  Str linkName{};
 };
 // A function that is not a member ([dcl.fct]), the function `fn` ([basic.link]/8); mirrors FunSig
 // in Elab.lean. `defaults` holds, per parameter, the default argument supplied so far converted to
@@ -478,6 +482,7 @@ struct LocalEnt {
   Str name;
   LocalKind k;
   u32 id;
+  bool linked = false;   // an unnamed class or enumeration with a typedef name for linkage purposes, `name`
 };
 
 // A non-static data member ([class.mem.general]); `c` also when it is an array of const
@@ -741,6 +746,14 @@ struct ClassInfo {
   u32 uaFrom = 0, uaN = 0;
   u32 sFrom = 0, sN = 0;  // its static data members, in Sema::staticInfos
   ClassId outer{};        // the class it is a member of ([class.nest])
+  // Its typedef name for linkage purposes ([dcl.typedef]/4, ClassInfo.linkName), by which an unnamed class
+  // is named (MangleCtx); and that of the unnamed class [dcl.typedef]/5 restricts it as, its own or that
+  // of a class it is a member class of, recursively, with the line of its declarator (ClassInfo.linkRoot).
+  bool hasLink = false;
+  Str linkName{};
+  bool hasRoot = false;
+  Str rootName{};
+  u32 rootLine = 0;
   // The scope of its innermost enclosing namespace ([basic.lookup.argdep]/4, Sema::classNs).
   u32 nsScope = 0;
   bool isUnion = false;          // [class.union.general]/1
@@ -896,8 +909,49 @@ struct Sema {
   lookup::FunId fnHere{};
   Vec<LocalEnt> locals;
   // A local entity declared here, in the body of the function being analyzed (Env.addLocal).
-  void addLocal(Str name, LocalKind k, u32 id) {
-    if (fnHere.v != NONE) locals.push(LocalEnt{fnHere, name, k, id});
+  void addLocal(Str name, LocalKind k, u32 id, bool linked = false) {
+    if (fnHere.v != NONE) locals.push(LocalEnt{fnHere, name, k, id, linked});
+  }
+  // While a member class of an unnamed class with a typedef name for linkage purposes is analyzed, that
+  // name and the line of its declarator (Env.linkedBy): [dcl.typedef]/5 applies to every member class,
+  // recursively.
+  bool linkedBy = false;
+  Str linkedByName;
+  u32 linkedByLine = 0;
+  // The typedef name for linkage purposes, with its line, of the unnamed class that [dcl.typedef]/5
+  // restricts class `d` as (Env.linkRoot): its own; else, for a member class, its enclosing class's.
+  bool linkRoot(const ClassDef& d, Str& name, u32& ln) {
+    if (d.hasLink) {
+      name = d.linkName;
+      ln = d.linkLine;
+      return true;
+    }
+    if (linkedBy) {
+      name = linkedByName;
+      ln = linkedByLine;
+      return true;
+    }
+    if (d.outer.v != NONE)
+      for (u32 i = 0; i < classes.n; i++)
+        if (classes[i].id == d.outer && classes[i].hasRoot) {
+          name = classes[i].rootName;
+          ln = classes[i].rootLine;
+          return true;
+        }
+    return false;
+  }
+  // [dcl.typedef]/5: what the definition of class `d` declares or has that the paragraph forbids an
+  // unnamed class with a typedef name for linkage purposes and its member classes, if anything
+  // (linkageViolation in Elab.lean): member functions, static data members, type aliases, base classes and
+  // default member initializers.
+  const char* linkageViolation(const ClassDef& d) const {
+    if (d.methodsN > 0) return "declares a member function";
+    if (d.staticsN > 0) return "declares a static data member";
+    if (d.typeAliases > 0) return "declares a type alias";
+    if (d.nbases > 0) return "has a base class";
+    for (u32 k = 0; k < d.n; k++)
+      if (ast.members[d.from + k].init != NONE) return "has a default member initializer";
+    return nullptr;
   }
   // The member functions defined so far ([basic.def.odr]/2), and the static data members, by their
   // variables (Env.defined, Env.staticsDefined).
@@ -5620,6 +5674,8 @@ struct Sema {
     }
     EnumInfo info{d.id, d.isScoped, fixed, u0, 0, 0, {}};
     info.nsScope = enumNs(d.id);
+    info.hasLink = d.hasLink;
+    info.linkName = d.linkName;
     if (good) {
       // /7 and /8: an empty list is as a single enumerator with value 0
       u64 mn = 0, mx = 0;
@@ -5744,7 +5800,15 @@ struct Sema {
         reach(k, ni);
         const NestedDef nd = ast.nested[d.nestedFrom + ni++];
         if (nd.isClass) {
+          // a member class: [dcl.typedef]/5 restricts it as this class is (Env.linkedBy)
+          bool savedL = linkedBy;
+          Str savedN = linkedByName;
+          u32 savedLn = linkedByLine;
+          linkedBy = linkRoot(d, linkedByName, linkedByLine);
           good = elabClass(ast.classes[nd.index], fuel - 1);
+          linkedBy = savedL;
+          linkedByName = savedN;
+          linkedByLine = savedLn;
           continue;
         }
         const EnumDef& ed = ast.enums[nd.index];
@@ -5965,6 +6029,24 @@ struct Sema {
     line = d.line;
     // [class.static.data]/2: not in a local or unnamed class
     if (d.staticsN > 0 && (level > 0 || d.name.n == 0)) return err("a local or unnamed class cannot have a static data member");
+    // [dcl.typedef]/5: an unnamed class with a typedef name for linkage purposes, and its member classes
+    // recursively, declare only non-static data members, member enumerations and member classes, and have
+    // no base class or default member initializer
+    {
+      Str rn;
+      u32 rl = 0;
+      const char* what = linkageViolation(d);
+      if (what && linkRoot(d, rn, rl)) {
+        char m[300];
+        if (d.hasLink)
+          snprintf(m, sizeof m, "the unnamed class with the typedef name for linkage purposes '%.*s' %s ([dcl.typedef]/5)", (int)rn.n, rn.p, what);
+        else
+          snprintf(m, sizeof m, "a member class of the unnamed class with the typedef name for linkage purposes '%.*s' %s ([dcl.typedef]/5, recursively)",
+                   (int)rn.n, rn.p, what);
+        line = rl;
+        return err(m);
+      }
+    }
     // [class.derived.general]/2: each base class is a complete class
     for (u32 i = 0; i < d.nbases; i++)
       if (!classById(d.bases[i])) return err("the base class is incomplete here");
@@ -7203,6 +7285,9 @@ struct Sema {
     ci.sN = sN;
     ci.outer = d.outer;
     ci.nsScope = classNs(d.id);
+    ci.hasLink = d.hasLink;
+    ci.linkName = d.linkName;
+    ci.hasRoot = linkRoot(d, ci.rootName, ci.rootLine);
     ci.nbases = d.nbases;
     ci.ownFields = d.n + d.unnamedN > 0;
     // [class.virtual]/2: the final overrider in the class of each virtual function of a base class is
@@ -7632,6 +7717,18 @@ struct Sema {
     }
     return c;
   }
+  // The typedef name for linkage purposes of class `c` ([dcl.typedef]/4, Env.classLink), if it has one.
+  const Str* classLink(ClassId c) const {
+    for (u32 i = 0; i < classes.n; i++)
+      if (classes[i].id == c) return classes[i].hasLink ? &classes[i].linkName : nullptr;
+    return nullptr;
+  }
+  // The same for enumeration `e` (Env.enumLink).
+  const Str* enumLink(EnumId e) const {
+    for (u32 i = 0; i < enums.n; i++)
+      if (enums[i].id == e) return enums[i].hasLink ? &enums[i].linkName : nullptr;
+    return nullptr;
+  }
   // Whether class `c` is local ([class.local]/1; Env.isLocalClass).
   bool isLocalClass(ClassId c, u32 fuel = 1000) const {
     if (fuel == 0 || c.v >= lk->classes.size()) return false;
@@ -7649,12 +7746,13 @@ struct Sema {
   // analysis met as members of `o` precede it, each event once.
   u32 unnamedIndex(ClassId o, u32 ev) const {
     Vec<u32> evs;
+    // without those that have a typedef name for linkage purposes ([dcl.typedef]/4), named by it
     for (u32 i = 0; i < lk->log.size(); i++) {
       const lookup::Event& e = lk->log.v[i];
-      if (e.tag == lookup::EventKind::ClassDecl && e.name.n == 0 && e.outer == o) evs.push(i);
+      if (e.tag == lookup::EventKind::ClassDecl && e.name.n == 0 && e.outer == o && !classLink(e.cls)) evs.push(i);
     }
     for (u32 i = 0; i < enums.n; i++) {
-      if (enums[i].outer != o || enums[i].id.v >= lk->enums.size()) continue;
+      if (enums[i].outer != o || enums[i].hasLink || enums[i].id.v >= lk->enums.size()) continue;
       const lookup::EnumKey& k = lk->enums.v[enums[i].id.v];
       if (k.tag == lookup::EnumKeyKind::Unnamed) evs.push(k.first.v);
     }
@@ -7706,6 +7804,37 @@ struct Sema {
       p = mangle::Parent{mangle::PK::Fn, f.v};
       return true;
     }
+    // [dcl.typedef]/4: an unnamed class or enumeration with a typedef name for linkage purposes is named by
+    // it, at namespace scope by the scope of its innermost enclosing namespace; a local one relative to its
+    // function, alone of the function's unnamed classes and enumerations with one (Clang numbers those
+    // together, in the order it mangles them, GCC by name)
+    bool linked(Str n, LocalKind k, u32 id, u32 sc, mangle::Ent& out, const char*& why) const {
+      bool isCls = k == LocalKind::Cls;
+      out.name = n;
+      lookup::FunId f = s.localFnOf(k, id);
+      if (f.v == NONE)
+        return parentOf(lookup::ScopeId{sc}, isCls ? "internal: a class of a block scope" : "internal: a enumeration of a block scope", out.parent, why);
+      u32 c = 0;
+      for (u32 i = 0; i < s.locals.n; i++) {
+        if (s.locals[i].fn != f || !s.locals[i].linked) continue;
+        bool seen = false;
+        for (u32 j = 0; j < i && !seen; j++)
+          seen = s.locals[j].fn == f && s.locals[j].linked && s.locals[j].k == s.locals[i].k && s.locals[j].id == s.locals[i].id;
+        if (!seen) c++;
+      }
+      if (c != 1) {
+        why = isCls ? "a local unnamed class with a typedef name for linkage purposes whose function declares another unnamed class or enumeration with one (the discriminator: Clang numbers them together in the order it mangles them, GCC by name)"
+                    : "a local unnamed enumeration with a typedef name for linkage purposes whose function declares another unnamed class or enumeration with one (the discriminator: Clang numbers them together in the order it mangles them, GCC by name)";
+        return false;
+      }
+      if (s.localsNamed(f, n) != 1) {
+        why = isCls ? "a local class whose function declares another local entity of its name (the discriminator, which Clang and GCC number differently)"
+                    : "a local enumeration whose function declares another local entity of its name (the discriminator, which Clang and GCC number differently)";
+        return false;
+      }
+      out.parent = mangle::Parent{mangle::PK::Fn, f.v};
+      return true;
+    }
     bool member(ClassId o, u32 ev, bool isCls, mangle::Ent& out, const char*& why) const {
       if (s.isLocalClass(o)) {
         why = isCls ? "an unnamed class of a local class (Clang's `$_<n>` against GCC's `Ut_`)"
@@ -7736,9 +7865,24 @@ struct Sema {
         out.parent = mangle::Parent{mangle::PK::Cls, k.cls.v};
         return true;
       }
+      const Str* t = s.classLink(c);
       if (k.first.v < s.lk->log.size() && s.lk->log.v[k.first.v].tag == lookup::EventKind::ClassDecl &&
-          s.lk->log.v[k.first.v].outer.v != NONE)
+          s.lk->log.v[k.first.v].outer.v != NONE) {
+        // [dcl.typedef]/4: a member by its typedef name for linkage purposes, also of a local class or a
+        // class of an unnamed namespace
+        if (t) {
+          out.name = *t;
+          out.parent = mangle::Parent{mangle::PK::Cls, s.lk->log.v[k.first.v].outer.v};
+          return true;
+        }
         return member(s.lk->log.v[k.first.v].outer, k.first.v, true, out, why);
+      }
+      if (t) {
+        u32 sc = 0;
+        for (u32 i = 0; i < s.classes.n; i++)
+          if (s.classes[i].id == c) sc = s.classes[i].nsScope;
+        return linked(*t, LocalKind::Cls, c.v, sc, out, why);
+      }
       why = s.localFnOf(LocalKind::Cls, c.v).v != NONE ? "an unnamed local class (Clang's `$_<n>` against GCC's `Ut_`)"
                                                        : "an unnamed class of a namespace (Clang's `$_<n>` against GCC's `._anon_<n>`)";
       return false;
@@ -7756,9 +7900,20 @@ struct Sema {
         return true;
       }
       ClassId o{};
+      u32 sc = 0;
       for (u32 i = 0; i < s.enums.n && o.v == NONE; i++)
-        if (s.enums[i].id == e) o = s.enums[i].outer;
+        if (s.enums[i].id == e) {
+          o = s.enums[i].outer;
+          sc = s.enums[i].nsScope;
+        }
+      const Str* t = s.enumLink(e);
+      if (o.v != NONE && t) {
+        out.name = *t;
+        out.parent = mangle::Parent{mangle::PK::Cls, o.v};
+        return true;
+      }
       if (o.v != NONE) return member(o, k.first.v, false, out, why);
+      if (t) return linked(*t, LocalKind::Enm, e.v, sc, out, why);
       why = s.localFnOf(LocalKind::Enm, e.v).v != NONE ? "an unnamed local enumeration (Clang's `$_<n>` against GCC's `Ut_`)"
                                                         : "an unnamed enumeration of a namespace (Clang's `$_<n>` against GCC's `Ue`)";
       return false;
@@ -10941,12 +11096,14 @@ struct Sema {
         return good;
       }
       case SKind::Enum:
-        addLocal(ast.enums[x.e].name, LocalKind::Enm, ast.enums[x.e].id.v);
+        addLocal(ast.enums[x.e].hasLink ? ast.enums[x.e].linkName : ast.enums[x.e].name, LocalKind::Enm, ast.enums[x.e].id.v,
+                 ast.enums[x.e].hasLink);
         if (!elabEnum(ast.enums[x.e])) return false;
         out = mkS(TS::Nop);
         return true;
       case SKind::Class:
-        addLocal(ast.classes[x.e].name, LocalKind::Cls, ast.classes[x.e].id.v);
+        addLocal(ast.classes[x.e].hasLink ? ast.classes[x.e].linkName : ast.classes[x.e].name, LocalKind::Cls, ast.classes[x.e].id.v,
+                 ast.classes[x.e].hasLink);
         if (!elabClassFull(ast.classes[x.e])) return false;
         out = mkS(TS::Nop);
         return true;
