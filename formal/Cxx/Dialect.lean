@@ -481,9 +481,24 @@ def catalogue : List Entry := [
     clang := .has probed, gcc := .has probed, msvc := .unknown },
   { id := "typedef-without-declarator", kind := .extension, rules := ["[dcl.typedef]/1"]
     standard := "A declaration with the `typedef` specifier and no declarator is ill-formed."
-    behavior := "Clang ignores a declaration such as `typedef int;`, with a warning."
+    behavior := "Clang ignores a declaration such as `typedef int;`, with a warning, also when its decl-specifier-seq defines an unnamed class: `typedef struct { int a; };` (probe 2; at block scope, probe 3), which GCC rejects."
     switch := none
     clang := .has probed, gcc := .lacks probed, msvc := .unknown },
+  { id := "typedef-type-definition-without-declarator", kind := .extension, rules := ["[dcl.typedef]/1"]
+    standard := "A declaration with the `typedef` specifier and no declarator is ill-formed, also when its decl-specifier-seq defines a class or an enumeration: `typedef struct S { int a; };`, `typedef enum E { a };`, `typedef enum { a };` and, as a member, `typedef struct In { int a; };`."
+    behavior := "Clang and GCC ignore the `typedef`, with a warning, and define the class or enumeration (GCC rejects it only before an unnamed class, `typedef-without-declarator`)."
+    switch := none
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "duplicate-typedef-specifier", kind := .extension, rules := ["[dcl.spec.general]/2"]
+    standard := "At most one `typedef` shall appear in a decl-specifier-seq: `typedef struct { int a; } typedef T;` is ill-formed."
+    behavior := "Clang accepts it with a warning (-Wduplicate-decl-specifier); GCC rejects it."
+    switch := none
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown },
+  { id := "typedef-linkage-non-c-class", kind := .extension, rules := ["[dcl.typedef]/5", "[class.mem.general]/3", "[class.mem.general]/5"]
+    standard := "An unnamed class with a typedef name for linkage purposes, and every member class of it, recursively, declares no members other than non-static data members, member enumerations and member classes and has no base class or default member initializer: a member function (the paragraph's example, probes 1 and 2), `operator=` (probe 3, deleted in probe 4), a member type alias by a typedef declaration or an alias-declaration (probes 5, 6), a base class (probe 7), a default member initializer (probe 8), and a member class with a member function or a default member initializer (probes 9, 10, an anonymous union's member in probe 11), also one defined outside the class (probe 12), make the program ill-formed, at namespace, class (probe 13) and block scope (probe 14)."
+    behavior := "Clang and GCC accept them with a warning (-Wnon-c-typedef-for-linkage), and the member class defined outside the class without one."
+    switch := none
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
   { id := "return-reference-member-temporary", kind := .extension, rules := ["[stmt.return]/6"]
     standard := "A return statement that binds a constituent reference of the returned object to a temporary is ill-formed."
     behavior := "GCC accepts it and the member dangles; it warns only for a returned reference."
