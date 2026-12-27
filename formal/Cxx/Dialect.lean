@@ -1029,6 +1029,11 @@ def catalogue : List Entry := [
     behavior := "GCC 16 rejects them, calling the variable incompletely initialized, and the static_assert's condition non-constant; Clang accepts them."
     switch := none
     clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "union-bit-field-narrowing", kind := .missing, rules := ["[dcl.init.list]/7.4", "[dcl.init.aggr]/4", "[class.bit]/4"]
+    standard := "The list-initialization of a union's bit-field member `unsigned b : 3` from the constant `9` converts an `int` to `unsigned int`, the bit-field's type; the source is a constant expression whose value fits into the target type, so it is not narrowing, and the bit-field's value is implementation-defined ([dcl.init.general]/15.9): `union U { unsigned b : 3; int i; }; U u{9};` (probe 1) and `union V { int i; unsigned b : 3; }; V v{.b = 9};` (probe 2) are well-formed (S49)."
+    behavior := "GCC 16 rejects both, calling the conversion from `int` to `unsigned char:3` narrowing (it does not for the same member of a class that is not a union); Clang accepts them, the bit-field holding 1."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
   { id := "unevaluated-string-numeric-escape", kind := .extension, rules := ["[lex.string.uneval]/2", "[dcl.pre]/12"]
     standard := "An unevaluated-string that contains a numeric-escape-sequence or a conditional-escape-sequence is ill-formed; a static_assert-message that is a string-literal without an encoding-prefix is one: `static_assert(true, \"\\x41\");` (probe 1) and `static_assert(true, \"\\101\");` (probe 2) are ill-formed."
     behavior := "GCC 16 accepts them; Clang rejects them."
