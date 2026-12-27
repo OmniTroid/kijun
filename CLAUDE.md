@@ -124,7 +124,9 @@ DESIGN.md, build order).
   enumerations defined after `const` (S39, below); and constexpr and inline variables, with classes and
   enumerations defined after them and in for statements' init-statements and `typedef` after other
   decl-specifiers (S40, below); and constant values of pointers, references and pointers to data members,
-  static_assert-declarations, and `static`, `constexpr` and `inline` after a type name (S41, below).
+  static_assert-declarations, and `static`, `constexpr` and `inline` after a type name (S41, below); and const_cast,
+  the casts in C-style and functional notation that cast away constness, and modifications of const objects (S42,
+  below).
   `tests/run/run.py` checks each
   program's result against its expectation and against binaries built by the
   compilers.
@@ -921,8 +923,52 @@ DESIGN.md, build order).
   (Clang), `address-past-the-end-subscript-constant` (Clang and GCC), probes of `float-overflow-constant`,
   `duplicate-constexpr-specifier`, `duplicate-storage-class-specifier`, `storage-class-without-declarator` and
   `inline-after-definition`.
-- Next: const_cast with the casts in C-style and functional notation that cast away constness
-  (`later-cast-away-const.cpp`; [dcl.type.cv]/4 needs the machine to know which objects are const);
+- const_cast, casts in C-style and functional notation that cast away constness, and modifications of const objects
+  (S42, MODEL.md 9.1, 9.2 and 14, DESIGN.md step 5): `const_cast < type-id > ( expression )` in both parsers
+  (`CastKind.const`, C++ `EKind::ConstCast`); `reinterpret_cast` stops naming itself. Semantic analysis
+  (`Elab.constCast`, C++ `Sema::constCast`): [expr.const.cast]/1 (an lvalue for an lvalue reference type, else a
+  prvalue after the lvalue-to-rvalue, array-to-pointer and function-to-pointer conversions; no other conversion,
+  ill-formed with the rule in the message), /3 by [conv.qual]'s decompositions (`Overload.constCastable`,
+  `objectPtr`, `similar`), /4 for `const_cast<T2&>` of an lvalue, a bit-field a stop ([I], candidate Core issue); the
+  result the operand's prvalue or glvalue with the target's type and const, no new node. /6, casting away constness,
+  is `Overload.castsAwayConst` (`compose`, `qualConv`), /7 through pointers (`Elab.castAway`). [expr.cast]/4
+  (`Elab.castExpr`, C++ `Sema::castExpr`): a cast that casts away no constness is `staticCast`, S40's code without
+  its stop (`castExpr_not_away`); one that does is a const_cast if that applies, else a static_cast to the target
+  with the operand's const at each level (`Overload.addConstOf`; [I] the only intermediate type the subset can write)
+  followed by a const_cast, with the static_cast's diagnostics and inaccessible bases; a conversion no static_cast
+  performs is a reinterpret_cast where [expr.reinterpret.cast] lists it (`reinterpretable`), which stops. Const
+  objects ([basic.type.qualifier]/1, [dcl.type.cv]/4): semantic analysis records the complete ones
+  (`Program.constObjs`: variables of const-qualified types or arrays of const elements, parameters, handlers'
+  variables, block statics, static members, the temporaries a reference to const binds and extends, `type_info`
+  objects; `Env.markConst`, `constObject`; C++ `Sema::markConst`), the temporaries of full-expressions that are
+  (`TExpr.constObj`, C++ `TK::ConstObj`, `tempOf`: a parameter's reference to const, a const class prvalue
+  materialized) and the const members of each class (`ClassLayout.constMembers`, C++ `Layouts::constIdx`); string
+  literal objects are const by their type, the exception object never ([except.throw]/3). The machine makes an
+  allocation const at the end of its initialization (`Alloc.const`, `markConst`, `setConst`), and `writeAt`, every
+  modification's path (assignment, compound assignment, `++`, `--`, trivial and user-provided assignment operators,
+  union member activation by assignment), is undefined by [dcl.type.cv]/4 for a subobject of a const complete object
+  or below a const member whose most derived object (`mostDerivedAt`, an array element of class type being one) is
+  constructed or has no state (`constSettled`, `constMemberAlong`, `constInEffect`): not during the constructors
+  ([class.ctor.general]/4, a delegating constructor's body and the functions they call included) and destructors
+  ([class.dtor]/5) of a const object, each element of a const array, or a const member of class type. [I] A const
+  member of non-class type is const from its initialization, also in its class's constructor body (Clang and GCC
+  agree); [I] an object with no construction state is const from the end of its initialization (a member of a const
+  aggregate modified during the aggregate initialization of a later member is defined; GCC's constant evaluator
+  rejects it). Constant evaluation is unchanged (`int* g = const_cast<int*>(&c);` is constant initialization). No
+  event, read or schema field: every log is unchanged but `cast-away-const.cpp`'s (was `later-cast-away-const.cpp`),
+  and before S42 no program could reach the check (the snapshot of both tools is otherwise unchanged). Bugs of earlier
+  steps found and fixed, in both tools: casts in C-style and functional notation that are reinterpret_casts were
+  called ill-formed (`(long*)&i`, `(long)&i`, `(S*)&i`, `(int*)1`, an enumeration to a pointer, `(long)nullptr`,
+  between pointers to data members of different types or to unrelated incomplete classes; they stop now,
+  `later-cast-reinterpret-*.cpp`); `(const int**)q` for `int** q` was called ill-formed (it casts away constness by
+  /6, which the old definition missed: a const_cast, which runs). The comment citing [expr.const.cast]/8 for casting
+  away constness now cites /6. `Formal/ConstCast.lean` (`constCastable_refl`, `constCastable_symm`,
+  `castsAwayConst_self`, `castsAwayConst_drop`, `castsAwayConst_of_old`, `castExpr_static`, `castExpr_not_away`,
+  `constCast_value`, `constMemberAlong_none`, `constInEffect_none`, `constInEffect_underway`) proves the cheap
+  properties. Catalogue: `const-object-trivial-assignment-constant`, `const-aggregate-initialization-modification-constant`
+  (GCC).
+- Next: the casts to reference types that bind a temporary (`static_cast<const S&>(S{1})`, `(const int&)1`, and with
+  them S42's [I] on `(int&)1` and `(S&)CS{1}`), and a const_cast of a bit-field if the draft settles it;
   `constexpr`/`inline` on an anonymous union if the draft settles it; constexpr functions and constructors, with the
   constant evaluation of calls, which lifts the [I]s of MODEL 14 that rest on there being none, and with them the
   static_assert-message that is an expression (`later-static-assert-message-expression.cpp`) and the [I]s of S41's
@@ -930,6 +976,8 @@ DESIGN.md, build order).
   to objects with automatic storage duration, representable at the point of use); `constinit`
   (`later-constinit.cpp`); variables declared directly in a linkage-specification, with the other `extern`
   declarations; array bounds other than literals (constant pointer arithmetic and static_assert would test them);
+  reinterpret_cast, with its forms in C-style and functional notation (`later-reinterpret-cast.cpp`,
+  `later-cast-reinterpret-*.cpp`);
   then function types with
   parameters and parenthesized abstract declarators in type-ids, with const return types in function types
   (`later-typedef-const-function-type.cpp`) and array parameters (`later-typedef-array-parameter.cpp`,

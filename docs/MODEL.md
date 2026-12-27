@@ -1518,6 +1518,77 @@ other construct passes it on unchanged.
   destruction (`except-ctor-delegating.cpp`); its target, a constructor of the object, destroys what it
   initialized.
 
+**[D]** (S42) Const objects ([basic.type.qualifier]/1: "an object of type `const T` or a non-mutable subobject of
+a const object"; the subset has no `mutable`, so every subobject of a const object is one) and [dcl.type.cv]/4:
+"Any attempt to modify ([expr.assign], [expr.post.incr], [expr.pre.incr]) a const object during its lifetime
+results in undefined behavior". Semantic analysis decides which objects are const and the machine only follows
+(DESIGN.md component 7):
+
+- complete objects: semantic analysis records them in `Program.constObjs` (C++ `Program::constObjs`; `Env.markConst`,
+  `constObject`): the variables of a const-qualified type or of an array type of const elements (the parser puts an
+  array's const in its elements, [basic.type.qualifier]/3), at namespace and block scope, block statics, static
+  data members, parameters of definitions and handlers' variables included; the temporaries a reference to const
+  binds that it extends (`Obj.temp`; [dcl.init.ref]/5: "the temporary materialization conversion is applied,
+  considering the type of the prvalue to be cv1 T4", a const type for the subset's references to const, or a
+  temporary of a const class prvalue of which a reference binds a subobject, `rootTempConst`) and the one a
+  handler of a reference to const of a pointer type binds; the `type_info` objects ([expr.typeid]/1: an lvalue of
+  type `const std::type_info`). The temporaries of full-expressions that are const objects are `TExpr.constObj`
+  around their `temp` (C++ `TK::ConstObj`; `tempOf`): the temporary a parameter of reference to const type binds
+  ([dcl.init.ref]/5) and the temporary materialized from a class prvalue of type `const T` ([expr.type]/2, S39).
+  A string literal object is an array of const elements ([lex.string]/1), const from its creation. The exception
+  object is never one ([except.throw]/3: its type has no top-level cv-qualifiers), so a handler of a reference to
+  const may modify it through a const_cast and `throw;` rethrows it modified (`const-cast-exception-object.cpp`).
+  The machine makes the allocation of such an object const (`Alloc.const`, C++ `Alloc::isConst`; `markConst`,
+  `setConst`) at the end of its initialization: after a declaration's, a global's constant or dynamic
+  initialization, a block static's dynamic initialization, a handler's variable's, before a function's body for
+  its parameters, and after a `constObj`'s temporary is initialized;
+- subobjects: the members of a class of a const-qualified type or of an array type of const elements, by their
+  indices, once per class in its layout (`ClassLayout.constMembers`, C++ `Layouts::constIdx`): const objects in
+  every object of the class;
+- the check (`constInEffect`, C++ `Machine::constInEffect`), in `writeAt`, the one path of every modification
+  (`TExpr.assign`, `compound` for compound assignment and prefix `++`/`--`, `postIncr`; the copy of cells by a
+  trivial or defaulted assignment operator, the assignments of a user-provided one, and an assignment that makes a
+  union member active): undefined ("modification of a const object during its lifetime [dcl.type.cv]/4") when the
+  scalar or object written is within the complete object of a const allocation, or below a const member on its
+  path, and that const object's const semantics are in effect: [class.ctor.general]/4, "const and volatile
+  semantics are not applied on an object under construction. They come into effect when the constructor for the
+  most derived object ends", and [class.dtor]/5, "They stop being in effect when the destructor for the most
+  derived object starts", by the construction state (S19) of the most derived object of the const object
+  containing the written subobject (`mostDerivedAt`: the const object itself, or the element of an array of class
+  type on the way, each a most derived object, [intro.object]/6): in effect where it is Constructed or has no
+  state, not in StartedConstructing to BasesConstructed nor StartedDestructing to Destructed (`constSettled`). A
+  complete object is const only from the end of its initialization, so during a constructor of a const object,
+  its delegating constructor's body ([I] consistent with the delegating-constructor [I] above: the object's
+  initialization by the constructor of the most derived object ends with the delegating constructor) and the
+  functions they call, it may be modified through `this` or a pointer from it (`const-cast-construction.cpp`), as
+  in its destructor and each element's of a const array (`const-cast-destruction.cpp`); after the constructor, a
+  pointer it saved modifies a const object (`ub-const-object-after-construction.cpp`). Initialization is never a
+  modification (`storeVal` from an initialization, constructors' mem-initializers, the records of the dynamic
+  type, construction states).
+
+**[I]** (S42) A const member of non-class type is a const object within its lifetime from the end of its own
+initialization, though the object it is a member of is under construction: [class.ctor.general]/4 exempts "an
+object under construction", which the member is not, and its "most derived object" ([intro.object]/6) is itself.
+So `struct S { const int a; S() : a(1) { const_cast<int&>(a) = 2; } };` is undefined
+(`ub-const-object-member-in-constructor.cpp`), as Clang's and GCC's constant evaluators find; a const member of
+class type is under construction only while its own constructor runs (`const-cast-member-construction.cpp`,
+`ub-const-object-member-object.cpp`). A write to a const member before or during its own initialization is
+flagged by [dcl.type.cv]/4 too; it is undefined anyway ([basic.life]/8: the glvalue accesses an object whose
+lifetime has not begun), so no defined program is called undefined.
+
+**[I]** (S42) An object with no construction state (an aggregate during aggregate initialization, MODEL 9.1's
+untracked objects): its const semantics come into effect at the end of its initialization, where its lifetime
+begins ([basic.life]/2), so a member of a const aggregate modified through the variable during the aggregate
+initialization of a later member is defined (`const-cast-aggregate-initialization.cpp`: Clang's constant evaluator
+accepts it, GCC's rejects it, catalogue `const-aggregate-initialization-modification-constant`); a member declared
+const is const from its own initialization (`ub-const-object-aggregate-const-member.cpp`, both compilers agree).
+
+**[D]** (S42) Before S42 no program could reach the check: every modification of a const object needed a
+glvalue of a const-qualified type to be converted to a non-const one, which only a const_cast or a cast in C-style
+or functional notation that casts away constness performs, and those stopped (S40) or were not parsed; the
+snapshot of every program of `tests/run` and of `tests/deviations`, both tools, all dialects, orders and
+policies, is unchanged but `later-cast-away-const.cpp`'s (now `cast-away-const.cpp`).
+
 ### 9.2 Constant evaluation
 
 **[D]** [expr.const.core]/2: `E` is a core constant expression unless its
@@ -1555,6 +1626,15 @@ manifestly constant-evaluated.
 - *not in the reference yet* (`unknown`) everywhere else: where the subset's constant evaluation cannot
   decide (a pointer, reference or pointer to member read in a constant expression, an implicitly defined
   constructor that is not performed in place, the implementation's library through `Env.constImpl`).
+
+**[D]** (S42) A const_cast ([expr.const.cast]) and a cast in C-style or functional notation that is one
+([expr.cast]/4) leave the typed tree as it is: the result is the operand's prvalue (a pointer or pointer to member
+value unchanged, /3) or glvalue (the same object, /4) with the target's type and const (`Elab.constCast`,
+`Formal/ConstCast.lean`'s `constCast_value`), so `constPtr`, `constPath`, `constMemPtr` and `constInit` see the
+operand's value or object, no rule of [expr.const.core]/2 names a const_cast, and `int* g = const_cast<int*>(&c);`
+is constant initialization ([basic.start.static]/2; `const-cast-order-of-initialization.cpp`,
+`cast-away-const-order-of-initialization.cpp`); a modification through the result in a constant expression is
+the existing rule's (`ill-const-cast-constant-modification.cpp`).
 
 `constexprVerdict_constInit` (`Formal/ConstexprVar.lean`) proves that every initialization `constInit`
 accepts is constant, and `constexprVerdict_some` that a rule is named only for one it does not; `whyNot_call`,
@@ -3187,7 +3267,8 @@ Static members (`StaticInfo`, `staticDef`, `staticMember` and the static data me
   constexpr variable from there (`constexpr-static-member-definition.cpp`), and before S40 every `constexpr`
   member stopped ("this member declaration is not in the reference yet", `later-nsdmi-auto.cpp`, now
   `constexpr-static-member-inline.cpp`).
-- **[I]** Not accepted yet: `thread_local` and `mutable`, a definition `T C::m(args)` with a
+- **[I]** Not accepted yet: `thread_local` and `mutable` (so [basic.type.qualifier]/1's "non-mutable subobject" is
+  every subobject of a const object, S42), a definition `T C::m(args)` with a
   parenthesized initializer, a static data member declared with an unknown array
   bound, `static` on a constructor or destructor (ill-formed anyway), and pointers
   to static member functions; a class defined after `static constexpr` in a member-declaration stopped until S41
@@ -4449,8 +4530,51 @@ and the `define` event's bases in `formal/Cxx/Sema/Lookup.lean`; `Sub` and the r
   init-declarators (`for (int i = 0, j = 1; ...)`) ran its declarations in a scope of their own in the
   reference's machine, so the loop read destroyed variables (undefined; the C++ machine was right;
   `for-init-declarators.cpp`). A cast in C-style or functional notation that casts away constness (`(int*)&a`
-  for a `const int a`), a const_cast ([expr.cast]/4), was called ill-formed ("cannot convert"); it stops now
-  (`later-cast-away-const.cpp`). No test of `tests/run` or probe of `tests/deviations` had any of these forms.
+  for a `const int a`), a const_cast ([expr.cast]/4), was called ill-formed ("cannot convert"); it stopped
+  (`later-cast-away-const.cpp`) until S42, which runs it (`cast-away-const.cpp`, below). No test of `tests/run`
+  or probe of `tests/deviations` had any of these forms.
+- **[D]** (S42) const_cast ([expr.const.cast]) and casts in C-style and functional notation ([expr.cast]/4,
+  [expr.type.conv]/2). Parsed as `CastKind.const` (C++ `EKind::ConstCast`); `reinterpret_cast` stops ("a
+  reinterpret_cast is not in the reference yet"). `Elab.constCast` (C++ `Sema::constCast`): /1, the result an
+  lvalue for an lvalue reference type, otherwise a prvalue after the lvalue-to-rvalue, array-to-pointer and
+  function-to-pointer conversions, "no other conversion shall be performed explicitly using const_cast" (to `int`,
+  an enumeration or a class, from `nullptr` or `0`, between types that are not similar: ill-formed with the rule in
+  the message); /3 by the qualification-decompositions of [conv.qual] (`Overload.constCastable`: similar object
+  pointer or pointer to data member types; in the subset, without arrays of unknown bound and pointers to arrays,
+  similar types have the same levels, `P^1_i` the same as `P^2_i`), so `const int* const*` to `int**` and `int**`
+  to `const int**` (which no implicit conversion performs); /4 for `const_cast<T2&>` of an lvalue; rvalue
+  references stop (the parser's "an rvalue reference"). /6 (the definition of casting away constness) is
+  `Overload.castsAwayConst`, written once from [conv.qual]'s decompositions and `qualConv`, and /7 for references
+  through pointers (`castAway`); the comment that cited /8 for it was this draft's /6. It finds every cast the
+  definition before S42 found (`castsAwayConst_of_old`) and also those that add a const below a level without one
+  (`int**` to `const int**`, a qualification conversion only with `const` at every level above, [conv.qual]/3).
+  [expr.cast]/4's interpretations, in order (`castExpr`, C++ `Sema::castExpr`): a cast that casts away no
+  constness is elaborated by `staticCast`, today's code with S40's stop removed, so as before
+  (`castExpr_not_away`; the const_cast interpretation, which applies to some of them, gives the same pointer
+  value or object); one that casts away constness is a const_cast if /3 or /4 applies, never a static_cast
+  ([expr.static.cast]/1), else a static_cast followed by a const_cast: the static_cast to the target with the
+  operand's const added at each level (`Overload.addConstOf`), with its diagnostics and [expr.cast]/4's
+  inaccessible bases (`(D*)pcb` from `const B*`, `(D&)cb`, `(B&)cd` through a private base, `(int*)pcv` from
+  `const void*`, `(int B::*)p` from `const int D::*`; through an ambiguous or a virtual base ill-formed: "the
+  interpretation that appears first in the list is used, even if a cast resulting from that interpretation is
+  ill-formed"), then the value or object unchanged with the target's type; a conversion no static_cast performs is
+  a reinterpret_cast, or one followed by a const_cast, where [expr.reinterpret.cast] lists it (`reinterpretable`:
+  between object pointers, /7, and function pointers, /6, /8; between pointers to data members, /10; a pointer or
+  `std::nullptr_t` to an integral type of at least a pointer's size, /4; an integral or enumeration type to a
+  pointer, /5), which stops ("a cast in C-style or functional notation that is a reinterpret_cast"). [I] The
+  intermediate type is the only one the subset can write: the example's two interpretations as a static_cast
+  followed by a const_cast need conversion functions, outside the subset. [I] A const_cast of a bit-field lvalue
+  to a reference type stops: /4 converts "an lvalue of type T1" and neither it nor [class.bit]/3 says whether the
+  result is a bit-field or what a reference to non-const naming it is; Clang and GCC reject it (candidate Core
+  issue; no test can live in `tests/run`). [I] A cast in C-style notation of a prvalue to a reference type stops,
+  as its static_cast does (`(int&)1`, `(S&)CS{1}`): read with an intermediate type `const int&` and `const S&` the
+  static_cast followed by a const_cast would bind a reference to non-const to a temporary; Clang rejects both, GCC
+  the first only (candidate Core issue: [expr.cast]/4 does not say which intermediate types are considered). Bugs of
+  earlier steps found and fixed, in both tools: casts in C-style and functional notation that are only
+  reinterpret_casts were called ill-formed ("cannot convert"): `(long*)&i`, `(long)&i`, `(S*)&i`, `(int*)1`, an
+  enumeration to a pointer, `(long)nullptr`, between pointers to data members of different types and between
+  pointers to unrelated incomplete classes; they stop now (`later-cast-reinterpret-*.cpp`); `(const int**)q` for
+  `int** q`, a const_cast by /6, was called ill-formed and runs (`cast-away-const-two-levels.cpp`).
 - **[I]** (S34) `before` collates the names byte by byte (`std::type_info::before` in the header), as
   libstdc++ does for names of types with external linkage; libc++ on arm64 Darwin compares the addresses of
   the names of types with external linkage, so tests show only that it is irreflexive and asymmetric

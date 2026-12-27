@@ -855,7 +855,11 @@ Where the work actually stands, and what was deliberately done out of order:
   with the unspecified comparisons and the uses of references not usable in constant expressions not constant),
   static_assert-declarations at namespace, block and class scope classified as constexpr initializers are, and
   `static`, `constexpr` and `inline` after a type name, a class-specifier or in a linkage-specification's
-  declaration, no event, read or schema field new (S41), and so
+  declaration, no event, read or schema field new (S41), and const_cast and the casts in C-style and functional
+  notation by [expr.cast]/4's interpretations (const_cast, static_cast followed by const_cast; reinterpret_casts
+  stop), with the const objects semantic analysis records and the machine's check of their modifications
+  ([dcl.type.cv]/4) outside the construction and destruction of their most derived objects, no event, read or
+  schema field new (S42), and so
   is overloading of functions, member functions,
   constructors and assignment operators (S3, S4); templates are not.
 - Step 1 is built for what the subset uses (S6):
