@@ -1033,6 +1033,16 @@ def catalogue : List Entry := [
     standard := "Two declarations of a function with C language linkage with the same name in different namespaces declare one function, so `namespace N { extern \"C\" inline int m() { return 6; } }` defines the inline function that `extern \"C\" int m();` declares at global scope, and a call through that declaration calls it."
     behavior := "GCC 16 does not emit the inline definition and the program fails to link (undefined reference to m); Clang runs it."
     switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "const-object-trivial-assignment-constant", kind := .extension, rules := ["[dcl.type.cv]/4", "[class.copy.assign]/12", "[expr.const.core]/2"]
+    standard := "Any attempt to modify a const object during its lifetime is undefined; a trivial copy assignment operator called on `const_cast<S&>(s)` for a const object `s` modifies it, so a constant expression that evaluates it is not one."
+    behavior := "GCC 16 accepts the static_assert of such a constexpr function, though it diagnoses the modification by a member assignment; Clang rejects it."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "const-aggregate-initialization-modification-constant", kind := .missing, rules := ["[dcl.type.cv]/4", "[basic.life]/2", "[dcl.init.aggr]/7"]
+    standard := "[I] (MODEL.md 9.1) The lifetime of a const aggregate begins when its initialization is complete, so a member modified through `const_cast<S&>(s)` during the aggregate initialization of a later member is not a modification of a const object during its lifetime, and a constant expression may do it."
+    behavior := "GCC 16 rejects the constant expression (\"modifying a const object\"); Clang accepts it."
+    switch := none
     clang := .lacks probed, gcc := .has probed, msvc := .unknown }
 ]
 
