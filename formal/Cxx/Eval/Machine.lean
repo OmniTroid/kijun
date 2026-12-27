@@ -117,6 +117,12 @@ structure State where
   writes : List (Nat × Nat) := []
   /-- Temporaries of the full-expression being evaluated. -/
   temps : List Nat := []
+  /-- The temporaries a reference extends whose declaration's initialization is under way (`TExpr.extend`),
+  newest first, which that declaration owns ([class.temporary]/6, /11). -/
+  extended : List Nat := []
+  /-- Those of each variable with static storage duration, by the time of its initialization, for the order of
+  their destruction (newest first, [class.temporary]/11, [basic.start.term]/4). -/
+  extendedBy : List (Obj × List Nat) := []
   /-- The block variables with static storage duration (`TGlobal.block`) whose initialization is under
   way, those initialized, and those whose destruction has begun ([stmt.dcl]/3, /4,
   [basic.start.term]/5). -/
@@ -771,7 +777,12 @@ def readAt (l : Loc) (ty : Ty) : M Val := do
     modify fun s => { s with reads := (l.alloc, location L a.ty i) :: s.reads }
     match a.cells[i]? with
     | some (some v) => pure v
-    | some none => stop (.erroneous "read of an uninitialized object [basic.indet]/2")
+    | some none =>
+      match a.ty, l.path with
+      -- a reference variable named in its own initializer, before its lifetime begins ([basic.life]/3, /5;
+      -- before S43 found by the declaration of the temporary it binds running first, MODEL.md 9.1)
+      | .ref .., [] => ub "[basic.life]/3, /5" "a reference used before its initialization is complete"
+      | _, _ => stop (.erroneous "read of an uninitialized object [basic.indet]/2")
     | none => stop (.internal "bad cell")
 
 /-- Lvalue-to-rvalue conversion of the `unsigned char` object at `l` where it is the right
@@ -1103,7 +1114,7 @@ structure Frame where
 
 /-- Whether a typed expression is an lvalue. -/
 def isLvalue : TExpr → Bool
-  | .var .. | .deref .. | .assign .. | .compound .. | .strLit .. | .temp .. | .constObj .. | .member .. | .memAccess .. | .activate ..
+  | .var .. | .deref .. | .assign .. | .compound .. | .strLit .. | .temp .. | .constObj .. | .extend .. | .member .. | .memAccess .. | .activate ..
   | .base .. | .caught | .typeInfo _ => true
   | .cond l .. => l
   | .comma _ b => isLvalue b
@@ -1514,6 +1525,21 @@ def evalL (fuel : Nat) (c : Ctx) (e : TExpr) : M Loc :=
       -- initialization, so one is listed once its initialization is complete
       modify fun s => { s with temps := a :: s.temps }
       pure { alloc := a, path := [] }
+    | .extend tmp g ty e => do
+      -- [class.temporary]/6: the temporary a reference extends, created here as `temp` (zero-initialized first with
+      -- static storage duration, as the variable of its own it was before S43), owned by the declaration of the
+      -- reference instead of the full-expression (`State.extended`)
+      let L := (← get).layouts
+      let a ← alloc ty (if g then zeroCells L ty else noCells L ty)
+      match ← attempt (initSub fuel c { alloc := a, path := [] } e) with
+      | .ok _ => pure ()
+      | .error x => do
+        if unwinds c.depth x then kill [a]
+        throw x
+      -- [dcl.type.cv]/4: a const object from the end of its initialization
+      markConst c.prog (.temp tmp) a
+      modify fun s => { s with extended := a :: s.extended }
+      pure { alloc := a, path := [] }
     | .constObj e => do
       -- [dcl.type.cv]/4: a temporary that is a const object, from the end of its initialization
       let l ← evalL fuel c e
@@ -1882,7 +1908,7 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
     -- does not assign its virtual base class subobjects (`TFun.vbody`, policy `VBaseAssign.once`)
     | .asBase (e@(.mcall ..)) => invoke fuel c e none false
     | .asBase .. => stop (.internal "the initialization of a base class subobject outside an initialization")
-    | .var .. | .deref .. | .assign .. | .compound .. | .strLit .. | .typeInfo _ | .temp .. | .constObj .. | .member .. | .memAccess .. | .activate ..
+    | .var .. | .deref .. | .assign .. | .compound .. | .strLit .. | .typeInfo _ | .temp .. | .constObj .. | .extend .. | .member .. | .memAccess .. | .activate ..
     | .base .. | .caught =>
       stop (.internal "lvalue used as a prvalue")
 
@@ -2310,19 +2336,26 @@ def execSeq (fuel : Nat) (c : Ctx) (ss : List TStmt) (made : List Nat) : M (Flow
       let L := (← get).layouts
       let a ← alloc ty (if zero && !seeking then zeroCells L ty else noCells L ty)
       let c := { c with frame := { locals := (id, a) :: c.frame.locals } }
-      if !seeking then
-        match ← attempt (fullExprD fuel c (initObject fuel c a inits)) with
+      -- [class.temporary]/6: the temporaries its initialization extends are destroyed with the reference, before
+      -- the objects of the block constructed before them ([class.temporary]/11)
+      let ext ← if seeking then pure [] else do
+        let outer := (← get).extended
+        modify fun s => { s with extended := [] }
+        let r ← attempt (fullExprD fuel c (initObject fuel c a inits))
+        let ext := (← get).extended
+        modify fun s => { s with extended := outer }
+        match r with
         -- [dcl.type.cv]/4: a const object from the end of its initialization
-        | .ok _ => markConst c.prog id a
+        | .ok _ => do markConst c.prog id a; pure ext
         | .error x => do
           if unwinds c.depth x then
             -- the variable is not constructed and is not destroyed (its subobjects known to be
             -- initialized are, [except.ctor]/3, `initObject`); [except.ctor]/2: those of the block
-            -- constructed before it are, in the reverse order
+            -- constructed before it are, in the reverse order, after the temporaries it extended
             kill [a]
-            destroyAll fuel c made
+            destroyAll fuel c (ext ++ made)
           throw x
-      execSeq fuel c rest (a :: made)
+      execSeq fuel c rest (a :: ext ++ made)
     | .group ss :: rest => execSeq fuel c (ss ++ rest) made
     | s :: rest => do
       match ← attempt (exec fuel c s) with
@@ -2614,10 +2647,16 @@ def run (t : Target) (prog : Program) (depth : Nat := 200000) : Result :=
     -- dynamic initializations of one translation unit happen in the order of the definitions,
     -- here all before `main` ([basic.start.dynamic]/5, implementation-defined)
     -- [stmt.dcl]/3: a block variable's dynamic initialization is not one of these
+    -- [class.temporary]/6: the temporaries a variable's initialization extends, recorded with it
+    let owning (id : Obj) (m : M Unit) : M Unit := do
+      let outer := (← get).extended
+      modify fun s => { s with extended := [] }
+      m
+      modify fun s => { s with extendedBy := (id, s.extended) :: s.extendedBy, extended := outer }
     for g in prog.globals.filter (·.constant) do
       match (← get).globals.lookup g.id with
       | some a => do
-        fullExprD depth c (initObject depth c a g.inits)
+        owning g.id (fullExprD depth c (initObject depth c a g.inits))
         markConst prog g.id a
       | none => pure ()
     for g in prog.globals.filter (!·.block) do
@@ -2625,15 +2664,16 @@ def run (t : Target) (prog : Program) (depth : Nat := 200000) : Result :=
       | some a => do
         if !g.constant then do
           -- [basic.start.dynamic]/8: an initialization that exits via an exception invokes std::terminate
-          let (gd, r) ← guarded (fun gd => .init gd) (fullExprD depth c (initObject depth c a g.inits))
+          let (gd, r) ← guarded (fun gd => .init gd) (owning g.id (fullExprD depth c (initObject depth c a g.inits)))
           terminateAt gd r
           markConst prog g.id a
         -- [basic.start.term]/4: in the order of the definitions, a statically initialized object as
-        -- if dynamically initialized; a type_info object is never destroyed ([expr.typeid]/1:
-        -- unspecified, as the Itanium C++ ABI's)
+        -- if dynamically initialized, the temporaries it extends just before it ([class.temporary]/11); a
+        -- type_info object is never destroyed ([expr.typeid]/1: unspecified, as the Itanium C++ ABI's)
+        let ext := ((← get).extendedBy.lookup g.id).getD []
         match g.id with
         | .typeInfo _ => pure ()
-        | _ => modify fun s => { s with constructed := a :: s.constructed }
+        | _ => modify fun s => { s with constructed := a :: ext ++ s.constructed }
       | none => pure ()
     match prog.main.bind prog.def? with
     | some f => do

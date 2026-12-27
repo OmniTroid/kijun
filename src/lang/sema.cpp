@@ -890,12 +890,9 @@ struct Sema {
   // A variable usable in constant expressions whose values constant evaluation reads (Env.consts): a scalar
   // (`scalar`, `v`), or an object of type `ty` with its scalars' values by their paths, the last write first, in
   // constCells from `cellsFrom` (`cellsN`).
-  // The temporary a reference variable binds to and extends ([class.temporary]/6): its ID, type and initialization.
-  struct HiddenVar {
-    lookup::TempId id;
-    TypeId ty = 0;
-    u32 initFrom = 0;
-  };
+  // The temporaries a reference extends that are not potentially usable in constant expressions
+  // ([expr.const.init]/8: not of a const-qualified type; Consts.unusable in Elab.lean).
+  Vec<lookup::TempId> unusableTemps;
   // A temporary's (`id` none, `temp`) for one a reference extends ([expr.const.init]/8); a value that is not an
   // integer is `val`, an index in `cvals`.
   struct Const {
@@ -909,7 +906,7 @@ struct Sema {
     Obj obj() const { return id.v != 0xffffffffu ? Obj::ofVar(id) : Obj::ofTemp(temp); }
   };
   // NotConstant in Elab.lean: why the initialization of a constexpr variable is not a constant expression.
-  enum class NotConst : u8 { Call, Read, Exception, Modification, Undefined, Automatic, Inactive, Unspecified, UnknownRef, Unknown };
+  enum class NotConst : u8 { Call, Read, Exception, Modification, Undefined, Automatic, Inactive, Unspecified, UnknownRef, ReadTemp, Unknown };
   struct ConstCell { u32 pathFrom, pathN; u64 v; u32 val = 0xffffffffu; };
   Vec<Const> consts;          // variables usable in constant expressions whose values constant evaluation reads
   // Env.consts' values of objects: each Const's cells (`scalar` false), their paths in constPaths
@@ -3354,7 +3351,8 @@ struct Sema {
     if (types[tt].cls == d || baseSteps(r.ty, tt)) {
       u32 p, temp;
       if (!bindRef(to, r, RefUse::Argument, p, temp, true)) return false;
-      out = R{un(TK::Deref, p), tt, true, tc, false};
+      // the operand's glvalue converted (its bases), not `*&` of it ([class.temporary]/6, extendRoots)
+      out = R{prog.exprs[p].kind == TK::Addr ? prog.exprs[p].a : un(TK::Deref, p), tt, true, tc, false};
       return true;
     }
     if (!polymorphic(d)) return err("the operand of a dynamic_cast is not a glvalue of a polymorphic class type ([expr.dynamic.cast]/5)");
@@ -3816,8 +3814,112 @@ struct Sema {
     }
   }
 
-  // How a reference is being initialized, for the lifetime of a temporary it binds to.
-  enum class RefUse { Variable, Argument, Returned, Member, MemInit };
+  // [expr.cond]/5 (condGlvalue in Elab.lean): two lvalues, or two xvalues of a non-class type, of the same type give
+  // a glvalue of that category (S43; before, a prvalue for the xvalues, a bug); two class xvalues are the case before.
+  static bool condGlvalue(bool cls, const R& a, const R& b) {
+    return ((a.lvalue && b.lvalue) || (a.xv && b.xv && !cls)) && a.ty == b.ty;
+  }
+  // What [class.temporary]/6 makes of a glvalue a reference binds (Extended in Elab.lean): no temporary whose
+  // lifetime it extends; a form the typed tree does not tell from one that is not in the list; or the temporaries
+  // it extends, replaced by TK::Extend.
+  enum class Ext { None, Unsure, Found };
+  struct ExtTemp { lookup::TempId id; TypeId ty; u32 v; bool c; };
+  // [class.temporary]/6 (extendRoots in Elab.lean): the temporaries a reference with static storage duration if
+  // `global` extends when it binds the glvalue `e`, through the forms of the list; with `make` the glvalue with
+  // each replaced by an Extend node with an ID of its own (`out`), the temporaries appended to `ts` in the order
+  // the expression names them. Not through `*` and `&`; a static_cast to a derived class is Unsure.
+  Ext extendRoots(u32 e, bool global, bool make, u32& out, Vec<ExtTemp>& ts) {
+    const TExpr x = prog.exprs[e];
+    auto copyWith = [&](u32 a) { u32 r = mk(x.kind); prog.exprs[r] = x; prog.exprs[r].a = a; return r; };
+    auto inner = [&](u32 sub, auto rebuild) -> Ext {
+      u32 o = NONE;
+      Ext k = extendRoots(sub, global, make, o, ts);
+      if (k == Ext::Found && make) out = rebuild(o);
+      return k;
+    };
+    switch (x.kind) {
+      case TK::Temp: case TK::ConstObj: {
+        if (x.kind == TK::ConstObj && prog.exprs[x.a].kind != TK::Temp) return Ext::None;
+        const TExpr& t = prog.exprs[x.kind == TK::Temp ? e : x.a];
+        if (make) {
+          ExtTemp et{newTemp(), static_cast<TypeId>(t.value), t.a, x.kind == TK::ConstObj};
+          ts.push(et);
+          u32 r = mk(TK::Extend);
+          prog.exprs[r].obj = Obj::ofTemp(et.id);
+          prog.exprs[r].flag = global;
+          prog.exprs[r].value = t.value;
+          prog.exprs[r].a = t.a;
+          out = r;
+        }
+        return Ext::Found;
+      }
+      case TK::Member: case TK::Base: case TK::MemAccess: return inner(x.a, copyWith);
+      case TK::Comma: return inner(x.b, [&](u32 b) { u32 r = mk(x.kind); prog.exprs[r] = x; prog.exprs[r].b = b; return r; });
+      case TK::Cond: {
+        if (!x.flag) return Ext::None;
+        u32 oa = NONE, ob = NONE;
+        Ext ka = extendRoots(x.b, global, make, oa, ts);
+        if (ka == Ext::Unsure) return Ext::Unsure;
+        Ext kb = extendRoots(x.c, global, make, ob, ts);
+        if (kb == Ext::Unsure) return Ext::Unsure;
+        if (ka == Ext::None && kb == Ext::None) return Ext::None;
+        if (make) {
+          u32 r = mk(TK::Cond);
+          prog.exprs[r] = x;
+          if (ka == Ext::Found) prog.exprs[r].b = oa;
+          if (kb == Ext::Found) prog.exprs[r].c = ob;
+          out = r;
+        }
+        return Ext::Found;
+      }
+      case TK::Deref: {
+        const TExpr ix = prog.exprs[x.a];
+        if (ix.kind == TK::Index && prog.exprs[ix.a].kind == TK::Decay) {
+          const TExpr dc = prog.exprs[ix.a];
+          return inner(dc.a, [&](u32 a) {
+            u32 d = mk(TK::Decay); prog.exprs[d] = dc; prog.exprs[d].a = a;
+            u32 i = mk(TK::Index); prog.exprs[i] = ix; prog.exprs[i].a = d;
+            u32 r = mk(TK::Deref); prog.exprs[r] = x; prog.exprs[r].a = i;
+            return r;
+          });
+        }
+        if ((ix.kind == TK::DynCastRef || ix.kind == TK::Downcast) && prog.exprs[ix.a].kind == TK::Addr) {
+          const TExpr ad = prog.exprs[ix.a];
+          if (ix.kind == TK::Downcast) {
+            u32 o = NONE;
+            Vec<ExtTemp> none;
+            return extendRoots(ad.a, global, false, o, none) == Ext::None ? Ext::None : Ext::Unsure;
+          }
+          return inner(ad.a, [&](u32 a) {
+            u32 d = mk(TK::Addr); prog.exprs[d] = ad; prog.exprs[d].a = a;
+            u32 i = mk(ix.kind); prog.exprs[i] = ix; prog.exprs[i].a = d;
+            u32 r = mk(TK::Deref); prog.exprs[r] = x; prog.exprs[r].a = i;
+            return r;
+          });
+        }
+        return Ext::None;
+      }
+      default: return Ext::None;
+    }
+  }
+  // Whether a reference bound to the glvalue `e` binds a temporary of [class.temporary]/6's list or a subobject of
+  // one, a "temporary expression" (boundTemp in Elab.lean): Found, None, or Unsure where the typed tree does not tell.
+  Ext boundTemp(u32 e) {
+    u32 o = NONE;
+    Vec<ExtTemp> ts;
+    return extendRoots(e, false, false, o, ts);
+  }
+  // [dcl.init.ref]/5.3: a class prvalue a reference to const binds, its type considered `cv1 T4`, materializes a
+  // const object, also where it is converted to a base class first (refPrvalue in Elab.lean; before S43 only when
+  // of the referenced type, a bug of S42).
+  void refPrvalue(bool c, R& r) const {
+    if (c && isClass(r.ty) && !r.lvalue && !r.xv) r.c = true;
+  }
+
+  // How a reference is being initialized, for the lifetime of a temporary it binds to. Cast: the invented
+  // variable of a cast to a reference type ([expr.static.cast]/5, [expr.type.conv]/2), whose temporary is the
+  // full-expression's unless a reference binding the result extends it.
+  enum class RefUse { Variable, Argument, Returned, Member, MemInit, Cast };
 
   // Initialization of a reference by an expression ([dcl.init.ref]/5). `out` is the pointer
   // to the referent; when the reference binds to a temporary that must live as long as a
@@ -3827,6 +3929,7 @@ struct Sema {
     bool c = types[ref].c;
     TypeId to = types[ref].inner;
     temp = NONE;
+    refPrvalue(c, r);
     // a class reference-compatible with its derived classes binds to the base class subobject
     if (r.bit == NONE && (c || !r.c || (!r.lvalue && !r.xv)) && !asBase(to, r)) return false;
     // reference-compatible ([dcl.init.ref]/4): a pointer to the type converts to a pointer to the
@@ -3844,6 +3947,12 @@ struct Sema {
       return err("binding a reference member to a temporary is not in the reference yet");
     };
     if (r.lvalue && compatible) {
+      // a cast's lvalue that designates a temporary (S43) binds it as an xvalue of it would
+      if (use == RefUse::Returned || use == RefUse::Member || use == RefUse::MemInit) {
+        Ext k = boundTemp(r.e);
+        if (k == Ext::Found) return temporary();
+        if (k == Ext::Unsure) return err("binding a reference to a temporary through a cast to a derived class is not in the reference yet");
+      }
       out = un(TK::Addr, r.e);
       return true;
     }
@@ -3862,7 +3971,7 @@ struct Sema {
         if (!dtorCheck(to)) return false;   // [class.dtor]/14
         temp = v;
         return true;
-      case RefUse::Argument: {
+      case RefUse::Argument: case RefUse::Cast: {
         if (!dtorCheck(to)) return false;
         u32 tmp = tempOf(true, to, v);
         out = un(TK::Addr, tmp);
@@ -4941,10 +5050,12 @@ struct Sema {
           out.xv = true;
           return true;
         }
-        // [expr.cond]/5: lvalues of the same type give an lvalue; /4.1: when only one is
-        // const, only the other converts to a reference to it
-        if (a.lvalue && b.lvalue && a.ty == b.ty) {
-          out = R{node(true, a.e, b.e), a.ty, true, a.c || b.c, false};
+        // [expr.cond]/5: lvalues of the same type give an lvalue, and xvalues of the same non-class type an
+        // xvalue ("glvalues of the same value category and the same type", before S43 a prvalue, a bug); /4.1,
+        // /4.2: when only one is const, only the other converts to a reference to it
+        if (condGlvalue(isClass(a.ty), a, b)) {
+          out = R{node(true, a.e, b.e), a.ty, a.lvalue, a.c || b.c, false};
+          out.xv = a.xv;
           // [expr.cond]/5: the result is a bit-field if an operand is one; for the promotion of
           // the value read from it, of the larger width, one that is not a bit-field counting
           // with the width of its type (MODEL.md section 14)
@@ -5276,6 +5387,36 @@ struct Sema {
         return memberAccess(obj, x.member, out, types[x.ty].cls);
       }
       case EKind::BraceCast: {
+        if (types[x.ty].kind == TyKind::Ref) {
+          // [expr.type.conv]/2: a reference type, "direct-initializing an invented variable `t` of type `T` from the
+          // initializer and then using `t` as the result", an lvalue for an lvalue reference: [dcl.init.list]/3.9 from
+          // the one element if the referenced type is reference-related to its type, without narrowing; otherwise
+          // /3.10, a prvalue of the referenced type copy-list-initialized from the list and bound (RefUse::Cast)
+          if (!checkTy(x.ty)) return false;
+          TypeId t = types[x.ty].inner;
+          bool rc = types[x.ty].c;
+          const Init& in = ast.inits[x.a];
+          if (singleExpr(in)) {
+            R r;
+            if (!expr(ast.inits[kids(in)[0]].e, r)) return false;
+            if (refRelated(t, r.ty)) {
+              u32 p, unused;
+              if (!bindRef(x.ty, r, RefUse::Cast, p, unused)) return false;
+              if (prog.exprs[p].kind != TK::Addr) return err("internal: a reference initialized by a braced-init-list");
+              u32 e2 = prog.exprs[p].a;
+              bool own = prog.exprs[e2].kind == TK::ConstObj && prog.exprs[prog.exprs[e2].a].kind == TK::Temp;
+              if (own && narrowing(t, r)) return constImpl(rvalue(r).e) && err("narrowing conversion in a braced initializer");
+              out = R{e2, t, true, rc, false};
+              return true;
+            }
+          }
+          if (!rc) return err("a reference to a non-const type cannot bind to a temporary");
+          if (!dtorCheck(t)) return false;
+          u32 v;
+          if (!listValue(t, x.a, false, v)) return false;
+          out = R{tempOf(true, t, v), t, true, true, false};
+          return true;
+        }
         // [expr.type.conv]/2: direct-list-initialization of the result object
         if (!checkTy(x.ty) || !prvalueOk(x.ty)) return false;   // [basic.lval]/9
         if (!complete(x.ty)) return err("the type is incomplete");
@@ -5628,6 +5769,13 @@ struct Sema {
         out = cmpFloat(formatOf(t, x.basic), static_cast<CmpOp>(x.op), a, b);
         return true;
       case TK::Load: {
+        // [expr.const.core]/2: a temporary of scalar type whose lifetime began within the evaluation (a cast's to a
+        // reference type, S43): the value of the prvalue it was materialized from
+        u32 tm = prog.exprs[x.a].kind == TK::ConstObj ? prog.exprs[x.a].a : x.a;
+        if (prog.exprs[tm].kind == TK::Temp) {
+          TyKind k = types[static_cast<TypeId>(prog.exprs[tm].value)].kind;
+          if (k == TyKind::Basic || k == TyKind::Enum) return constEval(prog.exprs[tm].a, out);
+        }
         CLoc l;
         CVal v;
         if (!constPath(x.a, l) || !constRead(l, v) || v.k != CK::Int) return false;
@@ -5798,7 +5946,8 @@ struct Sema {
   bool constPath(u32 e, CLoc& out) const {
     const TExpr& x = prog.exprs[e];
     switch (x.kind) {
-      case TK::Var:
+      // a temporary a reference extends, its values those reachedExtends finds (S43)
+      case TK::Var: case TK::Extend:
         out = CLoc{};
         out.root.obj = x.obj;
         out.root.isStatic = x.flag;
@@ -6360,9 +6509,8 @@ struct Sema {
         u32 from, n;
         TypeId ty;
         bool zero;
-        HiddenVar tmp;
         // [basic.link]/5, /8: a static data member is the variable of its class and name
-        if (!var(vd, true, lookup::VarKey::mkMember(d.id, m.name), id, ty, zero, from, n, tmp)) { good = false; break; }
+        if (!var(vd, true, lookup::VarKey::mkMember(d.id, m.name), id, ty, zero, from, n)) { good = false; break; }
         bool constant = false;
         for (u32 i = 0; i < consts.n; i++) constant |= consts[i].id == id;
         if (!m.isInline && !constant) {
@@ -6371,7 +6519,6 @@ struct Sema {
           if (good) good = err("the initializer of a static data member is not a constant expression");
           break;
         }
-        if (tmp.id.v != NONE && !pushGlobal(TGlobal{Obj::ofTemp(tmp.id), tmp.ty, tmp.initFrom, 1})) { good = false; break; }
         if (!pushGlobal(TGlobal{Obj::ofVar(id), ty, from, n})) { good = false; break; }
         sts.push(StaticInfo{m.name, ty, m.c || arrayConst(ty), m.access, id, m.isInline, !m.isInline, m.isConstexpr});
         bind(m.id, staticEntity(sts[sts.n - 1], d.id));
@@ -7984,12 +8131,10 @@ struct Sema {
     u32 from, n;
     TypeId ty;
     bool zero;
-    HiddenVar tmp;
-    bool good = var(vd, true, key, id, ty, zero, from, n, tmp);
+    bool good = var(vd, true, key, id, ty, zero, from, n);
     popScope(savedScope);
     access.n = savedAccess;
     if (!good) return false;
-    if (tmp.id.v != NONE && !pushGlobal(TGlobal{Obj::ofTemp(tmp.id), tmp.ty, tmp.initFrom, 1})) return false;
     return pushGlobal(TGlobal{Obj::ofVar(id), ty, from, n});
   }
   // Whether the initialization of a variable with static storage duration is constant
@@ -7998,7 +8143,7 @@ struct Sema {
     if (fuel == 0) return false;
     const TExpr& x = prog.exprs[e];
     u64 v;
-    if ((x.kind == TK::Var && x.flag) || x.kind == TK::StrLit) return true;
+    if ((x.kind == TK::Var && x.flag) || (x.kind == TK::Extend && x.flag) || x.kind == TK::StrLit) return true;
     // a type_info object has static storage duration ([expr.typeid]/1)
     if (x.kind == TK::TypeInfo) return true;
     if (x.kind == TK::Member) return constAddr(x.a, fuel - 1);
@@ -8010,7 +8155,7 @@ struct Sema {
   bool rootOf(u32 e, u32 fuel, CRoot& r) const {
     if (fuel == 0) return false;
     const TExpr& x = prog.exprs[e];
-    if (x.kind == TK::Var || x.kind == TK::StrLit || x.kind == TK::TypeInfo) {
+    if (x.kind == TK::Var || x.kind == TK::Extend || x.kind == TK::StrLit || x.kind == TK::TypeInfo) {
       CLoc l;
       if (!constPath(e, l)) return false;
       r = l.root;
@@ -8094,7 +8239,7 @@ struct Sema {
   bool autoRead(u32 e, u32 fuel = 100000) const {
     if (e == NONE || fuel == 0) return false;
     const TExpr& x = prog.exprs[e];
-    if (x.kind == TK::Var && !x.flag) return true;
+    if ((x.kind == TK::Var || x.kind == TK::Extend) && !x.flag) return true;
     Vec<u32> ks;
     kidsOf(e, ks);
     bool r = false;
@@ -8107,7 +8252,7 @@ struct Sema {
   bool autoRoot(u32 e, u32 fuel) const {
     if (fuel == 0) return false;
     const TExpr& x = prog.exprs[e];
-    if (x.kind == TK::Var) return !x.flag;
+    if (x.kind == TK::Var || x.kind == TK::Extend) return !x.flag;
     if (x.kind == TK::Member || x.kind == TK::Base) return autoRoot(x.a, fuel - 1);
     if (x.kind == TK::Deref && prog.exprs[x.a].kind == TK::Index && prog.exprs[prog.exprs[x.a].a].kind == TK::Decay)
       return autoRoot(prog.exprs[prog.exprs[x.a].a].a, fuel - 1);
@@ -8169,6 +8314,8 @@ struct Sema {
   NotConst readWhy(const CLoc& l) const {
     if (l.root.k != RootK::Obj) return NotConst::Unknown;
     if (l.root.obj.var.v != NONE && notUsable(l.root.obj.var)) return unusable(l.root.obj.var);
+    for (u32 i = 0; i < unusableTemps.n; i++)
+      if (l.root.obj.var.v == NONE && unusableTemps[i].v == l.root.obj.temp.v) return NotConst::ReadTemp;
     const Const* k = constOfObj(l.root.obj);
     if (!k) return NotConst::Unknown;
     NotConst why;
@@ -8279,7 +8426,7 @@ struct Sema {
     if (fuel == 0) return false;
     const TExpr& x = prog.exprs[e];
     u64 v;
-    if (x.kind == TK::Var || x.kind == TK::StrLit || x.kind == TK::TypeInfo) return true;
+    if (x.kind == TK::Var || x.kind == TK::StrLit || x.kind == TK::TypeInfo || x.kind == TK::Extend) return true;
     if (x.kind == TK::Member) return autoAddr(x.a, fuel - 1);
     if (x.kind == TK::Deref && prog.exprs[x.a].kind == TK::Index && prog.exprs[prog.exprs[x.a].a].kind == TK::Decay)
       return autoAddr(prog.exprs[prog.exprs[x.a].a].a, fuel - 1) && constEval(prog.exprs[x.a].b, v);
@@ -8386,6 +8533,10 @@ struct Sema {
     if (T.kind == TyKind::Ref) {
       TypeId mid = types.ref(T.c || r.c, overload::addConstOf(types, types, T.inner, r.ty));
       if (!staticCast(cstyle, tyc, mid, r, out)) return false;
+      // the static_cast binds a temporary of its own or an rvalue: [I] CWG 2878 (staticCast)
+      bool own = prog.exprs[out.e].kind == TK::ConstObj && prog.exprs[prog.exprs[out.e].a].kind == TK::Temp;
+      if (!T.c && (!r.lvalue || own))
+        return err("a cast in C-style or functional notation to a reference to a non-const type, as a static_cast to a reference to const followed by a const_cast, of an rvalue or binding a temporary ([expr.cast]/4; CWG 2878) is not in the reference yet");
       out.ty = T.inner;
       out.c = T.c;
       return true;
@@ -8479,9 +8630,37 @@ struct Sema {
     if (types[to].kind == TyKind::Ref) {
       bool c = types[to].c;
       TypeId t = types[to].inner;
+      // [expr.static.cast]/5: otherwise as `T t(E);` for an invented variable `t`, the result `t`: an lvalue
+      // designating the object the reference binds, a temporary materialized there (RefUse::Cast: the
+      // full-expression's, a const object, [dcl.init.ref]/5) unless it binds directly. [expr.cast]/4: a cast in
+      // C-style or functional notation to a reference to a non-const type that no static_cast performs: the
+      // static_cast to a reference to const followed by a const_cast, where that binds a temporary or an rvalue,
+      // stops ([I] CWG 2878); otherwise for a glvalue a reinterpret_cast ([expr.reinterpret.cast]/11), which stops
+      auto reinterp = [&] {
+        diag.ok = true;
+        return err("a cast in C-style or functional notation that is a reinterpret_cast ([expr.cast]/4, [expr.reinterpret.cast]) is not in the reference yet");
+      };
+      auto viaTemp = [&](R x) -> bool {
+        u32 p = NONE, v = NONE;
+        Diag d;
+        if (cstyle && !c) {
+          if (attempt([&] { return bindRef(types.ref(true, t), x, RefUse::Cast, p, v); }, d))
+            return err("a cast in C-style or functional notation to a reference to a non-const type, as a static_cast to a reference to const followed by a const_cast, of an rvalue or binding a temporary ([expr.cast]/4; CWG 2878) is not in the reference yet");
+          if (!isNotYet(d.msg) && (x.lvalue || x.xv)) return reinterp();
+        }
+        if (!attempt([&] { return bindRef(to, x, RefUse::Cast, p, v); }, d)) {
+          if (cstyle && !isNotYet(d.msg) && (x.lvalue || x.xv)) return reinterp();
+          diag = d;
+          return false;
+        }
+        if (prog.exprs[p].kind != TK::Addr) return err("internal: a cast to a reference type");
+        out = R{prog.exprs[p].a, t, true, c, false};
+        return true;
+      };
       if (baseSteps(t, r.ty)) {
-        // [expr.static.cast]/2: an lvalue of a base class to a reference to a derived class
-        if (!r.lvalue) return err("this cast to a reference type is not in the reference yet");
+        // [expr.static.cast]/2: an lvalue of a base class to a reference to a derived class; an rvalue is not one
+        // (/5's `T t(E)`, a user-defined conversion)
+        if (!r.lvalue) return viaTemp(r);
         if (r.c && !c) return err("a cast cannot remove const here");
         // /2: not from a virtual base class or a base class of one
         if (View(*this).transitivelyVirtual(types[t].cls, types[r.ty].cls))
@@ -8496,12 +8675,13 @@ struct Sema {
       // [expr.static.cast]/4: as `T t(E)`, for a reference bound directly to an lvalue of the
       // type or of a class derived from it
       R b = r;
+      refPrvalue(c, b);
       if (!asBase(t, b, anyAcc)) return false;
       if (b.lvalue && b.ty == t && (c || !b.c) && b.bit == NONE) {
         out = R{b.e, t, true, c, false};
         return true;
       }
-      return err("this cast to a reference type is not in the reference yet");
+      return viaTemp(b);
     }
     if (const EnumInfo* i = enumOf(to)) {
       // [expr.static.cast]/8
@@ -8551,6 +8731,7 @@ struct Sema {
       case NotConst::Inactive: return "it applies the lvalue-to-rvalue conversion to a non-active member of a union ([expr.const.core]/2)";
       case NotConst::Unspecified: return "the result of an equality or relational operator it evaluates is unspecified ([expr.const.core]/2, [expr.eq]/4, /5, [expr.rel]/5)";
       case NotConst::UnknownRef: return "it uses a reference that is not usable in constant expressions, which is treated as binding to an unspecified object ([expr.const.core]/9, [expr.const.init]/7)";
+      case NotConst::ReadTemp: return "it applies the lvalue-to-rvalue conversion to a temporary object that is not usable in constant expressions, not being of a const-qualified type ([expr.const.core]/2, [expr.const.init]/8)";
       default: return "the subset cannot decide";
     }
   }
@@ -8657,10 +8838,11 @@ struct Sema {
   }
   // Env.constexprVar in Elab.lean ([dcl.constexpr]/6, [expr.const.init]): the constexpr variable `id` of type `ty`,
   // with static storage duration if `isStatic`, initialized by `inits`.
-  bool constexprVar(lookup::VarId id, TypeId ty, bool isStatic, const TInit* inits, u32 n, const HiddenVar* tmp = nullptr) {
+  bool constexprVar(lookup::VarId id, TypeId ty, bool isStatic, const TInit* inits, u32 n) {
     NotConst r = NotConst::Unknown;
     Vec<TInit> all;
-    if (tmp && tmp->id.v != NONE) all.push(prog.inits[tmp->initFrom]);
+    // the temporaries a constexpr reference is bound to are part of its constant initialization
+    extendedInits(inits, n, all);
     for (u32 i = 0; i < n; i++) all.push(inits[i]);
     bool ok = constexprVerdict(isStatic, all.p, all.n, r);
     if (!ok) {
@@ -8679,7 +8861,7 @@ struct Sema {
     potential.push(Potential{id, true});
     cxVars.push(id);
     if (constOf(id)) return true;
-    storeConst(id, ty, inits, n, tmp);
+    storeConst(id, ty, inits, n);
     return true;
   }
   // CVal.automatic in Elab.lean: a value pointing to or past an object with automatic storage duration, which
@@ -8712,17 +8894,59 @@ struct Sema {
     }
     consts.push(k);
   }
+  // reachedExtends in Elab.lean: the Extend nodes of the temporaries a reference extends that the constant glvalue
+  // `e` designates or goes through, by constPath's choices (a glvalue conditional's operand its constant condition
+  // selects, a comma's right operand), appended to `out`.
+  void reachedExtends(u32 e, Vec<u32>& out, u32 fuel) const {
+    if (fuel == 0) return;
+    const TExpr& x = prog.exprs[e];
+    switch (x.kind) {
+      case TK::Extend: out.push(e); return;
+      case TK::Addr: case TK::Member: case TK::Base: case TK::MemAccess: reachedExtends(x.a, out, fuel - 1); return;
+      case TK::Comma: reachedExtends(x.b, out, fuel - 1); return;
+      case TK::Deref: {
+        const TExpr& ix = prog.exprs[x.a];
+        if (ix.kind == TK::Index && prog.exprs[ix.a].kind == TK::Decay) reachedExtends(prog.exprs[ix.a].a, out, fuel - 1);
+        else if (ix.kind == TK::DynCastRef && prog.exprs[ix.a].kind == TK::Addr) reachedExtends(prog.exprs[ix.a].a, out, fuel - 1);
+        return;
+      }
+      case TK::Cond: {
+        u64 v;
+        if (x.flag && constEval(x.a, v)) reachedExtends(v != 0 ? x.b : x.c, out, fuel - 1);
+        return;
+      }
+      default: return;
+    }
+  }
+  // extendedInits in Elab.lean: the initializations of those temporaries, part of the reference's constant
+  // initialization ([dcl.constexpr]/6, [expr.const.init]/4), appended to `out`.
+  void extendedInits(const TInit* inits, u32 n, Vec<TInit>& out) {
+    Vec<u32> ext;
+    for (u32 i = 0; i < n; i++) reachedExtends(inits[i].e, ext, 1000);
+    for (u32 j = 0; j < ext.n; j++) out.push(at(Path(), prog.exprs[ext[j]].a));
+    free(ext.p);
+  }
   // Env.storeConst in Elab.lean: the values of a constant-initialized variable usable in constant expressions, and
   // of the temporary `tmp` its reference binds to and extends, into consts; else (and for values pointing to an
   // object with automatic storage duration) the variable is unread.
-  void storeConst(lookup::VarId id, TypeId ty, const TInit* inits, u32 n, const HiddenVar* tmp) {
-    if (tmp && tmp->id.v != NONE) {
+  void storeConst(lookup::VarId id, TypeId ty, const TInit* inits, u32 n) {
+    // the values of the temporaries the reference extends that its constant evaluation reaches, of a
+    // const-qualified type ([expr.const.init]/8; S43, before also the others, a bug of S41)
+    Vec<u32> ext;
+    for (u32 i = 0; i < n; i++) reachedExtends(inits[i].e, ext, 1000);
+    for (u32 j = 0; j < ext.n; j++) {
+      const TExpr x = prog.exprs[ext[j]];
+      bool isConst = false;
+      for (u32 k = 0; k < prog.constObjs.n; k++) isConst |= sameObj(prog.constObjs[k], x.obj);
+      if (!isConst) { unusableTemps.push(x.obj.temp); continue; }
       Vec<CellVal> tv;
-      bool keep = constVals(&prog.inits[tmp->initFrom], 1, Path(), tv, 1000);
+      TInit ti = at(Path(), x.a);
+      bool keep = constVals(&ti, 1, Path(), tv, 1000);
       for (u32 i = 0; keep && i < tv.n; i++) keep = !automaticVal(tv[i].v);
-      if (keep) keepConst(lookup::VarId{}, tmp->id, tmp->ty, tv);
+      if (keep) keepConst(lookup::VarId{}, x.obj.temp, static_cast<TypeId>(x.value), tv);
       free(tv.p);
     }
+    free(ext.p);
     Vec<CellVal> vals;
     bool keep = constVals(inits, n, Path(), vals, 1000);
     for (u32 i = 0; keep && i < vals.n; i++) keep = !automaticVal(vals[i].v);
@@ -8732,14 +8956,14 @@ struct Sema {
   }
   // Env.potentialRef in Elab.lean ([expr.const.init]/6, /7): a reference declared with an initializer is usable in
   // constant expressions if it is constant-initialized.
-  void potentialRef(lookup::VarId id, TypeId ty, bool isStatic, const TInit* inits, u32 n, const HiddenVar* tmp) {
+  void potentialRef(lookup::VarId id, TypeId ty, bool isStatic, const TInit* inits, u32 n) {
     Vec<TInit> all;
-    if (tmp && tmp->id.v != NONE) all.push(prog.inits[tmp->initFrom]);
+    extendedInits(inits, n, all);
     for (u32 i = 0; i < n; i++) all.push(inits[i]);
     NotConst r = NotConst::Unknown;
     if (constexprVerdict(isStatic, all.p, all.n, r)) {
       potential.push(Potential{id, true});
-      storeConst(id, ty, inits, n, tmp);
+      storeConst(id, ty, inits, n);
     } else if (r == NotConst::Unknown) {
       potential.push(Potential{id, true});
       unread.push(id);
@@ -9493,6 +9717,11 @@ struct Sema {
   bool pushGlobal(TGlobal g) {
     g.constant = true;
     for (u32 k = 0; k < g.initN; k++) g.constant = g.constant && constInit(prog.inits[g.initFrom + k].e, 1000);
+    // the initializations of the temporaries a reference extends and its evaluation reaches (TGlobal.classify)
+    Vec<TInit> ext;
+    extendedInits(&prog.inits[g.initFrom], g.initN, ext);
+    for (u32 k = 0; k < ext.n; k++) g.constant = g.constant && constInit(ext[k].e, 1000);
+    free(ext.p);
     // [dcl.constexpr]/6: a constexpr variable is constant-initialized ([expr.const.init]/5), so its initialization is
     // constant initialization ([basic.start.static]/2) (Env.classify in Elab.lean)
     for (u32 i = 0; i < cxVars.n && g.obj.var.v != NONE; i++) g.constant = g.constant || cxVars[i] == g.obj.var;
@@ -9729,7 +9958,13 @@ struct Sema {
       if (good) good = bindRef(m.ty, r, RefUse::Variable, p, unused);
       if (good) {
         temp = unused != NONE || r.xv;
-        if (!temp) out.push(at(Path(), p));
+        // through a cast's lvalue that designates a temporary too (S43, boundTemp)
+        if (!temp) {
+          Ext k = boundTemp(r.e);
+          if (k == Ext::Unsure) good = err("binding a reference to a temporary through a cast to a derived class is not in the reference yet");
+          temp = k == Ext::Found;
+        }
+        if (good && !temp) out.push(at(Path(), p));
       }
     } else {
       bool zero;
@@ -11684,117 +11919,87 @@ struct Sema {
     return true;
   }
 
-  // The temporary of which a glvalue designates a subobject, through class member access and
-  // subscripts of an array operand ([class.temporary]/6).
-  bool rootTemp(u32 e, TypeId& ty, u32& v) const {
-    const TExpr& x = prog.exprs[e];
-    switch (x.kind) {
-      case TK::Temp: ty = static_cast<TypeId>(x.value); v = x.a; return true;
-      case TK::ConstObj: return prog.exprs[x.a].kind == TK::Temp && rootTemp(x.a, ty, v);
-      case TK::Member: case TK::Base: return rootTemp(x.a, ty, v);
-      case TK::Deref: {
-        const TExpr& ix = prog.exprs[x.a];
-        if (ix.kind != TK::Index || ix.flag || prog.exprs[ix.a].kind != TK::Decay) return false;
-        return rootTemp(prog.exprs[ix.a].a, ty, v);
-      }
-      default: return false;
-    }
-  }
-  // Whether the temporary rootTemp finds is a const object (TK::ConstObj; rootTempConst in Elab.lean).
-  bool rootTempConst(u32 e) const {
-    const TExpr& x = prog.exprs[e];
-    switch (x.kind) {
-      case TK::ConstObj: return prog.exprs[x.a].kind == TK::Temp;
-      case TK::Member: case TK::Base: return rootTempConst(x.a);
-      case TK::Deref: {
-        const TExpr& ix = prog.exprs[x.a];
-        if (ix.kind != TK::Index || ix.flag || prog.exprs[ix.a].kind != TK::Decay) return false;
-        return rootTempConst(prog.exprs[ix.a].a);
-      }
-      default: return false;
-    }
-  }
-  // The same glvalue with that temporary replaced by `var`.
-  u32 rewriteRoot(u32 e, u32 var) {
-    const TExpr x = prog.exprs[e];
-    switch (x.kind) {
-      case TK::Temp: case TK::ConstObj: return var;
-      case TK::Member: case TK::Base: {
-        u32 a = rewriteRoot(x.a, var);
-        u32 r = mk(x.kind);
-        prog.exprs[r] = x;
-        prog.exprs[r].a = a;
-        return r;
-      }
-      case TK::Deref: {
-        const TExpr ix = prog.exprs[x.a];
-        const TExpr dc = prog.exprs[ix.a];
-        u32 inner = rewriteRoot(dc.a, var);
-        u32 d = mk(TK::Decay);
-        prog.exprs[d] = dc;
-        prog.exprs[d].a = inner;
-        u32 i = mk(TK::Index);
-        prog.exprs[i] = ix;
-        prog.exprs[i].a = d;
-        u32 r = mk(TK::Deref);
-        prog.exprs[r] = x;
-        prog.exprs[r].a = i;
-        return r;
-      }
-      default: return e;
-    }
-  }
-
-  // The temporary a reference variable binds, whose lifetime the reference extends ([class.temporary]/6).
-
-  // A reference variable ([dcl.init.ref]/3, [dcl.init.list]/3).
-  bool refVar(const VarDecl& d, bool global, TypeId ty, u32& initFrom, u32& initN, HiddenVar& tmp) {
+  // A reference variable ([dcl.init.ref]/3, [dcl.init.list]/3). [class.temporary]/6: the glvalue it binds, each
+  // temporary whose lifetime it extends replaced by an Extend node with an ID of its own (extendRoots), created
+  // where the initializer evaluates it, so in the initializer's order and within its full-expression (before S43
+  // declared first, a full-expression of its own, a bug).
+  bool refVar(const VarDecl& d, bool global, TypeId ty, u32& initFrom, u32& initN) {
     bool c = types[ty].c;
     TypeId to = types[ty].inner;
-    u32 p = NONE, v = NONE;
+    u32 p = NONE;
     if (d.init == NONE) return err("a reference needs an initializer");
     const Init& in = ast.inits[d.init];
-    TypeId tmpTy = to;
-    u32 boundTo = NONE;   // a glvalue whose temporary the reference extends, or NONE
-    if (!in.isList || singleExpr(in)) {
-      R r;
-      if (!expr(in.isList ? ast.inits[kids(in)[0]].e : in.e, r)) return false;
+    Vec<ExtTemp> ts;
+    // a temporary of the referenced type, `cv1 T4` ([dcl.init.ref]/5.3, /5.4)
+    auto fresh = [&](u32 v) {
+      ExtTemp et{newTemp(), to, v, true};
+      ts.push(et);
+      u32 x = mk(TK::Extend);
+      prog.exprs[x].obj = Obj::ofTemp(et.id);
+      prog.exprs[x].flag = global;
+      prog.exprs[x].value = to;
+      prog.exprs[x].a = v;
+      return un(TK::Addr, x);
+    };
+    auto bind = [&](R r, bool list) -> bool {
       // [dcl.init.ref]/5: to the base class subobject, of a temporary materialized from a prvalue
+      refPrvalue(c, r);
       if (r.bit == NONE && (c || !r.c || (!r.lvalue && !r.xv)) && !asBase(to, r)) return false;
+      u32 v = NONE;
       if (!bindRef(ty, r, RefUse::Variable, p, v)) return false;
-      if (in.isList && !d.paren && v != NONE && narrowing(to, r)) return constImpl(rvalue(r).e) && err("narrowing conversion in a braced initializer");
-      if (v == NONE && r.xv) {
-        // [class.temporary]/6: the temporary of which the reference binds a subobject persists
-        // for the lifetime of the reference
-        if (!rootTemp(r.e, tmpTy, v)) return err("extending the lifetime of this temporary is not in the reference yet");
-        boundTo = r.e;
+      if (v != NONE) {
+        if (list && narrowing(to, r)) return constImpl(rvalue(r).e) && err("narrowing conversion in a braced initializer");
+        p = fresh(v);
+        return true;
       }
-    } else {
-      if (d.paren) return err("a reference is initialized from one expression");
-      // [dcl.init.list]/3.10: a prvalue, copy-list-initialized, to which the reference binds
+      u32 o = NONE;
+      Ext k = extendRoots(r.e, global, true, o, ts);
+      if (k == Ext::Found) { p = un(TK::Addr, o); return true; }
+      if (k == Ext::Unsure) return err("extending the lifetime of a temporary through a cast to a derived class is not in the reference yet");
+      if (r.xv) return err("extending the lifetime of this temporary is not in the reference yet");
+      return true;
+    };
+    // [dcl.init.list]/3.10: a prvalue, copy-list-initialized, to which the reference binds
+    auto listPr = [&]() -> bool {
       if (!c) return err("a reference to a non-const type cannot bind to a temporary");
       if (isClass(to)) {
+        if (!dtorCheck(to)) return false;
+        u32 v;
         if (!listValue(to, d.init, false, v)) return false;
-      } else if (in.n == 0) {
-        v = zeroValue(to);
-      } else {
-        return err("a reference is initialized from one expression");
+        p = fresh(v);
+        return true;
       }
+      if (in.n == 0) { p = fresh(zeroValue(to)); return true; }
+      if (singleExpr(in)) {
+        // of a type not reference-related to the element's: copy-initialized from it, without narrowing
+        R r;
+        if (!expr(ast.inits[kids(in)[0]].e, r)) return false;
+        return bind(r, true);
+      }
+      return err("a reference is initialized from one expression");
+    };
+    bool good;
+    if (!in.isList) {
+      R r;
+      good = expr(in.e, r) && bind(r, false);
+    } else if (singleExpr(in)) {
+      R r;
+      if (!expr(ast.inits[kids(in)[0]].e, r)) return false;
+      // [dcl.init.list]/3.9: from the one element if the referenced type is reference-related to its type, otherwise
+      // /3.10 (before S43 always from the element, `const S& r{1};` for an aggregate `S` called ill-formed, a bug)
+      good = d.paren || refRelated(to, r.ty) ? bind(r, !d.paren) : listPr();
+    } else {
+      if (d.paren) return err("a reference is initialized from one expression");
+      good = listPr();
     }
-    if (v != NONE) {
-      // the temporary, an object with an ID of its own declared first ([class.temporary]/6)
-      tmp.id = newTemp();
-      tmp.ty = tmpTy;
-      // [dcl.init.ref]/5: a temporary the reference to const binds, of type `cv1 T4`, or the temporary of a const
-      // class prvalue of which it binds a subobject: a const object
-      markConst(Obj::ofTemp(tmp.id), boundTo == NONE || rootTempConst(boundTo));
-      tmp.initFrom = prog.inits.n;
-      prog.inits.push(at(Path(), v));
-      u32 e = mk(TK::Var);
-      prog.exprs[e].obj = Obj::ofTemp(tmp.id);
-      prog.exprs[e].flag = global;
-      p = un(TK::Addr, boundTo == NONE ? e : rewriteRoot(boundTo, e));
+    if (!good) return false;
+    // [dcl.init.ref]/5: a temporary the reference to const binds, of type `cv1 T4`, or the temporary of a const
+    // class prvalue of which it binds a subobject: a const object
+    for (u32 i = 0; i < ts.n; i++) {
+      markConst(Obj::ofTemp(ts[i].id), ts[i].c);
+      objTypes.push(ObjTy{Obj::ofTemp(ts[i].id), ts[i].ty});
     }
+    free(ts.p);
     initFrom = prog.inits.n;
     initN = 1;
     prog.inits.push(at(Path(), p));
@@ -12216,7 +12421,7 @@ struct Sema {
   // that temporary, an object with an ID of its own declared first, which persists for the lifetime
   // of the reference ([class.temporary]/6). Mirrors elabVar in Elab.lean.
   bool var(const VarDecl& d, bool global, const lookup::VarKey& key, lookup::VarId& id, TypeId& ty, bool& zero,
-           u32& initFrom, u32& initN, HiddenVar& tmp) {
+           u32& initFrom, u32& initN) {
     if (types.isBasic(d.ty, Basic::Void)) return err("a variable cannot have type void");
     ty = d.ty;
     if (d.unknownBound && !completeBound(d, ty)) return false;
@@ -12246,15 +12451,14 @@ struct Sema {
     initFrom = prog.inits.n;
     initN = 0;
     if (types[ty].kind == TyKind::Ref) {
-      if (!refVar(d, global, ty, initFrom, initN, tmp)) return false;
-      if (tmp.id.v != NONE) objTypes.push(ObjTy{Obj::ofTemp(tmp.id), tmp.ty});
+      if (!refVar(d, global, ty, initFrom, initN)) return false;
       // [expr.const.init]/6: a reference is potentially-constant
       if (!d.isConstexpr) {
-        potentialRef(id, ty, global, prog.inits.p + initFrom, initN, &tmp);
+        potentialRef(id, ty, global, prog.inits.p + initFrom, initN);
         return true;
       }
-      // [dcl.constexpr]/6: the temporary a constexpr reference is bound to is part of its constant initialization
-      return constexprVar(id, ty, global, prog.inits.p + initFrom, initN, &tmp);
+      // [dcl.constexpr]/6: the temporaries a constexpr reference is bound to are part of its constant initialization
+      return constexprVar(id, ty, global, prog.inits.p + initFrom, initN);
     }
     if (d.init == NONE) {
       // [dcl.init.general]/6: default-initialization of a class calls its default constructor,
@@ -12363,7 +12567,6 @@ struct Sema {
           u32 from, n;
           TypeId ty;
           bool zero;
-          HiddenVar tmp;
           if (d.anon) {
             // [class.union.anon]/1: an anonymous union variable, its members named as variables;
             // default-initialized ([class.base.init]/9)
@@ -12402,7 +12605,7 @@ struct Sema {
               // a constexpr one is checked first ([dcl.constexpr]/6, [expr.const.init]/4)
               if (d.isConstexpr) {
                 addLocal(d.name, LocalKind::Var, d.id);
-                if (!var(d, true, lookup::VarKey::mkLocal(lookup::EventId{d.id}), vid, ty, zero, from, n, tmp)) {
+                if (!var(d, true, lookup::VarKey::mkLocal(lookup::EventId{d.id}), vid, ty, zero, from, n)) {
                   good = false;
                   break;
                 }
@@ -12411,7 +12614,7 @@ struct Sema {
               break;
             }
             addLocal(d.name, LocalKind::Var, d.id);
-            good = var(d, true, lookup::VarKey::mkLocal(lookup::EventId{d.id}), vid, ty, zero, from, n, tmp);
+            good = var(d, true, lookup::VarKey::mkLocal(lookup::EventId{d.id}), vid, ty, zero, from, n);
             if (good) {
               TGlobal g{Obj::ofVar(vid), ty, from, n};
               g.block = true;
@@ -12424,16 +12627,7 @@ struct Sema {
             }
             continue;
           }
-          good = var(d, false, lookup::VarKey::mkLocal(lookup::EventId{d.id}), vid, ty, zero, from, n, tmp);
-          if (good && tmp.id.v != NONE) {
-            u32 s = mkS(TS::Decl);
-            prog.stmts[s].obj = Obj::ofTemp(tmp.id);
-            prog.stmts[s].ty = tmp.ty;
-            prog.stmts[s].flag = false;
-            prog.stmts[s].listFrom = tmp.initFrom;
-            prog.stmts[s].listN = 1;
-            ids.push(s);
-          }
+          good = var(d, false, lookup::VarKey::mkLocal(lookup::EventId{d.id}), vid, ty, zero, from, n);
           if (good) {
             // MODEL.md 9.1: what constructors initialize has not begun its construction until they do
             // ([basic.life]/7: its storage is obtained when the declaration runs, [basic.stc.auto]/1)
@@ -12962,9 +13156,7 @@ struct Sema {
           u32 from, n;
           TypeId ty;
           bool zero;
-          HiddenVar tmp;
-          if (!var(d, true, lookup::VarKey::mkNamed(ev.scope, ev.name), id, ty, zero, from, n, tmp)) return false;
-          if (tmp.id.v != NONE && !pushGlobal(TGlobal{Obj::ofTemp(tmp.id), tmp.ty, tmp.initFrom, 1})) return false;
+          if (!var(d, true, lookup::VarKey::mkNamed(ev.scope, ev.name), id, ty, zero, from, n)) return false;
           if (!pushGlobal(TGlobal{Obj::ofVar(id), ty, from, n})) return false;
         }
         continue;

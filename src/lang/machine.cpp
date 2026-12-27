@@ -175,6 +175,12 @@ struct Machine {
   // for [intro.execution]/10.
   Vec<u64> reads, writes;
   Vec<u32> temps;   // temporaries of the full-expressions being evaluated, innermost last
+  // The temporaries a reference extends whose declaration's initialization is under way (TK::Extend), oldest first,
+  // which that declaration owns ([class.temporary]/6, /11); those of each variable with static storage duration, by
+  // its index among the globals, for the order of their destruction ([basic.start.term]/4).
+  Vec<u32> extended;
+  struct Owned { u32 gi, alloc; };
+  Vec<Owned> extendedBy;
   // The cells of class prvalues; an uninitialized one is where an unsigned char member
   // carries an erroneous value ([basic.indet]/2).
   Vec<Cell> objCells;
@@ -929,7 +935,13 @@ struct Machine {
     }
     reads.push(key(l.alloc, idx));
     const Cell& c = cells[a.cellFrom + idx];
-    if (!c.init) return stop("erroneous", "read of an uninitialized object [basic.indet]/2");
+    if (!c.init) {
+      // a reference variable named in its own initializer, before its lifetime begins ([basic.life]/3, /5; before
+      // S43 found by the declaration of the temporary it binds running first, MODEL.md 9.1)
+      if (types[a.ty].kind == TyKind::Ref && l.pathN == 0)
+        return ub("[basic.life]/3, /5", "a reference used before its initialization is complete");
+      return stop("erroneous", "read of an uninitialized object [basic.indet]/2");
+    }
     v = c.v;
     return true;
   }
@@ -1970,7 +1982,7 @@ struct Machine {
     const TExpr& x = prog.exprs[e];
     switch (x.kind) {
       case TK::Var: case TK::Deref: case TK::Assign: case TK::Compound: case TK::StrLit: case TK::Temp: case TK::ConstObj:
-      case TK::Member: case TK::MemAccess: case TK::Activate: case TK::Base: case TK::Caught: case TK::TypeInfo:
+      case TK::Extend: case TK::Member: case TK::MemAccess: case TK::Activate: case TK::Base: case TK::Caught: case TK::TypeInfo:
         return true;
       case TK::Cond: return x.flag;
       case TK::Comma: return isLvalue(x.b);
@@ -2104,6 +2116,19 @@ struct Machine {
         // [dcl.type.cv]/4: a temporary that is a const object, from the end of its initialization
         if (!evalL(x.a, old, rhs, l)) return false;
         setConst(l.alloc);
+        return true;
+      case TK::Extend:
+        // [class.temporary]/6: the temporary a reference extends, created here as Temp (zero-initialized first with
+        // static storage duration, as the variable of its own it was before S43), owned by the declaration of the
+        // reference instead of the full-expression (`extended`)
+        l = Loc{alloc(static_cast<TypeId>(x.value), x.flag), {}, 0};
+        if (!initSub(l, x.a)) {
+          if (unwinds(callDepth)) allocs[l.alloc].live = false;
+          return false;
+        }
+        // [dcl.type.cv]/4: a const object from the end of its initialization
+        markConst(x.obj, l.alloc);
+        extended.push(l.alloc);
         return true;
       case TK::Activate: {
         // [class.union.general]/5: after the value computation of the operands and before the
@@ -3000,7 +3025,13 @@ struct Machine {
         // a jump past the declaration leaves the object uninitialized ([stmt.dcl]/2)
         u32 a = alloc(s.ty, s.flag && !seeking);
         locals.push(Bind{s.obj, a});
-        if (!seeking && !full([&] { return initList(Loc{a, {}, 0}, s.listFrom, s.listN, true); })) {
+        // [class.temporary]/6: the temporaries its initialization extends are destroyed with the reference, before
+        // the objects of the block constructed before them ([class.temporary]/11), also when an exception leaves it
+        u32 mark = extended.n;
+        bool ok = seeking || full([&] { return initList(Loc{a, {}, 0}, s.listFrom, s.listN, true); });
+        for (u32 k = mark; k < extended.n; k++) made.push(extended[k]);
+        extended.n = mark;
+        if (!ok) {
           // the variable is not constructed and is not destroyed (its subobjects known to be initialized
           // are, [except.ctor]/3, initKnown)
           if (unwinds(callDepth)) allocs[a].live = false;
@@ -3346,7 +3377,11 @@ struct Machine {
           // std::terminate
           u32 gd = guards.n;
           if (phase == 1) guards.push(Guard{GK::Init, NONE, 0, false});
+          // [class.temporary]/6: the temporaries its initialization extends, recorded with it
+          u32 mark = extended.n;
           bool good = full([&] { return initList(Loc{globals[i].alloc, {}, 0}, g.initFrom, g.initN, true); });
+          for (u32 k = mark; k < extended.n; k++) extendedBy.push(Owned{i, extended[k]});
+          extended.n = mark;
           if (phase == 1) {
             guards.n = gd;
             good = terminateAt(gd, good);
@@ -3376,6 +3411,12 @@ struct Machine {
       if (prog.globals[gi].block) staticPhase[gi] = 3;
       u32 a = globals[gi].alloc;
       if (allocs[a].live && needsDtor(allocs[a].ty) && !destroyObj(Loc{a, {}, 0}, allocs[a].ty)) return false;
+      // the temporaries it extends, just after it ([class.temporary]/11), the last created first
+      for (u32 j = extendedBy.n; j > 0; j--) {
+        if (extendedBy[j - 1].gi != gi) continue;
+        u32 t = extendedBy[j - 1].alloc;
+        if (allocs[t].live && needsDtor(allocs[t].ty) && !destroyObj(Loc{t, {}, 0}, allocs[t].ty)) return false;
+      }
     }
     for (u32 i = 0; i < globals.n; i++) allocs[globals[i].alloc].live = false;
     if (r.kind != VK::Int) return internal("main did not return an int");

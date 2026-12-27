@@ -753,7 +753,12 @@ enum class TK : u8 {
   // prvalue of a const-qualified type, a class prvalue of type `const T` ([expr.type]/2) or one a reference to
   // const binds ([dcl.init.ref]/5: `cv1 T4`); its allocation is a const object from the end of its
   // initialization (Alloc::isConst, [dcl.type.cv]/4).
-  ConstObj
+  ConstObj,
+  // The temporary `obj` (Obj::ofTemp) of type `value` with the value or initialization `a` whose lifetime a reference
+  // extends ([class.temporary]/6; with static storage duration if `flag`; TExpr.extend): an lvalue, created where it
+  // is evaluated, as Temp, and destroyed with the reference, which owns it (Machine::extended; S43); a const object
+  // if prog.constObjs has it. Only the evaluated operand's of a conditional expression exists.
+  Extend
 };
 // The construction state of a class object (CState in Elab.lean, MODEL.md 9.1), Ramananandro's chain.
 enum class CState : u8 { Unconstructed, Started, BasesConstructed, Constructed, StartedDestructing, DestructingBases, Destructed };
