@@ -621,7 +621,9 @@ types; `ill-typedef-linkage-retypedef.cpp`), so considering the typedef name the
 purposes, as [basic.link]/8 does, identifies no two classes the key keeps apart and separates none it
 identifies (the [I] above). The typedef name is kept beside the entity: the parser decides it from the
 declarators (`Parse.linkageName`: the first typedef-name of the declaration whose type is the class or
-enumeration itself, not a pointer, array or function of it, none if there is no such declarator; C++
+enumeration itself, not a pointer, array or function of it, nor since S39 `const C` (`typedef const struct {
+} CT;`, `typedef struct { } const T;`: [basic.type.qualifier]/1 makes `const C` a distinct type, so /4 gives
+the class none, as Clang 21 and GCC 16 do: `3$_0`, `8._anon_0`), none if there is no such declarator; C++
 `Parser::aliasDeclarators`) and records it on the definition (`ClassDef.linkName` with the line of its
 declarator, `EnumDef.linkName`), and semantic analysis on the entity (`ClassInfo.linkName`,
 `EnumInfo.linkName`); no event, read or schema field records it, so every log is unchanged. An unnamed
@@ -3105,14 +3107,63 @@ and `Env.inClass` in `formal/Cxx/Sema/Elab.lean`):
   ([class.pre]/2). The records outlive the class's scope, so qualified lookup ([class.qual]) and
   the access checks of member types use them; semantic analysis checks the access of every other
   member.
-- **[I]** Not accepted yet: a type alias of a const-qualified type other than an array (the
-  declaration of a type name holds no top-level qualification), of a function type or of an array
+- **[D]** (S39) Type aliases of const-qualified types ([dcl.type.cv]/1): the declaration of a type name holds
+  the top-level const of the type it denotes (`Lookup.Kind.type t typedef const`, C++ `Kind::cq`; printed in
+  the log only when set, `typedef(const int)`, so every earlier log is unchanged), decided by `aliasType`
+  (C++ `aliasOne`): an array type has its const in its elements already ([basic.type.qualifier]/3: `.array
+  true ..`, the top-level const false) and a reference type none ([dcl.ref]/1: cv-qualifiers introduced
+  through a typedef-name on a reference type are ignored, `typedef const R CR;` is `int&`). `declSpecs` over a
+  typedef-name (unqualified, `typeNamed`, or qualified, `qualifiedType`) gives the alias's const with the
+  decl-specifier-seq's own, either or both, redundant ones ignored (`const CI`, `CI const`), and `const` over
+  an array type is in its elements (`qualify`, `constOver`: `const CA` with `typedef char CA[5];`, the
+  paragraph's example, and `typedef const A CA;`, both lost before S39, the bug below), so a type alias of
+  `const T` used anywhere gives what writing `const T` there gives, and stops where that stops (`Formal/
+  ConstAlias.lean`, `alias_as_spelled`). An array of arrays of const elements has const elements itself
+  (`arraySuffix`, `elemConst`), so `R x[3]` with `typedef const int R[2];` is the type of `const int
+  x[3][2]`. A redeclaration denotes the same type, its const included ([basic.scope.scope]/6: `typedef int
+  CI;` after `typedef const int CI;` is ill-formed), and kinds compare their const where they compare types
+  (`kindsConflict`, `Kind.sameEntity`, `Found.sameDecls`). Readers that ignore it, by the draft: a
+  base-specifier and a mem-initializer-id ([class.derived.general]/2: a class-or-decltype denoting a
+  cv-qualified class type denotes the class, its cv-qualifiers ignored), a nested-name-specifier (`CS::m`,
+  [I] below), an elaborated-type-specifier (a typedef-name there is ill-formed, [dcl.type.elab]/6), an
+  enum-base ([dcl.enum]/2), `using enum` ([I] below), `sizeof`, `alignof` and `typeid` (cv dropped,
+  [expr.typeid]/7) and parameter-type-lists ([dcl.fct]/5: the parameter is const in the body, the function's
+  type has none: `f(int)` and `f(CI)` are one function, `Z1fiE1L`). A cast or a functional-notation
+  conversion to `const T` is a prvalue of type `T` for a non-class `T` and of type `const S` for a class
+  ([expr.type]/2; `prvalueConst`; `Expr.braceCast`, `.valueInit`, `.ctorCall` carry the const), and so is a
+  call of a function whose return type is `const S` (`FunDef.retConst`, `MethodDef.retConst`, `FunSig`,
+  `MethodInfo`, `AssignInfo`, `Virtual`; `callResult`): it selects const member functions, no non-const one
+  and no assignment operator takes it as its object. The return type's const is part of the function type
+  ([dcl.fct]/1), compared on redeclaration ([basic.link]/11), on a definition outside the class and on
+  overriding ([class.virtual]/8), and makes `const int main()` not `int main()` ([basic.start.main]/3; it
+  stops with the other forms of `main`); `typeid` of a function type with a const-qualified return type
+  (`FKivE`) stops, the subset's function types not holding it.
+- **[I]** (S39) A nested-name-specifier whose type-name denotes `const C` ([expr.prim.id.qual]/4: it designates
+  the entity its type-name denotes) is the lookup context of `C` ([class.qual]/1), the cv-qualification
+  ignored as for a base-specifier ([class.derived.general]/2), and `using enum CE;` with `typedef const E CE;`
+  names `E`'s enumerators ([enum.udecl]/1: "a non-dependent type with a reachable enum-specifier", read for
+  its cv-unqualified type); Clang 21 and GCC 16 accept both.
+- **[I]** Not accepted yet: a type alias of a function type or of an array
   of unknown bound; member using-declarations naming member functions (using-directives since S25,
   using-declarations at namespace and block scope since S26 and member using-declarations of other
   members since S27 are in); a nested class
   defined with a qualified name in a block scope ([class.local]/3); `::name`; the
   injected-class-name named as a member (`A::A`); a class or enumeration defined in an alias-declaration
-  (S38, MODEL 14), or after another decl-specifier (`typedef const struct { } CT;`).
+  (S38, MODEL 14; after `const` too, `using CT = const struct { };`), or after a decl-specifier other than
+  `const`, `typedef` and `static` (`constexpr struct S { } s{};`, `later-const-class-constexpr.cpp`).
+- **[D]** (S39) A class-specifier or an enum-specifier after `const`, `typedef` or both, in either order, and
+  before `const`, `typedef` or both ([dcl.spec.general]/1: decl-specifiers in any order; /2 and
+  [dcl.type.general]/2: at most one of each, `const` combining "with any type specifier except itself", read
+  as including the defining-type-specifiers class-specifier and enum-specifier, which [dcl.type.cv]/1
+  presupposes), at namespace, block and class scope (`Parse.leadingDefines`, `trailingConst`,
+  `typedefDefinition`; C++ `leading`, `trailingConst`): the class or enumeration is defined by the
+  start-of-declaration path with its events, keys and conflicts unchanged, and the declarators, type aliases
+  or variables and members, are over `const` of its type. A declaration with `const` and no declarator is
+  ill-formed ([dcl.type.cv]/1: `const struct S { };`, `struct S { } const;`, `const union { int a; };`, also
+  as a member; `struct S { } const;` was accepted before S39). `static const struct S { } s{};` is accepted as
+  `static struct S { } s{};` is; in the init-statement of a for statement it stops as a class-specifier at its
+  start does, and `virtual` before it is ill-formed ([dcl.fct.spec]/1). `typedef` after another
+  decl-specifier outside such a declaration (`const typedef int CI;`) stops as before.
 
 Bit-fields (`conditional` and `memberDeclarators` in `formal/Cxx/Syntax/Parser.lean`; the widths in
 `elabItems`, `bitPromote` and `R.bit` in `formal/Cxx/Sema/Elab.lean`; `fieldStep`, `bitsStep` and
@@ -4101,7 +4152,11 @@ and the `define` event's bases in `formal/Cxx/Sema/Lookup.lean`; `Sub` and the r
   S38 an unnamed class or enumeration with a typedef name for linkage purposes ([dcl.typedef]/4) is named by
   it and left out of its class's numbering (next entry); one without (`typedef struct { } *P;`, whose
   declarators all give other types) keeps these names and stops (`later-typeid-typedef-pointer-only.cpp`:
-  Clang `P3$_0`, GCC `P9._anon_11`).
+  Clang `P3$_0`, GCC `P9._anon_11`), and since S39 so does one whose declarators are of type `const C`
+  (`typedef const struct { } CT;`, `typedef struct { } const T;`: Clang `3$_0`, GCC `8._anon_0`;
+  `later-typedef-const-class-name.cpp`), while a member one is numbered with its class's unnamed members
+  (`struct O { typedef const struct { } NN; struct { } k; typedef struct { } const NW; };` gives `N1OUt_E`,
+  `N1OUt0_E`, `N1OUt1_E` in both; `typeid-name-typedef-const.cpp`).
 - **[I]** (S38) The names of unnamed classes and enumerations with a typedef name for linkage purposes
   ([dcl.typedef]/4, [basic.link]/4, /5): its <source-name> in place of the entity's name, as Clang 21 and GCC
   16 give it in every form probed (`Env.mangleCtx`, C++ `MangleCtx::linked`; nothing new in `Mangle.lean`):
@@ -4150,7 +4205,21 @@ and the `define` event's bases in `formal/Cxx/Sema/Lookup.lean`; `Sub` and the r
   (`Env.linkedBy`) and recorded for one defined outside it (`ClassInfo.linkRoot`, `struct T::In { };`); proved,
   `linkageError_none_root`, `linkageError_ok`, `linkRoot_none`. Clang and GCC accept each violation with a
   warning (-Wnon-c-typedef-for-linkage), the member class defined outside without one: catalogue
-  `typedef-linkage-non-c-class` (14 probes). Lambdas, the third item, are outside the subset.
+  `typedef-linkage-non-c-class` (14 probes). Lambdas, the third item, are outside the subset. Since S39 a
+  class defined after `const` in a typedef declaration has no typedef name for linkage purposes (MODEL 3), so
+  /5 does not apply to it: `typedef const struct { int f(); } CT;` is well-formed, as both compilers accept it
+  without a warning (`typedef-const-class.cpp`).
+- **[D]** (S39) Bugs of earlier steps found and fixed (MODEL 3): `const` over an array type named by a
+  typedef-name was dropped (`typedef char CA[5]; const CA a = {0}; a[0] = 1;`, [basic.type.qualifier]/3's own
+  example, and `typedef int A[2]; typedef const A CA;` were accepted); a cast to `const S` (`static_cast<const
+  S>(s)`, `(const S)s`) gave a prvalue of type `S`, so a non-const member function and the assignment operator
+  could be called on it ([expr.type]/2); a return type `const S` was dropped, with the same effect on calls
+  (`g().f()`, `g() = t`), and the return types `const T` and `T` were taken as one on redeclaration, on a
+  definition outside the class and on overriding ([dcl.fct]/1, [basic.link]/11, [class.virtual]/8), and `const
+  int main()` ran; `struct S { } const;` without a declarator was accepted ([dcl.type.cv]/1); a parameter of
+  array type through a typedef-name (`typedef int A[2]; void f(A a);`) was not adjusted to a pointer
+  ([dcl.fct]/5), so `f(z)` was rejected; it stops now, as `int a[2]` does. No test of `tests/run` or probe of
+  `tests/deviations` had any of these forms: every earlier outcome, message and log is unchanged.
 - **[I]** (S34) `before` collates the names byte by byte (`std::type_info::before` in the header), as
   libstdc++ does for names of types with external linkage; libc++ on arm64 Darwin compares the addresses of
   the names of types with external linkage, so tests show only that it is irreflexive and asymmetric

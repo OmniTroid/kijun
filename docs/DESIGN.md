@@ -675,7 +675,8 @@ any header, the same in every dialect:
   function's encoding from its key: qualifiers, `aS`, `L` for `static`, no parameter types for `main` and C
   language linkage) and the <unnamed-type-name> `Ut [<n>] _` of unnamed member classes and enumerations,
   anonymous unions counted as both compilers count them, and since S38 the typedef name for linkage
-  purposes of an unnamed class or enumeration as its <source-name>, which leaves it out of that numbering;
+  purposes of an unnamed class or enumeration as its <source-name>, which leaves it out of that numbering
+  (since S39 not one of type `const C`, which gives none);
   `before` the byte-by-byte collation of the names (libstdc++'s for types with external linkage);
   `hash_code` FNV-1a of the name; the dynamic type of the objects `std::type_info` itself ([expr.typeid]/1
   allows a derived class; Itanium's are `__cxxabiv1` classes); the objects never destroyed (unspecified,
@@ -837,7 +838,11 @@ Where the work actually stands, and what was deliberately done out of order:
   event, read or schema field new (S37), and classes and enumerations defined in typedef declarations at
   namespace, block and class scope, an unnamed one named by its typedef name for linkage purposes, recorded
   beside the entity and not in its key, with [dcl.typedef]/5's restrictions checked by semantic analysis on it
-  and its member classes, no event, read or schema field new (S38), and so
+  and its member classes, no event, read or schema field new (S38), and type aliases of const-qualified types,
+  their declarations holding the top-level const (`Kind.type`'s field, printed only when set, so every earlier
+  log is unchanged), with the const of class prvalues of casts, functional notation and calls (return types
+  `const S`), and classes and enumerations defined after `const` in typedef declarations and
+  simple-declarations, which gives no typedef name for linkage purposes, no event or read new (S39), and so
   is overloading of functions, member functions,
   constructors and assignment operators (S3, S4); templates are not.
 - Step 1 is built for what the subset uses (S6):

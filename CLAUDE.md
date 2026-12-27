@@ -120,7 +120,8 @@ DESIGN.md, build order).
   unions of namespaces, static ones of blocks and `static` at namespace scope (S36, below); and the names of
   the `type_info` objects of local classes and enumerations and of unnamed member classes (S37, below); and
   classes and enumerations defined in typedef declarations, with typedef names for linkage purposes (S38,
-  below).
+  below); and type aliases of const-qualified types, with the const of class prvalues, and classes and
+  enumerations defined after `const` (S39, below).
   `tests/run/run.py` checks each
   program's result against its expectation and against binaries built by the
   compilers.
@@ -784,25 +785,71 @@ DESIGN.md, build order).
   `mangleCtx_enm_member_linked`) proves the cheap properties. Catalogue: `typedef-linkage-non-c-class` (Clang and
   GCC accept /5's violations with a warning, 14 probes), `typedef-type-definition-without-declarator` (Clang and
   GCC), `duplicate-typedef-specifier` (Clang), probes 2 and 3 of `typedef-without-declarator`.
-- Next: the alias-declaration that defines a class or an enumeration (S38's [I]) if the draft settles whether it
-  gives a typedef name for linkage purposes; a class defined after another decl-specifier in a typedef
-  declaration (`typedef const struct { } CT;`, with type aliases of const-qualified types); the forms S37 and S38
-  leave as stops if a sound rule appears (the discriminator where both compilers number alike, a local class of a
-  constructor or destructor, unnamed types without external linkage); then function types with parameters and
-  parenthesized abstract declarators in type-ids; then the remaining items of S23's list: function-try-blocks and
-  noexcept-specifiers, with the noexcept operator and the implicit exception specifications of [except.spec]/7 to
-  /9; the rest of S14's list (delete-expressions, a virtual assignment operator and `operator=` named explicitly,
-  `d.operator=(x)` and `&D::operator=`, pointers to member functions, reusing S18's representation); S18's small
-  gaps (the composite type of member pointers with similar but not identical member types, class names in
-  `Ty.describe`); [class.cdtor]/2's unspecified values (the provenance of glvalues obtained from `this`); block
-  variables of reference type with static storage duration, and a block variable with static storage duration
-  first initialized during the destruction of static objects; the constant initialization of a pointer converted
-  to a base class (`B* p = &d;` and the `dynamic_cast`s of S22, dynamic in both implementations today,
-  [basic.start.static]/2); S24's small follow-ups (a redeclaration by a qualified name that is not a definition,
-  default arguments in block-scope function declarations, `extern` declarations, with `extern` on anonymous unions
-  and the linkage of variables' redeclarations, [dcl.stc]/6's variable lines, the C++ ill-formed messages that
-  still differ from the reference's, among them the access messages of member names); `static` after a type name
-  in a decl-specifier-seq (S36's [I]); the using-enum-declarators S35 leaves out (a simple-template-id and a
+- Type aliases of const-qualified types and classes and enumerations defined after `const` (S39, MODEL.md 3
+  and 14, DESIGN.md component 12): a type name's declaration holds the top-level const of the type it denotes
+  (`Lookup.Kind.type t typedef const`, C++ `Kind::cq`, `Found::cq`; the log prints `typedef(const int)`, only
+  when set, so every earlier log is unchanged; no schema change), decided by `Parse.aliasType` (an array's
+  const is in its elements, [basic.type.qualifier]/3; a reference has none, [dcl.ref]/1), for typedef
+  declarations and alias-declarations at namespace, block and class scope, `aliasOne`'s stop removed; a
+  redeclaration denotes the same type, its const included ([basic.scope.scope]/6), and `kindsConflict`,
+  `Kind.sameEntity` and `Found.sameDecls` compare it. `declSpecs` over a typedef-name (`typeNamed`,
+  `qualifiedType`) gives the alias's const with its own, redundant ones ignored ([dcl.type.cv]/1), and `const`
+  over an array type in its elements (`qualify`, `constOver`; `arraySuffix` makes an array of arrays of const
+  elements an array of const elements, `elemConst`), so an alias of `const T` gives what writing `const T`
+  gives, stops included. Ignored by the draft: base-specifiers and mem-initializer-ids
+  ([class.derived.general]/2), nested-name-specifiers and `using enum` ([I], MODEL 3), `sizeof`, `alignof`,
+  `typeid` ([expr.typeid]/7) and parameter-type-lists ([dcl.fct]/5: `f(int)` and `f(CI)` one function,
+  `Z1fiE1L`). A class prvalue keeps its const ([expr.type]/2, `Elab.prvalueConst`): casts and functional
+  notation to `const S` (`Expr.braceCast`, `.valueInit`, `.ctorCall` carry it; C++ `Expr::tyConst`) and calls
+  of functions returning `const S` (`FunDef.retConst`, `MethodDef.retConst`, `Stmt.funDecl`, `FunSig`,
+  `MethodInfo`, `AssignInfo`, `Virtual`; `callResult`), whose return type's const is part of the function type
+  ([dcl.fct]/1) on redeclaration, definitions outside the class and overriding ([class.virtual]/8); `typeid`
+  of a function type with a const-qualified return type stops. A class-specifier or an enum-specifier may follow
+  `const`, `typedef` or both, in either order, and precede `const`, `typedef` or both, in typedef declarations,
+  simple-declarations and member-declarations (`Parse.leadingDefines`, `trailingConst`, `typedefDefinition`;
+  C++ `leading`, `trailingConst`), with its events, keys and conflicts unchanged; `const` with no declarator is
+  ill-formed ([dcl.type.cv]/1, `cvNoDeclarator`). `linkageName` compares the declarator's const: a typedef-name
+  of type `const C` is no typedef name for linkage purposes ([dcl.typedef]/4), so `typedef const struct { }
+  CT;` keeps S37's stop for its name (Clang `3$_0`, GCC `8._anon_0`) and [dcl.typedef]/5 does not apply; a
+  member one is numbered with the class's unnamed members (`N1OUt1_E`). Bugs of earlier steps found and fixed,
+  in both tools: `const` over an array typedef-name was dropped (`typedef char CA[5]; const CA a = {0}; a[0] =
+  1;`, [basic.type.qualifier]/3's example, and `typedef const A CA;`); `static_cast<const S>(s)` and `(const
+  S)s` were prvalues of type `S` (a non-const member function or `=` on them accepted); a return type `const S`
+  was dropped (`g().f()`, `g() = t` accepted), and `const T` and `T` return types were one type on
+  redeclaration, outside the class and on overriding, and `const int main()` ran (now the stop of other forms
+  of `main`); `struct S { } const;` was accepted; a parameter of array type through a typedef-name was not
+  adjusted to a pointer ([dcl.fct]/5; it stops now, as a spelled one does). No earlier test had any of them:
+  every earlier outcome, message and log is unchanged but `later-typedef-const-class.cpp`'s (now
+  `typedef-const-class-unnamed.cpp`, running). `Formal/ConstAlias.lean` (`qualify_false`, `qualify_not_array`,
+  `qualify_array`, `alias_as_spelled`, `alias_ref`, `constOver_idem`, `elemConst_constOver`, `topConst_false`,
+  `kindsConflict_unqualified`, `printKind_unqualified`, `sameEntity_unqualified`, `prvalueConst_not_class`,
+  `callResult_class`, `callResult_unqualified`) and `Formal/TypedefLink.lean` (`linkageName_const`,
+  `linkageName_unqualified`, S38's three restated) prove the cheap properties. Catalogue:
+  `cv-qualifier-without-declarator`, `duplicate-cv-qualifier` (Clang), `const-anonymous-union` (Clang and GCC).
+- Next: a class defined after `constexpr` or `inline` (`later-const-class-constexpr.cpp`) with those
+  specifiers, `typedef` after another decl-specifier outside a class definition (`const typedef int CI;`,
+  `later-typedef-after-const.cpp`), and a class defined in a for statement's init-statement
+  (`later-const-class-for.cpp`); function types with parameters and parenthesized abstract declarators in type-ids, with const
+  return types in function types (`later-typedef-const-function-type.cpp`) and array parameters
+  (`later-typedef-array-parameter.cpp`, [dcl.fct]/5's adjustment); the alias-declaration that defines a class or
+  an enumeration (S38's [I], after `const` too) if the draft settles whether it gives a typedef name for
+  linkage purposes; the forms S37 and S38 leave as stops if a sound rule appears (the discriminator where both
+  compilers number alike, a local class of a constructor or destructor, unnamed types without external
+  linkage, `typedef const struct { } CT;`'s name among them); then the remaining items of S23's list:
+  function-try-blocks and noexcept-specifiers, with the noexcept operator and the implicit exception
+  specifications of [except.spec]/7 to /9; the rest of S14's list (delete-expressions, a virtual assignment
+  operator and `operator=` named explicitly, `d.operator=(x)` and `&D::operator=`, pointers to member
+  functions, reusing S18's representation); S18's small gaps (the composite type of member pointers with
+  similar but not identical member types, class names in `Ty.describe`); [class.cdtor]/2's unspecified values
+  (the provenance of glvalues obtained from `this`); block variables of reference type with static storage
+  duration, and a block variable with static storage duration first initialized during the destruction of
+  static objects; the constant initialization of a pointer converted to a base class (`B* p = &d;` and the
+  `dynamic_cast`s of S22, dynamic in both implementations today, [basic.start.static]/2); S24's small follow-ups
+  (a redeclaration by a qualified name that is not a definition, default arguments in block-scope function
+  declarations, `extern` declarations, with `extern` on anonymous unions and the linkage of variables'
+  redeclarations, [dcl.stc]/6's variable lines, the C++ ill-formed messages that still differ from the
+  reference's, among them the access messages of member names); `static` after a type name in a
+  decl-specifier-seq (S36's [I]); the using-enum-declarators S35 leaves out (a simple-template-id and a
   splice-type-specifier, with templates and reflection; an opaque-enum-declaration's enumeration);
   [class.member.lookup]/6 for unqualified names in a class being defined (only the lookups semantic analysis
   makes are compared today; S31's `struct S { struct x {}; x a; int x; };` among them); the source manager's file
