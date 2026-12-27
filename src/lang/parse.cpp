@@ -1323,6 +1323,138 @@ struct Parser {
       if (!scan) return;
     }
   }
+  // qualNameTokens in Parser.lean: the end of a type name or qualified name at `q` (`q` if there is none).
+  u32 qualNameEnd(u32 q) const {
+    u32 r = q;
+    if (isPunct("::", r) && isIdent(r + 1)) r += 2;
+    else if (isIdent(r)) r++;
+    else return q;
+    while (isPunct("::", r) && isIdent(r + 1)) r += 2;
+    return r;
+  }
+  // typeSpecifierTokens in Parser.lean: the end of a class-specifier, an enum-specifier or an
+  // elaborated-type-specifier at its class-key or `enum` at `q`.
+  bool typeSpecifierEnd(u32 q, u32& end) const {
+    u32 r = q + 1;
+    if (isKw("enum", q) && (isKw("class", r) || isKw("struct", r))) r++;
+    u32 nm = qualNameEnd(r);
+    bool named = nm > r;
+    r = nm;
+    if (isIdent(r) && ts[r].text == Str("final")) r++;
+    bool mid = false;
+    if (isPunct(":", r)) {
+      mid = true;
+      while (r < ts.n && !isPunct("{", r)) {
+        if (isPunct(";", r)) return false;
+        r++;
+      }
+      if (r >= ts.n) return false;
+    }
+    if (isPunct("{", r)) {
+      u32 depth = 0;
+      for (; r < ts.n; r++) {
+        if (isPunct("{", r)) depth++;
+        else if (isPunct("}", r) && depth-- <= 1) {
+          end = r + 1;
+          return true;
+        }
+      }
+      return false;
+    }
+    if (!mid && named) {
+      end = r;
+      return true;
+    }
+    return false;
+  }
+  // specsFirst in Parser.lean ([dcl.spec.general]/1): `static`, `constexpr` and `inline` after a type name, a
+  // qualified name or a class-key's specifier (in a member-declaration, `member`, after any other keyword too) are
+  // moved first, in their order, the other tokens in theirs, with `typedef` and the other storage-class-specifiers
+  // there (movedWith).
+  void specsFirst(bool member = false) {
+    Vec<u32> qs;
+    bool named = false, seen = false, primary = false;
+    for (u32 q = pos; q < ts.n;) {
+      bool prim = isKw("static", q) || isKw("constexpr", q) || isKw("inline", q);
+      if (prim || isKw("typedef", q) || isKw("extern", q) || isKw("mutable", q) || isKw("thread_local", q)) {
+        if (seen) {
+          qs.push(q);
+          primary = primary || prim;
+        }
+        q++;
+      } else if (staticScanKw(q)) {
+        seen = seen || member;
+        q++;
+      } else if (!named && (isKw("struct", q) || isKw("class", q) || isKw("union", q) || isKw("enum", q))) {
+        u32 end;
+        if (!typeSpecifierEnd(q, end)) break;
+        named = seen = true;
+        q = end;
+      } else if (!named && (isIdent(q) || isPunct("::", q))) {
+        u32 end = qualNameEnd(q);
+        if (end == q) break;
+        named = seen = true;
+        q = end;
+      } else {
+        break;
+      }
+    }
+    for (u32 i = 0; primary && i < qs.n; i++)
+      for (u32 k = qs[i]; k > pos + i; k--) {
+        Token t = ts[k];
+        ts[k] = ts[k - 1];
+        ts[k - 1] = t;
+      }
+    free(qs.p);
+  }
+  // memberDefSpecs in Parser.lean ([dcl.spec.general]/1, /2): `static`, `inline` and `constexpr` among the `const`
+  // and `typedef` before a class-specifier or an enum-specifier in a member-declaration, taken (moved before `pos`).
+  bool memberDefSpecs(bool& st, bool& inl, bool& cx) {
+    st = inl = cx = false;
+    u32 q = pos, nst = 0, ninl = 0, ncx = 0;
+    Vec<u32> qs;
+    for (; q < ts.n && (isKw("static", q) || isKw("inline", q) || isKw("constexpr", q) || isKw("const", q) || isKw("typedef", q)); q++) {
+      if (isKw("static", q)) nst++;
+      else if (isKw("inline", q)) ninl++;
+      else if (isKw("constexpr", q)) ncx++;
+      else continue;
+      qs.push(q);
+    }
+    u32 at = pos;
+    pos = q;
+    bool defines = (startsClassDef() && !isClassFwd()) || startsEnumDef();
+    pos = at;
+    if (!defines || qs.n == 0) {
+      free(qs.p);
+      return true;
+    }
+    if (nst > 1 || ninl > 1 || ncx > 1) {
+      free(qs.p);
+      return fail(nst > 1 ? "duplicate 'static'" : ninl > 1 ? "duplicate 'inline'" : kConstexprTwice);
+    }
+    for (u32 i = 0; i < qs.n; i++) {
+      rotateStatic(qs[i]);
+      pos++;
+    }
+    free(qs.p);
+    st = nst > 0;
+    inl = ninl > 0;
+    cx = ncx > 0;
+    return true;
+  }
+  // memberDefChecks in Parser.lean ([dcl.stc]/1, [dcl.constexpr]/1, [dcl.inline]/1, [class.union.anon]/2), at `pos`
+  // after the class-specifier or enum-specifier.
+  bool memberDefChecks(bool st, bool inl, bool cx, bool anon, bool td) {
+    if (!st && !inl && !cx) return true;
+    if (td || isKw("typedef"))
+      return fail(st ? "a storage-class-specifier with the typedef specifier ([dcl.stc]/1)" : cx ? kConstexprNotVariable : kInlineNotVariable);
+    if (isPunct(";")) {
+      if (anon && st) return fail("an anonymous union declaration at class scope has a storage-class-specifier ([class.union.anon]/2)");
+      if (anon) return fail("'constexpr' or 'inline' on an anonymous union is not in the reference yet");
+      return fail(st ? kStaticNoDeclarator : cx ? kConstexprNotVariable : kInlineNotVariable);
+    }
+    return true;
+  }
   // definedSpecChecks in Parser.lean ([dcl.constexpr]/1, [dcl.inline]/1): a declaration with `constexpr` (`cx`) or
   // `inline` (`inl`) whose decl-specifier-seq defines a class or an enumeration, at `pos` after the specifier.
   bool definedSpecChecks(bool cx, bool inl, bool anon, bool td) {
@@ -3349,6 +3481,11 @@ struct Parser {
         pos += 2;
         continue;
       }
+      // [dcl.spec.general]/1: `static`, `constexpr` and `inline` after a type name, a class-specifier or another
+      // keyword, and before a class-specifier or an enum-specifier (memberDefSpecs)
+      specsFirst(true);
+      bool mst, minl, mcx;
+      if (!memberDefSpecs(mst, minl, mcx)) return false;
       // [dcl.typedef]/4: a typedef declaration whose decl-specifier-seq defines a class or an enumeration
       bool td, lc;
       typedefFirst();
@@ -3428,6 +3565,8 @@ struct Parser {
         nested.push(nd);
         bool c;
         if (!trailingConst(lc, c)) return false;
+        if (!memberDefChecks(mst, minl, mcx, nd.isClass && ast.classes[nd.index].isUnion && ast.classes[nd.index].name.n == 0, td))
+          return false;
         if (td || isKw("typedef")) {
           // the member type aliases of a typedef declaration that defines the class or enumeration
           // ([dcl.typedef]/4)
@@ -3479,7 +3618,7 @@ struct Parser {
             (ast.enums[nd.index].isScoped || ast.enums[nd.index].n == 0))
           return fail("a member declaration that declares nothing");
         if (isPunct(";")) { pos++; continue; }
-        if (!memberDeclarators(cid, c, ty, acc, false, false, out, meths, bodies, inits, nested.n)) return false;
+        if (!memberDeclarators(cid, c, ty, acc, mst, minl, out, meths, bodies, inits, nested.n, false, mcx)) return false;
         continue;
       }
       // the function-specifier `virtual`, at most once, only in a function declaration
@@ -3947,6 +4086,8 @@ struct Parser {
     // [dcl.constexpr]/1, [dcl.inline]/1: `constexpr` and `inline` among the leading decl-specifiers; `inline` on
     // no block scope declaration
     bool cx, inl;
+    // [dcl.spec.general]/1: `static`, `constexpr` and `inline` after a type name or a class-specifier
+    specsFirst();
     if (!takeSpecsDecl(false, cx, inl)) return false;
     if (inl) return fail(kInlineInBlock);
     bool stat;
@@ -4546,7 +4687,8 @@ struct Parser {
         bool c;
         TypeId t;
         if (isPunct("...")) { good = fail("a variadic function is not in the reference yet"); break; }
-        // [dcl.stc]/4: no static function parameters
+        // [dcl.stc]/4: no static function parameters, the specifiers after a type name too ([dcl.spec.general]/1)
+        specsFirst();
         if (staticAt() != NONE) { good = fail("a function parameter declared 'static' ([dcl.stc]/4)"); break; }
         // [dcl.constexpr]/1 (note: function parameters cannot be declared constexpr), [dcl.inline]/1
         if (specCount("constexpr") > 0) {
@@ -4804,13 +4946,22 @@ struct Parser {
           braces.push(Brace{true, lk.mark()});
           continue;
         }
+        // [dcl.spec.general]/1, [dcl.inline]/1: `inline` (and `constexpr`) among the decl-specifiers
+        specsFirst();
+        bool lcx, linl;
+        if (!takeSpecsDecl(false, lcx, linl)) return false;
         // [dcl.link]/8: a declaration directly contained in a linkage-specification has no
         // storage-class-specifier
         if (staticAt() != NONE)
           return fail("a declaration directly contained in a linkage-specification has a storage-class-specifier ([dcl.link]/8)");
         FunDef f{};
         f.line = ln;
-        if (!declSpecs(c, b) || !declarator(c, b, name, dc, t, unknown) || !expect("(")) return false;
+        f.isInline = linl;
+        if (!declSpecs(c, b) || !declarator(c, b, name, dc, t, unknown)) return false;
+        // [dcl.link]/8: a variable so declared is treated as if declared `extern`, which the subset does not model
+        if (!isPunct("(")) return fail("a variable declaration directly contained in a linkage-specification is not in the reference yet");
+        if (lcx) return fail(kConstexprFunction);
+        if (!expect("(")) return false;
         f.ret = t;
         f.retConst = topConst(dc, t);
         f.name = name;
@@ -4858,6 +5009,8 @@ struct Parser {
       // [dcl.constexpr]/1, [dcl.inline]/1: `constexpr` and `inline` among the leading decl-specifiers of a
       // declaration of a variable or a function
       bool cx, inl;
+      // [dcl.spec.general]/1: `static`, `constexpr` and `inline` after a type name or a class-specifier
+      specsFirst();
       if (!takeSpecsDecl(true, cx, inl)) return false;
       if (!takeStaticDecl(true, stat)) return false;
       // a static_assert-declaration ([dcl.pre]/1)

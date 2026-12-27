@@ -1911,6 +1911,102 @@ def classRedeclared (st : State) (n : String) (isUnion : Bool) (ts : List Token)
     | _ => if anonMemberHere st n then fail ts (anonConflictMessage n) else pure none
   | some (some _, false) => fail ts s!"'{n}' is declared as an enumeration in this scope, a type of another kind"
 
+/-- The tokens of a compound-statement from its `{` to the matching `}`, both included, and
+the tokens after it. A member function body is kept as tokens until the class is complete
+([class.mem.general]/11). -/
+def balanced (depth : Nat) (acc : List Token) : List Token → Except Err (List Token × List Token)
+  | [] => .error "expected '}'"
+  | t :: rest =>
+    match t.tok with
+    | .punct "{" => balanced (depth + 1) (t :: acc) rest
+    | .punct "}" =>
+      if depth ≤ 1 then .ok ((t :: acc).reverse, rest) else balanced (depth - 1) (t :: acc) rest
+    | _ => balanced depth (t :: acc) rest
+
+/-- The decl-specifiers `specsFirst` moves to the front of a decl-specifier-seq. -/
+def movedSpecifiers : List String := ["static", "constexpr", "inline"]
+
+/-- The decl-specifiers `specsFirst` moves with them, so that the checks of [dcl.stc]/1 and [dcl.spec.general]/2
+see them among the leading keywords: the other storage-class-specifiers and `typedef`. -/
+def movedWith : List String := ["typedef", "extern", "mutable", "thread_local"]
+
+/-- The tokens of a type name or a qualified name at the start of `ts`: an identifier, optionally after `::`, then
+`::` and identifiers; and the tokens after it. -/
+def qualNameTokens (ts : List Token) : List Token × List Token :=
+  let rec tail : List Token → List Token × List Token
+    | t@{ tok := .punct "::", .. } :: u@{ tok := .ident _, .. } :: rest => let (a, b) := tail rest; (t :: u :: a, b)
+    | ts => ([], ts)
+  match ts with
+  | t@{ tok := .punct "::", .. } :: u@{ tok := .ident _, .. } :: rest => let (a, b) := tail rest; (t :: u :: a, b)
+  | u@{ tok := .ident _, .. } :: rest => let (a, b) := tail rest; (u :: a, b)
+  | ts => ([], ts)
+
+/-- The tokens of a class-specifier, an enum-specifier or an elaborated-type-specifier at its class-key or `enum`
+([class.pre]/1, [dcl.enum]/1, [dcl.type.elab]/1): the key (`enum class` and `enum struct` too), the name, `final`, a
+base-clause or an enum-base up to the `{` and the braces; and the tokens after it. `none` where they do not end so. -/
+def typeSpecifierTokens (ts : List Token) : Option (List Token × List Token) :=
+  match ts with
+  | [] => none
+  | k :: rest =>
+    let (k2, rest) := match k.tok, rest with
+      | .keyword "enum", t@{ tok := .keyword "class", .. } :: r | .keyword "enum", t@{ tok := .keyword "struct", .. } :: r => ([t], r)
+      | _, r => ([], r)
+    let (nm, rest) := qualNameTokens rest
+    let (fin, rest) := match rest with
+      | t@{ tok := .ident "final", .. } :: r => ([t], r)
+      | r => ([], r)
+    let pre := k :: k2 ++ nm ++ fin
+    -- a base-clause or an enum-base, up to its `{`
+    let rec upTo : List Token → List Token → Option (List Token × List Token)
+      | _, [] => none
+      | acc, t :: r => match t.tok with
+        | .punct "{" => some (acc.reverse, t :: r)
+        | .punct ";" => none
+        | _ => upTo (t :: acc) r
+    match (if isPunct ":" rest then upTo [] rest else some ([], rest)) with
+    | none => none
+    | some (mid, rest) =>
+      if isPunct "{" rest then
+        match balanced 0 [] rest with
+        | .ok (body, after) => some (pre ++ mid ++ body, after)
+        | .error _ => none
+      else if mid.isEmpty && !nm.isEmpty then some (pre, rest)
+      else none
+
+/-- [dcl.spec.general]/1: a decl-specifier-seq is decl-specifiers in any order, so `static`, `constexpr` and `inline`
+after a type name, a qualified name or a class-specifier, an enum-specifier or an elaborated-type-specifier
+(`S constexpr s{1};`, `struct S { int a; } static constexpr s{1};`, `N::T static inline t{};`), among the keywords
+of `staticScan`, make the declaration the one with them written first, in their order, the other tokens in theirs;
+the classes and enumerations defined keep their tokens, so their events, keys and conflicts; `typedef` and the other
+storage-class-specifiers there move with them (`movedWith`: `S static typedef T;` is `static typedef S T;`, ill-formed
+by [dcl.stc]/1). Otherwise, a declaration none of whose `static`, `constexpr` and `inline` follows a type name or a
+class-key (they are taken among its leading keywords: `takeStatic`, `takeSpecs`), the tokens are unchanged. In a member-declaration
+(`member`), whose `static`, `inline` and `constexpr` are taken only first (`memberSpec`'s `specs`), they are moved
+from after the other keywords too (`int static m;`, `const static int k = 1;`). -/
+def specsFirst (ts : List Token) (member : Bool := false) : List Token :=
+  -- `named`: a type name or a class-key's specifier read; `seen`: a moved specifier here is moved
+  let rec go : Nat → Bool → Bool → List Token → List Token → List Token → List Token × List Token × List Token
+    | 0, _, _, kept, moved, rest => (kept, moved, rest)
+    | fuel + 1, named, seen, kept, moved, ts => match ts with
+      | t@{ tok := .keyword k, .. } :: rest =>
+        if movedSpecifiers.contains k || movedWith.contains k then
+          if seen then go fuel named seen kept (t :: moved) rest else go fuel named seen (t :: kept) moved rest
+        else if staticScan.contains k then go fuel named (seen || member) (t :: kept) moved rest
+        else if !named && ["struct", "class", "union", "enum"].contains k then
+          match typeSpecifierTokens ts with
+          | some (spec, rest') => go fuel true true (spec.reverse ++ kept) moved rest'
+          | none => (kept, moved, ts)
+        else (kept, moved, ts)
+      | { tok := .ident _, .. } :: _ | { tok := .punct "::", .. } :: _ =>
+        if named then (kept, moved, ts) else
+        let (nm, rest) := qualNameTokens ts
+        if nm.isEmpty then (kept, moved, ts) else go fuel true true (nm.reverse ++ kept) moved rest
+      | _ => (kept, moved, ts)
+  match go (ts.length + 1) false false [] [] ts with
+  | (kept, moved, rest) =>
+    if moved.any (fun t => match t.tok with | .keyword k => movedSpecifiers.contains k | _ => false)
+    then moved.reverse ++ kept.reverse ++ rest else ts
+
 /-- parameter-declaration-clause, after `(` ([dcl.fct]). With `defaults`, a parameter-declaration
 may have a default argument ([dcl.fct.default]/1), parsed with the parameters declared before it
 in scope ([basic.scope.param]); the subset accepts them in declarations of functions that are not
@@ -1922,11 +2018,11 @@ def params (st : State) (fuel : Nat) (acc : List Param) (defaults : Bool) : P (L
     if isPunct ")" ts && acc.isEmpty then .ok (([], st), ts.drop 1)
     else if isKw "void" ts && isPunct ")" (ts.drop 1) && acc.isEmpty then .ok (([], st), ts.drop 2)
     else if isPunct "..." ts then fail ts "a variadic function is not in the reference yet"
-    -- [dcl.stc]/4: no static function parameters
-    else if (takeStatic ts).isSome then fail ts "a function parameter declared 'static' ([dcl.stc]/4)"
+    -- [dcl.stc]/4: no static function parameters, the specifiers after a type name too ([dcl.spec.general]/1)
+    else if (takeStatic (specsFirst ts)).isSome then fail ts "a function parameter declared 'static' ([dcl.stc]/4)"
     -- [dcl.constexpr]/1 (note: function parameters cannot be declared constexpr), [dcl.inline]/1
-    else if (takeSpecs ts).1 > 0 then fail ts "a function parameter declared 'constexpr', which is not the definition of a variable ([dcl.constexpr]/1)"
-    else if (takeSpecs ts).2.1 > 0 then fail ts "'inline' on the declaration of a function parameter ([dcl.inline]/1)"
+    else if (takeSpecs (specsFirst ts)).1 > 0 then fail ts "a function parameter declared 'constexpr', which is not the definition of a variable ([dcl.constexpr]/1)"
+    else if (takeSpecs (specsFirst ts)).2.1 > 0 then fail ts "'inline' on the declaration of a function parameter ([dcl.inline]/1)"
     else do
       let ((c, b), ts) ← declSpecs st ts [] false
       let ((c, t), ts) := ptrOps st ts c b
@@ -2001,17 +2097,42 @@ def anonUnionVar (st : State) (d : ClassDef) (static : Bool) (ts : List Token) :
   let st := declareAll st (names.map (·, .nonType))
   pure (v, { st with anonMembers := ids.map (⟨·⟩) ++ st.anonMembers })
 
-/-- The tokens of a compound-statement from its `{` to the matching `}`, both included, and
-the tokens after it. A member function body is kept as tokens until the class is complete
-([class.mem.general]/11). -/
-def balanced (depth : Nat) (acc : List Token) : List Token → Except Err (List Token × List Token)
-  | [] => .error "expected '}'"
-  | t :: rest =>
-    match t.tok with
-    | .punct "{" => balanced (depth + 1) (t :: acc) rest
-    | .punct "}" =>
-      if depth ≤ 1 then .ok ((t :: acc).reverse, rest) else balanced (depth - 1) (t :: acc) rest
-    | _ => balanced depth (t :: acc) rest
+/-- [dcl.spec.general]/1: `static`, `inline` and `constexpr` among the `const` and `typedef` before a class-specifier
+or an enum-specifier in a member-declaration (`static constexpr struct S { int a; } s{1};`, and so after the
+specifier, `specsFirst`): which there are, and the tokens without them, at most one of each ([dcl.spec.general]/2);
+none, and the tokens as they are, before anything else. -/
+def memberDefSpecs (ts : List Token) : Except Err (Bool × Bool × Bool × List Token) :=
+  let rec scan : List Token → List Token × List Token
+    | t@{ tok := .keyword k, .. } :: rest =>
+      if ["static", "inline", "constexpr", "const", "typedef"].contains k then let (a, b) := scan rest; (t :: a, b)
+      else ([], t :: rest)
+    | ts => ([], ts)
+  let (pre, rest) := scan ts
+  let kw (t : Token) : Option String := match t.tok with
+    | .keyword k => some k
+    | _ => none
+  let count (k : String) : Nat := (pre.filter (kw · == some k)).length
+  let moved (t : Token) : Bool := (kw t).any (["static", "inline", "constexpr"].contains ·)
+  if !((startsClassDef rest && !isClassFwd rest) || startsEnumDef rest) || !pre.any moved then pure (false, false, false, ts)
+  else if count "static" > 1 then fail ts "duplicate 'static'"
+  else if count "inline" > 1 then fail ts "duplicate 'inline'"
+  else if count "constexpr" > 1 then
+    fail ts "at most one of 'constexpr', 'consteval' and 'constinit' in a decl-specifier-seq ([dcl.spec.general]/2)"
+  else pure (count "static" > 0, count "inline" > 0, count "constexpr" > 0, pre.filter (!moved ·) ++ rest)
+
+/-- [dcl.stc]/1, [dcl.constexpr]/1, [dcl.inline]/1, [class.union.anon]/2: what a member-declaration whose `static`
+(`stc`), `inline` (`inl`) or `constexpr` (`cx`) comes before a class-specifier or an enum-specifier cannot be, at `ts`
+after the specifier: a typedef declaration (`td`, or `typedef` here), or one without a member-declarator (an anonymous
+union, `anon`, with a storage-class-specifier). -/
+def memberDefChecks (stc inl cx anon td : Bool) (ts : List Token) : Except Err Unit :=
+  if !stc && !inl && !cx then pure ()
+  else if td || isKw "typedef" ts then
+    fail ts (if stc then "a storage-class-specifier with the typedef specifier ([dcl.stc]/1)" else if cx then constexprNotVariable else inlineNotVariable)
+  else if isPunct ";" ts then
+    if anon && stc then fail ts "an anonymous union declaration at class scope has a storage-class-specifier ([class.union.anon]/2)"
+    else if anon then fail ts "'constexpr' or 'inline' on an anonymous union is not in the reference yet"
+    else fail ts (if stc then staticNoDeclarator else if cx then constexprNotVariable else inlineNotVariable)
+  else pure ()
 
 /-- What follows the parameters of a member function declarator: the cv-qualifier-seq (only `const`
 in the subset) and the ref-qualifier, `some false` for `&` and `some true` for `&&` ([dcl.fct]/1).
@@ -2379,6 +2500,9 @@ def memberSpec (st : State) (cls : String) (cid : Lookup.ClassId) (fuel : Nat) (
     | { tok := .keyword "private", .. } :: { tok := .punct ":", .. } :: rest => memberSpec st cls cid fuel .priv out rest
     | { tok := .keyword "protected", .. } :: { tok := .punct ":", .. } :: rest => memberSpec st cls cid fuel .prot out rest
     | _ =>
+      -- [dcl.spec.general]/1: `static`, `constexpr` and `inline` after a type name, a class-specifier or another
+      -- keyword
+      let ts := specsFirst ts true
       -- [class.mem.general]/1: a member-declaration is not a namespace-definition, which inhabits a
       -- namespace scope ([namespace.def.general]/1), nor a namespace-alias-definition
       if isKw "namespace" ts || (isKw "inline" ts && isKw "namespace" (ts.drop 1)) then fail ts "a namespace-definition or namespace alias in a class, whose scope is not a namespace scope ([namespace.def.general]/1, [class.mem.general]/1)" else
@@ -2422,6 +2546,10 @@ def memberSpec (st : State) (cls : String) (cid : Lookup.ClassId) (fuel : Nat) (
           decl (st.declareMember cid acc n (.type t true c)) rest
       let aliased (out : MemberAcc) (ns : List (String × Bool × Ty)) : MemberAcc :=
         { out with aliases := (ns.map (·.1)).reverse ++ out.aliases }
+      -- `static`, `inline` and `constexpr` before a class-specifier or an enum-specifier ([dcl.spec.general]/1)
+      match memberDefSpecs ts with
+      | .error e => .error e
+      | .ok (mstc, minl, mcx, ts) =>
       -- [dcl.typedef]/4: a typedef declaration whose decl-specifier-seq defines a class or an enumeration; a
       -- `const` before the specifier (`lc`, [dcl.spec.general]/1)
       let (td, lc, ts) := leading (typedefFirst ts)
@@ -2460,6 +2588,7 @@ def memberSpec (st : State) (cls : String) (cid : Lookup.ClassId) (fuel : Nat) (
         let ((d, st, _, p), ts) ← classSpec st (some (cid, acc)) fuel ts
         notClassName d.name
         let (c, ts) ← trailingConst lc ts
+        memberDefChecks mstc minl mcx (d.isUnion && d.name == "") td ts
         if td || isKw "typedef" ts then do
           -- the member type aliases of a typedef declaration that defines the class ([dcl.typedef]/4)
           let ((ns, link), ts) ← typedefDefinition st true td c (.classT d.id) (d.name == "") ts
@@ -2485,7 +2614,7 @@ def memberSpec (st : State) (cls : String) (cid : Lookup.ClassId) (fuel : Nat) (
           else fail ts "a member declaration of an unnamed class that declares nothing"
         else if isPunct ";" ts then memberSpec st cls cid fuel acc out (ts.drop 1)
         else do
-          let ((out, st), ts) ← memberDeclarators st cid 100000 c (.classT d.id) acc out true false false false false ts
+          let ((out, st), ts) ← memberDeclarators st cid 100000 c (.classT d.id) acc out true mstc minl false mcx ts
           memberSpec st cls cid fuel acc out ts
       else if startsEnumDef ts then do
         -- a member enumeration: its name and, if unscoped, its enumerators are members
@@ -2501,6 +2630,7 @@ def memberSpec (st : State) (cls : String) (cid : Lookup.ClassId) (fuel : Nat) (
         (enumNames.enumeratorNames d).forM fun (n, _) => notUsing st n .nonType ts
         let (d, st) := declareEnumerators st d (some (cid, acc))
         let (c, ts) ← trailingConst lc ts
+        memberDefChecks mstc minl mcx false td ts
         if td || isKw "typedef" ts then do
           -- the member type aliases of a typedef declaration that defines the enumeration ([dcl.typedef]/4)
           let ((ns, link), ts) ← typedefDefinition st true td c (.enumT d.id) (d.name == "") ts
@@ -2513,7 +2643,7 @@ def memberSpec (st : State) (cls : String) (cid : Lookup.ClassId) (fuel : Nat) (
         if isPunct ";" ts && (enumNames d).isEmpty then fail ts "a member declaration that declares nothing"   -- [class.mem.general]/4
         else if isPunct ";" ts then memberSpec st cls cid fuel acc out (ts.drop 1)
         else do
-          let ((out, st), ts) ← memberDeclarators st cid 100000 c (.enumT d.id) acc out true false false false false ts
+          let ((out, st), ts) ← memberDeclarators st cid 100000 c (.enumT d.id) acc out true mstc minl false mcx ts
           memberSpec st cls cid fuel acc out ts
       else if ctor && virt then fail ts "a constructor cannot be virtual"   -- [class.ctor.general]/1
       else if ctor then do
@@ -3004,6 +3134,8 @@ def simple (st : State) (fuel : Nat) : P (Stmt × State) := fun ts =>
   | 0 => fail ts "statements too deeply nested"
   | fuel + 1 => do
     let line := lineOf ts
+    -- [dcl.spec.general]/1: `static`, `constexpr` and `inline` after a type name or a class-specifier
+    let ts := specsFirst ts
     let asExpr : Except Err ((Stmt × State) × List Token) := do
       let (e, ts) ← expression st depthLimit ts
       let (_, ts) ← expect ";" ts
@@ -3443,13 +3575,19 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
         if isC s then topLevel emit st fuel out (.linkage :: braces) rest
         else fail ts "a language linkage other than \"C\" is not in the reference yet"
       | { tok := .keyword "extern", .. } :: { tok := .string s, .. } :: rest =>
-        if !isC s then fail ts "a language linkage other than \"C\" is not in the reference yet" else
+        if !isC s then fail ts "a language linkage other than \"C\" is not in the reference yet" else do
+        -- [dcl.spec.general]/1, [dcl.inline]/1: `inline` (and `constexpr`) among the decl-specifiers
+        let rest := specsFirst rest
+        let (cx, inl, rest) ← leadingSpecs (startsType st) rest
         -- [dcl.link]/8: a declaration directly contained in a linkage-specification has no
         -- storage-class-specifier
         if (takeStatic rest).isSome then fail rest "a declaration directly contained in a linkage-specification has a storage-class-specifier ([dcl.link]/8)" else do
         let ((c, b), ts) ← declSpecs st rest [] false
         let ((n, dc, t, _), ts) ← declarator st c b ts
         notTypedef st n ts
+        -- [dcl.link]/8: a variable so declared is treated as if declared `extern`, which the subset does not model
+        if !isPunct "(" ts then fail ts "a variable declaration directly contained in a linkage-specification is not in the reference yet" else
+        if cx then fail ts constexprFunction else
         let (_, ts) ← expect "(" ts
         let ((ps, st, psc), ts) ← paramClause st true ts
         funTail ts
@@ -3459,12 +3597,12 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
           -- [dcl.link]/2: the declaration of a linkage-specification is a function definition too
           let (body, inner, ts) ← block (bodyScope st psc) depthLimit [] (ts.drop 1)
           let f : FunDef := { line := line, ret := t, retConst := topConst dc t, name := n, params := ps, body := some body, cLinkage := true, id := some id,
-                              prior := prior, ns := nsOf st.innermostNs, nsScope := st.innermostNs.id }
+                              prior := prior, ns := nsOf st.innermostNs, nsScope := st.innermostNs.id, inline := inl }
           topLevel emit (st.after inner) fuel (← emit out (.func f) (st.after inner)) braces ts
         else do
         let (_, ts) ← expect ";" ts
         let f : FunDef := { line := line, ret := t, retConst := topConst dc t, name := n, params := ps, body := none, cLinkage := true, id := some id, prior := prior,
-                            ns := nsOf st.innermostNs, nsScope := st.innermostNs.id }
+                            ns := nsOf st.innermostNs, nsScope := st.innermostNs.id, inline := inl }
         topLevel emit st fuel (← emit out (.func f) st) braces ts
       -- empty-declaration, [dcl.pre]
       | { tok := .punct ";", .. } :: rest => topLevel emit st fuel out braces rest
@@ -3482,6 +3620,8 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
       let qualified : List Token → Bool
         | { tok := .ident _, .. } :: { tok := .punct "::", .. } :: _ | { tok := .punct "::", .. } :: _ => true
         | _ => false
+      -- [dcl.spec.general]/1: `static`, `constexpr` and `inline` after a type name or a class-specifier
+      let ts := specsFirst ts
       -- [dcl.constexpr]/1, [dcl.inline]/1: `constexpr` and `inline` among the leading decl-specifiers of a
       -- declaration of a variable or a function
       let (cx, inl, ts) ← leadingSpecs (fun ts' => startsType st ts' || qualified ts') ts
