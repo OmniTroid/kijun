@@ -2365,6 +2365,9 @@ struct Machine {
         if (!evalR(prog.badCast, old, rhs, v)) return false;
         return internal("a throw-expression that completed");
       }
+      // [expr.static.cast]/2: a static_cast to a reference to a derived class, on the operand's address, evaluated as
+      // the pointer's downcast (S44: a node of its own for [class.temporary]/6)
+      case TK::DowncastRef:
       case TK::Downcast: {
         // [expr.static.cast]/10: to the object of the derived class whose base class subobject the
         // pointer points to; the null pointer value stays null; otherwise undefined
@@ -3115,7 +3118,13 @@ struct Machine {
         const TGlobal& g = prog.globals[gi];
         // its dynamic initialization, in the context of its declaration ([basic.start.static]/2: a
         // constant-initialized one was initialized at the program's start)
+        // [class.temporary]/6: the temporaries its initialization extends (S44: its reference members'), recorded with
+        // it and destroyed just after it at termination ([class.temporary]/11, [basic.start.term]/4)
+        u32 mark = extended.n;
         if (!g.constant && !full([&] { return initList(Loc{globals[gi].alloc, {}, 0}, g.initFrom, g.initN, true); })) {
+          // the temporaries it extended are destroyed, the variable not being constructed ([except.ctor]/2)
+          if (unwinds(callDepth)) cleanup([&] { return destroyAll(extended.p + mark, extended.n - mark); });
+          extended.n = mark;
           if (unwinds(callDepth)) {
             // [stmt.dcl]/3: an initialization that exits via an exception is not complete, and is tried
             // again the next time control enters the declaration: the object has not begun its
@@ -3125,6 +3134,8 @@ struct Machine {
           }
           return false;
         }
+        for (u32 k = mark; k < extended.n; k++) extendedBy.push(Owned{gi, extended[k]});
+        extended.n = mark;
         if (!g.constant) markConst(g.obj, globals[gi].alloc);
         // [I] constructed, for the order of destruction ([basic.start.term]/4), when its initialization
         // completes, a constant-initialized one as if dynamically initialized

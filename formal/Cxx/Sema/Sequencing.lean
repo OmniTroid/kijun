@@ -93,6 +93,7 @@ def expr (o : Seq) : Nat → TExpr → TExpr
     | .base c k a => .base c k (go a)
     | .upcast c n a => .upcast c n (go a)
     | .downcast c n a => .downcast c n (go a)
+    | .downcastRef c n a => .downcastRef c n (go a)
     | .dynCast c t a => .dynCast c t (go a)
     | .dynCastRef c t a => .dynCastRef c t (go a)
     | .typeInfo _ => e

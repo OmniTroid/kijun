@@ -838,6 +838,25 @@ def startsType (st : State) : List Token → Bool
   | { tok := .ident n, .. } :: _ => (typeNamed st n).isSome
   | _ => false
 
+/-- After a type name, possibly qualified, or a type keyword: whether a braced-init-list follows, so that the tokens
+are an explicit type conversion in functional notation ([expr.type.conv]/1: `T{...}`, `N::T{...}`, `int{...}`). -/
+def braceCastAt : List Token → Bool
+  | { tok := .keyword k, .. } :: rest => typeKeywords.contains k && isPunct "{" rest
+  | { tok := .punct "::", .. } :: { tok := .ident _, .. } :: rest => braceCastAt.name rest
+  | { tok := .ident _, .. } :: rest => braceCastAt.name rest
+  | _ => false
+where
+  name : List Token → Bool
+    | { tok := .punct "::", .. } :: { tok := .ident _, .. } :: rest => name rest
+    | ts => isPunct "{" ts
+
+/-- [dcl.ambig.res]/1: whether the tokens after a declarator's `(` could be a parameter-declaration-clause, which
+makes the declaration a function's: `)`, `...` or a decl-specifier, but not a type name followed by a
+braced-init-list (`Q q(M{1});`, an explicit type conversion: no parameter-declaration has a `{` after its
+decl-specifiers; before S44 called ill-formed, "expected ')'", a bug). -/
+def startsParams (st : State) (ts : List Token) : Bool :=
+  isPunct ")" ts || isPunct "..." ts || (startsType st ts && !braceCastAt ts)
+
 /-- The type a combination of simple-type-specifiers designates ([dcl.type.simple]/3, table). -/
 def basicOf (ks : List String) : Option Basic :=
   let n (k : String) := ks.count k
@@ -2917,7 +2936,7 @@ def initDeclarators (st : State) (fuel : Nat) (c : Bool) (b : Ty) (first : Optio
         pure ((some i, true, false), ts)
       else if isPunct "(" ts then
         -- [dcl.ambig.res]/1: what can be a parameter-declaration-clause makes a function declaration
-        if isPunct ")" (ts.drop 1) || isPunct "..." (ts.drop 1) || startsType st (ts.drop 1) then
+        if startsParams st (ts.drop 1) then
           fail ts "a declaration of a function in this form is not in the reference yet"
         else do
           let (args, ts) ← argList st 1000000 [] (ts.drop 1)
@@ -3238,7 +3257,7 @@ def simple (st : State) (fuel : Nat) : P (Stmt × State) := fun ts =>
       let ((c, b), ts) ← declSpecs st ts [] false
       match declarator st c b ts with
       | .ok ((_, _, _, false), r@({ tok := .punct "(", .. } :: r1)) =>
-        if isPunct ")" r1 || isPunct "..." r1 || startsType st r1 then
+        if startsParams st r1 then
           fail r "a function declaration within a block declared 'static' ([dcl.stc]/4)"
         else pure ()
       | _ => pure ()
@@ -3251,7 +3270,7 @@ def simple (st : State) (fuel : Nat) : P (Stmt × State) := fun ts =>
         -- block scope and whose target scope is the innermost enclosing namespace scope
         let fn ← (match declarator st c b ts with
           | .ok ((n, dc, t, false), r@({ tok := .punct "(", .. } :: r1)) =>
-            if isPunct ")" r1 || isPunct "..." r1 || startsType st r1 then do
+            if startsParams st r1 then do
               if cx then fail r constexprFunction else
               notTypedef st n r
               let ((ps, st', _), ts) ← paramClause st true r1
@@ -3867,7 +3886,7 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
       let ((n, dc, t, unknown), ts) ← declarator st c b ts1
       -- [dcl.ambig.res]/1: a parenthesized list that cannot be a parameter-declaration-clause
       -- is an initializer
-      let function := isPunct "(" ts && (isPunct ")" (ts.drop 1) || isPunct "..." (ts.drop 1) || startsType st (ts.drop 1))
+      let function := isPunct "(" ts && (startsParams st (ts.drop 1))
       if isPunct "(" ts && unknown then fail ts "a function cannot return an array"   -- [dcl.fct]
       else if function then do
         -- [basic.start.main]/3: a program that declares main constexpr is ill-formed

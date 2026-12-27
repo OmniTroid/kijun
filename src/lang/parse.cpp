@@ -1466,6 +1466,20 @@ struct Parser {
     }
     return true;
   }
+  // After a type name, possibly qualified, or a type keyword: whether a braced-init-list follows, so that the tokens
+  // are an explicit type conversion in functional notation ([expr.type.conv]/1; braceCastAt in Parser.lean).
+  bool braceCastAt(u32 at) const {
+    if (typeKeyword(at)) return isPunct("{", at + 1);
+    if (isPunct("::", at) && isIdent(at + 1)) at += 2;
+    else if (isIdent(at)) at++;
+    else return false;
+    while (isPunct("::", at) && isIdent(at + 1)) at += 2;
+    return isPunct("{", at);
+  }
+  // [dcl.ambig.res]/1 (startsParams in Parser.lean): whether the tokens after a declarator's `(` could be a
+  // parameter-declaration-clause: `)`, `...` or a decl-specifier, but not a type name followed by a braced-init-list
+  // (`Q q(M{1});`; before S44 called ill-formed, "expected ')'", a bug).
+  bool startsParams(u32 at) { return isPunct(")", at) || isPunct("...", at) || (startsType(at) && !braceCastAt(at)); }
   bool startsType(u32 at) {
     if (typeKeyword(at) || isKw("const", at) || isKw("enum", at) || isKw("struct", at) || isKw("class", at) ||
         isKw("union", at) || laterSpecifier(at))
@@ -2562,7 +2576,7 @@ struct Parser {
         if (!initClause(init, 1000000)) { good = false; break; }
       } else if (isPunct("(")) {
         // [dcl.ambig.res]/1: what can be a parameter-declaration-clause makes a function declaration
-        if (isPunct(")", pos + 1) || isPunct("...", pos + 1) || startsType(pos + 1)) {
+        if (startsParams(pos + 1)) {
           good = fail("a declaration of a function in this form is not in the reference yet");
           break;
         }
@@ -4263,7 +4277,7 @@ struct Parser {
         bool dc, unknown = false;
         TypeId t;
         bool fn = declarator(c, b, name, dc, t, unknown) && !unknown && isPunct("(") &&
-                  (isPunct(")", pos + 1) || isPunct("...", pos + 1) || startsType(pos + 1));
+                  (startsParams(pos + 1));
         if (!diag.ok) diag = Diag{};
         if (fn) return fail("a function declaration within a block declared 'static' ([dcl.stc]/4)");
         pos = at;
@@ -4333,7 +4347,7 @@ struct Parser {
     bool dc, unknown = false;
     TypeId t;
     bool ok = declarator(c, b, name, dc, t, unknown);
-    if (!ok || unknown || !isPunct("(") || !(isPunct(")", pos + 1) || isPunct("...", pos + 1) || startsType(pos + 1))) {
+    if (!ok || unknown || !isPunct("(") || !(startsParams(pos + 1))) {
       pos = save;
       diag = saved;
       return 0;
@@ -5359,7 +5373,7 @@ struct Parser {
       if (!declarator(c, b, name, dc, t, unknown)) return false;
       // [dcl.ambig.res]/1: a parenthesized list that cannot be a parameter-declaration-clause is
       // an initializer
-      bool function = isPunct("(") && (isPunct(")", pos + 1) || isPunct("...", pos + 1) || startsType(pos + 1));
+      bool function = isPunct("(") && (startsParams(pos + 1));
       if (isPunct("(") && unknown) return fail("a function cannot return an array");  // [dcl.fct]
       if (function) {
         // [basic.start.main]/3: a program that declares main constexpr is ill-formed

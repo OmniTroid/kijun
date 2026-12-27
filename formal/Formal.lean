@@ -26,3 +26,4 @@ import Formal.ConstValue
 import Formal.SpecOrder
 import Formal.ConstCast
 import Formal.RefTemp
+import Formal.AggRef

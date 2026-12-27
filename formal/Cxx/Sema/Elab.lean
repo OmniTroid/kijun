@@ -263,6 +263,12 @@ inductive TExpr where
   to `cls`: to the object of class `cls` of which it points to the base class subobject at `p`, the
   null pointer value to the null pointer value ([expr.static.cast]/10). -/
   | downcast : ClassId → List Nat → TExpr → TExpr
+  /-- `static_cast` of an lvalue of a base class of class `cls`, at the path `p` from it, to a reference to `cls`
+  ([expr.static.cast]/2), on the address of the operand: evaluated exactly as `downcast` (the address of the
+  enclosing object of class `cls`, undefined if there is none). A node of its own (S44) so that
+  [class.temporary]/6's cast bullet can tell it from `*static_cast<D*>(&x)`, a `downcast` of a pointer, which
+  extends nothing (`extendRoots`). -/
+  | downcastRef : ClassId → List Nat → TExpr → TExpr
   /-- `dynamic_cast` of a pointer to the polymorphic class `cls` to a pointer to class `c` (`some c`) or
   to cv void (`none`) by the run-time check ([expr.dynamic.cast]/6 to /10): the null pointer value to the
   null pointer value; otherwise, by the record of the dynamic type of the object pointed to and the
@@ -585,7 +591,7 @@ structure Program where
 def _root_.Cxx.TExpr.kids : TExpr → List TExpr
   | .load _ a | .decay a | .intConv _ a | .ptrToBool a | .floatConv _ _ a | .fneg _ a | .neg _ a
   | .bitNot _ a | .logNot a | .deref a | .addr a | .enumConv _ _ a | .temp _ a | .constObj a | .extend _ _ _ a
-  | .member _ _ a | .fromVoid _ a | .inThis _ a | .activate _ a | .base _ _ a | .upcast _ _ a | .downcast _ _ a | .asBase a
+  | .member _ _ a | .fromVoid _ a | .inThis _ a | .activate _ a | .base _ _ a | .upcast _ _ a | .downcast _ _ a | .downcastRef _ _ a | .asBase a
   | .target a | .memPtrConv _ _ a | .memPtrCast _ _ a | .dynCast _ _ a | .dynCastRef _ _ a | .throwE _ a
   | .typeidDyn _ _ a | .opCall _ a _ => [a]
   | .farith _ _ a b _ | .fcmp _ _ a b _ | .arith _ _ a b _ | .shift _ _ a b | .cmp _ _ a b _ | .ptrAdd _ _ a b _
@@ -1272,8 +1278,6 @@ structure Env where
   switchEnum : Option EnumId := none
   /-- Complete classes, kept when their scope ends so that the program's layouts know them. -/
   classes : List ClassInfo := []
-  /-- The operand of a `return` statement is being elaborated ([stmt.return]/6). -/
-  inReturn : Bool := false
   /-- An unevaluated operand is being elaborated ([expr.context]/1). -/
   unevaluated : Bool := false
   /-- In a member function body: the class and whether `this` points to const
@@ -3033,17 +3037,25 @@ def condGlvalue (cls : Bool) (ra rb : R) : Bool :=
   ra.cat == rb.cat && ra.cat != .prvalue && (ra.cat == .lvalue || !cls) && ra.ty == rb.ty
 
 /-- What [class.temporary]/6 makes of a glvalue a reference binds (`extendRoots`): no temporary whose lifetime the
-reference extends; a form the typed tree does not tell from one that is not in the list (`unsure`); or the glvalue
-with each temporary it extends replaced by `TExpr.extend`, and those temporaries (ID, type, value or initialization,
-whether a const object), in the order the expression names them. -/
+reference extends, or the glvalue with each temporary it extends replaced by `TExpr.extend`, and those temporaries
+(ID, type, value or initialization, whether a const object), in the order the expression names them. Before S44 a
+third answer, `unsure`, was given for a static_cast to a reference to a derived class, whose typed tree was that of
+`*static_cast<D*>(&x)` too; `TExpr.downcastRef` tells them apart. -/
 inductive Extended where
   | none
-  | unsure
   | found : Env → TExpr → List (TempId × Ty × TExpr × Bool) → Extended
 
 def Extended.map (f : TExpr → TExpr) : Extended → Extended
   | .found env e ts => .found env (f e) ts
   | r => r
+
+/-- What becomes of the value or initialization of a temporary a reference extends: unchanged (`extendRoots`'s
+default), or with the temporaries its reference members bind extended too (`extendObject`, [class.temporary]/6's
+second note: "lifetime extension applies recursively to such a member's initializer"; S44). -/
+abbrev ExtendSub := Env → Ty → TExpr → Env × TExpr × List (TempId × Ty × TExpr × Bool)
+
+/-- The value of a temporary a reference extends left unchanged (as before S44). -/
+def ExtendSub.keep : ExtendSub := fun env _ v => (env, v, [])
 
 /-- [class.temporary]/6: the temporaries whose lifetime a reference with static storage duration if `g` extends
 when it binds the glvalue `e`: the temporary of a temporary materialization conversion (`TExpr.temp`, a const object
@@ -3054,44 +3066,46 @@ or a base class subobject (`member`, `base`; a reference member is a `deref`), a
 [dcl.mptr]/4), the right operand of a comma, either operand of a glvalue conditional expression (each a temporary
 of its own, only the evaluated one created, `TExpr.extend`), and the casts converting a glvalue operand without a
 user-defined conversion to a glvalue referring to its object, its complete object or a subobject: a static_cast
-or const_cast leaves the operand's glvalue (with `base` for a derived-to-base conversion), a `dynamic_cast` to a
-base class gives its `base`s and to another class `TExpr.dynCastRef`; a cast or a functional notation with a
-braced-init-list that materializes a temporary of its own gives `temp` (`staticCast`, `braceCast`; [I] MODEL.md 14:
-"obtained through a temporary materialization conversion", the example's `static_cast<const int&>(0)`, also after a
-conversion). `( expression )` leaves no node. Not through `*` and `&` (`deref (addr _)`); a static_cast to a
-derived class (`deref (downcast _ _ (addr _))`, the shape of `*static_cast<D*>(&x)` too) is `unsure`. -/
-def extendRoots (g : Bool) (env : Env) : TExpr → Extended
-  | .temp ty v => let (env, tmp) := env.newTemp; .found env (.extend tmp g ty v) [(tmp, ty, v, false)]
-  | .constObj (.temp ty v) => let (env, tmp) := env.newTemp; .found env (.extend tmp g ty v) [(tmp, ty, v, true)]
-  | .member c k e => (extendRoots g env e).map (.member c k)
-  | .base c k e => (extendRoots g env e).map (.base c k)
-  | .deref (.index et f (.decay e) i) => (extendRoots g env e).map fun x => .deref (.index et f (.decay x) i)
-  | .memAccess y e m => (extendRoots g env e).map fun x => .memAccess y x m
-  | .comma a b => (extendRoots g env b).map (.comma a)
+or const_cast leaves the operand's glvalue (with `base` for a derived-to-base conversion, `downcastRef` for a
+static_cast to a reference to a derived class, [expr.static.cast]/2: "the result refers to the enclosing object",
+S44), a `dynamic_cast` to a base class gives its `base`s and to another class `TExpr.dynCastRef`; a cast or a
+functional notation with a braced-init-list that materializes a temporary of its own gives `temp` (`staticCast`,
+`braceCast`; [I] MODEL.md 14: "obtained through a temporary materialization conversion", the example's
+`static_cast<const int&>(0)`, also after a conversion). `( expression )` leaves no node. Not through `*` and `&`
+(`deref (addr _)`), nor through a pointer's downcast (`deref (downcast _ _ (addr _))`, `*static_cast<D*>(&x)`).
+Each temporary's value is given to `sub` (S44: its reference members' temporaries extended too, `extendObject`). -/
+def extendRoots (g : Bool) (env : Env) (sub : ExtendSub) : TExpr → Extended
+  | .temp ty v =>
+    let (env, tmp) := env.newTemp
+    let (env, v, ts) := sub env ty v
+    .found env (.extend tmp g ty v) ((tmp, ty, v, false) :: ts)
+  | .constObj (.temp ty v) =>
+    let (env, tmp) := env.newTemp
+    let (env, v, ts) := sub env ty v
+    .found env (.extend tmp g ty v) ((tmp, ty, v, true) :: ts)
+  | .member c k e => (extendRoots g env sub e).map (.member c k)
+  | .base c k e => (extendRoots g env sub e).map (.base c k)
+  | .deref (.index et f (.decay e) i) => (extendRoots g env sub e).map fun x => .deref (.index et f (.decay x) i)
+  | .memAccess y e m => (extendRoots g env sub e).map fun x => .memAccess y x m
+  | .comma a b => (extendRoots g env sub b).map (.comma a)
   | .cond true c a b =>
-    match extendRoots g env a with
-    | .unsure => .unsure
-    | .none => (extendRoots g env b).map (.cond true c a)
+    match extendRoots g env sub a with
+    | .none => (extendRoots g env sub b).map (.cond true c a)
     | .found env1 a' ts1 =>
-      match extendRoots g env1 b with
-      | .unsure => .unsure
+      match extendRoots g env1 sub b with
       | .none => .found env1 (.cond true c a' b) ts1
       | .found env2 b' ts2 => .found env2 (.cond true c a' b') (ts1 ++ ts2)
-  | .deref (.dynCastRef d c (.addr e)) => (extendRoots g env e).map fun x => .deref (.dynCastRef d c (.addr x))
-  | .deref (.downcast _ _ (.addr e)) =>
-    match extendRoots g env e with
-    | .none => .none
-    | _ => .unsure
+  | .deref (.dynCastRef d c (.addr e)) => (extendRoots g env sub e).map fun x => .deref (.dynCastRef d c (.addr x))
+  | .deref (.downcastRef d n (.addr e)) => (extendRoots g env sub e).map fun x => .deref (.downcastRef d n (.addr x))
   | _ => .none
 
 /-- Whether a reference bound to the glvalue `e` binds a temporary of [class.temporary]/6's list or a subobject of
-one (a "temporary expression" of [stmt.return]/6, [class.base.init]/8, /13, MODEL.md 14 [I]): `some true` if it does,
-`none` where the typed tree does not tell (`Extended.unsure`). -/
-def boundTemp (e : TExpr) : Option Bool :=
-  match extendRoots false {} e with
-  | .none => some false
-  | .unsure => none
-  | .found .. => some true
+one (a "temporary expression" of [stmt.return]/6, [class.base.init]/8, /13, MODEL.md 14 [I]). Before S44 `none`
+where the typed tree did not tell (a static_cast to a reference to a derived class). -/
+def boundTemp (e : TExpr) : Bool :=
+  match extendRoots false {} .keep e with
+  | .none => false
+  | .found .. => true
 
 /-- [dcl.init.ref]/5.3: a class prvalue a reference to const binds, its type considered `cv1 T4`: the temporary it
 materializes, also where it is converted to a base class first, is a const object (before S43 only when of the
@@ -3104,7 +3118,10 @@ def refPrvalue (c : Bool) (r : R) : R :=
 /-- How a reference is being initialized, for the lifetime of a temporary it binds to. -/
 inductive RefUse where
   | variable | argument | returned
-  /-- A reference member in aggregate initialization. -/
+  /-- A reference member in aggregate initialization: a temporary it binds is materialized as for `cast` (a
+  full-expression's, a const object), and the owner of the aggregate object decides its lifetime (S44,
+  `extendObject`): the variable or the temporary a reference extends that the aggregate is, recursively, or the
+  full-expression. -/
   | member
   /-- A reference member by a mem-initializer ([class.base.init]/8). -/
   | memInit
@@ -3130,33 +3147,27 @@ def bindRefOf (conv : Ty → R → Except Err TExpr) (env : Env) (c : Bool) (t :
   -- reference to non-const does not bind to one ([class.bit]/3), and one to const binds to a
   -- temporary holding its value
   let compatible := Overload.qualConv (.ptr r.const r.ty) (.ptr c t) && r.bit.isNone
-  -- [stmt.return]/6: a returned reference, or a constituent reference of a returned object
-  -- ([intro.object]/12), bound to a temporary
+  -- [stmt.return]/6: a returned reference bound to a temporary (a constituent reference of a returned object: the
+  -- return statement's `bindsTemp`, S44); [class.base.init]/8: a reference member by a mem-initializer
   let temporary : Except Err (TExpr × Option TExpr) :=
-    if use == .returned || (use == .member && env.inReturn) then
-      err env "a return statement binds a reference to a temporary"
-    else if use == .memInit then err env "a mem-initializer binds a reference member to a temporary"   -- [class.base.init]/8
-    else err env "binding a reference member to a temporary is not in the reference yet"
+    if use == .returned then err env "a return statement binds a reference to a temporary"
+    else err env "a mem-initializer binds a reference member to a temporary"
+  let ownRule := use == .returned || use == .memInit
   if r.cat == .lvalue && compatible then
     -- a cast's lvalue that designates a temporary (S43) binds it as an xvalue of it would
-    if use == .returned || use == .member || use == .memInit then
-      match boundTemp r.e with
-      | some false => pure (.addr r.e, none)
-      | some true => temporary
-      | none => err env "binding a reference to a temporary through a cast to a derived class is not in the reference yet"
-    else pure (.addr r.e, none)
+    if ownRule && boundTemp r.e then temporary else pure (.addr r.e, none)
   else if !c then err env "a reference to a non-const type cannot bind to this expression"
   -- [dcl.init.ref]/5.3: an xvalue binds directly; it designates a subobject of a temporary
   else if r.cat == .xvalue && compatible then
-    if use == .returned || use == .member || use == .memInit then temporary else pure (.addr r.e, none)
+    if ownRule then temporary else pure (.addr r.e, none)
   else do
     -- the expression is converted to a prvalue of the referenced type, which is materialized
     let v ← conv t r
     match use with
     | .variable => do env.dtorCheck t; pure (.intLit .int 0, some v)
     -- [dcl.init.ref]/5: the prvalue's type considered `cv1 T4`, a reference to const's: a const object
-    | .argument | .cast => do env.dtorCheck t; pure (.addr (.constObj (.temp t v)), none)
-    | .returned | .member | .memInit => temporary
+    | .argument | .cast | .member => do env.dtorCheck t; pure (.addr (.constObj (.temp t v)), none)
+    | .returned | .memInit => temporary
 
 /-- Initialization of a reference to `c t` by an expression ([dcl.init.ref]/5), converting a prvalue for a temporary
 with `conv` (`bindRefOf` on `refOperand`). Returns the pointer to the referent and, when the reference binds to a
@@ -3166,6 +3177,80 @@ def bindRefWith (conv : Ty → R → Except Err TExpr) (env : Env) (c : Bool) (t
   bindRefOf conv env c t (← refOperand env c t r0) use
 
 
+
+/-- The temporaries a declaration extends (`extendRoots`, `extendInits`): a const object if the reference binding
+it is to const ([dcl.init.ref]/5's `cv1 T4`) or it is a const class prvalue's, and its type for constant
+evaluation. -/
+def Env.addExtended (env : Env) (ts : List (TempId × Ty × TExpr × Bool)) : Env :=
+  ts.foldl (fun (e : Env) (tmp, tt, _, tc) =>
+    let e := e.markConst (.temp tmp) tc
+    { e with consts := { e.consts with types := (.temp tmp, tt) :: e.consts.types } }) env
+
+/-- One initialization `(p, e)` of `extendInits` for the object of type `ty`, `obj` the walk of a subobject's value
+(`extendObject` with less fuel): the address of a reference member's glvalue (`extendRoots`, its temporaries' values
+walked by `obj`), or the value of another subobject (`obj`). -/
+def extendStep (g : Bool) (ty : Ty) (obj : ExtendSub)
+    (acc : Env × List (List Nat × TExpr) × List (TempId × Ty × TExpr × Bool)) (pe : List Nat × TExpr) :
+    Env × List (List Nat × TExpr) × List (TempId × Ty × TExpr × Bool) :=
+  let (env, out, ts) := acc
+  let (p, e) := pe
+  match env.layouts.typeAt ty p, e with
+  | .ref .., .addr gl =>
+    match extendRoots g env obj gl with
+    | .found env gl' ts' => (env, out ++ [(p, .addr gl')], ts ++ ts')
+    | .none => (env, out ++ [(p, e)], ts)
+  | sty, _ =>
+    let (env, e', ts') := obj env sty e
+    (env, out ++ [(p, e')], ts ++ ts')
+
+mutual
+/-- [class.temporary]/6 for the object of type `ty` that the initializations `inits` initialize (paths from it; S44):
+"the temporary object to which the reference is bound ... persists for the lifetime of the reference", so a
+reference member of the object, or of a subobject the initializations reach, persists with the object, and the
+temporaries it binds (`RefUse.member`: `addr` of a glvalue `extendRoots` finds them in) with it, each replaced by
+`TExpr.extend` with an ID of its own (static storage duration if `g`), and recursively those of their own reference
+members (the note: "lifetime extension applies recursively to such a member's initializer"). Only the object's own
+reference members: the walk enters the class prvalues that initialize a subobject in place (`extendObject`), never a
+constructor's arguments, a default member initializer's full-expression (`inThis`) or another expression. -/
+def extendInits (fuel : Nat) (g : Bool) (env : Env) (ty : Ty) (inits : List (List Nat × TExpr)) :
+    Env × List (List Nat × TExpr) × List (TempId × Ty × TExpr × Bool) :=
+  match fuel with
+  | 0 => (env, inits, [])
+  | fuel + 1 =>
+    inits.foldl (extendStep g ty fun env t v => extendObject fuel g env t v) (env, [], [])
+/-- `extendInits` for the value or initialization `v` of an object of type `ty`: a class prvalue initialized by
+aggregate or value initialization (`build`, its initializations), either operand of a prvalue conditional
+expression and the right operand of a comma, which initialize the object in place ([expr.cond]/7, [expr.comma]/1,
+[dcl.init.general]/16.6.1); anything else unchanged. -/
+def extendObject (fuel : Nat) (g : Bool) (env : Env) (ty : Ty) (v : TExpr) :
+    Env × TExpr × List (TempId × Ty × TExpr × Bool) :=
+  match fuel with
+  | 0 => (env, v, [])
+  | fuel + 1 =>
+    match v with
+    | .build t inits =>
+      let (env, inits, ts) := extendInits fuel g env t inits
+      (env, .build t inits, ts)
+    | .cond false c a b =>
+      let (env, a, ts1) := extendObject fuel g env ty a
+      let (env, b, ts2) := extendObject fuel g env ty b
+      (env, .cond false c a b, ts1 ++ ts2)
+    | .comma a b =>
+      let (env, b, ts) := extendObject fuel g env ty b
+      (env, .comma a b, ts)
+    | _ => (env, v, [])
+end
+
+/-- Whether the initializations `inits` of an object of type `ty` bind a reference member of it to a temporary
+expression (`extendInits` finds one): a constituent reference of a returned object ([stmt.return]/6), a reference
+member bound in a mem-initializer or from a default member initializer ([class.base.init]/8, /13), and the owners
+whose lifetime the subset does not give such a temporary (a parameter, the exception object; S44). -/
+def initsBindTemp (env : Env) (ty : Ty) (inits : List (List Nat × TExpr)) : Bool :=
+  !(extendInits 1000 false env ty inits).2.2.isEmpty
+
+/-- `initsBindTemp` for the value or initialization `v` of an object of type `ty`. -/
+def bindsTemp (env : Env) (ty : Ty) (v : TExpr) : Bool :=
+  !(extendObject 1000 false env ty v).2.2.isEmpty
 
 /-- The constructor of class `ci` that overload resolution selects (`chooseCtor`), which must be
 usable ([over.match.general]/4), and its arguments, converted by `conv`. Without a viable
@@ -3203,11 +3288,19 @@ def ctorInits (env : Env) (ci : ClassInfo) (c : CtorInfo) (vs : List TExpr) (pat
     | [v] => pure [(path, .load (.classT ci.id) (.deref v))]
     | _ => err env "internal: an inline constructor with arguments"
 
+/-- The initialization `v` of a parameter of type `pt` ([expr.call]/7): a parameter whose reference member, or one of
+a subobject of it, its initialization binds to a temporary (`bindsTemp`) stops (S44, MODEL.md 14 [I]): by
+[class.temporary]/6 the temporary persists for the parameter's lifetime, which ends when the function exits or at
+the end of the full-expression, as the policy decides after semantic analysis (`paramAtEnd`). -/
+def Env.paramValue (env : Env) (pt : Ty) (v : TExpr) : Except Err TExpr :=
+  if bindsTemp env pt v then err env "a reference member of a parameter bound to a temporary is not in the reference yet"
+  else pure v
+
 /-- The argument `r` for a parameter of type `pt`, by standard conversions only. -/
 def argStd (env : Env) (pt : Ty) (r : R) : Except Err TExpr :=
   match pt with
   | .ref c t => do pure (← bindRefWith (convertStd env) env c t r .argument).1
-  | _ => convertStd env pt r
+  | _ => do env.paramValue pt (← convertStd env pt r)
 
 /-- Implicit conversion of an expression to a type, as in copy-initialization
 ([dcl.init.general]/16, [conv]): for a class from another type, by a converting constructor
@@ -3265,7 +3358,7 @@ def dynCastRef (env : Env) (tc : Bool) (tt : Ty) (r : R) : Except Err R :=
 def argConv (env : Env) (pt : Ty) (r : R) : Except Err TExpr :=
   match pt with
   | .ref c t => do pure (← bindRef env c t r .argument).1
-  | _ => convertTo env pt r
+  | _ => do env.paramValue pt (← convertTo env pt r)
 
 /-- Direct-initialization from one expression ([dcl.init.general]/16): for a class, the
 constructors, explicit ones included ([over.match.ctor]/1). -/
@@ -3358,7 +3451,7 @@ def Arg.ofR (env : Env) (r : R) : Arg :=
       | _ => icsValue env pt r
     conv := fun pt rv => match pt with
       | .ref c t => do pure (← bindRef env (c || rv) t r .argument).1
-      | _ => convertTo env pt r }
+      | _ => do env.paramValue pt (← convertTo env pt r) }
 
 /-- [expr.ref]/9, [namespace.udecl]/15: the message for a function a using-declarator named whose class is
 an ambiguous base class of the class it is named in. -/
@@ -3726,7 +3819,7 @@ def staticCast (env : Env) (kind : CastKind) (c : Bool) (to : Ty) (r : R) : Exce
       else do
         let n ← env.basePath d b
         if !anyAcc && !env.baseOk b d then err env "the base class is inaccessible here"
-        else pure { e := .deref (.downcast d n (.addr r.e)), ty := t, cat := .lvalue, const := c }
+        else pure { e := .deref (.downcastRef d n (.addr r.e)), ty := t, cat := .lvalue, const := c }
     | _, _, _ => do
       -- [expr.static.cast]/4: as `T t(E)`, for a reference bound directly to an lvalue of the
       -- type or of a class derived from it
@@ -4131,14 +4224,18 @@ end
 
 /-- The temporaries a reference extends (`TExpr.extend`: ID, type, value or initialization) that the constant
 glvalue `e` designates or goes through, by the choices of `constPath`: a glvalue conditional's operand its constant
-condition selects (none if it is not constant), a comma's right operand; an unevaluated operand's do not exist. -/
+condition selects (none if it is not constant), a comma's right operand; an unevaluated operand's do not exist. In a
+value (an extended temporary's, or the initializations of a variable: `build`, `addr` of a reference member's
+glvalue), those its reference members extend (S44). -/
 def reachedExtends (t : Target) (L : Layouts) (consts : Consts) : Nat → TExpr → List (TempId × Ty × TExpr)
   | 0, _ => []
   | fuel + 1, e =>
     match e with
-    | .extend tmp _ ty v => [(tmp, ty, v)]
+    -- and those its value reaches: its reference members' (S44, [class.temporary]/6's second note)
+    | .extend tmp _ ty v => (tmp, ty, v) :: reachedExtends t L consts fuel v
+    | .build _ inits => inits.flatMap fun (_, x) => reachedExtends t L consts fuel x
     | .addr x | .member _ _ x | .base _ _ x | .deref (.index _ _ (.decay x) _) | .memAccess _ x _ | .comma _ x
-    | .deref (.dynCastRef _ _ (.addr x)) => reachedExtends t L consts fuel x
+    | .deref (.dynCastRef _ _ (.addr x)) | .deref (.downcastRef _ _ (.addr x)) => reachedExtends t L consts fuel x
     | .cond true c a b =>
       match constEval t L consts c with
       | some x => reachedExtends t L consts fuel (if x != 0 then a else b)
@@ -4693,6 +4790,11 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
       | _ => pure ()
       -- /2: the exception object is copy-initialized from the operand
       let init ← convertTo env ety r
+      -- [class.temporary]/6: a temporary a reference member of the exception object binds persists for the exception
+      -- object's lifetime; the subset does not give it one (S44, MODEL.md 14 [I]; Clang and GCC destroy it at the end
+      -- of the full-expression)
+      if bindsTemp env ety init then
+        return ← err env "a reference member of the exception object bound to a temporary is not in the reference yet"
       pure { e := .throwE ety init, ty := .basic .void, cat := .prvalue }
     -- [expr.typeid]/6, /7: the type-id's type, a reference's referenced type, cv-unqualified
     | .typeidType ty => do
@@ -5510,9 +5612,9 @@ def elabArg (fuel : Nat) (env : Env) (pt : Ty) (a : Expr) : Except Err TExpr :=
       else do
         env.dtorCheck t
         pure (.addr (.constObj (.temp t (← listValue fuel env t cs false))))
-    | .braced cs, _ => listValue fuel env pt cs false
+    | .braced cs, _ => do env.paramValue pt (← listValue fuel env pt cs false)
     | _, .ref c t => do pure (← bindRef env c t (← elabExpr fuel env a) .argument).1
-    | _, _ => do convertTo env pt (← elabExpr fuel env a)
+    | _, _ => do env.paramValue pt (← convertTo env pt (← elabExpr fuel env a))
 
 /-- [over.ics.list]: the implicit conversion sequence of the braced-init-list `cs` to a parameter of
 type `pt` (`rv`: an rvalue reference to `pt`'s referenced type). Whether a list can initialize an
@@ -5643,13 +5745,35 @@ def initElided (fuel : Nat) (env : Env) (ty : Ty) (path : List Nat) (cs : List I
       | .list sub, none => do pure (← initBraced fuel env ty path sub, rest)
       | _, none => initElems fuel env et n path 0 cs
     | .ref c t, cl :: rest => do
-      -- a reference member is bound by one expression ([dcl.init.ref], [dcl.init.list]/3.9)
-      let e ← (match cl with
-        | .expr e => pure e
-        | .list [.expr e] => pure e
-        | _ => err env "a reference is initialized from one expression" : Except Err Expr)
-      let (p, _) ← bindRef env c t (← elabExpr fuel env e) .member
-      pure ([(path, p)], rest)
+      -- a reference member is copy-initialized from an expression ([dcl.init.ref]/5, `RefUse.member`: a temporary
+      -- it binds is the full-expression's until the owner of the aggregate extends it, `extendInits`; S44), without
+      -- a narrowing conversion to the temporary's type (a braced list, [dcl.init.list]/3.4's example `S2 s22 { 1.0,
+      -- 2, 3 }`); from a braced-init-list by [dcl.init.list]/3.9 (one element of a type the referenced type is
+      -- reference-related to) or /3.10 (a prvalue of the referenced type copy-list-initialized, to which it is
+      -- bound; before S44 always from the one element, and `{}` called ill-formed, a bug)
+      let one (r : R) : Except Err Inits := do
+        let (p, _) ← bindRef env c t r .member
+        match p with
+        | .addr (.constObj (.temp ..)) =>
+          if narrowing env t r then do env.constImpl (rvalue r).e; err env "narrowing conversion in a braced initializer"
+          else pure [(path, p)]
+        | _ => pure [(path, p)]
+      let listRef (cs : List Init) : Except Err Inits :=
+        if !c then err env "a reference to a non-const type cannot bind to a temporary"
+        else match t, cs with
+          | .classT _, _ => do
+            env.dtorCheck t
+            pure [(path, .addr (.constObj (.temp t (← listValue fuel env t cs false))))]
+          | _, [] => pure [(path, .addr (.constObj (.temp t (zeroValue env t))))]
+          | _, [.expr e] => do one (← elabExpr fuel env e)
+          | _, _ => err env "a reference is initialized from one expression"
+      match cl with
+      | .expr e => do pure (← one (← elabExpr fuel env e), rest)
+      | .list [.expr e] => do
+        let r ← elabExpr fuel env e
+        if env.refRelated t r.ty then pure (← one r, rest) else pure (← listRef [.expr e], rest)
+      | .list cs => do pure (← listRef cs, rest)
+      | .desig .. => err env "a designated initializer is not allowed here"
     | .classT id, c :: rest =>
       match env.cls? id, c with
       | none, _ => err env "the class is incomplete here"
@@ -6574,9 +6698,12 @@ def elabVar (env : Env) (d : VarDecl) (global : Bool) (key : VarKey) :
     -- initializer's order and within its full-expression (before S43 declared first, a full-expression of its own:
     -- the destruction of the initializer's other temporaries came before what is evaluated after the temporary,
     -- a bug), and those temporaries, whether const objects
+    -- (S44: and the temporaries its reference members bind, recursively, `extendObject`)
+    let sub : ExtendSub := fun env tt v => extendObject 1000 global env tt v
     let fresh (env : Env) (tt : Ty) (v : TExpr) : Env × TExpr × List (TempId × Ty × TExpr × Bool) :=
       let (env, tmp) := env.newTemp
-      (env, .extend tmp global tt v, [(tmp, tt, v, true)])
+      let (env, v, ts) := sub env tt v
+      (env, .extend tmp global tt v, (tmp, tt, v, true) :: ts)
     let bind (r0 : R) (list : Bool) : Except Err (Env × TExpr × List (TempId × Ty × TExpr × Bool)) := do
       -- [dcl.init.ref]/5: to the base class subobject, of a temporary materialized from a prvalue
       let r0 := refPrvalue c r0
@@ -6587,9 +6714,8 @@ def elabVar (env : Env) (d : VarDecl) (global : Bool) (key : VarKey) :
         -- [dcl.init.ref]/5.3, /5.4: a temporary of the referenced type, `cv1 T4`
         else let (env'', x, ts) := fresh env' t v; pure (env'', .addr x, ts)
       | (p, none) =>
-        match extendRoots global env' r.e with
+        match extendRoots global env' sub r.e with
         | .found env'' e ts => pure (env'', .addr e, ts)
-        | .unsure => err env "extending the lifetime of a temporary through a cast to a derived class is not in the reference yet"
         | .none =>
           if r.cat != .xvalue then pure (env', p, [])
           else err env "extending the lifetime of this temporary is not in the reference yet"
@@ -6629,9 +6755,7 @@ def elabVar (env : Env) (d : VarDecl) (global : Bool) (key : VarKey) :
     let (env', p, ts) := bound
     -- [dcl.init.ref]/5: a temporary the reference to const binds, of type `cv1 T4`, or the temporary of a const
     -- class prvalue of which it binds a subobject: a const object
-    let env' := ts.foldl (fun (e : Env) (tmp, tt, _, tc) =>
-      let e := e.markConst (.temp tmp) tc
-      { e with consts := { e.consts with types := (.temp tmp, tt) :: e.consts.types } }) env'
+    let env' := env'.addExtended ts
     let inits := [([], p)]
     -- [dcl.constexpr]/6: the temporaries a constexpr reference is bound to are part of its constant initialization
     let env' ← if d.constexpr then env.constexprVar env' d.name id ty global inits
@@ -6646,6 +6770,10 @@ def elabVar (env : Env) (d : VarDecl) (global : Bool) (key : VarKey) :
   | some i => do
     let ienv := { env' with incomplete := if d.unknownBound then some id else none }
     let (zero, inits) ← if d.paren then parenInit ienv ty i else initFor ienv ty i d.direct
+    -- [class.temporary]/6: the temporaries its reference members, and those of its subobjects, bind persist with it
+    -- (S44, `extendInits`; before, a stop), owned by its declaration as a reference's are
+    let (env', inits, ts) := extendInits 1000 global env' ty inits
+    let env' := env'.addExtended ts
     -- a const integer variable or array with constant initializers is usable in constant
     -- expressions ([expr.const])
     let vals := inits.filterMap fun (p, e) => (constEval env'.target env'.layouts env'.consts e).map (p, ·)
@@ -8154,7 +8282,7 @@ def elabDmis (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
         let cenv := env.inClass d.id
         let denv := { env with point := m.initPoint, this? := some (d.id, false),
                                access := cenv.access, level := env.level + 1, line := m.line,
-                               inReturn := false, unevaluated := false, incomplete := none }
+                               unevaluated := false, incomplete := none }
         let inits ← match m.ty with
           | .ref c t => do
             let e ← (match i with
@@ -8167,15 +8295,14 @@ def elabDmis (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
             match ← bindRef denv c t r .variable with
             | (p, none) =>
               -- through a cast's lvalue that designates a temporary too (S43, `boundTemp`)
-              if r.cat == .xvalue then pure none
-              else match boundTemp r.e with
-                | some false => pure (some [([], p)])
-                | some true => pure none
-                | none => err denv "binding a reference to a temporary through a cast to a derived class is not in the reference yet"
+              if r.cat == .xvalue || boundTemp r.e then pure none else pure (some [([], p)])
             | (_, some _) => pure none
           | t => do
             let (zero, inits) ← initFor denv t i m.direct
-            pure (some (if zero then ([], TExpr.zero t) :: inits else inits))
+            -- [class.base.init]/13 for a reference member of the member, or of a subobject of it, that its
+            -- initialization binds to a temporary expression (S44, `initsBindTemp`; MODEL.md 14 [I])
+            if initsBindTemp denv t inits then pure none
+            else pure (some (if zero then ([], TExpr.zero t) :: inits else inits))
         let ci' := { ci with members := ci.members.zipIdx.map fun (mi, j) =>
           if j == k then { mi with dmi := some (inits.getD []), dmiTemp := inits.isNone } else mi }
         go { env with classes := env.classes.map fun c => if c.id == d.id then ci' else c } (k + 1) rest
@@ -8213,6 +8340,11 @@ def memberInit (env : Env) (path : List Nat) (ty : Ty) (args : List Init) (paren
     match wholeInit path inits with
     | some _ => inits
     | none => (path, .zero ty) :: inits
+  -- [class.base.init]/8 for a reference member of the subobject, or of a subobject of it, that its initialization
+  -- binds to a temporary expression (S44, `initsBindTemp`; MODEL.md 14 [I])
+  let own (is : Inits) : Except Err Inits :=
+    let rel := is.filterMap fun (q, e) => if q.take path.length == path then some (q.drop path.length, e) else none
+    if initsBindTemp env ty rel then err env "a mem-initializer binds a reference member to a temporary" else pure is
   match ty with
   | .ref c t =>
     match args with
@@ -8226,7 +8358,7 @@ def memberInit (env : Env) (path : List Nat) (ty : Ty) (args : List Init) (paren
     | some ci =>
       -- a base class subobject (`sub`) of a class with a virtual base class is initialized as one
       let asSub (is : Inits) : Inits := if sub then asBaseInits ci path is else is
-      if !paren then do pure (asSub (zeroed (← initBraced 1000000 env ty path args true)))
+      if !paren then do pure (asSub (zeroed (← own (← initBraced 1000000 env ty path args true))))
       else match args with
         | [] =>
           -- [dcl.init.general]/9: value-initialization
@@ -8234,9 +8366,9 @@ def memberInit (env : Env) (path : List Nat) (ty : Ty) (args : List Init) (paren
           else do pure (asSub (zeroed (← dmiInits env 1000 ty path false sub)))
         | _ => do
           let (zero, inits) ← parenInit env ty (.list args)
-          pure (asSub ((if zero then [(path, .zero ty)] else []) ++ inits.map fun (q, e) => (path ++ q, e)))
+          pure (asSub ((if zero then [(path, .zero ty)] else []) ++ (← own (inits.map fun (q, e) => (path ++ q, e)))))
   | .array .. =>
-    if !paren then do pure ((path, .zero ty) :: (← initBraced 1000000 env ty path args true))
+    if !paren then do pure ((path, .zero ty) :: (← own (← initBraced 1000000 env ty path args true)))
     else if args.isEmpty then pure [(path, .zero ty)]
     else err env "a parenthesized aggregate initialization is not in the reference yet"
   | _ =>
@@ -8551,18 +8683,22 @@ def elabStmt (fuel : Nat) (env : Env) : Stmt → Except Err (Env × TStmt)
         -- [stmt.return]/3: the destructor of the result object is potentially invoked
         env.dtorCheck rt
         -- [stmt.return]/2: copy-list-initialization of the returned object
-        let v ← listValue 1000000 { env with inReturn := true } rt cs false
-        pure (env, .ret line (some v))
+        let v ← listValue 1000000 env rt cs false
+        -- [stmt.return]/6: a constituent reference of the returned object bound to a temporary expression (S44:
+        -- by the walk of its own reference members, `bindsTemp`; before, any reference member bound to a temporary
+        -- in the operand, a bug)
+        if bindsTemp env rt v then err env "a return statement binds a reference to a temporary"
+        else pure (env, .ret line (some v))
       | some e, .ref c t => do
         let r ← elabExpr 100000 env e
         let (p, _) ← bindRef env c t r .returned
         pure (env, .ret line (some p))
       | some e, rt => do
-        let isList := match e with | .braceCast .. => true | _ => false
-        let r ← elabExpr 100000 { env with inReturn := isList } e
+        let r ← elabExpr 100000 env e
         env.dtorCheck rt                                      -- [stmt.return]/3
         let v ← convertTo env rt r
-        pure (env, .ret line (some v))
+        if bindsTemp env rt v then err env "a return statement binds a reference to a temporary"   -- [stmt.return]/6
+        else pure (env, .ret line (some v))
     | .brk line =>
       -- [stmt.break]/1: in an iteration statement or a switch
       if env.breakable == 0 then err { env with line := line } "'break' outside a loop or switch"
@@ -8750,7 +8886,7 @@ def elabMethod (fuel : Nat) (env : Env) (cls : ClassId) (m : MethodDef) (body : 
                            -- [expr.prim.this]/4: in a constructor or destructor, `this` points to
                            -- non-const ([class.dtor]/5)
                            this? := if m.static then none else some (cls, m.const && !m.ctor && !m.dtor),
-                           access := cenv.access, level := env.level + 1, inReturn := false,
+                           access := cenv.access, level := env.level + 1,
                            unevaluated := false, incomplete := none, fnHere := some key }
     let (fenv, ps) ← bindParams fenv (some key) 0 [] m.params
     let (vinits, inits, delegates) ← if m.ctor then ctorInitsOf fenv ci m.memInits else pure ([], [], false)

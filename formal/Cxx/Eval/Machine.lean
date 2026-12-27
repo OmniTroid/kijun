@@ -1769,6 +1769,9 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
         if path.length < n.length || path.drop pre.length != n || L.typeAt a.ty pre != .classT cls then bad
         else pure (.ptr (ptrTo L a.ty ai pre))
       | _, _, _ => bad
+    -- [expr.static.cast]/2: a static_cast to a reference to a derived class, on the operand's address, evaluated as the
+    -- pointer's downcast (S44: a node of its own for [class.temporary]/6)
+    | .downcastRef cls n e => evalR fuel c (.downcast cls n e)
     | .intConv to a => do
       let v ← asInt (← evalR fuel c a)
       pure (.int (convertInt t to v))
@@ -2439,10 +2442,18 @@ def exec (fuel : Nat) (c : Ctx) (s : TStmt) : M Flow :=
           modify fun s => { s with staticBusy := id :: s.staticBusy }
           -- its dynamic initialization, in the context of its declaration ([basic.start.static]/2:
           -- a constant-initialized one was initialized at the program's start)
+          -- [class.temporary]/6: the temporaries its initialization extends (S44: its reference members'), recorded
+          -- with it and destroyed just after it at termination ([class.temporary]/11, [basic.start.term]/4)
+          let outer := (← get).extended
+          modify fun s => { s with extended := [] }
           if !g.constant then
             match ← attempt (fullExprD fuel c (initObject fuel c a g.inits)) with
             | .ok _ => markConst c.prog id a
             | .error x => do
+              -- the temporaries it extended are destroyed, the variable not being constructed ([except.ctor]/2)
+              let ext := (← get).extended
+              modify fun s => { s with extended := outer }
+              if unwinds c.depth x then destroyAll fuel c ext
               if unwinds c.depth x then do
                 -- [stmt.dcl]/3: an initialization that exits via an exception is not complete, and is
                 -- tried again the next time control enters the declaration: the object has not begun its
@@ -2452,8 +2463,9 @@ def exec (fuel : Nat) (c : Ctx) (s : TStmt) : M Flow :=
               throw x
           -- [I] it is constructed, for the order of destruction ([basic.start.term]/4), when its
           -- initialization completes, or for a constant-initialized one as if dynamically initialized
+          let ext := ((← get).extendedBy.lookup id).getD (← get).extended
           modify fun s => { s with staticBusy := s.staticBusy.erase id, staticDone := id :: s.staticDone,
-                                   constructed := a :: s.constructed }
+                                   constructed := a :: ext ++ s.constructed, extended := outer }
           pure .normal
         | _, _ => stop (.internal "a block variable with static storage duration without its object")
     | .caseL _ inner | .defaultL inner => exec fuel c inner       -- [stmt.switch]/6

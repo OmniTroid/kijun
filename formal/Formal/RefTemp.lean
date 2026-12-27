@@ -46,11 +46,11 @@ def oldRootTempConst : TExpr → Bool
 
 theorem extendRoots_old (g : Bool) (env : Env) (e : TExpr) (ty : Ty) (v : TExpr) (w : TExpr → TExpr)
     (h : oldRootTemp e = some (ty, v, w)) :
-    extendRoots g env e = .found env.newTemp.1 (w (.extend env.newTemp.2 g ty v))
+    extendRoots g env .keep e = .found env.newTemp.1 (w (.extend env.newTemp.2 g ty v))
       [(env.newTemp.2, ty, v, oldRootTempConst e)] := by
   fun_induction oldRootTemp e generalizing w with
-  | case1 t x => simp at h; obtain ⟨rfl, rfl, rfl⟩ := h; simp [extendRoots, oldRootTempConst]
-  | case2 t x => simp at h; obtain ⟨rfl, rfl, rfl⟩ := h; simp [extendRoots, oldRootTempConst]
+  | case1 t x => simp at h; obtain ⟨rfl, rfl, rfl⟩ := h; simp [extendRoots, oldRootTempConst, ExtendSub.keep]
+  | case2 t x => simp at h; obtain ⟨rfl, rfl, rfl⟩ := h; simp [extendRoots, oldRootTempConst, ExtendSub.keep]
   | case3 c k x ih =>
     simp only [Option.map_eq_some_iff] at h
     obtain ⟨⟨t, v', w'⟩, h1, h2⟩ := h
@@ -69,18 +69,18 @@ theorem extendRoots_old (g : Bool) (env : Env) (e : TExpr) (ty : Ty) (v : TExpr)
   | case6 => simp at h
 
 theorem extendRoots_comma (g : Bool) (env : Env) (a b : TExpr) :
-    extendRoots g env (.comma a b) = (extendRoots g env b).map (.comma a) := by
+    extendRoots g env .keep (.comma a b) = (extendRoots g env .keep b).map (.comma a) := by
   simp [extendRoots]
 
-theorem extendRoots_cond_left (g : Bool) (env : Env) (c a b : TExpr) (ha : extendRoots g env a = .none) :
-    extendRoots g env (.cond true c a b) = (extendRoots g env b).map (.cond true c a) := by
+theorem extendRoots_cond_left (g : Bool) (env : Env) (c a b : TExpr) (ha : extendRoots g env .keep a = .none) :
+    extendRoots g env .keep (.cond true c a b) = (extendRoots g env .keep b).map (.cond true c a) := by
   simp [extendRoots, ha]
 
-theorem boundTemp_var (o : Obj) (g : Bool) : boundTemp (.var o g) = some false := by
+theorem boundTemp_var (o : Obj) (g : Bool) : boundTemp (.var o g) = false := by
   simp [boundTemp, extendRoots]
 
 theorem boundTemp_old (e : TExpr) (ty : Ty) (v : TExpr) (w : TExpr → TExpr) (h : oldRootTemp e = some (ty, v, w)) :
-    boundTemp e = some true := by
+    boundTemp e = true := by
   simp [boundTemp, extendRoots_old false {} e ty v w h]
 
 theorem condGlvalue_lvalue (cls : Bool) (ra rb : R) (ha : ra.cat = .lvalue) (hb : rb.cat = .lvalue) :

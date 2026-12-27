@@ -670,6 +670,10 @@ enum class TK : u8 {
   // to `cls`: to the object of which it points to the base class subobject at that path
   // ([expr.static.cast]/10).
   Downcast,
+  // static_cast of an lvalue of a base class to a reference to the derived class `cls`, on the operand's address `a`
+  // ([expr.static.cast]/2; TExpr.downcastRef): evaluated exactly as Downcast, a node of its own (S44) so that
+  // [class.temporary]/6's cast bullet can tell it from `*static_cast<D*>(&x)`, which extends nothing.
+  DowncastRef,
   // dynamic_cast of a pointer `a` to the polymorphic class `cls` to a pointer to class `vcls`, or to cv
   // void (`vcls` none), by the run-time check ([expr.dynamic.cast]/6 to /10; TExpr.dynCast): the null
   // pointer value to the null pointer value; otherwise, by the record of the dynamic type of the object
@@ -824,7 +828,7 @@ struct TExpr {
   u32 a, b, c;
   lookup::FunId fn;   // Call (of a function that is not a member, or a static member function),
                       // MCall, Ctor: the function called
-  lookup::ClassId cls{};   // Member, MemAccess, MCall, Ctor, Base, Upcast, Downcast: the class
+  lookup::ClassId cls{};   // Member, MemAccess, MCall, Ctor, Base, Upcast, Downcast, DowncastRef: the class
   u32 argsFrom, argsN;   // Call: in `args`; StrLit: code units in `units`
   Obj obj{};             // Var: the object named
   // MCall: 0 for a call that is not virtual, 1 for a virtual call through `(*this)`, 2 for one written
