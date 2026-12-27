@@ -535,7 +535,7 @@ def catalogue : List Entry := [
     switch := none
     clang := .lacks probed, gcc := .has probed, msvc := .unknown },
   { id := "meminit-reference-temporary", kind := .extension, rules := ["[class.base.init]/8"]
-    standard := "A temporary expression bound to a reference member in a mem-initializer is ill-formed; a static_cast's result designating the temporary it binds is one ([class.temporary]/6, probe 2)."
+    standard := "A temporary expression bound to a reference member in a mem-initializer is ill-formed; a static_cast's result designating the temporary it binds is one ([class.temporary]/6, probe 2); [I] so is a reference member of the aggregate a braced mem-initializer initializes (probe 3, MODEL.md 14, S44)."
     behavior := "GCC accepts it, with a warning only; the member dangles once the constructor returns."
     switch := none
     clang := .lacks probed, gcc := .has probed, msvc := .unknown },
@@ -960,7 +960,7 @@ def catalogue : List Entry := [
     switch := none
     clang := .has probed, gcc := .has probed, msvc := .unknown },
   { id := "constexpr-automatic-reference", kind := .missing, rules := ["[expr.const.init]/2", "[expr.const.init]/3", "[expr.const.init]/4", "[dcl.constexpr]/6"]
-    standard := "An object with automatic storage duration is constexpr-referenceable from a point in the same function (the smallest enclosing scopes that are not block scopes are one function parameter scope), so a constexpr variable at block scope with automatic storage duration may hold its address or refer to it: `constexpr int& ar = x;` ([dcl.constexpr]/6's example, probe 1), `constexpr int* p = &x;` (probe 2), and a constexpr reference bound to a temporary whose lifetime is extended to it (probe 3) are well-formed (P2686R5)."
+    standard := "An object with automatic storage duration is constexpr-referenceable from a point in the same function (the smallest enclosing scopes that are not block scopes are one function parameter scope), so a constexpr variable at block scope with automatic storage duration may hold its address or refer to it: `constexpr int& ar = x;` ([dcl.constexpr]/6's example, probe 1), `constexpr int* p = &x;` (probe 2), a constexpr reference bound to a temporary whose lifetime is extended to it (probe 3), and a constexpr aggregate whose reference member binds such a temporary (probe 4, S44) are well-formed (P2686R5)."
     behavior := "Clang and GCC reject them: the initializer is not a constant expression."
     switch := none
     clang := .has probed, gcc := .has probed, msvc := .unknown },
@@ -1025,7 +1025,7 @@ def catalogue : List Entry := [
     switch := none
     clang := .lacks probed, gcc := .has probed, msvc := .unknown },
   { id := "constexpr-reference-class-temporary", kind := .missing, rules := ["[expr.const.init]/8", "[expr.const.init]/9"]
-    standard := "A temporary object of const-qualified literal type whose lifetime is extended to that of a variable usable in constant expressions is potentially usable in constant expressions: the members of the class temporary a constexpr reference (probe 1) or a reference initialized by a constant expression (probe 2) binds to are read in constant expressions."
+    standard := "A temporary object of const-qualified literal type whose lifetime is extended to that of a variable usable in constant expressions is potentially usable in constant expressions: the members of the class temporary a constexpr reference (probe 1) or a reference initialized by a constant expression (probe 2) binds to are read in constant expressions; so are a class temporary a constexpr aggregate's reference member binds (probe 3) and the temporary a reference member of an extended aggregate temporary binds ([class.temporary]/6's second note, probe 4; S44)."
     behavior := "GCC 16 rejects the reads: the value of the temporary is not usable in a constant expression (it accepts a temporary of scalar type); Clang accepts them."
     switch := none
     clang := .lacks probed, gcc := .has probed, msvc := .unknown },
@@ -1059,6 +1059,51 @@ def catalogue : List Entry := [
     behavior := "Clang 21 and GCC 16 reject it (\"C-style cast from rvalue to reference type\", \"invalid cast of a prvalue expression\")."
     switch := none
     clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "meminit-aggregate-prvalue-reference-temporary", kind := .extension, rules := ["[class.base.init]/8", "[class.temporary]/6"]
+    standard := "[I] (MODEL.md 14, S44) A mem-initializer `t(T{M{1}})` whose aggregate prvalue initializes the member binds the member's reference member to a temporary expression: ill-formed."
+    behavior := "Clang and GCC accept it; the member dangles once the constructor's full-expression ends."
+    switch := none
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "dmi-aggregate-reference-temporary", kind := .extension, rules := ["[class.base.init]/13", "[class.temporary]/6", "[dcl.init.aggr]/6"]
+    standard := "[I] (MODEL.md 14, S44) A default member initializer `T t{M{1}};` binds the member's own reference member to a temporary expression, ill-formed where it is used (probe 1, default-initialization); and aggregate initialization uses the default member initializer of a reference member that binds a temporary (probe 2)."
+    behavior := "Clang and GCC accept both; the member dangles."
+    switch := none
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "return-reference-member-temporary-prvalue", kind := .extension, rules := ["[stmt.return]/6", "[intro.object]/12"]
+    standard := "A return statement whose operand, an aggregate prvalue (probe 1) or a prvalue conditional's operand (probe 2), binds a constituent reference of the returned object to a temporary expression is ill-formed (S44)."
+    behavior := "Clang and GCC accept it, without a diagnostic by default; the member dangles."
+    switch := none
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "aggregate-reference-member-destruction-order", kind := .nonconforming, rules := ["[class.temporary]/11", "[basic.start.term]/4"]
+    standard := "[I] (MODEL.md 14, S44) The temporary a block variable's reference member binds is created during the variable's initialization, and is destroyed after the variable, as for a variable with static storage duration ([basic.start.term]/4's example, where the elements of `a` are destroyed before the `BTemp` temporaries); /11's \"created\" is not defined for an object and the temporaries of its initialization (candidate Core issue)."
+    behavior := "GCC 16 destroys the temporary before the block variable's destructor runs; Clang destroys it after."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "aggregate-prvalue-lifetime-extension", kind := .nonconforming, rules := ["[class.temporary]/6", "[dcl.init.general]/16.6.1", "[dcl.init.aggr]/5"]
+    standard := "An aggregate prvalue that initializes a variable (`T t = T{M{1}};`, probe 1) or a member of one (`U u{T{M{1}}, 2};`, probe 2) initializes it in place, so the temporary its reference member binds persists for the variable's lifetime (S44)."
+    behavior := "Clang 21 destroys the temporary at the end of the full-expression and the member dangles; it extends it only when the member's initializer is a brace-enclosed list."
+    switch := none
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown },
+  { id := "aggregate-conditional-lifetime-extension", kind := .nonconforming, rules := ["[class.temporary]/6", "[expr.cond]/7", "[expr.comma]/1"]
+    standard := "The operand of a prvalue conditional that initializes a variable (probe 1), and an aggregate temporary a reference binds through a comma's right operand (probe 2, the second note), extend the temporary a reference member binds (S44)."
+    behavior := "GCC 16 destroys the temporary at the end of the full-expression; Clang extends it."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "aggregate-comma-prvalue-lifetime-extension", kind := .nonconforming, rules := ["[class.temporary]/6", "[expr.comma]/1", "[dcl.init.general]/16.6.1"]
+    standard := "The right operand of a prvalue comma expression that initializes a variable initializes it in place (`T t = (0, T{M{1}});`), so the temporary its reference member binds persists for the variable's lifetime (S44)."
+    behavior := "Clang and GCC destroy the temporary at the end of the full-expression; the member dangles."
+    switch := none
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "downcast-lifetime-extension", kind := .nonconforming, rules := ["[class.temporary]/6", "[expr.static.cast]/2"]
+    standard := "A static_cast to a reference to a derived class of a temporary expression refers to the temporary's complete object, which a reference bound to the result through a further derived-to-base conversion (probe 1) or a member access (probe 2) extends (S44)."
+    behavior := "GCC 16 destroys the temporary at the end of the full-expression; Clang extends it (both extend when the reference binds the cast's result directly)."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "pointer-downcast-lifetime-extension", kind := .nonconforming, rules := ["[class.temporary]/6", "[expr.static.cast]/10"]
+    standard := "`*static_cast<const D*>(&x)` of a temporary expression `x` is not one of the forms of [class.temporary]/6 (`*` and `&`), so the temporary is destroyed at the end of the full-expression (S44)."
+    behavior := "GCC 16 extends the temporary to the reference's lifetime; Clang destroys it."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
   { id := "cstyle-cast-reference-const-prvalue", kind := .missing, rules := ["[expr.cast]/4", "[expr.static.cast]/5", "[expr.const.cast]/4"]
     standard := "[I] By the letter of [expr.cast]/4, `(S&)CS{1}` for `typedef const S CS;` is a static_cast to `const S&` binding the prvalue's temporary followed by a const_cast, well-formed (CWG 2878, open, which has this form as `(B&)f()`; the reference stops, MODEL.md 14)."
     behavior := "Clang 21 rejects it (\"C-style cast from rvalue to reference type\"); GCC 16 accepts it."
