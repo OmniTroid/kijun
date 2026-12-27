@@ -3589,6 +3589,7 @@ struct Parser {
         ClassId id;
         if (!classFwd(name, id)) return false;
         r = mkStmt(SKind::ClassFwd, ln);
+        ast.stmts[r].e = id.v;  // the class it declares (Stmt.classFwd)
         return true;
       }
       if ((isIdent(pos + 1) && isPunct("::", pos + 2)) || (isPunct("::", pos + 1) && isIdent(pos + 2)))

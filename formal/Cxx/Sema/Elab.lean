@@ -649,6 +649,9 @@ structure EnumInfo where
   lo : Int
   hi : Int
   enumerators : List (String × Int)
+  /-- The class it is a member of ([class.mem.general]/3), for an unnamed member enumeration's
+  <unnamed-type-name> (`Env.unnamedIndex`). -/
+  outer : Option ClassId := none
 
 /-- A non-static data member ([class.mem.general]); `const` also when it is an array of
 const elements. -/
@@ -1038,6 +1041,9 @@ structure FunSig where
   `static` or belongs to a namespace with internal linkage. Every later declaration gives it the same
   ([dcl.stc]/6; MODEL.md 14 [I]). -/
   internal : Bool := false
+  /-- A declaration of it with internal linkage is in a linkage-specification of C language linkage, which
+  gives it none ([dcl.link]/5): its <encoding> differs between Clang and GCC (`Env.mangleCtx`). -/
+  cSpec : Bool := false
 
 /-- [dcl.link]/5: the language linkage a declaration in a linkage-specification (`inSpec`) gives a
 function: C language linkage only if its name has external linkage (`internal` false). -/
@@ -1051,6 +1057,23 @@ def FunSig.linkageOk (old : FunSig) (static : Bool) : Bool := !static || old.int
 other properties, its linkage among them, are the first declaration's ([dcl.stc]/6, its note). -/
 def FunSig.redeclared (old : FunSig) (defined : Bool) (defaults : List (Option TExpr)) (ids : List Nat) : FunSig :=
   { old with defined := defined, defaults := defaults, ids := ids }
+
+/-- What a function's body declares that has a name relative to the function (<local-name>, Itanium C++
+ABI 5.1.7; [class.local]/1, [stmt.dcl]/3): a class or an enumeration whose declaration inhabits one of
+its block scopes, or a block variable with static storage duration, by the event of its declaration. -/
+inductive LocalWhat where
+  | cls (c : ClassId)
+  | enm (e : EnumId)
+  | var (ev : Nat)
+  deriving DecidableEq, Repr
+
+/-- A local entity: the function whose body declares it, by its `FunId`, its name (empty for an unnamed
+class), and what it is. -/
+structure LocalEnt where
+  fn : Lookup.FunId
+  name : String
+  what : LocalWhat
+  deriving Repr
 
 structure Env where
   target : Target := {}
@@ -1126,6 +1149,12 @@ structure Env where
   access : List ClassId := []
   /-- Function nesting: 0 at namespace scope, one more in each function body. -/
   level : Nat := 0
+  /-- The function whose body is being analyzed, by its `FunId` (MODEL.md 3): the innermost one, a
+  member function of a local class's body included. -/
+  fnHere : Option Lookup.FunId := none
+  /-- The local entities analyzed so far, in the order of their declarations (`LocalEnt`): for the
+  <local-name> of the names of the `type_info` objects (`Env.mangleCtx`). -/
+  locals : List LocalEnt := []
   /-- The member functions defined so far, and their bodies. -/
   methods : List TFun := []
   /-- The table of functions (`Entities.lean`): the functions declared so far, by their keys. -/
@@ -1890,7 +1919,15 @@ def Env.after (outer inner : Env) : Env :=
   { outer with vars := inner.vars, nextTemp := inner.nextTemp, classes := inner.classes, enums := inner.enums,
                methods := inner.methods, defined := inner.defined, staticsDefined := inner.staticsDefined,
                fns := inner.fns, decls := inner.decls, point := inner.point, staticGlobals := inner.staticGlobals,
-               nothrowFns := inner.nothrowFns, implClasses := inner.implClasses, funs := inner.funs }
+               nothrowFns := inner.nothrowFns, implClasses := inner.implClasses, funs := inner.funs,
+               locals := inner.locals }
+
+/-- A local entity declared here, in the body of the function being analyzed (`Env.fnHere`); nothing
+outside a function body. -/
+def Env.addLocal (env : Env) (name : String) (what : LocalWhat) : Env :=
+  match env.fnHere with
+  | some f => { env with locals := env.locals ++ [{ fn := f, name := name, what := what }] }
+  | none => env
 
 /-- Whether a type is complete here ([basic.types.general]/4, [class.mem.general]/11): a class or
 an enumeration is complete once its completion precedes the point (`Env.cls?`, `Env.enum?`). -/
@@ -5552,7 +5589,7 @@ def elabVars (env : Env) (line : Nat) : List VarDecl → List TStmt → Except E
       match d.ty with
       | .ref .. => err env "a block variable of reference type with static storage duration is not in the reference yet"
       | _ => do
-        let (env, id, ty, _, inits, _) ← elabVar env d true (.local ⟨ev⟩)
+        let (env, id, ty, _, inits, _) ← elabVar (env.addLocal d.name (.var ev)) d true (.local ⟨ev⟩)
         -- [basic.start.static]/2: constant initialization if its initializer is constant here
         let g : TGlobal ← env.classify ({ id := .var id, ty := ty, inits := inits, line := line, block := true } : TGlobal)
         elabVars { env with staticGlobals := g :: env.staticGlobals } line ds (.staticInit line (.var id) :: acc)
@@ -6708,6 +6745,8 @@ def elabItems (fuel : Nat) (env : Env) (d : ClassDef)
     elabItems fuel (env.afterNested nenv) d pend fns place others acc fields rest
   | .inr (.enm ed a) => do
     let eenv ← elabEnum { env with access := d.id :: env.access } ed
+    -- the class it is a member of, for an unnamed one's name (`Env.unnamedIndex`)
+    let eenv := { eenv with enums := eenv.enums.map fun i => if i.id == ed.id then { i with outer := some d.id } else i }
     let new : List (String × VarInfo) := if ed.isScoped then [] else
       (((eenv.enums.find? (·.id == ed.id)).map (·.enumerators)).getD []).map fun (n, v) =>
         (n, { const := true, ty := .enumT ed.id, global := false, enumerator := some v })
@@ -7113,12 +7152,13 @@ def elabStmt (fuel : Nat) (env : Env) : Stmt → Except Err (Env × TStmt)
       let inits := (ss.filter nonVacuous).length
       pure ({ env with initSinceSwitch := env.initSinceSwitch + inits },
             match ss with | [s] => s | ss => .group ss)
-    | .enumS _ d => do pure (← elabEnum env d, .nop)
+    | .enumS _ d => do pure (← elabEnum (env.addLocal d.name (.enm d.id)) d, .nop)
     | .classS _ d => do
-      let env ← elabClass 100000 env d
+      let env ← elabClass 100000 (env.addLocal d.name (.cls d.id)) d
       let env ← elabDmis 100000 env d
       pure (← elabClassMethods fuel env d, .nop)
-    | .classFwd .. | .alias _ => pure (env, .nop)
+    | .classFwd _ n c => pure (env.addLocal n (.cls c), .nop)
+    | .alias _ => pure (env, .nop)
     | .usingD line u => do pure (← { env with line := line }.usingDecl u, .nop)
     | .funDecl line ret n ps id prior ns => do
       let env := { env with line := line }
@@ -7418,7 +7458,7 @@ def elabMethod (fuel : Nat) (env : Env) (cls : ClassId) (m : MethodDef) (body : 
                            -- non-const ([class.dtor]/5)
                            this? := if m.static then none else some (cls, m.const && !m.ctor && !m.dtor),
                            access := cenv.access, level := env.level + 1, inReturn := false,
-                           unevaluated := false, incomplete := none }
+                           unevaluated := false, incomplete := none, fnHere := some key }
     let (fenv, ps) ← bindParams fenv (some key) 0 [] m.params
     let (vinits, inits, delegates) ← if m.ctor then ctorInitsOf fenv ci m.memInits else pure ([], [], false)
     let (fenv, ts) ← elabBlock fuel fenv body []
@@ -7598,6 +7638,7 @@ def elabDecl1 (env : Env) (prog : Program) : TopDecl → Except Err (Env × Prog
       -- linkage), and [dcl.link]/7 makes it one entity with no other declaration
       let staticBefore := env.funs.any fun (_, sg) =>
         sg.internal && (env.fns.get? sg.fn).any (·.same (.free f.name (f.params.map (·.ty)) false f.ns))
+      let inCSpec := f.cLinkage
       let f := { f with cLinkage := cLinkageGiven f.cLinkage (env.internalNs 1000 f.ns || f.static || staticBefore) }
       -- [basic.start.main]/3: a program that declares an entity named main with C language linkage, in
       -- any namespace, is ill-formed (and the main function is declared with no linkage-specification
@@ -7689,6 +7730,7 @@ def elabDecl1 (env : Env) (prog : Program) : TopDecl → Except Err (Env × Prog
               | some _, some _ => err env s!"a default argument of '{f.name}' is supplied again"
               | a, b => pure (a <|> b)
             let sig := old.redeclared (old.defined || f.body.isSome || modelled) merged (f.id.toList ++ old.ids)
+            let sig := { sig with cSpec := sig.cSpec || (inCSpec && sig.internal) }
             pure { env with funs := (f.name, sig) :: env.funs.filter fun (_, s) => s.fn != fid }
         | none =>
           if !others.isEmpty && (f.cLinkage || others.any (·.2.cLinkage)) then
@@ -7698,7 +7740,8 @@ def elabDecl1 (env : Env) (prog : Program) : TopDecl → Except Err (Env × Prog
           else
             pure { env with funs := (f.name, { ret := f.ret, params := ps, defined := f.body.isSome || modelled,
                                                fn := fid, defaults := ds, cLinkage := f.cLinkage, ids := f.id.toList,
-                                               internal := f.static || env.internalNs 1000 f.ns }) :: env.funs }
+                                               internal := f.static || env.internalNs 1000 f.ns,
+                                               cSpec := inCSpec && (f.static || env.internalNs 1000 f.ns) }) :: env.funs }
       -- [dcl.fct.default]/4: in a declaration, each parameter after one with a default argument has
       -- one, supplied by it or an earlier declaration
       let sig := ((env.funs.find? fun (_, s) => s.fn == fid).map (·.2)).getD
@@ -7720,7 +7763,8 @@ def elabDecl1 (env : Env) (prog : Program) : TopDecl → Except Err (Env × Prog
           return ← err env s!"'{f.name}' is defined with a parameter or return type of abstract class type"
         -- the parameters, bound to their declarations in the function parameter scope ([basic.scope.param])
         let fenv := { env with depth := env.depth + 1, retTy := f.ret, loops := 0, breakable := 0, nsHere := f.nsScope,
-                               switchTy := none, initSinceSwitch := 0, switchEnum := none, level := env.level + 1 }
+                               switchTy := none, initSinceSwitch := 0, switchEnum := none, level := env.level + 1,
+                               fnHere := some sig.fn }
         let (fenv, pids) ← bindParams fenv (some sig.fn) 0 [] f.params
         let (fenv, ts) ← elabBlock 100000 fenv body []
         -- [basic.start.main]/5: flowing off the end of main is a return with operand 0
@@ -7871,31 +7915,121 @@ def _root_.Cxx.TExpr.typeidDyns : Nat → TExpr → List Bool
   | 0, _ => []
   | fuel + 1, e => (match e with | .typeidDyn _ star _ => [star] | _ => []) ++ e.kids.flatMap (TExpr.typeidDyns fuel)
 
+/-- The function whose body declares the local entity `w` (`Env.locals`). -/
+def Env.localFnOf (env : Env) (w : LocalWhat) : Option Lookup.FunId :=
+  (env.locals.find? (·.what == w)).map (·.fn)
+
+/-- The distinct local entities of function `f` named `n`: the classes, enumerations and block variables
+with static storage duration its body declares with that name, each once. -/
+def Env.localsNamed (env : Env) (f : Lookup.FunId) (n : String) : List LocalWhat :=
+  ((env.locals.filter fun l => l.fn == f && l.name == n).map (·.what)).eraseDups
+
+/-- Whether class `c` is local ([class.local]/1): its declaration inhabits a block scope, or it is a
+nested class of a local class; an unnamed class by the class its `classDecl` names as `outer`, or else by
+the function body that declares it. -/
+def Env.isLocalClass (env : Env) : Nat → ClassId → Bool
+  | 0, _ => false
+  | fuel + 1, c => match env.classKeys.get? c with
+    | some (.named sc _) => sc != ⟨0⟩ && (env.nsOfScope sc).isNone
+    | some (.member o _) => env.isLocalClass fuel o
+    | some (.unnamed ev) => match env.log.lookup ev with
+      | some (.classDecl _ _ _ (some o)) => env.isLocalClass fuel o
+      | _ => (env.localFnOf (.cls c)).isSome
+    | none => false
+
+/-- The events of the first declarations of the unnamed classes and enumerations that are members of
+class `o`: the `classDecl` events of unnamed classes whose `outer` is `o`, anonymous unions among them, and
+the first events of the unnamed enumerations analysis met as members of `o` (`EnumInfo.outer`). -/
+def Env.unnamedOf (env : Env) (o : ClassId) : List Nat :=
+  env.log.filterMap (fun (i, e) => match e with
+    | .classDecl _ n _ (some o') => if n == "" && o' == o then some i.val else none
+    | _ => none) ++
+  env.enums.filterMap fun ei =>
+    if ei.outer == some o then match env.enumKeys.get? ei.id with | some (.unnamed f) => some f.val | _ => none
+    else none
+
+/-- The number of the unnamed class or enumeration whose first declaration is the event `ev` among the
+unnamed members of class `o` in lexical order (<unnamed-type-name>, Itanium C++ ABI 5.1.5.5: "n-2 for the
+nth unnamed type (in lexical order)"; anonymous unions counted, as Clang and GCC count them): how many of
+them are declared before it, by the events of the log, so it does not depend on the order of analysis. -/
+def Env.unnamedIndex (env : Env) (o : ClassId) (ev : Nat) : Nat :=
+  ((env.unnamedOf o).filter (· < ev)).length
+
 /-- What the mangling of the names of the `type_info` objects knows of the program (`Mangle.Ctx`): each
 class and enumeration by its key, each namespace by its key, `std` the namespace of the global namespace
-of that name. A local class or enumeration and an unnamed one are not in the reference yet. -/
+of that name; a local class or enumeration by the function whose body declares it (`Env.locals`), its
+encoding from that function's key in the table of functions (<local-name>, Itanium C++ ABI 5.1.7), an
+unnamed member class or enumeration by its number in its class (<unnamed-type-name>, 5.1.5.5). The forms on
+which Clang and GCC differ fail with the reason (MODEL.md 14): a local entity that shares its name with
+another of its function (the <discriminator>: Clang numbers the entities in the order it mangles them,
+counting block variables with static storage duration, GCC in lexical order, counting only types), the
+local entities of a constructor or destructor (`C1`/`D1` against `C4`/`D4`), of a function of an unnamed
+namespace (GCC's `L`) and of a function with internal linkage declared in a linkage-specification
+(GCC's C language linkage), and an unnamed class or enumeration of a namespace or a block or within a
+local class or a class of an unnamed namespace (Clang's `$_<n>`). -/
 def Env.mangleCtx (env : Env) : Mangle.Ctx :=
   let parentOf (sc : Lookup.ScopeId) (what : String) : Except String Mangle.Parent :=
     if sc == ⟨0⟩ then pure .global else
     match env.nsOfScope sc with
     | some n => pure (.ns n)
-    | none => .error s!"a local {what}"
+    | none => .error s!"internal: a {what} of a block scope"
+  -- [class.local]/1: a class or an enumeration of a block scope is named relative to its function
+  let localParent (n : String) (w : LocalWhat) (what : String) : Except String Mangle.Parent :=
+    match env.localFnOf w with
+    | none => .error s!"internal: a local {what} without its function"
+    | some f =>
+      if (env.localsNamed f n).length == 1 then pure (.fn f)
+      else .error s!"a local {what} whose function declares another local entity of its name (the discriminator, which Clang and GCC number differently)"
+  let named (sc : Lookup.ScopeId) (n : String) (w : LocalWhat) (what : String) : Except String Mangle.Parent :=
+    if sc == ⟨0⟩ || (env.nsOfScope sc).isSome then parentOf sc what else localParent n w what
+  let member (o : ClassId) (ev : Nat) (what : String) : Except String Mangle.Ent :=
+    if env.isLocalClass 1000 o then .error s!"an unnamed {what} of a local class (Clang's `$_<n>` against GCC's `Ut_`)"
+    -- [basic.link]/4: a class of an unnamed namespace has internal linkage
+    else if env.internalNs 1000 (env.nsOfScope (env.classNs 1000 o)) then
+      .error s!"an unnamed {what} of a class of an unnamed namespace (Clang's `$_<n>` against GCC's `Ut_`)"
+    else pure { name := "", parent := .cls o, unnamed := some (env.unnamedIndex o ev) }
   { cls := fun c => match env.classKeys.get? c with
-      | some (.named sc n) => do pure { name := n, parent := ← parentOf sc "class" }
+      | some (.named sc n) => do pure { name := n, parent := ← named sc n (.cls c) "class" }
       | some (.member o n) => pure { name := n, parent := .cls o }
-      | some (.unnamed _) => .error "an unnamed class"
+      | some (.unnamed ev) => match env.log.lookup ev with
+        | some (.classDecl _ _ _ (some o)) => member o ev.val "class"
+        | _ => if (env.localFnOf (.cls c)).isSome then .error "an unnamed local class (Clang's `$_<n>` against GCC's `Ut_`)"
+               else .error "an unnamed class of a namespace (Clang's `$_<n>` against GCC's `._anon_<n>`)"
       | none => .error "internal: a class without a key"
     enm := fun e => match env.enumKeys.get? e with
-      | some (.named sc n) => do pure { name := n, parent := ← parentOf sc "enumeration" }
+      | some (.named sc n) => do pure { name := n, parent := ← named sc n (.enm e) "enumeration" }
       | some (.member o n) => pure { name := n, parent := .cls o }
-      | some (.unnamed _) => .error "an unnamed enumeration"
+      | some (.unnamed ev) => match (env.enums.find? (·.id == e)).bind (·.outer) with
+        | some o => member o ev.val "enumeration"
+        | none => if (env.localFnOf (.enm e)).isSome then .error "an unnamed local enumeration (Clang's `$_<n>` against GCC's `Ut_`)"
+                  else .error "an unnamed enumeration of a namespace (Clang's `$_<n>` against GCC's `Ue`)"
       | none => .error "internal: an enumeration without a key"
     ns := fun n => match env.nsKeys.get? n with
       | some (.named sc m) => do pure (some m, ← parentOf sc "namespace")
       | some (.unnamed sc) => do pure (none, ← parentOf sc "namespace")
       | none => .error "internal: a namespace without a key"
     isStd := fun n => env.nsKeys.get? n == some (.named ⟨0⟩ "std")
-    fn := fun _ => .error "a local class" }
+    -- the encoding of a function whose body declares a local entity (<encoding>, 5.1.2), from its key
+    fn := fun f => match env.fns.get? f with
+      | some (.free n ps cl ns) =>
+        let sig := (env.funs.find? (·.2.fn == f)).map (·.2)
+        let internal := (sig.map (·.internal)).getD false
+        -- [basic.link]/4: a function of an unnamed namespace has internal linkage
+        if internal && env.internalNs 1000 ns then
+          .error "a local entity of a function of an unnamed namespace (GCC's encoding has `L`, Clang's not)"
+        -- [dcl.link]/5: no language linkage for a function with internal linkage
+        else if (sig.map (·.cSpec)).getD false then
+          .error "a local entity of a function with internal linkage declared in a linkage-specification (Clang's encoding has `L` and the parameter types, GCC's neither)"
+        -- a function with C language linkage ([dcl.link]/1) is not mangled (Itanium C++ ABI 5.1.2), its
+        -- encoding its name alone, without a namespace or parameter types; `main`'s has no parameter types,
+        -- as both compilers give them
+        else if cl then pure { name := n, parent := .global, params := none }
+        else pure { name := n, parent := (match ns with | some m => .ns m | none => .global),
+                    params := if n == "main" && ns.isNone then none else some ps, internal := internal }
+      | some (.method c n ps k rq _ _) => pure { name := n, parent := .cls c, params := some ps, isConst := k, refQual := rq }
+      | some (.ctor ..) => .error "a local entity of a constructor (Clang's encoding has `C1`, GCC's `C4`)"
+      | some (.dtor ..) => .error "a local entity of a destructor (Clang's encoding has `D1`, GCC's `D4`)"
+      | none => .error "internal: a function without a key" }
 
 /-- Whether the program analyzed so far has a `dynamic_cast` to a reference type that may throw
 `std::bad_cast` ([expr.dynamic.cast]/10). -/
@@ -8052,7 +8186,7 @@ def finish (env : Env) (prog : Program) : Except Err Program := do
         let tys := ((programExprs funs prog.globals).flatMap (TExpr.typeInfoTys 1000000) ++ polys).eraseDups
         let typeInfos ← tys.mapM fun t => match Mangle.mangle env.mangleCtx t with
           | .ok n => pure (t, n)
-          | .error why => .error s!"the name of the type_info object of a type with {why} (its Itanium mangling not checked against Clang and GCC) is not in the reference yet"
+          | .error why => .error s!"the name of the type_info object of a type with {why} is not in the reference yet"
         let tiGlobals ← if typeInfos.isEmpty then pure [] else
           match (env.stdImplClass "type_info").bind fun c => (env.classes.find? (·.id == c)).map (c, ·) with
           | none => .error "internal: a typeid without the implementation's std::type_info"

@@ -20,13 +20,18 @@ struct Parent {
   PK k = PK::Global;
   u32 id = 0xffffffffu;
 };
-// A class or an enumeration: its name and where it is declared (Ent).
+// A class or an enumeration: its name and where it is declared (Ent); for an unnamed member class or
+// enumeration, its number among the unnamed classes and enumerations of its class in lexical order
+// (<unnamed-type-name>, 5.1.5.5), anonymous unions counted, as Clang and GCC count them.
 struct Ent {
   Str name;
   Parent parent;
+  bool unnamed = false;
+  u32 unnamedK = 0;
 };
 // A function whose body declares a local class or enumeration (FunEnc): its name, where it is
-// declared, its parameter types unless it has none in its encoding, its qualifiers.
+// declared, whether its name has internal linkage by `static` (`L`), its parameter types unless it has
+// none in its encoding, its qualifiers.
 struct FunEnc {
   Str name;
   Parent parent;
@@ -35,6 +40,7 @@ struct FunEnc {
   u32 paramsN = 0;
   bool isConst = false;
   int rq = -1;
+  bool internal = false;
 };
 // What semantic analysis knows of the program (Ctx); each answer false with the reason when the form
 // is not in the reference yet.
@@ -87,6 +93,27 @@ struct Mangler {
   void source(Str n) {
     putNum(n.n);
     put(n);
+  }
+  // <unnamed-type-name> (utName): Ut_ for the first unnamed type of a class, Ut <n-2> _ for the n-th
+  void utName(u32 k) {
+    put("Ut");
+    if (k > 0) putNum(k - 1);
+    put("_");
+  }
+  // The <unqualified-name> of a class or an enumeration (unq)
+  void unq(const Ent& e) {
+    if (e.unnamed) utName(e.unnamedK);
+    else source(e.name);
+  }
+  // The <unqualified-name> of a function (funName): its <source-name>, aS for operator=
+  bool funName(Str n) {
+    if (n == Str("operator=")) {
+      put("aS");
+      return true;
+    }
+    if (n.n >= 8 && Str(n.p, 8) == Str("operator")) return fail("a local class of an operator function other than operator=");
+    source(n);
+    return true;
   }
   static const char* builtin(Basic b) {
     switch (b) {
@@ -179,12 +206,12 @@ struct Mangler {
     Ent e;
     if (!C.cls(ClassId{p.id}, e, why)) return false;
     if (!pfx(e.parent, fuel - 1)) return false;
-    source(e.name);
+    unq(e);
     subs.push(k);
     return true;
   }
-  // The <name> of a class or an enumeration (entName).
-  bool entName(Key key, Str n, Parent p, u32 fuel) {
+  // The <name> of a class or an enumeration (entName), its <unqualified-name> that of `n`.
+  bool entName(Key key, const Ent& n, Parent p, u32 fuel) {
     if (fuel == 0) return fail("a name nested too deeply");
     if (substituted(key)) return true;
     bool isLocal;
@@ -194,56 +221,87 @@ struct Mangler {
       put("Z");
       if (!encoding(f, fuel - 1)) return false;
       put("E");
-      if (p.k == PK::Fn) source(n);
+      if (p.k == PK::Fn) unq(n);
       else {
         put("N");
         if (!pfx(p, fuel - 1)) return false;
-        source(n);
+        unq(n);
         put("E");
       }
     } else if (p.k == PK::Global) {
-      source(n);
+      unq(n);
     } else if (p.k == PK::Ns && C.isStd(NsId{p.id})) {
       put("St");
-      source(n);
+      unq(n);
     } else {
       put("N");
       if (!pfx(p, fuel - 1)) return false;
-      source(n);
+      unq(n);
       put("E");
     }
     subs.push(key);
     return true;
   }
-  // <encoding> of a function (encoding)
+  // <encoding> of a function (encoding): `L` before the unqualified name of one with internal linkage;
+  // a member function of a local class has a <local-name> itself
   bool encoding(FunId f, u32 fuel) {
     if (fuel == 0) return fail("a name nested too deeply");
     FunEnc e;
     if (!C.fn(f, e, why)) return false;
-    bool isLocal;
-    FunId g;
-    if (!localFn(e.parent, isLocal, g)) return false;
-    if (isLocal) return fail("a local class in a member function of a local class");
-    if (e.parent.k == PK::Global) source(e.name);
+    Vec<char> nm;
+    {
+      // the unqualified name, written aside: it comes after the prefix
+      Vec<char> saved = out;
+      out = Vec<char>{};
+      if (e.internal) put("L");
+      bool ok = funName(e.name);
+      nm = out;
+      out = saved;
+      if (!ok) {
+        free(nm.p);
+        return false;
+      }
+    }
+    auto putName = [&] {
+      for (u32 i = 0; i < nm.n; i++) out.push(nm[i]);
+    };
+    bool good = true;
+    if (e.parent.k == PK::Global) putName();
     else if (e.parent.k == PK::Ns && C.isStd(NsId{e.parent.id})) {
       put("St");
-      source(e.name);
+      putName();
     } else if (e.parent.k == PK::Ns) {
       put("N");
-      if (!pfx(e.parent, fuel - 1)) return false;
-      source(e.name);
-      put("E");
+      good = pfx(e.parent, fuel - 1);
+      if (good) {
+        putName();
+        put("E");
+      }
     } else if (e.parent.k == PK::Cls) {
-      put("N");
-      if (e.isConst) put("K");
-      if (e.rq == 0) put("R");
-      if (e.rq == 1) put("O");
-      if (!pfx(e.parent, fuel - 1)) return false;
-      source(e.name);
-      put("E");
+      bool isLocal;
+      FunId g;
+      good = localFn(e.parent, isLocal, g);
+      if (good && isLocal) {
+        put("Z");
+        good = encoding(g, fuel - 1);
+        if (good) put("E");
+      }
+      if (good) {
+        put("N");
+        if (e.isConst) put("K");
+        if (e.rq == 0) put("R");
+        if (e.rq == 1) put("O");
+        good = pfx(e.parent, fuel - 1);
+      }
+      if (good) {
+        putName();
+        put("E");
+      }
     } else {
-      return fail("a local function");
+      good = fail("a local function");
     }
+    free(nm.p);
+    if (!good) return false;
     if (e.hasParams) return params(e.params, e.paramsN, fuel - 1);
     return true;
   }
@@ -287,16 +345,17 @@ struct Mangler {
       case TyKind::Enum: {
         Ent e;
         if (!C.enm(x.enm, e, why)) return false;
-        return entName(Key{KK::Enm, x.enm.v}, e.name, e.parent, fuel - 1);
+        return entName(Key{KK::Enm, x.enm.v}, e, e.parent, fuel - 1);
       }
       case TyKind::Class: {
         Ent e;
         if (!C.cls(x.cls, e, why)) return false;
-        return entName(Key{KK::Cls, x.cls.v}, e.name, e.parent, fuel - 1);
+        return entName(Key{KK::Cls, x.cls.v}, e, e.parent, fuel - 1);
       }
       default: break;
     }
-    if (x.kind == TyKind::Array && x.bound == 0) return fail("an array of unknown bound");
+    if (x.kind == TyKind::Array && x.bound == 0)
+      return fail("an array of unknown bound (its Itanium mangling not checked against Clang and GCC)");
     Key k{KK::Ty, t};
     if (substituted(k)) return true;
     switch (x.kind) {
@@ -318,7 +377,7 @@ struct Mangler {
         put("M");
         Ent e;
         if (!C.cls(x.cls, e, why)) return false;
-        if (!entName(Key{KK::Cls, x.cls.v}, e.name, e.parent, fuel - 1)) return false;
+        if (!entName(Key{KK::Cls, x.cls.v}, e, e.parent, fuel - 1)) return false;
         if (!qual(x.c, x.inner, fuel - 1)) return false;
         break;
       }

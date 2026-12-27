@@ -19,22 +19,27 @@ inductive Parent where
   | fn (f : FunId)
   deriving DecidableEq, Repr
 
-/-- A class or an enumeration: its name and where it is declared. -/
+/-- A class or an enumeration: its name and where it is declared; for an unnamed class or enumeration
+that is a member of a class, its number among the unnamed classes and enumerations of that class in
+lexical order (<unnamed-type-name>, 5.1.5.5), anonymous unions counted, as Clang and GCC count them. -/
 structure Ent where
   name : String
   parent : Parent
+  unnamed : Option Nat := none
   deriving Repr
 
 /-- A function whose body declares a local class or enumeration, as its encoding needs it (<local-name>,
-5.1.6): its name, where it is declared (the global namespace, a namespace or a class), its parameter
-types unless it has none in its encoding (`main`, and a function with C language linkage), and the
-cv- and ref-qualifiers of a member function. -/
+5.1.7): its name, where it is declared (the global namespace, a namespace or a class), whether its name
+has internal linkage by `static` (`L`, <unscoped-name> and <nested-name> 5.1.5.1, as both compilers give
+it), its parameter types unless it has none in its encoding (`main`, and a function with C language
+linkage), and the cv- and ref-qualifiers of a member function. -/
 structure FunEnc where
   name : String
   parent : Parent
   params : Option (List Ty)
   isConst : Bool := false
   refQual : Option Bool := none
+  internal : Bool := false
   deriving Repr
 
 /-- What semantic analysis knows of the program: each class and enumeration, or why its name is not
@@ -102,6 +107,22 @@ def source (n : String) : String := toString n.utf8ByteSize ++ n
 
 def lift {α : Type} (x : Except String α) : M α := fun s => x.map (·, s)
 
+/-- <unnamed-type-name> (5.1.5.5): `Ut_` for the first unnamed type of a class, `Ut <n-2> _` for the n-th. -/
+def utName (k : Nat) : String := "Ut" ++ (if k == 0 then "" else toString (k - 1)) ++ "_"
+
+/-- The <unqualified-name> of a class or an enumeration: its <source-name>, or its <unnamed-type-name>. -/
+def unq (e : Ent) : String :=
+  match e.unnamed with
+  | some k => utName k
+  | none => source e.name
+
+/-- The <unqualified-name> of a function: its <source-name>, `aS` for `operator=` (<operator-name>,
+5.1.3), the only operator function of the subset's member functions a body can declare a class in. -/
+def funName (n : String) : Except String String :=
+  if n == "operator=" then pure "aS"
+  else if n.startsWith "operator" then .error "a local class of an operator function other than operator="
+  else pure (source n)
+
 /-- The function whose body the parent chain reaches, if any: a local entity's. -/
 def localFn (C : Ctx) : Nat → Parent → Except String (Option FunId)
   | 0, _ => .error "a name nested too deeply"
@@ -123,12 +144,13 @@ def pfx (C : Ctx) : Nat → Parent → M String
       pure ((← pfx C fuel p) ++ source (name.getD "_GLOBAL__N_1"))
   | fuel + 1, .cls k => sub (.cls k) do
       let e ← lift (C.cls k)
-      pure ((← pfx C fuel e.parent) ++ source e.name)
+      pure ((← pfx C fuel e.parent) ++ unq e)
 
-/-- The <name> of a class or an enumeration `key` named `n` declared in `p`: <unscoped-name> in the
-global namespace or `std`, <nested-name> in another namespace or a class, <local-name> in a function's
-body (`Z <encoding> E <entity name>`, without a discriminator: semantic analysis stops when one would be
-needed). The whole name is the candidate. -/
+/-- The <name> of a class or an enumeration `key` whose <unqualified-name> is `n` declared in `p`:
+<unscoped-name> in the global namespace or `std`, <nested-name> in another namespace or a class,
+<local-name> in a function's body (`Z <encoding> E <entity name>`, the entity's name relative to the
+function as if it were the global scope; without a discriminator: semantic analysis stops when one
+would be needed). The whole name is the candidate, after those of the encoding. -/
 def entName (C : Ctx) (fuel : Nat) (key : Key) (n : String) (p : Parent) : M String :=
   match fuel with
   | 0 => throw "a name nested too deeply"
@@ -137,30 +159,35 @@ def entName (C : Ctx) (fuel : Nat) (key : Key) (n : String) (p : Parent) : M Str
     | some f => do
       let enc ← encoding C fuel f
       let rel ← match p with
-        | .fn _ => pure (source n)
-        | _ => do pure ("N" ++ (← pfx C fuel p) ++ source n ++ "E")
+        | .fn _ => pure n
+        | _ => do pure ("N" ++ (← pfx C fuel p) ++ n ++ "E")
       pure ("Z" ++ enc ++ "E" ++ rel)
     | none =>
       match p with
-      | .global => pure (source n)
-      | .ns m => if C.isStd m then pure ("St" ++ source n) else do pure ("N" ++ (← pfx C fuel p) ++ source n ++ "E")
-      | _ => do pure ("N" ++ (← pfx C fuel p) ++ source n ++ "E")
+      | .global => pure n
+      | .ns m => if C.isStd m then pure ("St" ++ n) else do pure ("N" ++ (← pfx C fuel p) ++ n ++ "E")
+      | _ => do pure ("N" ++ (← pfx C fuel p) ++ n ++ "E")
 
-/-- <encoding> of a function (5.1.2): its name, nested with a member function's qualifiers, and its
-parameter types (`v` for none) unless it has none in its encoding. -/
+/-- <encoding> of a function (5.1.2): its name, nested with a member function's qualifiers, `L` before
+the unqualified name of one with internal linkage, and its parameter types (`v` for none) unless it has
+none in its encoding. A member function of a local class has a <local-name> itself: `Z <encoding of the
+enclosing function> E` and its nested name relative to that function (5.1.7, "perhaps recursively"). -/
 def encoding (C : Ctx) (fuel : Nat) (f : FunId) : M String :=
   match fuel with
   | 0 => throw "a name nested too deeply"
   | fuel + 1 => do
     let e ← lift (C.fn f)
-    if (← lift (localFn C 1000 e.parent)).isSome then
-      throw "a local class in a member function of a local class"
+    let fname ← lift (funName e.name)
+    let l := if e.internal then "L" else ""
     let name ← match e.parent with
-      | .global => pure (source e.name)
-      | .ns m => if C.isStd m then pure ("St" ++ source e.name) else do pure ("N" ++ (← pfx C fuel e.parent) ++ source e.name ++ "E")
+      | .global => pure (l ++ fname)
+      | .ns m => if C.isStd m then pure ("St" ++ l ++ fname) else do pure ("N" ++ (← pfx C fuel e.parent) ++ l ++ fname ++ "E")
       | .cls _ => do
         let q := (if e.isConst then "K" else "") ++ (match e.refQual with | some false => "R" | some true => "O" | none => "")
-        pure ("N" ++ q ++ (← pfx C fuel e.parent) ++ source e.name ++ "E")
+        let outer ← match ← lift (localFn C 1000 e.parent) with
+          | some g => do pure ("Z" ++ (← encoding C fuel g) ++ "E")
+          | none => pure ""
+        pure (outer ++ "N" ++ q ++ (← pfx C fuel e.parent) ++ fname ++ "E")
       | .fn _ => throw "a local function"
     match e.params with
     | none => pure name
@@ -194,7 +221,7 @@ def type (C : Ctx) : Nat → Ty → M String
   | fuel + 1, t@(.ptr c u) => sub (.ty t) do pure ("P" ++ (← qual C fuel c u))
   | fuel + 1, t@(.ref c u) => sub (.ty t) do pure ("R" ++ (← qual C fuel c u))
   | fuel + 1, t@(.array c u n) =>
-    if n == 0 then throw "an array of unknown bound" else
+    if n == 0 then throw "an array of unknown bound (its Itanium mangling not checked against Clang and GCC)" else
     sub (.ty t) do pure ("A" ++ toString n ++ "_" ++ (← qual C fuel c u))
   | fuel + 1, t@(.memPtr k c u) => sub (.ty t) do
       let cl ← type C fuel (.classT k)
@@ -203,10 +230,10 @@ def type (C : Ctx) : Nat → Ty → M String
       pure ("F" ++ (← type C fuel r) ++ (← params C fuel ps) ++ "E")
   | fuel + 1, .enumT e => do
       let x ← lift (C.enm e)
-      entName C fuel (.enm e) x.name x.parent
+      entName C fuel (.enm e) (unq x) x.parent
   | fuel + 1, .classT c => do
       let x ← lift (C.cls c)
-      entName C fuel (.cls c) x.name x.parent
+      entName C fuel (.cls c) (unq x) x.parent
 end
 
 /-- The mangled name of type `t`, or why it is not in the reference yet. -/

@@ -445,6 +445,8 @@ struct EnumInfo {
   Vec<Enumerator> es;
   // The scope of its innermost enclosing namespace ([basic.lookup.argdep]/4, Sema::enumNs).
   u32 nsScope = 0;
+  // The class it is a member of, for an unnamed member enumeration's name (EnumInfo.outer, unnamedIndex).
+  ClassId outer{};
 };
 // A function that is not a member ([dcl.fct]), the function `fn` ([basic.link]/8); mirrors FunSig
 // in Elab.lean. `defaults` holds, per parameter, the default argument supplied so far converted to
@@ -462,6 +464,20 @@ struct FunSig {
   // `static` or belongs to a namespace with internal linkage; every later declaration gives it the same
   // ([dcl.stc]/6). FunSig.internal in Elab.lean.
   bool internal = false;
+  // A declaration of it with internal linkage is in a linkage-specification of C language linkage, which
+  // gives it none ([dcl.link]/5): its <encoding> differs between Clang and GCC (FunSig.cSpec).
+  bool cSpec = false;
+};
+// What a function's body declares that has a name relative to the function (<local-name>, Itanium C++
+// ABI 5.1.7; [class.local]/1, [stmt.dcl]/3): a class or an enumeration whose declaration inhabits one of
+// its block scopes, or a block variable with static storage duration, by the event of its declaration;
+// with the function whose body declares it and its name (LocalEnt, LocalWhat in Elab.lean).
+enum class LocalKind : u8 { Cls, Enm, Var };
+struct LocalEnt {
+  lookup::FunId fn;
+  Str name;
+  LocalKind k;
+  u32 id;
 };
 
 // A non-static data member ([class.mem.general]); `c` also when it is an array of const
@@ -875,6 +891,14 @@ struct Sema {
   // function, and of the member function a local class is in ([class.access.general]/2).
   Vec<ClassId> access;
   u32 level = 0;                          // function nesting: 0 at namespace scope
+  // The function whose body is being analyzed (Env.fnHere), and the local entities analyzed so far, in
+  // the order of their declarations (Env.locals).
+  lookup::FunId fnHere{};
+  Vec<LocalEnt> locals;
+  // A local entity declared here, in the body of the function being analyzed (Env.addLocal).
+  void addLocal(Str name, LocalKind k, u32 id) {
+    if (fnHere.v != NONE) locals.push(LocalEnt{fnHere, name, k, id});
+  }
   // The member functions defined so far ([basic.def.odr]/2), and the static data members, by their
   // variables (Env.defined, Env.staticsDefined).
   Vec<lookup::FunId> defined;
@@ -5725,6 +5749,9 @@ struct Sema {
         }
         const EnumDef& ed = ast.enums[nd.index];
         good = elabEnum(ed);
+        // the class it is a member of, for an unnamed one's name (unnamedIndex)
+        for (u32 q = 0; good && q < enums.n; q++)
+          if (enums[q].id == ed.id) enums[q].outer = d.id;
         const EnumInfo* ei = good && !ed.isScoped ? enumOf(types.enumT(ed.id)) : nullptr;
         for (u32 j = 0; ei && good && j < ei->es.n; j++) {
           VarInfo v{ei->es[j].name, lookup::VarId{}, true, types.enumT(ed.id), false, scope};
@@ -7587,13 +7614,68 @@ struct Sema {
     for (u32 i = 0; i < prog.globals.n; i++)
       for (u32 k = 0; k < prog.globals[i].initN; k++) typeidUses(prog.inits[prog.globals[i].initFrom + k].e, u);
   }
+  // The function whose body declares the local entity (k, id) (Env.localFnOf), or none.
+  lookup::FunId localFnOf(LocalKind k, u32 id) const {
+    for (u32 i = 0; i < locals.n; i++)
+      if (locals[i].k == k && locals[i].id == id) return locals[i].fn;
+    return lookup::FunId{};
+  }
+  // The number of distinct local entities of function `f` named `n` (Env.localsNamed).
+  u32 localsNamed(lookup::FunId f, Str n) const {
+    u32 c = 0;
+    for (u32 i = 0; i < locals.n; i++) {
+      if (locals[i].fn != f || !(locals[i].name == n)) continue;
+      bool seen = false;
+      for (u32 j = 0; j < i && !seen; j++)
+        seen = locals[j].fn == f && locals[j].name == n && locals[j].k == locals[i].k && locals[j].id == locals[i].id;
+      if (!seen) c++;
+    }
+    return c;
+  }
+  // Whether class `c` is local ([class.local]/1; Env.isLocalClass).
+  bool isLocalClass(ClassId c, u32 fuel = 1000) const {
+    if (fuel == 0 || c.v >= lk->classes.size()) return false;
+    const lookup::ClassKey& k = lk->classes.v[c.v];
+    if (k.tag == lookup::ClassKeyKind::Named) return k.scope.v != 0 && nsOfScope(k.scope).v == NONE;
+    if (k.tag == lookup::ClassKeyKind::Member) return isLocalClass(k.cls, fuel - 1);
+    if (k.first.v < lk->log.size() && lk->log.v[k.first.v].tag == lookup::EventKind::ClassDecl &&
+        lk->log.v[k.first.v].outer.v != NONE)
+      return isLocalClass(lk->log.v[k.first.v].outer, fuel - 1);
+    return localFnOf(LocalKind::Cls, c.v).v != NONE;
+  }
+  // The number of the unnamed class or enumeration whose first declaration is the event `ev` among the
+  // unnamed members of class `o` in lexical order (Env.unnamedOf, Env.unnamedIndex): how many of the
+  // classDecl events of unnamed classes whose outer is `o` and first events of unnamed enumerations
+  // analysis met as members of `o` precede it, each event once.
+  u32 unnamedIndex(ClassId o, u32 ev) const {
+    Vec<u32> evs;
+    for (u32 i = 0; i < lk->log.size(); i++) {
+      const lookup::Event& e = lk->log.v[i];
+      if (e.tag == lookup::EventKind::ClassDecl && e.name.n == 0 && e.outer == o) evs.push(i);
+    }
+    for (u32 i = 0; i < enums.n; i++) {
+      if (enums[i].outer != o || enums[i].id.v >= lk->enums.size()) continue;
+      const lookup::EnumKey& k = lk->enums.v[enums[i].id.v];
+      if (k.tag == lookup::EnumKeyKind::Unnamed) evs.push(k.first.v);
+    }
+    u32 c = 0;
+    for (u32 i = 0; i < evs.n; i++) {
+      bool seen = false;
+      for (u32 j = 0; j < i && !seen; j++) seen = evs[j] == evs[i];
+      if (!seen && evs[i] < ev) c++;
+    }
+    free(evs.p);
+    return c;
+  }
   // What the mangling of the names of the type_info objects knows of the program (Env.mangleCtx): each
-  // class and enumeration by its key, each namespace by its key; a local or unnamed one is not in the
-  // reference yet.
+  // class and enumeration by its key, each namespace by its key; a local class or enumeration by the
+  // function whose body declares it (locals), its encoding from that function's key in the table of
+  // functions, an unnamed member class or enumeration by its number in its class; the forms on which
+  // Clang and GCC differ fail with the reason (MODEL.md 14).
   struct MangleCtx : mangle::Ctx {
     const Sema& s;
     explicit MangleCtx(const Sema& x) : s(x) {}
-    bool parentOf(lookup::ScopeId sc, const char* local, mangle::Parent& p, const char*& why) const {
+    bool parentOf(lookup::ScopeId sc, const char* internal, mangle::Parent& p, const char*& why) const {
       if (sc.v == 0) {
         p = mangle::Parent{mangle::PK::Global, NONE};
         return true;
@@ -7603,8 +7685,44 @@ struct Sema {
         p = mangle::Parent{mangle::PK::Ns, n.v};
         return true;
       }
-      why = local;
+      why = internal;
       return false;
+    }
+    // [class.local]/1: a class or an enumeration of a block scope is named relative to its function
+    bool named(lookup::ScopeId sc, Str n, LocalKind k, u32 id, mangle::Parent& p, const char*& why) const {
+      bool isCls = k == LocalKind::Cls;
+      if (sc.v == 0 || s.nsOfScope(sc).v != NONE)
+        return parentOf(sc, isCls ? "internal: a class of a block scope" : "internal: a enumeration of a block scope", p, why);
+      lookup::FunId f = s.localFnOf(k, id);
+      if (f.v == NONE) {
+        why = isCls ? "internal: a local class without its function" : "internal: a local enumeration without its function";
+        return false;
+      }
+      if (s.localsNamed(f, n) != 1) {
+        why = isCls ? "a local class whose function declares another local entity of its name (the discriminator, which Clang and GCC number differently)"
+                    : "a local enumeration whose function declares another local entity of its name (the discriminator, which Clang and GCC number differently)";
+        return false;
+      }
+      p = mangle::Parent{mangle::PK::Fn, f.v};
+      return true;
+    }
+    bool member(ClassId o, u32 ev, bool isCls, mangle::Ent& out, const char*& why) const {
+      if (s.isLocalClass(o)) {
+        why = isCls ? "an unnamed class of a local class (Clang's `$_<n>` against GCC's `Ut_`)"
+                    : "an unnamed enumeration of a local class (Clang's `$_<n>` against GCC's `Ut_`)";
+        return false;
+      }
+      // [basic.link]/4: a class of an unnamed namespace has internal linkage
+      if (s.internalNs(s.nsOfScope(lookup::ScopeId{s.classNs(o)}))) {
+        why = isCls ? "an unnamed class of a class of an unnamed namespace (Clang's `$_<n>` against GCC's `Ut_`)"
+                    : "an unnamed enumeration of a class of an unnamed namespace (Clang's `$_<n>` against GCC's `Ut_`)";
+        return false;
+      }
+      out.name = Str("");
+      out.parent = mangle::Parent{mangle::PK::Cls, o.v};
+      out.unnamed = true;
+      out.unnamedK = s.unnamedIndex(o, ev);
+      return true;
     }
     bool cls(ClassId c, mangle::Ent& out, const char*& why) const override {
       if (c.v >= s.lk->classes.size()) {
@@ -7613,12 +7731,16 @@ struct Sema {
       }
       const lookup::ClassKey& k = s.lk->classes.v[c.v];
       out.name = k.name;
-      if (k.tag == lookup::ClassKeyKind::Named) return parentOf(k.scope, "a local class", out.parent, why);
+      if (k.tag == lookup::ClassKeyKind::Named) return named(k.scope, k.name, LocalKind::Cls, c.v, out.parent, why);
       if (k.tag == lookup::ClassKeyKind::Member) {
         out.parent = mangle::Parent{mangle::PK::Cls, k.cls.v};
         return true;
       }
-      why = "an unnamed class";
+      if (k.first.v < s.lk->log.size() && s.lk->log.v[k.first.v].tag == lookup::EventKind::ClassDecl &&
+          s.lk->log.v[k.first.v].outer.v != NONE)
+        return member(s.lk->log.v[k.first.v].outer, k.first.v, true, out, why);
+      why = s.localFnOf(LocalKind::Cls, c.v).v != NONE ? "an unnamed local class (Clang's `$_<n>` against GCC's `Ut_`)"
+                                                       : "an unnamed class of a namespace (Clang's `$_<n>` against GCC's `._anon_<n>`)";
       return false;
     }
     bool enm(EnumId e, mangle::Ent& out, const char*& why) const override {
@@ -7628,12 +7750,17 @@ struct Sema {
       }
       const lookup::EnumKey& k = s.lk->enums.v[e.v];
       out.name = k.name;
-      if (k.tag == lookup::EnumKeyKind::Named) return parentOf(k.scope, "a local enumeration", out.parent, why);
+      if (k.tag == lookup::EnumKeyKind::Named) return named(k.scope, k.name, LocalKind::Enm, e.v, out.parent, why);
       if (k.tag == lookup::EnumKeyKind::Member) {
         out.parent = mangle::Parent{mangle::PK::Cls, k.cls.v};
         return true;
       }
-      why = "an unnamed enumeration";
+      ClassId o{};
+      for (u32 i = 0; i < s.enums.n && o.v == NONE; i++)
+        if (s.enums[i].id == e) o = s.enums[i].outer;
+      if (o.v != NONE) return member(o, k.first.v, false, out, why);
+      why = s.localFnOf(LocalKind::Enm, e.v).v != NONE ? "an unnamed local enumeration (Clang's `$_<n>` against GCC's `Ut_`)"
+                                                        : "an unnamed enumeration of a namespace (Clang's `$_<n>` against GCC's `Ue`)";
       return false;
     }
     bool ns(lookup::NsId n, bool& named, Str& name, mangle::Parent& parent, const char*& why) const override {
@@ -7644,15 +7771,63 @@ struct Sema {
       const lookup::NsKey& k = s.lk->namespaces.v[n.v];
       named = k.tag == lookup::NsKeyKind::Named;
       name = k.name;
-      return parentOf(k.scope, "a local namespace", parent, why);
+      return parentOf(k.scope, "internal: a namespace of a block scope", parent, why);
     }
     bool isStd(lookup::NsId n) const override {
       if (n.v >= s.lk->namespaces.size()) return false;
       return s.lk->namespaces.v[n.v] == lookup::NsKey::mkNamed(lookup::ScopeId{0}, Str("std"));
     }
-    bool fn(lookup::FunId, mangle::FunEnc&, const char*& why) const override {
-      why = "a local class";
-      return false;
+    // the encoding of a function whose body declares a local entity (<encoding>, 5.1.2), from its key
+    bool fn(lookup::FunId f, mangle::FunEnc& out, const char*& why) const override {
+      if (f.v >= s.prog.functions.size()) {
+        why = "internal: a function without a key";
+        return false;
+      }
+      const lookup::Fun& k = s.prog.functions[f];
+      out.name = k.name;
+      out.params = s.prog.functions.poolTy.p + k.params.from;
+      out.paramsN = k.params.n;
+      out.hasParams = true;
+      if (k.tag == lookup::FunKind::Ctor) {
+        why = "a local entity of a constructor (Clang's encoding has `C1`, GCC's `C4`)";
+        return false;
+      }
+      if (k.tag == lookup::FunKind::Dtor) {
+        why = "a local entity of a destructor (Clang's encoding has `D1`, GCC's `D4`)";
+        return false;
+      }
+      if (k.tag == lookup::FunKind::Method) {
+        out.parent = mangle::Parent{mangle::PK::Cls, k.cls.v};
+        out.isConst = k.isConst;
+        out.rq = k.refQual;
+        return true;
+      }
+      const FunSig* sig = nullptr;
+      for (u32 i = 0; i < s.funs.n && !sig; i++)
+        if (s.funs[i].fn == f) sig = &s.funs[i];
+      bool internal = sig && sig->internal;
+      // [basic.link]/4: a function of an unnamed namespace has internal linkage
+      if (internal && s.internalNs(k.ns)) {
+        why = "a local entity of a function of an unnamed namespace (GCC's encoding has `L`, Clang's not)";
+        return false;
+      }
+      // [dcl.link]/5: no language linkage for a function with internal linkage
+      if (sig && sig->cSpec) {
+        why = "a local entity of a function with internal linkage declared in a linkage-specification (Clang's encoding has `L` and the parameter types, GCC's neither)";
+        return false;
+      }
+      // a function with C language linkage ([dcl.link]/1) is not mangled (Itanium C++ ABI 5.1.2), its
+      // encoding its name alone, without a namespace or parameter types; `main`'s has no parameter types,
+      // as both compilers give them
+      if (k.cLinkage) {
+        out.parent = mangle::Parent{mangle::PK::Global, NONE};
+        out.hasParams = false;
+        return true;
+      }
+      out.parent = k.ns.v == NONE ? mangle::Parent{mangle::PK::Global, NONE} : mangle::Parent{mangle::PK::Ns, k.ns.v};
+      out.hasParams = !(k.name == Str("main") && k.ns.v == NONE);
+      out.internal = internal;
+      return true;
     }
   };
   // [expr.typeid]/1: the type_info objects (finish in Elab.lean), decided after the unit's last
@@ -7717,7 +7892,7 @@ struct Sema {
       if (!mangle::mangle(types, mc, u.tys[i], name, why)) {
         if (!typeInfoStop[0])
           snprintf(typeInfoStop, sizeof typeInfoStop,
-                   "the name of the type_info object of a type with %s (its Itanium mangling not checked against Clang and GCC) is not in the reference yet",
+                   "the name of the type_info object of a type with %s is not in the reference yet",
                    why);
         free(name.p);
         continue;
@@ -8257,7 +8432,11 @@ struct Sema {
     free(inits.p);
     free(vinits.p);
     Vec<u32> body;
+    // the function whose body this is, for the local entities it declares (Env.fnHere)
+    lookup::FunId savedFn = fnHere;
+    fnHere = fn;
     if (good) good = stmts(bodyFrom, bodyN, body);
+    fnHere = savedFn;
     popScope(savedScope);
     retTy = savedRet;
     loops = savedLoops;
@@ -10716,6 +10895,7 @@ struct Sema {
               good = err("a block variable of reference type with static storage duration is not in the reference yet");
               break;
             }
+            addLocal(d.name, LocalKind::Var, d.id);
             good = var(d, true, lookup::VarKey::mkLocal(lookup::EventId{d.id}), vid, ty, zero, from, n, tmp);
             if (good) {
               TGlobal g{Obj::ofVar(vid), ty, from, n};
@@ -10761,14 +10941,18 @@ struct Sema {
         return good;
       }
       case SKind::Enum:
+        addLocal(ast.enums[x.e].name, LocalKind::Enm, ast.enums[x.e].id.v);
         if (!elabEnum(ast.enums[x.e])) return false;
         out = mkS(TS::Nop);
         return true;
       case SKind::Class:
+        addLocal(ast.classes[x.e].name, LocalKind::Cls, ast.classes[x.e].id.v);
         if (!elabClassFull(ast.classes[x.e])) return false;
         out = mkS(TS::Nop);
         return true;
       case SKind::ClassFwd:
+        // the class it declares, by the key's name
+        if (x.e < lk->classes.size()) addLocal(lk->classes.v[x.e].name, LocalKind::Cls, x.e);
         out = mkS(TS::Nop);
         return true;
       case SKind::Using:
@@ -11303,6 +11487,7 @@ struct Sema {
       // ([dcl.stc]/6, its note and example; MODEL.md 14 [I]); so a linkage-specification gives it no
       // language linkage ([dcl.link]/5: only to functions and variables whose names have external
       // linkage), and [dcl.link]/7 makes it one entity with no other declaration (cLinkageGiven)
+      bool inCSpec = f.cLinkage;
       if (f.cLinkage) {
         bool internal = internalNs(f.ns) || f.isStatic;
         lookup::Fun k0 = lookup::Fun::mkFree(f.name, declParams(f.paramsFrom, f.paramsN), false, f.ns);
@@ -11484,6 +11669,7 @@ struct Sema {
         }
         old->defined = old->defined || f.hasBody || modelled;
         if (f.id != NONE) old->ids.push(f.id);
+        old->cSpec = old->cSpec || (inCSpec && old->internal);
         free(ds.p);
       } else {
         if (others > 0 && (f.cLinkage || otherC)) {
@@ -11501,6 +11687,7 @@ struct Sema {
         s.cLinkage = f.cLinkage;
         if (f.id != NONE) s.ids.push(f.id);
         s.internal = f.isStatic || internalNs(f.ns);
+        s.cSpec = inCSpec && s.internal;
         funs.push(s);
         old = &funs[funs.n - 1];
       }
@@ -11556,7 +11743,10 @@ struct Sema {
       // [basic.scope.namespace]/1: the body is in the scope of the function's namespace
       u32 savedNs = nsHere;
       nsHere = f.nsScope;
+      lookup::FunId savedFn = fnHere;
+      fnHere = fid;
       bool good = stmts(f.bodyFrom, f.bodyN, body);
+      fnHere = savedFn;
       nsHere = savedNs;
       popScope(saved);
       if (!good) { free(body.p); return false; }
