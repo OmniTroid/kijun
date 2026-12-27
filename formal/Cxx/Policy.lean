@@ -27,7 +27,12 @@ exits or at the end of the full-expression containing the call. -/
 inductive ParamEnd where
   /-- As the Itanium C++ ABI does, and Clang and GCC with it: a parameter whose type is a class
   with a destructor that is not trivial at the end of the full-expression, the others when the
-  function exits. -/
+  function exits. [D] (S45) A parameter whose type is a class with a reference member, of its own or of a
+  subobject, is also destroyed at the end of the full-expression: a temporary that member binds persists for the
+  parameter's lifetime ([class.temporary]/6), and Clang and GCC destroy it at the end of the full-expression
+  containing the call (they pass such a class, if trivially copyable, in registers, the callee's parameter a copy
+  of a temporary of the caller's, [class.temporary]/3, whose temporary member binds). Only a read of such a parameter
+  through a pointer after its function returned sees the difference: undefined in their binaries, defined here. -/
   | itanium
   deriving BEq, Repr, DecidableEq
 

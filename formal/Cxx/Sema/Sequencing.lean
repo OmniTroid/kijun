@@ -132,11 +132,17 @@ def stmt (o : Seq) : Nat → TStmt → TStmt
     | .brk | .cont | .nop | .staticInit .. => s
     | .tryS b hs => .tryS (b.map go) (hs.map fun h => { h with inits := inits o h.inits, body := h.body.map go })
 
+/-- Whether an object of class `id` has a reference member, of its own or of a subobject (a cell of reference type,
+[class.mem.general]/7). -/
+def hasRefMember (L : Layouts) (id : Lookup.ClassId) : Bool :=
+  (L.cellTypes (.classT id)).any fun t => match t with | .ref .. => true | _ => false
+
 /-- [expr.call]/7, implementation-defined: whether a parameter of type `ty` is destroyed at the end
-of the full-expression containing the call. -/
+of the full-expression containing the call (`ParamEnd.itanium`: a class with a destructor that is not trivial, or,
+since S45, with a reference member). -/
 def paramAtEnd (p : Policy) (prog : Program) (ty : Ty) : Bool :=
   match p.paramEnd, ty with
-  | .itanium, .classT id => prog.dtors.any (·.cls == id)
+  | .itanium, .classT id => prog.dtors.any (·.cls == id) || hasRefMember prog.layouts id
   | .itanium, _ => false
 
 /-- The program with every open order decided by the policy, and the point at which each

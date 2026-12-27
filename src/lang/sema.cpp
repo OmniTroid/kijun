@@ -878,6 +878,9 @@ struct Sema {
   // The number of temporaries named so far whose lifetime a reference extends: the next one's ID
   // (Env.nextTemp). The table of variables is prog.vars (Env.vars).
   u32 nextTemp = 0;
+  // Whether extendRoots marks a const object among the temporaries it extends in the tree (a ConstObj around its
+  // Extend) instead of leaving it to addExtended (Env.extendsInTree in Elab.lean, S45): for ownedExtends.
+  bool extendsInTree = false;
   TypeId retTy = 0;
   u32 loops = 0;
   u32 breakable = 0;          // enclosing loops and switches, for `break`
@@ -3326,10 +3329,10 @@ struct Sema {
     u32 init;
     if (!convertTo(ety, r, init)) return false;
     // [class.temporary]/6: a temporary a reference member of the exception object binds persists for the exception
-    // object's lifetime; the subset does not give it one (S44, MODEL.md 14 [I]; Clang and GCC destroy it at the end of
-    // the full-expression)
-    if (bindsTemp(ety, init))
-      return err("a reference member of the exception object bound to a temporary is not in the reference yet");
+    // object's lifetime, which ends at its last point of potential destruction ([except.throw]/4): the exception
+    // object owns it (S45, ownedExtends; before, a stop; Clang and GCC destroy it before the handler, catalogue
+    // exception-object-reference-member-temporary)
+    init = ownedExtends(ety, init);
     u32 e = un(TK::ThrowE, init);
     prog.exprs[e].value = ety;
     out = R{e, types.basic(Basic::Void), false, false, false};
@@ -3500,12 +3503,29 @@ struct Sema {
     return true;
   }
 
-  // The initialization `v` of a parameter of type `pt` ([expr.call]/7; Env.paramValue in Elab.lean): a parameter whose
-  // reference member, or one of a subobject of it, its initialization binds to a temporary stops (S44): by
-  // [class.temporary]/6 the temporary persists for the parameter's lifetime, which the policy decides after semantic
-  // analysis (paramAtEnd).
-  bool paramValue(TypeId pt, u32 v) {
-    return !bindsTemp(pt, v) || err("a reference member of a parameter bound to a temporary is not in the reference yet");
+  // [class.temporary]/6 for an object whose initialization `v` is part of an expression, a by-value parameter
+  // ([expr.call]/7) or the exception object ([except.throw]/3) (ownedExtends in Elab.lean, S45; before, both stopped):
+  // the temporaries its reference members, and those of its subobjects, bind, recursively, replaced by Extend nodes
+  // with automatic storage duration, a const object marked in the tree (a ConstObj around its Extend,
+  // extendsInTree), as the reference does; the machine gives them to the parameter or exception object whose
+  // initialization creates them. Their IDs come from the counter here (the reference numbers them at the end of
+  // translation, numberExtends, since its analysis of an expression returns no Env); distinct either way.
+  u32 ownedExtends(TypeId ty, u32 v) {
+    u32 o = v;
+    Vec<ExtTemp> ts;
+    bool saved = extendsInTree;
+    extendsInTree = true;
+    extendObject(ty, v, false, true, o, ts);
+    extendsInTree = saved;
+    free(ts.p);
+    return o;
+  }
+  // The initialization `v` of a parameter of type `pt` ([expr.call]/7; Env.paramValue in Elab.lean), with the
+  // temporaries its reference members bind owned by the parameter (ownedExtends; S45, before a stop): by
+  // [class.temporary]/6 they persist for its lifetime, which the policy decides after semantic analysis (paramAtEnd).
+  bool paramValue(TypeId pt, u32& v) {
+    v = ownedExtends(pt, v);
+    return true;
   }
   // The argument `r` for a parameter of type `pt`, by standard conversions only.
   bool argStd(TypeId pt, R r, u32& out) {
@@ -3866,7 +3886,9 @@ struct Sema {
           prog.exprs[r].flag = global;
           prog.exprs[r].value = t.value;
           prog.exprs[r].a = v;
-          out = r;
+          // S45 (extendsInTree): a const object of an owner whose initialization is part of an expression is
+          // marked in the tree
+          out = extendsInTree && et.c ? un(TK::ConstObj, r) : r;
         }
         return Ext::Found;
       }
@@ -13971,13 +13993,25 @@ struct Sema {
       for (u32 i = types[ty].bound; i > 0; i--) dtorParts(path.with(i - 1), types[ty].inner, fuel - 1);
     }
   }
+  // Whether an object of the class type `ty` has a reference member, of its own or of a subobject (a cell of
+  // reference type; hasRefMember in Sequencing.lean).
+  bool hasRefMember(TypeId ty) const {
+    Vec<TypeId> cells;
+    prog.layouts.cellTypes(types, ty, cells);
+    bool any = false;
+    for (u32 i = 0; i < cells.n; i++)
+      if (types[cells[i]].kind == TyKind::Ref) any = true;
+    free(cells.p);
+    return any;
+  }
   // [expr.call]/7, implementation-defined: whether a parameter of type `ty` is destroyed at the
-  // end of the full-expression containing the call (mirrors paramAtEnd in Sequencing.lean).
+  // end of the full-expression containing the call (mirrors paramAtEnd in Sequencing.lean): a class with a
+  // destructor that is not trivial, or, since S45, with a reference member.
   bool paramAtEnd(TypeId ty) const {
     if (policy.paramEnd != ParamEnd::Itanium || types[ty].kind != TyKind::Class) return false;
     for (u32 i = 0; i < prog.dtors.n; i++)
       if (prog.dtors[i].cls == types[ty].cls) return true;
-    return false;
+    return hasRefMember(ty);
   }
 
   // The sequencing step (mirrors formal/Cxx/Sema/Sequencing.lean, which lists the constructs and

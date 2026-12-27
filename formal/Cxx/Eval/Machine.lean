@@ -123,6 +123,12 @@ structure State where
   /-- Those of each variable with static storage duration, by the time of its initialization, for the order of
   their destruction (newest first, [class.temporary]/11, [basic.start.term]/4). -/
   extendedBy : List (Obj × List Nat) := []
+  /-- The temporaries a reference member of an object that is not a variable extends, by the object's allocation,
+  newest first (S45, [class.temporary]/6): a parameter whose lifetime ends when its function exits (each such
+  parameter has an entry, in the order of their construction, newest first; [expr.call]/7) and an exception object
+  ([except.throw]/3), destroyed just after their owner ([class.temporary]/11). A parameter destroyed at the end of
+  the full-expression has its temporaries just after it among the full-expression's instead (`temps`). -/
+  ownedBy : List (Nat × List Nat) := []
   /-- The block variables with static storage duration (`TGlobal.block`) whose initialization is under
   way, those initialized, and those whose destruction has begun ([stmt.dcl]/3, /4,
   [basic.start.term]/5). -/
@@ -1264,6 +1270,22 @@ def destroyAll (fuel : Nat) (c : Ctx) (allocs : List Nat) : M Unit :=
       if al.live && needsDtor c.prog al.ty then destroyObj fuel c { alloc := a, path := [] } al.ty
     kill allocs
 
+/-- The end of the parameters `ps` whose lifetime ends when their function exits ([expr.call]/7; `paramAtEnd`
+false: their destructors are trivial), in the reverse order of their construction (`State.ownedBy`'s, where
+`initParams` records each), each just before the temporaries its initialization extended ([class.temporary]/6,
+/11; S45). -/
+def endParams (fuel : Nat) (c : Ctx) (ps : List Nat) : M Unit :=
+  match fuel with
+  | 0 => stop (.limit "evaluation nested too deeply")
+  | fuel + 1 => do
+    let order := ((← get).ownedBy.map (·.1)).filter (ps.contains ·)
+    for p in order do
+      let ext := ((← get).ownedBy.lookup p).getD []
+      kill [p]
+      modify fun s => { s with ownedBy := s.ownedBy.filter (·.1 != p) }
+      if !ext.isEmpty then destroyAll fuel c ext
+    kill ps
+
 /-- Destruction of the object at `loc` of type `ty`. A class object by the plan semantic analysis
 made for its class ([class.dtor]/13, `DtorPlan`): its destructor's body with `this` pointing to
 it, then the subobjects the plan lists, in its order. A complete object of array type: its
@@ -1640,21 +1662,33 @@ def initParams (fuel : Nat) (c : Ctx) (items : List ((Ty × Bool) × TExpr)) (ac
     match items with
     | ((ty, atEnd), a) :: items => do
       let p ← alloc ty (noCells (← get).layouts ty)
-      -- a parameter whose initialization an exception leaves is not constructed; those before it
-      -- that the function would destroy when it exits end now ([expr.call]/7)
-      match ← attempt (initSub fuel c { alloc := p, path := [] } a) with
+      -- [class.temporary]/6: the temporaries its initialization extends (`TExpr.extend`, its reference members',
+      -- S45) are the parameter's, newest first
+      let outer := (← get).extended
+      modify fun s => { s with extended := [] }
+      let r ← attempt (initSub fuel c { alloc := p, path := [] } a)
+      let ext := (← get).extended
+      modify fun s => { s with extended := outer }
+      -- a parameter whose initialization an exception leaves is not constructed, and the temporaries its
+      -- initialization extended are destroyed, as a reference variable's are ([except.ctor]/3); those before it
+      -- that the function would destroy when it exits end now, each with its own ([expr.call]/7)
+      match r with
       | .ok _ => pure ()
       | .error x => do
-        -- (those destroyed at the end of the full-expression are its temporaries already)
+        -- (those destroyed at the end of the full-expression are its temporaries already, with theirs)
         if unwinds c.depth x then do
           let ts := (← get).temps
-          kill (p :: acc.filter (!ts.contains ·))
+          kill [p]
+          if !ext.isEmpty then destroyAll fuel c ext
+          endParams fuel c (acc.filter (!ts.contains ·))
         throw x
       -- [expr.call]/7, implementation-defined, decided by semantic analysis (`paramAtEnd`): a
       -- parameter destroyed at the end of the full-expression of the call is one of its
       -- temporaries; the others end when the function exits. Either way in the reverse order of
-      -- construction.
-      if atEnd then modify fun s => { s with temps := p :: s.temps }
+      -- construction, each just before the temporaries its initialization extended ([class.temporary]/11:
+      -- created before it, its initialization completing after theirs)
+      if atEnd then modify fun s => { s with temps := p :: ext ++ s.temps }
+      else modify fun s => { s with ownedBy := (p, ext) :: s.ownedBy }
       initParams fuel c items (p :: acc)
     | [] => pure acc.reverse
 
@@ -1874,10 +1908,22 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
       -- from the operand ([expr.throw]/2); /6: uncaught once its initialization is complete. One whose
       -- initialization an exception leaves is not constructed: that exception goes on
       let a ← alloc ty (noCells (← get).layouts ty)
-      match ← attempt (initSub fuel c { alloc := a, path := [] } init) with
-      | .ok _ => raise c.prog a
+      -- [class.temporary]/6: the temporaries its initialization extends (its reference members', S45) are the
+      -- exception object's, destroyed just after it (`State.ownedBy`, `handle`), and just after it is not
+      -- constructed when an exception leaves its initialization ([except.ctor]/3, as a reference variable's)
+      let outer := (← get).extended
+      modify fun s => { s with extended := [] }
+      let r ← attempt (initSub fuel c { alloc := a, path := [] } init)
+      let ext := (← get).extended
+      modify fun s => { s with extended := outer }
+      match r with
+      | .ok _ => do
+        if !ext.isEmpty then modify fun s => { s with ownedBy := (a, ext) :: s.ownedBy }
+        raise c.prog a
       | .error x => do
-        if unwinds c.depth x then kill [a]
+        if unwinds c.depth x then do
+          kill [a]
+          if !ext.isEmpty then destroyAll fuel c ext
         throw x
     | .rethrow => do
       -- [expr.throw]/3: the currently handled exception ([except.handle]/10) is rethrown, with its
@@ -1994,9 +2040,9 @@ def inheritInto (fuel : Nat) (c : Ctx) (f : Lookup.FunId) (args : List TExpr) (o
       let ps ← evalParams fuel c o fd args
       let own := (fd.paramsAtEnd.zip ps).filterMap fun (atEnd, p) => if atEnd then none else some p
       match ← attempt (initKnown fuel c (initList fuel { c with inherited := some (fd, ps) } loc inits)) with
-      | .ok _ => kill own
+      | .ok _ => endParams fuel c own
       | .error x => do
-        if unwinds (c.depth + 1) x then kill own
+        if unwinds (c.depth + 1) x then endParams fuel c own
         throw x
 
 /-- The base class subobject at `loc` initialized by the inherited constructor `f` of the enclosing
@@ -2269,10 +2315,10 @@ def call (fuel : Nat) (c : Ctx) (f : TFun) (params : List Nat) (this : Val) (res
         attempt (terminateAt g r)
     match r with
     | .error x => do
-      if unwinds c'.depth x then kill own
+      if unwinds c'.depth x then endParams fuel c own
       throw x
     | .ok flow => do
-    kill own
+    endParams fuel c own
     match flow with
     | .ret v => pure v
     | _ =>
@@ -2599,7 +2645,11 @@ def handle (fuel : Nat) (c : Ctx) (a : Nat) (conv : Catch.Conv) (h : THandler) :
     let rethrown := match r with
       | .error (.thrown b _) => b == a
       | _ => false
-    if exits && !rethrown && !(← get).caught.contains a then destroyAll fuel c [a]
+    if exits && !rethrown && !(← get).caught.contains a then do
+      -- with the temporaries its reference members extended, just after it (S45, `State.ownedBy`)
+      let ext := ((← get).ownedBy.lookup a).getD []
+      modify fun s => { s with ownedBy := s.ownedBy.filter (·.1 != a) }
+      destroyAll fuel c (a :: ext)
     match r with
     | .ok flow => pure flow
     | .error x => throw x

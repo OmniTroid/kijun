@@ -181,6 +181,12 @@ struct Machine {
   Vec<u32> extended;
   struct Owned { u32 gi, alloc; };
   Vec<Owned> extendedBy;
+  // The temporaries a reference member of an object that is not a variable extends, by the object's allocation,
+  // oldest first (State.ownedBy in Machine.lean, S45): a parameter whose lifetime ends when its function exits and
+  // an exception object, each destroyed just after its owner ([class.temporary]/6, /11). A parameter destroyed at the
+  // end of the full-expression has its temporaries just before it among the full-expression's (`temps`).
+  struct OwnedBy { u32 owner, alloc; };
+  Vec<OwnedBy> ownedBy;
   // The cells of class prvalues; an uninitialized one is where an unsigned char member
   // carries an erroneous value ([basic.indet]/2).
   Vec<Cell> objCells;
@@ -1354,7 +1360,7 @@ struct Machine {
       reads = r0;
       writes = w0;
     } else {
-      endParams(params);
+      endParams(params, false, callDepth);
     }
     free(params.p);
     return good;
@@ -1438,7 +1444,7 @@ struct Machine {
       inhFun = savedF;
       inhParams = savedP;
     }
-    endParams(params);
+    good = endParams(params, good, callDepth + 1) && good;
     free(params.p);
     return good;
   }
@@ -1477,23 +1483,75 @@ struct Machine {
       TypeId ty = prog.params[f->paramsFrom + i].ty;
       u32 a = alloc(ty, false);
       params[i] = a;
-      if (!initSub(Loc{a, {}, 0}, prog.args[x.argsFrom + i])) return false;
+      // [class.temporary]/6: the temporaries its initialization extends (TK::Extend, its reference members', S45)
+      // are the parameter's
+      u32 mark = extended.n;
+      bool ok = initSub(Loc{a, {}, 0}, prog.args[x.argsFrom + i]);
+      Vec<u32> ext;
+      for (u32 k = mark; k < extended.n; k++) ext.push(extended[k]);
+      extended.n = mark;
+      if (!ok) {
+        // a parameter whose initialization an exception leaves is not constructed (endParams), and the
+        // temporaries its initialization extended are destroyed, as a reference variable's are ([except.ctor]/3)
+        if (ext.n > 0 && unwinds(callDepth)) cleanup([&] { return destroyAll(ext.p, ext.n); });
+        free(ext.p);
+        return false;
+      }
       // [expr.call]/7, implementation-defined, decided by semantic analysis (TParam::atEnd): a
       // parameter destroyed at the end of the full-expression of the call is one of its
       // temporaries; the others end when the function exits. Either way in the reverse order of
-      // construction.
-      if (prog.params[f->paramsFrom + i].atEnd) temps.push(a);
+      // construction, each just before the temporaries its initialization extended ([class.temporary]/11)
+      if (prog.params[f->paramsFrom + i].atEnd) {
+        for (u32 k = 0; k < ext.n; k++) temps.push(ext[k]);
+        temps.push(a);
+      } else {
+        for (u32 k = 0; k < ext.n; k++) ownedBy.push(OwnedBy{a, ext[k]});
+      }
+      free(ext.p);
     }
     return true;
   }
-  void endParams(const Vec<u32>& params) {
-    for (u32 i = 0; i < params.n; i++)
-      if (params[i] != NONE) {
+  // The temporaries `owner` owns (ownedBy), destroyed, newest first, just after it: as the execution goes on if
+  // `good`, else on the way of the exception in flight at call depth `depth` (cleanup); whether it goes on.
+  bool destroyOwned(u32 owner, bool good, u32 depth) {
+    Vec<u32> ts;
+    u32 w = 0;
+    for (u32 i = 0; i < ownedBy.n; i++) {
+      if (ownedBy[i].owner == owner) ts.push(ownedBy[i].alloc);
+      else ownedBy[w++] = ownedBy[i];
+    }
+    ownedBy.n = w;
+    bool r = good;
+    if (ts.n > 0) {
+      if (good) r = destroyAll(ts.p, ts.n);
+      else if (unwinds(depth)) cleanup([&] { return destroyAll(ts.p, ts.n); });
+    }
+    free(ts.p);
+    return r;
+  }
+  // The end of the parameters among `ps` that are not the full-expression's temporaries (whose lifetime ends when
+  // their function exits; endParams in Machine.lean), in the reverse order of their construction (of their
+  // allocation), each just before the temporaries its initialization extended (S45): as the execution goes on if
+  // `good`, else on the way of the exception in flight at call depth `depth`. Whether it goes on.
+  bool endParams(const Vec<u32>& ps, bool good, u32 depth, bool all = false) {
+    Vec<u32> own;
+    for (u32 i = 0; i < ps.n; i++)
+      if (ps[i] != NONE) {
         // (one destroyed at the end of the full-expression is one of its temporaries already)
         bool temp = false;
-        for (u32 k = 0; k < temps.n && !temp; k++) temp = temps[k] == params[i];
-        if (!temp) allocs[params[i]].live = false;
+        for (u32 k = 0; k < temps.n && !temp && !all; k++) temp = temps[k] == ps[i];
+        if (!temp) own.push(ps[i]);
       }
+    for (u32 i = 1; i < own.n; i++)
+      for (u32 j = i; j > 0 && own[j - 1] < own[j]; j--) {
+        u32 t = own[j]; own[j] = own[j - 1]; own[j - 1] = t;
+      }
+    for (u32 i = 0; i < own.n; i++) {
+      allocs[own[i]].live = false;
+      good = destroyOwned(own[i], good, depth);
+    }
+    free(own.p);
+    return good;
   }
   // A class prvalue reached as a value: semantic analysis gives every evaluated class prvalue
   // its result object, an object it initializes or a temporary it materializes
@@ -2616,8 +2674,16 @@ struct Machine {
         // from the operand ([expr.throw]/2); /6: uncaught once its initialization is complete. One whose
         // initialization an exception leaves is not constructed: that exception goes on
         u32 a = alloc(static_cast<TypeId>(x.value), false);
-        if (!initSub(Loc{a, {}, 0}, x.a)) {
+        // [class.temporary]/6: the temporaries its initialization extends (its reference members', S45) are the
+        // exception object's (ownedBy), destroyed just after it, and just after it is not constructed when an
+        // exception leaves its initialization ([except.ctor]/3, as a reference variable's)
+        u32 mark = extended.n;
+        bool ok = initSub(Loc{a, {}, 0}, x.a);
+        for (u32 k = mark; k < extended.n; k++) ownedBy.push(OwnedBy{a, extended[k]});
+        extended.n = mark;
+        if (!ok) {
           if (unwinds(callDepth)) allocs[a].live = false;
+          destroyOwned(a, false, callDepth);
           return false;
         }
         return raise(a);
@@ -2668,7 +2734,7 @@ struct Machine {
       if (early) {
         if (!f) return internal("no definition of the called function");
         if (!initParams(x, f, params)) {
-          endParams(params);
+          endParams(params, false, callDepth);
           free(params.p);
           return false;
         }
@@ -2902,7 +2968,7 @@ struct Machine {
       reads = r0;
       writes = w0;
     } else {
-      endParams(params);
+      endParams(params, false, callDepth);
     }
     free(params.p);
     // [class.virtual]/9: a covariant result converted to the return type of the function selected, a
@@ -2990,8 +3056,16 @@ struct Machine {
     thisVal = savedThis;
     hasResult = savedHas;
     resultLoc = savedResult;
-    for (u32 i = 0; i < params.n && !keepParams; i++)
-      if (!prog.params[f->paramsFrom + i].atEnd) allocs[params[i]].live = false;
+    // [expr.call]/7: the parameters semantic analysis did not give to the full-expression end when the function
+    // exits, also via an exception, each with the temporaries it owns (S45); an inherited constructor's with the
+    // initialization by it (keepParams, inheritInto)
+    if (!keepParams) {
+      Vec<u32> own;
+      for (u32 i = 0; i < params.n; i++)
+        if (!prog.params[f->paramsFrom + i].atEnd) own.push(params[i]);
+      good = endParams(own, good, callDepth + 1, true) && good;
+      free(own.p);
+    }
     locals.n = savedLocals;
     frameBase = savedBase;
     if (!good) return false;
@@ -3312,7 +3386,8 @@ struct Machine {
     if (exits && !rethrown && !other) {
       Exc saved = exc;
       exc = Exc{};
-      bool ok = destroyAll(&a, 1);
+      // with the temporaries its reference members extended, just after it (S45, ownedBy)
+      bool ok = destroyAll(&a, 1) && destroyOwned(a, true, callDepth);
       if (!ok) {
         free(made.p);
         locals.n = savedLocals;

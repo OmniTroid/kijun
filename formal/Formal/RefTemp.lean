@@ -7,7 +7,8 @@ S43; `Elab.extendRoots`, `Elab.boundTemp`, `Elab.bindRefWith`, `Elab.condGlvalue
 - `extendRoots_old`: on every glvalue of the forms before S43 (member access, base class subobjects and subscripts of
   an array operand over a temporary, `oldRootTemp`, the `rootTemp` of S11 to S42), `extendRoots` finds that one
   temporary, with the next temporary ID, and puts its `TExpr.extend` where the old code put the variable of the
-  temporary declared first (`w`), a const object exactly when the old code marked it one (`oldRootTempConst`).
+  temporary declared first (`w`), a const object exactly when the old code marked it one (`oldRootTempConst`), for
+  the declarations' walk (`Env.extendsInTree` false; S45's owners mark const objects in the tree instead).
 - `extendRoots_comma`, `extendRoots_cond_left`: the left operand of a comma stays in place before the right one's
   temporary, evaluated first ([expr.comma]/1); a glvalue conditional keeps its condition, and an operand that is no
   temporary expression stays as it was.
@@ -45,12 +46,12 @@ def oldRootTempConst : TExpr → Bool
   | _ => false
 
 theorem extendRoots_old (g : Bool) (env : Env) (e : TExpr) (ty : Ty) (v : TExpr) (w : TExpr → TExpr)
-    (h : oldRootTemp e = some (ty, v, w)) :
+    (h : oldRootTemp e = some (ty, v, w)) (hm : env.extendsInTree = false) :
     extendRoots g env .keep e = .found env.newTemp.1 (w (.extend env.newTemp.2 g ty v))
       [(env.newTemp.2, ty, v, oldRootTempConst e)] := by
   fun_induction oldRootTemp e generalizing w with
   | case1 t x => simp at h; obtain ⟨rfl, rfl, rfl⟩ := h; simp [extendRoots, oldRootTempConst, ExtendSub.keep]
-  | case2 t x => simp at h; obtain ⟨rfl, rfl, rfl⟩ := h; simp [extendRoots, oldRootTempConst, ExtendSub.keep]
+  | case2 t x => simp at h; obtain ⟨rfl, rfl, rfl⟩ := h; simp [extendRoots, oldRootTempConst, ExtendSub.keep, hm]
   | case3 c k x ih =>
     simp only [Option.map_eq_some_iff] at h
     obtain ⟨⟨t, v', w'⟩, h1, h2⟩ := h
@@ -81,7 +82,7 @@ theorem boundTemp_var (o : Obj) (g : Bool) : boundTemp (.var o g) = false := by
 
 theorem boundTemp_old (e : TExpr) (ty : Ty) (v : TExpr) (w : TExpr → TExpr) (h : oldRootTemp e = some (ty, v, w)) :
     boundTemp e = true := by
-  simp [boundTemp, extendRoots_old false {} e ty v w h]
+  simp [boundTemp, extendRoots_old false {} e ty v w h rfl]
 
 theorem condGlvalue_lvalue (cls : Bool) (ra rb : R) (ha : ra.cat = .lvalue) (hb : rb.cat = .lvalue) :
     condGlvalue cls ra rb = (ra.ty == rb.ty) := by

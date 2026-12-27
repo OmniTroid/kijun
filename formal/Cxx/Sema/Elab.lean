@@ -1245,6 +1245,11 @@ structure Env where
   vars : Lookup.Vars := #[]
   /-- The number of temporaries named so far, whose lifetime a reference extends: the next one's ID. -/
   nextTemp : Nat := 0
+  /-- Whether `extendRoots` marks a const object among the temporaries it extends in the tree (`TExpr.constObj` around
+  its `TExpr.extend`) instead of leaving it to `Env.addExtended`: set for the owners whose initialization is part of
+  an expression (a by-value parameter, the exception object; `ownedExtends`, S45), whose analysis returns no `Env`
+  to record it in. -/
+  extendsInTree : Bool := false
   retTy : Ty := .basic .void
   loops : Nat := 0
   /-- The depth of a block scope whose declarations must not conflict with those of its parent
@@ -3080,9 +3085,10 @@ def extendRoots (g : Bool) (env : Env) (sub : ExtendSub) : TExpr → Extended
     let (env, v, ts) := sub env ty v
     .found env (.extend tmp g ty v) ((tmp, ty, v, false) :: ts)
   | .constObj (.temp ty v) =>
+    let mark := env.extendsInTree
     let (env, tmp) := env.newTemp
     let (env, v, ts) := sub env ty v
-    .found env (.extend tmp g ty v) ((tmp, ty, v, true) :: ts)
+    .found env (if mark then .constObj (.extend tmp g ty v) else .extend tmp g ty v) ((tmp, ty, v, true) :: ts)
   | .member c k e => (extendRoots g env sub e).map (.member c k)
   | .base c k e => (extendRoots g env sub e).map (.base c k)
   | .deref (.index et f (.decay e) i) => (extendRoots g env sub e).map fun x => .deref (.index et f (.decay x) i)
@@ -3243,8 +3249,8 @@ end
 
 /-- Whether the initializations `inits` of an object of type `ty` bind a reference member of it to a temporary
 expression (`extendInits` finds one): a constituent reference of a returned object ([stmt.return]/6), a reference
-member bound in a mem-initializer or from a default member initializer ([class.base.init]/8, /13), and the owners
-whose lifetime the subset does not give such a temporary (a parameter, the exception object; S44). -/
+member bound in a mem-initializer or from a default member initializer ([class.base.init]/8, /13) (S44; until S45
+also a by-value parameter's and the exception object's, which stopped). -/
 def initsBindTemp (env : Env) (ty : Ty) (inits : List (List Nat × TExpr)) : Bool :=
   !(extendInits 1000 false env ty inits).2.2.isEmpty
 
@@ -3288,13 +3294,24 @@ def ctorInits (env : Env) (ci : ClassInfo) (c : CtorInfo) (vs : List TExpr) (pat
     | [v] => pure [(path, .load (.classT ci.id) (.deref v))]
     | _ => err env "internal: an inline constructor with arguments"
 
-/-- The initialization `v` of a parameter of type `pt` ([expr.call]/7): a parameter whose reference member, or one of
-a subobject of it, its initialization binds to a temporary (`bindsTemp`) stops (S44, MODEL.md 14 [I]): by
-[class.temporary]/6 the temporary persists for the parameter's lifetime, which ends when the function exits or at
-the end of the full-expression, as the policy decides after semantic analysis (`paramAtEnd`). -/
+/-- [class.temporary]/6 for an object whose initialization `v` is part of an expression, a by-value parameter
+([expr.call]/7) or the exception object ([except.throw]/3) (S45; before, both stopped): the temporaries its reference
+members, and those of its subobjects, bind, recursively, persist for its lifetime, each replaced by `TExpr.extend`
+(`extendObject` with automatic storage duration), a const object marked in the tree (`Env.extendsInTree`: the
+analysis of an expression returns no `Env` to record it in). The machine gives them to the parameter or the exception
+object whose initialization creates them, destroyed just after it ([class.temporary]/11). Their IDs, drawn here from
+the `Env` of the expression, are replaced by fresh ones at the end of translation (`numberExtends`), so they are
+distinct from every other temporary's. -/
+def ownedExtends (env : Env) (ty : Ty) (v : TExpr) : TExpr :=
+  (extendObject 1000 false { env with extendsInTree := true } ty v).2.1
+
+/-- The initialization `v` of a parameter of type `pt` ([expr.call]/7), with the temporaries its reference members
+bind owned by the parameter (`ownedExtends`; S45, before a stop): by [class.temporary]/6 they persist for its
+lifetime, which ends when the function exits or at the end of the full-expression, as the policy decides after
+semantic analysis (`paramAtEnd`). The first exception of /6, "a temporary object bound to a reference parameter in a
+function call", is not this case: the reference bound is a member of the parameter, not the parameter. -/
 def Env.paramValue (env : Env) (pt : Ty) (v : TExpr) : Except Err TExpr :=
-  if bindsTemp env pt v then err env "a reference member of a parameter bound to a temporary is not in the reference yet"
-  else pure v
+  pure (ownedExtends env pt v)
 
 /-- The argument `r` for a parameter of type `pt`, by standard conversions only. -/
 def argStd (env : Env) (pt : Ty) (r : R) : Except Err TExpr :=
@@ -4789,12 +4806,11 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
           return ← err env "the destructor of the exception object's class is deleted or not accessible here ([except.throw]/5)"
       | _ => pure ()
       -- /2: the exception object is copy-initialized from the operand
-      let init ← convertTo env ety r
       -- [class.temporary]/6: a temporary a reference member of the exception object binds persists for the exception
-      -- object's lifetime; the subset does not give it one (S44, MODEL.md 14 [I]; Clang and GCC destroy it at the end
-      -- of the full-expression)
-      if bindsTemp env ety init then
-        return ← err env "a reference member of the exception object bound to a temporary is not in the reference yet"
+      -- object's lifetime, which ends at its last point of potential destruction ([except.throw]/4): the exception
+      -- object owns it (S45, `ownedExtends`; before, a stop; Clang and GCC destroy it before the handler, catalogue
+      -- `exception-object-reference-member-temporary`)
+      let init := ownedExtends env ety (← convertTo env ety r)
       pure { e := .throwE ety init, ty := .basic .void, cat := .prvalue }
     -- [expr.typeid]/6, /7: the type-id's type, a reference's referenced type, cv-unqualified
     | .typeidType ty => do
@@ -9340,6 +9356,163 @@ def programExprs (funs : List TFun) (globals : List TGlobal) : List TExpr :=
   (funs.flatMap fun f => (f.vbody ++ f.body).flatMap (TStmt.exprs 1000000) ++ (f.vinits ++ f.inits ++ f.finish).map (·.2)) ++
     globals.flatMap fun g => g.inits.map (·.2)
 
+/-- `numberExtends` on a list of expressions, each by `g` from the counter its predecessor leaves. -/
+def numberAll (g : Nat → TExpr → Nat × TExpr) (n : Nat) : List TExpr → Nat × List TExpr
+  | [] => (n, [])
+  | e :: es => let (n, e) := g n e; let (n, es) := numberAll g n es; (n, e :: es)
+
+/-- `numberAll` on the expressions of a list of initializations. -/
+def numberInits (g : Nat → TExpr → Nat × TExpr) (n : Nat) : List (List Nat × TExpr) → Nat × List (List Nat × TExpr)
+  | [] => (n, [])
+  | (p, e) :: is => let (n, e) := g n e; let (n, is) := numberInits g n is; (n, (p, e) :: is)
+
+/-- The fresh IDs of the temporaries whose owner is not a declaration (S45, `ownedExtends`): every `TExpr.extend`
+below an argument of a call (`call`, `mcall`, `ctor`, `inherit`: a parameter's initialization) or below the operand of
+a throw-expression (the exception object's) gets the ID `n`, `n + 1`, ... in the order of the tree (`own`: below one;
+an expression contains no declaration, so every `extend` there is an owner's, and a declaration's is never below
+one); the others, a declaration's (`extendRoots`, `extendInits`), keep the ID semantic analysis recorded with its
+const object and type. The counter after the expression too. -/
+def _root_.Cxx.TExpr.numberExt (own : Bool) : Nat → Nat → TExpr → Nat × TExpr
+  | 0, n, e => (n, e)
+  | f + 1, n, e =>
+    let go := TExpr.numberExt own f
+    let arg := TExpr.numberExt true f
+    let one (k : TExpr → TExpr) (a : TExpr) : Nat × TExpr := let (n, a) := go n a; (n, k a)
+    let two (k : TExpr → TExpr → TExpr) (a b : TExpr) : Nat × TExpr :=
+      let (n, a) := go n a; let (n, b) := go n b; (n, k a b)
+    let three (k : TExpr → TExpr → TExpr → TExpr) (a b c : TExpr) : Nat × TExpr :=
+      let (n, a) := go n a; let (n, b) := go n b; let (n, c) := go n c; (n, k a b c)
+    match e with
+    | .intLit .. | .floatLit .. | .strLit .. | .nullPtr | .memPtr _ | .var .. | .old | .rhs | .thisPtr | .zero _
+    | .setDynamic .. | .setState .. | .done .. | .inherited .. | .typeInfo _ | .rethrow | .caught | .caughtValue _
+    | .fullStart | .fullEnd => (n, e)
+    | .extend tmp g t a =>
+      if own then let (n', a) := go (n + 1) a; (n', .extend ⟨n⟩ g t a)
+      else one (.extend tmp g t) a
+    | .load t a => one (.load t) a
+    | .decay a => one .decay a
+    | .intConv b a => one (.intConv b) a
+    | .ptrToBool a => one .ptrToBool a
+    | .floatConv b b' a => one (.floatConv b b') a
+    | .fneg b a => one (.fneg b) a
+    | .farith op b x y s => two (fun x y => .farith op b x y s) x y
+    | .fcmp op b x y s => two (fun x y => .fcmp op b x y s) x y
+    | .arith op b x y s => two (fun x y => .arith op b x y s) x y
+    | .cmp op b x y s => two (fun x y => .cmp op b x y s) x y
+    | .ptrAdd t sub x y s => two (fun x y => .ptrAdd t sub x y s) x y
+    | .ptrDiff x y s => two (fun x y => .ptrDiff x y s) x y
+    | .ptrCmp op x y s => two (fun x y => .ptrCmp op x y s) x y
+    | .memPtrCmp ne k x y s => two (fun x y => .memPtrCmp ne k x y s) x y
+    | .neg b a => one (.neg b) a
+    | .bitNot b a => one (.bitNot b) a
+    | .logNot a => one .logNot a
+    | .shift l b x y => two (.shift l b) x y
+    | .index t first x y => two (.index t first) x y
+    | .logAnd x y => two .logAnd x y
+    | .logOr x y => two .logOr x y
+    | .cond l c x y => three (.cond l) c x y
+    | .assign t l r => two (.assign t) l r
+    | .compound t l r nv => three (.compound t) l r nv
+    | .postIncr t l nv => two (.postIncr t) l nv
+    | .deref a => one .deref a
+    | .addr a => one .addr a
+    -- [expr.call]/7: each argument initializes a parameter
+    | .call fn args s => let (n, args) := numberAll arg n args; (n, .call fn args s)
+    | .mcall c fn obj args first s v =>
+      let (n, obj) := go n obj
+      let (n, args) := numberAll arg n args
+      (n, .mcall c fn obj args first s v)
+    | .ctor c k args s => let (n, args) := numberAll arg n args; (n, .ctor c k args s)
+    | .inherit c k args s omits full sub =>
+      let (n, args) := numberAll arg n args
+      let (n, full) := numberInits go n full
+      let (n, sub) := numberInits go n sub
+      (n, .inherit c k args s omits full sub)
+    | .comma x y => two .comma x y
+    | .enumConv b r a => one (.enumConv b r) a
+    | .temp t a => one (.temp t) a
+    | .constObj a => one .constObj a
+    | .member c k a => one (.member c k) a
+    | .build t inits => let (n, inits) := numberInits go n inits; (n, .build t inits)
+    | .fromVoid t a => one (.fromVoid t) a
+    | .memAccess c x y => two (.memAccess c) x y
+    | .inThis p a => one (.inThis p) a
+    | .activate ds a => one (.activate ds) a
+    | .base c k a => one (.base c k) a
+    | .upcast c k a => one (.upcast c k) a
+    | .downcast c k a => one (.downcast c k) a
+    | .downcastRef c k a => one (.downcastRef c k) a
+    | .dynCast c t a => one (.dynCast c t) a
+    | .dynCastRef c t a => one (.dynCastRef c t) a
+    | .typeidDyn c star a => one (.typeidDyn c star) a
+    | .opCall rev a s => one (fun a => .opCall rev a s) a
+    | .memPtrConv c k a => one (.memPtrConv c k) a
+    | .memPtrCast c k a => one (.memPtrCast c k) a
+    | .asBase a => one .asBase a
+    | .target a => one .target a
+    -- [except.throw]/3: the operand initializes the exception object
+    | .throwE t a => let (n, a) := arg n a; (n, .throwE t a)
+
+/-- `TExpr.numberExt` on the expressions of a statement and of the statements in it, in their order. -/
+def _root_.Cxx.TStmt.numberExt : Nat → Nat → TStmt → Nat × TStmt
+  | 0, n, s => (n, s)
+  | f + 1, n, s =>
+    let ex := TExpr.numberExt false 1000000
+    let go := TStmt.numberExt f
+    let stmts (n : Nat) (ss : List TStmt) : Nat × List TStmt :=
+      ss.foldl (fun (n, out) s => let (n, s) := go n s; (n, out ++ [s])) (n, [])
+    let opt (n : Nat) (o : Option TExpr) : Nat × Option TExpr :=
+      match o with
+      | some e => let (n, e) := ex n e; (n, some e)
+      | none => (n, none)
+    let optS (n : Nat) (o : Option TStmt) : Nat × Option TStmt :=
+      match o with
+      | some s => let (n, s) := go n s; (n, some s)
+      | none => (n, none)
+    match s with
+    | .expr l e => let (n, e) := ex n e; (n, .expr l e)
+    | .decl l id ty z is => let (n, is) := numberInits ex n is; (n, .decl l id ty z is)
+    | .block ss => let (n, ss) := stmts n ss; (n, .block ss)
+    | .group ss => let (n, ss) := stmts n ss; (n, .group ss)
+    | .ifS c t e => let (n, c) := ex n c; let (n, t) := go n t; let (n, e) := optS n e; (n, .ifS c t e)
+    | .whileS c b => let (n, c) := ex n c; let (n, b) := go n b; (n, .whileS c b)
+    | .doS b c => let (n, b) := go n b; let (n, c) := ex n c; (n, .doS b c)
+    | .forS i c it b =>
+      let (n, i) := optS n i; let (n, c) := opt n c; let (n, it) := opt n it; let (n, b) := go n b
+      (n, .forS i c it b)
+    | .ret l e => let (n, e) := opt n e; (n, .ret l e)
+    | .switchS c vs d b => let (n, c) := ex n c; let (n, b) := go n b; (n, .switchS c vs d b)
+    | .caseL v b => let (n, b) := go n b; (n, .caseL v b)
+    | .defaultL b => let (n, b) := go n b; (n, .defaultL b)
+    | .brk | .cont | .nop | .staticInit .. => (n, s)
+    | .tryS b hs =>
+      let (n, b) := stmts n b
+      let (n, hs) := hs.foldl (fun (n, out) h =>
+        let (n, is) := numberInits ex n h.inits
+        let (n, body) := stmts n h.body
+        (n, out ++ [{ h with inits := is, body := body }])) (n, [])
+      (n, .tryS b hs)
+
+/-- S45: the temporaries of the program whose owner is a by-value parameter or the exception object (`ownedExtends`)
+numbered from `n`, the number of temporaries semantic analysis named (`Env.nextTemp`), so that their IDs are
+distinct from each other and from every declaration's: the analysis of an expression returns no `Env`, so it cannot
+draw them from `Env.nextTemp` itself. No other ID changes, and a program without such a temporary is unchanged. -/
+def numberExtends (n : Nat) (funs : List TFun) (globals : List TGlobal) : List TFun × List TGlobal :=
+  let stmts (n : Nat) (ss : List TStmt) : Nat × List TStmt :=
+    ss.foldl (fun (n, out) s => let (n, s) := TStmt.numberExt 1000000 n s; (n, out ++ [s])) (n, [])
+  let ex := TExpr.numberExt false 1000000
+  let (n, funs) := funs.foldl (fun (n, out) f =>
+    let (n, vbody) := stmts n f.vbody
+    let (n, body) := stmts n f.body
+    let (n, vinits) := numberInits ex n f.vinits
+    let (n, inits) := numberInits ex n f.inits
+    let (n, finish) := numberInits ex n f.finish
+    (n, out ++ [{ f with vbody := vbody, body := body, vinits := vinits, inits := inits, finish := finish }])) (n, [])
+  let (_, globals) := globals.foldl (fun (n, out) g =>
+    let (n, inits) := numberInits ex n g.inits
+    (n, out ++ [{ g with inits := inits }])) (n, [])
+  (funs, globals)
+
 /-- The types of the `type_info` objects a typed expression names statically ([expr.typeid]/5, /6), in
 the order they appear. -/
 def _root_.Cxx.TExpr.typeInfoTys : Nat → TExpr → List Ty
@@ -9671,6 +9844,8 @@ def finish (env : Env) (prog : Program) : Except Err Program := do
         let globals := tiGlobals ++ globals
         -- [class.cdtor]/1: the classes of objects with a non-trivial constructor
         let nontrivialCtors := (env.classes.filter fun ci => ci.ctors.any (fun c => c.user || c.inh.isSome) || !ci.trivialDefault || !ci.trivialCopy).map (·.id)
+        -- S45: fresh IDs for the temporaries parameters and exception objects own
+        let (funs, globals) := numberExtends env.nextTemp funs globals
         pure { prog with funs := funs, layouts := env.layouts, dtors := dtors, functions := env.fns, main := main,
                          vars := env.vars, vtables := vtables, dynClasses := dynClasses, globals := globals,
                          nontrivialCtors := nontrivialCtors, excClasses := excClasses, nothrowFns := env.nothrowFns,
