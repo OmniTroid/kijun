@@ -72,6 +72,10 @@ struct Alloc {
   // the entries of its subobjects whose state a step of semantic analysis set, in Machine::stateEntries
   // (NONE for none). Not a cell.
   u32 states = 0xffffffffu;
+  // Its complete object is a const object whose initialization is complete ([basic.type.qualifier]/1,
+  // [dcl.type.cv]/4; Alloc.const in Machine.lean): one semantic analysis recorded (Program::constObjs,
+  // TK::ConstObj), set at the end of its initialization (markConst), or a string literal object.
+  bool isConst = false;
 };
 // A subobject's construction state, by its canonical path (in Machine::statePaths), and the next
 // entry of its allocation.
@@ -576,6 +580,43 @@ struct Machine {
     out = cur;
     return has;
   }
+  // The most derived object ([intro.object]/6) the subobject at `l` is in, of the array object or other object
+  // at the first `q` steps of its path: those steps extended through the elements of arrays (mostDerivedAt).
+  u32 mostDerivedAt(const Loc& l, u32 q) const {
+    while (q < l.pathN && types[typeAt(allocs[l.alloc].ty, l.path, q)].kind == TyKind::Array) q++;
+    return q;
+  }
+  // [dcl.type.cv]/4, [basic.type.qualifier]/1: whether the subobject at `l` (by its canonical path) is part of a
+  // const object whose const semantics are in effect: of its complete object if that is one (Alloc::isConst),
+  // or of a member of a const-qualified type on the path (Layouts::isConstMember); not while the most derived
+  // object of that const object is under construction or destruction ([class.ctor.general]/4, [class.dtor]/5),
+  // by its construction state: in effect where it is constructed or none is tracked (constInEffect).
+  bool constInEffect(const Loc& l) const {
+    auto settled = [&](u32 q) {
+      Loc m = l;
+      m.pathN = mostDerivedAt(l, q);
+      CState st;
+      return !stateOf(m, st) || st == CState::Constructed;
+    };
+    if (allocs[l.alloc].isConst && settled(0)) return true;
+    for (u32 n = 0; n < l.pathN; n++) {
+      TypeId at = typeAt(allocs[l.alloc].ty, l.path, n);
+      if (types[at].kind != TyKind::Class) continue;
+      const ClassLayout* c = L.cls(types[at].cls);
+      if (c && L.isConstMember(*c, l.path[n]) && settled(n + 1)) return true;
+    }
+    return false;
+  }
+  // The complete object of allocation `a` is a const object from now on, its initialization complete
+  // ([dcl.type.cv]/4; setConst); markConst for the object `o` if semantic analysis recorded it as one.
+  void setConst(u32 a) { allocs[a].isConst = true; }
+  void markConst(Obj o, u32 a) {
+    for (u32 i = 0; i < prog.constObjs.n; i++)
+      if (prog.constObjs[i] == o) {
+        setConst(a);
+        return;
+      }
+  }
   // The subobject at `l` enters state `st`: a step of semantic analysis's (setStateAt).
   void setStateAt(const Loc& l, CState st) {
     for (u32 i = allocs[l.alloc].states; i != NONE; i = stateEntries[i].next) {
@@ -951,7 +992,11 @@ struct Machine {
   }
   // Assignment to the object at `l` through a glvalue of type `ty`.
   bool writeAt(const Loc& l, TypeId ty, const Val& v) {
-    return live(l.alloc) && checkAccess(l, ty) && checkActive(l, false) && storeVal(l, v);
+    if (!live(l.alloc) || !checkAccess(l, ty) || !checkActive(l, false)) return false;
+    // [dcl.type.cv]/4: a modification of a const object during its lifetime ([expr.assign], [expr.post.incr],
+    // [expr.pre.incr]); initialization is not one (storeVal)
+    if (constInEffect(l)) return ub("[dcl.type.cv]/4", "modification of a const object during its lifetime");
+    return storeVal(l, v);
   }
   // Whether the object at the first `n` steps of `l` is a union.
   bool unionAt(const Loc& l, u32 n) const {
@@ -1924,7 +1969,7 @@ struct Machine {
   bool isLvalue(u32 e) const {
     const TExpr& x = prog.exprs[e];
     switch (x.kind) {
-      case TK::Var: case TK::Deref: case TK::Assign: case TK::Compound: case TK::StrLit: case TK::Temp:
+      case TK::Var: case TK::Deref: case TK::Assign: case TK::Compound: case TK::StrLit: case TK::Temp: case TK::ConstObj:
       case TK::Member: case TK::MemAccess: case TK::Activate: case TK::Base: case TK::Caught: case TK::TypeInfo:
         return true;
       case TK::Cond: return x.flag;
@@ -2028,6 +2073,7 @@ struct Machine {
           if (same) { l.alloc = o.alloc; return true; }
         }
         Alloc a{strType(x.basic, x.argsN), true, cells.n, x.argsN};
+        a.isConst = true;   // [lex.string]/1: an array of const elements, a const object ([dcl.type.cv]/4)
         for (u32 k = 0; k < x.argsN; k++) {
           cells.push(Cell{true, intVal(convert(x.basic, prog.units[x.argsFrom + k]))});
           cellW.push(0);
@@ -2053,6 +2099,11 @@ struct Machine {
         // [class.temporary]/11: temporaries are destroyed in the reverse order of their
         // initialization, so one is listed once its initialization is complete
         temps.push(l.alloc);
+        return true;
+      case TK::ConstObj:
+        // [dcl.type.cv]/4: a temporary that is a const object, from the end of its initialization
+        if (!evalL(x.a, old, rhs, l)) return false;
+        setConst(l.alloc);
         return true;
       case TK::Activate: {
         // [class.union.general]/5: after the value computation of the operands and before the
@@ -2848,7 +2899,11 @@ struct Machine {
     if (!tick()) return false;
     u32 savedBase = frameBase, savedLocals = locals.n;
     frameBase = locals.n;
-    for (u32 i = 0; i < params.n; i++) locals.push(Bind{Obj::ofVar(prog.params[f->paramsFrom + i].var), params[i]});
+    for (u32 i = 0; i < params.n; i++) {
+      locals.push(Bind{Obj::ofVar(prog.params[f->paramsFrom + i].var), params[i]});
+      // [dcl.type.cv]/4: a const parameter is a const object, initialized before the body runs
+      markConst(Obj::ofVar(prog.params[f->paramsFrom + i].var), params[i]);
+    }
     Flow flow;
     Val ret;
     Val savedThis = thisVal;
@@ -2951,6 +3006,8 @@ struct Machine {
           if (unwinds(callDepth)) allocs[a].live = false;
           return false;
         }
+        // [dcl.type.cv]/4: a const object from the end of its initialization
+        if (!seeking) markConst(s.obj, a);
         made.push(a);
       } else if (s.kind == TS::Group) {
         if (!execSeq(prog.lists.p + s.listFrom, s.listN, made, flow, ret)) return false;
@@ -3037,6 +3094,7 @@ struct Machine {
           }
           return false;
         }
+        if (!g.constant) markConst(g.obj, globals[gi].alloc);
         // [I] constructed, for the order of destruction ([basic.start.term]/4), when its initialization
         // completes, a constant-initialized one as if dynamically initialized
         staticPhase[gi] = 2;
@@ -3157,9 +3215,13 @@ struct Machine {
         // [dcl.init.ref]/5: a temporary holding the converted value, which the reference binds to
         tmp = alloc(h.tempTy, false);
         Val cv;
-        good = caughtValue(h.tempTy, cv) && storeVal(Loc{tmp, {}, 0}, cv) && storeVal(Loc{v, {}, 0}, ptrVal(addrOf(Loc{tmp, {}, 0})));
+        good = caughtValue(h.tempTy, cv) && storeVal(Loc{tmp, {}, 0}, cv);
+        if (good) markConst(h.temp, tmp);
+        good = good && storeVal(Loc{v, {}, 0}, ptrVal(addrOf(Loc{tmp, {}, 0})));
       } else {
         good = full([&] { return initList(Loc{v, {}, 0}, h.initFrom, h.initN, true); });
+        // [dcl.type.cv]/4: a handler's const variable is a const object
+        if (good) markConst(h.var, v);
       }
       inCaught = savedIn;
       caughtAlloc = savedA;
@@ -3290,6 +3352,7 @@ struct Machine {
             good = terminateAt(gd, good);
           }
           if (!good) return false;
+          markConst(g.obj, globals[i].alloc);
         }
         // a type_info object is never destroyed ([expr.typeid]/1: unspecified, as the Itanium C++ ABI's)
         if (phase == 1 && !g.block && g.obj.typeInfo == NONE) constructed.push(i);

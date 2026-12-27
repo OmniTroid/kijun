@@ -177,7 +177,9 @@ structure Ref where
 `static_cast` ([expr.static.cast]) or `dynamic_cast` ([expr.dynamic.cast]). -/
 inductive CastKind where
   | cstyle | functional | static | dynamic
-  deriving BEq, Repr
+  /-- `const_cast` ([expr.const.cast]). -/
+  | const
+  deriving DecidableEq, Repr
 
 mutual
 /-- Expressions, as parsed ([expr]). -/

@@ -1227,9 +1227,11 @@ def postfixExpr (st : State) (fuel : Nat) : P Expr := fun ts =>
   match fuel with
   | 0 => fail ts "expression too deeply nested"
   | fuel + 1 =>
-    -- static_cast < type-id > ( expression ), dynamic_cast < type-id > ( expression ), [expr.post.general]
-    if isKw "static_cast" ts || isKw "dynamic_cast" ts then do
-      let kind := if isKw "static_cast" ts then CastKind.static else CastKind.dynamic
+    -- static_cast < type-id > ( expression ), dynamic_cast < type-id > ( expression ),
+    -- const_cast < type-id > ( expression ), [expr.post.general]
+    if isKw "static_cast" ts || isKw "dynamic_cast" ts || isKw "const_cast" ts then do
+      let kind := if isKw "static_cast" ts then CastKind.static
+        else if isKw "dynamic_cast" ts then CastKind.dynamic else CastKind.const
       let (_, ts) ← expect "<" (ts.drop 1)
       let ((c, t), ts) ← typeId st ts
       let (_, ts) ← expect ">" ts
@@ -1237,8 +1239,8 @@ def postfixExpr (st : State) (fuel : Nat) : P Expr := fun ts =>
       let (e, ts) ← expression st fuel ts
       let (_, ts) ← expect ")" ts
       postfixRest st fuel (.cast kind c t e) ts
-    else if isKw "reinterpret_cast" ts || isKw "const_cast" ts then
-      fail ts "this cast is not in the reference yet"
+    else if isKw "reinterpret_cast" ts then
+      fail ts "a reinterpret_cast is not in the reference yet"
     -- typeid ( type-id ), typeid ( expression ), [expr.post.general]; [dcl.ambig.res]/2: what could
     -- be a type-id is one, as for sizeof
     else if isKw "typeid" ts then do

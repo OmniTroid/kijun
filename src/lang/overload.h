@@ -150,6 +150,58 @@ inline bool qualConv(const Types& types, TypeId a, TypeId b) {
   return r;
 }
 
+// The type of a qualification-decomposition ([conv.qual]/1): the levels `l` (from `from`, `n` of them) over `u`
+// (Overload.compose).
+inline TypeId compose(Types& mut, const Level* l, u32 n, TypeId u) {
+  for (u32 i = n; i > 0; i--) {
+    const Level& x = l[i - 1];
+    u = x.cls.v == lookup::ClassId{}.v ? mut.ptr(x.c, u) : mut.memPtr(x.cls, x.c, u);
+  }
+  return u;
+}
+// [expr.const.cast]/3: an object pointer type ([basic.compound]/3) or a pointer to data member type
+// (Overload.objectPtr).
+inline bool objectPtr(const Types& types, TypeId t) {
+  const Type& x = types[t];
+  if (x.kind == TyKind::Ptr) return types[x.inner].kind != TyKind::Func;
+  return x.kind == TyKind::MemPtr;
+}
+// [expr.const.cast]/3: similar object pointer or pointer to data member types with the same levels
+// (Overload.constCastable).
+inline bool constCastable(const Types& types, TypeId a, TypeId b) {
+  return objectPtr(types, a) && objectPtr(types, b) && similar(types, a, b);
+}
+// [expr.const.cast]/6: a conversion from `a` to `b` casts away constness: different types and, for some `n` up
+// to the levels of both, no qualification conversion from `a` to the type with `a`'s levels and `U` and `b`'s
+// qualifications at its first `n` levels (Overload.castsAwayConst).
+inline bool castsAwayConst(const Types& types, Types& mut, TypeId a, TypeId b) {
+  if (a == b) return false;
+  Vec<Level> la, lb;
+  TypeId ua = decompose(types, a, la);
+  decompose(types, b, lb);
+  bool r = false;
+  u32 m = la.n < lb.n ? la.n : lb.n;
+  for (u32 n = 0; n <= m && !r; n++) {
+    Vec<Level> l3;
+    for (u32 i = 0; i < la.n; i++) l3.push(Level{la[i].cls, i < n ? lb[i].c : la[i].c});
+    r = !qualConv(types, a, compose(mut, l3.p, l3.n, ua));
+    free(l3.p);
+  }
+  free(la.p);
+  free(lb.p);
+  return r;
+}
+// [expr.cast]/4: the type of the static_cast of a static_cast followed by a const_cast: `to` with the
+// qualification of `from` added at each level the two have in common (Overload.addConstOf).
+inline TypeId addConstOf(const Types& types, Types& mut, TypeId to, TypeId from) {
+  const Type t = types[to], f = types[from];   // copies: interning may move the table
+  if (t.kind == TyKind::Ptr && f.kind == TyKind::Ptr)
+    return mut.ptr(t.c || f.c, addConstOf(types, mut, t.inner, f.inner));
+  if (t.kind == TyKind::MemPtr && f.kind == TyKind::MemPtr)
+    return mut.memPtr(t.cls, t.c || f.c, addConstOf(types, mut, t.inner, f.inner));
+  return to;
+}
+
 // ---- [over.ics.rank]/4 ----
 
 inline bool isPtrToBool(const Conv& c) { return c.kind == ConvKind::Bool && c.fromPointer; }

@@ -78,6 +78,7 @@ enum class EKind : u8 {
   MemberQ,      // `a.C::member` or, with `boolean`, `a->C::member`: member access by a qualified-id
                 // whose nested-name-specifier designates the class `ty` ([expr.ref])
   DynamicCast,  // `dynamic_cast < ty > ( a )` ([expr.dynamic.cast]; CastKind.dynamic)
+  ConstCast,    // `const_cast < ty > ( a )` ([expr.const.cast]; CastKind.const)
   TypeidType,   // `typeid ( ty )` ([expr.typeid]/6)
   TypeidExpr,   // `typeid ( a )` ([expr.typeid]/3 to /5), the parentheses of `a` dropped
   Throw         // throw-expression ([expr.throw]): `throw a`, or `throw` without an operand (`a` NONE)
@@ -747,7 +748,12 @@ enum class TK : u8 {
   // TExpr.fullStart, TExpr.fullEnd): the temporaries the initializations between them create are destroyed
   // at its end ([class.temporary]/4). Around a default member initializer a constructor uses, and around a
   // mem-initializer of several steps; not an initialization of the subobject at its path.
-  FullStart, FullEnd
+  FullStart, FullEnd,
+  // A temporary that is a const object ([basic.type.qualifier]/1; TExpr.constObj): the glvalue `a` (a Temp) of a
+  // prvalue of a const-qualified type, a class prvalue of type `const T` ([expr.type]/2) or one a reference to
+  // const binds ([dcl.init.ref]/5: `cv1 T4`); its allocation is a const object from the end of its
+  // initialization (Alloc::isConst, [dcl.type.cv]/4).
+  ConstObj
 };
 // The construction state of a class object (CState in Elab.lean, MODEL.md 9.1), Ramananandro's chain.
 enum class CState : u8 { Unconstructed, Started, BasesConstructed, Constructed, StartedDestructing, DestructingBases, Destructed };
@@ -1028,6 +1034,9 @@ struct ClassLayout {
   u64 nvalign = 0;
   lookup::ClassId primaryV{};
   bool nearlyEmpty = false;
+  // The indices of its non-static data members of a const-qualified type or an array type of const elements,
+  // in Layouts::constIdx ([basic.type.qualifier]/1; ClassLayout.constMembers).
+  u32 constFrom = 0, constN = 0;
   bool isVirtualSlot(u32 k) const { return k < nbases && k < 64 && ((virtMask >> k) & 1); }
   u32 nvCellsN() const { return cellsN - vcells; }
   u32 nvEmptiesN() const { return emptiesN - vempties; }
@@ -1044,6 +1053,7 @@ struct Layouts {
   Vec<lookup::ClassId> emptyCls;
   Vec<lookup::ClassId> vbaseIds;
   Vec<u64> vbaseOffs;
+  Vec<u32> constIdx;
   bool anyVirtual = false;   // some class has a virtual base class (Layouts.anyVirtual)
   struct EnumBase { lookup::EnumId id; Basic underlying; };
   Vec<EnumBase> enums;
@@ -1068,6 +1078,12 @@ struct Layouts {
   // subobject's non-virtual part, none for the place of a virtual base class.
   u32 memberCells(const Types& types, const ClassLayout& c, u32 k) const;
   lookup::ClassId vbase(const ClassLayout& c, u32 j) const { return vbaseIds[c.vbasesFrom + j]; }
+  // Member `k` of the class is of a const-qualified type (ClassLayout.constMembers).
+  bool isConstMember(const ClassLayout& c, u32 k) const {
+    for (u32 i = 0; i < c.constN; i++)
+      if (constIdx[c.constFrom + i] == k) return true;
+    return false;
+  }
   // The canonical path of the subobject at `path` of an object of type `root` (Layouts.canon), into
   // `out`; false if it is longer than `cap`.
   bool canon(const Types& types, TypeId root, const u32* path, u32 n, u32* out, u32& outN, u32 cap) const;
@@ -1132,6 +1148,11 @@ struct Program {
   // The types of the type_info objects ([expr.typeid]/1; Program.typeInfos): entry `k` is the global
   // Obj::ofTypeInfo(k), its name the Itanium mangled name in its initialization.
   Vec<TypeId> typeInfos;
+  // The complete objects that are const objects ([basic.type.qualifier]/1; Program.constObjs): the variables
+  // of a const-qualified type or an array type of const elements, parameters and handlers' variables
+  // included, the temporaries a reference to const binds, and the type_info objects; the machine makes each a
+  // const object at the end of its initialization ([dcl.type.cv]/4).
+  Vec<Obj> constObjs;
   const TFun* def(lookup::FunId f) const { return f.v < defOf.n && defOf[f.v] != NONE ? &funs[defOf[f.v]] : nullptr; }
 };
 

@@ -82,6 +82,7 @@ def expr (o : Seq) : Nat → TExpr → TExpr
     | .comma x y => .comma (go x) (go y)
     | .enumConv b r a => .enumConv b r (go a)
     | .temp t a => .temp t (go a)
+    | .constObj a => .constObj (go a)
     | .member c k a => .member c k (go a)
     | .build t inits => .build t (inits.map fun (p, x) => (p, go x))
     | .fromVoid t a => .fromVoid t (go a)

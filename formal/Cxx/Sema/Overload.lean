@@ -143,7 +143,7 @@ function pointers. -/
 pointer to member of a class. -/
 inductive Level where
   | ptr | memPtr (cls : Lookup.ClassId)
-  deriving BEq, Repr
+  deriving DecidableEq, Repr
 
 /-- The qualification-decomposition of a type: `cv_1 ... cv_n` (`const` or not) with the levels
 `P_0 ... P_{n-1}`, and `U`. A prvalue has no top-level qualification, so `cv_0` is empty. -/
@@ -174,6 +174,43 @@ where
     | [] => true
     | ((_, c1), (_, c2)) :: rest =>
       (c2 || !c1) && (c1 == c2 || constAbove) && go (constAbove && c2) rest
+
+/-- The type of a qualification-decomposition ([conv.qual]/1): its levels over `U`. -/
+def compose : List (Level × Bool) → Ty → Ty
+  | [], u => u
+  | (.ptr, c) :: l, u => .ptr c (compose l u)
+  | (.memPtr cls, c) :: l, u => .memPtr cls c (compose l u)
+
+/-- [expr.const.cast]/3: an object pointer type ([basic.compound]/3: a pointer to an object type or to
+`void`) or a pointer to data member type, the subset's pointers to members being to data members. -/
+def objectPtr : Ty → Bool
+  | .ptr _ (.func ..) => false
+  | .ptr .. | .memPtr .. => true
+  | _ => false
+
+/-- [expr.const.cast]/3: a prvalue of type `T1` converts to `T2` by a const_cast if they are similar object
+pointer or pointer to data member types whose qualification-decompositions have each `P^1_i` the same as
+`P^2_i`: in the subset, whose levels have no arrays of unknown bound (nor arrays: pointers to arrays are
+outside it), similar types ([conv.qual]/2). -/
+def constCastable (t1 t2 : Ty) : Bool := objectPtr t1 && objectPtr t2 && similar t1 t2
+
+/-- [expr.const.cast]/6: a conversion from `T1` to `T2` casts away constness if they are different and, for
+some `n` up to the levels of both, there is no qualification conversion ([conv.qual]/3) from `T1` to the
+type with `T1`'s levels `P^1_0 ... P^1_{n-1}` and `U_1` and `T2`'s qualifications `cv^2_1 ... cv^2_n` (a
+prvalue has no `cv_0`). -/
+def castsAwayConst (t1 t2 : Ty) : Bool :=
+  let (l1, u1) := decompose t1
+  let (l2, _) := decompose t2
+  t1 != t2 && (List.range (min l1.length l2.length + 1)).any fun n =>
+    !qualConv t1 (compose ((l1.take n).zip (l2.take n) |>.map (fun ((p, _), (_, c)) => (p, c))) (compose (l1.drop n) u1))
+
+/-- [expr.cast]/4: for a static_cast followed by a const_cast, the type of the static_cast: the target type
+with the qualification of the operand's type added at each level the two have in common, so that the
+static_cast casts away no constness ([expr.static.cast]/1) and the const_cast converts to the target. -/
+def addConstOf : Ty → Ty → Ty
+  | .ptr tc tt, .ptr fc ft => .ptr (tc || fc) (addConstOf tt ft)
+  | .memPtr k tc tt, .memPtr _ fc ft => .memPtr k (tc || fc) (addConstOf tt ft)
+  | t, _ => t
 
 /-! [over.ics.rank]/4: standard conversion sequences of the same rank. -/
 

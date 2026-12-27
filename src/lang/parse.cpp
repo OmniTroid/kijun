@@ -2044,21 +2044,22 @@ struct Parser {
       ast.exprs[r].boolean = true;   // static_cast, not C-style or functional notation
       return postfixRest(r);
     }
-    if (isKw("dynamic_cast")) {
-      // dynamic_cast < type-id > ( expression ), [expr.post.general]
+    if (isKw("dynamic_cast") || isKw("const_cast")) {
+      // dynamic_cast < type-id > ( expression ), const_cast < type-id > ( expression ), [expr.post.general]
+      bool dyn = isKw("dynamic_cast");
       pos++;
       bool c;
       TypeId t;
       u32 e;
       if (!expect("<") || !typeId(c, t) || !expect(">") || !expect("(") || !expression(e) || !expect(")"))
         return false;
-      r = mk(EKind::DynamicCast, ln);
+      r = mk(dyn ? EKind::DynamicCast : EKind::ConstCast, ln);
       ast.exprs[r].tyConst = c;
       ast.exprs[r].ty = t;
       ast.exprs[r].a = e;
       return postfixRest(r);
     }
-    if (isKw("reinterpret_cast") || isKw("const_cast")) return fail("this cast is not in the reference yet");
+    if (isKw("reinterpret_cast")) return fail("a reinterpret_cast is not in the reference yet");
     if (isKw("typeid")) {
       // typeid ( type-id ), typeid ( expression ), [expr.post.general]; [dcl.ambig.res]/2: what could be a
       // type-id is one, as for sizeof

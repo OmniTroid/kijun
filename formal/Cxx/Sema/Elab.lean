@@ -195,6 +195,11 @@ inductive TExpr where
   /-- Temporary materialization ([conv.rval]): an lvalue for a new object of the type
   holding the value, destroyed at the end of the full-expression ([class.temporary]/4). -/
   | temp : Ty → TExpr → TExpr
+  /-- A temporary that is a const object ([basic.type.qualifier]/1): the glvalue `temp` of a prvalue of a
+  const-qualified type, a class prvalue of type `const T` ([expr.type]/2) or the prvalue a reference to const
+  binds, whose type [dcl.init.ref]/5 considers to be `cv1 T4`. Its allocation is a const object from the end of
+  its initialization on ([dcl.type.cv]/4, `Alloc.const`, MODEL.md 9.1). -/
+  | constObj : TExpr → TExpr
   /-- The member subobject with index `k` of an object of class `cls` ([expr.ref]/8). -/
   | member : ClassId → Nat → TExpr → TExpr
   /-- A prvalue of class type initialized by aggregate or value initialization: the object
@@ -562,11 +567,18 @@ structure Program where
   polymorphic class: the type and its name, `name()` (the Itanium C++ ABI's mangled name, `Mangle`; a
   policy entry of component 12). Entry `k` is the object `Obj.typeInfo k`, a global of `globals`. -/
   typeInfos : List (Ty × String) := []
+  /-- The complete objects that are const objects ([basic.type.qualifier]/1), by their objects: the variables of
+  a const-qualified type or of an array type of const elements, parameters and handlers' variables included, the
+  temporaries a reference to const binds, which [dcl.init.ref]/5 materializes as `cv1 T4`, and the `type_info`
+  objects ([expr.typeid]/1: `const std::type_info`); never the exception object ([except.throw]/3). The machine
+  makes each a const object at the end of its initialization (`Alloc.const`, [dcl.type.cv]/4); the temporaries
+  of full-expressions are `TExpr.constObj`, string literal objects const by their type ([lex.string]/1). -/
+  constObjs : List Obj := []
 
 /-- The operands of a typed expression. -/
 def _root_.Cxx.TExpr.kids : TExpr → List TExpr
   | .load _ a | .decay a | .intConv _ a | .ptrToBool a | .floatConv _ _ a | .fneg _ a | .neg _ a
-  | .bitNot _ a | .logNot a | .deref a | .addr a | .enumConv _ _ a | .temp _ a | .member _ _ a
+  | .bitNot _ a | .logNot a | .deref a | .addr a | .enumConv _ _ a | .temp _ a | .constObj a | .member _ _ a
   | .fromVoid _ a | .inThis _ a | .activate _ a | .base _ _ a | .upcast _ _ a | .downcast _ _ a | .asBase a
   | .target a | .memPtrConv _ _ a | .memPtrCast _ _ a | .dynCast _ _ a | .dynCastRef _ _ a | .throwE _ a
   | .typeidDyn _ _ a | .opCall _ a _ => [a]
@@ -1273,6 +1285,8 @@ structure Env where
   locals : List LocalEnt := []
   /-- The member functions defined so far, and their bodies. -/
   methods : List TFun := []
+  /-- The complete objects declared so far that are const objects (`Program.constObjs`). -/
+  constObjs : List Obj := []
   /-- The table of functions (`Entities.lean`): the functions declared so far, by their keys. -/
   fns : Lookup.Funs := #[]
   /-- The static data members a class definition defines in its member-specification, with their
@@ -1612,13 +1626,18 @@ def Env.usingDecl (env : Env) (u : UsingDecl) : Except Err Env := do
     return ← err env (Lookup.usingPairConflictMessage u.name)
   pure env
 
+/-- The temporary a prvalue of type `t` with the value or initialization `e` materializes ([conv.rval]), a
+const object if the prvalue's type is const-qualified (`c`: a class prvalue of type `const T`, [expr.type]/2, or
+one a reference to const binds, [dcl.init.ref]/5; `TExpr.constObj`). -/
+def tempOf (c : Bool) (t : Ty) (e : TExpr) : TExpr := if c then .constObj (.temp t e) else .temp t e
+
 /-- A discarded-value expression ([expr.context]/2): the lvalue-to-rvalue conversion is not applied
 (the subset has no volatile glvalues), and a prvalue of class type is materialized: the temporary
 materialization conversion creates the object it initializes, destroyed at the end of the
 full-expression ([class.temporary]/2, /4). -/
 def discard (r : R) : TExpr :=
   match r.ty, r.cat with
-  | .classT _, .prvalue => .temp r.ty r.e
+  | .classT _, .prvalue => tempOf r.const r.ty r.e
   | _, _ => r.e
 
 /-- To a prvalue: lvalue-to-rvalue and array-to-pointer conversions ([conv.lval], [conv.array]).
@@ -2041,7 +2060,7 @@ def Env.asBase (env : Env) (t : Ty) (r : R) (anyAccess : Bool := false) : Except
     if !anyAccess && !env.baseOk b d then err env "the base class is inaccessible here"
     else do
       if r.cat == .prvalue then env.dtorCheck r.ty     -- [class.temporary]/1
-      let (e, cat) := if r.cat == .prvalue then (TExpr.temp r.ty r.e, Cat.xvalue) else (r.e, r.cat)
+      let (e, cat) := if r.cat == .prvalue then (tempOf r.const r.ty r.e, Cat.xvalue) else (r.e, r.cat)
       pure { r with e := env.toBaseL d p e, ty := t, cat := cat, zeroLit := false }
   | _, _, _ => pure r
 
@@ -2056,7 +2075,7 @@ def Env.after (outer inner : Env) : Env :=
                methods := inner.methods, defined := inner.defined, staticsDefined := inner.staticsDefined,
                fns := inner.fns, decls := inner.decls, point := inner.point, staticGlobals := inner.staticGlobals,
                nothrowFns := inner.nothrowFns, implClasses := inner.implClasses, funs := inner.funs,
-               locals := inner.locals }
+               locals := inner.locals, constObjs := inner.constObjs }
 
 /-- `outer` with what the constant evaluation of `inner` knows of its variables (`consts`, `potential`,
 `unread`, `cxVars`), where the declarations of a class or of its static data members, at namespace scope,
@@ -2474,6 +2493,18 @@ def arrayConst : Ty → Bool
   | .array c _ _ => c
   | _ => false
 
+/-- [basic.type.qualifier]/1, /3: whether an object declared with the top-level const `c` and the type `t` is a
+const object: of a const-qualified type, or of an array type whose elements are const (the parser puts an
+array's const in its elements, at every level); a reference is not an object ([dcl.ref]/1). -/
+def constObject (c : Bool) : Ty → Bool
+  | .ref .. => false
+  | t@(.array ..) => arrayConst t
+  | _ => c
+
+/-- `env` with the complete object `o` recorded as a const object if `isConst` (`Program.constObjs`). -/
+def Env.markConst (env : Env) (o : Obj) (isConst : Bool) : Env :=
+  if isConst then { env with constObjs := o :: env.constObjs } else env
+
 /-- The type an unscoped enumeration promotes to: [conv.prom]/3 when its underlying type
 is not fixed, /4 when it is. -/
 def enumPromoted (t : Target) (i : EnumInfo) : Basic :=
@@ -2833,7 +2864,7 @@ def copyFrom (env : Env) (id : ClassId) (r : R) (direct : Bool) : Except Err TEx
   | some ci =>
     if r.cat == .prvalue && r.ty == .classT id then .ok r.e
     else do
-      let r := if r.cat == .prvalue then { r with e := .temp r.ty r.e, cat := .xvalue } else r
+      let r := if r.cat == .prvalue then { r with e := tempOf r.const r.ty r.e, cat := .xvalue } else r
       match ← chooseCtor ci 1 (if direct then .direct else .copy) (fun pt _ => icsArg env pt r) with
       | .none => err env "no constructor of the class can copy this object"
       | .ambiguous => err env "the choice of constructor is ambiguous"                 -- [over.match.best.general]/3
@@ -3024,7 +3055,8 @@ def bindRefWith (conv : Ty → R → Except Err TExpr) (env : Env) (c : Bool) (t
     let v ← conv t r
     match use with
     | .variable => do env.dtorCheck t; pure (.intLit .int 0, some v)
-    | .argument => do env.dtorCheck t; pure (.addr (.temp t v), none)
+    -- [dcl.init.ref]/5: the prvalue's type considered `cv1 T4`, a reference to const's: a const object
+    | .argument => do env.dtorCheck t; pure (.addr (.constObj (.temp t v)), none)
     | .returned | .member | .memInit => temporary
 
 
@@ -3274,7 +3306,7 @@ def selectAssign (env : Env) (ci : ClassInfo) (obj : R) (arg : Arg) : Except Err
     let v ← match arg.conv (pt c) a.move with
       | .ok v => pure v
       | .error e => if isNotYet e then .error e else return .error e
-    let oe := if obj.cat == .prvalue then TExpr.temp xt obj.e else obj.e
+    let oe := if obj.cat == .prvalue then tempOf obj.const xt obj.e else obj.e
     -- [expr.call]/7, [expr.ref]/9: the object converted to the class of which the operator is a direct
     -- member; [namespace.udecl]/15: a using-declarator designates a base class member, not a subobject
     let oe ← if c.cls == ci.id then pure oe else match env.path? ci.id c.cls with
@@ -3430,12 +3462,193 @@ def binaryOp (env : Env) (op : String) (l r : R) : Except Err R := do
       | _, _ => err env s!"operator '{op}' is not in the reference yet"
   | _, _ => err env s!"invalid operands to '{op}'"
 
-/-- Whether a conversion from `from` to `to` casts away constness ([expr.const.cast]/8), for the pointer and
-pointer to member types of the subset: some level of `to` drops a const of `from`. -/
-def castsAwayConst : Ty → Ty → Bool
-  | .ptr tc tt, .ptr fc ft => (fc && !tc) || castsAwayConst tt ft
-  | .memPtr _ tc tt, .memPtr _ fc ft => (fc && !tc) || castsAwayConst tt ft
+/-- [expr.reinterpret.cast]: whether a reinterpret_cast, or one followed by a const_cast, converts the prvalue
+of the operand (/1: after the lvalue-to-rvalue and array-to-pointer conversions) to the type `to`, the
+qualifications aside, for the conversions [expr.cast]/4 reaches when no static_cast performs the conversion:
+between pointers (/6, /7; /8 between function and object pointers, conditionally-supported, which Clang and GCC
+support), between pointers to data members (/10), from a pointer or a `std::nullptr_t` to an integral type
+large enough to hold a pointer (/4: implementation-defined, the target's pointer size), from an integral or
+enumeration type to a pointer (/5). A cast to a reference type that is no static_cast is not in the reference
+yet before this is asked (`staticCast`). -/
+def reinterpretable (env : Env) (to : Ty) (r : R) : Bool :=
+  let large (b : Basic) : Bool := b.isInteger && env.sizeOfTy (.basic b) ≥ env.sizeOfTy (.ptr false (.basic .void))
+  match to, (rvalue r).ty with
+  | .ptr .., .ptr .. | .memPtr .., .memPtr .. => true
+  | .basic b, .ptr .. | .basic b, .basic .nullptrT => large b
+  | .ptr .., .basic b => b.isInteger
+  | .ptr .., .enumT _ => true
   | _, _ => false
+
+/-- [expr.const.cast]: `const_cast<to>(v)` of the operand `r`. /1: to an lvalue reference type, an lvalue;
+otherwise a prvalue, the lvalue-to-rvalue, array-to-pointer and function-to-pointer conversions performed on
+`v`; "no other conversion shall be performed explicitly using const_cast" than those of /3 and /4. /3: between
+similar object pointer or pointer to data member types with the same levels (`Overload.constCastable`), the
+result pointing to the same object or member, a null value to a null value: the operand's value, unchanged.
+/4: an lvalue of type `T1` to an lvalue of type `T2` by `const_cast<T2&>` if a pointer to `T1` converts to a
+pointer to `T2` so, the result referring to the same object: the operand's glvalue, with the target's const.
+Rvalue references are outside the subset (the parser stops on them). -/
+def constCast (env : Env) (to : Ty) (r : R) : Except Err R :=
+  match to with
+  | .ref tc t =>
+    if r.cat != .lvalue then
+      err env "a const_cast to an lvalue reference type of an operand that is not an lvalue ([expr.const.cast]/4)"
+    else if !Overload.constCastable (.ptr r.const r.ty) (.ptr tc t) then
+      err env "a const_cast to a reference type from an lvalue whose type a const_cast of pointers does not convert to it ([expr.const.cast]/1, /3, /4)"
+    -- [I] /4 lets an lvalue that is a bit-field be converted, and neither says whether the result is a
+    -- bit-field nor what [class.bit]/3 makes of a reference to non-const naming it; Clang and GCC reject it
+    -- (MODEL.md 14, candidate Core issue)
+    else if r.bit.isSome then err env "a const_cast of a bit-field is not in the reference yet"
+    else pure { e := r.e, ty := t, cat := .lvalue, const := tc }
+  | .ptr .. | .memPtr .. =>
+    let pr := rvalue r
+    if Overload.constCastable pr.ty to then pure { e := pr.e, ty := to, cat := .prvalue }
+    else err env "a const_cast between types that are not similar object pointer or pointer to data member types with the same levels ([expr.const.cast]/1, /3)"
+  | _ => err env "a const_cast to a type that is not a pointer, a pointer to data member or an lvalue reference ([expr.const.cast]/1: no other conversion shall be performed explicitly using const_cast)"
+
+/-- [expr.cast]/4: whether the const_cast interpretation of a cast in C-style or functional notation applies,
+`constCast`'s conditions being met. -/
+def constCastApplies (to : Ty) (r : R) : Bool :=
+  match to with
+  | .ref tc t => r.cat == .lvalue && Overload.constCastable (.ptr r.const r.ty) (.ptr tc t)
+  | .ptr .. | .memPtr .. => Overload.constCastable (rvalue r).ty to
+  | _ => false
+
+/-- [expr.const.cast]/6, /7: whether the conversion of `r` to `to` casts away constness: for a reference type,
+as a conversion of a pointer to the operand's type to a pointer to the referenced type does. -/
+def castAway (to : Ty) (r : R) : Bool :=
+  match to with
+  | .ref tc t => Overload.castsAwayConst (.ptr r.const r.ty) (.ptr tc t)
+  | _ => Overload.castsAwayConst (rvalue r).ty to
+
+/-- [expr.static.cast], and [expr.cast]/4, [expr.type.conv]/2 for a static_cast in C-style or functional
+notation (`kind`), with its additional conversions to and from inaccessible base classes: `static_cast<to>`
+of `r`, the conversions that are also implicit, plus those of /2, /7, /8, /10 to /12; `c` the top-level const
+of the target, which a prvalue of class type keeps ([expr.type]/2). In C-style or functional notation a
+conversion no static_cast performs is a reinterpret_cast where one converts so (`reinterpretable`). -/
+def staticCast (env : Env) (kind : CastKind) (c : Bool) (to : Ty) (r : R) : Except Err R :=
+  -- [expr.cast]/4: a cast in C-style or functional notation may convert to or from an
+  -- inaccessible base class
+  let anyAcc := kind != .static
+  -- [expr.static.cast], [expr.cast], [expr.type.conv] for conversions that are also implicit,
+  -- plus the conversion from void* ([expr.static.cast]/12)
+  let pr := rvalue r
+  let byDirect : Except Err R :=
+    match convertDirect env to r with
+    -- [expr.static.cast]/4, [expr.type]/2: a prvalue of type `const T` for a class `T`
+    | .ok v => pure { e := v, ty := to, cat := .prvalue, const := prvalueConst c to }
+    | .error e =>
+      -- [expr.cast]/4: in C-style or functional notation, a conversion no static_cast performs may be
+      -- a reinterpret_cast
+      if kind != .static && !isNotYet e && reinterpretable env to r then
+        err env "a cast in C-style or functional notation that is a reinterpret_cast ([expr.cast]/4, [expr.reinterpret.cast]) is not in the reference yet"
+      else .error e
+  match to, pr.ty with
+  -- [expr.static.cast]/4: the operand is a discarded-value expression
+  | .basic .void, _ => pure { e := .comma (discard r) (.intLit .int 0), ty := .basic .void, cat := .prvalue }
+  | .ptr tc tt, .ptr fc (.basic .void) =>
+    if tc || !fc then pure { e := if tt == .basic .void then pr.e else .fromVoid tt pr.e, ty := to, cat := .prvalue }
+    else err env "a cast cannot remove const here"
+  | .ptr tc tt, .ptr fc ft =>
+    match env.baseSteps tt ft, env.baseSteps ft tt, tt, ft with
+    -- [expr.static.cast]/10: to a pointer to a derived class, with at least the qualification;
+    -- ill-formed without a valid conversion from a pointer to the derived class to a pointer to
+    -- the base class ([conv.ptr]/3: an ambiguous or an inaccessible base)
+    | some _, _, .classT d, .classT b =>
+      if !(tc || !fc) then err env "a cast cannot remove const here"
+      -- /10: not from a virtual base class or a base class of one; in C-style notation too
+      -- ([expr.cast]/4 converts only from a non-virtual base class)
+      else if env.view.transitivelyVirtual d b then err env "a cast to a derived class from a virtual base class or a base class of one"
+      else do
+        let n ← env.basePath d b
+        if !anyAcc && !env.baseOk b d then err env "the base class is inaccessible here"
+        else pure { e := .downcast d n pr.e, ty := to, cat := .prvalue }
+    -- [conv.ptr]/3: to a pointer to a base class
+    | _, some _, .classT b, .classT d =>
+      if !(tc || !fc) then err env "a cast cannot remove const here"
+      else do
+        let n ← env.basePath d b
+        if !anyAcc && !env.baseOk b d then err env "the base class is inaccessible here"
+        else pure { e := .upcast d n pr.e, ty := to, cat := .prvalue }
+    | _, _, _, _ => byDirect
+  | .memPtr tc tq tt, .memPtr fc fq ft =>
+    if tt != ft || tc == fc then byDirect
+    -- [expr.static.cast]/11: to a pointer to member of a base class, with at least the
+    -- qualification; ill-formed without a valid conversion back ([conv.mem]/2: an ambiguous, a
+    -- transitively virtual or an inaccessible base, the access aside in C-style or functional
+    -- notation, [expr.cast]/4)
+    else if env.view.derived fc tc then
+      if !(tq || !fq) then err env "a cast cannot remove const here"
+      else do
+        let _ ← env.memPtrToDerived fc tc pr.e anyAcc
+        let p ← env.basePath fc tc
+        pure { e := .memPtrCast fc p pr.e, ty := to, cat := .prvalue }
+    -- [expr.static.cast]/4: as `T t(E)`, [conv.mem]/2; [expr.cast]/4: also from an inaccessible
+    -- base class
+    else if env.view.derived tc fc then
+      if !(tq || !fq) then err env "a cast cannot remove const here"
+      else do pure { e := ← env.memPtrToDerived tc fc pr.e anyAcc, ty := to, cat := .prvalue }
+    else byDirect
+  | .ref c t, _ =>
+    match env.baseSteps t r.ty, t, r.ty with
+    -- [expr.static.cast]/2: an lvalue of a base class to a reference to a derived class
+    | some _, .classT d, .classT b =>
+      if r.cat != .lvalue then err env "this cast to a reference type is not in the reference yet"
+      else if r.const && !c then err env "a cast cannot remove const here"
+      -- /2: not from a virtual base class or a base class of one
+      else if env.view.transitivelyVirtual d b then err env "a cast to a derived class from a virtual base class or a base class of one"
+      else do
+        let n ← env.basePath d b
+        if !anyAcc && !env.baseOk b d then err env "the base class is inaccessible here"
+        else pure { e := .deref (.downcast d n (.addr r.e)), ty := t, cat := .lvalue, const := c }
+    | _, _, _ => do
+      -- [expr.static.cast]/4: as `T t(E)`, for a reference bound directly to an lvalue of the
+      -- type or of a class derived from it
+      let r' ← env.asBase t r anyAcc
+      if r'.cat == .lvalue && r'.ty == t && (c || !r'.const) && r'.bit.isNone then
+        pure { e := r'.e, ty := t, cat := .lvalue, const := c }
+      else err env "this cast to a reference type is not in the reference yet"
+  | .enumT id, _ =>
+    -- [expr.static.cast]/8
+    let range := fun (i : EnumInfo) => if i.fixed then none else some (i.lo, i.hi)
+    match env.enum? id, intValue env pr true, pr.ty with
+    | some i, some (v, _), _ =>
+      pure { e := .enumConv i.underlying (range i) v, ty := to, cat := .prvalue }
+    | some i, none, .basic fb =>
+      -- from a floating-point type: to the underlying type ([conv.fpint]), then to the enumeration
+      if fb.isFloating then
+        pure { e := .enumConv i.underlying (range i) (.floatConv i.underlying fb pr.e), ty := to, cat := .prvalue }
+      else err env "cannot cast this to an enumeration"
+    | _, _, _ => err env "cannot cast this to an enumeration"
+  | .basic b, .enumT _ =>
+    -- [expr.static.cast]/7: also from a scoped enumeration, to an integral or a
+    -- floating-point type
+    match intValue env pr true with
+    | some (v, u) =>
+      if b.isArith then pure { e := toArith b u v, ty := to, cat := .prvalue }
+      else err env "cannot cast an enumeration to this type"
+    | none => err env "cannot cast an enumeration to this type"
+  | _, _ => byDirect
+
+/-- [expr.cast]/4, [expr.type.conv]/2: a cast in C-style or functional notation (`kind`), the operand `r`, the
+target `to`: "the interpretation that appears first in the list is used, even if a cast resulting from that
+interpretation is ill-formed". One that casts away no constness (`castAway`) is a static_cast if one performs it
+(the const_cast interpretation, which applies to some, gives what the static_cast gives: the same pointer value
+or object), else a reinterpret_cast or not a cast (`staticCast`). One that casts away constness: a const_cast if
+it applies; never a static_cast ([expr.static.cast]/1); a static_cast followed by a const_cast, the static_cast
+to the target with the operand's qualifications added at each level (`Overload.addConstOf`; [I] the only
+intermediate type the subset can write: the example's two ways need conversion functions), the const_cast
+leaving its value or object unchanged; else a reinterpret_cast followed by a const_cast, not in the reference
+yet (`staticCast`). -/
+def castExpr (env : Env) (kind : CastKind) (c : Bool) (to : Ty) (r : R) : Except Err R :=
+  if kind == .static || !castAway to r then staticCast env kind c to r
+  else if constCastApplies to r then constCast env to r
+  else match to with
+    | .ref tc t => do
+      let s ← staticCast env kind c (.ref (tc || r.const) (Overload.addConstOf t r.ty)) r
+      pure { s with ty := t, const := tc }
+    | _ => do
+      let s ← staticCast env kind c (Overload.addConstOf to (rvalue r).ty) r
+      pure { s with ty := to }
 
 /-- An lvalue that can be assigned to ([expr.assign]/1: a modifiable lvalue). -/
 def modifiable (env : Env) (r : R) : Except Err Unit :=
@@ -3953,7 +4166,7 @@ def memberAccess (env : Env) (obj : R) (cls desig : ClassId) (n : String) : Exce
   -- unevaluated operand ([class.temporary]/1)
   if obj.cat == .prvalue then env.dtorCheck obj.ty
   let (oe, cat) := match obj.cat with
-    | .prvalue => (TExpr.temp obj.ty obj.e, Cat.xvalue)
+    | .prvalue => (tempOf obj.const obj.ty obj.e, Cat.xvalue)
     | c => (obj.e, c)
   -- the object converted to the class of which the member is a direct member: through the designating
   -- class, an unambiguous base of the object's class ([class.access.base]/6), and from it to the
@@ -4123,7 +4336,7 @@ def eqOperator (env : Env) (op : String) (x y : R) : Except Err R := do
     -- converted to the member function's class along the unique path
     if o.cat == .prvalue then env.dtorCheck o.ty        -- [class.temporary]/1
     let oe := match o.cat with
-      | .prvalue => TExpr.temp o.ty o.e
+      | .prvalue => tempOf o.const o.ty o.e
       | _ => o.e
     let some p := env.path? oc c.cls | return ← err env (memberAmbiguous n)
     let oe := env.toBase oc p oe
@@ -4496,7 +4709,7 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
             -- [expr.mptr.oper]/2, /6: the object expression is a glvalue, a prvalue being
             -- materialized; the result is an lvalue if it is one and an xvalue otherwise
             let (oe, cat) := match obj.cat with
-              | .prvalue => (TExpr.temp obj.ty obj.e, Cat.xvalue)
+              | .prvalue => (tempOf obj.const obj.ty obj.e, Cat.xvalue)
               | c => (obj.e, c)
             let oe := env.toBase x k oe
             -- [expr.mptr.oper]/5: the qualifications combine as for E1.E2
@@ -4816,7 +5029,7 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
               -- function that is not const
               if o.cat == .prvalue then env.dtorCheck o.ty        -- [class.temporary]/1
               let oe := match o.cat with
-                | .prvalue => TExpr.temp o.ty o.e
+                | .prvalue => tempOf o.const o.ty o.e
                 | _ => o.e
               -- [class.access.base]/6, [expr.ref]/9: through the designating class, an unambiguous base
               -- of the object's class, to the member function's class, an unambiguous base of it
@@ -4948,111 +5161,19 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
     | .cast .dynamic _ to a => do
       checkTy env to
       dynCast env to (← elabExpr fuel env a)
+    -- [expr.const.cast]
+    | .cast .const _ to a => do
+      checkTy env to
+      constCast env to (← elabExpr fuel env a)
     | .cast kind c to a => do
       checkTy env to
       -- [basic.lval]/9: the result of a cast to a class type is a prvalue of it
       env.prvalueOk to
       let r ← elabExpr fuel env a
-      -- [expr.cast]/4: a cast in C-style or functional notation may convert to or from an
-      -- inaccessible base class
-      let anyAcc := kind != .static
-      -- [expr.static.cast], [expr.cast], [expr.type.conv] for conversions that are also implicit,
-      -- plus the conversion from void* ([expr.static.cast]/12)
-      let pr := rvalue r
-      -- [expr.cast]/4, [expr.type.conv]/2: in C-style or functional notation the conversion may be a const_cast,
-      -- one that casts away constness ([expr.const.cast]/8), outside the subset
-      if kind != .static && (castsAwayConst to pr.ty || (match to with | .ref false _ => r.const | _ => false)) then
-        return ← err env "a cast in C-style or functional notation that casts away constness (a const_cast, [expr.cast]/4, [expr.const.cast]) is not in the reference yet"
-      let byDirect : Except Err R := do
-        let v ← convertDirect env to r
-        -- [expr.static.cast]/4, [expr.type]/2: a prvalue of type `const T` for a class `T`
-        pure { e := v, ty := to, cat := .prvalue, const := prvalueConst c to }
-      match to, pr.ty with
-      -- [expr.static.cast]/4: the operand is a discarded-value expression
-      | .basic .void, _ => pure { e := .comma (discard r) (.intLit .int 0), ty := .basic .void, cat := .prvalue }
-      | .ptr tc tt, .ptr fc (.basic .void) =>
-        if tc || !fc then pure { e := if tt == .basic .void then pr.e else .fromVoid tt pr.e, ty := to, cat := .prvalue }
-        else err env "a cast cannot remove const here"
-      | .ptr tc tt, .ptr fc ft =>
-        match env.baseSteps tt ft, env.baseSteps ft tt, tt, ft with
-        -- [expr.static.cast]/10: to a pointer to a derived class, with at least the qualification;
-        -- ill-formed without a valid conversion from a pointer to the derived class to a pointer to
-        -- the base class ([conv.ptr]/3: an ambiguous or an inaccessible base)
-        | some _, _, .classT d, .classT b =>
-          if !(tc || !fc) then err env "a cast cannot remove const here"
-          -- /10: not from a virtual base class or a base class of one; in C-style notation too
-          -- ([expr.cast]/4 converts only from a non-virtual base class)
-          else if env.view.transitivelyVirtual d b then err env "a cast to a derived class from a virtual base class or a base class of one"
-          else do
-            let n ← env.basePath d b
-            if !anyAcc && !env.baseOk b d then err env "the base class is inaccessible here"
-            else pure { e := .downcast d n pr.e, ty := to, cat := .prvalue }
-        -- [conv.ptr]/3: to a pointer to a base class
-        | _, some _, .classT b, .classT d =>
-          if !(tc || !fc) then err env "a cast cannot remove const here"
-          else do
-            let n ← env.basePath d b
-            if !anyAcc && !env.baseOk b d then err env "the base class is inaccessible here"
-            else pure { e := .upcast d n pr.e, ty := to, cat := .prvalue }
-        | _, _, _, _ => byDirect
-      | .memPtr tc tq tt, .memPtr fc fq ft =>
-        if tt != ft || tc == fc then byDirect
-        -- [expr.static.cast]/11: to a pointer to member of a base class, with at least the
-        -- qualification; ill-formed without a valid conversion back ([conv.mem]/2: an ambiguous, a
-        -- transitively virtual or an inaccessible base, the access aside in C-style or functional
-        -- notation, [expr.cast]/4)
-        else if env.view.derived fc tc then
-          if !(tq || !fq) then err env "a cast cannot remove const here"
-          else do
-            let _ ← env.memPtrToDerived fc tc pr.e anyAcc
-            let p ← env.basePath fc tc
-            pure { e := .memPtrCast fc p pr.e, ty := to, cat := .prvalue }
-        -- [expr.static.cast]/4: as `T t(E)`, [conv.mem]/2; [expr.cast]/4: also from an inaccessible
-        -- base class
-        else if env.view.derived tc fc then
-          if !(tq || !fq) then err env "a cast cannot remove const here"
-          else do pure { e := ← env.memPtrToDerived tc fc pr.e anyAcc, ty := to, cat := .prvalue }
-        else byDirect
-      | .ref c t, _ =>
-        match env.baseSteps t r.ty, t, r.ty with
-        -- [expr.static.cast]/2: an lvalue of a base class to a reference to a derived class
-        | some _, .classT d, .classT b =>
-          if r.cat != .lvalue then err env "this cast to a reference type is not in the reference yet"
-          else if r.const && !c then err env "a cast cannot remove const here"
-          -- /2: not from a virtual base class or a base class of one
-          else if env.view.transitivelyVirtual d b then err env "a cast to a derived class from a virtual base class or a base class of one"
-          else do
-            let n ← env.basePath d b
-            if !anyAcc && !env.baseOk b d then err env "the base class is inaccessible here"
-            else pure { e := .deref (.downcast d n (.addr r.e)), ty := t, cat := .lvalue, const := c }
-        | _, _, _ => do
-          -- [expr.static.cast]/4: as `T t(E)`, for a reference bound directly to an lvalue of the
-          -- type or of a class derived from it
-          let r' ← env.asBase t r anyAcc
-          if r'.cat == .lvalue && r'.ty == t && (c || !r'.const) && r'.bit.isNone then
-            pure { e := r'.e, ty := t, cat := .lvalue, const := c }
-          else err env "this cast to a reference type is not in the reference yet"
-      | .enumT id, _ =>
-        -- [expr.static.cast]/8
-        let range := fun (i : EnumInfo) => if i.fixed then none else some (i.lo, i.hi)
-        match env.enum? id, intValue env pr true, pr.ty with
-        | some i, some (v, _), _ =>
-          pure { e := .enumConv i.underlying (range i) v, ty := to, cat := .prvalue }
-        | some i, none, .basic fb =>
-          -- from a floating-point type: to the underlying type ([conv.fpint]), then to the enumeration
-          if fb.isFloating then
-            pure { e := .enumConv i.underlying (range i) (.floatConv i.underlying fb pr.e), ty := to, cat := .prvalue }
-          else err env "cannot cast this to an enumeration"
-        | _, _, _ => err env "cannot cast this to an enumeration"
-      | .basic b, .enumT _ =>
-        -- [expr.static.cast]/7: also from a scoped enumeration, to an integral or a
-        -- floating-point type
-        match intValue env pr true with
-        | some (v, u) =>
-          if b.isArith then pure { e := toArith b u v, ty := to, cat := .prvalue }
-          else err env "cannot cast an enumeration to this type"
-        | none => err env "cannot cast an enumeration to this type"
-      | _, _ => byDirect
+      -- [expr.cast]/4, [expr.type.conv]/2: in C-style or functional notation, a conversion that casts away
+      -- constness is not a static_cast ([expr.static.cast]/1) but one of the other interpretations; one that
+      -- does not is elaborated as a static_cast is (`castExpr_not_away`)
+      castExpr env kind c to r
     | .sizeofType ty => do
       checkTy env ty
       -- [expr.sizeof]/1: not an incomplete type
@@ -5200,7 +5321,7 @@ def elabArg (fuel : Nat) (env : Env) (pt : Ty) (a : Expr) : Except Err TExpr :=
       let (c, t) := match pt with | .ref c t => (c, t) | t => (false, t)
       let (p, _) ← bindRef env c t r .argument
       match p with
-      | .addr (.temp ..) => if narrowing env t r then do env.constImpl (rvalue r).e; err env "narrowing conversion in a braced initializer" else pure p
+      | .addr (.constObj (.temp ..)) => if narrowing env t r then do env.constImpl (rvalue r).e; err env "narrowing conversion in a braced initializer" else pure p
       | _ => pure p
     | none =>
     match a, pt with
@@ -5209,7 +5330,7 @@ def elabArg (fuel : Nat) (env : Env) (pt : Ty) (a : Expr) : Except Err TExpr :=
       if !c then err env "a reference to a non-const type cannot bind to a temporary"
       else do
         env.dtorCheck t
-        pure (.addr (.temp t (← listValue fuel env t cs false)))
+        pure (.addr (.constObj (.temp t (← listValue fuel env t cs false))))
     | .braced cs, _ => listValue fuel env pt cs false
     | _, .ref c t => do pure (← bindRef env c t (← elabExpr fuel env a) .argument).1
     | _, _ => do convertTo env pt (← elabExpr fuel env a)
@@ -5668,12 +5789,18 @@ def countInit (fuel : Nat) (env : Env) (et : Ty) (cs : List Init) (k : Nat) : Ex
 and subscripts of an array operand ([class.temporary]/6), with the way to designate the
 same subobject of an object that stands in its place. -/
 def rootTemp : TExpr → Option (Ty × TExpr × (TExpr → TExpr))
-  | .temp ty v => some (ty, v, id)
+  | .temp ty v | .constObj (.temp ty v) => some (ty, v, id)
   | .member c k e => (rootTemp e).map fun (ty, v, w) => (ty, v, fun x => .member c k (w x))
   | .base c k e => (rootTemp e).map fun (ty, v, w) => (ty, v, fun x => .base c k (w x))
   | .deref (.index et false (.decay e) i) =>
     (rootTemp e).map fun (ty, v, w) => (ty, v, fun x => .deref (.index et false (.decay (w x)) i))
   | _ => none
+
+/-- Whether the temporary `rootTemp` finds is a const object (`TExpr.constObj`). -/
+def rootTempConst : TExpr → Bool
+  | .constObj (.temp ..) => true
+  | .member _ _ e | .base _ _ e | .deref (.index _ false (.decay e) _) => rootTempConst e
+  | _ => false
 
 /-- The case and default labels of a switch body, not entering nested switches
 ([stmt.switch]/4). -/
@@ -5979,7 +6106,7 @@ def whyNot (t : Target) (L : Layouts) (consts : Consts) (notUsable : VarId → B
     | .comma a b =>
       if isConst a || (constPath t L consts a).isSome then whyNot t L consts notUsable userFn fuel b
       else first [a] (whyNot t L consts notUsable userFn fuel b)
-    | .addr x | .decay x | .temp _ x | .inThis _ x => whyNotL t L consts notUsable userFn fuel x
+    | .addr x | .decay x | .temp _ x | .constObj x | .inThis _ x => whyNotL t L consts notUsable userFn fuel x
     | .build _ inits =>
       match inits.find? fun (_, x) => !(constInit t L consts 1000 x) with
       | some (_, x) => whyNot t L consts notUsable userFn fuel x
@@ -6262,23 +6389,25 @@ def elabVar (env : Env) (d : VarDecl) (global : Bool) (key : VarKey) :
     return ← err env s!"the constexpr variable '{d.name}' does not have a literal type ([dcl.constexpr]/6, [basic.types.general]/9)"
   -- [basic.scope.pdecl]/1: the name is in scope in its own initializer
   let (env', id) ← declare (match d.id with | some i => env.past i | none => env) d.id d.prior d.name d.const ty global key
+  -- [basic.type.qualifier]/1: a const object, from the end of its initialization ([dcl.type.cv]/4)
+  let env' := env'.markConst (.var id) (constObject d.const ty)
   match ty with
   | .ref c t =>
-    let direct (p : TExpr) : TExpr × Option (Ty × TExpr × (TExpr → TExpr)) := (p, none)
-    let bind (r0 : R) (list : Bool) : Except Err (TExpr × Option (Ty × TExpr × (TExpr → TExpr))) := do
+    let direct (p : TExpr) : TExpr × Option (Ty × TExpr × (TExpr → TExpr) × Bool) := (p, none)
+    let bind (r0 : R) (list : Bool) : Except Err (TExpr × Option (Ty × TExpr × (TExpr → TExpr) × Bool)) := do
       -- [dcl.init.ref]/5: to the base class subobject, of a temporary materialized from a prvalue
       let r ← if r0.bit.isNone && (c || !r0.const || r0.cat == .prvalue) then env'.asBase t r0 else pure r0
       match ← bindRef env' c t r .variable with
       | (_, some v) =>
         if list && narrowing env' t r then do env.constImpl (rvalue r).e; err env "narrowing conversion in a braced initializer"
-        else pure (.intLit .int 0, some (t, v, fun x => .addr x))
+        else pure (.intLit .int 0, some (t, v, (fun x => .addr x), true))
       | (p, none) =>
         if r.cat != .xvalue then pure (direct p)
         else
           -- [class.temporary]/6: the temporary of which the reference binds a subobject
           -- persists for the lifetime of the reference
           match rootTemp r.e with
-          | some (tt, v, w) => pure (.intLit .int 0, some (tt, v, fun x => .addr (w x)))
+          | some (tt, v, w) => pure (.intLit .int 0, some (tt, v, (fun x => .addr (w x)), rootTempConst r.e))
           | none => err env "extending the lifetime of this temporary is not in the reference yet"
     -- [dcl.init.ref]/3: a reference needs an initializer; [dcl.init.list]/3 for braces
     let bound ← (match d.init with
@@ -6292,20 +6421,23 @@ def elabVar (env : Env) (d : VarDecl) (global : Bool) (key : VarKey) :
         -- [dcl.init.list]/3.10: a prvalue, copy-list-initialized, to which the reference binds
         if !c then err env "a reference to a non-const type cannot bind to a temporary"
         else match t with
-          | .classT _ => do pure (.intLit .int 0, some (t, ← listValue 1000000 env' t cs false, fun x => .addr x))
+          | .classT _ => do pure (.intLit .int 0, some (t, ← listValue 1000000 env' t cs false, (fun x => .addr x), true))
           | _ =>
-            if cs.isEmpty then pure (.intLit .int 0, some (t, zeroValue env' t, fun x => .addr x))
+            if cs.isEmpty then pure (.intLit .int 0, some (t, zeroValue env' t, (fun x => .addr x), true))
             else err env "a reference is initialized from one expression"
         | _ => err env "internal: an initializer"
       | some (.desig ..) => err env "internal: a designator"
-      : Except Err (TExpr × Option (Ty × TExpr × (TExpr → TExpr))))
+      : Except Err (TExpr × Option (Ty × TExpr × (TExpr → TExpr) × Bool)))
     match bound with
     | (p, none) =>
       let env' ← if d.constexpr then env.constexprVar env' d.name id ty global [([], p)]
         else pure (env'.potentialRef id ty global [([], p)] none)
       return (env', id, ty, false, [([], p)], none)
-    | (_, some (tt, v, w)) =>
+    | (_, some (tt, v, w, tc)) =>
       let (env', tmp) := env'.newTemp
+      -- [dcl.init.ref]/5: a temporary the reference to const binds, of type `cv1 T4`, or the temporary of a
+      -- const class prvalue of which it binds a subobject: a const object
+      let env' := env'.markConst (.temp tmp) tc
       let env' := { env' with consts := { env'.consts with types := (.temp tmp, tt) :: env'.consts.types } }
       -- [dcl.constexpr]/6: the temporary a constexpr reference is bound to is part of its constant initialization
       let inits := [([], w (.var (.temp tmp) global))]
@@ -7455,6 +7587,9 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
     !ms.any (·.hasInit) && sameAccess && ms.all fun m => !isRef m.ty && ((elemCls m.ty).map (·.layout.pod)).getD true
   let layout := if d.isUnion then { unionLayout env.target env.layouts d.id fields standard with pod := pod }
     else classLayout env.target env.layouts d.id fields standard (d.bases.map (·.1)) pod poly d.virtualBases
+  -- [basic.type.qualifier]/1: the members of a const-qualified type, or of an array type of const elements, are
+  -- const objects in every object of the class (`ClassLayout.constMembers`, [dcl.type.cv]/4)
+  let layout := { layout with constMembers := (ms.zipIdx.filter fun (m, _) => m.const && !m.base && !isRef m.ty).map (·.2) }
   let info : ClassInfo :=
     { id := d.id, name := d.name, members := ms, methods := methods, ctors := ctors, statics := staticInfos
       outer := d.outer, nsScope := env.classNs 1000 d.id, linkName := d.linkName.map (·.1), linkRoot := env.linkRoot d
@@ -8077,11 +8212,13 @@ def bindParams (e : Env) (fn : Option Lookup.FunId) (k : Nat) (acc : List (VarId
       match fn with
       | some f =>
         let (e, id) := e.declareVar (.param f k)
-        bindParams e fn (k + 1) ((id, p.ty) :: acc) ps
+        bindParams (e.markConst (.var id) (constObject p.const p.ty)) fn (k + 1) ((id, p.ty) :: acc) ps
       | none => bindParams e fn (k + 1) acc ps
     else
       let some ev := p.id | err e "internal: a parameter without the event of its declaration"
       let (e, id) ← declare e p.id {} p.name p.const p.ty false (.local ⟨ev⟩)
+      -- [basic.type.qualifier]/1: a parameter of a definition of a const-qualified type is a const object
+      let e := if fn.isSome then e.markConst (.var id) (constObject p.const p.ty) else e
       bindParams e fn (k + 1) ((id, p.ty) :: acc) ps
 
 mutual
@@ -8327,6 +8464,9 @@ def elabStmt (fuel : Nat) (env : Env) : Stmt → Except Err (Env × TStmt)
           let (henv, x) ← match p.id with
             | some ev => declare henv p.id {} p.name p.const t false (.local ⟨ev⟩)
             | none => pure (henv.declareVar (.handler ⟨h.scope⟩))
+          -- [basic.type.qualifier]/1: a handler's variable of a const-qualified type is a const object; the
+          -- exception object a reference names is not one ([except.throw]/3)
+          let henv := henv.markConst (.var x) (constObject p.const t)
           -- [except.handle]/15: copy-initialized from an lvalue designating the exception object or its
           -- base class subobject (`TExpr.caught`); [class.dtor]/14: its destructor is potentially invoked
           let (henv, inits, temp) ← match t with
@@ -8341,7 +8481,8 @@ def elabStmt (fuel : Nat) (env : Env) : Stmt → Except Err (Env × TStmt)
               | .ptr .. | .memPtr .. =>
                 if c then
                   let (henv, tid) := henv.newTemp
-                  pure (henv, [([], .addr .caught)], some (Obj.temp tid, u))
+                  -- [dcl.init.ref]/5: of type `cv1 T4`, a const object
+                  pure (henv.markConst (.temp tid) true, [([], .addr .caught)], some (Obj.temp tid, u))
                 else pure (henv, [([], .addr .caught)], none)
               | _ => pure (henv, [([], .addr .caught)], none)
             | _ => pure (henv, [([], .caughtValue t)], none)
@@ -9206,7 +9347,9 @@ def finish (env : Env) (prog : Program) : Except Err Program := do
         pure { prog with funs := funs, layouts := env.layouts, dtors := dtors, functions := env.fns, main := main,
                          vars := env.vars, vtables := vtables, dynClasses := dynClasses, globals := globals,
                          nontrivialCtors := nontrivialCtors, excClasses := excClasses, nothrowFns := env.nothrowFns,
-                         badCast := badCast, badTypeid := badTypeid, typeInfos := typeInfos }
+                         badCast := badCast, badTypeid := badTypeid, typeInfos := typeInfos,
+                         -- [expr.typeid]/1: a `type_info` object is an lvalue of type `const std::type_info`
+                         constObjs := env.constObjs ++ typeInfos.zipIdx.map fun (_, i) => Obj.typeInfo i }
 
 end Elab
 end Cxx

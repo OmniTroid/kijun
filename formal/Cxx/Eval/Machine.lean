@@ -54,6 +54,10 @@ structure Alloc where
   one has the state its enclosing object's gives it (`stateOf`); none at all, the allocation's
   lifetime. Not a cell: layouts, `cellIndex` and the records of the dynamic type do not see it. -/
   states : List (List Nat × CState) := []
+  /-- Its complete object is a const object whose initialization is complete ([basic.type.qualifier]/1,
+  [dcl.type.cv]/4): one semantic analysis recorded as one (`Program.constObjs`, `TExpr.constObj`), set at the
+  end of its initialization (`markConst`), or a string literal object ([lex.string]/1). -/
+  const : Bool := false
 
 /-- An exception in flight ([except.throw]): where the search for a handler ended, at the throw
 (`raise`), and how far the stack is unwound on the way there ([except.ctor]). `guard` is the guard that
@@ -240,6 +244,16 @@ def getAlloc (i : Nat) : M Alloc := do
   match (← get).allocs[i]? with
   | some a => pure a
   | none => stop (.internal "bad allocation")
+
+/-- The complete object of allocation `a` is a const object from now on, its initialization complete
+([dcl.type.cv]/4; [class.ctor.general]/4: after the constructor of the most derived object ends). -/
+def setConst (a : Nat) : M Unit := do
+  let al ← getAlloc a
+  modify fun s => { s with allocs := s.allocs.set! a { al with const := true } }
+
+/-- `setConst` for the object `o` if semantic analysis recorded it as a const object (`Program.constObjs`). -/
+def markConst (prog : Program) (o : Obj) (a : Nat) : M Unit :=
+  if prog.constObjs.contains o then setConst a else pure ()
 
 /-- [basic.life]/7, [basic.compound]/6: access outside the lifetime is undefined. -/
 def liveAlloc (i : Nat) : M Alloc := do
@@ -474,6 +488,45 @@ def stateOf (L : Layouts) (a : Alloc) (p : List Nat) : Option CState :=
         | none => s.map (inheritState (baseStep L a.ty pre k)))
   go [] p (a.states.lookup [])
 
+/-- The object at the path `q` of an allocation of type `root` extended along the path `rest` through the
+elements of arrays: the most derived object ([intro.object]/6) the subobject at `q ++ rest` is in, of the
+array object or other object at `q`. -/
+def mostDerivedAt (L : Layouts) (root : Ty) (q : List Nat) : List Nat → List Nat
+  | [] => q
+  | k :: rest => match L.typeAt root q with
+    | .array .. => mostDerivedAt L root (q ++ [k]) rest
+    | _ => q
+
+/-- Whether the const semantics of the const object at the path `q` are in effect for its subobject at the path
+`p` (`constInEffect`): the most derived object of it containing that subobject is constructed, or has no state. -/
+def constSettled (L : Layouts) (a : Alloc) (p q : List Nat) : Bool :=
+  match stateOf L a (mostDerivedAt L a.ty q (p.drop q.length)) with
+  | none | some .constructed => true
+  | some _ => false
+
+/-- Member `k` of the object at `pre` of an allocation of type `root` is of a const-qualified type
+(`ClassLayout.constMembers`). -/
+def constMemberAt (L : Layouts) (root : Ty) (pre : List Nat) (k : Nat) : Bool :=
+  match L.typeAt root pre with
+  | .classT id => ((L.cls? id).map (·.constMembers.contains k)).getD false
+  | _ => false
+
+/-- Some step of the path `p` goes to a member of a const-qualified type whose const semantics are in effect. -/
+def constMemberAlong (L : Layouts) (a : Alloc) (p : List Nat) : Bool :=
+  (List.range p.length).any fun n => match p[n]? with
+    | some k => constMemberAt L a.ty (p.take n) k && constSettled L a p (p.take (n + 1))
+    | none => false
+
+/-- [dcl.type.cv]/4, [basic.type.qualifier]/1: whether the subobject at the canonical path `p` of the allocation is
+part of a const object whose const semantics are in effect: of its complete object, if that is a const object
+(`Alloc.const`, from the end of its initialization), or of a member of a const-qualified type on the path
+(`ClassLayout.constMembers`, MODEL.md 9.1 [I]: in effect within its lifetime, whatever the state of the object it is
+a member of), every subobject of a const object being one; the subset has no `mutable`. [class.ctor.general]/4,
+[class.dtor]/5: not while the most derived object of the const object containing it (an element of an array of
+class type being one, `mostDerivedAt`) is under construction or destruction, by its construction state (`stateOf`:
+in effect where it is constructed, or where no state is tracked). -/
+def constInEffect (L : Layouts) (a : Alloc) (p : List Nat) : Bool :=
+  (a.const && constSettled L a p []) || constMemberAlong L a p
 /-- The subobject at `l`, by its canonical path, enters state `st`: a step of semantic analysis's. -/
 def setStateAt (l : Loc) (st : CState) : M Unit := do
   let a ← getAlloc l.alloc
@@ -753,8 +806,13 @@ def storeVal (l : Loc) (v : Val) : M Unit := do
 
 /-- Assignment to the object at `l` through a glvalue of type `ty`. -/
 def writeAt (l : Loc) (ty : Ty) (v : Val) : M Unit := do
-  checkAccess (← liveAlloc l.alloc) l ty
+  let a ← liveAlloc l.alloc
+  checkAccess a l ty
   checkActive l false
+  -- [dcl.type.cv]/4: a modification of a const object during its lifetime ([expr.assign], [expr.post.incr],
+  -- [expr.pre.incr]); initialization is not one (`storeVal`)
+  if constInEffect (← get).layouts a l.path then
+    ub "[dcl.type.cv]/4" "modification of a const object during its lifetime"
   storeVal l v
 
 /-- An order of evaluation that semantic analysis did not decide (`Sequencing.lean`). -/
@@ -1045,7 +1103,7 @@ structure Frame where
 
 /-- Whether a typed expression is an lvalue. -/
 def isLvalue : TExpr → Bool
-  | .var .. | .deref .. | .assign .. | .compound .. | .strLit .. | .temp .. | .member .. | .memAccess .. | .activate ..
+  | .var .. | .deref .. | .assign .. | .compound .. | .strLit .. | .temp .. | .constObj .. | .member .. | .memAccess .. | .activate ..
   | .base .. | .caught | .typeInfo _ => true
   | .cond l .. => l
   | .comma _ b => isLvalue b
@@ -1436,7 +1494,8 @@ def evalL (fuel : Nat) (c : Ctx) (e : TExpr) : M Loc :=
         let a ← alloc (.array true (.basic b) units.length) (Array.replicate units.length none)
         let al ← getAlloc a
         let cells := (units.map fun u => some (Val.int (convertInt c.target b (Int.ofNat u)))).toArray
-        modify fun s => { s with allocs := s.allocs.set! a { al with cells := cells },
+        -- [lex.string]/1: an array of const elements, a const object ([dcl.type.cv]/4)
+        modify fun s => { s with allocs := s.allocs.set! a { al with cells := cells, const := true },
                                  strings := (b, units, a) :: s.strings }
         pure { alloc := a, path := [] }
     | .deref p => do
@@ -1455,6 +1514,11 @@ def evalL (fuel : Nat) (c : Ctx) (e : TExpr) : M Loc :=
       -- initialization, so one is listed once its initialization is complete
       modify fun s => { s with temps := a :: s.temps }
       pure { alloc := a, path := [] }
+    | .constObj e => do
+      -- [dcl.type.cv]/4: a temporary that is a const object, from the end of its initialization
+      let l ← evalL fuel c e
+      setConst l.alloc
+      pure l
     | .activate ds x => do
       -- [class.union.general]/5: after the value computation of the operands and before the
       -- assignment, the union members the left operand nominates are created where they are
@@ -1818,7 +1882,7 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
     -- does not assign its virtual base class subobjects (`TFun.vbody`, policy `VBaseAssign.once`)
     | .asBase (e@(.mcall ..)) => invoke fuel c e none false
     | .asBase .. => stop (.internal "the initialization of a base class subobject outside an initialization")
-    | .var .. | .deref .. | .assign .. | .compound .. | .strLit .. | .typeInfo _ | .temp .. | .member .. | .memAccess .. | .activate ..
+    | .var .. | .deref .. | .assign .. | .compound .. | .strLit .. | .typeInfo _ | .temp .. | .constObj .. | .member .. | .memAccess .. | .activate ..
     | .base .. | .caught =>
       stop (.internal "lvalue used as a prvalue")
 
@@ -2121,6 +2185,8 @@ def call (fuel : Nat) (c : Ctx) (f : TFun) (params : List Nat) (this : Val) (res
   | fuel + 1 => do
     tick
     let locals := (f.params.map (Obj.var ·.1)).zip params
+    -- [dcl.type.cv]/4: a const parameter is a const object, initialized before the body runs
+    locals.forM fun (o, p) => markConst c.prog o p
     let c' := { c with frame := { locals := locals.reverse }, this := this, result := result, depth := c.depth + 1,
                        caught := none }
     -- [expr.call]/7: the parameters semantic analysis did not give to the full-expression, whose lifetime
@@ -2246,7 +2312,8 @@ def execSeq (fuel : Nat) (c : Ctx) (ss : List TStmt) (made : List Nat) : M (Flow
       let c := { c with frame := { locals := (id, a) :: c.frame.locals } }
       if !seeking then
         match ← attempt (fullExprD fuel c (initObject fuel c a inits)) with
-        | .ok _ => pure ()
+        -- [dcl.type.cv]/4: a const object from the end of its initialization
+        | .ok _ => markConst c.prog id a
         | .error x => do
           if unwinds c.depth x then
             -- the variable is not constructed and is not destroyed (its subobjects known to be
@@ -2341,7 +2408,7 @@ def exec (fuel : Nat) (c : Ctx) (s : TStmt) : M Flow :=
           -- a constant-initialized one was initialized at the program's start)
           if !g.constant then
             match ← attempt (fullExprD fuel c (initObject fuel c a g.inits)) with
-            | .ok _ => pure ()
+            | .ok _ => markConst c.prog id a
             | .error x => do
               if unwinds c.depth x then do
                 -- [stmt.dcl]/3: an initialization that exits via an exception is not complete, and is
@@ -2460,9 +2527,14 @@ def handle (fuel : Nat) (c : Ctx) (a : Nat) (conv : Catch.Conv) (h : THandler) :
               -- [dcl.init.ref]/5: a temporary holding the converted value, which the reference binds to
               let tmp ← alloc tty (noCells L tty)
               storeVal { alloc := tmp, path := [] } (← evalR fuel cv (.caughtValue tty))
+              markConst c.prog t tmp
               storeVal { alloc := v, path := [] } (.ptr (← addrOf { alloc := tmp, path := [] }))
               pure [(t, tmp)]
-          | none => do fullExprD fuel cv (initObject fuel cv v h.inits); pure []
+          | none => do
+            fullExprD fuel cv (initObject fuel cv v h.inits)
+            -- [dcl.type.cv]/4: a handler's const variable is a const object
+            markConst c.prog o v
+            pure []
         let temps ← terminateAt g r
         -- destroyed when the handler exits: the variable, then the temporary it binds
         pure ({ c with frame := { locals := temps ++ (o, v) :: c.frame.locals } }, v :: temps.map (·.2))
@@ -2544,7 +2616,9 @@ def run (t : Target) (prog : Program) (depth : Nat := 200000) : Result :=
     -- [stmt.dcl]/3: a block variable's dynamic initialization is not one of these
     for g in prog.globals.filter (·.constant) do
       match (← get).globals.lookup g.id with
-      | some a => fullExprD depth c (initObject depth c a g.inits)
+      | some a => do
+        fullExprD depth c (initObject depth c a g.inits)
+        markConst prog g.id a
       | none => pure ()
     for g in prog.globals.filter (!·.block) do
       match (← get).globals.lookup g.id with
@@ -2553,6 +2627,7 @@ def run (t : Target) (prog : Program) (depth : Nat := 200000) : Result :=
           -- [basic.start.dynamic]/8: an initialization that exits via an exception invokes std::terminate
           let (gd, r) ← guarded (fun gd => .init gd) (fullExprD depth c (initObject depth c a g.inits))
           terminateAt gd r
+          markConst prog g.id a
         -- [basic.start.term]/4: in the order of the definitions, a statically initialized object as
         -- if dynamically initialized; a type_info object is never destroyed ([expr.typeid]/1:
         -- unspecified, as the Itanium C++ ABI's)

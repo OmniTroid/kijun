@@ -208,6 +208,10 @@ structure ClassLayout where
   /-- Nearly empty (Itanium C++ ABI 1.1): dynamic, with no data except its virtual table pointer and its
   virtual bases; in the subset, a dynamic class whose non-virtual size is that of a pointer. -/
   nearlyEmpty : Bool := false
+  /-- The indices among `members` of its non-static data members of a const-qualified type or of an array type
+  of const elements ([basic.type.qualifier]/1, /3): const objects in every object of the class, whose const
+  semantics the machine applies ([dcl.type.cv]/4, `Eval.constInEffect`). -/
+  constMembers : List Nat := []
 
 namespace ClassLayout
 /-- The cells of a base class subobject of the class, its non-virtual part. -/

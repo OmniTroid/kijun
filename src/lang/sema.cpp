@@ -1500,10 +1500,16 @@ struct Sema {
   // A discarded-value expression ([expr.context]/2): the lvalue-to-rvalue conversion is not
   // applied, and a prvalue of class type is materialized, its temporary destroyed at the end of
   // the full-expression ([class.temporary]/2, /4). Mirrors discard in Elab.lean.
+  // The temporary a prvalue of type `t` with the value or initialization `e` materializes ([conv.rval]), a const
+  // object if the prvalue's type is const-qualified (`c`; TK::ConstObj, tempOf in Elab.lean).
+  u32 tempOf(bool c, TypeId t, u32 e) {
+    u32 tmp = un(TK::Temp, e);
+    prog.exprs[tmp].value = t;
+    return c ? un(TK::ConstObj, tmp) : tmp;
+  }
   u32 discard(const R& r) {
     if (r.lvalue || r.xv || types[r.ty].kind != TyKind::Class) return r.e;
-    u32 tmp = un(TK::Temp, r.e);
-    prog.exprs[tmp].value = r.ty;
+    u32 tmp = tempOf(r.c, r.ty, r.e);
     return tmp;
   }
   u32 bin(TK k, u32 a, u32 b) {
@@ -1739,8 +1745,7 @@ struct Sema {
     u32 oe = sel.o.e;
     if (!sel.o.lvalue && !sel.o.xv) {
       if (!dtorCheck(sel.o.ty)) return done(false);   // [class.temporary]/1
-      oe = un(TK::Temp, sel.o.e);
-      prog.exprs[oe].value = sel.o.ty;
+      oe = tempOf(sel.o.c, sel.o.ty, sel.o.e);
     }
     BasePath p;
     if (!pathOf(oc, sel.c.cls, p)) {
@@ -2165,8 +2170,7 @@ struct Sema {
     if (!anyAccess && !baseOk(types[t].cls, types[r.ty].cls)) return err("the base class is inaccessible here");
     if (!r.lvalue && !r.xv) {
       if (!dtorCheck(r.ty)) return false;   // [class.temporary]/1
-      u32 tmp = un(TK::Temp, r.e);
-      prog.exprs[tmp].value = r.ty;
+      u32 tmp = tempOf(r.c, r.ty, r.e);
       r.e = tmp;
       r.xv = true;
     }
@@ -2495,6 +2499,22 @@ struct Sema {
 
   // To a prvalue: lvalue-to-rvalue and array-to-pointer conversions ([conv.lval], [conv.array]).
   // For a class type the conversion copy-initializes the result ([conv.lval]/3).
+  // [basic.type.qualifier]/1, /3: whether an object declared with the top-level const `c` and the type `t` is a
+  // const object (constObject in Elab.lean): an array's const is in its elements; a reference is no object.
+  bool constObject(bool c, TypeId t) const {
+    if (types[t].kind == TyKind::Ref) return false;
+    if (types[t].kind == TyKind::Array) return types[t].c;
+    return c;
+  }
+  // The complete object `o` recorded as a const object if `isConst` (Program::constObjs; Env.markConst).
+  void markConst(Obj o, bool isConst = true) {
+    if (isConst) prog.constObjs.push(o);
+  }
+  // The type of rvalue(r), without its nodes.
+  TypeId rvalueTy(const R& r) {
+    if ((r.lvalue || r.xv) && isArray(r.ty)) return types.ptr(types[r.ty].c, types[r.ty].inner);
+    return r.ty;
+  }
   R rvalue(R r) {
     if (!r.lvalue && !r.xv) return r;
     if (isArray(r.ty)) return R{un(TK::Decay, r.e), types.ptr(types[r.ty].c, types[r.ty].inner), false, false, false};
@@ -3041,8 +3061,7 @@ struct Sema {
       return true;
     }
     if (prvalue) {
-      u32 tmp = un(TK::Temp, r.e);
-      prog.exprs[tmp].value = r.ty;
+      u32 tmp = tempOf(r.c, r.ty, r.e);
       r.e = tmp;
       r.xv = true;
     }
@@ -3739,8 +3758,7 @@ struct Sema {
     }
     u32 oe = obj.e;
     if (!obj.lvalue && !obj.xv) {
-      oe = un(TK::Temp, obj.e);
-      prog.exprs[oe].value = xt;
+      oe = tempOf(obj.c, xt, obj.e);
     }
     // [expr.call]/7, [expr.ref]/9: the object converted to the class of which the operator is a direct
     // member; [namespace.udecl]/15: a using-declarator designates a base class member, not a subobject
@@ -3846,8 +3864,7 @@ struct Sema {
         return true;
       case RefUse::Argument: {
         if (!dtorCheck(to)) return false;
-        u32 tmp = un(TK::Temp, v);
-        prog.exprs[tmp].value = to;
+        u32 tmp = tempOf(true, to, v);
         out = un(TK::Addr, tmp);
         return true;
       }
@@ -4146,8 +4163,7 @@ struct Sema {
     // unevaluated operand ([class.temporary]/1)
     if (!obj.lvalue && !obj.xv) {
       if (!dtorCheck(obj.ty)) return false;
-      u32 oe = un(TK::Temp, obj.e);
-      prog.exprs[oe].value = obj.ty;
+      u32 oe = tempOf(obj.c, obj.ty, obj.e);
       obj.e = oe;
       obj.xv = true;
     }
@@ -4265,8 +4281,7 @@ struct Sema {
     u32 oe = obj.e;
     bool xv = obj.xv;
     if (!obj.lvalue && !obj.xv) {
-      oe = un(TK::Temp, obj.e);
-      prog.exprs[oe].value = obj.ty;
+      oe = tempOf(obj.c, obj.ty, obj.e);
       xv = true;
     }
     u32 e = un(TK::Member, oe);
@@ -4427,8 +4442,7 @@ struct Sema {
     u32 oe = obj->e;
     if (!obj->lvalue && !obj->xv) {
       if (!dtorCheck(obj->ty)) return done(false);   // [class.temporary]/1
-      oe = un(TK::Temp, obj->e);
-      prog.exprs[oe].value = obj->ty;
+      oe = tempOf(obj->c, obj->ty, obj->e);
     }
     // [class.access.base]/6, [expr.ref]/9: through the designating class, an unambiguous base of the
     // object's class, to the member function's class, an unambiguous base of it
@@ -4776,8 +4790,7 @@ struct Sema {
           u32 oe = obj.e;
           bool xv = obj.xv;
           if (!obj.lvalue && !obj.xv) {
-            oe = un(TK::Temp, obj.e);
-            prog.exprs[oe].value = obj.ty;
+            oe = tempOf(obj.c, obj.ty, obj.e);
             xv = true;
           }
           oe = toBase(ox, hops, oe);
@@ -5228,140 +5241,15 @@ struct Sema {
         R r;
         // [basic.lval]/9: the result of a cast to a class type is a prvalue of it
         if (!checkTy(x.ty) || !prvalueOk(x.ty) || !expr(x.a, r)) return false;
-        // [expr.static.cast], [expr.cast], [expr.type.conv] for conversions that are also
-        // implicit, plus the conversion from void* ([expr.static.cast]/12)
-        if (types.isBasic(x.ty, Basic::Void)) {
-          // [expr.static.cast]/4: the operand is a discarded-value expression
-          out = R{bin(TK::Comma, discard(r), intLit(Basic::Int, 0)), x.ty, false, false, false};
-          return true;
-        }
-        R pr = rvalue(r);
-        // [expr.cast]/4, [expr.type.conv]/2: in C-style or functional notation the conversion may be a const_cast,
-        // one that casts away constness ([expr.const.cast]/8), outside the subset (castsAwayConst in Elab.lean)
-        if (!x.boolean && (castsAwayConst(x.ty, pr.ty) || (types[x.ty].kind == TyKind::Ref && !types[x.ty].c && r.c)))
-          return err("a cast in C-style or functional notation that casts away constness (a const_cast, [expr.cast]/4, [expr.const.cast]) is not in the reference yet");
-        if (isPtr(x.ty) && isPtr(pr.ty) && types.isBasic(types[pr.ty].inner, Basic::Void)) {
-          if (types[x.ty].c || !types[pr.ty].c) {
-            u32 e = pr.e;
-            if (!types.isBasic(types[x.ty].inner, Basic::Void)) {
-              e = un(TK::FromVoid, pr.e);
-              prog.exprs[e].value = types[x.ty].inner;
-            }
-            out = R{e, x.ty, false, false, false};
-            return true;
-          }
-          return err("a cast cannot remove const here");
-        }
-        // [expr.cast]/4: a cast in C-style or functional notation may convert to or from an
-        // inaccessible base class
-        bool anyAcc = !x.boolean;
-        if (isPtr(x.ty) && isPtr(pr.ty)) {
-          bool cv = types[x.ty].c || !types[pr.ty].c;
-          bool down = ptrBaseSteps(x.ty, pr.ty), up = ptrBaseSteps(pr.ty, x.ty);
-          if (down || up) {
-            if (!cv) return err("a cast cannot remove const here");
-            TypeId d = types[down ? x.ty : pr.ty].inner, b = types[down ? pr.ty : x.ty].inner;
-            // [expr.static.cast]/10: not from a virtual base class or a base class of one; in C-style
-            // notation too ([expr.cast]/4 converts only from a non-virtual base class)
-            if (down && View(*this).transitivelyVirtual(types[d].cls, types[b].cls))
-              return err("a cast to a derived class from a virtual base class or a base class of one");
-            BasePath n;
-            if (!basePath(types[d].cls, types[b].cls, n)) return false;
-            if (!anyAcc && !baseOk(types[b].cls, types[d].cls)) return err("the base class is inaccessible here");
-            u32 e;
-            if (down) {
-              // [expr.static.cast]/10: to a pointer to a derived class, with at least the qualification;
-              // ill-formed without a valid conversion back ([conv.ptr]/3)
-              e = upcast(x.ty, n, pr.e, TK::Downcast);
-            } else {
-              e = upcast(pr.ty, n, pr.e);   // [conv.ptr]/3
-            }
-            out = R{e, x.ty, false, false, false};
-            return true;
-          }
-        }
-        if (types[x.ty].kind == TyKind::MemPtr && types[pr.ty].kind == TyKind::MemPtr) {
-          const Type T = types[x.ty], F = types[pr.ty];
-          if (T.inner == F.inner && T.cls != F.cls) {
-            bool cv = T.c || !F.c;
-            // [expr.static.cast]/11: to a pointer to member of a base class, with at least the
-            // qualification; ill-formed without a valid conversion back ([conv.mem]/2: an ambiguous, a
-            // transitively virtual or an inaccessible base, the access aside in C-style or functional
-            // notation, [expr.cast]/4)
-            if (View(*this).derived(F.cls, T.cls)) {
-              if (!cv) return err("a cast cannot remove const here");
-              u32 back;
-              if (!memPtrToDerived(F.cls, T.cls, pr.e, anyAcc, back)) return false;
-              BasePath n;
-              if (!basePath(F.cls, T.cls, n)) return false;
-              out = R{memPtrPath(TK::MemPtrCast, F.cls, n, pr.e), x.ty, false, false, false};
-              return true;
-            }
-            // [expr.static.cast]/4: as `T t(E)`, [conv.mem]/2; [expr.cast]/4: also from an inaccessible
-            // base class
-            if (View(*this).derived(T.cls, F.cls)) {
-              if (!cv) return err("a cast cannot remove const here");
-              u32 e;
-              if (!memPtrToDerived(T.cls, F.cls, pr.e, anyAcc, e)) return false;
-              out = R{e, x.ty, false, false, false};
-              return true;
-            }
-          }
-        }
-        if (types[x.ty].kind == TyKind::Ref) {
-          bool c = types[x.ty].c;
-          TypeId t = types[x.ty].inner;
-          if (baseSteps(t, r.ty)) {
-            // [expr.static.cast]/2: an lvalue of a base class to a reference to a derived class
-            if (!r.lvalue) return err("this cast to a reference type is not in the reference yet");
-            if (r.c && !c) return err("a cast cannot remove const here");
-            // /2: not from a virtual base class or a base class of one
-            if (View(*this).transitivelyVirtual(types[t].cls, types[r.ty].cls))
-              return err("a cast to a derived class from a virtual base class or a base class of one");
-            BasePath n;
-            if (!basePath(types[t].cls, types[r.ty].cls, n)) return false;
-            if (!anyAcc && !baseOk(types[r.ty].cls, types[t].cls)) return err("the base class is inaccessible here");
-            u32 e = upcast(types.ptr(false, t), n, un(TK::Addr, r.e), TK::Downcast);
-            out = R{un(TK::Deref, e), t, true, c, false};
-            return true;
-          }
-          // [expr.static.cast]/4: as `T t(E)`, for a reference bound directly to an lvalue of the
-          // type or of a class derived from it
-          R b = r;
-          if (!asBase(t, b, anyAcc)) return false;
-          if (b.lvalue && b.ty == t && (c || !b.c) && b.bit == NONE) {
-            out = R{b.e, t, true, c, false};
-            return true;
-          }
-          return err("this cast to a reference type is not in the reference yet");
-        }
-        if (const EnumInfo* i = enumOf(x.ty)) {
-          // [expr.static.cast]/8
-          u32 v;
-          Basic from;
-          if (intValue(pr, true, v, from)) {
-            out = R{enumConv(*i, from, v), x.ty, false, false, false};
-            return true;
-          }
-          // from a floating-point type: to the underlying type ([conv.fpint]), then to the enumeration
-          if (!isFloatTy(pr.ty)) return err("cannot cast this to an enumeration");
-          out = R{enumConv(*i, i->underlying, toArith(i->underlying, basicOf(pr.ty), pr.e)), x.ty, false, false, false};
-          return true;
-        }
-        if (types[x.ty].kind == TyKind::Basic && types[pr.ty].kind == TyKind::Enum) {
-          // [expr.static.cast]/7: also from a scoped enumeration, to an integral or a
-          // floating-point type
-          u32 v;
-          Basic u;
-          if (!intValue(pr, true, v, u) || !isArith(basicOf(x.ty))) return err("cannot cast an enumeration to this type");
-          out = R{toArith(basicOf(x.ty), u, v), x.ty, false, false, false};
-          return true;
-        }
-        u32 v;
-        if (!convertDirect(x.ty, r, v)) return false;
-        // [expr.static.cast]/4, [expr.type]/2: a prvalue of type `const T` for a class `T`
-        out = R{v, x.ty, false, prvalueConst(types, x.tyConst, x.ty), false};
-        return true;
+        // [expr.cast]/4, [expr.type.conv]/2: in C-style or functional notation, a conversion that casts away
+        // constness is not a static_cast ([expr.static.cast]/1) but one of the other interpretations; one that
+        // does not is elaborated as a static_cast is
+        return castExpr(!x.boolean, x.tyConst, x.ty, r, out);
+      }
+      // [expr.const.cast]
+      case EKind::ConstCast: {
+        R r;
+        return checkTy(x.ty) && expr(x.a, r) && constCast(x.ty, r, out);
       }
       case EKind::SizeofType: case EKind::AlignofType: {
         if (!checkTy(x.ty)) return false;
@@ -7881,6 +7769,12 @@ struct Sema {
         }
       }
     }
+    // [basic.type.qualifier]/1: the members of a const-qualified type or an array type of const elements are const
+    // objects in every object of the class (ClassLayout.constMembers, [dcl.type.cv]/4)
+    cl.constFrom = L.constIdx.n;
+    for (u32 k = 0; k < ms.n; k++)
+      if ((ms[k].c || arrayConst(ms[k].ty)) && !ms[k].base && types[ms[k].ty].kind != TyKind::Ref) L.constIdx.push(k);
+    cl.constN = L.constIdx.n - cl.constFrom;
     L.classes.push(cl);
     // the paths of its subobjects that record the dynamic type (ClassInfo.owners)
     ci.ownersFrom = ownerData.n;
@@ -8341,7 +8235,7 @@ struct Sema {
         if (isConstAny(x.a) || constPath(x.a, l)) return whyNot(x.b, fuel - 1);
         return first(x.a, NONE, whyNot(x.b, fuel - 1));
       }
-      case TK::Addr: case TK::Decay: case TK::Temp: case TK::InThis: return whyNotL(x.a, fuel - 1);
+      case TK::Addr: case TK::Decay: case TK::Temp: case TK::ConstObj: case TK::InThis: return whyNotL(x.a, fuel - 1);
       case TK::Build:
         for (u32 i = 0; i < x.argsN; i++)
           if (!constInit(prog.inits[x.argsFrom + i].e, 1000)) return whyNot(prog.inits[x.argsFrom + i].e, fuel - 1);
@@ -8423,19 +8317,227 @@ struct Sema {
     }
     return true;
   }
-  // castsAwayConst in Elab.lean ([expr.const.cast]/8): some level of `to` drops a const of `from`.
-  bool castsAwayConst(TypeId to, TypeId from) const {
-    for (u32 k = 0; k < 64; k++) {
-      const Type& a = types[to];
-      const Type& b = types[from];
-      bool ptrs = a.kind == TyKind::Ptr && b.kind == TyKind::Ptr;
-      bool mems = a.kind == TyKind::MemPtr && b.kind == TyKind::MemPtr;
-      if (!ptrs && !mems) return false;
-      if (b.c && !a.c) return true;
-      to = a.inner;
-      from = b.inner;
-    }
+  // [expr.reinterpret.cast]: whether a reinterpret_cast, or one followed by a const_cast, converts the prvalue of
+  // `r` to `to`, the qualifications aside, for the conversions [expr.cast]/4 reaches when no static_cast performs
+  // the conversion (reinterpretable in Elab.lean): between pointers (/6 to /8), between pointers to data members
+  // (/10), from a pointer or std::nullptr_t to an integral type large enough to hold a pointer (/4), from an
+  // integral or enumeration type to a pointer (/5).
+  bool reinterpretable(TypeId to, R r) {
+    TypeId f = rvalueTy(r);
+    const Type T = types[to], F = types[f];
+    auto large = [&](const Type& b) {
+      return b.kind == TyKind::Basic && isInteger(b.basic) && sizeOf(types.basic(b.basic)) >= sizeOf(types.ptr(false, types.basic(Basic::Void)));
+    };
+    if ((T.kind == TyKind::Ptr && F.kind == TyKind::Ptr) || (T.kind == TyKind::MemPtr && F.kind == TyKind::MemPtr)) return true;
+    if (T.kind == TyKind::Basic && (F.kind == TyKind::Ptr || (F.kind == TyKind::Basic && F.basic == Basic::NullptrT))) return large(T);
+    if (T.kind == TyKind::Ptr && F.kind == TyKind::Basic) return isInteger(F.basic);
+    if (T.kind == TyKind::Ptr && F.kind == TyKind::Enum) return true;
     return false;
+  }
+  // [expr.const.cast]: const_cast<to>(v) of the operand `r` (constCast in Elab.lean). /1: to an lvalue reference
+  // type an lvalue, otherwise a prvalue after the lvalue-to-rvalue, array-to-pointer and function-to-pointer
+  // conversions; no other conversion than those of /3 (similar object pointer or pointer to data member types
+  // with the same levels: the value unchanged) and /4 (an lvalue to an lvalue reference if pointers convert so:
+  // the same object). Rvalue references are outside the subset.
+  bool constCast(TypeId to, R r, R& out) {
+    const Type T = types[to];
+    if (T.kind == TyKind::Ref) {
+      if (!r.lvalue) return err("a const_cast to an lvalue reference type of an operand that is not an lvalue ([expr.const.cast]/4)");
+      if (!overload::constCastable(types, types.ptr(r.c, r.ty), types.ptr(T.c, T.inner)))
+        return err("a const_cast to a reference type from an lvalue whose type a const_cast of pointers does not convert to it ([expr.const.cast]/1, /3, /4)");
+      // [I] /4 and [class.bit]/3 do not say what the result is for a bit-field (MODEL.md 14)
+      if (r.bit != NONE) return err("a const_cast of a bit-field is not in the reference yet");
+      out = R{r.e, T.inner, true, T.c, false};
+      return true;
+    }
+    if (T.kind == TyKind::Ptr || T.kind == TyKind::MemPtr) {
+      R pr = rvalue(r);
+      if (!overload::constCastable(types, pr.ty, to))
+        return err("a const_cast between types that are not similar object pointer or pointer to data member types with the same levels ([expr.const.cast]/1, /3)");
+      out = R{pr.e, to, false, false, false};
+      return true;
+    }
+    return err("a const_cast to a type that is not a pointer, a pointer to data member or an lvalue reference ([expr.const.cast]/1: no other conversion shall be performed explicitly using const_cast)");
+  }
+  // [expr.cast]/4: the const_cast interpretation of a cast in C-style or functional notation applies
+  // (constCastApplies).
+  bool constCastApplies(TypeId to, R r) {
+    const Type T = types[to];
+    if (T.kind == TyKind::Ref) return r.lvalue && overload::constCastable(types, types.ptr(r.c, r.ty), types.ptr(T.c, T.inner));
+    if (T.kind == TyKind::Ptr || T.kind == TyKind::MemPtr) return overload::constCastable(types, rvalueTy(r), to);
+    return false;
+  }
+  // [expr.const.cast]/6, /7: whether the conversion of `r` to `to` casts away constness, for a reference type
+  // as a conversion of pointers (castAway).
+  bool castAway(TypeId to, R r) {
+    const Type T = types[to];
+    if (T.kind == TyKind::Ref) return overload::castsAwayConst(types, types, types.ptr(r.c, r.ty), types.ptr(T.c, T.inner));
+    return overload::castsAwayConst(types, types, rvalueTy(r), to);
+  }
+  // [expr.cast]/4, [expr.type.conv]/2: a cast in C-style or functional notation (`cstyle`) or a static_cast
+  // (castExpr in Elab.lean): one that casts away no constness is a static_cast if one performs it, else a
+  // reinterpret_cast or not a cast; one that does is a const_cast if that applies, else a static_cast to the
+  // target with the operand's qualifications at each level followed by a const_cast, else a reinterpret_cast
+  // followed by a const_cast.
+  bool castExpr(bool cstyle, bool tyc, TypeId to, R r, R& out) {
+    if (!cstyle || !castAway(to, r)) return staticCast(cstyle, tyc, to, r, out);
+    if (constCastApplies(to, r)) return constCast(to, r, out);
+    const Type T = types[to];
+    if (T.kind == TyKind::Ref) {
+      TypeId mid = types.ref(T.c || r.c, overload::addConstOf(types, types, T.inner, r.ty));
+      if (!staticCast(cstyle, tyc, mid, r, out)) return false;
+      out.ty = T.inner;
+      out.c = T.c;
+      return true;
+    }
+    TypeId mid = overload::addConstOf(types, types, to, rvalueTy(r));
+    if (!staticCast(cstyle, tyc, mid, r, out)) return false;
+    out.ty = to;
+    return true;
+  }
+  // [expr.static.cast], and [expr.cast]/4, [expr.type.conv]/2 for a static_cast in C-style or functional notation
+  // (`cstyle`), with its additional conversions to and from inaccessible base classes: static_cast<to> of `r`;
+  // `tyc` the top-level const of the target. In C-style or functional notation a conversion no static_cast
+  // performs is a reinterpret_cast where one converts so (reinterpretable). Mirrors staticCast in Elab.lean.
+  bool staticCast(bool cstyle, bool tyc, TypeId to, R r, R& out) {
+    // [expr.static.cast], [expr.cast], [expr.type.conv] for conversions that are also
+    // implicit, plus the conversion from void* ([expr.static.cast]/12)
+    if (types.isBasic(to, Basic::Void)) {
+      // [expr.static.cast]/4: the operand is a discarded-value expression
+      out = R{bin(TK::Comma, discard(r), intLit(Basic::Int, 0)), to, false, false, false};
+      return true;
+    }
+    R pr = rvalue(r);
+    if (isPtr(to) && isPtr(pr.ty) && types.isBasic(types[pr.ty].inner, Basic::Void)) {
+      if (types[to].c || !types[pr.ty].c) {
+        u32 e = pr.e;
+        if (!types.isBasic(types[to].inner, Basic::Void)) {
+          e = un(TK::FromVoid, pr.e);
+          prog.exprs[e].value = types[to].inner;
+        }
+        out = R{e, to, false, false, false};
+        return true;
+      }
+      return err("a cast cannot remove const here");
+    }
+    // [expr.cast]/4: a cast in C-style or functional notation may convert to or from an
+    // inaccessible base class
+    bool anyAcc = cstyle;
+    if (isPtr(to) && isPtr(pr.ty)) {
+      bool cv = types[to].c || !types[pr.ty].c;
+      bool down = ptrBaseSteps(to, pr.ty), up = ptrBaseSteps(pr.ty, to);
+      if (down || up) {
+        if (!cv) return err("a cast cannot remove const here");
+        TypeId d = types[down ? to : pr.ty].inner, b = types[down ? pr.ty : to].inner;
+        // [expr.static.cast]/10: not from a virtual base class or a base class of one; in C-style
+        // notation too ([expr.cast]/4 converts only from a non-virtual base class)
+        if (down && View(*this).transitivelyVirtual(types[d].cls, types[b].cls))
+          return err("a cast to a derived class from a virtual base class or a base class of one");
+        BasePath n;
+        if (!basePath(types[d].cls, types[b].cls, n)) return false;
+        if (!anyAcc && !baseOk(types[b].cls, types[d].cls)) return err("the base class is inaccessible here");
+        u32 e;
+        if (down) {
+          // [expr.static.cast]/10: to a pointer to a derived class, with at least the qualification;
+          // ill-formed without a valid conversion back ([conv.ptr]/3)
+          e = upcast(to, n, pr.e, TK::Downcast);
+        } else {
+          e = upcast(pr.ty, n, pr.e);   // [conv.ptr]/3
+        }
+        out = R{e, to, false, false, false};
+        return true;
+      }
+    }
+    if (types[to].kind == TyKind::MemPtr && types[pr.ty].kind == TyKind::MemPtr) {
+      const Type T = types[to], F = types[pr.ty];
+      if (T.inner == F.inner && T.cls != F.cls) {
+        bool cv = T.c || !F.c;
+        // [expr.static.cast]/11: to a pointer to member of a base class, with at least the
+        // qualification; ill-formed without a valid conversion back ([conv.mem]/2: an ambiguous, a
+        // transitively virtual or an inaccessible base, the access aside in C-style or functional
+        // notation, [expr.cast]/4)
+        if (View(*this).derived(F.cls, T.cls)) {
+          if (!cv) return err("a cast cannot remove const here");
+          u32 back;
+          if (!memPtrToDerived(F.cls, T.cls, pr.e, anyAcc, back)) return false;
+          BasePath n;
+          if (!basePath(F.cls, T.cls, n)) return false;
+          out = R{memPtrPath(TK::MemPtrCast, F.cls, n, pr.e), to, false, false, false};
+          return true;
+        }
+        // [expr.static.cast]/4: as `T t(E)`, [conv.mem]/2; [expr.cast]/4: also from an inaccessible
+        // base class
+        if (View(*this).derived(T.cls, F.cls)) {
+          if (!cv) return err("a cast cannot remove const here");
+          u32 e;
+          if (!memPtrToDerived(T.cls, F.cls, pr.e, anyAcc, e)) return false;
+          out = R{e, to, false, false, false};
+          return true;
+        }
+      }
+    }
+    if (types[to].kind == TyKind::Ref) {
+      bool c = types[to].c;
+      TypeId t = types[to].inner;
+      if (baseSteps(t, r.ty)) {
+        // [expr.static.cast]/2: an lvalue of a base class to a reference to a derived class
+        if (!r.lvalue) return err("this cast to a reference type is not in the reference yet");
+        if (r.c && !c) return err("a cast cannot remove const here");
+        // /2: not from a virtual base class or a base class of one
+        if (View(*this).transitivelyVirtual(types[t].cls, types[r.ty].cls))
+          return err("a cast to a derived class from a virtual base class or a base class of one");
+        BasePath n;
+        if (!basePath(types[t].cls, types[r.ty].cls, n)) return false;
+        if (!anyAcc && !baseOk(types[r.ty].cls, types[t].cls)) return err("the base class is inaccessible here");
+        u32 e = upcast(types.ptr(false, t), n, un(TK::Addr, r.e), TK::Downcast);
+        out = R{un(TK::Deref, e), t, true, c, false};
+        return true;
+      }
+      // [expr.static.cast]/4: as `T t(E)`, for a reference bound directly to an lvalue of the
+      // type or of a class derived from it
+      R b = r;
+      if (!asBase(t, b, anyAcc)) return false;
+      if (b.lvalue && b.ty == t && (c || !b.c) && b.bit == NONE) {
+        out = R{b.e, t, true, c, false};
+        return true;
+      }
+      return err("this cast to a reference type is not in the reference yet");
+    }
+    if (const EnumInfo* i = enumOf(to)) {
+      // [expr.static.cast]/8
+      u32 v;
+      Basic from;
+      if (intValue(pr, true, v, from)) {
+        out = R{enumConv(*i, from, v), to, false, false, false};
+        return true;
+      }
+      // from a floating-point type: to the underlying type ([conv.fpint]), then to the enumeration
+      if (!isFloatTy(pr.ty)) return err("cannot cast this to an enumeration");
+      out = R{enumConv(*i, i->underlying, toArith(i->underlying, basicOf(pr.ty), pr.e)), to, false, false, false};
+      return true;
+    }
+    if (types[to].kind == TyKind::Basic && types[pr.ty].kind == TyKind::Enum) {
+      // [expr.static.cast]/7: also from a scoped enumeration, to an integral or a
+      // floating-point type
+      u32 v;
+      Basic u;
+      if (!intValue(pr, true, v, u) || !isArith(basicOf(to))) return err("cannot cast an enumeration to this type");
+      out = R{toArith(basicOf(to), u, v), to, false, false, false};
+      return true;
+    }
+    u32 v;
+    if (!convertDirect(to, r, v)) {
+      // [expr.cast]/4: in C-style or functional notation, a conversion no static_cast performs may be a
+      // reinterpret_cast
+      if (cstyle && !isNotYet(diag.msg) && reinterpretable(to, r)) {
+        diag.ok = true;
+        return err("a cast in C-style or functional notation that is a reinterpret_cast ([expr.cast]/4, [expr.reinterpret.cast]) is not in the reference yet");
+      }
+      return false;
+    }
+    // [expr.static.cast]/4, [expr.type]/2: a prvalue of type `const T` for a class `T`
+    out = R{v, to, false, prvalueConst(types, tyc, to), false};
+    return true;
   }
   // NotConstant.message in Elab.lean.
   static const char* notConstMessage(NotConst r) {
@@ -9249,6 +9351,8 @@ struct Sema {
         continue;
       }
       prog.typeInfos.push(u.tys[i]);
+      // [expr.typeid]/1: a type_info object is an lvalue of type `const std::type_info`, a const object
+      markConst(Obj::ofTypeInfo(prog.typeInfos.n - 1));
       // its record of the dynamic type std::type_info's, its name the mangled name
       TGlobal g{Obj::ofTypeInfo(prog.typeInfos.n - 1), types.classT(ti), prog.inits.n, 2};
       g.constant = true;
@@ -9772,6 +9876,8 @@ struct Sema {
       if (p.name.n > 0 && p.id == NONE) good = err("internal: a parameter without the event of its declaration");
       else if (p.name.n > 0) good = declare(p.id, NONE, p.name, p.c, p.ty, false, lookup::VarKey::mkLocal(lookup::EventId{p.id}), id);
       else id = declareVar(lookup::VarKey::mkParam(fn, k));
+      // [basic.type.qualifier]/1: a parameter of a const-qualified type is a const object
+      if (good) markConst(Obj::ofVar(id), constObject(p.c, p.ty));
       if (good) prog.params.push(TParam{id, p.ty});
     }
     Vec<TInit> inits, vinits;
@@ -10868,7 +10974,7 @@ struct Sema {
         // is initialized from it, without narrowing
         if (!bindRef(pt, r, RefUse::Argument, out, unused)) return false;
         const TExpr& o = prog.exprs[out];
-        if (o.kind == TK::Addr && prog.exprs[o.a].kind == TK::Temp && narrowing(t, r))
+        if (o.kind == TK::Addr && prog.exprs[o.a].kind == TK::ConstObj && narrowing(t, r))
           return constImpl(rvalue(r).e) && err("narrowing conversion in a braced initializer");
         return true;
       }
@@ -10878,8 +10984,7 @@ struct Sema {
     if (!dtorCheck(t)) return false;
     u32 v;
     if (!listValue(t, list, false, v)) return false;
-    u32 tmp = un(TK::Temp, v);
-    prog.exprs[tmp].value = t;
+    u32 tmp = tempOf(true, t, v);
     out = un(TK::Addr, tmp);
     return true;
   }
@@ -11585,6 +11690,7 @@ struct Sema {
     const TExpr& x = prog.exprs[e];
     switch (x.kind) {
       case TK::Temp: ty = static_cast<TypeId>(x.value); v = x.a; return true;
+      case TK::ConstObj: return prog.exprs[x.a].kind == TK::Temp && rootTemp(x.a, ty, v);
       case TK::Member: case TK::Base: return rootTemp(x.a, ty, v);
       case TK::Deref: {
         const TExpr& ix = prog.exprs[x.a];
@@ -11594,11 +11700,25 @@ struct Sema {
       default: return false;
     }
   }
+  // Whether the temporary rootTemp finds is a const object (TK::ConstObj; rootTempConst in Elab.lean).
+  bool rootTempConst(u32 e) const {
+    const TExpr& x = prog.exprs[e];
+    switch (x.kind) {
+      case TK::ConstObj: return prog.exprs[x.a].kind == TK::Temp;
+      case TK::Member: case TK::Base: return rootTempConst(x.a);
+      case TK::Deref: {
+        const TExpr& ix = prog.exprs[x.a];
+        if (ix.kind != TK::Index || ix.flag || prog.exprs[ix.a].kind != TK::Decay) return false;
+        return rootTempConst(prog.exprs[ix.a].a);
+      }
+      default: return false;
+    }
+  }
   // The same glvalue with that temporary replaced by `var`.
   u32 rewriteRoot(u32 e, u32 var) {
     const TExpr x = prog.exprs[e];
     switch (x.kind) {
-      case TK::Temp: return var;
+      case TK::Temp: case TK::ConstObj: return var;
       case TK::Member: case TK::Base: {
         u32 a = rewriteRoot(x.a, var);
         u32 r = mk(x.kind);
@@ -11665,6 +11785,9 @@ struct Sema {
       // the temporary, an object with an ID of its own declared first ([class.temporary]/6)
       tmp.id = newTemp();
       tmp.ty = tmpTy;
+      // [dcl.init.ref]/5: a temporary the reference to const binds, of type `cv1 T4`, or the temporary of a const
+      // class prvalue of which it binds a subobject: a const object
+      markConst(Obj::ofTemp(tmp.id), boundTo == NONE || rootTempConst(boundTo));
       tmp.initFrom = prog.inits.n;
       prog.inits.push(at(Path(), v));
       u32 e = mk(TK::Var);
@@ -12117,6 +12240,8 @@ struct Sema {
     // [basic.scope.pdecl]/1: the name is in scope in its own initializer
     past(d.id);
     if (!declare(d.id, d.prior, d.name, d.c, ty, global, key, id)) return false;
+    // [basic.type.qualifier]/1: a const object, from the end of its initialization ([dcl.type.cv]/4)
+    markConst(Obj::ofVar(id), constObject(d.c, ty));
     zero = false;
     initFrom = prog.inits.n;
     initN = 0;
@@ -12709,6 +12834,9 @@ struct Sema {
         if (good) {
           if (h.decl.id != NONE) good = declare(h.decl.id, NONE, h.decl.name, h.decl.c, t, false, lookup::VarKey::mkLocal(lookup::EventId{h.decl.id}), vid);
           else vid = declareVar(lookup::VarKey::mkHandler(lookup::ScopeId{h.scope}));
+          // [basic.type.qualifier]/1: a handler's variable of a const-qualified type is a const object; the
+          // exception object a reference names is not one ([except.throw]/3)
+          if (good) markConst(Obj::ofVar(vid), constObject(h.decl.c, t));
         }
         // [except.handle]/15: copy-initialized from an lvalue designating the exception object or its base
         // class subobject (TK::Caught); [class.dtor]/14: its destructor is potentially invoked
@@ -12725,6 +12853,7 @@ struct Sema {
               th.hasTemp = true;
               th.temp = Obj::ofTemp(newTemp());
               th.tempTy = referred;
+              markConst(th.temp);   // [dcl.init.ref]/5: of type `cv1 T4`, a const object
             }
           } else {
             init = mk(TK::CaughtValue);
@@ -13148,6 +13277,8 @@ struct Sema {
         } else {
           id = declareVar(lookup::VarKey::mkParam(fid, k));
         }
+        // [basic.type.qualifier]/1: a parameter of a const-qualified type is a const object
+        markConst(Obj::ofVar(id), constObject(p.c, p.ty));
         prog.params.push(TParam{id, p.ty});
       }
       Vec<u32> body;
