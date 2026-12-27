@@ -888,7 +888,47 @@ def catalogue : List Entry := [
     standard := "[I] (MODEL.md 14) An unscoped enumerator binds its name in the scope that contains its enum-specifier ([dcl.enum]/12), and [namespace.udecl]/10's \"inhabits the target scope of another declaration B\" is read as the scope where B binds its name (S26's host scope, and for an unscoped enumerator that scope too): a using-declaration naming `E::a` and an unscoped enumerator `a` of another enumeration in one scope potentially conflict in either order, ill-formed. Candidate Core issue: literally the enumerator's target scope is its enumeration's scope, and a using-declarator corresponds to no declaration ([basic.scope.scope]/4), so neither /10 nor [basic.scope.scope]/6 would apply."
     behavior := "Clang accepts the enumerator declared after the using-declaration (probe 1: `using E::a;`, probe 2: `using enum E;`) and rejects the other order; GCC rejects both orders."
     switch := none
-    clang := .has probed, gcc := .lacks probed, msvc := .unknown }
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown },
+  { id := "anonymous-union-unnamed-namespace", kind := .missing, rules := ["[class.union.anon]/2", "[basic.link]/4"]
+    standard := "Only an anonymous union declared in the scope of a namespace with external linkage shall use `static`; an unnamed namespace has internal linkage, so `namespace { union { int a; }; }` is a namespace-scope anonymous union variable, its members named in the namespace (unqualified, by `N::a` and through using-directives), zero-initialized, constant-initialized by a default member initializer."
+    behavior := "GCC rejects every anonymous union of an unnamed namespace that is not `static` (\"namespace-scope anonymous aggregates must be static\"); Clang follows the draft for the unnamed namespace itself."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "anonymous-union-internal-named-namespace", kind := .missing, rules := ["[class.union.anon]/2", "[basic.link]/4"]
+    standard := "A namespace declared directly or indirectly within an unnamed namespace has internal linkage ([basic.link]/4), so an anonymous union of `namespace { namespace M { ... } }` need not be `static`."
+    behavior := "Clang and GCC reject it, requiring `static` in every named namespace."
+    switch := none
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "anonymous-union-member-enclosing-name", kind := .missing, rules := ["[class.union.anon]/1", "[basic.scope.scope]/4"]
+    standard := "The names of the members of an anonymous union are bound in the scope inhabited by the union declaration: those of `namespace N { static union { int a; }; }` in N's scope, where they correspond to no declaration of the global namespace, so `int a;` at global scope is another entity, `::a`, and `N::a` the member."
+    behavior := "GCC rejects the anonymous union as a redeclaration of the global `a`, and then finds no `N::a` (probe 1; probe 2 through an unnamed namespace); in a block it follows the draft. Clang follows the draft."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "duplicate-storage-class-specifier", kind := .extension, rules := ["[dcl.stc]/1"]
+    standard := "At most one storage-class-specifier shall appear in a decl-specifier-seq, except that `thread_local` may appear with `static` or `extern`: `static static int x;` is ill-formed."
+    behavior := "Clang accepts a repeated `static` with a warning (-Wduplicate-decl-specifier), at namespace scope and on a static anonymous union of a block; GCC rejects it."
+    switch := none
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown },
+  { id := "storage-class-without-declarator", kind := .extension, rules := ["[dcl.stc]/1", "[dcl.stc]/4"]
+    standard := "If a storage-class-specifier appears in a decl-specifier-seq, the init-declarator-list shall not be empty, except for an anonymous union declared in a namespace scope, and `static` applies only to variables, functions, structured bindings and anonymous unions: `static struct S {};`, `static enum E { e };` and `static union U { int a; };` are ill-formed, at namespace and at block scope."
+    behavior := "Clang accepts them with a warning that `static` is not permitted on a declaration of a type; GCC rejects them."
+    switch := none
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown },
+  { id := "using-declarator-anonymous-union-member", kind := .extension, rules := ["[namespace.udecl]/10", "[basic.scope.scope]/4", "[basic.scope.scope]/6"]
+    standard := "A member of an anonymous union corresponds to every declaration of its name in its scope that is not a using-declarator ([basic.scope.scope]/4: not a function, and a data member of an anonymous union beside a type), and is a new entity, so a declaration that a using-declarator of the scope names potentially conflicts with it: `using M::a; union { int a; };` is ill-formed in a block and at namespace scope, and so is a using-enum-declaration naming an enumerator `a` before it ([enum.udecl]/2)."
+    behavior := "Clang accepts the anonymous union declared after the using-declarator, the member hiding the declaration it names; it rejects the other order. GCC rejects both."
+    switch := none
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown },
+  { id := "c-linkage-internal-static", kind := .missing, rules := ["[basic.link]/3", "[dcl.link]/5", "[dcl.link]/7", "[dcl.stc]/6"]
+    standard := "A function explicitly declared `static` has internal linkage, in that declaration or an earlier one of it, and a linkage-specification gives C language linkage only to functions whose names have external linkage ([dcl.link]/5, its example's `f4`): `extern \"C\" { static int f() { } }` has no language linkage and is another entity than a function with C language linkage of its name in another namespace ([dcl.link]/7), and `static int f(); extern \"C\" int f() { }` defines the static function. As `c-linkage-internal` for an unnamed namespace, where Clang deviates too."
+    behavior := "GCC gives the static function the symbol of its name and fails to assemble two definitions (probe 1), and rejects the later declaration in a linkage-specification as conflicting (probe 2). Clang follows the draft."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "union-variant-member-default-constructor", kind := .missing, rules := ["[class.default.ctor]/2", "[class.default.ctor]/3", "[class.base.init]/9"]
+    standard := "The defaulted default constructor of a union is deleted only for the reasons of [class.default.ctor]/2, none of which concerns a variant member with a non-trivial default constructor (P3074R7 removed that bullet); it is trivial (/3), and default-initialization of `union U { S s; int i; };` initializes no member, so `U u;` and a static anonymous union with such a member are well-formed."
+    behavior := "Clang and GCC reject the default-initialization, calling the union's default constructor deleted, as before P3074R7."
+    switch := none
+    clang := .has probed, gcc := .has probed, msvc := .unknown }
 ]
 
 /-- The catalogue and the dialects agree: where an entry is modelled and a compiler's
