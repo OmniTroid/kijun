@@ -9222,6 +9222,32 @@ struct Sema {
     }
     return false;
   }
+  // vbaseSteps in Elab.lean: the base-specifiers from an object of class `c` to its virtual base class subobject of class
+  // `v`, the last through the place of `v` among a class's bases where it is a virtual base class.
+  bool vbaseSteps(u32 fuel, lookup::ClassId c, lookup::ClassId v, u32* out, u32& n) {
+    if (fuel == 0 || n >= kMaxPath) return false;
+    const ClassLayout* cl = prog.layouts.cls(c);
+    if (!cl) return false;
+    for (u32 k = 0; k < cl->nbases; k++) {
+      if (k >= cl->membersN) break;
+      TypeId bt = prog.layouts.member(*cl, k);
+      if (types[bt].kind != TyKind::Class) continue;
+      lookup::ClassId b = types[bt].cls;
+      if (cl->isVirtualSlot(k) && b == v) {
+        out[n++] = k;
+        return true;
+      }
+      const ClassLayout* bl = prog.layouts.cls(b);
+      bool has = false;
+      for (u32 j = 0; bl && j < bl->vbasesN; j++) has = has || prog.layouts.vbase(*bl, j) == v;
+      if (!has) continue;
+      u32 save = n;
+      out[n++] = k;
+      if (vbaseSteps(fuel - 1, b, v, out, n)) return true;
+      n = save;
+    }
+    return false;
+  }
   // glvAt and Env.litOfVal in Elab.lean: the glvalue of the subobject at `path` of the object of type `ty` that `x`
   // designates, and an expression whose value is the constant value `v` of a scalar of type `ty`; false for a pointer
   // into a string literal object, whose evaluation again could give another object ([lex.string]/9).
@@ -9235,7 +9261,30 @@ struct Sema {
         ty = types[ty].inner;
       } else if (types[ty].kind == TyKind::Class) {
         const ClassLayout* c = prog.layouts.cls(types[ty].cls);
-        if (!c || k >= c->membersN) return false;
+        if (!c) return false;
+        if (k >= c->membersN) {
+          // the virtual base class subobject of the most derived object at the index of its virtual base class after
+          // its members (Layouts::canon): TK::Base along base-specifiers to it (vbaseSteps), as constPath (S46) and the
+          // machine take them (S47; before, false)
+          if (k - c->membersN >= c->vbasesN) return false;
+          lookup::ClassId v = prog.layouts.vbase(*c, k - c->membersN);
+          u32 steps[kMaxPath];
+          u32 n = 0;
+          if (!vbaseSteps(64, types[ty].cls, v, steps, n)) return false;
+          lookup::ClassId cls = types[ty].cls;
+          for (u32 j = 0; j < n; j++) {
+            u32 b = un(TK::Base, x);
+            prog.exprs[b].cls = cls;
+            prog.exprs[b].value2 = steps[j];
+            x = b;
+            const ClassLayout* cl = prog.layouts.cls(cls);
+            TypeId bt = cl && steps[j] < cl->membersN ? prog.layouts.member(*cl, steps[j]) : TypeId{};
+            if (!cl || steps[j] >= cl->membersN || types[bt].kind != TyKind::Class) break;
+            cls = types[bt].cls;
+          }
+          ty = types.classT(v);
+          continue;
+        }
         u32 m = un(TK::Member, x);
         prog.exprs[m].cls = types[ty].cls;
         prog.exprs[m].value2 = k;

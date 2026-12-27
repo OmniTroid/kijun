@@ -1299,6 +1299,21 @@ def funTypeIdFollows (st : State) (ts : List Token) : Bool :=
     isPunct "(" r && (suffixShapes st false false false depthLimit r).any fun (u, _) => isPunct ")" u
   | .error _ => false
 
+/-- [dcl.ambig.res]/1: whether the tokens after a declarator's `(` could be a parameter-declaration-clause and its `)`
+(`clauseShapes`), which makes the declaration a function's; otherwise the `(` begins an initializer, `( expression-list )`
+([dcl.init.general]/1). Purely syntactic ([stmt.ambig]/3): `Q q(M(1));`, `Q q(M(n + 1));` and `Q r(M(4), 0);` are
+objects (no parameter-declaration has a literal or an operator there), and so is `S a(B()->C);` (/1's last sentence),
+while `S v(int(a));` and `Q g(M(m));` declare functions (redundant parentheses around a parameter's declarator-id). The
+first token is one `startsParams` takes, so no initializer the parser took before S47 becomes a function declaration
+(`Formal/AmbigRes.lean`); a type name followed by a braced-init-list is an explicit type conversion (S44). -/
+def couldBeParams (st : State) (ts : List Token) : Bool :=
+  startsParams st ts && !braceCastAt ts && !(clauseShapes st depthLimit ts).isEmpty
+
+/-- [class.mem.general]/1: the message for a member-declarator whose declarator is followed by `(` that begins no
+parameter-declaration-clause: a member-declarator has no initializer in parentheses. -/
+def memberParenInit : String :=
+  "a member-declarator has no initializer in parentheses ([class.mem.general]/1), and what follows the '(' is no parameter-declaration-clause ([dcl.fct]/1, [dcl.ambig.res]/1)"
+
 /-- [dcl.ambig.res]/2 after `typeid (`, whose operand may be a type-id ([expr.typeid]): a type-specifier-seq with
 ptr-operators, then `(` beginning an abstract declarator, up to the closing `)`: a type-id of a function type or with a
 parenthesized abstract declarator, of which the subset's type-ids model only `T()` (`fnTypeId`). -/
@@ -2247,6 +2262,21 @@ def specsFirst (ts : List Token) (member : Bool := false) : List Token :=
     if moved.any (fun t => match t.tok with | .keyword k => movedSpecifiers.contains k | _ => false)
     then moved.reverse ++ kept.reverse ++ rest else ts
 
+/-- [dcl.fct]/3, [dcl.decl.general]/1, [dcl.meaning.general]/3: a parameter's declarator in redundant parentheses, `( D )`
+with `D` ptr-operators and a declarator-id or such a declarator again, which declares what `D` declares: its const, its
+type and its name, and the tokens after the `)`; none where the parentheses hold anything else (a suffix, an rvalue
+reference) or a type name first ([dcl.ambig.res]/3: a parameter-declaration-clause, `int(C)`). -/
+def parenDeclarator (st : State) : Nat → Bool → Ty → List Token → Option ((Bool × Ty) × String × List Token)
+  | 0, _, _, _ => none
+  | fuel + 1, c, t, ts =>
+    if !isPunct "(" ts || startsType st (ts.drop 1) then none else
+    let ((c, t), r) := ptrOps st (ts.drop 1) c t
+    match r with
+    | { tok := .ident n, .. } :: { tok := .punct ")", .. } :: rest => some ((c, t), n, rest)
+    | _ => match parenDeclarator st fuel c t r with
+      | some (ct, n, { tok := .punct ")", .. } :: rest) => some (ct, n, rest)
+      | _ => none
+
 /-- parameter-declaration-clause, after `(` ([dcl.fct]). With `defaults`, a parameter-declaration
 may have a default argument ([dcl.fct.default]/1), parsed with the parameters declared before it
 in scope ([basic.scope.param]); the subset accepts them in declarations of functions that are not
@@ -2267,9 +2297,13 @@ def params (st : State) (fuel : Nat) (acc : List Param) (defaults : Bool) : P (L
       let ((c, b), ts) ← declSpecs st ts [] false
       let ((c, t), ts) := ptrOps st ts c b
       if isPunct "&&" ts then fail ts "an rvalue reference is not in the reference yet" else
-      let (name, ts) := match ts with
-        | { tok := .ident n, .. } :: rest => (n, rest)
-        | _ => ("", ts)
+      -- [dcl.fct]/3, [dcl.meaning.general]: redundant parentheses around the declarator-id and its ptr-operators
+      -- (`int(a)`, `M((m))`, `int(*p)`, `int(&r)`) declare what the declarator in them declares
+      let ((c, t), name, ts) := match parenDeclarator st 64 c t ts with
+        | some r => r
+        | none => match ts with
+          | { tok := .ident n, .. } :: rest => ((c, t), n, rest)
+          | _ => ((c, t), "", ts)
       -- what else a parameter-declaration can have ([dcl.fct]/3, [dcl.fct.default]/1)
       if isPunct "(" ts then fail ts "a parenthesized declarator or a function type in a parameter is not in the reference yet" else
       -- [dcl.fct]/5: through a typedef-name as when spelled
@@ -2575,6 +2609,8 @@ def memberDeclarators (st : State) (cid : Lookup.ClassId) (fuel : Nat) (c : Bool
     let ((n, dc, t, unknown), ts) ← declarator st c b ts
     freshMember st n ts
     if isPunct "(" ts then do
+      -- [class.mem.general]/1: no initializer in parentheses, so the `(` begins parameters-and-qualifiers or nothing
+      if !couldBeParams st (ts.drop 1) then fail ts memberParenInit else
       -- a member function, [class.mfct]
       if cx then fail ts constexprFunction else
       if unknown then fail ts "a function cannot return an array" else   -- [dcl.fct]/11
@@ -3155,7 +3191,7 @@ def initDeclarators (st : State) (fuel : Nat) (c : Bool) (b : Ty) (first : Optio
         pure ((some i, true, false), ts)
       else if isPunct "(" ts then
         -- [dcl.ambig.res]/1: what can be a parameter-declaration-clause makes a function declaration
-        if startsParams st (ts.drop 1) then
+        if couldBeParams st (ts.drop 1) then
           fail ts "a declaration of a function in this form is not in the reference yet"
         else do
           let (args, ts) ← argList st 1000000 [] (ts.drop 1)
@@ -3476,7 +3512,7 @@ def simple (st : State) (fuel : Nat) : P (Stmt × State) := fun ts =>
       let ((c, b), ts) ← declSpecs st ts [] false
       match declarator st c b ts with
       | .ok ((_, _, _, false), r@({ tok := .punct "(", .. } :: r1)) =>
-        if startsParams st r1 then
+        if couldBeParams st r1 then
           fail r "a function declaration within a block declared 'static' ([dcl.stc]/4)"
         else pure ()
       | _ => pure ()
@@ -3489,7 +3525,8 @@ def simple (st : State) (fuel : Nat) : P (Stmt × State) := fun ts =>
         -- block scope and whose target scope is the innermost enclosing namespace scope
         let fn ← (match declarator st c b ts with
           | .ok ((n, dc, t, false), r@({ tok := .punct "(", .. } :: r1)) =>
-            if startsParams st r1 then do
+            -- [dcl.ambig.res]/1
+            if couldBeParams st r1 then do
               if cx then fail r constexprFunction else
               notTypedef st n r
               let ((ps, st', _), ts) ← paramClause st true r1
@@ -4105,7 +4142,7 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
       let ((n, dc, t, unknown), ts) ← declarator st c b ts1
       -- [dcl.ambig.res]/1: a parenthesized list that cannot be a parameter-declaration-clause
       -- is an initializer
-      let function := isPunct "(" ts && (startsParams st (ts.drop 1))
+      let function := isPunct "(" ts && (couldBeParams st (ts.drop 1))
       if isPunct "(" ts && unknown then fail ts "a function cannot return an array"   -- [dcl.fct]
       else if function then do
         -- [basic.start.main]/3: a program that declares main constexpr is ill-formed

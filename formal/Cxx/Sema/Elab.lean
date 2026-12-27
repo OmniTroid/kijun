@@ -6925,6 +6925,29 @@ def Env.litOf (env : Env) (t : Ty) (v : Int) : Option TExpr :=
   | .enumT id => some (.intLit (((env.enum? id).map (·.underlying)).getD .int) v)
   | _ => none
 
+/-- The base-specifiers, by their indices among each class's bases, from an object of class `c` to its virtual base
+class subobject of class `v` ([class.mi]/4, /6): direct base classes, the last step through the place of `v` among a
+class's bases where it is a virtual base class; the first base that has it, in declaration order. -/
+def vbaseSteps (L : Layouts) : Nat → Lookup.ClassId → Lookup.ClassId → Option (List Nat)
+  | 0, _, _ => none
+  | fuel + 1, c, v => do
+    let cl ← L.cls? c
+    (List.range cl.bases).findSome? fun k =>
+      match (cl.members[k]? : Option Ty) with
+      | some (.classT b) =>
+        if cl.isVirtualSlot k && b == v then some [k]
+        else if (L.cls? b).any (·.vbases.contains v) then (vbaseSteps L fuel b v).map (k :: ·)
+        else none
+      | _ => none
+
+/-- `TExpr.base` along the base-specifiers `steps` from the glvalue `x` of class `c` ([conv.ptr]/3's glvalue form,
+[dcl.init.ref]/5). -/
+def baseChain (L : Layouts) : Lookup.ClassId → List Nat → TExpr → TExpr
+  | _, [], x => x
+  | c, k :: rest, x => match ((L.cls? c).bind (·.members[k]?) : Option Ty) with
+    | some (.classT b) => baseChain L b rest (.base c k x)
+    | _ => .base c k x
+
 /-- The glvalue designating the subobject at `path` of an object of type `ty` that `x` designates: array elements by
 subscripts, base class subobjects and members by their indices, as `Env.toBase` and member access name them
 ([expr.sub]/1, [expr.ref]/8). -/
@@ -6933,8 +6956,15 @@ def glvAt (L : Layouts) : Ty → List Nat → TExpr → Option TExpr
   | .array _ et _, k :: rest, x => glvAt L et rest (.deref (.index et false (.decay x) (.intLit .long (Int.ofNat k))))
   | .classT c, k :: rest, x => do
     let cl ← L.cls? c
-    let mt ← cl.members[k]?
-    glvAt L mt rest (.member c k x)
+    match cl.members[k]? with
+    | some mt => glvAt L mt rest (.member c k x)
+    | none =>
+      -- the virtual base class subobject of the most derived object of class `c` at the index of its virtual base
+      -- class after its members (`Layouts.canon`): `TExpr.base` along base-specifiers to it (`vbaseSteps`), which
+      -- `constPath` (S46) and the machine take to that subobject (S47; before, none, and the declaration stopped)
+      let v ← cl.vbases[k - cl.members.length]?
+      let steps ← vbaseSteps L 64 c v
+      glvAt L (.classT v) rest (baseChain L c steps x)
   | _, _ :: _, _ => none
 
 /-- An expression whose value is the constant value `v` of a scalar of type `t`: a literal (`Env.litOf`), the null

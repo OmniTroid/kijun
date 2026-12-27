@@ -33,6 +33,10 @@ const char* const kInlineInBlock = "'inline' on a block scope declaration ([dcl.
 // parameter-declaration-clause (alignofNofun in Parser.lean).
 const char* const kAlignofNofun =
     "the operand of alignof shall be a nofun-type-id ([expr.unary.general]/1, [expr.alignof]/1), and a type-id whose abstract declarator begins with a parameter-declaration-clause is none ([dcl.name]/1)";
+// [class.mem.general]/1: a member-declarator whose `(` begins no parameter-declaration-clause (memberParenInit in
+// Parser.lean).
+const char* const kMemberParenInit =
+    "a member-declarator has no initializer in parentheses ([class.mem.general]/1), and what follows the '(' is no parameter-declaration-clause ([dcl.fct]/1, [dcl.ambig.res]/1)";
 const char* const kConstexprFunction = "a constexpr function is not in the reference yet";
 const char* const kConstexprTwice =
     "at most one of 'constexpr', 'consteval' and 'constinit' in a decl-specifier-seq ([dcl.spec.general]/2)";
@@ -2044,6 +2048,43 @@ struct Parser {
     diag = saved;
     return r;
   }
+  // [dcl.ambig.res]/1 (couldBeParams in Parser.lean): whether the tokens after a declarator's `(` could be a
+  // parameter-declaration-clause and its `)`, which makes the declaration a function's; otherwise the `(` begins an
+  // initializer. Its first token is one startsParams takes.
+  bool couldBeParams(u32 at) {
+    if (!startsParams(at) || braceCastAt(at)) return false;
+    Readings out;
+    clauseShapes(kDepthLimit, at, out);
+    return out.v.n > 0;
+  }
+  // [dcl.fct]/3, [dcl.meaning.general]/3: a parameter's declarator in redundant parentheses at `pos` (parenDeclarator in
+  // Parser.lean): `c`, `t` and `name` as the declarator in them declares, `pos` after the `)`; false, nothing changed,
+  // where the parentheses hold anything else or a type name first ([dcl.ambig.res]/3).
+  bool parenDeclarator(u32 fuel, bool& c, TypeId& t, Str& name) {
+    if (fuel == 0 || !isPunct("(") || startsType(pos + 1)) return false;
+    u32 save = pos;
+    bool c2 = c;
+    TypeId t2 = t;
+    pos++;
+    ptrOps(c2, t2);
+    if (isIdent(pos) && isPunct(")", pos + 1)) {
+      name = ts[pos].text;
+      pos += 2;
+      c = c2;
+      t = t2;
+      return true;
+    }
+    Str n("", 0);
+    if (parenDeclarator(fuel - 1, c2, t2, n) && isPunct(")")) {
+      pos++;
+      name = n;
+      c = c2;
+      t = t2;
+      return true;
+    }
+    pos = save;
+    return false;
+  }
   // [dcl.ambig.res]/2 after `typeid (`: a type-id of a function type or with a parenthesized abstract declarator, of
   // which the subset models only `T()` (fnTypeIdFollows in Parser.lean).
   bool fnTypeIdFollows(u32 at) { return funTypeIdFollows(at) || nofunTypeIdFollows(at); }
@@ -2834,7 +2875,7 @@ struct Parser {
         if (!initClause(init, 1000000)) { good = false; break; }
       } else if (isPunct("(")) {
         // [dcl.ambig.res]/1: what can be a parameter-declaration-clause makes a function declaration
-        if (startsParams(pos + 1)) {
+        if (couldBeParams(pos + 1)) {
           good = fail("a declaration of a function in this form is not in the reference yet");
           break;
         }
@@ -3590,6 +3631,8 @@ struct Parser {
       if (!declarator(c, b, name, dc, t, unknown)) return false;
       if (!freshMember(name)) return false;
       if (isPunct("(")) {
+        // [class.mem.general]/1: no initializer in parentheses, so the `(` begins parameters-and-qualifiers or nothing
+        if (!couldBeParams(pos + 1)) return fail(kMemberParenInit);
         // a member function, [class.mfct]
         if (cx) return fail(kConstexprFunction);
         if (unknown) return fail("a function cannot return an array");   // [dcl.fct]/11
@@ -4539,7 +4582,7 @@ struct Parser {
         bool dc, unknown = false;
         TypeId t;
         bool fn = declarator(c, b, name, dc, t, unknown) && !unknown && isPunct("(") &&
-                  (startsParams(pos + 1));
+                  (couldBeParams(pos + 1));
         if (!diag.ok) diag = Diag{};
         if (fn) return fail("a function declaration within a block declared 'static' ([dcl.stc]/4)");
         pos = at;
@@ -4609,7 +4652,8 @@ struct Parser {
     bool dc, unknown = false;
     TypeId t;
     bool ok = declarator(c, b, name, dc, t, unknown);
-    if (!ok || unknown || !isPunct("(") || !(startsParams(pos + 1))) {
+    // [dcl.ambig.res]/1
+    if (!ok || unknown || !isPunct("(") || !(couldBeParams(pos + 1))) {
       pos = save;
       diag = saved;
       return 0;
@@ -4977,7 +5021,8 @@ struct Parser {
         ptrOps(c, t);
         if (isPunct("&&")) { good = fail("an rvalue reference is not in the reference yet"); break; }
         Str name("", 0);
-        if (pos < ts.n && ts[pos].kind == TokKind::Ident) name = ts[pos++].text;
+        // [dcl.fct]/3, [dcl.meaning.general]: redundant parentheses around the declarator-id and its ptr-operators
+        if (!parenDeclarator(64, c, t, name) && pos < ts.n && ts[pos].kind == TokKind::Ident) name = ts[pos++].text;
         // what else a parameter-declaration can have ([dcl.fct]/3, [dcl.fct.default]/1)
         const char* later = isPunct("(") ? "a parenthesized declarator or a function type in a parameter is not in the reference yet"
                             // [dcl.fct]/5: through a typedef-name as when spelled
@@ -5635,7 +5680,7 @@ struct Parser {
       if (!declarator(c, b, name, dc, t, unknown)) return false;
       // [dcl.ambig.res]/1: a parenthesized list that cannot be a parameter-declaration-clause is
       // an initializer
-      bool function = isPunct("(") && (startsParams(pos + 1));
+      bool function = isPunct("(") && (couldBeParams(pos + 1));
       if (isPunct("(") && unknown) return fail("a function cannot return an array");  // [dcl.fct]
       if (function) {
         // [basic.start.main]/3: a program that declares main constexpr is ill-formed
