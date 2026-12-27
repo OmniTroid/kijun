@@ -15,8 +15,9 @@ enum class Order : u8 { LeftToRight, RightToLeft };
 // and Clang and GCC with it, a parameter of a class type whose destructor is not trivial at the
 // end of the full-expression, the others when the function exits; [D] (S45) a parameter of a class
 // type with a reference member, of its own or of a subobject, at the end of the full-expression
-// too, where Clang and GCC destroy the temporary it binds (ParamEnd.itanium in Policy.lean).
-enum class ParamEnd : u8 { Itanium };
+// too, where Clang and GCC destroy the temporary it binds (ParamEnd.itanium in Policy.lean). AtExit (S46): every
+// parameter when its function exits, the temporaries its reference members bind just after it (ParamEnd.atExit).
+enum class ParamEnd : u8 { Itanium, AtExit };
 
 // [class.copy.assign]/12, unspecified: whether the implicitly-defined copy or move assignment operator
 // assigns a virtual base class subobject more than once (VBaseAssign in Policy.lean). EachBase: each

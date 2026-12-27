@@ -36,6 +36,8 @@ structure Opts where
   /-- How often an implicit assignment assigns a virtual base class subobject (`Cxx.Policy`): `each` or `once`. -/
   vbaseAssign : String := "each"
   terminateUnwind : String := "itanium"
+  /-- When a parameter is destroyed (`Cxx.Policy`, [expr.call]/7): `itanium` or `exit`. -/
+  paramEnd : String := "itanium"
   /-- The directory of the implementation's headers (component 12); by default `lib/include` of the
   repository, found from the executable's location (`formal/.lake/build/bin/kijunref`). -/
   lib : Option String := none
@@ -50,6 +52,7 @@ def parseArgs : List String → Opts → Except String Opts
   | "--order" :: n :: r, o => parseArgs r { o with order := n }
   | "--vbase-assign" :: n :: r, o => parseArgs r { o with vbaseAssign := n }
   | "--terminate-unwind" :: n :: r, o => parseArgs r { o with terminateUnwind := n }
+  | "--param-end" :: n :: r, o => parseArgs r { o with paramEnd := n }
   | "--lib-include" :: d :: r, o => parseArgs r { o with lib := some d }
   | a :: r, o =>
     if a.startsWith "-" then .error s!"unknown option {a}"
@@ -61,6 +64,7 @@ def usage : String :=
   "              [--order ltr|rtl] (run: the order of evaluations the draft leaves open)\n" ++
   "              [--vbase-assign each|once] (run: how often an implicit assignment assigns a virtual base)\n" ++
   "              [--terminate-unwind itanium|full] (run: how far the stack is unwound before std::terminate)\n" ++
+  "              [--param-end itanium|exit] (run: when a parameter is destroyed)\n" ++
   "              (events: the event log of phase 7, one event a line, then the functions)\n" ++
   "              [--lib-include dir] (run, events: the implementation's headers; by default lib/include beside formal/)\n" ++
   "              [-I dir]... [--predef file] [--answers file] FILE"
@@ -166,6 +170,8 @@ def main (args : List String) : IO UInt32 := do
         | (do IO.eprintln s!"unknown virtual base assignment '{o.vbaseAssign}'"; return 2)
       let some terminateUnwind := Cxx.TerminateUnwind.byName o.terminateUnwind
         | (do IO.eprintln s!"unknown unwinding before std::terminate '{o.terminateUnwind}'"; return 2)
+      let some paramEnd := Cxx.ParamEnd.byName o.paramEnd
+        | (do IO.eprintln s!"unknown end of parameters '{o.paramEnd}'"; return 2)
       if mode == "lex" || mode == "lex-full" then
         -- [lex.phases]/1, phase 1: a UTF-8 file shall be well-formed
         let some src ← ioFS.read path
@@ -208,7 +214,7 @@ def main (args : List String) : IO UInt32 := do
           if mode == "events" then
             -- the event log of phase 7 (`Sema/Lookup.lean`), one event a line
             let t := Cxx.Target.lp64
-            match (do Cxx.translateWithLog t dialect (← Cxx.Lex.convert t dialect r.tokens) { order := order, vbaseAssign := vbaseAssign, terminateUnwind := terminateUnwind } libTokens) with
+            match (do Cxx.translateWithLog t dialect (← Cxx.Lex.convert t dialect r.tokens) { order := order, vbaseAssign := vbaseAssign, terminateUnwind := terminateUnwind, paramEnd := paramEnd } libTokens) with
             | .error e =>
               if Cxx.isNotYet e then IO.eprintln s!"not in the reference yet: {e}"; return 4
               else IO.eprintln s!"ill-formed: {e}"; return 1
@@ -220,7 +226,7 @@ def main (args : List String) : IO UInt32 := do
             let t := Cxx.Target.lp64
             let result : Except String Cxx.Eval.Result := do
               let ts ← Cxx.Lex.convert t dialect r.tokens
-              let prog ← Cxx.translate t dialect ts { order := order, vbaseAssign := vbaseAssign, terminateUnwind := terminateUnwind } libTokens
+              let prog ← Cxx.translate t dialect ts { order := order, vbaseAssign := vbaseAssign, terminateUnwind := terminateUnwind, paramEnd := paramEnd } libTokens
               pure (Cxx.Eval.run t prog)
             -- the program's output goes to stdout, the outcome line to stderr
             match result with

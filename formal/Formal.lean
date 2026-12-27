@@ -28,3 +28,4 @@ import Formal.ConstCast
 import Formal.RefTemp
 import Formal.AggRef
 import Formal.ParamExt
+import Formal.BaseConst

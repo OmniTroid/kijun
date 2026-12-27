@@ -4052,6 +4052,48 @@ def ptrCmpResult (op : CmpOp) (o : PtrOrd) : Option Bool :=
   | .lt, .gt | .lt, .eq | .gt, .lt | .gt, .eq | .le, .gt | .ge, .lt => some false
   | _, _ => none
 
+/-- The path, in an object of type `rt`, of the base class subobject at the path of base-specifiers `n` from the
+subobject at `path`, of class `cls`: as the machine's `stepsTo` steps (`upcastPtr`, `TExpr.base`), a step through a
+virtual base class to its subobject in the most derived object containing it (`Layouts.canon`), every other step
+appended (S46). -/
+def upcastPath (L : Layouts) (rt : Ty) : Lookup.ClassId → List Nat → List Nat → List Nat
+  | _, path, [] => path
+  | cls, path, k :: rest =>
+    let path' := match L.cls? cls with
+      | some c => if c.isVirtualSlot k || k ≥ c.members.length then
+          (if L.anyVirtual then L.canon rt (path ++ [k]) else path ++ [k])
+        else path ++ [k]
+      | none => path ++ [k]
+    match (L.cls? cls).bind (·.members[k]?) with
+    | some (.classT b) => upcastPath L rt b path' rest
+    | _ => path'
+
+/-- [conv.ptr]/3 on a constant pointer value: the null pointer value to the null pointer value; a pointer to an object
+of class `cls` to its base class subobject at the path `n` (`upcastPath`, through the most derived object for a virtual
+base class: S46, [expr.const.core]/2 lists no conversion to a base class, and an object whose lifetime did not begin
+within the evaluation is within its lifetime throughout it, /9); none where it is undefined, a pointer past the end or
+to an object of another type ([defns.undefined]), or constant evaluation does not know the root's type. -/
+def Consts.upcast (consts : Consts) (L : Layouts) (cls : Lookup.ClassId) (n : List Nat) : CPtr → Option CPtr
+  | .null => some .null
+  | p => do
+    let loc ← p.target
+    let rt ← consts.rootTy loc.root
+    if L.typeAt rt loc.path != .classT cls then none
+    else consts.ptrTo L { loc with path := upcastPath L rt cls loc.path n }
+
+/-- [expr.static.cast]/10, /2 on a constant pointer value: the null pointer value to the null pointer value; a pointer
+to the base class subobject at the path `n` of an object of class `cls` to that object, as the machine's `.downcast`
+finds it (the path ends with `n`); none where it is undefined (another object, past the end) or constant evaluation
+does not know the root's type (S46). -/
+def Consts.downcast (consts : Consts) (L : Layouts) (cls : Lookup.ClassId) (n : List Nat) : CPtr → Option CPtr
+  | .null => some .null
+  | p => do
+    let loc ← p.target
+    let rt ← consts.rootTy loc.root
+    let pre := loc.path.take (loc.path.length - n.length)
+    if loc.path.length < n.length || loc.path.drop pre.length != n || L.typeAt rt pre != .classT cls then none
+    else consts.ptrTo L { loc with path := pre }
+
 mutual
 /-- The value of an integral or floating-point constant expression, if it is one ([expr.const.core]): no
 variable other than one usable in constant expressions whose value constant evaluation represents, and no
@@ -4171,6 +4213,9 @@ def constPtr (t : Target) (L : Layouts) (consts : Consts) : TExpr → Option CPt
   | .cond false c a b => do
     let x ← constEval t L consts c
     if x != 0 then constPtr t L consts a else constPtr t L consts b
+  -- [conv.ptr]/3, [expr.static.cast]/10, /2 (S46)
+  | .upcast cls n p => do consts.upcast L cls n (← constPtr t L consts p)
+  | .downcast cls n p | .downcastRef cls n p => do consts.downcast L cls n (← constPtr t L consts p)
   | .comma (.var ..) b => constPtr t L consts b
   | .comma a b =>
     if (constEval t L consts a).isSome || (constPtr t L consts a).isSome || (constMemPtr t L consts a).isSome ||
@@ -4223,10 +4268,15 @@ def constPath (t : Target) (L : Layouts) (consts : Consts) : TExpr → Option CL
   | .member _ k a => do
     let l ← constPath t L consts a
     some { l with path := l.path ++ [k] }
-  | .base c k a =>
-    if (L.cls? c).any (·.isVirtualSlot k) then none else do
+  -- through a virtual base class, its subobject in the most derived object (`upcastPath`, as the machine's `stepTo`;
+  -- S46, before none)
+  | .base c k a => do
     let l ← constPath t L consts a
-    some { l with path := l.path ++ [k] }
+    if (L.cls? c).any (·.isVirtualSlot k) then
+      let rt ← consts.rootTy l.root
+      if L.typeAt rt l.path != .classT c then none
+      else some { l with path := upcastPath L rt c l.path [k] }
+    else some { l with path := l.path ++ [k] }
   | .memAccess _ x m => do
     let l ← constPath t L consts x
     let some v ← constMemPtr t L consts m | none
@@ -6307,6 +6357,14 @@ inductive NotConstant where
   /-- The lvalue-to-rvalue conversion of a glvalue referring to a temporary a reference extends that is not
   potentially usable in constant expressions: not of a const-qualified type ([expr.const.init]/8, S43). -/
   | readTemp
+  /-- "an operation that would have undefined ... behavior": a pointer converted to a pointer to a base class that does
+  not point to an object of the derived class, a pointer past the end of an object among them ([conv.ptr]/3 defines
+  the result for a pointer to an object only, [defns.undefined]; S46). -/
+  | upcast
+  /-- The same for a static_cast of a pointer or an lvalue of a base class to a pointer or reference to a derived class
+  that does not point to or designate a base class subobject of an object of the derived class ([expr.static.cast]/10,
+  /2; S46). -/
+  | downcast
   | unknown
   deriving DecidableEq, Repr
 
@@ -6322,6 +6380,8 @@ def NotConstant.message : NotConstant → String
   | .unspecified => "the result of an equality or relational operator it evaluates is unspecified ([expr.const.core]/2, [expr.eq]/4, /5, [expr.rel]/5)"
   | .unknownRef => "it uses a reference that is not usable in constant expressions, which is treated as binding to an unspecified object ([expr.const.core]/9, [expr.const.init]/7)"
   | .readTemp => "it applies the lvalue-to-rvalue conversion to a temporary object that is not usable in constant expressions, not being of a const-qualified type ([expr.const.core]/2, [expr.const.init]/8)"
+  | .upcast => "it converts a pointer that does not point to an object of the derived class, such as a pointer past the end of an object, to a pointer to a base class, which has undefined behavior ([expr.const.core]/2, [conv.ptr]/3, [defns.undefined])"
+  | .downcast => "it casts a pointer or an lvalue of a base class that does not point to or designate a base class subobject of an object of the derived class to the derived class, which has undefined behavior ([expr.const.core]/2, [expr.static.cast]/10, /2)"
   | .unknown => "the subset cannot decide"
 
 /-- Why `constCell` finds no value at a path of a constant object: an index out of the bounds of its array,
@@ -6406,6 +6466,14 @@ def whyNot (t : Target) (L : Layouts) (consts : Consts) (notUsable : VarId → B
       | some x, some y => if (memPtrEq L n x y).isNone then .unspecified else .unknown
       | _, _ => .unknown)
     | .memPtrConv _ _ a | .memPtrCast _ _ a => first [a] .undefined
+    -- [conv.ptr]/3, [expr.static.cast]/10, /2: a pointer to or past an object whose type constant evaluation knows
+    -- that the conversion does not apply to (S46)
+    | .upcast _ _ p => first [p] (match constPtr t L consts p with
+      | some (.elem a _ _ _) => if (consts.rootTy a.root).isSome then .upcast else .unknown
+      | _ => .unknown)
+    | .downcast _ _ p | .downcastRef _ _ p => first [p] (match constPtr t L consts p with
+      | some (.elem a _ _ _) => if (consts.rootTy a.root).isSome then .downcast else .unknown
+      | _ => .unknown)
     | .logAnd a b | .logOr a b => first [a] (whyNot t L consts notUsable userFn fuel b)
     | .cond false c a b =>
       match constEval t L consts c with

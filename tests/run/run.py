@@ -16,7 +16,12 @@ evaluations the draft leaves unsequenced or indeterminately sequenced (MODEL.md 
 whose behaviour (outcome line or output) differs between them has more than one allowed
 behaviour: it must say so with a line `// expect rtl: ...` among its first lines, giving the
 outcome under the second order, and a compiler's binary must then behave as the reference does
-under one of the two orders. A program without that line must behave the same under both."""
+under one of the two orders. A program without that line must behave the same under both.
+
+A program that observes the policy's choice of when a parameter is destroyed ([expr.call]/7, `--param-end exit`:
+when its function exits) gives the reference's outcome under that choice with a line `// expect param-end exit: ...`
+and, if it differs under the second order, `// expect param-end exit rtl: ...` (the compilers make the default
+choice, which the `// expect:` line gives)."""
 import glob, os, shutil, subprocess, sys, tempfile
 
 here = os.path.dirname(os.path.abspath(__file__))
@@ -39,8 +44,17 @@ for path in sorted(glob.glob(os.path.join(here, '*.cpp'))):
     ndr = want == 'ill-formed (no diagnostic required)'
     if ndr:
         want = 'ill-formed'
-    head = open(path).readlines()[:5]
+    head = open(path).readlines()[:8]
     rtl = [l.strip()[len('// expect rtl: '):] for l in head if l.startswith('// expect rtl: ')]
+    pe = [l.strip()[len('// expect param-end exit: '):] for l in head if l.startswith('// expect param-end exit: ')]
+    pert = [l.strip()[len('// expect param-end exit rtl: '):] for l in head if l.startswith('// expect param-end exit rtl: ')]
+    if pe:
+        for order, w in [('ltr', pe[0]), ('rtl', pert[0] if pert else pe[0])]:
+            r = subprocess.run([ref, 'run', '--dialect', 'standard', '--order', order, '--param-end', 'exit', path],
+                               capture_output=True)
+            got = r.stderr.decode().strip()
+            if not got.startswith(w):
+                fail(f'{name}: reference with --param-end exit --order {order} gives "{got}", expected "{w}"')
     n += 1
     runs = {}
     for order, w in [('ltr', want), ('rtl', rtl[0] if rtl else want)]:

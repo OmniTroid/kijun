@@ -139,11 +139,12 @@ def hasRefMember (L : Layouts) (id : Lookup.ClassId) : Bool :=
 
 /-- [expr.call]/7, implementation-defined: whether a parameter of type `ty` is destroyed at the end
 of the full-expression containing the call (`ParamEnd.itanium`: a class with a destructor that is not trivial, or,
-since S45, with a reference member). -/
+since S45, with a reference member; `ParamEnd.atExit`, S46: none). -/
 def paramAtEnd (p : Policy) (prog : Program) (ty : Ty) : Bool :=
   match p.paramEnd, ty with
   | .itanium, .classT id => prog.dtors.any (·.cls == id) || hasRefMember prog.layouts id
   | .itanium, _ => false
+  | .atExit, _ => false
 
 /-- The program with every open order decided by the policy, and the point at which each
 parameter is destroyed. -/

@@ -112,6 +112,10 @@ struct Machine {
   Vec<u8> staticPhase;
   Vec<u32> constructed;
   bool terminating = false;
+  // State.constPhase in Machine.lean: the constant initializations at the program's start, whose values are constant
+  // expressions' ([expr.const.core]/9: every object whose lifetime did not begin within the evaluation is within its
+  // lifetime throughout it), so the checks of construction states and records of the dynamic type are not made (S46).
+  bool constPhase = false;
   Vec<Bind> locals;      // the current frame starts at frameBase
   u32 frameBase = 0;
   u64 steps = 0;
@@ -187,6 +191,11 @@ struct Machine {
   // end of the full-expression has its temporaries just before it among the full-expression's (`temps`).
   struct OwnedBy { u32 owner, alloc; };
   Vec<OwnedBy> ownedBy;
+  // State.paramPos in Machine.lean (S46): for each parameter whose lifetime ends when its function exits, the number of
+  // the temporaries (`temps`) when its initialization completed; an exception that ends the call gives it to the
+  // full-expression there ([except.ctor]/2's order; unwindParam).
+  struct ParamPos { u32 alloc, n; };
+  Vec<ParamPos> paramPos;
   // The cells of class prvalues; an uninitialized one is where an unsigned char member
   // carries an erroneous value ([basic.indet]/2).
   Vec<Cell> objCells;
@@ -477,6 +486,7 @@ struct Machine {
   // record of its dynamic type says; or before `cls`'s constructor has begun when a derived class's has
   // ([class.cdtor]/3; checkVirtual in Machine.lean).
   bool checkVirtual(const Loc& l, lookup::ClassId cls, bool ptr) {
+    if (constPhase) return true;
     lookup::ClassId d;
     DynPhase ph;
     Ptr q;
@@ -761,6 +771,7 @@ struct Machine {
   // `b`, each base class subobject of a class derived from `b` has begun its construction and not
   // completed its destruction.
   bool checkDerivedBases(const Loc& l, lookup::ClassId cls, lookup::ClassId b) {
+    if (constPhase) return true;
     if (allocs[l.alloc].states == NONE) return true;
     Vec<Loc> locs;
     Vec<lookup::ClassId> cs;
@@ -782,6 +793,7 @@ struct Machine {
   // [class.cdtor]/1, /3 (checkStarted): an expression refers to a member or (`base`) a base class
   // subobject of the object at `l` of class `cls`.
   bool checkStarted(const Loc& l, lookup::ClassId cls, bool base) {
+    if (constPhase) return true;
     CState s;
     if (!stateOf(l, s)) return true;
     if (s == CState::Unconstructed) {
@@ -1098,8 +1110,10 @@ struct Machine {
       return true;
     }
     Loc l;
+    // a pointer past the end of an object: [conv.ptr]/3 defines the result for a pointer to an object of the derived
+    // class only ([defns.undefined]; S46, before a limit)
     if (!objectPath(p, l))
-      return stop("limit", "a pointer past the end of an object converted to a pointer to a base class is not modelled");
+      return ub("[conv.ptr]/3, [defns.undefined]", "a pointer past the end of an object converted to a pointer to a base class");
     TypeId at = typeAt(allocs[l.alloc].ty, l.path, l.pathN);
     if (types[at].kind != TyKind::Class || types[at].cls != cls)
       return ub("[conv.ptr]/3, [defns.undefined]",
@@ -1506,6 +1520,7 @@ struct Machine {
         temps.push(a);
       } else {
         for (u32 k = 0; k < ext.n; k++) ownedBy.push(OwnedBy{a, ext[k]});
+        paramPos.push(ParamPos{a, temps.n});
       }
       free(ext.p);
     }
@@ -1531,7 +1546,7 @@ struct Machine {
   }
   // The end of the parameters among `ps` that are not the full-expression's temporaries (whose lifetime ends when
   // their function exits; endParams in Machine.lean), in the reverse order of their construction (of their
-  // allocation), each just before the temporaries its initialization extended (S45): as the execution goes on if
+  // allocation), each destroyed just before the temporaries its initialization extended (S45): as the execution goes on if
   // `good`, else on the way of the exception in flight at call depth `depth`. Whether it goes on.
   bool endParams(const Vec<u32>& ps, bool good, u32 depth, bool all = false) {
     Vec<u32> own;
@@ -1546,12 +1561,59 @@ struct Machine {
       for (u32 j = i; j > 0 && own[j - 1] < own[j]; j--) {
         u32 t = own[j]; own[j] = own[j - 1]; own[j - 1] = t;
       }
+    // [except.ctor]/2 (S46): an exception that ends the call gives each to the full-expression where its initialization
+    // completed, to be destroyed with its temporaries in the reverse order of the completion of their construction
+    if (!good && unwinds(depth)) {
+      for (u32 i = 0; i < own.n; i++) unwindParam(own[i]);
+      free(own.p);
+      return good;
+    }
     for (u32 i = 0; i < own.n; i++) {
-      allocs[own[i]].live = false;
-      good = destroyOwned(own[i], good, depth);
+      dropParamPos(own[i]);
+      // the parameter itself first ([class.dtor]/13): under ParamEnd::AtExit (S46) one of a class with a destructor
+      // that is not trivial ends here (before S46 its lifetime ended without its destructor)
+      u32 a = own[i];
+      if (good) good = destroyAll(&a, 1);
+      else if (unwinds(depth)) cleanup([&] { return destroyAll(&a, 1); });
+      allocs[a].live = false;
+      good = destroyOwned(a, good, depth);
     }
     free(own.p);
     return good;
+  }
+  // The entry of paramPos of the parameter at allocation `a`, removed (NONE if it has none: one whose initialization did
+  // not complete).
+  u32 dropParamPos(u32 a) {
+    u32 n = NONE, w = 0;
+    for (u32 i = 0; i < paramPos.n; i++) {
+      if (paramPos[i].alloc == a) n = paramPos[i].n;
+      else paramPos[w++] = paramPos[i];
+    }
+    paramPos.n = w;
+    return n;
+  }
+  // unwindParams in Machine.lean: the parameter at `a`, with the temporaries its initialization extended (ownedBy),
+  // put among the full-expression's temporaries where its initialization completed (S46).
+  void unwindParam(u32 a) {
+    u32 n = dropParamPos(a);
+    if (n == NONE) {
+      allocs[a].live = false;
+      return;
+    }
+    Vec<u32> block;
+    u32 w = 0;
+    for (u32 i = 0; i < ownedBy.n; i++) {
+      if (ownedBy[i].owner == a) block.push(ownedBy[i].alloc);
+      else ownedBy[w++] = ownedBy[i];
+    }
+    ownedBy.n = w;
+    block.push(a);
+    if (n > temps.n) n = temps.n;
+    u32 old = temps.n;
+    for (u32 i = 0; i < block.n; i++) temps.push(0);
+    for (u32 i = old; i > n; i--) temps[i - 1 + block.n] = temps[i - 1];
+    for (u32 i = 0; i < block.n; i++) temps[n + i] = block[i];
+    free(block.p);
   }
   // A class prvalue reached as a value: semantic analysis gives every evaluated class prvalue
   // its result object, an object it initializes or a temporary it materializes
@@ -3465,7 +3527,10 @@ struct Machine {
           if (phase == 1) guards.push(Guard{GK::Init, NONE, 0, false});
           // [class.temporary]/6: the temporaries its initialization extends, recorded with it
           u32 mark = extended.n;
+          // [expr.const.core]/9: the constant initializations' values are constant expressions' (constPhase)
+          constPhase = phase == 0;
           bool good = full([&] { return initList(Loc{globals[i].alloc, {}, 0}, g.initFrom, g.initN, true); });
+          constPhase = false;
           for (u32 k = mark; k < extended.n; k++) extendedBy.push(Owned{i, extended[k]});
           extended.n = mark;
           if (phase == 1) {

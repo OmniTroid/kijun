@@ -13,9 +13,10 @@ import Cxx.Sema.Sequencing
   owner's walk; a parameter's initialization whose walk finds nothing (every one before S45 that did not stop: a
   scalar, a pointer, a constructor's or function's result, an aggregate of plain initializations) is elaborated as
   before, `paramValue` its `pure v`.
-- `paramAtEnd_old`, `paramAtEnd_no_ref`, `paramAtEnd_not_class`: the policy's new clause destroys at the end of the
-  full-expression every parameter it destroyed there before, and changes nothing for a class without a reference
-  member or a type that is not a class.
+- `paramAtEnd_old`, `paramAtEnd_no_ref`, `paramAtEnd_not_class`: under `ParamEnd.itanium` the policy's new clause
+  destroys at the end of the full-expression every parameter it destroyed there before, and changes nothing for a
+  class without a reference member or a type that is not a class; `paramAtEnd_atExit` (S46): under `ParamEnd.atExit`
+  no parameter is destroyed there; `paramAtEnd_default`: the default policy is S45's.
 - `numberExt_owned`, `numberExt_declared`, `numberExt_call`, `numberExt_throw`: the numbering at the end of
   translation gives an `extend` below an argument or a throw-expression's operand the counter's ID and keeps a
   declaration's.
@@ -230,23 +231,37 @@ theorem paramValue_other (env : Env) (pt : Ty) (v : TExpr)
     env.paramValue pt v = pure v := by
   simp [Env.paramValue, ownedExtends_other env pt v h1 h2 h3]
 
-/-- [expr.call]/7, S45's policy: a parameter destroyed at the end of the full-expression before is still, and the
-choice is unchanged for every type without a reference member. -/
-theorem paramAtEnd_old (p : Policy) (prog : Program) (ty : Ty)
+/-- [expr.call]/7, S45's policy (`ParamEnd.itanium`): a parameter destroyed at the end of the full-expression before is
+still, and the choice is unchanged for every type without a reference member (S46: stated for that choice, the other,
+`atExit`, destroying none there). -/
+theorem paramAtEnd_old (p : Policy) (prog : Program) (ty : Ty) (hp : p.paramEnd = .itanium)
     (h : ∃ id, ty = .classT id ∧ prog.dtors.any (·.cls == id) = true) : Sequencing.paramAtEnd p prog ty = true := by
   obtain ⟨id, rfl, hd⟩ := h
-  cases hp : p.paramEnd
-  simp [Sequencing.paramAtEnd, hd]
+  simp [Sequencing.paramAtEnd, hp, hd]
 
-theorem paramAtEnd_no_ref (p : Policy) (prog : Program) (id : ClassId) (h : Sequencing.hasRefMember prog.layouts id = false) :
+theorem paramAtEnd_no_ref (p : Policy) (prog : Program) (id : ClassId) (hp : p.paramEnd = .itanium)
+    (h : Sequencing.hasRefMember prog.layouts id = false) :
     Sequencing.paramAtEnd p prog (.classT id) = prog.dtors.any (·.cls == id) := by
-  cases hp : p.paramEnd
-  simp [Sequencing.paramAtEnd, h]
+  simp [Sequencing.paramAtEnd, hp, h]
 
 theorem paramAtEnd_not_class (p : Policy) (prog : Program) (ty : Ty) (h : ∀ id, ty ≠ .classT id) :
     Sequencing.paramAtEnd p prog ty = false := by
   cases hp : p.paramEnd
-  cases ty <;> simp_all [Sequencing.paramAtEnd]
+  · cases ty <;> simp_all [Sequencing.paramAtEnd]
+  · simp [Sequencing.paramAtEnd, hp]
+
+/-- S46: under `ParamEnd.atExit` every parameter is destroyed when its function exits. -/
+theorem paramAtEnd_atExit (p : Policy) (prog : Program) (ty : Ty) (hp : p.paramEnd = .atExit) :
+    Sequencing.paramAtEnd p prog ty = false := by
+  simp [Sequencing.paramAtEnd, hp]
+
+/-- S46: the default policy is S45's choice, so every recorded end of a parameter is as before. -/
+theorem paramAtEnd_default (prog : Program) (ty : Ty) :
+    Sequencing.paramAtEnd Policy.default prog ty =
+      (match ty with
+       | .classT id => prog.dtors.any (·.cls == id) || Sequencing.hasRefMember prog.layouts id
+       | _ => false) := by
+  cases ty <;> rfl
 
 /-- `numberExtends`: below an argument or a throw-expression's operand an `extend` gets the counter's ID, a
 declaration's keeps its own; an expression with no `extend` keeps its IDs whatever its place. -/

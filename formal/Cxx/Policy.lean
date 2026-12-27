@@ -34,7 +34,16 @@ inductive ParamEnd where
   of a temporary of the caller's, [class.temporary]/3, whose temporary member binds). Only a read of such a parameter
   through a pointer after its function returned sees the difference: undefined in their binaries, defined here. -/
   | itanium
+  /-- (S46) Every parameter is destroyed when its function exits ([stmt.return], [except.ctor]), in the reverse order of
+  the parameters' construction, the temporaries its reference members bind just after it ([class.temporary]/6, /11);
+  `--param-end exit`. An execution the draft allows as the other choice is: either is the implementation's to define. -/
+  | atExit
   deriving BEq, Repr, DecidableEq
+
+def ParamEnd.byName : String → Option ParamEnd
+  | "itanium" => some .itanium
+  | "exit" => some .atExit
+  | _ => none
 
 /-- [class.copy.assign]/12, unspecified: whether the implicitly-defined copy or move assignment
 operator assigns a virtual base class subobject more than once (MODEL.md 14). -/

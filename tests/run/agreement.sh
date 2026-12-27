@@ -10,7 +10,9 @@
 # the programs that throw or handle exceptions, a failed dynamic_cast to a reference type and a typeid of
 # the null pointer value among the throws ([expr.dynamic.cast]/10, [expr.typeid]/3), also under the other
 # choice of how far the stack is unwound before
-# std::terminate ([except.handle]/7, /8), --terminate-unwind full.
+# std::terminate ([except.handle]/7, /8), --terminate-unwind full; and the programs that observe when a parameter is
+# destroyed ([expr.call]/7: param-end-*.cpp, temp-extend-aggregate-parameter*.cpp, and those that declare
+# `// expect param-end exit:`) also under its other choice, --param-end exit.
 cd "$(dirname "$0")"
 REF=${REF:-$PWD/../../formal/.lake/build/bin/kijunref}
 CXX=$PWD/../../build/kijun
@@ -34,6 +36,12 @@ for f in vb-assign-*.cpp; do
 done
 for f in $(grep -l -e 'throw' -e 'catch' -e 'dynamic_cast<[^>]*&>' -e 'typeid' *.cpp); do
   for o in ltr rtl; do compare1 standard "$f" "$o" "--terminate-unwind full"; done
+done
+for f in $(ls param-end-*.cpp temp-extend-aggregate-parameter*.cpp; grep -l '^// expect param-end exit:' *.cpp) ; do
+  echo "$f"
+done | sort -u > "$T/pe"
+for f in $(cat "$T/pe"); do
+  for o in ltr rtl; do compare1 standard "$f" "$o" "--param-end exit"; done
 done
 for f in ../deviations/*.sem.cpp; do
   for d in standard clang gcc msvc; do compare "$d" "$f"; done

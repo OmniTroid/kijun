@@ -296,6 +296,13 @@ int main(int argc, char** argv) {
       else if (strcmp(o, "once") == 0) policy.vbaseAssign = VBaseAssign::Once;
       else bad = true;
     }
+    // when a parameter is destroyed ([expr.call]/7; formal/Cxx/Policy.lean)
+    else if (strcmp(a, "--param-end") == 0 && more) {
+      const char* o = argv[++i];
+      if (strcmp(o, "itanium") == 0) policy.paramEnd = ParamEnd::Itanium;
+      else if (strcmp(o, "exit") == 0) policy.paramEnd = ParamEnd::AtExit;
+      else bad = true;
+    }
     // how far the stack is unwound before std::terminate (formal/Cxx/Policy.lean)
     else if (strcmp(a, "--terminate-unwind") == 0 && more) {
       const char* o = argv[++i];
@@ -314,6 +321,7 @@ int main(int argc, char** argv) {
             "           [--order ltr|rtl] (run: the order of evaluations the draft leaves open)\n"
             "           [--vbase-assign each|once] (run: how often an implicit assignment assigns a virtual base)\n"
             "           [--terminate-unwind itanium|full] (run: how far the stack is unwound before std::terminate)\n"
+            "           [--param-end itanium|exit] (run: when a parameter is destroyed)\n"
             "           (events: the event log of phase 7, one event a line, then the functions)\n"
             "           [--lib-include dir] (run, events: the implementation's headers; by default lib/include beside build/)\n"
             "           [--check-reuse] (run, events: check each reuse of a name's classification)\n"

@@ -909,7 +909,7 @@ struct Sema {
     Obj obj() const { return id.v != 0xffffffffu ? Obj::ofVar(id) : Obj::ofTemp(temp); }
   };
   // NotConstant in Elab.lean: why the initialization of a constexpr variable is not a constant expression.
-  enum class NotConst : u8 { Call, Read, Exception, Modification, Undefined, Automatic, Inactive, Unspecified, UnknownRef, ReadTemp, Unknown };
+  enum class NotConst : u8 { Call, Read, Exception, Modification, Undefined, Automatic, Inactive, Unspecified, UnknownRef, ReadTemp, Upcast, Downcast, Unknown };
   struct ConstCell { u32 pathFrom, pathN; u64 v; u32 val = 0xffffffffu; };
   Vec<Const> consts;          // variables usable in constant expressions whose values constant evaluation reads
   // Env.consts' values of objects: each Const's cells (`scalar` false), their paths in constPaths
@@ -6013,8 +6013,72 @@ struct Sema {
         return constPtr(a != 0 ? x.b : x.c, out);
       }
       case TK::Comma: return constDiscarded(x.a) && constPtr(x.b, out);
+      // [conv.ptr]/3, [expr.static.cast]/10, /2 (S46)
+      case TK::Upcast: case TK::Downcast: case TK::DowncastRef: {
+        CPtr p;
+        if (!constPtr(x.a, p)) return false;
+        return x.kind == TK::Upcast ? upcastC(x.cls, prog.args.p + x.argsFrom, x.argsN, p, out)
+                                    : downcastC(x.cls, prog.args.p + x.argsFrom, x.argsN, p, out);
+      }
       default: return false;
     }
+  }
+  // upcastPath in Elab.lean: the path of the base class subobject at the path of base-specifiers `n` from the subobject
+  // at `path`, of class `cls`, in an object of type `rt`: as the machine's stepTo steps, through a virtual base class to
+  // its subobject in the most derived object (Layouts::canon), every other step appended (S46).
+  bool upcastPath(TypeId rt, ClassId cls, Path& path, const u32* n, u32 nN) const {
+    for (u32 i = 0; i < nN; i++) {
+      u32 k = n[i];
+      const ClassLayout* c = prog.layouts.cls(cls);
+      Path q = path.with(k);
+      if (q.overflow) return false;
+      if (c && (c->isVirtualSlot(k) || k >= c->membersN) && prog.layouts.anyVirtual) {
+        u32 buf[kMaxPath];
+        u32 m;
+        if (!prog.layouts.canon(types, rt, q.p, q.n, buf, m, kMaxPath)) return false;
+        q = Path().then(buf, m);
+        if (q.overflow) return false;
+      }
+      path = q;
+      if (!c || k >= c->membersN) return true;
+      TypeId mt = prog.layouts.member(*c, k);
+      if (types[mt].kind != TyKind::Class) return true;
+      cls = types[mt].cls;
+    }
+    return true;
+  }
+  // Consts.upcast in Elab.lean ([conv.ptr]/3 on a constant pointer value): the null pointer value to the null pointer
+  // value, a pointer to an object of class `cls` to its base class subobject at `n`; false where it is undefined (past
+  // the end, another type) or the root's type is not known.
+  bool upcastC(ClassId cls, const u32* n, u32 nN, const CPtr& p, CPtr& out) const {
+    if (p.null) {
+      out = p;
+      return true;
+    }
+    CLoc l;
+    TypeId rt;
+    if (!ptrTarget(p, l) || !rootTy(l.root, rt)) return false;
+    TypeId at = prog.layouts.typeAt(types, rt, l.path.p, l.path.n);
+    if (types[at].kind != TyKind::Class || types[at].cls != cls) return false;
+    return upcastPath(rt, cls, l.path, n, nN) && ptrTo(l, out);
+  }
+  // Consts.downcast in Elab.lean ([expr.static.cast]/10, /2): the null pointer value to the null pointer value, a pointer
+  // to the base class subobject at `n` of an object of class `cls` to that object (the path ends with `n`).
+  bool downcastC(ClassId cls, const u32* n, u32 nN, const CPtr& p, CPtr& out) const {
+    if (p.null) {
+      out = p;
+      return true;
+    }
+    CLoc l;
+    TypeId rt;
+    if (!ptrTarget(p, l) || !rootTy(l.root, rt) || l.path.n < nN) return false;
+    u32 pre = l.path.n - nN;
+    for (u32 i = 0; i < nN; i++)
+      if (l.path.p[pre + i] != n[i]) return false;
+    l.path.n = pre;
+    TypeId at = prog.layouts.typeAt(types, rt, l.path.p, l.path.n);
+    if (types[at].kind != TyKind::Class || types[at].cls != cls) return false;
+    return ptrTo(l, out);
   }
   // The member pointer value of a constant expression of pointer to data member type, `isNull` for the
   // null member pointer value: chosen by a conditional or a comma's right operand, read from an object usable in
@@ -6090,12 +6154,20 @@ struct Sema {
       }
       // a member subobject or a base class subobject, by its index among the subobjects ([expr.ref]/8)
       case TK::Member: case TK::Base: {
+        if (!constPath(x.a, out)) return false;
+        u32 k = static_cast<u32>(x.value2);
+        // through a virtual base class, its subobject in the most derived object (upcastPath; S46, before not constant)
         if (x.kind == TK::Base) {
           const ClassLayout* c = prog.layouts.cls(x.cls);
-          if (c && c->isVirtualSlot(static_cast<u32>(x.value2))) return false;
+          if (c && c->isVirtualSlot(k)) {
+            TypeId rt;
+            if (!rootTy(out.root, rt)) return false;
+            TypeId at = prog.layouts.typeAt(types, rt, out.path.p, out.path.n);
+            if (types[at].kind != TyKind::Class || types[at].cls != x.cls) return false;
+            return upcastPath(rt, x.cls, out.path, &k, 1);
+          }
         }
-        if (!constPath(x.a, out)) return false;
-        out.path = out.path.with(static_cast<u32>(x.value2));
+        out.path = out.path.with(k);
         return !out.path.overflow;
       }
       case TK::MemAccess: {
@@ -8496,6 +8568,15 @@ struct Sema {
         return first(x.a, x.b, own);
       }
       case TK::MemPtrConv: case TK::MemPtrCast: return first(x.a, NONE, NotConst::Undefined);
+      // [conv.ptr]/3, [expr.static.cast]/10, /2: a pointer to or past an object whose type constant evaluation knows
+      // that the conversion does not apply to (S46)
+      case TK::Upcast: case TK::Downcast: case TK::DowncastRef: {
+        CPtr p;
+        TypeId rt;
+        NotConst own = NotConst::Unknown;
+        if (constPtr(x.a, p) && !p.null && rootTy(p.arr.root, rt)) own = x.kind == TK::Upcast ? NotConst::Upcast : NotConst::Downcast;
+        return first(x.a, NONE, own);
+      }
       case TK::LogAnd: case TK::LogOr: return first(x.a, NONE, whyNot(x.b, fuel - 1));
       case TK::Cond:
         if (x.flag) return NotConst::Unknown;
@@ -8857,6 +8938,8 @@ struct Sema {
       case NotConst::Unspecified: return "the result of an equality or relational operator it evaluates is unspecified ([expr.const.core]/2, [expr.eq]/4, /5, [expr.rel]/5)";
       case NotConst::UnknownRef: return "it uses a reference that is not usable in constant expressions, which is treated as binding to an unspecified object ([expr.const.core]/9, [expr.const.init]/7)";
       case NotConst::ReadTemp: return "it applies the lvalue-to-rvalue conversion to a temporary object that is not usable in constant expressions, not being of a const-qualified type ([expr.const.core]/2, [expr.const.init]/8)";
+      case NotConst::Upcast: return "it converts a pointer that does not point to an object of the derived class, such as a pointer past the end of an object, to a pointer to a base class, which has undefined behavior ([expr.const.core]/2, [conv.ptr]/3, [defns.undefined])";
+      case NotConst::Downcast: return "it casts a pointer or an lvalue of a base class that does not point to or designate a base class subobject of an object of the derived class to the derived class, which has undefined behavior ([expr.const.core]/2, [expr.static.cast]/10, /2)";
       default: return "the subset cannot decide";
     }
   }
@@ -14006,7 +14089,7 @@ struct Sema {
   }
   // [expr.call]/7, implementation-defined: whether a parameter of type `ty` is destroyed at the
   // end of the full-expression containing the call (mirrors paramAtEnd in Sequencing.lean): a class with a
-  // destructor that is not trivial, or, since S45, with a reference member.
+  // destructor that is not trivial, or, since S45, with a reference member; under ParamEnd::AtExit (S46) none.
   bool paramAtEnd(TypeId ty) const {
     if (policy.paramEnd != ParamEnd::Itanium || types[ty].kind != TyKind::Class) return false;
     for (u32 i = 0; i < prog.dtors.n; i++)

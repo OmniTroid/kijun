@@ -129,6 +129,11 @@ structure State where
   ([except.throw]/3), destroyed just after their owner ([class.temporary]/11). A parameter destroyed at the end of
   the full-expression has its temporaries just after it among the full-expression's instead (`temps`). -/
   ownedBy : List (Nat × List Nat) := []
+  /-- For each parameter whose lifetime ends when its function exits, the number of the full-expression's temporaries
+  (`temps`) when its initialization completed (S46): an exception that ends it gives it to the full-expression there,
+  so that the stack unwinding destroys it with them "in the reverse order of the completion of their construction"
+  ([except.ctor]/2; `unwindParams`). -/
+  paramPos : List (Nat × Nat) := []
   /-- The block variables with static storage duration (`TGlobal.block`) whose initialization is under
   way, those initialized, and those whose destruction has begun ([stmt.dcl]/3, /4,
   [basic.start.term]/5). -/
@@ -140,6 +145,15 @@ structure State where
   destroyed in the reverse order ([basic.start.term]/4); and whether that destruction has begun. -/
   constructed : List Nat := []
   terminating : Bool := false
+  /-- The machine is performing the constant initializations ([basic.start.static]/2) at the program's start: their
+  values are those of constant expressions, whose evaluation treats every object whose lifetime did not begin within
+  it as within its lifetime ([expr.const.core]/9: "a specific instance of that object ... whose lifetime and that of
+  all subobjects ... includes the entire constant evaluation"), so the checks of the construction states and records
+  of the dynamic type ([class.cdtor]/1, /3, [conv.ptr]/3, [basic.life]/7, /8), which describe the program's
+  execution, are not made (S46; before, `const B& r = d;` or `int* q = &d.m;` for a `d` with a non-trivial
+  constructor was called undefined). Semantic analysis classifies an initialization as constant only if constant
+  evaluation finds no undefined operation in it. -/
+  constPhase : Bool := false
   layouts : Layouts := {}
   target : Target := {}
   /-- The guards of the search for a handler, newest first (`Guard`). -/
@@ -415,6 +429,7 @@ its dynamic type says (a class with a virtual base class is dynamic): none outsi
 records the construction of a class derived from `cls` begun, before `cls`'s constructor has begun
 ([class.cdtor]/3). -/
 def checkVirtual (l : Loc) (cls : Lookup.ClassId) (ptr : Bool) : M Unit := do
+  if (← get).constPhase then return
   let L := (← get).layouts
   let live := (← getAlloc l.alloc).live
   let r ← if live then readDyn l else pure none
@@ -604,6 +619,7 @@ def checkLifetimeCall (l : Loc) : M Unit := do
 its base class `b`: the construction of each base class subobject of a class derived from `b` has begun
 and its destruction has not completed. -/
 def checkDerivedBases (l : Loc) (cls b : Lookup.ClassId) : M Unit := do
+  if (← get).constPhase then return
   let a ← getAlloc l.alloc
   if a.states.isEmpty then return
   let L := (← get).layouts
@@ -618,6 +634,7 @@ def checkDerivedBases (l : Loc) (cls b : Lookup.ClassId) : M Unit := do
 `l` of class `cls` (`base`: converts it to that base class): the object's construction has begun and its
 destruction has not completed; for an object with a non-trivial constructor or destructor, /1. -/
 def checkStarted (prog : Program) (l : Loc) (cls : Lookup.ClassId) (base : Bool) : M Unit := do
+  if (← get).constPhase then return
   let a ← getAlloc l.alloc
   if a.states.isEmpty then return
   match stateOf (← get).layouts a l.path with
@@ -1271,9 +1288,11 @@ def destroyAll (fuel : Nat) (c : Ctx) (allocs : List Nat) : M Unit :=
     kill allocs
 
 /-- The end of the parameters `ps` whose lifetime ends when their function exits ([expr.call]/7; `paramAtEnd`
-false: their destructors are trivial), in the reverse order of their construction (`State.ownedBy`'s, where
-`initParams` records each), each just before the temporaries its initialization extended ([class.temporary]/6,
-/11; S45). -/
+false), in the reverse order of their construction (`State.ownedBy`'s, where `initParams` records each), each
+destroyed ([class.dtor]/13) just before the temporaries its initialization extended ([class.temporary]/6, /11; S45).
+Under `ParamEnd.itanium` their destructors are trivial; under `ParamEnd.atExit` (S46) a parameter of a class with a
+destructor that is not trivial is destroyed here (before S46 its lifetime ended without its destructor, a bug the
+default policy never reached). -/
 def endParams (fuel : Nat) (c : Ctx) (ps : List Nat) : M Unit :=
   match fuel with
   | 0 => stop (.limit "evaluation nested too deeply")
@@ -1281,10 +1300,27 @@ def endParams (fuel : Nat) (c : Ctx) (ps : List Nat) : M Unit :=
     let order := ((← get).ownedBy.map (·.1)).filter (ps.contains ·)
     for p in order do
       let ext := ((← get).ownedBy.lookup p).getD []
-      kill [p]
-      modify fun s => { s with ownedBy := s.ownedBy.filter (·.1 != p) }
+      destroyAll fuel c [p]
+      modify fun s => { s with ownedBy := s.ownedBy.filter (·.1 != p), paramPos := s.paramPos.filter (·.1 != p) }
       if !ext.isEmpty then destroyAll fuel c ext
     kill ps
+
+/-- [expr.call]/7, [except.ctor]/2: the parameters `ps` whose lifetime ends when their function exits, when an exception
+ends the call (the body, or the initialization of a later parameter): each with the temporaries its initialization
+extended rejoins the full-expression's temporaries where its initialization completed (`State.paramPos`), so that
+the stack unwinding destroys every object "in the reverse order of the completion of their construction"
+(S46): a temporary of a later argument before the parameter. Under `ParamEnd.itanium` their destructors are trivial
+and they own no temporaries; under `ParamEnd.atExit` this is the policy's "when the function exits" for an exit by
+an exception ([I] MODEL.md 14). -/
+def unwindParams (ps : List Nat) : M Unit := do
+  let order := ((← get).ownedBy.map (·.1)).filter (ps.contains ·)
+  for p in order do
+    let s ← get
+    let ext := (s.ownedBy.lookup p).getD []
+    let k := s.temps.length - (s.paramPos.lookup p).getD 0
+    set { s with temps := s.temps.take k ++ (p :: ext) ++ s.temps.drop k, ownedBy := s.ownedBy.filter (·.1 != p),
+                 paramPos := s.paramPos.filter (·.1 != p) }
+  kill (ps.filter (!order.contains ·))
 
 /-- Destruction of the object at `loc` of type `ty`. A class object by the plan semantic analysis
 made for its class ([class.dtor]/13, `DtorPlan`): its destructor's body with `this` pointing to
@@ -1362,7 +1398,9 @@ def upcastPtr (prog : Program) (cls : Lookup.ClassId) (n : List Nat) (p : Ptr) (
         | .classT b => checkDerivedBases { alloc := ai, path := path } cls b
         | _ => pure ()
       pure (ptrTo L a.ty ai l.path)
-  | _, _, _ => stop (.limit "a pointer past the end of an object converted to a pointer to a base class is not modelled")
+  -- a pointer past the end of an object: [conv.ptr]/3 defines the result for a pointer to an object of the derived class
+  -- only ([defns.undefined]; S46, before a limit)
+  | _, _, _ => ub "[conv.ptr]/3, [defns.undefined]" "a pointer past the end of an object converted to a pointer to a base class"
 
 /-- `dynamic_cast` of the pointer `p` to the polymorphic class `cls` to a pointer to class `tgt`, or to cv
 void (`none`), by the run-time check ([expr.dynamic.cast]/6 to /10). The null pointer value gives the
@@ -1680,7 +1718,7 @@ def initParams (fuel : Nat) (c : Ctx) (items : List ((Ty × Bool) × TExpr)) (ac
           let ts := (← get).temps
           kill [p]
           if !ext.isEmpty then destroyAll fuel c ext
-          endParams fuel c (acc.filter (!ts.contains ·))
+          unwindParams (acc.filter (!ts.contains ·))
         throw x
       -- [expr.call]/7, implementation-defined, decided by semantic analysis (`paramAtEnd`): a
       -- parameter destroyed at the end of the full-expression of the call is one of its
@@ -1688,7 +1726,7 @@ def initParams (fuel : Nat) (c : Ctx) (items : List ((Ty × Bool) × TExpr)) (ac
       -- construction, each just before the temporaries its initialization extended ([class.temporary]/11:
       -- created before it, its initialization completing after theirs)
       if atEnd then modify fun s => { s with temps := p :: ext ++ s.temps }
-      else modify fun s => { s with ownedBy := (p, ext) :: s.ownedBy }
+      else modify fun s => { s with ownedBy := (p, ext) :: s.ownedBy, paramPos := (p, s.temps.length) :: s.paramPos }
       initParams fuel c items (p :: acc)
     | [] => pure acc.reverse
 
@@ -2042,7 +2080,7 @@ def inheritInto (fuel : Nat) (c : Ctx) (f : Lookup.FunId) (args : List TExpr) (o
       match ← attempt (initKnown fuel c (initList fuel { c with inherited := some (fd, ps) } loc inits)) with
       | .ok _ => endParams fuel c own
       | .error x => do
-        if unwinds (c.depth + 1) x then endParams fuel c own
+        if unwinds (c.depth + 1) x then unwindParams own
         throw x
 
 /-- The base class subobject at `loc` initialized by the inherited constructor `f` of the enclosing
@@ -2315,7 +2353,7 @@ def call (fuel : Nat) (c : Ctx) (f : TFun) (params : List Nat) (this : Val) (res
         attempt (terminateAt g r)
     match r with
     | .error x => do
-      if unwinds c'.depth x then endParams fuel c own
+      if unwinds c'.depth x then unwindParams own
       throw x
     | .ok flow => do
     endParams fuel c own
@@ -2715,12 +2753,15 @@ def run (t : Target) (prog : Program) (depth : Nat := 200000) : Result :=
       modify fun s => { s with extended := [] }
       m
       modify fun s => { s with extendedBy := (id, s.extended) :: s.extendedBy, extended := outer }
+    -- [expr.const.core]/9: the constant initializations' values are constant expressions' (`State.constPhase`)
+    modify fun s => { s with constPhase := true }
     for g in prog.globals.filter (·.constant) do
       match (← get).globals.lookup g.id with
       | some a => do
         owning g.id (fullExprD depth c (initObject depth c a g.inits))
         markConst prog g.id a
       | none => pure ()
+    modify fun s => { s with constPhase := false }
     for g in prog.globals.filter (!·.block) do
       match (← get).globals.lookup g.id with
       | some a => do
