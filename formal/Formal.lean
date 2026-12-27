@@ -31,3 +31,5 @@ import Formal.ParamExt
 import Formal.BaseConst
 import Formal.AmbigRes
 import Formal.FoldVirtual
+import Formal.ConstMono
+import Formal.ClassTemp

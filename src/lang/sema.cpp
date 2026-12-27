@@ -896,6 +896,8 @@ struct Sema {
   // The temporaries a reference extends that are not potentially usable in constant expressions
   // ([expr.const.init]/8: not of a const-qualified type; Consts.unusable in Elab.lean).
   Vec<lookup::TempId> unusableTemps;
+  // Consts.userDtors in Elab.lean: the classes whose destruction invokes a function that is not constexpr (S48)
+  Vec<lookup::ClassId> userDtors;
   // A temporary's (`id` none, `temp`) for one a reference extends ([expr.const.init]/8); a value that is not an
   // integer is `val`, an index in `cvals`.
   struct Const {
@@ -909,7 +911,7 @@ struct Sema {
     Obj obj() const { return id.v != 0xffffffffu ? Obj::ofVar(id) : Obj::ofTemp(temp); }
   };
   // NotConstant in Elab.lean: why the initialization of a constexpr variable is not a constant expression.
-  enum class NotConst : u8 { Call, Read, Exception, Modification, Undefined, Automatic, Inactive, Unspecified, UnknownRef, ReadTemp, Upcast, Downcast, Unknown };
+  enum class NotConst : u8 { Call, Read, Exception, Modification, Undefined, Automatic, Inactive, Unspecified, UnknownRef, ReadTemp, Upcast, Downcast, TempResult, Unknown };
   struct ConstCell { u32 pathFrom, pathN; u64 v; u32 val = 0xffffffffu; };
   Vec<Const> consts;          // variables usable in constant expressions whose values constant evaluation reads
   // Env.consts' values of objects: each Const's cells (`scalar` false), their paths in constPaths
@@ -5530,7 +5532,7 @@ struct Sema {
               if (prog.exprs[p].kind != TK::Addr) return err("internal: a reference initialized by a braced-init-list");
               u32 e2 = prog.exprs[p].a;
               bool own = prog.exprs[e2].kind == TK::ConstObj && prog.exprs[prog.exprs[e2].a].kind == TK::Temp;
-              if (own && narrowing(t, r)) return constImpl(rvalue(r).e) && err("narrowing conversion in a braced initializer");
+              if (own && narrowing(t, r)) return constStop(rvalue(r).e) && err("narrowing conversion in a braced initializer");
               out = R{e2, t, true, rc, false};
               return true;
             }
@@ -5629,7 +5631,10 @@ struct Sema {
   // The object an address constant designates, points into or past: a variable or a temporary a reference extends
   // (`obj`, with static storage duration if `isStatic`), a string literal object (the TK::StrLit expression `e`, its
   // element type and code units), or a type_info object (the TK::TypeInfo expression `e`).
-  enum class RootK : u8 { Obj, Str, TypeInfo };
+  // A temporary of class type created within the evaluation (`Temp`, CRoot.temp in Elab.lean, S48): the TK::Temp
+  // expression `e`, whose values tempVals gives from its prvalue each time they are read; never one object with
+  // another root ([intro.object]/9).
+  enum class RootK : u8 { Obj, Str, TypeInfo, Temp };
   struct CRoot {
     RootK k = RootK::Obj;
     Obj obj{};
@@ -5658,9 +5663,13 @@ struct Sema {
   };
   // the values of Env.consts' cells that are not integers (Const.val, ConstCell.val)
   Vec<CVal> cvals;
+  // a value at a path, as constVals and tempVals give them
+  struct CellVal { Path path; CVal v; };
   static bool sameObj(const Obj& a, const Obj& b) { return a.var == b.var && a.temp == b.temp; }
   bool sameRoot(const CRoot& a, const CRoot& b) const {
     if (a.k != b.k) return false;
+    // two temporaries created within the evaluation are two objects, whatever their values (S48)
+    if (a.k == RootK::Temp) return false;
     if (a.k == RootK::Obj) return sameObj(a.obj, b.obj) && a.isStatic == b.isStatic;
     const TExpr& x = prog.exprs[a.e];
     const TExpr& y = prog.exprs[b.e];
@@ -5696,6 +5705,10 @@ struct Sema {
       out = types.array(true, types.basic(x.basic), x.argsN);
       return true;
     }
+    if (r.k == RootK::Temp) {
+      out = static_cast<TypeId>(prog.exprs[r.e].value);
+      return true;
+    }
     return false;
   }
   // CVal.zeroOf in Elab.lean.
@@ -5723,6 +5736,13 @@ struct Sema {
       out = CVal{};
       out.v = convertBits(t, x.basic, prog.units[x.argsFrom + l.path.p[0]]);
       return true;
+    }
+    // a temporary created within the evaluation: its values (S48)
+    if (l.root.k == RootK::Temp) {
+      Vec<CellVal> vals;
+      bool ok = tempVals(prog.exprs[l.root.e].a, vals) && cellOf(static_cast<TypeId>(prog.exprs[l.root.e].value), vals, l.path, out);
+      free(vals.p);
+      return ok;
     }
     return false;
   }
@@ -6147,6 +6167,26 @@ struct Sema {
         out.root.isStatic = true;
         out.root.e = e;
         return true;
+      // [expr.const.core]/2: a temporary of class type whose lifetime begins within the evaluation, a const object
+      // or not: its values those its prvalue's initialization gives (tempVals); none if its destruction, the last
+      // step of the full-expression ([class.temporary]/4), invokes a non-constexpr function, or a value is a pointer
+      // (S48, before none)
+      case TK::Temp: case TK::ConstObj: {
+        u32 tm = x.kind == TK::ConstObj ? x.a : e;
+        const TExpr& m = prog.exprs[tm];
+        if (m.kind != TK::Temp) return false;
+        TypeId ty = static_cast<TypeId>(m.value);
+        if (types[ty].kind != TyKind::Class || dtorNotConstexpr(types[ty].cls)) return false;
+        Vec<CellVal> vals;
+        bool ok = tempVals(m.a, vals);
+        for (u32 i = 0; i < vals.n && ok; i++) ok = vals[i].v.k != CK::Ptr;
+        free(vals.p);
+        if (!ok) return false;
+        out = CLoc{};
+        out.root.k = RootK::Temp;
+        out.root.e = tm;
+        return true;
+      }
       case TK::Comma: return constDiscarded(x.a) && constPath(x.b, out);
       case TK::Deref: {
         CPtr p;
@@ -6188,6 +6228,122 @@ struct Sema {
       }
       default: return false;
     }
+  }
+  // Consts.userDtors in Elab.lean: destroying an object of the class invokes a non-constexpr function (S48).
+  bool dtorNotConstexpr(lookup::ClassId c) const {
+    for (u32 i = 0; i < userDtors.n; i++)
+      if (userDtors[i] == c) return true;
+    return false;
+  }
+  // scalarWrite in Elab.lean: a constant scalar value at a path.
+  bool scalarWrite(const Path& p, u32 e, Vec<CellVal>& out) const {
+    CVal c;
+    bool null;
+    if (constEval(e, c.v)) {
+      c.k = CK::Int;
+    } else if (constPtr(e, c.p)) {
+      c.k = CK::Ptr;
+    } else if (constMemPtr(e, null, c.mp)) {
+      c.k = CK::MemPtr;
+      c.mpNull = null;
+    } else {
+      return false;
+    }
+    out.push(CellVal{p, c});
+    return true;
+  }
+  // Consts.copyOf in Elab.lean: the values of the scalars of the constant object `l` designates, at their paths in
+  // it after `p`, in the order of the writes: of an object of Env.consts or of a temporary created within the
+  // evaluation (S48).
+  bool copyOf(const CLoc& l, const Path& p, Vec<CellVal>& out) const {
+    const Path& src = l.path;
+    if (l.root.k == RootK::Temp) {
+      Vec<CellVal> vals;
+      bool ok = tempVals(prog.exprs[l.root.e].a, vals);
+      for (u32 c = 0; c < vals.n && ok; c++) {
+        const Path& q0 = vals[c].path;
+        if (q0.n < src.n) continue;
+        bool prefixOk = true;
+        for (u32 j = 0; j < src.n && prefixOk; j++) prefixOk = q0.p[j] == src.p[j];
+        if (!prefixOk) continue;
+        Path q = p.then(q0.p + src.n, q0.n - src.n);
+        if (q.overflow) ok = false;
+        else out.push(CellVal{q, vals[c].v});
+      }
+      free(vals.p);
+      return ok;
+    }
+    if (l.root.k != RootK::Obj) return false;
+    const Const* k = constOfObj(l.root.obj);
+    if (!k) return false;
+    if (k->scalar) {
+      if (src.n == 0) out.push(CellVal{p, cellValue(k->v, k->val)});
+      return true;
+    }
+    // the source's cells in the order of their writes (stored last first)
+    for (u32 c = k->cellsN; c > 0; c--) {
+      const ConstCell& cell = constCells[k->cellsFrom + c - 1];
+      if (cell.pathN < src.n) continue;
+      bool prefixOk = true;
+      for (u32 j = 0; j < src.n && prefixOk; j++) prefixOk = constPaths[cell.pathFrom + j] == src.p[j];
+      if (!prefixOk) continue;
+      Path q = p.then(constPaths.p + cell.pathFrom + src.n, cell.pathN - src.n);
+      if (q.overflow) return false;
+      out.push(CellVal{q, cellValue(cell.v, cell.val)});
+    }
+    return true;
+  }
+  // tempVals in Elab.lean: the values a class prvalue's initialization writes to the scalars of its result object,
+  // by their paths, in the order of the writes, where constant evaluation represents them (S48).
+  bool tempVals(u32 v, Vec<CellVal>& out) const {
+    const TExpr& x = prog.exprs[v];
+    switch (x.kind) {
+      case TK::Build: return tempValsL(prog.inits.p + x.argsFrom, x.argsN, Path(), out);
+      case TK::Zero: return true;
+      case TK::Load: {
+        if (!isClass(static_cast<TypeId>(x.value))) return false;
+        CLoc l;
+        return constPath(x.a, l) && copyOf(l, Path(), out);
+      }
+      case TK::Cond: {
+        u64 c;
+        if (x.flag || !constEval(x.a, c)) return false;
+        return tempVals(c != 0 ? x.b : x.c, out);
+      }
+      case TK::Comma: return constDiscarded(x.a) && tempVals(x.b, out);
+      default: return false;
+    }
+  }
+  // tempValsL in Elab.lean: tempVals of a list of initializations, each at its path.
+  bool tempValsL(const TInit* inits, u32 n, const Path& prefix, Vec<CellVal>& out) const {
+    for (u32 i = 0; i < n; i++) {
+      Path p = prefix.then(prog.paths.p + inits[i].pathFrom, inits[i].pathN);
+      if (p.overflow) return false;
+      const TExpr& x = prog.exprs[inits[i].e];
+      switch (x.kind) {
+        case TK::SetDynamic: case TK::SetState: case TK::Done: case TK::FullStart: case TK::FullEnd: case TK::Zero: break;
+        case TK::Build:
+          if (!tempValsL(prog.inits.p + x.argsFrom, x.argsN, p, out)) return false;
+          break;
+        case TK::InThis: {
+          const TExpr& y = prog.exprs[x.a];
+          if (y.kind == TK::Build) {
+            if (!tempValsL(prog.inits.p + y.argsFrom, y.argsN, p, out)) return false;
+          } else if (y.kind != TK::Zero && !scalarWrite(p, x.a, out)) {
+            return false;
+          }
+          break;
+        }
+        default:
+          if (x.kind == TK::Load && isClass(static_cast<TypeId>(x.value))) {
+            CLoc l;
+            if (!constPath(x.a, l) || !copyOf(l, p, out)) return false;
+          } else if (!scalarWrite(p, inits[i].e, out)) {
+            return false;
+          }
+      }
+    }
+    return true;
   }
   // constPathVar in Elab.lean: the variable and the path (outermost first) of a subobject named by a variable and
   // subscripts with constant indices, member and base class subobjects, and a comma's right operand.
@@ -6231,6 +6387,50 @@ struct Sema {
       if (prefix) return constPaths[cell.pathFrom + n];
     }
     return 0;
+  }
+  // constCell and cellWhy in Elab.lean over the values of a temporary created within the evaluation, in the order
+  // of their writes (S48): the active member of a union the one written last.
+  u32 activeOf(const Vec<CellVal>& vals, const Path& pre, u32 n) const {
+    for (u32 c = vals.n; c > 0; c--) {
+      const Path& q = vals[c - 1].path;
+      if (q.n <= n) continue;
+      bool prefix = true;
+      for (u32 i = 0; i < n && prefix; i++) prefix = q.p[i] == pre.p[i];
+      if (prefix) return q.p[n];
+    }
+    return 0;
+  }
+  bool cellOf(TypeId ty, const Vec<CellVal>& vals, const Path& path, CVal& out, NotConst* why = nullptr) const {
+    if (why) *why = NotConst::Unknown;
+    for (u32 i = 0; i < path.n; i++) {
+      const Type& x = types[ty];
+      if (x.kind == TyKind::Array) {
+        if (path.p[i] >= x.bound) {
+          if (why) *why = NotConst::Undefined;
+          return false;
+        }
+        ty = x.inner;
+      } else if (x.kind == TyKind::Class) {
+        const ClassLayout* c = prog.layouts.cls(x.cls);
+        if (!c) return false;
+        if (c->isUnion && path.p[i] != activeOf(vals, path, i)) {
+          if (why) *why = NotConst::Inactive;
+          return false;
+        }
+        if (path.p[i] >= c->membersN || prog.layouts.memberWidths[c->widthsFrom + path.p[i]] != 0) return false;
+        ty = prog.layouts.member(*c, path.p[i]);
+      } else {
+        return false;
+      }
+    }
+    if (types[ty].kind == TyKind::Array || types[ty].kind == TyKind::Class) return false;
+    out = zeroOf(ty);
+    for (u32 c = vals.n; c > 0; c--)
+      if (samePath(vals[c - 1].path, path)) {
+        out = vals[c - 1].v;
+        break;
+      }
+    return true;
   }
   // constCell and cellWhy in Elab.lean: the value of the scalar at `path` in a constant object, or why there is
   // none (`why`): an index out of bounds (Undefined), a non-active member of a union (Inactive), else Unknown.
@@ -6372,7 +6572,7 @@ struct Sema {
         Basic b;
         if (!expr(en.init, r)) { good = false; break; }
         if (!intValue(rvalue(r), false, ev, b) || !constEval(ev, v)) {
-          good = constImpl(rvalue(r).e) && err("an enumerator value must be an integral constant expression");
+          good = constStop(rvalue(r).e) && err("an enumerator value must be an integral constant expression");
           break;
         }
         if (fixed) {
@@ -6669,7 +6869,7 @@ struct Sema {
         Basic wb;
         u64 v;
         if (!intValue(r, false, we, wb) || !constEval(we, v)) {
-          good = constImpl(r.e) && err("the width of a bit-field must be an integral constant expression");
+          good = constStop(r.e) && err("the width of a bit-field must be an integral constant expression");
           break;
         }
         line = m.line;
@@ -6712,7 +6912,7 @@ struct Sema {
         for (u32 i = 0; i < consts.n; i++) constant |= consts[i].id == id;
         if (!m.isInline && !constant) {
           for (u32 i = 0; i < n; i++)
-            if (!constImpl(prog.inits[from + i].e)) { good = false; break; }
+            if (!constStop(prog.inits[from + i].e)) { good = false; break; }
           if (good) good = err("the initializer of a static data member is not a constant expression");
           break;
         }
@@ -8138,6 +8338,19 @@ struct Sema {
       }
     ci.vownersN = ownerData.n - ci.vownersFrom;
     classes.push(ci);
+    // [expr.const.core]/2, [class.dtor]/9, /13: whether destroying an object of the class invokes a non-constexpr
+    // function (Env.dtorInvokesUser in Elab.lean, S48): a user-provided destructor, or that of a direct base class
+    // subobject or of a non-variant non-static data member (an array's elements too)
+    {
+      bool bad = ci.userDtor;
+      for (u32 k = 0; k < ci.n && !bad; k++) {
+        const MemberInfo& mi = memberInfos[ci.from + k];
+        if (k >= ci.nbases && (ci.isUnion || mi.anon)) continue;
+        TypeId mt = scalarOf(mi.ty);
+        if (types[mt].kind == TyKind::Class && dtorNotConstexpr(types[mt].cls)) bad = true;
+      }
+      if (bad) userDtors.push(ci.id);
+    }
     dynTable(classes[classes.n - 1]);
     free(ms.p);
     free(baseV.p);
@@ -8398,7 +8611,18 @@ struct Sema {
         bool null;
         memptr::MemPtrV m;
         CPtr p;
-        return constEval(e, v) || constMemPtr(e, null, m) || (constPtr(e, p) && staticPtr(p));
+        if (constEval(e, v) || constMemPtr(e, null, m) || (constPtr(e, p) && staticPtr(p))) return true;
+        // a copy by a trivial copy constructor of a constant object, or of a temporary created within the evaluation
+        // (copyOf; [class.copy.ctor]/12, /13, /15; S48, before S48 dynamic initialization)
+        if (x.kind == TK::Load && isClass(static_cast<TypeId>(x.value))) {
+          CLoc l;
+          if (!constPath(x.a, l)) return false;
+          Vec<CellVal> vals;
+          bool ok = copyOf(l, Path(), vals);
+          free(vals.p);
+          return ok;
+        }
+        return false;
       }
     }
   }
@@ -8509,6 +8733,16 @@ struct Sema {
     return NotConst::Read;
   }
   NotConst readWhy(const CLoc& l) const {
+    // a temporary created within the evaluation: a non-active union member, a bit-field (S48)
+    if (l.root.k == RootK::Temp) {
+      Vec<CellVal> vals;
+      NotConst why = NotConst::Unknown;
+      CVal o;
+      if (tempVals(prog.exprs[l.root.e].a, vals) && cellOf(static_cast<TypeId>(prog.exprs[l.root.e].value), vals, l.path, o, &why))
+        why = NotConst::Unknown;
+      free(vals.p);
+      return why;
+    }
     if (l.root.k != RootK::Obj) return NotConst::Unknown;
     if (l.root.obj.var.v != NONE && notUsable(l.root.obj.var)) return unusable(l.root.obj.var);
     for (u32 i = 0; i < unusableTemps.n; i++)
@@ -8588,7 +8822,19 @@ struct Sema {
         if (isConstAny(x.a) || constPath(x.a, l)) return whyNot(x.b, fuel - 1);
         return first(x.a, NONE, whyNot(x.b, fuel - 1));
       }
-      case TK::Addr: case TK::Decay: case TK::Temp: case TK::ConstObj: case TK::InThis: return whyNotL(x.a, fuel - 1);
+      case TK::Temp: case TK::ConstObj: {
+        // a temporary of class type created within the evaluation: its initialization first, then its destruction at
+        // the end of the full-expression ([class.temporary]/4), which invokes a non-constexpr function if
+        // userDtors has its class ([expr.const.core]/2; S48)
+        const TExpr& m = prog.exprs[x.kind == TK::ConstObj ? x.a : e];
+        if (m.kind == TK::Temp && types[static_cast<TypeId>(m.value)].kind == TyKind::Class) {
+          NotConst r = whyNot(m.a, fuel - 1);
+          if (r != NotConst::Unknown) return r;
+          return dtorNotConstexpr(types[static_cast<TypeId>(m.value)].cls) ? NotConst::Call : NotConst::Unknown;
+        }
+        return whyNotL(x.a, fuel - 1);
+      }
+      case TK::Addr: case TK::Decay: case TK::InThis: return whyNotL(x.a, fuel - 1);
       case TK::Build:
         for (u32 i = 0; i < x.argsN; i++)
           if (!constInit(prog.inits[x.argsFrom + i].e, 1000)) return whyNot(prog.inits[x.argsFrom + i].e, fuel - 1);
@@ -8651,8 +8897,13 @@ struct Sema {
       case TK::InThis: return constInitCx(x.a, automatic, fuel - 1);
       case TK::Load: {
         if (!isClass(static_cast<TypeId>(x.value))) return false;
+        // a copy of a constant object, or of a temporary created within the evaluation (S48)
         CLoc l;
-        return constPath(x.a, l) && l.root.k == RootK::Obj && constOfObj(l.root.obj) != nullptr;
+        if (!constPath(x.a, l)) return false;
+        Vec<CellVal> vals;
+        bool ok = copyOf(l, Path(), vals);
+        free(vals.p);
+        return ok;
       }
       default: return false;
     }
@@ -8664,6 +8915,12 @@ struct Sema {
     for (u32 i = 0; i < n; i++) {
       u32 e = inits[i].e;
       if (constInit(e, 1000) || constInitCx(e, !isStatic, 1000)) continue;
+      // a pointer into a temporary created within the evaluation (S48)
+      CPtr p;
+      if (constPtr(e, p) && !p.null && p.arr.root.k == RootK::Temp) {
+        r = NotConst::TempResult;
+        return false;
+      }
       r = whyNot(e, 1000);
       if (r == NotConst::Unknown && isStatic && autoAddrOf(e, 1000)) r = NotConst::Automatic;
       return false;
@@ -8940,13 +9197,13 @@ struct Sema {
       case NotConst::ReadTemp: return "it applies the lvalue-to-rvalue conversion to a temporary object that is not usable in constant expressions, not being of a const-qualified type ([expr.const.core]/2, [expr.const.init]/8)";
       case NotConst::Upcast: return "it converts a pointer that does not point to an object of the derived class, such as a pointer past the end of an object, to a pointer to a base class, which has undefined behavior ([expr.const.core]/2, [conv.ptr]/3, [defns.undefined])";
       case NotConst::Downcast: return "it casts a pointer or an lvalue of a base class that does not point to or designate a base class subobject of an object of the derived class to the derived class, which has undefined behavior ([expr.const.core]/2, [expr.static.cast]/10, /2)";
+      case NotConst::TempResult: return "its result points into a temporary object whose lifetime ended at the end of the full-expression, and the draft does not specify that temporary's storage duration (CWG1634)";
       default: return "the subset cannot decide";
     }
   }
   // constVals in Elab.lean: the values a constant initialization writes to the scalars of an object, by their
   // paths, in the order of the writes, appended to `out` (paths in `paths`); false if one is not a value constant
   // evaluation represents.
-  struct CellVal { Path path; CVal v; };
   bool constVals(const TInit* inits, u32 n, const Path& prefix, Vec<CellVal>& out, u32 fuel) const {
     if (fuel == 0) return false;
     for (u32 i = 0; i < n; i++) {
@@ -8964,27 +9221,10 @@ struct Sema {
           break;
         }
         default: {
+          // a copy of a constant object's subobject, or of a temporary's created within the evaluation (S48)
           if (x.kind == TK::Load && isClass(static_cast<TypeId>(x.value))) {
             CLoc l;
-            if (!constPath(x.a, l) || l.root.k != RootK::Obj) return false;
-            const Path& src = l.path;
-            const Const* k = constOfObj(l.root.obj);
-            if (!k) return false;
-            if (k->scalar) {
-              if (src.n == 0) out.push(CellVal{p, cellValue(k->v, k->val)});
-              break;
-            }
-            // the source's cells in the order of their writes (stored last first)
-            for (u32 c = k->cellsN; c > 0; c--) {
-              const ConstCell& cell = constCells[k->cellsFrom + c - 1];
-              if (cell.pathN < src.n) continue;
-              bool prefixOk = true;
-              for (u32 j = 0; j < src.n && prefixOk; j++) prefixOk = constPaths[cell.pathFrom + j] == src.p[j];
-              if (!prefixOk) continue;
-              Path q = p.then(constPaths.p + cell.pathFrom + src.n, cell.pathN - src.n);
-              if (q.overflow) return false;
-              out.push(CellVal{q, cellValue(cell.v, cell.val)});
-            }
+            if (!constPath(x.a, l) || !copyOf(l, p, out)) return false;
             break;
           }
           CVal c;
@@ -9061,6 +9301,11 @@ struct Sema {
         }
       free(all.p);
       if (r == NotConst::Unknown) return err("the constant evaluation of the initializer of the constexpr variable is not in the reference yet");
+      if (r == NotConst::TempResult) {
+        char m[600];
+        snprintf(m, sizeof m, "the constant evaluation of the initializer of the constexpr variable is not in the reference yet: %s", notConstMessage(r));
+        return err(m);
+      }
       char m[600];
       snprintf(m, sizeof m, "the constexpr variable is not constant-initializable: %s ([dcl.constexpr]/6)", notConstMessage(r));
       return err(m);
@@ -9177,7 +9422,7 @@ struct Sema {
     if (constexprVerdict(isStatic, all.p, all.n, r)) {
       potential.push(Potential{id, true});
       storeConst(id, ty, inits, n);
-    } else if (r == NotConst::Unknown) {
+    } else if (r == NotConst::Unknown || r == NotConst::TempResult) {
       potential.push(Potential{id, true});
       unread.push(id);
     } else {
@@ -9945,6 +10190,35 @@ struct Sema {
       return err("the constant evaluation of a constexpr variable whose value the subset's constant evaluation does not represent (MODEL.md 9.2) is not in the reference yet");
     return true;
   }
+  // TExpr.classTemps in Elab.lean: whether the expression has a temporary of class type (S48).
+  bool classTemps(u32 e, u32 fuel = 100000) const {
+    if (e == NONE || fuel == 0) return false;
+    const TExpr& x = prog.exprs[e];
+    if (x.kind == TK::Temp && types[static_cast<TypeId>(x.value)].kind == TyKind::Class) return true;
+    Vec<u32> ks;
+    kidsOf(e, ks);
+    bool r = false;
+    for (u32 i = 0; i < ks.n && !r; i++) r = classTemps(ks[i], fuel - 1);
+    free(ks.p);
+    return r;
+  }
+  // Env.constStop in Elab.lean: where a constant expression is required and constant evaluation finds none, not in
+  // the reference yet also where the expression has a temporary of class type created within it and whyNot finds no
+  // rule (S48: before, called ill-formed); false then.
+  bool constStop(u32 e) {
+    if (!constImpl(e)) return false;
+    u64 v;
+    if (!classTemps(e) || constEval(e, v)) return true;
+    CPtr p;
+    if (constPtr(e, p) && !p.null && p.arr.root.k == RootK::Temp) {
+      char m[600];
+      snprintf(m, sizeof m, "the constant evaluation of an expression with a temporary object of class type created within it is not in the reference yet: %s", notConstMessage(NotConst::TempResult));
+      return err(m);
+    }
+    if (whyNot(e, 1000) == NotConst::Unknown)
+      return err("the constant evaluation of an expression with a temporary object of class type created within it is not in the reference yet (MODEL.md 9.2)");
+    return true;
+  }
   // elabAnon in Elab.lean: the anonymous union variable `d` declares ([class.union.anon]/1), a variable
   // whose key is its union's, its members named as variables, bound to it by the events that declare
   // their names, and its default-initialization ([class.base.init]/9), in `prog.inits` from `from`: with
@@ -9990,7 +10264,7 @@ struct Sema {
     if (g.constant && !foldInit(g)) return false;
     if (!g.constant)
       for (u32 k = 0; k < g.initN; k++)
-        if (!constImpl(prog.inits[g.initFrom + k].e)) return false;
+        if (!constStop(prog.inits[g.initFrom + k].e)) return false;
     prog.globals.push(g);
     return true;
   }
@@ -10498,7 +10772,7 @@ struct Sema {
     } else if (!asInt(r, ev, eb)) {
       return false;
     }
-    if (!constEval(ev, v)) return constImpl(ev) && err("a case label must be a constant expression");
+    if (!constEval(ev, v)) return constStop(ev) && err("a case label must be a constant expression");
     if (!represents(p, eb, v)) return err("the case value does not fit the type of the switch condition");
     out = convertBits(t, p, v);
     return true;
@@ -11393,13 +11667,13 @@ struct Sema {
     const EnumInfo* en = enumOf(ty);
     R p = rvalue(r);
     if (en && direct && en->fixed && isIntTy(p.ty)) {
-      if (narrowing(types.basic(en->underlying), r)) return constImpl(rvalue(r).e) && err("narrowing conversion in a braced initializer");
+      if (narrowing(types.basic(en->underlying), r)) return constStop(rvalue(r).e) && err("narrowing conversion in a braced initializer");
       out.push(at(path, enumConv(*en, basicOf(p.ty), p.e)));
       return true;
     }
     if (!(direct ? convertDirect(ty, r, v) : convertTo(ty, r, v))) return false;
     // [dcl.init.list]/3; for an element of an aggregate see MODEL.md section 14
-    if (narrowing(ty, r)) return constImpl(rvalue(r).e) && err("narrowing conversion in a braced initializer");
+    if (narrowing(ty, r)) return constStop(rvalue(r).e) && err("narrowing conversion in a braced initializer");
     out.push(at(path, v));
     return true;
   }
@@ -11469,7 +11743,7 @@ struct Sema {
         if (!bindRef(pt, r, RefUse::Argument, out, unused)) return false;
         const TExpr& o = prog.exprs[out];
         if (o.kind == TK::Addr && prog.exprs[o.a].kind == TK::ConstObj && narrowing(t, r))
-          return constImpl(rvalue(r).e) && err("narrowing conversion in a braced initializer");
+          return constStop(rvalue(r).e) && err("narrowing conversion in a braced initializer");
         return true;
       }
     }
@@ -11813,7 +12087,7 @@ struct Sema {
         const TExpr& o = prog.exprs[p];
         if (o.kind == TK::Addr && prog.exprs[o.a].kind == TK::ConstObj && prog.exprs[prog.exprs[o.a].a].kind == TK::Temp &&
             narrowing(t, r))
-          return constImpl(rvalue(r).e) && err("narrowing conversion in a braced initializer");
+          return constStop(rvalue(r).e) && err("narrowing conversion in a braced initializer");
         out.push(at(path, p));
         return true;
       };
@@ -12250,7 +12524,7 @@ struct Sema {
       u32 v = NONE;
       if (!bindRef(ty, r, RefUse::Variable, p, v)) return false;
       if (v != NONE) {
-        if (list && narrowing(to, r)) return constImpl(rvalue(r).e) && err("narrowing conversion in a braced initializer");
+        if (list && narrowing(to, r)) return constStop(rvalue(r).e) && err("narrowing conversion in a braced initializer");
         p = fresh(v);
         return true;
       }
@@ -12363,7 +12637,7 @@ struct Sema {
       R r;
       good = expr(c.e, r);
       if (good && narrowing(types[pt].kind == TyKind::Ref ? types[pt].inner : pt, r))
-        good = constImpl(rvalue(r).e) && err("narrowing conversion in a braced initializer");
+        good = constStop(rvalue(r).e) && err("narrowing conversion in a braced initializer");
     }
     if (good) good = ctorInits(ci, k, vs, path, out, list);
     free(vs.p);
