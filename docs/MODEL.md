@@ -1405,6 +1405,29 @@ for a constant-initialized one; destroyed if an exception leaves the initializat
 during that temporary's initialization, so before it, and destroyed after it ([class.temporary]/11:
 `temp-extend-aggregate-note.cpp` prints `t2`).
 
+**[D]** (S45) The temporaries a by-value parameter's or the exception object's reference members extend (`ownedExtends`,
+section 14) are `TExpr.extend` in its initialization, owned by the object whose initialization creates them, which is
+not a variable. `initParams` (C++ `initParams`) empties `State.extended` around each parameter's initialization and
+gives the parameter what it collected: a parameter destroyed at the end of the full-expression (the policy's record,
+`paramAtEnd`) has them just after it among the full-expression's temporaries (`temps := p :: ext ++ temps`, so
+destroyed just after it and before the temporaries created before them, `temp-extend-aggregate-parameter-order.cpp`
+prints `fh1|ght2`); one destroyed when its function exits has an entry in `State.ownedBy` (C++ `ownedBy`), keyed by its
+allocation, which `endParams` reads where the function, or an inherited constructor's initialization (`inheritInto`,
+`call`'s `keep`), ends: each such parameter in the reverse order of the construction, its temporaries just after it.
+Under the default policy every parameter with a reference member is destroyed at the end of the full-expression (the
+policy entry, section 14), so `ownedBy`'s parameter entries only matter for another policy; both ends were checked by
+hand with the policy's new clause disabled (`f1h` for `h(f(T0{M{1}}))`). An exception leaving a parameter's initialization
+destroys the temporaries that initialization extended, the parameter not being constructed, as a reference variable's
+path does ([except.ctor]/3); the earlier parameters keep theirs (`temp-extend-aggregate-parameter-exception.cpp`).
+`.throwE` collects the temporaries the exception object's initialization extends into `State.ownedBy` under the
+exception object's allocation; `handle` destroys them just after the exception object at its last point of potential
+destruction ([except.throw]/4), a rethrow keeps them (the allocation is the same), a handler's copy refers to them, an
+exception leaving the initialization destroys them, the exception object not being constructed
+(`temp-extend-aggregate-exception-object-init.cpp`), and `std::terminate` destroys neither the exception object nor
+them, whatever the policy's unwinding (`terminate-temp-extend-aggregate-exception-object.cpp`). Such a temporary is
+allocated as an automatic one (not zero-initialized first; [I] [basic.stc.general]/2 gives temporaries static, thread or
+automatic storage duration and says nothing of one a reference member of an object with dynamic storage duration binds).
+
 **[I]** A subobject without an entry inherits from the object it is a direct subobject of (`inheritState`):
 Unconstructed and Destructed pass down; a member or an element of an object in StartedConstructing is
 Unconstructed (members are initialized after the bases, [class.base.init]/15); every other state gives
@@ -3098,8 +3121,9 @@ Destructors and the end of lifetimes (`destroyObj`, `fullExprD` and `destroyAll`
   ([basic.life]/7).
 - **[I]** Implementation-defined ([expr.call]/7): a parameter of a type with a
   destructor to run is destroyed at the end of the full-expression containing
-  the call, as the Itanium C++ ABI and so Clang and GCC do; any other parameter's
-  lifetime ends when the function returns.
+  the call, as the Itanium C++ ABI and so Clang and GCC do; since S45 also a
+  parameter of a class with a reference member (section 14, the policy entry);
+  any other parameter's lifetime ends when the function returns.
 - **[D]** [stmt.dcl]/2: a jump into the scope of a variable is ill-formed unless
   its initialization is vacuous ([basic.life]/2): default-initialization by a
   trivial constructor. Since part 3 a non-trivial default constructor made it
@@ -4717,7 +4741,7 @@ and the `define` event's bases in `formal/Cxx/Sema/Lookup.lean`; `Sub` and the r
   reference case for the temporary it extends), which owns them as a reference owns its temporaries (MODEL 9.1); the
   return statement, which is ill-formed if the walk finds one ([stmt.return]/6, `bindsTemp`, replacing `Env.inReturn`,
   below); a mem-initializer and a default member initializer ([class.base.init]/8, /13, `initsBindTemp`; the [I]
-  below); a by-value parameter and the exception object, which stop (the [I] above); and nothing else, so in an
+  below); a by-value parameter and the exception object, which stopped (S45: they own them, below); and nothing else, so in an
   aggregate temporary no reference extends the temporary stays the full-expression's, destroyed after the aggregate
   temporary ([class.temporary]/4; `temp-extend-aggregate-not-extended.cpp`), and `T{M{1}}.m` extends nothing
   (`.m` names a reference member, which is not a form of /6: `ub-temp-extend-aggregate-member-dangling.cpp`). The walk
@@ -4757,6 +4781,61 @@ and the `define` event's bases in `formal/Cxx/Sema/Lookup.lean`; `Sub` and the r
   q(M{1});`, a type name followed by a braced-init-list after a declarator's `(`, was taken for a parameter-declaration
   and called ill-formed ("expected ')'"), at namespace and block scope, for block statics and members
   (`Parse.startsParams`, `braceCastAt`; `dcl-ambig-res-brace-cast.cpp`).
+- **[D]** (S45) Owners of temporaries that are not declarations ([class.temporary]/6, [expr.call]/7, [except.throw]/3):
+  a by-value parameter's initialization (`Env.paramValue`, at every argument conversion: `argStd`, `argConv`,
+  `Arg.ofR`, `callArgs`, so functions, member functions, constructors, inherited constructors, operator calls and
+  assignment operators) and the exception object's (`TExpr.throwE`'s) are walked by `ownedExtends` (C++
+  `Sema::ownedExtends`): S44's `extendObject` with automatic storage duration, each temporary its reference members
+  and those of its subobjects bind, recursively, replaced by `TExpr.extend`, which the machine gives to the object
+  (section 9.1). [class.temporary]/6's first exception, "A temporary object bound to a reference parameter in a function
+  call persists until the completion of the full-expression containing the call", is about a parameter of reference
+  type; a reference member of a parameter of class type is not a reference parameter, so the rule's opening sentence
+  applies: "persists for the lifetime of the reference", the parameter's. The analysis of an expression returns no
+  `Env`, so the walk can record neither a const object (`Env.addExtended`) nor the IDs it draws: a const object among
+  them ([dcl.init.ref]/5's `cv1 T4`) is marked in the tree, `TExpr.constObj` around its `extend` (`Env.extendsInTree`,
+  set by `ownedExtends` only), and the IDs are replaced at the end of translation by fresh ones from `Env.nextTemp`
+  (`numberExtends` in `Elab.finish`: every `extend` below an argument of a call, `call`, `mcall`, `ctor`, `inherit`, or
+  below a throw-expression's operand, in the order of the tree; an expression contains no declaration, so every `extend`
+  there is an owner's, and a declaration's is never below one), so that they are distinct from each other and from
+  every declaration's, whose IDs `Program.constObjs` and constant evaluation use (`temp-extend-aggregate-parameter-const.cpp`:
+  a non-const temporary of an argument beside a reference variable's const one). The C++ tool draws them from its counter
+  where the walk runs (its analysis keeps state), with the same marks; nothing compares the IDs of the two tools. A
+  mem-initializer `c(T0{M{4}})` initializing a member by a constructor binds the reference member of the constructor's
+  parameter, not one of the class being initialized, so [class.base.init]/8 does not apply (`extendObject` does not enter
+  a constructor's arguments; `temp-extend-aggregate-parameter-ctor.cpp`). Narrowing and explicit constructors are
+  checked as for an aggregate variable (`ill-temp-extend-aggregate-parameter-narrowing.cpp`, `-explicit.cpp`). Constant
+  evaluation is unchanged: a call of the program's functions and a throw-expression are not constant (`whyNot`), and
+  `reachedExtends` enters neither a call's arguments nor a throw-expression. A program without such an argument or
+  exception object elaborates as before (`Formal/ParamExt.lean`: `ownedExtends_nil`, `paramValue_nil`). No event, read or
+  schema field.
+- **[D]** (S45) The policy entry of [expr.call]/7 (`ParamEnd.itanium`): a parameter of a class with a reference member, of
+  its own or of a subobject (`hasRefMember`: a cell of reference type), is destroyed at the end of the full-expression
+  containing the call too, not when the function exits. Clang 21 and GCC 16 destroy the temporary such a member binds at
+  the end of the full-expression (`h(f(T0{M{1}}))` prints `fh1` with both; with the old entry, under which the parameter
+  of a class with a trivial destructor ends when its function exits, the temporary would have been destroyed when `f`
+  exits, `f1h`). On the Itanium C++ ABI such a class, if trivially copyable, is passed in registers: the callee's
+  parameter is a copy of a temporary of the caller's ([class.temporary]/3), whose member binds the temporary, which the
+  caller destroys at the end of the full-expression; the entry gives that observable behaviour without modelling
+  /3's copies. Only a read of such a parameter through a pointer after its function returned tells the two apart
+  (undefined in their binaries, defined here); no program of `tests/run` or probe does (the snapshot of both tools is
+  unchanged on every program but the two this step lifts), and tests must not. `Formal/ParamExt.lean`:
+  `paramAtEnd_old`, `paramAtEnd_no_ref`, `paramAtEnd_not_class`.
+- **[I]** (S45) [class.temporary]/11: the temporary a parameter's reference member binds is destroyed just after the
+  parameter, the end of its lifetime the reference's, so before a temporary created after it within the parameter's
+  initialization (`f(T2{M{1}, X{2}.v})` destroys the parameter, the `M`, then the `X`): /11's first sentence orders the
+  parameter before the `X` (initialized before it), and the `M`, a temporary whose lifetime is extended, is not among
+  the objects it orders; /6 ends it with the reference. Clang and GCC destroy the `M` as a temporary of the
+  full-expression, after the `X` (`parameter-reference-member-temporary-order`, their bug). Where no temporary is created
+  after the extended one within the parameter's initialization, the orders agree (`tests/run`).
+- **[D]** (S45) The exception object's: the temporary persists to the exception object's last point of potential
+  destruction, the exit of the last active handler other than by rethrowing ([except.throw]/4). Clang 21 and GCC 16
+  destroy it at the end of the throw-expression's full-expression, before any handler, and the member dangles in the
+  handler (`exception-object-reference-member-temporary`, five probes: by reference, by copy, `...`, a rethrow, a member
+  aggregate and a base class; their bug); so `tests/run` has only programs that do not observe its end
+  (`temp-extend-aggregate-exception-object.cpp`) or where the exception leaves its initialization (`-init.cpp`). When no
+  handler is found (`std::terminate`, the exception object never destroyed), GCC destroys the temporary before
+  `std::terminate` and Clang not (probed with output written unbuffered by `write`; not catalogued, since a probe sees
+  only exit statuses and both abort).
 - **[I]** (S34) `before` collates the names byte by byte (`std::type_info::before` in the header), as
   libstdc++ does for names of types with external linkage; libc++ on arm64 Darwin compares the addresses of
   the names of types with external linkage, so tests show only that it is irreflexive and asymmetric
@@ -5450,20 +5529,13 @@ Interim simplifications, each to be replaced as the build order advances:
   that class's scope and compare it with every later member of the name, which is the open item of comparing
   unqualified lookups in a class being defined with the complete class's (CLAUDE.md, "Next"); Clang and GCC
   accept it too.
-- **[I]** (rewritten in S44) Since S44 a reference member bound to a temporary in aggregate initialization is
-  modelled (the [D]s of S44 above), and so is a static_cast to a reference to a derived class of a temporary
-  expression (`TExpr.downcastRef`). What still stops: a by-value parameter whose reference member, or one of a subobject
-  of it, binds a temporary ("a reference member of a parameter bound to a temporary is not in the reference yet",
-  `Env.paramValue`; `later-temp-extend-aggregate-parameter.cpp`): by /6 the temporary persists for the parameter's
-  lifetime, which ends when the function exits or at the end of the full-expression as the policy decides
-  ([expr.call]/7, `paramAtEnd`), after semantic analysis, so the binding cannot be given that lifetime where it is
-  elaborated; the exception object's ("a reference member of the exception object bound to a temporary",
-  `later-temp-extend-aggregate-exception-object.cpp`): /6 makes the temporary persist for the exception object's
-  lifetime, which the subset's machine gives no owner of temporaries (Clang and GCC destroy it at the end of the
-  throw-expression's full-expression); parenthesized aggregate initialization, whose exception in /6 makes the
-  temporary the full-expression's (`later-temp-extend-aggregate-paren.cpp`, stopped as before); and the constant
-  evaluation of the reference downcast (`constPath` has no case for it, as it had none for `*` of a pointer's
-  downcast; `later-temp-extend-downcast-constexpr.cpp`).
+- **[I]** (rewritten in S45) Since S44 a reference member bound to a temporary in aggregate initialization is
+  modelled for variables, and since S45 for by-value parameters and the exception object (the [D]s of S44 and S45
+  above), and so is a static_cast to a reference to a derived class of a temporary expression (`TExpr.downcastRef`).
+  What still stops: parenthesized aggregate initialization, whose exception in /6 makes the temporary the
+  full-expression's (`later-temp-extend-aggregate-paren.cpp`, stopped as before); and the constant evaluation of the
+  reference downcast (`constPath` has no case for it, as it had none for `*` of a pointer's downcast;
+  `later-temp-extend-downcast-constexpr.cpp`).
 - **[I]** Memory is one cell per scalar, not bits (section 9.1), a bit-field
   included. Nothing in the subset can observe the difference, since it has no way
   to reinterpret storage.
@@ -5517,8 +5589,9 @@ Interim simplifications, each to be replaced as the build order advances:
     order of their declaration, an array member's elements in reverse, then the base class
     subobject; before, the machine found the destructor by class and walked the layout;
   - when each parameter is destroyed ([expr.call]/7, implementation-defined): a policy entry,
-    as the Itanium C++ ABI does (a parameter of a class with a destructor that is not trivial at
-    the end of the full-expression, the others when the function exits), recorded per parameter;
+    as the Itanium C++ ABI does (a parameter of a class with a destructor that is not trivial, or
+    since S45 with a reference member, at the end of the full-expression, the others when the
+    function exits), recorded per parameter;
   - the return with operand 0 at the end of `main` ([basic.start.main]/5), now a statement of its
     body instead of a case the machine made for a function named `main`.
 - **[D]** The machine's objects are its allocations, and a variable (section 3) is not its object

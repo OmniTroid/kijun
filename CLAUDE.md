@@ -128,7 +128,8 @@ DESIGN.md, build order).
   the casts in C-style and functional notation that cast away constness, and modifications of const objects (S42,
   below); and casts to reference types that bind a temporary, and lifetime extension by every form of
   [class.temporary]/6 (S43, below); and reference members of aggregates bound to temporaries, and the reference
-  downcast of a temporary (S44, below).
+  downcast of a temporary (S44, below); and the owners of those temporaries that by-value parameters and the exception
+  object bind, with the policy entry of [expr.call]/7 for parameters with reference members (S45, below).
   `tests/run/run.py` checks each
   program's result against its expectation and against binaries built by the
   compilers.
@@ -1043,13 +1044,46 @@ DESIGN.md, build order).
   `meminit-aggregate-prvalue-reference-temporary`, `dmi-aggregate-reference-temporary` (Clang and GCC), probe 3 of
   `meminit-reference-temporary`, probes 3 and 4 of `constexpr-reference-class-temporary`, probe 4 of
   `constexpr-automatic-reference`.
-- Next: what S44 leaves: a by-value parameter whose reference member binds a temporary
-  (`later-temp-extend-aggregate-parameter.cpp`: the temporary's lifetime is the parameter's, which the policy of
-  [expr.call]/7 decides after semantic analysis; an owner per parameter in the machine), the exception object's
-  (`later-temp-extend-aggregate-exception-object.cpp`: destroyed with the exception object; Clang and GCC destroy it at
-  the end of the throw-expression's full-expression, so a catalogue entry with it), the constant evaluation of the
-  reference downcast (`later-temp-extend-downcast-constexpr.cpp`, with `B* p = &d;`'s constant initialization below),
-  and the other forms [dcl.ambig.res]/1 makes expressions after a declarator's `(` (`Q q(M(1));`); then class
+- Owners of temporaries bound to reference members of by-value parameters and of the exception object (S45, MODEL.md
+  9.1 and 14, DESIGN.md component 1 and step 5): `Env.paramValue` (every argument conversion: functions, member
+  functions, constructors, inherited constructors, assignment operators) and the throw-expression walk the
+  initialization by `ownedExtends` (S44's `extendObject`, automatic storage duration; C++ `Sema::ownedExtends`), each
+  temporary its reference members and those of its subobjects bind, recursively, a `TExpr.extend`; [class.temporary]/6's
+  first exception is about reference parameters, not reference members of parameters. The analysis of an expression
+  returns no `Env`, so a const object among them is marked in the tree (`TExpr.constObj` around its `extend`,
+  `Env.extendsInTree`, C++ `extendsInTree`) and their IDs are replaced at the end of translation by fresh ones from
+  `Env.nextTemp` (`numberExtends` in `Elab.finish`, `TExpr.numberExt`: every `extend` below an argument of a call or
+  a throw-expression's operand); the C++ tool draws them from its counter where the walk runs. The machine: `initParams`
+  empties `State.extended` around each parameter's initialization and gives the parameter what it collected, just
+  after it among the full-expression's temporaries (`temps`) or, for a parameter destroyed when its function exits,
+  in `State.ownedBy` (C++ `ownedBy`) by its allocation, ended by `endParams` (in `call`, `inheritInto`) in the reverse
+  order of construction, each before its temporaries; an exception leaving a parameter's initialization destroys the
+  temporaries it extended; `.throwE` gives the exception object's to it in `State.ownedBy`, destroyed just after it at its
+  last point of potential destruction in `handle` (kept by a rethrow, destroyed when an exception leaves the
+  initialization, never at `std::terminate`). The policy entry of [expr.call]/7 (`ParamEnd.itanium`, `paramAtEnd`, C++
+  `paramAtEnd`): a parameter of a class with a reference member, of its own or of a subobject (`hasRefMember`), is
+  destroyed at the end of the full-expression too, as Clang and GCC observably destroy its temporary (`fh1` for
+  `h(f(T0{M{1}}))`; the old entry would give `f1h`); only a read of such a parameter through a pointer after its function
+  returned tells the difference, and no program does (the snapshot of both tools is unchanged on every program but the
+  two this step lifts). Both ends were checked by hand with the new clause disabled. [I] (MODEL 14) the extended
+  temporary is destroyed just after its parameter, so before a temporary created after it in the parameter's
+  initialization; [I] it is allocated as an automatic one ([basic.stc.general]/2 is silent). Constant evaluation is
+  unchanged (calls and throw-expressions are not constant; `reachedExtends` enters neither). No event, read or schema
+  field: every log is unchanged but those of the two `later-` programs this step lifts (now
+  `temp-extend-aggregate-parameter.cpp`, `temp-extend-aggregate-exception-object.cpp`), which ran. No bug of earlier steps
+  was found. `Formal/ParamExt.lean` (`extendRoots_isFound`, `extendRoots_found_ne`, `extendNil`, `extendObject_nil`,
+  `ownedExtends_nil`, `ownedExtends_other`, `ownedExtends_plain`, `paramValue_nil`, `paramValue_other`,
+  `paramAtEnd_old`, `paramAtEnd_no_ref`, `paramAtEnd_not_class`, `numberExt_owned`, `numberExt_declared`,
+  `numberExt_call`, `numberExt_throw`) proves the cheap properties; `Formal/RefTemp.lean`'s `extendRoots_old` restated
+  for the declarations' walk. Catalogue: `exception-object-reference-member-temporary` (Clang and GCC destroy the
+  temporary before the handler, 5 probes), `parameter-reference-member-temporary-order` (Clang and GCC, 2 probes).
+- Next: what S45 leaves: the env-independence of the owner's walk as a proof (that `bindsTemp` and `ownedExtends`'s
+  walk find the same temporaries whatever `Env.extendsInTree`; `extendRoots_isFound` is its first part), a policy that
+  destroys a parameter with a reference member when its function exits (the machine has the path, untested by the
+  suite), and [class.temporary]/3's copies of trivially copyable parameters if a policy entry needs them; then the
+  constant evaluation of the reference downcast (`later-temp-extend-downcast-constexpr.cpp`, with `B* p = &d;`'s
+  constant initialization below), and the other forms [dcl.ambig.res]/1 makes expressions after a declarator's `(`
+  (`Q q(M(1));`); then class
   temporaries within constant expressions (`later-cast-ref-temp-class-constant.cpp`, S41's `static_assert(S{3}.v ==
   3)`); the C-style casts of CWG 2878 if it is resolved; then a const_cast of a bit-field if the draft settles it;
   `constexpr`/`inline` on an anonymous union if the draft settles it; constexpr functions and constructors, with the

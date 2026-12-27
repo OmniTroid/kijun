@@ -367,7 +367,9 @@ are unsupported.
 It starts as `formal/Cxx/Policy.lean`, mirrored by `src/policy.h`, beside the target's properties
 (`formal/Cxx/Target.lean`). Its entries so far: the order of the evaluations the draft leaves
 unsequenced or indeterminately sequenced, left to right or right to left (`--order ltr|rtl` of
-both tools); when a parameter is destroyed ([expr.call]/7), as the Itanium C++ ABI does; and whether
+both tools); when a parameter is destroyed ([expr.call]/7), as the Itanium C++ ABI does (since S45 a parameter of a
+class with a reference member at the end of the full-expression too, as Clang and GCC destroy the temporary it binds;
+MODEL 14); and whether
 an implicitly-defined assignment operator assigns a virtual base class subobject more than once
 ([class.copy.assign]/12, unspecified; `--vbase-assign each|once` of both tools): `each`, the default and
 what Clang and GCC do, each implicit assignment of a direct base class that has it, or `once`, by the
@@ -867,7 +869,10 @@ Where the work actually stands, and what was deliberately done out of order:
   temporaries, which persist with the owner of the aggregate object (a variable, recursively a temporary a reference
   extends; ill-formed in return statements, mem-initializers and default member initializers; a parameter and the
   exception object stop) and are constant-evaluated with it, and the reference downcast of a temporary
-  (`TExpr.downcastRef`), no event, read or schema field new (S44), and so
+  (`TExpr.downcastRef`), no event, read or schema field new (S44), and the same for a by-value parameter and the
+  exception object, which own those temporaries (destroyed just after the parameter, by the policy at the end of the
+  full-expression for a class with a reference member, and just after the exception object at its last point of
+  potential destruction), their IDs numbered at the end of translation, no event, read or schema field new (S45), and so
   is overloading of functions, member functions,
   constructors and assignment operators (S3, S4); templates are not.
 - Step 1 is built for what the subset uses (S6):
