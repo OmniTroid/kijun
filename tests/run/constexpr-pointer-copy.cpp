@@ -1,5 +1,5 @@
-// expect: not in the reference yet
-// [expr.const.init]/7: a constexpr pointer read in a constant expression, whose value the subset's constant evaluation does not represent (MODEL.md 9.2)
+// expect: exit 0
+// [expr.const.init]/7, [expr.const.core]/2: a constexpr pointer is usable in constant expressions, so reading it initializes another constexpr pointer
 int g;
 constexpr int* p = &g;
 constexpr int* q = p;

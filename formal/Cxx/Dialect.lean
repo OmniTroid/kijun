@@ -381,7 +381,7 @@ def catalogue : List Entry := [
     clang := .lacks probed, gcc := .has probed, msvc := .unknown },
   { id := "float-overflow-constant", kind := .extension, rules := ["[expr.const.core]/2"]
     standard := "An arithmetic expression whose operands are finite and whose result is not is not a core constant expression, so it cannot appear where a constant expression is required."
-    behavior := "Clang evaluates it to an infinity and accepts it, for example in a case label, an enumerator's value or the initializer of a const variable used as one."
+    behavior := "Clang evaluates it to an infinity and accepts it, for example in a case label, an enumerator's value, the initializer of a const variable used as one, or the condition of a static_assert-declaration (probe 4)."
     switch := none
     clang := .has probed, gcc := .lacks probed, msvc := .unknown },
   { id := "designated-brace-elision", kind := .extension, rules := ["[dcl.init.aggr]/5"]
@@ -997,6 +997,36 @@ def catalogue : List Entry := [
   { id := "constexpr-value-initialization-dmi", kind := .missing, rules := ["[dcl.constexpr]/6", "[dcl.init.general]/9"]
     standard := "Value-initialization of an aggregate with a default member initializer by `S()` or `S{}` is a constant expression: `constexpr S s = S();` and `constexpr S t = S{};` are well-formed."
     behavior := "GCC 16 rejects them, calling the variable incompletely initialized; Clang accepts them."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "unevaluated-string-numeric-escape", kind := .extension, rules := ["[lex.string.uneval]/2", "[dcl.pre]/12"]
+    standard := "An unevaluated-string that contains a numeric-escape-sequence or a conditional-escape-sequence is ill-formed; a static_assert-message that is a string-literal without an encoding-prefix is one: `static_assert(true, \"\\x41\");` (probe 1) and `static_assert(true, \"\\101\");` (probe 2) are ill-formed."
+    behavior := "GCC 16 accepts them; Clang rejects them."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "static-assert-message-not-constant", kind := .missing, rules := ["[dcl.pre]/12", "[dcl.pre]/13"]
+    standard := "If the condition of a static_assert-declaration is true, the static_assert-message is an unevaluated operand; an expression `M` is required only to make `M.size()` and `M.data()` implicitly convertible to std::size_t and pointer to const char, so a class whose size and data are not constexpr is a valid message there."
+    behavior := "Clang 21 rejects the declaration: the message is not a constant expression (-Winvalid-static-assert-message, an error by default); GCC accepts it."
+    switch := none
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown },
+  { id := "address-past-the-end-subscript-constant", kind := .extension, rules := ["[expr.unary.op]/1", "[expr.sub]/2", "[expr.const.core]/2"]
+    standard := "`a[3]` for an array of three elements is `*(a + 3)`, an indirection through a pointer that points to no object, which has undefined behavior; so `&a[3]` (probe 1) and `&*(a + 3)` (probe 2) are not constant expressions and cannot initialize a constexpr variable."
+    behavior := "Clang and GCC accept both, as the pointer past the end of the array."
+    switch := none
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "constexpr-pointer-arithmetic-out-of-bounds", kind := .extension, rules := ["[expr.add]/4", "[expr.const.core]/2"]
+    standard := "Pointer arithmetic that leaves an array object (`a + 4` and `a - 1` for `int a[3]`, probes 1 and 2), or the single-element array an object that is not an array element belongs to (`&g + 2`, probe 3), has undefined behavior and is not a constant expression."
+    behavior := "GCC 16 accepts them in the initializer of a constexpr variable; Clang rejects them."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "constexpr-pointer-base-subobject-order", kind := .extension, rules := ["[expr.rel]/4", "[expr.rel]/5", "[expr.const.core]/2"]
+    standard := "Pointers to members of two base class subobjects (probe 1), or to a member of a base class subobject and a member of the derived class (probe 2), point to subobjects that are not non-static data members of one object, so neither is required to compare greater: the result of `<` is unspecified, not a constant expression."
+    behavior := "GCC 16 evaluates them by the layout and accepts the static_assert-declarations; Clang rejects them."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "constexpr-reference-class-temporary", kind := .missing, rules := ["[expr.const.init]/8", "[expr.const.init]/9"]
+    standard := "A temporary object of const-qualified literal type whose lifetime is extended to that of a variable usable in constant expressions is potentially usable in constant expressions: the members of the class temporary a constexpr reference (probe 1) or a reference initialized by a constant expression (probe 2) binds to are read in constant expressions."
+    behavior := "GCC 16 rejects the reads: the value of the temporary is not usable in a constant expression (it accepts a temporary of scalar type); Clang accepts them."
     switch := none
     clang := .lacks probed, gcc := .has probed, msvc := .unknown }
 ]
