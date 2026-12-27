@@ -849,7 +849,13 @@ Where the work actually stands, and what was deliberately done out of order:
   evaluation cannot decide (MODEL 9.2), the values of constexpr objects by the paths of their scalars, inline
   functions with [dcl.inline]/4, classes and enumerations defined after `constexpr` and `inline` and in for
   statements' init-statements, and `typedef` after other decl-specifiers, with no constexpr function and no
-  event, read or schema field new (S40), and so
+  event, read or schema field new (S40), and constant values of pointers, references and pointers to data
+  members (the object a glvalue designates with its path, pointers to array elements and past the end,
+  comparisons by address and [expr.rel]/4's order, arithmetic within an array, potentially-constant references,
+  with the unspecified comparisons and the uses of references not usable in constant expressions not constant),
+  static_assert-declarations at namespace, block and class scope classified as constexpr initializers are, and
+  `static`, `constexpr` and `inline` after a type name, a class-specifier or in a linkage-specification's
+  declaration, no event, read or schema field new (S41), and so
   is overloading of functions, member functions,
   constructors and assignment operators (S3, S4); templates are not.
 - Step 1 is built for what the subset uses (S6):

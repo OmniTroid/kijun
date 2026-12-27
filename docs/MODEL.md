@@ -212,6 +212,14 @@ log through a new read, `declsIn(s)`, answered by the `decl` events of the enume
 which the lookup `enumerators(s)` makes (section 2.3). An enumeration without enumerators commits nothing. The
 log of a program without a using-enum-declaration is unchanged.
 
+**[D]** (S41) A static_assert-declaration ([dcl.pre]/1, /13) commits no event: it declares no name and no entity,
+no lookup can find it, and nothing later depends on it except through the program being ill-formed when it fails.
+Its constant-expression's names are classified at its point as any expression's (their reads are recorded), and in
+a class it is checked by semantic analysis at its place among the members (`ClassDef.asserts`, as
+`MethodDef.place`), so it sees the members declared before it (it is not a complete-class context,
+[class.mem.general]/8). Every log of a program without one is unchanged, and one with one gets the reads of its
+expression only.
+
 A scope is an event so that a declaration can name the scope it inhabits without a second
 counter. In the subset every point is in one unit and no event carries an earlier point, so
 `precedes(X, p)` is `X` before `p` in the log, the state at `p` is `S(p)`, and the scope chain σ at
@@ -1560,6 +1568,84 @@ is needed stops as not in the reference yet (`Env.constImpl`), never as not cons
 that rest on "no function is constexpr in the subset" still hold: S40 adds constexpr variables, no constexpr
 function or constructor.
 
+**[D]** (S41) Constant values of pointers, references and pointers to data members. The subset's constant evaluation
+(`constEval` for integers, `bool`, enumerations and floating-point values; beside it, mutually, `constPtr`,
+`constMemPtr` and `constPath`, `Elab.lean`; C++ `Sema::constEval`, `constPtr`, `constMemPtr`, `constPath`) has these
+values:
+
+- a glvalue designates a `CLoc`: a root, a variable or a temporary a reference extends (`Obj`, with whether it has
+  static storage duration), a string literal object (its element type and code units, [lex.string]/9) or a
+  `type_info` object ([expr.typeid]/1), and the path of a subobject or element in it, as `Layouts` counts
+  subobjects (base class subobjects first). `constPath` follows variables, string literals, `typeid`, member and
+  non-virtual base class subobjects ([expr.ref]/8), indirection through a constant pointer ([expr.unary.op]/1: not
+  the null pointer value nor a pointer past the end, which are undefined), so references (kept, as the machine keeps
+  them, as the pointer to what they refer to), `*p`, `p[i]`, `p->m`, and `E1.*E2` through a constant pointer to data
+  member (`MemPtr.apply`, the null member pointer value undefined, [expr.mptr.oper]/6);
+- a pointer value is a `CPtr`: the null pointer value, or `elem a i n single`, a pointer to the (possibly
+  hypothetical) element `i` of the array object at `a` of `n` elements, an object that is not an array element being
+  the only element of a single-element array ([expr.add]/4 and its footnote; `i = n` past the end);
+- a pointer to data member value is S18's `MemPtrV`, through `constMemPtr`, which now also reads one from an object.
+
+A constant object's scalars are `CVal`s (an integer, a pointer, a member pointer value) by their paths in
+`Env.consts` (`Consts.vals`, keyed by `Obj`, so the temporaries references extend are there too); `Consts.types` holds
+the types of every variable and temporary declared so far, which pointer arithmetic, comparisons and pointers to
+members need of the objects they point into. Operations: the copy of a pointer, `==`/`!=` and the relational
+operators (`cmpPtr`: within one complete object by the byte offsets the layout gives, [expr.eq]/4.2, and by the
+order of [expr.rel]/4 where they differ: the subscripts of one array, or two non-static data members of a class that
+is not a union; between two complete objects unequal, unless one points to the start of one and the other past the
+end of another, [expr.eq]/4.1), the conversion to `bool` ([conv.bool]) and `!`, pointer arithmetic within an array
+object and the difference of two pointers into one ([expr.add]/4, /5), `E1.*E2`, and the equality of member pointer
+values by S18's `memPtrEq`.
+
+`NotConstant` has two more rules, found by `whyNot` so that the program is ill-formed with the rule named:
+`unspecified` (an equality or relational operator whose result is unspecified, [expr.const.core]/2: [expr.eq]/4.1,
+/5's unspecified case, and the relational comparisons [expr.rel]/5 leaves unspecified: pointers into different
+complete objects, to a null pointer value, to two base class subobjects, to a base class subobject and a member, to
+two members of a union at different addresses), and `unknownRef` (a reference that is not usable in constant
+expressions is treated as binding to an unspecified object, [expr.const.core]/9, so reading it or comparing or keeping
+its address is not constant, [expr.const.const]/5's note). Pointer arithmetic out of the array object, indirection
+through the null pointer value or past the end, `E1.*E2` with the null member pointer value and the difference of
+pointers into different arrays are `undefined`; the read of an object through a pointer, a reference or `.*` is
+`read` when the object is not usable in constant expressions.
+
+[I] Still `unknown` (not in the reference yet, never ill-formed): comparisons of two pointers into string literal
+objects, which are potentially non-unique objects ([expr.const.core]/2's bullet on them needs the evaluations their
+values come from, which constant evaluation does not track; `p == p` included), and of pointers to `type_info`
+objects (whether `typeid(T)` gives one object is the implementation's, component 12); conversions of pointers to a
+base class (`B* p = &d;`, dynamic in both implementations, "Next"); a value that points to or past an object with
+automatic storage duration, which is not kept: whether it is constexpr-representable ([expr.const.init]/3) depends
+on the point of the use (a local class's member function is another function parameter scope), so a variable holding
+one stays in `Env.unread` and its uses in constant expressions stop (Clang and GCC reject such variables anyway,
+catalogue `constexpr-automatic-reference`).
+
+Potentially-constant references ([expr.const.init]/6: "it has reference ... type"): a reference declared with an
+initializer is classified as a constexpr variable's initialization is (`Env.potentialRef` with `constexprVerdict`):
+constant-initialized, then usable in constant expressions (/7) with its value kept; not where a rule makes the
+initialization not constant (`Env.potential` false, its uses `unknownRef`); `unknown` otherwise, its uses stopping.
+A reference usable in constant expressions is not odr-used ([basic.def.odr]/5: "x is a reference that is usable in
+constant expressions"), through `TExpr.odrUses`' `usable`, which reads `Env.consts`.
+
+Constant initialization ([basic.start.static]/2): `constInit` accepts every pointer value `constPtr` finds that is
+null or points to or past an object with static storage duration (constexpr-representable at namespace scope,
+[expr.const.init]/3, /4), so reads of constexpr pointers and of references usable in constant expressions, pointer
+arithmetic and `&*p` initialize variables with static storage duration by constant initialization; where constant
+evaluation does not know the type of the root's object it keeps S40's syntactic test. A block variable with static
+storage duration whose constant initializer reads an automatic variable gets its values as expressions
+(`Env.litOfVal`: a pointer as the address of the subobject or the subscript's pointer, none for a pointer into a
+string literal object, whose evaluation again could give another object).
+
+**[D]** (S41) A static_assert-declaration ([dcl.pre]/13): its constant-expression, contextually converted to `bool`
+([conv.general]/4, `toBool`; narrowing allowed, /14's example), is classified as a constexpr initializer is
+(`staticAssertVerdict`): a value (`constEval`), the declaration failing and the program ill-formed if it is false,
+the diagnostic with the text of the static_assert-message (/14); ill-formed with the rule where `whyNot` names one;
+not in the reference yet where it is `unknown`. `staticAssertVerdict_ok` and `staticAssertVerdict_error`
+(`Formal/ConstValue.lean`) prove that a condition `constEval` finds nonzero is never ill-formed. [I] The expression is
+manifestly constant-evaluated ([expr.const.defns]) and is not evaluated at run time; nothing of it is kept, so the
+variables it names are not counted as odr-used: where that matters ([basic.def.odr]/12, a static data member named
+only in a static_assert-declaration and never defined) no diagnostic is required. The [I]s of section 14 that rest
+on "no function is constexpr in the subset" still hold: S41 adds constant values and static_assert-declarations, no
+constexpr function or constructor.
+
 ### 9.3 Nondeterminism in reference mode
 
 A **chooser** `ρ` resolves every unspecified choice. It assigns each allocation
@@ -1847,8 +1933,9 @@ Error = ill-formed(message) | not in the reference yet(message)
     function a using-declarator names stops with the other pointers to member functions ("a pointer to
     member function", `later-mudecl-fn-member-pointer.cpp`);
   - (since S36, when `static` at namespace scope, anonymous unions of namespaces and static ones of blocks
-    came into the subset) `static` after a type name or a class-key in a decl-specifier-seq (`S static s;`,
-    `later-stc-after-type-name.cpp`; `static` among the leading keywords is taken, section 14 [I]), and `static`
+    came into the subset) until S41 `static` after a type name or a class-key in a decl-specifier-seq (`S static s;`,
+    `later-stc-after-type-name.cpp`, now `decl-specifier-order-static-after-type-name.cpp`; section 3's S41 [D]),
+    and `static`
     beside the decl-specifiers that stop on their own (`thread_local`: `later-stc-thread-local.cpp`; `inline` and
     `constexpr` until S40, `later-stc-inline.cpp`, now `stc-inline.cpp`), and `extern` on an anonymous union of a block or of
     a namespace with internal linkage ("'extern'"); from S20 to S36 `static` stopped at namespace scope
@@ -1883,11 +1970,15 @@ Error = ill-formed(message) | not in the reference yet(message)
   - operator functions other than the assignment operator, and conversion functions;
   - lambda-expressions: a lambda-introducer followed by what can follow one, so `{[1] = 2}`
     stays ill-formed;
-  - attributes, and static_assert-, asm- and export-declarations;
+  - attributes, and asm- and export-declarations (static_assert-declarations until S41, MODEL 9.2), and a
+    static_assert-message that is an expression ("a static_assert-message that is an expression",
+    `later-static-assert-message-expression.cpp`, which stops earlier at the constexpr member functions such a
+    class needs);
   - the decl-specifiers of `laterSpecifiers`, which make a statement a declaration; since S40 `constexpr`
-    and `inline` among the leading keywords of a declaration are taken (section 14, S40), and stop only after
-    a type name (`later-constexpr-after-type-name.cpp`), in a linkage-specification's declaration
-    (`later-inline-c-linkage.cpp`) and on a function, constructor or destructor ("a constexpr function is not
+    and `inline` among the leading keywords of a declaration are taken (section 14, S40), since S41 after a type
+    name and in a linkage-specification's declaration too (`decl-specifier-order-constexpr-after-type-name.cpp`,
+    `decl-specifier-order-inline-c-linkage.cpp`, before S41 `later-`), and stop only on a function, constructor
+    or destructor ("a constexpr function is not
     in the reference yet", `later-constexpr-fn.cpp`, `later-constexpr-constructor.cpp`);
   - rvalue references;
   - noexcept-specifiers ("a noexcept-specifier is not in the reference yet", since S23; before, "'noexcept'
@@ -3098,9 +3189,10 @@ Static members (`StaticInfo`, `staticDef`, `staticMember` and the static data me
   `constexpr-static-member-inline.cpp`).
 - **[I]** Not accepted yet: `thread_local` and `mutable`, a definition `T C::m(args)` with a
   parenthesized initializer, a static data member declared with an unknown array
-  bound, `static` on a constructor or destructor (ill-formed anyway), pointers
-  to static member functions, and a class defined after `static constexpr` in a member-declaration
-  (`later-constexpr-static-member-class-definition.cpp`, as after `static`).
+  bound, `static` on a constructor or destructor (ill-formed anyway), and pointers
+  to static member functions; a class defined after `static constexpr` in a member-declaration stopped until S41
+  (`later-constexpr-static-member-class-definition.cpp`, now `decl-specifier-order-member-class-definition.cpp`;
+  section 3's S41 [D]).
 
 Nested classes and member types (`nestedName`, `classSpec`, `resolveClass` and the qualified
 keys of `Names` in `formal/Cxx/Syntax/Parser.lean`; `elabItems`, `elabDmis`, `elabClassMethods`
@@ -3848,7 +3940,8 @@ and the `define` event's bases in `formal/Cxx/Sema/Lookup.lean`; `Sub` and the r
   [conv.ptr]/3), or the null pointer value. Without an object under construction or destruction in the
   operand's lattice, the record holds the class of the lattice's root at its place (checked; an internal
   error otherwise).
-- **[I]** (still true after S40, which adds constexpr variables and no constexpr function) Constant
+- **[I]** (still true after S40 and S41, which add constexpr variables and constant pointers and references, and
+  no constexpr function) Constant
   evaluation: functions are not `constexpr` in the subset, so a `dynamic_cast` is
   never evaluated in a constant expression: in a namespace-scope initializer the run-time cast makes it
   dynamic initialization (`constInit` knows no `.dynCast`), as `B* p = &d;` is (the gap of S21's [I] on `B* S::p = &S::s;` below),
@@ -3917,7 +4010,7 @@ and the `define` event's bases in `formal/Cxx/Sema/Lookup.lean`; `Sub` and the r
   them apart is not in the reference yet, so the program stops ("the implementation's <typeinfo>, added to
   the translation unit ..."); no test can show it, GCC rejecting every such program (catalogue
   `global-std-predeclared`).
-- **[I]** (S33; still true after S40) Constant evaluation: a reference cast is never evaluated in a constant
+- **[I]** (S33; still true after S40 and S41) Constant evaluation: a reference cast is never evaluated in a constant
   expression in the subset (no function is constexpr), so a cast that would throw, not a core constant expression
   ([expr.const.core]/2), never arises in one.
 - **[D]** (S34, replacing S33's [I] "`typeid` stops in the parser") `typeid ( type-id )` and `typeid (
@@ -3989,12 +4082,34 @@ and the `define` event's bases in `formal/Cxx/Sema/Lookup.lean`; `Sub` and the r
   at class scope ([class.union.anon]/2, `ill-anon-class-static.cpp`); a declaration directly contained in a
   linkage-specification ([dcl.link]/8: `extern "C" static int f();`); `static int main` ([basic.start.main]/3: "A
   program that ... declares main to be ... static ... is ill-formed", only the global one, `stc-fn-main-namespace.cpp`).
-- **[I]** (S36) The order of the decl-specifiers ([dcl.spec.general]/1 allows any): `static` is taken among the
-  leading keywords that are `const`, simple-type-specifiers or the other storage-class-specifiers and `typedef`
-  (`staticScan`: `static int`, `int static`, `static const int`, `const static int`, `unsigned static`, at
-  namespace and block scope, `stc-ns-specifier-order.cpp`, `stc-block-specifier-order.cpp`); after a type name,
-  a qualified name or a class-key it stays where it is and stops (`later-stc-after-type-name.cpp`). In a block
-  this extends S20, which took `static` only first: `int static x;` in a block, which stopped, runs.
+- **[D]** (S36, completed by S41) The order of the decl-specifiers ([dcl.spec.general]/1: a decl-specifier-seq is
+  any sequence of decl-specifiers): `static` is taken among the leading keywords that are `const`,
+  simple-type-specifiers or the other storage-class-specifiers and `typedef` (`staticScan`: `static int`, `int
+  static`, `static const int`, `const static int`, `unsigned static`, at namespace and block scope,
+  `stc-ns-specifier-order.cpp`, `stc-block-specifier-order.cpp`). In a block this extends S20, which took `static`
+  only first: `int static x;` in a block, which stopped, runs. Since S41 `static`, `constexpr` and `inline` after a
+  type name, a qualified name or a class-specifier, enum-specifier or elaborated-type-specifier (S36's and S40's
+  [I]s, which stopped there: `later-stc-after-type-name.cpp`, `later-constexpr-after-type-name.cpp`) are moved first,
+  in their order, with the `typedef` and other storage-class-specifiers among them (`Parse.specsFirst`,
+  `movedSpecifiers`, `movedWith`; C++ `specsFirst`, rotating the tokens), so the declaration is parsed as the one
+  with them written first: every check of S36 and S40 with its message (`S static typedef T;` is `static typedef S
+  T;`, ill-formed by [dcl.stc]/1; `S extern static s;` has two storage-class-specifiers), and the classes and
+  enumerations defined before them keep their tokens, so their events, keys and conflicts (`struct S { int a; }
+  static constexpr s{1};`). A declaration without such a specifier after a type name is unchanged
+  (`specsFirst_shape`, `Formal/SpecOrder.lean`). In a member-declaration, whose `static`, `inline` and `constexpr`
+  were taken only first, they are moved from after any other keyword too (`int static m;`, `const static int k =
+  1;`), and parameters are checked after the move ([dcl.stc]/4, [dcl.constexpr]/1, [dcl.inline]/1). A class or an
+  enumeration defined after `static`, `inline` and `constexpr` in any order with `const` in a member-declaration
+  (`memberDefSpecs`, `memberDefChecks`) is a nested class or member enumeration whose member-declarators are static
+  data members (or member functions) with those specifiers: not with `typedef` ([dcl.stc]/1, [dcl.constexpr]/1,
+  [dcl.inline]/1), not without a member-declarator (an anonymous union's [class.union.anon]/2), at most one of each
+  ([dcl.spec.general]/2); an unnamed one is an unnamed member, numbered so in `type_info` names (`N2O5Ut_E`;
+  [dcl.typedef]/4 does not apply). `inline` (and `constexpr`, a stop as for a function) on the declaration directly
+  contained in a linkage-specification is taken as elsewhere ([dcl.link]/8: it is treated as if `extern`, which does
+  not change `inline`'s meaning, [dcl.inline]/2; [dcl.inline]/4 and S36's C language linkage rules apply to it);
+  [I] a variable declaration so contained stops ("a variable declaration directly contained in a
+  linkage-specification", `extern` variables being outside the subset; before S41 it was called ill-formed,
+  "expected '('").
 - **[I]** (S36) Linkage of a function's redeclarations ([dcl.stc]/6: "All declarations for a given entity shall give
   its name the same linkage", its note: "The linkage given by some declarations is affected by previous
   declarations", and its example). [basic.link]/3 gives internal linkage to "the name of an entity that belongs to
