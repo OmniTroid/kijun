@@ -920,12 +920,12 @@ def catalogue : List Entry := [
     switch := none
     clang := .lacks probed, gcc := .has probed, msvc := .unknown },
   { id := "duplicate-storage-class-specifier", kind := .extension, rules := ["[dcl.stc]/1"]
-    standard := "At most one storage-class-specifier shall appear in a decl-specifier-seq, except that `thread_local` may appear with `static` or `extern`: `static static int x;` is ill-formed."
+    standard := "At most one storage-class-specifier shall appear in a decl-specifier-seq, except that `thread_local` may appear with `static` or `extern`: `static static int x;` is ill-formed, and so is `S static static s;` at namespace (probe 3) and block scope (probe 4)."
     behavior := "Clang accepts a repeated `static` with a warning (-Wduplicate-decl-specifier), at namespace scope and on a static anonymous union of a block; GCC rejects it."
     switch := none
     clang := .has probed, gcc := .lacks probed, msvc := .unknown },
   { id := "storage-class-without-declarator", kind := .extension, rules := ["[dcl.stc]/1", "[dcl.stc]/4"]
-    standard := "If a storage-class-specifier appears in a decl-specifier-seq, the init-declarator-list shall not be empty, except for an anonymous union declared in a namespace scope, and `static` applies only to variables, functions, structured bindings and anonymous unions: `static struct S {};`, `static enum E { e };` and `static union U { int a; };` are ill-formed, at namespace and at block scope."
+    standard := "If a storage-class-specifier appears in a decl-specifier-seq, the init-declarator-list shall not be empty, except for an anonymous union declared in a namespace scope, and `static` applies only to variables, functions, structured bindings and anonymous unions: `static struct S {};`, `static enum E { e };` and `static union U { int a; };` are ill-formed (in a member-declaration too, before or after the class-specifier, probes 6 and 7), at namespace and at block scope."
     behavior := "Clang accepts them with a warning that `static` is not permitted on a declaration of a type; GCC rejects them."
     switch := none
     clang := .has probed, gcc := .lacks probed, msvc := .unknown },
@@ -965,7 +965,7 @@ def catalogue : List Entry := [
     switch := none
     clang := .has probed, gcc := .has probed, msvc := .unknown },
   { id := "duplicate-constexpr-specifier", kind := .extension, rules := ["[dcl.spec.general]/2"]
-    standard := "At most one of constexpr, consteval and constinit appears in a decl-specifier-seq: `constexpr constexpr int x = 1;` (probe 1) and the member-declaration `static constexpr constexpr int n = 1;` (probe 2) are ill-formed."
+    standard := "At most one of constexpr, consteval and constinit appears in a decl-specifier-seq: `constexpr constexpr int x = 1;` (probe 1), the member-declaration `static constexpr constexpr int n = 1;` (probe 2) and `constexpr S constexpr s{1};`, one before and one after a type name (probe 3), are ill-formed."
     behavior := "Clang accepts them with a warning (-Wduplicate-decl-specifier); GCC rejects them."
     switch := none
     clang := .has probed, gcc := .lacks probed, msvc := .unknown },
@@ -975,7 +975,7 @@ def catalogue : List Entry := [
     switch := none
     clang := .has probed, gcc := .lacks probed, msvc := .unknown },
   { id := "inline-after-definition", kind := .extension, rules := ["[dcl.inline]/4"]
-    standard := "If a definition of a function is reachable at the point of its first declaration as inline, the program is ill-formed: `int g() { return 4; } inline int g();`."
+    standard := "If a definition of a function is reachable at the point of its first declaration as inline, the program is ill-formed: `int g() { return 4; } inline int g();`, and `extern \"C\" inline int f();` after `extern \"C\" int f() { return 1; }` (probe 2)."
     behavior := "GCC accepts it without a diagnostic; Clang rejects it."
     switch := none
     clang := .lacks probed, gcc := .has probed, msvc := .unknown },
@@ -1027,6 +1027,11 @@ def catalogue : List Entry := [
   { id := "constexpr-reference-class-temporary", kind := .missing, rules := ["[expr.const.init]/8", "[expr.const.init]/9"]
     standard := "A temporary object of const-qualified literal type whose lifetime is extended to that of a variable usable in constant expressions is potentially usable in constant expressions: the members of the class temporary a constexpr reference (probe 1) or a reference initialized by a constant expression (probe 2) binds to are read in constant expressions."
     behavior := "GCC 16 rejects the reads: the value of the temporary is not usable in a constant expression (it accepts a temporary of scalar type); Clang accepts them."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "c-linkage-inline-namespace-definition", kind := .nonconforming, rules := ["[dcl.link]/7", "[dcl.inline]/2", "[basic.def.odr]/13"]
+    standard := "Two declarations of a function with C language linkage with the same name in different namespaces declare one function, so `namespace N { extern \"C\" inline int m() { return 6; } }` defines the inline function that `extern \"C\" int m();` declares at global scope, and a call through that declaration calls it."
+    behavior := "GCC 16 does not emit the inline definition and the program fails to link (undefined reference to m); Clang runs it."
     switch := none
     clang := .lacks probed, gcc := .has probed, msvc := .unknown }
 ]
