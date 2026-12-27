@@ -689,7 +689,12 @@ linkage in any namespace makes the program ill-formed, which such a function is 
 unnamed or inline namespace does not belong to the global scope, so it is not the main function (a
 program with no other has no `main`, `ill-ns-unnamed-main.cpp`); and [class.union.anon]/2, an anonymous
 union in a namespace with external linkage must be `static`, which one of an unnamed namespace need not
-be: it stops as not in the reference yet (GCC rejects it, Clang accepts).
+be: it stopped as not in the reference yet until S36, and is a namespace-scope anonymous union variable
+since (section 14; catalogue `anonymous-union-unnamed-namespace`, GCC, and
+`anonymous-union-internal-named-namespace` for a named namespace within an unnamed one, Clang and GCC).
+Since S36 a function explicitly declared `static` has internal linkage too ([basic.link]/3), with the same
+effect on [dcl.link]/5 and /7 (catalogue `c-linkage-internal-static`, GCC), and the linkage of a function
+is that of its first declaration (`FunSig.internal`, [dcl.stc]/6; section 14).
 
 **[I]** (S26) A using-declaration introduces no entity: "the unqualified-id in the using-declarator is
 bound to the using-declarator, which is replaced during name lookup with the declarations it names"
@@ -787,7 +792,9 @@ param(function, k)    a parameter of the definition of `function` that no event 
                       constructor or copy or move assignment operator ([class.copy.ctor]/15: "the
                       parameter of the constructor"; [class.copy.assign]/12)
 anon(class)           the anonymous union variable that the anonymous union `class` defines, an
-                      unnamed object ([class.union.anon]/1), one per anonymous union
+                      unnamed object ([class.union.anon]/1), one per anonymous union: of a block,
+                      of a block declared `static`, or (S36) of a namespace scope, the last two
+                      with static storage duration ([basic.stc.static]/1)
 handler(scope)        (S23) the variable of a handler whose exception-declaration has no
                       declarator-id, an unnamed object the exception object initializes
                       ([except.handle]/15), by the event of the block scope the handler introduces
@@ -1769,6 +1776,17 @@ Error = ill-formed(message) | not in the reference yet(message)
     `mudecl-example-11.cpp` and `mudecl-virtual-example.cpp`, which run since S28); `&D::f` for a member
     function a using-declarator names stops with the other pointers to member functions ("a pointer to
     member function", `later-mudecl-fn-member-pointer.cpp`);
+  - (since S36, when `static` at namespace scope, anonymous unions of namespaces and static ones of blocks
+    came into the subset) `static` after a type name or a class-key in a decl-specifier-seq (`S static s;`,
+    `later-stc-after-type-name.cpp`; `static` among the leading keywords is taken, section 14 [I]), and `static`
+    beside the decl-specifiers that stop on their own (`inline`, `thread_local`, `constexpr`:
+    `later-stc-inline.cpp`, `later-stc-thread-local.cpp`), and `extern` on an anonymous union of a block or of
+    a namespace with internal linkage ("'extern'"); from S20 to S36 `static` stopped at namespace scope
+    ("'static'", for variables and functions too) and after another decl-specifier in a block, an anonymous
+    union of an unnamed namespace stopped ("an anonymous union at the scope of a namespace with internal
+    linkage"), and so did `static union { ... };` in a block, a static parameter, a static function
+    declaration in a block ("a declaration of a function in this form"), `static` on a member defined outside
+    its class and a static anonymous union in a class, which are ill-formed now;
   - (since S35, when using-enum-declarations came into the subset) a using-enum-declarator that is a
     simple-template-id ("a using-enum-declarator that is a simple-template-id", `later-enum-udecl-template.cpp`, which
     stops earlier at the template declaration) or a splice-type-specifier ("... a splice-type-specifier"), and an
@@ -2135,8 +2153,10 @@ and the tournament in `formal/Cxx/Sema/Overload.lean`, section 7):
   namespace is the library's, which the subset does not have, and a program that adds declarations to
   it has undefined behaviour ([namespace.std]/1).
 - **[I]** (S24) An anonymous union at the scope of a named namespace, which has external linkage
-  ([basic.link]/4), must be `static` ([class.union.anon]/2), as at global scope; `static` at namespace
-  scope is not in the reference yet, so every such program is ill-formed or stops.
+  ([basic.link]/4), must be `static` ([class.union.anon]/2), as at global scope: without it ill-formed
+  (`ill-anon-union-named-namespace.cpp`); since S36 a `static` one is a namespace-scope anonymous union
+  variable (section 14), and a named namespace within an unnamed one has internal linkage, so its anonymous
+  union need not be `static`.
 - **[D]** (S25) Both parsers parse unnamed- and inline namespace-definitions (`inline namespace N`,
   `inline namespace { }`), `inline` in an enclosing-namespace-specifier (`namespace A::inline B::C`, /8;
   `inline` before a nested-namespace-definition is ill-formed, the grammar of /1), namespace-alias-
@@ -3195,10 +3215,10 @@ union cases of the initializers in `formal/Cxx/Sema/Elab.lean`; `checkActive`, `
   undefined ([basic.life]/8), as for `E1.m`; and [class.union.general]/5 makes `E1.*E2 = v` create no
   union member, its set S(E) being empty for a form other than `A.B` and `A[B]`, so storing to a
   member that is not active is undefined too, unlike `E1.m = v` (`ub-memptr-anonymous-union-assign.cpp`,
-  `ub-memptr-union-assign.cpp`). In a namespace with external linkage it would need `static` (/2),
-  which the subset does not have.
+  `ub-memptr-union-assign.cpp`). Since S36 also at namespace scope, `static` in a namespace with external
+  linkage (/2), and declared `static` in a block, both with static storage duration (section 14, S36).
 - **[I]** Not accepted yet: a union member of a class type whose copy constructor, copy assignment
-  operator or destructor is not trivial; anonymous unions at namespace scope (`static`).
+  operator or destructor is not trivial. (Anonymous unions at namespace scope were until S36.)
 
 Inheritance (S15 for several base classes, S16 for virtual base classes; `baseSpecifier` and
 `baseClause` in `formal/Cxx/Syntax/Parser.lean`; `LSet`, `LSet.merge`, `lookupSet`, `searchClass`
@@ -3736,6 +3756,117 @@ and the `define` event's bases in `formal/Cxx/Sema/Lookup.lean`; `Sub` and the r
   both reject it), and GCC's acceptance of `sizeof(X())` is the entry `sizeof-function-type`; `sizeof(void(*)(int))`,
   which was called ill-formed ("expected an expression"), stops as not in the reference yet.
   `reinterpret_cast` and `const_cast` stop as before ("this cast is not in the reference yet").
+- **[D]** (S36) Anonymous unions of namespaces ([class.union.anon]/1, /2): `static union { ... };` in every
+  namespace, and `union { ... };` in a namespace with internal linkage ([basic.link]/4: an unnamed namespace and
+  every namespace within one, `State.internalNs`), are a namespace-scope anonymous union variable, the parser's
+  `anonUnionVar` (shared with the block form; C++ the same name): its members' names bound in the namespace
+  scope by `decl` events of kind non-type, after the checks of the block form ([basic.scope.scope]/4, /6 by
+  `scopeEntry`, `anonConflictMessage` for a class or enumeration of the name, `notTypedef`, recorded in
+  `anonMembers` for later classes of the name), then `.classD` and `.vars [v]` (`VarDecl.anon`). The events are
+  those of a block's anonymous union, so no new event, read or schema field; a program without these
+  constructs has the log it had. Semantic analysis (`elabAnon`, shared with the block form; C++ `anonVar`):
+  the variable of the key `anon(cls)` (section 3), each member bound by its event to it with static storage
+  duration (`Env.bindAnon`), its default-initialization ([class.base.init]/9: a member with a default member
+  initializer, `dmiInits`) a global of the program (`TGlobal`) in the order of the definitions. So `N::a`
+  ([namespace.qual]/1), unqualified lookup through using-directives ([basic.lookup.unqual]/2, the unnamed
+  namespace's own included), using-declarators naming a member ([namespace.udecl]/1), `sizeof` and `typeid` of a
+  member, its address as an address constant, a bit-field or const member, and the active member
+  ([class.union.general]/5, [basic.life]/8: `ub-anon-ns-unnamed-inactive.cpp`) are what they are for a block's,
+  and the conflicts with a variable, function, enumerator, class, a member of another anonymous union, in either
+  order and across the extensions of a namespace, are the block form's (`ill-anon-ns-unnamed-*.cpp`). The
+  machine needed no change: the variable gets its allocation per program like the other globals.
+  `Formal/Entities.lean`: `anonUnionVar_spec`, `elabAnon_spec`, `bindAnon_vars`, `foldl_bindAnon`.
+- **[D]** (S36) Static anonymous unions of blocks ([class.union.anon]/2: "shall not use a storage-class-specifier
+  that is not permitted in the declaration of a block variable", which `static` is): the block form with
+  `VarDecl.static`, analyzed as a block variable declared static (S20): a global with `block` set, zero- or
+  constant-initialized at the program's start and dynamically initialized the first time control passes through
+  its declaration (`TStmt.staticInit`, [stmt.dcl]/3), kept across calls and recursive calls, re-entry during its
+  initialization undefined (`ub-anon-block-static-recursive-init.cpp`), in a function called during a global's
+  dynamic initialization destroyed after that global (S20's order). Its members bound with static storage
+  duration, so a local class's member functions may use them ([basic.def.odr]/10 concerns automatic variables).
+- **[I]** (S36) [dcl.stc]/1: "the init-declarator-list ... shall not be empty (except for an anonymous union
+  declared in a namespace scope)" excludes `static union { ... };` in a block, which [class.union.anon]/2
+  expressly permits ("Anonymous unions declared at block scope shall not use a storage-class-specifier that is
+  not permitted in the declaration of a block variable"). The more specific rule is applied: a block's
+  anonymous union may be `static`, as Clang and GCC accept. Candidate Core issue (the exception of [dcl.stc]/1
+  should say "or a block scope"). `extern` on one, which the same sentence would permit, stays outside the
+  subset with the rest of `extern` (it would declare an unnamed variable of an enclosing namespace that no
+  definition can supply); at namespace scope with external linkage it is ill-formed by /2
+  (`ill-anon-ns-extern.cpp`: "must be static, not extern").
+- **[D]** (S36) `static` at namespace scope ([dcl.stc]/4; [basic.link]/3): taken by both parsers among the leading
+  decl-specifiers (`takeStatic`, `staticChecks`; C++ `staticAt`, `takeStaticDecl`, which moves the token to the
+  front instead of removing it) in `topLevel` and in a block's `simple`, then the declaration parsed as without it
+  and recorded as declared static: `VarDecl.static` (unobserved at namespace scope: a variable is a global as
+  before, its internal linkage visible to no rule of the subset), `FunDef.static` (C++ `isStatic`), and for a
+  class-specifier or enum-specifier its init-declarators. Ill-formed, each with its rule in the message: a second
+  storage-class-specifier other than `thread_local` and `typedef` beside it ([dcl.stc]/1, `ill-stc-static-extern.cpp`,
+  `ill-stc-typedef.cpp`; catalogue `duplicate-storage-class-specifier`, Clang, for `static static`); a declaration
+  without init-declarators that is not an anonymous union (/1, /4: `static struct S {};`, `static enum E { e };`,
+  `static union U { ... };`, `static struct S;`, at namespace and block scope; catalogue
+  `storage-class-without-declarator`, Clang); `static` before `using`, `namespace` or `;` (/4); a static function
+  declaration in a block (/4, `ill-stc-block-function.cpp`) and a static parameter (/4, `ill-stc-parameter.cpp`); a
+  member declared outside its class ([class.static.general]/2: a static data member's, a member function's and a
+  constructor's definition, `ill-stc-member-*.cpp`, `ill-stc-constructor-definition.cpp`); a static anonymous union
+  at class scope ([class.union.anon]/2, `ill-anon-class-static.cpp`); a declaration directly contained in a
+  linkage-specification ([dcl.link]/8: `extern "C" static int f();`); `static int main` ([basic.start.main]/3: "A
+  program that ... declares main to be ... static ... is ill-formed", only the global one, `stc-fn-main-namespace.cpp`).
+- **[I]** (S36) The order of the decl-specifiers ([dcl.spec.general]/1 allows any): `static` is taken among the
+  leading keywords that are `const`, simple-type-specifiers or the other storage-class-specifiers and `typedef`
+  (`staticScan`: `static int`, `int static`, `static const int`, `const static int`, `unsigned static`, at
+  namespace and block scope, `stc-ns-specifier-order.cpp`, `stc-block-specifier-order.cpp`); after a type name,
+  a qualified name or a class-key it stays where it is and stops (`later-stc-after-type-name.cpp`). In a block
+  this extends S20, which took `static` only first: `int static x;` in a block, which stopped, runs.
+- **[I]** (S36) Linkage of a function's redeclarations ([dcl.stc]/6: "All declarations for a given entity shall give
+  its name the same linkage", its note: "The linkage given by some declarations is affected by previous
+  declarations", and its example). [basic.link]/3 gives internal linkage to "the name of an entity that belongs to
+  a namespace scope ... explicitly declared static", which is read per entity at each declaration: a declaration
+  gives the name internal linkage if it or an earlier declaration of the function is explicitly `static`, or the
+  namespace has internal linkage (/4), and external linkage otherwise (/4's last bullet); /4's bullets have no
+  "otherwise as the prior declaration" for functions that are not friends, so the note and the example carry
+  the reading. Semantic analysis records the linkage of the function's first declaration (`FunSig.internal`,
+  a block-scope declaration's included, which since S36 the reference keeps after the function body as the C++
+  implementation did, `Env.after`), keeps it in every redeclaration (`FunSig.redeclared`), and calls a `static`
+  declaration after one that gave external linkage ill-formed (`FunSig.linkageOk`: "'g' is declared static after a
+  declaration that gives its name external linkage ([dcl.stc]/6)", after a declaration, a definition, a
+  declaration with C language linkage, a block-scope declaration, and by a qualified name, `ill-stc-fn-*.cpp`);
+  `static char* f(); char* f() { }` keeps internal linkage (`stc-fn-dcl-stc-6.cpp`; the example's lines on
+  variables need `extern`). Overloads are distinct entities, each with its linkage (`stc-fn-overloads.cpp`).
+  `Formal/Entities.lean`: `redeclared_internal`, `linkageOk_static`, `linkageOk_not_static`.
+- **[I]** (S36) [dcl.link]/5 with `static`: "the specified language linkage applies ... to all functions and
+  variables whose names have external linkage", so a function declared `static`, in the linkage-specification
+  (its example's `f4`) or before it (`static int f(); extern "C" int f() { }`, `stc-fn-c-linkage-braces-later.cpp`),
+  gets no C language linkage (`cLinkageGiven`, as `Env.internalNs` for unnamed namespaces since S25), and by
+  [dcl.link]/7 is not one entity with a function with C language linkage of its name in another namespace
+  (catalogue `c-linkage-internal-static`: GCC gives it C language linkage, fails to assemble the first and rejects
+  the second; Clang follows the draft, unlike for an unnamed namespace, `c-linkage-internal`). `Formal/Entities.lean`:
+  `cLinkageGiven_internal`, `cLinkageGiven_static`, `cLinkageGiven_external`.
+- **[I]** (S36) The initialization and destruction of an anonymous union variable with static storage duration
+  ([basic.stc.static]/1: of a namespace scope, or "first declared with the static ... keyword"): zero-initialized
+  ([basic.start.static]/2), which initializes its first member ([dcl.init.general]/5) and so, as for every union
+  of the subset (section on unions), makes it active (`anonymous-union-unnamed-namespace.4.sem.cpp`, `ub-anon-ns-unnamed-zero-second.cpp`);
+  constant-initialized when its default member initializer is a constant expression ([expr.const.init]/5: "if
+  either it has an initializer or its type is const-default-constructible", which a union is with exactly one
+  variant member with a default member initializer, [dcl.init.general]/7, its initialization's full-expression a
+  constant expression; `anon-block-static-dmi.cpp`), else dynamically initialized, in the order of the definitions
+  at namespace scope ([basic.start.dynamic]/3: `anon-ns-static-class-member.cpp`, a member of class type whose
+  constructor reads a global initialized before it) and at the first pass in a block. A non-trivial initialization is
+  reachable (a default member initializer that is not a constant expression, a member of class type initialized
+  by a constructor); a non-trivial destruction is not, since a union member of a class whose destructor is not
+  trivial is not in the subset, so [basic.start.term] has nothing to observe; the variable is destroyed with the
+  globals all the same. A member of class type with a non-trivial default constructor and no default member
+  initializer makes no default constructor deleted in this draft ([class.default.ctor]/2 after P3074R7; trivial
+  by /3), and default-initialization initializes no member: catalogue `union-variant-member-default-constructor`,
+  Clang and GCC reject, named unions too.
+- **[D]** (S36) Bugs found and fixed: a member of an anonymous union declared after a using-declarator of the scope
+  naming a declaration of its name was accepted, in a block since S13 and S26 and at namespace scope with S36
+  (`using M::a; union { int a; };`): [namespace.udecl]/10, the member corresponding to every declaration of its name
+  ([basic.scope.scope]/4) and being a new entity, so any declaration a using-declarator names conflicts with it
+  (`anonUnionVar`; the other order was diagnosed; catalogue `using-declarator-anonymous-union-member`, Clang). And
+  the reference forgot the block-scope declarations of a function after the function body (`Env.after` dropped
+  `funs`), which the C++ implementation kept; S36 makes it observable (a later `static` definition after a
+  block-scope declaration, `ill-stc-fn-after-block-declaration.cpp`, which the reference accepted). Found and
+  catalogued, not ours: GCC binds the names of a namespace's anonymous union members as if in the enclosing
+  namespace (`anonymous-union-member-enclosing-name`).
 - **[D]** (S35) Using-enum-declarations ([enum.udecl]) at namespace, block and class scope ([dcl.pre]/1: a
   block-declaration; [class.mem.general]/1: a member-declaration), in both parsers (`Parse.usingEnumDeclaration`,
   `memberUsingEnumDeclaration`, `usingEnumDeclarator`; C++ the same names), replacing S26's three stops: the

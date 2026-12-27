@@ -133,6 +133,11 @@ section numbers below refer to it.
   by the scope rather than by the enumeration because the enumeration scope is what the enumerators' events name,
   and `enumScopeOf` gives it as for `using E::a;`. The generator needed no change: a read alternative may match on
   a subset of an event's fields. Programs without a using-enum-declaration print the same log.
+- S36 adds nothing to the log, the reads or the schema: an anonymous union of a namespace binds its members'
+  names by the `decl` events a block's does, its variable is the table's `anon(cls)`, and `static` is recorded on
+  the syntax tree's declarations (`VarDecl.static`, `FunDef.static`) and a function's linkage in semantic
+  analysis's signature (`FunSig.internal`), since no lookup depends on linkage in one translation unit. Programs
+  without these constructs print the same log.
 - A field of type `T?~` is an optional printed only when present (S24), as `T*~` is a list printed only
   when not empty: `Fun.free`'s namespace, `ns:NsId?~`, so that the printed table of functions of a
   program without a namespace-definition stays as it was. In C++ the test is the ID's `NONE`, or the
@@ -810,7 +815,12 @@ Where the work actually stands, and what was deliberately done out of order:
   using-enum-declarations at namespace, block and class scope: the enumeration designated by type-only lookup, then
   a using-declarator `E::a` for each enumerator, read from the log in the order of the enumerator-list by a new
   read, so their events, lookups, conflicts, /8 and access are S26's and S27's, no event kind and no entity new
-  ([enum.udecl]; S35), and so
+  ([enum.udecl]; S35), and anonymous unions of namespaces, `static` ones in every namespace and the others in
+  namespaces with internal linkage, and `static` ones of blocks: variables with static storage duration keyed by
+  their union, their members bound in the namespace or block scope by the events of the block form, initialized
+  with the other globals or at the first pass through the declaration, and `static` at namespace scope: variables
+  and functions with internal linkage, the linkage of a function its first declaration's ([dcl.stc]/6), a `static`
+  function given no C language linkage ([dcl.link]/5), no event, read or schema field new (S36), and so
   is overloading of functions, member functions,
   constructors and assignment operators (S3, S4); templates are not.
 - Step 1 is built for what the subset uses (S6):
