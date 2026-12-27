@@ -1025,8 +1025,8 @@ def catalogue : List Entry := [
     switch := none
     clang := .lacks probed, gcc := .has probed, msvc := .unknown },
   { id := "constexpr-value-initialization-dmi", kind := .missing, rules := ["[dcl.constexpr]/6", "[dcl.init.general]/9"]
-    standard := "Value-initialization of an aggregate with a default member initializer by `S()` or `S{}` is a constant expression: `constexpr S s = S();` and `constexpr S t = S{};` are well-formed."
-    behavior := "GCC 16 rejects them, calling the variable incompletely initialized; Clang accepts them."
+    standard := "Value-initialization of an aggregate with a default member initializer by `S()` or `S{}` is a constant expression: `constexpr S s = S();` and `constexpr S t = S{};` are well-formed (probe 1), and so is `S().v` read in a static_assert, a class temporary created within the evaluation (probe 2, S48)."
+    behavior := "GCC 16 rejects them, calling the variable incompletely initialized, and the static_assert's condition non-constant; Clang accepts them."
     switch := none
     clang := .lacks probed, gcc := .has probed, msvc := .unknown },
   { id := "unevaluated-string-numeric-escape", kind := .extension, rules := ["[lex.string.uneval]/2", "[dcl.pre]/12"]
