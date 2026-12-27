@@ -1034,6 +1034,23 @@ structure FunSig where
   cLinkage : Bool := false
   /-- The events of its declarations ([basic.scope.pdecl]/1), which name lookup finds. -/
   ids : List Nat := []
+  /-- Its name has internal linkage ([basic.link]/3, /4): its first declaration is explicitly declared
+  `static` or belongs to a namespace with internal linkage. Every later declaration gives it the same
+  ([dcl.stc]/6; MODEL.md 14 [I]). -/
+  internal : Bool := false
+
+/-- [dcl.link]/5: the language linkage a declaration in a linkage-specification (`inSpec`) gives a
+function: C language linkage only if its name has external linkage (`internal` false). -/
+def cLinkageGiven (inSpec internal : Bool) : Bool := inSpec && !internal
+
+/-- [dcl.stc]/6: a redeclaration declared `static` gives the name internal linkage, so it agrees with the
+earlier declarations only if they gave it internal linkage. -/
+def FunSig.linkageOk (old : FunSig) (static : Bool) : Bool := !static || old.internal
+
+/-- A redeclaration of the function (definition, default arguments, the events of its declarations): its
+other properties, its linkage among them, are the first declaration's ([dcl.stc]/6, its note). -/
+def FunSig.redeclared (old : FunSig) (defined : Bool) (defaults : List (Option TExpr)) (ids : List Nat) : FunSig :=
+  { old with defined := defined, defaults := defaults, ids := ids }
 
 structure Env where
   target : Target := {}
@@ -1201,6 +1218,14 @@ def Env.bind (env : Env) (id : Option Nat) (v : VarInfo) : Env :=
   | none => env
 
 def Env.bindAll (env : Env) (ids : List Nat) (v : VarInfo) : Env := ids.foldl (fun env i => env.bind (some i) v) env
+
+/-- [class.union.anon]/1: the members of the anonymous union `u` named as variables, each bound by the
+event that declares its name (`ids`, in the order of the members) to the anonymous union variable `id`,
+with static storage duration if `global`. -/
+def Env.bindAnon (env : Env) (u : ClassInfo) (ids : List Nat) (id : VarId) (global : Bool) : Env :=
+  (u.members.zipIdx.zip ids).foldl (fun env ((um, j), i) =>
+    env.bind (some i) { var := some id, const := um.const, ty := um.ty, global := global, level := env.level,
+                        bit := um.width, anonOf := some (u.id, j) }) env
 
 /-- The entity of the declaration with event `i`, if it declares one semantic analysis binds names
 to: a variable, a parameter, an enumerator, an enumeration's name, or a member that is not a type. -/
@@ -1865,7 +1890,7 @@ def Env.after (outer inner : Env) : Env :=
   { outer with vars := inner.vars, nextTemp := inner.nextTemp, classes := inner.classes, enums := inner.enums,
                methods := inner.methods, defined := inner.defined, staticsDefined := inner.staticsDefined,
                fns := inner.fns, decls := inner.decls, point := inner.point, staticGlobals := inner.staticGlobals,
-               nothrowFns := inner.nothrowFns, implClasses := inner.implClasses }
+               nothrowFns := inner.nothrowFns, implClasses := inner.implClasses, funs := inner.funs }
 
 /-- Whether a type is complete here ([basic.types.general]/4, [class.mem.general]/11): a class or
 an enumeration is complete once its completion precedes the point (`Env.cls?`, `Env.enum?`). -/
@@ -5488,20 +5513,33 @@ def Env.classify (env : Env) (g : TGlobal) : Except Err TGlobal := do
     for (_, e) in g.inits do env.constImpl e
   pure g
 
+/-- [class.union.anon]/1: the anonymous union variable `d` declares, its members named as variables, bound
+to it by the events that declare their names, and its default-initialization ([class.base.init]/9): with
+static storage duration (`global`) when it belongs to a namespace scope or is declared `static` in a block
+([basic.stc.static]/1), and then zero-initialized first ([basic.start.static]/2). -/
+def elabAnon (env : Env) (d : VarDecl) (global : Bool) : Except Err (Env × VarId × List (List Nat × TExpr)) := do
+  let some u := (match d.ty with | .classT uid => env.cls? uid | _ => none) | err env "internal: an anonymous union"
+  -- the unnamed object the anonymous union defines, a variable whose key is its union's
+  let (env, id) := env.declareVar (.anon u.id)
+  -- the parser has checked that they do not conflict with the scope's declarations
+  let env := env.bindAnon u d.anonIds id global
+  let inits ← dmiInits env 1000 d.ty []
+  pure (env, id, inits)
+
 def elabVars (env : Env) (line : Nat) : List VarDecl → List TStmt → Except Err (Env × List TStmt)
   | [], acc => .ok (env, acc.reverse)
   | d :: ds, acc => do
     if d.anon then
       -- [class.union.anon]/1: an anonymous union variable, its members named as variables;
       -- default-initialized ([class.base.init]/9)
-      let some u := (match d.ty with | .classT uid => env.cls? uid | _ => none) | err env "internal: an anonymous union"
-      -- the unnamed object the anonymous union defines, a variable whose key is its union's
-      let (env, id) := env.declareVar (.anon u.id)
-      -- the parser has checked that they do not conflict with the scope's declarations
-      let env := ((u.members.zipIdx.zip d.anonIds).foldl (fun env ((um, j), i) =>
-        env.bind (some i) { var := some id, const := um.const, ty := um.ty, global := false, level := env.level,
-                            bit := um.width, anonOf := some (u.id, j) }) env)
-      let inits ← dmiInits env 1000 d.ty []
+      let (env, id, inits) ← elabAnon env d d.static
+      if d.static then
+        -- [class.union.anon]/2: declared static, an object of the program, zero- or constant-initialized at
+        -- its start and dynamically initialized the first time control passes through its declaration
+        -- ([stmt.dcl]/3), as a block variable declared static
+        let g : TGlobal ← env.classify ({ id := .var id, ty := d.ty, inits := inits, line := line, block := true } : TGlobal)
+        elabVars { env with staticGlobals := g :: env.staticGlobals } line ds (.staticInit line (.var id) :: acc)
+      else
       elabVars env line ds (.decl line (.var id) d.ty false inits :: acc)
     else
     -- [basic.link]/7: a variable of block scope has no linkage; its key is its declaration
@@ -7110,7 +7148,8 @@ def elabStmt (fuel : Nat) (env : Env) : Stmt → Except Err (Env × TStmt)
         else pure ({ env with funs := (n, { old with ids := id :: old.ids }) :: env.funs.filter fun (_, s) => s.fn != fid }, .nop)
       | none =>
         pure ({ env with funs := (n, { ret := ret, params := pts, defined := false, fn := fid,
-                                       defaults := pts.map fun _ => none, ids := [id] }) :: env.funs }, .nop)
+                                       defaults := pts.map fun _ => none, ids := [id],
+                                       internal := env.internalNs 1000 ns }) :: env.funs }, .nop)
     | .seq ss => do
       let (env, ts) ← elabBlock fuel env ss []
       pure (env, .group ts)
@@ -7483,6 +7522,13 @@ def elabDecl1 (env : Env) (prog : Program) : TopDecl → Except Err (Env × Prog
           let (env, gs) ← staticDef env d cls line
           go env { prog with globals := (← gs.mapM env.classify) ++ prog.globals } ds
         | none =>
+        if d.anon then do
+          -- [class.union.anon]/1, /2: a namespace-scope anonymous union variable, with static storage
+          -- duration ([basic.stc.static]/1): a global of the program, initialized in the order of the
+          -- definitions with the others ([basic.start.static]/2, [basic.start.dynamic]/3)
+          let (env, id, inits) ← elabAnon env d true
+          go env { prog with globals := (← env.classify ({ id := .var id, ty := d.ty, inits := inits, line := line } : TGlobal)) :: prog.globals } ds
+        else
         -- [basic.scope.scope]/4, /6: a variable and a function of namespace scope with one name
         -- correspond and denote different entities
         if env.foundFunction d.prior then return ← err env s!"'{d.name}' redeclared as a variable"
@@ -7542,11 +7588,17 @@ def elabDecl1 (env : Env) (prog : Program) : TopDecl → Except Err (Env × Prog
             let env ← elabMethod 100000 env cls md (f.body.getD [])
             pure (env, prog)
     | none => do
-      -- [basic.link]/4: a function of a namespace with internal linkage has internal linkage, so a
-      -- linkage-specification gives it no language linkage ([dcl.link]/5: only to functions and
-      -- variables whose names have external linkage), and [dcl.link]/7 makes it one entity with no
-      -- other declaration
-      let f := if f.cLinkage && env.internalNs 1000 f.ns then { f with cLinkage := false } else f
+      -- [basic.start.main]/3: a program that declares main static is ill-formed
+      if f.static && f.name == "main" && f.ns.isNone then
+        return ← err env "'main' is declared static ([basic.start.main]/3)"
+      -- [basic.link]/4: a function of a namespace with internal linkage has internal linkage, and so has
+      -- one explicitly declared static (/3), in this declaration or an earlier one of the function
+      -- ([dcl.stc]/6, its note and example; MODEL.md 14 [I]); so a linkage-specification gives it no
+      -- language linkage ([dcl.link]/5: only to functions and variables whose names have external
+      -- linkage), and [dcl.link]/7 makes it one entity with no other declaration
+      let staticBefore := env.funs.any fun (_, sg) =>
+        sg.internal && (env.fns.get? sg.fn).any (·.same (.free f.name (f.params.map (·.ty)) false f.ns))
+      let f := { f with cLinkage := cLinkageGiven f.cLinkage (env.internalNs 1000 f.ns || f.static || staticBefore) }
       -- [basic.start.main]/3: a program that declares an entity named main with C language linkage, in
       -- any namespace, is ill-formed (and the main function is declared with no linkage-specification
       -- other than "C++")
@@ -7625,6 +7677,10 @@ def elabDecl1 (env : Env) (prog : Program) : TopDecl → Except Err (Env × Prog
           else if old.params != ps then err env s!"'{f.name}' with C language linkage is redeclared with another type"
           -- [dcl.link]/6: the declarations of a function do not give it different language linkages
           else if f.cLinkage && !old.cLinkage then err env s!"'{f.name}' is redeclared with C language linkage"
+          -- [dcl.stc]/6: a declaration with static gives the name internal linkage, which an earlier
+          -- declaration did not
+          else if !old.linkageOk f.static then
+            err env s!"'{f.name}' is declared static after a declaration that gives its name external linkage ([dcl.stc]/6)"
           else if old.defined && (f.body.isSome || modelled) then err env s!"redefinition of '{f.name}'"   -- [basic.def.odr]/2
           else do
             -- [dcl.fct.default]/4: later declarations add default arguments, and none is supplied
@@ -7632,7 +7688,7 @@ def elabDecl1 (env : Env) (prog : Program) : TopDecl → Except Err (Env × Prog
             let merged ← (old.defaults.zip ds).mapM fun (a, b) => match a, b with
               | some _, some _ => err env s!"a default argument of '{f.name}' is supplied again"
               | a, b => pure (a <|> b)
-            let sig := { old with defined := old.defined || f.body.isSome || modelled, defaults := merged, ids := f.id.toList ++ old.ids }
+            let sig := old.redeclared (old.defined || f.body.isSome || modelled) merged (f.id.toList ++ old.ids)
             pure { env with funs := (f.name, sig) :: env.funs.filter fun (_, s) => s.fn != fid }
         | none =>
           if !others.isEmpty && (f.cLinkage || others.any (·.2.cLinkage)) then
@@ -7641,7 +7697,8 @@ def elabDecl1 (env : Env) (prog : Program) : TopDecl → Except Err (Env × Prog
             err env "overloading 'main' is not in the reference yet"
           else
             pure { env with funs := (f.name, { ret := f.ret, params := ps, defined := f.body.isSome || modelled,
-                                               fn := fid, defaults := ds, cLinkage := f.cLinkage, ids := f.id.toList }) :: env.funs }
+                                               fn := fid, defaults := ds, cLinkage := f.cLinkage, ids := f.id.toList,
+                                               internal := f.static || env.internalNs 1000 f.ns }) :: env.funs }
       -- [dcl.fct.default]/4: in a declaration, each parameter after one with a default argument has
       -- one, supplied by it or an earlier declaration
       let sig := ((env.funs.find? fun (_, s) => s.fn == fid).map (·.2)).getD

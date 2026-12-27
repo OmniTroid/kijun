@@ -306,8 +306,10 @@ struct VarDecl {
   // members' names, in `ids`.
   u32 id = 0xffffffffu, prior = 0xffffffffu;
   u32 anonFrom = 0, anonN = 0;
-  // A block variable declared `static`: static storage duration ([basic.stc.static]/1), dynamically
-  // initialized the first time control passes through its declaration ([stmt.dcl]/3).
+  // Declared `static` ([dcl.stc]/4). A block variable so declared, an anonymous union variable of a
+  // block included ([class.union.anon]/2), has static storage duration ([basic.stc.static]/1) and is
+  // dynamically initialized the first time control passes through its declaration ([stmt.dcl]/3); one of
+  // namespace scope has internal linkage ([basic.link]/3), which nothing in the subset observes.
   bool isStatic = false;
 };
 // mem-initializer, [class.base.init]/1: the mem-initializer-id, and its expression-list
@@ -383,6 +385,9 @@ struct FunDef {
   // Its declarator-id is a qualified-id that nominates that namespace ([dcl.meaning.general]/3): it
   // redeclares a function declared there, and binds no name.
   bool qualified = false;
+  // Declared `static` at namespace scope ([dcl.stc]/4): its name has internal linkage ([basic.link]/3),
+  // as every declaration of the function gives it ([dcl.stc]/6).
+  bool isStatic = false;
 };
 
 // A using-declarator at namespace or block scope ([namespace.udecl]): its terminal name, the events

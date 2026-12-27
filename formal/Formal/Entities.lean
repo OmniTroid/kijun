@@ -49,6 +49,18 @@ enumerations, `Classes` and `Enums` in `Events.lean`), once for all of them:
   `memberUsingEnumDeclaration_tables`: a using-enum-declaration commits using-declarator events only, of the
   innermost scope or of its class with its access, one using-declarator for each enumerator, and adds no entry
   to any table ([enum.udecl]/2; `usingDeclarator_state`, `memberUsingDeclarator_state`).
+- (S36) `takeStatic_none`, `takeStatic_some`: without the keyword `static` among a declaration's tokens the
+  parser takes none (the declaration is parsed as before), and otherwise it takes that one token, the others
+  kept in their order; `anonUnionOk_names`, `anonUnionVar_spec`: the anonymous union variable the parser
+  declares in a block or a namespace scope has the union's type and `static` as written, and its members'
+  names are bound by the next events of the log, one per member in their order, and nothing else;
+  `bindAnon_vars`, `foldl_bindAnon`, `elabAnon_spec`: semantic analysis gives it the variable of the key
+  `anon(cls)` and binds each member's event to that variable, with static storage duration exactly when it
+  has it ([class.union.anon]/1); `cLinkageGiven_internal`, `cLinkageGiven_static`, `cLinkageGiven_external`:
+  a function whose name has internal linkage, a `static` one among them, gets no C language linkage
+  ([dcl.link]/5), and the others as before; `redeclared_internal`, `linkageOk_static`, `linkageOk_not_static`:
+  a redeclaration keeps the first declaration's linkage, and one declared `static` is accepted only after
+  declarations that gave the name internal linkage ([dcl.stc]/6).
 - (S30) `usingAssigns_from_base`: a using-declarator naming `operator=` adds no function either: each
   assignment operator it names is one of its base class's search for `operator=`, with that operator's
   `FunId` and class; `assignSet_own`: the class's own part of its search is its `assigns`, which the
@@ -835,5 +847,161 @@ theorem memberUsingEnumDeclaration_tables (st : State) (cid : ClassId) (acc : Ac
     st'.namespaces = st.namespaces ∧ st'.classes = st.classes ∧ st'.enums = st.enums := by
   obtain ⟨ext, rfl, -⟩ := memberUsingEnumDeclaration_state st cid acc place ts us st' rest h
   exact ⟨rfl, rfl, rfl⟩
+
+/-! ### `static` at namespace scope, anonymous unions of namespaces and static ones of blocks (S36) -/
+
+/-- Without the keyword `static` among a declaration's tokens `takeStatic` takes none, so the declaration is
+parsed as before S36 (`stat` false, the tokens as they are). -/
+theorem takeStatic_none : ∀ (ts : List Lex.Token), (∀ t ∈ ts, t.tok ≠ .keyword "static") → Parse.takeStatic ts = none
+  | [], _ => by simp [Parse.takeStatic]
+  | t :: rest, h => by
+    have ht := h t (by simp)
+    have ih := takeStatic_none rest (fun x hx => h x (by simp [hx]))
+    rcases t with ⟨tok, l, o⟩
+    cases tok with
+    | keyword k =>
+      have hk : k ≠ "static" := fun e => ht (by simp [e])
+      simp [Parse.takeStatic, ih]
+    | _ => simp [Parse.takeStatic]
+
+/-- `takeStatic` takes exactly one token, the keyword `static`, and keeps the others in their order. -/
+theorem takeStatic_some : ∀ (ts ts' : List Lex.Token), Parse.takeStatic ts = some ts' →
+    ∃ pre t post, ts = pre ++ t :: post ∧ ts' = pre ++ post ∧ t.tok = .keyword "static"
+  | [], _, h => by simp [Parse.takeStatic] at h
+  | t :: rest, ts', h => by
+    rcases t with ⟨tok, l, o⟩
+    cases tok with
+    | keyword k =>
+      by_cases hk : k = "static"
+      · subst hk
+        simp only [Parse.takeStatic, Option.some.injEq] at h
+        exact ⟨[], _, rest, rfl, by simp [h], rfl⟩
+      · simp only [Parse.takeStatic] at h
+        split at h
+        · rcases hr : Parse.takeStatic rest with _ | r
+          · simp [hr] at h
+          · simp only [hr, Option.map_some, Option.some.injEq] at h
+            obtain ⟨pre, t, post, h1, h2, h3⟩ := takeStatic_some rest r hr
+            subst h1 h2 h
+            exact ⟨_ :: pre, t, post, rfl, rfl, h3⟩
+        · simp at h
+    | _ => simp [Parse.takeStatic] at h
+
+/-- The names an anonymous union that the parser accepts binds are those of its members. -/
+theorem anonUnionOk_names (d : ClassDef) (ts : List Lex.Token) (names : List String)
+    (h : Parse.anonUnionOk d ts = .ok names) : names = d.members.map (·.name) := by
+  unfold Parse.anonUnionOk at h
+  simp only [Parse.fail] at h
+  repeat (replace h := ite_ok h)
+  cases h; rfl
+
+/-- (S36) The anonymous union variable the parser declares, in a block or a namespace scope: an anonymous union
+variable of the union's type, `static` as written, whose members' names are bound by the next events of the
+log, one for each member in their order, as non-types, and nothing else ([class.union.anon]/1). -/
+theorem anonUnionVar_spec (st : State) (d : ClassDef) (s : Bool) (ts : List Lex.Token) (v : VarDecl) (st' : State)
+    (h : Parse.anonUnionVar st d s ts = .ok (v, st')) :
+    v.anon = true ∧ v.static = s ∧ v.ty = .classT d.id ∧ v.name = "" ∧
+      v.anonIds = (List.range d.members.length).map (st.len + ·) ∧
+      st'.log = (Parse.declareAll st (d.members.map fun m => (m.name, Lookup.Kind.nonType))).log := by
+  unfold Parse.anonUnionVar at h
+  simp only [bind, Except.bind] at h
+  split at h
+  · cases h
+  rename_i names hn
+  have hnames := anonUnionOk_names d ts names hn
+  subst hnames
+  split at h
+  · cases h
+  simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
+  obtain ⟨rfl, rfl⟩ := h
+  simp [List.map_map, Function.comp_def]
+
+/-- (S36) [dcl.link]/5: a function whose name has internal linkage, explicitly `static` among them, is given no
+C language linkage by a linkage-specification, so by [dcl.link]/7 it is one entity with no declaration of
+another namespace. -/
+theorem cLinkageGiven_internal (inSpec : Bool) : Elab.cLinkageGiven inSpec true = false := by
+  simp [Elab.cLinkageGiven]
+
+theorem cLinkageGiven_static (inSpec ns before : Bool) : Elab.cLinkageGiven inSpec (ns || true || before) = false := by
+  simp [Elab.cLinkageGiven]
+
+/-- Without `static`, before or here, and outside namespaces with internal linkage, the linkage-specification's
+C language linkage is given as before S36. -/
+theorem cLinkageGiven_external (inSpec : Bool) : Elab.cLinkageGiven inSpec false = inSpec := by
+  simp [Elab.cLinkageGiven]
+
+/-- (S36) [dcl.stc]/6: a redeclaration keeps the linkage of the first declaration, and one declared `static`
+is accepted only where that linkage is internal. -/
+theorem redeclared_internal (old : Elab.FunSig) (d : Bool) (ds : List (Option TExpr)) (ids : List Nat) :
+    (old.redeclared d ds ids).internal = old.internal ∧ (old.redeclared d ds ids).cLinkage = old.cLinkage ∧
+      (old.redeclared d ds ids).fn = old.fn := ⟨rfl, rfl, rfl⟩
+
+theorem linkageOk_static (old : Elab.FunSig) (h : old.linkageOk true = true) : old.internal = true := by
+  simpa [Elab.FunSig.linkageOk] using h
+
+theorem linkageOk_not_static (old : Elab.FunSig) : old.linkageOk false = true := by
+  simp [Elab.FunSig.linkageOk]
+
+/-! ### Anonymous union variables of namespaces and static ones of blocks (S36) -/
+
+/-- Binding the members of an anonymous union changes no table of variables. -/
+theorem bindAnon_vars (env : Elab.Env) (u : Elab.ClassInfo) (ids : List Nat) (id : VarId) (g : Bool) :
+    (env.bindAnon u ids id g).vars = env.vars := by
+  unfold Elab.Env.bindAnon
+  generalize u.members.zipIdx.zip ids = l
+  induction l generalizing env with
+  | nil => rfl
+  | cons x xs ih => simp only [List.foldl_cons]; rw [ih]; rfl
+
+/-- The fold of `bindAnon`: every event it reaches, and every one bound so before, is bound to the variable. -/
+theorem foldl_bindAnon (u : Elab.ClassInfo) (id : VarId) (g : Bool) :
+    ∀ (l : List ((Elab.MemberInfo × Nat) × Nat)) (env : Elab.Env) (done : List Nat),
+      (∀ i ∈ done, ∃ v, env.entity i = some v ∧ v.var = some id ∧ v.global = g) →
+      ∀ i ∈ done ++ l.map (·.2), ∃ v,
+        (l.foldl (fun env (x : (Elab.MemberInfo × Nat) × Nat) =>
+          env.bind (some x.2) { var := some id, const := x.1.1.const, ty := x.1.1.ty, global := g, level := env.level,
+                                bit := x.1.1.width, anonOf := some (u.id, x.1.2) }) env).entity i = some v ∧
+          v.var = some id ∧ v.global = g
+  | [], env, done, h => by simpa using h
+  | x :: xs, env, done, h => by
+    intro i hi
+    have := foldl_bindAnon u id g xs
+      (env.bind (some x.2) { var := some id, const := x.1.1.const, ty := x.1.1.ty, global := g, level := env.level,
+                             bit := x.1.1.width, anonOf := some (u.id, x.1.2) }) (done ++ [x.2]) (by
+        intro j hj
+        simp only [Elab.Env.entity, Elab.Env.bind, List.lookup_cons]
+        by_cases hjx : j = x.2
+        · subst hjx; simp
+        · have : (j == x.2) = false := by simpa using hjx
+          simp only [this]
+          rcases List.mem_append.mp hj with hj | hj
+          · exact h j hj
+          · simp at hj; exact absurd hj hjx)
+    simp only [List.foldl_cons]
+    exact this i (by simpa [List.append_assoc] using hi)
+
+/-- (S36) [class.union.anon]/1: the anonymous union variable semantic analysis declares, at namespace scope, in a
+block, static or not, is the variable of the key `anon(cls)` of its union, and each member's name is bound, by
+the event that declares it, to that variable, with static storage duration exactly when it has it. -/
+theorem elabAnon_spec (env : Elab.Env) (d : VarDecl) (g : Bool) (env' : Elab.Env) (id : VarId)
+    (inits : List (List Nat × TExpr)) (h : Elab.elabAnon env d g = .ok (env', id, inits)) :
+    ∃ u : Elab.ClassInfo, (match d.ty with | .classT uid => env.cls? uid | _ => none) = some u ∧
+      env'.vars.get? id = some (.anon u.id) ∧
+      ∀ i ∈ (u.members.zipIdx.zip d.anonIds).map (·.2), ∃ v, env'.entity i = some v ∧ v.var = some id ∧ v.global = g := by
+  unfold Elab.elabAnon at h
+  simp only [bind, Except.bind] at h
+  split at h
+  · rename_i u hu
+    refine ⟨u, hu, ?_⟩
+    split at h
+    · cases h
+    simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
+    obtain ⟨rfl, rfl, rfl⟩ := h
+    refine ⟨?_, ?_⟩
+    · rw [bindAnon_vars]
+      exact vars_declare_get env.vars (.anon u.id)
+    · intro i hi
+      exact foldl_bindAnon u _ g _ _ [] (by simp) i (by simpa using hi)
+  · simp [Elab.err] at h
 
 end EntitiesProps

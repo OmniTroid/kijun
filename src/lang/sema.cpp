@@ -458,6 +458,10 @@ struct FunSig {
   Vec<u32> defaults;
   bool cLinkage = false;
   Vec<u32> ids;   // the events of its declarations ([basic.scope.pdecl]/1), which name lookup finds
+  // Its name has internal linkage ([basic.link]/3, /4): its first declaration is explicitly declared
+  // `static` or belongs to a namespace with internal linkage; every later declaration gives it the same
+  // ([dcl.stc]/6). FunSig.internal in Elab.lean.
+  bool internal = false;
 };
 
 // A non-static data member ([class.mem.general]); `c` also when it is an array of const
@@ -7822,6 +7826,35 @@ struct Sema {
       return err("the constant evaluation of a function of the implementation's library, constexpr in the draft ([exception], [bad.cast], [bad.typeid]), is not in the reference yet");
     return true;
   }
+  // elabAnon in Elab.lean: the anonymous union variable `d` declares ([class.union.anon]/1), a variable
+  // whose key is its union's, its members named as variables, bound to it by the events that declare
+  // their names, and its default-initialization ([class.base.init]/9), in `prog.inits` from `from`: with
+  // static storage duration (`global`) when it belongs to a namespace scope or is declared static in a
+  // block ([basic.stc.static]/1).
+  bool anonVar(const VarDecl& d, bool global, lookup::VarId& vid, u32& from, u32& n) {
+    const ClassInfo* found = clsOf(d.ty);
+    if (!found) return err("internal: an anonymous union");
+    const ClassInfo u = *found;
+    // the unnamed object the anonymous union defines, a variable whose key is its union's
+    vid = declareVar(lookup::VarKey::mkAnon(u.id));
+    // the parser has checked that they do not conflict with the scope's declarations
+    for (u32 j = 0; j < u.n && j < d.anonN; j++) {
+      VarInfo v{mem(u, j).name, vid, mem(u, j).c, mem(u, j).ty, global, scope};
+      v.level = level;
+      v.bit = mem(u, j).width;
+      v.anonUnion = u.id;
+      v.anonIdx = j;
+      bind(ast.ids[d.anonFrom + j], v);
+    }
+    Vec<TInit> inits;
+    bool good = dmiInits(d.ty, Path(), inits);
+    from = prog.inits.n;
+    n = inits.n;
+    if (good)
+      for (u32 q = 0; q < inits.n; q++) prog.inits.push(inits[q]);
+    free(inits.p);
+    return good;
+  }
   // Env.classify: a variable whose initialization the subset finds dynamic and which calls a function
   // of the implementation's library could be constant-initialized ([basic.start.static]/2).
   bool pushGlobal(TGlobal g) {
@@ -10648,33 +10681,28 @@ struct Sema {
           if (d.anon) {
             // [class.union.anon]/1: an anonymous union variable, its members named as variables;
             // default-initialized ([class.base.init]/9)
-            const ClassInfo* found = clsOf(d.ty);
-            if (!found) { good = err("internal: an anonymous union"); break; }
-            const ClassInfo u = *found;
-            // the unnamed object the anonymous union defines, a variable whose key is its union's
-            vid = declareVar(lookup::VarKey::mkAnon(u.id));
-            // the parser has checked that they do not conflict with the scope's declarations
-            for (u32 j = 0; good && j < u.n && j < d.anonN; j++) {
-              VarInfo v{mem(u, j).name, vid, mem(u, j).c, mem(u, j).ty, false, scope};
-              v.level = level;
-              v.bit = mem(u, j).width;
-              v.anonUnion = u.id;
-              v.anonIdx = j;
-              bind(ast.ids[d.anonFrom + j], v);
-            }
-            Vec<TInit> inits;
-            if (good) good = dmiInits(d.ty, Path(), inits);
-            if (good) {
+            good = anonVar(d, d.isStatic, vid, from, n);
+            if (good && d.isStatic) {
+              // [class.union.anon]/2: declared static, an object of the program, zero- or
+              // constant-initialized at its start and dynamically initialized the first time control
+              // passes through its declaration ([stmt.dcl]/3), as a block variable declared static
+              TGlobal g{Obj::ofVar(vid), d.ty, from, n};
+              g.block = true;
+              good = pushGlobal(g);
+              if (good) {
+                u32 s = mkS(TS::StaticInit);
+                prog.stmts[s].obj = Obj::ofVar(vid);
+                ids.push(s);
+              }
+            } else if (good) {
               u32 s = mkS(TS::Decl);
               prog.stmts[s].obj = Obj::ofVar(vid);
               prog.stmts[s].ty = d.ty;
               prog.stmts[s].flag = false;
-              prog.stmts[s].listFrom = prog.inits.n;
-              prog.stmts[s].listN = inits.n;
-              for (u32 q = 0; q < inits.n; q++) prog.inits.push(inits[q]);
+              prog.stmts[s].listFrom = from;
+              prog.stmts[s].listN = n;
               ids.push(s);
             }
-            free(inits.p);
             continue;
           }
           // [basic.link]/7: a variable of block scope has no linkage; its key is its declaration
@@ -10814,6 +10842,7 @@ struct Sema {
           sg.fn = fid;
           sg.cLinkage = false;
           sg.ids.push(f.id);
+          sg.internal = internalNs(f.ns);
           funs.push(sg);
         }
         out = mkS(TS::Nop);
@@ -11193,6 +11222,15 @@ struct Sema {
             if (!staticDef(d)) return false;
             continue;
           }
+          if (d.anon) {
+            // [class.union.anon]/1, /2: a namespace-scope anonymous union variable, with static storage
+            // duration ([basic.stc.static]/1): a global of the program, initialized in the order of the
+            // definitions with the others ([basic.start.static]/2, [basic.start.dynamic]/3)
+            lookup::VarId vid;
+            u32 from, n;
+            if (!anonVar(d, true, vid, from, n) || !pushGlobal(TGlobal{Obj::ofVar(vid), d.ty, from, n})) return false;
+            continue;
+          }
           // [basic.scope.scope]/4, /6: a variable and a function of namespace scope with one name
           // correspond and denote different entities
           if (foundFunction(d.prior)) return err("a function is redeclared as a variable");
@@ -11258,11 +11296,21 @@ struct Sema {
           return false;
         continue;
       }
-      // [basic.link]/4: a function of a namespace with internal linkage has internal linkage, so a
-      // linkage-specification gives it no language linkage ([dcl.link]/5: only to functions and
-      // variables whose names have external linkage), and [dcl.link]/7 makes it one entity with no
-      // other declaration
-      if (f.cLinkage && internalNs(f.ns)) f.cLinkage = false;
+      // [basic.start.main]/3: a program that declares main static is ill-formed
+      if (f.isStatic && f.name == Str("main") && f.ns.v == NONE) return err("'main' is declared static ([basic.start.main]/3)");
+      // [basic.link]/4: a function of a namespace with internal linkage has internal linkage, and so has
+      // one explicitly declared static (/3), in this declaration or an earlier one of the function
+      // ([dcl.stc]/6, its note and example; MODEL.md 14 [I]); so a linkage-specification gives it no
+      // language linkage ([dcl.link]/5: only to functions and variables whose names have external
+      // linkage), and [dcl.link]/7 makes it one entity with no other declaration (cLinkageGiven)
+      if (f.cLinkage) {
+        bool internal = internalNs(f.ns) || f.isStatic;
+        lookup::Fun k0 = lookup::Fun::mkFree(f.name, declParams(f.paramsFrom, f.paramsN), false, f.ns);
+        for (u32 i = 0; i < funs.n && !internal; i++)
+          internal = funs[i].internal && funs[i].fn.v < prog.functions.size() &&
+                     lookup::same(prog.functions, prog.functions.v[funs[i].fn.v], k0);
+        if (internal) f.cLinkage = false;
+      }
       // [basic.start.main]/3: a program that declares an entity named main with C language linkage, in
       // any namespace, is ill-formed (and the main function is declared with no linkage-specification
       // other than "C++")
@@ -11418,6 +11466,15 @@ struct Sema {
         if (!sameParams) { free(ds.p); return err("a function with C language linkage is redeclared with another type"); }
         // [dcl.link]/6: the declarations of a function do not give it different language linkages
         if (f.cLinkage && !old->cLinkage) { free(ds.p); return err("a function is redeclared with C language linkage"); }
+        // [dcl.stc]/6: a declaration with static gives the name internal linkage, which an earlier
+        // declaration did not
+        if (f.isStatic && !old->internal) {
+          free(ds.p);
+          char m[300];
+          snprintf(m, sizeof m, "'%.*s' is declared static after a declaration that gives its name external linkage ([dcl.stc]/6)",
+                   (int)f.name.n, f.name.p);
+          return err(m);
+        }
         if (old->defined && (f.hasBody || modelled)) { free(ds.p); return err("redefinition of a function"); }  // [basic.def.odr]/2
         // [dcl.fct.default]/4: later declarations add default arguments, none supplied twice
         // ([basic.def.odr]/2: a default argument is a definable item)
@@ -11443,6 +11500,7 @@ struct Sema {
         s.defaults = ds;
         s.cLinkage = f.cLinkage;
         if (f.id != NONE) s.ids.push(f.id);
+        s.internal = f.isStatic || internalNs(f.ns);
         funs.push(s);
         old = &funs[funs.n - 1];
       }

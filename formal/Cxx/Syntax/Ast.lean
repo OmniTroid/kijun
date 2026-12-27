@@ -350,9 +350,11 @@ structure VarDecl where
   id : Option Nat := none
   prior : Ref := {}
   anonIds : List Nat := []
-  /-- A block variable declared `static`: it has static storage duration ([basic.stc.static]/1), and
-  its dynamic initialization is performed the first time control passes through its declaration
-  ([stmt.dcl]/3). -/
+  /-- Declared `static` ([dcl.stc]/4). A block variable so declared has static storage duration
+  ([basic.stc.static]/1), and its dynamic initialization is performed the first time control passes
+  through its declaration ([stmt.dcl]/3); so does an anonymous union variable of a block declared
+  `static` ([class.union.anon]/2). One of namespace scope has internal linkage ([basic.link]/3), which
+  nothing in the subset observes. -/
   static : Bool := false
 
 /-- A using-declarator at namespace or block scope ([namespace.udecl]): its terminal name, the events of
@@ -591,6 +593,9 @@ structure FunDef where
   what the innermost lookup found of its name before it ([basic.scope.scope]/4). -/
   id : Option Nat := none
   prior : Ref := {}
+  /-- Declared `static` at namespace scope ([dcl.stc]/4): its name has internal linkage
+  ([basic.link]/3), as every declaration of the function gives it ([dcl.stc]/6). -/
+  static : Bool := false
 
 inductive TopDecl where
   | func : FunDef → TopDecl

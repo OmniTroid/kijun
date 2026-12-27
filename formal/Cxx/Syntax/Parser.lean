@@ -677,6 +677,44 @@ def laterSpecifiers : List String :=
   ["volatile", "static", "extern", "inline", "constexpr", "auto", "register", "thread_local", "decltype",
    "typename", "consteval", "constinit", "mutable", "virtual", "friend", "alignas"]
 
+/-- The keywords a decl-specifier-seq may have before a `static` the subset takes ([dcl.spec.general]/1:
+the decl-specifiers in any order; MODEL.md 14 [I]): `const`, the simple-type-specifiers that are keywords,
+and the other storage-class-specifiers and `typedef`, which [dcl.stc]/1 then rejects beside it. -/
+def staticScan : List String := typeKeywords ++ ["const", "extern", "mutable", "thread_local", "typedef"]
+
+/-- A declaration whose leading keywords, all of `staticScan`, include `static` ([dcl.stc]/4): its tokens
+without that `static`. A `static` after a type name or a class-key stays where it is (and stops). -/
+def takeStatic : List Token → Option (List Token)
+  | { tok := .keyword "static", .. } :: rest => some rest
+  | t@{ tok := .keyword k, .. } :: rest => if staticScan.contains k then (takeStatic rest).map (t :: ·) else none
+  | _ => none
+
+/-- The leading keywords of a decl-specifier-seq that `takeStatic` reads past. -/
+def leadingKeywords : List Token → List String
+  | { tok := .keyword k, .. } :: rest => if k == "static" || staticScan.contains k then k :: leadingKeywords rest else []
+  | _ => []
+
+/-- [dcl.stc]/1, /4: what a declaration with `static` cannot have, after `takeStatic` took it: a second
+storage-class-specifier other than `thread_local`, `typedef`, or a form that declares no variable, function
+or anonymous union. -/
+def staticChecks (ts : List Token) : Except Err Unit :=
+  let ks := leadingKeywords ts
+  if ks.any (["static", "extern", "mutable"].contains ·) then
+    fail ts "at most one storage-class-specifier in a decl-specifier-seq, thread_local aside ([dcl.stc]/1)"
+  else if ks.contains "typedef" then fail ts "a storage-class-specifier with the typedef specifier ([dcl.stc]/1)"
+  else if isKw "using" ts || isKw "namespace" ts || isKw "inline" ts && isKw "namespace" (ts.drop 1) || isPunct ";" ts then
+    fail ts "'static' applies only to the declaration of a variable, a function or an anonymous union ([dcl.stc]/4)"
+  else pure ()
+
+/-- [dcl.stc]/1: the message for `static` in a simple-declaration without init-declarators that is not an
+anonymous union. -/
+def staticNoDeclarator : String :=
+  "'static' in a declaration without init-declarators, which only an anonymous union may be ([dcl.stc]/1, /4)"
+
+/-- [class.static.general]/2: the message for `static` on a member declared outside its class. -/
+def staticMemberOutside : String :=
+  "'static' on a declaration of a member outside the member-specification of its class ([class.static.general]/2)"
+
 /-- The declarations the subset does not model yet, by the keyword they start with, and what to
 call them ([dcl.pre]/1, [namespace.def], [temp.pre], [dcl.pre]/10, [dcl.asm], [module.interface]). -/
 def laterDeclarations : List (String × String) :=
@@ -1608,6 +1646,8 @@ def params (st : State) (fuel : Nat) (acc : List Param) (defaults : Bool) : P (L
     if isPunct ")" ts && acc.isEmpty then .ok (([], st), ts.drop 1)
     else if isKw "void" ts && isPunct ")" (ts.drop 1) && acc.isEmpty then .ok (([], st), ts.drop 2)
     else if isPunct "..." ts then fail ts "a variadic function is not in the reference yet"
+    -- [dcl.stc]/4: no static function parameters
+    else if (takeStatic ts).isSome then fail ts "a function parameter declared 'static' ([dcl.stc]/4)"
     else do
       let ((c, b), ts) ← declSpecs st ts [] false
       let ((c, t), ts) := ptrOps st ts c b
@@ -1657,6 +1697,29 @@ def anonUnionOk (d : ClassDef) (ts : List Token) : Except Err (List String) :=
   else if d.members.any fun m => m.static || m.name == "" || m.access != .pub then
     fail ts "an anonymous union with a member that is not a public non-static data member"
   else pure (d.members.map (·.name))
+
+/-- The anonymous union variable that the anonymous union `d` defines in the innermost scope of `st`, a
+block or a namespace scope ([class.union.anon]/1), `static` as written: its members' names are bound
+there, as non-types, after the checks that they conflict with no declaration of the scope
+([basic.scope.scope]/4, /6), and recorded as anonymous union members (`anonMembers`). -/
+def anonUnionVar (st : State) (d : ClassDef) (static : Bool) (ts : List Token) : Except Err (VarDecl × State) := do
+  let names ← anonUnionOk d ts
+  names.forM fun n => do
+    notTypedef st n ts
+    -- [namespace.udecl]/10: a declaration a using-declarator of the scope names potentially conflicts
+    -- with the member, which corresponds to every declaration of its name ([basic.scope.scope]/4: not a
+    -- function, and a data member of an anonymous union beside a type) and is a new entity (/6)
+    if !(classify { st := st, lookup := .innermost } n).via.isEmpty then fail ts (Lookup.usingConflictMessage n) else
+    match scopeEntry st n with
+    -- [basic.scope.scope]/4, /6: a class or an enumeration of its name corresponds to it
+    | some (some _, false) => fail ts (anonConflictMessage n)
+    | some _ => fail ts s!"redeclaration of '{n}'"
+    | none => pure ()
+  let ids := (List.range names.length).map (st.len + ·)
+  let v : VarDecl := { name := "", const := false, ty := .classT d.id, init := none, anon := true, anonIds := ids,
+                       static := static }
+  let st := declareAll st (names.map (·, .nonType))
+  pure (v, { st with anonMembers := ids.map (⟨·⟩) ++ st.anonMembers })
 
 /-- The tokens of a compound-statement from its `{` to the matching `}`, both included, and
 the tokens after it. A member function body is kept as tokens until the class is complete
@@ -2184,6 +2247,11 @@ def memberSpec (st : State) (cls : String) (cid : Lookup.ClassId) (fuel : Nat) (
         let (stc, inl, virt, ts) ← specs false false virt 4 ts
         -- [dcl.fct.spec]/2: `virtual` only on a non-static member function
         if stc && virt then fail ts "a static member function cannot be virtual" else
+        -- [class.union.anon]/2: an anonymous union at class scope has no storage-class-specifier
+        if stc && isKw "union" ts && isPunct "{" (ts.drop 1) &&
+            (match balanced 0 [] (ts.drop 1) with | .ok (_, rest) => isPunct ";" rest | .error _ => false) then
+          fail ts "an anonymous union declaration at class scope has a storage-class-specifier ([class.union.anon]/2)"
+        else
         if (stc || inl) && (startsClassDef ts || startsEnumDef ts || isPunct "~" ts ||
             match ts with | { tok := .ident n, .. } :: { tok := .punct "(", .. } :: _ => n == cls | _ => false) then
           fail ts "'static' or 'inline' here is not in the reference yet"
@@ -2580,12 +2648,17 @@ be a declaration is one, so the declaration is tried first. -/
 def simple (st : State) (fuel : Nat) : P (Stmt × State) := fun ts =>
   match fuel with
   | 0 => fail ts "statements too deeply nested"
-  | fuel + 1 =>
+  | fuel + 1 => do
     let line := lineOf ts
     let asExpr : Except Err ((Stmt × State) × List Token) := do
       let (e, ts) ← expression st depthLimit ts
       let (_, ts) ← expect ";" ts
       pure ((.expr line (some e), st), ts)
+    -- [dcl.stc]/4: `static` among the leading decl-specifiers of a declaration of a block variable or an
+    -- anonymous union ([class.union.anon]/2); before anything that starts no type it stays and stops
+    let (stat, ts) ← (match takeStatic ts with
+      | some ts' => do staticChecks ts'; pure (if startsType st ts' then (true, ts') else (false, ts))
+      | none => pure (false, ts) : Except Err (Bool × List Token))
     if isKw "using" ts && isKw "enum" (ts.drop 1) then do
       -- a using-enum-declaration ([enum.udecl], [dcl.pre]/1)
       let ((us, st), ts) ← usingEnumDeclaration st (ts.drop 2)
@@ -2605,6 +2678,7 @@ def simple (st : State) (fuel : Nat) : P (Stmt × State) := fun ts =>
       pure ((.alias line, declareAll st (aliasNames ns)), ts)
     else if startsClassDef ts then
       if isClassFwd ts then do
+        if stat then fail ts staticNoDeclarator else
         let (((n, id), st), ts) ← classFwd st ts
         pure ((.classFwd line n id, st), ts)
       else match ts with
@@ -2622,24 +2696,17 @@ def simple (st : State) (fuel : Nat) : P (Stmt × State) := fun ts =>
         if isPunct ";" ts && d.name == "" then
           if d.isUnion then do
             -- an anonymous union variable: its members are named in the block scope
-            -- ([class.union.anon]/1)
-            let names ← anonUnionOk d ts
-            names.forM fun n => do
-              notTypedef st n ts
-              match scopeEntry st n with
-              -- [basic.scope.scope]/4, /6: a class or an enumeration of its name corresponds to it
-              | some (some _, false) => fail ts (anonConflictMessage n)
-              | some _ => fail ts s!"redeclaration of '{n}'"
-              | none => pure ()
-            let ids := (List.range names.length).map (st.len + ·)
-            let v : VarDecl := { name := "", const := false, ty := .classT d.id, init := none, anon := true, anonIds := ids }
-            let st := declareAll st (names.map (·, .nonType))
-            pure ((.seq [.classS line d, .decl line [v]], { st with anonMembers := ids.map (⟨·⟩) ++ st.anonMembers }), ts.drop 1)
+            -- ([class.union.anon]/1); `static`, a storage-class-specifier a block variable may have
+            -- (/2; [dcl.stc]/1 allows no init-declarator-list to be empty there, MODEL.md 14 [I])
+            let (v, st) ← anonUnionVar st d stat ts
+            pure ((.seq [.classS line d, .decl line [v]], st), ts.drop 1)
+          else if stat then fail ts staticNoDeclarator
           else fail ts "a declaration of an unnamed class that declares nothing"
-        else if isPunct ";" ts then pure ((.classS line d, st), ts.drop 1)
+        else if isPunct ";" ts then
+          if stat then fail ts staticNoDeclarator else pure ((.classS line d, st), ts.drop 1)
         else do
           let ((ds, st), ts) ← initDeclarators st depthLimit c (.classT d.id) none [] ts
-          pure ((.seq [.classS line d, .decl line ds], st), ts)
+          pure ((.seq [.classS line d, .decl line (ds.map fun d => { d with static := stat })], st), ts)
     else if startsEnumDef ts then do
       -- a simple-declaration whose decl-specifier-seq is an enum-specifier
       let ((d, st), ts) ← enumSpec st none ts
@@ -2647,15 +2714,22 @@ def simple (st : State) (fuel : Nat) : P (Stmt × State) := fun ts =>
       let (c, ts) := if isKw "const" ts then (true, ts.drop 1) else (false, ts)
       if isPunct ";" ts && (enumNames d).isEmpty then fail ts "a declaration that declares nothing"   -- [dcl.pre]/6
       else
+      if isPunct ";" ts && stat then fail ts staticNoDeclarator else
       let (d, st) := declareEnumerators st d
       if isPunct ";" ts then pure ((.enumS line d, st), ts.drop 1)
       else do
         let ((ds, st), ts) ← initDeclarators st depthLimit c (.enumT d.id) none [] ts
-        pure ((.seq [.enumS line d, .decl line ds], st), ts)
-    else if isKw "static" ts && !startsClassDef (ts.drop 1) && !startsEnumDef (ts.drop 1) && startsType st (ts.drop 1) then do
+        pure ((.seq [.enumS line d, .decl line (ds.map fun d => { d with static := stat })], st), ts)
+    else if stat then do
       -- [dcl.stc]/4: a block variable declared `static` has static storage duration
-      -- ([basic.stc.static]/1); the storage-class-specifier first, then the type
-      let ((c, b), ts) ← declSpecs st (ts.drop 1) [] false
+      -- ([basic.stc.static]/1); there are no static function declarations in a block
+      let ((c, b), ts) ← declSpecs st ts [] false
+      match declarator st c b ts with
+      | .ok ((_, _, _, false), r@({ tok := .punct "(", .. } :: r1)) =>
+        if isPunct ")" r1 || isPunct "..." r1 || startsType st r1 then
+          fail r "a function declaration within a block declared 'static' ([dcl.stc]/4)"
+        else pure ()
+      | _ => pure ()
       let ((ds, st), ts) ← initDeclarators st depthLimit c b none [] ts
       pure ((.decl line (ds.map fun d => { d with static := true }), st), ts)
     else if startsType st ts then
@@ -2988,7 +3062,10 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
         if isC s then topLevel emit st fuel out (.linkage :: braces) rest
         else fail ts "a language linkage other than \"C\" is not in the reference yet"
       | { tok := .keyword "extern", .. } :: { tok := .string s, .. } :: rest =>
-        if !isC s then fail ts "a language linkage other than \"C\" is not in the reference yet" else do
+        if !isC s then fail ts "a language linkage other than \"C\" is not in the reference yet" else
+        -- [dcl.link]/8: a declaration directly contained in a linkage-specification has no
+        -- storage-class-specifier
+        if (takeStatic rest).isSome then fail rest "a declaration directly contained in a linkage-specification has a storage-class-specifier ([dcl.link]/8)" else do
         let ((c, b), ts) ← declSpecs st rest [] false
         let ((n, _, t, _), ts) ← declarator st c b ts
         notTypedef st n ts
@@ -3010,7 +3087,26 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
         topLevel emit st fuel (← emit out (.func f) st) braces ts
       -- empty-declaration, [dcl.pre]
       | { tok := .punct ";", .. } :: rest => topLevel emit st fuel out braces rest
+      -- [class.union.anon]/2: an anonymous union in a namespace with external linkage uses `static`, not
+      -- `extern`; `extern` elsewhere is not in the reference yet
+      | { tok := .keyword "extern", .. } :: rest@({ tok := .keyword "union", .. } :: { tok := .punct "{", .. } :: _) =>
+        if st.internalNs st.innermost.id then fail ts "'extern' is not in the reference yet" else do
+        let ((d, _, _, _), ts') ← classSpec st none 1000000 rest
+        if isPunct ";" ts' && d.name == "" then
+          fail ts' "an anonymous union at namespace scope must be static, not extern ([class.union.anon]/2)"
+        else fail ts "'extern' is not in the reference yet"
       | _ =>
+      -- [dcl.stc]/4: `static` among the leading decl-specifiers of a declaration of a variable, a function
+      -- or an anonymous union; before anything that starts no type it stays and stops
+      let qualified : List Token → Bool
+        | { tok := .ident _, .. } :: { tok := .punct "::", .. } :: _ | { tok := .punct "::", .. } :: _ => true
+        | _ => false
+      let (stat, ts) ← (match takeStatic ts with
+        | some ts' => do
+          staticChecks ts'
+          -- a type, or the qualified declarator-id of a constructor or destructor defined outside its class
+          pure (if startsType st ts' || qualified ts' then (true, ts') else (false, ts))
+        | none => pure (false, ts) : Except Err (Bool × List Token))
       match laterDeclaration ts with
       | some what => fail ts s!"{what} is not in the reference yet"
       | none =>
@@ -3034,6 +3130,7 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
         topLevel emit (declareAll st (aliasNames ns)) fuel out braces ts
       else if startsClassDef ts then
         if isClassFwd ts then do
+          if stat then fail ts staticNoDeclarator else
           let ((_, st), ts) ← classFwd st ts
           topLevel emit st fuel out braces ts
         else do
@@ -3045,24 +3142,32 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
           -- an anonymous union in a namespace with external linkage is static
           if isPunct ";" ts && d.name == "" then
             -- [class.union.anon]/2: static in a namespace with external linkage; one of a namespace
-            -- with internal linkage ([basic.link]/4) need not be
-            if d.isUnion && st.internalNs st.innermost.id then
-              fail ts "an anonymous union at the scope of a namespace with internal linkage is not in the reference yet"
+            -- with internal linkage ([basic.link]/4) need not be. It is a namespace-scope anonymous
+            -- union variable, its members' names bound in the namespace scope (/1)
+            if d.isUnion && (stat || st.internalNs st.innermost.id) then do
+              let (v, st) ← anonUnionVar st d stat ts
+              topLevel emit st fuel (← emit (← emit out (.classD line d) st) (.vars line [v]) st) braces (ts.drop 1)
             else if d.isUnion then fail ts "an anonymous union at namespace scope must be static"
+            else if stat then fail ts staticNoDeclarator
             else fail ts "a declaration of an unnamed class that declares nothing"
-          else if isPunct ";" ts then topLevel emit st fuel (← emit out (.classD line d) st) braces (ts.drop 1)
+          else if isPunct ";" ts then
+            if stat then fail ts staticNoDeclarator else
+            topLevel emit st fuel (← emit out (.classD line d) st) braces (ts.drop 1)
           else do
             let ((ds, st), ts) ← initDeclarators st depthLimit c (.classT d.id) none [] ts
+            let ds := ds.map fun d => { d with static := stat }
             topLevel emit st fuel (← emit (← emit out (.classD line d) st) (.vars line ds) st) braces ts
       else if startsEnumDef ts then do
         let ((d, st), ts) ← enumSpec st none ts
         (enumNames.enumeratorNames d).forM fun (n, _) => notTypedef st n ts
         let (c, ts) := if isKw "const" ts then (true, ts.drop 1) else (false, ts)
         if isPunct ";" ts && (enumNames d).isEmpty then fail ts "a declaration that declares nothing" else   -- [dcl.pre]/6
+        if isPunct ";" ts && stat then fail ts staticNoDeclarator else
         let (d, st) := declareEnumerators st d
         if isPunct ";" ts then topLevel emit st fuel (← emit out (.enumD line d) st) braces (ts.drop 1)
         else do
           let ((ds, st), ts) ← initDeclarators st depthLimit c (.enumT d.id) none [] ts
+          let ds := ds.map fun d => { d with static := stat }
           topLevel emit st fuel (← emit (← emit out (.enumD line d) st) (.vars line ds) st) braces ts
       else
       -- the declarator-id of a constructor or destructor defined outside its class: a
@@ -3082,6 +3187,7 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
         | none => false
       let enclosingMsg := "the member is redeclared in a scope that does not contain it ([expr.prim.id.qual]/3)"
       if (match special with | some (id, _, _, _) => notEnclosing id | none => false) then fail ts enclosingMsg else
+      if special.isSome && stat then fail ts staticMemberOutside else
       match special with
       | some (id, n, true, ts) => do
         -- a destructor defined outside its class ([class.mfct]/2)
@@ -3140,7 +3246,7 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
           let (_, ts) ← expect "{" ts
           let (body, inner, ts) ← block (bodyScope nst psc) depthLimit [] ts
           let f : FunDef := { line := line, ret := qt, name := m, params := ps, body := some body, cLinkage := inC,
-                              prior := refOf prior, ns := nsOf sc, nsScope := sc.id, qualified := true }
+                              prior := refOf prior, ns := nsOf sc, nsScope := sc.id, qualified := true, static := stat }
           topLevel emit (st.after inner) fuel (← emit out (.func f) (st.after inner)) braces ts
         else
           -- a variable of the subset's namespace scope is declared by its definition (an extern
@@ -3155,6 +3261,7 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
       let ((c2, b2), ts2) ← declSpecs atn ts [] false
       let (_, qts2) := ptrOps atn ts2 c2 b2
       if qts2.length != qts.length then fail qts "a private or protected member is named here" else
+      if qual.isSome && stat then fail ts staticMemberOutside else
       match qual with
       | some (id, { tok := .ident m, .. } :: rest) =>
         let ctn := st.inClass id
@@ -3213,18 +3320,20 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
         let (st, id) := declareId st n .nonType
         if isPunct ";" ts then
           let f : FunDef := { line := line, ret := t, name := n, params := ps, body := none,
-                              cLinkage := inC, id := some id, prior := prior, ns := nsOf st.innermostNs, nsScope := st.innermostNs.id }
+                              cLinkage := inC, id := some id, prior := prior, ns := nsOf st.innermostNs, nsScope := st.innermostNs.id,
+                              static := stat }
           topLevel emit st fuel (← emit out (.func f) st) braces (ts.drop 1)
         else do
           let (_, ts) ← expect "{" ts
           -- the body is in the function parameter scope
           let (body, inner, ts) ← block (bodyScope st psc) depthLimit [] ts
           let f : FunDef := { line := line, ret := t, name := n, params := ps, body := some body,
-                              cLinkage := inC, id := some id, prior := prior, ns := nsOf st.innermostNs, nsScope := st.innermostNs.id }
+                              cLinkage := inC, id := some id, prior := prior, ns := nsOf st.innermostNs, nsScope := st.innermostNs.id,
+                              static := stat }
           topLevel emit (st.after inner) fuel (← emit out (.func f) (st.after inner)) braces ts
       else do
         let ((ds, st), ts) ← initDeclarators st depthLimit c b (some (n, dc, t, unknown)) [] ts
-        topLevel emit st fuel (← emit out (.vars line ds) st) braces ts
+        topLevel emit st fuel (← emit out (.vars line (ds.map fun d => { d with static := stat })) st) braces ts
 
 def translationUnit (ts : List Token) : Except Err (List TopDecl) :=
   (topLevel (fun acc d _ => pure (d :: acc)) {} (ts.length + 1) [] [] ts).map (·.1.reverse)

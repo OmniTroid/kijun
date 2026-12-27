@@ -21,6 +21,13 @@ const u32 kDepthLimit = 4000;  // policy: nesting limit
 const char* const kLaterSpecifiers[] = {"volatile", "static",   "extern",   "inline",    "constexpr", "auto",
                                         "register", "thread_local", "decltype", "typename", "consteval",
                                         "constinit", "mutable", "virtual", "friend", "alignas"};
+// [dcl.stc]/1: the message for `static` in a simple-declaration without init-declarators that is not an
+// anonymous union (staticNoDeclarator in Parser.lean).
+const char* const kStaticNoDeclarator =
+    "'static' in a declaration without init-declarators, which only an anonymous union may be ([dcl.stc]/1, /4)";
+// [class.static.general]/2: the message for `static` on a member declared outside its class.
+const char* const kStaticMemberOutside =
+    "'static' on a declaration of a member outside the member-specification of its class ([class.static.general]/2)";
 // The declarations the subset does not model yet, by the keyword they start with (laterDeclarations).
 struct LaterDecl { const char* kw; const char* what; };
 const LaterDecl kLaterDeclarations[] = {
@@ -1114,6 +1121,72 @@ struct Parser {
       if (isKw(d.kw)) return !fail(d.what);
     if (isPunct("[") && isPunct("[", pos + 1)) return !fail("an attribute is not in the reference yet");
     return false;
+  }
+  // staticScan in Parser.lean: the keywords a decl-specifier-seq may have before a `static` the subset
+  // takes ([dcl.spec.general]/1): `const`, the simple-type-specifiers that are keywords, and the other
+  // storage-class-specifiers and `typedef`, which [dcl.stc]/1 then rejects beside it.
+  bool staticScanKw(u32 at) const {
+    if (typeKeyword(at)) return true;
+    static const char* const ks[] = {"const", "extern", "mutable", "thread_local", "typedef"};
+    for (const char* k : ks)
+      if (isKw(k, at)) return true;
+    return false;
+  }
+  // takeStatic in Parser.lean: whether the leading keywords from `pos`, all of staticScan, include
+  // `static`, and its index. takeStatic's tokens without it are those after `pos` once `rotateStatic`
+  // has moved it to `pos`.
+  u32 staticAt() const {
+    for (u32 q = pos; q < ts.n; q++) {
+      if (isKw("static", q)) return q;
+      if (!staticScanKw(q)) return NONE;
+    }
+    return NONE;
+  }
+  // Moves the token at `q` to `pos`, the tokens between one place on; `unrotateStatic` undoes it.
+  void rotateStatic(u32 q) {
+    for (u32 k = q; k > pos; k--) {
+      Token t = ts[k];
+      ts[k] = ts[k - 1];
+      ts[k - 1] = t;
+    }
+  }
+  void unrotateStatic(u32 q) {
+    for (u32 k = pos; k < q; k++) {
+      Token t = ts[k];
+      ts[k] = ts[k + 1];
+      ts[k + 1] = t;
+    }
+  }
+  // staticChecks in Parser.lean ([dcl.stc]/1, /4), on the tokens from `pos`, after the `static`.
+  bool staticChecks() {
+    bool other = false, td = false;
+    for (u32 q = pos; q < ts.n && (isKw("static", q) || staticScanKw(q)); q++) {
+      other |= isKw("static", q) || isKw("extern", q) || isKw("mutable", q);
+      td |= isKw("typedef", q);
+    }
+    if (other) return fail("at most one storage-class-specifier in a decl-specifier-seq, thread_local aside ([dcl.stc]/1)");
+    if (td) return fail("a storage-class-specifier with the typedef specifier ([dcl.stc]/1)");
+    if (isKw("using") || isKw("namespace") || (isKw("inline") && isKw("namespace", pos + 1)) || isPunct(";"))
+      return fail("'static' applies only to the declaration of a variable, a function or an anonymous union ([dcl.stc]/4)");
+    return true;
+  }
+  // [dcl.stc]/4: `static` among the leading decl-specifiers of a declaration (the `stat` of `simple` and
+  // `topLevel` in Parser.lean): taken, `pos` past it, when what follows starts a type or (`qualified`) a
+  // qualified name; otherwise it stays where it was. False on a failed check.
+  bool takeStaticDecl(bool qualified, bool& stat) {
+    stat = false;
+    u32 q = staticAt();
+    if (q == NONE) return true;
+    rotateStatic(q);
+    pos++;
+    if (!staticChecks()) return false;
+    if (startsType(pos) || (qualified && ((isIdent(pos) && isPunct("::", pos + 1)) || isPunct("::")))) {
+      stat = true;
+      return true;
+    }
+    pos--;
+    unrotateStatic(q);
+    return true;
   }
   bool startsType(u32 at) {
     if (typeKeyword(at) || isKw("const", at) || isKw("enum", at) || isKw("struct", at) || isKw("class", at) ||
@@ -2477,6 +2550,40 @@ struct Parser {
         return fail("an anonymous union with a member that is not a public non-static data member");
     return true;
   }
+  // anonUnionVar in Parser.lean: the anonymous union variable that the anonymous union `u` defines in
+  // the innermost scope, a block or a namespace scope ([class.union.anon]/1), `static` as written: its
+  // members' names are bound there, as non-types, after the checks that they conflict with no
+  // declaration of the scope ([basic.scope.scope]/4, /6), and recorded as anonymous union members.
+  bool anonUnionVar(const ClassDef& u, bool stat, VarDecl& v) {
+    if (!anonUnionOk(u)) return false;
+    for (u32 j = 0; j < u.n; j++) {
+      Str n = ast.members[u.from + j].name;
+      if (!notTypedef(n)) return false;
+      // [namespace.udecl]/10: a declaration a using-declarator of the scope names potentially conflicts
+      // with the member, which corresponds to every declaration of its name ([basic.scope.scope]/4: not a
+      // function, and a data member of an anonymous union beside a type) and is a new entity (/6)
+      if (lk.classify(Lookup::Innermost, n).viaN > 0) {
+        char m[400];
+        lookup::usingConflictMessage(m, sizeof m, n);
+        return fail(m);
+      }
+      Found at = inScope(n);
+      // [basic.scope.scope]/4, /6: a class or an enumeration of its name corresponds to it
+      if (at.kind == Found::Type && !at.typedef_) return anonConflict(n);
+      if (at.kind != Found::None) return fail("redeclaration of a name");
+    }
+    v = VarDecl{Str("", 0), false, types.classT(u.id), NONE, false, false, false};
+    v.anon = true;
+    v.anonFrom = ast.ids.n;
+    v.anonN = u.n;
+    v.isStatic = stat;
+    for (u32 j = 0; j < u.n; j++) {
+      ast.ids.push(lk.next());
+      lk.anonMembers.push(EventId{lk.next()});
+      declareName(ast.members[u.from + j].name);
+    }
+    return true;
+  }
 
   // Whether the tokens begin an alias-declaration `using identifier =` ([dcl.pre]/1).
   bool isAliasDecl() const { return isKw("using") && isIdent(pos + 1) && isPunct("=", pos + 2); }
@@ -3122,6 +3229,16 @@ struct Parser {
       }
       // [dcl.fct.spec]/2: `virtual` only on a non-static member function
       if (st && virt) return fail("a static member function cannot be virtual");
+      // [class.union.anon]/2: an anonymous union at class scope has no storage-class-specifier
+      if (st && isKw("union") && isPunct("{", pos + 1)) {
+        u32 q = pos + 1, depth = 0;
+        for (; q < ts.n; q++) {
+          if (isPunct("{", q)) depth++;
+          else if (isPunct("}", q) && --depth == 0) break;
+        }
+        if (q < ts.n && isPunct(";", q + 1))
+          return fail("an anonymous union declaration at class scope has a storage-class-specifier ([class.union.anon]/2)");
+      }
       if ((st || inl) && (startsClassDef() || startsEnumDef() || isPunct("~") ||
                           (cls.n > 0 && pos + 1 < ts.n && ts[pos].kind == TokKind::Ident && ts[pos].text == cls && isPunct("(", pos + 1))))
         return fail("'static' or 'inline' here is not in the reference yet");
@@ -3428,6 +3545,10 @@ struct Parser {
   // be a declaration is one, so the declaration is tried first.
   bool simple(u32& r) {
     u32 ln = line();
+    // [dcl.stc]/4: `static` among the leading decl-specifiers of a declaration of a block variable or an
+    // anonymous union ([class.union.anon]/2); before anything that starts no type it stays and stops
+    bool stat;
+    if (!takeStaticDecl(false, stat)) return false;
     u32 start = pos;
     bool isEnum = isKw("using") && isKw("enum", pos + 1);
     if (isEnum || isUsingDeclaration()) {
@@ -3463,6 +3584,7 @@ struct Parser {
     }
     if (startsClassDef()) {
       if (isClassFwd()) {
+        if (stat) return fail(kStaticNoDeclarator);
         Str name;
         ClassId id;
         if (!classFwd(name, id)) return false;
@@ -3482,26 +3604,12 @@ struct Parser {
       // [dcl.pre]/6: a declaration without declarators introduces a name
       if (isPunct(";") && ast.classes[d].name.n == 0) {
         const ClassDef& u = ast.classes[d];
-        if (!u.isUnion) return fail("a declaration of an unnamed class that declares nothing");
-        // an anonymous union variable: its members are named in the block scope ([class.union.anon]/1)
-        if (!anonUnionOk(u)) return false;
-        for (u32 j = 0; j < u.n; j++) {
-          Str n = ast.members[u.from + j].name;
-          if (!notTypedef(n)) return false;
-          Found at = inScope(n);
-          // [basic.scope.scope]/4, /6: a class or an enumeration of its name corresponds to it
-          if (at.kind == Found::Type && !at.typedef_) return anonConflict(n);
-          if (at.kind != Found::None) return fail("redeclaration of a name");
-        }
-        VarDecl v{Str("", 0), false, types.classT(u.id), NONE, false, false, false};
-        v.anon = true;
-        v.anonFrom = ast.ids.n;
-        v.anonN = u.n;
-        for (u32 j = 0; j < u.n; j++) {
-          ast.ids.push(lk.next());
-          lk.anonMembers.push(EventId{lk.next()});
-          declareName(ast.members[u.from + j].name);
-        }
+        if (!u.isUnion) return fail(stat ? kStaticNoDeclarator : "a declaration of an unnamed class that declares nothing");
+        // an anonymous union variable: its members are named in the block scope ([class.union.anon]/1);
+        // `static`, a storage-class-specifier a block variable may have (/2; [dcl.stc]/1 allows no
+        // init-declarator-list to be empty there, MODEL.md 14 [I])
+        VarDecl v;
+        if (!anonUnionVar(u, stat, v)) return false;
         pos++;
         u32 ds = mkStmt(SKind::Decl, ln);
         ast.stmts[ds].declsFrom = ast.decls.n;
@@ -3515,12 +3623,14 @@ struct Parser {
         return true;
       }
       if (isPunct(";")) {
+        if (stat) return fail(kStaticNoDeclarator);
         pos++;
         r = cs;
         return true;
       }
       u32 from, n;
       if (!initDeclarators(c, types.classT(ast.classes[d].id), false, Str(), false, 0, false, from, n)) return false;
+      for (u32 i = 0; i < n; i++) ast.decls[from + i].isStatic = stat;
       u32 ds = mkStmt(SKind::Decl, ln);
       ast.stmts[ds].declsFrom = from;
       ast.stmts[ds].declsN = n;
@@ -3541,6 +3651,7 @@ struct Parser {
       if (c) pos++;
       if (isPunct(";") && ast.enums[d].name.n == 0 && ast.enums[d].n == 0)
         return fail("a declaration that declares nothing");   // [dcl.pre]/6
+      if (isPunct(";") && stat) return fail(kStaticNoDeclarator);
       if (isPunct(";")) {
         pos++;
         r = es;
@@ -3548,6 +3659,7 @@ struct Parser {
       }
       u32 from, n;
       if (!initDeclarators(c, types.enumT(ast.enums[d].id), false, Str(), false, 0, false, from, n)) return false;
+      for (u32 i = 0; i < n; i++) ast.decls[from + i].isStatic = stat;
       u32 ds = mkStmt(SKind::Decl, ln);
       ast.stmts[ds].declsFrom = from;
       ast.stmts[ds].declsN = n;
@@ -3558,22 +3670,30 @@ struct Parser {
       ast.lists.push(ds);
       return true;
     }
-    if (isKw("static")) {
+    if (stat) {
       // [dcl.stc]/4: a block variable declared `static` has static storage duration
-      // ([basic.stc.static]/1); the storage-class-specifier first, then the type
-      pos++;
-      if (!startsClassDef() && !startsEnumDef() && startsType(pos)) {
-        bool c;
-        TypeId b;
-        u32 from, n;
-        if (!declSpecs(c, b) || !initDeclarators(c, b, false, Str(), false, 0, false, from, n)) return false;
-        for (u32 i = 0; i < n; i++) ast.decls[from + i].isStatic = true;
-        r = mkStmt(SKind::Decl, ln);
-        ast.stmts[r].declsFrom = from;
-        ast.stmts[r].declsN = n;
-        return true;
+      // ([basic.stc.static]/1); there are no static function declarations in a block
+      bool c;
+      TypeId b;
+      u32 from, n;
+      if (!declSpecs(c, b)) return false;
+      {
+        u32 at = pos;
+        Str name;
+        bool dc, unknown = false;
+        TypeId t;
+        bool fn = declarator(c, b, name, dc, t, unknown) && !unknown && isPunct("(") &&
+                  (isPunct(")", pos + 1) || isPunct("...", pos + 1) || startsType(pos + 1));
+        if (!diag.ok) diag = Diag{};
+        if (fn) return fail("a function declaration within a block declared 'static' ([dcl.stc]/4)");
+        pos = at;
       }
-      pos--;
+      if (!initDeclarators(c, b, false, Str(), false, 0, false, from, n)) return false;
+      for (u32 i = 0; i < n; i++) ast.decls[from + i].isStatic = true;
+      r = mkStmt(SKind::Decl, ln);
+      ast.stmts[r].declsFrom = from;
+      ast.stmts[r].declsN = n;
+      return true;
     }
     if (startsType(pos)) {
       u32 exprs = ast.exprs.n, decls = ast.decls.n, args = ast.args.n;
@@ -3972,6 +4092,8 @@ struct Parser {
         bool c;
         TypeId t;
         if (isPunct("...")) { good = fail("a variadic function is not in the reference yet"); break; }
+        // [dcl.stc]/4: no static function parameters
+        if (staticAt() != NONE) { good = fail("a function parameter declared 'static' ([dcl.stc]/4)"); break; }
         if (!declSpecs(c, t)) { good = false; break; }
         ptrOps(c, t);
         if (isPunct("&&")) { good = fail("an rvalue reference is not in the reference yet"); break; }
@@ -4221,6 +4343,10 @@ struct Parser {
           braces.push(Brace{true, lk.mark()});
           continue;
         }
+        // [dcl.link]/8: a declaration directly contained in a linkage-specification has no
+        // storage-class-specifier
+        if (staticAt() != NONE)
+          return fail("a declaration directly contained in a linkage-specification has a storage-class-specifier ([dcl.link]/8)");
         FunDef f{};
         f.line = ln;
         if (!declSpecs(c, b) || !declarator(c, b, name, dc, t, unknown) || !expect("(")) return false;
@@ -4250,6 +4376,24 @@ struct Parser {
         pos++;
         continue;
       }
+      // [class.union.anon]/2: an anonymous union in a namespace with external linkage uses `static`, not
+      // `extern`; `extern` elsewhere is not in the reference yet
+      if (isKw("extern") && isKw("union", pos + 1) && isPunct("{", pos + 2)) {
+        if (lk.internalNs(lk.innermost().id)) return fail("'extern' is not in the reference yet");
+        u32 at = pos;
+        pos++;
+        u32 d, pend;
+        if (!classSpec(d, ClassId{}, Access::Public, pend)) return false;
+        if (isPunct(";") && ast.classes[d].name.n == 0)
+          return fail("an anonymous union at namespace scope must be static, not extern ([class.union.anon]/2)");
+        pos = at;
+        return fail("'extern' is not in the reference yet");
+      }
+      // [dcl.stc]/4: `static` among the leading decl-specifiers of a declaration of a variable, a
+      // function or an anonymous union; before anything that starts no type or qualified name (the
+      // declarator-id of a constructor or destructor defined outside its class) it stays and stops
+      bool stat;
+      if (!takeStaticDecl(true, stat)) return false;
       if (laterDeclaration()) return false;
       bool isEnum = isKw("using") && isKw("enum", pos + 1);
       if (isEnum || isUsingDeclaration()) {
@@ -4274,6 +4418,7 @@ struct Parser {
       }
       if (startsClassDef()) {
         if (isClassFwd()) {
+          if (stat) return fail(kStaticNoDeclarator);
           Str name;
           ClassId id;
           if (!classFwd(name, id)) return false;
@@ -4290,18 +4435,28 @@ struct Parser {
         // an anonymous union in a namespace with external linkage is static
         if (isPunct(";") && ast.classes[d].name.n == 0) {
           // [class.union.anon]/2: static in a namespace with external linkage; one of a namespace
-          // with internal linkage ([basic.link]/4) need not be
-          if (ast.classes[d].isUnion && lk.internalNs(lk.innermost().id))
-            return fail("an anonymous union at the scope of a namespace with internal linkage is not in the reference yet");
-          return fail(ast.classes[d].isUnion ? "an anonymous union at namespace scope must be static"
-                                             : "a declaration of an unnamed class that declares nothing");
+          // with internal linkage ([basic.link]/4) need not be. It is a namespace-scope anonymous
+          // union variable, its members' names bound in the namespace scope (/1)
+          if (ast.classes[d].isUnion && (stat || lk.internalNs(lk.innermost().id))) {
+            VarDecl v;
+            if (!anonUnionVar(ast.classes[d], stat, v)) return false;
+            pos++;
+            u32 from = ast.decls.n;
+            ast.decls.push(v);
+            ast.top.push(TopDecl{false, ln, 0, from, 1});
+            continue;
+          }
+          if (ast.classes[d].isUnion) return fail("an anonymous union at namespace scope must be static");
+          return fail(stat ? kStaticNoDeclarator : "a declaration of an unnamed class that declares nothing");
         }
         if (isPunct(";")) {
+          if (stat) return fail(kStaticNoDeclarator);
           pos++;
           continue;
         }
         u32 from, n;
         if (!initDeclarators(c, types.classT(ast.classes[d].id), false, Str(), false, 0, false, from, n)) return false;
+        for (u32 i = 0; i < n; i++) ast.decls[from + i].isStatic = stat;
         ast.top.push(TopDecl{false, ln, 0, from, n});
         continue;
       }
@@ -4315,12 +4470,14 @@ struct Parser {
         if (c) pos++;
         if (isPunct(";") && ast.enums[d].name.n == 0 && ast.enums[d].n == 0)
           return fail("a declaration that declares nothing");   // [dcl.pre]/6
+        if (isPunct(";") && stat) return fail(kStaticNoDeclarator);
         if (isPunct(";")) {
           pos++;
           continue;
         }
         u32 from, n;
         if (!initDeclarators(c, types.enumT(ast.enums[d].id), false, Str(), false, 0, false, from, n)) return false;
+        for (u32 i = 0; i < n; i++) ast.decls[from + i].isStatic = stat;
         ast.top.push(TopDecl{false, ln, 0, from, n});
         continue;
       }
@@ -4337,6 +4494,7 @@ struct Parser {
         if (id.v != NONE && isPunct("~", rest) && isIdent(rest + 1) && isPunct("(", rest + 2) && isPunct(")", rest + 3) &&
             lk.classify(Lookup::Own, ts[rest + 1].text, id).injected) {
           if (notEnclosing(id)) return fail(kEnclosingMsg);
+          if (stat) return fail(kStaticMemberOutside);
           // a destructor defined outside its class ([class.mfct]/2)
           FunDef f{};
           f.line = ln;
@@ -4359,6 +4517,7 @@ struct Parser {
         }
         if (id.v != NONE && isIdent(rest) && isPunct("(", rest + 1) && lk.classify(Lookup::Own, ts[rest].text, id).injected) {
           if (notEnclosing(id)) return fail(kEnclosingMsg);
+          if (stat) return fail(kStaticMemberOutside);
           // a constructor defined outside its class ([class.mfct]/2), without a return type
           FunDef f{};
           f.line = ln;
@@ -4456,6 +4615,7 @@ struct Parser {
         f.ns = nsOf(cls.sc);
         f.nsScope = cls.sc.id.v;
         f.qualified = true;
+        f.isStatic = stat;
         ast.funs.push(f);
         ast.top.push(TopDecl{true, ln, ast.funs.n - 1, 0, 0});
         continue;
@@ -4474,6 +4634,7 @@ struct Parser {
         if (!same) { pos = qpos; return fail("a private or protected member is named here"); }
       }
       if (member.v != NONE) {
+        if (stat) return fail(kStaticMemberOutside);
         pos = rest;
         bool opAssign = isKw("operator") && isPunct("=", pos + 1) && isPunct("(", pos + 2);
         if (isIdent(pos) && !isPunct("(", pos + 1)) {
@@ -4543,6 +4704,7 @@ struct Parser {
         f.id = declareId(name);
         f.ns = nsOf(lk.innermostNs());
         f.nsScope = lk.innermostNs().id.v;
+        f.isStatic = stat;
         if (isPunct(";")) {
           pos++;
         } else {
@@ -4555,6 +4717,7 @@ struct Parser {
       } else {
         u32 from, n;
         if (!initDeclarators(c, b, true, name, dc, t, unknown, from, n)) return false;
+        for (u32 i = 0; i < n; i++) ast.decls[from + i].isStatic = stat;
         ast.top.push(TopDecl{false, ln, 0, from, n});
       }
     }
