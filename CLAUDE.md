@@ -126,7 +126,8 @@ DESIGN.md, build order).
   decl-specifiers (S40, below); and constant values of pointers, references and pointers to data members,
   static_assert-declarations, and `static`, `constexpr` and `inline` after a type name (S41, below); and const_cast,
   the casts in C-style and functional notation that cast away constness, and modifications of const objects (S42,
-  below).
+  below); and casts to reference types that bind a temporary, and lifetime extension by every form of
+  [class.temporary]/6 (S43, below).
   `tests/run/run.py` checks each
   program's result against its expectation and against binaries built by the
   compilers.
@@ -967,8 +968,51 @@ DESIGN.md, build order).
   `constCast_value`, `constMemberAlong_none`, `constInEffect_none`, `constInEffect_underway`) proves the cheap
   properties. Catalogue: `const-object-trivial-assignment-constant`, `const-aggregate-initialization-modification-constant`
   (GCC).
-- Next: the casts to reference types that bind a temporary (`static_cast<const S&>(S{1})`, `(const int&)1`, and with
-  them S42's [I] on `(int&)1` and `(S&)CS{1}`), and a const_cast of a bit-field if the draft settles it;
+- Casts to reference types that bind a temporary and lifetime extension by [class.temporary]/6's forms (S43, MODEL.md
+  9.1, 9.2 and 14, DESIGN.md step 5): `static_cast<T&>(E)` that does not bind directly is [expr.static.cast]/5's
+  `T t(E);`, `bindRefWith` with the new `RefUse.cast` (C++ `RefUse::Cast`; `bindRefWith` is `bindRefOf` on
+  `refOperand`): the full-expression's temporary, a const object (`TExpr.constObj`, [dcl.init.ref]/5's `cv1 T4`), the
+  result an lvalue designating it; user-defined conversions as [dcl.init.ref]/5.4.1; a reference to non-const that does
+  not bind directly ill-formed with today's message, /2's prvalue of a base class through /5. C-style and functional
+  notation the same (`castExpr`); one to a reference to non-const that a static_cast followed by a const_cast performs
+  by binding a temporary or an rvalue (`(int&)1`, `(S&)CS{1}`, `(int&)l` for a `long l`) stops, [I] CWG 2878 (open),
+  well-formed by the letter of [expr.cast]/4 (catalogue `cstyle-cast-reference-temporary`, Clang and GCC;
+  `cstyle-cast-reference-const-prvalue`, Clang). Functional notation with a braced-init-list to a reference type is
+  [expr.type.conv]/2 with [dcl.init.list]/3.9, /3.10 (`braceCast`). Lifetime extension: semantic analysis replaces each
+  temporary a reference extends by `TExpr.extend tmp static ty v` (C++ `TK::Extend`) in the reference's initializer
+  (`extendRoots`, C++ `Sema::extendRoots`): member access, base class subobjects, subscripts of an array operand,
+  `.*`, a comma's right operand, either operand of a glvalue conditional (a temporary ID each), static_cast,
+  const_cast and dynamic_cast results and functional notation with a braced-init-list; not `*&`; a static downcast
+  stops (`Extended.unsure`, its tree that of `*static_cast<D*>(&x)` too). The machine creates the temporary where the
+  initializer evaluates it, only the evaluated operand's of a conditional, and the declaration owns it
+  (`State.extended`, `extendedBy`; C++ `extended`, `extendedBy`): destroyed with the reference in a block, just after
+  the variable at termination ([class.temporary]/11, [basic.start.term]/4), and on an exception leaving the
+  initialization; a reference read before its initialization completes is [basic.life]/3, /5's (`readAt`). The
+  returned reference ([stmt.return]/6), mem-initializers ([class.base.init]/8) and default member initializers (/13)
+  also see a cast's lvalue that designates a temporary (`boundTemp`). [I] The temporary a cast materializes for its
+  invented variable is extended also after a standard or user-defined conversion (the example's
+  `static_cast<const int&>(0)` reading; CWG 2666; Clang and GCC agree). Constant evaluation: `constPath` of `extend`,
+  `reachedExtends`/`extendedInits` (the temporaries the reference's evaluation reaches, judged with it and by
+  `TGlobal.classify`), `Consts.unusable` and `NotConstant.readTemp` for a temporary not of a const-qualified type
+  ([expr.const.init]/8), a scalar temporary created within the evaluation read as its prvalue's value; a class one
+  stops. No event, read or schema field: every log is unchanged. Bugs of earlier steps found and fixed, in both
+  tools: [expr.cond]/5 gave a prvalue for two xvalues of a non-class type (`const int& r = g ? S{1}.v : S{2}.v;`
+  exited 16 for 61, S5); the temporary a reference extends was declared first as a full-expression of its own, so
+  `const int& r = S{{T{5}.v, 0}}.a[f()];` destroyed `T{5}` before calling `f()` (S11); `const S& r{1};` for an
+  aggregate `S` was called ill-formed ([dcl.init.list]/3.10); the `D` temporary of `const B& r = D{};` was not a
+  const object (S42); reads of a temporary not of a const-qualified type that a usable reference extends were
+  constant (`constexpr const int& r = S{3}.v; static_assert(r == 3);` accepted, S41). Every earlier outcome, message
+  and log is unchanged. `Formal/RefTemp.lean` (`extendRoots_old`, `extendRoots_comma`, `extendRoots_cond_left`,
+  `boundTemp_var`, `boundTemp_old`, `bindRefWith_cast_direct`, `bindRefWith_cast_temp`, `condGlvalue_lvalue`,
+  `condGlvalue_class_xvalue`, `condGlvalue_prvalue`, `refPrvalue_*`, `constEval_load_temp`) proves the cheap
+  properties. Catalogue: `functional-braced-reference-temporary`, `dynamic-cast-lifetime-extension` (GCC),
+  `cstyle-cast-reference-temporary` (Clang and GCC), `cstyle-cast-reference-const-prvalue` (Clang), probes 2 of
+  `meminit-reference-temporary` and `dmi-reference-temporary`.
+- Next: what S43 leaves: a static_cast to a reference to a derived class of a temporary expression in a reference's
+  initializer (`later-temp-extend-downcast.cpp`: a node of its own for the reference downcast), class temporaries
+  within constant expressions (`later-cast-ref-temp-class-constant.cpp`, S41's `static_assert(S{3}.v == 3)` too),
+  reference members bound to temporaries in aggregate initialization (`later-cast-ref-temp-aggregate-member.cpp`), and
+  the C-style casts of CWG 2878 if it is resolved; then a const_cast of a bit-field if the draft settles it;
   `constexpr`/`inline` on an anonymous union if the draft settles it; constexpr functions and constructors, with the
   constant evaluation of calls, which lifts the [I]s of MODEL 14 that rest on there being none, and with them the
   static_assert-message that is an expression (`later-static-assert-message-expression.cpp`) and the [I]s of S41's

@@ -859,7 +859,11 @@ Where the work actually stands, and what was deliberately done out of order:
   notation by [expr.cast]/4's interpretations (const_cast, static_cast followed by const_cast; reinterpret_casts
   stop), with the const objects semantic analysis records and the machine's check of their modifications
   ([dcl.type.cv]/4) outside the construction and destruction of their most derived objects, no event, read or
-  schema field new (S42), and so
+  schema field new (S42), and the casts to reference types that bind a temporary (static_cast, C-style and
+  functional notation, functional notation with a braced-init-list) and the lifetime extension of a reference
+  variable by every form of [class.temporary]/6 (casts, `.*`, `,`, `?:` with a temporary per operand, created where
+  the initializer evaluates it and owned by the reference's declaration), with [expr.cond]/5's xvalues of
+  non-class types, no event, read or schema field new (S43), and so
   is overloading of functions, member functions,
   constructors and assignment operators (S3, S4); templates are not.
 - Step 1 is built for what the subset uses (S6):

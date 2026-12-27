@@ -1368,11 +1368,29 @@ initializer is the reference it binds, which is declared before it and named the
 only when its initialization, after the temporary's, is complete ([basic.life]/3; /5: properties apply only
 during the lifetime): `const S& r = S(r.a);` for a local is undefined as the use of a reference outside its
 lifetime (`ub-ref-own-init-temporary.cpp`; before S20 both tools stopped with an internal error, the reference
-having no object yet), and one with static storage duration binds a temporary that is a program object of its
-own (`TGlobal`, S19's state). A prvalue whose result object is a variable is that variable's initializer
+having no object yet). Since S43 the temporary is created by the reference's own initialization (`TExpr.extend`,
+below), so the reference's object exists but its cell holds no value yet: the machine reads a reference with an
+empty cell as one used before its initialization is complete (`readAt`, the message unchanged); before, the
+temporary was declared first and the reference's name was not yet in the frame. At namespace scope the
+reference's cell is zero-initialized, and its use there is an indirection through a null pointer value. A prvalue whose result object is a variable is that variable's initializer
 (above). A parameter cannot be named in a default argument ([dcl.fct.default]/9: "A parameter shall not appear
 as a potentially evaluated expression in a default argument", ill-formed, `ill-over-default-parameter.cpp`), is
 not in scope at the call where its argument is evaluated, and is initialized before the function's body runs.
+
+**[D]** (S43) The temporaries a reference extends ([class.temporary]/6) are created where the reference's initializer
+evaluates them: semantic analysis replaces each temporary of [class.temporary]/6's forms in the glvalue the reference
+binds by `TExpr.extend tmp static ty v` (C++ `TK::Extend`; `Elab.extendRoots`), which the machine evaluates as `temp`
+(its allocation zero-initialized first with static storage duration, as the variable of its own it was before), but
+lists in `State.extended` (C++ `Machine::extended`) instead of the full-expression's temporaries. The declaration
+whose initialization made them owns them: a block's declaration puts them before the reference in the list of the
+block's objects (destroyed with it, after the objects declared later and before those declared earlier,
+[class.temporary]/11; also when an exception leaves the initialization after one was created, `temp-extend-exception.cpp`),
+a variable with static storage duration records them (`State.extendedBy`, C++ `extendedBy`) and they are destroyed
+just after it at termination ([basic.start.term]/4). Of a glvalue conditional's two operands only the evaluated one's
+temporary exists, so only it is destroyed (`temp-extend-cond.cpp`). Before S43 the temporary was declared first, a
+declaration and a full-expression of its own: what the initializer evaluated after the temporary (a subscript's
+`f()`) came after the destruction of the initializer's other temporaries, a bug (`temp-extend-order-subscript.cpp`),
+and a comma's left operand and a conditional could not be represented.
 
 **[I]** A subobject without an entry inherits from the object it is a direct subobject of (`inheritState`):
 Unconstructed and Destructed pass down; a member or an element of an object in StartedConstructing is
@@ -1530,7 +1548,9 @@ results in undefined behavior". Semantic analysis decides which objects are cons
   data members, parameters of definitions and handlers' variables included; the temporaries a reference to const
   binds that it extends (`Obj.temp`; [dcl.init.ref]/5: "the temporary materialization conversion is applied,
   considering the type of the prvalue to be cv1 T4", a const type for the subset's references to const, or a
-  temporary of a const class prvalue of which a reference binds a subobject, `rootTempConst`) and the one a
+  temporary of a const class prvalue of which a reference binds a subobject, `extendRoots`; since S43 also the
+  temporary of a class prvalue a reference to const binds through its conversion to a base class, `refPrvalue`,
+  before a bug of S42) and the one a
   handler of a reference to const of a pointer type binds; the `type_info` objects ([expr.typeid]/1: an lvalue of
   type `const std::type_info`). The temporaries of full-expressions that are const objects are `TExpr.constObj`
   around their `temp` (C++ `TK::ConstObj`; `tempOf`): the temporary a parameter of reference to const type binds
@@ -1676,6 +1696,19 @@ is not a union; between two complete objects unequal, unless one points to the s
 end of another, [expr.eq]/4.1), the conversion to `bool` ([conv.bool]) and `!`, pointer arithmetic within an array
 object and the difference of two pointers into one ([expr.add]/4, /5), `E1.*E2`, and the equality of member pointer
 values by S18's `memPtrEq`.
+
+**[D]** (S43) A temporary a reference extends is `TExpr.extend` in the reference's initializer; `constPath` designates
+its root (`.obj (.temp tmp) static`), and the temporaries constant evaluation reaches through the glvalue
+(`reachedExtends`: through members, bases, subscripts, `.*`, a comma's right operand, the operand of a glvalue
+conditional its constant condition selects) have their initializations judged with the reference's
+(`extendedInits`: in `constexprVerdict` for a constexpr or potentially-constant reference, and in
+`TGlobal.classify`, which before judged the temporary's own `TGlobal`). Of those, a temporary of a const-qualified type
+is potentially usable in constant expressions ([expr.const.init]/8) and its values are kept (`storeConst`); the others
+are `Consts.unusable`, and reading one is `NotConstant.readTemp` (ill-formed with the rule in the message; before S43
+their values were read, a bug of S41: `ill-constexpr-reference-nonconst-temporary.cpp`). A scalar temporary created
+within the evaluation, a cast's to a reference type (`static_cast<const int&>(2) == 2`, `CR{4}`), is the value of its
+prvalue (`constEval` of `load (temp (basic _) v)`; [expr.const.core]/2: its lifetime began within the evaluation); a
+class temporary within a constant expression stops, as it did (`later-cast-ref-temp-class-constant.cpp`).
 
 `NotConstant` has two more rules, found by `whyNot` so that the program is ill-formed with the rule named:
 `unspecified` (an equality or relational operator whose result is unspecified, [expr.const.core]/2: [expr.eq]/4.1,
@@ -2636,10 +2669,10 @@ layout in `formal/Cxx/Sema/Types.lean`):
   ([basic.indet]/2); an `unsigned char` member carries its erroneous value
   (the exception of /2), and a `std::nullptr_t` is not read ([conv.lval]/3).
   Compilers copy the bytes, which erroneous behavior allows.
-- **[D]** A reference bound to a member of a temporary, through member access
-  and subscripts of an array operand, extends the temporary's lifetime
-  ([class.temporary]/6): it becomes an object declared first, with an ID of its own, as for
-  a reference bound to a temporary itself.
+- **[D]** A reference bound to a temporary, or to a subobject of one reached through the forms of
+  [class.temporary]/6, extends the temporary's lifetime: the temporary, with an ID of its own, is
+  created where the initializer evaluates it (`TExpr.extend`, section 9.1; until S43 it was declared
+  first, through member access and subscripts of an array operand only).
 - **[D]** A member access whose object expression designates an object of
   another type is undefined ([expr.ref]/10), and so is a class copy or an
   assignment through such a glvalue ([basic.lval]/11). `static_cast` from
@@ -2790,7 +2823,9 @@ layout in `formal/Cxx/Sema/Types.lean`):
   not define. We read it as a glvalue reached, by the forms of
   [class.temporary]/6, from a temporary materialized in the operand of the
   return statement, and apply it to a constituent reference of the returned
-  object as well ([intro.object]/12). Candidate editorial issue.
+  object as well ([intro.object]/12). Candidate editorial issue. Since S43 the forms include the casts'
+  lvalues that designate a temporary they bind (`boundTemp`: `return static_cast<const int&>(1);` and
+  `return (0, static_cast<const int&>(1));` are ill-formed), and so do [class.base.init]/8 and /13.
 - **[I]** [expr.static.cast]/12 makes the pointer value unspecified when the
   address does not satisfy the target's alignment. An allocation is aligned to
   its own type; a conversion whose alignment that does not guarantee stops as
@@ -4566,15 +4601,64 @@ and the `define` event's bases in `formal/Cxx/Sema/Lookup.lean`; `Sub` and the r
   followed by a const_cast need conversion functions, outside the subset. [I] A const_cast of a bit-field lvalue
   to a reference type stops: /4 converts "an lvalue of type T1" and neither it nor [class.bit]/3 says whether the
   result is a bit-field or what a reference to non-const naming it is; Clang and GCC reject it (candidate Core
-  issue; no test can live in `tests/run`). [I] A cast in C-style notation of a prvalue to a reference type stops,
-  as its static_cast does (`(int&)1`, `(S&)CS{1}`): read with an intermediate type `const int&` and `const S&` the
-  static_cast followed by a const_cast would bind a reference to non-const to a temporary; Clang rejects both, GCC
-  the first only (candidate Core issue: [expr.cast]/4 does not say which intermediate types are considered). Bugs of
+  issue; no test can live in `tests/run`). [I] (S42, rewritten in S43) A cast in C-style or functional notation
+  to a reference to a non-const type that a static_cast followed by a const_cast performs by binding a temporary or
+  an rvalue stops ("as a static_cast to a reference to const followed by a const_cast, of an rvalue or binding a
+  temporary ... CWG 2878"): by the letter of [expr.cast]/4 `(int&)1` and `(S&)CS{1}` are well-formed (the static_cast
+  to `const int&` and `const S&` is the only intermediate type that works, so /4's ambiguity rule does not apply), the
+  result an lvalue referring to a const temporary, and so is `(int&)l` for a `long l`, a temporary before the
+  reinterpret_cast interpretation; but CWG 2878 (open, "C-style casts to reference types": its `(B&)f()` is our
+  second form) asks EWG whether "static_cast, then const_cast" is the right model there, and Clang and GCC reject
+  the first, Clang the second, both reinterpret the third (catalogue `cstyle-cast-reference-temporary`,
+  `cstyle-cast-reference-const-prvalue`; `later-cast-ref-temp-cstyle-reinterpret.cpp`). Bugs of
   earlier steps found and fixed, in both tools: casts in C-style and functional notation that are only
   reinterpret_casts were called ill-formed ("cannot convert"): `(long*)&i`, `(long)&i`, `(S*)&i`, `(int*)1`, an
   enumeration to a pointer, `(long)nullptr`, between pointers to data members of different types and between
   pointers to unrelated incomplete classes; they stop now (`later-cast-reinterpret-*.cpp`); `(const int**)q` for
   `int** q`, a const_cast by /6, was called ill-formed and runs (`cast-away-const-two-levels.cpp`).
+- **[D]** (S43) Casts to reference types that bind a temporary ([expr.static.cast]/5, [expr.cast]/4,
+  [expr.type.conv]/2). `static_cast<T&>(E)` that does not bind directly is `T t(E);` (`staticCast`, C++
+  `Sema::staticCast`): the binding of `bindRefWith` with `RefUse.cast` (user-defined conversions as
+  [dcl.init.ref]/5.4.1), whose temporary is the full-expression's, a const object ([dcl.init.ref]/5's `cv1 T4`,
+  `TExpr.constObj`), the result an lvalue designating it; one that binds directly is the operand's glvalue as
+  before (`bindRefWith_cast_direct`). A reference to non-const that does not bind directly is ill-formed with
+  today's message (`static_cast<int&>(1)`), so is /2's prvalue of a base class without a converting constructor
+  (`static_cast<const D&>(B{1})`, now through /5). In C-style and functional notation the same through `castExpr`,
+  with the stop of the [I] above. Functional notation with a braced-init-list to a reference type (`CR{1}`, `CS{}`)
+  is [dcl.init.list]/3.9 (from the one element if the referenced type is reference-related to its type, without
+  narrowing) or /3.10 (a prvalue of the referenced type copy-list-initialized and bound; `RefUse.cast`), as the
+  arguments of S6 (`elabArg`) are; the variable `const S& r{1};` for an aggregate `S` is /3.10 too (before S43
+  called ill-formed, a bug). `dynamic_cast<B&>` to a base class now gives the operand's glvalue converted, not
+  `*&` of it (the same evaluation), so that [class.temporary]/6 can tell it from `*&x`.
+- **[D]** (S43) [class.temporary]/6's forms (`extendRoots`, C++ `Sema::extendRoots`): a temporary materialization
+  conversion (`temp`, `constObj temp`), member access with `.` and base class subobjects, subscripts of an array
+  operand, `.*` with a pointer to data member, a comma's right operand (its left operand stays in place, evaluated
+  first), either operand of a glvalue conditional (a temporary ID each; only the evaluated one is created), a
+  static_cast or const_cast (the operand's glvalue, with `base`s), a dynamic_cast to a base class (`base`s) or to
+  another class (`dynCastRef`), and a cast or functional notation with a braced-init-list materializing a temporary
+  of its own (`temp`). Not `*&` (`deref (addr _)`: `const int& r = *&static_cast<const int&>(1);` dangles,
+  `ub-cast-ref-temp-indirection.cpp`); a static downcast stops (the [I] on aggregate initialization above). On the
+  forms before S43 the same temporary is found, in the same place (`extendRoots_old`).
+- **[I]** (S43) [class.temporary]/6: the temporary a cast or functional notation materializes for the invented
+  variable `t` of [expr.static.cast]/5 or [expr.type.conv]/2 is extended by a reference bound to the result, also
+  where the prvalue comes from a standard conversion (`static_cast<const long&>(1.5)`, `(const long&)i`) or a
+  user-defined one (`static_cast<const T&>(S{3})` extends the `T`, not the `S`): the glvalue was "obtained through a
+  temporary materialization conversion", as the paragraph's example `static_cast<const int&>(0)` and its note
+  `(const int&)1` read it, though the operand is no glvalue for the cast bullet and `t` is itself a reference whose
+  temporary would persist "for the lifetime of the reference" `t`, a lifetime the draft does not give. CWG 2666
+  (drafting) proposes exactly this reading for the user-defined case; Clang and GCC extend all of them.
+- **[D]** (S43) [expr.cond]/5: "glvalues of the same value category and the same type" give that category, so two
+  xvalues of a non-class type give an xvalue (`condGlvalue`), a bit-field if one is, their const combined (/4.2);
+  before S43 they gave a prvalue, a bug of S5: `const int& r = g ? S{1}.v : S{2}.v;` bound a new temporary and
+  `S{1}` was destroyed at the end of the full-expression (exit 16 for Clang's and GCC's 61, `cond-xvalue-int.cpp`).
+  The other forms probed (a comma with an xvalue right operand, two bit-field xvalues, an argument) gave the right
+  results. Lvalues and class xvalues are unchanged (`condGlvalue_lvalue`, `condGlvalue_class_xvalue`).
+- **[I]** (S43) GCC 16 destroys at termination the temporary of the operand of a conditional at namespace scope
+  that was not evaluated (`const int& r = g ? S{5}.v : S{6}.v;` prints `6` too, a never-constructed object); the
+  catalogue's probes observe exit statuses only, written before termination, so it is recorded here, not
+  catalogued. GCC also does not extend through a dynamic_cast (`dynamic-cast-lifetime-extension`) and binds a
+  temporary for `CR{i}` (`functional-braced-reference-temporary`); GCC accepts the mem-initializer and default
+  member initializer forms (probes 2 of `meminit-reference-temporary`, `dmi-reference-temporary`).
 - **[I]** (S34) `before` collates the names byte by byte (`std::type_info::before` in the header), as
   libstdc++ does for names of types with external linkage; libc++ on arm64 Darwin compares the addresses of
   the names of types with external linkage, so tests show only that it is irreflexive and asymmetric
@@ -5270,8 +5354,11 @@ Interim simplifications, each to be replaced as the build order advances:
   accept it too.
 - **[I]** A reference member bound to a temporary in aggregate
   initialization, which [class.temporary]/6 would extend, is rejected as not
-  in the reference yet; so is a reference variable bound to a subobject of a
-  temporary reached other than by member access and subscripts.
+  in the reference yet, also through a cast (`later-cast-ref-temp-aggregate-member.cpp`). Since S43 a
+  reference variable extends the temporaries of all of [class.temporary]/6's forms but one: a static_cast to a
+  reference to a derived class of a temporary expression refers to its complete object, but its typed tree,
+  `*` of a downcast of `&`, is also that of `*static_cast<const D*>(&x)`, which extends nothing, so it stops
+  (`Extended.unsure`, `later-temp-extend-downcast.cpp`); a dynamic_cast's is `TExpr.dynCastRef`, its own.
 - **[I]** Memory is one cell per scalar, not bits (section 9.1), a bit-field
   included. Nothing in the subset can observe the difference, since it has no way
   to reinterpret storage.
@@ -5330,12 +5417,12 @@ Interim simplifications, each to be replaced as the build order advances:
   - the return with operand 0 at the end of `main` ([basic.start.main]/5), now a statement of its
     body instead of a case the machine made for a function named `main`.
 - **[D]** The machine's objects are its allocations, and a variable (section 3) is not its object
-  ([basic.pre]/7, [intro.object]/1). The machine gives a variable with static storage duration, and
-  a temporary bound to a reference with static storage duration, one allocation for the program
-  (`State.globals`, by `Obj`: a `VarId` or a `TempId`); and a parameter, a variable with automatic
-  storage duration, or a temporary bound to a reference with automatic storage duration, a new
-  allocation at each execution of its declaration in each call, found in the frame by its ID, the
-  latest first (`Frame.locals`; [basic.stc.auto]/1, [stmt.dcl]/2): the parameters and locals of a
+  ([basic.pre]/7, [intro.object]/1). The machine gives a variable with static storage duration one
+  allocation for the program (`State.globals`, by `Obj`); and a parameter or a variable with automatic
+  storage duration a new allocation at each execution of its declaration in each call, found in the
+  frame by its ID, the latest first; a temporary a reference extends gets its allocation when the
+  reference's initialization evaluates it (since S43, `TExpr.extend`, section 9.1; before, it was a
+  declaration of its own, `TGlobal` or `decl`, found by its `TempId`) (`Frame.locals`; [basic.stc.auto]/1, [stmt.dcl]/2): the parameters and locals of a
   recursive call, and the locals of a loop's body in each iteration, are objects of their own
   (`entity-var-objects-per-call.cpp`). Since S11 variables and temporaries no longer share a counter
   (`Env.nextId` is gone): a variable's ID is its entry in the table of variables, a named temporary's
