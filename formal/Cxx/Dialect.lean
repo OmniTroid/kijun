@@ -609,9 +609,9 @@ def catalogue : List Entry := [
     behavior := "GCC accepts the constructor without checking the mem-initializer of the virtual base class of the abstract class."
     switch := none
     clang := .lacks probed, gcc := .has probed, msvc := .unknown },
-  { id := "constexpr-virtual-base", kind := .missing, rules := ["[class.default.ctor]/4", "[expr.const.init]", "[basic.start.static]/2"]
-    standard := "The implicitly-defined default constructor is constexpr, of a class with a virtual base class too, so a variable with static storage duration of such a class initialized by it is constant-initialized, before any dynamic initialization."
-    behavior := "Clang initializes the variable dynamically, in the order of the definitions, so an earlier dynamic initializer sees it zero-initialized."
+  { id := "constexpr-virtual-base", kind := .missing, rules := ["[class.default.ctor]/4", "[expr.const.init]", "[basic.start.static]/2", "[basic.types.general]/9", "[dcl.constexpr]/6"]
+    standard := "The implicitly-defined default constructor is constexpr, of a class with a virtual base class too, so a variable with static storage duration of such a class initialized by it is constant-initialized, before any dynamic initialization (probe 1); and such a class is a literal type, so `constexpr D d{};` is well-formed (probe 2, since S40)."
+    behavior := "Clang initializes the variable dynamically, in the order of the definitions, so an earlier dynamic initializer sees it zero-initialized, and rejects the constexpr variable, calling the type not literal."
     switch := none
     clang := .has probed, gcc := .lacks probed, msvc := .unknown },
   { id := "memptr-conversion-undefined-constant", kind := .extension, rules := ["[conv.mem]/2", "[expr.const.core]/2"]
@@ -958,7 +958,47 @@ def catalogue : List Entry := [
     standard := "The defaulted default constructor of a union is deleted only for the reasons of [class.default.ctor]/2, none of which concerns a variant member with a non-trivial default constructor (P3074R7 removed that bullet); it is trivial (/3), and default-initialization of `union U { S s; int i; };` initializes no member, so `U u;` and a static anonymous union with such a member are well-formed."
     behavior := "Clang and GCC reject the default-initialization, calling the union's default constructor deleted, as before P3074R7."
     switch := none
-    clang := .has probed, gcc := .has probed, msvc := .unknown }
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "constexpr-automatic-reference", kind := .missing, rules := ["[expr.const.init]/2", "[expr.const.init]/3", "[expr.const.init]/4", "[dcl.constexpr]/6"]
+    standard := "An object with automatic storage duration is constexpr-referenceable from a point in the same function (the smallest enclosing scopes that are not block scopes are one function parameter scope), so a constexpr variable at block scope with automatic storage duration may hold its address or refer to it: `constexpr int& ar = x;` ([dcl.constexpr]/6's example, probe 1), `constexpr int* p = &x;` (probe 2), and a constexpr reference bound to a temporary whose lifetime is extended to it (probe 3) are well-formed (P2686R5)."
+    behavior := "Clang and GCC reject them: the initializer is not a constant expression."
+    switch := none
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "duplicate-constexpr-specifier", kind := .extension, rules := ["[dcl.spec.general]/2"]
+    standard := "At most one of constexpr, consteval and constinit appears in a decl-specifier-seq: `constexpr constexpr int x = 1;` (probe 1) and the member-declaration `static constexpr constexpr int n = 1;` (probe 2) are ill-formed."
+    behavior := "Clang accepts them with a warning (-Wduplicate-decl-specifier); GCC rejects them."
+    switch := none
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown },
+  { id := "duplicate-inline-specifier", kind := .extension, rules := ["[dcl.spec.general]/2"]
+    standard := "At most one inline appears in a decl-specifier-seq: `inline inline int v = 1;` (probe 1) and the member-declaration `static inline inline int n = 5;` (probe 2) are ill-formed."
+    behavior := "Clang accepts them with a warning (-Wduplicate-decl-specifier); GCC rejects them."
+    switch := none
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown },
+  { id := "inline-after-definition", kind := .extension, rules := ["[dcl.inline]/4"]
+    standard := "If a definition of a function is reachable at the point of its first declaration as inline, the program is ill-formed: `int g() { return 4; } inline int g();`."
+    behavior := "GCC accepts it without a diagnostic; Clang rejects it."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "inline-block-function", kind := .extension, rules := ["[dcl.inline]/1"]
+    standard := "The inline specifier shall not appear on a block scope declaration: `inline int f();` in a function body is ill-formed."
+    behavior := "GCC accepts the block-scope function declaration without a diagnostic; Clang rejects it."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "constexpr-enum-out-of-range", kind := .extension, rules := ["[expr.const.core]/2", "[expr.static.cast]/8", "[dcl.constexpr]/6"]
+    standard := "Converting 5 to an enumeration without a fixed underlying type whose values are 0 and 1 has undefined behavior, so it is not a core constant expression and `constexpr E e = static_cast<E>(5);` is ill-formed."
+    behavior := "GCC accepts it; Clang rejects it."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "constexpr-polymorphic-value-initialization", kind := .missing, rules := ["[dcl.constexpr]/6", "[basic.types.general]/9", "[class.default.ctor]/4"]
+    standard := "A polymorphic class with no user-provided constructor has an implicitly defined default constructor, which is constexpr, so it is a literal type and `constexpr B b{};` (value-initialization) is a constant initialization."
+    behavior := "GCC rejects it (the virtual table pointer is not a constant expression); Clang accepts it."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "constexpr-value-initialization-dmi", kind := .missing, rules := ["[dcl.constexpr]/6", "[dcl.init.general]/9"]
+    standard := "Value-initialization of an aggregate with a default member initializer by `S()` or `S{}` is a constant expression: `constexpr S s = S();` and `constexpr S t = S{};` are well-formed."
+    behavior := "GCC 16 rejects them, calling the variable incompletely initialized; Clang accepts them."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown }
 ]
 
 /-- The catalogue and the dialects agree: where an entry is modelled and a compiler's
