@@ -1822,7 +1822,14 @@ arithmetic and `&*p` initialize variables with static storage duration by consta
 evaluation does not know the type of the root's object it keeps S40's syntactic test. A block variable with static
 storage duration whose constant initializer reads an automatic variable gets its values as expressions
 (`Env.litOfVal`: a pointer as the address of the subobject or the subscript's pointer, none for a pointer into a
-string literal object, whose evaluation again could give another object).
+string literal object, whose evaluation again could give another object). **[D]** (S47) The subobject's glvalue
+(`glvAt`) follows its canonical path: members and non-virtual bases by `TExpr.member`, and the index of a virtual base
+class after a most derived object's members (`Layouts.canon`) by `TExpr.base` along base-specifiers to it, the last
+through the place of the virtual base class among a class's bases (`vbaseSteps`, `baseChain`), which `constPath`
+(S46) and the machine take to that subobject; before S47 such a pointer had no expression and the declaration stopped
+(`constexpr-block-static-virtual-base-pointer.cpp`: a most derived object, a member, an array element, a virtual base
+of a virtual base). `Formal/FoldVirtual.lean`: `glvAt_old` (where S46's `glvAt` gave an expression the new one gives
+the same).
 
 **[D]** (S41) A static_assert-declaration ([dcl.pre]/13): its constant-expression, contextually converted to `bool`
 ([conv.general]/4, `toBool`; narrowing allowed, /14's example), is classified as a constexpr initializer is
@@ -3126,9 +3133,8 @@ Constructors (`selectCtor`, `copyFrom`, `classArgs`, `ctorInitsOf` and `elabClas
   erroneous; the machine sees zero.
 - **[I]** Not accepted yet: a parenthesized aggregate initialization
   ([dcl.init.general]/16.6.2.2, `T x(a, b)` for an aggregate), a constructor defaulted
-  or deleted outside its class, and a
-  declaration `T x(U(...))` whose parenthesized list starts with a type
-  ([dcl.ambig.res]/1 needs a trial parse of a parameter list).
+  or deleted outside its class. (Until S47 also a declaration `T x(U(...))` whose parenthesized list starts with a
+  type; since S47 [dcl.ambig.res]/1's trial parse decides it, section 14's [D] on `couldBeParams`.)
 
 Destructors and the end of lifetimes (`destroyObj`, `fullExprD` and `destroyAll` in
 `formal/Cxx/Eval/Machine.lean`):
@@ -3180,8 +3186,10 @@ Destructors and the end of lifetimes (`destroyObj`, `fullExprD` and `destroyAll`
   initialization whose element has a destructor inaccessible from there (catalogue entry
   aggregate-element-destructor-access).
 - **[I]** A class prvalue in an unevaluated operand that is not materialized creates no object, so
-  `sizeof(X())` does not invoke the destructor of X ([class.temporary]/1, [expr.sizeof]/1); Clang
-  rejects it for a deleted destructor (catalogue entry unevaluated-prvalue-destructor).
+  `sizeof(X{})` and `sizeof(X())` do not invoke the destructor of X ([class.temporary]/1, [expr.sizeof]/1; `X()` is an
+  expression there by [dcl.ambig.res]/2 and [dcl.name]/1, S47); Clang and GCC reject the first for a deleted
+  destructor (catalogue entry unevaluated-prvalue-destructor), and on the second deviate for another reason, taking
+  `X()` for a function type (`sizeof-function-type`, probe 2, the probe of this [I]).
 - **[I]** Policy for CWG2999 and CWG3189: the bullet of [class.dtor]/7 for unions that P3074R7 added
   (the defaulted destructor of a union is deleted where its default constructor is not trivial, as
   with a default member initializer) is not applied; read strictly it makes `union U { int a = 5; };
@@ -4213,18 +4221,72 @@ and the `define` event's bases in `formal/Cxx/Sema/Lookup.lean`; `Sub` and the r
   ([expr.const.core]/2), never arises in one.
 - **[D]** (S34, replacing S33's [I] "`typeid` stops in the parser") `typeid ( type-id )` and `typeid (
   expression )` are postfix-expressions of both parsers (`Expr.typeidType`, `.typeidExpr`; C++
-  `EKind::TypeidType`, `TypeidExpr`), the ambiguity resolved as for `sizeof` ([dcl.ambig.res]/2: a construct
+  `EKind::TypeidType`, `TypeidExpr`), the ambiguity resolved by [dcl.ambig.res]/2 (a construct
   that could be a type-id is one, `typeIdInParens`), with no new event or read. The one function type the
   subset's type-ids model is `T()` or `T(void)` (`Parse.fnTypeId`, C++ `Types::func`), which /2 makes the
-  type-id of `typeid(T())` and `sizeof(T())`; any other parenthesized abstract declarator or
-  parameter-declaration-clause there (`fnTypeIdFollows`: `(` then `)`, a ptr-operator, `...` or a type, and
-  groups up to the closing `)`) stops ("a function type or a parenthesized abstract declarator in a type-id
-  is not in the reference yet", `later-typeid-function-parameters.cpp`). **Bug found and fixed**:
-  `sizeof(X())` was analyzed as the size of a value-initialized `X`, so an ill-formed program ran (sizeof of
-  a function type, [expr.sizeof]/1, now "sizeof applied to a function type"), and the catalogue entry
-  `unevaluated-prvalue-destructor` rested on that reading; its probe is `sizeof(X{})` now (Clang and GCC
-  both reject it), and GCC's acceptance of `sizeof(X())` is the entry `sizeof-function-type`; `sizeof(void(*)(int))`,
-  which was called ill-formed ("expected an expression"), stops as not in the reference yet.
+  type-id of `typeid(T())`; any other parenthesized abstract declarator or parameter-declaration-clause there
+  (`fnTypeIdFollows`, since S47 `funTypeIdFollows || nofunTypeIdFollows`, below) stops ("a function type or a
+  parenthesized abstract declarator in a type-id is not in the reference yet", `later-typeid-function-parameters.cpp`).
+  S34 also took `sizeof(X())` for sizeof of the type-id "function returning X" and called it ill-formed, and called
+  that a bug fixed; under the tracked draft that was itself a bug, fixed by S47 (next entry): sizeof's operand is a
+  nofun-type-id, which `X()` is not. `sizeof(void(*)(int))`, which was called ill-formed ("expected an expression"),
+  stops as not in the reference yet.
+- **[D]** (S47, correcting S34) `sizeof ( nofun-type-id )` and `alignof ( nofun-type-id )` ([expr.unary.general]/1;
+  CWG2228, "Ambiguity resolution for cast to function type", introduced the nofun-type-id, draft commit 89cf362ef):
+  [dcl.name]/1's `nofun-type-id: type-specifier-seq nofun-declarator?`, whose `noptr-nofun-declarator:
+  noptr-nofun-declarator parameters-and-qualifiers | noptr-nofun-declarator? [ constant-expression? ] | (
+  ptr-nofun-declarator )` puts parameters-and-qualifiers only after a noptr-nofun-declarator. So `T(*)()`, `T(&)[2]`,
+  `T(*)`, `T(C::*)` and `T[2]` are nofun-type-ids and `T()`, `T(void)`, `T(int)`, `T(...)` and `T*()` are not; and
+  [dcl.ambig.res]/2's note "No such ambiguity can arise between an expression and a nofun-type-id" with its example
+  (`sizeof(int());  // expression`, `(int())+1;  // expression`, `sizeof(B()->C[1]);  // OK`). Both parsers recognize
+  declarators by purely syntactic shapes (`ptrShapes`, `noptrShapes`, `suffixShapes`, `clauseShapes`, `paramShapes`,
+  `declSpecShape` in `Parser.lean`, the same names in `parse.cpp`; names told apart only as type names or not,
+  [stmt.ambig]/3; every reading as the tokens after it): `nofunTypeIdFollows` (a type-specifier-seq, ptr-operators,
+  then a nofun-declarator starting with `(` up to the closing `)`) and `funTypeIdFollows` (an abstract declarator whose
+  first part is parameters-and-qualifiers). After `sizeof (` a nofun-type-id with a parenthesized declarator stops as
+  before, a type-id the subset models (`typeIdInParens`) is the type, and anything else is an expression: `sizeof(X())`
+  is the size of a value-initialized `X` prvalue in an unevaluated operand (not materialized: the [I] on unevaluated
+  prvalues in "Destructors" applies), `sizeof(int(a))`, `sizeof(X(M(1)))` and `sizeof(int(*(&a)))` are expressions,
+  `sizeof(X(void))` and `sizeof(int(int))` expressions that do not parse ("expected '('", both tools). `alignof` has no
+  expression form: `alignof(X())` is ill-formed with the rule in the message (`alignofNofun`; before "expected ')'").
+  The cast notation `( nofun-type-id ) cast-expression` ([expr.cast]/2) asks `nofunTypeIdFollows` first too, so
+  `(int())+1` is an addition by the grammar (before S47 by `typeIdInParens` alone) and `((int(&)[2])a)` stops.
+  "sizeof applied to a function type" ([expr.sizeof]/1) stays in semantic analysis though no type-id reaches it today:
+  a typedef-name of function type would (`typedef int F();` stops, so `sizeof(F)` cannot be tested yet). `typeid (
+  type-id )` keeps `T()` (`typeid(T())` is the function type); its test is the disjunction, so `typeid(X(M(1)))` is an
+  expression (before a stop, `typeid-functional-cast-argument.cpp`). **Bugs found and fixed**, in both tools:
+  `sizeof(int(C::*))` and `typeid(int(C::*))` ("expected a member name after '::'"), `alignof(int(*)())` ("expected
+  ')'"), `((int(&)[2])a)` ("expected an expression") and the alias-declaration `using F = int();` ("expected ';'") were
+  called ill-formed; they stop now (`later-sizeof-member-pointer-parenthesized.cpp`,
+  `later-typeid-member-pointer-parenthesized.cpp`, `later-alignof-function-pointer.cpp`,
+  `later-cstyle-cast-reference-to-array.cpp`, `later-alias-declaration-function-type.cpp`). Catalogue:
+  `sizeof-function-type` (rewritten: Clang rejects `sizeof(X())`, `sizeof(int())` and `sizeof(int(unsigned(a)))` as
+  sizeof of a function type, GCC gives 1), `sizeof-function-type-accepted`, `alignof-function-type` (GCC),
+  `alignof-expression`, `cstyle-cast-value-initialization` (Clang and GCC), `sizeof-trailing-return-type-expression`
+  (GCC). `Formal/AmbigRes.lean`: `fnTypeIdFollows_split`, `nofunTypeIdFollows_unit`, `nofunTypeIdFollows_void`,
+  `noptrShapes_nofun_ptrfn` and their lemmas.
+- **[D]** (S47) [dcl.ambig.res]/1 after a declarator's `(`: a purely syntactic trial parse, `couldBeParams` (both
+  parsers): `startsParams`'s first token (so no initializer taken before becomes a function declaration), no type name
+  followed by a braced-init-list (S44), and some reading of a parameter-declaration-clause and its `)` by the shapes
+  above: parameter-declarations (a decl-specifier-seq, its keywords that `params` rejects with a rule, such as
+  `static`, `constexpr` and `inline`, included, and a type name only where no type specifier precedes it,
+  [dcl.spec.general]/3), declarators or abstract declarators with ptr-operators, declarator-ids (qualified too),
+  parenthesized declarators and suffixes, `= initializer-clause`, `,` and `...`; [dcl.ambig.res]/3 (a type name right
+  after `(` begins a parameter-declaration-clause, never a declarator); /1's last sentence (a declarator with a
+  trailing-return-type makes a declaration only after `auto`: no reading takes the `->` otherwise). True: a function
+  declaration, as before; false: `( expression-list )`, at namespace and block scope, for block statics, later
+  declarators and for-init-statements (`Q q(M(1));`, `Q q(M(n + 1));`, `Q r(M(4), 0);`, `S x(int(a) + 1);`,
+  `S a(B()->C);`). In a member-declaration a false answer is ill-formed: a member-declarator has no initializer in
+  parentheses ([class.mem.general]/1, `memberParenInit`; `struct R { Q q(M(1)); };`, before a stop). In `params`
+  ([dcl.fct]/3, [dcl.meaning.general]) redundant parentheses around a parameter's declarator-id and its ptr-operators
+  (`int(a)`, `M((m))`, `int(*p)`, `int(&r)`, `parenDeclarator`) declare what the declarator in them does, with the
+  same events; what remains a function type or an array type stops as before (`S w(int());`, `int f(int(C));`,
+  `int(a)[2]`). No new event, read or schema field: the function declarations that ran before give the same events,
+  the object declarations that stopped give their initializers' events, and only `lookup-vexing-parse-param.cpp`
+  (`int x(int(a));`, now a function that runs) changed among the earlier programs. `Formal/AmbigRes.lean`:
+  `couldBeParams_starts`, `couldBeParams_braceCast`, `couldBeParams_close`, `couldBeParams_void`, `couldBeParams_named`,
+  `couldBeParams_trailing`. Catalogue: `object-declaration-trailing-return-type` (GCC takes `S a(B()->C);` for a
+  function declaration; `ub-dcl-ambig-res-trailing-arrow.cpp` is the reference's outcome).
   `reinterpret_cast` and `const_cast` stop as before ("this cast is not in the reference yet").
 - **[D]** (S36) Anonymous unions of namespaces ([class.union.anon]/1, /2): `static union { ... };` in every
   namespace, and `union { ... };` in a namespace with internal linkage ([basic.link]/4: an unnamed namespace and
@@ -4815,7 +4877,8 @@ and the `define` event's bases in `formal/Cxx/Sema/Lookup.lean`; `Sub` and the r
   the list (`temp-extend-aggregate-list-class.cpp`, `temp-extend-aggregate-scalar.cpp`). (3) [dcl.ambig.res]/1: `Q
   q(M{1});`, a type name followed by a braced-init-list after a declarator's `(`, was taken for a parameter-declaration
   and called ill-formed ("expected ')'"), at namespace and block scope, for block statics and members
-  (`Parse.startsParams`, `braceCastAt`; `dcl-ambig-res-brace-cast.cpp`).
+  (`Parse.startsParams`, `braceCastAt`; `dcl-ambig-res-brace-cast.cpp`); since S47 part of the trial parse
+  `couldBeParams` ([D] (S47) on [dcl.ambig.res]/1 below).
 - **[D]** (S45) Owners of temporaries that are not declarations ([class.temporary]/6, [expr.call]/7, [except.throw]/3):
   a by-value parameter's initialization (`Env.paramValue`, at every argument conversion: `argStd`, `argConv`,
   `Arg.ofR`, `callArgs`, so functions, member functions, constructors, inherited constructors, operator calls and

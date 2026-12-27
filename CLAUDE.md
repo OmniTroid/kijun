@@ -131,7 +131,8 @@ DESIGN.md, build order).
   downcast of a temporary (S44, below); and the owners of those temporaries that by-value parameters and the exception
   object bind, with the policy entry of [expr.call]/7 for parameters with reference members (S45, below); and the
   constant evaluation of conversions between pointers to base and derived classes, with the policy's second choice of
-  when a parameter is destroyed (S46, below).
+  when a parameter is destroyed (S46, below); and [dcl.ambig.res] by the tracked draft: sizeof's nofun-type-id and the
+  trial parse after a declarator's `(` (S47, below).
   `tests/run/run.py` checks each
   program's result against its expectation and against binaries built by the
   compilers.
@@ -648,11 +649,10 @@ DESIGN.md, build order).
   [class.base.init]/18, [class.cdtor]/5; `typeidClass`), reads the record and gives that class's object, and throws
   `Program.badTypeid` for /3's null pointer. Policy entries of component 12: one object per type, `name()` the
   mangled name, `before`'s collation, `hash_code`, the objects' dynamic type and their never being destroyed.
-  `agreement.sh` runs programs with `typeid` under `--terminate-unwind full` too. Bugs found and fixed: `sizeof(X())`
-  ran as the size of an `X` though [dcl.ambig.res]/2 makes it sizeof of a function type, ill-formed (S14's open
-  item) (and the catalogue
-  entry `unevaluated-prvalue-destructor` rested on that reading; its probe is `sizeof(X{})` now); `sizeof(void(*)(int))`
-  was called ill-formed and stops now. `Formal/Typeid.lean` (`typeidTy_ref`, `typeidTy_const_array`, `typeidTy_idem`,
+  `agreement.sh` runs programs with `typeid` under `--terminate-unwind full` too. S34 also took `sizeof(X())` for sizeof of a
+  function type and called it ill-formed (with `unevaluated-prvalue-destructor`'s probe changed to `sizeof(X{})`); under
+  the tracked draft that was wrong, sizeof's operand being a nofun-type-id (S47 fixed it). Bug found and fixed:
+  `sizeof(void(*)(int))` was called ill-formed and stops now. `Formal/Typeid.lean` (`typeidTy_ref`, `typeidTy_const_array`, `typeidTy_idem`,
   `mangle_basic_injective`, `typeInfoTys_none`, `badTypeid_matches_self`, `badTypeid_matches_base`) and
   `Formal/Overload.lean` (`rewriteTie_asymm`, `betterOperator_asymm`, `selectOperator_correct`,
   `rewritten_not_better`, `betterOperator_plain`) prove the cheap properties. Catalogue: `sizeof-function-type` (GCC),
@@ -1120,10 +1120,37 @@ DESIGN.md, build order).
   `constexpr-virtual-base-conversion-through-subobject`, `constexpr-downcast-wrong-object`,
   `constexpr-base-conversion-past-the-end` (GCC), `constexpr-dynamic-cast-pointer-static-object` (Clang; candidate Core
   issue), probe 3 of `constexpr-pointer-base-subobject-order`, probe 5 of `constexpr-reference-class-temporary`.
-- Next: what S46 leaves: a proof that `constInit` accepts everything it accepted before (monotone; the snapshot shows it,
-  no proof), [class.temporary]/3's copies of trivially copyable parameters if a policy entry needs them, and a folded
-  block static's pointer into a virtual base class subobject (`Env.litOfVal`'s `glvAt` cannot name one; it stops);
-  then the other forms [dcl.ambig.res]/1 makes expressions after a declarator's `(` (`Q q(M(1));`); then class
+- [dcl.ambig.res] by the tracked draft (S47, MODEL.md 9.2 and 14, DESIGN.md step 5). `sizeof ( nofun-type-id )` and
+  `alignof ( nofun-type-id )` ([expr.unary.general]/1; CWG2228): [dcl.name]/1 puts parameters-and-qualifiers of a
+  nofun-declarator only after a noptr-nofun-declarator, so `T()`, `T(void)`, `T(int)` are no nofun-type-ids and
+  `sizeof(X())` is the size of a value-initialized `X`, an unevaluated operand not materialized (S34's reading reversed);
+  both parsers recognize declarators by purely syntactic shapes (`ptrShapes`, `noptrShapes`, `suffixShapes`,
+  `clauseShapes`, `paramShapes`, `declSpecShape`; names only as type names or not, [stmt.ambig]/3), with
+  `nofunTypeIdFollows` (a nofun-type-id with a parenthesized declarator: stops) and `funTypeIdFollows` (no
+  nofun-type-id) after `sizeof (`, `alignof (` (`alignof(X())` ill-formed with [expr.alignof]/1 in the message), a cast's
+  `(` ([expr.cast]/2: `(int())+1` an addition by the grammar) and `typeid (` (their disjunction: `typeid(T())` unchanged,
+  `typeid(X(M(1)))` an expression). [dcl.ambig.res]/1 after a declarator's `(`: `couldBeParams` (startsParams's first
+  token, no braced cast, and a reading of a parameter-declaration-clause and its `)`, /3 and /1's trailing-return-type
+  sentence included) replaces `startsParams` at every use: false gives `( expression-list )` at namespace and block
+  scope, for block statics, later declarators and for-init-statements (`Q q(M(1));`, `Q r(M(4), 0);`, `S a(B()->C);`),
+  and in a member-declaration [class.mem.general]/1's error (`memberParenInit`); in `params` redundant parentheses around
+  a parameter's declarator-id and ptr-operators (`int(a)`, `M((m))`, `int(*p)`, `int(&r)`; [dcl.fct]/3,
+  `parenDeclarator`) declare it as without them, with the same events. A folded block static's pointer into a virtual
+  base class subobject runs (`glvAt` through `vbaseSteps`, `baseChain`: `TExpr.base` along base-specifiers, as
+  `constPath` reads it). No event, read or schema field. Bugs of earlier steps found and fixed, in both tools: S34's
+  `sizeof(X())` (ill-formed for a well-formed program); `sizeof(int(C::*))`, `typeid(int(C::*))`, `alignof(int(*)())`,
+  `((int(&)[2])a)` and `using F = int();` were called ill-formed (they stop now). Every earlier outcome, message and
+  log is unchanged but `lookup-vexing-parse-param.cpp`'s (`int x(int(a));`, a stop, now runs) and the catalogue probe
+  of `sizeof-function-type`. `Formal/AmbigRes.lean` (`fnTypeIdFollows_split`, `nofunTypeIdFollows_unit`,
+  `nofunTypeIdFollows_void`, `noptrShapes_nofun_ptrfn`, `couldBeParams_starts`, `couldBeParams_braceCast`,
+  `couldBeParams_close`, `couldBeParams_void`, `couldBeParams_named`, `couldBeParams_trailing` and their lemmas) and
+  `Formal/FoldVirtual.lean` (`glvAt_old`) prove the cheap properties. Catalogue: `sizeof-function-type` (rewritten,
+  Clang and GCC, 4 probes), `sizeof-function-type-accepted`, `alignof-function-type`,
+  `sizeof-trailing-return-type-expression`, `object-declaration-trailing-return-type` (GCC), `alignof-expression`,
+  `cstyle-cast-value-initialization` (Clang and GCC).
+- Next: what S47 leaves: a proof that `constInit` accepts everything it accepted before S46 (monotone; the snapshot shows
+  it, no proof), and [class.temporary]/3's copies of trivially copyable parameters if a policy entry needs them (none
+  does); then class
   temporaries within constant expressions (`later-cast-ref-temp-class-constant.cpp`, S41's `static_assert(S{3}.v ==
   3)`); then `dynamic_cast` in constant initializers (`later-dyncast-constexpr.cpp`; `void* v =
   dynamic_cast<void*>(&d);` is dynamic today), with [expr.const.core]/2's constexpr-unknown dynamic types and the
@@ -1142,7 +1169,11 @@ DESIGN.md, build order).
   then function types with
   parameters and parenthesized abstract declarators in type-ids, with const return types in function types
   (`later-typedef-const-function-type.cpp`) and array parameters (`later-typedef-array-parameter.cpp`,
-  [dcl.fct]/5's adjustment); the
+  [dcl.fct]/5's adjustment), function-type parameters (`later-dcl-ambig-res-function-type-parameter.cpp`,
+  `later-dcl-ambig-res-type-name-in-parentheses.cpp`), the nofun-type-ids with parenthesized declarators S47 stops on
+  (`later-sizeof-member-pointer-parenthesized.cpp`, `later-alignof-function-pointer.cpp`,
+  `later-cstyle-cast-reference-to-array.cpp`), type aliases of function types (`later-alias-declaration-function-type.cpp`,
+  and with them `sizeof(F)` for a typedef-name of function type, which semantic analysis already rejects); the
   alias-declaration that defines a class or an enumeration (S38's [I], after `const` too) if the draft settles
   whether it gives a typedef name for linkage purposes; the forms S37 and S38 leave as stops if a sound rule
   appears (the discriminator where both compilers number alike, a local class of a constructor or destructor,

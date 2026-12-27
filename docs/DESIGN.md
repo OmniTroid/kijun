@@ -879,7 +879,11 @@ Where the work actually stands, and what was deliberately done out of order:
   class too, the downcasts and the reference downcast of a temporary; constant initialization of the variables they
   initialize, which the machine performs without the run-time checks of construction states, [expr.const.core]/9), with
   the policy's second choice of [expr.call]/7, every parameter destroyed when its function exits, no event, read or
-  schema field new (S46), and so is overloading of functions, member functions,
+  schema field new (S46), and [dcl.ambig.res] by the tracked draft: sizeof and alignof take a nofun-type-id
+  (CWG2228; `sizeof(X())` the size of a value-initialized `X`), a purely syntactic trial parse after a declarator's `(`
+  telling a parameter-declaration-clause from an initializer (`Q q(M(1));` an object, `S v(int(a));` a function, with
+  /1's trailing-return-type sentence), redundant parentheses around a parameter's declarator-id, and a folded block
+  static's pointer into a virtual base class subobject, no event, read or schema field new (S47), and so is overloading of functions, member functions,
   constructors and assignment operators (S3, S4); templates are not.
 - Step 1 is built for what the subset uses (S6):
   - the schema generator, with one schema, the event log and the tables of entities
