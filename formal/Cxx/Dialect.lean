@@ -1020,12 +1020,12 @@ def catalogue : List Entry := [
     switch := none
     clang := .lacks probed, gcc := .has probed, msvc := .unknown },
   { id := "constexpr-pointer-base-subobject-order", kind := .extension, rules := ["[expr.rel]/4", "[expr.rel]/5", "[expr.const.core]/2"]
-    standard := "Pointers to members of two base class subobjects (probe 1), or to a member of a base class subobject and a member of the derived class (probe 2), point to subobjects that are not non-static data members of one object, so neither is required to compare greater: the result of `<` is unspecified, not a constant expression."
+    standard := "Pointers to members of two base class subobjects (probe 1), or to a member of a base class subobject and a member of the derived class (probe 2), point to subobjects that are not non-static data members of one object, so neither is required to compare greater: the result of `<` is unspecified, not a constant expression; also through constexpr pointers converted to the two base classes (probe 3; S46)."
     behavior := "GCC 16 evaluates them by the layout and accepts the static_assert-declarations; Clang rejects them."
     switch := none
     clang := .lacks probed, gcc := .has probed, msvc := .unknown },
   { id := "constexpr-reference-class-temporary", kind := .missing, rules := ["[expr.const.init]/8", "[expr.const.init]/9"]
-    standard := "A temporary object of const-qualified literal type whose lifetime is extended to that of a variable usable in constant expressions is potentially usable in constant expressions: the members of the class temporary a constexpr reference (probe 1) or a reference initialized by a constant expression (probe 2) binds to are read in constant expressions; so are a class temporary a constexpr aggregate's reference member binds (probe 3) and the temporary a reference member of an extended aggregate temporary binds ([class.temporary]/6's second note, probe 4; S44)."
+    standard := "A temporary object of const-qualified literal type whose lifetime is extended to that of a variable usable in constant expressions is potentially usable in constant expressions: the members of the class temporary a constexpr reference (probe 1) or a reference initialized by a constant expression (probe 2) binds to are read in constant expressions; so are a class temporary a constexpr aggregate's reference member binds (probe 3), the temporary a reference member of an extended aggregate temporary binds ([class.temporary]/6's second note, probe 4; S44), and the D temporary a constexpr reference through a static_cast to a reference to D extends (the cast bullet of [class.temporary]/6, [expr.static.cast]/2, probe 5; S46)."
     behavior := "GCC 16 rejects the reads: the value of the temporary is not usable in a constant expression (it accepts a temporary of scalar type); Clang accepts them."
     switch := none
     clang := .lacks probed, gcc := .has probed, msvc := .unknown },
@@ -1084,6 +1084,26 @@ def catalogue : List Entry := [
     behavior := "Clang 21 and GCC 16 destroy it as a temporary of the full-expression, after the later temporary."
     switch := none
     clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "constexpr-virtual-base-conversion-through-subobject", kind := .missing, rules := ["[conv.ptr]/3", "[expr.const.core]/2", "[expr.const.core]/9"]
+    standard := "A conversion to a virtual base class is no bullet of [expr.const.core]/2, and an object whose lifetime did not begin within the evaluation is within its lifetime throughout it (/9), so a constexpr pointer to the B subobject of a static object converted to B's virtual base class is a core constant expression: the A subobject of the most derived object (probe 1), the same from either base class subobject (probe 2; S46)."
+    behavior := "GCC 16 rejects the conversion of a pointer to a base class subobject (\"the value of 'd' is not usable in a constant expression\"), though it accepts `constexpr A* p = &d;`; Clang accepts both."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "constexpr-downcast-wrong-object", kind := .extension, rules := ["[expr.static.cast]/10", "[expr.const.core]/2"]
+    standard := "A static_cast of a pointer to a B that is not a base class subobject of an object of type D to `D*` has undefined behavior, so the initializer of a constexpr variable that evaluates it is not a constant expression: a complete object of type B (probe 1), the B subobject of an object of another class derived from B (probe 2; S46)."
+    behavior := "GCC 16 accepts both constexpr variables; Clang rejects them."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "constexpr-base-conversion-past-the-end", kind := .extension, rules := ["[conv.ptr]/3", "[defns.undefined]", "[expr.static.cast]/10", "[expr.const.core]/2"]
+    standard := "[conv.ptr]/3 gives a result only for a pointer to an object of the derived class, so a pointer past the end of an object converted to a pointer to a base class has undefined behavior (probe 1), and so has the downcast of a pointer past the end of a base class subobject, which points to no B (probe 2): not constant expressions (S46)."
+    behavior := "GCC 16 accepts both constexpr variables; Clang rejects them."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "constexpr-dynamic-cast-pointer-static-object", kind := .missing, rules := ["[expr.dynamic.cast]/8", "[expr.const.core]/2", "[expr.const.core]/9"]
+    standard := "[expr.const.core]/2 excludes a dynamic_cast \"on a glvalue that refers to an object whose dynamic type is constexpr-unknown\"; `dynamic_cast<void*>(&d)` for a static object `d` has a prvalue operand, and no other bullet applies, so a constexpr variable it initializes is well-formed by the letter (candidate Core issue: /9 makes the dynamic type of `d`, not usable in constant expressions, constexpr-unknown, and the bullet may be meant for pointer operands too; its example accepts `typeid(dc)`). The subset does not evaluate dynamic_cast in constant expressions (S46)."
+    behavior := "Clang 21 rejects the constexpr variable; GCC accepts it."
+    switch := none
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown },
   { id := "aggregate-reference-member-destruction-order", kind := .nonconforming, rules := ["[class.temporary]/11", "[basic.start.term]/4"]
     standard := "[I] (MODEL.md 14, S44) The temporary a block variable's reference member binds is created during the variable's initialization, and is destroyed after the variable, as for a variable with static storage duration ([basic.start.term]/4's example, where the elements of `a` are destroyed before the `BTemp` temporaries); /11's \"created\" is not defined for an object and the temporaries of its initialization (candidate Core issue)."
     behavior := "GCC 16 destroys the temporary before the block variable's destructor runs; Clang destroys it after."
