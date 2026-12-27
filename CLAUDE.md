@@ -121,7 +121,9 @@ DESIGN.md, build order).
   the `type_info` objects of local classes and enumerations and of unnamed member classes (S37, below); and
   classes and enumerations defined in typedef declarations, with typedef names for linkage purposes (S38,
   below); and type aliases of const-qualified types, with the const of class prvalues, and classes and
-  enumerations defined after `const` (S39, below).
+  enumerations defined after `const` (S39, below); and constexpr and inline variables, with classes and
+  enumerations defined after them and in for statements' init-statements and `typedef` after other
+  decl-specifiers (S40, below).
   `tests/run/run.py` checks each
   program's result against its expectation and against binaries built by the
   compilers.
@@ -826,19 +828,60 @@ DESIGN.md, build order).
   `callResult_class`, `callResult_unqualified`) and `Formal/TypedefLink.lean` (`linkageName_const`,
   `linkageName_unqualified`, S38's three restated) prove the cheap properties. Catalogue:
   `cv-qualifier-without-declarator`, `duplicate-cv-qualifier` (Clang), `const-anonymous-union` (Clang and GCC).
-- Next: a class defined after `constexpr` or `inline` (`later-const-class-constexpr.cpp`) with those
-  specifiers, `typedef` after another decl-specifier outside a class definition (`const typedef int CI;`,
-  `later-typedef-after-const.cpp`), and a class defined in a for statement's init-statement
-  (`later-const-class-for.cpp`); function types with parameters and parenthesized abstract declarators in type-ids, with const
-  return types in function types (`later-typedef-const-function-type.cpp`) and array parameters
-  (`later-typedef-array-parameter.cpp`, [dcl.fct]/5's adjustment); the alias-declaration that defines a class or
-  an enumeration (S38's [I], after `const` too) if the draft settles whether it gives a typedef name for
-  linkage purposes; the forms S37 and S38 leave as stops if a sound rule appears (the discriminator where both
-  compilers number alike, a local class of a constructor or destructor, unnamed types without external
-  linkage, `typedef const struct { } CT;`'s name among them); then the remaining items of S23's list:
-  function-try-blocks and noexcept-specifiers, with the noexcept operator and the implicit exception
-  specifications of [except.spec]/7 to /9; the rest of S14's list (delete-expressions, a virtual assignment
-  operator and `operator=` named explicitly, `d.operator=(x)` and `&D::operator=`, pointers to member
+- constexpr and inline variables (S40, MODEL.md 3, 9.2 and 14, DESIGN.md step 5): `constexpr` and `inline` among
+  the leading keywords of a declaration at namespace and block scope, in any order with `const`, `static`, the
+  type keywords and `typedef` (`Parse.takeSpecs`, `leadingSpecs`, `specChecks`; C++ `takeSpecsDecl`, rotating the
+  tokens), so classes and enumerations defined after them keep their events, keys and conflicts; `constexpr`
+  in member-declarations (`specs`). Ill-formed with the rule in the message: a second one ([dcl.spec.general]/2),
+  either with `typedef`, `constexpr extern` without an initializer ([basic.def]/2), either without a
+  declarator after a class or enumeration (`definedSpecChecks`), `inline` in a block or on a parameter, `constexpr`
+  on a parameter or a non-static data member ([dcl.constexpr]/1), `constexpr`/`inline` `main`
+  ([basic.start.main]/3); constexpr functions, constructors and destructors stop. `VarDecl.constexpr`, `.inline`
+  (C++ `isConstexpr`, `isInline`); a constexpr object const as if `const` were spelled (`constexprObj`,
+  `withSpecs`). [dcl.constexpr]/6 in semantic analysis: initialized (or const-default-constructible, [I]),
+  literal type (`Env.literal`: implicitly declared and defaulted special members constexpr, user-provided ones
+  never), constant-initializable by one classification, `constexprVerdict` (constant by `constInit` or
+  `constInitCx`: copies of constant objects, automatic addresses for automatic variables, [expr.const.init]/2,
+  /3; ill-formed by `whyNot` for a call of the program's functions, the read of a variable not usable in
+  constant expressions, `Env.potential`, a throw, a modification, undefined behavior, a non-active union
+  member, an automatic address in a static variable, [expr.const.init]/4; otherwise not in the reference yet),
+  constant destruction trivially ([I]). A constexpr variable is constant-initialized (`Env.cxVars`,
+  `Env.classify`) and usable in constant expressions: its values in `Env.consts` by the paths of their scalars
+  (`constVals`; `constPath` through members and bases, `constCell` through arrays, classes and a union's active
+  member; C++ `Const` with `constCells`), others in `Env.unread`, whose reads in constant expressions stop
+  (`Env.constImpl`); `odrUses`' `usable` includes them. Static constexpr data members are implicitly inline, a
+  redundant redeclaration outside the class accepted ([depr.static.constexpr], `StaticInfo.constexpr`). Inline
+  functions (`FunDef.inline`, `FunSig.inline`): [dcl.inline]/4, [basic.def.odr]/13's message. `typedef` after
+  other leading decl-specifiers is moved first (`typedefFirst`). A class or enumeration in a for statement's
+  init-statement is defined in its block scope, its `type_info` name a local entity's (S37). No event, read or
+  schema field. Bugs of earlier steps found and fixed: a block static's constant initializer reading an automatic
+  variable read it before it existed (`Env.foldInit` writes literals); a for init-statement with two
+  init-declarators ran them in a scope of their own in the reference's machine; a C-style or functional cast
+  casting away constness was called ill-formed (now a stop, `castsAwayConst`). `Formal/ConstexprVar.lean`
+  (`takeSpecs_none`, `leadingSpecs_none`, `withSpecs_plain`, `constexprObj_scalar`, `constexprObj_array`,
+  `constexprObj_ref`, `typedefFirst_none`, `typedefFirst_first`, `leadingDefines_typedef_const`, `constexprVerdict_constInit`, `constexprVerdict_some`, `whyNot_call`,
+  `whyNot_read`, `whyNot_throw`, `constCell_scalar`, `constCell_array`) proves the cheap properties. Catalogue:
+  `constexpr-automatic-reference` (Clang and GCC, P2686R5, 3 probes), `duplicate-constexpr-specifier`,
+  `duplicate-inline-specifier` (Clang), `inline-after-definition`, `inline-block-function`,
+  `constexpr-enum-out-of-range`, `constexpr-polymorphic-value-initialization`, `constexpr-value-initialization-dmi`
+  (GCC), probe 2 of `constexpr-virtual-base` (Clang).
+- Next: constexpr functions and constructors, with the constant evaluation of calls, which lifts the [I]s of
+  MODEL 14 that rest on there being none (and reads of constexpr pointers, references and pointers to members
+  in constant expressions, `later-constexpr-pointer-read.cpp`, `later-constexpr-reference-read.cpp`); `constinit`
+  (`later-constinit.cpp`); `constexpr` after a type name and `inline` in a linkage-specification's declaration
+  (`later-constexpr-after-type-name.cpp`, `later-inline-c-linkage.cpp`), a class defined after `static
+  constexpr` in a member-declaration, `constexpr`/`inline` on an anonymous union if the draft settles it, and
+  const_cast with the casts that cast away constness (`later-cast-away-const.cpp`); then function types with
+  parameters and parenthesized abstract declarators in type-ids, with const return types in function types
+  (`later-typedef-const-function-type.cpp`) and array parameters (`later-typedef-array-parameter.cpp`,
+  [dcl.fct]/5's adjustment); array bounds other than literals (constexpr variables would use them); the
+  alias-declaration that defines a class or an enumeration (S38's [I], after `const` too) if the draft settles
+  whether it gives a typedef name for linkage purposes; the forms S37 and S38 leave as stops if a sound rule
+  appears (the discriminator where both compilers number alike, a local class of a constructor or destructor,
+  unnamed types without external linkage, `typedef const struct { } CT;`'s name among them); then the remaining
+  items of S23's list: function-try-blocks and noexcept-specifiers, with the noexcept operator and the implicit
+  exception specifications of [except.spec]/7 to /9; the rest of S14's list (delete-expressions, a virtual
+  assignment operator and `operator=` named explicitly, `d.operator=(x)` and `&D::operator=`, pointers to member
   functions, reusing S18's representation); S18's small gaps (the composite type of member pointers with
   similar but not identical member types, class names in `Ty.describe`); [class.cdtor]/2's unspecified values
   (the provenance of glvalues obtained from `this`); block variables of reference type with static storage

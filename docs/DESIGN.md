@@ -842,7 +842,14 @@ Where the work actually stands, and what was deliberately done out of order:
   their declarations holding the top-level const (`Kind.type`'s field, printed only when set, so every earlier
   log is unchanged), with the const of class prvalues of casts, functional notation and calls (return types
   `const S`), and classes and enumerations defined after `const` in typedef declarations and
-  simple-declarations, which gives no typedef name for linkage purposes, no event or read new (S39), and so
+  simple-declarations, which gives no typedef name for linkage purposes, no event or read new (S39), and
+  constexpr and inline variables at namespace and block scope and constexpr static data members, the
+  initialization of a constexpr variable classified by one function as constant, ill-formed by a rule of
+  [expr.const.core]/2 or [expr.const.init]/4, or not in the reference yet where the subset's constant
+  evaluation cannot decide (MODEL 9.2), the values of constexpr objects by the paths of their scalars, inline
+  functions with [dcl.inline]/4, classes and enumerations defined after `constexpr` and `inline` and in for
+  statements' init-statements, and `typedef` after other decl-specifiers, with no constexpr function and no
+  event, read or schema field new (S40), and so
   is overloading of functions, member functions,
   constructors and assignment operators (S3, S4); templates are not.
 - Step 1 is built for what the subset uses (S6):
