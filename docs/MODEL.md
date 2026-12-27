@@ -1862,11 +1862,70 @@ pointers into such roots that one comparison meets come from two materialization
 (`&static_cast<const S&>(S{1}) != &static_cast<const S&>(S{1})`, `constexpr-class-temporary-identity.cpp`). Constexpr
 functions would need an identity per materialization (a counter threaded through the evaluation).
 
-**[I]** (S48) A temporary's scalar of pointer type is not represented (`CScalar`: integers and member pointer values
-only, since the roots are not mutually defined with `CVal`, whose equality Lean does not derive for mutual nested
-types): its temporary has no root and its constant evaluation stops (`later-constexpr-class-temporary-pointer-member.cpp`),
-as does a bit-field of one (MODEL 14: the machine decides bit-field values;
-`later-constexpr-class-temporary-bit-field.cpp`).
+**[I]** (S48, rewritten by S49) A temporary's scalar that is a pointer into another temporary created within the
+evaluation is not represented (`CScalar`: integers, member pointer values and, since S49, pointer values whose root is
+a `CBase`, a root that is not such a temporary; the roots are not mutually defined with `CVal`, whose equality Lean does
+not derive for mutual nested types): its temporary has no root and its constant evaluation stops, naming the case
+(`NotConstant.tempPtr`, which `Env.constStop`, static_assert, constexpr variables and potentially-constant variables and
+references treat as `unknown`; `later-constexpr-class-temporary-pointer-into-temporary.cpp`, `S{&static_cast<const
+T&>(T{1}).v}`, which Clang and GCC accept). Without constexpr functions no other form the subset can write gives one.
+Before S49 every pointer scalar stopped (`constexpr-class-temporary-pointer-member.cpp`, `S{&g}.p == &g`), and so did a
+bit-field of a temporary (now read, below).
+
+**[D]** (S49) Bit-fields in constant evaluation. A constant object's or a temporary's scalars are kept by their paths
+(`Consts.vals`, `CRoot.temp`), a bit-field's at the path of its member ([class.bit]/1: a bit-field is a non-static data
+member; an unnamed one, of width zero or not, is not a member and no initializer writes it, /2). Its value is the
+value its store gives it: `bitValue`, the [I] of MODEL 14 ([class.bit]/4, [expr.assign]/4, [dcl.init.general]/15.9),
+moved from `Machine.lean` to `Types.lean` (C++ `Layouts::bitValue`) so that the machine's stores and constant
+evaluation share one definition (`Formal/BitConst.lean`'s `bitValue_moved`). Constant evaluation keeps an object's
+values only through `bitVals` (the write to a path whose last step is a bit-field, `Layouts.bitFieldAt`, reduced at its
+width and type): `Env.storeConst` (constexpr variables, potentially-constant references and the temporaries they
+extend), `constPath` of a class temporary (C++ `tempRootVals` where its values are read), and `Env.foldInit` (the
+literals of folded block statics); a copy (`Consts.copyOf`) copies the values held, which are already reduced.
+`constCell` and `cellWhy` read a bit-field as any other member (before, none and `unknown`); the tree already applies
+[conv.prom]/5's promotion to the value read (`intConv`) and [dcl.init.list]/7.4's bit-field rule (`narrowing`).
+Clang 21 and GCC 16 compute the same values in their constant evaluators: `constexpr S s{1, 9, true, y, 4};` with
+`unsigned b : 3; bool f : 1; E e : 2; int s : 3;` and `enum E : unsigned char { x = 1, y = 6 };` gives `s.b == 1`,
+`s.f`, `s.e == 2`, `s.s == -4`; an enumeration without a fixed underlying type in a bit-field narrower than its values
+(`enum E { e0 = 0, e5 = 5, e6 = 6 }; E e : 2` from `e5`) gives 1; and an enumeration whose values all fit the width
+compares equal ([class.bit]/4: `enum E2 { e0, e1, e2, e3 }; E2 g : 2` from `e3` reads `e3`, the underlying type being
+unsigned, [dcl.enum]/8). `Formal/BitConst.lean` proves that `bitValue` keeps every value /4 requires to compare equal
+(`bitValue_unsigned`, `bitValue_signed`, `bitValue_bool`) and that reads of paths S48 read are unchanged
+(`constCell_old`). Every caller sees them: static_assert, constexpr variables, const integer variables usable in
+constant expressions, enumerators ([dcl.enum]/5), case labels ([stmt.label]/2), bit-field widths ([class.bit]/1), the
+constant sources that do not narrow ([dcl.init.list]/7.4: `signed char d{s.i};` for a 20-bit `int i` holding 100),
+static data members' in-class initializers, constant initialization ([basic.start.static]/2) and folded block statics;
+in a union as the active member, in a base class of an aggregate, in array elements and in class temporaries
+(`S{1, 5}.b`). `constInit` needed no new case: it asks only whether each write is a constant expression. Bugs of
+earlier steps found and fixed, in both tools: since S40, `enum E { a = s.b };`, `case s.b:` and `struct Q { int w :
+s.b; };` for `constexpr S s{1, 5};` were called ill-formed, `signed char d{s.i};` was called narrowing, `int z = s.b;`
+at namespace scope was dynamic initialization (a `y = f()` defined before it read 0; Clang and GCC read 5), and
+`static_assert(s.b == 5)`, `const int x = s.b;` read in a constant expression, and constexpr copies stopped; since S48,
+`static_assert(S{1, 5}.b == 5)` stopped (`constexpr-bit-field-*.cpp`, `constexpr-class-temporary-bit-field-member.cpp`).
+GCC rejects a union whose first or designated member is a bit-field list-initialized from a constant that fits the
+bit-field's type but not its width, calling it narrowing (catalogue `union-bit-field-narrowing`).
+
+**[D]** (S49) Class prvalue conditionals and commas as constant initializers. A prvalue of the object's class initializes
+the object itself ([dcl.init.general]/15.6.1), through a conditional's operand the condition selects ([expr.cond]/7) or
+a comma's right operand ([expr.comma]/1), so the initializer `c ? S{1} : S{2}` (`TExpr.cond false`) or `(S{1}, S{2})`
+(`TExpr.comma` whose left operand is the discarded temporary of `S{1}`, `TExpr.temp`) of a variable, of an aggregate's
+member or of a default member initializer is no copy: its values are those `tempVals` gives, as for a class temporary
+(S48). `constInit` accepts it where `tempVals` is some and every pointer value is constexpr-representable at namespace
+scope (`staticPtr`), `constInitCx` also with addresses of objects with automatic storage duration for an automatic
+variable, `constVals` gives those values at the variable's or subobject's path, and `tempValsL` does the same within a
+temporary (`T{c ? S{3} : S{4}, 2}`, `D{}` with `S s = true ? S{1} : S{2};`, and a default member initializer copying a
+constexpr object). Not constant, by `whyNot`: a condition that is not constant (`read` for a variable not usable in
+constant expressions), a selected operand's own rule (`call` for a user-provided constructor, or a temporary in it whose
+class has a user-provided destructor), and a discarded left operand whose temporary's destruction invokes a
+non-constexpr function (`call`, [class.temporary]/4, [expr.const.core]/2: `S s = (T{1}, S{2});` with `~T() {}` is
+dynamic initialization, a constexpr one ill-formed; Clang and GCC agree). Constant destruction is unchanged. Before S49
+the conditional (in the subset since the first commit, `38fa021`) was dynamic initialization: `constInit` did not look
+through it, and `Env.constStop` found no class temporary in it; the comma was dynamic until S48 and stopped since,
+`Env.constStop` finding the discarded temporary and `whyNot` no rule. Bugs fixed, in both tools: `S s = true ? S{1} :
+S{2};`, `S t = false ? S{3} : S{4};`, `T u = { true ? S{3} : S{4}, 2 };` and `struct T { S s = true ? S{1} : S{2}; };
+T t;` at namespace scope were dynamic initialization (a `y = f()` defined before them read 0; Clang and GCC read the
+values), and `S t = (S{3}, S{4});`, `constexpr S s = (S{1}, S{2});` and `constexpr S s = c ? S{1} : S{2};` stopped.
+`Formal/BitConst.lean`'s `constInit_cond` and `constInit_comma`.
 
 **[I]** (S48) A result that points into such a temporary after the full-expression ended (`constexpr const int* p =
 &static_cast<const S&>(S{1}).v;`, `const int* p = ...` at namespace scope): its lifetime ended ([class.temporary]/4), and
@@ -3622,7 +3681,7 @@ and `Env.inClass` in `formal/Cxx/Sema/Elab.lean`):
 
 Bit-fields (`conditional` and `memberDeclarators` in `formal/Cxx/Syntax/Parser.lean`; the widths in
 `elabItems`, `bitPromote` and `R.bit` in `formal/Cxx/Sema/Elab.lean`; `fieldStep`, `bitsStep` and
-`Layouts.cellBits` in `formal/Cxx/Sema/Types.lean`; `bitValue` and `location` in
+`Layouts.cellBits` and `bitValue` in `formal/Cxx/Sema/Types.lean`; `location` in
 `formal/Cxx/Eval/Machine.lean`):
 
 - **[D]** A bit-field ([class.bit]/1) is a non-static data member of integral or enumeration type
@@ -3649,11 +3708,15 @@ Bit-fields (`conditional` and `memberDeclarators` in `formal/Cxx/Syntax/Parser.l
   bit-field of a member object, another member, or a zero-width bit-field ends the run. The
   machine keys its records of reads and writes by memory location. A bit-field has no address,
   so it is not pointer-interconvertible with its class object ([basic.compound]/7).
-- **[I]** Implementation-defined ([expr.assign]/7, [dcl.init.general]/16): a value stored in a
-  bit-field that cannot represent it is reduced modulo `2^width` into the range of an integer
-  type of that width with the signedness of the bit-field's type (for an enumeration, of its
-  underlying type), as Clang and GCC do. The machine applies this to every store into a cell
-  that is a bit-field, so the result of an assignment reads back the stored value.
+- **[I]** Implementation-defined ([expr.assign]/4, [dcl.init.general]/15.9; before S49 cited by an
+  older draft's /7 and /16): a value stored in a bit-field that cannot represent it is reduced
+  modulo `2^width` into the range of an integer type of that width with the signedness of the
+  bit-field's type (for an enumeration, of its underlying type), as Clang and GCC do, also in their
+  constant evaluators (probed in S49). `bitValue` in `formal/Cxx/Sema/Types.lean` (C++
+  `Layouts::bitValue`): the machine applies it to every store into a cell that is a bit-field, so
+  the result of an assignment reads back the stored value, and since S49 constant evaluation to
+  every write it keeps (`bitVals`, MODEL 9.2), so the value is no longer the machine's alone. It
+  keeps every value [class.bit]/4 requires to compare equal (`Formal/BitConst.lean`).
 - **[I]** Target policy for allocation and alignment of bit-fields ([class.bit]/1,
   implementation-defined), the Itanium C++ ABI with the psABIs of x86-64 Linux and arm64 Darwin,
   which agree on every case the tests use (checked with Clang for both targets and GCC on
@@ -5816,9 +5879,9 @@ Interim simplifications, each to be replaced as the build order advances:
   that an object with static storage duration of class type that a constructor initializes
   dynamically starts Unconstructed, from `TGlobal.unconstructed`, and the places of a plan of
   destruction's states (before the body, after `DtorPlan.members` of its parts, at the end);
-  the value a store gives a bit-field ([expr.assign]/7, `bitValue`), from the layout; whether
-  equal string literals share one object ([lex.string]/9, unspecified: they do), which belongs in
-  the policy object. (The functions a call runs, which the machine found by key strings, are
+  whether equal string literals share one object ([lex.string]/9, unspecified: they do), which belongs in
+  the policy object. (The value a store gives a bit-field, `bitValue`, is since S49 shared with constant
+evaluation, in `Types.lean`, and no longer the machine's alone. The functions a call runs, which the machine found by key strings, are
   given by ID since S8: section 3. The final overrider a virtual call runs, the `this` it gets and the
   conversion of its result, and the steps that record an object's dynamic type, are semantic
   analysis's since S14: the machine only reads the record and the table; so are the steps that record

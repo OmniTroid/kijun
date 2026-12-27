@@ -133,7 +133,8 @@ DESIGN.md, build order).
   constant evaluation of conversions between pointers to base and derived classes, with the policy's second choice of
   when a parameter is destroyed (S46, below); and [dcl.ambig.res] by the tracked draft: sizeof's nofun-type-id and the
   trial parse after a declarator's `(` (S47, below); and temporaries of class type created within constant
-  expressions (S48, below).
+  expressions (S48, below); and bit-fields in constant evaluation, class prvalue conditionals and commas as constant
+  initializers, and pointer members of class temporaries (S49, below).
   `tests/run/run.py` checks each
   program's result against its expectation and against binaries built by the
   compilers.
@@ -224,7 +225,8 @@ DESIGN.md, build order).
   materialized, [expr.context]/2), each class's plan of destruction (`DtorPlan`,
   [class.dtor]/13) and `main`'s final `return 0`. What the machine still decides is listed in
   MODEL.md 14 (block-exit and full-expression cleanups, union member lifetimes on
-  initialization and the construction states they end, bit-field store values, string literal sharing).
+  initialization and the construction states they end, string literal sharing; since S49 the bit-field store value,
+  `bitValue`, is shared with constant evaluation).
 - Functions, classes, enumerations and variables are entities with IDs (MODEL 3; S8, S10, S11). Classes and
   enumerations are entries of equality-keyed tables of the schema (`ClassKey` with `ClassId`,
   `EnumKey` with `EnumId`): the parser decides each ID from its key (name and target scope, or for an
@@ -1184,11 +1186,42 @@ DESIGN.md, build order).
   `cmpPtr_temp_ne_eq`, `diff_temp`, `staticPtr_temp`, `constInit_addr_temp`, `whyNot_temp_userDtor`);
   `Formal/ConstValue.lean`'s `diff_add` restated for pointers into objects that are not such temporaries. Catalogue: probe 2
   of `constexpr-value-initialization-dmi` (GCC rejects `S().v` with a default member initializer).
-- Next: what S48 leaves: a temporary's scalars of pointer type (`CScalar`; the roots and `CVal` mutually defined, with
-  a hand-written equality), bit-fields read from a temporary (with the machine's bit-field values), a constexpr
-  variable initialized by a comma or a conditional whose operand is a class prvalue
-  (`later-constexpr-class-prvalue-comma-variable.cpp`), and the dangling results of CWG1634 if it is resolved
-  (`later-constexpr-class-temporary-dangling-order.cpp`); [class.temporary]/3's copies of trivially copyable parameters
+- Bit-fields in constant evaluation, class prvalue conditionals and commas as constant initializers, and pointer scalars
+  of temporaries (S49, MODEL.md 9.2 and 14, DESIGN.md step 5). One bit-field store value: `bitValue` (the [I] of MODEL 14,
+  [class.bit]/4, [expr.assign]/4, [dcl.init.general]/15.9 in this draft; before cited as /7 and /16) moved from
+  `Machine.lean` to `Types.lean` with `Layouts.bitFieldAt` (C++ `Layouts::bitValue`, `Layouts::bitFieldAt`), the
+  machine's store calling it, its snapshot unchanged. Constant evaluation keeps an object's values only through `bitVals`
+  (a write to a bit-field reduced at its width and type): `Env.storeConst`, `constPath` of a class temporary (C++
+  `tempRootVals`), `Env.foldInit`; `constCell` and `cellWhy` read bit-field members (C++ `cellOf`, `constCell`); Clang
+  and GCC compute the same values in their constant evaluators. Class prvalue conditionals and commas that initialize an
+  object in place ([dcl.init.general]/15.6.1, [expr.cond]/7, [expr.comma]/1): `constInit` (each pointer `staticPtr`),
+  `constInitCx` (automatic addresses for automatic variables), `constVals` and `tempValsL` (subobjects of temporaries,
+  default member initializers; C++ `inPlaceWrite`) take their values from `tempVals`; `whyNot` names `read` for a
+  condition that is not constant and `call` for a user-provided constructor or a discarded left operand whose temporary
+  has a user-provided destructor (`S s = (T{1}, S{2});` dynamic). Pointer scalars of temporaries, option (b): `CScalar.ptr`
+  of a `CBase` (a root that is not a temporary created within the evaluation; `CBase.root`, `CRoot.base?`); a pointer
+  into another such temporary stops, naming the case (`NotConstant.tempPtr`, treated as `unknown` by `Env.constStop`,
+  static_assert, constexpr and potentially-constant variables and references; C++ `NotConst::TempPtr`); identity,
+  `cmpPtr` and `CPtr.diff` unchanged; `int* q = S{&g}.p;` is constant initialization when the value read is `staticPtr`
+  (Clang and GCC agree on the order). No event, read or schema field: every log is unchanged, and the snapshot of both
+  tools on every earlier program and probe is unchanged but the three `later-` programs this step lifts (now
+  `constexpr-class-temporary-bit-field-member.cpp`, `constexpr-class-prvalue-comma-variable.cpp`,
+  `constexpr-class-temporary-pointer-member.cpp`). Bugs of earlier steps found and fixed, in both tools: since S40,
+  `enum E { a = s.b };`, `case s.b:` and `int w : s.b;` for a constexpr `s` were called ill-formed, `signed char
+  d{s.i};` was called narrowing, `int z = s.b;` at namespace scope was dynamic initialization (an earlier `y = f()` read
+  0; Clang and GCC 5), and static_assert, const integer variables and constexpr copies reading bit-fields stopped; since
+  S48 `static_assert(S{1, 5}.b == 5)` stopped; since the first commit (`38fa021`) `S s = true ? S{1} : S{2};`, `S t =
+  false ? S{3} : S{4};`, `T u = { true ? S{3} : S{4}, 2 };` and a default member initializer `S s = true ? S{1} :
+  S{2};` used by `T t;` at namespace scope were dynamic initialization (Clang and GCC: constant); `S t = (S{3}, S{4});`
+  was dynamic until S48 and stopped since, as did `constexpr S s = (S{1}, S{2});` and `constexpr S s = c ? S{1} :
+  S{2};`. `Formal/BitConst.lean` (`bitValue_moved`, `bitValue_bool`, `bitValue_unsigned`, `bitValue_signed`,
+  `constCell_old`, `bitVals_nil`, `bitVals_none`, `constInit_cond`, `constInit_comma`, `scalar_val`, `scalar_ptr_none`)
+  proves the cheap properties; `Formal/ClassTemp.lean`'s `constPath_temp`, `constPath_constObj_temp`, `tempValsL_lit`
+  restated; `Formal/ConstMono.lean`'s `constInit_mono` holds unchanged. Catalogue: `union-bit-field-narrowing` (GCC).
+- Next: what S49 leaves: a temporary's pointer into another temporary created within the evaluation
+  (`later-constexpr-class-temporary-pointer-into-temporary.cpp`; the roots and `CVal` mutually defined with a
+  hand-written equality, option (a)), worth doing only with constexpr functions, which can form more of them; then the
+  dangling results of CWG1634 if it is resolved (`later-constexpr-class-temporary-dangling-order.cpp`); [class.temporary]/3's copies of trivially copyable parameters
   only if a policy entry needs them (none does); then `dynamic_cast` in constant initializers (`later-dyncast-constexpr.cpp`; `void* v =
   dynamic_cast<void*>(&d);` is dynamic today), with [expr.const.core]/2's constexpr-unknown dynamic types and the
   catalogue's candidate Core issue; the C-style casts of CWG 2878 if it is resolved; then a const_cast of a bit-field if

@@ -887,7 +887,10 @@ Where the work actually stands, and what was deliberately done out of order:
   class type created within a constant evaluation (`S{5}.v` in enumerators, bit-field widths, case labels, constant
   sources that do not narrow, static_assert, constexpr variables and constant initialization; not constant where the
   temporary's destruction invokes a user-provided destructor; two temporaries two objects), with the proof that
-  `constInit` accepts everything it accepted before S46, no event, read or schema field new (S48), and so is
+  `constInit` accepts everything it accepted before S46, no event, read or schema field new (S48), and bit-fields in
+  constant evaluation (one store value, `bitValue`, for the machine and constant evaluation), class prvalue
+  conditionals and commas initializing an object in place as constant initializers, and pointer members of class
+  temporaries pointing into objects that are not such temporaries, no event, read or schema field new (S49), and so is
   overloading of functions, member functions,
   constructors and assignment operators (S3, S4); templates are not.
 - Step 1 is built for what the subset uses (S6):
