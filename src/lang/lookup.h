@@ -113,13 +113,14 @@ inline bool wantOk(Want w, const Kind& k) {
 // Found.via.
 struct Named { EventId id; Kind kind; };
 inline bool sameKind(const Kind& a, const Kind& b) {
-  return a.k == b.k && a.ty == b.ty && a.typedef_ == b.typedef_ && a.ns == b.ns && a.scope == b.scope;
+  return a.k == b.k && a.ty == b.ty && a.typedef_ == b.typedef_ && a.cq == b.cq && a.ns == b.ns && a.scope == b.scope;
 }
 
 struct Found {
   enum K : u8 { None, Type, NonType, Namespace, NsAlias } kind = None;   // as Kind::K
   TypeId ty = 0;
   bool typedef_ = false;
+  bool cq = false;  // a type alias of a const-qualified type (Kind::cq)
   NsId ns;          // a namespace-name: the namespace and its scope
   ScopeId nsScope;
   // Which declarations of the name in the scope `in` its lookup set holds: those of the found kind,
@@ -177,6 +178,7 @@ struct Found {
     f.kind = (K)k.k;
     f.ty = k.ty;
     f.typedef_ = k.typedef_;
+    f.cq = k.cq;
     f.ns = k.ns;
     f.nsScope = k.scope;
     f.id = id;
@@ -196,7 +198,7 @@ struct Found {
     if (homesN != o.homesN) return false;
     for (u32 i = 0; i < homesN; i++)
       if (!(home(i).cls == o.home(i).cls) || home(i).id != o.home(i).id || home(i).access != o.home(i).access) return false;
-    return kind == o.kind && ty == o.ty && typedef_ == o.typedef_ && ns == o.ns && nsScope == o.nsScope && set == o.set &&
+    return kind == o.kind && ty == o.ty && typedef_ == o.typedef_ && cq == o.cq && ns == o.ns && nsScope == o.nsScope && set == o.set &&
            decl == o.decl && id == o.id &&
            injected == o.injected && inaccessible == o.inaccessible && in == o.in && naming == o.naming &&
            parent == o.parent && ambiguous == o.ambiguous && nsAmbiguous == o.nsAmbiguous;
@@ -207,7 +209,7 @@ struct Found {
   // at a point, those of two classes disjoint).
   // When a member using-declarator gave either set (`pool`), State::sameDeclsOf compares the sets.
   bool sameDecls(const Found& o) const {
-    if (kind == Type || o.kind == Type) return kind == o.kind && ty == o.ty;
+    if (kind == Type || o.kind == Type) return kind == o.kind && ty == o.ty && cq == o.cq;
     return kind == o.kind && decl == o.decl;
   }
   // Whether the kinds of two results denote one entity ([basic.lookup.general]/1) as far as the
@@ -215,7 +217,7 @@ struct Found {
   // typedef-name denotes its type), two namespace-names of one namespace (an alias denotes its
   // namespace, [namespace.alias]/4).
   bool sameEntity(const Found& o) const {
-    if (kind == Type && o.kind == Type) return ty == o.ty;
+    if (kind == Type && o.kind == Type) return ty == o.ty && cq == o.cq;
     return isNamespace() && o.isNamespace() && ns == o.ns;
   }
 };

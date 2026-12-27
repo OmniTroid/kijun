@@ -20,3 +20,4 @@ import Formal.Headers
 import Formal.Typeid
 import Formal.LocalName
 import Formal.TypedefLink
+import Formal.ConstAlias

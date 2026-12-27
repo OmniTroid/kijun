@@ -447,10 +447,10 @@ def ambiguousMessage (n : String) : String := s!"'{n}' is ambiguous: base class 
 
 /-- Whether two declaration sets are the same ([class.member.lookup]/5): type declarations (the
 injected-class-names included) replaced by the types they designate (/2), so two of one type are
-one; other declarations compared as sets of declarations, their events. -/
+one (a type alias of `const T` designates `const T`, not `T`, [dcl.type.cv]/1); other declarations compared as sets of declarations, their events. -/
 def Found.sameDecls (a b : Found) : Bool :=
   match a.kind, b.kind with
-  | .type s _, .type t _ => s == t
+  | .type s _ c, .type t _ d => s == t && c == d
   | .type .., _ | _, .type .. => false
   | _, _ => a.decls.all b.decls.contains && b.decls.all a.decls.contains
 
@@ -537,7 +537,7 @@ def searchClass (cx : QCtx) (c : ClassId) (n : String) (typeOnly : Bool) : Q (Op
     | none =>
       let rx := recs.find? (·.id == x)
       if (rx.bind (·.injectedName)) == some n then
-        pure (some { kind := .type (.classT x) false, decl := some x, id := rx.bind (·.defn),
+        pure (some { kind := .type (.classT x) false false, decl := some x, id := rx.bind (·.defn),
                      decls := (rx.bind (·.defn)).toList, naming := some c, injected := true,
                      inaccessible := !ok .pub })
       else pure none) 1000 c
@@ -661,10 +661,11 @@ def activeIn (s : Scope) (pending : List Nominated) : Q (List Nominated) :=
   if s.directed then activeFrom 1000 [s.id] pending else pure pending
 
 /-- Whether two kinds denote one entity ([basic.lookup.general]/1) as far as the parser can tell: two
-types that are the same type ([dcl.typedef]: a typedef-name denotes its type), two namespace-names of
+types that are the same type ([dcl.typedef]: a typedef-name denotes its type, its top-level const
+included), two namespace-names of
 one namespace (an alias denotes its namespace, [namespace.alias]/4). -/
 def Kind.sameEntity : Kind → Kind → Bool
-  | .type t _, .type u _ => t == u
+  | .type t _ c, .type u _ d => t == u && c == d
   | a, b => match a.nsOf?, b.nsOf? with
     | some (x, _), some (y, _) => x == y
     | _, _ => false
@@ -804,7 +805,7 @@ declaration of its name, its enum-specifier's (an opaque-enum-declaration is not
 def enumScopeOf (log : Log) (e : EnumId) : Option ScopeId :=
   let inOrder := log.reverse
   let isName (ev : Event) : Bool := match ev with
-    | .decl _ _ (.type (.enumT x) false) | .member _ _ _ (.type (.enumT x) false) => x == e
+    | .decl _ _ (.type (.enumT x) false _) | .member _ _ _ (.type (.enumT x) false _) => x == e
     | _ => false
   match inOrder.dropWhile (fun p => !isName p.2) with
   | _ :: rest => rest.findSome? fun p => match p.2 with
@@ -861,7 +862,7 @@ def classifyQ (cx : QCtx) (n : String) : Q Found :=
     | none =>
       let r ← readCls c
       if (r.bind (·.injectedName)) == some n then
-        pure { kind := .type (.classT c) false, decl := some c, id := r.bind (·.defn), decls := (r.bind (·.defn)).toList,
+        pure { kind := .type (.classT c) false false, decl := some c, id := r.bind (·.defn), decls := (r.bind (·.defn)).toList,
                naming := some c, injected := true }
       else pure {}
 where
@@ -876,7 +877,7 @@ where
       | none =>
         let rx := recs.find? (·.id == x)
         if x != c && (rx.bind (·.injectedName)) == some n then
-          pure (some { kind := .type (.classT x) false, decl := some x, id := rx.bind (·.defn),
+          pure (some { kind := .type (.classT x) false false, decl := some x, id := rx.bind (·.defn),
                        decls := (rx.bind (·.defn)).toList, naming := some c, injected := true })
         else pure none) 1000 c
     pure ((s.result c).getD {})

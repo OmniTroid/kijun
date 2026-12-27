@@ -212,9 +212,10 @@ inductive Expr where
   /-- `alignof ( type-id )`, [expr.alignof]. -/
   | alignofType : Ty → Expr
   /-- `T{...}` and `T()`: explicit type conversion in functional notation whose initializer
-  is a braced-init-list or empty parentheses ([expr.type.conv]/2). -/
-  | braceCast : Ty → List Init → Expr
-  | valueInit : Ty → Expr
+  is a braced-init-list or empty parentheses ([expr.type.conv]/2); with the top-level const of `T`, a
+  type alias of a const-qualified type. -/
+  | braceCast : Bool → Ty → List Init → Expr
+  | valueInit : Bool → Ty → Expr
   /-- A braced-init-list where an initializer-clause may stand: an argument, the operand of
   `return`, the right operand of `=` ([dcl.init.list]/1). -/
   | braced : List Init → Expr
@@ -224,8 +225,8 @@ inductive Expr where
   /-- The keyword `this`, [expr.prim.this]. -/
   | this : Expr
   /-- `T(e1, e2, ...)` with two or more initializer-clauses: explicit type conversion in
-  functional notation, a direct-initialization ([expr.type.conv]/2). -/
-  | ctorCall : Ty → List Init → Expr
+  functional notation, a direct-initialization ([expr.type.conv]/2); with the top-level const of `T`. -/
+  | ctorCall : Bool → Ty → List Init → Expr
   /-- `E.C::name` or, with `true`, `E->C::name`: class member access by a qualified-id whose
   nested-name-specifier designates the class `C` ([expr.ref], [class.access.base]/5). -/
   | memberQ : Expr → Lookup.ClassId → String → Bool → Expr
@@ -449,8 +450,8 @@ inductive Stmt where
   /-- A function declaration at block scope ([dcl.meaning.general]/3): its line, return type, name and
   parameters, the event that binds its name in the block scope and what the innermost lookup found
   before it, and the innermost enclosing namespace, to which the function belongs (`none` for the
-  global namespace). -/
-  | funDecl : Nat → Ty → String → List Param → Nat → Ref → Option Lookup.NsId → Stmt
+  global namespace). The return type is const-qualified (`FunDef.retConst`) and the type. -/
+  | funDecl : Nat → Bool → Ty → String → List Param → Nat → Ref → Option Lookup.NsId → Stmt
   /-- A using-declaration at block scope, one using-declarator ([namespace.udecl]/1, footnote: one with
   several is a sequence of using-declarations): it declares a name and does nothing at run time. -/
   | usingD : Nat → UsingDecl → Stmt
@@ -565,6 +566,8 @@ structure MethodDef where
   /-- Declared with the noexcept-specifier `noexcept` ([except.spec]/1, /2): only in a header of the
   implementation (`Parse.implNoexcept`). -/
   noexcept : Bool := false
+  /-- Its return type is const-qualified (`FunDef.retConst`). -/
+  retConst : Bool := false
   /-- Its place in the member-specification: the numbers of data members (static ones and unnamed
   bit-fields included) and of nested classes and enumerations declared before it, by which semantic
   analysis reaches its point of declaration among them ([basic.scope.pdecl]/1). -/
@@ -579,6 +582,10 @@ structure FunDef where
   params : List Param
   /-- `none` for a declaration that is not a definition. -/
   body : Option (List Stmt)
+  /-- Its return type is const-qualified at the top level: `const T` with `T` neither an array nor a
+  reference type ([dcl.fct]/1: the return type is part of the function type; [dcl.ref]/1 ignores a const
+  a typedef-name introduces on a reference type). A prvalue of class type keeps it ([expr.type]/2). -/
+  retConst : Bool := false
   /-- Declared with C language linkage, [dcl.link]. -/
   cLinkage : Bool := false
   /-- An out-of-class definition `C::name` of a member function of class `C`

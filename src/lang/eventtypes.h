@@ -29,9 +29,14 @@ struct Kind {
   enum K : u8 { None, Type, NonType, Namespace, NsAlias } k = None;
   TypeId ty = 0;
   bool typedef_ = false;
+  // For a typedef-name, whether its type is const-qualified at the top level: the type a type alias
+  // denotes is `const` and `ty` ([dcl.type.cv]/1); never for an array type, which has the const in its
+  // elements, a reference type ([dcl.ref]/1), a class's or an enumeration's own name (Kind.type in
+  // EventTypes.lean).
+  bool cq = false;
   NsId ns;
   ScopeId scope;
-  static Kind type(TypeId t, bool td = false) { Kind x; x.k = Type; x.ty = t; x.typedef_ = td; return x; }
+  static Kind type(TypeId t, bool td = false, bool cq = false) { Kind x; x.k = Type; x.ty = t; x.typedef_ = td; x.cq = cq; return x; }
   static Kind nonType() { Kind x; x.k = NonType; return x; }
   static Kind nspace(NsId n, ScopeId s) { Kind x; x.k = Namespace; x.ns = n; x.scope = s; return x; }
   static Kind nsAlias(NsId n, ScopeId s) { Kind x; x.k = NsAlias; x.ns = n; x.scope = s; return x; }
@@ -108,6 +113,7 @@ inline void printKind(FILE* f, const Kind& k, const PrintCx& cx) {
   if (k.k == Kind::Namespace) { fprintf(f, "namespace(%u,%u)", k.ns.v, k.scope.v); return; }
   if (k.k == Kind::NsAlias) { fprintf(f, "namespaceAlias(%u,%u)", k.ns.v, k.scope.v); return; }
   fputs(k.typedef_ ? "typedef(" : "type(", f);
+  if (k.cq) fputs("const ", f);
   printTy(f, k.ty, cx);
   fputs(")", f);
 }

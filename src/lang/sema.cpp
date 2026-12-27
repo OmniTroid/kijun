@@ -458,6 +458,7 @@ struct EnumInfo {
 struct FunSig {
   Str name;
   TypeId ret;
+  bool retConst = false;   // its return type is const-qualified (FunDef::retConst), part of its type ([dcl.fct]/1)
   Vec<TypeId> params;
   bool defined;
   lookup::FunId fn;
@@ -526,6 +527,7 @@ struct MethodInfo {
   // A virtual function ([class.virtual]/1): declared `virtual`, or overriding a virtual function of a
   // base class; declared with a pure-specifier ([class.abstract]/2), and marked `final` (/4).
   bool virt = false, pure = false, final_ = false;
+  bool retConst = false;     // its return type is const-qualified (FunDef::retConst)
 };
 // A virtual function of a class or of one of its base classes ([class.virtual]/1), with what
 // overriding asks of its declaration (/2, /4, /7, /8, /17; its key in the table of functions), and its
@@ -550,6 +552,7 @@ struct Virtual {
   BasePath thisP = BasePath{};
   ClassId retCls{};
   BasePath retPath = BasePath{};
+  bool retConst = false;   // its return type is const-qualified (FunDef::retConst)
 };
 // The canonical path in a most derived object of a class (`mlen` members, virtual base classes `vbs` in
 // the order of its layout) of the subobject at the canonical path `p` in a most derived object of its
@@ -699,6 +702,7 @@ struct AssignInfo {
   // Performed without a definition: a deleted one, or a trivial one (/9), which the machine
   // performs as a copy of the cells (/12).
   bool inlined = true;
+  bool retConst = false;   // its return type is const-qualified (FunDef::retConst)
 };
 // A declaration the search for `operator=` in the scope of a class finds ([over.match.oper]/3,
 // [class.member.lookup]; AssignCand in Elab.lean): an assignment operator (an index in Sema::assignInfos),
@@ -815,6 +819,17 @@ struct R {
   // lvalue-to-rvalue conversion read from one, a converted bit-field ([conv.prom]/1).
   u32 bit = 0xffffffffu;
 };
+
+// [expr.type]/2: the const of a prvalue whose type is initially `const t` (`c`): kept for a class type,
+// dropped for the other types (prvalueConst in Elab.lean).
+static bool prvalueConst(const Types& types, bool c, TypeId t) { return c && types[t].kind == TyKind::Class; }
+// [expr.call]/15, [expr.type]/2: the result of a call `call` of a function whose return type is `ret`, `rc`
+// its top-level const: an lvalue if `ret` is an lvalue reference type, otherwise a prvalue, `const ret` for a
+// class type (callResult in Elab.lean).
+static R callResult(const Types& types, TypeId ret, bool rc, u32 call, u32 deref) {
+  if (types[ret].kind == TyKind::Ref) return R{deref, types[ret].inner, true, types[ret].c, false};
+  return R{call, ret, false, prvalueConst(types, rc, ret), false};
+}
 
 struct Sema {
   const Target& t;
@@ -1708,8 +1723,7 @@ struct Sema {
     }
     u32 call = un(TK::OpCall, e);
     prog.exprs[call].flag = sel.rw.reversed;
-    out = R{call, m.ret, false, false, false};
-    if (types[m.ret].kind == TyKind::Ref) out = R{un(TK::Deref, call), types[m.ret].inner, true, types[m.ret].c, false};
+    out = callResult(types, m.ret, m.retConst, call, types[m.ret].kind == TyKind::Ref ? un(TK::Deref, call) : NONE);
     // /10: != by a rewritten candidate is !(x == y) or !(y == x)
     if (ne && sel.rw.rewritten) out = prInt(Basic::Bool, un(TK::LogNot, rvalue(out).e));
     return done(true);
@@ -2304,6 +2318,7 @@ struct Sema {
     if (!(m.name == Str("operator="))) {
       MethodInfo mi{m.name, m.ret, methodParams.n, m.paramsN, m.c, m.access, m.deleted, m.isStatic, m.rq, f, m.id};
       for (u32 i = 0; i < m.paramsN; i++) methodParams.push(ast.params[m.paramsFrom + i].ty);
+      mi.retConst = m.retConst;
       mi.virt = m.virt;
       for (u32 b = 0; b < d.nbases && !mi.virt; b++)
         if (const ClassInfo* bci = classById(d.bases[b]))
@@ -2322,7 +2337,7 @@ struct Sema {
       const MethodInfo* r = nullptr;
       for (u32 i = recs.n; i-- > 0;)
         if (recs[i].id == m.id) { r = &recs[i]; break; }
-      if (!r || !(r->name == m.name) || r->ret != m.ret || r->paramsN != m.paramsN || r->c != m.c ||
+      if (!r || !(r->name == m.name) || r->ret != m.ret || r->retConst != m.retConst || r->paramsN != m.paramsN || r->c != m.c ||
           r->access != m.access || r->deleted != m.deleted || r->isStatic != m.isStatic || r->rq != m.rq ||
           r->fn.v != m.fn.v || r->virt != m.virt)
         return false;
@@ -3714,8 +3729,7 @@ struct Sema {
     prog.exprs[e].argsFrom = prog.args.n;
     prog.exprs[e].argsN = 1;
     prog.args.push(v);
-    out = R{e, a.ret, false, false, false};
-    if (types[a.ret].kind == TyKind::Ref) out = R{un(TK::Deref, e), types[a.ret].inner, true, types[a.ret].c, false};
+    out = callResult(types, a.ret, a.retConst, e, types[a.ret].kind == TyKind::Ref ? un(TK::Deref, e) : NONE);
     return true;
   }
 
@@ -4344,8 +4358,7 @@ struct Sema {
       if (isAbstract(methodParams[m.paramsFrom + i])) return done(named("'", "' is called with a parameter of abstract class type"));
     if (!prvalueOk(m.ret)) return done(false);
     auto result = [&](u32 call) {
-      out = R{call, m.ret, false, false, false};
-      if (types[m.ret].kind == TyKind::Ref) out = R{un(TK::Deref, call), types[m.ret].inner, true, types[m.ret].c, false};
+      out = callResult(types, m.ret, m.retConst, call, types[m.ret].kind == TyKind::Ref ? un(TK::Deref, call) : NONE);
     };
     auto args = [&]() {
       for (u32 i = 0; i < argsN; i++) {
@@ -5303,7 +5316,8 @@ struct Sema {
         }
         u32 v;
         if (!convertDirect(x.ty, r, v)) return false;
-        out = R{v, x.ty, false, false, false};
+        // [expr.static.cast]/4, [expr.type]/2: a prvalue of type `const T` for a class `T`
+        out = R{v, x.ty, false, prvalueConst(types, x.tyConst, x.ty), false};
         return true;
       }
       case EKind::SizeofType: case EKind::AlignofType: {
@@ -5336,10 +5350,13 @@ struct Sema {
         if (!complete(x.ty)) return err("the type is incomplete");
         u32 v;
         if (!listValue(x.ty, x.a, true, v)) return false;
-        out = R{v, x.ty, false, false, false};
+        out = R{v, x.ty, false, prvalueConst(types, x.tyConst, x.ty), false};
         return true;
       }
-      case EKind::ValueInit: return valueInitOf(x.ty, out);
+      case EKind::ValueInit:
+        if (!valueInitOf(x.ty, out)) return false;
+        out.c = prvalueConst(types, x.tyConst, x.ty);
+        return true;
       case EKind::CtorCall: {
         // [expr.type.conv]/2: a direct-initialization of the result object
         if (!checkTy(x.ty) || !prvalueOk(x.ty)) return false;   // [basic.lval]/9
@@ -5351,7 +5368,7 @@ struct Sema {
         Vec<TInit> v;
         u32 e;
         bool good = classArgs(c, kids(in), in.n, Ctx::Direct, Path(), v) && whole(v, e);
-        if (good) out = R{e, x.ty, false, false, false};
+        if (good) out = R{e, x.ty, false, prvalueConst(types, x.tyConst, x.ty), false};
         free(v.p);
         return good;
       }
@@ -6222,6 +6239,7 @@ struct Sema {
       if (m.defaulted) { methodInfos.n = mFrom; return err("a function that is not a special member function cannot be defaulted"); }
       MethodInfo mi{m.name, m.ret, methodParams.n, m.paramsN, m.c, m.access, m.deleted, m.isStatic, m.rq,
                     classFns[fnsFrom + k], m.id};
+      mi.retConst = m.retConst;
       mi.virt = m.virt;
       mi.pure = m.pure;
       mi.final_ = m.final_;
@@ -6263,7 +6281,9 @@ struct Sema {
     // the overridden function's; /9: a class other than the overridden function's complete at the
     // locus of the overriding declaration or the class itself
     auto retOk = [&](const MethodInfo& m, const Virtual& v) {
-      if (m.ret == v.ret) return true;
+      if (m.ret == v.ret && m.retConst == v.retConst) return true;
+      // the return types differ in their top-level const ([dcl.fct]/1)
+      if (m.ret == v.ret) return err("the return type differs from that of the function it overrides");
       const Type& a = types[m.ret];
       const Type& b = types[v.ret];
       if (!(a.kind == b.kind && (a.kind == TyKind::Ptr || a.kind == TyKind::Ref) && isClass(a.inner) && isClass(b.inner)))
@@ -6416,7 +6436,10 @@ struct Sema {
       Vec<Virtual> own;
       for (u32 j = mFrom; j < methodInfos.n; j++) {
         const MethodInfo& m = methodInfos[j];
-        if (m.virt) own.push(Virtual{m.fn, d.id, false, m.rq, m.ret, m.deleted, m.final_, m.pure, m.fn, d.id, m.ret, m.pure});
+        if (m.virt) {
+          own.push(Virtual{m.fn, d.id, false, m.rq, m.ret, m.deleted, m.final_, m.pure, m.fn, d.id, m.ret, m.pure});
+          own[own.n - 1].retConst = m.retConst;
+        }
       }
       TypeId vt = types.basic(Basic::Void);
       if (dtorVirtual) own.push(Virtual{dtorFn, d.id, true, -1, vt, dtorDel, dtorFinal, dtorPure, dtorFn, d.id, vt, dtorPure});
@@ -6807,6 +6830,7 @@ struct Sema {
       TypeId pt = ast.params[m.paramsFrom].ty;
       AssignInfo a{pt, m.ret, m.c, m.access, m.deleted, isCopyParam(pt), false, !m.deleted && !m.defaulted, m.rq,
                    classFns[fnsFrom + k], m.deleted};
+      a.retConst = m.retConst;
       if (m.defaulted) {
         // [dcl.fct.def.default]/2: `const X&` where the implicit one takes `X&` defines it as deleted
         bool pc = pt == types.ref(true, cty), del, triv;
@@ -8463,7 +8487,7 @@ struct Sema {
   // class's members ([class.access.general]/1).
   bool elabMethod(ClassId cls, Str name, TypeId ret, u32 paramsFrom, u32 paramsN, bool c, u32 bodyFrom, u32 bodyN,
                   u32 ln, bool ctor = false, u32 memInitsFrom = 0, u32 memInitsN = 0, bool dtor = false,
-                  bool isStatic = false, int rq = -1, u32 bodyPoint = 0) {
+                  bool isStatic = false, int rq = -1, u32 bodyPoint = 0, bool retConst = false) {
     line = ln;
     const ClassInfo* found = nullptr;
     for (u32 i = 0; i < classes.n; i++)
@@ -8507,7 +8531,7 @@ struct Sema {
       for (u32 k = 0; k < ci.aN && !found; k++) {
         const AssignInfo& a = assignInfos[ci.aFrom + k];
         if (a.user && paramsN == 1 && a.param == ast.params[paramsFrom].ty && a.c == c && a.rq == rq) {
-          if (a.ret != ret) return err("the definition of 'operator=' does not match its declaration");
+          if (a.ret != ret || a.retConst != retConst) return err("the definition of 'operator=' does not match its declaration");
           fn = a.fn;
           found = true;
         }
@@ -9803,9 +9827,8 @@ struct Sema {
     prog.exprs[e].argsN = vs.n;
     for (u32 i = 0; i < vs.n; i++) prog.args.push(vs[i]);
     free(vs.p);
-    out = R{e, ret, false, false, false};
     // [expr.call]/15: a call is an lvalue if the result type is an lvalue reference
-    if (types[ret].kind == TyKind::Ref) out = R{un(TK::Deref, e), types[ret].inner, true, types[ret].c, false};
+    out = callResult(types, ret, funs[fi].retConst, e, types[ret].kind == TyKind::Ref ? un(TK::Deref, e) : NONE);
     return done(true);
   }
 
@@ -11166,7 +11189,7 @@ struct Sema {
           if (funs[i].fn == fid) old = &funs[i];
         if (old) {
           // [basic.link]/11
-          if (old->ret != f.ret) return err("a function is redeclared with another return type");
+          if (old->ret != f.ret || old->retConst != f.retConst) return err("a function is redeclared with another return type");
           bool sameParams = old->params.n == f.paramsN;
           for (u32 k = 0; sameParams && k < f.paramsN; k++) sameParams = old->params[k] == ast.params[f.paramsFrom + k].ty;
           if (!sameParams) return err("a function with C language linkage is redeclared with another type");
@@ -11175,6 +11198,7 @@ struct Sema {
           FunSig sg{};
           sg.name = f.name;
           sg.ret = f.ret;
+          sg.retConst = f.retConst;
           sg.defined = false;
           for (u32 k = 0; k < f.paramsN; k++) {
             sg.params.push(ast.params[f.paramsFrom + k].ty);
@@ -11613,7 +11637,7 @@ struct Sema {
         }
         if (f.name == Str("operator=")) {
           if (!elabMethod(f.member, f.name, f.ret, f.paramsFrom, f.paramsN, f.c, f.bodyFrom, f.bodyN, f.line, false, 0, 0,
-                          false, false, f.rq))
+                          false, false, f.rq, 0, f.retConst))
             return false;
           continue;
         }
@@ -11630,7 +11654,7 @@ struct Sema {
           if (method(*ci, f.name)) return err("the definition of a member function does not match its declaration");
           return err("no member function of that name is declared in the class");
         }
-        if (!(m->ret == f.ret && m->c == f.c && m->rq == f.rq))
+        if (!(m->ret == f.ret && m->retConst == f.retConst && m->c == f.c && m->rq == f.rq))
           return err("the definition of a member function does not match its declaration");
         if (!elabMethod(f.member, f.name, f.ret, f.paramsFrom, f.paramsN, f.c, f.bodyFrom, f.bodyN, f.line, false, 0, 0,
                         false, m->isStatic, f.rq))
@@ -11802,7 +11826,7 @@ struct Sema {
       }
       if (old) {
         // [basic.link]/11: overloads may not differ only in their return types
-        if (old->ret != f.ret) { free(ds.p); return err("a function is redeclared with another return type"); }
+        if (old->ret != f.ret || old->retConst != f.retConst) { free(ds.p); return err("a function is redeclared with another return type"); }
         bool sameParams = old->params.n == f.paramsN;
         for (u32 k = 0; sameParams && k < f.paramsN; k++) sameParams = old->params[k] == ast.params[f.paramsFrom + k].ty;
         if (!sameParams) { free(ds.p); return err("a function with C language linkage is redeclared with another type"); }
@@ -11837,6 +11861,7 @@ struct Sema {
         FunSig s{};
         s.name = f.name;
         s.ret = f.ret;
+        s.retConst = f.retConst;
         s.defined = f.hasBody || modelled;
         for (u32 k = 0; k < f.paramsN; k++) s.params.push(ast.params[f.paramsFrom + k].ty);
         s.fn = fid;
@@ -11858,7 +11883,7 @@ struct Sema {
       }
       if (!f.hasBody) continue;
       // [basic.start.main]/2
-      if (f.name == Str("main") && f.ns.v == NONE && (!types.isBasic(f.ret, Basic::Int) || f.paramsN != 0))
+      if (f.name == Str("main") && f.ns.v == NONE && (!types.isBasic(f.ret, Basic::Int) || f.retConst || f.paramsN != 0))
         return err("a 'main' other than 'int main()' is not in the reference yet");
       // [dcl.fct.def.general]/2: the parameter and return types of a definition are complete
       bool incompleteClass = isClass(f.ret) && !complete(f.ret);

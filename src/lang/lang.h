@@ -185,6 +185,7 @@ struct MemberDecl {
 struct MethodDef {
   Str name;
   TypeId ret;
+  bool retConst = false;     // its return type is const-qualified (FunDef::retConst)
   u32 paramsFrom, paramsN;   // in `params`
   bool c;
   Access access;
@@ -376,6 +377,9 @@ struct Handler {
 struct FunDef {
   u32 line;
   TypeId ret;
+  // Its return type is const-qualified at the top level: `const T` with `T` neither an array nor a
+  // reference type ([dcl.fct]/1, [dcl.ref]/1); a prvalue of class type keeps it ([expr.type]/2).
+  bool retConst = false;
   Str name;
   u32 paramsFrom, paramsN;
   bool hasBody;

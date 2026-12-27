@@ -25,6 +25,10 @@ const char* const kLaterSpecifiers[] = {"volatile", "static",   "extern",   "inl
 // anonymous union (staticNoDeclarator in Parser.lean).
 const char* const kStaticNoDeclarator =
     "'static' in a declaration without init-declarators, which only an anonymous union may be ([dcl.stc]/1, /4)";
+// [dcl.type.cv]/1: the message for a simple-declaration or a member-declaration whose decl-specifier-seq has
+// `const` and that has no declarator (cvNoDeclarator in Parser.lean).
+const char* const kCvNoDeclarator =
+    "a declaration with 'const' in its decl-specifier-seq declares no declarator ([dcl.type.cv]/1: its init-declarator-list or member-declarator-list shall not be empty)";
 // [class.static.general]/2: the message for `static` on a member declared outside its class.
 const char* const kStaticMemberOutside =
     "'static' on a declaration of a member outside the member-specification of its class ([class.static.general]/2)";
@@ -86,11 +90,13 @@ struct Parser {
       if (ts[at].text == Str(k)) return true;
     return false;
   }
-  // The type `n` names in an unqualified lookup, if it names one.
-  bool typeNamed(Str n, TypeId& ty) const {
+  // The type `n` names in an unqualified lookup, if it names one, with the top-level const a type alias
+  // of a const-qualified type gives it ([dcl.type.cv]/1).
+  bool typeNamed(Str n, TypeId& ty, bool* cq = nullptr) const {
     Found f = lk.classify(Lookup::Unqual, n);
     if (f.kind != Found::Type) return false;
     ty = f.ty;
+    if (cq) *cq = f.cq;
     return true;
   }
   void declareName(Str n) { lk.declare(n, Kind::nonType()); }
@@ -126,7 +132,7 @@ struct Parser {
     declareName(n);
     return id;
   }
-  void declareType(Str n, TypeId t, bool td = false) { lk.declare(n, Kind::type(t, td)); }
+  void declareType(Str n, TypeId t, bool td = false, bool cq = false) { lk.declare(n, Kind::type(t, td, cq)); }
   // Type-only lookup ([basic.lookup.elab]/1): the innermost type name, skipping other names,
   // and whether it is a typedef-name.
   bool typeOnly(Str n, TypeId& ty, bool* td = nullptr) const {
@@ -261,8 +267,8 @@ struct Parser {
     return fail(m);
   }
   // Declares `n` as a member of class `cls` with access `acc` ([class.mem.general]/3).
-  void declareMember(ClassId cls, Access acc, Str n, bool isType, TypeId ty, bool td = false) {
-    lk.declareMember(cls, acc, n, isType ? Kind::type(ty, td) : Kind::nonType());
+  void declareMember(ClassId cls, Access acc, Str n, bool isType, TypeId ty, bool td = false, bool cq = false) {
+    lk.declareMember(cls, acc, n, isType ? Kind::type(ty, td, cq) : Kind::nonType());
   }
   bool memberAccessible(ClassId cls, Str n) const { return lk.memberAccessible(cls, n); }
   // What a nested-name-specifier designates ([expr.prim.id.qual]/4; Nested in Parser.lean): a
@@ -366,8 +372,9 @@ struct Parser {
   // with the type, whether it is a typedef-name, and the position after it. With `elaborated`, the
   // terminal name of an elaborated-type-specifier, whose lookup is type-only ([basic.lookup.elab]/2),
   // so it finds a class or an enumeration a declaration of another kind of its name hides
-  // ([basic.lookup.general]/4).
-  int qualifiedType(u32 at, TypeId& t, bool& td, u32& rest, bool report, bool elaborated = false) {
+  // ([basic.lookup.general]/4). `cq`: the top-level const of a type alias of a const-qualified type
+  // ([dcl.type.cv]/1).
+  int qualifiedType(u32 at, TypeId& t, bool& td, u32& rest, bool report, bool elaborated = false, bool* cq = nullptr) {
     Nested q;
     int r = nestedName(at, q, rest, report);
     if (r <= 0) return r;
@@ -377,6 +384,7 @@ struct Parser {
       if (m.kind != Found::Type) return 0;
       t = m.ty;
       td = m.typedef_;
+      if (cq) *cq = m.cq;
       rest++;
       return 1;
     }
@@ -386,6 +394,7 @@ struct Parser {
     if (m.kind != Found::Type) return 0;
     t = m.ty;
     td = m.typedef_;
+    if (cq) *cq = m.cq;
     // the access of the member type found ([class.access.base]/5), hidden or not
     if (!lk.memberAccessible(c, ts[rest].text, elaborated)) {
       if (report) { pos = rest; fail("a private or protected member is named"); }
@@ -478,14 +487,14 @@ struct Parser {
   // ([basic.scope.scope]/6) as far as their kinds tell: they correspond unless one declares a type
   // that is not a type alias and the other declares a variable, a function or an enumerator (/4), and
   // then they denote different entities unless they are types that are the same type (a type alias
-  // denotes its type, [dcl.typedef]) or namespace-names of one namespace ([namespace.alias]/4). -1
+  // denotes its type, its top-level const included, [dcl.typedef], [dcl.type.cv]/1) or namespace-names of one namespace ([namespace.alias]/4). -1
   // for two declarations neither of a type nor of a namespace, which semantic analysis compares,
   // knowing which are variables, functions and enumerators; else 1 or 0. Mirrors kindsConflict in
   // Parser.lean.
   static int kindsConflict(const Kind& a, const Kind& b) {
     if (a.k == Kind::None || b.k == Kind::None) return 0;
     if (a.k == Kind::NonType && b.k == Kind::NonType) return -1;
-    if (a.k == Kind::Type && b.k == Kind::Type) return a.ty != b.ty;
+    if (a.k == Kind::Type && b.k == Kind::Type) return a.ty != b.ty || a.cq != b.cq;
     if (a.k == Kind::Type && b.k == Kind::NonType) return a.typedef_;
     if (a.k == Kind::NonType && b.k == Kind::Type) return b.typedef_;
     if (a.isNamespace() && b.isNamespace()) return a.ns != b.ns;
@@ -512,6 +521,7 @@ struct Parser {
     k.k = (Kind::K)f.kind;
     k.ty = f.ty;
     k.typedef_ = f.typedef_;
+    k.cq = f.cq;
     k.ns = f.ns;
     k.scope = f.nsScope;
     return k;
@@ -1260,13 +1270,31 @@ struct Parser {
     }
     return false;
   }
+  // [basic.type.qualifier]/3: `const` applied to an array type attaches to its elements, so `const` over
+  // an array type is the array of const elements, each bound's for an array of arrays (constOver in
+  // Parser.lean); other types unchanged.
+  TypeId constOver(TypeId t) {
+    if (types[t].kind != TyKind::Array) return t;
+    TypeId e = types[t].inner;
+    u32 n = types[t].bound;
+    TypeId ce = constOver(e);
+    return types.array(true, ce, n);
+  }
+  // Whether the elements of an array type are const (elemConst in Parser.lean).
+  bool elemConst(TypeId t) const { return types[t].kind == TyKind::Array && types[t].c; }
+  // The top-level const of a declarator's type `t` with `c`: none for an array type, whose const is in its
+  // elements ([basic.type.qualifier]/3), or a reference type, where a const a typedef-name introduces is
+  // ignored ([dcl.ref]/1) (topConst in Parser.lean).
+  bool topConst(bool c, TypeId t) const { return c && types[t].kind != TyKind::Array && types[t].kind != TyKind::Ref; }
   // decl-specifier-seq restricted to type specifiers and `const`. The type is a combination
   // of keywords, or one type name ([dcl.type.simple]), or `enum` and the name of an
-  // enumeration ([dcl.type.elab]).
+  // enumeration ([dcl.type.elab]). A type alias of a const-qualified type gives its const, with the
+  // `const` of the decl-specifier-seq or without it, redundant cv-qualifications being ignored
+  // ([dcl.type.cv]/1), and `const` over an array type is in its elements (qualify in Parser.lean).
   bool declSpecs(bool& c, TypeId& base) {
     Vec<Str> ks;
     c = false;
-    bool named = false, good = true;
+    bool named = false, good = true, nc = false;
     for (;;) {
       TypeId ty;
       bool td = false;
@@ -1338,14 +1366,14 @@ struct Parser {
         // a qualified type name, [dcl.type.simple]; otherwise the declarator-id of a member
         if (ks.n > 0 || named) break;
         u32 after;
-        int r = qualifiedType(pos, ty, td, after, true);
+        int r = qualifiedType(pos, ty, td, after, true, false, &nc);
         if (r < 0) { good = false; break; }
         if (r == 0) break;
         named = true;
         base = ty;
         pos = after;
       } else if (pos < ts.n && ts[pos].kind == TokKind::Ident && ks.n == 0 && !named &&
-                 typeNamed(ts[pos].text, ty)) {
+                 typeNamed(ts[pos].text, ty, &nc)) {
         if (!checkFound(pos)) { good = false; break; }
         named = true;
         base = ty;
@@ -1372,6 +1400,13 @@ struct Parser {
       Basic b;
       good = basicOf(ks, b) || fail("invalid combination of type specifiers");
       if (good) base = types.basic(b);
+    }
+    if (good && named) {
+      c = c || nc;
+      if (types[base].kind == TyKind::Array) {
+        if (c) base = constOver(base);
+        c = false;
+      }
     }
     free(ks.p);
     return good;
@@ -1476,8 +1511,9 @@ struct Parser {
     return r;
   }
   // The type-id `T()` or `T(void)` at `at`: a function type with no parameters returning `T` ([dcl.fct]/2,
-  // /3), and the position after it (fnTypeId in Parser.lean).
-  bool fnTypeId(u32 at, TypeId& out, u32& rest) {
+  // /3), whether `T` is const-qualified (`k`, topConst), which a function type of the subset does not hold,
+  // and the position after it (fnTypeId in Parser.lean).
+  bool fnTypeId(u32 at, TypeId& out, u32& rest, bool* k = nullptr) {
     u32 save = pos;
     Diag saved = diag;
     pos = at;
@@ -1489,6 +1525,7 @@ struct Parser {
       if (isPunct("(") && isPunct(")", pos + 1)) { r = true; rest = pos + 2; }
       else if (isPunct("(") && isKw("void", pos + 1) && isPunct(")", pos + 2)) { r = true; rest = pos + 3; }
       if (r) out = types.func(t);
+      if (r && k) *k = topConst(c, t);
     }
     pos = save;
     diag = saved;
@@ -1762,8 +1799,11 @@ struct Parser {
       if (startsType(pos) && fnTypeIdFollows(pos)) {
         TypeId t;
         u32 rest;
-        if (!fnTypeId(pos, t, rest))
+        bool k = false;
+        if (!fnTypeId(pos, t, rest, &k))
           return fail("a function type or a parenthesized abstract declarator in a type-id is not in the reference yet");
+        // [dcl.fct]/1: the return type, its const included, is part of the function type
+        if (k) return fail("a function type with a const-qualified return type is not in the reference yet");
         pos = rest;
         if (!expect(")")) return false;
         r = mk(EKind::TypeidType, ln);
@@ -1794,6 +1834,7 @@ struct Parser {
         u32 init;
         if (!initClause(init, 1000000)) return false;
         r = mk(EKind::BraceCast, ln);
+        ast.exprs[r].tyConst = c;
         ast.exprs[r].ty = b;
         ast.exprs[r].a = init;
         return postfixRest(r);
@@ -1801,6 +1842,7 @@ struct Parser {
       if (isPunct("(") && isPunct(")", pos + 1)) {
         pos += 2;
         r = mk(EKind::ValueInit, ln);
+        ast.exprs[r].tyConst = c;
         ast.exprs[r].ty = b;
         return postfixRest(r);
       }
@@ -1808,6 +1850,7 @@ struct Parser {
       if (n != 1) {
         // [expr.type.conv]/2: with several initializer-clauses, a direct-initialization
         r = mk(EKind::CtorCall, ln);
+        ast.exprs[r].tyConst = c;
         ast.exprs[r].ty = b;
         ast.exprs[r].a = clauses(from, n);
         return postfixRest(r);
@@ -2035,7 +2078,9 @@ struct Parser {
     return true;
   }
 
-  // Array bounds after a declarator name: `[N]`, with N an integer literal for now.
+  // Array bounds after a declarator name: `[N]`, with N an integer literal for now. An array whose
+  // elements are arrays of const elements is itself an array of const elements
+  // ([basic.type.qualifier]/3), as `const int x[3][2]` is.
   bool arraySuffix(bool c, TypeId& t, bool* unknown = nullptr) {
     Vec<u32> dims;
     if (unknown) {
@@ -2054,7 +2099,7 @@ struct Parser {
         return fail("an array bound other than a literal is not in the reference yet");
       }
     }
-    for (u32 i = dims.n; i > 0; i--) t = types.array(c, t, dims[i - 1]);
+    for (u32 i = dims.n; i > 0; i--) t = types.array(c || elemConst(t), t, dims[i - 1]);
     free(dims.p);
     return true;
   }
@@ -2589,28 +2634,30 @@ struct Parser {
   bool isAliasDecl() const { return isKw("using") && isIdent(pos + 1) && isPunct("=", pos + 2); }
 
   // One type alias `n` of type `t` (`c` its top-level const) that a typedef declaration or an
-  // alias-declaration declares: in the class `cid` as a member with access `acc`, or else in the innermost
-  // scope, where a redeclaration must denote the same type ([basic.scope.scope]/6) and declares nothing new;
-  // in a class not even that ([class.mem.general]/8), and none is named as the class (/25). `fresh` says
-  // whether it declared the name (Lean's aliasOne returning some).
+  // alias-declaration declares, of the type it denotes (`c` dropped for an array, whose elements have it,
+  // and for a reference, [dcl.ref]/1; aliasType in Parser.lean): in the class `cid` as a member with access
+  // `acc`, or else in the innermost scope, where a redeclaration must denote the same type, its const
+  // included ([basic.scope.scope]/6, [dcl.type.cv]/1), and declares nothing new; in a class not even that
+  // ([class.mem.general]/8), and none is named as the class (/25). `fresh` says whether it declared the name
+  // (Lean's aliasOne returning some).
   bool aliasOne(ClassId cid, Access acc, Str cls, Str n, bool c, TypeId t, bool& fresh) {
     fresh = false;
-    if (c && types[t].kind != TyKind::Array) return fail("a type alias of a const-qualified type is not in the reference yet");
+    c = topConst(c, t);
     if (!notNamespace(n)) return false;
-    if (!notUsing(n, Kind::type(t, true))) return false;
+    if (!notUsing(n, Kind::type(t, true, c))) return false;
     Found at = inScope(n);
     if (at.kind != Found::None) {
       if (at.kind != Found::Type) return fail("redeclaration of a name as a type alias");
-      if (at.ty != t || cid.v != NONE) return fail("the name is redeclared as a type alias");
+      if (at.ty != t || at.cq != c || cid.v != NONE) return fail("the name is redeclared as a type alias");
       return true;
     }
     fresh = true;
     if (cid.v == NONE) {
-      declareType(n, t, true);
+      declareType(n, t, true, c);
       return true;
     }
     if (cls.n > 0 && n == cls) return fail("a member type or enumerator named as its class");
-    declareMember(cid, acc, n, true, t, true);
+    declareMember(cid, acc, n, true, t, true, c);
     return true;
   }
 
@@ -2619,7 +2666,7 @@ struct Parser {
   // it declares. With `link`, the typedef name for linkage purposes of the unnamed class or enumeration
   // `b` the declaration defines ([dcl.typedef]/4, Lean's linkageName): the first typedef-name it declares
   // to be of type `b`, and the line of its declarator; `*hasLink` false if every declarator gives another
-  // type.
+  // type, `const b` among them (`const C` is not of type C, [basic.type.qualifier]/1).
   bool aliasDeclarators(ClassId cid, Access acc, Str cls, bool c, TypeId b, u32* count = nullptr, bool* hasLink = nullptr,
                         Str* link = nullptr, u32* linkLine = nullptr) {
     if (hasLink) *hasLink = false;
@@ -2633,7 +2680,7 @@ struct Parser {
       if (isPunct("(")) return fail("a type alias of a function type is not in the reference yet");
       if (!aliasOne(cid, acc, cls, n, dc, t, fresh)) return false;
       if (fresh && count) ++*count;
-      if (fresh && hasLink && !*hasLink && t == b) {
+      if (fresh && hasLink && !*hasLink && t == b && !topConst(dc, t)) {
         *hasLink = true;
         *link = n;
         *linkLine = l;
@@ -2654,8 +2701,14 @@ struct Parser {
       // typedef specifier", but /4 and [basic.link]/4 speak of a class "defined in a typedef declaration"
       Str n = ts[pos + 1].text;
       pos += 3;
-      if ((startsClassDef() && !isClassFwd()) || startsEnumDef()) {
-        if (isIdent(pos + 1) && !(startsEnumDef() && (isKw("class", pos + 1) || isKw("struct", pos + 1))))
+      // after `const` too ([dcl.spec.general]/1)
+      u32 at = pos;
+      if (isKw("const")) pos++;
+      bool defines = (startsClassDef() && !isClassFwd()) || startsEnumDef();
+      bool named = isIdent(pos + 1) && !(startsEnumDef() && (isKw("class", pos + 1) || isKw("struct", pos + 1)));
+      pos = at;
+      if (defines) {
+        if (named)
           return fail("a class or enumeration defined in an alias-declaration is not in the reference yet");
         return fail("an unnamed class or enumeration defined in an alias-declaration is not in the reference yet: whether it has a typedef name for linkage purposes is unsettled ([dcl.typedef]/2, /4; Clang names it by the alias, GCC does not)");
       }
@@ -2688,18 +2741,44 @@ struct Parser {
     return (isKw("struct", at) || isKw("class", at) || isKw("union", at)) && isPunct(":", at + 1);
   }
 
-  // Whether the tokens begin a typedef declaration whose decl-specifier-seq starts with a class-specifier
-  // or an enum-specifier, which defines the class or enumeration ([dcl.typedef]/4).
-  bool typedefDefines() {
-    if (!isKw("typedef")) return false;
+  // The decl-specifiers `typedef` and `const` before a class-specifier or an enum-specifier that defines a
+  // class or an enumeration, in either order ([dcl.spec.general]/1, /2, [dcl.type.general]/2;
+  // leadingDefines in Parser.lean): `pos` moved past them, `td` and `lc` whether `typedef` and `const` are
+  // among them; nothing moves, and both are false, if the tokens do not begin such a decl-specifier-seq
+  // (the class-specifier of an unnamed class with a base-clause only after `typedef`).
+  void leading(bool& td, bool& lc) {
+    td = lc = false;
+    bool t = false, c = false;
+    u32 k = 0;
+    for (; k < 2; k++) {
+      if (isKw("typedef", pos + k) && !t) t = true;
+      else if (isKw("const", pos + k) && !c) c = true;
+      else break;
+    }
+    if (k == 0) return;
+    u32 save = pos;
+    pos += k;
+    if ((startsClassDef() && !isClassFwd()) || (t && startsUnnamedBase(pos)) || startsEnumDef()) {
+      td = t;
+      lc = c;
+      return;
+    }
+    pos = save;
+  }
+  // The `const` right after a class-specifier or an enum-specifier ([dcl.spec.general]/1), with `lc`, a
+  // `const` before it: `c` the decl-specifier-seq's const; a second `const` is ill-formed
+  // ([dcl.type.general]/2) (trailingConst in Parser.lean).
+  bool trailingConst(bool lc, bool& c) {
+    c = lc;
+    if (!isKw("const")) return true;
+    if (lc) return fail("duplicate 'const'");
+    c = true;
     pos++;
-    bool r = (startsClassDef() && !isClassFwd()) || startsUnnamedBase(pos) || startsEnumDef();
-    pos--;
-    return r;
+    return true;
   }
 
   // The rest of a typedef declaration whose decl-specifier-seq defines the class or enumeration `b`, after
-  // the class-specifier or enum-specifier and the `const` after it (`c`): its declarators' type aliases,
+  // the class-specifier or enum-specifier and the `const` before or after it (`c`): its declarators' type aliases,
   // in the class `cid` as members, and for an unnamed class or enumeration (`unnamed`) its typedef name for
   // linkage purposes ([dcl.typedef]/4). `td` says whether `typedef` came before the specifier; otherwise it
   // comes here (`struct { } typedef T;`, [dcl.spec.general]/1), and none other (/2).
@@ -2709,6 +2788,8 @@ struct Parser {
     if (isKw("typedef")) {
       if (td) return fail("duplicate 'typedef' ([dcl.spec.general]/2)");
       pos++;
+      // `struct { } typedef const T;` ([dcl.spec.general]/1)
+      if (!trailingConst(c, c)) return false;
     }
     if (isKw("typedef")) return fail("duplicate 'typedef' ([dcl.spec.general]/2)");
     // [dcl.typedef]/1: at least one declarator
@@ -2969,6 +3050,7 @@ struct Parser {
         MethodDef m{};
         m.name = name;
         m.ret = t;
+        m.retConst = topConst(dc, t);
         m.access = acc;
         m.line = ln;
         m.isStatic = st;
@@ -3089,8 +3171,8 @@ struct Parser {
         continue;
       }
       // [dcl.typedef]/4: a typedef declaration whose decl-specifier-seq defines a class or an enumeration
-      bool td = typedefDefines();
-      if (td) pos++;
+      bool td, lc;
+      leading(td, lc);
       if (!td && (isKw("typedef") || isAliasDecl())) {
         // a member typedef or alias-declaration ([class.mem.general]/5)
         if (!aliasDecl(cid, acc, cls, &aliases)) return false;
@@ -3153,8 +3235,8 @@ struct Parser {
           ty = types.enumT(ast.enums[nd.index].id);
         }
         nested.push(nd);
-        bool c = isKw("const");
-        if (c) pos++;
+        bool c;
+        if (!trailingConst(lc, c)) return false;
         if (td || isKw("typedef")) {
           // the member type aliases of a typedef declaration that defines the class or enumeration
           // ([dcl.typedef]/4)
@@ -3173,6 +3255,8 @@ struct Parser {
           }
           continue;
         }
+        // [dcl.type.cv]/1: `const` needs a declarator
+        if (c && isPunct(";")) return fail(kCvNoDeclarator);
         // [class.mem.general]/4: a member-declaration declares a member name
         if (isPunct(";") && nd.isClass && ast.classes[nd.index].name.n == 0) {
           const ClassDef& u = ast.classes[nd.index];
@@ -3213,7 +3297,12 @@ struct Parser {
       if (virt) {
         pos++;
         if (isKw("virtual")) return fail("duplicate 'virtual'");
-        if (isKw("typedef") || isAliasDecl() || isKw("using") || startsClassDef() || startsEnumDef())
+        bool td, lc;
+        u32 at = pos;
+        leading(td, lc);
+        bool defines = pos != at;
+        pos = at;
+        if (isKw("typedef") || isAliasDecl() || isKw("using") || startsClassDef() || startsEnumDef() || defines)
           return fail("'virtual' outside the declaration of a function");
       }
       bool explicit_ = isKw("explicit");
@@ -3680,8 +3769,8 @@ struct Parser {
       return good;
     }
     // [dcl.typedef]/4: a typedef declaration whose decl-specifier-seq defines a class or an enumeration
-    bool td = typedefDefines();
-    if (td) pos++;
+    bool td, lc;
+    leading(td, lc);
     if (!td && (isKw("typedef") || isKw("using"))) {
       // a type alias ([dcl.typedef])
       if (!aliasDecl()) return false;
@@ -3706,8 +3795,8 @@ struct Parser {
       if (!classSpec(d, ClassId{}, Access::Public, pend)) return false;
       u32 cs = mkStmt(SKind::Class, ln);
       ast.stmts[cs].e = d;
-      bool c = isKw("const");
-      if (c) pos++;
+      bool c;
+      if (!trailingConst(lc, c)) return false;
       if (td || isKw("typedef")) {
         bool h;
         Str n;
@@ -3721,6 +3810,8 @@ struct Parser {
         r = cs;
         return true;
       }
+      // [dcl.type.cv]/1: `const` needs a declarator
+      if (c && isPunct(";")) return fail(kCvNoDeclarator);
       // [dcl.pre]/6: a declaration without declarators introduces a name
       if (isPunct(";") && ast.classes[d].name.n == 0) {
         const ClassDef& u = ast.classes[d];
@@ -3767,8 +3858,8 @@ struct Parser {
       if (!enumSpec(d)) return false;
       u32 es = mkStmt(SKind::Enum, ln);
       ast.stmts[es].e = d;
-      bool c = isKw("const");
-      if (c) pos++;
+      bool c;
+      if (!trailingConst(lc, c)) return false;
       if (td || isKw("typedef")) {
         bool h;
         Str n;
@@ -3780,6 +3871,8 @@ struct Parser {
         r = es;
         return true;
       }
+      // [dcl.type.cv]/1: `const` needs a declarator
+      if (c && isPunct(";")) return fail(kCvNoDeclarator);
       if (isPunct(";") && ast.enums[d].name.n == 0 && ast.enums[d].n == 0)
         return fail("a declaration that declares nothing");   // [dcl.pre]/6
       if (isPunct(";") && stat) return fail(kStaticNoDeclarator);
@@ -3894,6 +3987,7 @@ struct Parser {
     FunDef f{};
     f.line = ln;
     f.ret = t;
+    f.retConst = topConst(dc, t);
     f.name = name;
     f.member = ClassId{};
     if (!params(f.paramsFrom, f.paramsN, true) || !funTail()) return -1;
@@ -4059,8 +4153,17 @@ struct Parser {
       lookup::Mark mark = lk.mark();
       lk.enter(Region::Block);   // the for statement's own block scope ([basic.scope.block]/1)
       // init-statement: an expression-statement or a simple-declaration
+      bool afterConst = false;
+      if (isKw("const") || isKw("typedef")) {
+        // after `const` too (leading in its `const` case)
+        u32 at = pos;
+        bool td, lc;
+        leading(td, lc);
+        afterConst = lc;
+        pos = at;
+      }
       if (isPunct(";")) pos++;
-      else if (startsEnumDef() || startsClassDef())
+      else if (startsEnumDef() || startsClassDef() || afterConst)
         return fail("an enumeration or class defined in a for statement is not in the reference yet");
       // [stmt.pre]/1: an init-statement is an expression-statement, a simple-declaration or an
       // alias-declaration, not a using-declaration, a using-enum-declaration or a using-directive
@@ -4232,7 +4335,8 @@ struct Parser {
         if (pos < ts.n && ts[pos].kind == TokKind::Ident) name = ts[pos++].text;
         // what else a parameter-declaration can have ([dcl.fct]/3, [dcl.fct.default]/1)
         const char* later = isPunct("(") ? "a parenthesized declarator or a function type in a parameter is not in the reference yet"
-                            : isPunct("[") ? "a parameter of array type is not in the reference yet"
+                            // [dcl.fct]/5: through a typedef-name as when spelled
+                            : isPunct("[") || types[t].kind == TyKind::Array ? "a parameter of array type is not in the reference yet"
                             : isPunct("=") && !defaults ? "a default argument of a member function is not in the reference yet" : nullptr;
         if (later) { good = fail(later); break; }
         // declared in the function parameter scope at its locus, after its declarator
@@ -4482,6 +4586,7 @@ struct Parser {
         f.line = ln;
         if (!declSpecs(c, b) || !declarator(c, b, name, dc, t, unknown) || !expect("(")) return false;
         f.ret = t;
+        f.retConst = topConst(dc, t);
         f.name = name;
         f.cLinkage = true;
         f.member = ClassId{};
@@ -4543,8 +4648,8 @@ struct Parser {
         continue;
       }
       // [dcl.typedef]/4: a typedef declaration whose decl-specifier-seq defines a class or an enumeration
-      bool tdef = typedefDefines();
-      if (tdef) pos++;
+      bool tdef, lc;
+      leading(tdef, lc);
       if (!tdef && (isKw("typedef") || isKw("using"))) {
         // a type alias ([dcl.typedef])
         if (!aliasDecl()) return false;
@@ -4563,8 +4668,7 @@ struct Parser {
         TopDecl td{false, ln, 0, 0, 0};
         td.classDef = d;
         ast.top.push(td);
-        c = isKw("const");
-        if (c) pos++;
+        if (!trailingConst(lc, c)) return false;
         if (tdef || isKw("typedef")) {
           bool h;
           Str n;
@@ -4577,6 +4681,8 @@ struct Parser {
           ast.classes[d].linkLine = l;
           continue;
         }
+        // [dcl.type.cv]/1: `const` needs a declarator
+        if (c && isPunct(";")) return fail(kCvNoDeclarator);
         // [dcl.pre]/6: a declaration without declarators introduces a name; [class.union.anon]/2:
         // an anonymous union in a namespace with external linkage is static
         if (isPunct(";") && ast.classes[d].name.n == 0) {
@@ -4612,8 +4718,7 @@ struct Parser {
         TopDecl td{false, ln, 0, 0, 0};
         td.enumDef = d;
         ast.top.push(td);
-        c = isKw("const");
-        if (c) pos++;
+        if (!trailingConst(lc, c)) return false;
         if (tdef || isKw("typedef")) {
           bool h;
           Str n;
@@ -4624,6 +4729,8 @@ struct Parser {
           ast.enums[d].linkName = n;
           continue;
         }
+        // [dcl.type.cv]/1: `const` needs a declarator
+        if (c && isPunct(";")) return fail(kCvNoDeclarator);
         if (isPunct(";") && ast.enums[d].name.n == 0 && ast.enums[d].n == 0)
           return fail("a declaration that declares nothing");   // [dcl.pre]/6
         if (isPunct(";") && stat) return fail(kStaticNoDeclarator);
@@ -4758,6 +4865,7 @@ struct Parser {
         FunDef f{};
         f.line = ln;
         f.ret = qt;
+        f.retConst = topConst(qc, qt);
         f.name = m;
         f.member = ClassId{};
         f.cLinkage = inC;
@@ -4821,6 +4929,7 @@ struct Parser {
         FunDef f{};
         f.line = ln;
         f.ret = qt;
+        f.retConst = topConst(qc, qt);
         f.name = opAssign ? Str("operator=") : ts[pos].text;
         f.member = member;
         pos += opAssign ? 3 : 2;
@@ -4850,6 +4959,7 @@ struct Parser {
         FunDef f{};
         f.line = ln;
         f.ret = t;
+        f.retConst = topConst(dc, t);
         f.name = name;
         f.cLinkage = inC;
         f.member = ClassId{};

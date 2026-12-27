@@ -7,7 +7,9 @@ import Cxx.Syntax.Parser
 
 - `linkageName_first`, `linkageName_none`, `linkageName_mem`: the typedef name for linkage purposes is the
   first declarator of the class's own type, none if no declarator has it, and always one of the
-  declaration's type aliases of that type.
+  declaration's type aliases of that type; since S39 the type with its top-level const, so
+  `linkageName_const`: none if every declarator is of a const-qualified type, and `linkageName_unqualified`:
+  without const-qualified ones, S38's result.
 - `linkageError_none_root`, `linkageError_ok`, `linkRoot_none`: [dcl.typedef]/5's check accepts every
   class that is neither an unnamed class with a typedef name for linkage purposes nor a member class of
   one, and every class that breaks none of its restrictions.
@@ -22,39 +24,64 @@ open Cxx.Lookup (ClassId EnumId)
 
 namespace Parse
 
-theorem linkageName_first (b : Ty) (pre post : List (String × Ty × Nat)) (n : String) (l : Nat)
-    (h : ∀ x ∈ pre, x.2.1 ≠ b) : linkageName b (pre ++ (n, b, l) :: post) = some (n, l) := by
+theorem linkageName_first (b : Ty) (pre post : List (String × (Bool × Ty) × Nat)) (n : String) (l : Nat)
+    (h : ∀ x ∈ pre, x.2.1 ≠ (false, b)) : linkageName b (pre ++ (n, (false, b), l) :: post) = some (n, l) := by
   unfold linkageName
   rw [List.find?_append]
-  have hpre : pre.find? (fun x => x.2.1 == b) = none := by
+  have hpre : pre.find? (fun x => x.2.1 == (false, b)) = none := by
     rw [List.find?_eq_none]
     intro x hx
     simpa using h x hx
   simp [hpre]
 
-theorem linkageName_none (b : Ty) (ns : List (String × Ty × Nat)) (h : ∀ x ∈ ns, x.2.1 ≠ b) :
+theorem linkageName_none (b : Ty) (ns : List (String × (Bool × Ty) × Nat)) (h : ∀ x ∈ ns, x.2.1 ≠ (false, b)) :
     linkageName b ns = none := by
   unfold linkageName
-  have : ns.find? (fun x => x.2.1 == b) = none := by
+  have : ns.find? (fun x => x.2.1 == (false, b)) = none := by
     rw [List.find?_eq_none]
     intro x hx
     simpa using h x hx
   simp [this]
 
-theorem linkageName_mem (b : Ty) (ns : List (String × Ty × Nat)) (n : String) (l : Nat)
-    (h : linkageName b ns = some (n, l)) : (n, b, l) ∈ ns := by
+theorem linkageName_mem (b : Ty) (ns : List (String × (Bool × Ty) × Nat)) (n : String) (l : Nat)
+    (h : linkageName b ns = some (n, l)) : (n, (false, b), l) ∈ ns := by
   unfold linkageName at h
-  cases hf : ns.find? (fun x => x.2.1 == b) with
+  cases hf : ns.find? (fun x => x.2.1 == (false, b)) with
   | none => simp [hf] at h
   | some x =>
     simp [hf] at h
     have hm := List.mem_of_find?_eq_some hf
     have hb := List.find?_some hf
-    obtain ⟨n', t', l'⟩ := x
+    obtain ⟨n', q', l'⟩ := x
     simp at h hb
     obtain ⟨rfl, rfl⟩ := h
     subst hb
     exact hm
+
+/-- S39: a declarator of type `const C` gives no typedef name for linkage purposes ([dcl.typedef]/4): if
+every type alias of the declaration is const-qualified (`typedef const struct { } CT;`), there is none. -/
+theorem linkageName_const (b : Ty) (ns : List (String × (Bool × Ty) × Nat)) (h : ∀ x ∈ ns, x.2.1.1 = true) :
+    linkageName b ns = none := by
+  apply linkageName_none
+  intro x hx heq
+  have := h x hx
+  rw [heq] at this
+  exact Bool.false_ne_true this
+
+/-- S39: for the type aliases of a declaration none of which is const-qualified, the typedef name for
+linkage purposes is the one S38 gave: the first of type `b`. -/
+theorem linkageName_unqualified (b : Ty) (ns : List (String × Ty × Nat)) :
+    linkageName b (ns.map fun (n, t, l) => (n, (false, t), l)) =
+      (ns.find? (·.2.1 == b)).map fun (n, _, l) => (n, l) := by
+  unfold linkageName
+  induction ns with
+  | nil => rfl
+  | cons x xs ih =>
+    obtain ⟨n, t, l⟩ := x
+    by_cases hb : t = b
+    · subst hb; simp
+    · simp [List.find?_cons, hb]
+      simpa using ih
 
 end Parse
 

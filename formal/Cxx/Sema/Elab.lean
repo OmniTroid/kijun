@@ -694,6 +694,8 @@ def MemberInfo.baseCls (m : MemberInfo) : Option ClassId :=
 structure MethodInfo where
   name : String
   ret : Ty
+  /-- Its return type is const-qualified (`FunDef.retConst`). -/
+  retConst : Bool := false
   params : List Ty
   const : Bool
   access : Access
@@ -727,6 +729,8 @@ structure Virtual where
   const : Bool := false
   refQual : Option Bool := none
   ret : Ty
+  /-- Its return type is const-qualified (`FunDef.retConst`). -/
+  retConst : Bool := false
   deleted : Bool := false
   final : Bool := false
   pure : Bool := false
@@ -907,6 +911,8 @@ structure AssignInfo where
   operator takes `X&&` (/4), which the subset has no type for: it is `X` with `move`. -/
   param : Ty
   ret : Ty
+  /-- Its return type is const-qualified (`FunDef.retConst`). -/
+  retConst : Bool := false
   /-- The cv-qualifier-seq and the ref-qualifier of the member function. -/
   const : Bool := false
   refQual : Option Bool := none
@@ -1040,6 +1046,8 @@ default arguments of its parameters supplied so far, each converted to the param
 it appears ([dcl.fct.default]/4, /5), and whether it has C language linkage ([dcl.link]). -/
 structure FunSig where
   ret : Ty
+  /-- Its return type is const-qualified (`FunDef.retConst`), part of its type ([dcl.fct]/1). -/
+  retConst : Bool := false
   params : List Ty
   defined : Bool
   fn : Lookup.FunId := ⟨0⟩
@@ -1455,6 +1463,23 @@ structure R where
   bit : Option Nat := none
 
 def err {α : Type} (env : Env) (msg : String) : Except Err α := .error s!"line {env.line}: {msg}"
+
+/-- [expr.type]/2: the const of a prvalue whose type is initially `const t` (`c`): kept for a class type,
+dropped for the other types (non-class, non-array; the subset has no prvalue of array type). -/
+def prvalueConst (c : Bool) (t : Ty) : Bool :=
+  match t with
+  | .classT _ => c
+  | _ => false
+
+/-- [expr.call]/15, [expr.type]/2: the result of a call `call` of a function whose return type is `ret`,
+`rc` its top-level const: an lvalue if `ret` is an lvalue reference type, otherwise a prvalue, of type
+`const ret` for a class type (a prvalue of class type keeps its cv-qualification) and of type `ret`
+otherwise (the cv-qualification of a prvalue of non-class, non-array type is dropped). -/
+def callResult (ret : Ty) (rc : Bool) (call : TExpr) : R :=
+  match ret with
+  | .ref c t => { e := .deref call, ty := t, cat := .lvalue, const := c }
+  | .classT _ => { e := call, ty := ret, cat := .prvalue, const := rc }
+  | t => { e := call, ty := t, cat := .prvalue }
 
 /-- Whether `e` calls a function of the implementation's library (`Env.implFun`), which the draft makes
 constexpr ([exception], [bad.cast], [bad.typeid]) and the subset does not (component 12). -/
@@ -3161,9 +3186,7 @@ def selectAssign (env : Env) (ci : ClassInfo) (obj : R) (arg : Arg) : Except Err
       pure (.ok (c, { e := .assign ct (activateL env oe) (.load ct (.deref v)), ty := ct, cat := .lvalue }))
     else
       let call := TExpr.mcall c.cls a.fn oe [v] true .unset none
-      pure (.ok (c, match a.ret with
-        | .ref c t => { e := .deref call, ty := t, cat := .lvalue, const := c }
-        | t => { e := call, ty := t, cat := .prvalue }))
+      pure (.ok (c, callResult a.ret a.retConst call))
 
 
 
@@ -3769,9 +3792,7 @@ def eqOperator (env : Env) (op : String) (x y : R) : Except Err R := do
     let ae ← (Arg.ofR env a).conv pt false
     let call := TExpr.mcall c.cls m.fn oe [ae] false .unset (if m.virt then some { cls := oc, explicit := true } else none)
     let call := TExpr.opCall rw.reversed call .unset
-    let r : R := match m.ret with
-      | .ref q t => { e := .deref call, ty := t, cat := .lvalue, const := q }
-      | t => { e := call, ty := t, cat := .prvalue }
+    let r : R := callResult m.ret m.retConst call
     -- /10: `!=` by a rewritten candidate is `!(x == y)` or `!(y == x)`
     if op == "!=" && rw.rewritten then pure { e := .logNot (rvalue r).e, ty := .basic .bool, cat := .prvalue } else pure r
 
@@ -4438,9 +4459,7 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
           -- [expr.call]/7: no parameter of abstract class type; [basic.lval]/9: nor a prvalue result
           if m.params.any env.abstract then return ← err env s!"'{n}' is called with a parameter of abstract class type"
           env.prvalueOk m.ret
-          let result (call : TExpr) : R := match m.ret with
-            | .ref c t => { e := .deref call, ty := t, cat := .lvalue, const := c }
-            | t => { e := call, ty := t, cat := .prvalue }
+          let result (call : TExpr) : R := callResult m.ret m.retConst call
           if m.static then
             -- [class.static.mfct]: no object; the object expression is evaluated and discarded
             let vs ← (args.zip m.params).mapM fun (a, pt) => elabArg fuel env pt a
@@ -4580,10 +4599,8 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
             -- for which there is none with their default arguments ([dcl.fct.default]/1, /9)
             let vs ← (args.zip sig.params).mapM fun (a, pt) => elabArg fuel env pt a
             let vs := vs ++ (sig.defaults.drop m).filterMap id
-            match sig.ret with
             -- [expr.call]/15: a call is an lvalue if the result type is an lvalue reference
-            | .ref c t => pure { e := .deref (.call sig.fn vs .unset), ty := t, cat := .lvalue, const := c }
-            | _ => pure { e := .call sig.fn vs .unset, ty := sig.ret, cat := .prvalue }
+            pure (callResult sig.ret sig.retConst (.call sig.fn vs .unset))
       | _ => err env "a call of something other than a named function is not in the reference yet"
     -- [expr.dynamic.cast]: to an lvalue reference type, throwing on failure (/10)
     | .cast .dynamic _ (.ref c t) a => do
@@ -4592,7 +4609,7 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
     | .cast .dynamic _ to a => do
       checkTy env to
       dynCast env to (← elabExpr fuel env a)
-    | .cast kind _ to a => do
+    | .cast kind c to a => do
       checkTy env to
       -- [basic.lval]/9: the result of a cast to a class type is a prvalue of it
       env.prvalueOk to
@@ -4605,7 +4622,8 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
       let pr := rvalue r
       let byDirect : Except Err R := do
         let v ← convertDirect env to r
-        pure { e := v, ty := to, cat := .prvalue }
+        -- [expr.static.cast]/4, [expr.type]/2: a prvalue of type `const T` for a class `T`
+        pure { e := v, ty := to, cat := .prvalue, const := prvalueConst c to }
       match to, pr.ty with
       -- [expr.static.cast]/4: the operand is a discarded-value expression
       | .basic .void, _ => pure { e := .comma (discard r) (.intLit .int 0), ty := .basic .void, cat := .prvalue }
@@ -4722,15 +4740,15 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
         else memberAccess env obj id q n
       | .classT id, _ => memberAccess env obj id id n
       | _, _ => err env s!"the operand of '{if arrow then "->" else "."}' does not have class type"
-    | .braceCast ty cs => do
+    | .braceCast c ty cs => do
       -- [expr.type.conv]/2: direct-list-initialization of the result object
       checkTy env ty
       env.prvalueOk ty   -- [basic.lval]/9
       if !env.complete ty then err env "the type is incomplete"
       else
         let v ← listValue fuel env ty cs true
-        pure { e := v, ty := ty, cat := .prvalue }
-    | .valueInit ty => do
+        pure { e := v, ty := ty, cat := .prvalue, const := prvalueConst c ty }
+    | .valueInit c ty => do
       -- [expr.type.conv]/2: T() value-initializes; [dcl.init.general]/8: zero-initialization,
       -- then the default constructor, which must not be deleted
       checkTy env ty
@@ -4743,16 +4761,16 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
           -- [dcl.init.general]/9: with a user-provided default constructor, default-initialization
           | some ci =>
             if ci.userDefault then do
-              let c ← defaultCtor env ci
-              let e ← if c.inh.isSome then inheritExpr env ci c [] .unset else pure (.ctor id c.fn [] .unset)
-              pure { e := e, ty := ty, cat := .prvalue }
+              let dc ← defaultCtor env ci
+              let e ← if dc.inh.isSome then inheritExpr env ci dc [] .unset else pure (.ctor id dc.fn [] .unset)
+              pure { e := e, ty := ty, cat := .prvalue, const := prvalueConst c ty }
             -- otherwise zero-initialization, then default-initialization
-            else do pure { e := .build ty (← dmiInits env 1000 ty []), ty := ty, cat := .prvalue }
+            else do pure { e := .build ty (← dmiInits env 1000 ty []), ty := ty, cat := .prvalue, const := prvalueConst c ty }
           | none => err env "the type is incomplete"
         | .basic .void => err env "void() is not in the reference yet"
         | _ => pure { e := zeroValue env ty, ty := ty, cat := .prvalue }
     | .braced _ => err env "a braced-init-list is not an expression here"
-    | .ctorCall ty args => do
+    | .ctorCall c ty args => do
       -- [expr.type.conv]/2: a direct-initialization of the result object
       checkTy env ty
       env.prvalueOk ty   -- [basic.lval]/9
@@ -4764,7 +4782,7 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
           if !ci.userCtors && ci.aggregate then err env "a parenthesized aggregate initialization is not in the reference yet"
           else do
             match ← classArgs fuel env ci args .direct [] with
-            | [([], e)] => pure { e := e, ty := ty, cat := .prvalue }
+            | [([], e)] => pure { e := e, ty := ty, cat := .prvalue, const := prvalueConst c ty }
             | _ => err env "internal: a constructor call"
       | _ => err env "a type conversion of several expressions to a type that is not a class"
     | .sizeofExpr a => do
@@ -5794,7 +5812,7 @@ def overridesVirtual (m : MethodInfo) (v : Virtual) : Bool :=
 return and parameter types, cv- and ref-qualifiers, `static`, access, `deleted` and event, and whether
 it is declared `virtual`. -/
 def methodRecord (m : MethodDef) (f : Lookup.FunId) : MethodInfo :=
-  { name := m.name, ret := m.ret, params := m.params.map (·.ty), const := m.const, access := m.access,
+  { name := m.name, ret := m.ret, retConst := m.retConst, params := m.params.map (·.ty), const := m.const, access := m.access,
     deleted := m.deleted, static := m.static, refQual := m.refQual, fn := f, id := m.id, virt := m.virt }
 
 /-- The virtual functions of the direct base classes of class `d` that are complete at the point `p` of the
@@ -6171,7 +6189,7 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
       if m.params.any (·.ty == .basic .void) then return ← err env "a parameter cannot have type void"
       -- [dcl.fct.def.default]/1: only a special member function is explicitly defaulted
       if m.defaulted then return ← err env s!"'{m.name}' is not a special member function and cannot be defaulted"
-      checkM ({ name := m.name, ret := m.ret, params := m.params.map (·.ty), const := m.const, access := m.access,
+      checkM ({ name := m.name, ret := m.ret, retConst := m.retConst, params := m.params.map (·.ty), const := m.const, access := m.access,
                 deleted := m.deleted, static := m.static, refQual := m.refQual, fn := f, id := m.id,
                 virt := m.virt, pure := m.pure, final := m.final } :: seen) ms
   let methodDefs := (withFn.filter fun (m, _) => !m.ctor && !m.dtor && m.name != "operator=").map (·.1)
@@ -6200,7 +6218,9 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
   -- overrider's class, no more cv-qualified than the overridden function's; /9: a class other than
   -- the overridden function's complete at the locus of the overriding declaration or the class itself
   let retOk (m : MethodInfo) (v : Virtual) : Except Err Unit := do
-    if m.ret == v.ret then return ()
+    if m.ret == v.ret && m.retConst == v.retConst then return ()
+    -- the return types differ in their top-level const ([dcl.fct]/1)
+    if m.ret == v.ret then return ← err env s!"the return type of '{m.name}' differs from that of the function it overrides"
     let cov : Option (Bool × ClassId × Bool × ClassId) := match m.ret, v.ret with
       | .ptr dc (.classT x), .ptr bc (.classT y) | .ref dc (.classT x), .ref bc (.classT y) => some (dc, x, bc, y)
       | _, _ => none
@@ -6264,7 +6284,7 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
   -- function `dtorFn` (declared below, after the implicitly declared constructors)
   let ownVirtuals (dtorFn : Lookup.FunId) : List Virtual := (methods.filter (·.virt)).map (fun m => ({
       fn := m.fn, cls := d.id, name := m.name, params := m.params, const := m.const, refQual := m.refQual,
-        ret := m.ret, deleted := m.deleted, final := m.final, pure := m.pure, over := m.fn, overCls := d.id,
+        ret := m.ret, retConst := m.retConst, deleted := m.deleted, final := m.final, pure := m.pure, over := m.fn, overCls := d.id,
         overRet := m.ret, overPure := m.pure } : Virtual)) ++
     (if dtorVirtual then
       [{ fn := dtorFn, cls := d.id, name := "~", params := [], ret := .basic .void, deleted := dtorDefs.any (·.deleted),
@@ -6506,9 +6526,9 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
       -- [dcl.fct.def.default]/2: `const X&` where the implicit one takes `X&` defines it as deleted
       let pc := pt == .ref true cty
       let (del, triv) ← defaultedOp false pc
-      pure ({ param := pt, ret := m.ret, access := m.access, copy := true, deleted := del || (pc && !constForm),
+      pure ({ param := pt, ret := m.ret, retConst := m.retConst, access := m.access, copy := true, deleted := del || (pc && !constForm),
               fn := f, inlined := triv } : AssignInfo)
-    else pure { param := pt, ret := m.ret, const := m.const, refQual := m.refQual, access := m.access, deleted := m.deleted,
+    else pure { param := pt, ret := m.ret, retConst := m.retConst, const := m.const, refQual := m.refQual, access := m.access, deleted := m.deleted,
                 copy := isCopyParam pt, user := !m.deleted, fn := f, inlined := m.deleted }
   -- /2: implicitly declared if the class declares no copy assignment operator; /4: the move
   -- assignment operator if it declares no copy constructor, copy assignment operator or
@@ -7213,7 +7233,7 @@ def elabStmt (fuel : Nat) (env : Env) : Stmt → Except Err (Env × TStmt)
     | .classFwd _ n c => pure (env.addLocal n (.cls c), .nop)
     | .alias _ => pure (env, .nop)
     | .usingD line u => do pure (← { env with line := line }.usingDecl u, .nop)
-    | .funDecl line ret n ps id prior ns => do
+    | .funDecl line rc ret n ps id prior ns => do
       let env := { env with line := line }
       -- [basic.scope.scope]/4, /6: a function corresponds to a variable or an enumerator of the block
       -- scope, a different entity, not to an enumeration
@@ -7236,11 +7256,11 @@ def elabStmt (fuel : Nat) (env : Env) : Stmt → Except Err (Env × TStmt)
       match env.funs.find? fun (_, s) => s.fn == fid with
       | some (_, old) =>
         -- [basic.link]/11
-        if old.ret != ret then err env s!"'{n}' is redeclared with another return type"
+        if old.ret != ret || old.retConst != rc then err env s!"'{n}' is redeclared with another return type"
         else if old.params != pts then err env s!"'{n}' with C language linkage is redeclared with another type"
         else pure ({ env with funs := (n, { old with ids := id :: old.ids }) :: env.funs.filter fun (_, s) => s.fn != fid }, .nop)
       | none =>
-        pure ({ env with funs := (n, { ret := ret, params := pts, defined := false, fn := fid,
+        pure ({ env with funs := (n, { ret := ret, retConst := rc, params := pts, defined := false, fn := fid,
                                        defaults := pts.map fun _ => none, ids := [id],
                                        internal := env.internalNs 1000 ns }) :: env.funs }, .nop)
     | .seq ss => do
@@ -7490,7 +7510,7 @@ def elabMethod (fuel : Nat) (env : Env) (cls : ClassId) (m : MethodDef) (body : 
       else if m.name == "operator=" then
         match ci.assigns.find? (fun a => a.user && [a.param] == m.params.map (·.ty) && a.const == m.const && a.refQual == m.refQual) with
         | some a =>
-          if a.ret == m.ret then pure a.fn
+          if a.ret == m.ret && a.retConst == m.retConst then pure a.fn
           else err env "the definition of 'operator=' does not match its declaration"
         | none => err env "no assignment operator with these parameters is declared in the class"   -- [dcl.meaning.general]/3
       else
@@ -7660,7 +7680,7 @@ def elabDecl1 (env : Env) (prog : Program) : TopDecl → Except Err (Env × Prog
           let env ← elabMethod 100000 env cls md (f.body.getD [])
           pure (env, prog)
         else if f.name == "operator=" then do
-          let md : MethodDef := { name := f.name, ret := f.ret, params := f.params, const := f.const,
+          let md : MethodDef := { name := f.name, ret := f.ret, retConst := f.retConst, params := f.params, const := f.const,
                                   access := .pub, body := none, line := f.line, refQual := f.refQual }
           let env ← elabMethod 100000 env cls md (f.body.getD [])
           pure (env, prog)
@@ -7673,10 +7693,10 @@ def elabDecl1 (env : Env) (prog : Program) : TopDecl → Except Err (Env × Prog
           if ci.methods.any (·.name == f.name) then err env s!"the definition of '{f.name}' does not match its declaration"
           else err env s!"no member function '{f.name}' is declared in the class"
         | some m =>
-          if m.ret != f.ret || m.const != f.const || m.refQual != f.refQual then
+          if m.ret != f.ret || m.retConst != f.retConst || m.const != f.const || m.refQual != f.refQual then
             err env s!"the definition of '{f.name}' does not match its declaration"
           else do
-            let md : MethodDef := { name := f.name, ret := f.ret, params := f.params, const := f.const,
+            let md : MethodDef := { name := f.name, ret := f.ret, retConst := f.retConst, params := f.params, const := f.const,
                                     access := m.access, body := none, line := f.line, static := m.static, refQual := f.refQual }
             let env ← elabMethod 100000 env cls md (f.body.getD [])
             pure (env, prog)
@@ -7767,7 +7787,7 @@ def elabDecl1 (env : Env) (prog : Program) : TopDecl → Except Err (Env × Prog
         | some old =>
           -- [basic.link]/11: the declarations of a function give it the same type, so overloads
           -- may not differ only in their return types
-          if old.ret != f.ret then err env s!"'{f.name}' is redeclared with another return type"
+          if old.ret != f.ret || old.retConst != f.retConst then err env s!"'{f.name}' is redeclared with another return type"
           else if old.params != ps then err env s!"'{f.name}' with C language linkage is redeclared with another type"
           -- [dcl.link]/6: the declarations of a function do not give it different language linkages
           else if f.cLinkage && !old.cLinkage then err env s!"'{f.name}' is redeclared with C language linkage"
@@ -7791,7 +7811,7 @@ def elabDecl1 (env : Env) (prog : Program) : TopDecl → Except Err (Env × Prog
           else if !others.isEmpty && f.name == "main" && f.ns.isNone then
             err env "overloading 'main' is not in the reference yet"
           else
-            pure { env with funs := (f.name, { ret := f.ret, params := ps, defined := f.body.isSome || modelled,
+            pure { env with funs := (f.name, { ret := f.ret, retConst := f.retConst, params := ps, defined := f.body.isSome || modelled,
                                                fn := fid, defaults := ds, cLinkage := f.cLinkage, ids := f.id.toList,
                                                internal := f.static || env.internalNs 1000 f.ns,
                                                cSpec := inCSpec && (f.static || env.internalNs 1000 f.ns) }) :: env.funs }
@@ -7805,7 +7825,7 @@ def elabDecl1 (env : Env) (prog : Program) : TopDecl → Except Err (Env × Prog
       | none => pure (env, prog)
       | some body => do
         -- [basic.start.main]/2
-        if f.name == "main" && f.ns.isNone && (f.ret != .basic .int || !f.params.isEmpty) then
+        if f.name == "main" && f.ns.isNone && (f.ret != .basic .int || f.retConst || !f.params.isEmpty) then
           err env "a 'main' other than 'int main()' is not in the reference yet"
         -- [dcl.fct.def.general]/2: the parameter and return types of a definition are complete
         let incompleteClass (t : Ty) : Bool := match t with | .classT _ => !env.complete t | _ => false
@@ -8226,7 +8246,7 @@ def finish (env : Env) (prog : Program) : Except Err Program := do
           match env.badCastClass with
           | none => .error "internal: a dynamic_cast to a reference type without the implementation's std::bad_cast"
           | some bc => do
-            let r ← elabExpr 1000 { env with access := [], subobject := none, line := 0 } (.throw (some (.valueInit (.classT bc))))
+            let r ← elabExpr 1000 { env with access := [], subobject := none, line := 0 } (.throw (some (.valueInit false (.classT bc))))
             pure (some r.e)
         -- [expr.typeid]/3: the null pointer value as the operand of `*` in a `typeid` of a polymorphic
         -- glvalue throws an exception of a type that would match a handler of type std::bad_typeid: the
@@ -8237,7 +8257,7 @@ def finish (env : Env) (prog : Program) : Except Err Program := do
           match env.badTypeidClass with
           | none => .error "internal: a typeid without the implementation's std::bad_typeid"
           | some bt => do
-            let r ← elabExpr 1000 { env with access := [], subobject := none, line := 0 } (.throw (some (.valueInit (.classT bt))))
+            let r ← elabExpr 1000 { env with access := [], subobject := none, line := 0 } (.throw (some (.valueInit false (.classT bt))))
             pure (some r.e)
         let exprs := programExprs funs prog.globals ++ badCast.toList ++ badTypeid.toList
         let thrown := ((exprs.flatMap (TExpr.throws 1000000)).filterMap fun t => match t with

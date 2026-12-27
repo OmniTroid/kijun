@@ -6,8 +6,12 @@ namespace Cxx.Lookup
 /-- What a name is, as far as the parser needs to know. -/
 inductive Kind where
   | none
-  /-- A type-name, and whether it is a typedef-name ([dcl.typedef]). -/
-  | type (t : Ty) (typedef : Bool)
+  /-- A type-name, whether it is a typedef-name ([dcl.typedef]), and for a typedef-name whether its type
+  is const-qualified at the top level (`const int`, `int* const`, `const S`): the type a type alias
+  denotes is `const` and `t` ([dcl.type.cv]/1). An array of const elements has its const in `t`
+  ([basic.type.qualifier]/3: `.array true ..`), and a reference none ([dcl.ref]/1), so `const` is set only
+  for other types; never for a class or an enumeration's own name. -/
+  | type (t : Ty) (typedef : Bool) («const» : Bool)
   | nonType
   /-- A namespace-name ([namespace.def.general]/2): the namespace, and its scope, the one its first
   definition opened, which every definition extending it enters again ([basic.scope.namespace]/1). -/
@@ -99,7 +103,7 @@ def printRefQual : RefQual → String
 
 def printKind : Kind → String
   | .none => "none"
-  | .type t td => (if td then "typedef(" else "type(") ++ printTy t ++ ")"
+  | .type t td c => (if td then "typedef(" else "type(") ++ (if c then "const " else "") ++ printTy t ++ ")"
   | .nonType => "nontype"
   | .nspace n s => "namespace(" ++ printNsId n ++ "," ++ printScopeId s ++ ")"
   | .nsAlias n s => "namespaceAlias(" ++ printNsId n ++ "," ++ printScopeId s ++ ")"
