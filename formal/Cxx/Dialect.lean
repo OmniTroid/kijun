@@ -939,6 +939,21 @@ def catalogue : List Entry := [
     behavior := "GCC gives the static function the symbol of its name and fails to assemble two definitions (probe 1), and rejects the later declaration in a linkage-specification as conflicting (probe 2). Clang follows the draft."
     switch := none
     clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "cv-qualifier-without-declarator", kind := .extension, rules := ["[dcl.type.cv]/1"]
+    standard := "If a cv-qualifier appears in a decl-specifier-seq, the init-declarator-list of the simple-declaration or the member-declarator-list of the member-declaration shall not be empty: `const struct S { int a; };` (probe 1), `struct S { int a; } const;` (probe 2), `const enum E { e };` (probe 3), the member-declaration `const struct S { int a; };` (probe 4) and `const struct S { int x; };` in a block (probe 5) are ill-formed."
+    behavior := "Clang accepts them with a warning that `const` is not permitted on a declaration of a type; GCC rejects them."
+    switch := none
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown },
+  { id := "const-anonymous-union", kind := .extension, rules := ["[dcl.type.cv]/1", "[class.union.anon]/1"]
+    standard := "An anonymous union is `union { member-specification } ;`, and a declaration whose decl-specifier-seq has a cv-qualifier needs an init-declarator or a member-declarator: `const union { int a; };` in a block (probe 1), `static const union { int a; };` at namespace scope (probe 2) and the member-declaration `const union { int a; };` (probe 3) are ill-formed."
+    behavior := "Clang and GCC accept them without a diagnostic."
+    switch := none
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "duplicate-cv-qualifier", kind := .extension, rules := ["[dcl.type.general]/2"]
+    standard := "`const` can be combined with any type specifier except itself: `const const int x = 1;` (probe 1) and `const struct S { int a; } const s{1};` (probe 2) are ill-formed."
+    behavior := "Clang accepts them with a warning (-Wduplicate-decl-specifier); GCC rejects them."
+    switch := none
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown },
   { id := "union-variant-member-default-constructor", kind := .missing, rules := ["[class.default.ctor]/2", "[class.default.ctor]/3", "[class.base.init]/9"]
     standard := "The defaulted default constructor of a union is deleted only for the reasons of [class.default.ctor]/2, none of which concerns a variant member with a non-trivial default constructor (P3074R7 removed that bullet); it is trivial (/3), and default-initialization of `union U { S s; int i; };` initializes no member, so `U u;` and a static anonymous union with such a member are well-formed."
     behavior := "Clang and GCC reject the default-initialization, calling the union's default constructor deleted, as before P3074R7."
