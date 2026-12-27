@@ -1074,6 +1074,16 @@ def catalogue : List Entry := [
     behavior := "Clang and GCC accept it, without a diagnostic by default; the member dangles."
     switch := none
     clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "exception-object-reference-member-temporary", kind := .nonconforming, rules := ["[class.temporary]/6", "[except.throw]/4", "[except.handle]/15"]
+    standard := "The temporary a reference member of the exception object binds (`throw T0{M{1}};`) persists for the exception object's lifetime, to its last point of potential destruction ([except.throw]/4): the handler sees it alive, by a reference (probe 1), a copy whose member refers to it (probe 2), `...` (probe 3), after a rethrow (probe 4), and through a member aggregate and a base class (probe 5) (S45)."
+    behavior := "Clang 21 and GCC 16 destroy the temporary at the end of the throw-expression's full-expression, before the handler; the member dangles in it. With no handler (std::terminate, the exception object never destroyed), GCC also destroys it first and Clang not (MODEL.md 14; a probe sees exit statuses only)."
+    switch := none
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "parameter-reference-member-temporary-order", kind := .nonconforming, rules := ["[class.temporary]/6", "[class.temporary]/11", "[expr.call]/7"]
+    standard := "The temporary a by-value parameter's reference member binds persists for the parameter's lifetime and is destroyed with it, at the end of the full-expression (the policy, `ParamEnd.itanium`), so before a temporary created after it within the parameter's initialization (`f(T2{M{1}, X{2}.v})`), which by /11 is destroyed after the parameter; for a parameter's class with a trivial destructor (probe 1) or not (probe 2) (S45)."
+    behavior := "Clang 21 and GCC 16 destroy it as a temporary of the full-expression, after the later temporary."
+    switch := none
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
   { id := "aggregate-reference-member-destruction-order", kind := .nonconforming, rules := ["[class.temporary]/11", "[basic.start.term]/4"]
     standard := "[I] (MODEL.md 14, S44) The temporary a block variable's reference member binds is created during the variable's initialization, and is destroyed after the variable, as for a variable with static storage duration ([basic.start.term]/4's example, where the elements of `a` are destroyed before the `BTemp` temporaries); /11's \"created\" is not defined for an object and the temporaries of its initialization (candidate Core issue)."
     behavior := "GCC 16 destroys the temporary before the block variable's destructor runs; Clang destroys it after."
