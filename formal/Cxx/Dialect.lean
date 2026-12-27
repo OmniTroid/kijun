@@ -565,7 +565,7 @@ def catalogue : List Entry := [
     switch := none
     clang := .lacks probed, gcc := .has probed, msvc := .unknown },
   { id := "unevaluated-prvalue-destructor", kind := .missing, rules := ["[class.temporary]/1", "[class.dtor]/14", "[expr.sizeof]/1"]
-    standard := "[I] A class prvalue in an unevaluated operand that is not materialized creates no object, so its destructor is not potentially invoked: `sizeof(X{})` is well-formed though `~X()` is deleted. A temporary that is materialized there, as in `sizeof(X{}.v)` or the operand of `typeid(X{})` ([expr.typeid]/5), keeps the semantic restrictions ([class.temporary]/1). (Before S34 the probe was `sizeof(X())`, which [dcl.ambig.res]/2 makes the type-id \"function returning X\": `sizeof-function-type`.)"
+    standard := "[I] A class prvalue in an unevaluated operand that is not materialized creates no object, so its destructor is not potentially invoked: `sizeof(X{})` is well-formed though `~X()` is deleted. A temporary that is materialized there, as in `sizeof(X{}.v)` or the operand of `typeid(X{})` ([expr.typeid]/5), keeps the semantic restrictions ([class.temporary]/1). `sizeof(X())` is the same case, the operand `X()` an expression ([dcl.ambig.res]/2, [dcl.name]/1), probed by `sizeof-function-type` (probe 2), on which Clang and GCC deviate for another reason (S34 took `X()` there for a type-id, a bug fixed by S47).)"
     behavior := "Clang and GCC reject `sizeof(X{})` as a use of the deleted destructor."
     switch := none
     clang := .has probed, gcc := .has probed, msvc := .unknown },
@@ -854,9 +854,39 @@ def catalogue : List Entry := [
     behavior := "Clang finds the parameter, as if the parameters and the class were bound in one scope where the variable hides the class, and gives the size of `int`. GCC rejects the class (`class-named-like-parameter`), so the probe does not tell what its lookup would find."
     switch := none
     clang := .has probed, gcc := .unknown, msvc := .unknown },
-  { id := "sizeof-function-type", kind := .extension, rules := ["[expr.sizeof]/1", "[dcl.ambig.res]/2"]
-    standard := "In `sizeof(X())` the construct that could be a type-id is one, the type \"function returning X\" ([dcl.ambig.res]/2), and sizeof shall not be applied to a function type ([expr.sizeof]/1): the program is ill-formed."
-    behavior := "GCC accepts sizeof applied to a function type, giving 1, with only a warning (-Wpointer-arith)."
+  { id := "sizeof-function-type", kind := .nonconforming, rules := ["[expr.unary.general]/1", "[dcl.name]/1", "[dcl.ambig.res]/2", "[expr.sizeof]/1"]
+    standard := "The operand of `sizeof ( ... )` is a nofun-type-id or an expression ([expr.unary.general]/1), and `X()` is no nofun-type-id ([dcl.name]/1: a noptr-nofun-declarator's parameters-and-qualifiers follow a noptr-nofun-declarator), so no ambiguity arises ([dcl.ambig.res]/2, note and example `sizeof(int());  // expression`): `sizeof(X())` is the size of a value-initialized `X` prvalue, an unevaluated operand, `sizeof(X)` (probe 1); its destructor is not potentially invoked (probe 2, deleted; `unevaluated-prvalue-destructor`, MODEL.md 14 [I]); `sizeof(int())` is `sizeof(int)` (probe 3), and so is `sizeof(int(unsigned(a)))`, a functional cast (probe 4, /2's example: `// expression`)."
+    behavior := "Clang and GCC take `X()` there for the type-id \"function returning X\", as before the nofun-type-id of the draft: Clang rejects the program (\"invalid application of 'sizeof' to a function type\"), GCC gives 1 with a warning (-Wpointer-arith); both read `int(unsigned(a))` as the function type `int(unsigned a)` too."
+    switch := none
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "sizeof-function-type-accepted", kind := .extension, rules := ["[expr.unary.general]/1", "[dcl.name]/1", "[expr.sizeof]/1"]
+    standard := "`sizeof(X(void))` and `sizeof(int(int))` are no nofun-type-ids ([dcl.name]/1), so their operands are the expressions `X(void)` and `int(int)`, which do not parse: the programs are ill-formed (and sizeof of a function type is ill-formed too, [expr.sizeof]/1)."
+    behavior := "GCC accepts them as sizeof applied to a function type, giving 1, with only a warning (-Wpointer-arith); Clang rejects them."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "alignof-function-type", kind := .extension, rules := ["[expr.unary.general]/1", "[expr.alignof]/1", "[dcl.name]/1"]
+    standard := "The operand of alignof is a nofun-type-id ([expr.unary.general]/1, [expr.alignof]/1), with no expression form, and `X()` and `X(void)` are none ([dcl.name]/1): `alignof(X())` and `alignof(X(void))` are ill-formed."
+    behavior := "GCC accepts alignof applied to the function type, giving 1, without a diagnostic; Clang rejects it (\"invalid application of 'alignof' to a function type\")."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "alignof-expression", kind := .extension, rules := ["[expr.unary.general]/1", "[expr.alignof]/1", "[dcl.name]/1"]
+    standard := "alignof has only the form `alignof ( nofun-type-id )` ([expr.unary.general]/1, [expr.alignof]/1): `alignof(a)` for a variable `a` (probe 1) and `alignof(int(a))` (probe 2: `int(a)` is no nofun-type-id, [dcl.name]/1) are ill-formed."
+    behavior := "Clang and GCC accept alignof applied to an expression, the alignment of its type, as a GNU extension (a warning only with -pedantic)."
+    switch := none
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "cstyle-cast-value-initialization", kind := .missing, rules := ["[expr.cast]/2", "[dcl.name]/1", "[dcl.ambig.res]/2"]
+    standard := "A cast-expression's `( nofun-type-id ) cast-expression` takes a nofun-type-id, and `int()` and `int(unsigned(a))` are none ([dcl.name]/1), so `(int())+1` and `(int(unsigned(a)))+1` are additions of a parenthesized expression ([dcl.ambig.res]/2's example: `// expression`): 1 (probe 1), and `a + 1` (probe 2)."
+    behavior := "Clang and GCC read the parentheses as a cast to a function type and reject the programs (\"C-style cast from 'int' to 'int ()' is not allowed\", \"invalid cast to function type\")."
+    switch := none
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "sizeof-trailing-return-type-expression", kind := .missing, rules := ["[dcl.ambig.res]/2", "[expr.unary.general]/1"]
+    standard := "A construct that could be a type-id whose outermost abstract-declarator would have a trailing-return-type is one only if it starts with `auto` ([dcl.ambig.res]/2), and `B()->C[1]` is no nofun-type-id anyway: `sizeof(B()->C[1])` for `typedef struct BB { int C[2]; } *B;` is sizeof of the expression, `sizeof(int)` (/2's example: OK)."
+    behavior := "GCC rejects it (\"'type name' function with trailing return type not declared with 'auto' type specifier\"); Clang follows the draft."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "object-declaration-trailing-return-type", kind := .missing, rules := ["[dcl.ambig.res]/1"]
+    standard := "A construct that could be a declaration whose outermost declarator would have a trailing-return-type is one only if it starts with `auto` ([dcl.ambig.res]/1), so in `S a(B()->C);` the potential parameter declaration `B()->C` is none and the declaration is an object's, its initializer the expression `B()->C` (/1's example: object declaration; its execution is undefined, `B()` being a null pointer value: tests/run's `ub-dcl-ambig-res-trailing-arrow.cpp`)."
+    behavior := "GCC rejects it (\"'parameter' function with trailing return type not declared with 'auto' type specifier\"), taking it for a function declaration; Clang follows the draft."
     switch := none
     clang := .lacks probed, gcc := .has probed, msvc := .unknown },
   { id := "typeid-member-without-object", kind := .missing, rules := ["[expr.prim.id.general]/4", "[expr.typeid]/5"]

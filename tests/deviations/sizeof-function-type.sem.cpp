@@ -1,6 +1,5 @@
-// expect: ill-formed
-// [dcl.ambig.res]/2: in `sizeof(X())` the construct that could be a type-id is one, the type "function
-// returning X"; [expr.sizeof]/1: sizeof shall not be applied to an expression of function type or a type-id
-// of one
-struct X { };
-int main() { return sizeof(X()); }
+// expect: exit 0
+// [expr.unary.general]/1, [dcl.name]/1, [dcl.ambig.res]/2: `X()` is no nofun-type-id, so `sizeof(X())` is sizeof of the
+// expression, a value-initialized X prvalue: the size of X
+struct X { int a, b; };
+int main() { return sizeof(X()) == sizeof(X) ? 0 : 1; }

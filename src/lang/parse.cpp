@@ -29,6 +29,10 @@ const char* const kConstexprNotVariable =
     "'constexpr' applies only to the definition of a variable or the declaration of a function ([dcl.constexpr]/1)";
 const char* const kInlineNotVariable = "'inline' applies only to the declaration of a function or a variable ([dcl.inline]/1)";
 const char* const kInlineInBlock = "'inline' on a block scope declaration ([dcl.inline]/1)";
+// [expr.alignof]/1: the message for `alignof(T(...))` whose parenthesized tokens begin with a
+// parameter-declaration-clause (alignofNofun in Parser.lean).
+const char* const kAlignofNofun =
+    "the operand of alignof shall be a nofun-type-id ([expr.unary.general]/1, [expr.alignof]/1), and a type-id whose abstract declarator begins with a parameter-declaration-clause is none ([dcl.name]/1)";
 const char* const kConstexprFunction = "a constexpr function is not in the reference yet";
 const char* const kConstexprTwice =
     "at most one of 'constexpr', 'consteval' and 'constinit' in a decl-specifier-seq ([dcl.spec.general]/2)";
@@ -1770,11 +1774,237 @@ struct Parser {
     }
     return at;
   }
-  // [dcl.ambig.res]/2 after `sizeof (` or `typeid (` at `at`: a type-specifier-seq with ptr-operators,
-  // then `(` beginning an abstract declarator or a parameter-declaration-clause, and groups up to the
-  // closing `)`: a construct that could be a type-id, a function type or a parenthesized abstract
-  // declarator (fnTypeIdFollows in Parser.lean).
-  bool fnTypeIdFollows(u32 at) {
+  // ---- Shapes of declarators, for [dcl.ambig.res] (the section of that name in Parser.lean) ----
+  // Purely syntactic recognizers of the grammar of [dcl.decl.general]/1, [dcl.fct]/1 and [dcl.name]/1: names are told
+  // apart only as type names or not (startsType, [stmt.ambig]/3), nothing is declared or checked and no state changes.
+  // Each appends every reading of the tokens at `at`, as the position after it (and for a declarator whether it is a
+  // noptr-declarator ending in parameters-and-qualifiers), to `out`; every reading consumes at least one token.
+  struct Reading {
+    u32 at;
+    bool fn;
+  };
+  struct Readings {
+    Vec<Reading> v;
+    Readings() = default;
+    Readings(const Readings&) = delete;
+    Readings& operator=(const Readings&) = delete;
+    ~Readings() { free(v.p); }
+    void add(u32 at, bool fn) { v.push(Reading{at, fn}); }
+  };
+  // The position after a cv-qualifier-seq (skipCv).
+  u32 skipCv(u32 at) const {
+    while (isKw("const", at) || isKw("volatile", at)) at++;
+    return at;
+  }
+  // A nested-name-specifier of names, `::` first or not, at least one name (nestedNames).
+  bool nestedNames(u32 at, u32& out) const {
+    if (isPunct("::", at)) at++;
+    bool seen = false;
+    while (isIdent(at) && isPunct("::", at + 1)) {
+      at += 2;
+      seen = true;
+    }
+    out = at;
+    return seen;
+  }
+  // [dcl.decl.general]/5, ptr-operator (ptrOperatorRest).
+  bool ptrOperatorRest(u32 at, u32& out) const {
+    if (isPunct("*", at)) { out = skipCv(at + 1); return true; }
+    if (isPunct("&", at) || isPunct("&&", at)) { out = at + 1; return true; }
+    u32 r;
+    if (nestedNames(at, r) && isPunct("*", r)) { out = skipCv(r + 1); return true; }
+    return false;
+  }
+  // [dcl.decl.general]/1, declarator-id of names (declaratorIdRest).
+  bool declaratorIdRest(u32 at, u32& out) const {
+    if (isPunct("...", at)) at++;
+    if (isPunct("::", at)) at++;
+    if (!isIdent(at)) return false;
+    at++;
+    while (isPunct("::", at) && isIdent(at + 1)) at += 2;
+    out = at;
+    return true;
+  }
+  // The position after a type name and its nested names (typeNameRest).
+  u32 typeNameRest(u32 at) const {
+    u32 r;
+    if (!isPunct("...", at) && declaratorIdRest(at, r)) return r;
+    return at;
+  }
+  // The position after the balanced group from the opening `o` at `at` to its matching `c` (group in Parser.lean).
+  bool groupEnd(const char* o, const char* c, u32 at, u32& out) const {
+    u32 depth = 0;
+    for (u32 i = at; i < ts.n; i++) {
+      if (isPunct(o, i)) depth++;
+      else if (isPunct(c, i)) {
+        if (depth <= 1) { out = i + 1; return true; }
+        depth--;
+      }
+    }
+    return false;
+  }
+  // After the `)` of parameters-and-qualifiers: cv-qualifiers, a ref-qualifier, a noexcept-specifier (afterQualifiers).
+  u32 afterQualifiers(u32 at) const {
+    at = skipCv(at);
+    if (isPunct("&", at) || isPunct("&&", at)) at++;
+    if (isKw("noexcept", at)) {
+      if (isPunct("(", at + 1)) {
+        u32 r;
+        return groupEnd("(", ")", at + 1, r) ? r : at;
+      }
+      return at + 1;
+    }
+    return at;
+  }
+  // The position after a default argument's initializer-clause: a `,` or a `)` outside brackets (skipInitializer).
+  u32 skipInitializer(u32 at) const {
+    u32 depth = 0;
+    for (; at < ts.n; at++) {
+      if (isPunct("(", at) || isPunct("[", at) || isPunct("{", at)) depth++;
+      else if (isPunct(")", at) || isPunct("]", at) || isPunct("}", at)) {
+        if (depth == 0) return at;
+        depth--;
+      } else if (isPunct(",", at) && depth == 0) return at;
+    }
+    return at;
+  }
+  // The decl-specifiers that are keywords and specify no type (otherSpecifiers in Parser.lean).
+  bool otherSpecifier(u32 at) const {
+    static const char* const ks[] = {"const",     "volatile",  "static",  "extern",  "inline",   "constexpr", "register", "thread_local",
+                                     "consteval", "constinit", "mutable", "virtual", "friend", "explicit", "typedef"};
+    for (const char* k : ks)
+      if (isKw(k, at)) return true;
+    return false;
+  }
+  // [dcl.spec.general]/1, /3: a decl-specifier-seq, syntactically, and whether it starts with `auto` (declSpecShape).
+  bool declSpecShape(u32 at, u32& out, bool& autoFirst) {
+    bool saw = false, any = false;
+    u32 p = at;
+    for (u32 fuel = 64; fuel > 0 && p < ts.n; fuel--) {
+      if (ts[p].kind == TokKind::Keyword) {
+        if (otherSpecifier(p)) { p++; any = true; continue; }
+        if (typeKeyword(p) || isKw("auto", p)) { p++; saw = any = true; continue; }
+        if (isKw("decltype", p) || isKw("alignas", p)) {
+          u32 r;
+          if (!isPunct("(", p + 1) || !groupEnd("(", ")", p + 1, r)) break;
+          saw = saw || isKw("decltype", p);
+          p = r;
+          any = true;
+          continue;
+        }
+        if (isKw("struct", p) || isKw("class", p) || isKw("union", p) || isKw("enum", p) || isKw("typename", p)) {
+          u32 r = p + 1;
+          if (isKw("class", r) || isKw("struct", r)) r++;
+          r = typeNameRest(r);
+          u32 e;
+          if (isPunct("{", r) && groupEnd("{", "}", r, e)) r = e;
+          p = r;
+          saw = any = true;
+          continue;
+        }
+        break;
+      }
+      if ((isIdent(p) || isPunct("::", p)) && !saw && startsType(p)) {
+        p = typeNameRest(p);
+        saw = any = true;
+        continue;
+      }
+      break;
+    }
+    out = p;
+    autoFirst = isKw("auto", at);
+    return any;
+  }
+  // ptr-declarator, ptr-abstract-declarator and ptr-nofun-declarator (ptrShapes).
+  void ptrShapes(bool idOk, bool noFun, u32 fuel, u32 at, Readings& out) {
+    if (fuel == 0) return;
+    fuel--;
+    u32 r;
+    if (ptrOperatorRest(at, r)) {
+      out.add(r, false);
+      Readings inner;
+      ptrShapes(idOk, noFun, fuel, r, inner);
+      for (u32 i = 0; i < inner.v.n; i++) out.add(inner.v[i].at, false);
+      return;
+    }
+    noptrShapes(idOk, noFun, fuel, at, out);
+  }
+  // noptr-declarator, noptr-abstract-declarator and noptr-nofun-declarator; [dcl.ambig.res]/3 (noptrShapes).
+  void noptrShapes(bool idOk, bool noFun, u32 fuel, u32 at, Readings& out) {
+    if (fuel == 0) return;
+    fuel--;
+    u32 r;
+    if (idOk && declaratorIdRest(at, r)) suffixShapes(noFun, true, false, fuel, r, out);
+    if (isPunct("(", at) && !startsType(at + 1)) {
+      Readings inner;
+      ptrShapes(idOk, noFun, fuel, at + 1, inner);
+      for (u32 i = 0; i < inner.v.n; i++)
+        if (isPunct(")", inner.v[i].at)) suffixShapes(noFun, true, false, fuel, inner.v[i].at + 1, out);
+    }
+    suffixShapes(noFun, false, false, fuel, at, out);
+  }
+  // The suffixes of a noptr declarator (suffixShapes).
+  void suffixShapes(bool noFun, bool ne, bool fn, u32 fuel, u32 at, Readings& out) {
+    if (fuel == 0) return;
+    fuel--;
+    if (ne) out.add(at, fn);
+    u32 r;
+    if (isPunct("[", at) && groupEnd("[", "]", at, r)) suffixShapes(noFun, true, false, fuel, r, out);
+    if (isPunct("(", at) && (ne || !noFun)) {
+      Readings after;
+      clauseShapes(fuel, at + 1, after);
+      for (u32 i = 0; i < after.v.n; i++) suffixShapes(noFun, true, true, fuel, afterQualifiers(after.v[i].at), out);
+    }
+  }
+  // [dcl.fct]/1, parameter-declaration-clause and its `)` (clauseShapes).
+  void clauseShapes(u32 fuel, u32 at, Readings& out) {
+    if (fuel == 0) return;
+    fuel--;
+    if (isPunct(")", at)) { out.add(at + 1, false); return; }
+    if (isPunct("...", at) && isPunct(")", at + 1)) { out.add(at + 2, false); return; }
+    Readings ps;
+    paramShapes(fuel, at, ps);
+    for (u32 i = 0; i < ps.v.n; i++) {
+      u32 r = ps.v[i].at;
+      if (isPunct(")", r)) out.add(r + 1, false);
+      else if (isPunct("...", r) && isPunct(")", r + 1)) out.add(r + 2, false);
+      else if (isPunct(",", r)) {
+        if (isPunct("...", r + 1) && isPunct(")", r + 2)) out.add(r + 3, false);
+        else if (!isPunct(")", r + 1)) clauseShapes(fuel, r + 1, out);
+      }
+    }
+  }
+  // [dcl.fct]/1, parameter-declaration; [dcl.ambig.res]/1's trailing-return-type only after `auto` (paramShapes).
+  void paramShapes(u32 fuel, u32 at, Readings& out) {
+    if (fuel == 0) return;
+    fuel--;
+    u32 r;
+    bool autoFirst;
+    if (!declSpecShape(at, r, autoFirst)) return;
+    Readings decls;
+    decls.add(r, false);
+    Readings ds;
+    ptrShapes(true, false, fuel, r, ds);
+    for (u32 i = 0; i < ds.v.n; i++) {
+      u32 u = ds.v[i].at;
+      decls.add(u, false);
+      u32 v;
+      bool a2;
+      if (ds.v[i].fn && autoFirst && isPunct("->", u) && declSpecShape(u + 1, v, a2)) {
+        decls.add(v, false);
+        Readings tr;
+        ptrShapes(false, false, fuel, v, tr);
+        for (u32 j = 0; j < tr.v.n; j++) decls.add(tr.v[j].at, false);
+      }
+    }
+    for (u32 i = 0; i < decls.v.n; i++) {
+      u32 u = decls.v[i].at;
+      out.add(isPunct("=", u) ? skipInitializer(u + 1) : u, false);
+    }
+  }
+  // [dcl.name]/1, [dcl.ambig.res]/2: a nofun-type-id whose nofun-declarator starts with `(` (`T(*)()`, `T(&)[2]`,
+  // `T(C::*)`), up to the closing `)` (nofunTypeIdFollows in Parser.lean).
+  bool nofunTypeIdFollows(u32 at) {
     u32 save = pos;
     Diag saved = diag;
     pos = at;
@@ -1783,15 +2013,40 @@ struct Parser {
     bool r = false;
     if (declSpecs(c, t)) {
       ptrOps(c, t);
-      u32 u = pos + 1;
-      r = isPunct("(") && (isPunct(")", u) || isPunct("*", u) || isPunct("&", u) || isPunct("&&", u) || isPunct("...", u) ||
-                           startsType(u)) &&
-          isPunct(")", afterGroups(pos));
+      if (isPunct("(")) {
+        Readings out;
+        noptrShapes(false, true, kDepthLimit, pos, out);
+        for (u32 i = 0; i < out.v.n && !r; i++) r = isPunct(")", out.v[i].at);
+      }
     }
     pos = save;
     diag = saved;
     return r;
   }
+  // [dcl.ambig.res]/2: a type-id whose abstract declarator begins with parameters-and-qualifiers (`T()`, `T(int)`), no
+  // nofun-type-id (funTypeIdFollows in Parser.lean).
+  bool funTypeIdFollows(u32 at) {
+    u32 save = pos;
+    Diag saved = diag;
+    pos = at;
+    bool c;
+    TypeId t;
+    bool r = false;
+    if (declSpecs(c, t)) {
+      ptrOps(c, t);
+      if (isPunct("(")) {
+        Readings out;
+        suffixShapes(false, false, false, kDepthLimit, pos, out);
+        for (u32 i = 0; i < out.v.n && !r; i++) r = isPunct(")", out.v[i].at);
+      }
+    }
+    pos = save;
+    diag = saved;
+    return r;
+  }
+  // [dcl.ambig.res]/2 after `typeid (`: a type-id of a function type or with a parenthesized abstract declarator, of
+  // which the subset models only `T()` (fnTypeIdFollows in Parser.lean).
+  bool fnTypeIdFollows(u32 at) { return funTypeIdFollows(at) || nofunTypeIdFollows(at); }
   // The type-id `T()` or `T(void)` at `at`: a function type with no parameters returning `T` ([dcl.fct]/2,
   // /3), whether `T` is const-qualified (`k`, topConst), which a function type of the subset does not hold,
   // and the position after it (fnTypeId in Parser.lean).
@@ -2076,7 +2331,7 @@ struct Parser {
     if (isKw("reinterpret_cast")) return fail("a reinterpret_cast is not in the reference yet");
     if (isKw("typeid")) {
       // typeid ( type-id ), typeid ( expression ), [expr.post.general]; [dcl.ambig.res]/2: what could be a
-      // type-id is one, as for sizeof
+      // type-id is one, a function type's included (`typeid(T())`; sizeof's operand is a nofun-type-id)
       pos++;
       if (!expect("(")) return false;
       if (startsType(pos) && fnTypeIdFollows(pos)) {
@@ -2170,19 +2425,12 @@ struct Parser {
     if (isKw("sizeof")) {
       pos++;
       if (isPunct("...")) return fail("'sizeof...' is not in the reference yet");
-      // [dcl.ambig.res]/2: `sizeof(T{...})` and `sizeof(T(...))` are expressions, unless what is in the
-      // parentheses could be a type-id
-      if (isPunct("(") && startsType(pos + 1) && fnTypeIdFollows(pos + 1)) {
+      // [expr.unary.general]/1: `sizeof ( nofun-type-id )`; [dcl.ambig.res]/2 and its note: `sizeof(T{...})` and
+      // `sizeof(T(...))` are expressions unless the parenthesized tokens are a nofun-type-id, so `sizeof(X())` is the
+      // size of a value-initialized `X` ([dcl.name]/1; S34 took it for the type-id "function returning X", a bug)
+      if (isPunct("(") && startsType(pos + 1) && nofunTypeIdFollows(pos + 1)) {
         pos++;
-        TypeId t;
-        u32 rest;
-        if (!fnTypeId(pos, t, rest))
-          return fail("a function type or a parenthesized abstract declarator in a type-id is not in the reference yet");
-        pos = rest;
-        if (!expect(")")) return false;
-        r = mk(EKind::SizeofType, ln);
-        ast.exprs[r].ty = t;
-        return true;
+        return fail("a function type or a parenthesized abstract declarator in a type-id is not in the reference yet");
       }
       if (isPunct("(") && startsType(pos + 1) && typeIdInParens(pos + 1)) {
         pos++;
@@ -2200,11 +2448,15 @@ struct Parser {
       return true;
     }
     if (isKw("alignof")) {
-      // [expr.alignof]
+      // [expr.alignof]; [expr.unary.general]/1: `alignof ( nofun-type-id )`, with no expression form
       pos++;
       bool c;
       TypeId t;
-      if (!expect("(") || !typeId(c, t) || !expect(")")) return false;
+      if (!expect("(")) return false;
+      if (startsType(pos) && nofunTypeIdFollows(pos))
+        return fail("a function type or a parenthesized abstract declarator in a type-id is not in the reference yet");
+      if (startsType(pos) && funTypeIdFollows(pos)) return fail(kAlignofNofun);
+      if (!typeId(c, t) || !expect(")")) return false;
       r = mk(EKind::AlignofType, ln);
       ast.exprs[r].ty = t;
       return true;
@@ -2224,6 +2476,12 @@ struct Parser {
   bool castExpr(u32& r) {
     Depth d(*this);
     if (!d.ok) return false;
+    // [expr.cast]/2: `( nofun-type-id ) cast-expression`; [dcl.ambig.res]/2 (note): `(int())+1` and `(int(a))+1` are
+    // expressions ([dcl.name]/1)
+    if (isPunct("(") && startsType(pos + 1) && nofunTypeIdFollows(pos + 1)) {
+      pos++;
+      return fail("a function type or a parenthesized abstract declarator in a type-id is not in the reference yet");
+    }
     if (isPunct("(") && startsType(pos + 1) && typeIdInParens(pos + 1)) {
       u32 ln = line();
       pos++;
@@ -3001,7 +3259,11 @@ struct Parser {
       if (!declSpecs(c, t)) return false;
       ptrOps(c, t);
       TypeId before = t;
-      if (!arraySuffix(c, t) || !expect(";")) return false;
+      if (!arraySuffix(c, t)) return false;
+      // [dcl.name]/1: a defining-type-id with a function declarator or a parenthesized abstract declarator (`using F =
+      // int();`; before S47 called ill-formed, "expected ';'", a bug)
+      if (isPunct("(")) return fail("a function type or a parenthesized abstract declarator in a type-id is not in the reference yet");
+      if (!expect(";")) return false;
       bool fresh;
       if (!aliasOne(cid, acc, cls, n, t != before ? false : c, t, fresh)) return false;
       if (fresh && count) ++*count;

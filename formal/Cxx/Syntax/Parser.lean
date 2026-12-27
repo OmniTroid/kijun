@@ -1085,18 +1085,230 @@ def afterGroups : Nat → List Token → List Token
       | .error _ => ts
     else ts
 
-/-- [dcl.ambig.res]/2 after `sizeof (` or `typeid (`: a type-specifier-seq with ptr-operators, then `(`
-beginning an abstract declarator or a parameter-declaration-clause (`)`, a ptr-operator, `...` or a
-type), and groups up to the closing `)`: a construct that could be a type-id, a function type or a
-parenthesized abstract declarator the subset's type-ids do not model yet (`T()` is one). -/
-def fnTypeIdFollows (st : State) (ts : List Token) : Bool :=
+/-- Policy: nesting limit for expressions and statements. -/
+def depthLimit : Nat := 4000
+
+/-! ### Shapes of declarators, for [dcl.ambig.res]
+
+Purely syntactic recognizers of the grammar of [dcl.decl.general]/1, [dcl.fct]/1 and [dcl.name]/1: names are told
+apart only as type names or not (`startsType`, [stmt.ambig]/3: "the meaning of the names ... beyond whether they are
+type-names or not, is not generally used"), nothing is declared, looked up beyond that or checked, and no state
+changes. Each gives every reading of the tokens as the tokens after it, so that a construct "could possibly be" one
+([dcl.ambig.res]/1, /2) when one reading is followed by what must follow it. Every reading consumes at least one token;
+where the grammar makes a declarator optional, the caller adds the empty one. -/
+
+/-- The tokens after a cv-qualifier-seq ([dcl.decl.general]/5). -/
+def skipCv : List Token → List Token
+  | { tok := .keyword "const", .. } :: rest => skipCv rest
+  | { tok := .keyword "volatile", .. } :: rest => skipCv rest
+  | ts => ts
+
+/-- A nested-name-specifier of names, `::` first or not (`C::`, `::N::C::`), and what follows it; at least one name. -/
+def nestedNames (ts : List Token) : Option (List Token) :=
+  go false (if isPunct "::" ts then ts.drop 1 else ts)
+where
+  go (seen : Bool) : List Token → Option (List Token)
+    | { tok := .ident _, .. } :: { tok := .punct "::", .. } :: rest => go true rest
+    | ts => if seen then some ts else none
+
+/-- [dcl.decl.general]/5, ptr-operator: `*` cv-qualifier-seq, `&`, `&&`, or a nested-name-specifier `*`
+cv-qualifier-seq (`C::*`); the tokens after it. -/
+def ptrOperatorRest (ts : List Token) : Option (List Token) :=
+  match ts with
+  | { tok := .punct "*", .. } :: rest => some (skipCv rest)
+  | { tok := .punct "&", .. } :: rest => some rest
+  | { tok := .punct "&&", .. } :: rest => some rest
+  | _ => match nestedNames ts with
+    | some ({ tok := .punct "*", .. } :: rest) => some (skipCv rest)
+    | _ => none
+
+/-- [dcl.decl.general]/1, declarator-id: `...` or not, then an id-expression of names, `::` first or not (`a`, `N::a`,
+`::a`); the tokens after it. -/
+def declaratorIdRest (ts : List Token) : Option (List Token) :=
+  let ts := if isPunct "..." ts then ts.drop 1 else ts
+  let ts := if isPunct "::" ts then ts.drop 1 else ts
+  match ts with
+  | { tok := .ident _, .. } :: rest => some (names rest)
+  | _ => none
+where
+  names : List Token → List Token
+    | { tok := .punct "::", .. } :: { tok := .ident _, .. } :: rest => names rest
+    | ts => ts
+
+/-- The tokens after a type name, `::` first or not, and its nested names (`M`, `N::M`, `::N::M`). -/
+def typeNameRest (ts : List Token) : List Token :=
+  (declaratorIdRest (if isPunct "..." ts then [] else ts)).getD ts
+
+/-- The tokens after the parts of a parameters-and-qualifiers that follow its `)` ([dcl.decl.general]/4): a
+cv-qualifier-seq, a ref-qualifier, a noexcept-specifier. -/
+def afterQualifiers (ts : List Token) : List Token :=
+  let ts := skipCv ts
+  let ts := if isPunct "&" ts || isPunct "&&" ts then ts.drop 1 else ts
+  if isKw "noexcept" ts then
+    if isPunct "(" (ts.drop 1) then match group "(" ")" 0 [] (ts.drop 1) with
+      | .ok (_, r) => r
+      | .error _ => ts
+    else ts.drop 1
+  else ts
+
+/-- The tokens after an initializer-clause of a parameter's default argument ([dcl.fct.default]/1): up to a `,` or
+a `)` outside brackets. -/
+def skipInitializer (depth : Nat) : List Token → List Token
+  | [] => []
+  | t :: rest =>
+    match t.tok with
+    | .punct "(" | .punct "[" | .punct "{" => skipInitializer (depth + 1) rest
+    | .punct ")" | .punct "]" | .punct "}" =>
+      if depth == 0 then t :: rest else skipInitializer (depth - 1) rest
+    | .punct "," => if depth == 0 then t :: rest else skipInitializer depth rest
+    | _ => skipInitializer depth rest
+
+/-- The decl-specifiers that are keywords and specify no type ([dcl.spec.general]/1; [dcl.stc]/1, [dcl.fct.spec]/1,
+[dcl.typedef]/1, [dcl.friend], [dcl.constexpr]/1, [dcl.inline]/1, and the cv-qualifiers, [dcl.type.cv]/1). -/
+def otherSpecifiers : List String :=
+  ["const", "volatile", "static", "extern", "inline", "constexpr", "register", "thread_local", "consteval", "constinit",
+   "mutable", "virtual", "friend", "explicit", "typedef"]
+
+/-- [dcl.spec.general]/1, /3: a decl-specifier-seq, syntactically: the keywords of decl-specifiers, elaborated-type-specifiers
+and `decltype ( … )`, and a type name only if no defining-type-specifier other than a cv-qualifier precedes it; the tokens
+after it, if it has a decl-specifier, and whether it starts with `auto` ([dcl.ambig.res]/1). -/
+def declSpecShape (st : State) (ts : List Token) : Option (List Token × Bool) :=
+  match go 64 false ts with
+  | (true, rest) => some (rest, isKw "auto" ts)
+  | (false, _) => none
+where
+  go : Nat → Bool → List Token → Bool × List Token
+    | 0, _, ts => (false, ts)
+    | fuel + 1, saw, ts@(t :: rest) =>
+      let more (saw : Bool) (r : List Token) : Bool × List Token := (true, (go fuel saw r).2)
+      match t.tok with
+      | .keyword k =>
+        if otherSpecifiers.contains k then more saw rest
+        else if typeKeywords.contains k || k == "auto" then more true rest
+        else if k == "decltype" || k == "alignas" then
+          if !isPunct "(" rest then (false, ts) else
+          match group "(" ")" 0 [] rest with
+          | .ok (_, r) => more (saw || k == "decltype") r
+          | .error _ => (false, ts)
+        else if ["struct", "class", "union", "enum", "typename"].contains k then
+          -- an elaborated-type-specifier or a typename-specifier, `enum class E` and a class-specifier's braces included
+          let r := if isKw "class" rest || isKw "struct" rest then rest.drop 1 else rest
+          let r := typeNameRest r
+          let r := if isPunct "{" r then (match group "{" "}" 0 [] r with | .ok (_, r) => r | .error _ => r) else r
+          more true r
+        else (false, ts)
+      | .ident _ | .punct "::" => if !saw && startsType st ts then more true (typeNameRest ts) else (false, ts)
+      | _ => (false, ts)
+    | _ + 1, _, [] => (false, [])
+
+mutual
+/-- ptr-declarator, ptr-abstract-declarator and ptr-nofun-declarator ([dcl.decl.general]/1, [dcl.name]/1): ptr-operators,
+then a noptr part, which may be empty after a ptr-operator only where no declarator-id is required. `idOk`: the innermost
+part may be a declarator-id; `noFun`: [dcl.name]/1's nofun-declarator. Each reading: the tokens after it, and whether it
+is a noptr-declarator ending in parameters-and-qualifiers, which a trailing-return-type may follow. -/
+def ptrShapes (st : State) (idOk noFun : Bool) : Nat → List Token → List (List Token × Bool)
+  | 0, _ => []
+  | fuel + 1, ts =>
+    match ptrOperatorRest ts with
+    | some rest => (rest, false) :: (ptrShapes st idOk noFun fuel rest).map (·.1, false)
+    | none => noptrShapes st idOk noFun fuel ts
+
+/-- noptr-declarator, noptr-abstract-declarator and noptr-nofun-declarator: a declarator-id (if `idOk`), a parenthesized
+ptr declarator, or nothing, then suffixes; nothing needs a suffix. [dcl.ambig.res]/3: a type name directly inside the
+parentheses begins a parameter-declaration-clause, not a declarator. -/
+def noptrShapes (st : State) (idOk noFun : Bool) : Nat → List Token → List (List Token × Bool)
+  | 0, _ => []
+  | fuel + 1, ts =>
+    let ids := if idOk then (declaratorIdRest ts).toList else []
+    let parens : List (List Token) :=
+      if isPunct "(" ts && !startsType st (ts.drop 1) then
+        (ptrShapes st idOk noFun fuel (ts.drop 1)).filterMap fun (r, _) => if isPunct ")" r then some (r.drop 1) else none
+      else []
+    (ids ++ parens).flatMap (suffixShapes st noFun true false fuel) ++ suffixShapes st noFun false false fuel ts
+
+/-- The suffixes of a noptr declarator: parameters-and-qualifiers and `[ constant-expression ]`. `ne`: something precedes
+them, which [dcl.name]/1's noptr-nofun-declarator needs before parameters-and-qualifiers; `fn`: the last is
+parameters-and-qualifiers. Only readings with something in them. -/
+def suffixShapes (st : State) (noFun ne fn : Bool) : Nat → List Token → List (List Token × Bool)
+  | 0, _ => []
+  | fuel + 1, ts =>
+    let here := if ne then [(ts, fn)] else []
+    let arr := if isPunct "[" ts then match group "[" "]" 0 [] ts with
+        | .ok (_, r) => suffixShapes st noFun true false fuel r
+        | .error _ => []
+      else []
+    let fns := if isPunct "(" ts && (ne || !noFun) then
+        (clauseShapes st fuel (ts.drop 1)).flatMap fun r => suffixShapes st noFun true true fuel (afterQualifiers r)
+      else []
+    here ++ arr ++ fns
+
+/-- [dcl.fct]/1, parameter-declaration-clause, then its `)`: the tokens after the `)`. -/
+def clauseShapes (st : State) : Nat → List Token → List (List Token)
+  | 0, _ => []
+  | fuel + 1, ts =>
+    if isPunct ")" ts then [ts.drop 1]
+    else if isPunct "..." ts && isPunct ")" (ts.drop 1) then [ts.drop 2]
+    else (paramShapes st fuel ts).flatMap fun r =>
+      if isPunct ")" r then [r.drop 1]
+      else if isPunct "..." r && isPunct ")" (r.drop 1) then [r.drop 2]
+      else if isPunct "," r then
+        if isPunct "..." (r.drop 1) && isPunct ")" (r.drop 2) then [r.drop 3]
+        else if isPunct ")" (r.drop 1) then []
+        else clauseShapes st fuel (r.drop 1)
+      else []
+
+/-- [dcl.fct]/1, parameter-declaration: a decl-specifier-seq, a declarator, an abstract declarator or nothing, then `=`
+and an initializer-clause or not. [dcl.ambig.res]/1: one whose declarator would have a trailing-return-type is a
+declaration only if it starts with `auto`: without it, no reading takes the `->`. -/
+def paramShapes (st : State) : Nat → List Token → List (List Token)
+  | 0, _ => []
+  | fuel + 1, ts =>
+    match declSpecShape st ts with
+    | none => []
+    | some (r, auto) =>
+      let decls := r :: ((ptrShapes st true false fuel r).flatMap fun (u, fn) =>
+        if fn && auto && isPunct "->" u then
+          -- trailing-return-type: `->` type-id
+          match declSpecShape st (u.drop 1) with
+          | some (v, _) => [u, v] ++ (ptrShapes st false false fuel v).map (·.1)
+          | none => [u]
+        else [u])
+      decls.map fun u => if isPunct "=" u then skipInitializer 0 (u.drop 1) else u
+end
+
+/-- [dcl.name]/1, [dcl.ambig.res]/2 after `sizeof (`, `alignof (`, `typeid (` or a cast's `(`: a type-specifier-seq with
+ptr-operators, then a nofun-declarator that starts with `(`, a parenthesized ptr-nofun-declarator and its suffixes
+(`T(*)()`, `T(&)[2]`, `T(*)`, `T(C::*)`), up to the closing `)`: a nofun-type-id the subset's type-ids do not model yet.
+`T()`, `T(void)`, `T(int)` and `T(...)` are none: a noptr-nofun-declarator's parameters-and-qualifiers follow a
+noptr-nofun-declarator, and `( ptr-nofun-declarator )` has a declarator inside. Nor is `T(*p)` (a name). -/
+def nofunTypeIdFollows (st : State) (ts : List Token) : Bool :=
   match declSpecs st ts [] false with
   | .ok ((c, b), ts) =>
-    let r := ptrOps st ts c b
-    let u := r.2.drop 1
-    isPunct "(" r.2 && (isPunct ")" u || isPunct "*" u || isPunct "&" u || isPunct "&&" u || isPunct "..." u || startsType st u) &&
-      isPunct ")" (afterGroups 100 r.2)
+    let r := (ptrOps st ts c b).2
+    isPunct "(" r && (noptrShapes st false true depthLimit r).any fun (u, _) => isPunct ")" u
   | .error _ => false
+
+/-- [dcl.ambig.res]/2: the same with an abstract declarator whose first part is parameters-and-qualifiers directly after
+the type-specifier-seq and its ptr-operators (`T()`, `T(void)`, `T(int)`, `T(...)`): a type-id of a function type, which
+can be no nofun-type-id ([dcl.name]/1), so where only a nofun-type-id may be (`sizeof`, `alignof`, a cast) it is an
+expression or nothing. -/
+def funTypeIdFollows (st : State) (ts : List Token) : Bool :=
+  match declSpecs st ts [] false with
+  | .ok ((c, b), ts) =>
+    let r := (ptrOps st ts c b).2
+    isPunct "(" r && (suffixShapes st false false false depthLimit r).any fun (u, _) => isPunct ")" u
+  | .error _ => false
+
+/-- [dcl.ambig.res]/2 after `typeid (`, whose operand may be a type-id ([expr.typeid]): a type-specifier-seq with
+ptr-operators, then `(` beginning an abstract declarator, up to the closing `)`: a type-id of a function type or with a
+parenthesized abstract declarator, of which the subset's type-ids model only `T()` (`fnTypeId`). -/
+def fnTypeIdFollows (st : State) (ts : List Token) : Bool :=
+  funTypeIdFollows st ts || nofunTypeIdFollows st ts
+
+/-- [expr.alignof]/1: the message for `alignof(T(...))` whose parenthesized tokens begin with a
+parameter-declaration-clause, a type-id of a function type and no nofun-type-id ([dcl.name]/1). -/
+def alignofNofun : String :=
+  "the operand of alignof shall be a nofun-type-id ([expr.unary.general]/1, [expr.alignof]/1), and a type-id whose abstract declarator begins with a parameter-declaration-clause is none ([dcl.name]/1)"
 
 /-- The type-id `T()` or `T(void)` there: a function type with no parameters returning `T`
 ([dcl.fct]/2, /3), the one function type the subset's type-ids model, for /2's `sizeof(T())` and
@@ -1120,9 +1332,6 @@ def startsLambda (ts : List Token) : Bool :=
   | .ok (_, { tok := .punct p, .. } :: _) => ["(", "{", "<", "->", "["].contains p
   | .ok (_, { tok := .keyword k, .. } :: _) => ["mutable", "constexpr", "consteval", "static", "noexcept", "requires"].contains k
   | _ => false
-
-/-- Policy: nesting limit for expressions and statements. -/
-def depthLimit : Nat := 4000
 
 /-- A braced-init-list as an expression operand. -/
 def bracedExpr : Init → Expr
@@ -1261,7 +1470,7 @@ def postfixExpr (st : State) (fuel : Nat) : P Expr := fun ts =>
     else if isKw "reinterpret_cast" ts then
       fail ts "a reinterpret_cast is not in the reference yet"
     -- typeid ( type-id ), typeid ( expression ), [expr.post.general]; [dcl.ambig.res]/2: what could
-    -- be a type-id is one, as for sizeof
+    -- be a type-id is one, a function type's included (`typeid(T())`; sizeof's operand is a nofun-type-id)
     else if isKw "typeid" ts then do
       let (_, ts) ← expect "(" (ts.drop 1)
       if startsType st ts && fnTypeIdFollows st ts then
@@ -1313,14 +1522,13 @@ def unary (st : State) (fuel : Nat) : P Expr := fun ts =>
       else postfixExpr st fuel ts
     | { tok := .keyword "sizeof", .. } :: rest =>
       if isPunct "..." rest then fail rest "'sizeof...' is not in the reference yet" else
-      -- [dcl.ambig.res]/2: `sizeof(T{...})` and `sizeof(T(...))` are expressions, unless what is in the
-      -- parentheses could be a type-id
-      if isPunct "(" rest && startsType st (rest.drop 1) && fnTypeIdFollows st (rest.drop 1) then
-        match fnTypeId st (rest.drop 1) with
-        | some ((_, t), rest) => do
-          let (_, ts) ← expect ")" rest
-          pure (.sizeofType t, ts)
-        | none => fail (rest.drop 1) "a function type or a parenthesized abstract declarator in a type-id is not in the reference yet"
+      -- [expr.unary.general]/1: `sizeof ( nofun-type-id )`; [dcl.ambig.res]/2 and its note: what could be a
+      -- nofun-type-id is one, and no expression could be, so `sizeof(T{...})` and `sizeof(T(...))` are expressions
+      -- unless the parenthesized tokens are a nofun-type-id: `sizeof(X())` is the size of a value-initialized `X`, an
+      -- unevaluated operand ([dcl.name]/1: `X()` is a type-id of a function type, never a nofun-type-id; S34 took it
+      -- for the type-id, a bug)
+      if isPunct "(" rest && startsType st (rest.drop 1) && nofunTypeIdFollows st (rest.drop 1) then
+        fail (rest.drop 1) "a function type or a parenthesized abstract declarator in a type-id is not in the reference yet"
       else if isPunct "(" rest && startsType st (rest.drop 1) && typeIdInParens st (rest.drop 1) then do
         let ((_, t), ts) ← typeId st (rest.drop 1)
         let (_, ts) ← expect ")" ts
@@ -1329,8 +1537,11 @@ def unary (st : State) (fuel : Nat) : P Expr := fun ts =>
         let (e, ts) ← unary st fuel rest
         pure (.sizeofExpr e, ts)
     | { tok := .keyword "alignof", .. } :: rest => do
-      -- [expr.alignof]
+      -- [expr.alignof]; [expr.unary.general]/1: `alignof ( nofun-type-id )`, with no expression form
       let (_, ts) ← expect "(" rest
+      if startsType st ts && nofunTypeIdFollows st ts then
+        fail ts "a function type or a parenthesized abstract declarator in a type-id is not in the reference yet" else
+      if startsType st ts && funTypeIdFollows st ts then fail ts alignofNofun else
       let ((_, t), ts) ← typeId st ts
       let (_, ts) ← expect ")" ts
       pure (.alignofType t, ts)
@@ -1350,7 +1561,12 @@ def castExpr (st : State) (fuel : Nat) : P Expr := fun ts =>
   match fuel with
   | 0 => fail ts "expression too deeply nested"
   | fuel + 1 =>
-    if isPunct "(" ts && startsType st (ts.drop 1) && typeIdInParens st (ts.drop 1) then do
+    -- [expr.cast]/2: `( nofun-type-id ) cast-expression`; [dcl.ambig.res]/2 (note): no construct could be both a
+    -- nofun-type-id and an expression, so `(int())+1` and `(int(a))+1` are expressions ([dcl.name]/1: `int()` is no
+    -- nofun-type-id, and `int(a)` no type-id)
+    if isPunct "(" ts && startsType st (ts.drop 1) && nofunTypeIdFollows st (ts.drop 1) then
+      fail (ts.drop 1) "a function type or a parenthesized abstract declarator in a type-id is not in the reference yet"
+    else if isPunct "(" ts && startsType st (ts.drop 1) && typeIdInParens st (ts.drop 1) then do
       let ((c, t), ts) ← typeId st (ts.drop 1)
       let (_, ts) ← expect ")" ts
       let (e, ts) ← castExpr st fuel ts
@@ -1687,6 +1903,9 @@ def aliasDecl (st : State) (fuel : Nat) (inClass : Bool) : P (List (String × Bo
       let ((c, b), rest) ← declSpecs st rest [] false
       let ((c, t), rest) := ptrOps st rest c b
       let (t', rest) ← arraySuffix c t rest
+      -- [dcl.name]/1: a defining-type-id with a function declarator or a parenthesized abstract declarator (`using F =
+      -- int();`; before S47 called ill-formed, "expected ';'", a bug)
+      if isPunct "(" rest then fail rest "a function type or a parenthesized abstract declarator in a type-id is not in the reference yet" else
       let (_, rest) ← expect ";" rest
       let a ← aliasOne st inClass n (match t' with | .array .. => false | _ => c) t' rest
       pure (a.toList, rest)
