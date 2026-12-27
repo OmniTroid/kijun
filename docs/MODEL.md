@@ -1392,6 +1392,19 @@ declaration and a full-expression of its own: what the initializer evaluated aft
 `f()`) came after the destruction of the initializer's other temporaries, a bug (`temp-extend-order-subscript.cpp`),
 and a comma's left operand and a conditional could not be represented.
 
+**[D]** (S44) The temporaries an aggregate variable's reference members extend (`extendInits`, section 14) are
+`TExpr.extend` in its initializations, owned by its declaration exactly as a reference's: listed after the variable in
+the block's objects, so destroyed just after it and before the objects declared earlier (`temp-extend-aggregate-block.cpp`,
+`-array.cpp`, `-two-members.cpp`; [class.temporary]/11, MODEL 14 [I]), also when an exception leaves its initialization
+(`temp-extend-aggregate-exception.cpp`); at namespace scope recorded with it (`State.extendedBy`) and destroyed just
+after it at termination (`temp-extend-aggregate-namespace.cpp`); and for a block variable with static storage duration
+its `staticInit` now owns them as `run`'s `owning` does for the others (`State.extended` emptied around its dynamic
+initialization, the temporaries put after it in `State.constructed`, or those `owning` recorded at the program's start
+for a constant-initialized one; destroyed if an exception leaves the initialization;
+`temp-extend-aggregate-block-static.cpp`). A temporary a reference member of an extended temporary binds is created
+during that temporary's initialization, so before it, and destroyed after it ([class.temporary]/11:
+`temp-extend-aggregate-note.cpp` prints `t2`).
+
 **[I]** A subobject without an entry inherits from the object it is a direct subobject of (`inheritState`):
 Unconstructed and Destructed pass down; a member or an element of an object in StartedConstructing is
 Unconstructed (members are initialized after the bases, [class.base.init]/15); every other state gives
@@ -1709,6 +1722,16 @@ their values were read, a bug of S41: `ill-constexpr-reference-nonconst-temporar
 within the evaluation, a cast's to a reference type (`static_cast<const int&>(2) == 2`, `CR{4}`), is the value of its
 prvalue (`constEval` of `load (temp (basic _) v)`; [expr.const.core]/2: its lifetime began within the evaluation); a
 class temporary within a constant expression stops, as it did (`later-cast-ref-temp-class-constant.cpp`).
+
+**[D]** (S44) `reachedExtends` goes on into the value of each extended temporary it reaches and into the class
+prvalues' initializations there (`build`), so the temporaries an aggregate's reference members extend, and recursively
+theirs, are judged with the variable's initialization (`extendedInits`, `TGlobal.classify`) and their values kept
+(`storeConst`): `constexpr T t{1}; static_assert(t.m == 1);`, `constexpr const T& r = T{1}; static_assert(r.m == 1);`,
+and `T t{1};` at namespace scope is constant initialization (`temp-extend-aggregate-constexpr.cpp`,
+`temp-extend-aggregate-constant-order.cpp`); one of a type that is not const-qualified is `Consts.unusable`, reading it
+`NotConstant.readTemp` (`ill-temp-extend-aggregate-nonconst-temporary-constant.cpp`); a class temporary a constexpr
+aggregate's reference member binds is read as S43 reads one a reference extends (`constexpr-reference-class-temporary`
+probes 3, 4: GCC rejects).
 
 `NotConstant` has two more rules, found by `whyNot` so that the program is ill-formed with the rule named:
 `unspecified` (an equality or relational operator whose result is unspecified, [expr.const.core]/2: [expr.eq]/4.1,
@@ -4659,6 +4682,81 @@ and the `define` event's bases in `formal/Cxx/Sema/Lookup.lean`; `Sub` and the r
   catalogued. GCC also does not extend through a dynamic_cast (`dynamic-cast-lifetime-extension`) and binds a
   temporary for `CR{i}` (`functional-braced-reference-temporary`); GCC accepts the mem-initializer and default
   member initializer forms (probes 2 of `meminit-reference-temporary`, `dmi-reference-temporary`).
+- **[D]** (S44) The reference downcast ([expr.static.cast]/2) is a node of its own, `TExpr.downcastRef d n p` (C++
+  `TK::DowncastRef`), a pointer node used as `deref (downcastRef d n (addr e))` exactly where S43 had `deref (downcast d
+  n (addr e))`, produced only by `staticCast`'s reference case and so by the casts built on it (C-style and functional
+  notation, `castExpr`; a const_cast's operand); the machine evaluates it as the pointer's downcast of the operand's
+  address (`evalR_downcastRef`: the same message, [expr.static.cast]/10's, as before), the sequencing step and
+  `TExpr.kids` treat it as `downcast`, and constant evaluation has no case for either. [class.temporary]/6's cast bullet
+  ("to its complete object") makes `extendRoots` give it its operand's temporaries (`extendRoots_downcastRef`), while
+  `*static_cast<D*>(&x)`, `deref (downcast _ _ (addr _))`, extends nothing (`extendRoots_downcast_ptr`;
+  `ub-temp-extend-downcast-pointer.cpp`). `Extended.unsure`, which had no other producer, is gone with its three stops
+  (`boundTemp` is a `Bool`), so a reference downcast of a temporary is extended by a reference variable
+  (`temp-extend-downcast.cpp`, `temp-extend-downcast-forms.cpp`: C-style notation, under a const_cast, at namespace
+  scope, bound to an aggregate's reference member) and ill-formed in a return statement, a mem-initializer and a
+  default member initializer (`ill-temp-extend-downcast-return.cpp`). A downcast of a temporary that is not a base
+  class subobject of the target class is undefined as before (`ub-temp-extend-downcast-not-derived.cpp`). GCC does not
+  extend the complete object when the cast's result is converted to a base class again or a member of it is bound
+  (`downcast-lifetime-extension`) and extends through `*static_cast<const D*>(&x)`
+  (`pointer-downcast-lifetime-extension`).
+- **[D]** (S44) Reference members bound to temporaries in aggregate initialization ([class.temporary]/6, its second
+  note, [dcl.init.aggr]/5): `bindRefOf` with `RefUse.member` binds a temporary as `RefUse.cast` does (the
+  full-expression's temporary, `constObj (temp _ _)`, a const object by [dcl.init.ref]/5's `cv1 T4`, or the glvalue of
+  an xvalue or a cast's lvalue that designates a temporary), so the aggregate's value says nothing of the lifetime: the
+  owner of the aggregate object decides it in semantic analysis. `extendInits` (C++ `Sema::extendInits`) walks the
+  initializations of an object of a type: at the path of a reference member (`Layouts.typeAt`) the address of a glvalue
+  in which `extendRoots` finds the temporaries, replaced by `TExpr.extend` with fresh IDs (`extendRoots_ids`,
+  `extendRoots_ids_nodup`); elsewhere the value of the subobject, entered only where it initializes the subobject in
+  place (`extendObject`: a class prvalue's initializations `build`, either operand of a prvalue conditional, a comma's
+  right operand, [dcl.init.general]/16.6.1), never a constructor's arguments, a default member initializer's
+  full-expression (`inThis`) or another expression; and `extendRoots` gives each temporary it extends to the same walk
+  (its `ExtendSub`, `ExtendSub.keep` for the questions that only ask whether one is found), so lifetime extension
+  "applies recursively to such a member's initializer" (the note's `const S& s = S{1};`,
+  `temp-extend-aggregate-note.cpp`, `temp-extend-aggregate-note-nested.cpp`). The owners: a variable (`elabVar`'s
+  aggregate case, at namespace, block and class scope and for block variables with static storage duration; its
+  reference case for the temporary it extends), which owns them as a reference owns its temporaries (MODEL 9.1); the
+  return statement, which is ill-formed if the walk finds one ([stmt.return]/6, `bindsTemp`, replacing `Env.inReturn`,
+  below); a mem-initializer and a default member initializer ([class.base.init]/8, /13, `initsBindTemp`; the [I]
+  below); a by-value parameter and the exception object, which stop (the [I] above); and nothing else, so in an
+  aggregate temporary no reference extends the temporary stays the full-expression's, destroyed after the aggregate
+  temporary ([class.temporary]/4; `temp-extend-aggregate-not-extended.cpp`), and `T{M{1}}.m` extends nothing
+  (`.m` names a reference member, which is not a form of /6: `ub-temp-extend-aggregate-member-dangling.cpp`). The walk
+  leaves every initialization of before S44 unchanged (`extendInits_plain`). Narrowing of the conversion to the
+  temporary's type is ill-formed ([dcl.init.list]/3.4's example, /7), and a braced initializer of a reference member is
+  [dcl.init.list]/3.9 or /3.10 as for a reference variable (explicit constructors not selected,
+  `ill-temp-extend-aggregate-explicit.cpp`). No event, read or schema field.
+- **[I]** (S44) [class.base.init]/8 and /13: "a temporary expression bound to a reference member" is read as any
+  reference member the mem-initializer or default member initializer initializes, the member's own reference members
+  and those of its subobjects included (`U() : t{M{1}}`, `U() : t(T{M{1}})`, `T t{M{1}};` as a default member
+  initializer), not only the member it names: by /6 the temporary would persist for the reference's lifetime, the
+  constructed object's, which no implementation gives it. Clang rejects the braced mem-initializer and accepts the
+  others; GCC accepts all of them (`meminit-reference-temporary` probe 3, `meminit-aggregate-prvalue-reference-temporary`,
+  `dmi-aggregate-reference-temporary`).
+- **[I]** (S44) [class.temporary]/11: the temporary a block variable's reference member binds is created during the
+  variable's initialization and destroyed after the variable, before the objects of the block declared earlier, as a
+  reference variable's is and as [basic.start.term]/4's deemed construction orders it for static storage duration (its
+  example destroys the elements of `a` before the `BTemp` temporaries); /11's "created before the temporary is created"
+  is not defined for an object and the temporaries of its own initialization (candidate Core issue). Clang agrees; GCC
+  destroys the temporary before the variable (`aggregate-reference-member-destruction-order`), so the tests of
+  `tests/run` use aggregates without destructors at block scope.
+- **[D]** (S44) Aggregate prvalues initialize their result object in place, so a variable initialized by one (`T t =
+  T{M{1}};`), a member copy-initialized from one (`U u{T{M{1}}, 2};`), by the operand of a prvalue conditional or by a
+  comma's right operand extends the temporaries its reference members bind; Clang does not extend the first two
+  (`aggregate-prvalue-lifetime-extension`), GCC not the conditional nor an aggregate temporary through a comma
+  (`aggregate-conditional-lifetime-extension`), and neither extends through a prvalue comma
+  (`aggregate-comma-prvalue-lifetime-extension`). A return statement's constituent references bound through them are
+  ill-formed, which Clang and GCC accept (`return-reference-member-temporary-prvalue`).
+- **[D]** (S44) Bugs of earlier steps found and fixed, in both tools: (1) [stmt.return]/6 was applied through
+  `Env.inReturn` to every reference member bound to a temporary in the operand of `return {...}` or `return T{...}`, so
+  `return T0{id(T0{M{1}}.m)};` was called ill-formed, though the returned object's member binds the lvalue `id` returns
+  (since the first step; `return-aggregate-reference-member-lvalue.cpp`); the walk of the returned object's own
+  reference members replaces it. (2) A reference member's braced initializer was always the one element bound:
+  `W x{{M{1}}};` for `const T0& w` was called ill-formed ("cannot convert between different classes") and `I d{{}};`
+  ("a reference is initialized from one expression"); [dcl.init.list]/3.10 binds a temporary copy-list-initialized from
+  the list (`temp-extend-aggregate-list-class.cpp`, `temp-extend-aggregate-scalar.cpp`). (3) [dcl.ambig.res]/1: `Q
+  q(M{1});`, a type name followed by a braced-init-list after a declarator's `(`, was taken for a parameter-declaration
+  and called ill-formed ("expected ')'"), at namespace and block scope, for block statics and members
+  (`Parse.startsParams`, `braceCastAt`; `dcl-ambig-res-brace-cast.cpp`).
 - **[I]** (S34) `before` collates the names byte by byte (`std::type_info::before` in the header), as
   libstdc++ does for names of types with external linkage; libc++ on arm64 Darwin compares the addresses of
   the names of types with external linkage, so tests show only that it is irreflexive and asymmetric
@@ -5352,13 +5450,20 @@ Interim simplifications, each to be replaced as the build order advances:
   that class's scope and compare it with every later member of the name, which is the open item of comparing
   unqualified lookups in a class being defined with the complete class's (CLAUDE.md, "Next"); Clang and GCC
   accept it too.
-- **[I]** A reference member bound to a temporary in aggregate
-  initialization, which [class.temporary]/6 would extend, is rejected as not
-  in the reference yet, also through a cast (`later-cast-ref-temp-aggregate-member.cpp`). Since S43 a
-  reference variable extends the temporaries of all of [class.temporary]/6's forms but one: a static_cast to a
-  reference to a derived class of a temporary expression refers to its complete object, but its typed tree,
-  `*` of a downcast of `&`, is also that of `*static_cast<const D*>(&x)`, which extends nothing, so it stops
-  (`Extended.unsure`, `later-temp-extend-downcast.cpp`); a dynamic_cast's is `TExpr.dynCastRef`, its own.
+- **[I]** (rewritten in S44) Since S44 a reference member bound to a temporary in aggregate initialization is
+  modelled (the [D]s of S44 above), and so is a static_cast to a reference to a derived class of a temporary
+  expression (`TExpr.downcastRef`). What still stops: a by-value parameter whose reference member, or one of a subobject
+  of it, binds a temporary ("a reference member of a parameter bound to a temporary is not in the reference yet",
+  `Env.paramValue`; `later-temp-extend-aggregate-parameter.cpp`): by /6 the temporary persists for the parameter's
+  lifetime, which ends when the function exits or at the end of the full-expression as the policy decides
+  ([expr.call]/7, `paramAtEnd`), after semantic analysis, so the binding cannot be given that lifetime where it is
+  elaborated; the exception object's ("a reference member of the exception object bound to a temporary",
+  `later-temp-extend-aggregate-exception-object.cpp`): /6 makes the temporary persist for the exception object's
+  lifetime, which the subset's machine gives no owner of temporaries (Clang and GCC destroy it at the end of the
+  throw-expression's full-expression); parenthesized aggregate initialization, whose exception in /6 makes the
+  temporary the full-expression's (`later-temp-extend-aggregate-paren.cpp`, stopped as before); and the constant
+  evaluation of the reference downcast (`constPath` has no case for it, as it had none for `*` of a pointer's
+  downcast; `later-temp-extend-downcast-constexpr.cpp`).
 - **[I]** Memory is one cell per scalar, not bits (section 9.1), a bit-field
   included. Nothing in the subset can observe the difference, since it has no way
   to reinterpret storage.

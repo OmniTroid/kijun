@@ -863,7 +863,11 @@ Where the work actually stands, and what was deliberately done out of order:
   functional notation, functional notation with a braced-init-list) and the lifetime extension of a reference
   variable by every form of [class.temporary]/6 (casts, `.*`, `,`, `?:` with a temporary per operand, created where
   the initializer evaluates it and owned by the reference's declaration), with [expr.cond]/5's xvalues of
-  non-class types, no event, read or schema field new (S43), and so
+  non-class types, no event, read or schema field new (S43), and the reference members of aggregates bound to
+  temporaries, which persist with the owner of the aggregate object (a variable, recursively a temporary a reference
+  extends; ill-formed in return statements, mem-initializers and default member initializers; a parameter and the
+  exception object stop) and are constant-evaluated with it, and the reference downcast of a temporary
+  (`TExpr.downcastRef`), no event, read or schema field new (S44), and so
   is overloading of functions, member functions,
   constructors and assignment operators (S3, S4); templates are not.
 - Step 1 is built for what the subset uses (S6):

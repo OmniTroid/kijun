@@ -127,7 +127,8 @@ DESIGN.md, build order).
   static_assert-declarations, and `static`, `constexpr` and `inline` after a type name (S41, below); and const_cast,
   the casts in C-style and functional notation that cast away constness, and modifications of const objects (S42,
   below); and casts to reference types that bind a temporary, and lifetime extension by every form of
-  [class.temporary]/6 (S43, below).
+  [class.temporary]/6 (S43, below); and reference members of aggregates bound to temporaries, and the reference
+  downcast of a temporary (S44, below).
   `tests/run/run.py` checks each
   program's result against its expectation and against binaries built by the
   compilers.
@@ -1008,11 +1009,49 @@ DESIGN.md, build order).
   properties. Catalogue: `functional-braced-reference-temporary`, `dynamic-cast-lifetime-extension` (GCC),
   `cstyle-cast-reference-temporary` (Clang and GCC), `cstyle-cast-reference-const-prvalue` (Clang), probes 2 of
   `meminit-reference-temporary` and `dmi-reference-temporary`.
-- Next: what S43 leaves: a static_cast to a reference to a derived class of a temporary expression in a reference's
-  initializer (`later-temp-extend-downcast.cpp`: a node of its own for the reference downcast), class temporaries
-  within constant expressions (`later-cast-ref-temp-class-constant.cpp`, S41's `static_assert(S{3}.v == 3)` too),
-  reference members bound to temporaries in aggregate initialization (`later-cast-ref-temp-aggregate-member.cpp`), and
-  the C-style casts of CWG 2878 if it is resolved; then a const_cast of a bit-field if the draft settles it;
+- Reference members of aggregates bound to temporaries and the reference downcast of a temporary (S44, MODEL.md 9.1,
+  9.2 and 14, DESIGN.md step 5): a static_cast to a reference to a derived class is a node of its own,
+  `TExpr.downcastRef` (C++ `TK::DowncastRef`), used as `deref (downcastRef _ _ (addr _))` where S43 had `downcast`,
+  evaluated as the pointer's downcast (`evalR_downcastRef`), so [class.temporary]/6's cast bullet extends the complete
+  object while `*static_cast<D*>(&x)` extends nothing; `Extended.unsure` and its three stops are gone (`boundTemp` is a
+  `Bool`). `RefUse.member` binds a temporary as `RefUse.cast` does, and the owner of the aggregate decides its lifetime
+  ([class.temporary]/6 and its second note): `extendInits`/`extendObject` (C++ `Sema::extendInits`, `extendObject`;
+  `extendStep`) walk an object's initializations, the reference members' glvalues by `extendRoots` (whose new
+  `ExtendSub` walks each extended temporary's value, so recursively; `ExtendSub.keep` for yes/no questions) and the
+  class prvalues, prvalue conditionals and commas that initialize a subobject in place, never a constructor's arguments
+  or a default member initializer's full-expression; a variable owns the `TExpr.extend`s (block, namespace scope, block
+  statics: `.staticInit` now owns them in both machines), a reference variable's extended temporary too, and the return
+  statement ([stmt.return]/6, `bindsTemp`, replacing `Env.inReturn`), a mem-initializer and a default member
+  initializer ([class.base.init]/8, /13, `initsBindTemp`; [I] the member's own reference members count) are ill-formed;
+  a by-value parameter (`Env.paramValue`) and the exception object stop, naming the case. Narrowing to the temporary's
+  type is ill-formed and a braced reference member is [dcl.init.list]/3.9 or /3.10. Constant evaluation:
+  `reachedExtends` enters extended temporaries' values and `build`s, so `constexpr T t{1}; static_assert(t.m == 1);`
+  and `T t{1};` as constant initialization work. [I] The temporary a block variable's reference member binds is
+  destroyed after the variable (candidate Core issue on /11's "created"; GCC destroys it before). No event, read or
+  schema field: every log is unchanged, and the snapshot of both tools on every earlier program and probe is unchanged
+  but the two `later-` programs this step lifts (now `temp-extend-downcast.cpp`, `cast-ref-temp-aggregate-member.cpp`).
+  Bugs of earlier steps found and fixed, in both tools: `return T0{id(T0{M{1}}.m)};` was called ill-formed by
+  `inReturn` (since the first step); a reference member's braced initializer always bound its one element (`W
+  x{{M{1}}};` and `I d{{}};` called ill-formed); `Q q(M{1});` was taken for a function declaration and called
+  ill-formed ("expected ')'", [dcl.ambig.res]/1, `Parse.startsParams`). `Formal/AggRef.lean`
+  (`extendRoots_downcast_ptr`, `boundTemp_downcast_ptr`, `extendRoots_downcastRef`, `boundTemp_downcastRef`,
+  `evalR_downcastRef`, `extendObject_other`, `extendStep_plain`, `extendStep_fold`, `extendInits_plain`,
+  `extendRoots_ids`, `extendRoots_ids_nodup`) proves the cheap properties; `Formal/RefTemp.lean` restated for
+  `ExtendSub.keep`. Catalogue: `aggregate-reference-member-destruction-order`, `aggregate-conditional-lifetime-extension`,
+  `downcast-lifetime-extension`, `pointer-downcast-lifetime-extension` (GCC), `aggregate-prvalue-lifetime-extension`
+  (Clang), `aggregate-comma-prvalue-lifetime-extension`, `return-reference-member-temporary-prvalue`,
+  `meminit-aggregate-prvalue-reference-temporary`, `dmi-aggregate-reference-temporary` (Clang and GCC), probe 3 of
+  `meminit-reference-temporary`, probes 3 and 4 of `constexpr-reference-class-temporary`, probe 4 of
+  `constexpr-automatic-reference`.
+- Next: what S44 leaves: a by-value parameter whose reference member binds a temporary
+  (`later-temp-extend-aggregate-parameter.cpp`: the temporary's lifetime is the parameter's, which the policy of
+  [expr.call]/7 decides after semantic analysis; an owner per parameter in the machine), the exception object's
+  (`later-temp-extend-aggregate-exception-object.cpp`: destroyed with the exception object; Clang and GCC destroy it at
+  the end of the throw-expression's full-expression, so a catalogue entry with it), the constant evaluation of the
+  reference downcast (`later-temp-extend-downcast-constexpr.cpp`, with `B* p = &d;`'s constant initialization below),
+  and the other forms [dcl.ambig.res]/1 makes expressions after a declarator's `(` (`Q q(M(1));`); then class
+  temporaries within constant expressions (`later-cast-ref-temp-class-constant.cpp`, S41's `static_assert(S{3}.v ==
+  3)`); the C-style casts of CWG 2878 if it is resolved; then a const_cast of a bit-field if the draft settles it;
   `constexpr`/`inline` on an anonymous union if the draft settles it; constexpr functions and constructors, with the
   constant evaluation of calls, which lifts the [I]s of MODEL 14 that rest on there being none, and with them the
   static_assert-message that is an expression (`later-static-assert-message-expression.cpp`) and the [I]s of S41's
@@ -1021,7 +1060,8 @@ DESIGN.md, build order).
   (`later-constinit.cpp`); variables declared directly in a linkage-specification, with the other `extern`
   declarations; array bounds other than literals (constant pointer arithmetic and static_assert would test them);
   reinterpret_cast, with its forms in C-style and functional notation (`later-reinterpret-cast.cpp`,
-  `later-cast-reinterpret-*.cpp`);
+  `later-cast-reinterpret-*.cpp`); parenthesized aggregate initialization (`later-temp-extend-aggregate-paren.cpp`,
+  with /6's exception for its reference elements);
   then function types with
   parameters and parenthesized abstract declarators in type-ids, with const return types in function types
   (`later-typedef-const-function-type.cpp`) and array parameters (`later-typedef-array-parameter.cpp`,
