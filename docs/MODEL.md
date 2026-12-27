@@ -1770,12 +1770,43 @@ pointers into different arrays are `undefined`; the read of an object through a 
 [I] Still `unknown` (not in the reference yet, never ill-formed): comparisons of two pointers into string literal
 objects, which are potentially non-unique objects ([expr.const.core]/2's bullet on them needs the evaluations their
 values come from, which constant evaluation does not track; `p == p` included), and of pointers to `type_info`
-objects (whether `typeid(T)` gives one object is the implementation's, component 12); conversions of pointers to a
-base class (`B* p = &d;`, dynamic in both implementations, "Next"); a value that points to or past an object with
+objects (whether `typeid(T)` gives one object is the implementation's, component 12); a value that points to or past an object with
 automatic storage duration, which is not kept: whether it is constexpr-representable ([expr.const.init]/3) depends
 on the point of the use (a local class's member function is another function parameter scope), so a variable holding
 one stays in `Env.unread` and its uses in constant expressions stop (Clang and GCC reject such variables anyway,
 catalogue `constexpr-automatic-reference`).
+
+**[D]** (S46) Conversions between pointers to base and derived classes are constant ([conv.ptr]/3,
+[expr.static.cast]/10, /2): `constPtr` of `TExpr.upcast cls n p` gives the null pointer value for the null pointer
+value, and for a pointer to an object of class `cls` (`CPtr.target`, the type of the root's object known) the pointer
+to its base class subobject at the path of base-specifiers `n` (`Consts.upcast`, `upcastPath`): each step appended,
+a step through a virtual base class going to that virtual base class subobject of the most derived object containing
+it (`Layouts.canon`), as the machine's `stepTo` steps, so constant evaluation gives the machine's path for path;
+`constPath` of `TExpr.base` through a virtual base class the same (before, none). `TExpr.downcast` and
+`TExpr.downcastRef` give the null pointer value for the null pointer value, and for a pointer to the base class
+subobject at `n` of an object of class `cls` (the path ends with `n`) the pointer to that object (`Consts.downcast`, the
+machine's test), so `*static_cast<D*>(p)`, `static_cast<const D&>(rb)` and the reference downcast of an extended
+temporary (`reachedExtends` enters it since S44) are constant. A pointer past the end of an object, or to an object
+of another class, converted to a base class, and a downcast of a pointer that does not point to such a base class
+subobject, are undefined ([conv.ptr]/3 gives a result only for a pointer to an object of the derived class,
+[defns.undefined]; [expr.static.cast]/10, /2): `NotConstant.upcast`, `NotConstant.downcast`, whose messages name the
+rules, so a constexpr variable so initialized is ill-formed (GCC accepts them: catalogue
+`constexpr-base-conversion-past-the-end`, `constexpr-downcast-wrong-object`) and a variable with static storage
+duration is dynamically initialized. **[I]** (S46) A conversion to a virtual base class is a core constant expression
+for an object constant evaluation designates: [expr.const.core]/2 lists no conversion to a base class (only virtual
+calls, `dynamic_cast` and `typeid` need the dynamic type), and an object whose lifetime did not begin within the
+evaluation is treated as within its lifetime throughout it (/9), so [conv.ptr]/3's condition holds; its most derived
+object is the root's object or the member or element of it the path names, which constant evaluation knows (Clang and
+GCC accept `constexpr A* p = &d;`; GCC rejects the conversion of a constexpr pointer to a base class subobject,
+catalogue `constexpr-virtual-base-conversion-through-subobject`). A reference not usable in constant expressions is
+`unknownRef` as before (/9's unspecified object), so its dynamic type never matters. Comparisons of converted pointers
+are S41's (`cmpPtr` by byte offsets in one complete object): `&d == static_cast<B*>(&d)` after the conversion to the
+composite pointer type, `static_cast<B*>(&d) != static_cast<B*>(&e)` (`constexpr-pointer-base-assert.cpp`).
+`constInit` is unchanged: it accepts every pointer value `constPtr` finds that `staticPtr` accepts, so `B* p = &d;`,
+`const B& r = d;`, `B* S::p = &S::s;`, `B* q = static_cast<B*>(&d) + 0;`, `A* p = &d;` for a virtual base class `A`,
+`int* q = &d.a;` for a member of one, and a downcast of an address of a static object are constant initialization
+([basic.start.static]/2; before S46 dynamic, MODEL 14's [I] of S21), and constexpr pointers and usable references of
+these forms keep their values in `Consts`. `dynamic_cast` is not evaluated (MODEL 14). `Formal/BaseConst.lean`.
 
 Potentially-constant references ([expr.const.init]/6: "it has reference ... type"): a reference declared with an
 initializer is classified as a constexpr variable's initialization is (`Env.potentialRef` with `constexprVerdict`):
@@ -3123,7 +3154,9 @@ Destructors and the end of lifetimes (`destroyObj`, `fullExprD` and `destroyAll`
   destructor to run is destroyed at the end of the full-expression containing
   the call, as the Itanium C++ ABI and so Clang and GCC do; since S45 also a
   parameter of a class with a reference member (section 14, the policy entry);
-  any other parameter's lifetime ends when the function returns.
+  any other parameter's lifetime ends when the function returns. Since S46 the
+  policy's other choice, `--param-end exit` (`ParamEnd.atExit`), destroys every
+  parameter when its function exits (section 14).
 - **[D]** [stmt.dcl]/2: a jump into the scope of a variable is ill-formed unless
   its initialization is vacuous ([basic.life]/2): default-initialization by a
   trivial constructor. Since part 3 a non-trivial default constructor made it
@@ -4103,15 +4136,17 @@ and the `define` event's bases in `formal/Cxx/Sema/Lookup.lean`; `Sub` and the r
   [conv.ptr]/3), or the null pointer value. Without an object under construction or destruction in the
   operand's lattice, the record holds the class of the lattice's root at its place (checked; an internal
   error otherwise).
-- **[I]** (still true after S40 and S41, which add constexpr variables and constant pointers and references, and
-  no constexpr function) Constant
-  evaluation: functions are not `constexpr` in the subset, so a `dynamic_cast` is
-  never evaluated in a constant expression: in a namespace-scope initializer the run-time cast makes it
-  dynamic initialization (`constInit` knows no `.dynCast`), as `B* p = &d;` is (the gap of S21's [I] on `B* S::p = &S::s;` below),
-  while the draft makes `dynamic_cast<void*>(&d)` and a downcast of `&d` there constant expressions and the
-  variable constant-initialized ([basic.start.static]/2; [expr.const.core]/2 excludes only a `dynamic_cast`
-  whose operand is a glvalue whose dynamic type is constexpr-unknown and one that would throw, neither
-  possible for an address of an object with static storage duration). /3's and /4's casts are the implicit
+- **[I]** (still true after S40, S41 and S46, which add constexpr variables, constant pointers and references, and the
+  constant conversions between pointers to base and derived classes, and no constexpr function) Constant
+  evaluation: a `dynamic_cast` is never evaluated in a constant expression: in a namespace-scope initializer the
+  run-time cast makes it dynamic initialization (`constInit` knows no `.dynCast` or `.dynCastRef`; a constexpr
+  variable so initialized stops, `later-dyncast-constexpr.cpp`), while the draft makes `dynamic_cast<void*>(&d)` and a
+  downcast of `&d` there constant expressions and the variable constant-initialized ([basic.start.static]/2;
+  [expr.const.core]/2 excludes only a `dynamic_cast` "on a glvalue that refers to an object whose dynamic type is
+  constexpr-unknown" and one that would throw; for a prvalue operand `&d`, whose object's dynamic type /9 makes
+  constexpr-unknown when `d` is not usable in constant expressions, Clang rejects the constexpr variable: catalogue
+  `constexpr-dynamic-cast-pointer-static-object`, candidate Core issue). Since S46 `B* p = dynamic_cast<B*>(&d);`, the
+  implicit conversion's node (/4), is constant initialization as `B* p = &d;` is. /3's and /4's casts are the implicit
   conversion's node and are classified as it is. Both implementations agree; no test reads such a
   variable before its dynamic initialization (`dyncast-contexts.cpp` reads them in `main`). Clang's and
   GCC's constant evaluations accept the undefined casts of [class.cdtor]/6 and [class.base.init]/18 in
@@ -4820,6 +4855,31 @@ and the `define` event's bases in `formal/Cxx/Sema/Lookup.lean`; `Sub` and the r
   (undefined in their binaries, defined here); no program of `tests/run` or probe does (the snapshot of both tools is
   unchanged on every program but the two this step lifts), and tests must not. `Formal/ParamExt.lean`:
   `paramAtEnd_old`, `paramAtEnd_no_ref`, `paramAtEnd_not_class`.
+- **[D]** (S46) The policy's second choice of [expr.call]/7, `ParamEnd.atExit` (`--param-end exit` of both tools):
+  every parameter is destroyed when its function exits (`paramAtEnd` false for every type, recorded per parameter as
+  before; the machine follows the record), in the reverse order of the parameters' construction, each just before the
+  temporaries its reference members bind (S45's `State.ownedBy`, `endParams`); for an inherited constructor when the
+  initialization by it ends (`inheritInto`). Either choice is an execution the draft allows. `run.py` checks a
+  program's outcome under it against its line `// expect param-end exit:` (and `// expect param-end exit rtl:`), and
+  `agreement.sh` compares both tools under it on `param-end-*.cpp`, `temp-extend-aggregate-parameter*.cpp` and every
+  program with that line. Bug found and fixed in both machines: `endParams` ended a parameter's lifetime without its
+  destructor, which the default choice never reached (a parameter destroyed when its function exits had a trivial
+  destructor): `g(f(P{3}))` never destroyed `P` under the new choice (`param-end-dtor.cpp`). `Formal/ParamExt.lean`:
+  `paramAtEnd_atExit`, `paramAtEnd_default`, and S45's three restated for `itanium`.
+- **[I]** (S46) [expr.call]/7's "when the function ... exits ([stmt.return], [except.ctor], ...)" and [except.ctor]/2's
+  order on an exit by an exception: "The objects are destroyed in the reverse order of the completion of their
+  construction", so a temporary of a later argument (under `--order ltr`) is destroyed before an earlier parameter,
+  whichever choice. A parameter whose lifetime ends when its function exits records where among the full-expression's
+  temporaries its initialization completed (`State.paramPos`, C++ `paramPos`), and an exception that ends the call (the
+  body, or the initialization of a later parameter, which the function never entered) gives it, with the temporaries
+  it owns, back to the full-expression there (`unwindParams`, C++ `unwindParam`), whose cleanup destroys every object in
+  /2's order; before S46 the machine destroyed such a parameter first, which under the new choice gave `352` for `532`
+  (`param-end-exception-later-parameter.cpp`, `param-end-exception-body.cpp`,
+  `param-end-exception-reference-member.cpp`: the same outcome under either choice). Under `itanium` such parameters
+  have trivial destructors and own no temporaries, so only the ends of their lifetimes move (no program observes it:
+  the snapshot is unchanged). Candidate Core issue: for a parameter destroyed when its function exits via an exception,
+  /2 orders it after a temporary created after it in the caller's full-expression, which "when the function exits"
+  does not.
 - **[I]** (S45) [class.temporary]/11: the temporary a parameter's reference member binds is destroyed just after the
   parameter, the end of its lifetime the reference's, so before a temporary created after it within the parameter's
   initialization (`f(T2{M{1}, X{2}.v})` destroys the parameter, the `M`, then the `X`): /11's first sentence orders the
@@ -5107,9 +5167,10 @@ Exceptions (S23; MODEL 9.1 for the machine):
   and converts (`vb-convert-void-ok.cpp`, with `const D*` and from D's constructor and destructor). Nothing
   of [conv.ptr]/3 remains undetected.
 - **[I]** [conv.ptr]/3 defines the result for a pointer to an object of the derived class: the machine
-  stops at a limit for a pointer past the end of an object, and reports undefined behavior, as the
-  draft defines no result ([defns.undefined]), for a pointer to an object of another type, which only
-  a cast from `void*` can produce.
+  reports undefined behavior, as the draft defines no result ([defns.undefined]), for a pointer to an
+  object of another type, which only a cast from `void*` can produce, and since S46 for a pointer past
+  the end of an object (`ub-base-past-end.cpp`; before, a limit: "not modelled"), as constant evaluation
+  does ([expr.const.core]/2, `NotConstant.upcast`, MODEL 9.2; Clang's constant evaluator rejects it too).
 - **[D]** [expr.cond]/4 (S4, `condConv`): where the second and third operands have different types,
   one of class type (a class prvalue's type includes its qualification), an implicit conversion
   sequence is attempted from each to a type related to the other: to an lvalue reference to `T2`
@@ -5533,9 +5594,8 @@ Interim simplifications, each to be replaced as the build order advances:
   modelled for variables, and since S45 for by-value parameters and the exception object (the [D]s of S44 and S45
   above), and so is a static_cast to a reference to a derived class of a temporary expression (`TExpr.downcastRef`).
   What still stops: parenthesized aggregate initialization, whose exception in /6 makes the temporary the
-  full-expression's (`later-temp-extend-aggregate-paren.cpp`, stopped as before); and the constant evaluation of the
-  reference downcast (`constPath` has no case for it, as it had none for `*` of a pointer's downcast;
-  `later-temp-extend-downcast-constexpr.cpp`).
+  full-expression's (`later-temp-extend-aggregate-paren.cpp`, stopped as before). The constant evaluation of the
+  reference downcast, which stopped too, is S46's (`temp-extend-downcast-constexpr.cpp`; MODEL 9.2).
 - **[I]** Memory is one cell per scalar, not bits (section 9.1), a bit-field
   included. Nothing in the subset can observe the difference, since it has no way
   to reinterpret storage.
@@ -5591,7 +5651,8 @@ Interim simplifications, each to be replaced as the build order advances:
   - when each parameter is destroyed ([expr.call]/7, implementation-defined): a policy entry,
     as the Itanium C++ ABI does (a parameter of a class with a destructor that is not trivial, or
     since S45 with a reference member, at the end of the full-expression, the others when the
-    function exits), recorded per parameter;
+    function exits), or since S46 every parameter when its function exits (`--param-end exit`),
+    recorded per parameter;
   - the return with operand 0 at the end of `main` ([basic.start.main]/5), now a statement of its
     body instead of a case the machine made for a function named `main`.
 - **[D]** The machine's objects are its allocations, and a variable (section 3) is not its object
@@ -5944,17 +6005,37 @@ Interim simplifications, each to be replaced as the build order advances:
   there, `h` a non-static member function of `B`, is ill-formed: "the object expression ... does not
   convert to the base class that declares it" (GCC agrees; Clang accepts `&d` converted there,
   catalogue `base-conversion-incomplete-class`, and rejects the others).
-- **[I]** Found in S21, not yet fixed: a variable with static storage duration initialized by a
+- **[D]** Found in S21, fixed in S46: a variable with static storage duration initialized by a
   pointer converted to a base class, `B* S::p = &S::s;`, is an address constant and so
-  constant-initialized ([basic.start.static]/2, [expr.const.core]); both implementations recognize
-  only addresses without a conversion (`constInit`, `constAddr`), so they initialize it dynamically,
-  and a variable initialized before it that reads it reads a null pointer, where Clang and GCC read the
-  address. No test depends on it; the fix must keep a conversion to a virtual base class, whose result
-  depends on the object ([conv.ptr]/3), out of constant initialization. **[I]** (S22) The same gap holds
-  for a `dynamic_cast` in such an initializer: `B* p = dynamic_cast<B*>(&d);` is that conversion's node
-  ([expr.dynamic.cast]/4), and `void* v = dynamic_cast<void*>(&d);` or a downcast of `&d` is a run-time
-  cast (`TExpr.dynCast`), which `constInit` does not recognize, so all are initialized dynamically, though
-  the draft makes them constant expressions (the `dynamic_cast` entries above).
+  constant-initialized ([basic.start.static]/2, [expr.const.core]); until S46 both implementations recognized
+  only addresses without a conversion (`constInit`, `constAddr`), so they initialized it dynamically,
+  and a variable initialized before it that read it read a null pointer, where Clang and GCC read the
+  address. Constant evaluation now converts (MODEL 9.2's [D] of S46, `constPtr` of `.upcast`, `.downcast`,
+  `.downcastRef`, `constPath` of `.base` through a virtual base class), and `constInit` accepts what it finds through
+  `constPtr`, never by recognizing the node, so undefined conversions stay out
+  (`constexpr-pointer-base-order*.cpp`). The conversion to a virtual base class, whose result depends on the most
+  derived object ([conv.ptr]/3), is constant too: constant evaluation knows that object ([I] of MODEL 9.2, from
+  [expr.const.core]/2, /9; Clang and GCC initialize `A* p = &d;` statically). **[I]** (S22) The gap still holds
+  for a run-time `dynamic_cast` in such an initializer: `void* v = dynamic_cast<void*>(&d);` or a downcast of `&d` is
+  `TExpr.dynCast`, which `constInit` does not recognize, so it is initialized dynamically, though the draft makes it a
+  constant expression (the `dynamic_cast` entries above); `B* p = dynamic_cast<B*>(&d);`
+  ([expr.dynamic.cast]/4, the implicit conversion's node) is constant since S46.
+- **[D]** (S46) The machine performs the constant initializations at the program's start as the constant expressions
+  they are (`State.constPhase`, C++ `constPhase`): [expr.const.core]/9 treats every object whose lifetime did not begin
+  within the evaluation as "a specific instance of that object ... whose lifetime and that of all subobjects ...
+  includes the entire constant evaluation", so the checks of the construction states and of the records of the dynamic
+  type ([class.cdtor]/1, /3, [conv.ptr]/3, [basic.life]/7, /8: `checkStarted`, `checkDerivedBases`, `checkVirtual`) are
+  not made there; semantic analysis classifies an initialization as constant only where constant evaluation meets no
+  undefined operation. Bug of S19 found and fixed: `const B& r = d;` and `int* q = &d.m;` at namespace scope, for a `d`
+  whose constructor is user-provided, were constant-initialized (`constPath` through members and non-virtual bases)
+  but the machine evaluated them with the run-time checks before `d`'s constructor began and called the program
+  undefined ("a base class of an object referred to before its constructor begins [class.cdtor]/1"); Clang and GCC
+  run it (`constexpr-pointer-base-order-reference.cpp`). **[I]** (S46) [class.cdtor]/1's first example says
+  `A* pa = &bobj;`, `int* p1 = &bobj.a;` and `int* p2 = &bobj.y.i;` before `bobj`'s construction have undefined
+  behavior; by [basic.start.static]/2 with [expr.const.core]/9 they are constant initialization, so nothing refers to
+  `bobj` before its constructor begins, and both tools run them as Clang and GCC do
+  (`cstate-cdtor1-example-constant.cpp`; the example's comments describe dynamic initialization, candidate Core issue).
+  The forms of the example by functions, dynamically initialized, stay undefined (`ub-cstate-cdtor1-example-*.cpp`).
 - **[I]** The two other constructs listed here as not in the reference yet until S13, a pointer to a
   member of an anonymous union member and a mem-initializer naming one, run since S13 (the anonymous
   union entries above).

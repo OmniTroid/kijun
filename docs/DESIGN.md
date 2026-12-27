@@ -367,9 +367,11 @@ are unsupported.
 It starts as `formal/Cxx/Policy.lean`, mirrored by `src/policy.h`, beside the target's properties
 (`formal/Cxx/Target.lean`). Its entries so far: the order of the evaluations the draft leaves
 unsequenced or indeterminately sequenced, left to right or right to left (`--order ltr|rtl` of
-both tools); when a parameter is destroyed ([expr.call]/7), as the Itanium C++ ABI does (since S45 a parameter of a
-class with a reference member at the end of the full-expression too, as Clang and GCC destroy the temporary it binds;
-MODEL 14); and whether
+both tools); when a parameter is destroyed ([expr.call]/7, implementation-defined; `--param-end itanium|exit` of both
+tools since S46): `itanium`, the default, as the Itanium C++ ABI does (since S45 a parameter of a class with a reference
+member at the end of the full-expression too, as Clang and GCC destroy the temporary it binds; MODEL 14), or `exit`,
+every parameter when its function exits, the temporaries its reference members bind just after it, and on an exit by
+an exception with the full-expression's objects in [except.ctor]/2's order (MODEL 14); and whether
 an implicitly-defined assignment operator assigns a virtual base class subobject more than once
 ([class.copy.assign]/12, unspecified; `--vbase-assign each|once` of both tools): `each`, the default and
 what Clang and GCC do, each implicit assignment of a direct base class that has it, or `once`, by the
@@ -872,8 +874,12 @@ Where the work actually stands, and what was deliberately done out of order:
   (`TExpr.downcastRef`), no event, read or schema field new (S44), and the same for a by-value parameter and the
   exception object, which own those temporaries (destroyed just after the parameter, by the policy at the end of the
   full-expression for a class with a reference member, and just after the exception object at its last point of
-  potential destruction), their IDs numbered at the end of translation, no event, read or schema field new (S45), and so
-  is overloading of functions, member functions,
+  potential destruction), their IDs numbered at the end of translation, no event, read or schema field new (S45), and the
+  constant evaluation of conversions between pointers to base and derived classes (`B* p = &d;`, through a virtual base
+  class too, the downcasts and the reference downcast of a temporary; constant initialization of the variables they
+  initialize, which the machine performs without the run-time checks of construction states, [expr.const.core]/9), with
+  the policy's second choice of [expr.call]/7, every parameter destroyed when its function exits, no event, read or
+  schema field new (S46), and so is overloading of functions, member functions,
   constructors and assignment operators (S3, S4); templates are not.
 - Step 1 is built for what the subset uses (S6):
   - the schema generator, with one schema, the event log and the tables of entities

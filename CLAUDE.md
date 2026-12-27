@@ -129,7 +129,9 @@ DESIGN.md, build order).
   below); and casts to reference types that bind a temporary, and lifetime extension by every form of
   [class.temporary]/6 (S43, below); and reference members of aggregates bound to temporaries, and the reference
   downcast of a temporary (S44, below); and the owners of those temporaries that by-value parameters and the exception
-  object bind, with the policy entry of [expr.call]/7 for parameters with reference members (S45, below).
+  object bind, with the policy entry of [expr.call]/7 for parameters with reference members (S45, below); and the
+  constant evaluation of conversions between pointers to base and derived classes, with the policy's second choice of
+  when a parameter is destroyed (S46, below).
   `tests/run/run.py` checks each
   program's result against its expectation and against binaries built by the
   compilers.
@@ -1077,15 +1079,56 @@ DESIGN.md, build order).
   `numberExt_call`, `numberExt_throw`) proves the cheap properties; `Formal/RefTemp.lean`'s `extendRoots_old` restated
   for the declarations' walk. Catalogue: `exception-object-reference-member-temporary` (Clang and GCC destroy the
   temporary before the handler, 5 probes), `parameter-reference-member-temporary-order` (Clang and GCC, 2 probes).
-- Next: what S45 leaves: the env-independence of the owner's walk as a proof (that `bindsTemp` and `ownedExtends`'s
-  walk find the same temporaries whatever `Env.extendsInTree`; `extendRoots_isFound` is its first part), a policy that
-  destroys a parameter with a reference member when its function exits (the machine has the path, untested by the
-  suite), and [class.temporary]/3's copies of trivially copyable parameters if a policy entry needs them; then the
-  constant evaluation of the reference downcast (`later-temp-extend-downcast-constexpr.cpp`, with `B* p = &d;`'s
-  constant initialization below), and the other forms [dcl.ambig.res]/1 makes expressions after a declarator's `(`
-  (`Q q(M(1));`); then class
+- Constant conversions between pointers to base and derived classes, and S45's leftovers (S46, MODEL.md 9.2 and 14,
+  DESIGN.md component 1 and step 5). Constant evaluation converts ([conv.ptr]/3, [expr.static.cast]/10, /2): `constPtr` of
+  `TExpr.upcast` (`Consts.upcast`, `upcastPath`: each base-specifier appended, through a virtual base class to its
+  subobject in the most derived object, `Layouts.canon`, as the machine's `stepTo`), of `TExpr.downcast` and
+  `TExpr.downcastRef` (`Consts.downcast`: the path ends with the base-specifiers and drops them), and `constPath` of
+  `TExpr.base` through a virtual base class (before, none); the null pointer value to the null pointer value; a pointer
+  past the end or to an object of another class, and a downcast of a pointer to no such base class subobject, undefined
+  (`NotConstant.upcast`, `.downcast`, messages naming the rules). [I] A conversion to a virtual base class is a core
+  constant expression ([expr.const.core]/2 lists none, /9 keeps the object within its lifetime; the most derived object
+  is known). `constInit` is unchanged and accepts what `constPtr` finds, so `B* p = &d;`, `const B& r = d;`, `B* S::p =
+  &S::s;` (S21's [I]), `B* q = static_cast<B*>(&d) + 0;`, `A* p = &d;` for a virtual base, `int* q = &d.a;` through one
+  and downcasts of static objects' addresses are constant initialization, and constexpr pointers and usable references
+  of these forms are usable in constant expressions; `dynamic_cast` stays outside (`later-dyncast-constexpr.cpp`).
+  The machine performs the constant initializations without the run-time checks of construction states and records of
+  the dynamic type (`State.constPhase`, C++ `constPhase`; [expr.const.core]/9's "specific instance"). [I] [class.cdtor]/1's
+  first example (`A* pa = &bobj;` before `bobj`'s construction) is constant initialization, not undefined (candidate
+  Core issue). A pointer past the end of an object converted to a base class is undefined in the machine too (before, a
+  limit; `ub-base-past-end.cpp`). The policy's second choice of [expr.call]/7, `ParamEnd.atExit` (`--param-end
+  itanium|exit` of both tools): every parameter destroyed when its function exits (`paramAtEnd` false), the temporaries
+  its reference members bind just after it; `run.py` checks `// expect param-end exit:` (and `... rtl:`) lines against
+  the reference, `agreement.sh` compares both tools under it on `param-end-*.cpp`, `temp-extend-aggregate-parameter*.cpp`
+  and the programs with that line. [I] An exception that ends a call gives each parameter destroyed when its function
+  exits back to the full-expression where its initialization completed (`State.paramPos`, `unwindParams`), so stack
+  unwinding destroys every object in the reverse order of the completion of their construction ([except.ctor]/2;
+  candidate Core issue against "when the function exits"). Bugs of earlier steps found and fixed, in both tools: `const
+  B& r = d;` and `int* q = &d.m;` at namespace scope for a `d` with a user-provided constructor were called undefined
+  ([class.cdtor]/1, the machine checking the constant initialization's construction states, since S19); `B* p = &d;`,
+  `B* S::p = &S::s;` and the other forms above were dynamic initialization (S21's [I]); `endParams` ended a parameter's
+  lifetime without its destructor and destroyed a parameter before a later argument's temporary on an exception (both
+  unreachable under the default choice). Every earlier outcome, message and log is unchanged but those of
+  `later-temp-extend-downcast-constexpr.cpp` (now `temp-extend-downcast-constexpr.cpp`, running) and
+  `limit-base-past-end.cpp` (now `ub-base-past-end.cpp`); no event, read or schema field. `Formal/ParamExt.lean`: the
+  owner's walk does not depend on `Env.extendsInTree` (`unmark`, `Env.sameBut`, `extendRoots_mark`, `extendMark`,
+  `extendObject_mark`, `ownedExtends_temps`, `bindsTemp_owned`, `ownedExtends_old`, `paramValue_old`: every argument
+  conversion accepted before S45 elaborates to the same tree), `paramAtEnd_atExit`, `paramAtEnd_default`, S45's three
+  restated for `itanium`; `Formal/BaseConst.lean` (`upcast_null`, `downcast_null`, `constPtr_upcast`, `constPtr_downcast`,
+  `constPtr_downcastRef`, `upcastPath_nil`, `upcastPath_step`, `upcastPath_noVirtual`, `upcast_target`,
+  `upcast_past_end`, `upcast_other_type`, `downcast_not_suffix`, `ptrTo_single`, `downcast_upcast`). Catalogue:
+  `constexpr-virtual-base-conversion-through-subobject`, `constexpr-downcast-wrong-object`,
+  `constexpr-base-conversion-past-the-end` (GCC), `constexpr-dynamic-cast-pointer-static-object` (Clang; candidate Core
+  issue), probe 3 of `constexpr-pointer-base-subobject-order`, probe 5 of `constexpr-reference-class-temporary`.
+- Next: what S46 leaves: a proof that `constInit` accepts everything it accepted before (monotone; the snapshot shows it,
+  no proof), [class.temporary]/3's copies of trivially copyable parameters if a policy entry needs them, and a folded
+  block static's pointer into a virtual base class subobject (`Env.litOfVal`'s `glvAt` cannot name one; it stops);
+  then the other forms [dcl.ambig.res]/1 makes expressions after a declarator's `(` (`Q q(M(1));`); then class
   temporaries within constant expressions (`later-cast-ref-temp-class-constant.cpp`, S41's `static_assert(S{3}.v ==
-  3)`); the C-style casts of CWG 2878 if it is resolved; then a const_cast of a bit-field if the draft settles it;
+  3)`); then `dynamic_cast` in constant initializers (`later-dyncast-constexpr.cpp`; `void* v =
+  dynamic_cast<void*>(&d);` is dynamic today), with [expr.const.core]/2's constexpr-unknown dynamic types and the
+  catalogue's candidate Core issue; the C-style casts of CWG 2878 if it is resolved; then a const_cast of a bit-field if
+  the draft settles it;
   `constexpr`/`inline` on an anonymous union if the draft settles it; constexpr functions and constructors, with the
   constant evaluation of calls, which lifts the [I]s of MODEL 14 that rest on there being none, and with them the
   static_assert-message that is an expression (`later-static-assert-message-expression.cpp`) and the [I]s of S41's
@@ -1111,8 +1154,7 @@ DESIGN.md, build order).
   similar but not identical member types, class names in `Ty.describe`); [class.cdtor]/2's unspecified values
   (the provenance of glvalues obtained from `this`); block variables of reference type with static storage
   duration, and a block variable with static storage duration first initialized during the destruction of
-  static objects; the constant initialization of a pointer converted to a base class (`B* p = &d;` and the
-  `dynamic_cast`s of S22, dynamic in both implementations today, [basic.start.static]/2); S24's small follow-ups
+  static objects; S24's small follow-ups
   (a redeclaration by a qualified name that is not a definition, default arguments in block-scope function
   declarations, `extern` declarations, with `extern` on anonymous unions and the linkage of variables'
   redeclarations, [dcl.stc]/6's variable lines, the C++ ill-formed messages that still differ from the
