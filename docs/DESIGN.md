@@ -667,7 +667,11 @@ any header, the same in every dialect:
   and reversed candidates (component 5).
 - **Policy entries of the hooks** (component 1, S34): one object per type (so `operator==` is identity);
   `name()` the Itanium C++ ABI's mangled name of the type, as Clang and GCC give it
-  (`formal/Cxx/Sema/Mangle.lean`, `src/lang/mangle.h`; a form not checked against both stops, MODEL.md 14);
+  (`formal/Cxx/Sema/Mangle.lean`, `src/lang/mangle.h`; a form not checked against both, or on which they
+  differ, stops, MODEL.md 14), since S37 with the <local-name> of local classes and enumerations (the
+  function's encoding from its key: qualifiers, `aS`, `L` for `static`, no parameter types for `main` and C
+  language linkage) and the <unnamed-type-name> `Ut [<n>] _` of unnamed member classes and enumerations,
+  anonymous unions counted as both compilers count them;
   `before` the byte-by-byte collation of the names (libstdc++'s for types with external linkage);
   `hash_code` FNV-1a of the name; the dynamic type of the objects `std::type_info` itself ([expr.typeid]/1
   allows a derived class; Itanium's are `__cxxabiv1` classes); the objects never destroyed (unspecified,
@@ -820,7 +824,13 @@ Where the work actually stands, and what was deliberately done out of order:
   their union, their members bound in the namespace or block scope by the events of the block form, initialized
   with the other globals or at the first pass through the declaration, and `static` at namespace scope: variables
   and functions with internal linkage, the linkage of a function its first declaration's ([dcl.stc]/6), a `static`
-  function given no C language linkage ([dcl.link]/5), no event, read or schema field new (S36), and so
+  function given no C language linkage ([dcl.link]/5), no event, read or schema field new (S36), and the
+  names of the `type_info` objects of local classes and enumerations, the Itanium <local-name> with the
+  encoding of the function semantic analysis records for each local entity (by its `FunId`, from the function
+  whose body it analyzes), and of unnamed member classes and enumerations, `Ut_` numbered by the class's
+  events in the log, every form on which Clang and GCC differ a stop that names it (the discriminator,
+  constructors and destructors, functions of unnamed namespaces, unnamed types without external linkage), no
+  event, read or schema field new (S37), and so
   is overloading of functions, member functions,
   constructors and assignment operators (S3, S4); templates are not.
 - Step 1 is built for what the subset uses (S6):

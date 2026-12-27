@@ -627,6 +627,19 @@ never change, so that an ID stays valid as the table grows, and that no two entr
 Both tables are printed after the event log (`events` mode), and both implementations must print the
 same (`tests/run/events.sh`).
 
+**[I]** (S37) The function of a local class or enumeration ([class.local]/1) is not part of its key, whose
+`named(scope, name)` gives the block scope, and the log does not say which function a block scope belongs to
+(a `scope` event has no parent). Semantic analysis records it where it analyzes the declaration: each class
+or enumeration a statement of a function body declares (a class-specifier, `class-key identifier ;`, an
+enum-specifier, unnamed ones included) and each block variable with static storage duration, with its
+name, by `ClassId`, `EnumId` or the variable's event, together with the `FunId` of the function whose body
+analysis is in (`Env.fnHere`, set for the bodies of functions and member functions, so for a member
+function of a local class it is that member function), in the order of the declarations (`Env.locals`,
+`LocalEnt`; C++ `Sema::locals`, `fnHere`). A nested class of a local class is local through its key's
+`member` chain. Nothing outside a function body is recorded (`addLocal_none`). The table answers which
+function's encoding begins a local entity's <local-name> and how many local entities of one name a function
+has (MODEL 14, the names of `type_info` objects); nothing else reads it, and no event, read or key changed.
+
 **[I]** Named namespaces are entities with IDs too (S24): the entries of the table of the schema's
 `NsKey` node, `Namespaces`, an equality-keyed table indexed by `NsId` (`schema/events.schema`), which
 the parser keeps with the log in its lookup state, as it keeps the tables of classes and
@@ -3986,13 +3999,80 @@ and the `define` event's bases in `formal/Cxx/Sema/Lookup.lean`; `Sub` and the r
   const-qualified types in pointers to members and nested names; the substitutions in parameter lists, of
   function types with parameters, were probed too, though no type-id of the subset names one yet). Proved:
   distinct fundamental types have distinct names (`mangle_basic_injective`). Not in the reference yet,
-  never a wrong name (the program stops at the end when it has a `type_info` object of such a type): a
-  local class or enumeration (<local-name>: Clang and GCC agree when the function's local classes of that
-  name are one, and differ on discriminators, `Z3twovE1A` against `Z3twovE1A_0`, and in constructors and
-  destructors, `C1`/`C4`), an unnamed class or enumeration (Clang's `$_0` against GCC's `._anon_` at
-  namespace scope; a typedef name for linkage purposes, [dcl.typedef]/4, is not modelled), an array of
-  unknown bound (`later-typeid-local-class.cpp`, `-unnamed-class`). The mangler already has <local-name>
-  for the first case (`Mangle.encoding`), which needs the function a local class is declared in.
+  never a wrong name (the program stops at the end when it has a `type_info` object of such a type): the
+  forms listed below on which Clang and GCC differ, and an array of unknown bound.
+- **[I]** (S37) The names of local classes and enumerations ([class.local]/1: a class whose declaration
+  inhabits a block scope, or a nested class of a local class) are the Itanium <local-name> (5.1.7, "Scope
+  Encoding"; the section numbers are those of the ABI's current text): `Z <function encoding> E <entity
+  name> [<discriminator>]`, "the name of a declared local entity ... mangled with the rules for <name> as if
+  the function were the global scope", and an enclosing function "itself local to another function" is
+  "itself a <local-name>, perhaps recursively". The function is the one whose body declares the class or
+  enumeration, recorded by semantic analysis (section 3, `Env.locals`); its <encoding> (5.1.2) comes from
+  its key in the table of functions (`Env.mangleCtx`'s `fn`, `Mangle.encoding`). Probed with Clang 21 and
+  GCC 16 on x86-64 Linux (`typeid(T).name()`, every form below), they agree on, and the reference gives:
+  - the function's name: an <unscoped-name> in the global namespace, a <nested-name> through named, nested
+    and inline namespaces (`ZN1N1M1hEvE1A`), and for a member function `N [K] [R|O] <prefix> <name> E` with
+    its cv- and ref-qualifiers (`ZNKR1S2clEvE1A`), static ones and those defined outside the class included
+    (`ZN1S1sEiE1A`), of a nested class, of a class of an unnamed namespace (`ZN12_GLOBAL__N_11Y1gEvE1A`),
+    and `operator=` as its <operator-name> `aS` (5.1.3: `ZN1SaSERKS_E1A`);
+  - `L` before the unqualified name of a function declared `static` in a namespace with external linkage
+    (`ZL2stvE1A`, `ZN1NL1sEvE1A`); the ABI's text has no `L`, which is both compilers' convention;
+  - the parameter types of the key's parameter-type-list ([dcl.fct]/5: adjusted, top-level cv-qualifiers
+    dropped; `Z2f1iPcRKii1S1EMS2_i1FPKcE1A`), `v` for none, and none at all for `main` (`Z4mainE1A`) and for a
+    function with C language linkage, whose encoding is its name alone, without its namespace either
+    (`Z2ecE1A` for `N::ec(int)`; 5.1.2: "Entities with C linkage ... are not mangled");
+  - the substitutions (5.1.10): the candidates of the encoding (its parameter types) come before the local
+    entity's, and a later part of the type substitutes them (`MZ2f21SPS_RS_PKS_E1AS0_`); a second <local-name>
+    of one function in one type substitutes its parameter types (`MZ1f1SPS_E1AZ1fS_S0_ENS1_1BE`);
+  - a nested class or member enumeration of a local class as a nested name within the <local-name>
+    (`Z4nestvEN1A1BE`), and a local class of a member function of a local class with that function's
+    <local-name> as its encoding (`ZZ2lmP1SEN1A1gEPS1_E1B`, `ZZ2lmP1SENKR1A1cEvE1B`);
+  - local classes in nested blocks, `for`, `if` and `switch` statements and handlers, named as those of the
+    outermost block;
+  - no discriminator when the function's body declares no other local class, enumeration or block variable
+    with static storage duration of the name: a class or enumeration of another name, an enumerator, a type
+    alias, a variable with automatic storage duration, a parameter, a block-scope function declaration, a
+    member of a static anonymous union, a member class of another local class and the local classes of
+    another function, of an overload or of a member function of a local class do not count.
+  Not in the reference yet, each with its message (`later-typeid-*.cpp`): **the discriminator**, whenever the
+  function declares two local entities of the name (`Env.localsNamed`; proved, `localsNamed_two`,
+  `mangleCtx_cls_local_dup`): 5.1.7 numbers "Entities with the same 'top-level' name ... in lexical order"
+  and 5.1.9 says "all local entities are to be numbered, even if ... no mangled name is actually required for
+  some of them", static local variables included; GCC numbers the classes and enumerations of the name in
+  lexical order and does not count variables (`Z1fvE1A` for a class after `static int A;`, Clang
+  `Z1fvE1A_0`), Clang numbers the entities in the order it mangles them, so an unused earlier class does not
+  count (`{ struct A {}; } { struct A {}; ... }`: Clang `Z1fvE1A`, GCC `Z1fvE1A_0`; eleven such classes, the
+  last three used: Clang `A`, `A_0`, `A_1`, GCC `A_9`, `A__10_`, `A__11_`); the two agree where every entity
+  of the name is mangled in lexical order, which semantic analysis cannot know, so every such case stops,
+  with the encoding of a member function of a second local class of a name (`ZZ1fvEN1A1gE_0vE1B`) and a
+  program with a polymorphic `typeid` whose local polymorphic classes repeat a name; **a constructor or a
+  destructor** whose body declares the entity (Clang `ZN1SC1EvE1A`, GCC `ZN1SC4EvE1A`; `D1`/`D4`), a local
+  class's own included; **a function of an unnamed namespace** (GCC puts `L` before its name,
+  `ZN12_GLOBAL__N_1L1fEvE1A`, Clang not, also when it is declared `static`); **a function with internal
+  linkage declared in a linkage-specification** (`extern "C" { static void f() ... }`: [dcl.link]/5 gives it
+  no language linkage, Clang `ZL1fvE1A`; GCC gives it C language linkage, `Z1fE1A`, catalogue
+  `c-linkage-internal-static`; `FunSig.cSpec`). Both compilers give the same names on arm64 Darwin as far as
+  the ABI goes: the Itanium mangling does not depend on the target here (Darwin's leading `_` is the
+  symbol's, not `name()`'s).
+- **[I]** (S37) The names of unnamed classes, unions and enumerations that are members of a class are
+  `Ut [<n-2>] _` (5.1.5.5: "The number is omitted for the first unnamed type in the class; it is n-2 for the
+  nth unnamed type (in lexical order)"), as a <nested-name> (`N1SUt_E`) and as a prefix (`N1SUt_2InE`), each
+  class its own numbering (a member class's, and an unnamed class's own unnamed members); both compilers
+  count anonymous unions among them, though 5.1.5.5's sentence covers unnamed types "that aren't anonymous
+  union types" (`struct S { struct { } m; enum { e } k; union { int u; }; struct { } n; };` gives `n` the name
+  `N1SUt2_E`), and unnamed ones without a declarator (`enum : long { r1 };`). The number is the count of the
+  class's unnamed members whose first events precede the entity's in the log (`Env.unnamedOf`,
+  `Env.unnamedIndex`: the `classDecl` events of unnamed classes with that `outer`, and the first events of
+  the unnamed enumerations analysis met as members of the class, `EnumInfo.outer`), so it does not depend on
+  the order of analysis; proved: distinct unnamed members of one class get distinct numbers, in the order of
+  their events (`unnamedIndex_lt`, `unnamedIndex_ne`). Not in the reference yet: an unnamed class or
+  enumeration of a namespace (unspecified by the ABI, 5.1.5.5; Clang `3$_0`, GCC `8._anon_3`, and for an
+  enumeration with a first enumerator, [dcl.enum]/12's name for linkage purposes, GCC's `Uej2e0` against
+  Clang's `3$_0`), an unnamed local class or enumeration (Clang `Z1fvE3$_0`, GCC `Z1fvEUt_`), an unnamed
+  member of a local class (Clang `Z1fvEN1A3$_0E`, GCC `Z1fvEN1AUt_E`) and one of a class of an unnamed
+  namespace, or of a namespace within one ([basic.link]/4: internal linkage; Clang `N12_GLOBAL__N_11X3$_0E`,
+  GCC `N12_GLOBAL__N_11XUt_E`: Clang uses `$_<n>` for every unnamed type without external linkage); a
+  typedef name for linkage purposes ([dcl.typedef]/4) is not modelled.
 - **[I]** (S34) `before` collates the names byte by byte (`std::type_info::before` in the header), as
   libstdc++ does for names of types with external linkage; libc++ on arm64 Darwin compares the addresses of
   the names of types with external linkage, so tests show only that it is irreflexive and asymmetric

@@ -117,7 +117,8 @@ DESIGN.md, build order).
   full-expressions of their own (S32, below); and the implementation's `<typeinfo>` with the origin of tokens,
   and `dynamic_cast` to lvalue reference types (S33, below); and `typeid` with the `type_info` objects, and `==`
   and `!=` on them by [over.match.oper]/3 (S34, below); and using-enum-declarations (S35, below); and anonymous
-  unions of namespaces, static ones of blocks and `static` at namespace scope (S36, below).
+  unions of namespaces, static ones of blocks and `static` at namespace scope (S36, below); and the names of
+  the `type_info` objects of local classes and enumerations and of unnamed member classes (S37, below).
   `tests/run/run.py` checks each
   program's result against its expectation and against binaries built by the
   compilers.
@@ -710,26 +711,57 @@ DESIGN.md, build order).
   `storage-class-without-declarator`, `using-declarator-anonymous-union-member` (Clang), `c-linkage-internal-static`
   (GCC; a separate entry, since Clang has `c-linkage-internal` but not this), and
   `union-variant-member-default-constructor` (Clang and GCC, P3074R7's [class.default.ctor]/2).
-- Next: the names of the `type_info` objects of local classes and
-  enumerations (<local-name>, the mangler has it: it needs the function each is declared in; only when the function's
-  local entities of that name are one, discriminators differing between Clang and GCC; not in constructors and
-  destructors) and of unnamed ones in classes (`Ut_`, with typedef names for linkage purposes, [dcl.typedef]/4); then
-  function types with parameters and parenthesized abstract declarators in type-ids; then the remaining items of S23's
-  list: function-try-blocks and noexcept-specifiers, with the noexcept operator and the implicit exception
-  specifications of [except.spec]/7 to /9; the rest of S14's list (delete-expressions, a virtual assignment operator
-  and `operator=` named explicitly, `d.operator=(x)` and `&D::operator=`, pointers to member functions, reusing S18's
-  representation); S18's small gaps (the composite type of member pointers with similar but not
-  identical member types, class names in `Ty.describe`); [class.cdtor]/2's unspecified values (the provenance of
-  glvalues obtained from `this`); block variables of reference type with static storage duration, and a block
-  variable with static storage duration first initialized during the destruction of static objects; the constant
-  initialization of a pointer converted to a base class (`B* p = &d;` and the `dynamic_cast`s of S22, dynamic in both
-  implementations today, [basic.start.static]/2); S24's small follow-ups (a redeclaration by a qualified name that is
-  not a definition, default arguments in block-scope function declarations, `extern` declarations, with `extern` on
-  anonymous unions and the linkage of variables' redeclarations, [dcl.stc]/6's variable lines, the C++
-  ill-formed messages that still differ from the reference's, among them the access messages of member names); `static`
-  after a type name in a decl-specifier-seq (S36's [I]); the
-  using-enum-declarators S35 leaves out (a simple-template-id and a splice-type-specifier, with templates and
-  reflection; an opaque-enum-declaration's enumeration); [class.member.lookup]/6 for unqualified names in a
-  class being defined (only the lookups semantic analysis makes are compared today; S31's `struct S { struct x {};
-  x a; int x; };` among them); the source manager's file names in messages; only after those, the performance of the
-  states' lookups (each allocation's list is scanned) and of the log's reads.
+- The names of the `type_info` objects of local classes and enumerations and of unnamed member classes (S37,
+  MODEL.md 3 and 14, DESIGN.md component 12): semantic analysis records, for each class or enumeration a
+  statement of a function body declares and each block variable with static storage duration, the function
+  whose body it is analyzing (`Env.fnHere`, `Env.locals`, `LocalEnt`, `Env.addLocal`; C++ `fnHere`, `locals`,
+  `addLocal`), by `FunId`, so `Env.mangleCtx` (C++ `MangleCtx`) gives a local entity the parent
+  `Mangle.Parent.fn f` and `Ctx.fn` the function's `FunEnc` from its key in the table of functions: its name
+  (`operator=` the <operator-name> `aS`, `Mangle.funName`), namespace or class, parameter-type-list, `main`
+  and C language linkage without parameter types (a C function without its namespace too), a member
+  function's qualifiers, and `L` for a function declared `static` in a namespace with external linkage
+  (`FunEnc.internal`); a member function of a local class has a <local-name> itself (`Mangle.encoding`,
+  recursively). Unnamed member classes and enumerations are `Ut [<n>] _` (`Mangle.utName`, `unq`,
+  `Ent.unnamed`), numbered by their class's events in the log (`Env.unnamedOf`, `Env.unnamedIndex`: the
+  `classDecl`s with that `outer`, anonymous unions counted as Clang and GCC count them, and the first events of
+  the unnamed enumerations analysis met as members, `EnumInfo.outer`). Every form was probed with Clang 21 and
+  GCC 16 (MODEL.md 14 quotes them); those on which they differ stop with a message that names the case: a
+  local entity whose function declares another local class, enumeration or static block variable of its name
+  (the discriminator: Clang numbers in the order it mangles, counting static variables, GCC in lexical order,
+  not counting them; `Env.localsNamed`), a constructor's or destructor's (`C1`/`C4`, `D1`/`D4`), a function of
+  an unnamed namespace's (GCC's `L`), a static function's declared in a linkage-specification
+  (`FunSig.cSpec`; GCC's C language linkage), an unnamed class or enumeration of a namespace, of a block, of
+  a local class or of a class of an unnamed namespace (Clang's `$_<n>`). The stop's message no longer says
+  "not checked against Clang and GCC" except for an array of unknown bound. C++ `ClassFwd` statements now
+  carry their class. No new event, read or schema field: every log is unchanged, and so are the outcomes and
+  messages of every program but the two that stopped on these names (`later-typeid-local-class.cpp`, now
+  `typeid-local-class.cpp`; `later-typeid-unnamed-class.cpp`, its message narrower). No bug of earlier steps
+  was found; during development the unnamed members of a class of an unnamed namespace were named as GCC
+  names them until a probe showed Clang's `$_<n>` (now a stop). `Formal/LocalName.lean` (`entName_global`, `entName_ns`, `entName_not_local`,
+  `mangleCtx_cls_global`, `mangleCtx_cls_ns`, `mangleCtx_cls_member` and the `enm` ones, `addLocal_none`,
+  `addLocal_some`, `localsNamed_two`, `mangleCtx_cls_local_dup`, `mangleCtx_enm_local_dup`,
+  `mangleCtx_cls_local`, `unnamedIndex_lt`, `unnamedIndex_ne`, `utName_zero`, `utName_one`, `funName_assign`)
+  proves the cheap properties.
+- Next: typedef names for linkage purposes ([dcl.typedef]/4: `typedef struct { ... } T;` stops; its restrictions
+  on the class and its mangling `1T`), and the forms S37 leaves as stops if a sound rule appears (the
+  discriminator where both compilers number alike, a local class of a constructor or destructor); then
+  function types with parameters and parenthesized abstract declarators in type-ids; then the remaining items
+  of S23's list: function-try-blocks and noexcept-specifiers, with the noexcept operator and the implicit
+  exception specifications of [except.spec]/7 to /9; the rest of S14's list (delete-expressions, a virtual
+  assignment operator and `operator=` named explicitly, `d.operator=(x)` and `&D::operator=`, pointers to
+  member functions, reusing S18's representation); S18's small gaps (the composite type of member pointers
+  with similar but not identical member types, class names in `Ty.describe`); [class.cdtor]/2's unspecified
+  values (the provenance of glvalues obtained from `this`); block variables of reference type with static
+  storage duration, and a block variable with static storage duration first initialized during the
+  destruction of static objects; the constant initialization of a pointer converted to a base class (`B* p =
+  &d;` and the `dynamic_cast`s of S22, dynamic in both implementations today, [basic.start.static]/2); S24's
+  small follow-ups (a redeclaration by a qualified name that is not a definition, default arguments in
+  block-scope function declarations, `extern` declarations, with `extern` on anonymous unions and the linkage
+  of variables' redeclarations, [dcl.stc]/6's variable lines, the C++ ill-formed messages that still differ
+  from the reference's, among them the access messages of member names); `static` after a type name in a
+  decl-specifier-seq (S36's [I]); the using-enum-declarators S35 leaves out (a simple-template-id and a
+  splice-type-specifier, with templates and reflection; an opaque-enum-declaration's enumeration);
+  [class.member.lookup]/6 for unqualified names in a class being defined (only the lookups semantic analysis
+  makes are compared today; S31's `struct S { struct x {}; x a; int x; };` among them); the source manager's
+  file names in messages; only after those, the performance of the states' lookups (each allocation's list
+  is scanned) and of the log's reads.
