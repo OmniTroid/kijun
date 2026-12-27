@@ -764,21 +764,6 @@ def stepsTo (l : Loc) (cls : Lookup.ClassId) (ptr : Bool) : List Nat → M Loc
     | some (.classT b) => stepsTo l' b ptr p
     | _ => pure l'
 
-/-- [I] The value of a bit-field of width `w` and type `ty` that a store gives it
-([expr.assign]/7, [dcl.init.general]/16, implementation-defined when it cannot represent the
-value): the value modulo `2^w`, in the range of a signed or unsigned integer type of width `w`
-with the signedness of the bit-field's type, as Clang and GCC do. -/
-def bitValue (t : Target) (L : Layouts) (ty : Ty) (w : Nat) (v : Int) : Int :=
-  let b := match ty with
-    | .basic b => b
-    | .enumT id => (L.enums.lookup id).getD .int
-    | _ => .int
-  if b == .bool || w == 0 then v
-  else
-    let m : Int := 2 ^ w
-    let r := v.emod m
-    if b.isSigned t && r ≥ m / 2 then r - m else r
-
 /-- Lvalue-to-rvalue conversion of the object at `l`, of type `ty` ([conv.lval]/3). -/
 def readAt (l : Loc) (ty : Ty) : M Val := do
   let a ← liveAlloc l.alloc

@@ -438,7 +438,40 @@ where
 
 /-- Some class of the program has a virtual base class: paths may need `canon`. -/
 def anyVirtual (L : Layouts) : Bool := L.classes.any (!·.vbases.isEmpty)
+
+/-- The width and the type of the bit-field at `path` in an object of type `ty` (through the elements of arrays and
+the subobjects of classes, base class subobjects first, as `cellTypes` counts them), if the path's last step is a
+bit-field member ([class.bit]/1); none otherwise. -/
+def bitFieldAt (L : Layouts) : Ty → List Nat → Option (Nat × Ty)
+  | .array _ et _, _ :: rest => bitFieldAt L et rest
+  | .classT c, [k] => do
+    let cl ← L.cls? c
+    let w ← (cl.widths[k]?).join
+    let mt ← cl.members[k]?
+    some (w, mt)
+  | .classT c, k :: rest => do
+    let cl ← L.cls? c
+    let mt ← cl.members[k]?
+    bitFieldAt L mt rest
+  | _, _ => none
 end Layouts
+
+/-- [I] The value of a bit-field of width `w` and type `ty` that a store gives it
+([expr.assign]/4, [dcl.init.general]/15.9, implementation-defined when it cannot represent the
+value): the value modulo `2^w`, in the range of a signed or unsigned integer type of width `w`
+with the signedness of the bit-field's type, as Clang and GCC do (also in their constant
+evaluators). The machine's stores (`Eval.storeVal`) and constant evaluation's writes
+(`Elab.bitVals`, S49) both apply it. -/
+def bitValue (t : Target) (L : Layouts) (ty : Ty) (w : Nat) (v : Int) : Int :=
+  let b := match ty with
+    | .basic b => b
+    | .enumT id => (L.enums.lookup id).getD .int
+    | _ => .int
+  if b == .bool || w == 0 then v
+  else
+    let m : Int := 2 ^ w
+    let r := v.emod m
+    if b.isSigned t && r ≥ m / 2 then r - m else r
 
 def alignUp (x a : Nat) : Nat := if a == 0 then x else (x + a - 1) / a * a
 

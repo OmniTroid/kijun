@@ -995,7 +995,7 @@ struct Machine {
     if (v.kind == VK::Int && w != 0) {
       // a bit-field holds the value as its width gives it (bitValue in Machine.lean)
       Val b = v;
-      b.i = bitValue(typeAt(a.ty, l.path, l.pathN), w, v.i);
+      b.i = L.bitValue(t, types, typeAt(a.ty, l.path, l.pathN), w, v.i);
       place(a.cellFrom + idx, b);
       return true;
     }
@@ -1005,21 +1005,6 @@ struct Machine {
   // The key of cell `i` of an allocation for [intro.execution]/10: its memory location, the
   // cell standing for a run of adjacent bit-fields of nonzero width ([intro.memory]/3).
   u64 key(u32 alloc, u32 i) const { return (static_cast<u64>(alloc) << 32) | cellLoc[allocs[alloc].cellFrom + i]; }
-  // [I] The value of a bit-field of width `w` and type `ty` that a store gives it ([expr.assign]/7,
-  // [dcl.init.general]/16, implementation-defined when it cannot represent the value): the value
-  // modulo 2^w in the range of an integer type of width `w` with the signedness of the
-  // bit-field's type, as Clang and GCC do. Values are held sign- or zero-extended.
-  u64 bitValue(TypeId ty, u32 w, u64 v) const {
-    Basic b = Basic::Int;
-    if (types[ty].kind == TyKind::Basic) b = types[ty].basic;
-    else if (types[ty].kind == TyKind::Enum)
-      for (u32 i = 0; i < L.enums.n; i++)
-        if (L.enums[i].id == types[ty].enm) b = L.enums[i].underlying;
-    if (b == Basic::Bool || w >= 64) return v;
-    u64 m = (1ull << w) - 1, x = v & m;
-    if (isSignedBasic(t, b) && (x >> (w - 1)) & 1) x |= ~m;
-    return x;
-  }
   // Assignment to the object at `l` through a glvalue of type `ty`.
   bool writeAt(const Loc& l, TypeId ty, const Val& v) {
     if (!live(l.alloc) || !checkAccess(l, ty) || !checkActive(l, false)) return false;

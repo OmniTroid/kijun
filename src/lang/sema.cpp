@@ -251,6 +251,35 @@ TypeId Layouts::typeAt(const Types& types, TypeId ty, const u32* path, u32 n) co
   }
   return ty;
 }
+// [I] The value a store gives a bit-field (bitValue in Types.lean; [expr.assign]/4, [dcl.init.general]/15.9).
+u64 Layouts::bitValue(const Target& t, const Types& types, TypeId ty, u32 w, u64 v) const {
+  Basic b = Basic::Int;
+  if (types[ty].kind == TyKind::Basic) b = types[ty].basic;
+  else if (types[ty].kind == TyKind::Enum)
+    for (u32 i = 0; i < enums.n; i++)
+      if (enums[i].id == types[ty].enm) b = enums[i].underlying;
+  if (b == Basic::Bool || w >= 64) return v;
+  u64 m = (1ull << w) - 1, x = v & m;
+  if (isSignedBasic(t, b) && (x >> (w - 1)) & 1) x |= ~m;
+  return x;
+}
+// The bit-field at `path` ([class.bit]/1; Layouts.bitFieldAt in Types.lean).
+u32 Layouts::bitFieldAt(const Types& types, TypeId ty, const u32* path, u32 n, TypeId& bt) const {
+  for (u32 i = 0; i < n; i++) {
+    const Type& x = types[ty];
+    if (x.kind == TyKind::Array) { ty = x.inner; continue; }
+    if (x.kind != TyKind::Class) return 0;
+    const ClassLayout* c = cls(x.cls);
+    if (!c || path[i] >= c->membersN) return 0;
+    if (i + 1 == n) {
+      u32 w = width(*c, path[i]);
+      if (w) bt = member(*c, path[i]);
+      return w;
+    }
+    ty = member(*c, path[i]);
+  }
+  return 0;
+}
 // Index of the first cell of the subobject at `path`.
 u32 Layouts::cellIndex(const Types& types, TypeId ty, const u32* path, u32 n) const {
   u32 r = 0;

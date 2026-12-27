@@ -1078,6 +1078,16 @@ struct Layouts {
   u64 offsetOf(const Target& t, const Types& types, TypeId ty, const u32* path, u32 n) const;
   TypeId member(const ClassLayout& c, u32 k) const { return memberTys[c.membersFrom + k]; }
   u32 width(const ClassLayout& c, u32 k) const { return memberWidths[c.widthsFrom + k]; }
+  // [I] The value of a bit-field of width `w` and type `ty` that a store gives it ([expr.assign]/4,
+  // [dcl.init.general]/15.9, implementation-defined when it cannot represent the value): the value
+  // modulo 2^w in the range of an integer type of width `w` with the signedness of the bit-field's
+  // type, as Clang and GCC do (also in their constant evaluators). Values are held sign- or
+  // zero-extended. The machine's stores and constant evaluation's writes (S49) both apply it
+  // (bitValue in Types.lean).
+  u64 bitValue(const Target& t, const Types& types, TypeId ty, u32 w, u64 v) const;
+  // The width (nonzero) and type of the bit-field at `path` in an object of type `ty`, if the path's
+  // last step is a bit-field member; 0 otherwise (Layouts.bitFieldAt).
+  u32 bitFieldAt(const Types& types, TypeId ty, const u32* path, u32 n, TypeId& bt) const;
   // Appends, for each cell of an object, its width if it is a bit-field (else 0) and its memory
   // location, counted from `base` (Layouts.cellBits in Types.lean).
   void cellBits(const Types& types, TypeId ty, u32 base, Vec<u32>& w, Vec<u32>& loc) const;
