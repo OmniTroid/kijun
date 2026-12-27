@@ -33,3 +33,4 @@ import Formal.AmbigRes
 import Formal.FoldVirtual
 import Formal.ConstMono
 import Formal.ClassTemp
+import Formal.BitConst

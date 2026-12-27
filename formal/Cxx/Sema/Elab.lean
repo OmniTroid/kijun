@@ -1122,12 +1122,24 @@ inductive LocalWhat where
   | var (ev : Nat)
   deriving DecidableEq, Repr
 
+/-- The object a pointer scalar of a temporary created within a constant evaluation points into, to or past (S49): a
+root (`CRoot`) that is not such a temporary: a variable or a temporary a reference extends, a string literal object, a
+`type_info` object. -/
+inductive CBase where
+  | obj : Obj → Bool → CBase
+  | str : Basic → List Nat → CBase
+  | typeInfo : Ty → CBase
+  deriving DecidableEq, Repr
+
 /-- The value of a scalar of a temporary created within a constant evaluation (`CRoot.temp`, S48): an integer, `bool`,
-enumeration or floating-point value (`CVal.int`) or a pointer to data member value (`CVal.memPtr`); a temporary with a
-scalar of pointer type is not represented (its constant evaluation is not in the reference yet). -/
+enumeration or floating-point value (`CVal.int`), a pointer to data member value (`CVal.memPtr`), or (S49) a pointer
+value whose object is not such a temporary (`CVal.ptr`: `none` the null pointer value, else the root, the path, the
+element, the number of elements and `single` of `CPtr.elem`). A temporary with a pointer into another such temporary is
+not represented (MODEL.md 9.2 [I]; its constant evaluation is not in the reference yet, `NotConstant.tempPtr`). -/
 inductive CScalar where
   | int : Int → CScalar
   | memPtr : Option MemPtrV → CScalar
+  | ptr : Option (CBase × List Nat × Nat × Nat × Bool) → CScalar
   deriving DecidableEq, Repr
 
 /-- The object an address constant designates, points into or points past (MODEL.md 9.2): a variable or a
@@ -1155,6 +1167,19 @@ def CRoot.static : CRoot → Bool
   | .obj _ g => g
   | .temp .. => false
   | _ => true
+
+/-- The root of a pointer scalar's object (S49). -/
+def CBase.root : CBase → CRoot
+  | .obj o g => .obj o g
+  | .str b us => .str b us
+  | .typeInfo ty => .typeInfo ty
+
+/-- The root as a pointer scalar's, if it is not a temporary created within the evaluation (S49). -/
+def CRoot.base? : CRoot → Option CBase
+  | .obj o g => some (.obj o g)
+  | .str b us => some (.str b us)
+  | .typeInfo ty => some (.typeInfo ty)
+  | .temp .. => none
 
 /-- Whether the root is a temporary created within the evaluation (S48). -/
 def CRoot.isTemp : CRoot → Bool
@@ -1192,12 +1217,16 @@ inductive CVal where
 def CScalar.val : CScalar → CVal
   | .int v => .int v
   | .memPtr p => .memPtr p
+  | .ptr none => .ptr .null
+  | .ptr (some (b, path, i, n, single)) => .ptr (.elem { root := b.root, path := path } i n single)
 
-/-- A constant value as a temporary's scalar: none for a pointer (`CScalar`). -/
+/-- A constant value as a temporary's scalar: none for a pointer into a temporary created within the evaluation
+(`CScalar`; S49, before none for every pointer). -/
 def CVal.scalar? : CVal → Option CScalar
   | .int v => some (.int v)
   | .memPtr p => some (.memPtr p)
-  | .ptr _ => none
+  | .ptr .null => some (.ptr none)
+  | .ptr (.elem a i n single) => a.root.base?.map fun b => .ptr (some (b, a.path, i, n, single))
 
 /-- What constant evaluation knows of the program's objects (MODEL.md 9.2). `vals`: the objects usable in constant
 expressions whose values it represents ([expr.const.init]/8: variables and the temporaries their references
@@ -3959,7 +3988,8 @@ abbrev Inits := List (List Nat × TExpr)
 /-- The value of the scalar at `path` in a constant object, if the path is in bounds: through the
 elements of arrays and the subobjects of classes (`L`), a union's only if it is its active member, the one
 the object's values write to, or its first if they write to none ([class.union.general]/2, [dcl.init.general]/6);
-not a bit-field, whose value the machine decides (MODEL.md 14). A scalar no write reaches is zero. -/
+a bit-field's the value its writes hold, reduced by `bitValue` where they are kept (`bitVals`; S49, before none: the
+machine decided a bit-field's value alone, MODEL.md 14). A scalar no write reaches is zero. -/
 def constCell (L : Layouts) : Ty → List (List Nat × CVal) → List Nat → List Nat → Option CVal
   | .array _ et n, inits, i :: rest, done =>
     if i < n then constCell L et inits rest (i :: done) else none
@@ -3970,13 +4000,23 @@ def constCell (L : Layouts) : Ty → List (List Nat × CVal) → List Nat → Li
       let pre := done.reverse
       let active := (inits.findSome? fun (p, _) => if pre.isPrefixOf p then p[pre.length]? else none).getD 0
       if cl.isUnion && k != active then none
-      else match cl.members[k]?, cl.widths[k]? with
-        | some mt, none | some mt, some none => constCell L mt inits rest (k :: done)
-        | _, _ => none
+      else match cl.members[k]? with
+        | some mt => constCell L mt inits rest (k :: done)
+        | none => none
     | none => none
   | .classT _, _, [], _ => none
   | t, inits, [], done => some ((inits.lookup done.reverse).getD (CVal.zeroOf t))
   | _, _, _ :: _, _ => none
+
+/-- [class.bit]/4, [expr.assign]/4, [dcl.init.general]/15.9: the writes `vals` to the scalars of an object of type `ty`,
+by their paths in it, as the object holds them: a write to a bit-field reduced by `bitValue` at the bit-field's width
+and type (`Layouts.bitFieldAt`), as the machine's stores reduce it (MODEL.md 14 [I]); every other write unchanged
+(S49). Constant evaluation keeps an object's values only through it (`Env.storeConst`, `CRoot.temp`, `Env.foldInit`),
+so a copy (`Consts.copyOf`) copies the values held. -/
+def bitVals (t : Target) (L : Layouts) (ty : Ty) (vals : List (List Nat × CVal)) : List (List Nat × CVal) :=
+  vals.map fun (p, v) => match v, L.bitFieldAt ty p with
+    | .int x, some (w, bt) => (p, .int (bitValue t L bt w x))
+    | v, _ => (p, v)
 
 /-- The value of the scalar a constant glvalue designates, read by the lvalue-to-rvalue conversion: of an object
 usable in constant expressions whose values constant evaluation represents (`Consts.vals`), or of an element of a
@@ -4339,10 +4379,11 @@ def constPath (t : Target) (L : Layouts) (consts : Consts) : TExpr → Option CL
   -- materialization conversion of a class prvalue ([conv.rval]; [expr.ref]/2, [expr.mptr.oper], [class.temporary]/2's
   -- note), a const object or not: its values those its prvalue's initialization gives (`tempVals`); none if its
   -- destruction, the last step of the full-expression ([class.temporary]/4), invokes a non-constexpr function, or a
-  -- value is a pointer (`CScalar`; S48, before none)
+  -- value is a pointer into another such temporary (`CScalar`; S48, before none; S49 a pointer into any root)
   | .temp (.classT c) v | .constObj (.temp (.classT c) v) =>
     if consts.userDtors.contains c then none else do
-    let vals ← tempVals t L consts v
+    -- its bit-fields hold their writes reduced (`bitVals`, S49)
+    let vals := bitVals t L (.classT c) (← tempVals t L consts v)
     let sc ← vals.mapM fun (p, x) => x.scalar?.map (p, ·)
     some { root := .temp (.classT c) sc.reverse }
   -- a temporary a reference extends, its values those `reachedExtends` finds (S43)
@@ -4406,11 +4447,18 @@ def tempValsL (t : Target) (L : Layouts) (consts : Consts) : List (List Nat × T
       | .build _ inits => (tempValsL t L consts inits).map (·.map fun (q, v) => (p ++ q, v))
       | .inThis _ (.build _ inits) => (tempValsL t L consts inits).map (·.map fun (q, v) => (p ++ q, v))
       | .inThis _ (.zero _) => some []
-      | .inThis _ x => scalarWrite p (constEval t L consts x) (constPtr t L consts x) (constMemPtr t L consts x)
+      -- a class prvalue conditional or comma that initializes the subobject itself ([dcl.init.general]/15.6.1,
+      -- [expr.cond]/7, [expr.comma]/1), also as a default member initializer: the values `tempVals` gives (S49);
+      -- `tempVals` gives none for a scalar
+      | .inThis _ x => match tempVals t L consts x with
+        | some vs => some (vs.map fun (q, v) => (p ++ q, v))
+        | none => scalarWrite p (constEval t L consts x) (constPtr t L consts x) (constMemPtr t L consts x)
       | .load (.classT _) lv => do
         let vs ← consts.copyOf (← constPath t L consts lv)
         some (vs.map fun (q, v) => (p ++ q, v))
-      | e => scalarWrite p (constEval t L consts e) (constPtr t L consts e) (constMemPtr t L consts e) :
+      | e => match tempVals t L consts e with
+        | some vs => some (vs.map fun (q, v) => (p ++ q, v))
+        | none => scalarWrite p (constEval t L consts e) (constPtr t L consts e) (constMemPtr t L consts e) :
       Option (List (List Nat × CVal)))
     let more ← tempValsL t L consts rest
     pure (here ++ more)
@@ -4527,6 +4575,13 @@ def constInit (t : Target) (L : Layouts) (consts : Consts) : Nat → TExpr → B
       -- before S48 dynamic initialization)
       (match e with
         | .load (.classT _) lv => (constPath t L consts lv).any fun loc => (consts.copyOf loc).isSome
+        -- a class prvalue conditional or comma that initializes the object itself ([dcl.init.general]/15.6.1): the
+        -- operand a constant condition selects ([expr.cond]/7), the right operand ([expr.comma]/1), its values those
+        -- `tempVals` gives, each pointer constexpr-representable (S49; before, dynamic initialization, or a stop for a
+        -- comma whose left operand is a temporary of class type)
+        | .cond false .. | .comma .. => (tempVals t L consts e).any (·.all fun (_, v) => match v with
+          | .ptr p => staticPtr p
+          | _ => true)
         | _ => false)
 
 /-- Why the initialization of a constexpr variable that the subset's constant evaluation does not find constant
@@ -4582,6 +4637,9 @@ inductive NotConstant where
   ([expr.const.init]/2, /3) depends on the temporary's storage duration, which the draft does not specify
   ([basic.stc.general]/2; CWG1634). Not in the reference yet, as `unknown`. -/
   | tempResult
+  /-- [I] (S49) A temporary object created within the evaluation holds a pointer into another such temporary, which
+  constant evaluation does not represent (`CScalar`): not in the reference yet, as `unknown`. -/
+  | tempPtr
   | unknown
   deriving DecidableEq, Repr
 
@@ -4600,16 +4658,17 @@ def NotConstant.message : NotConstant → String
   | .upcast => "it converts a pointer that does not point to an object of the derived class, such as a pointer past the end of an object, to a pointer to a base class, which has undefined behavior ([expr.const.core]/2, [conv.ptr]/3, [defns.undefined])"
   | .downcast => "it casts a pointer or an lvalue of a base class that does not point to or designate a base class subobject of an object of the derived class to the derived class, which has undefined behavior ([expr.const.core]/2, [expr.static.cast]/10, /2)"
   | .tempResult => "its result points into a temporary object whose lifetime ended at the end of the full-expression, and the draft does not specify that temporary's storage duration (CWG1634)"
+  | .tempPtr => "a temporary object created within it holds a pointer into another such temporary, which the subset's constant evaluation does not represent (MODEL.md 9.2)"
   | .unknown => "the subset cannot decide"
 
 /-- Whether a verdict leaves the constant evaluation not in the reference yet rather than the program ill-formed. -/
 def NotConstant.stops : NotConstant → Bool
-  | .unknown | .tempResult => true
+  | .unknown | .tempResult | .tempPtr => true
   | _ => false
 
 /-- Why `constCell` finds no value at a path of a constant object: an index out of the bounds of its array,
 whose subscript has undefined behavior ([expr.sub]/1, [expr.add]/4), or a non-active member of a union;
-`unknown` otherwise (a bit-field). -/
+`unknown` otherwise (before S49 also a bit-field). -/
 def cellWhy (L : Layouts) : Ty → List (List Nat × CVal) → List Nat → List Nat → NotConstant
   | .array _ et n, inits, i :: rest, done =>
     if i < n then cellWhy L et inits rest (i :: done) else .undefined
@@ -4619,9 +4678,9 @@ def cellWhy (L : Layouts) : Ty → List (List Nat × CVal) → List Nat → List
       let pre := done.reverse
       let active := (inits.findSome? fun (p, _) => if pre.isPrefixOf p then p[pre.length]? else none).getD 0
       if cl.isUnion && k != active then .inactive
-      else match cl.members[k]?, cl.widths[k]? with
-        | some mt, none | some mt, some none => cellWhy L mt inits rest (k :: done)
-        | _, _ => .unknown
+      else match cl.members[k]? with
+        | some mt => cellWhy L mt inits rest (k :: done)
+        | none => .unknown
     | none => .unknown
   | _, _, _, _ => .unknown
 
@@ -4660,7 +4719,7 @@ def whyNot (t : Target) (L : Layouts) (consts : Consts) (notUsable : VarId → B
         else match consts.vals.lookup o with
           | some (ty, vals) => cellWhy L ty vals loc.path []
           | none => .unknown
-      -- a temporary created within the evaluation: a non-active union member, a bit-field (S48)
+      -- a temporary created within the evaluation: a non-active union member (S48; a bit-field too before S49)
       | .temp ty vals => cellWhy L ty (vals.map fun (p, v) => (p, v.val)) loc.path []
       | _ => .unknown
     match e with
@@ -4713,7 +4772,11 @@ def whyNot (t : Target) (L : Layouts) (consts : Consts) (notUsable : VarId → B
     -- `Consts.userDtors` has its class ([expr.const.core]/2; S48)
     | .temp (.classT c) v | .constObj (.temp (.classT c) v) =>
       match whyNot t L consts notUsable userFn fuel v with
-      | .unknown => if consts.userDtors.contains c then .call else .unknown
+      | .unknown =>
+        if consts.userDtors.contains c then .call
+        -- a pointer into another such temporary (`CScalar`, S49)
+        else if (tempVals t L consts v).any (·.any fun (_, x) => x.scalar?.isNone) then .tempPtr
+        else .unknown
       | r => r
     | .addr x | .decay x | .temp _ x | .constObj x | .inThis _ x => whyNotL t L consts notUsable userFn fuel x
     | .build _ inits =>
@@ -4785,9 +4848,9 @@ def Env.constStop (env : Env) (e : TExpr) : Except Err Unit := do
   -- a pointer into a temporary created within the evaluation, whose lifetime ended ([I], `NotConstant.tempResult`)
   else if (constPtr t env.layouts env.consts e).any (fun p => match p with | .elem a .. => a.root.isTemp | .null => false) then
     err env s!"the constant evaluation of an expression with a temporary object of class type created within it is not in the reference yet: {NotConstant.tempResult.message}"
-  else if whyNot t env.layouts env.consts env.notUsable env.userFn 1000 e == .unknown then
-    err env "the constant evaluation of an expression with a temporary object of class type created within it is not in the reference yet (MODEL.md 9.2)"
-  else pure ()
+  else match whyNot t env.layouts env.consts env.notUsable env.userFn 1000 e with
+  | .unknown => err env "the constant evaluation of an expression with a temporary object of class type created within it is not in the reference yet (MODEL.md 9.2)"
+  | r => if r.stops then err env s!"the constant evaluation of an expression with a temporary object of class type created within it is not in the reference yet: {r.message}" else pure ()
 
 /-- Whether converting `r` to `to` is a narrowing conversion ([dcl.init.list]/7). A source
 that is not a constant expression narrows unless every value of its type converts
@@ -6736,6 +6799,11 @@ def constInitCx (t : Target) (L : Layouts) (consts : Consts) (auto : Bool) : Nat
       | .load (.classT _) lv => match constPath t L consts lv with
         | some loc => (consts.copyOf loc).isSome
         | none => false
+      -- a class prvalue conditional or comma that initializes the object itself, for automatic storage duration with
+      -- the addresses of objects with automatic storage duration too (S49)
+      | .cond false .. | .comma .. => auto && (tempVals t L consts e).any (·.all fun (_, v) => match v with
+        | .ptr (.elem a ..) => !a.root.isTemp
+        | _ => true)
       | _ => false
 
 /-- Whether the glvalue designates an object with automatic storage duration or a subobject of one. -/
@@ -6786,11 +6854,19 @@ def constVals (t : Target) (L : Layouts) (consts : Consts) : Nat → Inits → O
       | .load (.classT _) lv => do
         let vs ← consts.copyOf (← constPath t L consts lv)
         some (vs.map fun (q, v) => (p ++ q, v))
-      | e => match constEval t L consts e with
-        | some v => some [(p, .int v)]
-        | none => match constPtr t L consts e with
-          | some v => some [(p, .ptr v)]
-          | none => (constMemPtr t L consts e).map fun v => [(p, .memPtr v)] : Option (List (List Nat × CVal)))
+      | e =>
+        let scalar : Option (List (List Nat × CVal)) := match constEval t L consts e with
+          | some v => some [(p, .int v)]
+          | none => match constPtr t L consts e with
+            | some v => some [(p, .ptr v)]
+            | none => (constMemPtr t L consts e).map fun v => [(p, .memPtr v)]
+        -- a class prvalue conditional or comma that initializes the subobject itself ([dcl.init.general]/15.6.1,
+        -- [expr.cond]/7, [expr.comma]/1): the values `tempVals` gives (S49)
+        match e with
+        | .cond false .. | .comma .. => match tempVals t L consts e with
+          | some vs => some (vs.map fun (q, v) => (p ++ q, v))
+          | none => scalar
+        | _ => scalar : Option (List (List Nat × CVal)))
     let more ← constVals t L consts fuel rest
     pure (here ++ more)
 
@@ -6845,8 +6921,9 @@ and for values that point to an object with automatic storage duration (`CVal.au
 `Env.unread`. -/
 def Env.storeConst (env : Env) (id : VarId) (ty : Ty) (inits : Inits) : Env :=
   let L := env.layouts
+  -- its bit-fields hold their writes reduced (`bitVals`, S49)
   let keep (env : Env) (o : Obj) (t : Ty) (vals : List (List Nat × CVal)) : Env :=
-    { env with consts := { env.consts with vals := (o, t, vals.reverse) :: env.consts.vals } }
+    { env with consts := { env.consts with vals := (o, t, (bitVals env.target L t vals).reverse) :: env.consts.vals } }
   -- the values of the temporaries the reference extends (S43: those its constant evaluation reaches)
   -- ([expr.const.init]/8: of a const-qualified type; S43, before also the others, a bug of S41)
   let env := (inits.flatMap fun (_, e) => reachedExtends env.target L env.consts 1000 e).foldl (fun env (tid, tt, v) =>
@@ -6890,7 +6967,7 @@ def Env.potentialRef (env : Env) (id : VarId) (ty : Ty) (static : Bool) (inits :
   let all := extendedInits env.target env.layouts env.consts inits ++ inits
   match constexprVerdict env.target env.layouts env.consts env.notUsable env.userFn static all with
   | none => { env with potential := (id, true) :: env.potential }.storeConst id ty inits
-  | some .unknown | some .tempResult => { env with potential := (id, true) :: env.potential, unread := id :: env.unread }
+  | some .unknown | some .tempResult | some .tempPtr => { env with potential := (id, true) :: env.potential, unread := id :: env.unread }
   | some _ => { env with potential := (id, false) :: env.potential }
 
 /-- [dcl.pre]/13: the verdict on the condition `e` of a static_assert-declaration, contextually converted to `bool`
@@ -6920,6 +6997,7 @@ def Env.staticAssert (env : Env) (a : StaticAssert) : Except Err Unit := do
   | .error .unknown => do
     env.constImpl b
     err env "the constant evaluation of the condition of a static_assert-declaration is not in the reference yet"
+  | .error r@(.tempPtr) => err env s!"the constant evaluation of the condition of a static_assert-declaration is not in the reference yet: {r.message}"
   | .error r => err env s!"the condition of the static_assert-declaration is not a constant expression: {r.message} ([dcl.pre]/13)"
 
 /-- A declared variable, of key `key`: its variable, completed type, whether it is zeroed first, and the
@@ -7058,7 +7136,7 @@ def elabVar (env : Env) (d : VarDecl) (global : Bool) (key : VarKey) :
       | _ => false
     let env' := if potential && !d.constexpr then
         let ok := inits.all fun (_, e) => (constEval env'.target env'.layouts env'.consts e).isSome ||
-          whyNot env'.target env'.layouts env'.consts env'.notUsable env'.userFn 1000 e == .unknown
+          (whyNot env'.target env'.layouts env'.consts env'.notUsable env'.userFn 1000 e).stops
         { env' with potential := (id, ok) :: env'.potential }
       else env'
     let env' ← if d.constexpr then env.constexprVar env' d.name id ty global inits else pure env'
@@ -7175,7 +7253,8 @@ a block variable declared before it, [expr.const.init]/7), which does not exist 
 literals; `none` if the subset's constant evaluation does not represent them. -/
 def Env.foldInit (env : Env) (ty : Ty) (pe : List Nat × TExpr) : Option (List (List Nat × TExpr)) :=
   if !autoRead 100000 pe.2 then some [pe] else do
-    let vals ← constVals env.target env.layouts env.consts 1000 [pe]
+    -- a bit-field's literal the value it holds (`bitVals`, S49; the machine's store would reduce it alike)
+    let vals := bitVals env.target env.layouts ty (← constVals env.target env.layouts env.consts 1000 [pe])
     vals.mapM fun (q, v) => do
       let t ← cellTy env.layouts ty q
       let x ← env.litOfVal t v

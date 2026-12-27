@@ -4,7 +4,8 @@ MODEL.md 9.2; `CRoot.temp`, `tempVals`, `tempValsL`, `constPath`, `constRead`, `
 `whyNot` in `Cxx/Sema/Elab.lean`).
 
 - `constPath_temp`, `constPath_constObj_temp`: a class temporary whose prvalue's values constant evaluation finds, and
-  whose destruction invokes no non-constexpr function, is the root `CRoot.temp` with those values (last write first);
+  whose destruction invokes no non-constexpr function, is the root `CRoot.temp` with those values, its bit-fields' reduced
+  (`bitVals`, S49), last write first;
   `constPath_temp_userDtor`: one whose destruction does has none.
 - `tempValsL_lit`, `tempVals_build_lit`: an aggregate initialization by literals gives its values at their paths.
 - `constRead_temp`: a read in such a root is `constCell` over its values, so `constRead_temp_member` gives a member's
@@ -20,14 +21,14 @@ namespace Elab
 theorem constPath_temp (t : Target) (L : Layouts) (consts : Consts) (c : Lookup.ClassId) (v : TExpr)
     (vals : List (List Nat × CVal)) (sc : List (List Nat × CScalar))
     (hd : c ∉ consts.userDtors) (hv : tempVals t L consts v = some vals)
-    (hs : vals.mapM (fun (p, x) => x.scalar?.map (p, ·)) = some sc) :
+    (hs : (bitVals t L (.classT c) vals).mapM (fun (p, x) => x.scalar?.map (p, ·)) = some sc) :
     constPath t L consts (.temp (.classT c) v) = some { root := .temp (.classT c) sc.reverse } := by
   simp [constPath, hd, hv, hs]
 
 theorem constPath_constObj_temp (t : Target) (L : Layouts) (consts : Consts) (c : Lookup.ClassId) (v : TExpr)
     (vals : List (List Nat × CVal)) (sc : List (List Nat × CScalar))
     (hd : c ∉ consts.userDtors) (hv : tempVals t L consts v = some vals)
-    (hs : vals.mapM (fun (p, x) => x.scalar?.map (p, ·)) = some sc) :
+    (hs : (bitVals t L (.classT c) vals).mapM (fun (p, x) => x.scalar?.map (p, ·)) = some sc) :
     constPath t L consts (.constObj (.temp (.classT c) v)) = some { root := .temp (.classT c) sc.reverse } := by
   simp [constPath, hd, hv, hs]
 
@@ -40,7 +41,7 @@ theorem tempValsL_lit (t : Target) (L : Layouts) (consts : Consts) (p : List Nat
     (rest : List (List Nat × TExpr)) (more : List (List Nat × CVal))
     (h : tempValsL t L consts rest = some more) :
     tempValsL t L consts ((p, .intLit b n) :: rest) = some ((p, .int n) :: more) := by
-  simp [tempValsL, h, scalarWrite, constEval]
+  simp [tempValsL, tempVals, h, scalarWrite, constEval]
 
 theorem tempVals_build_lit (t : Target) (L : Layouts) (consts : Consts) (ty : Ty) (k : Nat) (b : Basic) (n : Int) :
     tempVals t L consts (.build ty [([k], .intLit b n)]) = some [([k], .int n)] := by
