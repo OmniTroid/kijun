@@ -118,7 +118,9 @@ DESIGN.md, build order).
   and `dynamic_cast` to lvalue reference types (S33, below); and `typeid` with the `type_info` objects, and `==`
   and `!=` on them by [over.match.oper]/3 (S34, below); and using-enum-declarations (S35, below); and anonymous
   unions of namespaces, static ones of blocks and `static` at namespace scope (S36, below); and the names of
-  the `type_info` objects of local classes and enumerations and of unnamed member classes (S37, below).
+  the `type_info` objects of local classes and enumerations and of unnamed member classes (S37, below); and
+  classes and enumerations defined in typedef declarations, with typedef names for linkage purposes (S38,
+  below).
   `tests/run/run.py` checks each
   program's result against its expectation and against binaries built by the
   compilers.
@@ -742,26 +744,67 @@ DESIGN.md, build order).
   `addLocal_some`, `localsNamed_two`, `mangleCtx_cls_local_dup`, `mangleCtx_enm_local_dup`,
   `mangleCtx_cls_local`, `unnamedIndex_lt`, `unnamedIndex_ne`, `utName_zero`, `utName_one`, `funName_assign`)
   proves the cheap properties.
-- Next: typedef names for linkage purposes ([dcl.typedef]/4: `typedef struct { ... } T;` stops; its restrictions
-  on the class and its mangling `1T`), and the forms S37 leaves as stops if a sound rule appears (the
-  discriminator where both compilers number alike, a local class of a constructor or destructor); then
-  function types with parameters and parenthesized abstract declarators in type-ids; then the remaining items
-  of S23's list: function-try-blocks and noexcept-specifiers, with the noexcept operator and the implicit
-  exception specifications of [except.spec]/7 to /9; the rest of S14's list (delete-expressions, a virtual
-  assignment operator and `operator=` named explicitly, `d.operator=(x)` and `&D::operator=`, pointers to
-  member functions, reusing S18's representation); S18's small gaps (the composite type of member pointers
-  with similar but not identical member types, class names in `Ty.describe`); [class.cdtor]/2's unspecified
-  values (the provenance of glvalues obtained from `this`); block variables of reference type with static
-  storage duration, and a block variable with static storage duration first initialized during the
-  destruction of static objects; the constant initialization of a pointer converted to a base class (`B* p =
-  &d;` and the `dynamic_cast`s of S22, dynamic in both implementations today, [basic.start.static]/2); S24's
-  small follow-ups (a redeclaration by a qualified name that is not a definition, default arguments in
-  block-scope function declarations, `extern` declarations, with `extern` on anonymous unions and the linkage
-  of variables' redeclarations, [dcl.stc]/6's variable lines, the C++ ill-formed messages that still differ
-  from the reference's, among them the access messages of member names); `static` after a type name in a
-  decl-specifier-seq (S36's [I]); the using-enum-declarators S35 leaves out (a simple-template-id and a
+- Classes and enumerations defined in typedef declarations, and typedef names for linkage purposes (S38,
+  MODEL.md 3 and 14, DESIGN.md component 12): a typedef declaration whose decl-specifier-seq starts with a
+  class-specifier or an enum-specifier, named or unnamed, at namespace, block and class scope, `typedef` before
+  the specifier or right after it (`struct { } typedef T;`; a second one ill-formed, [dcl.spec.general]/2), in
+  both parsers (`Parse.typedefDefines`, `typedefDefinition`, `aliasDeclarators`, `aliasOne`; an unnamed class
+  with a base-clause only there, `startsUnnamedBase`): the start-of-declaration path defines the class or
+  enumeration with its events, keys and conflicts unchanged, then the declarators declare type aliases of its
+  type. The typedef name for linkage purposes ([dcl.typedef]/4) is the first typedef-name of the declaration
+  whose type is the class or enumeration itself (`linkageName`; C++ in `aliasDeclarators`), none if every
+  declarator gives a pointer, array or other type; the parser records it on the definition (`ClassDef.linkName`
+  with its declarator's line, `EnumDef.linkName`), semantic analysis on the entity (`ClassInfo.linkName`,
+  `EnumInfo.linkName`). The key stays `unnamed(first event)`: within one translation unit every typedef
+  declaration that defines an unnamed class defines a new one, and two that would give two of them one name
+  in one scope are ill-formed ([basic.scope.scope]/6), so the key gives [basic.link]/8's entities; MODEL 3's
+  [I] on `T` is rewritten (only several translation units would need `T` in the key and a read-ahead). No
+  event, read or schema field: every log of a program that did not stop on such a typedef is unchanged.
+  [dcl.typedef]/5 is semantic analysis's, at each class's definition (`linkageViolation`, `linkageError`,
+  `Env.linkRoot`; C++ `linkageViolation`, `linkRoot`): member functions, static data members, type aliases
+  (`ClassDef.typeAliases`), base classes and default member initializers, on an unnamed class with a typedef
+  name for linkage purposes and each member class recursively (`Env.linkedBy` while one defined in it is
+  analyzed, `ClassInfo.linkRoot` for one defined outside it), at the typedef-name's line, the rule in the
+  message; [I] the enumerators of an unscoped member enumeration, members of the class ([class.mem.general]/5),
+  are part of declaring the member enumeration (candidate Core issue); using-declarations, using-enum-declarations,
+  unnamed bit-fields and anonymous unions are allowed ([class.mem.general]/4, /6). Mangling (`Env.mangleCtx`, C++
+  `MangleCtx::linked`; nothing new in `Mangle.lean`): such a class or enumeration is named by its typedef name for
+  linkage purposes at namespace scope (unnamed namespaces included), as a member (of local classes and classes of
+  unnamed namespaces too, lifting S37's stops there) and locally, left out of its class's `Ut` numbering
+  (`Env.unnamedOf`, C++ `unnamedIndex`), every form checked against Clang 21 and GCC 16; a local one stops when its
+  function declares another local unnamed class or enumeration with one (Clang numbers them together in the order
+  it mangles them, GCC by name; `LocalEnt.linked`), and S37's discriminator stop counts it by its typedef name.
+  [I] An unnamed class or enumeration defined in an alias-declaration stops in both parsers, a named one too:
+  [dcl.typedef]/2 against /4's "typedef declaration", Clang naming it by the alias (`1U`) and GCC not
+  (`8._anon_3`); candidate Core issue. `typedef const struct { } CT;` keeps its stop. No bug of earlier steps was
+  found; the planner's note that Clang is silent on /5's recursive case does not hold for Clang 21 (it warns).
+  `Formal/TypedefLink.lean` (`linkageName_first`, `linkageName_none`, `linkageName_mem`, `linkageError_none_root`,
+  `linkageError_ok`, `linkRoot_none`, `unnamedOf_mem`, `mangleCtx_cls_member_unlinked`,
+  `mangleCtx_cls_member_linked`, `mangleCtx_cls_linked_global`, `mangleCtx_enm_member_unlinked`,
+  `mangleCtx_enm_member_linked`) proves the cheap properties. Catalogue: `typedef-linkage-non-c-class` (Clang and
+  GCC accept /5's violations with a warning, 14 probes), `typedef-type-definition-without-declarator` (Clang and
+  GCC), `duplicate-typedef-specifier` (Clang), probes 2 and 3 of `typedef-without-declarator`.
+- Next: the alias-declaration that defines a class or an enumeration (S38's [I]) if the draft settles whether it
+  gives a typedef name for linkage purposes; a class defined after another decl-specifier in a typedef
+  declaration (`typedef const struct { } CT;`, with type aliases of const-qualified types); the forms S37 and S38
+  leave as stops if a sound rule appears (the discriminator where both compilers number alike, a local class of a
+  constructor or destructor, unnamed types without external linkage); then function types with parameters and
+  parenthesized abstract declarators in type-ids; then the remaining items of S23's list: function-try-blocks and
+  noexcept-specifiers, with the noexcept operator and the implicit exception specifications of [except.spec]/7 to
+  /9; the rest of S14's list (delete-expressions, a virtual assignment operator and `operator=` named explicitly,
+  `d.operator=(x)` and `&D::operator=`, pointers to member functions, reusing S18's representation); S18's small
+  gaps (the composite type of member pointers with similar but not identical member types, class names in
+  `Ty.describe`); [class.cdtor]/2's unspecified values (the provenance of glvalues obtained from `this`); block
+  variables of reference type with static storage duration, and a block variable with static storage duration
+  first initialized during the destruction of static objects; the constant initialization of a pointer converted
+  to a base class (`B* p = &d;` and the `dynamic_cast`s of S22, dynamic in both implementations today,
+  [basic.start.static]/2); S24's small follow-ups (a redeclaration by a qualified name that is not a definition,
+  default arguments in block-scope function declarations, `extern` declarations, with `extern` on anonymous unions
+  and the linkage of variables' redeclarations, [dcl.stc]/6's variable lines, the C++ ill-formed messages that
+  still differ from the reference's, among them the access messages of member names); `static` after a type name
+  in a decl-specifier-seq (S36's [I]); the using-enum-declarators S35 leaves out (a simple-template-id and a
   splice-type-specifier, with templates and reflection; an opaque-enum-declaration's enumeration);
   [class.member.lookup]/6 for unqualified names in a class being defined (only the lookups semantic analysis
-  makes are compared today; S31's `struct S { struct x {}; x a; int x; };` among them); the source manager's
-  file names in messages; only after those, the performance of the states' lookups (each allocation's list
-  is scanned) and of the log's reads.
+  makes are compared today; S31's `struct S { struct x {}; x a; int x; };` among them); the source manager's file
+  names in messages; only after those, the performance of the states' lookups (each allocation's list is scanned)
+  and of the log's reads.

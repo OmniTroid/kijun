@@ -505,10 +505,16 @@ Entity = Decl / (key equality), after the consistency checks of [basic.scope.sco
 Invariant **E1**: `key(D)` is known before any ID that names `D` is stored
 anywhere else. Consequence: no two entity IDs are ever unified.
 
-**[I]** For `typedef struct { ... } T;` the key depends on `T`
-([basic.link]/8). The parser reads ahead over the balanced class body to find
-the name before creating the entity. Likewise for an unnamed enumeration and
-its first enumerator.
+**[I]** For `typedef struct { ... } T;` the key depends on `T` across translation units
+([basic.link]/8: declarations of unnamed types are considered to introduce their names for linkage
+purposes, [dcl.typedef]/4, [dcl.enum]/12), and the declarators follow the class body. Within one
+translation unit the key does not need `T` (S38, below): every typedef declaration that defines an unnamed
+class defines a new one, so `unnamed(first event)` gives exactly the entities [basic.link]/8 gives, and the
+parser creates the entity at the class-head, as for every class, and decides the typedef name for linkage
+purposes after the declarators, recording it beside the entity, not in its key. A second translation unit
+(modules, or the linking of several) would need `T` in the key; only then must the parser read ahead over
+the balanced body to the declarators, or the key be decided at the closing brace with the ID published
+only then (E1). Likewise for an unnamed enumeration and its first enumerator.
 
 **[I]** In the language subset the entities with IDs are the functions (S8), the classes and
 enumerations (S10), and the variables (S11), the last two below. The table of functions,
@@ -606,9 +612,20 @@ it declares the identifier as a class-name), by where it appears; an elaborated-
 declares a class by finding nothing, whose target scope is the nearest enclosing namespace or block
 scope ([dcl.type.elab]/3), stops as not in the reference yet. The event of an unnamed class's first
 declaration is its `classDecl`; that of an unnamed enumeration is the first event its enum-specifier
-commits, which every enum-specifier has (its `enumComplete`), so two never share it. The subset has
-no typedef name for linkage purposes ([dcl.typedef]/4: `typedef struct { ... } T;` stops as not in
-the reference yet), so the [I] above on `T` does not arise yet. An unnamed enumeration with a first
+commits, which every enum-specifier has (its `enumComplete`), so two never share it. Since S38 an unnamed
+class or enumeration defined in a typedef declaration has a typedef name for linkage purposes
+([dcl.typedef]/4), and its key is still `unnamed(first event)`: an unnamed class has a single definition and
+so a single declaration, and two typedef declarations that would give two unnamed classes one typedef name
+in one scope are ill-formed by [basic.scope.scope]/6 (two typedef-names of one name denoting different
+types; `ill-typedef-linkage-retypedef.cpp`), so considering the typedef name the class's name for linkage
+purposes, as [basic.link]/8 does, identifies no two classes the key keeps apart and separates none it
+identifies (the [I] above). The typedef name is kept beside the entity: the parser decides it from the
+declarators (`Parse.linkageName`: the first typedef-name of the declaration whose type is the class or
+enumeration itself, not a pointer, array or function of it, none if there is no such declarator; C++
+`Parser::aliasDeclarators`) and records it on the definition (`ClassDef.linkName` with the line of its
+declarator, `EnumDef.linkName`), and semantic analysis on the entity (`ClassInfo.linkName`,
+`EnumInfo.linkName`); no event, read or schema field records it, so every log is unchanged. An unnamed
+enumeration with a typedef name for linkage purposes has no enumerator as one ([dcl.enum]/12). An unnamed enumeration with a first
 enumerator has a name for linkage purposes, its underlying type and its first enumerator
 ([dcl.enum]/12), by which it is one entity across translation units; within one translation unit two
 unnamed enumerations of one scope with one first enumerator are ill-formed, those enumerators being
@@ -3069,7 +3086,15 @@ and `Env.inClass` in `formal/Cxx/Sema/Elab.lean`):
   its type; in an elaborated-type-specifier it is ill-formed ([dcl.type.elab]/6), and so as a
   class-head-name (/3, note). Outside a class a redeclaration must denote the same type, and a
   variable, function or enumerator of the same name in the same scope conflicts with it
-  ([basic.scope.scope]/4, /6).
+  ([basic.scope.scope]/4, /6). Since S38 a typedef declaration's decl-specifier-seq may start with a
+  class-specifier or an enum-specifier, named or unnamed, `typedef` before it or right after it
+  (`struct { } typedef T;`, [dcl.spec.general]/1; a second `typedef` is ill-formed, /2), at namespace, block
+  and class scope (`Parse.typedefDefines`, `typedefDefinition`; C++ the same names): the class or
+  enumeration is defined by the start-of-declaration path, with its events, keys and conflicts unchanged,
+  then the declarators are the type aliases of `aliasDeclarators` over its type (an unnamed class with a
+  base-clause, `typedef struct : B { } T;`, only there, `startsUnnamedBase`); without a declarator it is
+  ill-formed (/1; catalogue `typedef-without-declarator`, `typedef-type-definition-without-declarator`).
+  The typedef name for linkage purposes is MODEL 3's.
 - **[I]** Policy for CWG 2335, as for default member initializers above: one of a nested class
   used before it is elaborated, by a default member initializer of the enclosing class that
   comes before the nested class, or by an initializer that is not a complete-class context (an
@@ -3086,7 +3111,8 @@ and `Env.inClass` in `formal/Cxx/Sema/Elab.lean`):
   using-declarations at namespace and block scope since S26 and member using-declarations of other
   members since S27 are in); a nested class
   defined with a qualified name in a block scope ([class.local]/3); `::name`; the
-  injected-class-name named as a member (`A::A`); and a class defined in a typedef declaration.
+  injected-class-name named as a member (`A::A`); a class or enumeration defined in an alias-declaration
+  (S38, MODEL 14), or after another decl-specifier (`typedef const struct { } CT;`).
 
 Bit-fields (`conditional` and `memberDeclarators` in `formal/Cxx/Syntax/Parser.lean`; the widths in
 `elabItems`, `bitPromote` and `R.bit` in `formal/Cxx/Sema/Elab.lean`; `fieldStep`, `bitsStep` and
@@ -4071,8 +4097,60 @@ and the `define` event's bases in `formal/Cxx/Sema/Lookup.lean`; `Sub` and the r
   Clang's `3$_0`), an unnamed local class or enumeration (Clang `Z1fvE3$_0`, GCC `Z1fvEUt_`), an unnamed
   member of a local class (Clang `Z1fvEN1A3$_0E`, GCC `Z1fvEN1AUt_E`) and one of a class of an unnamed
   namespace, or of a namespace within one ([basic.link]/4: internal linkage; Clang `N12_GLOBAL__N_11X3$_0E`,
-  GCC `N12_GLOBAL__N_11XUt_E`: Clang uses `$_<n>` for every unnamed type without external linkage); a
-  typedef name for linkage purposes ([dcl.typedef]/4) is not modelled.
+  GCC `N12_GLOBAL__N_11XUt_E`: Clang uses `$_<n>` for every unnamed type without external linkage). Since
+  S38 an unnamed class or enumeration with a typedef name for linkage purposes ([dcl.typedef]/4) is named by
+  it and left out of its class's numbering (next entry); one without (`typedef struct { } *P;`, whose
+  declarators all give other types) keeps these names and stops (`later-typeid-typedef-pointer-only.cpp`:
+  Clang `P3$_0`, GCC `P9._anon_11`).
+- **[I]** (S38) The names of unnamed classes and enumerations with a typedef name for linkage purposes
+  ([dcl.typedef]/4, [basic.link]/4, /5): its <source-name> in place of the entity's name, as Clang 21 and GCC
+  16 give it in every form probed (`Env.mangleCtx`, C++ `MangleCtx::linked`; nothing new in `Mangle.lean`):
+  `typedef struct { } T;` `1T`, `typedef struct { } *P, Q;` `1Q` (/4's example), `typedef struct { } A, B;`
+  `1A` for both names, unions and `class`, `struct { } typedef R;` `1R`, `typedef enum { e1 } E;` `1E` (not
+  [dcl.enum]/12's GCC `Uej2e1`), `typedef enum : long { } EL;` `2EL`; nested in named, nested, inline
+  (`N1N1I1YE`) and unnamed namespaces (`N12_GLOBAL__N_12ANE`: a class of an unnamed namespace has internal
+  linkage, [basic.link]/4, and still its typedef name, unlike S37's `$_<n>`); as a member, public or private
+  (`N1O2NNE`), of a class of an unnamed namespace (`N12_GLOBAL__N_12XX1ME`) and of a local class
+  (`Z1fvEN1L1AE`), which lifts S37's stops for those; its own unnamed members and member classes named within
+  it (`N2TTUt_E`, `N2TT2InE`); local ones relative to their function (`Z1gvE2LL`), member functions
+  included (`ZN3Cls2mfEvE2LM`), and functions whose parameter types have typedef names for linkage purposes
+  with their substitutions (`Z1q1TPS_RKS_E1G`, `Z1hP1QE2LQ`); in compound types (`PK1T`, `M1Ti`, `M1Q1T`).
+  Left out of the `Ut` numbering of their class (`Env.unnamedOf`, C++ `unnamedIndex`): `struct S { struct
+  { } m; typedef struct { } N; struct { } k; };` gives `N1SUt_E`, `N1S1NE`, `N1SUt0_E` in both; proved,
+  `unnamedOf_mem`, with S37's `unnamedIndex_lt` and `unnamedIndex_ne` for the others. **Stops**: a local one
+  whose function declares another local unnamed class or enumeration with a typedef name for linkage
+  purposes, whatever its name: Clang numbers those together in the order it mangles them (`typedef struct {}
+  A; typedef enum { k } B;`: Clang `Z1fvE1A` and `Z1fvE1B_0`, GCC `Z1fvE1B`; `typedef struct {} A; typedef
+  struct {} B;` with `B` mangled first: Clang `Z1fvE1B`, `Z1fvE1A_0`), GCC by name, and GCC names two in two
+  blocks of one function alike (`Z1fvE1A` twice, Clang `Z1fvE1A`, `Z1fvE1A_0`); S37's stop for another local
+  entity of its name applies too; neither counts local unnamed classes without one or named local classes
+  (`Z1fvE1A` beside `struct B {}`, beside `struct { } x;` and after `static int A;` in both), so those do not
+  stop. An unnamed class defined in an alias-declaration stops before analysis (next entry).
+- **[I]** (S38) An unnamed class or enumeration defined in an alias-declaration (`using U = struct { };`):
+  [dcl.typedef]/2 gives an alias-declaration "the same semantics as if it were introduced by the typedef
+  specifier", while /4 and [basic.link]/4, /5 speak of a class "defined in a typedef declaration", which an
+  alias-declaration is not by its grammar (its type alias is "introduced" only as if by `typedef`). Clang
+  reads /2 as giving the alias the typedef name for linkage purposes (`1U`, `2UE`, `N1S1ME`, `Z1fvE1L`, and
+  /5's warning), GCC does not (`8._anon_3`, `Uej2ua`, `N1SUt_E`, `Z1fvEUt_`, no warning). Candidate Core
+  issue; until the draft says, both parsers stop at the specifier ("an unnamed class or enumeration defined
+  in an alias-declaration is not in the reference yet", `later-typedef-alias-unnamed-*.cpp`), and a named
+  one with it (`later-typedef-alias-named-class.cpp`).
+- **[I]** (S38) [dcl.typedef]/5's "members other than non-static data members, member enumerations, or member
+  classes": [class.mem.general]/5 makes the enumerators of an unscoped member enumeration members of the class,
+  so a strict reading forbids every unscoped member enumeration with enumerators, which the paragraph lists as
+  allowed and which C allows; read as part of declaring the member enumeration (`linkageViolation`), as both
+  compilers accept it without a warning (`typedef-class-members-allowed.cpp`); candidate Core issue (wording).
+  A using-declaration and a using-enum-declaration declare no member ([class.mem.general]/4, [enum.udecl]/2), so
+  they are allowed (Clang warns, GCC does not); an unnamed bit-field is no member (/4), an anonymous union a
+  member class with an unnamed non-static data member (/6). Checked by semantic analysis at the definition of
+  each class (`linkageError`, C++ `linkageViolation`, at the typedef-name's line): member functions (the
+  paragraph's example), static data members (of an unnamed class [class.static.data]/2's message first), type
+  aliases (`ClassDef.typeAliases`, C++ a count), base classes and default member initializers, on the unnamed
+  class and on each member class recursively, the root carried while a member class defined in it is analyzed
+  (`Env.linkedBy`) and recorded for one defined outside it (`ClassInfo.linkRoot`, `struct T::In { };`); proved,
+  `linkageError_none_root`, `linkageError_ok`, `linkRoot_none`. Clang and GCC accept each violation with a
+  warning (-Wnon-c-typedef-for-linkage), the member class defined outside without one: catalogue
+  `typedef-linkage-non-c-class` (14 probes). Lambdas, the third item, are outside the subset.
 - **[I]** (S34) `before` collates the names byte by byte (`std::type_info::before` in the header), as
   libstdc++ does for names of types with external linkage; libc++ on arm64 Darwin compares the addresses of
   the names of types with external linkage, so tests show only that it is irreflexive and asymmetric

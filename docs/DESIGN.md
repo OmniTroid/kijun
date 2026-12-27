@@ -180,8 +180,11 @@ section numbers below refer to it.
 ### Entities (MODEL 3)
 - An entity has a stable ID decided from its key before any ID naming it is
   published. Entities are never merged afterwards.
-- For an unnamed class or enumeration the parser reads ahead to the name for
-  linkage purposes before creating the entity.
+- An unnamed class or enumeration is created at its class-head, keyed by its first event; its name for
+  linkage purposes ([dcl.typedef]/4, [dcl.enum]/12) is recorded beside the entity once the declarators are
+  parsed, not in its key (S38): within one translation unit that key gives the entities [basic.link]/8
+  gives. With several translation units the key must include it, and the parser read ahead over the body
+  to the declarators before creating the entity (MODEL 3 [I]).
 - Default arguments and a variable's declared type belong to declarations, not
   to the entity ([dcl.fct.default], [basic.link]/11).
 - A second definition of one entity runs the [basic.def.odr] comparison. It is
@@ -671,7 +674,8 @@ any header, the same in every dialect:
   differ, stops, MODEL.md 14), since S37 with the <local-name> of local classes and enumerations (the
   function's encoding from its key: qualifiers, `aS`, `L` for `static`, no parameter types for `main` and C
   language linkage) and the <unnamed-type-name> `Ut [<n>] _` of unnamed member classes and enumerations,
-  anonymous unions counted as both compilers count them;
+  anonymous unions counted as both compilers count them, and since S38 the typedef name for linkage
+  purposes of an unnamed class or enumeration as its <source-name>, which leaves it out of that numbering;
   `before` the byte-by-byte collation of the names (libstdc++'s for types with external linkage);
   `hash_code` FNV-1a of the name; the dynamic type of the objects `std::type_info` itself ([expr.typeid]/1
   allows a derived class; Itanium's are `__cxxabiv1` classes); the objects never destroyed (unspecified,
@@ -830,7 +834,10 @@ Where the work actually stands, and what was deliberately done out of order:
   whose body it analyzes), and of unnamed member classes and enumerations, `Ut_` numbered by the class's
   events in the log, every form on which Clang and GCC differ a stop that names it (the discriminator,
   constructors and destructors, functions of unnamed namespaces, unnamed types without external linkage), no
-  event, read or schema field new (S37), and so
+  event, read or schema field new (S37), and classes and enumerations defined in typedef declarations at
+  namespace, block and class scope, an unnamed one named by its typedef name for linkage purposes, recorded
+  beside the entity and not in its key, with [dcl.typedef]/5's restrictions checked by semantic analysis on it
+  and its member classes, no event, read or schema field new (S38), and so
   is overloading of functions, member functions,
   constructors and assignment operators (S3, S4); templates are not.
 - Step 1 is built for what the subset uses (S6):
