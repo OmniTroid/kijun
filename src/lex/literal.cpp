@@ -314,6 +314,7 @@ namespace {
 struct Elem {
   bool numeric;  // a numeric-escape-sequence: one code unit with this value
   u64 v;         // otherwise a character of the translation character set
+  bool conditional = false;  // a conditional-escape-sequence, as the character the implementation gives it
 };
 
 // [lex.universal.char]/2: a Unicode scalar value.
@@ -339,6 +340,7 @@ const char* escape(const Dialect& d, const Chars& cs, u32& i, u32 end, Elem& e) 
   if (i >= end) return "incomplete escape sequence";
   u32 c = cs[i];
   e.numeric = false;
+  e.conditional = false;
   int simple = -1;
   switch (c) {
     case '\'': simple = 0x27; break;
@@ -427,6 +429,7 @@ const char* escape(const Dialect& d, const Chars& cs, u32& i, u32 end, Elem& e) 
   if (d.unknownEscape) {
     // conditional-escape-sequence: conditionally-supported, implementation-defined value
     e.v = (d.escapeE && c == 'e') ? 27 : c;
+    e.conditional = true;
     i++;
     return nullptr;
   }
@@ -691,6 +694,7 @@ const char* stringLiteral(const Target& t, const Dialect& d, const Str* texts, u
       err = elems(d, cs, s.bodyFrom, s.bodyTo, es);
     }
     for (u32 i = 0; i < es.n && !err; i++) {
+      if (es[i].numeric || es[i].conditional) out.escapes = true;
       if (es[i].numeric) {
         u64 u;
         if (!numericUnit(t, d, kind, es[i].v, u)) err = "escape sequence out of range";

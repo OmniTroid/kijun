@@ -122,6 +122,27 @@ inline Conv toBase(const u32* p, u32 pN, MemPtrV& v) {
 }
 
 // Whether class `b` is a base class of class `d`, by the layouts (Layouts.baseClasses).
+// MemPtr.apply in MemPtr.lean: the path of the subobject that `v` selects from the object at `obj` (of `objN` steps)
+// of an object of type `root`: `obj`, then `down` and `member`; with `up`, from the object of class `cls` of which
+// `obj` is the base class subobject at `up`, none if it is not one. Constant evaluation applies it; the machine,
+// which holds the objects, checks the same steps.
+inline bool apply(const Layouts& L, const Types& types, TypeId root, const u32* obj, u32 objN, const MemPtrV& v, u32* out,
+                  u32& outN) {
+  u32 o = objN;
+  if (v.upN != 0) {
+    if (!endsWith(obj, objN, v.up(), v.upN)) return false;
+    o = objN - v.upN;
+    TypeId at = L.typeAt(types, root, obj, o);
+    if (types[at].kind != TyKind::Class || types[at].cls != v.cls) return false;
+  }
+  if (o + v.downN + v.memberN > kMaxPath) return false;
+  outN = 0;
+  for (u32 i = 0; i < o; i++) out[outN++] = obj[i];
+  for (u32 i = 0; i < v.downN; i++) out[outN++] = v.down()[i];
+  for (u32 i = 0; i < v.memberN; i++) out[outN++] = v.member()[i];
+  return true;
+}
+
 inline bool isBaseOf(const Layouts& L, const Types& types, lookup::ClassId b, lookup::ClassId d, u32 fuel = 1000) {
   if (fuel == 0) return false;
   const ClassLayout* c = L.cls(d);

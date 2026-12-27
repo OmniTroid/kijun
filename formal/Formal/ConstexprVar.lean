@@ -20,8 +20,8 @@ import Cxx.Syntax.Parser
   whose expressions `constInit` does not find constant.
 - `whyNot_call`, `whyNot_read`, `whyNot_throw`: the rules it names: an invocation of a function of the program
   ([expr.const.core]/2: no function the program declares is constexpr in the subset), `unknown` for any other;
-  the lvalue-to-rvalue conversion of a variable that is not usable in constant expressions; the construction of
-  an exception object.
+  the lvalue-to-rvalue conversion of a variable that is not usable in constant expressions (since S41 one that is
+  not a reference, named with constant subscripts, `constPathVar`); the construction of an exception object.
 - `constCell_scalar`, `constCell_array`: the value of a constant of scalar type and of an element of a constant
   array are read as before S40. -/
 namespace Cxx
@@ -142,19 +142,22 @@ theorem whyNot_call (t : Target) (L : Layouts) (consts : Consts) (nu : Lookup.Va
 
 theorem whyNot_read (t : Target) (L : Layouts) (consts : Consts) (nu : Lookup.VarId → Bool)
     (uf : Lookup.FunId → Bool) (fuel : Nat) (ty : Ty) (lv : TExpr) (id : Lookup.VarId) (path : List Nat)
-    (hp : constPath t L consts lv = some (id, path)) (hu : nu id = true) :
+    (hp : constPathVar t L consts lv = some (id, path)) (hu : nu id = true)
+    (hr : ∀ c r, consts.types.lookup (.var id) ≠ some (.ref c r)) :
     whyNot t L consts nu uf (fuel + 1) (.load ty lv) = .read := by
-  simp [whyNot, hp, hu]
+  cases h : consts.types.lookup (Obj.var id) with
+  | none => simp [whyNot, hp, hu, h]
+  | some ty' => cases ty' <;> simp_all [whyNot]
 
 theorem whyNot_throw (t : Target) (L : Layouts) (consts : Consts) (nu : Lookup.VarId → Bool)
     (uf : Lookup.FunId → Bool) (fuel : Nat) (ty : Ty) (e : TExpr) :
     whyNot t L consts nu uf (fuel + 1) (.throwE ty e) = .exception := by
   simp [whyNot]
 
-theorem constCell_scalar (L : Layouts) (b : Basic) (vals : List (List Nat × Int)) :
-    constCell L (.basic b) vals [] [] = some ((vals.lookup []).getD 0) := rfl
+theorem constCell_scalar (L : Layouts) (b : Basic) (vals : List (List Nat × CVal)) :
+    constCell L (.basic b) vals [] [] = some ((vals.lookup []).getD (.int 0)) := rfl
 
-theorem constCell_array (L : Layouts) (c : Bool) (et : Ty) (n : Nat) (vals : List (List Nat × Int)) (i : Nat)
+theorem constCell_array (L : Layouts) (c : Bool) (et : Ty) (n : Nat) (vals : List (List Nat × CVal)) (i : Nat)
     (rest done : List Nat) :
     constCell L (.array c et n) vals (i :: rest) done = if i < n then constCell L et vals rest (i :: done) else none := by
   simp [constCell]

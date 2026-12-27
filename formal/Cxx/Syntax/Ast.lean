@@ -428,6 +428,14 @@ structure AssignUsing where
   line : Nat := 0
   deriving Repr
 
+/-- A static_assert-declaration ([dcl.pre]/1, /12, /13): its line, its constant-expression and the text of its
+static_assert-message, an unevaluated-string ([lex.string.uneval]), if it has one. It declares nothing (no event,
+MODEL.md 14): semantic analysis checks it at its place and it leaves nothing in the typed program. -/
+structure StaticAssert where
+  line : Nat
+  cond : Expr
+  msg : Option String := none
+
 mutual
 /-- Statements, [stmt]. -/
 inductive Stmt where
@@ -464,6 +472,8 @@ inductive Stmt where
   /-- A using-declaration at block scope, one using-declarator ([namespace.udecl]/1, footnote: one with
   several is a sequence of using-declarations): it declares a name and does nothing at run time. -/
   | usingD : Nat → UsingDecl → Stmt
+  /-- A static_assert-declaration at block scope, a block-declaration ([dcl.pre]/1). -/
+  | staticAssert : StaticAssert → Stmt
 
 /-- handler ([except.pre]/1): `catch ( exception-declaration ) compound-statement`. The handler
 introduces one block scope, which its compound-statement does not repeat ([basic.scope.block]/1). -/
@@ -522,6 +532,10 @@ the implicitly declared ones included, are the library's (`Env.implFun`). -/
   ([dcl.typedef]/4): the first typedef-name the declaration declares to be of its type, with the line of
   that declarator (`linkageName`). -/
   linkName : Option (String × Nat) := none
+  /-- Its static_assert-declarations ([class.mem.general]/1), in order, each with its place in the
+  member-specification (as `MethodDef.place`): it is checked there, the class incomplete and only the members
+  declared before it found (it is not a complete-class context, [class.mem.general]/8). -/
+  asserts : List ((Nat × Nat) × StaticAssert) := []
 
 /-- A nested type defined in a member-specification ([class.mem.general]/4): a class, or an
 enumeration with the access of its member-declaration. -/
@@ -633,5 +647,7 @@ inductive TopDecl where
   | classD : Nat → ClassDef → TopDecl
   /-- A using-declarator at namespace scope ([namespace.udecl]). -/
   | usingD : Nat → UsingDecl → TopDecl
+  /-- A static_assert-declaration at namespace scope ([dcl.pre]/1). -/
+  | staticAssert : StaticAssert → TopDecl
 
 end Cxx

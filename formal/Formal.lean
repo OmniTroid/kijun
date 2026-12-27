@@ -22,3 +22,4 @@ import Formal.LocalName
 import Formal.TypedefLink
 import Formal.ConstAlias
 import Formal.ConstexprVar
+import Formal.ConstValue

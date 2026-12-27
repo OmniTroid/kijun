@@ -796,8 +796,7 @@ def definedSpecChecks (cx inl anon td : Bool) (ts : List Token) : Except Err Uni
 /-- The declarations the subset does not model yet, by the keyword they start with, and what to
 call them ([dcl.pre]/1, [namespace.def], [temp.pre], [dcl.pre]/10, [dcl.asm], [module.interface]). -/
 def laterDeclarations : List (String × String) :=
-  [("template", "a template declaration"),
-   ("static_assert", "a static_assert-declaration"), ("asm", "an asm-declaration"),
+  [("template", "a template declaration"), ("asm", "an asm-declaration"),
    ("export", "an export-declaration"), ("concept", "a concept definition")]
 
 /-- What the tokens start that the subset does not model yet at the start of a declaration or a
@@ -810,6 +809,21 @@ def laterDeclaration : List Token → Option String
     else (laterDeclarations.lookup k)
   | { tok := .punct "[", .. } :: { tok := .punct "[", .. } :: _ => some "an attribute"
   | _ => none
+
+/-- The text of an unevaluated-string ([lex.string.uneval]/2): its code units in the ordinary literal encoding,
+without the terminating null, as UTF-8. -/
+def unevaluatedText (s : Lex.StrLit) : String :=
+  let bytes := (s.units.dropLast).map (fun u => UInt8.ofNat u)
+  (String.fromUTF8? (ByteArray.mk bytes.toArray)).getD (String.ofList (s.units.dropLast.map Char.ofNat))
+
+/-- [dcl.pre]/12: the message for a static_assert-message that is a string-literal with an encoding-prefix, not
+an unevaluated-string ([lex.string.uneval]/1), so an expression `M`, of array type, without `M.size()`. -/
+def staticAssertPrefix : String :=
+  "a static_assert-message that is a string-literal with an encoding-prefix is not an unevaluated-string ([lex.string.uneval]/1), and as an expression it has no member 'size' ([dcl.pre]/12)"
+
+/-- [stmt.pre]/1: the message for a static_assert-declaration as an init-statement. -/
+def forInitStaticAssert : String :=
+  "an init-statement is an expression-statement, a simple-declaration or an alias-declaration, not a static_assert-declaration ([stmt.pre]/1)"
 
 def startsType (st : State) : List Token → Bool
   | { tok := .keyword k, .. } :: _ =>
@@ -2120,6 +2134,30 @@ structure Pending where
   bodies : List (Option (Option Lookup.Scope × Body))
   nested : List Pending
 
+/-- static_assert-declaration after its keyword ([dcl.pre]/1): `( constant-expression )` or `( constant-expression
+, static_assert-message )`, then `;`. A static_assert-message that matches the syntactic requirements of an
+unevaluated-string is one ([dcl.pre]/12): a string-literal (after the concatenation of phase 6) before the `)`;
+without an encoding-prefix ([lex.string.uneval]/1; otherwise it is an expression, ill-formed, `staticAssertPrefix`)
+and without numeric or conditional escape sequences (/2). Any other message is an expression `M`, not in the
+reference yet. -/
+def staticAssertDecl (st : State) (line : Nat) : P StaticAssert := fun ts => do
+  let (_, ts) ← expect "(" ts
+  let (e, ts) ← conditional st depthLimit ts
+  if isPunct ")" ts then do
+    let (_, ts) ← expect ";" (ts.drop 1)
+    pure ({ line := line, cond := e }, ts)
+  else do
+    let (_, ts) ← expect "," ts
+    match ts with
+    | { tok := .string s, .. } :: rest@({ tok := .punct ")", .. } :: _) =>
+      if s.kind != Lex.CharKind.ordinary then fail ts staticAssertPrefix
+      else if s.escapes then
+        fail ts "an unevaluated-string contains a numeric-escape-sequence or a conditional-escape-sequence ([lex.string.uneval]/2)"
+      else do
+        let (_, ts) ← expect ";" (rest.drop 1)
+        pure ({ line := line, cond := e, msg := some (unevaluatedText s) }, ts)
+    | _ => fail ts "a static_assert-message that is an expression is not in the reference yet"
+
 /-- The members a member-specification declares so far: data members with their default
 member initializers as tokens (and whether braced), member functions with their bodies
 as tokens, and the nested classes and enumerations, each after as many data members as were
@@ -2134,6 +2172,8 @@ structure MemberAcc where
   assignUsings : List AssignUsing := []
   /-- The names of the member type aliases declared so far, latest first (`ClassDef.typeAliases`). -/
   aliases : List String := []
+  /-- The static_assert-declarations so far, latest first, with their places (`ClassDef.asserts`). -/
+  asserts : List ((Nat × Nat) × StaticAssert) := []
 
 /-- A member named `n` that is not a type: [class.mem.general]/8, a member is not declared twice, and a
 typedef-name of its name conflicts with it ([basic.scope.scope]/4, /6). A member class or enumeration of its
@@ -2333,7 +2373,7 @@ def memberSpec (st : State) (cls : String) (cid : Lookup.ClassId) (fuel : Nat) (
     | { tok := .punct "}", .. } :: rest =>
       .ok (({ data := out.data.reverse, methods := out.methods.reverse, nested := out.nested.reverse,
               pending := out.pending.reverse, usings := out.usings.reverse, inherits := out.inherits.reverse,
-              assignUsings := out.assignUsings.reverse, aliases := out.aliases.reverse }, st), rest)
+              assignUsings := out.assignUsings.reverse, aliases := out.aliases.reverse, asserts := out.asserts.reverse }, st), rest)
     | { tok := .punct ";", .. } :: rest => memberSpec st cls cid fuel acc out rest
     | { tok := .keyword "public", .. } :: { tok := .punct ":", .. } :: rest => memberSpec st cls cid fuel .pub out rest
     | { tok := .keyword "private", .. } :: { tok := .punct ":", .. } :: rest => memberSpec st cls cid fuel .priv out rest
@@ -2344,6 +2384,11 @@ def memberSpec (st : State) (cls : String) (cid : Lookup.ClassId) (fuel : Nat) (
       if isKw "namespace" ts || (isKw "inline" ts && isKw "namespace" (ts.drop 1)) then fail ts "a namespace-definition or namespace alias in a class, whose scope is not a namespace scope ([namespace.def.general]/1, [class.mem.general]/1)" else
       -- [namespace.udir]/2: a using-directive shall not appear in class scope
       if isKw "using" ts && isKw "namespace" (ts.drop 1) then fail ts "a using-directive in a class scope ([namespace.udir]/2)" else
+      -- a static_assert-declaration as a member-declaration ([class.mem.general]/1), at its place
+      if isKw "static_assert" ts then do
+        let (a, ts) ← staticAssertDecl st (lineOf ts) (ts.drop 1)
+        memberSpec st cls cid fuel acc { out with asserts := ((out.data.length, out.nested.length), a) :: out.asserts } ts
+      else
       match laterDeclaration ts with
       | some what => fail ts s!"{what} is not in the reference yet"
       | none =>
@@ -2687,7 +2732,7 @@ def classSpec (st : State) (enc : Option (Lookup.ClassId × Access)) (fuel : Nat
   let d : ClassDef := { id := id, name := name, isClass := isClass, members := ms.data.map (·.1), methods := ms.methods.map (·.1),
                         line := line, nested := ms.nested, isUnion := isUnion, bases := baseSpec, virtualBases := virtualBases, final := final,
                         done := done, usings := ms.usings, inherits := ms.inherits, assignUsings := ms.assignUsings,
-                        impl := impl, typeAliases := ms.aliases,
+                        impl := impl, typeAliases := ms.aliases, asserts := ms.asserts,
                         outer := match qualified with
                           | some (.ty (.classT o), _, _, _) => some o
                           | some _ => none
@@ -2828,6 +2873,10 @@ def statement (st : State) (fuel : Nat) : P (Stmt × State) := fun ts =>
     if isKw "using" ts && isKw "namespace" (ts.drop 1) then do
       let (st, ts) ← usingDirective st (ts.drop 2)
       pure ((.alias line, st), ts) else
+    -- a static_assert-declaration is a block-declaration ([dcl.pre]/1, [stmt.dcl]/1)
+    if isKw "static_assert" ts then do
+      let (a, ts) ← staticAssertDecl st line (ts.drop 1)
+      pure ((.staticAssert a, st), ts) else
     match laterDeclaration ts with
     | some what => fail ts s!"{what} is not in the reference yet"
     | none =>
@@ -2874,6 +2923,7 @@ def statement (st : State) (fuel : Nat) : P (Stmt × State) := fun ts =>
         -- [stmt.pre]/1: an init-statement is an expression-statement, a simple-declaration or an
         -- alias-declaration, not a using-declaration, a using-enum-declaration or a using-directive
         else if isKw "using" ts && !isAliasDecl ts then fail ts forInitUsing
+        else if isKw "static_assert" ts then fail ts forInitStaticAssert
         else do
           let ((s, st), ts) ← simple st fuel ts
           pure ((some s, st), ts) : Except Err ((Option Stmt × State) × List Token))
@@ -3441,6 +3491,11 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
           -- a type, or the qualified declarator-id of a constructor or destructor defined outside its class
           pure (if startsType st ts' || qualified ts' then (true, ts') else (false, ts))
         | none => pure (false, ts) : Except Err (Bool × List Token))
+      -- a static_assert-declaration ([dcl.pre]/1)
+      if isKw "static_assert" ts then do
+        let (a, ts) ← staticAssertDecl st (lineOf ts) (ts.drop 1)
+        topLevel emit st fuel (← emit out (.staticAssert a) st) braces ts
+      else
       match laterDeclaration ts with
       | some what => fail ts s!"{what} is not in the reference yet"
       | none =>

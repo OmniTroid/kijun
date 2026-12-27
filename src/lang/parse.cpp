@@ -44,11 +44,17 @@ const char* const kCvNoDeclarator =
 // [class.static.general]/2: the message for `static` on a member declared outside its class.
 const char* const kStaticMemberOutside =
     "'static' on a declaration of a member outside the member-specification of its class ([class.static.general]/2)";
+// [dcl.pre]/12: the message for a static_assert-message that is a string-literal with an encoding-prefix
+// (staticAssertPrefix in Parser.lean).
+const char* const kStaticAssertPrefix =
+    "a static_assert-message that is a string-literal with an encoding-prefix is not an unevaluated-string ([lex.string.uneval]/1), and as an expression it has no member 'size' ([dcl.pre]/12)";
+// [stmt.pre]/1: the message for a static_assert-declaration as an init-statement (forInitStaticAssert).
+const char* const kForInitStaticAssert =
+    "an init-statement is an expression-statement, a simple-declaration or an alias-declaration, not a static_assert-declaration ([stmt.pre]/1)";
 // The declarations the subset does not model yet, by the keyword they start with (laterDeclarations).
 struct LaterDecl { const char* kw; const char* what; };
 const LaterDecl kLaterDeclarations[] = {
     {"template", "a template declaration is not in the reference yet"},
-    {"static_assert", "a static_assert-declaration is not in the reference yet"},
     {"asm", "an asm-declaration is not in the reference yet"},
     {"export", "an export-declaration is not in the reference yet"},
     {"concept", "a concept definition is not in the reference yet"}};
@@ -3303,9 +3309,37 @@ struct Parser {
   // for each member function, the position after the `{` of its body, or NONE; `inits`, for
   // each data member, the position of its default member initializer and the end of it, or
   // NONE.
+  // staticAssertDecl in Parser.lean: a static_assert-declaration after its keyword ([dcl.pre]/1): `(
+  // constant-expression )` or `( constant-expression , static_assert-message )`, then `;`. A message that is a
+  // string-literal before the `)` is an unevaluated-string ([dcl.pre]/12): without an encoding-prefix
+  // ([lex.string.uneval]/1) and without numeric or conditional escape sequences (/2); any other is an expression,
+  // not in the reference yet.
+  bool staticAssertDecl(u32 ln, StaticAssertD& a) {
+    a = StaticAssertD{};
+    a.line = ln;
+    if (!expect("(") || !conditional(a.cond)) return false;
+    if (isPunct(")")) {
+      pos++;
+      return expect(";");
+    }
+    if (!expect(",")) return false;
+    if (!(pos < ts.n && ts[pos].kind == TokKind::String && isPunct(")", pos + 1)))
+      return fail("a static_assert-message that is an expression is not in the reference yet");
+    const lex::StrLit& s = ts[pos].strLit;
+    if (s.kind != lex::CharKind::Ordinary) return fail(kStaticAssertPrefix);
+    if (s.escapes)
+      return fail("an unevaluated-string contains a numeric-escape-sequence or a conditional-escape-sequence ([lex.string.uneval]/2)");
+    a.hasMsg = true;
+    a.msgFrom = ast.text.n;
+    for (u32 i = 0; i + 1 < s.units.n; i++) ast.text.push(static_cast<char>(s.units[i]));
+    a.msgN = ast.text.n - a.msgFrom;
+    pos += 2;
+    return expect(";");
+  }
+
   bool memberSpec(Str cls, ClassId cid, Access acc, Vec<MemberDecl>& out, Vec<MethodDef>& meths, Vec<u32>& bodies,
                   Vec<u32>& inits, Vec<NestedDef>& nested, Vec<u32>& kids, Vec<MemberUsing>& usings,
-                  Vec<InheritCtors>& inh, Vec<AssignUsing>& asg, u32& aliases) {
+                  Vec<InheritCtors>& inh, Vec<AssignUsing>& asg, u32& aliases, Vec<StaticAssertD>& asserts) {
     for (;;) {
       if (isPunct("}")) { pos++; return true; }
       if (pos >= ts.n) return fail("expected '}'");
@@ -3341,6 +3375,17 @@ struct Parser {
         // a using-declaration as a member-declaration ([namespace.udecl]/3)
         pos++;
         if (!memberUsingDeclaration(cid, acc, out.n, nested.n, usings, inh, asg)) return false;
+        continue;
+      }
+      // a static_assert-declaration as a member-declaration ([class.mem.general]/1), at its place
+      if (isKw("static_assert")) {
+        u32 ln = line();
+        pos++;
+        StaticAssertD a;
+        if (!staticAssertDecl(ln, a)) return false;
+        a.place = out.n;
+        a.nplace = nested.n;
+        asserts.push(a);
         continue;
       }
       if (laterDeclaration()) return false;
@@ -3805,8 +3850,9 @@ struct Parser {
     Vec<AssignUsing> asg;
     // [class.access.general]/3: private by default after `class`, public after `struct` and `union`
     u32 aliases = 0;
+    Vec<StaticAssertD> asserts;
     bool good = memberSpec(d.name, d.id, d.isClass ? Access::Private : Access::Public, ms, meths, bodies, inits, nested, kids, usings, inh,
-                           asg, aliases);
+                           asg, aliases, asserts);
     if (good) {
       d.typeAliases = aliases;
       d.done = lk.next();
@@ -3846,6 +3892,9 @@ struct Parser {
       d.assignUsingsFrom = ast.assignUsings.n;
       d.assignUsingsN = asg.n;
       for (u32 i = 0; i < asg.n; i++) ast.assignUsings.push(asg[i]);
+      d.assertsFrom = ast.asserts.n;
+      d.assertsN = asserts.n;
+      for (u32 i = 0; i < asserts.n; i++) ast.asserts.push(asserts[i]);
       for (u32 i = 0; i < kids.n; i++) pendingKids.push(kids[i]);
       p.dmiN = deferredDmis.n - p.dmiFrom;
       p.bodyN = deferredBodies.n - p.bodyFrom;
@@ -3873,6 +3922,7 @@ struct Parser {
     free(usings.p);
     free(inh.p);
     free(asg.p);
+    free(asserts.p);
     return good;
   }
 
@@ -4262,6 +4312,16 @@ struct Parser {
       r = mkStmt(SKind::Expr, ln);
       return true;
     }
+    // a static_assert-declaration is a block-declaration ([dcl.pre]/1, [stmt.dcl]/1)
+    if (isKw("static_assert")) {
+      pos++;
+      StaticAssertD a;
+      if (!staticAssertDecl(ln, a)) return false;
+      ast.asserts.push(a);
+      r = mkStmt(SKind::StaticAssert, ln);
+      ast.stmts[r].e = ast.asserts.n - 1;
+      return true;
+    }
     if (laterDeclaration()) return false;
     if (isPunct("{")) {
       pos++;
@@ -4328,6 +4388,7 @@ struct Parser {
       // alias-declaration, not a using-declaration, a using-enum-declaration or a using-directive
       else if (isKw("using") && !isAliasDecl())
         return fail("the init-statement of a for statement is an expression-statement, a simple-declaration or an alias-declaration, not a using-declaration, a using-enum-declaration or a using-directive ([stmt.pre]/1)");
+      else if (isKw("static_assert")) return fail(kForInitStaticAssert);
       else if (!simple(init)) return false;
       if (!isPunct(";") && !expression(c)) return false;
       if (!expect(";")) return false;
@@ -4799,6 +4860,18 @@ struct Parser {
       bool cx, inl;
       if (!takeSpecsDecl(true, cx, inl)) return false;
       if (!takeStaticDecl(true, stat)) return false;
+      // a static_assert-declaration ([dcl.pre]/1)
+      if (isKw("static_assert")) {
+        u32 sln = line();
+        pos++;
+        StaticAssertD a;
+        if (!staticAssertDecl(sln, a)) return false;
+        ast.asserts.push(a);
+        TopDecl td{false, sln, 0, 0, 0};
+        td.staticAssert = ast.asserts.n - 1;
+        ast.top.push(td);
+        continue;
+      }
       if (laterDeclaration()) return false;
       bool isEnum = isKw("using") && isKw("enum", pos + 1);
       if (isEnum || isUsingDeclaration()) {

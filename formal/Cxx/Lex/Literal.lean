@@ -222,6 +222,8 @@ inductive Elem where
   | char : Nat → Elem
   /-- A numeric-escape-sequence: one code unit with this value. -/
   | numeric : Nat → Elem
+  /-- A conditional-escape-sequence, as the character the implementation gives it. -/
+  | conditional : Nat → Elem
 
 def simpleEscape (c : Char) : Option Nat :=
   match c with
@@ -289,7 +291,7 @@ def escape (d : Dialect) (cs : List Char) : Except Err (Elem × List Char) :=
       else if c == 'N' then .error "named universal characters are not in the reference yet"
       else if d.unknownEscape then
         -- conditional-escape-sequence: conditionally-supported, implementation-defined value
-        if d.escapeE && c == 'e' then .ok (.char 27, r) else .ok (.char c.toNat, r)
+        if d.escapeE && c == 'e' then .ok (.conditional 27, r) else .ok (.conditional c.toNat, r)
       else .error s!"unknown escape sequence '\\{c}'"
 
 /-- The c-chars or s-chars of a literal body. -/
@@ -399,7 +401,7 @@ def charLiteral (t : Target) (d : Dialect) (text : String) : Except Err (CharLit
   let es ← elems d (body.length + 1) body []
   match es with
   | [] => .error "empty character literal"
-  | [.char c] =>
+  | [.char c] | [.conditional c] =>
     -- [lex.ccon]/3.1: the code unit value, if the character is a single code unit
     match encode kind.encoding c with
     | [u] => pure ({ kind := some kind, value := unitValue t kind u }, suffix)
@@ -415,7 +417,7 @@ def charLiteral (t : Target) (d : Dialect) (text : String) : Except Err (CharLit
     else do
       let units ← es.mapM fun e =>
         match e with
-        | .char c => if c < 0x80 then pure c else .error "multicharacter literal with a non-encodable character"
+        | .char c | .conditional c => if c < 0x80 then pure c else .error "multicharacter literal with a non-encodable character"
         | .numeric v => numericUnit t d .ordinary v
       let v := units.foldl (fun a u => a * 256 + u) 0
       let v := v % 2 ^ t.intBits
@@ -425,6 +427,9 @@ structure StrLit where
   kind : CharKind
   /-- Code units as bit patterns, with the terminating null. -/
   units : List Nat
+  /-- It contains a numeric-escape-sequence or a conditional-escape-sequence, which an unevaluated-string does
+  not ([lex.string.uneval]/2). -/
+  escapes : Bool := false
 
 /-- Phase 5 and [lex.string]/7 to /10: concatenate adjacent string-literals and evaluate
 them. Returns the literal and the common ud-suffix (empty if none). -/
@@ -450,9 +455,9 @@ def stringLiteral (t : Target) (d : Dialect) (texts : List String) : Except Err 
     let es ← if raw then pure (body.map fun c => Elem.char c.toNat) else elems d (body.length + 1) body []
     let us ← es.mapM fun e =>
       match e with
-      | .char c => pure (encode kind.encoding c)
+      | .char c | .conditional c => pure (encode kind.encoding c)
       | .numeric v => (numericUnit t d kind v).map fun u => [u]
-    pure us.flatten
-  pure ({ kind := kind, units := units.flatten ++ [0] }, suffix)
+    pure (us.flatten, es.any fun | .char _ => false | _ => true)
+  pure ({ kind := kind, units := (units.map (·.1)).flatten ++ [0], escapes := units.any (·.2) }, suffix)
 
 end Cxx.Lex

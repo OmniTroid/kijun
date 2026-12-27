@@ -139,7 +139,9 @@ enum class SKind : u8 {
   // A using-declaration at block scope, one using-declarator ([namespace.udecl]/1, footnote: one with
   // several is a sequence of using-declarations): `e` is its index in `usings`; it declares a name
   // and does nothing at run time
-  Using
+  Using,
+  // A static_assert-declaration at block scope ([dcl.pre]/1): `e` is its index in `asserts`
+  StaticAssert
 };
 
 // Access to a member, [class.access].
@@ -257,6 +259,19 @@ struct ClassDef {
   bool hasLink = false;
   Str linkName;
   u32 linkLine = 0;
+  // in `asserts`: its static_assert-declarations ([class.mem.general]/1), in order, each with its place
+  // (ClassDef.asserts in Ast.lean)
+  u32 assertsFrom = 0, assertsN = 0;
+};
+// A static_assert-declaration ([dcl.pre]/1, /12, /13; StaticAssert in Ast.lean): its line, its constant-expression,
+// the text of its static_assert-message (an unevaluated-string) if it has one, in `text`, and in a class its place
+// in the member-specification (as MethodDef.place). It declares nothing.
+struct StaticAssertD {
+  u32 line = 0;
+  u32 cond = 0;
+  bool hasMsg = false;
+  u32 msgFrom = 0, msgN = 0;
+  u32 place = 0, nplace = 0;
 };
 // A nested type defined in a member-specification ([class.mem.general]/5): a class (an index
 // in `classes`) or an enumeration (an index in `enums`, with the access of its
@@ -487,6 +502,7 @@ struct TopDecl {
   u32 enumDef = NONE;    // an enum-specifier instead: its index in `enums`
   u32 classDef = NONE;   // a class-specifier instead: its index in `classes`
   u32 usingD = NONE;     // a using-declarator at namespace scope instead: its index in `usings`
+  u32 staticAssert = NONE;   // a static_assert-declaration instead: its index in `asserts`
 };
 
 struct Ast {
@@ -516,6 +532,8 @@ struct Ast {
   Vec<Str> strs;
   Vec<Ref> refs;
   Vec<u32> ids;          // event IDs: of `refs`, and the lists of declarations
+  Vec<StaticAssertD> asserts;
+  Vec<char> text;        // the texts of static_assert-messages
 };
 
 struct Diag {

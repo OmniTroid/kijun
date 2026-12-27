@@ -53,6 +53,9 @@ const char* charLiteral(const Target& t, const Dialect& d, Str text, CharLit& ou
 struct StrLit {
   CharKind kind;
   Vec<u64> units;  // code units as bit patterns, with the terminating null
+  // It contains a numeric-escape-sequence or a conditional-escape-sequence, which an unevaluated-string does
+  // not ([lex.string.uneval]/2; StrLit.escapes in Literal.lean).
+  bool escapes = false;
 };
 // Phase 5 and [lex.string]/7 to /10 for a run of adjacent string-literals.
 const char* stringLiteral(const Target& t, const Dialect& d, const Str* texts, u32 n, StrLit& out,
