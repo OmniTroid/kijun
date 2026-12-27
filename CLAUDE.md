@@ -132,7 +132,8 @@ DESIGN.md, build order).
   object bind, with the policy entry of [expr.call]/7 for parameters with reference members (S45, below); and the
   constant evaluation of conversions between pointers to base and derived classes, with the policy's second choice of
   when a parameter is destroyed (S46, below); and [dcl.ambig.res] by the tracked draft: sizeof's nofun-type-id and the
-  trial parse after a declarator's `(` (S47, below).
+  trial parse after a declarator's `(` (S47, below); and temporaries of class type created within constant
+  expressions (S48, below).
   `tests/run/run.py` checks each
   program's result against its expectation and against binaries built by the
   compilers.
@@ -1148,11 +1149,47 @@ DESIGN.md, build order).
   Clang and GCC, 4 probes), `sizeof-function-type-accepted`, `alignof-function-type`,
   `sizeof-trailing-return-type-expression`, `object-declaration-trailing-return-type` (GCC), `alignof-expression`,
   `cstyle-cast-value-initialization` (Clang and GCC).
-- Next: what S47 leaves: a proof that `constInit` accepts everything it accepted before S46 (monotone; the snapshot shows
-  it, no proof), and [class.temporary]/3's copies of trivially copyable parameters if a policy entry needs them (none
-  does); then class
-  temporaries within constant expressions (`later-cast-ref-temp-class-constant.cpp`, S41's `static_assert(S{3}.v ==
-  3)`); then `dynamic_cast` in constant initializers (`later-dyncast-constexpr.cpp`; `void* v =
+- Temporaries of class type within constant expressions, and `constInit`'s monotonicity (S48, MODEL.md 9.2, DESIGN.md
+  step 5). The temporary materialization conversion of a class prvalue no reference extends (`TExpr.temp (.classT c)
+  v`, a const object or not) creates an object whose lifetime begins within the evaluation ([expr.const.core]/2) and
+  ends at the end of the full-expression ([class.temporary]/4): `constPath` gives it a root of its own, `CRoot.temp ty
+  vals` (C++ `RootK::Temp`, the TK::Temp node, its values computed when read), whose values `tempVals`/`tempValsL` (in
+  the evaluators' mutual block, structural) take from the prvalue's initialization: `build` with brace elision,
+  designators, aggregate bases and constant default member initializers, `zero`, a copy of a constant object or of
+  another such temporary (`Consts.copyOf`), a prvalue conditional's selected operand, a comma's right operand; read by
+  `constCell` (`constRead`, `cellWhy`: a non-active union member `inactive`). Not constant: a user-provided constructor
+  (`call`, as before), a temporary whose destruction invokes a non-constexpr function (a user-provided destructor, or a
+  base's or non-variant member's, [class.dtor]/9, /13; `Consts.userDtors`, kept across `Env.after`; `whyNot` gives
+  `call` after the initialization's rule), undefined operations. [I] Two such temporaries are two objects whatever their
+  values ([intro.object]/9; `cmpPtr`, `CPtr.diff`, C++ `sameRoot`); [I] a temporary with a scalar of pointer type, or a
+  bit-field read, stops (`CScalar`); [I] a constant initializer's pointer into one after its full-expression
+  (`NotConstant.tempResult`, CWG1634: the temporary's storage duration is unspecified) stops, and `constInit` never
+  accepts it. Where a constant expression is required and the expression has a class temporary `whyNot` cannot judge,
+  `Env.constStop` (C++ `constStop`) stops instead of calling it ill-formed (enumerators, bit-field widths, case labels,
+  narrowing, static data members' in-class initializers, `Env.classify`). The pure block `constInit`...`whyNotL`,
+  `Env.userFn` and `Env.notUsable` moved before `narrowing` in Elab.lean (no change). No event, read or schema field:
+  every log and every earlier outcome and message is unchanged but `later-cast-ref-temp-class-constant.cpp`'s (now
+  `cast-ref-temp-class-constant.cpp`, running). Bugs of earlier steps found and fixed, in both tools, present since class
+  prvalues' member access and these contexts entered the subset (before S1): `enum E { a = S{5}.v };`, `int b :
+  S{3}.w;` and `case S{1}.w:` called ill-formed; `char c{S{1}.w};` called narrowing; `int x = S{5}.v;` at namespace
+  scope dynamic initialization (a `y = f()` defined earlier that reads `x` returned 0; Clang and GCC return 5); and, since
+  S40, a copy by a trivial copy constructor of a constexpr object at namespace scope (`M m = cm;`) was dynamic
+  initialization, now constant (`constInit` through `Consts.copyOf`, also for `M n = N{{3, 4}, 5}.m;`;
+  `constexpr-class-copy-order.cpp`).
+  `Formal/ConstMono.lean` (S47's open item): `mono_all` (S45's four evaluators, copied as `S45.*` from `5deac27`: where
+  one gives a value today's gives the same, by mutual functional induction, `S45.constEval.mutual_induct`, whose motives
+  are ordered constEval, constMemPtr, constPtr, constPath), `constAddr_static`, `addr_mono`, `constInit_mono`; it holds
+  for S48's evaluators unchanged. `Formal/ClassTemp.lean` (`constPath_temp`, `constPath_constObj_temp`,
+  `constPath_temp_userDtor`, `tempValsL_lit`, `tempVals_build_lit`, `constRead_temp`, `constRead_temp_member`,
+  `cmpPtr_temp_ne_eq`, `diff_temp`, `staticPtr_temp`, `constInit_addr_temp`, `whyNot_temp_userDtor`);
+  `Formal/ConstValue.lean`'s `diff_add` restated for pointers into objects that are not such temporaries. Catalogue: probe 2
+  of `constexpr-value-initialization-dmi` (GCC rejects `S().v` with a default member initializer).
+- Next: what S48 leaves: a temporary's scalars of pointer type (`CScalar`; the roots and `CVal` mutually defined, with
+  a hand-written equality), bit-fields read from a temporary (with the machine's bit-field values), a constexpr
+  variable initialized by a comma or a conditional whose operand is a class prvalue
+  (`later-constexpr-class-prvalue-comma-variable.cpp`), and the dangling results of CWG1634 if it is resolved
+  (`later-constexpr-class-temporary-dangling-order.cpp`); [class.temporary]/3's copies of trivially copyable parameters
+  only if a policy entry needs them (none does); then `dynamic_cast` in constant initializers (`later-dyncast-constexpr.cpp`; `void* v =
   dynamic_cast<void*>(&d);` is dynamic today), with [expr.const.core]/2's constexpr-unknown dynamic types and the
   catalogue's candidate Core issue; the C-style casts of CWG 2878 if it is resolved; then a const_cast of a bit-field if
   the draft settles it;

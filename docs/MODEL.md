@@ -1744,7 +1744,7 @@ are `Consts.unusable`, and reading one is `NotConstant.readTemp` (ill-formed wit
 their values were read, a bug of S41: `ill-constexpr-reference-nonconst-temporary.cpp`). A scalar temporary created
 within the evaluation, a cast's to a reference type (`static_cast<const int&>(2) == 2`, `CR{4}`), is the value of its
 prvalue (`constEval` of `load (temp (basic _) v)`; [expr.const.core]/2: its lifetime began within the evaluation); a
-class temporary within a constant expression stops, as it did (`later-cast-ref-temp-class-constant.cpp`).
+class temporary within a constant expression is S48's `CRoot.temp` (below; before S48 it stopped).
 
 **[D]** (S44) `reachedExtends` goes on into the value of each extended temporary it reaches and into the class
 prvalues' initializations there (`build`), so the temporaries an aggregate's reference members extend, and recursively
@@ -1807,6 +1807,77 @@ composite pointer type, `static_cast<B*>(&d) != static_cast<B*>(&e)` (`constexpr
 `int* q = &d.a;` for a member of one, and a downcast of an address of a static object are constant initialization
 ([basic.start.static]/2; before S46 dynamic, MODEL 14's [I] of S21), and constexpr pointers and usable references of
 these forms keep their values in `Consts`. `dynamic_cast` is not evaluated (MODEL 14). `Formal/BaseConst.lean`.
+S46 is monotone (proved in S48, `Formal/ConstMono.lean`): `mono_all`, wherever S45's `constEval`, `constPtr`,
+`constMemPtr` or `constPath` (copied from `5deac27` as `S45.*`) gives a value, today's gives the same, by their mutual
+functional induction with the hypothesis `old = some v → new = some v`; `constAddr_static`, a glvalue `constAddr`
+accepts designates by today's `constPath` an object with static storage duration, so where today's `constPtr` finds
+an address S45's did not, `staticPtr` holds; and `constInit_mono`, `S45.constInit fuel e = true → constInit fuel e =
+true`. It is stated for today's evaluators, so S48's additions keep it.
+
+**[D]** (S48) Temporaries of class type created within a constant evaluation. The temporary materialization conversion
+of a class prvalue that no reference extends (`TExpr.temp (.classT c) v`, a const object or not: `constObj`; [conv.rval],
+[class.temporary]/1, /2's note: member access and `.*` on a class prvalue, [expr.ref]/2, [expr.mptr.oper], a cast to a
+reference type, a discarded-value expression) creates an object whose lifetime begins within the evaluation
+([expr.const.core]/2) and ends as the last step of the full-expression ([class.temporary]/4). `constPath` gives it a root
+of its own, `CRoot.temp ty vals` (C++ `RootK::Temp`, the TK::Temp node, whose values are computed again when read):
+its type and the values of its scalars by their paths, last write first, as `Consts.vals` keeps a constant object's, so
+`constRead` is `constCell` on them (a union's active member the one written last; a non-active member `inactive`,
+[expr.const.core]/2, by `cellWhy`). The values are those its prvalue's initialization gives (`tempVals`, `tempValsL`,
+in the evaluators' mutual block, structural on the tree): aggregate initialization with brace elision, designators,
+aggregate base classes and constant default member initializers (`build`, `inThis`), value-initialization (`zero`
+first, [dcl.init.general]/8), a copy of a constant object or of another such temporary by a trivial copy constructor
+(`load (classT _)`, `Consts.copyOf`), the operand a constant condition selects of a prvalue conditional ([expr.cond]/7)
+and a comma's right operand ([expr.comma]/1); a user-provided constructor gives none, and `whyNot` finds `call` as
+before. So `S{3}.v`, `S{}.w`, `N{{1, 2}, 3}.m.b`, `D{{4}, 2}.u`, `U{.b = 5}.b`, `(c ? S{1} : S{2}).v`, `(S{1}, S{2}).v`,
+`S{1, 6}.*pm`, `A{{1, 2}}.a[1]`, `S(s).v` for a constexpr `s`, `(&static_cast<const S&>(S{1, 2}))->w` and a discarded
+`(S{1}, 4)` are constant. Every caller that requires a constant expression reads them: static_assert, constexpr
+variables and the const integer variables usable in constant expressions, enumerators ([dcl.enum]/5), bit-field widths
+([class.bit]/1), case labels ([stmt.label]/2), the constant sources that do not narrow ([dcl.init.list]/7), static data
+members' in-class initializers, constant initialization ([basic.start.static]/2: `int x = S{5}.v;` at namespace scope,
+before S48 dynamic) and folded block statics; a constexpr variable copied from one (`constexpr M m = N{{1, 2}, 3}.m;`,
+`constInitCx`, `constVals` through `Consts.copyOf`). Not constant, by `whyNot`: a temporary whose destruction invokes a
+non-constexpr function, a user-provided destructor or the destructor of a base class or a non-variant member with one
+([class.dtor]/9: "A defaulted destructor is a constexpr destructor", /13; `Consts.userDtors`, kept with the complete
+classes across `Env.after`), `NotConstant.call` after its initialization's own rule ([intro.execution]/5's example: the
+full-expression includes the destruction of temporaries; Clang and GCC reject `constexpr int x = T{5}.v;` for `struct T
+{ int v; ~T() {} };` and initialize `int x = T{5}.v;` dynamically); a read of a non-active member; undefined operations
+(a subscript out of bounds). Where a constant expression is required and the expression has a class temporary whose
+evaluation the subset cannot decide (`whyNot` gives `unknown`), `Env.constStop` stops instead of calling the program
+ill-formed (enumerators, bit-field widths, case labels, narrowing, static data members, and `Env.classify` for a
+variable left to dynamic initialization). Bugs of earlier steps found and fixed, in both tools, present since class
+prvalues' member access and these contexts were in the subset (before S1): `enum E { a = S{5}.v };`, `struct Q { int b
+: S{3}.w; };` and `case S{1}.w:` were called ill-formed, `char c{S{1}.w};` was called narrowing, and `int x = S{5}.v;`
+at namespace scope was dynamic initialization (a `y = f()` defined before it read 0; Clang and GCC read 5);
+`static_assert(S{3}.v == 3)` stopped (S41's case); and, since S40, a copy by a trivial copy constructor of a constexpr
+object (`M m = cm;` at namespace scope) was dynamic initialization: `constInit` now accepts a copy of a constant object
+or of such a temporary (`load (classT _)` through `Consts.copyOf`; [class.copy.ctor]/12, /13: "The implicitly-defined
+constructor is constexpr", /15), so `M m = cm;` and `M n = N{{3, 4}, 5}.m;` are constant initialization
+(`constexpr-class-copy-order.cpp`). `Formal/ClassTemp.lean`.
+
+**[I]** (S48) Identity ([intro.object]/9): a temporary created within the evaluation is never one object with another
+root, and two such roots are two objects whatever their values (`cmpPtr`: `a.root != b.root || a.root.isTemp`; `CPtr.diff`
+not constant; C++ `sameRoot` false for `RootK::Temp`). The subset has no way to form two pointers into one such
+temporary within one evaluation (no function is constexpr, and no variable keeps a pointer to one), so every two
+pointers into such roots that one comparison meets come from two materializations; Clang and GCC agree
+(`&static_cast<const S&>(S{1}) != &static_cast<const S&>(S{1})`, `constexpr-class-temporary-identity.cpp`). Constexpr
+functions would need an identity per materialization (a counter threaded through the evaluation).
+
+**[I]** (S48) A temporary's scalar of pointer type is not represented (`CScalar`: integers and member pointer values
+only, since the roots are not mutually defined with `CVal`, whose equality Lean does not derive for mutual nested
+types): its temporary has no root and its constant evaluation stops (`later-constexpr-class-temporary-pointer-member.cpp`),
+as does a bit-field of one (MODEL 14: the machine decides bit-field values;
+`later-constexpr-class-temporary-bit-field.cpp`).
+
+**[I]** (S48) A result that points into such a temporary after the full-expression ended (`constexpr const int* p =
+&static_cast<const S&>(S{1}).v;`, `const int* p = ...` at namespace scope): its lifetime ended ([class.temporary]/4), and
+whether the pointer value is then invalid ([basic.compound]/3, /6: a pointer is valid in the context of an evaluation
+only before the end of the duration of the region of storage of its object; not a constant expression by
+[expr.const.const]/4) or points to an object that is not constexpr-referenceable ([expr.const.init]/2, /3) depends on the
+temporary's storage duration, which the draft does not specify ([basic.stc.general]/2 associates static, thread and
+automatic storage duration with temporaries without saying which; CWG1634). `NotConstant.tempResult` and
+`Env.constStop` stop, naming the case; `constInit` never accepts it (`CRoot.static` is false for such a root, so
+`staticPtr` fails, `Formal/ClassTemp.lean`'s `constInit_addr_temp`), and no value pointing into one is kept. Clang and GCC
+reject the constexpr variable and initialize the other dynamically (`later-constexpr-class-temporary-dangling-order.cpp`).
 
 Potentially-constant references ([expr.const.init]/6: "it has reference ... type"): a reference declared with an
 initializer is classified as a constexpr variable's initialization is (`Env.potentialRef` with `constexprVerdict`):

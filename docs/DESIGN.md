@@ -883,7 +883,12 @@ Where the work actually stands, and what was deliberately done out of order:
   (CWG2228; `sizeof(X())` the size of a value-initialized `X`), a purely syntactic trial parse after a declarator's `(`
   telling a parameter-declaration-clause from an initializer (`Q q(M(1));` an object, `S v(int(a));` a function, with
   /1's trailing-return-type sentence), redundant parentheses around a parameter's declarator-id, and a folded block
-  static's pointer into a virtual base class subobject, no event, read or schema field new (S47), and so is overloading of functions, member functions,
+  static's pointer into a virtual base class subobject, no event, read or schema field new (S47), and temporaries of
+  class type created within a constant evaluation (`S{5}.v` in enumerators, bit-field widths, case labels, constant
+  sources that do not narrow, static_assert, constexpr variables and constant initialization; not constant where the
+  temporary's destruction invokes a user-provided destructor; two temporaries two objects), with the proof that
+  `constInit` accepts everything it accepted before S46, no event, read or schema field new (S48), and so is
+  overloading of functions, member functions,
   constructors and assignment operators (S3, S4); templates are not.
 - Step 1 is built for what the subset uses (S6):
   - the schema generator, with one schema, the event log and the tables of entities
