@@ -530,12 +530,12 @@ def catalogue : List Entry := [
     switch := none
     clang := .has probed, gcc := .lacks probed, msvc := .unknown },
   { id := "dmi-reference-temporary", kind := .extension, rules := ["[class.base.init]/13"]
-    standard := "A temporary expression bound to a reference member from a default member initializer is ill-formed where the initializer is used, as by default-initialization."
+    standard := "A temporary expression bound to a reference member from a default member initializer is ill-formed where the initializer is used, as by default-initialization; a static_cast's result designating the temporary it binds is one ([class.temporary]/6, probe 2)."
     behavior := "GCC accepts it, without a diagnostic in its default mode; the member dangles once the constructor returns."
     switch := none
     clang := .lacks probed, gcc := .has probed, msvc := .unknown },
   { id := "meminit-reference-temporary", kind := .extension, rules := ["[class.base.init]/8"]
-    standard := "A temporary expression bound to a reference member in a mem-initializer is ill-formed."
+    standard := "A temporary expression bound to a reference member in a mem-initializer is ill-formed; a static_cast's result designating the temporary it binds is one ([class.temporary]/6, probe 2)."
     behavior := "GCC accepts it, with a warning only; the member dangles once the constructor returns."
     switch := none
     clang := .lacks probed, gcc := .has probed, msvc := .unknown },
@@ -1043,7 +1043,27 @@ def catalogue : List Entry := [
     standard := "[I] (MODEL.md 9.1) The lifetime of a const aggregate begins when its initialization is complete, so a member modified through `const_cast<S&>(s)` during the aggregate initialization of a later member is not a modification of a const object during its lifetime, and a constant expression may do it."
     behavior := "GCC 16 rejects the constant expression (\"modifying a const object\"); Clang accepts it."
     switch := none
-    clang := .lacks probed, gcc := .has probed, msvc := .unknown }
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "functional-braced-reference-temporary", kind := .nonconforming, rules := ["[expr.type.conv]/2", "[dcl.init.list]/3.9", "[dcl.init.ref]/5"]
+    standard := "Functional notation to a reference type with a braced-init-list direct-initializes an invented reference from it: with one element whose type the referenced type is reference-related to, the reference is initialized from that element and binds directly to an lvalue, so `CR{i}` for `typedef const int& CR;` refers to `i` (probe 1) and `R{i}` for `typedef int& R;` is well-formed and refers to `i` (probe 2)."
+    behavior := "GCC 16 binds a temporary holding the value of `i` (probe 1) and rejects probe 2 (\"cannot bind non-const lvalue reference ... to an rvalue\"); for a variable `const int& r{i};` it binds directly. Clang binds directly."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "dynamic-cast-lifetime-extension", kind := .nonconforming, rules := ["[class.temporary]/6", "[expr.dynamic.cast]/3", "[expr.dynamic.cast]/9"]
+    standard := "A dynamic_cast converting, without a user-defined conversion, a glvalue operand that is a temporary expression to a glvalue that refers to a subobject of its object (probe 1, to a base class) or to its complete object (probe 2, to a derived class) extends the temporary's lifetime to the reference's."
+    behavior := "GCC 16 destroys the temporary at the end of the full-expression, leaving the reference dangling; Clang extends it."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "cstyle-cast-reference-temporary", kind := .missing, rules := ["[expr.cast]/4", "[expr.static.cast]/5", "[expr.const.cast]/4"]
+    standard := "[I] By the letter of [expr.cast]/4, `(int&)1` is neither a const_cast (/4 converts an lvalue) nor a static_cast (`int& t(1);` is ill-formed) but a static_cast to `const int&`, the only intermediate type that works, followed by a const_cast: well-formed, an lvalue referring to a const temporary. CWG 2878 (open) questions that model for C-style casts to reference types, so the reference stops (MODEL.md 14)."
+    behavior := "Clang 21 and GCC 16 reject it (\"C-style cast from rvalue to reference type\", \"invalid cast of a prvalue expression\")."
+    switch := none
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "cstyle-cast-reference-const-prvalue", kind := .missing, rules := ["[expr.cast]/4", "[expr.static.cast]/5", "[expr.const.cast]/4"]
+    standard := "[I] By the letter of [expr.cast]/4, `(S&)CS{1}` for `typedef const S CS;` is a static_cast to `const S&` binding the prvalue's temporary followed by a const_cast, well-formed (CWG 2878, open, which has this form as `(B&)f()`; the reference stops, MODEL.md 14)."
+    behavior := "Clang 21 rejects it (\"C-style cast from rvalue to reference type\"); GCC 16 accepts it."
+    switch := none
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown }
 ]
 
 /-- The catalogue and the dialects agree: where an entry is modelled and a compiler's
