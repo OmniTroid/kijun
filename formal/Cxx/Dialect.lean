@@ -995,7 +995,7 @@ def catalogue : List Entry := [
     switch := none
     clang := .has probed, gcc := .has probed, msvc := .unknown },
   { id := "duplicate-constexpr-specifier", kind := .extension, rules := ["[dcl.spec.general]/2"]
-    standard := "At most one of constexpr, consteval and constinit appears in a decl-specifier-seq: `constexpr constexpr int x = 1;` (probe 1), the member-declaration `static constexpr constexpr int n = 1;` (probe 2) and `constexpr S constexpr s{1};`, one before and one after a type name (probe 3), are ill-formed."
+    standard := "At most one of constexpr, consteval and constinit appears in a decl-specifier-seq: `constexpr constexpr int x = 1;` (probe 1), the member-declaration `static constexpr constexpr int n = 1;` (probe 2) and `constexpr S constexpr s{1};`, one before and one after a type name (probe 3), are ill-formed, and so are `constexpr constexpr int f() { return 1; }` (probe 4) and the constructor `constexpr constexpr S() {}` (probe 5)."
     behavior := "Clang accepts them with a warning (-Wduplicate-decl-specifier); GCC rejects them."
     switch := none
     clang := .has probed, gcc := .lacks probed, msvc := .unknown },
