@@ -469,8 +469,9 @@ inductive Stmt where
   /-- A function declaration at block scope ([dcl.meaning.general]/3): its line, return type, name and
   parameters, the event that binds its name in the block scope and what the innermost lookup found
   before it, and the innermost enclosing namespace, to which the function belongs (`none` for the
-  global namespace). The return type is const-qualified (`FunDef.retConst`) and the type. -/
-  | funDecl : Nat → Bool → Ty → String → List Param → Nat → Ref → Option Lookup.NsId → Stmt
+  global namespace). The return type is const-qualified (`FunDef.retConst`) and the type. Last, whether it is
+  declared `constexpr` ([dcl.constexpr]/1, /2; S51). -/
+  | funDecl : Nat → Bool → Ty → String → List Param → Nat → Ref → Option Lookup.NsId → Bool → Stmt
   /-- A using-declaration at block scope, one using-declarator ([namespace.udecl]/1, footnote: one with
   several is a sequence of using-declarations): it declares a name and does nothing at run time. -/
   | usingD : Nat → UsingDecl → Stmt
@@ -597,6 +598,8 @@ structure MethodDef where
   bit-fields included) and of nested classes and enumerations declared before it, by which semantic
   analysis reaches its point of declaration among them ([basic.scope.pdecl]/1). -/
   place : Nat × Nat := (0, 0)
+  /-- Declared `constexpr` ([dcl.constexpr]/1, /2): a constexpr function, constructor or destructor (S51). -/
+  constexpr : Bool := false
 
 end
 
@@ -641,6 +644,8 @@ structure FunDef where
   /-- Declared `inline` ([dcl.inline]/2): an inline function, which a definition before its first inline
   declaration makes ill-formed (/4). -/
   inline : Bool := false
+  /-- Declared `constexpr` ([dcl.constexpr]/1, /2): a constexpr function, constructor or destructor (S51). -/
+  constexpr : Bool := false
 
 inductive TopDecl where
   | func : FunDef → TopDecl

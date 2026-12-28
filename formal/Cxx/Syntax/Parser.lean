@@ -745,9 +745,27 @@ def inlineNotVariable : String :=
 def inlineInBlock : String :=
   "'inline' on a block scope declaration ([dcl.inline]/1)"
 
-/-- The stop for a constexpr function ([dcl.constexpr]/2), outside the subset. -/
-def constexprFunction : String :=
-  "a constexpr function is not in the reference yet"
+/-- The stop for an immediate function ([dcl.constexpr]/2, [expr.const.imm]), outside the subset (S51; before S51
+every constexpr function stopped, "a constexpr function is not in the reference yet"). -/
+def immediateFunction : String :=
+  "an immediate function is not in the reference yet"
+
+/-- [dcl.spec.general]/2: the message for two of `constexpr`, `consteval` and `constinit`. -/
+def constexprTwice : String :=
+  "at most one of 'constexpr', 'consteval' and 'constinit' in a decl-specifier-seq ([dcl.spec.general]/2)"
+
+/-- [dcl.constexpr]/2, [dcl.spec.general]/2: a declaration whose leading keywords (those of `specScan`, `constexpr`,
+`inline`, `explicit` and `virtual`) include `consteval`: ill-formed beside `constexpr`, otherwise an immediate function
+or a misplaced `consteval`, which stops (S51). Nothing for the others. -/
+def immediateCheck (ts : List Token) : Except Err Unit :=
+  let rec keys : List Token → List String
+    | { tok := .keyword k, .. } :: rest =>
+      if specScan.contains k || ["constexpr", "consteval", "inline", "explicit", "virtual"].contains k then k :: keys rest else []
+    | _ => []
+  let ks := keys ts
+  if !ks.contains "consteval" then pure ()
+  else if ks.contains "constexpr" || ks.count "consteval" > 1 then fail ts constexprTwice
+  else fail ts immediateFunction
 
 /-- [dcl.spec.general]/2, [dcl.constexpr]/1, [dcl.inline]/1: what a declaration with `cx` `constexpr` and
 `inl` `inline` specifiers among its leading keywords cannot have, after `takeSpecs` took them: a second
@@ -2581,6 +2599,30 @@ def freshMember (st : State) (n : String) (ts : List Token) (anon : Bool := fals
   | some (some _, false) => if anon then fail ts (anonConflictMessage n) else pure ()
   | _ => pure ()
 
+/-- Whether the tokens, after leading `explicit` and `virtual`, begin a constructor of the class named `cls` (its name
+and `(`) or a destructor (`~`). -/
+def ctorSpecial (cls : String) (ts : List Token) : Bool :=
+  let rest := ts.dropWhile fun t => match t.tok with
+    | .keyword k => k == "explicit" || k == "virtual"
+    | _ => false
+  isPunct "~" rest || match rest with
+    | { tok := .ident c, .. } :: { tok := .punct "(", .. } :: _ => c == cls && cls != ""
+    | _ => false
+
+/-- [class.ctor.general]/1, [class.dtor]/1: the `constexpr` specifiers among the leading `constexpr`, `explicit` and
+`virtual` of a member-declaration that declares a constructor of the class named `cls` (its name and `(`) or a
+destructor (`~`): how many, and the tokens without them; none, and the tokens as they are, for any other
+member-declaration (S51). -/
+def ctorConstexpr (cls : String) (ts : List Token) : Nat × List Token :=
+  let rec go : List Token → Nat × List Token
+    | t@{ tok := .keyword k, .. } :: rest =>
+      if k == "constexpr" then let (n, r) := go rest; (n + 1, r)
+      else if k == "explicit" || k == "virtual" then let (n, r) := go rest; (n, t :: r)
+      else (0, t :: rest)
+    | ts => (0, ts)
+  let (n, ts') := go ts
+  if n > 0 && ctorSpecial cls ts' then (n, ts') else (0, ts)
+
 /-- member-declarator-list after the decl-specifier-seq, up to and including `;`
 ([class.mem.general]). Each member's name is declared in the class scope. -/
 def memberDeclarators (st : State) (cid : Lookup.ClassId) (fuel : Nat) (c : Bool) (b : Ty) (acc : Access) (out : MemberAcc) (first : Bool)
@@ -2611,8 +2653,7 @@ def memberDeclarators (st : State) (cid : Lookup.ClassId) (fuel : Nat) (c : Bool
     if isPunct "(" ts then do
       -- [class.mem.general]/1: no initializer in parentheses, so the `(` begins parameters-and-qualifiers or nothing
       if !couldBeParams st (ts.drop 1) then fail ts memberParenInit else
-      -- a member function, [class.mfct]
-      if cx then fail ts constexprFunction else
+      -- a member function, [class.mfct]; a constexpr one ([dcl.constexpr]/2, S51)
       if unknown then fail ts "a function cannot return an array" else   -- [dcl.fct]/11
       if virt && n == "operator=" then fail ts "a virtual assignment operator is not in the reference yet" else
       let ((ps, st, psc), ts) ← paramClause st false (ts.drop 1)
@@ -2634,7 +2675,7 @@ def memberDeclarators (st : State) (cid : Lookup.ClassId) (fuel : Nat) (c : Bool
       let m : MethodDef := { name := n, ret := t, retConst := topConst dc t, params := ps, const := cq, access := acc, body := none, line := line,
                              deleted := del, defaulted := dft, static := stc, refQual := rq, id := some st.len,
                              virt := virt, pure := isPure, override := ovr, final := fin, noexcept := nx,
-                             place := (out.data.length, out.nested.length) }
+                             place := (out.data.length, out.nested.length), constexpr := cx }
       -- a member function's event, for [namespace.udecl]/8 (`State.memberFns`)
       let st := { st.declareMember cid acc n .nonType with memberFns := ⟨st.len⟩ :: st.memberFns }
       if isPunct "{" ts then
@@ -2792,6 +2833,15 @@ def memberSpec (st : State) (cls : String) (cid : Lookup.ClassId) (fuel : Nat) (
       match laterDeclaration ts with
       | some what => fail ts s!"{what} is not in the reference yet"
       | none =>
+      -- [dcl.constexpr]/2: `consteval` stops (an immediate function), beside `constexpr` it is ill-formed (S51)
+      match immediateCheck ts with
+      | .error e => .error e
+      | .ok () =>
+      -- [class.ctor.general]/1, [class.dtor]/1: `constexpr` among the decl-specifiers of a constructor or a
+      -- destructor (S51; before, a stop), at most once ([dcl.spec.general]/2)
+      let (ncx, ts) := ctorConstexpr cls ts
+      if ncx > 1 then fail ts constexprTwice else
+      let scx := ncx > 0
       -- the function-specifier `virtual`, at most once, only in a function declaration
       -- ([dcl.fct.spec]/1), and that of a non-static member function (/2)
       let virt := isKw "virtual" ts
@@ -2929,7 +2979,7 @@ def memberSpec (st : State) (cls : String) (cid : Lookup.ClassId) (fuel : Nat) (
         let (nx, ts) := implNoexcept ts
         let m : MethodDef := { name := cls, ret := .basic .void, params := ps, const := false, access := acc,
                                body := none, line := line, ctor := true, explicit := explicit, noexcept := nx,
-                               place := (out.data.length, out.nested.length) }
+                               place := (out.data.length, out.nested.length), constexpr := scx }
         if isPunct "=" ts && isKw "default" (ts.drop 1) then do
           let (_, ts) ← expect ";" (ts.drop 2)
           memberSpec st cls cid fuel acc { out with methods := ({ m with defaulted := true }, none) :: out.methods } ts
@@ -2961,7 +3011,7 @@ def memberSpec (st : State) (cls : String) (cid : Lookup.ClassId) (fuel : Nat) (
           if isPure && isPunct "{" ts then fail ts "a function declaration with both a pure-specifier and a definition" else
           let m : MethodDef := { name := "~" ++ cls, ret := .basic .void, params := [], const := false, access := acc,
                                  body := none, line := l, dtor := true, virt := virt, pure := isPure, override := ovr, final := fin,
-                                 place := (out.data.length, out.nested.length) }
+                                 place := (out.data.length, out.nested.length), constexpr := scx }
           if isPunct "=" ts && isKw "default" (ts.drop 1) then do
             let (_, ts) ← expect ";" (ts.drop 2)
             memberSpec st cls cid fuel acc { out with methods := ({ m with defaulted := true }, none) :: out.methods } ts
@@ -2989,7 +3039,7 @@ def memberSpec (st : State) (cls : String) (cid : Lookup.ClassId) (fuel : Nat) (
             else if isKw "inline" ts then
               if inl then fail ts "duplicate 'inline'" else specs stc true cx virt n (ts.drop 1)
             else if isKw "constexpr" ts then
-              if cx then fail ts "at most one of 'constexpr', 'consteval' and 'constinit' in a decl-specifier-seq ([dcl.spec.general]/2)"
+              if cx then fail ts constexprTwice
               else specs stc inl true virt n (ts.drop 1)
             else if isKw "virtual" ts then
               if virt then fail ts "duplicate 'virtual'" else specs stc inl cx true n (ts.drop 1)   -- [dcl.fct.spec]/1
@@ -3004,9 +3054,6 @@ def memberSpec (st : State) (cls : String) (cid : Lookup.ClassId) (fuel : Nat) (
         if stc && isKw "union" ts && isPunct "{" (ts.drop 1) &&
             (match balanced 0 [] (ts.drop 1) with | .ok (_, rest) => isPunct ";" rest | .error _ => false) then
           fail ts "an anonymous union declaration at class scope has a storage-class-specifier ([class.union.anon]/2)"
-        else
-        if cx && (isPunct "~" ts || match ts with | { tok := .ident n, .. } :: { tok := .punct "(", .. } :: _ => n == cls | _ => false) then
-          fail ts "a constexpr constructor or destructor is not in the reference yet"
         else
         if (stc || inl || cx) && (startsClassDef ts || startsEnumDef ts || isPunct "~" ts ||
             match ts with | { tok := .ident n, .. } :: { tok := .punct "(", .. } :: _ => n == cls | _ => false) then
@@ -3412,6 +3459,8 @@ def simple (st : State) (fuel : Nat) : P (Stmt × State) := fun ts =>
     let line := lineOf ts
     -- [dcl.spec.general]/1: `static`, `constexpr` and `inline` after a type name or a class-specifier
     let ts := specsFirst ts
+    -- [dcl.constexpr]/2: `consteval` (S51)
+    immediateCheck ts
     let asExpr : Except Err ((Stmt × State) × List Token) := do
       let (e, ts) ← expression st depthLimit ts
       let (_, ts) ← expect ";" ts
@@ -3527,7 +3576,6 @@ def simple (st : State) (fuel : Nat) : P (Stmt × State) := fun ts =>
           | .ok ((n, dc, t, false), r@({ tok := .punct "(", .. } :: r1)) =>
             -- [dcl.ambig.res]/1
             if couldBeParams st r1 then do
-              if cx then fail r constexprFunction else
               notTypedef st n r
               let ((ps, st', _), ts) ← paramClause st true r1
               funTail ts
@@ -3537,7 +3585,7 @@ def simple (st : State) (fuel : Nat) : P (Stmt × State) := fun ts =>
               let (_, ts) ← expect ";" ts
               let prior := priorRef st' n
               let (st', id) := declareId st' n .nonType
-              pure (some ((Stmt.funDecl line (topConst dc t) t n ps id prior (nsOf st.innermostNs), st'), ts))
+              pure (some ((Stmt.funDecl line (topConst dc t) t n ps id prior (nsOf st.innermostNs) cx, st'), ts))
             else pure none
           | _ => pure none : Except Err (Option ((Stmt × State) × List Token)))
         match fn with
@@ -3864,7 +3912,6 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
         notTypedef st n ts
         -- [dcl.link]/8: a variable so declared is treated as if declared `extern`, which the subset does not model
         if !isPunct "(" ts then fail ts "a variable declaration directly contained in a linkage-specification is not in the reference yet" else
-        if cx then fail ts constexprFunction else
         let (_, ts) ← expect "(" ts
         let ((ps, st, psc), ts) ← paramClause st true ts
         funTail ts
@@ -3874,12 +3921,12 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
           -- [dcl.link]/2: the declaration of a linkage-specification is a function definition too
           let (body, inner, ts) ← block (bodyScope st psc) depthLimit [] (ts.drop 1)
           let f : FunDef := { line := line, ret := t, retConst := topConst dc t, name := n, params := ps, body := some body, cLinkage := true, id := some id,
-                              prior := prior, ns := nsOf st.innermostNs, nsScope := st.innermostNs.id, inline := inl }
+                              prior := prior, ns := nsOf st.innermostNs, nsScope := st.innermostNs.id, inline := inl, constexpr := cx }
           topLevel emit (st.after inner) fuel (← emit out (.func f) (st.after inner)) braces ts
         else do
         let (_, ts) ← expect ";" ts
         let f : FunDef := { line := line, ret := t, retConst := topConst dc t, name := n, params := ps, body := none, cLinkage := true, id := some id, prior := prior,
-                            ns := nsOf st.innermostNs, nsScope := st.innermostNs.id, inline := inl }
+                            ns := nsOf st.innermostNs, nsScope := st.innermostNs.id, inline := inl, constexpr := cx }
         topLevel emit st fuel (← emit out (.func f) st) braces ts
       -- empty-declaration, [dcl.pre]
       | { tok := .punct ";", .. } :: rest => topLevel emit st fuel out braces rest
@@ -3899,6 +3946,8 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
         | _ => false
       -- [dcl.spec.general]/1: `static`, `constexpr` and `inline` after a type name or a class-specifier
       let ts := specsFirst ts
+      -- [dcl.constexpr]/2: `consteval` (S51)
+      immediateCheck ts
       -- [dcl.constexpr]/1, [dcl.inline]/1: `constexpr` and `inline` among the leading decl-specifiers of a
       -- declaration of a variable or a function
       let (cx, inl, ts) ← leadingSpecs (fun ts' => startsType st ts' || qualified ts') ts
@@ -4015,8 +4064,6 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
       let enclosingMsg := "the member is redeclared in a scope that does not contain it ([expr.prim.id.qual]/3)"
       if (match special with | some (id, _, _, _) => notEnclosing id | none => false) then fail ts enclosingMsg else
       if special.isSome && stat then fail ts staticMemberOutside else
-      -- [dcl.constexpr]/2: a constexpr constructor or destructor
-      if special.isSome && cx then fail ts "a constexpr constructor or destructor is not in the reference yet" else
       match special with
       | some (id, n, true, ts) => do
         -- a destructor defined outside its class ([class.mfct]/2)
@@ -4026,7 +4073,7 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
         let (_, ts) ← expect "{" ts
         let (body, inner, ts) ← block (ctn.enter .block) depthLimit [] ts
         let f : FunDef := { line := line, ret := .basic .void, name := "~" ++ n, params := [],
-                            body := some body, member := some id, dtor := true }
+                            body := some body, member := some id, dtor := true, constexpr := cx }
         topLevel emit (st.after inner) fuel (← emit out (.func f) (st.after inner)) braces ts
       | some (id, n, false, ts) => do
         -- a constructor defined outside its class ([class.mfct]/2), without a return type
@@ -4038,7 +4085,7 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
         let ((inits, body), inner) ← ctorBody (ctn.reenter psc) depthLimit ts rest.length
         let ts := rest
         let f : FunDef := { line := line, ret := .basic .void, name := n, params := ps, body := some body,
-                            member := some id, ctor := true, memInits := inits }
+                            member := some id, ctor := true, memInits := inits, constexpr := cx }
         topLevel emit (st.after inner) fuel (← emit out (.func f) (st.after inner)) braces ts
       | none => do
       -- names in the decl-specifier-seq and the declarator before the declarator-id have their
@@ -4066,7 +4113,6 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
         -- [I] the target scope, for the scope chain: that of the first nominable declaration found
         let tsc := ((prior.id.bind st.declScope).bind fun t => (st.nsScopes 1000 t).head?).getD sc
         if isPunct "(" rest then do
-          if cx then fail rest constexprFunction else
           -- [basic.scope.namespace]/1: after the declarator-id, in the scope of the target namespace
           -- and of those enclosing it
           let nst := st.inNamespace tsc.id
@@ -4077,7 +4123,7 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
           let (body, inner, ts) ← block (bodyScope nst psc) depthLimit [] ts
           let f : FunDef := { line := line, ret := qt, retConst := topConst qc qt, name := m, params := ps, body := some body, cLinkage := inC,
                               prior := refOf prior, ns := nsOf sc, nsScope := sc.id, qualified := true, static := stat,
-                              inline := inl }
+                              inline := inl, constexpr := cx }
           topLevel emit (st.after inner) fuel (← emit out (.func f) (st.after inner)) braces ts
         else
           -- a variable of the subset's namespace scope is declared by its definition (an extern
@@ -4097,7 +4143,6 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
       | some (id, { tok := .ident m, .. } :: rest) =>
         let ctn := st.inClass id
         if isPunct "(" rest then do
-          if cx then fail rest constexprFunction else
           -- the definition of a member function ([class.mfct]/2); after the declarator-id the
           -- names of the class scope are found ([basic.scope.class]/1)
           let ((ps, ctn, psc), ts) ← paramClause ctn false (rest.drop 1)
@@ -4109,7 +4154,7 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
           let (_, ts) ← expect "{" ts
           let (body, inner, ts) ← block (bodyScope ctn psc) depthLimit [] ts
           let f : FunDef := { line := line, ret := qt, retConst := topConst qc qt, name := m, params := ps, body := some body,
-                              member := some id, const := cq, refQual := rq, inline := inl }
+                              member := some id, const := cq, refQual := rq, inline := inl, constexpr := cx }
           topLevel emit (st.after inner) fuel (← emit out (.func f) (st.after inner)) braces ts
         else do
           -- `T C::name` not followed by `(`: the definition of a static data member at namespace
@@ -4122,7 +4167,6 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
           | [d] => topLevel emit (st.after inner) fuel (← emit out (.vars line [withSpecs false cx inl { d with member := some id, prior := {} }]) (st.after inner)) braces ts
           | _ => fail ts "a definition of a static data member with other declarators is not in the reference yet"
       | some (id, { tok := .keyword "operator", .. } :: { tok := .punct "=", .. } :: { tok := .punct "(", .. } :: rest) => do
-        if cx then fail rest constexprFunction else
         let ctn := st.inClass id
         let ((ps, ctn, psc), ts) ← paramClause ctn false rest
         let (cq, rq, ts) ← cvQualifiers ts
@@ -4132,7 +4176,7 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
         let (_, ts) ← expect "{" ts
         let (body, inner, ts) ← block (bodyScope ctn psc) depthLimit [] ts
         let f : FunDef := { line := line, ret := qt, retConst := topConst qc qt, name := "operator=", params := ps, body := some body,
-                            member := some id, const := cq, refQual := rq, inline := inl }
+                            member := some id, const := cq, refQual := rq, inline := inl, constexpr := cx }
         topLevel emit (st.after inner) fuel (← emit out (.func f) (st.after inner)) braces ts
       | some (_, rest) =>
         if isKw "operator" rest then
@@ -4147,7 +4191,6 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
       else if function then do
         -- [basic.start.main]/3: a program that declares main constexpr is ill-formed
         if cx && n == "main" && (nsOf st.innermostNs).isNone then fail ts "'main' is declared constexpr ([basic.start.main]/3)" else
-        if cx then fail ts constexprFunction else
         notTypedef st n ts
         let ((ps, st, psc), ts) ← paramClause st true (ts.drop 1)
         funTail ts
@@ -4157,7 +4200,7 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
         if isPunct ";" ts then
           let f : FunDef := { line := line, ret := t, retConst := topConst dc t, name := n, params := ps, body := none,
                               cLinkage := inC, id := some id, prior := prior, ns := nsOf st.innermostNs, nsScope := st.innermostNs.id,
-                              static := stat, inline := inl }
+                              static := stat, inline := inl, constexpr := cx }
           topLevel emit st fuel (← emit out (.func f) st) braces (ts.drop 1)
         else do
           let (_, ts) ← expect "{" ts
@@ -4165,7 +4208,7 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
           let (body, inner, ts) ← block (bodyScope st psc) depthLimit [] ts
           let f : FunDef := { line := line, ret := t, retConst := topConst dc t, name := n, params := ps, body := some body,
                               cLinkage := inC, id := some id, prior := prior, ns := nsOf st.innermostNs, nsScope := st.innermostNs.id,
-                              static := stat, inline := inl }
+                              static := stat, inline := inl, constexpr := cx }
           topLevel emit (st.after inner) fuel (← emit out (.func f) (st.after inner)) braces ts
       else do
         let ((ds, st), ts) ← initDeclarators st depthLimit c b (some (n, dc, t, unknown)) [] ts

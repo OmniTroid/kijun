@@ -4,7 +4,7 @@ MODEL.md 9.2; `CRoot.temp`, `tempVals`, `tempValsL`, `constPath`, `constRead`, `
 `whyNot` in `Cxx/Sema/Elab.lean`).
 
 - `constPath_temp`, `constPath_constObj_temp`: a class temporary whose prvalue's values constant evaluation finds, and
-  whose destruction invokes no non-constexpr function, is the root `CRoot.temp` with those values, its bit-fields' reduced
+  whose destruction invokes no non-constexpr function (S51: nor a user-provided constexpr destructor, `Consts.cxDtors`), is the root `CRoot.temp` with those values, its bit-fields' reduced
   (`bitVals`, S49), last write first;
   `constPath_temp_userDtor`: one whose destruction does has none.
 - `tempValsL_lit`, `tempVals_build_lit`: an aggregate initialization by literals gives its values at their paths.
@@ -20,17 +20,17 @@ namespace Elab
 
 theorem constPath_temp (t : Target) (L : Layouts) (consts : Consts) (c : Lookup.ClassId) (v : TExpr)
     (vals : List (List Nat × CVal)) (sc : List (List Nat × CScalar))
-    (hd : c ∉ consts.userDtors) (hv : tempVals t L consts v = some vals)
+    (hd : c ∉ consts.userDtors) (hx : consts.cxDtors.lookup c = none) (hv : tempVals t L consts v = some vals)
     (hs : (bitVals t L (.classT c) vals).mapM (fun (p, x) => x.scalar?.map (p, ·)) = some sc) :
     constPath t L consts (.temp (.classT c) v) = some { root := .temp (.classT c) sc.reverse } := by
-  simp [constPath, hd, hv, hs]
+  simp [constPath, hd, hx, hv, hs]
 
 theorem constPath_constObj_temp (t : Target) (L : Layouts) (consts : Consts) (c : Lookup.ClassId) (v : TExpr)
     (vals : List (List Nat × CVal)) (sc : List (List Nat × CScalar))
-    (hd : c ∉ consts.userDtors) (hv : tempVals t L consts v = some vals)
+    (hd : c ∉ consts.userDtors) (hx : consts.cxDtors.lookup c = none) (hv : tempVals t L consts v = some vals)
     (hs : (bitVals t L (.classT c) vals).mapM (fun (p, x) => x.scalar?.map (p, ·)) = some sc) :
     constPath t L consts (.constObj (.temp (.classT c) v)) = some { root := .temp (.classT c) sc.reverse } := by
-  simp [constPath, hd, hv, hs]
+  simp [constPath, hd, hx, hv, hs]
 
 theorem constPath_temp_userDtor (t : Target) (L : Layouts) (consts : Consts) (c : Lookup.ClassId) (v : TExpr)
     (hd : c ∈ consts.userDtors) :
@@ -86,7 +86,7 @@ theorem constInit_addr_temp (t : Target) (L : Layouts) (consts : Consts) (fuel :
   simp [hp, hs]
 
 theorem whyNot_temp_userDtor (t : Target) (L : Layouts) (consts : Consts) (notUsable : Lookup.VarId → Bool)
-    (userFn : Lookup.FunId → Bool) (fuel : Nat) (c : Lookup.ClassId) (v : TExpr)
+    (userFn : Lookup.FunId → Bool → NotConstant) (fuel : Nat) (c : Lookup.ClassId) (v : TExpr)
     (hw : whyNot t L consts notUsable userFn fuel v = .unknown) (hd : c ∈ consts.userDtors) :
     whyNot t L consts notUsable userFn (fuel + 1) (.temp (.classT c) v) = .call := by
   rw [whyNot]

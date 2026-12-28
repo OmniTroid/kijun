@@ -24,12 +24,12 @@ namespace Cxx
 namespace Elab
 
 theorem staticAssertVerdict_ok (t : Target) (L : Layouts) (consts : Consts) (nu : Lookup.VarId → Bool)
-    (uf : Lookup.FunId → Bool) (e : TExpr) (v : Int) (h : constEval t L consts e = some v) :
+    (uf : Lookup.FunId → Bool → NotConstant) (e : TExpr) (v : Int) (h : constEval t L consts e = some v) :
     staticAssertVerdict t L consts nu uf e = .ok (v != 0) := by
   simp [staticAssertVerdict, h]
 
 theorem staticAssertVerdict_error (t : Target) (L : Layouts) (consts : Consts) (nu : Lookup.VarId → Bool)
-    (uf : Lookup.FunId → Bool) (e : TExpr) (r : NotConstant)
+    (uf : Lookup.FunId → Bool → NotConstant) (e : TExpr) (r : NotConstant)
     (h : staticAssertVerdict t L consts nu uf e = .error r) : constEval t L consts e = none := by
   unfold staticAssertVerdict at h
   cases hc : constEval t L consts e with

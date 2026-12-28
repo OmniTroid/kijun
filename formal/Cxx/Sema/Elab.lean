@@ -747,6 +747,8 @@ structure MethodInfo where
   virt : Bool := false
   pure : Bool := false
   final : Bool := false
+  /-- Declared `constexpr` ([dcl.constexpr]/2): a constexpr function, as every declaration of it says (/1; S51). -/
+  constexpr : Bool := false
   deriving DecidableEq
 
 /-- A virtual function of a class or of one of its base classes ([class.virtual]/1), with what
@@ -938,6 +940,8 @@ structure CtorInfo where
   class's in looking up its constructors and forming candidates), with its own parameters, `explicit`,
   deletedness, access and ID; never inlined. -/
   inh : Option Inherited := none
+  /-- Declared `constexpr` ([dcl.constexpr]/2; S51). -/
+  constexpr : Bool := false
 
 /-- An assignment operator of a class ([over.assign], [class.copy.assign]), declared by the
 program or implicitly. -/
@@ -964,6 +968,8 @@ structure AssignInfo where
   /-- Performed without a definition: a deleted one, or a trivial one (/9), which the machine
   performs as a copy of the cells (/12). -/
   inlined : Bool := true
+  /-- Declared `constexpr` ([dcl.constexpr]/2; S51). -/
+  constexpr : Bool := false
 
 /-- The key of the assignment operator `a` considered as a member of class `x` ([namespace.udecl]/11,
 [basic.scope.scope]/3, /4): its parameter-type-list and object parameter, as the table of functions keys
@@ -1008,6 +1014,8 @@ structure ClassInfo where
   trivialCopy : Bool := true
   /-- It has a user-provided destructor, and its destructor is trivial ([class.dtor]/8). -/
   userDtor : Bool := false
+  /-- Its destructor is declared `constexpr` ([dcl.constexpr]/2; S51). -/
+  dtorConstexpr : Bool := false
   trivialDtor : Bool := true
   /-- Its destructor, declared by the program or implicitly ([class.dtor]/2). -/
   dtor : Lookup.FunId := ⟨0⟩
@@ -1099,6 +1107,9 @@ structure FunSig where
   cSpec : Bool := false
   /-- A declaration of it so far is declared `inline` ([dcl.inline]/2): an inline function. -/
   inline : Bool := false
+  /-- Declared `constexpr` ([dcl.constexpr]/2): a constexpr function, as its first declaration says, and every
+  declaration of it must (/1; S51). -/
+  constexpr : Bool := false
 
 /-- [dcl.link]/5: the language linkage a declaration in a linkage-specification (`inSpec`) gives a
 function: C language linkage only if its name has external linkage (`internal` false). -/
@@ -1241,12 +1252,15 @@ structure Consts where
   ([expr.const.init]/8: not of a const-qualified type; S43, before reads of their values were constant, a bug of
   S41). -/
   unusable : List Obj := []
-  /-- The classes whose destruction invokes a function that is not constexpr: a user-provided destructor (the subset
-  has no constexpr destructor that is not defaulted, [class.dtor]/9: "A defaulted destructor is a constexpr
-  destructor"), or the destructor of a base class or a non-variant member of such a class ([class.dtor]/13), so a
-  temporary of one created within an evaluation, destroyed as the last step of its full-expression
+  /-- The classes whose destruction invokes a function that is not constexpr: a user-provided destructor not declared
+  `constexpr` ([class.dtor]/9: "A defaulted destructor is a constexpr destructor"; S51: a user-provided one is constexpr
+  only if declared so), or the destructor of a base class or a non-variant member of such a class ([class.dtor]/13), so
+  a temporary of one created within an evaluation, destroyed as the last step of its full-expression
   ([class.temporary]/4), makes the evaluation invoke a non-constexpr function ([expr.const.core]/2; S48). -/
   userDtors : List ClassId := []
+  /-- The other classes whose destruction invokes a user-provided destructor, each declared `constexpr`: those
+  destructors, whose constant evaluation is not in the reference yet ([expr.const.core]/2, `Env.callWhy`; S51). -/
+  cxDtors : List (ClassId × List Lookup.FunId) := []
   /-- The tables of the polymorphic classes complete so far, each written at its class's closing brace by
   `Env.dynClassOf`, the function `Elab.finish` writes `Program.dynClasses` with: what the run-time check of
   `dynamic_cast` reads ([expr.dynamic.cast]/9, `DynCast.cast`), for its constant evaluation (S50). -/
@@ -1696,8 +1710,20 @@ def Env.dtorInvokesUser (env : Env) (info : ClassInfo) : Bool :=
     | .array _ e _ => bad e
     | .classT id => env.consts.userDtors.contains id
     | _ => false
-  info.userDtor || info.bases.any (fun (b, _) => env.consts.userDtors.contains b) ||
+  (info.userDtor && !info.dtorConstexpr) || info.bases.any (fun (b, _) => env.consts.userDtors.contains b) ||
     (!info.isUnion && info.members.any fun m => !m.anon && bad m.ty)
+
+/-- [class.dtor]/9, /13: the user-provided constexpr destructors the destruction of an object of the class, complete with
+`info`, invokes: its own, if declared `constexpr`, and those of its direct base class subobjects and non-variant
+non-static data members (an array's elements too), by `Consts.cxDtors` (S51). -/
+def Env.dtorConstexprFns (env : Env) (info : ClassInfo) : List Lookup.FunId :=
+  let rec of : Ty → List Lookup.FunId
+    | .array _ e _ => of e
+    | .classT id => ((env.consts.cxDtors.lookup id)).getD []
+    | _ => []
+  (if info.userDtor && info.dtorConstexpr then [info.dtor] else []) ++
+    info.bases.flatMap (fun (b, _) => of (.classT b)) ++
+    (if info.isUnion then [] else info.members.flatMap fun m => if m.anon then [] else of m.ty)
 
 /-- Whether `e` calls a function of the implementation's library (`Env.implFun`), which the draft makes
 constexpr ([exception], [bad.cast], [bad.typeid]) and the subset does not (component 12). -/
@@ -2190,7 +2216,7 @@ def Env.after (outer inner : Env) : Env :=
                nothrowFns := inner.nothrowFns, implClasses := inner.implClasses, funs := inner.funs,
                locals := inner.locals, constObjs := inner.constObjs,
                -- the classes whose destruction is not constexpr, kept with the complete classes (S48)
-               consts := { outer.consts with userDtors := inner.consts.userDtors, dyn := inner.consts.dyn,
+               consts := { outer.consts with userDtors := inner.consts.userDtors, cxDtors := inner.consts.cxDtors, dyn := inner.consts.dyn,
                                              typeInfoEq := inner.consts.typeInfoEq, badCast := inner.consts.badCast } }
 
 /-- `outer` with what the constant evaluation of `inner` knows of its variables (`consts`, `potential`,
@@ -4243,8 +4269,9 @@ is not a constant expression ([dcl.constexpr]/6, [expr.const.init]/4): a rule of
 evaluation meets, the representability of [expr.const.init]/3, or `unknown` where the subset cannot decide
 (MODEL.md 9.2), which is not in the reference yet, never ill-formed. -/
 inductive NotConstant where
-  /-- [expr.const.core]/2: "an invocation of a non-constexpr function" (no function the program declares is
-  constexpr in the subset). -/
+  /-- [expr.const.core]/2: "an invocation of a non-constexpr function": one the program declares without `constexpr`
+  (before S51, every function the program declares), a user-provided constructor, assignment operator or destructor
+  among them. -/
   | call
   /-- "an lvalue-to-rvalue conversion unless it is applied to ... a non-volatile glvalue that refers to an
   object that is usable in constant expressions": a variable that is not ([expr.const.init]/7). -/
@@ -4318,6 +4345,14 @@ inductive NotConstant where
   of type `std::bad_typeid`, constructing an exception object the evaluation does not destroy ([expr.const.core]/2); a
   definition of `std::bad_typeid` is reachable, the `<typeinfo>` [expr.typeid]/8 requires defining it (S50). -/
   | badTypeid
+  /-- [expr.const.core]/2: "an invocation of an undefined constexpr function": a constexpr function no definition of
+  which ends before the point where the expression is evaluated ([I], MODEL.md 9.2: "undefined" read at that point, in
+  one translation unit, as [dcl.constexpr]/1's example reads it; S51). -/
+  | undefinedConstexpr
+  /-- An invocation of a constexpr function defined before the point (or a virtual call one of whose possible targets is
+  constexpr, [I]): its constant evaluation, which [dcl.constexpr]/4 makes that of an invocation of an equivalent
+  non-constexpr function, is not in the reference yet (S51). As `unknown`, never ill-formed. -/
+  | constexprCall
   | unknown
   deriving DecidableEq, Repr
 
@@ -4609,7 +4644,8 @@ def constPath (t : Target) (L : Layouts) (consts : Consts) : TExpr → Option CL
   -- destruction, the last step of the full-expression ([class.temporary]/4), invokes a non-constexpr function, or a
   -- value is a pointer into another such temporary (`CScalar`; S48, before none; S49 a pointer into any root)
   | .temp (.classT c) v | .constObj (.temp (.classT c) v) =>
-    if consts.userDtors.contains c then none else do
+    -- or a user-provided constexpr destructor, whose constant evaluation is not in the reference yet (S51)
+    if consts.userDtors.contains c || (consts.cxDtors.lookup c).isSome then none else do
     -- its bit-fields hold their writes reduced (`bitVals`, S49)
     let vals := bitVals t L (.classT c) (← tempVals t L consts v)
     let sc ← vals.mapM fun (p, x) => x.scalar?.map (p, ·)
@@ -4834,11 +4870,13 @@ def NotConstant.message : NotConstant → String
   | .badCast => "a dynamic_cast to a reference type it evaluates fails and throws an exception of a type that would match a handler of type std::bad_cast, constructing an exception object its evaluation does not destroy ([expr.const.core]/2, [expr.dynamic.cast]/10)"
   | .badCastUnreachable => "a dynamic_cast to a reference type it evaluates fails and would throw an exception of type std::bad_cast, where no definition of the exception type is reachable ([expr.const.core]/2, [expr.dynamic.cast]/10)"
   | .badTypeid => "a typeid it evaluates applies to the null pointer value as the operand of '*' and throws an exception of a type that would match a handler of type std::bad_typeid, constructing an exception object its evaluation does not destroy ([expr.const.core]/2, [expr.typeid]/3)"
+  | .undefinedConstexpr => "it invokes a constexpr function no definition of which precedes the point where it is evaluated, an undefined constexpr function ([expr.const.core]/2; MODEL.md 9.2 [I])"
+  | .constexprCall => "it invokes a constexpr function, and the constant evaluation of a call of a constexpr function is not in the reference yet (MODEL.md 9.2)"
   | .unknown => "the subset cannot decide"
 
 /-- Whether a verdict leaves the constant evaluation not in the reference yet rather than the program ill-formed. -/
 def NotConstant.stops : NotConstant → Bool
-  | .unknown | .tempResult | .tempPtr | .dynUnknownVia => true
+  | .unknown | .tempResult | .tempPtr | .dynUnknownVia | .constexprCall => true
   | _ => false
 
 /-- Why `constCell` finds no value at a path of a constant object: an index out of the bounds of its array,
@@ -4863,9 +4901,9 @@ mutual
 /-- The first rule `NotConstant` names that the evaluation of `e` meets, in the order of the evaluation
 `constEval` follows, for an expression it does not find constant: an operand it does not find constant
 first, then the node itself. `notUsable` says that a variable is not usable in constant expressions
-([expr.const.init]/7), `userFn` that a function is the program's (not constexpr in the subset); `unknown`
+([expr.const.init]/7), `callWhy` what the invocation of a function meets, virtual or not (`Env.callWhy`); `unknown`
 wherever the subset does not know. -/
-def whyNot (t : Target) (L : Layouts) (consts : Consts) (notUsable : VarId → Bool) (userFn : Lookup.FunId → Bool) :
+def whyNot (t : Target) (L : Layouts) (consts : Consts) (notUsable : VarId → Bool) (callWhy : Lookup.FunId → Bool → NotConstant) :
     Nat → TExpr → NotConstant
   | 0, _ => .unknown
   | fuel + 1, e =>
@@ -4873,7 +4911,7 @@ def whyNot (t : Target) (L : Layouts) (consts : Consts) (notUsable : VarId → B
       (constEval t L consts a).isSome || (constPtr t L consts a).isSome || (constMemPtr t L consts a).isSome
     let first (xs : List TExpr) (own : NotConstant) : NotConstant :=
       match xs.find? fun a => !isConst a with
-      | some a => whyNot t L consts notUsable userFn fuel a
+      | some a => whyNot t L consts notUsable callWhy fuel a
       | none => own
     -- a variable that is not usable in constant expressions: a reference is treated as binding to an unspecified
     -- object ([expr.const.core]/9), an object's value is not read ([expr.const.core]/2)
@@ -4906,14 +4944,16 @@ def whyNot (t : Target) (L : Layouts) (consts : Consts) (notUsable : VarId → B
       | .temp ty vals => cellWhy L ty (vals.map fun (p, v) => (p, v.val)) loc.path []
       | _ => .unknown
     match e with
-    | .call f _ _ | .mcall _ f _ _ _ _ _ | .ctor _ f _ _ | .inherit _ f _ _ _ _ _ =>
-      if userFn f then .call else .unknown
+    -- [expr.const.core]/2: the invocation of a function (`Env.callWhy`: a non-constexpr one, an undefined constexpr one,
+    -- or one whose constant evaluation is not in the reference yet; S51), a virtual call by its possible targets
+    | .call f _ _ | .ctor _ f _ _ | .inherit _ f _ _ _ _ _ => callWhy f false
+    | .mcall _ f _ _ _ _ v => callWhy f v.isSome
     | .throwE .. | .rethrow => .exception
     | .assign .. | .compound .. | .postIncr .. => .modification
     | .load _ lv =>
       let rest := match constPath t L consts lv with
         | some loc => readWhy loc
-        | none => whyNotL t L consts notUsable userFn fuel lv
+        | none => whyNotL t L consts notUsable callWhy fuel lv
       -- a variable named with constant subscripts: whether it is usable first
       match constPathVar t L consts lv with
       | some (id, _) => if notUsable id then unusable id else rest
@@ -4954,69 +4994,101 @@ def whyNot (t : Target) (L : Layouts) (consts : Consts) (notUsable : VarId → B
     -- [type.info]: `type_info::operator==`, its operands first (S50)
     | .opCall _ (.mcall _ f o [a] _ _ _) _ =>
       if consts.typeInfoEq != some f then .unknown
-      else if (constPath t L consts o).isNone then whyNotL t L consts notUsable userFn fuel o
+      else if (constPath t L consts o).isNone then whyNotL t L consts notUsable callWhy fuel o
       else first [a] .unknown
-    | .logAnd a b | .logOr a b => first [a] (whyNot t L consts notUsable userFn fuel b)
+    | .logAnd a b | .logOr a b => first [a] (whyNot t L consts notUsable callWhy fuel b)
     | .cond false c a b =>
       match constEval t L consts c with
-      | none => whyNot t L consts notUsable userFn fuel c
-      | some x => whyNot t L consts notUsable userFn fuel (if x != 0 then a else b)
-    | .comma (.var ..) b => whyNot t L consts notUsable userFn fuel b
+      | none => whyNot t L consts notUsable callWhy fuel c
+      | some x => whyNot t L consts notUsable callWhy fuel (if x != 0 then a else b)
+    | .comma (.var ..) b => whyNot t L consts notUsable callWhy fuel b
     | .comma a b =>
-      if isConst a || (constPath t L consts a).isSome then whyNot t L consts notUsable userFn fuel b
-      else first [a] (whyNot t L consts notUsable userFn fuel b)
+      if isConst a || (constPath t L consts a).isSome then whyNot t L consts notUsable callWhy fuel b
+      else first [a] (whyNot t L consts notUsable callWhy fuel b)
     -- a temporary of class type created within the evaluation: its initialization first, then its destruction at
     -- the end of the full-expression ([class.temporary]/4), which invokes a non-constexpr function if
     -- `Consts.userDtors` has its class ([expr.const.core]/2; S48)
     | .temp (.classT c) v | .constObj (.temp (.classT c) v) =>
-      match whyNot t L consts notUsable userFn fuel v with
+      match whyNot t L consts notUsable callWhy fuel v with
       | .unknown =>
         if consts.userDtors.contains c then .call
+        -- or user-provided constexpr destructors: one undefined at the point, or their constant evaluation (S51)
+        else if let some fs := consts.cxDtors.lookup c then
+          if fs.any (callWhy · false == .undefinedConstexpr) then .undefinedConstexpr else .constexprCall
         -- a pointer into another such temporary (`CScalar`, S49)
         else if (tempVals t L consts v).any (·.any fun (_, x) => x.scalar?.isNone) then .tempPtr
         else .unknown
       | r => r
-    | .addr x | .decay x | .temp _ x | .constObj x | .inThis _ x => whyNotL t L consts notUsable userFn fuel x
+    | .addr x | .decay x | .temp _ x | .constObj x | .inThis _ x => whyNotL t L consts notUsable callWhy fuel x
     | .build _ inits =>
       match inits.find? fun (_, x) => !(constInit t L consts 1000 x) with
-      | some (_, x) => whyNot t L consts notUsable userFn fuel x
+      | some (_, x) => whyNot t L consts notUsable callWhy fuel x
       | none => .unknown
     | _ => .unknown
 /-- `whyNot` for a glvalue: its subscripts first; indirection through a constant pointer that points to no object
 ([expr.unary.op]/1: the null pointer value, or past the end of an array) and through the null member pointer value
 ([expr.mptr.oper]/6) is undefined. -/
-def whyNotL (t : Target) (L : Layouts) (consts : Consts) (notUsable : VarId → Bool) (userFn : Lookup.FunId → Bool) :
+def whyNotL (t : Target) (L : Layouts) (consts : Consts) (notUsable : VarId → Bool) (callWhy : Lookup.FunId → Bool → NotConstant) :
     Nat → TExpr → NotConstant
   | 0, _ => .unknown
   | fuel + 1, e =>
     match e with
     | .deref (.index _ _ (.decay a) i) =>
-      if (constEval t L consts i).isNone then whyNot t L consts notUsable userFn fuel i
-      else if (constPtr t L consts (.decay a)).isNone then whyNotL t L consts notUsable userFn fuel a
+      if (constEval t L consts i).isNone then whyNot t L consts notUsable callWhy fuel i
+      else if (constPtr t L consts (.decay a)).isNone then whyNotL t L consts notUsable callWhy fuel a
       else .undefined
     | .deref p =>
-      if (constPtr t L consts p).isNone then whyNot t L consts notUsable userFn fuel p else .undefined
-    | .member _ _ a | .base _ _ a => whyNotL t L consts notUsable userFn fuel a
+      if (constPtr t L consts p).isNone then whyNot t L consts notUsable callWhy fuel p else .undefined
+    | .member _ _ a | .base _ _ a => whyNotL t L consts notUsable callWhy fuel a
     | .memAccess _ x m =>
-      if (constPath t L consts x).isNone then whyNotL t L consts notUsable userFn fuel x
+      if (constPath t L consts x).isNone then whyNotL t L consts notUsable callWhy fuel x
       else match constMemPtr t L consts m with
-        | none => whyNot t L consts notUsable userFn fuel m
+        | none => whyNot t L consts notUsable callWhy fuel m
         | some none => .undefined
         | some (some _) => .unknown
     | .cond true c a b =>
       match constEval t L consts c with
-      | none => whyNot t L consts notUsable userFn fuel c
-      | some x => whyNotL t L consts notUsable userFn fuel (if x != 0 then a else b)
+      | none => whyNot t L consts notUsable callWhy fuel c
+      | some x => whyNotL t L consts notUsable callWhy fuel (if x != 0 then a else b)
     | .var .. | .strLit .. | .typeInfo _ => .unknown
-    | e => whyNot t L consts notUsable userFn fuel e
+    | e => whyNot t L consts notUsable callWhy fuel e
 end
 
-/-- Whether the function is one the program declares, which is not constexpr in the subset: a function that
-is not a member, a member function, or a user-provided constructor, assignment operator or destructor. -/
+/-- Whether the function is one the program declares: a function that is not a member, a member function, or a
+user-provided constructor, assignment operator or destructor (before S51 none of them constexpr, the rule's name). -/
 def Env.userFn (env : Env) (f : Lookup.FunId) : Bool :=
   env.funs.any (·.2.fn == f) || env.recs.any (·.2.fn == f) ||
     env.classes.any fun ci => ci.methods.any (·.fn == f) || ci.ctors.any (fun c => c.fn == f && c.user && c.inh.isNone) ||
       ci.assigns.any (fun a => a.fn == f && a.user) || (ci.userDtor && ci.dtor == f)
+
+/-- Whether the function is one the program declares `constexpr` ([dcl.constexpr]/2; S51): a function that is not a
+member, a member function, or a user-provided constructor, assignment operator or destructor so declared. The
+implicitly declared and defaulted special members, constexpr by [class.default.ctor]/4, [class.copy.ctor]/13,
+[class.copy.assign]/10, [class.dtor]/9 and [dcl.fct.def.default]/3, are performed without a definition as before. -/
+def Env.constexprFn (env : Env) (f : Lookup.FunId) : Bool :=
+  env.funs.any (fun (_, s) => s.fn == f && s.constexpr) || env.recs.any (fun (_, m) => m.fn == f && m.constexpr) ||
+    env.classes.any fun ci => ci.methods.any (fun m => m.fn == f && m.constexpr) ||
+      ci.ctors.any (fun c => c.fn == f && c.user && c.inh.isNone && c.constexpr) ||
+      ci.assigns.any (fun a => a.fn == f && a.user && a.constexpr) || (ci.userDtor && ci.dtorConstexpr && ci.dtor == f)
+
+/-- The final overriders of the virtual function `f` in the complete classes ([class.virtual]/2: their tables,
+`ClassInfo.virtuals`): the functions a virtual call of `f` may invoke, the dynamic type being of one of them. -/
+def Env.overriders (env : Env) (f : Lookup.FunId) : List Lookup.FunId :=
+  env.classes.flatMap fun ci => (ci.virtuals.filter (·.fn == f)).map (·.over)
+
+/-- [expr.const.core]/2: what an invocation of the function `f` meets, a virtual call (`virt`) by the functions it may
+invoke (S51): "an invocation of a non-constexpr function" (`call`) if none of them is constexpr and `f` is the program's
+(`Env.userFn`); for a constexpr function that is not virtual, "an invocation of an undefined constexpr function"
+(`undefinedConstexpr`) unless a definition of it ended before the point (`Env.defined`: [I] "undefined" read at the
+point where the expression is evaluated, MODEL.md 9.2), otherwise the evaluation of its call, not in the reference yet
+(`constexprCall`); [I] a virtual call one of whose possible targets is constexpr is `constexprCall` too, the target
+depending on the dynamic type; `unknown` for the others (implicitly defined special members, the implementation's
+library). -/
+def Env.callWhy (env : Env) (f : Lookup.FunId) (virt : Bool) : NotConstant :=
+  let targets := if virt then f :: env.overriders f else [f]
+  if targets.any env.constexprFn then
+    if !virt && !env.defined.contains f then .undefinedConstexpr else .constexprCall
+  else if env.userFn f then .call else .unknown
 
 /-- [expr.const.init]/7: a variable is not usable in constant expressions here unless it is potentially-constant
 and declared with an initializer that may make it constant-initialized (`Env.potential`). -/
@@ -5046,13 +5118,25 @@ def Env.constStop (env : Env) (e : TExpr) (required : Bool := true) : Except Err
   -- then): a dynamic_cast or typeid on an object the subset reads as of a constexpr-unknown dynamic type
   -- (`NotConstant.dynUnknownVia`, S50)
   if required && (constEval t env.layouts env.consts e).isNone && (constPtr t env.layouts env.consts e).isNone &&
-      whyNot t env.layouts env.consts env.notUsable env.userFn 1000 e == .dynUnknownVia then
+      whyNot t env.layouts env.consts env.notUsable env.callWhy 1000 e == .dynUnknownVia then
     return ← err env s!"the constant evaluation of the expression is not in the reference yet: {NotConstant.dynUnknownVia.message}"
+  -- the invocation of a constexpr function defined before the point, whose constant evaluation is not in the reference
+  -- yet: the draft could find a constant expression, here and in a variable's initialization, which could then be
+  -- constant initialization ([basic.start.static]/2; S51)
+  if (constEval t env.layouts env.consts e).isNone && (constPtr t env.layouts env.consts e).isNone &&
+      (constMemPtr t env.layouts env.consts e).isNone &&
+      whyNot t env.layouts env.consts env.notUsable env.callWhy 1000 e == .constexprCall then
+    return ← err env "the constant evaluation of a call of a constexpr function is not in the reference yet"
+  -- where a constant expression is required, the invocation of an undefined constexpr function makes it none, the rule
+  -- named (S51)
+  if required && (constEval t env.layouts env.consts e).isNone && (constPtr t env.layouts env.consts e).isNone &&
+      whyNot t env.layouts env.consts env.notUsable env.callWhy 1000 e == .undefinedConstexpr then
+    return ← err env s!"the expression is not a constant expression: {NotConstant.undefinedConstexpr.message}"
   if !e.classTemps 100000 || (constEval t env.layouts env.consts e).isSome then pure ()
   -- a pointer into a temporary created within the evaluation, whose lifetime ended ([I], `NotConstant.tempResult`)
   else if (constPtr t env.layouts env.consts e).any (fun p => match p with | .elem a .. => a.root.isTemp | .null => false) then
     err env s!"the constant evaluation of an expression with a temporary object of class type created within it is not in the reference yet: {NotConstant.tempResult.message}"
-  else match whyNot t env.layouts env.consts env.notUsable env.userFn 1000 e with
+  else match whyNot t env.layouts env.consts env.notUsable env.callWhy 1000 e with
   | .unknown => err env "the constant evaluation of an expression with a temporary object of class type created within it is not in the reference yet (MODEL.md 9.2)"
   | r => if r.stops then err env s!"the constant evaluation of an expression with a temporary object of class type created within it is not in the reference yet: {r.message}" else pure ()
 
@@ -7037,7 +7121,7 @@ def autoAddrOf : Nat → TExpr → Bool
 with static storage duration if `static`: `none` if it is constant-initializable as far as the subset's
 constant evaluation finds (`constInit`, or `constInitAuto` for automatic storage duration), otherwise the
 first rule that makes one of its expressions not a constant expression, or `unknown`. -/
-def constexprVerdict (t : Target) (L : Layouts) (consts : Consts) (notUsable : VarId → Bool) (userFn : Lookup.FunId → Bool)
+def constexprVerdict (t : Target) (L : Layouts) (consts : Consts) (notUsable : VarId → Bool) (callWhy : Lookup.FunId → Bool → NotConstant)
     (static : Bool) (inits : Inits) : Option NotConstant :=
   inits.findSome? fun (_, e) =>
     if constInit t L consts 1000 e then none
@@ -7045,7 +7129,7 @@ def constexprVerdict (t : Target) (L : Layouts) (consts : Consts) (notUsable : V
     -- a pointer into a temporary created within the evaluation (S48)
     else if (constPtr t L consts e).any (fun p => match p with | .elem a .. => a.root.isTemp | .null => false) then
       some .tempResult
-    else some (match whyNot t L consts notUsable userFn 1000 e with
+    else some (match whyNot t L consts notUsable callWhy 1000 e with
       | .unknown => if static && autoAddrOf 1000 e then .automatic else .unknown
       | r => r)
 
@@ -7084,9 +7168,9 @@ def constVals (t : Target) (L : Layouts) (consts : Consts) : Nat → Inits → O
 
 /-- [dcl.constexpr]/6: the rule a constexpr variable's type breaks, if any: [basic.types.general]/9, a literal
 type, with the subset's constructors and destructors: an implicitly declared or defaulted one is constexpr
-when defined ([class.default.ctor]/4, [class.copy.ctor]/12, [class.dtor]/10: "A defaulted destructor is a
-constexpr destructor"; [dcl.fct.def.default]/3), a user-provided one never (the subset has no constexpr
-function), an inherited one when its base class's is. -/
+when defined ([class.default.ctor]/4, [class.copy.ctor]/13, [class.dtor]/9: "A defaulted destructor is a
+constexpr destructor"; [dcl.fct.def.default]/3), a user-provided one when declared `constexpr` ([dcl.constexpr]/2;
+S51, before never), an inherited one when its base class's is. -/
 def Env.literal (env : Env) : Nat → Ty → Bool
   | 0, _ => false
   | fuel + 1, ty => match ty with
@@ -7096,8 +7180,8 @@ def Env.literal (env : Env) : Nat → Ty → Bool
       | some ci =>
         let constexprCtor (c : CtorInfo) : Bool :=
           !c.deleted && !c.copy && match c.inh with
-            | none => !c.user
-            | some h => (env.cls? h.origin).any fun b => b.ctors.any fun c' => c'.fn == c.fn && !c'.user && c'.inh.isNone
+            | none => !c.user || c.constexpr
+            | some h => (env.cls? h.origin).any fun b => b.ctors.any fun c' => c'.fn == c.fn && (!c'.user || c'.constexpr) && c'.inh.isNone
         -- an aggregate union type: no variant members, or one of non-volatile literal type
         let unionOk (u : ClassInfo) : Bool := u.members.isEmpty || u.members.any (env.literal fuel ·.ty)
         let memberOk (m : MemberInfo) : Bool :=
@@ -7105,8 +7189,8 @@ def Env.literal (env : Env) : Nat → Ty → Bool
             | .classT u => (env.cls? u).any unionOk
             | _ => false
           else env.literal fuel m.ty
-        -- a constexpr destructor
-        !ci.userDtor && !ci.dtorDeleted &&
+        -- a constexpr destructor (a user-provided one declared `constexpr`, S51)
+        (!ci.userDtor || ci.dtorConstexpr) && !ci.dtorDeleted &&
           (if ci.isUnion then (ci.aggregate && unionOk ci) || ci.ctors.any constexprCtor
            else ci.members.all memberOk && (ci.aggregate || ci.ctors.any constexprCtor))
     | _ => true
@@ -7147,6 +7231,12 @@ def Env.storeConst (env : Env) (id : VarId) (ty : Ty) (inits : Inits) : Env :=
   | some vals => if vals.any (·.2.automatic) then { env with unread := id :: env.unread } else keep env (.var id) ty vals
   | none => { env with unread := id :: env.unread }
 
+/-- The class an object of the type is or whose elements are, whose destructor destroying the object invokes. -/
+def destroyedClass : Ty → Option ClassId
+  | .array _ e _ => destroyedClass e
+  | .classT c => some c
+  | _ => none
+
 /-- [dcl.constexpr]/6, [expr.const.init]: the constexpr variable `id`, named `n`, of type `ty`, with static storage
 duration if `static`, initialized by `inits` in `env'` (from `env`): ill-formed with the rule in the message where
 one of [expr.const.core]/2 or [expr.const.init]/4 makes the initialization not constant, not in the reference yet
@@ -7159,13 +7249,17 @@ def Env.constexprVar (env env' : Env) (n : String) (id : VarId) (ty : Ty) (stati
     Except Err Env := do
   let L := env'.layouts
   let all := extendedInits env'.target L env'.consts inits ++ inits
-  match constexprVerdict env'.target L env'.consts env'.notUsable env'.userFn static all with
+  match constexprVerdict env'.target L env'.consts env'.notUsable env'.callWhy static all with
   | some r =>
     for (_, e) in all do env.constImpl e
     if r == .unknown then err env s!"the constant evaluation of the initializer of the constexpr variable '{n}' is not in the reference yet"
     else if r.stops then err env s!"the constant evaluation of the initializer of the constexpr variable '{n}' is not in the reference yet: {r.message}"
     else err env s!"the constexpr variable '{n}' is not constant-initializable: {r.message} ([dcl.constexpr]/6)"
   | none =>
+    -- [dcl.constexpr]/6: constant destruction ([expr.const.init]); one that invokes a user-provided constexpr destructor
+    -- is not in the reference yet (`Consts.cxDtors`; S51)
+    if ((destroyedClass ty).bind fun c => env'.consts.cxDtors.lookup c).isSome then
+      return ← err env s!"the constant destruction of the constexpr variable '{n}', which invokes a user-provided constexpr destructor, is not in the reference yet"
     let env' := { env' with potential := (id, true) :: env'.potential, cxVars := id :: env'.cxVars }
     if env'.consts.vals.any (·.1 == .var id) then pure env' else pure (env'.storeConst id ty inits)
 
@@ -7177,9 +7271,9 @@ not where a rule of [expr.const.core]/2 or [expr.const.init]/4 makes its initial
 subset cannot decide, its uses in constant expressions are not in the reference yet (`Env.unread`). -/
 def Env.potentialRef (env : Env) (id : VarId) (ty : Ty) (static : Bool) (inits : Inits) : Env :=
   let all := extendedInits env.target env.layouts env.consts inits ++ inits
-  match constexprVerdict env.target env.layouts env.consts env.notUsable env.userFn static all with
+  match constexprVerdict env.target env.layouts env.consts env.notUsable env.callWhy static all with
   | none => { env with potential := (id, true) :: env.potential }.storeConst id ty inits
-  | some .unknown | some .tempResult | some .tempPtr | some .dynUnknownVia => { env with potential := (id, true) :: env.potential, unread := id :: env.unread }
+  | some .unknown | some .tempResult | some .tempPtr | some .dynUnknownVia | some .constexprCall => { env with potential := (id, true) :: env.potential, unread := id :: env.unread }
   | some _ => { env with potential := (id, false) :: env.potential }
 
 /-- [dcl.pre]/13: the verdict on the condition `e` of a static_assert-declaration, contextually converted to `bool`
@@ -7187,10 +7281,10 @@ def Env.potentialRef (env : Env) (id : VarId) (ty : Ty) (static : Bool) (inits :
 (`constEval`), otherwise the first rule of `NotConstant` its evaluation meets (`whyNot`), `unknown` where the subset
 cannot decide (MODEL.md 9.2), which is not in the reference yet, never ill-formed. -/
 def staticAssertVerdict (t : Target) (L : Layouts) (consts : Consts) (notUsable : VarId → Bool)
-    (userFn : Lookup.FunId → Bool) (e : TExpr) : Except NotConstant Bool :=
+    (callWhy : Lookup.FunId → Bool → NotConstant) (e : TExpr) : Except NotConstant Bool :=
   match constEval t L consts e with
   | some v => .ok (v != 0)
-  | none => .error (whyNot t L consts notUsable userFn 1000 e)
+  | none => .error (whyNot t L consts notUsable callWhy 1000 e)
 
 /-- [dcl.pre]/13: a static_assert-declaration at the point analysis has reached: its constant-expression,
 contextually converted to `bool`, is a constant expression (`staticAssertVerdict`); if its value is false the
@@ -7201,7 +7295,7 @@ of it). -/
 def Env.staticAssert (env : Env) (a : StaticAssert) : Except Err Unit := do
   let env := { env with line := a.line }
   let b ← toBool env (← elabExpr 100000 env a.cond)
-  match staticAssertVerdict env.target env.layouts env.consts env.notUsable env.userFn b with
+  match staticAssertVerdict env.target env.layouts env.consts env.notUsable env.callWhy b with
   | .ok true => pure ()
   | .ok false => err env (match a.msg with
       | some m => s!"static assertion failed: {m} ([dcl.pre]/13)"
@@ -7209,7 +7303,7 @@ def Env.staticAssert (env : Env) (a : StaticAssert) : Except Err Unit := do
   | .error .unknown => do
     env.constImpl b
     err env "the constant evaluation of the condition of a static_assert-declaration is not in the reference yet"
-  | .error r@(.tempPtr) | .error r@(.dynUnknownVia) => err env s!"the constant evaluation of the condition of a static_assert-declaration is not in the reference yet: {r.message}"
+  | .error r@(.tempPtr) | .error r@(.dynUnknownVia) | .error r@(.constexprCall) => err env s!"the constant evaluation of the condition of a static_assert-declaration is not in the reference yet: {r.message}"
   | .error r => err env s!"the condition of the static_assert-declaration is not a constant expression: {r.message} ([dcl.pre]/13)"
 
 /-- A declared variable, of key `key`: its variable, completed type, whether it is zeroed first, and the
@@ -7347,9 +7441,13 @@ def elabVar (env : Env) (d : VarDecl) (global : Bool) (key : VarKey) :
       | .enumT _ => d.const
       | _ => false
     let env' := if potential && !d.constexpr then
-        let ok := inits.all fun (_, e) => (constEval env'.target env'.layouts env'.consts e).isSome ||
-          (whyNot env'.target env'.layouts env'.consts env'.notUsable env'.userFn 1000 e).stops
-        { env' with potential := (id, ok) :: env'.potential }
+        let why (e : TExpr) := whyNot env'.target env'.layouts env'.consts env'.notUsable env'.callWhy 1000 e
+        let ok := inits.all fun (_, e) => (constEval env'.target env'.layouts env'.consts e).isSome || (why e).stops
+        let env' := { env' with potential := (id, ok) :: env'.potential }
+        -- a call of a constexpr function whose constant evaluation is not in the reference yet: its reads in constant
+        -- expressions stop (`Env.unread`; S51)
+        if inits.any (fun (_, e) => (constEval env'.target env'.layouts env'.consts e).isNone && why e == .constexprCall)
+        then { env' with unread := id :: env'.unread } else env'
       else env'
     let env' ← if d.constexpr then env.constexprVar env' d.name id ty global inits else pure env'
     pure (env', id, ty, zero, inits)
@@ -7725,7 +7823,8 @@ return and parameter types, cv- and ref-qualifiers, `static`, access, `deleted` 
 it is declared `virtual`. -/
 def methodRecord (m : MethodDef) (f : Lookup.FunId) : MethodInfo :=
   { name := m.name, ret := m.ret, retConst := m.retConst, params := m.params.map (·.ty), const := m.const, access := m.access,
-    deleted := m.deleted, static := m.static, refQual := m.refQual, fn := f, id := m.id, virt := m.virt }
+    deleted := m.deleted, static := m.static, refQual := m.refQual, fn := f, id := m.id, virt := m.virt,
+    constexpr := m.constexpr }
 
 /-- The virtual functions of the direct base classes of class `d` that are complete at the point `p` of the
 log (`Env.cls?`): their tables, the bases being complete at the base-clause ([class.derived.general]/2). -/
@@ -8103,7 +8202,7 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
       if m.defaulted then return ← err env s!"'{m.name}' is not a special member function and cannot be defaulted"
       checkM ({ name := m.name, ret := m.ret, retConst := m.retConst, params := m.params.map (·.ty), const := m.const, access := m.access,
                 deleted := m.deleted, static := m.static, refQual := m.refQual, fn := f, id := m.id,
-                virt := m.virt, pure := m.pure, final := m.final } :: seen) ms
+                virt := m.virt, pure := m.pure, final := m.final, constexpr := m.constexpr } :: seen) ms
   let methodDefs := (withFn.filter fun (m, _) => !m.ctor && !m.dtor && m.name != "operator=").map (·.1)
   let methods ← checkM [] (withFn.filter fun (m, _) => !m.ctor && !m.dtor && m.name != "operator=")
   -- [class.virtual]/2: the virtual functions of the base class subobjects, each entry with its final
@@ -8441,7 +8540,7 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
       pure ({ param := pt, ret := m.ret, retConst := m.retConst, access := m.access, copy := true, deleted := del || (pc && !constForm),
               fn := f, inlined := triv } : AssignInfo)
     else pure { param := pt, ret := m.ret, retConst := m.retConst, const := m.const, refQual := m.refQual, access := m.access, deleted := m.deleted,
-                copy := isCopyParam pt, user := !m.deleted, fn := f, inlined := m.deleted }
+                copy := isCopyParam pt, user := !m.deleted, fn := f, inlined := m.deleted, constexpr := m.constexpr }
   -- /2: implicitly declared if the class declares no copy assignment operator; /4: the move
   -- assignment operator if it declares no copy constructor, copy assignment operator or
   -- destructor (nor move constructor or move assignment operator, which need `X&&`)
@@ -8461,7 +8560,7 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
     pure { params := ps, explicit := m.explicit, access := m.access, copy := isCopyParams ps,
            deleted := m.deleted || del,
            fn := f, inlined := if m.defaulted then ps.isEmpty || trivialCopy else m.deleted
-           user := !m.defaulted && !m.deleted }
+           user := !m.defaulted && !m.deleted, constexpr := m.constexpr }
   -- [class.default.ctor]/1, [class.copy.ctor]/6, /7: the implicitly declared ones
   let implicitDefault : List CtorInfo := if userCtors then [] else [{ params := [], deleted := implicitDefaultDeleted }]
   let implicitCopy : List CtorInfo ← if userCopy.isSome then pure [] else do
@@ -8506,6 +8605,7 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
       outer := d.outer, nsScope := env.classNs 1000 d.id, linkName := d.linkName.map (·.1), linkRoot := env.linkRoot d
       userCtors := userCtors, userDefault := userDefault, trivialCopy := trivialCopy
       userDtor := userDtor, trivialDtor := trivialDtor, dtorDeleted := dtorDeleted, dtorAccess := dtorAccess, dtor := dtorFn
+      dtorConstexpr := dtorDefs.any (·.constexpr)
       layout := layout, bases := d.bases, ownFields := !fields.isEmpty
       owners := if layout.dynamic then Layouts.owners { env.layouts with classes := env.layouts.classes ++ [layout] } 1000 d.id else []
       vowners := if layout.dynamic then Layouts.ownersVirtual { env.layouts with classes := env.layouts.classes ++ [layout] } d.id else []
@@ -8577,7 +8677,11 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
   let env := { env with classes := info :: env.classes }.past d.done
   -- [expr.const.core]/2, [class.dtor]/9, /13: whether destroying an object of the class invokes a non-constexpr
   -- function (`Consts.userDtors`, S48)
-  let env := if env.dtorInvokesUser info then { env with consts := { env.consts with userDtors := info.id :: env.consts.userDtors } } else env
+  let env := if env.dtorInvokesUser info then { env with consts := { env.consts with userDtors := info.id :: env.consts.userDtors } }
+    -- or a user-provided constexpr destructor (`Consts.cxDtors`, S51)
+    else match env.dtorConstexprFns info with
+      | [] => env
+      | fs => { env with consts := { env.consts with cxDtors := (info.id, fs) :: env.consts.cxDtors } }
   -- [expr.dynamic.cast]/9: the table of a polymorphic class, for the constant evaluation of `dynamic_cast` (`Consts.dyn`,
   -- `Env.dynClassOf`); the implementation's `type_info::operator==` ([type.info]) and `std::bad_cast` ([expr.const.core]/2)
   -- (S50)
@@ -9181,7 +9285,7 @@ def elabStmt (fuel : Nat) (env : Env) : Stmt → Except Err (Env × TStmt)
     | .alias _ => pure (env, .nop)
     | .staticAssert a => do env.staticAssert a; pure (env, .nop)
     | .usingD line u => do pure (← { env with line := line }.usingDecl u, .nop)
-    | .funDecl line rc ret n ps id prior ns => do
+    | .funDecl line rc ret n ps id prior ns cx => do
       let env := { env with line := line }
       -- [basic.scope.scope]/4, /6: a function corresponds to a variable or an enumerator of the block
       -- scope, a different entity, not to an enumeration
@@ -9206,11 +9310,13 @@ def elabStmt (fuel : Nat) (env : Env) : Stmt → Except Err (Env × TStmt)
         -- [basic.link]/11
         if old.ret != ret || old.retConst != rc then err env s!"'{n}' is redeclared with another return type"
         else if old.params != pts then err env s!"'{n}' with C language linkage is redeclared with another type"
+        -- [dcl.constexpr]/1 (S51)
+        else if old.constexpr != cx then err env s!"every declaration of '{n}' contains the constexpr specifier if one does ([dcl.constexpr]/1)"
         else pure ({ env with funs := (n, { old with ids := id :: old.ids }) :: env.funs.filter fun (_, s) => s.fn != fid }, .nop)
       | none =>
         pure ({ env with funs := (n, { ret := ret, retConst := rc, params := pts, defined := false, fn := fid,
                                        defaults := pts.map fun _ => none, ids := [id],
-                                       internal := env.internalNs 1000 ns }) :: env.funs }, .nop)
+                                       internal := env.internalNs 1000 ns, inline := cx, constexpr := cx }) :: env.funs }, .nop)
     | .seq ss => do
       let (env, ts) ← elabBlock fuel env ss []
       pure (env, .group ts)
@@ -9456,27 +9562,31 @@ def elabMethod (fuel : Nat) (env : Env) (cls : ClassId) (m : MethodDef) (body : 
       return ← err env s!"'{m.name}' is defined with a parameter or return type of abstract class type"
     -- the function it defines: the one the class declares with its key ([dcl.meaning.general]/3,
     -- [basic.link]/8)
-    let key ← if m.dtor then
-        if ci.userDtor then pure ci.dtor
+    -- with whether its declaration in the class is declared `constexpr`
+    let (key, cx) ← if m.dtor then
+        if ci.userDtor then pure (ci.dtor, ci.dtorConstexpr)
         else err env "no destructor is declared in the class"                              -- [dcl.meaning.general]/3
       else if m.ctor then
         match ci.ctors.find? (fun c => c.params == m.params.map (·.ty) && c.user) with
-        | some c => pure c.fn
+        | some c => pure (c.fn, c.constexpr)
         | none => err env "no constructor with these parameters is declared in the class"   -- [dcl.meaning.general]/3
       else if m.name == "operator=" then
         match ci.assigns.find? (fun a => a.user && [a.param] == m.params.map (·.ty) && a.const == m.const && a.refQual == m.refQual) with
         | some a =>
-          if a.ret == m.ret && a.retConst == m.retConst then pure a.fn
+          if a.ret == m.ret && a.retConst == m.retConst then pure (a.fn, a.constexpr)
           else err env "the definition of 'operator=' does not match its declaration"
         | none => err env "no assignment operator with these parameters is declared in the class"   -- [dcl.meaning.general]/3
       else
         -- [basic.scope.scope]/4: the overload with this parameter-type-list and these qualifiers
         match ci.methods.find? (fun o => o.name == m.name && o.params == m.params.map (·.ty) && o.const == m.const &&
             o.refQual == m.refQual && o.static == m.static) with
-        | some o => pure o.fn
+        | some o => pure (o.fn, o.constexpr)
         | none => err env s!"no member function '{m.name}' with these parameters is declared in the class"   -- [dcl.meaning.general]/3
     -- [basic.def.odr]/2: one definition
     if env.defined.contains key then return ← err env s!"redefinition of '{m.name}'"
+    -- [dcl.constexpr]/1: a definition outside the class contains `constexpr` if and only if the declaration in it does
+    -- (S51)
+    if cx != m.constexpr then return ← err env s!"every declaration of '{m.name}' contains the constexpr specifier if one does ([dcl.constexpr]/1)"
     let cenv := env.inClass cls
     -- a body parsed once the class is complete is analyzed at the point where it was parsed
     -- (MODEL.md 2.4); one defined outside the class where it is
@@ -9628,17 +9738,18 @@ def elabDecl1 (env : Env) (prog : Program) : TopDecl → Except Err (Env × Prog
       | some ci =>
         if f.dtor then do
           let md : MethodDef := { name := f.name, ret := .basic .void, params := [], const := false,
-                                  access := .pub, body := none, line := f.line, dtor := true }
+                                  access := .pub, body := none, line := f.line, dtor := true, constexpr := f.constexpr }
           let env ← elabMethod 100000 env cls md (f.body.getD [])
           pure (env, prog)
         else if f.ctor then do
           let md : MethodDef := { name := ci.name, ret := .basic .void, params := f.params, const := false,
-                                  access := .pub, body := none, line := f.line, ctor := true, memInits := f.memInits }
+                                  access := .pub, body := none, line := f.line, ctor := true, memInits := f.memInits,
+                                  constexpr := f.constexpr }
           let env ← elabMethod 100000 env cls md (f.body.getD [])
           pure (env, prog)
         else if f.name == "operator=" then do
           let md : MethodDef := { name := f.name, ret := f.ret, retConst := f.retConst, params := f.params, const := f.const,
-                                  access := .pub, body := none, line := f.line, refQual := f.refQual }
+                                  access := .pub, body := none, line := f.line, refQual := f.refQual, constexpr := f.constexpr }
           let env ← elabMethod 100000 env cls md (f.body.getD [])
           pure (env, prog)
         else
@@ -9654,7 +9765,8 @@ def elabDecl1 (env : Env) (prog : Program) : TopDecl → Except Err (Env × Prog
             err env s!"the definition of '{f.name}' does not match its declaration"
           else do
             let md : MethodDef := { name := f.name, ret := f.ret, retConst := f.retConst, params := f.params, const := f.const,
-                                    access := m.access, body := none, line := f.line, static := m.static, refQual := f.refQual }
+                                    access := m.access, body := none, line := f.line, static := m.static, refQual := f.refQual,
+                                    constexpr := f.constexpr }
             let env ← elabMethod 100000 env cls md (f.body.getD [])
             pure (env, prog)
     | none => do
@@ -9756,6 +9868,9 @@ def elabDecl1 (env : Env) (prog : Program) : TopDecl → Except Err (Env × Prog
           else if !old.linkageOk f.static then
             err env s!"'{f.name}' is declared static after a declaration that gives its name external linkage ([dcl.stc]/6)"
           else if old.defined && (f.body.isSome || modelled) then err env s!"redefinition of '{f.name}'"   -- [basic.def.odr]/2
+          -- [dcl.constexpr]/1: all its declarations contain `constexpr` if any does (S51; /5's example `bar` is a
+          -- redefinition first)
+          else if old.constexpr != f.constexpr then err env s!"every declaration of '{f.name}' contains the constexpr specifier if one does ([dcl.constexpr]/1)"
           -- [dcl.inline]/4: no definition is reachable at the first declaration as inline
           else if f.inline && !old.inline && old.defined then
             err env s!"the first declaration of '{f.name}' as inline follows its definition ([dcl.inline]/4)"
@@ -9778,7 +9893,9 @@ def elabDecl1 (env : Env) (prog : Program) : TopDecl → Except Err (Env × Prog
                                                fn := fid, defaults := ds, cLinkage := f.cLinkage, ids := f.id.toList,
                                                internal := f.static || env.internalNs 1000 f.ns,
                                                cSpec := inCSpec && (f.static || env.internalNs 1000 f.ns),
-                                               inline := f.inline }) :: env.funs }
+                                               -- [dcl.constexpr]/1: declared constexpr on its first declaration, it
+                                               -- is implicitly inline (S51)
+                                               inline := f.inline || f.constexpr, constexpr := f.constexpr }) :: env.funs }
       -- [dcl.fct.default]/4: in a declaration, each parameter after one with a default argument has
       -- one, supplied by it or an earlier declaration
       let sig := ((env.funs.find? fun (_, s) => s.fn == fid).map (·.2)).getD
@@ -9807,7 +9924,8 @@ def elabDecl1 (env : Env) (prog : Program) : TopDecl → Except Err (Env × Prog
         -- [basic.start.main]/5: flowing off the end of main is a return with operand 0
         let ts := if f.name == "main" && f.ns.isNone then ts ++ [.ret f.line (some (.intLit .int 0))] else ts
         let tf : TFun := { fn := sig.fn, ret := f.ret, params := pids, body := ts, line := f.line }
-        pure ((env.after fenv), { prog with funs := tf :: prog.funs })
+        -- its definition ends here: a constexpr one is defined from here on ([expr.const.core]/2, `Env.callWhy`; S51)
+        pure ({ env.after fenv with defined := sig.fn :: fenv.defined }, { prog with funs := tf :: prog.funs })
 
 /-- Semantic analysis of one top-level declaration, with the log at its end: the point starts
 where the previous declaration ended and advances past the events of the declarations analysis
@@ -10285,7 +10403,8 @@ def finish (env : Env) (prog : Program) : Except Err Program := do
     let isDefined (f : Lookup.FunId) : Bool := match env.funs.find? (·.2.fn == f) with
       | some (_, s) => s.defined
       | none => env.defined.contains f
-    let isInline (f : Lookup.FunId) : Bool := env.funs.any fun (_, s) => s.fn == f && s.inline
+    -- [dcl.constexpr]/1: a constexpr function is inline, a member function too (S51)
+    let isInline (f : Lookup.FunId) : Bool := env.funs.any (fun (_, s) => s.fn == f && s.inline) || env.constexprFn f
     match (called.filter (!isDefined ·)).partition (!env.implFun ·) with
     -- [basic.def.odr]/13: a definition of an inline function odr-used is reachable from the end of the
     -- definition domain (a diagnostic is required)

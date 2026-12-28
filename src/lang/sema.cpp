@@ -484,6 +484,9 @@ struct EnumInfo {
 // A function that is not a member ([dcl.fct]), the function `fn` ([basic.link]/8); mirrors FunSig
 // in Elab.lean. `defaults` holds, per parameter, the default argument supplied so far converted to
 // the parameter's type, or NONE ([dcl.fct.default]/4, /5).
+// [dcl.constexpr]/1: the message for a declaration of a function without `constexpr` beside one with it (S51).
+static const char* const kConstexprMismatch =
+    "every declaration of the function contains the constexpr specifier if one does ([dcl.constexpr]/1)";
 struct FunSig {
   Str name;
   TypeId ret;
@@ -502,6 +505,9 @@ struct FunSig {
   // gives it none ([dcl.link]/5): its <encoding> differs between Clang and GCC (FunSig.cSpec).
   bool cSpec = false;
   bool isInline = false;   // a declaration of it so far is declared `inline` ([dcl.inline]/2; FunSig.inline)
+  // Declared `constexpr` ([dcl.constexpr]/2), as its first declaration says and every declaration must (/1;
+  // FunSig.constexpr, S51).
+  bool isConstexpr = false;
 };
 // What a function's body declares that has a name relative to the function (<local-name>, Itanium C++
 // ABI 5.1.7; [class.local]/1, [stmt.dcl]/3): a class or an enumeration whose declaration inhabits one of
@@ -558,6 +564,7 @@ struct MethodInfo {
   // base class; declared with a pure-specifier ([class.abstract]/2), and marked `final` (/4).
   bool virt = false, pure = false, final_ = false;
   bool retConst = false;     // its return type is const-qualified (FunDef::retConst)
+  bool isConstexpr = false;  // declared `constexpr` ([dcl.constexpr]/2; MethodInfo.constexpr, S51)
 };
 // A virtual function of a class or of one of its base classes ([class.virtual]/1), with what
 // overriding asks of its declaration (/2, /4, /7, /8, /17; its key in the table of functions), and its
@@ -716,6 +723,7 @@ struct CtorInfo {
   u32 tieFrom = 0, tieN = 0, height = 0;
   bool planOk = false, omits = false;
   u32 fullFrom = 0, fullN = 0, subFrom = 0, subN = 0, msgFrom = 0;
+  bool isConstexpr = false;  // declared `constexpr` ([dcl.constexpr]/2; CtorInfo.constexpr, S51)
 };
 // An assignment operator of a class ([over.assign], [class.copy.assign]), declared by the
 // program or implicitly.
@@ -736,6 +744,7 @@ struct AssignInfo {
   // performs as a copy of the cells (/12).
   bool inlined = true;
   bool retConst = false;   // its return type is const-qualified (FunDef::retConst)
+  bool isConstexpr = false;  // declared `constexpr` ([dcl.constexpr]/2; AssignInfo.constexpr, S51)
 };
 // A declaration the search for `operator=` in the scope of a class finds ([over.match.oper]/3,
 // [class.member.lookup]; AssignCand in Elab.lean): an assignment operator (an index in Sema::assignInfos),
@@ -770,6 +779,7 @@ struct ClassInfo {
   bool trivialCopy = true;   // its copy constructor copies the cells ([class.copy.ctor]/11)
   // It has a user-provided destructor, and its destructor is trivial ([class.dtor]/8).
   bool userDtor = false, trivialDtor = true;
+  bool dtorConstexpr = false;   // its destructor is declared `constexpr` ([dcl.constexpr]/2; S51)
   lookup::FunId dtor = {};   // its destructor, declared by the program or implicitly ([class.dtor]/2)
   // Its destructor is deleted ([dcl.fct.def.delete], [class.dtor]/7), and the access of its
   // declaration ([class.access.general]/1; public if implicitly declared, [class.dtor]/2).
@@ -931,6 +941,11 @@ struct Sema {
   bool badCastDefined = false;
   // Consts.userDtors in Elab.lean: the classes whose destruction invokes a function that is not constexpr (S48)
   Vec<lookup::ClassId> userDtors;
+  // Consts.cxDtors in Elab.lean: the other classes whose destruction invokes user-provided destructors declared
+  // `constexpr`, each with those destructors (in cxDtorFns, from `from`, `n` of them; S51)
+  struct CxDtor { lookup::ClassId cls; u32 from, n; };
+  Vec<CxDtor> cxDtors;
+  Vec<lookup::FunId> cxDtorFns;
   // A temporary's (`id` none, `temp`) for one a reference extends ([expr.const.init]/8); a value that is not an
   // integer is `val`, an index in `cvals`.
   struct Const {
@@ -945,7 +960,7 @@ struct Sema {
   };
   // NotConstant in Elab.lean: why the initialization of a constexpr variable is not a constant expression.
   enum class NotConst : u8 { Call, Read, Exception, Modification, Undefined, Automatic, Inactive, Unspecified, UnknownRef, ReadTemp, Upcast, Downcast, TempResult, TempPtr,
-                              DynUnknown, DynUnknownVia, BadCast, BadCastUnreachable, BadTypeid, Unknown };
+                              DynUnknown, DynUnknownVia, BadCast, BadCastUnreachable, BadTypeid, UndefinedConstexpr, ConstexprCall, Unknown };
   struct ConstCell { u32 pathFrom, pathN; u64 v; u32 val = 0xffffffffu; };
   Vec<Const> consts;          // variables usable in constant expressions whose values constant evaluation reads
   // Env.consts' values of objects: each Const's cells (`scalar` false), their paths in constPaths
@@ -2397,6 +2412,7 @@ struct Sema {
       MethodInfo mi{m.name, m.ret, methodParams.n, m.paramsN, m.c, m.access, m.deleted, m.isStatic, m.rq, f, m.id};
       for (u32 i = 0; i < m.paramsN; i++) methodParams.push(ast.params[m.paramsFrom + i].ty);
       mi.retConst = m.retConst;
+      mi.isConstexpr = m.isConstexpr;
       mi.virt = m.virt;
       for (u32 b = 0; b < d.nbases && !mi.virt; b++)
         if (const ClassInfo* bci = classById(d.bases[b]))
@@ -6361,7 +6377,8 @@ struct Sema {
         const TExpr& m = prog.exprs[tm];
         if (m.kind != TK::Temp) return false;
         TypeId ty = static_cast<TypeId>(m.value);
-        if (types[ty].kind != TyKind::Class || dtorNotConstexpr(types[ty].cls)) return false;
+        // or a user-provided constexpr destructor, whose constant evaluation is not in the reference yet (S51)
+        if (types[ty].kind != TyKind::Class || dtorNotConstexpr(types[ty].cls) || cxDtorOf(types[ty].cls)) return false;
         Vec<CellVal> vals;
         bool ok = tempVals(m.a, vals);
         // a pointer into another such temporary is not represented (CScalar; S49, before every pointer)
@@ -6420,6 +6437,13 @@ struct Sema {
     for (u32 i = 0; i < userDtors.n; i++)
       if (userDtors[i] == c) return true;
     return false;
+  }
+  // Consts.cxDtors in Elab.lean (S51): the entry of a class whose destruction invokes user-provided constexpr
+  // destructors, or null.
+  const CxDtor* cxDtorOf(lookup::ClassId c) const {
+    for (u32 i = 0; i < cxDtors.n; i++)
+      if (cxDtors[i].cls == c) return &cxDtors[i];
+    return nullptr;
   }
   // bitVals in Elab.lean ([class.bit]/4, [expr.assign]/4, [dcl.init.general]/15.9; S49): the writes to the scalars of
   // an object of type `ty` as the object holds them, a write to a bit-field reduced by bitValue at its width and type.
@@ -6975,7 +6999,7 @@ struct Sema {
       if (!constImpl(b)) return false;
       return err("the constant evaluation of the condition of a static_assert-declaration is not in the reference yet");
     }
-    if (why == NotConst::TempPtr || why == NotConst::DynUnknownVia) {
+    if (why == NotConst::TempPtr || why == NotConst::DynUnknownVia || why == NotConst::ConstexprCall) {
       snprintf(m, sizeof m, "the constant evaluation of the condition of a static_assert-declaration is not in the reference yet: %s", notConstMessage(why));
       return err(m);
     }
@@ -7434,6 +7458,7 @@ struct Sema {
       MethodInfo mi{m.name, m.ret, methodParams.n, m.paramsN, m.c, m.access, m.deleted, m.isStatic, m.rq,
                     classFns[fnsFrom + k], m.id};
       mi.retConst = m.retConst;
+      mi.isConstexpr = m.isConstexpr;
       mi.virt = m.virt;
       mi.pure = m.pure;
       mi.final_ = m.final_;
@@ -7567,11 +7592,12 @@ struct Sema {
     }
     // [class.dtor]/4: one destructor; /2: else one implicitly declared
     u32 nDtor = 0;
-    bool userDtor = false, dtorDeclDeleted = false;
+    bool userDtor = false, dtorDeclDeleted = false, dtorConstexpr = false;
     Access dtorAccess = Access::Public;
     for (u32 k = 0; k < d.methodsN; k++) {
       const MethodDef& m = ast.methods[d.methodsFrom + k];
       if (!m.dtor) continue;
+      dtorConstexpr |= m.isConstexpr;
       line = m.line;
       if (++nDtor > 1) return err("a destructor is declared twice");   // [class.mem.general]/8
       // user-provided: not defaulted or deleted on its first declaration ([dcl.fct.def.default]/5)
@@ -7754,6 +7780,7 @@ struct Sema {
     ci.mN = d.methodsN - nUser - nDtor - nAssign;
     // [class.dtor]/8: trivial if not user-provided and the members' are
     ci.userDtor = userDtor;
+    ci.dtorConstexpr = dtorConstexpr;
     ci.trivialDtor = !userDtor && !dtorVirtual;
     for (u32 k = 0; k < ms.n; k++) {
       const ClassInfo* mc = clsOf(scalarOf(ms[k].ty));
@@ -7966,6 +7993,7 @@ struct Sema {
       if (!m.ctor) continue;
       CtorInfo c{methodParams.n, m.paramsN, m.explicit_, m.deleted, m.access, isCopyParams(m), !m.defaulted && !m.deleted,
                  classFns[fnsFrom + k]};
+      c.isConstexpr = m.isConstexpr;
       for (u32 i = 0; i < m.paramsN; i++) methodParams.push(ast.params[m.paramsFrom + i].ty);
       if (m.defaulted) {
         c.inlined = m.paramsN == 0 || ci.trivialCopy;
@@ -8025,6 +8053,7 @@ struct Sema {
       AssignInfo a{pt, m.ret, m.c, m.access, m.deleted, isCopyParam(pt), false, !m.deleted && !m.defaulted, m.rq,
                    classFns[fnsFrom + k], m.deleted};
       a.retConst = m.retConst;
+      a.isConstexpr = m.isConstexpr;
       if (m.defaulted) {
         // [dcl.fct.def.default]/2: `const X&` where the implicit one takes `X&` defines it as deleted
         bool pc = pt == types.ref(true, cty), del, triv;
@@ -8569,14 +8598,29 @@ struct Sema {
     // function (Env.dtorInvokesUser in Elab.lean, S48): a user-provided destructor, or that of a direct base class
     // subobject or of a non-variant non-static data member (an array's elements too)
     {
-      bool bad = ci.userDtor;
+      bool bad = ci.userDtor && !ci.dtorConstexpr;
       for (u32 k = 0; k < ci.n && !bad; k++) {
         const MemberInfo& mi = memberInfos[ci.from + k];
         if (k >= ci.nbases && (ci.isUnion || mi.anon)) continue;
         TypeId mt = scalarOf(mi.ty);
         if (types[mt].kind == TyKind::Class && dtorNotConstexpr(types[mt].cls)) bad = true;
       }
-      if (bad) userDtors.push(ci.id);
+      if (bad) {
+        userDtors.push(ci.id);
+      } else {
+        // or user-provided constexpr destructors (Env.dtorConstexprFns, Consts.cxDtors; S51)
+        u32 from = cxDtorFns.n;
+        if (ci.userDtor && ci.dtorConstexpr) cxDtorFns.push(ci.dtor);
+        for (u32 k = 0; k < ci.n; k++) {
+          const MemberInfo& mi = memberInfos[ci.from + k];
+          if (k >= ci.nbases && (ci.isUnion || mi.anon)) continue;
+          TypeId mt = scalarOf(mi.ty);
+          const CxDtor* d = types[mt].kind == TyKind::Class ? cxDtorOf(types[mt].cls) : nullptr;
+          if (d)
+            for (u32 j = 0; j < d->n; j++) cxDtorFns.push(cxDtorFns[d->from + j]);
+        }
+        if (cxDtorFns.n > from) cxDtors.push(CxDtor{ci.id, from, cxDtorFns.n - from});
+      }
     }
     dynTable(classes[classes.n - 1]);
     // the implementation's type_info::operator== ([type.info]) and std::bad_cast ([expr.const.core]/2), for constant
@@ -8965,6 +9009,45 @@ struct Sema {
     }
     return false;
   }
+  // Env.constexprFn in Elab.lean ([dcl.constexpr]/2; S51): a function the program declares `constexpr`; the implicitly
+  // declared and defaulted special members are performed without a definition as before.
+  bool constexprFn(lookup::FunId f) const {
+    for (u32 i = 0; i < funs.n; i++)
+      if (funs[i].fn == f && funs[i].isConstexpr) return true;
+    for (u32 i = 0; i < recs.n; i++)
+      if (recs[i].fn == f && recs[i].isConstexpr) return true;
+    for (u32 c = 0; c < classes.n; c++) {
+      const ClassInfo& ci = classes[c];
+      for (u32 i = 0; i < ci.mN; i++)
+        if (methodInfos[ci.mFrom + i].fn == f && methodInfos[ci.mFrom + i].isConstexpr) return true;
+      for (u32 i = 0; i < ci.cN; i++) {
+        const CtorInfo& k = ctorInfos[ci.cFrom + i];
+        if (k.fn == f && k.user && !k.inh && k.isConstexpr) return true;
+      }
+      for (u32 i = 0; i < ci.aN; i++)
+        if (assignInfos[ci.aFrom + i].fn == f && assignInfos[ci.aFrom + i].user && assignInfos[ci.aFrom + i].isConstexpr) return true;
+      if (ci.userDtor && ci.dtorConstexpr && ci.dtor == f) return true;
+    }
+    return false;
+  }
+  // Env.callWhy in Elab.lean ([expr.const.core]/2; S51): what an invocation of `f` meets, a virtual call (`virt`) by the
+  // final overriders of `f` in the complete classes (Env.overriders).
+  NotConst callWhy(lookup::FunId f, bool virt) const {
+    bool cx = constexprFn(f);
+    if (virt)
+      for (u32 c = 0; c < classes.n && !cx; c++) {
+        const ClassInfo& ci = classes[c];
+        for (u32 i = 0; i < ci.vN && !cx; i++)
+          if (virtuals[ci.vFrom + i].fn == f && constexprFn(virtuals[ci.vFrom + i].over)) cx = true;
+      }
+    if (cx) {
+      bool def = false;
+      for (u32 i = 0; i < defined.n; i++)
+        if (defined[i] == f) def = true;
+      return !virt && !def ? NotConst::UndefinedConstexpr : NotConst::ConstexprCall;
+    }
+    return userFn(f) ? NotConst::Call : NotConst::Unknown;
+  }
   // whyNot and whyNotL in Elab.lean: the first rule of NotConstant the evaluation of `e` meets.
   bool isConstAny(u32 a) const {
     u64 v;
@@ -9014,8 +9097,9 @@ struct Sema {
       return own;
     };
     switch (x.kind) {
-      case TK::Call: case TK::MCall: case TK::Ctor: case TK::Inherit:
-        return userFn(x.fn) ? NotConst::Call : NotConst::Unknown;
+      // [expr.const.core]/2: the invocation of a function (callWhy, S51), a virtual call by its possible targets
+      case TK::Call: case TK::Ctor: case TK::Inherit: return callWhy(x.fn, false);
+      case TK::MCall: return callWhy(x.fn, x.vcall != 0);
       case TK::ThrowE: case TK::Rethrow: return NotConst::Exception;
       case TK::Assign: case TK::Compound: case TK::PostIncr: return NotConst::Modification;
       case TK::Load: {
@@ -9102,6 +9186,12 @@ struct Sema {
           NotConst r = whyNot(m.a, fuel - 1);
           if (r != NotConst::Unknown) return r;
           if (dtorNotConstexpr(types[static_cast<TypeId>(m.value)].cls)) return NotConst::Call;
+          // or user-provided constexpr destructors: one undefined at the point, or their constant evaluation (S51)
+          if (const CxDtor* d = cxDtorOf(types[static_cast<TypeId>(m.value)].cls)) {
+            for (u32 j = 0; j < d->n; j++)
+              if (callWhy(cxDtorFns[d->from + j], false) == NotConst::UndefinedConstexpr) return NotConst::UndefinedConstexpr;
+            return NotConst::ConstexprCall;
+          }
           // a pointer into another such temporary (CScalar, S49)
           Vec<CellVal> vals;
           bool ptr = false;
@@ -9496,6 +9586,8 @@ struct Sema {
       case NotConst::BadCast: return "a dynamic_cast to a reference type it evaluates fails and throws an exception of a type that would match a handler of type std::bad_cast, constructing an exception object its evaluation does not destroy ([expr.const.core]/2, [expr.dynamic.cast]/10)";
       case NotConst::BadCastUnreachable: return "a dynamic_cast to a reference type it evaluates fails and would throw an exception of type std::bad_cast, where no definition of the exception type is reachable ([expr.const.core]/2, [expr.dynamic.cast]/10)";
       case NotConst::BadTypeid: return "a typeid it evaluates applies to the null pointer value as the operand of '*' and throws an exception of a type that would match a handler of type std::bad_typeid, constructing an exception object its evaluation does not destroy ([expr.const.core]/2, [expr.typeid]/3)";
+      case NotConst::UndefinedConstexpr: return "it invokes a constexpr function no definition of which precedes the point where it is evaluated, an undefined constexpr function ([expr.const.core]/2; MODEL.md 9.2 [I])";
+      case NotConst::ConstexprCall: return "it invokes a constexpr function, and the constant evaluation of a call of a constexpr function is not in the reference yet (MODEL.md 9.2)";
       default: return "the subset cannot decide";
     }
   }
@@ -9563,14 +9655,15 @@ struct Sema {
     if (types[ty].kind != TyKind::Class) return true;
     const ClassInfo* ci = classById(types[ty].cls);
     if (!ci) return false;
+    // a user-provided one when declared `constexpr` (S51)
     auto constexprCtor = [&](const CtorInfo& c) {
       if (c.deleted || c.copy) return false;
-      if (!c.inh) return !c.user;
+      if (!c.inh) return !c.user || c.isConstexpr;
       const ClassInfo* b = classById(c.origin);
       if (!b) return false;
       for (u32 i = 0; i < b->cN; i++) {
         const CtorInfo& k = ctorInfos[b->cFrom + i];
-        if (k.fn == c.fn && !k.user && !k.inh) return true;
+        if (k.fn == c.fn && (!k.user || k.isConstexpr) && !k.inh) return true;
       }
       return false;
     };
@@ -9582,7 +9675,7 @@ struct Sema {
     };
     bool anyCtor = false;
     for (u32 i = 0; i < ci->cN; i++) anyCtor = anyCtor || constexprCtor(ctorInfos[ci->cFrom + i]);
-    if (ci->userDtor || ci->dtorDeleted) return false;
+    if ((ci->userDtor && !ci->dtorConstexpr) || ci->dtorDeleted) return false;
     if (ci->isUnion) return (ci->aggregate && unionOk(*ci)) || anyCtor;
     for (u32 i = 0; i < ci->n; i++) {
       const MemberInfo& m = memberInfos[ci->from + i];
@@ -9612,7 +9705,7 @@ struct Sema {
         }
       free(all.p);
       if (r == NotConst::Unknown) return err("the constant evaluation of the initializer of the constexpr variable is not in the reference yet");
-      if (r == NotConst::TempResult || r == NotConst::TempPtr || r == NotConst::DynUnknownVia) {
+      if (r == NotConst::TempResult || r == NotConst::TempPtr || r == NotConst::DynUnknownVia || r == NotConst::ConstexprCall) {
         char m[600];
         snprintf(m, sizeof m, "the constant evaluation of the initializer of the constexpr variable is not in the reference yet: %s", notConstMessage(r));
         return err(m);
@@ -9622,6 +9715,14 @@ struct Sema {
       return err(m);
     }
     free(all.p);
+    // [dcl.constexpr]/6: constant destruction ([expr.const.init]); one that invokes a user-provided constexpr destructor
+    // is not in the reference yet (Consts.cxDtors; S51)
+    {
+      TypeId dt = ty;
+      while (types[dt].kind == TyKind::Array) dt = types[dt].inner;
+      if (types[dt].kind == TyKind::Class && cxDtorOf(types[dt].cls))
+        return err("the constant destruction of the constexpr variable, which invokes a user-provided constexpr destructor, is not in the reference yet");
+    }
     potential.push(Potential{id, true});
     cxVars.push(id);
     if (constOf(id)) return true;
@@ -9736,7 +9837,8 @@ struct Sema {
     if (constexprVerdict(isStatic, all.p, all.n, r)) {
       potential.push(Potential{id, true});
       storeConst(id, ty, inits, n);
-    } else if (r == NotConst::Unknown || r == NotConst::TempResult || r == NotConst::TempPtr || r == NotConst::DynUnknownVia) {
+    } else if (r == NotConst::Unknown || r == NotConst::TempResult || r == NotConst::TempPtr || r == NotConst::DynUnknownVia ||
+               r == NotConst::ConstexprCall) {
       potential.push(Potential{id, true});
       unread.push(id);
     } else {
@@ -10540,6 +10642,16 @@ struct Sema {
       snprintf(m, sizeof m, "the constant evaluation of the expression is not in the reference yet: %s", notConstMessage(NotConst::DynUnknownVia));
       return err(m);
     }
+    // the invocation of a constexpr function defined before the point, whose constant evaluation is not in the reference
+    // yet: the draft could find a constant expression, here and in a variable's initialization (S51)
+    if (!isConstAny(e) && whyNot(e, 1000) == NotConst::ConstexprCall)
+      return err("the constant evaluation of a call of a constexpr function is not in the reference yet");
+    // where a constant expression is required, the invocation of an undefined constexpr function makes it none (S51)
+    if (required && !constEval(e, v) && !constPtr(e, p) && whyNot(e, 1000) == NotConst::UndefinedConstexpr) {
+      char m[600];
+      snprintf(m, sizeof m, "the expression is not a constant expression: %s", notConstMessage(NotConst::UndefinedConstexpr));
+      return err(m);
+    }
     if (!classTemps(e) || constEval(e, v)) return true;
     if (constPtr(e, p) && !p.null && p.arr.root.k == RootK::Temp) {
       char m[600];
@@ -10876,7 +10988,7 @@ struct Sema {
   // class's members ([class.access.general]/1).
   bool elabMethod(ClassId cls, Str name, TypeId ret, u32 paramsFrom, u32 paramsN, bool c, u32 bodyFrom, u32 bodyN,
                   u32 ln, bool ctor = false, u32 memInitsFrom = 0, u32 memInitsN = 0, bool dtor = false,
-                  bool isStatic = false, int rq = -1, u32 bodyPoint = 0, bool retConst = false) {
+                  bool isStatic = false, int rq = -1, u32 bodyPoint = 0, bool retConst = false, bool cx = false) {
     line = ln;
     const ClassInfo* found = nullptr;
     for (u32 i = 0; i < classes.n; i++)
@@ -10901,9 +11013,11 @@ struct Sema {
     // the function it defines: the one the class declares with its key ([dcl.meaning.general]/3,
     // [basic.link]/8)
     lookup::FunId fn;
+    bool declCx = false;   // whether its declaration in the class is declared `constexpr`
     if (dtor) {
       if (!ci.userDtor) return err("no destructor is declared in the class");  // [dcl.meaning.general]/3
       fn = ci.dtor;
+      declCx = ci.dtorConstexpr;
     }
     if (ctor) {
       for (u32 k = 0; k < ci.cN; k++) {
@@ -10911,7 +11025,10 @@ struct Sema {
         if (!ck.user || ck.paramsN != paramsN) continue;
         bool same = true;
         for (u32 i = 0; same && i < paramsN; i++) same = ctorParam(ck, i) == ast.params[paramsFrom + i].ty;
-        if (same && fn.v == NONE) fn = ck.fn;
+        if (same && fn.v == NONE) {
+          fn = ck.fn;
+          declCx = ck.isConstexpr;
+        }
       }
       if (fn.v == NONE) return err("no constructor with these parameters is declared in the class");  // [dcl.meaning.general]/3
     }
@@ -10922,6 +11039,7 @@ struct Sema {
         if (a.user && paramsN == 1 && a.param == ast.params[paramsFrom].ty && a.c == c && a.rq == rq) {
           if (a.ret != ret || a.retConst != retConst) return err("the definition of 'operator=' does not match its declaration");
           fn = a.fn;
+          declCx = a.isConstexpr;
           found = true;
         }
       }
@@ -10938,9 +11056,13 @@ struct Sema {
       }
       if (!o) return err("no member function with these parameters is declared in the class");   // [dcl.meaning.general]/3
       fn = o->fn;
+      declCx = o->isConstexpr;
     }
     // [basic.def.odr]/2: one definition
     if (isDefined(fn)) return err("redefinition of a member function");
+    // [dcl.constexpr]/1: a definition outside the class contains `constexpr` if and only if the declaration in it does
+    // (S51)
+    if (cx != declCx) return err(kConstexprMismatch);
     u32 savedScope = scope, savedLoops = loops, savedBreakable = breakable, savedInit = initSinceSwitch;
     u32 savedAccess = access.n, savedLevel = level;
     lookup::VarId savedIncomplete = incomplete;
@@ -11041,7 +11163,8 @@ struct Sema {
     for (u32 k = 0; k < d.methodsN; k++) {
       const MethodDef& m = ast.methods[d.methodsFrom + k];
       if (m.hasBody && !elabMethod(d.id, m.name, m.ret, m.paramsFrom, m.paramsN, m.c, m.bodyFrom, m.bodyN, m.line,
-                                   m.ctor, m.memInitsFrom, m.memInitsN, m.dtor, m.isStatic, m.rq, m.bodyPoint))
+                                   m.ctor, m.memInitsFrom, m.memInitsN, m.dtor, m.isStatic, m.rq, m.bodyPoint, m.retConst,
+                                   m.isConstexpr))
         return false;
     }
     for (u32 k = 0; k < d.nestedN; k++) {
@@ -13425,10 +13548,14 @@ struct Sema {
       // [expr.const.init]/6: potentially-constant, of const-qualified integral or enumeration type; it may be
       // constant-initialized unless a rule of [expr.const.core]/2 makes its initialization not constant
       if (good && d.c && !d.isConstexpr && (isIntTy(ty) || types[ty].kind == TyKind::Enum)) {
-        bool ok = true;
+        bool ok = true, cxCall = false;
         for (u32 i = 0; i < out.n && ok; i++) ok = constEval(out[i].e, v) || whyNot(out[i].e, 1000) == NotConst::Unknown || whyNot(out[i].e, 1000) == NotConst::TempPtr ||
-                                                  whyNot(out[i].e, 1000) == NotConst::DynUnknownVia;
+                                                  whyNot(out[i].e, 1000) == NotConst::DynUnknownVia || whyNot(out[i].e, 1000) == NotConst::ConstexprCall;
         potential.push(Potential{id, ok});
+        // a call of a constexpr function whose constant evaluation is not in the reference yet: its reads in constant
+        // expressions stop (unread; S51)
+        for (u32 i = 0; i < out.n; i++) cxCall |= !constEval(out[i].e, v) && whyNot(out[i].e, 1000) == NotConst::ConstexprCall;
+        if (cxCall) unread.push(id);
       }
       if (good && d.isConstexpr) good = constexprVar(id, ty, global, out.p, out.n);
       initFrom = prog.inits.n;
@@ -13662,6 +13789,8 @@ struct Sema {
           bool sameParams = old->params.n == f.paramsN;
           for (u32 k = 0; sameParams && k < f.paramsN; k++) sameParams = old->params[k] == ast.params[f.paramsFrom + k].ty;
           if (!sameParams) return err("a function with C language linkage is redeclared with another type");
+          // [dcl.constexpr]/1 (S51)
+          if (old->isConstexpr != f.isConstexpr) return err(kConstexprMismatch);
           old->ids.push(f.id);
         } else {
           FunSig sg{};
@@ -13677,6 +13806,7 @@ struct Sema {
           sg.cLinkage = false;
           sg.ids.push(f.id);
           sg.internal = internalNs(f.ns);
+          sg.isInline = sg.isConstexpr = f.isConstexpr;
           funs.push(sg);
         }
         out = mkS(TS::Nop);
@@ -14103,13 +14233,13 @@ struct Sema {
         if (!ci) return err("a member function of an incomplete class");
         if (f.ctor || f.dtor) {
           if (!elabMethod(f.member, f.name, f.ret, f.paramsFrom, f.paramsN, false, f.bodyFrom, f.bodyN, f.line, f.ctor,
-                          f.memInitsFrom, f.memInitsN, f.dtor))
+                          f.memInitsFrom, f.memInitsN, f.dtor, false, -1, 0, false, f.isConstexpr))
             return false;
           continue;
         }
         if (f.name == Str("operator=")) {
           if (!elabMethod(f.member, f.name, f.ret, f.paramsFrom, f.paramsN, f.c, f.bodyFrom, f.bodyN, f.line, false, 0, 0,
-                          false, false, f.rq, 0, f.retConst))
+                          false, false, f.rq, 0, f.retConst, f.isConstexpr))
             return false;
           continue;
         }
@@ -14129,7 +14259,7 @@ struct Sema {
         if (!(m->ret == f.ret && m->retConst == f.retConst && m->c == f.c && m->rq == f.rq))
           return err("the definition of a member function does not match its declaration");
         if (!elabMethod(f.member, f.name, f.ret, f.paramsFrom, f.paramsN, f.c, f.bodyFrom, f.bodyN, f.line, false, 0, 0,
-                        false, m->isStatic, f.rq))
+                        false, m->isStatic, f.rq, 0, false, f.isConstexpr))
           return false;
         continue;
       }
@@ -14316,6 +14446,8 @@ struct Sema {
           return err(m);
         }
         if (old->defined && (f.hasBody || modelled)) { free(ds.p); return err("redefinition of a function"); }  // [basic.def.odr]/2
+        // [dcl.constexpr]/1: all its declarations contain `constexpr` if any does (S51)
+        if (old->isConstexpr != f.isConstexpr) { free(ds.p); return err(kConstexprMismatch); }
         // [dcl.inline]/4: no definition is reachable at the first declaration as inline
         if (f.isInline && !old->isInline && old->defined) {
           free(ds.p);
@@ -14350,7 +14482,9 @@ struct Sema {
         if (f.id != NONE) s.ids.push(f.id);
         s.internal = f.isStatic || internalNs(f.ns);
         s.cSpec = inCSpec && s.internal;
-        s.isInline = f.isInline;
+        // [dcl.constexpr]/1: declared constexpr on its first declaration, it is implicitly inline (S51)
+        s.isInline = f.isInline || f.isConstexpr;
+        s.isConstexpr = f.isConstexpr;
         funs.push(s);
         old = &funs[funs.n - 1];
       }
@@ -14427,6 +14561,8 @@ struct Sema {
       free(body.p);
       level = 0;
       prog.funs.push(tf);
+      // its definition ends here: a constexpr one is defined from here on ([expr.const.core]/2, callWhy; S51)
+      defined.push(fid);
     }
     return true;
   }
@@ -14698,9 +14834,11 @@ struct Sema {
       }
       // [basic.def.odr]/13: a definition of an inline function odr-used is reachable from the end of the
       // definition domain (a diagnostic is required)
+      // [dcl.constexpr]/1: a constexpr function is inline, a member function too (S51)
       for (u32 i = 0; i < funs.n; i++)
         if (funs[i].fn == x.fn && funs[i].isInline)
           return err("the inline function is odr-used but not defined in the translation unit ([basic.def.odr]/13)");
+      if (constexprFn(x.fn)) return err("the inline function is odr-used but not defined in the translation unit ([basic.def.odr]/13)");
       return err(k.tag == lookup::FunKind::Ctor     ? "a constructor is called but not defined"
                  : k.tag == lookup::FunKind::Free ? "a function is called but not defined"
                  : k.isStatic                     ? "a static member function is called but not defined"

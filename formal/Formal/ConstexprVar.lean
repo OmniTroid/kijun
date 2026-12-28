@@ -18,8 +18,9 @@ import Cxx.Syntax.Parser
   as constant initialization before S40) is accepted for a constexpr variable; `constexprVerdict_some`: the
   verdict names a rule (ill-formed, or `unknown`, not in the reference yet) only for an initialization one of
   whose expressions `constInit` does not find constant.
-- `whyNot_call`, `whyNot_read`, `whyNot_throw`: the rules it names: an invocation of a function of the program
-  ([expr.const.core]/2: no function the program declares is constexpr in the subset), `unknown` for any other;
+- `whyNot_call`, `whyNot_read`, `whyNot_throw`: the rules it names: for an invocation of a function, what `callWhy`
+  says of it ([expr.const.core]/2; S51 restated: before, a function of the program, none constexpr, or `unknown`; see
+  `Formal/ConstexprFn.lean`);
   the lvalue-to-rvalue conversion of a variable that is not usable in constant expressions (since S41 one that is
   not a reference, named with constant subscripts, `constPathVar`); the construction of an exception object.
 - `constCell_scalar`, `constCell_array`: the value of a constant of scalar type and of an element of a constant
@@ -116,7 +117,7 @@ end Parse
 namespace Elab
 
 theorem constexprVerdict_constInit (t : Target) (L : Layouts) (consts : Consts) (nu : Lookup.VarId → Bool)
-    (uf : Lookup.FunId → Bool) (static : Bool) (inits : Inits)
+    (uf : Lookup.FunId → Bool → NotConstant) (static : Bool) (inits : Inits)
     (h : ∀ p ∈ inits, constInit t L consts 1000 p.2 = true) :
     constexprVerdict t L consts nu uf static inits = none := by
   unfold constexprVerdict
@@ -125,7 +126,7 @@ theorem constexprVerdict_constInit (t : Target) (L : Layouts) (consts : Consts) 
   simp [h p hp]
 
 theorem constexprVerdict_some (t : Target) (L : Layouts) (consts : Consts) (nu : Lookup.VarId → Bool)
-    (uf : Lookup.FunId → Bool) (static : Bool) (inits : Inits) (r : NotConstant)
+    (uf : Lookup.FunId → Bool → NotConstant) (static : Bool) (inits : Inits) (r : NotConstant)
     (h : constexprVerdict t L consts nu uf static inits = some r) :
     ∃ p ∈ inits, constInit t L consts 1000 p.2 = false := by
   unfold constexprVerdict at h
@@ -136,12 +137,12 @@ theorem constexprVerdict_some (t : Target) (L : Layouts) (consts : Consts) (nu :
   · simp [hc] at hs
 
 theorem whyNot_call (t : Target) (L : Layouts) (consts : Consts) (nu : Lookup.VarId → Bool)
-    (uf : Lookup.FunId → Bool) (fuel : Nat) (f : Lookup.FunId) (args : List TExpr) (sq : Seq) :
-    whyNot t L consts nu uf (fuel + 1) (.call f args sq) = if uf f then .call else .unknown := by
+    (uf : Lookup.FunId → Bool → NotConstant) (fuel : Nat) (f : Lookup.FunId) (args : List TExpr) (sq : Seq) :
+    whyNot t L consts nu uf (fuel + 1) (.call f args sq) = uf f false := by
   simp [whyNot]
 
 theorem whyNot_read (t : Target) (L : Layouts) (consts : Consts) (nu : Lookup.VarId → Bool)
-    (uf : Lookup.FunId → Bool) (fuel : Nat) (ty : Ty) (lv : TExpr) (id : Lookup.VarId) (path : List Nat)
+    (uf : Lookup.FunId → Bool → NotConstant) (fuel : Nat) (ty : Ty) (lv : TExpr) (id : Lookup.VarId) (path : List Nat)
     (hp : constPathVar t L consts lv = some (id, path)) (hu : nu id = true)
     (hr : ∀ c r, consts.types.lookup (.var id) ≠ some (.ref c r)) :
     whyNot t L consts nu uf (fuel + 1) (.load ty lv) = .read := by
@@ -150,7 +151,7 @@ theorem whyNot_read (t : Target) (L : Layouts) (consts : Consts) (nu : Lookup.Va
   | some ty' => cases ty' <;> simp_all [whyNot]
 
 theorem whyNot_throw (t : Target) (L : Layouts) (consts : Consts) (nu : Lookup.VarId → Bool)
-    (uf : Lookup.FunId → Bool) (fuel : Nat) (ty : Ty) (e : TExpr) :
+    (uf : Lookup.FunId → Bool → NotConstant) (fuel : Nat) (ty : Ty) (e : TExpr) :
     whyNot t L consts nu uf (fuel + 1) (.throwE ty e) = .exception := by
   simp [whyNot]
 

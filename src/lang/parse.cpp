@@ -37,7 +37,9 @@ const char* const kAlignofNofun =
 // Parser.lean).
 const char* const kMemberParenInit =
     "a member-declarator has no initializer in parentheses ([class.mem.general]/1), and what follows the '(' is no parameter-declaration-clause ([dcl.fct]/1, [dcl.ambig.res]/1)";
-const char* const kConstexprFunction = "a constexpr function is not in the reference yet";
+// The stop for an immediate function ([dcl.constexpr]/2, [expr.const.imm]; immediateFunction in Parser.lean, S51; before
+// S51 every constexpr function stopped).
+const char* const kImmediateFunction = "an immediate function is not in the reference yet";
 const char* const kConstexprTwice =
     "at most one of 'constexpr', 'consteval' and 'constinit' in a decl-specifier-seq ([dcl.spec.general]/2)";
 const char* const kConstexprMember = "'constexpr' on a non-static data member, which is not a variable ([dcl.constexpr]/1)";
@@ -1192,6 +1194,46 @@ struct Parser {
       ts[k] = ts[k + 1];
       ts[k + 1] = t;
     }
+  }
+  // immediateCheck in Parser.lean ([dcl.constexpr]/2, [dcl.spec.general]/2; S51): the leading keywords from `pos` (those
+  // of specScan, `constexpr`, `inline`, `explicit` and `virtual`) with `consteval`: ill-formed beside `constexpr` or
+  // another `consteval`, otherwise a stop. True for the others.
+  bool immediateCheck() {
+    u32 nev = 0;
+    bool ncx = false;
+    for (u32 q = pos; q < ts.n; q++) {
+      if (isKw("consteval", q)) nev++;
+      else if (isKw("constexpr", q)) ncx = true;
+      else if (!isKw("static", q) && !staticScanKw(q) && !isKw("inline", q) && !isKw("explicit", q) && !isKw("virtual", q)) break;
+    }
+    if (nev == 0) return true;
+    if (ncx || nev > 1) return fail(kConstexprTwice);
+    return fail(kImmediateFunction);
+  }
+  // ctorConstexpr in Parser.lean ([class.ctor.general]/1, [class.dtor]/1; S51): the `constexpr` specifiers among the
+  // leading `constexpr`, `explicit` and `virtual` from `pos` of a member-declaration that declares a constructor of the
+  // class named `cls` or a destructor, moved before `pos` and `pos` past them (`cx`, at most one); nothing otherwise.
+  bool ctorConstexpr(Str cls, bool& cx) {
+    cx = false;
+    Vec<u32> qs;
+    u32 q = pos;
+    for (; q < ts.n && (isKw("constexpr", q) || isKw("explicit", q) || isKw("virtual", q)); q++)
+      if (isKw("constexpr", q)) qs.push(q);
+    bool special = isPunct("~", q) || (cls.n > 0 && q + 1 < ts.n && ts[q].kind == TokKind::Ident && ts[q].text == cls &&
+                                       isPunct("(", q + 1));
+    if (qs.n == 0 || !special) {
+      free(qs.p);
+      return true;
+    }
+    for (u32 i = 0; i < qs.n; i++) {
+      rotateStatic(qs[i]);
+      pos++;
+    }
+    u32 n = qs.n;
+    free(qs.p);
+    if (n > 1) return fail(kConstexprTwice);
+    cx = true;
+    return true;
   }
   // staticChecks in Parser.lean ([dcl.stc]/1, /4), on the tokens from `pos`, after the `static`.
   bool staticChecks() {
@@ -3633,8 +3675,7 @@ struct Parser {
       if (isPunct("(")) {
         // [class.mem.general]/1: no initializer in parentheses, so the `(` begins parameters-and-qualifiers or nothing
         if (!couldBeParams(pos + 1)) return fail(kMemberParenInit);
-        // a member function, [class.mfct]
-        if (cx) return fail(kConstexprFunction);
+        // a member function, [class.mfct]; a constexpr one ([dcl.constexpr]/2, S51)
         if (unknown) return fail("a function cannot return an array");   // [dcl.fct]/11
         if (virt && name == Str("operator=")) return fail("a virtual assignment operator is not in the reference yet");
         pos++;
@@ -3646,6 +3687,7 @@ struct Parser {
         m.line = ln;
         m.isStatic = st;
         m.virt = virt;
+        m.isConstexpr = cx;
         m.place = out.n;
         m.nplace = npos;
         if (!params(m.paramsFrom, m.paramsN, false, &m.paramScope) || !cvQualifiers(m.c, m.rq, true)) return false;
@@ -3941,6 +3983,12 @@ struct Parser {
         if (!memberDeclarators(cid, c, ty, acc, mst, minl, out, meths, bodies, inits, nested.n, false, mcx)) return false;
         continue;
       }
+      // [dcl.constexpr]/2: `consteval` stops (an immediate function), beside `constexpr` it is ill-formed (S51)
+      if (!immediateCheck()) return false;
+      // [class.ctor.general]/1, [class.dtor]/1: `constexpr` among the decl-specifiers of a constructor or a destructor
+      // (S51; before, a stop), at most once ([dcl.spec.general]/2): moved before `pos` (ctorConstexpr in Parser.lean)
+      bool scx = false;
+      if (!ctorConstexpr(cls, scx)) return false;
       // the function-specifier `virtual`, at most once, only in a function declaration
       // ([dcl.fct.spec]/1), and that of a non-static member function (/2)
       bool virt = isKw("virtual");
@@ -3973,6 +4021,7 @@ struct Parser {
         m.access = acc;
         m.ctor = true;
         m.explicit_ = explicit_;
+        m.isConstexpr = scx;
         m.place = out.n;
         m.nplace = nested.n;
         pos = at + 2;
@@ -4012,6 +4061,7 @@ struct Parser {
         m.access = acc;
         m.dtor = true;
         m.virt = virt;
+        m.isConstexpr = scx;
         m.place = out.n;
         m.nplace = nested.n;
         pos += 3;
@@ -4085,9 +4135,6 @@ struct Parser {
         if (q < ts.n && isPunct(";", q + 1))
           return fail("an anonymous union declaration at class scope has a storage-class-specifier ([class.union.anon]/2)");
       }
-      if (cx && (isPunct("~") ||
-                 (cls.n > 0 && pos + 1 < ts.n && ts[pos].kind == TokKind::Ident && ts[pos].text == cls && isPunct("(", pos + 1))))
-        return fail("a constexpr constructor or destructor is not in the reference yet");
       if ((st || inl || cx) && (startsClassDef() || startsEnumDef() || isPunct("~") ||
                           (cls.n > 0 && pos + 1 < ts.n && ts[pos].kind == TokKind::Ident && ts[pos].text == cls && isPunct("(", pos + 1))))
         return fail("'static' or 'inline' here is not in the reference yet");
@@ -4408,6 +4455,8 @@ struct Parser {
     bool cx, inl;
     // [dcl.spec.general]/1: `static`, `constexpr` and `inline` after a type name or a class-specifier
     specsFirst();
+    // [dcl.constexpr]/2: `consteval` (S51)
+    if (!immediateCheck()) return false;
     if (!takeSpecsDecl(false, cx, inl)) return false;
     if (inl) return fail(kInlineInBlock);
     bool stat;
@@ -4659,14 +4708,11 @@ struct Parser {
       return 0;
     }
     u32 at = pos;
-    if (cx) {
-      fail(kConstexprFunction);
-      return -1;
-    }
     if (!notTypedef(name)) return -1;
     pos++;
     FunDef f{};
     f.line = ln;
+    f.isConstexpr = cx;   // [dcl.constexpr]/2 (S51)
     f.ret = t;
     f.retConst = topConst(dc, t);
     f.name = name;
@@ -5282,7 +5328,7 @@ struct Parser {
         if (!declSpecs(c, b) || !declarator(c, b, name, dc, t, unknown)) return false;
         // [dcl.link]/8: a variable so declared is treated as if declared `extern`, which the subset does not model
         if (!isPunct("(")) return fail("a variable declaration directly contained in a linkage-specification is not in the reference yet");
-        if (lcx) return fail(kConstexprFunction);
+        f.isConstexpr = lcx;
         if (!expect("(")) return false;
         f.ret = t;
         f.retConst = topConst(dc, t);
@@ -5333,6 +5379,8 @@ struct Parser {
       bool cx, inl;
       // [dcl.spec.general]/1: `static`, `constexpr` and `inline` after a type name or a class-specifier
       specsFirst();
+      // [dcl.constexpr]/2: `consteval` (S51)
+      if (!immediateCheck()) return false;
       if (!takeSpecsDecl(true, cx, inl)) return false;
       if (!takeStaticDecl(true, stat)) return false;
       // a static_assert-declaration ([dcl.pre]/1)
@@ -5479,10 +5527,10 @@ struct Parser {
             lk.classify(Lookup::Own, ts[rest + 1].text, id).injected) {
           if (notEnclosing(id)) return fail(kEnclosingMsg);
           if (stat) return fail(kStaticMemberOutside);
-          if (cx) return fail("a constexpr constructor or destructor is not in the reference yet");
           // a destructor defined outside its class ([class.mfct]/2)
           FunDef f{};
           f.line = ln;
+          f.isConstexpr = cx;
           f.ret = types.basic(Basic::Void);
           f.name = ts[rest + 1].text;
           f.member = id;
@@ -5503,10 +5551,10 @@ struct Parser {
         if (id.v != NONE && isIdent(rest) && isPunct("(", rest + 1) && lk.classify(Lookup::Own, ts[rest].text, id).injected) {
           if (notEnclosing(id)) return fail(kEnclosingMsg);
           if (stat) return fail(kStaticMemberOutside);
-          if (cx) return fail("a constexpr constructor or destructor is not in the reference yet");
           // a constructor defined outside its class ([class.mfct]/2), without a return type
           FunDef f{};
           f.line = ln;
+          f.isConstexpr = cx;
           f.ret = types.basic(Basic::Void);
           f.name = ts[rest].text;
           f.member = id;
@@ -5580,7 +5628,6 @@ struct Parser {
                    (int)m.n, m.p);
           return fail(msg);
         }
-        if (cx) return fail(kConstexprFunction);
         pos++;
         // [basic.scope.namespace]/1: after the declarator-id, in the scope of the target namespace
         // and of those enclosing it
@@ -5588,6 +5635,7 @@ struct Parser {
         lk.inNamespace(tsc.id);
         FunDef f{};
         f.line = ln;
+        f.isConstexpr = cx;
         f.ret = qt;
         f.retConst = topConst(qc, qt);
         f.name = m;
@@ -5650,11 +5698,11 @@ struct Parser {
         if (!opAssign && isKw("operator"))
           return fail("an operator function other than the assignment operator, or a conversion function, is not in the reference yet");
         if (!opAssign && !isIdent(pos)) return fail("expected the name of a member");
-        if (cx) return fail(kConstexprFunction);
         // the definition of a member function ([class.mfct]/2); after the declarator-id the
         // names of the class scope are found ([basic.scope.class]/1)
         FunDef f{};
         f.line = ln;
+        f.isConstexpr = cx;
         f.ret = qt;
         f.retConst = topConst(qc, qt);
         f.name = opAssign ? Str("operator=") : ts[pos].text;
@@ -5685,10 +5733,10 @@ struct Parser {
       if (function) {
         // [basic.start.main]/3: a program that declares main constexpr is ill-formed
         if (cx && name == Str("main") && nsOf(lk.innermostNs()).v == NONE) return fail("'main' is declared constexpr ([basic.start.main]/3)");
-        if (cx) return fail(kConstexprFunction);
         pos++;
         FunDef f{};
         f.line = ln;
+        f.isConstexpr = cx;
         f.ret = t;
         f.retConst = topConst(dc, t);
         f.name = name;

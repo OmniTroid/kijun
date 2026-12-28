@@ -218,6 +218,7 @@ struct MethodDef {
   // bit-fields included) and of nested classes and enumerations declared before it, by which
   // semantic analysis reaches its point of declaration among them (MethodDef.place).
   u32 place = 0, nplace = 0;
+  bool isConstexpr = false;   // declared `constexpr` ([dcl.constexpr]/1, /2; MethodDef.constexpr, S51)
 };
 // class-specifier, [class.pre].
 struct ClassDef {
@@ -431,6 +432,8 @@ struct FunDef {
   // Declared `inline` ([dcl.inline]/2): an inline function, which a definition before its first inline
   // declaration makes ill-formed (/4).
   bool isInline = false;
+  // Declared `constexpr` ([dcl.constexpr]/1, /2): a constexpr function, constructor or destructor (FunDef.constexpr, S51).
+  bool isConstexpr = false;
 };
 
 // A using-declarator at namespace or block scope ([namespace.udecl]): its terminal name, the events
