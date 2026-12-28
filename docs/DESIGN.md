@@ -520,6 +520,40 @@ constant-evaluated, constant and not.
   cited check. The undefined-behavior entry is tracked against every
   "undefined" and "erroneous" statement in the core clauses; the draft's annex
   is a cross-check only.
+- **[D]** (S51) The constant evaluation of calls is the machine's constant mode, run by semantic analysis at the
+  point of the evaluation, not an extension of the pure evaluators (`constEval`, `constPtr`, `constPath`,
+  `constMemPtr`, `tempVals`). Options weighed:
+  - (a) the machine in a constant mode. [dcl.constexpr]/4 makes an invocation of a constexpr function produce the
+    result of an equivalent non-constexpr function, which is what the machine computes: one semantics for statements,
+    frames, lifetimes, construction states, records of the dynamic type, unions' active members, bit-field stores
+    (`bitValue`), floating point (`FloatArith`), exceptions caught within the evaluation, and object identity per
+    materialization and per call by allocation. Costs: `Cxx/Eval/Machine.lean` imports `Elab.lean`, so the machine is
+    reached through a hook in `Env` set by `Translate.lean` (which imports both), or the typed tree and `Layouts` move
+    to a module below both (the machine uses one function of `Elab.lean`, `Env.toBase`); semantic analysis gives it a
+    snapshot of the program at the point (the definitions so far, `prog.funs` and `Env.methods`; the layouts; the
+    tables of final overriders and `Consts.dyn` of the complete classes; the `type_info` objects and exception tables
+    `finish` now computes at the end, made functions of the state at the point); open orders are lexical there
+    ([intro.execution]/16, MODEL.md 14's [D]); objects with static storage duration are allocations made on demand from
+    `Consts.vals` for variables usable in constant expressions and constexpr-unknown ones for the others, so values
+    convert back to `CVal`s at the boundary (a result pointing into an allocation made within the evaluation is
+    `tempResult`'s case); each bullet of [expr.const.core]/2 a cited check where the machine meets it (a modification of
+    an object whose lifetime did not begin within the evaluation in `writeAt`, a read of one not usable in `readAt`, an
+    invocation of a non-constexpr or undefined constexpr function in `invoke` by `Env.callWhy`, the comparisons whose
+    result is unspecified in `ptrCmp`, undefined behaviour from every `.undefined` stop, the machine's `.limit` stops
+    `unknown`); and the C++ mirror's `Sema` calls `machine.cpp` the same way.
+  - (b) the pure evaluators with frames, statements, a store of the objects whose lifetime began within the
+    evaluation, and fuel: a second semantics of everything (a) reuses, which [dcl.constexpr]/4 would require to agree
+    with the machine's, kept agreeing by tests only; they recurse structurally on the tree today, and a call's body is
+    not a subterm, so `Formal/ConstMono.lean`'s `mutual_induct` proofs would be restated over fuel; and object identity
+    per call would be new.
+  Chosen: (a), keeping the pure evaluators for the expressions they decide today (every outcome and proof of S40 to
+  S50 unchanged; `constInit_mono` holds), the machine's constant mode only where `whyNot` finds `constexprCall`, so a
+  slice lifts exactly the stops S51 introduced; an agreement mode later compares both on call-free expressions. The
+  limits DESIGN "Termination" asks for are policy entries of the constant mode, decided by semantic analysis: a depth
+  of constexpr invocations (default 512) and a count of full-expressions evaluated (default 1,048,576), [implimits]'s
+  quantities ("Recursive constexpr function invocations", "Full-expressions evaluated within a core constant
+  expression") and Clang's `-fconstexpr-depth` and `-fconstexpr-steps` defaults; exceeding one is [expr.const.core]/2's
+  limits bullet, not a core constant expression. The slices are in CLAUDE.md's "Next".
 - Angelic rules (implicit object creation, integer-to-pointer) use
   candidate-set narrowing.
 - Evaluation contexts form a stack ([expr.const.reflect]/5). Effects on the
@@ -893,7 +927,12 @@ Where the work actually stands, and what was deliberately done out of order:
   temporaries pointing into objects that are not such temporaries, no event, read or schema field new (S49), and
   `dynamic_cast` and polymorphic `typeid` in constant evaluation where the dynamic type is known (objects usable in
   constant expressions and temporaries created within the evaluation; the others read as constexpr-unknown), with `==`
-  and `!=` on `type_info` objects as constant expressions, no event, read or schema field new (S50), and so is
+  and `!=` on `type_info` objects as constant expressions, no event, read or schema field new (S50), and constexpr
+  functions, member functions, constructors and destructors declared and called at run time ([dcl.constexpr]/1's
+  agreement of declarations, implicitly inline, literal classes by their constexpr constructors and destructors) with
+  the two invocation rules of [expr.const.core]/2 decidable without evaluating a body (a non-constexpr function, an
+  undefined constexpr function; the call of a defined one stops), no event, read or schema field new (S51; component
+  7 records the design of the constant evaluation of calls), and so is
   overloading of functions, member functions,
   constructors and assignment operators (S3, S4); templates are not.
 - Step 1 is built for what the subset uses (S6):

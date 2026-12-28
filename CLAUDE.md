@@ -135,7 +135,9 @@ DESIGN.md, build order).
   trial parse after a declarator's `(` (S47, below); and temporaries of class type created within constant
   expressions (S48, below); and bit-fields in constant evaluation, class prvalue conditionals and commas as constant
   initializers, and pointer members of class temporaries (S49, below); and `dynamic_cast` and polymorphic `typeid` in
-  constant evaluation, with `==` and `!=` on `type_info` objects (S50, below).
+  constant evaluation, with `==` and `!=` on `type_info` objects (S50, below); and constexpr functions, member
+  functions, constructors and destructors declared and called at run time, with the invocation rules of
+  [expr.const.core]/2 decidable without evaluating a body (S51, below).
   `tests/run/run.py` checks each
   program's result against its expectation and against binaries built by the
   compilers.
@@ -1263,21 +1265,70 @@ DESIGN.md, build order).
   `typeid(dc)`, a candidate Core issue, 3 probes), `typeid-constexpr-unknown-variable-converted`,
   `typeid-unknown-object-through-usable-reference` (Clang, 3 probes), probes 3 and 4 of `constexpr-virtual-base` and 5 to 7
   of `constexpr-automatic-reference`.
-- Next: what S50 leaves: the dynamic types it reads as constexpr-unknown (a pointer operand `dynamic_cast<void*>(&d)` and
-  objects reached through usable pointers and references, `dynUnknownVia`) if the draft settles them, and with
-  constexpr constructors and destructors objects under construction in constant evaluation ([class.cdtor]/5, /6) and
-  the constant evaluation of the other `type_info` members (`name()`, `before`, `hash_code`); then, both with constexpr
-  functions, a temporary's pointer into another temporary created within the evaluation
-  (`later-constexpr-class-temporary-pointer-into-temporary.cpp`; the roots and `CVal` mutually defined with a
-  hand-written equality, option (a)) and the dangling results of CWG1634 if it is resolved
-  (`later-constexpr-class-temporary-dangling-order.cpp`); [class.temporary]/3's copies of trivially copyable parameters
+- constexpr functions declared and called at run time, and the invocation rules of [expr.const.core]/2 (S51, MODEL.md
+  9.2 and 14, DESIGN.md component 7 and step 5). Both parsers take `constexpr` on functions where S40 and S41 take it,
+  and on a constructor or destructor in its class among its leading `constexpr`, `explicit` and `virtual`
+  (`Parse.ctorConstexpr`, C++ `ctorConstexpr`), at namespace and block scope, in linkage-specifications, by qualified
+  names, in and outside classes, defaulted and deleted (`FunDef.constexpr`, `MethodDef.constexpr`, `Stmt.funDecl`'s last
+  field; C++ `isConstexpr`); a second `constexpr` or `constexpr` with `consteval` ill-formed ([dcl.spec.general]/2),
+  `consteval` a stop ("an immediate function is not in the reference yet", `Parse.immediateCheck`). Semantic analysis:
+  `FunSig.constexpr`, `MethodInfo.constexpr`, `CtorInfo.constexpr`, `AssignInfo.constexpr`, `ClassInfo.dtorConstexpr`,
+  decided by the first declaration; [dcl.constexpr]/1's agreement of every declaration (namespace and block scope, member
+  definitions outside the class, `elabMethod`) and implicit inline (`FunSig.inline`, [basic.def.odr]/13 for members too);
+  /5's `bar` a redefinition; `Env.literal` counts user-provided constexpr constructors that are not copy constructors
+  and user-provided constexpr destructors ([basic.types.general]/9, `literal_mono`). [expr.const.core]/2: `whyNot` takes
+  `Env.callWhy` (C++ `callWhy`) for an invocation: `call` for a non-constexpr function, the new
+  `NotConstant.undefinedConstexpr` for a constexpr one no definition of which ended before the point ([I] "undefined" at
+  the point, in one translation unit, [dcl.constexpr]/1's `small(2)`/`large(4)`; `Env.defined`, free functions added at
+  the end of their definitions; a member function defined in its class from the closing brace), ill-formed with the rule;
+  `NotConstant.constexprCall` for a defined one, which stops (`Env.constStop` for enumerators, bit-field widths, case
+  labels, narrowing, static data members, and variables with static storage duration, which the draft may make constant
+  initialization, `Env.classify`; constexpr variables and references; static_assert; potentially-constant variables'
+  reads through `Env.unread`); [I] a virtual call is `constexprCall` if any final overrider of its function is constexpr
+  (`Env.overriders`). User-provided constexpr destructors: `Consts.cxDtors` (C++ `cxDtors`), beside `Consts.userDtors`,
+  for temporaries' destruction and constant destruction (a stop). The machine is unchanged. No event, read or schema
+  field: every log of a program without a constexpr function is unchanged, and the snapshot of both tools on every
+  earlier program and probe differs only on the 6 `later-` programs with constexpr functions (three now run, renamed
+  `constexpr-fn-call.cpp`, `-block-declaration`, `-member`; `later-constexpr-constructor.cpp` and
+  `later-static-assert-message-expression.cpp` stop later; `later-consteval.cpp`'s message) and 16 catalogue `.ce.cpp`
+  probes, which still stop, at the call. Bugs of earlier steps found and fixed: `explicit constexpr S(int)` was called
+  ill-formed by both tools (S40), and the C++ tool called an in-class `const S operator=(const S&) { ... }` ill-formed
+  (S39). Design (DESIGN.md component 7, [D]): the constant evaluation of calls is the machine's constant mode, run by
+  semantic analysis at the point, the pure evaluators kept for what they decide today; the depth and step limits policy
+  entries. `Formal/ConstexprFn.lean` (`ctorConstexpr_zero`, `ctorConstexpr_plain`, `immediateCheck_plain`,
+  `whyNot_mcall`, `whyNot_ctor`, `callWhy_not_constexpr`, `callWhy_virtual_not_constexpr`, `callWhy_none`,
+  `callWhy_undefined`, `callWhy_defined`, `constexprCall_stops`, `literal_mono` against S50's `Env.literal`,
+  `redeclared_constexpr`) proves the cheap properties; `Formal/ConstexprVar.lean`'s `whyNot_call` restated
+  (`= callWhy f false`), `Formal/ClassTemp.lean`'s `constPath_temp` with `Consts.cxDtors`; `Formal/ConstMono.lean`'s
+  `constInit_mono` holds unchanged. Catalogue: probes 4 and 5 of `duplicate-constexpr-specifier` (Clang).
+- Next: the constant evaluation of calls of constexpr functions, as DESIGN.md component 7's [D] says (the machine in a
+  constant mode, run by semantic analysis at the point where `whyNot` finds `NotConstant.constexprCall`), in slices:
+  (1) the infrastructure (the hook from `Elab.lean` to the machine or the typed tree below both, the program's snapshot
+  at the point, allocations for objects with static storage duration from `Consts.vals` and constexpr-unknown ones,
+  `Val` to `CVal` at the boundary, each [expr.const.core]/2 bullet a cited check in the machine, the policy entries of a
+  depth of constexpr invocations, 512, and a count of full-expressions, 1,048,576) with bodies of constexpr functions
+  over scalars: return, if, blocks, loops, local variables, recursion, calls of constexpr functions, a body that is not
+  constant ill-formed; it lifts `later-constexpr-fn-static-assert.cpp`, `-variable`, `-namespace-init`, `-enumerator`,
+  `-case-label`, `-bit-field`, `-narrowing`, `-static-member`, `-block-static`, `-const-variable-read`; (2) reference and
+  pointer parameters and results, objects created within the evaluation and their modification, results pointing into
+  objects with static storage duration, the S41 [I]s (pointers into string literal objects by the evaluations their
+  values come from, values pointing to objects with automatic storage duration representable at the point of use) and
+  S49's pointer into another temporary (`later-constexpr-class-temporary-pointer-into-temporary.cpp`); (3) constexpr
+  constructors and destructors: class values, constant destruction, objects under construction ([class.cdtor]/5, /6) by
+  the machine's construction states, the S50 [I]s on dynamic types for objects created within the evaluation, virtual
+  calls by the dynamic type (lifting `later-constexpr-constructor.cpp`, `later-constexpr-fn-virtual-call.cpp`,
+  `-temporary-destructor`, `-constant-destruction`, `-inherited-constructor` and the 16 catalogue `.ce.cpp` probes of
+  [class.cdtor] and [class.base.init]/18 in constant evaluation); (4) member functions with `this`, the
+  static_assert-message that is an expression (`later-static-assert-message-expression.cpp`), exceptions thrown and
+  caught within an evaluation, the limits' tests (recursion deeper than 512, which Clang and GCC reject alike), and the
+  other `type_info` members (`name()`, `before`, `hash_code`) once the header declares them `constexpr`; then `consteval`
+  and immediate functions (`later-consteval.cpp`) and `std::is_constant_evaluated`. After those, what S50 leaves: the
+  dynamic types it reads as constexpr-unknown (a pointer operand `dynamic_cast<void*>(&d)` and objects reached through
+  usable pointers and references, `dynUnknownVia`) if the draft settles them, and the dangling results of CWG1634 if it
+  is resolved (`later-constexpr-class-temporary-dangling-order.cpp`); [class.temporary]/3's copies of trivially copyable parameters
   only if a policy entry needs them (none does); the C-style casts of CWG 2878 if it is resolved; then a const_cast of a bit-field if
   the draft settles it;
-  `constexpr`/`inline` on an anonymous union if the draft settles it; constexpr functions and constructors, with the
-  constant evaluation of calls, which lifts the [I]s of MODEL 14 that rest on there being none, and with them the
-  static_assert-message that is an expression (`later-static-assert-message-expression.cpp`) and the [I]s of S41's
-  constant values (pointers into string literal objects by the evaluations their values come from, values pointing
-  to objects with automatic storage duration, representable at the point of use); `constinit`
+  `constexpr`/`inline` on an anonymous union if the draft settles it; `constinit`
   (`later-constinit.cpp`); variables declared directly in a linkage-specification, with the other `extern`
   declarations; array bounds other than literals (constant pointer arithmetic and static_assert would test them);
   reinterpret_cast, with its forms in C-style and functional notation (`later-reinterpret-cast.cpp`,

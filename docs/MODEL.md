@@ -1670,8 +1670,9 @@ manifestly constant-evaluated.
 - *ill-formed*, with the rule in the message, where the first expression that is not constant meets one of
   the rules `NotConstant` lists, by `whyNot`, which follows `constEval`'s order of evaluation (an operand
   that is not constant first, then the node itself; only the branch a constant condition selects): an
-  invocation of a function the program declares ([expr.const.core]/2: no such function is constexpr in the
-  subset; `Env.userFn`), the lvalue-to-rvalue conversion of a variable that is not usable in constant
+  invocation of a function the program declares ([expr.const.core]/2: before S51 no such function was constexpr in
+  the subset, `Env.userFn`; since S51 one not declared constexpr, and an undefined constexpr one, `Env.callWhy`,
+  below), the lvalue-to-rvalue conversion of a variable that is not usable in constant
   expressions ([expr.const.init]/7: one that is not potentially-constant, or one whose initialization a rule
   of this list makes not constant, `Env.potential`), the construction of an exception object or a rethrow, a
   modification of an object, an operation with undefined behavior (arithmetic `constEval` refuses on
@@ -1858,7 +1859,9 @@ constructor is constexpr", /15), so `M m = cm;` and `M n = N{{3, 4}, 5}.m;` are 
 root, and two such roots are two objects whatever their values (`cmpPtr`: `a.root != b.root || a.root.isTemp`; `CPtr.diff`
 not constant; C++ `sameRoot` false for `RootK::Temp`). The subset has no way to form two pointers into one such
 temporary within one evaluation (no function is constexpr, and no variable keeps a pointer to one), so every two
-pointers into such roots that one comparison meets come from two materializations; Clang and GCC agree
+pointers into such roots that one comparison meets come from two materializations (still so after S51: no call of a
+constexpr function is evaluated; DESIGN.md component 7's constant mode of the machine gives each materialization an
+allocation of its own); Clang and GCC agree
 (`&static_cast<const S&>(S{1}) != &static_cast<const S&>(S{1})`, `constexpr-class-temporary-identity.cpp`). Constexpr
 functions would need an identity per materialization (a counter threaded through the evaluation).
 
@@ -1868,7 +1871,8 @@ a `CBase`, a root that is not such a temporary; the roots are not mutually defin
 not derive for mutual nested types): its temporary has no root and its constant evaluation stops, naming the case
 (`NotConstant.tempPtr`, which `Env.constStop`, static_assert, constexpr variables and potentially-constant variables and
 references treat as `unknown`; `later-constexpr-class-temporary-pointer-into-temporary.cpp`, `S{&static_cast<const
-T&>(T{1}).v}`, which Clang and GCC accept). Without constexpr functions no other form the subset can write gives one.
+T&>(T{1}).v}`, which Clang and GCC accept). Without the constant evaluation of calls of constexpr functions (S51 declares
+them, evaluates none) no other form the subset can write gives one.
 Before S49 every pointer scalar stopped (`constexpr-class-temporary-pointer-member.cpp`, `S{&g}.p == &g`), and so did a
 bit-field of a temporary (now read, below).
 
@@ -2068,6 +2072,70 @@ statically (catalogue `typeid-constexpr-unknown-variable`, Clang and GCC, 3 prob
 [expr.dynamic.cast]/9 (downcasts, cross-casts, the null result for a cast from a private or ambiguous base class
 subobject or to an ambiguous base, member subobjects and array elements as most derived objects, temporaries) agree
 with the draft in both compilers.
+
+**[D]** (S51) Constexpr functions in constant evaluation, without evaluating a body. Functions, member functions,
+constructors, destructors and assignment operators are declared `constexpr` (`FunSig.constexpr`, `MethodInfo.constexpr`,
+`CtorInfo.constexpr`, `AssignInfo.constexpr`, `ClassInfo.dtorConstexpr`; C++ `isConstexpr`, `dtorConstexpr`; section 14,
+S51), and `whyNot` takes, for the invocation of a function, what `Env.callWhy f virt` says of it (C++ `callWhy`):
+
+- `call`, "an invocation of a non-constexpr function": a function the program declares (`Env.userFn`) none of whose
+  possible targets is constexpr (S50's rule, now only for these; `Formal/ConstexprFn.lean`'s `callWhy_not_constexpr`,
+  `callWhy_none`: in a program without constexpr functions `callWhy` is that rule, so every earlier verdict stands);
+- `undefinedConstexpr`, "an invocation of an undefined constexpr function": a constexpr function, by a call that is not
+  virtual, no definition of which has ended before the point (`Env.defined`; `callWhy_undefined`); ill-formed with the
+  rule in the message wherever a constant expression is required (static_assert, constexpr variables, and through
+  `Env.constStop` enumerators, bit-field widths, case labels, narrowing and static data members' in-class initializers),
+  and a variable's initialization is then dynamic (`constexpr-fn-undefined-dynamic-order.cpp`, which Clang and GCC run
+  alike);
+- `constexprCall`, the invocation of a defined constexpr function: its constant evaluation, which [dcl.constexpr]/4 makes
+  that of an equivalent non-constexpr function, is not in the reference yet (`NotConstant.stops`; DESIGN.md component 7
+  says how it will be: the machine's constant mode). Where a constant expression is required it stops ("the constant
+  evaluation of a call of a constexpr function is not in the reference yet"), and so does a variable with static storage
+  duration whose initializer has one (`Env.classify` through `Env.constStop`: the draft may make it constant
+  initialization, `later-constexpr-fn-namespace-init.cpp`, where Clang and GCC return 5), a constexpr variable or
+  reference, a static_assert; a potentially-constant variable is usable with its reads in constant expressions stopping
+  (`Env.unread`, `Env.potentialRef`); everywhere else the call runs at run time as before.
+
+The same for user-provided constructors and destructors (the constructor's invocation is `TExpr.ctor`'s or
+`TExpr.inherit`'s; the destruction of a temporary created within the evaluation invokes those of `Consts.cxDtors`, the
+classes whose destruction invokes user-provided constexpr destructors and no non-constexpr one, `Env.dtorConstexprFns`;
+`Consts.userDtors` keeps the others, a user-provided destructor counting there only when not declared `constexpr`), and
+`constPath` gives no root to a temporary of a class of `Consts.cxDtors`. A constexpr variable whose destruction invokes a
+user-provided constexpr destructor stops after its initialization ([dcl.constexpr]/6's constant destruction,
+`later-constexpr-fn-constant-destruction.cpp`). Every earlier outcome is unchanged: the snapshot of both tools on every
+earlier program and probe differs only where a constexpr function stopped before.
+
+**[I]** (S51) "Undefined" ([expr.const.core]/2) is read at the point where the expression is evaluated, in one
+translation unit: a constexpr function is defined from the end of its definition, a member function defined in its
+class from the class's closing brace, where its body is analyzed. [dcl.constexpr]/1's example is the reading's check:
+"`constexpr pixel small(2); // error: square not defined, so small(2) not constant`" and, after `square`'s definition,
+"`constexpr pixel large(4); // OK, square defined`"; the subset meets the rule on the call it evaluates first (here
+`pixel::pixel`'s, whose body calling `square` is not evaluated, so both stop), so the tests call the undefined function
+directly (`ill-constexpr-fn-undefined-static-assert.cpp`, `-variable`, `-enumerator`, `-case-label`, `-member`,
+`-destructor`). In its own body a constexpr function is undefined (`ill-constexpr-fn-undefined-own-body.cpp`), and so is
+a member function defined in its class within the class, a static data member's initializer there among others
+(`ill-constexpr-fn-undefined-in-class.cpp`); Clang 21 and GCC 16 agree on every one ("undefined function 'f' cannot be
+used in a constant expression", "'constexpr int f()' used before its definition", "called in a constant expression
+before its definition is complete").
+
+**[I]** (S51) A virtual call's target is the final overrider for the dynamic type, which only an evaluation knows: a
+virtual call is `constexprCall` if the virtual function or any of its final overriders in the complete classes
+(`Env.overriders`, the tables `ClassInfo.virtuals`) is constexpr, `call` only if none is (the simpler of the two
+readings, chosen: a constexpr target is never ruled out without evaluating; [expr.const.core]/2's virtual-function bullet
+needs the evaluation too). Overriding is unaffected: a constexpr virtual function may be overridden by a non-constexpr
+one and the reverse ([class.virtual] asks nothing of it; `constexpr-fn-virtual.cpp`).
+
+**[I]** (S51) Where the first operand `whyNot` meets that is not constant is a call of a defined constexpr function and a
+later one would make the expression not constant (`f() + g()` with `g` not constexpr), the expression stops; it is never
+called ill-formed for a rule its evaluation might not reach first.
+
+[dcl.constexpr]/3: a constexpr function is constexpr-suitable unless it is a coroutine, which the subset cannot write
+(no coroutine keyword is parsed), so there is nothing to check. /5: the specifier is not part of the function's type, so
+`Fun.same` and the table of functions are unchanged and `int bar(int, int) {}` after `constexpr int bar(int, int) {}` is
+a redefinition ([basic.def.odr]/2, "redefinition of 'bar'", as the example's comment and GCC 16 say; Clang 21 names /1,
+"non-constexpr declaration of 'bar' follows constexpr declaration"; `ill-constexpr-fn-redefinition.cpp`). A body that is
+not a constant expression (`constexpr int f() { return h(); }` with `h` not constexpr, in a static_assert) stops: Clang
+and GCC diagnose it at the call; it becomes ill-formed with the constant mode.
 
 ### 9.3 Nondeterminism in reference mode
 
@@ -2395,14 +2463,16 @@ Error = ill-formed(message) | not in the reference yet(message)
     stays ill-formed;
   - attributes, and asm- and export-declarations (static_assert-declarations until S41, MODEL 9.2), and a
     static_assert-message that is an expression ("a static_assert-message that is an expression",
-    `later-static-assert-message-expression.cpp`, which stops earlier at the constexpr member functions such a
-    class needs);
+    `later-static-assert-message-expression.cpp`, which until S51 stopped earlier at the constexpr member functions
+    such a class needs, and since S51 stops at the message);
   - the decl-specifiers of `laterSpecifiers`, which make a statement a declaration; since S40 `constexpr`
     and `inline` among the leading keywords of a declaration are taken (section 14, S40), since S41 after a type
     name and in a linkage-specification's declaration too (`decl-specifier-order-constexpr-after-type-name.cpp`,
-    `decl-specifier-order-inline-c-linkage.cpp`, before S41 `later-`), and stop only on a function, constructor
-    or destructor ("a constexpr function is not
-    in the reference yet", `later-constexpr-fn.cpp`, `later-constexpr-constructor.cpp`);
+    `decl-specifier-order-inline-c-linkage.cpp`, before S41 `later-`), and until S51 stopped on a function,
+    constructor or destructor ("a constexpr function is not in the reference yet"; since S51 declared, section 14,
+    their calls' constant evaluation stopping, `later-constexpr-fn-*.cpp`, `later-constexpr-constructor.cpp`);
+    `consteval` stops ("an immediate function is not in the reference yet", `later-consteval.cpp`; before S51 "'consteval'
+    is not in the reference yet");
   - rvalue references;
   - noexcept-specifiers ("a noexcept-specifier is not in the reference yet", since S23; before, "'noexcept'
     after a function declarator") and the noexcept operator ("the noexcept operator", `later-noexcept-operator.cpp`),
@@ -3752,8 +3822,8 @@ and `Env.inClass` in `formal/Cxx/Sema/Elab.lean`):
   enumeration without a declarator, or on a typedef declaration that defines one (`definedSpecChecks`), and
   `inline` on any block-scope declaration and on a parameter, `constexpr` on a parameter and on a non-static
   data member or bit-field ([dcl.constexpr]/1: neither is the definition of a variable). A constexpr function,
-  constructor or destructor stops ("a constexpr function is not in the reference yet"); `constexpr int
-  main()` and `inline int main()` are ill-formed ([basic.start.main]/3). The variable records both
+  constructor or destructor stopped ("a constexpr function is not in the reference yet") until S51, which declares
+  them (next entry); `constexpr int main()` and `inline int main()` are ill-formed ([basic.start.main]/3). The variable records both
   (`VarDecl.constexpr`, `.inline`; C++ `isConstexpr`, `isInline`), and a constexpr object is const as if
   `const` qualified it at its top level, an array's const in its elements (`constexprObj`, `withSpecs`; C++
   `withSpecs`; [dcl.constexpr]/6), a reference unchanged; a static data member declared `constexpr` is
@@ -3763,6 +3833,38 @@ and `Env.inClass` in `formal/Cxx/Sema/Elab.lean`):
   "no diagnostic required" there). An inline variable at namespace scope is one entity of the translation
   unit, as any variable; a later inline declaration of a defined variable is its redefinition
   ([basic.def.odr]/2).
+- **[D]** (S51) constexpr functions, member functions, constructors, destructors and assignment operators
+  ([dcl.constexpr]/1, /2): the parsers take `constexpr` where S40 and S41 take it (`takeSpecs`, `leadingSpecs`,
+  `specsFirst`, the member-declaration's `specs`) and, for a constructor or a destructor in its class, among the
+  leading `constexpr`, `explicit` and `virtual` before its declarator (`Parse.ctorConstexpr`, C++ `ctorConstexpr`,
+  rotating the tokens), so every other declaration keeps its tokens and its classes and enumerations their events,
+  keys and conflicts (`ctorConstexpr_zero`, `ctorConstexpr_plain`); at namespace scope, in a linkage-specification, by a
+  qualified name, at block scope (`Stmt.funDecl`'s last field), in the class, outside it (`C::f`, `C::C`, `C::~C`,
+  `C::operator=`), defaulted and deleted; recorded as `FunDef.constexpr`, `MethodDef.constexpr` (C++ `isConstexpr`). A
+  second `constexpr`, `constexpr` with `consteval`, and two `consteval` are ill-formed ([dcl.spec.general]/2, S40's
+  message; Clang accepts `constexpr constexpr`, catalogue `duplicate-constexpr-specifier` probes 4 and 5), `constexpr`
+  with `typedef` as before, `constexpr int main()` and `constexpr` parameters as before; any other `consteval` among the
+  leading keywords stops (`Parse.immediateCheck`, "an immediate function is not in the reference yet"). Semantic
+  analysis: the first declaration decides `FunSig.constexpr` and redeclarations keep it (`redeclared_constexpr`); a
+  declaration of a function without the specifier beside one with it is ill-formed ([dcl.constexpr]/1: "every
+  declaration of 'f' contains the constexpr specifier if one does"), checked at namespace scope, at block scope (both
+  orders), between a member's declaration and its definition outside the class (functions, constructors, destructors,
+  assignment operators: `elabMethod`) and for a qualified definition; a function constexpr on its first declaration is
+  implicitly inline (`FunSig.inline`, so [dcl.inline]/4 and [basic.def.odr]/13's message, members too:
+  `ill-constexpr-fn-undefined-odr-use.cpp`, `-member-odr-use`). [I] A member function, constructor or destructor
+  defined in its class is a definition from the class's closing brace (section 9.2). The typed tree of a constexpr
+  function is that of the function without the specifier: the machine is unchanged, and the snapshot of both tools under
+  `--order rtl`, `--param-end exit`, `--terminate-unwind full` and `--vbase-assign once` gives the same results for them.
+  Probed with Clang 21 and GCC 16 (`-std=c++26`): block-scope `constexpr int f();`, `inline` beside `constexpr` (in
+  either order), `explicit constexpr` and `constexpr explicit` constructors, constexpr virtual functions overridden by
+  non-constexpr ones and the reverse, constexpr constructors and destructors at run time, out-of-class definitions,
+  inherited constexpr constructors and `extern "C" constexpr` all accepted and run alike (`constexpr-fn-*.cpp`); /1's
+  mismatches rejected by both in every form, Clang naming /1 and GCC "differs in 'constexpr'". Bugs of earlier steps
+  found and fixed: `explicit constexpr S(int)` was called ill-formed by both tools ("'explicit' outside the declaration
+  of a constructor", since S40 took `constexpr` only first; `constexpr-fn-explicit-constructor.cpp`); and the C++ tool
+  called an in-class definition of an assignment operator whose return type is const-qualified (`const S
+  operator=(const S&) { ... }`) ill-formed, its body's analysis losing the return type's const (since S39;
+  `assign-const-return-in-class.cpp`).
 - **[I]** (S40) `constexpr` or `inline` on an anonymous union stops ("'constexpr' or 'inline' on an anonymous
   union is not in the reference yet"): [class.union.anon]/1 defines the form without decl-specifiers, /2 allows
   `static`, and [dcl.constexpr]/1 allows `constexpr` only on the definition of a variable; Clang 21 rejects
@@ -4450,9 +4552,10 @@ and the `define` event's bases in `formal/Cxx/Sema/Lookup.lean`; `Sub` and the r
   them apart is not in the reference yet, so the program stops ("the implementation's <typeinfo>, added to
   the translation unit ..."); no test can show it, GCC rejecting every such program (catalogue
   `global-std-predeclared`).
-- **[I]** (S33; still true after S40 and S41) Constant evaluation: a reference cast is never evaluated in a constant
-  expression in the subset (no function is constexpr), so a cast that would throw, not a core constant expression
-  ([expr.const.core]/2), never arises in one.
+- **[I]** (S33; still true after S40 and S41; superseded by S50) Constant evaluation: a reference cast was never
+  evaluated in a constant expression in the subset (no function was constexpr), so a cast that would throw, not a core
+  constant expression ([expr.const.core]/2), never arose in one. Since S50 a failed `dynamic_cast` to a reference type
+  is evaluated and not constant (`NotConstant.badCast`, section 9.2); S51 evaluates no call.
 - **[D]** (S34, replacing S33's [I] "`typeid` stops in the parser") `typeid ( type-id )` and `typeid (
   expression )` are postfix-expressions of both parsers (`Expr.typeidType`, `.typeidExpr`; C++
   `EKind::TypeidType`, `TypeidExpr`), the ambiguity resolved by [dcl.ambig.res]/2 (a construct
@@ -4927,10 +5030,15 @@ and the `define` event's bases in `formal/Cxx/Sema/Lookup.lean`; `Sub` and the r
   for the names of the `type_info` objects (S37's records), which Clang 21 and GCC 16 give alike
   (`Z4mainE1S`, `Z1giE1T`; a second class of one name in the function stops with S37's discriminator,
   `typeid-name-for-class.cpp`). Before S40 it stopped ("an enumeration or class defined in a for statement").
-- **[I]** (S40) Constant destruction ([dcl.constexpr]/6): every literal class type of the subset has a
-  defaulted destructor whose subobjects' destructors are defaulted too (a user-provided destructor is not
-  constexpr, the subset having no constexpr function, so its class is not literal, [basic.types.general]/9),
-  so a constexpr object of literal type has constant destruction; no check is needed.
+- **[I]** (S40, rewritten by S51) Constant destruction ([dcl.constexpr]/6): a literal class type of the subset has
+  a defaulted destructor, or (since S51) a user-provided one declared `constexpr` ([basic.types.general]/9); before
+  S51 a user-provided destructor was never constexpr, so its class was not literal. A constexpr object whose
+  destruction invokes no user-provided destructor has constant destruction, no check needed; one whose destruction
+  invokes a user-provided constexpr destructor stops, its constant evaluation not in the reference yet (`Consts.cxDtors`,
+  section 9.2). `Env.literal` (C++ `literal`) counts a user-provided constructor declared `constexpr` that is not a copy
+  constructor (the subset has no move constructor) and such a destructor; S40's "user-provided ones never" holds for
+  those not declared `constexpr`, and every class literal before stays literal (`Formal/ConstexprFn.lean`'s
+  `literal_mono`), so `constexpr S s(1);` with a constexpr constructor passes the check and stops at its call.
 - **[I]** (S40) [dcl.constexpr]/6's "shall be initialized" is read with [expr.const.init]/5: a constexpr
   variable has an initializer, or is of a class type (or an array of one) whose default-initialization
   initializes it, const-default-constructible ([dcl.init.general]/7): `class C { int a = 2; }; constexpr C
@@ -5254,7 +5362,9 @@ and the `define` event's bases in `formal/Cxx/Sema/Lookup.lean`; `Sub` and the r
   destructor of the subset is.
 - **[I]** (S33) What the header leaves out of the draft's synopses, and how each use stops:
   - `constexpr` on every member ([exception], [bad.cast], [bad.typeid], `type_info::operator==`): the subset
-    has no constexpr function (S40 adds none). Wherever the subset finds an expression is not a constant expression, or a
+    had no constexpr function (S40 added none); since S51 it has, but the header's members stay undeclared
+    `constexpr` (out of S51's scope: their constant evaluation needs the machine's constant mode, DESIGN.md
+    component 7), so this [I] holds as written, `type_info::operator==`'s constant evaluation the reference's (S50). Wherever the subset finds an expression is not a constant expression, or a
     variable's initialization dynamic, and the expression calls a function of the implementation's library
     (`Env.constImpl`, `Env.classify`: enumerator values, bit-field widths, case labels, a static data member's
     initializer, a const integer variable's, narrowing, the initialization of a variable with static storage
@@ -5933,7 +6043,8 @@ Interim simplifications, each to be replaced as the build order advances:
 - **[D]** [intro.execution]/16: in an evaluation as a core constant expression the open orders
   are lexical. The initializer of a constant-initialized variable therefore gets the order as
   written whatever the policy. In the subset no constant expression has a side effect, so the
-  difference is not observable yet; it will be with constexpr functions.
+  difference is not observable yet; it will be with the constant evaluation of calls of constexpr functions (S51
+  declares them and evaluates none).
 - **[D]** The evaluator executes decisions semantic analysis records in the typed tree (DESIGN.md,
   build order). Made there now, besides conversions, the functions chosen (calls name the
   definition semantic analysis selected, by its key) and the order of evaluation (above):
