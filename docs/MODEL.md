@@ -1973,6 +1973,102 @@ only in a static_assert-declaration and never defined) no diagnostic is required
 on "no function is constexpr in the subset" still hold: S41 adds constant values and static_assert-declarations, no
 constexpr function or constructor.
 
+**[D]** (S50) `dynamic_cast` and polymorphic `typeid` in constant evaluation. `constPtr` evaluates `TExpr.dynCast`,
+`TExpr.dynCastRef` (on the operand's address; `deref` of it is the glvalue) and `TExpr.typeidDyn` (on the glvalue's
+address, or with /3's `*e` form on the pointer `e`), where the dynamic type of the object pointed to is known
+(`Consts.dynKnown`, the [I] below): `Consts.dynObj` finds the object as the machine's record does, its root's type,
+the path of the most derived object containing it (`Layouts.latticeRoot`, moved from the machine to `Types.lean` with
+`baseStepAt`, `Formal/DynConst.lean`'s `latticeRoot_moved`; [intro.object]/6) and the canonical path of the subobject in
+it, and checks that the object is of the operand's class ([expr.dynamic.cast]/7, [expr.typeid]/4; undefined otherwise,
+and for a pointer to no object). `Consts.dynCastPtr` is the machine's `dynCastPtr` without the records: the null
+pointer value to the null pointer value (/6), the most derived object for cv void (/8), else S22's `DynCast.cast` on the
+table of the most derived object's class (/9), the result formed through it (`Layouts.canon`), or the null pointer value
+(/10). The tables are `Consts.dyn`, one per polymorphic class written at its closing brace by `Env.dynClassOf`, the
+function `Elab.finish` writes `Program.dynClasses` with (C++: `dynTable` already wrote `Program::dynClasses` at the
+closing brace; `dynClassOf_cls`, `dynTable_added`). `Consts.dynCastRefPtr` makes a failed check not constant (below);
+`Consts.typeidPtr` gives the `type_info` object of the most derived object's class (`CRoot.typeInfo`, the object the
+machine's `typeInfoLoc` gives: `Program.typeInfos` has one for every polymorphic class when a polymorphic `typeid` is in
+the program, and a folded block static's `.typeInfo` is in it too). `constInit` is unchanged: it accepts what
+`constPtr` finds, a `type_info` object having static storage duration. A folded block static writes a `type_info`
+object's address as `&typeid(T)` (`Env.litOfVal`, C++ `litOfVal`). Not constant, by `whyNot` (C++ `whyNot`), with the
+rule: [expr.dynamic.cast]/10's throw of a failed cast to a reference type, "a construction of an exception object,
+unless the exception object ... [is] destroyed within the evaluation of E" ([expr.const.core]/2: `badCast`; a constant
+evaluation of the subset has no handler), or, where the implementation's `std::bad_cast` is not defined before it
+(`Consts.badCast`; the `<typeinfo>` not included, the library's unit of S33 translated after the program), "a
+dynamic_cast ... expression ... that would throw an exception where no definition of the exception type is reachable"
+(`badCastUnreachable`); [expr.typeid]/3's throw of `std::bad_typeid` for `typeid(*p)` of the null pointer value, the
+exception bullet (`badTypeid`: [expr.typeid]/8 requires `<typeinfo>`, which defines it, before any typeid); and /2's
+bullet "a dynamic_cast or typeid expression on a glvalue that refers to an object whose dynamic type is
+constexpr-unknown" where the glvalue is designated by an id-expression naming a variable not usable in constant
+expressions, with member, base class and constant subscript steps (`constPathVar`; `dynUnknown`: `dynamic_cast<D&>(
+static_cast<B&>(d))`, `typeid(d)` for `D d;`, `ill-constexpr-dyncast-unusable.cpp`). Each makes a constexpr variable or
+a static_assert-declaration ill-formed; a reference not usable in constant expressions is `unknownRef`, as before
+(`static_assert(typeid(br) == typeid(B))` for a reference parameter `br`, /9's `typeid(trident)`). [type.info]'s
+`operator==` is constexpr: `TExpr.opCall` of the implementation's `type_info::operator==` (`Consts.typeInfoEq`, its
+`FunId` once `std::type_info` is complete; `!=` is `!(x == y)`, [over.match.oper]/10) on two glvalues designating
+`type_info` objects compares the types they describe (`typeInfoSame`: `typeidTy` normalized them; never their
+addresses, one object per type being a policy entry of component 12), and `Env.callsImpl` (C++ `callsImpl`) no longer
+stops on it; every other function of the library still stops. `cmpPtr` keeps `unknown` for `type_info` addresses
+(`&typeid(d) == &typeid(D)`, which Clang and GCC accept). Before S50 none of these was evaluated (MODEL 14's S22 and S34
+[I]s). Bugs of earlier steps found and fixed, in both tools: since S22, `const void* v = dynamic_cast<const
+void*>(pb);`, `const D* q = dynamic_cast<const D*>(pb);` and a cross-cast at namespace scope for `constexpr const B* pb
+= &d;` were dynamic initialization (a `y = f()` defined before them read null; Clang and GCC read the results,
+`constexpr-dyncast-order.cpp`), and since S33 `const D& rd = dynamic_cast<const D&>(*pb);` was too, so that `y = f()`
+reading `&rd` was undefined behaviour ([expr.unary.op]/1; `constexpr-dyncast-ref-order.cpp`, exit 3 in Clang and GCC);
+since S34, `const std::type_info& r = typeid(*pb);` and `const std::type_info* p = &typeid(d);` for a constexpr `d` were
+dynamic initialization, `bool b = typeid(*pb) == typeid(D);` and every `==`/`!=` on `type_info` in a constant
+expression (static_assert, enumerators, case labels) stopped, and `constexpr const std::type_info& r = typeid(*pb);`
+stopped (`constexpr-typeid-*.cpp`); constexpr variables and static_assert-declarations with these casts and typeids
+stopped (`later-dyncast-constexpr.cpp`, now `dyncast-constexpr-object.cpp`), the ill-formed ones too. And, found by
+the probes of this step, in both tools: since S41 and S46, a constexpr pointer at block scope to an automatic object of
+the same function formed by pointer arithmetic (`constexpr const int* p = a + 1;`) or by a conversion to a base class
+(`constexpr const P* p = &lq;`) was called ill-formed (undefined, and the conversion's message): `constInitCx` accepted
+only `&x` forms for automatic storage duration and `whyNot` then named the node's rule; it accepts every pointer value
+`constPtr` finds that does not point into a temporary created within the evaluation now ([expr.const.init]/2, /3;
+`Formal/DynConst.lean`'s `constInitCx_ptr`; catalogue `constexpr-automatic-reference`, probes 5 to 7, Clang and GCC
+rejecting these as they reject probe 2).
+
+**[I]** (S50) Which dynamic types constant evaluation knows (`Consts.dynKnown`): those of a temporary created within the
+evaluation (`CRoot.temp`, [expr.const.core]/2) and of an object usable in constant expressions whose values constant
+evaluation represents (`Consts.vals`: a constexpr variable, a temporary of a const-qualified type that a reference
+usable in constant expressions extends, [expr.const.init]/8, not one in `Consts.unusable`), with their subobjects. The
+subset has no constexpr constructor or destructor that is user-provided, so no object is under construction or
+destruction within a constant evaluation and the class of such a most derived object is its dynamic type
+([defns.dynamic.type]); a variable is in `Consts.vals` only after its initialization, so one used in its own
+initializer is not known (it is not yet usable, [expr.const.init]/7). The machine agrees: S46's constant phase runs the
+constant initializations in their order without the checks of construction states and records, and each constexpr
+variable's initialization records its dynamic type (`setDynamic`) before a later constant initialization reads it, so
+the machine's run-time `dynamic_cast` and `typeid` in a constant initialization give what constant evaluation gave
+(every new program runs alike in both). Every other object's dynamic type is constexpr-unknown ([expr.const.core]/9),
+however it is designated: [I] /9 makes the dynamic type of "such an object" (one an id-expression refers to)
+constexpr-unknown when it is not usable in constant expressions, and says nothing of an object not usable reached
+through a pointer value or a reference usable in constant expressions (`constexpr B* pb = &d;`, `constexpr B& rb =
+d;`, `B& rb = d;` constant-initialized, for `D d;`); and /2's bullet names "a dynamic_cast ... on a glvalue", not a
+pointer operand (`dynamic_cast<void*>(&d)`). The subset reads both as constexpr-unknown (`NotConstant.dynUnknownVia`, a
+candidate Core issue for each): not a core constant expression, so a variable with static storage duration so
+initialized is initialized dynamically, as before S50 (`constexpr-dyncast-dynamic-order.cpp`,
+`constexpr-typeid-dynamic-order.cpp`), and a constexpr variable, a static_assert-declaration or an expression where a
+constant expression is required (`Env.constStop` with `required`, not `Env.classify`) stops, naming the case, never
+ill-formed; a reference so initialized is potentially usable, its uses stopping (`Env.potentialRef`, as `unknown`).
+Probed with Clang 21 and GCC 16: `dynamic_cast<D*>(pb)` and `dynamic_cast<void*>(pb)` for a constexpr `pb` to a static
+`D d;` are rejected by both; `dynamic_cast<void*>(&d)` in a constexpr variable is rejected by Clang and accepted by GCC,
+which also initializes `void* v = dynamic_cast<void*>(&d);` statically (catalogue
+`constexpr-dynamic-cast-pointer-static-object`, rewritten: GCC has it, Clang not; `dynamic-cast-pointer-static-object-order`,
+GCC); `typeid(rb)` and `typeid(*pb)` through a usable reference or pointer to `d` are accepted by Clang and rejected
+by GCC (catalogue `typeid-unknown-object-through-usable-reference`, Clang). **[D]** For a glvalue an id-expression
+designates the draft is plain (/2, /9: `typeid(d)`, `dynamic_cast<D&>(static_cast<B&>(d))` are not constant
+expressions, `dynUnknown` above), but /9's example says `typeid(dc)` for an `extern Swim dc;` is "OK, can only be
+typeid(Swim)", against the definition: a candidate Core issue; the subset follows the normative text. Clang and GCC
+follow the example: they accept `constexpr const std::type_info& r = typeid(d);` and `static_assert(typeid(h.d) ==
+typeid(D));` for variables not usable in constant expressions and initialize `const std::type_info* p = &typeid(d);`
+statically (catalogue `typeid-constexpr-unknown-variable`, Clang and GCC, 3 probes), and Clang also accepts
+`typeid(static_cast<B&>(d))` (`typeid-constexpr-unknown-variable-converted`, Clang), while both reject
+`dynamic_cast<D&>(static_cast<B&>(d))`. Literal classes with a virtual base class (Clang rejects them, catalogue
+`constexpr-virtual-base`, probes 3 and 4: [expr.dynamic.cast]/10's example as constant expressions) and every form of
+[expr.dynamic.cast]/9 (downcasts, cross-casts, the null result for a cast from a private or ambiguous base class
+subobject or to an ambiguous base, member subobjects and array elements as most derived objects, temporaries) agree
+with the draft in both compilers.
+
 ### 9.3 Nondeterminism in reference mode
 
 A **chooser** `ρ` resolves every unspecified choice. It assigns each allocation
@@ -4278,19 +4374,23 @@ and the `define` event's bases in `formal/Cxx/Sema/Lookup.lean`; `Sub` and the r
   [conv.ptr]/3), or the null pointer value. Without an object under construction or destruction in the
   operand's lattice, the record holds the class of the lattice's root at its place (checked; an internal
   error otherwise).
-- **[I]** (still true after S40, S41 and S46, which add constexpr variables, constant pointers and references, and the
-  constant conversions between pointers to base and derived classes, and no constexpr function) Constant
-  evaluation: a `dynamic_cast` is never evaluated in a constant expression: in a namespace-scope initializer the
-  run-time cast makes it dynamic initialization (`constInit` knows no `.dynCast` or `.dynCastRef`; a constexpr
-  variable so initialized stops, `later-dyncast-constexpr.cpp`), while the draft makes `dynamic_cast<void*>(&d)` and a
-  downcast of `&d` there constant expressions and the variable constant-initialized ([basic.start.static]/2;
-  [expr.const.core]/2 excludes only a `dynamic_cast` "on a glvalue that refers to an object whose dynamic type is
-  constexpr-unknown" and one that would throw; for a prvalue operand `&d`, whose object's dynamic type /9 makes
-  constexpr-unknown when `d` is not usable in constant expressions, Clang rejects the constexpr variable: catalogue
-  `constexpr-dynamic-cast-pointer-static-object`, candidate Core issue). Since S46 `B* p = dynamic_cast<B*>(&d);`, the
-  implicit conversion's node (/4), is constant initialization as `B* p = &d;` is. /3's and /4's casts are the implicit
-  conversion's node and are classified as it is. Both implementations agree; no test reads such a
-  variable before its dynamic initialization (`dyncast-contexts.cpp` reads them in `main`). Clang's and
+- **[I]** (rewritten by S50) Constant evaluation of `dynamic_cast` (MODEL 9.2's S50 [D] and [I]): `TExpr.dynCast` and
+  `TExpr.dynCastRef` are evaluated where the dynamic type of the object pointed or referred to is known (an object
+  usable in constant expressions whose values constant evaluation represents, a temporary created within the
+  evaluation), by S22's `DynCast.cast` on the tables `Consts.dyn` (`Env.dynClassOf`, the function `Program.dynClasses`
+  is written with), so `dynamic_cast<void*>`, downcasts and cross-casts of pointers into constexpr objects are constant
+  expressions and variables with static storage duration they initialize are constant-initialized
+  ([basic.start.static]/2; before S50 dynamic initialization, `later-dyncast-constexpr.cpp`, now
+  `dyncast-constexpr-object.cpp`); a failed cast to a reference type is not constant ([expr.const.core]/2: the exception
+  object, or no definition of `std::bad_cast` reachable). What is left: the dynamic type of an object not usable in
+  constant expressions, which the subset reads as constexpr-unknown also for a pointer operand (`dynamic_cast<void*>(&d)`,
+  /2's bullet saying "on a glvalue": catalogue `constexpr-dynamic-cast-pointer-static-object`, rewritten, GCC, and
+  `dynamic-cast-pointer-static-object-order`, GCC; candidate Core issue) and for an object reached through a pointer or
+  reference usable in constant expressions (a stop for a constexpr variable, dynamic initialization otherwise); and,
+  with constexpr constructors and destructors, objects under construction or destruction ([class.cdtor]/6) in
+  constant evaluation. /3's and /4's casts are the implicit conversion's node and are classified as it is
+  (`constexpr-dyncast-order.cpp` reads the constant ones in a dynamic initialization before them, and
+  `constexpr-dyncast-dynamic-order.cpp` the dynamic ones). Clang's and
   GCC's constant evaluations accept the undefined casts of [class.cdtor]/6 and [class.base.init]/18 in
   `constexpr` constructors and destructors (catalogue `dynamic-cast-cdtor-constant`, `dynamic-cast-cdtor-derived-constant`,
   GCC only for the operand of the derived class's type, and `dynamic-cast-base-init-constant`; probes
@@ -4651,10 +4751,13 @@ and the `define` event's bases in `formal/Cxx/Sema/Lookup.lean`; `Sub` and the r
   idempotent, so `T`, `const T` and `const T&` share one entry (`typeid-example.cpp`, /7's example). **[I]**
   Constant evaluation ([expr.const]): a static `typeid` is the address of an object with static storage
   duration, so `const std::type_info& r = typeid(T);` at namespace scope is constant initialization
-  (`constInit`; `typeid-static.cpp` reads it in a constructor run by a dynamic initialization); a `typeid` of
-  a polymorphic glvalue is never evaluated in a constant expression (dynamic initialization, as
-  `dynamic_cast`, S22's [I]); and a call of the header's member functions (`==`, `name()`) in one stops as
-  S33's constexpr gap does (`Env.constImpl`). A block variable of reference type with static storage
+  (`constInit`; `typeid-static.cpp` reads it in a constructor run by a dynamic initialization). Since S50 a `typeid` of
+  a polymorphic glvalue is evaluated in a constant expression where the dynamic type is known (MODEL 9.2's S50 [D] and
+  [I]: the `type_info` object of the most derived object's class), and `==`/`!=` on `type_info` objects compare the types
+  they describe ([type.info]: `operator==` is constexpr; `typeInfoSame`); before, a polymorphic `typeid` was dynamic
+  initialization and every call of the header's member functions in a constant expression stopped, as other calls of
+  them (`name()`, `before`, `hash_code`) still do (`Env.constImpl`); comparisons of `type_info` addresses are `unknown`
+  (one object per type is a policy entry, not the draft's). A block variable of reference type with static storage
   duration stops as before.
 - **[I]** (S34) The dynamic type of a `type_info` object is `std::type_info` itself, which /1 allows ("or
   ... an implementation-defined class publicly derived from it"); Itanium's are `__cxxabiv1` classes, which
@@ -6212,11 +6315,12 @@ evaluation, in `Types.lean`, and no longer the machine's alone. The functions a 
   `constPtr`, never by recognizing the node, so undefined conversions stay out
   (`constexpr-pointer-base-order*.cpp`). The conversion to a virtual base class, whose result depends on the most
   derived object ([conv.ptr]/3), is constant too: constant evaluation knows that object ([I] of MODEL 9.2, from
-  [expr.const.core]/2, /9; Clang and GCC initialize `A* p = &d;` statically). **[I]** (S22) The gap still holds
-  for a run-time `dynamic_cast` in such an initializer: `void* v = dynamic_cast<void*>(&d);` or a downcast of `&d` is
-  `TExpr.dynCast`, which `constInit` does not recognize, so it is initialized dynamically, though the draft makes it a
-  constant expression (the `dynamic_cast` entries above); `B* p = dynamic_cast<B*>(&d);`
-  ([expr.dynamic.cast]/4, the implicit conversion's node) is constant since S46.
+  [expr.const.core]/2, /9; Clang and GCC initialize `A* p = &d;` statically). S22's gap for a run-time `dynamic_cast` in
+  such an initializer is closed by S50 where the dynamic type is known (MODEL 9.2's S50 [D] and [I]: `void* v =
+  dynamic_cast<void*>(pb);` or a downcast of `pb` for a constexpr `pb` into a constexpr object is constant
+  initialization); for a `d` not usable in constant expressions (`void* v = dynamic_cast<void*>(&d);`) it stays dynamic
+  by the [I] that its dynamic type is constexpr-unknown (catalogue `dynamic-cast-pointer-static-object-order`, GCC);
+  `B* p = dynamic_cast<B*>(&d);` ([expr.dynamic.cast]/4, the implicit conversion's node) is constant since S46.
 - **[D]** (S46) The machine performs the constant initializations at the program's start as the constant expressions
   they are (`State.constPhase`, C++ `constPhase`): [expr.const.core]/9 treats every object whose lifetime did not begin
   within the evaluation as "a specific instance of that object ... whose lifetime and that of all subobjects ...

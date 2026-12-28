@@ -134,7 +134,8 @@ DESIGN.md, build order).
   when a parameter is destroyed (S46, below); and [dcl.ambig.res] by the tracked draft: sizeof's nofun-type-id and the
   trial parse after a declarator's `(` (S47, below); and temporaries of class type created within constant
   expressions (S48, below); and bit-fields in constant evaluation, class prvalue conditionals and commas as constant
-  initializers, and pointer members of class temporaries (S49, below).
+  initializers, and pointer members of class temporaries (S49, below); and `dynamic_cast` and polymorphic `typeid` in
+  constant evaluation, with `==` and `!=` on `type_info` objects (S50, below).
   `tests/run/run.py` checks each
   program's result against its expectation and against binaries built by the
   compilers.
@@ -1218,13 +1219,59 @@ DESIGN.md, build order).
   `constCell_old`, `bitVals_nil`, `bitVals_none`, `constInit_cond`, `constInit_comma`, `scalar_val`, `scalar_ptr_none`)
   proves the cheap properties; `Formal/ClassTemp.lean`'s `constPath_temp`, `constPath_constObj_temp`, `tempValsL_lit`
   restated; `Formal/ConstMono.lean`'s `constInit_mono` holds unchanged. Catalogue: `union-bit-field-narrowing` (GCC).
-- Next: what S49 leaves: a temporary's pointer into another temporary created within the evaluation
+- `dynamic_cast` and polymorphic `typeid` in constant evaluation, `==`/`!=` on `type_info` (S50, MODEL.md 9.2 and 14,
+  DESIGN.md step 5). `constPtr` evaluates `TExpr.dynCast`, `TExpr.dynCastRef` and `TExpr.typeidDyn` (C++ `dynamicC`) where
+  the dynamic type is known ([I] `Consts.dynKnown`: an object usable in constant expressions whose values `Consts.vals`
+  has, a temporary created within the evaluation, `CRoot.temp`, and their subobjects; no object is under construction
+  within a constant evaluation of the subset): `Consts.dynObj` finds the most derived object (`Layouts.latticeRoot` and
+  `baseStepAt`, moved from the machine to `Types.lean`) and the canonical path of the subobject in it, checks the
+  operand's class ([expr.dynamic.cast]/7, [expr.typeid]/4); `Consts.dynCastPtr` is the machine's `dynCastPtr` without the
+  records (null to null, /6; the most derived object for void, /8; S22's `DynCast.cast` on `Consts.dyn`, /9, formed
+  through `Layouts.canon`; null on failure, /10), the tables written at each polymorphic class's closing brace by
+  `Env.dynClassOf`, the function `Elab.finish` writes `Program.dynClasses` with (C++ reads `prog.dynClasses`, built
+  there by `dynTable`); `Consts.typeidPtr` gives `CRoot.typeInfo` of the most derived object's class (C++ `CRoot.ti`). Not
+  constant, by `whyNot`, with the rule: a failed cast to a reference type (`NotConstant.badCast`, [expr.const.core]/2's
+  exception object bullet; `badCastUnreachable`, its "no definition of the exception type is reachable" bullet, where the
+  implementation's `std::bad_cast` is not yet defined, `Consts.badCast`), `typeid(*p)` of the null pointer value
+  (`badTypeid`), and a glvalue an id-expression naming a variable not usable in constant expressions designates
+  (`dynUnknown`, /2, /9; `constPathVar`); [I] an object not usable reached through a pointer operand or a pointer or
+  reference usable in constant expressions is read as constexpr-unknown too (`dynUnknownVia`, candidate Core issues: /2's
+  bullet says "on a glvalue", /9 names only objects id-expressions refer to): a stop where a constant expression is
+  required (`Env.constStop` with `required`), dynamic initialization otherwise, a reference so initialized potentially
+  usable with its uses stopping. `constInit` is unchanged: namespace-scope pointers, references and `type_info`
+  references so initialized are constant-initialized; folded block statics write a `type_info` address as `&typeid(T)`
+  (`Env.litOfVal`). [type.info]: `TExpr.opCall` of the implementation's `type_info::operator==` (`Consts.typeInfoEq`) on
+  two `type_info` objects compares their types (`typeInfoSame`; `!=` is `!(x == y)`), and `Env.callsImpl` no longer stops
+  on it; `cmpPtr` keeps `unknown` for `type_info` addresses. No event, read or schema field: every log and every earlier
+  outcome and message is unchanged but those of `later-dyncast-constexpr.cpp` (now `dyncast-constexpr-object.cpp`,
+  running) and the catalogue probe `constexpr-dynamic-cast-pointer-static-object` (now `.ce.cpp`, its stop naming the
+  case). Bugs of earlier steps found and fixed, in both tools: since S22, `const void* v = dynamic_cast<const void*>(pb);`,
+  downcasts and cross-casts of a constexpr `pb` into a constexpr object at namespace scope were dynamic initialization (an
+  earlier `y = f()` read null), and since S33 `const D& rd = dynamic_cast<const D&>(*pb);` too (`y = f()` reading `&rd` was
+  undefined behaviour); since S34, `const std::type_info& r = typeid(*pb);` and `&typeid(d)` for a constexpr `d` were
+  dynamic, and every `==`/`!=` on `type_info` in a constant expression and every constexpr `dynamic_cast` or polymorphic
+  `typeid` stopped, the ill-formed ones too; since S41 and S46, `constexpr const int* p = a + 1;` and `constexpr const P* p
+  = &lq;` at block scope for constexpr automatic `a` and `lq` were called ill-formed (`constInitCx` accepted only `&x` forms
+  for automatic storage duration; it accepts every pointer value `constPtr` finds that is not into a temporary created
+  within the evaluation now). `Formal/DynConst.lean` (`dynCastPtr_null`, `constPtr_dynCast_null`, `dynCastRefPtr_null`,
+  `typeidPtr_null_star`, `typeidPtr_null`, `dynObj_unknown`, `dynCastPtr_unknown`, `typeidPtr_unknown`, `latticeRoot_nil`,
+  `dynCastPtr_void_self`, `typeidPtr_self`, `dynClassOf_cls`, `dynTable_added`, `baseStep_moved`, `latticeRoot_moved`,
+  `typeInfoSame_refl`, `typeInfoSame_symm`, `typeInfoSame_types`, `constEval_opCall_other`, `callsImpl_none`,
+  `constInitCx_ptr`) proves the cheap properties; `Formal/ConstMono.lean`'s `constInit_mono` holds unchanged. Catalogue:
+  `constexpr-dynamic-cast-pointer-static-object` (rewritten for the [I]: GCC, a `.ce.cpp` probe),
+  `dynamic-cast-pointer-static-object-order` (GCC), `typeid-constexpr-unknown-variable` (Clang and GCC follow /9's example
+  `typeid(dc)`, a candidate Core issue, 3 probes), `typeid-constexpr-unknown-variable-converted`,
+  `typeid-unknown-object-through-usable-reference` (Clang, 3 probes), probes 3 and 4 of `constexpr-virtual-base` and 5 to 7
+  of `constexpr-automatic-reference`.
+- Next: what S50 leaves: the dynamic types it reads as constexpr-unknown (a pointer operand `dynamic_cast<void*>(&d)` and
+  objects reached through usable pointers and references, `dynUnknownVia`) if the draft settles them, and with
+  constexpr constructors and destructors objects under construction in constant evaluation ([class.cdtor]/5, /6) and
+  the constant evaluation of the other `type_info` members (`name()`, `before`, `hash_code`); then, both with constexpr
+  functions, a temporary's pointer into another temporary created within the evaluation
   (`later-constexpr-class-temporary-pointer-into-temporary.cpp`; the roots and `CVal` mutually defined with a
-  hand-written equality, option (a)), worth doing only with constexpr functions, which can form more of them; then the
-  dangling results of CWG1634 if it is resolved (`later-constexpr-class-temporary-dangling-order.cpp`); [class.temporary]/3's copies of trivially copyable parameters
-  only if a policy entry needs them (none does); then `dynamic_cast` in constant initializers (`later-dyncast-constexpr.cpp`; `void* v =
-  dynamic_cast<void*>(&d);` is dynamic today), with [expr.const.core]/2's constexpr-unknown dynamic types and the
-  catalogue's candidate Core issue; the C-style casts of CWG 2878 if it is resolved; then a const_cast of a bit-field if
+  hand-written equality, option (a)) and the dangling results of CWG1634 if it is resolved
+  (`later-constexpr-class-temporary-dangling-order.cpp`); [class.temporary]/3's copies of trivially copyable parameters
+  only if a policy entry needs them (none does); the C-style casts of CWG 2878 if it is resolved; then a const_cast of a bit-field if
   the draft settles it;
   `constexpr`/`inline` on an anonymous union if the draft settles it; constexpr functions and constructors, with the
   constant evaluation of calls, which lifts the [I]s of MODEL 14 that rest on there being none, and with them the
