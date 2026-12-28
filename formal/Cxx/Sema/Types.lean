@@ -454,6 +454,27 @@ def bitFieldAt (L : Layouts) : Ty → List Nat → Option (Nat × Ty)
     let mt ← cl.members[k]?
     bitFieldAt L mt rest
   | _, _ => none
+/-- Whether step `k` from the subobject at `pre` of an object of type `root` goes to a base class subobject: by a
+base-specifier, or to the place after the members of a virtual base class subobject of a most derived object (its
+canonical path, `canon`). Moved from the machine (S50), which calls it, so constant evaluation finds most derived
+objects as the machine does. -/
+def baseStepAt (L : Layouts) (root : Ty) (pre : List Nat) (k : Nat) : Bool :=
+  match L.typeAt root pre with
+  | .classT id => match L.cls? id with
+    | some c => k < c.bases || k ≥ c.members.length
+    | none => false
+  | _ => false
+
+/-- The object of which the subobject at `p` is a base class subobject and which is not one itself, the most derived
+object containing it ([intro.object]/6): a complete object, a member subobject or an array element, whose base class
+subobjects form the lattice `p` is in (S50: moved from the machine, which calls it). -/
+def latticeRoot (L : Layouts) (root : Ty) (p : List Nat) : List Nat :=
+  let rec up : Nat → List Nat → List Nat
+    | 0, p => p
+    | f + 1, p => match p.reverse with
+      | k :: rpre => if L.baseStepAt root rpre.reverse k then up f rpre.reverse else p
+      | [] => p
+  up p.length p
 end Layouts
 
 /-- [I] The value of a bit-field of width `w` and type `ty` that a store gives it

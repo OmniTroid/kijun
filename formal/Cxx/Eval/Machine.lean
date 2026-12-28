@@ -485,12 +485,7 @@ def checkVirtualAll (l : Loc) (cls b : Lookup.ClassId) : M Unit := do
 /-- Whether step `k` from the object at `pre` goes to a base class subobject: by a base-specifier, or to
 the place after the members of a virtual base class subobject of a most derived object (its canonical
 path, `Layouts.canon`). -/
-def baseStep (L : Layouts) (root : Ty) (pre : List Nat) (k : Nat) : Bool :=
-  match L.typeAt root pre with
-  | .classT id => match L.cls? id with
-    | some c => k < c.bases || k ≥ c.members.length
-    | none => false
-  | _ => false
+def baseStep (L : Layouts) (root : Ty) (pre : List Nat) (k : Nat) : Bool := L.baseStepAt root pre k
 
 /-- The state of a subobject without an entry of its own, from that of the object it is a direct
 subobject of (MODEL.md 9.1 [I]): not begun with it, and a member or element not before its bases are
@@ -561,13 +556,7 @@ def setStateAt (l : Loc) (st : CState) : M Unit := do
 
 /-- The object of which the subobject at `p` is a base class subobject and which is not one itself: a
 complete object or a member subobject, whose base class subobjects form the lattice `p` is in. -/
-def latticeRoot (L : Layouts) (root : Ty) (p : List Nat) : List Nat :=
-  let rec up : Nat → List Nat → List Nat
-    | 0, p => p
-    | f + 1, p => match p.reverse with
-      | k :: rpre => if baseStep L root rpre.reverse k then up f rpre.reverse else p
-      | [] => p
-  up p.length p
+def latticeRoot (L : Layouts) (root : Ty) (p : List Nat) : List Nat := L.latticeRoot root p
 
 /-- The object at `l` and its base class subobjects, with their classes. -/
 def withBases (l : Loc) : M (List (Loc × Lookup.ClassId)) := do

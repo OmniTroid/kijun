@@ -1,7 +1,7 @@
-// expect: not in the reference yet
+// expect: exit 0
 // [expr.dynamic.cast]/8, [expr.const.core]/2: `dynamic_cast<const void*>(&d)` of a constexpr object is a constant
-// expression (its dynamic type is known, the object being usable in constant expressions); the subset does not
-// evaluate dynamic_cast in constant expressions (MODEL.md 14 [I]).
+// expression, its dynamic type known (the object being usable in constant expressions): a pointer to the most derived
+// object (S50; before, not in the reference yet, `later-dyncast-constexpr.cpp`)
 struct B { virtual void g() const {} };
 struct D : B { };
 constexpr D d{};

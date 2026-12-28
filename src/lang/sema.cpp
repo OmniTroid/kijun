@@ -925,6 +925,10 @@ struct Sema {
   // The temporaries a reference extends that are not potentially usable in constant expressions
   // ([expr.const.init]/8: not of a const-qualified type; Consts.unusable in Elab.lean).
   Vec<lookup::TempId> unusableTemps;
+  // Consts.typeInfoEq and Consts.badCast in Elab.lean (S50): the implementation's type_info::operator== ([type.info]),
+  // and whether its std::bad_cast is defined so far ([expr.const.core]/2)
+  lookup::FunId typeInfoEq{};
+  bool badCastDefined = false;
   // Consts.userDtors in Elab.lean: the classes whose destruction invokes a function that is not constexpr (S48)
   Vec<lookup::ClassId> userDtors;
   // A temporary's (`id` none, `temp`) for one a reference extends ([expr.const.init]/8); a value that is not an
@@ -940,7 +944,8 @@ struct Sema {
     Obj obj() const { return id.v != 0xffffffffu ? Obj::ofVar(id) : Obj::ofTemp(temp); }
   };
   // NotConstant in Elab.lean: why the initialization of a constexpr variable is not a constant expression.
-  enum class NotConst : u8 { Call, Read, Exception, Modification, Undefined, Automatic, Inactive, Unspecified, UnknownRef, ReadTemp, Upcast, Downcast, TempResult, TempPtr, Unknown };
+  enum class NotConst : u8 { Call, Read, Exception, Modification, Undefined, Automatic, Inactive, Unspecified, UnknownRef, ReadTemp, Upcast, Downcast, TempResult, TempPtr,
+                              DynUnknown, DynUnknownVia, BadCast, BadCastUnreachable, BadTypeid, Unknown };
   struct ConstCell { u32 pathFrom, pathN; u64 v; u32 val = 0xffffffffu; };
   Vec<Const> consts;          // variables usable in constant expressions whose values constant evaluation reads
   // Env.consts' values of objects: each Const's cells (`scalar` false), their paths in constPaths
@@ -5669,6 +5674,7 @@ struct Sema {
     Obj obj{};
     bool isStatic = false;
     u32 e = NONE;
+    TypeId ti = NONE;   // TypeInfo: the type the type_info object describes (S50: also of a polymorphic typeid)
   };
   struct CLoc {
     CRoot root;
@@ -5700,9 +5706,9 @@ struct Sema {
     // two temporaries created within the evaluation are two objects, whatever their values (S48)
     if (a.k == RootK::Temp) return false;
     if (a.k == RootK::Obj) return sameObj(a.obj, b.obj) && a.isStatic == b.isStatic;
+    if (a.k == RootK::TypeInfo) return a.ti == b.ti;
     const TExpr& x = prog.exprs[a.e];
     const TExpr& y = prog.exprs[b.e];
-    if (a.k == RootK::TypeInfo) return x.value == y.value;
     if (x.basic != y.basic || x.argsN != y.argsN) return false;
     for (u32 i = 0; i < x.argsN; i++)
       if (prog.units[x.argsFrom + i] != prog.units[y.argsFrom + i]) return false;
@@ -6019,6 +6025,18 @@ struct Sema {
         out = r ? 1 : 0;
         return true;
       }
+      // [type.info]: the implementation's type_info::operator==, constexpr, in operator notation; its argument a
+      // reference, the address of the glvalue (S50)
+      case TK::OpCall: {
+        const TExpr& m = prog.exprs[x.a];
+        if (m.kind != TK::MCall || typeInfoEq.v == NONE || !(m.fn == typeInfoEq) || m.argsN != 1) return false;
+        CLoc a, b;
+        CPtr q;
+        bool r;
+        if (!constPath(m.a, a) || !constPtr(prog.args[m.argsFrom], q) || !ptrTarget(q, b) || !typeInfoSame(a, b, r)) return false;
+        out = r ? 1 : 0;
+        return true;
+      }
       default: return false;
     }
   }
@@ -6068,6 +6086,12 @@ struct Sema {
         if (!constPtr(x.a, p)) return false;
         return x.kind == TK::Upcast ? upcastC(x.cls, prog.args.p + x.argsFrom, x.argsN, p, out)
                                     : downcastC(x.cls, prog.args.p + x.argsFrom, x.argsN, p, out);
+      }
+      // [expr.dynamic.cast]/6 to /10, [expr.typeid]/3, /4, where the dynamic type is known (S50)
+      case TK::DynCast: case TK::DynCastRef: case TK::TypeidDyn: {
+        CPtr p;
+        NotConst why;
+        return constPtr(x.a, p) && dynamicC(e, p, out, why);
       }
       default: return false;
     }
@@ -6128,6 +6152,137 @@ struct Sema {
     TypeId at = prog.layouts.typeAt(types, rt, l.path.p, l.path.n);
     if (types[at].kind != TyKind::Class || types[at].cls != cls) return false;
     return ptrTo(l, out);
+  }
+  // Consts.dynKnown in Elab.lean ([I] MODEL.md 9.2, S50): whether constant evaluation knows the dynamic type of the
+  // objects of a root: a temporary created within the evaluation, an object usable in constant expressions whose values
+  // it represents (Env.consts; not a temporary that is not usable), and their subobjects.
+  bool dynKnown(const CRoot& r) const {
+    if (r.k == RootK::Temp) return true;
+    if (r.k != RootK::Obj || !constOfObj(r.obj)) return false;
+    for (u32 i = 0; i < unusableTemps.n; i++)
+      if (r.obj.var.v == NONE && unusableTemps[i].v == r.obj.temp.v) return false;
+    return true;
+  }
+  // DynObj in Elab.lean: the root and its type, the path of the most derived object, the canonical path of the subobject
+  // in it, and its class, the dynamic type (S50).
+  struct DynObjC {
+    CRoot root;
+    TypeId rt = 0;
+    Path md, sub;
+    ClassId cls{};
+  };
+  // Consts.dynObj in Elab.lean: the object a constant pointer to an object of the polymorphic class `cls` points to,
+  // for its dynamic type: undefined if it points to no object or to one of another type ([expr.dynamic.cast]/7,
+  // [expr.typeid]/4), DynUnknownVia if its dynamic type is not known (dynKnown), Unknown where the root's type is not;
+  // the most derived object by Layouts.latticeRoot (S50).
+  bool dynObj(ClassId cls, const CPtr& p, DynObjC& out, NotConst& why) const {
+    CLoc l;
+    if (!ptrTarget(p, l)) {
+      why = NotConst::Undefined;
+      return false;
+    }
+    if (!dynKnown(l.root)) {
+      why = NotConst::DynUnknownVia;
+      return false;
+    }
+    TypeId rt;
+    if (!rootTy(l.root, rt)) {
+      why = NotConst::Unknown;
+      return false;
+    }
+    TypeId at = prog.layouts.typeAt(types, rt, l.path.p, l.path.n);
+    if (types[at].kind != TyKind::Class || types[at].cls != cls) {
+      why = NotConst::Undefined;
+      return false;
+    }
+    // Layouts.latticeRoot: up the steps to base class subobjects (Layouts.baseStepAt)
+    u32 n = l.path.n;
+    while (n > 0) {
+      TypeId pt = prog.layouts.typeAt(types, rt, l.path.p, n - 1);
+      const ClassLayout* c = types[pt].kind == TyKind::Class ? prog.layouts.cls(types[pt].cls) : nullptr;
+      u32 k = l.path.p[n - 1];
+      if (!c || !(k < c->nbases || k >= c->membersN)) break;
+      n--;
+    }
+    TypeId mt = prog.layouts.typeAt(types, rt, l.path.p, n);
+    if (types[mt].kind != TyKind::Class) {
+      why = NotConst::Unknown;
+      return false;
+    }
+    out.root = l.root;
+    out.rt = rt;
+    out.md = Path().then(l.path.p, n);
+    out.sub = Path().then(l.path.p + n, l.path.n - n);
+    out.cls = types[mt].cls;
+    return true;
+  }
+  // Consts.dynCastPtr, Consts.dynCastRefPtr and Consts.typeidPtr in Elab.lean, for the node `e` (TK::DynCast,
+  // TK::DynCastRef, TK::TypeidDyn) on the constant pointer `p`: [expr.dynamic.cast]/6 to /10 as the machine's
+  // dynCastPtr casts (the most derived object for void, else dyncast::cast on the table of the most derived object's
+  // class, formed through it by Layouts::canon, or the null pointer value); a failed cast to a reference type
+  // BadCast or BadCastUnreachable ([expr.const.core]/2), the null pointer value as a glvalue's address undefined;
+  // [expr.typeid]/3, /4: the type_info object of the most derived object's class, BadTypeid for `*p` of the null
+  // pointer value (S50).
+  bool dynamicC(u32 e, const CPtr& p, CPtr& out, NotConst& why) const {
+    const TExpr& x = prog.exprs[e];
+    if (p.null) {
+      if (x.kind == TK::DynCast) {
+        out = p;
+        return true;
+      }
+      why = x.kind == TK::TypeidDyn && x.flag ? NotConst::BadTypeid : NotConst::Undefined;
+      return false;
+    }
+    DynObjC d;
+    if (!dynObj(x.cls, p, d, why)) return false;
+    CLoc l;
+    l.root = d.root;
+    if (x.kind == TK::TypeidDyn) {
+      l = CLoc{};
+      l.root.k = RootK::TypeInfo;
+      l.root.isStatic = true;
+      l.root.ti = types.classT(d.cls);
+      return ptrTo(l, out);
+    }
+    if (x.kind == TK::DynCast && x.vcls.v == NONE) l.path = d.md;
+    else {
+      dyncast::Tables T{&prog.dynClasses, &prog.dynSubs};
+      const dyncast::DynClass* m = T.find(d.cls);
+      if (!m) {
+        why = NotConst::Unknown;
+        return false;
+      }
+      u32 rp[kMaxPath];
+      u32 rn = 0;
+      if (!dyncast::cast(T, *m, d.sub.p, d.sub.n, x.vcls, rp, rn)) {
+        if (x.kind == TK::DynCastRef) {
+          why = badCastDefined ? NotConst::BadCast : NotConst::BadCastUnreachable;
+          return false;
+        }
+        out = CPtr{};
+        return true;
+      }
+      Path q = d.md.then(rp, rn);
+      u32 buf[kMaxPath];
+      u32 bn = 0;
+      if (q.overflow || !prog.layouts.canon(types, d.rt, q.p, q.n, buf, bn, kMaxPath)) {
+        why = NotConst::Unknown;
+        return false;
+      }
+      l.path = Path().then(buf, bn);
+    }
+    if (!ptrTo(l, out)) {
+      why = NotConst::Unknown;
+      return false;
+    }
+    return true;
+  }
+  // typeInfoSame in Elab.lean ([type.info]): whether two constant glvalues that designate type_info objects describe the
+  // same type, by the types, never by the objects' addresses (S50).
+  static bool typeInfoSame(const CLoc& a, const CLoc& b, bool& out) {
+    if (a.root.k != RootK::TypeInfo || b.root.k != RootK::TypeInfo || a.path.n != 0 || b.path.n != 0) return false;
+    out = a.root.ti == b.root.ti;
+    return true;
   }
   // The member pointer value of a constant expression of pointer to data member type, `isNull` for the
   // null member pointer value: chosen by a conditional or a comma's right operand, read from an object usable in
@@ -6195,6 +6350,7 @@ struct Sema {
         out.root.k = x.kind == TK::StrLit ? RootK::Str : RootK::TypeInfo;
         out.root.isStatic = true;
         out.root.e = e;
+        if (x.kind == TK::TypeInfo) out.root.ti = static_cast<TypeId>(x.value);
         return true;
       // [expr.const.core]/2: a temporary of class type whose lifetime begins within the evaluation, a const object
       // or not: its values those its prvalue's initialization gives (tempVals); none if its destruction, the last
@@ -6819,7 +6975,7 @@ struct Sema {
       if (!constImpl(b)) return false;
       return err("the constant evaluation of the condition of a static_assert-declaration is not in the reference yet");
     }
-    if (why == NotConst::TempPtr) {
+    if (why == NotConst::TempPtr || why == NotConst::DynUnknownVia) {
       snprintf(m, sizeof m, "the constant evaluation of the condition of a static_assert-declaration is not in the reference yet: %s", notConstMessage(why));
       return err(m);
     }
@@ -8423,6 +8579,17 @@ struct Sema {
       if (bad) userDtors.push(ci.id);
     }
     dynTable(classes[classes.n - 1]);
+    // the implementation's type_info::operator== ([type.info]) and std::bad_cast ([expr.const.core]/2), for constant
+    // evaluation (Consts.typeInfoEq, Consts.badCast; S50); the tables of dynTable are its Consts.dyn
+    if (ci.id == stdImplClass(Str("type_info"))) {
+      typeInfoEq = lookup::FunId{};
+      for (u32 k = 0; k < ci.mN; k++)
+        if (methodInfos[ci.mFrom + k].name == Str("operator==")) {
+          typeInfoEq = methodInfos[ci.mFrom + k].fn;
+          break;
+        }
+    }
+    if (ci.id == stdImplClass(Str("bad_cast"))) badCastDefined = true;
     free(ms.p);
     free(baseV.p);
     free(vbaseOrder.p);
@@ -8893,6 +9060,28 @@ struct Sema {
         if (constPtr(x.a, p) && !p.null && rootTy(p.arr.root, rt)) own = x.kind == TK::Upcast ? NotConst::Upcast : NotConst::Downcast;
         return first(x.a, NONE, own);
       }
+      // [expr.dynamic.cast]/6 to /10, [expr.typeid]/3, /4: the operand first, then the dynamic type; /2's bullet for a
+      // glvalue designated by an id-expression naming a variable not usable in constant expressions (S50)
+      case TK::DynCast: case TK::DynCastRef: case TK::TypeidDyn: {
+        CPtr p, q;
+        NotConst own = NotConst::Unknown;
+        if (constPtr(x.a, p) && !dynamicC(e, p, q, own)) {
+          lookup::VarId id;
+          Path path;
+          if (own == NotConst::DynUnknownVia && x.kind != TK::DynCast && !(x.kind == TK::TypeidDyn && x.flag) &&
+              prog.exprs[x.a].kind == TK::Addr && constPathVar(prog.exprs[x.a].a, id, path) && notUsable(id))
+            own = NotConst::DynUnknown;
+        } else own = NotConst::Unknown;
+        return first(x.a, NONE, own);
+      }
+      // [type.info]: type_info::operator==, its operands first (S50)
+      case TK::OpCall: {
+        const TExpr& m = prog.exprs[x.a];
+        if (m.kind != TK::MCall || typeInfoEq.v == NONE || !(m.fn == typeInfoEq) || m.argsN != 1) return NotConst::Unknown;
+        CLoc l;
+        if (!constPath(m.a, l)) return whyNotL(m.a, fuel - 1);
+        return first(prog.args[m.argsFrom], NONE, NotConst::Unknown);
+      }
       case TK::LogAnd: case TK::LogOr: return first(x.a, NONE, whyNot(x.b, fuel - 1));
       case TK::Cond:
         if (x.flag) return NotConst::Unknown;
@@ -8976,6 +9165,10 @@ struct Sema {
   bool constInitCx(u32 e, bool automatic, u32 fuel) const {
     if (fuel == 0) return false;
     if (constInit(e, fuel)) return true;
+    // for automatic storage duration, every pointer value constant evaluation finds that does not point into a temporary
+    // created within the evaluation ([expr.const.init]/2, /3; S50, before only `&x` forms)
+    CPtr p;
+    if (automatic && constPtr(e, p) && (p.null || p.arr.root.k != RootK::Temp)) return true;
     const TExpr& x = prog.exprs[e];
     switch (x.kind) {
       case TK::Addr: case TK::Decay: return automatic && autoAddr(x.a, fuel - 1);
@@ -9298,6 +9491,11 @@ struct Sema {
       case NotConst::Downcast: return "it casts a pointer or an lvalue of a base class that does not point to or designate a base class subobject of an object of the derived class to the derived class, which has undefined behavior ([expr.const.core]/2, [expr.static.cast]/10, /2)";
       case NotConst::TempResult: return "its result points into a temporary object whose lifetime ended at the end of the full-expression, and the draft does not specify that temporary's storage duration (CWG1634)";
       case NotConst::TempPtr: return "a temporary object created within it holds a pointer into another such temporary, which the subset's constant evaluation does not represent (MODEL.md 9.2)";
+      case NotConst::DynUnknown: return "it applies a dynamic_cast or typeid to a glvalue that refers to an object whose dynamic type is constexpr-unknown, a variable that is not usable in constant expressions ([expr.const.core]/2, /9)";
+      case NotConst::DynUnknownVia: return "a dynamic_cast or typeid it evaluates depends on the dynamic type of an object that is not usable in constant expressions, which the subset reads as constexpr-unknown ([expr.const.core]/2, /9; MODEL.md 9.2 [I])";
+      case NotConst::BadCast: return "a dynamic_cast to a reference type it evaluates fails and throws an exception of a type that would match a handler of type std::bad_cast, constructing an exception object its evaluation does not destroy ([expr.const.core]/2, [expr.dynamic.cast]/10)";
+      case NotConst::BadCastUnreachable: return "a dynamic_cast to a reference type it evaluates fails and would throw an exception of type std::bad_cast, where no definition of the exception type is reachable ([expr.const.core]/2, [expr.dynamic.cast]/10)";
+      case NotConst::BadTypeid: return "a typeid it evaluates applies to the null pointer value as the operand of '*' and throws an exception of a type that would match a handler of type std::bad_typeid, constructing an exception object its evaluation does not destroy ([expr.const.core]/2, [expr.typeid]/3)";
       default: return "the subset cannot decide";
     }
   }
@@ -9414,7 +9612,7 @@ struct Sema {
         }
       free(all.p);
       if (r == NotConst::Unknown) return err("the constant evaluation of the initializer of the constexpr variable is not in the reference yet");
-      if (r == NotConst::TempResult || r == NotConst::TempPtr) {
+      if (r == NotConst::TempResult || r == NotConst::TempPtr || r == NotConst::DynUnknownVia) {
         char m[600];
         snprintf(m, sizeof m, "the constant evaluation of the initializer of the constexpr variable is not in the reference yet: %s", notConstMessage(r));
         return err(m);
@@ -9538,7 +9736,7 @@ struct Sema {
     if (constexprVerdict(isStatic, all.p, all.n, r)) {
       potential.push(Potential{id, true});
       storeConst(id, ty, inits, n);
-    } else if (r == NotConst::Unknown || r == NotConst::TempResult || r == NotConst::TempPtr) {
+    } else if (r == NotConst::Unknown || r == NotConst::TempResult || r == NotConst::TempPtr || r == NotConst::DynUnknownVia) {
       potential.push(Potential{id, true});
       unread.push(id);
     } else {
@@ -9673,6 +9871,13 @@ struct Sema {
       out = mk(TK::NullPtr);
       return true;
     }
+    // the address of a type_info object, as a polymorphic typeid's constant evaluation gives it (S50)
+    if (v.p.arr.root.k == RootK::TypeInfo && v.p.arr.path.n == 0 && v.p.single && v.p.idx == 0) {
+      u32 ti = mk(TK::TypeInfo);
+      prog.exprs[ti].value = v.p.arr.root.ti;
+      out = un(TK::Addr, ti);
+      return true;
+    }
     TypeId rt;
     if (v.p.arr.root.k != RootK::Obj || !rootTy(v.p.arr.root, rt)) return false;
     u32 var = mk(TK::Var);
@@ -9726,8 +9931,9 @@ struct Sema {
   bool callsImpl(u32 e, u32 fuel = 100000) const {
     if (e == NONE || fuel == 0) return false;
     const TExpr& x = prog.exprs[e];
+    // type_info::operator==, whose constant evaluation is the reference's (typeInfoSame; S50)
     if ((x.kind == TK::Call || x.kind == TK::MCall || x.kind == TK::Ctor || x.kind == TK::Inherited || x.kind == TK::Inherit) &&
-        implFun(x.fn))
+        implFun(x.fn) && !(typeInfoEq.v != NONE && x.fn == typeInfoEq))
       return true;
     if (x.kind == TK::Call || x.kind == TK::MCall || x.kind == TK::Ctor || x.kind == TK::Inherit)
       for (u32 i = 0; i < x.argsN; i++)
@@ -10323,11 +10529,18 @@ struct Sema {
   // Env.constStop in Elab.lean: where a constant expression is required and constant evaluation finds none, not in
   // the reference yet also where the expression has a temporary of class type created within it and whyNot finds no
   // rule (S48: before, called ill-formed); false then.
-  bool constStop(u32 e) {
+  bool constStop(u32 e, bool required = true) {
     if (!constImpl(e)) return false;
     u64 v;
-    if (!classTemps(e) || constEval(e, v)) return true;
     CPtr p;
+    // [I] where a constant expression is required (not a variable's initialization, classify, which is dynamic then):
+    // a dynamic_cast or typeid on an object the subset reads as of a constexpr-unknown dynamic type (S50)
+    if (required && !constEval(e, v) && !constPtr(e, p) && whyNot(e, 1000) == NotConst::DynUnknownVia) {
+      char m[600];
+      snprintf(m, sizeof m, "the constant evaluation of the expression is not in the reference yet: %s", notConstMessage(NotConst::DynUnknownVia));
+      return err(m);
+    }
+    if (!classTemps(e) || constEval(e, v)) return true;
     if (constPtr(e, p) && !p.null && p.arr.root.k == RootK::Temp) {
       char m[600];
       snprintf(m, sizeof m, "the constant evaluation of an expression with a temporary object of class type created within it is not in the reference yet: %s", notConstMessage(NotConst::TempResult));
@@ -10388,7 +10601,7 @@ struct Sema {
     if (g.constant && !foldInit(g)) return false;
     if (!g.constant)
       for (u32 k = 0; k < g.initN; k++)
-        if (!constStop(prog.inits[g.initFrom + k].e)) return false;
+        if (!constStop(prog.inits[g.initFrom + k].e, false)) return false;
     prog.globals.push(g);
     return true;
   }
@@ -13213,7 +13426,8 @@ struct Sema {
       // constant-initialized unless a rule of [expr.const.core]/2 makes its initialization not constant
       if (good && d.c && !d.isConstexpr && (isIntTy(ty) || types[ty].kind == TyKind::Enum)) {
         bool ok = true;
-        for (u32 i = 0; i < out.n && ok; i++) ok = constEval(out[i].e, v) || whyNot(out[i].e, 1000) == NotConst::Unknown || whyNot(out[i].e, 1000) == NotConst::TempPtr;
+        for (u32 i = 0; i < out.n && ok; i++) ok = constEval(out[i].e, v) || whyNot(out[i].e, 1000) == NotConst::Unknown || whyNot(out[i].e, 1000) == NotConst::TempPtr ||
+                                                  whyNot(out[i].e, 1000) == NotConst::DynUnknownVia;
         potential.push(Potential{id, ok});
       }
       if (good && d.isConstexpr) good = constexprVar(id, ty, global, out.p, out.n);

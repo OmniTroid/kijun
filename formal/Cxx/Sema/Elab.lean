@@ -1247,6 +1247,16 @@ structure Consts where
   temporary of one created within an evaluation, destroyed as the last step of its full-expression
   ([class.temporary]/4), makes the evaluation invoke a non-constexpr function ([expr.const.core]/2; S48). -/
   userDtors : List ClassId := []
+  /-- The tables of the polymorphic classes complete so far, each written at its class's closing brace by
+  `Env.dynClassOf`, the function `Elab.finish` writes `Program.dynClasses` with: what the run-time check of
+  `dynamic_cast` reads ([expr.dynamic.cast]/9, `DynCast.cast`), for its constant evaluation (S50). -/
+  dyn : List DynCast.DynClass := []
+  /-- The implementation's `std::type_info::operator==` ([type.info]: constexpr, "true if the two values describe the
+  same type"), once its class is complete (S50). -/
+  typeInfoEq : Option Lookup.FunId := none
+  /-- Whether the implementation's `std::bad_cast` is defined so far: a definition of the exception type a failed
+  `dynamic_cast` to a reference type throws is reachable ([expr.const.core]/2, [expr.dynamic.cast]/10; S50). -/
+  badCast : Bool := false
 
 /-- The type of a root's object, if constant evaluation knows it (`Consts`): a string literal object is an array of
 its code units ([lex.string]/9). -/
@@ -1691,7 +1701,9 @@ def Env.dtorInvokesUser (env : Env) (info : ClassInfo) : Bool :=
 
 /-- Whether `e` calls a function of the implementation's library (`Env.implFun`), which the draft makes
 constexpr ([exception], [bad.cast], [bad.typeid]) and the subset does not (component 12). -/
-def Env.callsImpl (env : Env) (e : TExpr) : Bool := (e.callees 100000).any env.implFun
+def Env.callsImpl (env : Env) (e : TExpr) : Bool :=
+  -- [type.info]: `type_info::operator==`, whose constant evaluation is the reference's (`typeInfoSame`; S50)
+  (e.callees 100000).any fun f => env.implFun f && env.consts.typeInfoEq != some f
 
 /-- Where the subset finds that `e` is not a constant expression ([expr.const]): if it calls a function
 of the implementation's library, the draft could find that it is one, and its constant evaluation is not
@@ -2178,7 +2190,8 @@ def Env.after (outer inner : Env) : Env :=
                nothrowFns := inner.nothrowFns, implClasses := inner.implClasses, funs := inner.funs,
                locals := inner.locals, constObjs := inner.constObjs,
                -- the classes whose destruction is not constexpr, kept with the complete classes (S48)
-               consts := { outer.consts with userDtors := inner.consts.userDtors } }
+               consts := { outer.consts with userDtors := inner.consts.userDtors, dyn := inner.consts.dyn,
+                                             typeInfoEq := inner.consts.typeInfoEq, badCast := inner.consts.badCast } }
 
 /-- `outer` with what the constant evaluation of `inner` knows of its variables (`consts`, `potential`,
 `unread`, `cxVars`), where the declarations of a class or of its static data members, at namespace scope,
@@ -2349,6 +2362,17 @@ def targetInits (inits : List (List Nat × TExpr)) : List (List Nat × TExpr) :=
 after its members, in the order of its layout's `vbases` (`Layouts.canon`). -/
 def ClassInfo.vbasePath (ci : ClassInfo) (v : ClassId) : List Nat :=
   [ci.members.length + (ci.layout.vbases.idxOf? v).getD 0]
+
+/-- [expr.dynamic.cast]/9: the table of the polymorphic class `ci`: its base class subobjects, each once, with its
+class, its canonical path in a most derived object (through the index of a virtual base class after the members,
+`ClassInfo.vbasePath`) and whether it is a public base class subobject, by the path that gives most access
+([class.paths]/1, `View.subAccess`; MODEL.md 14 [I]). The one function `Elab.finish` writes `Program.dynClasses` with,
+which the machine reads, and the class's closing brace `Consts.dyn` with, which constant evaluation reads (S50). -/
+def Env.dynClassOf (env : Env) (ci : ClassInfo) : DynCast.DynClass :=
+  let view := env.view
+  { cls := ci.id, subs := ((view.closure ci.id).drop 1).flatMap fun b => (view.subs ci.id b).map fun sb =>
+      { sub := sb, cls := b, pub := view.subAccess ci.id sb == some .pub,
+        path := (match sb.virt with | some w => ci.vbasePath w | none => []) ++ sb.path } }
 
 /-- The initialization at the subobject's own path of a base class subobject of a class with a virtual
 base class runs as one of a base class subobject (`TExpr.asBase`). -/
@@ -4214,6 +4238,198 @@ def scalarWrite (p : List Nat) (i : Option Int) (q : Option CPtr) (m : Option (O
   | none, none, some v => some [(p, .memPtr v)]
   | none, none, none => none
 
+/-- Why the initialization of a constexpr variable that the subset's constant evaluation does not find constant
+is not a constant expression ([dcl.constexpr]/6, [expr.const.init]/4): a rule of [expr.const.core]/2 the
+evaluation meets, the representability of [expr.const.init]/3, or `unknown` where the subset cannot decide
+(MODEL.md 9.2), which is not in the reference yet, never ill-formed. -/
+inductive NotConstant where
+  /-- [expr.const.core]/2: "an invocation of a non-constexpr function" (no function the program declares is
+  constexpr in the subset). -/
+  | call
+  /-- "an lvalue-to-rvalue conversion unless it is applied to ... a non-volatile glvalue that refers to an
+  object that is usable in constant expressions": a variable that is not ([expr.const.init]/7). -/
+  | read
+  /-- "a construction of an exception object, unless the exception object ... [is] destroyed within the
+  evaluation of E", and "a throw-expression with no operand, unless there is a currently handled exception
+  whose exception object was constructed within the evaluation of E". -/
+  | exception
+  /-- "a modification of an object ... unless it is applied to a non-volatile lvalue of literal type that
+  refers to a non-volatile object whose lifetime began within the evaluation of E". -/
+  | modification
+  /-- "an operation that would have undefined or erroneous behavior", and an arithmetic expression whose
+  operands are finite and whose result is not. -/
+  | undefined
+  /-- [expr.const.init]/4, /3: a variable with static storage duration is constexpr-representable at the
+  nearest point of namespace scope after it, where an object with automatic storage duration is not
+  constexpr-referenceable (/2). -/
+  | automatic
+  /-- "an lvalue-to-rvalue conversion that is applied to a glvalue that refers to a non-active member of a union
+  or a subobject thereof". -/
+  | inactive
+  /-- "a three-way comparison, relational, or equality operator where the result is unspecified" ([expr.eq]/4.1,
+  /5, [expr.rel]/5). -/
+  | unspecified
+  /-- [expr.const.core]/9: a reference that is not usable in constant expressions is treated as binding to an
+  unspecified object; reading it, or a comparison or a result that depends on its address, is not constant
+  ([expr.const.const]/5's note: a glvalue core constant expression that refers to or points to an unspecified
+  object is not a constant expression). -/
+  | unknownRef
+  /-- The lvalue-to-rvalue conversion of a glvalue referring to a temporary a reference extends that is not
+  potentially usable in constant expressions: not of a const-qualified type ([expr.const.init]/8, S43). -/
+  | readTemp
+  /-- "an operation that would have undefined ... behavior": a pointer converted to a pointer to a base class that does
+  not point to an object of the derived class, a pointer past the end of an object among them ([conv.ptr]/3 defines
+  the result for a pointer to an object only, [defns.undefined]; S46). -/
+  | upcast
+  /-- The same for a static_cast of a pointer or an lvalue of a base class to a pointer or reference to a derived class
+  that does not point to or designate a base class subobject of an object of the derived class ([expr.static.cast]/10,
+  /2; S46). -/
+  | downcast
+  /-- [I] (S48) The result of a constant initializer, a pointer, points into a temporary object created within the
+  evaluation, whose lifetime ended at the end of the full-expression ([class.temporary]/4): whether that pointer value
+  is invalid ([basic.compound]/3, [expr.const.const]/4) or points to an object that is not constexpr-referenceable
+  ([expr.const.init]/2, /3) depends on the temporary's storage duration, which the draft does not specify
+  ([basic.stc.general]/2; CWG1634). Not in the reference yet, as `unknown`. -/
+  | tempResult
+  /-- [I] (S49) A temporary object created within the evaluation holds a pointer into another such temporary, which
+  constant evaluation does not represent (`CScalar`): not in the reference yet, as `unknown`. -/
+  | tempPtr
+  /-- [expr.const.core]/2: "a dynamic_cast or typeid expression on a glvalue that refers to an object whose dynamic type
+  is constexpr-unknown": the glvalue is designated by an id-expression naming a variable not usable in constant
+  expressions (with member, base class and constant subscript steps, `constPathVar`), whose dynamic type /9 makes
+  constexpr-unknown (S50; /9's example accepts `typeid(dc)`, catalogue `typeid-constexpr-unknown-variable`). -/
+  | dynUnknown
+  /-- [I] (S50) A `dynamic_cast` or polymorphic `typeid` whose result depends on the dynamic type of an object not usable
+  in constant expressions that the operand does not designate by such an id-expression: a pointer operand (`&d`, /2's
+  bullet says "on a glvalue"; catalogue `constexpr-dynamic-cast-pointer-static-object`), or an object reached through a
+  pointer value or a reference usable in constant expressions, which /9 does not name: read as constexpr-unknown too
+  (candidate Core issue; MODEL.md 9.2). Not in the reference yet, as `unknown`. -/
+  | dynUnknownVia
+  /-- [expr.dynamic.cast]/10: a failed cast to a reference type throws an exception of a type that would match a handler
+  of type `std::bad_cast`: "a construction of an exception object, unless the exception object ... [is] destroyed
+  within the evaluation of E" ([expr.const.core]/2), there being no handler within a constant evaluation of the
+  subset (S50). -/
+  | badCast
+  /-- The same where no definition of `std::bad_cast` is reachable (the implementation's `<typeinfo>` not included
+  before it): "a dynamic_cast ... expression ... that would throw an exception where no definition of the exception
+  type is reachable" ([expr.const.core]/2; S50). -/
+  | badCastUnreachable
+  /-- [expr.typeid]/3: `typeid(*p)` of the null pointer value throws an exception of a type that would match a handler
+  of type `std::bad_typeid`, constructing an exception object the evaluation does not destroy ([expr.const.core]/2); a
+  definition of `std::bad_typeid` is reachable, the `<typeinfo>` [expr.typeid]/8 requires defining it (S50). -/
+  | badTypeid
+  | unknown
+  deriving DecidableEq, Repr
+
+/-- The object whose dynamic type a `dynamic_cast` or polymorphic `typeid` reads, as constant evaluation finds it (S50):
+the type of the root's object, the path of the most derived object containing the subobject the operand points to
+(`Layouts.latticeRoot`, as the machine's record holds it, [intro.object]/6), the canonical path of that subobject in it,
+and the class of the most derived object, which is its dynamic type. -/
+structure DynObj where
+  rt : Ty
+  md : List Nat
+  sub : List Nat
+  cls : ClassId
+  deriving Repr
+
+/-- [I] (MODEL.md 9.2, S50) Whether constant evaluation knows the dynamic type of the objects of a root: a temporary
+created within the evaluation ([expr.const.core]/2), and an object usable in constant expressions whose values constant
+evaluation represents (`Consts.vals`: a constexpr variable, a temporary of a const-qualified type a reference usable in
+constant expressions extends, [expr.const.init]/8), and their subobjects. No object is under construction or destruction
+within a constant evaluation of the subset, which has no constexpr constructor or destructor that is user-provided, so
+the class of such a most derived object ([intro.object]/6) is its dynamic type ([defns.dynamic.type]): a variable is
+in `Consts.vals` only after its initialization, so one used in its own initializer is not known. Every other object's
+dynamic type is constexpr-unknown ([expr.const.core]/9), however designated: a variable not usable in constant
+expressions, the object a reference not usable in constant expressions binds (which constant evaluation never
+designates), a temporary that is not usable, a `type_info` object (whose dynamic type is implementation-defined,
+[expr.typeid]/1), a string literal object. -/
+def Consts.dynKnown (consts : Consts) : CRoot → Bool
+  | .obj o _ => (consts.vals.lookup o).isSome && !consts.unusable.contains o
+  | .temp .. => true
+  | _ => false
+
+/-- The table of a polymorphic class, of those complete so far (`Consts.dyn`). -/
+def Consts.dynTable (consts : Consts) (c : ClassId) : Option DynCast.DynClass := consts.dyn.find? (·.cls == c)
+
+/-- The object a constant pointer to an object of the polymorphic class `cls` points to, for its dynamic type (`DynObj`):
+undefined if it points to no object ([expr.unary.op]/1: the null pointer value, past the end) or to one whose type is
+not `cls` ([expr.dynamic.cast]/7, [expr.typeid]/4: the machine's `otherType`); `dynUnknownVia` if constant evaluation
+does not know its dynamic type (`Consts.dynKnown`; `whyNot` tells the operands /2's bullet names, `NotConstant.dynUnknown`);
+`unknown` where it does not know its root's type. Every object constant evaluation designates is within its lifetime
+([expr.const.core]/9, /2), as /7 requires (S50). -/
+def Consts.dynObj (consts : Consts) (L : Layouts) (cls : ClassId) (p : CPtr) : Except NotConstant DynObj :=
+  match p.target with
+  | none => .error .undefined
+  | some loc =>
+    if !consts.dynKnown loc.root then .error .dynUnknownVia
+    else match consts.rootTy loc.root with
+    | none => .error .unknown
+    | some rt =>
+      if L.typeAt rt loc.path != .classT cls then .error .undefined
+      else
+        let md := L.latticeRoot rt loc.path
+        match L.typeAt rt md with
+        | .classT m => .ok { rt := rt, md := md, sub := loc.path.drop md.length, cls := m }
+        | _ => .error .unknown
+
+/-- [expr.dynamic.cast]/6 to /10 on a constant pointer value to an object of the polymorphic class `cls`, cast to a pointer
+to class `c` (`some c`) or to cv void (`none`), as the machine's `dynCastPtr` casts it: the null pointer value to the null
+pointer value (/6); a pointer to the most derived object for `void` (/8); else the run-time check `DynCast.cast` on the
+table of the most derived object's class (/9), the result formed through the most derived object (`Layouts.canon`), or the
+null pointer value when it fails (/10). The reasons of `Consts.dynObj` otherwise (S50). -/
+def Consts.dynCastPtr (consts : Consts) (L : Layouts) (cls : ClassId) (tgt : Option ClassId) (p : CPtr) :
+    Except NotConstant CPtr :=
+  match p with
+  | .null => .ok .null
+  | p => do
+    let d ← consts.dynObj L cls p
+    let root := (p.target.map (·.root)).getD (.obj (.var ⟨0⟩) false)
+    let ptrAt (path : List Nat) : Except NotConstant CPtr :=
+      match consts.ptrTo L { root := root, path := path } with
+      | some q => .ok q
+      | none => .error .unknown
+    match tgt with
+    | none => ptrAt d.md
+    | some c =>
+      match consts.dynTable d.cls with
+      | none => .error .unknown
+      | some m => match DynCast.cast consts.dynTable m d.sub c with
+        | some rp => ptrAt (L.canon d.rt (d.md ++ rp))
+        | none => .ok .null
+
+/-- [expr.dynamic.cast]/10 for a glvalue operand at the constant address `p`, cast to an lvalue reference to class `c`: the
+address of the result of `Consts.dynCastPtr`'s check; its failure throws an exception of a type that would match a
+handler of type `std::bad_cast`, not a core constant expression ([expr.const.core]/2: `badCast`, or `badCastUnreachable`
+where no definition of `std::bad_cast` is reachable, `Consts.badCast`); a glvalue's address is never the null pointer
+value ([expr.unary.op]/1: undefined, as the machine's `dynCastRef` says) (S50). -/
+def Consts.dynCastRefPtr (consts : Consts) (L : Layouts) (cls c : ClassId) (p : CPtr) : Except NotConstant CPtr :=
+  match p with
+  | .null => .error .undefined
+  | p => do
+    match ← consts.dynCastPtr L cls (some c) p with
+    | .null => .error (if consts.badCast then .badCast else .badCastUnreachable)
+    | q => .ok q
+
+/-- [expr.typeid]/4 on the constant pointer `p` to a glvalue of the polymorphic class `cls` (with `star`, the operand is
+`*p`): a pointer to the `type_info` object of the class of the most derived object (`CRoot.typeInfo`, the object the
+machine's `typeInfoLoc` gives, `Program.typeInfos` having one for every polymorphic class when a polymorphic `typeid`
+exists); /3: the null pointer value as the operand of `*` throws (`badTypeid`); otherwise the null pointer value is an
+indirection through it, undefined ([expr.unary.op]/1). The reasons of `Consts.dynObj` otherwise (S50). -/
+def Consts.typeidPtr (consts : Consts) (L : Layouts) (cls : ClassId) (star : Bool) (p : CPtr) : Except NotConstant CPtr :=
+  match p with
+  | .null => .error (if star then .badTypeid else .undefined)
+  | p => do
+    let d ← consts.dynObj L cls p
+    pure (.elem { root := .typeInfo (.classT d.cls) } 0 1 true)
+
+/-- [type.info]: `operator==` of the implementation's `std::type_info` (`Consts.typeInfoEq`) on two constant glvalues that
+designate `type_info` objects: whether they describe the same type, by the types (`typeidTy` normalized them), never by
+the objects' addresses (one object per type is a policy entry of component 12, not the draft's); none otherwise (S50). -/
+def typeInfoSame (x y : CLoc) : Option Bool :=
+  match x.root, x.path, y.root, y.path with
+  | .typeInfo u, [], .typeInfo v, [] => some (u == v)
+  | _, _, _, _ => none
+
 mutual
 /-- The value of an integral or floating-point constant expression, if it is one ([expr.const.core]): no
 variable other than one usable in constant expressions whose value constant evaluation represents, and no
@@ -4308,6 +4524,14 @@ def constEval (t : Target) (L : Layouts) (consts : Consts) : TExpr → Option In
     let y ← constPtr t L consts b
     let r ← ptrCmpResult op (cmpPtr t L consts x y)
     pure (if r then 1 else 0)
+  -- [type.info]: the implementation's `type_info::operator==`, constexpr, in operator notation (`!=` is `!(x == y)`,
+  -- [over.match.oper]/10); its argument a reference, the address of the glvalue (S50)
+  | .opCall _ (.mcall _ f o [a] _ _ _) _ =>
+    if consts.typeInfoEq != some f then none else do
+    let x ← constPath t L consts o
+    let y ← (← constPtr t L consts a).target
+    let r ← typeInfoSame x y
+    pure (if r then 1 else 0)
   | _ => none
 /-- The value of a constant expression of pointer type ([basic.compound]/3): the null pointer value, the address of
 an object a constant glvalue designates, the array-to-pointer conversion of one, a pointer read from an object
@@ -4336,6 +4560,10 @@ def constPtr (t : Target) (L : Layouts) (consts : Consts) : TExpr → Option CPt
   -- [conv.ptr]/3, [expr.static.cast]/10, /2 (S46)
   | .upcast cls n p => do consts.upcast L cls n (← constPtr t L consts p)
   | .downcast cls n p | .downcastRef cls n p => do consts.downcast L cls n (← constPtr t L consts p)
+  -- [expr.dynamic.cast]/6 to /10, [expr.typeid]/3, /4, where the dynamic type is known (S50)
+  | .dynCast cls tgt p => do (consts.dynCastPtr L cls tgt (← constPtr t L consts p)).toOption
+  | .dynCastRef cls c p => do (consts.dynCastRefPtr L cls c (← constPtr t L consts p)).toOption
+  | .typeidDyn cls star p => do (consts.typeidPtr L cls star (← constPtr t L consts p)).toOption
   | .comma (.var ..) b => constPtr t L consts b
   | .comma a b =>
     if (constEval t L consts a).isSome || (constPtr t L consts a).isSome || (constMemPtr t L consts a).isSome ||
@@ -4584,64 +4812,6 @@ def constInit (t : Target) (L : Layouts) (consts : Consts) : Nat → TExpr → B
           | _ => true)
         | _ => false)
 
-/-- Why the initialization of a constexpr variable that the subset's constant evaluation does not find constant
-is not a constant expression ([dcl.constexpr]/6, [expr.const.init]/4): a rule of [expr.const.core]/2 the
-evaluation meets, the representability of [expr.const.init]/3, or `unknown` where the subset cannot decide
-(MODEL.md 9.2), which is not in the reference yet, never ill-formed. -/
-inductive NotConstant where
-  /-- [expr.const.core]/2: "an invocation of a non-constexpr function" (no function the program declares is
-  constexpr in the subset). -/
-  | call
-  /-- "an lvalue-to-rvalue conversion unless it is applied to ... a non-volatile glvalue that refers to an
-  object that is usable in constant expressions": a variable that is not ([expr.const.init]/7). -/
-  | read
-  /-- "a construction of an exception object, unless the exception object ... [is] destroyed within the
-  evaluation of E", and "a throw-expression with no operand, unless there is a currently handled exception
-  whose exception object was constructed within the evaluation of E". -/
-  | exception
-  /-- "a modification of an object ... unless it is applied to a non-volatile lvalue of literal type that
-  refers to a non-volatile object whose lifetime began within the evaluation of E". -/
-  | modification
-  /-- "an operation that would have undefined or erroneous behavior", and an arithmetic expression whose
-  operands are finite and whose result is not. -/
-  | undefined
-  /-- [expr.const.init]/4, /3: a variable with static storage duration is constexpr-representable at the
-  nearest point of namespace scope after it, where an object with automatic storage duration is not
-  constexpr-referenceable (/2). -/
-  | automatic
-  /-- "an lvalue-to-rvalue conversion that is applied to a glvalue that refers to a non-active member of a union
-  or a subobject thereof". -/
-  | inactive
-  /-- "a three-way comparison, relational, or equality operator where the result is unspecified" ([expr.eq]/4.1,
-  /5, [expr.rel]/5). -/
-  | unspecified
-  /-- [expr.const.core]/9: a reference that is not usable in constant expressions is treated as binding to an
-  unspecified object; reading it, or a comparison or a result that depends on its address, is not constant
-  ([expr.const.const]/5's note: a glvalue core constant expression that refers to or points to an unspecified
-  object is not a constant expression). -/
-  | unknownRef
-  /-- The lvalue-to-rvalue conversion of a glvalue referring to a temporary a reference extends that is not
-  potentially usable in constant expressions: not of a const-qualified type ([expr.const.init]/8, S43). -/
-  | readTemp
-  /-- "an operation that would have undefined ... behavior": a pointer converted to a pointer to a base class that does
-  not point to an object of the derived class, a pointer past the end of an object among them ([conv.ptr]/3 defines
-  the result for a pointer to an object only, [defns.undefined]; S46). -/
-  | upcast
-  /-- The same for a static_cast of a pointer or an lvalue of a base class to a pointer or reference to a derived class
-  that does not point to or designate a base class subobject of an object of the derived class ([expr.static.cast]/10,
-  /2; S46). -/
-  | downcast
-  /-- [I] (S48) The result of a constant initializer, a pointer, points into a temporary object created within the
-  evaluation, whose lifetime ended at the end of the full-expression ([class.temporary]/4): whether that pointer value
-  is invalid ([basic.compound]/3, [expr.const.const]/4) or points to an object that is not constexpr-referenceable
-  ([expr.const.init]/2, /3) depends on the temporary's storage duration, which the draft does not specify
-  ([basic.stc.general]/2; CWG1634). Not in the reference yet, as `unknown`. -/
-  | tempResult
-  /-- [I] (S49) A temporary object created within the evaluation holds a pointer into another such temporary, which
-  constant evaluation does not represent (`CScalar`): not in the reference yet, as `unknown`. -/
-  | tempPtr
-  | unknown
-  deriving DecidableEq, Repr
 
 /-- The rule a `NotConstant` names, for the message. -/
 def NotConstant.message : NotConstant → String
@@ -4659,11 +4829,16 @@ def NotConstant.message : NotConstant → String
   | .downcast => "it casts a pointer or an lvalue of a base class that does not point to or designate a base class subobject of an object of the derived class to the derived class, which has undefined behavior ([expr.const.core]/2, [expr.static.cast]/10, /2)"
   | .tempResult => "its result points into a temporary object whose lifetime ended at the end of the full-expression, and the draft does not specify that temporary's storage duration (CWG1634)"
   | .tempPtr => "a temporary object created within it holds a pointer into another such temporary, which the subset's constant evaluation does not represent (MODEL.md 9.2)"
+  | .dynUnknown => "it applies a dynamic_cast or typeid to a glvalue that refers to an object whose dynamic type is constexpr-unknown, a variable that is not usable in constant expressions ([expr.const.core]/2, /9)"
+  | .dynUnknownVia => "a dynamic_cast or typeid it evaluates depends on the dynamic type of an object that is not usable in constant expressions, which the subset reads as constexpr-unknown ([expr.const.core]/2, /9; MODEL.md 9.2 [I])"
+  | .badCast => "a dynamic_cast to a reference type it evaluates fails and throws an exception of a type that would match a handler of type std::bad_cast, constructing an exception object its evaluation does not destroy ([expr.const.core]/2, [expr.dynamic.cast]/10)"
+  | .badCastUnreachable => "a dynamic_cast to a reference type it evaluates fails and would throw an exception of type std::bad_cast, where no definition of the exception type is reachable ([expr.const.core]/2, [expr.dynamic.cast]/10)"
+  | .badTypeid => "a typeid it evaluates applies to the null pointer value as the operand of '*' and throws an exception of a type that would match a handler of type std::bad_typeid, constructing an exception object its evaluation does not destroy ([expr.const.core]/2, [expr.typeid]/3)"
   | .unknown => "the subset cannot decide"
 
 /-- Whether a verdict leaves the constant evaluation not in the reference yet rather than the program ill-formed. -/
 def NotConstant.stops : NotConstant → Bool
-  | .unknown | .tempResult | .tempPtr => true
+  | .unknown | .tempResult | .tempPtr | .dynUnknownVia => true
   | _ => false
 
 /-- Why `constCell` finds no value at a path of a constant object: an index out of the bounds of its array,
@@ -4706,6 +4881,14 @@ def whyNot (t : Target) (L : Layouts) (consts : Consts) (notUsable : VarId → B
       match consts.types.lookup (.var id) with
       | some (.ref ..) => .unknownRef
       | _ => .read
+    -- [expr.const.core]/2, /9: the glvalue operand `&x` of a dynamic_cast or typeid is designated by an id-expression
+    -- naming a variable not usable in constant expressions, whose dynamic type is constexpr-unknown (S50)
+    let direct (p : TExpr) (r : NotConstant) : NotConstant :=
+      match r, p with
+      | .dynUnknownVia, .addr x => match constPathVar t L consts x with
+        | some (id, _) => if notUsable id then .dynUnknown else r
+        | none => r
+      | _, _ => r
     -- why the scalar a constant glvalue designates has no value constant evaluation represents
     let readWhy (loc : CLoc) : NotConstant :=
       match loc.root with
@@ -4758,6 +4941,21 @@ def whyNot (t : Target) (L : Layouts) (consts : Consts) (notUsable : VarId → B
     | .downcast _ _ p | .downcastRef _ _ p => first [p] (match constPtr t L consts p with
       | some (.elem a _ _ _) => if (consts.rootTy a.root).isSome then .downcast else .unknown
       | _ => .unknown)
+    -- [expr.dynamic.cast]/6 to /10, [expr.typeid]/3, /4: the operand first, then the dynamic type (S50)
+    | .dynCast cls tgt p => first [p] (match constPtr t L consts p with
+      | some q => match consts.dynCastPtr L cls tgt q with | .error r => r | .ok _ => .unknown
+      | none => .unknown)
+    | .dynCastRef cls c p => first [p] (match constPtr t L consts p with
+      | some q => match consts.dynCastRefPtr L cls c q with | .error r => direct p r | .ok _ => .unknown
+      | none => .unknown)
+    | .typeidDyn cls star p => first [p] (match constPtr t L consts p with
+      | some q => match consts.typeidPtr L cls star q with | .error r => if star then r else direct p r | .ok _ => .unknown
+      | none => .unknown)
+    -- [type.info]: `type_info::operator==`, its operands first (S50)
+    | .opCall _ (.mcall _ f o [a] _ _ _) _ =>
+      if consts.typeInfoEq != some f then .unknown
+      else if (constPath t L consts o).isNone then whyNotL t L consts notUsable userFn fuel o
+      else first [a] .unknown
     | .logAnd a b | .logOr a b => first [a] (whyNot t L consts notUsable userFn fuel b)
     | .cond false c a b =>
       match constEval t L consts c with
@@ -4841,9 +5039,15 @@ where the draft could find one through the implementation's library or a constex
 represent (`Env.constImpl`), or where the expression has a temporary of class type created within it and `whyNot`
 finds no rule that makes it not constant (S48: before, such an expression was called ill-formed); otherwise nothing,
 and the caller's rule makes the program ill-formed. -/
-def Env.constStop (env : Env) (e : TExpr) : Except Err Unit := do
+def Env.constStop (env : Env) (e : TExpr) (required : Bool := true) : Except Err Unit := do
   env.constImpl e
   let t := env.target
+  -- [I] where a constant expression is required (not a variable's initialization, `Env.classify`, which is dynamic
+  -- then): a dynamic_cast or typeid on an object the subset reads as of a constexpr-unknown dynamic type
+  -- (`NotConstant.dynUnknownVia`, S50)
+  if required && (constEval t env.layouts env.consts e).isNone && (constPtr t env.layouts env.consts e).isNone &&
+      whyNot t env.layouts env.consts env.notUsable env.userFn 1000 e == .dynUnknownVia then
+    return ← err env s!"the constant evaluation of the expression is not in the reference yet: {NotConstant.dynUnknownVia.message}"
   if !e.classTemps 100000 || (constEval t env.layouts env.consts e).isSome then pure ()
   -- a pointer into a temporary created within the evaluation, whose lifetime ended ([I], `NotConstant.tempResult`)
   else if (constPtr t env.layouts env.consts e).any (fun p => match p with | .elem a .. => a.root.isTemp | .null => false) then
@@ -6791,7 +6995,15 @@ def constInitCx (t : Target) (L : Layouts) (consts : Consts) (auto : Bool) : Nat
         | .member _ _ a => autoAddr fuel a
         | .deref (.index _ _ (.decay a) i) => autoAddr fuel a && (constEval t L consts i).isSome
         | _ => false
-    constInit t L consts (fuel + 1) e || match e with
+    constInit t L consts (fuel + 1) e ||
+    -- for automatic storage duration, every pointer value constant evaluation finds that does not point into a temporary
+    -- created within the evaluation: the objects it can point to are constexpr-referenceable from the point after the
+    -- declaration ([expr.const.init]/2, /3), within the one function; pointer arithmetic and conversions to base and
+    -- derived classes and dynamic_cast among them (S50; before, only `&x` forms, so `constexpr const int* p = a + 1;` and
+    -- `constexpr const B* p = &d;` for automatic `a` and `d` were called ill-formed, bugs of S41 and S46)
+    (auto && (constPtr t L consts e).any fun p => match p with
+      | .elem a .. => !a.root.isTemp
+      | .null => true) || match e with
       | .addr x | .decay x => auto && autoAddr fuel x
       | .build _ inits => inits.all (constInitCx t L consts auto fuel ·.2)
       | .inThis _ x => constInitCx t L consts auto fuel x
@@ -6967,7 +7179,7 @@ def Env.potentialRef (env : Env) (id : VarId) (ty : Ty) (static : Bool) (inits :
   let all := extendedInits env.target env.layouts env.consts inits ++ inits
   match constexprVerdict env.target env.layouts env.consts env.notUsable env.userFn static all with
   | none => { env with potential := (id, true) :: env.potential }.storeConst id ty inits
-  | some .unknown | some .tempResult | some .tempPtr => { env with potential := (id, true) :: env.potential, unread := id :: env.unread }
+  | some .unknown | some .tempResult | some .tempPtr | some .dynUnknownVia => { env with potential := (id, true) :: env.potential, unread := id :: env.unread }
   | some _ => { env with potential := (id, false) :: env.potential }
 
 /-- [dcl.pre]/13: the verdict on the condition `e` of a static_assert-declaration, contextually converted to `bool`
@@ -6997,7 +7209,7 @@ def Env.staticAssert (env : Env) (a : StaticAssert) : Except Err Unit := do
   | .error .unknown => do
     env.constImpl b
     err env "the constant evaluation of the condition of a static_assert-declaration is not in the reference yet"
-  | .error r@(.tempPtr) => err env s!"the constant evaluation of the condition of a static_assert-declaration is not in the reference yet: {r.message}"
+  | .error r@(.tempPtr) | .error r@(.dynUnknownVia) => err env s!"the constant evaluation of the condition of a static_assert-declaration is not in the reference yet: {r.message}"
   | .error r => err env s!"the condition of the static_assert-declaration is not a constant expression: {r.message} ([dcl.pre]/13)"
 
 /-- A declared variable, of key `key`: its variable, completed type, whether it is zeroed first, and the
@@ -7238,6 +7450,8 @@ def Env.litOfVal (env : Env) (t : Ty) (v : CVal) : Option TExpr :=
   | .memPtr none => some (.memPtr none)
   | .memPtr (some m) => if m.up.isEmpty && m.down.isEmpty then some (.memPtr (some m)) else none
   | .ptr .null => some .nullPtr
+  -- the address of a `type_info` object, as a polymorphic `typeid`'s constant evaluation gives it (S50)
+  | .ptr (.elem { root := .typeInfo ty, path := [] } 0 1 true) => some (.addr (.typeInfo ty))
   | .ptr (.elem a i _ single) => do
     let rt ← env.consts.rootTy a.root
     let (o, g) ← (match a.root with | .obj o g => some (o, g) | _ => none)
@@ -7277,7 +7491,7 @@ def Env.classify (env : Env) (g : TGlobal) : Except Err TGlobal := do
       | none => err env "a constant initialization of a variable with static storage duration that reads an object with automatic storage duration whose value the subset's constant evaluation does not represent is not in the reference yet"
     else pure g
   if !g.constant then
-    for (_, e) in g.inits do env.constStop e
+    for (_, e) in g.inits do env.constStop e false
   pure g
 
 /-- [class.union.anon]/1: the anonymous union variable `d` declares, its members named as variables, bound
@@ -8364,6 +8578,13 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
   -- [expr.const.core]/2, [class.dtor]/9, /13: whether destroying an object of the class invokes a non-constexpr
   -- function (`Consts.userDtors`, S48)
   let env := if env.dtorInvokesUser info then { env with consts := { env.consts with userDtors := info.id :: env.consts.userDtors } } else env
+  -- [expr.dynamic.cast]/9: the table of a polymorphic class, for the constant evaluation of `dynamic_cast` (`Consts.dyn`,
+  -- `Env.dynClassOf`); the implementation's `type_info::operator==` ([type.info]) and `std::bad_cast` ([expr.const.core]/2)
+  -- (S50)
+  let env := if info.virtuals.isEmpty then env else { env with consts := { env.consts with dyn := env.dynClassOf info :: env.consts.dyn } }
+  let env := if env.stdImplClass "type_info" != some info.id then env else
+    { env with consts := { env.consts with typeInfoEq := (info.methods.find? (·.name == "operator==")).map (·.fn) } }
+  let env := if env.stdImplClass "bad_cast" != some info.id then env else { env with consts := { env.consts with badCast := true } }
   if !env.boundAre (classEntities info d fun u => ((env.cls? u).map (·.members)).getD []) then
     return ← err env "internal: a member's entity differs from what the complete class says of it"
   -- the records of its member functions, bound at their points of declaration, are what the complete
@@ -10135,11 +10356,9 @@ def finish (env : Env) (prog : Program) : Except Err Program := do
         -- class, its canonical path in a most derived object (through the index of a virtual base class
         -- after the members, `ClassInfo.vbasePath`) and whether it is a public base class subobject, by
         -- the path that gives most access ([class.paths]/1, `View.subAccess`; MODEL.md 14 [I])
+        -- (`Env.dynClassOf`, which `Consts.dyn` also has at each class's closing brace)
         let view := env.view
-        let dynClasses := (env.classes.filter (!·.virtuals.isEmpty)).map fun ci =>
-          ({ cls := ci.id, subs := ((view.closure ci.id).drop 1).flatMap fun b => (view.subs ci.id b).map fun sb =>
-              { sub := sb, cls := b, pub := view.subAccess ci.id sb == some .pub,
-                path := (match sb.virt with | some w => ci.vbasePath w | none => []) ++ sb.path } } : DynCast.DynClass)
+        let dynClasses := (env.classes.filter (!·.virtuals.isEmpty)).map env.dynClassOf
         -- [except.handle]/3: each class thrown, as an object or through a pointer, with its unambiguous
         -- public base classes: of each a single subobject ([class.member.lookup]/10), public by the path
         -- that gives most access ([class.paths]/1, `View.subAccess`), with a path of base-specifiers to it

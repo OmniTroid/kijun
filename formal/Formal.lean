@@ -34,3 +34,4 @@ import Formal.FoldVirtual
 import Formal.ConstMono
 import Formal.ClassTemp
 import Formal.BitConst
+import Formal.DynConst
