@@ -610,7 +610,7 @@ def catalogue : List Entry := [
     switch := none
     clang := .lacks probed, gcc := .has probed, msvc := .unknown },
   { id := "constexpr-virtual-base", kind := .missing, rules := ["[class.default.ctor]/4", "[expr.const.init]", "[basic.start.static]/2", "[basic.types.general]/9", "[dcl.constexpr]/6"]
-    standard := "The implicitly-defined default constructor is constexpr, of a class with a virtual base class too, so a variable with static storage duration of such a class initialized by it is constant-initialized, before any dynamic initialization (probe 1); and such a class is a literal type, so `constexpr D d{};` is well-formed (probe 2, since S40)."
+    standard := "The implicitly-defined default constructor is constexpr, of a class with a virtual base class too, so a variable with static storage duration of such a class initialized by it is constant-initialized, before any dynamic initialization (probe 1); and such a class is a literal type, so `constexpr D d{};` is well-formed (probe 2, since S40); dynamic_cast from a pointer to the virtual base class subobject of such a constexpr object, in constant expressions (probe 3, S50), and [expr.dynamic.cast]/10's example as constant expressions (probe 4, S50)."
     behavior := "Clang initializes the variable dynamically, in the order of the definitions, so an earlier dynamic initializer sees it zero-initialized, and rejects the constexpr variable, calling the type not literal."
     switch := none
     clang := .has probed, gcc := .lacks probed, msvc := .unknown },
@@ -990,7 +990,7 @@ def catalogue : List Entry := [
     switch := none
     clang := .has probed, gcc := .has probed, msvc := .unknown },
   { id := "constexpr-automatic-reference", kind := .missing, rules := ["[expr.const.init]/2", "[expr.const.init]/3", "[expr.const.init]/4", "[dcl.constexpr]/6"]
-    standard := "An object with automatic storage duration is constexpr-referenceable from a point in the same function (the smallest enclosing scopes that are not block scopes are one function parameter scope), so a constexpr variable at block scope with automatic storage duration may hold its address or refer to it: `constexpr int& ar = x;` ([dcl.constexpr]/6's example, probe 1), `constexpr int* p = &x;` (probe 2), a constexpr reference bound to a temporary whose lifetime is extended to it (probe 3), and a constexpr aggregate whose reference member binds such a temporary (probe 4, S44) are well-formed (P2686R5)."
+    standard := "An object with automatic storage duration is constexpr-referenceable from a point in the same function (the smallest enclosing scopes that are not block scopes are one function parameter scope), so a constexpr variable at block scope with automatic storage duration may hold its address or refer to it: `constexpr int& ar = x;` ([dcl.constexpr]/6's example, probe 1), `constexpr int* p = &x;` (probe 2), a constexpr reference bound to a temporary whose lifetime is extended to it (probe 3), and a constexpr aggregate whose reference member binds such a temporary (probe 4, S44) are well-formed (P2686R5); so are constexpr pointers to such an object's base class subobject (probe 5), by pointer arithmetic (probe 6) and by dynamic_cast (probe 7), which the subset called ill-formed before S50."
     behavior := "Clang and GCC reject them: the initializer is not a constant expression."
     switch := none
     clang := .has probed, gcc := .has probed, msvc := .unknown },
@@ -1134,9 +1134,29 @@ def catalogue : List Entry := [
     behavior := "GCC 16 accepts both constexpr variables; Clang rejects them."
     switch := none
     clang := .lacks probed, gcc := .has probed, msvc := .unknown },
-  { id := "constexpr-dynamic-cast-pointer-static-object", kind := .missing, rules := ["[expr.dynamic.cast]/8", "[expr.const.core]/2", "[expr.const.core]/9"]
-    standard := "[expr.const.core]/2 excludes a dynamic_cast \"on a glvalue that refers to an object whose dynamic type is constexpr-unknown\"; `dynamic_cast<void*>(&d)` for a static object `d` has a prvalue operand, and no other bullet applies, so a constexpr variable it initializes is well-formed by the letter (candidate Core issue: /9 makes the dynamic type of `d`, not usable in constant expressions, constexpr-unknown, and the bullet may be meant for pointer operands too; its example accepts `typeid(dc)`). The subset does not evaluate dynamic_cast in constant expressions (S46)."
-    behavior := "Clang 21 rejects the constexpr variable; GCC accepts it."
+  { id := "constexpr-dynamic-cast-pointer-static-object", kind := .extension, rules := ["[expr.dynamic.cast]/8", "[expr.const.core]/2", "[expr.const.core]/9"]
+    standard := "[I] (MODEL.md 9.2, S50) /9 makes the dynamic type of a static object `d` not usable in constant expressions constexpr-unknown, and the subset reads /2's bullet on \"a dynamic_cast ... on a glvalue that refers to an object whose dynamic type is constexpr-unknown\" as covering a pointer operand too, so `dynamic_cast<void*>(&d)` is not a core constant expression and the constexpr variable it initializes is ill-formed (candidate Core issue: the bullet says \"on a glvalue\", and no other bullet applies to `&d`); the reference stops on it."
+    behavior := "GCC 16 accepts the constexpr variable; Clang rejects it."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "dynamic-cast-pointer-static-object-order", kind := .nonconforming, rules := ["[expr.dynamic.cast]/8", "[expr.const.core]/2", "[expr.const.core]/9", "[basic.start.static]/2"]
+    standard := "[I] (MODEL.md 9.2, S50) As `constexpr-dynamic-cast-pointer-static-object`: `void* v = dynamic_cast<void*>(&d);` at namespace scope for a static object `d` not usable in constant expressions is not a constant expression, so `v` is initialized dynamically, after an earlier dynamic initialization read it (candidate Core issue)."
+    behavior := "GCC 16 initializes `v` statically (the earlier initialization reads `&d`); Clang initializes it dynamically."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "typeid-constexpr-unknown-variable", kind := .extension, rules := ["[expr.const.core]/2", "[expr.const.core]/9", "[expr.typeid]/4", "[basic.start.static]/2"]
+    standard := "/9 makes the dynamic type of a variable not usable in constant expressions constexpr-unknown, and /2 excludes \"a ... typeid expression on a glvalue that refers to an object whose dynamic type is constexpr-unknown\": `typeid(d)` for such a `D d;` is not a constant expression, so a constexpr reference it initializes is ill-formed (probe 1), so is a static_assert-declaration with `typeid(h.d)` (probe 2), and `const std::type_info* p = &typeid(d);` at namespace scope is initialized dynamically (probe 3; S50). Candidate Core issue: /9's example accepts `typeid(dc)` for an `extern Swim dc;` (\"OK, can only be typeid(Swim)\"), against the definition."
+    behavior := "Clang 21 and GCC 16 follow /9's example: they accept probes 1 and 2 and initialize `p` statically."
+    switch := none
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "typeid-constexpr-unknown-variable-converted", kind := .extension, rules := ["[expr.const.core]/2", "[expr.const.core]/9", "[expr.typeid]/4"]
+    standard := "As `typeid-constexpr-unknown-variable`: `typeid(static_cast<B&>(d))`, a glvalue that refers to the variable `d`, not usable in constant expressions, is not a constant expression (S50)."
+    behavior := "Clang 21 accepts the constexpr reference it initializes; GCC rejects it."
+    switch := none
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown },
+  { id := "typeid-unknown-object-through-usable-reference", kind := .extension, rules := ["[expr.const.core]/2", "[expr.const.core]/9", "[expr.const.init]/7", "[expr.typeid]/4"]
+    standard := "[I] (MODEL.md 9.2, S50) typeid of a glvalue that refers to an object not usable in constant expressions through a reference (probes 1, 3) or a pointer (probe 2) usable in constant expressions: the subset reads the object's dynamic type as constexpr-unknown, so the expression is not a constant expression and the reference stops on it (candidate Core issue: /9 makes constexpr-unknown the dynamic type of the objects id-expressions refer to, and says nothing of an object reached through a usable reference or pointer)."
+    behavior := "Clang 21 accepts the three constexpr references; GCC rejects them."
     switch := none
     clang := .has probed, gcc := .lacks probed, msvc := .unknown },
   { id := "aggregate-reference-member-destruction-order", kind := .nonconforming, rules := ["[class.temporary]/11", "[basic.start.term]/4"]

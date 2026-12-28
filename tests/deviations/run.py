@@ -14,7 +14,9 @@ deviation if it accepts a program expected to be ill-formed, or exits otherwise 
 expected; where the entry is modelled its binary must exit as the dialect says.
 Probes NAME.ce.cpp and NAME.N.ce.cpp are translation units the draft makes ill-formed because
 a constant expression's evaluation has undefined behavior ([expr.const.core]/2), through
-constructs outside the subset (constexpr functions): the standard dialect must stop them as
+constructs outside the subset (constexpr functions), or that an interpretation of the reference
+(MODEL.md 9.2 [I]) makes ill-formed where it stops (S50: a dynamic type it reads as
+constexpr-unknown, [expr.const.core]/9): the standard dialect must stop them as
 `not in the reference yet` or `ill-formed`, never run them; a compiler has the deviation if it
 accepts one.
 Pragma lines are not compared.
