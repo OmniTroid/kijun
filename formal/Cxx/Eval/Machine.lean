@@ -113,10 +113,6 @@ structure ConstMode where
   notUsable : Lookup.VarId → Bool
   depth : Nat
   steps : Nat
-  /-- Whether the destructor of a class is not trivial ([class.dtor]/8): the snapshot has no plans of destruction, which
-  semantic analysis decides at the end (`Program.dtors`), so the constant mode stops where it would destroy an object of
-  such a class created within the evaluation (S53; slice 3 of CLAUDE.md "Next"). -/
-  nontrivialDtor : Lookup.ClassId → Bool := fun _ => false
 
 /-- In the constant mode (S52, S53): an object whose lifetime did not begin within the evaluation, the evaluation's
 allocation for it, whether it is usable in constant expressions, and whether it has static storage duration (for the
@@ -1401,16 +1397,6 @@ def paramEnds (f : TFun) : M (List Bool) := do
   else if ← inConst then pure (f.params.map fun _ => false)
   else stop (.internal "when the parameters are destroyed, semantic analysis did not decide")
 
-/-- The message of the constant mode's stop at the invocation of a constructor (S53). -/
-def ctorSlice : String :=
-  "an invocation of a constructor that is not trivial, or of an inherited constructor (slice 3 of the constant evaluation of calls, CLAUDE.md \"Next\")"
-
-/-- The class an object of the type is, or whose elements are: that whose destructor its destruction invokes. -/
-def destroyedClasses : Ty → List Lookup.ClassId
-  | .classT c => [c]
-  | .array _ e _ => destroyedClasses e
-  | _ => []
-
 /-- Whether an object of the type is a pointer, a reference or a pointer to member. -/
 def indirect : Ty → Bool
   | .ptr .. | .ref .. | .memPtr .. => true
@@ -1456,6 +1442,38 @@ def hasDynamic (L : Layouts) : Nat → Ty → Bool
     | some cl => cl.dynamic || cl.members.any (hasDynamic L fuel)
     | none => true
   | _ + 1, _ => false
+
+/-- The message of the constant mode's stop at an object of a polymorphic class or of a class with a virtual base class
+created within the evaluation (S53; slice 3b of CLAUDE.md "Next", the records of the dynamic type). -/
+def dynSlice : String :=
+  "an object of a polymorphic class or of a class with a virtual base class created within the evaluation (slice 3 of the constant evaluation of calls, CLAUDE.md \"Next\")"
+
+/-- In the constant mode (S55), [expr.const.core]/2 for the invocation of the constructor `f` that initializes the object at
+`loc`, before any step of it: "an invocation of a non-constexpr function" and "an invocation of an undefined constexpr
+function" by `Env.callWhy` at the point (`call` for a user-provided constructor not declared `constexpr`,
+`undefinedConstexpr` for one no definition of which has ended there; the implicitly defined and defaulted ones are
+constexpr, [class.default.ctor]/4, [class.copy.ctor]/12, `unknown`, and invoked; the implementation's library a stop);
+then an object of a polymorphic class or of a class with a virtual base class, whose records of the dynamic type the
+constant mode does not set yet, is not in the reference yet (before S55 every such invocation stopped, S53). The
+invocation is counted in the depth of constexpr invocations by `call`, as a function's. -/
+def constCtor (f : Lookup.FunId) (loc : Loc) : M Unit := do
+  if let some cm := (← get).cmode then
+    match cm.callWhy f false with
+    | .constexprCall | .unknown => pure ()
+    | r => notConst r
+    let L := (← get).layouts
+    let a ← getAlloc loc.alloc
+    if hasDynamic L 1000 (L.typeAt a.ty loc.path) then notConst (.notYet dynSlice)
+
+/-- In the constant mode (S55), [expr.const.core]/2 for the invocation of the user-provided destructor `f` a plan of
+destruction runs ([class.dtor]/13): by `Env.callWhy` at the point, as for a constructor (`constCtor`); a defaulted one
+invokes no function of its own ([class.dtor]/9: constexpr), its subobjects' destructors checked as each runs. (Before S55
+the destruction of an object whose destructor is not trivial stopped, `ConstMode.nontrivialDtor`.) -/
+def constDtor (f : Lookup.FunId) : M Unit := do
+  if let some cm := (← get).cmode then
+    match cm.callWhy f false with
+    | .constexprCall | .unknown => pure ()
+    | r => notConst r
 
 /-- The cells of an object of type `ty` with member `k` of the union at `pre` its active member, as `setActive` makes
 it, the member's scalars zero, as constant evaluation reads those no write reaches (`constCell`, S53). -/
@@ -1583,18 +1601,16 @@ def fullExprD {α : Type} (fuel : Nat) (c : Ctx) (m : M α) : M α :=
       if unwinds c.depth e then destroyAll fuel c made
       throw e
 
-/-- Destroy the objects of the allocations, in order, and end their lifetimes. In the constant mode (S53), an object
-created within the evaluation whose destruction invokes a destructor that is not trivial ([class.dtor]/8, /13;
-`ConstMode.nontrivialDtor`) is not in the reference yet (slice 3): the snapshot has no plans of destruction. -/
+/-- Destroy the objects of the allocations, in order, and end their lifetimes. In the constant mode an object created
+within the evaluation is destroyed by its class's plan as at run time (S55: the snapshot has the plans of the classes
+complete at the point, `Env.dtorPlans`; each user-provided destructor's invocation checked, `constDtor`); before S55 one
+whose destructor is not trivial stopped here (S53). -/
 def destroyAll (fuel : Nat) (c : Ctx) (allocs : List Nat) : M Unit :=
   match fuel with
   | 0 => stop (.limit "evaluation nested too deeply")
   | fuel + 1 => do
     for a in allocs do
       let al ← getAlloc a
-      if let some cm := (← get).cmode then
-        if al.live && (destroyedClasses al.ty).any cm.nontrivialDtor then
-          notConst (.notYet "the destruction of an object created within the evaluation whose destructor is not trivial (slice 3 of the constant evaluation of calls, CLAUDE.md \"Next\")")
       if al.live && needsDtor c.prog al.ty then destroyObj fuel c { alloc := a, path := [] } al.ty
     kill allocs
 
@@ -1657,7 +1673,9 @@ def destroyObj (fuel : Nat) (c : Ctx) (loc : Loc) (ty : Ty) (complete : Bool := 
         -- body runs, then its members are destroyed, then its base class subobjects
         setStateAt loc .startedDestructing
         match plan.body with
-        | some f =>
+        | some f => do
+          -- in the constant mode, [expr.const.core]/2 for the invocation of the destructor (S55)
+          constDtor f
           match c.prog.def? f with
           | some f => do
             let self ← addrOf loc
@@ -2350,7 +2368,7 @@ def evalInto (fuel : Nat) (c : Ctx) (e : TExpr) (loc : Loc) : M Unit :=
       -- in the constant mode, an object of a polymorphic class or of a class with a virtual base class created within
       -- the evaluation (S53: not in the reference yet, slice 3)
       if ← inConst then
-        notConst (.notYet "an object of a polymorphic class or of a class with a virtual base class created within the evaluation (slice 3 of the constant evaluation of calls, CLAUDE.md \"Next\")")
+        notConst (.notYet dynSlice)
       qs.forM fun q => do setDyn (← subLoc loc q) (some (.dyn cls ph q loc.path))
     | .ctor _ f args o => ctorInto fuel c f args o loc true
     -- [class.inhctor.init]/1: an initialization by an inherited constructor, a single call; as a base
@@ -2385,8 +2403,8 @@ def ctorInto (fuel : Nat) (c : Ctx) (f : Lookup.FunId) (args : List TExpr) (o : 
   match fuel with
   | 0 => stop (.limit "evaluation nested too deeply")
   | fuel + 1 => do
-    -- in the constant mode, the invocation of a constructor that is not trivial (S53: not in the reference yet, slice 3)
-    if ← inConst then notConst (.notYet ctorSlice)
+    -- in the constant mode, [expr.const.core]/2 for the invocation (S55; S53 stopped here)
+    constCtor f loc
     match c.prog.def? f with
     | none => stop (.internal "no definition of the constructor")
     | some f => do
@@ -2406,7 +2424,9 @@ def inheritInto (fuel : Nat) (c : Ctx) (f : Lookup.FunId) (args : List TExpr) (o
   match fuel with
   | 0 => stop (.limit "evaluation nested too deeply")
   | fuel + 1 => do
-    if ← inConst then notConst (.notYet ctorSlice)
+    -- in the constant mode, [expr.const.core]/2 for the invocation of the inherited constructor, its `FunId` the base
+    -- class's constructor's (S55; S53 stopped here)
+    constCtor f loc
     match c.prog.def? f with
     | none => stop (.internal "no definition of the inherited constructor")
     | some fd => do
@@ -2425,7 +2445,7 @@ def inheritedInto (fuel : Nat) (c : Ctx) (f : Lookup.FunId) (loc : Loc) (complet
   match fuel with
   | 0 => stop (.limit "evaluation nested too deeply")
   | fuel + 1 => do
-    if ← inConst then notConst (.notYet ctorSlice)
+    -- the constructor's invocation was checked by `inheritInto` (S55; S53 stopped here)
     match c.inherited with
     | some (fd, ps) =>
       if fd.fn != f then stop (.internal "an inherited constructor outside its initialization")

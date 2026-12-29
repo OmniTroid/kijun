@@ -1254,6 +1254,7 @@ struct ConstQuery {
   u32 depth = 512;
   u32 steps = 1048576;
   virtual ~ConstQuery() = default;
+  // Env.constCallWhy (S55): Env.callWhy, NotYet for a member function of the implementation's library.
   virtual NotConst callWhy(lookup::FunId f) const = 0;
   virtual const TFun* def(lookup::FunId f) const = 0;
   virtual bool notUsable(lookup::VarId v) const = 0;
@@ -1262,8 +1263,6 @@ struct ConstQuery {
   // false where constant evaluation has none, with the case in `why`); S53: of every kind, pointers and pointers to
   // members included.
   struct Scalar { u32 pathFrom, pathN; ConstScalar c; };
-  // Whether the destructor of a class complete at the point is not trivial ([class.dtor]/8; S53).
-  virtual bool nontrivialDtor(lookup::ClassId c) const = 0;
   // Whether a parameter of the type is destroyed at the end of the full-expression containing the call ([expr.call]/7),
   // as the policy decides it at run time (Sequencing.withParamEnds; S55).
   virtual bool paramAtEnd(TypeId ty) const = 0;

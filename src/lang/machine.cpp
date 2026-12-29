@@ -1414,8 +1414,8 @@ struct Machine {
   // the constructor of a most derived object (`complete`) or of a base class subobject (ctorInto); a
   // delegating constructor's target leaves the steps after its body (`finish`) to it.
   bool ctorInto(const TExpr& x, const Loc& l, bool complete, bool finish = true) {
-    // in the constant mode, the invocation of a constructor that is not trivial (S53: not in the reference yet, slice 3)
-    if (cq) return notConst(NotConst::NotYet, ctorSlice);
+    // in the constant mode, [expr.const.core]/2 for the invocation (constCtor; S55, S53 stopped here)
+    if (cq && !constCtor(x.fn, l)) return false;
     const TFun* f = defn(x.fn);
     if (!f) return internal("no definition of the constructor");
     Vec<u32> params;
@@ -1488,7 +1488,7 @@ struct Machine {
       case TK::SetDynamic:
         // in the constant mode, an object of a polymorphic class or of a class with a virtual base class created
         // within the evaluation (S53: not in the reference yet, slice 3)
-        if (cq) return notConst(NotConst::NotYet, "an object of a polymorphic class or of a class with a virtual base class created within the evaluation (slice 3 of the constant evaluation of calls, CLAUDE.md \"Next\")");
+        if (cq) return notConst(NotConst::NotYet, dynSlice);
         setDyn(l, x.cls, static_cast<DynPhase>(x.op), prog.args.p + x.argsFrom, x.argsN);
         return true;
       case TK::SetState: return setStates(l, x);
@@ -1507,7 +1507,9 @@ struct Machine {
   // call, the constructor's parameters initialized before any part of the object and destroyed as a call's
   // ([expr.call]/7); [except.ctor]/3 for the subobjects known to be initialized. Mirrors inheritInto.
   bool inheritInto(const TExpr& x, const Loc& l, u64 list) {
-    if (cq) return notConst(NotConst::NotYet, ctorSlice);
+    // in the constant mode, [expr.const.core]/2 for the invocation of the inherited constructor, its FunId the base
+    // class's constructor's (constCtor; S55, S53 stopped here)
+    if (cq && !constCtor(x.fn, l)) return false;
     const TFun* f = defn(x.fn);
     if (!f) return internal("no definition of the inherited constructor");
     Vec<u32> params;
@@ -1529,7 +1531,7 @@ struct Machine {
   // the parameters initialized there, as the constructor of a most derived object (`complete`) or of a base
   // class subobject; they stay until that initialization ends. Mirrors inheritedInto.
   bool inheritedInto(const TExpr& x, const Loc& l, bool complete) {
-    if (cq) return notConst(NotConst::NotYet, ctorSlice);
+    // the constructor's invocation was checked by inheritInto (S55; S53 stopped here)
     if (!inhFun || !(inhFun->fn == x.fn)) return internal("an inherited constructor outside its initialization");
     const TFun* f = inhFun;
     const Vec<u32>* ps = inhParams;
@@ -1726,7 +1728,6 @@ struct Machine {
       Exc saved = exc;
       exc = Exc{};
       bool ok = true;
-      for (u32 i = temps.n; ok && cq && i > mark; i--) ok = constDtorOk(temps[i - 1]);
       for (u32 i = temps.n; ok && i > mark; i--)
         if (allocs[temps[i - 1]].live && needsDtor(allocs[temps[i - 1]].ty)) ok = destroyObj(Loc{temps[i - 1], {}, 0}, allocs[temps[i - 1]].ty);
       for (u32 i = mark; ok && i < temps.n; i++) allocs[temps[i]].live = false;
@@ -1736,9 +1737,7 @@ struct Machine {
       return false;
     }
     // [class.temporary]/4, /8: the temporaries are destroyed in the reverse order of their
-    // construction, and their lifetimes end; in the constant mode, one whose destructor is not trivial is not in the
-    // reference yet (destroyAll; S53)
-    for (u32 i = temps.n; good && cq && i > mark; i--) good = constDtorOk(temps[i - 1]);
+    // construction, and their lifetimes end (in the constant mode too, S55)
     for (u32 i = temps.n; good && i > mark; i--)
       if (allocs[temps[i - 1]].live && needsDtor(allocs[temps[i - 1]].ty)) good = destroyObj(Loc{temps[i - 1], {}, 0}, allocs[temps[i - 1]].ty);
     for (u32 i = mark; good && i < temps.n; i++) allocs[temps[i]].live = false;
@@ -1788,6 +1787,8 @@ struct Machine {
     // runs, then its members are destroyed, then its base class subobjects
     setStateAt(l, CState::StartedDestructing);
     if (plan->body.v != NONE) {
+      // in the constant mode, [expr.const.core]/2 for the invocation of the destructor (constDtor; S55)
+      if (cq && !constDtor(plan->body)) return false;
       const TFun* f = defn(plan->body);
       if (!f) return internal("no definition of the destructor");
       Vec<u32> none;
@@ -1821,24 +1822,11 @@ struct Machine {
     setStateAt(l, CState::Destructed);
     return true;
   }
-  // The class an object of the type is, or whose elements are (destroyedClasses in Machine.lean).
-  bool destroyedClass(TypeId ty, lookup::ClassId& c) const {
-    for (u32 k = 0; k < 64 && types[ty].kind == TyKind::Array; k++) ty = types[ty].inner;
-    if (types[ty].kind != TyKind::Class) return false;
-    c = types[ty].cls;
-    return true;
-  }
-  // Destroy the objects of the allocations, the last first, and end their lifetimes. In the constant mode (S53), an
-  // object created within the evaluation whose destructor is not trivial is not in the reference yet (slice 3).
-  bool constDtorOk(u32 a) {
-    lookup::ClassId dc{};
-    if (allocs[a].live && destroyedClass(allocs[a].ty, dc) && cq->nontrivialDtor(dc))
-      return notConst(NotConst::NotYet, "the destruction of an object created within the evaluation whose destructor is not trivial (slice 3 of the constant evaluation of calls, CLAUDE.md \"Next\")");
-    return true;
-  }
+  // Destroy the objects of the allocations, the last first, and end their lifetimes. In the constant mode an object
+  // created within the evaluation is destroyed by its class's plan as at run time (S55: the snapshot has the plans of the
+  // classes complete at the point; each user-provided destructor's invocation checked, constDtor); before S55 one whose
+  // destructor is not trivial stopped here (S53).
   bool destroyAll(const u32* as, u32 n) {
-    for (u32 i = 0; cq && i < n; i++)
-      if (!constDtorOk(as[i])) return false;
     for (u32 i = n; i > 0; i--)
       if (allocs[as[i - 1]].live && needsDtor(allocs[as[i - 1]].ty) && !destroyObj(Loc{as[i - 1], {}, 0}, allocs[as[i - 1]].ty))
         return false;
@@ -3268,8 +3256,27 @@ struct Machine {
   // containing the call ([expr.call]/7), as the sequencing step decided it; in the constant mode (S55) as the policy
   // decides it for its type (Sequencing.withParamEnds: the snapshot is not sequenced yet).
   bool paramAtEnd(u32 k) const { return cq ? cq->paramAtEnd(prog.params[k].ty) : prog.params[k].atEnd; }
-  // The message of the constant mode's stop at the invocation of a constructor (ctorSlice in Machine.lean, S53).
-  static constexpr const char* ctorSlice = "an invocation of a constructor that is not trivial, or of an inherited constructor (slice 3 of the constant evaluation of calls, CLAUDE.md \"Next\")";
+  // dynSlice in Machine.lean: an object whose records of the dynamic type the constant mode does not set yet (S53, S55).
+  static constexpr const char* dynSlice = "an object of a polymorphic class or of a class with a virtual base class created within the evaluation (slice 3 of the constant evaluation of calls, CLAUDE.md \"Next\")";
+  static constexpr const char* libraryCall = "an invocation of a function of the implementation's library";
+  // constCtor in Machine.lean (S55): [expr.const.core]/2 for the invocation of the constructor `fn` that initializes the
+  // object at `l`, before any step of it, by Env.callWhy at the point (the implicitly defined and defaulted ones Unknown,
+  // constexpr, invoked; the implementation's library NotYet); an object of a polymorphic class or of a class with a
+  // virtual base class not in the reference yet.
+  bool constCtor(lookup::FunId fn, const Loc& l) {
+    NotConst r = cq->callWhy(fn);
+    if (r == NotConst::NotYet) return notConst(NotConst::NotYet, libraryCall);
+    if (r != NotConst::ConstexprCall && r != NotConst::Unknown) return notConst(r);
+    if (hasDynamic(typeAt(allocs[l.alloc].ty, l.path, l.pathN))) return notConst(NotConst::NotYet, dynSlice);
+    return true;
+  }
+  // constDtor in Machine.lean (S55): the same for the invocation of the user-provided destructor `fn` a plan runs.
+  bool constDtor(lookup::FunId fn) {
+    NotConst r = cq->callWhy(fn);
+    if (r == NotConst::NotYet) return notConst(NotConst::NotYet, libraryCall);
+    if (r != NotConst::ConstexprCall && r != NotConst::Unknown) return notConst(r);
+    return true;
+  }
   // Whether an object of the type is a pointer, a reference or a pointer to member (indirect in Machine.lean).
   bool indirect(TypeId ty) const {
     TyKind k = types[ty].kind;
@@ -3281,7 +3288,7 @@ struct Machine {
   // implementation's library, and results of class type (slice 3), not in the reference yet.
   bool constInvoke(lookup::FunId fn, const TFun* f) {
     NotConst r = cq->callWhy(fn);
-    if (r == NotConst::Unknown) return notConst(NotConst::NotYet, "an invocation of a function of the implementation's library");
+    if (r == NotConst::Unknown || r == NotConst::NotYet) return notConst(NotConst::NotYet, libraryCall);
     if (r != NotConst::ConstexprCall) return notConst(r);
     if (!f) return notConst(NotConst::NotYet, "an invocation of a constexpr function without its definition in the program's snapshot");
     // S53: parameters and results of pointer, reference and pointer to member type are passed and returned as the

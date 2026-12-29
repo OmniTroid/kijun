@@ -1119,6 +1119,11 @@ def catalogue : List Entry := [
     behavior := "Clang 21 and GCC 16 destroy it as a temporary of the full-expression, after the later temporary."
     switch := none
     clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "constexpr-parameter-destruction-point", kind := .nonconforming, rules := ["[dcl.constexpr]/4", "[expr.call]/7", "[expr.const.core]/2"]
+    standard := "An invocation of a constexpr function produces the result of an equivalent non-constexpr invocation ([dcl.constexpr]/4), so in a constant evaluation a by-value parameter of a class with a destructor that is not trivial is destroyed where the implementation destroys it at run time ([expr.call]/7, implementation-defined; the policy's `itanium`, as Clang's and GCC's binaries: at the end of the full-expression containing the call), and a constant expression observing the order gives the run-time value (S55)."
+    behavior := "Clang 21's constant evaluator destroys the parameter when the function exits (213 for 231), while its binaries destroy it at the end of the full-expression (231 for the same function called at run time); GCC 16 gives 231 in both."
+    switch := none
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown },
   { id := "constexpr-virtual-base-conversion-through-subobject", kind := .missing, rules := ["[conv.ptr]/3", "[expr.const.core]/2", "[expr.const.core]/9"]
     standard := "A conversion to a virtual base class is no bullet of [expr.const.core]/2, and an object whose lifetime did not begin within the evaluation is within its lifetime throughout it (/9), so a constexpr pointer to the B subobject of a static object converted to B's virtual base class is a core constant expression: the A subobject of the most derived object (probe 1), the same from either base class subobject (probe 2; S46)."
     behavior := "GCC 16 rejects the conversion of a pointer to a base class subobject (\"the value of 'd' is not usable in a constant expression\"), though it accepts `constexpr A* p = &d;`; Clang accepts both."

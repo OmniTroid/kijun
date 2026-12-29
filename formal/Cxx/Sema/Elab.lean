@@ -1439,8 +1439,6 @@ structure ConstQuery where
   notUsable : VarId → Bool
   depth : Nat
   steps : Nat
-  /-- Whether the destructor of a class complete at the point is not trivial ([class.dtor]/8; S53). -/
-  nontrivialDtor : ClassId → Bool := fun _ => false
 
 /-- A local entity: the function whose body declares it, by its `FunId`, its name (empty for an unnamed
 class), and what it is. -/
@@ -5286,13 +5284,19 @@ def Env.snapshot (env : Env) : Program :=
     -- S55: the plans of destruction of the classes complete at the point, and the classes with a non-trivial constructor
     dtors := env.dtorPlans, nontrivialCtors := env.nontrivialCtors }
 
+/-- What the machine's constant mode is told an invocation of `f` meets (S55): `Env.callWhy`, but a member function of the
+implementation's library (`Env.implFun`, constexpr in the draft, [support.exception], component 12) is not in the reference
+yet, so that the implicitly defined special members, `unknown` by `Env.callWhy`, are the only functions the constant mode
+invokes without a definition's `constexpr` (`constCtor`, `constDtor`; `constInvoke`'s message unchanged). -/
+def Env.constCallWhy (env : Env) (f : Lookup.FunId) (virt : Bool) : NotConstant :=
+  if env.implFun f then .notYet "an invocation of a function of the implementation's library" else env.callWhy f virt
+
 /-- The machine's constant mode on `e` at the point (S52, DESIGN.md component 7): the evaluation of a core constant
 expression that invokes a defined constexpr function ([dcl.constexpr]/4: the result of an equivalent non-constexpr
 function), through `Env.constHook`. -/
 def Env.constCall (env : Env) (e : TExpr) : Except NotConstant CVal :=
-  env.constHook { target := env.target, prog := env.snapshot, consts := env.consts, callWhy := env.callWhy,
-                  notUsable := env.notUsable, depth := env.policy.constexprDepth, steps := env.policy.constexprSteps,
-                  nontrivialDtor := fun c => env.classes.any fun ci => ci.id == c && !ci.trivialDtor } e
+  env.constHook { target := env.target, prog := env.snapshot, consts := env.consts, callWhy := env.constCallWhy,
+                  notUsable := env.notUsable, depth := env.policy.constexprDepth, steps := env.policy.constexprSteps } e
 
 /-- The constant value of `e` at the point (S52): today's pure evaluators' (`constEval`, `constPtr`, `constMemPtr`)
 where one gives a value; otherwise, only where the first rule `whyNot` meets is the invocation of a defined constexpr

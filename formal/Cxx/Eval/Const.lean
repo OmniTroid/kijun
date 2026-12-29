@@ -79,7 +79,7 @@ def constEvalCall (q : ConstQuery) (e : TExpr) : Except NotConstant CVal :=
   let go : M Val := fullExprD constFuel c (evalR constFuel c e)
   let s0 : State := { layouts := q.prog.layouts, target := q.target, stepLimit := 64 * q.steps + 1000000,
                       cmode := some { consts := q.consts, callWhy := q.callWhy, notUsable := q.notUsable,
-                                      depth := q.depth, steps := q.steps, nontrivialDtor := q.nontrivialDtor } }
+                                      depth := q.depth, steps := q.steps } }
   match go.run s0 with
   | .ok v s => resultVal s v
   | .error x _ => .error (stopWhy x)

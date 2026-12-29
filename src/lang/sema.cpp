@@ -9745,7 +9745,7 @@ struct Sema {
       depth = x.policy.constexprDepth;
       steps = x.policy.constexprSteps;
     }
-    NotConst callWhy(lookup::FunId f) const override { return s.callWhy(f, false); }
+    NotConst callWhy(lookup::FunId f) const override { return s.implFun(f) ? NotConst::NotYet : s.callWhy(f, false); }
     const TFun* def(lookup::FunId f) const override {
       for (u32 i = s.prog.funs.n; i > 0; i--)
         if (s.prog.funs[i - 1].fn == f) return &s.prog.funs[i - 1];
@@ -9796,10 +9796,6 @@ struct Sema {
         for (u32 j = 0; j < c.pathN; j++) paths.push(s.constPaths[c.pathFrom + j]);
       }
       return true;
-    }
-    bool nontrivialDtor(lookup::ClassId c) const override {
-      const ClassInfo* ci = s.classById(c);
-      return ci && !ci->trivialDtor;
     }
     bool paramAtEnd(TypeId ty) const override { return s.paramAtEnd(ty); }
   };
