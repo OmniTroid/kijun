@@ -724,6 +724,16 @@ def catalogue : List Entry := [
     behavior := "Clang 21 rejects the reference (\"non-trivial destruction of lifetime-extended temporary ... is not yet supported\"); GCC 16 accepts it, but destroys the temporary in /4's order, before an object with static storage duration constructed before the reference."
     switch := none
     clang := .has probed, gcc := .lacks probed, msvc := .unknown },
+  { id := "static-constant-destruction-termination-order", kind := .nonconforming, rules := ["[basic.start.term]/3", "[expr.const.defns]/3", "[stmt.dcl]/4", "[class.temporary]/11"]
+    standard := "A complete object with static storage duration having constant destruction is destroyed after every other complete object with static storage duration ([basic.start.term]/3), whether or not it is usable in constant expressions: an object of a class whose user-provided constexpr destructor modifies only the object has it ([expr.const.defns]/3, its lifetime considered to start within the hypothetical destruction; S58 decides it at the start of termination, on the object's values then), so the destructor of an object constructed before it, run first by /4, reads it within its lifetime: a variable at namespace scope, a constructed block variable with static storage duration, a static data member, and a temporary a reference that is not constexpr extends to static storage duration."
+    behavior := "Clang 21's and GCC 16's binaries destroy such an object in /4's order, before an object with static storage duration constructed before it, whose destructor then finds the values the first destructor wrote."
+    switch := none
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "constexpr-reference-temporary-termination-order", kind := .nonconforming, rules := ["[basic.start.term]/3", "[dcl.constexpr]/6", "[expr.const.defns]/3"]
+    standard := "The temporary a constexpr reference binds has constant destruction ([dcl.constexpr]/6), so it is destroyed after every other complete object with static storage duration ([basic.start.term]/3, S57): the destructor of an object constructed before the reference reads it within its lifetime."
+    behavior := "Clang 21 rejects the reference (\"non-trivial destruction of lifetime-extended temporary ... is not yet supported\", the entry `constexpr-reference-temporary-constant-destruction`); GCC 16's binary destroys the temporary in /4's order, just after its reference, before an object constructed before it, whose destructor then finds the values the temporary's destructor wrote."
+    switch := none
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
   { id := "throw-copy-initialization", kind := .extension, rules := ["[except.throw]/5"]
     standard := "Copy-initialization of an object of the exception object's class T from an lvalue of type const T, in a context unrelated to T, shall be well-formed, and T's destructor is potentially invoked there: `throw S()` is ill-formed when S's copy constructor is deleted or inaccessible, though the prvalue initializes the exception object itself."
     behavior := "Clang and GCC check only the initialization the throw-expression performs, and accept `throw S()` for a class whose copy constructor is deleted or private."

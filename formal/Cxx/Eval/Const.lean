@@ -8,20 +8,6 @@ imports the machine, which imports semantic analysis. Mirrored by `lang::constEv
 namespace Cxx.Eval
 open Elab (NotConstant Consts ConstQuery CVal CPtr)
 
-/-- The rule of [expr.const.core]/2 a stop of the constant mode names: an operation with undefined or erroneous behavior
-(the machine's `.undefined` and `.erroneous` stops, its message the rule), a comparison whose result is unspecified, the
-check of a bullet (`Stop.notConst`); the machine's own limits and internal stops are not in the reference yet, never
-ill-formed. -/
-def stopWhy : Stop → NotConstant
-  | .notConst r => r
-  | .undefined m | .erroneous m => .operation m
-  | .unspecified _ => .unspecified
-  | .notYet m => .notYet m
-  | .limit m => .notYet s!"a limit of the abstract machine ({m})"
-  | .internal m => .notYet s!"an internal stop of the abstract machine ({m})"
-  | .thrown .. => .exception
-  | .terminate _ => .exception
-
 /-- At the boundary (S53), the machine's pointer value as a constant value, the inverse of `valOfC` on the allocations of
 objects whose lifetime did not begin within the evaluation: the null pointer value; a pointer into such an object
 (`State.outside`) as `CPtr.elem` of its root (`CRoot.obj`, with static storage duration as named), its path, element and
@@ -70,10 +56,6 @@ def resultVal (s : State) : Val → Except NotConstant CVal
   | .memPtr m => .ok (.memPtr m)
   | .obj _ => .error (.notYet "a result of class type (slice 3 of the constant evaluation of calls, CLAUDE.md \"Next\")")
   | .void | .dyn .. => .error (.notYet "a result that is not a value")
-
-/-- The machine's fuel in the constant mode: larger than any depth the policy's limits allow, so they decide
-(DESIGN.md "Termination"). -/
-def constFuel : Nat := 100000000
 
 /-- S55: a scalar of the result object of a class prvalue (`constEvalObj`) as a constant value: a pointer into that object
 itself (`State.cresult`) as one into the variable's or temporary's object it is (`CRoot.obj`, with its storage duration),

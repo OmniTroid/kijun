@@ -3321,6 +3321,191 @@ structure Result where
   outcome : Outcome
   output : List UInt8
 
+/-! S58: moved from `Const.lean`, for the evaluation at termination (`constEvalDestroyCells`). -/
+
+/-- The rule of [expr.const.core]/2 a stop of the constant mode names: an operation with undefined or erroneous behavior
+(the machine's `.undefined` and `.erroneous` stops, its message the rule), a comparison whose result is unspecified, the
+check of a bullet (`Stop.notConst`); the machine's own limits and internal stops are not in the reference yet, never
+ill-formed. -/
+def stopWhy : Stop → NotConstant
+  | .notConst r => r
+  | .undefined m | .erroneous m => .operation m
+  | .unspecified _ => .unspecified
+  | .notYet m => .notYet m
+  | .limit m => .notYet s!"a limit of the abstract machine ({m})"
+  | .internal m => .notYet s!"an internal stop of the abstract machine ({m})"
+  | .thrown .. => .exception
+  | .terminate _ => .exception
+
+/-- The machine's fuel in the constant mode: larger than any depth the policy's limits allow, so they decide
+(DESIGN.md "Termination"). -/
+def constFuel : Nat := 100000000
+
+/-- S58: the outside object of `o`, with static storage duration, the run-time allocation `x`, for a pointer value at
+termination (`termTarget`): `outsideVar`'s where constant evaluation knows its type (`Consts.vals`, `Consts.types`); one whose
+type it does not know (an anonymous union variable of a namespace, whose members' addresses constant evaluation forms
+through them) is not usable in constant expressions (those are in `Consts.vals`), an allocation of its run-time type
+without values, so its reads and modifications are [expr.const.core]/2's as for any such object. -/
+def termOutside (rt : State) (o : Obj) (x : Nat) : M Nat := do
+  let some cm := (← get).cmode | stop (.internal "an object outside the constant evaluation")
+  if (cm.consts.vals.lookup o).isSome || (cm.consts.types.lookup o).isSome then return (← outsideVar o true).alloc
+  match (← get).outside.find? (·.obj == o) with
+  | some y => pure y.alloc
+  | none =>
+    let ty := ((rt.allocs[x]?).map (·.ty)).getD (.basic .int)
+    let a ← allocRaw ty (noCells (← get).layouts ty)
+    modify fun s => { s with outside := { obj := o, alloc := a, usable := false, static := true } :: s.outside }
+    pure a
+
+/-- S58 (MODEL.md 9.2's S58 [D]): the allocation of the machine's constant mode at termination for the run-time allocation `x`
+that a pointer value of the object being copied (the run-time allocation `self`, copied into `b`) points into, to or past:
+the copy itself for `self`; an object with static storage duration, a variable's (`State.globals`) or a temporary's a
+reference extends (`State.staticTemps`), as the outside object of its `Obj` (`outsideVar`: usable in constant expressions
+or not by the end of translation's tables, its values `Consts.vals`' if it is), so a destructor that reads, writes or
+names it meets [expr.const.core]/2 as for any object whose lifetime did not begin within the evaluation; a `type_info`
+object as the constant mode's of its type (`constTypeInfo`); a string literal object as one of the constant mode's
+(`constStr`), one per run-time object; [I] any other allocation, whose storage has ended (at termination every other
+object's has), as an allocation of its type without values whose storage has ended too, a pointer no evaluation may follow
+([basic.compound]/6: not valid in later evaluations; an indirection through it is undefined, `derefPtr`, so not constant). -/
+def termTarget (prog : Program) (rt : State) (self b x : Nat) : M Nat := do
+  if x == self then return b
+  match rt.globals.find? (·.2 == x) with
+  | some (.typeInfo k, _) =>
+    match prog.typeInfos[k]? with
+    | some (t, _) => pure (← constTypeInfo t).alloc
+    | none => stop (.internal "a type_info object without its entry")
+  | some (o, _) => termOutside rt o x
+  | none =>
+    match rt.staticTemps.find? (·.2 == x) with
+    | some (o, _) => termOutside rt o x
+    | none =>
+      match rt.strings.find? (·.2.2 == x) with
+      | some (bs, us, _) => constStr rt.target bs us true
+      | none => do
+        let ty := ((rt.allocs[x]?).map (·.ty)).getD (.basic .int)
+        let a ← allocRaw ty (noCells (← get).layouts ty)
+        kill [a]
+        pure a
+
+/-- The allocation a pointer value points into, to or past. -/
+def Ptr.alloc? : Ptr → Option Nat
+  | .null => none
+  | .elem a .. => some a
+  | .whole a .. => some a
+
+/-- The pointer value with its allocation mapped by `f`. -/
+def Ptr.mapAlloc (f : Nat → Nat) : Ptr → Ptr
+  | .null => .null
+  | .elem a p i n => .elem (f a) p i n
+  | .whole a p past => .whole (f a) p past
+
+/-- S58: a run-time cell as the copy's (`termCopy`): a pointer value into the allocation `f` maps its allocation to, every
+other value as it is (integers, floating-point encodings, pointers to members, the records of the dynamic type, whose paths
+are within the object, a union's record of its active member, and a cell without a value). -/
+def termCell (f : Nat → Nat) : Option Val → Option Val
+  | some (.ptr p) => some (.ptr (p.mapAlloc f))
+  | v => v
+
+/-- S58: the allocations the pointer values among `cells` point into, to or past, each once. -/
+def cellTargets (cells : Array (Option Val)) : List Nat :=
+  (cells.toList.filterMap fun
+    | some (.ptr p) => p.alloc?
+    | _ => none).eraseDups
+
+/-- S58 (MODEL.md 9.2's S58 [D]): the object `o` with static storage duration, the run-time allocation `self` (`al`), as an
+allocation of the constant mode created within the evaluation ([expr.const.defns]/3: "if the lifetime of `a` and its
+non-mutable subobjects ... were considered to start within `E`"; the subset has no mutable member): its cells with their
+values (bit-fields' as stored, unions' records of their active members, the records of the dynamic type), each pointer
+value converted by `termTarget`, its construction states and whether it is a const object, as at the start of termination;
+a name of `o` in the evaluation designates it (`State.cresult`, as for an object whose initialization is evaluated). -/
+def termCopy (prog : Program) (rt : State) (o : Obj) (self : Nat) (al : Alloc) : M Nat := do
+  let b ← allocRaw al.ty (noCells (← get).layouts al.ty)
+  modify fun s => { s with cresult := some (o, true, b) }
+  let m ← (cellTargets al.cells).mapM fun x => do pure (x, ← termTarget prog rt self b x)
+  let bl ← getAlloc b
+  modify fun s => { s with allocs := s.allocs.set! b { bl with cells := al.cells.map (termCell fun x => (m.lookup x).getD x),
+                                                               states := al.states, const := al.const } }
+  pure b
+
+/-- S58: [expr.const.defns]/3's hypothetical expression `E` "whose only effect is to destroy" the object `o` with static
+storage duration, the run-time allocation `a` of the state `rt` at the start of termination, evaluated as a core constant
+expression in the machine's constant mode on a copy of its cells (`termCopy`; MODEL.md 9.2's S58 [I]: decided once, at the
+start of termination, on its values then), as `Eval.constEvalDestroy` evaluates it on `Consts.vals` at a constexpr
+variable's declaration: a fresh state from the query of the end of translation (`ConstQuery.ofProgram`), the copy destroyed
+by its class's plan (`destroyObj`) in one full-expression; `ok` if it is a core constant expression, else the rule it meets
+(`stopWhy`). The run-time state is not changed: the real destruction is the machine's later. -/
+def constEvalDestroyCells (q : ConstQuery) (rt : State) (o : Obj) (a : Nat) : Except NotConstant Unit :=
+  match rt.allocs[a]? with
+  | none => .error (.notYet "an internal stop of the abstract machine (the allocation of an object at termination)")
+  | some al =>
+    let c : Ctx := { target := q.target, prog := q.prog, frame := {} }
+    let go : M Unit := do
+      let b ← termCopy q.prog rt o a al
+      fullExprD constFuel c (destroyObj constFuel c { alloc := b, path := [] } al.ty)
+    let s0 : State := { layouts := q.prog.layouts, target := q.target, stepLimit := 64 * q.steps + 1000000,
+                        cmode := some { consts := q.consts, callWhy := q.callWhy, notUsable := q.notUsable,
+                                        depth := q.depth, steps := q.steps } }
+    match go.run s0 with
+    | .ok () _ => .ok ()
+    | .error x _ => .error (stopWhy x)
+
+/-- S58: the object of the run-time allocation `a` with static storage duration: a variable's or a temporary's a reference
+extends. -/
+def termObj (st : State) (a : Nat) : Option Obj :=
+  match st.globals.find? (·.2 == a) with
+  | some (o, _) => some o
+  | none => (st.staticTemps.find? (·.2 == a)).map (·.1)
+
+/-- S58: whether destroying an object of the type invokes a function that is not constexpr ([class.dtor]/9, /13:
+`Consts.userDtors`), so that it has no constant destruction ([expr.const.defns]/3: `E` would invoke it, [expr.const.core]/2). -/
+def destroysUser (consts : Consts) (ty : Ty) : Bool :=
+  match Elab.destroyedClass ty with
+  | some c => consts.userDtors.contains c
+  | none => false
+
+/-- S58: the candidates at the start of termination for [basic.start.term]/3 beside `Program.constDestruction` (MODEL.md 9.2's
+S58 [D]): each constructed complete object with static storage duration (`State.constructed`: variables, static data
+members, block variables whose initialization completed, [stmt.dcl]/4, and the temporaries references extend to static
+storage duration), within its lifetime, whose destructor is not trivial (`needsDtor`) and whose destruction invokes no
+function that is not constexpr (`destroysUser`): one of class type, or an array of them, whose class has a constexpr
+destructor ([class.dtor]/9: a defaulted one is; S51: a user-provided one if declared so), with its allocation and object.
+An object of a type whose destruction is trivial has constant destruction too, and none of these sequencing rules matter
+to it: the machine ends its lifetime after every destruction (`kill`), as before. -/
+def termCandidates (prog : Program) (st : State) : List (Nat × Obj) :=
+  st.constructed.filterMap fun a =>
+    if destroyedLast prog st a then none else
+    match st.allocs[a]?, termObj st a with
+    | some al, some o => if al.live && needsDtor prog al.ty && !destroysUser prog.consts al.ty then some (a, o) else none
+    | _, _ => none
+
+/-- S58: whether the object is usable in constant expressions at the end of translation, as `outsideVarF` decides it. -/
+def termUsable (q : ConstQuery) : Obj → Bool
+  | .var v => !q.notUsable v
+  | o => (q.consts.vals.lookup o).isSome && !q.consts.unusable.contains o
+
+/-- S58: the candidates (`termCandidates`) found to have constant destruction at the start of termination, by
+[expr.const.defns]/3's hypothetical destruction on a copy of each one's cells (`constEvalDestroyCells`, the query `q` of the end
+of translation): a rule it meets, [implimits]' policy limits included, means it has none; a stop of the evaluation is not in
+the reference yet, naming the case (MODEL.md 9.2's S58 [D]). -/
+def termFound (prog : Program) (q : ConstQuery) (st : State) : M (List Nat) :=
+  (termCandidates prog st).filterMapM fun (a, o) =>
+    match constEvalDestroyCells q st o a with
+    | .ok () => pure (some a)
+    | .error r =>
+      if r.stops then stop (.notYet s!"the constant destruction at termination of an object with static storage duration ([basic.start.term]/3, [expr.const.defns]/3): {r.message}")
+      else pure none
+
+/-- S58: [basic.start.term]/3, /4: the order in which the termination pass destroys the constructed objects with static
+storage duration `cs` (newest first, the reverse order of their deemed construction): those without constant destruction
+first, in /4's order; then those found to have it at the start of termination (`found`) that are not usable in constant
+expressions; then those usable in constant expressions, `Program.constDestruction`'s (`cd`, S55, S57) with those found to
+have it: each group in the reverse order of deemed construction (MODEL.md 9.2's S58 [I]: /3 sequences each after every
+other, which two such objects cannot both be; a destructor of one not usable reads only objects usable in constant
+expressions, and one's of a usable object only usable objects constructed before it). -/
+def termOrder (cs : List Nat) (cd : Nat → Bool) (found : List Nat) (usable : Nat → Bool) : List Nat :=
+  cs.filter (fun a => !cd a && !found.contains a) ++ cs.filter (fun a => found.contains a && !usable a) ++
+    cs.filter (fun a => cd a || (found.contains a && usable a))
+
 /-- [basic.start]: static storage is zero-initialized, then initialized in order of
 definition, then `main` is called. -/
 def run (t : Target) (prog : Program) (depth : Nat := 200000) : Result :=
@@ -3375,12 +3560,17 @@ def run (t : Target) (prog : Program) (depth : Nat := 200000) : Result :=
       -- variable only if it was constructed
       modify fun s => { s with terminating := true }
       -- [basic.start.term]/3: an object with constant destruction after every other one (S55: those whose destruction
-      -- invokes a user-provided constexpr destructor, `Program.constDestruction`; the others' destruction has no effect),
-      -- (S57) the temporaries of constexpr references among them (before, destroyed just after their reference), in the
-      -- reverse order of their construction
+      -- invokes a user-provided constexpr destructor, `Program.constDestruction`; (S57) the temporaries of constexpr
+      -- references among them, before destroyed just after their reference); (S58) the others whose destruction is not
+      -- trivial and invokes no function that is not constexpr (`termCandidates`), each found to have it or not at the start
+      -- of termination ([basic.start.term]/1: after main returns, before any destruction; MODEL.md 9.2's S58 [I]) by
+      -- [expr.const.defns]/3's hypothetical destruction on a copy of its cells (`constEvalDestroyCells`), a stop of it not in
+      -- the reference yet; the order of `termOrder`
       let st ← get
       let cd (a : Nat) : Bool := destroyedLast prog st a
-      for a in st.constructed.filter (!cd ·) ++ st.constructed.filter cd do
+      let q := Elab.ConstQuery.ofProgram t prog
+      let found ← termFound prog q st
+      for a in termOrder st.constructed cd found (fun a => (termObj st a).any (termUsable q)) do
         let blockVar := ((← get).globals.find? (·.2 == a)).bind fun (id, _) =>
           if (prog.globals.find? (·.id == id)).any (·.block) then some id else none
         match blockVar with

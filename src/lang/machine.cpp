@@ -130,6 +130,9 @@ struct ProgQuery : ConstQuery {
   }
 };
 
+struct Machine;
+void stopWhyOf(const Machine& m, ConstResult& out);
+
 struct Machine {
   const Target& t;
   const Program& prog;
@@ -248,7 +251,8 @@ struct Machine {
   Vec<Known> known;
   Vec<u32> knownMarks;
   // String literal objects created so far, and the bytes the program wrote.
-  struct StrObj { Basic b; u32 from, n, alloc; };
+  // `e` (S58): the TK::StrLit expression that created it, for the constant mode's copy at termination (termTarget).
+  struct StrObj { Basic b; u32 from, n, alloc, e; };
   Vec<StrObj> strings;
   Vec<char> output;
   // While jumping to a label of a switch: the case value sought, or the default.
@@ -2552,7 +2556,7 @@ struct Machine {
           cellLoc.push(k);
         }
         allocs.push(a);
-        strings.push(StrObj{x.basic, x.argsFrom, x.argsN, allocs.n - 1});
+        strings.push(StrObj{x.basic, x.argsFrom, x.argsN, allocs.n - 1, e});
         l.alloc = allocs.n - 1;
         return true;
       }
@@ -4250,6 +4254,148 @@ struct Machine {
   // strongly happen before any dynamic initialization; [basic.start.dynamic]/3: the ordered
   // dynamic initializations of one translation unit happen in the order of the definitions,
   // here all before `main` ([basic.start.dynamic]/5, implementation-defined).
+  // termOutside in Machine.lean (S58): the outside object of `o`, the run-time allocation `x` of `rt`: outsideVar's where
+  // constant evaluation knows its type; otherwise one not usable in constant expressions, of its run-time type, without
+  // values.
+  bool termOutside(const Machine& rt, const Obj& o, u32 x, u32& out) {
+    TypeId ty = 0;
+    bool usable = false, ok = true;
+    const char* why = "";
+    Vec<ConstQuery::Scalar> vals;
+    Vec<u32> paths;
+    bool known = cq->outside(o, ty, usable, vals, paths, ok, why);
+    free(vals.p);
+    free(paths.p);
+    if (known) return outsideVar(o, true, out);
+    for (u32 i = 0; i < outside.n; i++)
+      if (outside[i].o == o) {
+        out = outside[i].alloc;
+        return true;
+      }
+    out = allocRaw(rt.allocs[x].ty, false);
+    outside.push(Outside{o, out, false, true, false});
+    return true;
+  }
+  // termTarget in Machine.lean (S58): the constant mode's allocation at termination for the run-time allocation `x` a
+  // pointer value of the object copied (`self`, into `b`) points into: the copy; an object with static storage duration
+  // by termOutside; a type_info object by constTypeInfo; a string literal object by constStr, one per run-time object
+  // (`memo` in termCopy); any other allocation, whose storage has ended, an allocation of its type without values whose
+  // storage has ended ([I], a pointer no evaluation may follow).
+  bool termTarget(const Machine& rt, u32 self, u32 b, u32 x, u32& out) {
+    if (x == self) {
+      out = b;
+      return true;
+    }
+    for (u32 i = rt.globals.n; i > 0; i--)
+      if (rt.globals[i - 1].alloc == x) {
+        const Obj& o = rt.globals[i - 1].obj;
+        if (o.typeInfo != NONE) {
+          if (o.typeInfo >= prog.typeInfos.n) return internal("a type_info object without its entry");
+          Loc l;
+          if (!constTypeInfo(prog.typeInfos[o.typeInfo], l)) return false;
+          out = l.alloc;
+          return true;
+        }
+        return termOutside(rt, o, x, out);
+      }
+    for (u32 i = rt.staticTemps.n; i > 0; i--)
+      if (rt.staticTemps[i - 1].alloc == x) return termOutside(rt, rt.staticTemps[i - 1].obj, x, out);
+    for (u32 i = rt.strings.n; i > 0; i--)
+      if (rt.strings[i - 1].alloc == x) {
+        out = constStr(rt.strings[i - 1].e, true);
+        return true;
+      }
+    out = allocRaw(rt.allocs[x].ty, false);
+    allocs[out].live = false;
+    return true;
+  }
+  // termCopy in Machine.lean (S58): the object `o`, the run-time allocation `self` of `rt`, as an allocation created within
+  // the evaluation, its name designating it (cres): its cells (each pointer value's allocation by termTarget, each
+  // allocation once, in the order of the cells; a record of the dynamic type with its path), construction states and
+  // const flag.
+  bool termCopy(const Machine& rt, const Obj& o, u32 self, u32& b) {
+    const Alloc al = rt.allocs[self];
+    b = allocRaw(al.ty, false);
+    cres = true;
+    cresObj = o;
+    cresStatic = true;
+    cresAlloc = b;
+    Vec<u32> from, to;
+    bool good = true;
+    for (u32 k = 0; k < al.cellN && good; k++) {
+      const Cell& c = rt.cells[al.cellFrom + k];
+      if (!c.init || c.v.kind != VK::Ptr || c.v.p.kind == PK::Null) continue;
+      bool seen = false;
+      for (u32 j = 0; j < from.n && !seen; j++) seen = from[j] == c.v.p.alloc;
+      if (seen) continue;
+      u32 y = 0;
+      good = termTarget(rt, self, b, c.v.p.alloc, y);
+      from.push(c.v.p.alloc);
+      to.push(y);
+    }
+    for (u32 k = 0; k < al.cellN && good; k++) {
+      Cell c = rt.cells[al.cellFrom + k];
+      if (c.init && c.v.kind == VK::Ptr && c.v.p.kind != PK::Null)
+        for (u32 j = 0; j < from.n; j++)
+          if (from[j] == c.v.p.alloc) {
+            c.v.p.alloc = to[j];
+            break;
+          }
+      if (c.init && c.v.kind == VK::Dyn) {
+        u32 f = dynPaths.n;
+        for (u32 j = 0; j < c.v.objN; j++) dynPaths.push(rt.dynPaths[c.v.objFrom + j]);
+        c.v.objFrom = f;
+      }
+      cells[allocs[b].cellFrom + k] = c;
+    }
+    free(from.p);
+    free(to.p);
+    if (!good) return false;
+    // the construction states, the latest first as in `rt`
+    Vec<u32> es;
+    for (u32 i = al.states; i != NONE; i = rt.stateEntries[i].next) es.push(i);
+    for (u32 k = es.n; k > 0; k--) {
+      const StateEntry& e = rt.stateEntries[es[k - 1]];
+      StateEntry n{allocs[b].states, statePaths.n, e.pathN, e.st};
+      for (u32 j = 0; j < e.pathN; j++) statePaths.push(rt.statePaths[e.pathFrom + j]);
+      stateEntries.push(n);
+      allocs[b].states = stateEntries.n - 1;
+    }
+    free(es.p);
+    allocs[b].isConst = al.isConst;
+    return true;
+  }
+  // constEvalDestroyCells in Machine.lean (S58): [expr.const.defns]/3's hypothetical destruction of the object `o`, the
+  // allocation `a` of this machine at the start of termination, in the constant mode on a copy of its cells (termCopy), a
+  // fresh machine with the query of the end of translation (ProgQuery); this machine's state unchanged.
+  void termEval(const ProgQuery& q, const Obj& o, u32 a, ConstResult& out) const {
+    Machine m(t, prog, types);
+    m.cq = &q;
+    m.stepLimit = 64ull * q.steps + 1000000;
+    out = ConstResult{};
+    u32 b = 0;
+    bool ok = m.termCopy(*this, o, a, b);
+    TypeId ty = allocs[a].ty;
+    if (ok) ok = m.full([&] { return m.destroyObj(Loc{b, {}, 0}, ty); });
+    if (m.stopped) {
+      stopWhyOf(m, out);
+      return;
+    }
+    if (!ok) {
+      out.why = NotConst::Exception;
+      return;
+    }
+    out.ok = true;
+  }
+  // destroysUser in Machine.lean (S58): destroying an object of the type invokes a function that is not constexpr
+  // (Consts.userDtors at the end).
+  bool destroysUser(TypeId ty) const {
+    while (types[ty].kind == TyKind::Array) ty = types[ty].inner;
+    if (types[ty].kind != TyKind::Class) return false;
+    for (u32 i = 0; i < prog.endUserDtors.n; i++)
+      if (prog.endUserDtors[i] == types[ty].cls) return true;
+    return false;
+  }
   bool runProgram(u64& exitValue) {
     for (u32 i = 0; i < prog.globals.n; i++) {
       const TGlobal& g = prog.globals[i];
@@ -4315,10 +4461,74 @@ struct Machine {
         if (staticTemps[i].alloc == t) return cdObj(staticTemps[i].obj);
       return false;
     };
-    for (u32 pass = 0; pass < 2; pass++)
+    // S58: the others whose destruction is not trivial and invokes no function that is not constexpr (termCandidates in
+    // Machine.lean), each found to have constant destruction or not at the start of termination by [expr.const.defns]/3's
+    // hypothetical destruction on a copy of its cells (termEval), a stop of it not in the reference yet; the order of
+    // termOrder: those without constant destruction in /4's order, then those found to have it not usable in constant
+    // expressions, then the usable ones with Program.constDestruction's, each group in the reverse order of deemed
+    // construction
+    ProgQuery q(prog);
+    Vec<u32> found;
+    auto tempObj = [&](u32 t, Obj& o) {
+      for (u32 i = staticTemps.n; i > 0; i--)
+        if (staticTemps[i - 1].alloc == t) {
+          o = staticTemps[i - 1].obj;
+          return true;
+        }
+      return false;
+    };
+    auto candidate = [&](u32 a, const Obj& o) {
+      if (!allocs[a].live || !needsDtor(allocs[a].ty) || destroysUser(allocs[a].ty)) return true;
+      ConstResult r;
+      termEval(q, o, a, r);
+      if (r.ok) {
+        found.push(a);
+        return true;
+      }
+      if (!notConstStops(r.why)) return true;
+      char why[800], m[1000];
+      if (r.why == NotConst::NotYet) snprintf(why, sizeof why, "its constant evaluation reaches %s, which is not in the reference yet", r.msg);
+      else snprintf(why, sizeof why, "%s", notConstMessage(r.why));
+      snprintf(m, sizeof m, "the constant destruction at termination of an object with static storage duration ([basic.start.term]/3, [expr.const.defns]/3): %s", why);
+      return stop("not in the reference yet", m);
+    };
     for (u32 k = constructed.n; k > 0; k--) {
       u32 gi = constructed[k - 1];
-      if (cd(gi) == (pass == 1)) {
+      if (!cd(gi) && !candidate(globals[gi].alloc, prog.globals[gi].obj)) return false;
+      for (u32 j = extendedBy.n; j > 0; j--) {
+        if (extendedBy[j - 1].gi != gi) continue;
+        u32 t = extendedBy[j - 1].alloc;
+        Obj o;
+        if (!cdTemp(t) && tempObj(t, o) && !candidate(t, o)) return false;
+      }
+    }
+    auto isFound = [&](u32 a) {
+      for (u32 i = 0; i < found.n; i++)
+        if (found[i] == a) return true;
+      return false;
+    };
+    // termUsable in Machine.lean: a variable by Env.notUsable, a temporary as ConstQuery::outside says
+    auto usable = [&](const Obj& o) {
+      if (o.var.v != NONE) return !q.notUsable(o.var);
+      TypeId ty = 0;
+      bool u = false, ok = true;
+      const char* why = "";
+      Vec<ConstQuery::Scalar> vals;
+      Vec<u32> paths;
+      bool known = q.outside(o, ty, u, vals, paths, ok, why);
+      free(vals.p);
+      free(paths.p);
+      return known && u;
+    };
+    auto group = [&](u32 a, bool last, bool hasObj, const Obj& o) -> u32 {
+      if (last) return 2;
+      if (!isFound(a)) return 0;
+      return hasObj && usable(o) ? 2 : 1;
+    };
+    for (u32 pass = 0; pass < 3; pass++)
+    for (u32 k = constructed.n; k > 0; k--) {
+      u32 gi = constructed[k - 1];
+      if (group(globals[gi].alloc, cd(gi), true, prog.globals[gi].obj) == pass) {
         if (prog.globals[gi].block) staticPhase[gi] = 3;
         u32 a = globals[gi].alloc;
         if (allocs[a].live && needsDtor(allocs[a].ty) && !destroyObj(Loc{a, {}, 0}, allocs[a].ty)) return false;
@@ -4327,10 +4537,13 @@ struct Machine {
       for (u32 j = extendedBy.n; j > 0; j--) {
         if (extendedBy[j - 1].gi != gi) continue;
         u32 t = extendedBy[j - 1].alloc;
-        if (cdTemp(t) != (pass == 1)) continue;
+        Obj o;
+        bool has = tempObj(t, o);
+        if (group(t, cdTemp(t), has, o) != pass) continue;
         if (allocs[t].live && needsDtor(allocs[t].ty) && !destroyObj(Loc{t, {}, 0}, allocs[t].ty)) return false;
       }
     }
+    free(found.p);
     for (u32 i = 0; i < globals.n; i++) allocs[globals[i].alloc].live = false;
     if (r.kind != VK::Int) return internal("main did not return an int");
     exitValue = r.i;

@@ -1267,6 +1267,9 @@ struct Program {
   lookup::FunId endTypeInfoEq{};
   lookup::ClassId endTypeInfoCls{};
   bool endBadCast = false;
+  // Consts.userDtors at the end: the classes whose destruction invokes a function that is not constexpr, which have no
+  // constant destruction (destroysUser in Machine.lean).
+  Vec<lookup::ClassId> endUserDtors;
   u32 constexprDepth = 512, constexprSteps = 1048576;
   const TFun* def(lookup::FunId f) const { return f.v < defOf.n && defOf[f.v] != NONE ? &funs[defOf[f.v]] : nullptr; }
 };
@@ -1330,6 +1333,44 @@ struct ConstResult {
   NotConst why = NotConst::Unknown;
   char msg[600] = {0};
 };
+// NotConstant.message in Elab.lean (S58: shared by Sema and the machine's termination pass).
+inline const char* notConstMessage(NotConst r) {
+  switch (r) {
+    case NotConst::Call: return "it invokes a non-constexpr function ([expr.const.core]/2)";
+    case NotConst::Read: return "it applies the lvalue-to-rvalue conversion to a variable that is not usable in constant expressions ([expr.const.core]/2, [expr.const.init]/7)";
+    case NotConst::Exception: return "it constructs an exception object that its evaluation does not destroy, or rethrows ([expr.const.core]/2)";
+    case NotConst::Modification: return "it modifies an object whose lifetime did not begin within its evaluation ([expr.const.core]/2)";
+    case NotConst::Undefined: return "an operation it evaluates has undefined behavior, or a finite arithmetic operation gives a result that is not ([expr.const.core]/2)";
+    case NotConst::Automatic: return "the address of an object with automatic storage duration is not constexpr-representable at namespace scope ([expr.const.init]/2, /3, /4)";
+    case NotConst::Inactive: return "it applies the lvalue-to-rvalue conversion to a non-active member of a union ([expr.const.core]/2)";
+    case NotConst::Unspecified: return "the result of an equality or relational operator it evaluates is unspecified ([expr.const.core]/2, [expr.eq]/4, /5, [expr.rel]/5)";
+    case NotConst::UnknownRef: return "it uses a reference that is not usable in constant expressions, which is treated as binding to an unspecified object ([expr.const.core]/9, [expr.const.init]/7)";
+    case NotConst::ReadTemp: return "it applies the lvalue-to-rvalue conversion to a temporary object that is not usable in constant expressions, not being of a const-qualified type ([expr.const.core]/2, [expr.const.init]/8)";
+    case NotConst::Upcast: return "it converts a pointer that does not point to an object of the derived class, such as a pointer past the end of an object, to a pointer to a base class, which has undefined behavior ([expr.const.core]/2, [conv.ptr]/3, [defns.undefined])";
+    case NotConst::Downcast: return "it casts a pointer or an lvalue of a base class that does not point to or designate a base class subobject of an object of the derived class to the derived class, which has undefined behavior ([expr.const.core]/2, [expr.static.cast]/10, /2)";
+    case NotConst::TempResult: return "its result points into a temporary object whose lifetime ended at the end of the full-expression, and the draft does not specify that temporary's storage duration (CWG1634)";
+    case NotConst::TempPtr: return "a temporary object created within it holds a pointer into another such temporary, which the subset's constant evaluation does not represent (MODEL.md 9.2)";
+    case NotConst::DynUnknown: return "it applies a dynamic_cast or typeid to a glvalue that refers to an object whose dynamic type is constexpr-unknown, a variable that is not usable in constant expressions ([expr.const.core]/2, /9)";
+    case NotConst::VirtualUnknown: return "it invokes a virtual function for an object whose dynamic type is constexpr-unknown, an object that is not usable in constant expressions ([expr.const.core]/2, /9)";
+    case NotConst::DynUnknownVia: return "a dynamic_cast or typeid it evaluates depends on the dynamic type of an object that is not usable in constant expressions, which the subset reads as constexpr-unknown ([expr.const.core]/2, /9; MODEL.md 9.2 [I])";
+    case NotConst::BadCast: return "a dynamic_cast to a reference type it evaluates fails and throws an exception of a type that would match a handler of type std::bad_cast, constructing an exception object its evaluation does not destroy ([expr.const.core]/2, [expr.dynamic.cast]/10)";
+    case NotConst::BadCastUnreachable: return "a dynamic_cast to a reference type it evaluates fails and would throw an exception of type std::bad_cast, where no definition of the exception type is reachable ([expr.const.core]/2, [expr.dynamic.cast]/10)";
+    case NotConst::BadTypeid: return "a typeid it evaluates applies to the null pointer value as the operand of '*' and throws an exception of a type that would match a handler of type std::bad_typeid, constructing an exception object its evaluation does not destroy ([expr.const.core]/2, [expr.typeid]/3)";
+    case NotConst::UndefinedConstexpr: return "it invokes a constexpr function no definition of which precedes the point where it is evaluated, an undefined constexpr function ([expr.const.core]/2; MODEL.md 9.2 [I])";
+    case NotConst::ConstexprCall: return "it invokes a constexpr function, and the constant evaluation of a call of a constexpr function is not in the reference yet (MODEL.md 9.2)";
+    case NotConst::NonUnique: return "it compares for equality pointers into two string literal objects, potentially non-unique objects associated with different evaluations of string-literals, that could both point to the same offset within one such object ([expr.const.core]/2, [basic.compound]/4, [lex.string]/9)";
+    case NotConst::LocalResult: return "its result points to or past an object with automatic storage duration created within its evaluation, which is not constexpr-referenceable where the result is used ([expr.const.init]/2, /3, [basic.compound]/6)";
+    case NotConst::ErroneousResult: return "its result object has a constituent value that is erroneous: a scalar its initialization does not initialize ([expr.const.const]/4, [intro.object]/12, [basic.indet]/1)";
+    case NotConst::StaticVar: return "control passes through a declaration of a block variable with static storage duration that is not usable in constant expressions ([expr.const.core]/2)";
+    default: return "the subset cannot decide";
+  }
+}
+// NotConstant.stops in Elab.lean: whether a verdict leaves the constant evaluation not in the reference yet rather than the
+// program ill-formed.
+inline bool notConstStops(NotConst r) {
+  return r == NotConst::Unknown || r == NotConst::TempResult || r == NotConst::TempPtr || r == NotConst::DynUnknownVia ||
+         r == NotConst::ConstexprCall || r == NotConst::NotYet;
+}
 // constEvalCall in Const.lean: `e` evaluated as a core constant expression in the machine's constant mode
 // ([expr.const.core]/2, [dcl.constexpr]/4), at the point the query describes.
 void constEvalCall(const Target& t, const Program& prog, Types& types, const ConstQuery& q, u32 e, ConstResult& out);
