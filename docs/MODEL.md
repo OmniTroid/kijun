@@ -1659,6 +1659,40 @@ or functional notation that casts away constness performs, and those stopped (S4
 snapshot of every program of `tests/run` and of `tests/deviations`, both tools, all dialects, orders and
 policies, is unchanged but `later-cast-away-const.cpp`'s (now `cast-away-const.cpp`).
 
+**[D]** (S54) Indirections and reference glvalues. The typed tree tells them apart: `TExpr.deref` (C++ `TK::Deref`) is
+the draft's indirection, unary `*` ([expr.unary.op]/1), a subscript `E1[E2]` (`*((E1)+(E2))`, [expr.sub]/1), `->` and
+`->*` (`(*(E1)).E2`, [expr.ref]/1), `*this`, and the operand of `typeid(*p)`; `TExpr.refGlv` (C++ `TK::RefGlv`, S54's
+first commit, behaviour-preserving) is the glvalue a reference designates, from the pointer value that stands for it: an
+id-expression or a member naming a reference (variables, static data members, reference members), a call of a function
+returning an lvalue reference (functions, member functions, operator and assignment operator calls), the reference
+parameter of the implicitly defined copy functions and their trivial forms, and `dynamic_cast` and `static_cast` to
+reference types (`dynCastRef`, `downcastRef`, and the identity form of `dynCastRef`). An indirection checks the storage of
+the object pointed to (`derefPtr`, `liveAlloc`: undefined for the null pointer value, past the end, and, [basic.compound]/6,
+through a pointer value not valid in the context of the evaluation, whose region of storage has ended; the message stays
+`[basic.life]`'s "use of an object outside its lifetime"); a reference's glvalue checks nothing (`refLoc`): [dcl.ref]/6's
+note, "The object designated by such a glvalue can be outside its lifetime", and binding ([dcl.init.ref]/5), naming,
+returning ([stmt.return]/6) and passing on a reference perform no indirection. What uses the object checks it, with the
+messages it had: the lvalue-to-rvalue conversion (`readAt`), modifications (`writeAt`), member access (`memberStep`),
+member function calls, `.*` (`memAccess`), `dynamic_cast` and `typeid` ([basic.life]/7, /8, [expr.dynamic.cast]/7,
+[expr.typeid]/4), conversions to virtual bases (`checkVirtual`); S43's check of [dcl.ref]/6's evaluation of a reference
+before its initialization is `readAt`'s, unchanged. `Alloc.live` is the storage, not the lifetime: it ends where the
+storage does (`kill`: a block's exit, a full-expression's end, a parameter's end by [expr.call]/7's policy, program
+termination); lifetimes end earlier through the construction states (a destructor's plan), union members (`setActive`)
+and the policy's parameter ends, so "an object outside its lifetime whose storage remains" is what those record, and a
+model of storage without objects is not needed by any program both compilers run. [I] (candidate Core issue) The draft is
+silent on a glvalue whose region of storage has ended: [basic.life]/8 speaks of the time "before the storage which the
+object occupied is reused or released", [basic.compound]/6 of pointer values only, and [dcl.ref]/6 makes binding undefined
+only where the object is not type-accessible. The subset binds, names, returns and passes on such a reference without
+undefined behavior, and makes any access to the object undefined (there is no object: [defns.undefined]'s omission), as
+it does for an object outside its lifetime; Clang's and GCC's constant evaluators agree (below). Bug found and fixed (both
+tools, present since references were evaluated as `deref`): a reference result designating a local of a function whose
+call has ended was called undefined where nothing accessed it (`int& r = f();` never read, `f();` discarded, `&r == &r`,
+`g(f())` bound; `ref-dangling-result-bound.cpp`, `-address-compare.cpp`, `param-reference-result-bound.cpp`), also in
+the constant mode (`constexpr-fn-dangling-reference-unused.cpp`). `Formal/RefGlv.lean`: `derefPtr_refLoc` (an indirection
+is a reference's glvalue followed by `liveAlloc`), `derefPtr_live` (they agree on live allocations, so every program whose
+reference glvalues designate live objects evaluates as before), `refLoc_state`, `refLoc_dead`, `evalL_refGlv`,
+`evalL_deref`.
+
 ### 9.2 Constant evaluation
 
 **[D]** [expr.const.core]/2: `E` is a core constant expression unless its
@@ -1782,7 +1816,8 @@ through the null pointer value or past the end, `E1.*E2` with the null member po
 pointers into different arrays are `undefined`; the read of an object through a pointer, a reference or `.*` is
 `read` when the object is not usable in constant expressions.
 
-[I] Still `unknown` (not in the reference yet, never ill-formed): comparisons of two pointers into string literal
+[I] Still `unknown` (not in the reference yet, never ill-formed): (lifted by S54, section 9.2's S54 [D]: constant
+evaluation records the evaluation; pointers into string literal objects of different element types still stop) comparisons of two pointers into string literal
 objects, which are potentially non-unique objects ([expr.const.core]/2's bullet on them needs the evaluations their
 values come from, which constant evaluation does not track; `p == p` included), and of pointers to `type_info`
 objects (whether `typeid(T)` gives one object is the implementation's, component 12); a value that points to or past an object with
@@ -1793,8 +1828,8 @@ catalogue `constexpr-automatic-reference`). Narrowed by S53 (the S53 [D] below):
 constant mode a pointer into a string literal object is associated with the evaluation of its string-literal, so `p == p`
 there is determinate and two evaluations are [expr.const.core]/2's bullet; a pointer to an outside object with automatic
 storage duration is represented within the evaluation and judged at the boundary by `constInitCx` as `&x` is. Without a
-call (the pure evaluators) this [I] is unchanged: `static_assert(p == p)` for a constexpr `p` into a string literal object
-still stops.
+call (the pure evaluators) this [I] was unchanged until S54: `static_assert(p == p)` for a constexpr `p` into a string
+literal object stopped; since S54 it holds.
 
 **[D]** (S46) Conversions between pointers to base and derived classes are constant ([conv.ptr]/3,
 [expr.static.cast]/10, /2): `constPtr` of `TExpr.upcast cls n p` gives the null pointer value for the null pointer
@@ -2309,11 +2344,10 @@ without constructors in the machine's constant mode (DESIGN.md component 7).
   (`couldOverlap`: the units agree wherever they overlap so placed; the draft's `b1`, `b2`, `b4` not constant, `b5`, `b6`
   false; `ill-` forms in the catalogue, GCC accepts them: `string-literal-nonunique-comparison-constant`), and two
   pointers into one are compared as any (`p == p`, `b3`, true). [D] (this draft) `p == p` is determinate: one pointer value
-  is associated with one evaluation, and the draft's `b3` says so. [I] A `CRoot.str` from outside the evaluation is a new
-  object for each conversion (`ConstStr.outside`): `Consts` does not record which evaluation of a string-literal gave the
-  value, so an equality comparison with another string literal object that could overlap it stops (not in the reference
-  yet, never ill-formed; `later-constexpr-fn-string-literal-outside-compare.cpp`, where `q`'s value is `p`'s); one value
-  read twice is one allocation (the outside object holding it is converted once), so `p == p` inside a body is true.
+  is associated with one evaluation, and the draft's `b3` says so. [I] (lifted by S54's [D] below) A `CRoot.str` from
+  outside the evaluation was a new object for each conversion (`ConstStr.outside`): `Consts` did not record which
+  evaluation of a string-literal gave the value, so an equality comparison with another string literal object that could
+  overlap it stopped; one value read twice is one allocation, so `p == p` inside a body is true.
   Pointers into string literal objects of different element types stop ([intro.object]/9 lets them have one address).
 - The boundary (`resultVal s`, `resultPtr`, `resultAt`; C++ `constEvalCall`, `Machine::resultPtr`), the inverse of
   `valOfC` on outside roots (`resultPtr_ofC`): the null pointer value is `CPtr.null`; a pointer into an outside object is
@@ -2353,9 +2387,9 @@ without constructors in the machine's constant mode (DESIGN.md component 7).
   as it judged `&x` ([expr.const.init]/2, /3).
 - Bugs of earlier steps found and fixed: the machine's [expr.eq]/4.1 (above); unary `+` on a pointer was called ill-formed
   (`+"foo"`, `+a`, `+p`; [expr.unary.op]/7 allows a prvalue of pointer type, after the array-to-pointer conversion;
-  `unary-plus-pointer.cpp`), both tools, since the first commit. Not fixed (CLAUDE.md "Next"): a call's reference result
-  designating an object whose lifetime has ended is an indirection in the machine (`.deref`), undefined, where
-  [dcl.ref]/6's note lets a reference be bound to it (an `int& r = self(1);` that never reads `r` is defined).
+  `unary-plus-pointer.cpp`), both tools, since the first commit. Not fixed by S53, fixed by S54 (section 9.1's S54 [D]): a
+  call's reference result designating an object whose lifetime has ended was an indirection in the machine (`.deref`),
+  undefined, where [dcl.ref]/6's note lets a reference be bound to it.
 - Every earlier outcome, message, layout and log is unchanged but those of programs whose constant evaluation stopped on
   what this slice lifts: the five `later-` programs (`constexpr-fn-pointer-parameter.cpp`, `-reference-parameter`,
   `-pointer-result`, `-class-object-read`, `constexpr-class-temporary-pointer-into-temporary.cpp`), two `later-` programs
@@ -2364,6 +2398,72 @@ without constructors in the machine's constant mode (DESIGN.md component 7).
   `cdtor-after-destruction-constant`), and two catalogue probes that now get the outcome their entries claim
   (`const-object-trivial-assignment-constant` ill-formed by [dcl.type.cv]/4, `const-aggregate-initialization-modification-constant`
   running); no program's verdict that `tempPtr` decided changed but the lifted one's.
+
+**[D]** (S54) What S53 left before slice 3.
+- Reference results of invocations (section 9.1's S54 [D]): a reference result designating a local whose storage has ended
+  is no longer an undefined indirection at the call, only at its use (`ill-constexpr-fn-dangling-reference-read.cpp`); at
+  the boundary it is `localResult` as a pointer result is ([expr.const.init]/2, /3: the glvalue result crosses as the pointer
+  to its object, S53's [D]; `ill-constexpr-fn-dangling-reference-result.cpp`); bound, passed on and compared by address and
+  never read, the evaluation is constant (`constexpr-fn-dangling-reference-unused.cpp`). `ill-constexpr-fn-local-pointer-read.cpp`,
+  `ill-constexpr-fn-dangling-result.cpp` and `constexpr-fn-dangling-compare.cpp` keep their outcomes. An indirection through
+  a dangling pointer is undefined, so not constant even where the lvalue is only bound (catalogue
+  `constexpr-indirection-dangling-pointer`: Clang and GCC accept it).
+- References to temporaries extended by calls ([class.temporary]/6, [expr.const.init]/1, /2): [D] the initializer of a
+  temporary a reference extends is the manifestly constant-evaluated part of the reference's initialization that the
+  constant mode computes; the temporary itself is the reference's (its lifetime is the reference's, its storage duration
+  the reference's, its ID the declaration's), not the evaluation's. So semantic analysis folds that initializer
+  (`Env.foldExtends`, C++ `foldExtends`: along `reachedExtends`' choices; a scalar's initializer to the literal of its
+  value by `Env.foldValue`, S52's `foldStep`; an aggregate's one scalar at a time; the `extend` keeps its temporary, storage
+  duration and type) before anything else in `Env.foldStep` (the address of an `extend` is constant whatever its
+  initializer, `constPath`), and `constInit`, `constInitCx`, `Env.storeConst` and S43's `extendedInits` judge
+  `const int& r = f();` as they judge `const int& r = 4;`: a constexpr reference so bound is constant-initialized and
+  usable (`constexpr-fn-reference-temporary-result.cpp`, lifted), a namespace-scope one too, before any dynamic
+  initialization ([basic.start.static]/2; `constexpr-fn-reference-temporary-order.cpp`: an earlier dynamic initialization
+  reads 4, Clang and GCC agree; before, dynamic, and the read was [dcl.ref]/6's undefined evaluation before the
+  initialization), an aggregate's reference member (`-member`), an aggregate class temporary (`-class`; GCC rejects reading
+  its member in a static_assert, catalogue `constexpr-reference-class-temporary` probe 6), a block constexpr reference (as
+  `constexpr const int& r = 4;`, catalogue `constexpr-automatic-reference` probe 10). A rule the folded initializer meets
+  makes a constexpr reference ill-formed (`ill-constexpr-fn-reference-temporary-not-constant.cpp`). A class temporary
+  whose initializer is a call stays slice 3's stop on class results. At the boundary (`resultAt`), a result into a
+  temporary a reference in an invoked function's body extends, whose block has ended, is `localResult` ([expr.const.init]/2:
+  the variable to whose lifetime it is extended is a local of the function; `ill-constexpr-fn-reference-temporary-local-result.cpp`);
+  one into the evaluated expression's own extended temporary, still live because the declaration owns it, is a stop that
+  no folded program reaches (a glvalue conditional whose condition only the constant mode decides). `Formal/FoldExtend.lean`
+  (`foldExtends_extend`, `foldExtends_var`, `_lit`, `_call`, `_zero`, `resultAt_extend_dead`); `Formal/ConstMode.lean`'s
+  `unfolded` and `foldStep_old` restated.
+- String literal objects across evaluations ([lex.string]/9, [basic.compound]/4, [intro.object]/9): [D] `CRoot.str` (and
+  `CBase.str`) records the evaluation of a string-literal a value is associated with: `some k`, an identity
+  `Env.storeConst` gives each pointer of a stored value that has none (`Env.identify`, `Env.nextStr`, kept by `Env.after`;
+  C++ `keepConst`, `Sema::nextStr`), so `q = p` and `id(p)` keep `p`'s, and the folded expression keeps it
+  (`TExpr.strLit`'s identity, C++ `TK::StrLit`'s `value`, written by `Env.litOfVal`; the run-time machine ignores it, sharing
+  equal string literals as its policy says); `none`, an evaluation within the constant evaluation under way (the pure
+  evaluators evaluate each string-literal of an expression once, so two `none`s are two evaluations). An identity rather
+  than the `Obj` and position of the producing evaluation: a value's evaluation is what [basic.compound]/4 associates, a
+  stored value may come from a call or from another variable, and only equality of identities is ever asked. The pure
+  `cmpPtr`: one identity, compared as any pointers into one object (`p == q`, `p + 1 - q`, `p < p + 1`); two evaluations,
+  [expr.const.core]/2's bullet (`PtrOrd.nonUnique`, `NotConstant.nonUnique` for `==`, `!=`) where `couldOverlap` holds, two
+  objects otherwise (`b5`, `b6`); different element types `unknown` (a stop). `couldOverlap` moved from the machine to
+  `Elab.lean` (C++ `couldOverlapUnits` in `lang.h`), so the pure evaluators and the machine's `nonUnique` decide one
+  question by one function (`Formal/StrIdentity.lean`: `cmpPtr_str_fresh_overlap`, `_apart`, `nonUnique_overlap`, `_apart`).
+  The machine's constant mode makes one allocation per identity (`constStr`, `ConstStr.ev`; `constStr_reuse`), so `eq(p,
+  q)` is true (`constexpr-fn-string-literal-outside-compare.cpp`, lifted) and values of two evaluations are two objects:
+  the draft's `b1`, `b2`, `b4` and their forms with constexpr variables are not constant (catalogue
+  `string-literal-nonunique-comparison-constant` probes 3 to 6, GCC accepts them). S41's [I] on comparisons of two pointers
+  into string literal objects (`unknown`, a stop, `p == p` included) is lifted; those into string literal objects of
+  different element types keep their stop, and so do `type_info` addresses. Bug found and fixed (both tools, since S41):
+  `"foo" - "foo"` was 0, the two evaluations taken for one array object; [expr.add]/5 makes the subtraction undefined if
+  they are two, so it is not constant (`CPtr.diff`, `CRoot.isFreshStr`; catalogue `string-literal-nonunique-subtraction-constant`,
+  GCC accepts it).
+- Automatic addresses through calls (S53's machinery, tested by S54): within a function body, static_assert, case labels
+  and constexpr variables calling constexpr functions with `&x` or a reference to an automatic constexpr `x`
+  (`constexpr-fn-automatic-address.cpp`); a constexpr pointer or reference at block scope from such a call is
+  constexpr-representable by [expr.const.init]/2 (the smallest non-block scopes enclosing `x` and the point are one function
+  parameter scope; catalogue `constexpr-automatic-reference` probes 8, 9: Clang and GCC reject, P2686R5); one with static
+  storage duration is not (`ill-constexpr-fn-automatic-address-static.cpp`), and a block static pointer so initialized is
+  initialized dynamically (`constexpr-fn-automatic-address-static-pointer.cpp`).
+- Every earlier outcome, message, layout and log is unchanged but those of `later-constexpr-fn-reference-temporary-result.cpp`
+  and `later-constexpr-fn-string-literal-outside-compare.cpp`, which run; no earlier test reached the forms whose behaviour
+  the bugs above changed.
 
 ### 9.3 Nondeterminism in reference mode
 
@@ -4169,6 +4269,51 @@ and `Env.inClass` in `formal/Cxx/Sema/Elab.lean`):
   address of an outside object or a string literal object, which the run time gives the same; one into an object
   created within the evaluation is never folded). The policy entry "they do" for equal string literals is the run-time
   machine's only (section 9.1).
+- **[D]** (S54) S53's leftovers (section 9.1's and 9.2's S54 [D]s). Probed with Clang 21 and GCC 16 (`-std=c++26`; binaries
+  with `-fsanitize=undefined`, AddressSanitizer not being runnable under the host's address-space limit): a dangling
+  reference result bound and never read, discarded, passed on and bound, bound to a base class (all run in both); `&r ==
+  &r` for one (1 in both; GCC's binary makes the reference refer to the null pointer value, `return &x;`'s transformation);
+  reads, writes, member reads and calls through one (undefined; both binaries read garbage or crash); `*p` for a dangling
+  pointer bound to a reference (undefined, `ub-deref-dangling-pointer-bind.cpp`; GCC's UBSan reports the null reference).
+  Bug found and fixed (both tools, since return statements entered the subset): `int& f() { int x = 1; return x; }` is
+  ill-formed ([expr.prim.id.unqual]/15: `x` is move-eligible, an xvalue, and a non-const lvalue reference does not bind to
+  it, [dcl.init.ref]/5), which both compilers diagnose; the subset accepted it, and `S f() { S s; return s; }` for a class
+  whose only copy constructor takes `S&` (`moveEligible`, C++ in the return statement; a move-eligible variable roots no
+  temporary, so `const int& f() { int x = 1; return x; }` binds directly, `bindRefOf`'s xvalue case now asking `boundTemp`
+  as its lvalue case does; `ill-return-move-eligible-*.cpp`, `return-move-eligible.cpp`; `ub-dangling-local.cpp`, which
+  relied on it, returns through a reference local now; `Formal/MoveEligible.lean`). [I] A throw-expression's operand is
+  not yet treated as move-eligible (the try-block condition of /15 needs the variable's block depth; CLAUDE.md "Next");
+  [except.throw]/5's check from a const lvalue already makes the `S(S&)` case ill-formed there. In constant evaluation both
+  accept a dangling reference result bound and never read, passed on, its address compared with itself and with
+  `nullptr`, and reject a read of it and a constexpr reference bound to it, as the draft does; both accept an indirection
+  through a dangling pointer whose lvalue is only bound, which the draft makes undefined ([basic.compound]/6; catalogue
+  `constexpr-indirection-dangling-pointer`). Policy consequence of [expr.call]/7 (`ParamEnd`): a reference to a parameter
+  returned by its function and read within the full-expression containing the call reads it under `itanium` for a class
+  with a destructor that is not trivial (destroyed at the end of the full-expression, `param-reference-result-class.cpp`,
+  as Clang's and GCC's binaries do with `const S& q = s; return q;`) and is undefined under `exit`; a parameter of scalar
+  type is destroyed when its function exits under both (`ub-param-reference-result-scalar.cpp`); a reference parameter's
+  temporary lasts to the end of the full-expression under both ([class.temporary]/6, `param-reference-result-reference.cpp`).
+  GCC makes `return s;` for a by-value class parameter `s` return a reference to the null pointer value, though it destroys
+  `s` at the end of the full-expression (catalogue `return-parameter-reference-null`). References to extended temporaries
+  from calls: Clang and GCC accept `constexpr const int& r = f();`, `f() + 1`, an aggregate's reference member, a class
+  temporary initialized with a call, and give 4 to an earlier dynamic initialization reading `const int& r = f();`; both
+  reject a block constexpr reference to such a temporary (P2686R5, catalogue `constexpr-automatic-reference` probe 10) and
+  a result into a temporary a body's reference extends (Clang already at the function: "returning reference to local
+  temporary object", an error in Clang 21). String literal objects: Clang follows the draft on every form (`p == q` for `q
+  = p` and for `id(p)`, `eq(p, q)`, `p + 1 - q`, `!eq(p, p + 1)`, `p != "bar"`; not constant: two variables of two
+  evaluations, two calls, a value from outside against a literal of the body, two aggregate members, `"foo" - "foo"`); GCC
+  accepts the non-constant ones (catalogue `string-literal-nonunique-comparison-constant` probes 3 to 6,
+  `string-literal-nonunique-subtraction-constant`). Bug found and fixed (both tools, since comparisons entered the
+  subset): two operands of array type to an equality or relational operator are ill-formed in this draft ([expr.eq]/1, /2,
+  [expr.rel]/1, /2: the array-to-pointer conversion is performed on an operand only if the other is a pointer, or for
+  equality a null pointer constant, and arrays are not scalar); the subset converted both (`a == b`, `a < b`,
+  `"foo" == "foo"`; `ill-equality-two-arrays.cpp`, `ill-relational-two-arrays.cpp`, `array-pointer-comparison.cpp`); GCC
+  accepts two string-literals (catalogue `string-literal-array-comparison`). Automatic addresses through calls: both accept every form within a body that
+  does not make a block constexpr pointer or reference to an automatic variable, and reject those (catalogue
+  `constexpr-automatic-reference` probes 8, 9); found, not fixed (CLAUDE.md "Next"): `&x` for a local `x` in a local
+  enumeration's enumerator or a local class's bit-field width or static_assert is an odr-use in a scope where `x` is not
+  odr-usable ([basic.def.odr]/10: the enumeration's and the class's scopes intervene), ill-formed, which Clang diagnoses and
+  GCC and the subset accept.
 - **[I]** (S40) `constexpr` or `inline` on an anonymous union stops ("'constexpr' or 'inline' on an anonymous
   union is not in the reference yet"): [class.union.anon]/1 defines the form without decl-specifiers, /2 allows
   `static`, and [dcl.constexpr]/1 allows `constexpr` only on the definition of a variable; Clang 21 rejects

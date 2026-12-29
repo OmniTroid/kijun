@@ -139,7 +139,9 @@ DESIGN.md, build order).
   functions, constructors and destructors declared and called at run time, with the invocation rules of
   [expr.const.core]/2 decidable without evaluating a body (S51, below); and the constant evaluation of calls of constexpr
   functions over scalars in the machine's constant mode, with the limits of [implimits] as policy entries (S52, below);
-  and pointers, references and class objects without constructors in that mode (S53, below).
+  and pointers, references and class objects without constructors in that mode (S53, below); and reference glvalues told
+  from indirections, references to temporaries extended by calls, and string literal identities across constant
+  evaluations (S54, below).
   `tests/run/run.py` checks each
   program's result against its expectation and against binaries built by the
   compilers.
@@ -1383,26 +1385,68 @@ DESIGN.md, build order).
   dropped; `Formal/Construction.lean`'s `inheritInto_params_first` restated for the constant mode's check;
   `Formal/ConstMono.lean`'s `constInit_mono` holds unchanged. Catalogue: `string-literal-nonunique-comparison-constant`
   (GCC, 2 probes), `past-the-end-complete-object-comparison-constant` (GCC).
+- S53's leftovers (S54, MODEL.md 9.1, 9.2 and 14, DESIGN.md component 7 and step 5). The typed tree tells the draft's
+  indirection (`TExpr.deref`: unary `*`, subscripts, `->`, `->*`, `*this`, `typeid(*p)`'s object) from the glvalue a
+  reference designates (`TExpr.refGlv`, C++ `TK::RefGlv`: variables, static and reference members of reference type,
+  calls returning lvalue references, the reference parameter of implicit copy functions, `dynamic_cast` and `static_cast`
+  to reference types), committed first with every snapshot unchanged; the machine checks an indirection's storage
+  (`derefPtr`; [basic.compound]/6) and a reference's glvalue nothing (`refLoc`; [dcl.ref]/6's note), the accesses checking
+  the object with their messages ([basic.life]/7, /8). [I] (candidate Core issue) binding, naming, returning and passing on
+  a reference to an object whose storage has ended is defined, only an access undefined (the draft is silent once the
+  storage is released). `Alloc.live` is the storage, the lifetime the construction states', union members' and the
+  policy's. Policy consequence ([expr.call]/7): a reference to a by-value class parameter with a destructor that is not
+  trivial, returned and read in the full-expression, reads it under `--param-end itanium`, undefined under `exit`
+  (`param-reference-result-class.cpp`). References to extended temporaries from calls: `Env.foldExtends` (C++
+  `foldExtends`) folds each extended temporary's initializer that the constant evaluation reaches, scalars to literals and
+  aggregates one scalar at a time (`Env.foldValue`, S52's `foldStep`), first in `Env.foldStep` (an `extend`'s address is
+  constant whatever its initializer), the `extend` keeping its ID, storage duration and type, so `const int& r = f();` is
+  judged as `const int& r = 4;` ([D]); `resultAt`: into a temporary a body's reference extends `localResult`, into the
+  expression's own still-live one a narrowed stop. String literal identities: `CRoot.str`, `CBase.str` and `TExpr.strLit`
+  carry the evaluation of the string-literal (`Option Nat`; `Env.identify`, `Env.nextStr` at `Env.storeConst`; C++
+  `keepConst`, `TK::StrLit`'s value, `ConstScalar::strEv`), the pure `cmpPtr` compares one identity as one object and two by
+  `couldOverlap` (`PtrOrd.nonUnique`), now `Elab.lean`'s (C++ `couldOverlapUnits` in `lang.h`) and shared with the
+  machine's `nonUnique`, which makes one allocation per identity (`constStr`, `ConstStr.ev`); S41's and S53's [I]s on string
+  literal comparisons lifted. Automatic addresses through calls tested (S53's machinery). No event, read or schema field.
+  Bugs of earlier steps found and fixed, in both tools: a dangling reference result was called undefined where nothing
+  accessed it (also in the constant mode); `"foo" - "foo"` was constant 0 (two evaluations taken for one array, [expr.add]/5);
+  move-eligible operands of return statements were lvalues ([expr.prim.id.unqual]/15: `int& f() { int x; return x; }` and
+  `S f() { S s; return s; }` with `S(S&)` were accepted; `moveEligible`, `bindRefOf`'s xvalue case asking `boundTemp`;
+  `ub-dangling-local.cpp` rewritten to return through a reference local); two operands of array type to `==`, `!=`, `<`,
+  `>`, `<=`, `>=` were converted to pointers ([expr.eq]/1, /2, [expr.rel]/1, /2: ill-formed). Every earlier outcome,
+  message, layout and log is unchanged but those of the two `later-` programs lifted
+  (`constexpr-fn-reference-temporary-result.cpp`, `constexpr-fn-string-literal-outside-compare.cpp`) and of
+  `ub-dangling-local.cpp` (ill-formed as it was written). `Formal/RefGlv.lean` (`derefPtr_refLoc`, `derefPtr_live`,
+  `refLoc_state`, `refLoc_dead`, `evalL_refGlv`, `evalL_deref`), `Formal/FoldExtend.lean` (`foldExtends_extend`,
+  `foldExtends_var`, `_lit`, `_call`, `_zero`, `resultAt_extend_dead`), `Formal/StrIdentity.lean` (`cmpPtr_str_self`,
+  `cmpPtr_str_fresh_overlap`, `_apart`, `nonUnique_overlap`, `_apart`, `diff_fresh`, `identifyStep_fresh`, `_other`,
+  `constStr_reuse`), `Formal/MoveEligible.lean` (`moveEligible_auto`, `_static`, `_expr`) prove the cheap properties;
+  `Formal/ConstMode.lean`'s `unfolded`, `foldStep_old`, `Formal/ConstValue.lean`'s `diff_add`, `constPath_reference`,
+  `Formal/AggRef.lean`'s and `Formal/ParamExt.lean`'s cast forms restated; `Formal/ConstMono.lean`'s `constInit_mono` holds,
+  its S45 copy reading `refGlv` as the `deref` it replaces. Catalogue: `constexpr-indirection-dangling-pointer` (Clang and
+  GCC), `return-parameter-reference-null`, `string-literal-nonunique-subtraction-constant`, `string-literal-array-comparison`
+  (GCC), probes 3 to 6 of `string-literal-nonunique-comparison-constant`, 8 to 10 of `constexpr-automatic-reference`, 6 of
+  `constexpr-reference-class-temporary`.
 - Next: the constant evaluation of calls of constexpr functions, as DESIGN.md component 7's [D] says, slices 3 and 4 (slices 1
-  and 2 are S52 and S53), first what S53 left: a result pointing into a temporary a reference extends within the
-  evaluation (fold the temporary's initializer instead, `later-constexpr-fn-reference-temporary-result.cpp`), the machine's
-  reference results of calls designating ended objects ([dcl.ref]/6's note: an indirection only where read), and string
-  values from outside the evaluation with the evaluation of their string-literal recorded in `Consts`
-  (`later-constexpr-fn-string-literal-outside-compare.cpp`); then
-  (3) constexpr constructors and destructors (`later-constexpr-fn-user-constructor-local.cpp`,
+  and 2 are S52 and S53, their leftovers S54): (3) constexpr constructors and destructors (`later-constexpr-fn-user-constructor-local.cpp`,
   `-nontrivial-destructor-local`, `-polymorphic-local`): class values and results (`later-constexpr-fn-class-result.cpp`), constant
   destruction, objects under construction ([class.cdtor]/5, /6) by the machine's construction states, when the constant
   mode's class parameters are destroyed (today only classes with trivial destructors are created), the S50 [I]s on dynamic types for
   objects created within the evaluation, virtual calls by the dynamic type with the snapshot's tables of final overriders
   (lifting `later-constexpr-constructor.cpp`, `later-constexpr-fn-virtual-call.cpp`, `-temporary-destructor`,
   `-constant-destruction`, `-inherited-constructor` and the 16 catalogue `.ce.cpp` probes of [class.cdtor] and
-  [class.base.init]/18 in constant evaluation); (4) member functions with `this` (`later-constexpr-fn-member-call.cpp`),
+  [class.base.init]/18 in constant evaluation), with a class temporary's initializer that is a call (S54's folding stops
+  there) and the still-live extended temporary of a glvalue conditional whose condition only the constant mode decides;
+  (4) member functions with `this` (`later-constexpr-fn-member-call.cpp`),
   the static_assert-message that is an expression (`later-static-assert-message-expression.cpp`), exceptions thrown and
   caught within an evaluation (the snapshot's exception tables), the other `type_info` members (`name()`, `before`,
   `hash_code`) once the header declares them `constexpr`, and a limit that makes a loop evaluating no full-expression
   ill-formed instead of a stop at the machine's step limit, if a policy entry is wanted for it; then `consteval` and
   immediate functions (`later-consteval.cpp`) and `std::is_constant_evaluated`; the host-stack check of DESIGN.md
   "Termination" before `--constexpr-depth` values above about 5,000 are supported.
+  Then S54's found, not fixed: [basic.def.odr]/10 for `&x` of a local in a local enumeration's enumerator and a local
+  class's bit-field width or static_assert (an odr-use where `x` is not odr-usable: ill-formed, Clang diagnoses it, GCC and
+  the subset accept it), and move-eligible operands of throw-expressions ([expr.prim.id.unqual]/15 with its try-block
+  condition, which needs the variable's block depth).
   After those, what S50 leaves: the
   dynamic types it reads as constexpr-unknown (a pointer operand `dynamic_cast<void*>(&d)` and objects reached through
   usable pointers and references, `dynUnknownVia`) if the draft settles them, and the dangling results of CWG1634 if it

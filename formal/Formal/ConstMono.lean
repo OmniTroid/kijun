@@ -2,7 +2,9 @@ import Lean
 import Cxx.Sema.Elab
 /-! `constInit` accepts every initializer it accepted before S46 (S46's and S47's open item, proved in S48; MODEL.md
 9.2). `S45.constEval`, `S45.constPtr`, `S45.constMemPtr` and `S45.constPath` are S45's evaluators, copied from commit
-5deac27, and `S45.constInit` S45's `constInit` over them (its text is today's).
+5deac27, and `S45.constInit` S45's `constInit` over them (its text is today's). S54 restated them for today's tree: S45's
+`constPath` reads `TExpr.refGlv` as the `deref` it replaces in reference glvalues, and string literal roots carry their
+evaluation's identity as S45's tree's would (`TExpr.strLit`'s), so the theorem keeps its meaning.
 
 - `mono_all`: wherever one of S45's four evaluators gives a value, today's gives the same value (S46 added only cases
   where they gave none: `constPtr` of `.upcast`, `.downcast` and `.downcastRef`, `constPath` of `.base` through a

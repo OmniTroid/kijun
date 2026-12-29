@@ -617,6 +617,22 @@ constant-evaluated, constant and not.
     policy (shared objects) is untouched.
   - Semantic analysis enters the constant mode where `whyNot` names `constexprCall` or `tempPtr`
     (`NotConstant.machine`), so a temporary holding a pointer into another needs no new representation in `CScalar`.
+- **[D]** (S54) What slice 2 left (MODEL.md 9.1's and 9.2's S54 [D]s).
+  - The typed tree tells the draft's indirection (`TExpr.deref`, which checks the storage of the object pointed to) from
+    the glvalue a reference designates (`TExpr.refGlv`, which checks nothing; the accesses do). A flag on `deref` was
+    considered; a node of its own keeps every structural match that asks for an indirection (subscripts above all) as it
+    was, and only the consumers that took `deref` generically take both.
+  - A reference to a temporary its initializer materializes and extends: semantic analysis folds the temporary's
+    initializer (`Env.foldExtends`), not the reference's whole initializer, since the temporary is the declaration's (its
+    lifetime and storage are the reference's) and only its initializer is computed; the folded `extend` is judged by the
+    pure evaluators as a literal initializer is. Considered: a constant value at the boundary for "a temporary the
+    expression's own reference extends", with its values, for `Consts` to keep; rejected, since the pure evaluators already
+    judge an `extend` with a literal initializer, and the boundary would need a second kind of root.
+  - String literal objects across evaluations: `CRoot.str` carries the identity of the evaluation of a string-literal
+    (`Env.nextStr`, given when `Env.storeConst` keeps a value), the folded `TExpr.strLit` keeps it, and the machine makes
+    one allocation per identity; `couldOverlap` is one function for the pure evaluators and the machine. Considered:
+    identities from the `Obj` and the position of the producing evaluation; rejected, since a value's evaluation may be
+    another variable's (`q = p`) or a call's, and only equality is asked.
 - Angelic rules (implicit object creation, integer-to-pointer) use
   candidate-set narrowing.
 - Evaluation contexts form a stack ([expr.const.reflect]/5). Effects on the
@@ -1004,7 +1020,9 @@ Where the work actually stands, and what was deliberately done out of order:
   pointer and reference parameters and results of constexpr functions, objects of class type read from outside the
   evaluation and created within it without constructors that are not trivial, pointer values crossing the boundary in
   both directions, the comparison and potentially non-unique object bullets of [expr.const.core]/2 in the constant mode,
-  and a temporary holding a pointer into another, no event, read or schema field new (S53, slice 2 of component 7), and so is
+  and a temporary holding a pointer into another, no event, read or schema field new (S53, slice 2 of component 7), and
+  reference glvalues told from indirections in the tree and the machine, references to temporaries extended by calls, and
+  the identity of string literal evaluations across constant evaluations, no event, read or schema field new (S54), and so is
   overloading of functions, member functions,
   constructors and assignment operators (S3, S4); templates are not.
 - Step 1 is built for what the subset uses (S6):
