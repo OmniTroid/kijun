@@ -610,8 +610,8 @@ def catalogue : List Entry := [
     switch := none
     clang := .lacks probed, gcc := .has probed, msvc := .unknown },
   { id := "constexpr-virtual-base", kind := .missing, rules := ["[class.default.ctor]/4", "[expr.const.init]", "[basic.start.static]/2", "[basic.types.general]/9", "[dcl.constexpr]/6"]
-    standard := "The implicitly-defined default constructor is constexpr, of a class with a virtual base class too, so a variable with static storage duration of such a class initialized by it is constant-initialized, before any dynamic initialization (probe 1); and such a class is a literal type, so `constexpr D d{};` is well-formed (probe 2, since S40); dynamic_cast from a pointer to the virtual base class subobject of such a constexpr object, in constant expressions (probe 3, S50), and [expr.dynamic.cast]/10's example as constant expressions (probe 4, S50)."
-    behavior := "Clang initializes the variable dynamically, in the order of the definitions, so an earlier dynamic initializer sees it zero-initialized, and rejects the constexpr variable, calling the type not literal."
+    standard := "The implicitly-defined default constructor is constexpr, of a class with a virtual base class too, so a variable with static storage duration of such a class initialized by it is constant-initialized, before any dynamic initialization (probe 1); and such a class is a literal type, so `constexpr D d{};` is well-formed (probe 2, since S40); dynamic_cast from a pointer to the virtual base class subobject of such a constexpr object, in constant expressions (probe 3, S50), and [expr.dynamic.cast]/10's example as constant expressions (probe 4, S50); a member of the virtual base class of such a constexpr object read through a base class (probe 5, S56), and constexpr constructors of such classes in constant evaluations and a constant-initialized namespace-scope object of one (probe 6, S56)."
+    behavior := "Clang initializes the variable dynamically, in the order of the definitions, so an earlier dynamic initializer sees it zero-initialized, and rejects the constexpr variable, calling the type not literal, and constexpr constructors and member functions of such a class (probe 6)."
     switch := none
     clang := .has probed, gcc := .lacks probed, msvc := .unknown },
   { id := "memptr-conversion-undefined-constant", kind := .extension, rules := ["[conv.mem]/2", "[expr.const.core]/2"]
@@ -660,8 +660,8 @@ def catalogue : List Entry := [
     switch := none
     clang := .has probed, gcc := .has probed, msvc := .unknown },
   { id := "cdtor-virtual-sibling-constant", kind := .extension, rules := ["[class.cdtor]/4", "[expr.const.core]/2"]
-    standard := "During the destruction of D's base class subobject B, a virtual call through an explicit class member access whose object expression refers to B's sibling A, a base class subobject of the complete object that is neither B nor a base of B, has undefined behavior, so it is not a core constant expression."
-    behavior := "Clang's and GCC's constant evaluations accept the call, Clang running A's own function and GCC D's final overrider."
+    standard := "During the destruction (probe 1) or the construction (probe 2, S56) of D's base class subobject B, a virtual call through an explicit class member access whose object expression refers to B's sibling A, a base class subobject of the complete object that is neither B nor a base of B, has undefined behavior, so it is not a core constant expression."
+    behavior := "Clang's and GCC's constant evaluations accept the call, Clang running A's own function and GCC D's final overrider in the destructor, both D's in the constructor."
     switch := none
     clang := .has probed, gcc := .has probed, msvc := .unknown },
   { id := "cdtor-own-initializer-constant", kind := .extension, rules := ["[basic.scope.pdecl]/1", "[class.cdtor]/1", "[class.cdtor]/3", "[expr.const.core]/2"]
@@ -684,6 +684,26 @@ def catalogue : List Entry := [
     behavior := "Clang's and GCC's constant evaluations accept the cast, giving the object whose base class subobject the operand points to."
     switch := none
     clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "typeid-cdtor-sibling-constant", kind := .extension, rules := ["[class.cdtor]/5", "[expr.const.core]/2"]
+    standard := "During the construction of D's base class subobject B, typeid of a glvalue that refers to B's sibling A, a base class subobject of the complete object that is neither B nor a base of B, has undefined behavior, so it is not a core constant expression (S56)."
+    behavior := "Clang's and GCC's constant evaluations accept it, giving the type_info of the dynamic type they record."
+    switch := none
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "typeid-constexpr-unknown-reference-parameter", kind := .extension, rules := ["[expr.const.core]/2", "[expr.const.core]/9", "[expr.typeid]/4"]
+    standard := "typeid of a reference parameter bound to an object not usable in constant expressions that the constant expression names (`static_assert(f(d))`, `typeid(a)` in f): /9 makes the dynamic type of `d` constexpr-unknown, so the typeid is not a core constant expression (S56)."
+    behavior := "Clang 21 accepts it, giving the type of the object; GCC rejects it."
+    switch := none
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown },
+  { id := "constexpr-virtual-call-virtual-base", kind := .missing, rules := ["[dcl.constexpr]/4", "[class.virtual]/2", "[expr.call]/2", "[expr.const.core]/2"]
+    standard := "A virtual call in a constant evaluation through a virtual base class subobject (or a base class of the most derived object that has it), whose final overrider is a member of another base class, runs that final overrider as at run time (S56)."
+    behavior := "GCC rejects the call (\"calling constexpr member function ... through virtual base subobject\"); Clang rejects constexpr member functions of a class with a virtual base class (catalogue `constexpr-virtual-base`)."
+    switch := none
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "constexpr-covariant-return-adjustment", kind := .missing, rules := ["[class.virtual]/9", "[dcl.constexpr]/4", "[expr.const.core]/2"]
+    standard := "A virtual call in a constant evaluation whose final overrider has a covariant return type converted to a base class subobject at a nonzero offset, its result stored in a local, is a constant expression with the converted pointer (S56)."
+    behavior := "GCC 16 stops with an internal compiler error (in cxx_eval_store_expression), a GCC bug; Clang evaluates it."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
   { id := "throw-copy-initialization", kind := .extension, rules := ["[except.throw]/5"]
     standard := "Copy-initialization of an object of the exception object's class T from an lvalue of type const T, in a context unrelated to T, shall be well-formed, and T's destructor is potentially invoked there: `throw S()` is ill-formed when S's copy constructor is deleted or inaccessible, though the prvalue initializes the exception object itself."
     behavior := "Clang and GCC check only the initialization the throw-expression performs, and accept `throw S()` for a class whose copy constructor is deleted or private."
