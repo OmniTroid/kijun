@@ -1214,6 +1214,11 @@ def catalogue : List Entry := [
     behavior := "GCC 16 accepts `static_assert(\"foo\" - \"foo\" == 0)`; Clang rejects it."
     switch := none
     clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "string-literal-array-comparison", kind := .extension, rules := ["[expr.eq]/1", "[expr.eq]/2"]
+    standard := "The array-to-pointer conversion is performed on an operand of an equality operator only if the other is a pointer or a null pointer constant, so two string-literals (of array type) compared are not converted, and the converted operands shall have scalar type: `\"foo\" == \"foo\"` is ill-formed (S54; before, the subset converted both)."
+    behavior := "GCC 16 accepts the comparison of two string-literals (it rejects two arrays of another kind, `a == b`); Clang rejects both."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
   { id := "past-the-end-complete-object-comparison-constant", kind := .extension, rules := ["[expr.eq]/4", "[expr.const.core]/2"]
     standard := "The equality comparison of a pointer past the end of one complete object with a pointer representing the address of another complete object has an unspecified result ([expr.eq]/4.1), so it is not a core constant expression: `a + 2 == b` for `int a[2], b[2];` in a constexpr function's body (S53)."
     behavior := "GCC 16 accepts it (false); Clang rejects it."

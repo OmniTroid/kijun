@@ -3478,9 +3478,10 @@ def bindRefOf (conv : Ty → R → Except Err TExpr) (env : Env) (c : Bool) (t :
     -- a cast's lvalue that designates a temporary (S43) binds it as an xvalue of it would
     if ownRule && boundTemp r.e then temporary else pure (.addr r.e, none)
   else if !c then err env "a reference to a non-const type cannot bind to this expression"
-  -- [dcl.init.ref]/5.3: an xvalue binds directly; it designates a subobject of a temporary
+  -- [dcl.init.ref]/5.3: an xvalue binds directly; it designates a subobject of a temporary, or (S54) a move-eligible
+  -- variable (`moveEligible`), which is not one
   else if r.cat == .xvalue && compatible then
-    if ownRule then temporary else pure (.addr r.e, none)
+    if ownRule && boundTemp r.e then temporary else pure (.addr r.e, none)
   else do
     -- the expression is converted to a prvalue of the referenced type, which is materialized
     let v ← conv t r
@@ -6032,6 +6033,13 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
         let cb ← toBool env rb
         pure (prInt .bool (if op == "&&" then .logAnd ca cb else .logOr ca cb))
       else if op == "<=>" then err env "'<=>' is not in the reference yet"
+      -- [expr.eq]/1, /2, [expr.rel]/1, /2 (S54): the array-to-pointer conversion is performed on an operand only if the
+      -- other is a pointer (or, for equality, a null pointer constant), so two operands of array type stay arrays, which
+      -- are not scalar (before S54 both were converted, a bug: `"foo" == "foo"`, `a == b` accepted)
+      else if (op == "==" || op == "!=" || op == "<" || op == ">" || op == "<=" || op == ">=") &&
+          (match ra.ty, rb.ty with | .array .., .array .. => true | _, _ => false) then
+        err env (if op == "==" || op == "!=" then "two operands of array type to an equality operator are not converted to pointers, and arrays are not scalar ([expr.eq]/1, /2)"
+          else "two operands of array type to a relational operator are not converted to pointers, and arrays are not scalar ([expr.rel]/1, /2)")
       -- [over.match.oper]/3: `x == y` and `x != y` have the member candidates `operator==` of either
       -- operand's class, reversed or rewritten (/3.4); only the implementation's `type_info` declares one
       -- (component 12)
@@ -7138,6 +7146,19 @@ def countInit (fuel : Nat) (env : Env) (et : Ty) (cs : List Init) (k : Nat) : Ex
       let (_, rest) ← initElided 1000000 env et [] cs
       -- an element that uses no clause (an array of no elements) ends the count
       if rest.length == cs.length then pure k else countInit fuel env et rest (k + 1)
+
+/-- [expr.prim.id.unqual]/15 (S54): the (possibly parenthesized) operand of a return statement that is an id-expression
+designating an implicitly movable entity, "a variable with automatic storage duration that is ... a non-volatile object"
+(a local or a parameter of the function, `TExpr.var` without static storage duration; the subset has no volatile, no
+rvalue references, no lambdas or coroutines, so every intervening scope is a block scope), is move-eligible: an xvalue.
+Before S54 an lvalue, a bug: `int& f() { int x = 1; return x; }` was accepted (a non-const lvalue reference does not bind
+to an xvalue, [dcl.init.ref]/5), and so was `S f() { S s; return s; }` for a class whose copy constructor takes `S&`.
+[I] A throw-expression's operand, also move-eligible where no try-block's scope intervenes, is not yet treated so
+(CLAUDE.md "Next"). -/
+def moveEligible (e : Expr) (r : R) : R :=
+  match e, r.e with
+  | .ident .., .var (.var _) false => if r.cat == .lvalue then { r with cat := .xvalue } else r
+  | _, _ => r
 
 /-- The case and default labels of a switch body, not entering nested switches
 ([stmt.switch]/4). -/
@@ -9733,11 +9754,11 @@ def elabStmt (fuel : Nat) (env : Env) : Stmt → Except Err (Env × TStmt)
         if bindsTemp env rt v then err env "a return statement binds a reference to a temporary"
         else pure (env, .ret line (some v))
       | some e, .ref c t => do
-        let r ← elabExpr 100000 env e
+        let r := moveEligible e (← elabExpr 100000 env e)
         let (p, _) ← bindRef env c t r .returned
         pure (env, .ret line (some p))
       | some e, rt => do
-        let r ← elabExpr 100000 env e
+        let r := moveEligible e (← elabExpr 100000 env e)
         env.dtorCheck rt                                      -- [stmt.return]/3
         let v ← convertTo env rt r
         if bindsTemp env rt v then err env "a return statement binds a reference to a temporary"   -- [stmt.return]/6

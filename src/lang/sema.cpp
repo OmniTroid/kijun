@@ -4136,9 +4136,10 @@ struct Sema {
       return true;
     }
     if (!c) return err("a reference to a non-const type cannot bind to this expression");
-    // [dcl.init.ref]/5.3: an xvalue binds directly; it designates a subobject of a temporary
+    // [dcl.init.ref]/5.3: an xvalue binds directly; it designates a subobject of a temporary, or (S54) a move-eligible
+    // variable, which is not one
     if (r.xv && compatible) {
-      if (ownRule) return temporary();
+      if (ownRule && boundTemp(r.e)) return temporary();
       out = un(TK::Addr, r.e);
       return true;
     }
@@ -5110,6 +5111,14 @@ struct Sema {
           return true;
         }
         if (x.op == Str("<=>")) return err("'<=>' is not in the reference yet");
+        // [expr.eq]/1, /2, [expr.rel]/1, /2 (S54): two operands of array type are not converted to pointers
+        {
+          bool eq = x.op == Str("==") || x.op == Str("!=");
+          bool rel = x.op == Str("<") || x.op == Str(">") || x.op == Str("<=") || x.op == Str(">=");
+          if ((eq || rel) && isArray(a.ty) && isArray(b.ty))
+            return err(eq ? "two operands of array type to an equality operator are not converted to pointers, and arrays are not scalar ([expr.eq]/1, /2)"
+                          : "two operands of array type to a relational operator are not converted to pointers, and arrays are not scalar ([expr.rel]/1, /2)");
+        }
         // [over.match.oper]/3: `x == y` and `x != y` have the member candidates `operator==` of either
         // operand's class, reversed or rewritten (/3.4); only the implementation's `type_info` declares
         // one (component 12)
@@ -14380,6 +14389,13 @@ struct Sema {
           }
         } else {
           if (!expr(x.e, r)) return false;
+          // [expr.prim.id.unqual]/15 (S54; moveEligible in Elab.lean): an id-expression designating a variable with
+          // automatic storage duration that is an object is move-eligible, an xvalue
+          if (rx.kind == EKind::Ident && prog.exprs[r.e].kind == TK::Var && !prog.exprs[r.e].flag &&
+              prog.exprs[r.e].obj.var.v != NONE && r.lvalue) {
+            r.lvalue = false;
+            r.xv = true;
+          }
           if (!ref && !dtorCheck(retTy)) return false;   // [stmt.return]/3
           if (ref ? !bindRef(retTy, r, RefUse::Returned, v, unused) : !convertTo(retTy, r, v)) return false;
           if (!ref && bindsTemp(retTy, v)) return err("a return statement binds a reference to a temporary");   // [stmt.return]/6
