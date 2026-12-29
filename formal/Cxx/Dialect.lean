@@ -1193,7 +1193,17 @@ def catalogue : List Entry := [
     standard := "[I] By the letter of [expr.cast]/4, `(S&)CS{1}` for `typedef const S CS;` is a static_cast to `const S&` binding the prvalue's temporary followed by a const_cast, well-formed (CWG 2878, open, which has this form as `(B&)f()`; the reference stops, MODEL.md 14)."
     behavior := "Clang 21 rejects it (\"C-style cast from rvalue to reference type\"); GCC 16 accepts it."
     switch := none
-    clang := .has probed, gcc := .lacks probed, msvc := .unknown }
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown },
+  { id := "string-literal-nonunique-comparison-constant", kind := .extension, rules := ["[expr.const.core]/2", "[basic.compound]/4", "[lex.string]/9"]
+    standard := "An equality operator comparing pointers to potentially non-unique objects whose values are associated with different evaluations, which can both point to the same offset within one such object, is not a core constant expression: `lit() == lit()` for `constexpr const char* lit() { return \"foo\"; }` (the draft's `b2`, probe 1) and `+\"foo\" == \"foo\"` in a body (its `b1`, probe 2; S53)."
+    behavior := "GCC 16 accepts the static_assert (true); Clang rejects it."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "past-the-end-complete-object-comparison-constant", kind := .extension, rules := ["[expr.eq]/4", "[expr.const.core]/2"]
+    standard := "The equality comparison of a pointer past the end of one complete object with a pointer representing the address of another complete object has an unspecified result ([expr.eq]/4.1), so it is not a core constant expression: `a + 2 == b` for `int a[2], b[2];` in a constexpr function's body (S53)."
+    behavior := "GCC 16 accepts it (false); Clang rejects it."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown }
 ]
 
 /-- The catalogue and the dialects agree: where an entry is modelled and a compiler's
