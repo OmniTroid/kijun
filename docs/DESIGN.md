@@ -592,6 +592,31 @@ constant-evaluated, constant and not.
   a parameter without a recorded point of destruction ends when its function exits, which is what the sequencing step
   gives every parameter the constant mode creates (scalars). Cost (a performance item, CLAUDE.md "Next"): each evaluation builds the
   snapshot's list of definitions (Lean) and makes a fresh machine; nothing is reused across points.
+- **[D]** (S53) Slice 2: pointers, references and class objects without constructors (MODEL.md 9.2's S53 [D]).
+  - The values between `Consts` and the machine: one conversion each way, inverse on outside roots
+    (`Formal/ConstPtr.lean`, `resultPtr_ofC`). Into the machine, `valOfC`: `CVal.int` and `CVal.memPtr` as they are,
+    `CPtr.elem loc i n single` the machine's `Ptr.ofC` into the allocation of its root, an outside object made on demand
+    (`outsideVarF`, one per evaluation, registered before its values are converted) or a string literal object of the
+    evaluation; `CRoot.typeInfo` stops, the snapshot having no `Program.typeInfos`. Out of the machine, `resultPtr`:
+    from `State.outside` (`OutsideObj`, which now records the static storage duration the name gave) and `State.cstrs`;
+    a pointer into an object created within the evaluation is never a value at the boundary (`localResult` by
+    [expr.const.init]/2, /3, `tempResult` for a temporary). The C++ interface carries the values as `ConstScalar`
+    (`lang.h`), which `Sema` converts to and from its `CVal` (`toScalar`, `ofScalar`) and the machine to and from `Val`.
+    Considered: keeping a pointer's `CVal` inside the machine (a `Val.cptr` case) and reading through it with the pure
+    evaluators; rejected, since every machine operation (arithmetic, comparison, subscripts, writes to objects created
+    within the evaluation) would need a second case, and object identity is what allocations already give.
+  - Glvalues: a glvalue result crosses the boundary as the pointer to its object, a reference's initializer being the
+    address of its glvalue (`TExpr.addr`), as `Consts` keeps references; no `CLoc` result was needed.
+  - Class objects the constant mode creates: every class type is an allocation (`alloc` no longer stops); what the
+    creation and destruction invoke is checked where the machine meets it (constructors that are not trivial and
+    inherited ones, records of dynamic types, destructors that are not trivial, the last by a predicate the query gives,
+    since the snapshot has no plans of destruction), each a stop of slice 3. This keeps the checks at the steps that
+    would run the functions, so slice 3 replaces each stop by the step.
+  - String literal objects: each evaluation of a string-literal in the constant mode is its own allocation, so the
+    machine can decide [expr.const.core]/2's bullet on potentially non-unique objects by allocations; the run-time
+    policy (shared objects) is untouched.
+  - Semantic analysis enters the constant mode where `whyNot` names `constexprCall` or `tempPtr`
+    (`NotConstant.machine`), so a temporary holding a pointer into another needs no new representation in `CScalar`.
 - Angelic rules (implicit object creation, integer-to-pointer) use
   candidate-set narrowing.
 - Evaluation contexts form a stack ([expr.const.reflect]/5). Effects on the
@@ -975,7 +1000,11 @@ Where the work actually stands, and what was deliberately done out of order:
   [expr.const.core]/2 the machine meets a cited check, the depth of constexpr invocations and the count of
   full-expressions policy entries ([implimits]), for static_assert-declarations, constexpr and potentially-constant
   variables, enumerators, bit-field widths, case labels, narrowing, static data members and the constant initialization
-  of variables with static storage duration, no event, read or schema field new (S52, slice 1 of component 7), and so is
+  of variables with static storage duration, no event, read or schema field new (S52, slice 1 of component 7), and
+  pointer and reference parameters and results of constexpr functions, objects of class type read from outside the
+  evaluation and created within it without constructors that are not trivial, pointer values crossing the boundary in
+  both directions, the comparison and potentially non-unique object bullets of [expr.const.core]/2 in the constant mode,
+  and a temporary holding a pointer into another, no event, read or schema field new (S53, slice 2 of component 7), and so is
   overloading of functions, member functions,
   constructors and assignment operators (S3, S4); templates are not.
 - Step 1 is built for what the subset uses (S6):

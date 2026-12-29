@@ -1216,7 +1216,13 @@ constant mode's query otherwise (`ConstMode`, section 9.2's S52 [D]; both consta
 evaluated (`State.cexprs`, [implimits]) and holds the objects whose lifetime did not begin within the evaluation, each
 an allocation made the first time the evaluation names it with whether it is usable in constant expressions
 (`State.outside`): "readable-in-this-evaluation" above. Reference execution never sets them, and every check they feed
-is a no-op there (`outside` is empty, `cmode` none).
+is a no-op there (`outside` is empty, `cmode` none). S53: each outside object is an `OutsideObj` (its object, allocation,
+usability and the static storage duration its name gave, for the boundary); the state also holds the constant mode's
+string literal objects (`State.cstrs`, `ConstStr`: one per evaluation of a string-literal, or per conversion of a value
+from outside, `outside`) and the allocations of the temporaries created within the evaluation (`State.ctemps`) and of
+those a reference extends (`State.cextends`), which the boundary reads (section 9.2's S53 [D]); all empty in reference
+execution. Its string literal objects are not shared, so the policy "they do" (section 14) is the run-time machine's
+only.
 
 **[I]** (S18, `MemPtrV` in `formal/Cxx/Sema/MemPtr.lean`, mirrored by `src/lang/memptr.h`) A pointer to
 data member value of type `T X::*` that is not null is the class `cls` of which the original member is
@@ -1783,7 +1789,12 @@ objects (whether `typeid(T)` gives one object is the implementation's, component
 automatic storage duration, which is not kept: whether it is constexpr-representable ([expr.const.init]/3) depends
 on the point of the use (a local class's member function is another function parameter scope), so a variable holding
 one stays in `Env.unread` and its uses in constant expressions stop (Clang and GCC reject such variables anyway,
-catalogue `constexpr-automatic-reference`).
+catalogue `constexpr-automatic-reference`). Narrowed by S53 (the S53 [D] below): within an evaluation of the machine's
+constant mode a pointer into a string literal object is associated with the evaluation of its string-literal, so `p == p`
+there is determinate and two evaluations are [expr.const.core]/2's bullet; a pointer to an outside object with automatic
+storage duration is represented within the evaluation and judged at the boundary by `constInitCx` as `&x` is. Without a
+call (the pure evaluators) this [I] is unchanged: `static_assert(p == p)` for a constexpr `p` into a string literal object
+still stops.
 
 **[D]** (S46) Conversions between pointers to base and derived classes are constant ([conv.ptr]/3,
 [expr.static.cast]/10, /2): `constPtr` of `TExpr.upcast cls n p` gives the null pointer value for the null pointer
@@ -1882,7 +1893,9 @@ references treat as `unknown`; `later-constexpr-class-temporary-pointer-into-tem
 T&>(T{1}).v}`, which Clang and GCC accept). Without the constant evaluation of calls of constexpr functions (S51 declares
 them, evaluates none) no other form the subset can write gives one.
 Before S49 every pointer scalar stopped (`constexpr-class-temporary-pointer-member.cpp`, `S{&g}.p == &g`), and so did a
-bit-field of a temporary (now read, below).
+bit-field of a temporary (now read, below). Lifted by S53: where `whyNot` names `tempPtr` the machine's constant mode
+evaluates the expression (`NotConstant.machine`), which represents temporaries as it represents every object
+(`constexpr-class-temporary-pointer-into-temporary.cpp`); `CScalar` keeps its representation for the pure evaluators.
 
 **[D]** (S49) Bit-fields in constant evaluation. A constant object's or a temporary's scalars are kept by their paths
 (`Consts.vals`, `CRoot.temp`), a bit-field's at the path of its member ([class.bit]/1: a bit-field is a non-static data
@@ -2204,10 +2217,10 @@ component 7) on bodies over scalars.
   object of class type, a value of pointer or pointer to member type, or a usable variable whose value `Consts` does not
   represent stops (slice 2).
 - The boundary (`resultVal`, C++ in `constEvalCall`): an integer, `bool`, enumeration or floating-point result converts
-  to `CVal.int` of the same value or encoding (`resultVal_int`); a pointer, pointer to member or class result stops,
-  naming the slice that lifts it (`resultVal_ptr`, `resultVal_obj`). Also stops in slice 1: a parameter or result of
-  pointer or reference type (`constInvoke`, slice 2), an object of class type created within the evaluation (`alloc`,
-  slices 2 and 3), a class prvalue result (`noResult`, slice 3).
+  to `CVal.int` of the same value or encoding (`resultVal_int`); in S52 a pointer, pointer to member or class result
+  stopped, naming the slice that lifts it, and so did a parameter or result of pointer or reference type (`constInvoke`)
+  and an object of class type created within the evaluation (`alloc`); S53 (below) lifts these but the class results
+  (`noResult`, `resultVal_obj`, slice 3).
 - Semantic analysis (`Elab.lean`, C++ `sema.cpp`): `Env.constValue` is today's `constEval`, `constPtr`, `constMemPtr`
   where one gives a value, the constant mode only where they give none and `whyNot` names `constexprCall`
   (`constValue_constEval`, `constValue_not_call`); `Env.constInt` its integer. Its sites: static_assert's condition
@@ -2226,13 +2239,131 @@ component 7) on bodies over scalars.
   (`foldCalls_old`), so `constInit_mono` holds as it was. [I] The folded literal stands for the value [dcl.constexpr]/4
   gives the call at run time too: within a constant evaluation the open orders are lexical, and a constant evaluation's
   side effects are on objects created within it, so no order the policy chooses at run time could give another value.
-- What stops, and which slice of CLAUDE.md "Next" lifts it: pointer and reference parameters and results, objects of class
-  type created within the evaluation or read from outside it, pointer values of outside objects (slice 2); class
-  results, constructors and destructors, virtual calls (slice 3); member function calls with `this`, handlers within the
-  evaluation (slice 4); a loop without a full-expression that never ends meets the machine's step limit (a stop, not
-  [implimits]'s; Clang and GCC reject `for (;;) {}` by their step limits).
+- What stops, and which slice of CLAUDE.md "Next" lifts it (rewritten by S53, whose [D] below lifts slice 2): class
+  results, constructors that are not trivial and inherited constructors, destructors that are not trivial, objects of
+  polymorphic classes and of classes with virtual base classes, constant destruction, virtual calls (slice 3); member
+  function calls with `this`, handlers within the evaluation (slice 4); a result pointing into a temporary a reference
+  extends within the evaluation (`const int& r = f();` for a prvalue `f()`, `later-constexpr-fn-reference-temporary-result.cpp`)
+  and comparisons of string literal objects whose values come from outside the evaluation (S53's [I]s below); a loop
+  without a full-expression that never ends meets the machine's step limit (a stop, not [implimits]'s; Clang and GCC
+  reject `for (;;) {}` by their step limits).
 - No bug of earlier steps was found: every earlier outcome, message, layout and log is unchanged but those of programs
   whose constant expressions or constant initializers call constexpr functions (section 14, S52).
+
+**[D]** (S53) The constant evaluation of calls of constexpr functions, slice 2: pointers, references and class objects
+without constructors in the machine's constant mode (DESIGN.md component 7).
+- Parameters and results of pointer, reference and pointer to member type (`constInvoke`; C++ the same): passed and
+  returned as the machine passes them. A reference parameter binds an outside object, an object created within the
+  evaluation, or the temporary its argument materializes ([dcl.init.ref]/5), whose lifetime began within the evaluation
+  (its reads constant) and ends at the end of the full-expression containing the call ([class.temporary]/6's first
+  exception: `twice(1 + 2)`, `constexpr-fn-reference-parameter.cpp`). `paramEnds`: every parameter of the snapshot ends
+  when its function exits, which `Sequencing.paramAtEnd` gives for a type that is not a class under either choice; for a
+  class parameter it is `ParamEnd.atExit`'s, unobservable within the evaluation (only classes with trivial destructors are
+  created, below) and not at the boundary either ([expr.const.init]/2: a pointer to a parameter is not
+  constexpr-referenceable after the call either way).
+- Outside objects (`outsideVarF`, C++ `outsideVarF`): an object whose lifetime did not begin within the evaluation, of
+  any type, is an allocation made the first time the evaluation names it, registered (`State.outside`, now `OutsideObj`
+  with its static storage duration, for the boundary) before its values are converted, so a value pointing into its own
+  object finds it (`n.self->v`). A usable one's cells are `Consts.vals`' by `L.cellIndex` of each path, oldest write first
+  (`outsideCells`): members, base class subobjects, array elements, and each union on a write's path made to have the
+  member the write goes through active, its scalars zero (`activeCells`), so the active member is the one of the last
+  write below it, as `constCell` reads it; the values of pointer and pointer to member type convert by `valOfC` (C++
+  `valOfC` over the interface's `ConstScalar`): `CVal.memPtr` is `Val.memPtr`; `CPtr.elem loc i n single` is `Ptr.ofC`
+  of the allocation of its root, `.elem` of the array or `.whole` of an object that is not an array element; the root
+  `CRoot.obj` is the outside object (one allocation per evaluation, so `&a == &a`), `CRoot.str` a string literal object
+  of the evaluation (`constStr`, `ConstStr.outside`), `CRoot.typeInfo` a stop (the snapshot has no `Program.typeInfos`,
+  decided at the end). An object of a polymorphic class or of a class with a virtual base class (`hasDynamic`: cells that
+  hold records of the dynamic type) stops, slice 3; writing the most derived object's record from `Consts.dynKnown` was
+  not free (the records' paths are the constructors' plans), so it is left to slice 3. A reference variable usable in
+  constant expressions designates its referent by the pointer `Consts` keeps for it, the cell of its allocation.
+- Objects of class type created within the evaluation (`alloc`, C++ `alloc`, which no longer stops): locals,
+  temporaries, parameters by value and array elements of any class type are allocations; what their creation and
+  destruction invoke is checked where the machine meets it: `ctorInto`, `inheritInto`, `inheritedInto` (an invocation of
+  a constructor that is not trivial or of an inherited constructor, the machine's `.ctor`, `.inherit`, `.inherited`), a
+  `.setDynamic` step (an object of a polymorphic class or of a class with a virtual base class: the implicitly defined
+  default constructor performed in place sets its records), `destroyAll` and C++ `full`'s loops (a destructor that is
+  not trivial, `ConstMode.nontrivialDtor` from `ClassInfo.trivialDtor`, since the snapshot has no plans of
+  destruction), each not in the reference yet (slice 3). What runs: aggregate initialization (brace elision,
+  designators, default member initializers evaluated in the constant mode), value- and zero-initialization, implicitly
+  defined default constructors performed in place, and copies and assignments by trivial copy/move constructors and
+  assignment operators (cells copied); these are constexpr ([class.default.ctor]/4: "The implicitly-defined default
+  constructor is constexpr"; [class.copy.ctor]/12, [class.copy.assign]/10; [class.dtor]/9: "A defaulted destructor is a
+  constexpr destructor"), and the machine invokes no function for them. Writes to these objects are constant (their
+  lifetime began within the evaluation); a union's active member changes as the machine changes it, and a read of an
+  inactive one is the machine's `.undefined` stop. [I] (MODEL 14) the classes so created are literal types
+  ([basic.types.general]/9: a constexpr destructor, and an aggregate or an implicitly declared constexpr constructor),
+  so the lvalue-to-rvalue and modification bullets' "of literal type" holds without a check.
+- Comparisons ([expr.const.core]/2's comparison bullet): `ptrCmp`'s `.unspecified` stops are `NotConstant.unspecified`;
+  compared with `cmpPtr` case by case: equality of two complete objects' pointers is unspecified only where one
+  represents the address of a complete object and the other the address past the end of another ([expr.eq]/4.1, now in
+  `ptrCmp` too, below); relational comparisons of pointers into two objects (an outside object against one created within
+  the evaluation among them), and of pointers not ordered by [expr.rel]/4 (base class subobjects, union members), are
+  unspecified in both. Bug found and fixed (the machine, both tools, also at run time): `ptrCmp` called every past-the-end
+  pointer against a pointer into another object unspecified, where [expr.eq]/4.3 makes `a + 2 == b + 1` for `int a[2],
+  b[2];` unequal (`constexpr-fn-past-end-compare.cpp`; Clang and GCC agree; GCC also accepts the unspecified `a + 2 == b`,
+  catalogue `past-the-end-complete-object-comparison-constant`).
+- String literal objects ([lex.string]/9, [intro.object]/9, [basic.compound]/4): in the constant mode each evaluation of
+  a string-literal is an object of its own (`constStr`; the run-time policy "they do" applies outside the constant mode
+  only), and `ptrCmp`'s equality of pointers into two of them is [expr.const.core]/2's bullet on potentially non-unique
+  objects (`nonUnique`, `NotConstant.nonUnique`) where one string literal object could hold both at one offset
+  (`couldOverlap`: the units agree wherever they overlap so placed; the draft's `b1`, `b2`, `b4` not constant, `b5`, `b6`
+  false; `ill-` forms in the catalogue, GCC accepts them: `string-literal-nonunique-comparison-constant`), and two
+  pointers into one are compared as any (`p == p`, `b3`, true). [D] (this draft) `p == p` is determinate: one pointer value
+  is associated with one evaluation, and the draft's `b3` says so. [I] A `CRoot.str` from outside the evaluation is a new
+  object for each conversion (`ConstStr.outside`): `Consts` does not record which evaluation of a string-literal gave the
+  value, so an equality comparison with another string literal object that could overlap it stops (not in the reference
+  yet, never ill-formed; `later-constexpr-fn-string-literal-outside-compare.cpp`, where `q`'s value is `p`'s); one value
+  read twice is one allocation (the outside object holding it is converted once), so `p == p` inside a body is true.
+  Pointers into string literal objects of different element types stop ([intro.object]/9 lets them have one address).
+- The boundary (`resultVal s`, `resultPtr`, `resultAt`; C++ `constEvalCall`, `Machine::resultPtr`), the inverse of
+  `valOfC` on outside roots (`resultPtr_ofC`): the null pointer value is `CPtr.null`; a pointer into an outside object is
+  `CPtr.elem` of `CRoot.obj` (its static storage duration as named), the path, element and bound (an object that is not an
+  array element the single element of an array of one); into a string literal object of the evaluation `CRoot.str` of its
+  units; `Val.memPtr` is `CVal.memPtr`. A pointer into an object created within the evaluation, whose lifetime has ended:
+  into a temporary of the temporary materialization conversion `tempResult` (S48's [I], CWG1634); into a temporary a
+  reference extends within the evaluation a stop ([I]: semantic analysis would have to fold the temporary's initializer
+  instead, `later-constexpr-fn-reference-temporary-result.cpp`); into a variable or a parameter of a function the
+  evaluation invoked `NotConstant.localResult`: not constexpr-referenceable from any point it is used at
+  ([expr.const.init]/2: the smallest scope enclosing that variable that is not a block scope is the function's parameter
+  scope, which encloses no point where the function is defined, [expr.const.core]/2's undefined constexpr function), so
+  the initialization of a constexpr variable is not constant-initializable ([expr.const.init]/3, /4;
+  `ill-constexpr-fn-dangling-result.cpp`; Clang and GCC agree) and one with static storage duration is dynamically
+  initialized (`constexpr-fn-dangling-dynamic-order.cpp`). [I] This draft has no "invalid pointer value" for a pointer
+  whose storage ended ([basic.compound]/6: it is "not valid in the context of" a later evaluation), so [expr.const.const]/4
+  does not apply; the rule is [expr.const.init]/3's. [I] Such a pointer compared or converted to `bool` is
+  implementation-defined ([basic.compound]/6): the machine compares it as a pointer to its object, at run time and in the
+  constant mode (`static_assert(leak() != nullptr)` holds, `constexpr-fn-dangling-compare.cpp`; Clang and GCC agree in
+  constant evaluation, GCC's binary returns the null pointer value from `leak` at run time); an indirection through it is
+  undefined (`ill-constexpr-fn-local-pointer-read.cpp`). [D] A glvalue result crosses the boundary as the pointer to its
+  object: a reference's initializer is the address of its glvalue (`TExpr.addr`), as `Consts` keeps a reference, so no
+  `Env.constLoc` was needed.
+- Semantic analysis (`Elab.lean`, C++ `sema.cpp`): `NotConstant.machine` (`constexprCall`, `tempPtr`; C++ `machineCase`)
+  is where `Env.constValue`, `Env.constStop`, `Env.assertVerdict`, `Env.foldStep` and the potentially-constant variables'
+  `unread` enter the constant mode (`constValue_not_call`, `assertVerdict_old`, `foldCalls_old` restated). The folding
+  writes pointer results by `Env.litOfVal` (S41's address expressions; S53: a pointer into a string literal object as
+  `.index (.decay (.strLit ..)) i`, an evaluation of a string-literal of its units, [I] the run-time policy's shared object,
+  where the constant mode's object could be another only where that is unspecified), and also folds reference
+  initializers (a reference is potentially-constant, [expr.const.init]/6, its initializer manifestly constant-evaluated):
+  a rule makes a constexpr reference ill-formed and another not usable (`Env.potential` false), a stop stays one. So
+  namespace-scope pointers and references initialized by calls are constant-initialized where the value is
+  constexpr-representable (`constInit` and `staticPtr` accept the folded address, [basic.start.static]/2): an earlier
+  dynamic initialization reads them (`constexpr-fn-pointer-order.cpp`, `constexpr-fn-reference-order.cpp`; before,
+  dynamic initialization: the null pointer value and [basic.life]/3), and the machine's constant phase never invokes the
+  function. A folded pointer to an automatic outside variable is `&x` (`.addr (.var x false)`), which `constInitCx` judges
+  as it judged `&x` ([expr.const.init]/2, /3).
+- Bugs of earlier steps found and fixed: the machine's [expr.eq]/4.1 (above); unary `+` on a pointer was called ill-formed
+  (`+"foo"`, `+a`, `+p`; [expr.unary.op]/7 allows a prvalue of pointer type, after the array-to-pointer conversion;
+  `unary-plus-pointer.cpp`), both tools, since the first commit. Not fixed (CLAUDE.md "Next"): a call's reference result
+  designating an object whose lifetime has ended is an indirection in the machine (`.deref`), undefined, where
+  [dcl.ref]/6's note lets a reference be bound to it (an `int& r = self(1);` that never reads `r` is defined).
+- Every earlier outcome, message, layout and log is unchanged but those of programs whose constant evaluation stopped on
+  what this slice lifts: the five `later-` programs (`constexpr-fn-pointer-parameter.cpp`, `-reference-parameter`,
+  `-pointer-result`, `-class-object-read`, `constexpr-class-temporary-pointer-into-temporary.cpp`), two `later-` programs
+  and four catalogue probes whose stops narrowed (`later-constexpr-fn-class-result.cpp`, `-temporary-destructor`,
+  `dynamic-cast-cdtor-constant.2`, `cdtor-virtual-sibling-constant`, `cdtor-own-initializer-constant.2`,
+  `cdtor-after-destruction-constant`), and two catalogue probes that now get the outcome their entries claim
+  (`const-object-trivial-assignment-constant` ill-formed by [dcl.type.cv]/4, `const-aggregate-initialization-modification-constant`
+  running); no program's verdict that `tempPtr` decided changed but the lifted one's.
 
 ### 9.3 Nondeterminism in reference mode
 
@@ -4004,6 +4135,40 @@ and `Env.inClass` in `formal/Cxx/Sema/Elab.lean`):
   [I]s on the implementation's library (its functions are not constexpr: an invocation of one in a body stops, "a
   function of the implementation's library"); S48's [I] on two temporaries being two objects and S49's on pointers into
   temporaries (unchanged: no class temporary is created by the constant mode in slice 1).
+- **[D]** (S53) The constant evaluation of calls of constexpr functions, slice 2: pointers, references and class objects
+  without constructors (section 9.2's S53 [D]; DESIGN.md component 7). Lifted: `later-constexpr-fn-pointer-parameter.cpp`,
+  `-reference-parameter`, `-pointer-result`, `-class-object-read` and `later-constexpr-class-temporary-pointer-into-temporary.cpp`
+  run as `constexpr-fn-*.cpp` and `constexpr-class-temporary-pointer-into-temporary.cpp`; the other `later-constexpr-*`
+  programs keep stopping (`-class-result` at the class result, `-temporary-destructor` at the destructor, both narrower),
+  and so do the 16 catalogue probes of [class.cdtor] and [class.base.init]/18 in constant evaluation (four at the
+  constructor, narrower). Probed with Clang 21 and GCC 16 (`-std=c++26`), both accepting and running alike: pointer and
+  reference parameters to constexpr globals and their elements, to locals of the evaluation (modified through them, a
+  swap through references), to the temporaries arguments materialize (`twice(1 + 2)`); pointer arithmetic, subscripts and
+  `!=` loops through a parameter; past-the-end pointers returned, subtracted and compared; a reference returned and
+  modified; members of constexpr aggregates read (array members, base members, a union's active member of class type, a
+  bit-field), a pointer member followed (also to its own object, `n.self->v`), copies of such objects by value; local
+  aggregates built with default member initializers, modified, copied and assigned, arrays of them, by-value aggregate
+  parameters, a reference member bound to a local and to a temporary, a local union whose active member an assignment
+  changes; pointers to data members as parameters and results; constexpr pointer and reference variables initialized by
+  calls and read later; namespace-scope pointers and references initialized by calls, read by an earlier dynamic
+  initialization (constant: `q == &g`, `r` reads 5); string literals read through returned pointers, `p == p` within a
+  body, the draft's `b5` and `b6`; `leak() != nullptr` for the address of a dead local (true in both constant
+  evaluators; GCC's binary returns the null pointer value at run time). Both reject, as the draft does: a write through a
+  pointer to a non-const global, a read through a pointer to one, a read through a pointer to a dead local, a constexpr
+  pointer to a dead local, a relational comparison of pointers to two globals, a read of an inactive member of a local
+  union, a past-the-end indirection, a write through a reference to a non-const global's member, the draft's `b4`.
+  Deviations (GCC): `lit() == lit()` and `+"foo" == "foo"` (the draft's `b2`, `b1`; catalogue
+  `string-literal-nonunique-comparison-constant`), `a + 2 == b` for two arrays (catalogue
+  `past-the-end-complete-object-comparison-constant`). Both accept a polymorphic local with an implicitly defined
+  constexpr default constructor, a local with a user-provided constexpr constructor or destructor, and `constexpr const
+  int& r = f();` for a prvalue `f()`, which stop (`later-constexpr-fn-*.cpp`, slice 3 and section 9.2's [I]). Rechecked,
+  the [I]s that rested on no pointer crossing the boundary: S41's on string literal objects and automatic addresses
+  (narrowed, section 9.2), S48's on two temporaries being two objects (unchanged: the constant mode's temporaries are
+  allocations, each its own), S49's on pointers into temporaries (lifted, section 9.2), S48's CWG1634 [I] (unchanged: a
+  result into a temporary is `tempResult`), S52's folded-literal [I] (now for pointers too: a pointer result is the
+  address of an outside object or a string literal object, which the run time gives the same; one into an object
+  created within the evaluation is never folded). The policy entry "they do" for equal string literals is the run-time
+  machine's only (section 9.1).
 - **[I]** (S40) `constexpr` or `inline` on an anonymous union stops ("'constexpr' or 'inline' on an anonymous
   union is not in the reference yet"): [class.union.anon]/1 defines the form without decl-specifiers, /2 allows
   `static`, and [dcl.constexpr]/1 allows `constexpr` only on the definition of a variable; Clang 21 rejects

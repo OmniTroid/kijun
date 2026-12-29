@@ -138,7 +138,8 @@ DESIGN.md, build order).
   constant evaluation, with `==` and `!=` on `type_info` objects (S50, below); and constexpr functions, member
   functions, constructors and destructors declared and called at run time, with the invocation rules of
   [expr.const.core]/2 decidable without evaluating a body (S51, below); and the constant evaluation of calls of constexpr
-  functions over scalars in the machine's constant mode, with the limits of [implimits] as policy entries (S52, below).
+  functions over scalars in the machine's constant mode, with the limits of [implimits] as policy entries (S52, below);
+  and pointers, references and class objects without constructors in that mode (S53, below).
   `tests/run/run.py` checks each
   program's result against its expectation and against binaries built by the
   compilers.
@@ -1338,17 +1339,60 @@ DESIGN.md, build order).
   `stopWhy_limit`, `stopWhy_internal`, `stopWhy_notYet`, `unsequenced_unset_const`, `inOrder_unset_const`,
   `inOrder_unset_run`, `policy_constexprDepth`, `policy_constexprSteps`) proves the cheap properties;
   `Formal/ConstMono.lean`'s `constInit_mono` holds unchanged. Catalogue: probe 5 of `float-overflow-constant` (Clang).
-- Next: the constant evaluation of calls of constexpr functions, as DESIGN.md component 7's [D] says, slices 2 to 4 (slice 1
-  is S52): (2) reference and
-  pointer parameters and results (`later-constexpr-fn-pointer-parameter.cpp`, `-reference-parameter`, `-pointer-result`),
-  objects created within the evaluation and their modification, objects of class type read from outside the evaluation
-  (`later-constexpr-fn-class-object-read.cpp`) and pointer values of outside objects (`outsideVar`'s stops), results
-  pointing into objects with static storage duration, the S41 [I]s (pointers into string literal objects by the
-  evaluations their values come from, values pointing to objects with automatic storage duration representable at the
-  point of use) and S49's pointer into another temporary (`later-constexpr-class-temporary-pointer-into-temporary.cpp`);
-  (3) constexpr constructors and destructors: class values and results (`later-constexpr-fn-class-result.cpp`), constant
+- The constant evaluation of calls of constexpr functions, slice 2: pointers, references and class objects without
+  constructors (S53, MODEL.md 9.1, 9.2 and 14, DESIGN.md component 7 and step 5). Parameters and results of pointer,
+  reference and pointer to member type are passed as the machine passes them (`constInvoke`; a reference parameter binding
+  the temporary its argument materializes, [dcl.init.ref]/5, [class.temporary]/6); objects whose lifetime did not begin
+  within the evaluation are allocations of any type (`outsideVarF`, C++ the same, `State.outside` of `OutsideObj` with its
+  static storage duration): a usable one's cells by `Consts.vals`' paths (`outsideCells`, unions by the last write's member,
+  `activeCells`), its pointer and member pointer values converted by `valOfC` (`Ptr.ofC`; roots made outside objects in
+  turn, registered first; `CRoot.str` a string literal object of the evaluation, `constStr`; `CRoot.typeInfo` and dynamic
+  classes, `hasDynamic`, stop); objects of class type created within the evaluation are allocations (`alloc` no longer
+  stops), checked where the machine meets what would invoke a function: `ctorInto`, `inheritInto`, `inheritedInto`, a
+  `.setDynamic` step, a destructor that is not trivial in `destroyAll` and C++ `full` (`ConstMode.nontrivialDtor`,
+  `ConstQuery.nontrivialDtor`), each a stop of slice 3; so aggregate initialization, value- and zero-initialization,
+  implicitly defined default constructors performed in place and trivial copies and assignments run. The comparison
+  bullet: `ptrCmp` gives [expr.eq]/4.1 as the draft does (bug fixed below); each evaluation of a string-literal in the
+  constant mode is its own object (`State.cstrs`, `ConstStr`), and an equality comparison of two that could be one object
+  is [expr.const.core]/2's bullet on potentially non-unique objects (`nonUnique`, `couldOverlap`, `NotConstant.nonUnique`;
+  [D] `p == p` determinate, the draft's `b3`; [I] a string value from outside, whose evaluation `Consts` does not record,
+  stops where it matters, and so do two of different element types). The boundary (`resultVal s`, `resultPtr`, `resultAt`;
+  C++ `Machine::resultPtr` over `lang::ConstScalar`, which `Sema::toScalar`/`ofScalar` convert): pointers into outside
+  objects and string literal objects as `CPtr.elem` of their roots, member pointers as they are, a pointer into an object
+  created within the evaluation `NotConstant.localResult` ([expr.const.init]/2, /3; [I] this draft has no invalid pointer
+  value for it, [basic.compound]/6, so [expr.const.const]/4 does not apply), `tempResult` into a temporary, a stop into a
+  temporary a reference extends; [D] glvalue results cross as the pointer `.addr` gives; [I] a dangling pointer's
+  comparison (implementation-defined, [basic.compound]/6) compares it as a pointer to its object. Semantic analysis enters
+  the constant mode where `whyNot` names `constexprCall` or `tempPtr` (`NotConstant.machine`, C++ `machineCase`), folds
+  pointer results (`Env.litOfVal`, now also into string literal objects, [I] the run-time policy's shared object) and
+  reference initializers (`elabVar`'s reference path, C++ `var`), so namespace-scope pointers and references initialized
+  by calls are constant-initialized ([basic.start.static]/2). No event, read or schema field: every earlier outcome,
+  message, layout and log is unchanged but those of the five `later-` programs lifted (`constexpr-fn-pointer-parameter.cpp`,
+  `-reference-parameter`, `-pointer-result`, `-class-object-read`, `constexpr-class-temporary-pointer-into-temporary.cpp`),
+  two `later-` programs and four catalogue probes whose stops narrowed, and two catalogue probes that now get the outcome
+  their entries claim (`const-object-trivial-assignment-constant` ill-formed, `const-aggregate-initialization-modification-constant`
+  running). Bugs of earlier steps found and fixed, in both tools: the machine called every past-the-end pointer compared
+  with a pointer into another object unspecified, also at run time, where [expr.eq]/4 makes `a + 2 == b + 1` unequal
+  (since the first commit); unary `+` on a pointer was called ill-formed ([expr.unary.op]/7; `+"foo"`, `+a`). Found, not
+  fixed (Next): a call's reference result designating an object whose lifetime ended is an indirection in the machine,
+  undefined, where [dcl.ref]/6's note allows binding a reference to it. `Formal/ConstPtr.lean` (`resultPtr_outside`,
+  `resultPtr_ofC`, `resultPtr_str`, `resultPtr_created`, `resultVal_created`, `alloc_old`, `foldl_noUnion`,
+  `outsideCells_scalar`, `couldOverlap_self`, `couldOverlap_nil`, `couldOverlap_diff`, `machine_iff`) proves the cheap
+  properties; `Formal/ConstMode.lean`'s `constValue_not_call`, `assertVerdict_old`, `unfolded` (so `foldStep_old`,
+  `foldCalls_old`), `resultVal_int`, `resultVal_memPtr`, `resultVal_obj` restated, `resultVal_null` new, `resultVal_ptr`
+  dropped; `Formal/Construction.lean`'s `inheritInto_params_first` restated for the constant mode's check;
+  `Formal/ConstMono.lean`'s `constInit_mono` holds unchanged. Catalogue: `string-literal-nonunique-comparison-constant`
+  (GCC, 2 probes), `past-the-end-complete-object-comparison-constant` (GCC).
+- Next: the constant evaluation of calls of constexpr functions, as DESIGN.md component 7's [D] says, slices 3 and 4 (slices 1
+  and 2 are S52 and S53), first what S53 left: a result pointing into a temporary a reference extends within the
+  evaluation (fold the temporary's initializer instead, `later-constexpr-fn-reference-temporary-result.cpp`), the machine's
+  reference results of calls designating ended objects ([dcl.ref]/6's note: an indirection only where read), and string
+  values from outside the evaluation with the evaluation of their string-literal recorded in `Consts`
+  (`later-constexpr-fn-string-literal-outside-compare.cpp`); then
+  (3) constexpr constructors and destructors (`later-constexpr-fn-user-constructor-local.cpp`,
+  `-nontrivial-destructor-local`, `-polymorphic-local`): class values and results (`later-constexpr-fn-class-result.cpp`), constant
   destruction, objects under construction ([class.cdtor]/5, /6) by the machine's construction states, when the constant
-  mode's class parameters are destroyed (today every parameter it creates is a scalar), the S50 [I]s on dynamic types for
+  mode's class parameters are destroyed (today only classes with trivial destructors are created), the S50 [I]s on dynamic types for
   objects created within the evaluation, virtual calls by the dynamic type with the snapshot's tables of final overriders
   (lifting `later-constexpr-constructor.cpp`, `later-constexpr-fn-virtual-call.cpp`, `-temporary-destructor`,
   `-constant-destruction`, `-inherited-constructor` and the 16 catalogue `.ce.cpp` probes of [class.cdtor] and
