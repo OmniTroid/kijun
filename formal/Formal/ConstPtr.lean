@@ -46,18 +46,20 @@ theorem resultPtr_str (s : State) (x : ConstStr) (a : Nat) (path : List Nat) (i 
   simp [resultPtr, resultAt, h0, h]
 
 theorem resultPtr_created (s : State) (a : Nat) (path : List Nat) (i n : Nat) (past : Bool)
-    (h0 : s.outside.find? (·.alloc == a) = none) (h1 : s.cstrs.find? (·.alloc == a) = none) :
+    (h0 : s.outside.find? (·.alloc == a) = none) (h1 : s.cstrs.find? (·.alloc == a) = none)
+    (hi : s.ctinfos.find? (·.2 == a) = none) :
     (∀ c, resultPtr s (.elem a path i n) ≠ .ok c) ∧ (∀ c, resultPtr s (.whole a path past) ≠ .ok c) := by
-  constructor <;> intro c <;> simp only [resultPtr, resultAt, h0, h1] <;> split <;> (try split) <;> (try split) <;> simp
+  constructor <;> intro c <;> simp only [resultPtr, resultAt, h0, h1, hi] <;> (repeat' split) <;> simp
 
 theorem resultVal_created (s : State) (a : Nat) (path : List Nat) (i n : Nat)
-    (h0 : s.outside.find? (·.alloc == a) = none) (h1 : s.cstrs.find? (·.alloc == a) = none) :
+    (h0 : s.outside.find? (·.alloc == a) = none) (h1 : s.cstrs.find? (·.alloc == a) = none)
+    (hi : s.ctinfos.find? (·.2 == a) = none) :
     ∀ c, resultVal s (.ptr (.elem a path i n)) ≠ .ok c := by
   intro c hc
   simp only [resultVal] at hc
   cases hp : resultPtr s (.elem a path i n) with
   | error e => simp [hp, Except.map] at hc
-  | ok q => exact (resultPtr_created s a path i n false h0 h1).1 q hp
+  | ok q => exact (resultPtr_created s a path i n false h0 h1 hi).1 q hp
 
 /-- S52's `alloc`, which stopped in the constant mode for an object of class type created within the evaluation. -/
 def oldAlloc (ty : Ty) (cells : Array (Option Val)) : M Nat := do

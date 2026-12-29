@@ -370,6 +370,48 @@ subobject, by their paths from it through the index of each virtual base class a
 def ownersVirtual (L : Layouts) (id : Lookup.ClassId) : List (List Nat) :=
   (ownersComplete L id).drop (owners L 1000 id).length
 
+/-- The most derived objects of dynamic classes within an object of type `ty` that is a most derived object, or (`nv`) within
+the non-virtual part of a base class subobject (S56): each by its path and its class, the object itself first, then those
+within its subobjects in the order of their cells (base class subobjects, members, array elements, a most derived object's
+virtual base class subobjects). A base class subobject is part of the most derived object containing it ([intro.object]/6),
+so it is none itself; a member subobject and an array element are. Those within unions are not given (`dynInUnion`). After a
+completed construction each such object's records of the dynamic type (`ownersComplete`) hold its class: the records the
+constant mode writes for an object whose construction it did not run (`Eval.dynRecords`). -/
+def dynObjsS (L : Layouts) : Nat → Bool → Ty → List (List Nat × Lookup.ClassId)
+  | 0, _, _ => []
+  | fuel + 1, _, .array _ e n => (List.range n).flatMap fun i => (dynObjsS L fuel false e).map fun (p, k) => (i :: p, k)
+  | fuel + 1, nv, .classT id => match L.cls? id with
+    | some c =>
+      if c.isUnion then [] else
+      (if c.dynamic && !nv then [([], id)] else []) ++
+      (c.members.zipIdx.flatMap fun (t, k) =>
+        if c.isVirtualSlot k then [] else (dynObjsS L fuel (decide (k < c.bases)) t).map fun (p, x) => (k :: p, x)) ++
+      (if nv then [] else c.vbases.zipIdx.flatMap fun (v, j) =>
+        (dynObjsS L fuel true (.classT v)).map fun (p, x) => ((c.members.length + j) :: p, x))
+    | none => []
+  | _ + 1, _, _ => []
+
+def dynObjs (L : Layouts) (ty : Ty) : List (List Nat × Lookup.ClassId) := dynObjsS L 1000 false ty
+
+/-- Whether an object of the type has a union with a member that is or has an object of a dynamic class (S56): the records
+of the dynamic type of an active member `dynObjs` does not give. -/
+def dynInUnion (L : Layouts) : Nat → Ty → Bool
+  | 0, _ => true
+  | fuel + 1, .array _ e _ => dynInUnion L fuel e
+  | fuel + 1, .classT id => match L.cls? id with
+    | some c =>
+      if c.isUnion then c.members.any (dynAny L fuel) else (c.members ++ c.vbases.map Ty.classT).any (dynInUnion L fuel)
+    | none => true
+  | _ + 1, _ => false
+where
+  dynAny (L : Layouts) : Nat → Ty → Bool
+    | 0, _ => true
+    | fuel + 1, .array _ e _ => dynAny L fuel e
+    | fuel + 1, .classT id => match L.cls? id with
+      | some c => c.dynamic || c.members.any (dynAny L fuel)
+      | none => true
+    | _ + 1, _ => false
+
 /-- The path from an object of a dynamic class `id` to the subobject whose first cell records its
 dynamic type: down its primary bases (Itanium C++ ABI 2.4, which share its virtual table pointer)
 to the one with a pointer of its own. -/

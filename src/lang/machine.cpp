@@ -128,8 +128,13 @@ struct Machine {
   // State.outside: the objects whose lifetime did not begin within the evaluation that it names (variables, and
   // temporaries references extend), each an allocation made the first time ([expr.const.core]/9), and whether it is
   // usable in constant expressions.
-  struct Outside { Obj o; u32 alloc; bool usable; bool isStatic; };
+  // `named` (S56): an id-expression of the evaluation named it (OutsideObj.named).
+  struct Outside { Obj o; u32 alloc; bool usable; bool isStatic; bool named = false; };
   Vec<Outside> outside;
+  // State.cunspec (S56): the unspecified object of the referenced type each reference not usable in constant expressions,
+  // whose lifetime did not begin within the evaluation, is treated as binding to ([expr.const.core]/9).
+  struct Unspec { Obj o; u32 alloc; };
+  Vec<Unspec> cunspec;
   // State.cresult (S55): the result object of the class prvalue constEvalObj evaluates, when it is a variable's or a
   // temporary's whose initialization this is: the object, its storage duration, and the allocation made for it.
   bool cres = false;
@@ -144,6 +149,9 @@ struct Machine {
   // State.ctemps, State.cextends (S53): the allocations of the temporaries created within the evaluation (TK::Temp)
   // and of those a reference extends (TK::Extend), for the boundary.
   Vec<u32> ctemps, cextends;
+  // State.ctinfos (S56): the constant mode's type_info objects, one per type, each an allocation made the first time.
+  struct CTypeInfo { TypeId ty; u32 alloc; };
+  Vec<CTypeInfo> ctinfos;
   Vec<Bind> locals;      // the current frame starts at frameBase
   u32 frameBase = 0;
   u64 steps = 0;
@@ -291,7 +299,23 @@ struct Machine {
   // of an object whose lifetime did not begin within the evaluation and that is not usable; a reference that is not is
   // treated as binding to an unspecified object (/9), a temporary not usable is not of a const-qualified type
   // ([expr.const.init]/8).
+  bool isUnspec(u32 a) const {
+    for (u32 i = 0; i < cunspec.n; i++)
+      if (cunspec[i].alloc == a) return true;
+    return false;
+  }
+  // dynUnknownAt in Machine.lean (S56): whether the dynamic type of the object in allocation `a` is constexpr-unknown
+  // ([expr.const.core]/9): 1 where /9's letter makes it so (named by an id-expression of the evaluation, or the unspecified
+  // object of a reference), 2 for an object reached only through a usable pointer value or reference (S50's [I]), 0 if not.
+  int dynUnknownAt(u32 a) const {
+    if (isUnspec(a)) return 1;
+    const Outside* o = outsideOf(a);
+    if (!o || o->usable) return 0;
+    return o->named ? 1 : 2;
+  }
   bool constRead(const Loc& l) {
+    // S56: the unspecified object a reference not usable is treated as binding to
+    if (isUnspec(l.alloc)) return notConst(NotConst::UnknownRef);
     const Outside* o = outsideOf(l.alloc);
     if (!o || o->usable) return true;
     if (types[allocs[l.alloc].ty].kind == TyKind::Ref && l.pathN == 0) return notConst(NotConst::UnknownRef);
@@ -985,8 +1009,42 @@ struct Machine {
   // class the copy is memberwise ([class.copy.ctor]/15, [class.copy.assign]/12), so each
   // scalar is read; an erroneous value is erroneous behavior ([basic.indet]/2) except in an
   // unsigned char, which carries it, and a std::nullptr_t is not read.
+  // unspecObj in Machine.lean (S56): the unspecified object of type `t` the reference `o` is treated as binding to, one per
+  // reference; not in the reference yet for a class with a virtual base class.
+  bool unspecObj(const Obj& o, TypeId t, u32& a) {
+    for (u32 i = 0; i < cunspec.n; i++)
+      if (cunspec[i].o == o) {
+        a = cunspec[i].alloc;
+        return true;
+      }
+    if (types[t].kind == TyKind::Class) {
+      const ClassLayout* c = L.cls(types[t].cls);
+      if (c && c->vbasesN > 0)
+        return notConst(NotConst::NotYet, "the unspecified object of a class with a virtual base class that a reference not usable in constant expressions is treated as binding to");
+    }
+    a = allocRaw(t, false);
+    cunspec.push(Unspec{o, a});
+    return true;
+  }
   bool readAt(const Loc& l, TypeId ty, Val& v) {
     if (!live(l.alloc)) return false;
+    // [expr.const.core]/9 (S56): a reference not usable in constant expressions whose lifetime did not begin within the
+    // evaluation is treated as binding to an unspecified object (unspecObj); its value is that object's address
+    if (cq && l.pathN == 0 && types[allocs[l.alloc].ty].kind == TyKind::Ref) {
+      const Outside* o = outsideOf(l.alloc);
+      if (o && !o->usable) {
+        Obj ro = o->o;
+        u32 ua;
+        if (!unspecObj(ro, types[allocs[l.alloc].ty].inner, ua)) return false;
+        Ptr p;
+        p.kind = PK::Whole;
+        p.alloc = ua;
+        p.pathN = 0;
+        p.past = false;
+        v = ptrVal(p);
+        return true;
+      }
+    }
     // [expr.const.core]/2: except a glvalue of type std::nullptr_t (S52, the constant mode)
     if (cq && !types.isBasic(ty, Basic::NullptrT) && !constRead(l)) return false;
     if (!checkAccess(l, ty) || !checkActive(l)) return false;
@@ -1083,6 +1141,8 @@ struct Machine {
     // [expr.const.core]/2: "a modification of an object ... unless it is applied to a non-volatile lvalue of literal type
     // that refers to a non-volatile object whose lifetime began within the evaluation of E" (S52, the constant mode)
     if (outsideOf(l.alloc)) return notConst(NotConst::Modification);
+    // S56: the unspecified object a reference not usable is treated as binding to (S41's reading of the reference)
+    if (isUnspec(l.alloc)) return notConst(NotConst::UnknownRef);
     if (!checkAccess(l, ty) || !checkActive(l, false)) return false;
     // [dcl.type.cv]/4: a modification of a const object during its lifetime ([expr.assign], [expr.post.incr],
     // [expr.pre.incr]); initialization is not one (storeVal)
@@ -1236,6 +1296,11 @@ struct Machine {
     if (!allocs[l.alloc].live) return outside();
     TypeId at = typeAt(allocs[l.alloc].ty, l.path, l.pathN);
     if (types[at].kind != TyKind::Class || types[at].cls != cls) return notType();
+    // in the constant mode (S56), [expr.const.core]/2: a dynamic_cast on a glvalue that refers to an object whose dynamic
+    // type is constexpr-unknown (dynUnknownAt; a pointer operand, or an object reached through a usable pointer value or
+    // reference, S50's [I] DynUnknownVia)
+    if (int unk = cq ? dynUnknownAt(l.alloc) : 0)
+      return notConst(glv && unk == 1 ? NotConst::DynUnknown : NotConst::DynUnknownVia);
     CState s;
     if (stateOf(l, s) && (s == CState::Unconstructed || s == CState::Destructed)) return outside();
     lookup::ClassId d{};
@@ -1491,10 +1556,8 @@ struct Machine {
         return invoke(e, &l, unused);
       }
       // a step of a constructor: the object's dynamic type is now its class, in this phase
+      // (S56: also in the constant mode, for an object created within the evaluation; S53 to S55 stopped here)
       case TK::SetDynamic:
-        // in the constant mode, an object of a polymorphic class or of a class with a virtual base class created
-        // within the evaluation (S53: not in the reference yet, slice 3)
-        if (cq) return notConst(NotConst::NotYet, dynSlice);
         setDyn(l, x.cls, static_cast<DynPhase>(x.op), prog.args.p + x.argsFrom, x.argsN);
         return true;
       case TK::SetState: return setStates(l, x);
@@ -2152,6 +2215,12 @@ struct Machine {
   }
   // Pointer comparison, [expr.eq]/4 and [expr.rel]/4, /5.
   bool ptrCmp(CmpOp op, const Ptr& p, const Ptr& q, bool& out) {
+    // S56: in the constant mode, the addresses of type_info objects compare as constant evaluation compares them
+    for (u32 i = 0; i < ctinfos.n; i++)
+      if ((p.kind != PK::Null && p.alloc == ctinfos[i].alloc) || (q.kind != PK::Null && q.alloc == ctinfos[i].alloc))
+        return notConst(NotConst::NotYet, "a comparison of the addresses of type_info objects (one object per type is the implementation's policy, component 12)");
+    // S56: the address of the unspecified object a reference not usable is treated as binding to (S41's reading)
+    if ((p.kind != PK::Null && isUnspec(p.alloc)) || (q.kind != PK::Null && isUnspec(q.alloc))) return notConst(NotConst::UnknownRef);
     auto pastEnd = [](const Ptr& x) { return x.kind == PK::Elem ? x.idx == x.bound : x.kind == PK::Whole && x.past; };
     bool same;
     if (samePtr(p, q)) same = true;
@@ -2197,7 +2266,27 @@ struct Machine {
 
   // The type_info object of type `t` ([expr.typeid]/1; typeInfoLoc in Machine.lean): the object of
   // Program::typeInfos semantic analysis decided for it, allocated at the program's start.
+  // constTypeInfo in Machine.lean (S56): in the constant mode, the type_info object of type `t`, an allocation of the
+  // implementation's std::type_info made the first time, a const object whose record of the dynamic type is its class's
+  // after its construction (dynRecords).
+  bool constTypeInfo(TypeId t, Loc& l) {
+    for (u32 i = 0; i < ctinfos.n; i++)
+      if (ctinfos[i].ty == t) {
+        l = Loc{ctinfos[i].alloc, {}, 0};
+        return true;
+      }
+    lookup::ClassId ti;
+    if (!cq->typeInfoClass(ti)) return internal("a typeid without the implementation's std::type_info");
+    u32 a = allocRaw(types.classT(ti), false);
+    setConst(a);
+    ctinfos.push(CTypeInfo{t, a});
+    l = Loc{a, {}, 0};
+    dynRecords(l, types.classT(ti));
+    return true;
+  }
   bool typeInfoLoc(TypeId t, Loc& l) {
+    // S56: in the constant mode, the evaluation's object of the type (constTypeInfo)
+    if (cq) return constTypeInfo(t, l);
     for (u32 k = 0; k < prog.typeInfos.n; k++)
       if (prog.typeInfos[k] == t) {
         for (u32 i = 0; i < globals.n; i++)
@@ -2227,6 +2316,9 @@ struct Machine {
     if (!allocs[l.alloc].live) return outside();
     TypeId at = typeAt(allocs[l.alloc].ty, l.path, l.pathN);
     if (types[at].kind != TyKind::Class || types[at].cls != cls) return notType();
+    // in the constant mode (S56), [expr.const.core]/2: a typeid on a glvalue that refers to an object whose dynamic type is
+    // constexpr-unknown (as for dynCastPtr)
+    if (int unk = cq ? dynUnknownAt(l.alloc) : 0) return notConst(unk == 1 ? NotConst::DynUnknown : NotConst::DynUnknownVia);
     CState s;
     if (stateOf(l, s) && (s == CState::Unconstructed || s == CState::Destructed)) return outside();
     lookup::ClassId d{};
@@ -2268,13 +2360,13 @@ struct Machine {
     if (global) {
       for (u32 i = 0; i < globals.n; i++)
         if (globals[i].obj == id) { a = globals[i].alloc; return true; }
-      if (cq) return outsideVar(id, true, a);
+      if (cq) return outsideVar(id, true, a, true);
       return internal("unknown global");
     }
     for (u32 i = locals.n; i > frameBase; i--)
       if (locals[i - 1].obj == id) { a = locals[i - 1].alloc; return true; }
     // in the constant mode, a variable of the block whose expression is evaluated, outside the evaluation (S52)
-    if (cq) return outsideVar(id, false, a);
+    if (cq) return outsideVar(id, false, a, true);
     // only a reference whose declaration has not run yet: named in the initializer of the temporary it
     // binds, which runs first ([class.temporary]/6), before its own lifetime begins ([basic.life]/3, /5)
     return ub("[basic.life]/3, /5", "a reference used before its initialization is complete");
@@ -2676,6 +2768,9 @@ struct Machine {
           out = ptrVal(r);
           return true;
         }
+        // S56: in the constant mode, [expr.const.core]/2: "a construction of an exception object" (BadCast), or where no
+        // definition of std::bad_cast is reachable, the bullet on a dynamic_cast that would throw (BadCastUnreachable)
+        if (cq) return notConst(cq->badCastDefined() ? NotConst::BadCast : NotConst::BadCastUnreachable);
         if (prog.badCast == NONE) return internal("a failed dynamic_cast to a reference type without the exception it throws");
         Val v;
         if (!evalR(prog.badCast, old, rhs, v)) return false;
@@ -2693,6 +2788,9 @@ struct Machine {
           out = ptrVal(p);
           return true;
         }
+        // S56: the unspecified object a reference not usable is treated as binding to, of a constexpr-unknown dynamic type
+        if (isUnspec(p.alloc))
+          return notConst(NotConst::NotYet, "a static_cast to a derived class of the unspecified object a reference not usable in constant expressions is treated as binding to");
         auto bad = [&] {
           return ub("[expr.static.cast]/10",
                     "a pointer to a base class that does not point to a base class subobject of an object of the derived class");
@@ -2924,6 +3022,8 @@ struct Machine {
         Ptr p;
         if (!evalPtr(x.a, old, rhs, p)) return false;
         if (p.kind == PK::Null && x.flag) {
+          // S56: in the constant mode, [expr.const.core]/2's "a construction of an exception object" (BadTypeid)
+          if (cq) return notConst(NotConst::BadTypeid);
           if (prog.badTypeid == NONE) return internal("a typeid of the null pointer value without the exception it throws");
           Val v;
           if (!evalR(prog.badTypeid, old, rhs, v)) return false;
@@ -2995,9 +3095,13 @@ struct Machine {
     // analysis recorded; in the constant mode lexical ([intro.execution]/16, S52)
     if (x.seq == Seq::Unset && !cq) return undecided();
     if (cq) {
-      if (x.kind == TK::MCall)
-        return notConst(NotConst::NotYet, "an invocation of a non-static member function, with `this` (slice 4 of the constant evaluation of calls, CLAUDE.md \"Next\"; a virtual call, slice 3)");
-      if (!constInvoke(x.fn, f)) return false;
+      // S56: [type.info]'s operator== of the implementation's std::type_info compares the types (constTypeInfoEq); every
+      // other member function is invoked as at run time, the invocation checked below (constMember; before, a stop)
+      if (x.kind == TK::MCall) {
+        if (cq->typeInfoEq() == x.fn) return constTypeInfoEq(x, f, out, argsFirst < 0 ? x.flag : argsFirst == 1);
+      } else if (!constInvoke(x.fn, f)) {
+        return false;
+      }
     }
     Vec<u32> params;
     bool early = x.kind == TK::MCall && (argsFirst < 0 ? x.flag : argsFirst == 1);
@@ -3042,9 +3146,18 @@ struct Machine {
         free(params.p);
         return ub("[expr.ref]/10", "a member function called through a glvalue that does not designate an object of the class");
       }
+      // in the constant mode (S56), [expr.const.core]/2: "an invocation of a virtual function for an object whose dynamic
+      // type is constexpr-unknown" (dynUnknownAt); a non-virtual call on it is invoked, its lifetime including the
+      // evaluation ([expr.const.core]/9)
+      int unk = cq ? dynUnknownAt(l.alloc) : 0;
+      if (unk && x.vcall != 0) {
+        free(params.p);
+        if (unk == 1) return notConst(NotConst::VirtualUnknown);
+        return notConst(NotConst::NotYet, "a virtual call for an object not usable in constant expressions reached through a pointer value or a reference usable in constant expressions, whose dynamic type the subset reads as constexpr-unknown ([expr.const.core]/2, /9; MODEL.md 9.2 [I])");
+      }
       // an object of a polymorphic class records its dynamic type, or that it has none
       const ClassLayout* xl = L.cls(x.cls);
-      bool hasDyn = xl && xl->dynamic, dynSet = false;
+      bool hasDyn = xl && xl->dynamic && !unk, dynSet = false;
       lookup::ClassId dc{};
       DynPhase ph = DynPhase::Started;
       Ptr dq;
@@ -3206,6 +3319,12 @@ struct Machine {
         free(params.p);
         return false;
       }
+      // in the constant mode, [expr.const.core]/2 for the invocation of the function called, for a virtual call its final
+      // overrider (constMember, S56)
+      if (cq && !constMember(fid)) {
+        free(params.p);
+        return false;
+      }
       f = defn(fid);
       if (!f) {
         free(params.p);
@@ -3262,8 +3381,6 @@ struct Machine {
   // containing the call ([expr.call]/7), as the sequencing step decided it; in the constant mode (S55) as the policy
   // decides it for its type (Sequencing.withParamEnds: the snapshot is not sequenced yet).
   bool paramAtEnd(u32 k) const { return cq ? cq->paramAtEnd(prog.params[k].ty) : prog.params[k].atEnd; }
-  // dynSlice in Machine.lean: an object whose records of the dynamic type the constant mode does not set yet (S53, S55).
-  static constexpr const char* dynSlice = "an object of a polymorphic class or of a class with a virtual base class created within the evaluation (slice 3 of the constant evaluation of calls, CLAUDE.md \"Next\")";
   static constexpr const char* libraryCall = "an invocation of a function of the implementation's library";
   // TExpr.byCtor in Elab.lean (Sema::byCtor): an initialization by a constructor, whose construction states begin
   // unconstructed (constEvalObj, S55).
@@ -3287,7 +3404,49 @@ struct Machine {
     NotConst r = cq->callWhy(fn);
     if (r == NotConst::NotYet) return notConst(NotConst::NotYet, libraryCall);
     if (r != NotConst::ConstexprCall && r != NotConst::Unknown) return notConst(r);
-    if (hasDynamic(typeAt(allocs[l.alloc].ty, l.path, l.pathN))) return notConst(NotConst::NotYet, dynSlice);
+    (void)l;   // S56: an object of a polymorphic class or of a class with a virtual base class too (its records set by the steps)
+    return true;
+  }
+  // constMember in Machine.lean (S56): [expr.const.core]/2 for the invocation of the non-static member function `fn` a
+  // member call invokes, for a virtual call its final overrider, by Env.callWhy at the point (an implicitly defined
+  // assignment operator Unknown, constexpr, invoked; the implementation's library NotYet).
+  bool constMember(lookup::FunId fn) {
+    NotConst r = cq->callWhy(fn);
+    if (r == NotConst::NotYet) return notConst(NotConst::NotYet, libraryCall);
+    if (r != NotConst::ConstexprCall && r != NotConst::Unknown) return notConst(r);
+    return true;
+  }
+  // constTypeInfoEq in Machine.lean (S56): type_info::operator== in the constant mode, on two type_info objects of the
+  // evaluation, by the types they describe; the operands evaluated as a member call's.
+  bool constTypeInfoEq(const TExpr& x, const TFun* f, Val& out, bool early) {
+    if (!f) return internal("no definition of type_info::operator==");
+    Vec<u32> params;
+    Loc l;
+    bool ok = true;
+    if (early) ok = initParams(x, f, params);
+    ok = ok && evalL(x.a, Val(), Val(), l);
+    if (ok && !early) ok = initParams(x, f, params);
+    if (!ok) {
+      free(params.p);
+      return false;
+    }
+    if (params.n != 1) {
+      free(params.p);
+      return internal("type_info::operator== without its parameter");
+    }
+    const Cell& c = cells[allocs[params[0]].cellFrom];
+    allocs[params[0]].live = false;
+    free(params.p);
+    if (!c.init || c.v.kind != VK::Ptr) return internal("the argument of type_info::operator== without its reference");
+    const Ptr q = c.v.p;
+    TypeId t1 = 0, t2 = 0;
+    bool f1 = false, f2 = false;
+    for (u32 i = 0; i < ctinfos.n; i++) {
+      if (ctinfos[i].alloc == l.alloc) t1 = ctinfos[i].ty, f1 = true;
+      if (q.kind != PK::Null && ctinfos[i].alloc == q.alloc) t2 = ctinfos[i].ty, f2 = true;
+    }
+    if (!f1 || !f2) return notConst(NotConst::NotYet, "an operator== of type_info on an object that is not a type_info object of the evaluation");
+    out = intVal(t1 == t2 ? 1 : 0);
     return true;
   }
   // constDtor in Machine.lean (S55): the same for the invocation of the user-provided destructor `fn` a plan runs.
@@ -3327,6 +3486,28 @@ struct Machine {
     for (u32 k = 0; k < c->membersN; k++)
       if (hasDynamic(L.member(*c, k), fuel - 1)) return true;
     return false;
+  }
+  // dynRecords in Machine.lean (S56): the records of the dynamic type of the object of type `ty` at `l` after its
+  // construction completed, which the constant mode writes for an object whose construction it did not run (an outside
+  // object usable in constant expressions): in each most derived object of a dynamic class within it, the object's class,
+  // constructed, at each of its subobjects with a record of its own.
+  void dynRecords(const Loc& l, TypeId ty) {
+    Vec<u32> paths;
+    Vec<lookup::ClassId> cls;
+    u32 pre[kMaxPath];
+    L.dynObjs(types, ty, false, pre, 0, paths, cls);
+    for (u32 i = 0, at = 0; i < cls.n; i++) {
+      u32 n = paths[at++];
+      Loc o = l;
+      for (u32 j = 0; j < n && o.pathN < kMaxPath; j++) o.path[o.pathN++] = paths[at++];
+      Vec<u32> owners;
+      u32 q[kMaxPath];
+      L.ownersOf(types, cls[i], q, 0, true, owners);
+      setDyn(o, cls[i], DynPhase::Constructed, owners.p, owners.n);
+      free(owners.p);
+    }
+    free(paths.p);
+    free(cls.p);
   }
   // activeCells in Machine.lean (S53): member path[n] of the union at the first `n` steps of `l` active, its scalars
   // zero, as constant evaluation reads those no write reaches.
@@ -3376,7 +3557,10 @@ struct Machine {
     } else if (c.root == ConstScalar::Root::Str) {
       a = constStr(c.strE, true, c.strEv);
     } else {
-      return notConst(NotConst::NotYet, "a pointer value of an object whose lifetime did not begin within the evaluation that points to a type_info object, which the program's snapshot does not have (Program.typeInfos)");
+      // S56: the constant mode's type_info object of the type (before, a stop)
+      Loc tl;
+      if (!constTypeInfo(c.ti, tl)) return false;
+      a = tl.alloc;
     }
     p.alloc = a;
     p.pathN = c.pathN;
@@ -3401,11 +3585,16 @@ struct Machine {
   // write after the unions on its way are made to have the member it goes through active (activeZero), with values of
   // pointer and pointer to member type (valOfC; the objects they point into made outside objects in turn, each
   // registered before its values are converted); an object of a dynamic class is not in the reference yet (slice 3).
-  bool outsideVarF(Obj id, bool isStatic, u32& a, u32 fuel) {
+  bool outsideVarF(Obj id, bool isStatic, u32& a, u32 fuel, bool named = false) {
     // S55: the object whose initialization is evaluated, named in its own initializer
     if (cres && cresObj == id) { a = cresAlloc; return true; }
     for (u32 i = 0; i < outside.n; i++)
-      if (outside[i].o == id) { a = outside[i].alloc; return true; }
+      if (outside[i].o == id) {
+        // S56: named by an id-expression of the evaluation now, if not before
+        if (named) outside[i].named = true;
+        a = outside[i].alloc;
+        return true;
+      }
     if (fuel == 0) return notConst(NotConst::NotYet, "a chain of pointer values of objects whose lifetime did not begin within the evaluation too long for the constant mode");
     TypeId ty = 0;
     bool usable = false, ok = true;
@@ -3415,13 +3604,15 @@ struct Machine {
     bool good = true;
     if (!cq->outside(id, ty, usable, vals, paths, ok, why))
       good = notConst(NotConst::NotYet, "an object whose lifetime did not begin within the evaluation, of a type the subset's constant evaluation does not know");
-    else if (hasDynamic(ty))
-      good = notConst(NotConst::NotYet, "an object of a polymorphic class or of a class with a virtual base class whose lifetime did not begin within the evaluation (slice 3 of the constant evaluation of calls, CLAUDE.md \"Next\")");
+    // S56: one usable in constant expressions, whose dynamic type constant evaluation knows, gets the records of its
+    // completed construction (dynRecords) after its cells; one not usable, or with such an object in a union, stops
+    else if (hasDynamic(ty) && usable && L.dynInUnion(types, ty))
+      good = notConst(NotConst::NotYet, "an object usable in constant expressions with a union member of a polymorphic class or of a class with a virtual base class, whose lifetime did not begin within the evaluation");
     else if (usable && !ok)
       good = notConst(NotConst::NotYet, why);
     if (good) {
       a = allocRaw(ty, usable);
-      outside.push(Outside{id, a, usable, isStatic});
+      outside.push(Outside{id, a, usable, isStatic, named});
       for (u32 i = 0; good && usable && i < vals.n; i++) {
         Loc l{a, {}, vals[i].pathN};
         for (u32 j = 0; j < vals[i].pathN; j++) l.path[j] = paths[vals[i].pathFrom + j];
@@ -3435,12 +3626,13 @@ struct Machine {
         u32 idx = cellIndex(ty, l.path, l.pathN);
         cells[allocs[a].cellFrom + idx] = Cell{true, v};
       }
+      if (good && usable) dynRecords(Loc{a, {}, 0}, ty);
     }
     free(vals.p);
     free(paths.p);
     return good;
   }
-  bool outsideVar(Obj id, bool isStatic, u32& a) { return outsideVarF(id, isStatic, a, 1000); }
+  bool outsideVar(Obj id, bool isStatic, u32& a, bool named = false) { return outsideVarF(id, isStatic, a, 1000, named); }
   // resultPtr in Const.lean (S53): at the boundary, the machine's pointer value as a constant value: the null pointer
   // value; into an outside object as its root (static as named), path, element and bound; into a string literal object
   // of the evaluation as its root; into an object created within the evaluation, TempResult for a temporary, not in the
@@ -3480,6 +3672,18 @@ struct Machine {
         out.c.root = ConstScalar::Root::Str;
         out.c.strE = cstrs[i].e;
         out.c.strEv = cstrs[i].ev;
+        return;
+      }
+    if (isUnspec(p.alloc)) {
+      out.why = NotConst::UnknownRef;
+      return;
+    }
+    // S56: into the constant mode's type_info object of a type, as the type_info object of that type
+    for (u32 i = 0; i < ctinfos.n; i++)
+      if (ctinfos[i].alloc == p.alloc) {
+        out.ok = true;
+        out.c.root = ConstScalar::Root::TypeInfo;
+        out.c.ti = ctinfos[i].ty;
         return;
       }
     for (u32 i = 0; i < ctemps.n; i++)
@@ -4191,8 +4395,11 @@ void scalarOut(Machine& m, const Val& v, ConstResult& out) {
 // allocation `a` ([intro.object]/12), each with its path below `path` (`pn` steps), appended to `vals` (paths in `paths`);
 // false with the rule otherwise: a scalar without a value ErroneousResult ([expr.const.const]/4), a union without an
 // active member not in the reference yet.
+// S56: an object of a dynamic class too, its records of the dynamic type no constituent values, the places of virtual base
+// classes among the bases holding no subobject, a most derived object's (`nv` false) virtual base class subobjects after its
+// members by their indices.
 bool objVals(Machine& m, u32 a, TypeId ty, u32 off, u32* path, u32 pn, Vec<ConstObjVal>& vals, Vec<u32>& paths,
-             ConstResult& out, u32 fuel) {
+             ConstResult& out, u32 fuel, bool nv = false) {
   auto notYet = [&](const char* msg) {
     out.why = NotConst::NotYet;
     snprintf(out.msg, sizeof out.msg, "%s", msg);
@@ -4212,7 +4419,6 @@ bool objVals(Machine& m, u32 a, TypeId ty, u32 off, u32* path, u32 pn, Vec<Const
   if (t.kind == TyKind::Class) {
     const ClassLayout* c = m.L.cls(t.cls);
     if (!c) return notYet("an object of a class without a layout at the constant mode's boundary");
-    if (c->dynamic) return notYet(Machine::dynSlice);
     if (c->isUnion) {
       if (!c0.init || c0.v.kind != VK::Int) return notYet("a result object with a union without an active member (the folded initialization would make its first member active)");
       u32 k = static_cast<u32>(c0.v.i);
@@ -4222,9 +4428,17 @@ bool objVals(Machine& m, u32 a, TypeId ty, u32 off, u32* path, u32 pn, Vec<Const
                      out, fuel - 1);
     }
     for (u32 k = 0; k < c->membersN; k++) {
+      if (c->isVirtualSlot(k)) continue;
       path[pn] = k;
       if (!objVals(m, a, m.L.member(*c, k), off + m.cellIndex(m.types.classT(t.cls), &k, 1), path, pn + 1, vals, paths,
-                   out, fuel - 1))
+                   out, fuel - 1, k < c->nbases))
+        return false;
+    }
+    for (u32 j = 0; !nv && j < c->vbasesN; j++) {
+      u32 k = c->membersN + j;
+      path[pn] = k;
+      if (!objVals(m, a, m.types.classT(m.L.vbase(*c, j)), off + m.cellIndex(m.types.classT(t.cls), &k, 1), path, pn + 1,
+                   vals, paths, out, fuel - 1, true))
         return false;
     }
     return true;
@@ -4277,7 +4491,10 @@ void constEvalObj(const Target& t, const Program& prog, Types& types, const Cons
   }
   u32 buf[kMaxPath];
   TypeId st = m.typeAt(ty, path, pathN);
-  if (objVals(m, a, st, m.cellIndex(ty, path, pathN), buf, 0, vals, paths, out, 1000)) out.ok = true;
+  // the subobject a most derived object unless it is a base class subobject (Layouts.latticeRoot), which has its
+  // non-virtual part only (S56)
+  bool nv = pathN > 0 && m.baseStep(l, pathN - 1);
+  if (objVals(m, a, st, m.cellIndex(ty, path, pathN), buf, 0, vals, paths, out, 1000, nv)) out.ok = true;
 }
 
 // constEvalDestroy in Const.lean (S55): [expr.const.defns]/3's hypothetical expression destroying the object `o` of type

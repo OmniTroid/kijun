@@ -122,6 +122,10 @@ structure OutsideObj where
   alloc : Nat
   usable : Bool
   static : Bool
+  /-- S56: an id-expression of the evaluation named it (`outsideVar` from a name, not from a pointer value's root): one not
+  usable in constant expressions then has a constexpr-unknown dynamic type by /9's letter; one reached only through a
+  pointer value or a reference usable in constant expressions is read as such too (S50's [I], `dynUnknownVia`). -/
+  named : Bool := false
 
 /-- In the constant mode (S53): a string literal object of the evaluation ([lex.string]/9), its allocation, element type
 and code units, and whether a pointer value from outside the evaluation designates it (`CRoot.str`, whose evaluation of
@@ -224,6 +228,16 @@ structure State where
   object in its own initializer designates it (`outsideVarF`), and the boundary gives a pointer into it as one into that
   object (`resultAt`). -/
   cresult : Option (Obj × Bool × Nat) := none
+  /-- In the constant mode (S56, MODEL.md 9.2's S56 [D]): the `type_info` objects `typeid` designates, one per type, each an
+  allocation made the first time ([expr.typeid]/1: an object with static storage duration, whose lifetime did not begin
+  within the evaluation), which the boundary gives as `CRoot.typeInfo` of its type. -/
+  ctinfos : List (Ty × Nat) := []
+  /-- In the constant mode (S56): for each reference not usable in constant expressions whose lifetime did not begin within
+  the evaluation, the unspecified object of the referenced type it is treated as binding to ([expr.const.core]/9: "whose
+  lifetime and that of all subobjects includes the entire constant evaluation and whose dynamic type is constexpr-unknown"),
+  an allocation made the first time the reference is read (`unspecObj`); its reads, modifications and address comparisons,
+  and results pointing into it, are `NotConstant.unknownRef`, as constant evaluation says of the reference (S41). -/
+  cunspec : List (Obj × Nat) := []
 
 /-- The machine's monad. A stop keeps the state reached, so the output written before it
 survives ([intro.abstract]/8: the observable behavior up to that point). -/
@@ -263,6 +277,18 @@ evaluation, and if so whether it is usable in constant expressions (S52). -/
 def outsideOf (a : Nat) : M (Option (Obj × Bool)) := do
   pure (((← get).outside.find? (·.alloc == a)).map fun x => (x.obj, x.usable))
 
+/-- In the constant mode (S56), whether the dynamic type of the object in allocation `a` is constexpr-unknown
+([expr.const.core]/9): an object whose lifetime did not begin within the evaluation that is not usable in constant
+expressions, or the unspecified object a reference not usable is treated as binding to; `some true` where /9's letter
+makes it so (an id-expression of the evaluation named the object, or the reference), `some false` for an object reached
+only through a pointer value or a reference usable in constant expressions (S50's [I], read as constexpr-unknown too). -/
+def dynUnknownAt (a : Nat) : M (Option Bool) := do
+  let s ← get
+  if s.cunspec.any (·.2 == a) then return some true
+  match s.outside.find? (·.alloc == a) with
+  | some x => pure (if x.usable then none else some x.named)
+  | none => pure none
+
 /-- [expr.const.core]/2 (S52): "an lvalue-to-rvalue conversion unless it is applied to ... a non-volatile glvalue that
 refers to an object that is usable in constant expressions, or a non-volatile glvalue of literal type that refers to a
 non-volatile object whose lifetime began within the evaluation of E": in the constant mode, a read of an object whose
@@ -270,6 +296,8 @@ lifetime did not begin within the evaluation and that is not usable in constant 
 treated as binding to an unspecified object (/9), a temporary not usable is not of a const-qualified type
 ([expr.const.init]/8). -/
 def checkConstRead (l : Loc) (refTy : Bool) : M Unit := do
+  -- S56: the unspecified object a reference not usable is treated as binding to
+  if (← get).cunspec.any (·.2 == l.alloc) then notConst .unknownRef
   match ← outsideOf l.alloc with
   | some (o, false) => notConst (if refTy then .unknownRef else match o with
     | .temp _ => .readTemp
@@ -337,6 +365,24 @@ def _root_.Cxx.Ty.hasClass : Ty → Bool
 meets it, a constructor (`ctorInto`, `inheritInto`, `inheritedInto`), the record of a dynamic type (`.setDynamic`), a
 destructor that is not trivial (`destroyAll`), each not in the reference yet (slice 3 of CLAUDE.md "Next"). -/
 def alloc (ty : Ty) (cells : Array (Option Val)) : M Nat := allocRaw ty cells
+
+/-- In the constant mode (S56): the unspecified object of type `t` the reference `o`, not usable in constant expressions
+and whose lifetime did not begin within the evaluation, is treated as binding to ([expr.const.core]/9), one per reference
+(`State.cunspec`); not in the reference yet for a class with a virtual base class, whose virtual base class subobjects'
+places depend on the dynamic type, which is constexpr-unknown. -/
+def unspecObj (o : Obj) (t : Ty) : M Nat := do
+  match (← get).cunspec.lookup o with
+  | some a => pure a
+  | none =>
+    let L := (← get).layouts
+    let vb : Bool := match t with
+      | .classT k => (L.cls? k).any (!·.vbases.isEmpty)
+      | _ => false
+    if vb then
+      notConst (.notYet "the unspecified object of a class with a virtual base class that a reference not usable in constant expressions is treated as binding to")
+    let a ← allocRaw t (noCells L t)
+    modify fun s => { s with cunspec := (o, a) :: s.cunspec }
+    pure a
 
 /-- A new object holding a value. -/
 def allocVal (ty : Ty) (v : Val) : M Nat := do
@@ -851,6 +897,14 @@ def stepsTo (l : Loc) (cls : Lookup.ClassId) (ptr : Bool) : List Nat → M Loc
 /-- Lvalue-to-rvalue conversion of the object at `l`, of type `ty` ([conv.lval]/3). -/
 def readAt (l : Loc) (ty : Ty) : M Val := do
   let a ← liveAlloc l.alloc
+  -- [expr.const.core]/9 (S56): a reference not usable in constant expressions whose lifetime did not begin within the
+  -- evaluation is treated as binding to an unspecified object (`unspecObj`); its value is that object's address, so naming,
+  -- binding and passing the reference on are constant, and an access of the object, or a comparison of its address, is not
+  -- (`NotConstant.unknownRef`, as before S56 every read of the reference was)
+  if let some (o, false) ← outsideOf l.alloc then
+    match a.ty, l.path with
+    | .ref _ t, [] => return .ptr (.whole (← unspecObj o t) [] false)
+    | _, _ => pure ()
   -- [expr.const.core]/2: except a glvalue of type std::nullptr_t (S52)
   if ty != .basic .nullptrT then checkConstRead l (match a.ty, l.path with | .ref .., [] => true | _, _ => false)
   checkAccess a l ty
@@ -916,6 +970,8 @@ def writeAt (l : Loc) (ty : Ty) (v : Val) : M Unit := do
   -- [expr.const.core]/2: "a modification of an object ... unless it is applied to a non-volatile lvalue of literal type
   -- that refers to a non-volatile object whose lifetime began within the evaluation of E" (S52, the constant mode)
   if (← outsideOf l.alloc).isSome then notConst .modification
+  -- S56: the unspecified object a reference not usable is treated as binding to (S41's reading of the reference)
+  if (← get).cunspec.any (·.2 == l.alloc) then notConst .unknownRef
   checkAccess a l ty
   checkActive l false
   -- [dcl.type.cv]/4: a modification of a const object during its lifetime ([expr.assign], [expr.post.incr],
@@ -1195,6 +1251,15 @@ def nonUnique (x y : ConstStr) (i j : Nat) : M Unit := do
 
 /-- Pointer comparison, [expr.eq]/4 and [expr.rel]/4, /5. -/
 def ptrCmp (t : Target) (op : CmpOp) (p q : Ptr) : M Bool := do
+  -- S56: in the constant mode, the addresses of `type_info` objects compare as constant evaluation compares them (S41's
+  -- [I], `cmpPtr`): whether two `typeid` expressions of one type designate one object is the implementation's choice
+  -- (component 12's policy), not the draft's
+  let ti := (← get).ctinfos.map (·.2)
+  if (allocOf p).any ti.contains || (allocOf q).any ti.contains then
+    notConst (.notYet "a comparison of the addresses of type_info objects (one object per type is the implementation's policy, component 12)")
+  -- S56: the address of the unspecified object a reference not usable is treated as binding to (S41's reading)
+  let us := (← get).cunspec.map (·.2)
+  if (allocOf p).any us.contains || (allocOf q).any us.contains then notConst .unknownRef
   let pastEnd : Ptr → Bool
     | .elem _ _ i n => i == n
     | .whole _ _ past => past
@@ -1449,27 +1514,63 @@ def hasDynamic (L : Layouts) : Nat → Ty → Bool
     | none => true
   | _ + 1, _ => false
 
-/-- The message of the constant mode's stop at an object of a polymorphic class or of a class with a virtual base class
-created within the evaluation (S53; slice 3b of CLAUDE.md "Next", the records of the dynamic type). -/
-def dynSlice : String :=
-  "an object of a polymorphic class or of a class with a virtual base class created within the evaluation (slice 3 of the constant evaluation of calls, CLAUDE.md \"Next\")"
+/-- The records of the dynamic type of the object of type `ty` at `loc` after its construction completed, which the constant
+mode writes for an object whose construction it did not run (S56; an outside object usable in constant expressions,
+`outsideVarF`): in each most derived object of a dynamic class within it (`Layouts.dynObjs`), at each of its subobjects that
+has a record of its own (`Layouts.ownersComplete`), the object's class, constructed, as the last `.setDynamic` step of its
+constructor (`withDynamic`) records it. -/
+def dynRecords (loc : Loc) (ty : Ty) : M Unit := do
+  let L := (← get).layouts
+  (L.dynObjs ty).forM fun (p, cls) => do
+    let o := loc.path ++ p
+    (L.ownersComplete cls).forM fun q => do setDyn (← subLoc { loc with path := o } q) (some (.dyn cls .constructed q o))
 
 /-- In the constant mode (S55), [expr.const.core]/2 for the invocation of the constructor `f` that initializes the object at
 `loc`, before any step of it: "an invocation of a non-constexpr function" and "an invocation of an undefined constexpr
 function" by `Env.callWhy` at the point (`call` for a user-provided constructor not declared `constexpr`,
 `undefinedConstexpr` for one no definition of which has ended there; the implicitly defined and defaulted ones are
-constexpr, [class.default.ctor]/4, [class.copy.ctor]/12, `unknown`, and invoked; the implementation's library a stop);
-then an object of a polymorphic class or of a class with a virtual base class, whose records of the dynamic type the
-constant mode does not set yet, is not in the reference yet (before S55 every such invocation stopped, S53). The
-invocation is counted in the depth of constexpr invocations by `call`, as a function's. -/
-def constCtor (f : Lookup.FunId) (loc : Loc) : M Unit := do
+constexpr, [class.default.ctor]/4, [class.copy.ctor]/13, `unknown`, and invoked; the implementation's library a stop)
+(before S55 every such invocation stopped, S53; S56: also that of a constructor of a polymorphic class or of a class with a
+virtual base class, whose records of the dynamic type the constructor's steps now set, `.setDynamic`). The invocation is
+counted in the depth of constexpr invocations by `call`, as a function's. -/
+def constCtor (f : Lookup.FunId) (_loc : Loc) : M Unit := do
   if let some cm := (← get).cmode then
     match cm.callWhy f false with
     | .constexprCall | .unknown => pure ()
     | r => notConst r
+
+/-- In the constant mode (S56, MODEL.md 9.2's S56 [D]): the `type_info` object of type `t` ([expr.typeid]/1), an allocation
+of the implementation's `std::type_info` (`Consts.typeInfoCls`) made the first time the evaluation designates it, a const
+object ([expr.typeid]/1: an lvalue of type `const std::type_info`) whose record of the dynamic type is its class's after its
+construction (`dynRecords`); its other members are read only by the library's functions, which the constant mode does not
+invoke (`Env.constCallWhy`). The program's objects (`Program.typeInfos`) are decided at the end of translation, so the
+snapshot has none; the boundary gives a pointer to this one as `CRoot.typeInfo t` (`Eval.resultAt`), the identity constant
+evaluation gives the object of the type. -/
+def constTypeInfo (t : Ty) : M Loc := do
+  match (← get).ctinfos.lookup t with
+  | some a => pure { alloc := a, path := [] }
+  | none =>
+    let some cm := (← get).cmode | stop (.internal "a type_info object of the constant mode outside it")
+    let some ti := cm.consts.typeInfoCls | stop (.internal "a typeid without the implementation's std::type_info")
     let L := (← get).layouts
-    let a ← getAlloc loc.alloc
-    if hasDynamic L 1000 (L.typeAt a.ty loc.path) then notConst (.notYet dynSlice)
+    let a ← allocRaw (.classT ti) (noCells L (.classT ti))
+    let al ← getAlloc a
+    modify fun s => { s with allocs := s.allocs.set! a { al with const := true }, ctinfos := (t, a) :: s.ctinfos }
+    dynRecords { alloc := a, path := [] } (.classT ti)
+    pure { alloc := a, path := [] }
+
+/-- In the constant mode (S56), [expr.const.core]/2 for the invocation of the non-static member function `f` a member call
+invokes, for a virtual call the final overrider the machine found in the dynamic type ([expr.call]/2, [class.virtual]/2):
+"an invocation of a non-constexpr function" and "an invocation of an undefined constexpr function" by `Env.callWhy` at the
+point on that function (so S51's [I], a virtual call `constexprCall` if any of its targets is constexpr, is semantic
+analysis's verdict only); an implicitly defined assignment operator (`unknown`) is constexpr ([class.copy.assign]/10) and
+invoked; the implementation's library a stop. Counted in the depth of constexpr invocations by `call`. `this` in its body is
+[expr.const.core]/2's exception "in a constexpr function that is being evaluated as part of E". -/
+def constMember (f : Lookup.FunId) : M Unit := do
+  if let some cm := (← get).cmode then
+    match cm.callWhy f false with
+    | .constexprCall | .unknown => pure ()
+    | r => notConst r
 
 /-- In the constant mode (S55), [expr.const.core]/2 for the invocation of the user-provided destructor `f` a plan of
 destruction runs ([class.dtor]/13): by `Env.callWhy` at the point, as for a constructor (`constCtor`); a defaulted one
@@ -1536,7 +1637,8 @@ def valOfC (t : Target) (obj : Obj → Bool → M Nat) : CVal → M Val
     let a ← match loc.root with
       | .obj o g => obj o g
       | .str b us k => constStr t b us true k
-      | .typeInfo _ => notConst (.notYet "a pointer value of an object whose lifetime did not begin within the evaluation that points to a type_info object, which the program's snapshot does not have (Program.typeInfos)")
+      -- S56: the constant mode's `type_info` object of the type (before, a stop: the snapshot has no `Program.typeInfos`)
+      | .typeInfo t => do pure (← constTypeInfo t).alloc
       | .temp .. => stop (.internal "a constant value pointing into a temporary created within another evaluation")
     pure (.ptr (Ptr.ofC a loc.path i n single))
 
@@ -1550,14 +1652,18 @@ class subobjects, array elements, a union's active member, as `constCell` reads 
 pointer to member type (`valOfC`; the objects they point into made outside objects in turn, each registered before its
 values are converted, so a value pointing into its own object finds it); an object of a dynamic class, whose records of
 the dynamic type the snapshot does not give, is not in the reference yet (slice 3). -/
-def outsideVarF (fuel : Nat) (id : Obj) (g : Bool) : M Loc := do
+def outsideVarF (fuel : Nat) (id : Obj) (g : Bool) (named : Bool := false) : M Loc := do
   let s ← get
   let some cm := s.cmode | stop (.internal "an object outside the constant evaluation")
   -- S55: the object whose initialization is evaluated, named in its own initializer
   if let some (o, _, a) := s.cresult then
     if o == id then return { alloc := a, path := [] }
   match s.outside.find? (·.obj == id), fuel with
-  | some x, _ => pure { alloc := x.alloc, path := [] }
+  | some x, _ => do
+    -- S56: named by an id-expression of the evaluation now, if not before
+    if named && !x.named then
+      modify fun s => { s with outside := s.outside.map fun y => if y.obj == id then { y with named := true } else y }
+    pure { alloc := x.alloc, path := [] }
   | none, 0 => notConst (.notYet "a chain of pointer values of objects whose lifetime did not begin within the evaluation too long for the constant mode")
   | none, fuel + 1 =>
     let usable := match id with
@@ -1567,21 +1673,28 @@ def outsideVarF (fuel : Nat) (id : Obj) (g : Bool) : M Loc := do
     let ty ← match ((cm.consts.vals.lookup id).map (·.1)).orElse fun _ => cm.consts.types.lookup id with
       | some t => pure t
       | none => notConst (.notYet "an object whose lifetime did not begin within the evaluation, of a type the subset's constant evaluation does not know")
-    if hasDynamic L 1000 ty then
-      notConst (.notYet "an object of a polymorphic class or of a class with a virtual base class whose lifetime did not begin within the evaluation (slice 3 of the constant evaluation of calls, CLAUDE.md \"Next\")")
+    -- S56: an object of a polymorphic class or of a class with a virtual base class usable in constant expressions, whose
+    -- dynamic type constant evaluation knows (`Consts.dynKnown`), gets the records of its completed construction
+    -- (`dynRecords`) after its cells; one not usable has none, its dynamic type constexpr-unknown (/9), which the virtual
+    -- calls, dynamic_casts and typeids on it meet (`dynUnknownAt`); one with such an object in a union is not in the
+    -- reference yet
+    if hasDynamic L 1000 ty && usable && L.dynInUnion 1000 ty then
+      notConst (.notYet "an object usable in constant expressions with a union member of a polymorphic class or of a class with a virtual base class, whose lifetime did not begin within the evaluation")
     let a ← allocRaw ty (noCells L ty)
-    modify fun s => { s with outside := { obj := id, alloc := a, usable := usable, static := g } :: s.outside }
+    modify fun s => { s with outside := { obj := id, alloc := a, usable := usable, static := g, named := named } :: s.outside }
     if usable then
       match cm.consts.vals.lookup id with
       | some (_, vals) =>
         let vs ← vals.reverse.mapM fun (p, v) => do pure (p, ← valOfC s.target (fun o g => do pure (← outsideVarF fuel o g).alloc) v)
         let al ← getAlloc a
         modify fun s => { s with allocs := s.allocs.set! a { al with cells := outsideCells L ty vs } }
+        dynRecords { alloc := a, path := [] } ty
       | none => notConst (.notYet "the value of a variable usable in constant expressions that the subset's constant evaluation does not represent")
     pure { alloc := a, path := [] }
 
 /-- `outsideVarF` with fuel for the chains of pointer values through outside objects (S53). -/
-def outsideVar (id : Obj) (g : Bool) : M Loc := outsideVarF 1000 id g
+def outsideVar (id : Obj) (g : Bool) (named : Bool := false) : M Loc := outsideVarF 1000 id g named
+
 
 mutual
 
@@ -1769,6 +1882,10 @@ def dynCastPtr (prog : Program) (cls : Lookup.ClassId) (tgt : Option Lookup.Clas
     if !a.live then outside
     else if L.typeAt a.ty path != .classT cls then otherType
     else
+    -- in the constant mode (S56), [expr.const.core]/2: "a dynamic_cast ... on a glvalue that refers to an object whose
+    -- dynamic type is constexpr-unknown" (/9; a pointer operand, or an object reached only through a usable pointer value
+    -- or reference, S50's [I] `dynUnknownVia`, a stop)
+    if let some named ← dynUnknownAt ai then notConst (if glv && named then .dynUnknown else .dynUnknownVia)
     let l : Loc := { alloc := ai, path := path }
     match stateOf L a path with
     | some .unconstructed | some .destructed => outside
@@ -1822,6 +1939,8 @@ def dynCastRef (prog : Program) (cls tgt : Lookup.ClassId) (p : Ptr) : M (Option
 /-- The `type_info` object of type `t` ([expr.typeid]/1): the object of the program's table that semantic
 analysis decided for it (`Program.typeInfos`, `Obj.typeInfo`), allocated at the program's start. -/
 def typeInfoLoc (prog : Program) (t : Ty) : M Loc := do
+  -- S56: in the constant mode, the evaluation's object of the type (`constTypeInfo`)
+  if ← inConst then return ← constTypeInfo t
   match prog.typeInfos.findIdx? (·.1 == t) with
   | some k => match (← get).globals.lookup (.typeInfo k) with
     | some a => pure { alloc := a, path := [] }
@@ -1851,6 +1970,9 @@ def typeidClass (cls : Lookup.ClassId) (p : Ptr) : M Lookup.ClassId := do
     if !a.live then outside
     else if L.typeAt a.ty path != .classT cls then otherType
     else
+    -- in the constant mode (S56), [expr.const.core]/2: "a ... typeid expression on a glvalue that refers to an object whose
+    -- dynamic type is constexpr-unknown" (as for `dynCastPtr`)
+    if let some named ← dynUnknownAt ai then notConst (if named then .dynUnknown else .dynUnknownVia)
     let l : Loc := { alloc := ai, path := path }
     match stateOf L a path with
     | some .unconstructed | some .destructed => outside
@@ -1884,7 +2006,7 @@ def evalL (fuel : Nat) (c : Ctx) (e : TExpr) : M Loc :=
       if global then
         match (← get).globals.lookup id with
         | some a => pure { alloc := a, path := [] }
-        | none => if ← inConst then outsideVar id true else stop (.internal "unknown global")
+        | none => if ← inConst then outsideVar id true true else stop (.internal "unknown global")
       else
         match c.frame.locals.lookup id with
         | some a => pure { alloc := a, path := [] }
@@ -1892,7 +2014,7 @@ def evalL (fuel : Nat) (c : Ctx) (e : TExpr) : M Loc :=
         -- otherwise only a reference whose declaration has not run yet: named in the initializer of the
         -- temporary it binds, which runs first ([class.temporary]/6), before its own lifetime begins
         -- ([basic.life]/3, /5; MODEL.md 9.1)
-        | none => if ← inConst then outsideVar id false else ub "[basic.life]/3, /5" "a reference used before its initialization is complete"
+        | none => if ← inConst then outsideVar id false true else ub "[basic.life]/3, /5" "a reference used before its initialization is complete"
     -- [expr.typeid]/1, /5 to /7: the object semantic analysis decided for the type
     | .typeInfo t => typeInfoLoc c.prog t
     | .strLit b units k => do
@@ -2152,6 +2274,9 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
       let p ← asPtr (← evalR fuel c e)
       match p, star with
       | .null, true =>
+        -- S56: in the constant mode, [expr.const.core]/2's "a construction of an exception object", which no handler
+        -- within the evaluation destroys (S50's `NotConstant.badTypeid`; [expr.typeid]/8 makes std::bad_typeid defined)
+        if ← inConst then notConst .badTypeid
         match c.prog.badTypeid with
         | some t => do
           let _ ← evalR fuel c t
@@ -2166,7 +2291,12 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
       | some q => pure (.ptr q)
       -- [expr.dynamic.cast]/10: a failed cast to a reference type throws the exception semantic analysis
       -- decided (`Program.badCast`)
-      | none =>
+      | none => do
+        -- S56: in the constant mode, [expr.const.core]/2: "a construction of an exception object" (S50's
+        -- `NotConstant.badCast`), or, where no definition of std::bad_cast is reachable, "a dynamic_cast ... that would throw
+        -- an exception where no definition of the exception type is reachable" (`badCastUnreachable`)
+        if let some cm := (← get).cmode then
+          notConst (if cm.consts.badCast then .badCast else .badCastUnreachable)
         match c.prog.badCast with
         | some t => do
           let _ ← evalR fuel c t
@@ -2177,6 +2307,11 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
       -- path semantic analysis recorded the pointer points to; the null pointer value stays null;
       -- otherwise undefined (another subobject of the base class, of another object)
       let p ← asPtr (← evalR fuel c e)
+      -- S56: the unspecified object a reference not usable is treated as binding to may be a base class subobject of an
+      -- object of the derived class or not, by its constexpr-unknown dynamic type ([expr.const.core]/9)
+      if let some a := allocOf p then
+        if (← get).cunspec.any (·.2 == a) then
+          notConst (.notYet "a static_cast to a derived class of the unspecified object a reference not usable in constant expressions is treated as binding to")
       let bad : M Val := ub "[expr.static.cast]/10" "a pointer to a base class that does not point to a base class subobject of an object of the derived class"
       match p, allocOf p, objectPath p with
       | .null, _, _ => pure (.ptr .null)
@@ -2373,11 +2508,8 @@ def evalInto (fuel : Nat) (c : Ctx) (e : TExpr) (loc : Loc) : M Unit :=
     | .call .. | .mcall .. => do
       let _ ← invoke fuel c e (some loc)
     -- a step of a constructor: the object's dynamic type is now its class, in this phase
+    -- (S56: also in the constant mode, for an object created within the evaluation; S53 to S55 stopped here)
     | .setDynamic cls ph qs => do
-      -- in the constant mode, an object of a polymorphic class or of a class with a virtual base class created within
-      -- the evaluation (S53: not in the reference yet, slice 3)
-      if ← inConst then
-        notConst (.notYet dynSlice)
       qs.forM fun q => do setDyn (← subLoc loc q) (some (.dyn cls ph q loc.path))
     | .ctor _ f args o => ctorInto fuel c f args o loc true
     -- [class.inhctor.init]/1: an initialization by an inherited constructor, a single call; as a base
@@ -2506,6 +2638,36 @@ def initSub (fuel : Nat) (c : Ctx) (loc : Loc) (e : TExpr) : M Unit :=
     | .classT _ => evalInto fuel c e loc
     | _ => storeVal loc (← evalR fuel c e)
 
+/-- In the constant mode (S56): [type.info]'s `operator==` of the implementation's `std::type_info` (`Consts.typeInfoEq`) for
+the object `obj` designates and its argument, "true if the two values describe the same type": each a `type_info` object
+of the constant mode (`State.ctinfos`), compared by the types they describe, as constant evaluation compares them
+(`Consts.typeInfoEq`, S50); the operands evaluated as a member call's ([expr.call]/8, the argument first in a reversed
+operator notation, `argsFirst`). The header's definition (identity, `this == &rhs`) is not constexpr there, and gives the
+same result under the policy of one object per type. -/
+def constTypeInfoEq (fuel : Nat) (c : Ctx) (f : Lookup.FunId) (obj : TExpr) (args : List TExpr) (argsFirst : Bool)
+    (o : Seq) : M Val :=
+  match fuel with
+  | 0 => stop (.limit "evaluation nested too deeply")
+  | fuel + 1 => do
+    match c.prog.def? f with
+    | none => stop (.internal "no definition of type_info::operator==")
+    | some fd => do
+      let early ← if argsFirst then evalParams fuel c o fd args else pure []
+      let l ← evalL fuel c obj
+      let ps ← if argsFirst then pure early else evalParams fuel c o fd args
+      match ps with
+      | [p] => do
+        let r ← getAlloc p
+        kill ps
+        match r.cells[0]? with
+        | some (some (Val.ptr q)) =>
+          let ti := (← get).ctinfos
+          match ti.find? (·.2 == l.alloc), (allocOf q).bind fun b => ti.find? (·.2 == b) with
+          | some (t1, _), some (t2, _) => pure (.int (if t1 == t2 then 1 else 0))
+          | _, _ => notConst (.notYet "an operator== of type_info on an object that is not a type_info object of the evaluation")
+        | _ => stop (.internal "the argument of type_info::operator== without its reference")
+      | _ => stop (.internal "type_info::operator== without its parameter")
+
 /-- A call, [expr.call]: of a function, or of a member function for the object a glvalue
 designates; a function returning a class initializes `result`. -/
 def invoke (fuel : Nat) (c : Ctx) (e : TExpr) (result : Option Loc) (complete : Bool := true) : M Val :=
@@ -2536,8 +2698,13 @@ def invoke (fuel : Nat) (c : Ctx) (e : TExpr) (result : Option Loc) (complete : 
         modify fun s => { s with reads := before.reads, writes := before.writes }
         pure r
     | .mcall cls f0 obj args argsFirst o vc => do
-        if ← inConst then
-          notConst (.notYet "an invocation of a non-static member function, with `this` (slice 4 of the constant evaluation of calls, CLAUDE.md \"Next\"; a virtual call, slice 3)")
+        -- S56: in the constant mode, [type.info]'s `operator==` of the implementation's `std::type_info` ("true if the two
+        -- values describe the same type"), constexpr in the draft, which the header defines by identity
+        -- (`constTypeInfoEq`, as constant evaluation's `Consts.typeInfoEq`); every other member function is invoked as at
+        -- run time, the invocation checked below (before S56, a stop)
+        if let some cm := (← get).cmode then
+          if cm.consts.typeInfoEq == some f0 then
+            return ← constTypeInfoEq fuel c f0 obj args argsFirst o
         -- [expr.call]/8: the postfix-expression, with its object expression, is sequenced
         -- before the arguments; in operator notation the operands are sequenced as for the
         -- built-in operator, for `=` the right one first ([over.match.oper]/2, [expr.assign]/1)
@@ -2558,8 +2725,17 @@ def invoke (fuel : Nat) (c : Ctx) (e : TExpr) (result : Option Loc) (complete : 
         if L.typeAt a.ty loc.path != .classT cls then
           ub "[expr.ref]/10" "a member function called through a glvalue that does not designate an object of the class"
         else do
+          -- in the constant mode (S56), [expr.const.core]/2: "an invocation of a virtual function for an object whose dynamic
+          -- type is constexpr-unknown" (/9: an object not usable in constant expressions whose lifetime did not begin within
+          -- the evaluation, which has no records; one reached only through a pointer value or a reference usable in constant
+          -- expressions read as such too, S50's [I], a stop); a non-virtual call on it is invoked, its lifetime including the
+          -- evaluation (/9)
+          let unk ← dynUnknownAt loc.alloc
+          if let some named := unk then
+            if vc.isSome then
+              notConst (if named then .virtualUnknown else .notYet "a virtual call for an object not usable in constant expressions reached through a pointer value or a reference usable in constant expressions, whose dynamic type the subset reads as constexpr-unknown ([expr.const.core]/2, /9; MODEL.md 9.2 [I])")
           -- an object of a polymorphic class records its dynamic type, or that it has none
-          let dyn ← if ((L.cls? cls).map (·.dynamic)).getD false then do pure (some (← readDyn loc)) else pure none
+          let dyn ← if unk.isNone && ((L.cls? cls).map (·.dynamic)).getD false then do pure (some (← readDyn loc)) else pure none
           match dyn with
           -- [basic.life]/7: outside its lifetime, and not under construction or destruction
           | some none => ub "[basic.life]/7" "a member function called for an object outside its lifetime"
@@ -2635,6 +2811,9 @@ def invoke (fuel : Nat) (c : Ctx) (e : TExpr) (result : Option Loc) (complete : 
           checkBaseInit oloc
           checkLifetimeCall loc
           if (vc.map (·.explicit)).getD false then checkSibling oloc
+          -- in the constant mode, [expr.const.core]/2 for the invocation of the function called, for a virtual call its
+          -- final overrider (S56, `constMember`)
+          constMember fid
           match c.prog.def? fid with
           | none => stop (.internal s!"no definition of function {fid.val}")
           | some f => do

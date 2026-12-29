@@ -233,6 +233,83 @@ void Layouts::emptiesOf(const Target& t, const Types& types, TypeId ty, u64 at, 
   }
 }
 // The type of the subobject at `path`: array indices and member indices.
+void Layouts::ownersOf(const Types& types, lookup::ClassId id, u32* pre, u32 pn, bool complete, Vec<u32>& out,
+                       u32 fuel) const {
+  const ClassLayout* c = cls(id);
+  if (!c || fuel == 0 || pn >= kMaxPath) return;
+  if (c->vptr) {
+    out.push(pn);
+    for (u32 i = 0; i < pn; i++) out.push(pre[i]);
+  }
+  for (u32 k = 0; k < c->nbases; k++) {
+    TypeId bt = member(*c, k);
+    if (c->isVirtualSlot(k) || types[bt].kind != TyKind::Class) continue;
+    pre[pn] = k;
+    ownersOf(types, types[bt].cls, pre, pn + 1, false, out, fuel - 1);
+  }
+  for (u32 j = 0; complete && j < c->vbasesN; j++) {
+    pre[pn] = c->membersN + j;
+    ownersOf(types, vbase(*c, j), pre, pn + 1, false, out, fuel - 1);
+  }
+}
+
+void Layouts::dynObjs(Types& types, TypeId ty, bool nv, u32* pre, u32 pn, Vec<u32>& paths,
+                      Vec<lookup::ClassId>& out, u32 fuel) const {
+  if (fuel == 0 || pn >= kMaxPath) return;
+  const Type& t = types[ty];
+  if (t.kind == TyKind::Array) {
+    for (u32 i = 0; i < t.bound; i++) {
+      pre[pn] = i;
+      dynObjs(types, t.inner, false, pre, pn + 1, paths, out, fuel - 1);
+    }
+    return;
+  }
+  if (t.kind != TyKind::Class) return;
+  const ClassLayout* c = cls(t.cls);
+  if (!c || c->isUnion) return;
+  if (c->dynamic && !nv) {
+    paths.push(pn);
+    for (u32 i = 0; i < pn; i++) paths.push(pre[i]);
+    out.push(t.cls);
+  }
+  for (u32 k = 0; k < c->membersN; k++) {
+    if (c->isVirtualSlot(k)) continue;
+    pre[pn] = k;
+    dynObjs(types, member(*c, k), k < c->nbases, pre, pn + 1, paths, out, fuel - 1);
+  }
+  for (u32 j = 0; !nv && j < c->vbasesN; j++) {
+    pre[pn] = c->membersN + j;
+    dynObjs(types, types.classT(vbase(*c, j)), true, pre, pn + 1, paths, out, fuel - 1);
+  }
+}
+
+bool Layouts::dynAny(const Types& types, TypeId ty, u32 fuel) const {
+  if (fuel == 0) return true;
+  const Type& t = types[ty];
+  if (t.kind == TyKind::Array) return dynAny(types, t.inner, fuel - 1);
+  if (t.kind != TyKind::Class) return false;
+  const ClassLayout* c = cls(t.cls);
+  if (!c) return true;
+  if (c->dynamic) return true;
+  for (u32 k = 0; k < c->membersN; k++)
+    if (dynAny(types, member(*c, k), fuel - 1)) return true;
+  return false;
+}
+
+bool Layouts::dynInUnion(Types& types, TypeId ty, u32 fuel) const {
+  if (fuel == 0) return true;
+  const Type& t = types[ty];
+  if (t.kind == TyKind::Array) return dynInUnion(types, t.inner, fuel - 1);
+  if (t.kind != TyKind::Class) return false;
+  const ClassLayout* c = cls(t.cls);
+  if (!c) return true;
+  for (u32 k = 0; k < c->membersN; k++)
+    if (c->isUnion ? dynAny(types, member(*c, k), fuel - 1) : dynInUnion(types, member(*c, k), fuel - 1)) return true;
+  for (u32 j = 0; j < c->vbasesN; j++)
+    if (dynInUnion(types, types.classT(vbase(*c, j)), fuel - 1)) return true;
+  return false;
+}
+
 TypeId Layouts::typeAt(const Types& types, TypeId ty, const u32* path, u32 n) const {
   for (u32 i = 0; i < n; i++) {
     const Type& x = types[ty];
@@ -940,6 +1017,8 @@ struct Sema {
   // Consts.typeInfoEq and Consts.badCast in Elab.lean (S50): the implementation's type_info::operator== ([type.info]),
   // and whether its std::bad_cast is defined so far ([expr.const.core]/2)
   lookup::FunId typeInfoEq{};
+  // Consts.typeInfoCls (S56): the implementation's std::type_info once complete, for the constant mode's type_info objects.
+  ClassId typeInfoCls{};
   bool badCastDefined = false;
   // Consts.userDtors in Elab.lean: the classes whose destruction invokes a function that is not constexpr (S48)
   Vec<lookup::ClassId> userDtors;
@@ -6461,8 +6540,10 @@ struct Sema {
       case TK::Member: case TK::Base: {
         if (!constPath(x.a, out)) return false;
         u32 k = static_cast<u32>(x.value2);
-        // through a virtual base class, its subobject in the most derived object (upcastPath; S46, before not constant)
-        if (x.kind == TK::Base) {
+        // through a virtual base class, its subobject in the most derived object (upcastPath; S46, before not constant);
+        // (S56) a member access of a base class subobject through the place of a virtual base class among the bases too,
+        // as memberStep in the machine (before, the path through the place, which no value is written at)
+        {
           const ClassLayout* c = prog.layouts.cls(x.cls);
           if (c && c->isVirtualSlot(k)) {
             TypeId rt;
@@ -6724,9 +6805,10 @@ struct Sema {
           if (why) *why = NotConst::Inactive;
           return false;
         }
-        // a bit-field too (S49, before none)
-        if (path.p[i] >= c->membersN) return false;
-        ty = prog.layouts.member(*c, path.p[i]);
+        // a bit-field too (S49, before none); (S56) after a class's members, a virtual base class subobject of a most
+        // derived object by its index (Layouts::typeAt), the canonical path constPath gives
+        if (path.p[i] >= c->membersN + c->vbasesN) return false;
+        ty = prog.layouts.typeAt(types, ty, &path.p[i], 1);
       } else {
         return false;
       }
@@ -6765,9 +6847,10 @@ struct Sema {
           if (why) *why = NotConst::Inactive;
           return false;
         }
-        // a bit-field too (S49, before none)
-        if (path.p[i] >= c->membersN) return false;
-        ty = prog.layouts.member(*c, path.p[i]);
+        // a bit-field too (S49, before none); (S56) after a class's members, a virtual base class subobject of a most
+        // derived object by its index (Layouts::typeAt), the canonical path constPath gives
+        if (path.p[i] >= c->membersN + c->vbasesN) return false;
+        ty = prog.layouts.typeAt(types, ty, &path.p[i], 1);
       } else {
         return false;
       }
@@ -8704,6 +8787,7 @@ struct Sema {
     // the implementation's type_info::operator== ([type.info]) and std::bad_cast ([expr.const.core]/2), for constant
     // evaluation (Consts.typeInfoEq, Consts.badCast; S50); the tables of dynTable are its Consts.dyn
     if (ci.id == stdImplClass(Str("type_info"))) {
+      typeInfoCls = ci.id;
       typeInfoEq = lookup::FunId{};
       for (u32 k = 0; k < ci.mN; k++)
         if (methodInfos[ci.mFrom + k].name == Str("operator==")) {
@@ -9668,6 +9752,7 @@ struct Sema {
       case NotConst::TempResult: return "its result points into a temporary object whose lifetime ended at the end of the full-expression, and the draft does not specify that temporary's storage duration (CWG1634)";
       case NotConst::TempPtr: return "a temporary object created within it holds a pointer into another such temporary, which the subset's constant evaluation does not represent (MODEL.md 9.2)";
       case NotConst::DynUnknown: return "it applies a dynamic_cast or typeid to a glvalue that refers to an object whose dynamic type is constexpr-unknown, a variable that is not usable in constant expressions ([expr.const.core]/2, /9)";
+      case NotConst::VirtualUnknown: return "it invokes a virtual function for an object whose dynamic type is constexpr-unknown, an object that is not usable in constant expressions ([expr.const.core]/2, /9)";
       case NotConst::DynUnknownVia: return "a dynamic_cast or typeid it evaluates depends on the dynamic type of an object that is not usable in constant expressions, which the subset reads as constexpr-unknown ([expr.const.core]/2, /9; MODEL.md 9.2 [I])";
       case NotConst::BadCast: return "a dynamic_cast to a reference type it evaluates fails and throws an exception of a type that would match a handler of type std::bad_cast, constructing an exception object its evaluation does not destroy ([expr.const.core]/2, [expr.dynamic.cast]/10)";
       case NotConst::BadCastUnreachable: return "a dynamic_cast to a reference type it evaluates fails and would throw an exception of type std::bad_cast, where no definition of the exception type is reachable ([expr.const.core]/2, [expr.dynamic.cast]/10)";
@@ -9777,6 +9862,13 @@ struct Sema {
       return nullptr;
     }
     bool notUsable(lookup::VarId v) const override { return s.notUsable(v); }
+    lookup::FunId typeInfoEq() const override { return s.typeInfoEq; }
+    bool typeInfoClass(lookup::ClassId& out) const override {
+      if (s.typeInfoCls.v == NONE) return false;
+      out = s.typeInfoCls;
+      return true;
+    }
+    bool badCastDefined() const override { return s.badCastDefined; }
     // outsideVar in Machine.lean: the type (Consts.vals', else Consts.types'), usability (a variable by Env.notUsable, a
     // temporary if Consts.vals has it and Consts.unusable does not), and the integer values, oldest write first
     bool outside(const Obj& o, TypeId& ty, bool& usable, Vec<Scalar>& vals, Vec<u32>& paths, bool& ok,
@@ -9874,6 +9966,40 @@ struct Sema {
       TInit in{prog.paths.n, q.n, lit};
       for (u32 j = 0; j < q.n; j++) prog.paths.push(q.p[j]);
       lits.push(in);
+    }
+    // Env.foldRecords (S56): the steps that record the dynamic type of each most derived object of a dynamic class within
+    // it, constructed, at each of its subobjects with a record of its own; a dynamic object within a union not in the
+    // reference yet
+    if (prog.layouts.dynInUnion(types, ty)) {
+      free(lits.p);
+      r.ok = false;
+      r.why = NotConst::NotYet;
+      snprintf(r.msg, sizeof r.msg, "a folded initialization of a union member of a polymorphic class or of a class with a virtual base class");
+      return false;
+    }
+    {
+      Vec<u32> dpaths;
+      Vec<ClassId> dcls;
+      u32 pre[kMaxPath];
+      prog.layouts.dynObjs(types, ty, false, pre, 0, dpaths, dcls);
+      for (u32 i = 0, at = 0; i < dcls.n; i++) {
+        u32 n = dpaths[at++];
+        Vec<u32> owners;
+        u32 q[kMaxPath];
+        prog.layouts.ownersOf(types, dcls[i], q, 0, true, owners);
+        u32 sd = mk(TK::SetDynamic);
+        prog.exprs[sd].cls = dcls[i];
+        prog.exprs[sd].op = static_cast<u8>(DynPhase::Constructed);
+        prog.exprs[sd].argsFrom = prog.args.n;
+        for (u32 j = 0; j < owners.n; j++) prog.args.push(owners[j]);
+        prog.exprs[sd].argsN = owners.n;
+        free(owners.p);
+        TInit in{prog.paths.n, n, sd};
+        for (u32 j = 0; j < n; j++) prog.paths.push(dpaths[at++]);
+        lits.push(in);
+      }
+      free(dpaths.p);
+      free(dcls.p);
     }
     out = build(ty, lits.p, lits.n);
     free(lits.p);
@@ -10311,8 +10437,9 @@ struct Sema {
         ty = types[ty].inner;
       } else if (types[ty].kind == TyKind::Class) {
         const ClassLayout* c = prog.layouts.cls(types[ty].cls);
-        if (!c || p.p[i] >= c->membersN) return false;
-        ty = prog.layouts.member(*c, p.p[i]);
+        // (S56) after a class's members, a virtual base class subobject of a most derived object by its index
+        if (!c || p.p[i] >= c->membersN + c->vbasesN) return false;
+        ty = prog.layouts.typeAt(types, ty, &p.p[i], 1);
       } else {
         return false;
       }

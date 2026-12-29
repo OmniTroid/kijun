@@ -1291,6 +1291,9 @@ structure Consts where
   /-- The implementation's `std::type_info::operator==` ([type.info]: constexpr, "true if the two values describe the
   same type"), once its class is complete (S50). -/
   typeInfoEq : Option Lookup.FunId := none
+  /-- The implementation's `std::type_info` once it is complete (S56): the class of the `type_info` objects the machine's
+  constant mode makes for `typeid` (`Eval.constTypeInfo`). -/
+  typeInfoCls : Option ClassId := none
   /-- Whether the implementation's `std::bad_cast` is defined so far: a definition of the exception type a failed
   `dynamic_cast` to a reference type throws is reachable ([expr.const.core]/2, [expr.dynamic.cast]/10; S50). -/
   badCast : Bool := false
@@ -1379,6 +1382,11 @@ inductive NotConstant where
   pointer value or a reference usable in constant expressions, which /9 does not name: read as constexpr-unknown too
   (candidate Core issue; MODEL.md 9.2). Not in the reference yet, as `unknown`. -/
   | dynUnknownVia
+  /-- [expr.const.core]/2: "an invocation of a virtual function for an object whose dynamic type is constexpr-unknown": in the
+  machine's constant mode, a virtual call for an object whose lifetime did not begin within the evaluation, not usable in
+  constant expressions, that an id-expression of the evaluation names, or the unspecified object a reference not usable in
+  constant expressions is treated as binding to (/9; S56). -/
+  | virtualUnknown
   /-- [expr.dynamic.cast]/10: a failed cast to a reference type throws an exception of a type that would match a handler
   of type `std::bad_cast`: "a construction of an exception object, unless the exception object ... [is] destroyed
   within the evaluation of E" ([expr.const.core]/2), there being no handler within a constant evaluation of the
@@ -2407,7 +2415,8 @@ def Env.after (outer inner : Env) : Env :=
                locals := inner.locals, constObjs := inner.constObjs, constDestruction := inner.constDestruction,
                -- the classes whose destruction is not constexpr, kept with the complete classes (S48)
                consts := { outer.consts with userDtors := inner.consts.userDtors, cxDtors := inner.consts.cxDtors, dyn := inner.consts.dyn,
-                                             typeInfoEq := inner.consts.typeInfoEq, badCast := inner.consts.badCast } }
+                                             typeInfoEq := inner.consts.typeInfoEq, typeInfoCls := inner.consts.typeInfoCls,
+                                             badCast := inner.consts.badCast } }
 
 /-- `e`, after a scope of `inner`, with what constant evaluation knows of the block variables with static storage duration
 `inner` declared (`staticGlobals`: their values, types, usability), which the machine's constant mode reaches when a later
@@ -4257,7 +4266,9 @@ def constCell (L : Layouts) : Ty → List (List Nat × CVal) → List Nat → Li
       let pre := done.reverse
       let active := (inits.findSome? fun (p, _) => if pre.isPrefixOf p then p[pre.length]? else none).getD 0
       if cl.isUnion && k != active then none
-      else match cl.members[k]? with
+      -- (S56) after a class's members, a virtual base class subobject of a most derived object by its index
+      -- (`ClassLayout.vbases`, `Layouts.typeAt`), the canonical path `constPath` gives
+      else match cl.members[k]? <|> (cl.vbases[k - cl.members.length]?).map Ty.classT with
         | some mt => constCell L mt inits rest (k :: done)
         | none => none
     | none => none
@@ -4804,10 +4815,17 @@ def constPath (t : Target) (L : Layouts) (consts : Consts) : TExpr → Option CL
     if (constEval t L consts a).isSome || (constPtr t L consts a).isSome || (constMemPtr t L consts a).isSome ||
       (constPath t L consts a).isSome then constPath t L consts b else none
   | .deref p | .refGlv p => do (← constPtr t L consts p).target
-  -- a member subobject or a base class subobject, by its index among the subobjects ([expr.ref]/8)
-  | .member _ k a => do
+  -- a member subobject or a base class subobject, by its index among the subobjects ([expr.ref]/8); (S56) a base class
+  -- subobject through the place of a virtual base class among the bases (`Env.toBase`'s member accesses of base class
+  -- subobjects) its subobject in the most derived object, as for `.base` below and the machine's `memberStep` (before, the
+  -- path through the place, which no value is written at: `constexpr D d; static_assert(d.v == 7);` read 0)
+  | .member c k a => do
     let l ← constPath t L consts a
-    some { l with path := l.path ++ [k] }
+    if (L.cls? c).any (·.isVirtualSlot k) then
+      let rt ← consts.rootTy l.root
+      if L.typeAt rt l.path != .classT c then none
+      else some { l with path := upcastPath L rt c l.path [k] }
+    else some { l with path := l.path ++ [k] }
   -- through a virtual base class, its subobject in the most derived object (`upcastPath`, as the machine's `stepTo`;
   -- S46, before none)
   | .base c k a => do
@@ -5012,6 +5030,7 @@ def NotConstant.message : NotConstant → String
   | .tempPtr => "a temporary object created within it holds a pointer into another such temporary, which the subset's constant evaluation does not represent (MODEL.md 9.2)"
   | .dynUnknown => "it applies a dynamic_cast or typeid to a glvalue that refers to an object whose dynamic type is constexpr-unknown, a variable that is not usable in constant expressions ([expr.const.core]/2, /9)"
   | .dynUnknownVia => "a dynamic_cast or typeid it evaluates depends on the dynamic type of an object that is not usable in constant expressions, which the subset reads as constexpr-unknown ([expr.const.core]/2, /9; MODEL.md 9.2 [I])"
+  | .virtualUnknown => "it invokes a virtual function for an object whose dynamic type is constexpr-unknown, an object that is not usable in constant expressions ([expr.const.core]/2, /9)"
   | .badCast => "a dynamic_cast to a reference type it evaluates fails and throws an exception of a type that would match a handler of type std::bad_cast, constructing an exception object its evaluation does not destroy ([expr.const.core]/2, [expr.dynamic.cast]/10)"
   | .badCastUnreachable => "a dynamic_cast to a reference type it evaluates fails and would throw an exception of type std::bad_cast, where no definition of the exception type is reachable ([expr.const.core]/2, [expr.dynamic.cast]/10)"
   | .badTypeid => "a typeid it evaluates applies to the null pointer value as the operand of '*' and throws an exception of a type that would match a handler of type std::bad_typeid, constructing an exception object its evaluation does not destroy ([expr.const.core]/2, [expr.typeid]/3)"
@@ -7699,7 +7718,9 @@ def cellTy (L : Layouts) : Ty → List Nat → Option Ty
   | .array _ et _, _ :: rest => cellTy L et rest
   | .classT c, k :: rest => do
     let cl ← L.cls? c
-    let mt ← cl.members[k]?
+    -- S56: after a class's members, the index of a virtual base class subobject of a most derived object
+    -- (`ClassLayout.vbases`, as `Layouts.typeAt` reads it)
+    let mt ← cl.members[k]? <|> (cl.vbases[k - cl.members.length]?).map Ty.classT
     cellTy L mt rest
   | t, [] => some t
   | _, _ :: _ => none
@@ -7787,6 +7808,21 @@ def Env.litOfVal (env : Env) (t : Ty) (v : CVal) : Option TExpr :=
       if i == 0 then some (.addr glv) else some (.index (env.layouts.typeAt rt a.path) false (.addr glv) (.intLit .long 1))
     else some (.index (env.layouts.typeAt rt (a.path ++ [0])) false (.decay glv) (.intLit .long (Int.ofNat i)))
 
+/-- S56 (MODEL.md 9.2's S56 [D]): the steps of the folded form of an object of class `c` whose construction the constant mode
+ran to completion that record the dynamic type of each most derived object of a dynamic class within it
+(`Layouts.dynObjs`: the object itself, its members and array elements, its virtual base class subobjects' members), its
+class, constructed, at each of its subobjects with a record of its own (`Layouts.ownersComplete`), as the last
+`.setDynamic` step of its constructor gives them (`withDynamic`): a record of the dynamic type is no constituent value
+([intro.object]/12), so the boundary does not carry it (`Eval.objVals`), and after a completed construction it is a
+function of the type. None for a class without dynamic subobjects, so S55's folded form is unchanged
+(`Formal/ConstDyn.lean`); a dynamic object within a union, whose record depends on its active member, is not in the reference
+yet. -/
+def Env.foldRecords (env : Env) (c : ClassId) : Except NotConstant (List (List Nat × TExpr)) :=
+  let L := env.layouts
+  if L.dynInUnion 1000 (.classT c) then
+    .error (.notYet "a folded initialization of a union member of a polymorphic class or of a class with a virtual base class")
+  else .ok ((L.dynObjs (.classT c)).map fun (p, k) => (p, .setDynamic k .constructed (L.ownersComplete k)))
+
 /-- S55: the folded form of the initialization of an object of class `c` whose constituent values are `vals` (by their paths
 from it): `TExpr.build` of the literals of its scalars (`Env.litOfVal` of each scalar's type), which zero-initializes the
 object and writes them, each write through a union making the member it goes through active ([dcl.init.aggr]/8 as the
@@ -7794,11 +7830,14 @@ machine performs a `build`), so its constant initialization ([basic.start.static
 constant phase invoke no function, and a run-time initialization writes the values without invoking one either
 ([dcl.constexpr]/4: the result an equivalent non-constexpr invocation would give). It records no construction state: an
 object no constructor initializes is within its lifetime ([basic.life]/1), as after its constructor (MODEL.md 9.2 [D]). -/
-def Env.foldObject (env : Env) (c : ClassId) (vals : List (List Nat × CVal)) : Except NotConstant TExpr := do
-  let lits ← vals.mapM fun (q, v) => match (cellTy env.layouts (.classT c) q).bind (env.litOfVal · v) with
+def Env.foldLits (env : Env) (c : ClassId) (vals : List (List Nat × CVal)) : Except NotConstant (List (List Nat × TExpr)) :=
+  vals.mapM fun (q, v) => match (cellTy env.layouts (.classT c) q).bind (env.litOfVal · v) with
     | some x => .ok (q, x)
     | none => .error (.notYet "a value of a scalar of an object of class type that the folded initialization does not write")
-  pure (.build (.classT c) lits)
+
+def Env.foldObject (env : Env) (c : ClassId) (vals : List (List Nat × CVal)) : Except NotConstant TExpr := do
+  let lits ← env.foldLits c vals
+  pure (.build (.classT c) (lits ++ (← env.foldRecords c)))
 
 /-- S52 (`Env.foldStep` before S54): an expression of the initialization of an object of type `ty` at path `p` whose
 constant evaluation invokes a defined constexpr function, replaced by the literal of the value the machine's constant mode
@@ -9214,7 +9253,8 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
   -- (S50)
   let env := if info.virtuals.isEmpty then env else { env with consts := { env.consts with dyn := env.dynClassOf info :: env.consts.dyn } }
   let env := if env.stdImplClass "type_info" != some info.id then env else
-    { env with consts := { env.consts with typeInfoEq := (info.methods.find? (·.name == "operator==")).map (·.fn) } }
+    { env with consts := { env.consts with typeInfoEq := (info.methods.find? (·.name == "operator==")).map (·.fn),
+                                           typeInfoCls := some info.id } }
   let env := if env.stdImplClass "bad_cast" != some info.id then env else { env with consts := { env.consts with badCast := true } }
   if !env.boundAre (classEntities info d fun u => ((env.cls? u).map (·.members)).getD []) then
     return ← err env "internal: a member's entity differs from what the complete class says of it"

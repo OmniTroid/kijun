@@ -45,8 +45,11 @@ theorem foldObject_build (env : Env) (c : Lookup.ClassId) (vals : List (List Nat
   split at h
   · simp at h
   · rename_i lits _
-    simp only [pure, Except.pure, Except.ok.injEq] at h
-    exact ⟨lits, h.symm⟩
+    split at h
+    · simp at h
+    · rename_i recs _
+      simp only [pure, Except.pure, Except.ok.injEq] at h
+      exact ⟨lits ++ recs, h.symm⟩
 
 end Elab
 
@@ -116,11 +119,11 @@ theorem resultValIn_memPtr (s : State) (m : Option MemPtrV) : resultValIn s (.me
 
 /-- [expr.const.const]/4: a scalar of the result object without a value. -/
 theorem objVals_none (L : Layouts) (cells : Array (Option Val)) (fuel : Nat) (b : Basic) (off : Nat) (path : List Nat)
-    (h : cells[off]? = some none) : objVals L cells (fuel + 1) (.basic b) off path = .error .erroneousResult := by
+    (nv : Bool) (h : cells[off]? = some none) : objVals L cells (fuel + 1) nv (.basic b) off path = .error .erroneousResult := by
   simp [objVals, h]
 
 theorem objVals_some (L : Layouts) (cells : Array (Option Val)) (fuel : Nat) (b : Basic) (off : Nat) (path : List Nat)
-    (v : Val) (h : cells[off]? = some (some v)) : objVals L cells (fuel + 1) (.basic b) off path = .ok [(path, v)] := by
+    (v : Val) (nv : Bool) (h : cells[off]? = some (some v)) : objVals L cells (fuel + 1) nv (.basic b) off path = .ok [(path, v)] := by
   simp [objVals, h]
 
 end Eval

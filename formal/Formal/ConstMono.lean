@@ -8,7 +8,12 @@ evaluation's identity as S45's tree's would (`TExpr.strLit`'s), so the theorem k
 
 - `mono_all`: wherever one of S45's four evaluators gives a value, today's gives the same value (S46 added only cases
   where they gave none: `constPtr` of `.upcast`, `.downcast` and `.downcastRef`, `constPath` of `.base` through a
-  virtual base class). By their mutual functional induction, with the hypothesis `old = some v → new = some v`.
+  virtual base class). By their mutual functional induction, with the hypothesis `old = some v → new = some v`. S56
+  restated it, and `constInit_mono` with it, for layouts in which no class has a virtual base class (`hL`): S56 fixed
+  `constPath` of a member access of a base class subobject through the place of a virtual base class among the bases,
+  which S45 gave as the path through the place, where no value is written (a read gave 0), and which today's gives as the
+  virtual base class subobject of the most derived object (`constPath_member_root`: the root is kept either way, so
+  `constAddr_static` holds for every layout).
 - `constAddr_static`: a glvalue `constInit.constAddr` accepts designates, by today's `constPath`, an object whose root
   has static storage duration; so where today's `constPtr` finds the address of one that S45's did not, it is
   constexpr-representable at namespace scope (`addr_static`, `addr_mono`).
@@ -303,7 +308,7 @@ theorem constEval_load {t : Target} {L : Layouts} {consts : Consts} {a : Ty} {lv
   rw [constEval.eq_def]; split <;> first | rfl | (exfalso; simp_all; done) | (cases ‹TExpr.load _ _ = _›; rfl)
 
 set_option maxHeartbeats 8000000 in
-theorem mono_all (t : Target) (L : Layouts) (consts : Consts) :
+theorem mono_all (t : Target) (L : Layouts) (consts : Consts) (hL : ∀ c k, (L.cls? c).any (fun x => x.isVirtualSlot k) = false) :
     (∀ e v, S45.constEval t L consts e = some v → constEval t L consts e = some v) ∧
     (∀ e v, S45.constMemPtr t L consts e = some v → constMemPtr t L consts e = some v) ∧
     (∀ e v, S45.constPtr t L consts e = some v → constPtr t L consts e = some v) ∧
@@ -317,6 +322,7 @@ theorem mono_all (t : Target) (L : Layouts) (consts : Consts) :
   all_goals (try (simp only [S45.constEval, S45.constPtr, S45.constMemPtr, S45.constPath] at h; done))
   all_goals split_ihs
   all_goals (try (simp_all [S45.constEval, S45.constPtr, S45.constMemPtr, S45.constPath, constEval, constPtr, constMemPtr, constPath]; done))
+  all_goals (try (simp only [S45.constPath, constPath, hL, Option.bind_eq_bind] at h ⊢; simp only [*, Option.bind_some] at h ⊢; (repeat' split) <;> simp_all; done))
   all_goals (try (simp only [S45.constEval, S45.constPtr, S45.constMemPtr, S45.constPath, constEval, constPtr, constMemPtr, constPath, Option.bind_eq_bind] at h ⊢; simp only [*, Option.bind_some] at h ⊢; (repeat' split) <;> simp_all; done))
   all_goals (try (rw [S45.constEval.eq_def] at h; rw [constEval.eq_def]; (repeat' split) <;> simp_all; done))
   all_goals (try (rw [S45.constEval.eq_def] at h; rw [constEval.eq_def]; split at h <;> (try (exfalso; simp_all; done)) <;> simp_all <;> (repeat' split) <;> simp_all; done))
@@ -324,17 +330,17 @@ theorem mono_all (t : Target) (L : Layouts) (consts : Consts) :
   all_goals (try (rw [S45.constEval_load ‹_› ‹_› ‹_› ‹_›] at h; rw [constEval_load ‹_› ‹_› ‹_› ‹_›]; revert h; simp only [*, Option.bind_some, imp_self]; done))
   all_goals (revert h; simp only [S45.constPtr, constPtr, S45.constMemPtr, constMemPtr]; rw [‹S45.constPath t L consts _ = some _›, ‹constPath t L consts _ = some _›]; simp only [Option.bind_eq_bind, Option.bind_some]; generalize constRead t L consts _ = c; rcases c with _ | ⟨_ | _ | _⟩ <;> simp)
 
-theorem evalSome {t : Target} {L : Layouts} {consts : Consts} {e : TExpr}
+theorem evalSome {t : Target} {L : Layouts} {consts : Consts} {e : TExpr} (hL : ∀ c k, (L.cls? c).any (fun x => x.isVirtualSlot k) = false)
     (h : (S45.constEval t L consts e).isSome = true) : (constEval t L consts e).isSome = true := by
   cases hh : S45.constEval t L consts e with
   | none => simp [hh] at h
-  | some v => simp [(mono_all t L consts).1 e v hh]
+  | some v => simp [(mono_all t L consts hL).1 e v hh]
 
-theorem memPtrSome {t : Target} {L : Layouts} {consts : Consts} {e : TExpr}
+theorem memPtrSome {t : Target} {L : Layouts} {consts : Consts} {e : TExpr} (hL : ∀ c k, (L.cls? c).any (fun x => x.isVirtualSlot k) = false)
     (h : (S45.constMemPtr t L consts e).isSome = true) : (constMemPtr t L consts e).isSome = true := by
   cases hh : S45.constMemPtr t L consts e with
   | none => simp [hh] at h
-  | some v => simp [(mono_all t L consts).2.1 e v hh]
+  | some v => simp [(mono_all t L consts hL).2.1 e v hh]
 
 theorem decayOf_elem {consts : Consts} {L : Layouts} {loc : CLoc} {p : CPtr}
     (h : consts.decayOf L loc = some p) : ∃ n, p = .elem loc 0 n false := by
@@ -356,6 +362,20 @@ theorem target_elem {l : CLoc} {i n : Nat} {s : Bool} {loc : CLoc}
   split at h <;> simp_all
   split at h <;> (obtain ⟨_, rfl⟩ := h) <;> rfl
 
+theorem constPath_member_root {t : Target} {L : Layouts} {consts : Consts} {c : Lookup.ClassId} {k : Nat} {a : TExpr}
+    {loc : CLoc} (h : constPath t L consts (.member c k a) = some loc) :
+    ∃ l, constPath t L consts a = some l ∧ loc.root = l.root := by
+  simp only [constPath, Option.bind_eq_bind, Option.bind_eq_some_iff] at h
+  obtain ⟨l, hl, h⟩ := h
+  refine ⟨l, hl, ?_⟩
+  split at h
+  · simp only [Option.bind_eq_some_iff] at h
+    obtain ⟨rt, _, h⟩ := h
+    split at h
+    · simp at h
+    · simp only [Option.some.injEq] at h; rw [← h]
+  · simp only [Option.some.injEq] at h; rw [← h]
+
 /-- A glvalue `constAddr` accepts designates, by the new `constPath`, an object whose root has static storage
 duration. -/
 theorem constAddr_static (t : Target) (L : Layouts) (consts : Consts) :
@@ -366,8 +386,9 @@ theorem constAddr_static (t : Target) (L : Layouts) (consts : Consts) :
   | succ n ih =>
     intro x loc h hp
     unfold constInit.constAddr at h
-    split at h <;> (try simp only [constPath, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.some.injEq] at hp) <;> (try subst_vars) <;> (try simp [CRoot.static]; done) <;> (try (simp at h; done))
-    · obtain ⟨l, hl, rfl⟩ := hp; exact ih _ l h hl
+    split at h
+    case h_5 => obtain ⟨l, hl, hr⟩ := constPath_member_root hp; rw [hr]; exact ih _ l h hl
+    all_goals (try simp only [constPath, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.some.injEq] at hp) <;> (try subst_vars) <;> (try simp [CRoot.static]; done) <;> (try (simp at h; done))
     · obtain ⟨q, hq, ht⟩ := hp
       simp only [constPtr, Option.bind_eq_bind, Option.bind_eq_some_iff] at hq
       obtain ⟨pv, hpv, iv, _, hadd⟩ := hq
@@ -378,7 +399,7 @@ theorem constAddr_static (t : Target) (L : Layouts) (consts : Consts) :
       simp only [Bool.and_eq_true] at h
       exact ih _ _ h.1 hl
 
-theorem constAddr_mono (t : Target) (L : Layouts) (consts : Consts) :
+theorem constAddr_mono (t : Target) (L : Layouts) (consts : Consts) (hL : ∀ c k, (L.cls? c).any (fun x => x.isVirtualSlot k) = false) :
     ∀ fuel x, S45.constInit.constAddr t L consts fuel x = true → constInit.constAddr t L consts fuel x = true := by
   intro fuel
   induction fuel with
@@ -387,7 +408,7 @@ theorem constAddr_mono (t : Target) (L : Layouts) (consts : Consts) :
     intro x h
     unfold S45.constInit.constAddr at h
     unfold constInit.constAddr
-    split at h <;> simp_all [evalSome]
+    split at h <;> simp_all [evalSome hL]
 
 theorem rootOf_same (t : Target) (L : Layouts) (consts : Consts) :
     ∀ fuel x, S45.constInit.rootOf fuel x = constInit.rootOf fuel x := by
@@ -421,7 +442,7 @@ theorem addr_static {t : Target} {L : Layouts} {consts : Consts} {n : Nat} {x : 
   · obtain ⟨m, rfl⟩ := decayOf_elem hq
     exact ⟨loc, 0, m, false, rfl, constAddr_static t L consts n x loc hc hl⟩
 
-theorem addr_mono {t : Target} {L : Layouts} {consts : Consts} {n : Nat} {x e : TExpr}
+theorem addr_mono {t : Target} {L : Layouts} {consts : Consts} {n : Nat} {x e : TExpr} (hL : ∀ c k, (L.cls? c).any (fun x => x.isVirtualSlot k) = false)
     (he : e = .addr x ∨ e = .decay x)
     (h : (match S45.constPtr t L consts e with
       | some p => (match p with | .null => true | .elem a .. => a.root.static)
@@ -429,7 +450,7 @@ theorem addr_mono {t : Target} {L : Layouts} {consts : Consts} {n : Nat} {x e : 
     (match constPtr t L consts e with
       | some p => (match p with | .null => true | .elem a .. => a.root.static)
       | none => constInit.constAddr t L consts n x && (constInit.rootOf n x).all fun r => (consts.rootTy r).isNone) = true := by
-  have mPtr := (mono_all t L consts).2.2.1
+  have mPtr := (mono_all t L consts hL).2.2.1
   revert h
   cases hp : S45.constPtr t L consts e with
   | some p => rw [mPtr _ _ hp]; exact id
@@ -437,17 +458,17 @@ theorem addr_mono {t : Target} {L : Layouts} {consts : Consts} {n : Nat} {x e : 
     intro h
     simp only [Bool.and_eq_true] at h
     cases hq : constPtr t L consts e with
-    | none => simp only [Bool.and_eq_true]; exact ⟨constAddr_mono t L consts n x h.1, rootOf_same t L consts n x ▸ h.2⟩
+    | none => simp only [Bool.and_eq_true]; exact ⟨constAddr_mono t L consts hL n x h.1, rootOf_same t L consts n x ▸ h.2⟩
     | some q =>
-      obtain ⟨l, i, m, s, rfl, hs⟩ := addr_static (constAddr_mono t L consts n x h.1)
+      obtain ⟨l, i, m, s, rfl, hs⟩ := addr_static (constAddr_mono t L consts hL n x h.1)
         (by rcases he with rfl | rfl; exact Or.inl hq; exact Or.inr hq)
       simpa using hs
 
 set_option maxHeartbeats 4000000 in
 /-- `constInit` accepts every initializer S45's accepted (S47's open item, proved in S48). -/
-theorem constInit_mono (t : Target) (L : Layouts) (consts : Consts) :
+theorem constInit_mono (t : Target) (L : Layouts) (consts : Consts) (hL : ∀ c k, (L.cls? c).any (fun x => x.isVirtualSlot k) = false) :
     ∀ fuel e, S45.constInit t L consts fuel e = true → constInit t L consts fuel e = true := by
-  have ⟨mEval, mMem, mPtr, _⟩ := mono_all t L consts
+  have ⟨mEval, mMem, mPtr, _⟩ := mono_all t L consts hL
   intro fuel
   induction fuel with
   | zero => intro e h; simp [S45.constInit] at h
@@ -461,8 +482,8 @@ theorem constInit_mono (t : Target) (L : Layouts) (consts : Consts) :
     all_goals (try (simp; done))
     all_goals (try (injections; subst_vars))
     -- `.addr x`, `.decay x`
-    all_goals (try (exact addr_mono (Or.inl rfl) h; done))
-    all_goals (try (exact addr_mono (Or.inr rfl) h; done))
+    all_goals (try (exact addr_mono hL (Or.inl rfl) h; done))
+    all_goals (try (exact addr_mono hL (Or.inr rfl) h; done))
     -- `.build`
     all_goals (try (simp only [List.all_eq_true] at h ⊢; intro y hy; exact ih _ (h y hy); done))
     -- `.inThis`
@@ -471,8 +492,8 @@ theorem constInit_mono (t : Target) (L : Layouts) (consts : Consts) :
     all_goals (
       simp only [Bool.or_eq_true] at h ⊢
       rcases h with (h | h) | h
-      · exact Or.inl (Or.inl (Or.inl (evalSome h)))
-      · exact Or.inl (Or.inl (Or.inr (memPtrSome h)))
+      · exact Or.inl (Or.inl (Or.inl (evalSome hL h)))
+      · exact Or.inl (Or.inl (Or.inr (memPtrSome hL h)))
       · left; right
         revert h
         cases hp : S45.constPtr t L consts _ with

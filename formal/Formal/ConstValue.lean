@@ -47,11 +47,11 @@ theorem constPath_deref_addr_var (t : Target) (L : Layouts) (consts : Consts) (o
 
 theorem constPath_deref_addr_member (t : Target) (L : Layouts) (consts : Consts) (o : Obj) (g : Bool)
     (c : Lookup.ClassId) (k : Nat) (rt : Ty) (h : consts.rootTy (.obj o g) = some rt)
-    (hn : ∀ c' e n, L.typeAt rt [] ≠ .array c' e n) :
+    (hn : ∀ c' e n, L.typeAt rt [] ≠ .array c' e n) (hv : (L.cls? c).any (fun x => x.isVirtualSlot k) = false) :
     constPath t L consts (.deref (.addr (.member c k (.var o g)))) = some { root := .obj o g, path := [k] } := by
   cases hty : L.typeAt rt [] with
   | array c' e n => exact absurd hty (hn c' e n)
-  | _ => simp [constPath, constPtr, Consts.ptrTo, h, hty, CPtr.target]
+  | _ => simp [constPath, constPtr, Consts.ptrTo, h, hty, CPtr.target, hv]
 
 theorem constPath_reference (t : Target) (L : Layouts) (consts : Consts) (id : Lookup.VarId) (g : Bool)
     (c : Bool) (ty : Ty) (p : CPtr) (h : consts.vals.lookup (.var id) = some (.ref c ty, [([], .ptr p)])) :

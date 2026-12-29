@@ -42,10 +42,11 @@ open Elab (NotConstant)
 
 theorem resultAt_extend_dead (s : State) (a : Nat) (path : List Nat) (i n : Nat) (single : Bool)
     (h0 : s.outside.find? (·.alloc == a) = none) (h1 : s.cstrs.find? (·.alloc == a) = none)
+    (hi : s.ctinfos.find? (·.2 == a) = none) (hu : s.cunspec.any (·.2 == a) = false)
     (ht : a ∉ s.ctemps) (he : a ∈ s.cextends)
     (hd : ((s.allocs[a]?).map (·.live)).getD false = false) :
     resultAt s a path i n single = .error .localResult := by
-  simp [resultAt, h0, h1, ht, he, hd]
+  simp [resultAt, h0, h1, hi, hu, ht, he, hd]
 
 end Eval
 

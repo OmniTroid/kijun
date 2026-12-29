@@ -37,7 +37,13 @@ def resultAt (s : State) (a : Nat) (path : List Nat) (i n : Nat) (single : Bool)
   | some x, _ => .ok (CPtr.elem { root := .obj x.obj x.static, path := path } i n single)
   | none, some x => .ok (CPtr.elem { root := .str x.basic x.units x.ev, path := path } i n single)
   | none, none =>
-    if s.ctemps.contains a then .error .tempResult
+    -- S56: into the constant mode's `type_info` object of a type, as the `type_info` object of that type
+    match s.ctinfos.find? (·.2 == a) with
+    | some (t, _) => .ok (CPtr.elem { root := .typeInfo t, path := path } i n single)
+    | none =>
+    -- S56: into the unspecified object a reference not usable is treated as binding to (S41's reading)
+    if s.cunspec.any (·.2 == a) then .error .unknownRef
+    else if s.ctemps.contains a then .error .tempResult
     -- S54: one a reference in an invoked function's body extends has ended with that reference's block, a local's storage
     -- ([expr.const.init]/2: the variable to whose lifetime its lifetime is extended is a local of the function); one the
     -- evaluated expression's own reference extends is the declaration's, which semantic analysis folds (`Env.foldExtends`)
@@ -86,28 +92,37 @@ scalar its value; otherwise those of its direct subobjects other than inactive u
 `path`: array elements in order, a class's members (its base class subobjects first) in order, a union's active member
 (the union's first cell records it; none active, not in the reference yet: the folded form would make its first member
 active). A scalar without a value (one no initialization reached, [basic.indet]/1) makes the prvalue no constant
-expression ([expr.const.const]/4, `NotConstant.erroneousResult`). An object of a dynamic class is not created within an
-evaluation of the constant mode (`dynSlice`). -/
-def objVals (L : Layouts) (cells : Array (Option Val)) : Nat → Ty → Nat → List Nat → Except NotConstant (List (List Nat × Val))
-  | 0, _, _, _ => .error (.notYet "an object nested too deeply for the constant mode's boundary")
-  | fuel + 1, .array _ e n, off, path =>
+expression ([expr.const.const]/4, `NotConstant.erroneousResult`). S56: an object of a dynamic class too (before, `dynSlice`
+stopped): a record of the dynamic type is no scalar of the object and no constituent value, so it is not given (the folded
+form writes the records of a completed construction, `Env.foldObject`); the places of virtual base classes among a class's
+bases hold no subobject of the object (`ClassLayout.isVirtualSlot`), and a most derived object's (`nv` false) virtual base
+class subobjects follow its members, by the index of each after them (`ClassLayout.vbases`, as `Layouts.canon` gives their
+paths), a base class subobject having only its non-virtual part (`nv`). -/
+def objVals (L : Layouts) (cells : Array (Option Val)) : Nat → Bool → Ty → Nat → List Nat → Except NotConstant (List (List Nat × Val))
+  | 0, _, _, _, _ => .error (.notYet "an object nested too deeply for the constant mode's boundary")
+  | fuel + 1, _, .array _ e n, off, path =>
     (List.range n).foldlM (fun acc i => do
-      pure (acc ++ (← objVals L cells fuel e (off + i * L.cellCount e) (path ++ [i])))) []
-  | fuel + 1, .classT id, off, path =>
+      pure (acc ++ (← objVals L cells fuel false e (off + i * L.cellCount e) (path ++ [i])))) []
+  | fuel + 1, nv, .classT id, off, path =>
     match L.cls? id with
     | none => .error (.notYet "an object of a class without a layout at the constant mode's boundary")
     | some c =>
-      if c.dynamic then .error (.notYet dynSlice)
-      else if c.isUnion then
+      if c.isUnion then
         match cells[off]? with
         | some (some (.int k)) =>
           match c.members[k.toNat]? with
-          | some t => objVals L cells fuel t (off + L.cellIndex (.classT id) [k.toNat]) (path ++ [k.toNat])
+          | some t => objVals L cells fuel false t (off + L.cellIndex (.classT id) [k.toNat]) (path ++ [k.toNat])
           | none => .error (.notYet "a union whose record of its active member names no member")
         | _ => .error (.notYet "a result object with a union without an active member (the folded initialization would make its first member active)")
-      else c.members.zipIdx.foldlM (fun acc (t, k) => do
-        pure (acc ++ (← objVals L cells fuel t (off + L.cellIndex (.classT id) [k]) (path ++ [k])))) []
-  | _ + 1, _, off, path =>
+      else do
+        let ms ← c.members.zipIdx.foldlM (fun acc (t, k) =>
+          if c.isVirtualSlot k then pure acc else do
+            pure (acc ++ (← objVals L cells fuel (decide (k < c.bases)) t (off + L.cellIndex (.classT id) [k]) (path ++ [k])))) []
+        if nv then pure ms
+        else c.vbases.zipIdx.foldlM (fun acc (v, j) => do
+          pure (acc ++ (← objVals L cells fuel true (.classT v) (off + L.cellIndex (.classT id) [c.members.length + j])
+            (path ++ [c.members.length + j])))) ms
+  | _ + 1, _, _, off, path =>
     match cells[off]? with
     | some (some v) => .ok [(path, v)]
     | _ => .error .erroneousResult
@@ -155,7 +170,9 @@ def constEvalObj (q : ConstQuery) (obj : Option (Obj × Bool)) (ty : Ty) (p : Li
     match s.allocs[a]? with
     | none => .error (.notYet "an internal stop of the abstract machine (the result object's allocation)")
     | some al => do
-      let vs ← objVals L al.cells 1000 (L.typeAt ty p) (L.cellIndex ty p) []
+      -- the subobject a most derived object unless it is a base class subobject (`Layouts.latticeRoot`), which has its
+      -- non-virtual part only
+      let vs ← objVals L al.cells 1000 (L.latticeRoot ty p != p) (L.typeAt ty p) (L.cellIndex ty p) []
       vs.mapM fun (q, v) => do pure (q, ← resultValIn s v)
   | .error x _ => .error (stopWhy x)
 

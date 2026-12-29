@@ -1112,6 +1112,21 @@ struct Layouts {
   // The canonical path of the subobject at `path` of an object of type `root` (Layouts.canon), into
   // `out`; false if it is longer than `cap`.
   bool canon(const Types& types, TypeId root, const u32* path, u32 n, u32* out, u32& outN, u32 cap) const;
+  // Layouts.owners / ownersComplete in Types.lean (S56): the paths of the subobjects of an object of class `id` with a
+  // record of the dynamic type of their own (ClassLayout.vptr), the object itself first, then those of each base class
+  // subobject (not through the places of virtual base classes), and for a most derived object (`complete`) those of each
+  // virtual base class subobject by its index after the members; appended to `out` in Program::args' form (each its
+  // length, then its steps), the prefix `pre` (`pn` steps) before each.
+  void ownersOf(const Types& types, lookup::ClassId id, u32* pre, u32 pn, bool complete, Vec<u32>& out, u32 fuel = 1000) const;
+  // Layouts.dynObjsS in Types.lean (S56): the most derived objects of dynamic classes within an object of type `ty` that
+  // is a most derived object or (`nv`) the non-virtual part of a base class subobject, each its path (in `paths`, after
+  // its length) and class, appended; none within unions (dynInUnion).
+  void dynObjs(Types& types, TypeId ty, bool nv, u32* pre, u32 pn, Vec<u32>& paths, Vec<lookup::ClassId>& cls,
+               u32 fuel = 1000) const;
+  // Layouts.dynInUnion in Types.lean (S56): an object of the type has a union with a member that is or has an object of
+  // a dynamic class.
+  bool dynInUnion(Types& types, TypeId ty, u32 fuel = 1000) const;
+  bool dynAny(const Types& types, TypeId ty, u32 fuel = 1000) const;
   // Appends the empty class subobjects of an object, shifted by `at` (Layouts.emptiesOf).
   void emptiesOf(const Target& t, const Types& types, TypeId ty, u64 at, Vec<u64>& off, Vec<lookup::ClassId>& cls) const;
 };
@@ -1205,7 +1220,7 @@ int run(const Target& t, const Program& prog, const Types& types, FILE* out, FIL
 // reference yet (Unknown, TempResult, TempPtr, DynUnknownVia, ConstexprCall, NotYet; NotConstant.stops). StaticVar,
 // Limit, Operation and NotYet are met by the machine's constant mode (S52), the last three with a message.
 enum class NotConst : u8 { Call, Read, Exception, Modification, Undefined, Automatic, Inactive, Unspecified, UnknownRef, ReadTemp, Upcast, Downcast, TempResult, TempPtr,
-                           DynUnknown, DynUnknownVia, BadCast, BadCastUnreachable, BadTypeid, UndefinedConstexpr, ConstexprCall,
+                           DynUnknown, DynUnknownVia, VirtualUnknown, BadCast, BadCastUnreachable, BadTypeid, UndefinedConstexpr, ConstexprCall,
                            StaticVar, Limit, Operation, NotYet, Unknown, NonUnique, LocalResult, ErroneousResult };
 
 // couldOverlap in Elab.lean (S53; S54: shared by semantic analysis's cmpPtr and the machine's nonUnique): whether one
@@ -1270,6 +1285,11 @@ struct ConstQuery {
   // Whether a parameter of the type is destroyed at the end of the full-expression containing the call ([expr.call]/7),
   // as the policy decides it at run time (Sequencing.withParamEnds; S55).
   virtual bool paramAtEnd(TypeId ty) const = 0;
+  // Consts.typeInfoEq, Consts.typeInfoCls, Consts.badCast (S50, S56): the implementation's type_info::operator== and
+  // std::type_info once complete, and whether std::bad_cast is defined at the point.
+  virtual lookup::FunId typeInfoEq() const = 0;
+  virtual bool typeInfoClass(lookup::ClassId& out) const = 0;
+  virtual bool badCastDefined() const = 0;
   virtual bool outside(const Obj& o, TypeId& ty, bool& usable, Vec<Scalar>& vals, Vec<u32>& paths, bool& ok,
                        const char*& why) const = 0;
 };
