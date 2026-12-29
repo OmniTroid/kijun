@@ -9764,28 +9764,131 @@ struct Sema {
       return ci && !ci->trivialDtor;
     }
   };
-  // Env.foldCalls in Elab.lean (S52): the expressions of the initialization `out` of an object of type `ty` whose
-  // constant evaluation invokes a defined constexpr function (whyNot finds ConstexprCall), each replaced by the literal of
-  // the value the machine's constant mode gives at the point (litOfVal of the scalar's type at its path), so the
-  // variable's constant initialization, its values in Env.consts and the machine's constant phase never invoke the
-  // function; false with the first rule an evaluation meets otherwise (`out` then partly folded: the caller keeps a copy).
+  // Env.foldValue in Elab.lean (S52's foldStep): the expression `e` of the initialization of an object of type `ty` at
+  // path `p`, replaced by the literal of the value the machine's constant mode gives where its constant evaluation
+  // invokes a defined constexpr function; false with the first rule an evaluation meets.
+  bool foldValue(TypeId ty, const Path& p, u32 e, u32& out, ConstResult& r) {
+    out = e;
+    if (isConstAny(e) || !machineCase(whyNot(e, 1000))) return true;
+    constCall(e, r);
+    if (!r.ok) return false;
+    TypeId ct;
+    u32 lit;
+    CVal cv = ofScalar(r.c);
+    if (p.overflow || !cellTy(ty, p, ct) || !litOfVal(ct, cv, lit)) {
+      r.ok = false;
+      r.why = NotConst::NotYet;
+      snprintf(r.msg, sizeof r.msg, "a value that is not a scalar of the object it initializes");
+      return false;
+    }
+    out = lit;
+    return true;
+  }
+  // Env.foldExtends in Elab.lean (S54): `e` with the initializer of each temporary a reference extends that its constant
+  // evaluation reaches (reachedExtends' choices) folded by foldValue, a scalar's whole, an aggregate's (Build) one scalar
+  // at a time; the Extend keeps its temporary, storage duration and type. Changed nodes are copies.
+  bool foldExtends(u32 e, u32& out, ConstResult& r, u32 fuel) {
+    out = e;
+    if (fuel == 0 || e == NONE) return true;
+    const TExpr x = prog.exprs[e];
+    // a copy of `x` with its operand `a` (or `b`, `c`) replaced
+    auto with = [&](u32 field, u32 v) {
+      if (v == (field == 0 ? x.a : field == 1 ? x.b : x.c)) return e;
+      u32 n = mk(x.kind);
+      prog.exprs[n] = x;
+      if (field == 0) prog.exprs[n].a = v; else if (field == 1) prog.exprs[n].b = v; else prog.exprs[n].c = v;
+      return n;
+    };
+    // a copy of the Build node `b` with its initializations folded (`value`: by foldValue for an object of type `ty`)
+    auto build = [&](u32 b, bool value, TypeId ty, u32& res) {
+      const TExpr bx = prog.exprs[b];
+      Vec<TInit> ins;
+      bool changed = false;
+      for (u32 k = 0; k < bx.argsN; k++) {
+        TInit in = prog.inits[bx.argsFrom + k];
+        u32 v;
+        if (!foldExtends(in.e, v, r, fuel - 1)) { free(ins.p); return false; }
+        if (value) {
+          Path pth = Path().then(prog.paths.p + in.pathFrom, in.pathN);
+          if (!foldValue(ty, pth, v, v, r)) { free(ins.p); return false; }
+        }
+        changed = changed || v != in.e;
+        in.e = v;
+        ins.push(in);
+      }
+      res = b;
+      if (changed) {
+        res = mk(TK::Build);
+        prog.exprs[res] = bx;
+        prog.exprs[res].argsFrom = prog.inits.n;
+        for (u32 k = 0; k < ins.n; k++) prog.inits.push(ins[k]);
+      }
+      free(ins.p);
+      return true;
+    };
+    u32 v;
+    switch (x.kind) {
+      case TK::Extend: {
+        TypeId ty = static_cast<TypeId>(x.value);
+        if (x.a != NONE && prog.exprs[x.a].kind == TK::Build) {
+          if (!build(x.a, true, ty, v)) return false;
+        } else {
+          if (!foldExtends(x.a, v, r, fuel - 1) || !foldValue(ty, Path(), v, v, r)) return false;
+        }
+        out = with(0, v);
+        return true;
+      }
+      case TK::Build:
+        return build(e, false, 0, out);
+      case TK::ConstObj: case TK::Addr: case TK::Member: case TK::Base: case TK::MemAccess:
+        if (!foldExtends(x.a, v, r, fuel - 1)) return false;
+        out = with(0, v);
+        return true;
+      case TK::Comma:
+        if (!foldExtends(x.b, v, r, fuel - 1)) return false;
+        out = with(1, v);
+        return true;
+      case TK::Deref: case TK::RefGlv: {
+        // a subscript of an array operand, and the casts to reference types: their operands' glvalues
+        const TExpr ix = prog.exprs[x.a];
+        bool index = x.kind == TK::Deref && ix.kind == TK::Index && prog.exprs[ix.a].kind == TK::Decay;
+        bool cast = x.kind == TK::RefGlv && (ix.kind == TK::DynCastRef || ix.kind == TK::DowncastRef) &&
+                    prog.exprs[ix.a].kind == TK::Addr;
+        if (!index && !cast) return true;
+        const TExpr mid = prog.exprs[ix.a];   // the Decay or the Addr
+        if (!foldExtends(mid.a, v, r, fuel - 1)) return false;
+        if (v == mid.a) return true;
+        u32 m = mk(mid.kind); prog.exprs[m] = mid; prog.exprs[m].a = v;
+        u32 i2 = mk(ix.kind); prog.exprs[i2] = ix; prog.exprs[i2].a = m;
+        out = with(0, i2);
+        return true;
+      }
+      case TK::Cond: {
+        u64 c;
+        if (!x.flag || !constEval(x.a, c)) return true;
+        if (!foldExtends(c != 0 ? x.b : x.c, v, r, fuel - 1)) return false;
+        out = with(c != 0 ? 1 : 2, v);
+        return true;
+      }
+      default: return true;
+    }
+  }
+  // Env.foldCalls and Env.foldStep in Elab.lean (S52): the expressions of the initialization `out` of an object of type
+  // `ty` whose constant evaluation invokes a defined constexpr function, each replaced by the literal of the value the
+  // machine's constant mode gives at the point (foldValue), so the variable's constant initialization, its values in
+  // Env.consts and the machine's constant phase never invoke the function; false with the first rule an evaluation
+  // meets otherwise (`out` then partly folded: the caller keeps a copy). S54: the initializers of the temporaries a
+  // reference extends that the evaluation reaches first (foldExtends), and the expression judged again.
   bool foldCalls(TypeId ty, Vec<TInit>& out, ConstResult& r) {
     for (u32 i = 0; i < out.n; i++) {
       u32 e = out[i].e;
+      // the address of a temporary a reference extends is constant whatever its initializer (constPath of Extend)
+      u32 f;
+      if (!foldExtends(e, f, r, 1000)) return false;
+      out[i].e = e = f;
       if (isConstAny(e) || !machineCase(whyNot(e, 1000))) continue;
-      constCall(e, r);
-      if (!r.ok) return false;
       Path p = Path().then(prog.paths.p + out[i].pathFrom, out[i].pathN);
-      TypeId ct;
-      u32 lit;
-      CVal cv = ofScalar(r.c);
-      if (p.overflow || !cellTy(ty, p, ct) || !litOfVal(ct, cv, lit)) {
-        r.ok = false;
-        r.why = NotConst::NotYet;
-        snprintf(r.msg, sizeof r.msg, "a value that is not a scalar of the object it initializes");
-        return false;
-      }
-      out[i].e = lit;
+      if (!foldValue(ty, p, e, out[i].e, r)) return false;
     }
     return true;
   }

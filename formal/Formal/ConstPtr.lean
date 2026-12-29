@@ -48,7 +48,7 @@ theorem resultPtr_str (s : State) (x : ConstStr) (a : Nat) (path : List Nat) (i 
 theorem resultPtr_created (s : State) (a : Nat) (path : List Nat) (i n : Nat) (past : Bool)
     (h0 : s.outside.find? (·.alloc == a) = none) (h1 : s.cstrs.find? (·.alloc == a) = none) :
     (∀ c, resultPtr s (.elem a path i n) ≠ .ok c) ∧ (∀ c, resultPtr s (.whole a path past) ≠ .ok c) := by
-  constructor <;> intro c <;> simp only [resultPtr, resultAt, h0, h1] <;> split <;> (try split) <;> simp
+  constructor <;> intro c <;> simp only [resultPtr, resultAt, h0, h1] <;> split <;> (try split) <;> (try split) <;> simp
 
 theorem resultVal_created (s : State) (a : Nat) (path : List Nat) (i n : Nat)
     (h0 : s.outside.find? (·.alloc == a) = none) (h1 : s.cstrs.find? (·.alloc == a) = none) :

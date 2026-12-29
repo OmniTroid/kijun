@@ -3410,7 +3410,7 @@ struct Machine {
   // resultPtr in Const.lean (S53): at the boundary, the machine's pointer value as a constant value: the null pointer
   // value; into an outside object as its root (static as named), path, element and bound; into a string literal object
   // of the evaluation as its root; into an object created within the evaluation, TempResult for a temporary, not in the
-  // reference yet for a temporary a reference extends, LocalResult otherwise.
+  // reference yet for a live temporary the expression's own reference extends (S54), LocalResult otherwise.
   void resultPtr(const Ptr& p, ConstResult& out) const {
     out.c.k = ConstScalar::K::Ptr;
     if (p.kind == PK::Null) {
@@ -3444,10 +3444,12 @@ struct Machine {
         out.why = NotConst::TempResult;
         return;
       }
+    // S54: one a reference in an invoked function's body extends has ended with that reference's block (LocalResult); one
+    // the evaluated expression's own reference extends is the declaration's, folded where its evaluation reaches it
     for (u32 i = 0; i < cextends.n; i++)
-      if (cextends[i] == p.alloc) {
+      if (cextends[i] == p.alloc && p.alloc < allocs.n && allocs[p.alloc].live) {
         out.why = NotConst::NotYet;
-        snprintf(out.msg, sizeof out.msg, "%s", "a result pointing into a temporary a reference extends within the evaluation (CLAUDE.md \"Next\")");
+        snprintf(out.msg, sizeof out.msg, "%s", "a result pointing into a temporary a reference extends in the expression evaluated, which semantic analysis did not fold (CLAUDE.md \"Next\")");
         return;
       }
     out.why = NotConst::LocalResult;

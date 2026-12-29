@@ -7561,12 +7561,11 @@ def Env.litOfVal (env : Env) (t : Ty) (v : CVal) : Option TExpr :=
       if i == 0 then some (.addr glv) else some (.index (env.layouts.typeAt rt a.path) false (.addr glv) (.intLit .long 1))
     else some (.index (env.layouts.typeAt rt (a.path ++ [0])) false (.decay glv) (.intLit .long (Int.ofNat i)))
 
-/-- S52: the expressions of the initialization `inits` of an object of type `ty` whose constant evaluation invokes a
-defined constexpr function (`whyNot` finds `NotConstant.constexprCall`), each replaced by the literal of the value the
-machine's constant mode gives at the point (`Env.constCall`, `Env.litOfVal` of the scalar's type at its path), so the
-variable's constant initialization, its values in `Env.consts` and the machine's constant phase never invoke the
-function; the first rule an evaluation meets otherwise. The other expressions are unchanged. -/
-def Env.foldStep (env : Env) (ty : Ty) (pe : List Nat × TExpr) : Except NotConstant (List Nat × TExpr) :=
+/-- S52 (`Env.foldStep` before S54): an expression of the initialization of an object of type `ty` at path `p` whose
+constant evaluation invokes a defined constexpr function, replaced by the literal of the value the machine's constant mode
+gives at the point (`Env.constCall`, `Env.litOfVal` of the scalar's type at its path); the first rule the evaluation
+meets otherwise; any other expression unchanged. -/
+def Env.foldValue (env : Env) (ty : Ty) (pe : List Nat × TExpr) : Except NotConstant (List Nat × TExpr) :=
   let t := env.target
   let L := env.layouts
   let (p, e) := pe
@@ -7578,6 +7577,61 @@ def Env.foldStep (env : Env) (ty : Ty) (pe : List Nat × TExpr) : Except NotCons
     match (cellTy L ty p).bind (env.litOfVal · v) with
     | some x => .ok (p, x)
     | none => .error (.notYet "a value that is not a scalar of the object it initializes")
+
+/-- S54: `e` with the initializer of each temporary a reference extends that its constant evaluation reaches, by the
+choices of `reachedExtends` (a glvalue conditional's operand its constant condition selects, a comma's right operand, the
+casts' operands; in a value, the temporaries its reference members extend), folded as `Env.foldValue` folds an
+initialization of an object of the temporary's type: a scalar's initializer to the literal of its value, an aggregate's
+(`build`) one scalar at a time. The `extend` keeps its temporary's ID, storage duration and type ([class.temporary]/6: the
+temporary is the reference's, not the evaluation's), so `constInit`, `constInitCx`, `Env.storeConst` and
+`extendedInits` judge `const int& r = f();` as they judge `const int& r = 4;` (MODEL.md 9.2 [D]); a class temporary whose
+initializer is a call stays the constant mode's stop on class results (slice 3). -/
+def Env.foldExtends (env : Env) : Nat → TExpr → Except NotConstant TExpr
+  | 0, e => .ok e
+  | fuel + 1, e =>
+    match e with
+    | .extend tmp g ty (.build t inits) => do
+      let inits ← inits.mapM fun (p, x) => do env.foldValue ty (p, ← env.foldExtends fuel x)
+      pure (.extend tmp g ty (.build t inits))
+    | .extend tmp g ty v => do
+      let (_, v) ← env.foldValue ty ([], ← env.foldExtends fuel v)
+      pure (.extend tmp g ty v)
+    | .constObj x => do pure (.constObj (← env.foldExtends fuel x))
+    | .build t inits => do pure (.build t (← inits.mapM fun (p, x) => do pure (p, ← env.foldExtends fuel x)))
+    | .addr x => do pure (.addr (← env.foldExtends fuel x))
+    | .member c k x => do pure (.member c k (← env.foldExtends fuel x))
+    | .base c k x => do pure (.base c k (← env.foldExtends fuel x))
+    | .deref (.index et f (.decay x) i) => do pure (.deref (.index et f (.decay (← env.foldExtends fuel x)) i))
+    | .memAccess y x m => do pure (.memAccess y (← env.foldExtends fuel x) m)
+    | .comma a b => do pure (.comma a (← env.foldExtends fuel b))
+    | .refGlv (.dynCastRef d c (.addr x)) => do pure (.refGlv (.dynCastRef d c (.addr (← env.foldExtends fuel x))))
+    | .refGlv (.downcastRef d n (.addr x)) => do pure (.refGlv (.downcastRef d n (.addr (← env.foldExtends fuel x))))
+    | .cond true c a b =>
+      match constEval env.target env.layouts env.consts c with
+      | some v => if v != 0 then do pure (.cond true c (← env.foldExtends fuel a) b)
+                  else do pure (.cond true c a (← env.foldExtends fuel b))
+      | none => .ok e
+    | e => .ok e
+
+/-- S52: the expressions of the initialization `inits` of an object of type `ty` whose constant evaluation invokes a
+defined constexpr function (`whyNot` finds `NotConstant.constexprCall`), each replaced by the literal of the value the
+machine's constant mode gives at the point (`Env.constCall`, `Env.litOfVal` of the scalar's type at its path), so the
+variable's constant initialization, its values in `Env.consts` and the machine's constant phase never invoke the
+function; the first rule an evaluation meets otherwise. The other expressions are unchanged. S54: the initializers of the
+temporaries a reference extends that the evaluation reaches are folded first (`Env.foldExtends`, which leaves an expression
+without such a temporary, or with one whose initializer needs no call, unchanged), and the expression is judged: where no call is left, it is kept with its folded temporaries (`const int& r = f();`; before, the constant
+mode's result pointed into a temporary a reference extends within the evaluation, a stop). -/
+def Env.foldStep (env : Env) (ty : Ty) (pe : List Nat × TExpr) : Except NotConstant (List Nat × TExpr) :=
+  let t := env.target
+  let L := env.layouts
+  let (p, e) := pe
+  do
+    -- the address of a temporary a reference extends is constant whatever its initializer (`constPath` of `extend`)
+    let e ← env.foldExtends 1000 e
+    if (constEval t L env.consts e).isSome || (constPtr t L env.consts e).isSome || (constMemPtr t L env.consts e).isSome then
+      .ok (p, e)
+    else if !(whyNot t L env.consts env.notUsable env.callWhy 1000 e).machine then .ok (p, e)
+    else env.foldValue ty (p, e)
 
 /-- The initialization `inits` with every expression folded by `Env.foldStep` (S52), the first rule met otherwise. -/
 def Env.foldCalls (env : Env) (ty : Ty) (inits : Inits) : Except NotConstant Inits :=

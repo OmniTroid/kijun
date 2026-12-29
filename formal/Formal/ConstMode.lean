@@ -67,17 +67,20 @@ theorem assertVerdict_old (env : Env) (b : TExpr)
   · rename_i r0 heq; simp [h r0 heq, heq]
   · rfl
 
-/-- An expression the folding leaves: one of today's evaluators gives a value, or `whyNot` names a rule the constant
-mode does not decide (S53: neither `constexprCall` nor `tempPtr`). -/
+/-- An expression the folding leaves: no temporary a reference extends that its constant evaluation reaches has an
+initializer the constant mode folds (S54: `Env.foldExtends` leaves it), and one of today's evaluators gives a value, or
+`whyNot` names a rule the constant mode does not decide (S53: neither `constexprCall` nor `tempPtr`). -/
 def unfolded (env : Env) (e : TExpr) : Prop :=
-  (constEval env.target env.layouts env.consts e).isSome = true ∨ (constPtr env.target env.layouts env.consts e).isSome = true ∨
+  env.foldExtends 1000 e = .ok e ∧
+  ((constEval env.target env.layouts env.consts e).isSome = true ∨ (constPtr env.target env.layouts env.consts e).isSome = true ∨
     (constMemPtr env.target env.layouts env.consts e).isSome = true ∨
-    (whyNot env.target env.layouts env.consts env.notUsable env.callWhy 1000 e).machine = false
+    (whyNot env.target env.layouts env.consts env.notUsable env.callWhy 1000 e).machine = false)
 
 theorem foldStep_old (env : Env) (ty : Ty) (p : List Nat) (e : TExpr) (h : unfolded env e) :
     env.foldStep ty (p, e) = .ok (p, e) := by
+  obtain ⟨hx, h⟩ := h
   unfold Env.foldStep
-  simp only
+  simp only [hx, bind, Except.bind]
   rcases h with h | h | h | h
   · simp [h]
   · simp [h]

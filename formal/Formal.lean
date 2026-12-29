@@ -38,3 +38,5 @@ import Formal.DynConst
 import Formal.ConstexprFn
 import Formal.ConstMode
 import Formal.ConstPtr
+import Formal.RefGlv
+import Formal.FoldExtend

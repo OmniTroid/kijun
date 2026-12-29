@@ -28,16 +28,24 @@ objects whose lifetime did not begin within the evaluation: the null pointer val
 bound (an object that is not an array element the single element of an array of one); into a string literal object of
 the evaluation (`State.cstrs`) as `CRoot.str` (static storage duration, [lex.string]/9). A pointer into an object created
 within the evaluation, which has ended: into a temporary the temporary materialization conversion created, S48's
-`tempResult` ([I], CWG1634); into a temporary a reference extends within the evaluation, not in the reference yet; into a
-variable or a parameter of a function the evaluation invoked, `localResult` ([expr.const.init]/2, /3). -/
+`tempResult` ([I], CWG1634); into a temporary a reference in a body of the evaluation extends, or into a variable or a
+parameter of a function the evaluation invoked, `localResult` ([expr.const.init]/2, /3); (S54) into a temporary the
+evaluated expression's own reference extends, still live, not in the reference yet (semantic analysis folds those its
+constant evaluation reaches, `Env.foldExtends`). -/
 def resultAt (s : State) (a : Nat) (path : List Nat) (i n : Nat) (single : Bool) : Except NotConstant CPtr :=
   match s.outside.find? (·.alloc == a), s.cstrs.find? (·.alloc == a) with
   | some x, _ => .ok (CPtr.elem { root := .obj x.obj x.static, path := path } i n single)
   | none, some x => .ok (CPtr.elem { root := .str x.basic x.units, path := path } i n single)
   | none, none =>
     if s.ctemps.contains a then .error .tempResult
+    -- S54: one a reference in an invoked function's body extends has ended with that reference's block, a local's storage
+    -- ([expr.const.init]/2: the variable to whose lifetime its lifetime is extended is a local of the function); one the
+    -- evaluated expression's own reference extends is the declaration's, which semantic analysis folds (`Env.foldExtends`)
+    -- where its constant evaluation reaches it
     else if s.cextends.contains a then
-      .error (.notYet "a result pointing into a temporary a reference extends within the evaluation (CLAUDE.md \"Next\")")
+      if ((s.allocs[a]?).map (·.live)).getD false then
+        .error (.notYet "a result pointing into a temporary a reference extends in the expression evaluated, which semantic analysis did not fold (CLAUDE.md \"Next\")")
+      else .error .localResult
     else .error .localResult
 
 /-- `resultAt` of a pointer value: an object that is not an array element the single element of an array of one. -/
