@@ -147,6 +147,17 @@ def paramAtEnd (p : Policy) (prog : Program) (ty : Ty) : Bool :=
   | .itanium, _ => false
   | .atExit, _ => false
 
+/-- The program with the point at which each parameter is destroyed decided by the policy ([expr.call]/7, `paramAtEnd`), and
+nothing else: the program's snapshot the machine's constant mode runs (S55, MODEL.md 9.2 [D]), whose open orders stay
+`unset` (read as written there, [intro.execution]/16), so that a parameter the constant mode creates ends when it would at
+run time under the policy, as [dcl.constexpr]/4's equivalence asks. -/
+def paramEndsOf (p : Policy) (prog : Program) : Program :=
+  { prog with funs := prog.funs.map fun f => { f with paramsAtEnd := f.params.map fun (_, t) => paramAtEnd p prog t } }
+
+/-- The query of the machine's constant mode with its snapshot's points of destruction of parameters (`paramEndsOf`). -/
+def withParamEnds (p : Policy) (q : Elab.ConstQuery) : Elab.ConstQuery :=
+  { q with prog := paramEndsOf p q.prog }
+
 /-- The program with every open order decided by the policy, and the point at which each
 parameter is destroyed. -/
 def program (p : Policy) (prog : Program) : Program :=

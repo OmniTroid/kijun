@@ -8756,6 +8756,8 @@ struct Sema {
       const AssignInfo a = assignInfos[c.aFrom + k];
       if (!a.user && !a.deleted && !a.inlined && !synthAssign(d, c, a)) return false;
     }
+    // S55: its plan of destruction and whether its constructors are trivial, for the snapshot (Env.dtorPlans)
+    dtorPlanOf(*classById(d.id));
     return true;
   }
   // The implicit or defaulted copy constructor that copies member by member ([class.copy.ctor]/15).
@@ -9799,6 +9801,7 @@ struct Sema {
       const ClassInfo* ci = s.classById(c);
       return ci && !ci->trivialDtor;
     }
+    bool paramAtEnd(TypeId ty) const override { return s.paramAtEnd(ty); }
   };
   // Env.foldValue in Elab.lean (S52's foldStep): the expression `e` of the initialization of an object of type `ty` at
   // path `p`, replaced by the literal of the value the machine's constant mode gives where its constant evaluation
@@ -15111,47 +15114,8 @@ struct Sema {
           prog.globals.push(g);
         }
       }
-    // [class.dtor]/13: the plan of destruction of each class whose destructor is not trivial: the
-    // direct non-variant members in the reverse order of their declaration, an array member's
-    // elements in the reverse order of their construction, then the base class subobject
-    for (u32 i = 0; i < classes.n; i++) {
-      if (classes[i].trivialDtor) continue;
-      DtorInfo d{classes[i].id, classes[i].userDtor ? classes[i].dtor : lookup::FunId{}};
-      const ClassLayout* c = prog.layouts.cls(classes[i].id);
-      if (c && c->dynamic) {
-        d.ownersFrom = prog.args.n;
-        d.ownersN = classes[i].ownersN;
-        for (u32 k = 0; k < classes[i].ownersN; k++) prog.args.push(ownerData[classes[i].ownersFrom + k]);
-        d.vownersFrom = prog.args.n;
-        d.vownersN = classes[i].vownersN;
-        for (u32 k = 0; k < classes[i].vownersN; k++) prog.args.push(ownerData[classes[i].vownersFrom + k]);
-      }
-      d.partsFrom = prog.dtorParts.n;
-      if (c && !c->isUnion)
-        for (u32 k = c->membersN; k > 0; k--) {
-          if (c->isVirtualSlot(k - 1)) continue;
-          u32 before = prog.dtorParts.n;
-          dtorParts(Path().with(k - 1), prog.layouts.member(*c, k - 1), 1000);
-          // a base class subobject of a class with a virtual base class is destroyed as such
-          // (DtorPlan.subParts)
-          const ClassLayout* bl = prog.layouts.cls(types[prog.layouts.member(*c, k - 1)].cls);
-          if (k - 1 < c->nbases && bl && bl->vbasesN > 0)
-            for (u32 q = before; q < prog.dtorParts.n; q++) prog.dtorParts[q].sub = true;
-        }
-      d.partsN = prog.dtorParts.n - d.partsFrom;
-      // the members first, then the base class subobjects (DtorPlan.members)
-      for (u32 q = d.partsFrom; c && q < prog.dtorParts.n; q++)
-        if (prog.paths[prog.dtorParts[q].pathFrom] >= c->nbases) d.members++;
-      // [class.dtor]/13: the virtual base class subobjects last, in the reverse order of their
-      // construction, by the most derived object's destructor (DtorPlan.vparts)
-      d.vpartsFrom = prog.dtorParts.n;
-      for (u32 q = classes[i].vinitN; q > 0; q--) {
-        ClassId v = vinitData[classes[i].vinitFrom + q - 1];
-        if (classHasDtor(v)) dtorParts(Path().with(vbaseIndex(classes[i], v)), types.classT(v), 1000);
-      }
-      d.vpartsN = prog.dtorParts.n - d.vpartsFrom;
-      prog.dtors.push(d);
-    }
+    // [class.dtor]/13: the plan of destruction of each class whose destructor is not trivial is pushed at its closing
+    // brace (dtorPlanOf, S55: the snapshot's at each point, Env.dtorPlans), in the order of the classes
     // MODEL.md 9.1: an object with static storage duration that a constructor initializes dynamically, or
     // an element of an array or a member of an aggregate that one does, has not begun its construction
     // until then; [I] one initialized otherwise, or constant-initialized, is within its lifetime from the
@@ -15160,13 +15124,8 @@ struct Sema {
       TGlobal& g = prog.globals[i];
       if (!g.constant) g.unconstructed = declUnconstructed(g.initFrom, g.initN);
     }
-    // [class.cdtor]/1: the classes of objects with a non-trivial constructor (Program.nontrivialCtors)
-    for (u32 i = 0; i < classes.n; i++) {
-      const ClassInfo& ci = classes[i];
-      bool user = false;
-      for (u32 k = 0; k < ci.cN; k++) user |= ctorAt(ci, k).user || ctorAt(ci, k).inh;
-      if (user || !ci.trivialDefault || !ci.trivialCopy) prog.nontrivialCtors.push(ci.id);
-    }
+    // [class.cdtor]/1: the classes of objects with a non-trivial constructor (Program.nontrivialCtors) are pushed at their
+    // closing braces (dtorPlanOf, S55)
     // [class.virtual]/2: the final overriders in each polymorphic class, for the machine's virtual
     // calls ([expr.call]/2): how far up the final overrider's object is from the object of the
     // virtual function's class, and, for a covariant return type, the conversion of its result to the
@@ -15315,6 +15274,52 @@ struct Sema {
   }
   // The subobjects at `path` of type `ty` a destructor destroys, the last constructed first
   // (mirrors DtorPlan.partsOf in Elab.lean).
+  // Env.dtorPlanOf, Env.dtorPlans, Env.nontrivialCtors in Elab.lean (S55): at the closing brace of the class `ci`, its plan
+  // of destruction if its destructor is not trivial ([class.dtor]/13: the direct non-variant members in the reverse order
+  // of their declaration, an array member's elements in the reverse order of their construction, then the base class
+  // subobjects, the virtual base class subobjects last), and whether it has a non-trivial constructor ([class.cdtor]/1):
+  // what the machine's constant mode reads in the snapshot at each later point, and the program at the end
+  void dtorPlanOf(const ClassInfo& ci) {
+    bool user = false;
+    for (u32 k = 0; k < ci.cN; k++) user |= ctorAt(ci, k).user || ctorAt(ci, k).inh;
+    if (user || !ci.trivialDefault || !ci.trivialCopy) prog.nontrivialCtors.push(ci.id);
+    if (ci.trivialDtor) return;
+    DtorInfo d{ci.id, ci.userDtor ? ci.dtor : lookup::FunId{}};
+    const ClassLayout* c = prog.layouts.cls(ci.id);
+    if (c && c->dynamic) {
+      d.ownersFrom = prog.args.n;
+      d.ownersN = ci.ownersN;
+      for (u32 k = 0; k < ci.ownersN; k++) prog.args.push(ownerData[ci.ownersFrom + k]);
+      d.vownersFrom = prog.args.n;
+      d.vownersN = ci.vownersN;
+      for (u32 k = 0; k < ci.vownersN; k++) prog.args.push(ownerData[ci.vownersFrom + k]);
+    }
+    d.partsFrom = prog.dtorParts.n;
+    if (c && !c->isUnion)
+      for (u32 k = c->membersN; k > 0; k--) {
+        if (c->isVirtualSlot(k - 1)) continue;
+        u32 before = prog.dtorParts.n;
+        dtorParts(Path().with(k - 1), prog.layouts.member(*c, k - 1), 1000);
+        // a base class subobject of a class with a virtual base class is destroyed as such
+        // (DtorPlan.subParts)
+        const ClassLayout* bl = prog.layouts.cls(types[prog.layouts.member(*c, k - 1)].cls);
+        if (k - 1 < c->nbases && bl && bl->vbasesN > 0)
+          for (u32 q = before; q < prog.dtorParts.n; q++) prog.dtorParts[q].sub = true;
+      }
+    d.partsN = prog.dtorParts.n - d.partsFrom;
+    // the members first, then the base class subobjects (DtorPlan.members)
+    for (u32 q = d.partsFrom; c && q < prog.dtorParts.n; q++)
+      if (prog.paths[prog.dtorParts[q].pathFrom] >= c->nbases) d.members++;
+    // [class.dtor]/13: the virtual base class subobjects last, in the reverse order of their
+    // construction, by the most derived object's destructor (DtorPlan.vparts)
+    d.vpartsFrom = prog.dtorParts.n;
+    for (u32 q = ci.vinitN; q > 0; q--) {
+      ClassId v = vinitData[ci.vinitFrom + q - 1];
+      if (classHasDtor(v)) dtorParts(Path().with(vbaseIndex(ci, v)), types.classT(v), 1000);
+    }
+    d.vpartsN = prog.dtorParts.n - d.vpartsFrom;
+    prog.dtors.push(d);
+  }
   bool classHasDtor(ClassId id) const {
     for (u32 i = 0; i < classes.n; i++)
       if (classes[i].id == id) return !classes[i].trivialDtor;

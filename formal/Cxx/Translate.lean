@@ -15,9 +15,10 @@ declaration (`Sema/Lookup.lean`). -/
 def translateWithLog (t : Target) (dialect : Dialect) (ts : List Lex.Token) (policy : Policy := {})
     (lib : List Lex.Token := []) : Except String (Program × Lookup.State) := do
   let emit := fun (env, prog) d st => Elab.elabDecl env prog d st
-  -- the machine's constant mode, which semantic analysis reaches through its hook (S52, DESIGN.md component 7)
+  -- the machine's constant mode, which semantic analysis reaches through its hook (S52, DESIGN.md component 7), on the
+  -- snapshot with the policy's points of destruction of parameters (S55, `Sequencing.withParamEnds`)
   let (env0, prog0) := Elab.start t dialect policy
-  let ((env, prog), st) ← Parse.topLevel emit {} (ts.length + 1) ({ env0 with constHook := Eval.constEvalCall }, prog0) [] ts
+  let ((env, prog), st) ← Parse.topLevel emit {} (ts.length + 1) ({ env0 with constHook := fun q => Eval.constEvalCall (Sequencing.withParamEnds policy q) }, prog0) [] ts
   -- [expr.dynamic.cast]/10: a failed cast to a reference type throws a std::bad_cast, whose definition
   -- is the library's (component 12). If the unit has such a cast and has not included <typeinfo>, the
   -- implementation's <typeinfo>, preprocessed on its own (`lib`, a unit of the library), is added after

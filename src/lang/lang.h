@@ -1264,6 +1264,9 @@ struct ConstQuery {
   struct Scalar { u32 pathFrom, pathN; ConstScalar c; };
   // Whether the destructor of a class complete at the point is not trivial ([class.dtor]/8; S53).
   virtual bool nontrivialDtor(lookup::ClassId c) const = 0;
+  // Whether a parameter of the type is destroyed at the end of the full-expression containing the call ([expr.call]/7),
+  // as the policy decides it at run time (Sequencing.withParamEnds; S55).
+  virtual bool paramAtEnd(TypeId ty) const = 0;
   virtual bool outside(const Obj& o, TypeId& ty, bool& usable, Vec<Scalar>& vals, Vec<u32>& paths, bool& ok,
                        const char*& why) const = 0;
 };

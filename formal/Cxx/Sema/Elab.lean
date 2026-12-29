@@ -5234,14 +5234,57 @@ def Env.notUsable (env : Env) (id : VarId) : Bool :=
   | some ok => !ok
   | none => true
 
+/-- [class.dtor]/13: the plan of destruction of the class complete with `ci`, whose destructor is not trivial, as the
+classes and layouts complete so far give it: the body of its user-provided destructor, then its subobjects whose
+destructors are not trivial, each by the plan of its class (the direct non-variant members in the reverse order of their
+declaration, an array member's elements in the reverse order of their construction, then the base class subobjects),
+and the virtual base class subobjects last, by the most derived object's destructor. A function of the state at the
+point (S55, DESIGN.md component 7, (a)): the classes it reads are complete before `ci`, so the plan is the same at every
+later point, `Elab.finish`'s included. -/
+def Env.dtorPlanOf (env : Env) (ci : ClassInfo) : DtorPlan :=
+  let hasDtor (id : ClassId) : Bool := env.classes.any fun ci => ci.id == id && !ci.trivialDtor
+  let hasVirtualBase (id : ClassId) : Bool := env.classes.any fun ci => ci.id == id && !ci.vinit.isEmpty
+  let parts := match env.layouts.cls? ci.id with
+    | some c => if c.isUnion then [] else
+      c.members.zipIdx.reverse.flatMap fun (t, k) =>
+        if c.isVirtualSlot k then [] else DtorPlan.partsOf hasDtor 1000 [k] t
+    | none => []
+  -- the base class subobjects of classes with a virtual base class are destroyed as such, and
+  -- the virtual base class subobjects last, in the reverse order of their construction, by
+  -- the most derived object's destructor ([class.dtor]/13)
+  let subParts := parts.filterMap fun (p, b) => match p with
+    | [k] => if k < ci.bases.length && hasVirtualBase b then some p else none
+    | _ => none
+  let vparts := (ci.vinit.reverse.filter hasDtor).map fun v => (ci.vbasePath v, v)
+  { cls := ci.id, body := if ci.userDtor then some ci.dtor else none,
+    parts := parts, subParts := subParts, vparts := vparts,
+    dynamic := if ci.layout.dynamic then ci.owners else [],
+    vdynamic := if ci.layout.dynamic then ci.vowners else [],
+    -- the members first, then the base class subobjects ([class.dtor]/13)
+    members := (parts.filter fun (p, _) => p.headD 0 ≥ ci.bases.length).length }
+
+/-- The plans of destruction of the classes complete so far whose destructors are not trivial (`Program.dtors`; S55: the
+snapshot's at the point, and `Elab.finish`'s at the end). -/
+def Env.dtorPlans (env : Env) : List DtorPlan :=
+  (env.classes.filter (!·.trivialDtor)).map env.dtorPlanOf
+
+/-- [class.cdtor]/1: the classes complete so far of objects with a non-trivial constructor (`Program.nontrivialCtors`, for
+the machine's messages; S55: the snapshot's too). -/
+def Env.nontrivialCtors (env : Env) : List ClassId :=
+  (env.classes.filter fun ci => ci.ctors.any (fun c => c.user || c.inh.isSome) || !ci.trivialDefault || !ci.trivialCopy).map (·.id)
+
 /-- The program's snapshot at the point analysis has reached, for the machine's constant mode (S52, `ConstQuery`): the
 definitions that have ended (`Env.bodies`, `Env.methods`: a function is defined from the end of its definition, a member
 function defined in its class from the class's closing brace, as `Env.defined` says), the tables of functions and
-variables, the layouts and the const objects. Its open orders are still `unset` (the sequencing step runs at the end of
+variables, the layouts, the const objects, and (S55) the plans of destruction and the classes with a non-trivial
+constructor of the classes complete there (`Env.dtorPlans`, `Env.nontrivialCtors`, as `Elab.finish` gives them at the end).
+Its open orders are still `unset` (the sequencing step runs at the end of
 translation): the constant mode evaluates them in lexical order ([intro.execution]/16). -/
 def Env.snapshot (env : Env) : Program :=
   { funs := env.bodies ++ env.methods, globals := [], functions := env.fns, vars := env.vars, layouts := env.layouts,
-    constObjs := env.constObjs, nothrowFns := env.nothrowFns }
+    constObjs := env.constObjs, nothrowFns := env.nothrowFns,
+    -- S55: the plans of destruction of the classes complete at the point, and the classes with a non-trivial constructor
+    dtors := env.dtorPlans, nontrivialCtors := env.nontrivialCtors }
 
 /-- The machine's constant mode on `e` at the point (S52, DESIGN.md component 7): the evaluation of a core constant
 expression that invokes a defined constexpr function ([dcl.constexpr]/4: the result of an equivalent non-constexpr
@@ -10801,28 +10844,9 @@ def finish (env : Env) (prog : Program) : Except Err Program := do
       | none =>
         let prog := { prog with globals := prog.globals ++ (undefined.filter fun (p : ClassInfo × StaticInfo) => !p.2.hasInit).map fun (p : ClassInfo × StaticInfo) =>
           ({ id := .var p.2.id, ty := p.2.ty, inits := [], line := 0, constant := true } : TGlobal) }
-        -- [class.dtor]/13: the plan of destruction of each class whose destructor is not trivial
-        let hasDtor (id : ClassId) : Bool := env.classes.any fun ci => ci.id == id && !ci.trivialDtor
-        let hasVirtualBase (id : ClassId) : Bool := env.classes.any fun ci => ci.id == id && !ci.vinit.isEmpty
-        let dtors := (env.classes.filter (!·.trivialDtor)).map fun ci =>
-          let parts := match env.layouts.cls? ci.id with
-            | some c => if c.isUnion then [] else
-              c.members.zipIdx.reverse.flatMap fun (t, k) =>
-                if c.isVirtualSlot k then [] else DtorPlan.partsOf hasDtor 1000 [k] t
-            | none => []
-          -- the base class subobjects of classes with a virtual base class are destroyed as such, and
-          -- the virtual base class subobjects last, in the reverse order of their construction, by
-          -- the most derived object's destructor ([class.dtor]/13)
-          let subParts := parts.filterMap fun (p, b) => match p with
-            | [k] => if k < ci.bases.length && hasVirtualBase b then some p else none
-            | _ => none
-          let vparts := (ci.vinit.reverse.filter hasDtor).map fun v => (ci.vbasePath v, v)
-          ({ cls := ci.id, body := if ci.userDtor then some ci.dtor else none,
-             parts := parts, subParts := subParts, vparts := vparts,
-             dynamic := if ci.layout.dynamic then ci.owners else [],
-             vdynamic := if ci.layout.dynamic then ci.vowners else [],
-             -- the members first, then the base class subobjects ([class.dtor]/13)
-             members := (parts.filter fun (p, _) => p.headD 0 ≥ ci.bases.length).length } : DtorPlan)
+        -- [class.dtor]/13: the plan of destruction of each class whose destructor is not trivial (`Env.dtorPlans`, S55:
+        -- also the snapshot's at each point)
+        let dtors := env.dtorPlans
         -- [class.virtual]/2: the final overriders in each polymorphic class, for the machine's
         -- virtual calls ([expr.call]/2): how far up the final overrider's object is from the object
         -- of the virtual function's class, and, for a covariant return type, the conversion of its
@@ -10903,7 +10927,7 @@ def finish (env : Env) (prog : Program) : Except Err Program := do
                              ([k], .decay (.strLit .char (n.toUTF8.toList.map (·.toNat) ++ [0]) none))] } : TGlobal))
         let globals := tiGlobals ++ globals
         -- [class.cdtor]/1: the classes of objects with a non-trivial constructor
-        let nontrivialCtors := (env.classes.filter fun ci => ci.ctors.any (fun c => c.user || c.inh.isSome) || !ci.trivialDefault || !ci.trivialCopy).map (·.id)
+        let nontrivialCtors := env.nontrivialCtors
         -- S45: fresh IDs for the temporaries parameters and exception objects own
         let (funs, globals) := numberExtends env.nextTemp funs globals
         pure { prog with funs := funs, layouts := env.layouts, dtors := dtors, functions := env.fns, main := main,

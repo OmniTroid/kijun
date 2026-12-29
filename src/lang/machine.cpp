@@ -1579,7 +1579,7 @@ struct Machine {
       // parameter destroyed at the end of the full-expression of the call is one of its
       // temporaries; the others end when the function exits. Either way in the reverse order of
       // construction, each just before the temporaries its initialization extended ([class.temporary]/11)
-      if (prog.params[f->paramsFrom + i].atEnd) {
+      if (paramAtEnd(f->paramsFrom + i)) {
         for (u32 k = 0; k < ext.n; k++) temps.push(ext[k]);
         temps.push(a);
       } else {
@@ -3264,6 +3264,10 @@ struct Machine {
     return good;
   }
 
+  // paramEnds in Machine.lean: whether the parameter `k` of the program is destroyed at the end of the full-expression
+  // containing the call ([expr.call]/7), as the sequencing step decided it; in the constant mode (S55) as the policy
+  // decides it for its type (Sequencing.withParamEnds: the snapshot is not sequenced yet).
+  bool paramAtEnd(u32 k) const { return cq ? cq->paramAtEnd(prog.params[k].ty) : prog.params[k].atEnd; }
   // The message of the constant mode's stop at the invocation of a constructor (ctorSlice in Machine.lean, S53).
   static constexpr const char* ctorSlice = "an invocation of a constructor that is not trivial, or of an inherited constructor (slice 3 of the constant evaluation of calls, CLAUDE.md \"Next\")";
   // Whether an object of the type is a pointer, a reference or a pointer to member (indirect in Machine.lean).
@@ -3543,7 +3547,7 @@ struct Machine {
     if (!keepParams) {
       Vec<u32> own;
       for (u32 i = 0; i < params.n; i++)
-        if (!prog.params[f->paramsFrom + i].atEnd) own.push(params[i]);
+        if (!paramAtEnd(f->paramsFrom + i)) own.push(params[i]);
       good = endParams(own, good, callDepth + 1, true) && good;
       free(own.p);
     }

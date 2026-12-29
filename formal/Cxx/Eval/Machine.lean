@@ -1390,12 +1390,12 @@ def knownDone (l : Loc) (ty : Ty) (complete : Bool) : M Unit :=
     | [] => s
 
 /-- For each parameter of `f`, whether it is destroyed at the end of the full-expression containing the call
-([expr.call]/7), as the sequencing step decided it. In the constant mode the program's snapshot is not sequenced yet: its
-parameters end when the function exits, as `Sequencing.paramAtEnd` decides under either choice for a type that is not a
-class (S52), pointers and references among them (S53); of a class type, as it decides under `ParamEnd.atExit` (S53: the
-constant mode creates only objects of classes whose destructor is trivial, `destroyAll`, so when such a parameter's
-lifetime ends is not observable within the evaluation, a pointer to it at the boundary not constexpr-referenceable either
-way, [expr.const.init]/2). -/
+([expr.call]/7), as the sequencing step decided it. In the constant mode the program's snapshot is not sequenced, but
+(S55) its points of destruction of parameters are the policy's (`Sequencing.withParamEnds`, which `translateWithLog` gives
+the constant mode's query): a parameter the constant mode creates ends where it would at run time, so [dcl.constexpr]/4's
+equivalence holds under either choice of `--param-end` (MODEL.md 9.2 [D]). A function without them (a snapshot not so
+given) has every parameter end when it exits, S52's reading, which `Sequencing.paramAtEnd` gives a type that is not a
+class under either choice. -/
 def paramEnds (f : TFun) : M (List Bool) := do
   if f.paramsAtEnd.length == f.params.length then pure f.paramsAtEnd
   else if ← inConst then pure (f.params.map fun _ => false)
