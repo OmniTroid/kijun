@@ -46,3 +46,4 @@ import Formal.ConstCtor
 import Formal.ConstDyn
 import Formal.UnionConst
 import Formal.TermConst
+import Formal.StaticBlock

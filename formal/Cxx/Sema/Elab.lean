@@ -2489,14 +2489,18 @@ def Env.after (outer inner : Env) : Env :=
 `inner` declared (`staticGlobals`: their values, types, usability), which the machine's constant mode reaches when a later
 constant evaluation invokes the function whose body declares them ([expr.const.core]/2: control passing through the
 declaration of one usable in constant expressions, and its reads; S52). No other lookup names them: their names are
-those of a block scope. -/
-def Env.keepStatics (inner e : Env) : Env :=
-  let objs := inner.staticGlobals.filterMap fun g => if g.block then some g.id else none
+those of a block scope. (S59) With them the temporaries they extend that their constant evaluation reaches (`temps`,
+`Env.blockTemps`), whose values `Env.storeConst` kept, and whether those are usable (`Consts.unusable`); before S59 dropped
+after the body, so a constexpr function reading a block reference bound to a temporary stopped (the C++ tool kept them). -/
+def Env.keepStatics (inner e : Env) (temps : List Obj := []) : Env :=
+  let objs := (inner.staticGlobals.filterMap fun g => if g.block then some g.id else none) ++ temps
   let ids := objs.filterMap fun o => match o with | .var v => some v | _ => none
   let newer {β : Type} (xs ys : List (Obj × β)) := xs.filter fun x => objs.contains x.1 && !ys.any (·.1 == x.1)
   let newerV {β : Type} (xs ys : List (VarId × β)) := xs.filter fun x => ids.contains x.1 && !ys.any (·.1 == x.1)
   { e with consts := { e.consts with vals := newer inner.consts.vals e.consts.vals ++ e.consts.vals,
-                                     types := newer inner.consts.types e.consts.types ++ e.consts.types },
+                                     types := newer inner.consts.types e.consts.types ++ e.consts.types,
+                                     unusable := inner.consts.unusable.filter (fun o => objs.contains o && !e.consts.unusable.contains o) ++
+                                       e.consts.unusable },
            potential := newerV inner.potential e.potential ++ e.potential,
            unread := inner.unread.filter (fun v => ids.contains v && !e.unread.contains v) ++ e.unread,
            cxVars := inner.cxVars.filter (fun v => ids.contains v && !e.cxVars.contains v) ++ e.cxVars }
@@ -4987,6 +4991,12 @@ def reachedExtends (t : Target) (L : Layouts) (consts : Consts) : Nat → TExpr 
       | some x => reachedExtends t L consts fuel (if x != 0 then a else b)
       | none => []
     | _ => []
+
+/-- S59: the temporaries the block variables with static storage duration of `env` (`staticGlobals`) extend and their
+constant evaluation reaches (`reachedExtends`, as `Env.storeConst` keeps their values), for `Env.keepStatics`. -/
+def Env.blockTemps (env : Env) : List Obj :=
+  env.staticGlobals.flatMap fun g => if !g.block then [] else
+    (g.inits.flatMap fun (_, e) => reachedExtends env.target env.layouts env.consts 1000 e).map fun (tid, _, _) => Obj.temp tid
 
 /-- The variable and the path (innermost index first) of a subobject named by a variable and subscripts with
 constant indices, member and base class subobjects, and a comma's right operand: S40's `constPath`, whose
@@ -8336,18 +8346,14 @@ def elabVars (env : Env) (line : Nat) : List VarDecl → List TStmt → Except E
       -- [dcl.stc]/4: a block variable with static storage duration, an object of the program
       -- ([basic.stc.static]/1), zero- or constant-initialized at its start ([basic.start.static]/2)
       -- and dynamically initialized the first time control passes through its declaration
-      -- ([stmt.dcl]/3)
-      match d.ty with
-      | .ref .. => do
-        -- a constexpr one is checked first ([dcl.constexpr]/6, [expr.const.init]/4)
-        if d.constexpr then
-          let _ ← elabVar (env.addLocal d.name (.var ev)) d true (.local ⟨ev⟩)
-        err env "a block variable of reference type with static storage duration is not in the reference yet"
-      | _ => do
-        let (env, id, ty, _, inits) ← elabVar (env.addLocal d.name (.var ev)) d true (.local ⟨ev⟩)
-        -- [basic.start.static]/2: constant initialization if its initializer is constant here
-        let g : TGlobal ← env.classify ({ id := .var id, ty := ty, inits := inits, line := line, block := true } : TGlobal)
-        elabVars { env with staticGlobals := g :: env.staticGlobals } line ds (.staticInit line (.var id) :: acc)
+      -- ([stmt.dcl]/3); (S59) one of reference type too, as a reference at namespace scope (`elabVar`'s reference path with
+      -- static storage duration): potentially-constant ([expr.const.init]/6, `Env.potentialRef`; [dcl.constexpr]/6 for a
+      -- constexpr one), the temporaries it extends with static storage duration ([class.temporary]/6, `TExpr.extend`)
+      -- and owned by it (`State.extendedBy`); before S59 a stop
+      let (env, id, ty, _, inits) ← elabVar (env.addLocal d.name (.var ev)) d true (.local ⟨ev⟩)
+      -- [basic.start.static]/2: constant initialization if its initializer is constant here
+      let g : TGlobal ← env.classify ({ id := .var id, ty := ty, inits := inits, line := line, block := true } : TGlobal)
+      elabVars { env with staticGlobals := g :: env.staticGlobals } line ds (.staticInit line (.var id) :: acc)
     else
     let (env, id, ty, zero, inits) ← elabVar env d false (.local ⟨ev⟩)
     -- MODEL.md 9.1: what constructors initialize has not begun its construction until they do
@@ -9966,6 +9972,15 @@ def bindParams (e : Env) (fn : Option Lookup.FunId) (k : Nat) (acc : List (VarId
       let e := if fn.isSome then e.markConst (.var id) (constObject p.const p.ty) else e
       bindParams e fn (k + 1) ((id, p.ty) :: acc) ps
 
+/-- [stmt.dcl]/2: whether a jump may not pass the statement of a declaration of a variable ([basic.life]/2): one with
+automatic storage duration with an initializer, or a default-initialization that does something; (S59) never a block
+variable with static storage duration, which is not active ([stmt.dcl]/2 is about automatic variables only; before S59
+`static int r = 1;` before a case label was called ill-formed, a bug since the first commit; the C++ tool passed it). -/
+def _root_.Cxx.TStmt.nonVacuous : TStmt → Bool
+  | .decl _ _ _ zero inits => zero || !inits.isEmpty
+  | .staticInit .. => false
+  | _ => true
+
 mutual
 def elabStmt (fuel : Nat) (env : Env) : Stmt → Except Err (Env × TStmt)
   | s =>
@@ -9980,12 +9995,8 @@ def elabStmt (fuel : Nat) (env : Env) : Stmt → Except Err (Env × TStmt)
       pure (env, .expr line (discard r))
     | .decl line ds => do
       let (env, ss) ← elabVars { env with line := line } line ds []
-      -- [stmt.dcl]/2: a jump does not pass a declaration whose initialization is not vacuous
-      -- ([basic.life]/2): one with an initializer, or default-initialization that does something
-      let nonVacuous (s : TStmt) : Bool := match s with
-        | .decl _ _ _ zero inits => zero || !inits.isEmpty
-        | _ => true
-      let inits := (ss.filter nonVacuous).length
+      -- [stmt.dcl]/2: a jump does not pass a declaration whose initialization is not vacuous (`TStmt.nonVacuous`)
+      let inits := (ss.filter TStmt.nonVacuous).length
       pure ({ env with initSinceSwitch := env.initSinceSwitch + inits },
             match ss with | [s] => s | ss => .group ss)
     | .enumS _ d => do pure (← elabEnum (env.addLocal (d.linkName.getD d.name) (.enm d.id) d.linkName.isSome) d, .nop)
@@ -10315,7 +10326,7 @@ def elabMethod (fuel : Nat) (env : Env) (cls : ClassId) (m : MethodDef) (body : 
     let (fenv, ts) ← elabBlock fuel fenv body []
     let tf : TFun := { fn := key, ret := m.ret, params := ps, body := ts, line := m.line, inits := inits,
                        vinits := vinits, delegates := delegates, finish := if m.ctor then finishSteps else [] }
-    pure { fenv.keepStatics (env.after fenv) with methods := tf :: fenv.methods, defined := key :: fenv.defined, nsHere := outerNs }
+    pure { fenv.keepStatics (env.after fenv) fenv.blockTemps with methods := tf :: fenv.methods, defined := key :: fenv.defined, nsHere := outerNs }
 
 /-- The member functions a class defines in its member-specification, elaborated at its
 closing brace, where the class is complete ([class.mem.general]/11). -/
@@ -10637,7 +10648,7 @@ def elabDecl1 (env : Env) (prog : Program) : TopDecl → Except Err (Env × Prog
         let ts := if f.name == "main" && f.ns.isNone then ts ++ [.ret f.line (some (.intLit .int 0))] else ts
         let tf : TFun := { fn := sig.fn, ret := f.ret, params := pids, body := ts, line := f.line }
         -- its definition ends here: a constexpr one is defined from here on ([expr.const.core]/2, `Env.callWhy`; S51)
-        pure ({ fenv.keepStatics (env.after fenv) with defined := sig.fn :: fenv.defined, bodies := tf :: fenv.bodies }, { prog with funs := tf :: prog.funs })
+        pure ({ fenv.keepStatics (env.after fenv) fenv.blockTemps with defined := sig.fn :: fenv.defined, bodies := tf :: fenv.bodies }, { prog with funs := tf :: prog.funs })
 
 /-- Semantic analysis of one top-level declaration, with the log at its end: the point starts
 where the previous declaration ended and advances past the events of the declarations analysis

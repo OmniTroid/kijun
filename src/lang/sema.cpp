@@ -14508,19 +14508,10 @@ struct Sema {
             // [dcl.stc]/4: a block variable with static storage duration, an object of the program
             // ([basic.stc.static]/1), zero- or constant-initialized at its start ([basic.start.static]/2)
             // and dynamically initialized the first time control passes through its declaration
-            // ([stmt.dcl]/3)
-            if (types[d.ty].kind == TyKind::Ref) {
-              // a constexpr one is checked first ([dcl.constexpr]/6, [expr.const.init]/4)
-              if (d.isConstexpr) {
-                addLocal(d.name, LocalKind::Var, d.id);
-                if (!var(d, true, lookup::VarKey::mkLocal(lookup::EventId{d.id}), vid, ty, zero, from, n)) {
-                  good = false;
-                  break;
-                }
-              }
-              good = err("a block variable of reference type with static storage duration is not in the reference yet");
-              break;
-            }
+            // ([stmt.dcl]/3); (S59) one of reference type too, as a reference at namespace scope (var's reference path
+            // with static storage duration): potentially-constant ([expr.const.init]/6; [dcl.constexpr]/6 for a constexpr
+            // one), the temporaries it extends with static storage duration ([class.temporary]/6) and owned by it
+            // (extendedBy); before S59 a stop
             addLocal(d.name, LocalKind::Var, d.id);
             good = var(d, true, lookup::VarKey::mkLocal(lookup::EventId{d.id}), vid, ty, zero, from, n);
             if (good) {
