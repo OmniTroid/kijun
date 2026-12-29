@@ -1199,7 +1199,34 @@ int run(const Target& t, const Program& prog, const Types& types, FILE* out, FIL
 // Limit, Operation and NotYet are met by the machine's constant mode (S52), the last three with a message.
 enum class NotConst : u8 { Call, Read, Exception, Modification, Undefined, Automatic, Inactive, Unspecified, UnknownRef, ReadTemp, Upcast, Downcast, TempResult, TempPtr,
                            DynUnknown, DynUnknownVia, BadCast, BadCastUnreachable, BadTypeid, UndefinedConstexpr, ConstexprCall,
-                           StaticVar, Limit, Operation, NotYet, Unknown };
+                           StaticVar, Limit, Operation, NotYet, Unknown, NonUnique, LocalResult };
+
+// CVal in Elab.lean as it crosses the boundary of the machine's constant mode (S53): an integer, `bool`, enumeration or
+// floating-point value (`v`); a pointer value, the null pointer value or one to or past the element `idx` of the array
+// object with `bound` elements (`single`: the object itself, not an array element) at `path` in the object of its root,
+// an object (`obj`, with static storage duration if `isStatic`), a string literal object (the TK::StrLit expression
+// `strE`) or a type_info object (of type `ti`); a pointer to data member value (the null member pointer value, or the
+// class and steps of memptr::MemPtrV).
+struct ConstScalar {
+  enum class K : u8 { Int, Ptr, MemPtr };
+  enum class Root : u8 { Obj, Str, TypeInfo };
+  K k = K::Int;
+  u64 v = 0;
+  bool null = true;
+  Root root = Root::Obj;
+  Obj obj{};
+  bool isStatic = false;
+  u32 strE = 0xffffffffu;
+  TypeId ti = 0;
+  u32 path[kMaxPath] = {};
+  u32 pathN = 0;
+  u32 idx = 0, bound = 0;
+  bool single = false;
+  bool mpNull = true;
+  lookup::ClassId mpCls{};
+  u32 mpSteps[kMaxPath] = {};
+  u32 upN = 0, downN = 0, memberN = 0;
+};
 
 // ConstQuery in Elab.lean (S52, DESIGN.md component 7): what the machine's constant mode needs to evaluate an expression
 // at a point of semantic analysis, which Sema gives it: the program's snapshot there (`prog` as analysis has built it, its
@@ -1216,8 +1243,11 @@ struct ConstQuery {
   virtual bool notUsable(lookup::VarId v) const = 0;
   // The object `o` whose lifetime did not begin within the evaluation: false if constant evaluation does not know its
   // type. Otherwise its type, whether it is usable in constant expressions, and, if it is, its scalars' values (`ok`
-  // false where constant evaluation has a value that is not an integer, or none, with the case in `why`).
-  struct Scalar { u32 pathFrom, pathN; u64 v; };
+  // false where constant evaluation has none, with the case in `why`); S53: of every kind, pointers and pointers to
+  // members included.
+  struct Scalar { u32 pathFrom, pathN; ConstScalar c; };
+  // Whether the destructor of a class complete at the point is not trivial ([class.dtor]/8; S53).
+  virtual bool nontrivialDtor(lookup::ClassId c) const = 0;
   virtual bool outside(const Obj& o, TypeId& ty, bool& usable, Vec<Scalar>& vals, Vec<u32>& paths, bool& ok,
                        const char*& why) const = 0;
 };
@@ -1227,6 +1257,7 @@ struct ConstQuery {
 struct ConstResult {
   bool ok = false;
   u64 v = 0;
+  ConstScalar c;   // S53: the value of every kind (`v` that of an integer)
   NotConst why = NotConst::Unknown;
   char msg[600] = {0};
 };

@@ -6,16 +6,19 @@ import Cxx.Eval.Const
 
 - `constValue_constEval`, `constValue_constPtr`, `constValue_constMemPtr`: where one of today's pure evaluators gives a
   value, `Env.constValue` is that value; `constValue_not_call`: where they give none and `whyNot` names a rule other
-  than the invocation of a defined constexpr function, it is that rule, the constant mode not entered; so every verdict
-  of S51 for an expression without such a call is unchanged. `constInt_constEval` is the same for `Env.constInt`.
+  than the invocation of a defined constexpr function or (S53) a temporary holding a pointer into another
+  (`NotConstant.machine`), it is that rule, the constant mode not entered; so every verdict of S51 for an expression
+  without such a call or such a temporary is unchanged. `constInt_constEval` is the same for `Env.constInt`.
 - `assertVerdict_old`: a static_assert-declaration's verdict is `staticAssertVerdict`'s unless that is
-  `constexprCall`.
+  `constexprCall` or (S53) `tempPtr`.
 - `foldStep_old`, `foldCalls_old`: an initialization none of whose expressions has a call of a defined constexpr
   function as the first rule `whyNot` meets is not changed by the folding of `elabVar`, so the variables' constant
   initialization, values and potential usability are S51's (`TGlobal.classify`, `Env.storeConst`, `constInit_mono`).
 - `constCall_default`: without the hook `translateWithLog` sets, the constant mode answers `constexprCall`, S51's stop.
-- `resultVal_int`, `resultVal_ptr`, `resultVal_memPtr`, `resultVal_obj`: at the boundary an integer converts to
-  `CVal.int` of the same value; a pointer, a pointer to member or a class result is a stop (`NotConstant.notYet`).
+- `resultVal_int`, `resultVal_memPtr`, `resultVal_obj`, `resultVal_null`: at the boundary an integer converts to
+  `CVal.int` of the same value, a pointer to member to itself (S53), the null pointer value to `CPtr.null` (S53); a class
+  result is a stop (`NotConstant.notYet`). S52's `resultVal_ptr` (every pointer a stop) no longer holds: S53's pointers
+  are in `Formal/ConstPtr.lean`.
 - `stopWhy_undefined`, `stopWhy_erroneous`, `stopWhy_limit`, `stopWhy_internal`, `stopWhy_notYet`: the machine's
   undefined and erroneous operations are [expr.const.core]/2's bullet with the machine's message, never a stop; its own
   limits and internal stops are stops, never ill-formed.
@@ -46,28 +49,30 @@ theorem constValue_not_call (env : Env) (e : TExpr)
     (h0 : constEval env.target env.layouts env.consts e = none)
     (h1 : constPtr env.target env.layouts env.consts e = none)
     (h2 : constMemPtr env.target env.layouts env.consts e = none)
-    (h : whyNot env.target env.layouts env.consts env.notUsable env.callWhy 1000 e ≠ .constexprCall) :
+    (h : (whyNot env.target env.layouts env.consts env.notUsable env.callWhy 1000 e).machine = false) :
     env.constValue e = .error (whyNot env.target env.layouts env.consts env.notUsable env.callWhy 1000 e) := by
   unfold Env.constValue
-  simp only [h0, h1, h2]
+  simp only [h0, h1, h2, h]
+  rfl
 
 theorem constInt_constEval (env : Env) (e : TExpr) (v : Int)
     (h : constEval env.target env.layouts env.consts e = some v) : env.constInt e = some v := by
   simp [Env.constInt, h]
 
 theorem assertVerdict_old (env : Env) (b : TExpr)
-    (h : staticAssertVerdict env.target env.layouts env.consts env.notUsable env.callWhy b ≠ .error .constexprCall) :
+    (h : ∀ r, staticAssertVerdict env.target env.layouts env.consts env.notUsable env.callWhy b = .error r → r.machine = false) :
     env.assertVerdict b = staticAssertVerdict env.target env.layouts env.consts env.notUsable env.callWhy b := by
   unfold Env.assertVerdict
   split
-  · rename_i heq; exact absurd heq h
+  · rename_i r0 heq; simp [h r0 heq, heq]
   · rfl
 
-/-- An expression the folding leaves: one of today's evaluators gives a value, or `whyNot` names another rule. -/
+/-- An expression the folding leaves: one of today's evaluators gives a value, or `whyNot` names a rule the constant
+mode does not decide (S53: neither `constexprCall` nor `tempPtr`). -/
 def unfolded (env : Env) (e : TExpr) : Prop :=
   (constEval env.target env.layouts env.consts e).isSome = true ∨ (constPtr env.target env.layouts env.consts e).isSome = true ∨
     (constMemPtr env.target env.layouts env.consts e).isSome = true ∨
-    whyNot env.target env.layouts env.consts env.notUsable env.callWhy 1000 e ≠ .constexprCall
+    (whyNot env.target env.layouts env.consts env.notUsable env.callWhy 1000 e).machine = false
 
 theorem foldStep_old (env : Env) (ty : Ty) (p : List Nat) (e : TExpr) (h : unfolded env e) :
     env.foldStep ty (p, e) = .ok (p, e) := by
@@ -101,13 +106,13 @@ end Elab
 
 namespace Eval
 
-theorem resultVal_int (v : Int) : resultVal (.int v) = .ok (.int v) := rfl
+theorem resultVal_int (s : State) (v : Int) : resultVal s (.int v) = .ok (.int v) := rfl
 
-theorem resultVal_ptr (p : Ptr) : ∃ m, resultVal (.ptr p) = .error (.notYet m) := ⟨_, rfl⟩
+theorem resultVal_null (s : State) : resultVal s (.ptr .null) = .ok (.ptr .null) := rfl
 
-theorem resultVal_memPtr (m : Option MemPtrV) : ∃ s, resultVal (.memPtr m) = .error (.notYet s) := ⟨_, rfl⟩
+theorem resultVal_memPtr (s : State) (m : Option MemPtrV) : resultVal s (.memPtr m) = .ok (.memPtr m) := rfl
 
-theorem resultVal_obj (cs : List (Option Val)) : ∃ m, resultVal (.obj cs) = .error (.notYet m) := ⟨_, rfl⟩
+theorem resultVal_obj (s : State) (cs : List (Option Val)) : ∃ m, resultVal s (.obj cs) = .error (.notYet m) := ⟨_, rfl⟩
 
 theorem stopWhy_undefined (m : String) : stopWhy (.undefined m) = .operation m ∧ (stopWhy (.undefined m)).stops = false :=
   ⟨rfl, rfl⟩

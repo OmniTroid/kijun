@@ -301,10 +301,13 @@ theorem inheritExpr_plan (env : Env) (ci : ClassInfo) (c : CtorInfo) (vs : List 
 /-- [class.inhctor.init]/1: "the complete initialization is considered to be a single function call; in
 particular, unless omitted, the initialization of the inherited constructor's parameters is sequenced before
 the initialization of any part of the `D` object": the machine first initializes the parameters, and only then
-runs the object's list, on them. -/
+runs the object's list, on them. (S53: after the constant mode's check, which stops there, slice 3.) -/
 theorem inheritInto_params_first (fuel : Nat) (c : Cxx.Eval.Ctx) (f : Lookup.FunId) (args : List TExpr) (o : Seq)
     (inits : List (List Nat × TExpr)) (loc : Cxx.Eval.Loc) (fd : TFun) (h : c.prog.def? f = some fd) :
-    ∃ k : List Nat → Cxx.Eval.M Unit, Cxx.Eval.inheritInto (fuel + 1) c f args o inits loc = Cxx.Eval.evalParams fuel c o fd args >>= k ∧
+    ∃ k : List Nat → Cxx.Eval.M Unit, Cxx.Eval.inheritInto (fuel + 1) c f args o inits loc =
+      (do
+        if ← Cxx.Eval.inConst then Cxx.Eval.notConst (.notYet Cxx.Eval.ctorSlice)
+        Cxx.Eval.evalParams fuel c o fd args >>= k) ∧
       ∀ ps, ∃ k' : _ → Cxx.Eval.M Unit,
         k ps = Cxx.Eval.attempt (Cxx.Eval.initKnown fuel c (Cxx.Eval.initList fuel { c with inherited := some (fd, ps) } loc inits)) >>= k' :=
   ⟨_, by simp only [Cxx.Eval.inheritInto, h]; rfl, fun _ => ⟨_, rfl⟩⟩

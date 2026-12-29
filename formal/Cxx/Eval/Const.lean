@@ -6,7 +6,7 @@ in the abstract machine of `Machine.lean`, each bullet of [expr.const.core]/2 a 
 Semantic analysis reaches it through `Env.constHook`, which `translateWithLog` sets to `constEvalCall`: this module
 imports the machine, which imports semantic analysis. Mirrored by `lang::constEvalCall` in `src/lang/machine.cpp`. -/
 namespace Cxx.Eval
-open Elab (NotConstant Consts ConstQuery CVal)
+open Elab (NotConstant Consts ConstQuery CVal CPtr)
 
 /-- The rule of [expr.const.core]/2 a stop of the constant mode names: an operation with undefined or erroneous behavior
 (the machine's `.undefined` and `.erroneous` stops, its message the rule), a comparison whose result is unspecified, the
@@ -22,13 +22,38 @@ def stopWhy : Stop → NotConstant
   | .thrown .. => .exception
   | .terminate _ => .exception
 
+/-- At the boundary (S53), the machine's pointer value as a constant value, the inverse of `valOfC` on the allocations of
+objects whose lifetime did not begin within the evaluation: the null pointer value; a pointer into such an object
+(`State.outside`) as `CPtr.elem` of its root (`CRoot.obj`, with static storage duration as named), its path, element and
+bound (an object that is not an array element the single element of an array of one); into a string literal object of
+the evaluation (`State.cstrs`) as `CRoot.str` (static storage duration, [lex.string]/9). A pointer into an object created
+within the evaluation, which has ended: into a temporary the temporary materialization conversion created, S48's
+`tempResult` ([I], CWG1634); into a temporary a reference extends within the evaluation, not in the reference yet; into a
+variable or a parameter of a function the evaluation invoked, `localResult` ([expr.const.init]/2, /3). -/
+def resultAt (s : State) (a : Nat) (path : List Nat) (i n : Nat) (single : Bool) : Except NotConstant CPtr :=
+  match s.outside.find? (·.alloc == a), s.cstrs.find? (·.alloc == a) with
+  | some x, _ => .ok (CPtr.elem { root := .obj x.obj x.static, path := path } i n single)
+  | none, some x => .ok (CPtr.elem { root := .str x.basic x.units, path := path } i n single)
+  | none, none =>
+    if s.ctemps.contains a then .error .tempResult
+    else if s.cextends.contains a then
+      .error (.notYet "a result pointing into a temporary a reference extends within the evaluation (CLAUDE.md \"Next\")")
+    else .error .localResult
+
+/-- `resultAt` of a pointer value: an object that is not an array element the single element of an array of one. -/
+def resultPtr (s : State) : Ptr → Except NotConstant CPtr
+  | .null => .ok CPtr.null
+  | .elem a path i n => resultAt s a path i n false
+  | .whole a path past => resultAt s a path (if past then 1 else 0) 1 true
+
 /-- The result of the constant mode as a constant value (S52): an integer, `bool`, enumeration or floating-point value
-(`CVal.int`, the machine's `Val.int` being its value or its encoding, as `constEval` gives them); a pointer, a pointer
-to member, an object of class type are not in the reference yet (slices 2 and 3 of CLAUDE.md "Next"). -/
-def resultVal : Val → Except NotConstant CVal
+(`CVal.int`, the machine's `Val.int` being its value or its encoding, as `constEval` gives them); (S53) a pointer value
+by `resultPtr`, a pointer to member value as it is; an object of class type is not in the reference yet (slice 3 of
+CLAUDE.md "Next"). -/
+def resultVal (s : State) : Val → Except NotConstant CVal
   | .int v => .ok (.int v)
-  | .ptr _ => .error (.notYet "a result of pointer type (slice 2 of the constant evaluation of calls, CLAUDE.md \"Next\")")
-  | .memPtr _ => .error (.notYet "a result of pointer to member type (slice 2 of the constant evaluation of calls, CLAUDE.md \"Next\")")
+  | .ptr p => (resultPtr s p).map .ptr
+  | .memPtr m => .ok (.memPtr m)
   | .obj _ => .error (.notYet "a result of class type (slice 3 of the constant evaluation of calls, CLAUDE.md \"Next\")")
   | .void | .dyn .. => .error (.notYet "a result that is not a value")
 
@@ -46,9 +71,9 @@ def constEvalCall (q : ConstQuery) (e : TExpr) : Except NotConstant CVal :=
   let go : M Val := fullExprD constFuel c (evalR constFuel c e)
   let s0 : State := { layouts := q.prog.layouts, target := q.target, stepLimit := 64 * q.steps + 1000000,
                       cmode := some { consts := q.consts, callWhy := q.callWhy, notUsable := q.notUsable,
-                                      depth := q.depth, steps := q.steps } }
+                                      depth := q.depth, steps := q.steps, nontrivialDtor := q.nontrivialDtor } }
   match go.run s0 with
-  | .ok v _ => resultVal v
+  | .ok v s => resultVal s v
   | .error x _ => .error (stopWhy x)
 
 end Cxx.Eval

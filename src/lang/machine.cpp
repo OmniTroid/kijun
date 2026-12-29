@@ -128,8 +128,16 @@ struct Machine {
   // State.outside: the objects whose lifetime did not begin within the evaluation that it names (variables, and
   // temporaries references extend), each an allocation made the first time ([expr.const.core]/9), and whether it is
   // usable in constant expressions.
-  struct Outside { Obj o; u32 alloc; bool usable; };
+  struct Outside { Obj o; u32 alloc; bool usable; bool isStatic; };
   Vec<Outside> outside;
+  // State.cstrs (S53): the string literal objects of the evaluation, the TK::StrLit expression whose units each holds,
+  // and whether a pointer value from outside the evaluation designates it (one per conversion) or an evaluation of the
+  // string-literal within the evaluation created it (one per evaluation; constStr).
+  struct ConstStr { u32 alloc; u32 e; bool outside; };
+  Vec<ConstStr> cstrs;
+  // State.ctemps, State.cextends (S53): the allocations of the temporaries created within the evaluation (TK::Temp)
+  // and of those a reference extends (TK::Extend), for the boundary.
+  Vec<u32> ctemps, cextends;
   Vec<Bind> locals;      // the current frame starts at frameBase
   u32 frameBase = 0;
   u64 steps = 0;
@@ -915,12 +923,9 @@ struct Machine {
     return good;
   }
   // A new object: zero-initialized ([dcl.init.general]/5) or not initialized.
-  u32 alloc(TypeId ty, bool zero) {
-    // in the constant mode an object of class type created within the evaluation is not in the reference yet (S52)
-    if (cq && hasClass(ty))
-      notConst(NotConst::NotYet, "an object of class type created within the evaluation (slices 2 and 3 of the constant evaluation of calls, CLAUDE.md \"Next\")");
-    return allocRaw(ty, zero);
-  }
+  // In the constant mode an object of class type created within the evaluation is an allocation as any other (S53;
+  // alloc in Machine.lean): what its initialization and destruction invoke is checked where the machine meets it.
+  u32 alloc(TypeId ty, bool zero) { return allocRaw(ty, zero); }
   u32 allocRaw(TypeId ty, bool zero) {
     Vec<TypeId> tys;
     L.cellTypes(types, ty, tys);
@@ -1409,6 +1414,8 @@ struct Machine {
   // the constructor of a most derived object (`complete`) or of a base class subobject (ctorInto); a
   // delegating constructor's target leaves the steps after its body (`finish`) to it.
   bool ctorInto(const TExpr& x, const Loc& l, bool complete, bool finish = true) {
+    // in the constant mode, the invocation of a constructor that is not trivial (S53: not in the reference yet, slice 3)
+    if (cq) return notConst(NotConst::NotYet, ctorSlice);
     const TFun* f = defn(x.fn);
     if (!f) return internal("no definition of the constructor");
     Vec<u32> params;
@@ -1478,7 +1485,12 @@ struct Machine {
         return invoke(e, &l, unused);
       }
       // a step of a constructor: the object's dynamic type is now its class, in this phase
-      case TK::SetDynamic: setDyn(l, x.cls, static_cast<DynPhase>(x.op), prog.args.p + x.argsFrom, x.argsN); return true;
+      case TK::SetDynamic:
+        // in the constant mode, an object of a polymorphic class or of a class with a virtual base class created
+        // within the evaluation (S53: not in the reference yet, slice 3)
+        if (cq) return notConst(NotConst::NotYet, "an object of a polymorphic class or of a class with a virtual base class created within the evaluation (slice 3 of the constant evaluation of calls, CLAUDE.md \"Next\")");
+        setDyn(l, x.cls, static_cast<DynPhase>(x.op), prog.args.p + x.argsFrom, x.argsN);
+        return true;
       case TK::SetState: return setStates(l, x);
       case TK::Ctor: return ctorInto(x, l, true);
       // [class.inhctor.init]/1: an initialization by an inherited constructor, a single call
@@ -1495,6 +1507,7 @@ struct Machine {
   // call, the constructor's parameters initialized before any part of the object and destroyed as a call's
   // ([expr.call]/7); [except.ctor]/3 for the subobjects known to be initialized. Mirrors inheritInto.
   bool inheritInto(const TExpr& x, const Loc& l, u64 list) {
+    if (cq) return notConst(NotConst::NotYet, ctorSlice);
     const TFun* f = defn(x.fn);
     if (!f) return internal("no definition of the inherited constructor");
     Vec<u32> params;
@@ -1516,6 +1529,7 @@ struct Machine {
   // the parameters initialized there, as the constructor of a most derived object (`complete`) or of a base
   // class subobject; they stay until that initialization ends. Mirrors inheritedInto.
   bool inheritedInto(const TExpr& x, const Loc& l, bool complete) {
+    if (cq) return notConst(NotConst::NotYet, ctorSlice);
     if (!inhFun || !(inhFun->fn == x.fn)) return internal("an inherited constructor outside its initialization");
     const TFun* f = inhFun;
     const Vec<u32>* ps = inhParams;
@@ -1712,6 +1726,7 @@ struct Machine {
       Exc saved = exc;
       exc = Exc{};
       bool ok = true;
+      for (u32 i = temps.n; ok && cq && i > mark; i--) ok = constDtorOk(temps[i - 1]);
       for (u32 i = temps.n; ok && i > mark; i--)
         if (allocs[temps[i - 1]].live && needsDtor(allocs[temps[i - 1]].ty)) ok = destroyObj(Loc{temps[i - 1], {}, 0}, allocs[temps[i - 1]].ty);
       for (u32 i = mark; ok && i < temps.n; i++) allocs[temps[i]].live = false;
@@ -1721,7 +1736,9 @@ struct Machine {
       return false;
     }
     // [class.temporary]/4, /8: the temporaries are destroyed in the reverse order of their
-    // construction, and their lifetimes end
+    // construction, and their lifetimes end; in the constant mode, one whose destructor is not trivial is not in the
+    // reference yet (destroyAll; S53)
+    for (u32 i = temps.n; good && cq && i > mark; i--) good = constDtorOk(temps[i - 1]);
     for (u32 i = temps.n; good && i > mark; i--)
       if (allocs[temps[i - 1]].live && needsDtor(allocs[temps[i - 1]].ty)) good = destroyObj(Loc{temps[i - 1], {}, 0}, allocs[temps[i - 1]].ty);
     for (u32 i = mark; good && i < temps.n; i++) allocs[temps[i]].live = false;
@@ -1804,8 +1821,24 @@ struct Machine {
     setStateAt(l, CState::Destructed);
     return true;
   }
-  // Destroy the objects of the allocations, the last first, and end their lifetimes.
+  // The class an object of the type is, or whose elements are (destroyedClasses in Machine.lean).
+  bool destroyedClass(TypeId ty, lookup::ClassId& c) const {
+    for (u32 k = 0; k < 64 && types[ty].kind == TyKind::Array; k++) ty = types[ty].inner;
+    if (types[ty].kind != TyKind::Class) return false;
+    c = types[ty].cls;
+    return true;
+  }
+  // Destroy the objects of the allocations, the last first, and end their lifetimes. In the constant mode (S53), an
+  // object created within the evaluation whose destructor is not trivial is not in the reference yet (slice 3).
+  bool constDtorOk(u32 a) {
+    lookup::ClassId dc{};
+    if (allocs[a].live && destroyedClass(allocs[a].ty, dc) && cq->nontrivialDtor(dc))
+      return notConst(NotConst::NotYet, "the destruction of an object created within the evaluation whose destructor is not trivial (slice 3 of the constant evaluation of calls, CLAUDE.md \"Next\")");
+    return true;
+  }
   bool destroyAll(const u32* as, u32 n) {
+    for (u32 i = 0; cq && i < n; i++)
+      if (!constDtorOk(as[i])) return false;
     for (u32 i = n; i > 0; i--)
       if (allocs[as[i - 1]].live && needsDtor(allocs[as[i - 1]].ty) && !destroyObj(Loc{as[i - 1], {}, 0}, allocs[as[i - 1]].ty))
         return false;
@@ -2056,6 +2089,55 @@ struct Machine {
       }
     return false;
   }
+  // The string literal object of the constant mode an allocation is (State.cstrs), if any.
+  const ConstStr* constStrOf(u32 a) const {
+    for (u32 i = 0; cq && i < cstrs.n; i++)
+      if (cstrs[i].alloc == a) return &cstrs[i];
+    return nullptr;
+  }
+  // In the constant mode (S53; constStr in Machine.lean): the allocation of a string literal object, the TK::StrLit
+  // expression `e`'s units: one an evaluation of the string-literal within the evaluation creates (a new one for each
+  // evaluation, [lex.string]/9), or one a constant value from outside the evaluation designates (`isOutside`, a new
+  // one for each conversion: which evaluation gave it is not recorded, MODEL.md 9.2 [I]).
+  u32 constStr(u32 e, bool isOutside) {
+    const TExpr& x = prog.exprs[e];
+    Alloc a{strType(x.basic, x.argsN), true, cells.n, x.argsN};
+    a.isConst = true;   // [lex.string]/1: an array of const elements, a const object ([dcl.type.cv]/4)
+    for (u32 k = 0; k < x.argsN; k++) {
+      cells.push(Cell{true, intVal(convert(x.basic, prog.units[x.argsFrom + k]))});
+      cellW.push(0);
+      cellLoc.push(k);
+    }
+    allocs.push(a);
+    cstrs.push(ConstStr{allocs.n - 1, e, isOutside});
+    return allocs.n - 1;
+  }
+  // The index of the element a pointer into a string literal object points to or past (ptrIndex in Machine.lean).
+  static u32 ptrIndex(const Ptr& p) { return p.kind == PK::Elem ? p.idx : p.kind == PK::Whole && p.past ? 1 : 0; }
+  // couldOverlap in Machine.lean: whether one string literal object could hold the units of `x` and of `y` with the
+  // element `i` of the first and `j` of the second at one offset ([lex.string]/9, [intro.object]/9; S53).
+  bool couldOverlap(const TExpr& x, const TExpr& y, u32 i, u32 j) const {
+    long long d = (long long)i - (long long)j;
+    for (u32 k = 0; k < x.argsN; k++) {
+      long long m = (long long)k - d;
+      if (m >= 0 && m < (long long)y.argsN && prog.units[x.argsFrom + k] != prog.units[y.argsFrom + u32(m)]) return false;
+    }
+    return true;
+  }
+  // [expr.const.core]/2's bullet on pointers to potentially non-unique objects (S53; nonUnique in Machine.lean): two
+  // string literal objects of the constant mode, each an evaluation of its own; one a value from outside designates,
+  // not in the reference yet ([I]); of different element types, which may have the same address, not in the reference
+  // yet.
+  bool nonUnique(const ConstStr& a, const ConstStr& b, u32 i, u32 j) {
+    const TExpr& x = prog.exprs[a.e];
+    const TExpr& y = prog.exprs[b.e];
+    if (x.basic != y.basic)
+      return notConst(NotConst::NotYet, "an equality comparison of pointers into string literal objects of different element types, which may have the same address ([intro.object]/9)");
+    if (!couldOverlap(x, y, i, j)) return true;
+    if (a.outside || b.outside)
+      return notConst(NotConst::NotYet, "an equality comparison of pointers into string literal objects whose values come from outside the evaluation, which constant evaluation does not know to be associated with one evaluation of a string-literal ([basic.compound]/4)");
+    return notConst(NotConst::NonUnique);
+  }
   // Pointer comparison, [expr.eq]/4 and [expr.rel]/4, /5.
   bool ptrCmp(CmpOp op, const Ptr& p, const Ptr& q, bool& out) {
     auto pastEnd = [](const Ptr& x) { return x.kind == PK::Elem ? x.idx == x.bound : x.kind == PK::Whole && x.past; };
@@ -2064,10 +2146,19 @@ struct Machine {
     else if (p.kind == PK::Null || q.kind == PK::Null) same = false;
     // [expr.eq]/4: pointers that represent the same address compare equal
     else if (p.alloc == q.alloc) same = ptrOffset(p) == ptrOffset(q);
-    // one past the end of one object against another object is unspecified
-    else if (pastEnd(p) || pastEnd(q))
-      return stop("unspecified", "comparison of a past-the-end pointer with a pointer to another object [expr.eq]/4");
-    else same = false;
+    else {
+      // [expr.const.core]/2 in the constant mode (S53): two string literal objects of the evaluation
+      const ConstStr* x = constStrOf(p.alloc);
+      const ConstStr* y = constStrOf(q.alloc);
+      if (x && y && (op == CmpOp::Eq || op == CmpOp::Ne) && !nonUnique(*x, *y, ptrIndex(p), ptrIndex(q))) return false;
+      // [expr.eq]/4.1: one pointer represents the address of a complete object, the other the address past the end of
+      // another complete object: the result is unspecified (S53: before, any past-the-end pointer against a pointer
+      // into another object, which [expr.eq]/4.3 makes unequal unless it represents the address of that complete object)
+      u64 xo = ptrOffset(p), yo = ptrOffset(q);
+      if ((xo == 0 && pastEnd(q) && yo == sizeOf(allocs[q.alloc].ty)) || (yo == 0 && pastEnd(p) && xo == sizeOf(allocs[p.alloc].ty)))
+        return stop("unspecified", "comparison of a pointer past the end of a complete object with the address of another complete object [expr.eq]/4");
+      same = false;
+    }
     if (op == CmpOp::Eq || op == CmpOp::Ne) {
       out = op == CmpOp::Eq ? same : !same;
       return true;
@@ -2165,13 +2256,13 @@ struct Machine {
     if (global) {
       for (u32 i = 0; i < globals.n; i++)
         if (globals[i].obj == id) { a = globals[i].alloc; return true; }
-      if (cq) return outsideVar(id, a);
+      if (cq) return outsideVar(id, true, a);
       return internal("unknown global");
     }
     for (u32 i = locals.n; i > frameBase; i--)
       if (locals[i - 1].obj == id) { a = locals[i - 1].alloc; return true; }
     // in the constant mode, a variable of the block whose expression is evaluated, outside the evaluation (S52)
-    if (cq) return outsideVar(id, a);
+    if (cq) return outsideVar(id, false, a);
     // only a reference whose declaration has not run yet: named in the initializer of the temporary it
     // binds, which runs first ([class.temporary]/6), before its own lifetime begins ([basic.life]/3, /5)
     return ub("[basic.life]/3, /5", "a reference used before its initialization is complete");
@@ -2274,9 +2365,14 @@ struct Machine {
       // [expr.typeid]/1, /5 to /7: the object semantic analysis decided for the type
       case TK::TypeInfo: return typeInfoLoc(static_cast<TypeId>(x.value), l);
       case TK::StrLit: {
+        l.pathN = 0;
+        // [lex.string]/9: in the constant mode, each evaluation of the string-literal its own object (S53, constStr)
+        if (cq) {
+          l.alloc = constStr(e, false);
+          return true;
+        }
         // [lex.string]/9: a string literal object has static storage duration; whether
         // equal literals share an object is unspecified. Policy: they do.
-        l.pathN = 0;
         for (u32 i = 0; i < strings.n; i++) {
           const StrObj& o = strings[i];
           if (o.b != x.basic || o.n != x.argsN) continue;
@@ -2311,6 +2407,7 @@ struct Machine {
         // [class.temporary]/11: temporaries are destroyed in the reverse order of their
         // initialization, so one is listed once its initialization is complete
         temps.push(l.alloc);
+        if (cq) ctemps.push(l.alloc);
         return true;
       case TK::ConstObj:
         // [dcl.type.cv]/4: a temporary that is a const object, from the end of its initialization
@@ -2329,6 +2426,7 @@ struct Machine {
         // [dcl.type.cv]/4: a const object from the end of its initialization
         markConst(x.obj, l.alloc);
         extended.push(l.alloc);
+        if (cq) cextends.push(l.alloc);
         return true;
       case TK::Activate: {
         // [class.union.general]/5: after the value computation of the operands and before the
@@ -3142,6 +3240,8 @@ struct Machine {
     return good;
   }
 
+  // The message of the constant mode's stop at the invocation of a constructor (ctorSlice in Machine.lean, S53).
+  static constexpr const char* ctorSlice = "an invocation of a constructor that is not trivial, or of an inherited constructor (slice 3 of the constant evaluation of calls, CLAUDE.md \"Next\")";
   // Whether an object of the type is a pointer, a reference or a pointer to member (indirect in Machine.lean).
   bool indirect(TypeId ty) const {
     TyKind k = types[ty].kind;
@@ -3150,31 +3250,107 @@ struct Machine {
   // In the constant mode (S52; constInvoke in Machine.lean), [expr.const.core]/2 for the invocation of the function
   // `fn` that is not a member function or is a static one: "an invocation of a non-constexpr function" and "an
   // invocation of an undefined constexpr function" by Env.callWhy, as semantic analysis says them at the point; the
-  // implementation's library, and parameters and results the constant mode does not convert yet, not in the reference
-  // yet.
+  // implementation's library, and results of class type (slice 3), not in the reference yet.
   bool constInvoke(lookup::FunId fn, const TFun* f) {
     NotConst r = cq->callWhy(fn);
     if (r == NotConst::Unknown) return notConst(NotConst::NotYet, "an invocation of a function of the implementation's library");
     if (r != NotConst::ConstexprCall) return notConst(r);
     if (!f) return notConst(NotConst::NotYet, "an invocation of a constexpr function without its definition in the program's snapshot");
-    for (u32 i = 0; i < f->paramsN; i++)
-      if (indirect(prog.params[f->paramsFrom + i].ty))
-        return notConst(NotConst::NotYet, "a parameter of pointer or reference type (slice 2 of the constant evaluation of calls, CLAUDE.md \"Next\")");
-    if (indirect(f->ret))
-      return notConst(NotConst::NotYet, "a result of pointer or reference type (slice 2 of the constant evaluation of calls, CLAUDE.md \"Next\")");
+    // S53: parameters and results of pointer, reference and pointer to member type are passed and returned as the
+    // machine passes them; parameters of class type are objects created within the evaluation
     if (hasClass(f->ret))
       return notConst(NotConst::NotYet, "a result of class type (slice 3 of the constant evaluation of calls, CLAUDE.md \"Next\")");
+    return true;
+  }
+  // Whether an object of the type is or has a subobject of a dynamic class (hasDynamic in Machine.lean, S53).
+  bool hasDynamic(TypeId ty, u32 fuel = 1000) const {
+    if (fuel == 0) return true;
+    if (types[ty].kind == TyKind::Array) return hasDynamic(types[ty].inner, fuel - 1);
+    if (types[ty].kind != TyKind::Class) return false;
+    const ClassLayout* c = L.cls(types[ty].cls);
+    if (!c) return true;
+    if (c->dynamic) return true;
+    for (u32 k = 0; k < c->membersN; k++)
+      if (hasDynamic(L.member(*c, k), fuel - 1)) return true;
+    return false;
+  }
+  // activeCells in Machine.lean (S53): member path[n] of the union at the first `n` steps of `l` active, its scalars
+  // zero, as constant evaluation reads those no write reaches.
+  void activeZero(const Loc& l, u32 n) {
+    TypeId root = allocs[l.alloc].ty;
+    u32 ti = cellIndex(root, l.path, n);
+    u32 from = allocs[l.alloc].cellFrom;
+    if (cells[from + ti].init && cells[from + ti].v.i == l.path[n]) return;
+    cells[from + ti] = Cell{true, intVal(l.path[n])};
+    u32 count = L.cellCount(types, typeAt(root, l.path, n));
+    for (u32 j = 1; j < count; j++) cells[from + ti + j] = Cell{false, Val()};
+    Vec<Cell> z;
+    zeroCells(typeAt(root, l.path, n + 1), z);
+    u32 mi = cellIndex(root, l.path, n + 1);
+    for (u32 j = 0; j < z.n; j++) cells[from + mi + j] = z[j];
+    free(z.p);
+  }
+  // valOfC in Machine.lean (S53): a constant value as the machine's value; a pointer into the allocation of its root, an
+  // outside object (outsideVar) or a string literal object (constStr); a type_info object is not in the snapshot.
+  bool valOfC(const ConstScalar& c, Val& out, u32 fuel) {
+    if (c.k == ConstScalar::K::Int) {
+      out = intVal(c.v);
+      return true;
+    }
+    if (c.k == ConstScalar::K::MemPtr) {
+      if (c.mpNull) {
+        out = memPtrVal(Ptr());
+        return true;
+      }
+      memptr::MemPtrV m;
+      m.cls = c.mpCls;
+      m.upN = c.upN;
+      m.downN = c.downN;
+      m.memberN = c.memberN;
+      for (u32 i = 0; i < m.n() && i < kMaxPath; i++) m.steps[i] = c.mpSteps[i];
+      out = memPtrVal(ofMemPtr(m));
+      return true;
+    }
+    Ptr p;
+    if (c.null) {
+      out = ptrVal(p);
+      return true;
+    }
+    u32 a = 0;
+    if (c.root == ConstScalar::Root::Obj) {
+      if (!outsideVarF(c.obj, c.isStatic, a, fuel)) return false;
+    } else if (c.root == ConstScalar::Root::Str) {
+      a = constStr(c.strE, true);
+    } else {
+      return notConst(NotConst::NotYet, "a pointer value of an object whose lifetime did not begin within the evaluation that points to a type_info object, which the program's snapshot does not have (Program.typeInfos)");
+    }
+    p.alloc = a;
+    p.pathN = c.pathN;
+    for (u32 i = 0; i < c.pathN; i++) p.path[i] = c.path[i];
+    if (c.single) {
+      p.kind = PK::Whole;
+      p.past = c.idx == 1;
+    } else {
+      p.kind = PK::Elem;
+      p.idx = c.idx;
+      p.bound = c.bound;
+    }
+    out = ptrVal(p);
     return true;
   }
   // In the constant mode (S52, [expr.const.core]/9; outsideVar in Machine.lean): the object of a variable, or of a
   // temporary a reference extends, whose lifetime did not begin within the evaluation, "a specific instance of that
   // object ... whose lifetime and that of all subobjects ... includes the entire constant evaluation": an allocation
-  // made the first time the evaluation names it, with the values constant evaluation has if it is usable in constant
-  // expressions (the scalars no write reaches zero), none otherwise, its reads and modifications then not constant
-  // (constRead, writeAt). Objects of class type and values of pointer type are not in the reference yet (slice 2).
-  bool outsideVar(Obj id, u32& a) {
+  // made the first time the evaluation names it (with static storage duration if `isStatic`, for the boundary), with
+  // the values constant evaluation has if it is usable in constant expressions (the scalars no write reaches zero),
+  // none otherwise, its reads and modifications then not constant (constRead, writeAt). S53: of class type too, each
+  // write after the unions on its way are made to have the member it goes through active (activeZero), with values of
+  // pointer and pointer to member type (valOfC; the objects they point into made outside objects in turn, each
+  // registered before its values are converted); an object of a dynamic class is not in the reference yet (slice 3).
+  bool outsideVarF(Obj id, bool isStatic, u32& a, u32 fuel) {
     for (u32 i = 0; i < outside.n; i++)
       if (outside[i].o == id) { a = outside[i].alloc; return true; }
+    if (fuel == 0) return notConst(NotConst::NotYet, "a chain of pointer values of objects whose lifetime did not begin within the evaluation too long for the constant mode");
     TypeId ty = 0;
     bool usable = false, ok = true;
     const char* why = "";
@@ -3183,21 +3359,76 @@ struct Machine {
     bool good = true;
     if (!cq->outside(id, ty, usable, vals, paths, ok, why))
       good = notConst(NotConst::NotYet, "an object whose lifetime did not begin within the evaluation, of a type the subset's constant evaluation does not know");
-    else if (hasClass(ty))
-      good = notConst(NotConst::NotYet, "an object of class type whose lifetime did not begin within the evaluation (slice 2 of the constant evaluation of calls, CLAUDE.md \"Next\")");
+    else if (hasDynamic(ty))
+      good = notConst(NotConst::NotYet, "an object of a polymorphic class or of a class with a virtual base class whose lifetime did not begin within the evaluation (slice 3 of the constant evaluation of calls, CLAUDE.md \"Next\")");
     else if (usable && !ok)
       good = notConst(NotConst::NotYet, why);
     if (good) {
       a = allocRaw(ty, usable);
-      for (u32 i = 0; usable && i < vals.n; i++) {
-        u32 idx = cellIndex(ty, paths.p + vals[i].pathFrom, vals[i].pathN);
-        cells[allocs[a].cellFrom + idx] = Cell{true, intVal(vals[i].v)};
+      outside.push(Outside{id, a, usable, isStatic});
+      for (u32 i = 0; good && usable && i < vals.n; i++) {
+        Loc l{a, {}, vals[i].pathN};
+        for (u32 j = 0; j < vals[i].pathN; j++) l.path[j] = paths[vals[i].pathFrom + j];
+        Val v;
+        if (!valOfC(vals[i].c, v, fuel - 1)) {
+          good = false;
+          break;
+        }
+        for (u32 j = 0; j < l.pathN; j++)
+          if (unionAt(l, j)) activeZero(l, j);
+        u32 idx = cellIndex(ty, l.path, l.pathN);
+        cells[allocs[a].cellFrom + idx] = Cell{true, v};
       }
-      outside.push(Outside{id, a, usable});
     }
     free(vals.p);
     free(paths.p);
     return good;
+  }
+  bool outsideVar(Obj id, bool isStatic, u32& a) { return outsideVarF(id, isStatic, a, 1000); }
+  // resultPtr in Const.lean (S53): at the boundary, the machine's pointer value as a constant value: the null pointer
+  // value; into an outside object as its root (static as named), path, element and bound; into a string literal object
+  // of the evaluation as its root; into an object created within the evaluation, TempResult for a temporary, not in the
+  // reference yet for a temporary a reference extends, LocalResult otherwise.
+  void resultPtr(const Ptr& p, ConstResult& out) const {
+    out.c.k = ConstScalar::K::Ptr;
+    if (p.kind == PK::Null) {
+      out.ok = true;
+      out.c.null = true;
+      return;
+    }
+    out.c.null = false;
+    out.c.pathN = p.pathN;
+    for (u32 i = 0; i < p.pathN; i++) out.c.path[i] = p.path[i];
+    out.c.single = p.kind == PK::Whole;
+    out.c.idx = p.kind == PK::Whole ? (p.past ? 1 : 0) : p.idx;
+    out.c.bound = p.kind == PK::Whole ? 1 : p.bound;
+    for (u32 i = 0; i < outside.n; i++)
+      if (outside[i].alloc == p.alloc) {
+        out.ok = true;
+        out.c.root = ConstScalar::Root::Obj;
+        out.c.obj = outside[i].o;
+        out.c.isStatic = outside[i].isStatic;
+        return;
+      }
+    for (u32 i = 0; i < cstrs.n; i++)
+      if (cstrs[i].alloc == p.alloc) {
+        out.ok = true;
+        out.c.root = ConstScalar::Root::Str;
+        out.c.strE = cstrs[i].e;
+        return;
+      }
+    for (u32 i = 0; i < ctemps.n; i++)
+      if (ctemps[i] == p.alloc) {
+        out.why = NotConst::TempResult;
+        return;
+      }
+    for (u32 i = 0; i < cextends.n; i++)
+      if (cextends[i] == p.alloc) {
+        out.why = NotConst::NotYet;
+        snprintf(out.msg, sizeof out.msg, "%s", "a result pointing into a temporary a reference extends within the evaluation (CLAUDE.md \"Next\")");
+        return;
+      }
+    out.why = NotConst::LocalResult;
   }
 
   // Function call, [expr.call]: the body runs with the parameters, already initialized.
@@ -3792,11 +4023,30 @@ void constEvalCall(const Target& t, const Program& prog, Types& types, const Con
     return;
   }
   // resultVal in Const.lean: an integer, bool, enumeration or floating-point value (VK::Int, its value or encoding, as
-  // constEval gives them); a pointer, a pointer to member, an object of class type are not in the reference yet
+  // constEval gives them); S53: a pointer value by resultPtr, a pointer to member value as it is; an object of class type
+  // is not in the reference yet (slice 3)
   switch (v.kind) {
-    case VK::Int: out.ok = true; out.v = v.i; return;
-    case VK::Ptr: notYet("%s", "a result of pointer type (slice 2 of the constant evaluation of calls, CLAUDE.md \"Next\")"); return;
-    case VK::MemPtr: notYet("%s", "a result of pointer to member type (slice 2 of the constant evaluation of calls, CLAUDE.md \"Next\")"); return;
+    case VK::Int:
+      out.ok = true;
+      out.v = v.i;
+      out.c.k = ConstScalar::K::Int;
+      out.c.v = v.i;
+      return;
+    case VK::Ptr: m.resultPtr(v.p, out); return;
+    case VK::MemPtr: {
+      out.ok = true;
+      out.c.k = ConstScalar::K::MemPtr;
+      memptr::MemPtrV mp;
+      out.c.mpNull = !Machine::memPtrOf(v.p, mp);
+      if (!out.c.mpNull) {
+        out.c.mpCls = mp.cls;
+        out.c.upN = mp.upN;
+        out.c.downN = mp.downN;
+        out.c.memberN = mp.memberN;
+        for (u32 i = 0; i < mp.n() && i < kMaxPath; i++) out.c.mpSteps[i] = mp.steps[i];
+      }
+      return;
+    }
     case VK::Obj: notYet("%s", "a result of class type (slice 3 of the constant evaluation of calls, CLAUDE.md \"Next\")"); return;
     default: notYet("%s", "a result that is not a value"); return;
   }

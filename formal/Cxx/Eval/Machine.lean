@@ -113,6 +113,29 @@ structure ConstMode where
   notUsable : Lookup.VarId → Bool
   depth : Nat
   steps : Nat
+  /-- Whether the destructor of a class is not trivial ([class.dtor]/8): the snapshot has no plans of destruction, which
+  semantic analysis decides at the end (`Program.dtors`), so the constant mode stops where it would destroy an object of
+  such a class created within the evaluation (S53; slice 3 of CLAUDE.md "Next"). -/
+  nontrivialDtor : Lookup.ClassId → Bool := fun _ => false
+
+/-- In the constant mode (S52, S53): an object whose lifetime did not begin within the evaluation, the evaluation's
+allocation for it, whether it is usable in constant expressions, and whether it has static storage duration (for the
+boundary, `CRoot.obj`). -/
+structure OutsideObj where
+  obj : Obj
+  alloc : Nat
+  usable : Bool
+  static : Bool
+
+/-- In the constant mode (S53): a string literal object of the evaluation ([lex.string]/9), its allocation, element type
+and code units, and whether a pointer value from outside the evaluation designates it (`CRoot.str`, whose evaluation of
+the string-literal constant evaluation does not record: MODEL.md 9.2 [I]), or an evaluation of a string-literal within
+the evaluation created it, one object per evaluation (`outside` false). -/
+structure ConstStr where
+  alloc : Nat
+  basic : Basic
+  units : List Nat
+  outside : Bool
 
 structure State where
   allocs : Array Alloc := #[]
@@ -189,7 +212,13 @@ structure State where
   temporaries references extend), each an allocation made the first time ([expr.const.core]/9: "a specific instance of
   that object ... whose lifetime ... includes the entire constant evaluation"), and whether it is usable in constant
   expressions, its values then those `Consts.vals` has (S52). -/
-  outside : List (Obj × Nat × Bool) := []
+  outside : List OutsideObj := []
+  /-- In the constant mode: the string literal objects of the evaluation (S53, `ConstStr`). -/
+  cstrs : List ConstStr := []
+  /-- In the constant mode: the allocations of the temporaries the temporary materialization conversion created within
+  the evaluation (`TExpr.temp`), and of those a reference extends (`TExpr.extend`), for the boundary (S53). -/
+  ctemps : List Nat := []
+  cextends : List Nat := []
 
 /-- The machine's monad. A stop keeps the state reached, so the output written before it
 survives ([intro.abstract]/8: the observable behavior up to that point). -/
@@ -227,7 +256,7 @@ def inConst : M Bool := do pure (← get).cmode.isSome
 /-- In the constant mode, whether the allocation is that of an object whose lifetime did not begin within the
 evaluation, and if so whether it is usable in constant expressions (S52). -/
 def outsideOf (a : Nat) : M (Option (Obj × Bool)) := do
-  pure (((← get).outside.find? (·.2.1 == a)).map fun (o, _, u) => (o, u))
+  pure (((← get).outside.find? (·.alloc == a)).map fun x => (x.obj, x.usable))
 
 /-- [expr.const.core]/2 (S52): "an lvalue-to-rvalue conversion unless it is applied to ... a non-volatile glvalue that
 refers to an object that is usable in constant expressions, or a non-volatile glvalue of literal type that refers to a
@@ -298,11 +327,11 @@ def _root_.Cxx.Ty.hasClass : Ty → Bool
   | .array _ e _ => e.hasClass
   | _ => false
 
-def alloc (ty : Ty) (cells : Array (Option Val)) : M Nat := do
-  -- in the constant mode an object of class type created within the evaluation is not in the reference yet (S52)
-  if ty.hasClass && (← inConst) then
-    notConst (.notYet "an object of class type created within the evaluation (slices 2 and 3 of the constant evaluation of calls, CLAUDE.md \"Next\")")
-  allocRaw ty cells
+/-- A new object. In the constant mode an object of class type created within the evaluation is an allocation as any other
+(S53; before, its creation stopped here, S52): what its initialization and destruction invoke is checked where the machine
+meets it, a constructor (`ctorInto`, `inheritInto`, `inheritedInto`), the record of a dynamic type (`.setDynamic`), a
+destructor that is not trivial (`destroyAll`), each not in the reference yet (slice 3 of CLAUDE.md "Next"). -/
+def alloc (ty : Ty) (cells : Array (Option Val)) : M Nat := allocRaw ty cells
 
 /-- A new object holding a value. -/
 def allocVal (ty : Ty) (v : Val) : M Nat := do
@@ -1118,6 +1147,39 @@ def ptrOrder (L : Layouts) (root : Ty) (p q : Ptr) : Option Bool :=
   | .whole _ pa x, .whole _ pb y => if pa == pb then some (!x && y) else general
   | _, _ => general
 
+/-- The index of the element a pointer into a string literal object points to or past (`Ptr.elem` of the array, or the
+object itself for `whole`). -/
+def ptrIndex : Ptr → Nat
+  | .elem _ _ i _ => i
+  | .whole _ _ past => if past then 1 else 0
+  | .null => 0
+
+/-- Whether a string literal object holding the code units `xs` at some offset and the code units `ys` at another could be
+one object in which the element `i` of the first and the element `j` of the second are at one offset ([lex.string]/9:
+"string literal objects are potentially non-unique", [intro.object]/9; S53): the two sequences agree wherever they overlap
+when the first is placed `j - i` units before the second, or after it. -/
+def couldOverlap (xs ys : List Nat) (i j : Nat) : Bool :=
+  -- the offset of the second's first unit in the first's coordinates: d = i - j
+  (List.range xs.length).all fun k =>
+    let m := Int.ofNat k - (Int.ofNat i - Int.ofNat j)
+    if 0 ≤ m && m < Int.ofNat ys.length then xs[k]? == ys[m.toNat]? else true
+
+/-- [expr.const.core]/2: "an equality operator comparing pointers to potentially non-unique objects, if the pointer values
+of the two operands are associated with different evaluations ([basic.compound]/4) and ... they can both point to the same
+offset within the same potentially non-unique object" (S53), for pointers to or past the elements `i` and `j` of two string
+literal objects of the constant mode (`ConstStr`), each an evaluation of its own: the evaluation is not a core constant
+expression where `couldOverlap` holds; otherwise the comparison is that of two objects. [I] (MODEL.md 9.2) One that a
+constant value from outside the evaluation designates (`ConstStr.outside`): which evaluation of a string-literal gave it is
+not recorded, so a comparison with another such object whose result depends on it is not in the reference yet. -/
+def nonUnique (x y : ConstStr) (i j : Nat) : M Unit := do
+  -- [intro.object]/9: two potentially non-unique objects may have the same address whatever their types
+  if x.basic != y.basic then
+    notConst (.notYet "an equality comparison of pointers into string literal objects of different element types, which may have the same address ([intro.object]/9)")
+  if couldOverlap x.units y.units i j then
+    if x.outside || y.outside then
+      notConst (.notYet "an equality comparison of pointers into string literal objects whose values come from outside the evaluation, which constant evaluation does not know to be associated with one evaluation of a string-literal ([basic.compound]/4)")
+    else notConst .nonUnique
+
 /-- Pointer comparison, [expr.eq]/4 and [expr.rel]/4, /5. -/
 def ptrCmp (t : Target) (op : CmpOp) (p q : Ptr) : M Bool := do
   let pastEnd : Ptr → Bool
@@ -1133,10 +1195,23 @@ def ptrCmp (t : Target) (op : CmpOp) (p q : Ptr) : M Bool := do
           -- [expr.eq]/4: pointers that represent the same address compare equal
           let root := (← getAlloc a).ty
           pure (ptrOffset t L root p == ptrOffset t L root q)
-        else if pastEnd p || pastEnd q then
-          -- one past the end of one object against another object is unspecified
-          stop (.unspecified "comparison of a past-the-end pointer with a pointer to another object [expr.eq]/4")
-        else pure false
+        else do
+          -- [expr.const.core]/2 in the constant mode (S53): two string literal objects of the evaluation
+          let cs := (← get).cstrs
+          match cs.find? (·.alloc == a), cs.find? (·.alloc == b) with
+          | some x, some y => if op == .eq || op == .ne then nonUnique x y (ptrIndex p) (ptrIndex q)
+          | _, _ => pure ()
+          -- [expr.eq]/4.1: one pointer represents the address of a complete object, the other the address past the
+          -- end of another complete object (an object that is not an array element counts as an array of one): the
+          -- result is unspecified (S53: before, any past-the-end pointer against a pointer into another object, which
+          -- [expr.eq]/4.3 makes unequal unless it represents the address of that complete object)
+          let ra := (← getAlloc a).ty
+          let rb := (← getAlloc b).ty
+          let x := ptrOffset t L ra p
+          let y := ptrOffset t L rb q
+          if (x == 0 && pastEnd q && y == (L.sizeAlign t rb).1) || (y == 0 && pastEnd p && x == (L.sizeAlign t ra).1) then
+            stop (.unspecified "comparison of a pointer past the end of a complete object with the address of another complete object [expr.eq]/4")
+          else pure false
       | _, _ => pure false
   let s ← same
   if op == .eq || op == .ne then pure (if op == .eq then s else !s)
@@ -1305,12 +1380,25 @@ def knownDone (l : Loc) (ty : Ty) (complete : Bool) : M Unit :=
 
 /-- For each parameter of `f`, whether it is destroyed at the end of the full-expression containing the call
 ([expr.call]/7), as the sequencing step decided it. In the constant mode the program's snapshot is not sequenced yet: its
-parameters, of scalar types there (`constInvoke`), end when the function exits, as `Sequencing.paramAtEnd` decides for a
-type that is not a class under either choice (S52). -/
+parameters end when the function exits, as `Sequencing.paramAtEnd` decides under either choice for a type that is not a
+class (S52), pointers and references among them (S53); of a class type, as it decides under `ParamEnd.atExit` (S53: the
+constant mode creates only objects of classes whose destructor is trivial, `destroyAll`, so when such a parameter's
+lifetime ends is not observable within the evaluation, a pointer to it at the boundary not constexpr-referenceable either
+way, [expr.const.init]/2). -/
 def paramEnds (f : TFun) : M (List Bool) := do
   if f.paramsAtEnd.length == f.params.length then pure f.paramsAtEnd
   else if ← inConst then pure (f.params.map fun _ => false)
   else stop (.internal "when the parameters are destroyed, semantic analysis did not decide")
+
+/-- The message of the constant mode's stop at the invocation of a constructor (S53). -/
+def ctorSlice : String :=
+  "an invocation of a constructor that is not trivial, or of an inherited constructor (slice 3 of the constant evaluation of calls, CLAUDE.md \"Next\")"
+
+/-- The class an object of the type is, or whose elements are: that whose destructor its destruction invokes. -/
+def destroyedClasses : Ty → List Lookup.ClassId
+  | .classT c => [c]
+  | .array _ e _ => destroyedClasses e
+  | _ => []
 
 /-- Whether an object of the type is a pointer, a reference or a pointer to member. -/
 def indirect : Ty → Bool
@@ -1319,8 +1407,8 @@ def indirect : Ty → Bool
 
 /-- In the constant mode (S52), [expr.const.core]/2 for the invocation of the function `f` that is not a member function
 or is a static one: "an invocation of a non-constexpr function" and "an invocation of an undefined constexpr function"
-by `Env.callWhy`, as semantic analysis says them at the point; the implementation's library, and parameters and results
-the constant mode does not convert yet, not in the reference yet. -/
+by `Env.callWhy`, as semantic analysis says them at the point; the implementation's library, and results of class type
+(slice 3), not in the reference yet. -/
 def constInvoke (c : Ctx) (f : Lookup.FunId) : M Unit := do
   if let some cm := (← get).cmode then
     match cm.callWhy f false with
@@ -1329,10 +1417,10 @@ def constInvoke (c : Ctx) (f : Lookup.FunId) : M Unit := do
     | r => notConst r
     match c.prog.def? f with
     | some d =>
-      if d.params.any (indirect ·.2) then
-        notConst (.notYet "a parameter of pointer or reference type (slice 2 of the constant evaluation of calls, CLAUDE.md \"Next\")")
-      if indirect d.ret then
-        notConst (.notYet "a result of pointer or reference type (slice 2 of the constant evaluation of calls, CLAUDE.md \"Next\")")
+      -- S53: parameters and results of pointer, reference and pointer to member type are passed and returned as the
+      -- machine passes them (a reference parameter binds an outside object, an object created within the evaluation or
+      -- the temporary its argument materializes, [dcl.init.ref]/5, destroyed at the end of the full-expression containing
+      -- the call, [class.temporary]/6); parameters of class type are objects created within the evaluation (`alloc`)
       if d.ret.hasClass then
         notConst (.notYet "a result of class type (slice 3 of the constant evaluation of calls, CLAUDE.md \"Next\")")
     | none => notConst (.notYet "an invocation of a constexpr function without its definition in the program's snapshot")
@@ -1348,18 +1436,90 @@ def constThrow : M Unit := do
       notConst (.notYet "a throw-expression within a try block of the evaluation (slice 4 of the constant evaluation of calls, CLAUDE.md \"Next\")")
     else notConst .exception
 
+/-- Whether an object of the type is or has a subobject of a dynamic class, a polymorphic class or a class with a virtual
+base class, whose cells hold records of the dynamic type (`ClassLayout.dynamic`). -/
+def hasDynamic (L : Layouts) : Nat → Ty → Bool
+  | 0, _ => true
+  | fuel + 1, .array _ e _ => hasDynamic L fuel e
+  | fuel + 1, .classT c => match L.cls? c with
+    | some cl => cl.dynamic || cl.members.any (hasDynamic L fuel)
+    | none => true
+  | _ + 1, _ => false
+
+/-- The cells of an object of type `ty` with member `k` of the union at `pre` its active member, as `setActive` makes
+it, the member's scalars zero, as constant evaluation reads those no write reaches (`constCell`, S53). -/
+def activeCells (L : Layouts) (ty : Ty) (cells : Array (Option Val)) (pre : List Nat) (k : Nat) : Array (Option Val) :=
+  let ti := L.cellIndex ty pre
+  match cells[ti]? with
+  | some (some (.int v)) => if v == Int.ofNat k then cells else switch ti
+  | _ => switch ti
+where
+  switch (ti : Nat) : Array (Option Val) :=
+    let n := L.cellCount (L.typeAt ty pre)
+    let cs := (List.range n).foldl (fun cs j => if j == 0 then cs.set! ti (some (.int (Int.ofNat k))) else cs.set! (ti + j) none) cells
+    let mi := L.cellIndex ty (pre ++ [k])
+    (zeroListS L 1000 false (L.typeAt ty (pre ++ [k]))).zipIdx.foldl (fun cs (x, j) => cs.set! (mi + j) x) cs
+
+/-- The cells of an outside object of type `ty` with the values of its scalars by their paths, the oldest write first
+(S53): each write after the unions on its way are made to have the member it goes through active (`activeCells`), so the
+active member of each union is the one of the last write below it, as `constCell` reads it. -/
+def outsideCells (L : Layouts) (ty : Ty) (vals : List (List Nat × Val)) : Array (Option Val) :=
+  vals.foldl (fun cells (p, v) =>
+    let cells := (unionSteps L ty [] p).foldl (fun cs (pre, k) => activeCells L ty cs pre k) cells
+    cells.set! (L.cellIndex ty p) (some v)) (zeroCells L ty)
+
+/-- In the constant mode (S53): the allocation of a string literal object a constant value designates (`CRoot.str`), a
+new one for each conversion: constant evaluation does not record which evaluation of a string-literal gave the value
+(MODEL.md 9.2 [I]); or of one an evaluation of a string-literal within the evaluation creates (`outside` false), a new one
+for each evaluation ([lex.string]/9: whether two evaluations give one object is unspecified, [expr.const.core]/2's
+bullet on potentially non-unique objects). -/
+def constStr (t : Target) (b : Basic) (units : List Nat) (outside : Bool) : M Nat := do
+  let a ← allocRaw (.array true (.basic b) units.length) (units.map fun u => some (Val.int (convertInt t b (Int.ofNat u)))).toArray
+  let al ← getAlloc a
+  modify fun s => { s with allocs := s.allocs.set! a { al with const := true },
+                           cstrs := { alloc := a, basic := b, units := units, outside := outside } :: s.cstrs }
+  pure a
+
+/-- The machine's pointer into allocation `a` for `CPtr.elem` at `path` (S53): to or past the element `i` of the array of
+`n` elements there, or (`single`) to or past the object there, which is not an array element. -/
+def Ptr.ofC (a : Nat) (path : List Nat) (i n : Nat) (single : Bool) : Ptr :=
+  if single then .whole a path (i == 1) else .elem a path i n
+
+/-- A constant value as the machine's value (S53), the inverse of the boundary's conversion (`Eval.resultVal`): an
+integer, a pointer to member, the null pointer value as they are; a pointer to or past an element of an array object
+or an object (`CPtr.elem`, `single`) as the machine's pointer into the allocation of its root: an object whose lifetime
+did not begin within the evaluation by `obj` (`outsideVar`: one allocation per evaluation, so `&a == &a`), a string
+literal object by `constStr`; the `type_info` object of a type is not in the program's snapshot (`Program.typeInfos` is
+decided at the end), not in the reference yet. -/
+def valOfC (t : Target) (obj : Obj → Bool → M Nat) : CVal → M Val
+  | .int x => pure (.int x)
+  | .memPtr m => pure (.memPtr m)
+  | .ptr .null => pure (.ptr .null)
+  | .ptr (.elem loc i n single) => do
+    let a ← match loc.root with
+      | .obj o g => obj o g
+      | .str b us => constStr t b us true
+      | .typeInfo _ => notConst (.notYet "a pointer value of an object whose lifetime did not begin within the evaluation that points to a type_info object, which the program's snapshot does not have (Program.typeInfos)")
+      | .temp .. => stop (.internal "a constant value pointing into a temporary created within another evaluation")
+    pure (.ptr (Ptr.ofC a loc.path i n single))
+
 /-- In the constant mode (S52, [expr.const.core]/9): the object of a variable, or of a temporary a reference extends,
 whose lifetime did not begin within the evaluation, "a specific instance of that object ... whose lifetime and that of all
-subobjects ... includes the entire constant evaluation": an allocation made the first time the evaluation names it, with
-the values `Consts.vals` has if it is usable in constant expressions (the scalars no write reaches zero), none
-otherwise, its reads and modifications then not constant (`checkConstRead`, `writeAt`). Objects of class type and values
-of pointer type are not in the reference yet (slice 2). -/
-def outsideVar (id : Obj) : M Loc := do
+subobjects ... includes the entire constant evaluation": an allocation made the first time the evaluation names it (with
+static storage duration if `g` says so, for the boundary), with the values `Consts.vals` has if it is usable in constant
+expressions (the scalars no write reaches zero), none otherwise, its reads and modifications then not constant
+(`checkConstRead`, `writeAt`). S53: of class type too, its values by the paths of its scalars (`outsideCells`: members, base
+class subobjects, array elements, a union's active member, as `constCell` reads them), and with values of pointer and
+pointer to member type (`valOfC`; the objects they point into made outside objects in turn, each registered before its
+values are converted, so a value pointing into its own object finds it); an object of a dynamic class, whose records of
+the dynamic type the snapshot does not give, is not in the reference yet (slice 3). -/
+def outsideVarF (fuel : Nat) (id : Obj) (g : Bool) : M Loc := do
   let s ← get
   let some cm := s.cmode | stop (.internal "an object outside the constant evaluation")
-  match s.outside.find? (·.1 == id) with
-  | some (_, a, _) => pure { alloc := a, path := [] }
-  | none =>
+  match s.outside.find? (·.obj == id), fuel with
+  | some x, _ => pure { alloc := x.alloc, path := [] }
+  | none, 0 => notConst (.notYet "a chain of pointer values of objects whose lifetime did not begin within the evaluation too long for the constant mode")
+  | none, fuel + 1 =>
     let usable := match id with
       | .var v => !cm.notUsable v
       | o => (cm.consts.vals.lookup o).isSome && !cm.consts.unusable.contains o
@@ -1367,17 +1527,21 @@ def outsideVar (id : Obj) : M Loc := do
     let ty ← match ((cm.consts.vals.lookup id).map (·.1)).orElse fun _ => cm.consts.types.lookup id with
       | some t => pure t
       | none => notConst (.notYet "an object whose lifetime did not begin within the evaluation, of a type the subset's constant evaluation does not know")
-    if ty.hasClass then
-      notConst (.notYet "an object of class type whose lifetime did not begin within the evaluation (slice 2 of the constant evaluation of calls, CLAUDE.md \"Next\")")
-    let cells ← if !usable then pure (noCells L ty) else
+    if hasDynamic L 1000 ty then
+      notConst (.notYet "an object of a polymorphic class or of a class with a virtual base class whose lifetime did not begin within the evaluation (slice 3 of the constant evaluation of calls, CLAUDE.md \"Next\")")
+    let a ← allocRaw ty (noCells L ty)
+    modify fun s => { s with outside := { obj := id, alloc := a, usable := usable, static := g } :: s.outside }
+    if usable then
       match cm.consts.vals.lookup id with
-      | some (_, vals) => vals.reverse.foldlM (fun (cells : Array (Option Val)) (p, v) => match v with
-          | .int x => pure (cells.set! (L.cellIndex ty p) (some (.int x)))
-          | _ => notConst (.notYet "a pointer or pointer to member value of an object whose lifetime did not begin within the evaluation (slice 2 of the constant evaluation of calls, CLAUDE.md \"Next\")")) (zeroCells L ty)
+      | some (_, vals) =>
+        let vs ← vals.reverse.mapM fun (p, v) => do pure (p, ← valOfC s.target (fun o g => do pure (← outsideVarF fuel o g).alloc) v)
+        let al ← getAlloc a
+        modify fun s => { s with allocs := s.allocs.set! a { al with cells := outsideCells L ty vs } }
       | none => notConst (.notYet "the value of a variable usable in constant expressions that the subset's constant evaluation does not represent")
-    let a ← allocRaw ty cells
-    modify fun s => { s with outside := (id, a, usable) :: s.outside }
     pure { alloc := a, path := [] }
+
+/-- `outsideVarF` with fuel for the chains of pointer values through outside objects (S53). -/
+def outsideVar (id : Obj) (g : Bool) : M Loc := outsideVarF 1000 id g
 
 mutual
 
@@ -1406,13 +1570,18 @@ def fullExprD {α : Type} (fuel : Nat) (c : Ctx) (m : M α) : M α :=
       if unwinds c.depth e then destroyAll fuel c made
       throw e
 
-/-- Destroy the objects of the allocations, in order, and end their lifetimes. -/
+/-- Destroy the objects of the allocations, in order, and end their lifetimes. In the constant mode (S53), an object
+created within the evaluation whose destruction invokes a destructor that is not trivial ([class.dtor]/8, /13;
+`ConstMode.nontrivialDtor`) is not in the reference yet (slice 3): the snapshot has no plans of destruction. -/
 def destroyAll (fuel : Nat) (c : Ctx) (allocs : List Nat) : M Unit :=
   match fuel with
   | 0 => stop (.limit "evaluation nested too deeply")
   | fuel + 1 => do
     for a in allocs do
       let al ← getAlloc a
+      if let some cm := (← get).cmode then
+        if al.live && (destroyedClasses al.ty).any cm.nontrivialDtor then
+          notConst (.notYet "the destruction of an object created within the evaluation whose destructor is not trivial (slice 3 of the constant evaluation of calls, CLAUDE.md \"Next\")")
       if al.live && needsDtor c.prog al.ty then destroyObj fuel c { alloc := a, path := [] } al.ty
     kill allocs
 
@@ -1675,7 +1844,7 @@ def evalL (fuel : Nat) (c : Ctx) (e : TExpr) : M Loc :=
       if global then
         match (← get).globals.lookup id with
         | some a => pure { alloc := a, path := [] }
-        | none => if ← inConst then outsideVar id else stop (.internal "unknown global")
+        | none => if ← inConst then outsideVar id true else stop (.internal "unknown global")
       else
         match c.frame.locals.lookup id with
         | some a => pure { alloc := a, path := [] }
@@ -1683,10 +1852,13 @@ def evalL (fuel : Nat) (c : Ctx) (e : TExpr) : M Loc :=
         -- otherwise only a reference whose declaration has not run yet: named in the initializer of the
         -- temporary it binds, which runs first ([class.temporary]/6), before its own lifetime begins
         -- ([basic.life]/3, /5; MODEL.md 9.1)
-        | none => if ← inConst then outsideVar id else ub "[basic.life]/3, /5" "a reference used before its initialization is complete"
+        | none => if ← inConst then outsideVar id false else ub "[basic.life]/3, /5" "a reference used before its initialization is complete"
     -- [expr.typeid]/1, /5 to /7: the object semantic analysis decided for the type
     | .typeInfo t => typeInfoLoc c.prog t
     | .strLit b units => do
+      -- [lex.string]/9: in the constant mode, each evaluation of the string-literal its own object (S53, `constStr`):
+      -- whether two evaluations give one is what [expr.const.core]/2's bullet on potentially non-unique objects is about
+      if ← inConst then return { alloc := ← constStr c.target b units false, path := [] }
       -- [lex.string]/9: a string literal object has static storage duration; whether equal
       -- literals share an object is unspecified. Policy: they do.
       match (← get).strings.find? (fun (b', u, _) => b' == b && u == units) with
@@ -1713,7 +1885,7 @@ def evalL (fuel : Nat) (c : Ctx) (e : TExpr) : M Loc :=
         throw x
       -- [class.temporary]/11: temporaries are destroyed in the reverse order of their
       -- initialization, so one is listed once its initialization is complete
-      modify fun s => { s with temps := a :: s.temps }
+      modify fun s => { s with temps := a :: s.temps, ctemps := if s.cmode.isSome then a :: s.ctemps else s.ctemps }
       pure { alloc := a, path := [] }
     | .extend tmp g ty e => do
       -- [class.temporary]/6: the temporary a reference extends, created here as `temp` (zero-initialized first with
@@ -1728,7 +1900,7 @@ def evalL (fuel : Nat) (c : Ctx) (e : TExpr) : M Loc :=
         throw x
       -- [dcl.type.cv]/4: a const object from the end of its initialization
       markConst c.prog (.temp tmp) a
-      modify fun s => { s with extended := a :: s.extended }
+      modify fun s => { s with extended := a :: s.extended, cextends := if s.cmode.isSome then a :: s.cextends else s.cextends }
       pure { alloc := a, path := [] }
     | .constObj e => do
       -- [dcl.type.cv]/4: a temporary that is a const object, from the end of its initialization
@@ -2155,7 +2327,12 @@ def evalInto (fuel : Nat) (c : Ctx) (e : TExpr) (loc : Loc) : M Unit :=
     | .call .. | .mcall .. => do
       let _ ← invoke fuel c e (some loc)
     -- a step of a constructor: the object's dynamic type is now its class, in this phase
-    | .setDynamic cls ph qs => qs.forM fun q => do setDyn (← subLoc loc q) (some (.dyn cls ph q loc.path))
+    | .setDynamic cls ph qs => do
+      -- in the constant mode, an object of a polymorphic class or of a class with a virtual base class created within
+      -- the evaluation (S53: not in the reference yet, slice 3)
+      if ← inConst then
+        notConst (.notYet "an object of a polymorphic class or of a class with a virtual base class created within the evaluation (slice 3 of the constant evaluation of calls, CLAUDE.md \"Next\")")
+      qs.forM fun q => do setDyn (← subLoc loc q) (some (.dyn cls ph q loc.path))
     | .ctor _ f args o => ctorInto fuel c f args o loc true
     -- [class.inhctor.init]/1: an initialization by an inherited constructor, a single call; as a base
     -- class subobject whose constructor's base class subobject is within a virtual base class subobject,
@@ -2188,7 +2365,9 @@ def ctorInto (fuel : Nat) (c : Ctx) (f : Lookup.FunId) (args : List TExpr) (o : 
     (finish : Bool := true) : M Unit :=
   match fuel with
   | 0 => stop (.limit "evaluation nested too deeply")
-  | fuel + 1 =>
+  | fuel + 1 => do
+    -- in the constant mode, the invocation of a constructor that is not trivial (S53: not in the reference yet, slice 3)
+    if ← inConst then notConst (.notYet ctorSlice)
     match c.prog.def? f with
     | none => stop (.internal "no definition of the constructor")
     | some f => do
@@ -2207,7 +2386,8 @@ def inheritInto (fuel : Nat) (c : Ctx) (f : Lookup.FunId) (args : List TExpr) (o
     (loc : Loc) : M Unit :=
   match fuel with
   | 0 => stop (.limit "evaluation nested too deeply")
-  | fuel + 1 =>
+  | fuel + 1 => do
+    if ← inConst then notConst (.notYet ctorSlice)
     match c.prog.def? f with
     | none => stop (.internal "no definition of the inherited constructor")
     | some fd => do
@@ -2225,7 +2405,8 @@ object (`complete`) or of a base class subobject. -/
 def inheritedInto (fuel : Nat) (c : Ctx) (f : Lookup.FunId) (loc : Loc) (complete : Bool) : M Unit :=
   match fuel with
   | 0 => stop (.limit "evaluation nested too deeply")
-  | fuel + 1 =>
+  | fuel + 1 => do
+    if ← inConst then notConst (.notYet ctorSlice)
     match c.inherited with
     | some (fd, ps) =>
       if fd.fn != f then stop (.internal "an inherited constructor outside its initialization")
