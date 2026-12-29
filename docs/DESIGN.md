@@ -677,9 +677,21 @@ constant-evaluated, constant and not.
     `TExpr.endActive` (new); considered: a `build` that does not zero-initialize, which every analysis of initializations
     would learn.
   - The termination pass destroys a constexpr reference's temporary with constant destruction after every other object with
-    static storage duration ([basic.start.term]/3). An object not usable in constant expressions with constant destruction is
-    still destroyed in /4's order: deciding its constant destruction at termination needs the constant mode's inputs at the
-    end of translation (`Consts`, `Env.callWhy`, `Env.notUsable`) carried in the program, for both tools (CLAUDE.md "Next").
+    static storage duration ([basic.start.term]/3). An object not usable in constant expressions with constant destruction was
+    still destroyed in /4's order until S58 (below).
+- **[D]** (S58) [basic.start.term]/3 for objects with static storage duration not usable in constant expressions (MODEL.md
+  9.1's and 9.2's S58 [D]s).
+  - The constant mode's inputs at the end of translation are tables of the program (`Program.consts`, `callWhys`,
+    `potential`, the limits; C++ `Program.end*`), answered by `ConstQuery.ofProgram` (C++ `ProgQuery`) at run time;
+    considered: a closure in the Lean `Program` and the C++ `Sema` kept alive through execution, rejected since a closure is
+    no data both tools keep alike and `Sema` owns the parser's state that `translate` ends.
+  - At the start of termination each constructed object with static storage duration outside `Program.constDestruction`
+    whose destruction is not trivial and invokes no function that is not constexpr gets [expr.const.defns]/3's hypothetical
+    destruction in the constant mode on a copy of its cells, its pointers into other objects with static storage duration
+    outside objects by their `Obj`s; a rule means no constant destruction, a stop stops the program. Defaulted non-trivial
+    destructors are constexpr ([class.dtor]/9), so their objects are candidates too.
+  - The order: those without constant destruction by /4, then those found not usable in constant expressions, then the
+    usable ones, each group in the reverse order of deemed construction ([I]: /3's "any other" cannot hold of two).
 - Angelic rules (implicit object creation, integer-to-pointer) use
   candidate-set narrowing.
 - Evaluation contexts form a stack ([expr.const.reflect]/5). Effects on the
@@ -1079,7 +1091,10 @@ Where the work actually stands, and what was deliberately done out of order:
   unspecified objects of references not usable, with constexpr-unknown dynamic types, no event, read or schema field new
   (S56, slice 3b), and unions without an active member and active members without scalars in constant objects, at the
   boundary and in folded initializations (`TExpr.endActive`), and the temporaries of constexpr references destroyed last at
-  termination, no event, read or schema field new (S57), and so is
+  termination, no event, read or schema field new (S57), and [basic.start.term]/3 for objects with static storage duration
+  not usable in constant expressions, their constant destruction decided at the start of termination by the hypothetical
+  destruction on a copy of their cells in the constant mode, which the program's tables of the end of translation feed, no
+  event, read or schema field new (S58), and so is
   overloading of functions, member functions,
   constructors and assignment operators (S3, S4); templates are not.
 - Step 1 is built for what the subset uses (S6):

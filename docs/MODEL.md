@@ -1764,6 +1764,21 @@ other object with static storage duration ([basic.start.term]/3; before, just af
 themselves in the reverse order of their construction (/3 leaves it open: their destructions have no effect beyond
 themselves).
 
+**[D]** (S58) The start of termination. After `main` returns and before any destruction ([basic.start.term]/1), the
+termination pass decides which of the other constructed objects with static storage duration have constant destruction
+(MODEL 9.2's S58 [D]): each one within its lifetime whose destruction is not trivial and invokes no function that is not
+constexpr (`termCandidates`: variables, static data members, block variables whose initialization completed, [stmt.dcl]/4,
+and the temporaries references extend to static storage duration, `State.staticTemps`; not `Program.constDestruction`'s,
+decided at translation) gets [expr.const.defns]/3's hypothetical destruction in the constant mode on a copy of its cells
+(`constEvalDestroyCells`: a fresh state from the query of the end of translation, `ConstQuery.ofProgram`; the copy an
+allocation created within the evaluation, its name designating it, `State.cresult`; its pointer values converted by
+`termTarget`), the run-time state unchanged. The pass then destroys the objects without constant destruction in /4's order,
+then those found to have it that are not usable in constant expressions, then the usable ones with `Program.constDestruction`'s
+(`termOrder`), each group in the reverse order of deemed construction, each by the machine's ordinary `destroyObj`; an
+object whose destruction is trivial is not among them, its lifetime ending after every destruction (`kill`) as before. A
+stop of the evaluation stops the program, not in the reference yet ("the constant destruction at termination of an object
+with static storage duration ...").
+
 ### 9.2 Constant evaluation
 
 **[D]** [expr.const.core]/2: `E` is a core constant expression unless its
@@ -2608,12 +2623,14 @@ classes without records of the dynamic type, class results, constant destruction
   duration is destroyed at termination after every other object with static storage duration ([basic.start.term]/3:
   `Program.constDestruction`, the machine's second pass; before S55 no such object existed: its constant destruction
   stopped), so another static object's destructor reads it within its lifetime (`constexpr-constant-destruction-termination.cpp`).
-  [I] (gap, CLAUDE.md "Next"; S57 closed its second half, below) Constant destruction is decided only for constexpr
-  variables and their temporaries: an object with static storage duration not usable in constant expressions whose class
-  has a constexpr destructor is destroyed in /4's order, its values at termination not known during translation (the
-  definition's E reads them then), observable only by another static object's destructor reading the object after its
-  destruction. Until S57 the temporary of a constexpr reference with static storage duration was destroyed just after its
-  reference even when it had constant destruction (the machine recorded no object of an extended temporary at termination).
+  [I] (lifted: S57 closed its second half, S58 its first, below) Until S58 constant destruction was decided only for
+  constexpr variables and their temporaries: an object with static storage duration not usable in constant expressions
+  whose class has a constexpr destructor was destroyed in /4's order, its values at termination not known during
+  translation (the definition's E reads them then), observable only by another static object's destructor reading the
+  object after its destruction. Until S57 the temporary of a constexpr reference with static storage duration was destroyed
+  just after its reference even when it had constant destruction (the machine recorded no object of an extended temporary at
+  termination). S58 also found that "a destruction that invokes none has no effect" was wrong for one that is not trivial:
+  it ends the object's lifetime and its records of the dynamic type.
 - Bugs of earlier steps found and fixed: none in the code before S55; the two [class.cdtor] catalogue probes of objects used
   in their own initializer or after their bases' destruction (`cdtor-own-initializer-constant`,
   `cdtor-after-destruction-constant`) and the four of `cdtor-before-construction-constant` now get the outcome their
@@ -2735,25 +2752,9 @@ of constexpr references at termination (DESIGN.md component 7; section 9.1's S57
   example: catalogue `constexpr-union-no-constituent-values`).
 - Step 4: the termination pass destroys the temporaries of constexpr references with constant destruction after every other
   object with static storage duration (section 9.1's S57 [D]), replacing S55's [I]'s second half.
-- [I] (step 5, not implemented: S55's [I]'s first half stands, CLAUDE.md "Next") When an object with static storage duration
-  not usable in constant expressions has constant destruction: [expr.const.defns]/3 defines the property of "an object a" by a
-  hypothetical expression E "whose only effect is to destroy a", its lifetime considered to start within E, and says nothing
-  of when it is decided; for a constexpr variable [dcl.constexpr]/6 asks it at the declaration, of the value the
-  initialization gives, which no later evaluation changes (the object is const and the subset has no mutable member), while
-  another object's values at termination are not known during translation, and a destructor run during termination may
-  change them. Read: decided once, at the start of termination ([basic.start.term]/1: "as part of a call to std::exit", the
-  destructions then ordered by /3 and /4), on each object's values then, the objects found to have it destroyed after every
-  other one in the reverse order of their deemed construction. Candidate Core issue: the draft does not say when the
-  property is evaluated, and an earlier destructor's write can make an object's constant destruction at its own destruction
-  differ from the one at the start. Clang 21 and GCC 16 apply /3 to neither such object (`R r; D d{5};` with `R::~R`
-  reading `d.v`, `D`'s user-provided constexpr destructor zeroing it: both binaries print 0, /4's order), so no program of
-  `tests/run` can show either reading. What the implementation needs ([D] planned): the program carries the constant mode's
-  inputs at the end of translation (`Consts`, `Env.callWhy`, `Env.notUsable` as tables both tools can keep; the C++
-  `ConstQuery` answered from them, Sema being gone at run time) and the classes whose destruction invokes a user-provided
-  constexpr destructor; the machine, at the start of termination, evaluates E for each constructed such object on a copy of
-  its cells in the constant mode (`constEvalDestroy`'s steps), its pointer values into objects with static storage duration
-  converted to outside objects by their `Obj`s (the run-time allocations of `State.globals` and `State.staticTemps`), any
-  other value a pointer no evaluation may follow.
+- [I] (step 5; S58 implements it, below, confirming the reading) When an object with static storage duration not usable in
+  constant expressions has constant destruction: decided once, at the start of termination, on each object's values then
+  (S58's [I] on timing, with its candidate Core issue).
 - Bugs of earlier steps found and fixed, in both tools: `union U { int v; E e; }; constexpr U u = {.e = {}};` made `v` active
   in constant evaluation, so `static_assert(u.v == 0)` (also of a temporary `U{.e = {}}`, since S48, and of a copy `constexpr
   U w = u;`) was accepted (since S40, S41's static_assert; Clang and GCC reject); `union U { int v; S s; }; constexpr U u =
@@ -2761,6 +2762,109 @@ of constexpr references at termination (DESIGN.md component 7; section 9.1's S57
   was constant-initialized, the copy reading zeros, and then undefined at run time's constant phase (since S48, `copyOf`).
   Every other outcome, message, layout and log is unchanged but the messages of `ill-constexpr-no-initializer.cpp` (the
   rule) and those of the programs lifted (section 14, S57).
+
+**[D]** (S58) [basic.start.term]/3 for objects with static storage duration not usable in constant expressions (DESIGN.md
+component 7; section 9.1's S58 [D]).
+- The draft. [basic.start.term]/1: constructed complete objects with static storage duration "are destroyed ... as part of a
+  call to std::exit", which "is sequenced before the destructions"; /3: "The destruction of a complete object with static
+  storage duration and having constant destruction is sequenced after the destruction of any other complete object with
+  static storage duration ... The sequencing rules in the remainder of this subclause apply only to complete objects not
+  having constant destruction", so /4's order (and its "If an object is initialized statically, the object is destroyed in
+  the same order as if the object was dynamically initialized", which the brief placed in [basic.start.static]) and /5 are
+  for the others; [expr.const.defns]/3: an object has constant destruction if "it is not of class type nor (possibly
+  multidimensional) array thereof", or its class "has a constexpr destructor" and "for a hypothetical expression E whose only
+  effect is to destroy a, E would be a core constant expression if the lifetime of a and its non-mutable subobjects ... were
+  considered to start within E"; [class.dtor]/9: "A defaulted destructor is a constexpr destructor"; [basic.life]/2: the
+  lifetime of an object of class type ends when "the destructor call starts"; [expr.const.core]/2's bullets on an
+  lvalue-to-rvalue conversion (unless of an object "usable in constant expressions" or "whose lifetime began within the
+  evaluation of E"), on "a modification of an object" and "an invocation of a destructor ... for an object whose lifetime did
+  not begin within the evaluation of E", on "an invocation of a non-constexpr function", and on "an expression that would
+  exceed the implementation-defined limits"; /9: an id-expression naming an object whose lifetime did not begin within the
+  evaluation refers to "a specific instance" of it, whose dynamic type is constexpr-unknown if it is not usable;
+  [stmt.dcl]/4: a block variable's object "will be destroyed if and only if it was constructed"; [class.temporary]/11's
+  ordering of extended temporaries "with the same storage duration" is, for one with constant destruction, superseded by
+  /3 (its "remainder of this subclause" is [basic.start.term]'s, but /11 only refines the order of /4).
+- [D] The constant mode's inputs at the end of translation (step 1). Semantic analysis writes them into the program
+  (`Elab.finish`, `Env.termTables`): `Program.consts` (`Env.consts`: values, types, `userDtors`, `cxDtors`, the
+  `type_info` and `bad_cast` facts), `callWhys` (for each function of the table of functions, by its index,
+  `Env.constCallWhy` not virtual and virtual), `potential` (`Env.potential`, which `Env.notUsable` reads) and the policy's
+  limits; `ConstQuery.ofProgram` answers from them, its program the executed one (its open orders and the points of
+  destruction of its parameters the policy's, as the destruction the evaluation predicts runs). The C++ tool keeps what its
+  `ConstQuery` asks (`Program.endCallWhy`, `endNotUsable`, `endObjs` with `endScalars` and `endPaths`: what
+  `ConstQuery::outside` answers of each object `Sema::consts` and `objTypes` know; `endTypeInfoEq`, `endTypeInfoCls`,
+  `endBadCast`, `endUserDtors`, the limits), written by `Sema::termTables` in `DeclSink::end`, and answers them by
+  `ProgQuery` (`sequenced`: a parameter's point of destruction is its `TParam.atEnd`). Considered: a closure in the Lean
+  `Program` (the end's `ConstQuery`, or `Env`), and in C++ keeping `Sema` alive through execution; rejected, since a closure
+  is not data (no `Repr`, nothing either tool can print or compare, and the proof that it gives the end's answers is the
+  same), and `Sema` owns the parser's state and the tree being built, which the C++ `translate` ends (S33's crash read that
+  state after it was gone); the tables are what both tools keep alike, and `Formal/TermConst.lean`'s `ofProgram_callWhy`,
+  `ofProgram_notUsable`, `ofProgram_consts`, `ofProgram_limits` show they give the end's answers. The tables are not
+  printed: every `events` output is unchanged, and so was the snapshot of both tools after step 1.
+- [D] The candidates (step 2, `termCandidates`): the constructed complete objects with static storage duration
+  (`State.constructed`) not in `Program.constDestruction`, within their lifetime, whose destruction is not trivial
+  (`needsDtor`) and invokes no function that is not constexpr (`destroysUser`: `Consts.userDtors`, so E would invoke one,
+  [expr.const.core]/2, whatever it meets before; not evaluating it there changes no verdict). The brief named the objects
+  whose destruction invokes a user-provided constexpr destructor (`Consts.cxDtors`); the definition asks less: a defaulted
+  destructor is constexpr ([class.dtor]/9), so an object of a polymorphic class whose destructor is defaulted, or of a class
+  whose member's destructor is not trivial but defaulted, has constant destruction (its E ends its lifetime and its records
+  of the dynamic type, objects whose lifetime began within E); before S58 such an object was destroyed in /4's order (S55's
+  [D] took "a destruction that invokes none" to have no effect), and another static object's destructor reading it was
+  called undefined (bug fixed, both tools; Clang and GCC agree with the draft's output,
+  `term-defaulted-destructor-constant-destruction.cpp`). An object whose destruction is trivial has constant destruction (a
+  scalar by /3's first bullet; a class with a trivial destructor, which is defaulted and so constexpr, by the second, its E
+  invoking nothing), and its lifetime ends after every destruction (`kill`), as before: /3's place. A `type_info` object is
+  never destroyed (component 12), as before.
+- [D] The hypothetical destruction on a copy (step 3, `constEvalDestroyCells`, `termCopy`; C++ `termEval`, `termCopy`): a
+  fresh constant-mode state from `ConstQuery.ofProgram`; the object an allocation created within the evaluation ("considered
+  to start within E"; the subset has no mutable member) with the run-time cells (bit-fields' values as stored, unions'
+  records of their active members, the records of the dynamic type with their paths), construction states and const flag, a
+  name of it designating it (`State.cresult`, as for an object whose initialization is evaluated); each pointer value's
+  allocation converted (`termTarget`): the object itself to the copy; a variable's or a temporary's with static storage
+  duration to the outside object of its `Obj` (`termOutside`: `outsideVar`'s, usable or not by the end's tables, its values
+  `Consts.vals`' if usable; an object whose type constant evaluation does not know, an anonymous union variable of a
+  namespace, a non-usable one of its run-time type), so a destructor that reads another non-usable static object, writes one,
+  or calls a non-constexpr function (output included) meets [expr.const.core]/2 and the object has no constant destruction;
+  a `type_info` object's to the constant mode's of its type (`constTypeInfo`); a string literal object's to one of the
+  constant mode's (`constStr`, one per run-time object); pointers to members as they are. [I] A pointer into any other
+  allocation (at termination, one whose storage has ended: an automatic object's) points into an allocation of its type
+  without values whose storage has ended: a value not valid in the context of E ([basic.compound]/3, /6), an indirection
+  through it undefined (so E is not constant), a comparison of it the machine's ([basic.compound]/6: implementation-defined;
+  S53's [I]). The run-time state is not changed; the real destruction is the machine's ordinary `destroyObj` later.
+- [D] The outcomes: a core constant expression gives constant destruction; a rule, [implimits]' policy limits included
+  (`NotConstant.limit`: a small `--constexpr-steps` or `--constexpr-depth` gives /4's order), gives none; a stop of the
+  evaluation (`NotConstant.stops`: the machine's own limits, internal stops and `notYet`) stops the program, not in the
+  reference yet, naming the case ("the constant destruction at termination of an object with static storage duration
+  ([basic.start.term]/3, [expr.const.defns]/3): ..."). Considered: a stop read as no constant destruction, rejected since it
+  would give /4's order where the draft may give /3's.
+- [I] (S57's reading confirmed; candidate Core issue) When the property is decided: [expr.const.defns]/3 defines it of an
+  object by a hypothetical E, and nothing says when E is evaluated; a constexpr variable's is decided at its declaration
+  ([dcl.constexpr]/6), and its values do not change, while an object not usable may be modified by any earlier destructor.
+  Read: once, at the start of termination ([basic.start.term]/1: after main returns or std::exit is called, before the
+  destructions /3 and /4 order), on each object's values then. Example: `d` holds a pointer to a constexpr `k`, and the
+  destructor of an object destroyed first by /4 makes it point to a non-usable `g`; at the start d's E reads `k` (constant), at
+  d's own destruction it would read `g` (not), and d is destroyed last (its real destructor then reads `g`, alive until `kill`).
+- [I] (step 4; candidate Core issue) The order among objects with constant destruction: /3 sequences each "after the
+  destruction of any other complete object with static storage duration", which two such objects cannot both satisfy, and
+  /4 does not apply to them. The subset observes the order only through undefined behavior (a destructor reading an object
+  after its destruction; such a destructor can read nothing else but objects usable in constant expressions, the object
+  itself, and its own locals, and can write only the latter two). Read (`termOrder`): those found at termination that are
+  not usable in constant expressions first, then the usable ones with `Program.constDestruction`'s, each group in the reverse
+  order of deemed construction: a non-usable one's destructor reads only usable objects, and a constexpr variable's or a
+  constexpr reference's temporary's (decided at its declaration) only usable objects declared before it, so no destruction
+  constant by its E reads an object destroyed before it. With S55's single reverse order, `R r; D d{5}; constexpr X x{7};`
+  with `d`'s destructor reading `x` (whose own constexpr destructor zeroes it) destroyed `x` first and d's real destructor's
+  read was undefined. [I] A usable object found at termination (a temporary of type `const D` a potentially-constant
+  reference extends, `const D& t = D{2};`) whose destructor reads a usable object constructed after it is still destroyed
+  after that object, its read undefined: the draft gives no order to prefer. No policy entry: the draft's text leaves no
+  conforming choice to name.
+- Bugs of earlier steps found and fixed, in both tools: an object with static storage duration whose destructor is defaulted
+  but not trivial (a polymorphic class's, a class's with such a member) was destroyed in /4's order, so `R r; P p;` with
+  `R::~R` reading `p.v` or calling `p.f()` was called undefined (as long as the termination pass has destroyed objects by their plans; S55's [D] kept it); and, found
+  while mirroring, in the C++ copy a pointer remapped to the copy's allocation could be remapped again where that number was
+  also a run-time allocation's (never committed).
+- Every earlier outcome, message, layout and log is unchanged (the snapshot of both tools on every program and probe, every
+  dialect, both orders and every policy choice, had no difference), no `ub-` program relied on /4's order for such objects,
+  and no event, read or schema field is new.
 
 ### 9.3 Nondeterminism in reference mode
 
@@ -4707,7 +4811,28 @@ and `Env.inClass` in `formal/Cxx/Sema/Elab.lean`):
   and `D`'s constexpr destructor zeroing it, the subset prints 5 (the temporary destroyed last), GCC's binary 0 (destroyed
   first, /4's order; a GCC bug against /3), Clang rejects the program; for `R r; D d{5};` (`d` not usable in constant
   expressions, its destruction constant by /3's definition) both binaries print 0 and the subset calls the read undefined
-  (/4's order, S55's [I], CLAUDE.md "Next").
+  (/4's order, S55's [I]; since S58 the subset prints 5, the next entry).
+- **[D]** (S58) [basic.start.term]/3 for objects with static storage duration not usable in constant expressions (sections
+  9.1's and 9.2's S58 [D]s; DESIGN.md component 7). Probed with Clang 21 and GCC 16 (binaries, `-std=c++26`). Both agree
+  with the draft's output, so these are run programs: an object of a polymorphic class with a defaulted destructor, of a class
+  with such a member, and a constexpr one (`term-defaulted-destructor-constant-destruction.cpp`: `R::~R`, run first, reads
+  their members and calls a virtual function, 55655; before S58 the subset called the reads undefined, a bug); destructors
+  that write a global, call `putchar` or read a non-usable global keep /4's order (`term-no-constant-destruction-writes-global.cpp`:
+  `fe2`); constant destructions nobody observes (`term-constant-destruction-alone.cpp`: pointers to the object itself, to a
+  constexpr variable and into a string literal object, a union's active member, virtual constexpr destructors; `-array`,
+  `-block-static` with a block variable never constructed, `-temporary` with a reference member's temporary,
+  `term-dangling-pointer-not-followed.cpp`); undefined in /4's order (`ub-term-no-constant-destruction-read.cpp`,
+  `ub-term-dangling-pointer-destructor.cpp`). Where the order shows, both binaries follow /4 (their bug against /3, catalogue
+  `static-constant-destruction-termination-order`, 4 probes, each `R::~R` throwing, so std::terminate and SIGABRT, where it
+  finds the value the other destructor wrote: a namespace-scope variable, a constructed block variable, a static data member,
+  a non-constexpr reference's temporary; the subset exits 0), and GCC's binary destroys a constexpr reference's temporary in
+  /4's order too (`constexpr-reference-temporary-termination-order`; Clang rejects the reference, the entry
+  `constexpr-reference-temporary-constant-destruction`). Output only after `main` shows (not probeable in the catalogue,
+  whose probes compare exit statuses): `R r; D d{5};` with `R::~R` printing `d.v` and `D`'s constexpr destructor zeroing it,
+  the subset prints 5, both binaries 0; with `d`'s destructor also reading a constexpr `x` defined after it, whose own
+  constexpr destructor zeroes it, the subset prints 5 and `d`'s real destructor finds `x` (9.2's S58 [I] on the order),
+  both binaries print 7 (`d` destroyed first, reading `x` then); with the destructors of `d`, an array, a block variable, an
+  extended temporary and a polymorphic object zeroing them, the subset prints 12346, both binaries 00000.
 - **[I]** (S40) `constexpr` or `inline` on an anonymous union stops ("'constexpr' or 'inline' on an anonymous
   union is not in the reference yet"): [class.union.anon]/1 defines the form without decl-specifiers, /2 allows
   `static`, and [dcl.constexpr]/1 allows `constexpr` only on the definition of a variable; Clang 21 rejects

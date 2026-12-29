@@ -145,7 +145,8 @@ DESIGN.md, build order).
   mode, class results, and constant destruction (S55, below); and objects of polymorphic classes and of classes with virtual
   base classes, member and virtual calls, dynamic_cast and typeid in that mode (S56, below); and unions without an active
   member and active members without scalars in constant objects, and the temporaries of constexpr references destroyed last
-  at termination (S57, below).
+  at termination (S57, below); and [basic.start.term]/3 for objects with static storage duration not usable in constant
+  expressions (S58, below).
   `tests/run/run.py` checks each
   program's result against its expectation and against binaries built by the
   compilers.
@@ -1543,10 +1544,51 @@ DESIGN.md, build order).
   `tempVals_build_lit` restated; `Formal/ConstMono.lean`'s `constInit_mono` holds unchanged. Catalogue:
   `union-no-active-member-constant`, `union-no-active-member-read-constant`, `constexpr-union-no-constituent-values` (GCC),
   `constexpr-reference-temporary-constant-destruction` (Clang).
-- Next: S57's gap: [basic.start.term]/3 for objects with static storage duration not usable in constant expressions whose
-  destruction has no effect beyond themselves (destroyed in /4's order today; MODEL.md 9.2's S57 [I] says what it needs: the
-  constant mode's end-of-translation inputs in the program, and E evaluated at the start of termination on a copy of each such
-  object's cells); then the union members of classes whose copy constructor, assignment or destructor is not trivial (S13's
+- [basic.start.term]/3 for objects with static storage duration not usable in constant expressions (S58, MODEL.md 9.1, 9.2 and
+  14, DESIGN.md component 7 and step 5). Step 1 (its own commit, snapshot unchanged): the constant mode's inputs at the end of
+  translation are tables of the program (`Program.consts`, `callWhys` by function index, not virtual and virtual,
+  `potential`, `constexprDepth`, `constexprSteps`; `Env.termTables` in `Elab.finish`), answered by `ConstQuery.ofProgram` on
+  the executed program; the constant-value types (`CBase` to `Consts`, `NotConstant`) moved before `Program`. C++:
+  `Program.endCallWhy`, `endNotUsable`, `endObjs`/`endScalars`/`endPaths` (what `ConstQuery::outside` answers of each object
+  `consts` and `objTypes` know), `endTypeInfoEq`, `endTypeInfoCls`, `endBadCast`, `endUserDtors`, the limits
+  (`Sema::termTables` in `DeclSink::end`), `ProgQuery` in machine.cpp (`ConstQuery::sequenced`: `TParam.atEnd`); `NotConst`,
+  `ConstScalar`, `notConstMessage` and `notConstStops` in `lang.h`. Considered: a closure in the Lean `Program`, and the C++
+  `Sema` kept alive through execution ([D] in MODEL 9.2). Steps 2 to 4: at the start of termination ([basic.start.term]/1)
+  each constructed object with static storage duration outside `Program.constDestruction`, within its lifetime, whose
+  destruction is not trivial and invokes no function that is not constexpr (`termCandidates`; `Consts.userDtors`; a defaulted
+  destructor is constexpr, [class.dtor]/9) gets [expr.const.defns]/3's hypothetical destruction in the constant mode on a copy
+  of its cells (`constEvalDestroyCells`, `termCopy`, `termTarget`, `termOutside`, `termFound`; C++ `termEval`, `termCopy`,
+  `termTarget`, `termOutside`): its cells, construction states and const flag, a name of it designating the copy
+  (`State.cresult`), its pointer values into itself to the copy, into other objects with static storage duration to outside
+  objects by their `Obj`s (usable or not by the end's tables; one whose type constant evaluation does not know, an anonymous
+  union variable, a non-usable one of its run-time type), into string literal and `type_info` objects to the constant mode's,
+  [I] into an allocation whose storage has ended to one whose storage has ended too ([basic.compound]/3, /6); `stopWhy` and
+  `constFuel` moved to `Machine.lean`. A rule, policy limits included, means no constant destruction (/4's order); a stop
+  stops the program, not in the reference yet, naming the case. The order (`termOrder`): those without constant destruction
+  by /4, then those found not usable in constant expressions, then the usable ones with `Program.constDestruction`'s, each
+  group in the reverse order of deemed construction ([I]: /3's "after ... any other" cannot hold of two such objects; this
+  order lets no destruction that is constant by its E read an object destroyed before it but one usable object found at
+  termination reading a later one; candidate Core issue). [I] (S57's, confirmed; candidate Core issue) the property is
+  decided once, at the start of termination, on each object's values then. An object whose destruction is trivial keeps its
+  lifetime until `kill`, after every destruction; a `type_info` object is never destroyed. Bug of earlier steps found and
+  fixed, in both tools: an object with static storage duration whose destructor is defaulted but not trivial (a polymorphic
+  class's, or a class's with such a member, a constexpr one too) was destroyed in /4's order, so another static object's
+  destructor reading it or calling its virtual function was called undefined (S55's [D] took such a destruction to have no
+  effect; Clang and GCC print what the draft gives, `term-defaulted-destructor-constant-destruction.cpp`). No event, read or
+  schema field: every earlier outcome, message, layout and log is unchanged (the snapshot of both tools on every program and
+  probe had no difference), and no `ub-` program relied on /4's order for such objects. `Formal/TermConst.lean`
+  (`ofProgram_callWhy`, `ofProgram_notUsable`, `ofProgram_consts`, `ofProgram_limits`, `program_tables`, `ofProgram_program`,
+  `termOrder_nil`, `termFound_nil`, `termCell_int`, `termCell_none`, `termCell_memPtr`, `termCell_dyn`, `termCell_ptr`,
+  `termTarget_self`, `termTarget_global`, `termTarget_temp`, `termOutside_known`, `termCandidates_user`,
+  `termCandidates_trivial`, `termCandidates_last`) proves the cheap properties; `Formal/ConstMono.lean`'s `constInit_mono`
+  holds unchanged. Catalogue: `static-constant-destruction-termination-order` (Clang and GCC binaries follow /4, 4 probes:
+  a namespace-scope variable, a block variable, a static data member, a non-constexpr reference's temporary),
+  `constexpr-reference-temporary-termination-order` (GCC's binary follows /4, Clang rejects the reference).
+- Next: the termination gaps S58 records (a block variable with static storage duration first initialized during the
+  destruction of static objects, a limit of the machine today, whose constant destruction would be decided after the start
+  of termination; the usable object found at
+  termination whose destructor reads a later usable one, if the draft settles /3's order among objects with constant
+  destruction); then the union members of classes whose copy constructor, assignment or destructor is not trivial (S13's
   [I]: the deleted special members of [class.copy.ctor]/10, [class.copy.assign]/7 and [class.dtor]/7 for variant members),
   which would make a union member of a polymorphic class reachable and lift `dynInUnion`'s two stops; then the rest of slice 4 of the constant evaluation of calls
   (DESIGN.md component 7's [D]; slices 1 to 3 are S52 to S56): the static_assert-message that is an expression
