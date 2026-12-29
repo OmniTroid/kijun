@@ -143,7 +143,9 @@ DESIGN.md, build order).
   from indirections, references to temporaries extended by calls, and string literal identities across constant
   evaluations (S54, below); and constexpr constructors and destructors of classes without records of the dynamic type in that
   mode, class results, and constant destruction (S55, below); and objects of polymorphic classes and of classes with virtual
-  base classes, member and virtual calls, dynamic_cast and typeid in that mode (S56, below).
+  base classes, member and virtual calls, dynamic_cast and typeid in that mode (S56, below); and unions without an active
+  member and active members without scalars in constant objects, and the temporaries of constexpr references destroyed last
+  at termination (S57, below).
   `tests/run/run.py` checks each
   program's result against its expectation and against binaries built by the
   compilers.
@@ -1504,10 +1506,49 @@ DESIGN.md, build order).
   (Clang and GCC), `typeid-constexpr-unknown-reference-parameter` (Clang), `constexpr-virtual-call-virtual-base` (Clang and
   GCC), `constexpr-covariant-return-adjustment` (GCC, an internal compiler error), probe 2 of
   `cdtor-virtual-sibling-constant`, probes 5 and 6 of `constexpr-virtual-base`.
-- Next: S55's gaps: [basic.start.term]/3 for objects with static storage duration not usable in constant expressions whose
-  destruction has no effect beyond themselves and for the temporaries of constexpr references (both destroyed in /4's order
-  today), and a union without an active member in a class result (a stop), with a union member of a polymorphic class in a
-  folded initialization or an outside object (S56's stop); then the rest of slice 4 of the constant evaluation of calls
+- Unions without an active member and active members without scalars in constant evaluation, and the temporaries of
+  constexpr references at termination (S57, MODEL.md 9.1, 9.2 and 14, DESIGN.md component 7 and step 5). A constant object's
+  values carry each union's active member as a record at the union's own path ([D] `CVal.unionRec`: the member's index, `-1`
+  for none, as the machine's first cell of a union holds it; considered: a list beside `Consts.vals`, a `CVal` case):
+  `constVals` (given the object's type) and `tempValsL` record, for each initialization of a subobject, the member of each
+  union on its path (`unionMarks`, as `initSub` activates them), a zero-initialization or `build` of a union its first member
+  (`zeroMark`); `unionActive` reads the last entry at or below a union (S41's rule without records: `unionActive_old`), so
+  `constCell`, `cellWhy` (C++ `constActive`, `activeOf`, both mirrors) read an inactive member as [expr.const.core]/2's
+  `inactive`, and `Consts.copyOf` (now given `Layouts`; C++ `withinActive`) copies only from within active members. The
+  boundary (`objVals`, C++ `objVals`) gives each union's record before its active member's values, a union without an active
+  member its record only ([intro.object]/11, /12; before, a stop); the folded form (`Env.foldLits`, `Env.foldInit`,
+  `unionFold`; C++ `unionFold`) turns each record into a step: the member's zero-initialization, or the new
+  `TExpr.endActive` (C++ `TK::EndActive`; machine `endActive`, the active member ended as `setActive` ends one) [D]
+  (considered: a `build` that does not zero-initialize); `outsideCells` makes outside objects so (`inactiveCells`, C++ in
+  `outsideVarF`). So `constexpr A a;` and `A a;` for `struct A { union { int i; long l; }; int k; constexpr A() : k(1) {} };`
+  are constant-initialized (S55's stop lifted), a read of `a.i` ill-formed in a constant expression, undefined at run time.
+  The termination pass destroys the temporaries of constexpr references with constant destruction after every other object
+  with static storage duration ([basic.start.term]/3; `State.staticTemps`, `destroyedLast`, C++ `staticTemps`, `cdTemp`;
+  before, just after their reference). A union member of a polymorphic class or of a class with a virtual base class stays
+  unreachable (S13's [I] on union members of classes with non-trivial copy constructors), so `dynInUnion`'s stops stay as
+  guards. [dcl.init.general]/7 is now the rule of `constexpr A v1;` for a class that is not const-default-constructible (the
+  message cited [dcl.constexpr]/6's "shall be initialized"); [I] [intro.object]/12's example calls it OK, against /7
+  (candidate Core issue). [I] (not implemented) constant destruction of an object not usable in constant expressions is read
+  as decided at the start of termination on its values then (candidate Core issue: the draft does not say when). Bugs of
+  earlier steps found and fixed, in both tools: `constexpr U u = {.e = {}};` for `union U { int v; E e; }` made `v` active
+  in constant evaluation, so `static_assert(u.v == 0)` was accepted (also of `U{.e = {}}` and of a copy; since S40, S48);
+  `{.s = {}}` for a class member `s` made the first member active, so `u.s.a` was called a non-active member's read (since
+  S41); `constexpr S x = u.s;` with `u.v` active was constant-initialized from zeros (since S48). No event, read or schema
+  field: every earlier outcome, message, layout and log is unchanged but the messages of `ill-constexpr-no-initializer.cpp`.
+  `Formal/UnionConst.lean` (`unionActive_record`, `unionActive_below`, `unionActive_nil`, `unionMarks_nil`, `zeroMark_nil`,
+  `constCell_inactive`, `cellWhy_inactive`, `copyOf_noUnion`, `unionFold_none`, `unionFold_some`, `mapM_flatten_single`,
+  `foldLits_noUnion`, `destroyedLast_noTemp`, `objVals_inactive`) proves the cheap properties; `Formal/BitConst.lean`'s
+  `constCell_old` restated for values without records on the way (`unionActive_old`, `prefix_length_lt`),
+  `Formal/ConstPtr.lean`'s `foldl_noUnion`, `outsideCells_scalar` and `Formal/ClassTemp.lean`'s `tempValsL_lit`,
+  `tempVals_build_lit` restated; `Formal/ConstMono.lean`'s `constInit_mono` holds unchanged. Catalogue:
+  `union-no-active-member-constant`, `union-no-active-member-read-constant`, `constexpr-union-no-constituent-values` (GCC),
+  `constexpr-reference-temporary-constant-destruction` (Clang).
+- Next: S57's gap: [basic.start.term]/3 for objects with static storage duration not usable in constant expressions whose
+  destruction has no effect beyond themselves (destroyed in /4's order today; MODEL.md 9.2's S57 [I] says what it needs: the
+  constant mode's end-of-translation inputs in the program, and E evaluated at the start of termination on a copy of each such
+  object's cells); then the union members of classes whose copy constructor, assignment or destructor is not trivial (S13's
+  [I]: the deleted special members of [class.copy.ctor]/10, [class.copy.assign]/7 and [class.dtor]/7 for variant members),
+  which would make a union member of a polymorphic class reachable and lift `dynInUnion`'s two stops; then the rest of slice 4 of the constant evaluation of calls
   (DESIGN.md component 7's [D]; slices 1 to 3 are S52 to S56): the static_assert-message that is an expression
   (`later-static-assert-message-expression.cpp`), exceptions thrown and caught within an evaluation (the snapshot's exception
   tables), the other `type_info` members (`name()`, `before`, `hash_code`) once the header declares them `constexpr`, and a

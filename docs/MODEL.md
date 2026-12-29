@@ -1743,6 +1743,27 @@ comparison of its address and a result into it are `unknownRef` (S41's reading o
 `virtualUnknown` (/9's `swam.lochte()`); a static_cast of it to a derived class, and such an object of a class with a virtual
 base class, stop, since their results depend on its unknown dynamic type.
 
+**[D]** (S57) Union states in the constant mode's objects, at the boundary, in the folded form and in outside objects. The
+machine keeps a union's active member in the union's first cell (`.int k`, none without an active member: the section on
+unions in 14), and so does the constant mode, whose objects created within the evaluation change it as at run time
+(`setActive`). What crosses into semantic analysis and back carries it too, as a record at the union's own path among an
+object's values (`CVal.unionRec`: the member's index, `-1` for none; MODEL 9.2's S57 [D]): at the boundary `objVals` gives each
+union's record before its active member's constituent values, and a union without an active member its record only
+([intro.object]/11, /12: inactive union elemental subobjects have no constituent values; before S57 a stop); the folded form
+(`Env.foldLits`, `unionFold`) turns each record into a step at its place, the member zero-initialized (`(q ++ [k], .zero mt)`,
+which `initSub` makes active) or `TExpr.endActive` (new, C++ `TK::EndActive`: the machine's `endActive` ends the active
+member, its record and cells without a value and the construction states within it gone, as `setActive` leaves the member
+before), so at run time a folded object's union without an active member is what a constructor that initializes no variant
+member leaves: a read of a member is undefined ([basic.life]/8, `checkActive`), an assignment makes it active
+([class.union.general]/5). An outside object usable in constant expressions (`outsideCells`) is made with each record's
+member active (`activeCells`) or none (`inactiveCells`), so `constEvalDestroy`'s object is too. The termination pass (S57):
+the temporaries with static storage duration that references extend are recorded with their objects (`State.staticTemps`, C++
+`staticTemps`), and those `Program.constDestruction` names (a constexpr reference's temporary whose destruction invokes a
+user-provided constexpr destructor, S55's constant destruction) are destroyed with the constexpr variables there, after every
+other object with static storage duration ([basic.start.term]/3; before, just after their reference, /4's order); among
+themselves in the reverse order of their construction (/3 leaves it open: their destructions have no effect beyond
+themselves).
+
 ### 9.2 Constant evaluation
 
 **[D]** [expr.const.core]/2: `E` is a core constant expression unless its
@@ -2325,10 +2346,12 @@ component 7) on bodies over scalars.
   gives the call at run time too: within a constant evaluation the open orders are lexical, and a constant evaluation's
   side effects are on objects created within it, so no order the policy chooses at run time could give another value.
 - What stops, and which slice of CLAUDE.md "Next" lifts it (rewritten by S53, whose [D] below lifts slice 2, by S54, by
-  S55, whose [D] below lifts slice 3a, and by S56, whose [D] below lifts slice 3b and slice 4's member calls): handlers
-  within the evaluation, the static_assert-message that is an expression, the other `type_info` members (slice 4); a union
-  without an active member in a class result, and a union member of a polymorphic class or of a class with a virtual base
-  class in a folded initialization or an outside object usable in constant expressions (S55's and S56's [D]s below); a
+  S55, whose [D] below lifts slice 3a, by S56, whose [D] below lifts slice 3b and slice 4's member calls, and by S57, whose
+  [D] below lifts the union without an active member): handlers within the evaluation, the static_assert-message that is an
+  expression, the other `type_info` members (slice 4); a union member of a polymorphic class or of a class with a virtual
+  base class in a folded initialization or an outside object usable in constant expressions (S56's [D] below), which no
+  program reaches while such a union member stops at its class's definition (section 14's [I] on union members of classes
+  whose copy constructor, assignment or destructor is not trivial; S57's [D] below); a
   virtual call, `dynamic_cast` or `typeid` on an object not usable in constant expressions reached only through a pointer
   value or a reference usable in constant expressions, or a `dynamic_cast` with a pointer operand to one (S50's [I]); a
   comparison of the addresses of `type_info` objects (S41's [I]); the unspecified object of a non-usable reference of a class
@@ -2585,12 +2608,12 @@ classes without records of the dynamic type, class results, constant destruction
   duration is destroyed at termination after every other object with static storage duration ([basic.start.term]/3:
   `Program.constDestruction`, the machine's second pass; before S55 no such object existed: its constant destruction
   stopped), so another static object's destructor reads it within its lifetime (`constexpr-constant-destruction-termination.cpp`).
-  [I] (gap, CLAUDE.md "Next") Constant destruction is decided only for constexpr variables and their temporaries: an object
-  with static storage duration not usable in constant expressions whose class has a constexpr destructor is destroyed in
-  /4's order, its values at termination not known during translation (the definition's E reads them then); and the
-  temporary of a constexpr reference with static storage duration is destroyed just after its reference even when it has
-  constant destruction (the machine records no object of an extended temporary at termination); both are observable only by
-  another static object's destructor reading the object after its destruction.
+  [I] (gap, CLAUDE.md "Next"; S57 closed its second half, below) Constant destruction is decided only for constexpr
+  variables and their temporaries: an object with static storage duration not usable in constant expressions whose class
+  has a constexpr destructor is destroyed in /4's order, its values at termination not known during translation (the
+  definition's E reads them then), observable only by another static object's destructor reading the object after its
+  destruction. Until S57 the temporary of a constexpr reference with static storage duration was destroyed just after its
+  reference even when it had constant destruction (the machine recorded no object of an extended temporary at termination).
 - Bugs of earlier steps found and fixed: none in the code before S55; the two [class.cdtor] catalogue probes of objects used
   in their own initializer or after their bases' destruction (`cdtor-own-initializer-constant`,
   `cdtor-after-destruction-constant`) and the four of `cdtor-before-construction-constant` now get the outcome their
@@ -2659,6 +2682,85 @@ component 7; section 9.1's S56 [D]).
   the machine's `memberStep` does (catalogue `constexpr-virtual-base` probe 5: GCC agrees, Clang calls the class not
   literal). `Formal/ConstMono.lean`'s `mono_all` and `constInit_mono` are restated for layouts in which no class has a virtual
   base class (S45's value there was the bug).
+
+**[D]** (S57) The active members of unions in constant objects, at the boundary and in the folded form, and the temporaries
+of constexpr references at termination (DESIGN.md component 7; section 9.1's S57 [D]).
+- [D] Representation (step 1). Before S57 a constant object's values (`Consts.vals`, a `CRoot.temp`'s, `tempVals`', the
+  boundary's) were writes to scalars, and a union's active member was the member of the last write below it, its first if
+  none (`constCell`, `cellWhy`; [dcl.init.general]/5's zero-initialization), so a union without an active member, and an
+  active member without scalars after the first, could not be represented. Chosen: a record of the union's active member
+  among the values, at the union's own path, where no scalar is: `CVal.unionRec` (`.int k`, `-1` for none; C++ the integer
+  `~0` for none), as the machine's first cell of a union holds it; `unionActive` reads the last entry at or below the union
+  (a record decides, a write through member `k` makes `k` active, none gives the first member, S41's rule:
+  `unionActive_old`). Since the record travels in the list of values, copies (`Consts.copyOf`), temporaries created within
+  the evaluation, `bitVals`, `Env.identify`, the boundary (`objVals`, `resultValIn`) and `Consts.vals` carry it without a
+  change of type; only the consumers that write cells from values learn it (`outsideCells`, `Env.foldLits`, `Env.foldInit`).
+  Considered: a list of (union path, `Option` member) beside `Consts.vals`, which every producer of values (`constVals`,
+  `tempVals`, `copyOf`, `objVals`, the second hook's result, the C++ `ConstObjVal`s) would return as a second result and every
+  consumer take, and which `CRoot.temp` (a constructor of the evaluators' mutual inductive) would need as a field; and a
+  `CVal` case, which every consumer of a constant value (`cmpPtr`, `constEval`, `litOfVal`, `valOfC`, the C++ `ConstScalar`)
+  would have to learn while it means nothing to them, under `Formal/ConstMono.lean`'s mutual induction.
+- Who writes the records: `constVals` (now given the object's type) and `tempValsL` record, for each initialization of a
+  subobject, the member of each union its path goes through (`unionMarks`, as the machine's `initSub` makes them active:
+  [basic.life]/2, [dcl.init.aggr]/6), for a zero-initialization or a `build` of a union its first member (`zeroMark`), for
+  `TExpr.endActive` none; so `{.e = {}}` and `{.s = {}}` make `e` and `s` active (bugs fixed, below). The reads:
+  `constCell` and `cellWhy` (C++ `constActive`, `activeOf`, both mirrors of `constCell`) go through a union only into its
+  active member, a read of another member or of one of a union without an active member [expr.const.core]/2's
+  `NotConstant.inactive`; `Consts.copyOf` copies a subobject only from within the active member of each union on its path
+  ([class.copy.ctor]/15's reads; before S57 such a copy read zeros).
+- [D] The folded form (step 2): `Env.foldLits` turns each union's record into a step at its place, before the writes below it
+  (`unionFold`): the member `k` zero-initialized (`TExpr.zero`, which the machine's `initSub` makes active and the writes after
+  it overwrite) or `TExpr.endActive` (new) for none, after the `build`'s zero-initialization made the first member active;
+  `Env.foldInit` (block statics reading automatic variables) the same. Considered: a `build` variant that does not
+  zero-initialize, its unions left without active members until a write; every analysis of initializations (`constInit`,
+  `constVals`, odr-uses, the sequencing step, `numberExt`, the extended temporaries' walks, the C++ mirror's) would have to
+  learn it, as for S56's records, while the steps are list items those analyses already pass over (`constInit` and the machine
+  accept `endActive` as a step that invokes nothing); a non-union class's folded form is S55's and S56's
+  (`foldLits_noUnion`, `foldObject_nondyn`). So `struct A { union { int i; long l; }; int k; constexpr A() : k(1) {} };
+  constexpr A a;` (S55's stop) and `A a;` at namespace scope are constant-initialized, a read of `a.i` in a constant
+  expression ill-formed, at run time undefined.
+- [D] A union member of a polymorphic class or of a class with a virtual base class (step 3 of S57's plan) is unreachable:
+  such a class's copy constructor is not trivial ([class.copy.ctor]/11), so its union member stops at the union's or the
+  class's definition (section 14's [I], S13: "a union member of a class with a non-trivial copy, assignment or destructor");
+  `Env.foldRecords`' and `outsideVarF`'s `dynInUnion` stops stay as guards, and lifting them needs that [I] lifted first
+  (the deleted copy and assignment of [class.copy.ctor]/10, [class.copy.assign]/7 for variant members, CLAUDE.md "Next").
+- [D] The rule of `constexpr A v1;` for a class type that is not const-default-constructible: [dcl.init.general]/7 ("If a
+  program calls for the default-initialization of an object of a const-qualified type T, T shall be a
+  const-default-constructible type"), the object const by [dcl.constexpr]/6; before S57 the message cited /6's "shall be
+  initialized" (a default-initialization by an implicitly defined constructor initializes the object). [I] (candidate Core
+  issue, or editorial) [intro.object]/12's example calls `constexpr A v1; // OK, no constituent values` for an `A` whose
+  anonymous union member has no variant member with a default member initializer, which /7 makes ill-formed (the type of
+  each anonymous union member shall be const-default-constructible, and a union with members is one only with exactly one
+  variant member with a default member initializer); the reference follows the normative text (Clang agrees, GCC follows the
+  example: catalogue `constexpr-union-no-constituent-values`).
+- Step 4: the termination pass destroys the temporaries of constexpr references with constant destruction after every other
+  object with static storage duration (section 9.1's S57 [D]), replacing S55's [I]'s second half.
+- [I] (step 5, not implemented: S55's [I]'s first half stands, CLAUDE.md "Next") When an object with static storage duration
+  not usable in constant expressions has constant destruction: [expr.const.defns]/3 defines the property of "an object a" by a
+  hypothetical expression E "whose only effect is to destroy a", its lifetime considered to start within E, and says nothing
+  of when it is decided; for a constexpr variable [dcl.constexpr]/6 asks it at the declaration, of the value the
+  initialization gives, which no later evaluation changes (the object is const and the subset has no mutable member), while
+  another object's values at termination are not known during translation, and a destructor run during termination may
+  change them. Read: decided once, at the start of termination ([basic.start.term]/1: "as part of a call to std::exit", the
+  destructions then ordered by /3 and /4), on each object's values then, the objects found to have it destroyed after every
+  other one in the reverse order of their deemed construction. Candidate Core issue: the draft does not say when the
+  property is evaluated, and an earlier destructor's write can make an object's constant destruction at its own destruction
+  differ from the one at the start. Clang 21 and GCC 16 apply /3 to neither such object (`R r; D d{5};` with `R::~R`
+  reading `d.v`, `D`'s user-provided constexpr destructor zeroing it: both binaries print 0, /4's order), so no program of
+  `tests/run` can show either reading. What the implementation needs ([D] planned): the program carries the constant mode's
+  inputs at the end of translation (`Consts`, `Env.callWhy`, `Env.notUsable` as tables both tools can keep; the C++
+  `ConstQuery` answered from them, Sema being gone at run time) and the classes whose destruction invokes a user-provided
+  constexpr destructor; the machine, at the start of termination, evaluates E for each constructed such object on a copy of
+  its cells in the constant mode (`constEvalDestroy`'s steps), its pointer values into objects with static storage duration
+  converted to outside objects by their `Obj`s (the run-time allocations of `State.globals` and `State.staticTemps`), any
+  other value a pointer no evaluation may follow.
+- Bugs of earlier steps found and fixed, in both tools: `union U { int v; E e; }; constexpr U u = {.e = {}};` made `v` active
+  in constant evaluation, so `static_assert(u.v == 0)` (also of a temporary `U{.e = {}}`, since S48, and of a copy `constexpr
+  U w = u;`) was accepted (since S40, S41's static_assert; Clang and GCC reject); `union U { int v; S s; }; constexpr U u =
+  {.s = {}};` made `v` active, so `static_assert(u.s.a == 0)` was called a read of a non-active member (since S41); `constexpr S x = u.s;` for `u.v` active
+  was constant-initialized, the copy reading zeros, and then undefined at run time's constant phase (since S48, `copyOf`).
+  Every other outcome, message, layout and log is unchanged but the messages of `ill-constexpr-no-initializer.cpp` (the
+  rule) and those of the programs lifted (section 14, S57).
 
 ### 9.3 Nondeterminism in reference mode
 
@@ -4577,6 +4679,35 @@ and `Env.inClass` in `formal/Cxx/Sema/Elab.lean`):
   `constexpr-virtual-base` (GCC agrees with the draft: the bug fixed below, constexpr constructors with virtual base classes
   in complete-object and base-subobject modes and a constant-initialized namespace-scope object; Clang rejects them). No
   candidate Core issue beyond S50's on /9.
+- **[D]** (S57) Unions without an active member and active members without scalars in constant evaluation, and the
+  temporaries of constexpr references at termination (sections 9.1's and 9.2's S57 [D]s; DESIGN.md component 7). Lifted
+  (before, a stop: "a result object with a union without an active member"): a constexpr constructor or class result that
+  leaves a union without an active member (`struct A { union { int i; long l; }; int k; constexpr A() : k(1) {} };
+  constexpr A a;`, `constexpr A v = f();`, `A a;` at namespace scope, now constant-initialized). Probed with Clang 21 and
+  GCC 16, both agreeing with the draft and the subset: an optional-like class (a union of an empty class and an `int`,
+  constexpr constructors activating either) as a constexpr variable, a class result, an array element, a local, and at
+  namespace scope read by an earlier dynamic initializer (`constexpr-union-active-member-without-scalars.cpp`: 62), designated
+  initializers of an empty member or of a class member from `{}`, copies, an assignment switching the member
+  (`constexpr-union-designated-empty-member.cpp`), [intro.object]/12's `v2` (`constexpr-intro-object-designated.cpp`) and `v4`
+  (`ill-constexpr-union-inactive-member-erroneous.cpp`: erroneous constituent values, [expr.const.const]/4), a class result
+  whose union's active member has all its values (`constexpr-union-class-result-active-member.cpp`), an assignment to a member
+  of a folded union without an active member at run time (`constexpr-union-no-active-member-assign.cpp`); the rules met, each
+  an `ill-` program both reject: reads of a non-active member that has no scalars or whose union's active member is another
+  (`ill-constexpr-union-empty-member-read.cpp`, `-temporary`, `-copy`, `ill-constexpr-union-class-result-inactive-read.cpp`)
+  and a copy of a non-active member (`ill-constexpr-union-copy-inactive-member.cpp`); undefined at run time: a read of a
+  member of the folded union without an active member (`ub-constexpr-union-no-active-member-folded.cpp`; both binaries read
+  0). Deviations found (catalogue): `union-no-active-member-constant` (GCC 16 rejects `constexpr A a;` above, "'A{1}' is not
+  a constant expression", and initializes the namespace-scope object dynamically: 25 for 235; S55 had noted it),
+  `union-no-active-member-read-constant` (GCC accepts reading a member of the class result's union without an active
+  member), `constexpr-union-no-constituent-values` (GCC accepts [intro.object]/12's `constexpr A v1;`, as the example says;
+  Clang rejects it by [dcl.init.general]/7: candidate Core issue, 9.2's S57 [D]), `constexpr-reference-temporary-constant-destruction`
+  (Clang rejects `constexpr const D& rd = D{5};` for a class with a user-provided constexpr destructor, "non-trivial
+  destruction of lifetime-extended temporary ... is not yet supported"). Termination ([basic.start.term]/3, not probeable in
+  the catalogue, whose probes compare exit statuses): for `R r; constexpr const D& rd = D{5};` with `R::~R` printing `rd.v`
+  and `D`'s constexpr destructor zeroing it, the subset prints 5 (the temporary destroyed last), GCC's binary 0 (destroyed
+  first, /4's order; a GCC bug against /3), Clang rejects the program; for `R r; D d{5};` (`d` not usable in constant
+  expressions, its destruction constant by /3's definition) both binaries print 0 and the subset calls the read undefined
+  (/4's order, S55's [I], CLAUDE.md "Next").
 - **[I]** (S40) `constexpr` or `inline` on an anonymous union stops ("'constexpr' or 'inline' on an anonymous
   union is not in the reference yet"): [class.union.anon]/1 defines the form without decl-specifiers, /2 allows
   `static`, and [dcl.constexpr]/1 allows `constexpr` only on the definition of a variable; Clang 21 rejects

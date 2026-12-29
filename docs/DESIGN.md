@@ -667,6 +667,19 @@ constant-evaluated, constant and not.
   - An outside object not usable in constant expressions has no records: its dynamic type is constexpr-unknown, met where a
     virtual call, `dynamic_cast` or `typeid` reads it (`dynUnknownAt`); a reference not usable binds an unspecified object
     (`unspecObj`), so /9's example evaluates as the draft says.
+- **[D]** (S57) Unions without an active member, active members without scalars, and the temporaries of constexpr references
+  at termination (MODEL.md 9.1's and 9.2's S57 [D]s).
+  - A constant object's values carry each union's active member as a record at the union's own path (`CVal.unionRec`), as
+    the machine's first cell of a union holds it, so copies, temporaries and the boundary carry it without a second list;
+    considered: a list beside `Consts.vals`, which every producer of values would return and `CRoot.temp` hold, and a `CVal`
+    case, which every consumer of constant values would learn.
+  - The folded form turns each record into a step of the list of initializations, the member's zero-initialization or
+    `TExpr.endActive` (new); considered: a `build` that does not zero-initialize, which every analysis of initializations
+    would learn.
+  - The termination pass destroys a constexpr reference's temporary with constant destruction after every other object with
+    static storage duration ([basic.start.term]/3). An object not usable in constant expressions with constant destruction is
+    still destroyed in /4's order: deciding its constant destruction at termination needs the constant mode's inputs at the
+    end of translation (`Consts`, `Env.callWhy`, `Env.notUsable`) carried in the program, for both tools (CLAUDE.md "Next").
 - Angelic rules (implicit object creation, integer-to-pointer) use
   candidate-set narrowing.
 - Evaluation contexts form a stack ([expr.const.reflect]/5). Effects on the
@@ -1064,7 +1077,9 @@ Where the work actually stands, and what was deliberately done out of order:
   records of the dynamic type, member and virtual calls by the snapshot's tables of final overriders, dynamic_cast and typeid
   on objects created within the evaluation, the constant mode's type_info objects, outside polymorphic objects and the
   unspecified objects of references not usable, with constexpr-unknown dynamic types, no event, read or schema field new
-  (S56, slice 3b), and so is
+  (S56, slice 3b), and unions without an active member and active members without scalars in constant objects, at the
+  boundary and in folded initializations (`TExpr.endActive`), and the temporaries of constexpr references destroyed last at
+  termination, no event, read or schema field new (S57), and so is
   overloading of functions, member functions,
   constructors and assignment operators (S3, S4); templates are not.
 - Step 1 is built for what the subset uses (S6):
