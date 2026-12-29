@@ -190,6 +190,11 @@ structure State where
   destroyed in the reverse order ([basic.start.term]/4); and whether that destruction has begun. -/
   constructed : List Nat := []
   terminating : Bool := false
+  /-- S58, S59: the allocations of the objects with static storage duration found to have constant destruction
+  ([basic.start.term]/3, [expr.const.defns]/3) outside `Program.constDestruction`: those constructed before termination,
+  decided at its start (`termFound`), and (S59) those whose construction completed during it, each decided when its
+  initialization completes (MODEL.md 9.2's S59 [I]). -/
+  termFoundL : List Nat := []
   /-- The machine is performing the constant initializations ([basic.start.static]/2) at the program's start: their
   values are those of constant expressions, whose evaluation treats every object whose lifetime did not begin within
   it as within its lifetime ([expr.const.core]/9: "a specific instance of that object ... whose lifetime and that of
@@ -1374,6 +1379,11 @@ structure Ctx where
   /-- In the lists of an initialization by an inherited constructor (`TExpr.inherit`): that constructor's
   definition and its parameters, already initialized ([class.inhctor.init]/1). -/
   inherited : Option (TFun × List Nat) := none
+  /-- S59: during termination, [expr.const.defns]/3's hypothetical destruction of an object with static storage duration (its
+  `Obj` and allocation) on the state when its initialization completes (`constEvalDestroyCells` on the query of the end of
+  translation, set by `run`), for a block variable first initialized during the destruction of the objects with static
+  storage duration and the temporaries it extends. -/
+  termEval : Option (State → Obj → Nat → Except NotConstant Unit) := none
 
 /-- Whether objects of the type have a destructor to run: a class whose destructor is not
 trivial, or an array of them ([class.dtor]/8). -/
@@ -1718,6 +1728,51 @@ constant destruction, destroyed after every other one: a variable or (S57) a tem
 def destroyedLast (prog : Program) (st : State) (a : Nat) : Bool :=
   (st.globals.find? (·.2 == a)).any (fun (id, _) => prog.constDestruction.contains id) ||
     (st.staticTemps.find? (·.2 == a)).any fun (o, _) => prog.constDestruction.contains o
+
+/-- S58: the object of the run-time allocation `a` with static storage duration: a variable's or a temporary's a reference
+extends. -/
+def termObj (st : State) (a : Nat) : Option Obj :=
+  match st.globals.find? (·.2 == a) with
+  | some (o, _) => some o
+  | none => (st.staticTemps.find? (·.2 == a)).map (·.1)
+
+/-- S58: whether destroying an object of the type invokes a function that is not constexpr ([class.dtor]/9, /13:
+`Consts.userDtors`), so that it has no constant destruction ([expr.const.defns]/3: `E` would invoke it, [expr.const.core]/2). -/
+def destroysUser (consts : Consts) (ty : Ty) : Bool :=
+  match Elab.destroyedClass ty with
+  | some c => consts.userDtors.contains c
+  | none => false
+
+/-- S58: whether the run-time allocation `a` with static storage duration is a candidate for [basic.start.term]/3 beside
+`Program.constDestruction` (`termCandidates`), with its object: within its lifetime, its destruction not trivial and invoking
+no function that is not constexpr. -/
+def termCandidate (prog : Program) (st : State) (a : Nat) : Option Obj :=
+  if destroyedLast prog st a then none else
+  match st.allocs[a]?, termObj st a with
+  | some al, some o => if al.live && needsDtor prog al.ty && !destroysUser prog.consts al.ty then some o else none
+  | _, _ => none
+
+/-- The stop of an evaluation of [basic.start.term]/3's hypothetical destruction at termination that is not in the reference
+yet (S58), naming the case. -/
+def termStop {α : Type} (r : NotConstant) : M α :=
+  stop (.notYet s!"the constant destruction at termination of an object with static storage duration ([basic.start.term]/3, [expr.const.defns]/3): {r.message}")
+
+/-- S59 (MODEL.md 9.2's S59 [I]): the objects `xs` whose construction completed during termination (a block variable with
+static storage duration first initialized during the destruction of the objects with static storage duration, [stmt.dcl]/3,
+and the temporaries it extends), each candidate (`termCandidate`) decided to have constant destruction or not when its
+initialization completes, by [expr.const.defns]/3's hypothetical destruction on a copy of its cells (`Ctx.termEval`), as
+`termFound` decides those constructed before at the start of termination: found ones in `State.termFoundL`; a rule it meets
+means none; a stop is not in the reference yet. -/
+def termDecide (c : Ctx) (xs : List Nat) : M Unit := do
+  let some f := c.termEval | return
+  for x in xs do
+    let st ← get
+    match termCandidate c.prog st x with
+    | none => pure ()
+    | some o =>
+      match f st o x with
+      | .ok () => modify fun s => { s with termFoundL := x :: s.termFoundL }
+      | .error r => if r.stops then termStop r else pure ()
 
 /-- `outsideVarF` with fuel for the chains of pointer values through outside objects (S53). -/
 def outsideVar (id : Obj) (g : Bool) (named : Bool := false) : M Loc := outsideVarF 1000 id g named
@@ -3108,8 +3163,6 @@ def exec (fuel : Nat) (c : Ctx) (s : TStmt) : M Flow :=
       else if st.staticDone.contains id then pure .normal
       else if st.staticBusy.contains id then
         ub "[stmt.dcl]/3" "control re-enters the declaration of a block variable with static storage duration recursively while it is being initialized"
-      else if st.terminating then
-        stop (.limit "the initialization of a block variable with static storage duration during the destruction of the objects with static storage duration is not modelled")
       else match c.prog.globals.find? (·.id == id), st.globals.lookup id with
         | some g, some a => do
           modify fun s => { s with staticBusy := id :: s.staticBusy }
@@ -3139,6 +3192,10 @@ def exec (fuel : Nat) (c : Ctx) (s : TStmt) : M Flow :=
           let ext := ((← get).extendedBy.lookup id).getD (← get).extended
           modify fun s => { s with staticBusy := s.staticBusy.erase id, staticDone := id :: s.staticDone,
                                    constructed := a :: ext ++ s.constructed, extended := outer }
+          -- S59: first initialized during the destruction of the objects with static storage duration (before, a limit of
+          -- the machine): constructed then, destroyed by the termination pass's worklist (`termPass`), its constant
+          -- destruction and its temporaries' decided now (`termDecide`; MODEL.md 9.2's S59 [I])
+          if (← get).terminating then termDecide c (a :: ext)
           pure .normal
         | _, _ => stop (.internal "a block variable with static storage duration without its object")
     | .caseL _ inner | .defaultL inner => exec fuel c inner       -- [stmt.switch]/6
@@ -3449,20 +3506,6 @@ def constEvalDestroyCells (q : ConstQuery) (rt : State) (o : Obj) (a : Nat) : Ex
     | .ok () _ => .ok ()
     | .error x _ => .error (stopWhy x)
 
-/-- S58: the object of the run-time allocation `a` with static storage duration: a variable's or a temporary's a reference
-extends. -/
-def termObj (st : State) (a : Nat) : Option Obj :=
-  match st.globals.find? (·.2 == a) with
-  | some (o, _) => some o
-  | none => (st.staticTemps.find? (·.2 == a)).map (·.1)
-
-/-- S58: whether destroying an object of the type invokes a function that is not constexpr ([class.dtor]/9, /13:
-`Consts.userDtors`), so that it has no constant destruction ([expr.const.defns]/3: `E` would invoke it, [expr.const.core]/2). -/
-def destroysUser (consts : Consts) (ty : Ty) : Bool :=
-  match Elab.destroyedClass ty with
-  | some c => consts.userDtors.contains c
-  | none => false
-
 /-- S58: the candidates at the start of termination for [basic.start.term]/3 beside `Program.constDestruction` (MODEL.md 9.2's
 S58 [D]): each constructed complete object with static storage duration (`State.constructed`: variables, static data
 members, block variables whose initialization completed, [stmt.dcl]/4, and the temporaries references extend to static
@@ -3505,6 +3548,45 @@ expressions, and one's of a usable object only usable objects constructed before
 def termOrder (cs : List Nat) (cd : Nat → Bool) (found : List Nat) (usable : Nat → Bool) : List Nat :=
   cs.filter (fun a => !cd a && !found.contains a) ++ cs.filter (fun a => found.contains a && !usable a) ++
     cs.filter (fun a => cd a || (found.contains a && usable a))
+
+/-- S59: the group of the termination pass (`termOrder`'s) of the constructed object with static storage duration of the
+allocation `a`: 0 without constant destruction, destroyed in /4's order; 1 found to have it (`State.termFoundL`) and not usable
+in constant expressions; 2 `Program.constDestruction`'s (`destroyedLast`) or found to have it and usable. -/
+def termGroup (prog : Program) (q : ConstQuery) (st : State) (a : Nat) : Nat :=
+  if destroyedLast prog st a then 2
+  else if st.termFoundL.contains a then (if (termObj st a).any (termUsable q) then 2 else 1)
+  else 0
+
+/-- S59 (MODEL.md 14's S59 [I]): the termination pass's worklist `rest` (allocations with their groups, `termGroup`, in
+`termOrder`'s order: groups ascending) after a destruction during which the objects `fresh` were constructed (newest first, each
+block variable before the temporaries it extends): [basic.start.term]/4 applied to the objects whose destruction has not begun,
+each fresh one destroyed before every one of its group or a later group not yet begun ([basic.start.term]/3 keeping those
+with constant destruction after the others), so in the reverse order of deemed construction within each group; one of a group
+already passed (constructed during the destruction of an object with constant destruction) is destroyed next. -/
+def termMerge (fresh rest : List (Nat × Nat)) : List (Nat × Nat) :=
+  if fresh.isEmpty then rest else
+  (fresh.filter (·.2 == 0) ++ rest.filter (·.2 == 0)) ++ (fresh.filter (·.2 == 1) ++ rest.filter (·.2 == 1)) ++
+    (fresh.filter (·.2 ≥ 2) ++ rest.filter (·.2 ≥ 2))
+
+/-- S59: the termination pass ([basic.start.term]/1, /3, /4), a worklist: each object destroyed in turn (a block variable's
+destruction marked begun, [basic.start.term]/5), then the objects whose construction completed during that destruction (block
+variables with static storage duration first initialized then, [stmt.dcl]/3, with the temporaries they extend) merged into the
+rest (`termMerge`); `fuel` bounds the number of destructions. -/
+def termPass (c : Ctx) (q : ConstQuery) (depth : Nat) : Nat → List (Nat × Nat) → M Unit
+  | _, [] => pure ()
+  | 0, _ => stop (.limit "too many objects with static storage duration destroyed at termination")
+  | fuel + 1, (a, _) :: rest => do
+    let blockVar := ((← get).globals.find? (·.2 == a)).bind fun (id, _) =>
+      if (c.prog.globals.find? (·.id == id)).any (·.block) then some id else none
+    match blockVar with
+    | some id => modify fun s => { s with staticGone := id :: s.staticGone }
+    | none => pure ()
+    let n0 := (← get).constructed.length
+    let al ← getAlloc a
+    if al.live && needsDtor c.prog al.ty then destroyObj depth c { alloc := a, path := [] } al.ty
+    let st ← get
+    let fresh := st.constructed.take (st.constructed.length - n0)
+    termPass c q depth fuel (termMerge (fresh.map fun x => (x, termGroup c.prog q st x)) rest)
 
 /-- [basic.start]: static storage is zero-initialized, then initialized in order of
 definition, then `main` is called. -/
@@ -3566,18 +3648,18 @@ def run (t : Target) (prog : Program) (depth : Nat := 200000) : Result :=
       -- of termination ([basic.start.term]/1: after main returns, before any destruction; MODEL.md 9.2's S58 [I]) by
       -- [expr.const.defns]/3's hypothetical destruction on a copy of its cells (`constEvalDestroyCells`), a stop of it not in
       -- the reference yet; the order of `termOrder`
+      -- (S59) a worklist (`termPass`): an object first constructed during termination (a block variable with static
+      -- storage duration, [stmt.dcl]/3; before, a limit of the machine), its constant destruction decided when its
+      -- initialization completes (`Ctx.termEval`, `termDecide`), destroyed after the destruction in progress and before
+      -- every object whose destruction has not begun, by groups (`termMerge`; MODEL.md 14's S59 [I])
       let st ← get
       let cd (a : Nat) : Bool := destroyedLast prog st a
       let q := Elab.ConstQuery.ofProgram t prog
       let found ← termFound prog q st
-      for a in termOrder st.constructed cd found (fun a => (termObj st a).any (termUsable q)) do
-        let blockVar := ((← get).globals.find? (·.2 == a)).bind fun (id, _) =>
-          if (prog.globals.find? (·.id == id)).any (·.block) then some id else none
-        match blockVar with
-        | some id => modify fun s => { s with staticGone := id :: s.staticGone }
-        | none => pure ()
-        let al ← getAlloc a
-        if al.live && needsDtor c.prog al.ty then destroyObj depth c { alloc := a, path := [] } al.ty
+      modify fun s => { s with termFoundL := found }
+      let order := termOrder st.constructed cd found (fun a => (termObj st a).any (termUsable q))
+      let st ← get
+      termPass { c with termEval := some (constEvalDestroyCells q) } q depth depth (order.map fun a => (a, termGroup prog q st a))
       kill ((← get).globals.map (·.2))
       pure r
     | none => stop (.internal "no main")

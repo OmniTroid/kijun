@@ -3996,8 +3996,6 @@ struct Machine {
         if (staticPhase[gi] == 2) return true;
         if (staticPhase[gi] == 1)
           return ub("[stmt.dcl]/3", "control re-enters the declaration of a block variable with static storage duration recursively while it is being initialized");
-        if (terminating)
-          return stop("limit", "the initialization of a block variable with static storage duration during the destruction of the objects with static storage duration is not modelled");
         staticPhase[gi] = 1;
         const TGlobal& g = prog.globals[gi];
         // its dynamic initialization, in the context of its declaration ([basic.start.static]/2: a
@@ -4025,6 +4023,10 @@ struct Machine {
         // completes, a constant-initialized one as if dynamically initialized
         staticPhase[gi] = 2;
         constructed.push(gi);
+        // S59: first initialized during the destruction of the objects with static storage duration (before, a limit of the
+        // machine): constructed then, destroyed by the termination pass's worklist, its constant destruction and its
+        // temporaries' decided now (termDecide in Machine.lean; MODEL.md 9.2's S59 [I])
+        if (terminating && termQ) return termConsiderAll(gi);
         return true;
       }
       case TS::CaseL: case TS::DefaultL: return exec(s.s1, flow, ret);   // [stmt.switch]/6
@@ -4396,6 +4398,105 @@ struct Machine {
       if (prog.endUserDtors[i] == types[ty].cls) return true;
     return false;
   }
+  // S58, S59: the query of the end of translation during termination (ProgQuery), and the allocations found to have constant
+  // destruction outside Program.constDestruction (State.termFoundL in Machine.lean): at the start of termination, and those
+  // whose construction completed during it, each when its initialization completed
+  const ProgQuery* termQ = nullptr;
+  Vec<u32> termFound;
+  // destroyedLast in Machine.lean: Program.constDestruction's variables (S55) and the temporaries of constexpr references (S57)
+  bool cdObj(const Obj& o) const {
+    for (u32 i = 0; i < prog.constDestruction.n; i++)
+      if (prog.constDestruction[i] == o) return true;
+    return false;
+  }
+  bool cdTemp(u32 t) const {
+    for (u32 i = 0; i < staticTemps.n; i++)
+      if (staticTemps[i].alloc == t) return cdObj(staticTemps[i].obj);
+    return false;
+  }
+  bool tempObj(u32 t, Obj& o) const {
+    for (u32 i = staticTemps.n; i > 0; i--)
+      if (staticTemps[i - 1].alloc == t) {
+        o = staticTemps[i - 1].obj;
+        return true;
+      }
+    return false;
+  }
+  // termCandidate and termDecide in Machine.lean: a candidate decided by [expr.const.defns]/3's hypothetical destruction on
+  // a copy of its cells (termEval), found ones in termFound; a stop of it not in the reference yet
+  bool termConsider(u32 a, const Obj& o) {
+    if (!allocs[a].live || !needsDtor(allocs[a].ty) || destroysUser(allocs[a].ty)) return true;
+    ConstResult r;
+    termEval(*termQ, o, a, r);
+    if (r.ok) {
+      termFound.push(a);
+      return true;
+    }
+    if (!notConstStops(r.why)) return true;
+    char why[800], m[1000];
+    if (r.why == NotConst::NotYet) snprintf(why, sizeof why, "its constant evaluation reaches %s, which is not in the reference yet", r.msg);
+    else snprintf(why, sizeof why, "%s", notConstMessage(r.why));
+    snprintf(m, sizeof m, "the constant destruction at termination of an object with static storage duration ([basic.start.term]/3, [expr.const.defns]/3): %s", why);
+    return stop("not in the reference yet", m);
+  }
+  // the constructed object gi and the temporaries it extends, the last created first
+  bool termConsiderAll(u32 gi) {
+    if (!cdObj(prog.globals[gi].obj) && !termConsider(globals[gi].alloc, prog.globals[gi].obj)) return false;
+    for (u32 j = extendedBy.n; j > 0; j--) {
+      if (extendedBy[j - 1].gi != gi) continue;
+      u32 t = extendedBy[j - 1].alloc;
+      Obj o;
+      if (!cdTemp(t) && tempObj(t, o) && !termConsider(t, o)) return false;
+    }
+    return true;
+  }
+  bool termIsFound(u32 a) const {
+    for (u32 i = 0; i < termFound.n; i++)
+      if (termFound[i] == a) return true;
+    return false;
+  }
+  // termUsable in Machine.lean: a variable by Env.notUsable, a temporary as ConstQuery::outside says
+  bool termUsable(const Obj& o) const {
+    if (o.var.v != NONE) return !termQ->notUsable(o.var);
+    TypeId ty = 0;
+    bool u = false, ok = true;
+    const char* why = "";
+    Vec<ConstQuery::Scalar> vals;
+    Vec<u32> paths;
+    bool known = termQ->outside(o, ty, u, vals, paths, ok, why);
+    free(vals.p);
+    free(paths.p);
+    return known && u;
+  }
+  // termGroup in Machine.lean
+  u32 termGroup(u32 a, bool last, bool hasObj, const Obj& o) const {
+    if (last) return 2;
+    if (!termIsFound(a)) return 0;
+    return hasObj && termUsable(o) ? 2 : 1;
+  }
+  // an entry of the termination pass's worklist (termPass): a variable's allocation (gi) or a temporary it extends
+  struct TItem {
+    u32 alloc, gi;
+    bool temp;
+    u32 group;
+  };
+  // the constructed objects from the (from+1)-th on, newest first, each variable before the temporaries it extends (the last
+  // created first), of the group `pass` (NONE: every group)
+  void termItems(u32 from, Vec<TItem>& out, u32 pass) const {
+    for (u32 k = constructed.n; k > from; k--) {
+      u32 gi = constructed[k - 1];
+      u32 g = termGroup(globals[gi].alloc, cdObj(prog.globals[gi].obj), true, prog.globals[gi].obj);
+      if (pass == NONE || g == pass) out.push(TItem{globals[gi].alloc, gi, false, g});
+      for (u32 j = extendedBy.n; j > 0; j--) {
+        if (extendedBy[j - 1].gi != gi) continue;
+        u32 t = extendedBy[j - 1].alloc;
+        Obj o;
+        bool has = tempObj(t, o);
+        u32 gt = termGroup(t, cdTemp(t), has, o);
+        if (pass == NONE || gt == pass) out.push(TItem{t, gi, true, gt});
+      }
+    }
+  }
   bool runProgram(u64& exitValue) {
     for (u32 i = 0; i < prog.globals.n; i++) {
       const TGlobal& g = prog.globals[i];
@@ -4448,102 +4549,48 @@ struct Machine {
     // if it was constructed
     terminating = true;
     // [basic.start.term]/3: an object with constant destruction after every other one (S55: those whose destruction
-    // invokes a user-provided constexpr destructor, Program.constDestruction; the others' destruction has no effect)
-    auto cdObj = [&](const Obj& o) {
-      for (u32 i = 0; i < prog.constDestruction.n; i++)
-        if (prog.constDestruction[i] == o) return true;
-      return false;
-    };
-    auto cd = [&](u32 gi) { return cdObj(prog.globals[gi].obj); };
-    // S57: the temporaries of constexpr references with constant destruction too (before, just after their reference)
-    auto cdTemp = [&](u32 t) {
-      for (u32 i = 0; i < staticTemps.n; i++)
-        if (staticTemps[i].alloc == t) return cdObj(staticTemps[i].obj);
-      return false;
-    };
-    // S58: the others whose destruction is not trivial and invokes no function that is not constexpr (termCandidates in
-    // Machine.lean), each found to have constant destruction or not at the start of termination by [expr.const.defns]/3's
-    // hypothetical destruction on a copy of its cells (termEval), a stop of it not in the reference yet; the order of
-    // termOrder: those without constant destruction in /4's order, then those found to have it not usable in constant
-    // expressions, then the usable ones with Program.constDestruction's, each group in the reverse order of deemed
-    // construction
+    // invokes a user-provided constexpr destructor, Program.constDestruction; S57: the temporaries of constexpr references
+    // among them); S58: the others whose destruction is not trivial and invokes no function that is not constexpr
+    // (termCandidates in Machine.lean), each found to have constant destruction or not at the start of termination by
+    // [expr.const.defns]/3's hypothetical destruction on a copy of its cells (termEval), a stop of it not in the reference
+    // yet; the order of termOrder: those without constant destruction in /4's order, then those found to have it not usable
+    // in constant expressions, then the usable ones with Program.constDestruction's, each group in the reverse order of
+    // deemed construction
     ProgQuery q(prog);
-    Vec<u32> found;
-    auto tempObj = [&](u32 t, Obj& o) {
-      for (u32 i = staticTemps.n; i > 0; i--)
-        if (staticTemps[i - 1].alloc == t) {
-          o = staticTemps[i - 1].obj;
-          return true;
-        }
-      return false;
-    };
-    auto candidate = [&](u32 a, const Obj& o) {
-      if (!allocs[a].live || !needsDtor(allocs[a].ty) || destroysUser(allocs[a].ty)) return true;
-      ConstResult r;
-      termEval(q, o, a, r);
-      if (r.ok) {
-        found.push(a);
-        return true;
+    termQ = &q;
+    for (u32 k = constructed.n; k > 0; k--)
+      if (!termConsiderAll(constructed[k - 1])) return false;
+    // S59: a worklist (termPass in Machine.lean): an object first constructed during termination (a block variable with
+    // static storage duration, [stmt.dcl]/3; before, a limit of the machine), its constant destruction decided when its
+    // initialization completes (termConsiderAll in StaticInit), destroyed after the destruction in progress and before every
+    // object whose destruction has not begun, by groups (termMerge; MODEL.md 14's S59 [I])
+    Vec<TItem> items;
+    for (u32 pass = 0; pass < 3; pass++) termItems(0, items, pass);
+    for (u32 i = 0; i < items.n; i++) {
+      TItem it = items[i];
+      if (!it.temp && prog.globals[it.gi].block) staticPhase[it.gi] = 3;
+      u32 n0 = constructed.n;
+      if (allocs[it.alloc].live && needsDtor(allocs[it.alloc].ty) && !destroyObj(Loc{it.alloc, {}, 0}, allocs[it.alloc].ty)) {
+        free(items.p);
+        return false;
       }
-      if (!notConstStops(r.why)) return true;
-      char why[800], m[1000];
-      if (r.why == NotConst::NotYet) snprintf(why, sizeof why, "its constant evaluation reaches %s, which is not in the reference yet", r.msg);
-      else snprintf(why, sizeof why, "%s", notConstMessage(r.why));
-      snprintf(m, sizeof m, "the constant destruction at termination of an object with static storage duration ([basic.start.term]/3, [expr.const.defns]/3): %s", why);
-      return stop("not in the reference yet", m);
-    };
-    for (u32 k = constructed.n; k > 0; k--) {
-      u32 gi = constructed[k - 1];
-      if (!cd(gi) && !candidate(globals[gi].alloc, prog.globals[gi].obj)) return false;
-      for (u32 j = extendedBy.n; j > 0; j--) {
-        if (extendedBy[j - 1].gi != gi) continue;
-        u32 t = extendedBy[j - 1].alloc;
-        Obj o;
-        if (!cdTemp(t) && tempObj(t, o) && !candidate(t, o)) return false;
+      if (constructed.n == n0) continue;
+      // termMerge: the objects constructed during it, newest first, each before the rest of its group and of the later ones
+      Vec<TItem> fresh, merged;
+      termItems(n0, fresh, NONE);
+      for (u32 j = 0; j <= i; j++) merged.push(items[j]);
+      for (u32 g = 0; g < 3; g++) {
+        for (u32 j = 0; j < fresh.n; j++)
+          if (fresh[j].group == g) merged.push(fresh[j]);
+        for (u32 j = i + 1; j < items.n; j++)
+          if (items[j].group == g) merged.push(items[j]);
       }
+      free(fresh.p);
+      free(items.p);
+      items = merged;
     }
-    auto isFound = [&](u32 a) {
-      for (u32 i = 0; i < found.n; i++)
-        if (found[i] == a) return true;
-      return false;
-    };
-    // termUsable in Machine.lean: a variable by Env.notUsable, a temporary as ConstQuery::outside says
-    auto usable = [&](const Obj& o) {
-      if (o.var.v != NONE) return !q.notUsable(o.var);
-      TypeId ty = 0;
-      bool u = false, ok = true;
-      const char* why = "";
-      Vec<ConstQuery::Scalar> vals;
-      Vec<u32> paths;
-      bool known = q.outside(o, ty, u, vals, paths, ok, why);
-      free(vals.p);
-      free(paths.p);
-      return known && u;
-    };
-    auto group = [&](u32 a, bool last, bool hasObj, const Obj& o) -> u32 {
-      if (last) return 2;
-      if (!isFound(a)) return 0;
-      return hasObj && usable(o) ? 2 : 1;
-    };
-    for (u32 pass = 0; pass < 3; pass++)
-    for (u32 k = constructed.n; k > 0; k--) {
-      u32 gi = constructed[k - 1];
-      if (group(globals[gi].alloc, cd(gi), true, prog.globals[gi].obj) == pass) {
-        if (prog.globals[gi].block) staticPhase[gi] = 3;
-        u32 a = globals[gi].alloc;
-        if (allocs[a].live && needsDtor(allocs[a].ty) && !destroyObj(Loc{a, {}, 0}, allocs[a].ty)) return false;
-      }
-      // the temporaries it extends, just after it ([class.temporary]/11), the last created first
-      for (u32 j = extendedBy.n; j > 0; j--) {
-        if (extendedBy[j - 1].gi != gi) continue;
-        u32 t = extendedBy[j - 1].alloc;
-        Obj o;
-        bool has = tempObj(t, o);
-        if (group(t, cdTemp(t), has, o) != pass) continue;
-        if (allocs[t].live && needsDtor(allocs[t].ty) && !destroyObj(Loc{t, {}, 0}, allocs[t].ty)) return false;
-      }
-    }
-    free(found.p);
+    free(items.p);
+    termQ = nullptr;
     for (u32 i = 0; i < globals.n; i++) allocs[globals[i].alloc].live = false;
     if (r.kind != VK::Int) return internal("main did not return an int");
     exitValue = r.i;
