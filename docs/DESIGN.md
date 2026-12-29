@@ -353,6 +353,14 @@ Recursive front-end code, including every generated traversal, checks the
 remaining host stack on entry and continues on a new stack segment, so those
 limits decide when translation stops.
 
+The constant evaluation of calls (component 7, S52) has the two limits of [implimits] as policy entries,
+`constexprDepth` (512 nested invocations of constexpr functions) and `constexprSteps` (1,048,576 full-expressions
+evaluated in one constant evaluation); the machine's own fuel and step limit are larger in the constant mode, so the
+policy decides, except for a loop that evaluates no full-expression, which meets the machine's step limit (a stop). The
+reference has no stack segments yet: it evaluates 5,001 nested invocations and runs out of memory at 20,000 under a 4 GB
+limit; the C++ tool, on a 2 GB stack, evaluates 20,000 and stops at 100,000 on its machine's nesting limit. Larger `--constexpr-depth` values are unsupported until the host-stack check
+exists (Limits).
+
 ## Components
 
 ### 1. Policy object
@@ -385,7 +393,17 @@ angled search list of the phase-7 modes ends with the directory of the implement
 (`lib/include`, `--lib-include` of both tools), and the strings `what()` of `std::exception`,
 `std::bad_cast` and `std::bad_typeid` return, in the header; and (S34) of the `type_info` objects: one per
 type, `name()` the Itanium mangled name, `before` the names' byte-by-byte collation, `hash_code` FNV-1a of
-the name, their dynamic type `std::type_info` itself, and that they are never destroyed (component 12). The policy is read by semantic analysis, never by the evaluator: semantic analysis
+the name, their dynamic type `std::type_info` itself, and that they are never destroyed (component 12); and (S52) the
+limits of constant evaluation, implementation-defined ([implimits]; `--constexpr-depth N`, `--constexpr-steps N` of both
+tools): `constexprDepth`, the depth of recursive constexpr function invocations in one constant evaluation ("Recursive
+constexpr function invocations [512]"; Clang's `-fconstexpr-depth` and GCC's `-fconstexpr-depth=` default to 512), and
+`constexprSteps`, the full-expressions evaluated within one core constant expression ("Full-expressions evaluated within
+a core constant expression [1 048 576]"; Clang's `-fconstexpr-steps` counts 1,048,576 steps of its own, GCC has
+`-fconstexpr-loop-limit=262144` and `-fconstexpr-ops-limit=33554432` instead). An evaluation that would exceed one is not
+a core constant expression ([expr.const.core]/2's limits bullet): ill-formed where a constant expression is required,
+dynamic initialization for a variable with static storage duration, a potentially-constant variable not usable. A test
+near either limit tests the policy, not the draft (MODEL.md 14, S52). Semantic analysis passes them to the machine's
+constant mode with each evaluation (`ConstQuery`). The policy is read by semantic analysis, never by the evaluator: semantic analysis
 records each decision in the typed tree. For the order, elaboration marks every construct whose
 order the draft leaves open, and one sequencing step (`formal/Cxx/Sema/Sequencing.lean`, which
 lists the constructs and the rules) writes the policy's order into each mark once the translation
@@ -554,6 +572,26 @@ constant-evaluated, constant and not.
   quantities ("Recursive constexpr function invocations", "Full-expressions evaluated within a core constant
   expression") and Clang's `-fconstexpr-depth` and `-fconstexpr-steps` defaults; exceeding one is [expr.const.core]/2's
   limits bullet, not a core constant expression. The slices are in CLAUDE.md's "Next".
+- **[D]** (S52) Slice 1: how semantic analysis reaches the machine. Chosen within the time box: (a), the hook.
+  `Env.constHook : ConstQuery → TExpr → Except NotConstant CVal`, a field of `Env` whose type mentions no `Env`
+  (`Elab.ConstQuery`: the target, the `Program` snapshot, `Consts`, `Env.callWhy` and `Env.notUsable` as closures over the
+  state at the point, the policy's two limits), set by `translateWithLog` to `Eval.constEvalCall`
+  (`Cxx/Eval/Const.lean`, which imports the machine); its default is S51's stop. Weighed against (b), moving `TExpr`,
+  `TStmt`, `TFun`, `Program`, `Layouts` and their helpers from `Elab.lean` to a module below both: (a) adds one field,
+  one structure and one module (no definition moves, so no proof's imports or statements change and every proof built
+  unchanged); (b) would move several thousand lines that eleven proof files import, and the C++ mirror has no module
+  cycle to break either way (`lang::constEvalCall`, declared in `lang.h` with `lang::ConstQuery`, which `Sema::Query`
+  implements over `Sema`'s state; `NotConst` moved from `Sema` to `lang.h`). The snapshot is `Env.snapshot`: the
+  definitions that have ended (`Env.bodies`, the functions that are not members, added where `Env.defined` gets them, and
+  `Env.methods`), the tables of functions and variables, the layouts and the const objects; the C++ machine runs over
+  `prog` as analysis has built it, finding definitions through the query (`Machine::defn`). The program's other tables
+  (`vtables`, `dynClasses`, `excClasses`, `typeInfos`, the exception objects) are not in it: what needs them stops in slice
+  1 (member calls, throws, `typeid` reach an internal stop, a `not in the reference yet`). Open orders: the constant mode
+  reads every `unset` order as written ([intro.execution]/16) instead of sequencing the snapshot (the C++ tool sequences
+  the shared tree in place at the end, so it cannot sequence a copy cheaply; one reading in both tools, costing nothing);
+  a parameter without a recorded point of destruction ends when its function exits, which is what the sequencing step
+  gives every parameter the constant mode creates (scalars). Cost (a performance item, CLAUDE.md "Next"): each evaluation builds the
+  snapshot's list of definitions (Lean) and makes a fresh machine; nothing is reused across points.
 - Angelic rules (implicit object creation, integer-to-pointer) use
   candidate-set narrowing.
 - Evaluation contexts form a stack ([expr.const.reflect]/5). Effects on the
@@ -932,7 +970,12 @@ Where the work actually stands, and what was deliberately done out of order:
   agreement of declarations, implicitly inline, literal classes by their constexpr constructors and destructors) with
   the two invocation rules of [expr.const.core]/2 decidable without evaluating a body (a non-constexpr function, an
   undefined constexpr function; the call of a defined one stops), no event, read or schema field new (S51; component
-  7 records the design of the constant evaluation of calls), and so is
+  7 records the design of the constant evaluation of calls), and the constant evaluation of calls of constexpr functions
+  over scalars in the machine's constant mode, run by semantic analysis at the point through a hook, each bullet of
+  [expr.const.core]/2 the machine meets a cited check, the depth of constexpr invocations and the count of
+  full-expressions policy entries ([implimits]), for static_assert-declarations, constexpr and potentially-constant
+  variables, enumerators, bit-field widths, case labels, narrowing, static data members and the constant initialization
+  of variables with static storage duration, no event, read or schema field new (S52, slice 1 of component 7), and so is
   overloading of functions, member functions,
   constructors and assignment operators (S3, S4); templates are not.
 - Step 1 is built for what the subset uses (S6):

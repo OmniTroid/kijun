@@ -1210,6 +1210,14 @@ MemPtr  = null | (cls, member, up | down)                     [conv.mem]/2, [exp
 in constant expressions ([expr.const.core]). `err` bits carry a concrete
 payload; `indet` bits do not.
 
+**[D]** (S52) The subset's machine has `Mode` as `State.cmode` (C++ `Machine::cq`): none in reference execution, the
+constant mode's query otherwise (`ConstMode`, section 9.2's S52 [D]; both constant modes are one until
+`std::is_constant_evaluated` enters the subset). In the constant mode the state also counts the full-expressions
+evaluated (`State.cexprs`, [implimits]) and holds the objects whose lifetime did not begin within the evaluation, each
+an allocation made the first time the evaluation names it with whether it is usable in constant expressions
+(`State.outside`): "readable-in-this-evaluation" above. Reference execution never sets them, and every check they feed
+is a no-op there (`outside` is empty, `cmode` none).
+
 **[I]** (S18, `MemPtrV` in `formal/Cxx/Sema/MemPtr.lean`, mirrored by `src/lang/memptr.h`) A pointer to
 data member value of type `T X::*` that is not null is the class `cls` of which the original member is
 a direct member, the member's path there (`[k]`, or `[k, j]` for the member `j` of an anonymous union
@@ -2088,8 +2096,8 @@ S51), and `whyNot` takes, for the invocation of a function, what `Env.callWhy f 
   and a variable's initialization is then dynamic (`constexpr-fn-undefined-dynamic-order.cpp`, which Clang and GCC run
   alike);
 - `constexprCall`, the invocation of a defined constexpr function: its constant evaluation, which [dcl.constexpr]/4 makes
-  that of an equivalent non-constexpr function, is not in the reference yet (`NotConstant.stops`; DESIGN.md component 7
-  says how it will be: the machine's constant mode). Where a constant expression is required it stops ("the constant
+  that of an equivalent non-constexpr function, was not in the reference in S51 (`NotConstant.stops`); since S52 it is
+  the machine's constant mode's (the S52 [D] below), and what follows describes S51. Where a constant expression is required it stops ("the constant
   evaluation of a call of a constexpr function is not in the reference yet"), and so does a variable with static storage
   duration whose initializer has one (`Env.classify` through `Env.constStop`: the draft may make it constant
   initialization, `later-constexpr-fn-namespace-init.cpp`, where Clang and GCC return 5), a constexpr variable or
@@ -2125,17 +2133,106 @@ readings, chosen: a constexpr target is never ruled out without evaluating; [exp
 needs the evaluation too). Overriding is unaffected: a constexpr virtual function may be overridden by a non-constexpr
 one and the reverse ([class.virtual] asks nothing of it; `constexpr-fn-virtual.cpp`).
 
-**[I]** (S51) Where the first operand `whyNot` meets that is not constant is a call of a defined constexpr function and a
-later one would make the expression not constant (`f() + g()` with `g` not constexpr), the expression stops; it is never
-called ill-formed for a rule its evaluation might not reach first.
+**[I]** (S51, rewritten by S52) Where the first operand `whyNot` meets that is not constant is a call of a defined
+constexpr function, S51 stopped. Since S52 the whole expression is evaluated by the machine's constant mode in lexical
+order ([intro.execution]/16), so the rule named is the one its evaluation meets first: `f() + g()` with `g` not constexpr
+is ill-formed by "an invocation of a non-constexpr function" after `f()`'s evaluation (or by the first rule `f`'s body
+meets). Where the first operand `whyNot` meets is not constant for another rule (`n + f()` with `n` not usable), that
+rule is named without evaluating the call: the operand is evaluated in every order, so the expression is not constant
+whatever the call gives. No expression is called ill-formed for a rule its evaluation does not reach.
 
 [dcl.constexpr]/3: a constexpr function is constexpr-suitable unless it is a coroutine, which the subset cannot write
 (no coroutine keyword is parsed), so there is nothing to check. /5: the specifier is not part of the function's type, so
 `Fun.same` and the table of functions are unchanged and `int bar(int, int) {}` after `constexpr int bar(int, int) {}` is
 a redefinition ([basic.def.odr]/2, "redefinition of 'bar'", as the example's comment and GCC 16 say; Clang 21 names /1,
 "non-constexpr declaration of 'bar' follows constexpr declaration"; `ill-constexpr-fn-redefinition.cpp`). A body that is
-not a constant expression (`constexpr int f() { return h(); }` with `h` not constexpr, in a static_assert) stops: Clang
-and GCC diagnose it at the call; it becomes ill-formed with the constant mode.
+not a constant expression (`constexpr int f() { return h(); }` with `h` not constexpr, in a static_assert) stopped in
+S51; since S52 it is ill-formed, as Clang and GCC diagnose it at the call (`ill-constexpr-fn-body-non-constexpr-call.cpp`).
+
+**[D]** (S52) The constant evaluation of calls of constexpr functions, slice 1: the machine's constant mode (DESIGN.md
+component 7) on bodies over scalars.
+- Entry. `Eval.constEvalCall q e` (`Cxx/Eval/Const.lean`; C++ `lang::constEvalCall` in `machine.cpp`, declared in
+  `lang.h`) evaluates `e` as a core constant expression and gives `Except NotConstant CVal`. Semantic analysis reaches it
+  through `Env.constHook` (a field whose type is `ConstQuery → TExpr → Except NotConstant CVal`, `Elab.ConstQuery`
+  mentioning no `Env`), which `translateWithLog` sets; its default answers `constexprCall`, S51's stop
+  (`constCall_default`). `Env.constCall e` passes the query at the point: the target, the program's snapshot
+  (`Env.snapshot`: the definitions that have ended, `Env.bodies`, kept with `Env.defined` at the end of each function
+  definition, and `Env.methods`; the tables of functions and variables, the layouts, the const objects; no globals), what
+  constant evaluation knows (`Env.consts`), `Env.callWhy`, `Env.notUsable`, and the policy's limits. C++ `Sema::Query`
+  implements `lang::ConstQuery` over `Sema`'s state, its snapshot `prog` as analysis has built it (`prog.funs`, the
+  definitions that have ended).
+- A fresh state: no output, no program start, `constPhase` unset, `State.cmode` set (`ConstMode`: `Consts`, `callWhy`,
+  `notUsable`, the limits), `State.cexprs` the full-expressions evaluated, `State.outside` the objects whose lifetime did
+  not begin within the evaluation (C++ `Machine::cq`, `cexprs`, `outside`). The expression is evaluated as one
+  full-expression (`fullExprD`), the machine's fuel `constFuel` and step limit (64 per full-expression the policy allows,
+  plus 1,000,000) larger than the policy's limits allow, so the policy decides (DESIGN.md "Termination").
+- Orders: the snapshot is not sequenced yet (the sequencing step runs at the end of translation); the constant mode
+  reads every `unset` order as written ([intro.execution]/16, `unsequenced`, `inOrder`, the parameters' `initParams`;
+  `unsequenced_unset_const`, `inOrder_unset_const`), what `Sequencing.fix .written` records, whatever `--order` says;
+  parameters not yet given a point of destruction end when their function exits (`paramEnds`; every parameter the
+  constant mode creates is of scalar type, for which `Sequencing.paramAtEnd` gives that under either choice).
+- Checks, each a cited step where the machine meets it ([expr.const.core]/2's bullets, in this draft's order):
+  - control passing through a block variable with static storage duration not usable in constant expressions
+    (`exec`'s `staticInit`: `NotConstant.staticVar`; one usable is not initialized again, its values those `Consts`
+    has: the draft's example `test()`, `constexpr-fn-static-local.cpp`); `Env.keepStatics` keeps a function body's block
+    statics in `Env.consts`, `potential`, `unread`, `cxVars` after the body (C++ never drops them);
+  - an invocation (`invoke`'s `.call`, `constInvoke`): `Env.callWhy` at the point (`call` for a non-constexpr function,
+    `undefinedConstexpr` for one not defined there, the implementation's library a stop); a member function call
+    (`.mcall`) stops (slice 4, `this`; a virtual call slice 3);
+  - the limits ([implimits]): `call` counts the depth of constexpr invocations against `Policy.constexprDepth`
+    (`NotConstant.limit "recursive constexpr function invocations [512]"`), `fullExprD` the full-expressions against
+    `Policy.constexprSteps` (`"full-expressions evaluated within a core constant expression [1048576]"`);
+  - undefined or erroneous operations: every `.undefined` and `.erroneous` stop of the machine is the bullet, with its
+    message (`stopWhy`, `NotConstant.operation`): division by zero, signed overflow, shifts, a past-the-end
+    indirection, a read of an erroneous value ([basic.indet]/1: a local without an initializer has an erroneous value in
+    this draft, and its read is erroneous behavior);
+  - the arithmetic bullet on floating point: `fneg` and `farith` check `FloatArith.constantOk` on their operands and
+    result, as `constEval` does (`NotConstant.undefined`); results of floating type are free (the encodings `CVal.int`
+    holds);
+  - the lvalue-to-rvalue conversion (`readAt`, `readUChar`, `checkConstRead`): an object whose lifetime did not begin
+    within the evaluation is read only if usable in constant expressions (`read`; a reference not usable `unknownRef`, a
+    temporary not usable `readTemp`); `std::nullptr_t` glvalues are not read;
+  - a modification (`writeAt`): of an object whose lifetime did not begin within the evaluation, `modification`;
+  - a throw-expression or a rethrow (`constThrow`): `exception`, no handler being within an evaluation of slice 1 (one
+    within a try block of the evaluation stops, slice 4);
+  - the machine's `.limit`, `.internal` and `.notYet` stops are `NotConstant.notYet` (a stop, never ill-formed), its
+    `.unspecified` `unspecified`, `std::terminate` `exception`.
+- Objects with static storage duration (and those of enclosing blocks a static_assert-declaration names) are allocations
+  made on demand (`outsideVar`, [expr.const.core]/9's "specific instance"): of a variable usable in constant expressions
+  from `Consts.vals`, its scalars by their paths (members and elements by the machine's paths: `a[i]` of a constexpr
+  array, `constexpr-fn-global-read.cpp`), of any other one without values, its reads and modifications not constant. An
+  object of class type, a value of pointer or pointer to member type, or a usable variable whose value `Consts` does not
+  represent stops (slice 2).
+- The boundary (`resultVal`, C++ in `constEvalCall`): an integer, `bool`, enumeration or floating-point result converts
+  to `CVal.int` of the same value or encoding (`resultVal_int`); a pointer, pointer to member or class result stops,
+  naming the slice that lifts it (`resultVal_ptr`, `resultVal_obj`). Also stops in slice 1: a parameter or result of
+  pointer or reference type (`constInvoke`, slice 2), an object of class type created within the evaluation (`alloc`,
+  slices 2 and 3), a class prvalue result (`noResult`, slice 3).
+- Semantic analysis (`Elab.lean`, C++ `sema.cpp`): `Env.constValue` is today's `constEval`, `constPtr`, `constMemPtr`
+  where one gives a value, the constant mode only where they give none and `whyNot` names `constexprCall`
+  (`constValue_constEval`, `constValue_not_call`); `Env.constInt` its integer. Its sites: static_assert's condition
+  (`Env.assertVerdict`, `assertVerdict_old`), enumerators, bit-field widths, case labels and [dcl.init.list]/7's narrowing
+  (`Env.constInt`), and `Env.constStop` (a rule ill-formed where a constant expression is required with the rule in the
+  message, a stop a stop, otherwise nothing: dynamic initialization); and `elabVar`'s folding (`Env.foldStep`,
+  `Env.foldCalls`, C++ `foldCalls`) for a constexpr variable, a potentially-constant one and every variable with static
+  storage duration (namespace scope, block statics, static data members): each initialization expression whose first rule
+  is `constexprCall` is replaced by the literal of the value the constant mode gives (`Env.litOfVal` of its scalar's type),
+  so `constexprVerdict`, `Env.storeConst`, `TGlobal.classify` (constant initialization, [basic.start.static]/2),
+  `Env.foldInit` and the machine's constant phase never invoke the function; a rule makes a constexpr variable ill-formed
+  ([dcl.constexpr]/6, `Env.constexprError`), a potentially-constant one not usable, and a variable with static storage
+  duration dynamically initialized (where the machine then runs the call: `constexpr-fn-dynamic-order.cpp`,
+  `-modification-dynamic-order`, `-unusable-dynamic-order`, `-throw-dynamic.cpp` (std::terminate),
+  `ub-constexpr-fn-division-dynamic.cpp`); a stop stays a stop. An initialization without such a call is unchanged
+  (`foldCalls_old`), so `constInit_mono` holds as it was. [I] The folded literal stands for the value [dcl.constexpr]/4
+  gives the call at run time too: within a constant evaluation the open orders are lexical, and a constant evaluation's
+  side effects are on objects created within it, so no order the policy chooses at run time could give another value.
+- What stops, and which slice of CLAUDE.md "Next" lifts it: pointer and reference parameters and results, objects of class
+  type created within the evaluation or read from outside it, pointer values of outside objects (slice 2); class
+  results, constructors and destructors, virtual calls (slice 3); member function calls with `this`, handlers within the
+  evaluation (slice 4); a loop without a full-expression that never ends meets the machine's step limit (a stop, not
+  [implimits]'s; Clang and GCC reject `for (;;) {}` by their step limits).
+- No bug of earlier steps was found: every earlier outcome, message, layout and log is unchanged but those of programs
+  whose constant expressions or constant initializers call constexpr functions (section 14, S52).
 
 ### 9.3 Nondeterminism in reference mode
 
@@ -3865,6 +3962,48 @@ and `Env.inClass` in `formal/Cxx/Sema/Elab.lean`):
   called an in-class definition of an assignment operator whose return type is const-qualified (`const S
   operator=(const S&) { ... }`) ill-formed, its body's analysis losing the return type's const (since S39;
   `assign-const-return-in-class.cpp`).
+- **[D]** (S52) The constant evaluation of calls of constexpr functions over scalars (section 9.2's S52 [D]; DESIGN.md
+  component 7). Lifted: `later-constexpr-fn-static-assert.cpp`, `-variable`, `-namespace-init`, `-enumerator`,
+  `-case-label`, `-bit-field`, `-narrowing`, `-static-member` (now `constexpr-fn-static-member-init.cpp`), `-block-static`,
+  `-const-variable-read` run as `constexpr-fn-*.cpp`; `later-constexpr-fn-virtual-call.cpp`, `-temporary-destructor`,
+  `-constant-destruction`, `-inherited-constructor`, `later-constexpr-constructor.cpp` and
+  `later-static-assert-message-expression.cpp` keep stopping, all but the third and the last now at the constant mode's
+  stop for the member call, the class temporary or the class result (slices 3 and 4), and 7 of the 16 catalogue
+  `.ce.cpp` and `.tu.cpp` probes of [class.cdtor] and [dcl.type.cv]/4 in constant evaluation stop there too (slice 3).
+  Probed with Clang 21 and GCC 16 (`-std=c++26`), both accepting and running alike (`constexpr-fn-*.cpp`): return,
+  if/else chains, switch with case, default and break, for, while, do, break and continue, blocks, locals modified by
+  `=`, compound assignment, `++` and `--`, parameters by value modified, default arguments reading a constexpr variable,
+  recursion (factorial, Fibonacci, mutual through a declaration, 100 deep), a constexpr function calling one defined
+  after it and before the point, reads of constexpr and const integer globals and of a constexpr array's elements, the
+  draft's `test()` with `static const` and `static constexpr` locals, `static constexpr int k` in a body, constexpr and
+  const locals, case labels inside a body, static member functions, namespaces and using-declarations, enumeration,
+  bool and unsigned results, floating-point arithmetic; `int x = f();` at namespace scope read by an earlier dynamic
+  initialization: 5 with `f` constant, 0 (dynamic) with `f` reading or modifying a non-const global or a const global
+  that is not constant-initialized; both reject, as the draft does: a call of a non-constexpr function in the body, one
+  of a constexpr function undefined at the point (`constexpr int g(); constexpr int f() { return g(); }
+  static_assert(f() == 1);`), a read and a write of a non-const global, a parameter passed from a static_assert in a
+  function body, division by zero, signed overflow, `1 << 40`, a read of an uninitialized local (erroneous in this
+  draft, [basic.indet]/1), `static int k` in the body, a throw, a subscript past the end of a constexpr array, 10,000
+  nested invocations, 2,000,000 iterations (`ill-constexpr-fn-*.cpp`); and a dynamic initialization whose constant
+  evaluation throws runs into std::terminate in both ([basic.start.dynamic]/8, `constexpr-fn-throw-dynamic.cpp`). One
+  deviation: Clang accepts an infinite floating-point result from finite operands in a body (catalogue
+  `float-overflow-constant`, probe 5). Implementation-defined limits ([implimits]), no dialect deviation: Clang's
+  `-fconstexpr-depth` and GCC's `-fconstexpr-depth=` default to 512 (511 nested calls of `r(x - 1)` from `r(511)`, 512
+  invocations, accepted by both and by the policy's default; `r(512)` rejected by all three); Clang's `-fconstexpr-steps`
+  (1,048,576 steps of its own) accepts a loop of 300,000 iterations, GCC's `-fconstexpr-loop-limit` (262,144 iterations)
+  rejects it, the policy (1,048,576 full-expressions) accepts it and rejects 2,000,000 iterations, as both do; Clang and
+  GCC reject `for (;;) {}` in a body by their limits, the subset stops at the machine's step limit (no [implimits]
+  quantity counts statements). A test near either limit tests the policy, not the draft; `constexpr-fn-depth-policy.cpp`
+  and `-steps-policy.cpp` run under small values (`// expect constexpr-depth 8:`, `// expect constexpr-steps 20:`, checked
+  by `run.py` and compared by `agreement.sh`). The reference evaluates 5,001 nested invocations under `--constexpr-depth
+  5001` (0.3 s) and runs out of memory at 20,000 under a 4 GB limit; the C++ tool evaluates 20,000 (0.2 s) and at 100,000
+  meets its machine's nesting limit (a stop, "evaluation nested too deeply"). Rechecked
+  for a body now being evaluated: S51's [I]s on "undefined" at the point (unchanged: the constant mode asks `Env.callWhy`
+  at each invocation it meets, so [dcl.constexpr]/1's `small(2)` and `large(4)` still both stop, at `pixel`'s constructor,
+  slice 3) and on virtual calls (unchanged, slice 3), and the first-operand [I] (rewritten, section 9.2); S33's and S40's
+  [I]s on the implementation's library (its functions are not constexpr: an invocation of one in a body stops, "a
+  function of the implementation's library"); S48's [I] on two temporaries being two objects and S49's on pointers into
+  temporaries (unchanged: no class temporary is created by the constant mode in slice 1).
 - **[I]** (S40) `constexpr` or `inline` on an anonymous union stops ("'constexpr' or 'inline' on an anonymous
   union is not in the reference yet"): [class.union.anon]/1 defines the form without decl-specifiers, /2 allows
   `static`, and [dcl.constexpr]/1 allows `constexpr` only on the definition of a variable; Clang 21 rejects
@@ -6042,9 +6181,12 @@ Interim simplifications, each to be replaced as the build order advances:
   `tests/run/agreement.sh` compares the two implementations under both orders.
 - **[D]** [intro.execution]/16: in an evaluation as a core constant expression the open orders
   are lexical. The initializer of a constant-initialized variable therefore gets the order as
-  written whatever the policy. In the subset no constant expression has a side effect, so the
-  difference is not observable yet; it will be with the constant evaluation of calls of constexpr functions (S51
-  declares them and evaluates none).
+  written whatever the policy. Since S52 the machine's constant mode evaluates bodies of constexpr functions, whose
+  open orders it reads as written (section 9.2's S52 [D]: the snapshot it runs is not sequenced yet), whatever
+  `--order` says. The difference is still not observable: a constant evaluation's side effects are on objects created
+  within it, and each operand's evaluation is its own (`constexpr-fn-lexical-order.cpp` gives the same under
+  `--order rtl`); a program that observed it would have undefined behavior by [intro.execution]/10, which the constant
+  mode diagnoses as the machine does.
 - **[D]** The evaluator executes decisions semantic analysis records in the typed tree (DESIGN.md,
   build order). Made there now, besides conversions, the functions chosen (calls name the
   definition semantic analysis selected, by its key) and the order of evaluation (above):
