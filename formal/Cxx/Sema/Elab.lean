@@ -5299,6 +5299,23 @@ the machine's messages; S55: the snapshot's too). -/
 def Env.nontrivialCtors (env : Env) : List ClassId :=
   (env.classes.filter fun ci => ci.ctors.any (fun c => c.user || c.inh.isSome) || !ci.trivialDefault || !ci.trivialCopy).map (·.id)
 
+/-- [class.virtual]/2: the tables of final overriders of the polymorphic classes complete so far, for the machine's virtual
+calls ([expr.call]/2; `Program.vtables`): for each virtual function of each base class subobject, its final overrider, how far
+up the final overrider's object is from the object of the virtual function's class, and, for a covariant return type, the
+conversion of its result to the virtual function's return type ([class.virtual]/9, [expr.call]/5). A function of the state
+at the point (S56, DESIGN.md component 7, (a)): each class's table is decided at its closing brace (`ClassInfo.virtuals`),
+so it is the same at every later point, `Elab.finish`'s included. -/
+def Env.vtables (env : Env) : List VTable :=
+  (env.classes.filter (!·.virtuals.isEmpty)).map fun ci =>
+    ({ cls := ci.id, entries := ci.virtuals.map fun v =>
+        { fn := v.fn, sub := v.sub, final := v.over, this := v.this, pure := v.overPure, ret := v.retConv } } : VTable)
+
+/-- [expr.dynamic.cast]/9: the base class subobjects of each polymorphic class complete so far (`Program.dynClasses`,
+`Env.dynClassOf`, which `Consts.dyn` also has at each class's closing brace); a function of the state at the point as
+`Env.vtables` is (S56). -/
+def Env.dynTables (env : Env) : List DynCast.DynClass :=
+  (env.classes.filter (!·.virtuals.isEmpty)).map env.dynClassOf
+
 /-- The program's snapshot at the point analysis has reached, for the machine's constant mode (S52, `ConstQuery`): the
 definitions that have ended (`Env.bodies`, `Env.methods`: a function is defined from the end of its definition, a member
 function defined in its class from the class's closing brace, as `Env.defined` says), the tables of functions and
@@ -5310,7 +5327,9 @@ def Env.snapshot (env : Env) : Program :=
   { funs := env.bodies ++ env.methods, globals := [], functions := env.fns, vars := env.vars, layouts := env.layouts,
     constObjs := env.constObjs, nothrowFns := env.nothrowFns,
     -- S55: the plans of destruction of the classes complete at the point, and the classes with a non-trivial constructor
-    dtors := env.dtorPlans, nontrivialCtors := env.nontrivialCtors }
+    dtors := env.dtorPlans, nontrivialCtors := env.nontrivialCtors,
+    -- S56: the tables of final overriders and of base class subobjects of the polymorphic classes complete at the point
+    vtables := env.vtables, dynClasses := env.dynTables }
 
 /-- What the machine's constant mode is told an invocation of `f` meets (S55): `Env.callWhy`, but a member function of the
 implementation's library (`Env.implFun`, constexpr in the draft, [support.exception], component 12) is not in the reference
@@ -10959,16 +10978,15 @@ def finish (env : Env) (prog : Program) : Except Err Program := do
         -- virtual calls ([expr.call]/2): how far up the final overrider's object is from the object
         -- of the virtual function's class, and, for a covariant return type, the conversion of its
         -- result to the virtual function's return type ([class.virtual]/9, [expr.call]/5)
-        let vtables := (env.classes.filter (!·.virtuals.isEmpty)).map fun ci =>
-          ({ cls := ci.id, entries := ci.virtuals.map fun v =>
-              { fn := v.fn, sub := v.sub, final := v.over, this := v.this, pure := v.overPure, ret := v.retConv } } : VTable)
+        -- (`Env.vtables`, S56: also the snapshot's at each point)
+        let vtables := env.vtables
         -- [expr.dynamic.cast]/9: the base class subobjects of each polymorphic class, each once, with its
         -- class, its canonical path in a most derived object (through the index of a virtual base class
         -- after the members, `ClassInfo.vbasePath`) and whether it is a public base class subobject, by
         -- the path that gives most access ([class.paths]/1, `View.subAccess`; MODEL.md 14 [I])
         -- (`Env.dynClassOf`, which `Consts.dyn` also has at each class's closing brace)
         let view := env.view
-        let dynClasses := (env.classes.filter (!·.virtuals.isEmpty)).map env.dynClassOf
+        let dynClasses := env.dynTables
         -- [except.handle]/3: each class thrown, as an object or through a pointer, with its unambiguous
         -- public base classes: of each a single subobject ([class.member.lookup]/10), public by the path
         -- that gives most access ([class.paths]/1, `View.subAccess`), with a path of base-specifiers to it

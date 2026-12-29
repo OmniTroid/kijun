@@ -3196,6 +3196,29 @@ struct Sema {
   // members) and whether it is a public base class subobject, by the path that gives most access
   // ([class.paths]/1, AccessView::subAccess; MODEL.md 14 [I]): Program.dynClasses, recorded at the
   // class's closing brace, where the view of its bases is the log's.
+  // [class.virtual]/2: the table of final overriders of a polymorphic class (Program.vtables, Env.vtables), pushed at its
+  // closing brace beside dynTable (S56; before, in finish), so the constant mode's snapshot has the tables of the classes
+  // complete at the point: for each virtual function of each base class subobject, its final overrider, how far up the
+  // final overrider's object is from the object of the virtual function's class, and, for a covariant return type, the
+  // conversion of its result ([class.virtual]/9, [expr.call]/5).
+  void vtableOf(const ClassInfo& ci) {
+    if (ci.vN == 0) return;
+    VTable vt{ci.id, prog.overriders.n, ci.vN};
+    for (u32 k = 0; k < ci.vN; k++) {
+      const Virtual& v = virtuals[ci.vFrom + k];
+      FinalOverrider o{v.fn, v.over};
+      for (u32 j = 0; j < v.sub.n && j < 16; j++) o.sub[j] = v.sub.k[j];
+      o.subN = v.sub.n;
+      for (u32 j = 0; j < v.thisP.n && j < 16; j++) o.thisP[j] = v.thisP.k[j];
+      o.thisN = v.thisP.n;
+      o.pure = v.overPure;
+      o.ret = v.retCls;
+      for (u32 j = 0; j < v.retPath.n && j < 16; j++) o.retPath[j] = v.retPath.k[j];
+      o.retN = v.retPath.n;
+      prog.overriders.push(o);
+    }
+    prog.vtables.push(vt);
+  }
   void dynTable(const ClassInfo& ci) {
     if (ci.vN == 0) return;
     View view(*this);
@@ -8677,6 +8700,7 @@ struct Sema {
       }
     }
     dynTable(classes[classes.n - 1]);
+    vtableOf(classes[classes.n - 1]);
     // the implementation's type_info::operator== ([type.info]) and std::bad_cast ([expr.const.core]/2), for constant
     // evaluation (Consts.typeInfoEq, Consts.badCast; S50); the tables of dynTable are its Consts.dyn
     if (ci.id == stdImplClass(Str("type_info"))) {
@@ -15241,25 +15265,7 @@ struct Sema {
     // calls ([expr.call]/2): how far up the final overrider's object is from the object of the
     // virtual function's class, and, for a covariant return type, the conversion of its result to the
     // virtual function's return type ([class.virtual]/9, [expr.call]/5)
-    for (u32 i = 0; i < classes.n; i++) {
-      const ClassInfo& ci = classes[i];
-      if (ci.vN == 0) continue;
-      VTable vt{ci.id, prog.overriders.n, ci.vN};
-      for (u32 k = 0; k < ci.vN; k++) {
-        const Virtual& v = virtuals[ci.vFrom + k];
-        FinalOverrider o{v.fn, v.over};
-        for (u32 j = 0; j < v.sub.n && j < 16; j++) o.sub[j] = v.sub.k[j];
-        o.subN = v.sub.n;
-        for (u32 j = 0; j < v.thisP.n && j < 16; j++) o.thisP[j] = v.thisP.k[j];
-        o.thisN = v.thisP.n;
-        o.pure = v.overPure;
-        o.ret = v.retCls;
-        for (u32 j = 0; j < v.retPath.n && j < 16; j++) o.retPath[j] = v.retPath.k[j];
-        o.retN = v.retPath.n;
-        prog.overriders.push(o);
-      }
-      prog.vtables.push(vt);
-    }
+    // (Env.vtables; S56: pushed at each class's closing brace, vtableOf, so the snapshot has them at each point)
     return true;
   }
 
