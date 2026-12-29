@@ -393,8 +393,39 @@ def dynObjsS (L : Layouts) : Nat → Bool → Ty → List (List Nat × Lookup.Cl
 
 def dynObjs (L : Layouts) (ty : Ty) : List (List Nat × Lookup.ClassId) := dynObjsS L 1000 false ty
 
+/-- S60: `dynObjsS` with the active members of the unions within the object given, `act q` the member active in the union at
+the path `q` from the object (`none`: no member active): within a union, those of its active member, a member subobject
+([class.union.general]/2: only the active member is within its lifetime, so only its records hold its dynamic type), none
+for a union without an active member. Equal to `dynObjsS` for a type without dynamic objects within unions
+(`Formal/VariantSpecial.lean`, `dynObjsA_eq`). -/
+def dynObjsA (L : Layouts) (act : List Nat → Option Nat) : Nat → Bool → Ty → List (List Nat × Lookup.ClassId)
+  | 0, _, _ => []
+  | fuel + 1, _, .array _ e n => (List.range n).flatMap fun i =>
+      (dynObjsA L (fun q => act (i :: q)) fuel false e).map fun (p, k) => (i :: p, k)
+  | fuel + 1, nv, .classT id => match L.cls? id with
+    | some c =>
+      if c.isUnion then match act [] with
+        | some k => match c.members[k]? with
+          | some t => (dynObjsA L (fun q => act (k :: q)) fuel false t).map fun (p, x) => (k :: p, x)
+          | none => []
+        | none => []
+      else
+      (if c.dynamic && !nv then [([], id)] else []) ++
+      (c.members.zipIdx.flatMap fun (t, k) =>
+        if c.isVirtualSlot k then [] else
+          (dynObjsA L (fun q => act (k :: q)) fuel (decide (k < c.bases)) t).map fun (p, x) => (k :: p, x)) ++
+      (if nv then [] else c.vbases.zipIdx.flatMap fun (v, j) =>
+        (dynObjsA L (fun q => act ((c.members.length + j) :: q)) fuel true (.classT v)).map fun (p, x) =>
+          ((c.members.length + j) :: p, x))
+    | none => []
+  | _ + 1, _, _ => []
+
+def dynObjsActive (L : Layouts) (act : List Nat → Option Nat) (ty : Ty) : List (List Nat × Lookup.ClassId) :=
+  dynObjsA L act 1000 false ty
+
 /-- Whether an object of the type has a union with a member that is or has an object of a dynamic class (S56): the records
-of the dynamic type of an active member `dynObjs` does not give. -/
+of the dynamic type of an active member `dynObjs` does not give (S60: `dynObjsA` does). `dynAny` also looks through virtual
+base classes (S60), which no class that is not dynamic has (`ClassLayout.dynamic`), so that changes nothing. -/
 def dynInUnion (L : Layouts) : Nat → Ty → Bool
   | 0, _ => true
   | fuel + 1, .array _ e _ => dynInUnion L fuel e
@@ -408,7 +439,7 @@ where
     | 0, _ => true
     | fuel + 1, .array _ e _ => dynAny L fuel e
     | fuel + 1, .classT id => match L.cls? id with
-      | some c => c.dynamic || c.members.any (dynAny L fuel)
+      | some c => c.dynamic || (c.members ++ c.vbases.map Ty.classT).any (dynAny L fuel)
       | none => true
     | _ + 1, _ => false
 

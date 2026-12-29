@@ -1124,13 +1124,16 @@ struct Layouts {
   void ownersOf(const Types& types, lookup::ClassId id, u32* pre, u32 pn, bool complete, Vec<u32>& out, u32 fuel = 1000) const;
   // Layouts.dynObjsS in Types.lean (S56): the most derived objects of dynamic classes within an object of type `ty` that
   // is a most derived object or (`nv`) the non-virtual part of a base class subobject, each its path (in `paths`, after
-  // its length) and class, appended; none within unions (dynInUnion).
+  // its length) and class, appended; none within unions (dynInUnion) without `act`. S60 (Layouts.dynObjsA): with `act`,
+  // within a union those of its active member, `act(ctx, pre, pn)` the member active in the union at the path `pre` (NONE
+  // for none).
+  using ActFn = u32 (*)(void* ctx, const u32* pre, u32 pn);
   void dynObjs(Types& types, TypeId ty, bool nv, u32* pre, u32 pn, Vec<u32>& paths, Vec<lookup::ClassId>& cls,
-               u32 fuel = 1000) const;
+               ActFn act = nullptr, void* ctx = nullptr, u32 fuel = 1000) const;
   // Layouts.dynInUnion in Types.lean (S56): an object of the type has a union with a member that is or has an object of
   // a dynamic class.
   bool dynInUnion(Types& types, TypeId ty, u32 fuel = 1000) const;
-  bool dynAny(const Types& types, TypeId ty, u32 fuel = 1000) const;
+  bool dynAny(Types& types, TypeId ty, u32 fuel = 1000) const;
   // Appends the empty class subobjects of an object, shifted by `at` (Layouts.emptiesOf).
   void emptiesOf(const Target& t, const Types& types, TypeId ty, u64 at, Vec<u64>& off, Vec<lookup::ClassId>& cls) const;
 };

@@ -45,11 +45,8 @@ theorem foldObject_build (env : Env) (c : Lookup.ClassId) (vals : List (List Nat
   split at h
   · simp at h
   · rename_i lits _
-    split at h
-    · simp at h
-    · rename_i recs _
-      simp only [pure, Except.pure, Except.ok.injEq] at h
-      exact ⟨lits ++ recs, h.symm⟩
+    simp only [pure, Except.pure, Except.ok.injEq] at h
+    exact ⟨lits ++ env.foldRecords c vals, h.symm⟩
 
 end Elab
 

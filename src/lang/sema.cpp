@@ -254,19 +254,27 @@ void Layouts::ownersOf(const Types& types, lookup::ClassId id, u32* pre, u32 pn,
 }
 
 void Layouts::dynObjs(Types& types, TypeId ty, bool nv, u32* pre, u32 pn, Vec<u32>& paths,
-                      Vec<lookup::ClassId>& out, u32 fuel) const {
+                      Vec<lookup::ClassId>& out, ActFn act, void* ctx, u32 fuel) const {
   if (fuel == 0 || pn >= kMaxPath) return;
   const Type& t = types[ty];
   if (t.kind == TyKind::Array) {
     for (u32 i = 0; i < t.bound; i++) {
       pre[pn] = i;
-      dynObjs(types, t.inner, false, pre, pn + 1, paths, out, fuel - 1);
+      dynObjs(types, t.inner, false, pre, pn + 1, paths, out, act, ctx, fuel - 1);
     }
     return;
   }
   if (t.kind != TyKind::Class) return;
   const ClassLayout* c = cls(t.cls);
-  if (!c || c->isUnion) return;
+  if (!c) return;
+  if (c->isUnion) {
+    // S60: those of the active member, a member subobject
+    u32 k = act ? act(ctx, pre, pn) : 0xffffffffu;
+    if (k >= c->membersN) return;
+    pre[pn] = k;
+    dynObjs(types, member(*c, k), false, pre, pn + 1, paths, out, act, ctx, fuel - 1);
+    return;
+  }
   if (c->dynamic && !nv) {
     paths.push(pn);
     for (u32 i = 0; i < pn; i++) paths.push(pre[i]);
@@ -275,15 +283,15 @@ void Layouts::dynObjs(Types& types, TypeId ty, bool nv, u32* pre, u32 pn, Vec<u3
   for (u32 k = 0; k < c->membersN; k++) {
     if (c->isVirtualSlot(k)) continue;
     pre[pn] = k;
-    dynObjs(types, member(*c, k), k < c->nbases, pre, pn + 1, paths, out, fuel - 1);
+    dynObjs(types, member(*c, k), k < c->nbases, pre, pn + 1, paths, out, act, ctx, fuel - 1);
   }
   for (u32 j = 0; !nv && j < c->vbasesN; j++) {
     pre[pn] = c->membersN + j;
-    dynObjs(types, types.classT(vbase(*c, j)), true, pre, pn + 1, paths, out, fuel - 1);
+    dynObjs(types, types.classT(vbase(*c, j)), true, pre, pn + 1, paths, out, act, ctx, fuel - 1);
   }
 }
 
-bool Layouts::dynAny(const Types& types, TypeId ty, u32 fuel) const {
+bool Layouts::dynAny(Types& types, TypeId ty, u32 fuel) const {
   if (fuel == 0) return true;
   const Type& t = types[ty];
   if (t.kind == TyKind::Array) return dynAny(types, t.inner, fuel - 1);
@@ -293,6 +301,9 @@ bool Layouts::dynAny(const Types& types, TypeId ty, u32 fuel) const {
   if (c->dynamic) return true;
   for (u32 k = 0; k < c->membersN; k++)
     if (dynAny(types, member(*c, k), fuel - 1)) return true;
+  // S60: through virtual base classes too (none for a class that is not dynamic)
+  for (u32 j = 0; j < c->vbasesN; j++)
+    if (dynAny(types, types.classT(vbase(*c, j)), fuel - 1)) return true;
   return false;
 }
 
@@ -7604,15 +7615,10 @@ struct Sema {
         // [class.union.general]/4: no member of reference type
         if (types[m.ty].kind == TyKind::Ref) return err("a union with a member of reference type");
         inits += m.init != NONE;
-        // [I] a member of class type has trivial copy, assignment and destruction here
-        if (const ClassInfo* mc = clsOf(scalarOf(m.ty))) {
-          bool bad = !mc->trivialCopy || !mc->trivialDtor || mc->dtorDeleted || mc->dtorAccess != Access::Public;
-          for (u32 j = 0; j < mc->aN; j++) {
-            const AssignInfo& a = assignInfos[mc->aFrom + j];
-            if (a.copy && !a.inlined && !a.deleted) bad = true;
-          }
-          if (bad) return err("a union member of a class with a non-trivial copy, assignment or destructor, or a deleted or non-public destructor, is not in the reference yet");
-        }
+        // S60: a member of class type whose copy constructor, assignment operator or destructor is not trivial, or
+        // whose destructor is deleted or not public, makes the union's special member functions what
+        // [class.default.ctor]/2, [class.copy.ctor]/10, [class.copy.assign]/7 and [class.dtor]/7 say of variant members
+        // (below); S13's stop is gone
       }
       line = d.line;
       // [class.union.anon]/4: at most one variant member with a default member initializer
@@ -8008,11 +8014,12 @@ struct Sema {
       if (d.baseVirtual[k]) ci.virtMask |= u64(1) << k;
     ci.mFrom = mFrom;
     ci.mN = d.methodsN - nUser - nDtor - nAssign;
-    // [class.dtor]/8: trivial if not user-provided and the members' are
+    // [class.dtor]/8: trivial if not user-provided and not virtual, and the direct base classes' and, unless the class is
+    // a union, the non-variant non-static data members' of class type are (an anonymous union member's always is, S60)
     ci.userDtor = userDtor;
     ci.dtorConstexpr = dtorConstexpr;
     ci.trivialDtor = !userDtor && !dtorVirtual;
-    for (u32 k = 0; k < ms.n; k++) {
+    for (u32 k = 0; k < ms.n && !d.isUnion; k++) {
       const ClassInfo* mc = clsOf(scalarOf(ms[k].ty));
       if (mc && !mc->trivialDtor) ci.trivialDtor = false;
     }
@@ -8042,9 +8049,10 @@ struct Sema {
       }
       if (mi.access != Access::Public) ci.aggregate = false;
       // [class.default.ctor]/2: members with a default member initializer do not count
-      // ([special]/7: the place of a virtual base class stands for none; pcs in Elab.lean)
+      // ([special]/7: the place of a virtual base class stands for none; pcs in Elab.lean); /2.3: in a union, only its
+      // anonymous union members are non-variant subobjects (S60)
       if (!m.virt && !mi.hasInit && (ref || (mi.c && !constDefault(m.ty)) || defaultDeleted(m.ty) || defaultUnusable(d.id, mi))) {
-        ci.defaultDeleted = true;
+        if (!d.isUnion || m.anon) ci.defaultDeleted = true;
         blockedData.push(k);
       }
       // [dcl.init.general]/7: each member has a default member initializer or a
@@ -8112,12 +8120,15 @@ struct Sema {
     // member cannot be copied from a const object
     // for a union only a reference member would (/2.1, which [class.union.general]/4 excludes)
     // a subobject of class type whose destructor is deleted or inaccessible from the class's special
-    // member functions ([class.default.ctor]/2, [class.copy.ctor]/10, [class.dtor]/7); variant members
-    // are excluded (a union member's class has a public, not deleted destructor here)
-    bool subDtorUnusable = false;
-    for (u32 k = 0; k < ms.n + pcsVN && !d.isUnion; k++) {
+    // member functions ([class.default.ctor]/2, [class.copy.ctor]/10, [class.dtor]/7); S60: an anonymous union member's
+    // too, which /7 can make deleted. subDtorUnusable: [class.dtor]/7, a non-union class's non-variant potentially
+    // constructed subobject; destroyedUnusable: /13, /14, one a user-provided destructor destroys (not an anonymous union
+    // member); copyDtorUnusable: [class.copy.ctor]/10, any potentially constructed subobject, variant members included;
+    // defaultDtorUnusable: [class.default.ctor]/2.4, a non-variant one or one with a default member initializer
+    bool subDtorUnusable = false, destroyedUnusable = false, copyDtorUnusable = false, defaultDtorUnusable = false;
+    for (u32 k = 0; k < ms.n + pcsVN; k++) {
       MemberDecl mk = k < ms.n ? ms[k] : vbaseDecl(k - ms.n);
-      if (mk.anon || (k < ms.n && mk.virt)) continue;
+      if (k < ms.n && mk.virt) continue;
       const ClassInfo* mc = clsOf(scalarOf(mk.ty));
       if (!mc) continue;
       ClassId mid = mc->id, sb = subBase, sd = subDerived;
@@ -8127,12 +8138,17 @@ struct Sema {
       subDerived = d.id;
       Diag dd;
       TypeId mt = mk.ty;
-      if (!attempt([&] { return dtorCheck(mt); }, dd)) subDtorUnusable = true;
+      if (!attempt([&] { return dtorCheck(mt); }, dd)) {
+        copyDtorUnusable = true;
+        if (!d.isUnion) subDtorUnusable = true;
+        if (!d.isUnion && !mk.anon) destroyedUnusable = true;
+        if (!d.isUnion || mk.anon || mk.init != NONE) defaultDtorUnusable = true;
+      }
       access.n = savedAccess;
       subBase = sb;
       subDerived = sd;
     }
-    bool implicitDefaultDeleted = !d.isUnion && (subDtorUnusable || ci.defaultDeleted);
+    bool implicitDefaultDeleted = defaultDtorUnusable || ci.defaultDeleted;
     ci.dtorBlocked = subDtorUnusable;
     // [class.copy.ctor]/11: trivial if the members' copy constructors are; /10: a defaulted copy
     // constructor is deleted if a subobject cannot be copied from an lvalue of its type, const if the
@@ -8167,7 +8183,10 @@ struct Sema {
         }
         if (!ok) okOut = false;
       }
-      if (subDtorUnusable) okOut = false;
+      if (copyDtorUnusable) okOut = false;
+      // /10: in the case of a variant member, the selected constructor not trivial (S60)
+      for (u32 k = 0; k < ms.n && d.isUnion; k++)
+        if (const ClassInfo* mc = clsOf(scalarOf(ms[k].ty)); mc && !ms[k].anon && !mc->trivialCopy) okOut = false;
       return true;
     };
     bool membersCopyOk;
@@ -8199,11 +8218,18 @@ struct Sema {
     };
     // [class.dtor]/7: a defaulted destructor (implicitly declared or `= default`) is deleted by such a
     // subobject; /13, /14: a user-provided one calls the subobjects' destructors, which must be usable.
-    // [I] Policy for CWG2999 and CWG3189: the rule of /7 for unions added by P3074R7 (deleted where the
-    // default constructor is not trivial) is not applied; a union's destructor is never deleted here
-    ci.dtorDeleted = dtorDeclDeleted || (!userDtor && subDtorUnusable);
+    // [I] Policy for CWG2999 and CWG3189: the first rule of /7 for unions added by P3074R7 (deleted where the
+    // default constructor is not trivial) is not applied; S60: its second is, a variant member with a default member
+    // initializer of a class type whose destructor is not trivial (or an array of one), and through an anonymous union
+    // member, whose own variant members are the union's ([class.union.anon]/4), that member's deleted destructor
+    bool unionDtorDeleted = false;
+    for (u32 k = 0; k < ms.n && d.isUnion; k++) {
+      if (ms[k].init != NONE && needsDestroy(ms[k].ty)) unionDtorDeleted = true;
+      if (const ClassInfo* mc = clsOf(scalarOf(ms[k].ty)); mc && ms[k].anon && mc->dtorDeleted) unionDtorDeleted = true;
+    }
+    ci.dtorDeleted = dtorDeclDeleted || (!userDtor && (subDtorUnusable || unionDtorDeleted));
     ci.dtorAccess = dtorAccess;
-    if (userDtor && subDtorUnusable) {
+    if (userDtor && destroyedUnusable) {
       line = d.line;
       return err("the destructor of the class destroys a subobject whose destructor is deleted or inaccessible");
     }
@@ -8269,7 +8295,7 @@ struct Sema {
     }
     access.push(d.id);
     bool copyDel, copyTriv, moveDel, moveTriv;
-    if (!defaultedAssign(d.id, ms, false, constForm, copyDel, copyTriv) || !defaultedAssign(d.id, ms, true, false, moveDel, moveTriv)) {
+    if (!defaultedAssign(d.id, d.isUnion, ms, false, constForm, copyDel, copyTriv) || !defaultedAssign(d.id, d.isUnion, ms, true, false, moveDel, moveTriv)) {
       access.n--;
       return false;
     }
@@ -8287,7 +8313,7 @@ struct Sema {
       if (m.defaulted) {
         // [dcl.fct.def.default]/2: `const X&` where the implicit one takes `X&` defines it as deleted
         bool pc = pt == types.ref(true, cty), del, triv;
-        if (!defaultedAssign(d.id, ms, false, pc, del, triv)) {
+        if (!defaultedAssign(d.id, d.isUnion, ms, false, pc, del, triv)) {
           access.n--;
           return false;
         }
@@ -8385,11 +8411,13 @@ struct Sema {
     }
     if (ci.userDefault) ci.constDefault = true;
     // [class.default.ctor]/3: trivial when not user-provided nor deleted, with no default member
-    // initializer and the members' trivial
+    // initializer and the members' trivial: unless the class is a union, its non-variant members' (S60: "either `X` is a
+    // union or"; an anonymous union member counted for its members' default member initializers)
     ci.trivialDefault = !ci.userDefault && !ci.defaultDeleted && inlineDefault && !poly && vinitN == 0;
     for (u32 k = 0; k < ms.n; k++) {
       const MemberDecl& m = ms[k];
       if (m.init != NONE) ci.trivialDefault = false;
+      if (d.isUnion && !m.anon) continue;
       if (const ClassInfo* mc = clsOf(scalarOf(m.ty)))
         if (!mc->trivialDefault) ci.trivialDefault = false;
     }
@@ -10075,20 +10103,30 @@ struct Sema {
       lits.push(in);
     }
     // Env.foldRecords (S56): the steps that record the dynamic type of each most derived object of a dynamic class within
-    // it, constructed, at each of its subobjects with a record of its own; a dynamic object within a union not in the
-    // reference yet
-    if (prog.layouts.dynInUnion(types, ty)) {
-      free(lits.p);
-      r.ok = false;
-      r.why = NotConst::NotYet;
-      snprintf(r.msg, sizeof r.msg, "a folded initialization of a union member of a polymorphic class or of a class with a virtual base class");
-      return false;
-    }
+    // it, constructed, at each of its subobjects with a record of its own; S60: within a union, those of its active member
+    // only, by the union records of `vals` (unionActive in Elab.lean)
     {
       Vec<u32> dpaths;
       Vec<ClassId> dcls;
       u32 pre[kMaxPath];
-      prog.layouts.dynObjs(types, ty, false, pre, 0, dpaths, dcls);
+      struct ActCtx {
+        const Vec<ConstObjVal>& vals;
+        const Vec<u32>& paths;
+      } actCtx{vals, paths};
+      auto act = [](void* ctx, const u32* q, u32 qn) -> u32 {
+        const ActCtx& a = *static_cast<const ActCtx*>(ctx);
+        for (u32 i = 0; i < a.vals.n; i++) {
+          const ConstObjVal& v = a.vals[i];
+          if (v.pathN < qn) continue;
+          bool prefix = true;
+          for (u32 j = 0; j < qn && prefix; j++) prefix = a.paths[v.pathFrom + j] == q[j];
+          if (!prefix) continue;
+          if (v.pathN == qn) return unionMember(v.c.v);
+          return a.paths[v.pathFrom + qn];
+        }
+        return 0;
+      };
+      prog.layouts.dynObjs(types, ty, false, pre, 0, dpaths, dcls, act, &actCtx);
       for (u32 i = 0, at = 0; i < dcls.n; i++) {
         u32 n = dpaths[at++];
         Vec<u32> owners;
@@ -11482,8 +11520,9 @@ struct Sema {
   // move assignment operator of the class being defined is deleted, for a reference member, a
   // const member of non-class type, or a member of class type that overload resolution, from the
   // function's context, finds no usable operator for; and whether it is trivial, every member's
-  // selected operator being trivial.
-  bool defaultedAssign(ClassId cls, const Vec<MemberDecl>& ms, bool move, bool pc, bool& del, bool& triv) {
+  // selected operator being trivial; /7: deleted also, in the case of a variant member of a union (`isUnion`), where the
+  // selected operator is not trivial (S60; an anonymous union member's is trivial unless deleted).
+  bool defaultedAssign(ClassId cls, bool isUnion, const Vec<MemberDecl>& ms, bool move, bool pc, bool& del, bool& triv) {
     del = false;
     triv = true;
     for (u32 k = 0; k < ms.n; k++) {
@@ -11523,7 +11562,10 @@ struct Sema {
       // /9: for a base class subobject, the operator selected is a direct member of the base class; [I] for a
       // member too: one a using-declarator of the member's class names assigns only its own subobject of the
       // member (/12), not all its cells (MODEL.md 14)
-      else if (!assignInfos[assignAt(mci, chosen).a].inlined || !(assignAt(mci, chosen).cls == mci.id)) triv = false;
+      else if (!assignInfos[assignAt(mci, chosen).a].inlined || !(assignAt(mci, chosen).cls == mci.id)) {
+        triv = false;
+        if (isUnion) del = true;
+      }
     }
     return true;
   }
@@ -12430,6 +12472,53 @@ struct Sema {
     prog.exprs[e].flag = complete;
     out.push(at(path, e));
   }
+  // S60, [except.ctor]/3 and its note (Env.knownVariants): the variant members of the class of `ci` that a non-delegating
+  // constructor's initialization knows to be initialized, by their paths and types, given the members its mem-initializers
+  // designate (`dk`, `dj`, `dn`: the member and, for one of an anonymous union member, its index there, else NONE): in a
+  // union, the member designated, else the one with a default member initializer; for each anonymous union member `k` of a
+  // class that is not a union, its member designated, else the one with a default member initializer; through an anonymous
+  // union member, recursively, the member with a default member initializer. Never an anonymous union member itself.
+  void knownDmi(const ClassInfo& u, const Path& path, Vec<Path>& ps, Vec<TypeId>& ts, u32 fuel) {
+    if (fuel == 0) return;
+    for (u32 j = 0; j < u.n; j++) {
+      const MemberInfo m = mem(u, j);
+      if (m.hasInit) {
+        ps.push(path.with(j));
+        ts.push(m.ty);
+      } else if (m.anon) {
+        if (const ClassInfo* a = clsOf(m.ty)) knownDmi(*a, path.with(j), ps, ts, fuel - 1);
+      }
+    }
+  }
+  void knownVariants(const ClassInfo& ci, const u32* dk, const u32* dj, u32 dn, Vec<Path>& ps, Vec<TypeId>& ts) {
+    auto one = [&](u32 k, u32 j) {
+      if (k >= ci.n) return;
+      const MemberInfo m = mem(ci, k);
+      if (j == NONE) {
+        ps.push(Path().with(k));
+        ts.push(m.ty);
+        return;
+      }
+      const ClassInfo* u = clsOf(m.ty);
+      if (!u || j >= u->n) return;
+      ps.push(Path().with(k).with(j));
+      ts.push(mem(*u, j).ty);
+    };
+    if (ci.isUnion) {
+      if (dn > 0) one(dk[0], dj[0]);
+      else knownDmi(ci, Path(), ps, ts, 100);
+      return;
+    }
+    for (u32 k = 0; k < ci.n; k++) {
+      const MemberInfo m = mem(ci, k);
+      if (!m.anon) continue;
+      u32 found = NONE;
+      for (u32 i = 0; i < dn && found == NONE; i++)
+        if (dk[i] == k) found = i;
+      if (found != NONE && dj[found] != NONE) one(k, dj[found]);
+      else if (const ClassInfo* a = clsOf(m.ty)) knownDmi(*a, Path().with(k), ps, ts, 100);
+    }
+  }
   // The same for the member `k` of the object of class `ci` at `path` (Env.memberDone): a base class
   // subobject destroyed as one if its class has a virtual base class; not for an anonymous union member, a
   // union's variant member or the place of a virtual base class.
@@ -12442,6 +12531,26 @@ struct Sema {
       viaVirtual = b && b->vinitN > 0;
     }
     doneAt(path.with(k), m.ty, !viaVirtual, out);
+  }
+  // S60, [except.ctor]/3 (Env.anonDone): for the anonymous union member `k` of the object of class `ci` at `path` that
+  // aggregate initialization initialized by out[from..], the variant member they initialize (the first member of a path
+  // below the anonymous union member's), known to be initialized, if it has a destructor to run.
+  void anonDone(const ClassInfo& ci, const Path& path, u32 k, Vec<TInit>& out, u32 from) {
+    if (k >= ci.n) return;
+    const MemberInfo m = mem(ci, k);
+    if (!m.anon) return;
+    const ClassInfo* u = clsOf(m.ty);
+    if (!u) return;
+    for (u32 i = from; i < out.n; i++) {
+      const TInit& in = out[i];
+      if (in.pathN <= path.n + 1) continue;
+      bool prefix = prog.paths[in.pathFrom + path.n] == k;
+      for (u32 q = 0; q < path.n && prefix; q++) prefix = prog.paths[in.pathFrom + q] == path.p[q];
+      if (!prefix) continue;
+      u32 j = prog.paths[in.pathFrom + path.n + 1];
+      if (j < u->n) doneAt(path.with(k).with(j), mem(*u, j).ty, true, out);
+      return;
+    }
   }
   bool members(const ClassInfo& c, const Path& path, Vec<TInit>& out, bool copyList = false, bool sub = false) {
     // the implicitly defined default constructor is a member of its class; aggregate
@@ -13410,14 +13519,19 @@ struct Sema {
           if (!mem(ci, j).hasInit && !emptyListOk(mem(ci, j).ty))
             return err("a member without an initializer cannot be initialized from {}");
         for (u32 j = k; j < ci.n; j++) {
+          u32 from = out.n;
           if (!memberDefault(ci, path, j, out, true)) return false;
           memberDone(ci, path, j, out);
+          anonDone(ci, path, j, out, from);
         }
         return true;
       }
+      u32 from = out.n;
       if (!initElided(mt, path.with(k), cs, n, i, out)) return false;
-      // [except.ctor]/3: the member, once initialized, is known to be initialized
+      // [except.ctor]/3: the member, once initialized, is known to be initialized (S60: an anonymous union member's
+      // variant member initialized, anonDone)
       memberDone(ci, path, k, out);
+      anonDone(ci, path, k, out, from);
     }
     return true;
   }
@@ -13516,8 +13630,10 @@ struct Sema {
     // the members a designator skips, from their default member initializers or from {}
     auto omitted = [&](u32 upto) {
       for (u32 j = next; j < upto; j++) {
+        u32 from = out.n;
         if (!memberDefault(ci, path, j, out, true)) return false;
         memberDone(ci, path, j, out);
+        anonDone(ci, path, j, out, from);
       }
       return true;
     };
@@ -13537,7 +13653,10 @@ struct Sema {
         if (!omittedOk(k)) return err("a member without an initializer cannot be initialized from {}");
         if (!omitted(k)) return false;
         u32 one = cs[i];
+        u32 from = out.n;
         if (!initBraced(mem(ci, k).ty, path.with(k), &one, 1, out)) return false;
+        // [except.ctor]/3: the variant member designated, once initialized, is known to be initialized (S60)
+        anonDone(ci, path, k, out, from);
         next = k + 1;
         continue;
       }
@@ -14072,13 +14191,15 @@ struct Sema {
       return good;
     }
     // [class.base.init]/14: a non-delegating constructor potentially invokes the destructor of each
-    // subobject of class type (the base class subobject's for `*this`, [class.protected]/1)
+    // subobject of class type (the base class subobject's for `*this`, [class.protected]/1); [I] (S60) of a variant member
+    // only where the initialization knows it to be initialized ([except.ctor]/3; knownVariants, below), and never of an
+    // anonymous union member (MODEL.md 14)
     for (u32 k = 0; k < ci.n + ci.vinitN; k++) {
       // the virtual base class subobjects too
       MemberInfo m{Str("", 0), k < ci.n ? TypeId{} : types.classT(vinitData[ci.vinitFrom + k - ci.n]), false, Access::Public};
       if (k < ci.n) m = mem(ci, k);
       else m.base = true;
-      if (m.anon || m.virt) continue;
+      if (m.anon || m.virt || (k < ci.n && ci.isUnion)) continue;
       ClassId sb = subBase, sd = subDerived;
       subBase = m.base ? types[m.ty].cls : ClassId{};
       subDerived = m.base ? ci.id : ClassId{};
@@ -14120,6 +14241,31 @@ struct Sema {
         if (ci.isUnion || (k2 == k && in != NONE)) return err("more than one member of the union is initialized");
       }
     }
+    Vec<u32> dk, dj;
+    for (u32 i = 0; i < n; i++) {
+      u32 k, in;
+      if (fieldOf(ast.memInits[from + i], k, in)) {
+        dk.push(k);
+        dj.push(in);
+      }
+    }
+    Vec<Path> knownP;
+    Vec<TypeId> knownT;
+    knownVariants(ci, dk.p, dj.p, dk.n, knownP, knownT);
+    free(dk.p);
+    free(dj.p);
+    struct FreeKnown {
+      Vec<Path>& p;
+      Vec<TypeId>& t;
+      ~FreeKnown() { free(p.p); free(t.p); }
+    } freeKnown{knownP, knownT};
+    for (u32 i = 0; i < knownT.n; i++)
+      if (!dtorCheck(knownT[i])) return false;
+    // [except.ctor]/3: the variant members knownVariants names, once initialized, are known to be initialized (S60)
+    auto knownDone = [&](u32 k) {
+      for (u32 i = 0; i < knownP.n; i++)
+        if (knownP[i].n > 0 && knownP[i].p[0] == k) doneAt(knownP[i], knownT[i], true, out);
+    };
     u32 outFrom = out.n;
     for (u32 k = 0; k < ci.n; k++) {
       dynStep(ci, Path(), k, out);
@@ -14163,6 +14309,7 @@ struct Sema {
         fullSteps(out, partFrom);
         // [except.ctor]/3: each subobject, once initialized by the constructor, is known to be initialized
         memberDone(ci, Path(), k, out);
+        knownDone(k);
         continue;
       }
       // /9: a variant member of a union, or an anonymous union member of it, is initialized from a
@@ -14171,6 +14318,7 @@ struct Sema {
       // says)
       if (ci.isUnion) {
         if (!designated && (m.hasInit || m.anon) && !memberDefault(ci, Path(), k, out)) return false;
+        knownDone(k);
         continue;
       }
       // [dcl.init.general]/9: not a reference; /7: a const object of a type that is
@@ -14181,6 +14329,7 @@ struct Sema {
       if (!m.hasInit && m.c && !constDefault(m.ty)) return err("a const member is not initialized");
       if (!memberDefault(ci, Path(), k, out)) return false;
       memberDone(ci, Path(), k, out);
+      knownDone(k);
     }
     dynStep(ci, Path(), ci.n, out);
     basesStep(ci, Path(), ci.n, out);

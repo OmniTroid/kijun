@@ -48,14 +48,17 @@ def S55.foldObject (env : Env) (c : Lookup.ClassId) (vals : List (List Nat × CV
   let lits ← env.foldLits c vals
   pure (.build (.classT c) lits)
 
-/-- A class with no dynamic subobject outside unions and none within them gets no records in its folded form. -/
-theorem foldRecords_nondyn (env : Env) (c : Lookup.ClassId) (hu : env.layouts.dynInUnion 1000 (.classT c) = false)
-    (hd : env.layouts.dynObjs (.classT c) = []) : env.foldRecords c = .ok [] := by
-  simp [Env.foldRecords, hu, hd]
+/-- A class with no dynamic subobject outside unions and none within them gets no records in its folded form (S60: whatever
+the union records of its values, `Layouts.dynObjsActive_eq` in `Formal/VariantSpecial.lean`, proved there; restated here
+with that equation as its hypothesis). -/
+theorem foldRecords_nondyn (env : Env) (c : Lookup.ClassId) (vals : List (List Nat × CVal))
+    (he : env.layouts.dynObjsActive (unionActive vals) (.classT c) = env.layouts.dynObjs (.classT c))
+    (hd : env.layouts.dynObjs (.classT c) = []) : env.foldRecords c vals = [] := by
+  simp [Env.foldRecords, he, hd]
 
 /-- For such a class the folded form is S55's. -/
 theorem foldObject_nondyn (env : Env) (c : Lookup.ClassId) (vals : List (List Nat × CVal))
-    (h : env.foldRecords c = .ok []) : env.foldObject c vals = S55.foldObject env c vals := by
+    (h : env.foldRecords c vals = []) : env.foldObject c vals = S55.foldObject env c vals := by
   simp only [Env.foldObject, S55.foldObject, h, bind, Except.bind]
   cases env.foldLits c vals <;> simp [pure, Except.pure]
 
@@ -64,9 +67,10 @@ end Elab
 namespace Eval
 open Elab (CPtr CVal NotConstant)
 
-theorem dynRecords_nil (loc : Loc) (ty : Ty) (s : State) (h : s.layouts.dynObjs ty = []) :
+theorem dynRecords_nil (loc : Loc) (ty : Ty) (s : State)
+    (he : ∀ act, s.layouts.dynObjsActive act ty = s.layouts.dynObjs ty) (h : s.layouts.dynObjs ty = []) :
     (dynRecords loc ty).run s = .ok () s := by
-  simp [dynRecords, h, bind, EStateM.bind, get, getThe, MonadStateOf.get, EStateM.get, EStateM.run, pure, EStateM.pure,
+  simp [dynRecords, he, h, bind, EStateM.bind, get, getThe, MonadStateOf.get, EStateM.get, EStateM.run, pure, EStateM.pure,
     List.forM]
 
 theorem constMember_ref (f : Lookup.FunId) (s : State) (h : s.cmode = none) :

@@ -893,6 +893,18 @@ struct Machine {
   // [basic.life]/7, /8 (checkLifetimeCall): a member function called for an object outside its lifetime
   // that is not under construction or destruction.
   bool checkLifetimeCall(const Loc& l) {
+    // S60: an object within a member of a union that is not its active member is not within its lifetime
+    // ([class.union.general]/2, [basic.life]/1), whatever its construction states, which setActive removed; not a read of
+    // the union's record (checkActive), the call accessing no member of it
+    {
+      const Alloc& a = allocs[l.alloc];
+      for (u32 i = 0; i < l.pathN; i++) {
+        if (!unionAt(l, i)) continue;
+        const Cell& c = cells[a.cellFrom + cellIndex(a.ty, l.path, i)];
+        if (!c.init) return ub("[basic.life]/7", "a member function called for a member of a union that has no active member");
+        if (c.v.i != l.path[i]) return ub("[basic.life]/7", "a member function called for a member of a union that is not its active member");
+      }
+    }
     CState s;
     if (stateOf(l, s) && (s == CState::Unconstructed || s == CState::Destructed))
       return ub("[basic.life]/7", "a member function called for an object outside its lifetime");
@@ -3558,11 +3570,26 @@ struct Machine {
   // construction completed, which the constant mode writes for an object whose construction it did not run (an outside
   // object usable in constant expressions): in each most derived object of a dynamic class within it, the object's class,
   // constructed, at each of its subobjects with a record of its own.
+  // S60: within a union, in its active member only, by the union's record of it in its first cell (none for a union
+  // without an active member).
   void dynRecords(const Loc& l, TypeId ty) {
     Vec<u32> paths;
     Vec<lookup::ClassId> cls;
     u32 pre[kMaxPath];
-    L.dynObjs(types, ty, false, pre, 0, paths, cls);
+    struct ActCtx {
+      Machine& m;
+      const Loc& l;
+    } actCtx{*this, l};
+    auto act = [](void* ctx, const u32* q, u32 qn) -> u32 {
+      ActCtx& a = *static_cast<ActCtx*>(ctx);
+      Loc u = a.l;
+      for (u32 j = 0; j < qn && u.pathN < kMaxPath; j++) u.path[u.pathN++] = q[j];
+      const Alloc& al = a.m.allocs[u.alloc];
+      const Cell& c = a.m.cells[al.cellFrom + a.m.cellIndex(al.ty, u.path, u.pathN)];
+      if (!c.init || c.v.kind != VK::Int || static_cast<long long>(c.v.i) < 0) return 0xffffffffu;
+      return static_cast<u32>(c.v.i);
+    };
+    L.dynObjs(types, ty, false, pre, 0, paths, cls, act, &actCtx);
     for (u32 i = 0, at = 0; i < cls.n; i++) {
       u32 n = paths[at++];
       Loc o = l;
@@ -3672,9 +3699,7 @@ struct Machine {
     if (!cq->outside(id, ty, usable, vals, paths, ok, why))
       good = notConst(NotConst::NotYet, "an object whose lifetime did not begin within the evaluation, of a type the subset's constant evaluation does not know");
     // S56: one usable in constant expressions, whose dynamic type constant evaluation knows, gets the records of its
-    // completed construction (dynRecords) after its cells; one not usable, or with such an object in a union, stops
-    else if (hasDynamic(ty) && usable && L.dynInUnion(types, ty))
-      good = notConst(NotConst::NotYet, "an object usable in constant expressions with a union member of a polymorphic class or of a class with a virtual base class, whose lifetime did not begin within the evaluation");
+    // completed construction (dynRecords) after its cells; one not usable stops; S60: within a union, its active member's
     else if (usable && !ok)
       good = notConst(NotConst::NotYet, why);
     if (good) {

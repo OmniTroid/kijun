@@ -757,6 +757,15 @@ def checkBaseInit (l : Loc) : M Unit := do
 construction or destruction: before its construction began or after its destruction completed. -/
 def checkLifetimeCall (l : Loc) : M Unit := do
   let a ← getAlloc l.alloc
+  -- S60: an object within a member of a union that is not its active member is not within its lifetime
+  -- ([class.union.general]/2, [basic.life]/1), whatever its construction states, which `setActive` removed; not a read
+  -- of the union's record (`checkActive`), the call accessing no member of it
+  let L := (← get).layouts
+  for (pre, k) in unionSteps L a.ty [] l.path do
+    match a.cells[L.cellIndex a.ty pre]? with
+    | some (some (.int v)) =>
+      if v != Int.ofNat k then ub "[basic.life]/7" "a member function called for a member of a union that is not its active member"
+    | _ => ub "[basic.life]/7" "a member function called for a member of a union that has no active member"
   match stateOf (← get).layouts a l.path with
   | some .unconstructed | some .destructed => ub "[basic.life]/7" "a member function called for an object outside its lifetime"
   | _ => pure ()
@@ -1539,10 +1548,17 @@ def hasDynamic (L : Layouts) : Nat → Ty → Bool
 mode writes for an object whose construction it did not run (S56; an outside object usable in constant expressions,
 `outsideVarF`): in each most derived object of a dynamic class within it (`Layouts.dynObjs`), at each of its subobjects that
 has a record of its own (`Layouts.ownersComplete`), the object's class, constructed, as the last `.setDynamic` step of its
-constructor (`withDynamic`) records it. -/
+constructor (`withDynamic`) records it. S60: within a union, in its active member only, by the union's record of it in its
+first cell (`Layouts.dynObjsActive`; none for a union without an active member). -/
 def dynRecords (loc : Loc) (ty : Ty) : M Unit := do
-  let L := (← get).layouts
-  (L.dynObjs ty).forM fun (p, cls) => do
+  let st ← get
+  let L := st.layouts
+  let act (q : List Nat) : Option Nat := match st.allocs[loc.alloc]? with
+    | some a => match a.cells[L.cellIndex a.ty (loc.path ++ q)]? with
+      | some (some (.int v)) => if v < 0 then none else some v.toNat
+      | _ => none
+    | none => none
+  (L.dynObjsActive act ty).forM fun (p, cls) => do
     let o := loc.path ++ p
     (L.ownersComplete cls).forM fun q => do setDyn (← subLoc { loc with path := o } q) (some (.dyn cls .constructed q o))
 
@@ -1706,10 +1722,8 @@ def outsideVarF (fuel : Nat) (id : Obj) (g : Bool) (named : Bool := false) : M L
     -- S56: an object of a polymorphic class or of a class with a virtual base class usable in constant expressions, whose
     -- dynamic type constant evaluation knows (`Consts.dynKnown`), gets the records of its completed construction
     -- (`dynRecords`) after its cells; one not usable has none, its dynamic type constexpr-unknown (/9), which the virtual
-    -- calls, dynamic_casts and typeids on it meet (`dynUnknownAt`); one with such an object in a union is not in the
-    -- reference yet
-    if hasDynamic L 1000 ty && usable && L.dynInUnion 1000 ty then
-      notConst (.notYet "an object usable in constant expressions with a union member of a polymorphic class or of a class with a virtual base class, whose lifetime did not begin within the evaluation")
+    -- calls, dynamic_casts and typeids on it meet (`dynUnknownAt`); S60: within a union, its active member's (before S60
+    -- such an object stopped here)
     let a ← allocRaw ty (noCells L ty)
     modify fun s => { s with outside := { obj := id, alloc := a, usable := usable, static := g, named := named } :: s.outside }
     if usable then

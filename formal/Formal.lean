@@ -47,3 +47,4 @@ import Formal.ConstDyn
 import Formal.UnionConst
 import Formal.TermConst
 import Formal.StaticBlock
+import Formal.VariantSpecial

@@ -2441,6 +2441,24 @@ def Env.memberDone (env : Env) (ci : ClassInfo) (path : List Nat) (k : Nat) : Li
       env.doneAt (path ++ [k]) m.ty !viaVirtual
   | none => []
 
+/-- S60, [except.ctor]/3: for the anonymous union member `k` of the object of class `ci` at `path` that aggregate
+initialization initialized by `inits`, the variant member they initialize (the first member of a path below the anonymous
+union member's), known to be initialized ("its initialization is specified in [dcl.init.aggr]": designated, from its default
+member initializer, or the first copy-initialized from `{}`, /5, /6), if it has a destructor to run. Nothing for another
+member, nor where `inits` reach no member. -/
+def Env.anonDone (env : Env) (ci : ClassInfo) (path : List Nat) (k : Nat) (inits : List (List Nat × TExpr)) :
+    List (List Nat × TExpr) :=
+  match ci.members[k]? with
+  | some m =>
+    if !m.anon then [] else
+    match (inits.find? fun (p, _) => (path ++ [k]).isPrefixOf p && p.length > path.length + 1).bind (·.1[path.length + 1]?),
+        m.ty with
+    | some j, .classT u => match (env.cls? u).bind (·.members[j]?) with
+      | some vm => env.doneAt (path ++ [k, j]) vm.ty
+      | none => []
+    | _, _ => []
+  | none => []
+
 /-- The access of the members of class `cls`, and of the classes it is nested in: `R` occurs in a
 direct member of each, as in its implicitly defined special member functions ([class.access.base]/5). -/
 def Env.memberCtx (env : Env) (cls : ClassId) : Env :=
@@ -7152,13 +7170,15 @@ def initMembers (fuel : Nat) (env : Env) (ci : ClassInfo) (path : List Nat) (k :
       if cs.isEmpty then
         if (ci.members.drop k).all (fun m => m.hasInit || env.emptyListOk m.ty) then do
           pure ((← (List.range (ci.members.length - k)).flatMapM fun j => do
-            pure ((← dmiInits.memberDefault env 1000 ci path (k + j) true) ++ env.memberDone ci path (k + j))), cs)
+            let a ← dmiInits.memberDefault env 1000 ci path (k + j) true
+            pure (a ++ env.memberDone ci path (k + j) ++ env.anonDone ci path (k + j) a)), cs)
         else err env "a member without an initializer cannot be initialized from {}"
       else do
         let (a, cs) ← initElided fuel env m.ty (path ++ [k]) cs
         let (b, cs) ← initMembers fuel env ci path (k + 1) cs
-        -- [except.ctor]/3: the member, once initialized, is known to be initialized
-        pure (a ++ env.memberDone ci path k ++ b, cs)
+        -- [except.ctor]/3: the member, once initialized, is known to be initialized (S60: an anonymous union member's
+        -- variant member initialized, `Env.anonDone`)
+        pure (a ++ env.memberDone ci path k ++ env.anonDone ci path k a ++ b, cs)
 /-- The clauses of a designated-initializer-list ([dcl.init.aggr]/4, /5). The subset has no
 base classes, so a clause without a designator appertains to nothing. `next` is the first
 member a designator may still name. -/
@@ -7172,7 +7192,8 @@ def initDesig (fuel : Nat) (env : Env) (ci : ClassInfo) (path : List Nat) (next 
     -- the members a designator skips, from their default member initializers or from {}
     let omitted (upto : Nat) : Except Err Inits :=
       (List.range (upto - next)).flatMapM fun j => do
-        pure ((← dmiInits.memberDefault env 1000 ci path (next + j) true) ++ env.memberDone ci path (next + j))
+        let a ← dmiInits.memberDefault env 1000 ci path (next + j) true
+        pure (a ++ env.memberDone ci path (next + j) ++ env.anonDone ci path (next + j) a)
     match cs with
     | [] =>
       -- a union's members other than the one designated are not initialized ([dcl.init.aggr]/6)
@@ -7196,7 +7217,8 @@ def initDesig (fuel : Nat) (env : Env) (ci : ClassInfo) (path : List Nat) (next 
             let skipped ← omitted k
             let a ← initBraced fuel env am.ty (path ++ [k]) [.desig n i]
             let b ← initDesig fuel env ci path (k + 1) rest
-            pure (skipped ++ a ++ b)
+            -- [except.ctor]/3: the variant member designated, once initialized, is known to be initialized (S60)
+            pure (skipped ++ a ++ env.anonDone ci path k a ++ b)
         | none => err env s!"no member named '{n}'"
       | some (m, k) =>
         -- [dcl.init.list]/3.1: designators in non-decreasing element order;
@@ -7937,13 +7959,13 @@ class, constructed, at each of its subobjects with a record of its own (`Layouts
 `.setDynamic` step of its constructor gives them (`withDynamic`): a record of the dynamic type is no constituent value
 ([intro.object]/12), so the boundary does not carry it (`Eval.objVals`), and after a completed construction it is a
 function of the type. None for a class without dynamic subobjects, so S55's folded form is unchanged
-(`Formal/ConstDyn.lean`); a dynamic object within a union, whose record depends on its active member, is not in the reference
-yet. -/
-def Env.foldRecords (env : Env) (c : ClassId) : Except NotConstant (List (List Nat × TExpr)) :=
+(`Formal/ConstDyn.lean`). S60: within a union, those of its active member only, by the union records of the constituent
+values `vals` (`CVal.unionRec`, S57, through `unionActive`; `Layouts.dynObjsActive`), after every value; none within an
+inactive member or a union without an active member (before S60 a dynamic object within a union stopped here, unreachable
+while S13's union members of classes with non-trivial copy constructors stopped). -/
+def Env.foldRecords (env : Env) (c : ClassId) (vals : List (List Nat × CVal)) : List (List Nat × TExpr) :=
   let L := env.layouts
-  if L.dynInUnion 1000 (.classT c) then
-    .error (.notYet "a folded initialization of a union member of a polymorphic class or of a class with a virtual base class")
-  else .ok ((L.dynObjs (.classT c)).map fun (p, k) => (p, .setDynamic k .constructed (L.ownersComplete k)))
+  (L.dynObjsActive (unionActive vals) (.classT c)).map fun (p, k) => (p, .setDynamic k .constructed (L.ownersComplete k))
 
 /-- S57 (MODEL.md 9.2's S57 [D]): the step of a folded initialization of an object of type `ty` (`Env.foldLits`,
 `Env.foldInit`) that gives the union at `q` the active member its record `v` names (`CVal.unionRec`), at the record's place,
@@ -7982,7 +8004,7 @@ def Env.foldLits (env : Env) (c : ClassId) (vals : List (List Nat × CVal)) : Ex
 
 def Env.foldObject (env : Env) (c : ClassId) (vals : List (List Nat × CVal)) : Except NotConstant TExpr := do
   let lits ← env.foldLits c vals
-  pure (.build (.classT c) (lits ++ (← env.foldRecords c)))
+  pure (.build (.classT c) (lits ++ env.foldRecords c vals))
 
 /-- S52 (`Env.foldStep` before S54): an expression of the initialization of an object of type `ty` at path `p` whose
 constant evaluation invokes a defined constexpr function, replaced by the literal of the value the machine's constant mode
@@ -8784,6 +8806,30 @@ is analyzed (`Env.linkedBy`) or recorded (`ClassInfo.linkRoot`) for one defined 
 def Env.linkRoot (env : Env) (d : ClassDef) : Option (String × Nat) :=
   d.linkName <|> env.linkedBy <|> (d.outer.bind fun o => (env.classes.find? (·.id == o)).bind (·.linkRoot))
 
+/-- S60, [class.dtor]/8: the members' part of whether a destructor that is not user-provided nor virtual is trivial: unless the
+class is a union (`isUnion`), each non-variant non-static data member of class type (or array thereof) and each direct base
+class subobject has a trivial destructor (an anonymous union member's always is). -/
+def Env.membersTrivialDtor (env : Env) (isUnion : Bool) (ms : List MemberDecl) : Bool :=
+  ms.all fun m => (isUnion && !m.base) || match scalarOf m.ty with
+    | .classT id => ((env.cls? id).map (·.trivialDtor)).getD true
+    | _ => true
+
+/-- S60, [class.dtor]/7's second rule for unions (P3074R7): a defaulted destructor of a union is deleted if a variant member
+with a default member initializer is of a class type whose destructor is not trivial, or an array of one (`Env.needsDestroy`),
+also through an anonymous union member, whose variant members are the union's ([class.union.anon]/4) and whose own destructor
+is deleted exactly then; never for a class that is not a union (whose /7 rule is the first bullet's). -/
+def Env.unionDtorDeleted (env : Env) (isUnion : Bool) (ms : List MemberInfo) : Bool :=
+  isUnion && ms.any fun m => (m.hasInit && env.needsDestroy m.ty) || (m.anon && match scalarOf m.ty with
+    | .classT id => ((env.cls? id).map (·.dtorDeleted)).getD false
+    | _ => false)
+
+/-- S60, [class.copy.ctor]/10: "in the case of a variant member, selects a non-trivial function": a union with a variant member
+of a class type (or array thereof) whose copy constructor is not trivial, so that its defaulted copy constructor is deleted. -/
+def Env.variantCopyNontrivial (env : Env) (isUnion : Bool) (ms : List MemberInfo) : Bool :=
+  isUnion && ms.any fun m => !m.anon && match scalarOf m.ty with
+    | .classT id => !(((env.cls? id).map (·.trivialCopy)).getD true)
+    | _ => false
+
 mutual
 /-- A class-specifier ([class.pre], [class.mem.general]) up to its closing brace: the members,
 its nested classes and enumerations, the layout, and the properties of the class that later
@@ -8875,18 +8921,10 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
     -- [class.union.anon]/4: at most one variant member with a default member initializer
     if (d.members.filter (·.init.isSome)).length > 1 then
       return ← err env "more than one member of the union has a default member initializer"
-    -- [I] a member of class type has trivial copy, assignment and destruction here
-    let rec elemCls : Ty → Option ClassId
-      | .array _ e _ => elemCls e
-      | .classT id => some id
-      | _ => none
-    if d.members.any fun m => match elemCls m.ty with
-        | some id => match env.cls? id with
-          | some c => !c.trivialCopy || !c.trivialDtor || c.dtorDeleted || c.dtorAccess != .pub ||
-              c.assigns.any (fun a => a.copy && !a.inlined && !a.deleted)
-          | none => false
-        | none => false then
-      return ← err env "a union member of a class with a non-trivial copy, assignment or destructor, or a deleted or non-public destructor, is not in the reference yet"
+    -- S60: a member of class type whose copy constructor, assignment operator or destructor is not trivial, or
+    -- whose destructor is deleted or not public, makes the union's special member functions what [class.default.ctor]/2,
+    -- [class.copy.ctor]/10, [class.copy.assign]/7 and [class.dtor]/7 say of variant members (below); S13's stop is gone
+    pure ()
   -- [basic.link]/8: each member function the class declares is a function of the table, decided
   -- from its key at its point of declaration, before any ID naming it is stored (MODEL.md 3,
   -- `elabItems`); the implicitly declared ones follow (below)
@@ -9033,10 +9071,9 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
   -- user-provided: not defaulted or deleted on its first declaration ([dcl.fct.def.default]/5)
   let userDtor := dtorDefs.any fun m => !m.defaulted && !m.deleted
   let dtorAccess := (dtorDefs.head?.map (·.access)).getD .pub
-  -- [class.dtor]/8: trivial if not user-provided and the members' are
-  let trivialDtor := !userDtor && !dtorVirtual && d.members.all fun m => match scalarOf m.ty with
-    | .classT id => ((env.cls? id).map (·.trivialDtor)).getD true
-    | _ => true
+  -- [class.dtor]/8: trivial if not user-provided and not virtual, and the direct base classes' and, unless the class is a
+  -- union, the non-variant non-static data members' of class type are (an anonymous union member's always is, S60)
+  let trivialDtor := !userDtor && !dtorVirtual && env.membersTrivialDtor d.isUnion d.members
   -- constructors ([class.ctor]): those the class declares, each identified by its position
   let cty : Ty := .classT d.id
   let isCopyParams (ps : List Ty) : Bool := match ps with
@@ -9108,8 +9145,10 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
     !baseInfos.any (fun bi => mOfS.contains (.classT bi.id))
   -- [dcl.init.aggr]/1: no user-declared or inherited constructors, and no virtual functions
   let aggregate := !userCtors && d.inherits.isEmpty && !poly && vinit.isEmpty && ms.all (·.access == .pub)
-  -- [class.default.ctor]/2: members with a default member initializer do not count
-  -- for a union only a reference member would (/2.1, which [class.union.general]/4 excludes)
+  -- [class.default.ctor]/2: members with a default member initializer do not count; for a union, only its anonymous union
+  -- members, which are not variant members ([class.union.anon]/4), and variant members with a default member initializer
+  -- whose destructor is deleted or inaccessible do (/2.1's reference members [class.union.general]/4 excludes, /2.2 is for
+  -- a non-union class only)
   -- the context of the class's implicitly defined special member functions, for the subobject
   -- `m` of class `mid`: `R` occurs in a member of the class, which initializes or assigns its base
   -- class subobject ([class.access.base]/5, [class.protected]/1)
@@ -9125,17 +9164,27 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
       | none => false
     | _ => false
   -- a subobject of class type whose destructor is deleted or inaccessible from the class's special
-  -- member functions ([class.default.ctor]/2, [class.copy.ctor]/10, [class.dtor]/7); variant members
-  -- are excluded (a union member's class has a public, not deleted destructor here)
-  let dtorUnusable (m : MemberInfo) : Bool := !m.anon && match scalarOf m.ty with
+  -- member functions ([class.default.ctor]/2, [class.copy.ctor]/10, [class.dtor]/7); S60: an anonymous union member's
+  -- too, which /7 can make deleted
+  let dtorUnusable (m : MemberInfo) : Bool := match scalarOf m.ty with
     | .classT id => match (senv m id).dtorCheck m.ty with
       | .ok _ => false
       | .error _ => true
     | _ => false
+  -- [class.dtor]/7: for a non-union class, a non-variant potentially constructed subobject, an anonymous union member
+  -- included; a union's variant members do not count
   let subDtorUnusable := !d.isUnion && pcs.any dtorUnusable
+  -- [class.dtor]/13, /14: those a user-provided destructor destroys, the direct non-variant members other than anonymous
+  -- unions and the base class subobjects
+  let destroyedUnusable := !d.isUnion && pcs.any fun m => !m.anon && dtorUnusable m
+  -- [class.copy.ctor]/10: any potentially constructed subobject, variant members included
+  let copyDtorUnusable := pcs.any dtorUnusable
+  -- [class.default.ctor]/2.4: a potentially constructed subobject that is non-variant or has a default member initializer
+  let defaultDtorUnusable := pcs.any fun m => (!d.isUnion || m.anon || m.hasInit) && dtorUnusable m
   let blocks (m : MemberInfo) : Bool :=
     !m.hasInit && (isRef m.ty || (m.const && !env.constDefault m.ty) || env.defaultDeleted m.ty || defaultUnusable m)
-  let implicitDefaultDeleted := !d.isUnion && (subDtorUnusable || pcs.any blocks)
+  -- /2.3: in a union, only its anonymous union members are non-variant subobjects
+  let implicitDefaultDeleted := defaultDtorUnusable || pcs.any fun m => (!d.isUnion || m.anon) && blocks m
   -- the subobjects that make it deleted, for the constructors a class derived from it inherits
   -- ([class.inhctor.init]/1): by their indices, the virtual base classes by their classes
   let defaultBlocked := (ms.zipIdx.filter fun (m, _) => !m.virt && blocks m).map (·.2)
@@ -9155,7 +9204,8 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
         | .ok _ => pure true
         | .error e => if isNotYet e then .error e else pure false
       | _ => pure true
-    pure (oks.all id && !subDtorUnusable)
+    -- /10: in the case of a variant member, the selected constructor not trivial (S60)
+    pure (oks.all id && !copyDtorUnusable && !env.variantCopyNontrivial d.isUnion pcs)
   let membersCopyOk ← copyOkFor true
   -- /7: the implicitly declared copy constructor takes `const X&` if each potentially constructed
   -- subobject of a class type M (or array thereof) has a copy constructor whose first parameter is
@@ -9165,10 +9215,12 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
     | _ => true
   -- [class.dtor]/7: a defaulted destructor (implicitly declared or `= default`) is deleted by such a
   -- subobject; /13, /14: a user-provided one calls the subobjects' destructors, which must be usable.
-  -- [I] Policy for CWG2999 and CWG3189: the rule of /7 for unions added by P3074R7 (deleted where the
-  -- default constructor is not trivial) is not applied; a union's destructor is never deleted here
-  let dtorDeleted := (dtorDefs.any (·.deleted)) || (!userDtor && subDtorUnusable)
-  if userDtor && subDtorUnusable then
+  -- [I] Policy for CWG2999 and CWG3189: the first rule of /7 for unions added by P3074R7 (deleted where the
+  -- default constructor is not trivial) is not applied; S60: its second is, a variant member with a default member
+  -- initializer of a class type whose destructor is not trivial (or an array of one), and through an anonymous union
+  -- member, whose own variant members are the union's ([class.union.anon]/4), that member's deleted destructor
+  let dtorDeleted := (dtorDefs.any (·.deleted)) || (!userDtor && (subDtorUnusable || env.unionDtorDeleted d.isUnion ms))
+  if userDtor && destroyedUnusable then
     return ← err env "the destructor of the class destroys a subobject whose destructor is deleted or inaccessible"
   -- [class.virtual]/17: a deleted destructor does not override one that is not, nor the reverse
   if (baseVirtuals.filter (·.name == "~")).any (·.deleted != dtorDeleted) then
@@ -9243,8 +9295,10 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
       | _ => pure (if mc then none else some true)
   let defaultedOp (move pc : Bool) : Except Err (Bool × Bool) := do
     let rs ← d.members.mapM (memberAssign move pc)
-    -- [class.copy.assign]/9: trivial only without virtual functions and virtual base classes
-    pure (rs.any (·.isNone), !poly && vinit.isEmpty && rs.all (· == some true))
+    -- [class.copy.assign]/9: trivial only without virtual functions and virtual base classes; /7: deleted also, in the case
+    -- of a variant member, where the selected operator is not trivial (S60; an anonymous union member's is trivial unless
+    -- deleted)
+    pure (rs.any (·.isNone) || (d.isUnion && rs.any (· == some false)), !poly && vinit.isEmpty && rs.all (· == some true))
   let (copyDel, copyTriv) ← defaultedOp false constForm
   let (moveDel, moveTriv) ← defaultedOp true false
   let userAssigns ← (withFn.filter (·.1.name == "operator=")).mapM fun (m, f) => do
@@ -9356,11 +9410,13 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
          else ms.all fun m => m.hasInit || env.constDefault m.ty)
       isUnion := d.isUnion
       -- [class.default.ctor]/3: not user-provided nor deleted, no virtual functions, no default member
-      -- initializer, and the members' trivial
+      -- initializer, and the members' trivial: unless the class is a union, its non-variant members' (S60: "either `X` is
+      -- a union or"; an anonymous union member counted for its members' default member initializers, which are the class's
+      -- non-static data members', [class.mem.general]/3)
       trivialDefault := !userDefault && !defaultDeleted && !poly && vinit.isEmpty && (defaultCtor?.map (·.inlined)).getD false &&
-        ms.all fun m => !m.hasInit && match scalarOf m.ty with
+        ms.all fun m => !m.hasInit && ((d.isUnion && !m.anon) || match scalarOf m.ty with
           | .classT id => ((env.cls? id).map (·.trivialDefault)).getD false
-          | _ => true
+          | _ => true)
       assigns := assigns
       usingAssigns := usingAssigns
       -- [dcl.init.aggr]/6: for a union, only the member with a default member initializer or the first
@@ -9810,6 +9866,44 @@ or of one of its anonymous union members. -/
 def oneUnion (isUnion : Bool) (a b : Nat × Option Nat) : Bool :=
   a != b && (isUnion || (a.1 == b.1 && a.2.isSome))
 
+/-- S60, [except.ctor]/3 and its note: the variant members of the class of `ci` that a non-delegating constructor's
+initialization knows to be initialized, by their paths and types, given the members its mem-initializers designate
+(`designated`, as `oneUnion` takes them): in a union, the member designated, else the one with a default member initializer;
+for each anonymous union member `k` of a class that is not a union, its member `j` designated (`(k, some j)`), else the one
+with a default member initializer; through an anonymous union member, recursively, the member with a default member
+initializer ([class.base.init]/9; at most one variant member of a union has one, [class.union.anon]/4). Never an anonymous
+union member itself. -/
+def Env.knownVariants (env : Env) (ci : ClassInfo) (designated : List (Nat × Option Nat)) : List (List Nat × Ty) :=
+  let rec dmi (fuel : Nat) (u : ClassInfo) (path : List Nat) : List (List Nat × Ty) :=
+    match fuel with
+    | 0 => []
+    | fuel + 1 => u.members.zipIdx.flatMap fun (m, j) =>
+      if m.hasInit then [(path ++ [j], m.ty)]
+      else if m.anon then match m.ty with
+        | .classT a => ((env.cls? a).map (dmi fuel · (path ++ [j]))).getD []
+        | _ => []
+      else []
+  let memberTy (k : Nat) (j : Option Nat) : Option Ty := do
+    let m ← ci.members[k]?
+    match j, m.ty with
+    | none, t => some t
+    | some j, .classT a => ((env.cls? a).bind (·.members[j]?)).map (·.ty)
+    | some _, _ => none
+  let one (k : Nat) (j : Option Nat) : List (List Nat × Ty) := match memberTy k j with
+    | some t => [(k :: j.toList, t)]
+    | none => []
+  if ci.isUnion then
+    match designated.head? with
+    | some (k, j) => one k j
+    | none => dmi 100 ci []
+  else ci.members.zipIdx.flatMap fun (m, k) =>
+    if !m.anon then [] else
+    match designated.find? (·.1 == k) with
+    | some (_, some j) => one k (some j)
+    | _ => match m.ty with
+      | .classT a => ((env.cls? a).map (dmi 100 · [k])).getD []
+      | _ => []
+
 /-- A constructor's initializations of its object before its body ([class.base.init]): by a
 target constructor if it delegates (/6), else member by member in declaration order (/15),
 by its mem-initializer, else its default member initializer, else default-initialization
@@ -9855,9 +9949,10 @@ def ctorInitsOf (env : Env) (ci : ClassInfo) (mis : List MemInit) : Except Err (
   | _ => pure ()
   -- [class.base.init]/14: a non-delegating constructor potentially invokes the destructor of each
   -- subobject of class type (the base class subobject's for `*this`, [class.protected]/1), the
-  -- virtual base class subobjects included
+  -- virtual base class subobjects included; [I] (S60) of a variant member only where the initialization knows it to be
+  -- initialized ([except.ctor]/3; `Env.knownVariants`, below), and never of an anonymous union member (MODEL.md 14)
   for m in ci.members do
-    if !m.anon && !m.virt then
+    if !m.anon && !m.virt && !ci.isUnion then
       let senv : Env := { env with subobject := m.baseCls.map (·, ci.id) }
       senv.dtorCheck m.ty
   for v in ci.vinit do
@@ -9885,6 +9980,8 @@ def ctorInitsOf (env : Env) (ci : ClassInfo) (mis : List MemInit) : Except Err (
       if mis.any (fun o => (fieldOf o).any (oneUnion ci.isUnion f)) then
         return ← err env "more than one member of the union is initialized"
   let designated := mis.filterMap fieldOf
+  let known := env.knownVariants ci designated
+  for (_, t) in known do env.dtorCheck t
   let parts ← ci.members.zipIdx.mapM fun (m, k) =>
     -- the subobject a mem-initializer designates: the base class subobject, the member `k`, or the
     -- member `j` of the anonymous union member `k`, which /15 initializes at the place of `k`
@@ -9929,8 +10026,10 @@ def ctorInitsOf (env : Env) (ci : ClassInfo) (mis : List MemInit) : Except Err (
   -- mem-initializers of virtual base classes are checked, and it may omits them, the virtual base classes
   -- not being potentially constructed subobjects of it
   let abstract := env.abstract (.classT ci.id)
-  -- [except.ctor]/3: each subobject, once initialized by the constructor, is known to be initialized
-  let parts := parts.zipIdx.map fun (p, k) => p ++ env.memberDone ci [] k
+  -- [except.ctor]/3: each subobject, once initialized by the constructor, is known to be initialized, the variant members
+  -- `known` names too (S60)
+  let parts := parts.zipIdx.map fun (p, k) =>
+    p ++ env.memberDone ci [] k ++ (known.filter (·.1.head? == some k)).flatMap fun (path, t) => env.doneAt path t
   let vparts ← ci.vinit.flatMapM fun v => do
     let senv : Env := { env with subobject := some (v, ci.id) }
     let path := ci.vbasePath v
