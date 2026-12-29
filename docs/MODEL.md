@@ -1693,6 +1693,23 @@ is a reference's glvalue followed by `liveAlloc`), `derefPtr_live` (they agree o
 reference glvalues designate live objects evaluates as before), `refLoc_state`, `refLoc_dead`, `evalL_refGlv`,
 `evalL_deref`.
 
+**[D]** (S55) Constructors and destructors in the constant mode. Since S55 the constant mode invokes constructors and
+destructors of classes that are neither polymorphic nor have a virtual base class as reference execution does: `ctorInto`,
+`inheritInto` and `inheritedInto` run the constructor's list and body, with `this` the object's address, and `destroyObj` runs
+a destructor's plan ([class.dtor]/13), the snapshot carrying the plans of the classes complete at the point
+(`Env.dtorPlans`, step 1). Before any step, the invocation is checked (`constCtor`, `constDtor`): `Env.callWhy` at the point
+through `Env.constCallWhy` (a member function of the implementation's library is not in the reference yet), an implicitly
+defined or defaulted constructor or destructor (`unknown`) is constexpr and invoked; a constructor of an object of a class
+with records of the dynamic type stops (`dynSlice`, slice 3b). The construction states are those reference execution sets:
+the steps semantic analysis wrote into the constructors' lists (`setState`, `finish`, `TExpr.done`) and the plans, and the
+checks of [class.cdtor]/1, /3, [class.base.init]/18 and [basic.life]/7 read them; `State.constPhase` (S46) is set only by the
+run-time constant phase at the program's start and never in the constant mode, so the checks are made there. An object
+whose lifetime did not begin within the evaluation (`outsideVarF`) has no construction states, which is "within its
+lifetime" (`stateOf` none), as [expr.const.core]/9 says of it. The result object of a class prvalue whose initialization is
+evaluated for a variable or a temporary a reference extends (`constEvalObj`, `State.cresult`) begins unconstructed when a
+constructor initializes it, as `declUnconstructed` makes a variable at run time, so `constexpr S s(&s.a);` is
+[class.cdtor]/1's undefined behavior there as at run time.
+
 ### 9.2 Constant evaluation
 
 **[D]** [expr.const.core]/2: `E` is a core constant expression unless its
@@ -2274,14 +2291,14 @@ component 7) on bodies over scalars.
   (`foldCalls_old`), so `constInit_mono` holds as it was. [I] The folded literal stands for the value [dcl.constexpr]/4
   gives the call at run time too: within a constant evaluation the open orders are lexical, and a constant evaluation's
   side effects are on objects created within it, so no order the policy chooses at run time could give another value.
-- What stops, and which slice of CLAUDE.md "Next" lifts it (rewritten by S53, whose [D] below lifts slice 2): class
-  results, constructors that are not trivial and inherited constructors, destructors that are not trivial, objects of
-  polymorphic classes and of classes with virtual base classes, constant destruction, virtual calls (slice 3); member
-  function calls with `this`, handlers within the evaluation (slice 4); a result pointing into a temporary a reference
-  extends within the evaluation (`const int& r = f();` for a prvalue `f()`, `later-constexpr-fn-reference-temporary-result.cpp`)
-  and comparisons of string literal objects whose values come from outside the evaluation (S53's [I]s below); a loop
-  without a full-expression that never ends meets the machine's step limit (a stop, not [implimits]'s; Clang and GCC
-  reject `for (;;) {}` by their step limits).
+- What stops, and which slice of CLAUDE.md "Next" lifts it (rewritten by S53, whose [D] below lifts slice 2, by S54, and by
+  S55, whose [D] below lifts slice 3a): objects of polymorphic classes and of classes with virtual base classes created
+  within the evaluation or read from outside, virtual calls, `dynamic_cast` and `typeid` on objects created within the
+  evaluation, [class.cdtor]/4 to /6 (slice 3b, `dynSlice`); member function calls with `this` other than a constructor's or
+  destructor's own body, handlers within the evaluation, the static_assert-message that is an expression (slice 4); a union
+  without an active member in a class result (S55's [D] below); a result pointing into a temporary created within the
+  evaluation (`tempResult`, CWG1634); a loop without a full-expression that never ends meets the machine's step limit (a
+  stop, not [implimits]'s; Clang and GCC reject `for (;;) {}` by their step limits).
 - No bug of earlier steps was found: every earlier outcome, message, layout and log is unchanged but those of programs
   whose constant expressions or constant initializers call constexpr functions (section 14, S52).
 
@@ -2464,6 +2481,84 @@ without constructors in the machine's constant mode (DESIGN.md component 7).
 - Every earlier outcome, message, layout and log is unchanged but those of `later-constexpr-fn-reference-temporary-result.cpp`
   and `later-constexpr-fn-string-literal-outside-compare.cpp`, which run; no earlier test reached the forms whose behaviour
   the bugs above changed.
+
+**[D]** (S55) The constant evaluation of calls of constexpr functions, slice 3a: constexpr constructors and destructors of
+classes without records of the dynamic type, class results, constant destruction (DESIGN.md component 7).
+- The snapshot's plans of destruction (step 1): the plan of a class is a function of the classes and layouts complete at the
+  point (`Env.dtorPlanOf`, `Env.dtorPlans`; C++ `Sema::dtorPlanOf` at each class's closing brace), which a later point does
+  not change; `Elab.finish` produces `Program.dtors` (and `Program.nontrivialCtors`, `Env.nontrivialCtors`) by them, and
+  `Env.snapshot` carries both (`Formal/ConstCtor.lean`: `snapshot_dtors`, `dtorPlans_cls`).
+- [D] Parameters ([expr.call]/7): the constant mode's snapshot has the policy's points of destruction of parameters
+  (`Sequencing.paramEndsOf`, `withParamEnds`, applied by `translateWithLog` to the query; C++ `ConstQuery::paramAtEnd`), so a
+  parameter the constant mode creates ends where it would at run time under either `--param-end` choice, as
+  [dcl.constexpr]/4 asks ("produces the same result as an invocation of an equivalent non-constexpr function in the same
+  context"): under `itanium` a parameter of a class with a destructor that is not trivial, or with a reference member, at the
+  end of the full-expression containing the call; every other one, and every one under `exit`, when its function exits
+  (S52's reading, `paramEndsOf_not_class`, `paramEndsOf_atExit`). Considered: S52's "every parameter at exit" for the
+  constant mode alone; rejected, since an evaluation observing the order (a destructor writing to a caller's local) would
+  give another value than the same call at run time. Clang 21's constant evaluator destroys such a parameter when its
+  function exits while its binaries do at the end of the full-expression (catalogue `constexpr-parameter-destruction-point`).
+- Invocations of constructors and destructors (section 9.1's S55 [D]): `constCtor` before any step of the constructor,
+  `constDtor` before a user-provided destructor's body, each counted among the recursive constexpr invocations by `call`
+  ([implimits]); a non-constexpr one is `NotConstant.call`, an undefined constexpr one `undefinedConstexpr`, an implicitly
+  defined or defaulted one invoked ([class.default.ctor]/4, [class.copy.ctor]/12, [class.copy.assign]/10, [class.dtor]/9:
+  constexpr), the functions its subobjects' initializations and destructions invoke checked as each runs; `ConstMode.nontrivialDtor`
+  and S53's stops (`ctorSlice`) are gone. The destructors run where reference execution runs them: locals at block exit,
+  temporaries at the end of their full-expression ([class.temporary]/4), parameters by the policy, array elements in the
+  reverse order. An exception leaving an initialization within the evaluation is not constant before any handler matters
+  (a throw is `NotConstant.exception`, `constThrow`), so the machine's unwinding destroys nothing there (slice 4).
+  `this` in the constructor's or destructor's body and in a default member initializer is the bullet's exception ("in a
+  constexpr function that is being evaluated as part of E", "in a default member initializer for an object that is being
+  initialized as part of E"); the body's modifications of members of the object under construction modify an object whose
+  lifetime began within the evaluation (its allocation was created within it).
+- [D] Class results at the boundary (step 3): `constInvoke` no longer stops on a result of class type: a call returning one
+  initializes its result object in place, a temporary, a local, a member or the object `constEvalObj` evaluates. The
+  initialization of a subobject of class type (a constructor's, an inherited constructor's, or a class result's) crosses as
+  the subobject's constituent values ([intro.object]/12; `objVals`: array elements, members with base class subobjects
+  first, a union's active member) by their paths from it, each a constant value as a scalar result is (`resultValIn`:
+  `resultVal`, a pointer into the result object itself one into the variable's or temporary's object, so `S() : self(this)`
+  gives `&s`); a scalar without a value makes the prvalue no constant expression ([expr.const.const]/4: "a prvalue whose
+  result object has a constituent value that ... is indeterminate or erroneous", `NotConstant.erroneousResult`; Clang and GCC
+  agree); a union without an active member stops (the folded form would make its first member active). The query is a
+  second hook (`Env.constObjHook`, `Eval.constEvalObj`; C++ `lang::constEvalObj` with `ConstObjVal`), not a new `CVal` case:
+  every consumer of a `CVal` (`cmpPtr`, `constEval`, `litOfVal`) would need a case meaning nothing to it, and a list of
+  (path, value) is what `Consts.vals` keeps of a constant object already. The result object is an allocation created within
+  the evaluation, registered as the variable's (or the extended temporary's) object (`State.cresult`): its name in its own
+  initializer designates it (`outsideVarF`), it begins unconstructed when a constructor initializes it (`TExpr.byCtor`), and
+  the evaluation is one full-expression.
+- [D] The folded form (`Env.foldValue`, `Env.foldObject`; C++ `foldValue`, `foldObject`): a subobject of class type whose
+  initialization's first rule is the machine's (`NotConstant.machine`) is folded to `TExpr.build` of the literals of its
+  constituent values, for constexpr variables, potentially-constant ones and those with static storage duration (with or
+  without an initializer: a default-initialization by a constexpr default constructor folds too), members of aggregates
+  among them, and the initializers of temporaries references extend (`Env.foldExtends`, the temporary the result object).
+  A `build` zero-initializes the object and writes the values, each write through a union making its member active, so
+  `constInit`, `constVals`, `Env.storeConst` and the machine's constant phase need nothing new and invoke no function
+  (S52's invariant); the object records no construction state, which is within its lifetime ([basic.life]/1), as after its
+  constructor; a local's folded initialization writes the values at run time without invoking the constructor, the result
+  [dcl.constexpr]/4 gives the invocation, and its destructor runs at block exit by its plan. Considered: a list of literals
+  with the construction-state steps (`setState .constructed`), equivalent because the states of an object no constructor
+  initializes are its allocation's; and a node of its own, which every analysis of initializations would have to learn.
+- [D] Constant destruction (step 4, [dcl.constexpr]/6, [expr.const.defns]/3): for a constexpr variable and each temporary a
+  constexpr reference is bound to whose destruction invokes a user-provided constexpr destructor (`Consts.cxDtors`; a
+  destruction that invokes none has no effect, S40's [I]), the hypothetical expression E "whose only effect is to destroy"
+  it is evaluated in the constant mode (`Env.constDestroy`, `Eval.constEvalDestroy`): the object an allocation with the values
+  `Consts.vals` has (`outsideVar`, so its pointers into itself designate it), then removed from `State.outside`, its lifetime
+  considered to start within E ("if the lifetime of a and its non-mutable subobjects ... were considered to start within
+  E"; the subset has no mutable members), destroyed by its plan in one full-expression; a rule makes the variable
+  ill-formed ("does not have constant destruction", the rule named), a stop stays one. Such an object with static storage
+  duration is destroyed at termination after every other object with static storage duration ([basic.start.term]/3:
+  `Program.constDestruction`, the machine's second pass; before S55 no such object existed: its constant destruction
+  stopped), so another static object's destructor reads it within its lifetime (`constexpr-constant-destruction-termination.cpp`).
+  [I] (gap, CLAUDE.md "Next") Constant destruction is decided only for constexpr variables and their temporaries: an object
+  with static storage duration not usable in constant expressions whose class has a constexpr destructor is destroyed in
+  /4's order, its values at termination not known during translation (the definition's E reads them then); and the
+  temporary of a constexpr reference with static storage duration is destroyed just after its reference even when it has
+  constant destruction (the machine records no object of an extended temporary at termination); both are observable only by
+  another static object's destructor reading the object after its destruction.
+- Bugs of earlier steps found and fixed: none in the code before S55; the two [class.cdtor] catalogue probes of objects used
+  in their own initializer or after their bases' destruction (`cdtor-own-initializer-constant`,
+  `cdtor-after-destruction-constant`) and the four of `cdtor-before-construction-constant` now get the outcome their
+  entries claim (ill-formed; S19, S20 had them stop).
 
 ### 9.3 Nondeterminism in reference mode
 
@@ -4314,6 +4409,39 @@ and `Env.inClass` in `formal/Cxx/Sema/Elab.lean`):
   enumeration's enumerator or a local class's bit-field width or static_assert is an odr-use in a scope where `x` is not
   odr-usable ([basic.def.odr]/10: the enumeration's and the class's scopes intervene), ill-formed, which Clang diagnoses and
   GCC and the subset accept.
+- **[D]** (S55) The constant evaluation of calls of constexpr functions, slice 3a (section 9.1's and 9.2's S55 [D]s; DESIGN.md
+  component 7). Lifted: `later-constexpr-constructor.cpp` (now `constexpr-constructor.cpp`),
+  `later-constexpr-fn-user-constructor-local.cpp`, `-nontrivial-destructor-local`, `-temporary-destructor`, `-class-result`,
+  `-constant-destruction` (each now without `later-`), `-inherited-constructor` (now
+  `constexpr-fn-inherited-constructor-variable.cpp`, the old name being S51's run-time test); kept: `-polymorphic-local`, `-virtual-call`,
+  `-member-call`, `later-static-assert-message-expression.cpp`, `later-constexpr-class-temporary-dangling-order.cpp`, and the
+  polymorphic and member-call `.ce.cpp` probes, whose stops narrowed (`dynSlice`; slice 4's member calls). Probed with Clang 21
+  and GCC 16 (`-std=c++26`): locals, arrays, temporaries and members of classes with user-provided constexpr constructors and
+  destructors, their order of destruction observed through a pointer to a caller's local (locals 21, elements 321, a
+  full-expression's temporaries 21, a class's body, members and base 1234), delegating constructors (12), mem-initializers
+  reading earlier members (7), a default member initializer's temporary destroyed before the constructor's body (9),
+  inherited constructors in a body (4) and in a constexpr variable (4), constexpr variables from constructors and class
+  results (members of aggregates among them), a constructor storing `this` (`s.self == &s`), a constexpr local in a function
+  run at run time, `return s;` copying by the copy constructor (11: no copy elision in a constant expression,
+  [dcl.constexpr]/4), a union member made active in the constructor's body, the order of initialization of namespace-scope
+  objects initialized by a constexpr constructor and by a call returning a class (an earlier dynamic initialization reads 5
+  and 3), constant destruction of a variable, of an array and of an aggregate with such a member, and a static object's
+  destructor reading a constexpr variable with constant destruction at termination (5: [basic.start.term]/3; neither
+  compiler runs the destructor of an object with constant destruction): all accepted with the same values by both; a
+  non-constexpr constructor or destructor invoked, an implicitly defined default constructor invoking a non-constexpr member
+  constructor, an undefined constexpr constructor at the point, a destructor writing to a variable with static storage
+  duration, a constexpr destructor calling a non-constexpr function on the path taken, a constructor leaving a member of a
+  constexpr variable uninitialized ([expr.const.const]/4), a constexpr constructor whose invocation invokes a non-constexpr
+  function: rejected by both. A namespace-scope `S s(5);` whose constexpr constructor leaves a member uninitialized is
+  dynamically initialized ([expr.const.const]/4), so an earlier dynamic initialization reading it is [class.cdtor]/1's
+  undefined behavior (`ub-constexpr-ctor-erroneous-dynamic-order.cpp`; both binaries read 0). A union without an active
+  member in a constexpr variable's result object stops (Clang accepts, GCC rejects: "'S{1}' is not a constant
+  expression"). Clang's and GCC's constant evaluators still accept the [class.cdtor] undefined forms the catalogue lists,
+  which the subset now calls ill-formed as their entries say. Policy consequence of [expr.call]/7 in the constant mode: a
+  by-value parameter of a class with a destructor that is not trivial is destroyed where the policy destroys it at run time,
+  so `--param-end exit` can change a constant's value (231 under `itanium`, 213 under `exit`, checked by hand in both
+  tools: the catalogue probe `constexpr-parameter-destruction-point`, Clang's constant evaluator giving 213 while its
+  binaries give 231, can only be a `.sem.cpp` probe, and no `tests/run` program can hold it).
 - **[I]** (S40) `constexpr` or `inline` on an anonymous union stops ("'constexpr' or 'inline' on an anonymous
   union is not in the reference yet"): [class.union.anon]/1 defines the form without decl-specifiers, /2 allows
   `static`, and [dcl.constexpr]/1 allows `constexpr` only on the definition of a variable; Clang 21 rejects

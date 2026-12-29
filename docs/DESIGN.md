@@ -633,6 +633,24 @@ constant-evaluated, constant and not.
     one allocation per identity; `couldOverlap` is one function for the pure evaluators and the machine. Considered:
     identities from the `Obj` and the position of the producing evaluation; rejected, since a value's evaluation may be
     another variable's (`q = p`) or a call's, and only equality is asked.
+- **[D]** (S55) Slice 3a: constexpr constructors and destructors of classes without records of the dynamic type, class
+  results, constant destruction (MODEL.md 9.1's and 9.2's S55 [D]s).
+  - The snapshot's plans of destruction are functions of the state at the point (`Env.dtorPlans`; C++ at each class's
+    closing brace), what (a) asked of the tables `finish` computed at the end; `finish` produces the same list. The
+    snapshot's points of destruction of parameters are the policy's (`Sequencing.withParamEnds`), so the constant mode's
+    invocation keeps [dcl.constexpr]/4's equivalence under either `--param-end` choice; considered: S52's "at exit" for the
+    constant mode only, rejected, since an evaluation can observe the order.
+  - S53's stops at the steps that would run constructors and destructors are replaced by the steps (`constCtor`,
+    `constDtor` check the invocation first), as S53's [D] intended; the records of the dynamic type keep their stop.
+  - Class results cross the boundary as the constituent values of the result object by their paths (`Env.constObjHook`,
+    `Eval.constEvalObj`), each a scalar result's value; considered: a `CVal` case for objects, rejected, since every consumer
+    of a `CVal` would need a case meaning nothing to it, and a list by paths is what `Consts.vals` keeps of a constant
+    object. The result object is registered as the variable's or the extended temporary's (`State.cresult`).
+  - The folded form of a class initialization is `TExpr.build` of literals: no node is new, and constant initialization, the
+    values in `Consts` and the machine's constant phase see an aggregate-like initialization that invokes nothing.
+  - Constant destruction is a third query (`Env.constDtorHook`, `Eval.constEvalDestroy`) on the variable's values, the
+    object made outside and then treated as created within the evaluation; an object with constant destruction is destroyed
+    last at termination ([basic.start.term]/3, `Program.constDestruction`).
 - Angelic rules (implicit object creation, integer-to-pointer) use
   candidate-set narrowing.
 - Evaluation contexts form a stack ([expr.const.reflect]/5). Effects on the
@@ -1022,7 +1040,11 @@ Where the work actually stands, and what was deliberately done out of order:
   both directions, the comparison and potentially non-unique object bullets of [expr.const.core]/2 in the constant mode,
   and a temporary holding a pointer into another, no event, read or schema field new (S53, slice 2 of component 7), and
   reference glvalues told from indirections in the tree and the machine, references to temporaries extended by calls, and
-  the identity of string literal evaluations across constant evaluations, no event, read or schema field new (S54), and so is
+  the identity of string literal evaluations across constant evaluations, no event, read or schema field new (S54), and
+  constexpr constructors and destructors of classes without records of the dynamic type invoked in the constant mode, class
+  results crossing the boundary as their constituent values and folded to builds of literals, the snapshot's plans of
+  destruction and the policy's parameter ends, and constant destruction with [basic.start.term]/3's order, no event, read or
+  schema field new (S55, slice 3a), and so is
   overloading of functions, member functions,
   constructors and assignment operators (S3, S4); templates are not.
 - Step 1 is built for what the subset uses (S6):

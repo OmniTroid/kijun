@@ -141,7 +141,8 @@ DESIGN.md, build order).
   functions over scalars in the machine's constant mode, with the limits of [implimits] as policy entries (S52, below);
   and pointers, references and class objects without constructors in that mode (S53, below); and reference glvalues told
   from indirections, references to temporaries extended by calls, and string literal identities across constant
-  evaluations (S54, below).
+  evaluations (S54, below); and constexpr constructors and destructors of classes without records of the dynamic type in that
+  mode, class results, and constant destruction (S55, below).
   `tests/run/run.py` checks each
   program's result against its expectation and against binaries built by the
   compilers.
@@ -1426,17 +1427,54 @@ DESIGN.md, build order).
   GCC), `return-parameter-reference-null`, `string-literal-nonunique-subtraction-constant`, `string-literal-array-comparison`
   (GCC), probes 3 to 6 of `string-literal-nonunique-comparison-constant`, 8 to 10 of `constexpr-automatic-reference`, 6 of
   `constexpr-reference-class-temporary`.
-- Next: the constant evaluation of calls of constexpr functions, as DESIGN.md component 7's [D] says, slices 3 and 4 (slices 1
-  and 2 are S52 and S53, their leftovers S54): (3) constexpr constructors and destructors (`later-constexpr-fn-user-constructor-local.cpp`,
-  `-nontrivial-destructor-local`, `-polymorphic-local`): class values and results (`later-constexpr-fn-class-result.cpp`), constant
-  destruction, objects under construction ([class.cdtor]/5, /6) by the machine's construction states, when the constant
-  mode's class parameters are destroyed (today only classes with trivial destructors are created), the S50 [I]s on dynamic types for
-  objects created within the evaluation, virtual calls by the dynamic type with the snapshot's tables of final overriders
-  (lifting `later-constexpr-constructor.cpp`, `later-constexpr-fn-virtual-call.cpp`, `-temporary-destructor`,
-  `-constant-destruction`, `-inherited-constructor` and the 16 catalogue `.ce.cpp` probes of [class.cdtor] and
-  [class.base.init]/18 in constant evaluation), with a class temporary's initializer that is a call (S54's folding stops
-  there) and the still-live extended temporary of a glvalue conditional whose condition only the constant mode decides;
-  (4) member functions with `this` (`later-constexpr-fn-member-call.cpp`),
+- The constant evaluation of calls of constexpr functions, slice 3a: constexpr constructors and destructors without records
+  of the dynamic type, class results, constant destruction (S55, MODEL.md 9.1, 9.2 and 14, DESIGN.md component 7 and step
+  5). The snapshot carries the plans of destruction of the classes complete at the point (`Env.dtorPlanOf`, `Env.dtorPlans`,
+  `Env.nontrivialCtors`, which `Elab.finish` produces the program's with; C++ `Sema::dtorPlanOf` at each closing brace) and
+  the policy's points of destruction of parameters (`Sequencing.paramEndsOf`, `withParamEnds`; C++ `ConstQuery::paramAtEnd`),
+  so a parameter the constant mode creates ends as at run time under either `--param-end` choice ([dcl.constexpr]/4,
+  [expr.call]/7). S53's stops at constructors and destructors are the steps: `ctorInto`, `inheritInto`, `inheritedInto` and
+  `destroyObj` run the constructor's list and body and the destructor's plan in the constant mode, the invocation checked
+  first (`constCtor`, `constDtor`: `Env.callWhy` through `Env.constCallWhy`, the implementation's library a stop, implicitly
+  defined and defaulted ones constexpr), counted in the depth, with the construction states and the checks of
+  [class.cdtor]/1, /3, [class.base.init]/18 as at run time (`State.constPhase` only at the program's start); an object of a
+  polymorphic class or of a class with a virtual base class keeps its stop (`dynSlice`). `ConstMode.nontrivialDtor` is gone.
+  Class results: `constInvoke` no longer stops on one; a class initialization crosses the boundary as its constituent
+  values by their paths (`Env.constObjHook`, `Eval.constEvalObj`, `objVals`, `resultValIn`; C++ `lang::constEvalObj`,
+  `ConstObjVal`), its result object the variable's or extended temporary's (`State.cresult`, begun unconstructed for a
+  constructor), an erroneous constituent value [expr.const.const]/4's `NotConstant.erroneousResult`; the initializations of
+  constexpr, potentially-constant and static-storage variables (default-initializations included), aggregate members and
+  extended temporaries fold to `TExpr.build` of literals (`Env.foldObject`), so constant initialization invokes nothing and
+  namespace-scope objects initialized by constexpr constructors or class results are constant-initialized
+  ([basic.start.static]/2); `Env.constStopInit` (C++ `constStopInit`) lets a rule leave a dynamic initialization of a class
+  object. Constant destruction ([dcl.constexpr]/6, [expr.const.defns]/3): the hypothetical destruction of a constexpr
+  variable or of a constexpr reference's temporary whose destruction invokes a user-provided constexpr destructor is
+  evaluated (`Env.constDtorHook`, `Eval.constEvalDestroy`), a rule ill-formed; such an object with static storage duration
+  is destroyed after every other one at termination ([basic.start.term]/3, `Program.constDestruction`). No event, read or
+  schema field. Every earlier outcome, message, layout and log is unchanged but those of the seven `later-` programs lifted
+  (now `constexpr-constructor.cpp`, `constexpr-fn-user-constructor-local.cpp`, `-nontrivial-destructor-local`,
+  `-temporary-destructor`, `-class-result`, `-constant-destruction`, `constexpr-fn-inherited-constructor-variable.cpp`), the seven non-polymorphic
+  [class.cdtor] catalogue probes, now ill-formed as their entries claim (`cdtor-before-construction-constant` 1 to 4,
+  `cdtor-own-initializer-constant` 1 and 2, `cdtor-after-destruction-constant`), and seven probes whose stops narrowed (the polymorphic and member-call `.ce.cpp` ones). No
+  bug of earlier steps was found. `Formal/ConstCtor.lean` (`snapshot_dtors`, `snapshot_nontrivialCtors`, `dtorPlans_cls`,
+  `paramEndsOf_funs`, `paramEndsOf_not_class`, `paramEndsOf_atExit`, `constCtor_ref`, `constDtor_ref`, `constCtor_call`,
+  `constCtor_undefined`, `ctorInto_checks_first`, `resultValIn_none`, `resultValIn_int`, `resultValIn_memPtr`,
+  `objVals_none`, `objVals_some`, `foldObject_build`) proves the cheap properties; `Formal/Construction.lean`'s
+  `inheritInto_params_first` restated for `constCtor`; `Formal/ConstMono.lean`'s `constInit_mono` holds unchanged.
+  Catalogue: `constexpr-parameter-destruction-point` (Clang), probe 7 of `constexpr-reference-class-temporary` (GCC).
+- Next: the constant evaluation of calls of constexpr functions, as DESIGN.md component 7's [D] says: (3b) the rest of slice 3
+  (slices 1 and 2 are S52 and S53, their leftovers S54, slice 3a S55): objects of polymorphic classes and of classes with
+  virtual base classes created within the evaluation (`dynSlice`: the records of the dynamic type set by `.setDynamic` and the
+  plans' `dynamic` steps, `later-constexpr-fn-polymorphic-local.cpp`), outside polymorphic objects (`hasDynamic` in
+  `outsideVarF`, their records from `Consts.dynKnown`), virtual calls by the dynamic type with the snapshot's tables of final
+  overriders (`later-constexpr-fn-virtual-call.cpp`), [class.cdtor]/4 to /6 and the polymorphic catalogue `.ce.cpp` probes
+  (`cdtor-virtual-sibling-constant`, `dynamic-cast-cdtor-constant` 1 and 2, `-derived`, `dynamic-cast-base-init-constant`),
+  `dynamic_cast` and `typeid` on objects created within the evaluation, the S50 [I]s on dynamic types for such objects, and
+  the still-live extended temporary of a glvalue conditional whose condition only the constant mode decides; then S55's
+  gaps: [basic.start.term]/3 for objects with static storage duration not usable in constant expressions whose destruction
+  has no effect beyond themselves and for the temporaries of constexpr references (both destroyed in /4's order today), and
+  a union without an active member in a class result (a stop);
+  (4) member functions with `this` (`later-constexpr-fn-member-call.cpp`, `base-init-call-constant` 1 and 2),
   the static_assert-message that is an expression (`later-static-assert-message-expression.cpp`), exceptions thrown and
   caught within an evaluation (the snapshot's exception tables), the other `type_info` members (`name()`, `before`,
   `hash_code`) once the header declares them `constexpr`, and a limit that makes a loop evaluating no full-expression
