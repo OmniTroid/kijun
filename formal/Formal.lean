@@ -40,3 +40,4 @@ import Formal.ConstMode
 import Formal.ConstPtr
 import Formal.RefGlv
 import Formal.FoldExtend
+import Formal.StrIdentity

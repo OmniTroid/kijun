@@ -917,6 +917,8 @@ struct Sema {
   // The number of temporaries named so far whose lifetime a reference extends: the next one's ID
   // (Env.nextTemp). The table of variables is prog.vars (Env.vars).
   u32 nextTemp = 0;
+  // Env.nextStr (S54): the next identity of an evaluation of a string-literal kept in the constants
+  u32 nextStr = 0;
   // Whether extendRoots marks a const object among the temporaries it extends in the tree (a ConstObj around its
   // Extend) instead of leaving it to addExtended (Env.extendsInTree in Elab.lean, S45): for ownedExtends.
   bool extendsInTree = false;
@@ -5701,6 +5703,7 @@ struct Sema {
     Obj obj{};
     bool isStatic = false;
     u32 e = NONE;
+    u32 ev = NONE;      // Str (S54): the evaluation of the string-literal (CRoot.str's identity), NONE for one within the evaluation
     TypeId ti = NONE;   // TypeInfo: the type the type_info object describes (S50: also of a polymorphic typeid)
   };
   struct CLoc {
@@ -5734,6 +5737,7 @@ struct Sema {
     if (a.k == RootK::Temp) return false;
     if (a.k == RootK::Obj) return sameObj(a.obj, b.obj) && a.isStatic == b.isStatic;
     if (a.k == RootK::TypeInfo) return a.ti == b.ti;
+    if (a.ev != b.ev) return false;
     const TExpr& x = prog.exprs[a.e];
     const TExpr& y = prog.exprs[b.e];
     if (x.basic != y.basic || x.argsN != y.argsN) return false;
@@ -5862,6 +5866,8 @@ struct Sema {
       return true;
     }
     if (a.null || b.null || !sameLoc(a.arr, b.arr) || a.bound != b.bound || a.single != b.single) return false;
+    // S54: two string literal objects of evaluations within the evaluation are two evaluations (CRoot.isFreshStr)
+    if (a.arr.root.k == RootK::Str && a.arr.root.ev == NONE) return false;
     out = static_cast<long long>(a.idx) - static_cast<long long>(b.idx);
     return true;
   }
@@ -5880,7 +5886,7 @@ struct Sema {
     return true;
   }
   // PtrOrd, ptrOrder, cmpPtr and ptrCmpResult in Elab.lean ([expr.eq]/4, [expr.rel]/4, /5).
-  enum class PtrOrd : u8 { Lt, Eq, Gt, Ne, Unspec, Unknown };
+  enum class PtrOrd : u8 { Lt, Eq, Gt, Ne, Unspec, Unknown, NonUnique };
   PtrOrd ptrOrder(TypeId ty, const Path& a, const Path& b, u32 i) const {
     if (i >= a.n || i >= b.n) return PtrOrd::Ne;
     u32 x = a.p[i], y = b.p[i];
@@ -5902,7 +5908,18 @@ struct Sema {
     if (p.null || q.null) return PtrOrd::Ne;
     const CRoot& a = p.arr.root;
     const CRoot& b = q.arr.root;
-    if ((a.k == RootK::Str && b.k == RootK::Str) || a.k == RootK::TypeInfo || b.k == RootK::TypeInfo) return PtrOrd::Unknown;
+    // S54: two string literal objects of one evaluation of a string-literal are one; of two, [expr.const.core]/2's bullet on
+    // potentially non-unique objects where couldOverlap holds, two objects otherwise; of different element types unknown
+    if (a.k == RootK::Str && b.k == RootK::Str) {
+      const TExpr& x = prog.exprs[a.e];
+      const TExpr& y = prog.exprs[b.e];
+      if (x.basic != y.basic) return PtrOrd::Unknown;
+      if (!(a.ev != NONE && sameRoot(a, b))) {
+        return couldOverlapUnits(prog.units.p + x.argsFrom, x.argsN, prog.units.p + y.argsFrom, y.argsN, p.idx, q.idx)
+                 ? PtrOrd::NonUnique : PtrOrd::Ne;
+      }
+    }
+    if (a.k == RootK::TypeInfo || b.k == RootK::TypeInfo) return PtrOrd::Unknown;
     u64 x, sx, y, sy;
     TypeId rt;
     if (!ptrOffset(p, x, sx) || !ptrOffset(q, y, sy) || !rootTy(a, rt)) return PtrOrd::Unknown;
@@ -6377,6 +6394,8 @@ struct Sema {
         out.root.k = x.kind == TK::StrLit ? RootK::Str : RootK::TypeInfo;
         out.root.isStatic = true;
         out.root.e = e;
+        // S54: a folded string-literal's identity (TK::StrLit's value, k + 1)
+        if (x.kind == TK::StrLit && x.value != 0) out.root.ev = static_cast<u32>(x.value - 1);
         if (x.kind == TK::TypeInfo) out.root.ti = static_cast<TypeId>(x.value);
         return true;
       // [expr.const.core]/2: a temporary of class type whose lifetime begins within the evaluation, a const object
@@ -9148,7 +9167,13 @@ struct Sema {
       case TK::PtrCmp: {
         CPtr p, q;
         NotConst own = NotConst::Unknown;
-        if (constPtr(x.a, p) && constPtr(x.b, q)) own = cmpPtr(p, q) == PtrOrd::Unknown ? NotConst::Unknown : NotConst::Unspecified;
+        if (constPtr(x.a, p) && constPtr(x.b, q)) {
+          PtrOrd o = cmpPtr(p, q);
+          // S54: the bullet on potentially non-unique objects, for an equality operator
+          own = o == PtrOrd::Unknown ? NotConst::Unknown
+                : o == PtrOrd::NonUnique && (static_cast<CmpOp>(x.op) == CmpOp::Eq || static_cast<CmpOp>(x.op) == CmpOp::Ne)
+                  ? NotConst::NonUnique : NotConst::Unspecified;
+        }
         return first(x.a, x.b, own);
       }
       case TK::MemPtrCmp: {
@@ -9661,6 +9686,7 @@ struct Sema {
       r.obj = c.p.arr.root.obj;
       r.isStatic = c.p.arr.root.isStatic;
       r.strE = c.p.arr.root.e;
+      r.strEv = c.p.arr.root.ev;
       r.ti = c.p.arr.root.ti;
       r.pathN = c.p.arr.path.n;
       for (u32 i = 0; i < c.p.arr.path.n; i++) r.path[i] = c.p.arr.path.p[i];
@@ -9690,6 +9716,7 @@ struct Sema {
       r.p.arr.root.obj = c.obj;
       r.p.arr.root.isStatic = c.isStatic;
       r.p.arr.root.e = c.strE;
+      r.p.arr.root.ev = c.strEv;
       r.p.arr.root.ti = c.ti;
       r.p.arr.path = Path().then(c.path, c.pathN);
       r.p.idx = c.idx;
@@ -10054,7 +10081,11 @@ struct Sema {
   void keepConst(lookup::VarId id, lookup::TempId temp, TypeId ty, const Vec<CellVal>& vals) {
     Const k{id, 0, false, ty, constCells.n, vals.n};
     k.temp = temp;
-    auto valOf = [&](const CVal& c, u64& v, u32& val) {
+    auto valOf = [&](const CVal& c0, u64& v, u32& val) {
+      // S54 (Env.identify): a pointer into a string literal object of an evaluation within the constant evaluation gets
+      // its identity
+      CVal c = c0;
+      if (c.k == CK::Ptr && !c.p.null && c.p.arr.root.k == RootK::Str && c.p.arr.root.ev == NONE) c.p.arr.root.ev = nextStr++;
       v = c.v;
       val = NONE;
       if (c.k != CK::Int) {
@@ -10309,6 +10340,8 @@ struct Sema {
       TExpr sx = prog.exprs[v.p.arr.root.e];
       u32 str = mk(TK::StrLit);
       prog.exprs[str] = sx;
+      // S54: the value's evaluation of the string-literal, kept (TK::StrLit's value, k + 1; 0 for none)
+      prog.exprs[str].value = v.p.arr.root.ev == NONE ? 0 : u64(v.p.arr.root.ev) + 1;
       out = bin(TK::Index, un(TK::Decay, str), intLit(Basic::Long, v.p.idx));
       prog.exprs[out].basic2 = Basic::Long;
       return true;

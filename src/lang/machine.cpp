@@ -133,7 +133,7 @@ struct Machine {
   // State.cstrs (S53): the string literal objects of the evaluation, the TK::StrLit expression whose units each holds,
   // and whether a pointer value from outside the evaluation designates it (one per conversion) or an evaluation of the
   // string-literal within the evaluation created it (one per evaluation; constStr).
-  struct ConstStr { u32 alloc; u32 e; bool outside; };
+  struct ConstStr { u32 alloc; u32 e; bool outside; u32 ev = NONE; };   // ev: S54's identity (ConstStr.ev)
   Vec<ConstStr> cstrs;
   // State.ctemps, State.cextends (S53): the allocations of the temporaries created within the evaluation (TK::Temp)
   // and of those a reference extends (TK::Extend), for the boundary.
@@ -2115,8 +2115,15 @@ struct Machine {
   // expression `e`'s units: one an evaluation of the string-literal within the evaluation creates (a new one for each
   // evaluation, [lex.string]/9), or one a constant value from outside the evaluation designates (`isOutside`, a new
   // one for each conversion: which evaluation gave it is not recorded, MODEL.md 9.2 [I]).
-  u32 constStr(u32 e, bool isOutside) {
+  u32 constStr(u32 e, bool isOutside, u32 ev = NONE) {
     const TExpr& x = prog.exprs[e];
+    // S54: one allocation per identity of an evaluation of a string-literal
+    if (ev != NONE)
+      for (u32 i = 0; i < cstrs.n; i++)
+        if (cstrs[i].ev == ev) {
+          const TExpr& y = prog.exprs[cstrs[i].e];
+          if (y.basic == x.basic && y.argsN == x.argsN) return cstrs[i].alloc;
+        }
     Alloc a{strType(x.basic, x.argsN), true, cells.n, x.argsN};
     a.isConst = true;   // [lex.string]/1: an array of const elements, a const object ([dcl.type.cv]/4)
     for (u32 k = 0; k < x.argsN; k++) {
@@ -2125,7 +2132,7 @@ struct Machine {
       cellLoc.push(k);
     }
     allocs.push(a);
-    cstrs.push(ConstStr{allocs.n - 1, e, isOutside});
+    cstrs.push(ConstStr{allocs.n - 1, e, isOutside, ev});
     return allocs.n - 1;
   }
   // The index of the element a pointer into a string literal object points to or past (ptrIndex in Machine.lean).
@@ -2133,12 +2140,7 @@ struct Machine {
   // couldOverlap in Machine.lean: whether one string literal object could hold the units of `x` and of `y` with the
   // element `i` of the first and `j` of the second at one offset ([lex.string]/9, [intro.object]/9; S53).
   bool couldOverlap(const TExpr& x, const TExpr& y, u32 i, u32 j) const {
-    long long d = (long long)i - (long long)j;
-    for (u32 k = 0; k < x.argsN; k++) {
-      long long m = (long long)k - d;
-      if (m >= 0 && m < (long long)y.argsN && prog.units[x.argsFrom + k] != prog.units[y.argsFrom + u32(m)]) return false;
-    }
-    return true;
+    return couldOverlapUnits(prog.units.p + x.argsFrom, x.argsN, prog.units.p + y.argsFrom, y.argsN, i, j);
   }
   // [expr.const.core]/2's bullet on pointers to potentially non-unique objects (S53; nonUnique in Machine.lean): two
   // string literal objects of the constant mode, each an evaluation of its own; one a value from outside designates,
@@ -2150,7 +2152,7 @@ struct Machine {
     if (x.basic != y.basic)
       return notConst(NotConst::NotYet, "an equality comparison of pointers into string literal objects of different element types, which may have the same address ([intro.object]/9)");
     if (!couldOverlap(x, y, i, j)) return true;
-    if (a.outside || b.outside)
+    if ((a.outside && a.ev == NONE) || (b.outside && b.ev == NONE))
       return notConst(NotConst::NotYet, "an equality comparison of pointers into string literal objects whose values come from outside the evaluation, which constant evaluation does not know to be associated with one evaluation of a string-literal ([basic.compound]/4)");
     return notConst(NotConst::NonUnique);
   }
@@ -2384,7 +2386,7 @@ struct Machine {
         l.pathN = 0;
         // [lex.string]/9: in the constant mode, each evaluation of the string-literal its own object (S53, constStr)
         if (cq) {
-          l.alloc = constStr(e, false);
+          l.alloc = constStr(e, false, x.value != 0 ? static_cast<u32>(x.value - 1) : NONE);
           return true;
         }
         // [lex.string]/9: a string literal object has static storage duration; whether
@@ -3342,7 +3344,7 @@ struct Machine {
     if (c.root == ConstScalar::Root::Obj) {
       if (!outsideVarF(c.obj, c.isStatic, a, fuel)) return false;
     } else if (c.root == ConstScalar::Root::Str) {
-      a = constStr(c.strE, true);
+      a = constStr(c.strE, true, c.strEv);
     } else {
       return notConst(NotConst::NotYet, "a pointer value of an object whose lifetime did not begin within the evaluation that points to a type_info object, which the program's snapshot does not have (Program.typeInfos)");
     }
@@ -3437,6 +3439,7 @@ struct Machine {
         out.ok = true;
         out.c.root = ConstScalar::Root::Str;
         out.c.strE = cstrs[i].e;
+        out.c.strEv = cstrs[i].ev;
         return;
       }
     for (u32 i = 0; i < ctemps.n; i++)

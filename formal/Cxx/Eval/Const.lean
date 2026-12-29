@@ -35,7 +35,7 @@ constant evaluation reaches, `Env.foldExtends`). -/
 def resultAt (s : State) (a : Nat) (path : List Nat) (i n : Nat) (single : Bool) : Except NotConstant CPtr :=
   match s.outside.find? (·.alloc == a), s.cstrs.find? (·.alloc == a) with
   | some x, _ => .ok (CPtr.elem { root := .obj x.obj x.static, path := path } i n single)
-  | none, some x => .ok (CPtr.elem { root := .str x.basic x.units, path := path } i n single)
+  | none, some x => .ok (CPtr.elem { root := .str x.basic x.units x.ev, path := path } i n single)
   | none, none =>
     if s.ctemps.contains a then .error .tempResult
     -- S54: one a reference in an invoked function's body extends has ended with that reference's block, a local's storage

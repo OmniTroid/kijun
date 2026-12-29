@@ -1195,7 +1195,7 @@ def catalogue : List Entry := [
     switch := none
     clang := .has probed, gcc := .lacks probed, msvc := .unknown },
   { id := "string-literal-nonunique-comparison-constant", kind := .extension, rules := ["[expr.const.core]/2", "[basic.compound]/4", "[lex.string]/9"]
-    standard := "An equality operator comparing pointers to potentially non-unique objects whose values are associated with different evaluations, which can both point to the same offset within one such object, is not a core constant expression: `lit() == lit()` for `constexpr const char* lit() { return \"foo\"; }` (the draft's `b2`, probe 1) and `+\"foo\" == \"foo\"` in a body (its `b1`, probe 2; S53)."
+    standard := "An equality operator comparing pointers to potentially non-unique objects whose values are associated with different evaluations, which can both point to the same offset within one such object, is not a core constant expression: `lit() == lit()` for `constexpr const char* lit() { return \"foo\"; }` (the draft's `b2`, probe 1) and `+\"foo\" == \"foo\"` in a body (its `b1`, probe 2; S53); and (S54, constant evaluation recording the evaluation a value is associated with) two constexpr pointers each initialized by an evaluation of `\"foo\"` (probe 3) or by a call of `lit` (probe 4), a pointer from outside the evaluation against the evaluation of `\"foo\"` in a body (probe 5), and two members of an aggregate initialized by two evaluations (probe 6)."
     behavior := "GCC 16 accepts the static_assert (true); Clang rejects it."
     switch := none
     clang := .lacks probed, gcc := .has probed, msvc := .unknown },
@@ -1207,6 +1207,11 @@ def catalogue : List Entry := [
   { id := "return-parameter-reference-null", kind := .nonconforming, rules := ["[expr.call]/7", "[stmt.return]/6", "[dcl.ref]/6"]
     standard := "Where the implementation-defined end of a parameter's lifetime is the end of the full-expression containing the call (the Itanium choice for a parameter of a class with a destructor that is not trivial, MODEL.md 14), the reference to the parameter that `const S& self(S s) { return s; }` returns designates it until then: `self(S{3}).v` reads 3 (S54)."
     behavior := "GCC 16 makes `return s;` return a reference to the null pointer value (its -Wreturn-local-addr transformation), so the read crashes; it destroys the parameter at the end of the full-expression all the same, and `const S& q = s; return q;` returns it."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "string-literal-nonunique-subtraction-constant", kind := .extension, rules := ["[expr.add]/5", "[lex.string]/9", "[expr.const.core]/2"]
+    standard := "Two evaluations of a string-literal may give two string literal objects, and the subtraction of pointers into two array objects has undefined behavior, so `\"foo\" - \"foo\"` is not a core constant expression (S54)."
+    behavior := "GCC 16 accepts `static_assert(\"foo\" - \"foo\" == 0)`; Clang rejects it."
     switch := none
     clang := .lacks probed, gcc := .has probed, msvc := .unknown },
   { id := "past-the-end-complete-object-comparison-constant", kind := .extension, rules := ["[expr.eq]/4", "[expr.const.core]/2"]

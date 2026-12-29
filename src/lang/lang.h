@@ -1204,6 +1204,18 @@ enum class NotConst : u8 { Call, Read, Exception, Modification, Undefined, Autom
                            DynUnknown, DynUnknownVia, BadCast, BadCastUnreachable, BadTypeid, UndefinedConstexpr, ConstexprCall,
                            StaticVar, Limit, Operation, NotYet, Unknown, NonUnique, LocalResult };
 
+// couldOverlap in Elab.lean (S53; S54: shared by semantic analysis's cmpPtr and the machine's nonUnique): whether one
+// string literal object could hold the code units `xs` (`xn` of them) and `ys` with the element `i` of the first and
+// `j` of the second at one offset ([lex.string]/9, [intro.object]/9).
+inline bool couldOverlapUnits(const u64* xs, u32 xn, const u64* ys, u32 yn, u32 i, u32 j) {
+  long long d = (long long)i - (long long)j;
+  for (u32 k = 0; k < xn; k++) {
+    long long m = (long long)k - d;
+    if (m >= 0 && m < (long long)yn && xs[k] != ys[u32(m)]) return false;
+  }
+  return true;
+}
+
 // CVal in Elab.lean as it crosses the boundary of the machine's constant mode (S53): an integer, `bool`, enumeration or
 // floating-point value (`v`); a pointer value, the null pointer value or one to or past the element `idx` of the array
 // object with `bound` elements (`single`: the object itself, not an array element) at `path` in the object of its root,
@@ -1220,6 +1232,7 @@ struct ConstScalar {
   Obj obj{};
   bool isStatic = false;
   u32 strE = 0xffffffffu;
+  u32 strEv = 0xffffffffu;   // S54: the evaluation of the string-literal (CRoot.str's identity), none if 0xffffffff
   TypeId ti = 0;
   u32 path[kMaxPath] = {};
   u32 pathN = 0;

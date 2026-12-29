@@ -2,7 +2,7 @@ import Cxx.Sema.Elab
 /-! The abstract machine for the subset, in reference-execution mode (MODEL.md section 9).
 Every operation the draft makes undefined stops the execution with the rule it violates. -/
 namespace Cxx.Eval
-open Elab (NotConstant Consts ConstQuery CVal)
+open Elab (NotConstant Consts ConstQuery CVal couldOverlap)
 
 /-- Pointer values, [basic.compound]/3. An object that is not an array element counts as
 an array of one ([basic.compound]/3 with [expr.add]/4, note). -/
@@ -136,6 +136,9 @@ structure ConstStr where
   basic : Basic
   units : List Nat
   outside : Bool
+  /-- S54: the evaluation of a string-literal it is the object of, as `CRoot.str` records it (`some k`: one allocation per
+  identity in an evaluation, `constStr`); `none` for one evaluated within the evaluation. -/
+  ev : Option Nat := none
 
 structure State where
   allocs : Array Alloc := #[]
@@ -1171,29 +1174,20 @@ def ptrIndex : Ptr → Nat
   | .whole _ _ past => if past then 1 else 0
   | .null => 0
 
-/-- Whether a string literal object holding the code units `xs` at some offset and the code units `ys` at another could be
-one object in which the element `i` of the first and the element `j` of the second are at one offset ([lex.string]/9:
-"string literal objects are potentially non-unique", [intro.object]/9; S53): the two sequences agree wherever they overlap
-when the first is placed `j - i` units before the second, or after it. -/
-def couldOverlap (xs ys : List Nat) (i j : Nat) : Bool :=
-  -- the offset of the second's first unit in the first's coordinates: d = i - j
-  (List.range xs.length).all fun k =>
-    let m := Int.ofNat k - (Int.ofNat i - Int.ofNat j)
-    if 0 ≤ m && m < Int.ofNat ys.length then xs[k]? == ys[m.toNat]? else true
-
 /-- [expr.const.core]/2: "an equality operator comparing pointers to potentially non-unique objects, if the pointer values
 of the two operands are associated with different evaluations ([basic.compound]/4) and ... they can both point to the same
 offset within the same potentially non-unique object" (S53), for pointers to or past the elements `i` and `j` of two string
 literal objects of the constant mode (`ConstStr`), each an evaluation of its own: the evaluation is not a core constant
-expression where `couldOverlap` holds; otherwise the comparison is that of two objects. [I] (MODEL.md 9.2) One that a
-constant value from outside the evaluation designates (`ConstStr.outside`): which evaluation of a string-literal gave it is
-not recorded, so a comparison with another such object whose result depends on it is not in the reference yet. -/
+expression where `couldOverlap` holds; otherwise the comparison is that of two objects. Two allocations are two
+evaluations: one evaluation is one allocation (S54, `constStr`), also for a value from outside the evaluation, whose
+evaluation `CRoot.str` records (`Env.identify`; S53's [I] that it was not recorded is lifted). One from outside without
+an identity, which `Consts` never holds, is not in the reference yet where it matters. -/
 def nonUnique (x y : ConstStr) (i j : Nat) : M Unit := do
   -- [intro.object]/9: two potentially non-unique objects may have the same address whatever their types
   if x.basic != y.basic then
     notConst (.notYet "an equality comparison of pointers into string literal objects of different element types, which may have the same address ([intro.object]/9)")
   if couldOverlap x.units y.units i j then
-    if x.outside || y.outside then
+    if (x.outside && x.ev.isNone) || (y.outside && y.ev.isNone) then
       notConst (.notYet "an equality comparison of pointers into string literal objects whose values come from outside the evaluation, which constant evaluation does not know to be associated with one evaluation of a string-literal ([basic.compound]/4)")
     else notConst .nonUnique
 
@@ -1485,16 +1479,18 @@ def outsideCells (L : Layouts) (ty : Ty) (vals : List (List Nat × Val)) : Array
     let cells := (unionSteps L ty [] p).foldl (fun cs (pre, k) => activeCells L ty cs pre k) cells
     cells.set! (L.cellIndex ty p) (some v)) (zeroCells L ty)
 
-/-- In the constant mode (S53): the allocation of a string literal object a constant value designates (`CRoot.str`), a
-new one for each conversion: constant evaluation does not record which evaluation of a string-literal gave the value
-(MODEL.md 9.2 [I]); or of one an evaluation of a string-literal within the evaluation creates (`outside` false), a new one
-for each evaluation ([lex.string]/9: whether two evaluations give one object is unspecified, [expr.const.core]/2's
-bullet on potentially non-unique objects). -/
-def constStr (t : Target) (b : Basic) (units : List Nat) (outside : Bool) : M Nat := do
+/-- In the constant mode (S53): the allocation of a string literal object a constant value designates (`CRoot.str`) or a
+folded string-literal names (`TExpr.strLit` with an identity): (S54) one per identity of an evaluation of a
+string-literal (`ev`), so `p` and `q = p` are one object; or of one an evaluation of a string-literal within the
+evaluation creates (`ev` none), a new one for each evaluation ([lex.string]/9: whether two evaluations give one object is
+unspecified, [expr.const.core]/2's bullet on potentially non-unique objects). -/
+def constStr (t : Target) (b : Basic) (units : List Nat) (outside : Bool) (ev : Option Nat := none) : M Nat := do
+  if ev.isSome then
+    if let some x := (← get).cstrs.find? (fun x => x.ev == ev && x.basic == b && x.units == units) then return x.alloc
   let a ← allocRaw (.array true (.basic b) units.length) (units.map fun u => some (Val.int (convertInt t b (Int.ofNat u)))).toArray
   let al ← getAlloc a
   modify fun s => { s with allocs := s.allocs.set! a { al with const := true },
-                           cstrs := { alloc := a, basic := b, units := units, outside := outside } :: s.cstrs }
+                           cstrs := { alloc := a, basic := b, units := units, outside := outside, ev := ev } :: s.cstrs }
   pure a
 
 /-- The machine's pointer into allocation `a` for `CPtr.elem` at `path` (S53): to or past the element `i` of the array of
@@ -1515,7 +1511,7 @@ def valOfC (t : Target) (obj : Obj → Bool → M Nat) : CVal → M Val
   | .ptr (.elem loc i n single) => do
     let a ← match loc.root with
       | .obj o g => obj o g
-      | .str b us => constStr t b us true
+      | .str b us k => constStr t b us true k
       | .typeInfo _ => notConst (.notYet "a pointer value of an object whose lifetime did not begin within the evaluation that points to a type_info object, which the program's snapshot does not have (Program.typeInfos)")
       | .temp .. => stop (.internal "a constant value pointing into a temporary created within another evaluation")
     pure (.ptr (Ptr.ofC a loc.path i n single))
@@ -1872,10 +1868,11 @@ def evalL (fuel : Nat) (c : Ctx) (e : TExpr) : M Loc :=
         | none => if ← inConst then outsideVar id false else ub "[basic.life]/3, /5" "a reference used before its initialization is complete"
     -- [expr.typeid]/1, /5 to /7: the object semantic analysis decided for the type
     | .typeInfo t => typeInfoLoc c.prog t
-    | .strLit b units => do
+    | .strLit b units k => do
       -- [lex.string]/9: in the constant mode, each evaluation of the string-literal its own object (S53, `constStr`):
-      -- whether two evaluations give one is what [expr.const.core]/2's bullet on potentially non-unique objects is about
-      if ← inConst then return { alloc := ← constStr c.target b units false, path := [] }
+      -- whether two evaluations give one is what [expr.const.core]/2's bullet on potentially non-unique objects is about;
+      -- (S54) a folded one of a recorded evaluation `k` is that evaluation's object
+      if ← inConst then return { alloc := ← constStr c.target b units false k, path := [] }
       -- [lex.string]/9: a string literal object has static storage duration; whether equal
       -- literals share an object is unspecified. Policy: they do.
       match (← get).strings.find? (fun (b', u, _) => b' == b && u == units) with

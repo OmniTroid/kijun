@@ -15,7 +15,8 @@ import Cxx.Sema.Elab
 - `add_within`, `add_null`: pointer arithmetic that constant evaluation finds defined stays within the array object
   it started in, its element at most the hypothetical one past the end ([expr.add]/4); the null pointer value plus a
   value other than zero is undefined.
-- `diff_add`: the difference of `p + j` and `p` is `j` ([expr.add]/5), for a pointer into an object other than a
+- `diff_add`: the difference of `p + j` and `p` is `j` ([expr.add]/5), for a pointer into an object other than (S54) a
+  string literal object of an evaluation within the constant evaluation (`CRoot.isFreshStr`) or a
   temporary created within the evaluation (S48: two such temporaries are two objects, `CPtr.diff` none).
 - `cmpPtr_null`, `ptrCmpResult_eq_ne`: null pointer values compare equal; `==` and `!=` give opposite results
   wherever either is specified. -/
@@ -74,6 +75,7 @@ theorem add_null (j : Int) (hj : j ≠ 0) : CPtr.add .null j = none := by
   simp [CPtr.add, hj]
 
 theorem diff_add (a : CLoc) (i n : Nat) (s : Bool) (j : Int) (q : CPtr) (ha : a.root.isTemp = false)
+    (hf : a.root.isFreshStr = false)
     (h : CPtr.add (.elem a i n s) j = some q) : q.diff (.elem a i n s) = some j := by
   simp only [CPtr.add] at h
   split at h
@@ -82,7 +84,7 @@ theorem diff_add (a : CLoc) (i n : Nat) (s : Bool) (j : Int) (q : CPtr) (ha : a.
     subst h
     simp only [Int.ofNat_eq_natCast] at *
     simp at hk
-    simp [CPtr.diff, ha]
+    simp [CPtr.diff, ha, hf]
     omega
   · cases h
 

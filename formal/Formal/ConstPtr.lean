@@ -19,7 +19,7 @@ constructors in the machine's constant mode (`valOfC`, `outsideVarF`, `outsideCe
 namespace Cxx
 
 namespace Eval
-open Elab (CPtr CVal NotConstant)
+open Elab (CPtr CVal NotConstant couldOverlap)
 
 theorem resultPtr_outside (s : State) (x : OutsideObj) (a : Nat) (path : List Nat) (i n : Nat)
     (h : s.outside.find? (·.alloc == a) = some x) :
@@ -42,7 +42,7 @@ theorem resultPtr_ofC (s : State) (x : OutsideObj) (a : Nat) (path : List Nat) (
 
 theorem resultPtr_str (s : State) (x : ConstStr) (a : Nat) (path : List Nat) (i n : Nat)
     (h0 : s.outside.find? (·.alloc == a) = none) (h : s.cstrs.find? (·.alloc == a) = some x) :
-    resultPtr s (.elem a path i n) = .ok (CPtr.elem { root := .str x.basic x.units, path := path } i n false) := by
+    resultPtr s (.elem a path i n) = .ok (CPtr.elem { root := .str x.basic x.units x.ev, path := path } i n false) := by
   simp [resultPtr, resultAt, h0, h]
 
 theorem resultPtr_created (s : State) (a : Nat) (path : List Nat) (i n : Nat) (past : Bool)

@@ -119,8 +119,11 @@ inductive TExpr where
   | intLit : Basic → Int → TExpr
   /-- A floating-point literal of the type, by its encoding ([lex.fcon]). -/
   | floatLit : Basic → Nat → TExpr
-  /-- A string literal object: element type and code units, [lex.string]/9. An lvalue. -/
-  | strLit : Basic → List Nat → TExpr
+  /-- A string literal object: element type and code units, [lex.string]/9. An lvalue. S54: with `some k`, the object of
+  the evaluation `k` of a string-literal (`CRoot.str`), which semantic analysis writes where it folds a constant value
+  (`Env.litOfVal`); `none`, an evaluation of the string-literal of its own (every one the parser gives). The run-time
+  machine shares one object among equal string literals whatever the identity (MODEL.md 14). -/
+  | strLit : Basic → List Nat → Option Nat → TExpr
   | nullPtr : TExpr
   /-- An lvalue naming the object of a variable or of a temporary a reference extends, and whether it
   has static storage duration. -/
@@ -1146,7 +1149,7 @@ root (`CRoot`) that is not such a temporary: a variable or a temporary a referen
 `type_info` object. -/
 inductive CBase where
   | obj : Obj → Bool → CBase
-  | str : Basic → List Nat → CBase
+  | str : Basic → List Nat → Option Nat → CBase
   | typeInfo : Ty → CBase
   deriving DecidableEq, Repr
 
@@ -1163,11 +1166,13 @@ inductive CScalar where
 
 /-- The object an address constant designates, points into or points past (MODEL.md 9.2): a variable or a
 temporary a reference extends (`Obj`), with static storage duration if the flag says so; a string literal object,
-by its element type and code units with the terminating null ([lex.string]/9: an array of them); or the `type_info`
-object of a type ([expr.typeid]/1). -/
+by its element type and code units with the terminating null ([lex.string]/9: an array of them) and (S54) the evaluation
+of the string-literal it is the object of ([basic.compound]/4: a pointer value is associated with it): `some k`, one
+`Env.storeConst` recorded (`Env.nextStr`), so `q = p` is `p`'s; `none`, an evaluation within the constant evaluation
+under way, another than any other (MODEL.md 9.2 [D]); or the `type_info` object of a type ([expr.typeid]/1). -/
 inductive CRoot where
   | obj : Obj → Bool → CRoot
-  | str : Basic → List Nat → CRoot
+  | str : Basic → List Nat → Option Nat → CRoot
   | typeInfo : Ty → CRoot
   /-- A temporary object of class type created within the evaluation, by the temporary materialization conversion of
   a class prvalue that no reference extends (`TExpr.temp`; [conv.rval], [class.temporary]/1): its type and the values
@@ -1190,19 +1195,25 @@ def CRoot.static : CRoot → Bool
 /-- The root of a pointer scalar's object (S49). -/
 def CBase.root : CBase → CRoot
   | .obj o g => .obj o g
-  | .str b us => .str b us
+  | .str b us k => .str b us k
   | .typeInfo ty => .typeInfo ty
 
 /-- The root as a pointer scalar's, if it is not a temporary created within the evaluation (S49). -/
 def CRoot.base? : CRoot → Option CBase
   | .obj o g => some (.obj o g)
-  | .str b us => some (.str b us)
+  | .str b us k => some (.str b us k)
   | .typeInfo ty => some (.typeInfo ty)
   | .temp .. => none
 
 /-- Whether the root is a temporary created within the evaluation (S48). -/
 def CRoot.isTemp : CRoot → Bool
   | .temp .. => true
+  | _ => false
+
+/-- A string literal object of an evaluation of a string-literal within the constant evaluation under way (S54: no
+identity recorded yet), another than any other such root, whatever its units. -/
+def CRoot.isFreshStr : CRoot → Bool
+  | .str _ _ none => true
   | _ => false
 
 /-- An object constant evaluation designates (a glvalue's result, [basic.lval]/1): the object of `root`, or its
@@ -1286,7 +1297,7 @@ def Consts.rootTy (consts : Consts) : CRoot → Option Ty
   | .obj o _ => match consts.vals.lookup o with
     | some (ty, _) => some ty
     | none => consts.types.lookup o
-  | .str b us => some (.array true (.basic b) us.length)
+  | .str b us _ => some (.array true (.basic b) us.length)
   | .typeInfo _ => none
   | .temp ty _ => some ty
 
@@ -1482,6 +1493,9 @@ structure Env where
   vars : Lookup.Vars := #[]
   /-- The number of temporaries named so far, whose lifetime a reference extends: the next one's ID. -/
   nextTemp : Nat := 0
+  /-- S54: the number of evaluations of string-literals whose string literal objects values kept in `consts` point into
+  (`CRoot.str`, `Env.identify`): the next one's identity. -/
+  nextStr : Nat := 0
   /-- Whether `extendRoots` marks a const object among the temporaries it extends in the tree (`TExpr.constObj` around
   its `TExpr.extend`) instead of leaving it to `Env.addExtended`: set for the owners whose initialization is part of
   an expression (a by-value parameter, the exception object; `ownedExtends`, S45), whose analysis returns no `Env`
@@ -2361,7 +2375,7 @@ def Env.layouts (env : Env) : Layouts :=
 
 /-- After a nested scope: its names end, the classes and enumerations it defined do not. -/
 def Env.after (outer inner : Env) : Env :=
-  { outer with vars := inner.vars, nextTemp := inner.nextTemp, classes := inner.classes, enums := inner.enums,
+  { outer with vars := inner.vars, nextTemp := inner.nextTemp, nextStr := inner.nextStr, classes := inner.classes, enums := inner.enums,
                methods := inner.methods, bodies := inner.bodies, defined := inner.defined, staticsDefined := inner.staticsDefined,
                fns := inner.fns, decls := inner.decls, point := inner.point, staticGlobals := inner.staticGlobals,
                nothrowFns := inner.nothrowFns, implClasses := inner.implClasses, funs := inner.funs,
@@ -4243,7 +4257,7 @@ def constRead (t : Target) (L : Layouts) (consts : Consts) (loc : CLoc) : Option
   | .obj o _ => do
     let (ty, vals) ← consts.vals.lookup o
     constCell L ty vals loc.path []
-  | .str b us => match loc.path with
+  | .str b us _ => match loc.path with
     | [i] => us[i]?.map fun u => .int (convertInt t b (Int.ofNat u))
     | _ => none
   | .typeInfo _ => none
@@ -4291,7 +4305,10 @@ def CPtr.add (p : CPtr) (j : Int) : Option CPtr :=
 def CPtr.diff : CPtr → CPtr → Option Int
   | .null, .null => some 0
   -- two temporaries created within the evaluation are two array objects, whatever their values (S48)
-  | .elem a i n s, .elem b j m s' => if a == b && !a.root.isTemp && n == m && s == s' then some (Int.ofNat i - Int.ofNat j) else none
+  -- S54: and two string literal objects of evaluations within the evaluation under way (`CRoot.str _ _ none`) are two
+  -- evaluations, whose objects can be two ([lex.string]/9): undefined if they are, so not a core constant expression
+  | .elem a i n s, .elem b j m s' =>
+    if a == b && !a.root.isTemp && !a.root.isFreshStr && n == m && s == s' then some (Int.ofNat i - Int.ofNat j) else none
   | _, _ => none
 
 /-- The offset in bytes, within its root's object, of the address a pointer value represents
@@ -4310,6 +4327,10 @@ neither required to compare greater than the other; `unspec`, the equality compa
 ([expr.eq]/4.1); `unknown`, where the subset cannot decide. -/
 inductive PtrOrd where
   | lt | eq | gt | ne | unspec | unknown
+  /-- S54: an equality comparison of pointers to two string literal objects of different evaluations of string-literals
+  that could be one object with both at one offset (`couldOverlap`): [expr.const.core]/2's bullet on potentially
+  non-unique objects, not a core constant expression. -/
+  | nonUnique
   deriving DecidableEq, Repr
 
 /-- [expr.rel]/4: the order of two pointers into one object at different addresses, by the paths of the
@@ -4329,35 +4350,57 @@ def ptrOrder (L : Layouts) : Ty → List Nat → List Nat → PtrOrd
     | none => .unknown
   | _, _, _ => .ne
 
+/-- Whether a string literal object holding the code units `xs` at some offset and the code units `ys` at another could be
+one object in which the element `i` of the first and the element `j` of the second are at one offset ([lex.string]/9:
+"string literal objects are potentially non-unique", [intro.object]/9; S53, moved here from the machine by S54, so the
+pure evaluators' `cmpPtr` and the machine's `nonUnique` decide it by one function): the two sequences agree wherever they overlap
+when the first is placed `j - i` units before the second, or after it. -/
+def couldOverlap (xs ys : List Nat) (i j : Nat) : Bool :=
+  -- the offset of the second's first unit in the first's coordinates: d = i - j
+  (List.range xs.length).all fun k =>
+    let m := Int.ofNat k - (Int.ofNat i - Int.ofNat j)
+    if 0 ≤ m && m < Int.ofNat ys.length then xs[k]? == ys[m.toNat]? else true
+
 /-- [expr.eq]/4, [expr.rel]/4, /5 on constant pointer values: null pointer values are equal, and unequal to a
 pointer to or past an object; pointers into two different objects are unequal, unless one represents the address of
 a complete object and the other the address past the end of another ([expr.eq]/4.1: unspecified); pointers into one
-object compare by their addresses, and if these differ by `ptrOrder`. Pointers to string literal objects, which are
-potentially non-unique ([expr.const.core]/2), and to `type_info` objects are `unknown`. -/
+object compare by their addresses, and if these differ by `ptrOrder`. Pointers to `type_info` objects are `unknown`; to
+string literal objects (S54), by the evaluations of string-literals they are associated with ([basic.compound]/4). -/
 def cmpPtr (t : Target) (L : Layouts) (consts : Consts) (p q : CPtr) : PtrOrd :=
   match p, q with
   | .null, .null => .eq
   | .null, .elem .. | .elem .., .null => .ne
   | .elem a i _ sa, .elem b j _ sb =>
+    -- the comparison of two pointers into objects constant evaluation knows as such
+    let generic : PtrOrd :=
+      match p.offset t L consts, q.offset t L consts, consts.rootTy a.root with
+      | some (x, sx), some (y, sy), some rt =>
+        -- two temporaries created within the evaluation are two objects, whatever their values ([intro.object]/9; S48)
+        if a.root != b.root || a.root.isTemp then
+          if (x == 0 && y == sy) || (y == 0 && x == sx) then .unspec else .ne
+        else if x == y then .eq
+        else
+          -- the path of the (possibly-hypothetical) element pointed to; a pointer past an object that is not an
+          -- array element is ordered only against a pointer to that object
+          match sa, sb with
+          | true, true => if a == b then (if i < j then .lt else .gt) else
+              if i == 0 && j == 0 then ptrOrder L rt a.path b.path else .ne
+          | true, false => if i == 0 then ptrOrder L rt a.path (b.path ++ [j]) else .ne
+          | false, true => if j == 0 then ptrOrder L rt (a.path ++ [i]) b.path else .ne
+          | false, false => ptrOrder L rt (a.path ++ [i]) (b.path ++ [j])
+      | _, _, _ => .unknown
     match a.root, b.root with
-    | .str .., .str .. | .typeInfo _, _ | _, .typeInfo _ => .unknown
-    | _, _ =>
-    match p.offset t L consts, q.offset t L consts, consts.rootTy a.root with
-    | some (x, sx), some (y, sy), some rt =>
-      -- two temporaries created within the evaluation are two objects, whatever their values ([intro.object]/9; S48)
-      if a.root != b.root || a.root.isTemp then
-        if (x == 0 && y == sy) || (y == 0 && x == sx) then .unspec else .ne
-      else if x == y then .eq
-      else
-        -- the path of the (possibly-hypothetical) element pointed to; a pointer past an object that is not an
-        -- array element is ordered only against a pointer to that object
-        match sa, sb with
-        | true, true => if a == b then (if i < j then .lt else .gt) else
-            if i == 0 && j == 0 then ptrOrder L rt a.path b.path else .ne
-        | true, false => if i == 0 then ptrOrder L rt a.path (b.path ++ [j]) else .ne
-        | false, true => if j == 0 then ptrOrder L rt (a.path ++ [i]) b.path else .ne
-        | false, false => ptrOrder L rt (a.path ++ [i]) (b.path ++ [j])
-    | _, _, _ => .unknown
+    -- S54: two string literal objects of one evaluation of a string-literal are one, compared as any object (the draft's
+    -- `b3`, `p == p`); of two evaluations, the bullet on potentially non-unique objects where `couldOverlap` holds, two
+    -- objects otherwise (`b5`, `b6`); of different element types, which may share an address ([intro.object]/9),
+    -- unknown (before S54 every comparison of two was unknown, S41's [I])
+    | .str b1 u1 k1, .str b2 u2 k2 =>
+      if b1 != b2 then .unknown
+      else if k1.isSome && k1 == k2 && u1 == u2 then generic
+      else if couldOverlap u1 u2 i j then .nonUnique
+      else .ne
+    | .typeInfo _, _ | _, .typeInfo _ => .unknown
+    | _, _ => generic
 
 /-- The result of a pointer comparison by `op`, if specified ([expr.eq]/4, [expr.rel]/5). -/
 def ptrCmpResult (op : CmpOp) (o : PtrOrd) : Option Bool :=
@@ -4728,7 +4771,7 @@ def constPath (t : Target) (L : Layouts) (consts : Consts) : TExpr → Option CL
     some { root := .temp (.classT c) sc.reverse }
   -- a temporary a reference extends, its values those `reachedExtends` finds (S43)
   | .extend tmp g _ _ => some { root := .obj (.temp tmp) g }
-  | .strLit b us => some { root := .str b us }
+  | .strLit b us k => some { root := .str b us k }
   | .typeInfo ty => some { root := .typeInfo ty }
   | .comma (.var ..) b => constPath t L consts b
   | .comma a b =>
@@ -4885,7 +4928,7 @@ def constInit (t : Target) (L : Layouts) (consts : Consts) : Nat → TExpr → B
       | fuel + 1, x => match x with
         | .var o g => some (.obj o g)
         | .extend tmp g _ _ => some (.obj (.temp tmp) g)
-        | .strLit b us => some (.str b us)
+        | .strLit b us k => some (.str b us k)
         | .typeInfo ty => some (.typeInfo ty)
         | .member _ _ a | .deref (.index _ _ (.decay a) _) => rootOf fuel a
         | _ => none
@@ -5056,7 +5099,11 @@ def whyNot (t : Target) (L : Layouts) (consts : Consts) (notUsable : VarId → B
     | .ptrDiff a b _ => first [a, b] .undefined
     -- [expr.eq]/4, /5, [expr.rel]/5: a result that is unspecified
     | .ptrCmp _ a b _ => first [a, b] (match constPtr t L consts a, constPtr t L consts b with
-      | some x, some y => if cmpPtr t L consts x y == .unknown then .unknown else .unspecified
+      | some x, some y => match cmpPtr t L consts x y with
+        | .unknown => .unknown
+        -- S54: [expr.const.core]/2's bullet on potentially non-unique objects, for an equality operator
+        | .nonUnique => if (match e with | .ptrCmp .eq .. | .ptrCmp .ne .. => true | _ => false) then .nonUnique else .unspecified
+        | _ => .unspecified
       | _, _ => .unknown)
     | .memPtrCmp _ n a b _ => first [a, b] (match constMemPtr t L consts a, constMemPtr t L consts b with
       | some x, some y => if (memPtrEq L n x y).isNone then .unspecified else .unknown
@@ -5688,7 +5735,7 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
       -- [expr.prim.literal]/1: a string-literal is an lvalue; [lex.string]/1: array of n const T
       let b : Basic := match s.kind with
         | .ordinary => .char | .wide => .wchar | .utf8 => .char8 | .utf16 => .char16 | .utf32 => .char32
-      .ok { e := .strLit b s.units, ty := .array true (.basic b) s.units.length, cat := .lvalue, const := true }
+      .ok { e := .strLit b s.units none, ty := .array true (.basic b) s.units.length, cat := .lvalue, const := true }
     | .this =>
       -- [expr.prim.this]/4: in a member function of X, a prvalue of type "pointer to cv X";
       -- /6: nowhere else
@@ -7353,6 +7400,23 @@ evaluation reaches (`reachedExtends`), part of its constant initialization ([dcl
 def extendedInits (t : Target) (L : Layouts) (consts : Consts) (inits : Inits) : Inits :=
   inits.flatMap fun (_, e) => (reachedExtends t L consts 1000 e).map fun (_, _, v) => ([], v)
 
+/-- S54: one value of `Env.identify`: a pointer into a string literal object of an evaluation of a string-literal within the
+constant evaluation just done (`CRoot.str _ _ none`) with the identity `env.nextStr` ([basic.compound]/4: the evaluation
+it is associated with; each such scalar a value of its own evaluation, the pure evaluators evaluating each
+string-literal of an expression once), the counter advanced; any other value as it is. -/
+def Env.identifyStep (acc : Env × List (List Nat × CVal)) (pv : List Nat × CVal) : Env × List (List Nat × CVal) :=
+  let (env, out) := acc
+  match pv with
+  | (p, .ptr (.elem { root := .str b us none, path := lp } i n s)) =>
+    ({ env with nextStr := env.nextStr + 1 }, out ++ [(p, .ptr (.elem { root := .str b us (some env.nextStr), path := lp } i n s))])
+  | pv => (env, out ++ [pv])
+
+/-- S54: the values `vals` kept in `Env.consts` with an identity for each evaluation of a string-literal they point into,
+so a later constant evaluation compares two values of one evaluation as one object (`cmpPtr`, the machine's `valOfC`):
+`q = p`'s value is `p`'s. -/
+def Env.identify (env : Env) (vals : List (List Nat × CVal)) : Env × List (List Nat × CVal) :=
+  vals.foldl Env.identifyStep (env, [])
+
 /-- The values of a constant-initialized variable `id` usable in constant expressions, of type `ty`, initialized by
 `inits` (a reference by the pointer to what it refers to), into `Env.consts` where constant evaluation represents
 them (`constVals`), the last write first, which `constCell` reads; with the temporary a reference binds to and
@@ -7362,8 +7426,10 @@ and for values that point to an object with automatic storage duration (`CVal.au
 `Env.unread`. -/
 def Env.storeConst (env : Env) (id : VarId) (ty : Ty) (inits : Inits) : Env :=
   let L := env.layouts
-  -- its bit-fields hold their writes reduced (`bitVals`, S49)
+  -- its bit-fields hold their writes reduced (`bitVals`, S49); (S54) each pointer into a string literal object of an
+  -- evaluation of a string-literal within the constant evaluation given its identity (`Env.identify`)
   let keep (env : Env) (o : Obj) (t : Ty) (vals : List (List Nat × CVal)) : Env :=
+    let (env, vals) := env.identify vals
     { env with consts := { env.consts with vals := (o, t, (bitVals env.target L t vals).reverse) :: env.consts.vals } }
   -- the values of the temporaries the reference extends (S43: those its constant evaluation reaches)
   -- ([expr.const.init]/8: of a const-qualified type; S43, before also the others, a bug of S41)
@@ -7550,8 +7616,8 @@ def Env.litOfVal (env : Env) (t : Ty) (v : CVal) : Option TExpr :=
   | .ptr .null => some .nullPtr
   -- the address of a `type_info` object, as a polymorphic `typeid`'s constant evaluation gives it (S50)
   | .ptr (.elem { root := .typeInfo ty, path := [] } 0 1 true) => some (.addr (.typeInfo ty))
-  | .ptr (.elem { root := .str b us, path := [] } i n false) =>
-    if n == us.length then some (.index (.basic b) false (.decay (.strLit b us)) (.intLit .long (Int.ofNat i))) else none
+  | .ptr (.elem { root := .str b us k, path := [] } i n false) =>
+    if n == us.length then some (.index (.basic b) false (.decay (.strLit b us k)) (.intLit .long (Int.ofNat i))) else none
   | .ptr (.elem a i _ single) => do
     let rt ← env.consts.rootTy a.root
     let (o, g) ← (match a.root with | .obj o g => some (o, g) | _ => none)
@@ -10813,7 +10879,7 @@ def finish (env : Env) (prog : Program) : Except Err Program := do
             | some k => pure (typeInfos.zipIdx.map fun ((_, n), i) =>
                 ({ id := .typeInfo i, ty := .classT ti, line := 0, constant := true,
                    inits := [([], .setDynamic ti .constructed ci.owners),
-                             ([k], .decay (.strLit .char (n.toUTF8.toList.map (·.toNat) ++ [0])))] } : TGlobal))
+                             ([k], .decay (.strLit .char (n.toUTF8.toList.map (·.toNat) ++ [0]) none))] } : TGlobal))
         let globals := tiGlobals ++ globals
         -- [class.cdtor]/1: the classes of objects with a non-trivial constructor
         let nontrivialCtors := (env.classes.filter fun ci => ci.ctors.any (fun c => c.user || c.inh.isSome) || !ci.trivialDefault || !ci.trivialCopy).map (·.id)

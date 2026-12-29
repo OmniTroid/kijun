@@ -206,7 +206,7 @@ def constPath (t : Target) (L : Layouts) (consts : Consts) : TExpr → Option CL
   | .var o g => some { root := .obj o g }
   -- a temporary a reference extends, its values those `reachedExtends` finds (S43)
   | .extend tmp g _ _ => some { root := .obj (.temp tmp) g }
-  | .strLit b us => some { root := .str b us }
+  | .strLit b us k => some { root := .str b us k }
   | .typeInfo ty => some { root := .typeInfo ty }
   | .comma (.var ..) b => constPath t L consts b
   | .comma a b =>
@@ -251,7 +251,7 @@ def constInit (t : Target) (L : Layouts) (consts : Consts) : Nat → TExpr → B
       | fuel + 1, x => match x with
         | .var o g => some (.obj o g)
         | .extend tmp g _ _ => some (.obj (.temp tmp) g)
-        | .strLit b us => some (.str b us)
+        | .strLit b us k => some (.str b us k)
         | .typeInfo ty => some (.typeInfo ty)
         | .member _ _ a | .deref (.index _ _ (.decay a) _) => rootOf fuel a
         | _ => none
