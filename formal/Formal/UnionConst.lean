@@ -20,7 +20,9 @@ import Formal.BitConst
 - `unionFold_none`, `unionFold_some`: in the folded form a union's record is `TExpr.endActive`, or the zero-initialization
   of the member it names.
 - `foldLits_noUnion`: the folded literals of values none of which is at a union's path are S56's (`S56.foldLits`, copied),
-  so with `foldObject_nondyn` (`Formal/ConstDyn.lean`) an object without unions or dynamic subobjects folds as in S55. -/
+  so with `foldObject_nondyn` (`Formal/ConstDyn.lean`) an object without unions or dynamic subobjects folds as in S55.
+- `destroyedLast_noTemp`: the termination pass's objects with constant destruction ([basic.start.term]/3) are S55's for a
+  program whose `Program.constDestruction` names no temporary a reference extends with static storage duration. -/
 namespace Cxx
 
 namespace Elab
@@ -133,6 +135,19 @@ end Elab
 
 namespace Eval
 open Elab (CVal NotConstant)
+
+/-- S57's termination order: for a program whose `constDestruction` names no temporary a reference extends with static
+storage duration, the objects destroyed last are S55's, the variables it names. -/
+theorem destroyedLast_noTemp (prog : Program) (st : State) (a : Nat)
+    (h : ∀ x ∈ st.staticTemps, x.1 ∉ prog.constDestruction) :
+    destroyedLast prog st a = (st.globals.find? (·.2 == a)).any (fun (id, _) => prog.constDestruction.contains id) := by
+  unfold destroyedLast
+  cases hf : st.staticTemps.find? (·.2 == a) with
+  | none => simp
+  | some x =>
+    have hm := List.mem_of_find?_eq_some hf
+    have hx := h x hm
+    simp [hx]
 
 theorem objVals_inactive (L : Layouts) (cells : Array (Option Val)) (fuel : Nat) (nv : Bool) (id : Lookup.ClassId)
     (c : ClassLayout) (off : Nat) (path : List Nat) (hc : L.cls? id = some c) (hu : c.isUnion = true)

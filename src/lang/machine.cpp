@@ -221,6 +221,10 @@ struct Machine {
   Vec<u32> extended;
   struct Owned { u32 gi, alloc; };
   Vec<Owned> extendedBy;
+  // State.staticTemps in Machine.lean (S57): the allocation of each temporary with static storage duration a reference
+  // extends, by its object, for [basic.start.term]/3 (Program.constDestruction).
+  struct StaticTemp { Obj obj; u32 alloc; };
+  Vec<StaticTemp> staticTemps;
   // The temporaries a reference member of an object that is not a variable extends, by the object's allocation,
   // oldest first (State.ownedBy in Machine.lean, S45): a parameter whose lifetime ends when its function exits and
   // an exception object, each destroyed just after its owner ([class.temporary]/6, /11). A parameter destroyed at the
@@ -2550,6 +2554,8 @@ struct Machine {
         markConst(x.obj, l.alloc);
         extended.push(l.alloc);
         if (cq) cextends.push(l.alloc);
+        // S57 (State.staticTemps): its object, for [basic.start.term]/3
+        if (x.flag) staticTemps.push(StaticTemp{x.obj, l.alloc});
         return true;
       case TK::Activate: {
         // [class.union.general]/5: after the value computation of the operands and before the
@@ -4253,22 +4259,31 @@ struct Machine {
     terminating = true;
     // [basic.start.term]/3: an object with constant destruction after every other one (S55: those whose destruction
     // invokes a user-provided constexpr destructor, Program.constDestruction; the others' destruction has no effect)
-    auto cd = [&](u32 gi) {
+    auto cdObj = [&](const Obj& o) {
       for (u32 i = 0; i < prog.constDestruction.n; i++)
-        if (prog.constDestruction[i] == prog.globals[gi].obj) return true;
+        if (prog.constDestruction[i] == o) return true;
+      return false;
+    };
+    auto cd = [&](u32 gi) { return cdObj(prog.globals[gi].obj); };
+    // S57: the temporaries of constexpr references with constant destruction too (before, just after their reference)
+    auto cdTemp = [&](u32 t) {
+      for (u32 i = 0; i < staticTemps.n; i++)
+        if (staticTemps[i].alloc == t) return cdObj(staticTemps[i].obj);
       return false;
     };
     for (u32 pass = 0; pass < 2; pass++)
     for (u32 k = constructed.n; k > 0; k--) {
       u32 gi = constructed[k - 1];
-      if (cd(gi) != (pass == 1)) continue;
-      if (prog.globals[gi].block) staticPhase[gi] = 3;
-      u32 a = globals[gi].alloc;
-      if (allocs[a].live && needsDtor(allocs[a].ty) && !destroyObj(Loc{a, {}, 0}, allocs[a].ty)) return false;
+      if (cd(gi) == (pass == 1)) {
+        if (prog.globals[gi].block) staticPhase[gi] = 3;
+        u32 a = globals[gi].alloc;
+        if (allocs[a].live && needsDtor(allocs[a].ty) && !destroyObj(Loc{a, {}, 0}, allocs[a].ty)) return false;
+      }
       // the temporaries it extends, just after it ([class.temporary]/11), the last created first
       for (u32 j = extendedBy.n; j > 0; j--) {
         if (extendedBy[j - 1].gi != gi) continue;
         u32 t = extendedBy[j - 1].alloc;
+        if (cdTemp(t) != (pass == 1)) continue;
         if (allocs[t].live && needsDtor(allocs[t].ty) && !destroyObj(Loc{t, {}, 0}, allocs[t].ty)) return false;
       }
     }

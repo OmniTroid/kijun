@@ -719,6 +719,11 @@ def catalogue : List Entry := [
     behavior := "GCC 16 accepts it, as the example says; Clang rejects it (\"default initialization of an object of const type 'const A' without a user-provided default constructor\")."
     switch := none
     clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "constexpr-reference-temporary-constant-destruction", kind := .missing, rules := ["[dcl.constexpr]/6", "[expr.const.defns]/3", "[basic.start.term]/3"]
+    standard := "The temporary a constexpr reference binds shall have constant destruction ([dcl.constexpr]/6); a temporary of a class whose user-provided constexpr destructor modifies only the temporary has it ([expr.const.defns]/3: its lifetime considered to start within the hypothetical destruction), so `constexpr const D& rd = D{5};` is well-formed (S55), and the temporary is destroyed at termination after every other object with static storage duration ([basic.start.term]/3, S57; MODEL.md 14 has the order of destruction, which a probe cannot observe)."
+    behavior := "Clang 21 rejects the reference (\"non-trivial destruction of lifetime-extended temporary ... is not yet supported\"); GCC 16 accepts it, but destroys the temporary in /4's order, before an object with static storage duration constructed before the reference."
+    switch := none
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown },
   { id := "throw-copy-initialization", kind := .extension, rules := ["[except.throw]/5"]
     standard := "Copy-initialization of an object of the exception object's class T from an lvalue of type const T, in a context unrelated to T, shall be well-formed, and T's destructor is potentially invoked there: `throw S()` is ill-formed when S's copy constructor is deleted or inaccessible, though the prvalue initializes the exception object itself."
     behavior := "Clang and GCC check only the initialization the throw-expression performs, and accept `throw S()` for a class whose copy constructor is deleted or private."

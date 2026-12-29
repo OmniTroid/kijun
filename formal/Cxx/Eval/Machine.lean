@@ -165,6 +165,9 @@ structure State where
   /-- Those of each variable with static storage duration, by the time of its initialization, for the order of
   their destruction (newest first, [class.temporary]/11, [basic.start.term]/4). -/
   extendedBy : List (Obj × List Nat) := []
+  /-- S57: the allocation of each temporary with static storage duration a reference extends, by its object
+  (`Obj.temp`), for [basic.start.term]/3 (`Program.constDestruction`). -/
+  staticTemps : List (Obj × Nat) := []
   /-- The temporaries a reference member of an object that is not a variable extends, by the object's allocation,
   newest first (S45, [class.temporary]/6): a parameter whose lifetime ends when its function exits (each such
   parameter has an entry, in the order of their construction, newest first; [expr.call]/7) and an exception object
@@ -1709,6 +1712,13 @@ def outsideVarF (fuel : Nat) (id : Obj) (g : Bool) (named : Bool := false) : M L
       | none => notConst (.notYet "the value of a variable usable in constant expressions that the subset's constant evaluation does not represent")
     pure { alloc := a, path := [] }
 
+/-- [basic.start.term]/3: whether the allocation `a` at termination is of an object with static storage duration that has
+constant destruction, destroyed after every other one: a variable or (S57) a temporary a reference extends that
+`Program.constDestruction` names (S55; before S57 the temporaries were destroyed just after their reference). -/
+def destroyedLast (prog : Program) (st : State) (a : Nat) : Bool :=
+  (st.globals.find? (·.2 == a)).any (fun (id, _) => prog.constDestruction.contains id) ||
+    (st.staticTemps.find? (·.2 == a)).any fun (o, _) => prog.constDestruction.contains o
+
 /-- `outsideVarF` with fuel for the chains of pointer values through outside objects (S53). -/
 def outsideVar (id : Obj) (g : Bool) (named : Bool := false) : M Loc := outsideVarF 1000 id g named
 
@@ -2085,7 +2095,8 @@ def evalL (fuel : Nat) (c : Ctx) (e : TExpr) : M Loc :=
         throw x
       -- [dcl.type.cv]/4: a const object from the end of its initialization
       markConst c.prog (.temp tmp) a
-      modify fun s => { s with extended := a :: s.extended, cextends := if s.cmode.isSome then a :: s.cextends else s.cextends }
+      modify fun s => { s with extended := a :: s.extended, cextends := if s.cmode.isSome then a :: s.cextends else s.cextends,
+                               staticTemps := if g then (.temp tmp, a) :: s.staticTemps else s.staticTemps }
       pure { alloc := a, path := [] }
     | .constObj e => do
       -- [dcl.type.cv]/4: a temporary that is a const object, from the end of its initialization
@@ -3364,9 +3375,11 @@ def run (t : Target) (prog : Program) (depth : Nat := 200000) : Result :=
       -- variable only if it was constructed
       modify fun s => { s with terminating := true }
       -- [basic.start.term]/3: an object with constant destruction after every other one (S55: those whose destruction
-      -- invokes a user-provided constexpr destructor, `Program.constDestruction`; the others' destruction has no effect)
+      -- invokes a user-provided constexpr destructor, `Program.constDestruction`; the others' destruction has no effect),
+      -- (S57) the temporaries of constexpr references among them (before, destroyed just after their reference), in the
+      -- reverse order of their construction
       let st ← get
-      let cd (a : Nat) : Bool := (st.globals.find? (·.2 == a)).any fun (id, _) => prog.constDestruction.contains id
+      let cd (a : Nat) : Bool := destroyedLast prog st a
       for a in st.constructed.filter (!cd ·) ++ st.constructed.filter cd do
         let blockVar := ((← get).globals.find? (·.2 == a)).bind fun (id, _) =>
           if (prog.globals.find? (·.id == id)).any (·.block) then some id else none
