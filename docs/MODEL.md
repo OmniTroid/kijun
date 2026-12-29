@@ -1710,6 +1710,39 @@ evaluated for a variable or a temporary a reference extends (`constEvalObj`, `St
 constructor initializes it, as `declUnconstructed` makes a variable at run time, so `constexpr S s(&s.a);` is
 [class.cdtor]/1's undefined behavior there as at run time.
 
+**[D]** (S56) Records of the dynamic type, member calls and outside polymorphic objects in the constant mode. Since S56 the
+constant mode creates and destroys objects of polymorphic classes and of classes with virtual base classes as reference
+execution does: the `.setDynamic` steps of their constructors' lists (`withDynamic`) set the records (`Val.dyn`) in the
+evaluation's allocations, and the plans' `dynamic` and `vdynamic` steps set and end them during destruction
+([class.cdtor]/4), in complete-object and base-subobject modes (`TFun.vinits`, `TExpr.asBase`, `DtorPlan.vparts`), so
+`dynSlice` and its stops are gone. Member function calls (`invoke`'s `.mcall`) run as at run time: the object expression's
+glvalue, `peelBases`, the records' checks of [basic.life]/7 and [class.base.init]/18, for a virtual call the final overrider
+from the snapshot's tables (`Program.vtables`, step 1) with `recordSub`, `overriddenEntry` and `upcastPtr`, [class.cdtor]/4
+and [class.abstract]/6, the construction states' checks; the invocation of the function the machine calls, for a virtual call
+its final overrider, is checked by `Env.callWhy` at the point before its body (`constMember`), and counted in the depth by
+`call`; `this` is the object expression's address ([expr.const.core]/2's "in a constexpr function that is being evaluated as
+part of E"). `dynamic_cast` and polymorphic `typeid` run `dynCastPtr`, `dynCastRef` and `typeidClass` on the snapshot's
+`dynClasses`; their failures that throw are `NotConstant.badCast` (`badCastUnreachable` where `std::bad_cast` is not yet
+defined, `Consts.badCast`) and `badTypeid`. The `type_info` objects of the constant mode are allocations of the
+implementation's `std::type_info` made on demand, one per type (`State.ctinfos`, `constTypeInfo`; MODEL 9.2's S56 [D]), and
+`type_info::operator==` compares the types they describe (`constTypeInfoEq`). An object whose lifetime did not begin within
+the evaluation (`State.outside`) that is usable in constant expressions gets, after its cells, the records of its completed
+construction (`dynRecords`: each most derived object of a dynamic class within it, `Layouts.dynObjs`, its class at each record
+of `Layouts.ownersComplete`), the dynamic type constant evaluation knows (`Consts.dynKnown`); one not usable has none, and its
+dynamic type is constexpr-unknown (/9): a virtual call on it is `NotConstant.virtualUnknown` (new: "an invocation of a virtual
+function for an object whose dynamic type is constexpr-unknown"), a `dynamic_cast` or `typeid` on a glvalue referring to it
+`dynUnknown`, where an id-expression of the evaluation named it (`OutsideObj.named`); reached only through a pointer value or a
+reference usable in constant expressions, or by a pointer operand of `dynamic_cast`, S50's [I] (`dynUnknownVia`, a stop; a
+virtual call, a stop naming the case), `dynUnknownAt`. A non-virtual member function called on such an object is invoked, its
+lifetime including the evaluation (/9). **[I]** A reference not usable in constant expressions whose lifetime did not begin
+within the evaluation is treated as binding to an unspecified object (/9) of the referenced type, one per reference
+(`State.cunspec`, `unspecObj`), whose dynamic type is constexpr-unknown: reading the reference gives that object's address,
+so naming, binding and passing the reference on are constant, as /9's example has it (`swam.phelps()`, `how_many(swam)`;
+before S56 every read of the reference was `unknownRef`, and its member calls stopped); a read or modification of the object, a
+comparison of its address and a result into it are `unknownRef` (S41's reading of such a reference), a virtual call on it
+`virtualUnknown` (/9's `swam.lochte()`); a static_cast of it to a derived class, and such an object of a class with a virtual
+base class, stop, since their results depend on its unknown dynamic type.
+
 ### 9.2 Constant evaluation
 
 **[D]** [expr.const.core]/2: `E` is a core constant expression unless its
@@ -2291,14 +2324,17 @@ component 7) on bodies over scalars.
   (`foldCalls_old`), so `constInit_mono` holds as it was. [I] The folded literal stands for the value [dcl.constexpr]/4
   gives the call at run time too: within a constant evaluation the open orders are lexical, and a constant evaluation's
   side effects are on objects created within it, so no order the policy chooses at run time could give another value.
-- What stops, and which slice of CLAUDE.md "Next" lifts it (rewritten by S53, whose [D] below lifts slice 2, by S54, and by
-  S55, whose [D] below lifts slice 3a): objects of polymorphic classes and of classes with virtual base classes created
-  within the evaluation or read from outside, virtual calls, `dynamic_cast` and `typeid` on objects created within the
-  evaluation, [class.cdtor]/4 to /6 (slice 3b, `dynSlice`); member function calls with `this` other than a constructor's or
-  destructor's own body, handlers within the evaluation, the static_assert-message that is an expression (slice 4); a union
-  without an active member in a class result (S55's [D] below); a result pointing into a temporary created within the
-  evaluation (`tempResult`, CWG1634); a loop without a full-expression that never ends meets the machine's step limit (a
-  stop, not [implimits]'s; Clang and GCC reject `for (;;) {}` by their step limits).
+- What stops, and which slice of CLAUDE.md "Next" lifts it (rewritten by S53, whose [D] below lifts slice 2, by S54, by
+  S55, whose [D] below lifts slice 3a, and by S56, whose [D] below lifts slice 3b and slice 4's member calls): handlers
+  within the evaluation, the static_assert-message that is an expression, the other `type_info` members (slice 4); a union
+  without an active member in a class result, and a union member of a polymorphic class or of a class with a virtual base
+  class in a folded initialization or an outside object usable in constant expressions (S55's and S56's [D]s below); a
+  virtual call, `dynamic_cast` or `typeid` on an object not usable in constant expressions reached only through a pointer
+  value or a reference usable in constant expressions, or a `dynamic_cast` with a pointer operand to one (S50's [I]); a
+  comparison of the addresses of `type_info` objects (S41's [I]); the unspecified object of a non-usable reference of a class
+  with a virtual base class, and a static_cast of one to a derived class (section 9.1's S56 [I]); a result pointing into a
+  temporary created within the evaluation (`tempResult`, CWG1634); a loop without a full-expression that never ends meets the
+  machine's step limit (a stop, not [implimits]'s; Clang and GCC reject `for (;;) {}` by their step limits).
 - No bug of earlier steps was found: every earlier outcome, message, layout and log is unchanged but those of programs
   whose constant expressions or constant initializers call constexpr functions (section 14, S52).
 
@@ -2559,6 +2595,70 @@ classes without records of the dynamic type, class results, constant destruction
   in their own initializer or after their bases' destruction (`cdtor-own-initializer-constant`,
   `cdtor-after-destruction-constant`) and the four of `cdtor-before-construction-constant` now get the outcome their
   entries claim (ill-formed; S19, S20 had them stop).
+
+**[D]** (S56) The constant evaluation of calls of constexpr functions, slice 3b: objects of polymorphic classes and of classes
+with virtual base classes, records of the dynamic type, `dynamic_cast` and `typeid`, member and virtual calls (DESIGN.md
+component 7; section 9.1's S56 [D]).
+- The snapshot's tables (step 1): each polymorphic class's table of final overriders and of base class subobjects is a
+  function of the classes complete at the point (`Env.vtables`, `Env.dynTables`; C++ `Sema::vtableOf` and `dynTable` at each
+  closing brace), which a later point does not change; `Elab.finish` produces `Program.vtables` and `Program.dynClasses` by
+  them, and `Env.snapshot` carries both (`Formal/ConstDyn.lean`: `snapshot_vtables`, `snapshot_dynClasses`, `vtables_cls`,
+  `dynTables_cls`); the snapshot of both tools on every program and probe was unchanged.
+- [D] The `type_info` objects of the constant mode. `Program.typeInfos` (S34) is decided at the end of translation: which
+  types have objects depends on every `typeid` of the program, and the objects' names need the mangling of local entities
+  decided there. Chosen: the constant mode makes the `type_info` object of a type when an evaluation first designates it, an
+  allocation of the implementation's `std::type_info` (`Consts.typeInfoCls`), const, with its record of the dynamic type
+  (`State.ctinfos`, `constTypeInfo`), which the boundary gives as `CRoot.typeInfo` of its type (`resultAt`) and `valOfC` makes
+  again from one (S53's stop on such values is gone); its other members are read only by the library's functions, which the
+  constant mode does not invoke, and comparisons of its address stay S41's [I] (a stop), `operator==` comparing the types the
+  objects describe (`constTypeInfoEq`, as S50's `Consts.typeInfoEq`). Considered: a snapshot of `Program.typeInfos` at the
+  point, each class complete there with an object; rejected, since its index identities (`Obj.typeInfo k`) and names are the
+  end's, a static `typeid` of a type no class is would have none, and a type's identity is what `CRoot.typeInfo` already
+  keys by.
+- [D] The boundary and the folded form of an object of a dynamic class (step 2). A record of the dynamic type is no scalar of
+  the object and none of its constituent values ([intro.object]/12), so the boundary carries the values only (`objVals`: the
+  records skipped, the places of virtual base classes among a class's bases holding no subobject, a most derived object's
+  virtual base class subobjects after its members by their indices, `nv` for a base class subobject); after a completed
+  construction the records are a function of the type: each most derived object of a dynamic class within the object
+  (`Layouts.dynObjs`: the object, its members and array elements, its virtual base class subobjects' members; never a base
+  class subobject) holds its class, constructed, at each of its subobjects with a record of its own
+  (`Layouts.ownersComplete`), what the last `.setDynamic` step of its constructor writes. The folded form is S55's `build` of
+  literals followed by those steps (`Env.foldRecords`: `.setDynamic cls .constructed (ownersComplete cls)` at each such
+  object's path), so `constInit`, `constVals`, `Env.storeConst` and the machine's constant phase, which already take a
+  `.setDynamic` in a list of initializations as writing nothing and being constant ([class.default.ctor]/4's implicitly
+  defined default constructor of a polymorphic class), need nothing new, and at run time the folded object's virtual calls,
+  `dynamic_cast`s, `typeid`s and [basic.life]/7 find the records a constructor would have left; a class without dynamic
+  subobjects gets S55's form (`foldRecords_nondyn`, `foldObject_nondyn`). Considered: a node of its own ("this object's
+  records as after its construction"), which every analysis of initializations (constant initialization, odr-uses, the
+  sequencing step, the extended temporaries' walks, the C++ mirror's) would have to learn, for what the existing step already
+  says. A dynamic object within a union, whose record depends on the active member, stops. The same records are written for
+  an outside object usable in constant expressions (`dynRecords`), so constant destruction's object (`constEvalDestroy`)
+  has them too.
+- Literal types and implicitly defined special members: this draft's [dcl.constexpr]/3 asks of a constexpr function only that
+  it be constexpr-suitable, "not a coroutine" (the rule against a constexpr constructor or destructor of a class with a virtual
+  base class is gone from it), and [class.default.ctor]/4, [class.copy.ctor]/13 and [class.dtor]/9 make the implicitly defined
+  default, copy and move constructors and the defaulted destructors constexpr for every class; so `Env.literal`
+  ([basic.types.general]/9) is unchanged for polymorphic classes and classes with virtual base classes, and `Env.callWhy`'s
+  `unknown` for those special members is invoked (`constCtor`, `constDtor`). Clang still rejects them (catalogue
+  `constexpr-virtual-base`).
+- Member and virtual calls (step 5): section 9.1's S56 [D]. [I] (S51's [I] narrowed) `Env.callWhy`'s virtual case, a virtual
+  call `constexprCall` if any of its possible targets is constexpr, is semantic analysis's verdict only, which sends the
+  expression to the constant mode; the machine checks the final overrider it calls (`constMember`), so a non-constexpr one
+  reached is `NotConstant.call` (`ill-constexpr-virtual-final-overrider-not-constexpr.cpp`). An implicitly defined assignment
+  operator called in operator notation is constexpr ([class.copy.assign]/10) and invoked.
+- `dynamic_cast` and `typeid` (step 3): S50's pure evaluators keep what they decide; the forms that move to the constant mode
+  are those `whyNot` sends there (an operand reaching a call, or an object created within the evaluation, `machine`), whose
+  run-time checks ([class.cdtor]/5, /6, [class.base.init]/18 by the construction states and records, [basic.life]/7, /8,
+  [expr.dynamic.cast]/7, [expr.typeid]/4) are each `NotConstant.operation` with the machine's message.
+- Bug found and fixed (both tools, present since S46 made `constPath` of `TExpr.base` go through a virtual base class to the
+  most derived object's subobject): `constPath` of a member access of a base class subobject through the place of a virtual
+  base class among the bases (`TExpr.member`, `Env.toBase`'s conversions) appended the place, where no value is written, so
+  `constexpr D d; static_assert(d.v == 7);` for `struct L : virtual V {}` and `D : L, R` read 0 and was called a failed
+  static assertion, and `static_cast<const V&>(d).v` was not constant (`constCell` and the C++ `cellOf` could not walk a
+  virtual base class subobject's index); now the path goes to the virtual base class subobject of the most derived object, as
+  the machine's `memberStep` does (catalogue `constexpr-virtual-base` probe 5: GCC agrees, Clang calls the class not
+  literal). `Formal/ConstMono.lean`'s `mono_all` and `constInit_mono` are restated for layouts in which no class has a virtual
+  base class (S45's value there was the bug).
 
 ### 9.3 Nondeterminism in reference mode
 
@@ -4442,6 +4542,41 @@ and `Env.inClass` in `formal/Cxx/Sema/Elab.lean`):
   so `--param-end exit` can change a constant's value (231 under `itanium`, 213 under `exit`, checked by hand in both
   tools: the catalogue probe `constexpr-parameter-destruction-point`, Clang's constant evaluator giving 213 while its
   binaries give 231, can only be a `.sem.cpp` probe, and no `tests/run` program can hold it).
+- **[D]** (S56) The constant evaluation of calls of constexpr functions, slice 3b (section 9.1's and 9.2's S56 [D]s; DESIGN.md
+  component 7). Lifted: `later-constexpr-fn-polymorphic-local.cpp`, `-member-call`, `-virtual-call` (each now without
+  `later-`, rewritten to show their values). Now ill-formed as their entries claim (before, stops): the catalogue `.ce.cpp`
+  probes `cdtor-virtual-sibling-constant` ([class.cdtor]/4), `dynamic-cast-cdtor-constant` 1 and 2,
+  `dynamic-cast-cdtor-derived-constant` ([class.cdtor]/6), `dynamic-cast-base-init-constant` and `base-init-call-constant` 1
+  and 2 ([class.base.init]/18). Probed with Clang 21 and GCC 16 (their constant evaluators, `static_assert` and constexpr
+  variables), both agreeing with the draft and the subset: locals, arrays and temporaries of polymorphic classes with
+  constexpr constructors and virtual destructors, their destruction order (`constexpr-polymorphic-ctor-dtor-locals.cpp`);
+  virtual calls on constexpr objects, locals, through references and pointers, qualified calls
+  (`constexpr-fn-virtual-call.cpp`), from constructors and destructors and member initializers ([class.cdtor]/4,
+  `constexpr-virtual-call-cdtor.cpp`), member calls on `*this` in constructors and through `this`
+  (`constexpr-member-call-this.cpp`), covariant results at offset 0 (`constexpr-covariant-return.cpp`); `typeid` of `*this` in
+  a base class's constructor, of the complete object, `dynamic_cast` to `void*`, down and across, a failed cast to a pointer
+  type (`constexpr-typeid-dynamic-cast-local.cpp`); namespace-scope objects of a polymorphic class constant-initialized, read
+  by an earlier dynamic initializer, a virtual call on them at run time by the folded records
+  (`constexpr-polymorphic-order.cpp`: 566, as both compilers), `dynamic_cast`, `typeid` and virtual calls at run time on such
+  objects and on a member subobject of one (`constexpr-polymorphic-folded-runtime.cpp`); constant destruction of a constexpr variable with a constexpr
+  virtual destructor (`constexpr-polymorphic-constant-destruction.cpp`); /9's example (`swam.phelps()`, `(&swam)->phelps()`,
+  `how_many(swam)`, `Swim().lochte()` constant: `constexpr-unknown-reference-member-call.cpp`; `swam.lochte()` not:
+  `ill-constexpr-virtual-call-unknown-reference.cpp`), a virtual call through a reference parameter bound to a named object not
+  usable (`ill-constexpr-virtual-call-unknown-object.cpp`), a non-virtual one on it (`constexpr-member-call-outside-object.cpp`);
+  the rules met, each an `ill-` program both reject: a pure virtual call during construction ([class.abstract]/6), a
+  non-constexpr final overrider, a member function modifying an outside object through `this`, `typeid(*p)` of a null `p`,
+  a failed `dynamic_cast` to a reference type, [class.base.init]/18 by a member call and by `dynamic_cast` of `this`, a
+  virtual call through a pointer to a local whose block ended ([basic.life]/7). Deviations found (catalogue):
+  `typeid-cdtor-sibling-constant` ([class.cdtor]/5: both accept `typeid` of a sibling during construction),
+  `cdtor-virtual-sibling-constant` probe 2 (both accept the call during construction), `typeid-constexpr-unknown-reference-parameter`
+  (Clang accepts `typeid` of a reference parameter bound to a named object not usable; GCC rejects),
+  `constexpr-virtual-call-virtual-base` (GCC rejects virtual calls through a virtual base class subobject, "calling constexpr
+  member function ... through virtual base subobject"; Clang rejects every constexpr member of such a class),
+  `constexpr-covariant-return-adjustment` (GCC 16: an internal compiler error in `cxx_eval_store_expression` on a covariant
+  result adjusted to a base class at a nonzero offset and stored in a local, a GCC bug), and probes 5 and 6 of
+  `constexpr-virtual-base` (GCC agrees with the draft: the bug fixed below, constexpr constructors with virtual base classes
+  in complete-object and base-subobject modes and a constant-initialized namespace-scope object; Clang rejects them). No
+  candidate Core issue beyond S50's on /9.
 - **[I]** (S40) `constexpr` or `inline` on an anonymous union stops ("'constexpr' or 'inline' on an anonymous
   union is not in the reference yet"): [class.union.anon]/1 defines the form without decl-specifiers, /2 allows
   `static`, and [dcl.constexpr]/1 allows `constexpr` only on the definition of a variable; Clang 21 rejects

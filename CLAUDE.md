@@ -142,7 +142,8 @@ DESIGN.md, build order).
   and pointers, references and class objects without constructors in that mode (S53, below); and reference glvalues told
   from indirections, references to temporaries extended by calls, and string literal identities across constant
   evaluations (S54, below); and constexpr constructors and destructors of classes without records of the dynamic type in that
-  mode, class results, and constant destruction (S55, below).
+  mode, class results, and constant destruction (S55, below); and objects of polymorphic classes and of classes with virtual
+  base classes, member and virtual calls, dynamic_cast and typeid in that mode (S56, below).
   `tests/run/run.py` checks each
   program's result against its expectation and against binaries built by the
   compilers.
@@ -1462,25 +1463,60 @@ DESIGN.md, build order).
   `objVals_none`, `objVals_some`, `foldObject_build`) proves the cheap properties; `Formal/Construction.lean`'s
   `inheritInto_params_first` restated for `constCtor`; `Formal/ConstMono.lean`'s `constInit_mono` holds unchanged.
   Catalogue: `constexpr-parameter-destruction-point` (Clang), probe 7 of `constexpr-reference-class-temporary` (GCC).
-- Next: the constant evaluation of calls of constexpr functions, as DESIGN.md component 7's [D] says: (3b) the rest of slice 3
-  (slices 1 and 2 are S52 and S53, their leftovers S54, slice 3a S55): objects of polymorphic classes and of classes with
-  virtual base classes created within the evaluation (`dynSlice`: the records of the dynamic type set by `.setDynamic` and the
-  plans' `dynamic` steps, `later-constexpr-fn-polymorphic-local.cpp`), outside polymorphic objects (`hasDynamic` in
-  `outsideVarF`, their records from `Consts.dynKnown`), virtual calls by the dynamic type with the snapshot's tables of final
-  overriders (`later-constexpr-fn-virtual-call.cpp`), [class.cdtor]/4 to /6 and the polymorphic catalogue `.ce.cpp` probes
-  (`cdtor-virtual-sibling-constant`, `dynamic-cast-cdtor-constant` 1 and 2, `-derived`, `dynamic-cast-base-init-constant`),
-  `dynamic_cast` and `typeid` on objects created within the evaluation, the S50 [I]s on dynamic types for such objects, and
-  the still-live extended temporary of a glvalue conditional whose condition only the constant mode decides; then S55's
-  gaps: [basic.start.term]/3 for objects with static storage duration not usable in constant expressions whose destruction
-  has no effect beyond themselves and for the temporaries of constexpr references (both destroyed in /4's order today), and
-  a union without an active member in a class result (a stop);
-  (4) member functions with `this` (`later-constexpr-fn-member-call.cpp`, `base-init-call-constant` 1 and 2),
-  the static_assert-message that is an expression (`later-static-assert-message-expression.cpp`), exceptions thrown and
-  caught within an evaluation (the snapshot's exception tables), the other `type_info` members (`name()`, `before`,
-  `hash_code`) once the header declares them `constexpr`, and a limit that makes a loop evaluating no full-expression
-  ill-formed instead of a stop at the machine's step limit, if a policy entry is wanted for it; then `consteval` and
-  immediate functions (`later-consteval.cpp`) and `std::is_constant_evaluated`; the host-stack check of DESIGN.md
-  "Termination" before `--constexpr-depth` values above about 5,000 are supported.
+- The constant evaluation of calls of constexpr functions, slice 3b: polymorphic objects, records of the dynamic type,
+  `dynamic_cast` and `typeid`, member and virtual calls (S56, MODEL.md 9.1, 9.2 and 14, DESIGN.md component 7 and step 5). The
+  snapshot carries the tables of final overriders and of base class subobjects of the classes complete at the point
+  (`Env.vtables`, `Env.dynTables`, which `Elab.finish` produces the program's with; C++ `Sema::vtableOf` beside `dynTable` at
+  each closing brace), committed first with every snapshot unchanged. `dynSlice` and its stops are gone: the constructors'
+  `.setDynamic` steps and the plans' `dynamic` steps set the records of objects created within the evaluation, in
+  complete-object and base-subobject modes (`TFun.vinits`, `TExpr.asBase`, `DtorPlan.vparts`), and class results cross the
+  boundary as their constituent values without the records (`objVals` with `nv`, the places of virtual base classes skipped,
+  a most derived object's virtual base class subobjects by their indices), the folded form adding the `.setDynamic` steps a
+  completed construction leaves (`Env.foldRecords`, `Layouts.dynObjs`, `Layouts.ownersComplete`; C++ `Layouts::dynObjs`,
+  `ownersOf`, `dynInUnion`), so namespace-scope objects of such classes are constant-initialized ([basic.start.static]/2,
+  `constexpr-polymorphic-order.cpp`). Member calls run in the constant mode (`invoke`'s `.mcall`), the invocation of the function
+  called (a virtual call's final overrider) checked by `Env.callWhy` first (`constMember`), with [class.cdtor]/4,
+  [class.abstract]/6, [class.base.init]/18 and [basic.life]/7 by the machine's checks; `dynamic_cast` and `typeid` by
+  `dynCastPtr`, `dynCastRef`, `typeidClass` on the snapshot's `dynClasses`, a failure that throws `badCast`
+  (`badCastUnreachable`) or `badTypeid`; the constant mode's `type_info` objects one per type on demand (`State.ctinfos`,
+  `constTypeInfo`, `Consts.typeInfoCls`; the boundary's `CRoot.typeInfo`, `valOfC`'s stop gone), `type_info::operator==` by the
+  types (`constTypeInfoEq`). Outside objects: a usable one gets the records of its completed construction (`dynRecords`), so
+  constant destruction of a polymorphic constexpr variable runs; one not usable has a constexpr-unknown dynamic type
+  ([expr.const.core]/9, `dynUnknownAt`, `OutsideObj.named`): a virtual call on it the new `NotConstant.virtualUnknown`, a
+  `dynamic_cast` or `typeid` `dynUnknown`, reached only through usable pointer values or references S50's [I]
+  (`dynUnknownVia`, stops); [I] a reference not usable binds an unspecified object of its type (`State.cunspec`, `unspecObj`),
+  so /9's example evaluates as the draft says (`swam.phelps()` constant, `swam.lochte()` not). No event, read or schema field.
+  Every earlier outcome, message, layout and log is unchanged but the three `later-` programs lifted
+  (`constexpr-fn-polymorphic-local.cpp`, `-member-call`, `-virtual-call`) and the seven catalogue `.ce.cpp` probes now
+  ill-formed as their entries claim (`cdtor-virtual-sibling-constant`, `dynamic-cast-cdtor-constant` 1 and 2,
+  `-derived-constant`, `dynamic-cast-base-init-constant`, `base-init-call-constant` 1 and 2). Bug of earlier steps found and
+  fixed, in both tools (since S46): `constPath` of a member access of a base class subobject through the place of a virtual
+  base class (`Env.toBase`'s `TExpr.member`) appended the place, where no value is written, so `constexpr D dd;
+  static_assert(dd.v == 7);` with `D : L, R`, `L : virtual V` read 0 ("static assertion failed"), and `constCell` could not walk
+  a virtual base class subobject's index; now through the most derived object, as `memberStep`. `Formal/ConstDyn.lean`
+  (`snapshot_vtables`, `snapshot_dynClasses`, `vtables_cls`, `dynTables_cls`, `dynObjs_scalar`, `foldRecords_nondyn`,
+  `foldObject_nondyn` against S55's form, `dynRecords_nil`, `constMember_ref`, `constMember_call`, `constMember_undefined`,
+  `resultAt_typeInfo`, `resultAt_unspec`, `dynUnknownAt_created`) proves the cheap properties; `Formal/ConstCtor.lean`'s
+  `objVals_none`, `objVals_some` and `foldObject_build`, `Formal/ConstPtr.lean`'s `resultPtr_created`, `resultVal_created`,
+  `Formal/FoldExtend.lean`'s `resultAt_extend_dead` and `Formal/ConstValue.lean`'s `constPath_deref_addr_member` restated;
+  `Formal/ConstMono.lean`'s `mono_all` and `constInit_mono` restated for layouts without virtual base classes (S45's value
+  through a virtual base class's place was the bug; `constPath_member_root`). Catalogue: `typeid-cdtor-sibling-constant`
+  (Clang and GCC), `typeid-constexpr-unknown-reference-parameter` (Clang), `constexpr-virtual-call-virtual-base` (Clang and
+  GCC), `constexpr-covariant-return-adjustment` (GCC, an internal compiler error), probe 2 of
+  `cdtor-virtual-sibling-constant`, probes 5 and 6 of `constexpr-virtual-base`.
+- Next: S55's gaps: [basic.start.term]/3 for objects with static storage duration not usable in constant expressions whose
+  destruction has no effect beyond themselves and for the temporaries of constexpr references (both destroyed in /4's order
+  today), and a union without an active member in a class result (a stop), with a union member of a polymorphic class in a
+  folded initialization or an outside object (S56's stop); then the rest of slice 4 of the constant evaluation of calls
+  (DESIGN.md component 7's [D]; slices 1 to 3 are S52 to S56): the static_assert-message that is an expression
+  (`later-static-assert-message-expression.cpp`), exceptions thrown and caught within an evaluation (the snapshot's exception
+  tables), the other `type_info` members (`name()`, `before`, `hash_code`) once the header declares them `constexpr`, and a
+  limit that makes a loop evaluating no full-expression ill-formed instead of a stop at the machine's step limit, if a policy
+  entry is wanted for it; then `consteval` and immediate functions (`later-consteval.cpp`) and `std::is_constant_evaluated`;
+  the host-stack check of DESIGN.md "Termination" before `--constexpr-depth` values above about 5,000 are supported. Then
+  what S56 left: the still-live extended temporary of a glvalue conditional whose condition only the constant mode decides;
+  the unspecified object of a non-usable reference of a class with a virtual base class, and its static_cast to a derived
+  class (stops); a comparison of `type_info` addresses (S41's [I]).
   Then S54's found, not fixed: [basic.def.odr]/10 for `&x` of a local in a local enumeration's enumerator and a local
   class's bit-field width or static_assert (an odr-use where `x` is not odr-usable: ill-formed, Clang diagnoses it, GCC and
   the subset accept it), and move-eligible operands of throw-expressions ([expr.prim.id.unqual]/15 with its try-block

@@ -651,6 +651,22 @@ constant-evaluated, constant and not.
   - Constant destruction is a third query (`Env.constDtorHook`, `Eval.constEvalDestroy`) on the variable's values, the
     object made outside and then treated as created within the evaluation; an object with constant destruction is destroyed
     last at termination ([basic.start.term]/3, `Program.constDestruction`).
+- **[D]** (S56) Slice 3b: objects of polymorphic classes and of classes with virtual base classes, member and virtual calls,
+  `dynamic_cast` and `typeid` (MODEL.md 9.1's and 9.2's S56 [D]s).
+  - The snapshot's tables of final overriders and of base class subobjects are functions of the state at the point
+    (`Env.vtables`, `Env.dynTables`; C++ at each closing brace), the last of the tables (a) asked of `finish`'s but the
+    exception tables and `type_info` objects; `finish` produces the same lists.
+  - The `type_info` objects of the constant mode are allocations made on demand, one per type, given at the boundary as
+    `CRoot.typeInfo` of the type; considered: a snapshot of `Program.typeInfos`, rejected, since its identities and names are
+    decided at the end of translation from every `typeid` of the program.
+  - The constituent values of a class result exclude the records of the dynamic type; its folded form is the `build` of
+    literals followed by the `.setDynamic` steps a completed construction leaves (`Env.foldRecords`), which every consumer of
+    initialization lists already takes; considered: a node of its own, which each analysis of initializations would learn.
+  - A member call's invocation is checked on the function the machine calls (`constMember`, for a virtual call the final
+    overrider), so `Env.callWhy`'s [I] on virtual calls is semantic analysis's verdict only.
+  - An outside object not usable in constant expressions has no records: its dynamic type is constexpr-unknown, met where a
+    virtual call, `dynamic_cast` or `typeid` reads it (`dynUnknownAt`); a reference not usable binds an unspecified object
+    (`unspecObj`), so /9's example evaluates as the draft says.
 - Angelic rules (implicit object creation, integer-to-pointer) use
   candidate-set narrowing.
 - Evaluation contexts form a stack ([expr.const.reflect]/5). Effects on the
@@ -1044,7 +1060,11 @@ Where the work actually stands, and what was deliberately done out of order:
   constexpr constructors and destructors of classes without records of the dynamic type invoked in the constant mode, class
   results crossing the boundary as their constituent values and folded to builds of literals, the snapshot's plans of
   destruction and the policy's parameter ends, and constant destruction with [basic.start.term]/3's order, no event, read or
-  schema field new (S55, slice 3a), and so is
+  schema field new (S55, slice 3a), and objects of polymorphic classes and of classes with virtual base classes with their
+  records of the dynamic type, member and virtual calls by the snapshot's tables of final overriders, dynamic_cast and typeid
+  on objects created within the evaluation, the constant mode's type_info objects, outside polymorphic objects and the
+  unspecified objects of references not usable, with constexpr-unknown dynamic types, no event, read or schema field new
+  (S56, slice 3b), and so is
   overloading of functions, member functions,
   constructors and assignment operators (S3, S4); templates are not.
 - Step 1 is built for what the subset uses (S6):
