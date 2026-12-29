@@ -381,7 +381,7 @@ def catalogue : List Entry := [
     clang := .lacks probed, gcc := .has probed, msvc := .unknown },
   { id := "float-overflow-constant", kind := .extension, rules := ["[expr.const.core]/2"]
     standard := "An arithmetic expression whose operands are finite and whose result is not is not a core constant expression, so it cannot appear where a constant expression is required."
-    behavior := "Clang evaluates it to an infinity and accepts it, for example in a case label, an enumerator's value, the initializer of a const variable used as one, or the condition of a static_assert-declaration (probe 4)."
+    behavior := "Clang evaluates it to an infinity and accepts it, for example in a case label, an enumerator's value, the initializer of a const variable used as one, or the condition of a static_assert-declaration (probe 4), also where the operation is in the body of a constexpr function the constant expression calls (probe 5, S52)."
     switch := none
     clang := .has probed, gcc := .lacks probed, msvc := .unknown },
   { id := "designated-brace-elision", kind := .extension, rules := ["[dcl.init.aggr]/5"]
