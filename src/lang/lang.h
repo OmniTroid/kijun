@@ -1144,6 +1144,53 @@ struct ExcClass;
 struct ExcBase;
 }
 
+// NotConstant in Elab.lean: why an expression is not a core constant expression ([expr.const.core]/2), or not in the
+// reference yet (Unknown, TempResult, TempPtr, DynUnknownVia, ConstexprCall, NotYet; NotConstant.stops). StaticVar,
+// Limit, Operation and NotYet are met by the machine's constant mode (S52), the last three with a message.
+enum class NotConst : u8 { Call, Read, Exception, Modification, Undefined, Automatic, Inactive, Unspecified, UnknownRef, ReadTemp, Upcast, Downcast, TempResult, TempPtr,
+                           DynUnknown, DynUnknownVia, VirtualUnknown, BadCast, BadCastUnreachable, BadTypeid, UndefinedConstexpr, ConstexprCall,
+                           StaticVar, Limit, Operation, NotYet, Unknown, NonUnique, LocalResult, ErroneousResult };
+
+// couldOverlap in Elab.lean (S53; S54: shared by semantic analysis's cmpPtr and the machine's nonUnique): whether one
+// string literal object could hold the code units `xs` (`xn` of them) and `ys` with the element `i` of the first and
+// `j` of the second at one offset ([lex.string]/9, [intro.object]/9).
+inline bool couldOverlapUnits(const u64* xs, u32 xn, const u64* ys, u32 yn, u32 i, u32 j) {
+  long long d = (long long)i - (long long)j;
+  for (u32 k = 0; k < xn; k++) {
+    long long m = (long long)k - d;
+    if (m >= 0 && m < (long long)yn && xs[k] != ys[u32(m)]) return false;
+  }
+  return true;
+}
+
+// CVal in Elab.lean as it crosses the boundary of the machine's constant mode (S53): an integer, `bool`, enumeration or
+// floating-point value (`v`); a pointer value, the null pointer value or one to or past the element `idx` of the array
+// object with `bound` elements (`single`: the object itself, not an array element) at `path` in the object of its root,
+// an object (`obj`, with static storage duration if `isStatic`), a string literal object (the TK::StrLit expression
+// `strE`) or a type_info object (of type `ti`); a pointer to data member value (the null member pointer value, or the
+// class and steps of memptr::MemPtrV).
+struct ConstScalar {
+  enum class K : u8 { Int, Ptr, MemPtr };
+  enum class Root : u8 { Obj, Str, TypeInfo };
+  K k = K::Int;
+  u64 v = 0;
+  bool null = true;
+  Root root = Root::Obj;
+  Obj obj{};
+  bool isStatic = false;
+  u32 strE = 0xffffffffu;
+  u32 strEv = 0xffffffffu;   // S54: the evaluation of the string-literal (CRoot.str's identity), none if 0xffffffff
+  TypeId ti = 0;
+  u32 path[kMaxPath] = {};
+  u32 pathN = 0;
+  u32 idx = 0, bound = 0;
+  bool single = false;
+  bool mpNull = true;
+  lookup::ClassId mpCls{};
+  u32 mpSteps[kMaxPath] = {};
+  u32 upN = 0, downN = 0, memberN = 0;
+};
+
 struct Program {
   Layouts layouts;
   Vec<TExpr> exprs;
@@ -1201,6 +1248,26 @@ struct Program {
   // user-provided constexpr destructor (Program.constDestruction, S55): destroyed at termination after every other
   // object with static storage duration ([basic.start.term]/3).
   Vec<Obj> constDestruction;
+  // S58 (MODEL.md 9.2's S58 [D]): the machine's constant mode's inputs at the end of translation, for
+  // [basic.start.term]/3's evaluation at termination of [expr.const.defns]/3's hypothetical destruction of an object not
+  // usable in constant expressions (Program.consts, callWhys, potential and the limits in Elab.lean; ProgQuery in
+  // machine.cpp), which DeclSink::end writes while Sema exists: what an invocation of each function meets, by its index
+  // (Env.constCallWhy; the machine asks only of a call that is not virtual), whether each variable is not usable in
+  // constant expressions, by its index (Env.notUsable), what ConstQuery::outside answers of each object constant
+  // evaluation knows (Consts.vals, Consts.types: its type, usability, and the values of its scalars by their paths, in
+  // endScalars from `valsFrom`, `valsN` of them, their paths in endPaths), the implementation's type_info::operator==,
+  // std::type_info (`endTypeInfoCls` NONE for none) and whether std::bad_cast is defined, and the policy's limits.
+  struct EndObj { Obj obj; TypeId ty; bool usable, ok; const char* why; u32 valsFrom, valsN; };
+  struct EndScalar { u32 pathFrom, pathN; ConstScalar c; };
+  Vec<NotConst> endCallWhy;
+  Vec<u8> endNotUsable;
+  Vec<EndObj> endObjs;
+  Vec<EndScalar> endScalars;
+  Vec<u32> endPaths;
+  lookup::FunId endTypeInfoEq{};
+  lookup::ClassId endTypeInfoCls{};
+  bool endBadCast = false;
+  u32 constexprDepth = 512, constexprSteps = 1048576;
   const TFun* def(lookup::FunId f) const { return f.v < defOf.n && defOf[f.v] != NONE ? &funs[defOf[f.v]] : nullptr; }
 };
 
@@ -1219,53 +1286,6 @@ bool translate(const Target& t, const Dialect& dialect, const Policy& policy, co
 // Writes the program's output to `out` and one line describing the outcome to `outcome`,
 // as kijunref's `run` mode does. Returns the process exit status for the tool.
 int run(const Target& t, const Program& prog, const Types& types, FILE* out, FILE* outcome);
-
-// NotConstant in Elab.lean: why an expression is not a core constant expression ([expr.const.core]/2), or not in the
-// reference yet (Unknown, TempResult, TempPtr, DynUnknownVia, ConstexprCall, NotYet; NotConstant.stops). StaticVar,
-// Limit, Operation and NotYet are met by the machine's constant mode (S52), the last three with a message.
-enum class NotConst : u8 { Call, Read, Exception, Modification, Undefined, Automatic, Inactive, Unspecified, UnknownRef, ReadTemp, Upcast, Downcast, TempResult, TempPtr,
-                           DynUnknown, DynUnknownVia, VirtualUnknown, BadCast, BadCastUnreachable, BadTypeid, UndefinedConstexpr, ConstexprCall,
-                           StaticVar, Limit, Operation, NotYet, Unknown, NonUnique, LocalResult, ErroneousResult };
-
-// couldOverlap in Elab.lean (S53; S54: shared by semantic analysis's cmpPtr and the machine's nonUnique): whether one
-// string literal object could hold the code units `xs` (`xn` of them) and `ys` with the element `i` of the first and
-// `j` of the second at one offset ([lex.string]/9, [intro.object]/9).
-inline bool couldOverlapUnits(const u64* xs, u32 xn, const u64* ys, u32 yn, u32 i, u32 j) {
-  long long d = (long long)i - (long long)j;
-  for (u32 k = 0; k < xn; k++) {
-    long long m = (long long)k - d;
-    if (m >= 0 && m < (long long)yn && xs[k] != ys[u32(m)]) return false;
-  }
-  return true;
-}
-
-// CVal in Elab.lean as it crosses the boundary of the machine's constant mode (S53): an integer, `bool`, enumeration or
-// floating-point value (`v`); a pointer value, the null pointer value or one to or past the element `idx` of the array
-// object with `bound` elements (`single`: the object itself, not an array element) at `path` in the object of its root,
-// an object (`obj`, with static storage duration if `isStatic`), a string literal object (the TK::StrLit expression
-// `strE`) or a type_info object (of type `ti`); a pointer to data member value (the null member pointer value, or the
-// class and steps of memptr::MemPtrV).
-struct ConstScalar {
-  enum class K : u8 { Int, Ptr, MemPtr };
-  enum class Root : u8 { Obj, Str, TypeInfo };
-  K k = K::Int;
-  u64 v = 0;
-  bool null = true;
-  Root root = Root::Obj;
-  Obj obj{};
-  bool isStatic = false;
-  u32 strE = 0xffffffffu;
-  u32 strEv = 0xffffffffu;   // S54: the evaluation of the string-literal (CRoot.str's identity), none if 0xffffffff
-  TypeId ti = 0;
-  u32 path[kMaxPath] = {};
-  u32 pathN = 0;
-  u32 idx = 0, bound = 0;
-  bool single = false;
-  bool mpNull = true;
-  lookup::ClassId mpCls{};
-  u32 mpSteps[kMaxPath] = {};
-  u32 upN = 0, downN = 0, memberN = 0;
-};
 
 // ConstQuery in Elab.lean (S52, DESIGN.md component 7): what the machine's constant mode needs to evaluate an expression
 // at a point of semantic analysis, which Sema gives it: the program's snapshot there (`prog` as analysis has built it, its
@@ -1289,6 +1309,9 @@ struct ConstQuery {
   // Whether a parameter of the type is destroyed at the end of the full-expression containing the call ([expr.call]/7),
   // as the policy decides it at run time (Sequencing.withParamEnds; S55).
   virtual bool paramAtEnd(TypeId ty) const = 0;
+  // S58: the query of the machine at termination (ProgQuery): its program is the executed one, whose parameters' points of
+  // destruction the sequencing step decided (TParam.atEnd), so paramAtEnd is not asked.
+  virtual bool sequenced() const { return false; }
   // Consts.typeInfoEq, Consts.typeInfoCls, Consts.badCast (S50, S56): the implementation's type_info::operator== and
   // std::type_info once complete, and whether std::bad_cast is defined at the point.
   virtual lookup::FunId typeInfoEq() const = 0;

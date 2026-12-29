@@ -87,6 +87,49 @@ struct StateEntry {
 
 enum class Flow : u8 { Normal, Break, Continue, Return };
 
+// ConstQuery.ofProgram in Elab.lean (S58, MODEL.md 9.2's S58 [D]): the query of the machine's constant mode at termination
+// ([basic.start.term]/3), answered from the program's tables, which Sema::termTables wrote at the end of translation: the
+// program as executed (its definitions, its parameters' points of destruction the sequencing step's), Env.constCallWhy by
+// the table (Unknown for an index outside it, which names no function), Env.notUsable by the table (true outside it), and
+// what constant evaluation knows of each object at the end.
+struct ProgQuery : ConstQuery {
+  const Program& p;
+  explicit ProgQuery(const Program& x) : p(x) {
+    depth = x.constexprDepth;
+    steps = x.constexprSteps;
+  }
+  NotConst callWhy(lookup::FunId f) const override { return f.v < p.endCallWhy.n ? p.endCallWhy[f.v] : NotConst::Unknown; }
+  const TFun* def(lookup::FunId f) const override { return p.def(f); }
+  bool notUsable(lookup::VarId v) const override { return v.v < p.endNotUsable.n ? p.endNotUsable[v.v] != 0 : true; }
+  bool paramAtEnd(TypeId) const override { return false; }
+  bool sequenced() const override { return true; }
+  lookup::FunId typeInfoEq() const override { return p.endTypeInfoEq; }
+  bool typeInfoClass(lookup::ClassId& out) const override {
+    if (p.endTypeInfoCls.v == NONE) return false;
+    out = p.endTypeInfoCls;
+    return true;
+  }
+  bool badCastDefined() const override { return p.endBadCast; }
+  bool outside(const Obj& o, TypeId& ty, bool& usable, Vec<Scalar>& vals, Vec<u32>& paths, bool& ok,
+               const char*& why) const override {
+    for (u32 i = 0; i < p.endObjs.n; i++) {
+      const Program::EndObj& e = p.endObjs[i];
+      if (!(e.obj.var == o.var && e.obj.temp == o.temp)) continue;
+      ty = e.ty;
+      usable = e.usable;
+      ok = e.ok;
+      if (e.why) why = e.why;
+      for (u32 k = 0; k < e.valsN; k++) {
+        const Program::EndScalar& x = p.endScalars[e.valsFrom + k];
+        vals.push(Scalar{paths.n, x.pathN, x.c});
+        for (u32 j = 0; j < x.pathN; j++) paths.push(p.endPaths[x.pathFrom + j]);
+      }
+      return true;
+    }
+    return false;
+  }
+};
+
 struct Machine {
   const Target& t;
   const Program& prog;
@@ -3399,7 +3442,8 @@ struct Machine {
   // paramEnds in Machine.lean: whether the parameter `k` of the program is destroyed at the end of the full-expression
   // containing the call ([expr.call]/7), as the sequencing step decided it; in the constant mode (S55) as the policy
   // decides it for its type (Sequencing.withParamEnds: the snapshot is not sequenced yet).
-  bool paramAtEnd(u32 k) const { return cq ? cq->paramAtEnd(prog.params[k].ty) : prog.params[k].atEnd; }
+  // S58: at termination (ProgQuery) the program is the executed one, sequenced.
+  bool paramAtEnd(u32 k) const { return cq && !cq->sequenced() ? cq->paramAtEnd(prog.params[k].ty) : prog.params[k].atEnd; }
   static constexpr const char* libraryCall = "an invocation of a function of the implementation's library";
   // TExpr.byCtor in Elab.lean (Sema::byCtor): an initialization by a constructor, whose construction states begin
   // unconstructed (constEvalObj, S55).

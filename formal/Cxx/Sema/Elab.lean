@@ -549,6 +549,293 @@ def DtorPlan.partsOf (hasDtor : ClassId → Bool) : Nat → List Nat → Ty → 
     (List.range n).reverse.flatMap fun i => DtorPlan.partsOf hasDtor fuel (path ++ [i]) e
   | _ + 1, _, _ => []
 
+namespace Elab
+
+/-! The values of constant evaluation (MODEL.md 9.2), before `Program`, whose tables for the evaluation at
+termination have them (S58). -/
+
+/-- Type identity is decidable, as the lawful `Ty.beq` decides it (`Ty.beq_iff`). -/
+instance : DecidableEq Ty := instDecidableEqOfLawfulBEq
+
+/-- The object a pointer scalar of a temporary created within a constant evaluation points into, to or past (S49): a
+root (`CRoot`) that is not such a temporary: a variable or a temporary a reference extends, a string literal object, a
+`type_info` object. -/
+inductive CBase where
+  | obj : Obj → Bool → CBase
+  | str : Basic → List Nat → Option Nat → CBase
+  | typeInfo : Ty → CBase
+  deriving DecidableEq, Repr
+
+/-- The value of a scalar of a temporary created within a constant evaluation (`CRoot.temp`, S48): an integer, `bool`,
+enumeration or floating-point value (`CVal.int`), a pointer to data member value (`CVal.memPtr`), or (S49) a pointer
+value whose object is not such a temporary (`CVal.ptr`: `none` the null pointer value, else the root, the path, the
+element, the number of elements and `single` of `CPtr.elem`). A temporary with a pointer into another such temporary is
+not represented (MODEL.md 9.2 [I]; its constant evaluation is not in the reference yet, `NotConstant.tempPtr`). -/
+inductive CScalar where
+  | int : Int → CScalar
+  | memPtr : Option MemPtrV → CScalar
+  | ptr : Option (CBase × List Nat × Nat × Nat × Bool) → CScalar
+  deriving DecidableEq, Repr
+
+/-- The object an address constant designates, points into or points past (MODEL.md 9.2): a variable or a
+temporary a reference extends (`Obj`), with static storage duration if the flag says so; a string literal object,
+by its element type and code units with the terminating null ([lex.string]/9: an array of them) and (S54) the evaluation
+of the string-literal it is the object of ([basic.compound]/4: a pointer value is associated with it): `some k`, one
+`Env.storeConst` recorded (`Env.nextStr`), so `q = p` is `p`'s; `none`, an evaluation within the constant evaluation
+under way, another than any other (MODEL.md 9.2 [D]); or the `type_info` object of a type ([expr.typeid]/1). -/
+inductive CRoot where
+  | obj : Obj → Bool → CRoot
+  | str : Basic → List Nat → Option Nat → CRoot
+  | typeInfo : Ty → CRoot
+  /-- A temporary object of class type created within the evaluation, by the temporary materialization conversion of
+  a class prvalue that no reference extends (`TExpr.temp`; [conv.rval], [class.temporary]/1): its type and the values
+  of its scalars by their paths, the last write first, as `Consts.vals` keeps a constant object's (S48). Its lifetime
+  began within the evaluation ([expr.const.core]/2) and ends at the end of the full-expression ([class.temporary]/4).
+  Each is an object of its own ([intro.object]/9), whatever its values: `cmpPtr` never takes two of them for one
+  (MODEL.md 9.2 [I]). -/
+  | temp : Ty → List (List Nat × CScalar) → CRoot
+  deriving DecidableEq, Repr
+
+/-- Whether the root's object has static storage duration: a string literal object ([lex.string]/9) and a
+`type_info` object ([expr.typeid]/1) do; a temporary created within the evaluation does not count as having it
+(its storage duration is not specified, [basic.stc.general]/2, CWG1634; MODEL.md 9.2 [I]): no pointer to it is
+constexpr-representable at namespace scope, and no value pointing to it is kept. -/
+def CRoot.static : CRoot → Bool
+  | .obj _ g => g
+  | .temp .. => false
+  | _ => true
+
+/-- The root of a pointer scalar's object (S49). -/
+def CBase.root : CBase → CRoot
+  | .obj o g => .obj o g
+  | .str b us k => .str b us k
+  | .typeInfo ty => .typeInfo ty
+
+/-- The root as a pointer scalar's, if it is not a temporary created within the evaluation (S49). -/
+def CRoot.base? : CRoot → Option CBase
+  | .obj o g => some (.obj o g)
+  | .str b us k => some (.str b us k)
+  | .typeInfo ty => some (.typeInfo ty)
+  | .temp .. => none
+
+/-- Whether the root is a temporary created within the evaluation (S48). -/
+def CRoot.isTemp : CRoot → Bool
+  | .temp .. => true
+  | _ => false
+
+/-- A string literal object of an evaluation of a string-literal within the constant evaluation under way (S54: no
+identity recorded yet), another than any other such root, whatever its units. -/
+def CRoot.isFreshStr : CRoot → Bool
+  | .str _ _ none => true
+  | _ => false
+
+/-- An object constant evaluation designates (a glvalue's result, [basic.lval]/1): the object of `root`, or its
+subobject at `path`, outermost step first (the indices of array elements, and of subobjects among a class's
+subobjects, base class subobjects first, as `Layouts` counts them). -/
+structure CLoc where
+  root : CRoot
+  path : List Nat := []
+  deriving DecidableEq, Repr
+
+/-- A pointer value of constant evaluation ([basic.compound]/3): the null pointer value, or `elem a i n single`, a
+pointer to the (possibly-hypothetical) element `i` of the array object at `a`, which has `n` elements, `i = n` being
+the pointer past its last element; an object that is not an array element counts as the only element of a
+single-element array (`single`: `a` is the object itself, `n = 1`; [expr.add]/4, its footnote). -/
+inductive CPtr where
+  | null : CPtr
+  | elem : CLoc → Nat → Nat → Bool → CPtr
+  deriving DecidableEq, Repr
+
+/-- The value of a scalar of a constant object (MODEL.md 9.2): an integer, `bool` or enumeration value, or a
+floating-point value by its encoding (`int`, as `constEval` gives them); a pointer value; a pointer to data
+member value (`none` the null member pointer value, [conv.mem]/1). A reference is kept as the pointer to the
+object it refers to, as the machine keeps it. -/
+inductive CVal where
+  | int : Int → CVal
+  | ptr : CPtr → CVal
+  | memPtr : Option MemPtrV → CVal
+  deriving DecidableEq, Repr
+
+/-- A temporary's scalar as a constant value. -/
+def CScalar.val : CScalar → CVal
+  | .int v => .int v
+  | .memPtr p => .memPtr p
+  | .ptr none => .ptr .null
+  | .ptr (some (b, path, i, n, single)) => .ptr (.elem { root := b.root, path := path } i n single)
+
+/-- A constant value as a temporary's scalar: none for a pointer into a temporary created within the evaluation
+(`CScalar`; S49, before none for every pointer). -/
+def CVal.scalar? : CVal → Option CScalar
+  | .int v => some (.int v)
+  | .memPtr p => some (.memPtr p)
+  | .ptr .null => some (.ptr none)
+  | .ptr (.elem a i n single) => a.root.base?.map fun b => .ptr (some (b, a.path, i, n, single))
+
+/-- What constant evaluation knows of the program's objects (MODEL.md 9.2). `vals`: the objects usable in constant
+expressions whose values it represents ([expr.const.init]/8: variables and the temporaries their references
+extend), each with its type and the values of its scalars by their paths, the last write first (`constCell`; the
+scalars no write reaches are zero). `types`: the types of the variables and temporaries declared so far, which
+pointer arithmetic, comparisons and pointers to members need of the objects they point into; an object not in
+either is one whose address constant evaluation does not form. -/
+structure Consts where
+  vals : List (Obj × Ty × List (List Nat × CVal)) := []
+  types : List (Obj × Ty) := []
+  /-- The temporaries a reference extends that are not potentially usable in constant expressions
+  ([expr.const.init]/8: not of a const-qualified type; S43, before reads of their values were constant, a bug of
+  S41). -/
+  unusable : List Obj := []
+  /-- The classes whose destruction invokes a function that is not constexpr: a user-provided destructor not declared
+  `constexpr` ([class.dtor]/9: "A defaulted destructor is a constexpr destructor"; S51: a user-provided one is constexpr
+  only if declared so), or the destructor of a base class or a non-variant member of such a class ([class.dtor]/13), so
+  a temporary of one created within an evaluation, destroyed as the last step of its full-expression
+  ([class.temporary]/4), makes the evaluation invoke a non-constexpr function ([expr.const.core]/2; S48). -/
+  userDtors : List ClassId := []
+  /-- The other classes whose destruction invokes a user-provided destructor, each declared `constexpr`: those
+  destructors, whose constant evaluation is not in the reference yet ([expr.const.core]/2, `Env.callWhy`; S51). -/
+  cxDtors : List (ClassId × List Lookup.FunId) := []
+  /-- The tables of the polymorphic classes complete so far, each written at its class's closing brace by
+  `Env.dynClassOf`, the function `Elab.finish` writes `Program.dynClasses` with: what the run-time check of
+  `dynamic_cast` reads ([expr.dynamic.cast]/9, `DynCast.cast`), for its constant evaluation (S50). -/
+  dyn : List DynCast.DynClass := []
+  /-- The implementation's `std::type_info::operator==` ([type.info]: constexpr, "true if the two values describe the
+  same type"), once its class is complete (S50). -/
+  typeInfoEq : Option Lookup.FunId := none
+  /-- The implementation's `std::type_info` once it is complete (S56): the class of the `type_info` objects the machine's
+  constant mode makes for `typeid` (`Eval.constTypeInfo`). -/
+  typeInfoCls : Option ClassId := none
+  /-- Whether the implementation's `std::bad_cast` is defined so far: a definition of the exception type a failed
+  `dynamic_cast` to a reference type throws is reachable ([expr.const.core]/2, [expr.dynamic.cast]/10; S50). -/
+  badCast : Bool := false
+
+/-- Why the initialization of a constexpr variable that the subset's constant evaluation does not find constant
+is not a constant expression ([dcl.constexpr]/6, [expr.const.init]/4): a rule of [expr.const.core]/2 the
+evaluation meets, the representability of [expr.const.init]/3, or `unknown` where the subset cannot decide
+(MODEL.md 9.2), which is not in the reference yet, never ill-formed. -/
+inductive NotConstant where
+  /-- [expr.const.core]/2: "an invocation of a non-constexpr function": one the program declares without `constexpr`
+  (before S51, every function the program declares), a user-provided constructor, assignment operator or destructor
+  among them. -/
+  | call
+  /-- "an lvalue-to-rvalue conversion unless it is applied to ... a non-volatile glvalue that refers to an
+  object that is usable in constant expressions": a variable that is not ([expr.const.init]/7). -/
+  | read
+  /-- "a construction of an exception object, unless the exception object ... [is] destroyed within the
+  evaluation of E", and "a throw-expression with no operand, unless there is a currently handled exception
+  whose exception object was constructed within the evaluation of E". -/
+  | exception
+  /-- "a modification of an object ... unless it is applied to a non-volatile lvalue of literal type that
+  refers to a non-volatile object whose lifetime began within the evaluation of E". -/
+  | modification
+  /-- "an operation that would have undefined or erroneous behavior", and an arithmetic expression whose
+  operands are finite and whose result is not. -/
+  | undefined
+  /-- [expr.const.init]/4, /3: a variable with static storage duration is constexpr-representable at the
+  nearest point of namespace scope after it, where an object with automatic storage duration is not
+  constexpr-referenceable (/2). -/
+  | automatic
+  /-- "an lvalue-to-rvalue conversion that is applied to a glvalue that refers to a non-active member of a union
+  or a subobject thereof". -/
+  | inactive
+  /-- "a three-way comparison, relational, or equality operator where the result is unspecified" ([expr.eq]/4.1,
+  /5, [expr.rel]/5). -/
+  | unspecified
+  /-- [expr.const.core]/9: a reference that is not usable in constant expressions is treated as binding to an
+  unspecified object; reading it, or a comparison or a result that depends on its address, is not constant
+  ([expr.const.const]/5's note: a glvalue core constant expression that refers to or points to an unspecified
+  object is not a constant expression). -/
+  | unknownRef
+  /-- The lvalue-to-rvalue conversion of a glvalue referring to a temporary a reference extends that is not
+  potentially usable in constant expressions: not of a const-qualified type ([expr.const.init]/8, S43). -/
+  | readTemp
+  /-- "an operation that would have undefined ... behavior": a pointer converted to a pointer to a base class that does
+  not point to an object of the derived class, a pointer past the end of an object among them ([conv.ptr]/3 defines
+  the result for a pointer to an object only, [defns.undefined]; S46). -/
+  | upcast
+  /-- The same for a static_cast of a pointer or an lvalue of a base class to a pointer or reference to a derived class
+  that does not point to or designate a base class subobject of an object of the derived class ([expr.static.cast]/10,
+  /2; S46). -/
+  | downcast
+  /-- [I] (S48) The result of a constant initializer, a pointer, points into a temporary object created within the
+  evaluation, whose lifetime ended at the end of the full-expression ([class.temporary]/4): whether that pointer value
+  is invalid ([basic.compound]/3, [expr.const.const]/4) or points to an object that is not constexpr-referenceable
+  ([expr.const.init]/2, /3) depends on the temporary's storage duration, which the draft does not specify
+  ([basic.stc.general]/2; CWG1634). Not in the reference yet, as `unknown`. -/
+  | tempResult
+  /-- [I] (S49) A temporary object created within the evaluation holds a pointer into another such temporary, which
+  constant evaluation does not represent (`CScalar`): not in the reference yet, as `unknown`. -/
+  | tempPtr
+  /-- [expr.const.core]/2: "a dynamic_cast or typeid expression on a glvalue that refers to an object whose dynamic type
+  is constexpr-unknown": the glvalue is designated by an id-expression naming a variable not usable in constant
+  expressions (with member, base class and constant subscript steps, `constPathVar`), whose dynamic type /9 makes
+  constexpr-unknown (S50; /9's example accepts `typeid(dc)`, catalogue `typeid-constexpr-unknown-variable`). -/
+  | dynUnknown
+  /-- [I] (S50) A `dynamic_cast` or polymorphic `typeid` whose result depends on the dynamic type of an object not usable
+  in constant expressions that the operand does not designate by such an id-expression: a pointer operand (`&d`, /2's
+  bullet says "on a glvalue"; catalogue `constexpr-dynamic-cast-pointer-static-object`), or an object reached through a
+  pointer value or a reference usable in constant expressions, which /9 does not name: read as constexpr-unknown too
+  (candidate Core issue; MODEL.md 9.2). Not in the reference yet, as `unknown`. -/
+  | dynUnknownVia
+  /-- [expr.const.core]/2: "an invocation of a virtual function for an object whose dynamic type is constexpr-unknown": in the
+  machine's constant mode, a virtual call for an object whose lifetime did not begin within the evaluation, not usable in
+  constant expressions, that an id-expression of the evaluation names, or the unspecified object a reference not usable in
+  constant expressions is treated as binding to (/9; S56). -/
+  | virtualUnknown
+  /-- [expr.dynamic.cast]/10: a failed cast to a reference type throws an exception of a type that would match a handler
+  of type `std::bad_cast`: "a construction of an exception object, unless the exception object ... [is] destroyed
+  within the evaluation of E" ([expr.const.core]/2), there being no handler within a constant evaluation of the
+  subset (S50). -/
+  | badCast
+  /-- The same where no definition of `std::bad_cast` is reachable (the implementation's `<typeinfo>` not included
+  before it): "a dynamic_cast ... expression ... that would throw an exception where no definition of the exception
+  type is reachable" ([expr.const.core]/2; S50). -/
+  | badCastUnreachable
+  /-- [expr.typeid]/3: `typeid(*p)` of the null pointer value throws an exception of a type that would match a handler
+  of type `std::bad_typeid`, constructing an exception object the evaluation does not destroy ([expr.const.core]/2); a
+  definition of `std::bad_typeid` is reachable, the `<typeinfo>` [expr.typeid]/8 requires defining it (S50). -/
+  | badTypeid
+  /-- [expr.const.core]/2: "an invocation of an undefined constexpr function": a constexpr function no definition of
+  which ends before the point where the expression is evaluated ([I], MODEL.md 9.2: "undefined" read at that point, in
+  one translation unit, as [dcl.constexpr]/1's example reads it; S51). -/
+  | undefinedConstexpr
+  /-- An invocation of a constexpr function defined before the point (or a virtual call one of whose possible targets is
+  constexpr, [I]): its constant evaluation, which [dcl.constexpr]/4 makes that of an invocation of an equivalent
+  non-constexpr function, is not in the reference yet (S51). As `unknown`, never ill-formed. -/
+  | constexprCall
+  /-- [expr.const.core]/2: "a control flow that passes through a declaration of a block variable with static or thread
+  storage duration, unless that variable is usable in constant expressions" (S52, met by the machine's constant mode in
+  a body it evaluates). -/
+  | staticVar
+  /-- [expr.const.core]/2: "an expression that would exceed the implementation-defined limits (see [implimits])": the
+  quantity of [implimits] the evaluation would exceed, a policy entry (`Policy.constexprDepth`, `constexprSteps`; S52). -/
+  | limit : String → NotConstant
+  /-- [expr.const.core]/2: "an operation that would have undefined or erroneous behavior as specified in [intro] through
+  [cpp]", as the machine's constant mode meets it in a body it evaluates, with the machine's message (its rule) (S52). -/
+  | operation : String → NotConstant
+  /-- What the machine's constant mode does not evaluate yet, by the case and the slice of CLAUDE.md "Next" that lifts it
+  (S52). As `unknown`, never ill-formed. -/
+  | notYet : String → NotConstant
+  /-- [expr.const.core]/2: "an equality operator comparing pointers to potentially non-unique objects, if the pointer
+  values of the two operands are associated with different evaluations ([basic.compound]/4) and ... they can both point to
+  the same offset within the same potentially non-unique object": two string literal objects of the machine's constant
+  mode, each an evaluation of a string-literal ([lex.string]/9, [intro.object]/9; S53). -/
+  | nonUnique
+  /-- [expr.const.init]/2, /3: the result of the constant mode points to or past an object with automatic storage
+  duration created within the evaluation, a variable or a parameter of a function it invoked (or a temporary a reference
+  of such a function extends), which is not constexpr-referenceable from any point where the result is used: the
+  function parameter scope of that function, the smallest scope enclosing its variable that is not a block scope, does
+  not enclose the point (the function is undefined in its own body, [expr.const.core]/2; S53). Its storage duration has
+  ended, so the pointer value is not valid in the context of a later evaluation ([basic.compound]/6). -/
+  | localResult
+  /-- [expr.const.const]/4: "A core constant expression is a constant expression unless it is a prvalue whose result object
+  has a constituent value that ... is indeterminate or erroneous": the result object of a class prvalue the machine's
+  constant mode evaluates (S55) has a scalar no initialization reached, other than an inactive union member's
+  ([intro.object]/12, [basic.indet]/1). -/
+  | erroneousResult
+  | unknown
+  deriving DecidableEq, Repr
+
+end Elab
+
 structure Program where
   /-- The definitions of the functions the machine runs. -/
   funs : List TFun
@@ -607,6 +894,20 @@ structure Program where
   user-provided constexpr destructor (`Env.constDestruction`, S55): destroyed at termination after every other object with
   static storage duration, in the reverse order of their deemed construction ([basic.start.term]/3). -/
   constDestruction : List Obj := []
+  /-- S58 (MODEL.md 9.2's S58 [D]): the machine's constant mode's inputs at the end of translation, for
+  [basic.start.term]/3's evaluation at termination of [expr.const.defns]/3's hypothetical destruction of an object with
+  static storage duration not usable in constant expressions (`ConstQuery.ofProgram`): what constant evaluation knows of
+  the program's objects then (`Env.consts`: their values and types, the classes whose destruction invokes user-provided
+  destructors, the implementation's `type_info` and `bad_cast` facts); for each function of `functions`, by its index,
+  what an invocation of it meets ([expr.const.core]/2: `Env.constCallWhy`, not virtual and virtual); the potentially-constant
+  variables with whether each may be constant-initialized (`Env.potential`, which `Env.notUsable` reads); and the policy's
+  limits ([implimits]). Semantic analysis writes them in `Elab.finish` (`Env.termTables`); the snapshots of the constant
+  mode at points of analysis leave them empty, their queries carrying the point's (`Env.constQuery`). -/
+  consts : Elab.Consts := {}
+  callWhys : List (Elab.NotConstant × Elab.NotConstant) := []
+  potential : List (VarId × Bool) := []
+  constexprDepth : Nat := 512
+  constexprSteps : Nat := 1048576
 
 /-- The operands of a typed expression. -/
 def _root_.Cxx.TExpr.kids : TExpr → List TExpr
@@ -649,8 +950,6 @@ namespace Elab
 
 abbrev Err := String
 
-/-- Type identity is decidable, as the lawful `Ty.beq` decides it (`Ty.beq_iff`). -/
-instance : DecidableEq Ty := instDecidableEqOfLawfulBEq
 
 structure VarInfo where
   /-- The variable the name denotes (MODEL.md 3), for a variable; for a member of an anonymous union
@@ -1154,155 +1453,6 @@ inductive LocalWhat where
   | var (ev : Nat)
   deriving DecidableEq, Repr
 
-/-- The object a pointer scalar of a temporary created within a constant evaluation points into, to or past (S49): a
-root (`CRoot`) that is not such a temporary: a variable or a temporary a reference extends, a string literal object, a
-`type_info` object. -/
-inductive CBase where
-  | obj : Obj → Bool → CBase
-  | str : Basic → List Nat → Option Nat → CBase
-  | typeInfo : Ty → CBase
-  deriving DecidableEq, Repr
-
-/-- The value of a scalar of a temporary created within a constant evaluation (`CRoot.temp`, S48): an integer, `bool`,
-enumeration or floating-point value (`CVal.int`), a pointer to data member value (`CVal.memPtr`), or (S49) a pointer
-value whose object is not such a temporary (`CVal.ptr`: `none` the null pointer value, else the root, the path, the
-element, the number of elements and `single` of `CPtr.elem`). A temporary with a pointer into another such temporary is
-not represented (MODEL.md 9.2 [I]; its constant evaluation is not in the reference yet, `NotConstant.tempPtr`). -/
-inductive CScalar where
-  | int : Int → CScalar
-  | memPtr : Option MemPtrV → CScalar
-  | ptr : Option (CBase × List Nat × Nat × Nat × Bool) → CScalar
-  deriving DecidableEq, Repr
-
-/-- The object an address constant designates, points into or points past (MODEL.md 9.2): a variable or a
-temporary a reference extends (`Obj`), with static storage duration if the flag says so; a string literal object,
-by its element type and code units with the terminating null ([lex.string]/9: an array of them) and (S54) the evaluation
-of the string-literal it is the object of ([basic.compound]/4: a pointer value is associated with it): `some k`, one
-`Env.storeConst` recorded (`Env.nextStr`), so `q = p` is `p`'s; `none`, an evaluation within the constant evaluation
-under way, another than any other (MODEL.md 9.2 [D]); or the `type_info` object of a type ([expr.typeid]/1). -/
-inductive CRoot where
-  | obj : Obj → Bool → CRoot
-  | str : Basic → List Nat → Option Nat → CRoot
-  | typeInfo : Ty → CRoot
-  /-- A temporary object of class type created within the evaluation, by the temporary materialization conversion of
-  a class prvalue that no reference extends (`TExpr.temp`; [conv.rval], [class.temporary]/1): its type and the values
-  of its scalars by their paths, the last write first, as `Consts.vals` keeps a constant object's (S48). Its lifetime
-  began within the evaluation ([expr.const.core]/2) and ends at the end of the full-expression ([class.temporary]/4).
-  Each is an object of its own ([intro.object]/9), whatever its values: `cmpPtr` never takes two of them for one
-  (MODEL.md 9.2 [I]). -/
-  | temp : Ty → List (List Nat × CScalar) → CRoot
-  deriving DecidableEq, Repr
-
-/-- Whether the root's object has static storage duration: a string literal object ([lex.string]/9) and a
-`type_info` object ([expr.typeid]/1) do; a temporary created within the evaluation does not count as having it
-(its storage duration is not specified, [basic.stc.general]/2, CWG1634; MODEL.md 9.2 [I]): no pointer to it is
-constexpr-representable at namespace scope, and no value pointing to it is kept. -/
-def CRoot.static : CRoot → Bool
-  | .obj _ g => g
-  | .temp .. => false
-  | _ => true
-
-/-- The root of a pointer scalar's object (S49). -/
-def CBase.root : CBase → CRoot
-  | .obj o g => .obj o g
-  | .str b us k => .str b us k
-  | .typeInfo ty => .typeInfo ty
-
-/-- The root as a pointer scalar's, if it is not a temporary created within the evaluation (S49). -/
-def CRoot.base? : CRoot → Option CBase
-  | .obj o g => some (.obj o g)
-  | .str b us k => some (.str b us k)
-  | .typeInfo ty => some (.typeInfo ty)
-  | .temp .. => none
-
-/-- Whether the root is a temporary created within the evaluation (S48). -/
-def CRoot.isTemp : CRoot → Bool
-  | .temp .. => true
-  | _ => false
-
-/-- A string literal object of an evaluation of a string-literal within the constant evaluation under way (S54: no
-identity recorded yet), another than any other such root, whatever its units. -/
-def CRoot.isFreshStr : CRoot → Bool
-  | .str _ _ none => true
-  | _ => false
-
-/-- An object constant evaluation designates (a glvalue's result, [basic.lval]/1): the object of `root`, or its
-subobject at `path`, outermost step first (the indices of array elements, and of subobjects among a class's
-subobjects, base class subobjects first, as `Layouts` counts them). -/
-structure CLoc where
-  root : CRoot
-  path : List Nat := []
-  deriving DecidableEq, Repr
-
-/-- A pointer value of constant evaluation ([basic.compound]/3): the null pointer value, or `elem a i n single`, a
-pointer to the (possibly-hypothetical) element `i` of the array object at `a`, which has `n` elements, `i = n` being
-the pointer past its last element; an object that is not an array element counts as the only element of a
-single-element array (`single`: `a` is the object itself, `n = 1`; [expr.add]/4, its footnote). -/
-inductive CPtr where
-  | null : CPtr
-  | elem : CLoc → Nat → Nat → Bool → CPtr
-  deriving DecidableEq, Repr
-
-/-- The value of a scalar of a constant object (MODEL.md 9.2): an integer, `bool` or enumeration value, or a
-floating-point value by its encoding (`int`, as `constEval` gives them); a pointer value; a pointer to data
-member value (`none` the null member pointer value, [conv.mem]/1). A reference is kept as the pointer to the
-object it refers to, as the machine keeps it. -/
-inductive CVal where
-  | int : Int → CVal
-  | ptr : CPtr → CVal
-  | memPtr : Option MemPtrV → CVal
-  deriving DecidableEq, Repr
-
-/-- A temporary's scalar as a constant value. -/
-def CScalar.val : CScalar → CVal
-  | .int v => .int v
-  | .memPtr p => .memPtr p
-  | .ptr none => .ptr .null
-  | .ptr (some (b, path, i, n, single)) => .ptr (.elem { root := b.root, path := path } i n single)
-
-/-- A constant value as a temporary's scalar: none for a pointer into a temporary created within the evaluation
-(`CScalar`; S49, before none for every pointer). -/
-def CVal.scalar? : CVal → Option CScalar
-  | .int v => some (.int v)
-  | .memPtr p => some (.memPtr p)
-  | .ptr .null => some (.ptr none)
-  | .ptr (.elem a i n single) => a.root.base?.map fun b => .ptr (some (b, a.path, i, n, single))
-
-/-- What constant evaluation knows of the program's objects (MODEL.md 9.2). `vals`: the objects usable in constant
-expressions whose values it represents ([expr.const.init]/8: variables and the temporaries their references
-extend), each with its type and the values of its scalars by their paths, the last write first (`constCell`; the
-scalars no write reaches are zero). `types`: the types of the variables and temporaries declared so far, which
-pointer arithmetic, comparisons and pointers to members need of the objects they point into; an object not in
-either is one whose address constant evaluation does not form. -/
-structure Consts where
-  vals : List (Obj × Ty × List (List Nat × CVal)) := []
-  types : List (Obj × Ty) := []
-  /-- The temporaries a reference extends that are not potentially usable in constant expressions
-  ([expr.const.init]/8: not of a const-qualified type; S43, before reads of their values were constant, a bug of
-  S41). -/
-  unusable : List Obj := []
-  /-- The classes whose destruction invokes a function that is not constexpr: a user-provided destructor not declared
-  `constexpr` ([class.dtor]/9: "A defaulted destructor is a constexpr destructor"; S51: a user-provided one is constexpr
-  only if declared so), or the destructor of a base class or a non-variant member of such a class ([class.dtor]/13), so
-  a temporary of one created within an evaluation, destroyed as the last step of its full-expression
-  ([class.temporary]/4), makes the evaluation invoke a non-constexpr function ([expr.const.core]/2; S48). -/
-  userDtors : List ClassId := []
-  /-- The other classes whose destruction invokes a user-provided destructor, each declared `constexpr`: those
-  destructors, whose constant evaluation is not in the reference yet ([expr.const.core]/2, `Env.callWhy`; S51). -/
-  cxDtors : List (ClassId × List Lookup.FunId) := []
-  /-- The tables of the polymorphic classes complete so far, each written at its class's closing brace by
-  `Env.dynClassOf`, the function `Elab.finish` writes `Program.dynClasses` with: what the run-time check of
-  `dynamic_cast` reads ([expr.dynamic.cast]/9, `DynCast.cast`), for its constant evaluation (S50). -/
-  dyn : List DynCast.DynClass := []
-  /-- The implementation's `std::type_info::operator==` ([type.info]: constexpr, "true if the two values describe the
-  same type"), once its class is complete (S50). -/
-  typeInfoEq : Option Lookup.FunId := none
-  /-- The implementation's `std::type_info` once it is complete (S56): the class of the `type_info` objects the machine's
-  constant mode makes for `typeid` (`Eval.constTypeInfo`). -/
-  typeInfoCls : Option ClassId := none
-  /-- Whether the implementation's `std::bad_cast` is defined so far: a definition of the exception type a failed
-  `dynamic_cast` to a reference type throws is reachable ([expr.const.core]/2, [expr.dynamic.cast]/10; S50). -/
-  badCast : Bool := false
 
 /-- The type of a root's object, if constant evaluation knows it (`Consts`): a string literal object is an array of
 its code units ([lex.string]/9). -/
@@ -1357,132 +1507,6 @@ def zeroMark (L : Layouts) (ty : Ty) (p : List Nat) : List (List Nat × CVal) :=
     | none => []
   | _ => []
 
-/-- Why the initialization of a constexpr variable that the subset's constant evaluation does not find constant
-is not a constant expression ([dcl.constexpr]/6, [expr.const.init]/4): a rule of [expr.const.core]/2 the
-evaluation meets, the representability of [expr.const.init]/3, or `unknown` where the subset cannot decide
-(MODEL.md 9.2), which is not in the reference yet, never ill-formed. -/
-inductive NotConstant where
-  /-- [expr.const.core]/2: "an invocation of a non-constexpr function": one the program declares without `constexpr`
-  (before S51, every function the program declares), a user-provided constructor, assignment operator or destructor
-  among them. -/
-  | call
-  /-- "an lvalue-to-rvalue conversion unless it is applied to ... a non-volatile glvalue that refers to an
-  object that is usable in constant expressions": a variable that is not ([expr.const.init]/7). -/
-  | read
-  /-- "a construction of an exception object, unless the exception object ... [is] destroyed within the
-  evaluation of E", and "a throw-expression with no operand, unless there is a currently handled exception
-  whose exception object was constructed within the evaluation of E". -/
-  | exception
-  /-- "a modification of an object ... unless it is applied to a non-volatile lvalue of literal type that
-  refers to a non-volatile object whose lifetime began within the evaluation of E". -/
-  | modification
-  /-- "an operation that would have undefined or erroneous behavior", and an arithmetic expression whose
-  operands are finite and whose result is not. -/
-  | undefined
-  /-- [expr.const.init]/4, /3: a variable with static storage duration is constexpr-representable at the
-  nearest point of namespace scope after it, where an object with automatic storage duration is not
-  constexpr-referenceable (/2). -/
-  | automatic
-  /-- "an lvalue-to-rvalue conversion that is applied to a glvalue that refers to a non-active member of a union
-  or a subobject thereof". -/
-  | inactive
-  /-- "a three-way comparison, relational, or equality operator where the result is unspecified" ([expr.eq]/4.1,
-  /5, [expr.rel]/5). -/
-  | unspecified
-  /-- [expr.const.core]/9: a reference that is not usable in constant expressions is treated as binding to an
-  unspecified object; reading it, or a comparison or a result that depends on its address, is not constant
-  ([expr.const.const]/5's note: a glvalue core constant expression that refers to or points to an unspecified
-  object is not a constant expression). -/
-  | unknownRef
-  /-- The lvalue-to-rvalue conversion of a glvalue referring to a temporary a reference extends that is not
-  potentially usable in constant expressions: not of a const-qualified type ([expr.const.init]/8, S43). -/
-  | readTemp
-  /-- "an operation that would have undefined ... behavior": a pointer converted to a pointer to a base class that does
-  not point to an object of the derived class, a pointer past the end of an object among them ([conv.ptr]/3 defines
-  the result for a pointer to an object only, [defns.undefined]; S46). -/
-  | upcast
-  /-- The same for a static_cast of a pointer or an lvalue of a base class to a pointer or reference to a derived class
-  that does not point to or designate a base class subobject of an object of the derived class ([expr.static.cast]/10,
-  /2; S46). -/
-  | downcast
-  /-- [I] (S48) The result of a constant initializer, a pointer, points into a temporary object created within the
-  evaluation, whose lifetime ended at the end of the full-expression ([class.temporary]/4): whether that pointer value
-  is invalid ([basic.compound]/3, [expr.const.const]/4) or points to an object that is not constexpr-referenceable
-  ([expr.const.init]/2, /3) depends on the temporary's storage duration, which the draft does not specify
-  ([basic.stc.general]/2; CWG1634). Not in the reference yet, as `unknown`. -/
-  | tempResult
-  /-- [I] (S49) A temporary object created within the evaluation holds a pointer into another such temporary, which
-  constant evaluation does not represent (`CScalar`): not in the reference yet, as `unknown`. -/
-  | tempPtr
-  /-- [expr.const.core]/2: "a dynamic_cast or typeid expression on a glvalue that refers to an object whose dynamic type
-  is constexpr-unknown": the glvalue is designated by an id-expression naming a variable not usable in constant
-  expressions (with member, base class and constant subscript steps, `constPathVar`), whose dynamic type /9 makes
-  constexpr-unknown (S50; /9's example accepts `typeid(dc)`, catalogue `typeid-constexpr-unknown-variable`). -/
-  | dynUnknown
-  /-- [I] (S50) A `dynamic_cast` or polymorphic `typeid` whose result depends on the dynamic type of an object not usable
-  in constant expressions that the operand does not designate by such an id-expression: a pointer operand (`&d`, /2's
-  bullet says "on a glvalue"; catalogue `constexpr-dynamic-cast-pointer-static-object`), or an object reached through a
-  pointer value or a reference usable in constant expressions, which /9 does not name: read as constexpr-unknown too
-  (candidate Core issue; MODEL.md 9.2). Not in the reference yet, as `unknown`. -/
-  | dynUnknownVia
-  /-- [expr.const.core]/2: "an invocation of a virtual function for an object whose dynamic type is constexpr-unknown": in the
-  machine's constant mode, a virtual call for an object whose lifetime did not begin within the evaluation, not usable in
-  constant expressions, that an id-expression of the evaluation names, or the unspecified object a reference not usable in
-  constant expressions is treated as binding to (/9; S56). -/
-  | virtualUnknown
-  /-- [expr.dynamic.cast]/10: a failed cast to a reference type throws an exception of a type that would match a handler
-  of type `std::bad_cast`: "a construction of an exception object, unless the exception object ... [is] destroyed
-  within the evaluation of E" ([expr.const.core]/2), there being no handler within a constant evaluation of the
-  subset (S50). -/
-  | badCast
-  /-- The same where no definition of `std::bad_cast` is reachable (the implementation's `<typeinfo>` not included
-  before it): "a dynamic_cast ... expression ... that would throw an exception where no definition of the exception
-  type is reachable" ([expr.const.core]/2; S50). -/
-  | badCastUnreachable
-  /-- [expr.typeid]/3: `typeid(*p)` of the null pointer value throws an exception of a type that would match a handler
-  of type `std::bad_typeid`, constructing an exception object the evaluation does not destroy ([expr.const.core]/2); a
-  definition of `std::bad_typeid` is reachable, the `<typeinfo>` [expr.typeid]/8 requires defining it (S50). -/
-  | badTypeid
-  /-- [expr.const.core]/2: "an invocation of an undefined constexpr function": a constexpr function no definition of
-  which ends before the point where the expression is evaluated ([I], MODEL.md 9.2: "undefined" read at that point, in
-  one translation unit, as [dcl.constexpr]/1's example reads it; S51). -/
-  | undefinedConstexpr
-  /-- An invocation of a constexpr function defined before the point (or a virtual call one of whose possible targets is
-  constexpr, [I]): its constant evaluation, which [dcl.constexpr]/4 makes that of an invocation of an equivalent
-  non-constexpr function, is not in the reference yet (S51). As `unknown`, never ill-formed. -/
-  | constexprCall
-  /-- [expr.const.core]/2: "a control flow that passes through a declaration of a block variable with static or thread
-  storage duration, unless that variable is usable in constant expressions" (S52, met by the machine's constant mode in
-  a body it evaluates). -/
-  | staticVar
-  /-- [expr.const.core]/2: "an expression that would exceed the implementation-defined limits (see [implimits])": the
-  quantity of [implimits] the evaluation would exceed, a policy entry (`Policy.constexprDepth`, `constexprSteps`; S52). -/
-  | limit : String → NotConstant
-  /-- [expr.const.core]/2: "an operation that would have undefined or erroneous behavior as specified in [intro] through
-  [cpp]", as the machine's constant mode meets it in a body it evaluates, with the machine's message (its rule) (S52). -/
-  | operation : String → NotConstant
-  /-- What the machine's constant mode does not evaluate yet, by the case and the slice of CLAUDE.md "Next" that lifts it
-  (S52). As `unknown`, never ill-formed. -/
-  | notYet : String → NotConstant
-  /-- [expr.const.core]/2: "an equality operator comparing pointers to potentially non-unique objects, if the pointer
-  values of the two operands are associated with different evaluations ([basic.compound]/4) and ... they can both point to
-  the same offset within the same potentially non-unique object": two string literal objects of the machine's constant
-  mode, each an evaluation of a string-literal ([lex.string]/9, [intro.object]/9; S53). -/
-  | nonUnique
-  /-- [expr.const.init]/2, /3: the result of the constant mode points to or past an object with automatic storage
-  duration created within the evaluation, a variable or a parameter of a function it invoked (or a temporary a reference
-  of such a function extends), which is not constexpr-referenceable from any point where the result is used: the
-  function parameter scope of that function, the smallest scope enclosing its variable that is not a block scope, does
-  not enclose the point (the function is undefined in its own body, [expr.const.core]/2; S53). Its storage duration has
-  ended, so the pointer value is not valid in the context of a later evaluation ([basic.compound]/6). -/
-  | localResult
-  /-- [expr.const.const]/4: "A core constant expression is a constant expression unless it is a prvalue whose result object
-  has a constituent value that ... is indeterminate or erroneous": the result object of a class prvalue the machine's
-  constant mode evaluates (S55) has a scalar no initialization reached, other than an inactive union member's
-  ([intro.object]/12, [basic.indet]/1). -/
-  | erroneousResult
-  | unknown
-  deriving DecidableEq, Repr
 
 /-- What the constant mode of the abstract machine needs to evaluate an expression at a point of semantic analysis
 (S52, DESIGN.md component 7, MODEL.md 9.2): the program's snapshot there (the definitions that have ended,
@@ -5415,6 +5439,31 @@ def Env.constCallWhy (env : Env) (f : Lookup.FunId) (virt : Bool) : NotConstant 
 def Env.constQuery (env : Env) : ConstQuery :=
   { target := env.target, prog := env.snapshot, consts := env.consts, callWhy := env.constCallWhy,
     notUsable := env.notUsable, depth := env.policy.constexprDepth, steps := env.policy.constexprSteps }
+
+/-- S58 (MODEL.md 9.2's S58 [D]): the program with the machine's constant mode's inputs at the end of translation
+(`Program.consts`, `callWhys`, `potential`, the limits), which `Elab.finish` writes, so that the machine can evaluate
+[expr.const.defns]/3's hypothetical destruction at termination without semantic analysis (`ConstQuery.ofProgram`): what an
+invocation of each function of the table of functions meets, by its index, not virtual and virtual (`Env.constCallWhy`). -/
+def Env.termTables (env : Env) (prog : Program) : Program :=
+  { prog with consts := env.consts,
+              callWhys := (List.range env.fns.size).map fun i => (env.constCallWhy ⟨i⟩ false, env.constCallWhy ⟨i⟩ true),
+              potential := env.potential,
+              constexprDepth := env.policy.constexprDepth, constexprSteps := env.policy.constexprSteps }
+
+/-- S58: the query of the machine's constant mode at termination ([basic.start.term]/3), answered from the program's tables
+(`Env.termTables`): the program as it is executed (its open orders and the points of destruction of its parameters the
+policy's, as the destruction it predicts runs; MODEL.md 9.2's S58 [D]), what constant evaluation knows at the end of
+translation, `Env.constCallWhy` by the table (`unknown` for an index outside it, which names no function), and
+`Env.notUsable` by `potential`. -/
+def ConstQuery.ofProgram (t : Target) (prog : Program) : ConstQuery :=
+  { target := t, prog := prog, consts := prog.consts,
+    callWhy := fun f virt => match prog.callWhys[f.val]? with
+      | some (a, b) => if virt then b else a
+      | none => .unknown,
+    notUsable := fun id => match prog.potential.lookup id with
+      | some ok => !ok
+      | none => true,
+    depth := prog.constexprDepth, steps := prog.constexprSteps }
 
 /-- The machine's constant mode on `e` at the point (S52, DESIGN.md component 7): the evaluation of a core constant
 expression that invokes a defined constexpr function ([dcl.constexpr]/4: the result of an equivalent non-constexpr
@@ -11191,13 +11240,16 @@ def finish (env : Env) (prog : Program) : Except Err Program := do
         let nontrivialCtors := env.nontrivialCtors
         -- S45: fresh IDs for the temporaries parameters and exception objects own
         let (funs, globals) := numberExtends env.nextTemp funs globals
-        pure { prog with funs := funs, layouts := env.layouts, dtors := dtors, functions := env.fns, main := main,
+        -- S58: the constant mode's inputs at the end of translation, for [basic.start.term]/3 (`Env.termTables`)
+        let done : Program :=
+             { prog with funs := funs, layouts := env.layouts, dtors := dtors, functions := env.fns, main := main,
                          vars := env.vars, vtables := vtables, dynClasses := dynClasses, globals := globals,
                          nontrivialCtors := nontrivialCtors, excClasses := excClasses, nothrowFns := env.nothrowFns,
                          badCast := badCast, badTypeid := badTypeid, typeInfos := typeInfos,
                          constDestruction := env.constDestruction,
                          -- [expr.typeid]/1: a `type_info` object is an lvalue of type `const std::type_info`
                          constObjs := env.constObjs ++ typeInfos.zipIdx.map fun (_, i) => Obj.typeInfo i }
+        pure (env.termTables done)
 
 end Elab
 end Cxx

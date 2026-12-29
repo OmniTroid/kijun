@@ -9988,6 +9988,42 @@ struct Sema {
     }
     bool paramAtEnd(TypeId ty) const override { return s.paramAtEnd(ty); }
   };
+  // Env.termTables in Elab.lean (S58, MODEL.md 9.2's S58 [D]): the machine's constant mode's inputs at the end of
+  // translation, written into the program for [basic.start.term]/3's evaluation at termination (ProgQuery in machine.cpp),
+  // as the query of the end (Query) answers them: callWhy for each function, notUsable for each variable, outside for each
+  // object constant evaluation knows (those of `consts` and `objTypes`, each once), the type_info and bad_cast facts and
+  // the policy's limits.
+  void termTables() {
+    Query q(*this);
+    for (u32 i = 0; i < prog.functions.size(); i++) prog.endCallWhy.push(q.callWhy(lookup::FunId{i}));
+    for (u32 i = 0; i < prog.vars.size(); i++) prog.endNotUsable.push(q.notUsable(lookup::VarId{i}) ? 1 : 0);
+    auto add = [&](const Obj& o) {
+      for (u32 i = 0; i < prog.endObjs.n; i++)
+        if (sameObj(prog.endObjs[i].obj, o)) return;
+      TypeId ty = 0;
+      bool usable = false, ok = true;
+      const char* why = nullptr;
+      Vec<ConstQuery::Scalar> vals;
+      Vec<u32> paths;
+      if (q.outside(o, ty, usable, vals, paths, ok, why)) {
+        Program::EndObj e{o, ty, usable, ok, why, prog.endScalars.n, vals.n};
+        for (u32 i = 0; i < vals.n; i++) {
+          prog.endScalars.push(Program::EndScalar{prog.endPaths.n, vals[i].pathN, vals[i].c});
+          for (u32 j = 0; j < vals[i].pathN; j++) prog.endPaths.push(paths[vals[i].pathFrom + j]);
+        }
+        prog.endObjs.push(e);
+      }
+      free(vals.p);
+      free(paths.p);
+    };
+    for (u32 i = 0; i < consts.n; i++) add(consts[i].obj());
+    for (u32 i = 0; i < objTypes.n; i++) add(objTypes[i].obj);
+    prog.endTypeInfoEq = typeInfoEq;
+    prog.endTypeInfoCls = typeInfoCls;
+    prog.endBadCast = badCastDefined;
+    prog.constexprDepth = policy.constexprDepth;
+    prog.constexprSteps = policy.constexprSteps;
+  }
   // Env.foldValue in Elab.lean (S52's foldStep): the expression `e` of the initialization of an object of type `ty` at
   // path `p`, replaced by the literal of the value the machine's constant mode gives where its constant evaluation
   // invokes a defined constexpr function; false with the first rule an evaluation meets.
@@ -11321,7 +11357,10 @@ struct Sema {
       if (!good) return false;
       prog.badCast = t.e;
     }
-    return typeInfoObjects();
+    if (!typeInfoObjects()) return false;
+    // S58: the constant mode's inputs at the end of translation, for [basic.start.term]/3 (Env.termTables)
+    termTables();
+    return true;
   }
   // Where the subset finds that `e` is not a constant expression ([expr.const]): if it calls a function
   // of the implementation's library, the draft could find that it is one, and its constant evaluation is
