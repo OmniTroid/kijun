@@ -70,6 +70,7 @@ def expr (o : Seq) : Nat → TExpr → TExpr
     | .compound t l r nv => .compound t (go l) (go r) (go nv)
     | .postIncr t l nv => .postIncr t (go l) (go nv)
     | .deref a => .deref (go a)
+    | .refGlv a => .refGlv (go a)
     | .addr a => .addr (go a)
     -- [expr.call]/8: the initializations of the parameters are indeterminately sequenced
     | .call n args s => .call n (args.map go) (fix o s)

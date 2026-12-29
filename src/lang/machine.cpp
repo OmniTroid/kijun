@@ -2272,7 +2272,7 @@ struct Machine {
   bool isLvalue(u32 e) const {
     const TExpr& x = prog.exprs[e];
     switch (x.kind) {
-      case TK::Var: case TK::Deref: case TK::Assign: case TK::Compound: case TK::StrLit: case TK::Temp: case TK::ConstObj:
+      case TK::Var: case TK::Deref: case TK::RefGlv: case TK::Assign: case TK::Compound: case TK::StrLit: case TK::Temp: case TK::ConstObj:
       case TK::Extend: case TK::Member: case TK::MemAccess: case TK::Activate: case TK::Base: case TK::Caught: case TK::TypeInfo:
         return true;
       case TK::Cond: return x.flag;
@@ -2393,6 +2393,11 @@ struct Machine {
         return true;
       }
       case TK::Deref: {
+        Ptr p;
+        return evalPtr(x.a, old, rhs, p) && derefPtr(p, l);
+      }
+      // the glvalue a reference designates (TExpr.refGlv, S54)
+      case TK::RefGlv: {
         Ptr p;
         return evalPtr(x.a, old, rhs, p) && derefPtr(p, l);
       }

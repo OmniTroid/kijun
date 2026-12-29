@@ -33,12 +33,12 @@ theorem boundTemp_downcast_ptr (d : ClassId) (n : List Nat) (e : TExpr) :
   simp [boundTemp, extendRoots_downcast_ptr]
 
 theorem extendRoots_downcastRef (g : Bool) (env : Env) (sub : ExtendSub) (d : ClassId) (n : List Nat) (e : TExpr) :
-    extendRoots g env sub (.deref (.downcastRef d n (.addr e))) =
-      (extendRoots g env sub e).map fun x => .deref (.downcastRef d n (.addr x)) := by
+    extendRoots g env sub (.refGlv (.downcastRef d n (.addr e))) =
+      (extendRoots g env sub e).map fun x => .refGlv (.downcastRef d n (.addr x)) := by
   simp [extendRoots]
 
 theorem boundTemp_downcastRef (d : ClassId) (n : List Nat) (e : TExpr) :
-    boundTemp (.deref (.downcastRef d n (.addr e))) = boundTemp e := by
+    boundTemp (.refGlv (.downcastRef d n (.addr e))) = boundTemp e := by
   simp only [boundTemp, extendRoots_downcastRef]
   cases extendRoots false {} .keep e <;> rfl
 

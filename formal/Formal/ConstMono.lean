@@ -212,7 +212,8 @@ def constPath (t : Target) (L : Layouts) (consts : Consts) : TExpr → Option CL
   | .comma a b =>
     if (constEval t L consts a).isSome || (constPtr t L consts a).isSome || (constMemPtr t L consts a).isSome ||
       (constPath t L consts a).isSome then constPath t L consts b else none
-  | .deref p => do (← constPtr t L consts p).target
+  -- S54: a reference's glvalue, `.deref` in S45's tree (`TExpr.refGlv`), read as S45 read it
+  | .deref p | .refGlv p => do (← constPtr t L consts p).target
   -- a member subobject or a base class subobject, by its index among the subobjects ([expr.ref]/8)
   | .member _ k a => do
     let l ← constPath t L consts a

@@ -89,7 +89,7 @@ theorem callResult_class (k : Lookup.ClassId) (rc : Bool) (call : TExpr) :
 the referenced type for an lvalue reference, otherwise a prvalue of the return type without const. -/
 theorem callResult_unqualified (ret : Ty) (call : TExpr) :
     callResult ret false call = match ret with
-      | .ref c t => { e := .deref call, ty := t, cat := .lvalue, const := c }
+      | .ref c t => { e := .refGlv call, ty := t, cat := .lvalue, const := c }
       | t => { e := call, ty := t, cat := .prvalue } := by
   cases ret <;> rfl
 

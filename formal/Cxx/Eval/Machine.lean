@@ -1260,7 +1260,7 @@ structure Frame where
 
 /-- Whether a typed expression is an lvalue. -/
 def isLvalue : TExpr → Bool
-  | .var .. | .deref .. | .assign .. | .compound .. | .strLit .. | .temp .. | .constObj .. | .extend .. | .member .. | .memAccess .. | .activate ..
+  | .var .. | .deref .. | .refGlv .. | .assign .. | .compound .. | .strLit .. | .temp .. | .constObj .. | .extend .. | .member .. | .memAccess .. | .activate ..
   | .base .. | .caught | .typeInfo _ => true
   | .cond l .. => l
   | .comma _ b => isLvalue b
@@ -1874,6 +1874,9 @@ def evalL (fuel : Nat) (c : Ctx) (e : TExpr) : M Loc :=
     | .deref p => do
       let v ← evalR fuel c p
       derefPtr (← asPtr v)
+    | .refGlv p => do
+      let v ← evalR fuel c p
+      derefPtr (← asPtr v)
     | .temp ty e => do
       -- [conv.rval]: the prvalue initializes the temporary, its result object
       let a ← alloc ty (noCells (← get).layouts ty)
@@ -2303,7 +2306,7 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
     -- does not assign its virtual base class subobjects (`TFun.vbody`, policy `VBaseAssign.once`)
     | .asBase (e@(.mcall ..)) => invoke fuel c e none false
     | .asBase .. => stop (.internal "the initialization of a base class subobject outside an initialization")
-    | .var .. | .deref .. | .assign .. | .compound .. | .strLit .. | .typeInfo _ | .temp .. | .constObj .. | .extend .. | .member .. | .memAccess .. | .activate ..
+    | .var .. | .deref .. | .refGlv .. | .assign .. | .compound .. | .strLit .. | .typeInfo _ | .temp .. | .constObj .. | .extend .. | .member .. | .memAccess .. | .activate ..
     | .base .. | .caught =>
       stop (.internal "lvalue used as a prvalue")
 

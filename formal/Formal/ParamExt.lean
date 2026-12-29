@@ -45,7 +45,7 @@ def hasRoot : TExpr → Bool
   | .memAccess _ e _ => hasRoot e
   | .comma _ b => hasRoot b
   | .cond true _ a b => hasRoot a || hasRoot b
-  | .deref (.dynCastRef _ _ (.addr e)) | .deref (.downcastRef _ _ (.addr e)) => hasRoot e
+  | .refGlv (.dynCastRef _ _ (.addr e)) | .refGlv (.downcastRef _ _ (.addr e)) => hasRoot e
   | _ => false
 
 theorem extendRoots_isFound (g : Bool) (env : Env) (sub : ExtendSub) (e : TExpr) :
@@ -298,8 +298,8 @@ def unmark : TExpr → TExpr
   | .memAccess y e m => .memAccess y (unmark e) m
   | .comma a b => .comma a (unmark b)
   | .cond c x a b => .cond c x (unmark a) (unmark b)
-  | .deref (.dynCastRef d c (.addr e)) => .deref (.dynCastRef d c (.addr (unmark e)))
-  | .deref (.downcastRef d n (.addr e)) => .deref (.downcastRef d n (.addr (unmark e)))
+  | .refGlv (.dynCastRef d c (.addr e)) => .refGlv (.dynCastRef d c (.addr (unmark e)))
+  | .refGlv (.downcastRef d n (.addr e)) => .refGlv (.downcastRef d n (.addr (unmark e)))
   | .addr e => .addr (unmark e)
   | .build t inits => .build t (unmarkInits inits)
   | e => e

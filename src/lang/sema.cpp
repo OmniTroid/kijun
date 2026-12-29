@@ -1815,7 +1815,7 @@ struct Sema {
     }
     u32 call = un(TK::OpCall, e);
     prog.exprs[call].flag = sel.rw.reversed;
-    out = callResult(types, m.ret, m.retConst, call, types[m.ret].kind == TyKind::Ref ? un(TK::Deref, call) : NONE);
+    out = callResult(types, m.ret, m.retConst, call, types[m.ret].kind == TyKind::Ref ? un(TK::RefGlv, call) : NONE);
     // /10: != by a rewritten candidate is !(x == y) or !(y == x)
     if (ne && sel.rw.rewritten) out = prInt(Basic::Bool, un(TK::LogNot, rvalue(out).e));
     return done(true);
@@ -2315,7 +2315,7 @@ struct Sema {
     prog.exprs[v].obj = Obj::ofVar(si.id);
     prog.exprs[v].flag = true;
     if (types[si.ty].kind == TyKind::Ref)
-      return R{un(TK::Deref, typed(un(TK::Load, v), types.ptr(types[si.ty].c, types[si.ty].inner))), types[si.ty].inner,
+      return R{un(TK::RefGlv, typed(un(TK::Load, v), types.ptr(types[si.ty].c, types[si.ty].inner))), types[si.ty].inner,
                true, types[si.ty].c, false};
     return R{v, si.ty, true, si.c, false};
   }
@@ -3409,14 +3409,14 @@ struct Sema {
       u32 p, temp;
       if (!bindRef(to, r, RefUse::Argument, p, temp, true)) return false;
       // the operand's glvalue converted (its bases), not `*&` of it ([class.temporary]/6, extendRoots)
-      out = R{prog.exprs[p].kind == TK::Addr ? prog.exprs[p].a : un(TK::Deref, p), tt, true, tc, false};
+      out = R{prog.exprs[p].kind == TK::Addr ? prog.exprs[p].a : un(TK::RefGlv, p), tt, true, tc, false};
       return true;
     }
     if (!polymorphic(d)) return err("the operand of a dynamic_cast is not a glvalue of a polymorphic class type ([expr.dynamic.cast]/5)");
     u32 e = un(TK::DynCastRef, un(TK::Addr, r.e));
     prog.exprs[e].cls = d;
     prog.exprs[e].vcls = types[tt].cls;
-    out = R{un(TK::Deref, e), tt, true, tc, false};
+    out = R{un(TK::RefGlv, e), tt, true, tc, false};
     return true;
   }
   // Standard conversion of an expression to a type, as in copy-initialization
@@ -3543,7 +3543,7 @@ struct Sema {
       return true;
     }
     if (vs.n == 0) return members(ci, path, out);
-    out.push(at(path, typed(un(TK::Load, un(TK::Deref, vs[0])), types.classT(ci.id))));
+    out.push(at(path, typed(un(TK::Load, un(TK::RefGlv, vs[0])), types.classT(ci.id))));
     return true;
   }
   // A prvalue from initializations of a whole object.
@@ -3854,7 +3854,7 @@ struct Sema {
       // trivial ([class.copy.assign]/9): the machine copies the cells of the argument, those of the
       // subobject of the operator's class; it may begin the lifetime of union members
       // ([class.union.general]/5)
-      u32 ld = typed(un(TK::Load, un(TK::Deref, v)), ct);
+      u32 ld = typed(un(TK::Load, un(TK::RefGlv, v)), ct);
       out = R{typed(bin(TK::Assign, activateL(oe), ld), ct), ct, true, false, false};
       return true;
     }
@@ -3865,7 +3865,7 @@ struct Sema {
     prog.exprs[e].argsFrom = prog.args.n;
     prog.exprs[e].argsN = 1;
     prog.args.push(v);
-    out = callResult(types, a.ret, a.retConst, e, types[a.ret].kind == TyKind::Ref ? un(TK::Deref, e) : NONE);
+    out = callResult(types, a.ret, a.retConst, e, types[a.ret].kind == TyKind::Ref ? un(TK::RefGlv, e) : NONE);
     return true;
   }
 
@@ -3970,12 +3970,16 @@ struct Sema {
             return r;
           });
         }
+        return Ext::None;
+      }
+      case TK::RefGlv: {
+        const TExpr ix = prog.exprs[x.a];
         if ((ix.kind == TK::DynCastRef || ix.kind == TK::DowncastRef) && prog.exprs[ix.a].kind == TK::Addr) {
           const TExpr ad = prog.exprs[ix.a];
           return inner(ad.a, [&](u32 a) {
             u32 d = mk(TK::Addr); prog.exprs[d] = ad; prog.exprs[d].a = a;
             u32 i = mk(ix.kind); prog.exprs[i] = ix; prog.exprs[i].a = d;
-            u32 r = mk(TK::Deref); prog.exprs[r] = x; prog.exprs[r].a = i;
+            u32 r = mk(TK::RefGlv); prog.exprs[r] = x; prog.exprs[r].a = i;
             return r;
           });
         }
@@ -4576,7 +4580,7 @@ struct Sema {
       TypeId to = types[ty].inner;
       bool rc = types[ty].c;
       u32 ld = typed(un(TK::Load, e), types.ptr(rc, to));
-      out = R{un(TK::Deref, ld), to, true, rc, false};
+      out = R{un(TK::RefGlv, ld), to, true, rc, false};
       return true;
     }
     // the qualification is the union of the object's and the member's
@@ -4696,7 +4700,7 @@ struct Sema {
       if (isAbstract(methodParams[m.paramsFrom + i])) return done(named("'", "' is called with a parameter of abstract class type"));
     if (!prvalueOk(m.ret)) return done(false);
     auto result = [&](u32 call) {
-      out = callResult(types, m.ret, m.retConst, call, types[m.ret].kind == TyKind::Ref ? un(TK::Deref, call) : NONE);
+      out = callResult(types, m.ret, m.retConst, call, types[m.ret].kind == TyKind::Ref ? un(TK::RefGlv, call) : NONE);
     };
     auto args = [&]() {
       for (u32 i = 0; i < argsN; i++) {
@@ -4925,7 +4929,7 @@ struct Sema {
           out = R{e, v->ty, true, v->c, false};
           // [expr.type]/1: the expression has the referenced type and designates the referent
           if (types[v->ty].kind == TyKind::Ref)
-            out = R{un(TK::Deref, typed(un(TK::Load, e), types.ptr(types[v->ty].c, types[v->ty].inner))),
+            out = R{un(TK::RefGlv, typed(un(TK::Load, e), types.ptr(types[v->ty].c, types[v->ty].inner))),
                     types[v->ty].inner, true, types[v->ty].c, false};
           return true;
         }
@@ -6398,7 +6402,7 @@ struct Sema {
         return true;
       }
       case TK::Comma: return constDiscarded(x.a) && constPath(x.b, out);
-      case TK::Deref: {
+      case TK::Deref: case TK::RefGlv: {
         CPtr p;
         return constPtr(x.a, p) && ptrTarget(p, out);
       }
@@ -8734,7 +8738,7 @@ struct Sema {
     lookup::VarId pid = declareVar(lookup::VarKey::mkParam(fn, 0));
     u32 var = mk(TK::Var);
     prog.exprs[var].obj = Obj::ofVar(pid);
-    u32 src = un(TK::Deref, typed(un(TK::Load, var), types.ptr(pc, cty)));
+    u32 src = un(TK::RefGlv, typed(un(TK::Load, var), types.ptr(pc, cty)));
     Vec<TInit> inits;
     bool good = true;
     // in the context of the class, which copies its base class subobject
@@ -9243,7 +9247,7 @@ struct Sema {
       return NotConst::Undefined;
     }
     // [expr.unary.op]/1: through the null pointer value, or past the end of an array
-    if (x.kind == TK::Deref) return constPtr(x.a, p) ? NotConst::Undefined : whyNot(x.a, fuel - 1);
+    if (x.kind == TK::Deref || x.kind == TK::RefGlv) return constPtr(x.a, p) ? NotConst::Undefined : whyNot(x.a, fuel - 1);
     if (x.kind == TK::Member || x.kind == TK::Base) return whyNotL(x.a, fuel - 1);
     if (x.kind == TK::MemAccess) {
       CLoc l;
@@ -9536,7 +9540,7 @@ struct Sema {
         if (!basePath(types[t].cls, types[r.ty].cls, n)) return false;
         if (!anyAcc && !baseOk(types[r.ty].cls, types[t].cls)) return err("the base class is inaccessible here");
         u32 e = upcast(types.ptr(false, t), n, un(TK::Addr, r.e), TK::DowncastRef);
-        out = R{un(TK::Deref, e), t, true, c, false};
+        out = R{un(TK::RefGlv, e), t, true, c, false};
         return true;
       }
       // [expr.static.cast]/4: as `T t(E)`, for a reference bound directly to an lvalue of the
@@ -9987,7 +9991,11 @@ struct Sema {
       case TK::Deref: {
         const TExpr& ix = prog.exprs[x.a];
         if (ix.kind == TK::Index && prog.exprs[ix.a].kind == TK::Decay) reachedExtends(prog.exprs[ix.a].a, out, fuel - 1);
-        else if ((ix.kind == TK::DynCastRef || ix.kind == TK::DowncastRef) && prog.exprs[ix.a].kind == TK::Addr)
+        return;
+      }
+      case TK::RefGlv: {
+        const TExpr& ix = prog.exprs[x.a];
+        if ((ix.kind == TK::DynCastRef || ix.kind == TK::DowncastRef) && prog.exprs[ix.a].kind == TK::Addr)
           reachedExtends(prog.exprs[ix.a].a, out, fuel - 1);
         return;
       }
@@ -11047,7 +11055,7 @@ struct Sema {
     lookup::VarId pid = declareVar(lookup::VarKey::mkParam(a.fn, 0));
     u32 var = mk(TK::Var);
     prog.exprs[var].obj = Obj::ofVar(pid);
-    u32 src = un(TK::Deref, typed(un(TK::Load, var), types.ptr(pc, cty)));
+    u32 src = un(TK::RefGlv, typed(un(TK::Load, var), types.ptr(pc, cty)));
     u32 self = un(TK::Deref, mk(TK::ThisPtr));
     access.push(d.id);
     Vec<u32> es;
@@ -11061,7 +11069,7 @@ struct Sema {
       if (!once || !bi || bi->vinitN == 0) return;
       for (u32 i = from; i < xs.n; i++) {
         const TExpr& x = prog.exprs[xs[i]];
-        if (x.kind == TK::Deref && prog.exprs[x.a].kind == TK::MCall) prog.exprs[xs[i]].a = un(TK::AsBase, x.a);
+        if (x.kind == TK::RefGlv && prog.exprs[x.a].kind == TK::MCall) prog.exprs[xs[i]].a = un(TK::AsBase, x.a);
         else xs[i] = un(TK::AsBase, xs[i]);
       }
     };
@@ -12581,7 +12589,7 @@ struct Sema {
     for (u32 i = 0; i < vs.n; i++) prog.args.push(vs[i]);
     free(vs.p);
     // [expr.call]/15: a call is an lvalue if the result type is an lvalue reference
-    out = callResult(types, ret, funs[fi].retConst, e, types[ret].kind == TyKind::Ref ? un(TK::Deref, e) : NONE);
+    out = callResult(types, ret, funs[fi].retConst, e, types[ret].kind == TyKind::Ref ? un(TK::RefGlv, e) : NONE);
     return done(true);
   }
 

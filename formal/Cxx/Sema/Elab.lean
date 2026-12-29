@@ -180,8 +180,16 @@ inductive TExpr where
   | postIncr : Ty → TExpr → TExpr → TExpr
   | old : TExpr
   | rhs : TExpr
-  /-- Indirection: an lvalue for the object a pointer points to. [expr.unary.op]/1 -/
+  /-- Indirection: an lvalue for the object a pointer points to. [expr.unary.op]/1; an indirection of the draft: unary
+  `*`, a subscript ([expr.sub]/1: `*((E1)+(E2))`), `->` ([expr.ref]/1: `(*(E1)).E2`), `*this`, and the operand of
+  `typeid(*p)` (S54). -/
   | deref : TExpr → TExpr
+  /-- The glvalue a reference designates, from the pointer value that stands for the reference (S54): an id-expression or
+  a member naming a reference ([expr.prim.id.unqual]/3, [expr.ref]/7), a call of a function returning an lvalue
+  reference ([expr.call]/15), a reference parameter of an implicitly defined copy function, `dynamic_cast` and
+  `static_cast` to reference types. No indirection: the object it designates can be outside its lifetime ([dcl.ref]/6's
+  note), and the machine checks the object where it is accessed, not here (MODEL.md 9.1). -/
+  | refGlv : TExpr → TExpr
   /-- Address of an lvalue. [expr.unary.op]/3 -/
   | addr : TExpr → TExpr
   /-- A call of the function with this ID (a function that is not a member, or a static member
@@ -590,7 +598,7 @@ structure Program where
 /-- The operands of a typed expression. -/
 def _root_.Cxx.TExpr.kids : TExpr → List TExpr
   | .load _ a | .decay a | .intConv _ a | .ptrToBool a | .floatConv _ _ a | .fneg _ a | .neg _ a
-  | .bitNot _ a | .logNot a | .deref a | .addr a | .enumConv _ _ a | .temp _ a | .constObj a | .extend _ _ _ a
+  | .bitNot _ a | .logNot a | .deref a | .refGlv a | .addr a | .enumConv _ _ a | .temp _ a | .constObj a | .extend _ _ _ a
   | .member _ _ a | .fromVoid _ a | .inThis _ a | .activate _ a | .base _ _ a | .upcast _ _ a | .downcast _ _ a | .downcastRef _ _ a | .asBase a
   | .target a | .memPtrConv _ _ a | .memPtrCast _ _ a | .dynCast _ _ a | .dynCastRef _ _ a | .throwE _ a
   | .typeidDyn _ _ a | .opCall _ a _ => [a]
@@ -1840,7 +1848,7 @@ def prvalueConst (c : Bool) (t : Ty) : Bool :=
 otherwise (the cv-qualification of a prvalue of non-class, non-array type is dropped). -/
 def callResult (ret : Ty) (rc : Bool) (call : TExpr) : R :=
   match ret with
-  | .ref c t => { e := .deref call, ty := t, cat := .lvalue, const := c }
+  | .ref c t => { e := .refGlv call, ty := t, cat := .lvalue, const := c }
   | .classT _ => { e := call, ty := ret, cat := .prvalue, const := rc }
   | t => { e := call, ty := t, cat := .prvalue }
 
@@ -3394,8 +3402,8 @@ def extendRoots (g : Bool) (env : Env) (sub : ExtendSub) : TExpr → Extended
       match extendRoots g env1 sub b with
       | .none => .found env1 (.cond true c a' b) ts1
       | .found env2 b' ts2 => .found env2 (.cond true c a' b') (ts1 ++ ts2)
-  | .deref (.dynCastRef d c (.addr e)) => (extendRoots g env sub e).map fun x => .deref (.dynCastRef d c (.addr x))
-  | .deref (.downcastRef d n (.addr e)) => (extendRoots g env sub e).map fun x => .deref (.downcastRef d n (.addr x))
+  | .refGlv (.dynCastRef d c (.addr e)) => (extendRoots g env sub e).map fun x => .refGlv (.dynCastRef d c (.addr x))
+  | .refGlv (.downcastRef d n (.addr e)) => (extendRoots g env sub e).map fun x => .refGlv (.downcastRef d n (.addr x))
   | _ => .none
 
 /-- Whether a reference bound to the glvalue `e` binds a temporary of [class.temporary]/6's list or a subobject of
@@ -3584,7 +3592,7 @@ def ctorInits (env : Env) (ci : ClassInfo) (c : CtorInfo) (vs : List TExpr) (pat
   else if !c.inlined then pure [(path, .ctor ci.id c.fn vs (if braced then .written else .unset))]
   else match vs with
     | [] => dmiInits.members env 1000 ci path
-    | [v] => pure [(path, .load (.classT ci.id) (.deref v))]
+    | [v] => pure [(path, .load (.classT ci.id) (.refGlv v))]
     | _ => err env "internal: an inline constructor with arguments"
 
 /-- [class.temporary]/6 for an object whose initialization `v` is part of an expression, a by-value parameter
@@ -3656,11 +3664,11 @@ def dynCastRef (env : Env) (tc : Bool) (tt : Ty) (r : R) : Except Err R :=
         else if c == d || (env.baseSteps (.classT d) tt).isSome then do
           let (p, _) ← bindRefWith (convertStd env) env tc tt r .argument
           -- the operand's glvalue converted (its `base`s), not `*&` of it ([class.temporary]/6, `extendRoots`)
-          let e := match p with | .addr x => x | p => .deref p
+          let e := match p with | .addr x => x | p => .refGlv p
           pure { e := e, ty := tt, cat := .lvalue, const := tc }
         else if !env.polymorphic d then
           err env "the operand of a dynamic_cast is not a glvalue of a polymorphic class type ([expr.dynamic.cast]/5)"
-        else pure { e := .deref (.dynCastRef d c (.addr r.e)), ty := tt, cat := .lvalue, const := tc }
+        else pure { e := .refGlv (.dynCastRef d c (.addr r.e)), ty := tt, cat := .lvalue, const := tc }
       | _ => err env "the operand of a dynamic_cast to an lvalue reference type is not an lvalue of a complete class type ([expr.dynamic.cast]/2)"
   | _ => err env "the type of a dynamic_cast is not a pointer or reference to a complete class type or a pointer to cv void ([expr.dynamic.cast]/1)"
 
@@ -3828,7 +3836,7 @@ def selectAssign (env : Env) (ci : ClassInfo) (obj : R) (arg : Arg) : Except Err
       -- trivial ([class.copy.assign]/9): the machine copies the cells of the argument, those of the
       -- subobject of the operator's class; it may begin the lifetime of union members
       -- ([class.union.general]/5)
-      pure (.ok (c, { e := .assign ct (activateL env oe) (.load ct (.deref v)), ty := ct, cat := .lvalue }))
+      pure (.ok (c, { e := .assign ct (activateL env oe) (.load ct (.refGlv v)), ty := ct, cat := .lvalue }))
     else
       let call := TExpr.mcall c.cls a.fn oe [v] true .unset none
       pure (.ok (c, callResult a.ret a.retConst call))
@@ -4129,7 +4137,7 @@ def staticCast (env : Env) (kind : CastKind) (c : Bool) (to : Ty) (r : R) : Exce
       else do
         let n ← env.basePath d b
         if !anyAcc && !env.baseOk b d then err env "the base class is inaccessible here"
-        else pure { e := .deref (.downcastRef d n (.addr r.e)), ty := t, cat := .lvalue, const := c }
+        else pure { e := .refGlv (.downcastRef d n (.addr r.e)), ty := t, cat := .lvalue, const := c }
     | _, _, _ => do
       -- [expr.static.cast]/4: as `T t(E)`, for a reference bound directly to an lvalue of the
       -- type or of a class derived from it
@@ -4726,7 +4734,7 @@ def constPath (t : Target) (L : Layouts) (consts : Consts) : TExpr → Option CL
   | .comma a b =>
     if (constEval t L consts a).isSome || (constPtr t L consts a).isSome || (constMemPtr t L consts a).isSome ||
       (constPath t L consts a).isSome then constPath t L consts b else none
-  | .deref p => do (← constPtr t L consts p).target
+  | .deref p | .refGlv p => do (← constPtr t L consts p).target
   -- a member subobject or a base class subobject, by its index among the subobjects ([expr.ref]/8)
   | .member _ k a => do
     let l ← constPath t L consts a
@@ -4809,7 +4817,7 @@ def reachedExtends (t : Target) (L : Layouts) (consts : Consts) : Nat → TExpr 
     | .extend tmp _ ty v => (tmp, ty, v) :: reachedExtends t L consts fuel v
     | .build _ inits => inits.flatMap fun (_, x) => reachedExtends t L consts fuel x
     | .addr x | .member _ _ x | .base _ _ x | .deref (.index _ _ (.decay x) _) | .memAccess _ x _ | .comma _ x
-    | .deref (.dynCastRef _ _ (.addr x)) | .deref (.downcastRef _ _ (.addr x)) => reachedExtends t L consts fuel x
+    | .refGlv (.dynCastRef _ _ (.addr x)) | .refGlv (.downcastRef _ _ (.addr x)) => reachedExtends t L consts fuel x
     | .cond true c a b =>
       match constEval t L consts c with
       | some x => reachedExtends t L consts fuel (if x != 0 then a else b)
@@ -5118,7 +5126,7 @@ def whyNotL (t : Target) (L : Layouts) (consts : Consts) (notUsable : VarId → 
       if (constEval t L consts i).isNone then whyNot t L consts notUsable callWhy fuel i
       else if (constPtr t L consts (.decay a)).isNone then whyNotL t L consts notUsable callWhy fuel a
       else .undefined
-    | .deref p =>
+    | .deref p | .refGlv p =>
       if (constPtr t L consts p).isNone then whyNot t L consts notUsable callWhy fuel p else .undefined
     | .member _ _ a | .base _ _ a => whyNotL t L consts notUsable callWhy fuel a
     | .memAccess _ x m =>
@@ -5354,7 +5362,7 @@ def isDesig : Init → Bool
 reference, its referent ([expr.type]/1). -/
 def staticVar (s : StaticInfo) : R :=
   match s.ty with
-  | .ref c t => { e := .deref (.load (.ptr c t) (.var (.var s.id) true)), ty := t, cat := .lvalue, const := c }
+  | .ref c t => { e := .refGlv (.load (.ptr c t) (.var (.var s.id) true)), ty := t, cat := .lvalue, const := c }
   | t => { e := .var (.var s.id) true, ty := t, cat := .lvalue, const := s.const }
 
 /-- A static member named by `C::m` or `E.m`, as class member lookup found it (`mf`: declared in
@@ -5428,7 +5436,7 @@ def memberAccess (env : Env) (obj : R) (cls desig : ClassId) (n : String) : Exce
     if !env.memberOkIn hs d (some o) then err env s!"'{n}' is a private or protected member"
     else match ty with
       -- [expr.ref]/8: a reference member designates the object it is bound to
-      | .ref c t => pure { e := .deref (.load (.ptr c t) (.member cid j oe)), ty := t, cat := .lvalue, const := c }
+      | .ref c t => pure { e := .refGlv (.load (.ptr c t) (.member cid j oe)), ty := t, cat := .lvalue, const := c }
       | t =>
         -- the qualification is the union of the object's and the member's
         let c := const || mc
@@ -5736,7 +5744,7 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
         | none =>
         match v.ty with
         -- [expr.type]/1: the expression has the referenced type and designates the referent
-        | .ref c t => .ok { e := .deref (.load (.ptr c t) (.var (.var id) v.global)), ty := t, cat := .lvalue, const := c }
+        | .ref c t => .ok { e := .refGlv (.load (.ptr c t) (.var (.var id) v.global)), ty := t, cat := .lvalue, const := c }
         | _ => .ok { e := .var (.var id) v.global, ty := v.ty, cat := .lvalue, const := v.const }
       | none =>
         if env.foundFunction r then err env s!"naming the function '{n}' other than to call it is not in the reference yet"
@@ -8912,7 +8920,7 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
     -- variable no event declares, keyed by its function and position
     let (env, pid) := env.declareVar (.param c.fn 0)
     let pc := match c.params with | [Ty.ref k _] => k | _ => true
-    let src : TExpr := .deref (.load (.ptr pc cty) (.var (.var pid) false))
+    let src : TExpr := .refGlv (.load (.ptr pc cty) (.var (.var pid) false))
     let rec copyElem (cenv : Env) (fuel : Nat) (t : Ty) (x : TExpr) (path : List Nat) : Except Err Inits :=
       match fuel with
       | 0 => err env "objects nested too deeply"
@@ -8960,7 +8968,7 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
     -- its parameter, keyed by its function and position ([class.copy.assign]/12)
     let (env, pid) := env.declareVar (.param a.fn 0)
     let pc := match a.param with | .ref c _ => c | _ => false
-    let src : TExpr := .deref (.load (.ptr pc cty) (.var (.var pid) false))
+    let src : TExpr := .refGlv (.load (.ptr pc cty) (.var (.var pid) false))
     let self : TExpr := .deref .thisPtr
     let rec elemAssign (aenv : Env) (fuel : Nat) (t : Ty) (dst sx : TExpr) (dc sc : Bool) : Except Err (List TExpr) :=
       match fuel with
@@ -8984,7 +8992,7 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
     let once := env.policy.vbaseAssign == .once && !vinit.isEmpty
     let asSub (b : Option ClassId) (es : List TExpr) : List TExpr :=
       if once && (b.bind env.cls?).any (!·.vinit.isEmpty) then es.map fun e => match e with
-        | .deref c@(.mcall ..) => .deref (.asBase c)
+        | .refGlv c@(.mcall ..) => .refGlv (.asBase c)
         | e => .asBase e
       else es
     -- in the context of the class, which assigns its base class subobject
@@ -10326,6 +10334,7 @@ def _root_.Cxx.TExpr.numberExt (own : Bool) : Nat → Nat → TExpr → Nat × T
     | .compound t l r nv => three (.compound t) l r nv
     | .postIncr t l nv => two (.postIncr t) l nv
     | .deref a => one .deref a
+    | .refGlv a => one .refGlv a
     | .addr a => one .addr a
     -- [expr.call]/7: each argument initializes a parameter
     | .call fn args s => let (n, args) := numberAll arg n args; (n, .call fn args s)

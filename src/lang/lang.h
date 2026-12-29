@@ -594,6 +594,9 @@ enum class TK : u8 {
   IntLit, StrLit, NullPtr, Var, Load, Decay, IntConv, PtrToBool, Neg, BitNot, LogNot, Arith, Shift, Cmp,
   PtrAdd, Index, PtrDiff, PtrCmp, LogAnd, LogOr, Cond, Assign, Compound, PostIncr, Old, Rhs, Deref, Addr,
   Call, Comma,
+  // The glvalue a reference designates, from the pointer value `a` that stands for the reference (TExpr.refGlv, S54):
+  // no indirection ([dcl.ref]/6's note); Deref is the draft's indirection (unary `*`, subscripts, `->`, `*this`).
+  RefGlv,
   // Temporary materialization ([conv.rval]): an lvalue for a new object of type `value`
   // holding the value `a`, destroyed at the end of the full-expression ([class.temporary]/4).
   Temp,

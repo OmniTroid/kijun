@@ -54,7 +54,7 @@ theorem constPath_deref_addr_member (t : Target) (L : Layouts) (consts : Consts)
 
 theorem constPath_reference (t : Target) (L : Layouts) (consts : Consts) (id : Lookup.VarId) (g : Bool)
     (c : Bool) (ty : Ty) (p : CPtr) (h : consts.vals.lookup (.var id) = some (.ref c ty, [([], .ptr p)])) :
-    constPath t L consts (.deref (.load (.ptr c ty) (.var (.var id) g))) = p.target := by
+    constPath t L consts (.refGlv (.load (.ptr c ty) (.var (.var id) g))) = p.target := by
   simp [constPath, constPtr, constRead, h, constCell]
 
 theorem add_within (a : CLoc) (i n : Nat) (s : Bool) (j : Int) (q : CPtr)
