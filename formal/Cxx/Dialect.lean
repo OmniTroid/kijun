@@ -704,6 +704,21 @@ def catalogue : List Entry := [
     behavior := "GCC 16 stops with an internal compiler error (in cxx_eval_store_expression), a GCC bug; Clang evaluates it."
     switch := none
     clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "union-no-active-member-constant", kind := .missing, rules := ["[intro.object]/11", "[intro.object]/12", "[expr.const.const]/4", "[basic.start.static]/2"]
+    standard := "A union none of whose members a constexpr constructor initializes has no active member ([class.union.general]/2); its members are inactive union elemental subobjects, which have no constituent values ([intro.object]/11, /12), so the object's initialization is a constant expression ([expr.const.const]/4): `constexpr A a;` is well-formed (probe 1), and a namespace-scope object so initialized is constant-initialized, its value read by an earlier dynamic initialization (probe 2; S57, before not in the reference yet)."
+    behavior := "GCC 16 rejects the constexpr variable (\"'A{1}' is not a constant expression\") and initializes the namespace-scope object dynamically (25 for 235); Clang accepts both."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "union-no-active-member-read-constant", kind := .extension, rules := ["[expr.const.core]/2", "[class.union.general]/2"]
+    standard := "Reading a member of a union without an active member, here the union of a constexpr variable a class result initializes, is an lvalue-to-rvalue conversion of a non-active member: not a core constant expression (S57)."
+    behavior := "GCC 16 accepts the static_assert (reading 0); Clang rejects it."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "constexpr-union-no-constituent-values", kind := .extension, rules := ["[dcl.init.general]/7", "[dcl.constexpr]/6", "[intro.object]/12"]
+    standard := "`constexpr A v1;` declares a const object ([dcl.constexpr]/6) and default-initializes it, so its type shall be const-default-constructible ([dcl.init.general]/7), which `A` is not: its anonymous union member's type is a union with non-static data members none of which has a default member initializer. [intro.object]/12's example calls the declaration \"OK, no constituent values\", which the normative text contradicts: candidate Core issue (or an editorial fix of the example, S57)."
+    behavior := "GCC 16 accepts it, as the example says; Clang rejects it (\"default initialization of an object of const type 'const A' without a user-provided default constructor\")."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
   { id := "throw-copy-initialization", kind := .extension, rules := ["[except.throw]/5"]
     standard := "Copy-initialization of an object of the exception object's class T from an lvalue of type const T, in a context unrelated to T, shall be well-formed, and T's destructor is potentially invoked there: `throw S()` is ill-formed when S's copy constructor is deleted or inaccessible, though the prvalue initializes the exception object itself."
     behavior := "Clang and GCC check only the initialization the throw-expression performs, and accept `throw S()` for a class whose copy constructor is deleted or private."
