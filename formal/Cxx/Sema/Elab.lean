@@ -252,6 +252,12 @@ inductive TExpr where
   | inThis : List Nat → TExpr → TExpr
   /-- The value of an object of the type with every scalar zero ([dcl.init.general]/5). -/
   | zero : Ty → TExpr
+  /-- S57: in a list of initializations of an object: the union at this path has no active member, the lifetime of the
+  member active before, if any, ended ([class.union.general]/2, [basic.life]/1), as when no initialization of the union
+  begins one (a default-initialization by its trivial default constructor, a constructor that initializes none of its
+  variant members, [class.base.init]/9): a step of the folded form of an object whose union the constant mode left so
+  (`Env.foldLits`), after the `build` zero-initialized it. -/
+  | endActive : TExpr
   /-- A prvalue of class `cls` initialized by the constructor with this ID with the
   arguments: the constructor runs on the result object ([class.ctor.general]/5). The `Seq` orders
   the initializations of its parameters: open for a parenthesized expression-list ([expr.call]/8,
@@ -1313,6 +1319,43 @@ def CVal.zeroOf : Ty → CVal
   | .ptr .. | .ref .. => .ptr .null
   | .memPtr .. => .memPtr none
   | _ => .int 0
+
+/-- S57 (MODEL.md 9.2's S57 [D]): the record of the active member of a union among a constant object's values, at the
+union's own path (where no scalar is): the index of its active member, `-1` for none, as the machine's first cell of a
+union holds it (`Eval.setActive`; `none` there). -/
+def CVal.unionRec : Option Nat → CVal
+  | some k => .int (Int.ofNat k)
+  | none => .int (-1)
+
+/-- S57: the active member a union's record names (`CVal.unionRec`). -/
+def CVal.unionMember : CVal → Option Nat
+  | .int j => if j < 0 then none else some j.toNat
+  | _ => none
+
+/-- S57: the active member of the union at `pre` of a constant object whose values are `inits`, the last write first: that
+of the last entry at or below it, a record at its own path (`CVal.unionRec`: an initialization of the union, or of a member
+of it, [class.union.general]/2, [basic.life]/2) or a write below it through the member; its first member if there is none,
+as zero-initialization makes it ([dcl.init.general]/5; S41's rule, also before S57 the only one). -/
+def unionActive (inits : List (List Nat × CVal)) (pre : List Nat) : Option Nat :=
+  match inits.find? (fun (p, _) => pre.isPrefixOf p) with
+  | some (p, v) => if p.length ≤ pre.length then v.unionMember else p[pre.length]?
+  | none => some 0
+
+/-- S57: the records of the unions an initialization of the subobject at `p` of an object of type `ty` goes through, each
+the member it initializes active, as the machine's initialization of a subobject begins the lifetime of each such member
+([basic.life]/2, [dcl.init.aggr]/6; `Eval.initSub`'s `setActive`), in particular of a member without scalars, which no
+write reaches. -/
+def unionMarks (L : Layouts) (ty : Ty) (p : List Nat) : List (List Nat × CVal) :=
+  (L.unionSteps ty [] p).map fun (pre, k) => (pre, CVal.unionRec (some k))
+
+/-- S57: the record of the union at `p` of an object of type `ty` that a zero-initialization of it gives, its first member
+active ([dcl.init.general]/5), none for a union without members; nothing if `p` is not a union. -/
+def zeroMark (L : Layouts) (ty : Ty) (p : List Nat) : List (List Nat × CVal) :=
+  match L.typeAt ty p with
+  | .classT id => match L.cls? id with
+    | some c => if c.isUnion then [(p, CVal.unionRec (if c.members.isEmpty then none else some 0))] else []
+    | none => []
+  | _ => []
 
 /-- Why the initialization of a constexpr variable that the subset's constant evaluation does not find constant
 is not a constant expression ([dcl.constexpr]/6, [expr.const.init]/4): a rule of [expr.const.core]/2 the
@@ -4252,8 +4295,9 @@ def modifiable (env : Env) (r : R) : Except Err Unit :=
 abbrev Inits := List (List Nat × TExpr)
 
 /-- The value of the scalar at `path` in a constant object, if the path is in bounds: through the
-elements of arrays and the subobjects of classes (`L`), a union's only if it is its active member, the one
-the object's values write to, or its first if they write to none ([class.union.general]/2, [dcl.init.general]/6);
+elements of arrays and the subobjects of classes (`L`), a union's only if it is its active member (`unionActive`: since
+S57 the one its record names, none if it has none; before, the one the object's values write to, or its first if they
+write to none, [class.union.general]/2, [dcl.init.general]/5);
 a bit-field's the value its writes hold, reduced by `bitValue` where they are kept (`bitVals`; S49, before none: the
 machine decided a bit-field's value alone, MODEL.md 14). A scalar no write reaches is zero. -/
 def constCell (L : Layouts) : Ty → List (List Nat × CVal) → List Nat → List Nat → Option CVal
@@ -4263,9 +4307,7 @@ def constCell (L : Layouts) : Ty → List (List Nat × CVal) → List Nat → Li
   | .classT c, inits, k :: rest, done =>
     match L.cls? c with
     | some cl =>
-      let pre := done.reverse
-      let active := (inits.findSome? fun (p, _) => if pre.isPrefixOf p then p[pre.length]? else none).getD 0
-      if cl.isUnion && k != active then none
+      if cl.isUnion && unionActive inits done.reverse != some k then none
       -- (S56) after a class's members, a virtual base class subobject of a most derived object by its index
       -- (`ClassLayout.vbases`, `Layouts.typeAt`), the canonical path `constPath` gives
       else match cl.members[k]? <|> (cl.vbases[k - cl.members.length]?).map Ty.classT with
@@ -4494,12 +4536,16 @@ def Consts.downcast (consts : Consts) (L : Layouts) (cls : Lookup.ClassId) (n : 
 writes: those a copy by a trivial copy constructor writes ([class.copy.ctor]/12, /15), from an object usable in constant
 expressions whose values constant evaluation represents (`Consts.vals`) or a temporary created within the evaluation
 (`CRoot.temp`); none otherwise. -/
-def Consts.copyOf (consts : Consts) (loc : CLoc) : Option (List (List Nat × CVal)) := do
-  let vs ← (match loc.root with
-    | .obj o _ => (consts.vals.lookup o).map (·.2)
-    | .temp _ vals => some (vals.map fun (q, v) => (q, v.val))
+def Consts.copyOf (consts : Consts) (L : Layouts) (loc : CLoc) : Option (List (List Nat × CVal)) := do
+  let (rt, vs) ← (match loc.root with
+    | .obj o _ => consts.vals.lookup o
+    | .temp ty vals => some (ty, vals.map fun (q, v) => (q, v.val))
     | _ => none)
   let pre := loc.path
+  -- S57: the copy's reads ([class.copy.ctor]/15) are of objects within their lifetime: the subobject copied is within the
+  -- active member of each union on its path, else it reads a non-active member ([expr.const.core]/2; before S57 such a copy
+  -- read zeros)
+  if (L.unionSteps rt [] pre).any fun (u, k) => unionActive vs u != some k then none
   some (vs.reverse.filterMap fun (q, v) => if pre.isPrefixOf q then some (q.drop pre.length, v) else none)
 
 /-- A constant scalar value at a path, as a list of writes. -/
@@ -4852,9 +4898,10 @@ constant object by a trivial copy constructor (`load`, `Consts.copyOf`), the ope
 prvalue conditional ([expr.cond]/7), a comma's right operand ([expr.comma]/1); none otherwise (a constructor that is
 not trivial, a call). -/
 def tempVals (t : Target) (L : Layouts) (consts : Consts) : TExpr → Option (List (List Nat × CVal))
-  | .build _ inits => tempValsL t L consts inits
-  | .zero _ => some []
-  | .load (.classT _) lv => do consts.copyOf (← constPath t L consts lv)
+  -- S57: with the records of its unions' active members, as `constVals` gives them
+  | .build ty inits => do pure (zeroMark L ty [] ++ (← tempValsL t L consts ty inits))
+  | .zero ty => some (zeroMark L ty [])
+  | .load (.classT _) lv => do consts.copyOf L (← constPath t L consts lv)
   | .cond false c a b => do
     let x ← constEval t L consts c
     if x != 0 then tempVals t L consts a else tempVals t L consts b
@@ -4866,28 +4913,34 @@ def tempVals (t : Target) (L : Layouts) (consts : Consts) : TExpr → Option (Li
 /-- `tempVals` of a list of initializations, each at its path: `constVals`'s writes (the steps that record
 construction states and dynamic types write none; a default member initializer's expression, [class.mem.general];
 a subobject's aggregate initialization by its parts; a scalar by `constEval`, `constPtr`, `constMemPtr`). -/
-def tempValsL (t : Target) (L : Layouts) (consts : Consts) : List (List Nat × TExpr) → Option (List (List Nat × CVal))
+def tempValsL (t : Target) (L : Layouts) (consts : Consts) (ty : Ty) : List (List Nat × TExpr) → Option (List (List Nat × CVal))
   | [] => some []
   | (p, e) :: rest => do
     let here ← (match e with
-      | .setDynamic .. | .setState .. | .done .. | .fullStart | .fullEnd | .zero _ => some []
-      | .build _ inits => (tempValsL t L consts inits).map (·.map fun (q, v) => (p ++ q, v))
-      | .inThis _ (.build _ inits) => (tempValsL t L consts inits).map (·.map fun (q, v) => (p ++ q, v))
-      | .inThis _ (.zero _) => some []
+      | .setState .. | .done .. | .fullStart | .fullEnd => some []
+      | .setDynamic .. => some (unionMarks L ty p)
+      | .zero _ | .inThis _ (.zero _) => some (unionMarks L ty p ++ zeroMark L ty p)
+      | .endActive => some (unionMarks L ty p ++ [(p, CVal.unionRec none)])
+      | .build _ inits => (tempValsL t L consts (L.typeAt ty p) inits).map fun vs =>
+        unionMarks L ty p ++ zeroMark L ty p ++ vs.map fun (q, v) => (p ++ q, v)
+      | .inThis _ (.build _ inits) => (tempValsL t L consts (L.typeAt ty p) inits).map fun vs =>
+        unionMarks L ty p ++ zeroMark L ty p ++ vs.map fun (q, v) => (p ++ q, v)
       -- a class prvalue conditional or comma that initializes the subobject itself ([dcl.init.general]/15.6.1,
       -- [expr.cond]/7, [expr.comma]/1), also as a default member initializer: the values `tempVals` gives (S49);
       -- `tempVals` gives none for a scalar
-      | .inThis _ x => match tempVals t L consts x with
+      | .inThis _ x => (match tempVals t L consts x with
         | some vs => some (vs.map fun (q, v) => (p ++ q, v))
-        | none => scalarWrite p (constEval t L consts x) (constPtr t L consts x) (constMemPtr t L consts x)
+        | none => scalarWrite p (constEval t L consts x) (constPtr t L consts x) (constMemPtr t L consts x) :
+          Option (List (List Nat × CVal))).map (unionMarks L ty p ++ ·)
       | .load (.classT _) lv => do
-        let vs ← consts.copyOf (← constPath t L consts lv)
-        some (vs.map fun (q, v) => (p ++ q, v))
-      | e => match tempVals t L consts e with
+        let vs ← consts.copyOf L (← constPath t L consts lv)
+        some (unionMarks L ty p ++ vs.map fun (q, v) => (p ++ q, v))
+      | e => (match tempVals t L consts e with
         | some vs => some (vs.map fun (q, v) => (p ++ q, v))
         | none => scalarWrite p (constEval t L consts e) (constPtr t L consts e) (constMemPtr t L consts e) :
+          Option (List (List Nat × CVal))).map (unionMarks L ty p ++ ·) :
       Option (List (List Nat × CVal)))
-    let more ← tempValsL t L consts rest
+    let more ← tempValsL t L consts ty rest
     pure (here ++ more)
 end
 
@@ -4991,6 +5044,8 @@ def constInit (t : Target) (L : Layouts) (consts : Consts) : Nat → TExpr → B
     | .setState .. | .done .. => true
     -- the marks of full-expressions of its own ([intro.execution]/5)
     | .fullStart | .fullEnd => true
+    -- S57: the step of a folded initialization that leaves a union without an active member (`Env.foldLits`)
+    | .endActive => true
     | .addr x | .decay x => match constPtr t L consts e with
       | some p => staticPtr p
       | none => constAddr fuel x && (rootOf fuel x).all fun r => (consts.rootTy r).isNone
@@ -5001,7 +5056,7 @@ def constInit (t : Target) (L : Layouts) (consts : Consts) : Nat → TExpr → B
       -- (`Consts.copyOf`; [class.copy.ctor]/12, /15, and /13: "The implicitly-defined constructor is constexpr"; S48,
       -- before S48 dynamic initialization)
       (match e with
-        | .load (.classT _) lv => (constPath t L consts lv).any fun loc => (consts.copyOf loc).isSome
+        | .load (.classT _) lv => (constPath t L consts lv).any fun loc => (consts.copyOf L loc).isSome
         -- a class prvalue conditional or comma that initializes the object itself ([dcl.init.general]/15.6.1): the
         -- operand a constant condition selects ([expr.cond]/7), the right operand ([expr.comma]/1), its values those
         -- `tempVals` gives, each pointer constexpr-representable (S49; before, dynamic initialization, or a stop for a
@@ -5066,9 +5121,8 @@ def cellWhy (L : Layouts) : Ty → List (List Nat × CVal) → List Nat → List
   | .classT c, inits, k :: rest, done =>
     match L.cls? c with
     | some cl =>
-      let pre := done.reverse
-      let active := (inits.findSome? fun (p, _) => if pre.isPrefixOf p then p[pre.length]? else none).getD 0
-      if cl.isUnion && k != active then .inactive
+      -- (S57) a union without an active member too
+      if cl.isUnion && unionActive inits done.reverse != some k then .inactive
       else match cl.members[k]? with
         | some mt => cellWhy L mt inits rest (k :: done)
         | none => .unknown
@@ -7453,7 +7507,7 @@ def constInitCx (t : Target) (L : Layouts) (consts : Consts) (auto : Bool) : Nat
       | .inThis _ x => constInitCx t L consts auto fuel x
       -- a copy of a constant object, or of a temporary created within the evaluation (S48)
       | .load (.classT _) lv => match constPath t L consts lv with
-        | some loc => (consts.copyOf loc).isSome
+        | some loc => (consts.copyOf L loc).isSome
         | none => false
       -- a class prvalue conditional or comma that initializes the object itself, for automatic storage duration with
       -- the addresses of objects with automatic storage duration too (S49)
@@ -7493,22 +7547,30 @@ def constexprVerdict (t : Target) (L : Layouts) (consts : Consts) (notUsable : V
       | .unknown => if static && autoAddrOf 1000 e then .automatic else .unknown
       | r => r)
 
-/-- The values a constant initialization writes to the scalars of an object, by their paths, in the order of
+/-- The values a constant initialization writes to the scalars of an object of type `ty`, by their paths, in the order of
 the writes: a scalar's by `constEval`, a prvalue of class type built by aggregate or value initialization by its
 parts, a copy of an object of a constant variable by its cells; the steps that record construction states
-and dynamic types write none. `none` if a value is not one the subset's constant evaluation represents
-(`constEval`, `constPtr`, `constMemPtr`). -/
-def constVals (t : Target) (L : Layouts) (consts : Consts) : Nat → Inits → Option (List (List Nat × CVal))
+and dynamic types write none. S57: with the records of the active members of its unions (`CVal.unionRec`): each
+initialization of a subobject makes the members of the unions it goes through active (`unionMarks`), a zero-initialization
+or a `build` of a union its first member (`zeroMark`), `TExpr.endActive` none. `none` if a value is not one the subset's
+constant evaluation represents (`constEval`, `constPtr`, `constMemPtr`). -/
+def constVals (t : Target) (L : Layouts) (consts : Consts) (ty : Ty) : Nat → Inits → Option (List (List Nat × CVal))
   | 0, _ => none
   | _ + 1, [] => some []
   | fuel + 1, (p, e) :: rest => do
     let here ← (match e with
-      | .setDynamic .. | .setState .. | .done .. | .fullStart | .fullEnd | .zero _ => some []
-      | .build _ inits => (constVals t L consts fuel inits).map (·.map fun (q, v) => (p ++ q, v))
-      | .inThis _ x => constVals t L consts fuel [(p, x)]
+      | .setState .. | .done .. | .fullStart | .fullEnd => some []
+      | .inThis _ x => constVals t L consts ty fuel [(p, x)]
+      | e => do
+        let own ← (match e with
+      | .setDynamic .. => some []
+      | .zero _ => some (zeroMark L ty p)
+      | .endActive => some [(p, CVal.unionRec none)]
+      | .build _ inits =>
+        (constVals t L consts (L.typeAt ty p) fuel inits).map fun vs => zeroMark L ty p ++ vs.map fun (q, v) => (p ++ q, v)
       -- a copy of a constant object's subobject, or of a temporary's created within the evaluation (S48)
       | .load (.classT _) lv => do
-        let vs ← consts.copyOf (← constPath t L consts lv)
+        let vs ← consts.copyOf L (← constPath t L consts lv)
         some (vs.map fun (q, v) => (p ++ q, v))
       | e =>
         let scalar : Option (List (List Nat × CVal)) := match constEval t L consts e with
@@ -7523,7 +7585,8 @@ def constVals (t : Target) (L : Layouts) (consts : Consts) : Nat → Inits → O
           | some vs => some (vs.map fun (q, v) => (p ++ q, v))
           | none => scalar
         | _ => scalar : Option (List (List Nat × CVal)))
-    let more ← constVals t L consts fuel rest
+        pure (unionMarks L ty p ++ own) : Option (List (List Nat × CVal)))
+    let more ← constVals t L consts ty fuel rest
     pure (here ++ more)
 
 /-- [dcl.constexpr]/6: the rule a constexpr variable's type breaks, if any: [basic.types.general]/9, a literal
@@ -7603,10 +7666,10 @@ def Env.storeConst (env : Env) (id : VarId) (ty : Ty) (inits : Inits) : Env :=
   -- ([expr.const.init]/8: of a const-qualified type; S43, before also the others, a bug of S41)
   let env := (inits.flatMap fun (_, e) => reachedExtends env.target L env.consts 1000 e).foldl (fun env (tid, tt, v) =>
     if !env.constObjs.contains (.temp tid) then { env with consts := { env.consts with unusable := .temp tid :: env.consts.unusable } }
-    else match constVals env.target L env.consts 1000 [([], v)] with
+    else match constVals env.target L env.consts tt 1000 [([], v)] with
     | some vs => if vs.any (·.2.automatic) then env else keep env (.temp tid) tt vs
     | none => env) env
-  match constVals env.target L env.consts 1000 inits with
+  match constVals env.target L env.consts ty 1000 inits with
   | some vals => if vals.any (·.2.automatic) then { env with unread := id :: env.unread } else keep env (.var id) ty vals
   | none => { env with unread := id :: env.unread }
 
@@ -7823,17 +7886,40 @@ def Env.foldRecords (env : Env) (c : ClassId) : Except NotConstant (List (List N
     .error (.notYet "a folded initialization of a union member of a polymorphic class or of a class with a virtual base class")
   else .ok ((L.dynObjs (.classT c)).map fun (p, k) => (p, .setDynamic k .constructed (L.ownersComplete k)))
 
+/-- S57 (MODEL.md 9.2's S57 [D]): the step of a folded initialization of an object of type `ty` (`Env.foldLits`,
+`Env.foldInit`) that gives the union at `q` the active member its record `v` names (`CVal.unionRec`), at the record's place,
+before the writes below it: the member `k` zero-initialized, which begins its lifetime ([dcl.init.general]/5, as the
+machine's initialization of a subobject does, `Eval.initSub`), the writes after it overwriting its scalars; no member,
+`TExpr.endActive`, the member the `build`'s zero-initialization made active no longer within its lifetime. `none` for a
+record naming no member. -/
+def unionFold (L : Layouts) (ty : Ty) (q : List Nat) (v : CVal) : Option (List (List Nat × TExpr)) :=
+  match v.unionMember with
+  | none => some [(q, .endActive)]
+  | some k => match L.typeAt ty q with
+    | .classT u => do
+      let c ← L.cls? u
+      let mt ← c.members[k]?
+      pure [(q ++ [k], .zero mt)]
+    | _ => none
+
 /-- S55: the folded form of the initialization of an object of class `c` whose constituent values are `vals` (by their paths
 from it): `TExpr.build` of the literals of its scalars (`Env.litOfVal` of each scalar's type), which zero-initializes the
 object and writes them, each write through a union making the member it goes through active ([dcl.init.aggr]/8 as the
 machine performs a `build`), so its constant initialization ([basic.start.static]/2), `Env.storeConst` and the machine's
 constant phase invoke no function, and a run-time initialization writes the values without invoking one either
 ([dcl.constexpr]/4: the result an equivalent non-constexpr invocation would give). It records no construction state: an
-object no constructor initializes is within its lifetime ([basic.life]/1), as after its constructor (MODEL.md 9.2 [D]). -/
+object no constructor initializes is within its lifetime ([basic.life]/1), as after its constructor (MODEL.md 9.2 [D]).
+S57: each union's record of its active member (`Eval.objVals`) by the step `unionFold` gives (before S57 the boundary stopped
+on a union without an active member, and an active member without scalars after the first was not made active). -/
 def Env.foldLits (env : Env) (c : ClassId) (vals : List (List Nat × CVal)) : Except NotConstant (List (List Nat × TExpr)) :=
-  vals.mapM fun (q, v) => match (cellTy env.layouts (.classT c) q).bind (env.litOfVal · v) with
-    | some x => .ok (q, x)
-    | none => .error (.notYet "a value of a scalar of an object of class type that the folded initialization does not write")
+  (vals.mapM fun (q, v) =>
+    -- S57: a union's record (`Eval.objVals`) by the step that gives it its active member, or none
+    if env.layouts.isUnionAt (.classT c) q then match unionFold env.layouts (.classT c) q v with
+      | some xs => Except.ok xs
+      | none => Except.error (NotConstant.notYet "a record of a union's active member that names no member")
+    else match (cellTy env.layouts (.classT c) q).bind (env.litOfVal · v) with
+    | some x => Except.ok [(q, x)]
+    | none => Except.error (NotConstant.notYet "a value of a scalar of an object of class type that the folded initialization does not write")).map List.flatten
 
 def Env.foldObject (env : Env) (c : ClassId) (vals : List (List Nat × CVal)) : Except NotConstant TExpr := do
   let lits ← env.foldLits c vals
@@ -7952,6 +8038,12 @@ def elabVar (env : Env) (d : VarDecl) (global : Bool) (key : VarKey) :
     | .array _ e _ => ofClass e
     | _ => false
   if d.constexpr && d.init.isNone && !(ofClass ty && env.constDefault ty) then
+    -- S57: a class type (or an array of one) is default-initialized, a const object ([dcl.constexpr]/6: "declares the
+    -- object as const") of a type that is not const-default-constructible, which [dcl.init.general]/7 forbids (before
+    -- S57 the message cited "shall be initialized"; [intro.object]/12's example calls `constexpr A v1;` OK, against
+    -- /7: MODEL.md 14, candidate Core issue)
+    if ofClass ty then
+      return ← err env s!"the constexpr variable '{d.name}', a const object ([dcl.constexpr]/6), is default-initialized and its type is not const-default-constructible ([dcl.init.general]/7)"
     return ← err env s!"the constexpr variable '{d.name}' is not initialized ([dcl.constexpr]/6: it shall be initialized)"
   if d.constexpr && !env.literal 1000 ty then
     return ← err env s!"the constexpr variable '{d.name}' does not have a literal type ([dcl.constexpr]/6, [basic.types.general]/9)"
@@ -8131,11 +8223,14 @@ literals; `none` if the subset's constant evaluation does not represent them. -/
 def Env.foldInit (env : Env) (ty : Ty) (pe : List Nat × TExpr) : Option (List (List Nat × TExpr)) :=
   if !autoRead 100000 pe.2 then some [pe] else do
     -- a bit-field's literal the value it holds (`bitVals`, S49; the machine's store would reduce it alike)
-    let vals := bitVals env.target env.layouts ty (← constVals env.target env.layouts env.consts 1000 [pe])
-    vals.mapM fun (q, v) => do
-      let t ← cellTy env.layouts ty q
-      let x ← env.litOfVal t v
-      pure (q, x)
+    let vals := bitVals env.target env.layouts ty (← constVals env.target env.layouts env.consts ty 1000 [pe])
+    -- S57: a union's record by the step that gives it its active member (`unionFold`)
+    (vals.mapM fun (q, v) => do
+      if env.layouts.isUnionAt ty q then unionFold env.layouts ty q v
+      else
+        let t ← cellTy env.layouts ty q
+        let x ← env.litOfVal t v
+        pure [(q, x)]).map List.flatten
 
 /-- `TGlobal.classify` in the environment: a variable whose initialization the subset finds dynamic and
 which calls a function of the implementation's library, constexpr in the draft, could be
@@ -10655,7 +10750,7 @@ def _root_.Cxx.TExpr.numberExt (own : Bool) : Nat → Nat → TExpr → Nat × T
     match e with
     | .intLit .. | .floatLit .. | .strLit .. | .nullPtr | .memPtr _ | .var .. | .old | .rhs | .thisPtr | .zero _
     | .setDynamic .. | .setState .. | .done .. | .inherited .. | .typeInfo _ | .rethrow | .caught | .caughtValue _
-    | .fullStart | .fullEnd => (n, e)
+    | .fullStart | .fullEnd | .endActive => (n, e)
     | .extend tmp g t a =>
       if own then let (n', a) := go (n + 1) a; (n', .extend ⟨n⟩ g t a)
       else one (.extend tmp g t) a

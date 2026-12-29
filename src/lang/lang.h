@@ -768,7 +768,11 @@ enum class TK : u8 {
   // extends ([class.temporary]/6; with static storage duration if `flag`; TExpr.extend): an lvalue, created where it
   // is evaluated, as Temp, and destroyed with the reference, which owns it (Machine::extended; S43); a const object
   // if prog.constObjs has it. Only the evaluated operand's of a conditional expression exists.
-  Extend
+  Extend,
+  // S57 (TExpr.endActive): in a list of initializations of an object, the union at the path has no active member, the
+  // lifetime of the member active before ended ([class.union.general]/2): a step of the folded form of an object whose
+  // union the constant mode left so (Sema::foldLits).
+  EndActive
 };
 // The construction state of a class object (CState in Elab.lean, MODEL.md 9.1), Ramananandro's chain.
 enum class CState : u8 { Unconstructed, Started, BasesConstructed, Constructed, StartedDestructing, DestructingBases, Destructed };

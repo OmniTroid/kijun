@@ -6630,6 +6630,9 @@ struct Sema {
     if (l.root.k == RootK::Temp) {
       Vec<CellVal> vals;
       bool ok = tempRootVals(l.root.e, vals);
+      // S57: the copy's reads are of objects within their lifetime: within the active member of each union on its path
+      if (ok && !withinActive(static_cast<TypeId>(prog.exprs[l.root.e].value), src, [&](u32 i) { return activeOf(vals, src, i); }))
+        ok = false;
       for (u32 c = 0; c < vals.n && ok; c++) {
         const Path& q0 = vals[c].path;
         if (q0.n < src.n) continue;
@@ -6650,6 +6653,7 @@ struct Sema {
       if (src.n == 0) out.push(CellVal{p, cellValue(k->v, k->val)});
       return true;
     }
+    if (!withinActive(k->ty, src, [&](u32 i) { return constActive(*k, src, i); })) return false;
     // the source's cells in the order of their writes (stored last first)
     for (u32 c = k->cellsN; c > 0; c--) {
       const ConstCell& cell = constCells[k->cellsFrom + c - 1];
@@ -6668,8 +6672,13 @@ struct Sema {
   bool tempVals(u32 v, Vec<CellVal>& out) const {
     const TExpr& x = prog.exprs[v];
     switch (x.kind) {
-      case TK::Build: return tempValsL(prog.inits.p + x.argsFrom, x.argsN, Path(), out);
-      case TK::Zero: return true;
+      // S57: with the records of its unions' active members, as constVals gives them
+      case TK::Build:
+        zeroMark(static_cast<TypeId>(x.value), Path(), out);
+        return tempValsL(prog.inits.p + x.argsFrom, x.argsN, Path(), static_cast<TypeId>(x.value), out);
+      case TK::Zero:
+        zeroMark(static_cast<TypeId>(x.value), Path(), out);
+        return true;
       case TK::Load: {
         if (!isClass(static_cast<TypeId>(x.value))) return false;
         CLoc l;
@@ -6703,26 +6712,44 @@ struct Sema {
     return scalarWrite(p, e, out);
   }
   // tempValsL in Elab.lean: tempVals of a list of initializations, each at its path.
-  bool tempValsL(const TInit* inits, u32 n, const Path& prefix, Vec<CellVal>& out) const {
+  // `root` is the type of the object the paths are in (S57: for the records of its unions' active members, unionMarks
+  // from the step `prefix.n` on).
+  bool tempValsL(const TInit* inits, u32 n, const Path& prefix, TypeId root, Vec<CellVal>& out) const {
     for (u32 i = 0; i < n; i++) {
       Path p = prefix.then(prog.paths.p + inits[i].pathFrom, inits[i].pathN);
       if (p.overflow) return false;
       const TExpr& x = prog.exprs[inits[i].e];
       switch (x.kind) {
-        case TK::SetDynamic: case TK::SetState: case TK::Done: case TK::FullStart: case TK::FullEnd: case TK::Zero: break;
+        case TK::SetState: case TK::Done: case TK::FullStart: case TK::FullEnd: break;
+        case TK::SetDynamic: unionMarks(root, p, prefix.n, out); break;
+        case TK::Zero:
+          unionMarks(root, p, prefix.n, out);
+          zeroMark(root, p, out);
+          break;
+        case TK::EndActive:
+          unionMarks(root, p, prefix.n, out);
+          out.push(CellVal{p, unionRec(~0ull)});
+          break;
         case TK::Build:
-          if (!tempValsL(prog.inits.p + x.argsFrom, x.argsN, p, out)) return false;
+          unionMarks(root, p, prefix.n, out);
+          zeroMark(root, p, out);
+          if (!tempValsL(prog.inits.p + x.argsFrom, x.argsN, p, root, out)) return false;
           break;
         case TK::InThis: {
           const TExpr& y = prog.exprs[x.a];
+          unionMarks(root, p, prefix.n, out);
           if (y.kind == TK::Build) {
-            if (!tempValsL(prog.inits.p + y.argsFrom, y.argsN, p, out)) return false;
-          } else if (y.kind != TK::Zero && !inPlaceWrite(p, x.a, out)) {
+            zeroMark(root, p, out);
+            if (!tempValsL(prog.inits.p + y.argsFrom, y.argsN, p, root, out)) return false;
+          } else if (y.kind == TK::Zero) {
+            zeroMark(root, p, out);
+          } else if (!inPlaceWrite(p, x.a, out)) {
             return false;
           }
           break;
         }
         default:
+          unionMarks(root, p, prefix.n, out);
           if (x.kind == TK::Load && isClass(static_cast<TypeId>(x.value))) {
             CLoc l;
             if (!constPath(x.a, l) || !copyOf(l, p, out)) return false;
@@ -6764,29 +6791,72 @@ struct Sema {
       default: return false;
     }
   }
-  // The active member of the union at `pre` (its first `n` steps) of a constant object: the member its last
-  // write writes to, or its first (constCell in Elab.lean).
+  // CVal.unionMember in Elab.lean (S57): the active member a union's record names, NONE for none (~0).
+  static u32 unionMember(u64 v) { return static_cast<long long>(v) < 0 || v > 0xfffffffeull ? NONE : static_cast<u32>(v); }
+  // unionActive in Elab.lean: the active member of the union at `pre` (its first `n` steps) of a constant object: that
+  // of its last entry at or below it, a record at its own path (S57, CVal.unionRec) or a write through the member; its
+  // first if there is none.
   u32 constActive(const Const& k, const Path& pre, u32 n) const {
     for (u32 c = 0; c < k.cellsN; c++) {
       const ConstCell& cell = constCells[k.cellsFrom + c];
-      if (cell.pathN <= n) continue;
+      if (cell.pathN < n) continue;
       bool prefix = true;
       for (u32 i = 0; i < n && prefix; i++) prefix = constPaths[cell.pathFrom + i] == pre.p[i];
-      if (prefix) return constPaths[cell.pathFrom + n];
+      if (!prefix) continue;
+      if (cell.pathN == n) return cell.val == NONE ? unionMember(cell.v) : NONE;
+      return constPaths[cell.pathFrom + n];
     }
     return 0;
   }
-  // constCell and cellWhy in Elab.lean over the values of a temporary created within the evaluation, in the order
-  // of their writes (S48): the active member of a union the one written last.
+  // unionActive over the values of a temporary created within the evaluation, in the order of their writes (S48).
   u32 activeOf(const Vec<CellVal>& vals, const Path& pre, u32 n) const {
     for (u32 c = vals.n; c > 0; c--) {
       const Path& q = vals[c - 1].path;
-      if (q.n <= n) continue;
+      if (q.n < n) continue;
       bool prefix = true;
       for (u32 i = 0; i < n && prefix; i++) prefix = q.p[i] == pre.p[i];
-      if (prefix) return q.p[n];
+      if (!prefix) continue;
+      if (q.n == n) return vals[c - 1].v.k == CK::Int ? unionMember(vals[c - 1].v.v) : NONE;
+      return q.p[n];
     }
     return 0;
+  }
+  // Layouts.isUnionAt in Types.lean (S57): whether the subobject at the first `n` steps of `p` of an object of type `ty`
+  // is a union.
+  bool unionAtPath(TypeId ty, const u32* p, u32 n) const {
+    TypeId at = prog.layouts.typeAt(types, ty, p, n);
+    if (types[at].kind != TyKind::Class) return false;
+    const ClassLayout* c = prog.layouts.cls(types[at].cls);
+    return c && c->isUnion;
+  }
+  static CVal unionRec(u64 k) {
+    CVal c;
+    c.v = k;
+    return c;
+  }
+  // unionMarks in Elab.lean (S57): the records of the unions the initialization of the subobject at `p` of an object of
+  // type `ty` goes through, from its step `from` on, each the member it initializes active.
+  void unionMarks(TypeId ty, const Path& p, u32 from, Vec<CellVal>& out) const {
+    for (u32 i = from; i < p.n; i++)
+      if (unionAtPath(ty, p.p, i)) {
+        Path q;
+        for (u32 j = 0; j < i; j++) q = q.with(p.p[j]);
+        out.push(CellVal{q, unionRec(p.p[i])});
+      }
+  }
+  // zeroMark in Elab.lean (S57): the record a zero-initialization of the union at `p` gives, its first member active.
+  void zeroMark(TypeId ty, const Path& p, Vec<CellVal>& out) const {
+    TypeId at = prog.layouts.typeAt(types, ty, p.p, p.n);
+    if (types[at].kind != TyKind::Class) return;
+    const ClassLayout* c = prog.layouts.cls(types[at].cls);
+    if (c && c->isUnion) out.push(CellVal{p, unionRec(c->membersN == 0 ? ~0ull : 0)});
+  }
+  // S57 (Consts.copyOf): whether the subobject at `src` of the object of type `ty` whose values are `active` reads (a
+  // Const's or a temporary's) is within the active member of each union on its path.
+  template <class F> bool withinActive(TypeId ty, const Path& src, F active) const {
+    for (u32 i = 0; i < src.n; i++)
+      if (unionAtPath(ty, src.p, i) && active(i) != src.p[i]) return false;
+    return true;
   }
   bool cellOf(TypeId ty, const Vec<CellVal>& vals, const Path& path, CVal& out, NotConst* why = nullptr) const {
     if (why) *why = NotConst::Unknown;
@@ -9039,6 +9109,8 @@ struct Sema {
       case TK::Done: return true;
       // the marks of full-expressions of its own ([intro.execution]/5)
       case TK::FullStart: case TK::FullEnd: return true;
+      // S57: the step of a folded initialization that leaves a union without an active member (foldObject)
+      case TK::EndActive: return true;
       case TK::Addr: case TK::Decay: {
         CPtr p;
         if (constPtr(e, p)) return staticPtr(p);
@@ -9948,12 +10020,43 @@ struct Sema {
     out = lit;
     return true;
   }
+  // unionFold in Elab.lean (S57): the step of a folded initialization of an object of type `ty` that gives the union at
+  // `q` the active member its record `v` names: the member zero-initialized, or none (EndActive); false for a record
+  // naming no member.
+  bool unionFold(TypeId ty, const Path& q, u64 v, Vec<TInit>& out) {
+    u32 k = unionMember(v);
+    if (k == NONE) {
+      out.push(at(q, mk(TK::EndActive)));
+      return true;
+    }
+    TypeId at0 = prog.layouts.typeAt(types, ty, q.p, q.n);
+    if (types[at0].kind != TyKind::Class) return false;
+    const ClassLayout* c = prog.layouts.cls(types[at0].cls);
+    if (!c || k >= c->membersN) return false;
+    Path m = q.with(k);
+    if (m.overflow) return false;
+    u32 z = mk(TK::Zero);
+    prog.exprs[z].value = prog.layouts.member(*c, k);
+    out.push(at(m, z));
+    return true;
+  }
   // Env.foldObject in Elab.lean (S55): the folded form of the initialization of an object of class type `ty` whose
-  // constituent values are `vals`: a Build of the literals of its scalars, which zero-initializes it and writes them.
+  // constituent values are `vals`: a Build of the literals of its scalars, which zero-initializes it and writes them;
+  // (S57) each union's record of its active member by unionFold's step.
   bool foldObject(TypeId ty, const Vec<ConstObjVal>& vals, const Vec<u32>& paths, u32& out, ConstResult& r) {
     Vec<TInit> lits;
     for (u32 i = 0; i < vals.n; i++) {
       Path q = Path().then(paths.p + vals[i].pathFrom, vals[i].pathN);
+      if (!q.overflow && unionAtPath(ty, q.p, q.n)) {
+        if (!unionFold(ty, q, vals[i].c.v, lits)) {
+          free(lits.p);
+          r.ok = false;
+          r.why = NotConst::NotYet;
+          snprintf(r.msg, sizeof r.msg, "a record of a union's active member that names no member");
+          return false;
+        }
+        continue;
+      }
       TypeId ct;
       u32 lit;
       if (q.overflow || !cellTy(ty, q, ct) || !litOfVal(ct, ofScalar(vals[i].c), lit)) {
@@ -10145,23 +10248,37 @@ struct Sema {
   // constVals in Elab.lean: the values a constant initialization writes to the scalars of an object, by their
   // paths, in the order of the writes, appended to `out` (paths in `paths`); false if one is not a value constant
   // evaluation represents.
-  bool constVals(const TInit* inits, u32 n, const Path& prefix, Vec<CellVal>& out, u32 fuel) const {
+  // S57: `root` is the type of the object the paths are in, for the records of its unions' active members (unionMarks
+  // from the step `prefix.n` on, zeroMark, EndActive).
+  bool constVals(const TInit* inits, u32 n, const Path& prefix, TypeId root, Vec<CellVal>& out, u32 fuel) const {
     if (fuel == 0) return false;
     for (u32 i = 0; i < n; i++) {
       Path p = prefix.then(prog.paths.p + inits[i].pathFrom, inits[i].pathN);
       if (p.overflow) return false;
       const TExpr& x = prog.exprs[inits[i].e];
       switch (x.kind) {
-        case TK::SetDynamic: case TK::SetState: case TK::Done: case TK::FullStart: case TK::FullEnd: case TK::Zero: break;
-        case TK::Build:
-          if (!constVals(prog.inits.p + x.argsFrom, x.argsN, p, out, fuel - 1)) return false;
-          break;
+        case TK::SetState: case TK::Done: case TK::FullStart: case TK::FullEnd: break;
         case TK::InThis: {
-          TInit one{0, 0, x.a};
-          if (!constVals(&one, 1, p, out, fuel - 1)) return false;
+          TInit one{inits[i].pathFrom, inits[i].pathN, x.a};
+          if (!constVals(&one, 1, prefix, root, out, fuel - 1)) return false;
           break;
         }
+        case TK::SetDynamic: unionMarks(root, p, prefix.n, out); break;
+        case TK::Zero:
+          unionMarks(root, p, prefix.n, out);
+          zeroMark(root, p, out);
+          break;
+        case TK::EndActive:
+          unionMarks(root, p, prefix.n, out);
+          out.push(CellVal{p, unionRec(~0ull)});
+          break;
+        case TK::Build:
+          unionMarks(root, p, prefix.n, out);
+          zeroMark(root, p, out);
+          if (!constVals(prog.inits.p + x.argsFrom, x.argsN, p, root, out, fuel - 1)) return false;
+          break;
         default: {
+          unionMarks(root, p, prefix.n, out);
           // a copy of a constant object's subobject, or of a temporary's created within the evaluation (S48)
           if (x.kind == TK::Load && isClass(static_cast<TypeId>(x.value))) {
             CLoc l;
@@ -10393,7 +10510,7 @@ struct Sema {
       if (!isConst) { unusableTemps.push(x.obj.temp); continue; }
       Vec<CellVal> tv;
       TInit ti = at(Path(), x.a);
-      bool keep = constVals(&ti, 1, Path(), tv, 1000);
+      bool keep = constVals(&ti, 1, Path(), static_cast<TypeId>(x.value), tv, 1000);
       // its bit-fields hold their writes reduced (bitVals, S49)
       if (keep) bitVals(static_cast<TypeId>(x.value), tv);
       for (u32 i = 0; keep && i < tv.n; i++) keep = !automaticVal(tv[i].v);
@@ -10402,7 +10519,7 @@ struct Sema {
     }
     free(ext.p);
     Vec<CellVal> vals;
-    bool keep = constVals(inits, n, Path(), vals, 1000);
+    bool keep = constVals(inits, n, Path(), ty, vals, 1000);
     if (keep) bitVals(ty, vals);
     for (u32 i = 0; keep && i < vals.n; i++) keep = !automaticVal(vals[i].v);
     if (keep) keepConst(id, lookup::TempId{}, ty, vals);
@@ -10605,10 +10722,15 @@ struct Sema {
         continue;
       }
       Vec<CellVal> vals;
-      good = constVals(&in, 1, Path(), vals, 1000);
+      good = constVals(&in, 1, Path(), g.ty, vals, 1000);
       // a bit-field's literal the value it holds (bitVals, S49)
       if (good) bitVals(g.ty, vals);
       for (u32 i = 0; good && i < vals.n; i++) {
+        // S57: a union's record by the step that gives it its active member (unionFold)
+        if (unionAtPath(g.ty, vals[i].path.p, vals[i].path.n)) {
+          good = unionFold(g.ty, vals[i].path, vals[i].v.v, out);
+          continue;
+        }
         TypeId t;
         u32 lit;
         good = cellTy(g.ty, vals[i].path, t) && litOfVal(t, vals[i].v, lit);
@@ -14118,7 +14240,12 @@ struct Sema {
     if (d.isConstexpr && d.init == NONE) {
       TypeId e = ty;
       while (types[e].kind == TyKind::Array) e = types[e].inner;
-      if (!isClass(e) || !constDefault(ty)) return err("the constexpr variable is not initialized ([dcl.constexpr]/6: it shall be initialized)");
+      if (!isClass(e) || !constDefault(ty)) {
+        // S57: a class type (or an array of one) is default-initialized, a const object of a type that is not
+        // const-default-constructible ([dcl.init.general]/7)
+        if (isClass(e)) return err("the constexpr variable, a const object ([dcl.constexpr]/6), is default-initialized and its type is not const-default-constructible ([dcl.init.general]/7)");
+        return err("the constexpr variable is not initialized ([dcl.constexpr]/6: it shall be initialized)");
+      }
     }
     if (d.isConstexpr && !literal(ty, 1000))
       return err("the constexpr variable does not have a literal type ([dcl.constexpr]/6, [basic.types.general]/9)");

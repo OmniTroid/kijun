@@ -469,14 +469,9 @@ def location (L : Layouts) (ty : Ty) (i : Nat) : Nat :=
   | some (some (_, r)) => r
   | _ => i
 
-/-- The unions an access to the object at `path` of an object of type `root` goes through: for
-each, the path of the union object and the member the path continues into. -/
-def unionSteps (L : Layouts) (root : Ty) (pre : List Nat) : List Nat → List (List Nat × Nat)
-  | [] => []
-  | k :: rest =>
-    (match L.typeAt root pre with
-     | .classT id => if ((L.cls? id).map (·.isUnion)).getD false then [(pre, k)] else []
-     | _ => []) ++ unionSteps L root (pre ++ [k]) rest
+/-- The unions an access to the object at `path` of an object of type `root` goes through (`Layouts.unionSteps`, S57). -/
+abbrev unionSteps (L : Layouts) (root : Ty) (pre : List Nat) (path : List Nat) : List (List Nat × Nat) :=
+  L.unionSteps root pre path
 
 /-- [class.union.general]/2: an access to a member of a union is to an object within its lifetime
 only if the member is active ([basic.life]/8); reading the union's record of it is part of the
@@ -516,6 +511,19 @@ def setActive (alloc : Nat) (pre : List Nat) (k : Nat) : M Unit := do
   let n := L.cellCount (L.typeAt a.ty pre)
   let cells := (List.range n).foldl (fun cs j => if j == 0 then cs.set! ti (some (.int (Int.ofNat k))) else cs.set! (ti + j) none) a.cells
   -- a new object: the construction states of the members' objects before are gone (MODEL.md 9.1)
+  let states := a.states.filter fun (q, _) => !(pre.isPrefixOf q && q.length > pre.length)
+  modify fun s => { s with allocs := s.allocs.set! alloc { a with cells := cells, states := states },
+                           writes := (alloc, location L a.ty ti) :: s.writes }
+
+/-- S57: end the lifetime of the active member of the union object at `pre`, if any: its record of the active member and
+its storage without a value ([class.union.general]/2: no member active, [basic.life]/1), the construction states of the
+objects within it gone, as `setActive` leaves those of the member before (`TExpr.endActive`). -/
+def endActive (alloc : Nat) (pre : List Nat) : M Unit := do
+  let a ← liveAlloc alloc
+  let L := (← get).layouts
+  let ti := L.cellIndex a.ty pre
+  let n := L.cellCount (L.typeAt a.ty pre)
+  let cells := (List.range n).foldl (fun cs j => cs.set! (ti + j) none) a.cells
   let states := a.states.filter fun (q, _) => !(pre.isPrefixOf q && q.length > pre.length)
   modify fun s => { s with allocs := s.allocs.set! alloc { a with cells := cells, states := states },
                            writes := (alloc, location L a.ty ti) :: s.writes }
@@ -1596,13 +1604,22 @@ where
     let mi := L.cellIndex ty (pre ++ [k])
     (zeroListS L 1000 false (L.typeAt ty (pre ++ [k]))).zipIdx.foldl (fun cs (x, j) => cs.set! (mi + j) x) cs
 
+/-- The cells of an object of type `ty` with the union at `pre` without an active member, as `endActive` makes it (S57). -/
+def inactiveCells (L : Layouts) (ty : Ty) (cells : Array (Option Val)) (pre : List Nat) : Array (Option Val) :=
+  let ti := L.cellIndex ty pre
+  (List.range (L.cellCount (L.typeAt ty pre))).foldl (fun cs j => cs.set! (ti + j) none) cells
+
 /-- The cells of an outside object of type `ty` with the values of its scalars by their paths, the oldest write first
 (S53): each write after the unions on its way are made to have the member it goes through active (`activeCells`), so the
-active member of each union is the one of the last write below it, as `constCell` reads it. -/
+active member of each union is the one of the last write below it, as `constCell` reads it. S57: a union's record of its
+active member (`Elab.CVal.unionRec`, at the union's own path) makes that member active, or none (`inactiveCells`). -/
 def outsideCells (L : Layouts) (ty : Ty) (vals : List (List Nat × Val)) : Array (Option Val) :=
   vals.foldl (fun cells (p, v) =>
     let cells := (unionSteps L ty [] p).foldl (fun cs (pre, k) => activeCells L ty cs pre k) cells
-    cells.set! (L.cellIndex ty p) (some v)) (zeroCells L ty)
+    if L.isUnionAt ty p then match v with
+      | .int j => if j < 0 then inactiveCells L ty cells p else activeCells L ty cells p j.toNat
+      | _ => cells
+    else cells.set! (L.cellIndex ty p) (some v)) (zeroCells L ty)
 
 /-- In the constant mode (S53): the allocation of a string literal object a constant value designates (`CRoot.str`) or a
 folded string-literal names (`TExpr.strLit` with an identity): (S54) one per identity of an evaluation of a
@@ -2476,7 +2493,7 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
       | .array .. | .classT _ => do pure (.obj (zeroList (← get).layouts 1000 ty))
       | t => pure (zeroOf t)
     | .inThis .. => stop (.internal "a default member initializer outside an initialization")
-    | .setDynamic .. | .setState .. | .done .. => stop (.internal "a step of construction outside an initialization")
+    | .setDynamic .. | .setState .. | .done .. | .endActive => stop (.internal "a step of construction outside an initialization")
     | .fullStart | .fullEnd => stop (.internal "the mark of a full-expression outside a list of initializations")
     | .target .. => stop (.internal "the initialization by a target constructor outside an initialization")
     | .inherited .. => stop (.internal "an inherited constructor outside its initialization")
@@ -2533,6 +2550,8 @@ def evalInto (fuel : Nat) (c : Ctx) (e : TExpr) (loc : Loc) : M Unit :=
     | .target e => evalInto fuel c e loc
     | .asBase (.target e) => evalInto fuel c (.asBase e) loc
     | .setState st qs => qs.forM fun q => do setStateAt (← subLoc loc q) st
+    -- S57: a step of a folded initialization: the union has no active member
+    | .endActive => endActive loc.alloc loc.path
     | .asBase (.zero ty) => do storeVal loc (.obj (zeroListS (← get).layouts 1000 true ty))
     | .asBase e => evalInto fuel c e loc
     | _ => do storeVal loc (← evalR fuel c e)

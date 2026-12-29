@@ -90,14 +90,15 @@ def resultValIn (s : State) : Val → Except NotConstant CVal
 /-- S55: the constituent values of the object of type `ty` whose cells start at `off` among `cells` ([intro.object]/12: of a
 scalar its value; otherwise those of its direct subobjects other than inactive union members), each with its path below
 `path`: array elements in order, a class's members (its base class subobjects first) in order, a union's active member
-(the union's first cell records it; none active, not in the reference yet: the folded form would make its first member
-active). A scalar without a value (one no initialization reached, [basic.indet]/1) makes the prvalue no constant
+(the union's first cell records it). A scalar without a value (one no initialization reached, [basic.indet]/1) makes the prvalue no constant
 expression ([expr.const.const]/4, `NotConstant.erroneousResult`). S56: an object of a dynamic class too (before, `dynSlice`
 stopped): a record of the dynamic type is no scalar of the object and no constituent value, so it is not given (the folded
 form writes the records of a completed construction, `Env.foldObject`); the places of virtual base classes among a class's
 bases hold no subobject of the object (`ClassLayout.isVirtualSlot`), and a most derived object's (`nv` false) virtual base
 class subobjects follow its members, by the index of each after them (`ClassLayout.vbases`, as `Layouts.canon` gives their
-paths), a base class subobject having only its non-virtual part (`nv`). -/
+paths), a base class subobject having only its non-virtual part (`nv`). S57: each union with the record of its active
+member at its own path, as `Elab.CVal.unionRec` (`-1` for none), so the boundary tells a member without scalars and no
+member apart (`Env.foldLits`). -/
 def objVals (L : Layouts) (cells : Array (Option Val)) : Nat → Bool → Ty → Nat → List Nat → Except NotConstant (List (List Nat × Val))
   | 0, _, _, _, _ => .error (.notYet "an object nested too deeply for the constant mode's boundary")
   | fuel + 1, _, .array _ e n, off, path =>
@@ -107,13 +108,17 @@ def objVals (L : Layouts) (cells : Array (Option Val)) : Nat → Bool → Ty →
     match L.cls? id with
     | none => .error (.notYet "an object of a class without a layout at the constant mode's boundary")
     | some c =>
+      -- S57: the record of its active member at its own path first (`Elab.CVal.unionRec`), then the member's constituent
+      -- values; a union without an active member has none ([intro.object]/12: an inactive union elemental subobject's are
+      -- not among them; before S57 not in the reference yet)
       if c.isUnion then
         match cells[off]? with
         | some (some (.int k)) =>
           match c.members[k.toNat]? with
-          | some t => objVals L cells fuel false t (off + L.cellIndex (.classT id) [k.toNat]) (path ++ [k.toNat])
+          | some t => do
+            pure ((path, .int k) :: (← objVals L cells fuel false t (off + L.cellIndex (.classT id) [k.toNat]) (path ++ [k.toNat])))
           | none => .error (.notYet "a union whose record of its active member names no member")
-        | _ => .error (.notYet "a result object with a union without an active member (the folded initialization would make its first member active)")
+        | _ => .ok [(path, .int (-1))]
       else do
         let ms ← c.members.zipIdx.foldlM (fun acc (t, k) =>
           if c.isVirtualSlot k then pure acc else do

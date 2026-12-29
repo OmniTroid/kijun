@@ -37,14 +37,17 @@ theorem constPath_temp_userDtor (t : Target) (L : Layouts) (consts : Consts) (c 
     constPath t L consts (.temp (.classT c) v) = none := by
   simp [constPath, hd]
 
-theorem tempValsL_lit (t : Target) (L : Layouts) (consts : Consts) (p : List Nat) (b : Basic) (n : Int)
+/-- (S57: after the records of the unions the literal's path goes through, `unionMarks`.) -/
+theorem tempValsL_lit (t : Target) (L : Layouts) (consts : Consts) (ty : Ty) (p : List Nat) (b : Basic) (n : Int)
     (rest : List (List Nat × TExpr)) (more : List (List Nat × CVal))
-    (h : tempValsL t L consts rest = some more) :
-    tempValsL t L consts ((p, .intLit b n) :: rest) = some ((p, .int n) :: more) := by
+    (h : tempValsL t L consts ty rest = some more) :
+    tempValsL t L consts ty ((p, .intLit b n) :: rest) = some (unionMarks L ty p ++ (p, .int n) :: more) := by
   simp [tempValsL, tempVals, h, scalarWrite, constEval]
 
+/-- (S57: after the records of a union's zero-initialization and of the unions the path goes through.) -/
 theorem tempVals_build_lit (t : Target) (L : Layouts) (consts : Consts) (ty : Ty) (k : Nat) (b : Basic) (n : Int) :
-    tempVals t L consts (.build ty [([k], .intLit b n)]) = some [([k], .int n)] := by
+    tempVals t L consts (.build ty [([k], .intLit b n)]) =
+      some (zeroMark L ty [] ++ unionMarks L ty [k] ++ [([k], .int n)]) := by
   simp [tempVals, tempValsL, scalarWrite, constEval]
 
 theorem constRead_temp (t : Target) (L : Layouts) (consts : Consts) (ty : Ty) (vals : List (List Nat × CScalar))

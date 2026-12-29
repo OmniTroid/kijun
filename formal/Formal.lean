@@ -44,3 +44,4 @@ import Formal.StrIdentity
 import Formal.MoveEligible
 import Formal.ConstCtor
 import Formal.ConstDyn
+import Formal.UnionConst

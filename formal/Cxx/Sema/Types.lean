@@ -517,6 +517,22 @@ def latticeRoot (L : Layouts) (root : Ty) (p : List Nat) : List Nat :=
       | k :: rpre => if L.baseStepAt root rpre.reverse k then up f rpre.reverse else p
       | [] => p
   up p.length p
+
+/-- The unions an access to the object at `path` of an object of type `root` goes through: for
+each, the path of the union object and the member the path continues into (S57: moved from the machine, which calls it,
+for constant evaluation's records of the active members of unions, `Elab.unionMarks`). -/
+def unionSteps (L : Layouts) (root : Ty) (pre : List Nat) : List Nat → List (List Nat × Nat)
+  | [] => []
+  | k :: rest =>
+    (match L.typeAt root pre with
+     | .classT id => if ((L.cls? id).map (·.isUnion)).getD false then [(pre, k)] else []
+     | _ => []) ++ unionSteps L root (pre ++ [k]) rest
+
+/-- S57: whether the subobject at `path` of an object of type `root` is a union. -/
+def isUnionAt (L : Layouts) (root : Ty) (path : List Nat) : Bool :=
+  match L.typeAt root path with
+  | .classT id => ((L.cls? id).map (·.isUnion)).getD false
+  | _ => false
 end Layouts
 
 /-- [I] The value of a bit-field of width `w` and type `ty` that a store gives it

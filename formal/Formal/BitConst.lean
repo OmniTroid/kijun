@@ -91,30 +91,67 @@ def constCell (L : Layouts) : Ty → List (List Nat × CVal) → List Nat → Li
   | _, _, _ :: _, _ => none
 end S48
 
+/-- S57: a prefix of a list that is not the list is shorter. -/
+theorem prefix_length_lt {pre p : List Nat} (h : pre.isPrefixOf p = true) (hne : p ≠ pre) : pre.length < p.length := by
+  have hp : pre <+: p := List.isPrefixOf_iff_prefix.mp h
+  rcases Nat.lt_or_ge pre.length p.length with hl | hl
+  · exact hl
+  · exact absurd (hp.eq_of_length (Nat.le_antisymm hp.length_le hl)).symm hne
+
+/-- S57: without a record at the union's own path (`CVal.unionRec`), `unionActive` is the rule before S57: the member of the
+last write below the union, or its first. -/
+theorem unionActive_old (inits : List (List Nat × CVal)) (pre : List Nat) (h : ∀ pv ∈ inits, pv.1 ≠ pre) :
+    unionActive inits pre =
+      some ((inits.findSome? fun (p, _) => if pre.isPrefixOf p then p[pre.length]? else none).getD 0) := by
+  induction inits with
+  | nil => simp [unionActive]
+  | cons pv rest ih =>
+    obtain ⟨p, v⟩ := pv
+    have hp : p ≠ pre := h (p, v) (by simp)
+    have ih' := ih (fun x hx => h x (by simp [hx]))
+    unfold unionActive at ih' ⊢
+    by_cases hpre : pre.isPrefixOf p = true
+    · have hlt := prefix_length_lt hpre hp
+      have hp' : pre <+: p := List.isPrefixOf_iff_prefix.mp hpre
+      simp [List.findSome?_cons, hpre, hp', Nat.not_le.mpr hlt, hlt]
+    · have hp' : ¬ pre <+: p := fun x => hpre (List.isPrefixOf_iff_prefix.mpr x)
+      simp only [Bool.not_eq_true] at hpre
+      simpa [List.find?_cons, List.findSome?_cons, hpre, hp'] using ih'
+
+/-- (S57: for values without a union's record at a class path on the way, `hu`; before S57 no value was at such a path.) -/
 theorem constCell_old (L : Layouts) (ty : Ty) (vals : List (List Nat × CVal)) (path done : List Nat) (v : CVal)
+    (hu : ∀ pv ∈ vals, ∀ n, n < path.length → pv.1 ≠ done.reverse ++ path.take n)
     (h : S48.constCell L ty vals path done = some v) : constCell L ty vals path done = some v := by
   induction path generalizing ty done with
   | nil => cases ty <;> simp_all [S48.constCell, constCell]
   | cons k rest ih =>
+    have hu' : ∀ pv ∈ vals, ∀ n, n < rest.length → pv.1 ≠ (k :: done).reverse ++ rest.take n := by
+      intro pv hpv n hn
+      have := hu pv hpv (n + 1) (by simp; omega)
+      simpa using this
     cases ty with
     | array c et n =>
       unfold S48.constCell at h; unfold constCell
       split at h
-      · rename_i hk; rw [if_pos hk]; exact ih _ _ h
+      · rename_i hk; rw [if_pos hk]; exact ih _ _ hu' h
       · simp at h
     | classT c =>
       unfold S48.constCell at h; unfold constCell
+      have ha := unionActive_old vals done.reverse (fun pv hpv => by simpa using hu pv hpv 0 (by simp))
       cases hc : L.cls? c with
       | none => simp [hc] at h
       | some cl =>
-        simp only [hc] at h ⊢
+        simp only [hc, ha] at h ⊢
         split at h
         · simp at h
         · rename_i hcond
-          rw [if_neg hcond]
+          rw [if_neg (by
+            intro hc2; apply hcond
+            simp only [Bool.and_eq_true, bne_iff_ne, ne_eq, Option.some.injEq] at hc2 ⊢
+            exact ⟨hc2.1, fun e => hc2.2 e.symm⟩)]
           split at h
-          · rename_i mt _ hm _; rw [hm]; exact ih _ _ h
-          · rename_i mt _ hm _; rw [hm]; exact ih _ _ h
+          · rename_i mt _ hm _; rw [hm]; exact ih _ _ hu' h
+          · rename_i mt _ hm _; rw [hm]; exact ih _ _ hu' h
           · simp at h
     | _ => simp [S48.constCell] at h
 

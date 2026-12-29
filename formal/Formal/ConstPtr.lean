@@ -76,24 +76,31 @@ theorem alloc_old (ty : Ty) (cells : Array (Option Val)) (h : ty.hasClass = fals
 def oldCells (L : Layouts) (ty : Ty) (vals : List (List Nat × Val)) : Array (Option Val) :=
   vals.foldl (fun cells (p, v) => cells.set! (L.cellIndex ty p) (some v)) (zeroCells L ty)
 
+/-- (S57: and no value is a union's record of its active member, at a union's path.) -/
 theorem foldl_noUnion (L : Layouts) (ty : Ty) (vals : List (List Nat × Val)) (c : Array (Option Val))
-    (h : ∀ pv ∈ vals, unionSteps L ty [] pv.1 = []) :
+    (h : ∀ pv ∈ vals, unionSteps L ty [] pv.1 = []) (hu : ∀ pv ∈ vals, L.isUnionAt ty pv.1 = false) :
     vals.foldl (fun cells (p, v) =>
       let cells := (unionSteps L ty [] p).foldl (fun cs (pre, k) => activeCells L ty cs pre k) cells
-      cells.set! (L.cellIndex ty p) (some v)) c =
+      if L.isUnionAt ty p then match v with
+        | .int j => if j < 0 then inactiveCells L ty cells p else activeCells L ty cells p j.toNat
+        | _ => cells
+      else cells.set! (L.cellIndex ty p) (some v)) c =
     vals.foldl (fun cells (p, v) => cells.set! (L.cellIndex ty p) (some v)) c := by
   induction vals generalizing c with
   | nil => rfl
   | cons pv rest ih =>
     obtain ⟨p, v⟩ := pv
     have hp : unionSteps L ty [] p = [] := h (p, v) (by simp)
-    simp only [List.foldl_cons, hp, List.foldl_nil]
-    exact ih _ (fun x hx => h x (by simp [hx]))
+    have hq : L.isUnionAt ty p = false := hu (p, v) (by simp)
+    simp only [List.foldl_cons, hp, hq, List.foldl_nil]
+    exact ih _ (fun x hx => h x (by simp [hx])) (fun x hx => hu x (by simp [hx]))
 
+/-- (S57: for values none of which is at a union's path, as before S57 none was.) -/
 theorem outsideCells_scalar (L : Layouts) (ty : Ty) (vals : List (List Nat × Val))
-    (h : ∀ pv ∈ vals, unionSteps L ty [] pv.1 = []) : outsideCells L ty vals = oldCells L ty vals := by
+    (h : ∀ pv ∈ vals, unionSteps L ty [] pv.1 = []) (hu : ∀ pv ∈ vals, L.isUnionAt ty pv.1 = false) :
+    outsideCells L ty vals = oldCells L ty vals := by
   unfold outsideCells oldCells
-  exact foldl_noUnion L ty vals _ h
+  exact foldl_noUnion L ty vals _ h hu
 
 theorem couldOverlap_self (xs : List Nat) (i : Nat) : couldOverlap xs xs i i = true := by
   unfold couldOverlap

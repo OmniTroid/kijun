@@ -1218,6 +1218,17 @@ struct Machine {
     writes.push(key(l.alloc, ti));
   }
 
+  // endActive in Machine.lean (S57): end the lifetime of the active member of the union object at the first `n` steps of
+  // `l`, if any: its record and storage without a value, the construction states of the objects within it gone.
+  void endActive(const Loc& l, u32 n) {
+    const Alloc& a = allocs[l.alloc];
+    u32 ti = cellIndex(a.ty, l.path, n);
+    u32 count = L.cellCount(types, typeAt(a.ty, l.path, n));
+    for (u32 j = 0; j < count; j++) cells[a.cellFrom + ti + j] = Cell{false, Val()};
+    clearStatesBelow(l, n);
+    writes.push(key(l.alloc, ti));
+  }
+
   // [conv.ptr]/3: a pointer to class `cls` converted to a pointer to its base class at the path of
   // base-specifiers `n` (`nN` steps), into `out`: the null pointer value stays null; a pointer to an
   // object of the class points to its base class subobject, through a virtual base class the subobject of
@@ -1561,6 +1572,8 @@ struct Machine {
         setDyn(l, x.cls, static_cast<DynPhase>(x.op), prog.args.p + x.argsFrom, x.argsN);
         return true;
       case TK::SetState: return setStates(l, x);
+      // S57: a step of a folded initialization: the union has no active member
+      case TK::EndActive: endActive(l, l.pathN); return true;
       case TK::Ctor: return ctorInto(x, l, true);
       // [class.inhctor.init]/1: an initialization by an inherited constructor, a single call
       case TK::Inherit: return inheritInto(x, l, x.value);
@@ -3067,7 +3080,7 @@ struct Machine {
       case TK::ThisPtr: out = thisVal; return true;
       case TK::Ctor: case TK::Inherit: return noResult();
       case TK::Inherited: return internal("an inherited constructor outside its initialization");
-      case TK::SetDynamic: case TK::SetState: return internal("a step of construction outside an initialization");
+      case TK::SetDynamic: case TK::SetState: case TK::EndActive: return internal("a step of construction outside an initialization");
       case TK::Target: return internal("the initialization by a target constructor outside an initialization");
       case TK::FullStart: case TK::FullEnd: return internal("the mark of a full-expression outside a list of initializations");
       // the assignment of a base class subobject by an implicitly-defined assignment operator, which
@@ -3623,6 +3636,20 @@ struct Machine {
         }
         for (u32 j = 0; j < l.pathN; j++)
           if (unionAt(l, j)) activeZero(l, j);
+        // S57 (outsideCells): a union's record of its active member at its own path makes that member active, or none
+        if (unionAt(l, l.pathN)) {
+          if (v.kind != VK::Int) continue;
+          if (static_cast<long long>(v.i) < 0) {
+            u32 ti = cellIndex(ty, l.path, l.pathN);
+            u32 count = L.cellCount(types, typeAt(ty, l.path, l.pathN));
+            for (u32 j = 0; j < count; j++) cells[allocs[a].cellFrom + ti + j] = Cell{false, Val()};
+          } else if (l.pathN < kMaxPath) {
+            Loc m = l;
+            m.path[m.pathN++] = static_cast<u32>(v.i);
+            activeZero(m, l.pathN);
+          }
+          continue;
+        }
         u32 idx = cellIndex(ty, l.path, l.pathN);
         cells[allocs[a].cellFrom + idx] = Cell{true, v};
       }
@@ -4393,8 +4420,8 @@ void scalarOut(Machine& m, const Val& v, ConstResult& out) {
 }
 // objVals in Const.lean (S55): the constituent values of the object of type `ty` whose cells start at `off` in the
 // allocation `a` ([intro.object]/12), each with its path below `path` (`pn` steps), appended to `vals` (paths in `paths`);
-// false with the rule otherwise: a scalar without a value ErroneousResult ([expr.const.const]/4), a union without an
-// active member not in the reference yet.
+// false with the rule otherwise: a scalar without a value ErroneousResult ([expr.const.const]/4). S57: each union with the
+// record of its active member at its own path (~0 for none), a union without an active member having no other.
 // S56: an object of a dynamic class too, its records of the dynamic type no constituent values, the places of virtual base
 // classes among the bases holding no subobject, a most derived object's (`nv` false) virtual base class subobjects after its
 // members by their indices.
@@ -4420,7 +4447,14 @@ bool objVals(Machine& m, u32 a, TypeId ty, u32 off, u32* path, u32 pn, Vec<Const
     const ClassLayout* c = m.L.cls(t.cls);
     if (!c) return notYet("an object of a class without a layout at the constant mode's boundary");
     if (c->isUnion) {
-      if (!c0.init || c0.v.kind != VK::Int) return notYet("a result object with a union without an active member (the folded initialization would make its first member active)");
+      // S57: the record of its active member at its own path first (CVal.unionRec, ~0 for none), then the member's
+      // constituent values; a union without an active member has none ([intro.object]/12; before, not in the reference yet)
+      ConstScalar rec;
+      bool active = c0.init && c0.v.kind == VK::Int;
+      rec.v = active ? c0.v.i : ~0ull;
+      vals.push(ConstObjVal{paths.n, pn, rec});
+      for (u32 j = 0; j < pn; j++) paths.push(path[j]);
+      if (!active) return true;
       u32 k = static_cast<u32>(c0.v.i);
       if (k >= c->membersN) return notYet("a union whose record of its active member names no member");
       path[pn] = k;
