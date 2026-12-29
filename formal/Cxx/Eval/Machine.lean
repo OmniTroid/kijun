@@ -984,6 +984,23 @@ def derefPtr (p : Ptr) : M Loc :=
       let _ ← liveAlloc a
       pure { alloc := a, path := path }
 
+/-- The object a reference designates (`TExpr.refGlv`, S54), from the pointer value that stands for the reference: no
+check of its storage or its lifetime. [dcl.ref]/6's note: "The object designated by such a glvalue can be outside its
+lifetime"; binding a reference ([dcl.init.ref]/5), naming it, returning it ([stmt.return]/6) and passing it on perform no
+indirection ([expr.unary.op]/1), and the draft makes none of them undefined where the object's storage has ended
+(MODEL.md 9.1 [I]); the accesses check it ([basic.life]/7, /8: `readAt`, `writeAt`, `memberStep`, member function calls,
+`memAccess`). A reference never refers to the null pointer value or past the end of an object ([dcl.ref]/6's note: binding
+one is an indirection, `derefPtr`); those keep `derefPtr`'s messages. -/
+def refLoc (p : Ptr) : M Loc :=
+  match p with
+  | .null => ub "[expr.unary.op]/1" "indirection through a null pointer"
+  | .elem a path i n =>
+    if i < n then pure { alloc := a, path := path ++ [i] }
+    else ub "[expr.unary.op]/1" "indirection through a past-the-end pointer"
+  | .whole a path past =>
+    if past then ub "[expr.unary.op]/1" "indirection through a past-the-end pointer"
+    else pure { alloc := a, path := path }
+
 def arrayLen : Ty → Nat
   | .array _ _ n => n
   | _ => 1
@@ -1875,8 +1892,10 @@ def evalL (fuel : Nat) (c : Ctx) (e : TExpr) : M Loc :=
       let v ← evalR fuel c p
       derefPtr (← asPtr v)
     | .refGlv p => do
+      -- [dcl.ref]/6's note (S54): no indirection, so no check of the object's storage (`refLoc`); before S54 `derefPtr`,
+      -- which called a reference to an object whose storage had ended undefined where nothing accessed it
       let v ← evalR fuel c p
-      derefPtr (← asPtr v)
+      refLoc (← asPtr v)
     | .temp ty e => do
       -- [conv.rval]: the prvalue initializes the temporary, its result object
       let a ← alloc ty (noCells (← get).layouts ty)

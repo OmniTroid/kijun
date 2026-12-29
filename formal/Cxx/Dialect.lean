@@ -1199,6 +1199,16 @@ def catalogue : List Entry := [
     behavior := "GCC 16 accepts the static_assert (true); Clang rejects it."
     switch := none
     clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "constexpr-indirection-dangling-pointer", kind := .extension, rules := ["[basic.compound]/6", "[expr.unary.op]/1", "[expr.const.core]/2"]
+    standard := "An indirection through a pointer value that is not valid in the context of the evaluation (a pointer to a local of a function whose call has ended: the duration of its region of storage has ended) has undefined behavior, so an evaluation performing it is not a core constant expression, even where the lvalue is only bound to a reference: `const int& r = *f();` in a constexpr function's body for `constexpr const int* f() { int x = 1; return &x; }` (S54; a reference's own glvalue designating such an object is no indirection, [dcl.ref]/6)."
+    behavior := "Clang 21 and GCC 16 accept the static_assert (true)."
+    switch := none
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "return-parameter-reference-null", kind := .nonconforming, rules := ["[expr.call]/7", "[stmt.return]/6", "[dcl.ref]/6"]
+    standard := "Where the implementation-defined end of a parameter's lifetime is the end of the full-expression containing the call (the Itanium choice for a parameter of a class with a destructor that is not trivial, MODEL.md 14), the reference to the parameter that `const S& self(S s) { return s; }` returns designates it until then: `self(S{3}).v` reads 3 (S54)."
+    behavior := "GCC 16 makes `return s;` return a reference to the null pointer value (its -Wreturn-local-addr transformation), so the read crashes; it destroys the parameter at the end of the full-expression all the same, and `const S& q = s; return q;` returns it."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
   { id := "past-the-end-complete-object-comparison-constant", kind := .extension, rules := ["[expr.eq]/4", "[expr.const.core]/2"]
     standard := "The equality comparison of a pointer past the end of one complete object with a pointer representing the address of another complete object has an unspecified result ([expr.eq]/4.1), so it is not a core constant expression: `a + 2 == b` for `int a[2], b[2];` in a constexpr function's body (S53)."
     behavior := "GCC 16 accepts it (false); Clang rejects it."

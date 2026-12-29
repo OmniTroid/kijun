@@ -1909,6 +1909,22 @@ struct Machine {
     return true;
   }
 
+  // refLoc in Machine.lean (S54): the object a reference designates, without derefPtr's check of its storage
+  // ([dcl.ref]/6's note); the accesses check it.
+  bool refLoc(const Ptr& p, Loc& l) {
+    if (p.kind == PK::Null) return ub("[expr.unary.op]/1", "indirection through a null pointer");
+    bool past = p.kind == PK::Elem ? p.idx >= p.bound : p.past;
+    if (past) return ub("[expr.unary.op]/1", "indirection through a past-the-end pointer");
+    l.alloc = p.alloc;
+    l.pathN = p.pathN;
+    for (u32 i = 0; i < p.pathN; i++) l.path[i] = p.path[i];
+    if (p.kind == PK::Elem) {
+      if (l.pathN >= kMaxPath) return internal("array nesting too deep");
+      l.path[l.pathN++] = p.idx;
+    }
+    return true;
+  }
+
   // Address of an object, [expr.unary.op]/3: an array element or another object.
   Ptr addrOf(const Loc& l) {
     Ptr p;
@@ -2396,10 +2412,11 @@ struct Machine {
         Ptr p;
         return evalPtr(x.a, old, rhs, p) && derefPtr(p, l);
       }
-      // the glvalue a reference designates (TExpr.refGlv, S54)
+      // the glvalue a reference designates (TExpr.refGlv, S54): no indirection, no check of the object's storage
+      // ([dcl.ref]/6's note; refLoc in Machine.lean)
       case TK::RefGlv: {
         Ptr p;
-        return evalPtr(x.a, old, rhs, p) && derefPtr(p, l);
+        return evalPtr(x.a, old, rhs, p) && refLoc(p, l);
       }
       case TK::Temp:
         // [conv.rval]: the prvalue initializes the temporary, its result object
