@@ -218,6 +218,12 @@ structure State where
   the evaluation (`TExpr.temp`), and of those a reference extends (`TExpr.extend`), for the boundary (S53). -/
   ctemps : List Nat := []
   cextends : List Nat := []
+  /-- In the constant mode (S55): the result object of the class prvalue evaluated (`constEvalObj`), when it is a variable's
+  object or a temporary's a reference extends, whose initialization this is: the object, whether it has static storage
+  duration, and the allocation the evaluation made for it, whose lifetime begins within the evaluation. A name of the
+  object in its own initializer designates it (`outsideVarF`), and the boundary gives a pointer into it as one into that
+  object (`resultAt`). -/
+  cresult : Option (Obj × Bool × Nat) := none
 
 /-- The machine's monad. A stop keeps the state reached, so the output written before it
 survives ([intro.abstract]/8: the observable behavior up to that point). -/
@@ -1404,8 +1410,8 @@ def indirect : Ty → Bool
 
 /-- In the constant mode (S52), [expr.const.core]/2 for the invocation of the function `f` that is not a member function
 or is a static one: "an invocation of a non-constexpr function" and "an invocation of an undefined constexpr function"
-by `Env.callWhy`, as semantic analysis says them at the point; the implementation's library, and results of class type
-(slice 3), not in the reference yet. -/
+by `Env.callWhy`, as semantic analysis says them at the point; the implementation's library not in the reference yet
+(before S55 also results of class type). -/
 def constInvoke (c : Ctx) (f : Lookup.FunId) : M Unit := do
   if let some cm := (← get).cmode then
     match cm.callWhy f false with
@@ -1413,13 +1419,13 @@ def constInvoke (c : Ctx) (f : Lookup.FunId) : M Unit := do
     | .unknown => notConst (.notYet "an invocation of a function of the implementation's library")
     | r => notConst r
     match c.prog.def? f with
-    | some d =>
-      -- S53: parameters and results of pointer, reference and pointer to member type are passed and returned as the
-      -- machine passes them (a reference parameter binds an outside object, an object created within the evaluation or
-      -- the temporary its argument materializes, [dcl.init.ref]/5, destroyed at the end of the full-expression containing
-      -- the call, [class.temporary]/6); parameters of class type are objects created within the evaluation (`alloc`)
-      if d.ret.hasClass then
-        notConst (.notYet "a result of class type (slice 3 of the constant evaluation of calls, CLAUDE.md \"Next\")")
+    -- S53: parameters and results of pointer, reference and pointer to member type are passed and returned as the
+    -- machine passes them (a reference parameter binds an outside object, an object created within the evaluation or
+    -- the temporary its argument materializes, [dcl.init.ref]/5, destroyed at the end of the full-expression containing
+    -- the call, [class.temporary]/6); parameters of class type are objects created within the evaluation (`alloc`); S55:
+    -- a result of class type initializes its result object in place, an object created within the evaluation (a
+    -- temporary, a local, a member of one) or the object `constEvalObj` evaluates the initialization of (before, a stop)
+    | some _ => pure ()
     | none => notConst (.notYet "an invocation of a constexpr function without its definition in the program's snapshot")
 
 /-- In the constant mode (S52): a throw-expression constructs an exception object, or rethrows, which no handler within
@@ -1547,6 +1553,9 @@ the dynamic type the snapshot does not give, is not in the reference yet (slice 
 def outsideVarF (fuel : Nat) (id : Obj) (g : Bool) : M Loc := do
   let s ← get
   let some cm := s.cmode | stop (.internal "an object outside the constant evaluation")
+  -- S55: the object whose initialization is evaluated, named in its own initializer
+  if let some (o, _, a) := s.cresult then
+    if o == id then return { alloc := a, path := [] }
   match s.outside.find? (·.obj == id), fuel with
   | some x, _ => pure { alloc := x.alloc, path := [] }
   | none, 0 => notConst (.notYet "a chain of pointer values of objects whose lifetime did not begin within the evaluation too long for the constant mode")
@@ -3156,7 +3165,11 @@ def run (t : Target) (prog : Program) (depth : Nat := 200000) : Result :=
       -- storage duration, in the reverse order of their deemed construction; [stmt.dcl]/4: a block
       -- variable only if it was constructed
       modify fun s => { s with terminating := true }
-      for a in (← get).constructed do
+      -- [basic.start.term]/3: an object with constant destruction after every other one (S55: those whose destruction
+      -- invokes a user-provided constexpr destructor, `Program.constDestruction`; the others' destruction has no effect)
+      let st ← get
+      let cd (a : Nat) : Bool := (st.globals.find? (·.2 == a)).any fun (id, _) => prog.constDestruction.contains id
+      for a in st.constructed.filter (!cd ·) ++ st.constructed.filter cd do
         let blockVar := ((← get).globals.find? (·.2 == a)).bind fun (id, _) =>
           if (prog.globals.find? (·.id == id)).any (·.block) then some id else none
         match blockVar with

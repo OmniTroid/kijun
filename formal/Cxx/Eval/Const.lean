@@ -69,6 +69,49 @@ def resultVal (s : State) : Val → Except NotConstant CVal
 (DESIGN.md "Termination"). -/
 def constFuel : Nat := 100000000
 
+/-- S55: a scalar of the result object of a class prvalue (`constEvalObj`) as a constant value: a pointer into that object
+itself (`State.cresult`) as one into the variable's or temporary's object it is (`CRoot.obj`, with its storage duration),
+any other value by `resultVal`. -/
+def resultValIn (s : State) : Val → Except NotConstant CVal
+  | .ptr (.elem a path i n) => match s.cresult with
+    | some (o, g, r) => if r == a then .ok (.ptr (CPtr.elem { root := .obj o g, path := path } i n false)) else resultVal s (.ptr (.elem a path i n))
+    | none => resultVal s (.ptr (.elem a path i n))
+  | .ptr (.whole a path past) => match s.cresult with
+    | some (o, g, r) => if r == a then .ok (.ptr (CPtr.elem { root := .obj o g, path := path } (if past then 1 else 0) 1 true)) else resultVal s (.ptr (.whole a path past))
+    | none => resultVal s (.ptr (.whole a path past))
+  | v => resultVal s v
+
+/-- S55: the constituent values of the object of type `ty` whose cells start at `off` among `cells` ([intro.object]/12: of a
+scalar its value; otherwise those of its direct subobjects other than inactive union members), each with its path below
+`path`: array elements in order, a class's members (its base class subobjects first) in order, a union's active member
+(the union's first cell records it; none active, not in the reference yet: the folded form would make its first member
+active). A scalar without a value (one no initialization reached, [basic.indet]/1) makes the prvalue no constant
+expression ([expr.const.const]/4, `NotConstant.erroneousResult`). An object of a dynamic class is not created within an
+evaluation of the constant mode (`dynSlice`). -/
+def objVals (L : Layouts) (cells : Array (Option Val)) : Nat → Ty → Nat → List Nat → Except NotConstant (List (List Nat × Val))
+  | 0, _, _, _ => .error (.notYet "an object nested too deeply for the constant mode's boundary")
+  | fuel + 1, .array _ e n, off, path =>
+    (List.range n).foldlM (fun acc i => do
+      pure (acc ++ (← objVals L cells fuel e (off + i * L.cellCount e) (path ++ [i])))) []
+  | fuel + 1, .classT id, off, path =>
+    match L.cls? id with
+    | none => .error (.notYet "an object of a class without a layout at the constant mode's boundary")
+    | some c =>
+      if c.dynamic then .error (.notYet dynSlice)
+      else if c.isUnion then
+        match cells[off]? with
+        | some (some (.int k)) =>
+          match c.members[k.toNat]? with
+          | some t => objVals L cells fuel t (off + L.cellIndex (.classT id) [k.toNat]) (path ++ [k.toNat])
+          | none => .error (.notYet "a union whose record of its active member names no member")
+        | _ => .error (.notYet "a result object with a union without an active member (the folded initialization would make its first member active)")
+      else c.members.zipIdx.foldlM (fun acc (t, k) => do
+        pure (acc ++ (← objVals L cells fuel t (off + L.cellIndex (.classT id) [k]) (path ++ [k])))) []
+  | _ + 1, _, off, path =>
+    match cells[off]? with
+    | some (some v) => .ok [(path, v)]
+    | _ => .error .erroneousResult
+
 /-- [expr.const.core]/2: `e` evaluated as a core constant expression in the machine's constant mode, at the point the
 query describes (S52): a fresh state (no output, no program start, `constPhase` unset), the program's snapshot, the
 objects whose lifetime did not begin within the evaluation made on demand (`outsideVar`), the open orders lexical
@@ -82,6 +125,58 @@ def constEvalCall (q : ConstQuery) (e : TExpr) : Except NotConstant CVal :=
                                       depth := q.depth, steps := q.steps } }
   match go.run s0 with
   | .ok v s => resultVal s v
+  | .error x _ => .error (stopWhy x)
+
+/-- S55 (DESIGN.md component 7's S55 [D]): the initialization of the subobject at `p`, of class type, of an object of type
+`ty` by the class prvalue `e` (a constructor's or a class result's initialization), evaluated as a core constant expression
+in the machine's constant mode, as `constEvalCall` evaluates a value: the object an allocation created within the
+evaluation, registered as the result object of the variable or temporary `obj` if given (`State.cresult`: its name in its
+own initializer designates it, and a pointer into it at the boundary points into that object), the subobject's
+construction not begun when a constructor initializes it (`TExpr.byCtor`; MODEL.md 9.1's `declUnconstructed`, so
+[class.cdtor]/1, /3 are checked as at run time), the initialization one full-expression (`fullExprD`: its temporaries
+destroyed at its end, [class.temporary]/4); its constituent values by their paths from the subobject (`objVals`), each a
+constant value by `resultValIn` ([expr.const.init]/2, /3 for pointers, as for a scalar result), or the rule it meets. -/
+def constEvalObj (q : ConstQuery) (obj : Option (Obj × Bool)) (ty : Ty) (p : List Nat) (e : TExpr) :
+    Except NotConstant (List (List Nat × CVal)) :=
+  let c : Ctx := { target := q.target, prog := q.prog, frame := {} }
+  let L := q.prog.layouts
+  let go : M Nat := do
+    let a ← alloc ty (noCells L ty)
+    if let some (o, g) := obj then modify fun s => { s with cresult := some (o, g, a) }
+    let loc : Loc := { alloc := a, path := p }
+    if e.byCtor then setStateAt loc .unconstructed
+    fullExprD constFuel c (initSub constFuel c loc e)
+    pure a
+  let s0 : State := { layouts := L, target := q.target, stepLimit := 64 * q.steps + 1000000,
+                      cmode := some { consts := q.consts, callWhy := q.callWhy, notUsable := q.notUsable,
+                                      depth := q.depth, steps := q.steps } }
+  match go.run s0 with
+  | .ok a s =>
+    match s.allocs[a]? with
+    | none => .error (.notYet "an internal stop of the abstract machine (the result object's allocation)")
+    | some al => do
+      let vs ← objVals L al.cells 1000 (L.typeAt ty p) (L.cellIndex ty p) []
+      vs.mapM fun (q, v) => do pure (q, ← resultValIn s v)
+  | .error x _ => .error (stopWhy x)
+
+/-- S55: [expr.const.defns]/3's hypothetical expression `E` "whose only effect is to destroy" the object `o` of type `ty`
+(with static storage duration if `static`), evaluated as a core constant expression in the machine's constant mode "if
+the lifetime of `a` and its non-mutable subobjects ... were considered to start within `E`": the object an allocation with
+the values `Consts.vals` has (`outsideVar`, so a pointer value of it into itself designates it), then no longer an object
+whose lifetime did not begin within the evaluation (its reads and modifications constant), destroyed by its class's plan
+(`destroyObj`: its destructor's body, then its subobjects, [class.dtor]/13; an array's elements in the reverse order) in one
+full-expression; `ok` if it is a core constant expression, else the rule it meets. -/
+def constEvalDestroy (q : ConstQuery) (o : Obj) (static : Bool) (ty : Ty) : Except NotConstant Unit :=
+  let c : Ctx := { target := q.target, prog := q.prog, frame := {} }
+  let go : M Unit := do
+    let loc ← outsideVar o static
+    modify fun s => { s with outside := s.outside.filter (·.alloc != loc.alloc) }
+    fullExprD constFuel c (destroyObj constFuel c loc ty)
+  let s0 : State := { layouts := q.prog.layouts, target := q.target, stepLimit := 64 * q.steps + 1000000,
+                      cmode := some { consts := q.consts, callWhy := q.callWhy, notUsable := q.notUsable,
+                                      depth := q.depth, steps := q.steps } }
+  match go.run s0 with
+  | .ok () _ => .ok ()
   | .error x _ => .error (stopWhy x)
 
 end Cxx.Eval

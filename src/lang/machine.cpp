@@ -130,6 +130,12 @@ struct Machine {
   // usable in constant expressions.
   struct Outside { Obj o; u32 alloc; bool usable; bool isStatic; };
   Vec<Outside> outside;
+  // State.cresult (S55): the result object of the class prvalue constEvalObj evaluates, when it is a variable's or a
+  // temporary's whose initialization this is: the object, its storage duration, and the allocation made for it.
+  bool cres = false;
+  Obj cresObj;
+  bool cresStatic = false;
+  u32 cresAlloc = 0;
   // State.cstrs (S53): the string literal objects of the evaluation, the TK::StrLit expression whose units each holds,
   // and whether a pointer value from outside the evaluation designates it (one per conversion) or an evaluation of the
   // string-literal within the evaluation created it (one per evaluation; constStr).
@@ -3259,6 +3265,20 @@ struct Machine {
   // dynSlice in Machine.lean: an object whose records of the dynamic type the constant mode does not set yet (S53, S55).
   static constexpr const char* dynSlice = "an object of a polymorphic class or of a class with a virtual base class created within the evaluation (slice 3 of the constant evaluation of calls, CLAUDE.md \"Next\")";
   static constexpr const char* libraryCall = "an invocation of a function of the implementation's library";
+  // TExpr.byCtor in Elab.lean (Sema::byCtor): an initialization by a constructor, whose construction states begin
+  // unconstructed (constEvalObj, S55).
+  bool byCtor(u32 e, u32 fuel = 1000) const {
+    if (e == NONE || fuel == 0) return false;
+    const TExpr& x = prog.exprs[e];
+    switch (x.kind) {
+      case TK::Ctor: case TK::Inherit: case TK::Inherited: return true;
+      case TK::SetState: return static_cast<CState>(x.op) == CState::Started;
+      case TK::AsBase:
+      case TK::InThis:
+      case TK::Target: return byCtor(x.a, fuel - 1);
+      default: return false;
+    }
+  }
   // constCtor in Machine.lean (S55): [expr.const.core]/2 for the invocation of the constructor `fn` that initializes the
   // object at `l`, before any step of it, by Env.callWhy at the point (the implicitly defined and defaulted ones Unknown,
   // constexpr, invoked; the implementation's library NotYet); an object of a polymorphic class or of a class with a
@@ -3292,9 +3312,8 @@ struct Machine {
     if (r != NotConst::ConstexprCall) return notConst(r);
     if (!f) return notConst(NotConst::NotYet, "an invocation of a constexpr function without its definition in the program's snapshot");
     // S53: parameters and results of pointer, reference and pointer to member type are passed and returned as the
-    // machine passes them; parameters of class type are objects created within the evaluation
-    if (hasClass(f->ret))
-      return notConst(NotConst::NotYet, "a result of class type (slice 3 of the constant evaluation of calls, CLAUDE.md \"Next\")");
+    // machine passes them; parameters of class type are objects created within the evaluation; S55: a result of class
+    // type initializes its result object in place (before, a stop)
     return true;
   }
   // Whether an object of the type is or has a subobject of a dynamic class (hasDynamic in Machine.lean, S53).
@@ -3383,6 +3402,8 @@ struct Machine {
   // pointer and pointer to member type (valOfC; the objects they point into made outside objects in turn, each
   // registered before its values are converted); an object of a dynamic class is not in the reference yet (slice 3).
   bool outsideVarF(Obj id, bool isStatic, u32& a, u32 fuel) {
+    // S55: the object whose initialization is evaluated, named in its own initializer
+    if (cres && cresObj == id) { a = cresAlloc; return true; }
     for (u32 i = 0; i < outside.n; i++)
       if (outside[i].o == id) { a = outside[i].alloc; return true; }
     if (fuel == 0) return notConst(NotConst::NotYet, "a chain of pointer values of objects whose lifetime did not begin within the evaluation too long for the constant mode");
@@ -3437,6 +3458,14 @@ struct Machine {
     out.c.single = p.kind == PK::Whole;
     out.c.idx = p.kind == PK::Whole ? (p.past ? 1 : 0) : p.idx;
     out.c.bound = p.kind == PK::Whole ? 1 : p.bound;
+    // resultValIn (S55): into the result object constEvalObj evaluates, as into the variable's or temporary's object
+    if (cres && p.alloc == cresAlloc) {
+      out.ok = true;
+      out.c.root = ConstScalar::Root::Obj;
+      out.c.obj = cresObj;
+      out.c.isStatic = cresStatic;
+      return;
+    }
     for (u32 i = 0; i < outside.n; i++)
       if (outside[i].alloc == p.alloc) {
         out.ok = true;
@@ -3991,8 +4020,17 @@ struct Machine {
     // duration, in the reverse order of their deemed construction; [stmt.dcl]/4: a block variable only
     // if it was constructed
     terminating = true;
+    // [basic.start.term]/3: an object with constant destruction after every other one (S55: those whose destruction
+    // invokes a user-provided constexpr destructor, Program.constDestruction; the others' destruction has no effect)
+    auto cd = [&](u32 gi) {
+      for (u32 i = 0; i < prog.constDestruction.n; i++)
+        if (prog.constDestruction[i] == prog.globals[gi].obj) return true;
+      return false;
+    };
+    for (u32 pass = 0; pass < 2; pass++)
     for (u32 k = constructed.n; k > 0; k--) {
       u32 gi = constructed[k - 1];
+      if (cd(gi) != (pass == 1)) continue;
       if (prog.globals[gi].block) staticPhase[gi] = 3;
       u32 a = globals[gi].alloc;
       if (allocs[a].live && needsDtor(allocs[a].ty) && !destroyObj(Loc{a, {}, 0}, allocs[a].ty)) return false;
@@ -4088,6 +4126,188 @@ void constEvalCall(const Target& t, const Program& prog, Types& types, const Con
     case VK::Obj: notYet("%s", "a result of class type (slice 3 of the constant evaluation of calls, CLAUDE.md \"Next\")"); return;
     default: notYet("%s", "a result that is not a value"); return;
   }
+}
+
+namespace {
+// stopWhy in Const.lean for a machine that stopped (S52; shared by constEvalCall, constEvalObj and constEvalDestroy, S55).
+void stopWhyOf(const Machine& m, ConstResult& out) {
+  auto notYet = [&](const char* fmt, const char* a) {
+    out.why = NotConst::NotYet;
+    snprintf(out.msg, sizeof out.msg, fmt, a);
+  };
+  const char* msg = m.stopMsg;
+  auto after = [&](const char* k) { return msg + strlen(k) + 2; };
+  if (strncmp(msg, "notconst:", 9) == 0) {
+    out.why = m.cwhy;
+    snprintf(out.msg, sizeof out.msg, "%s", m.cmsg);
+  } else if (strncmp(msg, "undefined:", 10) == 0 || strncmp(msg, "erroneous:", 10) == 0) {
+    out.why = NotConst::Operation;
+    snprintf(out.msg, sizeof out.msg, "%s", after("undefined"));
+  } else if (strncmp(msg, "unspecified:", 12) == 0) {
+    out.why = NotConst::Unspecified;
+  } else if (strncmp(msg, "limit:", 6) == 0) {
+    notYet("a limit of the abstract machine (%s)", after("limit"));
+  } else if (strncmp(msg, "internal:", 9) == 0) {
+    notYet("an internal stop of the abstract machine (%s)", after("internal"));
+  } else if (strncmp(msg, "terminate:", 10) == 0) {
+    out.why = NotConst::Exception;
+  } else if (strncmp(msg, "not in the reference yet:", 25) == 0) {
+    notYet("%s", after("not in the reference yet"));
+  } else {
+    notYet("an internal stop of the abstract machine (%s)", msg);
+  }
+}
+// resultVal in Const.lean for a scalar (S52, S53; S55's resultValIn through resultPtr's check of the result object).
+void scalarOut(Machine& m, const Val& v, ConstResult& out) {
+  switch (v.kind) {
+    case VK::Int:
+      out.ok = true;
+      out.v = v.i;
+      out.c.k = ConstScalar::K::Int;
+      out.c.v = v.i;
+      return;
+    case VK::Ptr: m.resultPtr(v.p, out); return;
+    case VK::MemPtr: {
+      out.ok = true;
+      out.c.k = ConstScalar::K::MemPtr;
+      memptr::MemPtrV mp;
+      out.c.mpNull = !Machine::memPtrOf(v.p, mp);
+      if (!out.c.mpNull) {
+        out.c.mpCls = mp.cls;
+        out.c.upN = mp.upN;
+        out.c.downN = mp.downN;
+        out.c.memberN = mp.memberN;
+        for (u32 i = 0; i < mp.n() && i < kMaxPath; i++) out.c.mpSteps[i] = mp.steps[i];
+      }
+      return;
+    }
+    default:
+      out.why = NotConst::NotYet;
+      snprintf(out.msg, sizeof out.msg, "%s", "a result that is not a value");
+      return;
+  }
+}
+// objVals in Const.lean (S55): the constituent values of the object of type `ty` whose cells start at `off` in the
+// allocation `a` ([intro.object]/12), each with its path below `path` (`pn` steps), appended to `vals` (paths in `paths`);
+// false with the rule otherwise: a scalar without a value ErroneousResult ([expr.const.const]/4), a union without an
+// active member not in the reference yet.
+bool objVals(Machine& m, u32 a, TypeId ty, u32 off, u32* path, u32 pn, Vec<ConstObjVal>& vals, Vec<u32>& paths,
+             ConstResult& out, u32 fuel) {
+  auto notYet = [&](const char* msg) {
+    out.why = NotConst::NotYet;
+    snprintf(out.msg, sizeof out.msg, "%s", msg);
+    return false;
+  };
+  if (fuel == 0 || pn >= kMaxPath) return notYet("an object nested too deeply for the constant mode's boundary");
+  const Type& t = m.types[ty];
+  if (t.kind == TyKind::Array) {
+    u32 n = m.L.cellCount(m.types, t.inner);
+    for (u32 i = 0; i < t.bound; i++) {
+      path[pn] = i;
+      if (!objVals(m, a, t.inner, off + i * n, path, pn + 1, vals, paths, out, fuel - 1)) return false;
+    }
+    return true;
+  }
+  const Cell& c0 = m.cells[m.allocs[a].cellFrom + off];
+  if (t.kind == TyKind::Class) {
+    const ClassLayout* c = m.L.cls(t.cls);
+    if (!c) return notYet("an object of a class without a layout at the constant mode's boundary");
+    if (c->dynamic) return notYet(Machine::dynSlice);
+    if (c->isUnion) {
+      if (!c0.init || c0.v.kind != VK::Int) return notYet("a result object with a union without an active member (the folded initialization would make its first member active)");
+      u32 k = static_cast<u32>(c0.v.i);
+      if (k >= c->membersN) return notYet("a union whose record of its active member names no member");
+      path[pn] = k;
+      return objVals(m, a, m.L.member(*c, k), off + m.cellIndex(m.types.classT(t.cls), &k, 1), path, pn + 1, vals, paths,
+                     out, fuel - 1);
+    }
+    for (u32 k = 0; k < c->membersN; k++) {
+      path[pn] = k;
+      if (!objVals(m, a, m.L.member(*c, k), off + m.cellIndex(m.types.classT(t.cls), &k, 1), path, pn + 1, vals, paths,
+                   out, fuel - 1))
+        return false;
+    }
+    return true;
+  }
+  if (!c0.init) {
+    out.why = NotConst::ErroneousResult;
+    return false;
+  }
+  ConstResult r;
+  scalarOut(m, c0.v, r);
+  if (!r.ok) {
+    out = r;
+    return false;
+  }
+  vals.push(ConstObjVal{paths.n, pn, r.c});
+  for (u32 j = 0; j < pn; j++) paths.push(path[j]);
+  return true;
+}
+}  // namespace
+
+// constEvalObj in Const.lean (S55, DESIGN.md component 7's S55 [D]): the initialization of the subobject at `path`, of
+// class type, of an object of type `ty` by the class prvalue `e`, evaluated as a core constant expression in the
+// machine's constant mode: the object an allocation created within the evaluation, the result object of `obj` if given
+// (State.cresult), the subobject's construction not begun when a constructor initializes it (TExpr.byCtor), one
+// full-expression; its constituent values by their paths from the subobject, or the rule it meets.
+void constEvalObj(const Target& t, const Program& prog, Types& types, const ConstQuery& q, const Obj* obj, bool isStatic,
+                  TypeId ty, const u32* path, u32 pathN, u32 e, ConstResult& out, Vec<ConstObjVal>& vals, Vec<u32>& paths) {
+  Machine m(t, prog, types);
+  m.cq = &q;
+  m.stepLimit = 64ull * q.steps + 1000000;
+  out = ConstResult{};
+  u32 a = m.alloc(ty, false);
+  if (obj) {
+    m.cres = true;
+    m.cresObj = *obj;
+    m.cresStatic = isStatic;
+    m.cresAlloc = a;
+  }
+  Loc l{a, {}, pathN};
+  for (u32 i = 0; i < pathN; i++) l.path[i] = path[i];
+  if (m.byCtor(e)) m.setStateAt(l, CState::Unconstructed);
+  bool ok = m.full([&] { return m.initSub(l, e); });
+  if (m.stopped) {
+    stopWhyOf(m, out);
+    return;
+  }
+  if (!ok) {
+    out.why = NotConst::Exception;
+    return;
+  }
+  u32 buf[kMaxPath];
+  TypeId st = m.typeAt(ty, path, pathN);
+  if (objVals(m, a, st, m.cellIndex(ty, path, pathN), buf, 0, vals, paths, out, 1000)) out.ok = true;
+}
+
+// constEvalDestroy in Const.lean (S55): [expr.const.defns]/3's hypothetical expression destroying the object `o` of type
+// `ty`, its values those constant evaluation has, its lifetime considered to start within the evaluation.
+void constEvalDestroy(const Target& t, const Program& prog, Types& types, const ConstQuery& q, const Obj& o, bool isStatic,
+                      TypeId ty, ConstResult& out) {
+  Machine m(t, prog, types);
+  m.cq = &q;
+  m.stepLimit = 64ull * q.steps + 1000000;
+  out = ConstResult{};
+  u32 a = 0;
+  bool ok = m.outsideVar(o, isStatic, a);
+  if (ok) {
+    for (u32 i = 0; i < m.outside.n; i++)
+      if (m.outside[i].alloc == a) {
+        for (u32 j = i + 1; j < m.outside.n; j++) m.outside[j - 1] = m.outside[j];
+        m.outside.n--;
+        break;
+      }
+    ok = m.full([&] { return m.destroyObj(Loc{a, {}, 0}, ty); });
+  }
+  if (m.stopped) {
+    stopWhyOf(m, out);
+    return;
+  }
+  if (!ok) {
+    out.why = NotConst::Exception;
+    return;
+  }
+  out.ok = true;
 }
 
 int run(const Target& t, const Program& prog, const Types& types, FILE* out, FILE* outcome) {

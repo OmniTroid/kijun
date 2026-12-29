@@ -1178,6 +1178,10 @@ struct Program {
   // included, the temporaries a reference to const binds, and the type_info objects; the machine makes each a
   // const object at the end of its initialization ([dcl.type.cv]/4).
   Vec<Obj> constObjs;
+  // The objects with static storage duration that have constant destruction and whose destruction invokes a
+  // user-provided constexpr destructor (Program.constDestruction, S55): destroyed at termination after every other
+  // object with static storage duration ([basic.start.term]/3).
+  Vec<Obj> constDestruction;
   const TFun* def(lookup::FunId f) const { return f.v < defOf.n && defOf[f.v] != NONE ? &funs[defOf[f.v]] : nullptr; }
 };
 
@@ -1202,7 +1206,7 @@ int run(const Target& t, const Program& prog, const Types& types, FILE* out, FIL
 // Limit, Operation and NotYet are met by the machine's constant mode (S52), the last three with a message.
 enum class NotConst : u8 { Call, Read, Exception, Modification, Undefined, Automatic, Inactive, Unspecified, UnknownRef, ReadTemp, Upcast, Downcast, TempResult, TempPtr,
                            DynUnknown, DynUnknownVia, BadCast, BadCastUnreachable, BadTypeid, UndefinedConstexpr, ConstexprCall,
-                           StaticVar, Limit, Operation, NotYet, Unknown, NonUnique, LocalResult };
+                           StaticVar, Limit, Operation, NotYet, Unknown, NonUnique, LocalResult, ErroneousResult };
 
 // couldOverlap in Elab.lean (S53; S54: shared by semantic analysis's cmpPtr and the machine's nonUnique): whether one
 // string literal object could hold the code units `xs` (`xn` of them) and `ys` with the element `i` of the first and
@@ -1282,6 +1286,16 @@ struct ConstResult {
 // constEvalCall in Const.lean: `e` evaluated as a core constant expression in the machine's constant mode
 // ([expr.const.core]/2, [dcl.constexpr]/4), at the point the query describes.
 void constEvalCall(const Target& t, const Program& prog, Types& types, const ConstQuery& q, u32 e, ConstResult& out);
+// A constituent value of the result object of constEvalObj (S55): its path from the subobject (in `paths`) and value.
+struct ConstObjVal { u32 pathFrom, pathN; ConstScalar c; };
+// constEvalObj in Const.lean (S55): the initialization of the subobject at `path`, of class type, of an object of type
+// `ty` by the class prvalue `e`, the result object that of `obj` if given; its constituent values in `vals` (`out.ok`),
+// or the rule it meets (`out.why`).
+void constEvalObj(const Target& t, const Program& prog, Types& types, const ConstQuery& q, const Obj* obj, bool isStatic,
+                  TypeId ty, const u32* path, u32 pathN, u32 e, ConstResult& out, Vec<ConstObjVal>& vals, Vec<u32>& paths);
+// constEvalDestroy in Const.lean (S55): [expr.const.defns]/3's hypothetical expression destroying the object `o`.
+void constEvalDestroy(const Target& t, const Program& prog, Types& types, const ConstQuery& q, const Obj& o, bool isStatic,
+                      TypeId ty, ConstResult& out);
 
 // Integer arithmetic of the abstract machine, shared by constant evaluation and execution
 // (mirrors formal/Cxx/Sema/IntArith.lean). Values are 64-bit patterns extended per their

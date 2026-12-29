@@ -597,6 +597,10 @@ structure Program where
   makes each a const object at the end of its initialization (`Alloc.const`, [dcl.type.cv]/4); the temporaries
   of full-expressions are `TExpr.constObj`, string literal objects const by their type ([lex.string]/1). -/
   constObjs : List Obj := []
+  /-- The objects with static storage duration that have constant destruction and whose destruction invokes a
+  user-provided constexpr destructor (`Env.constDestruction`, S55): destroyed at termination after every other object with
+  static storage duration, in the reverse order of their deemed construction ([basic.start.term]/3). -/
+  constDestruction : List Obj := []
 
 /-- The operands of a typed expression. -/
 def _root_.Cxx.TExpr.kids : TExpr → List TExpr
@@ -1421,6 +1425,11 @@ inductive NotConstant where
   not enclose the point (the function is undefined in its own body, [expr.const.core]/2; S53). Its storage duration has
   ended, so the pointer value is not valid in the context of a later evaluation ([basic.compound]/6). -/
   | localResult
+  /-- [expr.const.const]/4: "A core constant expression is a constant expression unless it is a prvalue whose result object
+  has a constituent value that ... is indeterminate or erroneous": the result object of a class prvalue the machine's
+  constant mode evaluates (S55) has a scalar no initialization reached, other than an inactive union member's
+  ([intro.object]/12, [basic.indet]/1). -/
+  | erroneousResult
   | unknown
   deriving DecidableEq, Repr
 
@@ -1588,6 +1597,24 @@ structure Env where
   of [expr.const.core]/2 that evaluation meets. Set by `translateWithLog` (`Eval.constEvalCall`); without it, every
   such evaluation is not in the reference yet, as before S52. -/
   constHook : ConstQuery → TExpr → Except NotConstant CVal := fun _ _ => .error .constexprCall
+  /-- S55: the machine's constant mode on the initialization of an object of class type: the values of the scalars of the
+  subobject at the path, of class type, of an object of the type (its constituent values, by their paths from the
+  subobject), after the class prvalue initializes it as its result object, the object of the variable or temporary
+  given if any (DESIGN.md component 7's S55 [D]). Set by `translateWithLog` (`Eval.constEvalObj`); without it, not in the
+  reference yet, as before S55. -/
+  constObjHook : ConstQuery → Option (Obj × Bool) → Ty → List Nat → TExpr → Except NotConstant (List (List Nat × CVal)) :=
+    fun _ _ _ _ _ => .error .constexprCall
+  /-- S55: the machine's constant mode on the hypothetical expression of [expr.const.defns]/3 whose only effect is to
+  destroy the object (with static storage duration if so) of the type, whose values `Consts.vals` has, its lifetime
+  considered to start within the evaluation. Set by `translateWithLog` (`Eval.constEvalDestroy`); without it, not in the
+  reference yet, as before S55. -/
+  constDtorHook : ConstQuery → Obj → Bool → Ty → Except NotConstant Unit := fun _ _ _ _ => .error .constexprCall
+  /-- S55: the objects with static storage duration that have constant destruction ([expr.const.defns]/3) and whose
+  destruction invokes a user-provided constexpr destructor: the constexpr variables and the temporaries constexpr
+  references are bound to, whose constant destruction [dcl.constexpr]/6 requires and analysis evaluated
+  (`Env.constexprVar`), destroyed at termination after every other object with static storage duration
+  ([basic.start.term]/3; `Program.constDestruction`). -/
+  constDestruction : List Obj := []
 
 /-- Whether scope `s` is a namespace scope, the global scope included, by the event that opened it. -/
 def Env.isNsScope (env : Env) (s : Lookup.ScopeId) : Bool :=
@@ -2377,7 +2404,7 @@ def Env.after (outer inner : Env) : Env :=
                methods := inner.methods, bodies := inner.bodies, defined := inner.defined, staticsDefined := inner.staticsDefined,
                fns := inner.fns, decls := inner.decls, point := inner.point, staticGlobals := inner.staticGlobals,
                nothrowFns := inner.nothrowFns, implClasses := inner.implClasses, funs := inner.funs,
-               locals := inner.locals, constObjs := inner.constObjs,
+               locals := inner.locals, constObjs := inner.constObjs, constDestruction := inner.constDestruction,
                -- the classes whose destruction is not constexpr, kept with the complete classes (S48)
                consts := { outer.consts with userDtors := inner.consts.userDtors, cxDtors := inner.consts.cxDtors, dyn := inner.consts.dyn,
                                              typeInfoEq := inner.consts.typeInfoEq, badCast := inner.consts.badCast } }
@@ -4996,6 +5023,7 @@ def NotConstant.message : NotConstant → String
   | .notYet m => s!"its constant evaluation reaches {m}, which is not in the reference yet"
   | .nonUnique => "it compares for equality pointers into two string literal objects, potentially non-unique objects associated with different evaluations of string-literals, that could both point to the same offset within one such object ([expr.const.core]/2, [basic.compound]/4, [lex.string]/9)"
   | .localResult => "its result points to or past an object with automatic storage duration created within its evaluation, which is not constexpr-referenceable where the result is used ([expr.const.init]/2, /3, [basic.compound]/6)"
+  | .erroneousResult => "its result object has a constituent value that is erroneous: a scalar its initialization does not initialize ([expr.const.const]/4, [intro.object]/12, [basic.indet]/1)"
   | .unknown => "the subset cannot decide"
 
 /-- Whether a verdict is one the machine's constant mode decides, at the point (`Env.constCall`): the invocation of a
@@ -5291,12 +5319,28 @@ invokes without a definition's `constexpr` (`constCtor`, `constDtor`; `constInvo
 def Env.constCallWhy (env : Env) (f : Lookup.FunId) (virt : Bool) : NotConstant :=
   if env.implFun f then .notYet "an invocation of a function of the implementation's library" else env.callWhy f virt
 
+/-- The query of the machine's constant mode at the point (S52; S55 shared by `Env.constCall` and `Env.constObjCall`). -/
+def Env.constQuery (env : Env) : ConstQuery :=
+  { target := env.target, prog := env.snapshot, consts := env.consts, callWhy := env.constCallWhy,
+    notUsable := env.notUsable, depth := env.policy.constexprDepth, steps := env.policy.constexprSteps }
+
 /-- The machine's constant mode on `e` at the point (S52, DESIGN.md component 7): the evaluation of a core constant
 expression that invokes a defined constexpr function ([dcl.constexpr]/4: the result of an equivalent non-constexpr
 function), through `Env.constHook`. -/
 def Env.constCall (env : Env) (e : TExpr) : Except NotConstant CVal :=
-  env.constHook { target := env.target, prog := env.snapshot, consts := env.consts, callWhy := env.constCallWhy,
-                  notUsable := env.notUsable, depth := env.policy.constexprDepth, steps := env.policy.constexprSteps } e
+  env.constHook env.constQuery e
+
+/-- S55: the machine's constant mode on the initialization by the class prvalue `e` of the subobject at `p`, of class
+type, of an object of type `ty` that is the object `obj` if given (a variable or a temporary a reference extends, with
+static storage duration if so): the constituent values of the subobject by their paths from it (`Env.constObjHook`). -/
+def Env.constObjCall (env : Env) (obj : Option (Obj × Bool)) (ty : Ty) (p : List Nat) (e : TExpr) :
+    Except NotConstant (List (List Nat × CVal)) :=
+  env.constObjHook env.constQuery obj ty p e
+
+/-- S55: [expr.const.defns]/3's hypothetical expression destroying the object `o` of type `ty`, its values those
+`Env.consts` has (`Env.constDtorHook`). -/
+def Env.constDestroy (env : Env) (o : Obj) (static : Bool) (ty : Ty) : Except NotConstant Unit :=
+  env.constDtorHook env.constQuery o static ty
 
 /-- The constant value of `e` at the point (S52): today's pure evaluators' (`constEval`, `constPtr`, `constMemPtr`)
 where one gives a value; otherwise, only where the first rule `whyNot` meets is the invocation of a defined constexpr
@@ -5376,6 +5420,24 @@ def Env.constStop (env : Env) (e : TExpr) (required : Bool := true) : Except Err
   else match whyNot t env.layouts env.consts env.notUsable env.callWhy 1000 e with
   | .unknown => err env "the constant evaluation of an expression with a temporary object of class type created within it is not in the reference yet (MODEL.md 9.2)"
   | r => if r.stops then err env s!"the constant evaluation of an expression with a temporary object of class type created within it is not in the reference yet: {r.message}" else pure ()
+
+/-- S55: `Env.constStop` for the initialization `e` of the subobject at `p` of the variable with static storage duration
+`g` whose initialization is dynamic: of a subobject of class type by a constructor or a class result, the machine's
+constant mode evaluates the initialization of an object (`Env.constObjCall`, as `Env.foldValue` does); a stop stays one,
+a rule leaves the dynamic initialization (`erroneousResult` among them, [expr.const.const]/4: `S s(5);` whose constexpr
+constructor leaves a member uninitialized). -/
+def Env.constStopInit (env : Env) (g : TGlobal) (p : List Nat) (e : TExpr) : Except Err Unit := do
+  match env.layouts.typeAt g.ty p with
+  | .classT _ =>
+    if (whyNot env.target env.layouts env.consts env.notUsable env.callWhy 1000 e).machine then
+      env.constImpl e
+      match env.constObjCall (some (g.id, true)) g.ty p e with
+      | .ok _ => pure ()
+      | .error r =>
+        if r.stops then err env s!"the constant evaluation of a call of a constexpr function is not in the reference yet: {r.message}"
+        else pure ()
+    else env.constStop e false
+  | _ => env.constStop e false
 
 /-- Whether converting `r` to `to` is a narrowing conversion ([dcl.init.list]/7). A source
 that is not a constant expression narrows unless every value of its type converts
@@ -7540,12 +7602,23 @@ def Env.constexprVar (env env' : Env) (n : String) (id : VarId) (ty : Ty) (stati
     for (_, e) in all do env.constImpl e
     env.constexprError n r
   | none =>
-    -- [dcl.constexpr]/6: constant destruction ([expr.const.init]); one that invokes a user-provided constexpr destructor
-    -- is not in the reference yet (`Consts.cxDtors`; S51)
-    if ((destroyedClass ty).bind fun c => env'.consts.cxDtors.lookup c).isSome then
-      return ← err env s!"the constant destruction of the constexpr variable '{n}', which invokes a user-provided constexpr destructor, is not in the reference yet"
     let env' := { env' with potential := (id, true) :: env'.potential, cxVars := id :: env'.cxVars }
-    if env'.consts.vals.any (·.1 == .var id) then pure env' else pure (env'.storeConst id ty inits)
+    let env' := if env'.consts.vals.any (·.1 == .var id) then env' else env'.storeConst id ty inits
+    -- [dcl.constexpr]/6: "A constexpr variable that is an object, as well as any temporary to which a constexpr reference
+    -- is bound, shall have constant destruction" ([expr.const.defns]/3): where its destruction invokes a user-provided
+    -- constexpr destructor (`Consts.cxDtors`; a destruction that invokes none has no effect, S40's [I]), the hypothetical
+    -- expression that destroys it, its lifetime considered to start within it, evaluated in the machine's constant mode
+    -- (S55, `Env.constDestroy`; S51 to S54 stopped here); such an object is destroyed at termination after the others
+    -- ([basic.start.term]/3, `Env.constDestruction`)
+    let objs := (match ty with | .ref .. => [] | _ => [(Obj.var id, ty)]) ++
+      ((inits.flatMap fun (_, e) => reachedExtends env'.target L env'.consts 1000 e).map fun (tid, tt, _) => (Obj.temp tid, tt))
+    objs.foldlM (fun env' (o, t) => do
+      if ((destroyedClass t).bind fun c => env'.consts.cxDtors.lookup c).isNone then return env'
+      match env'.constDestroy o static t with
+      | .ok () => pure (if static then { env' with constDestruction := o :: env'.constDestruction } else env')
+      | .error r =>
+        if r.stops then err env s!"the constant destruction of the constexpr variable '{n}' is not in the reference yet: {r.message}"
+        else err env s!"the constexpr variable '{n}' does not have constant destruction: {r.message} ([dcl.constexpr]/6, [expr.const.defns]/3)") env'
 
 /-- [expr.const.init]/6, /7: a reference is potentially-constant, so one declared with an initializer is usable in
 constant expressions if it is constant-initialized (/4, /5): its initialization (`inits`, and the temporary `tmp` it
@@ -7695,22 +7768,42 @@ def Env.litOfVal (env : Env) (t : Ty) (v : CVal) : Option TExpr :=
       if i == 0 then some (.addr glv) else some (.index (env.layouts.typeAt rt a.path) false (.addr glv) (.intLit .long 1))
     else some (.index (env.layouts.typeAt rt (a.path ++ [0])) false (.decay glv) (.intLit .long (Int.ofNat i)))
 
+/-- S55: the folded form of the initialization of an object of class `c` whose constituent values are `vals` (by their paths
+from it): `TExpr.build` of the literals of its scalars (`Env.litOfVal` of each scalar's type), which zero-initializes the
+object and writes them, each write through a union making the member it goes through active ([dcl.init.aggr]/8 as the
+machine performs a `build`), so its constant initialization ([basic.start.static]/2), `Env.storeConst` and the machine's
+constant phase invoke no function, and a run-time initialization writes the values without invoking one either
+([dcl.constexpr]/4: the result an equivalent non-constexpr invocation would give). It records no construction state: an
+object no constructor initializes is within its lifetime ([basic.life]/1), as after its constructor (MODEL.md 9.2 [D]). -/
+def Env.foldObject (env : Env) (c : ClassId) (vals : List (List Nat × CVal)) : Except NotConstant TExpr := do
+  let lits ← vals.mapM fun (q, v) => match (cellTy env.layouts (.classT c) q).bind (env.litOfVal · v) with
+    | some x => .ok (q, x)
+    | none => .error (.notYet "a value of a scalar of an object of class type that the folded initialization does not write")
+  pure (.build (.classT c) lits)
+
 /-- S52 (`Env.foldStep` before S54): an expression of the initialization of an object of type `ty` at path `p` whose
 constant evaluation invokes a defined constexpr function, replaced by the literal of the value the machine's constant mode
 gives at the point (`Env.constCall`, `Env.litOfVal` of the scalar's type at its path); the first rule the evaluation
-meets otherwise; any other expression unchanged. -/
-def Env.foldValue (env : Env) (ty : Ty) (pe : List Nat × TExpr) : Except NotConstant (List Nat × TExpr) :=
+meets otherwise; any other expression unchanged. S55: a subobject of class type (a constructor's or a class result's
+initialization) by the values of its scalars the constant mode gives (`Env.constObjCall`, the object `obj` its result
+object's complete object if given), folded by `Env.foldObject`. -/
+def Env.foldValue (env : Env) (ty : Ty) (pe : List Nat × TExpr) (obj : Option (Obj × Bool) := none) :
+    Except NotConstant (List Nat × TExpr) :=
   let t := env.target
   let L := env.layouts
   let (p, e) := pe
   if (constEval t L env.consts e).isSome || (constPtr t L env.consts e).isSome || (constMemPtr t L env.consts e).isSome then
     .ok (p, e)
   else if !(whyNot t L env.consts env.notUsable env.callWhy 1000 e).machine then .ok (p, e)
-  else do
-    let v ← env.constCall e
-    match (cellTy L ty p).bind (env.litOfVal · v) with
-    | some x => .ok (p, x)
-    | none => .error (.notYet "a value that is not a scalar of the object it initializes")
+  else match L.typeAt ty p with
+    | .classT c => do
+      let vals ← env.constObjCall obj ty p e
+      pure (p, ← env.foldObject c vals)
+    | _ => do
+      let v ← env.constCall e
+      match (cellTy L ty p).bind (env.litOfVal · v) with
+      | some x => .ok (p, x)
+      | none => .error (.notYet "a value that is not a scalar of the object it initializes")
 
 /-- S54: `e` with the initializer of each temporary a reference extends that its constant evaluation reaches, by the
 choices of `reachedExtends` (a glvalue conditional's operand its constant condition selects, a comma's right operand, the
@@ -7725,10 +7818,10 @@ def Env.foldExtends (env : Env) : Nat → TExpr → Except NotConstant TExpr
   | fuel + 1, e =>
     match e with
     | .extend tmp g ty (.build t inits) => do
-      let inits ← inits.mapM fun (p, x) => do env.foldValue ty (p, ← env.foldExtends fuel x)
+      let inits ← inits.mapM fun (p, x) => do env.foldValue ty (p, ← env.foldExtends fuel x) (some (.temp tmp, g))
       pure (.extend tmp g ty (.build t inits))
     | .extend tmp g ty v => do
-      let (_, v) ← env.foldValue ty ([], ← env.foldExtends fuel v)
+      let (_, v) ← env.foldValue ty ([], ← env.foldExtends fuel v) (some (.temp tmp, g))
       pure (.extend tmp g ty v)
     | .constObj x => do pure (.constObj (← env.foldExtends fuel x))
     | .build t inits => do pure (.build t (← inits.mapM fun (p, x) => do pure (p, ← env.foldExtends fuel x)))
@@ -7755,7 +7848,8 @@ function; the first rule an evaluation meets otherwise. The other expressions ar
 temporaries a reference extends that the evaluation reaches are folded first (`Env.foldExtends`, which leaves an expression
 without such a temporary, or with one whose initializer needs no call, unchanged), and the expression is judged: where no call is left, it is kept with its folded temporaries (`const int& r = f();`; before, the constant
 mode's result pointed into a temporary a reference extends within the evaluation, a stop). -/
-def Env.foldStep (env : Env) (ty : Ty) (pe : List Nat × TExpr) : Except NotConstant (List Nat × TExpr) :=
+def Env.foldStep (env : Env) (ty : Ty) (pe : List Nat × TExpr) (obj : Option (Obj × Bool) := none) :
+    Except NotConstant (List Nat × TExpr) :=
   let t := env.target
   let L := env.layouts
   let (p, e) := pe
@@ -7765,11 +7859,11 @@ def Env.foldStep (env : Env) (ty : Ty) (pe : List Nat × TExpr) : Except NotCons
     if (constEval t L env.consts e).isSome || (constPtr t L env.consts e).isSome || (constMemPtr t L env.consts e).isSome then
       .ok (p, e)
     else if !(whyNot t L env.consts env.notUsable env.callWhy 1000 e).machine then .ok (p, e)
-    else env.foldValue ty (p, e)
+    else env.foldValue ty (p, e) obj
 
 /-- The initialization `inits` with every expression folded by `Env.foldStep` (S52), the first rule met otherwise. -/
-def Env.foldCalls (env : Env) (ty : Ty) (inits : Inits) : Except NotConstant Inits :=
-  inits.mapM (env.foldStep ty)
+def Env.foldCalls (env : Env) (ty : Ty) (inits : Inits) (obj : Option (Obj × Bool) := none) : Except NotConstant Inits :=
+  inits.mapM (env.foldStep ty · obj)
 
 /-- A declared variable, of key `key`: its variable, completed type, whether it is zeroed first, and the
 values written to it. A reference bound to a temporary comes with that temporary, an object with an
@@ -7915,7 +8009,9 @@ def elabVar (env : Env) (d : VarDecl) (global : Bool) (key : VarKey) :
     -- evaluation meets makes a constexpr variable ill-formed ([dcl.constexpr]/6), and the others are not usable in
     -- constant expressions and initialized at run time (dynamic initialization for static storage duration,
     -- [basic.start.static]/2); a stop stays one
-    let folded := if d.constexpr || global || potential then env'.foldCalls ty inits else .ok inits
+    -- S55: an initialization of a subobject of class type by a constructor or a class result folded too, the variable's
+    -- object its result object's complete object
+    let folded := if d.constexpr || global || potential then env'.foldCalls ty inits (some (.var id, global)) else .ok inits
     if d.constexpr then
       if let .error r := folded then return ← env.constexprError d.name r
     let (inits, notConst) := match folded with
@@ -7953,6 +8049,14 @@ def elabVar (env : Env) (d : VarDecl) (global : Bool) (key : VarKey) :
       -- the default member initializers of its members and of theirs ([class.base.init]/9)
       else do
         let inits ← dmiInits env 1000 ty []
+        -- S55: a default-initialization by a constructor folded as an initializer is (`Env.foldCalls`), for a constexpr
+        -- variable and one with static storage duration: its constant initialization invokes no function either
+        let folded := if d.constexpr || global then env'.foldCalls ty inits (some (.var id, global)) else .ok inits
+        if d.constexpr then
+          if let .error r := folded then return ← env.constexprError d.name r
+        let inits := match folded with
+          | .ok is => is
+          | .error _ => inits
         let env' ← if d.constexpr then env.constexprVar env' d.name id ty global inits else pure env'
         pure (env', id, ty, false, inits)
 
@@ -7992,7 +8096,7 @@ def Env.classify (env : Env) (g : TGlobal) : Except Err TGlobal := do
       | none => err env "a constant initialization of a variable with static storage duration that reads an object with automatic storage duration whose value the subset's constant evaluation does not represent is not in the reference yet"
     else pure g
   if !g.constant then
-    for (_, e) in g.inits do env.constStop e false
+    for (p, e) in g.inits do env.constStopInit g p e
   pure g
 
 /-- [class.union.anon]/1: the anonymous union variable `d` declares, its members named as variables, bound
@@ -10938,6 +11042,7 @@ def finish (env : Env) (prog : Program) : Except Err Program := do
                          vars := env.vars, vtables := vtables, dynClasses := dynClasses, globals := globals,
                          nontrivialCtors := nontrivialCtors, excClasses := excClasses, nothrowFns := env.nothrowFns,
                          badCast := badCast, badTypeid := badTypeid, typeInfos := typeInfos,
+                         constDestruction := env.constDestruction,
                          -- [expr.typeid]/1: a `type_info` object is an lvalue of type `const std::type_info`
                          constObjs := env.constObjs ++ typeInfos.zipIdx.map fun (_, i) => Obj.typeInfo i }
 

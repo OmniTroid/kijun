@@ -18,7 +18,11 @@ def translateWithLog (t : Target) (dialect : Dialect) (ts : List Lex.Token) (pol
   -- the machine's constant mode, which semantic analysis reaches through its hook (S52, DESIGN.md component 7), on the
   -- snapshot with the policy's points of destruction of parameters (S55, `Sequencing.withParamEnds`)
   let (env0, prog0) := Elab.start t dialect policy
-  let ((env, prog), st) ← Parse.topLevel emit {} (ts.length + 1) ({ env0 with constHook := fun q => Eval.constEvalCall (Sequencing.withParamEnds policy q) }, prog0) [] ts
+  let env0 : Elab.Env := { env0 with
+    constHook := fun q => Eval.constEvalCall (Sequencing.withParamEnds policy q)
+    constObjHook := fun q => Eval.constEvalObj (Sequencing.withParamEnds policy q)
+    constDtorHook := fun q => Eval.constEvalDestroy (Sequencing.withParamEnds policy q) }
+  let ((env, prog), st) ← Parse.topLevel emit {} (ts.length + 1) (env0, prog0) [] ts
   -- [expr.dynamic.cast]/10: a failed cast to a reference type throws a std::bad_cast, whose definition
   -- is the library's (component 12). If the unit has such a cast and has not included <typeinfo>, the
   -- implementation's <typeinfo>, preprocessed on its own (`lib`, a unit of the library), is added after

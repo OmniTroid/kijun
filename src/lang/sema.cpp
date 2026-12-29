@@ -9652,6 +9652,7 @@ struct Sema {
       case NotConst::ConstexprCall: return "it invokes a constexpr function, and the constant evaluation of a call of a constexpr function is not in the reference yet (MODEL.md 9.2)";
       case NotConst::NonUnique: return "it compares for equality pointers into two string literal objects, potentially non-unique objects associated with different evaluations of string-literals, that could both point to the same offset within one such object ([expr.const.core]/2, [basic.compound]/4, [lex.string]/9)";
       case NotConst::LocalResult: return "its result points to or past an object with automatic storage duration created within its evaluation, which is not constexpr-referenceable where the result is used ([expr.const.init]/2, /3, [basic.compound]/6)";
+      case NotConst::ErroneousResult: return "its result object has a constituent value that is erroneous: a scalar its initialization does not initialize ([expr.const.const]/4, [intro.object]/12, [basic.indet]/1)";
       case NotConst::StaticVar: return "control passes through a declaration of a block variable with static storage duration that is not usable in constant expressions ([expr.const.core]/2)";
       default: return "the subset cannot decide";
     }
@@ -9802,9 +9803,21 @@ struct Sema {
   // Env.foldValue in Elab.lean (S52's foldStep): the expression `e` of the initialization of an object of type `ty` at
   // path `p`, replaced by the literal of the value the machine's constant mode gives where its constant evaluation
   // invokes a defined constexpr function; false with the first rule an evaluation meets.
-  bool foldValue(TypeId ty, const Path& p, u32 e, u32& out, ConstResult& r) {
+  bool foldValue(TypeId ty, const Path& p, u32 e, u32& out, ConstResult& r, const Obj* obj = nullptr, bool isStatic = false) {
     out = e;
     if (isConstAny(e) || !machineCase(whyNot(e, 1000))) return true;
+    // S55: a subobject of class type by the values of its scalars the constant mode gives (constObjCall), folded by
+    // foldObject (Env.foldValue)
+    TypeId st = prog.layouts.typeAt(types, ty, p.p, p.n);
+    if (!p.overflow && types[st].kind == TyKind::Class) {
+      Vec<ConstObjVal> vals;
+      Vec<u32> paths;
+      constObjCall(obj, isStatic, ty, p, e, r, vals, paths);
+      bool good = r.ok && foldObject(st, vals, paths, out, r);
+      free(vals.p);
+      free(paths.p);
+      return good;
+    }
     constCall(e, r);
     if (!r.ok) return false;
     TypeId ct;
@@ -9818,6 +9831,41 @@ struct Sema {
     }
     out = lit;
     return true;
+  }
+  // Env.foldObject in Elab.lean (S55): the folded form of the initialization of an object of class type `ty` whose
+  // constituent values are `vals`: a Build of the literals of its scalars, which zero-initializes it and writes them.
+  bool foldObject(TypeId ty, const Vec<ConstObjVal>& vals, const Vec<u32>& paths, u32& out, ConstResult& r) {
+    Vec<TInit> lits;
+    for (u32 i = 0; i < vals.n; i++) {
+      Path q = Path().then(paths.p + vals[i].pathFrom, vals[i].pathN);
+      TypeId ct;
+      u32 lit;
+      if (q.overflow || !cellTy(ty, q, ct) || !litOfVal(ct, ofScalar(vals[i].c), lit)) {
+        free(lits.p);
+        r.ok = false;
+        r.why = NotConst::NotYet;
+        snprintf(r.msg, sizeof r.msg, "a value of a scalar of an object of class type that the folded initialization does not write");
+        return false;
+      }
+      TInit in{prog.paths.n, q.n, lit};
+      for (u32 j = 0; j < q.n; j++) prog.paths.push(q.p[j]);
+      lits.push(in);
+    }
+    out = build(ty, lits.p, lits.n);
+    free(lits.p);
+    return true;
+  }
+  // Env.constObjCall in Elab.lean (S55): the machine's constant mode on the initialization by the class prvalue `e` of the
+  // subobject at `p` of an object of type `ty`, the object `obj` if given.
+  void constObjCall(const Obj* obj, bool isStatic, TypeId ty, const Path& p, u32 e, ConstResult& r, Vec<ConstObjVal>& vals,
+                    Vec<u32>& paths) {
+    Query q(*this);
+    constEvalObj(t, prog, types, q, obj, isStatic, ty, p.p, p.n, e, r, vals, paths);
+  }
+  // Env.constDestroy in Elab.lean (S55): [expr.const.defns]/3's hypothetical expression destroying `o` of type `ty`.
+  void constDestroy(const Obj& o, bool isStatic, TypeId ty, ConstResult& r) {
+    Query q(*this);
+    constEvalDestroy(t, prog, types, q, o, isStatic, ty, r);
   }
   // Env.foldExtends in Elab.lean (S54): `e` with the initializer of each temporary a reference extends that its constant
   // evaluation reaches (reachedExtends' choices) folded by foldValue, a scalar's whole, an aggregate's (Build) one scalar
@@ -9835,7 +9883,7 @@ struct Sema {
       return n;
     };
     // a copy of the Build node `b` with its initializations folded (`value`: by foldValue for an object of type `ty`)
-    auto build = [&](u32 b, bool value, TypeId ty, u32& res) {
+    auto build = [&](u32 b, bool value, TypeId ty, u32& res, const Obj* obj, bool isStatic) {
       const TExpr bx = prog.exprs[b];
       Vec<TInit> ins;
       bool changed = false;
@@ -9845,7 +9893,7 @@ struct Sema {
         if (!foldExtends(in.e, v, r, fuel - 1)) { free(ins.p); return false; }
         if (value) {
           Path pth = Path().then(prog.paths.p + in.pathFrom, in.pathN);
-          if (!foldValue(ty, pth, v, v, r)) { free(ins.p); return false; }
+          if (!foldValue(ty, pth, v, v, r, obj, isStatic)) { free(ins.p); return false; }
         }
         changed = changed || v != in.e;
         in.e = v;
@@ -9866,15 +9914,15 @@ struct Sema {
       case TK::Extend: {
         TypeId ty = static_cast<TypeId>(x.value);
         if (x.a != NONE && prog.exprs[x.a].kind == TK::Build) {
-          if (!build(x.a, true, ty, v)) return false;
+          if (!build(x.a, true, ty, v, &x.obj, x.flag)) return false;
         } else {
-          if (!foldExtends(x.a, v, r, fuel - 1) || !foldValue(ty, Path(), v, v, r)) return false;
+          if (!foldExtends(x.a, v, r, fuel - 1) || !foldValue(ty, Path(), v, v, r, &x.obj, x.flag)) return false;
         }
         out = with(0, v);
         return true;
       }
       case TK::Build:
-        return build(e, false, 0, out);
+        return build(e, false, 0, out, nullptr, false);
       case TK::ConstObj: case TK::Addr: case TK::Member: case TK::Base: case TK::MemAccess:
         if (!foldExtends(x.a, v, r, fuel - 1)) return false;
         out = with(0, v);
@@ -9914,7 +9962,7 @@ struct Sema {
   // Env.consts and the machine's constant phase never invoke the function; false with the first rule an evaluation
   // meets otherwise (`out` then partly folded: the caller keeps a copy). S54: the initializers of the temporaries a
   // reference extends that the evaluation reaches first (foldExtends), and the expression judged again.
-  bool foldCalls(TypeId ty, Vec<TInit>& out, ConstResult& r) {
+  bool foldCalls(TypeId ty, Vec<TInit>& out, ConstResult& r, const Obj* obj = nullptr, bool isStatic = false) {
     for (u32 i = 0; i < out.n; i++) {
       u32 e = out[i].e;
       // the address of a temporary a reference extends is constant whatever its initializer (constPath of Extend)
@@ -9923,7 +9971,7 @@ struct Sema {
       out[i].e = e = f;
       if (isConstAny(e) || !machineCase(whyNot(e, 1000))) continue;
       Path p = Path().then(prog.paths.p + out[i].pathFrom, out[i].pathN);
-      if (!foldValue(ty, p, e, out[i].e, r)) return false;
+      if (!foldValue(ty, p, e, out[i].e, r, obj, isStatic)) return false;
     }
     return true;
   }
@@ -10068,19 +10116,42 @@ struct Sema {
       return err(m);
     }
     free(all.p);
-    // [dcl.constexpr]/6: constant destruction ([expr.const.init]); one that invokes a user-provided constexpr destructor
-    // is not in the reference yet (Consts.cxDtors; S51)
-    {
-      TypeId dt = ty;
-      while (types[dt].kind == TyKind::Array) dt = types[dt].inner;
-      if (types[dt].kind == TyKind::Class && cxDtorOf(types[dt].cls))
-        return err("the constant destruction of the constexpr variable, which invokes a user-provided constexpr destructor, is not in the reference yet");
-    }
     potential.push(Potential{id, true});
     cxVars.push(id);
-    if (constOf(id)) return true;
-    storeConst(id, ty, inits, n);
-    return true;
+    if (!constOf(id)) storeConst(id, ty, inits, n);
+    // [dcl.constexpr]/6: constant destruction of the variable and of the temporaries a constexpr reference is bound to
+    // ([expr.const.defns]/3), where the destruction invokes a user-provided constexpr destructor (Consts.cxDtors): the
+    // hypothetical expression destroying it evaluated in the machine's constant mode (S55, constDestroy; S51 to S54
+    // stopped here); such an object with static storage duration destroyed at termination after the others
+    // ([basic.start.term]/3, Program.constDestruction)
+    auto cxClass = [&](TypeId dt) {
+      while (types[dt].kind == TyKind::Array) dt = types[dt].inner;
+      return types[dt].kind == TyKind::Class && cxDtorOf(types[dt].cls) != nullptr;
+    };
+    Vec<Obj> objs;
+    Vec<TypeId> tys;
+    if (types[ty].kind != TyKind::Ref) { objs.push(Obj::ofVar(id)); tys.push(ty); }
+    Vec<u32> ext;
+    for (u32 i = 0; i < n; i++) reachedExtends(inits[i].e, ext, 1000);
+    for (u32 j = 0; j < ext.n; j++) { objs.push(prog.exprs[ext[j]].obj); tys.push(static_cast<TypeId>(prog.exprs[ext[j]].value)); }
+    free(ext.p);
+    bool good = true;
+    for (u32 i = 0; i < objs.n && good; i++) {
+      if (!cxClass(tys[i])) continue;
+      ConstResult r2;
+      constDestroy(objs[i], isStatic, tys[i], r2);
+      if (r2.ok) {
+        if (isStatic) prog.constDestruction.push(objs[i]);
+        continue;
+      }
+      char m[1300];
+      if (stops(r2.why)) snprintf(m, sizeof m, "the constant destruction of the constexpr variable is not in the reference yet: %s", resultMessage(r2));
+      else snprintf(m, sizeof m, "the constexpr variable does not have constant destruction: %s ([dcl.constexpr]/6, [expr.const.defns]/3)", resultMessage(r2));
+      good = err(m);
+    }
+    free(objs.p);
+    free(tys.p);
+    return good;
   }
   // CVal.automatic in Elab.lean: a value pointing to or past an object with automatic storage duration, which
   // constant evaluation does not keep (MODEL.md 9.2 [I]).
@@ -11005,6 +11076,26 @@ struct Sema {
   // Env.constStop in Elab.lean: where a constant expression is required and constant evaluation finds none, not in
   // the reference yet also where the expression has a temporary of class type created within it and whyNot finds no
   // rule (S48: before, called ill-formed); false then.
+  // Env.constStopInit in Elab.lean (S55): constStop for the initialization of a subobject of a variable with static
+  // storage duration whose initialization is dynamic; of a subobject of class type by the constant mode's evaluation of an
+  // object's initialization, a stop staying one and a rule leaving the dynamic initialization.
+  bool constStopInit(const TGlobal& g, const TInit& in) {
+    Path p = Path().then(prog.paths.p + in.pathFrom, in.pathN);
+    TypeId st = prog.layouts.typeAt(types, g.ty, p.p, p.n);
+    if (p.overflow || types[st].kind != TyKind::Class) return constStop(in.e, false);
+    if (!machineCase(whyNot(in.e, 1000))) return constStop(in.e, false);
+    if (!constImpl(in.e)) return false;
+    Vec<ConstObjVal> vals;
+    Vec<u32> paths;
+    ConstResult r;
+    constObjCall(&g.obj, true, g.ty, p, in.e, r, vals, paths);
+    free(vals.p);
+    free(paths.p);
+    if (r.ok || !stops(r.why)) return true;
+    char m[1300];
+    snprintf(m, sizeof m, "the constant evaluation of a call of a constexpr function is not in the reference yet: %s", resultMessage(r));
+    return err(m);
+  }
   bool constStop(u32 e, bool required = true) {
     if (!constImpl(e)) return false;
     u64 v;
@@ -11103,7 +11194,7 @@ struct Sema {
     if (g.constant && !foldInit(g)) return false;
     if (!g.constant)
       for (u32 k = 0; k < g.initN; k++)
-        if (!constStop(prog.inits[g.initFrom + k].e, false)) return false;
+        if (!constStopInit(g, prog.inits[g.initFrom + k])) return false;
     prog.globals.push(g);
     return true;
   }
@@ -13933,6 +14024,28 @@ struct Sema {
       // the default member initializers of its members and of theirs ([class.base.init]/9)
       Vec<TInit> out;
       bool good = dmiInits(ty, Path(), out);
+      // S55: a default-initialization by a constructor folded as an initializer is, for a constexpr variable and one with
+      // static storage duration
+      if (good && (d.isConstexpr || global)) {
+        ConstResult fr;
+        Vec<TInit> folded;
+        for (u32 i = 0; i < out.n; i++) folded.push(out[i]);
+        Obj self = Obj::ofVar(id);
+        if (foldCalls(ty, folded, fr, &self, global)) {
+          free(out.p);
+          out = folded;
+        } else {
+          free(folded.p);
+          if (d.isConstexpr) {
+            free(out.p);
+            char m[1300];
+            if (fr.why == NotConst::Unknown) return err("the constant evaluation of the initializer of the constexpr variable is not in the reference yet");
+            if (stops(fr.why)) snprintf(m, sizeof m, "the constant evaluation of the initializer of the constexpr variable is not in the reference yet: %s", resultMessage(fr));
+            else snprintf(m, sizeof m, "the constexpr variable is not constant-initializable: %s ([dcl.constexpr]/6)", resultMessage(fr));
+            return err(m);
+          }
+        }
+      }
       initFrom = prog.inits.n;
       initN = out.n;
       for (u32 i = 0; i < out.n; i++) prog.inits.push(out[i]);
@@ -13969,7 +14082,9 @@ struct Sema {
         ConstResult fr;
         Vec<TInit> folded;
         for (u32 i = 0; i < out.n; i++) folded.push(out[i]);
-        if (foldCalls(ty, folded, fr)) {
+        // S55: an initialization of a subobject of class type folded too, the variable's object its result object's
+        Obj self = Obj::ofVar(id);
+        if (foldCalls(ty, folded, fr, &self, global)) {
           free(out.p);
           out = folded;
         } else {

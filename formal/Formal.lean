@@ -42,3 +42,4 @@ import Formal.RefGlv
 import Formal.FoldExtend
 import Formal.StrIdentity
 import Formal.MoveEligible
+import Formal.ConstCtor
