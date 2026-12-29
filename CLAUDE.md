@@ -146,7 +146,8 @@ DESIGN.md, build order).
   base classes, member and virtual calls, dynamic_cast and typeid in that mode (S56, below); and unions without an active
   member and active members without scalars in constant objects, and the temporaries of constexpr references destroyed last
   at termination (S57, below); and [basic.start.term]/3 for objects with static storage duration not usable in constant
-  expressions (S58, below).
+  expressions (S58, below); and block variables with static storage duration of reference type and those first initialized
+  during termination (S59, below).
   `tests/run/run.py` checks each
   program's result against its expectation and against binaries built by the
   compilers.
@@ -1584,11 +1585,38 @@ DESIGN.md, build order).
   holds unchanged. Catalogue: `static-constant-destruction-termination-order` (Clang and GCC binaries follow /4, 4 probes:
   a namespace-scope variable, a block variable, a static data member, a non-constexpr reference's temporary),
   `constexpr-reference-temporary-termination-order` (GCC's binary follows /4, Clang rejects the reference).
-- Next: the termination gaps S58 records (a block variable with static storage duration first initialized during the
-  destruction of static objects, a limit of the machine today, whose constant destruction would be decided after the start
-  of termination; the usable object found at
-  termination whose destructor reads a later usable one, if the draft settles /3's order among objects with constant
-  destruction); then the union members of classes whose copy constructor, assignment or destructor is not trivial (S13's
+- Block variables with static storage duration of reference type and first initialized during termination (S59, MODEL.md
+  9.1, 9.2 and 14, DESIGN.md component 7 and step 5). A block variable of reference type declared `static` is elaborated as one
+  of another type (`elabVars`, C++ the `isStatic` branch; before, a stop): a `TGlobal` with `block` set, classified where it is
+  declared ([basic.start.static]/2, [expr.const.init]/4, /5: `static int& r = g;` constant-initialized, `static int& r = ax;` for
+  an automatic `ax` not), potentially-constant and usable in constant expressions in its scope when constant-initialized
+  (`Env.potentialRef`; static_assert, enumerators, case labels; [dcl.constexpr]/6 for a constexpr one), the temporaries it
+  extends of static storage duration, owned by it and destroyed just after it at its deemed construction ([class.temporary]/6,
+  /11, [basic.start.term]/4; a constant-initialized one as if dynamically initialized, S20's [I]), retried after an exception
+  ([stmt.dcl]/3), [expr.const.core]/2.2 in the constant mode unless usable; a constexpr one's temporary with constant destruction
+  joins `Program.constDestruction` (destroyed only if constructed, [stmt.dcl]/4). After a body, `Env.keepStatics` keeps the
+  temporaries block variables extend (`Env.blockTemps`). The termination pass is a worklist (`termPass`, `termMerge`, `termGroup`;
+  C++ `TItem`, `termItems`): a block variable first initialized during a destruction (before, a limit), with the temporaries it
+  extends, is destroyed after that destruction and before every object whose destruction has not begun, by `termOrder`'s groups,
+  newest first ([I] /4 applied to the objects not yet destroyed: the object whose destructor constructed it was initiated first;
+  the draft makes no such program undefined, /5 being about variables already destroyed; candidate Core issue; Clang and GCC
+  agree, `cabc`); its constant destruction is decided when its initialization completes (`termDecide` through `Ctx.termEval`,
+  which `run` sets for the pass; C++ `termConsiderAll` in `StaticInit` while `termQ` is set; `State.termFoundL`, C++ `termFound`;
+  [I], S58's extended), joining the last groups by usability. An object destroyed in those groups can construct a block variable:
+  a usable one its E passes, or, its real destruction taking a path its E did not, a non-usable one destroyed next (MODEL 9.2).
+  Bugs of earlier steps found and fixed in the reference (the C++ tool had them right): a jump past a block variable with static
+  storage duration with an initializer was called ill-formed ([stmt.dcl]/2 is about automatic variables; `TStmt.nonVacuous`,
+  since the first commit); the temporaries block variables extend were forgotten after their function's body, so
+  `constexpr int f() { static constexpr P p{4}; return p.m; }` with a reference member stopped in `static_assert(f() == 4)` (since
+  S52). No event, read or schema field: every earlier outcome, message, layout and log is unchanged but
+  `later-static-local-ref.cpp`'s (now `static-local-ref.cpp`, exit 3). `Formal/StaticBlock.lean` (`elabVars_static`,
+  `nonVacuous_staticInit`, `nonVacuous_decl`, `blockTemps_none`, `termDecide_none`, `termMerge_nil`, `termMerge_zero`,
+  `termOrder_groups`, `termCandidates_eq`) proves the cheap properties; `Formal/TermConst.lean` and `Formal/ConstMono.lean`'s
+  `constInit_mono` hold unchanged. Catalogue: `block-static-extended-temporary-unwind` (Clang and GCC leak the temporary a
+  reference member binds when a block variable's initialization throws, 2 probes),
+  `constexpr-block-reference-temporary-constant-destruction` (Clang and GCC reject), probes 5 to 7 of
+  `static-constant-destruction-termination-order`.
+- Next: the union members of classes whose copy constructor, assignment or destructor is not trivial (S13's
   [I]: the deleted special members of [class.copy.ctor]/10, [class.copy.assign]/7 and [class.dtor]/7 for variant members),
   which would make a union member of a polymorphic class reachable and lift `dynInUnion`'s two stops; then the rest of slice 4 of the constant evaluation of calls
   (DESIGN.md component 7's [D]; slices 1 to 3 are S52 to S56): the static_assert-message that is an expression
@@ -1599,7 +1627,9 @@ DESIGN.md, build order).
   the host-stack check of DESIGN.md "Termination" before `--constexpr-depth` values above about 5,000 are supported. Then
   what S56 left: the still-live extended temporary of a glvalue conditional whose condition only the constant mode decides;
   the unspecified object of a non-usable reference of a class with a virtual base class, and its static_cast to a derived
-  class (stops); a comparison of `type_info` addresses (S41's [I]).
+  class (stops); a comparison of `type_info` addresses (S41's [I]). Then S58's open order question (a usable object found
+  at termination whose destructor reads a later usable one), only if the draft settles /3's order among objects with constant
+  destruction.
   Then S54's found, not fixed: [basic.def.odr]/10 for `&x` of a local in a local enumeration's enumerator and a local
   class's bit-field width or static_assert (an odr-use where `x` is not odr-usable: ill-formed, Clang diagnoses it, GCC and
   the subset accept it), and move-eligible operands of throw-expressions ([expr.prim.id.unqual]/15 with its try-block
@@ -1633,9 +1663,7 @@ DESIGN.md, build order).
   assignment operator and `operator=` named explicitly, `d.operator=(x)` and `&D::operator=`, pointers to member
   functions, reusing S18's representation); S18's small gaps (the composite type of member pointers with
   similar but not identical member types, class names in `Ty.describe`); [class.cdtor]/2's unspecified values
-  (the provenance of glvalues obtained from `this`); block variables of reference type with static storage
-  duration, and a block variable with static storage duration first initialized during the destruction of
-  static objects; S24's small follow-ups
+  (the provenance of glvalues obtained from `this`); S24's small follow-ups
   (a redeclaration by a qualified name that is not a definition, default arguments in block-scope function
   declarations, `extern` declarations, with `extern` on anonymous unions and the linkage of variables'
   redeclarations, [dcl.stc]/6's variable lines, the C++ ill-formed messages that still differ from the

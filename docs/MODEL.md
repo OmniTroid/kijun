@@ -1779,6 +1779,33 @@ object whose destruction is trivial is not among them, its lifetime ending after
 stop of the evaluation stops the program, not in the reference yet ("the constant destruction at termination of an object
 with static storage duration ...").
 
+**[D]** (S59) Block variables with static storage duration of reference type, and those first initialized during termination.
+A block variable of reference type declared `static` is elaborated as one of another type (`elabVars`, C++ the `isStatic`
+branch): a `TGlobal` with `block` set, classified where it is declared (constant initialization when `Env.classify` says so,
+[basic.start.static]/2, [expr.const.init]/4, /5: bound to an object with static storage duration or to a temporary whose
+initialization is constant), potentially-constant and so usable in constant expressions in its scope when constant-initialized
+([expr.const.init]/6, /7, `Env.potentialRef`, `Env.storeConst`; [dcl.constexpr]/6 for a constexpr one, `Env.constexprVar`), the
+temporaries it extends of static storage duration (`TExpr.extend`, [class.temporary]/6), owned by it as a namespace-scope
+reference's are (`State.extendedBy`, `State.extended` for a dynamic initialization) and destroyed just after it, at its deemed
+construction ([class.temporary]/11, [basic.start.term]/4; a constant-initialized one's temporary created at the program's start
+and destroyed as if the reference were dynamically initialized, S20's [I]); an exception leaving its initialization destroys the
+temporaries it extended and the next pass retries ([stmt.dcl]/3, as for S44's reference members); in the constant mode control
+passing through its declaration is [expr.const.core]/2.2's unless it is usable (`NotConstant.staticVar`). A constexpr one whose
+temporary's destruction invokes a user-provided constexpr destructor joins `Program.constDestruction` (S55), destroyed last only
+if constructed ([stmt.dcl]/4). After a body semantic analysis keeps, with its block variables, the temporaries they extend that
+constant evaluation reaches (`Env.keepStatics`, `Env.blockTemps`). The termination pass is a worklist (`termPass`; C++ the loop over
+`TItem`s): each object destroyed in turn (a block variable's destruction marked begun first, [basic.start.term]/5), then the objects
+whose construction completed during that destruction (block variables first initialized then, with the temporaries they extend;
+`State.constructed`'s new entries, newest first) merged into the rest by groups (`termMerge`: each before every object of its group
+and of the later groups whose destruction has not begun, so destroyed after the destruction in progress, in the reverse order of
+deemed construction within each group; MODEL 14's S59 [I]). Their constant destruction is decided when their initialization
+completes (`termDecide`, through `Ctx.termEval`, which `run` sets to `constEvalDestroyCells` on the query of the end of translation
+for the pass only; C++ `termConsiderAll` in `StaticInit` while `termQ` is set; 9.2's S59 [I]); found ones are in
+`State.termFoundL` (C++ `termFound`) with those found at the start, and join the groups by usability (`termGroup`). One whose
+destruction is trivial keeps its lifetime until `kill`. Unchanged: a second pass does nothing ([stmt.dcl]/3), a pass after its
+destruction is [basic.start.term]/5's undefined behavior, and an exception leaving its initialization within a destructor leaves a
+body with a non-throwing exception specification (std::terminate, [except.handle]/7, either `--terminate-unwind`).
+
 ### 9.2 Constant evaluation
 
 **[D]** [expr.const.core]/2: `E` is a core constant expression unless its
@@ -2865,6 +2892,30 @@ component 7; section 9.1's S58 [D]).
 - Every earlier outcome, message, layout and log is unchanged (the snapshot of both tools on every program and probe, every
   dialect, both orders and every policy choice, had no difference), no `ub-` program relied on /4's order for such objects,
   and no event, read or schema field is new.
+
+**[D]** (S59) Constant destruction of objects first constructed during termination (section 9.1's S59 [D]).
+- [I] (S58's [I] extended; the same candidate Core issue) When the property is decided for a block variable with static storage
+  duration first initialized during the destruction of the objects with static storage duration ([stmt.dcl]/3), and for the
+  temporaries it extends: the object did not exist at the start of termination, where S58 decides it for the others. Read: when its
+  initialization completes (its deemed construction, [dcl.init.general]/21), on its values then, by the same hypothetical
+  destruction on a copy of its cells (`termDecide`, `constEvalDestroyCells` on `ConstQuery.ofProgram`; a rule means none, a stop
+  stops the program). Considered: when the destruction during which it was constructed completes (where it joins the worklist),
+  rejected since that destruction may change the object's values after its initialization, and "decided once, on the values the
+  object first has" is S58's reading for the others too. Found ones join `termOrder`'s last groups: not usable in constant
+  expressions, then usable (`termGroup`; a constexpr one of `Program.constDestruction` with the usable).
+- Whether an object destroyed in those last groups can itself pass through a block variable's declaration for the first time:
+  yes, in two ways. (a) Its E passes through the declaration of a block variable usable in constant expressions
+  ([expr.const.core]/2.2 allows exactly those: constant-initialized, so a reference, a const integral or enumeration variable,
+  or a constexpr one), and its real destruction does too, which constructs it ([basic.start.term]/4: deemed constructed as if
+  dynamically initialized, at the first pass): one whose destruction is trivial (a reference, an integer) has no destruction to
+  order; a constexpr one with a user-provided constexpr destructor is `Program.constDestruction`'s, group 2, destroyed before the
+  rest of that group. (b) Its real destruction takes a path its E did not, E having been evaluated on its values at the start of
+  termination (S58's [I]) and an earlier destructor having changed them since, and so first initializes a block variable that is
+  not usable, which may have no constant destruction: group 0, already passed, so it is destroyed next, when the destruction in
+  progress completes (catalogue `static-constant-destruction-termination-order`, probe 7). Neither is undefined: /5 is about a
+  block variable already destroyed, and the object is constructed, so /1 destroys it.
+- No event, read or schema field is new; every earlier outcome, message, layout and log is unchanged but those of the program
+  that stopped on the reference stop (`later-static-local-ref.cpp`, now `static-local-ref.cpp`: exit 3).
 
 ### 9.3 Nondeterminism in reference mode
 
@@ -4385,9 +4436,10 @@ Static members (`StaticInfo`, `staticDef`, `staticMember` and the static data me
   definition of one destroyed is undefined ([basic.start.term]/5, `ub-static-local-after-destruction.cpp`).
   **[I]** A constant-initialized block variable is destroyed "as if dynamically initialized" (/4): in the
   order of the first time control passes through its declaration, and not at all if it never does, as
-  Clang and GCC register its destructor there. Not modelled: a block variable first initialized during the
-  destruction of the objects with static storage duration (a policy limit stop), and one of reference type
-  (not in the reference yet: the temporary it binds would need the same first-pass initialization).
+  Clang and GCC register its destructor there. Since S59 a block variable of reference type too (the temporaries it
+  extends with static storage duration, owned by it and destroyed just after it, [class.temporary]/6, /11), and one
+  first initialized during the destruction of the objects with static storage duration (the termination pass's
+  worklist, section 9.1's S59 [D]); before S59 the first stopped (not in the reference yet) and the second was a limit.
 - **[I]** Constant initialization is recognized for initializers made of literals,
   integral and floating-point constant expressions, null pointer values, the
   addresses of objects with static storage duration and their subobjects, string
@@ -4833,6 +4885,47 @@ and `Env.inClass` in `formal/Cxx/Sema/Elab.lean`):
   constexpr destructor zeroes it, the subset prints 5 and `d`'s real destructor finds `x` (9.2's S58 [I] on the order),
   both binaries print 7 (`d` destroyed first, reading `x` then); with the destructors of `d`, an array, a block variable, an
   extended temporary and a polymorphic object zeroing them, the subset prints 12346, both binaries 00000.
+- **[D]** (S59) Block variables with static storage duration of reference type and first initialized during termination
+  (sections 9.1's and 9.2's S59 [D]s). **[I]** (candidate Core issue) An object first constructed during termination: a block
+  variable with static storage duration first initialized during the destruction of another object with static storage duration
+  ([stmt.dcl]/3). Its deemed construction ([dcl.init.general]/21) strongly happens after that of every object whose destruction
+  has begun, so [basic.start.term]/4 ("If the deemed construction of a complete object with static storage duration strongly
+  happens before that of another, the completion of the destruction of the second is sequenced before the initiation of the
+  destruction of the first") cannot hold for the object whose destructor constructed it, whose destruction was initiated before.
+  The draft makes no such program undefined: /5 is about block variables already destroyed, and the object is constructed, so
+  /1 destroys it. Read: /4 applied to the objects whose destruction has not begun: the new object is destroyed after the
+  destruction in progress completes and before every object whose destruction has not begun, in the reverse order of deemed
+  construction among them (a chain works alike), /3 keeping one with constant destruction after the others (9.2's S59 [D]); no
+  policy entry, since it is the only order that keeps /4 for every pair of objects /4 can still order. Probed
+  with Clang 21 and GCC 16 (binaries, `-std=c++26`), which agree with the reading: `C c0; A a; C c1;` with `A::~A` declaring
+  `static B b;` prints `cabc` (`term-block-static-first-pass.cpp`); a chain (`term-block-static-chain.cpp`, 1abe0); a
+  constant-initialized one first passed then (`term-block-static-constant-initialized.cpp`); one of reference type extending a
+  temporary, with `r`'s temporary created in `c1`'s initialization (`static-local-ref-order.cpp`, c3s3a7s7c0); second passes,
+  by the same destructor and by a later one before its destruction (`term-block-static-second-pass.cpp`); std::terminate from
+  its initialization (`terminate-term-block-static-init-throws.cpp`); a pass after its destruction
+  (`ub-term-block-static-after-destruction.cpp`, both binaries print `abc`). Block variables of reference type, where both agree
+  with the draft: a reference to a static object constant-initialized, read through a jump past its declaration in an earlier
+  dynamic initialization (`static-local-ref-constant-switch.cpp`), usable in a static_assert-declaration, an enumerator and a case
+  label (`static-local-ref-usable.cpp`), never constructed (`static-local-ref-never.cpp`), a constant-initialized temporary
+  destroyed as if dynamically initialized (`static-local-ref-constant-temporary.cpp`), a retried initialization
+  (`static-local-ref-retry.cpp`), a member of a class temporary, an aggregate with a reference member and a static_cast
+  (`static-local-ref-member.cpp`), constexpr ones and constexpr functions passing through usable ones
+  (`constexpr-block-reference.cpp`, `constexpr-fn-block-reference.cpp`, `ill-constexpr-fn-block-reference-not-usable.cpp`,
+  `ill-constexpr-block-reference-automatic.cpp`); S37's discriminator counts it as Clang does
+  (`later-typeid-local-static-reference-same-name.cpp`: Clang `Z1fvE1A_0`, GCC `Z1fvE1A`, the stop). Deviations (catalogue):
+  `block-static-extended-temporary-unwind` (Clang and GCC do not destroy the temporary a reference member binds when a block
+  variable's initialization exits via an exception, for a block reference's temporary and for the variable's own reference member;
+  they do for automatic variables, and their binaries destroy it at termination: `SxSms1s1` where the draft gives `Ss1xSms1`),
+  `constexpr-block-reference-temporary-constant-destruction` (Clang rejects the reference as at namespace scope, GCC because its
+  constant initialization would call `__cxa_atexit`), probes 5 to 7 of `static-constant-destruction-termination-order` (a block
+  reference's temporary, a block variable with constant destruction first initialized during termination, and the block
+  variable constructed by the real destruction of an object found to have constant destruction: both binaries follow /4).
+  Bugs of earlier steps found and fixed, in the reference (the C++ tool had them right): a jump past the declaration of a block
+  variable with static storage duration with an initializer (`static int i = 4;` before a case label) was called ill-formed
+  ("the jump to this label bypasses an initialization"; [stmt.dcl]/2 is about automatic variables only; `TStmt.nonVacuous`,
+  since the first commit); and after a function body the temporaries its block variables with static storage duration extend
+  were forgotten by constant evaluation (`Env.keepStatics` kept the variables only), so `constexpr int f() { static constexpr P
+  p{4}; return p.m; } static_assert(f() == 4);` for `struct P { const int& m; };` stopped (since S52).
 - **[I]** (S40) `constexpr` or `inline` on an anonymous union stops ("'constexpr' or 'inline' on an anonymous
   union is not in the reference yet"): [class.union.anon]/1 defines the form without decl-specifiers, /2 allows
   `static`, and [dcl.constexpr]/1 allows `constexpr` only on the definition of a variable; Clang 21 rejects
@@ -5829,7 +5922,7 @@ and the `define` event's bases in `formal/Cxx/Sema/Lookup.lean`; `Sub` and the r
   initialization and every call of the header's member functions in a constant expression stopped, as other calls of
   them (`name()`, `before`, `hash_code`) still do (`Env.constImpl`); comparisons of `type_info` addresses are `unknown`
   (one object per type is a policy entry, not the draft's). A block variable of reference type with static storage
-  duration stops as before.
+  duration stopped as before (until S59, section 9.1's S59 [D]).
 - **[I]** (S34) The dynamic type of a `type_info` object is `std::type_info` itself, which /1 allows ("or
   ... an implementation-defined class publicly derived from it"); Itanium's are `__cxxabiv1` classes, which
   `typeid(typeid(x))` observes (`__fundamental_type_info`, ...), so no test prints the name of a `type_info`

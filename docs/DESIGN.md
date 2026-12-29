@@ -692,6 +692,13 @@ constant-evaluated, constant and not.
     destructors are constexpr ([class.dtor]/9), so their objects are candidates too.
   - The order: those without constant destruction by /4, then those found not usable in constant expressions, then the
     usable ones, each group in the reverse order of deemed construction ([I]: /3's "any other" cannot hold of two).
+- **[D]** (S59) Objects first constructed during termination (MODEL.md 9.1's and 9.2's S59 [D]s): the termination pass is a
+  worklist; a block variable with static storage duration first initialized during a destruction, with the temporaries it
+  extends, is destroyed after that destruction and before every object whose destruction has not begun, by the groups above
+  ([I]: /4 applied to the objects not yet destroyed, candidate Core issue), its constant destruction decided when its
+  initialization completes ([I], S58's extended) by the same hypothetical destruction, through a hook of the machine's context
+  the pass sets (`Ctx.termEval`; C++ `termQ`). Block variables of reference type with static storage duration are elaborated as
+  the others, potentially-constant references whose temporaries they own.
 - Angelic rules (implicit object creation, integer-to-pointer) use
   candidate-set narrowing.
 - Evaluation contexts form a stack ([expr.const.reflect]/5). Effects on the
@@ -1094,7 +1101,8 @@ Where the work actually stands, and what was deliberately done out of order:
   termination, no event, read or schema field new (S57), and [basic.start.term]/3 for objects with static storage duration
   not usable in constant expressions, their constant destruction decided at the start of termination by the hypothetical
   destruction on a copy of their cells in the constant mode, which the program's tables of the end of translation feed, no
-  event, read or schema field new (S58), and so is
+  event, read or schema field new (S58), and block variables with static storage duration of reference type and first
+  initialized during termination, the termination pass a worklist, no event, read or schema field new (S59), and so is
   overloading of functions, member functions,
   constructors and assignment operators (S3, S4); templates are not.
 - Step 1 is built for what the subset uses (S6):
