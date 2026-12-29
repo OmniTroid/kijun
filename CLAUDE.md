@@ -19,6 +19,8 @@ code, and record new or changed decisions there.
   existing mechanism.
 - When compilers disagree in differential testing, record whether it is our bug,
   their bug, or a candidate Core issue.
+- Every place where the draft is unclear, ambiguous, silent or self-contradictory gets an entry in
+  `docs/UNCLEAR.md` (with probes of Clang and GCC in `tests/unclear/`), in the same commit as the [I].
 
 ## Dialects
 A behavior of Clang, GCC or MSVC that the strict reading of the draft rejects
@@ -147,7 +149,8 @@ DESIGN.md, build order).
   member and active members without scalars in constant objects, and the temporaries of constexpr references destroyed last
   at termination (S57, below); and [basic.start.term]/3 for objects with static storage duration not usable in constant
   expressions (S58, below); and block variables with static storage duration of reference type and those first initialized
-  during termination (S59, below).
+  during termination (S59, below); and union members of classes with non-trivial special members by the draft's
+  variant-member rules, with union members of polymorphic classes in constant evaluation (S60, below).
   `tests/run/run.py` checks each
   program's result against its expectation and against binaries built by the
   compilers.
@@ -1616,9 +1619,43 @@ DESIGN.md, build order).
   reference member binds when a block variable's initialization throws, 2 probes),
   `constexpr-block-reference-temporary-constant-destruction` (Clang and GCC reject), probes 5 to 7 of
   `static-constant-destruction-termination-order`.
-- Next: the union members of classes whose copy constructor, assignment or destructor is not trivial (S13's
-  [I]: the deleted special members of [class.copy.ctor]/10, [class.copy.assign]/7 and [class.dtor]/7 for variant members),
-  which would make a union member of a polymorphic class reachable and lift `dynInUnion`'s two stops; then the rest of slice 4 of the constant evaluation of calls
+- Union members of classes with non-trivial special members (S60, MODEL.md's union section, 9.1, 9.2 and 14, DESIGN.md
+  component 7 and step 5): S13's stop is gone; a union-like class's special members follow the draft's variant-member rules
+  in both tools (`elabClass`): a defaulted copy constructor deleted by a variant member whose selected copy constructor is
+  not trivial or by any subobject's deleted or inaccessible destructor ([class.copy.ctor]/10, `Env.variantCopyNontrivial`),
+  a defaulted assignment operator by a variant member's non-trivial one ([class.copy.assign]/7), a defaulted default
+  constructor only by non-variant subobjects (a union's anonymous union members) or a subobject with a default member
+  initializer whose destructor is deleted or inaccessible ([class.default.ctor]/2), a defaulted destructor of a non-union
+  class only by non-variant subobjects, its anonymous union members included, and of a union by /7's second union rule
+  (`Env.unionDtorDeleted`; the first not applied, the CWG2999/CWG3189 policy), a union's destructor and default constructor
+  trivial whatever its members ([class.dtor]/8, [class.default.ctor]/3; `Env.membersTrivialDtor`); a union's destructor
+  destroys no member, a class's no anonymous union member (/13, unchanged). [I] [class.base.init]/14 potentially invokes the
+  destructors of the variant members the initialization knows to be initialized only (`Env.knownVariants`: nominated by a
+  mem-initializer, else with a default member initializer), and [except.ctor]/3 destroys them on an exception (`TExpr.done`;
+  in aggregate initialization an anonymous union element's variant member, `Env.anonDone`); Clang and GCC agree. The
+  machine: a member function called for a member of a union that is not its active member is undefined ([basic.life]/7,
+  `checkLifetimeCall`, both tools). Constant evaluation: `dynInUnion`'s two stops are gone; the folded form of a completed
+  construction and a usable outside object get the records of the dynamic objects within each union's active member only
+  (`Layouts.dynObjsActive`, `dynObjsA`, C++ `Layouts::dynObjs` with `act`; `Env.foldRecords` takes the values; `dynRecords`
+  reads the union records from the cells), so constexpr unions with polymorphic members, their virtual calls,
+  `dynamic_cast` and `typeid` run and namespace-scope ones are constant-initialized. No event, read or schema field: every
+  earlier outcome, message, layout and log of both tools is unchanged (no program reached the stops). Bugs of earlier steps
+  found and fixed, in both tools: a union whose member's class has a non-trivial default constructor, and a class with such
+  a union as a member or an anonymous union member, had a non-trivial default constructor, so `v.c.u.i = 2` created no member
+  (undefined) and a jump past `X x;` was ill-formed (since S13, S36; [class.default.ctor]/3's union clause); a non-virtual
+  member call, and a user-provided assignment operator, on a member that is not the active one ran (since S13).
+  `Formal/VariantSpecial.lean` (`membersTrivialDtor_union`, `membersTrivialDtor_nonunion`, `unionDtorDeleted_nonunion`,
+  `unionDtorDeleted_plain`, `variantCopyNontrivial_member`, `variantCopyNontrivial_nonunion`, `variantCopyNontrivial_trivial`,
+  `knownVariants_plain`, `partsOf_trivial`, `dtorPlanOf_union`, `dynAny_dynObjsA`, `dynObjsA_eq`, `dynObjsActive_eq`) proves
+  the cheap properties; `Formal/ConstDyn.lean`'s `foldRecords_nondyn`, `dynRecords_nil` and `Formal/ConstCtor.lean`'s
+  `foldObject_build` restated; `constInit_mono` holds unchanged. Catalogue: `union-variant-member-destructor`,
+  `union-variant-member-deleted-destructor` (Clang and GCC keep the rules before P3074R7), probes 3 to 5 of
+  `union-variant-member-default-constructor`, `constexpr-call-inactive-union-member` (GCC). docs/UNCLEAR.md, started here:
+  [class.dtor]/7's two union rules, /7 and /8 for a class's anonymous union member, [class.base.init]/14 for variant members,
+  [except.ctor]/3 in aggregate initialization.
+- Next: explicit destructor calls and pseudo-destructor calls ([expr.prim.id.dtor], [class.dtor]; MODEL's "Not accepted
+  yet: explicit destructor calls"), which give variant members of class type their end of lifetime by destructor (with
+  placement new-expressions, [class.union.general]/6's way to change the active member); then the rest of slice 4 of the constant evaluation of calls
   (DESIGN.md component 7's [D]; slices 1 to 3 are S52 to S56): the static_assert-message that is an expression
   (`later-static-assert-message-expression.cpp`), exceptions thrown and caught within an evaluation (the snapshot's exception
   tables), the other `type_info` members (`name()`, `before`, `hash_code`) once the header declares them `constexpr`, and a

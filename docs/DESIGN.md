@@ -699,6 +699,10 @@ constant-evaluated, constant and not.
   initialization completes ([I], S58's extended) by the same hypothetical destruction, through a hook of the machine's context
   the pass sets (`Ctx.termEval`; C++ `termQ`). Block variables of reference type with static storage duration are elaborated as
   the others, potentially-constant references whose temporaries they own.
+- **[D]** (S60) Union members of polymorphic classes and of classes with virtual base classes (MODEL.md 9.2's S60 [D]): the
+  folded form of a completed construction and an outside object usable in constant expressions get the records of the dynamic
+  type of the dynamic objects within each union's active member only, by the union records S57 carries (`Layouts.dynObjsActive`,
+  equal to S56's `dynObjs` on types without dynamic objects within unions); S56's two `dynInUnion` stops are gone.
 - Angelic rules (implicit object creation, integer-to-pointer) use
   candidate-set narrowing.
 - Evaluation contexts form a stack ([expr.const.reflect]/5). Effects on the
@@ -1102,7 +1106,10 @@ Where the work actually stands, and what was deliberately done out of order:
   not usable in constant expressions, their constant destruction decided at the start of termination by the hypothetical
   destruction on a copy of their cells in the constant mode, which the program's tables of the end of translation feed, no
   event, read or schema field new (S58), and block variables with static storage duration of reference type and first
-  initialized during termination, the termination pass a worklist, no event, read or schema field new (S59), and so is
+  initialized during termination, the termination pass a worklist, no event, read or schema field new (S59), and union members
+  of class types with non-trivial special members by the draft's variant-member rules ([class.copy.ctor]/10,
+  [class.copy.assign]/7, [class.default.ctor]/2, /3, [class.dtor]/7, /8, /13), with their lifetimes in the machine and, in
+  the constant mode, union members of polymorphic classes, no event, read or schema field new (S60), and so is
   overloading of functions, member functions,
   constructors and assignment operators (S3, S4); templates are not.
 - Step 1 is built for what the subset uses (S6):

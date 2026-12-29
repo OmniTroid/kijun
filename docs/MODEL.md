@@ -1743,6 +1743,25 @@ comparison of its address and a result into it are `unknownRef` (S41's reading o
 `virtualUnknown` (/9's `swam.lochte()`); a static_cast of it to a derived class, and such an object of a class with a virtual
 base class, stop, since their results depend on its unknown dynamic type.
 
+**[D]** (S60) Variant members of class type with non-trivial special members. A member becomes active by its initialization
+(a mem-initializer, a default member initializer, aggregate initialization, `initSub`'s `setActive`) or by an assignment that
+creates it ([class.union.general]/5: built-in or trivial, of a member of a class type with a trivial default constructor that is
+not deleted); making another member active ends the lifetime of the one before without running its destructor
+([basic.life]/1, /5: `setActive` empties its cells, so its records of the dynamic type, and removes the construction states
+within it), as it always did; a union's destructor, user-provided or not, destroys no variant member, and a non-union class's
+destroys no anonymous union member ([class.dtor]/13, `DtorPlan`), so nothing destroys them but [except.ctor]/3 (below). A
+member function called for an object within a member that is not the union's active member, or of a union without one, is
+undefined ([basic.life]/7, /8; `checkLifetimeCall`, C++ the same: "a member function called for a member of a union that is
+not its active member"), checked before the construction states, a check that reads no record (the call accesses no member);
+before S60 a non-virtual call there ran when its function read no member, and so did a user-provided assignment operator called
+on a member that is not active (`u.s = S()` creates no member, the operator not being trivial). A virtual call, `dynamic_cast`
+or `typeid` on such a member reads its record, gone with its cells: [basic.life]/7 as for any object outside its lifetime.
+[except.ctor]/3: the variant members a constructor's initialization knows to be initialized (`Env.knownVariants`: the member a
+mem-initializer nominates, else the one with a default member initializer; for an anonymous union member of a non-union class
+its member so chosen) and, in aggregate initialization, the variant member an anonymous union element's initialization
+initializes (`Env.anonDone`, [I] below in 14) get `TExpr.done` steps, so an exception that terminates the initialization
+destroys them (`initKnown`), as Clang and GCC do for the constructor's cases.
+
 **[D]** (S57) Union states in the constant mode's objects, at the boundary, in the folded form and in outside objects. The
 machine keeps a union's active member in the union's first cell (`.int k`, none without an active member: the section on
 unions in 14), and so does the constant mode, whose objects created within the evaluation change it as at run time
@@ -2390,10 +2409,9 @@ component 7) on bodies over scalars.
 - What stops, and which slice of CLAUDE.md "Next" lifts it (rewritten by S53, whose [D] below lifts slice 2, by S54, by
   S55, whose [D] below lifts slice 3a, by S56, whose [D] below lifts slice 3b and slice 4's member calls, and by S57, whose
   [D] below lifts the union without an active member): handlers within the evaluation, the static_assert-message that is an
-  expression, the other `type_info` members (slice 4); a union member of a polymorphic class or of a class with a virtual
-  base class in a folded initialization or an outside object usable in constant expressions (S56's [D] below), which no
-  program reaches while such a union member stops at its class's definition (section 14's [I] on union members of classes
-  whose copy constructor, assignment or destructor is not trivial; S57's [D] below); a
+  expression, the other `type_info` members (slice 4); (until S60, whose [D] below lifts it: a union member of a polymorphic
+  class or of a class with a virtual base class in a folded initialization or an outside object usable in constant
+  expressions); a
   virtual call, `dynamic_cast` or `typeid` on an object not usable in constant expressions reached only through a pointer
   value or a reference usable in constant expressions, or a `dynamic_cast` with a pointer operand to one (S50's [I]); a
   comparison of the addresses of `type_info` objects (S41's [I]); the unspecified object of a non-usable reference of a class
@@ -2763,11 +2781,22 @@ of constexpr references at termination (DESIGN.md component 7; section 9.1's S57
   (`foldLits_noUnion`, `foldObject_nondyn`). So `struct A { union { int i; long l; }; int k; constexpr A() : k(1) {} };
   constexpr A a;` (S55's stop) and `A a;` at namespace scope are constant-initialized, a read of `a.i` in a constant
   expression ill-formed, at run time undefined.
-- [D] A union member of a polymorphic class or of a class with a virtual base class (step 3 of S57's plan) is unreachable:
-  such a class's copy constructor is not trivial ([class.copy.ctor]/11), so its union member stops at the union's or the
-  class's definition (section 14's [I], S13: "a union member of a class with a non-trivial copy, assignment or destructor");
-  `Env.foldRecords`' and `outsideVarF`'s `dynInUnion` stops stay as guards, and lifting them needs that [I] lifted first
-  (the deleted copy and assignment of [class.copy.ctor]/10, [class.copy.assign]/7 for variant members, CLAUDE.md "Next").
+- [D] (S60; S57's step 3, unreachable until S60 lifted S13's [I]) A union member of a polymorphic class or of a class with a
+  virtual base class: the folded form of a completed construction (`Env.foldRecords`) sets the records of the dynamic objects
+  within the *active* member of each union only, the union's active member read from the union records of the constituent
+  values (`unionActive` on `CVal.unionRec`, S57), its `.setDynamic` steps after every value as before, none for an inactive
+  member or a union without an active member (`Layouts.dynObjsActive`, `dynObjsA`: `dynObjsS` given the active members; C++
+  `Layouts::dynObjs` with an `act` callback); an outside object usable in constant expressions gets the records of its active
+  members' dynamic objects, read from the union records `outsideCells` wrote into its cells (`dynRecords`). Both `dynInUnion`
+  stops are gone. Considered: keeping `dynObjsS` for classes without such unions and branching on `dynInUnion`; rejected for one
+  function, which `Formal/VariantSpecial.lean` proves equal to `dynObjsS` on every type without dynamic objects within unions
+  (`dynObjsA_eq`, with `dynAny` now also looking through virtual base classes, which no class that is not dynamic has), so S56's
+  folded form and outside objects are unchanged there (`foldRecords_nondyn`, `dynRecords_nil` restated). So `constexpr U u;
+  static_assert(u.q.f() == 2);` for `union U { Q q; int i; constexpr U() : q() {} };`, `dynamic_cast` and `typeid` through the
+  member, a namespace-scope `U w;` constant-initialized ([basic.start.static]/2: an earlier dynamic initializer calls `w.q.f()`),
+  class results, arrays of such unions and anonymous union members of polymorphic classes run
+  (`constexpr-union-polymorphic-member.cpp`, `-local.cpp`); a virtual call through an inactive member is undefined, not a constant
+  expression (catalogue `constexpr-call-inactive-union-member`: GCC accepts it); constant destruction is unchanged.
 - [D] The rule of `constexpr A v1;` for a class type that is not const-default-constructible: [dcl.init.general]/7 ("If a
   program calls for the default-initialization of an object of a const-qualified type T, T shall be a
   const-default-constructible type"), the object const by [dcl.constexpr]/6; before S57 the message cited /6's "shall be
@@ -4266,12 +4295,15 @@ Destructors and the end of lifetimes (`destroyObj`, `fullExprD` and `destroyAll`
   expression there by [dcl.ambig.res]/2 and [dcl.name]/1, S47); Clang and GCC reject the first for a deleted
   destructor (catalogue entry unevaluated-prvalue-destructor), and on the second deviate for another reason, taking
   `X()` for a function type (`sizeof-function-type`, probe 2, the probe of this [I]).
-- **[I]** Policy for CWG2999 and CWG3189: the bullet of [class.dtor]/7 for unions that P3074R7 added
+- **[I]** Policy for CWG2999 and CWG3189: the first rule of [class.dtor]/7 for unions that P3074R7 added
   (the defaulted destructor of a union is deleted where its default constructor is not trivial, as
   with a default member initializer) is not applied; read strictly it makes `union U { int a = 5; };
-  U u;` ill-formed, which Clang and GCC accept and the open issues question. A union member of a
-  class whose destructor is deleted or not public is not in the reference yet, so no union's
-  destructor is deleted here.
+  U u;` ill-formed, which Clang and GCC accept and the open issues question. S60: its second rule (a
+  variant member with a default member initializer of a class type whose destructor is not trivial) is
+  applied, the issues being about the first and the second narrower than the rule before P3074R7
+  (`Env.unionDtorDeleted`); since S60 a union member of a class whose destructor is deleted, not public
+  or not trivial is in the subset, and a union's destructor is deleted only by that second rule
+  (docs/UNCLEAR.md, both entries on [class.dtor]/7).
 - **[I]** Not accepted yet: explicit destructor calls. A pure-specifier on a destructor or another
   member function that is not virtual is ill-formed ([class.mem.general]/17); since a function is
   virtual also by overriding ([class.virtual]/1), that is decided at the class's closing brace
@@ -5084,8 +5116,49 @@ union cases of the initializers in `formal/Cxx/Sema/Elab.lean`; `checkActive`, `
   member that is not active is undefined too, unlike `E1.m = v` (`ub-memptr-anonymous-union-assign.cpp`,
   `ub-memptr-union-assign.cpp`). Since S36 also at namespace scope, `static` in a namespace with external
   linkage (/2), and declared `static` in a block, both with static storage duration (section 14, S36).
-- **[I]** Not accepted yet: a union member of a class type whose copy constructor, copy assignment
-  operator or destructor is not trivial. (Anonymous unions at namespace scope were until S36.)
+- **[D]** (S60) Union members of class types whose copy constructor, copy assignment operator or destructor is not trivial, or
+  whose destructor is deleted or not public (before S60 not accepted yet, S13's [I]; anonymous unions at namespace scope were
+  until S36). The special members of a union-like class are decided by the draft's variant-member rules (`elabClass`; C++
+  the same): a defaulted copy constructor is deleted if a variant member's selected copy constructor is not trivial
+  ([class.copy.ctor]/10, `Env.variantCopyNontrivial`) or any potentially constructed subobject's destructor, a variant member's
+  included, is deleted or inaccessible (/10's second bullet); a defaulted copy or move assignment operator if a variant member's
+  selected operator is not trivial ([class.copy.assign]/7; a deleted defaulted move one is ignored by overload resolution, as
+  before); a defaulted default constructor only for a non-variant subobject (in a union, its anonymous union members) or for a
+  subobject with a default member initializer whose destructor is deleted or inaccessible ([class.default.ctor]/2's last
+  bullet); a defaulted destructor of a class that is not a union only for a non-variant potentially constructed subobject, its
+  anonymous union members included ([class.dtor]/7's first bullet), of a union by /7's second union rule
+  (`Env.unionDtorDeleted`: a variant member with a default member initializer of a class type whose destructor is not trivial,
+  also through an anonymous union member) and not by its first (the policy below). Triviality: a union's destructor is trivial
+  unless user-provided ([class.dtor]/8: "either X is a union or", `Env.membersTrivialDtor`), so is an anonymous union's, and
+  so a class's whose class-type non-variant members are anonymous unions and classes with trivial destructors; a union's default
+  constructor is trivial whatever its members' (/3's union clause, an anonymous union member counted for its members' default
+  member initializers); a union's copy constructor and assignment are trivial when not deleted (/12, /9). A user-provided
+  destructor of a union destroys no member, and one of a class no anonymous union member ([class.dtor]/13), so only
+  [class.dtor]/14's check of the subobjects it destroys applies (`destroyedUnusable`). [I] (S60, candidate Core issue;
+  docs/UNCLEAR.md) [class.base.init]/14 makes a non-delegating constructor potentially invoke the destructor of "each
+  potentially constructed subobject", every variant member by the letter; read as only those the initialization knows to be
+  initialized ([except.ctor]/3 and its note: the member a mem-initializer nominates, else the one with a default member
+  initializer, `Env.knownVariants`), never an anonymous union member, which keeps [class.default.ctor]/2's last bullet meaningful
+  (by the letter the implicit definition of a non-deleted default constructor of `union U { D d; int i; }` with a deleted `~D`
+  would be ill-formed); Clang and GCC agree. [I] (S60, candidate Core issue; docs/UNCLEAR.md) [except.ctor]/3 in aggregate
+  initialization: the variant member an anonymous union element's initialization initializes is known to be initialized,
+  designated or not (`Env.anonDone`: "its initialization is specified in [dcl.init.aggr]"), the anonymous union member itself
+  not; the members of a named union element are not, the element being the subobject known to be initialized (its destructor
+  trivial). `Env.literal` was right as it was ([basic.types.general]/9 asks of a union a constexpr destructor and an aggregate's
+  literal variant member or a constexpr constructor), and so were `Consts.userDtors`, `cxDtors`, `termCandidates` and the plans
+  of destruction, which read the triviality and the members destroyed. Bugs found and fixed (both tools; observable only by
+  programs Clang and GCC reject, catalogue `union-variant-member-default-constructor`, probes 3 to 5): the default constructor of
+  a union with a member of a class with a non-trivial default constructor, and so of a class with such a union as a member or an
+  anonymous union member, was called non-trivial, so an assignment through a member of such a class type created no member
+  (`v.c.u.i = 2` undefined) and a jump past such a class's default-initialization was called ill-formed, since S13 and S36
+  (P3074R7's /3). Probes of Clang 21.1.8 and GCC 16.2.0 (`-std=c++26`): both keep the rules before P3074R7 (a union's default
+  constructor deleted by a variant member with a non-trivial default constructor or a deleted destructor, its destructor deleted
+  by a variant member with a non-trivial destructor, and the same for a class's anonymous union member), so the union-like
+  classes S60 makes well-formed run in `tests/run` only with user-provided constructors and destructors (catalogue
+  `union-variant-member-default-constructor`, `union-variant-member-destructor`, `union-variant-member-deleted-destructor`); they
+  agree with the draft on the deleted copy and assignment, on [class.base.init]/14 as kijun reads it, on [except.ctor]/3 for
+  constructors and on the polymorphic members at run time and in constant evaluation, but GCC accepts member calls through an
+  inactive member in constant expressions (`constexpr-call-inactive-union-member`).
 
 Inheritance (S15 for several base classes, S16 for virtual base classes; `baseSpecifier` and
 `baseClause` in `formal/Cxx/Syntax/Parser.lean`; `LSet`, `LSet.merge`, `lookupSet`, `searchClass`
@@ -5803,9 +5876,10 @@ and the `define` event's bases in `formal/Cxx/Sema/Lookup.lean`; `Sub` and the r
   at namespace scope ([basic.start.dynamic]/3: `anon-ns-static-class-member.cpp`, a member of class type whose
   constructor reads a global initialized before it) and at the first pass in a block. A non-trivial initialization is
   reachable (a default member initializer that is not a constant expression, a member of class type initialized
-  by a constructor); a non-trivial destruction is not, since a union member of a class whose destructor is not
-  trivial is not in the subset, so [basic.start.term] has nothing to observe; the variable is destroyed with the
-  globals all the same. A member of class type with a non-trivial default constructor and no default member
+  by a constructor); a non-trivial destruction is not: since S60 a union member of a class whose destructor is not
+  trivial is in the subset, but the anonymous union's destructor is trivial all the same ([class.dtor]/8) and destroys
+  no member, so [basic.start.term] has nothing to observe (catalogue `union-variant-member-destructor`, probe 4); the
+  variable is destroyed with the globals all the same. A member of class type with a non-trivial default constructor and no default member
   initializer makes no default constructor deleted in this draft ([class.default.ctor]/2 after P3074R7; trivial
   by /3), and default-initialization initializes no member: catalogue `union-variant-member-default-constructor`,
   Clang and GCC reject, named unions too.
@@ -7153,7 +7227,8 @@ Interim simplifications, each to be replaced as the build order advances:
   lifetime ([basic.life]/2, [class.union.general]/5), found from the path of the initialization,
   which semantic analysis chooses (for a mem-initializer naming the member `j` of the anonymous union
   member `k`, the path `[k, j]`, since S13; the machine still finds the union in it), and with it the
-  end of the construction states recorded inside the member active before (S19, MODEL 9.1);
+  end of the construction states recorded inside the member active before (S19, MODEL 9.1), and (S60) of the lifetime of
+  a class-type member active before, without its destructor, its records of the dynamic type gone with its cells;
   that an object with static storage duration of class type that a constructor initializes
   dynamically starts Unconstructed, from `TGlobal.unconstructed`, and the places of a plan of
   destruction's states (before the body, after `DtorPlan.members` of its parts, at the end);
