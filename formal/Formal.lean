@@ -36,3 +36,4 @@ import Formal.ClassTemp
 import Formal.BitConst
 import Formal.DynConst
 import Formal.ConstexprFn
+import Formal.ConstMode

@@ -1194,6 +1194,46 @@ bool translate(const Target& t, const Dialect& dialect, const Policy& policy, co
 // as kijunref's `run` mode does. Returns the process exit status for the tool.
 int run(const Target& t, const Program& prog, const Types& types, FILE* out, FILE* outcome);
 
+// NotConstant in Elab.lean: why an expression is not a core constant expression ([expr.const.core]/2), or not in the
+// reference yet (Unknown, TempResult, TempPtr, DynUnknownVia, ConstexprCall, NotYet; NotConstant.stops). StaticVar,
+// Limit, Operation and NotYet are met by the machine's constant mode (S52), the last three with a message.
+enum class NotConst : u8 { Call, Read, Exception, Modification, Undefined, Automatic, Inactive, Unspecified, UnknownRef, ReadTemp, Upcast, Downcast, TempResult, TempPtr,
+                           DynUnknown, DynUnknownVia, BadCast, BadCastUnreachable, BadTypeid, UndefinedConstexpr, ConstexprCall,
+                           StaticVar, Limit, Operation, NotYet, Unknown };
+
+// ConstQuery in Elab.lean (S52, DESIGN.md component 7): what the machine's constant mode needs to evaluate an expression
+// at a point of semantic analysis, which Sema gives it: the program's snapshot there (`prog` as analysis has built it, its
+// definitions those `def` gives: the functions whose definitions have ended, Env.defined), what an invocation of each
+// function meets ([expr.const.core]/2, Env.callWhy), which variables are not usable in constant expressions
+// (Env.notUsable), what constant evaluation knows of an object whose lifetime did not begin within the evaluation
+// (Consts: its type and its scalars' values by their paths), and the policy's limits ([implimits]).
+struct ConstQuery {
+  u32 depth = 512;
+  u32 steps = 1048576;
+  virtual ~ConstQuery() = default;
+  virtual NotConst callWhy(lookup::FunId f) const = 0;
+  virtual const TFun* def(lookup::FunId f) const = 0;
+  virtual bool notUsable(lookup::VarId v) const = 0;
+  // The object `o` whose lifetime did not begin within the evaluation: false if constant evaluation does not know its
+  // type. Otherwise its type, whether it is usable in constant expressions, and, if it is, its scalars' values (`ok`
+  // false where constant evaluation has a value that is not an integer, or none, with the case in `why`).
+  struct Scalar { u32 pathFrom, pathN; u64 v; };
+  virtual bool outside(const Obj& o, TypeId& ty, bool& usable, Vec<Scalar>& vals, Vec<u32>& paths, bool& ok,
+                       const char*& why) const = 0;
+};
+// The outcome of the constant mode: the integer value (an integer, `bool`, enumeration, or a floating-point value by its
+// encoding, as constEval gives them), or the rule it meets (`why`, with the machine's message for Limit, Operation and
+// NotYet).
+struct ConstResult {
+  bool ok = false;
+  u64 v = 0;
+  NotConst why = NotConst::Unknown;
+  char msg[600] = {0};
+};
+// constEvalCall in Const.lean: `e` evaluated as a core constant expression in the machine's constant mode
+// ([expr.const.core]/2, [dcl.constexpr]/4), at the point the query describes.
+void constEvalCall(const Target& t, const Program& prog, Types& types, const ConstQuery& q, u32 e, ConstResult& out);
+
 // Integer arithmetic of the abstract machine, shared by constant evaluation and execution
 // (mirrors formal/Cxx/Sema/IntArith.lean). Values are 64-bit patterns extended per their
 // type. On an undefined operation the functions return false and set `rule` and `what`.

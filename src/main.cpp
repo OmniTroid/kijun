@@ -303,6 +303,15 @@ int main(int argc, char** argv) {
       else if (strcmp(o, "exit") == 0) policy.paramEnd = ParamEnd::AtExit;
       else bad = true;
     }
+    // the limits of constant evaluation ([implimits]; formal/Cxx/Policy.lean, S52)
+    else if ((strcmp(a, "--constexpr-depth") == 0 || strcmp(a, "--constexpr-steps") == 0) && more) {
+      const char* o = argv[++i];
+      char* end = nullptr;
+      unsigned long long n = strtoull(o, &end, 10);
+      if (!*o || *end || n > 0xffffffffull) bad = true;
+      else if (a[12] == 'd') policy.constexprDepth = static_cast<u32>(n);
+      else policy.constexprSteps = static_cast<u32>(n);
+    }
     // how far the stack is unwound before std::terminate (formal/Cxx/Policy.lean)
     else if (strcmp(a, "--terminate-unwind") == 0 && more) {
       const char* o = argv[++i];
@@ -322,6 +331,7 @@ int main(int argc, char** argv) {
             "           [--vbase-assign each|once] (run: how often an implicit assignment assigns a virtual base)\n"
             "           [--terminate-unwind itanium|full] (run: how far the stack is unwound before std::terminate)\n"
             "           [--param-end itanium|exit] (run: when a parameter is destroyed)\n"
+            "           [--constexpr-depth N] [--constexpr-steps N] (run, events: the limits of constant evaluation)\n"
             "           (events: the event log of phase 7, one event a line, then the functions)\n"
             "           [--lib-include dir] (run, events: the implementation's headers; by default lib/include beside build/)\n"
             "           [--check-reuse] (run, events: check each reuse of a name's classification)\n"

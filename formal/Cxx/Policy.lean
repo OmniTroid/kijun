@@ -104,6 +104,17 @@ structure Policy where
   vbaseAssign : VBaseAssign := .eachBase
   /-- How far the stack is unwound before `std::terminate`. -/
   terminateUnwind : TerminateUnwind := .itanium
+  /-- [implimits], implementation-defined (S52): the depth of recursive constexpr function invocations in one
+  constant evaluation, "Recursive constexpr function invocations [512]", as Clang's `-fconstexpr-depth` and GCC's
+  `-fconstexpr-depth=` default to (`--constexpr-depth N`). An evaluation that would invoke one deeper is not a core
+  constant expression ([expr.const.core]/2: "an expression that would exceed the implementation-defined limits"). -/
+  constexprDepth : Nat := 512
+  /-- [implimits], implementation-defined (S52): the full-expressions evaluated within one core constant expression,
+  "Full-expressions evaluated within a core constant expression [1 048 576]", as Clang's `-fconstexpr-steps` defaults
+  to (Clang counts its own steps; GCC has `-fconstexpr-loop-limit=262144` and `-fconstexpr-ops-limit=33554432`
+  instead; `--constexpr-steps N`). An evaluation that would evaluate more is not a core constant expression
+  ([expr.const.core]/2). -/
+  constexprSteps : Nat := 1048576
   deriving Repr
 
 def Policy.default : Policy := {}

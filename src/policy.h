@@ -41,4 +41,11 @@ struct Policy {
   ParamEnd paramEnd = ParamEnd::Itanium;
   VBaseAssign vbaseAssign = VBaseAssign::EachBase;
   TerminateUnwind terminateUnwind = TerminateUnwind::Itanium;
+  // [implimits], implementation-defined (S52; Policy.constexprDepth, constexprSteps in Policy.lean): the depth of
+  // recursive constexpr function invocations in one constant evaluation ("Recursive constexpr function invocations
+  // [512]", Clang's -fconstexpr-depth and GCC's -fconstexpr-depth= default) and the full-expressions evaluated
+  // within one core constant expression ("[1 048 576]", Clang's -fconstexpr-steps default); exceeding either is
+  // [expr.const.core]/2's limits bullet. --constexpr-depth N, --constexpr-steps N.
+  u32 constexprDepth = 512;
+  u32 constexprSteps = 1048576;
 };

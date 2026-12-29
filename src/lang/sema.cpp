@@ -958,9 +958,7 @@ struct Sema {
     u32 val = 0xffffffffu;
     Obj obj() const { return id.v != 0xffffffffu ? Obj::ofVar(id) : Obj::ofTemp(temp); }
   };
-  // NotConstant in Elab.lean: why the initialization of a constexpr variable is not a constant expression.
-  enum class NotConst : u8 { Call, Read, Exception, Modification, Undefined, Automatic, Inactive, Unspecified, UnknownRef, ReadTemp, Upcast, Downcast, TempResult, TempPtr,
-                              DynUnknown, DynUnknownVia, BadCast, BadCastUnreachable, BadTypeid, UndefinedConstexpr, ConstexprCall, Unknown };
+  // NotConstant in Elab.lean (NotConst in lang.h since S52, which the machine's constant mode gives too).
   struct ConstCell { u32 pathFrom, pathN; u64 v; u32 val = 0xffffffffu; };
   Vec<Const> consts;          // variables usable in constant expressions whose values constant evaluation reads
   // Env.consts' values of objects: each Const's cells (`scalar` false), their paths in constPaths
@@ -6818,7 +6816,8 @@ struct Sema {
         u32 ev;
         Basic b;
         if (!expr(en.init, r)) { good = false; break; }
-        if (!intValue(rvalue(r), false, ev, b) || !constEval(ev, v)) {
+        // S52: a call of a constexpr function evaluated by the machine's constant mode (constInt)
+        if (!intValue(rvalue(r), false, ev, b) || !constInt(ev, v)) {
           good = constStop(rvalue(r).e) && err("an enumerator value must be an integral constant expression");
           break;
         }
@@ -6995,17 +6994,31 @@ struct Sema {
       return err(m);
     }
     NotConst why = whyNot(b, 1000);
+    // S52: an evaluation that invokes a defined constexpr function is the machine's constant mode's (constCall)
+    ConstResult cr;
+    cr.why = why;
+    if (why == NotConst::ConstexprCall && !isConstAny(b)) {
+      constCall(b, cr);
+      if (cr.ok) {
+        if (cr.v != 0) return true;
+        if (a.hasMsg) snprintf(m, sizeof m, "static assertion failed: %.*s ([dcl.pre]/13)", (int)a.msgN, ast.text.p + a.msgFrom);
+        else snprintf(m, sizeof m, "static assertion failed ([dcl.pre]/13)");
+        return err(m);
+      }
+      why = cr.why;
+    }
     if (why == NotConst::Unknown) {
       if (!constImpl(b)) return false;
       return err("the constant evaluation of the condition of a static_assert-declaration is not in the reference yet");
     }
-    if (why == NotConst::TempPtr || why == NotConst::DynUnknownVia || why == NotConst::ConstexprCall) {
-      snprintf(m, sizeof m, "the constant evaluation of the condition of a static_assert-declaration is not in the reference yet: %s", notConstMessage(why));
-      return err(m);
+    char mm[1400];
+    if (why == NotConst::TempPtr || why == NotConst::DynUnknownVia || why == NotConst::ConstexprCall || why == NotConst::NotYet) {
+      snprintf(mm, sizeof mm, "the constant evaluation of the condition of a static_assert-declaration is not in the reference yet: %s", resultMessage(cr));
+      return err(mm);
     }
-    snprintf(m, sizeof m, "the condition of the static_assert-declaration is not a constant expression: %s ([dcl.pre]/13)",
-             notConstMessage(why));
-    return err(m);
+    snprintf(mm, sizeof mm, "the condition of the static_assert-declaration is not a constant expression: %s ([dcl.pre]/13)",
+             resultMessage(cr));
+    return err(mm);
   }
   bool elabItems(const ClassDef& d, Vec<StaticInfo>& sts, Vec<EnumMember>& ens, Vec<Field>& fields, u32 fuel) {
     u32 savedScope = scope, savedAccess = access.n;
@@ -7119,7 +7132,7 @@ struct Sema {
         u32 we;
         Basic wb;
         u64 v;
-        if (!intValue(r, false, we, wb) || !constEval(we, v)) {
+        if (!intValue(r, false, we, wb) || !constInt(we, v)) {   // S52: and calls of constexpr functions
           good = constStop(r.e) && err("the width of a bit-field must be an integral constant expression");
           break;
         }
@@ -9588,8 +9601,135 @@ struct Sema {
       case NotConst::BadTypeid: return "a typeid it evaluates applies to the null pointer value as the operand of '*' and throws an exception of a type that would match a handler of type std::bad_typeid, constructing an exception object its evaluation does not destroy ([expr.const.core]/2, [expr.typeid]/3)";
       case NotConst::UndefinedConstexpr: return "it invokes a constexpr function no definition of which precedes the point where it is evaluated, an undefined constexpr function ([expr.const.core]/2; MODEL.md 9.2 [I])";
       case NotConst::ConstexprCall: return "it invokes a constexpr function, and the constant evaluation of a call of a constexpr function is not in the reference yet (MODEL.md 9.2)";
+      case NotConst::StaticVar: return "control passes through a declaration of a block variable with static storage duration that is not usable in constant expressions ([expr.const.core]/2)";
       default: return "the subset cannot decide";
     }
+  }
+  // NotConstant.stops in Elab.lean: whether a verdict leaves the constant evaluation not in the reference yet rather
+  // than the program ill-formed.
+  static bool stops(NotConst r) {
+    return r == NotConst::Unknown || r == NotConst::TempResult || r == NotConst::TempPtr || r == NotConst::DynUnknownVia ||
+           r == NotConst::ConstexprCall || r == NotConst::NotYet;
+  }
+  // NotConstant.message in Elab.lean for an outcome of the machine's constant mode, with its message (S52).
+  char cmBuf[1000];
+  const char* resultMessage(const ConstResult& r) {
+    switch (r.why) {
+      case NotConst::Limit: snprintf(cmBuf, sizeof cmBuf, "it would exceed an implementation-defined limit, %s ([expr.const.core]/2, [implimits])", r.msg); return cmBuf;
+      case NotConst::Operation: snprintf(cmBuf, sizeof cmBuf, "an operation it evaluates would have undefined or erroneous behavior ([expr.const.core]/2): %s", r.msg); return cmBuf;
+      case NotConst::NotYet: snprintf(cmBuf, sizeof cmBuf, "its constant evaluation reaches %s, which is not in the reference yet", r.msg); return cmBuf;
+      default: return notConstMessage(r.why);
+    }
+  }
+  // ConstQuery in Elab.lean (S52, DESIGN.md component 7): what the machine's constant mode reads of analysis at the point
+  // (Env.constCall): Env.callWhy, the definitions that have ended (Env.bodies, Env.methods: those in prog.funs),
+  // Env.notUsable, and what Env.consts knows of an object whose lifetime did not begin within the evaluation.
+  struct Query : ConstQuery {
+    const Sema& s;
+    explicit Query(const Sema& x) : s(x) {
+      depth = x.policy.constexprDepth;
+      steps = x.policy.constexprSteps;
+    }
+    NotConst callWhy(lookup::FunId f) const override { return s.callWhy(f, false); }
+    const TFun* def(lookup::FunId f) const override {
+      for (u32 i = s.prog.funs.n; i > 0; i--)
+        if (s.prog.funs[i - 1].fn == f) return &s.prog.funs[i - 1];
+      return nullptr;
+    }
+    bool notUsable(lookup::VarId v) const override { return s.notUsable(v); }
+    // outsideVar in Machine.lean: the type (Consts.vals', else Consts.types'), usability (a variable by Env.notUsable, a
+    // temporary if Consts.vals has it and Consts.unusable does not), and the integer values, oldest write first
+    bool outside(const Obj& o, TypeId& ty, bool& usable, Vec<Scalar>& vals, Vec<u32>& paths, bool& ok,
+                 const char*& why) const override {
+      const Const* k = s.constOfObj(o);
+      if (k) ty = k->ty;
+      else {
+        bool found = false;
+        for (u32 i = s.objTypes.n; i > 0 && !found; i--)
+          if (sameObj(s.objTypes[i - 1].obj, o)) {
+            ty = s.objTypes[i - 1].ty;
+            found = true;
+          }
+        if (!found) return false;
+      }
+      if (o.var.v != NONE) usable = !s.notUsable(o.var);
+      else {
+        usable = k != nullptr;
+        for (u32 i = 0; i < s.unusableTemps.n && usable; i++)
+          if (s.unusableTemps[i].v == o.temp.v) usable = false;
+      }
+      if (!usable) return true;
+      if (!k) {
+        ok = false;
+        why = "the value of a variable usable in constant expressions that the subset's constant evaluation does not represent";
+        return true;
+      }
+      const char* ptrWhy = "a pointer or pointer to member value of an object whose lifetime did not begin within the evaluation (slice 2 of the constant evaluation of calls, CLAUDE.md \"Next\")";
+      if (k->scalar) {
+        if (k->val != NONE) {
+          ok = false;
+          why = ptrWhy;
+          return true;
+        }
+        vals.push(Scalar{0, 0, k->v});
+        return true;
+      }
+      for (u32 i = k->cellsN; i > 0; i--) {
+        const ConstCell& c = s.constCells[k->cellsFrom + i - 1];
+        if (c.val != NONE) {
+          ok = false;
+          why = ptrWhy;
+          return true;
+        }
+        vals.push(Scalar{paths.n, c.pathN, c.v});
+        for (u32 j = 0; j < c.pathN; j++) paths.push(s.constPaths[c.pathFrom + j]);
+      }
+      return true;
+    }
+  };
+  // Env.foldCalls in Elab.lean (S52): the expressions of the initialization `out` of an object of type `ty` whose
+  // constant evaluation invokes a defined constexpr function (whyNot finds ConstexprCall), each replaced by the literal of
+  // the value the machine's constant mode gives at the point (litOfVal of the scalar's type at its path), so the
+  // variable's constant initialization, its values in Env.consts and the machine's constant phase never invoke the
+  // function; false with the first rule an evaluation meets otherwise (`out` then partly folded: the caller keeps a copy).
+  bool foldCalls(TypeId ty, Vec<TInit>& out, ConstResult& r) {
+    for (u32 i = 0; i < out.n; i++) {
+      u32 e = out[i].e;
+      if (isConstAny(e) || whyNot(e, 1000) != NotConst::ConstexprCall) continue;
+      constCall(e, r);
+      if (!r.ok) return false;
+      Path p = Path().then(prog.paths.p + out[i].pathFrom, out[i].pathN);
+      TypeId ct;
+      u32 lit;
+      CVal cv;
+      cv.k = CK::Int;
+      cv.v = r.v;
+      if (p.overflow || !cellTy(ty, p, ct) || !litOfVal(ct, cv, lit)) {
+        r.ok = false;
+        r.why = NotConst::NotYet;
+        snprintf(r.msg, sizeof r.msg, "a value that is not a scalar of the object it initializes");
+        return false;
+      }
+      out[i].e = lit;
+    }
+    return true;
+  }
+  // Env.constCall in Elab.lean (S52, DESIGN.md component 7): the machine's constant mode on `e` at the point, the
+  // evaluation of a core constant expression that invokes a defined constexpr function ([dcl.constexpr]/4).
+  void constCall(u32 e, ConstResult& r) const {
+    Query q(*this);
+    constEvalCall(t, prog, types, q, e, r);
+  }
+  // Env.constInt in Elab.lean (S52): the integer (or floating-point encoding) value of `e` at the point, constEval's
+  // where it gives one, otherwise the constant mode's where whyNot finds a call of a defined constexpr function.
+  bool constInt(u32 e, u64& v) const {
+    if (constEval(e, v)) return true;
+    if (isConstAny(e) || whyNot(e, 1000) != NotConst::ConstexprCall) return false;
+    ConstResult r;
+    constCall(e, r);
+    if (!r.ok) return false;
+    v = r.v;
+    return true;
   }
   // constVals in Elab.lean: the values a constant initialization writes to the scalars of an object, by their
   // paths, in the order of the writes, appended to `out` (paths in `paths`); false if one is not a value constant
@@ -10644,8 +10784,24 @@ struct Sema {
     }
     // the invocation of a constexpr function defined before the point, whose constant evaluation is not in the reference
     // yet: the draft could find a constant expression, here and in a variable's initialization (S51)
-    if (!isConstAny(e) && whyNot(e, 1000) == NotConst::ConstexprCall)
-      return err("the constant evaluation of a call of a constexpr function is not in the reference yet");
+    if (!isConstAny(e) && whyNot(e, 1000) == NotConst::ConstexprCall) {
+      // S52: the machine's constant mode evaluates it (constCall); the caller evaluated it with constInt and found no
+      // value: a rule the evaluation meets makes the expression not a constant expression, ill-formed with the rule named
+      // where one is required (otherwise the caller's choice: dynamic initialization); a stop stays one
+      ConstResult cr;
+      constCall(e, cr);
+      if (cr.ok) return true;
+      char m[1200];
+      if (stops(cr.why)) {
+        snprintf(m, sizeof m, "the constant evaluation of a call of a constexpr function is not in the reference yet: %s", resultMessage(cr));
+        return err(m);
+      }
+      if (required) {
+        snprintf(m, sizeof m, "the expression is not a constant expression: %s", resultMessage(cr));
+        return err(m);
+      }
+      return true;
+    }
     // where a constant expression is required, the invocation of an undefined constexpr function makes it none (S51)
     if (required && !constEval(e, v) && !constPtr(e, p) && whyNot(e, 1000) == NotConst::UndefinedConstexpr) {
       char m[600];
@@ -11232,7 +11388,8 @@ struct Sema {
     } else if (!asInt(r, ev, eb)) {
       return false;
     }
-    if (!constEval(ev, v)) return constStop(ev) && err("a case label must be a constant expression");
+    // S52: a call of a constexpr function evaluated by the machine's constant mode (constInt)
+    if (!constInt(ev, v)) return constStop(ev) && err("a case label must be a constant expression");
     if (!represents(p, eb, v)) return err("the case value does not fit the type of the switch condition");
     out = convertBits(t, p, v);
     return true;
@@ -11307,12 +11464,12 @@ struct Sema {
     if (isFloatTy(p.ty)) {
       Basic fb = basicOf(p.ty);
       // from a floating-point type to an integer type, even from a constant
-      if (isInteger(tb)) return constEval(p.e, v) || nonConstant;
+      if (isInteger(tb)) return constInt(p.e, v) || nonConstant;
       // to a floating-point type of lower rank, unless the result of the conversion is a
       // constant expression whose value is finite, or the values before and after are both
       // not finite: with rounding to nearest, unless a finite value becomes infinite
       if (isFloating(tb) && floatRank(tb) < floatRank(fb)) {
-        if (!constEval(p.e, v)) return nonConstant;
+        if (!constInt(p.e, v)) return nonConstant;
         FloatFormat src = formatOf(t, fb), dst = formatOf(t, tb);
         return isFiniteFloat(src, v) && !isFiniteFloat(dst, convertFloat(src, dst, v));
       }
@@ -11325,7 +11482,7 @@ struct Sema {
     if (isFloating(tb)) {
       // to a floating-point type, unless the source is a constant expression whose value the
       // conversion keeps (every integer is in the range, [basic.fundamental]/13)
-      if (!constEval(e, v)) return nonConstant;
+      if (!constInt(e, v)) return nonConstant;
       return !intRoundTrips(t, formatOf(t, tb), fb, v);
     }
     if (!isInteger(tb)) return false;
@@ -11339,7 +11496,7 @@ struct Sema {
                   : isSignedBasic(t, fb) ? ts && w <= tw : (ts ? w < tw : w <= tw);
       if (fits) return false;
     }
-    if (!constEval(e, v)) return nonConstant;
+    if (!constInt(e, v)) return nonConstant;
     return !represents(tb, fb, v);
   }
 
@@ -13538,6 +13695,36 @@ struct Sema {
       out = ext;
       addExtended(ts);
       free(ts.p);
+      // [expr.const.init]/6: potentially-constant, of const-qualified integral or enumeration type
+      bool potentialTy = d.c && (isIntTy(ty) || types[ty].kind == TyKind::Enum);
+      // S52: [expr.const.defns]/1: the initializer of a variable usable in constant expressions or with constant
+      // initialization is manifestly constant-evaluated. Where its constant evaluation invokes a defined constexpr
+      // function, the machine's constant mode evaluates it at the point (foldCalls) and its value is written as a
+      // literal, for a constexpr variable, a potentially-constant one and one with static storage duration; a rule that
+      // evaluation meets makes a constexpr variable ill-formed ([dcl.constexpr]/6), and the others are not usable in
+      // constant expressions and initialized at run time (dynamic initialization for static storage duration,
+      // [basic.start.static]/2); a stop stays one
+      bool notConstFold = false;
+      if (d.isConstexpr || global || potentialTy) {
+        ConstResult fr;
+        Vec<TInit> folded;
+        for (u32 i = 0; i < out.n; i++) folded.push(out[i]);
+        if (foldCalls(ty, folded, fr)) {
+          free(out.p);
+          out = folded;
+        } else {
+          free(folded.p);
+          if (d.isConstexpr) {
+            free(out.p);
+            char m[1300];
+            if (fr.why == NotConst::Unknown) return err("the constant evaluation of the initializer of the constexpr variable is not in the reference yet");
+            if (stops(fr.why)) snprintf(m, sizeof m, "the constant evaluation of the initializer of the constexpr variable is not in the reference yet: %s", resultMessage(fr));
+            else snprintf(m, sizeof m, "the constexpr variable is not constant-initializable: %s ([dcl.constexpr]/6)", resultMessage(fr));
+            return err(m);
+          }
+          notConstFold = !stops(fr.why);
+        }
+      }
       // [expr.const.init]/6: a const integer variable with a constant initializer is usable
       // in constant expressions
       u64 v = 0;
@@ -13547,15 +13734,15 @@ struct Sema {
         for (u32 i = 0; i < out.n && good; i++) good = constImpl(out[i].e);
       // [expr.const.init]/6: potentially-constant, of const-qualified integral or enumeration type; it may be
       // constant-initialized unless a rule of [expr.const.core]/2 makes its initialization not constant
-      if (good && d.c && !d.isConstexpr && (isIntTy(ty) || types[ty].kind == TyKind::Enum)) {
-        bool ok = true, cxCall = false;
-        for (u32 i = 0; i < out.n && ok; i++) ok = constEval(out[i].e, v) || whyNot(out[i].e, 1000) == NotConst::Unknown || whyNot(out[i].e, 1000) == NotConst::TempPtr ||
-                                                  whyNot(out[i].e, 1000) == NotConst::DynUnknownVia || whyNot(out[i].e, 1000) == NotConst::ConstexprCall;
+      if (good && potentialTy && !d.isConstexpr) {
+        // not where the constant mode found a rule (S52)
+        bool ok = !notConstFold, cxCall = false;
+        for (u32 i = 0; i < out.n && ok; i++) ok = constEval(out[i].e, v) || stops(whyNot(out[i].e, 1000));
         potential.push(Potential{id, ok});
         // a call of a constexpr function whose constant evaluation is not in the reference yet: its reads in constant
         // expressions stop (unread; S51)
         for (u32 i = 0; i < out.n; i++) cxCall |= !constEval(out[i].e, v) && whyNot(out[i].e, 1000) == NotConst::ConstexprCall;
-        if (cxCall) unread.push(id);
+        if (cxCall && ok) unread.push(id);
       }
       if (good && d.isConstexpr) good = constexprVar(id, ty, global, out.p, out.n);
       initFrom = prog.inits.n;

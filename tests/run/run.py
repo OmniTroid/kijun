@@ -21,7 +21,12 @@ under one of the two orders. A program without that line must behave the same un
 A program that observes the policy's choice of when a parameter is destroyed ([expr.call]/7, `--param-end exit`:
 when its function exits) gives the reference's outcome under that choice with a line `// expect param-end exit: ...`
 and, if it differs under the second order, `// expect param-end exit rtl: ...` (the compilers make the default
-choice, which the `// expect:` line gives)."""
+choice, which the `// expect:` line gives).
+
+A program that observes a limit of constant evaluation ([implimits], the policy's `--constexpr-depth N` and
+`--constexpr-steps N`, S52) gives the reference's outcome under another value with a line
+`// expect constexpr-depth N: ...` or `// expect constexpr-steps N: ...`, checked under both orders (the compilers
+run the default, which the `// expect:` line gives)."""
 import glob, os, shutil, subprocess, sys, tempfile
 
 here = os.path.dirname(os.path.abspath(__file__))
@@ -55,6 +60,18 @@ for path in sorted(glob.glob(os.path.join(here, '*.cpp'))):
             got = r.stderr.decode().strip()
             if not got.startswith(w):
                 fail(f'{name}: reference with --param-end exit --order {order} gives "{got}", expected "{w}"')
+    for lim in ['depth', 'steps']:
+        tag = f'// expect constexpr-{lim} '
+        for l in head:
+            if l.startswith(tag) and ':' in l:
+                val, w = l.strip()[len(tag):].split(':', 1)
+                w = w.strip()
+                for order in ['ltr', 'rtl']:
+                    r = subprocess.run([ref, 'run', '--dialect', 'standard', '--order', order, f'--constexpr-{lim}', val, path],
+                                       capture_output=True)
+                    got = r.stderr.decode().strip()
+                    if not got.startswith(w):
+                        fail(f'{name}: reference with --constexpr-{lim} {val} --order {order} gives "{got}", expected "{w}"')
     n += 1
     runs = {}
     for order, w in [('ltr', want), ('rtl', rtl[0] if rtl else want)]:

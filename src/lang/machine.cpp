@@ -116,10 +116,24 @@ struct Machine {
   // expressions' ([expr.const.core]/9: every object whose lifetime did not begin within the evaluation is within its
   // lifetime throughout it), so the checks of construction states and records of the dynamic type are not made (S46).
   bool constPhase = false;
+  // The machine's constant mode (S52; State.cmode in Machine.lean, DESIGN.md component 7): an evaluation as a core
+  // constant expression at a point of semantic analysis (constEvalCall), each bullet of [expr.const.core]/2 a check at
+  // the step that meets it; what it knows of the program there is the query's. None in reference execution.
+  const ConstQuery* cq = nullptr;
+  // State.cexprs: the full-expressions evaluated ([implimits]); the rule a check of the constant mode met, with its
+  // message (Stop.notConst).
+  u32 cexprs = 0;
+  NotConst cwhy = NotConst::Unknown;
+  char cmsg[600] = {0};
+  // State.outside: the objects whose lifetime did not begin within the evaluation that it names (variables, and
+  // temporaries references extend), each an allocation made the first time ([expr.const.core]/9), and whether it is
+  // usable in constant expressions.
+  struct Outside { Obj o; u32 alloc; bool usable; };
+  Vec<Outside> outside;
   Vec<Bind> locals;      // the current frame starts at frameBase
   u32 frameBase = 0;
   u64 steps = 0;
-  const u64 stepLimit = 50000000;
+  u64 stepLimit = 50000000;
   u32 depth = 0;
   const u32 depthLimit = 200000;
 
@@ -233,6 +247,42 @@ struct Machine {
     return stop("undefined", m);
   }
   bool internal(const char* msg) { return stop("internal", msg); }
+  // In the constant mode: the evaluation is not a core constant expression, by the rule `r` (notConst in Machine.lean).
+  bool notConst(NotConst r, const char* m = "") {
+    if (!stopped) {
+      stopped = true;
+      cwhy = r;
+      snprintf(cmsg, sizeof cmsg, "%s", m);
+      snprintf(stopMsg, sizeof stopMsg, "notconst: %s", m);
+    }
+    return false;
+  }
+  // The definition of a function: the program's (Program.def?), in the constant mode the snapshot's at the point.
+  const TFun* defn(lookup::FunId f) const { return cq ? cq->def(f) : prog.def(f); }
+  // Whether an object of the type is or has an object of class type (Ty.hasClass in Machine.lean).
+  bool hasClass(TypeId ty) const {
+    for (u32 k = 0; k < 64 && types[ty].kind == TyKind::Array; k++) ty = types[ty].inner;
+    return types[ty].kind == TyKind::Class;
+  }
+  // In the constant mode, whether the allocation is an object whose lifetime did not begin within the evaluation
+  // (outsideOf in Machine.lean).
+  const Outside* outsideOf(u32 a) const {
+    for (u32 i = 0; cq && i < outside.n; i++)
+      if (outside[i].alloc == a) return &outside[i];
+    return nullptr;
+  }
+  // [expr.const.core]/2 (S52; checkConstRead in Machine.lean): "an lvalue-to-rvalue conversion unless it is applied to
+  // ... a non-volatile glvalue that refers to an object that is usable in constant expressions, or a non-volatile
+  // glvalue of literal type that refers to a non-volatile object whose lifetime began within the evaluation of E": a read
+  // of an object whose lifetime did not begin within the evaluation and that is not usable; a reference that is not is
+  // treated as binding to an unspecified object (/9), a temporary not usable is not of a const-qualified type
+  // ([expr.const.init]/8).
+  bool constRead(const Loc& l) {
+    const Outside* o = outsideOf(l.alloc);
+    if (!o || o->usable) return true;
+    if (types[allocs[l.alloc].ty].kind == TyKind::Ref && l.pathN == 0) return notConst(NotConst::UnknownRef);
+    return notConst(o->o.temp.v != NONE ? NotConst::ReadTemp : NotConst::Read);
+  }
   // std::terminate ([except.terminate]) in the situation the message names.
   bool terminate(const char* msg) { return stop("terminate", msg); }
   // Whether an execution that stopped destroys the objects of a frame at call depth `d` on its way: an
@@ -360,6 +410,8 @@ struct Machine {
   }
 
   bool tick() {
+    // in the constant mode, a stop of a check ends the evaluation at its next step (S52)
+    if (cq && stopped) return false;
     if (steps >= stepLimit) return stop("limit", "step limit exceeded");
     steps++;
     reads.n = 0;
@@ -864,6 +916,12 @@ struct Machine {
   }
   // A new object: zero-initialized ([dcl.init.general]/5) or not initialized.
   u32 alloc(TypeId ty, bool zero) {
+    // in the constant mode an object of class type created within the evaluation is not in the reference yet (S52)
+    if (cq && hasClass(ty))
+      notConst(NotConst::NotYet, "an object of class type created within the evaluation (slices 2 and 3 of the constant evaluation of calls, CLAUDE.md \"Next\")");
+    return allocRaw(ty, zero);
+  }
+  u32 allocRaw(TypeId ty, bool zero) {
     Vec<TypeId> tys;
     L.cellTypes(types, ty, tys);
     Alloc a{ty, true, cells.n, tys.n};
@@ -917,7 +975,10 @@ struct Machine {
   // scalar is read; an erroneous value is erroneous behavior ([basic.indet]/2) except in an
   // unsigned char, which carries it, and a std::nullptr_t is not read.
   bool readAt(const Loc& l, TypeId ty, Val& v) {
-    if (!live(l.alloc) || !checkAccess(l, ty) || !checkActive(l)) return false;
+    if (!live(l.alloc)) return false;
+    // [expr.const.core]/2: except a glvalue of type std::nullptr_t (S52, the constant mode)
+    if (cq && !types.isBasic(ty, Basic::NullptrT) && !constRead(l)) return false;
+    if (!checkAccess(l, ty) || !checkActive(l)) return false;
     const Alloc& a = allocs[l.alloc];
     u32 idx = cellIndex(a.ty, l.path, l.pathN);
     if (types.isBasic(ty, Basic::NullptrT)) {   // the result is a null pointer constant
@@ -968,7 +1029,7 @@ struct Machine {
   // behavior there but replaces the value of the left operand ([basic.indet]/2). It is returned
   // as an object of one cell without a value.
   bool readUChar(const Loc& l, Val& v) {
-    if (!live(l.alloc) || !checkAccess(l, types.basic(Basic::UChar)) || !checkActive(l)) return false;
+    if (!live(l.alloc) || (cq && !constRead(l)) || !checkAccess(l, types.basic(Basic::UChar)) || !checkActive(l)) return false;
     const Alloc& a = allocs[l.alloc];
     u32 idx = cellIndex(a.ty, l.path, l.pathN);
     reads.push(key(l.alloc, idx));
@@ -1007,7 +1068,11 @@ struct Machine {
   u64 key(u32 alloc, u32 i) const { return (static_cast<u64>(alloc) << 32) | cellLoc[allocs[alloc].cellFrom + i]; }
   // Assignment to the object at `l` through a glvalue of type `ty`.
   bool writeAt(const Loc& l, TypeId ty, const Val& v) {
-    if (!live(l.alloc) || !checkAccess(l, ty) || !checkActive(l, false)) return false;
+    if (!live(l.alloc)) return false;
+    // [expr.const.core]/2: "a modification of an object ... unless it is applied to a non-volatile lvalue of literal type
+    // that refers to a non-volatile object whose lifetime began within the evaluation of E" (S52, the constant mode)
+    if (outsideOf(l.alloc)) return notConst(NotConst::Modification);
+    if (!checkAccess(l, ty) || !checkActive(l, false)) return false;
     // [dcl.type.cv]/4: a modification of a const object during its lifetime ([expr.assign], [expr.post.incr],
     // [expr.pre.incr]); initialization is not one (storeVal)
     if (constInEffect(l)) return ub("[dcl.type.cv]/4", "modification of a const object during its lifetime");
@@ -1344,7 +1409,7 @@ struct Machine {
   // the constructor of a most derived object (`complete`) or of a base class subobject (ctorInto); a
   // delegating constructor's target leaves the steps after its body (`finish`) to it.
   bool ctorInto(const TExpr& x, const Loc& l, bool complete, bool finish = true) {
-    const TFun* f = prog.def(x.fn);
+    const TFun* f = defn(x.fn);
     if (!f) return internal("no definition of the constructor");
     Vec<u32> params;
     bool good = initParams(x, f, params);
@@ -1430,7 +1495,7 @@ struct Machine {
   // call, the constructor's parameters initialized before any part of the object and destroyed as a call's
   // ([expr.call]/7); [except.ctor]/3 for the subobjects known to be initialized. Mirrors inheritInto.
   bool inheritInto(const TExpr& x, const Loc& l, u64 list) {
-    const TFun* f = prog.def(x.fn);
+    const TFun* f = defn(x.fn);
     if (!f) return internal("no definition of the inherited constructor");
     Vec<u32> params;
     bool good = initParams(x, f, params);
@@ -1474,7 +1539,7 @@ struct Machine {
   // initializations are indeterminately sequenced. `params` holds the objects in the order of
   // the parameters (NONE for one not yet created).
   bool initParams(const TExpr& x, const TFun* f, Vec<u32>& params) {
-    if (x.seq == Seq::Unset) return undecided();
+    if (x.seq == Seq::Unset && !cq) return undecided();   // [intro.execution]/16 in the constant mode (S52)
     u32 n = x.argsN < f->paramsN ? x.argsN : f->paramsN;
     for (u32 i = 0; i < n; i++) params.push(NONE);
     for (u32 j = 0; j < n; j++) {
@@ -1603,9 +1668,24 @@ struct Machine {
   // A class prvalue reached as a value: semantic analysis gives every evaluated class prvalue
   // its result object, an object it initializes or a temporary it materializes
   // ([class.temporary]/2, [expr.context]/2), so the machine never creates one itself.
-  bool noResult() { return internal("a class prvalue without a result object"); }
+  bool noResult() {
+    // in the constant mode, the value of a class prvalue the evaluation gives as its result (S52)
+    if (cq) return notConst(NotConst::NotYet, "a result of class type (slice 3 of the constant evaluation of calls, CLAUDE.md \"Next\")");
+    return internal("a class prvalue without a result object");
+  }
+  // In the constant mode (S52; constThrow in Machine.lean): a throw-expression constructs an exception object, or
+  // rethrows, which no handler within the evaluation destroys ([expr.const.core]/2: "a construction of an exception
+  // object, unless the exception object ... [is] destroyed within the evaluation of E", "a throw-expression with no
+  // operand, unless there is a currently handled exception whose exception object was constructed within the evaluation
+  // of E"); within a try block of the evaluation, not in the reference yet (slice 4).
+  bool constThrow() {
+    for (u32 i = 0; i < guards.n; i++)
+      if (guards[i].kind == GK::Try)
+        return notConst(NotConst::NotYet, "a throw-expression within a try block of the evaluation (slice 4 of the constant evaluation of calls, CLAUDE.md \"Next\")");
+    return notConst(NotConst::Exception);
+  }
   // The definition of the function a Call, MCall or Ctor node calls (Program.def?).
-  const TFun* callee(const TExpr& x) const { return prog.def(x.fn); }
+  const TFun* callee(const TExpr& x) const { return defn(x.fn); }
   Val zeroOf(TypeId ty) const {
     if (types[ty].kind == TyKind::MemPtr) return memPtrVal(Ptr());  // the null member pointer value
     bool pointer = types[ty].kind == TyKind::Ptr || types[ty].kind == TyKind::Ref;
@@ -1616,6 +1696,15 @@ struct Machine {
   // ([class.temporary]/4).
   template <class F>
   bool full(F f) {
+    // [expr.const.core]/2, [implimits]: in the constant mode, the full-expressions evaluated (S52)
+    if (cq) {
+      if (cexprs >= cq->steps) {
+        char m[200];
+        snprintf(m, sizeof m, "full-expressions evaluated within a core constant expression [%u]", cq->steps);
+        return notConst(NotConst::Limit, m);
+      }
+      cexprs++;
+    }
     u32 mark = temps.n;
     bool good = f();
     // [except.ctor]/2: an exception leaving it destroys the temporaries constructed then
@@ -1682,7 +1771,7 @@ struct Machine {
     // runs, then its members are destroyed, then its base class subobjects
     setStateAt(l, CState::StartedDestructing);
     if (plan->body.v != NONE) {
-      const TFun* f = prog.def(plan->body);
+      const TFun* f = defn(plan->body);
       if (!f) return internal("no definition of the destructor");
       Vec<u32> none;
       Vec<u64> r0, w0;
@@ -1736,6 +1825,9 @@ struct Machine {
   bool unsequenced(Seq o, A evalA, B evalB) {
     if (o == Seq::Written) return unsequencedPair(evalA, evalB);
     if (o == Seq::Reversed) return unsequencedPair(evalB, evalA);
+    // [intro.execution]/16: in an evaluation as a core constant expression, lexical order (S52: the constant mode runs
+    // the program's snapshot before the sequencing step, whose unset orders it reads as written; MODEL.md 14)
+    if (cq) return unsequencedPair(evalA, evalB);
     return undecided();
   }
   // Evaluate two operands that are unsequenced relative to each other, the first one first.
@@ -2073,10 +2165,13 @@ struct Machine {
     if (global) {
       for (u32 i = 0; i < globals.n; i++)
         if (globals[i].obj == id) { a = globals[i].alloc; return true; }
+      if (cq) return outsideVar(id, a);
       return internal("unknown global");
     }
     for (u32 i = locals.n; i > frameBase; i--)
       if (locals[i - 1].obj == id) { a = locals[i - 1].alloc; return true; }
+    // in the constant mode, a variable of the block whose expression is evaluated, outside the evaluation (S52)
+    if (cq) return outsideVar(id, a);
     // only a reference whose declaration has not run yet: named in the initializer of the temporary it
     // binds, which runs first ([class.temporary]/6), before its own lifetime begins ([basic.life]/3, /5)
     return ub("[basic.life]/3, /5", "a reference used before its initialization is complete");
@@ -2098,7 +2193,7 @@ struct Machine {
   struct Depth {
     Machine& m;
     bool ok;
-    explicit Depth(Machine& mm) : m(mm), ok(++mm.depth <= mm.depthLimit) {
+    explicit Depth(Machine& mm) : m(mm), ok(++mm.depth <= mm.depthLimit && !(mm.cq && mm.stopped)) {
       if (!ok) m.stop("limit", "evaluation nested too deeply");
     }
     ~Depth() { m.depth--; }
@@ -2660,7 +2755,10 @@ struct Machine {
       case TK::FNeg: {
         u64 v;
         if (!evalInt(x.a, old, rhs, v)) return false;
-        out = intVal(negFloat(formatOf(t, x.basic), v));
+        u64 r = negFloat(formatOf(t, x.basic), v);
+        // [expr.const.core]/2's arithmetic bullet, in the constant mode (S52), as constEval checks it
+        if (cq && !floatConstantOk(formatOf(t, x.basic), &v, 1, r)) return notConst(NotConst::Undefined);
+        out = intVal(r);
         return true;
       }
       case TK::FArith: {
@@ -2669,6 +2767,12 @@ struct Machine {
         if (!unsequenced(x.seq, [&] { return evalInt(x.a, old, rhs, a); }, [&] { return evalInt(x.b, old, rhs, b); }) ||
             !lift(arithFloat(formatOf(t, x.basic), static_cast<FloatOp>(x.op), a, b, r, u), u))
           return false;
+        // [expr.const.core]/2: "an arithmetic expression where all operands are finite and the result is not finite, any
+        // operand is a signaling NaN, or no operand is NaN and the result is NaN", in the constant mode (S52)
+        if (cq) {
+          u64 ops[2] = {a, b};
+          if (!floatConstantOk(formatOf(t, x.basic), ops, 2, r)) return notConst(NotConst::Undefined);
+        }
         out = intVal(r);
         return true;
       }
@@ -2717,6 +2821,7 @@ struct Machine {
         return true;
       }
       case TK::ThrowE: {
+        if (cq) return constThrow();
         // [except.throw]/3: the exception object, an object with dynamic storage duration, copy-initialized
         // from the operand ([expr.throw]/2); /6: uncaught once its initialization is complete. One whose
         // initialization an exception leaves is not constructed: that exception goes on
@@ -2736,6 +2841,7 @@ struct Machine {
         return raise(a);
       }
       case TK::Rethrow:
+        if (cq) return constThrow();
         // [expr.throw]/3: the currently handled exception ([except.handle]/10) is rethrown, with its
         // exception object, and is uncaught again ([except.throw]/7)
         if (caughtObjs.n == 0) return terminate("a throw-expression with no operand is evaluated when no exception is being handled ([expr.throw]/3)");
@@ -2770,8 +2876,13 @@ struct Machine {
     Val self;
     const FinalOverrider* covariant = nullptr;
     // [expr.call]/8: the order of the initializations of the parameters is the one semantic
-    // analysis recorded
-    if (x.seq == Seq::Unset) return undecided();
+    // analysis recorded; in the constant mode lexical ([intro.execution]/16, S52)
+    if (x.seq == Seq::Unset && !cq) return undecided();
+    if (cq) {
+      if (x.kind == TK::MCall)
+        return notConst(NotConst::NotYet, "an invocation of a non-static member function, with `this` (slice 4 of the constant evaluation of calls, CLAUDE.md \"Next\"; a virtual call, slice 3)");
+      if (!constInvoke(x.fn, f)) return false;
+    }
     Vec<u32> params;
     bool early = x.kind == TK::MCall && (argsFirst < 0 ? x.flag : argsFirst == 1);
     if (x.kind == TK::MCall) {
@@ -2942,8 +3053,8 @@ struct Machine {
             if (prefix && overrides) entry = &o;
           }
           if (entry) {
-            const TFun* fe = prog.def(entry->final_);
-            const TFun* f0 = prog.def(x.fn);
+            const TFun* fe = defn(entry->final_);
+            const TFun* f0 = defn(x.fn);
             if ((fe == nullptr) != (f0 == nullptr) || (fe && !(fe->ret == f0->ret))) {
               free(params.p);
               return stop("limit", "a virtual call during destruction whose final overrider in the class under destruction has another return type is not modelled");
@@ -2979,7 +3090,7 @@ struct Machine {
         free(params.p);
         return false;
       }
-      f = prog.def(fid);
+      f = defn(fid);
       if (!f) {
         free(params.p);
         return internal("no definition of the called function");
@@ -3022,12 +3133,70 @@ struct Machine {
     // pointer (or a reference) to its base class at the path recorded, by the conversion [conv.ptr]/3
     // (or [dcl.init.ref]/5) makes, through a virtual base class by the record of the result's object
     if (good && covariant && out.kind == VK::Ptr) {
-      const TFun* sel = prog.def(x.fn);
+      const TFun* sel = defn(x.fn);
       bool isRef = sel && types[sel->ret].kind == TyKind::Ref;
       Ptr r;
       if (!upcastPtr(covariant->ret, covariant->retPath, covariant->retN, out.p, !isRef, r)) return false;
       out = ptrVal(r);
     }
+    return good;
+  }
+
+  // Whether an object of the type is a pointer, a reference or a pointer to member (indirect in Machine.lean).
+  bool indirect(TypeId ty) const {
+    TyKind k = types[ty].kind;
+    return k == TyKind::Ptr || k == TyKind::Ref || k == TyKind::MemPtr;
+  }
+  // In the constant mode (S52; constInvoke in Machine.lean), [expr.const.core]/2 for the invocation of the function
+  // `fn` that is not a member function or is a static one: "an invocation of a non-constexpr function" and "an
+  // invocation of an undefined constexpr function" by Env.callWhy, as semantic analysis says them at the point; the
+  // implementation's library, and parameters and results the constant mode does not convert yet, not in the reference
+  // yet.
+  bool constInvoke(lookup::FunId fn, const TFun* f) {
+    NotConst r = cq->callWhy(fn);
+    if (r == NotConst::Unknown) return notConst(NotConst::NotYet, "an invocation of a function of the implementation's library");
+    if (r != NotConst::ConstexprCall) return notConst(r);
+    if (!f) return notConst(NotConst::NotYet, "an invocation of a constexpr function without its definition in the program's snapshot");
+    for (u32 i = 0; i < f->paramsN; i++)
+      if (indirect(prog.params[f->paramsFrom + i].ty))
+        return notConst(NotConst::NotYet, "a parameter of pointer or reference type (slice 2 of the constant evaluation of calls, CLAUDE.md \"Next\")");
+    if (indirect(f->ret))
+      return notConst(NotConst::NotYet, "a result of pointer or reference type (slice 2 of the constant evaluation of calls, CLAUDE.md \"Next\")");
+    if (hasClass(f->ret))
+      return notConst(NotConst::NotYet, "a result of class type (slice 3 of the constant evaluation of calls, CLAUDE.md \"Next\")");
+    return true;
+  }
+  // In the constant mode (S52, [expr.const.core]/9; outsideVar in Machine.lean): the object of a variable, or of a
+  // temporary a reference extends, whose lifetime did not begin within the evaluation, "a specific instance of that
+  // object ... whose lifetime and that of all subobjects ... includes the entire constant evaluation": an allocation
+  // made the first time the evaluation names it, with the values constant evaluation has if it is usable in constant
+  // expressions (the scalars no write reaches zero), none otherwise, its reads and modifications then not constant
+  // (constRead, writeAt). Objects of class type and values of pointer type are not in the reference yet (slice 2).
+  bool outsideVar(Obj id, u32& a) {
+    for (u32 i = 0; i < outside.n; i++)
+      if (outside[i].o == id) { a = outside[i].alloc; return true; }
+    TypeId ty = 0;
+    bool usable = false, ok = true;
+    const char* why = "";
+    Vec<ConstQuery::Scalar> vals;
+    Vec<u32> paths;
+    bool good = true;
+    if (!cq->outside(id, ty, usable, vals, paths, ok, why))
+      good = notConst(NotConst::NotYet, "an object whose lifetime did not begin within the evaluation, of a type the subset's constant evaluation does not know");
+    else if (hasClass(ty))
+      good = notConst(NotConst::NotYet, "an object of class type whose lifetime did not begin within the evaluation (slice 2 of the constant evaluation of calls, CLAUDE.md \"Next\")");
+    else if (usable && !ok)
+      good = notConst(NotConst::NotYet, why);
+    if (good) {
+      a = allocRaw(ty, usable);
+      for (u32 i = 0; usable && i < vals.n; i++) {
+        u32 idx = cellIndex(ty, paths.p + vals[i].pathFrom, vals[i].pathN);
+        cells[allocs[a].cellFrom + idx] = Cell{true, intVal(vals[i].v)};
+      }
+      outside.push(Outside{id, a, usable});
+    }
+    free(vals.p);
+    free(paths.p);
     return good;
   }
 
@@ -3038,6 +3207,13 @@ struct Machine {
     Depth d(*this);
     if (!d.ok) return false;
     if (!tick()) return false;
+    // [expr.const.core]/2, [implimits]: in the constant mode, recursive constexpr function invocations (S52; every
+    // function the constant mode invokes is constexpr, invoke)
+    if (cq && callDepth >= cq->depth) {
+      char m[200];
+      snprintf(m, sizeof m, "recursive constexpr function invocations [%u]", cq->depth);
+      return notConst(NotConst::Limit, m);
+    }
     u32 savedBase = frameBase, savedLocals = locals.n;
     frameBase = locals.n;
     for (u32 i = 0; i < params.n; i++) {
@@ -3222,6 +3398,10 @@ struct Machine {
       case TS::Nop: return true;
       case TS::StaticInit: {
         if (!tick()) return false;
+        // [expr.const.core]/2: "a control flow that passes through a declaration of a block variable with static or
+        // thread storage duration, unless that variable is usable in constant expressions", in the constant mode, where
+        // such a variable is an object whose lifetime did not begin within the evaluation (S52)
+        if (cq) return s.obj.var.v != NONE && cq->notUsable(s.obj.var) ? notConst(NotConst::StaticVar) : true;
         u32 gi = NONE;
         for (u32 i = 0; i < prog.globals.n && gi == NONE; i++)
           if (prog.globals[i].obj == s.obj) gi = i;
@@ -3530,7 +3710,7 @@ struct Machine {
       }
     Vec<u32> none;
     Val r;
-    const TFun* f = prog.def(prog.main);
+    const TFun* f = defn(prog.main);
     if (!f) return internal("no main");
     if (!call(f, none, Val(), nullptr, r)) {
       // the stack unwound when no handler is found ([except.handle]/8, the policy)
@@ -3562,6 +3742,65 @@ struct Machine {
 };
 
 }  // namespace
+
+// constEvalCall in Const.lean (S52, DESIGN.md component 7, MODEL.md 9.2): `e` evaluated as a core constant expression in
+// the machine's constant mode, at the point the query describes: a fresh machine (no output, no program start,
+// constPhase unset) over the program's snapshot, the objects whose lifetime did not begin within the evaluation made on
+// demand (outsideVar), the open orders lexical ([intro.execution]/16); its value at the boundary (resultVal), or the rule
+// it meets (stopWhy). The machine's own step limit is a multiple of the policy's count of full-expressions, so that the
+// policy decides.
+void constEvalCall(const Target& t, const Program& prog, Types& types, const ConstQuery& q, u32 e, ConstResult& out) {
+  Machine m(t, prog, types);
+  m.cq = &q;
+  m.stepLimit = 64ull * q.steps + 1000000;
+  Val v;
+  bool ok = m.full([&] { return m.evalR(e, Val(), Val(), v); });
+  out = ConstResult{};
+  auto notYet = [&](const char* fmt, const char* a) {
+    out.why = NotConst::NotYet;
+    snprintf(out.msg, sizeof out.msg, fmt, a);
+  };
+  // stopWhy in Const.lean: the rule of [expr.const.core]/2 a stop names: an operation with undefined or erroneous
+  // behavior (its message the rule), a comparison whose result is unspecified, the check of a bullet; the machine's own
+  // limits and internal stops are not in the reference yet, never ill-formed
+  if (m.stopped) {
+    const char* msg = m.stopMsg;
+    auto after = [&](const char* k) { return msg + strlen(k) + 2; };
+    if (strncmp(msg, "notconst:", 9) == 0) {
+      out.why = m.cwhy;
+      snprintf(out.msg, sizeof out.msg, "%s", m.cmsg);
+    } else if (strncmp(msg, "undefined:", 10) == 0 || strncmp(msg, "erroneous:", 10) == 0) {
+      out.why = NotConst::Operation;
+      snprintf(out.msg, sizeof out.msg, "%s", after("undefined"));
+    } else if (strncmp(msg, "unspecified:", 12) == 0) {
+      out.why = NotConst::Unspecified;
+    } else if (strncmp(msg, "limit:", 6) == 0) {
+      notYet("a limit of the abstract machine (%s)", after("limit"));
+    } else if (strncmp(msg, "internal:", 9) == 0) {
+      notYet("an internal stop of the abstract machine (%s)", after("internal"));
+    } else if (strncmp(msg, "terminate:", 10) == 0) {
+      out.why = NotConst::Exception;
+    } else if (strncmp(msg, "not in the reference yet:", 25) == 0) {
+      notYet("%s", after("not in the reference yet"));
+    } else {
+      notYet("an internal stop of the abstract machine (%s)", msg);
+    }
+    return;
+  }
+  if (!ok) {
+    out.why = NotConst::Exception;
+    return;
+  }
+  // resultVal in Const.lean: an integer, bool, enumeration or floating-point value (VK::Int, its value or encoding, as
+  // constEval gives them); a pointer, a pointer to member, an object of class type are not in the reference yet
+  switch (v.kind) {
+    case VK::Int: out.ok = true; out.v = v.i; return;
+    case VK::Ptr: notYet("%s", "a result of pointer type (slice 2 of the constant evaluation of calls, CLAUDE.md \"Next\")"); return;
+    case VK::MemPtr: notYet("%s", "a result of pointer to member type (slice 2 of the constant evaluation of calls, CLAUDE.md \"Next\")"); return;
+    case VK::Obj: notYet("%s", "a result of class type (slice 3 of the constant evaluation of calls, CLAUDE.md \"Next\")"); return;
+    default: notYet("%s", "a result that is not a value"); return;
+  }
+}
 
 int run(const Target& t, const Program& prog, const Types& types, FILE* out, FILE* outcome) {
   // the element types of string literal objects must exist before the table is frozen

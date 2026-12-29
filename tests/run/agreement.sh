@@ -12,7 +12,8 @@
 # choice of how far the stack is unwound before
 # std::terminate ([except.handle]/7, /8), --terminate-unwind full; and the programs that observe when a parameter is
 # destroyed ([expr.call]/7: param-end-*.cpp, temp-extend-aggregate-parameter*.cpp, and those that declare
-# `// expect param-end exit:`) also under its other choice, --param-end exit.
+# `// expect param-end exit:`) also under its other choice, --param-end exit; and the programs that declare a limit of
+# constant evaluation (`// expect constexpr-depth N:`, `// expect constexpr-steps N:`, [implimits], S52) also under it.
 cd "$(dirname "$0")"
 REF=${REF:-$PWD/../../formal/.lake/build/bin/kijunref}
 CXX=$PWD/../../build/kijun
@@ -42,6 +43,11 @@ for f in $(ls param-end-*.cpp temp-extend-aggregate-parameter*.cpp; grep -l '^//
 done | sort -u > "$T/pe"
 for f in $(cat "$T/pe"); do
   for o in ltr rtl; do compare1 standard "$f" "$o" "--param-end exit"; done
+done
+for f in $(grep -l -e '^// expect constexpr-depth ' -e '^// expect constexpr-steps ' *.cpp); do
+  for l in $(sed -n 's|^// expect constexpr-\([a-z]*\) \([0-9]*\):.*|\1=\2|p' "$f"); do
+    for o in ltr rtl; do compare1 standard "$f" "$o" "--constexpr-${l%%=*} ${l#*=}"; done
+  done
 done
 for f in ../deviations/*.sem.cpp; do
   for d in standard clang gcc msvc; do compare "$d" "$f"; done

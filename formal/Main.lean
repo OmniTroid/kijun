@@ -38,6 +38,10 @@ structure Opts where
   terminateUnwind : String := "itanium"
   /-- When a parameter is destroyed (`Cxx.Policy`, [expr.call]/7): `itanium` or `exit`. -/
   paramEnd : String := "itanium"
+  /-- The limits of constant evaluation (`Cxx.Policy`, [implimits]; S52): the depth of constexpr invocations and the
+  full-expressions evaluated. -/
+  constexprDepth : Option String := none
+  constexprSteps : Option String := none
   /-- The directory of the implementation's headers (component 12); by default `lib/include` of the
   repository, found from the executable's location (`formal/.lake/build/bin/kijunref`). -/
   lib : Option String := none
@@ -53,6 +57,8 @@ def parseArgs : List String → Opts → Except String Opts
   | "--vbase-assign" :: n :: r, o => parseArgs r { o with vbaseAssign := n }
   | "--terminate-unwind" :: n :: r, o => parseArgs r { o with terminateUnwind := n }
   | "--param-end" :: n :: r, o => parseArgs r { o with paramEnd := n }
+  | "--constexpr-depth" :: n :: r, o => parseArgs r { o with constexprDepth := some n }
+  | "--constexpr-steps" :: n :: r, o => parseArgs r { o with constexprSteps := some n }
   | "--lib-include" :: d :: r, o => parseArgs r { o with lib := some d }
   | a :: r, o =>
     if a.startsWith "-" then .error s!"unknown option {a}"
@@ -65,6 +71,7 @@ def usage : String :=
   "              [--vbase-assign each|once] (run: how often an implicit assignment assigns a virtual base)\n" ++
   "              [--terminate-unwind itanium|full] (run: how far the stack is unwound before std::terminate)\n" ++
   "              [--param-end itanium|exit] (run: when a parameter is destroyed)\n" ++
+  "              [--constexpr-depth N] [--constexpr-steps N] (run, events: the limits of constant evaluation)\n" ++
   "              (events: the event log of phase 7, one event a line, then the functions)\n" ++
   "              [--lib-include dir] (run, events: the implementation's headers; by default lib/include beside formal/)\n" ++
   "              [-I dir]... [--predef file] [--answers file] FILE"
@@ -172,6 +179,10 @@ def main (args : List String) : IO UInt32 := do
         | (do IO.eprintln s!"unknown unwinding before std::terminate '{o.terminateUnwind}'"; return 2)
       let some paramEnd := Cxx.ParamEnd.byName o.paramEnd
         | (do IO.eprintln s!"unknown end of parameters '{o.paramEnd}'"; return 2)
+      let some constexprDepth := (o.constexprDepth.map String.toNat?).getD (some 512)
+        | (do IO.eprintln s!"not a depth of constexpr invocations '{o.constexprDepth.getD ""}'"; return 2)
+      let some constexprSteps := (o.constexprSteps.map String.toNat?).getD (some 1048576)
+        | (do IO.eprintln s!"not a number of full-expressions '{o.constexprSteps.getD ""}'"; return 2)
       if mode == "lex" || mode == "lex-full" then
         -- [lex.phases]/1, phase 1: a UTF-8 file shall be well-formed
         let some src ← ioFS.read path
@@ -214,7 +225,7 @@ def main (args : List String) : IO UInt32 := do
           if mode == "events" then
             -- the event log of phase 7 (`Sema/Lookup.lean`), one event a line
             let t := Cxx.Target.lp64
-            match (do Cxx.translateWithLog t dialect (← Cxx.Lex.convert t dialect r.tokens) { order := order, vbaseAssign := vbaseAssign, terminateUnwind := terminateUnwind, paramEnd := paramEnd } libTokens) with
+            match (do Cxx.translateWithLog t dialect (← Cxx.Lex.convert t dialect r.tokens) { order := order, vbaseAssign := vbaseAssign, terminateUnwind := terminateUnwind, paramEnd := paramEnd, constexprDepth := constexprDepth, constexprSteps := constexprSteps } libTokens) with
             | .error e =>
               if Cxx.isNotYet e then IO.eprintln s!"not in the reference yet: {e}"; return 4
               else IO.eprintln s!"ill-formed: {e}"; return 1
@@ -226,7 +237,7 @@ def main (args : List String) : IO UInt32 := do
             let t := Cxx.Target.lp64
             let result : Except String Cxx.Eval.Result := do
               let ts ← Cxx.Lex.convert t dialect r.tokens
-              let prog ← Cxx.translate t dialect ts { order := order, vbaseAssign := vbaseAssign, terminateUnwind := terminateUnwind, paramEnd := paramEnd } libTokens
+              let prog ← Cxx.translate t dialect ts { order := order, vbaseAssign := vbaseAssign, terminateUnwind := terminateUnwind, paramEnd := paramEnd, constexprDepth := constexprDepth, constexprSteps := constexprSteps } libTokens
               pure (Cxx.Eval.run t prog)
             -- the program's output goes to stdout, the outcome line to stderr
             match result with
@@ -248,6 +259,8 @@ def main (args : List String) : IO UInt32 := do
               | .stopped (.notYet m) => IO.eprintln s!"not in the reference yet: {m}"; return 4
               | .stopped (.terminate m) => IO.eprintln s!"terminate: {m}"; return 1
               | .stopped (.thrown ..) => IO.eprintln "internal: an exception outside the program"; return 3
+              -- only the constant mode stops so (S52)
+              | .stopped (.notConst _) => IO.eprintln "internal: a constant-mode stop outside a constant evaluation"; return 3
               -- [except.terminate]: std::terminate, which ends the program ([support.start.term]: abort)
               | .terminate m => IO.eprintln s!"terminate: {m}"; return 1
           else if mode == "tokens" then
