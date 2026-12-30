@@ -2650,6 +2650,8 @@ struct Parser {
     }
     bool c = false;
     TypeId t;
+    bool isArr = false, typeIdForm = false;
+    u32 bound = NONE;
     if (isPunct("(")) {
       pos++;
       if (isKw("auto") || isKw("decltype")) return fail("a placeholder type in a new-expression ([expr.new]/2) is not in the reference yet");
@@ -2659,14 +2661,55 @@ struct Parser {
       // [dcl.name]/1: a type-id of a function type is no nofun-type-id
       if (funTypeIdFollows(pos))
         return fail("the parenthesized type-id of a new-expression shall be a nofun-type-id ([expr.new]/1, [dcl.name]/1), and a function type is none");
-      if (!typeId(c, t) || !expect(")")) return false;
+      // S64: a nofun-type-id of an array type ([dcl.name]/1): the first bound a literal or omitted, the later ones literals
+      bool arrayTypeId = false;
+      {
+        u32 save = pos;
+        Diag saved = diag;
+        bool c0 = false;
+        TypeId t0;
+        if (declSpecs(c0, t0)) {
+          ptrOps(c0, t0);
+          arrayTypeId = isPunct("[");
+        }
+        pos = save;
+        diag = saved;
+      }
+      if (arrayTypeId) {
+        if (!declSpecs(c, t)) return false;
+        ptrOps(c, t);
+        pos++;
+        if (isPunct("]")) {
+          pos++;
+          bound = NONE;
+        } else if (pos + 1 < ts.n && ts[pos].kind == TokKind::Int && isPunct("]", pos + 1)) {
+          bound = mk(EKind::Int, line());
+          ast.exprs[bound].tok = pos;
+          pos += 2;
+        } else return fail("an array bound other than a literal is not in the reference yet");
+        if (!arraySuffix(c, t)) return false;
+        c = c || elemConst(t);
+        isArr = true;
+        typeIdForm = true;
+        if (!expect(")")) return false;
+      } else if (!typeId(c, t) || !expect(")")) return false;
     } else {
       if (isKw("auto") || isKw("decltype")) return fail("a placeholder type in a new-expression ([expr.new]/2) is not in the reference yet");
       if (!startsType(pos)) return fail("expected the new-type-id of a new-expression ([expr.new]/1)");
       if (!declSpecs(c, t)) return false;
       ptrOps(c, t);
       if (isPunct("&&")) return fail("an rvalue reference is not in the reference yet");
-      if (isPunct("[")) return fail("an array new-expression, with a noptr-new-declarator ([expr.new]/1), is not in the reference yet");
+      // S64: a noptr-new-declarator: `[ expression opt ]`, then `[ constant-expression ]`s, literals only (arraySuffix)
+      if (isPunct("[")) {
+        pos++;
+        if (isPunct("]")) {
+          pos++;
+          bound = NONE;
+        } else if (!expression(bound) || !expect("]")) return false;
+        if (!arraySuffix(c, t)) return false;
+        c = c || elemConst(t);
+        isArr = true;
+      }
     }
     u32 init = NONE;
     bool paren = false;
@@ -2690,15 +2733,22 @@ struct Parser {
     x.b = init;
     x.newParen = paren;
     x.newPoint = point;
+    x.newArr = isArr;
+    x.newTypeIdForm = typeIdForm;
+    x.c = bound;
     return true;
   }
 
   // S63: the rest of a delete-expression after `delete` ([expr.delete]/1; Parse.deleteExpr): `delete [ ]` is an array delete
   // expression, which stops; otherwise a single-object delete expression with a cast-expression operand.
   bool deleteExpr(u32& r, bool global, u32 ln) {
-    if (isPunct("[") && pos + 1 < ts.n && ts[pos + 1].kind == TokKind::Punct && ts[pos + 1].text == Str("]"))
-      return fail("an array delete expression, 'delete [ ]' ([expr.delete]/1), is not in the reference yet");
     u32 point = lk.next();
+    // S64: `delete [ ]`, an array delete expression (before, a stop)
+    bool arr = false;
+    if (isPunct("[") && pos + 1 < ts.n && ts[pos + 1].kind == TokKind::Punct && ts[pos + 1].text == Str("]")) {
+      arr = true;
+      pos += 2;
+    }
     u32 e;
     if (!castExpr(e)) return false;
     r = mk(EKind::DeleteE, ln);
@@ -2706,6 +2756,7 @@ struct Parser {
     x.boolean = global;
     x.a = e;
     x.newPoint = point;
+    x.newArr = arr;
     return true;
   }
 

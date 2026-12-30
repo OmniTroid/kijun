@@ -1031,6 +1031,8 @@ struct Sema {
   // Consts.typeInfoCls (S56): the implementation's std::type_info once complete, for the constant mode's type_info objects.
   ClassId typeInfoCls{};
   bool badCastDefined = false;
+  bool badArrayNewLengthDefined = false;   // S64: Consts.badArrayNewLength
+  bool runtimeBoundSeen = false;           // S64: an array new-expression with a bound evaluated at run time (TExpr.runtimeBounds)
   // Consts.userDtors in Elab.lean: the classes whose destruction invokes a function that is not constexpr (S48)
   Vec<lookup::ClassId> userDtors;
   // Consts.cxDtors in Elab.lean: the other classes whose destruction invokes user-provided destructors declared
@@ -9015,6 +9017,7 @@ struct Sema {
         }
     }
     if (ci.id == stdImplClass(Str("bad_cast"))) badCastDefined = true;
+    if (ci.id == stdImplClass(Str("bad_array_new_length"))) badArrayNewLengthDefined = true;
     free(ms.p);
     free(baseV.p);
     free(vbaseOrder.p);
@@ -9322,6 +9325,14 @@ struct Sema {
       for (u32 i = 0; i < x.argsN; i++) out.push(prog.inits[x.argsFrom + i].e);
       return;
     }
+    // S64: the placement argument, the bound, the initializations of the first elements and of each later one
+    if (x.kind == TK::NewArray) {
+      if (x.a != NONE) out.push(x.a);
+      if (x.b != NONE) out.push(x.b);
+      for (u32 i = 0; i < x.argsN; i++) out.push(prog.inits[x.argsFrom + i].e);
+      for (u32 i = 0; i < u32(x.value2); i++) out.push(prog.inits[u32(x.value2 >> 32) + i].e);
+      return;
+    }
     if (x.kind == TK::Inherit) {
       u64 lists[2] = {x.value, x.value2};
       for (u64 list : lists)
@@ -9501,7 +9512,7 @@ struct Sema {
       // S62: a placement new-expression: [expr.const.core]/2's new-expression bullet, the machine's constant mode's
       case TK::PlacementNew: return NotConst::ConstexprCall;
       // S63: a non-placement new-expression and a delete-expression: the machine's constant mode decides their bullets
-      case TK::NewObj: case TK::DeleteObj: return NotConst::ConstexprCall;
+      case TK::NewObj: case TK::DeleteObj: case TK::NewArray: case TK::DeleteArray: return NotConst::ConstexprCall;
       case TK::ThrowE: case TK::Rethrow: return NotConst::Exception;
       case TK::Assign: case TK::Compound: case TK::PostIncr: return NotConst::Modification;
       case TK::Load: {
@@ -10074,6 +10085,7 @@ struct Sema {
       return true;
     }
     bool badCastDefined() const override { return s.badCastDefined; }
+    bool badArrayNewLengthDefined() const override { return s.badArrayNewLengthDefined; }
     // outsideVar in Machine.lean: the type (Consts.vals', else Consts.types'), usability (a variable by Env.notUsable, a
     // temporary if Consts.vals has it and Consts.unusable does not), and the integer values, oldest write first
     bool outside(const Obj& o, TypeId& ty, bool& usable, Vec<Scalar>& vals, Vec<u32>& paths, bool& ok,
@@ -10154,6 +10166,7 @@ struct Sema {
     prog.endTypeInfoEq = typeInfoEq;
     prog.endTypeInfoCls = typeInfoCls;
     prog.endBadCast = badCastDefined;
+    prog.endBadArrayNewLength = badArrayNewLengthDefined;
     for (u32 i = 0; i < userDtors.n; i++) prog.endUserDtors.push(userDtors[i]);
     prog.constexprDepth = policy.constexprDepth;
     prog.constexprSteps = policy.constexprSteps;
@@ -10938,11 +10951,11 @@ struct Sema {
     if (x.kind == TK::Call || x.kind == TK::MCall || x.kind == TK::Ctor || x.kind == TK::Inherit)
       for (u32 i = 0; i < x.argsN; i++)
         if (callsImpl(prog.args[x.argsFrom + i], fuel - 1)) return true;
-    if (x.kind == TK::Build || x.kind == TK::PlacementNew || x.kind == TK::NewObj)
+    if (x.kind == TK::Build || x.kind == TK::PlacementNew || x.kind == TK::NewObj || x.kind == TK::NewArray)
       for (u32 i = 0; i < x.argsN; i++)
         if (callsImpl(prog.inits[x.argsFrom + i].e, fuel - 1)) return true;
-    if (x.kind == TK::Inherit) {
-      u64 lists[2] = {x.value, x.value2};
+    if (x.kind == TK::Inherit || x.kind == TK::NewArray) {
+      u64 lists[2] = {x.kind == TK::Inherit ? x.value : 0, x.value2};
       for (u64 list : lists)
         for (u32 i = 0; i < u32(list); i++)
           if (callsImpl(prog.inits[u32(list >> 32) + i].e, fuel - 1)) return true;
@@ -10958,11 +10971,11 @@ struct Sema {
     if (x.kind == TK::Call || x.kind == TK::MCall || x.kind == TK::Ctor || x.kind == TK::Inherit)
       for (u32 i = 0; i < x.argsN; i++)
         if (refCasts(prog.args[x.argsFrom + i], fuel - 1)) return true;
-    if (x.kind == TK::Build || x.kind == TK::PlacementNew || x.kind == TK::NewObj)
+    if (x.kind == TK::Build || x.kind == TK::PlacementNew || x.kind == TK::NewObj || x.kind == TK::NewArray)
       for (u32 i = 0; i < x.argsN; i++)
         if (refCasts(prog.inits[x.argsFrom + i].e, fuel - 1)) return true;
-    if (x.kind == TK::Inherit) {
-      u64 lists[2] = {x.value, x.value2};
+    if (x.kind == TK::Inherit || x.kind == TK::NewArray) {
+      u64 lists[2] = {x.kind == TK::Inherit ? x.value : 0, x.value2};
       for (u64 list : lists)
         for (u32 i = 0; i < u32(list); i++)
           if (refCasts(prog.inits[u32(list >> 32) + i].e, fuel - 1)) return true;
@@ -11009,10 +11022,10 @@ struct Sema {
     }
     if (x.kind == TK::Call || x.kind == TK::MCall || x.kind == TK::Ctor || x.kind == TK::Inherit)
       for (u32 i = 0; i < x.argsN; i++) typeidUses(prog.args[x.argsFrom + i], u, fuel - 1);
-    if (x.kind == TK::Build || x.kind == TK::PlacementNew || x.kind == TK::NewObj)
+    if (x.kind == TK::Build || x.kind == TK::PlacementNew || x.kind == TK::NewObj || x.kind == TK::NewArray)
       for (u32 i = 0; i < x.argsN; i++) typeidUses(prog.inits[x.argsFrom + i].e, u, fuel - 1);
-    if (x.kind == TK::Inherit) {
-      u64 lists[2] = {x.value, x.value2};
+    if (x.kind == TK::Inherit || x.kind == TK::NewArray) {
+      u64 lists[2] = {x.kind == TK::Inherit ? x.value : 0, x.value2};
       for (u64 list : lists)
         for (u32 i = 0; i < u32(list); i++) typeidUses(prog.inits[u32(list >> 32) + i].e, u, fuel - 1);
     }
@@ -11502,6 +11515,22 @@ struct Sema {
       prog.badCast = t.e;
     }
     if (!typeInfoObjects()) return false;
+    // S64: [expr.new]/8: the std::bad_array_new_length an array new-expression with a bound evaluated at run time throws for
+    // an invalid value, value-initialized, of the implementation's <new> if it defines the class (Program.badArrayNewLength)
+    if (runtimeBoundSeen) {
+      ClassId bl = stdImplClass(Str("bad_array_new_length"));
+      if (bl.v != NONE) {
+        Vec<ClassId> savedAccess = access;
+        access = Vec<ClassId>{};
+        line = 0;
+        R v, t;
+        bool good = valueInitOf(types.classT(bl), v) && throwOf(v, t);
+        free(access.p);
+        access = savedAccess;
+        if (!good) return false;
+        prog.badArrayNewLength = t.e;
+      }
+    }
     // S58: the constant mode's inputs at the end of translation, for [basic.start.term]/3 (Env.termTables)
     termTables();
     return true;
@@ -13441,6 +13470,7 @@ struct Sema {
   }
   // S63: a single-object delete expression ([expr.delete]; Elab.lean's `.deleteE`).
   bool deleteExpr(const Expr& x, R& out) {
+    if (x.newArr) return deleteArrayExpr(x, out);
     R r;
     if (!expr(x.a, r)) return false;
     if (isClass(r.ty))
@@ -13487,7 +13517,297 @@ struct Sema {
     out = R{e, types.basic(Basic::Void), false, false, false};
     return true;
   }
+  // S64: the element type of an array delete expression's static type without its cv-qualifiers (unqualElem in Elab.lean).
+  TypeId unqualElem(TypeId t) {
+    if (types[t].kind != TyKind::Array) return t;
+    return types.array(false, unqualElem(types[t].inner), types[t].bound);
+  }
+  // S64: the deallocation function [expr.delete]/8, /9 select for an array delete expression of elements of type `t`, and for
+  // an array new-expression's exception path (Env.usualDeallocArray): operator delete[](void*, std::size_t) for a class with
+  // a non-trivial destructor or an array of one, otherwise operator delete[](void*), the policy's choice of the unspecified
+  // case (DESIGN.md component 1); NONE for its implicit declaration.
+  u32 usualDeallocArray(u32 point, TypeId t) {
+    const ClassInfo* ci = clsOf(scalarOf(t));
+    bool sized = isClass(scalarOf(t)) && ci && !ci->trivialDtor;
+    Vec<u32> dels;
+    globalFns(point, Str("operator delete[]"), dels);
+    u32 r = NONE;
+    for (u32 i = 0; i < dels.n && r == NONE; i++) {
+      const FunSig& d = funs[dels[i]];
+      bool voidp = d.params.n >= 1 && types[d.params[0]].kind == TyKind::Ptr && !types[d.params[0]].c &&
+                   types.isBasic(types[d.params[0]].inner, Basic::Void);
+      if (sized ? (voidp && d.params.n == 2 && types.isBasic(d.params[1], Basic::ULong)) : (voidp && d.params.n == 1)) r = d.fn.v;
+    }
+    free(dels.p);
+    return r;
+  }
+  // S64: the initialization of an element the new-initializer provides no initializer for (newRestInits in Elab.lean):
+  // /9's hypothetical element, copy-initialized from {} for a braced-init-list, default-initialized without a new-initializer,
+  // value-initialized for `()`, then known to be initialized.
+  bool newRestInits(const Expr& x, TypeId t, bool& zero, Vec<TInit>& v) {
+    zero = false;
+    if (x.b != NONE) {
+      if (x.newParen) {
+        if (isArray(t)) return err("a value-initialized array new-expression of an array of arrays is not in the reference yet");
+        if (!newInitsOf(x, t, zero, v)) return false;
+      } else if (emptyListOk(t)) {
+        zero = true;
+        if (!dmiInits(t, Path(), v, true)) return false;
+      } else
+        return err("an element of the array the new-expression creates that its new-initializer provides no initializer for, or the hypothetical element of /9, cannot be copy-initialized from an empty initializer list ([expr.new]/9, [dcl.init.aggr]/6.2)");
+    } else if (!newInitsOf(x, t, zero, v))
+      return false;
+    doneAt(Path(), t, true, v);
+    return true;
+  }
+  // S64: an array new-expression ([expr.new]/11; the case `.newArr` of elabExprCore in Elab.lean).
+  bool newArrayExpr(const Expr& x, R& out) {
+    TypeId t = x.ty;
+    if (!checkTy(t)) return false;
+    const Type& T = types[t];
+    if (types.isBasic(t, Basic::Void))
+      return err("the allocated type of a new-expression shall be a complete object type, and void is none ([expr.new]/1, [basic.types.general]/5)");
+    if (T.kind == TyKind::Ref)
+      return err("the allocated type of a new-expression shall be a complete object type: references are not objects, and cannot be created by new-expressions ([expr.new]/1 and its note)");
+    if (T.kind == TyKind::Func)
+      return err("the allocated type of a new-expression shall be a complete object type, and a function type is none ([expr.new]/1)");
+    if (!complete(t)) return err("the allocated type of a new-expression shall be a complete object type, and it is incomplete ([expr.new]/1)");
+    if (isAbstract(t)) return err("the allocated type of a new-expression shall not be an abstract class type ([expr.new]/1, [class.abstract]/3)");
+    if (unevaluated) return err("an array new-expression in an unevaluated operand is not in the reference yet");
+    if (x.newPlace) return err("an array placement new-expression is not in the reference yet");
+    TypeId ut = unqualElem(t);
+    // /26: the destructor of an array of objects of class type potentially invoked ([class.dtor]/14)
+    if (isClass(scalarOf(t))) {
+      ClassId id = types[scalarOf(t)].cls;
+      if (const ClassInfo* ci = classById(id)) {
+        if (ci->dtorDeleted)
+          return err("an array new-expression creating an array of objects of class type potentially invokes the destructor ([expr.new]/26), which is deleted ([class.dtor]/14, [dcl.fct.def.delete]/2)");
+        if (!specialOk(id, ci->dtorAccess))
+          return err("an array new-expression creating an array of objects of class type potentially invokes the destructor ([expr.new]/26), which is not accessible from the point where it appears ([class.dtor]/14, [class.access.base]/5)");
+      }
+    }
+    // the number of elements the new-initializer provides initializers for (/7, /8)
+    u64 provided = 0;
+    if (x.b != NONE) {
+      const Init& in = ast.inits[x.b];
+      if (x.newParen) {
+        if (in.n != 0) return err("a parenthesized aggregate initialization is not in the reference yet");
+      } else {
+        const lex::StrLit* str = in.n == 1 ? strFor(t, kids(in)[0]) : nullptr;
+        if (str) provided = str->units.n;
+        else
+          for (u32 i = 0; i < in.n; provided++) {
+            u32 before = i;
+            Vec<TInit> scratch;
+            bool good = initElided(t, Path(), kids(in), in.n, i, scratch);
+            free(scratch.p);
+            if (!good) return false;
+            if (i == before) break;
+          }
+      }
+    }
+    const u64 sizeLimit = 9223372036854775807ull;
+    u64 elemSize = sizeOf(t);
+    bool constant = false, boundSigned = false;
+    u64 n = 0;
+    u32 dyn = NONE;
+    if (x.c == NONE) {
+      // /7: an array of unknown bound
+      if (x.b == NONE) return err("the new-initializer of a new-expression whose type-id denotes an array of unknown bound shall not be omitted ([expr.new]/7)");
+      if (x.newParen) return err("the bound of an array of unknown bound initialized by '()' in a new-expression ([expr.new]/7: no initial element is supplied, and '()' value-initializes, [dcl.init.general]/15.4) is not in the reference yet");
+      constant = true;
+      n = provided;
+    } else {
+      R r;
+      if (!expr(x.c, r)) return false;
+      r = rvalue(r);
+      char msg[400];
+      auto notConv = [&](const char* what) {
+        snprintf(msg, sizeof msg, "the expression of a noptr-new-declarator is implicitly converted to std::size_t ([expr.new]/8), and %s does not implicitly convert to it", what);
+        return err(msg);
+      };
+      const Type& B = types[r.ty];
+      Basic bb = Basic::Int;
+      if (B.kind == TyKind::Basic) {
+        if (isFloating(B.basic)) return err("an array new-expression whose bound is of a floating-point type is not in the reference yet");
+        if (!isInteger(B.basic)) return notConv("an expression of that type");
+        bb = B.basic;
+      } else if (B.kind == TyKind::Enum) {
+        const EnumInfo* ei = enumInfo(B.enm);
+        if (ei && ei->isScoped) return notConv("an expression of a scoped enumeration type");
+        if (ei) bb = ei->underlying;
+      } else if (B.kind == TyKind::Class) {
+        return notConv("an expression of class type, whose class declares no conversion function,");
+      } else
+        return notConv("an expression of that type");
+      // /8: a potentially evaluated core constant expression (Env.constValue)
+      u64 v = 0;
+      bool isConst = constEval(r.e, v);
+      if (!isConst && x.newTypeIdForm) return err("internal: the bound of an array type-id");
+      if (!isConst) {
+        NotConst w = whyNot(r.e, 1000);
+        const char* why = nullptr;
+        if (machineCase(w)) {
+          ConstResult cr;
+          constCall(r.e, cr);
+          if (cr.ok) {
+            isConst = true;
+            v = cr.v;
+          } else if (notConstStops(cr.why))
+            why = cr.msg[0] ? cr.msg : notConstMessage(cr.why);
+        } else if (notConstStops(w))
+          why = notConstMessage(w);
+        if (why) {
+          snprintf(msg, sizeof msg, "whether the bound of the array new-expression is a core constant expression is not in the reference yet: %s", why);
+          return err(msg);
+        }
+      }
+      boundSigned = isSignedBasic(this->t, bb);
+      if (isConst) {
+        if (boundSigned && (v >> 63) != 0)
+          return err("the value of the expression of the noptr-new-declarator, a potentially evaluated core constant expression, is invalid: less than zero before its conversion to std::size_t ([expr.new]/8)");
+        constant = true;
+        n = v;
+      } else {
+        dyn = r.e;
+        runtimeBoundSeen = true;
+      }
+    }
+    if (constant) {
+      unsigned __int128 size = static_cast<unsigned __int128>(n) * elemSize;
+      if (size > sizeLimit) {
+        char msg[400];
+        snprintf(msg, sizeof msg, "the value of the expression of the noptr-new-declarator, a potentially evaluated core constant expression, is invalid: the size of the allocated object would exceed the implementation-defined maximum of %llu bytes ([expr.new]/8, [implimits])", static_cast<unsigned long long>(sizeLimit));
+        return err(msg);
+      }
+      if (provided > n) {
+        if (x.newTypeIdForm) return err("too many initializers for the array ([dcl.init.aggr]/15)");
+        return err("the value of the expression of the noptr-new-declarator, a potentially evaluated core constant expression, is invalid: the new-initializer provides initializers for more array elements than there are ([expr.new]/8)");
+      }
+      if (x.newTypeIdForm && n <= 0xffffffffull && !checkTy(types.array(x.tyConst, t, static_cast<u32>(n)))) return false;
+    }
+    bool cq = x.tyConst || (types[t].kind == TyKind::Array && types[t].c);
+    u64 k = constant ? (provided < n ? provided : n) : provided;
+    bool zero = false, rz = false;
+    Vec<TInit> v, rest;
+    auto fail = [&] {
+      free(v.p);
+      free(rest.p);
+      return false;
+    };
+    if (k > 0 && !newInitsOf(x, types.array(cq, t, static_cast<u32>(k)), zero, v)) return fail();
+    bool needRest = constant ? n > k : true;
+    if (needRest && !newRestInits(x, t, rz, rest)) return fail();
+    // /20: operator new[] by overload resolution with the argument list (std::size_t); its implicit declaration if none
+    Vec<u32> cands;
+    globalFns(x.newPoint, Str("operator new[]"), cands);
+    lookup::FunId alloc{NONE};
+    if (cands.n > 0) {
+      R size = prInt(Basic::ULong, intLit(Basic::ULong, 0));
+      Vec<u32> viable;
+      Vec<overload::Ics> icss;
+      for (u32 c = 0; c < cands.n; c++) {
+        const FunSig& sig = funs[cands[c]];
+        if (sig.params.n != 1) continue;
+        bool ok = true;
+        overload::Ics ics;
+        if (!icsValue(sig.params[0], size, nullptr, ok, ics)) { free(cands.p); free(viable.p); free(icss.p); return fail(); }
+        if (ok) {
+          viable.push(cands[c]);
+          icss.push(ics);
+        }
+      }
+      u32 w = overload::best(viable.n, [&](u32 i, u32 j) { return overload::betterFunction(types, icss.p + i, icss.p + j, 1); });
+      bool good = true;
+      if (w == NONE) {
+        good = viable.n == 0 ? err("no allocation function is viable for the arguments of the new-expression ([expr.new]/20, [over.match.viable])")
+                             : err("the call of the allocation function of the new-expression is ambiguous ([expr.new]/20, [over.match.best.general]/3)");
+      } else {
+        const FunSig& sig = funs[viable[w]];
+        if (!types.isBasic(sig.params[0], Basic::ULong)) {
+          char msg[300];
+          snprintf(msg, sizeof msg, "an array new-expression whose selected allocation function is operator new[](%s) is not in the reference yet", allocParamName(sig.params[0]));
+          good = err(msg);
+        } else
+          alloc = sig.fn;
+      }
+      free(viable.p);
+      free(icss.p);
+      if (!good) { free(cands.p); return fail(); }
+    }
+    free(cands.p);
+    u32 from = prog.inits.n, cnt = v.n;
+    for (u32 i = 0; i < v.n; i++) prog.inits.push(v[i]);
+    declSteps(from, cnt);
+    u32 rfrom = prog.inits.n, rcnt = rest.n;
+    for (u32 i = 0; i < rest.n; i++) prog.inits.push(rest[i]);
+    u32 rst = declUnconstructed(rfrom, rcnt);
+    u32 restState = NONE;
+    if (rst != NONE) {
+      restState = prog.inits.n;
+      prog.inits.push(at(Path(), rst));
+    }
+    free(v.p);
+    free(rest.p);
+    u32 e = mk(TK::NewArray);
+    prog.exprs[e].a = NONE;
+    prog.exprs[e].b = dyn;
+    prog.exprs[e].c = NONE;
+    prog.exprs[e].value = prog.newArrs.n;
+    prog.exprs[e].value2 = (static_cast<u64>(rfrom) << 32) | rcnt;
+    prog.exprs[e].argsFrom = from;
+    prog.exprs[e].argsN = cnt;
+    prog.exprs[e].fn = alloc;
+    prog.newArrs.push(NewArr{t, cq, zero, rz, boundSigned, constant ? n : 0, k, usualDeallocArray(x.newPoint, ut), restState});
+    out = R{e, types.ptr(cq, t), false, false, false};
+    return true;
+  }
+  // S64: an array delete expression ([expr.delete]; the case `.deleteArr` in Elab.lean).
+  bool deleteArrayExpr(const Expr& x, R& out) {
+    R r;
+    if (!expr(x.a, r)) return false;
+    if (isClass(r.ty))
+      return err("the operand of a delete-expression of class type is contextually implicitly converted to a pointer to object type ([expr.delete]/1, [conv.general]/5), and the class has no conversion function");
+    R p = types[r.ty].kind == TyKind::Func ? r : rvalue(r);
+    const char* notObjPtr = "the operand of a delete-expression shall be a prvalue of pointer to object type ([expr.delete]/1)";
+    char msg[300];
+    if (types[p.ty].kind != TyKind::Ptr) {
+      snprintf(msg, sizeof msg, "%s, and its type is no pointer type", notObjPtr);
+      return err(msg);
+    }
+    TypeId t = types[p.ty].inner;
+    if (types.isBasic(t, Basic::Void)) {
+      snprintf(msg, sizeof msg, "%s, and void is no object type ([basic.types.general]/8)", notObjPtr);
+      return err(msg);
+    }
+    if (types[t].kind == TyKind::Func) {
+      snprintf(msg, sizeof msg, "%s, and a pointer to function is none", notObjPtr);
+      return err(msg);
+    }
+    // /4
+    if (!complete(t)) return err("the object being deleted has incomplete class type at the point of deletion ([expr.delete]/4)");
+    TypeId ut = unqualElem(t);
+    u32 e = un(TK::DeleteArray, p.e);
+    prog.exprs[e].value = ut;
+    prog.exprs[e].value2 = usualDeallocArray(x.newPoint, ut);
+    prog.exprs[e].flag = false;
+    if (isClass(scalarOf(t))) {
+      // /5: the destructor of each element potentially invoked ([class.dtor]/14); never a virtual call (/3)
+      ClassId id = types[scalarOf(t)].cls;
+      const ClassInfo* ci = classById(id);
+      if (!ci) return err("the object being deleted has incomplete class type at the point of deletion ([expr.delete]/4)");
+      if (ci->dtorDeleted) return err("the destructor the delete-expression invokes is deleted ([expr.delete]/5, [class.dtor]/14, [dcl.fct.def.delete]/2)");
+      if (!specialOk(id, ci->dtorAccess))
+        return err("the destructor the delete-expression invokes is not accessible from the point where it appears ([expr.delete]/5, [class.dtor]/14, [class.access.base]/5)");
+      prog.exprs[e].flag = true;
+      prog.exprs[e].cls = id;
+      prog.exprs[e].fn = ci->dtor;
+    }
+    out = R{e, types.basic(Basic::Void), false, false, false};
+    return true;
+  }
   bool newExpr(const Expr& x, R& out) {
+    if (x.newArr) return newArrayExpr(x, out);
     TypeId ty = x.ty;
     if (!checkTy(ty)) return false;
     // [expr.new]/1: the allocated type (Env.allocatedTypeError)
@@ -16089,11 +16409,11 @@ struct Sema {
     if (x.kind == TK::Call || x.kind == TK::MCall || x.kind == TK::Ctor || x.kind == TK::Inherit)
       for (u32 i = 0; i < x.argsN; i++)
         if (odrUses(prog.args[x.argsFrom + i], id, 0, fuel - 1)) return true;
-    if (x.kind == TK::Build || x.kind == TK::PlacementNew || x.kind == TK::NewObj)
+    if (x.kind == TK::Build || x.kind == TK::PlacementNew || x.kind == TK::NewObj || x.kind == TK::NewArray)
       for (u32 i = 0; i < x.argsN; i++)
         if (odrUses(prog.inits[x.argsFrom + i].e, id, 0, fuel - 1)) return true;
-    if (x.kind == TK::Inherit) {
-      u64 lists[2] = {x.value, x.value2};
+    if (x.kind == TK::Inherit || x.kind == TK::NewArray) {
+      u64 lists[2] = {x.kind == TK::Inherit ? x.value : 0, x.value2};
       for (u64 list : lists)
         for (u32 i = 0; i < u32(list); i++)
           if (odrUses(prog.inits[u32(list >> 32) + i].e, id, 0, fuel - 1)) return true;
@@ -16167,11 +16487,11 @@ struct Sema {
     if (x.kind == TK::Call || x.kind == TK::MCall || x.kind == TK::Ctor || x.kind == TK::Inherit)
       for (u32 i = 0; i < x.argsN; i++)
         if (!exprCalls(prog.args[x.argsFrom + i])) return false;
-    if (x.kind == TK::Build || x.kind == TK::PlacementNew || x.kind == TK::NewObj)
+    if (x.kind == TK::Build || x.kind == TK::PlacementNew || x.kind == TK::NewObj || x.kind == TK::NewArray)
       for (u32 i = 0; i < x.argsN; i++)
         if (!exprCalls(prog.inits[x.argsFrom + i].e)) return false;
-    if (x.kind == TK::Inherit) {
-      u64 lists[2] = {x.value, x.value2};
+    if (x.kind == TK::Inherit || x.kind == TK::NewArray) {
+      u64 lists[2] = {x.kind == TK::Inherit ? x.value : 0, x.value2};
       for (u64 list : lists)
         for (u32 i = 0; i < u32(list); i++)
           if (!exprCalls(prog.inits[u32(list >> 32) + i].e)) return false;
@@ -16289,10 +16609,10 @@ struct Sema {
     if (openOrder(x.kind) && x.seq == Seq::Unset) x.seq = o;
     if (x.kind == TK::Call || x.kind == TK::MCall || x.kind == TK::Ctor || x.kind == TK::Inherit)
       for (u32 i = 0; i < x.argsN; i++) seqExpr(prog.args[x.argsFrom + i], o, fuel - 1);
-    if (x.kind == TK::Build || x.kind == TK::PlacementNew || x.kind == TK::NewObj)
+    if (x.kind == TK::Build || x.kind == TK::PlacementNew || x.kind == TK::NewObj || x.kind == TK::NewArray)
       for (u32 i = 0; i < x.argsN; i++) seqExpr(prog.inits[x.argsFrom + i].e, o, fuel - 1);
-    if (x.kind == TK::Inherit) {
-      u64 lists[2] = {x.value, x.value2};
+    if (x.kind == TK::Inherit || x.kind == TK::NewArray) {
+      u64 lists[2] = {x.kind == TK::Inherit ? x.value : 0, x.value2};
       for (u64 list : lists)
         for (u32 i = 0; i < u32(list); i++) seqExpr(prog.inits[u32(list >> 32) + i].e, o, fuel - 1);
     }
@@ -16344,6 +16664,7 @@ struct Sema {
     if (prog.badCast != NONE) seqExpr(prog.badCast, o, 1000000);
     // and the one a typeid of the null pointer value throws ([expr.typeid]/3)
     if (prog.badTypeid != NONE) seqExpr(prog.badTypeid, o, 1000000);
+    if (prog.badArrayNewLength != NONE) seqExpr(prog.badArrayNewLength, o, 1000000);
     return true;
   }
   bool stmtCalls(u32 id) {

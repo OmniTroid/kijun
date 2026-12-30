@@ -355,7 +355,7 @@ def catalogue : List Entry := [
     switch := none
     clang := .lacks recalled, gcc := .lacks recalled, msvc := .has recalled },
   { id := "zero-length-array", kind := .extension, rules := ["[dcl.array]/1", "[dcl.init.aggr]/11"]
-    standard := "An array bound shall be greater than zero, and an array without a bound shall not be initialized with `{}`."
+    standard := "An array bound shall be greater than zero, and an array without a bound shall not be initialized with `{}`; so shall a later bound of an array new-expression ([expr.new]/6: `new float[n][0]` ill-formed, probe 3) and the bound of the parenthesized nofun-type-id's array type (probe 4; S64)."
     behavior := "Both declare an array of no elements, with a diagnostic only when pedantic."
     switch := some (·.zeroLengthArray)
     clang := .has probed, gcc := .has probed, msvc := .unknown },
@@ -1110,8 +1110,8 @@ def catalogue : List Entry := [
     switch := none
     clang := .has probed, gcc := .has probed, msvc := .unknown },
   { id := "delete-void-pointer", kind := .extension, rules := ["[expr.delete]/1"]
-    standard := "The operand of a delete-expression shall be a prvalue of pointer to object type, and void is no object type ([basic.types.general]/8), so `delete (void*)p` is ill-formed (S63)."
-    behavior := "GCC 16 accepts it with a warning (\"deleting 'void*' is undefined\") and the binary frees the storage; Clang 21 rejects it (\"cannot delete pointer to incomplete type 'void'\")."
+    standard := "The operand of a delete-expression shall be a prvalue of pointer to object type, and void is no object type ([basic.types.general]/8), so `delete (void*)p` is ill-formed (S63), and so is `delete[] (void*)p` (S64, probe 2)."
+    behavior := "GCC 16 accepts both with a warning (\"deleting 'void*' is undefined\") and the binary frees the storage; Clang 21 rejects it (\"cannot delete pointer to incomplete type 'void'\")."
     switch := none
     clang := .lacks probed, gcc := .has probed, msvc := .unknown },
   { id := "delete-array-operand", kind := .missing, rules := ["[expr.delete]/1", "[basic.lval]/6"]
@@ -1367,6 +1367,31 @@ def catalogue : List Entry := [
   { id := "past-the-end-complete-object-comparison-constant", kind := .extension, rules := ["[expr.eq]/4", "[expr.const.core]/2"]
     standard := "The equality comparison of a pointer past the end of one complete object with a pointer representing the address of another complete object has an unspecified result ([expr.eq]/4.1), so it is not a core constant expression: `a + 2 == b` for `int a[2], b[2];` in a constexpr function's body (S53)."
     behavior := "GCC 16 accepts it (false); Clang rejects it."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "new-array-invalid-length-bad-alloc", kind := .missing, rules := ["[expr.new]/8", "[new.badlength]"]
+    standard := "An array new-expression whose bound's value is invalid at run time (less than zero before its conversion to std::size_t, probe 1; fewer elements than the braced-init-list provides for, probe 2) calls no allocation function and throws an exception of a type that would match a handler of type std::bad_array_new_length (S64)."
+    behavior := "Clang 21's binaries (at -O0) call operator new[] with a size it saturates and throw std::bad_alloc, which a handler of type std::bad_array_new_length does not match (at -O2 the new-expression and its delete-expression are elided and nothing is thrown); GCC 16's throw std::bad_array_new_length."
+    switch := none
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown },
+  { id := "new-array-scoped-enum-bound", kind := .extension, rules := ["[expr.new]/8", "[conv.integral]/1"]
+    standard := "The expression of a noptr-new-declarator is implicitly converted to std::size_t, and a scoped enumeration does not implicitly convert to an integral type, so `new int[E::a]` is ill-formed (S64)."
+    behavior := "GCC 16 accepts it, allocating E::a elements; Clang 21 rejects it (\"converting 'E' to incompatible type 'unsigned long'\")."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "new-array-deleted-destructor", kind := .extension, rules := ["[expr.new]/26", "[class.dtor]/14"]
+    standard := "An array new-expression creating an array of objects of class type potentially invokes the destructor ([expr.new]/26), so `new S[2]` for a class whose destructor is deleted is ill-formed (S64)."
+    behavior := "GCC 16 accepts it; Clang 21 rejects it (\"attempt to use a deleted function\")."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "constexpr-delete-array-base", kind := .extension, rules := ["[expr.delete]/3", "[expr.const.core]/2"]
+    standard := "In an array delete expression, a dynamic type of the elements not similar to their static type makes the behavior undefined, a virtual destructor notwithstanding ([expr.delete]/3), so `B* p = new D[2]; delete[] p;` in a constant evaluation is no core constant expression (S64)."
+    behavior := "GCC 16 accepts the static_assert-declaration; Clang 21 rejects it (its note: \"delete of pointer to subobject\")."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "constexpr-new-array-char-runtime-bound", kind := .missing, rules := ["[expr.const.core]/2", "[expr.new]/9", "[dcl.init.aggr]/6"]
+    standard := "An array new-expression of char whose bound is evaluated within a constant evaluation, with fewer initializers than elements (probe 1: `new char[n]{'a', 'b'}`; probe 2: a string-literal), creates and initializes the array, the elements without an initializer copy-initialized from an empty initializer list, so the static_assert-declarations hold (S64)."
+    behavior := "GCC 16 rejects probe 1 (\"accessing value of 'char [4]' object through a 'char [2]' glvalue in a constant expression\") and stops on probe 2 with an internal compiler error (in cxx_eval_store_expression), GCC bugs; Clang 21 accepts both."
     switch := none
     clang := .lacks probed, gcc := .has probed, msvc := .unknown }
 ]

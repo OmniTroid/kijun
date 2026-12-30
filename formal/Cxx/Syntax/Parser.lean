@@ -1476,6 +1476,16 @@ decided. -/
 def newOmittedStop (n : String) : String :=
   s!"'std::{n}' of <new> ([new.syn]), which the implementation's header does not declare, is not in the reference yet"
 
+/-- Array bounds after a declarator name: `[N]`, with N an integer literal for now. An array whose
+elements are arrays of const elements (`R x[3]` with `typedef const int R[2]`) is itself an array of const
+elements ([basic.type.qualifier]/3), as `const int x[3][2]` is. -/
+def arraySuffix (c : Bool) (t : Ty) : List Token → Except Err (Ty × List Token)
+  | { tok := .punct "[", .. } :: { tok := .int l, .. } :: { tok := .punct "]", .. } :: rest => do
+    let (inner, ts) ← arraySuffix c t rest
+    pure (.array (c || elemConst inner) inner l.value, ts)
+  | { tok := .punct "[", line := l, .. } :: _ => .error s!"line {l}: an array bound other than a literal is not in the reference yet"
+  | ts => .ok (t, ts)
+
 mutual
 
 /-- primary-expression, [expr.prim]. -/
@@ -1722,8 +1732,11 @@ def unary (st : State) (fuel : Nat) : P Expr := fun ts =>
 new-placement unless the parenthesized tokens are a nofun-type-id: [dcl.ambig.res]/2's note, no construct could be both an
 expression and a nofun-type-id (`new (int)`, `new (p) int`, `new (S(1)) int`). Then the parenthesized nofun-type-id, or a
 new-type-id: a type-specifier-seq and ptr-operators, the longest sequence of new-declarators (/3: `new int*`); a
-noptr-new-declarator (an array) and a placeholder type stop. Then the new-initializer, if any: a parenthesized
-expression-list, possibly empty, or a braced-init-list. -/
+placeholder type stops. Then the new-initializer, if any: a parenthesized expression-list, possibly empty, or a
+braced-init-list. S64: a noptr-new-declarator after the ptr-operators, `[ expression ]` or `[ ]` (an array of unknown bound,
+/7), the `expression` of the grammar (a comma expression in `new int[a, b]`), then `[ constant-expression ]`s, literals only
+(`arraySuffix`, others stop); and a parenthesized nofun-type-id of an array type (`new (int[2])`, `new (int[])`), its bounds
+literals: an array new-expression (`Expr.newArr`, /11). -/
 def newExpr (st : State) (fuel : Nat) (global : Bool) : P Expr := fun ts =>
   match fuel with
   | 0 => fail ts "expression too deeply nested"
@@ -1738,7 +1751,12 @@ def newExpr (st : State) (fuel : Nat) (global : Bool) : P Expr := fun ts =>
         else pure (some args, ts)
       else pure (none, ts) : Except Err (Option (List Expr) × List Token))
     let placeholder (ts : List Token) : Bool := isKw "auto" ts || isKw "decltype" ts
-    let ((c, t), ts) ← (if isPunct "(" ts then do
+    -- S64: the later bounds and the result of a noptr-new-declarator or an array type-id: the element type `T` of "array of
+    -- N T" with their const ([basic.type.qualifier]/3: an array of const elements' elements are const)
+    let laterBounds (c : Bool) (t : Ty) (ts : List Token) : Except Err ((Bool × Ty) × List Token) := do
+      let (et, ts) ← arraySuffix c t ts
+      pure ((c || elemConst et, et), ts)
+    let ((c, t), arr, ts) ← (if isPunct "(" ts then do
         let inner := ts.drop 1
         if placeholder inner then fail inner "a placeholder type in a new-expression ([expr.new]/2) is not in the reference yet" else
         if !startsType st inner then fail inner "expected the parenthesized nofun-type-id of a new-expression ([expr.new]/1)" else
@@ -1747,37 +1765,69 @@ def newExpr (st : State) (fuel : Nat) (global : Bool) : P Expr := fun ts =>
         -- [dcl.name]/1: a type-id of a function type is no nofun-type-id
         if funTypeIdFollows st inner then
           fail inner "the parenthesized type-id of a new-expression shall be a nofun-type-id ([expr.new]/1, [dcl.name]/1), and a function type is none" else
-        let (ct, ts) ← typeId st inner
-        let (_, ts) ← expect ")" ts
-        pure (ct, ts)
+        -- S64: a nofun-type-id of an array type ([dcl.name]/1's noptr-abstract-declarator `[ constant-expression opt ]`):
+        -- the first bound a literal or omitted (an array of unknown bound), the later ones literals
+        let arrayTypeId : Option (Except Err ((Bool × Ty) × Option (Option Expr × Bool) × List Token)) :=
+          match declSpecs st inner [] false with
+          | .ok ((c0, b), ts1) =>
+            let r := ptrOps st ts1 c0 b
+            if !isPunct "[" r.2 then none else some (do
+              let (bound, ts2) ← (match r.2 with
+                | _ :: { tok := .punct "]", .. } :: rest => pure (none, rest)
+                | _ :: { tok := .int l, .. } :: { tok := .punct "]", .. } :: rest => pure (some (Expr.int l), rest)
+                | { line := l, .. } :: _ => .error s!"line {l}: an array bound other than a literal is not in the reference yet"
+                | [] => .error "internal: an array bound"
+                : Except Err (Option Expr × List Token))
+              let (ct, ts3) ← laterBounds r.1.1 r.1.2 ts2
+              let (_, ts4) ← expect ")" ts3
+              pure (ct, some (bound, true), ts4))
+          | .error _ => none
+        match arrayTypeId with
+        | some r => r
+        | none => do
+          let (ct, ts) ← typeId st inner
+          let (_, ts) ← expect ")" ts
+          pure (ct, none, ts)
       else do
         if placeholder ts then fail ts "a placeholder type in a new-expression ([expr.new]/2) is not in the reference yet" else
         if !startsType st ts then fail ts "expected the new-type-id of a new-expression ([expr.new]/1)" else
         let ((c, b), ts) ← declSpecs st ts [] false
         let r := ptrOps st ts c b
         if isPunct "&&" r.2 then fail r.2 "an rvalue reference is not in the reference yet"
-        else if isPunct "[" r.2 then fail r.2 "an array new-expression, with a noptr-new-declarator ([expr.new]/1), is not in the reference yet"
-        else pure r : Except Err ((Bool × Ty) × List Token))
+        else if isPunct "[" r.2 then do
+          -- S64: a noptr-new-declarator: `[ expression opt ]`, then `[ constant-expression ]`s
+          let (bound, ts) ← (if isPunct "]" (r.2.drop 1) then pure (none, r.2.drop 2) else do
+              let (e, ts) ← expression st fuel (r.2.drop 1)
+              let (_, ts) ← expect "]" ts
+              pure (some e, ts) : Except Err (Option Expr × List Token))
+          let (ct, ts) ← laterBounds r.1.1 r.1.2 ts
+          pure (ct, some (bound, false), ts)
+        else pure (r.1, none, r.2) : Except Err ((Bool × Ty) × Option (Option Expr × Bool) × List Token))
+    let mk (init : Option Init) (paren : Bool) : Expr := match arr with
+      | some (bound, typeIdForm) => .newArr global place c t bound typeIdForm init paren point
+      | none => .newE global place c t init paren point
     -- the new-initializer
     if isPunct "(" ts then do
       let (args, ts) ← argList st fuel [] (ts.drop 1)
-      pure (.newE global place c t (some (.list (args.map clauseOf))) true point, ts)
+      pure (mk (some (.list (args.map clauseOf))) true, ts)
     else if isPunct "{" ts then do
       let (i, ts) ← bracedInit st fuel [] (ts.drop 1)
-      pure (.newE global place c t (some i) false point, ts)
-    else pure (.newE global place c t none false point, ts)
+      pure (mk (some i) false, ts)
+    else pure (mk none false, ts)
 
 /-- S63: the rest of a delete-expression after `delete` ([expr.delete]/1), `global` after `::`: "Whenever the delete keyword
 is immediately followed by empty square brackets, it shall be interpreted as the second alternative", an array delete
-expression, which stops; otherwise a single-object delete expression, its operand a cast-expression (a `[` not followed by
-`]` begins a lambda-expression, the footnote's, which `castExpr` stops on). -/
+expression (S64: `Expr.deleteArr`, its operand a cast-expression; before, a stop); otherwise a single-object delete
+expression, its operand a cast-expression (a `[` not followed by `]` begins a lambda-expression, the footnote's, which
+`castExpr` stops on). -/
 def deleteExpr (st : State) (fuel : Nat) (global : Bool) : P Expr := fun ts =>
   match fuel with
   | 0 => fail ts "expression too deeply nested"
   | fuel + 1 => do
-    if isPunct "[" ts && isPunct "]" (ts.drop 1) then
-      fail ts "an array delete expression, 'delete [ ]' ([expr.delete]/1), is not in the reference yet" else
     let point := st.len
+    if isPunct "[" ts && isPunct "]" (ts.drop 1) then do
+      let (e, ts) ← castExpr st fuel (ts.drop 2)
+      return (.deleteArr global e point, ts)
     let (e, ts) ← castExpr st fuel ts
     pure (.deleteE global e point, ts)
 
@@ -1930,16 +1980,6 @@ def bracedInit (st : State) (fuel : Nat) (acc : List Init) : P Init := fun ts =>
         let (_, ts) ← expect "}" ts
         pure (.list (c :: acc).reverse, ts)
 end
-
-/-- Array bounds after a declarator name: `[N]`, with N an integer literal for now. An array whose
-elements are arrays of const elements (`R x[3]` with `typedef const int R[2]`) is itself an array of const
-elements ([basic.type.qualifier]/3), as `const int x[3][2]` is. -/
-def arraySuffix (c : Bool) (t : Ty) : List Token → Except Err (Ty × List Token)
-  | { tok := .punct "[", .. } :: { tok := .int l, .. } :: { tok := .punct "]", .. } :: rest => do
-    let (inner, ts) ← arraySuffix c t rest
-    pure (.array (c || elemConst inner) inner l.value, ts)
-  | { tok := .punct "[", line := l, .. } :: _ => .error s!"line {l}: an array bound other than a literal is not in the reference yet"
-  | ts => .ok (t, ts)
 
 /-- Whether the tokens begin a ptr-operator ([dcl.decl.general]/4): `*`, `&`, `&&`, or a
 nested-name-specifier followed by `*`. -/

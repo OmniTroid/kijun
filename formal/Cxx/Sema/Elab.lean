@@ -421,6 +421,29 @@ inductive TExpr where
   operand, a prvalue of pointer to object type (/1), and the deallocation function selected (/8, /9: `operator delete(void*,
   std::size_t)`, `none` for its implicit declaration). A prvalue of type `void`. -/
   | deleteObj : Ty → Option (ClassId × Lookup.FunId × Option VCall) → TExpr → Option Lookup.FunId → TExpr
+  /-- S64: an array new-expression ([expr.new]/11: the allocated type "array of N T"), creating an array object with dynamic
+  storage duration (/10): the element type `T`, whether the elements are const (/1's note), the placement argument converted
+  to `void*` for an array placement new-expression whose allocation function is `operator new[](std::size_t, void*)`
+  ([new.delete.placement]/5; `none` otherwise), the first bound's expression when it is not a core constant expression (a
+  prvalue of an integral or unscoped enumeration type before /8's conversion to std::size_t, evaluated first; `none`: the
+  constant bound `n`), `n` (the constant bound; 0 with a run-time bound), `k` (the number of elements the new-initializer
+  provides initializers for, /8's fourth bullet, at most `n` with a constant bound), whether those first `k` elements are
+  zero-initialized first, their
+  initializations by the paths of their subobjects in the array with their construction states (`declSteps`; /24), whether
+  each later element is zero-initialized first and its initialization relative to it (/9's hypothetical element: copy-
+  initialized from an empty initializer list for a braced-init-list, value-initialized for `()`, default-initialized without
+  a new-initializer), the allocation function (`none`: the implicit declaration of `operator new[](std::size_t)`, MODEL.md
+  3) and the deallocation function of the exception path (/27, /29: [expr.delete]/9's selection). Performed by the machine
+  (DESIGN.md components 1 and 7). A prvalue of type pointer to `T` (/11). -/
+  | newArray : Ty → Bool → Option TExpr → Option TExpr → Nat → Nat → Bool → List (List Nat × TExpr) → Bool →
+      List (List Nat × TExpr) → Option Lookup.FunId → Option Lookup.FunId → TExpr
+  /-- S64: an array delete expression ([expr.delete]): the type of the elements the operand points to as written (its static
+  type, /3, cv-qualifiers dropped; an array type for a multidimensional array), the destructor of the class of the
+  elements, or of their elements, invoked for each of them (/5; never virtual: /3 makes a dynamic type of the elements not
+  similar to the static type undefined), the operand, and the deallocation function selected (/8, /9: `operator
+  delete[](void*, std::size_t)` for a class with a non-trivial destructor, otherwise `operator delete[](void*)`, the policy's
+  choice of the unspecified case, DESIGN.md component 1; `none` for its implicit declaration). A prvalue of type `void`. -/
+  | deleteArray : Ty → Option (ClassId × Lookup.FunId) → TExpr → Option Lookup.FunId → TExpr
 
 mutual
 inductive TStmt where
@@ -739,6 +762,8 @@ structure Consts where
   /-- Whether the implementation's `std::bad_cast` is defined so far: a definition of the exception type a failed
   `dynamic_cast` to a reference type throws is reachable ([expr.const.core]/2, [expr.dynamic.cast]/10; S50). -/
   badCast : Bool := false
+  /-- S64: whether the implementation's `std::bad_array_new_length` is defined so far ([expr.const.core]/2, [expr.new]/8). -/
+  badArrayNewLength : Bool := false
 
 /-- Why the initialization of a constexpr variable that the subset's constant evaluation does not find constant
 is not a constant expression ([dcl.constexpr]/6, [expr.const.init]/4): a rule of [expr.const.core]/2 the
@@ -851,6 +876,15 @@ inductive NotConstant where
   before it): "a dynamic_cast ... expression ... that would throw an exception where no definition of the exception
   type is reachable" ([expr.const.core]/2; S50). -/
   | badCastUnreachable
+  /-- S64: [expr.new]/8: an array new-expression whose bound's value is invalid (less than zero, over the maximum size of an
+  allocated object, or fewer elements than the new-initializer provides for) and not a core constant expression throws an
+  exception of a type that would match a handler of type `std::bad_array_new_length`: "a construction of an exception
+  object" ([expr.const.core]/2), no handler being within a constant evaluation of the subset. -/
+  | badArrayNewLength
+  /-- The same where no definition of `std::bad_array_new_length` is reachable (the implementation's <new> not included
+  before it): "a ... new-expression that would throw an exception where no definition of the exception type is reachable"
+  ([expr.const.core]/2). -/
+  | badArrayNewLengthUnreachable
   /-- [expr.typeid]/3: `typeid(*p)` of the null pointer value throws an exception of a type that would match a handler
   of type `std::bad_typeid`, constructing an exception object the evaluation does not destroy ([expr.const.core]/2); a
   definition of `std::bad_typeid` is reachable, the `<typeinfo>` [expr.typeid]/8 requires defining it (S50). -/
@@ -940,6 +974,12 @@ structure Program where
   ([expr.typeid]/3), if the program has such a `typeid` of a polymorphic glvalue: the throw-expression
   `throw std::bad_typeid()` of the implementation's `std::bad_typeid`, decided as `badCast` is. -/
   badTypeid : Option TExpr := none
+  /-- S64: [expr.new]/8: an array new-expression whose bound's value is invalid at run time "terminates by throwing an
+  exception of a type that would match a handler of type std::bad_array_new_length": if the program has an array
+  new-expression with a bound that is not a core constant expression and the implementation's <new> defines the class, the
+  throw-expression `throw std::bad_array_new_length()`, decided as `badCast` is (`none` otherwise: an invalid value then stops,
+  DESIGN.md component 12). -/
+  badArrayNewLength : Option TExpr := none
   /-- The `type_info` objects ([expr.typeid]/1), one for each cv-unqualified type a `typeid` names
   statically (/5, /6) and, if the program has a `typeid` of a polymorphic glvalue (/4), for each
   polymorphic class: the type and its name, `name()` (the Itanium C++ ABI's mangled name, `Mangle`; a
@@ -989,6 +1029,8 @@ def _root_.Cxx.TExpr.kids : TExpr → List TExpr
   | .placementNew _ _ p _ inits _ _ => p :: inits.map (·.2)
   | .newObj _ _ _ inits _ _ => inits.map (·.2)
   | .deleteObj _ _ p _ => [p]
+  | .newArray _ _ pl b _ _ _ inits _ rest _ _ => pl.toList ++ b.toList ++ inits.map (·.2) ++ rest.map (·.2)
+  | .deleteArray _ _ p _ => [p]
   | _ => []
 
 /-- Every function a typed expression names in a call, a virtual call's included, a constructor's or an
@@ -3517,6 +3559,17 @@ def dynCast (env : Env) (to : Ty) (r : R) : Except Err R :=
       | _ => badV
   | _ => badT
 
+/-- The type of the innermost elements of an array type, or the type itself. -/
+def scalarOf : Ty → Ty
+  | .array _ t _ => scalarOf t
+  | t => t
+
+/-- S64: an array delete expression's static type of the elements without their cv-qualifiers ([expr.delete]/10's note; the
+subset puts an array's const in its elements, at every level). -/
+def unqualElem : Ty → Ty
+  | .array _ t n => .array false (unqualElem t) n
+  | t => t
+
 /-- [dcl.array]/1: an array bound is greater than zero. [dcl.ref]/5: no references to
 
 references, arrays of references or pointers to references; /1: no reference to void. -/
@@ -5209,6 +5262,8 @@ def NotConstant.message : NotConstant → String
   | .deleteStorage => "it evaluates a delete-expression that does not deallocate a region of storage allocated within its evaluation ([expr.const.core]/2)"
   | .dynamicResult => "its result points to or past an object with dynamic storage duration, which is not constexpr-referenceable where the result is used ([expr.const.init]/2, /3, [basic.compound]/6)"
   | .badCast => "a dynamic_cast to a reference type it evaluates fails and throws an exception of a type that would match a handler of type std::bad_cast, constructing an exception object its evaluation does not destroy ([expr.const.core]/2, [expr.dynamic.cast]/10)"
+  | .badArrayNewLength => "it evaluates an array new-expression whose bound's value is invalid, which throws an exception of a type that would match a handler of type std::bad_array_new_length, constructing an exception object its evaluation does not destroy ([expr.const.core]/2, [expr.new]/8)"
+  | .badArrayNewLengthUnreachable => "it evaluates an array new-expression whose bound's value is invalid, which would throw an exception of a type that would match a handler of type std::bad_array_new_length, where no definition of the exception type is reachable ([expr.const.core]/2, [expr.new]/8)"
   | .badCastUnreachable => "a dynamic_cast to a reference type it evaluates fails and would throw an exception of type std::bad_cast, where no definition of the exception type is reachable ([expr.const.core]/2, [expr.dynamic.cast]/10)"
   | .badTypeid => "a typeid it evaluates applies to the null pointer value as the operand of '*' and throws an exception of a type that would match a handler of type std::bad_typeid, constructing an exception object its evaluation does not destroy ([expr.const.core]/2, [expr.typeid]/3)"
   | .undefinedConstexpr => "it invokes a constexpr function no definition of which precedes the point where it is evaluated, an undefined constexpr function ([expr.const.core]/2; MODEL.md 9.2 [I])"
@@ -5312,7 +5367,7 @@ def whyNot (t : Target) (L : Layouts) (consts : Consts) (notUsable : VarId → B
     -- S63: a non-placement new-expression and a delete-expression: [expr.const.core]/2's new-expression and
     -- delete-expression bullets, which ask whether storage allocated within the evaluation is deallocated within it, decided
     -- by the machine's constant mode (`NotConstant.newStorage`, `NotConstant.deleteStorage`)
-    | .newObj .. | .deleteObj .. => .constexprCall
+    | .newObj .. | .deleteObj .. | .newArray .. | .deleteArray .. => .constexprCall
     | .throwE .. | .rethrow => .exception
     | .assign .. | .compound .. | .postIncr .. => .modification
     | .load _ lv =>
@@ -5899,6 +5954,21 @@ parameter of type `std::size_t` is selected": `operator delete(void*, std::size_
 before the point, `none` for its implicit declaration (MODEL.md 3). -/
 def Env.usualDealloc (env : Env) (p : Nat) : Option Lookup.FunId :=
   ((env.globalFns p "operator delete").find? (·.params == [.ptr false (.basic .void), .basic .ulong])).map (·.fn)
+
+/-- S64: the deallocation function [expr.delete]/8, /9 select for an array delete expression whose operand points to elements
+of type `t` (an array type for a multidimensional array), and for an array new-expression's exception path ([expr.new]/29):
+the global search finds the usual deallocation functions (/8: the class-scope search finds nothing in the subset); /9: no
+destroying operator delete, no new-extended alignment, so `operator delete[](void*)` and `operator delete[](void*,
+std::size_t)` remain, of no class scope; "if the type is complete and ... the operand is a pointer to a class type with a
+non-trivial destructor or a (possibly multidimensional) array thereof, the function with a parameter of type std::size_t is
+selected"; "otherwise, it is unspecified": the policy's `operator delete[](void*)`, as Clang and GCC call it (DESIGN.md
+component 1). By its `FunId` where <new> declares it before the point, `none` for its implicit declaration (MODEL.md 3). -/
+def Env.usualDeallocArray (env : Env) (p : Nat) (t : Ty) : Option Lookup.FunId :=
+  let sized : Bool := match scalarOf t with
+    | .classT id => ((env.cls? id).map (!·.trivialDtor)).getD false
+    | _ => false
+  let params : List Ty := if sized then [.ptr false (.basic .void), .basic .ulong] else [.ptr false (.basic .void)]
+  ((env.globalFns p "operator delete[]").find? (·.params == params)).map (·.fn)
 
 /-- S62: a parameter type of a global allocation or deallocation function, as [new.syn] writes it. -/
 def allocParamName : Ty → String
@@ -6798,6 +6868,136 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
         | _ => none
       -- /11: a prvalue of type pointer to the allocated type
       pure { e := .placementNew ty c pe zero (declSteps inits) sig.fn dealloc, ty := .ptr c ty, cat := .prvalue }
+    -- S64: an array new-expression ([expr.new]/11)
+    | .newArr _ place c t bound typeIdForm init paren point => do
+      checkTy env t
+      -- [expr.new]/1: the allocated type "array of N T" a complete object type, not an array of an abstract class type
+      if let some m := env.allocatedTypeError t then return ← err env m
+      if env.unevaluated then
+        return ← err env "an array new-expression in an unevaluated operand is not in the reference yet"
+      if place.isSome then
+        return ← err env "an array placement new-expression is not in the reference yet"
+      let ut := unqualElem t
+      -- /26: "If the new-expression creates an array of objects of class type, the destructor is potentially invoked"
+      -- ([class.dtor]/14: ill-formed if deleted or not accessible from the context of the invocation)
+      match scalarOf t with
+      | .classT id =>
+        match env.cls? id with
+        | some ci =>
+          if ci.dtorDeleted then
+            return ← err env "an array new-expression creating an array of objects of class type potentially invokes the destructor ([expr.new]/26), which is deleted ([class.dtor]/14, [dcl.fct.def.delete]/2)"
+          if !env.specialOk id ci.dtorAccess then
+            return ← err env "an array new-expression creating an array of objects of class type potentially invokes the destructor ([expr.new]/26), which is not accessible from the point where it appears ([class.dtor]/14, [class.access.base]/5)"
+        | none => pure ()
+      | _ => pure ()
+      -- the number of elements the new-initializer provides initializers for (/7, /8's fourth bullet): the clauses'
+      -- elements with brace elision ([dcl.init.aggr]/11, `countInit`), the units of a string-literal with its terminating
+      -- '\0' ([dcl.init.string]/1)
+      let provided ← (match init with
+        | some (.list cs) =>
+          if paren then
+            if cs.isEmpty then pure 0
+            else err env "a parenthesized aggregate initialization is not in the reference yet"
+          else match cs with
+            | [cl] => match strFor t cl with
+              | some s => pure s.units.length
+              | none => countElems fuel env t cs 0
+            | _ => countElems fuel env t cs 0
+        | some _ => err env "internal: a new-initializer"
+        | none => pure 0 : Except Err Nat)
+      let sizeLimit : Nat := 9223372036854775807
+      let elemSize := env.sizeOfTy t
+      -- the first bound: a constant `N`, or the expression evaluated at run time
+      let (constN, dyn) ← (match bound with
+        | none =>
+          -- /7: an array of unknown bound: the new-initializer not omitted, `n` its number of initial elements
+          match init with
+          | none => err env "the new-initializer of a new-expression whose type-id denotes an array of unknown bound shall not be omitted ([expr.new]/7)"
+          | some (.list []) =>
+            if paren then err env "the bound of an array of unknown bound initialized by '()' in a new-expression ([expr.new]/7: no initial element is supplied, and '()' value-initializes, [dcl.init.general]/15.4) is not in the reference yet"
+            else pure (some provided, none)
+          | _ => pure (some provided, none)
+        | some be => do
+          let r ← elabExpr fuel env be
+          let r := rvalue r
+          -- /8: "it is implicitly converted to std::size_t": from an integral or unscoped enumeration type
+          -- ([conv.integral]/1, [conv.prom]/3, /4); no implicit conversion sequence converts a scoped enumeration, a
+          -- pointer, a pointer to member, std::nullptr_t, void or a class without conversion functions (the subset declares
+          -- none) to std::size_t
+          let notConv (what : String) : Except Err Unit :=
+            err env s!"the expression of a noptr-new-declarator is implicitly converted to std::size_t ([expr.new]/8), and {what} does not implicitly convert to it"
+          match r.ty with
+          | .basic b =>
+            if b.isFloating then err env "an array new-expression whose bound is of a floating-point type is not in the reference yet"
+            else if !b.isInteger then notConv "an expression of that type"
+            else pure ()
+          | .enumT e =>
+            if ((env.enums.find? (·.id == e)).map (·.isScoped)).getD false then notConv "an expression of a scoped enumeration type"
+            else pure ()
+          | .classT _ => notConv "an expression of class type, whose class declares no conversion function,"
+          | _ => notConv "an expression of that type"
+          -- /8: whether the expression is a potentially evaluated core constant expression: its invalid values make the
+          -- program ill-formed, and /9's hypothetical element is not checked
+          if typeIdForm then
+            match constEval env.target env.layouts env.consts r.e with
+            | some v => pure (some v.toNat, none)
+            | none => err env "internal: the bound of an array type-id"
+          else
+          match env.constValue r.e with
+          | .ok (.int v) =>
+            if v < 0 then
+              err env "the value of the expression of the noptr-new-declarator, a potentially evaluated core constant expression, is invalid: less than zero before its conversion to std::size_t ([expr.new]/8)"
+            else pure (some v.toNat, none)
+          | .ok _ => err env "internal: the value of an array bound"
+          | .error why =>
+            if why.stops then err env s!"whether the bound of the array new-expression is a core constant expression is not in the reference yet: {why.message}"
+            else pure (none, some r.e) : Except Err (Option Nat × Option TExpr))
+      if let some n := constN then
+        -- /8's third bullet: the size of the allocated object over the implementation-defined maximum ([implimits]; DESIGN.md
+        -- component 1: 2^63 - 1 bytes, the largest object size whose pointer differences are representable)
+        if n * elemSize > sizeLimit then
+          return ← err env s!"the value of the expression of the noptr-new-declarator, a potentially evaluated core constant expression, is invalid: the size of the allocated object would exceed the implementation-defined maximum of {sizeLimit} bytes ([expr.new]/8, [implimits])"
+        -- the fourth bullet: more initializers than elements
+        if provided > n then
+          if typeIdForm then return ← err env "too many initializers for the array ([dcl.init.aggr]/15)"
+          return ← err env "the value of the expression of the noptr-new-declarator, a potentially evaluated core constant expression, is invalid: the new-initializer provides initializers for more array elements than there are ([expr.new]/8)"
+        -- [dcl.array]/1: the bound of the type-id's array type greater than zero (the noptr-new-declarator's expression may be
+        -- zero, /6's `new float[0]`)
+        if typeIdForm then checkTy env (.array c t n)
+      let cq := c || arrayConst t
+      -- the initializations: the first `k` elements by the new-initializer (/24: direct-initialization), the others as /9's
+      -- hypothetical element, which a constant bound needs only for the elements the new-initializer does not provide for
+      let k := match constN with
+        | some n => min provided n
+        | none => provided
+      let (zero, inits) ← (if k == 0 then pure (false, []) else newInits fuel env (.array cq t k) cq init paren)
+      let needRest := match constN with
+        | some n => n > k
+        | none => true
+      let (rz, rest) ← (if !needRest then pure (false, []) else newRestInits fuel env t cq init paren)
+      -- /20: the allocation function, `operator new[]` searched for in the global scope (/13; the class-scope search finds
+      -- nothing, MODEL.md 14) and selected by overload resolution with the argument list `(std::size_t)` (/21's `operator
+      -- new[](sizeof(T) * 5 + x)`); with none declared, the implicit declarations of [basic.stc.dynamic.general]/2
+      let cands := env.globalFns point "operator new[]"
+      let fn ← (if cands.isEmpty then pure none else do
+        let size : R := prInt .ulong (.intLit .ulong 0)
+        let viable ← cands.filterMapM fun sig => do
+          match sig.params with
+          | [pt] => do pure ((← icsValue env pt size).map (sig, ·))
+          | _ => pure none
+        let icsOf (i : Nat) : List Overload.Ics := ((viable[i]?).map (fun x => [x.2])).getD []
+        let some sig := (Overload.best (fun i j => Overload.betterFunction (icsOf i) (icsOf j)) (List.range viable.length)).bind
+            fun i => (viable[i]?).map (·.1)
+          | if viable.isEmpty then err env "no allocation function is viable for the arguments of the new-expression ([expr.new]/20, [over.match.viable])"
+            else err env "the call of the allocation function of the new-expression is ambiguous ([expr.new]/20, [over.match.best.general]/3)"
+        if sig.params != [.basic .ulong] then
+          let ps := ", ".intercalate (sig.params.map allocParamName)
+          return ← err env s!"an array new-expression whose selected allocation function is operator new[]({ps}) is not in the reference yet"
+        pure (some sig.fn) : Except Err (Option Lookup.FunId))
+      -- /27, /29: the deallocation function of the exception path, [expr.delete]/9's selection
+      let dealloc := env.usualDeallocArray point ut
+      pure { e := .newArray t cq none dyn (constN.getD 0) k zero (declSteps inits) rz rest fn dealloc,
+             ty := .ptr cq t, cat := .prvalue }
     -- S63: a single-object delete expression ([expr.delete])
     | .deleteE _ op point => do
       let r ← elabExpr fuel env op
@@ -6834,6 +7034,41 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
             | none => err env "the object being deleted has incomplete class type at the point of deletion ([expr.delete]/4)"
           | _ => pure none
         pure { e := .deleteObj t dt p.e (env.usualDealloc point), ty := .basic .void, cat := .prvalue }
+    -- S64: an array delete expression ([expr.delete])
+    | .deleteArr _ op point => do
+      let r ← elabExpr fuel env op
+      -- /1: an operand of class type is contextually implicitly converted by a conversion function, which no class of the
+      -- subset declares
+      if (match r.ty with | .classT _ => true | _ => false) then
+        return ← err env "the operand of a delete-expression of class type is contextually implicitly converted to a pointer to object type ([expr.delete]/1, [conv.general]/5), and the class has no conversion function"
+      let p := match r.ty with
+        | .func .. => r
+        | _ => rvalue r
+      let notObjPtr := "the operand of a delete-expression shall be a prvalue of pointer to object type ([expr.delete]/1)"
+      let .ptr _ t := p.ty | err env s!"{notObjPtr}, and its type is no pointer type"
+      match t with
+      | .basic .void => err env s!"{notObjPtr}, and void is no object type ([basic.types.general]/8)"
+      | .func .. => err env s!"{notObjPtr}, and a pointer to function is none"
+      | _ => do
+        -- /4: the object being deleted, the array, of incomplete class type: its elements' class (for a pointer to an array
+        -- type, a multidimensional array's, /8) incomplete at the point of deletion
+        if !env.complete t then
+          return ← err env "the object being deleted has incomplete class type at the point of deletion ([expr.delete]/4)"
+        let ut := unqualElem t
+        -- /5: the destructor invoked for each element of class type, potentially invoked ([class.dtor]/14): not deleted and
+        -- accessible from the point where the delete-expression appears; /3 makes a dynamic type of the elements not
+        -- similar to the static type undefined, so the destructor called is the static type's, never a virtual call
+        let dt ← match scalarOf t with
+          | .classT id =>
+            match env.cls? id with
+            | some ci =>
+              if ci.dtorDeleted then err env "the destructor the delete-expression invokes is deleted ([expr.delete]/5, [class.dtor]/14, [dcl.fct.def.delete]/2)"
+              else if !env.specialOk id ci.dtorAccess then
+                err env "the destructor the delete-expression invokes is not accessible from the point where it appears ([expr.delete]/5, [class.dtor]/14, [class.access.base]/5)"
+              else pure (some (id, ci.dtor))
+            | none => err env "the object being deleted has incomplete class type at the point of deletion ([expr.delete]/4)"
+          | _ => pure none
+        pure { e := .deleteArray ut dt p.e (env.usualDeallocArray point ut), ty := .basic .void, cat := .prvalue }
     | .call f args => do
       -- [expr.prim.id.general]/2: a member function named without an object expression, where
       -- the current class is the designating class or derived from it, is called for (*this);
@@ -7792,6 +8027,43 @@ def newInits (fuel : Nat) (env : Env) (ty : Ty) (c : Bool) (init : Option Init) 
           else do wholeOrZeroed (← initBraced fuel env ty [] [.expr e] true)
         | cs, _ => do wholeOrZeroed (← initBraced fuel env ty [] cs true)
     | some _ => err env "internal: a new-initializer"
+
+/-- S64: the initialization of an element of an array new-expression's array object of elements of type `t` (const `c`)
+that its new-initializer provides no initializer for, relative to the element, and whether it is zero-initialized first:
+/9's hypothetical element, "copy-initialized from an empty initializer list" for a braced-init-list (as aggregate
+initialization initializes an element without a clause, [dcl.init.aggr]/6.2: `initElems`'s, then its default member
+initializers), default-initialized without a new-initializer and value-initialized for `()` (/24: [dcl.init.general]/6.2,
+/8.2: each element of the array so initialized), each followed by the step that records it known to be initialized
+([except.ctor]/3). -/
+def newRestInits (fuel : Nat) (env : Env) (t : Ty) (c : Bool) (init : Option Init) (paren : Bool) : Except Err (Bool × Inits) :=
+  match fuel with
+  | 0 => err env "initializer too deeply nested"
+  | fuel + 1 =>
+    match init with
+    | some (.list _) =>
+      if paren then
+        match t with
+        | .array .. => err env "a value-initialized array new-expression of an array of arrays is not in the reference yet"
+        | _ => do
+          let (z, is) ← newInits fuel env t c (some (.list [])) true
+          pure (z, is ++ env.doneAt [] t)
+      else if env.emptyListOk t then do
+        pure (true, (← dmiInits env 1000 t [] true) ++ env.doneAt [] t)
+      else err env "an element of the array the new-expression creates that its new-initializer provides no initializer for, or the hypothetical element of /9, cannot be copy-initialized from an empty initializer list ([expr.new]/9, [dcl.init.aggr]/6.2)"
+    | none => do
+      let (z, is) ← newInits fuel env t c none false
+      pure (z, is ++ env.doneAt [] t)
+    | some _ => err env "internal: a new-initializer"
+
+/-- S64: `countInit` within the elaboration's mutual block, its fuel decreasing (`initElided`'s too). -/
+def countElems (fuel : Nat) (env : Env) (et : Ty) (cs : List Init) (k : Nat) : Except Err Nat :=
+  match fuel with
+  | 0 => pure k
+  | fuel + 1 =>
+    if cs.isEmpty then pure k
+    else do
+      let (_, rest) ← initElided fuel env et [] cs
+      if rest.length == cs.length then pure k else countElems fuel env et rest (k + 1)
 end
 
 /-- The number of elements the clauses initialize in an array of `et`, which depends on the
@@ -7805,6 +8077,7 @@ def countInit (fuel : Nat) (env : Env) (et : Ty) (cs : List Init) (k : Nat) : Ex
       let (_, rest) ← initElided 1000000 env et [] cs
       -- an element that uses no clause (an array of no elements) ends the count
       if rest.length == cs.length then pure k else countInit fuel env et rest (k + 1)
+
 
 /-- [expr.prim.id.unqual]/15 (S54): the (possibly parenthesized) operand of a return statement that is an id-expression
 designating an implicitly movable entity, "a variable with automatic storage duration that is ... a non-volatile object"
@@ -7879,10 +8152,6 @@ def completeBound (env : Env) (d : VarDecl) : Except Err Ty :=
     | none, .desig .. => err env "internal: a designator"
   -- [basic.def]/5: an object shall not be defined with an incomplete type
   | _, _ => err env s!"the array '{d.name}' needs a bound or an initializer"
-
-def scalarOf : Ty → Ty
-  | .array _ t _ => scalarOf t
-  | t => t
 
 /-- The initialization of an object of type `ty` (not a reference) by an initializer, as
 writes to its subobjects, and whether it is zero-initialized first: by a braced list or a
@@ -9839,6 +10108,8 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
     { env with consts := { env.consts with typeInfoEq := (info.methods.find? (·.name == "operator==")).map (·.fn),
                                            typeInfoCls := some info.id } }
   let env := if env.stdImplClass "bad_cast" != some info.id then env else { env with consts := { env.consts with badCast := true } }
+  let env := if env.stdImplClass "bad_array_new_length" != some info.id then env else
+    { env with consts := { env.consts with badArrayNewLength := true } }
   if !env.boundAre (classEntities info d fun u => ((env.cls? u).map (·.members)).getD []) then
     return ← err env "internal: a member's entity differs from what the complete class says of it"
   -- the records of its member functions, bound at their points of declaration, are what the complete
@@ -11256,6 +11527,11 @@ def _root_.Cxx.TExpr.refCasts : Nat → TExpr → Bool
   | 0, _ => false
   | fuel + 1, e => (match e with | .dynCastRef .. => true | _ => false) || e.kids.any (TExpr.refCasts fuel)
 
+/-- S64: whether a typed expression has an array new-expression whose bound is evaluated at run time ([expr.new]/8). -/
+def _root_.Cxx.TExpr.runtimeBounds : Nat → TExpr → Bool
+  | 0, _ => false
+  | fuel + 1, e => (match e with | .newArray _ _ _ (some _) .. => true | _ => false) || e.kids.any (TExpr.runtimeBounds fuel)
+
 /-- The expressions of the functions `funs` and of the initializations of `globals`. -/
 def programExprs (funs : List TFun) (globals : List TGlobal) : List TExpr :=
   (funs.flatMap fun f => (f.vbody ++ f.body).flatMap (TStmt.exprs 1000000) ++ (f.vinits ++ f.inits ++ f.finish).map (·.2)) ++
@@ -11350,6 +11626,17 @@ def _root_.Cxx.TExpr.numberExt (own : Bool) : Nat → Nat → TExpr → Nat × T
       let (n, inits) := numberInits go n inits
       (n, .newObj t c z inits f d)
     | .deleteObj t dt p d => one (fun p => .deleteObj t dt p d) p
+    | .newArray t c pl b m k z inits rz rest f d =>
+      let (n, pl) := match pl with
+        | some p => let (n, p) := go n p; (n, some p)
+        | none => (n, none)
+      let (n, b) := match b with
+        | some x => let (n, x) := go n x; (n, some x)
+        | none => (n, none)
+      let (n, inits) := numberInits go n inits
+      let (n, rest) := numberInits go n rest
+      (n, .newArray t c pl b m k z inits rz rest f d)
+    | .deleteArray t dt p d => one (fun p => .deleteArray t dt p d) p
     | .fromVoid t a => one (.fromVoid t) a
     | .memAccess c x y => two (.memAccess c) x y
     | .inThis p a => one (.inThis p) a
@@ -11697,7 +11984,17 @@ def finish (env : Env) (prog : Program) : Except Err Program := do
           | some bt => do
             let r ← elabExpr 1000 { env with access := [], subobject := none, line := 0 } (.throw (some (.valueInit false (.classT bt))))
             pure (some r.e)
-        let exprs := programExprs funs prog.globals ++ badCast.toList ++ badTypeid.toList
+        -- S64: [expr.new]/8: an array new-expression whose bound is not a core constant expression throws, for an invalid
+        -- value, an exception of a type that would match a handler of type std::bad_array_new_length: the implementation
+        -- throws a std::bad_array_new_length, value-initialized, of its <new> (component 12), decided as badCast is; without
+        -- <new> nothing is thrown and an invalid value stops (DESIGN.md component 12)
+        let badLength ← if !(programExprs funs prog.globals).any (TExpr.runtimeBounds 1000000) then pure none else
+          match env.stdImplClass "bad_array_new_length" with
+          | none => pure none
+          | some bl => do
+            let r ← elabExpr 1000 { env with access := [], subobject := none, line := 0 } (.throw (some (.valueInit false (.classT bl))))
+            pure (some r.e)
+        let exprs := programExprs funs prog.globals ++ badCast.toList ++ badTypeid.toList ++ badLength.toList
         let thrown := ((exprs.flatMap (TExpr.throws 1000000)).filterMap fun t => match t with
           | .classT k | .ptr _ (.classT k) => some k
           | _ => none).eraseDups
@@ -11746,7 +12043,7 @@ def finish (env : Env) (prog : Program) : Except Err Program := do
              { prog with funs := funs, layouts := env.layouts, dtors := dtors, functions := env.fns, main := main,
                          vars := env.vars, vtables := vtables, dynClasses := dynClasses, globals := globals,
                          nontrivialCtors := nontrivialCtors, excClasses := excClasses, nothrowFns := env.nothrowFns,
-                         badCast := badCast, badTypeid := badTypeid, typeInfos := typeInfos,
+                         badCast := badCast, badTypeid := badTypeid, badArrayNewLength := badLength, typeInfos := typeInfos,
                          constDestruction := env.constDestruction,
                          -- [expr.typeid]/1: a `type_info` object is an lvalue of type `const std::type_info`
                          constObjs := env.constObjs ++ typeInfos.zipIdx.map fun (_, i) => Obj.typeInfo i }

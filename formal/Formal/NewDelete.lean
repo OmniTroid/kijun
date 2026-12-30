@@ -5,7 +5,7 @@ import Cxx.Syntax.Parser
 properties:
 
 - `unary_delete`, `unary_global_delete`: the parser's delete branch of `unary` is taken at the keyword `delete`, after `::`
-  or not (`deleteExpr`); `deleteExpr_array`: `delete [ ]` stops (an array delete expression); S62's `unary_keyword_other`
+  or not (`deleteExpr`); `deleteExpr_array`: `delete [ ]` is an array delete expression (S64; it stopped in S63); S62's `unary_keyword_other`
   is restated in `Formal/PlacementNew.lean` for the keywords other than `delete`.
 - `allocParams_ne_placement`: the parameter-type-list `(std::size_t)` S63's new-expressions select is not the non-allocating
   form's, so S62's placement path is unchanged; `usualDealloc_params`: the deallocation function S63 records, if <new>
@@ -32,10 +32,11 @@ theorem unary_global_delete (st : Lookup.State) (fuel : Nat) (k k' : Nat) (o o' 
       deleteExpr st fuel true rest := by
   simp [unary]
 
+/-- Restated in S64: `delete [ ]` is the array delete expression (`Expr.deleteArr`), its operand the cast-expression after the
+brackets (before S64 a stop). -/
 theorem deleteExpr_array (st : Lookup.State) (fuel : Nat) (g : Bool) (k k' : Nat) (o o' : PP.Origin) (rest : List Token) :
     deleteExpr st (fuel + 1) g ({ tok := .punct "[", line := k, origin := o } :: { tok := .punct "]", line := k', origin := o' } :: rest) =
-      fail ({ tok := .punct "[", line := k, origin := o } :: { tok := .punct "]", line := k', origin := o' } :: rest)
-        "an array delete expression, 'delete [ ]' ([expr.delete]/1), is not in the reference yet" := by
+      (fun (e, ts) => (Expr.deleteArr g e st.len, ts)) <$> castExpr st fuel rest := by
   simp [deleteExpr, isPunct]
 
 end Parse

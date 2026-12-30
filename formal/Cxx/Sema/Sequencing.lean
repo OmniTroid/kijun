@@ -95,6 +95,11 @@ def expr (o : Seq) : Nat → TExpr → TExpr
     | .placementNew t c p z inits f d => .placementNew t c (go p) z (inits.map fun (q, x) => (q, go x)) f d
     | .newObj t c z inits f d => .newObj t c z (inits.map fun (q, x) => (q, go x)) f d
     | .deleteObj t dt p d => .deleteObj t dt (go p) d
+    -- S64: [expr.new]/8, /25: the bound (the allocation function's argument) and the placement argument are evaluated before
+    -- the allocation function is invoked, which is sequenced before the new-initializer's evaluations
+    | .newArray t c pl b m k z inits rz rest f d =>
+      .newArray t c (pl.map go) (b.map go) m k z (inits.map fun (q, x) => (q, go x)) rz (rest.map fun (q, x) => (q, go x)) f d
+    | .deleteArray t dt p d => .deleteArray t dt (go p) d
     | .fromVoid t a => .fromVoid t (go a)
     | .memAccess c x y => .memAccess c (go x) (go y)
     | .inThis p a => .inThis p (go a)
@@ -187,6 +192,8 @@ def program (p : Policy) (prog : Program) : Program :=
     badCast := prog.badCast.map (expr o 1000000)
     -- and the one a typeid of the null pointer value throws ([expr.typeid]/3)
     badTypeid := prog.badTypeid.map (expr o 1000000)
+    -- and the one an array new-expression throws for an invalid bound ([expr.new]/8, S64)
+    badArrayNewLength := prog.badArrayNewLength.map (expr o 1000000)
     -- [intro.execution]/16: a constant initializer is evaluated as a core constant expression
     globals := prog.globals.map fun g => { g with inits := inits (if g.constant then .written else o) g.inits } }
 

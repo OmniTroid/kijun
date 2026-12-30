@@ -259,6 +259,17 @@ inductive Expr where
   then searched for in the global scope only), the operand (a cast-expression), and the point where it appears, the length of
   the log there, from which the deallocation functions are searched for ([basic.lookup.general]/2, as `newE`'s). -/
   | deleteE : Bool → Expr → Nat → Expr
+  /-- S64: an array new-expression ([expr.new]/1, /11: "the noptr-new-declarator syntax is used or the new-type-id or
+  nofun-type-id denotes an array type"): whether `::` precedes `new`, the new-placement's expressions if any, whether the
+  elements are const, the element type `T` of the allocated type "array of N T" (the later bounds applied, each a
+  constant-expression, /6), the first bound (`none`: `[ ]`, an array of unknown bound, /7; the expression of the
+  noptr-new-declarator, or the literal of the parenthesized nofun-type-id's first bound), whether it is the bound of the
+  parenthesized nofun-type-id (a constant-expression of a type-id, [dcl.array]/1) rather than a noptr-new-declarator's
+  expression, the new-initializer as `newE`'s, and the point. -/
+  | newArr : Bool → Option (List Expr) → Bool → Ty → Option Expr → Bool → Option Init → Bool → Nat → Expr
+  /-- S64: an array delete expression ([expr.delete]/1: `delete [ ] cast-expression`): whether `::` precedes `delete`, the
+  operand, and the point, as `deleteE`'s. -/
+  | deleteArr : Bool → Expr → Nat → Expr
 
 /-- initializer-clause: an expression or a braced-init-list ([dcl.init.general]/1), or a
 designated-initializer-clause `.name brace-or-equal-initializer` inside a braced list. -/

@@ -291,3 +291,92 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
 - Clang and GCC agree with each other and with kijun.
 - **Status**: candidate Core issue (not checked). Probe: `tests/unclear/basic-compound-6-deallocated-compare.1.cpp`;
   `tests/run/constexpr-new-dangling-compare.cpp`, `new-delete-dangling-compare.cpp`.
+
+### [expr.eq]/4.1, [basic.stc.dynamic.allocation]/2: do the results of two `new int[0]` compare unequal?
+
+- **Wording**: [expr.new]/8: "When the value of the expression is zero, the allocation function is called to allocate an
+  array with no elements"; [basic.stc.dynamic.allocation]/2: the value an allocation function returns is "a non-null pointer
+  value p0 different from any previously returned value p1"; [expr.eq]/4.1: "If one pointer represents the address of a
+  complete object, and another pointer represents the address one past the last element of a different complete object,
+  the result of the comparison is unspecified." The result of `new int[0]` points past the end of an array object of no
+  elements, whose address it also is. Readings: (a) each such pointer represents both the address of its (empty) complete
+  object and the address one past its last element, so /4.1 makes `p != q` unspecified; (b) /4.1 needs a pointer to an
+  object, and the two addresses differ by [basic.stc.dynamic.allocation]/2 (no array allocation overhead is required to be
+  added), so they compare unequal.
+- **kijun**: (a), by the letter (MODEL.md 9.1's S64 [I] on arrays of no elements; `ptrCmp` in `formal/Cxx/Eval/Machine.lean`,
+  unchanged): probe 1 stops as `unspecified`, probe 2 is ill-formed ([expr.const.core]/2's bullet on unspecified
+  comparisons).
+- **Clang** (21.1.8, `-std=c++2c -pedantic-errors`): probe 1 accepted, exit 1 (unequal); probe 2 rejected ("static assertion
+  expression is not an integral constant expression", its note: "comparison against pointer ... that points past the end of
+  a complete object has unspecified value").
+- **GCC** (16.2.0, same flags): probe 1 accepted, exit 1; probe 2 rejected ("non-constant condition for static assertion",
+  for another reason: the result "refers to a result of 'operator new'").
+- Clang and GCC agree with each other; Clang's constant evaluator reads it as kijun does, and both binaries give unequal
+  addresses.
+- **Status**: candidate Core issue (not checked). Probes: `tests/unclear/expr-eq-4-zero-element-arrays.{1,2}.cpp`.
+
+### [expr.new]/7: what is the bound of `new T[]()`?
+
+- **Wording**: "If the nofun-type-id or new-type-id denotes an array type of unknown bound, the new-initializer shall not be
+  omitted; the allocated object is an array with n elements, where n is determined from the number of initial elements
+  supplied in the new-initializer ([dcl.init.aggr], [dcl.init.string])"; `()` is a new-initializer, and by
+  [dcl.init.general]/15.4 it value-initializes the object, which supplies no initial elements. Readings: (a) n is 0, an
+  array of no elements; (b) `()` supplies no initial elements to count ([dcl.init.aggr]/11 counts the clauses of a
+  brace-enclosed initializer-list), so n is not determined and the program is ill-formed.
+- **kijun**: not decided; it stops ("the bound of an array of unknown bound initialized by '()' ... is not in the reference
+  yet", `.newArr` in `formal/Cxx/Sema/Elab.lean`).
+- **Clang** (21.1.8, `-std=c++2c -pedantic-errors`): rejects both probes ("cannot determine allocated array size from
+  initializer").
+- **GCC** (16.2.0, same flags): accepts both: probe 1 exits 0; probe 2 prints `x` (no constructor or destructor runs: n is 0).
+- Clang and GCC disagree; kijun takes neither.
+- **Status**: candidate Core issue (not checked). Probes: `tests/unclear/expr-new-7-unknown-bound-parens.{1,2}.cpp`.
+
+### [expr.new]/8: is a floating-point bound that is negative after truncation to zero, or beyond std::size_t, invalid?
+
+- **Wording**: "If the expression in a noptr-new-declarator is present, it is implicitly converted to std::size_t. The value
+  of the expression is invalid if the expression is of non-class type and its value before converting to std::size_t is
+  less than zero; ... its value is such that the size of the allocated object would exceed the implementation-defined
+  limit"; [conv.fpint]/1: a floating-point value whose truncated value cannot be represented in the integer type makes the
+  conversion undefined. For `-0.5` the value before conversion is less than zero, so it is invalid, while its conversion
+  alone would give 0; for `1e30` the conversion is undefined, and the limit's "its value" may be the value before or after
+  the conversion. Readings for `1e30`: (a) the value before the conversion exceeds the limit, so the new-expression throws;
+  (b) the conversion comes first and is undefined.
+- **kijun**: not decided; a bound of a floating-point type stops ("an array new-expression whose bound is of a floating-point
+  type is not in the reference yet", `.newArr` in `formal/Cxx/Sema/Elab.lean`); integral and unscoped enumeration bounds
+  are implemented (MODEL.md 14, the destructor section's S64 [D]).
+- **Clang** (21.1.8, `-std=c++2c -pedantic-errors`): probe 1 (`-0.5`) accepted, exit 1: no exception, against /8's first
+  bullet; probe 2 (`1e30` at run time) accepted, exit 2: it throws std::bad_alloc; probe 3 (`new int[1e30]`, a constant
+  bound) accepted, the binary terminates with an uncaught std::bad_alloc (exit 134), though /8 makes an invalid constant
+  bound ill-formed.
+- **GCC** (16.2.0, same flags): rejects all three ("expression in new-declarator must have integral or enumeration type"),
+  a rule of earlier drafts (an integral or unscoped enumeration type), not this draft's "implicitly converted".
+- Clang and GCC disagree with each other and each with the draft on some probe.
+- **Status**: candidate Core issue for the out-of-range case (not checked). Probes:
+  `tests/unclear/expr-new-8-floating-bound.{1,2,3}.cpp`.
+
+### [expr.new]/8, [expr.const.core]/2: is an invalid bound met within a constant evaluation ill-formed, or a throw?
+
+- **Wording**: /8: "If the value of the expression is invalid after converting to std::size_t: if the expression is a
+  potentially evaluated core constant expression, the program is ill-formed; otherwise, ... the new-expression terminates
+  by throwing an exception of a type that would match a handler of type std::bad_array_new_length"; [expr.const.core]/2
+  excludes "a construction of an exception object, unless the exception object ... [is] destroyed within the evaluation of
+  E" and "a ... new-expression that would throw an exception where no definition of the exception type is reachable". In
+  `constexpr int f(int n) { ... new int[n] ... }` the expression `n` is not a core constant expression by itself (it reads
+  a parameter), but its value is known in the evaluation of `f(-1)`. Readings: (a) "the expression" is judged by itself:
+  the new-expression throws, and the evaluation of `f(-1)` is not constant by the exception bullets, unless a handler of
+  the evaluation destroys the exception object (probe 2 constant); (b) the expression is judged within the enclosing
+  evaluation, and the program is ill-formed.
+- **kijun**: (a) (MODEL.md 9.2's S64 [D]; `NotConstant.badArrayNewLength`, `.badArrayNewLengthUnreachable` in
+  `formal/Cxx/Sema/Elab.lean`, `.newArray` in `formal/Cxx/Eval/Machine.lean`): probe 1 is ill-formed, the static_assert's
+  condition not constant (no definition of std::bad_array_new_length reachable); probe 2, the invalid bound within a try
+  block of the evaluation, stops (slice 4 of the constant evaluation of calls); a bound that is itself a core constant
+  expression with an invalid value is ill-formed wherever it appears (`tests/run/ill-new-array-negative-constant*.cpp`).
+- **Clang** (21.1.8, `-std=c++2c -pedantic-errors`): probe 1 rejected ("static assertion expression is not an integral
+  constant expression", note "cannot allocate array; evaluated array bound -1 is negative"); probe 2 rejected (Clang 21 does
+  not evaluate try blocks' handlers in constant evaluation).
+- **GCC** (16.2.0, same flags): probe 1 rejected ("non-constant condition for static assertion": "'void
+  __cxa_throw_bad_array_new_length()' called without 'std::bad_array_new_length' being defined"); probe 2 accepted, exit 0:
+  reading (a).
+- Clang and GCC agree on probe 1, with each other and with kijun; GCC's probe 2 follows reading (a).
+- **Status**: not a Core issue as far as checked (reading (a) is the letter); recorded for the probes. Probes:
+  `tests/unclear/expr-new-8-constant-evaluation.{1,2}.cpp`.

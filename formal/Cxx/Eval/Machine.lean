@@ -84,6 +84,12 @@ structure Alloc where
   exit, full-expressions and termination do not know the allocation), and its storage ends when a delete-expression
   deallocates it (`live` false, [basic.stc.dynamic.deallocation]/5), an allocation never reused (MODEL.md 9.1's S63 [D]). -/
   dynamic : Bool := false
+  /-- S64: the allocation is the storage an array new-expression that is not an array placement new-expression obtained from
+  `operator new[](std::size_t)` ([new.delete.array]/1, performed by the machine): its object is the array object of type
+  "array of N T", N the bound's value at run time (`ty`, 0 for an array of no elements: no type of the language, an object
+  only an array new-expression creates, [dcl.array]/1, [expr.new]/8; MODEL.md 9.1), which an array delete expression
+  deletes and a single-object delete expression does not ([expr.delete]/2). -/
+  arrayNew : Bool := false
 
 /-- An exception in flight ([except.throw]): where the search for a handler ended, at the throw
 (`raise`), and how far the stack is unwound on the way there ([except.ctor]). `guard` is the guard that
@@ -454,6 +460,23 @@ def setConst (a : Nat) : M Unit := do
 /-- `setConst` for the object `o` if semantic analysis recorded it as a const object (`Program.constObjs`). -/
 def markConst (prog : Program) (o : Obj) (a : Nat) : M Unit :=
   if prog.constObjs.contains o then setConst a else pure ()
+
+/-- S64: the machine's capacity for an array new-expression's array object, in scalars (cells): a larger one is a limit of
+the executor, never attempted (DESIGN.md component 1), though its size is within the implementation-defined maximum of
+[implimits]. -/
+def newArrayCellLimit : Nat := 1048576
+
+/-- S64: the implementation-defined maximum size of an allocated object ([expr.new]/8, [implimits]; DESIGN.md component 1): the
+largest `std::ptrdiff_t` (LP64), so that every difference of pointers into one array object is representable
+([expr.add]/5). -/
+def maxObjectSize : Nat := 9223372036854775807
+
+/-- S64: whether the value `x` of an array new-expression's bound evaluated at run time, before its conversion to
+std::size_t, is valid for elements of `size` bytes and a new-initializer providing for `k` elements ([expr.new]/8): not less
+than zero, the size of the allocated object not over the implementation-defined maximum (`maxObjectSize`), no more
+initializers than elements. -/
+def newArrayValid (x : Int) (size k : Nat) : Bool :=
+  !(x < 0 || x.toNat * size > maxObjectSize || k > x.toNat)
 
 /-- [basic.life]/7, [basic.compound]/6: access outside the lifetime is undefined. -/
 def liveAlloc (i : Nat) : M Alloc := do
@@ -2731,6 +2754,135 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
       if cq then setConst a
       -- /11: a pointer to the object created
       pure (.ptr (← addrOf loc))
+    -- S64: an array new-expression that is not an array placement new-expression, whose allocation function is operator
+    -- new[](std::size_t) ([expr.new]/11, /20)
+    | .newArray et cq _ bnd m k zero inits rz rest _ _ => do
+      let L := (← get).layouts
+      -- /8: the bound's value, the allocation function's argument, evaluated before its invocation ([expr.call]/8); invalid
+      -- when less than zero before its conversion to std::size_t, when the size of the allocated object would exceed the
+      -- implementation-defined maximum ([implimits]; `maxObjectSize`) or when the new-initializer provides initializers
+      -- for more elements: no allocation function is called, and the new-expression throws an exception of a type that
+      -- would match a handler of type std::bad_array_new_length (`Program.badArrayNewLength`; the allocation function
+      -- not non-throwing)
+      let n ← match bnd with
+        | none => pure m
+        | some b => do
+          let x ← match ← evalR fuel c b with
+            | .int x => pure x
+            | _ => stop (.internal "the bound of an array new-expression")
+          if !newArrayValid x (L.sizeAlign (← get).target et).1 k then
+            -- in the constant mode, [expr.const.core]/2: where no definition of std::bad_array_new_length is reachable, "a
+            -- ... new-expression that would throw an exception where no definition of the exception type is reachable";
+            -- otherwise "a construction of an exception object, unless [it is] destroyed within the evaluation", which a
+            -- handler of the evaluation could do (MODEL.md 9.2): within a try block of the evaluation not in the reference
+            -- yet, as a throw-expression there (`constThrow`)
+            if let some cm := (← get).cmode then
+              if !cm.consts.badArrayNewLength then notConst .badArrayNewLengthUnreachable
+              if (← get).guards.any (fun g => match g with | .tryB .. => true | _ => false) then
+                notConst (.notYet "an array new-expression whose bound is invalid within a try block of the evaluation (slice 4 of the constant evaluation of calls, CLAUDE.md \"Next\")")
+              notConst .badArrayNewLength
+            match c.prog.badArrayNewLength with
+            | some t => do
+              let _ ← evalR fuel c t
+              stop (.internal "a throw-expression that completed")
+            | none => stop (.notYet "the std::bad_array_new_length an array new-expression throws for an invalid bound without the implementation's <new> is not in the reference yet")
+          pure x.toNat
+      let per := L.cellCount et
+      if n * per > newArrayCellLimit then
+        stop (.limit s!"an array new-expression's array object of {n} elements, {n * per} scalars, exceeds the machine's capacity of {newArrayCellLimit} (DESIGN.md component 1)")
+      -- [new.delete.array]/1 to /3 as [new.delete.single]'s (S63), performed by the machine: storage of a new allocation,
+      -- never reused, for the array object "array of n T" ([expr.new]/11), without array allocation overhead (/21's x, not
+      -- observable in the subset: DESIGN.md component 1); its bytes indeterminate until the initialization writes them
+      let ty := Ty.array cq et n
+      let a ← allocRaw ty (noCells L ty)
+      let al ← getAlloc a
+      modify fun s => { s with allocs := s.allocs.set! a { al with dynamic := true, arrayNew := true, indet := List.range (n * per) } }
+      let loc : Loc := { alloc := a, path := [] }
+      let before ← get
+      -- the cells of the elements from `i` to `j`, zero-initialized ([dcl.init.general]/5)
+      let zeroElems (i j : Nat) : M Unit := do
+        let a' ← getAlloc a
+        let z := (zeroList L 1000 (.array cq et (j - i)))
+        let ind := a'.indet.filter fun x => !(i * per ≤ x && x < j * per)
+        modify fun s => { s with allocs := s.allocs.set! a { a' with cells := place a'.cells (i * per) (.obj z), indet := ind } }
+      -- /24: the initialization; the elements the new-initializer provides for first, then each other one as /9's hypothetical
+      -- element, each known to be initialized once complete, the completed ones destroyed in the reverse order of their
+      -- construction if it ends by an exception ([except.ctor]/3)
+      let r ← attempt (initKnown fuel c (do
+        if zero then zeroElems 0 k
+        (fullItems 1000000 inits).forM fun item => do
+          initList fuel c loc item
+          modify fun s => { s with reads := before.reads, writes := before.writes }
+        -- the later elements, whose construction by constructors has not begun until theirs ([class.cdtor]/1, MODEL.md 9.1)
+        let ru := Elab.declUnconstructed rest
+        if !ru.isEmpty then
+          for j in List.range' k (n - k) do
+            ru.forM fun q => do setStateAt (← subLoc { alloc := a, path := [j] } q) .unconstructed
+        for j in List.range' k (n - k) do
+          if rz then zeroElems j (j + 1)
+          (fullItems 1000000 rest).forM fun item => do
+            initList fuel c { alloc := a, path := [j] } item
+            modify fun s => { s with reads := before.reads, writes := before.writes }))
+      match r with
+      | .ok _ => pure ()
+      | .error x => do
+        -- /27: the deallocation function /29 selects called, which deallocates the storage, then the exception goes on
+        if unwinds c.depth x then kill [a]
+        throw x
+      modify fun s => { s with reads := before.reads,
+                               writes := (List.range (n * per)).map (fun j => (a, location L ty j)) ++ before.writes }
+      -- /1's note: an array of const elements a const object from the end of its initialization ([dcl.type.cv]/4)
+      if cq then setConst a
+      -- /11: a pointer to the initial element, or for no element past the end of the array object ([basic.compound]/3)
+      pure (.ptr (.elem a [] 0 n))
+    -- S64: an array delete expression ([expr.delete])
+    | .deleteArray sty _ op _ => do
+      let p ← asPtr (← evalR fuel c op)
+      let cm ← inConst
+      -- /5, /6: for the null pointer value no destructor and, by the policy, no deallocation function; in the constant mode
+      -- [expr.const.core]/2's bullet (S63's [I], MODEL.md 9.2)
+      if p == .null then
+        if cm then notConst .deleteStorage
+        return .void
+      -- /2: "a pointer value that resulted from a previous array new-expression whose allocation function was not a
+      -- non-allocating form. If not, the behavior is undefined"; in the constant mode an operand pointing into storage no
+      -- new-expression of the evaluation allocated is [expr.const.core]/2's bullet first
+      let mismatch {α : Type} : M α :=
+        ub "[expr.delete]/2" "an array delete expression whose operand is neither the null pointer value nor the pointer value a previous array new-expression whose allocation function was not a non-allocating form resulted in"
+      let a := (allocOf p).getD 0
+      let al ← getAlloc a
+      if !al.dynamic then
+        if cm then notConst .deleteStorage
+        mismatch
+      -- [new.delete.array]/9: the deallocation function's precondition, as [new.delete.single]/10's
+      if !al.live then
+        ub "[new.delete.array]/9, [structure.specifications]/3.4" "a delete-expression whose operand points into storage a delete-expression already deallocated"
+      if !al.arrayNew then mismatch
+      let L := (← get).layouts
+      match al.ty, p with
+      | .array _ dt n, .elem _ [] 0 m =>
+        if m != n then mismatch
+        -- /3: "In an array delete expression, if the dynamic type of the object to be deleted is not similar to its static
+        -- type, the behavior is undefined": the elements' types
+        if unqual dt != unqual sty then
+          ub "[expr.delete]/3" "an array delete expression whose static type of the elements is not similar to their dynamic type"
+        -- /5: the destructor of each element, "in order of decreasing address (that is, in reverse order of the completion
+        -- of their constructor)", with S61's checks ([class.dtor]/18)
+        if needsDtor c.prog dt then destroyObj fuel c { alloc := a, path := [] } al.ty
+        else checkDestroyEnded c.prog { alloc := a, path := [] }
+      | .array _ dt _, .whole _ (0 :: q) false =>
+        -- a pointer to a base class subobject of the first element: the static type a base class of the elements' (/3)
+        let rec baseChain : List Nat → List Nat → Bool
+          | _, [] => true
+          | pre, k :: rest => baseStep L dt pre k && baseChain (pre ++ [k]) rest
+        if !q.isEmpty && baseChain [] (L.canon dt q) then
+          ub "[expr.delete]/3" "an array delete expression whose static type of the elements is not similar to their dynamic type"
+        mismatch
+      | _, _ => mismatch
+      -- /6, /7: operator delete[] called with the value operator new[] returned ([expr.delete]/10), [new.delete.array]/11, /13:
+      -- the storage's duration ends ([basic.stc.dynamic.deallocation]/5), and with it the lifetimes of the elements
+      kill [a]
+      pure .void
     -- S63: a single-object delete expression ([expr.delete])
     | .deleteObj sty dt op _ => do
       let p ← asPtr (← evalR fuel c op)
@@ -2756,6 +2908,9 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
       -- new(std::size_t) "which has not been invalidated by an intervening call to operator delete" ([structure.specifications]/3.4)
       if !al.live then
         ub "[new.delete.single]/10, [structure.specifications]/3.4" "a delete-expression whose operand points into storage a delete-expression already deallocated"
+      -- S64: the array object or an element of one an array new-expression created
+      if al.arrayNew then
+        ub "[expr.delete]/2" "a single-object delete expression whose operand is a pointer value that resulted from an array new-expression, not from a non-array new-expression"
       let L := (← get).layouts
       let path ← match p with
         | .whole _ q false => pure (L.canon al.ty q)

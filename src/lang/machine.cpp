@@ -92,6 +92,9 @@ struct Alloc {
   // machine: its object has dynamic storage duration, is never destroyed implicitly, and its storage ends when a
   // delete-expression deallocates it (`live` false); never reused.
   bool dynamic = false;
+  // S64 (Alloc.arrayNew): the storage an array new-expression that is not an array placement new-expression obtained from
+  // operator new[](std::size_t): its object is the array object, which an array delete expression deletes.
+  bool arrayNew = false;
 };
 // A subobject's construction state, by its canonical path (in Machine::statePaths), and the next
 // entry of its allocation.
@@ -126,6 +129,7 @@ struct ProgQuery : ConstQuery {
     return true;
   }
   bool badCastDefined() const override { return p.endBadCast; }
+  bool badArrayNewLengthDefined() const override { return p.endBadArrayNewLength; }
   bool outside(const Obj& o, TypeId& ty, bool& usable, Vec<Scalar>& vals, Vec<u32>& paths, bool& ok,
                const char*& why) const override {
     for (u32 i = 0; i < p.endObjs.n; i++) {
@@ -3533,6 +3537,150 @@ struct Machine {
         out = ptrVal(addrOf(l));
         return true;
       }
+      // S64: an array new-expression that is not an array placement new-expression (Machine.lean's `.newArray`)
+      case TK::NewArray: {
+        const NewArr na = prog.newArrs[static_cast<u32>(x.value)];
+        u64 n = na.n;
+        if (x.b != NONE) {
+          // /8: the bound's value, evaluated first; invalid: less than zero, over the maximum size of an allocated object,
+          // fewer elements than the new-initializer provides for
+          u64 v;
+          if (!evalInt(x.b, old, rhs, v)) return false;
+          bool neg = na.boundSigned && (v >> 63) != 0;
+          unsigned __int128 size = static_cast<unsigned __int128>(v) * sizeOf(na.elem);
+          if (neg || size > static_cast<unsigned __int128>(9223372036854775807ull) || na.k > v) {
+            if (cq) {
+              if (!cq->badArrayNewLengthDefined()) return notConst(NotConst::BadArrayNewLengthUnreachable);
+              for (u32 i = 0; i < guards.n; i++)
+                if (guards[i].kind == GK::Try)
+                  return notConst(NotConst::NotYet, "an array new-expression whose bound is invalid within a try block of the evaluation (slice 4 of the constant evaluation of calls, CLAUDE.md \"Next\")");
+              return notConst(NotConst::BadArrayNewLength);
+            }
+            if (prog.badArrayNewLength == NONE)
+              return stop("not in the reference yet", "the std::bad_array_new_length an array new-expression throws for an invalid bound without the implementation's <new> is not in the reference yet");
+            Val tv;
+            if (!evalR(prog.badArrayNewLength, old, rhs, tv)) return false;
+            return internal("a throw-expression that completed");
+          }
+          n = v;
+        }
+        u64 per = L.cellCount(types, na.elem);
+        if (static_cast<unsigned __int128>(n) * per > 1048576) {
+          char m[300];
+          snprintf(m, sizeof m, "an array new-expression's array object of %llu elements, %llu scalars, exceeds the machine's capacity of 1048576 (DESIGN.md component 1)",
+                   static_cast<unsigned long long>(n), static_cast<unsigned long long>(n * per));
+          return stop("limit", m);
+        }
+        TypeId ty = types.array(na.cq, na.elem, static_cast<u32>(n));
+        u32 a = allocRaw(ty, false);
+        allocs[a].dynamic = true;
+        allocs[a].arrayNew = true;
+        u32 cn = allocs[a].cellN;
+        for (u32 k = 0; k < cn; k++) cells[allocs[a].cellFrom + k].indet = true;
+        u32 k0 = static_cast<u32>(na.k);
+        Loc l{a, {}, 0};
+        u32 rn = reads.n, wn = writes.n;
+        // the cells of the elements from `i` to `j` zero-initialized ([dcl.init.general]/5)
+        auto zeroElems = [&](u32 i, u32 j) {
+          Vec<Cell> z;
+          zeroCells(types.array(na.cq, na.elem, j - i), z);
+          for (u32 q = 0; q < z.n; q++) cells[allocs[a].cellFrom + i * per + q] = z[q];
+          free(z.p);
+        };
+        u32 restFrom = static_cast<u32>(x.value2 >> 32), restN = static_cast<u32>(x.value2);
+        bool good = initKnown([&] {
+          if (na.zero) zeroElems(0, k0);
+          for (u32 i = 0; i < x.argsN;) {
+            u32 len = itemLen(x.argsFrom, x.argsN, i);
+            if (!initItems(l, x.argsFrom + i, len, false, false)) return false;
+            reads.n = rn;
+            writes.n = wn;
+            i += len;
+          }
+          // the later elements, whose construction by constructors has not begun until theirs (MODEL.md 9.1)
+          for (u32 j = k0; j < n && na.restState != NONE; j++) {
+            Loc el{a, {j}, 1};
+            if (!initItems(el, na.restState, 1, false, false)) return false;
+          }
+          for (u32 j = k0; j < n; j++) {
+            if (na.restZero) zeroElems(j, j + 1);
+            Loc el{a, {j}, 1};
+            for (u32 i = 0; i < restN;) {
+              u32 len = itemLen(restFrom, restN, i);
+              if (!initItems(el, restFrom + i, len, false, false)) return false;
+              reads.n = rn;
+              writes.n = wn;
+              i += len;
+            }
+          }
+          return true;
+        });
+        if (!good) {
+          // /27: the deallocation function called, the storage deallocated, then the exception goes on
+          if (unwinds(callDepth)) allocs[a].live = false;
+          return false;
+        }
+        reads.n = rn;
+        writes.n = wn;
+        for (u32 q = 0; q < cn; q++) writes.push(key(a, q));
+        if (na.cq) allocs[a].isConst = true;
+        // /11: a pointer to the initial element, or past the end of an array of no elements
+        Ptr p;
+        p.kind = PK::Elem;
+        p.alloc = a;
+        p.pathN = 0;
+        p.idx = 0;
+        p.bound = static_cast<u32>(n);
+        out = ptrVal(p);
+        return true;
+      }
+      // S64: an array delete expression ([expr.delete]; Machine.lean's `.deleteArray`)
+      case TK::DeleteArray: {
+        Ptr p;
+        if (!evalPtr(x.a, old, rhs, p)) return false;
+        if (p.kind == PK::Null) {
+          if (cq) return notConst(NotConst::DeleteStorage);
+          out = Val();
+          return true;
+        }
+        auto mismatch = [&] {
+          return ub("[expr.delete]/2", "an array delete expression whose operand is neither the null pointer value nor the pointer value a previous array new-expression whose allocation function was not a non-allocating form resulted in");
+        };
+        if (p.alloc >= allocs.n) return internal("bad allocation");
+        if (!allocs[p.alloc].dynamic) {
+          if (cq) return notConst(NotConst::DeleteStorage);
+          return mismatch();
+        }
+        if (!allocs[p.alloc].live)
+          return ub("[new.delete.array]/9, [structure.specifications]/3.4", "a delete-expression whose operand points into storage a delete-expression already deallocated");
+        if (!allocs[p.alloc].arrayNew) return mismatch();
+        TypeId aty = allocs[p.alloc].ty;
+        TypeId dt = types[aty].inner;
+        if (p.kind == PK::Elem && p.pathN == 0) {
+          if (p.idx != 0 || p.bound != types[aty].bound) return mismatch();
+          // /3: the elements' dynamic type similar to the static type
+          if (unqual(dt) != unqual(static_cast<TypeId>(x.value)))
+            return ub("[expr.delete]/3", "an array delete expression whose static type of the elements is not similar to their dynamic type");
+          Loc l{p.alloc, {}, 0};
+          if (needsDtor(dt)) {
+            if (!destroyObj(l, aty)) return false;
+          } else if (!checkDestroyEnded(l))
+            return false;
+        } else if (p.kind == PK::Whole && !p.past && p.pathN >= 2 && p.path[0] == 0) {
+          // a pointer to a base class subobject of the first element (/3)
+          Loc l{p.alloc, {}, p.pathN};
+          for (u32 i = 0; i < p.pathN; i++) l.path[i] = p.path[i];
+          bool bases = true;
+          for (u32 i = 1; i < l.pathN && bases; i++) bases = baseStep(l, i);
+          if (bases) return ub("[expr.delete]/3", "an array delete expression whose static type of the elements is not similar to their dynamic type");
+          return mismatch();
+        } else
+          return mismatch();
+        // /6, /7, [new.delete.array]/11, /13: the storage deallocated, its duration ended
+        allocs[p.alloc].live = false;
+        out = Val();
+        return true;
+      }
       // S63: a single-object delete expression ([expr.delete]; Machine.lean's `.deleteObj`)
       case TK::DeleteObj: {
         Ptr p;
@@ -3553,6 +3701,9 @@ struct Machine {
         }
         if (!allocs[p.alloc].live)
           return ub("[new.delete.single]/10, [structure.specifications]/3.4", "a delete-expression whose operand points into storage a delete-expression already deallocated");
+        // S64: the array object or an element of one an array new-expression created
+        if (allocs[p.alloc].arrayNew)
+          return ub("[expr.delete]/2", "a single-object delete expression whose operand is a pointer value that resulted from an array new-expression, not from a non-array new-expression");
         if (p.kind != PK::Whole || p.past) return mismatch();
         Loc l{p.alloc, {}, p.pathN};
         for (u32 i = 0; i < p.pathN; i++) l.path[i] = p.path[i];

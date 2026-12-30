@@ -91,7 +91,7 @@ enum class EKind : u8 {
                 // new-initializer in `b`, a list in `inits` (NONE if omitted), parenthesized if `newParen`; the point `newPoint`
   ,
   DeleteE       // S63: a single-object delete expression (Expr.deleteE in Ast.lean): `::` before `delete` in `boolean`, the
-                // operand `a`, the point `newPoint`
+                // operand `a`, the point `newPoint`; S64: an array delete expression with `newArr` (Expr.deleteArr)
 };
 
 struct Expr {
@@ -109,6 +109,10 @@ struct Expr {
   TypeId dtorF = 0;        // DtorName (S61)
   bool hasQ = false, hasF = false, dtorMq = false;
   bool newPlace = false, newParen = false;   // NewE (S62)
+  // S64: an array new-expression (Expr.newArr in Ast.lean), its element type `ty` and its first bound's expression in `c`
+  // (NONE for an array of unknown bound), the bound of the parenthesized nofun-type-id if `newTypeIdForm`; with DeleteE, an
+  // array delete expression (Expr.deleteArr)
+  bool newArr = false, newTypeIdForm = false;
   u32 newPoint = 0;
 };
 // What the parser's name lookup answered for a name ([basic.lookup], classify; MODEL.md 14): the
@@ -813,7 +817,30 @@ enum class TK : u8 {
   // class type (`flag`) its class `cls` and destructor `fn`, a virtual call (`vcall` 1, `vcls` the class) for a virtual
   // destructor; the operand `a`, a prvalue of pointer to object type; the deallocation function's FunId in `value2` (NONE:
   // its implicit declaration). A prvalue of type void.
-  DeleteObj
+  DeleteObj,
+  // S64 (TExpr.newArray): an array new-expression: the placement argument `a` (NONE: not an array placement new-expression),
+  // the bound's expression `b` evaluated at run time (NONE: a constant bound), the rest in `prog.newArrs[value]` (NewArr), its
+  // initializations of the first elements in `inits` (`argsFrom`, `argsN`) and of each later element in `inits` from
+  // `value2 >> 32`, `u32(value2)` of them, the allocation function `fn` (NONE: its implicit declaration). A prvalue of type
+  // pointer to the element type.
+  NewArray,
+  // S64 (TExpr.deleteArray): an array delete expression: the static type `value` of the elements, cv-unqualified; for elements
+  // of a class type, or arrays of one (`flag`), the class `cls` and its destructor `fn`; the operand `a`; the deallocation
+  // function's FunId in `value2` (NONE: its implicit declaration). A prvalue of type void.
+  DeleteArray
+};
+// S64: what TExpr.newArray records besides its operands and lists: the element type, whether the elements are const, the
+// constant bound (or the number of elements the new-initializer provides for), whether those are zero-initialized first and
+// whether each later element is, and the deallocation function of the exception path (NONE: its implicit declaration).
+struct NewArr {
+  TypeId elem;
+  bool cq, zero, restZero;
+  bool boundSigned;   // the bound's type is a signed integer type (its value's bits sign-extended)
+  u64 n;              // the constant bound (0 with a run-time bound)
+  u64 k;              // the number of elements the new-initializer provides initializers for
+  u32 dealloc;
+  u32 restState;      // the index in `inits` of the step that records an element's subobjects constructors initialize
+                      // unconstructed (declUnconstructed of the later elements' initializations, relative to one), or NONE
 };
 // The construction state of a class object (CState in Elab.lean, MODEL.md 9.1), Ramananandro's chain.
 enum class CState : u8 { Unconstructed, Started, BasesConstructed, Constructed, StartedDestructing, DestructingBases, Destructed };
@@ -1193,7 +1220,8 @@ struct ExcBase;
 // Limit, Operation and NotYet are met by the machine's constant mode (S52), the last three with a message.
 enum class NotConst : u8 { Call, Read, Exception, Modification, Undefined, Automatic, Inactive, Unspecified, UnknownRef, ReadTemp, Upcast, Downcast, TempResult, TempPtr,
                            DynUnknown, DynUnknownVia, VirtualUnknown, Destruction, PlacementNew, NewStorage, DeleteStorage, DynamicResult, BadCast, BadCastUnreachable, BadTypeid, UndefinedConstexpr, ConstexprCall,
-                           StaticVar, Limit, Operation, NotYet, Unknown, NonUnique, LocalResult, ErroneousResult };
+                           StaticVar, Limit, Operation, NotYet, Unknown, NonUnique, LocalResult, ErroneousResult,
+                           BadArrayNewLength, BadArrayNewLengthUnreachable };
 
 // couldOverlap in Elab.lean (S53; S54: shared by semantic analysis's cmpPtr and the machine's nonUnique): whether one
 // string literal object could hold the code units `xs` (`xn` of them) and `ys` with the element `i` of the first and
@@ -1280,6 +1308,12 @@ struct Program {
   // The exception a typeid of a possibly-parenthesized `*e` throws when `e` is the null pointer value
   // ([expr.typeid]/3): `throw std::bad_typeid()`, decided as badCast is (Program.badTypeid); NONE otherwise.
   u32 badTypeid = 0xffffffffu;
+  // S64: the exception an array new-expression throws for an invalid bound at run time ([expr.new]/8): `throw
+  // std::bad_array_new_length()` of the implementation's <new> if it defines the class (Program.badArrayNewLength); NONE
+  // otherwise (an invalid bound then stops).
+  u32 badArrayNewLength = 0xffffffffu;
+  // S64: the records of the TK::NewArray nodes.
+  Vec<NewArr> newArrs;
   // The types of the type_info objects ([expr.typeid]/1; Program.typeInfos): entry `k` is the global
   // Obj::ofTypeInfo(k), its name the Itanium mangled name in its initialization.
   Vec<TypeId> typeInfos;
@@ -1311,6 +1345,7 @@ struct Program {
   lookup::FunId endTypeInfoEq{};
   lookup::ClassId endTypeInfoCls{};
   bool endBadCast = false;
+  bool endBadArrayNewLength = false;   // S64: Consts.badArrayNewLength at the end of translation
   // Consts.userDtors at the end: the classes whose destruction invokes a function that is not constexpr, which have no
   // constant destruction (destroysUser in Machine.lean).
   Vec<lookup::ClassId> endUserDtors;
@@ -1364,6 +1399,8 @@ struct ConstQuery {
   virtual lookup::FunId typeInfoEq() const = 0;
   virtual bool typeInfoClass(lookup::ClassId& out) const = 0;
   virtual bool badCastDefined() const = 0;
+  // S64: Consts.badArrayNewLength: whether the implementation's std::bad_array_new_length is defined at the point.
+  virtual bool badArrayNewLengthDefined() const = 0;
   virtual bool outside(const Obj& o, TypeId& ty, bool& usable, Vec<Scalar>& vals, Vec<u32>& paths, bool& ok,
                        const char*& why) const = 0;
 };
@@ -1404,6 +1441,8 @@ inline const char* notConstMessage(NotConst r) {
     case NotConst::DynUnknownVia: return "a dynamic_cast or typeid it evaluates depends on the dynamic type of an object that is not usable in constant expressions, which the subset reads as constexpr-unknown ([expr.const.core]/2, /9; MODEL.md 9.2 [I])";
     case NotConst::BadCast: return "a dynamic_cast to a reference type it evaluates fails and throws an exception of a type that would match a handler of type std::bad_cast, constructing an exception object its evaluation does not destroy ([expr.const.core]/2, [expr.dynamic.cast]/10)";
     case NotConst::BadCastUnreachable: return "a dynamic_cast to a reference type it evaluates fails and would throw an exception of type std::bad_cast, where no definition of the exception type is reachable ([expr.const.core]/2, [expr.dynamic.cast]/10)";
+    case NotConst::BadArrayNewLength: return "it evaluates an array new-expression whose bound's value is invalid, which throws an exception of a type that would match a handler of type std::bad_array_new_length, constructing an exception object its evaluation does not destroy ([expr.const.core]/2, [expr.new]/8)";
+    case NotConst::BadArrayNewLengthUnreachable: return "it evaluates an array new-expression whose bound's value is invalid, which would throw an exception of a type that would match a handler of type std::bad_array_new_length, where no definition of the exception type is reachable ([expr.const.core]/2, [expr.new]/8)";
     case NotConst::BadTypeid: return "a typeid it evaluates applies to the null pointer value as the operand of '*' and throws an exception of a type that would match a handler of type std::bad_typeid, constructing an exception object its evaluation does not destroy ([expr.const.core]/2, [expr.typeid]/3)";
     case NotConst::UndefinedConstexpr: return "it invokes a constexpr function no definition of which precedes the point where it is evaluated, an undefined constexpr function ([expr.const.core]/2; MODEL.md 9.2 [I])";
     case NotConst::ConstexprCall: return "it invokes a constexpr function, and the constant evaluation of a call of a constexpr function is not in the reference yet (MODEL.md 9.2)";
