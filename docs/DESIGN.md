@@ -505,6 +505,10 @@ char`, as on x86-64 Linux and on arm64 Darwin), by [basic.fundamental]/3's repre
 non-allocating call in an array of unsigned char uses S69's entry for its start's alignment. Object representations of other types,
 which would need the byte order and the representations of `bool`, floating-point and pointer types, stay unmodelled (stops).
 
+**(S72) No new entry**: `char`'s underlying type (`charSigned`) now also decides whether `char` is an unsigned ordinary character
+type, whose indeterminate and erroneous values [basic.indet]/2 lets be carried (MODEL.md 9.1's S72 [I]); with the policy's signed
+`char` it is not, on both targets.
+
 **[D] (S65) Policy entries of the nothrow and alignment forms**, none with a command-line option:
 - *Valid alignment values* ([new.delete.general]/1, [basic.align]/4: those of the fundamental types and an
   implementation-defined set): every power of two that `std::size_t` represents (`validAlignment`; C++
@@ -945,6 +949,10 @@ constant-evaluated, constant and not.
   storage's start (`Alloc.arith`) is revised in place to the maximal array of a later type whose object pointer-interconvertible with
   the first element takes its value; a delete-expression of a placement new-expression's first element deletes it whatever member of
   `K` holds (MODEL.md 9.1's S71 [D], 9.4's S71 [I]).
+- **[D]** (S72) An indeterminate or erroneous value of an unsigned ordinary character type is a value of its own (`Val.unset`), produced
+  only where semantic analysis marks a read or call as one of [basic.indet]/2's defined uses (`TExpr.ucharValue`), stored as a cell
+  without a value with or without the indeterminate mark, and undefined or erroneous at any other consumer; the constant mode the same,
+  a result holding one no constant expression (MODEL.md 9.1's and 9.2's S72 [D]).
 - Angelic rules (implicit object creation, integer-to-pointer) use
   candidate-set narrowing.
 - Evaluation contexts form a stack ([expr.const.reflect]/5). Effects on the
@@ -1439,7 +1447,8 @@ Where the work actually stands, and what was deliberately done out of order:
   providing storage (S70; object representations still deferred with step 4), and implicit object creation's choice with
   subobjects whose lifetimes it does not start, arrays of classes that are not implicit-lifetime classes, a placed class object as
   an array's first element, the choice revised where only the storage's start used it, and delete-expressions of a placement
-  new-expression's first element (S71), and so is
+  new-expression's first element (S71), and indeterminate and erroneous values of unsigned char through [basic.indet]/2's defined
+  uses, at run time and in the constant mode, with the memberwise copies of class objects holding them (S72), and so is
   overloading of functions, member functions,
   constructors and assignment operators (S3, S4); templates are not.
 - Step 1 is built for what the subset uses (S6):

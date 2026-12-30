@@ -161,7 +161,8 @@ DESIGN.md, build order).
   (S67, below); and implicit object creation in that storage, chosen at the first operation that depends on it (S68, below); and
   objects of another type and at offsets in an object's storage, created by placement new-expressions in regions of it (S69, below);
   and [basic.lval]/11 for every scalar access, with [expr.add]/6, and implicit object creation by explicit calls of the
-  non-allocating forms (S70, below); and implicit object creation's choice beyond the first maximal array (S71, below).
+  non-allocating forms (S70, below); and implicit object creation's choice beyond the first maximal array (S71, below); and indeterminate and erroneous values of
+  unsigned char through [basic.indet]/2's defined uses (S72, below).
   `tests/run/run.py` checks each
   program's result against its expectation and against binaries built by the
   compilers.
@@ -2093,10 +2094,33 @@ DESIGN.md, build order).
   docs/UNCLEAR.md: new, [intro.object]/13 with [basic.life]/3, [intro.object]/14 with [expr.static.cast]/12; updated, [expr.delete]/2
   (probes 8, 9) and [basic.life]/2's partly reused subobject (probes 4 to 7, the CWG list checked: no issue, CWG1530, 2721, 2960
   related; a proposed resolution for each reading; still not decided).
-- Next: what of S68's stops remains (`later-implicit-object-revision-after-arithmetic.cpp`: a revision after arithmetic or of a class
-  chosen first, which needs element pointers rewritten; `later-implicit-object-decay.cpp`: an array-to-pointer conversion, whose node
-  would need its array type; `later-indeterminate-unsigned-char-initialization.cpp`: indeterminate `unsigned char` values carried
-  through [basic.indet]/2's uses; another type after a class placed at the start, `classAround`'s storage reused); then S69's
+- Indeterminate and erroneous values of unsigned char through [basic.indet]/2's defined uses (S72, MODEL.md 9.1, 9.2 and 14, DESIGN.md
+  component 7 and step 5). Commit 1 ([expr.cond]/7.1, a bug since conditionals entered the subset): a prvalue conditional whose
+  operands have the same arithmetic type is of that type (both tools promoted `b ? c : (unsigned char)2` to `int`;
+  `cond-same-type-promotable.cpp`). Commit 2, behaviour-preserving (snapshot unchanged): `TExpr.ucharValue` (C++ `TK::UCharValue`),
+  written by semantic analysis around each lvalue-to-rvalue conversion and call of an unsigned ordinary character type (`Elab.ucharLike`:
+  `unsigned char`, and `char` where its underlying type is unsigned, [I]) evaluated where /2 lets an indeterminate or erroneous value be
+  produced (`Elab.carry`, top-down from `convertTo`'s and `argStd`'s conversions to the type, the implicit memberwise copies' members,
+  `discard`, a handler's variable, through prvalue conditionals and commas of the type; `convertDirect`'s `carried` false for a cast,
+  whose own position decides), transparent to every walker (`kids`, the sequencing step, `constEval`, `whyNot`, `odrUses`,
+  `numberExt`). Commit 3: the machine carries the value as `Val.unset` (C++ `VK::Unset`; `readCarry`, `carryCell`; a marked call
+  unchecked, an unmarked one's value checked by `noUnset`; `readUChar` and `.assign`'s case gone), stored as a cell without a value with
+  or without `Alloc.indet` (`storeVal`'s `indetCells`, `place`), so S71's stop on an indeterminate unsigned char read is gone: an
+  unmarked read is undefined (`indetUCharRead`) or erroneous as before, any other consumer of a carried value too (`unsetStop`); the
+  memberwise copy of a class (`copyCells` with `Alloc.indet`) carries an unsigned char member's or a union's indeterminate value and is
+  undefined for another scalar's (S62's stop gone; [I], CWG2264); the constant mode the same, a result holding one
+  `NotConstant.erroneousResult` ([expr.const.const]/4). [I]s: `char` counts when unsigned; a return statement initializes the call's
+  result whatever its use ([stmt.return]/2); the memberwise copy of an indeterminate `int` member is undefined. No event, read or schema
+  field. Behaviour: every earlier outcome, message, layout and log is unchanged but `later-indeterminate-unsigned-char-initialization.cpp`
+  (a stop), now `indeterminate-unsigned-char-initialization.cpp` (exit 0); the erroneous uses that ended in erroneous behavior
+  (`unsigned char d = c;` and the others) had no test. `Formal/IndetValue.lean`; `Formal/DynCast.lean`'s `dynCast_copyInit` and
+  `Formal/AllocCall.lean`'s `whyNot_allocCall` restated. Catalogue: `constexpr-unsigned-char-indeterminate-use` (Clang and GCC, 8
+  probes), `constexpr-unsigned-char-indeterminate-member-copy` (Clang, 3 probes), `constexpr-trivial-copy-indeterminate-member` (GCC, 2
+  probes), `constexpr-union-copy-indeterminate` (GCC). docs/UNCLEAR.md: [basic.indet]/2 with [basic.fundamental]/7 (`char`), with [stmt.return]/2 (the return statement),
+  [class.copy.ctor]/14 (CWG2264); the partly reused subobject's entry rechecked (revision 121c).
+- Next: what of S68's stops remains (`later-implicit-object-decay.cpp`: an array-to-pointer conversion, whose node would need its array
+  type; `later-implicit-object-revision-after-arithmetic.cpp`: a revision after arithmetic or of a class chosen first, which needs element
+  pointers rewritten; another type after a class placed at the start, `classAround`'s storage reused); then S69's
   (`later-storage-reuse-*`: base classes in the storage reused, a region beyond the complete object, the partly reused subobject if the
   draft settles it, the alignment of `later-placement-new-unsigned-char-storage.cpp`, which `alignas` would settle); S70's (a
   non-allocating call's region outside an array of unsigned char, `later-operator-new-non-allocating-subobject-other-type.cpp`, on

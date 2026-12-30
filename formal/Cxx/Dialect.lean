@@ -1478,6 +1478,11 @@ def catalogue : List Entry := [
     standard := "The implicit copy constructor of a non-union class copies each member as by direct-initialization ([class.copy.ctor]/14), so copying an `int` member with an indeterminate or erroneous value produces it, undefined or erroneous behavior ([basic.indet]/2), and the evaluation is not a core constant expression ([expr.const.core]/2). MODEL.md 9.1's S72 [I] on CWG2264 (drafting): the letter, though implementations copy the bytes of a trivially copyable class (S72)."
     behavior := "GCC 16 accepts the static_assert (it copies the object representation); Clang 21 rejects it (\"read of uninitialized object is not allowed in a constant expression\")."
     switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "constexpr-union-copy-indeterminate", kind := .missing, rules := ["[class.copy.ctor]/15", "[basic.indet]/2", "[expr.const.core]/2"]
+    standard := "The implicit copy constructor of a union copies its object representation ([class.copy.ctor]/15), so copying a union whose member's value is indeterminate reads no value and the constant evaluation is constant (S72)."
+    behavior := "GCC 16 rejects the static_assert (\"non-constant condition for static assertion\"); Clang 21 accepts it."
+    switch := none
     clang := .lacks probed, gcc := .has probed, msvc := .unknown }
 ]
 

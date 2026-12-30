@@ -1949,7 +1949,7 @@ has started"); the marks of the cells it leaves unwritten go when it is complete
 ([expr.new]/10), so its bytes have indeterminate values ([basic.indet]/1's first bullet), not the values the old object left
 ("retains its initial value": no storage was obtained): a read is undefined ([basic.indet]/2; GCC at -O2 and both constant
 evaluators agree, Clang's binaries keep the old value); a copy of a class object with such cells and an unsigned char read of
-one, which the cells cannot tell from erroneous values, stop. **[I]** (docs/UNCLEAR.md) The object created in the storage of a
+one, which the cells cannot tell from erroneous values, stop (until S72, whose [D] below carries them). **[I]** (docs/UNCLEAR.md) The object created in the storage of a
 const member keeps the member's constness (`ClassLayout.constMembers`): a modification through the new-expression's result is
 undefined ([dcl.type.cv]/4; GCC's constant evaluator agrees). **[I]** (docs/UNCLEAR.md) An object created in the storage of a
 member of an object under construction is not its subobject, the containing object's lifetime not having begun
@@ -2393,9 +2393,48 @@ storage holding no object (`startPtrAs` with the derived class, both tools): imp
 undefined for one that is not an implicit-lifetime class ([expr.static.cast]/11). *[basic.indet]/2*: a read through an `unsigned
 char` glvalue of an indeterminate value stops for every object (before S71 undefined for those of dynamic storage duration and
 placement new-expressions, a false report where the use is one /2 makes defined: `unsigned char c = *p;`, bug fixed in both tools),
-the machine not carrying indeterminate values through those uses. An allocation no allocation function call made is untouched
-(`Formal/ImplicitChoice.lean`), and every earlier outcome, message, layout and log is unchanged but those of the programs that stopped
-on these operations.
+the machine not carrying indeterminate values through those uses (S72 carries them, the entry below). An allocation no allocation
+function call made is untouched (`Formal/ImplicitChoice.lean`), and every earlier outcome, message, layout and log is unchanged but
+those of the programs that stopped on these operations.
+
+**[D]** (S72) Indeterminate and erroneous values of an unsigned ordinary character type through [basic.indet]/2's defined uses (a
+bug of the erroneous case since erroneous values entered the machine: only `d = c;` was handled, by `readUChar`; `unsigned char d =
+c;`, `true ? c : c`, `(1, c)`, `(unsigned char)c`, a parameter, a member and a returned value were erroneous behavior; the
+indeterminate case stopped since S62 and S71). *Representation*: a prvalue whose value is indeterminate or erroneous is `Val.unset
+true` or `Val.unset false` (C++ `VK::Unset` with `i` 1 or 0). Considered: S71's `.obj [none]` generalised with a flag (a one-cell
+class prvalue standing for a scalar: every consumer of `.obj` would have to tell the two apart), and a flag on `Val.int` (every
+arithmetic consumer would carry it). Stored, it is a cell without a value (`place`), marked in `Alloc.indet` for an indeterminate
+one and unmarked for an erroneous one (`storeVal`'s `indetCells`; C++ `Cell{false, _, indet}`), so a later read tells them apart;
+in a class prvalue's cells an indeterminate value is `some (.unset true)` (C++ an `objCells` entry with `indet`), an erroneous one
+`none` as before. *The uses*: semantic analysis marks them, the machine follows: `TExpr.ucharValue` (C++ `TK::UCharValue`, a
+behaviour-preserving node of its own first) wraps each lvalue-to-rvalue conversion and call of an unsigned ordinary character type
+evaluated in a position /2 allows (`Elab.carry`, top-down from the initialization of an object of the type, `convertTo`'s and
+`argStd`'s conversions to it, the implicit memberwise copy constructors' and assignments' members, a handler's variable, the right
+operand of a simple assignment to an lvalue of the type, a discarded-value expression, `discard`; through the second and third
+operands of a prvalue conditional of the type, the right operand of a prvalue comma, and a cast to the type of an operand of the
+type, an identity conversion with no node, `convertDirect`'s `carried` false for the cast itself). Considered: the machine
+recognising the uses from the consumers' types (as `.assign` did with `readUChar`): it would report every other use at the consumer,
+changing the point and message of erroneous behavior in existing programs, and put a rule of the language in the machine. The
+machine: `readCarry` (the checks of `readAt`, then `carryCell`) for a marked read, `invoke` unchecked for a marked call, and
+`noUnset` on an unmarked call's value; `readAt` of an indeterminate value of the type is undefined (`indetUCharRead`), of an
+erroneous one erroneous as before; any other consumer meeting a carried value (`asInt`, C++ `evalInt`) is undefined or erroneous
+(`unsetStop`). The draft's conversion sentence ("Converting an indeterminate or erroneous value ... produces an indeterminate or
+erroneous value") is the reason a promotion, a conversion to `bool`, `int` or `signed char`, a comparison, an arithmetic operand
+and a condition are undefined (indeterminate) or erroneous (erroneous) at the read: `int e = d;` and `b ? d : 0` of /2's example
+`f`. *Copies of class objects* ([class.copy.ctor]/14, /15, [class.copy.assign]/12, /13; `copyCells`): memberwise, an unsigned
+ordinary character type's indeterminate value carried, a union's cells copied as they are with their marks (its object
+representation), a `std::nullptr_t` not read, an indeterminate value of another scalar type undefined (an erroneous one
+erroneous, as before); trivial copies are not told apart. **[I]** (docs/UNCLEAR.md) An unsigned ordinary character type is `unsigned
+char`, and `char` where its underlying type is `unsigned char` (`Elab.ucharLike`; [basic.fundamental]/7 says which ordinary character
+types are unsigned nowhere; Clang reads it so, GCC takes `unsigned char` only); the policy's `char` is signed (`Target.charSigned`), so
+no program of the subset depends on it; `std::byte` is outside the subset. **[I]** (docs/UNCLEAR.md) The return statement of a
+function returning such a type initializes the call's result ([stmt.return]/2), whatever the call's use: the call carries the value
+and its use decides, so `f() + 1` is undefined (or erroneous) at the promotion, not at the return; the readings differ in no outcome
+but `(unsigned char)f()` and `b ? f() : x` initializing an unsigned char, defined here. **[I]** (docs/UNCLEAR.md, CWG2264, drafting)
+The memberwise copy of a non-union class reads every member, so an indeterminate `int` member makes it undefined, as the letter says,
+though Clang and GCC copy the bytes of a trivially copyable class. No event, read or schema field. Every earlier outcome, message,
+layout and log is unchanged but that of `later-indeterminate-unsigned-char-initialization.cpp` (now
+`indeterminate-unsigned-char-initialization.cpp`, exit 0). `Formal/IndetValue.lean`.
 
 **[D]** (S65) Zero-initialization before aggregate initialization (S64's found, not fixed, now fixed): an element or member
 copy-initialized from `{}` whose class has a user-provided default constructor, or initialized by an initializer-clause through
@@ -3652,6 +3691,19 @@ decides its result's use: converting it from `void*` is constant only to a type 
 `unsigned*` was constant). Clang 21 and GCC 16 agree on every probe (`constexpr-operator-new-non-allocating-call.cpp`, the two
 `ill-constexpr-operator-new-non-allocating-*.cpp`), but GCC accepts the conversion to a type pointer-interconvertible with the object
 pointed to (catalogue `constexpr-void-pointer-interconvertible-member`).
+
+**[D]** (S72) The constant mode follows the machine (9.1's S72 [D]): the defined uses of an indeterminate or erroneous value of an
+unsigned ordinary character type are no undefined or erroneous operations, so `unsigned char d = c;` for an automatic `c`, `d = *p`
+for `p = new unsigned char`, the conditional, comma, cast, parameter and returned value forms and the memberwise copy of a class with
+such a member are constant ([expr.const.core]/2); every other use is `NotConstant.operation`. A result holding one is no constant
+expression ([expr.const.const]/4 names indeterminate and erroneous values alike): `resultVal` of `Val.unset` and `objVals` of a
+cell without a value give `NotConstant.erroneousResult` (its message names the erroneous case; one rule), so a constexpr variable
+so initialized is ill-formed and a variable with static storage duration dynamically initialized; the folded form needs no
+literal for such a value. `termCopy` copies the cells and `Alloc.indet`, so the termination pass sees the marks. Clang 21 and GCC 16
+reject every read of an uninitialized object in constant evaluation (catalogue `constexpr-unsigned-char-indeterminate-use`), Clang
+also the memberwise copy and a discarded cast (`constexpr-unsigned-char-indeterminate-member-copy`), and GCC accepts the copy of an
+indeterminate `int` member (`constexpr-trivial-copy-indeterminate-member`) but rejects a union's copy of an indeterminate member
+(`constexpr-union-copy-indeterminate`).
 
 ### 9.3 Nondeterminism in reference mode
 
@@ -5350,6 +5402,10 @@ Destructors and the end of lifetimes (`destroyObj`, `fullExprD` and `destroyAll`
   `viaElem`; `startPtrAs` with the derived class; C++ the same names), 9.4's S71 [I]. What the machine decides: which subobjects'
   lifetimes the creation leaves unbegun, the representation of a placed class object as an array's first element, when the choice is
   revised and to what, which the candidate set would decide without them; a debt for the IR (DESIGN.md step 4).
+- **[D]** (S72) Indeterminate and erroneous values of an unsigned ordinary character type: 9.1's and 9.2's S72 [D]. Semantic analysis
+  decides the uses [basic.indet]/2 allows (`TExpr.ucharValue`, `carry`); what the machine decides: the representation (`Val.unset`,
+  the cells without a value with `Alloc.indet`), that a carried value meeting any unmarked consumer is undefined or erroneous there
+  (`unsetStop`, `noUnset`), and the memberwise copy's treatment of each cell (`copyCells`).
 - A pure-specifier on a destructor or another
   member function that is not virtual is ill-formed ([class.mem.general]/17); since a function is
   virtual also by overriding ([class.virtual]/1), that is decided at the class's closing brace
