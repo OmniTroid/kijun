@@ -906,6 +906,12 @@ usual), for the aligned form the normal lookup's (/29, `Env.usualDealloc`, `Env.
 `std::nothrow` is the header's inline const variable (DESIGN.md component 12's S65 [D]), an entity of the table of variables as
 any other.
 
+**[D]** (S66) The non-allocating form `operator new[](std::size_t, void*)`: where `<new>` declares it before the point, /20's
+overload resolution on the size and the placement argument selects it by its parameter-type-list (`placementParams`, S62's),
+recorded by its `FunId`; the placement argument copy-initialized to `void*` ([expr.call]/7). The deallocation function of the
+exception path is the matching placement one /30 selects (`Env.placementDealloc`: `operator delete[](void*, void*)`,
+[new.delete.placement]/9, /10, which is no usual deallocation function). The other array new-placements keep S64's stop.
+
 ## 4. Types and expressions: three relations
 
 ```
@@ -2045,6 +2051,41 @@ C++ `boundValueFloat`): less than zero (`-0.5` too) or such that the size of the
 (`1e30`, a positive infinity) is invalid, before [conv.fpint]/1's undefined conversion, whose result is used for nothing; a NaN is
 undefined by [conv.fpint]/1; otherwise the bound is the truncated value. The node records the bound's floating-point type
 (`TExpr.newArray`'s last field, C++ `NewArr::boundFloat`), the machine holding floating-point values by their encodings.
+
+**[D]** (S66) Array placement new-expressions whose allocation function is `operator new[](std::size_t, void*)` (DESIGN.md
+component 7's S66 [D]): the placement argument and a run-time bound are evaluated in the order semantic analysis recorded
+([expr.call]/8; Clang and GCC evaluate the bound first, the policy's `ltr`); an invalid bound gives the null pointer value, no
+allocation function called, no initialization, no exception, the form's exception specification being non-throwing
+([expr.new]/8.2.1, [new.delete.placement]/5; also with a null placement argument, which no allocation function is then given;
+catalogue `placement-new-array-invalid-length`: Clang's binaries do not check the bound, GCC's throw); a null placement
+argument is undefined (/22). No allocation, no array allocation overhead (/17, /21's example; DESIGN.md component 1): the new
+array object "array of n T" is created in place of the array object of that type (cv ignored, [basic.life]/9) whose first
+element, or which, the placement argument points to (`placeArrayTarget`: a complete array object or an array member or element,
+a union's array member included, with S62's checks on it, `placeAt`: storage whose duration has not ended, [basic.life]/12's
+const complete object undefined, a const object a placement new-expression created, a containing object outside its lifetime and
+an object under construction or destruction stops); its storage reused before the new-initializer (`reuseAt`: the old elements'
+lifetimes end without destructor calls, /6; their cells indeterminate; a union's array member made active,
+[class.union.general]/6), the elements initialized as the allocating form's (the first `k` by the new-initializer, then each
+later one), a complete array of const elements const from the end of its initialization (`Alloc.constNew`, as S62's), one in a
+subobject's storage a stop. The names, pointers and references of the old array and its elements designate the new ones
+([basic.life]/10), the records of the dynamic type of polymorphic elements set by their constructors. On an exception the
+completed elements are destroyed in reverse order ([except.ctor]/3), `operator delete[](void*, void*)` does nothing, and the
+storage holds no object: [D] the array object's place and each of its innermost elements' get entries in `Alloc.ended` and
+`Alloc.vacant` (`vacateArray`; a union's array member leaves its union without an active member instead), so a later access is
+undefined ([basic.life]/8) and so is the implicit destruction of an element of class type there ([basic.life]/11,
+`checkDestroyEnded`, which finds entries at or below the object destroyed; with the array's entry alone the element destructors
+would run). The result is the pointer to the initial element, the placement argument's. Any other placement argument (an array
+of another bound or element type, a non-array object, an element other than the first, past the end) needs an object of another
+type in an object's storage and stops, naming its case. **[I]** (S66, docs/UNCLEAR.md) An array of no elements (`new (buf)
+int[n]` with `n == 0`) occupies no storage, so it reuses none ([basic.life]/2) and ends no lifetime: the value is the placement
+argument, the elements of the array it points into keep their lifetimes and values; a placement argument not pointing to an
+object of the element type or into an array of them, or into storage whose duration has ended, stops. **[I]** (S66,
+docs/UNCLEAR.md, candidate Core issue) [expr.delete]/2's array sentence is about the pointer value: after an array placement
+new-expression in place of the array object an array new-expression created, its result and the array new-expression's pointer
+are one value, a pointer to the first element of the array object that occupies the allocating new-expression's storage
+(`Alloc.arrayNew`), so an array delete expression of either destroys the new elements and deallocates the storage; of one into
+storage that is not an array new-expression's own array object (automatic, static, a member of a dynamic object) it is
+undefined by /2 (`Alloc.dynamic`, `Alloc.arrayNew` kept by the reuse: `Formal/ArrayPlacement.lean`'s `reusedAlloc_*`).
 
 **[D]** (S65) Zero-initialization before aggregate initialization (S64's found, not fixed, now fixed): an element or member
 copy-initialized from `{}` whose class has a user-provided default constructor, or initialized by an initializer-clause through
@@ -3266,6 +3307,21 @@ constant: it leaks (`NotConstant.newStorage`) or is undefined. A copy of an obje
 constant whether or not the object is usable in constant expressions (`Consts.copyOf`, the machine's `readAt`; before S65 both
 tools called `constexpr E c = e;` for a const `e` ill-formed, Clang and GCC accept it; `constexpr std::nothrow_t c =
 std::nothrow;`).
+
+**[D]** (S66) Array placement new-expressions of `operator new[](std::size_t, void*)` in the constant mode: the non-allocating form
+is allowed by [expr.const.core]/2's new-expression bullet when "the placement argument to the new-expression points to an object
+that is transparently replaceable by the object created by the new-expression or, if T is an array type, to the first element of
+such an object, and the placement argument points to storage whose duration began within the evaluation": `placeArrayTarget`
+accepts a pointer to such an array object or to its first element, and every other placement argument, and storage from outside
+the evaluation, is the bullet (`NotConstant.placementNew`, S62's). An array of no elements is never allowed: no object is
+transparently replaceable by it (none of its type has storage it exactly overlays, [basic.life]/9), so the bullet applies
+(catalogue `constexpr-placement-new-array-no-elements`: Clang and GCC accept). An invalid bound gives the null pointer value, a
+value, as a nothrow form's (catalogue `constexpr-placement-new-array-invalid-length`: Clang and GCC reject). The storage of an
+array new-expression of the evaluation a placement array new-expression reused is deallocated by an array delete expression of
+either pointer (9.1's S66 [I]); a leak is S63's bullet. Clang rejects every such new-expression whose placement argument points
+to the first element ("placement new would change type of storage", catalogue `constexpr-placement-new-array`) and accepts one
+pointing to the array object itself (`tests/run/constexpr-new-array-placement-array-pointer.cpp`); GCC accepts an array of
+another bound in place of an array (catalogue `constexpr-placement-new-array-other-bound`).
 
 ### 9.3 Nondeterminism in reference mode
 
@@ -4778,6 +4834,18 @@ Destructors and the end of lifetimes (`destroyObj`, `fullExprD` and `destroyAll`
   ([conv.fpint]/1; before, a stop), its value judged before the conversion (9.1's S65 [I]): a constant one with an invalid value
   ill-formed (/8.1), one with a NaN value a stop; `new T[]()` an array of no elements (9.1's S65 [I]; before, a stop). The
   machine: 9.1's S65 [D]; the constant mode: 9.2's.
+- **[D]** (S66) Array placement new-expressions whose allocation function is `operator new[](std::size_t, void*)`
+  ([new.delete.placement]/5). No parsing change, no event, read or schema field. Semantic analysis (`.newArr`'s `placed`, C++
+  `Sema::newArrayExpr`'s `placeArg`): where overload resolution selects it (3's S66 [D]), `TExpr.newArray`'s third field holds
+  the placement argument converted to `void*` (before S66 always `none`); C++ `NewArr::place`, a field of its own, since
+  `TK::NewArray`'s `a` is S65's nothrow argument and `c` the alignment argument (`Sema::placeOf`, visited by every walker of the
+  node: `kidsOf`, `callsImpl`, `refCasts`, `typeidUses`, `odrUses`, `exprCalls`, `seqExpr`; S66 also added `c` to `kidsOf`, which
+  S65 had left out, as the reference's `TExpr.kids` has it; no outcome changed). The sequencing step counts the placement argument
+  among the call's arguments ([expr.call]/8: with a run-time bound two, so the policy's order; `Formal/ArrayPlacement.lean`'s
+  `seq_newArray_placement`, `Formal/NothrowNew.lean`'s `seq_newArray_plain` restated for `pl = none`). The elements'
+  initializations, /9's hypothetical element, /26's destructor and the constant bound's checks (/8.1: an invalid constant bound
+  ill-formed whatever the form) are the allocating form's; the exception path's deallocation function `operator delete[](void*,
+  void*)` (/30). The machine: 9.1's S66 [D] and [I]s; the constant mode: 9.2's.
 - A pure-specifier on a destructor or another
   member function that is not virtual is ill-formed ([class.mem.general]/17); since a function is
   virtual also by overriding ([class.virtual]/1), that is decided at the class's closing brace
@@ -7727,6 +7795,8 @@ Interim simplifications, each to be replaced as the build order advances:
   whether an invalid bound with a nothrow form gives the null pointer value, the alignment recorded on the allocation and
   whether a delete-expression or the exception path then violates the deallocation function's precondition
   ([new.delete.single]/11, [new.delete.array]/10), the value of a floating-point bound before its conversion;
+  (S66) the target of an array placement new-expression (`placeArrayTarget`), whether an invalid bound with the non-allocating
+  form gives the null pointer value, the reuse of the array object's storage and the vacant places an exception leaves;
   that an object with static storage duration of class type that a constructor initializes
   dynamically starts Unconstructed, from `TGlobal.unconstructed`, and the places of a plan of
   destruction's states (before the body, after `DtorPlan.members` of its parts, at the end);

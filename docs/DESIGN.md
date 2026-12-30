@@ -456,7 +456,11 @@ subset can do observes them: the subset has no way to replace a global allocatio
 - *No array allocation overhead* ([expr.new]/21's `x`, unspecified): `operator new[]` gets the size of the array object, and the
   result is the address it returns. Not observable in the subset, which can neither replace the global allocation functions
   ([replacement.functions]) nor compare the storage's address with the result's; Clang's and GCC's binaries add 8 bytes for an
-  array of a class with a non-trivial destructor (the Itanium array cookie, probed with replacement functions, S64).
+  array of a class with a non-trivial destructor (the Itanium array cookie, probed with replacement functions, S64). For the
+  non-allocating form `operator new[](std::size_t, void*)` (S66) it is no policy but a rule: /17 allows a size argument greater
+  than the array's only when "the allocation function is not a non-allocating form", and /21's example excepts "the library
+  function `operator new[](std::size_t, void*)`" from the overhead, so the result of an array placement new-expression is its
+  placement argument, the first element of the array object it replaces.
 - *The sized `operator delete[]`* is the draft's choice for elements of a class with a non-trivial destructor
   ([expr.delete]/9); for the other element types the draft leaves it unspecified, and the policy selects `operator
   delete[](void*)`, as Clang 21 and GCC 16 call `_ZdaPv` there and `_ZdaPvm` with the cookie's size otherwise (probed with
@@ -819,6 +823,17 @@ constant-evaluated, constant and not.
   (MODEL.md 14's S65 [I], CWG2592), whose precondition fails. Considered: nodes of their own beside `newObj` and `newArray`;
   rejected because the initialization, the exception path and the constant mode are theirs, only the arguments and the
   allocation's record differ, and the plain forms' trees are unchanged (`none none .unset`, `Formal/NothrowNew.lean`).
+- **[D]** (S66) The non-allocating form `operator new[](std::size_t, void*)` ([new.delete.placement]/5, /6: it returns its
+  placement argument and performs no other action; /1: not displaced) is performed by the machine as S62's single-object form:
+  `TExpr.newArray`'s third field, the placement argument converted to `void*`, always `none` before (C++ `NewArr::place`, a
+  field of its own: `TK::NewArray`'s `a` is S65's nothrow argument); the machine evaluates it with the bound in the order the
+  sequencing step records ([expr.call]/8), gives the null pointer value for an invalid bound (the form is non-throwing,
+  [expr.new]/8.2.1), makes a null placement argument undefined (/22), allocates nothing, finds the array object of the allocated
+  type whose first element (or which) the placement argument points to (`placeArrayTarget`, S62's checks in `placeAt`), reuses
+  its storage (`reuseAt`) and initializes the elements as the allocating form's, and on an exception calls `operator
+  delete[](void*, void*)` (no action) and leaves the storage without an object (`vacateArray`). Considered: a node of its own
+  beside `placementNew`; rejected because the bound, the elements' initializations, the hypothetical element of /9 and the
+  exception path are `newArray`'s, and the allocating forms' trees are unchanged (`pl = none`, `Formal/ArrayPlacement.lean`).
 - Angelic rules (implicit object creation, integer-to-pointer) use
   candidate-set narrowing.
 - Evaluation contexts form a stack ([expr.const.reflect]/5). Effects on the
@@ -1030,8 +1045,9 @@ of [new.delete.placement] `constexpr` and defined (`return ptr;`, an empty body)
   of `<new>` added after the program's last declaration, as S33 adds `<typeinfo>`'s for `std::bad_cast`; rejected for now
   because both headers include `__kijun/exception`, preprocessed with each unit on its own, so a program with `<typeinfo>`
   included (or its unit added) would get `std::exception` twice; it needs the units preprocessed with the program's include
-  guards (CLAUDE.md "Next"). Array placement new-expressions and explicit calls by operator-function-ids still stop (S65 lifted
-  the nothrow and alignment forms, below).
+  guards (CLAUDE.md "Next"). Explicit calls by operator-function-ids still stop (S65 lifted the nothrow and alignment forms,
+  below; S66 the array placement new-expressions of `operator new[](std::size_t, void*)`, whose placement argument points to an
+  array object of the allocated type).
 - **[D]** (S65) `std::nothrow`: [new.syn] declares it `extern const nothrow_t nothrow;`, an extern declaration, outside the
   subset; the header defines it `inline const nothrow_t nothrow{};` instead: one entity with external linkage
   ([basic.link]/3.2: const but inline), of static storage duration, not usable in constant expressions (not potentially-constant,
@@ -1294,7 +1310,8 @@ Where the work actually stands, and what was deliberately done out of order:
   read or schema field new (S63), and array new-expressions whose allocation function is `operator new[](std::size_t)` and
   array delete expressions, with bounds evaluated at run time, `std::bad_array_new_length` and arrays of no elements, in both
   parsers, semantic analysis, the machine and the constant mode, no event, read or schema field new (S64), and the nothrow and
-  alignment forms of both with `std::nothrow`, floating-point bounds and `new T[]()` (S65), and so is
+  alignment forms of both with `std::nothrow`, floating-point bounds and `new T[]()` (S65), and array placement new-expressions
+  of `operator new[](std::size_t, void*)` in place of an array object of their type (S66), and so is
   overloading of functions, member functions,
   constructors and assignment operators (S3, S4); templates are not.
 - Step 1 is built for what the subset uses (S6):

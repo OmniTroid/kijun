@@ -156,7 +156,7 @@ DESIGN.md, build order).
   new-expressions and delete-expressions of single objects with dynamic storage duration (S63, below); and array new-expressions
   and array delete expressions (S64, below); and the nothrow and alignment forms of new-expressions with `std::nothrow`,
   floating-point bounds, `new T[]()`, and no zero-initialization of subobjects user-provided constructors initialize (S65,
-  below).
+  below); and array placement new-expressions in place of an array object of their type (S66, below).
   `tests/run/run.py` checks each
   program's result against its expectation and against binaries built by the
   compilers.
@@ -1859,12 +1859,43 @@ DESIGN.md, build order).
   `new-array-floating-bound` (GCC), `new-array-floating-negative-constant`, `new-array-unknown-bound-value-init` (Clang),
   `new-array-floating-invalid-bound` (Clang and GCC). docs/UNCLEAR.md: [expr.new]/7 and /8's entries decided, [expr.new]/29, /30
   for the aligned form (CWG2592).
-- Next: array placement new-expressions (`later-new-array-placement.cpp`: `operator new[](std::size_t, void*)`, no overhead, the
-  elements of an array object within its lifetime replaced one by one, `delete[]` of the result undefined by [expr.delete]/2; the
-  array node's `a` is now the nothrow argument, so the placement argument needs a field of its own); then explicit calls of the
-  allocation and deallocation functions by their operator-function-ids (`later-operator-new-call.cpp`,
+- Array placement new-expressions (S66, DESIGN.md components 1, 7 and 12, MODEL.md 3, 9.1, 9.2 and the destructor section of
+  14): where `.newArr`'s overload resolution selects `<new>`'s `operator new[](std::size_t, void*)` ([new.delete.placement]/5),
+  `TExpr.newArray`'s third field holds the placement argument copy-initialized to `void*` (C++ `NewArr::place`, a field of its own:
+  `TK::NewArray`'s `a` is S65's nothrow argument; `Sema::placeOf` in every walker of the node; `lang.h`'s stale comment fixed), the
+  exception path's deallocation function `operator delete[](void*, void*)` (/30), the placement argument and a run-time bound
+  indeterminately sequenced ([expr.call]/8, the sequencing step); the other array new-placements keep S64's stop. The machine
+  (`.newArray`; C++ `TK::NewArray`): an invalid bound gives the null pointer value, the form being non-throwing ([expr.new]/8.2.1;
+  `nullOnInvalid`); a null placement argument undefined (/22); no allocation and no overhead (/17, /21's example, by rule: DESIGN
+  component 1); the target the array object of the allocated type (cv ignored) whose first element, or which, the placement
+  argument points to (`placeArrayTarget`, S62's checks factored out as `placeAt`, C++ the same): a complete array, an array member
+  or element, a union's array member made active; `reuseAt` (its allocation update factored out as `reusedAlloc`), the elements
+  initialized as the allocating form's, a complete array of const elements const (`constNew`); on an exception the completed
+  elements destroyed in reverse, the storage without an object (`vacateArray`: the array's place and each innermost element's in
+  `Alloc.ended` and `Alloc.vacant`, so block exit destroying a class array there is undefined, [basic.life]/11); the result the
+  initial element's pointer. [I] (docs/UNCLEAR.md) an array of no elements reuses no storage and ends no lifetime, its value the
+  placement argument (in the constant mode never allowed: no object is transparently replaceable by it); [I] (docs/UNCLEAR.md)
+  [expr.delete]/2 by the pointer value: `delete[]` of either pointer after a placement array new-expression in place of an array
+  new-expression's array is defined, of one into automatic, static or member storage undefined. Constant mode: [expr.const.core]/2's
+  bullet as S62's (a pointer to the array object or its first element in storage of the evaluation). Every other placement argument
+  (another bound or element type, a non-array object, an element other than the first) stops, naming the case. Behaviour changes:
+  `later-new-array-placement.cpp` (a stop) is `new-array-placement.cpp`, exit 0; every other outcome, message, layout and log of
+  both tools is unchanged (snapshot compared; `Sema::kidsOf` now also visits S65's alignment argument, as `TExpr.kids` does, with
+  no outcome changed). Tests: 16 run (`new-array-placement-*.cpp`, `constexpr-new-array-placement-array-pointer.cpp`), 4 ill-, 7
+  ub-, 4 later- (`later-new-array-placement-other-bound`, `-element-type`, `-non-array`, `-middle`). `Formal/ArrayPlacement.lean`
+  (`seq_newArray_placement`, `seq_newArray_placement_const`, `kids_newArray_placement`, `arrayTarget_same`,
+  `arrayTarget_other_bound`, `arrayTarget_other_elem`, `nullOnInvalid_placed`, `nullOnInvalid_nothrow`, `nullOnInvalid_plain`,
+  `reusedAlloc_dynamic`, `reusedAlloc_arrayNew`, `reusedAlloc_align`, `reusedAlloc_states_below`, `reusedAlloc_ended_below`,
+  `reusedAlloc_vacant_below`, `reusedAlloc_states_keeps`, `leafPaths_scalar`, `leafPaths_class`, `leafPaths_length`,
+  `leafPaths_class_array`) proves the cheap properties; `Formal/NothrowNew.lean`'s `seq_newArray_plain` restated for `pl = none`;
+  `constInit_mono` holds unchanged. Catalogue: `constexpr-placement-new-array` (Clang, 4 probes), `placement-new-array-invalid-length`
+  (Clang and GCC, 2 probes), `constexpr-placement-new-array-invalid-length` (Clang and GCC), `constexpr-placement-new-array-other-bound`
+  (GCC), `constexpr-placement-new-array-no-elements` (Clang and GCC). docs/UNCLEAR.md: [expr.delete]/2 for an array placement
+  new-expression's result in an array new-expression's storage, [basic.life]/2 with [expr.new]/8 for an array of no elements.
+- Next: explicit calls of the allocation and deallocation functions by their operator-function-ids (`later-operator-new-call.cpp`,
   `later-new-array-operator-call.cpp`), which need storage without objects, with implicit object creation ([intro.object]) and
-  byte-level storage; then the library's unit of `<new>` for `std::bad_array_new_length` without the header
+  byte-level storage, which would also lift S66's stops on array placement new-expressions in the storage of objects of other
+  types (`later-new-array-placement-other-bound.cpp`, `-element-type`, `-non-array`, `-middle`); then the library's unit of `<new>` for `std::bad_array_new_length` without the header
   (`later-new-array-bad-length-without-header.cpp`), with the library units preprocessed with the program's include guards of the
   implementation's headers (DESIGN.md component 12); a type with new-extended alignment (with `alignas`, /20's second
   resolution); later bounds other than literals
