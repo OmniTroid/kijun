@@ -48,14 +48,15 @@ theorem endedCase_old (a : Alloc) (p : List Nat) (hp : a.partly = []) :
   · rw [if_neg h]
     exact endedCase_none a p (by simpa using h)
 
-theorem killOne_old (arr : Array Alloc) (i : Nat) (a : Alloc) (h : arr[i]? = some a) (hr : a.regions = []) :
-    killOne arr i = arr.set! i { a with live := false } := by
-  simp [killOne, h, hr]
+theorem killOne_old (arr : Array Alloc) (i : Nat) (a : Alloc) (h : arr[i]? = some a) (hr : a.regions = [])
+    (hb : a.around = none) : killOne arr i = arr.set! i { a with live := false } := by
+  simp [killOne, h, hr, hb]
 
-theorem killOne_regions (arr : Array Alloc) (i : Nat) (a : Alloc) (h : arr[i]? = some a) :
+theorem killOne_regions (arr : Array Alloc) (i : Nat) (a : Alloc) (h : arr[i]? = some a) (hb : a.around = none) :
     killOne arr i = a.regions.foldl killRegion (arr.set! i { a with live := false }) := by
   unfold killOne
   rw [h]
+  simp [hb]
 
 theorem regionFits_within (total s size : Nat) (h : regionFits total s size = true) : s + size ≤ total := by
   simpa [regionFits] using h

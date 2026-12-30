@@ -290,7 +290,19 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
   `int` in a `long`'s storage; `ub-storage-reuse-delete-size.cpp`); by (b) both are undefined. **Clang** and **GCC** (same
   versions and flags): both probes accepted, exit 3 and 2; with `-fsanitize=address` probe 6 reports nothing and probe 7
   "new-delete-type-mismatch", reading (a)'s undefined case. They agree with each other and with kijun.
-- **Status**: candidate Core issue (not checked). Probes: `tests/unclear/expr-delete-2-placement-new.{1,2,3,4,5,6,7}.cpp`;
+- **S71**: a placement new-expression of an `int` at the start of storage `operator new` returned whose objects implicit object
+  creation already created, an `int[1]` chosen by an access through a pointer converted before (`int* q = static_cast<int*>(p);
+  *q = 1; new (p) int(2); delete q;`, probe 8): under one member of `K` the new `int` is the array's first element
+  ([intro.object]/2), under another it transparently replaces the single `int` created there ([basic.life]/9, /10); a new reading
+  question: is an array element a placement new-expression created "a non-array object created by a previous new-expression"
+  (/2)? **kijun** takes reading (a) and yes (MODEL.md 9.4's S71 [I]; `viaElem` in `.deleteObj`, `Alloc.placedFirst`): under every
+  member `q` points to the object that new-expression created and `operator delete(void*, std::size_t)` gets the block's start
+  and `sizeof(int)`, so the outcome does not depend on the member: defined when the storage was requested for one `int` (probe 8,
+  exit 0), undefined by [new.delete.single]/11 for two (probe 9); without the placement new-expression undefined by /2
+  (`ub-implicit-object-delete-implicit.cpp`). **Clang** and **GCC** (same versions and flags): both probes accepted, exit 0; with
+  `-fsanitize=address` probe 8 reports nothing and probe 9 "new-delete-type-mismatch" for both, reading (a)'s outcome. They agree
+  with each other and with kijun.
+- **Status**: candidate Core issue (not checked). Probes: `tests/unclear/expr-delete-2-placement-new.{1,...,9}.cpp`;
   `tests/run/new-placement-reuse-delete.cpp`, `constexpr-new-placement-reuse-delete.cpp`, `ub-delete-placement-automatic.cpp`,
   `operator-new-placement-delete-expression.cpp`, `ub-operator-new-delete-expression-wrong-size.cpp`,
   `storage-reuse-new-expression-delete.cpp`, `ub-storage-reuse-delete-size.cpp`.
@@ -731,8 +743,29 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
   expression is not an integral constant expression"), as kijun does.
 - **GCC** (16.2.0, same flags): the same (probe 3: "non-constant condition for static assertion").
 - Clang and GCC agree with each other and with reading (a); kijun stops where the readings differ.
-- **Status**: candidate Core issue (not checked). Probes: `tests/unclear/basic-life-2-partly-reused.{1,2,3}.cpp`;
-  `tests/run/later-storage-reuse-subobject-not-reused.cpp`, `later-storage-reuse-element-not-reused.cpp`.
+- **S71**: two more variants probed: the base class form (`struct B { int b; }; struct D : B { int d; }; D d{}; d.b = 1; new
+  (&d.d) float(1.5f); return d.b;`, probe 4) and an access through a pointer obtained before the reuse (`int* pa = &p.a; new
+  (&p.b) float(1); return *pa;`, probe 5), which avoids the member access through `p` after the reuse (reading (b)'s
+  [basic.life]/7 member-access bullet then does not apply, but the object `*pa` points to is still the subobject whose lifetime is
+  in question); with their constant-evaluation variants (probes 6, 7). **Clang** and **GCC** (same versions; `-std=c++2c
+  -pedantic-errors`, -O0, -O2, `-fsanitize=address,undefined` through `asan-run`): probes 4 and 5 accepted, exit 1 (the old value),
+  no sanitizer report; probes 6 and 7 rejected, Clang "static assertion expression is not an integral constant expression" (note
+  "placement new would change type of storage from 'int' to 'float'"), GCC "non-constant condition for static assertion" (note
+  "cast from 'void*' is not allowed in a constant expression because pointed-to type 'int' is not similar to 'float'"): neither
+  constant evaluator gets as far as the subobject's lifetime. kijun: probe 4 stops earlier (S69's stop on a placement new-expression
+  in the storage of an object of a class with base classes), probe 5 stops on the subobject (`partlyStop`), probes 6 and 7
+  ill-formed by the placement new-expression ([expr.const.core]/2). They agree with each other and with reading (a).
+  **Proposed resolution**, one sentence for each reading: (a) add to [basic.life]/2 "The lifetime of a subobject of o whose
+  storage is not reused does not end when the lifetime of o ends because part of its storage is reused."; (b) add "When the
+  lifetime of an object ends because its storage is reused, the lifetimes of all its subobjects end." (and say in /7, /8 that
+  storage reused in part counts as reused for the objects that occupied the part reused only).
+- **Status**: candidate Core issue. Checked against the CWG issue list (revision 121c, cplusplus.github.io/CWG/issues/, read
+  2026-12-30): no issue is about partial reuse of a complete object's storage or about a subobject's lifetime after its complete
+  object's ends. Related: CWG1530 (drafting, "Member access in out-of-lifetime objects": what "access a non-static data member"
+  means in /7, /8, on which reading (b)'s argument for `p.a` rests), CWG2721 (CD7, "When exactly is storage reused?": when, in a
+  new-expression, not how much), CWG2960 (open, "Introduce discontiguous object lifetime"). Probes:
+  `tests/unclear/basic-life-2-partly-reused.{1,...,7}.cpp`; `tests/run/later-storage-reuse-subobject-not-reused.cpp`,
+  `later-storage-reuse-element-not-reused.cpp`.
 
 ### [intro.object]/2, [basic.compound]/3: is an object created at a pointer past the end of a member the next member's corresponding direct subobject?
 
@@ -856,3 +889,52 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
 - Clang and GCC agree with each other; their binaries cannot show (a).
 - **Status**: candidate Core issue (not checked). Probes: `tests/unclear/intro-object-16-unsigned-char-array.1.cpp`;
   `tests/run/ub-type-access-unsigned-char-array-element-as-int.cpp`.
+
+### [intro.object]/13, [basic.life]/3: does implicit object creation begin the lifetime of an implicit-lifetime aggregate's reference members and of its subobjects that are not of implicit-lifetime types?
+
+- **Wording**: [intro.object]/13 "implicitly creates and starts the lifetime of zero or more objects of implicit-lifetime types",
+  and its note: "Such operations do not start the lifetimes of subobjects of such objects that are not themselves of
+  implicit-lifetime types"; [class.prop]/8 makes an aggregate whose destructor is not user-provided an implicit-lifetime class
+  whatever its members (a member of a class with a user-provided destructor, of a polymorphic class, of reference type);
+  [basic.life]/3: "The lifetime of a reference begins when its initialization is complete". The note is a note, and a reference is
+  no subobject: readings: (a) the aggregate's lifetime begins, the lifetimes of those members (and of the references) do not, so
+  an access to another member is defined and one to them undefined; (b) an object some of whose subobjects are outside their
+  lifetime cannot be "created" in a way that "starts the lifetime" of the whole, so no such aggregate is ever created implicitly
+  and every access through it is undefined; (c) for references, the reference member is "created" bound to nothing, and its use is
+  silent.
+- **kijun**: (a) (MODEL.md 9.1's S71 [D], 9.4's S71 [I]; `unbegunPaths`, `Alloc.unbegun` in `formal/Cxx/Eval/Machine.lean`): the
+  outermost subobjects not of implicit-lifetime types and the reference members are not begun; an access to, a member function
+  call or destructor call for, or a copy reading one is undefined ([basic.life]/3, /7, /8), until a placement new-expression
+  creates the member ([intro.object]/2). Probes 1 and 2 exit 0, probe 3 undefined.
+- **Clang** (21.1.8, `-std=c++2c -pedantic-errors`): probes 1 and 2 accepted, exit 0; probe 3 (a write to and read of the member
+  of class type before its creation) accepted, exit 2, no report with `-fsanitize=address,undefined`; probe 4:
+  `__builtin_is_implicit_lifetime` is true for the aggregate with a member of a class with a user-provided destructor and for one
+  with a reference member, false for that class.
+- **GCC** (16.2.0, same flags): the same for all four.
+- Clang and GCC agree with each other and with kijun on everything a binary can show (probe 3's undefined behaviour cannot be
+  observed); their builtins confirm that such aggregates are implicit-lifetime classes, against reading (b).
+- **Status**: candidate Core issue (the note's normative basis and references; not on the CWG list read 2026-12-30). Probes:
+  `tests/unclear/intro-object-13-unbegun-member.{1,2,3,4}.cpp`; `tests/run/implicit-object-non-implicit-lifetime-member*.cpp`,
+  `implicit-object-reference-member.cpp`, `ub-implicit-object-non-implicit-lifetime-member-*.cpp`,
+  `ub-implicit-object-reference-member-use.cpp`.
+
+### [intro.object]/14, [expr.static.cast]/12: may "a suitable created object" be a subobject of an implicitly created object?
+
+- **Wording**: [intro.object]/14: the operation "select[s] one of the implicitly-created objects whose address is the address of
+  the start of the region of storage, and produce[s] a pointer value that points to that object"; /13 creates "objects of
+  implicit-lifetime types" and starts the lifetimes of their implicit-lifetime subobjects (its note). For `void* p = operator
+  new(sizeof(S)); unsigned* q = static_cast<unsigned*>(p); S* s = static_cast<S*>(p); *q = 7; s->b = 1; return s->a;` with `struct S
+  { int a; int b; }`, the program is defined only if `p` points to `s.a`: then [expr.static.cast]/12 leaves `q` pointing to `s.a`
+  (no object of a type similar to `unsigned` is pointer-interconvertible with it), an `int` accessed through `unsigned` by
+  [basic.lval]/11, and gives `s` a pointer to the `S` (pointer-interconvertible); if `p` points to the `S`, `q` points to the `S`
+  and `*q` is undefined. Readings: (a) a subobject of an implicitly created object is an "implicitly-created object" /14 may select;
+  (b) only the objects /13 creates, the complete ones, are.
+- **kijun**: (a) (MODEL.md 9.4's S71 [I]; the start of the storage designates, for each use, the object there its type gives,
+  `resolveAt`, and the choice is revised to an `S` whose first member takes the `unsigned` written, `implicitRevise`): probes 1 and
+  2 exit 0. With `int` for `unsigned` (probe 2) both readings agree (`int*` from a pointer to the `S` points to `s.a`).
+- **Clang** (21.1.8, `-std=c++2c -pedantic-errors`, -O0, -O2, `-fsanitize=address,undefined` through `asan-run`): probes 1 and 2
+  accepted, exit 0, no sanitizer report.
+- **GCC** (16.2.0, same flags): the same.
+- Clang and GCC agree with each other and with kijun; no binary can tell (a) from (b).
+- **Status**: candidate Core issue (not on the CWG list read 2026-12-30). Probes: `tests/unclear/intro-object-14-subobject.{1,2}.cpp`;
+  `tests/run/implicit-object-revision-counterpart.cpp`, `implicit-object-other-type-after-choice.cpp`.

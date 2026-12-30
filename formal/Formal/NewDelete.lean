@@ -88,21 +88,41 @@ theorem killRegions_other (l : List Nat) (arr : Array Alloc) (j : Nat) (h : j �
       exact Array.getElem?_setIfInBounds_ne hx
     · rfl
 
-theorem killOne_other (arr : Array Alloc) (i j : Nat) (h : i ≠ j) (hr : ∀ a, arr[i]? = some a → j ∉ a.regions) :
+theorem killRegion_other (arr : Array Alloc) (b j : Nat) (h : b ≠ j) : (killRegion arr b)[j]? = arr[j]? := by
+  unfold killRegion
+  split
+  · simp only [Array.set!]
+    exact Array.getElem?_setIfInBounds_ne h
+  · rfl
+
+/-- S71: also not the array allocation the killed one's object is the first element of (`Alloc.around`). -/
+theorem killOne_other (arr : Array Alloc) (i j : Nat) (h : i ≠ j)
+    (hr : ∀ a, arr[i]? = some a → j ∉ a.regions ∧ a.around ≠ some j) :
     (killOne arr i)[j]? = arr[j]? := by
   unfold killOne
   split
   · rename_i a ha
-    rw [killRegions_other _ _ _ (hr a ha)]
-    simp only [Array.set!]
-    exact Array.getElem?_setIfInBounds_ne h
+    obtain ⟨hr1, hr2⟩ := hr a ha
+    cases hb : a.around with
+    | none =>
+      simp only
+      rw [killRegions_other _ _ _ hr1]
+      simp only [Array.set!]
+      exact Array.getElem?_setIfInBounds_ne h
+    | some b =>
+      simp only
+      have hbj : b ≠ j := fun e => hr2 (by rw [hb, e])
+      rw [killRegion_other _ _ _ hbj, killRegions_other _ _ _ hr1]
+      simp only [Array.set!]
+      exact Array.getElem?_setIfInBounds_ne h
   · rfl
 
-theorem killOne_live (arr : Array Alloc) (i : Nat) (a : Alloc) (h : arr[i]? = some a) (hr : i ∉ a.regions) :
+theorem killOne_live (arr : Array Alloc) (i : Nat) (a : Alloc) (h : arr[i]? = some a) (hr : i ∉ a.regions)
+    (hb : a.around = none) :
     (killOne arr i)[i]? = some { a with live := false } := by
   unfold killOne
   rw [h]
-  simp only
+  simp only [hb]
   rw [killRegions_other _ _ _ hr]
   simp only [Array.set!]
   have hi : i < arr.size := by
