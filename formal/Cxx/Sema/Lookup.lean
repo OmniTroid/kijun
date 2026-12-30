@@ -1298,6 +1298,11 @@ def State.memberAccessible (st : State) (c : ClassId) (n : String) : Bool :=
 def State.memberTypeAccessible (st : State) (c : ClassId) (n : String) : Bool :=
   Query.run st.answer (memberAccessibleQ { scopes := st.scopes, access := st.access, any := st.any, lookup := .unqual } c n true)
 
+/-- S61: whether the member type `n` a type-only search in class `c` finds can be named at point `p` of the log in the
+access context `access` ([class.access.base]/5), as `State.memberTypeAccessible` judges it for the parser. -/
+def memberTypeAccessibleAt (log : Log) (p : Nat) (access : List ClassId) (c : ClassId) (n : String) : Bool :=
+  (State.at log p access).memberTypeAccessible c n
+
 /-- The declarations of the lookup set of `n` in class `c` that cannot be named here (`inaccessibleQ`). -/
 def State.inaccessible (st : State) (c : ClassId) (n : String) : List EventId :=
   Query.run st.answer (inaccessibleQ { scopes := st.scopes, access := st.access, any := st.any, lookup := .unqual } c n)

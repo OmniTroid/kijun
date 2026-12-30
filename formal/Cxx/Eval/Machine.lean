@@ -59,6 +59,12 @@ structure Alloc where
   [dcl.type.cv]/4): one semantic analysis recorded as one (`Program.constObjs`, `TExpr.constObj`), set at the
   end of its initialization (`markConst`), or a string literal object ([lex.string]/1). -/
   const : Bool := false
+  /-- S61: the subobjects, by their canonical paths, whose lifetime an explicit destructor call ([class.dtor]/16, /18) or a
+  pseudo-destructor call ([expr.call]/4) ended while the allocation lives on (MODEL.md 9.1): an access through a glvalue to
+  one or to a subobject of one is undefined ([basic.life]/8, `checkEnded`), a member function call for one too ([basic.life]/7),
+  and so is a later destruction of one of class type ([class.dtor]/18, [basic.life]/11; `checkDestroyEnded`). A member of a
+  union that was its active member gets none: its union has no active member instead (`endLifetime`, `endActive`). -/
+  ended : List (List Nat) := []
 
 /-- An exception in flight ([except.throw]): where the search for a handler ended, at the throw
 (`raise`), and how far the stack is unwound on the way there ([except.ctor]). `guard` is the guard that
@@ -481,6 +487,43 @@ def location (L : Layouts) (ty : Ty) (i : Nat) : Nat :=
 abbrev unionSteps (L : Layouts) (root : Ty) (pre : List Nat) (path : List Nat) : List (List Nat × Nat) :=
   L.unionSteps root pre path
 
+/-- S61: an entry of `Alloc.ended` at or above the canonical path `p`: the object there, or one it is a subobject of, is
+outside the lifetime an explicit destructor call or a pseudo-destructor call ended. -/
+def endedAlong (a : Alloc) (p : List Nat) : Bool := a.ended.any (·.isPrefixOf p)
+
+/-- S61: [basic.life]/8: an access through a glvalue to an object whose lifetime an explicit destructor call or a
+pseudo-destructor call ended, or to a subobject of one (`Alloc.ended`), "the glvalue is used to access the object". -/
+def checkEnded (a : Alloc) (l : Loc) : M Unit :=
+  if endedAlong a l.path then
+    ub "[basic.life]/8" "access to an object after an explicit destructor call or a pseudo-destructor call ended its lifetime"
+  else pure ()
+
+/-- S61: the first object of class type at or below (`strict`: below) the canonical path `p`, in the order of `Alloc.ended`,
+whose lifetime an explicit destructor call ended and which the destruction of the object at `p` destroys: not one within a
+member of a union, which no destructor destroys ([class.dtor]/13, S60); `none` if there is none. -/
+def endedWithin (L : Layouts) (a : Alloc) (p : List Nat) (strict : Bool) : Option (List Nat) :=
+  a.ended.find? fun q => p.isPrefixOf q && (!strict || q.length > p.length) &&
+    (match L.typeAt a.ty q with | .classT _ => true | _ => false) && (unionSteps L a.ty p (q.drop p.length)).isEmpty
+
+/-- S61 (MODEL.md 9.1 [I]): the destruction of the object at `l` (at block exit, at the end of a full-expression, at
+termination, by the destructor of an object it is a subobject of, or by an explicit call) destroys an object of class type
+whose lifetime an explicit destructor call ended: undefined by [class.dtor]/18 ("if the destructor is invoked for an object
+whose lifetime has ended"), and for a class with a non-trivial destructor by [basic.life]/11 too ("This is true even if the
+block is exited with an exception"); [I] for a trivial destructor as well, which [class.dtor]/14 invokes implicitly too, as
+[expr.prim.id.dtor]/3's `C().C::~C()` and [class.dtor]/18's example have it (docs/UNCLEAR.md). `strict`: below `l` only. -/
+def checkDestroyEnded (prog : Program) (l : Loc) (strict : Bool := false) : M Unit := do
+  let a ← getAlloc l.alloc
+  if a.ended.isEmpty then return
+  let L := (← get).layouts
+  match endedWithin L a l.path strict with
+  | some q =>
+    let nontrivial : Bool := match L.typeAt a.ty q with | .classT id => (prog.dtors.find? (·.cls == id)).isSome | _ => false
+    if nontrivial then
+      ub "[class.dtor]/18, [basic.life]/11" "an object of a class with a non-trivial destructor whose lifetime an explicit destructor call ended is destroyed again"
+    else
+      ub "[class.dtor]/18" "an object whose lifetime an explicit destructor call ended is destroyed again, its trivial destructor invoked (MODEL.md 9.1 [I])"
+  | none => pure ()
+
 /-- [class.union.general]/2: an access to a member of a union is to an object within its lifetime
 only if the member is active ([basic.life]/8); reading the union's record of it is part of the
 value computation. -/
@@ -518,9 +561,11 @@ def setActive (alloc : Nat) (pre : List Nat) (k : Nat) : M Unit := do
   | _ => pure ()
   let n := L.cellCount (L.typeAt a.ty pre)
   let cells := (List.range n).foldl (fun cs j => if j == 0 then cs.set! ti (some (.int (Int.ofNat k))) else cs.set! (ti + j) none) a.cells
-  -- a new object: the construction states of the members' objects before are gone (MODEL.md 9.1)
+  -- a new object: the construction states of the members' objects before are gone (MODEL.md 9.1), and so are the ends of
+  -- lifetimes explicit calls gave them (S61)
   let states := a.states.filter fun (q, _) => !(pre.isPrefixOf q && q.length > pre.length)
-  modify fun s => { s with allocs := s.allocs.set! alloc { a with cells := cells, states := states },
+  let ended := a.ended.filter fun q => !(pre.isPrefixOf q && q.length > pre.length)
+  modify fun s => { s with allocs := s.allocs.set! alloc { a with cells := cells, states := states, ended := ended },
                            writes := (alloc, location L a.ty ti) :: s.writes }
 
 /-- S57: end the lifetime of the active member of the union object at `pre`, if any: its record of the active member and
@@ -533,7 +578,8 @@ def endActive (alloc : Nat) (pre : List Nat) : M Unit := do
   let n := L.cellCount (L.typeAt a.ty pre)
   let cells := (List.range n).foldl (fun cs j => cs.set! (ti + j) none) a.cells
   let states := a.states.filter fun (q, _) => !(pre.isPrefixOf q && q.length > pre.length)
-  modify fun s => { s with allocs := s.allocs.set! alloc { a with cells := cells, states := states },
+  let ended := a.ended.filter fun q => !(pre.isPrefixOf q && q.length > pre.length)
+  modify fun s => { s with allocs := s.allocs.set! alloc { a with cells := cells, states := states, ended := ended },
                            writes := (alloc, location L a.ty ti) :: s.writes }
 
 /-- The record of the dynamic type of the object at `l` of a polymorphic class (`Val.dyn`), in the
@@ -769,6 +815,8 @@ def checkLifetimeCall (l : Loc) : M Unit := do
   match stateOf (← get).layouts a l.path with
   | some .unconstructed | some .destructed => ub "[basic.life]/7" "a member function called for an object outside its lifetime"
   | _ => pure ()
+  -- S61: one whose lifetime an explicit destructor call ended, or within one (`Alloc.ended`)
+  if endedAlong a l.path then ub "[basic.life]/7" "a member function called for an object outside its lifetime"
 
 /-- [class.cdtor]/3: a conversion of a pointer or glvalue designating the object at `l` of class `cls` to
 its base class `b`: the construction of each base class subobject of a class derived from `b` has begun
@@ -934,6 +982,7 @@ def readAt (l : Loc) (ty : Ty) : M Val := do
   if ty != .basic .nullptrT then checkConstRead l (match a.ty, l.path with | .ref .., [] => true | _, _ => false)
   checkAccess a l ty
   checkActive l
+  checkEnded a l
   let L := (← get).layouts
   let i := L.cellIndex a.ty l.path
   match ty with
@@ -967,6 +1016,7 @@ def readUChar (l : Loc) : M Val := do
   checkConstRead l false
   checkAccess a l (.basic .uchar)
   checkActive l
+  checkEnded a l
   let L := (← get).layouts
   let i := L.cellIndex a.ty l.path
   modify fun s => { s with reads := (l.alloc, location L a.ty i) :: s.reads }
@@ -999,6 +1049,7 @@ def writeAt (l : Loc) (ty : Ty) (v : Val) : M Unit := do
   if (← get).cunspec.any (·.2 == l.alloc) then notConst .unknownRef
   checkAccess a l ty
   checkActive l false
+  checkEnded a l
   -- [dcl.type.cv]/4: a modification of a const object during its lifetime ([expr.assign], [expr.post.incr],
   -- [expr.pre.incr]); initialization is not one (`storeVal`)
   if constInEffect (← get).layouts a l.path then
@@ -1792,6 +1843,85 @@ def termDecide (c : Ctx) (xs : List Nat) : M Unit := do
 def outsideVar (id : Obj) (g : Bool) (named : Bool := false) : M Loc := outsideVarF 1000 id g named
 
 
+/-- S61: the end of the lifetime of the object at `l` that an explicit destructor call gives once the destructor completes
+([basic.life]/2: it ended when the call started; [class.dtor]/18) and a pseudo-destructor call gives ([expr.call]/4): a member
+of a union that is its active member leaves the union without an active member (`endActive`; an assignment can then make a
+member active, [class.union.general]/5), and one that is not active is no object to end ([basic.life]/2); any other object
+gets its entry in `Alloc.ended` (MODEL.md 9.1). -/
+def endLifetime (l : Loc) : M Unit := do
+  let a ← getAlloc l.alloc
+  let L := (← get).layouts
+  match (unionSteps L a.ty [] l.path).getLast? with
+  | some (pre, k) =>
+    if pre ++ [k] == l.path then
+      match a.cells[L.cellIndex a.ty pre]? with
+      | some (some (.int v)) => if v == Int.ofNat k then endActive l.alloc pre
+      | _ => pure ()
+    else markEnded a
+  | none => markEnded a
+where
+  markEnded (a : Alloc) : M Unit :=
+    if a.ended.contains l.path then pure ()
+    else modify fun s => { s with allocs := s.allocs.set! l.alloc { a with ended := l.path :: a.ended } }
+
+/-- The final overrider a virtual call of `f0` for the subobject at `loc` of class `cls` runs ([expr.call]/2, [class.virtual]/2),
+from the record of the dynamic type of that subobject (`readDyn`: the class `d`, its phase, the record's path `q` from the
+object of class `d` and that object's path `o`), with [class.cdtor]/4's and [class.base.init]/18's checks: the function, the
+canonical path of its `this`, and the conversion of a covariant result (S61: factored out of `.mcall`'s evaluation, which an
+explicit call of a virtual destructor shares). -/
+def virtualFinal (prog : Program) (L : Layouts) (a : Alloc) (loc : Loc) (cls : Lookup.ClassId) (f0 : Lookup.FunId) (v : VCall)
+    (d : Lookup.ClassId) (ph : DynPhase) (q o : List Nat) : M (Lookup.FunId × List Nat × Option (Lookup.ClassId × List Nat)) := do
+    -- [class.cdtor]/4: during the construction or destruction of the object of class `d`, a
+    -- virtual call through an explicit class member access whose object expression refers to
+    -- an object of a class derived from `d` is undefined; through `(*this)`, [I] it calls
+    -- the final overrider in `d` if `d` has one
+    if v.explicit && !derivesFrom L 1000 d v.cls then
+      ub "[class.cdtor]/4" "a virtual function called through an object expression that refers to the complete object of the object under construction or destruction, not to it or a base class subobject of it"
+    -- [class.base.init]/18: the record, shared with a base class subobject, holds that base
+    -- class constructed: the object's own constructor has not completed its base class
+    -- subobjects' initializations
+    else if ph == .constructed && d != cls && derivesFrom L 1000 cls d then
+      ub "[class.base.init]/18" "a member function called before the mem-initializers for base classes have completed"
+    else
+      -- the subobject of the function's class called on, by its canonical path `sub` in a
+      -- most derived object of the recorded class (MODEL.md 14 [I]): the record's path
+      -- without the way down the primary bases from that subobject to the record; the
+      -- recorded class's object is at the record's `o`, and the subobject called on is its
+      -- subobject at `sub`, through a virtual base class the most derived object's
+      let table (k : Lookup.ClassId) : List FinalOverrider :=
+        ((prog.vtables.find? (·.cls == k)).map (·.entries)).getD []
+      let found ← match recordSub q (L.recordPath 1000 cls) with
+        | some (.inl sub) =>
+          if L.canon a.ty (o ++ sub) != loc.path then
+            stop (.internal "a record of the dynamic type that does not belong to the object")
+          else pure (((table d).find? fun e => e.fn == f0 && e.sub == sub).map (·, true))
+        -- [I] (MODEL.md 14) the record, shared down the primary base classes, holds a base
+        -- class whose destructor runs, reached through a call of a member function of the
+        -- class called on (`f()` in it, not an explicit class member access, which /4 makes
+        -- undefined above): the final overrider in that base class of the function `f0`
+        -- overrides there ([class.cdtor]/4's first sentence)
+        | some (.inr rel) =>
+          if d == cls || !derivesFrom L 1000 cls d || L.canon a.ty (loc.path ++ rel) != L.canon a.ty o then
+            stop (.internal "a record of the dynamic type that does not belong to the object")
+          else match overriddenEntry (table d) (table cls) f0 q with
+            | some e =>
+              if (prog.def? e.final).map (·.ret) != (prog.def? f0).map (·.ret) then
+                stop (.limit "a virtual call during destruction whose final overrider in the class under destruction has another return type is not modelled")
+              else pure (some (e, false))
+            | none => pure none
+        | none => stop (.internal "a record of the dynamic type that does not belong to the object")
+      match found with
+      | some (e, conv) =>
+        -- [class.abstract]/6: a virtual call of a pure virtual function, from a
+        -- constructor or destructor of an abstract class
+        if e.pure then ub "[class.abstract]/6" "a virtual call of a pure virtual function"
+        -- `this`: the final overrider's subobject of the recorded class's object, through a
+        -- virtual base class the most derived object's (the Itanium `this` adjustment by the
+        -- virtual base offset)
+        else pure (e.final, L.canon a.ty (o ++ e.this), if conv then e.ret else none)
+      | none => ub "[class.cdtor]/4" "a virtual call during destruction of a function that the class under destruction does not have"
+
+
 mutual
 
 /-- Runs a full-expression: the temporaries it creates are destroyed as its last step, in the
@@ -1830,6 +1960,8 @@ def destroyAll (fuel : Nat) (c : Ctx) (allocs : List Nat) : M Unit :=
     for a in allocs do
       let al ← getAlloc a
       if al.live && needsDtor c.prog al.ty then destroyObj fuel c { alloc := a, path := [] } al.ty
+      -- S61: a trivial destructor invoked for an object an explicit destructor call destroyed (MODEL.md 9.1 [I])
+      else if al.live then checkDestroyEnded c.prog { alloc := a, path := [] }
     kill allocs
 
 /-- The end of the parameters `ps` whose lifetime ends when their function exits ([expr.call]/7; `paramAtEnd`
@@ -1874,7 +2006,10 @@ elements in the reverse order of their construction ([class.dtor]/13). -/
 def destroyObj (fuel : Nat) (c : Ctx) (loc : Loc) (ty : Ty) (complete : Bool := true) : M Unit :=
   match fuel with
   | 0 => stop (.limit "evaluation nested too deeply")
-  | fuel + 1 =>
+  | fuel + 1 => do
+    -- S61: an object, or a subobject it destroys, whose lifetime an explicit destructor call ended ([class.dtor]/18,
+    -- [basic.life]/11; MODEL.md 9.1 [I] for a trivial destructor)
+    if (match ty with | .array .. | .classT _ => true | _ => false) then checkDestroyEnded c.prog loc
     match ty with
     | .array _ et n =>
       if needsDtor c.prog et then
@@ -1902,6 +2037,8 @@ def destroyObj (fuel : Nat) (c : Ctx) (loc : Loc) (ty : Ty) (complete : Bool := 
             modify fun s => { s with reads := before.reads, writes := before.writes }
           | none => stop (.internal "no definition of the destructor")
         | none => pure ()
+        -- S61: a subobject its body destroyed by an explicit call, which the destructor destroys again
+        checkDestroyEnded c.prog loc true
         let part (pc : List Nat × Lookup.ClassId) : M Unit :=
           destroyObj fuel c { loc with path := loc.path ++ pc.1 } (.classT pc.2) (!plan.subParts.contains pc.1)
         (plan.parts.take plan.members).forM part
@@ -2525,6 +2662,67 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
     | .opCall rev (.mcall cls f obj args _ o vc) s =>
       evalR fuel c (.mcall cls f obj args ((s == .reversed) != rev) o vc)
     | .opCall .. => stop (.internal "an operator call that is not a member function call")
+    -- S61: an explicit destructor call ([class.dtor]/16, [expr.call]/4)
+    | .dtorCall cls f0 obj vc => do
+      -- the object the object expression refers to, then its conversions to the destructor's class, as for a member
+      -- function call (`.mcall`)
+      let (oe, steps) := peelBases (← get).layouts 1000 obj
+      let oloc ← evalL fuel c oe
+      let loc ← steps.foldlM (fun l (cls, k) => memberStep c.prog l cls k) oloc
+      let a ← liveAlloc loc.alloc
+      let L := (← get).layouts
+      -- [class.dtor]/16: "if the object is not of the destructor's class type and not of a class derived from the
+      -- destructor's class type ..., the program has undefined behavior" (through a null pointer value, indirection's,
+      -- [expr.unary.op]/1)
+      if L.typeAt a.ty loc.path != .classT cls then
+        ub "[class.dtor]/16" "a destructor invoked for an object that is not of its class or of a class derived from it"
+      -- in the constant mode, [expr.const.core]/2: "an invocation of a destructor ... for an object whose lifetime did not
+      -- begin within the evaluation of E"
+      if (← outsideOf loc.alloc).isSome || (← get).cunspec.any (·.2 == loc.alloc) then notConst .destruction
+      -- [class.dtor]/18: "the behavior is undefined if the destructor is invoked for an object whose lifetime has ended":
+      -- by an explicit call, or by the destructor call that started ([basic.life]/2), its destruction under way or done
+      if endedAlong a loc.path || (match stateOf L a loc.path with
+          | some .startedDestructing | some .destructingBases | some .destructed => true
+          | _ => false) then
+        ub "[class.dtor]/18" "a destructor invoked for an object whose lifetime has ended"
+      -- "subject to the usual rules for member functions" ([class.dtor]/16): [class.base.init]/18, [basic.life]/7 (a
+      -- member of a union that is not active, or an object whose construction has not begun)
+      checkBaseInit oloc
+      checkLifetimeCall loc
+      -- the object destroyed: for a virtual call ([expr.call]/2) the final overrider's, the most derived object of the
+      -- class the record of the dynamic type holds ([class.cdtor]/4 during construction or destruction)
+      let tl ← match vc with
+        | none => pure loc
+        | some v => do
+          match ← readDyn loc with
+          | none => ub "[basic.life]/7" "a member function called for an object outside its lifetime"
+          | some (_, .started, _, _) =>
+            ub "[class.base.init]/18" "a member function called before the mem-initializers for base classes have completed"
+          | some (d, ph, q, o) => do
+            let (_, thisPath, _) ← virtualFinal c.prog L a loc cls f0 v d ph q o
+            checkSibling oloc
+            pure { loc with path := thisPath }
+      match L.typeAt a.ty tl.path with
+      | .classT k =>
+        -- [class.dtor]/13: the virtual base class subobjects destroyed only if `k` is the most derived class, the object
+        -- not a base class subobject (`latticeRoot`)
+        destroyObj fuel c tl (.classT k) (latticeRoot L a.ty tl.path == tl.path)
+        endLifetime tl
+        pure .void
+      | _ => stop (.internal "the final overrider of a destructor for an object that is not of a class type")
+    -- S61: a pseudo-destructor call ([expr.call]/4): it destroys the object of scalar type the object expression denotes
+    -- ([basic.life]/2); a prvalue's is evaluated, with no effect ([expr.prim.id.dtor]/3: `0 .T::~T()`)
+    | .pseudoDtor _ glv obj => do
+      if !glv then
+        let _ ← evalR fuel c obj
+        return .void
+      let loc ← evalL fuel c obj
+      let _ ← liveAlloc loc.alloc
+      -- in the constant mode, [expr.const.core]/2: "a function call whose postfix-expression names a pseudo-destructor
+      -- ..., for an object whose lifetime did not begin within the evaluation of E"
+      if (← outsideOf loc.alloc).isSome || (← get).cunspec.any (·.2 == loc.alloc) then notConst .destruction
+      endLifetime loc
+      pure .void
     | .throwE ty init => do
       constThrow
       -- [except.throw]/3: the exception object, an object with dynamic storage duration, copy-initialized
@@ -2853,56 +3051,7 @@ def invoke (fuel : Nat) (c : Ctx) (e : TExpr) (result : Option Loc) (complete : 
               if derivesFrom L 1000 d cls then pure (f0, loc.path, none)
               else ub "[class.base.init]/18" "a member function called before the mem-initializers for base classes have completed"
             | none, _ => pure (f0, loc.path, none)
-            | some v, some (some (d, ph, q, o)) =>
-              -- [class.cdtor]/4: during the construction or destruction of the object of class `d`, a
-              -- virtual call through an explicit class member access whose object expression refers to
-              -- an object of a class derived from `d` is undefined; through `(*this)`, [I] it calls
-              -- the final overrider in `d` if `d` has one
-              if v.explicit && !derivesFrom L 1000 d v.cls then
-                ub "[class.cdtor]/4" "a virtual function called through an object expression that refers to the complete object of the object under construction or destruction, not to it or a base class subobject of it"
-              -- [class.base.init]/18: the record, shared with a base class subobject, holds that base
-              -- class constructed: the object's own constructor has not completed its base class
-              -- subobjects' initializations
-              else if ph == .constructed && d != cls && derivesFrom L 1000 cls d then
-                ub "[class.base.init]/18" "a member function called before the mem-initializers for base classes have completed"
-              else
-                -- the subobject of the function's class called on, by its canonical path `sub` in a
-                -- most derived object of the recorded class (MODEL.md 14 [I]): the record's path
-                -- without the way down the primary bases from that subobject to the record; the
-                -- recorded class's object is at the record's `o`, and the subobject called on is its
-                -- subobject at `sub`, through a virtual base class the most derived object's
-                let table (k : Lookup.ClassId) : List FinalOverrider :=
-                  ((c.prog.vtables.find? (·.cls == k)).map (·.entries)).getD []
-                let found ← match recordSub q (L.recordPath 1000 cls) with
-                  | some (.inl sub) =>
-                    if L.canon a.ty (o ++ sub) != loc.path then
-                      stop (.internal "a record of the dynamic type that does not belong to the object")
-                    else pure (((table d).find? fun e => e.fn == f0 && e.sub == sub).map (·, true))
-                  -- [I] (MODEL.md 14) the record, shared down the primary base classes, holds a base
-                  -- class whose destructor runs, reached through a call of a member function of the
-                  -- class called on (`f()` in it, not an explicit class member access, which /4 makes
-                  -- undefined above): the final overrider in that base class of the function `f0`
-                  -- overrides there ([class.cdtor]/4's first sentence)
-                  | some (.inr rel) =>
-                    if d == cls || !derivesFrom L 1000 cls d || L.canon a.ty (loc.path ++ rel) != L.canon a.ty o then
-                      stop (.internal "a record of the dynamic type that does not belong to the object")
-                    else match overriddenEntry (table d) (table cls) f0 q with
-                      | some e =>
-                        if (c.prog.def? e.final).map (·.ret) != (c.prog.def? f0).map (·.ret) then
-                          stop (.limit "a virtual call during destruction whose final overrider in the class under destruction has another return type is not modelled")
-                        else pure (some (e, false))
-                      | none => pure none
-                  | none => stop (.internal "a record of the dynamic type that does not belong to the object")
-                match found with
-                | some (e, conv) =>
-                  -- [class.abstract]/6: a virtual call of a pure virtual function, from a
-                  -- constructor or destructor of an abstract class
-                  if e.pure then ub "[class.abstract]/6" "a virtual call of a pure virtual function"
-                  -- `this`: the final overrider's subobject of the recorded class's object, through a
-                  -- virtual base class the most derived object's (the Itanium `this` adjustment by the
-                  -- virtual base offset)
-                  else pure (e.final, L.canon a.ty (o ++ e.this), if conv then e.ret else none)
-                | none => ub "[class.cdtor]/4" "a virtual call during destruction of a function that the class under destruction does not have"
+            | some v, some (some (d, ph, q, o)) => virtualFinal c.prog L a loc cls f0 v d ph q o
             | some _, _ => stop (.internal "a virtual call for an object of a class that is not polymorphic")
           -- the construction states (MODEL.md 9.1), for every class: [class.base.init]/18 for the object the
           -- object expression refers to, [basic.life]/7 for the one called on, and [class.cdtor]/4 for a
@@ -3495,7 +3644,7 @@ def termCopy (prog : Program) (rt : State) (o : Obj) (self : Nat) (al : Alloc) :
   let m ← (cellTargets al.cells).mapM fun x => do pure (x, ← termTarget prog rt self b x)
   let bl ← getAlloc b
   modify fun s => { s with allocs := s.allocs.set! b { bl with cells := al.cells.map (termCell fun x => (m.lookup x).getD x),
-                                                               states := al.states, const := al.const } }
+                                                               states := al.states, const := al.const, ended := al.ended } }
   pure b
 
 /-- S58: [expr.const.defns]/3's hypothetical expression `E` "whose only effect is to destroy" the object `o` with static
@@ -3598,6 +3747,8 @@ def termPass (c : Ctx) (q : ConstQuery) (depth : Nat) : Nat → List (Nat × Nat
     let n0 := (← get).constructed.length
     let al ← getAlloc a
     if al.live && needsDtor c.prog al.ty then destroyObj depth c { alloc := a, path := [] } al.ty
+    -- S61: a trivial destructor invoked for an object an explicit destructor call destroyed (MODEL.md 9.1 [I])
+    else if al.live then checkDestroyEnded c.prog { alloc := a, path := [] }
     let st ← get
     let fresh := st.constructed.take (st.constructed.length - n0)
     termPass c q depth fuel (termMerge (fresh.map fun x => (x, termGroup c.prog q st x)) rest)

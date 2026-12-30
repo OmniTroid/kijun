@@ -388,6 +388,16 @@ inductive TExpr where
   | fullStart : TExpr
   /-- In a list of initializations: the end of the full-expression the matching `fullStart` began. -/
   | fullEnd : TExpr
+  /-- S61: an explicit destructor call ([class.dtor]/16, [expr.call]/4): the class whose destructor the destructor name
+  denotes and its destructor, the glvalue of the object (converted to that class, a base class subobject for a qualified
+  call naming a base class), and for a virtual call ([expr.call]/2: an unqualified destructor name of a class whose destructor is virtual,
+  [class.virtual]/16) the class of the object expression. A prvalue of type `void`. -/
+  | dtorCall : ClassId → Lookup.FunId → TExpr → Option VCall → TExpr
+  /-- S61: a function call whose postfix-expression names a pseudo-destructor ([expr.call]/4, [expr.prim.id.dtor]/2): the
+  scalar type, whether the object expression is a glvalue, whose object of scalar type the call destroys ([basic.life]/2),
+  and the object expression (a prvalue is evaluated and destroys nothing, [expr.prim.id.dtor]/3's `0 .T::~T()`). A prvalue
+  of type `void`. -/
+  | pseudoDtor : Ty → Bool → TExpr → TExpr
 
 mutual
 inductive TStmt where
@@ -780,6 +790,11 @@ inductive NotConstant where
   constant expressions, that an id-expression of the evaluation names, or the unspecified object a reference not usable in
   constant expressions is treated as binding to (/9; S56). -/
   | virtualUnknown
+  /-- [expr.const.core]/2: "an invocation of a destructor ... or a function call whose postfix-expression names a
+  pseudo-destructor ..., in either case for an object whose lifetime did not begin within the evaluation of E": in the
+  machine's constant mode, an explicit destructor call or a pseudo-destructor call for an object of an allocation it made
+  for an object whose lifetime did not begin within the evaluation (S61). -/
+  | destruction
   /-- [expr.dynamic.cast]/10: a failed cast to a reference type throws an exception of a type that would match a handler
   of type `std::bad_cast`: "a construction of an exception object, unless the exception object ... [is] destroyed
   within the evaluation of E" ([expr.const.core]/2), there being no handler within a constant evaluation of the
@@ -915,7 +930,7 @@ def _root_.Cxx.TExpr.kids : TExpr → List TExpr
   | .bitNot _ a | .logNot a | .deref a | .refGlv a | .addr a | .enumConv _ _ a | .temp _ a | .constObj a | .extend _ _ _ a
   | .member _ _ a | .fromVoid _ a | .inThis _ a | .activate _ a | .base _ _ a | .upcast _ _ a | .downcast _ _ a | .downcastRef _ _ a | .asBase a
   | .target a | .memPtrConv _ _ a | .memPtrCast _ _ a | .dynCast _ _ a | .dynCastRef _ _ a | .throwE _ a
-  | .typeidDyn _ _ a | .opCall _ a _ => [a]
+  | .typeidDyn _ _ a | .opCall _ a _ | .dtorCall _ _ a _ | .pseudoDtor _ _ a => [a]
   | .farith _ _ a b _ | .fcmp _ _ a b _ | .arith _ _ a b _ | .shift _ _ a b | .cmp _ _ a b _ | .ptrAdd _ _ a b _
   | .index _ _ a b | .ptrDiff a b _ | .ptrCmp _ a b _ | .memPtrCmp _ _ a b _ | .logAnd a b | .logOr a b | .assign _ a b
   | .comma a b | .memAccess _ a b | .postIncr _ a b => [a, b]
@@ -5138,6 +5153,7 @@ def NotConstant.message : NotConstant → String
   | .dynUnknown => "it applies a dynamic_cast or typeid to a glvalue that refers to an object whose dynamic type is constexpr-unknown, a variable that is not usable in constant expressions ([expr.const.core]/2, /9)"
   | .dynUnknownVia => "a dynamic_cast or typeid it evaluates depends on the dynamic type of an object that is not usable in constant expressions, which the subset reads as constexpr-unknown ([expr.const.core]/2, /9; MODEL.md 9.2 [I])"
   | .virtualUnknown => "it invokes a virtual function for an object whose dynamic type is constexpr-unknown, an object that is not usable in constant expressions ([expr.const.core]/2, /9)"
+  | .destruction => "it invokes a destructor, or calls a pseudo-destructor, for an object whose lifetime did not begin within its evaluation ([expr.const.core]/2)"
   | .badCast => "a dynamic_cast to a reference type it evaluates fails and throws an exception of a type that would match a handler of type std::bad_cast, constructing an exception object its evaluation does not destroy ([expr.const.core]/2, [expr.dynamic.cast]/10)"
   | .badCastUnreachable => "a dynamic_cast to a reference type it evaluates fails and would throw an exception of type std::bad_cast, where no definition of the exception type is reachable ([expr.const.core]/2, [expr.dynamic.cast]/10)"
   | .badTypeid => "a typeid it evaluates applies to the null pointer value as the operand of '*' and throws an exception of a type that would match a handler of type std::bad_typeid, constructing an exception object its evaluation does not destroy ([expr.const.core]/2, [expr.typeid]/3)"
@@ -5232,6 +5248,10 @@ def whyNot (t : Target) (L : Layouts) (consts : Consts) (notUsable : VarId → B
     -- or one whose constant evaluation is not in the reference yet; S51), a virtual call by its possible targets
     | .call f _ _ | .ctor _ f _ _ | .inherit _ f _ _ _ _ _ => callWhy f false
     | .mcall _ f _ _ _ _ v => callWhy f v.isSome
+    -- S61: an explicit destructor call and a pseudo-destructor call: [expr.const.core]/2's bullet for an object whose
+    -- lifetime did not begin within the evaluation, the invocation of the destructor, the plan of destruction and the
+    -- lifetimes they end are the machine's constant mode's (`NotConstant.destruction`, `constDtor`)
+    | .dtorCall .. | .pseudoDtor .. => .constexprCall
     | .throwE .. | .rethrow => .exception
     | .assign .. | .compound .. | .postIncr .. => .modification
     | .load _ lv =>
@@ -5721,6 +5741,82 @@ def memberAmbiguous (n : String) : String := s!"'{n}' is a member of an ambiguou
 /-- [class.access.base]/6: the object expression of a member access does not convert to a pointer to
 the designating class, an ambiguous base of its class. -/
 def designatingAmbiguous (n : String) : String := s!"the class '{n}' is named in is an ambiguous base class of the object's class"
+
+/-- S61: the type the type-name `n` of a member-qualified destructor name denotes by the search in the scope of the class
+`c` ([basic.lookup.qual.general]/3, /4: types only, at the point of analysis, as `E.m`'s search; discarded where it finds
+nothing or is ambiguous), and whether it is accessible ([class.access.general]/4). -/
+def Env.dtorClassLookup (env : Env) (c : ClassId) (n : String) : Option (Ty × Bool) :=
+  -- the class's own scope, its injected-class-name included ([class.pre]/2), which `.memberTypes` leaves to `.own`
+  if (Lookup.classifyAt env.log env.point env.access (.own c) n).injected then some (.classT c, true) else
+  let f := Lookup.classifyAt env.log env.point env.access (.memberTypes c) n
+  match f.kind with
+  | .type t _ _ => if f.ambiguous then none else some (t, Lookup.memberTypeAccessibleAt env.log env.point env.access c n)
+  | _ => none
+
+/-- S61: a scalar type, whose destructor name names a pseudo-destructor ([expr.prim.id.dtor]/1, /2; [basic.types.general]/9:
+arithmetic, enumeration, pointer, pointer-to-member and `std::nullptr_t` types). -/
+def scalarTy : Ty → Bool
+  | .basic .void => false
+  | .basic _ | .enumT _ | .ptr .. | .memPtr .. => true
+  | _ => false
+
+/-- S61: whether an explicit destructor call is a virtual call ([expr.call]/2): the destructor is virtual and the destructor
+name has no nested-name-specifier `q` ([class.virtual]/16: "Explicit qualification with the scope operator suppresses the virtual
+call mechanism"), with the class `oc` of the object expression as written. -/
+def dtorVCall (virt : Bool) (q : Option Ty) (oc : ClassId) : Option VCall :=
+  if virt && q.isNone then some { cls := oc, explicit := true } else none
+
+/-- S61: a function call with no arguments whose postfix-expression is the class member access `obj.N::~T` (`q` the type
+`N` nominates; `found` what the parser's lookups of `T` found, `mq` whether `T` is member-qualified; `Expr.dtorName`).
+[basic.lookup.qual.general]/4: the member-qualified `T` is also searched for in the object expression's class, and the
+type-name shall denote its lookup context (`N`'s type, else the object expression's), ignoring cv-qualification, under at
+least one of the lookups. [expr.ref]/4: for an object expression of scalar type, the pseudo-destructor of that same type,
+[expr.call]/4's call destroying its object ([basic.life]/2), `TExpr.pseudoDtor`; /5: otherwise one of complete class type,
+whose destructor ([class.dtor]/16: the type-name denotes the destructor's class) is that of the class or, by a qualified
+name, of a base class of it ([class.access.base]/6, [class.member.lookup]), potentially invoked ([class.dtor]/14: not deleted,
+accessible from the context of the call, the naming class the destructor's, [class.protected]/1 by the object expression's
+class); a prvalue is materialized ([class.temporary]/2) and its own destructor checked ([class.temporary]/1). A call of a
+virtual destructor by an unqualified name is a virtual call ([expr.call]/2, [class.virtual]/16), `TExpr.dtorCall`. -/
+def Env.dtorCallOf (env : Env) (obj : R) (q : Option Ty) (n : String) (found : Option Ty) (mq : Bool) : Except Err R := do
+  let ty := obj.ty
+  let ctx := q.getD ty
+  let inClass ← match mq, ty with
+    | true, .classT c =>
+      if !env.accessOk c then err env incompleteAccess   -- [expr.ref]/5
+      else match env.dtorClassLookup c n with
+        | some (t, true) => pure (some t)
+        | some (_, false) => err env s!"'{n}' is a private or protected member"
+        | none => pure none
+    | _, _ => pure none
+  let named := [found, inClass].filterMap id
+  if named.isEmpty then
+    return ← err env s!"no type named '{n}' is found for the destructor name '~{n}' ([basic.lookup.qual.general]/4)"
+  if !named.contains ctx then
+    return ← err env s!"the type-name '{n}' after '~' does not denote the type of its lookup context, the object expression's or the one the nested-name-specifier nominates ([basic.lookup.qual.general]/4)"
+  let void (e : TExpr) : R := { e := e, ty := .basic .void, cat := .prvalue }
+  match ty with
+  | .classT oc =>
+    if !env.accessOk oc then return ← err env incompleteAccess   -- [expr.ref]/5
+    let .classT dc := ctx
+      | err env s!"the destructor name '~{n}' names the pseudo-destructor of a scalar type, which is not a member of the object expression's class ([expr.ref]/5)"
+    if !env.reaches oc dc then return ← err env s!"'~{n}' is not a member of the object's class ([class.dtor]/16, [class.access.base]/6)"
+    let some ci := env.cls? dc | err env "the destructor of an incomplete class is called"
+    if ci.dtorDeleted then return ← err env "the destructor called is deleted ([class.dtor]/14, [dcl.fct.def.delete]/2)"
+    if !env.memberOk dc ci.dtorAccess dc (some oc) then
+      return ← err env "the destructor called is private or protected ([class.dtor]/14, [class.access.base]/5, [class.protected]/1)"
+    if obj.cat == .prvalue then env.dtorCheck obj.ty        -- [class.temporary]/1
+    let oe := match obj.cat with
+      | .prvalue => tempOf obj.const obj.ty obj.e
+      | _ => obj.e
+    let some p := env.path? oc dc | err env (designatingAmbiguous ("~" ++ n))
+    let vc := dtorVCall ci.dtorVirtual q oc
+    pure (void (.dtorCall dc ci.dtor (env.toBase oc p oe) vc))
+  | t =>
+    if !scalarTy t then
+      return ← err env s!"the object expression of the destructor name '~{n}' is neither of scalar nor of class type ([expr.ref]/4, /5)"
+    if ctx != t then
+      return ← err env s!"'~{n}' does not name the pseudo-destructor of the object expression's type ([expr.ref]/4)"
+    pure (void (.pseudoDtor t (obj.cat != .prvalue) obj.e))
 
 /-- Class member access to a data member ([expr.ref]): the object `obj`, of class `cls`, and the
 member `n` looked up in class `desig`, which is `cls` or, named by a nested-name-specifier, a base
@@ -6518,6 +6614,21 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
       | .ptr c pt, .ptrAdd et false p i _ =>
         pure { e := .deref (.index et intFirst p i), ty := pt, cat := cat, const := c }
       | _, _ => err env "subscript requires a pointer or array and an integer"
+    -- S61: a call whose postfix-expression is a destructor name ([expr.call]/4, [expr.prim.id.dtor]); a destructor has no
+    -- parameters ([class.dtor]/1), the pseudo-destructor is a "function of () returning void" ([expr.ref]/4)
+    | .call (.dtorName a arrow q n found mq) args => do
+      if !args.isEmpty then return ← err env s!"the destructor or pseudo-destructor '~{n}' is called with arguments ([class.dtor]/1, [expr.ref]/4)"
+      let r ← elabExpr fuel env a
+      -- [expr.ref]/2: E1->E2 is (*(E1)).E2
+      let obj ← (if arrow then
+          let p := rvalue r
+          match p.ty with
+          | .ptr c pt => pure { e := .deref p.e, ty := pt, cat := .lvalue, const := c }
+          | _ => err env "the operand of '->' is not a pointer"
+        else pure r : Except Err R)
+      env.dtorCallOf obj q n found mq
+    | .dtorName _ _ _ n _ _ =>
+      err env s!"the destructor name or pseudo-destructor '~{n}' is not the postfix-expression of a function call ([expr.prim.id.dtor]/2, [expr.ref]/4, /8.3)"
     | .call f args => do
       -- [expr.prim.id.general]/2: a member function named without an object expression, where
       -- the current class is the designating class or derived from it, is called for (*this);
@@ -10915,6 +11026,8 @@ def _root_.Cxx.TExpr.numberExt (own : Bool) : Nat → Nat → TExpr → Nat × T
       else one (.extend tmp g t) a
     | .load t a => one (.load t) a
     | .decay a => one .decay a
+    | .dtorCall c f a v => one (fun a => .dtorCall c f a v) a
+    | .pseudoDtor t g a => one (.pseudoDtor t g) a
     | .intConv b a => one (.intConv b) a
     | .ptrToBool a => one .ptrToBool a
     | .floatConv b b' a => one (.floatConv b b') a

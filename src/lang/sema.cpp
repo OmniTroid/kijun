@@ -4881,6 +4881,108 @@ struct Sema {
     result(e);
     return done(true);
   }
+  // S61: the type the type-name `n` of a member-qualified destructor name denotes by the search in the scope of class `c`
+  // (types only, at the point), the class's own injected-class-name first, and whether it is accessible. Mirrors
+  // Env.dtorClassLookup.
+  bool dtorClassLookup(ClassId c, Str n, TypeId& t, bool& acc) {
+    if (!lk) return false;
+    lookup::Found o = lk->classifyAt(point, access.p, access.n, lookup::Lookup::Own, n, c);
+    if (o.injected) { t = types.classT(c); acc = true; return true; }
+    lookup::Found f = lk->classifyAt(point, access.p, access.n, lookup::Lookup::MemberTypes, n, c);
+    if (f.kind != lookup::Found::Type || f.ambiguous) return false;
+    t = f.ty;
+    acc = lk->memberAccessibleAt(point, access.p, access.n, c, n, true);
+    return true;
+  }
+  // S61: a scalar type (scalarTy in Elab.lean).
+  bool scalarTy(TypeId t) const {
+    switch (types[t].kind) {
+      case TyKind::Basic: return types[t].basic != Basic::Void;
+      case TyKind::Enum: case TyKind::Ptr: case TyKind::MemPtr: return true;
+      default: return false;
+    }
+  }
+  // S61: a call with no arguments whose postfix-expression is the destructor name `f` (EKind::DtorName) of the object
+  // `obj`: [basic.lookup.qual.general]/4, [expr.ref]/4, /5, [class.dtor]/14, /16, [expr.call]/2, /4. Mirrors Env.dtorCallOf.
+  bool dtorCallOf(R obj, const Expr& f, R& out) {
+    TypeId ty = obj.ty;
+    TypeId ctx = f.hasQ ? f.ty : ty;
+    Str n = f.member;
+    char msg[400];
+    bool hasC = false;
+    TypeId inClass = 0;
+    if (f.dtorMq && isClass(ty)) {
+      ClassId c = types[ty].cls;
+      if (!accessOk(c)) return err(incompleteAccess());   // [expr.ref]/5
+      bool acc;
+      if (dtorClassLookup(c, n, inClass, acc)) {
+        if (!acc) {
+          snprintf(msg, sizeof msg, "'%.*s' is a private or protected member", (int)n.n, n.p);
+          return err(msg);
+        }
+        hasC = true;
+      }
+    }
+    if (!f.hasF && !hasC) {
+      snprintf(msg, sizeof msg, "no type named '%.*s' is found for the destructor name '~%.*s' ([basic.lookup.qual.general]/4)", (int)n.n, n.p, (int)n.n, n.p);
+      return err(msg);
+    }
+    if (!((f.hasF && f.dtorF == ctx) || (hasC && inClass == ctx))) {
+      snprintf(msg, sizeof msg, "the type-name '%.*s' after '~' does not denote the type of its lookup context, the object expression's or the one the nested-name-specifier nominates ([basic.lookup.qual.general]/4)", (int)n.n, n.p);
+      return err(msg);
+    }
+    TypeId voidTy = types.basic(Basic::Void);
+    if (isClass(ty)) {
+      ClassId oc = types[ty].cls;
+      if (!accessOk(oc)) return err(incompleteAccess());   // [expr.ref]/5
+      if (!isClass(ctx)) {
+        snprintf(msg, sizeof msg, "the destructor name '~%.*s' names the pseudo-destructor of a scalar type, which is not a member of the object expression's class ([expr.ref]/5)", (int)n.n, n.p);
+        return err(msg);
+      }
+      ClassId dc = types[ctx].cls;
+      if (!reaches(oc, dc)) {
+        snprintf(msg, sizeof msg, "'~%.*s' is not a member of the object's class ([class.dtor]/16, [class.access.base]/6)", (int)n.n, n.p);
+        return err(msg);
+      }
+      const ClassInfo* ci = classById(dc);
+      if (!ci) return err("the destructor of an incomplete class is called");
+      if (ci->dtorDeleted) return err("the destructor called is deleted ([class.dtor]/14, [dcl.fct.def.delete]/2)");
+      if (!memberOk(dc, ci->dtorAccess, dc, oc))
+        return err("the destructor called is private or protected ([class.dtor]/14, [class.access.base]/5, [class.protected]/1)");
+      u32 oe = obj.e;
+      if (!obj.lvalue && !obj.xv) {
+        if (!dtorCheck(obj.ty)) return false;   // [class.temporary]/1
+        oe = tempOf(obj.c, obj.ty, obj.e);
+      }
+      BasePath p;
+      if (!pathOf(oc, dc, p)) {
+        snprintf(msg, sizeof msg, "the class '~%.*s' is named in is an ambiguous base class of the object's class", (int)n.n, n.p);
+        return err(msg);
+      }
+      u32 e = un(TK::DtorCall, toBase(oc, p, oe));
+      prog.exprs[e].cls = dc;
+      prog.exprs[e].fn = ci->dtor;
+      if (ci->dtorVirtual && !f.hasQ) {
+        prog.exprs[e].vcall = 2;
+        prog.exprs[e].vcls = oc;
+      }
+      out = R{e, voidTy, false, false, false};
+      return true;
+    }
+    if (!scalarTy(ty)) {
+      snprintf(msg, sizeof msg, "the object expression of the destructor name '~%.*s' is neither of scalar nor of class type ([expr.ref]/4, /5)", (int)n.n, n.p);
+      return err(msg);
+    }
+    if (ctx != ty) {
+      snprintf(msg, sizeof msg, "'~%.*s' does not name the pseudo-destructor of the object expression's type ([expr.ref]/4)", (int)n.n, n.p);
+      return err(msg);
+    }
+    u32 e = un(TK::PseudoDtor, obj.e);
+    prog.exprs[e].flag = obj.lvalue || obj.xv;
+    prog.exprs[e].value = ty;
+    out = R{e, voidTy, false, false, false};
+    return true;
+  }
   // A call of the member function `n` by a class member access of the object `obj` ([expr.ref]),
   // looked up in class `desig` (the object's class unless a nested-name-specifier names a base
   // class of it).
@@ -5517,6 +5619,16 @@ struct Sema {
       }
       case EKind::Call: {
         const Expr& f = ast.exprs[x.a];
+        // S61: a call whose postfix-expression is a destructor name ([expr.call]/4, [expr.prim.id.dtor])
+        if (f.kind == EKind::DtorName) {
+          char msg[320];
+          if (x.argsN != 0) {
+            snprintf(msg, sizeof msg, "the destructor or pseudo-destructor '~%.*s' is called with arguments ([class.dtor]/1, [expr.ref]/4)", (int)f.member.n, f.member.p);
+            return err(msg);
+          }
+          R obj;
+          return object(f.a, f.boolean, obj) && dtorCallOf(obj, f, out);
+        }
         // [expr.prim.id.general]/2: a member function named without an object expression, where
         // the current class is the designating class or derived from it, is called for (*this):
         // the class that declares it, the designating class and the lookup set
@@ -5688,6 +5800,11 @@ struct Sema {
       case EKind::Member: {
         R obj;
         return object(x.a, x.boolean, obj) && memberAccess(obj, x.member, out);
+      }
+      case EKind::DtorName: {
+        char msg[320];
+        snprintf(msg, sizeof msg, "the destructor name or pseudo-destructor '~%.*s' is not the postfix-expression of a function call ([expr.prim.id.dtor]/2, [expr.ref]/4, /8.3)", (int)x.member.n, x.member.p);
+        return err(msg);
       }
       case EKind::MemberQ: {
         R obj;
@@ -9364,6 +9481,8 @@ struct Sema {
       // [expr.const.core]/2: the invocation of a function (callWhy, S51), a virtual call by its possible targets
       case TK::Call: case TK::Ctor: case TK::Inherit: return callWhy(x.fn, false);
       case TK::MCall: return callWhy(x.fn, x.vcall != 0);
+      // S61: an explicit destructor call and a pseudo-destructor call are the machine's constant mode's
+      case TK::DtorCall: case TK::PseudoDtor: return NotConst::ConstexprCall;
       case TK::ThrowE: case TK::Rethrow: return NotConst::Exception;
       case TK::Assign: case TK::Compound: case TK::PostIncr: return NotConst::Modification;
       case TK::Load: {

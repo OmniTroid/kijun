@@ -75,6 +75,9 @@ def expr (o : Seq) : Nat → TExpr → TExpr
     -- [expr.call]/8: the initializations of the parameters are indeterminately sequenced
     | .call n args s => .call n (args.map go) (fix o s)
     | .mcall c n obj args first s v => .mcall c n (go obj) (args.map go) first (fix o s) v
+    -- S61: the object expression is the call's postfix-expression's; no argument, so no open order
+    | .dtorCall c f obj v => .dtorCall c f (go obj) v
+    | .pseudoDtor t g obj => .pseudoDtor t g (go obj)
     | .ctor c k args s => .ctor c k (args.map go) (fix o s)
     -- [class.inhctor.init]/1: a single function call, whose parameters are initialized as a call's
     | .inherit c k args s omits full sub =>

@@ -76,6 +76,9 @@ struct Alloc {
   // [dcl.type.cv]/4; Alloc.const in Machine.lean): one semantic analysis recorded (Program::constObjs,
   // TK::ConstObj), set at the end of its initialization (markConst), or a string literal object.
   bool isConst = false;
+  // S61 (Alloc.ended in Machine.lean): the first of the entries of its subobjects whose lifetime an explicit destructor call
+  // or a pseudo-destructor call ended while the allocation lives on, in Machine::endedEntries (NONE for none).
+  u32 ended = 0xffffffffu;
 };
 // A subobject's construction state, by its canonical path (in Machine::statePaths), and the next
 // entry of its allocation.
@@ -291,6 +294,8 @@ struct Machine {
   Vec<u32> dynPaths;
   // the construction states of the allocations' subobjects (Alloc::states)
   Vec<StateEntry> stateEntries;
+  // S61: the entries of Alloc::ended (their `st` unused), paths in `statePaths`
+  Vec<StateEntry> endedEntries;
   Vec<u32> statePaths;
   Val thisVal;      // the value of `this` in the member function running ([expr.prim.this]/1)
   // In the lists of an initialization by an inherited constructor (TK::Inherit): that constructor's
@@ -809,6 +814,89 @@ struct Machine {
       else link = &e.next;
     }
   }
+  // S61: the entries of Alloc::ended strictly inside the object at the first `n` steps of `l`'s path go, as its states.
+  void clearEndedBelow(const Loc& l, u32 n) {
+    u32* link = &allocs[l.alloc].ended;
+    while (*link != NONE) {
+      StateEntry& e = endedEntries[*link];
+      bool below = e.pathN > n;
+      for (u32 j = 0; j < n && below; j++) below = statePaths[e.pathFrom + j] == l.path[j];
+      if (below) *link = e.next;
+      else link = &e.next;
+    }
+  }
+  // S61 (endedAlong): an entry of Alloc::ended at or above `l`'s path.
+  bool endedAlong(const Loc& l) const {
+    for (u32 i = allocs[l.alloc].ended; i != NONE; i = endedEntries[i].next) {
+      const StateEntry& e = endedEntries[i];
+      if (e.pathN > l.pathN) continue;
+      bool same = true;
+      for (u32 j = 0; j < e.pathN && same; j++) same = statePaths[e.pathFrom + j] == l.path[j];
+      if (same) return true;
+    }
+    return false;
+  }
+  // S61: [basic.life]/8 for an access to an object whose lifetime an explicit destructor call or a pseudo-destructor call
+  // ended, or to a subobject of one (checkEnded).
+  bool checkEnded(const Loc& l) {
+    if (endedAlong(l)) return ub("[basic.life]/8", "access to an object after an explicit destructor call or a pseudo-destructor call ended its lifetime");
+    return true;
+  }
+  // S61 (endedWithin): the first entry of Alloc::ended at or below (`strict`: below) `l`'s path whose object is of class
+  // type and not within a member of a union.
+  bool endedWithin(const Loc& l, bool strict, Loc& q) const {
+    for (u32 i = allocs[l.alloc].ended; i != NONE; i = endedEntries[i].next) {
+      const StateEntry& e = endedEntries[i];
+      if (e.pathN < l.pathN || (strict && e.pathN == l.pathN) || e.pathN > kMaxPath) continue;
+      bool same = true;
+      for (u32 j = 0; j < l.pathN && same; j++) same = statePaths[e.pathFrom + j] == l.path[j];
+      if (!same) continue;
+      q.alloc = l.alloc;
+      q.pathN = e.pathN;
+      for (u32 j = 0; j < e.pathN; j++) q.path[j] = statePaths[e.pathFrom + j];
+      if (types[typeAt(allocs[l.alloc].ty, q.path, q.pathN)].kind != TyKind::Class) continue;
+      bool inUnion = false;
+      for (u32 j = l.pathN; j < q.pathN && !inUnion; j++) inUnion = unionAt(q, j);
+      if (!inUnion) return true;
+    }
+    return false;
+  }
+  // S61 (checkDestroyEnded, MODEL.md 9.1 [I]): the destruction of the object at `l` destroys an object of class type whose
+  // lifetime an explicit destructor call ended: [class.dtor]/18, and [basic.life]/11 for a non-trivial destructor.
+  bool checkDestroyEnded(const Loc& l, bool strict = false) {
+    if (allocs[l.alloc].ended == NONE) return true;
+    Loc q;
+    if (!endedWithin(l, strict, q)) return true;
+    if (needsDtor(typeAt(allocs[l.alloc].ty, q.path, q.pathN)))
+      return ub("[class.dtor]/18, [basic.life]/11", "an object of a class with a non-trivial destructor whose lifetime an explicit destructor call ended is destroyed again");
+    return ub("[class.dtor]/18", "an object whose lifetime an explicit destructor call ended is destroyed again, its trivial destructor invoked (MODEL.md 9.1 [I])");
+  }
+  // S61 (endLifetime): the end of the lifetime of the object at `l` an explicit destructor call (once the destructor
+  // completes) or a pseudo-destructor call gives: the active member of a union leaves the union without an active member
+  // (endActive), one that is not active is no object; any other object gets its entry in Alloc::ended.
+  void endLifetime(const Loc& l) {
+    const Alloc& a = allocs[l.alloc];
+    for (u32 n = l.pathN; n > 0; n--) {
+      if (!unionAt(l, n - 1)) continue;
+      if (n == l.pathN) {
+        const Cell& c = cells[a.cellFrom + cellIndex(a.ty, l.path, n - 1)];
+        if (c.init && c.v.i == l.path[n - 1]) endActive(l, n - 1);
+        return;
+      }
+      break;
+    }
+    for (u32 i = a.ended; i != NONE; i = endedEntries[i].next) {
+      const StateEntry& e = endedEntries[i];
+      if (e.pathN != l.pathN) continue;
+      bool same = true;
+      for (u32 j = 0; j < l.pathN && same; j++) same = statePaths[e.pathFrom + j] == l.path[j];
+      if (same) return;
+    }
+    StateEntry e{a.ended, statePaths.n, l.pathN, CState::Destructed};
+    for (u32 j = 0; j < l.pathN; j++) statePaths.push(l.path[j]);
+    endedEntries.push(e);
+    allocs[l.alloc].ended = endedEntries.n - 1;
+  }
   bool anyUnderway(u32 alloc) const {
     for (u32 i = allocs[alloc].states; i != NONE; i = stateEntries[i].next)
       if (underway(stateEntries[i].st)) return true;
@@ -908,6 +996,8 @@ struct Machine {
     CState s;
     if (stateOf(l, s) && (s == CState::Unconstructed || s == CState::Destructed))
       return ub("[basic.life]/7", "a member function called for an object outside its lifetime");
+    // S61: one whose lifetime an explicit destructor call ended, or within one (Alloc::ended)
+    if (endedAlong(l)) return ub("[basic.life]/7", "a member function called for an object outside its lifetime");
     return true;
   }
   bool nontrivialCtor(lookup::ClassId c) const {
@@ -1110,7 +1200,7 @@ struct Machine {
     }
     // [expr.const.core]/2: except a glvalue of type std::nullptr_t (S52, the constant mode)
     if (cq && !types.isBasic(ty, Basic::NullptrT) && !constRead(l)) return false;
-    if (!checkAccess(l, ty) || !checkActive(l)) return false;
+    if (!checkAccess(l, ty) || !checkActive(l) || !checkEnded(l)) return false;
     const Alloc& a = allocs[l.alloc];
     u32 idx = cellIndex(a.ty, l.path, l.pathN);
     if (types.isBasic(ty, Basic::NullptrT)) {   // the result is a null pointer constant
@@ -1161,7 +1251,7 @@ struct Machine {
   // behavior there but replaces the value of the left operand ([basic.indet]/2). It is returned
   // as an object of one cell without a value.
   bool readUChar(const Loc& l, Val& v) {
-    if (!live(l.alloc) || (cq && !constRead(l)) || !checkAccess(l, types.basic(Basic::UChar)) || !checkActive(l)) return false;
+    if (!live(l.alloc) || (cq && !constRead(l)) || !checkAccess(l, types.basic(Basic::UChar)) || !checkActive(l) || !checkEnded(l)) return false;
     const Alloc& a = allocs[l.alloc];
     u32 idx = cellIndex(a.ty, l.path, l.pathN);
     reads.push(key(l.alloc, idx));
@@ -1206,7 +1296,7 @@ struct Machine {
     if (outsideOf(l.alloc)) return notConst(NotConst::Modification);
     // S56: the unspecified object a reference not usable is treated as binding to (S41's reading of the reference)
     if (isUnspec(l.alloc)) return notConst(NotConst::UnknownRef);
-    if (!checkAccess(l, ty) || !checkActive(l, false)) return false;
+    if (!checkAccess(l, ty) || !checkActive(l, false) || !checkEnded(l)) return false;
     // [dcl.type.cv]/4: a modification of a const object during its lifetime ([expr.assign], [expr.post.incr],
     // [expr.pre.incr]); initialization is not one (storeVal)
     if (constInEffect(l)) return ub("[dcl.type.cv]/4", "modification of a const object during its lifetime");
@@ -1276,8 +1366,10 @@ struct Machine {
     c = Cell{true, intVal(k)};
     u32 count = L.cellCount(types, typeAt(a.ty, l.path, n));
     for (u32 j = 1; j < count; j++) cells[a.cellFrom + ti + j] = Cell{false, Val()};
-    // a new object: the construction states of the members' objects before are gone (MODEL.md 9.1)
+    // a new object: the construction states of the members' objects before are gone (MODEL.md 9.1), and so are the ends
+    // of lifetimes explicit calls gave them (S61)
     clearStatesBelow(l, n);
+    clearEndedBelow(l, n);
     writes.push(key(l.alloc, ti));
   }
 
@@ -1289,6 +1381,7 @@ struct Machine {
     u32 count = L.cellCount(types, typeAt(a.ty, l.path, n));
     for (u32 j = 0; j < count; j++) cells[a.cellFrom + ti + j] = Cell{false, Val()};
     clearStatesBelow(l, n);
+    clearEndedBelow(l, n);
     writes.push(key(l.alloc, ti));
   }
 
@@ -1875,6 +1968,7 @@ struct Machine {
       bool ok = true;
       for (u32 i = temps.n; ok && i > mark; i--)
         if (allocs[temps[i - 1]].live && needsDtor(allocs[temps[i - 1]].ty)) ok = destroyObj(Loc{temps[i - 1], {}, 0}, allocs[temps[i - 1]].ty);
+        else if (allocs[temps[i - 1]].live) ok = checkDestroyEnded(Loc{temps[i - 1], {}, 0});   // S61
       for (u32 i = mark; ok && i < temps.n; i++) allocs[temps[i]].live = false;
       temps.n = mark;
       if (!ok) return false;
@@ -1885,6 +1979,7 @@ struct Machine {
     // construction, and their lifetimes end (in the constant mode too, S55)
     for (u32 i = temps.n; good && i > mark; i--)
       if (allocs[temps[i - 1]].live && needsDtor(allocs[temps[i - 1]].ty)) good = destroyObj(Loc{temps[i - 1], {}, 0}, allocs[temps[i - 1]].ty);
+      else if (allocs[temps[i - 1]].live) good = checkDestroyEnded(Loc{temps[i - 1], {}, 0});   // S61
     for (u32 i = mark; good && i < temps.n; i++) allocs[temps[i]].live = false;
     temps.n = mark;
     return good;
@@ -1906,6 +2001,9 @@ struct Machine {
   bool destroyObj(const Loc& l, TypeId ty, bool complete = true) {
     Depth d(*this);
     if (!d.ok) return false;
+    // S61: an object, or a subobject it destroys, whose lifetime an explicit destructor call ended ([class.dtor]/18,
+    // [basic.life]/11; MODEL.md 9.1 [I] for a trivial destructor); destroyClass checks a class's
+    if (types[ty].kind == TyKind::Array && !checkDestroyEnded(l)) return false;
     if (types[ty].kind == TyKind::Array) {
       if (!needsDtor(types[ty].inner)) return true;
       for (u32 i = types[ty].bound; i > 0; i--) {
@@ -1920,6 +2018,7 @@ struct Machine {
   bool destroyClass(const Loc& l, lookup::ClassId cls, bool complete = true) {
     Depth d(*this);
     if (!d.ok) return false;
+    if (!checkDestroyEnded(l)) return false;   // S61
     const DtorInfo* plan = nullptr;
     for (u32 i = 0; i < prog.dtors.n && !plan; i++)
       if (prog.dtors[i].cls == cls) plan = &prog.dtors[i];
@@ -1948,6 +2047,8 @@ struct Machine {
       writes = w0;
       if (!good) return false;
     }
+    // S61: a subobject its body destroyed by an explicit call, which the destructor destroys again
+    if (!checkDestroyEnded(l, true)) return false;
     for (u32 i = 0; i < plan->partsN; i++) {
       if (i == plan->members) setStateAt(l, CState::DestructingBases);
       const DtorPart& part = prog.dtorParts[plan->partsFrom + i];
@@ -1972,9 +2073,13 @@ struct Machine {
   // classes complete at the point; each user-provided destructor's invocation checked, constDtor); before S55 one whose
   // destructor is not trivial stopped here (S53).
   bool destroyAll(const u32* as, u32 n) {
-    for (u32 i = n; i > 0; i--)
-      if (allocs[as[i - 1]].live && needsDtor(allocs[as[i - 1]].ty) && !destroyObj(Loc{as[i - 1], {}, 0}, allocs[as[i - 1]].ty))
+    for (u32 i = n; i > 0; i--) {
+      if (allocs[as[i - 1]].live && needsDtor(allocs[as[i - 1]].ty)) {
+        if (!destroyObj(Loc{as[i - 1], {}, 0}, allocs[as[i - 1]].ty)) return false;
+      } else if (allocs[as[i - 1]].live && !checkDestroyEnded(Loc{as[i - 1], {}, 0})) {   // S61
         return false;
+      }
+    }
     for (u32 i = 0; i < n; i++) allocs[as[i]].live = false;
     return true;
   }
@@ -3094,6 +3199,75 @@ struct Machine {
         if (prog.exprs[x.a].kind != TK::MCall) return internal("an operator call that is not a member function call");
         return invoke(x.a, nullptr, out, true, ((x.seq == Seq::Reversed) != x.flag) ? 1 : 0);
       }
+      // S61: an explicit destructor call ([class.dtor]/16, [expr.call]/4; Machine.lean's `.dtorCall`)
+      case TK::DtorCall: {
+        // the object the object expression refers to, then its conversions to the destructor's class, as for an MCall
+        Vec<u32> peeled;
+        u32 oe = x.a;
+        while (peeled.n < 1000 && prog.exprs[oe].kind == TK::Member) {
+          const ClassLayout* pc = L.cls(prog.exprs[oe].cls);
+          if (!pc || prog.exprs[oe].value2 >= pc->nbases) break;
+          peeled.push(oe);
+          oe = prog.exprs[oe].a;
+        }
+        Loc l, ol;
+        bool ok = evalL(oe, old, rhs, l);
+        ol = l;
+        for (u32 i = peeled.n; ok && i > 0; i--)
+          ok = memberStep(l, prog.exprs[peeled[i - 1]].cls, static_cast<u32>(prog.exprs[peeled[i - 1]].value2));
+        free(peeled.p);
+        if (!ok || !live(l.alloc)) return false;
+        // [class.dtor]/16: an object not of the destructor's class or a class derived from it
+        TypeId at = typeAt(allocs[l.alloc].ty, l.path, l.pathN);
+        if (types[at].kind != TyKind::Class || !(types[at].cls == x.cls))
+          return ub("[class.dtor]/16", "a destructor invoked for an object that is not of its class or of a class derived from it");
+        // in the constant mode, [expr.const.core]/2: for an object whose lifetime did not begin within the evaluation
+        if (outsideOf(l.alloc) || isUnspec(l.alloc)) return notConst(NotConst::Destruction);
+        // [class.dtor]/18: invoked for an object whose lifetime has ended
+        CState st;
+        if (endedAlong(l) || (stateOf(l, st) && (st == CState::StartedDestructing || st == CState::DestructingBases || st == CState::Destructed)))
+          return ub("[class.dtor]/18", "a destructor invoked for an object whose lifetime has ended");
+        if (!checkBaseInit(ol) || !checkLifetimeCall(l)) return false;
+        // the object destroyed: for a virtual call the final overrider's ([expr.call]/2, [class.cdtor]/4)
+        Loc tl = l;
+        if (x.vcall != 0) {
+          lookup::ClassId dc{};
+          DynPhase ph = DynPhase::Started;
+          Ptr dq;
+          Loc dobj = l;
+          if (!readDyn(l, dc, ph, dq, &dobj)) return ub("[basic.life]/7", "a member function called for an object outside its lifetime");
+          if (ph == DynPhase::Started)
+            return ub("[class.base.init]/18", "a member function called before the mem-initializers for base classes have completed");
+          lookup::FunId fid = x.fn;
+          const FinalOverrider* entry = nullptr;
+          bool conv = true;
+          if (!virtualFinal(x, l, dc, ph, dq, dobj, fid, tl, entry, conv) || !checkSibling(ol)) return false;
+        }
+        TypeId tt = typeAt(allocs[tl.alloc].ty, tl.path, tl.pathN);
+        if (types[tt].kind != TyKind::Class) return internal("the final overrider of a destructor for an object that is not of a class type");
+        // [class.dtor]/13: the virtual base class subobjects destroyed only if the object is not a base class subobject
+        bool mostDerived = tl.pathN == 0 || !baseStep(tl, tl.pathN - 1);
+        if (!destroyClass(tl, types[tt].cls, mostDerived)) return false;
+        endLifetime(tl);
+        out = Val();
+        return true;
+      }
+      // S61: a pseudo-destructor call ([expr.call]/4): it destroys the scalar object the object expression denotes; a
+      // prvalue's is evaluated with no effect ([expr.prim.id.dtor]/3)
+      case TK::PseudoDtor: {
+        if (!x.flag) {
+          Val v;
+          if (!evalR(x.a, old, rhs, v)) return false;
+          out = Val();
+          return true;
+        }
+        Loc l;
+        if (!evalL(x.a, old, rhs, l) || !live(l.alloc)) return false;
+        if (outsideOf(l.alloc) || isUnspec(l.alloc)) return notConst(NotConst::Destruction);
+        endLifetime(l);
+        out = Val();
+        return true;
+      }
       // [expr.typeid]/4: the type_info object of the dynamic type; /3: the null pointer value as the operand
       // of `*` throws the exception semantic analysis decided (Program::badTypeid)
       case TK::TypeidDyn: {
@@ -3162,6 +3336,121 @@ struct Machine {
   // designates; a function returning a class initializes `*result`.
   // `argsFirst`: 1 or 0 to override an MCall's own `flag`, for an operator function called in operator
   // notation whose operands are unsequenced (TK::OpCall); -1 for the node's.
+  // The final overrider a virtual call `x` (an MCall, or S61's DtorCall) for the subobject at `l` runs ([expr.call]/2,
+  // [class.virtual]/2), from the record of its dynamic type (`dc`, `ph`, `dq`, the recorded class's object `dobj`), with
+  // [class.cdtor]/4's and [class.base.init]/18's checks: the function in `fid`, the object `this` points to in `tl`, the
+  // table's entry (virtualFinal in Machine.lean; S61: factored out of invoke).
+  bool virtualFinal(const TExpr& x, const Loc& l, lookup::ClassId dc, DynPhase ph, const Ptr& dq, const Loc& dobj,
+                    lookup::FunId& fid, Loc& tl, const FinalOverrider*& entry, bool& conv) {
+    // [class.cdtor]/4: during the construction or destruction of the object of class `dc`, a
+    // virtual call through an explicit class member access whose object expression refers to an
+    // object of a class derived from `dc` is undefined; through `(*this)`, [I] it calls the final
+    // overrider in `dc` if `dc` has one
+    if (x.vcall == 2 && !derivesFrom(dc, x.vcls)) {
+      return ub("[class.cdtor]/4", "a virtual function called through an object expression that refers to the complete object of the object under construction or destruction, not to it or a base class subobject of it");
+    }
+    // [class.base.init]/18: the record, shared with a base class subobject, holds that base class
+    // constructed: the object's own constructor has not completed its base class subobjects'
+    // initializations
+    if (ph == DynPhase::Constructed && !(dc == x.cls) && derivesFrom(x.cls, dc)) {
+      return ub("[class.base.init]/18", "a member function called before the mem-initializers for base classes have completed");
+    }
+    // the subobject of the function's class called on, by its canonical path `sub` in a most
+    // derived object of the recorded class (MODEL.md 14 [I]): the record's path without the way
+    // down the primary bases to the record; the recorded class's object is at the record's `dobj`,
+    // and the subobject called on is its subobject at `sub`, through a virtual base class the most
+    // derived object's
+    Loc rp = l;
+    rp.pathN = 0;
+    recordPath(x.cls, rp);
+    // where the subobject called on stands to the recorded class's object (recordSub in
+    // Machine.lean): `dq` is `sub` then `rp`, the subobject being the object's subobject at `sub`;
+    // or `rp` is `rel` then `dq`, the subobject containing the object at `rel`
+    auto endsWith = [](const u32* a, u32 an, const u32* b, u32 bn) {
+      if (an < bn) return false;
+      for (u32 i = 0; i < bn; i++)
+        if (a[an - bn + i] != b[i]) return false;
+      return true;
+    };
+    if (endsWith(dq.path, dq.pathN, rp.path, rp.pathN)) {
+      u32 subN = dq.pathN - rp.pathN;
+      Loc at;
+      if (!extend(dobj, dq.path, subN, at)) {
+          return false;
+      }
+      bool fits = at.alloc == l.alloc && at.pathN == l.pathN;
+      for (u32 i = 0; fits && i < l.pathN; i++) fits = at.path[i] == l.path[i];
+      if (!fits) {
+          return internal("a record of the dynamic type that does not belong to the object");
+      }
+      for (u32 i = 0; i < prog.vtables.n && !entry; i++) {
+        const VTable& vt = prog.vtables[i];
+        if (!(vt.cls == dc)) continue;
+        for (u32 k = 0; k < vt.n && !entry; k++) {
+          const FinalOverrider& o = prog.overriders[vt.from + k];
+          bool same = o.fn == x.fn && o.subN == subN;
+          for (u32 j = 0; same && j < subN; j++) same = o.sub[j] == dq.path[j];
+          if (same) entry = &o;
+        }
+      }
+    } else if (endsWith(rp.path, rp.pathN, dq.path, dq.pathN)) {
+      // [I] (MODEL.md 14) the record, shared down the primary base classes, holds a base class whose
+      // destructor runs, reached through a call of a member function of the class called on (`f()`
+      // in it, not an explicit class member access, which /4 makes undefined above): the final
+      // overrider in that base class of the function `x.fn` overrides there ([class.cdtor]/4's first
+      // sentence; overriddenEntry in Machine.lean)
+      u32 relN = rp.pathN - dq.pathN;
+      Loc at, ob;
+      bool fits = !(dc == x.cls) && derivesFrom(x.cls, dc) && extend(l, rp.path, relN, at) && extend(dobj, nullptr, 0, ob);
+      fits = fits && at.alloc == ob.alloc && at.pathN == ob.pathN;
+      for (u32 i = 0; fits && i < at.pathN; i++) fits = at.path[i] == ob.path[i];
+      if (!fits) {
+          return internal("a record of the dynamic type that does not belong to the object");
+      }
+      const VTable* dt = nullptr;
+      const VTable* ct = nullptr;
+      for (u32 i = 0; i < prog.vtables.n; i++) {
+        if (!dt && prog.vtables[i].cls == dc) dt = &prog.vtables[i];
+        if (!ct && prog.vtables[i].cls == x.cls) ct = &prog.vtables[i];
+      }
+      for (u32 k = 0; dt && k < dt->n && !entry; k++) {
+        const FinalOverrider& o = prog.overriders[dt->from + k];
+        bool prefix = o.subN <= dq.pathN;
+        for (u32 j = 0; prefix && j < o.subN; j++) prefix = o.sub[j] == dq.path[j];
+        bool overrides = false;
+        for (u32 m = 0; prefix && ct && m < ct->n && !overrides; m++) {
+          const FinalOverrider& c = prog.overriders[ct->from + m];
+          overrides = c.fn == o.fn && c.final_ == x.fn;
+        }
+        if (prefix && overrides) entry = &o;
+      }
+      if (entry) {
+        const TFun* fe = defn(entry->final_);
+        const TFun* f0 = defn(x.fn);
+        if ((fe == nullptr) != (f0 == nullptr) || (fe && !(fe->ret == f0->ret))) {
+              return stop("limit", "a virtual call during destruction whose final overrider in the class under destruction has another return type is not modelled");
+        }
+        conv = false;
+      }
+    } else {
+      return internal("a record of the dynamic type that does not belong to the object");
+    }
+    if (!entry) {
+      return ub("[class.cdtor]/4", "a virtual call during destruction of a function that the class under destruction does not have");
+    }
+    // [class.abstract]/6: a virtual call of a pure virtual function, from a constructor or
+    // destructor of an abstract class
+    if (entry->pure) {
+      return ub("[class.abstract]/6", "a virtual call of a pure virtual function");
+    }
+    fid = entry->final_;
+    // `this`: the final overrider's subobject of the recorded class's object, through a virtual base
+    // class the most derived object's (the Itanium `this` adjustment by the virtual base offset)
+    if (!extend(dobj, entry->thisP, entry->thisN, tl)) {
+      return false;
+    }
+    return true;
+  }
   bool invoke(u32 e, const Loc* result, Val& out, bool complete = true, int argsFirst = -1) {
     Depth d(*this);
     if (!d.ok) return false;
@@ -3272,120 +3561,7 @@ struct Machine {
           free(params.p);
           return internal("a virtual call for an object of a class that is not polymorphic");
         }
-        // [class.cdtor]/4: during the construction or destruction of the object of class `dc`, a
-        // virtual call through an explicit class member access whose object expression refers to an
-        // object of a class derived from `dc` is undefined; through `(*this)`, [I] it calls the final
-        // overrider in `dc` if `dc` has one
-        if (x.vcall == 2 && !derivesFrom(dc, x.vcls)) {
-          free(params.p);
-          return ub("[class.cdtor]/4", "a virtual function called through an object expression that refers to the complete object of the object under construction or destruction, not to it or a base class subobject of it");
-        }
-        // [class.base.init]/18: the record, shared with a base class subobject, holds that base class
-        // constructed: the object's own constructor has not completed its base class subobjects'
-        // initializations
-        if (ph == DynPhase::Constructed && !(dc == x.cls) && derivesFrom(x.cls, dc)) {
-          free(params.p);
-          return ub("[class.base.init]/18", "a member function called before the mem-initializers for base classes have completed");
-        }
-        // the subobject of the function's class called on, by its canonical path `sub` in a most
-        // derived object of the recorded class (MODEL.md 14 [I]): the record's path without the way
-        // down the primary bases to the record; the recorded class's object is at the record's `dobj`,
-        // and the subobject called on is its subobject at `sub`, through a virtual base class the most
-        // derived object's
-        Loc rp = l;
-        rp.pathN = 0;
-        recordPath(x.cls, rp);
-        // where the subobject called on stands to the recorded class's object (recordSub in
-        // Machine.lean): `dq` is `sub` then `rp`, the subobject being the object's subobject at `sub`;
-        // or `rp` is `rel` then `dq`, the subobject containing the object at `rel`
-        auto endsWith = [](const u32* a, u32 an, const u32* b, u32 bn) {
-          if (an < bn) return false;
-          for (u32 i = 0; i < bn; i++)
-            if (a[an - bn + i] != b[i]) return false;
-          return true;
-        };
-        if (endsWith(dq.path, dq.pathN, rp.path, rp.pathN)) {
-          u32 subN = dq.pathN - rp.pathN;
-          Loc at;
-          if (!extend(dobj, dq.path, subN, at)) {
-            free(params.p);
-            return false;
-          }
-          bool fits = at.alloc == l.alloc && at.pathN == l.pathN;
-          for (u32 i = 0; fits && i < l.pathN; i++) fits = at.path[i] == l.path[i];
-          if (!fits) {
-            free(params.p);
-            return internal("a record of the dynamic type that does not belong to the object");
-          }
-          for (u32 i = 0; i < prog.vtables.n && !entry; i++) {
-            const VTable& vt = prog.vtables[i];
-            if (!(vt.cls == dc)) continue;
-            for (u32 k = 0; k < vt.n && !entry; k++) {
-              const FinalOverrider& o = prog.overriders[vt.from + k];
-              bool same = o.fn == x.fn && o.subN == subN;
-              for (u32 j = 0; same && j < subN; j++) same = o.sub[j] == dq.path[j];
-              if (same) entry = &o;
-            }
-          }
-        } else if (endsWith(rp.path, rp.pathN, dq.path, dq.pathN)) {
-          // [I] (MODEL.md 14) the record, shared down the primary base classes, holds a base class whose
-          // destructor runs, reached through a call of a member function of the class called on (`f()`
-          // in it, not an explicit class member access, which /4 makes undefined above): the final
-          // overrider in that base class of the function `x.fn` overrides there ([class.cdtor]/4's first
-          // sentence; overriddenEntry in Machine.lean)
-          u32 relN = rp.pathN - dq.pathN;
-          Loc at, ob;
-          bool fits = !(dc == x.cls) && derivesFrom(x.cls, dc) && extend(l, rp.path, relN, at) && extend(dobj, nullptr, 0, ob);
-          fits = fits && at.alloc == ob.alloc && at.pathN == ob.pathN;
-          for (u32 i = 0; fits && i < at.pathN; i++) fits = at.path[i] == ob.path[i];
-          if (!fits) {
-            free(params.p);
-            return internal("a record of the dynamic type that does not belong to the object");
-          }
-          const VTable* dt = nullptr;
-          const VTable* ct = nullptr;
-          for (u32 i = 0; i < prog.vtables.n; i++) {
-            if (!dt && prog.vtables[i].cls == dc) dt = &prog.vtables[i];
-            if (!ct && prog.vtables[i].cls == x.cls) ct = &prog.vtables[i];
-          }
-          for (u32 k = 0; dt && k < dt->n && !entry; k++) {
-            const FinalOverrider& o = prog.overriders[dt->from + k];
-            bool prefix = o.subN <= dq.pathN;
-            for (u32 j = 0; prefix && j < o.subN; j++) prefix = o.sub[j] == dq.path[j];
-            bool overrides = false;
-            for (u32 m = 0; prefix && ct && m < ct->n && !overrides; m++) {
-              const FinalOverrider& c = prog.overriders[ct->from + m];
-              overrides = c.fn == o.fn && c.final_ == x.fn;
-            }
-            if (prefix && overrides) entry = &o;
-          }
-          if (entry) {
-            const TFun* fe = defn(entry->final_);
-            const TFun* f0 = defn(x.fn);
-            if ((fe == nullptr) != (f0 == nullptr) || (fe && !(fe->ret == f0->ret))) {
-              free(params.p);
-              return stop("limit", "a virtual call during destruction whose final overrider in the class under destruction has another return type is not modelled");
-            }
-            conv = false;
-          }
-        } else {
-          free(params.p);
-          return internal("a record of the dynamic type that does not belong to the object");
-        }
-        if (!entry) {
-          free(params.p);
-          return ub("[class.cdtor]/4", "a virtual call during destruction of a function that the class under destruction does not have");
-        }
-        // [class.abstract]/6: a virtual call of a pure virtual function, from a constructor or
-        // destructor of an abstract class
-        if (entry->pure) {
-          free(params.p);
-          return ub("[class.abstract]/6", "a virtual call of a pure virtual function");
-        }
-        fid = entry->final_;
-        // `this`: the final overrider's subobject of the recorded class's object, through a virtual base
-        // class the most derived object's (the Itanium `this` adjustment by the virtual base offset)
-        if (!extend(dobj, entry->thisP, entry->thisN, tl)) {
+        if (!virtualFinal(x, l, dc, ph, dq, dobj, fid, tl, entry, conv)) {
           free(params.p);
           return false;
         }
@@ -4389,6 +4565,17 @@ struct Machine {
       allocs[b].states = stateEntries.n - 1;
     }
     free(es.p);
+    // S61: the ends of lifetimes explicit calls gave its subobjects, the latest first as in `rt`
+    Vec<u32> xs;
+    for (u32 i = al.ended; i != NONE; i = rt.endedEntries[i].next) xs.push(i);
+    for (u32 k = xs.n; k > 0; k--) {
+      const StateEntry& e = rt.endedEntries[xs[k - 1]];
+      StateEntry n{allocs[b].ended, statePaths.n, e.pathN, e.st};
+      for (u32 j = 0; j < e.pathN; j++) statePaths.push(rt.statePaths[e.pathFrom + j]);
+      endedEntries.push(n);
+      allocs[b].ended = endedEntries.n - 1;
+    }
+    free(xs.p);
     allocs[b].isConst = al.isConst;
     return true;
   }
@@ -4596,6 +4783,11 @@ struct Machine {
       if (!it.temp && prog.globals[it.gi].block) staticPhase[it.gi] = 3;
       u32 n0 = constructed.n;
       if (allocs[it.alloc].live && needsDtor(allocs[it.alloc].ty) && !destroyObj(Loc{it.alloc, {}, 0}, allocs[it.alloc].ty)) {
+        free(items.p);
+        return false;
+      }
+      // S61: a trivial destructor invoked for an object an explicit destructor call destroyed (MODEL.md 9.1 [I])
+      if (allocs[it.alloc].live && !needsDtor(allocs[it.alloc].ty) && !checkDestroyEnded(Loc{it.alloc, {}, 0})) {
         free(items.p);
         return false;
       }

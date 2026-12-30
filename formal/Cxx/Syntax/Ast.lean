@@ -232,6 +232,13 @@ inductive Expr where
   /-- `E.C::name` or, with `true`, `E->C::name`: class member access by a qualified-id whose
   nested-name-specifier designates the class `C` ([expr.ref], [class.access.base]/5). -/
   | memberQ : Expr → Lookup.ClassId → String → Bool → Expr
+  /-- S61: a class member access whose id-expression denotes a destructor ([expr.prim.id.dtor]/1): `E.~T`, `E.N::~T`, with
+  `true` `E->~T`, `E->N::~T`, or the qualified-id `N::~T` in a member function, `(*this).N::~T` ([expr.prim.id.general]/2,
+  `this` as the object expression). The type the nested-name-specifier `N` nominates, if any; the type-name `T` after `~`;
+  the type the lookups of `T` the parser can make found ([basic.lookup.qual.general]/4: types only, `none` where it finds
+  nothing or is ambiguous); and whether `T` is a member-qualified name, also looked up in the object expression's type by
+  semantic analysis at its point (/4's first and third bullets). -/
+  | dtorName : Expr → Bool → Option Ty → String → Option Ty → Bool → Expr
   /-- throw-expression ([expr.throw]): `throw` with its operand, an assignment-expression, or without
   one, which rethrows the currently handled exception (/3). -/
   | throw : Option Expr → Expr

@@ -1376,6 +1376,95 @@ def clauseOf : Expr → Init
   | .braced cs => .list cs
   | e => .expr e
 
+/-! ### Destructor names (S61, [expr.prim.id.dtor], [basic.lookup.qual.general]/4) -/
+
+/-- S61: a nested-name-specifier's tokens (identifiers each followed by `::`) and then `~`, or `~` itself. -/
+def nnsTilde : List Token → Bool
+  | { tok := .punct "~", .. } :: _ => true
+  | { tok := .ident _, .. } :: { tok := .punct "::", .. } :: rest => nnsTilde rest
+  | _ => false
+
+/-- S61: the tokens start the id-expression of a destructor name: `~`, or a nested-name-specifier (`::` first or not) and
+`~` ([expr.prim.id.unqual]; [expr.unary.op]/10's note: after `.`, `->` and `::` a `~` followed by a type-name is
+unambiguously a destructor name). -/
+def dtorShape : List Token → Bool
+  | { tok := .punct "::", .. } :: rest => nnsTilde rest
+  | ts => nnsTilde ts
+
+/-- S61: `.` or `->` followed by a destructor name's tokens (`dtorShape`): whether it is `->`, and the tokens after it. -/
+def dtorAccess : List Token → Option (Bool × List Token)
+  | { tok := .punct p, .. } :: rest => if (p == "." || p == "->") && dtorShape rest then some (p == "->", rest) else none
+  | _ => none
+
+/-- S61: a nested-name-specifier as `nestedName` parses it, with what its own nested-name-specifier `S` designates, if it
+has one ([basic.lookup.qual.general]/4: "If N has another nested-name-specifier S"): the nested-name-specifier without its
+last name and `::`, the global namespace for `:: X ::`. -/
+def nestedWithPrefix (st : State) (ts : List Token) : Except Err (Option (Option Nested × Nested × List Token)) := do
+  match ← nestedName st ts with
+  | none => pure none
+  | some (x, rest) =>
+    let pre := ((ts.take (ts.length - rest.length)).dropLast).dropLast
+    if pre.isEmpty then pure (some (none, x, rest))
+    else if pre.length == 1 then pure (some (some (.ns globalScope), x, rest))
+    else match ← nestedName st (pre ++ rest) with
+      | some (s, _) => pure (some (some s, x, rest))
+      | none => pure (some (none, x, rest))
+
+/-- S61: the type a lookup found, `none` if it found none or is ambiguous ([basic.lookup.qual.general]/4: "If it finds nothing
+or is ambiguous, it is discarded"). -/
+def foundType (f : Found) : Option Ty :=
+  match f.kind with
+  | .type t _ _ => if f.ambiguous then none else some t
+  | _ => none
+
+/-- S61: the lookup of the type-name `n` after `~` that the parser can make ([basic.lookup.qual.general]/4): in the lookup
+context the nested-name-specifier's own nested-name-specifier `S` designates, if there is one (a class's member types, with
+their access, or a namespace's types); otherwise unqualified lookup ([basic.lookup.unqual]/4: "possibly after ... `~`").
+Each considers only types (no template is in the subset) and is discarded if it finds nothing or is ambiguous (`none`). -/
+def dtorTypeLookup (st : State) (s : Option Nested) (n : String) (ts : List Token) : Except Err (Option Ty) :=
+  match s with
+  | some (.ty (.classT c)) =>
+    match foundType (classify { st := st, lookup := .memberTypes c } n) with
+    | some t => if st.memberTypeAccessible c n then pure (some t) else fail ts s!"'{n}' is a private or protected member"
+    | none => pure none
+  | some (.ns sc) => pure (foundType (classify { st := st, lookup := .inNs sc.id .types } n))
+  -- /3: only a class (or a namespace) is searched
+  | some (.ty _) => pure none
+  | none =>
+    let f := classify { st := st, lookup := .typeOnly } n
+    match foundType f with
+    | some t => if f.inaccessible then fail ts s!"'{n}' is a private or protected member" else pure (some t)
+    | none => pure none
+
+/-- S61: the id-expression of a destructor name (`dtorShape`), `~ type-name` or `nested-name-specifier ~ type-name`
+([expr.prim.id.unqual], [expr.prim.id.qual]), for the object expression `obj`: `memberAccess` for one after `.` or `->`,
+whose type-name and nested-name-specifier's last name are member-qualified names ([basic.lookup.qual.general]/2), otherwise a
+qualified-id. The nested-name-specifier nominates a type (/4's second bullet); a `~` followed by neither a type-name nor a
+computed-type-specifier is not an unqualified-id; `~decltype(...)` and a splice-type-specifier stop. -/
+def dtorName (st : State) (obj : Expr) (arrow memberAccess : Bool) (ts : List Token) : Except Err (Expr × List Token) := do
+  let (q, s, after) ← (match ts with
+    | { tok := .punct "~", .. } :: _ => pure (none, none, ts)
+    | _ => do
+      match ← nestedWithPrefix st ts with
+      | some (s, .ty t, after@({ tok := .punct "~", .. } :: _)) => pure (some t, s, after)
+      | some (_, .ns _, { tok := .punct "~", .. } :: _) | none =>
+        fail ts "the nested-name-specifier of a destructor name does not nominate a type ([basic.lookup.qual.general]/4)"
+      | some (_, _, ts') => match ts' with
+        | { tok := .ident m, .. } :: _ => fail ts' s!"'{m}' is not a type or a namespace that the nested-name-specifier of a destructor name can name ([basic.lookup.qual.general]/1)"
+        | _ => fail ts' "expected a nested-name-specifier and '~'" : Except Err (Option Ty × Option Nested × List Token))
+  match after.drop 1 with
+  | { tok := .ident n, .. } :: rest => do
+    let found ← dtorTypeLookup st s n after
+    -- /4: with no nested-name-specifier, or one without its own whose last name is member-qualified, the type-name is
+    -- member-qualified too; a qualified-id's is looked up by unqualified lookup only
+    pure (.dtorName obj arrow q n found (memberAccess && s.isNone), rest)
+  | rest@({ tok := .keyword "decltype", .. } :: _) =>
+    -- [expr.prim.id.qual]/5: not `nested-name-specifier ~ computed-type-specifier`
+    if q.isSome then fail rest "a qualified-id is not of the form nested-name-specifier ~ computed-type-specifier ([expr.prim.id.qual]/5)"
+    else fail rest "a destructor name with a computed-type-specifier ('~decltype(...)') is not in the reference yet"
+  | rest@({ tok := .punct "[:", .. } :: _) => fail rest "a destructor name with a splice-type-specifier is not in the reference yet"
+  | rest => fail rest "'~' is followed by a type-name or a computed-type-specifier in a destructor name ([expr.prim.id.unqual], [expr.unary.op]/10)"
+
 mutual
 
 /-- primary-expression, [expr.prim]. -/
@@ -1394,6 +1483,9 @@ def primary (st : State) (fuel : Nat) : P Expr := fun ts =>
     -- enumerator of the enumeration, it designates ([expr.prim.id.qual])
     | { tok := .ident _, .. } :: { tok := .punct "::", .. } :: _
     | { tok := .punct "::", .. } :: { tok := .ident _, .. } :: _ =>
+      -- S61: a qualified-id `N::~T` naming a destructor, in a member function the class member access `(*this).N::~T`
+      -- ([expr.prim.id.general]/2); its type-name is not member-qualified ([basic.lookup.qual.general]/4)
+      if dtorShape ts then dtorName st (.unary "*" .this) false false ts else
       match nestedName st ts with
       | .error e => .error e
       | .ok (some (.ty (.classT id), { tok := .ident m, .. } :: rest)) => .ok (.memberName id m false, rest)
@@ -1458,6 +1550,13 @@ def postfixRest (st : State) (fuel : Nat) (e : Expr) : P Expr := fun ts =>
   match fuel with
   | 0 => fail ts "expression too deeply nested"
   | fuel + 1 =>
+    -- S61: a class member access whose id-expression is a destructor name, `E.~T`, `E->N::~T` ([expr.ref]/1,
+    -- [expr.prim.id.dtor]/1); taken only after `.` or `->` followed by `~` or a nested-name-specifier and `~`
+    -- (`Formal/DtorCall.lean`, `postfixRest_old`)
+    if let some (arrow, rest) := dtorAccess ts then do
+      let (d, ts) ← dtorName st e arrow true rest
+      postfixRest st fuel d ts
+    else
     match ts with
     | { tok := .punct "[", .. } :: rest => do
       let (i, ts) ← expression st fuel rest

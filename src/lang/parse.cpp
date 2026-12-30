@@ -328,7 +328,7 @@ struct Parser {
   // access is checked ([class.access.general]/1). 0 if the tokens do not start with `::` or a
   // namespace or type name and `::`; 1 with what it designates and the position after the last
   // `::`; -1 for an error (failing if `report`).
-  int nestedName(u32 at, Nested& t, u32& rest, bool report) {
+  int nestedName(u32 at, Nested& t, u32& rest, bool report, u32 stop = 0xffffffffu) {
     if (isPunct("::", at) && isIdent(at + 1)) {
       t = nestedNs(lookup::ScopeId{0}, lookup::NsId{});
       at += 1;
@@ -359,7 +359,7 @@ struct Parser {
       }
       at += 2;
     }
-    while (isIdent(at) && isPunct("::", at + 1)) {
+    while (at < stop && isIdent(at) && isPunct("::", at + 1)) {
       if (t.isNs) {
         Found m = lk.classify(Lookup::InNsNested, ts[at].text, ClassId{}, t.sc.id);
         if (m.kind == Found::Type) t = nestedTy(m.ty);
@@ -396,6 +396,109 @@ struct Parser {
   // Whether the tokens at `at` start a nested-name-specifier: `::` and an identifier, or an
   // identifier and `::`.
   bool startsNested(u32 at) const { return (isPunct("::", at) && isIdent(at + 1)) || (isIdent(at) && isPunct("::", at + 1)); }
+  // S61: destructor names ([expr.prim.id.dtor], [basic.lookup.qual.general]/4), mirroring Parser.lean's nnsTilde, dtorShape,
+  // nestedWithPrefix, dtorTypeLookup and dtorName.
+  bool nnsTilde(u32 at) const {
+    while (isIdent(at) && isPunct("::", at + 1)) at += 2;
+    return isPunct("~", at);
+  }
+  bool dtorShape(u32 at) const { return isPunct("::", at) ? nnsTilde(at + 1) : nnsTilde(at); }
+  // The lookup of the type-name `n` after `~` the parser can make: in the lookup context `s` designates (the
+  // nested-name-specifier's own nested-name-specifier), if `hasS`, else unqualified lookup; types only, discarded if it
+  // finds nothing or is ambiguous (`has` false).
+  bool dtorTypeLookup(bool hasS, const Nested& s, Str n, u32 at, TypeId& out, bool& has) {
+    has = false;
+    char msg[320];
+    if (hasS && !s.isNs && types[s.ty].kind == TyKind::Class) {
+      ClassId c = types[s.ty].cls;
+      Found f = lk.classify(Lookup::MemberTypes, n, c);
+      if (f.kind != Found::Type || f.ambiguous) return true;
+      if (!lk.memberAccessible(c, n, true)) {
+        pos = at;
+        snprintf(msg, sizeof msg, "'%.*s' is a private or protected member", (int)n.n, n.p);
+        return fail(msg);
+      }
+      out = f.ty; has = true;
+      return true;
+    }
+    if (hasS && s.isNs) {
+      Found f = lk.classify(Lookup::InNsTypes, n, ClassId{}, s.sc.id);
+      if (f.kind == Found::Type && !f.ambiguous) { out = f.ty; has = true; }
+      return true;
+    }
+    if (hasS) return true;   // /3: only a class (or a namespace) is searched
+    Found f = lk.classify(Lookup::TypeOnly, n);
+    if (f.kind != Found::Type || f.ambiguous) return true;
+    if (f.inaccessible) {
+      pos = at;
+      snprintf(msg, sizeof msg, "'%.*s' is a private or protected member", (int)n.n, n.p);
+      return fail(msg);
+    }
+    out = f.ty; has = true;
+    return true;
+  }
+  // The id-expression of a destructor name at `pos` (`dtorShape`), for the object expression `obj`.
+  bool dtorName(u32 obj, bool arrow, bool memberAccess, u32 ln, u32& out) {
+    bool hasQ = false, hasS = false;
+    TypeId q = 0;
+    Nested s;
+    u32 after = pos;
+    if (!isPunct("~")) {
+      Nested n;
+      u32 rest = pos;
+      int k = nestedName(pos, n, rest, true);
+      if (k < 0) return false;
+      if (k == 0 || (n.isNs && isPunct("~", rest)))
+        return fail("the nested-name-specifier of a destructor name does not nominate a type ([basic.lookup.qual.general]/4)");
+      if (!isPunct("~", rest)) {
+        pos = rest;
+        if (isIdent(rest)) {
+          char msg[320];
+          snprintf(msg, sizeof msg, "'%.*s' is not a type or a namespace that the nested-name-specifier of a destructor name can name ([basic.lookup.qual.general]/1)", (int)ts[rest].text.n, ts[rest].text.p);
+          return fail(msg);
+        }
+        return fail("expected a nested-name-specifier and '~'");
+      }
+      hasQ = true;
+      q = n.ty;
+      // the nested-name-specifier without its last name and `::`
+      u32 preEnd = rest - 2;
+      if (preEnd == pos + 1) { hasS = true; s = nestedNs(lookup::ScopeId{0}, lookup::NsId{}); }
+      else if (preEnd > pos) {
+        u32 r2;
+        int k2 = nestedName(pos, s, r2, true, preEnd);
+        if (k2 < 0) return false;
+        hasS = k2 > 0;
+      }
+      after = rest;
+    }
+    u32 t = after + 1;
+    if (isIdent(t)) {
+      Str n = ts[t].text;
+      TypeId f = 0;
+      bool has = false;
+      if (!dtorTypeLookup(hasS, s, n, after, f, has)) return false;
+      out = mk(EKind::DtorName, ln);
+      ast.exprs[out].a = obj;
+      ast.exprs[out].boolean = arrow;
+      ast.exprs[out].hasQ = hasQ;
+      ast.exprs[out].ty = q;
+      ast.exprs[out].member = n;
+      ast.exprs[out].hasF = has;
+      ast.exprs[out].dtorF = f;
+      ast.exprs[out].dtorMq = memberAccess && !hasS;
+      pos = t + 1;
+      return true;
+    }
+    pos = t;
+    if (isKw("decltype", t)) {
+      // [expr.prim.id.qual]/5
+      if (hasQ) return fail("a qualified-id is not of the form nested-name-specifier ~ computed-type-specifier ([expr.prim.id.qual]/5)");
+      return fail("a destructor name with a computed-type-specifier ('~decltype(...)') is not in the reference yet");
+    }
+    if (isPunct("[:", t)) return fail("a destructor name with a splice-type-specifier is not in the reference yet");
+    return fail("'~' is followed by a type-name or a computed-type-specifier in a destructor name ([expr.prim.id.unqual], [expr.unary.op]/10)");
+  }
   // A qualified name of a type, `C::...::n` or `N::...::n` ([dcl.type.simple]): as `nestedName`,
   // with the type, whether it is a typedef-name, and the position after it. With `elaborated`, the
   // terminal name of an elaborated-type-specifier, whose lookup is type-only ([basic.lookup.elab]/2),
@@ -2231,6 +2334,14 @@ struct Parser {
   // A qualified-id: a nested-name-specifier and the name of a member of the class, or of an
   // enumerator of the enumeration, it designates, or of the namespace ([expr.prim.id.qual]).
   bool qualifiedId(u32& r, u32 ln) {
+    // S61: a qualified-id `N::~T` naming a destructor, in a member function `(*this).N::~T` ([expr.prim.id.general]/2)
+    if (dtorShape(pos)) {
+      u32 th = mk(EKind::This, ln);
+      u32 d = mk(EKind::Unary, ln);
+      ast.exprs[d].op = Str("*");
+      ast.exprs[d].a = th;
+      return dtorName(d, false, false, ln, r);
+    }
     Nested q;
     u32 rest;
     int k = nestedName(pos, q, rest, true);
@@ -2323,6 +2434,15 @@ struct Parser {
   bool postfixRest(u32& e) {
     for (;;) {
       u32 ln = line();
+      if ((isPunct(".") || isPunct("->")) && dtorShape(pos + 1)) {
+        // S61: a class member access whose id-expression is a destructor name ([expr.ref]/1, [expr.prim.id.dtor]/1)
+        bool arrow = isPunct("->");
+        pos++;
+        u32 d;
+        if (!dtorName(e, arrow, true, ln, d)) return false;
+        e = d;
+        continue;
+      }
       if (isPunct("[")) {
         pos++;
         u32 i;

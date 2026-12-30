@@ -81,7 +81,10 @@ enum class EKind : u8 {
   ConstCast,    // `const_cast < ty > ( a )` ([expr.const.cast]; CastKind.const)
   TypeidType,   // `typeid ( ty )` ([expr.typeid]/6)
   TypeidExpr,   // `typeid ( a )` ([expr.typeid]/3 to /5), the parentheses of `a` dropped
-  Throw         // throw-expression ([expr.throw]): `throw a`, or `throw` without an operand (`a` NONE)
+  Throw,        // throw-expression ([expr.throw]): `throw a`, or `throw` without an operand (`a` NONE)
+  DtorName      // S61: `a.~member`, `a.N::~member`, with `boolean` through `->` (Expr.dtorName in Ast.lean): the type `N`
+                // nominates in `ty` if `hasQ`, the type the parser's lookups of `member` found in `dtorF` if `hasF`, and
+                // whether `member` is member-qualified (`dtorMq`)
 };
 
 struct Expr {
@@ -96,6 +99,8 @@ struct Expr {
   bool tyConst;      // cast or sizeof: the named type
   TypeId ty;
   u32 ref = 0xffffffffu;   // Ident: what its lookup found, an index in `refs`
+  TypeId dtorF = 0;        // DtorName (S61)
+  bool hasQ = false, hasF = false, dtorMq = false;
 };
 // What the parser's name lookup answered for a name ([basic.lookup], classify; MODEL.md 14): the
 // declarations it found, the IDs of their events, latest first (the lookup set,
@@ -772,7 +777,13 @@ enum class TK : u8 {
   // S57 (TExpr.endActive): in a list of initializations of an object, the union at the path has no active member, the
   // lifetime of the member active before ended ([class.union.general]/2): a step of the folded form of an object whose
   // union the constant mode left so (Sema::foldLits).
-  EndActive
+  EndActive,
+  // S61 (TExpr.dtorCall): an explicit destructor call, of the destructor `fn` of class `cls`, for the glvalue `a`; a virtual
+  // call ([expr.call]/2) has `vcall` 2 and the class of the object expression in `vcls`. A prvalue of type void.
+  DtorCall,
+  // S61 (TExpr.pseudoDtor): a pseudo-destructor call of the scalar type `value`, `a` the object expression, a glvalue if
+  // `flag` (whose object the call destroys), else a prvalue evaluated with no effect. A prvalue of type void.
+  PseudoDtor
 };
 // The construction state of a class object (CState in Elab.lean, MODEL.md 9.1), Ramananandro's chain.
 enum class CState : u8 { Unconstructed, Started, BasesConstructed, Constructed, StartedDestructing, DestructingBases, Destructed };
@@ -1151,7 +1162,7 @@ struct ExcBase;
 // reference yet (Unknown, TempResult, TempPtr, DynUnknownVia, ConstexprCall, NotYet; NotConstant.stops). StaticVar,
 // Limit, Operation and NotYet are met by the machine's constant mode (S52), the last three with a message.
 enum class NotConst : u8 { Call, Read, Exception, Modification, Undefined, Automatic, Inactive, Unspecified, UnknownRef, ReadTemp, Upcast, Downcast, TempResult, TempPtr,
-                           DynUnknown, DynUnknownVia, VirtualUnknown, BadCast, BadCastUnreachable, BadTypeid, UndefinedConstexpr, ConstexprCall,
+                           DynUnknown, DynUnknownVia, VirtualUnknown, Destruction, BadCast, BadCastUnreachable, BadTypeid, UndefinedConstexpr, ConstexprCall,
                            StaticVar, Limit, Operation, NotYet, Unknown, NonUnique, LocalResult, ErroneousResult };
 
 // couldOverlap in Elab.lean (S53; S54: shared by semantic analysis's cmpPtr and the machine's nonUnique): whether one
@@ -1355,6 +1366,7 @@ inline const char* notConstMessage(NotConst r) {
     case NotConst::TempPtr: return "a temporary object created within it holds a pointer into another such temporary, which the subset's constant evaluation does not represent (MODEL.md 9.2)";
     case NotConst::DynUnknown: return "it applies a dynamic_cast or typeid to a glvalue that refers to an object whose dynamic type is constexpr-unknown, a variable that is not usable in constant expressions ([expr.const.core]/2, /9)";
     case NotConst::VirtualUnknown: return "it invokes a virtual function for an object whose dynamic type is constexpr-unknown, an object that is not usable in constant expressions ([expr.const.core]/2, /9)";
+    case NotConst::Destruction: return "it invokes a destructor, or calls a pseudo-destructor, for an object whose lifetime did not begin within its evaluation ([expr.const.core]/2)";
     case NotConst::DynUnknownVia: return "a dynamic_cast or typeid it evaluates depends on the dynamic type of an object that is not usable in constant expressions, which the subset reads as constexpr-unknown ([expr.const.core]/2, /9; MODEL.md 9.2 [I])";
     case NotConst::BadCast: return "a dynamic_cast to a reference type it evaluates fails and throws an exception of a type that would match a handler of type std::bad_cast, constructing an exception object its evaluation does not destroy ([expr.const.core]/2, [expr.dynamic.cast]/10)";
     case NotConst::BadCastUnreachable: return "a dynamic_cast to a reference type it evaluates fails and would throw an exception of type std::bad_cast, where no definition of the exception type is reachable ([expr.const.core]/2, [expr.dynamic.cast]/10)";

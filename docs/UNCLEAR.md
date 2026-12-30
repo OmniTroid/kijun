@@ -105,3 +105,69 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
 - GCC agrees with kijun on probe 2; the others cannot show the behaviour, both compilers rejecting them by their
   pre-P3074R7 rules.
 - **Status**: candidate Core issue. Probes: `tests/unclear/except-ctor-3-aggregate-variant-member.{1,2,3}.cpp`.
+
+### [class.dtor]/18, [basic.life]/11: is the implicit destruction of an object of a class with a trivial destructor undefined after an explicit destructor call ended its lifetime?
+
+- **Wording**: [class.dtor]/18: "Once a destructor is invoked for an object, the object's lifetime ends; the behavior is
+  undefined if the destructor is invoked for an object whose lifetime has ended. [Example: If the destructor for an object
+  with automatic storage duration is explicitly invoked, and the block is subsequently left in a manner that would
+  ordinarily invoke implicit destruction of the object, the behavior is undefined.]", and [expr.prim.id.dtor]/3's example
+  `C().C::~C(); // undefined behavior: temporary of type C destroyed twice` with `struct C { };`, neither with a condition
+  on triviality; but [basic.life]/11 makes the implicit destructor call undefined only "if `T` has a non-trivial
+  destructor", its footnote calling those "an object for which a destructor will be called implicitly". Readings: (a) the
+  implicit destruction invokes the trivial destructor too ([class.dtor]/14 lists the implicit invocations without a
+  triviality condition), so it is undefined by /18; (b) a trivial destructor is not "called implicitly" in /11's sense,
+  and the block's exit after the explicit call is defined.
+- **kijun**: (a) (MODEL.md 9.1, the S61 [I]; `checkDestroyEnded` in `formal/Cxx/Eval/Machine.lean`, the comment naming
+  [class.dtor]/18, mirrored in `src/lang/machine.cpp`), for block exits, temporaries, termination and the destructor of an
+  enclosing object alike: probe 1 is undefined ("an object whose lifetime an explicit destructor call ended is destroyed
+  again, its trivial destructor invoked (MODEL.md 9.1 [I]) [class.dtor]/18"), probes 2 and 3 are ill-formed.
+- **Clang** (clang version 21.1.8, `-std=c++2c -pedantic-errors`): probe 1 accepted, exit 0 (nothing observes it); probe 2
+  rejected, `error: static assertion expression is not an integral constant expression` with `note: destroying object 's'
+  whose lifetime has already ended`; probe 3 rejected, the same error, `note: destroying object 'C()' whose lifetime has
+  already ended`.
+- **GCC** (g++ (GCC) 16.2.0, same flags): probe 1 accepted, exit 0; probe 2 rejected, `error: non-constant condition for
+  static assertion`, then `error: destroying ‘s’ outside its lifetime`; probe 3 rejected, `error: destroying ‘<anonymous>’
+  outside its lifetime`.
+- Clang's and GCC's constant evaluators agree with each other and with kijun's (a); a run cannot show the difference.
+- **Status**: candidate Core issue (not checked against the issue list). Probes:
+  `tests/unclear/class-dtor-18-trivial-implicit-destruction.{1,2,3}.cpp`; `tests/run/ub-dtor-call-block-exit-trivial.cpp` and
+  `ill-dtor-call-constant-block-exit-trivial.cpp` test kijun's reading.
+
+### [stmt.dcl]/2, [basic.life]/2: is the exit of the block of an automatic object of scalar type undefined after a pseudo-destructor call ended its lifetime?
+
+- **Wording**: [expr.call]/4: a call whose postfix-expression names a pseudo-destructor "destroys the object of scalar type
+  denoted by the object expression"; [basic.life]/2: the lifetime of an object of non-class type ends when "the object is
+  destroyed"; [stmt.dcl]/2: on a transfer of control out of its scope "all block variables with automatic storage duration
+  that are active at P and not at Q are destroyed". No rule says what destroying a scalar whose lifetime has ended does:
+  [class.dtor]/18 is about destructors, [basic.life]/11 about types with a non-trivial destructor, [basic.life]/8 about
+  accesses. Readings: (a) defined, destroying it a second time having no effect; (b) undefined by analogy with
+  [class.dtor]/18.
+- **kijun**: (a) (MODEL.md 9.1, the S61 [I]; `endLifetime` and `checkDestroyEnded`, which considers only objects of class type,
+  in `formal/Cxx/Eval/Machine.lean`, mirrored in `src/lang/machine.cpp`): probe 1 exits 0, probe 2 is a constant expression
+  (exit 0).
+- **Clang** (21.1.8, `-std=c++2c -pedantic-errors`): probe 1 accepted, exit 0; probe 2 rejected, `error: static assertion
+  expression is not an integral constant expression`, `note: destroying object 'i' whose lifetime has already ended`.
+- **GCC** (16.2.0, same flags): probe 1 accepted, exit 0; probe 2 rejected, `error: non-constant condition for static
+  assertion`, then `error: destroying ‘i’ outside its lifetime`.
+- Clang and GCC agree with each other ((b) in their constant evaluators) and not with kijun.
+- **Status**: candidate Core issue (not checked). Catalogue `pseudo-destructor-block-exit-constant` (Clang and GCC,
+  `tests/deviations/pseudo-destructor-block-exit-constant.sem.cpp`). Probes:
+  `tests/unclear/stmt-dcl-2-pseudo-destructor-block-exit.{1,2}.cpp`.
+
+### [basic.lookup.qual.general]/1, /4: may the nested-name-specifier of a pseudo-destructor name designate a scalar type?
+
+- **Wording**: /1: "If a name ... is followed by a `::`, it shall ... designate a namespace, class, enumeration, or dependent
+  type"; but /4's own example writes `p->C::I::~I()` and `q->I1::~I2()` with `I` and `I1` typedef-names of `int`, as do
+  [expr.prim.id.dtor]/3's `0 .T::~T(); // OK` and [class.dtor]/19's note `p->I::~I()`. Readings: (a) /1 as written, the
+  examples ill-formed; (b) a nested-name-specifier designating a scalar type is allowed where a `~` follows it (the
+  pseudo-destructor names the examples show).
+- **kijun**: (b) (MODEL.md's destructor section, the S61 [I]; `dtorName` and `nestedWithPrefix` in
+  `formal/Cxx/Syntax/Parser.lean`, the comment naming [basic.lookup.qual.general]/4, mirrored in `src/lang/parse.cpp`):
+  `nestedName` already gives the type a typedef-name of `int` designates, and only a destructor name may continue after it.
+- **Clang** (21.1.8, `-std=c++2c -pedantic-errors`): probes 1 and 2 accepted, exit 0.
+- **GCC** (16.2.0, same flags): probes 1 and 2 accepted, exit 0.
+- Both agree with each other and with kijun.
+- **Status**: candidate Core issue (editorial at least; not checked). Probes:
+  `tests/unclear/basic-lookup-qual-general-1-scalar-nested-name.{1,2}.cpp`; `tests/run/dtor-call-lookup-example.cpp` and
+  `pseudo-dtor-no-effect.cpp`.

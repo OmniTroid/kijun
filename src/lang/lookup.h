@@ -1761,11 +1761,34 @@ struct State {
   // In each class where the lookup set was found: the access of the using-declarator that names the
   // declaration there, else of its member-declaration ([class.access.general]/4; memberAccessibleQ).
   // With `typeOnly`, the member type a type-only lookup finds ([basic.lookup.general]/4).
-  bool memberAccessible(ClassId c, Str n, bool typeOnly = false) const {
+  bool memberAccessible(ClassId c, Str n, bool typeOnly = false) const { return memberAccessibleIn(View(*this), c, n, typeOnly); }
+  // S61 (memberTypeAccessibleAt in Lookup.lean): memberAccessible at point `p` of the log in the access context `acc`, for
+  // semantic analysis.
+  struct AtView : View {
+    const ClassId* acc;
+    u32 accN;
+    AtView(const State& st, const ClassId* a, u32 n) : View(st), acc(a), accN(n) {}
+    bool any() const override { return false; }
+    u32 inMemberN() const override { return accN; }
+    ClassId inMember(u32 k) const override { return acc[k]; }
+    bool isIn(ClassId c) const override {
+      for (u32 i = 0; i < accN; i++)
+        if (acc[i] == c) return true;
+      return false;
+    }
+  };
+  bool memberAccessibleAt(u32 p, const ClassId* acc, u32 accN, ClassId c, Str n, bool typeOnly) const {
+    u32 saved = limit;
+    limit = p;
+    bool r = memberAccessibleIn(AtView(*this, acc, accN), c, n, typeOnly);
+    limit = saved;
+    return r;
+  }
+  bool memberAccessibleIn(const AccessView& v, ClassId c, Str n, bool typeOnly) const {
     Found f = classifyFresh(typeOnly ? Lookup::MemberTypes : Lookup::Member, n, c, ScopeId{});
     if (f.decl.v == NONE) return true;
     if (f.homesN == 0)
-      return View(*this).memberAccessible(f.decl, f.injected ? Access::Public : declaredAccess(f.decl, n, typeOnly), c);
+      return v.memberAccessible(f.decl, f.injected ? Access::Public : declaredAccess(f.decl, n, typeOnly), c);
     for (u32 i = 0; i < f.homesN; i++) {
       if (f.home(i).id.v != NONE) continue;
       ClassId y = f.home(i).cls;
@@ -1774,7 +1797,7 @@ struct State {
       for (u32 j = i + 1; j < f.homesN && f.home(j).id.v != NONE; j++)
         if (f.home(j).id == f.id) { acc = f.home(j).access; viaUsing = true; }
       if (!viaUsing) acc = f.injected ? Access::Public : declaredAccess(y, n, typeOnly);
-      if (View(*this).memberAccessible(y, acc, c)) return true;
+      if (v.memberAccessible(y, acc, c)) return true;
     }
     return false;
   }

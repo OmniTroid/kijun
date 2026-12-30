@@ -1064,6 +1064,21 @@ def catalogue : List Entry := [
     behavior := "GCC 16 accepts the static_assert-declarations; Clang rejects them (\"member call on member 'p' of union with active member 'i' is not allowed in a constant expression\")."
     switch := none
     clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "explicit-destructor-call-base-subobject-virtual-base", kind := .nonconforming, rules := ["[class.dtor]/13", "[class.dtor]/16", "[class.virtual]/16"]
+    standard := "A qualified explicit destructor call for a base class subobject, `u.d.B::~B()` (probe 1) or `p->B::~B()` through a pointer to it (probe 2, the destructor virtual and the call not), runs `B`'s destructor for an object that is not a most derived object, so it destroys none of `B`'s virtual base classes ([class.dtor]/13: \"if X is the most derived class ..., its destructor calls the destructors for X's virtual base classes\") (S61)."
+    behavior := "Clang 21 and GCC 16 run `B`'s complete-object destructor (Itanium D1), which destroys the virtual base class subobject `V` too: the probes exit 1."
+    switch := none
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "destructor-name-base-class-unqualified", kind := .extension, rules := ["[basic.lookup.qual.general]/4", "[class.dtor]/16"]
+    standard := "In `u.d.~B()` for an object expression of class `D` derived from `B`, the member-qualified type-name `B` denotes `B` under both its unqualified lookup and its search in `D`, never `D`, its lookup context: [basic.lookup.qual.general]/4's \"shall refer to its (original) lookup context\" makes it ill-formed; only a qualified name destroys a base class subobject (S61)."
+    behavior := "GCC 16 accepts it and runs `B`'s destructor; Clang rejects it (\"destructor type 'B' in object destruction expression does not match the type 'D' of the object being destroyed\")."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "pseudo-destructor-block-exit-constant", kind := .nonconforming, rules := ["[expr.call]/4", "[stmt.dcl]/2", "[expr.const.core]/2"]
+    standard := "[I] (MODEL.md 9.1, docs/UNCLEAR.md) A pseudo-destructor call ends the lifetime of an automatic object of scalar type ([basic.life]/2), whose block then exits: no destructor is invoked there ([class.dtor]/18 is about destructors, [basic.life]/11 about a type with a non-trivial destructor) and no rule makes the destruction of the scalar at the exit undefined, so `constexpr int f() { int i = 1; i.~I(); return 0; }` is a constant expression (S61)."
+    behavior := "Clang 21 and GCC 16 reject the static_assert-declaration (Clang: \"destroying object 'i' whose lifetime has already ended\"; GCC: \"destroying 'i' outside its lifetime\"), treating the exit's destruction of the scalar as undefined."
+    switch := none
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
   { id := "constexpr-automatic-reference", kind := .missing, rules := ["[expr.const.init]/2", "[expr.const.init]/3", "[expr.const.init]/4", "[dcl.constexpr]/6"]
     standard := "An object with automatic storage duration is constexpr-referenceable from a point in the same function (the smallest enclosing scopes that are not block scopes are one function parameter scope), so a constexpr variable at block scope with automatic storage duration may hold its address or refer to it: `constexpr int& ar = x;` ([dcl.constexpr]/6's example, probe 1), `constexpr int* p = &x;` (probe 2), a constexpr reference bound to a temporary whose lifetime is extended to it (probe 3), and a constexpr aggregate whose reference member binds such a temporary (probe 4, S44) are well-formed (P2686R5); so are constexpr pointers to such an object's base class subobject (probe 5), by pointer arithmetic (probe 6) and by dynamic_cast (probe 7), which the subset called ill-formed before S50; and (S54) a constexpr pointer and a constexpr reference from calls of constexpr functions passed the object (probes 8, 9), and a constexpr reference bound to the temporary a call materializes (probe 10)."
     behavior := "Clang and GCC reject them: the initializer is not a constant expression."
