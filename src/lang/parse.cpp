@@ -2332,12 +2332,12 @@ struct Parser {
         }
         if (t.text == Str("requires")) return fail("a requires-expression is not in the reference yet");
         // S62: the global allocation and deallocation functions, implicitly declared in every translation unit
-        // ([basic.stc.dynamic.general]/2), named by their operator-function-ids (before S62 "expected an expression", a bug)
+        // ([basic.stc.dynamic.general]/2), named by their operator-function-ids (before S62 "expected an expression", a bug);
+        // S67: an id-expression (before, a stop), whose use semantic analysis decides (Expr.allocFn)
         if (t.text == Str("operator") && (isKw("new", pos + 1) || isKw("delete", pos + 1))) {
-          char m[300];
-          snprintf(m, sizeof m, "a use of the allocation or deallocation function 'operator %s' by its operator-function-id ([over.oper.general]/1, [basic.stc.dynamic.general]/2) is not in the reference yet",
-                   isKw("new", pos + 1) ? "new" : "delete");
-          return fail(m);
+          pos++;
+          r = allocFnId(ln);
+          return true;
         }
         break;
       case TokKind::Udl: return fail("user-defined literals are not in the reference yet");
@@ -2354,8 +2354,28 @@ struct Parser {
     }
     if (isPunct("[") && startsLambda(pos)) return fail("a lambda-expression is not in the reference yet");  // [expr.prim.lambda]
     if (isPunct("::") && isIdent(pos + 1)) return qualifiedId(r, ts[pos].line);
+    // S67: `::` and the operator-function-id of an allocation or deallocation function ([expr.prim.id.qual]; the
+    // nested-name-specifier `::` nominates the global namespace, [basic.lookup.qual.general]/3)
+    if (isPunct("::") && isKw("operator", pos + 1) && (isKw("new", pos + 2) || isKw("delete", pos + 2))) {
+      u32 ln = ts[pos].line;
+      pos += 2;
+      r = allocFnId(ln);
+      return true;
+    }
     if (isPunct("::")) return fail("a name qualified by '::' alone is not in the reference yet");
     return fail("expected an expression");
+  }
+  // S67: the id-expression of the operator-function-id `operator new`, `operator delete`, `operator new[]` or `operator
+  // delete[]` ([over.oper.general]/1), at `pos` its keyword `new` or `delete`, at the parser's point (Parse.allocFnId).
+  u32 allocFnId(u32 ln) {
+    bool isNew = isKw("new");
+    pos++;
+    bool arr = isPunct("[") && isPunct("]", pos + 1);
+    if (arr) pos += 2;
+    u32 r = mk(EKind::AllocFn, ln);
+    ast.exprs[r].op = isNew ? (arr ? Str("operator new[]") : Str("operator new")) : (arr ? Str("operator delete[]") : Str("operator delete"));
+    ast.exprs[r].newPoint = lk.next();
+    return r;
   }
   // A qualified-id: a nested-name-specifier and the name of a member of the class, or of an
   // enumerator of the enumeration, it designates, or of the namespace ([expr.prim.id.qual]).
@@ -2404,6 +2424,19 @@ struct Parser {
       ast.refs[ast.exprs[r].ref].qualified = true;
       pos = rest + 1;
       return true;
+    }
+    // S67: an allocation or deallocation function's operator-function-id after a nested-name-specifier that nominates a
+    // namespace or a class: the qualified lookup finds nothing, such a function being declared in the global scope only
+    // ([basic.stc.dynamic.general]/1, [class.free]): ill-formed ([basic.lookup.general]/1)
+    if (isKw("operator", rest) && (isKw("new", rest + 1) || isKw("delete", rest + 1))) {
+      pos = rest;
+      char msg[320];
+      const char* k = isKw("new", rest + 1) ? "new" : "delete";
+      if (q.isNs)
+        snprintf(msg, sizeof msg, "no member named 'operator %s' is declared in the namespace before this point ([namespace.qual]/1; an allocation or deallocation function is declared in the global scope only, [basic.stc.dynamic.general]/1)", k);
+      else
+        snprintf(msg, sizeof msg, "no member named 'operator %s' is declared in the class or enumeration before this point ([class.qual]/1, [basic.lookup.general]/1)", k);
+      return fail(msg);
     }
     if (q.isNs || !isIdent(rest) || (types[q.ty].kind != TyKind::Class && types[q.ty].kind != TyKind::Enum)) {
       pos = rest;

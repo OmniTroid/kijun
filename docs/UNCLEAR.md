@@ -272,8 +272,19 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
   probe 3 accepted, the binary aborts in `free()` ("free(): invalid pointer"), exit 134.
 - **GCC** (16.2.0, same flags): the same for all three.
 - Clang and GCC agree with each other and with kijun's outcomes.
-- **Status**: candidate Core issue (not checked). Probes: `tests/unclear/expr-delete-2-placement-new.{1,2,3}.cpp`;
-  `tests/run/new-placement-reuse-delete.cpp`, `constexpr-new-placement-reuse-delete.cpp`, `ub-delete-placement-automatic.cpp`.
+- **S67**: the readings now differ in outcome. In storage a call of `operator new` by its operator-function-id returned
+  (`void* p = operator new(sizeof(S)); S* q = new (p) S(1); delete q;`), no non-placement new-expression made the allocation: by
+  (b) `delete q` is undefined; by (a) /2 holds, the destructor runs, and /6, /10 call `operator delete(void*, std::size_t)` with
+  the value the placement new-expression's allocation function returned (`p`) and `sizeof(S)`, so it is defined when the storage
+  was requested for that size and undefined by [new.delete.single]/11 otherwise. **kijun** takes (a) for such storage (MODEL.md
+  9.1's S67 [I]; `.deleteObj` in `formal/Cxx/Eval/Machine.lean`, `Alloc.call`): probe 4 is defined (exit 0), probe 5 undefined
+  by [new.delete.single]/11 (`operator new(100)` for a 4-byte `S`). **Clang** and **GCC** (same versions and flags): probes 4
+  and 5 accepted, output `cd`, exit 0; with `-fsanitize=address` (through `asan-run`) probe 4 reports nothing and probe 5
+  reports "new-delete-type-mismatch" for both, the sized deallocation's size against the allocation's, which is reading (a)'s
+  undefined case. Clang and GCC agree with each other and with kijun.
+- **Status**: candidate Core issue (not checked). Probes: `tests/unclear/expr-delete-2-placement-new.{1,2,3,4,5}.cpp`;
+  `tests/run/new-placement-reuse-delete.cpp`, `constexpr-new-placement-reuse-delete.cpp`, `ub-delete-placement-automatic.cpp`,
+  `operator-new-placement-delete-expression.cpp`, `ub-operator-new-delete-expression-wrong-size.cpp`.
 
 ### [basic.compound]/6, [expr.const.core]/2: may a core constant expression compare a pointer into storage a delete-expression deallocated?
 
@@ -484,3 +495,104 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
   (catalogue `constexpr-placement-new-array-no-elements`, Clang and GCC).
 - **Status**: candidate Core issue (not checked). Probes: `tests/unclear/basic-life-2-array-placement-no-elements.{1,2,3,4}.cpp`;
   `tests/run/new-array-placement-no-elements.cpp`, `new-array-placement-no-elements-class.cpp`.
+
+### [intro.object]/14, /16, [basic.life]/9: what does a pointer an allocation function returned point to after a placement new-expression creates an object at its start?
+
+- **Wording**: [intro.object]/16: "any implicit or explicit invocation of a function named operator new or operator new[]
+  implicitly creates objects in the returned region of storage and returns a pointer to a suitable created object"; /14: the
+  pointer "points to that object, if that value would result in the program having defined behavior"; [basic.life]/9: a pointer
+  to an object o1 points to o2 after o2 is created in its storage if o1 is transparently replaceable by o2 (same type, ignoring
+  cv, among the conditions). After `void* p = operator new(sizeof(S)); new (p) S{4};`, what does `static_cast<S*>(p)` point to,
+  converted before the placement new-expression (probes 1, 2) or after it (probe 3)? Readings: (a) for an implicit-lifetime `S`,
+  the call created an `S` at `p`, which the new `S` transparently replaces, so both conversions give a pointer to the new object;
+  (b) for an `S` that is not of an implicit-lifetime type (probe 2's user-provided destructor) no implicitly created object can
+  be of type `S`, so a pointer obtained before points to whatever was created (an object pointer-interconvertible with an `S`
+  member, an aggregate whose first member is an `S`, or nothing) and its use is undefined unless such an object exists; (c) the
+  conversion after the placement new-expression ([expr.static.cast]/12) finds the new `S` only if `p` points to an object `S` is
+  pointer-interconvertible with, which again is the implicitly created one's choice.
+- **kijun**: a stop for a conversion before any object is created in the storage (the choice is not made; MODEL.md 9.4's S67
+  [I]: `noObjStop`, `fromVoid` in `formal/Cxx/Eval/Machine.lean`), and (a) for one after: the pointer designates the object the
+  placement new-expression created there (MODEL.md 9.1's S67 [I]; the machine's pointer value for the storage's start and the
+  new object's are one, as S62's transparent replacement has it), a conversion to another type stopping. No undefined behaviour
+  is reported that some choice of implicitly created objects would make defined: probes 1 and 2 stop, probe 3 exits 4.
+- **Clang** (21.1.8, `-std=c++2c -pedantic-errors`): probes 1, 2, 3 accepted, exit 4 at -O0 and -O2; AddressSanitizer reports
+  nothing for probe 1.
+- **GCC** (16.2.0, same flags): the same.
+- Clang and GCC agree with each other; kijun's outcome agrees where it runs (probe 3) and stops on the other two.
+- **Status**: candidate Core issue (not checked). Probes: `tests/unclear/intro-object-14-pointer-before-placement.{1,2,3}.cpp`;
+  `tests/run/operator-new-pointer-after-placement.cpp`, `later-operator-new-pointer-before-placement.cpp`.
+
+### [intro.object]/14, [basic.stc.dynamic.allocation]/2: does a call that implicitly creates no object return "a pointer to a suitable created object"?
+
+- **Wording**: [intro.object]/13: the operation "implicitly creates and starts the lifetime of zero or more objects"; /14: it
+  "select[s] one of the implicitly-created objects whose address is the address of the start of the region of storage, and
+  produce[s] a pointer value that points to that object", and "If no such pointer value would give the program defined behavior,
+  the behavior of the program is undefined"; [basic.stc.dynamic.allocation]/2: a request for zero size returns "a non-null
+  pointer value p0 different from any previously returned value". For `operator new(0)`, or a call whose result is only compared
+  and passed to `operator delete`, the set chosen may be empty (no object fits in zero bytes). Readings: (a) with no object
+  created the pointer value represents the address of the start of the storage, pointing to no object, and the program is
+  defined; (b) with no implicitly created object there is no pointer value "that points to that object", so the program is
+  undefined unless some object is created, impossible for a zero-size request.
+- **kijun**: (a): the allocation function's result is a pointer to the start of the storage, holding no object (MODEL.md 9.1's
+  S67 [D], `Alloc.noObj`), which compares, converts to and from `void*` and is passed on; probes 1 and 2 are defined (exit 3,
+  exit 0).
+- **Clang** (21.1.8, `-std=c++2c -pedantic-errors`): probe 1 accepted, exit 3; probe 2 accepted, exit 0 (-O0 and -O2).
+- **GCC** (16.2.0, same flags): the same.
+- Clang and GCC agree with each other and with kijun.
+- **Status**: candidate Core issue (not checked). Probes: `tests/unclear/intro-object-14-zero-objects.{1,2}.cpp`;
+  `tests/run/operator-new-zero-size.cpp`, `operator-new-pointer-compare.cpp`.
+
+### [intro.object]/16: does an invocation of the non-allocating `operator new(std::size_t, void*)` implicitly create objects?
+
+- **Wording**: [intro.object]/16: "Except during constant evaluation, any implicit or explicit invocation of a function named
+  operator new or operator new[] implicitly creates objects in the returned region of storage and returns a pointer to a suitable
+  created object". The non-allocating forms ([new.delete.placement]/2, /5) are functions named `operator new` and `operator
+  new[]`, which "return ptr" and perform "no other action"; [basic.stc.dynamic.general]/1's note says they "do not perform
+  allocation or deallocation". Readings: (a) as written: every placement new-expression (its implicit invocation) and every
+  explicit call such as `operator new(sizeof(float), &x)` implicitly creates objects in the storage of an existing object, which
+  can end that object's lifetime ([basic.life]/2) and make `*static_cast<float*>(...) = 2.0f` on an `int`'s storage defined
+  (probe 1); (b) only the replaceable allocation functions, which obtain storage.
+- **kijun**: an explicit call of a non-allocating form stops (`.call (.allocFn ..)` in `formal/Cxx/Sema/Elab.lean`); a placement
+  new-expression keeps S62's model, in which its invocation creates no object (the empty set, one of /13's choices), so its
+  results are reading (b)'s (MODEL.md 9.4's S67 [I]); the explicit non-allocating deallocation functions are ordinary calls.
+- **Clang** (21.1.8, `-std=c++2c -pedantic-errors`): probe 1 accepted, exit 0 (-O0 and -O2).
+- **GCC** (16.2.0, same flags): the same.
+- Clang and GCC agree with each other; no binary can tell the readings apart here (both give the stored value back).
+- **Status**: candidate Core issue (not checked). Probes: `tests/unclear/intro-object-16-non-allocating-form.1.cpp`;
+  `tests/run/later-operator-new-non-allocating-call.cpp`.
+
+### [basic.stc.dynamic.allocation]/2, [expr.new]: may a placement new-expression create an object larger than the storage an allocation function returned?
+
+- **Wording**: [basic.stc.dynamic.allocation]/2: "it returns the address of the start of a block of storage whose length in bytes
+  is at least as large as the requested size"; [expr.new]/22 and the non-allocating form ([new.delete.placement]/2) put no
+  requirement on the size of the storage the placement argument points to, and [basic.life]/1, /2 speak of "the storage which the
+  object occupies" without saying that it must have been obtained. For `void* p = operator new(2); new (p) long(1);` the object
+  occupies bytes beyond the requested size. Readings: (a) undefined: the bytes beyond the requested size are not storage the
+  program obtained, and the object's storage would overlap what may be another object's; (b) defined if the implementation's
+  block happens to be large enough ("at least as large"); the draft names no undefined behaviour.
+- **kijun**: a stop naming the case (MODEL.md 9.1's S67 [D]: `firstObj`, `placeFirst` in `formal/Cxx/Eval/Machine.lean`), not
+  undefined, since the draft names no rule.
+- **Clang** (21.1.8, `-std=c++2c -pedantic-errors`): accepted, exit 1 (-O0 and -O2); with `-fsanitize=address` (through
+  `asan-run`): "heap-buffer-overflow" at the store.
+- **GCC** (16.2.0, same flags): the same, AddressSanitizer included.
+- Clang and GCC agree with each other; their sanitizers take reading (a).
+- **Status**: candidate Core issue (not checked). Probe: `tests/unclear/basic-stc-dynamic-allocation-2-larger-object.1.cpp`;
+  `tests/run/later-operator-new-placement-too-large.cpp`.
+
+### [new.delete.single]/11: which allocation function "returned ptr" after a placement new-expression?
+
+- **Wording**: [new.delete.single]/11: "If present, the size argument is equal to the size argument passed to the allocation
+  function that returned ptr". After `void* p = operator new(100); S* q = new (p) S(1); delete q;` two allocation functions
+  returned `p`: `operator new(std::size_t)` (size argument 100) and the non-allocating `operator new(std::size_t, void*)` the
+  placement new-expression called (size argument `sizeof(S)`); the delete-expression passes `sizeof(S)` ([expr.delete]/10).
+  Readings: (a) the replaceable function that allocated the block ([new.delete.single]/10's "allocated by an earlier call"), so the
+  precondition fails and the call is undefined; (b) the last one, the non-allocating form, so it holds.
+- **kijun**: (a) (MODEL.md 9.1's S67 [I], `.deleteObj` and `deallocCall` in `formal/Cxx/Eval/Machine.lean`): `ub-operator-new-
+  delete-expression-wrong-size.cpp` is undefined by [new.delete.single]/11.
+- **Clang** (21.1.8, `-std=c++2c -pedantic-errors`): the probe, which replaces the sized and unsized `operator delete` to print
+  the size, accepted, output `4`, exit 0: the sized function is called with `sizeof(S)`; AddressSanitizer reports
+  "new-delete-type-mismatch" for the same program without the replacement (`tests/unclear/expr-delete-2-placement-new.5.cpp`).
+- **GCC** (16.2.0, same flags): the same.
+- Clang and GCC agree with each other; their sanitizers take reading (a), as kijun does.
+- **Status**: candidate Core issue (not checked). Probe: `tests/unclear/new-delete-single-11-placement-size.1.cpp`; see also the
+  [expr.delete]/2 entry above.

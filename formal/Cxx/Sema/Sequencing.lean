@@ -106,6 +106,9 @@ def expr (o : Seq) : Nat → TExpr → TExpr
       .newArray t c (pl.map go) (b.map go) m k z (inits.map fun (q, x) => (q, go x)) rz (rest.map fun (q, x) => (q, go x)) f d
         (al.map go) (nt.map go) (if ([pl.isSome, b.isSome, al.isSome, nt.isSome].filter id).length ≥ 2 then fix o s else s) fb
     | .deleteArray t dt p d => .deleteArray t dt (go p) d
+    -- S67: a call of an allocation or deallocation function by its operator-function-id, its parameters' initializations
+    -- indeterminately sequenced as any call's ([expr.call]/8)
+    | .allocCall nw ar ps fn args s => .allocCall nw ar ps fn (args.map go) (fix o s)
     | .fromVoid t a => .fromVoid t (go a)
     | .memAccess c x y => .memAccess c (go x) (go y)
     | .inThis p a => .inThis p (go a)

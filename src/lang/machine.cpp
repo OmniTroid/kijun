@@ -98,6 +98,14 @@ struct Alloc {
   // S65 (Alloc.align): the storage an allocation function with an alignment parameter returned, with the alignment value.
   bool aligned = false;
   u64 align = 0;
+  // S67 (Alloc.call): the storage a call of a replaceable allocation function by its operator-function-id returned, with the
+  // size argument `callN`, `callArr` for operator new[]; S67 (Alloc.noObj): it holds no object (`ty` void, no cells);
+  // S67 (Alloc.callFreed): a deallocation function called by its operator-function-id deallocated it.
+  bool call = false, callArr = false, noObj = false, callFreed = false;
+  u64 callN = 0;
+  // S67 (Alloc.storageAlign): the alignment of the storage of an allocation function call: the default new alignment
+  // (DESIGN.md component 1, 16), or the alignment argument if larger.
+  u64 storageAlign() const { return aligned && align > 16 ? align : 16; }
 };
 // A subobject's construction state, by its canonical path (in Machine::statePaths), and the next
 // entry of its allocation.
@@ -975,6 +983,51 @@ struct Machine {
     snprintf(m, sizeof m, "a placement new-expression whose placement argument %s is not in the reference yet", what);
     return stop("not in the reference yet", m);
   }
+  // S67 (placeFirst in Machine.lean): the placement argument `p` points to the start of storage an allocation function call
+  // returned that holds no object: the new object of type `ty`, the first there, created when it fits (its size at most the
+  // size requested, its alignment at most the storage's), its cells indeterminate; `made` false where `p` points elsewhere.
+  bool placeFirst(const Ptr& p, TypeId ty, Loc& out, bool& made) {
+    made = false;
+    if (p.kind != PK::Whole || p.past || p.pathN != 0 || p.alloc >= allocs.n) return true;
+    Alloc& a = allocs[p.alloc];
+    if (!a.call || !a.noObj || !a.live) return true;
+    u64 size = sizeOf(ty), align = alignOf(ty);
+    char m[300];
+    if (size > a.callN) {
+      snprintf(m, sizeof m, "points to storage an allocation function returned for %llu bytes, too small for the object created (%llu bytes)",
+               static_cast<unsigned long long>(a.callN), static_cast<unsigned long long>(size));
+      return placeNope(m);
+    }
+    if (align > a.storageAlign()) {
+      snprintf(m, sizeof m, "points to storage an allocation function returned aligned to %llu bytes, less than the alignment of the object created (%llu)",
+               static_cast<unsigned long long>(a.storageAlign()), static_cast<unsigned long long>(align));
+      return placeNope(m);
+    }
+    Vec<TypeId> tys;
+    L.cellTypes(types, ty, tys);
+    Alloc& b = allocs[p.alloc];
+    b.ty = ty;
+    b.cellFrom = cells.n;
+    b.cellN = tys.n;
+    for (u32 i = 0; i < tys.n; i++) cells.push(Cell{false, Val(), true});
+    free(tys.p);
+    L.cellBits(types, ty, 0, cellW, cellLoc);
+    b.noObj = false;
+    b.states = b.ended = b.vacant = NONE;
+    b.isConst = b.constNew = false;
+    out = Loc{p.alloc, {}, 0};
+    made = true;
+    return true;
+  }
+  // S67 (emptyAgain): the first object in such storage, its initialization ended by an exception: the storage holds no object.
+  void emptyAgain(u32 a) {
+    Alloc& b = allocs[a];
+    b.ty = types.basic(Basic::Void);
+    b.cellN = 0;
+    b.noObj = true;
+    b.states = b.ended = b.vacant = NONE;
+    b.isConst = b.constNew = false;
+  }
   bool placeTarget(const Ptr& p, TypeId ty, Loc& out) {
     Loc l;
     l.alloc = p.alloc;
@@ -1387,14 +1440,24 @@ struct Machine {
   }
 
   // [basic.life]/7, [basic.compound]/6: access outside the lifetime is undefined.
+  // S67 (noObjStop in Machine.lean): an operation on storage an allocation function call returned that holds no object,
+  // whose objects implicit object creation chooses ([intro.object]/13, /14, /16): a stop, never undefined.
+  bool noObjStop() {
+    return stop("not in the reference yet", "an access to, or a conversion or arithmetic of a pointer into, storage an allocation function returned that holds no object a new-expression created, whose objects implicit object creation chooses ([intro.object]/13, /14, /16), is not in the reference yet");
+  }
   bool live(u32 a) {
     if (a >= allocs.n) return internal("bad allocation");
     if (!allocs[a].live) {
+      // S67: storage a deallocation function called by its operator-function-id deallocated
+      if (allocs[a].callFreed)
+        return ub("[basic.compound]/6, [basic.life]/8", "use of an object whose storage a call of a deallocation function deallocated ([basic.stc.dynamic.deallocation]/5): a pointer value into it is not valid in the context of a later evaluation");
       // S63: storage a delete-expression deallocated ([basic.compound]/6, liveAlloc in Machine.lean)
       if (allocs[a].dynamic)
         return ub("[basic.compound]/6, [basic.life]/8", "use of an object whose storage a delete-expression deallocated ([basic.stc.dynamic.deallocation]/5): a pointer value into it is not valid in the context of a later evaluation");
       return ub("[basic.life]", "use of an object outside its lifetime");
     }
+    // S67: storage an allocation function call returned that holds no object
+    if (allocs[a].noObj) return noObjStop();
     return true;
   }
   // Lvalue-to-rvalue conversion of the object at `l`, of type `ty` ([conv.lval]/3). For a
@@ -2250,6 +2313,67 @@ struct Machine {
 
   // Whether objects of the type have a destructor to run: a class whose destructor is not
   // trivial, or an array of them ([class.dtor]/8).
+  // S67 (arrayCookie in Machine.lean): the array allocation overhead of an array new-expression's storage for elements of type
+  // `et` (DESIGN.md component 1's policy, the Itanium C++ ABI's array cookie): max(8, alignof(T)) bytes for elements with a
+  // non-trivial destructor, otherwise none.
+  u64 arrayCookie(TypeId et) const {
+    if (!needsDtor(et)) return 0;
+    u64 al = alignOf(et);
+    return al > 8 ? al : 8;
+  }
+  // S67 (deallocCall in Machine.lean): a call of a replaceable global deallocation function by its operator-function-id, with its
+  // preconditions ([new.delete.single]/10, /11, /17, /18, [new.delete.array]/9, /10, /15, /16), then the storage deallocated.
+  bool deallocCall(bool arr, const Ptr& p, bool hasSize, u64 size, bool hasAlign, u64 align, bool nothrow) {
+    if (p.kind == PK::Null) return true;
+    const char* fam = arr ? "operator new[]" : "operator new";
+    const char* pre = arr ? (nothrow ? "[new.delete.array]/15, [structure.specifications]/3.4" : "[new.delete.array]/9, [structure.specifications]/3.4")
+                          : (nothrow ? "[new.delete.single]/17, [structure.specifications]/3.4" : "[new.delete.single]/10, [structure.specifications]/3.4");
+    const char* pre2 = arr ? (nothrow ? "[new.delete.array]/16, [structure.specifications]/3.4" : "[new.delete.array]/10, [structure.specifications]/3.4")
+                           : (nothrow ? "[new.delete.single]/18, [structure.specifications]/3.4" : "[new.delete.single]/11, [structure.specifications]/3.4");
+    char m[400];
+    if (p.alloc >= allocs.n) return internal("bad allocation");
+    const Alloc a = allocs[p.alloc];
+    if (!a.call && !a.dynamic) {
+      snprintf(m, sizeof m, "a deallocation function called with a pointer value that does not represent the address of a block of memory an earlier call of %s allocated (it points into an object with static or automatic storage duration, a temporary, or storage a non-allocating form provided)", fam);
+      return ub(pre, m);
+    }
+    if (!a.live) return ub(pre, "a deallocation function called with a pointer value into storage an intervening call of a deallocation function deallocated");
+    bool arrStorage = a.call ? a.callArr : a.arrayNew;
+    if (arrStorage != arr)
+      return ub(pre, arr ? "operator delete[] called for a block of memory operator new, not operator new[], allocated"
+                         : "operator delete called for a block of memory operator new[], not operator new, allocated");
+    u64 cookie = 0;
+    if (!a.call && a.arrayNew && types[a.ty].kind == TyKind::Array) cookie = arrayCookie(types[a.ty].inner);
+    if (cookie != 0)
+      return ub(pre, "a deallocation function called with the address of the first element of an array new-expression's array object, which the array allocation overhead (DESIGN.md component 1's policy, the Itanium C++ ABI's array cookie for elements with a non-trivial destructor) separates from the address of the block operator new[] allocated");
+    u64 off = a.noObj ? 0 : ptrOffset(p);
+    if (off != 0)
+      return ub(pre, "a deallocation function called with a pointer value that does not represent the address of the start of the block of memory an allocation function allocated");
+    if (!hasAlign && a.aligned)
+      return ub(pre2, "a deallocation function without an alignment parameter called for storage an allocation function with an alignment parameter returned");
+    if (hasAlign && !a.aligned) {
+      snprintf(m, sizeof m, "a deallocation function with an alignment parameter (the argument %llu) called for storage an allocation function without one returned", static_cast<unsigned long long>(align));
+      return ub(pre2, m);
+    }
+    if (hasAlign && a.align != align) {
+      snprintf(m, sizeof m, "a deallocation function whose alignment argument %llu is not the alignment argument %llu passed to the allocation function that returned the storage",
+               static_cast<unsigned long long>(align), static_cast<unsigned long long>(a.align));
+      return ub(pre2, m);
+    }
+    if (hasSize) {
+      u64 asked = a.call ? a.callN
+                  : (a.arrayNew && types[a.ty].kind == TyKind::Array) ? types[a.ty].bound * sizeOf(types[a.ty].inner) + cookie
+                                                                       : sizeOf(a.ty);
+      if (size != asked) {
+        snprintf(m, sizeof m, "a deallocation function whose size argument %llu is not the size argument %llu passed to the allocation function that returned the storage",
+                 static_cast<unsigned long long>(size), static_cast<unsigned long long>(asked));
+        return ub(pre2, m);
+      }
+    }
+    allocs[p.alloc].live = false;
+    allocs[p.alloc].callFreed = true;
+    return true;
+  }
   bool needsDtor(TypeId ty) const {
     while (types[ty].kind == TyKind::Array) ty = types[ty].inner;
     if (types[ty].kind != TyKind::Class) return false;
@@ -2513,10 +2637,18 @@ struct Machine {
   bool fromVoid(TypeId to, const Ptr& p, Ptr& out) {
     out = p;
     if (p.kind == PK::Null) return true;
+    u64 al = alignOf(to);
+    // S67: storage an allocation function call returned (fromVoid in Machine.lean): holding no object, a stop; holding the
+    // object a placement new-expression created at its start, the storage's alignment and an object of the target type
+    // pointer-interconvertible with the one pointed to, else a stop
+    const Alloc& ca = allocs[p.alloc];
+    if (ca.noObj) return noObjStop();
+    if (ca.call && (ptrOffset(p) % al != 0 || ca.storageAlign() < al))
+      return stop("unspecified",
+                  "a pointer converted from void* to a type whose alignment the address may not satisfy [expr.static.cast]/12");
     // an address that does not satisfy the alignment of the type gives an unspecified pointer
     // value; that of an allocation with a weaker alignment depends on where it is
-    u64 al = alignOf(to);
-    if (ptrOffset(p) % al != 0 || alignOf(allocs[p.alloc].ty) < al)
+    if (!ca.call && (ptrOffset(p) % al != 0 || alignOf(allocs[p.alloc].ty) < al))
       return stop("unspecified",
                   "a pointer converted from void* to a type whose alignment the address may not satisfy [expr.static.cast]/12");
     Loc l;
@@ -2527,6 +2659,8 @@ struct Machine {
     while (l.pathN > 0 && (unionAt(l, l.pathN - 1) || interKid(typeAt(root, l.path, l.pathN - 1), l.path[l.pathN - 1])))
       l.pathN--;
     if (findInterconvertible(l, root, unqual(to), 1000)) out = addrOf(l);
+    else if (allocs[p.alloc].call)
+      return stop("not in the reference yet", "a pointer converted from void* to a type of which no object pointer-interconvertible with the object it points to exists, in storage an allocation function returned, where implicit object creation could have created one ([intro.object]/14, /16), is not in the reference yet");
     return true;
   }
   // Whether the subobject `k` of a standard-layout class object of type `ty` is
@@ -2584,6 +2718,10 @@ struct Machine {
       return true;
     }
     long long j = (p.past ? 1 : 0) + k;
+    // S67 (inCallStorage in Machine.lean): the object at the start of an allocation function's storage, perhaps an element of
+    // an array implicit object creation created there
+    if ((huge || j != 0) && p.pathN == 0 && allocs[p.alloc].call)
+      return stop("not in the reference yet", "pointer arithmetic from the object a placement new-expression created at the start of storage an allocation function returned, which implicit object creation may have made an element of an array object ([intro.object]/2, /13, /16), is not in the reference yet");
     if (huge || (j != 0 && j != 1)) return ub("[expr.add]/4", "pointer arithmetic outside the object");
     out.past = j == 1;
     return true;
@@ -3558,7 +3696,10 @@ struct Machine {
           return ub("[expr.new]/22", "the non-allocating form operator new(std::size_t, void*) returns the null pointer value it is given");
         TypeId ty = static_cast<TypeId>(x.value);
         Loc l;
-        if (!placeTarget(pv, ty, l)) return false;
+        // S67: the first object in storage an allocation function call returned that holds none (placeFirst)
+        bool first = false;
+        if (!placeFirst(pv, ty, l, first)) return false;
+        if (!first && !placeTarget(pv, ty, l)) return false;
         if (x.flag && l.pathN != 0)
           return stop("not in the reference yet", "a placement new-expression creating a const object in the storage of a subobject is not in the reference yet");
         // [basic.life]/2: the storage is reused before the new-initializer is evaluated
@@ -3588,8 +3729,12 @@ struct Machine {
           return true;
         });
         if (!good) {
-          // /27: the deallocation function called (no action), the storage without an object
-          if (unwinds(callDepth)) vacate(l);
+          // /27: the deallocation function called (no action), the storage without an object; S67: storage an allocation
+          // function call returned that held none before holds none again
+          if (unwinds(callDepth)) {
+            if (first) emptyAgain(l.alloc);
+            else vacate(l);
+          }
           return false;
         }
         if (x.value2 & 1)
@@ -3607,6 +3752,67 @@ struct Machine {
       }
       // S63: a non-placement new-expression whose allocation function is operator new(std::size_t) (Machine.lean's
       // `.newObj`): the allocation function's invocation, performed by the machine, then the initialization (/25)
+      // S67: a call of a replaceable global allocation or deallocation function by its operator-function-id (Machine.lean's
+      // `.allocCall`), performed by the machine
+      case TK::AllocCall: {
+        // [expr.const.core]/2: an invocation of a non-constexpr function
+        if (cq) return notConst(NotConst::Call);
+        bool isNew = (x.value & 1) != 0, isArr = (x.value & 2) != 0;
+        u32 m = x.argsN;
+        if (m >= 2 && x.seq == Seq::Unset) return undecided();
+        bool rev = m >= 2 && x.seq == Seq::Reversed;
+        bool hasSize = false, hasAlign = false, nothrow = false;
+        u64 size = 0, align = 0;
+        Ptr pv;
+        for (u32 j = 0; j < m; j++) {
+          u32 i = rev ? m - 1 - j : j;
+          AllocParam k = static_cast<AllocParam>((x.value2 >> (2 * i)) & 3);
+          u32 ae = prog.args[x.argsFrom + i];
+          if (k == AllocParam::Size) {
+            if (!evalInt(ae, Val(), Val(), size)) return false;
+            hasSize = true;
+          } else if (k == AllocParam::Align) {
+            if (!evalInt(ae, Val(), Val(), align)) return false;
+            hasAlign = true;
+          } else if (k == AllocParam::Ptr) {
+            if (!evalPtr(ae, Val(), Val(), pv)) return false;
+          } else {
+            Val v;
+            if (!evalR(ae, Val(), Val(), v)) return false;
+            nothrow = true;
+          }
+        }
+        if (isNew) {
+          // [new.delete.general]/1
+          if (hasAlign && !validAlignment(align))
+            return ub("[new.delete.general]/1", "an alignment argument of an allocation function that is not a valid alignment value ([basic.align]/4: a non-negative integral power of two)");
+          if (size > 9223372036854775807ull) {
+            char msg[300];
+            snprintf(msg, sizeof msg, "a call of %s requesting %llu bytes, beyond the implementation-defined maximum size of an object (DESIGN.md component 1: allocation never fails within the machine's capacity)",
+                     isArr ? "operator new[]" : "operator new", static_cast<unsigned long long>(size));
+            return stop("limit", msg);
+          }
+          // storage of a new allocation holding no object (Machine.lean's comment)
+          Alloc a{types.basic(Basic::Void), true, cells.n, 0};
+          a.call = true;
+          a.callArr = isArr;
+          a.callN = size;
+          a.noObj = true;
+          a.aligned = hasAlign;
+          a.align = align;
+          allocs.push(a);
+          Ptr p;
+          p.kind = PK::Whole;
+          p.alloc = allocs.n - 1;
+          p.pathN = 0;
+          p.past = false;
+          out = ptrVal(p);
+          return true;
+        }
+        if (!deallocCall(isArr, pv, hasSize, size, hasAlign, align, nothrow)) return false;
+        out = Val();
+        return true;
+      }
       case TK::NewObj: {
         TypeId ty = static_cast<TypeId>(x.value);
         bool zero = (x.value2 & 1) != 0;
@@ -3703,6 +3909,7 @@ struct Machine {
           return ub("[new.delete.general]/1", "an alignment argument of an allocation function that is not a valid alignment value ([basic.align]/4: a non-negative integral power of two)");
         u64 per = L.cellCount(types, na.elem);
         bool placed = na.place != NONE;
+        bool first = false;
         u32 a;
         Loc l;
         TypeId ty;
@@ -3727,7 +3934,9 @@ struct Machine {
             return true;
           }
           ty = types.array(na.cq, na.elem, static_cast<u32>(n));
-          if (!placeArrayTarget(pv, ty, l)) return false;
+          // S67: the first object in storage an allocation function call returned that holds none (placeFirst)
+          if (!placeFirst(pv, ty, l, first)) return false;
+          if (!first && !placeArrayTarget(pv, ty, l)) return false;
           if (na.cq && l.pathN != 0)
             return stop("not in the reference yet", "an array placement new-expression creating an array of const elements in the storage of a subobject is not in the reference yet");
           // [basic.life]/2: the storage is reused before the new-initializer is evaluated
@@ -3803,7 +4012,8 @@ struct Machine {
           // new[](std::size_t, std::align_val_t) [expr.delete]/9's, without an alignment parameter, whose precondition fails
           // S66: for the non-allocating form operator delete[](void*, void*), no action: the storage holds no object (vacate)
           if (unwinds(callDepth)) {
-            if (placed) vacateArray(l, ty);
+            if (first) emptyAgain(a);
+            else if (placed) vacateArray(l, ty);
             else if (x.c != NONE && x.a == NONE)
               return ub("[new.delete.array]/10, [structure.specifications]/3.4", "the deallocation function of the new-expression's exception path, which has no alignment parameter ([expr.new]/29, [expr.delete]/9), called for storage an allocation function with an alignment parameter returned");
             else allocs[a].live = false;
@@ -3846,8 +4056,11 @@ struct Machine {
           if (cq) return notConst(NotConst::DeleteStorage);
           return mismatch();
         }
-        if (!allocs[p.alloc].live)
+        if (!allocs[p.alloc].live) {
+          if (allocs[p.alloc].callFreed)
+            return ub("[new.delete.array]/9, [structure.specifications]/3.4", "a delete-expression whose operand points into storage a call of a deallocation function already deallocated");
           return ub("[new.delete.array]/9, [structure.specifications]/3.4", "a delete-expression whose operand points into storage a delete-expression already deallocated");
+        }
         if (!allocs[p.alloc].arrayNew) return mismatch();
         TypeId aty = allocs[p.alloc].ty;
         TypeId dt = types[aty].inner;
@@ -3893,12 +4106,17 @@ struct Machine {
           return ub("[expr.delete]/2", "a single-object delete expression whose operand is neither the null pointer value nor a pointer to an object a non-array new-expression created or to a base class subobject of one");
         };
         if (p.alloc >= allocs.n) return internal("bad allocation");
-        if (!allocs[p.alloc].dynamic) {
+        // S67: or storage an allocation function call returned, with the object a placement new-expression created there
+        if (!allocs[p.alloc].dynamic && !allocs[p.alloc].call) {
           if (cq) return notConst(NotConst::DeleteStorage);
           return mismatch();
         }
-        if (!allocs[p.alloc].live)
+        if (allocs[p.alloc].noObj && allocs[p.alloc].live) return noObjStop();
+        if (!allocs[p.alloc].live) {
+          if (allocs[p.alloc].callFreed)
+            return ub("[new.delete.single]/10, [structure.specifications]/3.4", "a delete-expression whose operand points into storage a call of a deallocation function already deallocated");
           return ub("[new.delete.single]/10, [structure.specifications]/3.4", "a delete-expression whose operand points into storage a delete-expression already deallocated");
+        }
         // S64: the array object or an element of one an array new-expression created
         if (allocs[p.alloc].arrayNew)
           return ub("[expr.delete]/2", "a single-object delete expression whose operand is a pointer value that resulted from an array new-expression, not from a non-array new-expression");
@@ -3948,6 +4166,19 @@ struct Machine {
         // S65: [new.delete.single]/11's precondition (Machine.lean's comment)
         if (allocs[l.alloc].aligned)
           return ub("[new.delete.single]/11, [structure.specifications]/3.4", "a delete-expression whose deallocation function has no alignment parameter ([expr.delete]/9: the type has no new-extended alignment), for storage an allocation function with an alignment parameter returned");
+        // S67: storage an allocation function call returned: operator delete(void*, std::size_t) with the size of the deleted
+        // object, the preconditions of [new.delete.single]/10, /11
+        if (allocs[l.alloc].call) {
+          if (allocs[l.alloc].callArr)
+            return ub("[new.delete.single]/10, [structure.specifications]/3.4", "a delete-expression whose deallocation function operator delete is called for a block of memory operator new[], not operator new, allocated");
+          u64 sz = sizeOf(allocs[l.alloc].ty);
+          if (sz != allocs[l.alloc].callN) {
+            char m[400];
+            snprintf(m, sizeof m, "a delete-expression whose deallocation function's size argument, the size %llu of the deleted object ([expr.delete]/10), is not the size argument %llu passed to the allocation function that returned the storage",
+                     static_cast<unsigned long long>(sz), static_cast<unsigned long long>(allocs[l.alloc].callN));
+            return ub("[new.delete.single]/11, [structure.specifications]/3.4", m);
+          }
+        }
         // /6, [new.delete.single]/15: the storage deallocated, its duration ended
         allocs[l.alloc].live = false;
         out = Val();

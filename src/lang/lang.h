@@ -92,6 +92,10 @@ enum class EKind : u8 {
   ,
   DeleteE       // S63: a single-object delete expression (Expr.deleteE in Ast.lean): `::` before `delete` in `boolean`, the
                 // operand `a`, the point `newPoint`; S64: an array delete expression with `newArr` (Expr.deleteArr)
+  ,
+  AllocFn       // S67: the operator-function-id of a global allocation or deallocation function (Expr.allocFn in Ast.lean):
+                // its name in `op` ("operator new", "operator new[]", "operator delete", "operator delete[]"), unqualified or
+                // after `::`, the point `newPoint`
 };
 
 struct Expr {
@@ -834,8 +838,16 @@ enum class TK : u8 {
   // S64 (TExpr.deleteArray): an array delete expression: the static type `value` of the elements, cv-unqualified; for elements
   // of a class type, or arrays of one (`flag`), the class `cls` and its destructor `fn`; the operand `a`; the deallocation
   // function's FunId in `value2` (NONE: its implicit declaration). A prvalue of type void.
-  DeleteArray
+  DeleteArray,
+  // S67 (TExpr.allocCall): a call of a replaceable global allocation or deallocation function by its operator-function-id:
+  // bit 0 of `value` set for an allocation function, bit 1 for an array form's name; the selected function's parameters in
+  // `value2`, two bits each from bit 0 (AllocParam), `argsN` of them; its FunId `fn` (NONE: an implicit declaration of
+  // [basic.stc.dynamic.general]/2); the arguments in `args` (`argsFrom`, `argsN`), in the order `seq`. A prvalue of type
+  // void* for an allocation function, void for a deallocation function.
+  AllocCall
 };
+// S67: the kinds of parameters of the replaceable global allocation and deallocation functions (TExpr.allocCall's parameter-type-list).
+enum class AllocParam : u8 { Size, Ptr, Align, Nothrow };
 // S64: what TExpr.newArray records besides its operands and lists: the element type, whether the elements are const, the
 // constant bound (or the number of elements the new-initializer provides for), whether those are zero-initialized first and
 // whether each later element is, and the deallocation function of the exception path (NONE: its implicit declaration).

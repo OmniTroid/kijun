@@ -96,6 +96,32 @@ structure Alloc where
   subset selects ([expr.delete]/9: no type of the subset has new-extended alignment), is undefined for it ([new.delete.single]/11,
   [new.delete.array]/10, [structure.specifications]/3.4). -/
   align : Option Nat := none
+  /-- S67: the storage a call of a replaceable allocation function by its operator-function-id returned (`TExpr.allocCall`,
+  performed by the machine, DESIGN.md components 1 and 7; [new.delete.single]/1 to /3, [new.delete.array]/1 to /3): the size
+  argument passed, and whether the function is `operator new[]`, so that a deallocation function of the other family is
+  undefined for it ([new.delete.single]/10, [new.delete.array]/9). Objects created in it by placement new-expressions have
+  dynamic storage duration ([expr.new]/10) and are never destroyed implicitly; its duration ends when a deallocation function
+  deallocates it ([basic.stc.dynamic.deallocation]/5), and with it their lifetimes ([basic.life]/1.4). MODEL.md 9.1's S67 [D]. -/
+  call : Option (Nat × Bool) := none
+  /-- S67: the storage holds no object (`ty` is `void`, no cells): an allocation function call's until a placement
+  new-expression creates its first object at its start, and again when that object's initialization ends by an exception.
+  Which objects implicit object creation created in it ([intro.object]/13, /14, /16) is not chosen: every operation whose
+  definedness depends on them stops (MODEL.md 9.4's S67 [I]). -/
+  noObj : Bool := false
+  /-- S67: a deallocation function called by its operator-function-id deallocated the storage (`live` false), not a
+  delete-expression, for the messages of later uses ([basic.compound]/6). -/
+  callFreed : Bool := false
+
+/-- S67: the alignment the storage an allocation function without an alignment parameter returns has
+([basic.stc.dynamic.allocation]/3: at least that of every object without new-extended alignment of the requested size, or no
+larger for `operator new[]`): `__STDCPP_DEFAULT_NEW_ALIGNMENT__` ([cpp.predefined]), 16 on Clang's and GCC's x86-64 and
+arm64 targets, a policy entry of DESIGN.md component 1; an allocation function with one gives at least that alignment
+(`align`, the alignment argument, and never less than this). -/
+def defaultNewAlignment : Nat := 16
+
+/-- S67: the alignment the storage of an allocation function call guarantees: the default new alignment, or the alignment
+argument if larger. -/
+def Alloc.storageAlign (a : Alloc) : Nat := max defaultNewAlignment (a.align.getD 0)
 
 /-- S65: whether a delete-expression of the subset may release the storage of the allocation: its deallocation function has no
 alignment parameter ([expr.delete]/9), so the storage was returned by an allocation function without one
@@ -502,12 +528,23 @@ initializers than elements. -/
 def newArrayValid (x : Int) (size k : Nat) : Bool :=
   !(x < 0 || x.toNat * size > maxObjectSize || k > x.toNat)
 
+/-- S67: the stop for an operation on storage an allocation function call returned that holds no object (`Alloc.noObj`): which
+objects the call implicitly created there, and which of them its pointer points to, is chosen only if that gives the program
+defined behavior ([intro.object]/13, /14, /16), which the machine does not decide (MODEL.md 9.4's S67 [I]): never undefined. -/
+def noObjStop {α : Type} : M α :=
+  stop (.notYet "an access to, or a conversion or arithmetic of a pointer into, storage an allocation function returned that holds no object a new-expression created, whose objects implicit object creation chooses ([intro.object]/13, /14, /16), is not in the reference yet")
+
 /-- [basic.life]/7, [basic.compound]/6: access outside the lifetime is undefined. -/
 def liveAlloc (i : Nat) : M Alloc := do
   let a ← getAlloc i
-  if a.live then pure a
+  -- S67: storage an allocation function call returned that holds no object (`Alloc.noObj`): what an access finds there
+  -- depends on implicit object creation's choice
+  if a.live then (if a.noObj then noObjStop else pure a)
   -- S63: storage a delete-expression deallocated: a pointer value into it is not valid in the context of a later evaluation,
   -- an indirection through it undefined ([basic.compound]/6), and the object's lifetime has ended ([basic.life]/1.4)
+  -- S67: storage a deallocation function called by its operator-function-id deallocated
+  else if a.callFreed then
+    ub "[basic.compound]/6, [basic.life]/8" "use of an object whose storage a call of a deallocation function deallocated ([basic.stc.dynamic.deallocation]/5): a pointer value into it is not valid in the context of a later evaluation"
   else if a.dynamic then
     ub "[basic.compound]/6, [basic.life]/8" "use of an object whose storage a delete-expression deallocated ([basic.stc.dynamic.deallocation]/5): a pointer value into it is not valid in the context of a later evaluation"
   else ub "[basic.life]" "use of an object outside its lifetime"
@@ -1334,6 +1371,21 @@ def fromVoid (t : Target) (to : Ty) (p : Ptr) : M Ptr := do
     let L := (← get).layouts
     let a ← getAlloc ai
     let al := (L.sizeAlign t to).2
+    -- S67: storage an allocation function call returned ([expr.static.cast]/12): holding no object, the pointer points to
+    -- "a suitable created object" implicit object creation chose ([intro.object]/14, /16), not chosen here (a stop); holding
+    -- the object a placement new-expression created at its start, the result is a pointer to an object of the target type
+    -- pointer-interconvertible with it ([basic.compound]/5), the address aligned as the storage is (`Alloc.storageAlign`),
+    -- and for any other target type a stop (an object of that type implicit object creation could have created there)
+    if a.noObj then noObjStop
+    if a.call.isSome then
+      if ptrOffset t L a.ty p % al != 0 || a.storageAlign < al then
+        stop (.unspecified "a pointer converted from void* to a type whose alignment the address may not satisfy [expr.static.cast]/12")
+      match objectPath p with
+      | none => return p
+      | some path =>
+        match (interconvertible L a.ty path).find? (fun q => unqual (L.typeAt a.ty q) == unqual to) with
+        | some q => return ptrTo L a.ty ai q
+        | none => return ← stop (.notYet "a pointer converted from void* to a type of which no object pointer-interconvertible with the object it points to exists, in storage an allocation function returned, where implicit object creation could have created one ([intro.object]/14, /16), is not in the reference yet")
     -- an address that does not satisfy the alignment of the type gives an unspecified
     -- pointer value; that of an allocation with a weaker alignment depends on where it is
     if ptrOffset t L a.ty p % al != 0 || (L.sizeAlign t a.ty).2 < al then
@@ -1346,6 +1398,13 @@ def fromVoid (t : Target) (to : Ty) (p : Ptr) : M Ptr := do
         | some q => pure (ptrTo L a.ty ai q)
         | none => pure p
 
+/-- S67: whether pointer arithmetic from the object at `path` of allocation `a` that is not an array element could, by implicit
+object creation, be within an array: the complete object a placement new-expression created at the start of storage an
+allocation function call returned (`Alloc.call`), which may have become an element of an array object implicitly created there
+([intro.object]/2, /13, /16), so that the arithmetic's definedness depends on that choice (MODEL.md 9.4's S67 [I]). -/
+def inCallStorage (a : Nat) (path : List Nat) : M Bool := do
+  pure (path == [] && (← getAlloc a).call.isSome)
+
 /-- Pointer arithmetic, [expr.add]/4. -/
 def ptrAdd (p : Ptr) (k : Int) : M Ptr :=
   match p with
@@ -1357,8 +1416,12 @@ def ptrAdd (p : Ptr) (k : Int) : M Ptr :=
   | .whole a path past =>
     let j := (if past then 1 else 0) + k
     if j == 0 then pure (.whole a path false)
-    else if j == 1 then pure (.whole a path true)
-    else ub "[expr.add]/4" "pointer arithmetic outside the object"
+    else do
+      -- S67: the object at the start of an allocation function's storage, perhaps an element of an implicitly created array
+      if ← inCallStorage a path then
+        stop (.notYet "pointer arithmetic from the object a placement new-expression created at the start of storage an allocation function returned, which implicit object creation may have made an element of an array object ([intro.object]/2, /13, /16), is not in the reference yet")
+      if j == 1 then pure (.whole a path true)
+      else ub "[expr.add]/4" "pointer arithmetic outside the object"
 
 /-- Pointer subtraction, [expr.add]/5. -/
 def ptrDiff (p q : Ptr) : M Int :=
@@ -1556,6 +1619,90 @@ def needsDtor (p : Program) : Ty → Bool
   | .classT id => (p.dtors.find? (·.cls == id)).isSome
   | .array _ et _ => needsDtor p et
   | _ => false
+
+/-- S67: the array allocation overhead of the storage an array new-expression obtained for elements of type `et` (an array type
+for a multidimensional array) from `operator new[]` ([expr.new]/16, /17: unspecified; DESIGN.md component 1's policy, the
+Itanium C++ ABI's array cookie, 2.7, as Clang and GCC: none unless the element type, through nested arrays, has a non-trivial
+destructor, then `max(sizeof(std::size_t), alignof(T))` bytes before the elements). Observable only through a call of a
+deallocation function by its operator-function-id, whose pointer argument is then not the address of the block
+([new.delete.array]/9), and its size argument ([new.delete.array]/10). -/
+def arrayCookie (prog : Program) (L : Layouts) (t : Target) (et : Ty) : Nat :=
+  if needsDtor prog et then max 8 (L.sizeAlign t et).2 else 0
+
+/-- S67: a call of a replaceable global deallocation function by its operator-function-id (`TExpr.allocCall`), performed by the
+machine (DESIGN.md component 7): `operator delete` (`arr` false) or `operator delete[]`, with the pointer argument `p`, the size
+argument and the alignment argument if the function has those parameters, and whether it has the `const std::nothrow_t&`
+one. The null pointer value: no effect ([basic.stc.dynamic.deallocation]/4, [new.delete.single]/15). Otherwise the
+preconditions ([new.delete.single]/10, /11, /17, /18, [new.delete.array]/9, /10, /15, /16; [structure.specifications]/3.4:
+undefined when one does not hold), each with its rule in the message: `p` represents the address of a block of memory an
+earlier call of an allocation function of its family allocated (`operator new` for `operator delete`, `operator new[]` for
+`operator delete[]`, a call by its operator-function-id, `Alloc.call`, or a new-expression's, `Alloc.dynamic`, the allocation
+functions it calls never omitted, DESIGN.md component 1), not invalidated by an intervening deallocation; the address is the
+start of the block (an array new-expression's elements follow the policy's array allocation overhead, `arrayCookie`); without
+an alignment parameter, storage an allocation function without one returned, with one, the same alignment argument; with a
+size parameter, the size argument the allocation function was passed. Then the storage is deallocated
+([basic.stc.dynamic.deallocation]/5: its duration ends, `kill`) and with it the lifetimes of the objects in it, no destructor
+called ([basic.life]/1.4, /5). -/
+def deallocCall (prog : Program) (arr : Bool) (p : Ptr) (size align : Option Nat) (nothrow : Bool) : M Unit := do
+  if p == .null then return
+  let t := (← get).target
+  let L := (← get).layouts
+  let fam := if arr then "operator new[]" else "operator new"
+  let pre := if arr then (if nothrow then "[new.delete.array]/15" else "[new.delete.array]/9")
+    else (if nothrow then "[new.delete.single]/17" else "[new.delete.single]/10")
+  let pre2 := if arr then (if nothrow then "[new.delete.array]/16" else "[new.delete.array]/10")
+    else (if nothrow then "[new.delete.single]/18" else "[new.delete.single]/11")
+  let rule (r : String) : String := s!"{r}, [structure.specifications]/3.4"
+  let a := (allocOf p).getD 0
+  let al ← getAlloc a
+  if al.call.isNone && !al.dynamic then
+    ub (rule pre) s!"a deallocation function called with a pointer value that does not represent the address of a block of memory an earlier call of {fam} allocated (it points into an object with static or automatic storage duration, a temporary, or storage a non-allocating form provided)"
+  if !al.live then
+    ub (rule pre) "a deallocation function called with a pointer value into storage an intervening call of a deallocation function deallocated"
+  let arrStorage := match al.call with
+    | some (_, b) => b
+    | none => al.arrayNew
+  if arrStorage != arr then
+    if arr then ub (rule pre) "operator delete[] called for a block of memory operator new, not operator new[], allocated"
+    else ub (rule pre) "operator delete called for a block of memory operator new[], not operator new, allocated"
+  let cookie := match al.call, al.ty with
+    | none, .array _ et _ => if al.arrayNew then arrayCookie prog L t et else 0
+    | _, _ => 0
+  if cookie != 0 then
+    ub (rule pre) "a deallocation function called with the address of the first element of an array new-expression's array object, which the array allocation overhead (DESIGN.md component 1's policy, the Itanium C++ ABI's array cookie for elements with a non-trivial destructor) separates from the address of the block operator new[] allocated"
+  let off := if al.noObj then 0 else ptrOffset t L al.ty p
+  if off != 0 then
+    ub (rule pre) "a deallocation function called with a pointer value that does not represent the address of the start of the block of memory an allocation function allocated"
+  match align, al.align with
+  | none, some _ =>
+    ub (rule pre2) "a deallocation function without an alignment parameter called for storage an allocation function with an alignment parameter returned"
+  | some x, none =>
+    ub (rule pre2) s!"a deallocation function with an alignment parameter (the argument {x}) called for storage an allocation function without one returned"
+  | some x, some y =>
+    if y != x then
+      ub (rule pre2) s!"a deallocation function whose alignment argument {x} is not the alignment argument {y} passed to the allocation function that returned the storage"
+  | none, none => pure ()
+  match size with
+  | some sz =>
+    let asked := match al.call, al.ty with
+      | some (n, _), _ => n
+      | none, .array _ et n => if al.arrayNew then n * (L.sizeAlign t et).1 + cookie else (L.sizeAlign t al.ty).1
+      | none, ty => (L.sizeAlign t ty).1
+    if sz != asked then
+      ub (rule pre2) s!"a deallocation function whose size argument {sz} is not the size argument {asked} passed to the allocation function that returned the storage"
+  | none => pure ()
+  kill [a]
+  let al ← getAlloc a
+  modify fun s => { s with allocs := s.allocs.set! a { al with callFreed := true } }
+
+/-- S67: the storage of a call of a replaceable allocation function by its operator-function-id: a new allocation of `n` bytes
+(`operator new[]` for `arr`), with the alignment argument `align` if the function has that parameter, live, holding no object
+(`Alloc.noObj`: `ty` void, no cells), disjoint from every other ([basic.stc.dynamic.allocation]/2); its index. -/
+def allocStorage (n : Nat) (arr : Bool) (align : Option Nat) : M Nat := do
+  let s ← get
+  set { s with allocs := s.allocs.push { ty := .basic .void, live := true, cells := #[], call := some (n, arr), noObj := true,
+                                         align := align } }
+  pure s.allocs.size
 
 /-- The table of the classes thrown (`Program.excClasses`), for the match ([except.handle]/3). -/
 def excTables (p : Program) (k : Lookup.ClassId) : Option Catch.ExcClass := p.excClasses.find? (·.cls == k)
@@ -1973,6 +2120,54 @@ where
 def placeNope {α : Type} (what : String) : M α := do
   if ← inConst then notConst .placementNew
   else stop (.notYet s!"a placement new-expression whose placement argument {what} is not in the reference yet")
+
+/-- S67: the storage `al` of an allocation function call for `n` bytes, holding no object, once the first object, of type `ty`,
+is created at its start (`placeFirst`): its type and cells (indeterminate, [basic.indet]/1), holding an object; or why the
+object does not fit, the size or the alignment. -/
+def firstObj (L : Layouts) (t : Target) (al : Alloc) (n : Nat) (ty : Ty) : Except String Alloc :=
+  let size := (L.sizeAlign t ty).1
+  let align := (L.sizeAlign t ty).2
+  if size > n then .error s!"points to storage an allocation function returned for {n} bytes, too small for the object created ({size} bytes)"
+  else if align > al.storageAlign then
+    .error s!"points to storage an allocation function returned aligned to {al.storageAlign} bytes, less than the alignment of the object created ({align})"
+  else
+    let cells := noCells L ty
+    .ok { al with ty := ty, cells := cells, noObj := false, indet := List.range cells.size, states := [], ended := [],
+                  vacant := [], const := false, constNew := false }
+
+/-- S67: a placement new-expression's placement argument `p` pointing to the start of storage an allocation function call
+returned that holds no object (`Alloc.noObj`): the new object of type `ty`, a complete object with dynamic storage duration
+([expr.new]/10), is created there, the first in that storage, when it fits: its size at most the size requested
+([basic.stc.dynamic.allocation]/2: a block "at least as large as the requested size"; the bytes beyond it are not the
+program's), its alignment at most the storage's (`Alloc.storageAlign`, /3 and the policy's default new alignment); otherwise
+a stop naming the case (an object larger than the storage, or more aligned than it guarantees). Its cells have
+indeterminate values ([basic.indet]/1) until its initialization writes them. `none` where `p` points to anything else
+(S62's and S66's `placeTarget`, `placeArrayTarget`). Which objects the allocation function call implicitly created in the
+storage ([intro.object]/16) is not chosen: the new object reuses their storage ([basic.life]/1.5), and every operation whose
+definedness depends on them stops (MODEL.md 9.4's S67 [I]). -/
+def placeFirst (p : Ptr) (ty : Ty) : M (Option Loc) := do
+  match p with
+  | .whole a [] false =>
+    let al ← getAlloc a
+    match al.call with
+    | some (n, _) =>
+      if !al.noObj || !al.live then return none
+      match firstObj (← get).layouts (← get).target al n ty with
+      | .error what => placeNope what
+      | .ok al' =>
+        modify fun s => { s with allocs := s.allocs.set! a al' }
+        pure (some { alloc := a, path := [] })
+    | none => pure none
+  | _ => pure none
+
+/-- S67: the object a placement new-expression created first in storage an allocation function call returned (`placeFirst`),
+its initialization having ended by an exception ([expr.new]/27: the deallocation function `operator delete(void*, void*)` or
+`operator delete[](void*, void*)` performs no action): the storage holds no object again, as before the new-expression. -/
+def emptyAgain (a : Nat) : M Unit := do
+  let al ← getAlloc a
+  modify fun s => { s with allocs := s.allocs.set! a { al with ty := .basic .void, cells := #[], noObj := true, indet := [],
+                                                                states := [], ended := [], vacant := [], const := false,
+                                                                constNew := false } }
 
 /-- S62: why a placement new-expression's placement argument `p` does not point to an object of the allocated type `ty`
 (ignoring cv) that the new object can replace in the subset (MODEL.md 9.1), if it does not: a complete object, or a subobject
@@ -2749,7 +2944,11 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
       -- [expr.new]/22: "If the allocation function is a non-allocating form that returns null, the behavior is undefined"
       if pv == .null then
         return ← ub "[expr.new]/22" "the non-allocating form operator new(std::size_t, void*) returns the null pointer value it is given"
-      let loc ← placeTarget pv ty
+      -- S67: the first object in storage an allocation function call returned that holds none (`placeFirst`)
+      let first ← placeFirst pv ty
+      let loc ← match first with
+        | some l => pure l
+        | none => placeTarget pv ty
       -- a const object as a subobject: whether the member's object is then a const object ([basic.type.qualifier]/1) is
       -- not modelled
       if cq && loc.path != [] then
@@ -2775,8 +2974,10 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
       match r with
       | .ok _ => pure ()
       | .error x => do
-        -- /27: the deallocation function called (no action), the storage without an object
-        if unwinds c.depth x then vacate loc
+        -- /27: the deallocation function called (no action), the storage without an object; S67: storage an allocation
+        -- function call returned that held none before holds none again
+        if unwinds c.depth x then
+          if first.isSome then emptyAgain loc.alloc else vacate loc
         throw x
       -- the new object's writes: its cells, a side effect of the new-expression ([intro.execution]/10)
       let L := (← get).layouts
@@ -2795,6 +2996,44 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
           modify fun s => { s with allocs := s.allocs.set! loc.alloc { a with const := true, constNew := true } }
       -- /11: a pointer to the object created
       pure (.ptr (← addrOf loc))
+    -- S67: a call of a replaceable global allocation or deallocation function by its operator-function-id ([expr.call],
+    -- [over.call.func]), performed by the machine (DESIGN.md components 1 and 7)
+    | .allocCall isNew isArr ps _ args o => do
+      -- [expr.const.core]/2: "an invocation of a non-constexpr function" ([new.delete.single], [new.delete.array])
+      if ← inConst then notConst .call
+      -- [expr.call]/8: the parameters' initializations, indeterminately sequenced, in the order recorded
+      let parts := ps.zip args
+      let ordered ← if parts.length ≥ 2 then inOrder o parts else pure parts
+      let vals : List (Ty × Val) ← ordered.mapM fun (pt, x) => do pure (pt, ← evalR fuel c x)
+      let sizeV : Option Nat := (vals.find? (·.1 == .basic .ulong)).bind fun (_, v) => match v with
+        | .int x => some x.toNat
+        | _ => none
+      let alignV ← match vals.find? (fun (pt, _) => match pt with | .enumT _ => true | _ => false) with
+        | some (_, .int x) => pure (some x)
+        | some _ => stop (.internal "the alignment argument of an allocation or deallocation function")
+        | none => pure none
+      let nothrow := ps.any fun pt => match pt with | .ref .. => true | _ => false
+      if isNew then
+        -- [new.delete.general]/1: an alignment argument that is not a valid alignment value (DESIGN.md component 1)
+        if let some x := alignV then
+          if !validAlignment x then
+            ub "[new.delete.general]/1" "an alignment argument of an allocation function that is not a valid alignment value ([basic.align]/4: a non-negative integral power of two)"
+        let n := sizeV.getD 0
+        if n > maxObjectSize then
+          stop (.limit s!"a call of {if isArr then "operator new[]" else "operator new"} requesting {n} bytes, beyond the implementation-defined maximum size of an object (DESIGN.md component 1: allocation never fails within the machine's capacity)")
+        -- [new.delete.single]/1 to /3, /5 to /7, [new.delete.array]/1 to /7: storage of a new allocation of `n` bytes, disjoint
+        -- from every other object's ([basic.stc.dynamic.allocation]/2: a value different from every one returned before, also
+        -- for a request for zero size), aligned as the policy says (/3, `Alloc.storageAlign`), never failing (DESIGN.md
+        -- component 1), holding no object (`Alloc.noObj`); its pointer to "a suitable created object" ([intro.object]/16) is
+        -- the allocation's start, whose objects are not chosen (MODEL.md 9.1's S67 [D], 9.4)
+        let a ← allocStorage n isArr (alignV.map Int.toNat)
+        pure (.ptr (.whole a [] false))
+      else
+        let p ← match vals.find? (·.1 == .ptr false (.basic .void)) with
+          | some (_, v) => asPtr v
+          | none => stop (.internal "the pointer argument of a deallocation function")
+        deallocCall c.prog isArr p sizeV (alignV.map Int.toNat) nothrow
+        pure .void
     -- S63: a non-placement new-expression whose allocation function is operator new(std::size_t) ([expr.new]/20)
     | .newObj ty cq zero inits _ _ alE ntE o => do
       -- S65: the arguments of a replaceable form with a new-placement, in the order recorded ([expr.call]/8): the alignment
@@ -2919,7 +3158,7 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
       let placed : Option Ptr ← match vals.find? (·.1 == 3) with
         | some (_, v) => do pure (some (← asPtr v))
         | none => pure none
-      let (a, bp) ← match placed with
+      let (a, bp, first) ← match placed with
         | some pv => do
           -- [expr.new]/22: "If the allocation function is a non-allocating form that returns null, the behavior is undefined"
           if pv == .null then
@@ -2941,14 +3180,18 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
             if Elab.unqualElem pt != Elab.unqualElem et then
               return ← stop (.notYet "an array placement new-expression of no elements whose placement argument does not point to an object of its element type or into an array of them is not in the reference yet")
             return .ptr pv
-          let loc ← placeArrayTarget pv et n
+          -- S67: the first object in storage an allocation function call returned that holds none (`placeFirst`)
+          let firstL ← placeFirst pv ty
+          let loc ← match firstL with
+            | some l => pure l
+            | none => placeArrayTarget pv et n
           -- as S62's: whether the array object in a subobject's storage is then a const object is not modelled
           if cq && loc.path != [] then
             return ← stop (.notYet "an array placement new-expression creating an array of const elements in the storage of a subobject is not in the reference yet")
           -- [basic.life]/2: the storage is reused before the new-initializer is evaluated: the old array object's elements'
           -- lifetimes end, their destructors not run (/6); a union's array member becomes active ([class.union.general]/6)
           reuseAt loc ty
-          pure (loc.alloc, loc.path)
+          pure (loc.alloc, loc.path, firstL.isSome)
         | none => do
           if n * per > newArrayCellLimit then
             stop (.limit s!"an array new-expression's array object of {n} elements, {n * per} scalars, exceeds the machine's capacity of {newArrayCellLimit} (DESIGN.md component 1)")
@@ -2959,7 +3202,7 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
           let al ← getAlloc a
           modify fun s => { s with allocs := s.allocs.set! a { al with dynamic := true, arrayNew := true, indet := List.range (n * per),
                                                                           align := alignV } }
-          pure (a, [])
+          pure (a, [], false)
       let aty := (← getAlloc a).ty
       -- the cell of the array object's first scalar (0 for an allocation of its own)
       let i0 := L.cellIndex aty bp
@@ -2999,7 +3242,9 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
         -- ([new.delete.placement]/9, /10): the storage holds no object (S62's `vacate`, for the array's elements too:
         -- `vacateArray`, MODEL.md 9.1)
         if unwinds c.depth x then
-          if placed.isSome then vacateArray loc ty
+          -- S67: storage an allocation function call returned that held no object before holds none again
+          if first then emptyAgain a
+          else if placed.isSome then vacateArray loc ty
           else if alE.isSome && ntE.isNone then
             ub "[new.delete.array]/10, [structure.specifications]/3.4" "the deallocation function of the new-expression's exception path, which has no alignment parameter ([expr.new]/29, [expr.delete]/9), called for storage an allocation function with an alignment parameter returned"
           else kill [a]
@@ -3036,6 +3281,8 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
         mismatch
       -- [new.delete.array]/9: the deallocation function's precondition, as [new.delete.single]/10's
       if !al.live then
+        if al.callFreed then
+          ub "[new.delete.array]/9, [structure.specifications]/3.4" "a delete-expression whose operand points into storage a call of a deallocation function already deallocated"
         ub "[new.delete.array]/9, [structure.specifications]/3.4" "a delete-expression whose operand points into storage a delete-expression already deallocated"
       if !al.arrayNew then mismatch
       let L := (← get).layouts
@@ -3086,12 +3333,18 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
         ub "[expr.delete]/2" "a single-object delete expression whose operand is neither the null pointer value nor a pointer to an object a non-array new-expression created or to a base class subobject of one"
       let a := (allocOf p).getD 0
       let al ← getAlloc a
-      if !al.dynamic then
+      -- S67: or storage an allocation function call returned (`Alloc.call`) with the object a placement new-expression
+      -- created at its start, a pointer value that resulted from a non-array new-expression (MODEL.md 9.1's S67 [I],
+      -- docs/UNCLEAR.md); holding no object, whether one is there depends on implicit object creation (a stop)
+      if !al.dynamic && al.call.isNone then
         if cm then notConst .deleteStorage
         mismatch
+      if al.noObj && al.live then noObjStop
       -- [new.delete.single]/10: the deallocation function's precondition, a block of memory allocated by operator
       -- new(std::size_t) "which has not been invalidated by an intervening call to operator delete" ([structure.specifications]/3.4)
       if !al.live then
+        if al.callFreed then
+          ub "[new.delete.single]/10, [structure.specifications]/3.4" "a delete-expression whose operand points into storage a call of a deallocation function already deallocated"
         ub "[new.delete.single]/10, [structure.specifications]/3.4" "a delete-expression whose operand points into storage a delete-expression already deallocated"
       -- S64: the array object or an element of one an array new-expression created
       if al.arrayNew then
@@ -3142,6 +3395,18 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
       -- of the deleted object, the object the allocation function's size was requested for (/3: the most derived one)
       if !al.deletable then
         ub "[new.delete.single]/11, [structure.specifications]/3.4" "a delete-expression whose deallocation function has no alignment parameter ([expr.delete]/9: the type has no new-extended alignment), for storage an allocation function with an alignment parameter returned"
+      -- S67: storage an allocation function call returned: /6's deallocation function, [expr.delete]/9's operator
+      -- delete(void*, std::size_t), called with the value the placement new-expression's allocation function returned (the
+      -- block's start, where the deleted object is) and the size of the deleted object ([expr.delete]/10), for which
+      -- [new.delete.single]/10, /11's preconditions hold only for storage operator new allocated for that size
+      match al.call with
+      | some (n, arr) =>
+        if arr then
+          ub "[new.delete.single]/10, [structure.specifications]/3.4" "a delete-expression whose deallocation function operator delete is called for a block of memory operator new[], not operator new, allocated"
+        let sz := (L.sizeAlign t al.ty).1
+        if sz != n then
+          ub "[new.delete.single]/11, [structure.specifications]/3.4" s!"a delete-expression whose deallocation function's size argument, the size {sz} of the deleted object ([expr.delete]/10), is not the size argument {n} passed to the allocation function that returned the storage"
+      | none => pure ()
       -- /6: the deallocation function called with the value the allocation function returned ([expr.delete]/10: the address
       -- of the deleted object), [new.delete.single]/15: "reclaims the storage allocated by the earlier call to operator new":
       -- the storage's duration ends ([basic.stc.dynamic.deallocation]/5), and with it the lifetime of the object

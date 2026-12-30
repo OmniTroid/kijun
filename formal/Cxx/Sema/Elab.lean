@@ -468,6 +468,16 @@ inductive TExpr where
   delete[](void*, std::size_t)` for a class with a non-trivial destructor, otherwise `operator delete[](void*)`, the policy's
   choice of the unspecified case, DESIGN.md component 1; `none` for its implicit declaration). A prvalue of type `void`. -/
   | deleteArray : Ty → Option (ClassId × Lookup.FunId) → TExpr → Option Lookup.FunId → TExpr
+  /-- S67: a function call ([expr.call], [over.call.func]) of a replaceable global allocation or deallocation function by its
+  operator-function-id (`Expr.allocFn`): whether it is an allocation function (`operator new`, `operator new[]`) or a
+  deallocation function, whether its name is the array form's (`operator new[]`, `operator delete[]`), the selected
+  function's parameter-type-list (the size `std::size_t`, the pointer `void*`, the alignment `std::align_val_t` and the
+  `const std::nothrow_t&` parameters, [new.delete.single], [new.delete.array]), its `FunId` (`none`: an implicit declaration
+  of [basic.stc.dynamic.general]/2, which has no event without <new>, MODEL.md 3), the arguments copy-initialized to the
+  parameters ([expr.call]/7), and the order of their initializations ([expr.call]/8, the sequencing step's, as `.call`'s).
+  Performed by the machine (DESIGN.md components 1 and 7): an allocation function's prvalue of type `void*` points to storage
+  that holds no object (MODEL.md 9.1's S67 [D]); a deallocation function's is a `void` prvalue. -/
+  | allocCall : Bool → Bool → List Ty → Option Lookup.FunId → List TExpr → Seq → TExpr
 
 mutual
 inductive TStmt where
@@ -1055,6 +1065,7 @@ def _root_.Cxx.TExpr.kids : TExpr → List TExpr
   | .deleteObj _ _ p _ => [p]
   | .newArray _ _ pl b _ _ _ inits _ rest _ _ al nt _ _ => pl.toList ++ b.toList ++ al.toList ++ nt.toList ++ inits.map (·.2) ++ rest.map (·.2)
   | .deleteArray _ _ p _ => [p]
+  | .allocCall _ _ _ _ args _ => args
   | _ => []
 
 /-- Every function a typed expression names in a call, a virtual call's included, a constructor's or an
@@ -5476,6 +5487,9 @@ def whyNot (t : Target) (L : Layouts) (consts : Consts) (notUsable : VarId → B
     -- delete-expression bullets, which ask whether storage allocated within the evaluation is deallocated within it, decided
     -- by the machine's constant mode (`NotConstant.newStorage`, `NotConstant.deleteStorage`)
     | .newObj .. | .deleteObj .. | .newArray .. | .deleteArray .. => .constexprCall
+    -- S67: a call of a replaceable global allocation or deallocation function by its operator-function-id: an invocation of
+    -- a function that is not constexpr ([new.delete.single], [new.delete.array] declare none of them `constexpr`)
+    | .allocCall .. => .call
     | .throwE .. | .rethrow => .exception
     | .assign .. | .compound .. | .postIncr .. => .modification
     | .load _ lv =>
@@ -6064,6 +6078,41 @@ def Env.selectAlloc (env : Env) (cands : List FunSig) (as : List R) : Except Err
     | if viable.isEmpty then err env "no allocation function is viable for the arguments of the new-expression ([expr.new]/20, [over.match.viable])"
       else err env "the call of the allocation function of the new-expression is ambiguous ([expr.new]/20, [over.match.best.general]/3)"
   pure sig
+
+/-- S67: the parameter-type-lists of the global allocation and deallocation functions named `n` (`Expr.allocFn`) that
+[basic.stc.dynamic.general]/2 declares implicitly in global scope in every translation unit, where no declaration of the name
+precedes the point (<new> not included): `operator new(std::size_t)`, `operator delete(void*)`, `operator delete(void*,
+std::size_t)` and the array forms' counterparts. Those with a parameter of type `std::align_val_t` are left out: no argument
+converts to it where nothing declares it before the point (the implicit declarations do not introduce the name, /2's note; a
+scoped enumeration, [conv.integral]/1, [conv.prom]), so they are never viable (MODEL.md 3's S67 [D]). -/
+def implicitAllocParams (n : String) : List (List Ty) :=
+  let sz : Ty := .basic .ulong
+  let vp : Ty := .ptr false (.basic .void)
+  if n == "operator new" || n == "operator new[]" then [[sz]]
+  else if n == "operator delete" || n == "operator delete[]" then [[vp], [vp, sz]]
+  else []
+
+/-- S67: the overload resolution of a call of the allocation or deallocation function named `n` by its operator-function-id
+([over.call.func]/3: the candidates the lookup of the name finds, here the global scope's, `cands` by their parameter-type-lists
+and `FunId`s, `none` for an implicit declaration), for the argument list `as`: [over.match.viable]/2, /4 (as many parameters as
+arguments: none of these functions has a default argument), [over.match.best.general]/2, /3; `Env.selectAlloc`'s for a call. -/
+def Env.selectAllocFn (env : Env) (n : String) (cands : List (List Ty × Option Lookup.FunId)) (as : List R) :
+    Except Err (List Ty × Option Lookup.FunId) := do
+  let m := as.length
+  let tried ← cands.mapM fun (ps, f) => do
+    if ps.length != m then pure ((ps, f), none)
+    else do
+      let icss ← (ps.zip as).mapM fun (pt, r) => match pt with
+        | .ref c t => icsRef env c t r
+        | _ => icsValue env pt r
+      pure ((ps, f), icss.mapM id)
+  let viable := tried.filterMap fun (x, o) => o.map (x, ·)
+  let icsOf (i : Nat) : List Overload.Ics := ((viable[i]?).map (·.2)).getD []
+  let some x := (Overload.best (fun i j => Overload.betterFunction (icsOf i) (icsOf j)) (List.range viable.length)).bind
+      fun i => (viable[i]?).map (·.1)
+    | if viable.isEmpty then err env s!"no function named '{n}' is viable for the arguments of the call ([over.match.viable], [over.call.func]/3; the global allocation and deallocation functions, [basic.stc.dynamic.general]/2, [new.syn])"
+      else err env s!"the call of '{n}' is ambiguous ([over.match.best.general]/3)"
+  pure x
 
 /-- S65: which of <new>'s replaceable allocating forms with parameters after the size ([new.delete.single]/1, /5,
 [new.delete.array]/1, /5) a parameter-type-list is, by whether it has the alignment parameter (`std::align_val_t`, a scoped
@@ -6955,6 +7004,37 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
       env.dtorCallOf obj q n found mq
     | .dtorName _ _ _ n _ _ =>
       err env s!"the destructor name or pseudo-destructor '~{n}' is not the postfix-expression of a function call ([expr.prim.id.dtor]/2, [expr.ref]/4, /8.3)"
+    -- S67: a function call whose postfix-expression is the operator-function-id of a global allocation or deallocation
+    -- function ([over.call.func]/1, /3: an ordinary call of the functions the name's lookup finds, the global scope's:
+    -- <new>'s declarations before the point, or the implicit declarations of [basic.stc.dynamic.general]/2)
+    | .call (.allocFn n point) args => do
+      if args.any (fun a => match a with | .braced _ => true | _ => false) then
+        return ← err env s!"a braced-init-list as an argument of a call of '{n}' is not in the reference yet"
+      let rs ← args.mapM (elabExpr fuel env)
+      let found := env.globalFns point n
+      let cands : List (List Ty × Option Lookup.FunId) :=
+        if found.isEmpty then (implicitAllocParams n).map (·, none) else found.map fun sig => (sig.params, some sig.fn)
+      let (ps, fn) ← env.selectAllocFn n cands rs
+      let isNew := n == "operator new" || n == "operator new[]"
+      let isArr := n == "operator new[]" || n == "operator delete[]"
+      -- the non-allocating forms ([new.delete.placement]): an invocation of a function named `operator new` or `operator
+      -- new[]` "implicitly creates objects in the returned region of storage" ([intro.object]/16), so which objects are in
+      -- the storage the placement argument points to afterwards depends on that choice (MODEL.md 9.4): a stop
+      if isNew && ps == placementParams then
+        return ← err env s!"an explicit call of the non-allocating form {n}(std::size_t, void*) ([new.delete.placement]), whose invocation implicitly creates objects in the storage it returns ([intro.object]/16), is not in the reference yet"
+      -- [expr.call]/7: each argument copy-initializes its parameter
+      let es ← (ps.zip args).mapM fun (pt, a) => elabArg fuel env pt a
+      -- `operator delete(void*, void*)` and `operator delete[](void*, void*)`: <new>'s definitions, which do nothing
+      -- ([new.delete.placement]/7, /10), called as any function
+      if !isNew && ps == [.ptr false (.basic .void), .ptr false (.basic .void)] then
+        match fn with
+        | some f => return { e := .call f es .unset, ty := .basic .void, cat := .prvalue }
+        | none => return ← err env "internal: a non-allocating deallocation function without a declaration"
+      -- the replaceable ones ([new.delete.single], [new.delete.array]), performed by the machine (DESIGN.md component 7)
+      pure { e := .allocCall isNew isArr ps fn es .unset, ty := if isNew then .ptr false (.basic .void) else .basic .void,
+             cat := .prvalue }
+    | .allocFn n _ =>
+      err env s!"a use of '{n}' other than as the postfix-expression of a function call (its address, a reference to it) is not in the reference yet"
     -- S62: a new-expression ([expr.new])
     | .newE _ place c ty init paren point => do
       checkTy env ty
@@ -11867,6 +11947,8 @@ def _root_.Cxx.TExpr.numberExt (own : Bool) : Nat → Nat → TExpr → Nat × T
       let (n, rest) := numberInits go n rest
       (n, .newArray t c pl b m k z inits rz rest f d al nt o fb)
     | .deleteArray t dt p d => one (fun p => .deleteArray t dt p d) p
+    -- S67: as a call's, each argument initializes a parameter
+    | .allocCall nw ar ps fn args s => let (n, args) := numberAll arg n args; (n, .allocCall nw ar ps fn args s)
     | .fromVoid t a => one (.fromVoid t) a
     | .memAccess c x y => two (.memAccess c) x y
     | .inThis p a => one (.inThis p) a

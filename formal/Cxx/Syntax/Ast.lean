@@ -270,6 +270,15 @@ inductive Expr where
   /-- S64: an array delete expression ([expr.delete]/1: `delete [ ] cast-expression`): whether `::` precedes `delete`, the
   operand, and the point, as `deleteE`'s. -/
   | deleteArr : Bool → Expr → Nat → Expr
+  /-- S67: an id-expression whose unqualified-id is the operator-function-id of a global allocation or deallocation function
+  ([over.oper.general]/1: `operator new`, `operator new[]`, `operator delete`, `operator delete[]`, the name as the
+  declarations write it), unqualified or after `::`, and the point where it appears, the length of the log there, from which
+  the global scope is searched for those functions ([basic.lookup.general]/2, as `newE`'s): what the search finds are <new>'s
+  declarations, or nothing, which stands for the implicit declarations of [basic.stc.dynamic.general]/2 (MODEL.md 3's S67
+  [D]); no other scope can declare an allocation or deallocation function in the subset (/1, a program's declarations of
+  operator functions stopping), so the unqualified lookup, argument-dependent lookup and `::`'s qualified one find the same
+  set. Only the postfix-expression of a function call ([expr.call]/1); any other use stops. -/
+  | allocFn : String → Nat → Expr
 
 /-- initializer-clause: an expression or a braced-init-list ([dcl.init.general]/1), or a
 designated-initializer-clause `.name brace-or-equal-initializer` inside a braced list. -/

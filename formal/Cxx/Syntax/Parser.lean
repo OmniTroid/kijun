@@ -1477,6 +1477,14 @@ decided. -/
 def newOmittedStop (n : String) : String :=
   s!"'std::{n}' of <new> ([new.syn]), which the implementation's header does not declare, is not in the reference yet"
 
+/-- S67: the id-expression of the operator-function-id `operator k` ([over.oper.general]/1: `new`, `delete`, `new[]`, `delete[]`;
+the empty brackets after the keyword are part of it), the tokens after the keyword `k` being `ts`, at the parser's point
+(`Expr.allocFn`): the name as the declarations write it, and the tokens after it. -/
+def allocFnId (st : State) (k : String) (ts : List Token) : Expr × List Token :=
+  match ts with
+  | { tok := .punct "[", .. } :: { tok := .punct "]", .. } :: rest => (.allocFn s!"operator {k}[]" st.len, rest)
+  | _ => (.allocFn s!"operator {k}" st.len, ts)
+
 /-- Array bounds after a declarator name: `[N]`, with N an integer literal for now. An array whose
 elements are arrays of const elements (`R x[3]` with `typedef const int R[2]`) is itself an array of const
 elements ([basic.type.qualifier]/3), as `const int x[3][2]` is. -/
@@ -1525,6 +1533,16 @@ def primary (st : State) (fuel : Nat) : P Expr := fun ts =>
           else fail ts' s!"no member named '{m}' is declared in the namespace before this point ([namespace.qual]/1)"
         | .nspace .. | .nsAlias .. => fail ts' s!"the namespace '{m}' is not an expression"
         | _ => .ok (.ident m { refOf f with qualified := true }, rest)
+      -- S67: an allocation or deallocation function's operator-function-id after a nested-name-specifier that nominates a
+      -- namespace or a class: the qualified lookup finds nothing, since such a function is declared in the global scope
+      -- only ([basic.stc.dynamic.general]/1; a program's declarations of operator functions stop, and no class of the subset
+      -- declares a class-specific one, [class.free]): ill-formed ([basic.lookup.general]/1)
+      | .ok (some (x, ts'@({ tok := .keyword "operator", .. } :: { tok := .keyword k, .. } :: _))) =>
+        if k == "new" || k == "delete" then
+          match x with
+          | .ns _ => fail ts' s!"no member named 'operator {k}' is declared in the namespace before this point ([namespace.qual]/1; an allocation or deallocation function is declared in the global scope only, [basic.stc.dynamic.general]/1)"
+          | .ty _ => fail ts' s!"no member named 'operator {k}' is declared in the class or enumeration before this point ([class.qual]/1, [basic.lookup.general]/1)"
+        else fail ts "expected a member name after '::'"
       | .ok (some _) => fail ts "expected a member name after '::'"
       | .ok none => match ts with
         | { tok := .ident n, .. } :: _ => fail ts s!"'{n}' is not a class or an enumeration"
@@ -1541,12 +1559,16 @@ def primary (st : State) (fuel : Nat) : P Expr := fun ts =>
     | { tok := .punct "[", .. } :: _ =>
       if startsLambda ts then fail ts "a lambda-expression is not in the reference yet"   -- [expr.prim.lambda]
       else fail ts "expected an expression"
+    -- S67: `::` and the operator-function-id of an allocation or deallocation function ([expr.prim.id.qual]: a qualified-id
+    -- whose nested-name-specifier `::` nominates the global namespace, [basic.lookup.qual.general]/3)
+    | { tok := .punct "::", .. } :: { tok := .keyword "operator", .. } :: { tok := .keyword k, .. } :: rest =>
+      if k == "new" || k == "delete" then .ok (allocFnId st k rest) else fail ts "a name qualified by '::' alone is not in the reference yet"
     | { tok := .punct "::", .. } :: _ => fail ts "a name qualified by '::' alone is not in the reference yet"
     -- S62: the global allocation and deallocation functions, implicitly declared in every translation unit
-    -- ([basic.stc.dynamic.general]/2), named by their operator-function-ids (before S62 "expected an expression", a bug)
-    | { tok := .keyword "operator", .. } :: { tok := .keyword k, .. } :: _ =>
-      if k == "new" || k == "delete" then
-        fail ts s!"a use of the allocation or deallocation function 'operator {k}' by its operator-function-id ([over.oper.general]/1, [basic.stc.dynamic.general]/2) is not in the reference yet"
+    -- ([basic.stc.dynamic.general]/2), named by their operator-function-ids (before S62 "expected an expression", a bug); S67:
+    -- an id-expression (before, a stop), whose use semantic analysis decides (`Expr.allocFn`)
+    | { tok := .keyword "operator", .. } :: { tok := .keyword k, .. } :: rest =>
+      if k == "new" || k == "delete" then .ok (allocFnId st k rest)
       else fail ts "expected an expression"
     | { tok := .keyword "requires", .. } :: _ => fail ts "a requires-expression is not in the reference yet"
     | { tok := .punct "(", .. } :: rest => do

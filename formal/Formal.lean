@@ -55,3 +55,4 @@ import Formal.NewArray
 import Formal.ZeroInit
 import Formal.NothrowNew
 import Formal.ArrayPlacement
+import Formal.AllocCall

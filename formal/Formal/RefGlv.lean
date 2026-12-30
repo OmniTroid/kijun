@@ -29,16 +29,17 @@ theorem derefPtr_refLoc (p : Ptr) :
     · simp [derefPtr, refLoc, bind, ub, stop]; rfl
 
 /-- Where the allocation of the object a pointer designates is live, the indirection gives what the reference's glvalue
-gives, in the same state. -/
+gives, in the same state. S67: and holds an object (`Alloc.noObj` false: every allocation but the storage of an allocation
+function call before its first object, `liveAlloc`'s stop). -/
 theorem derefPtr_live (p : Ptr) (s : State) (l : Loc) (s' : State) (h : (refLoc p).run s = .ok l s')
-    (hl : ∃ a, s'.allocs[l.alloc]? = some a ∧ a.live = true) :
+    (hl : ∃ a, s'.allocs[l.alloc]? = some a ∧ a.live = true ∧ a.noObj = false) :
     (derefPtr p).run s = .ok l s' := by
-  obtain ⟨a, ha, hlive⟩ := hl
+  obtain ⟨a, ha, hlive, hno⟩ := hl
   rw [derefPtr_refLoc]
   simp only [EStateM.run] at h ⊢
   simp only [bind, EStateM.bind]
   rw [h]
-  simp [liveAlloc, getAlloc, bind, EStateM.bind, get, getThe, MonadStateOf.get, EStateM.get, ha, hlive, pure,
+  simp [liveAlloc, getAlloc, bind, EStateM.bind, get, getThe, MonadStateOf.get, EStateM.get, ha, hlive, hno, pure,
     EStateM.pure]
 
 /-- A reference's glvalue changes no state and reads none: its result depends on the pointer value only. -/

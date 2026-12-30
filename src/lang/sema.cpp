@@ -5621,6 +5621,8 @@ struct Sema {
       }
       case EKind::Call: {
         const Expr& f = ast.exprs[x.a];
+        // S67: a call of a global allocation or deallocation function by its operator-function-id
+        if (f.kind == EKind::AllocFn) return allocFnCall(x, f, out);
         // S61: a call whose postfix-expression is a destructor name ([expr.call]/4, [expr.prim.id.dtor])
         if (f.kind == EKind::DtorName) {
           char msg[320];
@@ -5806,6 +5808,12 @@ struct Sema {
       case EKind::DtorName: {
         char msg[320];
         snprintf(msg, sizeof msg, "the destructor name or pseudo-destructor '~%.*s' is not the postfix-expression of a function call ([expr.prim.id.dtor]/2, [expr.ref]/4, /8.3)", (int)x.member.n, x.member.p);
+        return err(msg);
+      }
+      // S67: an allocation or deallocation function's operator-function-id not called
+      case EKind::AllocFn: {
+        char msg[320];
+        snprintf(msg, sizeof msg, "a use of '%.*s' other than as the postfix-expression of a function call (its address, a reference to it) is not in the reference yet", (int)x.op.n, x.op.p);
         return err(msg);
       }
       // S62: a new-expression ([expr.new])
@@ -9319,7 +9327,7 @@ struct Sema {
   u32 placeOf(const TExpr& x) const { return x.kind == TK::NewArray ? prog.newArrs[static_cast<u32>(x.value)].place : NONE; }
   void kidsOf(u32 e, Vec<u32>& out) const {
     const TExpr& x = prog.exprs[e];
-    if (x.kind == TK::Call || x.kind == TK::MCall || x.kind == TK::Ctor || x.kind == TK::Inherit)
+    if (x.kind == TK::Call || x.kind == TK::MCall || x.kind == TK::Ctor || x.kind == TK::Inherit || x.kind == TK::AllocCall)
       for (u32 i = 0; i < x.argsN; i++) out.push(prog.args[x.argsFrom + i]);
     if (x.kind == TK::Build)
       for (u32 i = 0; i < x.argsN; i++) out.push(prog.inits[x.argsFrom + i].e);
@@ -9521,6 +9529,8 @@ struct Sema {
       case TK::MCall: return callWhy(x.fn, x.vcall != 0);
       // S61: an explicit destructor call and a pseudo-destructor call are the machine's constant mode's
       case TK::DtorCall: case TK::PseudoDtor: return NotConst::ConstexprCall;
+      // S67: a call of a replaceable global allocation or deallocation function, not constexpr
+      case TK::AllocCall: return NotConst::Call;
       // S62: a placement new-expression: [expr.const.core]/2's new-expression bullet, the machine's constant mode's
       case TK::PlacementNew: return NotConst::ConstexprCall;
       // S63: a non-placement new-expression and a delete-expression: the machine's constant mode decides their bullets
@@ -10961,7 +10971,7 @@ struct Sema {
     if ((x.kind == TK::Call || x.kind == TK::MCall || x.kind == TK::Ctor || x.kind == TK::Inherited || x.kind == TK::Inherit) &&
         implFun(x.fn) && !(typeInfoEq.v != NONE && x.fn == typeInfoEq))
       return true;
-    if (x.kind == TK::Call || x.kind == TK::MCall || x.kind == TK::Ctor || x.kind == TK::Inherit)
+    if (x.kind == TK::Call || x.kind == TK::MCall || x.kind == TK::Ctor || x.kind == TK::Inherit || x.kind == TK::AllocCall)
       for (u32 i = 0; i < x.argsN; i++)
         if (callsImpl(prog.args[x.argsFrom + i], fuel - 1)) return true;
     if (x.kind == TK::Build || x.kind == TK::PlacementNew || x.kind == TK::NewObj || x.kind == TK::NewArray)
@@ -10981,7 +10991,7 @@ struct Sema {
     if (e == NONE || fuel == 0) return false;
     const TExpr& x = prog.exprs[e];
     if (x.kind == TK::DynCastRef) return true;
-    if (x.kind == TK::Call || x.kind == TK::MCall || x.kind == TK::Ctor || x.kind == TK::Inherit)
+    if (x.kind == TK::Call || x.kind == TK::MCall || x.kind == TK::Ctor || x.kind == TK::Inherit || x.kind == TK::AllocCall)
       for (u32 i = 0; i < x.argsN; i++)
         if (refCasts(prog.args[x.argsFrom + i], fuel - 1)) return true;
     if (x.kind == TK::Build || x.kind == TK::PlacementNew || x.kind == TK::NewObj || x.kind == TK::NewArray)
@@ -11033,7 +11043,7 @@ struct Sema {
       u.dyn = true;
       u.star |= x.flag;
     }
-    if (x.kind == TK::Call || x.kind == TK::MCall || x.kind == TK::Ctor || x.kind == TK::Inherit)
+    if (x.kind == TK::Call || x.kind == TK::MCall || x.kind == TK::Ctor || x.kind == TK::Inherit || x.kind == TK::AllocCall)
       for (u32 i = 0; i < x.argsN; i++) typeidUses(prog.args[x.argsFrom + i], u, fuel - 1);
     if (x.kind == TK::Build || x.kind == TK::PlacementNew || x.kind == TK::NewObj || x.kind == TK::NewArray)
       for (u32 i = 0; i < x.argsN; i++) typeidUses(prog.inits[x.argsFrom + i].e, u, fuel - 1);
@@ -14085,6 +14095,126 @@ struct Sema {
     out = R{e, types.basic(Basic::Void), false, false, false};
     return true;
   }
+  // S67 (Elab.lean's `.call (.allocFn n point) args`): a function call whose postfix-expression `f` is the operator-function-id of
+  // a global allocation or deallocation function ([over.call.func]/1, /3): overload resolution among <new>'s declarations the
+  // global search finds at the point, or the implicit declarations of [basic.stc.dynamic.general]/2 (implicitAllocParams);
+  // the non-allocating `operator new` forms stop ([intro.object]/16), the non-allocating `operator delete` forms are ordinary
+  // calls of <new>'s definitions, the replaceable ones TK::AllocCall, performed by the machine.
+  bool allocFnCall(const Expr& x, const Expr& f, R& out) {
+    Str n = f.op;
+    char msg[400];
+    for (u32 i = 0; i < x.argsN; i++)
+      if (ast.exprs[ast.args[x.argsFrom + i]].kind == EKind::Braced) {
+        snprintf(msg, sizeof msg, "a braced-init-list as an argument of a call of '%.*s' is not in the reference yet", (int)n.n, n.p);
+        return err(msg);
+      }
+    struct Cand { TypeId ps[4]; u32 n; lookup::FunId fn; };
+    Vec<R> as;
+    Vec<u32> found;
+    Vec<Cand> cands;
+    Vec<u32> viable;
+    Vec<overload::Ics> icss;
+    auto done = [&](bool v) {
+      free(as.p);
+      free(found.p);
+      free(cands.p);
+      free(viable.p);
+      free(icss.p);
+      return v;
+    };
+    for (u32 i = 0; i < x.argsN; i++) {
+      R r;
+      if (!expr(ast.args[x.argsFrom + i], r)) return done(false);
+      as.push(r);
+    }
+    bool isNew = n == Str("operator new") || n == Str("operator new[]");
+    bool isArr = n == Str("operator new[]") || n == Str("operator delete[]");
+    TypeId sz = types.basic(Basic::ULong), vp = types.ptr(false, types.basic(Basic::Void));
+    globalFns(f.newPoint, n, found);
+    if (found.n == 0) {
+      // the implicit declarations whose parameter types a program without <new> can name (implicitAllocParams)
+      if (isNew) cands.push(Cand{{sz, 0, 0, 0}, 1, lookup::FunId{NONE}});
+      else {
+        cands.push(Cand{{vp, 0, 0, 0}, 1, lookup::FunId{NONE}});
+        cands.push(Cand{{vp, sz, 0, 0}, 2, lookup::FunId{NONE}});
+      }
+    } else
+      for (u32 i = 0; i < found.n; i++) {
+        const FunSig& sig = funs[found[i]];
+        if (sig.params.n > 4) continue;
+        Cand c{{0, 0, 0, 0}, sig.params.n, sig.fn};
+        for (u32 k = 0; k < sig.params.n; k++) c.ps[k] = sig.params[k];
+        cands.push(c);
+      }
+    // Env.selectAllocFn: [over.match.viable]/2, /4, [over.match.best.general]/2, /3
+    u32 m = as.n;
+    for (u32 c = 0; c < cands.n; c++) {
+      bool ok = cands[c].n == m;
+      u32 from = icss.n;
+      for (u32 i = 0; ok && i < m; i++) {
+        TypeId pt = cands[c].ps[i];
+        overload::Ics ics;
+        bool good = types[pt].kind == TyKind::Ref ? icsRef(types[pt].c, types[pt].inner, as[i], ok, ics)
+                                                  : icsValue(pt, as[i], nullptr, ok, ics);
+        if (!good) return done(false);
+        if (ok) icss.push(ics);
+      }
+      if (ok) viable.push(c);
+      else icss.n = from;
+    }
+    u32 b = overload::best(viable.n, [&](u32 i, u32 j) { return overload::betterFunction(types, icss.p + i * m, icss.p + j * m, m); });
+    if (b == NONE) {
+      if (viable.n == 0)
+        snprintf(msg, sizeof msg, "no function named '%.*s' is viable for the arguments of the call ([over.match.viable], [over.call.func]/3; the global allocation and deallocation functions, [basic.stc.dynamic.general]/2, [new.syn])", (int)n.n, n.p);
+      else snprintf(msg, sizeof msg, "the call of '%.*s' is ambiguous ([over.match.best.general]/3)", (int)n.n, n.p);
+      return done(err(msg));
+    }
+    const Cand sel = cands[viable[b]];
+    auto isVp = [&](TypeId t) {
+      return types[t].kind == TyKind::Ptr && !types[t].c && types.isBasic(types[t].inner, Basic::Void);
+    };
+    // the non-allocating forms ([new.delete.placement]): an invocation of a function named operator new or operator new[]
+    // implicitly creates objects in the storage it returns ([intro.object]/16), a stop
+    if (isNew && sel.n == 2 && types.isBasic(sel.ps[0], Basic::ULong) && isVp(sel.ps[1])) {
+      snprintf(msg, sizeof msg, "an explicit call of the non-allocating form %.*s(std::size_t, void*) ([new.delete.placement]), whose invocation implicitly creates objects in the storage it returns ([intro.object]/16), is not in the reference yet", (int)n.n, n.p);
+      return done(err(msg));
+    }
+    // [expr.call]/7: each argument copy-initializes its parameter
+    u32 es[4] = {NONE, NONE, NONE, NONE};
+    for (u32 i = 0; i < m; i++)
+      if (!arg(sel.ps[i], ast.args[x.argsFrom + i], es[i])) return done(false);
+    // operator delete(void*, void*) and operator delete[](void*, void*): <new>'s definitions, called as any function
+    if (!isNew && sel.n == 2 && isVp(sel.ps[0]) && isVp(sel.ps[1])) {
+      if (sel.fn.v == NONE) return done(err("internal: a non-allocating deallocation function without a declaration"));
+      u32 e = mk(TK::Call);
+      prog.exprs[e].fn = sel.fn;
+      prog.exprs[e].argsFrom = prog.args.n;
+      prog.exprs[e].argsN = m;
+      for (u32 i = 0; i < m; i++) prog.args.push(es[i]);
+      out = R{e, types.basic(Basic::Void), false, false, false};
+      return done(true);
+    }
+    // the replaceable ones ([new.delete.single], [new.delete.array]), performed by the machine
+    u64 kinds = 0;
+    for (u32 i = 0; i < m; i++) {
+      TypeId pt = sel.ps[i];
+      AllocParam k = types.isBasic(pt, Basic::ULong) ? AllocParam::Size
+                     : isVp(pt)                       ? AllocParam::Ptr
+                     : types[pt].kind == TyKind::Enum ? AllocParam::Align
+                                                      : AllocParam::Nothrow;
+      kinds |= static_cast<u64>(k) << (2 * i);
+    }
+    u32 e = mk(TK::AllocCall);
+    prog.exprs[e].value = (isNew ? 1u : 0u) | (isArr ? 2u : 0u);
+    prog.exprs[e].value2 = kinds;
+    prog.exprs[e].fn = sel.fn;
+    prog.exprs[e].argsFrom = prog.args.n;
+    prog.exprs[e].argsN = m;
+    for (u32 i = 0; i < m; i++) prog.args.push(es[i]);
+    out = R{e, isNew ? vp : types.basic(Basic::Void), false, false, false};
+    return done(true);
+  }
+
   bool newExpr(const Expr& x, R& out) {
     if (x.newArr) return newArrayExpr(x, out);
     TypeId ty = x.ty;
@@ -16696,7 +16826,7 @@ struct Sema {
       case TK::Comma: return odrUses(x.a, id, 2, fuel - 1) || odrUses(x.b, id, mode, fuel - 1);
       default: break;
     }
-    if (x.kind == TK::Call || x.kind == TK::MCall || x.kind == TK::Ctor || x.kind == TK::Inherit)
+    if (x.kind == TK::Call || x.kind == TK::MCall || x.kind == TK::Ctor || x.kind == TK::Inherit || x.kind == TK::AllocCall)
       for (u32 i = 0; i < x.argsN; i++)
         if (odrUses(prog.args[x.argsFrom + i], id, 0, fuel - 1)) return true;
     if (x.kind == TK::Build || x.kind == TK::PlacementNew || x.kind == TK::NewObj || x.kind == TK::NewArray)
@@ -16775,7 +16905,7 @@ struct Sema {
                  : k.isStatic                     ? "a static member function is called but not defined"
                                                   : "a member function is called but not defined");
     }
-    if (x.kind == TK::Call || x.kind == TK::MCall || x.kind == TK::Ctor || x.kind == TK::Inherit)
+    if (x.kind == TK::Call || x.kind == TK::MCall || x.kind == TK::Ctor || x.kind == TK::Inherit || x.kind == TK::AllocCall)
       for (u32 i = 0; i < x.argsN; i++)
         if (!exprCalls(prog.args[x.argsFrom + i])) return false;
     if (x.kind == TK::Build || x.kind == TK::PlacementNew || x.kind == TK::NewObj || x.kind == TK::NewArray)
@@ -16883,8 +17013,9 @@ struct Sema {
       // [intro.execution]/10: unsequenced operands
       case TK::FArith: case TK::FCmp: case TK::Arith: case TK::Cmp: case TK::PtrAdd: case TK::PtrDiff:
       case TK::PtrCmp: case TK::MemPtrCmp:
-      // [expr.call]/8: indeterminately sequenced initializations of the parameters
-      case TK::Call: case TK::MCall: case TK::Ctor:
+      // [expr.call]/8: indeterminately sequenced initializations of the parameters (S67: also of an allocation or
+      // deallocation function's called by its operator-function-id)
+      case TK::Call: case TK::MCall: case TK::Ctor: case TK::AllocCall:
       // [class.inhctor.init]/1: a single function call
       case TK::Inherit:
       // [over.match.oper]/2: the operands of an operator function called in operator notation, unsequenced
@@ -16904,7 +17035,7 @@ struct Sema {
     if ((x.kind == TK::NewObj || x.kind == TK::NewArray) && x.seq == Seq::Unset &&
         (x.a != NONE) + (x.kind == TK::NewArray && x.b != NONE) + (x.c != NONE) + (placeOf(x) != NONE) >= 2)
       x.seq = o;
-    if (x.kind == TK::Call || x.kind == TK::MCall || x.kind == TK::Ctor || x.kind == TK::Inherit)
+    if (x.kind == TK::Call || x.kind == TK::MCall || x.kind == TK::Ctor || x.kind == TK::Inherit || x.kind == TK::AllocCall)
       for (u32 i = 0; i < x.argsN; i++) seqExpr(prog.args[x.argsFrom + i], o, fuel - 1);
     if (x.kind == TK::Build || x.kind == TK::PlacementNew || x.kind == TK::NewObj || x.kind == TK::NewArray)
       for (u32 i = 0; i < x.argsN; i++) seqExpr(prog.inits[x.argsFrom + i].e, o, fuel - 1);
