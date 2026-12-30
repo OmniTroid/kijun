@@ -5512,6 +5512,13 @@ struct Sema {
           if (!mixedEnums(enumOf(pa.ty), enumOf(pb.ty))) return err("operands of different enumeration types to '?:'");
         }
         if (enumAndFloat(pa.ty, pb.ty)) return err("operands of enumeration and floating-point type to '?:'");
+        // [expr.cond]/7.1: operands of the same arithmetic type give a prvalue of that type, copy-initialized
+        // from the operand selected (S72; before, /7.2's usual arithmetic conversions promoted two operands
+        // of a type that promotes: `b ? c : (unsigned char)1` was an int)
+        if (pa.ty == pb.ty && types[pa.ty].kind == TyKind::Basic && isArith(basicOf(pa.ty))) {
+          out = R{node(false, pa.e, pb.e), pa.ty, false, false, false};
+          return true;
+        }
         pa = promoteEnum(bitPromote(pa));
         pb = promoteEnum(bitPromote(pb));
         bool ba = types[pa.ty].kind == TyKind::Basic, bb = types[pb.ty].kind == TyKind::Basic;

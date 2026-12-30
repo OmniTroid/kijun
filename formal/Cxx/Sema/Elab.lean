@@ -6939,6 +6939,13 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
         | _, _ => pure ()
         if enumAndFloat env pa.ty pb.ty then
           return ← err env "operands of enumeration and floating-point type to '?:'"
+        -- [expr.cond]/7.1: operands of the same arithmetic type give a prvalue of that type, copy-initialized from
+        -- the operand selected (S72; before, /7.2's usual arithmetic conversions promoted two operands of a type
+        -- that promotes: `b ? c : (unsigned char)1` was an int)
+        match pa.ty, pb.ty with
+        | .basic x, .basic y =>
+          if x == y && x.isArith then return { e := .cond false cc pa.e pb.e, ty := pa.ty, cat := .prvalue }
+        | _, _ => pure ()
         let pa := promoteEnum env (bitPromote env pa)
         let pb := promoteEnum env (bitPromote env pb)
         match pa.ty, pb.ty with
