@@ -456,7 +456,8 @@ inductive TExpr where
   `const std::nothrow_t&` argument and their order with the bound's evaluation ([expr.call]/8), as `newObj`'s, for <new>'s
   `operator new[]` forms with them ([new.delete.array]/1, /5); `none none .unset` for `operator new[](std::size_t)`. Last, for
   a bound of a floating-point type, that type, its value judged by `FloatArith.boundValue` (S65; `none` for an integral or
-  unscoped enumeration type). -/
+  unscoped enumeration type). S66: the placement argument is set for the non-allocating form, whose deallocation function is
+  then `operator delete[](void*, void*)` ([expr.new]/30); its alignment and nothrow arguments `none`. -/
   | newArray : Ty → Bool → Option TExpr → Option TExpr → Nat → Nat → Bool → List (List Nat × TExpr) → Bool →
       List (List Nat × TExpr) → Option Lookup.FunId → Option Lookup.FunId → Option TExpr → Option TExpr → Seq → Option Basic →
       TExpr
@@ -7024,8 +7025,10 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
       if env.unevaluated then
         return ← err env "an array new-expression in an unevaluated operand is not in the reference yet"
       -- S65: a new-placement whose overload resolution selects one of <new>'s replaceable forms of `operator new[]` with an
-      -- alignment parameter, a `const std::nothrow_t&` one or both ([new.delete.array]/1, /5; `replaceableForm`); every other
-      -- one, `operator new[](std::size_t, void*)` among them, an array placement new-expression that stops
+      -- alignment parameter, a `const std::nothrow_t&` one or both ([new.delete.array]/1, /5; `replaceableForm`); S66: or the
+      -- non-allocating form `operator new[](std::size_t, void*)` ([new.delete.placement]/5), its placement argument
+      -- copy-initialized to the parameter of type `void*` ([expr.call]/7); every other one an array placement new-expression
+      -- that stops
       let placed ← (match place with
         | none => pure none
         | some args => do
@@ -7038,11 +7041,15 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
           match env.selectAlloc cands (size :: rs) with
           | .error _ => stopPlaced
           | .ok sig => match replaceableForm sig.params with
-            | none => stopPlaced
+            | none =>
+              if sig.params != placementParams then stopPlaced
+              else match args with
+                | [a] => do pure (some (sig, none, none, false, some (← elabArg fuel env (.ptr false (.basic .void)) a)))
+                | _ => stopPlaced
             | some (hasAl, hasNt) => do
               let es ← ((sig.params.drop 1).zip args).mapM fun (pt, a) => elabArg fuel env pt a
-              pure (some (sig, (if hasAl then es.head? else none), (if hasNt then es.getLast? else none), hasNt))
-        : Except Err (Option (FunSig × Option TExpr × Option TExpr × Bool)))
+              pure (some (sig, (if hasAl then es.head? else none), (if hasNt then es.getLast? else none), hasNt, none))
+        : Except Err (Option (FunSig × Option TExpr × Option TExpr × Bool × Option TExpr)))
       let ut := unqualElem t
       -- /26: "If the new-expression creates an array of objects of class type, the destructor is potentially invoked"
       -- ([class.dtor]/14: ill-formed if deleted or not accessible from the context of the invocation)
@@ -7184,11 +7191,14 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
       -- /27, /29: the deallocation function of the exception path, [expr.delete]/9's selection; S65: for a nothrow form /30's
       -- matching placement deallocation function (`Env.placementDealloc`), for the aligned one [expr.delete]/9's (MODEL.md 14's
       -- S65 [I])
-      let (al, nt, dealloc) := match placed with
-        | some (sig, al, nt, true) => (al, nt, env.placementDealloc point "operator delete[]" sig.params)
-        | some (_, al, nt, false) => (al, nt, env.usualDeallocArray point ut)
-        | none => (none, none, env.usualDeallocArray point ut)
-      pure { e := .newArray t cq none dyn (constN.getD 0) k zero (declSteps inits) rz rest fn dealloc al nt .unset
+      -- S66: for the non-allocating form /30's matching placement deallocation function, `operator delete[](void*, void*)` of
+      -- <new> ([new.delete.placement]/9, /10: no action)
+      let (al, nt, pl, dealloc) := match placed with
+        | some (sig, _, _, _, some pl) => (none, none, some pl, env.placementDealloc point "operator delete[]" sig.params)
+        | some (sig, al, nt, true, none) => (al, nt, none, env.placementDealloc point "operator delete[]" sig.params)
+        | some (_, al, nt, false, none) => (al, nt, none, env.usualDeallocArray point ut)
+        | none => (none, none, none, env.usualDeallocArray point ut)
+      pure { e := .newArray t cq pl dyn (constN.getD 0) k zero (declSteps inits) rz rest fn dealloc al nt .unset
                (if dyn.isSome then boundFloat else none),
              ty := .ptr cq t, cat := .prvalue }
     -- S63: a single-object delete expression ([expr.delete])

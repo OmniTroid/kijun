@@ -9315,6 +9315,8 @@ struct Sema {
     }
   }
   // The operands of a typed expression (TExpr.kids in Elab.lean), as callsImpl visits them.
+  // S66: the placement argument of an array placement new-expression (NewArr::place; NONE for any other node).
+  u32 placeOf(const TExpr& x) const { return x.kind == TK::NewArray ? prog.newArrs[static_cast<u32>(x.value)].place : NONE; }
   void kidsOf(u32 e, Vec<u32>& out) const {
     const TExpr& x = prog.exprs[e];
     if (x.kind == TK::Call || x.kind == TK::MCall || x.kind == TK::Ctor || x.kind == TK::Inherit)
@@ -9332,10 +9334,13 @@ struct Sema {
       for (u32 i = 0; i < x.argsN; i++) out.push(prog.inits[x.argsFrom + i].e);
       return;
     }
-    // S64: the placement argument, the bound, the initializations of the first elements and of each later one
+    // S64: the placement argument, the bound, the initializations of the first elements and of each later one; S65: the
+    // argument of `const std::nothrow_t&` (`a`) and the alignment argument (`c`)
     if (x.kind == TK::NewArray) {
-      if (x.a != NONE) out.push(x.a);
+      if (placeOf(x) != NONE) out.push(placeOf(x));
       if (x.b != NONE) out.push(x.b);
+      if (x.c != NONE) out.push(x.c);
+      if (x.a != NONE) out.push(x.a);
       for (u32 i = 0; i < x.argsN; i++) out.push(prog.inits[x.argsFrom + i].e);
       for (u32 i = 0; i < u32(x.value2); i++) out.push(prog.inits[u32(x.value2 >> 32) + i].e);
       return;
@@ -10968,7 +10973,7 @@ struct Sema {
         for (u32 i = 0; i < u32(list); i++)
           if (callsImpl(prog.inits[u32(list >> 32) + i].e, fuel - 1)) return true;
     }
-    return callsImpl(x.a, fuel - 1) || callsImpl(x.b, fuel - 1) || callsImpl(x.c, fuel - 1);
+    return callsImpl(placeOf(x), fuel - 1) || callsImpl(x.a, fuel - 1) || callsImpl(x.b, fuel - 1) || callsImpl(x.c, fuel - 1);
   }
   // Whether an expression has a dynamic_cast to a reference type that is a run-time check
   // (TK::DynCastRef), which may throw ([expr.dynamic.cast]/10; TExpr.refCasts).
@@ -10988,7 +10993,7 @@ struct Sema {
         for (u32 i = 0; i < u32(list); i++)
           if (refCasts(prog.inits[u32(list >> 32) + i].e, fuel - 1)) return true;
     }
-    return refCasts(x.a, fuel - 1) || refCasts(x.b, fuel - 1) || refCasts(x.c, fuel - 1);
+    return refCasts(placeOf(x), fuel - 1) || refCasts(x.a, fuel - 1) || refCasts(x.b, fuel - 1) || refCasts(x.c, fuel - 1);
   }
   bool stmtRefCasts(u32 id) const {
     if (id == NONE) return false;
@@ -11037,6 +11042,7 @@ struct Sema {
       for (u64 list : lists)
         for (u32 i = 0; i < u32(list); i++) typeidUses(prog.inits[u32(list >> 32) + i].e, u, fuel - 1);
     }
+    typeidUses(placeOf(x), u, fuel - 1);
     typeidUses(x.a, u, fuel - 1);
     typeidUses(x.b, u, fuel - 1);
     typeidUses(x.c, u, fuel - 1);
@@ -13774,11 +13780,13 @@ struct Sema {
     if (isAbstract(t)) return err("the allocated type of a new-expression shall not be an abstract class type ([expr.new]/1, [class.abstract]/3)");
     if (unevaluated) return err("an array new-expression in an unevaluated operand is not in the reference yet");
     // S65: a new-placement whose overload resolution selects one of <new>'s replaceable forms of operator new[] with an
-    // alignment parameter, a `const std::nothrow_t&` one or both (replaceableForm); every other one an array placement
-    // new-expression that stops (Elab.lean's `placed`)
+    // alignment parameter, a `const std::nothrow_t&` one or both (replaceableForm); S66: or the non-allocating form operator
+    // new[](std::size_t, void*), its placement argument copy-initialized to void* ([expr.call]/7, `placeArg`); every other
+    // one an array placement new-expression that stops (Elab.lean's `placed`)
     int placedForm = 0;
     FunSig placedSig{};
     u32 placedArgs[2] = {NONE, NONE};
+    u32 placeArg = NONE;
     if (x.newPlace) {
       auto stopPlaced = [&] { return err("an array placement new-expression is not in the reference yet"); };
       u32 m = x.argsN;
@@ -13804,9 +13812,12 @@ struct Sema {
       }
       placedSig = funs[w];
       placedForm = replaceableForm(placedSig);
-      if (!placedForm) return stopPlaced();
-      for (u32 i = 0; i < m && i < 2; i++)
-        if (!arg(placedSig.params[i + 1], ast.args[x.argsFrom + i], placedArgs[i])) return false;
+      if (!placedForm) {
+        if (!placementParams(placedSig) || m != 1) return stopPlaced();
+        if (!arg(placedSig.params[1], ast.args[x.argsFrom], placeArg)) return false;
+      } else
+        for (u32 i = 0; i < m && i < 2; i++)
+          if (!arg(placedSig.params[i + 1], ast.args[x.argsFrom + i], placedArgs[i])) return false;
     }
     TypeId ut = unqualElem(t);
     // /26: the destructor of an array of objects of class type potentially invoked ([class.dtor]/14)
@@ -13957,7 +13968,7 @@ struct Sema {
     Vec<u32> cands;
     globalFns(x.newPoint, Str("operator new[]"), cands);
     lookup::FunId alloc{NONE};
-    if (placedForm) alloc = placedSig.fn;
+    if (placedForm || placeArg != NONE) alloc = placedSig.fn;
     else if (cands.n > 0) {
       R size = prInt(Basic::ULong, intLit(Basic::ULong, 0));
       Vec<u32> viable;
@@ -14006,8 +14017,8 @@ struct Sema {
     free(v.p);
     free(rest.p);
     u32 e = mk(TK::NewArray);
-    // S65: the argument of `const std::nothrow_t&` in `a` (S64 reserved it for an array placement new-expression's placement
-    // argument, which still stops), the alignment argument in `c`
+    // S65: the argument of `const std::nothrow_t&` in `a`, the alignment argument in `c`; S66: the placement argument in
+    // NewArr::place
     u32 al = (placedForm & 1) ? placedArgs[0] : NONE;
     u32 nt = (placedForm & 2) ? placedArgs[x.argsN - 1] : NONE;
     prog.exprs[e].a = nt;
@@ -14018,9 +14029,12 @@ struct Sema {
     prog.exprs[e].argsFrom = from;
     prog.exprs[e].argsN = cnt;
     prog.exprs[e].fn = alloc;
-    // /27, /29: S65: a nothrow form's matching placement deallocation function, the aligned one's [expr.delete]/9's
-    u32 dealloc = (placedForm & 2) ? placementDealloc(x.newPoint, Str("operator delete[]"), placedSig) : usualDeallocArray(x.newPoint, ut);
+    // /27, /29: S65: a nothrow form's matching placement deallocation function, the aligned one's [expr.delete]/9's; S66: the
+    // non-allocating form's /30's, operator delete[](void*, void*)
+    u32 dealloc = ((placedForm & 2) || placeArg != NONE) ? placementDealloc(x.newPoint, Str("operator delete[]"), placedSig)
+                                                         : usualDeallocArray(x.newPoint, ut);
     NewArr rec{t, cq, zero, rz, boundSigned, constant ? n : 0, k, dealloc, restState};
+    rec.place = placeArg;
     rec.boundFloat = dyn != NONE && isFloatBound;
     rec.floatType = floatBasic;
     prog.newArrs.push(rec);
@@ -16694,7 +16708,8 @@ struct Sema {
         for (u32 i = 0; i < u32(list); i++)
           if (odrUses(prog.inits[u32(list >> 32) + i].e, id, 0, fuel - 1)) return true;
     }
-    return odrUses(x.a, id, 0, fuel - 1) || odrUses(x.b, id, 0, fuel - 1) || odrUses(x.c, id, 0, fuel - 1);
+    return odrUses(placeOf(x), id, 0, fuel - 1) || odrUses(x.a, id, 0, fuel - 1) || odrUses(x.b, id, 0, fuel - 1) ||
+           odrUses(x.c, id, 0, fuel - 1);
   }
   bool stmtOdrUses(u32 sid, lookup::VarId id) const {
     if (sid == NONE) return false;
@@ -16772,7 +16787,7 @@ struct Sema {
         for (u32 i = 0; i < u32(list); i++)
           if (!exprCalls(prog.inits[u32(list >> 32) + i].e)) return false;
     }
-    return exprCalls(x.a) && exprCalls(x.b) && exprCalls(x.c);
+    return exprCalls(placeOf(x)) && exprCalls(x.a) && exprCalls(x.b) && exprCalls(x.c);
   }
   // The subobjects at `path` of type `ty` a destructor destroys, the last constructed first
   // (mirrors DtorPlan.partsOf in Elab.lean).
@@ -16885,8 +16900,9 @@ struct Sema {
     if (openOrder(x.kind) && x.seq == Seq::Unset) x.seq = o;
     // S65: the arguments of a replaceable form with a new-placement, indeterminately sequenced ([expr.call]/8), the bound's
     // evaluation among them for an array; the order left unset with fewer than two
+    // S66: the placement argument of operator new[](std::size_t, void*) among them
     if ((x.kind == TK::NewObj || x.kind == TK::NewArray) && x.seq == Seq::Unset &&
-        (x.a != NONE) + (x.kind == TK::NewArray && x.b != NONE) + (x.c != NONE) >= 2)
+        (x.a != NONE) + (x.kind == TK::NewArray && x.b != NONE) + (x.c != NONE) + (placeOf(x) != NONE) >= 2)
       x.seq = o;
     if (x.kind == TK::Call || x.kind == TK::MCall || x.kind == TK::Ctor || x.kind == TK::Inherit)
       for (u32 i = 0; i < x.argsN; i++) seqExpr(prog.args[x.argsFrom + i], o, fuel - 1);
@@ -16897,6 +16913,7 @@ struct Sema {
       for (u64 list : lists)
         for (u32 i = 0; i < u32(list); i++) seqExpr(prog.inits[u32(list >> 32) + i].e, o, fuel - 1);
     }
+    seqExpr(placeOf(x), o, fuel - 1);
     seqExpr(x.a, o, fuel - 1);
     seqExpr(x.b, o, fuel - 1);
     seqExpr(x.c, o, fuel - 1);

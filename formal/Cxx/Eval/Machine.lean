@@ -489,6 +489,12 @@ largest `std::ptrdiff_t` (LP64), so that every difference of pointers into one a
 ([expr.add]/5). -/
 def maxObjectSize : Nat := 9223372036854775807
 
+/-- S65, S66: whether an array new-expression whose bound's value is invalid has the null pointer value, no allocation function
+being called ([expr.new]/8.2.1): its allocation function has a non-throwing exception specification, a nothrow form (the
+argument of `const std::nothrow_t&`, `ntE`) or the non-allocating form `operator new[](std::size_t, void*)` (the placement
+argument, `pl`; [new.delete.placement]/5's `noexcept`); otherwise it throws std::bad_array_new_length. -/
+def nullOnInvalid {α : Type} (ntE pl : Option α) : Bool := ntE.isSome || pl.isSome
+
 /-- S64: whether the value `x` of an array new-expression's bound evaluated at run time, before its conversion to
 std::size_t, is valid for elements of `size` bytes and a new-initializer providing for `k` elements ([expr.new]/8): not less
 than zero, the size of the allocated object not over the implementation-defined maximum (`maxObjectSize`), no more
@@ -1963,23 +1969,23 @@ where
     if a.ended.contains l.path then pure ()
     else modify fun s => { s with allocs := s.allocs.set! l.alloc { a with ended := l.path :: a.ended } }
 
+/-- S62: the stop, or in the constant mode the bullet, of a placement argument that `placeAt` cannot take. -/
+def placeNope {α : Type} (what : String) : M α := do
+  if ← inConst then notConst .placementNew
+  else stop (.notYet s!"a placement new-expression whose placement argument {what} is not in the reference yet")
+
 /-- S62: why a placement new-expression's placement argument `p` does not point to an object of the allocated type `ty`
 (ignoring cv) that the new object can replace in the subset (MODEL.md 9.1), if it does not: a complete object, or a subobject
 that is not potentially-overlapping whose containing object is within its lifetime ([intro.object]/2), so that names,
 pointers and references to it designate the new object ([basic.life]/10: transparently replaceable, /9), and is not under
 construction or destruction. In the constant mode each of these is [expr.const.core]/2's bullet (`NotConstant.placementNew`);
 at run time a stop, naming its case, except a const complete object with static or automatic storage duration, or a
-subobject of one, in whose storage creating an object is undefined ([basic.life]/12). -/
-def placeTarget (p : Ptr) (ty : Ty) : M Loc := do
+subobject of one, in whose storage creating an object is undefined ([basic.life]/12).
+S66: factored out of `placeTarget` for `placeArrayTarget`: the object at `path` in allocation `a`; `sameTy` says whether the
+type there is the allocated type (ignoring cv), `other` names the case where it is not. -/
+def placeAt (a : Nat) (path : List Nat) (sameTy : Ty → Bool) (other : String) : M Loc := do
   let cm ← inConst
-  let nope {α : Type} (what : String) : M α :=
-    if cm then notConst .placementNew
-    else stop (.notYet s!"a placement new-expression whose placement argument {what} is not in the reference yet")
-  let (a, path) ← match p with
-    | .whole a q false => pure (a, q)
-    | .elem a q i n => if i < n then pure (a, q ++ [i]) else nope "points past the end of an object"
-    | .whole .. => nope "points past the end of an object"
-    | .null => stop (.internal "a null placement argument")
+  let nope {α : Type} (what : String) : M α := placeNope what
   let al ← getAlloc a
   -- [basic.compound]/6: storage whose duration has ended
   if !al.live then nope "points to storage whose duration has ended"
@@ -2000,7 +2006,7 @@ def placeTarget (p : Ptr) (ty : Ty) : M Loc := do
     let pre := path.dropLast
     -- [intro.object]/2: a base class subobject is potentially-overlapping ([intro.object]/7)
     if baseStep L al.ty pre k then nope "points to a base class subobject, a potentially-overlapping subobject"
-  if L.typeAt al.ty path != ty then nope "points to an object of another type than the allocated type"
+  if !sameTy (L.typeAt al.ty path) then nope other
   if path != [] then
     let pre := path.dropLast
     -- [intro.object]/2: "the lifetime of e's containing object has begun and not ended"
@@ -2015,6 +2021,45 @@ def placeTarget (p : Ptr) (ty : Ty) : M Loc := do
     nope "points to an object under construction or destruction"
   | _ => pure ()
   pure { alloc := a, path := path }
+
+/-- S62: why a placement new-expression's placement argument `p` does not point to an object of the allocated type `ty`
+(ignoring cv) that the new object can replace in the subset (`placeAt`'s checks). -/
+def placeTarget (p : Ptr) (ty : Ty) : M Loc := do
+  let (a, path) ← match p with
+    | .whole a q false => pure (a, q)
+    | .elem a q i n => if i < n then pure (a, q ++ [i]) else placeNope "points past the end of an object"
+    | .whole .. => placeNope "points past the end of an object"
+    | .null => stop (.internal "a null placement argument")
+  placeAt a path (· == ty) "points to an object of another type than the allocated type"
+
+/-- S66: the array object an array placement new-expression whose allocation function is `operator new[](std::size_t, void*)`
+creates its array object of `n` elements of type `et` in place of: the placement argument `p` points to the first element of
+an array object of type "array of n et" (ignoring cv, [basic.life]/9: transparently replaceable, the storage exactly
+overlaid; [expr.const.core]/2's "if T is an array type, to the first element of such an object"), or to that array object
+itself ([expr.const.core]/2's first alternative, "points to an object that is transparently replaceable by the object
+created"), with `placeAt`'s checks on that array object. Any other placement argument (into the middle of an array, an array of another bound or element type, an object that is not
+an array) needs an object of another type in an object's storage (byte-level memory): a stop naming its case, in the
+constant mode the bullet. -/
+def placeArrayTarget (p : Ptr) (et : Ty) (n : Nat) : M Loc := do
+  let (a, q) ← match p with
+    | .elem a q 0 _ => pure (a, q)
+    | .elem _ _ i m => if i < m then placeNope "points to an element of an array other than its first" else placeNope "points past the end of an object"
+    | .whole a q false => pure (a, q)
+    | .whole .. => placeNope "points past the end of an object"
+    | .null => stop (.internal "a null placement argument")
+  placeAt a q (fun t => Elab.unqualElem t == Elab.unqualElem (.array false et n))
+    "does not point to the first element of an array object of the array new-expression's allocated type (an object of another type in an object's storage)"
+
+/-- S62: `reuseAt`'s allocation after the reuse of the `n` cells from `i` of the object at path `p` (S66: factored out of it,
+unchanged): the cells without values and marked indeterminate, the construction states, ends of lifetimes and vacant places at
+or below `p` gone, a complete object no longer const; every other field, `dynamic` and `arrayNew` among them, as it was. -/
+def reusedAlloc (a : Alloc) (p : List Nat) (i n : Nat) : Alloc :=
+  let cells := (List.range n).foldl (fun cs j => cs.set! (i + j) none) a.cells
+  let below (q : List Nat) : Bool := p.isPrefixOf q
+  let indet := (List.range n).map (i + ·) ++ a.indet.filter fun j => !(i ≤ j && j < i + n)
+  { a with cells := cells, states := a.states.filter (!below ·.1), ended := a.ended.filter (!below ·),
+           vacant := a.vacant.filter (!below ·), indet := indet,
+           const := if p == [] then false else a.const, constNew := if p == [] then false else a.constNew }
 
 /-- S62: [basic.life]/2: the storage of the object at `l`, of type `ty`, is reused by the object a placement new-expression
 creates there, after the allocation function returns and before the new-initializer's evaluation: the lifetime of the object
@@ -2031,13 +2076,7 @@ def reuseAt (l : Loc) (ty : Ty) : M Unit := do
   let a ← getAlloc l.alloc
   let i := L.cellIndex a.ty l.path
   let n := L.cellCount ty
-  let cells := (List.range n).foldl (fun cs j => cs.set! (i + j) none) a.cells
-  let p := l.path
-  let below (q : List Nat) : Bool := p.isPrefixOf q
-  let indet := (List.range n).map (i + ·) ++ a.indet.filter fun j => !(i ≤ j && j < i + n)
-  let a' : Alloc := { a with cells := cells, states := a.states.filter (!below ·.1), ended := a.ended.filter (!below ·),
-                             vacant := a.vacant.filter (!below ·), indet := indet,
-                             const := if p == [] then false else a.const, constNew := if p == [] then false else a.constNew }
+  let a' := reusedAlloc a l.path i n
   let ws := (List.range n).map fun j => (l.alloc, location L a.ty (i + j))
   modify fun s => { s with allocs := s.allocs.set! l.alloc a', writes := ws ++ s.writes }
 
@@ -2051,6 +2090,26 @@ def vacate (l : Loc) : M Unit := do
   let a ← getAlloc l.alloc
   if a.ended.contains l.path && !a.vacant.contains l.path then
     modify fun s => { s with allocs := s.allocs.set! l.alloc { a with vacant := l.path :: a.vacant } }
+
+/-- S66: the paths, relative to an object of type `t`, of its innermost elements if it is an array (the objects of a class or
+scalar type its elements and their elements are), `[[]]` otherwise. -/
+def leafPaths : Ty → List (List Nat)
+  | .array _ t n => (List.range n).flatMap fun j => (leafPaths t).map (j :: ·)
+  | _ => [[]]
+
+/-- S66: `vacate` for the array object of type `ty` an array placement new-expression created at `l`: the array object's entry,
+and, unless it is a union member left without an active member, one in `Alloc.ended` and `Alloc.vacant` for each of its
+innermost elements, so that the implicit destruction of an element of class type there is undefined as an object's is
+([basic.life]/11, `checkDestroyEnded`, which looks for entries at or below the object destroyed), and an access to one
+too ([basic.life]/8). -/
+def vacateArray (l : Loc) (ty : Ty) : M Unit := do
+  vacate l
+  let a ← getAlloc l.alloc
+  if !a.ended.contains l.path then return
+  let qs := (leafPaths ty).map (l.path ++ ·)
+  let ended := qs.foldl (fun es q => if es.contains q then es else q :: es) a.ended
+  let vacant := qs.foldl (fun vs q => if vs.contains q then vs else q :: vs) a.vacant
+  modify fun s => { s with allocs := s.allocs.set! l.alloc { a with ended := ended, vacant := vacant } }
 
 /-- The final overrider a virtual call of `f0` for the subobject at `loc` of class `cls` runs ([expr.call]/2, [class.virtual]/2),
 from the record of the dynamic type of that subobject (`readDyn`: the class `d`, its phase, the record's path `q` from the
@@ -2793,13 +2852,14 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
       if cq then setConst a
       -- /11: a pointer to the object created
       pure (.ptr (← addrOf loc))
-    -- S64: an array new-expression that is not an array placement new-expression, whose allocation function is operator
-    -- new[](std::size_t) ([expr.new]/11, /20)
-    | .newArray et cq _ bnd m k zero inits rz rest _ _ alE ntE o fb => do
+    -- S64: an array new-expression whose allocation function is operator new[](std::size_t) ([expr.new]/11, /20); S65: or
+    -- one of <new>'s other replaceable forms; S66: or the non-allocating form operator new[](std::size_t, void*)
+    | .newArray et cq pl bnd m k zero inits rz rest _ _ alE ntE o fb => do
       let L := (← get).layouts
       -- S65: the bound and the arguments of a replaceable form with a new-placement, evaluated in the order recorded
-      -- ([expr.call]/8): the size argument's bound (0), the alignment value (1), the argument of `const std::nothrow_t&` (2)
-      let parts := bnd.toList.map (0, ·) ++ alE.toList.map (1, ·) ++ ntE.toList.map (2, ·)
+      -- ([expr.call]/8): the size argument's bound (0), the alignment value (1), the argument of `const std::nothrow_t&` (2);
+      -- S66: the placement argument of the non-allocating form (3)
+      let parts := bnd.toList.map (0, ·) ++ alE.toList.map (1, ·) ++ ntE.toList.map (2, ·) ++ pl.toList.map (3, ·)
       let vals : List (Nat × Val) ← (← if parts.length ≥ 2 then inOrder o parts else pure parts).mapM fun (j, x) => do
         pure (j, ← evalR fuel c x)
       -- /8: the bound's value, the allocation function's argument, evaluated before its invocation ([expr.call]/8); invalid
@@ -2822,8 +2882,9 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
           if !newArrayValid x (L.sizeAlign (← get).target et).1 k then
             -- S65: "if the allocation function that would have been called has a non-throwing exception specification, the
             -- value of the new-expression is the null pointer value of the required result type" (/8.2.1): a nothrow form's,
-            -- also in the constant mode (no exception: a value, MODEL.md 9.2)
-            if ntE.isSome then return .ptr .null
+            -- also in the constant mode (no exception: a value, MODEL.md 9.2); S66: the non-allocating form's too, whose
+            -- exception specification is non-throwing ([new.delete.placement]/5's `noexcept`; MODEL.md 9.1's S66 [D])
+            if nullOnInvalid ntE pl then return .ptr .null
             -- in the constant mode, [expr.const.core]/2: where no definition of std::bad_array_new_length is reachable, "a
             -- ... new-expression that would throw an exception where no definition of the exception type is reachable";
             -- otherwise "a construction of an exception object, unless [it is] destroyed within the evaluation", which a
@@ -2850,24 +2911,66 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
         | some _ => stop (.internal "the alignment argument of an allocation function")
         | none => pure none
       let per := L.cellCount et
-      if n * per > newArrayCellLimit then
-        stop (.limit s!"an array new-expression's array object of {n} elements, {n * per} scalars, exceeds the machine's capacity of {newArrayCellLimit} (DESIGN.md component 1)")
-      -- [new.delete.array]/1 to /3 as [new.delete.single]'s (S63), performed by the machine: storage of a new allocation,
-      -- never reused, for the array object "array of n T" ([expr.new]/11), without array allocation overhead (/21's x, not
-      -- observable in the subset: DESIGN.md component 1); its bytes indeterminate until the initialization writes them
       let ty := Ty.array cq et n
-      let a ← allocRaw ty (noCells L ty)
-      let al ← getAlloc a
-      modify fun s => { s with allocs := s.allocs.set! a { al with dynamic := true, arrayNew := true, indet := List.range (n * per),
-                                                                      align := alignV } }
-      let loc : Loc := { alloc := a, path := [] }
+      -- S66: the non-allocating form ([new.delete.placement]/5, /6: it returns its placement argument and performs no other
+      -- action, performed by the machine itself as S62's): no allocation, no array allocation overhead (/21's example: "except
+      -- when referencing the library function operator new[](std::size_t, void*)"; /17), the array object created in place
+      -- of the array object whose first element the placement argument points to (`placeArrayTarget`)
+      let placed : Option Ptr ← match vals.find? (·.1 == 3) with
+        | some (_, v) => do pure (some (← asPtr v))
+        | none => pure none
+      let (a, bp) ← match placed with
+        | some pv => do
+          -- [expr.new]/22: "If the allocation function is a non-allocating form that returns null, the behavior is undefined"
+          if pv == .null then
+            return ← ub "[expr.new]/22" "the non-allocating form operator new[](std::size_t, void*) returns the null pointer value it is given"
+          -- an array of no elements occupies no storage, so it reuses none ([basic.life]/2) and ends no lifetime: the value
+          -- of the new-expression is the placement argument (MODEL.md 9.1's S66 [I], docs/UNCLEAR.md); in the constant mode no
+          -- object is transparently replaceable by it, so the placement argument cannot point to the first element of one
+          -- ([expr.const.core]/2)
+          if n == 0 then
+            if ← inConst then notConst .placementNew
+            let a0 := (allocOf pv).getD 0
+            let al0 ← getAlloc a0
+            if !al0.live then
+              return ← stop (.notYet "an array placement new-expression of no elements whose placement argument points to storage whose duration has ended is not in the reference yet")
+            let pt := match pv with
+              | .elem _ q _ _ => (match L.typeAt al0.ty q with | .array _ e _ => e | e => e)
+              | .whole _ q _ => L.typeAt al0.ty q
+              | .null => .basic .void
+            if Elab.unqualElem pt != Elab.unqualElem et then
+              return ← stop (.notYet "an array placement new-expression of no elements whose placement argument does not point to an object of its element type or into an array of them is not in the reference yet")
+            return .ptr pv
+          let loc ← placeArrayTarget pv et n
+          -- as S62's: whether the array object in a subobject's storage is then a const object is not modelled
+          if cq && loc.path != [] then
+            return ← stop (.notYet "an array placement new-expression creating an array of const elements in the storage of a subobject is not in the reference yet")
+          -- [basic.life]/2: the storage is reused before the new-initializer is evaluated: the old array object's elements'
+          -- lifetimes end, their destructors not run (/6); a union's array member becomes active ([class.union.general]/6)
+          reuseAt loc ty
+          pure (loc.alloc, loc.path)
+        | none => do
+          if n * per > newArrayCellLimit then
+            stop (.limit s!"an array new-expression's array object of {n} elements, {n * per} scalars, exceeds the machine's capacity of {newArrayCellLimit} (DESIGN.md component 1)")
+          -- [new.delete.array]/1 to /3 as [new.delete.single]'s (S63), performed by the machine: storage of a new allocation,
+          -- never reused, for the array object "array of n T" ([expr.new]/11), without array allocation overhead (/21's x,
+          -- not observable in the subset: DESIGN.md component 1); its bytes indeterminate until the initialization writes them
+          let a ← allocRaw ty (noCells L ty)
+          let al ← getAlloc a
+          modify fun s => { s with allocs := s.allocs.set! a { al with dynamic := true, arrayNew := true, indet := List.range (n * per),
+                                                                          align := alignV } }
+          pure (a, [])
+      let aty := (← getAlloc a).ty
+      -- the cell of the array object's first scalar (0 for an allocation of its own)
+      let i0 := L.cellIndex aty bp
+      let loc : Loc := { alloc := a, path := bp }
       let before ← get
       -- the cells of the elements from `i` to `j`, zero-initialized ([dcl.init.general]/5)
       let zeroElems (i j : Nat) : M Unit := do
         let a' ← getAlloc a
         let z := (zeroList L 1000 (.array cq et (j - i)))
-        let ind := a'.indet.filter fun x => !(i * per ≤ x && x < j * per)
-        modify fun s => { s with allocs := s.allocs.set! a { a' with cells := place a'.cells (i * per) (.obj z), indet := ind } }
+        let ind := a'.indet.filter fun x => !(i0 + i * per ≤ x && x < i0 + j * per)
+        modify fun s => { s with allocs := s.allocs.set! a { a' with cells := place a'.cells (i0 + i * per) (.obj z), indet := ind } }
       -- /24: the initialization; the elements the new-initializer provides for first, then each other one as /9's hypothetical
       -- element, each known to be initialized once complete, the completed ones destroyed in the reverse order of their
       -- construction if it ends by an exception ([except.ctor]/3)
@@ -2880,11 +2983,11 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
         let ru := Elab.declUnconstructed rest
         if !ru.isEmpty then
           for j in List.range' k (n - k) do
-            ru.forM fun q => do setStateAt (← subLoc { alloc := a, path := [j] } q) .unconstructed
+            ru.forM fun q => do setStateAt (← subLoc { alloc := a, path := bp ++ [j] } q) .unconstructed
         for j in List.range' k (n - k) do
           if rz then zeroElems j (j + 1)
           (fullItems 1000000 rest).forM fun item => do
-            initList fuel c { alloc := a, path := [j] } item
+            initList fuel c { alloc := a, path := bp ++ [j] } item
             modify fun s => { s with reads := before.reads, writes := before.writes }))
       match r with
       | .ok _ => pure ()
@@ -2892,17 +2995,26 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
         -- /27: the deallocation function /29 selects called, which deallocates the storage, then the exception goes on; S65:
         -- a nothrow form's matching placement one ([new.delete.array]/17), and for `operator new[](std::size_t,
         -- std::align_val_t)` [expr.delete]/9's, without an alignment parameter, whose precondition fails (MODEL.md 14's [I])
+        -- S66: for the non-allocating form operator delete[](void*, void*), which performs no action
+        -- ([new.delete.placement]/9, /10): the storage holds no object (S62's `vacate`, for the array's elements too:
+        -- `vacateArray`, MODEL.md 9.1)
         if unwinds c.depth x then
-          if alE.isSome && ntE.isNone then
+          if placed.isSome then vacateArray loc ty
+          else if alE.isSome && ntE.isNone then
             ub "[new.delete.array]/10, [structure.specifications]/3.4" "the deallocation function of the new-expression's exception path, which has no alignment parameter ([expr.new]/29, [expr.delete]/9), called for storage an allocation function with an alignment parameter returned"
-          kill [a]
+          else kill [a]
         throw x
       modify fun s => { s with reads := before.reads,
-                               writes := (List.range (n * per)).map (fun j => (a, location L ty j)) ++ before.writes }
-      -- /1's note: an array of const elements a const object from the end of its initialization ([dcl.type.cv]/4)
-      if cq then setConst a
+                               writes := (List.range (n * per)).map (fun j => (a, location L aty (i0 + j))) ++ before.writes }
+      -- /1's note: an array of const elements a const object from the end of its initialization ([dcl.type.cv]/4); S66: a
+      -- complete one a placement new-expression created as S62's (`Alloc.constNew`)
+      if cq then
+        if placed.isSome then
+          let a' ← getAlloc a
+          modify fun s => { s with allocs := s.allocs.set! a { a' with const := true, constNew := true } }
+        else setConst a
       -- /11: a pointer to the initial element, or for no element past the end of the array object ([basic.compound]/3)
-      pure (.ptr (.elem a [] 0 n))
+      pure (.ptr (.elem a bp 0 n))
     -- S64: an array delete expression ([expr.delete])
     | .deleteArray sty _ op _ => do
       let p ← asPtr (← evalR fuel c op)

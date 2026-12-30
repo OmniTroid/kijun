@@ -432,3 +432,55 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
   defines a usual allocation function as one with no parameter after the first or only a `std::align_val_t`, reading (b)),
   checked on the issue list in S65. Probes: `tests/unclear/expr-new-30-aligned-placement-dealloc.{1,2,3}.cpp`; the run test
   `tests/run/ub-new-aligned-exception-path.cpp`.
+
+### [expr.delete]/2: is an array placement new-expression's result, in place of an array new-expression's array object, a pointer value that resulted from an array new-expression whose allocation function was not a non-allocating form?
+
+- **Wording**: [expr.delete]/2: "In an array delete expression, the value of the operand of delete may be a null pointer value
+  or a pointer value that resulted from a previous array new-expression whose allocation function was not a non-allocating
+  form", with the footnote "For nonzero-length arrays, this is the same as a pointer to the first element of the array created
+  by that new-expression". After `S* q = new S[2]{...}; S* p = new (q) S[2]{...};` the pointer `q` designates the new array's
+  first element ([basic.life]/10), and `p == q`. Readings: (a) the condition is on the pointer value: `p` and `q` are one value,
+  a pointer to the first element of the array object that occupies the storage the allocating array new-expression obtained, so
+  `delete[] q` and `delete[] p` are both defined and destroy the new elements; (b) it is on the expression the value came from:
+  `delete[] q` is defined, `delete[] p` undefined, though their values are equal; (c) by the footnote, the array created by the
+  allocating new-expression no longer exists, so `delete[] q` is undefined too.
+- **kijun**: (a) (MODEL.md 9.1's S66 [I]; `.deleteArray` in `formal/Cxx/Eval/Machine.lean`, which tests the allocation an array
+  new-expression made, `Alloc.arrayNew`, and the pointer to its array object's first element, whatever new-expression created the
+  array there): probes 1 and 2 are defined, probe 3 a constant expression. The machine's pointer values carry no record of the
+  new-expression they came from, and nothing in the draft says a pointer value has one; S63's entry above takes the same reading
+  for single objects.
+- **Clang** (21.1.8, `-std=c++2c -pedantic-errors`): probe 1 accepted, output `c1c2c3c4d4d3`, exit 5; probe 2 accepted, the same
+  output, exit 4; probe 3 rejected ("static assertion expression is not an integral constant expression", note "placement new
+  would change type of storage from 'int' to 'int[2]'": Clang rejects every such array placement new-expression in a constant
+  evaluation, catalogue `constexpr-placement-new-array`).
+- **GCC** (16.2.0, same flags): probes 1 and 2 as Clang; probe 3 accepted, exit 4.
+- Clang and GCC agree with each other and with kijun at run time; GCC's constant evaluator agrees with kijun on probe 3.
+- **Status**: candidate Core issue (not checked). Probes: `tests/unclear/expr-delete-2-array-placement-new.{1,2,3}.cpp`;
+  `tests/run/new-array-placement-dynamic-delete.cpp`, `ub-new-array-placement-delete-automatic.cpp`; catalogue
+  `constexpr-placement-new-array` (probe 4).
+
+### [basic.life]/2, [expr.new]/8: does an array placement new-expression of no elements reuse the storage its placement argument points to?
+
+- **Wording**: [expr.new]/8: "When the value of the expression is zero, the allocation function is called to allocate an array
+  with no elements"; [basic.life]/2: the lifetime of an object ends when "the storage which the object occupies is ... reused by
+  an object that is not nested within o", and "When evaluating a new-expression, storage is considered reused after it is
+  returned from the allocation function". For `new (buf) int[n]` with `n == 0` the allocation function returns `buf`'s address,
+  and the array object created has no elements. Readings: (a) an array of no elements occupies no storage, so it reuses none and
+  `buf`'s elements stay within their lifetimes; (b) the storage the allocation function returned is reused when it returns, so
+  the lifetimes of the objects at that address (`buf[0]`, and `buf` itself?) end. [expr.const.core]/2's new-expression bullet is
+  clear on its own: no object is transparently replaceable by an array of no elements ([basic.life]/9: none of its type has
+  storage it exactly overlays), so such a new-expression is never a core constant expression.
+- **kijun**: (a) at run time: no storage reused, no lifetime ended, the value the placement argument (MODEL.md 9.1's S66 [I];
+  `.newArray` in `formal/Cxx/Eval/Machine.lean`, `n == 0`); a placement argument that does not point to an object of the element
+  type or into an array of them, or into storage whose duration has ended, stops. In the constant mode the bullet:
+  `NotConstant.placementNew` (probes 3 and 4 ill-formed).
+- **Clang** (21.1.8, `-std=c++2c -pedantic-errors`): probe 1 accepted, exit 5; probe 2 accepted, output `cc=dd`, exit 0; probe 3
+  rejected ("static assertion expression is not an integral constant expression", note "destroying object 'buf[0].v' whose
+  lifetime has already ended": its constant evaluator takes reading (b) for the class array); probe 4 accepted, exit 5.
+- **GCC** (16.2.0, same flags): probes 1 and 2 as Clang; probes 3 and 4 accepted, exit 5 (reading (a), and no check of the
+  bullet).
+- At run time Clang and GCC agree with each other and with kijun's reading (a) (neither binary can show a lifetime ended, only
+  that the values stay); in constant evaluation Clang's probe 3 takes (b) and its probe 4 (a), and neither applies the bullet
+  (catalogue `constexpr-placement-new-array-no-elements`, Clang and GCC).
+- **Status**: candidate Core issue (not checked). Probes: `tests/unclear/basic-life-2-array-placement-no-elements.{1,2,3,4}.cpp`;
+  `tests/run/new-array-placement-no-elements.cpp`, `new-array-placement-no-elements-class.cpp`.

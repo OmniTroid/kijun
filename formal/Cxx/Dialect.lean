@@ -1428,7 +1428,32 @@ def catalogue : List Entry := [
     standard := "`new T[]()`: `()` supplies no initial element, so n is 0 and the array has no elements (S65's [I], docs/UNCLEAR.md): `new int[]()` (probe 1), and `new S[]()` running no constructor or destructor (probe 2)."
     behavior := "Clang 21 rejects both (\"cannot determine allocated array size from initializer\"); GCC 16 accepts both with no elements."
     switch := none
-    clang := .has probed, gcc := .lacks probed, msvc := .unknown }
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown },
+  { id := "constexpr-placement-new-array", kind := .missing, rules := ["[expr.const.core]/2", "[basic.life]/9", "[new.delete.placement]/5"]
+    standard := "An array placement new-expression whose allocation function is operator new[](std::size_t, void*) and whose placement argument points to the first element of an array object of the allocated type, transparently replaceable by the new array object, in storage whose duration began within the evaluation, is a core constant expression: into an array new-expression's array (probe 1), a local array (probe 2), a local array of a class with constexpr constructor and destructor (probe 3), and with the array delete expression of its result (probe 4; S66, docs/UNCLEAR.md on [expr.delete]/2)."
+    behavior := "Clang 21 rejects all four (\"placement new would change type of storage from 'int' to 'int[2]'\"), though it accepts a placement argument that points to the array object itself (tests/run/constexpr-new-array-placement-array-pointer.cpp); GCC 16 accepts them."
+    switch := none
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown },
+  { id := "placement-new-array-invalid-length", kind := .missing, rules := ["[expr.new]/8", "[new.delete.placement]/5"]
+    standard := "An array placement new-expression whose bound's value is invalid at run time (less than zero, probe 1; fewer elements than the braced-init-list provides for, probe 2) and whose allocation function is operator new[](std::size_t, void*), which has a non-throwing exception specification, calls no allocation function, and its value is the null pointer value: no exception (/8.2.1; S66)."
+    behavior := "Clang 21's binaries do not check the bound: probe 1 returns the placement argument (exit 8), probe 2 writes past the array (a segmentation fault, exit 139); GCC 16's throw std::bad_array_new_length (std::terminate, exit 134)."
+    switch := none
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "constexpr-placement-new-array-invalid-length", kind := .missing, rules := ["[expr.new]/8", "[expr.const.core]/2"]
+    standard := "Within a constant evaluation, an invalid bound with the non-allocating form operator new[](std::size_t, void*), non-throwing, gives the null pointer value, which is no exception, so `static_assert(f(-1) == 1)` holds (S66, MODEL.md 9.2)."
+    behavior := "Clang 21 rejects it (\"cannot allocate array; evaluated array bound -1 is negative\"); GCC 16 rejects it (an uncaught std::bad_array_new_length)."
+    switch := none
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "constexpr-placement-new-array-other-bound", kind := .extension, rules := ["[expr.const.core]/2", "[basic.life]/9"]
+    standard := "An array of three int is not transparently replaceable by an array of two (not of the same type), so an array placement new-expression of `int[2]` whose placement argument points to the first element of a local `int[3]` is not a core constant expression (S66)."
+    behavior := "GCC 16 accepts the static_assert-declaration; Clang 21 rejects it (for every array placement new-expression, entry constexpr-placement-new-array)."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "constexpr-placement-new-array-no-elements", kind := .extension, rules := ["[expr.const.core]/2", "[basic.life]/9"]
+    standard := "No object is transparently replaceable by an array of no elements (none is of its type with storage the new object exactly overlays), so the placement argument of `new (buf) int[0]` points to the first element of no such object and the new-expression is not a core constant expression (S66, docs/UNCLEAR.md)."
+    behavior := "Clang 21 and GCC 16 accept the static_assert-declaration (the result equal to the placement argument, the old elements' values kept)."
+    switch := none
+    clang := .has probed, gcc := .has probed, msvc := .unknown }
 ]
 
 /-- The catalogue and the dialects agree: where an entry is modelled and a compiler's

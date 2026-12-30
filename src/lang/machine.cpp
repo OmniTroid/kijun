@@ -968,26 +968,60 @@ struct Machine {
   // /10), not under construction or destruction; in the constant mode each other case is [expr.const.core]/2's bullet
   // (NotConst::PlacementNew), at run time a stop naming it, but a const complete object with static or automatic storage
   // duration, or a subobject of one, which is undefined ([basic.life]/12).
+  // S62: the stop, or in the constant mode the bullet, of a placement argument that placeAt cannot take (placeNope).
+  bool placeNope(const char* what) {
+    if (cq) return notConst(NotConst::PlacementNew);
+    char m[400];
+    snprintf(m, sizeof m, "a placement new-expression whose placement argument %s is not in the reference yet", what);
+    return stop("not in the reference yet", m);
+  }
   bool placeTarget(const Ptr& p, TypeId ty, Loc& out) {
-    auto nope = [&](const char* what) {
-      if (cq) return notConst(NotConst::PlacementNew);
-      char m[300];
-      snprintf(m, sizeof m, "a placement new-expression whose placement argument %s is not in the reference yet", what);
-      return stop("not in the reference yet", m);
-    };
     Loc l;
     l.alloc = p.alloc;
     l.pathN = p.pathN;
     for (u32 i = 0; i < p.pathN; i++) l.path[i] = p.path[i];
     if (p.kind == PK::Elem) {
-      if (p.idx >= p.bound) return nope("points past the end of an object");
+      if (p.idx >= p.bound) return placeNope("points past the end of an object");
       if (l.pathN >= kMaxPath) return stop("limit", "objects nested too deeply");
       l.path[l.pathN++] = p.idx;
     } else if (p.kind == PK::Whole) {
-      if (p.past) return nope("points past the end of an object");
+      if (p.past) return placeNope("points past the end of an object");
     } else {
       return internal("a null placement argument");
     }
+    return placeAt(l, ty, false, "points to an object of another type than the allocated type", out);
+  }
+  // S66 (placeArrayTarget in Machine.lean): the array object an array placement new-expression whose allocation function is
+  // operator new[](std::size_t, void*) creates its array object of type `ty` ("array of n T") in place of: the placement
+  // argument points to the first element of an array object of that type (ignoring cv; [basic.life]/9, [expr.const.core]/2),
+  // or to that array object itself, with placeAt's checks on it; any other placement argument a stop naming its case (the
+  // bullet in the constant mode).
+  bool placeArrayTarget(const Ptr& p, TypeId ty, Loc& out) {
+    Loc l;
+    l.alloc = p.alloc;
+    l.pathN = p.pathN;
+    for (u32 i = 0; i < p.pathN; i++) l.path[i] = p.path[i];
+    if (p.kind == PK::Elem) {
+      if (p.idx != 0) return placeNope(p.idx < p.bound ? "points to an element of an array other than its first" : "points past the end of an object");
+    } else if (p.kind == PK::Whole) {
+      if (p.past) return placeNope("points past the end of an object");
+    } else {
+      return internal("a null placement argument");
+    }
+    return placeAt(l, ty, true, "does not point to the first element of an array object of the array new-expression's allocated type (an object of another type in an object's storage)", out);
+  }
+  // S66: two types equal but for the const of arrays' elements, at every level (unqualElem in Elab.lean).
+  bool sameUnqualElem(TypeId x, TypeId y) const {
+    if (x == y) return true;
+    const Type& X = types[x];
+    const Type& Y = types[y];
+    if (X.kind != TyKind::Array || Y.kind != TyKind::Array || X.bound != Y.bound) return false;
+    return sameUnqualElem(X.inner, Y.inner);
+  }
+  // S62, S66 (placeAt): placeTarget's checks on the object at `l`, of the allocated type `ty` (ignoring cv: exactly, or for an
+  // array type `arr` by sameUnqualElem), `other` naming the case where it is not.
+  bool placeAt(Loc l, TypeId ty, bool arr, const char* other, Loc& out) {
+    auto nope = [&](const char* what) { return placeNope(what); };
     if (l.alloc >= allocs.n) return internal("bad allocation");
     // [basic.compound]/6: storage whose duration has ended
     if (!allocs[l.alloc].live) return nope("points to storage whose duration has ended");
@@ -1009,7 +1043,8 @@ struct Machine {
     if (a.isConst) return nope("points into a const object that a placement new-expression created");
     // [intro.object]/2: a base class subobject is potentially-overlapping ([intro.object]/7)
     if (l.pathN > 0 && baseStep(l, l.pathN - 1)) return nope("points to a base class subobject, a potentially-overlapping subobject");
-    if (typeAt(a.ty, l.path, l.pathN) != ty) return nope("points to an object of another type than the allocated type");
+    TypeId at = typeAt(a.ty, l.path, l.pathN);
+    if (arr ? !sameUnqualElem(at, ty) : at != ty) return nope(other);
     if (l.pathN > 0) {
       // [intro.object]/2: "the lifetime of e's containing object has begun and not ended"
       Loc pre = l;
@@ -1067,6 +1102,34 @@ struct Machine {
     for (u32 j = 0; j < l.pathN; j++) statePaths.push(l.path[j]);
     endedEntries.push(e);
     allocs[l.alloc].vacant = endedEntries.n - 1;
+  }
+  // S66 (vacateArray in Machine.lean): vacate for the array object of type `ty` an array placement new-expression created at
+  // `l`, and unless it is a union member left without an active member, entries in Alloc::ended and Alloc::vacant for each of
+  // its innermost elements (leafPaths), so that their implicit destruction and accesses to them are undefined.
+  void vacateArray(const Loc& l, TypeId ty) {
+    vacate(l);
+    if (!vacantAt(l, true)) return;
+    Loc q = l;
+    leafVacate(q, ty);
+  }
+  void leafVacate(Loc& q, TypeId ty) {
+    const Type& T = types[ty];
+    if (T.kind == TyKind::Array) {
+      if (q.pathN >= kMaxPath) return;
+      q.pathN++;
+      for (u32 j = 0; j < T.bound; j++) {
+        q.path[q.pathN - 1] = j;
+        leafVacate(q, T.inner);
+      }
+      q.pathN--;
+      return;
+    }
+    endLifetime(q);
+    if (vacantAt(q, true)) return;
+    StateEntry e{allocs[q.alloc].vacant, statePaths.n, q.pathN, CState::Destructed};
+    for (u32 j = 0; j < q.pathN; j++) statePaths.push(q.path[j]);
+    endedEntries.push(e);
+    allocs[q.alloc].vacant = endedEntries.n - 1;
   }
   bool anyUnderway(u32 alloc) const {
     for (u32 i = allocs[alloc].states; i != NONE; i = stateEntries[i].next)
@@ -2295,13 +2358,15 @@ struct Machine {
   static bool validAlignment(u64 v) { return v != 0 && (v & (v - 1)) == 0; }
   // S65: the evaluations of a new-expression's allocation function's arguments with a new-placement (TK::NewObj,
   // TK::NewArray), in the order recorded ([expr.call]/8): the bound `bnd` (into `bv`), the alignment argument `x.c` (into
-  // `alignV`, checked when `check`: [new.delete.general]/1) and the argument of `const std::nothrow_t&` `x.a`.
-  bool newArgs(const TExpr& x, u32 bnd, u64* bv, u64& alignV, bool check = true) {
-    u32 parts[3], np = 0;
-    int kind[3];
+  // `alignV`, checked when `check`: [new.delete.general]/1) and the argument of `const std::nothrow_t&` `x.a`; S66: and the
+  // placement argument `place` of operator new[](std::size_t, void*) (into `pv`).
+  bool newArgs(const TExpr& x, u32 bnd, u64* bv, u64& alignV, bool check = true, u32 place = NONE, Ptr* pv = nullptr) {
+    u32 parts[4], np = 0;
+    int kind[4];
     if (bnd != NONE) { parts[np] = bnd; kind[np++] = 0; }
     if (x.c != NONE) { parts[np] = x.c; kind[np++] = 1; }
     if (x.a != NONE) { parts[np] = x.a; kind[np++] = 2; }
+    if (place != NONE) { parts[np] = place; kind[np++] = 3; }
     if (np >= 2 && x.seq == Seq::Unset && !cq) return undecided();   // [intro.execution]/16 in the constant mode
     bool rev = np >= 2 && x.seq == Seq::Reversed;
     for (u32 j = 0; j < np; j++) {
@@ -2310,6 +2375,8 @@ struct Machine {
         if (!evalInt(parts[i], Val(), Val(), *bv)) return false;
       } else if (kind[i] == 1) {
         if (!evalInt(parts[i], Val(), Val(), alignV)) return false;
+      } else if (kind[i] == 3) {
+        if (!evalPtr(parts[i], Val(), Val(), *pv)) return false;
       } else {
         Val v;
         if (!evalR(parts[i], Val(), Val(), v)) return false;
@@ -3585,13 +3652,16 @@ struct Machine {
         out = ptrVal(addrOf(l));
         return true;
       }
-      // S64: an array new-expression that is not an array placement new-expression (Machine.lean's `.newArray`)
+      // S64: an array new-expression (Machine.lean's `.newArray`); S65: with a replaceable form's new-placement; S66: or with
+      // the non-allocating form operator new[](std::size_t, void*)
       case TK::NewArray: {
         const NewArr na = prog.newArrs[static_cast<u32>(x.value)];
         u64 n = na.n;
-        // S65: the bound and the arguments of a replaceable form with a new-placement, in the order recorded ([expr.call]/8)
+        // S65: the bound and the arguments of a replaceable form with a new-placement, in the order recorded ([expr.call]/8);
+        // S66: the placement argument among them
         u64 bv = 0, alignV = 0;
-        if (!newArgs(x, x.b, &bv, alignV, false)) return false;
+        Ptr pv;
+        if (!newArgs(x, x.b, &bv, alignV, false, na.place, &pv)) return false;
         if (x.b != NONE) {
           // /8: the bound's value, evaluated first; invalid: less than zero, over the maximum size of an allocated object,
           // fewer elements than the new-initializer provides for
@@ -3607,8 +3677,9 @@ struct Machine {
           }
           unsigned __int128 size = static_cast<unsigned __int128>(v) * sizeOf(na.elem);
           if (neg || big || size > static_cast<unsigned __int128>(9223372036854775807ull) || na.k > v) {
-            // S65: /8.2.1: a nothrow form's value is the null pointer value, no allocation function called, no exception
-            if (x.a != NONE) {
+            // S65: /8.2.1: a nothrow form's value is the null pointer value, no allocation function called, no exception;
+            // S66: the non-allocating form's too, whose exception specification is non-throwing
+            if (x.a != NONE || na.place != NONE) {
               out = ptrVal(Ptr());
               return true;
             }
@@ -3631,29 +3702,72 @@ struct Machine {
         if (x.c != NONE && !validAlignment(alignV))
           return ub("[new.delete.general]/1", "an alignment argument of an allocation function that is not a valid alignment value ([basic.align]/4: a non-negative integral power of two)");
         u64 per = L.cellCount(types, na.elem);
-        if (static_cast<unsigned __int128>(n) * per > 1048576) {
-          char m[300];
-          snprintf(m, sizeof m, "an array new-expression's array object of %llu elements, %llu scalars, exceeds the machine's capacity of 1048576 (DESIGN.md component 1)",
-                   static_cast<unsigned long long>(n), static_cast<unsigned long long>(n * per));
-          return stop("limit", m);
+        bool placed = na.place != NONE;
+        u32 a;
+        Loc l;
+        TypeId ty;
+        if (placed) {
+          // S66: the non-allocating form ([new.delete.placement]/5, /6), performed by the machine: no allocation, no array
+          // allocation overhead (/21's example), the array object created in place of the array object whose first element
+          // the placement argument points to (placeArrayTarget); [expr.new]/22: a null result undefined
+          if (pv.kind == PK::Null)
+            return ub("[expr.new]/22", "the non-allocating form operator new[](std::size_t, void*) returns the null pointer value it is given");
+          // an array of no elements occupies no storage, reuses none and ends no lifetime: the value is the placement
+          // argument (MODEL.md 9.1's S66 [I]); in the constant mode no object is transparently replaceable by it
+          if (n == 0) {
+            if (cq) return notConst(NotConst::PlacementNew);
+            if (pv.alloc >= allocs.n) return internal("bad allocation");
+            if (!allocs[pv.alloc].live)
+              return stop("not in the reference yet", "an array placement new-expression of no elements whose placement argument points to storage whose duration has ended is not in the reference yet");
+            TypeId pt = typeAt(allocs[pv.alloc].ty, pv.path, pv.pathN);
+            if (pv.kind == PK::Elem && types[pt].kind == TyKind::Array) pt = types[pt].inner;
+            if (!sameUnqualElem(pt, na.elem))
+              return stop("not in the reference yet", "an array placement new-expression of no elements whose placement argument does not point to an object of its element type or into an array of them is not in the reference yet");
+            out = ptrVal(pv);
+            return true;
+          }
+          ty = types.array(na.cq, na.elem, static_cast<u32>(n));
+          if (!placeArrayTarget(pv, ty, l)) return false;
+          if (na.cq && l.pathN != 0)
+            return stop("not in the reference yet", "an array placement new-expression creating an array of const elements in the storage of a subobject is not in the reference yet");
+          // [basic.life]/2: the storage is reused before the new-initializer is evaluated
+          reuseAt(l, ty);
+          a = l.alloc;
+        } else {
+          if (static_cast<unsigned __int128>(n) * per > 1048576) {
+            char m[300];
+            snprintf(m, sizeof m, "an array new-expression's array object of %llu elements, %llu scalars, exceeds the machine's capacity of 1048576 (DESIGN.md component 1)",
+                     static_cast<unsigned long long>(n), static_cast<unsigned long long>(n * per));
+            return stop("limit", m);
+          }
+          ty = types.array(na.cq, na.elem, static_cast<u32>(n));
+          a = allocRaw(ty, false);
+          allocs[a].dynamic = true;
+          allocs[a].arrayNew = true;
+          allocs[a].aligned = x.c != NONE;
+          allocs[a].align = alignV;
+          u32 an = allocs[a].cellN;
+          for (u32 k = 0; k < an; k++) cells[allocs[a].cellFrom + k].indet = true;
+          l = Loc{a, {}, 0};
         }
-        TypeId ty = types.array(na.cq, na.elem, static_cast<u32>(n));
-        u32 a = allocRaw(ty, false);
-        allocs[a].dynamic = true;
-        allocs[a].arrayNew = true;
-        allocs[a].aligned = x.c != NONE;
-        allocs[a].align = alignV;
-        u32 cn = allocs[a].cellN;
-        for (u32 k = 0; k < cn; k++) cells[allocs[a].cellFrom + k].indet = true;
+        // the array object's cells: from `i0` in its allocation (0 for an allocation of its own), `cn` of them
+        u32 i0 = cellIndex(allocs[a].ty, l.path, l.pathN);
+        u32 cn = static_cast<u32>(n * per);
         u32 k0 = static_cast<u32>(na.k);
-        Loc l{a, {}, 0};
         u32 rn = reads.n, wn = writes.n;
         // the cells of the elements from `i` to `j` zero-initialized ([dcl.init.general]/5)
         auto zeroElems = [&](u32 i, u32 j) {
           Vec<Cell> z;
           zeroCells(types.array(na.cq, na.elem, j - i), z);
-          for (u32 q = 0; q < z.n; q++) cells[allocs[a].cellFrom + i * per + q] = z[q];
+          for (u32 q = 0; q < z.n; q++) cells[allocs[a].cellFrom + i0 + i * per + q] = z[q];
           free(z.p);
+        };
+        // the element `j`'s place
+        auto elemLoc = [&](u32 j, Loc& el) {
+          el = l;
+          if (el.pathN >= kMaxPath) return stop("limit", "objects nested too deeply");
+          el.path[el.pathN++] = j;
+          return true;
         };
         u32 restFrom = static_cast<u32>(x.value2 >> 32), restN = static_cast<u32>(x.value2);
         bool good = initKnown([&] {
@@ -3667,12 +3781,13 @@ struct Machine {
           }
           // the later elements, whose construction by constructors has not begun until theirs (MODEL.md 9.1)
           for (u32 j = k0; j < n && na.restState != NONE; j++) {
-            Loc el{a, {j}, 1};
-            if (!initItems(el, na.restState, 1, false, false)) return false;
+            Loc el;
+            if (!elemLoc(j, el) || !initItems(el, na.restState, 1, false, false)) return false;
           }
           for (u32 j = k0; j < n; j++) {
             if (na.restZero) zeroElems(j, j + 1);
-            Loc el{a, {j}, 1};
+            Loc el;
+            if (!elemLoc(j, el)) return false;
             for (u32 i = 0; i < restN;) {
               u32 len = itemLen(restFrom, restN, i);
               if (!initItems(el, restFrom + i, len, false, false)) return false;
@@ -3686,22 +3801,29 @@ struct Machine {
         if (!good) {
           // /27: the deallocation function called, the storage deallocated, then the exception goes on; S65: for operator
           // new[](std::size_t, std::align_val_t) [expr.delete]/9's, without an alignment parameter, whose precondition fails
+          // S66: for the non-allocating form operator delete[](void*, void*), no action: the storage holds no object (vacate)
           if (unwinds(callDepth)) {
-            if (x.c != NONE && x.a == NONE)
+            if (placed) vacateArray(l, ty);
+            else if (x.c != NONE && x.a == NONE)
               return ub("[new.delete.array]/10, [structure.specifications]/3.4", "the deallocation function of the new-expression's exception path, which has no alignment parameter ([expr.new]/29, [expr.delete]/9), called for storage an allocation function with an alignment parameter returned");
-            allocs[a].live = false;
+            else allocs[a].live = false;
           }
           return false;
         }
         reads.n = rn;
         writes.n = wn;
-        for (u32 q = 0; q < cn; q++) writes.push(key(a, q));
-        if (na.cq) allocs[a].isConst = true;
+        for (u32 q = 0; q < cn; q++) writes.push(key(a, i0 + q));
+        // S66: a complete array of const elements a placement new-expression created, as S62's
+        if (na.cq) {
+          allocs[a].isConst = true;
+          if (placed) allocs[a].constNew = true;
+        }
         // /11: a pointer to the initial element, or past the end of an array of no elements
         Ptr p;
         p.kind = PK::Elem;
         p.alloc = a;
-        p.pathN = 0;
+        p.pathN = l.pathN;
+        for (u32 q = 0; q < l.pathN; q++) p.path[q] = l.path[q];
         p.idx = 0;
         p.bound = static_cast<u32>(n);
         out = ptrVal(p);

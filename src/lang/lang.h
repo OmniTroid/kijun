@@ -823,8 +823,10 @@ enum class TK : u8 {
   // destructor; the operand `a`, a prvalue of pointer to object type; the deallocation function's FunId in `value2` (NONE:
   // its implicit declaration). A prvalue of type void.
   DeleteObj,
-  // S64 (TExpr.newArray): an array new-expression: the placement argument `a` (NONE: not an array placement new-expression),
-  // the bound's expression `b` evaluated at run time (NONE: a constant bound), the rest in `prog.newArrs[value]` (NewArr), its
+  // S64 (TExpr.newArray): an array new-expression: the bound's expression `b` evaluated at run time (NONE: a constant bound);
+  // S65: the argument of `const std::nothrow_t&` `a` and the alignment argument `c` of a replaceable form with a
+  // new-placement (NONE without), in the order `seq`; S66: the placement argument of operator new[](std::size_t, void*) in
+  // NewArr::place (NONE: not an array placement new-expression); the rest in `prog.newArrs[value]` (NewArr), its
   // initializations of the first elements in `inits` (`argsFrom`, `argsN`) and of each later element in `inits` from
   // `value2 >> 32`, `u32(value2)` of them, the allocation function `fn` (NONE: its implicit declaration). A prvalue of type
   // pointer to the element type.
@@ -849,6 +851,9 @@ struct NewArr {
   // S65: a run-time bound of a floating-point type (`boundFloat`, its type in `floatType`), judged by boundValueFloat
   bool boundFloat = false;
   Basic floatType = Basic::Double;
+  // S66: the placement argument, converted to void*, of an array placement new-expression whose allocation function is
+  // operator new[](std::size_t, void*) (TExpr.newArray's third field), NONE otherwise
+  u32 place = NONE;
 };
 // The construction state of a class object (CState in Elab.lean, MODEL.md 9.1), Ramananandro's chain.
 enum class CState : u8 { Unconstructed, Started, BasesConstructed, Constructed, StartedDestructing, DestructingBases, Destructed };

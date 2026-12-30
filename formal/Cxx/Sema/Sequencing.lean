@@ -99,10 +99,12 @@ def expr (o : Seq) : Nat → TExpr → TExpr
       .newObj t c z (inits.map fun (q, x) => (q, go x)) f d (al.map go) (nt.map go) (if al.isSome && nt.isSome then fix o s else s)
     | .deleteObj t dt p d => .deleteObj t dt (go p) d
     -- S64: [expr.new]/8, /25: the bound (the allocation function's argument) and the placement argument are evaluated before
-    -- the allocation function is invoked, which is sequenced before the new-initializer's evaluations
+    -- the allocation function is invoked, which is sequenced before the new-initializer's evaluations; S66: the placement
+    -- argument of `operator new[](std::size_t, void*)` and a run-time bound, two arguments of that call, indeterminately
+    -- sequenced ([expr.call]/8) as S65's
     | .newArray t c pl b m k z inits rz rest f d al nt s fb =>
       .newArray t c (pl.map go) (b.map go) m k z (inits.map fun (q, x) => (q, go x)) rz (rest.map fun (q, x) => (q, go x)) f d
-        (al.map go) (nt.map go) (if ([b.isSome, al.isSome, nt.isSome].filter id).length ≥ 2 then fix o s else s) fb
+        (al.map go) (nt.map go) (if ([pl.isSome, b.isSome, al.isSome, nt.isSome].filter id).length ≥ 2 then fix o s else s) fb
     | .deleteArray t dt p d => .deleteArray t dt (go p) d
     | .fromVoid t a => .fromVoid t (go a)
     | .memAccess c x y => .memAccess c (go x) (go y)

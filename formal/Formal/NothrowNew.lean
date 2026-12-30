@@ -33,11 +33,13 @@ theorem seq_newObj_plain (o : Seq) (fuel : Nat) (t : Ty) (c z : Bool) (inits : L
       .newObj t c z (inits.map fun (q, x) => (q, expr o fuel x)) f d none none s := by
   simp [expr]
 
-theorem seq_newArray_plain (o : Seq) (fuel : Nat) (t : Ty) (c : Bool) (pl b : Option TExpr) (m k : Nat) (z : Bool)
+-- S66: restated for `pl = none` (with a placement argument and a run-time bound the order is the policy's,
+-- `Formal/ArrayPlacement.lean`'s `seq_newArray_placement`)
+theorem seq_newArray_plain (o : Seq) (fuel : Nat) (t : Ty) (c : Bool) (b : Option TExpr) (m k : Nat) (z : Bool)
     (inits : List (List Nat × TExpr)) (rz : Bool) (rest : List (List Nat × TExpr)) (f d : Option Lookup.FunId) (s : Seq)
     (fb : Option Basic) :
-    expr o (fuel + 1) (.newArray t c pl b m k z inits rz rest f d none none s fb) =
-      .newArray t c (pl.map (expr o fuel)) (b.map (expr o fuel)) m k z (inits.map fun (q, x) => (q, expr o fuel x)) rz
+    expr o (fuel + 1) (.newArray t c none b m k z inits rz rest f d none none s fb) =
+      .newArray t c none (b.map (expr o fuel)) m k z (inits.map fun (q, x) => (q, expr o fuel x)) rz
         (rest.map fun (q, x) => (q, expr o fuel x)) f d none none s fb := by
   cases b <;> simp [expr]
 
