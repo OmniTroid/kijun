@@ -152,7 +152,8 @@ DESIGN.md, build order).
   during termination (S59, below); and union members of classes with non-trivial special members by the draft's
   variant-member rules, with union members of polymorphic classes in constant evaluation (S60, below); and explicit destructor
   calls and pseudo-destructor calls, with the lifetimes they end (S61, below); and placement new-expressions with the
-  implementation's `<new>`, the reuse of storage and transparently replaceable objects (S62, below).
+  implementation's `<new>`, the reuse of storage and transparently replaceable objects (S62, below); and non-placement
+  new-expressions and delete-expressions of single objects with dynamic storage duration (S63, below).
   `tests/run/run.py` checks each
   program's result against its expectation and against binaries built by the
   compilers.
@@ -1725,9 +1726,52 @@ DESIGN.md, build order).
   `constexpr-placement-new-base-subobject`, `constexpr-placement-new-member-under-construction` (Clang and GCC). docs/UNCLEAR.md:
   [basic.indet]/1 for placement new into existing storage, [intro.object]/2 for an object under construction,
   [basic.type.qualifier]/1 for a const member's storage.
-- Next: dynamic storage duration: non-placement new-expressions and delete-expressions with the allocating forms of `<new>`
-  (`later-new-delete.cpp`, `later-placement-new-nonplacement.cpp`; [expr.delete], [basic.stc.dynamic.allocation], `std::bad_alloc`,
-  and [expr.const.core]/2.20's first sub-bullet); `new[]` and array placement new (`later-new-array.cpp`); storage provided by
+- Non-placement new-expressions and delete-expressions of single objects with dynamic storage duration (S63, DESIGN.md
+  components 1, 7 and 12, MODEL.md 3, the destructor section, 9.1, 9.2 and 14): a delete-expression in both parsers, a
+  unary-expression at `delete` after `::` or not (`Parse.deleteExpr`, C++ `deleteExpr`; `Expr.deleteE`, `EKind::DeleteE` with its
+  point), `delete [ ]` a stop; no event, read or schema field. Semantic analysis: a new-expression without a new-placement whose
+  overload resolution selects `operator new(std::size_t)`, or whose search finds nothing (the implicit declaration of
+  [basic.stc.dynamic.general]/2, no `FunId`, MODEL 3's [D]), is `TExpr.newObj` (C++ `TK::NewObj`) with S62's checks and
+  initialization (`newInits`, C++ `newInitsOf`) and the deallocation function of the exception path (`Env.usualDealloc`:
+  [expr.delete]/9 selects `operator delete(void*, std::size_t)` for a complete type), no destructor potentially invoked
+  ([expr.new]/26); the other allocating forms stop, naming them. A delete-expression (`.deleteE`, C++ `Sema::deleteExpr`): a
+  class operand ill-formed (no conversion functions), the lvalue-to-rvalue and array-to-pointer conversions ([basic.lval]/6), an
+  operand not of pointer to object type ill-formed with the rule ([expr.delete]/1: `void*`, a pointer to function, an integer,
+  `std::nullptr_t`), a pointer to an array type a stop, an incomplete class ill-formed (/4), the destructor potentially invoked
+  (deleted or inaccessible ill-formed, /5, [class.dtor]/14), virtual iff virtual; the class-scope searches find nothing (MODEL
+  14): `TExpr.deleteObj` (C++ `TK::DeleteObj`). The machine performs the replaceable functions (DESIGN.md component 7's [D]): a
+  new allocation marked `Alloc.dynamic` (C++ `Alloc::dynamic`), its cells indeterminate unless zero-initialized first, initialized
+  in place as a declaration, deallocated when an exception leaves the initialization ([expr.new]/27), never destroyed implicitly;
+  `delete` of the null pointer value does nothing, otherwise undefined with the rule in the message for a pointer not to an
+  object of such an allocation or a base class subobject of one ([expr.delete]/2: automatic, static, members, past the end,
+  placement new in other storage), storage already deallocated ([new.delete.single]/10), a base class without a virtual
+  destructor (/3), an object whose lifetime ended ([class.dtor]/18); then the destructor (a virtual one's final overrider,
+  `virtualFinal`, the most derived object in complete-object mode) and the deallocation (`kill`): later indirections are
+  [basic.compound]/6's (`liveAlloc`), comparisons S53's implementation-defined [I] (a policy entry now). Policy entries
+  (component 1, no option): allocation never fails, calls never omitted or combined, no deallocation call for null; the sized
+  function is the draft's choice. Constant mode: [expr.const.core]/2.20's first sub-bullet at the end of each evaluation
+  (`leaked`, `NotConstant.newStorage`), /2.21 at a delete-expression whose operand's storage is not of dynamic storage duration
+  (`NotConstant.deleteStorage`; [I] also the null pointer value, by the letter, catalogue `constexpr-delete-null-pointer`), a
+  result into such storage `NotConstant.dynamicResult` ([expr.const.init]/2); at termination a pointer into a live dynamic
+  allocation in an object whose constant destruction is decided stops. Behaviour changes: `later-new-delete.cpp` (stop at
+  `delete`) is `new-delete-scalar.cpp`, exit 3; `later-placement-new-nonplacement.cpp` (stop at the allocating form) is
+  `new-delete-scalar-header.cpp`, exit 0; every other outcome, message, layout and log of both tools is unchanged (snapshot
+  compared). Tests: 32 run (the two lifted), 26 ill-, 14 ub-, 6 later-. `Formal/NewDelete.lean` (`unary_delete`,
+  `unary_global_delete`, `deleteExpr_array`, `allocParams_ne_placement`, `usualDealloc_params`, `whyNot_newObj`,
+  `whyNot_deleteObj`, `killOne_other`, `killOne_live`, `leaked_none`, `termCandidates_constructed`) proves the cheap properties;
+  `Formal/PlacementNew.lean`'s `unary_keyword_other` and `Formal/FoldExtend.lean`'s `resultAt_extend_dead` restated;
+  `constInit_mono` holds unchanged. Catalogue: `delete-void-pointer`, `constexpr-delete-base-non-virtual` (GCC),
+  `delete-array-operand` (Clang), `constexpr-delete-null-pointer` (Clang and GCC). docs/UNCLEAR.md: [expr.const.core]/2 for the
+  delete of a null pointer, [expr.delete]/2 for a pointer a placement new-expression gave, [basic.compound]/6 for comparisons of
+  pointers into deallocated storage in constant expressions.
+- Next: `new[]`, `delete[]` and array placement new (`later-new-array.cpp`, `later-delete-array.cpp`); then explicit calls of the
+  allocation and deallocation functions by their operator-function-ids (`later-operator-new-call.cpp`, which need storage
+  without objects) and the nothrow and alignment forms (`later-new-nothrow-object.cpp`, `later-placement-new-nothrow.cpp`, with
+  `std::nothrow`); a constant destruction at termination meeting a pointer into a live object with dynamic storage duration
+  (`later-new-termination-constant-destruction.cpp`); a delete-expression of a pointer to an array type
+  (`later-delete-pointer-to-array.cpp`) and of a pointer converted from `void*` to another type; a program's replacement of the
+  global allocation functions and class-specific ones (`later-new-replacement.cpp`, `later-new-class-allocation-function.cpp`,
+  [replacement.functions], [class.free]); then storage provided by
   arrays of `unsigned char` and `std::byte` and objects of other types in an object's storage, which need byte-level memory
   (`later-placement-new-unsigned-char-storage.cpp`, `later-placement-new-other-type.cpp`), with `std::launder`
   (`later-placement-new-launder.cpp`) and base class subobjects (`later-placement-new-base-subobject.cpp`); the placement new
@@ -1774,7 +1818,7 @@ DESIGN.md, build order).
   appears (the discriminator where both compilers number alike, a local class of a constructor or destructor,
   unnamed types without external linkage, `typedef const struct { } CT;`'s name among them); then the remaining
   items of S23's list: function-try-blocks and noexcept-specifiers, with the noexcept operator and the implicit
-  exception specifications of [except.spec]/7 to /9; the rest of S14's list (delete-expressions, a virtual
+  exception specifications of [except.spec]/7 to /9; the rest of S14's list (a virtual
   assignment operator and `operator=` named explicitly, `d.operator=(x)` and `&D::operator=`, pointers to member
   functions, reusing S18's representation); S18's small gaps (the composite type of member pointers with
   similar but not identical member types, class names in `Ty.describe`); [class.cdtor]/2's unspecified values

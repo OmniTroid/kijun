@@ -414,6 +414,33 @@ step also records the unwinding before `std::terminate`: per function with a non
 specification whether its own objects are destroyed (`TFun.nothrow`), and for the program whether the
 stack is unwound when no handler is found (`Program.unwindUncaught`).
 
+**[D] (S63) Policy entries of dynamic storage duration**, none with a command-line option, since nothing a program of the
+subset can do observes them: the subset has no way to replace a global allocation or deallocation function
+([replacement.functions]: a definition of one stops, component 12), so the library's default behaviour
+([new.delete.single]/3, /15) is all a program can meet.
+- *Allocation never fails.* `operator new(std::size_t)` performed by the machine always succeeds, so a new-expression never
+  throws `std::bad_alloc` ([basic.stc.dynamic.allocation]/4 allows failure, it does not require it). An object large enough
+  to exhaust the host is a limit of the machine itself (its cells), as for an object with automatic storage duration of
+  that type, not a `bad_alloc` the program could catch; Clang's and GCC's binaries throw `bad_alloc` only for sizes the
+  subset's tests never request.
+- *Never omitted or combined.* Each evaluation of a non-placement new-expression calls the allocation function and gets a
+  new allocation of its own, disjoint from every other object ([expr.new]/14, /16 allow omitting or extending calls of
+  replaceable functions; [basic.stc.dynamic.allocation]/2: different values while not deallocated), and a delete-expression
+  of a non-null operand always calls the deallocation function ([expr.delete]/6's first bullet). During a constant
+  evaluation the call "is always omitted" ([expr.new]/15): the constant mode's allocation is the implementation's storage,
+  which nothing tells from the call's.
+- *The sized deallocation function* is not a policy choice in the subset: [expr.delete]/9 selects `operator delete(void*,
+  std::size_t)` for a single-object delete expression of an object of complete type, the only kind the subset accepts
+  ([expr.delete]/4 makes an incomplete class type ill-formed), and for a non-placement new-expression's exception path
+  ([expr.new]/29); Clang 21 and GCC 16 call `_ZdlPvm` there (probed, S63).
+- *No deallocation function for the null pointer value* ([expr.delete]/6: unspecified whether one is called): none, as
+  Clang's and GCC's code tests the operand against null before the call (probed at -O0, S63); [basic.stc.dynamic.deallocation]/4
+  makes a call of the library's function with it have no effect, so either choice gives the same execution.
+- *Pointers into deallocated storage*: their boolean conversions, unary `+`, additive and comparison operators, which
+  [basic.compound]/6 makes implementation-defined for a pointer value not valid in the context of the evaluation, treat them
+  as pointers to the objects they pointed to, at run time and in the constant mode (MODEL.md 9.2's S53 [I], extended by S63
+  to storage a delete-expression deallocated; Clang's and GCC's binaries and constant evaluators agree, docs/UNCLEAR.md).
+
 ### 2. Lexing and preprocessing
 - Phases 1 to 6 of [lex.phases] are a token-stream pipeline. Predefined macros,
   feature-test answers, and the values of `__DATE__` and `__TIME__` are inputs.
@@ -719,6 +746,21 @@ constant-evaluated, constant and not.
   would add parameter objects nothing observes. The deallocation function `operator delete(void*, void*)`, which
   [expr.new]/27 calls when the initialization ends by an exception, is recorded on the node and performed the same way (no
   action, /7).
+- **[D]** (S63) Non-placement new-expressions and delete-expressions of single objects (MODEL.md 9.1's and 9.2's S63 [D]s): the
+  replaceable global allocation and deallocation functions `operator new(std::size_t)` and `operator delete(void*,
+  std::size_t)` are performed by the machine, at run time and in the constant mode, as S62's non-allocating form is: the
+  header keeps declaring them without a definition (their default behaviour is [new.delete.single]/3, /15's), and the
+  implicit declarations of [basic.stc.dynamic.general]/2 have no `FunId` (MODEL.md 3), so the nodes record `none` for them.
+  The allocation is a new allocation of the machine, marked as one of dynamic storage duration (`Alloc.dynamic`), whose
+  `live` flag is the duration of its region of storage: a delete-expression clears it. The constant mode decides
+  [expr.const.core]/2's new-expression and delete-expression bullets: at the end of each evaluation (`leaked`: an allocation a
+  new-expression of the evaluation made that is still live is `NotConstant.newStorage`), and where it evaluates a
+  delete-expression (an operand pointing to no allocation of dynamic storage duration, or the null pointer value by the letter
+  of the bullet, MODEL.md 9.2 [I], `NotConstant.deleteStorage`). Every allocation of dynamic storage duration in the constant
+  mode was made within the evaluation, since constant evaluation's values (`Consts`) never point into one (a result pointing
+  into one is `NotConstant.dynamicResult`, [expr.const.init]/2). Considered: running a definition of the replaceable
+  functions in the header on a model of raw storage, rejected as the subset has no storage without objects yet (CLAUDE.md
+  "Next": explicit calls of the allocation functions).
 - Angelic rules (implicit object creation, integer-to-pointer) use
   candidate-set narrowing.
 - Evaluation contexts form a stack ([expr.const.reflect]/5). Effects on the
@@ -918,7 +960,10 @@ of [new.delete.placement] `constexpr` and defined (`return ptr;`, an empty body)
   ([res.on.headers]/1), so a stop is right there too.
 - **No library unit.** A placement new-expression without `<new>` is ill-formed ([expr.new]/20: no viable allocation function
   among the implicit declarations), so no program needs the header's declarations without including it.
-- The allocating forms, `new[]` and delete-expressions stop (component 7 and MODEL.md 14).
+- The allocating forms, `new[]` and delete-expressions stop (component 7 and MODEL.md 14). S63 lifted the first and the last for
+  single objects: `operator new(std::size_t)` and `operator delete(void*, std::size_t)` (also implicitly declared, with or
+  without the header, [basic.stc.dynamic.general]/2) are performed by the machine (component 7's S63 [D]); the header is
+  unchanged. The nothrow and alignment forms, `new[]`, `delete[]` and explicit calls by operator-function-ids still stop.
 
 ## Limits
 
@@ -1161,7 +1206,10 @@ Where the work actually stands, and what was deliberately done out of order:
   semantic analysis, the machine and the constant mode, no event, read or schema field new (S61), and placement new-expressions
   whose allocation function is `operator new(std::size_t, void*)` with the implementation's `<new>` (component 12), creating one
   object in the storage of an object of its type, in both parsers, semantic analysis, the machine and the constant mode, no event,
-  read or schema field new (S62), and so is
+  read or schema field new (S62), and non-placement new-expressions whose allocation function is `operator new(std::size_t)` and
+  single-object delete-expressions, creating and destroying one object with dynamic storage duration, in both parsers, semantic
+  analysis, the machine and the constant mode ([expr.const.core]/2's new-expression and delete-expression bullets), no event,
+  read or schema field new (S63), and so is
   overloading of functions, member functions,
   constructors and assignment operators (S3, S4); templates are not.
 - Step 1 is built for what the subset uses (S6):

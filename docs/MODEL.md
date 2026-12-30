@@ -875,6 +875,15 @@ declaration before the point declares ([conv.integral]/1). Considered: entries t
 rejected because the functions' parameter types name `std::align_val_t`, an enumeration that would need an entity no event
 declares, and every log and table of a program without a new-expression would change.
 
+**[D]** (S63) The implicitly declared allocation and deallocation functions keep S62's representation: no event, no entry, no
+`FunId`. A non-placement new-expression whose search finds nothing selects the implicit `operator new(std::size_t)` (no viable
+alternative: `operator new(std::size_t, std::align_val_t)` takes two arguments, and the subset has no new-extended alignment,
+`alignas` stopping, so [expr.new]/20's second resolution with an alignment argument is never run), recorded as `none` on
+`TExpr.newObj` (C++ `TK::NewObj`'s `fn` NONE); the deallocation functions of [basic.stc.dynamic.general]/2 likewise:
+`Env.usualDealloc` gives `operator delete(void*, std::size_t)` by its `FunId` where `<new>` declares it before the point, `none`
+for its implicit declaration ([expr.delete]/9's selection, DESIGN.md component 1). The machine performs both functions itself
+(DESIGN.md component 7's S63 [D]), so nothing reads the `FunId`s but the record of what was selected.
+
 ## 4. Types and expressions: three relations
 
 ```
@@ -1914,6 +1923,44 @@ for a trivial destructor [class.dtor]/18, S61's [I]). Afterwards block exit, ful
 destruction destroy the new object as the original (`checkDestroyEnded` finds no entry). An allocation untouched by a placement
 new-expression has no `vacant` or `indet` entry and behaves exactly as before (`Formal/PlacementNew.lean`: `vacantAlong_nil`,
 `indet_nil`, `stateOf_new`, `clearRange_outside`, `filterBelow_keeps`).
+
+**[D]** (S63) Objects with dynamic storage duration (`TExpr.newObj`, `TExpr.deleteObj`; C++ `TK::NewObj`, `TK::DeleteObj`). A
+non-placement new-expression whose allocation function is `operator new(std::size_t)` makes a new allocation of the allocated
+type (`allocRaw`), marked `Alloc.dynamic` (C++ `Alloc::dynamic`): its key is its index among the allocations, the counter every
+allocation shares, never reused ([basic.stc.dynamic.allocation]/2: a new value while the old is not deallocated; [D] considered:
+a counter of its own, rejected as every pointer value already names an allocation by its index); the allocation function's
+invocation precedes the new-initializer's evaluations ([expr.new]/25). Its cells have indeterminate values (`Alloc.indet`,
+[basic.indet]/1: storage for an object with dynamic storage duration obtained), but for a zero-initialization first
+([dcl.init.general]/9: `new S()`, `new int()`), which writes every cell; the initialization runs in place as a declaration's
+(`declSteps`, `initList` item by item, `initKnown`, the construction states and records of the dynamic type as a variable's), a
+const allocated type const from its end (`setConst`; [basic.life]/12 is about static, thread and automatic storage duration).
+When the initialization ends by an exception, the subobjects known to be initialized are destroyed ([except.ctor]/3), the
+storage is deallocated (`kill`: [expr.new]/27, the deallocation function /29 selects, [expr.delete]/9's `operator delete(void*,
+std::size_t)`), and the exception goes on. The result is a pointer to the object. No block exit, full-expression, plan of
+destruction or termination pass knows the allocation: an object with dynamic storage duration is destroyed only by a
+delete-expression ([basic.stc.dynamic.general]/1; `Formal/NewDelete.lean`'s `termCandidates_constructed`), so a leak at
+termination runs no destructor (Clang and GCC agree, `new-leak-termination.cpp`). A single-object delete expression evaluates
+its operand; the null pointer value does nothing (no destructor, [expr.delete]/5; the policy calls no deallocation function,
+DESIGN.md component 1). Otherwise, each case undefined with its rule in the message: a pointer into an allocation that is not of
+dynamic storage duration (an automatic, static, temporary or member object, or one a placement new-expression created in such
+storage; [expr.delete]/2), into storage a delete-expression already deallocated ([new.delete.single]/10's precondition,
+[structure.specifications]/3.4), past the end or to an array element, or to a subobject that is neither the object nor a base
+class subobject of it (/2); a base class subobject whose class has no virtual destructor (/3: the static type not similar to
+the dynamic type). An operand pointing to an object of another type than its static type (a pointer from `void*` by
+`static_cast`) stops. **[I]** (docs/UNCLEAR.md) "A pointer value that resulted from a previous non-array new-expression" is read
+as a pointer to the object of an allocation a non-placement new-expression made, whatever new-expression created the object now
+there: after `p->~S(); new (p) S;` the delete-expression of `p`, or of the placement new-expression's result, is defined (Clang
+and GCC agree), and one of a pointer into automatic storage is undefined under either reading. For a class, the destructor is
+invoked with [class.dtor]/16's member-call checks ([class.dtor]/18: an object whose lifetime an explicit destructor call ended,
+or whose destruction has begun; [basic.life]/7), a virtual destructor by the record of the dynamic type to its final overrider
+(`virtualFinal`, /10: the deleted object the most derived one), the destruction in complete-object mode for the most derived
+object ([class.dtor]/13); a destructor that throws calls `std::terminate` (destructors are non-throwing). Then the storage is
+deallocated (`kill`, `Alloc.live` false; [new.delete.single]/15, [basic.stc.dynamic.deallocation]/5): an indirection through a
+pointer into it is undefined ([basic.compound]/6, `liveAlloc`'s message for an allocation of dynamic storage duration), and
+its boolean conversion and comparisons treat it as the pointer to its object (S53's [I], a policy entry of DESIGN.md component
+1). A placement new-expression into storage of dynamic storage duration reuses it as S62 reuses any storage, and the
+delete-expression destroys the new object. An allocation not of dynamic storage duration behaves exactly as before
+(`Formal/NewDelete.lean`: `killOne_other`, `killOne_live`, `leaked_none`).
 
 ### 9.2 Constant evaluation
 
@@ -3069,6 +3116,34 @@ are constant expressions, and a namespace-scope variable initialized by one is c
 `constexpr-placement-new-const-member` (Clang rejects), `constexpr-placement-new-default-init-write` (GCC rejects),
 `constexpr-placement-new-const-modification`, `constexpr-placement-new-base-subobject`,
 `constexpr-placement-new-member-under-construction` (Clang and GCC accept).
+
+**[D]** (S63) [expr.const.core]/2.20's first sub-bullet and /2.21: "a new-expression, unless either the selected allocation
+function is a replaceable global allocation function ... and the allocated storage is deallocated within the evaluation of E,
+or ..." and "a delete-expression, unless it deallocates a region of storage allocated within the evaluation of E". `whyNot`
+gives both nodes to the constant mode (`Formal/NewDelete.lean`'s `whyNot_newObj`, `whyNot_deleteObj`), which runs them as at
+run time (9.1's S63 [D]); [expr.new]/15: the call of the allocation function "is always omitted", the constant mode's
+allocation being the implementation's storage. At the end of the evaluation (`constEvalCall`, `constEvalObj`,
+`constEvalDestroy`, the termination pass's `constEvalDestroyCells`) an allocation of dynamic storage duration that is still
+live makes it `NotConstant.newStorage` (`leaked`; C++ `Machine::leaked`), before the result is read, so `static_assert(f() ==
+3)` holds for `f` with a `new`/`delete` pair, `constexpr int* p = new int;` and a constexpr function returning without its
+`delete` are ill-formed, and a namespace-scope `int* p = new int(4);` is dynamically initialized (`new-dynamic-init-order.cpp`).
+A delete-expression whose operand points into an allocation that is not of dynamic storage duration (an object with static or
+automatic storage duration, created within the evaluation or outside it, a temporary, a string literal object) is
+`NotConstant.deleteStorage`, decided before the run-time checks ([D]: the bullet asks of the region of storage, which is known
+before the operand's object is examined; every allocation of dynamic storage duration in the constant mode was made within the
+evaluation, `Consts` holding no pointer into one); the other undefined cases (twice, past the end, a member, a base class
+subobject without a virtual destructor, [class.dtor]/18) are `NotConstant.operation`. **[I]** (docs/UNCLEAR.md) A
+delete-expression of the null pointer value deallocates no region of storage, so by the letter of the bullet it is
+`NotConstant.deleteStorage` (catalogue `constexpr-delete-null-pointer`: Clang and GCC accept it; candidate Core issue). A result,
+or a constituent value of a class result, pointing into an allocation of dynamic storage duration (one deallocated: one still
+allocated is `newStorage` first) is `NotConstant.dynamicResult` ([expr.const.init]/2, /3: an object with dynamic storage
+duration is never constexpr-referenceable); this draft has no invalid pointer value for it ([basic.compound]/6), so
+[expr.const.const]/4 does not apply (S53's [I]). An indirection through such a pointer is undefined (`NotConstant.operation`),
+its comparisons implementation-defined and constant (S53's [I]; Clang and GCC agree, `constexpr-new-dangling-compare.cpp`). At
+termination (S58's pass) a pointer value into a still allocated object of dynamic storage duration in an object whose constant
+destruction is decided stops, naming the case: the constant mode does not represent such an object as one whose lifetime did not
+begin within the evaluation (`later-new-termination-constant-destruction.cpp`). Catalogue: `constexpr-delete-null-pointer`
+(Clang and GCC), `constexpr-delete-base-non-virtual` (GCC accepts).
 
 ### 9.3 Nondeterminism in reference mode
 
@@ -4486,6 +4561,36 @@ Destructors and the end of lifetimes (`destroyObj`, `fullExprD` and `destroyAll`
   `C::operator=` example, destroy-and-recreate at block and namespace scope, scalars, elements, members, polymorphic objects, a
   reference member's temporary in a new-initializer, and the ill-formed forms agree with the draft; their deviations in
   constant evaluation are in the catalogue (9.2).
+- **[D]** (S63) Non-placement new-expressions and delete-expressions of single objects ([expr.new], [expr.delete],
+  [basic.stc.dynamic]). Parsing (both parsers): S62's new-expression unchanged; a delete-expression is a unary-expression taken
+  only at the keyword `delete`, after `::` or not (`Parse.deleteExpr`, C++ `deleteExpr`; `Formal/NewDelete.lean`'s
+  `unary_delete`, `unary_global_delete`), its operand a cast-expression; `delete [ ]` stops (an array delete expression,
+  [expr.delete]/1's rule that empty square brackets are the second alternative), `Expr.deleteE` (C++ `EKind::DeleteE`) with
+  the point where it appears. No event, read or schema field. Semantic analysis of a new-expression: where the overload
+  resolution of [expr.new]/20 on the argument list `(std::size_t)` selects `operator new(std::size_t)` (or the search finds
+  nothing, the implicit declaration, MODEL 3's S63 [D]), `TExpr.newObj` (C++ `TK::NewObj`) replaces S62's stop: the allocated
+  type's checks, the initialization (`newInits`, C++ `newInitsOf`, shared with the placement form), the deallocation function
+  of the exception path (`Env.usualDealloc`, [expr.new]/29); no destructor is potentially invoked (/26), so a private
+  destructor does not make `new S` ill-formed (`new-private-destructor.cpp`). Any other allocating form (a placement argument
+  selecting the nothrow or an alignment form) stops, naming it. Semantic analysis of a delete-expression (`.deleteE`, C++
+  `Sema::deleteExpr`): an operand of class type is ill-formed (/1: contextually converted by a conversion function, which the
+  subset has none of); the lvalue-to-rvalue and array-to-pointer conversions ([basic.lval]/6: `int a[2]; delete a;` is
+  well-formed, undefined at run time; catalogue `delete-array-operand`, Clang rejects it); the operand shall be of pointer to
+  object type (`void*`, a pointer to function, an integer, `std::nullptr_t` ill-formed, the rule in the message; catalogue
+  `delete-void-pointer`, GCC accepts `delete (void*)p`); a pointer to an array type stops; an incomplete class type at the
+  point of deletion is ill-formed (/4, P3144: Clang and GCC reject it); the destructor of a class type potentially invoked
+  ([class.dtor]/14: deleted or not accessible from the point, by `specialOk`, ill-formed), virtual iff that destructor is
+  virtual (a virtual call through `(*this)`'s form, `VCall.explicit` false, C++ `vcall` 1); the deallocation function's lookup:
+  [D] the search in a class's scope (/8) finds nothing, no class of the subset declaring one (DESIGN.md component 12), and the
+  global search finds the usual deallocation functions, of which /9 selects `operator delete(void*, std::size_t)` (the type is
+  complete): `TExpr.deleteObj` (C++ `TK::DeleteObj`), a void prvalue. [D] Two nodes beside S62's `placementNew`, not one
+  generalized: a non-placement new-expression has no placement argument and a different exception path, and keeping S62's
+  node kept its proofs as they were. The machine: MODEL 9.1's S63 [D]; the constant mode: 9.2's. Probes of Clang 21 and GCC 16
+  (`tests/run`, `new-*`, `delete-*`, `constexpr-new-*`, the `ill-`, `ub-` and `later-` programs): the forms of the new-type-id,
+  initialization and destruction order, a leak at termination, deletes through base class subobjects with virtual destructors
+  (a second base, a virtual base class), an exception from a constructor, `delete this`, the null pointer value, a destructor
+  that throws, the comparisons after deallocation, the order of dynamic initialization, and the constant forms agree with the
+  draft; their deviations are in the catalogue.
 - A pure-specifier on a destructor or another
   member function that is not virtual is ill-formed ([class.mem.general]/17); since a function is
   virtual also by overriding ([class.virtual]/1), that is decided at the class's closing brace
@@ -7222,8 +7327,9 @@ classes; `virtSpecifiers`, `pureSpecifier` and `memberSpec` in `formal/Cxx/Synta
   (Clang runs the most derived class's: `vb-cstate-shared-meminit.cpp`, whose output does not depend on it).
 - **[I]** Not accepted yet: a virtual assignment operator, `virtual` after a type specifier, `typeid`
   (`dynamic_cast` is in since S22 for pointer types and S33 for lvalue reference types, above),
-  delete-expressions, pointers to member functions. (Explicit destructor calls are in since S61, a virtual destructor called
-  virtually by an unqualified destructor name, the final overrider found as for other virtual calls, `virtualFinal`.)
+  pointers to member functions. (Explicit destructor calls are in since S61, a virtual destructor called
+  virtually by an unqualified destructor name, the final overrider found as for other virtual calls, `virtualFinal`; and
+  single-object delete-expressions since S63, a virtual destructor's final overrider found the same way.)
 
 Proved in `formal/Formal/Classes.lean`: rounding up to an alignment does not
 move backwards, adds less than the alignment and satisfies it; each member that
@@ -7422,7 +7528,10 @@ Interim simplifications, each to be replaced as the build order advances:
   entry of `Alloc.ended`), and which implicit destructions are undefined after one (`checkDestroyEnded`, MODEL 9.1's [I]s);
   (S62) which object a placement new-expression's argument points to and whether it is replaced (`placeTarget`), the reuse of
   its storage (`reuseAt`: the union member made active, the old object's lifetime ended, its cells indeterminate) and the place
-  an exception leaves without an object (`vacate`);
+  an exception leaves without an object (`vacate`); (S63) whether a delete-expression's operand points to an object a
+  non-array new-expression created or to a base class subobject of one, and whether its static type is similar to the dynamic
+  type ([expr.delete]/2, /3), from the allocation's `dynamic` mark and the pointer's path; the end of the storage's duration
+  (`kill`);
   that an object with static storage duration of class type that a constructor initializes
   dynamically starts Unconstructed, from `TGlobal.unconstructed`, and the places of a plan of
   destruction's states (before the body, after `DtorPlan.members` of its parts, at the end);
