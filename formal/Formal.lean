@@ -49,3 +49,4 @@ import Formal.TermConst
 import Formal.StaticBlock
 import Formal.VariantSpecial
 import Formal.DtorCall
+import Formal.PlacementNew

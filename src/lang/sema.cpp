@@ -5806,6 +5806,8 @@ struct Sema {
         snprintf(msg, sizeof msg, "the destructor name or pseudo-destructor '~%.*s' is not the postfix-expression of a function call ([expr.prim.id.dtor]/2, [expr.ref]/4, /8.3)", (int)x.member.n, x.member.p);
         return err(msg);
       }
+      // S62: a new-expression ([expr.new])
+      case EKind::NewE: return newExpr(x, out);
       case EKind::MemberQ: {
         R obj;
         if (!object(x.a, x.boolean, obj)) return false;
@@ -9307,6 +9309,12 @@ struct Sema {
       for (u32 i = 0; i < x.argsN; i++) out.push(prog.args[x.argsFrom + i]);
     if (x.kind == TK::Build)
       for (u32 i = 0; i < x.argsN; i++) out.push(prog.inits[x.argsFrom + i].e);
+    // S62: the placement argument (`a`, below) and the initializations
+    if (x.kind == TK::PlacementNew) {
+      out.push(x.a);
+      for (u32 i = 0; i < x.argsN; i++) out.push(prog.inits[x.argsFrom + i].e);
+      return;
+    }
     if (x.kind == TK::Inherit) {
       u64 lists[2] = {x.value, x.value2};
       for (u64 list : lists)
@@ -9483,6 +9491,8 @@ struct Sema {
       case TK::MCall: return callWhy(x.fn, x.vcall != 0);
       // S61: an explicit destructor call and a pseudo-destructor call are the machine's constant mode's
       case TK::DtorCall: case TK::PseudoDtor: return NotConst::ConstexprCall;
+      // S62: a placement new-expression: [expr.const.core]/2's new-expression bullet, the machine's constant mode's
+      case TK::PlacementNew: return NotConst::ConstexprCall;
       case TK::ThrowE: case TK::Rethrow: return NotConst::Exception;
       case TK::Assign: case TK::Compound: case TK::PostIncr: return NotConst::Modification;
       case TK::Load: {
@@ -10919,7 +10929,7 @@ struct Sema {
     if (x.kind == TK::Call || x.kind == TK::MCall || x.kind == TK::Ctor || x.kind == TK::Inherit)
       for (u32 i = 0; i < x.argsN; i++)
         if (callsImpl(prog.args[x.argsFrom + i], fuel - 1)) return true;
-    if (x.kind == TK::Build)
+    if (x.kind == TK::Build || x.kind == TK::PlacementNew)
       for (u32 i = 0; i < x.argsN; i++)
         if (callsImpl(prog.inits[x.argsFrom + i].e, fuel - 1)) return true;
     if (x.kind == TK::Inherit) {
@@ -10939,7 +10949,7 @@ struct Sema {
     if (x.kind == TK::Call || x.kind == TK::MCall || x.kind == TK::Ctor || x.kind == TK::Inherit)
       for (u32 i = 0; i < x.argsN; i++)
         if (refCasts(prog.args[x.argsFrom + i], fuel - 1)) return true;
-    if (x.kind == TK::Build)
+    if (x.kind == TK::Build || x.kind == TK::PlacementNew)
       for (u32 i = 0; i < x.argsN; i++)
         if (refCasts(prog.inits[x.argsFrom + i].e, fuel - 1)) return true;
     if (x.kind == TK::Inherit) {
@@ -10990,7 +11000,7 @@ struct Sema {
     }
     if (x.kind == TK::Call || x.kind == TK::MCall || x.kind == TK::Ctor || x.kind == TK::Inherit)
       for (u32 i = 0; i < x.argsN; i++) typeidUses(prog.args[x.argsFrom + i], u, fuel - 1);
-    if (x.kind == TK::Build)
+    if (x.kind == TK::Build || x.kind == TK::PlacementNew)
       for (u32 i = 0; i < x.argsN; i++) typeidUses(prog.inits[x.argsFrom + i].e, u, fuel - 1);
     if (x.kind == TK::Inherit) {
       u64 lists[2] = {x.value, x.value2};
@@ -13336,6 +13346,163 @@ struct Sema {
     return done(true);
   }
 
+  // S62: whether `sig` has the parameter-type-list of operator new(std::size_t, void*) (placementParams in Elab.lean).
+  bool placementParams(const FunSig& sig) const {
+    return sig.params.n == 2 && types.isBasic(sig.params[0], Basic::ULong) && types[sig.params[1]].kind == TyKind::Ptr &&
+           !types[sig.params[1]].c && types.isBasic(types[sig.params[1]].inner, Basic::Void);
+  }
+  // S62: the functions a search for `name` in the global scope finds at `point` (Env.globalFns: [expr.new]/13, /28).
+  void globalFns(u32 point, Str name, Vec<u32>& out) {
+    Vec<u32> decls;
+    if (lk) {
+      lookup::Found f = lk->classifyAt(point, nullptr, 0, lookup::Lookup::FnsIn, name, ClassId{}, lookup::ScopeId{0});
+      lk->lookupSet(f, name, decls);
+    }
+    for (u32 i = 0; i < funs.n; i++)
+      if (funAmong(i, decls)) out.push(i);
+    free(decls.p);
+  }
+  // S62: a parameter type of a global allocation or deallocation function, as [new.syn] writes it (allocParamName).
+  const char* allocParamName(TypeId t) const {
+    const Type& T = types[t];
+    if (types.isBasic(t, Basic::ULong)) return "std::size_t";
+    if (T.kind == TyKind::Ptr && !T.c && types.isBasic(T.inner, Basic::Void)) return "void*";
+    if (T.kind == TyKind::Enum) return "std::align_val_t";
+    if (T.kind == TyKind::Ref && T.c && types[T.inner].kind == TyKind::Class) return "const std::nothrow_t&";
+    return "?";
+  }
+  // S62: the new-expression `x` ([expr.new]; the case `.newE` of elabExprCore in Elab.lean).
+  bool newExpr(const Expr& x, R& out) {
+    TypeId ty = x.ty;
+    if (!checkTy(ty)) return false;
+    // [expr.new]/1: the allocated type (Env.allocatedTypeError)
+    const Type& T = types[ty];
+    if (types.isBasic(ty, Basic::Void))
+      return err("the allocated type of a new-expression shall be a complete object type, and void is none ([expr.new]/1, [basic.types.general]/5)");
+    if (T.kind == TyKind::Ref)
+      return err("the allocated type of a new-expression shall be a complete object type: references are not objects, and cannot be created by new-expressions ([expr.new]/1 and its note)");
+    if (T.kind == TyKind::Func)
+      return err("the allocated type of a new-expression shall be a complete object type, and a function type is none ([expr.new]/1)");
+    if (!complete(ty)) return err("the allocated type of a new-expression shall be a complete object type, and it is incomplete ([expr.new]/1)");
+    if (isAbstract(ty)) return err("the allocated type of a new-expression shall not be an abstract class type ([expr.new]/1, [class.abstract]/3)");
+    // /20: the argument list of the allocation function's call: the size, then the new-placement's initializer-clauses
+    u32 m = x.newPlace ? x.argsN : 0;
+    for (u32 i = 0; i < m; i++)
+      if (ast.exprs[ast.args[x.argsFrom + i]].kind == EKind::Braced)
+        return err("a braced-init-list in the new-placement of a new-expression is not in the reference yet");
+    Vec<R> as;
+    as.push(prInt(Basic::ULong, intLit(Basic::ULong, sizeOf(ty))));
+    for (u32 i = 0; i < m; i++) {
+      R r;
+      if (!expr(ast.args[x.argsFrom + i], r)) { free(as.p); return false; }
+      as.push(r);
+    }
+    Vec<u32> cands, viable;
+    Vec<overload::Ics> icss;
+    auto done = [&](bool v) {
+      free(as.p);
+      free(cands.p);
+      free(viable.p);
+      free(icss.p);
+      return v;
+    };
+    // /13: searched for in the global scope; with none declared there, only the implicit declarations of
+    // [basic.stc.dynamic.general]/2, which no placement argument fits (Elab.lean's comment)
+    globalFns(x.newPoint, Str("operator new"), cands);
+    if (cands.n == 0) {
+      if (m == 0)
+        return done(err("a new-expression that is not a placement new-expression, whose allocation function is operator new(std::size_t) ([basic.stc.dynamic.general]/2), creating an object with dynamic storage duration, is not in the reference yet"));
+      return done(err("no allocation function is viable for the placement new-expression ([expr.new]/20, [over.match.viable]): the global allocation functions implicitly declared in every translation unit, operator new(std::size_t) and operator new(std::size_t, std::align_val_t) ([basic.stc.dynamic.general]/2), take no such placement arguments, and no other is declared before it (the non-allocating form operator new(std::size_t, void*) is declared by <new>, [new.syn])"));
+    }
+    u32 n = as.n;
+    for (u32 c = 0; c < cands.n; c++) {
+      const FunSig& sig = funs[cands[c]];
+      bool ok = sig.params.n == n;
+      u32 from = icss.n;
+      for (u32 i = 0; ok && i < n; i++) {
+        TypeId pt = sig.params[i];
+        overload::Ics ics;
+        bool good = types[pt].kind == TyKind::Ref ? icsRef(types[pt].c, types[pt].inner, as[i], ok, ics)
+                                                  : icsValue(pt, as[i], nullptr, ok, ics);
+        if (!good) return done(false);
+        if (ok) icss.push(ics);
+      }
+      if (ok) viable.push(cands[c]);
+      else icss.n = from;
+    }
+    u32 w = overload::best(viable.n, [&](u32 i, u32 j) { return overload::betterFunction(types, icss.p + i * n, icss.p + j * n, n); });
+    if (w == NONE) {
+      if (viable.n == 0) return done(err("no allocation function is viable for the arguments of the new-expression ([expr.new]/20, [over.match.viable])"));
+      return done(err("the call of the allocation function of the new-expression is ambiguous ([expr.new]/20, [over.match.best.general]/3)"));
+    }
+    const FunSig& sig = funs[viable[w]];
+    if (!placementParams(sig)) {
+      char msg[400];
+      int k = snprintf(msg, sizeof msg, "a new-expression whose selected allocation function is operator new(");
+      for (u32 i = 0; i < sig.params.n && k < (int)sizeof msg; i++)
+        k += snprintf(msg + k, sizeof msg - k, "%s%s", i ? ", " : "", allocParamName(sig.params[i]));
+      if (k < (int)sizeof msg)
+        snprintf(msg + k, sizeof msg - k, "), an allocating form ([new.delete.single]) creating an object with dynamic storage duration, is not in the reference yet");
+      return done(err(msg));
+    }
+    lookup::FunId alloc = sig.fn;
+    // the placement argument, copy-initialized to the parameter of type void* ([expr.call]/7)
+    u32 pe;
+    if (m != 1) return done(err("internal: the placement argument"));
+    if (!arg(types.ptr(false, types.basic(Basic::Void)), ast.args[x.argsFrom], pe)) return done(false);
+    // /24: the initialization of the object created (newInits)
+    bool zero = false;
+    Vec<TInit> v;
+    bool good = true;
+    if (x.b == NONE) {
+      if (defaultDeleted(ty)) good = err("the default constructor of the allocated type of the new-expression is deleted ([dcl.init.general]/7, [class.default.ctor]/2)");
+      else if (x.tyConst && !constDefault(ty))
+        good = err("a new-expression default-initializes a const object whose type is not const-default-constructible ([dcl.init.general]/7)");
+      else good = dmiInits(ty, Path(), v);
+    } else if (x.newParen && ast.inits[x.b].n == 0) {
+      // [dcl.init.general]/16.4: `()`, value-initialization
+      R r;
+      good = valueInitOf(ty, r);
+      if (good) v.push(at(Path(), r.e));
+    } else if (x.newParen) {
+      good = parenInit(ty, x.b, zero, v);
+    } else {
+      good = initFor(ty, x.b, true, zero, v);
+    }
+    if (!good) {
+      free(v.p);
+      return done(false);
+    }
+    // /28 to /30: the deallocation function for a placement allocation function
+    Vec<u32> dels;
+    globalFns(x.newPoint, Str("operator delete"), dels);
+    u32 dealloc = NONE, matching = 0;
+    for (u32 i = 0; i < dels.n; i++) {
+      const FunSig& d = funs[dels[i]];
+      bool same = d.params.n == sig.params.n;
+      for (u32 k = 1; same && k < d.params.n; k++) same = d.params[k] == sig.params[k];
+      if (same) { matching++; dealloc = d.fn.v; }
+    }
+    if (matching != 1) dealloc = NONE;
+    free(dels.p);
+    u32 from = prog.inits.n, cnt = v.n;
+    for (u32 i = 0; i < v.n; i++) prog.inits.push(v[i]);
+    free(v.p);
+    declSteps(from, cnt);
+    u32 e = mk(TK::PlacementNew);
+    prog.exprs[e].value = ty;
+    prog.exprs[e].flag = x.tyConst;
+    prog.exprs[e].a = pe;
+    // the deallocation function's FunId in the upper half of `value2` (`b` is an operand for the walkers)
+    prog.exprs[e].value2 = (static_cast<u64>(dealloc) << 32) | (zero ? 1u : 0u);
+    prog.exprs[e].argsFrom = from;
+    prog.exprs[e].argsN = cnt;
+    prog.exprs[e].fn = alloc;
+    // /11: a prvalue of type pointer to the allocated type
+    out = R{e, types.ptr(x.tyConst, ty), false, false, false};
+    return done(true);
+  }
+
   // [over.ics.list]: the implicit conversion sequence of the braced-init-list `list` (an id in
   // `inits`) to a parameter of type `pt` (`rv`: an rvalue reference to `pt`'s referenced type).
   // Whether a list can initialize an aggregate is decided by trying the initialization with
@@ -15598,6 +15765,8 @@ struct Sema {
         // [dcl.constexpr]/1: declared constexpr on its first declaration, it is implicitly inline (S51)
         s.isInline = f.isInline || f.isConstexpr;
         s.isConstexpr = f.isConstexpr;
+        // [except.spec]/2: `noexcept` (only the implementation's <new> has it on a function that is not a member, S62)
+        if (f.noexcept_ && !isNothrow(fid)) nothrowFns.push(fid);
         funs.push(s);
         old = &funs[funs.n - 1];
       }
@@ -15820,7 +15989,7 @@ struct Sema {
     if (x.kind == TK::Call || x.kind == TK::MCall || x.kind == TK::Ctor || x.kind == TK::Inherit)
       for (u32 i = 0; i < x.argsN; i++)
         if (odrUses(prog.args[x.argsFrom + i], id, 0, fuel - 1)) return true;
-    if (x.kind == TK::Build)
+    if (x.kind == TK::Build || x.kind == TK::PlacementNew)
       for (u32 i = 0; i < x.argsN; i++)
         if (odrUses(prog.inits[x.argsFrom + i].e, id, 0, fuel - 1)) return true;
     if (x.kind == TK::Inherit) {
@@ -15898,7 +16067,7 @@ struct Sema {
     if (x.kind == TK::Call || x.kind == TK::MCall || x.kind == TK::Ctor || x.kind == TK::Inherit)
       for (u32 i = 0; i < x.argsN; i++)
         if (!exprCalls(prog.args[x.argsFrom + i])) return false;
-    if (x.kind == TK::Build)
+    if (x.kind == TK::Build || x.kind == TK::PlacementNew)
       for (u32 i = 0; i < x.argsN; i++)
         if (!exprCalls(prog.inits[x.argsFrom + i].e)) return false;
     if (x.kind == TK::Inherit) {
@@ -16020,7 +16189,7 @@ struct Sema {
     if (openOrder(x.kind) && x.seq == Seq::Unset) x.seq = o;
     if (x.kind == TK::Call || x.kind == TK::MCall || x.kind == TK::Ctor || x.kind == TK::Inherit)
       for (u32 i = 0; i < x.argsN; i++) seqExpr(prog.args[x.argsFrom + i], o, fuel - 1);
-    if (x.kind == TK::Build)
+    if (x.kind == TK::Build || x.kind == TK::PlacementNew)
       for (u32 i = 0; i < x.argsN; i++) seqExpr(prog.inits[x.argsFrom + i].e, o, fuel - 1);
     if (x.kind == TK::Inherit) {
       u64 lists[2] = {x.value, x.value2};

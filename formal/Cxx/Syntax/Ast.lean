@@ -247,6 +247,14 @@ inductive Expr where
   /-- `typeid ( expression )` ([expr.typeid]/3 to /5): the operand, its parentheses dropped, so a
   possibly-parenthesized `*e` (/3) is `.unary "*" e`. -/
   | typeidExpr : Expr → Expr
+  /-- S62: a new-expression ([expr.new]/1): whether `::` precedes `new` (/13, /28: the allocation and deallocation functions
+  then searched for in the global scope only); the expressions of its new-placement, if it has one (/19: a placement
+  new-expression); the allocated type, of the new-type-id or of the parenthesized nofun-type-id, with its top-level const
+  (/1's note: the object created has a cv-qualified type); its new-initializer, if any: a parenthesized expression-list
+  (`true`, possibly empty, held as a list) or a braced-init-list (/24: direct-initialization); and the point where it
+  appears, the length of the log there, from which the allocation and deallocation functions are searched for
+  ([basic.lookup.general]/2, as `Ref.point`). -/
+  | newE : Bool → Option (List Expr) → Bool → Ty → Option Init → Bool → Nat → Expr
 
 /-- initializer-clause: an expression or a braced-init-list ([dcl.init.general]/1), or a
 designated-initializer-clause `.name brace-or-equal-initializer` inside a braced list. -/
@@ -653,6 +661,9 @@ structure FunDef where
   inline : Bool := false
   /-- Declared `constexpr` ([dcl.constexpr]/1, /2): a constexpr function, constructor or destructor (S51). -/
   constexpr : Bool := false
+  /-- S62: declared with `noexcept` ([except.spec]/2), which only the implementation's headers have (`Parse.implNoexcept`):
+  the global allocation and deallocation functions of <new>. -/
+  noexcept : Bool := false
 
 inductive TopDecl where
   | func : FunDef → TopDecl

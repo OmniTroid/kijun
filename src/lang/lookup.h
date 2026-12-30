@@ -1134,6 +1134,14 @@ struct State {
     bool inl = false;
     return insertedDirective(namespaces[ns].scope, ns, sc, inl) && inl;
   }
+  // S62: whether the scope `sc` is the scope of the namespace std of the global namespace ([namespace.std]), by the key
+  // of its namespace (no read; State.isStdScope).
+  bool isStdScope(const Scope& sc) const {
+    return sc.region == Region::NamedNs && sc.ns.v < namespaces.size() &&
+           namespaces[sc.ns] == NsKey::mkNamed(ScopeId{0}, Str("std"));
+  }
+  // S62: whether the namespace std of the global namespace has been declared, by its key (no read; State.stdDeclared).
+  bool stdDeclared() const { return namespaces.find(NsKey::mkNamed(ScopeId{0}, Str("std"))).v != 0xffffffffu; }
   // Whether the namespace whose scope is `s` has internal linkage ([basic.link]/4): it is an unnamed
   // namespace or declared, directly or indirectly, within one (internalNs).
   bool internalNs(ScopeId s) const {

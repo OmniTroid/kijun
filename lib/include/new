@@ -1,0 +1,74 @@
+// The implementation's <new> ([new.syn], [alloc.errors], [new.delete], [new.delete.placement],
+// [hardware.interference]; DESIGN.md, component 12), written in the language subset; the same in every
+// dialect. std::size_t is the target's unsigned long (LP64, [support.types.layout]), as hash_code's in
+// <typeinfo>. The global allocation and deallocation functions are declared, operator-function-ids the
+// subset accepts only here (by the origin of their tokens): the replaceable ones ([new.delete.single],
+// [new.delete.array]) without a definition, which no program calls (an allocating new-expression and a
+// call by the operator-function-id stop); the non-allocating forms ([new.delete.placement]) constexpr and
+// defined, as /2, /3, /7, /9 specify them, though a placement new-expression performs operator new(size_t,
+// void*) itself, which may not be displaced (/1; DESIGN.md component 7). What the subset cannot declare,
+// std::nothrow (an extern const variable), std::new_handler (a pointer to function type) with
+// get_new_handler and set_new_handler, and std::launder (a function template), is left out: a program
+// that names one of them stops as not in the reference yet (component 12), never as ill-formed. The
+// what() strings are libstdc++'s; hardware_destructive_interference_size and
+// hardware_constructive_interference_size are 64, Clang's and GCC's on x86_64 (policy entries of
+// component 12). The special members of bad_alloc and bad_array_new_length are implicitly declared
+// ([exception]/2).
+#ifndef __KIJUN_NEW
+#define __KIJUN_NEW
+#include <__kijun/exception>
+namespace std {
+  typedef unsigned long size_t;
+
+  class bad_alloc : public exception {
+  public:
+    const char* what() const noexcept override { return "std::bad_alloc"; }
+  };
+
+  class bad_array_new_length : public bad_alloc {
+  public:
+    const char* what() const noexcept override { return "std::bad_array_new_length"; }
+  };
+
+  struct destroying_delete_t {
+    explicit destroying_delete_t() = default;
+  };
+  inline constexpr destroying_delete_t destroying_delete{};
+
+  enum class align_val_t : size_t {};
+
+  struct nothrow_t { explicit nothrow_t() = default; };
+
+  inline constexpr size_t hardware_destructive_interference_size = 64;
+  inline constexpr size_t hardware_constructive_interference_size = 64;
+}
+
+void* operator new(std::size_t size);
+void* operator new(std::size_t size, std::align_val_t alignment);
+void* operator new(std::size_t size, const std::nothrow_t&) noexcept;
+void* operator new(std::size_t size, std::align_val_t alignment, const std::nothrow_t&) noexcept;
+
+void operator delete(void* ptr) noexcept;
+void operator delete(void* ptr, std::size_t size) noexcept;
+void operator delete(void* ptr, std::align_val_t alignment) noexcept;
+void operator delete(void* ptr, std::size_t size, std::align_val_t alignment) noexcept;
+void operator delete(void* ptr, const std::nothrow_t&) noexcept;
+void operator delete(void* ptr, std::align_val_t alignment, const std::nothrow_t&) noexcept;
+
+void* operator new[](std::size_t size);
+void* operator new[](std::size_t size, std::align_val_t alignment);
+void* operator new[](std::size_t size, const std::nothrow_t&) noexcept;
+void* operator new[](std::size_t size, std::align_val_t alignment, const std::nothrow_t&) noexcept;
+
+void operator delete[](void* ptr) noexcept;
+void operator delete[](void* ptr, std::size_t size) noexcept;
+void operator delete[](void* ptr, std::align_val_t alignment) noexcept;
+void operator delete[](void* ptr, std::size_t size, std::align_val_t alignment) noexcept;
+void operator delete[](void* ptr, const std::nothrow_t&) noexcept;
+void operator delete[](void* ptr, std::align_val_t alignment, const std::nothrow_t&) noexcept;
+
+constexpr void* operator new(std::size_t size, void* ptr) noexcept { return ptr; }
+constexpr void* operator new[](std::size_t size, void* ptr) noexcept { return ptr; }
+constexpr void operator delete(void* ptr, void*) noexcept { }
+constexpr void operator delete[](void* ptr, void*) noexcept { }
+#endif

@@ -2272,6 +2272,22 @@ struct Parser {
     ~Depth() { p.depth--; }
   };
 
+  // S62: the names of [new.syn] the implementation's <new> does not declare, which the subset cannot express (DESIGN.md
+  // component 12): nothrow (an extern const variable), new_handler (a pointer to function type) with get_new_handler and
+  // set_new_handler, and launder (a function template) (Parse.newOmitted).
+  static bool newOmitted(Str n) {
+    static const char* const names[] = {"nothrow", "new_handler", "get_new_handler", "set_new_handler", "launder"};
+    for (const char* x : names)
+      if (n == Str(x)) return true;
+    return false;
+  }
+  // The stop for a use of one of them, which a lookup did not find (Parse.newOmittedStop).
+  bool newOmittedStop(Str n) {
+    char m[300];
+    snprintf(m, sizeof m, "'std::%.*s' of <new> ([new.syn]), which the implementation's header does not declare, is not in the reference yet", (int)n.n, n.p);
+    return fail(m);
+  }
+
   // primary-expression, [expr.prim].
   bool primary(u32& r) {
     Depth d(*this);
@@ -2297,6 +2313,8 @@ struct Parser {
             snprintf(m, sizeof m, "the namespace '%.*s' is not an expression", (int)t.text.n, t.text.p);
             return fail(m);
           }
+          // S62: a name of <new> the implementation's header does not declare, which a using-directive could make visible
+          if (f.kind == Found::None && newOmitted(t.text) && lk.stdDeclared()) return newOmittedStop(t.text);
           r = mk(EKind::Ident, ln);
           ast.exprs[r].op = t.text;
           ast.exprs[r].ref = refOf(f, t.text);
@@ -2313,6 +2331,14 @@ struct Parser {
           return true;
         }
         if (t.text == Str("requires")) return fail("a requires-expression is not in the reference yet");
+        // S62: the global allocation and deallocation functions, implicitly declared in every translation unit
+        // ([basic.stc.dynamic.general]/2), named by their operator-function-ids (before S62 "expected an expression", a bug)
+        if (t.text == Str("operator") && (isKw("new", pos + 1) || isKw("delete", pos + 1))) {
+          char m[300];
+          snprintf(m, sizeof m, "a use of the allocation or deallocation function 'operator %s' by its operator-function-id ([over.oper.general]/1, [basic.stc.dynamic.general]/2) is not in the reference yet",
+                   isKw("new", pos + 1) ? "new" : "delete");
+          return fail(m);
+        }
         break;
       case TokKind::Udl: return fail("user-defined literals are not in the reference yet");
       case TokKind::BadNumber: return fail("not a valid literal");
@@ -2363,6 +2389,8 @@ struct Parser {
         return fail(msg);
       }
       if (f.kind == Found::None) {
+        // S62: a name of <new> the implementation's header does not declare (component 12, newOmitted)
+        if (newOmitted(m) && lk.isStdScope(q.sc)) return newOmittedStop(m);
         snprintf(msg, sizeof msg, "no member named '%.*s' is declared in the namespace before this point ([namespace.qual]/1)", (int)m.n, m.p);
         return fail(msg);
       }
@@ -2605,12 +2633,81 @@ struct Parser {
     return primary(r) && postfixRest(r);
   }
 
+  // S62: the rest of a new-expression after `new` ([expr.new]/1), `global` after `::` (Parse.newExpr). A `(` after `new`
+  // begins a new-placement unless the parenthesized tokens are a nofun-type-id ([dcl.ambig.res]/2's note); then the
+  // parenthesized nofun-type-id or a new-type-id (a type-specifier-seq and ptr-operators, the longest sequence, /3; a
+  // noptr-new-declarator and a placeholder type stop); then the new-initializer, if any.
+  bool newExpr(u32& r, bool global, u32 ln) {
+    u32 point = lk.next();
+    bool hasPlace = false;
+    u32 from = 0, n = 0;
+    bool typeParens = isPunct("(") && startsType(pos + 1) && (nofunTypeIdFollows(pos + 1) || typeIdInParens(pos + 1));
+    if (isPunct("(") && !typeParens) {
+      pos++;
+      if (!argList(from, n)) return false;
+      if (n == 0) return fail("the new-placement of a new-expression is a parenthesized expression-list, which is not empty ([expr.new]/1)");
+      hasPlace = true;
+    }
+    bool c = false;
+    TypeId t;
+    if (isPunct("(")) {
+      pos++;
+      if (isKw("auto") || isKw("decltype")) return fail("a placeholder type in a new-expression ([expr.new]/2) is not in the reference yet");
+      if (!startsType(pos)) return fail("expected the parenthesized nofun-type-id of a new-expression ([expr.new]/1)");
+      if (nofunTypeIdFollows(pos))
+        return fail("a function type or a parenthesized abstract declarator in a type-id is not in the reference yet");
+      // [dcl.name]/1: a type-id of a function type is no nofun-type-id
+      if (funTypeIdFollows(pos))
+        return fail("the parenthesized type-id of a new-expression shall be a nofun-type-id ([expr.new]/1, [dcl.name]/1), and a function type is none");
+      if (!typeId(c, t) || !expect(")")) return false;
+    } else {
+      if (isKw("auto") || isKw("decltype")) return fail("a placeholder type in a new-expression ([expr.new]/2) is not in the reference yet");
+      if (!startsType(pos)) return fail("expected the new-type-id of a new-expression ([expr.new]/1)");
+      if (!declSpecs(c, t)) return false;
+      ptrOps(c, t);
+      if (isPunct("&&")) return fail("an rvalue reference is not in the reference yet");
+      if (isPunct("[")) return fail("an array new-expression, with a noptr-new-declarator ([expr.new]/1), is not in the reference yet");
+    }
+    u32 init = NONE;
+    bool paren = false;
+    if (isPunct("(")) {
+      pos++;
+      u32 f2, n2;
+      if (!argList(f2, n2)) return false;
+      init = clauses(f2, n2);
+      paren = true;
+    } else if (isPunct("{")) {
+      if (!initClause(init, 1000000)) return false;
+    }
+    r = mk(EKind::NewE, ln);
+    Expr& x = ast.exprs[r];
+    x.boolean = global;
+    x.newPlace = hasPlace;
+    x.argsFrom = from;
+    x.argsN = n;
+    x.tyConst = c;
+    x.ty = t;
+    x.b = init;
+    x.newParen = paren;
+    x.newPoint = point;
+    return true;
+  }
+
   // unary-expression, [expr.unary].
   bool unary(u32& r) {
     Depth d(*this);
     if (!d.ok) return false;
     u32 ln = line();
     static const char* const ops[] = {"++", "--", "*", "&", "+", "-", "!", "~"};
+    // S62: a new-expression ([expr.unary.general]/1, [expr.new]/1), taken only at the keyword `new`, after `::` or not
+    if (isPunct("::") && pos + 1 < ts.n && ts[pos + 1].kind == TokKind::Keyword && ts[pos + 1].text == Str("new")) {
+      pos += 2;
+      return newExpr(r, true, ln);
+    }
+    if (isKw("new")) {
+      pos++;
+      return newExpr(r, false, ln);
+    }
     if (pos < ts.n && ts[pos].kind == TokKind::Punct) {
       for (const char* o : ops)
         if (ts[pos].text == Str(o)) {
@@ -2669,7 +2766,7 @@ struct Parser {
     if (isKw("throw")) return fail("a throw-expression is an assignment-expression, not the operand of this operator ([expr.assign]/1)");
     // [expr.unary.noexcept]
     if (isKw("noexcept")) return fail("the noexcept operator is not in the reference yet");
-    static const char* const later[] = {"new", "delete", "co_await", "co_yield"};
+    static const char* const later[] = {"delete", "co_await", "co_yield"};
     for (const char* k : later)
       if (isKw(k)) return fail("this expression is not in the reference yet");
     return postfix(r);
@@ -2908,6 +3005,21 @@ struct Parser {
     if (isKw("operator") && ts[pos].origin == pp::Origin::Impl && isPunct("==", pos + 1)) {
       name = Str("operator==");
       pos += 2;
+      dc = c;
+      unknown = false;
+      return true;
+    }
+    // S62: the global allocation and deallocation functions, declared only by the implementation's <new> ([new.syn];
+    // component 12): `operator new`, `operator new[]`, `operator delete`, `operator delete[]` ([over.oper.general]/1)
+    if (isKw("operator") && ts[pos].origin == pp::Origin::Impl && (isKw("new", pos + 1) || isKw("delete", pos + 1))) {
+      bool isNew = isKw("new", pos + 1);
+      if (isPunct("[", pos + 2) && isPunct("]", pos + 3)) {
+        name = Str(isNew ? "operator new[]" : "operator delete[]");
+        pos += 4;
+      } else {
+        name = Str(isNew ? "operator new" : "operator delete");
+        pos += 2;
+      }
       dc = c;
       unknown = false;
       return true;
@@ -5863,7 +5975,10 @@ struct Parser {
         f.cLinkage = inC;
         f.member = ClassId{};
         u32 psc;
-        if (!notTypedef(name) || !params(f.paramsFrom, f.paramsN, true, &psc) || !funTail()) return false;
+        if (!notTypedef(name) || !params(f.paramsFrom, f.paramsN, true, &psc)) return false;
+        // S62: `noexcept` of the implementation's <new> (implNoexcept)
+        f.noexcept_ = implNoexcept();
+        if (!funTail()) return false;
         // [basic.scope.pdecl]/1: the function's name is declared after its declarator
         f.prior = priorRef(name);
         f.id = declareId(name);

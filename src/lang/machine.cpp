@@ -63,6 +63,9 @@ struct Loc {
 struct Cell {
   bool init;   // false: an uninitialized (erroneous) value, [basic.indet]/1
   Val v;
+  // S62 (Alloc.indet in Machine.lean): a cell of an object a placement new-expression created that no initialization has
+  // written: an indeterminate value ([expr.new]/10, [basic.indet]/1; MODEL.md 9.1 [I]), whose reading is undefined
+  bool indet = false;
 };
 struct Alloc {
   TypeId ty;
@@ -79,6 +82,12 @@ struct Alloc {
   // S61 (Alloc.ended in Machine.lean): the first of the entries of its subobjects whose lifetime an explicit destructor call
   // or a pseudo-destructor call ended while the allocation lives on, in Machine::endedEntries (NONE for none).
   u32 ended = 0xffffffffu;
+  // S62 (Alloc.vacant): the first of the entries, in Machine::endedEntries, of the places among `ended` where a placement
+  // new-expression's initialization ended by an exception, which no object occupies (NONE for none).
+  u32 vacant = 0xffffffffu;
+  // S62 (Alloc.constNew): the complete object is a const object a placement new-expression created, of dynamic storage
+  // duration ([expr.new]/10), not one of static or automatic storage duration ([basic.life]/12).
+  bool constNew = false;
 };
 // A subobject's construction state, by its canonical path (in Machine::statePaths), and the next
 // entry of its allocation.
@@ -825,6 +834,29 @@ struct Machine {
       else link = &e.next;
     }
   }
+  // S62: the entries of Alloc::vacant strictly inside the object at the first `n` steps of `l`'s path go, as Alloc::ended's;
+  // with `at`, also the one at it.
+  void clearVacantBelow(const Loc& l, u32 n, bool at = false) {
+    u32* link = &allocs[l.alloc].vacant;
+    while (*link != NONE) {
+      StateEntry& e = endedEntries[*link];
+      bool below = at ? e.pathN >= n : e.pathN > n;
+      for (u32 j = 0; j < n && below; j++) below = statePaths[e.pathFrom + j] == l.path[j];
+      if (below) *link = e.next;
+      else link = &e.next;
+    }
+  }
+  // S62: an entry of Alloc::vacant at or above `l`'s path (`exact`: at it).
+  bool vacantAt(const Loc& l, bool exact) const {
+    for (u32 i = allocs[l.alloc].vacant; i != NONE; i = endedEntries[i].next) {
+      const StateEntry& e = endedEntries[i];
+      if (e.pathN > l.pathN || (exact && e.pathN != l.pathN)) continue;
+      bool same = true;
+      for (u32 j = 0; j < e.pathN && same; j++) same = statePaths[e.pathFrom + j] == l.path[j];
+      if (same) return true;
+    }
+    return false;
+  }
   // S61 (endedAlong): an entry of Alloc::ended at or above `l`'s path.
   bool endedAlong(const Loc& l) const {
     for (u32 i = allocs[l.alloc].ended; i != NONE; i = endedEntries[i].next) {
@@ -839,7 +871,12 @@ struct Machine {
   // S61: [basic.life]/8 for an access to an object whose lifetime an explicit destructor call or a pseudo-destructor call
   // ended, or to a subobject of one (checkEnded).
   bool checkEnded(const Loc& l) {
-    if (endedAlong(l)) return ub("[basic.life]/8", "access to an object after an explicit destructor call or a pseudo-destructor call ended its lifetime");
+    if (endedAlong(l)) {
+      // S62: a place a placement new-expression left without an object (Alloc::vacant)
+      if (vacantAt(l, false))
+        return ub("[basic.life]/8", "access to an object whose storage a placement new-expression reused, its initialization having ended by an exception");
+      return ub("[basic.life]/8", "access to an object after an explicit destructor call or a pseudo-destructor call ended its lifetime");
+    }
     return true;
   }
   // S61 (endedWithin): the first entry of Alloc::ended at or below (`strict`: below) `l`'s path whose object is of class
@@ -867,6 +904,13 @@ struct Machine {
     if (allocs[l.alloc].ended == NONE) return true;
     Loc q;
     if (!endedWithin(l, strict, q)) return true;
+    // S62: a place a placement new-expression left without an object (Alloc::vacant): [basic.life]/11; for a trivial
+    // destructor [class.dtor]/18 read as for an explicit destructor call's (MODEL.md 9.1 [I])
+    if (vacantAt(q, true)) {
+      if (needsDtor(typeAt(allocs[l.alloc].ty, q.path, q.pathN)))
+        return ub("[basic.life]/11", "an object of a class with a non-trivial destructor is destroyed where no object of its type occupies the storage, a placement new-expression's initialization there having ended by an exception");
+      return ub("[class.dtor]/18", "an object is destroyed where no object of its type occupies the storage, a placement new-expression's initialization there having ended by an exception, its trivial destructor invoked (MODEL.md 9.1 [I])");
+    }
     if (needsDtor(typeAt(allocs[l.alloc].ty, q.path, q.pathN)))
       return ub("[class.dtor]/18, [basic.life]/11", "an object of a class with a non-trivial destructor whose lifetime an explicit destructor call ended is destroyed again");
     return ub("[class.dtor]/18", "an object whose lifetime an explicit destructor call ended is destroyed again, its trivial destructor invoked (MODEL.md 9.1 [I])");
@@ -896,6 +940,122 @@ struct Machine {
     for (u32 j = 0; j < l.pathN; j++) statePaths.push(l.path[j]);
     endedEntries.push(e);
     allocs[l.alloc].ended = endedEntries.n - 1;
+  }
+  // S62: the entries of the list from `head` in `pool` at or below `l`'s path go (reuseAt).
+  void dropAtOrBelow(u32* head, Vec<StateEntry>& pool, const Loc& l) {
+    while (*head != NONE) {
+      StateEntry& e = pool[*head];
+      bool below = e.pathN >= l.pathN;
+      for (u32 j = 0; j < l.pathN && below; j++) below = statePaths[e.pathFrom + j] == l.path[j];
+      if (below) *head = e.next;
+      else head = &e.next;
+    }
+  }
+  // S62 (placeTarget in Machine.lean): the object a placement new-expression's placement argument `p` points to, of the
+  // allocated type `ty` (ignoring cv), that the new object can replace in the subset: a complete object, or a subobject
+  // that is not potentially-overlapping whose containing object is within its lifetime ([intro.object]/2, [basic.life]/9,
+  // /10), not under construction or destruction; in the constant mode each other case is [expr.const.core]/2's bullet
+  // (NotConst::PlacementNew), at run time a stop naming it, but a const complete object with static or automatic storage
+  // duration, or a subobject of one, which is undefined ([basic.life]/12).
+  bool placeTarget(const Ptr& p, TypeId ty, Loc& out) {
+    auto nope = [&](const char* what) {
+      if (cq) return notConst(NotConst::PlacementNew);
+      char m[300];
+      snprintf(m, sizeof m, "a placement new-expression whose placement argument %s is not in the reference yet", what);
+      return stop("not in the reference yet", m);
+    };
+    Loc l;
+    l.alloc = p.alloc;
+    l.pathN = p.pathN;
+    for (u32 i = 0; i < p.pathN; i++) l.path[i] = p.path[i];
+    if (p.kind == PK::Elem) {
+      if (p.idx >= p.bound) return nope("points past the end of an object");
+      if (l.pathN >= kMaxPath) return stop("limit", "objects nested too deeply");
+      l.path[l.pathN++] = p.idx;
+    } else if (p.kind == PK::Whole) {
+      if (p.past) return nope("points past the end of an object");
+    } else {
+      return internal("a null placement argument");
+    }
+    if (l.alloc >= allocs.n) return internal("bad allocation");
+    // [basic.compound]/6: storage whose duration has ended
+    if (!allocs[l.alloc].live) return nope("points to storage whose duration has ended");
+    // [expr.const.core]/2: storage whose duration did not begin within the evaluation
+    if (cq && (outsideOf(l.alloc) || isUnspec(l.alloc))) return notConst(NotConst::PlacementNew);
+    if (L.anyVirtual) {
+      u32 cp[kMaxPath], cn;
+      if (!L.canon(types, allocs[l.alloc].ty, l.path, l.pathN, cp, cn, kMaxPath)) return stop("limit", "objects nested too deeply");
+      for (u32 i = 0; i < cn; i++) l.path[i] = cp[i];
+      l.pathN = cn;
+    }
+    const Alloc& a = allocs[l.alloc];
+    // [basic.life]/12: within the storage a const complete object with static, thread or automatic storage duration occupies
+    if (a.isConst && !a.constNew) {
+      if (cq) return notConst(NotConst::PlacementNew);
+      return ub("[basic.life]/12", "an object created within the storage that a const complete object with static or automatic storage duration occupies");
+    }
+    // [basic.life]/9: a const complete object a placement new-expression created is not transparently replaceable
+    if (a.isConst) return nope("points into a const object that a placement new-expression created");
+    // [intro.object]/2: a base class subobject is potentially-overlapping ([intro.object]/8)
+    if (l.pathN > 0 && baseStep(l, l.pathN - 1)) return nope("points to a base class subobject, a potentially-overlapping subobject");
+    if (typeAt(a.ty, l.path, l.pathN) != ty) return nope("points to an object of another type than the allocated type");
+    if (l.pathN > 0) {
+      // [intro.object]/2: "the lifetime of e's containing object has begun and not ended"
+      Loc pre = l;
+      pre.pathN--;
+      bool within = !endedAlong(pre);
+      for (u32 j = 0; within && j + 1 < l.pathN; j++) {
+        if (!unionAt(l, j)) continue;
+        const Cell& c = cells[a.cellFrom + cellIndex(a.ty, l.path, j)];
+        within = c.init && c.v.i == l.path[j];
+      }
+      CState st;
+      if (within && stateOf(pre, st)) within = st == CState::Constructed;
+      if (!within) return nope("points to a subobject of an object outside its lifetime");
+    }
+    CState st;
+    if (stateOf(l, st) && (st == CState::Started || st == CState::BasesConstructed || st == CState::StartedDestructing || st == CState::DestructingBases))
+      return nope("points to an object under construction or destruction");
+    out = l;
+    return true;
+  }
+  // S62 (reuseAt): [basic.life]/2: the storage of the object at `l`, of type `ty`, is reused by the object a placement
+  // new-expression creates there: the lifetime of the object there ends (its destructor not run, /6), a member of a union
+  // becomes its active member (setActive), the cells have indeterminate values until the initialization writes them, and the
+  // construction states, ends of lifetimes and vacant places at or below it are gone.
+  void reuseAt(const Loc& l, TypeId ty) {
+    if (l.pathN > 0 && unionAt(l, l.pathN - 1)) setActive(l, l.pathN - 1, l.path[l.pathN - 1]);
+    Alloc& a = allocs[l.alloc];
+    u32 i = cellIndex(a.ty, l.path, l.pathN);
+    u32 n = L.cellCount(types, ty);
+    for (u32 j = 0; j < n; j++) cells[a.cellFrom + i + j] = Cell{false, Val(), true};
+    dropAtOrBelow(&allocs[l.alloc].states, stateEntries, l);
+    dropAtOrBelow(&allocs[l.alloc].ended, endedEntries, l);
+    dropAtOrBelow(&allocs[l.alloc].vacant, endedEntries, l);
+    if (l.pathN == 0) {
+      allocs[l.alloc].isConst = false;
+      allocs[l.alloc].constNew = false;
+    }
+    for (u32 j = 0; j < n; j++) writes.push(key(l.alloc, i + j));
+  }
+  // S62 (vacate): [expr.new]/27: the initialization of the object a placement new-expression created at `l` ended by an
+  // exception: the storage holds no object; a member of a union leaves it without an active member (endLifetime), any other
+  // place gets its entries in Alloc::ended and Alloc::vacant.
+  void vacate(const Loc& l) {
+    endLifetime(l);
+    bool ended = false;
+    for (u32 i = allocs[l.alloc].ended; i != NONE && !ended; i = endedEntries[i].next) {
+      const StateEntry& e = endedEntries[i];
+      if (e.pathN != l.pathN) continue;
+      bool same = true;
+      for (u32 j = 0; j < l.pathN && same; j++) same = statePaths[e.pathFrom + j] == l.path[j];
+      ended = same;
+    }
+    if (!ended || vacantAt(l, true)) return;
+    StateEntry e{allocs[l.alloc].vacant, statePaths.n, l.pathN, CState::Destructed};
+    for (u32 j = 0; j < l.pathN; j++) statePaths.push(l.path[j]);
+    endedEntries.push(e);
+    allocs[l.alloc].vacant = endedEntries.n - 1;
   }
   bool anyUnderway(u32 alloc) const {
     for (u32 i = allocs[alloc].states; i != NONE; i = stateEntries[i].next)
@@ -1220,6 +1380,13 @@ struct Machine {
       bool good = true;
       Vec<u8> variant;
       L.cellVariant(types, ty, variant);
+      // S62: a copy of indeterminate values (Alloc.indet), which the cells do not tell from erroneous ones
+      for (u32 k = 0; k < tys.n; k++)
+        if (cells[allocs[l.alloc].cellFrom + idx + k].indet) {
+          free(variant.p);
+          free(tys.p);
+          return stop("not in the reference yet", "a copy of an object of class type with indeterminate values is not in the reference yet");
+        }
       for (u32 k = 0; k < tys.n && good; k++) {
         reads.push(key(l.alloc, idx + k));
         Cell c = cells[allocs[l.alloc].cellFrom + idx + k];
@@ -1236,6 +1403,10 @@ struct Machine {
     }
     reads.push(key(l.alloc, idx));
     const Cell& c = cells[a.cellFrom + idx];
+    // S62: an indeterminate value of an object a placement new-expression created (Alloc.indet), also where a
+    // zero-initialization before its initialization wrote the cell
+    if (c.indet)
+      return ub("[basic.indet]/2", "read of an indeterminate value: an object a placement new-expression created ([expr.new]/10, [basic.indet]/1; MODEL.md 9.1 [I]) whose initialization wrote no value, or read before its initialization ([basic.life]/2)");
     if (!c.init) {
       // a reference variable named in its own initializer, before its lifetime begins ([basic.life]/3, /5; before
       // S43 found by the declaration of the temporary it binds running first, MODEL.md 9.1)
@@ -1260,6 +1431,8 @@ struct Machine {
       v = c.v;
       return true;
     }
+    // S62: an indeterminate value (Alloc.indet), which the cells do not tell from an erroneous one
+    if (c.indet) return stop("not in the reference yet", "an indeterminate value of unsigned char type as the right operand of an assignment is not in the reference yet");
     v = Val();
     v.kind = VK::Obj;
     v.objFrom = objCells.n;
@@ -1370,6 +1543,7 @@ struct Machine {
     // of lifetimes explicit calls gave them (S61)
     clearStatesBelow(l, n);
     clearEndedBelow(l, n);
+    clearVacantBelow(l, n);
     writes.push(key(l.alloc, ti));
   }
 
@@ -1382,6 +1556,7 @@ struct Machine {
     for (u32 j = 0; j < count; j++) cells[a.cellFrom + ti + j] = Cell{false, Val()};
     clearStatesBelow(l, n);
     clearEndedBelow(l, n);
+    clearVacantBelow(l, n);
     writes.push(key(l.alloc, ti));
   }
 
@@ -3252,6 +3427,64 @@ struct Machine {
         out = Val();
         return true;
       }
+      // S62: a placement new-expression whose allocation function is operator new(std::size_t, void*) ([expr.new]/19;
+      // Machine.lean's `.placementNew`): the placement argument, then the allocation function's invocation, performed by
+      // the machine itself ([new.delete.placement]/1 to /3), then the reuse of the storage and the initialization (/25)
+      case TK::PlacementNew: {
+        Ptr pv;
+        if (!evalPtr(x.a, old, rhs, pv)) return false;
+        // [expr.new]/22
+        if (pv.kind == PK::Null)
+          return ub("[expr.new]/22", "the non-allocating form operator new(std::size_t, void*) returns the null pointer value it is given");
+        TypeId ty = static_cast<TypeId>(x.value);
+        Loc l;
+        if (!placeTarget(pv, ty, l)) return false;
+        if (x.flag && l.pathN != 0)
+          return stop("not in the reference yet", "a placement new-expression creating a const object in the storage of a subobject is not in the reference yet");
+        // [basic.life]/2: the storage is reused before the new-initializer is evaluated
+        reuseAt(l, ty);
+        u32 rn = reads.n, wn = writes.n;
+        u32 i0 = cellIndex(allocs[l.alloc].ty, l.path, l.pathN);
+        u32 cn = L.cellCount(types, ty);
+        bool good = initKnown([&] {
+          // zero-initialization first keeps the cells' marks of indeterminate values until the initialization writes them
+          if (x.value2 & 1) {
+            Vec<Cell> zc;
+            zeroCells(ty, zc);
+            for (u32 k = 0; k < zc.n && k < cn; k++) {
+              Cell c = zc[k];
+              c.indet = true;
+              cells[allocs[l.alloc].cellFrom + i0 + k] = c;
+            }
+            free(zc.p);
+          }
+          for (u32 i = 0; i < x.argsN;) {
+            u32 len = itemLen(x.argsFrom, x.argsN, i);
+            if (!initItems(l, x.argsFrom + i, len, false, false)) return false;
+            reads.n = rn;
+            writes.n = wn;
+            i += len;
+          }
+          return true;
+        });
+        if (!good) {
+          // /27: the deallocation function called (no action), the storage without an object
+          if (unwinds(callDepth)) vacate(l);
+          return false;
+        }
+        if (x.value2 & 1)
+          for (u32 k = 0; k < cn; k++) cells[allocs[l.alloc].cellFrom + i0 + k].indet = false;
+        reads.n = rn;
+        writes.n = wn;
+        for (u32 k = 0; k < cn; k++) writes.push(key(l.alloc, i0 + k));
+        // [expr.new]/1's note: a const complete object, from the end of its initialization ([dcl.type.cv]/4)
+        if (x.flag && l.pathN == 0) {
+          allocs[l.alloc].isConst = true;
+          allocs[l.alloc].constNew = true;
+        }
+        out = ptrVal(addrOf(l));
+        return true;
+      }
       // S61: a pseudo-destructor call ([expr.call]/4): it destroys the scalar object the object expression denotes; a
       // prvalue's is evaluated with no effect ([expr.prim.id.dtor]/3)
       case TK::PseudoDtor: {
@@ -4576,7 +4809,19 @@ struct Machine {
       allocs[b].ended = endedEntries.n - 1;
     }
     free(xs.p);
+    // S62: and the places a placement new-expression left without an object
+    Vec<u32> vs;
+    for (u32 i = al.vacant; i != NONE; i = rt.endedEntries[i].next) vs.push(i);
+    for (u32 k = vs.n; k > 0; k--) {
+      const StateEntry& e = rt.endedEntries[vs[k - 1]];
+      StateEntry n{allocs[b].vacant, statePaths.n, e.pathN, e.st};
+      for (u32 j = 0; j < e.pathN; j++) statePaths.push(rt.statePaths[e.pathFrom + j]);
+      endedEntries.push(n);
+      allocs[b].vacant = endedEntries.n - 1;
+    }
+    free(vs.p);
     allocs[b].isConst = al.isConst;
+    allocs[b].constNew = al.constNew;
     return true;
   }
   // constEvalDestroyCells in Machine.lean (S58): [expr.const.defns]/3's hypothetical destruction of the object `o`, the

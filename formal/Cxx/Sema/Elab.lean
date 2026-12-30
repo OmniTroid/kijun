@@ -398,6 +398,14 @@ inductive TExpr where
   and the object expression (a prvalue is evaluated and destroys nothing, [expr.prim.id.dtor]/3's `0 .T::~T()`). A prvalue
   of type `void`. -/
   | pseudoDtor : Ty → Bool → TExpr → TExpr
+  /-- S62: a placement new-expression whose selected allocation function is the non-allocating form `operator new(std::size_t,
+  void*)` ([expr.new]/19, /20, [new.delete.placement]/2): the allocated type with its top-level const ([expr.new]/1's note: the
+  object created has a cv-qualified type), the placement argument converted to `void*`, whether the object is zero-initialized
+  first, its initializations by the paths of its subobjects, with their construction states as a declaration's (`declSteps`;
+  /24: default-initialization, or direct-initialization by the new-initializer), the allocation function, and the deallocation
+  function /30 selects for it (`operator delete(void*, void*)`), which /27 calls when the initialization ends by an exception. A
+  prvalue of type pointer to the allocated type (/11). -/
+  | placementNew : Ty → Bool → TExpr → Bool → List (List Nat × TExpr) → Lookup.FunId → Option Lookup.FunId → TExpr
 
 mutual
 inductive TStmt where
@@ -795,6 +803,14 @@ inductive NotConstant where
   machine's constant mode, an explicit destructor call or a pseudo-destructor call for an object of an allocation it made
   for an object whose lifetime did not begin within the evaluation (S61). -/
   | destruction
+  /-- [expr.const.core]/2: "a new-expression, unless ... the selected allocation function is a non-allocating form with an
+  allocated type T, where the placement argument to the new-expression points to an object that is transparently replaceable
+  by the object created by the new-expression ..., and the placement argument points to storage whose duration began within
+  the evaluation of E": in the machine's constant mode, a placement new-expression whose placement argument points into an
+  object whose lifetime did not begin within the evaluation, or to no object transparently replaceable by the new one
+  ([basic.life]/9: another type, a base class subobject, a const complete object, a subobject of an object outside its
+  lifetime, past the end of an object; S62). -/
+  | placementNew
   /-- [expr.dynamic.cast]/10: a failed cast to a reference type throws an exception of a type that would match a handler
   of type `std::bad_cast`: "a construction of an exception object, unless the exception object ... [is] destroyed
   within the evaluation of E" ([expr.const.core]/2), there being no handler within a constant evaluation of the
@@ -939,6 +955,7 @@ def _root_.Cxx.TExpr.kids : TExpr → List TExpr
   | .mcall _ _ o args _ _ _ => o :: args
   | .build _ inits => inits.map (·.2)
   | .inherit _ _ args _ _ full sub => args ++ full.map (·.2) ++ sub.map (·.2)
+  | .placementNew _ _ p _ inits _ _ => p :: inits.map (·.2)
   | _ => []
 
 /-- Every function a typed expression names in a call, a virtual call's included, a constructor's or an
@@ -5154,6 +5171,7 @@ def NotConstant.message : NotConstant → String
   | .dynUnknownVia => "a dynamic_cast or typeid it evaluates depends on the dynamic type of an object that is not usable in constant expressions, which the subset reads as constexpr-unknown ([expr.const.core]/2, /9; MODEL.md 9.2 [I])"
   | .virtualUnknown => "it invokes a virtual function for an object whose dynamic type is constexpr-unknown, an object that is not usable in constant expressions ([expr.const.core]/2, /9)"
   | .destruction => "it invokes a destructor, or calls a pseudo-destructor, for an object whose lifetime did not begin within its evaluation ([expr.const.core]/2)"
+  | .placementNew => "it evaluates a placement new-expression whose placement argument does not point to an object transparently replaceable by the object the new-expression creates ([basic.life]/9) in storage whose duration began within its evaluation ([expr.const.core]/2)"
   | .badCast => "a dynamic_cast to a reference type it evaluates fails and throws an exception of a type that would match a handler of type std::bad_cast, constructing an exception object its evaluation does not destroy ([expr.const.core]/2, [expr.dynamic.cast]/10)"
   | .badCastUnreachable => "a dynamic_cast to a reference type it evaluates fails and would throw an exception of type std::bad_cast, where no definition of the exception type is reachable ([expr.const.core]/2, [expr.dynamic.cast]/10)"
   | .badTypeid => "a typeid it evaluates applies to the null pointer value as the operand of '*' and throws an exception of a type that would match a handler of type std::bad_typeid, constructing an exception object its evaluation does not destroy ([expr.const.core]/2, [expr.typeid]/3)"
@@ -5252,6 +5270,9 @@ def whyNot (t : Target) (L : Layouts) (consts : Consts) (notUsable : VarId → B
     -- lifetime did not begin within the evaluation, the invocation of the destructor, the plan of destruction and the
     -- lifetimes they end are the machine's constant mode's (`NotConstant.destruction`, `constDtor`)
     | .dtorCall .. | .pseudoDtor .. => .constexprCall
+    -- S62: a placement new-expression: [expr.const.core]/2's new-expression bullet, which needs the objects and storage
+    -- durations only the machine's constant mode knows (`NotConstant.placementNew`)
+    | .placementNew .. => .constexprCall
     | .throwE .. | .rethrow => .exception
     | .assign .. | .compound .. | .postIncr .. => .modification
     | .load _ lv =>
@@ -5817,6 +5838,36 @@ def Env.dtorCallOf (env : Env) (obj : R) (q : Option Ty) (n : String) (found : O
     if ctx != t then
       return ← err env s!"'~{n}' does not name the pseudo-destructor of the object expression's type ([expr.ref]/4)"
     pure (void (.pseudoDtor t (obj.cat != .prvalue) obj.e))
+
+/-- S62: the parameter-type-list of the non-allocating form `operator new(std::size_t, void*)` ([new.delete.placement]),
+`std::size_t` the target's `unsigned long` (the implementation's <new>, DESIGN.md component 12). -/
+def placementParams : List Ty := [.basic .ulong, .ptr false (.basic .void)]
+
+/-- S62: the functions a search for `n` in the global scope finds at point `p` ([expr.new]/13, /28: a single search,
+[basic.lookup.general]/3; the search in the scope of a class first finds nothing in the subset, no class of which can
+declare an allocation or deallocation function, MODEL.md 14), by their signatures. -/
+def Env.globalFns (env : Env) (p : Nat) (n : String) : List FunSig :=
+  callCandidates env.funs ((Lookup.classifyAt env.log p [] (.fnsIn ⟨0⟩) n).decls.map (·.val))
+
+/-- S62: a parameter type of a global allocation or deallocation function, as [new.syn] writes it. -/
+def allocParamName : Ty → String
+  | .basic .ulong => "std::size_t"
+  | .ptr false (.basic .void) => "void*"
+  | .enumT _ => "std::align_val_t"
+  | .ref true (.classT _) => "const std::nothrow_t&"
+  | _ => "?"
+
+/-- S62: [expr.new]/1: the allocated type is a complete object type, not an abstract class type (nor an array of one); the
+message where it is none, if any. -/
+def Env.allocatedTypeError (env : Env) (ty : Ty) : Option String :=
+  match ty with
+  | .basic .void => some "the allocated type of a new-expression shall be a complete object type, and void is none ([expr.new]/1, [basic.types.general]/5)"
+  | .ref .. => some "the allocated type of a new-expression shall be a complete object type: references are not objects, and cannot be created by new-expressions ([expr.new]/1 and its note)"
+  | .func .. => some "the allocated type of a new-expression shall be a complete object type, and a function type is none ([expr.new]/1)"
+  | _ =>
+    if !env.complete ty then some "the allocated type of a new-expression shall be a complete object type, and it is incomplete ([expr.new]/1)"
+    else if env.abstract ty then some "the allocated type of a new-expression shall not be an abstract class type ([expr.new]/1, [class.abstract]/3)"
+    else none
 
 /-- Class member access to a data member ([expr.ref]): the object `obj`, of class `cls`, and the
 member `n` looked up in class `desig`, which is `cls` or, named by a nested-name-specifier, a base
@@ -6629,6 +6680,66 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
       env.dtorCallOf obj q n found mq
     | .dtorName _ _ _ n _ _ =>
       err env s!"the destructor name or pseudo-destructor '~{n}' is not the postfix-expression of a function call ([expr.prim.id.dtor]/2, [expr.ref]/4, /8.3)"
+    -- S62: a new-expression ([expr.new])
+    | .newE _ place c ty init paren point => do
+      checkTy env ty
+      -- [expr.new]/1: the allocated type
+      if let some m := env.allocatedTypeError ty then return ← err env m
+      -- /20: the argument list of the allocation function's call: the amount of space requested, of type std::size_t (/17:
+      -- for an object that is not an array, its size), then the initializer-clauses of the new-placement
+      let args := place.getD []
+      if args.any (fun a => match a with | .braced _ => true | _ => false) then
+        return ← err env "a braced-init-list in the new-placement of a new-expression is not in the reference yet"
+      let rs ← args.mapM (elabExpr fuel env)
+      let size : R := prInt .ulong (.intLit .ulong (env.sizeOfTy ty))
+      let as := size :: rs
+      -- /13: the allocation function's name searched for in the global scope (the search in the class's scope finds
+      -- nothing: no class of the subset declares one, MODEL.md 14); with none declared there, only the implicit declarations
+      -- of [basic.stc.dynamic.general]/2, `operator new(std::size_t)` and `operator new(std::size_t, std::align_val_t)`,
+      -- which the implementation's <new> redeclares: no placement argument converts to std::align_val_t (a scoped
+      -- enumeration, [conv.integral]/1) when nothing declares it before the point
+      let cands := env.globalFns point "operator new"
+      if cands.isEmpty then
+        if rs.isEmpty then
+          return ← err env "a new-expression that is not a placement new-expression, whose allocation function is operator new(std::size_t) ([basic.stc.dynamic.general]/2), creating an object with dynamic storage duration, is not in the reference yet"
+        else return ← err env "no allocation function is viable for the placement new-expression ([expr.new]/20, [over.match.viable]): the global allocation functions implicitly declared in every translation unit, operator new(std::size_t) and operator new(std::size_t, std::align_val_t) ([basic.stc.dynamic.general]/2), take no such placement arguments, and no other is declared before it (the non-allocating form operator new(std::size_t, void*) is declared by <new>, [new.syn])"
+      -- [over.match.viable]/2, /4: as many parameters as arguments (no allocation function of <new> has a default argument),
+      -- an implicit conversion sequence for each argument
+      let m := as.length
+      let tried ← cands.mapM fun sig => do
+        if sig.params.length != m then pure (sig, none)
+        else do
+          let icss ← (sig.params.zip as).mapM fun (pt, r) => match pt with
+            | .ref c t => icsRef env c t r
+            | _ => icsValue env pt r
+          pure (sig, icss.mapM id)
+      let viable := tried.filterMap fun (sig, o) => o.map (sig, ·)
+      let icsOf (i : Nat) : List Overload.Ics := ((viable[i]?).map (·.2)).getD []
+      -- [over.match.best.general]/2, /3. /20's second resolution, with an argument of type std::align_val_t after the
+      -- first, never finds one where the first found none among <new>'s functions: those whose second parameter is
+      -- std::align_val_t take after it what another takes after its first
+      let some sig := (Overload.best (fun i j => Overload.betterFunction (icsOf i) (icsOf j)) (List.range viable.length)).bind
+          fun i => (viable[i]?).map (·.1)
+        | if viable.isEmpty then err env "no allocation function is viable for the arguments of the new-expression ([expr.new]/20, [over.match.viable])"
+          else err env "the call of the allocation function of the new-expression is ambiguous ([expr.new]/20, [over.match.best.general]/3)"
+      if sig.params != placementParams then
+        let ps := ", ".intercalate (sig.params.map allocParamName)
+        return ← err env s!"a new-expression whose selected allocation function is operator new({ps}), an allocating form ([new.delete.single]) creating an object with dynamic storage duration, is not in the reference yet"
+      -- the placement argument, copy-initialized to the parameter of type void* ([expr.call]/7)
+      let pe ← (match args with
+        | [a] => elabArg fuel env (.ptr false (.basic .void)) a
+        | _ => err env "internal: the placement argument" : Except Err TExpr)
+      -- /24: the initialization of the object created
+      let (zero, inits) ← newInits fuel env ty c init paren
+      -- /28 to /30: the deallocation function for a placement allocation function, searched for as the allocation function
+      -- is: the one candidate whose parameter-type-list after its first parameter is the allocation function's, operator
+      -- delete(void*, void*) of <new> ([new.delete.placement]/8), which is not deleted, accessible and no usual
+      -- deallocation function ([basic.stc.dynamic.deallocation]/5)
+      let dealloc := match (env.globalFns point "operator delete").filter (·.params.drop 1 == sig.params.drop 1) with
+        | [d] => some d.fn
+        | _ => none
+      -- /11: a prvalue of type pointer to the allocated type
+      pure { e := .placementNew ty c pe zero (declSteps inits) sig.fn dealloc, ty := .ptr c ty, cat := .prvalue }
     | .call f args => do
       -- [expr.prim.id.general]/2: a member function named without an object expression, where
       -- the current class is the designating class or derived from it, is called for (*this);
@@ -7526,6 +7637,67 @@ def listValue (fuel : Nat) (env : Env) (ty : Ty) (cs : List Init) (direct : Bool
       | [] => pure (zeroValue env ty)
       | [(_, v)] => pure v
       | _ => err env "internal: a scalar initializer"
+
+/-- S62: the initialization of the object of type `ty` (with top-level const `c`) a new-expression creates ([expr.new]/24): by
+the rules of [dcl.init] a declaration of that type with that initializer follows (`initFor`, `parenInit`, a default-initialization's
+default member initializers, `elabVar`), as writes to its subobjects, and whether it is zero-initialized first: omitted, a
+default-initialization ([dcl.init.general]/7: of a const object, a const-default-constructible type); otherwise a
+direct-initialization by the new-initializer, `()` a value-initialization (/16.4), a parenthesized expression-list /16.6, a
+braced-init-list a direct-list-initialization ([dcl.init.list]/1). The temporaries of the new-initializer are the
+full-expression's: a reference member bound to one does not extend it ([class.temporary]/6: "persists until the completion of
+the full-expression containing the new-initializer"). -/
+def newInits (fuel : Nat) (env : Env) (ty : Ty) (c : Bool) (init : Option Init) (paren : Bool) : Except Err (Bool × Inits) :=
+  match fuel with
+  | 0 => err env "initializer too deeply nested"
+  | fuel + 1 =>
+    let isArray := match ty with | .array .. => true | _ => false
+    let wholeOrZeroed (inits : Inits) : Except Err (Bool × Inits) :=
+      match wholeInit [] inits with
+      | some _ => pure (false, inits)
+      | none => pure (true, inits)
+    match init with
+    | none =>
+      -- [dcl.init.general]/7: default-initialization calls the default constructor ([class.default.ctor]/2: not deleted)
+      if env.defaultDeleted ty then err env "the default constructor of the allocated type of the new-expression is deleted ([dcl.init.general]/7, [class.default.ctor]/2)"
+      else if c && !env.constDefault ty then
+        err env "a new-expression default-initializes a const object whose type is not const-default-constructible ([dcl.init.general]/7)"
+      else do pure (false, ← dmiInits env 1000 ty [])
+    | some (.list []) =>
+      if paren then do
+        -- [dcl.init.general]/16.4: `()`, value-initialization (as `T()`, [expr.type.conv]/2)
+        let r ← elabExpr fuel env (.valueInit c ty)
+        pure (false, [([], r.e)])
+      else do wholeOrZeroed (← initBraced fuel env ty [] [] true)
+    | some (.list args) =>
+      if paren then
+        match ty with
+        | .classT id =>
+          match env.cls? id with
+          | none => err env "the class is incomplete here"
+          | some ci => do
+            let same ← (match args with
+              | [.expr e] => do
+                let r ← elabExpr fuel env e
+                if (rvalue r).ty == ty then pure (some (← copyFrom env id r true))
+                else if (env.baseSteps (rvalue r).ty ty).isSome then pure (some (← convertDirect env ty r))
+                else pure none
+              | _ => pure none : Except Err (Option TExpr))
+            match same with
+            | some v => pure (false, [([], v)])
+            | none =>
+              -- /16.6.2.2: a parenthesized aggregate initialization
+              if ci.aggregate then err env "a parenthesized aggregate initialization is not in the reference yet"
+              else do pure (false, ← classArgs fuel env ci args .direct [])
+        | .array .. => err env "a parenthesized aggregate initialization is not in the reference yet"
+        | _ => match args with
+          | [.expr e] => do pure (false, [([], ← convertDirect env ty (← elabExpr fuel env e))])
+          | _ => err env "a scalar is initialized from one expression"
+      else match args, isArray with
+        | [.expr e], false =>
+          if isScalarTy ty then do pure (true, ← initScalar fuel env ty [] e true)
+          else do wholeOrZeroed (← initBraced fuel env ty [] [.expr e] true)
+        | cs, _ => do wholeOrZeroed (← initBraced fuel env ty [] cs true)
+    | some _ => err env "internal: a new-initializer"
 end
 
 /-- The number of elements the clauses initialize in an array of `et`, which depends on the
@@ -10822,7 +10994,11 @@ def elabDecl1 (env : Env) (prog : Program) : TopDecl → Except Err (Env × Prog
           else if !others.isEmpty && f.name == "main" && f.ns.isNone then
             err env "overloading 'main' is not in the reference yet"
           else
-            pure { env with funs := (f.name, { ret := f.ret, retConst := f.retConst, params := ps, defined := f.body.isSome || modelled,
+            -- [except.spec]/2: `noexcept` (only the implementation's <new> has it on a function that is not a member, S62)
+            -- makes the exception specification non-throwing
+            let nx := if f.noexcept then fid :: env.nothrowFns else env.nothrowFns
+            pure { env with nothrowFns := nx,
+                            funs := (f.name, { ret := f.ret, retConst := f.retConst, params := ps, defined := f.body.isSome || modelled,
                                                fn := fid, defaults := ds, cLinkage := f.cLinkage, ids := f.id.toList,
                                                internal := f.static || env.internalNs 1000 f.ns,
                                                cSpec := inCSpec && (f.static || env.internalNs 1000 f.ns),
@@ -11072,6 +11248,10 @@ def _root_.Cxx.TExpr.numberExt (own : Bool) : Nat → Nat → TExpr → Nat × T
     | .constObj a => one .constObj a
     | .member c k a => one (.member c k) a
     | .build t inits => let (n, inits) := numberInits go n inits; (n, .build t inits)
+    | .placementNew t c p z inits f d =>
+      let (n, p) := go n p
+      let (n, inits) := numberInits go n inits
+      (n, .placementNew t c p z inits f d)
     | .fromVoid t a => one (.fromVoid t) a
     | .memAccess c x y => two (.memAccess c) x y
     | .inThis p a => one (.inThis p) a

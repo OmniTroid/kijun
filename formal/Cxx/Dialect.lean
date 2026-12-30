@@ -1079,6 +1079,36 @@ def catalogue : List Entry := [
     behavior := "Clang 21 and GCC 16 reject the static_assert-declaration (Clang: \"destroying object 'i' whose lifetime has already ended\"; GCC: \"destroying 'i' outside its lifetime\"), treating the exit's destruction of the scalar as undefined."
     switch := none
     clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "constexpr-placement-new-const-object", kind := .extension, rules := ["[expr.const.core]/2", "[basic.life]/9", "[basic.life]/12"]
+    standard := "A const complete object is not transparently replaceable ([basic.life]/9), and creating an object within the storage of a const complete object with automatic storage duration is undefined (/12), so `constexpr int f() { const int c = 1; new (const_cast<int*>(&c)) int(4); return 1; }` is not a core constant expression ([expr.const.core]/2's new-expression bullet) and its static_assert-declaration is ill-formed (S62)."
+    behavior := "GCC 16 accepts the static_assert-declaration; Clang 21 rejects it (\"modification of object of const-qualified type 'const int' is not allowed in a constant expression\")."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "constexpr-placement-new-const-member", kind := .missing, rules := ["[expr.const.core]/2", "[basic.life]/9", "[dcl.type.cv]/4"]
+    standard := "A const member of a complete object that is not const is transparently replaceable by an object of its type ([basic.life]/9's second bullet), and creating that object is no modification of a const object ([dcl.type.cv]/4), so a placement new-expression into the member's storage of a local aggregate in a constexpr function, followed by a read of the member, is a core constant expression (S62; docs/UNCLEAR.md on whether the new object is const)."
+    behavior := "Clang 21 rejects the static_assert-declaration (\"modification of object of const-qualified type 'const int' is not allowed in a constant expression\", at the new-expression); GCC 16 accepts it."
+    switch := none
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown },
+  { id := "constexpr-placement-new-default-init-write", kind := .missing, rules := ["[expr.const.core]/2", "[basic.life]/2", "[expr.new]/24"]
+    standard := "The int a placement new-expression without a new-initializer creates is default-initialized, its lifetime begun once its vacuous initialization is complete ([basic.life]/2), so `int i = 1; new (&i) int; i = 2; return i;` in a constexpr function is a core constant expression (S62)."
+    behavior := "GCC 16 rejects the static_assert-declaration (\"modification of 'i' outside its lifetime is not a constant expression\"); Clang 21 accepts it."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "constexpr-placement-new-const-modification", kind := .extension, rules := ["[expr.const.core]/2", "[basic.life]/9", "[basic.life]/10", "[dcl.type.cv]/4"]
+    standard := "A complete object that is not const is transparently replaceable by a const object of its type ([basic.life]/9: of the same type ignoring top-level cv-qualifiers), so after `S s{1}; new (&s) const S{2};` the name `s` refers to the new const object (/10) and `s.v = 3` modifies a const object, undefined behavior ([dcl.type.cv]/4), which a core constant expression does not evaluate (S62)."
+    behavior := "Clang 21 and GCC 16 accept the static_assert-declaration, the modification evaluated."
+    switch := none
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "constexpr-placement-new-base-subobject", kind := .extension, rules := ["[expr.const.core]/2", "[intro.object]/2", "[intro.object]/8", "[basic.life]/9"]
+    standard := "A base class subobject is potentially-overlapping ([intro.object]/8), so an object created in its storage is no subobject of the derived object ([intro.object]/2) and the base class subobject is not transparently replaceable by it ([basic.life]/9): the placement new-expression is not a core constant expression ([expr.const.core]/2's new-expression bullet), and its static_assert-declaration is ill-formed (S62)."
+    behavior := "Clang 21 and GCC 16 accept the static_assert-declaration, reading the new object's value through the derived object."
+    switch := none
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "constexpr-placement-new-member-under-construction", kind := .extension, rules := ["[expr.const.core]/2", "[intro.object]/2", "[basic.life]/2", "[basic.life]/9"]
+    standard := "In a constructor's body the lifetime of the object under construction has not begun ([basic.life]/2), so an object created in the storage of its member is a complete object, not the member's corresponding direct subobject ([intro.object]/2): the member is not transparently replaceable by it ([basic.life]/9) and the placement new-expression is not a core constant expression ([expr.const.core]/2) (S62; docs/UNCLEAR.md: candidate Core issue)."
+    behavior := "Clang 21 and GCC 16 accept the static_assert-declaration, treating the new object as the member."
+    switch := none
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
   { id := "constexpr-automatic-reference", kind := .missing, rules := ["[expr.const.init]/2", "[expr.const.init]/3", "[expr.const.init]/4", "[dcl.constexpr]/6"]
     standard := "An object with automatic storage duration is constexpr-referenceable from a point in the same function (the smallest enclosing scopes that are not block scopes are one function parameter scope), so a constexpr variable at block scope with automatic storage duration may hold its address or refer to it: `constexpr int& ar = x;` ([dcl.constexpr]/6's example, probe 1), `constexpr int* p = &x;` (probe 2), a constexpr reference bound to a temporary whose lifetime is extended to it (probe 3), and a constexpr aggregate whose reference member binds such a temporary (probe 4, S44) are well-formed (P2686R5); so are constexpr pointers to such an object's base class subobject (probe 5), by pointer arithmetic (probe 6) and by dynamic_cast (probe 7), which the subset called ill-formed before S50; and (S54) a constexpr pointer and a constexpr reference from calls of constexpr functions passed the object (probes 8, 9), and a constexpr reference bound to the temporary a call materializes (probe 10)."
     behavior := "Clang and GCC reject them: the initializer is not a constant expression."

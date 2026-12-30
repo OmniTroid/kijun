@@ -90,6 +90,9 @@ def expr (o : Seq) : Nat → TExpr → TExpr
     | .constObj a => .constObj (go a)
     | .member c k a => .member c k (go a)
     | .build t inits => .build t (inits.map fun (p, x) => (p, go x))
+    -- S62: [expr.new]/25: the allocation function's invocation, after its one placement argument, is sequenced before the
+    -- new-initializer's evaluations, whose own orders are an initialization's
+    | .placementNew t c p z inits f d => .placementNew t c (go p) z (inits.map fun (q, x) => (q, go x)) f d
     | .fromVoid t a => .fromVoid t (go a)
     | .memAccess c x y => .memAccess c (go x) (go y)
     | .inThis p a => .inThis p (go a)

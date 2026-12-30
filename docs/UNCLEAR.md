@@ -171,3 +171,67 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
 - **Status**: candidate Core issue (editorial at least; not checked). Probes:
   `tests/unclear/basic-lookup-qual-general-1-scalar-nested-name.{1,2}.cpp`; `tests/run/dtor-call-lookup-example.cpp` and
   `pseudo-dtor-no-effect.cpp`.
+
+### [basic.indet]/1: what value has an object a placement new-expression default-initializes in storage that held an object?
+
+- **Wording**: [expr.new]/10: "Objects created by a new-expression have dynamic storage duration"; [basic.indet]/1: "When
+  storage for an object with automatic or dynamic storage duration is obtained, ... If the object has dynamic storage
+  duration, ... the bytes have indeterminate values"; and "If no initialization is performed for an object ..., such a byte
+  retains its initial value until that value is replaced". `int i = 1; new (&i) int;` obtains no storage: the
+  non-allocating form returns the storage of `i` ([new.delete.placement]/2), whose bytes hold the value 1. Readings: (a) the
+  new object has dynamic storage duration, so its bytes are indeterminate and reading it is undefined ([basic.indet]/2);
+  (b) no storage is obtained, so the bytes keep the values the old object gave them (reading gives 1); (c) the storage of an
+  automatic variable, so erroneous values.
+- **kijun**: (a) (MODEL.md 9.1, the S62 [I]; `Alloc.indet`, `reuseAt` and `readAt` in `formal/Cxx/Eval/Machine.lean`, the
+  comments naming [basic.indet]/1, /2, mirrored by `Cell::indet` in `src/lang/machine.cpp`): probe 1 is undefined, probe 2
+  ill-formed. The same marks make [basic.life]/2's example (`new(&x) S(x.m)`, read before the new-initializer wrote it)
+  undefined.
+- **Clang** (21.1.8, `-std=c++2c -pedantic-errors`): probe 1 accepted, exit 1 at -O0 and -O2 ((b) in effect); probe 2
+  rejected, `error: static assertion expression is not an integral constant expression`, `note: read of uninitialized object
+  is not allowed in a constant expression` ((a)).
+- **GCC** (16.2.0, same flags): probe 1 accepted, exit 1 at -O0 and exit 0 at -O2 (the old value not kept: (a)); probe 2
+  rejected, `error: non-constant condition for static assertion`, `error: accessing ‘i’ outside its lifetime`.
+- Clang's and GCC's constant evaluators agree with each other and with kijun; their binaries differ at -O2.
+- **Status**: candidate Core issue (not checked). Probes: `tests/unclear/basic-indet-1-placement-new-default.{1,2}.cpp`;
+  `tests/run/ub-placement-new-indeterminate.cpp`, `ill-placement-new-constant-indeterminate.cpp`.
+
+### [intro.object]/2: is an object created in the storage of a member of an object under construction its subobject?
+
+- **Wording**: "If an object is created in storage associated with a subobject e ..., the created object is a subobject of
+  e's containing object if the lifetime of e's containing object has begun and not ended, and ..."; [basic.life]/2: the
+  lifetime of an object of class type begins when "its initialization (if any) is complete", so not before its constructor
+  returns. In a constructor's body, `new (&m) M{2}` for a member `m` creates a complete object, not `m`'s corresponding direct
+  subobject; `m` is not transparently replaceable by it ([basic.life]/9) and does not name it (/10). Readings: (a) as written,
+  the new object unrelated to `this->m` (in a constant expression, not a core constant expression by [expr.const.core]/2.20);
+  (b) an object under construction counts as within its lifetime here, so the new object is the member.
+- **kijun**: (a) (MODEL.md 9.1, the S62 [I]; `placeTarget` in `formal/Cxx/Eval/Machine.lean`, the comment naming
+  [intro.object]/2, mirrored in `src/lang/machine.cpp`): at run time the program stops as not in the reference yet (what a
+  later access designates is not modelled), in the constant mode it is not a core constant expression.
+- **Clang** (21.1.8, `-std=c++2c -pedantic-errors`): `tests/run/later-placement-new-constructor-body.cpp` accepted, exit 2;
+  `tests/deviations/constexpr-placement-new-member-under-construction.sem.cpp` accepted, exit 0 ((b)).
+- **GCC** (16.2.0, same flags): the same, exit 2 and exit 0 ((b)).
+- Clang and GCC agree with each other and not with kijun's (a).
+- **Status**: candidate Core issue (not checked). Catalogue `constexpr-placement-new-member-under-construction` (Clang and
+  GCC). Probes: those two files.
+
+### [basic.type.qualifier]/1, [intro.object]/2: is the object a placement new-expression creates in the storage of a const member a const object?
+
+- **Wording**: [basic.life]/9's second bullet makes a const member of a complete object that is not const transparently
+  replaceable ("the complete object of o1 is not const"), and [intro.object]/2 makes the created object, of the allocated
+  type ignoring cv-qualification, a subobject of the member's containing object; [basic.type.qualifier]/1: "A const object is
+  an object of type const T or a non-mutable subobject of a const object". For `struct S { const int c; int k; };`, `new
+  (const_cast<int*>(&s.c)) int(5)` creates an object of type `int`. Readings: (a) the new subobject is a const object, of the
+  member's declared type, so `*p = 6` through the new-expression's result is undefined ([dcl.type.cv]/4); (b) it is of type
+  `int`, not const, so the modification is defined.
+- **kijun**: (a) (MODEL.md 9.1, the S62 [I]; the machine keeps `ClassLayout.constMembers`' constness for the member's storage,
+  `constMemberAlong` in `formal/Cxx/Eval/Machine.lean`, mirrored in `src/lang/machine.cpp`); creating the object is no
+  modification and is defined, also in a constant expression (`tests/deviations/constexpr-placement-new-const-member.sem.cpp`).
+- **Clang** (21.1.8, `-std=c++2c -pedantic-errors`): probe 1 accepted, exit 6; probe 2 rejected, `error: static assertion
+  expression is not an integral constant expression`, `note: modification of object of const-qualified type 'const int' is not
+  allowed in a constant expression`, at the new-expression itself (the creation taken for a modification, which the
+  catalogue records).
+- **GCC** (16.2.0, same flags): probe 1 accepted, exit 6; probe 2 rejected, `error: non-constant condition for static
+  assertion`, `error: modifying a const object ‘* p’ is not allowed in a constant expression`, at the assignment ((a)).
+- GCC's constant evaluator agrees with kijun; Clang's rejects earlier; their binaries do not show it.
+- **Status**: candidate Core issue (not checked). Catalogue `constexpr-placement-new-const-member` (Clang). Probes:
+  `tests/unclear/basic-type-qualifier-1-placement-new-const-member.{1,2}.cpp`.

@@ -1255,6 +1255,16 @@ def State.isInlineNs (st : State) (ns : NsId) : Bool :=
   | some (.named p _) | some (.unnamed p) => ((st.insertedDirective p ns).map (·.2)).getD false
   | none => false
 
+/-- S62: whether the scope `sc` is the scope of the namespace `std` of the global namespace ([namespace.std]), by the key of
+its namespace (no read). -/
+def State.isStdScope (st : State) (sc : Scope) : Bool :=
+  match sc.region with
+  | .namedNs ns => st.namespaces.get? ns == some (.named ⟨0⟩ "std")
+  | _ => false
+
+/-- S62: whether the namespace `std` of the global namespace has been declared, by its key (no read). -/
+def State.stdDeclared (st : State) : Bool := (st.namespaces.find? (.named ⟨0⟩ "std")).isSome
+
 /-- Whether the namespace whose scope is `s` has internal linkage ([basic.link]/4): it is an unnamed
 namespace or declared, directly or indirectly, within one. -/
 def State.internalNs (st : State) (s : ScopeId) : Bool :=

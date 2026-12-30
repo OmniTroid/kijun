@@ -85,6 +85,10 @@ enum class EKind : u8 {
   DtorName      // S61: `a.~member`, `a.N::~member`, with `boolean` through `->` (Expr.dtorName in Ast.lean): the type `N`
                 // nominates in `ty` if `hasQ`, the type the parser's lookups of `member` found in `dtorF` if `hasF`, and
                 // whether `member` is member-qualified (`dtorMq`)
+  ,
+  NewE          // S62: a new-expression (Expr.newE in Ast.lean): `::` before `new` in `boolean`; the new-placement's expressions
+                // in `args` (`argsFrom`, `argsN`) if `newPlace`; the allocated type `ty` with its top-level const `tyConst`; the
+                // new-initializer in `b`, a list in `inits` (NONE if omitted), parenthesized if `newParen`; the point `newPoint`
 };
 
 struct Expr {
@@ -101,6 +105,8 @@ struct Expr {
   u32 ref = 0xffffffffu;   // Ident: what its lookup found, an index in `refs`
   TypeId dtorF = 0;        // DtorName (S61)
   bool hasQ = false, hasF = false, dtorMq = false;
+  bool newPlace = false, newParen = false;   // NewE (S62)
+  u32 newPoint = 0;
 };
 // What the parser's name lookup answered for a name ([basic.lookup], classify; MODEL.md 14): the
 // declarations it found, the IDs of their events, latest first (the lookup set,
@@ -439,6 +445,9 @@ struct FunDef {
   bool isInline = false;
   // Declared `constexpr` ([dcl.constexpr]/1, /2): a constexpr function, constructor or destructor (FunDef.constexpr, S51).
   bool isConstexpr = false;
+  // S62: declared with `noexcept` ([except.spec]/2), which only the implementation's <new> has on a function that is not a
+  // member (FunDef.noexcept)
+  bool noexcept_ = false;
 };
 
 // A using-declarator at namespace or block scope ([namespace.udecl]): its terminal name, the events
@@ -783,7 +792,13 @@ enum class TK : u8 {
   DtorCall,
   // S61 (TExpr.pseudoDtor): a pseudo-destructor call of the scalar type `value`, `a` the object expression, a glvalue if
   // `flag` (whose object the call destroys), else a prvalue evaluated with no effect. A prvalue of type void.
-  PseudoDtor
+  PseudoDtor,
+  // S62 (TExpr.placementNew): a placement new-expression whose allocation function is operator new(std::size_t, void*):
+  // the allocated type `value` with its top-level const `flag`, the placement argument `a` converted to void*, whether the
+  // object is zero-initialized first (bit 0 of `value2`), its initializations in `inits` (`argsFrom`, `argsN`) with their
+  // construction states (declSteps), the allocation function `fn` and the deallocation function [expr.new]/30 selects, its
+  // FunId in the upper half of `value2` (NONE if none). A prvalue of type pointer to the allocated type.
+  PlacementNew
 };
 // The construction state of a class object (CState in Elab.lean, MODEL.md 9.1), Ramananandro's chain.
 enum class CState : u8 { Unconstructed, Started, BasesConstructed, Constructed, StartedDestructing, DestructingBases, Destructed };
@@ -1162,7 +1177,7 @@ struct ExcBase;
 // reference yet (Unknown, TempResult, TempPtr, DynUnknownVia, ConstexprCall, NotYet; NotConstant.stops). StaticVar,
 // Limit, Operation and NotYet are met by the machine's constant mode (S52), the last three with a message.
 enum class NotConst : u8 { Call, Read, Exception, Modification, Undefined, Automatic, Inactive, Unspecified, UnknownRef, ReadTemp, Upcast, Downcast, TempResult, TempPtr,
-                           DynUnknown, DynUnknownVia, VirtualUnknown, Destruction, BadCast, BadCastUnreachable, BadTypeid, UndefinedConstexpr, ConstexprCall,
+                           DynUnknown, DynUnknownVia, VirtualUnknown, Destruction, PlacementNew, BadCast, BadCastUnreachable, BadTypeid, UndefinedConstexpr, ConstexprCall,
                            StaticVar, Limit, Operation, NotYet, Unknown, NonUnique, LocalResult, ErroneousResult };
 
 // couldOverlap in Elab.lean (S53; S54: shared by semantic analysis's cmpPtr and the machine's nonUnique): whether one
@@ -1367,6 +1382,7 @@ inline const char* notConstMessage(NotConst r) {
     case NotConst::DynUnknown: return "it applies a dynamic_cast or typeid to a glvalue that refers to an object whose dynamic type is constexpr-unknown, a variable that is not usable in constant expressions ([expr.const.core]/2, /9)";
     case NotConst::VirtualUnknown: return "it invokes a virtual function for an object whose dynamic type is constexpr-unknown, an object that is not usable in constant expressions ([expr.const.core]/2, /9)";
     case NotConst::Destruction: return "it invokes a destructor, or calls a pseudo-destructor, for an object whose lifetime did not begin within its evaluation ([expr.const.core]/2)";
+    case NotConst::PlacementNew: return "it evaluates a placement new-expression whose placement argument does not point to an object transparently replaceable by the object the new-expression creates ([basic.life]/9) in storage whose duration began within its evaluation ([expr.const.core]/2)";
     case NotConst::DynUnknownVia: return "a dynamic_cast or typeid it evaluates depends on the dynamic type of an object that is not usable in constant expressions, which the subset reads as constexpr-unknown ([expr.const.core]/2, /9; MODEL.md 9.2 [I])";
     case NotConst::BadCast: return "a dynamic_cast to a reference type it evaluates fails and throws an exception of a type that would match a handler of type std::bad_cast, constructing an exception object its evaluation does not destroy ([expr.const.core]/2, [expr.dynamic.cast]/10)";
     case NotConst::BadCastUnreachable: return "a dynamic_cast to a reference type it evaluates fails and would throw an exception of type std::bad_cast, where no definition of the exception type is reachable ([expr.const.core]/2, [expr.dynamic.cast]/10)";

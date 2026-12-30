@@ -65,6 +65,19 @@ structure Alloc where
   and so is a later destruction of one of class type ([class.dtor]/18, [basic.life]/11; `checkDestroyEnded`). A member of a
   union that was its active member gets none: its union has no active member instead (`endLifetime`, `endActive`). -/
   ended : List (List Nat) := []
+  /-- S62: the places among `ended`, by their canonical paths, where a placement new-expression reused the storage and its
+  initialization ended by an exception ([expr.new]/27): no object occupies them (MODEL.md 9.1), which the messages of
+  `checkEnded` and `checkDestroyEnded` say ([basic.life]/11: "another object of the original type does not occupy that same
+  storage location"). -/
+  vacant : List (List Nat) := []
+  /-- S62: the cells of objects a placement new-expression created, by their indices, that no initialization has written:
+  the new object has dynamic storage duration ([expr.new]/10), so its bytes have indeterminate values ([basic.indet]/1;
+  MODEL.md 9.1 [I], docs/UNCLEAR.md), whose reading is undefined ([basic.indet]/2). A cell not among them without a value has
+  an erroneous value. -/
+  indet : List Nat := []
+  /-- S62: the complete object is a const object a placement new-expression created ([expr.new]/1's note), of dynamic storage
+  duration ([expr.new]/10), not one of static or automatic storage duration ([basic.life]/12). -/
+  constNew : Bool := false
 
 /-- An exception in flight ([except.throw]): where the search for a handler ended, at the throw
 (`raise`), and how far the stack is unwound on the way there ([except.ctor]). `guard` is the guard that
@@ -495,7 +508,10 @@ def endedAlong (a : Alloc) (p : List Nat) : Bool := a.ended.any (·.isPrefixOf p
 pseudo-destructor call ended, or to a subobject of one (`Alloc.ended`), "the glvalue is used to access the object". -/
 def checkEnded (a : Alloc) (l : Loc) : M Unit :=
   if endedAlong a l.path then
-    ub "[basic.life]/8" "access to an object after an explicit destructor call or a pseudo-destructor call ended its lifetime"
+    -- S62: a place a placement new-expression left without an object (`Alloc.vacant`)
+    if a.vacant.any (·.isPrefixOf l.path) then
+      ub "[basic.life]/8" "access to an object whose storage a placement new-expression reused, its initialization having ended by an exception"
+    else ub "[basic.life]/8" "access to an object after an explicit destructor call or a pseudo-destructor call ended its lifetime"
   else pure ()
 
 /-- S61: the first object of class type at or below (`strict`: below) the canonical path `p`, in the order of `Alloc.ended`,
@@ -518,6 +534,15 @@ def checkDestroyEnded (prog : Program) (l : Loc) (strict : Bool := false) : M Un
   match endedWithin L a l.path strict with
   | some q =>
     let nontrivial : Bool := match L.typeAt a.ty q with | .classT id => (prog.dtors.find? (·.cls == id)).isSome | _ => false
+    -- S62: a place a placement new-expression left without an object (`Alloc.vacant`): [basic.life]/11, "another object of
+    -- the original type does not occupy that same storage location when the implicit destructor call takes place"; for a
+    -- trivial destructor [class.dtor]/18 read as for an explicit destructor call's (MODEL.md 9.1 [I])
+    if a.vacant.contains q then
+      if nontrivial then
+        ub "[basic.life]/11" "an object of a class with a non-trivial destructor is destroyed where no object of its type occupies the storage, a placement new-expression's initialization there having ended by an exception"
+      else
+        ub "[class.dtor]/18" "an object is destroyed where no object of its type occupies the storage, a placement new-expression's initialization there having ended by an exception, its trivial destructor invoked (MODEL.md 9.1 [I])"
+    else
     if nontrivial then
       ub "[class.dtor]/18, [basic.life]/11" "an object of a class with a non-trivial destructor whose lifetime an explicit destructor call ended is destroyed again"
     else
@@ -565,7 +590,10 @@ def setActive (alloc : Nat) (pre : List Nat) (k : Nat) : M Unit := do
   -- lifetimes explicit calls gave them (S61)
   let states := a.states.filter fun (q, _) => !(pre.isPrefixOf q && q.length > pre.length)
   let ended := a.ended.filter fun q => !(pre.isPrefixOf q && q.length > pre.length)
-  modify fun s => { s with allocs := s.allocs.set! alloc { a with cells := cells, states := states, ended := ended },
+  -- S62: and the places a placement new-expression left without an object, and its cells' indeterminate values
+  let vacant := a.vacant.filter fun q => !(pre.isPrefixOf q && q.length > pre.length)
+  let indet := a.indet.filter fun j => !(ti ≤ j && j < ti + n)
+  modify fun s => { s with allocs := s.allocs.set! alloc { a with cells := cells, states := states, ended := ended, vacant := vacant, indet := indet },
                            writes := (alloc, location L a.ty ti) :: s.writes }
 
 /-- S57: end the lifetime of the active member of the union object at `pre`, if any: its record of the active member and
@@ -579,7 +607,10 @@ def endActive (alloc : Nat) (pre : List Nat) : M Unit := do
   let cells := (List.range n).foldl (fun cs j => cs.set! (ti + j) none) a.cells
   let states := a.states.filter fun (q, _) => !(pre.isPrefixOf q && q.length > pre.length)
   let ended := a.ended.filter fun q => !(pre.isPrefixOf q && q.length > pre.length)
-  modify fun s => { s with allocs := s.allocs.set! alloc { a with cells := cells, states := states, ended := ended },
+  -- S62: and the places a placement new-expression left without an object, and its cells' indeterminate values
+  let vacant := a.vacant.filter fun q => !(pre.isPrefixOf q && q.length > pre.length)
+  let indet := a.indet.filter fun j => !(ti ≤ j && j < ti + n)
+  modify fun s => { s with allocs := s.allocs.set! alloc { a with cells := cells, states := states, ended := ended, vacant := vacant, indet := indet },
                            writes := (alloc, location L a.ty ti) :: s.writes }
 
 /-- The record of the dynamic type of the object at `l` of a polymorphic class (`Val.dyn`), in the
@@ -991,12 +1022,19 @@ def readAt (l : Loc) (ty : Ty) : M Val := do
     -- semantic analysis copies an object of a polymorphic class member by member, never by its cells
     if ((L.cls? id).map (·.dynamic)).getD false then stop (.internal "a copy of the cells of an object of a polymorphic class") else
     let tys := L.cellTypes ty
+    -- S62: a copy of indeterminate values (`Alloc.indet`), which the cells do not tell from erroneous ones
+    if a.indet.any fun j => i ≤ j && j < i + tys.length then
+      stop (.notYet "a copy of an object of class type with indeterminate values is not in the reference yet")
     modify fun s => { s with reads := (List.range tys.length).map (fun k => (l.alloc, location L a.ty (i + k))) ++ s.reads }
     match copyCells a.cells i (tys.zip (L.cellVariant 1000 ty)) 0 [] with
     | .ok cs => pure (.obj cs)
     | .error e => stop e
   | _ =>
     modify fun s => { s with reads := (l.alloc, location L a.ty i) :: s.reads }
+    -- S62: an indeterminate value of an object a placement new-expression created (`Alloc.indet`), also where a
+    -- zero-initialization before its initialization wrote the cell
+    if a.indet.contains i then
+      return ← ub "[basic.indet]/2" "read of an indeterminate value: an object a placement new-expression created ([expr.new]/10, [basic.indet]/1; MODEL.md 9.1 [I]) whose initialization wrote no value, or read before its initialization ([basic.life]/2)"
     match a.cells[i]? with
     | some (some v) => pure v
     | some none =>
@@ -1022,7 +1060,10 @@ def readUChar (l : Loc) : M Val := do
   modify fun s => { s with reads := (l.alloc, location L a.ty i) :: s.reads }
   match a.cells[i]? with
   | some (some v) => pure v
-  | some none => pure (.obj [none])
+  | some none =>
+    -- S62: an indeterminate value (`Alloc.indet`), which the cells do not tell from an erroneous one
+    if a.indet.contains i then stop (.notYet "an indeterminate value of unsigned char type as the right operand of an assignment is not in the reference yet")
+    else pure (.obj [none])
   | none => stop (.internal "bad cell")
 
 /-- Store a value in the object at `l`, which an initialization or assignment designates. -/
@@ -1036,7 +1077,9 @@ def storeVal (l : Loc) (v : Val) : M Unit := do
   let v := match v, (L.cellBits a.ty)[i]? with
     | .int x, some (some (w, _)) => Val.int (bitValue s0.target L ((L.cellTypes a.ty).getD i (.basic .int)) w x)
     | v, _ => v
-  modify fun s => { s with allocs := s.allocs.set! l.alloc { a with cells := place a.cells i v },
+  -- S62: the cells written no longer have indeterminate values (`Alloc.indet`)
+  let indet := if a.indet.isEmpty then a.indet else a.indet.filter fun j => !(i ≤ j && j < i + n)
+  modify fun s => { s with allocs := s.allocs.set! l.alloc { a with cells := place a.cells i v, indet := indet },
                            writes := (List.range n).map (fun k => (l.alloc, location L a.ty (i + k))) ++ s.writes }
 
 /-- Assignment to the object at `l` through a glvalue of type `ty`. -/
@@ -1864,6 +1907,95 @@ where
     if a.ended.contains l.path then pure ()
     else modify fun s => { s with allocs := s.allocs.set! l.alloc { a with ended := l.path :: a.ended } }
 
+/-- S62: why a placement new-expression's placement argument `p` does not point to an object of the allocated type `ty`
+(ignoring cv) that the new object can replace in the subset (MODEL.md 9.1), if it does not: a complete object, or a subobject
+that is not potentially-overlapping whose containing object is within its lifetime ([intro.object]/2), so that names,
+pointers and references to it designate the new object ([basic.life]/10: transparently replaceable, /9), and is not under
+construction or destruction. In the constant mode each of these is [expr.const.core]/2's bullet (`NotConstant.placementNew`);
+at run time a stop, naming its case, except a const complete object with static or automatic storage duration, or a
+subobject of one, in whose storage creating an object is undefined ([basic.life]/12). -/
+def placeTarget (p : Ptr) (ty : Ty) : M Loc := do
+  let cm ← inConst
+  let nope {α : Type} (what : String) : M α :=
+    if cm then notConst .placementNew
+    else stop (.notYet s!"a placement new-expression whose placement argument {what} is not in the reference yet")
+  let (a, path) ← match p with
+    | .whole a q false => pure (a, q)
+    | .elem a q i n => if i < n then pure (a, q ++ [i]) else nope "points past the end of an object"
+    | .whole .. => nope "points past the end of an object"
+    | .null => stop (.internal "a null placement argument")
+  let al ← getAlloc a
+  -- [basic.compound]/6: storage whose duration has ended
+  if !al.live then nope "points to storage whose duration has ended"
+  -- [expr.const.core]/2: storage whose duration did not begin within the evaluation
+  if cm && ((← outsideOf a).isSome || (← get).cunspec.any (·.2 == a)) then notConst .placementNew
+  let L := (← get).layouts
+  let path := L.canon al.ty path
+  -- [basic.life]/12: within the storage a const complete object with static, thread or automatic storage duration occupies,
+  -- or used to occupy (every allocation but one a placement new-expression made const, `Alloc.constNew`)
+  if al.const && !al.constNew then
+    if cm then notConst .placementNew
+    else ub "[basic.life]/12" "an object created within the storage that a const complete object with static or automatic storage duration occupies"
+  -- [basic.life]/9: a const complete object a placement new-expression created is not transparently replaceable
+  if al.const then nope "points into a const object that a placement new-expression created"
+  match path.getLast? with
+  | none => pure ()
+  | some k =>
+    let pre := path.dropLast
+    -- [intro.object]/2: a base class subobject is potentially-overlapping ([intro.object]/8)
+    if baseStep L al.ty pre k then nope "points to a base class subobject, a potentially-overlapping subobject"
+  if L.typeAt al.ty path != ty then nope "points to an object of another type than the allocated type"
+  if path != [] then
+    let pre := path.dropLast
+    -- [intro.object]/2: "the lifetime of e's containing object has begun and not ended"
+    let withinLife : Bool :=
+      !endedAlong al pre &&
+      (unionSteps L al.ty [] path).all (fun (q, k) => (q ++ [k]).length == path.length ||
+        (match al.cells[L.cellIndex al.ty q]? with | some (some (.int v)) => v == Int.ofNat k | _ => false)) &&
+      (match stateOf L al pre with | none | some .constructed => true | _ => false)
+    if !withinLife then nope "points to a subobject of an object outside its lifetime"
+  match stateOf L al path with
+  | some .started | some .basesConstructed | some .startedDestructing | some .destructingBases =>
+    nope "points to an object under construction or destruction"
+  | _ => pure ()
+  pure { alloc := a, path := path }
+
+/-- S62: [basic.life]/2: the storage of the object at `l`, of type `ty`, is reused by the object a placement new-expression
+creates there, after the allocation function returns and before the new-initializer's evaluation: the lifetime of the object
+there ends, its destructor not run (/6), and of every object nested within it. For a member of a union, the member becomes
+active ([class.union.general]/6), the member active before ending ([basic.life]/1, `setActive`). The new object's cells have
+indeterminate values (`Alloc.indet`, [basic.indet]/1) until its initialization writes them; the construction states, ends of
+lifetimes and vacant places at or below it are gone (the initialization records its own, `declSteps`). -/
+def reuseAt (l : Loc) (ty : Ty) : M Unit := do
+  let L := (← get).layouts
+  let a0 ← getAlloc l.alloc
+  match (unionSteps L a0.ty [] l.path).getLast? with
+  | some (pre, k) => if pre ++ [k] == l.path then setActive l.alloc pre k
+  | none => pure ()
+  let a ← getAlloc l.alloc
+  let i := L.cellIndex a.ty l.path
+  let n := L.cellCount ty
+  let cells := (List.range n).foldl (fun cs j => cs.set! (i + j) none) a.cells
+  let p := l.path
+  let below (q : List Nat) : Bool := p.isPrefixOf q
+  let indet := (List.range n).map (i + ·) ++ a.indet.filter fun j => !(i ≤ j && j < i + n)
+  let a' : Alloc := { a with cells := cells, states := a.states.filter (!below ·.1), ended := a.ended.filter (!below ·),
+                             vacant := a.vacant.filter (!below ·), indet := indet,
+                             const := if p == [] then false else a.const, constNew := if p == [] then false else a.constNew }
+  let ws := (List.range n).map fun j => (l.alloc, location L a.ty (i + j))
+  modify fun s => { s with allocs := s.allocs.set! l.alloc a', writes := ws ++ s.writes }
+
+/-- S62: [expr.new]/27: the initialization of the object a placement new-expression created at `l` ended by an exception,
+the deallocation function `operator delete(void*, void*)` called ([new.delete.placement]/7: no action): the storage holds no
+object (MODEL.md 9.1). A member of a union leaves its union without an active member (`endLifetime`); any other place gets
+its entries in `Alloc.ended` and `Alloc.vacant`, so that an access to it or a destruction of an object of class type there is
+undefined ([basic.life]/8, /11). -/
+def vacate (l : Loc) : M Unit := do
+  endLifetime l
+  let a ← getAlloc l.alloc
+  if a.ended.contains l.path && !a.vacant.contains l.path then
+    modify fun s => { s with allocs := s.allocs.set! l.alloc { a with vacant := l.path :: a.vacant } }
+
 /-- The final overrider a virtual call of `f0` for the subobject at `loc` of class `cls` runs ([expr.call]/2, [class.virtual]/2),
 from the record of the dynamic type of that subobject (`readDyn`: the class `d`, its phase, the record's path `q` from the
 object of class `d` and that object's path `o`), with [class.cdtor]/4's and [class.base.init]/18's checks: the function, the
@@ -2493,6 +2625,61 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
       let a ← getAlloc loc.alloc
       pure (.ptr (.elem loc.alloc loc.path 0 (arrayLen ((← get).layouts.typeAt a.ty loc.path))))
     | .build .. | .ctor .. | .inherit .. => noResult
+    -- S62: a placement new-expression whose allocation function is operator new(std::size_t, void*) ([expr.new]/19)
+    | .placementNew ty cq pl zero inits _ _ => do
+      -- [expr.call]/8: the placement argument is evaluated before the allocation function is invoked; /25: the invocation
+      -- before the new-initializer's evaluations. [new.delete.placement]/2, /3: it returns its argument and performs no other
+      -- action, performed by the machine itself (/1: the non-allocating forms are not displaced; DESIGN.md component 7)
+      let pv ← asPtr (← evalR fuel c pl)
+      -- [expr.new]/22: "If the allocation function is a non-allocating form that returns null, the behavior is undefined"
+      if pv == .null then
+        return ← ub "[expr.new]/22" "the non-allocating form operator new(std::size_t, void*) returns the null pointer value it is given"
+      let loc ← placeTarget pv ty
+      -- a const object as a subobject: whether the member's object is then a const object ([basic.type.qualifier]/1) is
+      -- not modelled
+      if cq && loc.path != [] then
+        return ← stop (.notYet "a placement new-expression creating a const object in the storage of a subobject is not in the reference yet")
+      -- [basic.life]/2: the storage is reused before the new-initializer is evaluated
+      reuseAt loc ty
+      let before ← get
+      -- /24: the initialization, its subobjects known to be initialized destroyed if it ends by an exception
+      -- ([except.ctor]/3), each of its full-expressions of its own as a declaration's (`fullItems`)
+      -- zero-initialization first ([dcl.init.general]/9) keeps the cells' marks (`Alloc.indet`): until the initialization
+      -- writes a cell, a read of it reads the old object, whose lifetime has ended, or the new one before its lifetime
+      -- begins ([basic.life]/2's example `new(&x) S(x.m)`, /10: "once the lifetime of the new object has started"), which
+      -- is undefined; the marks of the cells it does not write go once it is complete
+      let r ← attempt (initKnown fuel c (do
+        if zero then
+          let a ← getAlloc loc.alloc
+          let L := (← get).layouts
+          let a' := { a with cells := place a.cells (L.cellIndex a.ty loc.path) (.obj (zeroList L 1000 ty)) }
+          modify fun s => { s with allocs := s.allocs.set! loc.alloc a' }
+        (fullItems 1000000 inits).forM fun item => do
+          initList fuel c loc item
+          modify fun s => { s with reads := before.reads, writes := before.writes }))
+      match r with
+      | .ok _ => pure ()
+      | .error x => do
+        -- /27: the deallocation function called (no action), the storage without an object
+        if unwinds c.depth x then vacate loc
+        throw x
+      -- the new object's writes: its cells, a side effect of the new-expression ([intro.execution]/10)
+      let L := (← get).layouts
+      let a ← getAlloc loc.alloc
+      let i := L.cellIndex a.ty loc.path
+      if zero then
+        let n := L.cellCount ty
+        modify fun s => { s with allocs := s.allocs.set! loc.alloc { a with indet := a.indet.filter fun j => !(i ≤ j && j < i + n) } }
+      modify fun s => { s with reads := before.reads,
+                               writes := (List.range (L.cellCount ty)).map (fun j => (loc.alloc, location L a.ty (i + j))) ++ before.writes }
+      -- [expr.new]/1's note: a const complete object, from the end of its initialization ([dcl.type.cv]/4); a const
+      -- subobject stops in `placeTarget`'s caller (semantic analysis gives none)
+      if cq then
+        if loc.path == [] then
+          let a ← getAlloc loc.alloc
+          modify fun s => { s with allocs := s.allocs.set! loc.alloc { a with const := true, constNew := true } }
+      -- /11: a pointer to the object created
+      pure (.ptr (← addrOf loc))
     | .fromVoid to e => do
       let p ← asPtr (← evalR fuel c e)
       pure (.ptr (← fromVoid t to p))
@@ -3644,7 +3831,8 @@ def termCopy (prog : Program) (rt : State) (o : Obj) (self : Nat) (al : Alloc) :
   let m ← (cellTargets al.cells).mapM fun x => do pure (x, ← termTarget prog rt self b x)
   let bl ← getAlloc b
   modify fun s => { s with allocs := s.allocs.set! b { bl with cells := al.cells.map (termCell fun x => (m.lookup x).getD x),
-                                                               states := al.states, const := al.const, ended := al.ended } }
+                                                               states := al.states, const := al.const, ended := al.ended,
+                                                               vacant := al.vacant, indet := al.indet, constNew := al.constNew } }
   pure b
 
 /-- S58: [expr.const.defns]/3's hypothetical expression `E` "whose only effect is to destroy" the object `o` with static

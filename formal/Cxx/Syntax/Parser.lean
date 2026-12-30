@@ -1465,6 +1465,17 @@ def dtorName (st : State) (obj : Expr) (arrow memberAccess : Bool) (ts : List To
   | rest@({ tok := .punct "[:", .. } :: _) => fail rest "a destructor name with a splice-type-specifier is not in the reference yet"
   | rest => fail rest "'~' is followed by a type-name or a computed-type-specifier in a destructor name ([expr.prim.id.unqual], [expr.unary.op]/10)"
 
+/-- S62: the names of [new.syn] the implementation's <new> does not declare, which the subset cannot express
+(DESIGN.md component 12): `nothrow` (an extern const variable), `new_handler` (a pointer to function type) with
+`get_new_handler` and `set_new_handler`, and `launder` (a function template). -/
+def newOmitted : List String := ["nothrow", "new_handler", "get_new_handler", "set_new_handler", "launder"]
+
+/-- S62: the stop for a use of one of them, which a lookup did not find: whether it names the library's entity, which
+the header leaves out (or, with only <typeinfo> included, which [res.on.headers]/1 lets a header declare), is not
+decided. -/
+def newOmittedStop (n : String) : String :=
+  s!"'std::{n}' of <new> ([new.syn]), which the implementation's header does not declare, is not in the reference yet"
+
 mutual
 
 /-- primary-expression, [expr.prim]. -/
@@ -1497,7 +1508,10 @@ def primary (st : State) (fuel : Nat) : P Expr := fun ts =>
         let f := classify { st := st, lookup := .inNs sc.id .all } m
         if f.ambiguous then fail ts' (f.ambiguityMessage m) else
         match f.kind with
-        | .none => fail ts' s!"no member named '{m}' is declared in the namespace before this point ([namespace.qual]/1)"
+        | .none =>
+          -- S62: a name of <new> the implementation's header does not declare (component 12, `newOmitted`)
+          if newOmitted.contains m && st.isStdScope sc then fail ts' (newOmittedStop m)
+          else fail ts' s!"no member named '{m}' is declared in the namespace before this point ([namespace.qual]/1)"
         | .nspace .. | .nsAlias .. => fail ts' s!"the namespace '{m}' is not an expression"
         | _ => .ok (.ident m { refOf f with qualified := true }, rest)
       | .ok (some _) => fail ts "expected a member name after '::'"
@@ -1509,12 +1523,20 @@ def primary (st : State) (fuel : Nat) : P Expr := fun ts =>
       let f := classify { st := st } n
       -- [basic.lookup.qual.general]/1: a namespace-name is followed by `::`
       if f.kind.isNamespace then fail ts s!"the namespace '{n}' is not an expression" else
+      -- S62: a name of <new> the implementation's header does not declare, which a using-directive could make visible
+      if (match f.kind with | .none => true | _ => false) && newOmitted.contains n && st.stdDeclared then fail ts (newOmittedStop n) else
       .ok (.ident n { refOf f with point := st.len }, rest)
     | { tok := .keyword "this", .. } :: rest => .ok (.this, rest)       -- [expr.prim.this]
     | { tok := .punct "[", .. } :: _ =>
       if startsLambda ts then fail ts "a lambda-expression is not in the reference yet"   -- [expr.prim.lambda]
       else fail ts "expected an expression"
     | { tok := .punct "::", .. } :: _ => fail ts "a name qualified by '::' alone is not in the reference yet"
+    -- S62: the global allocation and deallocation functions, implicitly declared in every translation unit
+    -- ([basic.stc.dynamic.general]/2), named by their operator-function-ids (before S62 "expected an expression", a bug)
+    | { tok := .keyword "operator", .. } :: { tok := .keyword k, .. } :: _ =>
+      if k == "new" || k == "delete" then
+        fail ts s!"a use of the allocation or deallocation function 'operator {k}' by its operator-function-id ([over.oper.general]/1, [basic.stc.dynamic.general]/2) is not in the reference yet"
+      else fail ts "expected an expression"
     | { tok := .keyword "requires", .. } :: _ => fail ts "a requires-expression is not in the reference yet"
     | { tok := .punct "(", .. } :: rest => do
       let (e, ts) ← expression st fuel rest
@@ -1647,6 +1669,7 @@ def unary (st : State) (fuel : Nat) : P Expr := fun ts =>
   | 0 => fail ts "expression too deeply nested"
   | fuel + 1 =>
     match ts with
+    | { tok := .punct "::", .. } :: { tok := .keyword "new", .. } :: rest => newExpr st fuel true rest
     | { tok := .punct p, .. } :: rest =>
       if ["++", "--", "*", "&", "+", "-", "!", "~"].contains p then do
         let (e, ts) ← castExpr st fuel rest
@@ -1680,13 +1703,65 @@ def unary (st : State) (fuel : Nat) : P Expr := fun ts =>
     -- [expr.throw]: a throw-expression is an assignment-expression ([expr.assign]/1), not the operand
     -- of a unary or binary operator
     | { tok := .keyword "throw", .. } :: _ => fail ts "a throw-expression is an assignment-expression, not the operand of this operator ([expr.assign]/1)"
+    -- S62: a new-expression ([expr.unary.general]/1, [expr.new]/1), taken only at the keyword `new`, after `::` or not
+    -- (`Formal/PlacementNew.lean`, `unary_new`)
+    | { tok := .keyword "new", .. } :: rest => newExpr st fuel false rest
     | { tok := .keyword k, .. } :: _ =>
       -- [expr.unary.noexcept]
       if k == "noexcept" then fail ts "the noexcept operator is not in the reference yet"
-      else if ["new", "delete", "co_await", "co_yield"].contains k then
+      else if ["delete", "co_await", "co_yield"].contains k then
         fail ts s!"'{k}' is not in the reference yet"
       else postfixExpr st fuel ts
     | _ => postfixExpr st fuel ts
+
+/-- S62: the rest of a new-expression after `new` ([expr.new]/1), `global` after `::`. A `(` after `new` begins a
+new-placement unless the parenthesized tokens are a nofun-type-id: [dcl.ambig.res]/2's note, no construct could be both an
+expression and a nofun-type-id (`new (int)`, `new (p) int`, `new (S(1)) int`). Then the parenthesized nofun-type-id, or a
+new-type-id: a type-specifier-seq and ptr-operators, the longest sequence of new-declarators (/3: `new int*`); a
+noptr-new-declarator (an array) and a placeholder type stop. Then the new-initializer, if any: a parenthesized
+expression-list, possibly empty, or a braced-init-list. -/
+def newExpr (st : State) (fuel : Nat) (global : Bool) : P Expr := fun ts =>
+  match fuel with
+  | 0 => fail ts "expression too deeply nested"
+  | fuel + 1 => do
+    let point := st.len
+    let typeParens (ts : List Token) : Bool := isPunct "(" ts && startsType st (ts.drop 1) &&
+      (nofunTypeIdFollows st (ts.drop 1) || typeIdInParens st (ts.drop 1))
+    -- the new-placement, `( expression-list )`
+    let (place, ts) ← (if isPunct "(" ts && !typeParens ts then do
+        let (args, ts) ← argList st fuel [] (ts.drop 1)
+        if args.isEmpty then fail ts "the new-placement of a new-expression is a parenthesized expression-list, which is not empty ([expr.new]/1)"
+        else pure (some args, ts)
+      else pure (none, ts) : Except Err (Option (List Expr) × List Token))
+    let placeholder (ts : List Token) : Bool := isKw "auto" ts || isKw "decltype" ts
+    let ((c, t), ts) ← (if isPunct "(" ts then do
+        let inner := ts.drop 1
+        if placeholder inner then fail inner "a placeholder type in a new-expression ([expr.new]/2) is not in the reference yet" else
+        if !startsType st inner then fail inner "expected the parenthesized nofun-type-id of a new-expression ([expr.new]/1)" else
+        if nofunTypeIdFollows st inner then
+          fail inner "a function type or a parenthesized abstract declarator in a type-id is not in the reference yet" else
+        -- [dcl.name]/1: a type-id of a function type is no nofun-type-id
+        if funTypeIdFollows st inner then
+          fail inner "the parenthesized type-id of a new-expression shall be a nofun-type-id ([expr.new]/1, [dcl.name]/1), and a function type is none" else
+        let (ct, ts) ← typeId st inner
+        let (_, ts) ← expect ")" ts
+        pure (ct, ts)
+      else do
+        if placeholder ts then fail ts "a placeholder type in a new-expression ([expr.new]/2) is not in the reference yet" else
+        if !startsType st ts then fail ts "expected the new-type-id of a new-expression ([expr.new]/1)" else
+        let ((c, b), ts) ← declSpecs st ts [] false
+        let r := ptrOps st ts c b
+        if isPunct "&&" r.2 then fail r.2 "an rvalue reference is not in the reference yet"
+        else if isPunct "[" r.2 then fail r.2 "an array new-expression, with a noptr-new-declarator ([expr.new]/1), is not in the reference yet"
+        else pure r : Except Err ((Bool × Ty) × List Token))
+    -- the new-initializer
+    if isPunct "(" ts then do
+      let (args, ts) ← argList st fuel [] (ts.drop 1)
+      pure (.newE global place c t (some (.list (args.map clauseOf))) true point, ts)
+    else if isPunct "{" ts then do
+      let (i, ts) ← bracedInit st fuel [] (ts.drop 1)
+      pure (.newE global place c t (some i) false point, ts)
+    else pure (.newE global place c t none false point, ts)
 
 /-- cast-expression, [expr.cast]. -/
 def castExpr (st : State) (fuel : Nat) : P Expr := fun ts =>
@@ -1892,6 +1967,14 @@ def declaratorN (fuel : Nat) (st : State) (c : Bool) (b : Ty) : P (String × Boo
   -- `operator==`, declared only by the implementation's `type_info` ([type.info]; component 12): a
   -- member function no expression of the subset calls, `==` on its class stopping (`Env.laterOperator`)
   | { tok := .keyword "operator", origin := .impl, .. } :: { tok := .punct "==", .. } :: rest => pure (("operator==", c, t, false), rest)
+  -- S62: the global allocation and deallocation functions, declared only by the implementation's <new> ([new.syn];
+  -- component 12): `operator new`, `operator new[]`, `operator delete`, `operator delete[]` ([over.oper.general]/1)
+  | { tok := .keyword "operator", origin := .impl, .. } :: { tok := .keyword k, .. } :: { tok := .punct "[", .. } :: { tok := .punct "]", .. } :: rest =>
+    if k == "new" || k == "delete" then pure ((s!"operator {k}[]", c, t, false), rest)
+    else fail ts "an operator function other than the assignment operator, or a conversion function, is not in the reference yet"
+  | { tok := .keyword "operator", origin := .impl, .. } :: { tok := .keyword k, .. } :: rest =>
+    if k == "new" || k == "delete" then pure ((s!"operator {k}", c, t, false), rest)
+    else fail ts "an operator function other than the assignment operator, or a conversion function, is not in the reference yet"
   | { tok := .keyword "operator", .. } :: _ =>
     fail ts "an operator function other than the assignment operator, or a conversion function, is not in the reference yet"
   | { tok := .punct "&&", .. } :: _ => fail ts "an rvalue reference is not in the reference yet"
@@ -4292,6 +4375,8 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
         if cx && n == "main" && (nsOf st.innermostNs).isNone then fail ts "'main' is declared constexpr ([basic.start.main]/3)" else
         notTypedef st n ts
         let ((ps, st, psc), ts) ← paramClause st true (ts.drop 1)
+        -- S62: `noexcept` of the implementation's <new> (`implNoexcept`)
+        let (nx, ts) := implNoexcept ts
         funTail ts
         -- [basic.scope.pdecl]/1: the function's name is declared after its declarator
         let prior := priorRef st n
@@ -4299,7 +4384,7 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
         if isPunct ";" ts then
           let f : FunDef := { line := line, ret := t, retConst := topConst dc t, name := n, params := ps, body := none,
                               cLinkage := inC, id := some id, prior := prior, ns := nsOf st.innermostNs, nsScope := st.innermostNs.id,
-                              static := stat, inline := inl, constexpr := cx }
+                              static := stat, inline := inl, constexpr := cx, noexcept := nx }
           topLevel emit st fuel (← emit out (.func f) st) braces (ts.drop 1)
         else do
           let (_, ts) ← expect "{" ts
@@ -4307,7 +4392,7 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
           let (body, inner, ts) ← block (bodyScope st psc) depthLimit [] ts
           let f : FunDef := { line := line, ret := t, retConst := topConst dc t, name := n, params := ps, body := some body,
                               cLinkage := inC, id := some id, prior := prior, ns := nsOf st.innermostNs, nsScope := st.innermostNs.id,
-                              static := stat, inline := inl, constexpr := cx }
+                              static := stat, inline := inl, constexpr := cx, noexcept := nx }
           topLevel emit (st.after inner) fuel (← emit out (.func f) (st.after inner)) braces ts
       else do
         let ((ds, st), ts) ← initDeclarators st depthLimit c b (some (n, dc, t, unknown)) [] ts
