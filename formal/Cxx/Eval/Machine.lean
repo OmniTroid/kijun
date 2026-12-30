@@ -126,6 +126,24 @@ structure Alloc where
   /-- S68: the allocation whose storage this one's object reused (`reusedBy`'s inverse): the same region of storage, for
   comparisons of pointers ([expr.eq]/4: the same address) and deallocation. -/
   reuses : Option Nat := none
+  /-- S69: the allocation is the object a placement new-expression created in a region of the storage of another allocation, the
+  storage root (an allocation that is no region itself), at a byte offset (MODEL.md 9.1's S69 [D]): an object of another type
+  than the objects there, or at an offset no object of its type has, which transparently replaces none ([basic.life]/9). Its
+  storage is that region, its size the object's; its storage duration dynamic ([expr.new]/10), ending when the root's storage is
+  released ([basic.life]/2), no destructor run. Addresses are the root's: a pointer into it represents the address of the root's
+  start plus the offset plus its offset in the object (`storageRoot`, `regionBase`, `ptrCmp`). -/
+  region : Option (Nat × Nat) := none
+  /-- S69: of a storage root, its region allocations (`region`), the latest first; they are released with it (`kill`). -/
+  regions : List Nat := []
+  /-- S69: the places among `ended`, by their canonical paths, whose lifetime ended because a placement new-expression's object
+  reused their storage and is not nested within them ([basic.life]/2: "is reused by an object that is not nested within o",
+  [intro.object]/3, /4): an access through a glvalue to one, or to an object within one, is undefined ([basic.life]/8;
+  `checkEnded`), and so is an implicit destruction of one of class type ([basic.life]/11, [class.dtor]/18). -/
+  reused : List (List Nat) := []
+  /-- S69: those among `reused` whose storage was only partly reused: a subobject within its lifetime does not overlap the new
+  object. Whether that subobject is still within its lifetime, its own storage not reused, is unclear (MODEL.md 9.1's S69 [I],
+  docs/UNCLEAR.md): an access to it stops (`endedCase`). -/
+  partly : List (List Nat) := []
 
 /-- S67: the alignment the storage an allocation function without an alignment parameter returns has
 ([basic.stc.dynamic.allocation]/3: at least that of every object without new-extended alignment of the requested size, or no
@@ -487,9 +505,17 @@ def allocVal (ty : Ty) (v : Val) : M Nat := do
   let L := (← get).layouts
   alloc ty (place (noCells L ty) 0 v)
 
+/-- S69: a region allocation's storage ends with its storage root's (`killOne`). -/
+def killRegion (arr : Array Alloc) (j : Nat) : Array Alloc :=
+  match arr[j]? with
+  | some b => arr.set! j { b with live := false }
+  | none => arr
+
 def killOne (arr : Array Alloc) (i : Nat) : Array Alloc :=
   match arr[i]? with
-  | some a => arr.set! i { a with live := false }
+  | some a =>
+    -- S69: the region allocations of a storage root end with its storage ([basic.life]/2, `Alloc.regions`)
+    a.regions.foldl killRegion (arr.set! i { a with live := false })
   | none => arr
 
 def kill (ids : List Nat) : M Unit :=
@@ -553,6 +579,13 @@ def curAlloc (a : Nat) : M Nat := do
       | none => pure a
   go 1000 a
 
+/-- S69: the storage root of allocation `a` and the byte offset of `a`'s storage in it (`Alloc.region`); an allocation that is
+no region is its own root, at offset 0. -/
+def regionBase (a : Nat) : M (Nat × Nat) := do
+  match (← getAlloc a).region with
+  | some (r, off) => pure (r, off)
+  | none => pure (a, 0)
+
 /-- S68: the first allocation of the storage of allocation `a` (`Alloc.reuses`, followed back): two allocations with one are
 one region of storage. -/
 def storageRoot (a : Nat) : M Nat := do
@@ -562,7 +595,10 @@ def storageRoot (a : Nat) : M Nat := do
       match (← getAlloc a).reuses with
       | some b => go f b
       | none => pure a
-  go 1000 a
+  -- S69: a region allocation's storage root (`Alloc.region`)
+  match (← getAlloc a).region with
+  | some (r, _) => pure r
+  | none => go 1000 a
 
 /-- S67: the stop for an operation on storage an allocation function call returned that holds no object (`Alloc.noObj`): which
 objects the call implicitly created there, and which of them its pointer points to, is chosen only if that gives the program
@@ -572,7 +608,11 @@ def noObjStop {α : Type} : M α :=
 
 /-- [basic.life]/7, [basic.compound]/6: access outside the lifetime is undefined. -/
 def liveAlloc (i : Nat) : M Alloc := do
-  let a ← getAlloc i
+  let a0 ← getAlloc i
+  -- S69: a region allocation (`Alloc.region`) ends with its storage root's storage, whose kind the message names
+  let a ← match a0.region, a0.live with
+    | some (r, _), false => do pure { (← getAlloc r) with live := false, reusedBy := none }
+    | _, _ => pure a0
   -- S67: storage an allocation function call returned that holds no object (`Alloc.noObj`): what an access finds there
   -- depends on implicit object creation's choice
   if a.live then (if a.noObj then noObjStop else pure a)
@@ -825,15 +865,39 @@ abbrev unionSteps (L : Layouts) (root : Ty) (pre : List Nat) (path : List Nat) :
 outside the lifetime an explicit destructor call or a pseudo-destructor call ended. -/
 def endedAlong (a : Alloc) (p : List Nat) : Bool := a.ended.any (·.isPrefixOf p)
 
+/-- S69: how the entries of `Alloc.ended` at or above the canonical path `p` bear on the object there: `none`, none there;
+`some false`, the object there or one it is within ended its lifetime; `some true`, only objects it is within whose storage a
+placement new-expression partly reused (`Alloc.partly`), its own storage not reused: whether it is within its lifetime is unclear
+([basic.life]/2 ends the lifetime of the objects whose storage is reused, and says nothing of a subobject of such an object whose
+storage is not; MODEL.md 9.1's S69 [I], docs/UNCLEAR.md). Without `Alloc.partly` entries, `endedAlong` (`endedCase_old`). -/
+def endedCase (a : Alloc) (p : List Nat) : Option Bool :=
+  let es := a.ended.filter (·.isPrefixOf p)
+  if es.isEmpty then none
+  else if es.any (fun e => e == p || !a.partly.contains e) then some false
+  else some true
+
+/-- S69: the stop for an operation on a subobject, whose own storage was not reused, of an object whose storage a placement
+new-expression partly reused (`endedCase`). -/
+def partlyStop {α : Type} : M α :=
+  stop (.notYet "an access to, or a member function call for, a subobject whose storage was not reused, of an object whose lifetime ended because a placement new-expression reused part of its storage for an object not nested within it, which may or may not be within its lifetime ([basic.life]/2, [intro.object]/2), is not in the reference yet")
+
 /-- S61: [basic.life]/8: an access through a glvalue to an object whose lifetime an explicit destructor call or a
 pseudo-destructor call ended, or to a subobject of one (`Alloc.ended`), "the glvalue is used to access the object". -/
-def checkEnded (a : Alloc) (l : Loc) : M Unit :=
-  if endedAlong a l.path then
+def checkEnded (a : Alloc) (l : Loc) : M Unit := do
+  match endedCase a l.path with
+  | none => pure ()
+  | some true => partlyStop
+  | some false =>
     -- S62: a place a placement new-expression left without an object (`Alloc.vacant`)
     if a.vacant.any (·.isPrefixOf l.path) then
       ub "[basic.life]/8" "access to an object whose storage a placement new-expression reused, its initialization having ended by an exception"
+    -- S69: storage a placement new-expression's object not nested within it reused (`Alloc.reused`); through a glvalue of a
+    -- character type, an access to the new object's representation perhaps ([basic.lval]/11), not modelled
+    else if a.reused.any (·.isPrefixOf l.path) then
+      if isCharTy (unqual ((← get).layouts.typeAt a.ty l.path)) then
+        stop (.notYet "an access through a glvalue of a character type to an object whose storage a placement new-expression reused for another object, which may access that object's representation ([basic.lval]/11), is not in the reference yet")
+      ub "[basic.life]/2, /8" "access to an object whose storage a placement new-expression reused for an object not nested within it: its lifetime has ended, and the glvalue does not refer to the new object, which does not transparently replace it ([basic.life]/9, /10)"
     else ub "[basic.life]/8" "access to an object after an explicit destructor call or a pseudo-destructor call ended its lifetime"
-  else pure ()
 
 /-- S61: the first object of class type at or below (`strict`: below) the canonical path `p`, in the order of `Alloc.ended`,
 whose lifetime an explicit destructor call ended and which the destruction of the object at `p` destroys: not one within a
@@ -863,6 +927,13 @@ def checkDestroyEnded (prog : Program) (l : Loc) (strict : Bool := false) : M Un
         ub "[basic.life]/11" "an object of a class with a non-trivial destructor is destroyed where no object of its type occupies the storage, a placement new-expression's initialization there having ended by an exception"
       else
         ub "[class.dtor]/18" "an object is destroyed where no object of its type occupies the storage, a placement new-expression's initialization there having ended by an exception, its trivial destructor invoked (MODEL.md 9.1 [I])"
+    -- S69: storage a placement new-expression's object not nested within it reused (`Alloc.reused`): [basic.life]/11, no
+    -- object of the original type occupying it; for a trivial destructor [class.dtor]/18 as S61's (MODEL.md 9.1 [I])
+    else if a.reused.contains q then
+      if nontrivial then
+        ub "[basic.life]/11" "an object of a class with a non-trivial destructor is destroyed where no object of its type occupies the storage, a placement new-expression having reused it for an object not nested within it"
+      else
+        ub "[class.dtor]/18" "an object is destroyed whose lifetime ended when a placement new-expression reused its storage for an object not nested within it ([basic.life]/2), its trivial destructor invoked (MODEL.md 9.1 [I])"
     else
     if nontrivial then
       ub "[class.dtor]/18, [basic.life]/11" "an object of a class with a non-trivial destructor whose lifetime an explicit destructor call ended is destroyed again"
@@ -877,7 +948,8 @@ creation can create a union with an active member is unclear ([intro.object]/13 
 union's member among them, while [basic.life]/2 begins a union member's lifetime only "if that union member is the initialized
 member in the union, or as described in [class.union], [class.copy.ctor], [class.copy.assign], and [obj.lifetime]"; MODEL.md
 9.4's S68 [I], docs/UNCLEAR.md): a read of a scalar other than unsigned char is undefined under both readings (no member active,
-or the member's value indeterminate, [basic.indet]/2), anything else a stop. Every other union unchanged. -/
+or the member's value indeterminate, [basic.indet]/2); S69 decided the reading (MODEL.md 9.4's S69 [I]): implicit object creation
+begins the lifetime of no union member, so anything else is undefined too. Every other union unchanged. -/
 def implicitActive (l : Loc) (read : Bool) : M Unit := do
   let a ← getAlloc l.alloc
   if !a.implicit then return
@@ -888,7 +960,11 @@ def implicitActive (l : Loc) (read : Bool) : M Unit := do
       let scalar := match t with | .classT _ | .array .. => false | _ => true
       if read && scalar && t != .basic .uchar then
         ub "[basic.life]/8, [basic.indet]/2" "a read of a member of a union implicit object creation created before an assignment made one of its members active: none is active ([basic.life]/2), or the member read has an indeterminate value ([intro.object]/13, [basic.indet]/1)"
-      stop (.notYet "an access to, or a member function call for, a member of a union implicit object creation created before an assignment made one of its members active, which implicit object creation may or may not have created active ([intro.object]/13, [basic.life]/2), is not in the reference yet")
+      -- S69 (MODEL.md 9.4's S69 [I], docs/UNCLEAR.md, decided): implicit object creation begins the lifetime of no member of a
+      -- union, [basic.life]/2 listing the ways a union member's lifetime begins ([class.union], [class.copy.ctor],
+      -- [class.copy.assign], [obj.lifetime]: std::start_lifetime_as, an implicit object creation of its own, is listed, the
+      -- others are not), so none is active
+      ub "[basic.life]/2, /7, /8" "an access to, or a member function call for, a member of a union implicit object creation created, before an assignment or a placement new-expression made one of its members active: implicit object creation begins the lifetime of no union member ([basic.life]/2; [intro.object]/13), so none is within its lifetime"
 
 /-- [class.union.general]/2: an access to a member of a union is to an object within its lifetime
 only if the member is active ([basic.life]/8); reading the union's record of it is part of the
@@ -935,7 +1011,11 @@ def setActive (alloc : Nat) (pre : List Nat) (k : Nat) : M Unit := do
   -- S62: and the places a placement new-expression left without an object, and its cells' indeterminate values
   let vacant := a.vacant.filter fun q => !(pre.isPrefixOf q && q.length > pre.length)
   let indet := a.indet.filter fun j => !(ti ≤ j && j < ti + n)
-  modify fun s => { s with allocs := s.allocs.set! alloc { a with cells := cells, states := states, ended := ended, vacant := vacant, indet := indet },
+  -- S69: and their ends by reuse
+  let reused := a.reused.filter fun q => !(pre.isPrefixOf q && q.length > pre.length)
+  let partly := a.partly.filter fun q => !(pre.isPrefixOf q && q.length > pre.length)
+  modify fun s => { s with allocs := s.allocs.set! alloc { a with cells := cells, states := states, ended := ended, vacant := vacant, indet := indet,
+                                                                  reused := reused, partly := partly },
                            writes := (alloc, location L a.ty ti) :: s.writes }
 
 /-- S57: end the lifetime of the active member of the union object at `pre`, if any: its record of the active member and
@@ -952,7 +1032,11 @@ def endActive (alloc : Nat) (pre : List Nat) : M Unit := do
   -- S62: and the places a placement new-expression left without an object, and its cells' indeterminate values
   let vacant := a.vacant.filter fun q => !(pre.isPrefixOf q && q.length > pre.length)
   let indet := a.indet.filter fun j => !(ti ≤ j && j < ti + n)
-  modify fun s => { s with allocs := s.allocs.set! alloc { a with cells := cells, states := states, ended := ended, vacant := vacant, indet := indet },
+  -- S69: and their ends by reuse
+  let reused := a.reused.filter fun q => !(pre.isPrefixOf q && q.length > pre.length)
+  let partly := a.partly.filter fun q => !(pre.isPrefixOf q && q.length > pre.length)
+  modify fun s => { s with allocs := s.allocs.set! alloc { a with cells := cells, states := states, ended := ended, vacant := vacant, indet := indet,
+                                                                  reused := reused, partly := partly },
                            writes := (alloc, location L a.ty ti) :: s.writes }
 
 /-- The record of the dynamic type of the object at `l` of a polymorphic class (`Val.dyn`), in the
@@ -1189,8 +1273,14 @@ def checkLifetimeCall (l : Loc) : M Unit := do
   match stateOf (← get).layouts a l.path with
   | some .unconstructed | some .destructed => ub "[basic.life]/7" "a member function called for an object outside its lifetime"
   | _ => pure ()
-  -- S61: one whose lifetime an explicit destructor call ended, or within one (`Alloc.ended`)
-  if endedAlong a l.path then ub "[basic.life]/7" "a member function called for an object outside its lifetime"
+  -- S61: one whose lifetime an explicit destructor call ended, or within one (`Alloc.ended`); S69: a reuse (`endedCase`)
+  match endedCase a l.path with
+  | none => pure ()
+  | some true => partlyStop
+  | some false =>
+    if a.reused.any (·.isPrefixOf l.path) then
+      ub "[basic.life]/7, /8" "a member function called for an object whose storage a placement new-expression reused for an object not nested within it, whose lifetime has ended ([basic.life]/2)"
+    ub "[basic.life]/7" "a member function called for an object outside its lifetime"
 
 /-- [class.cdtor]/3: a conversion of a pointer or glvalue designating the object at `l` of class `cls` to
 its base class `b`: the construction of each base class subobject of a class derived from `b` has begun
@@ -1371,6 +1461,10 @@ def readAt (l : Loc) (ty : Ty) : M Val := do
     -- semantic analysis copies an object of a polymorphic class member by member, never by its cells
     if ((L.cls? id).map (·.dynamic)).getD false then stop (.internal "a copy of the cells of an object of a polymorphic class") else
     let tys := L.cellTypes ty
+    -- S69: a copy of an object part of whose storage another object reused (`Alloc.reused` below it): the copy reads the
+    -- subobjects there, whose storage holds the other object's representation
+    if a.reused.any fun q => l.path.isPrefixOf q && q.length > l.path.length then
+      stop (.notYet "a copy of an object of class type part of whose storage a placement new-expression reused for another object is not in the reference yet")
     -- S62: a copy of indeterminate values (`Alloc.indet`), which the cells do not tell from erroneous ones
     if a.indet.any fun j => i ≤ j && j < i + tys.length then
       stop (.notYet "a copy of an object of class type with indeterminate values is not in the reference yet")
@@ -1859,8 +1953,9 @@ def ptrCmp (t : Target) (op : CmpOp) (p q : Ptr) : M Bool := do
         else do
           -- S68: one region of storage an allocation function call returned, reused for an object of another type
           -- (`Alloc.reuses`): the same address if the same offset
+          -- S69: or a region of the storage of a storage root (`Alloc.region`): the offsets in the root's storage
           if (← storageRoot a) == (← storageRoot b) then
-            return ptrOffset t L (← getAlloc a).ty p == ptrOffset t L (← getAlloc b).ty q
+            return (← regionBase a).2 + ptrOffset t L (← getAlloc a).ty p == (← regionBase b).2 + ptrOffset t L (← getAlloc b).ty q
           -- [expr.const.core]/2 in the constant mode (S53): two string literal objects of the evaluation
           let cs := (← get).cstrs
           match cs.find? (·.alloc == a), cs.find? (·.alloc == b) with
@@ -1998,7 +2093,10 @@ def deallocCall (prog : Program) (arr : Bool) (p : Ptr) (size align : Option Nat
   let pre2 := if arr then (if nothrow then "[new.delete.array]/16" else "[new.delete.array]/10")
     else (if nothrow then "[new.delete.single]/18" else "[new.delete.single]/11")
   let rule (r : String) : String := s!"{r}, [structure.specifications]/3.4"
-  let a := (allocOf p).getD 0
+  -- S69: a pointer into a region allocation (`Alloc.region`) represents an address of its storage root's storage
+  let a0 := (allocOf p).getD 0
+  let al0 ← getAlloc a0
+  let (a, base) ← regionBase a0
   let al ← getAlloc a
   if al.call.isNone && !al.dynamic then
     ub (rule pre) s!"a deallocation function called with a pointer value that does not represent the address of a block of memory an earlier call of {fam} allocated (it points into an object with static or automatic storage duration, a temporary, or storage a non-allocating form provided)"
@@ -2015,7 +2113,7 @@ def deallocCall (prog : Program) (arr : Bool) (p : Ptr) (size align : Option Nat
     | _, _ => 0
   if cookie != 0 then
     ub (rule pre) "a deallocation function called with the address of the first element of an array new-expression's array object, which the array allocation overhead (DESIGN.md component 1's policy, the Itanium C++ ABI's array cookie for elements with a non-trivial destructor) separates from the address of the block operator new[] allocated"
-  let off := if al.noObj then 0 else ptrOffset t L al.ty p
+  let off := if al.noObj then 0 else base + ptrOffset t L al0.ty p
   if off != 0 then
     ub (rule pre) "a deallocation function called with a pointer value that does not represent the address of the start of the block of memory an allocation function allocated"
   match align, al.align with
@@ -2533,7 +2631,7 @@ def reuseAnew (p : Ptr) (ty : Ty) : M (Option Loc) := do
     let al ← getAlloc a
     match al.call with
     | some (n, _) =>
-      if !al.live || al.noObj || al.implicit || !al.ended.contains [] then return none
+      if !al.live || al.noObj || al.implicit || !al.ended.contains [] || !al.regions.isEmpty || !al.reused.isEmpty then return none
       let L := (← get).layouts
       if unqual (L.typeAt al.ty []) == unqual ty then return none
       match firstObj L (← get).target al n ty with
@@ -2645,6 +2743,7 @@ def reusedAlloc (a : Alloc) (p : List Nat) (i n : Nat) : Alloc :=
   let indet := (List.range n).map (i + ·) ++ a.indet.filter fun j => !(i ≤ j && j < i + n)
   { a with cells := cells, states := a.states.filter (!below ·.1), ended := a.ended.filter (!below ·),
            vacant := a.vacant.filter (!below ·), indet := indet,
+           reused := a.reused.filter (!below ·), partly := a.partly.filter (!below ·),
            const := if p == [] then false else a.const, constNew := if p == [] then false else a.constNew }
 
 /-- S62: [basic.life]/2: the storage of the object at `l`, of type `ty`, is reused by the object a placement new-expression
@@ -2696,6 +2795,379 @@ def vacateArray (l : Loc) (ty : Ty) : M Unit := do
   let ended := qs.foldl (fun es q => if es.contains q then es else q :: es) a.ended
   let vacant := qs.foldl (fun vs q => if vs.contains q then vs else q :: vs) a.vacant
   modify fun s => { s with allocs := s.allocs.set! l.alloc { a with ended := ended, vacant := vacant } }
+
+/-! S69: placement new-expressions reusing a region of an object's storage for an object of another type or at an offset
+(MODEL.md 9.1's S69 [D], DESIGN.md component 7). -/
+
+/-- S69: the size of the storage of a storage root: an allocation function call's size argument, otherwise its object's. -/
+def storageSize (t : Target) (L : Layouts) (al : Alloc) : Nat :=
+  match al.call with
+  | some (n, _) => n
+  | none => (L.sizeAlign t al.ty).1
+
+/-- S69: the alignment the policy guarantees the address of the start of a storage root to have (DESIGN.md component 1's S69
+entry): an allocation function call's storage, and that of a single-object non-placement new-expression, the default new
+alignment or the alignment argument (`Alloc.storageAlign`; [basic.stc.dynamic.allocation]/3); any other object's, the alignment
+of its type ([basic.align]/1: "an object type imposes an alignment requirement on every object of that type", and nothing more:
+where an implementation places it beyond that is unspecified), an array new-expression's array object's too (its elements may
+follow the array allocation overhead). -/
+def storageBaseAlign (t : Target) (L : Layouts) (al : Alloc) : Nat :=
+  if al.call.isSome || (al.dynamic && !al.arrayNew) then al.storageAlign
+  else (L.sizeAlign t al.ty).2
+
+/-- S69: an object within its lifetime of an allocation whose storage overlaps a region of the storage root: its path, its
+offset in the root's storage, its size and type, and whether a subobject of it within its lifetime lies outside the region
+(`Alloc.partly`). -/
+structure RegionObj where
+  path : List Nat
+  off : Nat
+  size : Nat
+  ty : Ty
+  partly : Bool
+
+/-- S69: the objects within their lifetime of allocation `al` that overlap the bytes from `s` to `e` of its storage root, from
+the object at `path` of type `ty` at offset `off` of the root's storage, with whether a subobject within its lifetime of that
+object lies outside them: not those an explicit destructor call, a pseudo-destructor call or a reuse ended (`endedAlong`), of a
+union its active member only ([class.union.general]/2). An error names what the walk does not model: a class with base classes
+(their subobjects' storage, empty ones of zero size, [intro.object]/10), a bit-field (no address of its own, [class.bit]/3). -/
+def overlapObjs (t : Target) (L : Layouts) (al : Alloc) (s e : Nat) :
+    Nat → List Nat → Ty → Nat → Except String (List RegionObj × Bool)
+  | 0, _, _, _ => .error "objects nested too deeply"
+  | f + 1, path, ty, off =>
+    let sz := (L.sizeAlign t ty).1
+    if endedAlong al path then .ok ([], false)
+    else if off + sz ≤ s || e ≤ off then .ok ([], true)
+    else do
+      let kids : List (List Nat × Ty × Nat) × Bool ← match ty with
+        | .array _ et n =>
+          let es := (L.sizeAlign t et).1
+          if es == 0 then pure ([], false) else
+          let lo := if s > off then (s - off) / es else 0
+          let hi := min n ((e - off + es - 1) / es)
+          let inside := (List.range' lo (hi - lo)).map fun i => (path ++ [i], et, off + i * es)
+          -- the elements outside the region: within their lifetime unless each has an entry of its own
+          let outsideN := n - (hi - lo)
+          let endedOut := (al.ended.filter fun q => q.length == path.length + 1 && path.isPrefixOf q &&
+            (match q.getLast? with | some i => i < lo || i ≥ hi | none => false)).eraseDups.length
+          pure (inside, outsideN > endedOut)
+        | .classT id =>
+          match L.cls? id with
+          | none => .error "an object of an incomplete class"
+          | some c =>
+            if c.bases > 0 || !c.vbases.isEmpty then .error "an object of a class with base classes"
+            else if c.widths.any (·.isSome) then .error "an object of a class with bit-fields"
+            else if c.isUnion then
+              match al.cells[L.cellIndex al.ty path]? with
+              | some (some (.int v)) =>
+                let k := v.toNat
+                match c.members[k]? with
+                | some mt => pure ([(path ++ [k], mt, off + c.offsets.getD k 0)], false)
+                | none => pure ([], false)
+              | _ => pure ([], false)
+            else pure ((c.members.zipIdx.map fun (mt, k) => (path ++ [k], mt, off + c.offsets.getD k 0)), false)
+        | _ => pure ([], false)
+      let rs ← kids.1.mapM fun (q, kt, ko) => overlapObjs t L al s e f q kt ko
+      let outside := kids.2 || rs.any (·.2)
+      pure ({ path := path, off := off, size := sz, ty := ty, partly := outside } :: (rs.map (·.1)).flatten, outside)
+
+/-- S69: the paths of the objects of allocation `al`, within their lifetime or not, inactive members of unions included
+([intro.object]/2: "which may or may not be within its lifetime"), of the type `T` (`same`) whose storage is exactly the bytes
+from `s` to `e` of the storage root, from the object at `path` of type `ty` at offset `off`. -/
+def exactObjs (t : Target) (L : Layouts) (s e : Nat) (same : Ty → Bool) :
+    Nat → List Nat → Ty → Nat → Except String (List (List Nat))
+  | 0, _, _, _ => .error "objects nested too deeply"
+  | f + 1, path, ty, off =>
+    let sz := (L.sizeAlign t ty).1
+    if !(off ≤ s && e ≤ off + sz) then .ok [] else do
+      let me := if off == s && sz == e - s && same ty then [path] else []
+      let kids : List (List Nat × Ty × Nat) ← match ty with
+        | .array _ et n =>
+          let es := (L.sizeAlign t et).1
+          if es == 0 then pure [] else
+          let i := (s - off) / es
+          pure (if i < n then [(path ++ [i], et, off + i * es)] else [])
+        | .classT id =>
+          match L.cls? id with
+          | none => .error "an object of an incomplete class"
+          | some c =>
+            if c.bases > 0 || !c.vbases.isEmpty then .error "an object of a class with base classes"
+            else if c.widths.any (·.isSome) then .error "an object of a class with bit-fields"
+            else pure (c.members.zipIdx.map fun (mt, k) => (path ++ [k], mt, off + c.offsets.getD k 0))
+        | _ => pure []
+      let rs ← kids.mapM fun (q, kt, ko) => exactObjs t L s e same f q kt ko
+      pure (me ++ rs.flatten)
+
+/-- S69: the allocations whose storage is the storage root `r`'s: `r` and its live region allocations (`Alloc.regions`). -/
+def rootFamily (r : Nat) : M (List Nat) := do
+  let al ← getAlloc r
+  let rs ← al.regions.filterM fun b => do pure (← getAlloc b).live
+  pure (r :: rs)
+
+/-- S69: the stop naming an object of another type or at an offset in an object's storage the machine does not model. -/
+def regionNope {α : Type} (what : String) : M α :=
+  stop (.notYet s!"a placement new-expression creating an object in the storage of another object, where {what}, is not in the reference yet")
+
+/-- S69: whether the object at path `q` of allocation `x` keeps its lifetime when a new object reuses storage it overlaps
+(`endOverlapping`): the new object is nested within it ([intro.object]/4), as a subobject of an object at or above `keep`'s path
+(the new object's own place, where it is a corresponding direct subobject, [intro.object]/2, or the place it replaces, at or
+below it, which the reuse there renews), or within an array of unsigned char providing storage for it (`providers`,
+[intro.object]/3) or an object that array is a subobject of. -/
+def regionSurvives (providers : List (Nat × List Nat)) (keep : Option Loc) (x : Nat) (q : List Nat) : Bool :=
+  providers.any (fun (y, p) => y == x && q.isPrefixOf p) ||
+  keep.any (fun k => k.alloc == x && (q.isPrefixOf k.path || k.path.isPrefixOf q))
+
+/-- S69: whether an object of `size` bytes at offset `s` of a storage root's storage of `total` bytes fits within it. -/
+def regionFits (total s size : Nat) : Bool := s + size ≤ total
+
+/-- S69: [basic.align]/1 for an object of alignment `algn` at offset `s` of storage whose start the policy aligns to `base` bytes
+(`storageBaseAlign`): `0` aligned whatever the start's address, `1` misaligned whatever it is (undefined), `2` depending on it (a
+stop). -/
+def alignCase (base algn s : Nat) : Nat :=
+  let g := min base algn
+  if g != 0 && s % g != 0 then 1
+  else if algn > base then 2
+  else 0
+
+/-- S69: [basic.life]/2: the storage of the bytes from `s` to `e` of storage root `r` is reused by the object a placement
+new-expression creates there (after the allocation function returns, before the new-initializer): every object within its
+lifetime in an allocation of the root whose storage overlaps it ends its lifetime, no destructor run ([basic.life]/6), unless
+the new object is nested within it ([intro.object]/4): `keep`, the new object's allocation and path where it is a subobject
+of an object there ([intro.object]/2: within the objects on its path), and the arrays of unsigned char within their lifetime
+that contain the bytes from `ns` to `ne`, the storage of the complete object the new object is or is a subobject of
+(`nest`, none for a subobject of the root's object), which provide storage for it ([intro.object]/3), with the objects they are
+subobjects of; their elements in the region end. Each ending gets entries in `Alloc.ended` and `Alloc.reused`, and in
+`Alloc.partly` where a subobject within its lifetime lies outside the region (MODEL.md 9.1's S69 [D]). -/
+def endOverlapping (r s e : Nat) (keep : Option Loc) (nest : Option (Nat × Nat)) : M Unit := do
+  let t := (← get).target
+  let L := (← get).layouts
+  let fam ← rootFamily r
+  let objs ← fam.mapM fun x => do
+    let al ← getAlloc x
+    let base := (al.region.map (·.2)).getD 0
+    match overlapObjs t L al s e 1000 [] al.ty base with
+    | .ok (os, _) => pure (x, os)
+    | .error what => regionNope what
+  -- the arrays of unsigned char providing storage, by allocation and path
+  let providers : List (Nat × List Nat) := match nest with
+    | none => []
+    | some (ns, ne) => objs.flatMap fun (x, os) => (os.filter fun o =>
+        (match unqual o.ty with | .array _ (.basic .uchar) _ => true | _ => false) &&
+        o.off ≤ ns && ne ≤ o.off + o.size &&
+        (keep.all fun k => k.alloc != x)).map fun o => (x, o.path)
+  for (x, os) in objs do
+    let ends := os.filter fun o => !regionSurvives providers keep x o.path
+    if ends.isEmpty then continue
+    -- [basic.life]/12 is checked before; a construction or destruction under way stops (`placeAt`'s case)
+    let al ← getAlloc x
+    for o in ends do
+      match stateOf L al o.path with
+      | some .started | some .basesConstructed | some .startedDestructing | some .destructingBases =>
+        regionNope "an object under construction or destruction occupies part of that storage"
+      | _ => pure ()
+    let add (l : List (List Nat)) (q : List Nat) : List (List Nat) := if l.contains q then l else q :: l
+    let ended := ends.foldl (fun l o => add l o.path) al.ended
+    let reused := ends.foldl (fun l o => add l o.path) al.reused
+    let partly := (ends.filter (·.partly)).foldl (fun l o => add l o.path) al.partly
+    modify fun st => { st with allocs := st.allocs.set! x { al with ended := ended, reused := reused, partly := partly } }
+
+/-- S69: whether a placement new-expression whose placement argument is `p` and whose allocated type is `ty` (`arr`: an array
+type, of an array placement new-expression) creates an object in a region of an object's storage (`placeRegion`) rather than
+in place of the object there (S62's `placeTarget`, S66's `placeArrayTarget`, unchanged): at run time, in an allocation that is
+no part of S68's reuse of an allocation function call's storage (`Alloc.reuses`, `Alloc.reusedBy`), live, not const, where
+`p` points past the end of an object, to an element other than an array's first (an array), to an object of another type, or
+to a subobject of an object whose lifetime a reuse ended (`Alloc.reused`, [intro.object]/2's first condition then false).
+Every other argument keeps its old treatment, and so does the constant mode. -/
+def regionWanted (p : Ptr) (ty : Ty) (arr : Bool) : M Bool := do
+  if ← inConst then return false
+  let some a := allocOf p | return false
+  let al ← getAlloc a
+  if !al.live || al.noObj || al.reuses.isSome || al.reusedBy.isSome || al.const then return false
+  let L := (← get).layouts
+  let path? : Option (List Nat) ← match p with
+    | .whole _ q false => pure (some q)
+    | .elem _ q i n => if i < n then pure (if arr && i != 0 then none else some (if arr then q else q ++ [i])) else pure none
+    | _ => pure none
+  match path? with
+  | none => return true
+  | some path =>
+    let path := L.canon al.ty path
+    -- a base class subobject keeps S62's stop
+    match path.getLast? with
+    | some k => if baseStep L al.ty path.dropLast k then return false
+    | none => pure ()
+    let here := L.typeAt al.ty path
+    let same := if arr then Elab.unqualElem here == Elab.unqualElem ty else here == ty
+    if !same then return true
+    if path == [] then return false
+    let pre := path.dropLast
+    return al.reused.any (·.isPrefixOf pre)
+
+/-- S69: the object of type `ty` a placement new-expression whose placement argument `p` points into an object's storage
+creates there where `regionWanted` holds (MODEL.md 9.1's S69 [D]). The region is the bytes of the storage root (`regionBase`)
+from the address `p` represents, the new object's size: beyond the root's storage a stop (as S67's object larger than the
+storage); [basic.align]/1: "Attempting to create an object in storage that does not meet the alignment requirements of the
+object's type is undefined behavior", where the address is misaligned whatever the root's address, a stop where that depends
+on the root's address, which the policy guarantees no further (`storageBaseAlign`); [basic.life]/12 for a const complete object
+with static or automatic storage duration. An object of its type whose storage is exactly the region, a complete object or a
+subobject whose containing object is within its lifetime ([intro.object]/2: "which may or may not be within its lifetime"),
+is transparently replaced by it ([basic.life]/9, /10): the new object is that object, S62's or S66's reuse there, the objects in
+the other allocations of the root ending (`endOverlapping`); two such a stop. Otherwise the new object is a complete object of
+dynamic storage duration ([expr.new]/10), an allocation of its own whose storage is the region (`Alloc.region`), every object
+it is not nested within whose storage overlaps it ending its lifetime (`endOverlapping`; [basic.life]/2, [intro.object]/3). -/
+def placeRegion (p : Ptr) (ty : Ty) (arr : Bool) : M Loc := do
+  let t := (← get).target
+  let L := (← get).layouts
+  let a := (allocOf p).getD 0
+  let al ← getAlloc a
+  let (r, base) ← regionBase a
+  let ral ← getAlloc r
+  if !ral.live then placeNope "points to storage whose duration has ended"
+  if ral.reuses.isSome || ral.reusedBy.isSome then
+    regionNope "the storage is that of an allocation function call a placement new-expression reused at its start (S68)"
+  let s := base + ptrOffset t L al.ty p
+  let (sz, algn) := L.sizeAlign t ty
+  let e := s + sz
+  let total := storageSize t L ral
+  if !regionFits total s sz then
+    regionNope s!"the object ({sz} bytes at offset {s}) extends beyond the storage of the complete object ({total} bytes)"
+  -- [basic.life]/12: within the storage a const complete object with static, thread or automatic storage duration occupies
+  if ral.const && !ral.constNew then
+    ub "[basic.life]/12" "an object created within the storage that a const complete object with static or automatic storage duration occupies"
+  if ral.const then regionNope "the storage is that of a const object a placement new-expression created"
+  let fam ← rootFamily r
+  for x in fam do
+    if (← getAlloc x).const then regionNope "part of the storage is that of a const object a placement new-expression created"
+  -- [intro.object]/2, [basic.life]/9: the objects of its type exactly at the region
+  let same : Ty → Bool := fun u => if arr then Elab.unqualElem u == Elab.unqualElem ty else unqual u == unqual ty
+  let cands ← (·.flatten) <$> fam.mapM fun x => do
+    let xl ← getAlloc x
+    let xb := (xl.region.map (·.2)).getD 0
+    match exactObjs t L s e same 1000 [] xl.ty xb with
+    | .error what => regionNope what
+    | .ok qs =>
+      -- a subobject whose containing object is within its lifetime ([intro.object]/2's first condition)
+      pure ((qs.filter fun q => q == [] || (
+          let pre := q.dropLast
+          !endedAlong xl pre &&
+          (unionSteps L xl.ty [] q).all (fun (u, k) => (u ++ [k]).length == q.length ||
+            (match xl.cells[L.cellIndex xl.ty u]? with | some (some (.int v)) => v == Int.ofNat k | _ => false)) &&
+          (match stateOf L xl pre with | none | some .constructed => true | _ => false))).map fun q => (x, q))
+  match cands with
+  | [(x, q)] =>
+    let loc ← placeAt x q (fun _ => true) ""
+    let xl ← getAlloc x
+    let nest := match xl.region with
+      | some (_, xo) => some (xo, xo + (L.sizeAlign t xl.ty).1)
+      | none => if q == [] then some (s, e) else none
+    endOverlapping r s e (some loc) (if q == [] then some (s, e) else nest)
+    pure loc
+  | _ :: _ :: _ => regionNope "two objects of its type, whose storage is exactly the new object's, could each be the one it replaces"
+  | [] =>
+    -- [basic.align]/1: the address the root's start plus the offset, the root's start aligned as the policy guarantees
+    let ac := alignCase (storageBaseAlign t L ral) algn s
+    if ac == 1 then
+      ub "[basic.align]/1" s!"an object created in storage that does not meet the alignment requirement of its type ({algn} bytes): at offset {s} of storage aligned to {storageBaseAlign t L ral} bytes"
+    if ac == 2 then
+      regionNope s!"the address meets the alignment requirement of its type ({algn} bytes) only if the complete object is placed at an address the policy does not guarantee (its storage aligned to {storageBaseAlign t L ral} bytes)"
+    endOverlapping r s e none (some (s, e))
+    let cells := noCells L ty
+    let st ← get
+    let b := st.allocs.size
+    let ral ← getAlloc r
+    let nb : Alloc := { ty := ty, live := true, cells := cells, indet := List.range cells.size, region := some (r, s) }
+    set { st with allocs := (st.allocs.set! r { ral with regions := b :: ral.regions }).push nb }
+    pure { alloc := b, path := [] }
+
+/-- S69: after S62's or S66's reuse in place of the object at `l` of type `ty`, the objects of the other allocations of its
+storage root whose storage overlaps the new object's end their lifetimes as `endOverlapping` says; nothing where the root has no
+region allocation, as before S69. -/
+def endOthers (l : Loc) (ty : Ty) : M Unit := do
+  let (r, base) ← regionBase l.alloc
+  if (← getAlloc r).regions.isEmpty then return
+  let t := (← get).target
+  let L := (← get).layouts
+  let al ← getAlloc l.alloc
+  let s := base + L.offsetOf t al.ty l.path
+  let e := s + (L.sizeAlign t ty).1
+  let nest := match al.region with
+    | some (_, xo) => some (xo, xo + (L.sizeAlign t al.ty).1)
+    | none => if l.path == [] then some (s, e) else none
+  endOverlapping r s e (some l) nest
+
+/-- S69: an array delete expression whose operand points into a region allocation (`Alloc.region`) or into an array new-expression's
+array object part of whose storage a reuse took (`Alloc.reused`): an array in a region of an array new-expression's storage, a
+stop (whether its pointer value is the one that new-expression resulted in is S66's question for an array of another type); in
+a region of any other storage, `true` for /2's undefined case under either reading; the array object or its first element
+whose storage a placement new-expression's object reused, [basic.life]/7's delete-expression bullet; a stop where only part of
+it was reused. -/
+def deleteArrayReuse (a : Nat) (al : Alloc) : M Bool := do
+  if al.region.isSome then
+    if (← getAlloc (← regionBase a).1).arrayNew then
+      stop (.notYet "an array delete expression of an array a placement new-expression created in a region of an array new-expression's storage is not in the reference yet")
+    return true
+  if (al.reused.contains [] && !al.partly.contains []) || al.reused.contains [0] then
+    ub "[basic.life]/7" "a pointer to an object whose storage a placement new-expression reused for an object not nested within it, its lifetime ended ([basic.life]/2), used as the operand of a delete-expression"
+  stop (.notYet "an array delete expression of an array part of whose storage a placement new-expression reused for an object not nested within it is not in the reference yet")
+
+/-- S69: a single-object delete expression of an object a placement new-expression created in a region of the storage of the
+storage root `rl` (`Alloc.region`): the root decides, a single-object new-expression's or an operator new call's storage as
+S67's placement (MODEL.md 9.1's S67 [I], reading (a) of docs/UNCLEAR.md's [expr.delete]/2 entry), the deallocation function's
+preconditions on the root's block after the destructor (`deleteSize`); `true` for /2's undefined case under either reading
+(automatic, static or temporary storage). -/
+def deleteRegion (rl : Alloc) : M Bool := do
+  if !rl.live then
+    if rl.callFreed then
+      ub "[new.delete.single]/10, [structure.specifications]/3.4" "a delete-expression whose operand points into storage a call of a deallocation function already deallocated"
+    if rl.dynamic then
+      ub "[new.delete.single]/10, [structure.specifications]/3.4" "a delete-expression whose operand points into storage a delete-expression already deallocated"
+  if rl.arrayNew || rl.call.any (·.2) then
+    stop (.notYet "a single-object delete expression of an object a placement new-expression created in a region of the storage of an array new-expression or of operator new[] is not in the reference yet")
+  pure (!rl.dynamic && rl.call.isNone)
+
+/-- S69: [basic.life]/7: after the lifetime of an object ended, "the pointer is used as the operand of a delete-expression": an
+object at `path` of `al` whose storage a placement new-expression's object not nested within it reused (`Alloc.reused`); a stop
+for a subobject of one whose storage was partly reused (`endedCase`). -/
+def deleteReused (al : Alloc) (path : List Nat) : M Unit := do
+  match endedCase al path with
+  | some true => partlyStop
+  | some false =>
+    if al.reused.any (·.isPrefixOf path) then
+      ub "[basic.life]/7" "a pointer to an object whose storage a placement new-expression reused for an object not nested within it, its lifetime ended ([basic.life]/2), used as the operand of a delete-expression"
+  | none => pure ()
+
+/-- S67, S69: the preconditions of [new.delete.single]/10, /11 for the deallocation function `operator delete(void*, std::size_t)`
+a single-object delete expression of the object of allocation `al` calls ([expr.delete]/9, /10): the storage root `rl`'s block
+(`al` itself, or for a region allocation its root, at offset `rbase`), at its address, of the size the allocation function was
+passed: an allocation function call's size argument, or for an object of another type in the storage a single-object
+new-expression obtained, the size of that new-expression's object. -/
+def deleteSize (al rl : Alloc) (rbase : Nat) : M Unit := do
+  let t := (← get).target
+  let L := (← get).layouts
+  if rbase != 0 then
+    ub "[new.delete.single]/10, [structure.specifications]/3.4" "a delete-expression whose deallocation function is called with the address of an object a placement new-expression created inside a block of memory operator new allocated, not the address of the block"
+  match rl.call with
+  | some (n, arr) =>
+    if arr then
+      ub "[new.delete.single]/10, [structure.specifications]/3.4" "a delete-expression whose deallocation function operator delete is called for a block of memory operator new[], not operator new, allocated"
+    let sz := (L.sizeAlign t al.ty).1
+    if sz != n then
+      ub "[new.delete.single]/11, [structure.specifications]/3.4" s!"a delete-expression whose deallocation function's size argument, the size {sz} of the deleted object ([expr.delete]/10), is not the size argument {n} passed to the allocation function that returned the storage"
+  | none =>
+    if al.region.isSome then
+      let sz := (L.sizeAlign t al.ty).1
+      let n := (L.sizeAlign t rl.ty).1
+      if sz != n then
+        ub "[new.delete.single]/11, [structure.specifications]/3.4" s!"a delete-expression whose deallocation function's size argument, the size {sz} of the deleted object ([expr.delete]/10), is not the size argument {n} passed to the allocation function that returned the storage"
+
+/-- S69: the place of the object a placement new-expression of type `ty` (`arr`: an array type) with the placement argument `pv`
+creates: in a region of an object's storage where `regionWanted` holds (`placeRegion`), otherwise S62's or S66's target (`old`),
+the objects of the other allocations of its storage root whose storage it reuses ending (`endOthers`). -/
+def placeOrRegion (pv : Ptr) (ty : Ty) (arr : Bool) (old : M Loc) : M Loc := do
+  if ← regionWanted pv ty arr then placeRegion pv ty arr
+  else do
+    let l ← old
+    endOthers l ty
+    pure l
 
 /-- The final overrider a virtual call of `f0` for the subobject at `loc` of class `cls` runs ([expr.call]/2, [class.virtual]/2),
 from the record of the dynamic type of that subobject (`readDyn`: the class `d`, its phase, the record's path `q` from the
@@ -3348,7 +3820,9 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
       let first ← if first.isSome then pure first else reuseAnew pv ty
       let loc ← match first with
         | some l => pure l
-        | none => placeTarget pv ty
+        -- S69: an object of another type or at an offset in an object's storage (`placeRegion`); otherwise S62's target, the
+        -- objects of the other allocations of its storage root whose storage it reuses ending (`endOthers`)
+        | none => placeOrRegion pv ty false (placeTarget pv ty)
       -- a const object as a subobject: whether the member's object is then a const object ([basic.type.qualifier]/1) is
       -- not modelled
       if cq && loc.path != [] then
@@ -3586,7 +4060,8 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
           let firstL ← placeFirst pv ty
           let loc ← match firstL with
             | some l => pure l
-            | none => placeArrayTarget pv et n
+            -- S69: as the single-object form's
+            | none => placeOrRegion pv ty true (placeArrayTarget pv et n)
           -- as S62's: whether the array object in a subobject's storage is then a const object is not modelled
           if cq && loc.path != [] then
             return ← stop (.notYet "an array placement new-expression creating an array of const elements in the storage of a subobject is not in the reference yet")
@@ -3678,6 +4153,9 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
         ub "[expr.delete]/2" "an array delete expression whose operand is neither the null pointer value nor the pointer value a previous array new-expression whose allocation function was not a non-allocating form resulted in"
       let a := (allocOf p).getD 0
       let al ← getAlloc a
+      -- S69: an array in a region of an object's storage, or one whose storage a reuse took (`deleteArrayReuse`)
+      if al.region.isSome || !al.reused.isEmpty then
+        if ← deleteArrayReuse a al then mismatch
       if !al.dynamic then
         if cm then notConst .deleteStorage
         mismatch
@@ -3736,10 +4214,15 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
         ub "[expr.delete]/2" "a single-object delete expression whose operand is neither the null pointer value nor a pointer to an object a non-array new-expression created or to a base class subobject of one"
       let a := (allocOf p).getD 0
       let al ← getAlloc a
+      -- S69: an object in a region of an object's storage: its storage root decides (`deleteRegion`)
+      let rb ← regionBase a
+      let rl ← getAlloc rb.1
+      if al.region.isSome then
+        if ← deleteRegion rl then mismatch
       -- S67: or storage an allocation function call returned (`Alloc.call`) with the object a placement new-expression
       -- created at its start, a pointer value that resulted from a non-array new-expression (MODEL.md 9.1's S67 [I],
       -- docs/UNCLEAR.md); holding no object, whether one is there depends on implicit object creation (a stop)
-      if !al.dynamic && al.call.isNone then
+      if al.region.isNone && !al.dynamic && al.call.isNone then
         if cm then notConst .deleteStorage
         mismatch
       -- S68: holding no object, or the objects implicit object creation created there and no placement new-expression's:
@@ -3768,6 +4251,8 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
         | _, [] => true
         | pre, k :: rest => baseStep L al.ty pre k && bases (pre ++ [k]) rest
       if !bases [] path then mismatch
+      -- S69: [basic.life]/7's delete-expression bullet for an object whose storage a reuse took (`deleteReused`)
+      deleteReused al path
       -- /3: "if the static type of the object to be deleted is not similar to its dynamic type ..., the static type shall be a
       -- base class of the dynamic type of the object to be deleted and the static type shall have a virtual destructor or the
       -- behavior is undefined"; the object at the path is of the static type (`fromVoid` keeps no other in the subset, else a stop)
@@ -3803,24 +4288,18 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
       -- S65: [new.delete.single]/11's precondition: the deallocation function [expr.delete]/9 selects has no alignment
       -- parameter, so the storage was returned by an allocation function without one; its size parameter is passed the size
       -- of the deleted object, the object the allocation function's size was requested for (/3: the most derived one)
-      if !al.deletable then
+      if !rl.deletable then
         ub "[new.delete.single]/11, [structure.specifications]/3.4" "a delete-expression whose deallocation function has no alignment parameter ([expr.delete]/9: the type has no new-extended alignment), for storage an allocation function with an alignment parameter returned"
       -- S67: storage an allocation function call returned: /6's deallocation function, [expr.delete]/9's operator
       -- delete(void*, std::size_t), called with the value the placement new-expression's allocation function returned (the
       -- block's start, where the deleted object is) and the size of the deleted object ([expr.delete]/10), for which
       -- [new.delete.single]/10, /11's preconditions hold only for storage operator new allocated for that size
-      match al.call with
-      | some (n, arr) =>
-        if arr then
-          ub "[new.delete.single]/10, [structure.specifications]/3.4" "a delete-expression whose deallocation function operator delete is called for a block of memory operator new[], not operator new, allocated"
-        let sz := (L.sizeAlign t al.ty).1
-        if sz != n then
-          ub "[new.delete.single]/11, [structure.specifications]/3.4" s!"a delete-expression whose deallocation function's size argument, the size {sz} of the deleted object ([expr.delete]/10), is not the size argument {n} passed to the allocation function that returned the storage"
-      | none => pure ()
+      deleteSize al rl rb.2
       -- /6: the deallocation function called with the value the allocation function returned ([expr.delete]/10: the address
       -- of the deleted object), [new.delete.single]/15: "reclaims the storage allocated by the earlier call to operator new":
-      -- the storage's duration ends ([basic.stc.dynamic.deallocation]/5), and with it the lifetime of the object
-      kill [a]
+      -- the storage's duration ends ([basic.stc.dynamic.deallocation]/5), and with it the lifetime of the object (S69: of the
+      -- storage root, with every object in it)
+      kill [rb.1]
       pure .void
     | .fromVoid to e => do
       let p ← asPtr (← evalR fuel c e)
@@ -4987,7 +5466,7 @@ def termCopy (prog : Program) (rt : State) (o : Obj) (self : Nat) (al : Alloc) :
   modify fun s => { s with allocs := s.allocs.set! b { bl with cells := al.cells.map (termCell fun x => (m.lookup x).getD x),
                                                                states := al.states, const := al.const, ended := al.ended,
                                                                vacant := al.vacant, indet := al.indet, constNew := al.constNew,
-                                                               implicit := al.implicit } }
+                                                               implicit := al.implicit, reused := al.reused, partly := al.partly } }
   pure b
 
 /-- S63: [expr.const.core]/2's new-expression bullet at the end of an evaluation in the constant mode: an object a

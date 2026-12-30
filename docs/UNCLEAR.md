@@ -282,9 +282,18 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
   and 5 accepted, output `cd`, exit 0; with `-fsanitize=address` (through `asan-run`) probe 4 reports nothing and probe 5
   reports "new-delete-type-mismatch" for both, the sized deallocation's size against the allocation's, which is reading (a)'s
   undefined case. Clang and GCC agree with each other and with kijun.
-- **Status**: candidate Core issue (not checked). Probes: `tests/unclear/expr-delete-2-placement-new.{1,2,3,4,5}.cpp`;
+- **S69**: an object of another type a placement new-expression created in the storage a non-placement new-expression obtained
+  (`long* p = new long(1); L2* q = new (p) L2{1, 2}; delete q;`, MODEL.md 9.1's S69 [D]). **kijun** keeps reading (a) for it, as
+  S67 does for an allocation function call's storage: the destructor, then `operator delete(void*, std::size_t)` with the address
+  of the block and the size of the deleted object, defined when that is the size the allocation function was passed (probe 6,
+  exit 3; `tests/run/storage-reuse-new-expression-delete.cpp`) and undefined by [new.delete.single]/11 otherwise (probe 7, an
+  `int` in a `long`'s storage; `ub-storage-reuse-delete-size.cpp`); by (b) both are undefined. **Clang** and **GCC** (same
+  versions and flags): both probes accepted, exit 3 and 2; with `-fsanitize=address` probe 6 reports nothing and probe 7
+  "new-delete-type-mismatch", reading (a)'s undefined case. They agree with each other and with kijun.
+- **Status**: candidate Core issue (not checked). Probes: `tests/unclear/expr-delete-2-placement-new.{1,2,3,4,5,6,7}.cpp`;
   `tests/run/new-placement-reuse-delete.cpp`, `constexpr-new-placement-reuse-delete.cpp`, `ub-delete-placement-automatic.cpp`,
-  `operator-new-placement-delete-expression.cpp`, `ub-operator-new-delete-expression-wrong-size.cpp`.
+  `operator-new-placement-delete-expression.cpp`, `ub-operator-new-delete-expression-wrong-size.cpp`,
+  `storage-reuse-new-expression-delete.cpp`, `ub-storage-reuse-delete-size.cpp`.
 
 ### [basic.compound]/6, [expr.const.core]/2: may a core constant expression compare a pointer into storage a delete-expression deallocated?
 
@@ -632,15 +641,100 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
   nested within the union), so the write is defined; (b) no union member's lifetime begins by implicit object creation, the
   union has no active member, and the write through `pi` (not an assignment whose left operand nominates the member,
   [class.union.general]/5) is undefined.
-- **kijun**: not decided (MODEL.md 9.4's S68 [I], `implicitActive` in `formal/Cxx/Eval/Machine.lean`): an assignment whose left
-  operand nominates the member makes it active under both readings (`tests/run/implicit-object-union.cpp`, exit 0); a read of a
-  scalar member before any member is active is undefined under both (no member active, or an indeterminate value:
-  `ub-implicit-object-union-read-before-write.cpp`); every other access or member function call through a member of such a union
-  before any member is active stops (`later-implicit-object-union-pointer-write.cpp`).
+- **kijun** (S69, decided): reading (b) (MODEL.md 9.4's S69 [I], `implicitActive` in `formal/Cxx/Eval/Machine.lean` and
+  `src/lang/machine.cpp`). The argument: [basic.life]/2's exception is the rule for every union member, and it is exhaustive
+  ("only begins if"); its list names [obj.lifetime], whose `std::start_lifetime_as` is itself an operation that implicitly
+  creates objects, so the omission of [intro.object]/13's general implicit object creation is deliberate, not an oversight: the
+  one implicit object creation that begins a union member's lifetime is the one listed. A set of objects containing an `int` at
+  the storage of `u->i` is no way around it: by [intro.object]/2 such an `int`, created in storage associated with the member
+  whose containing union is within its lifetime, exactly overlaying it and of its type, would be that member, a union member
+  whose lifetime [basic.life]/2 does not begin, against /13's "starts the lifetime"; so no set of implicitly created objects makes
+  `u->i` active, and [class.union.general]/6's note ("the active member of a union can only be changed by the use of a placement
+  new-expression" where /5 does not apply) agrees. An assignment whose left operand nominates the member makes it active
+  (`tests/run/implicit-object-union.cpp`, exit 0); every other access or member function call through a member before any member
+  is active is undefined: a scalar read as before (`ub-implicit-object-union-read-before-write.cpp`, its message unchanged), and
+  now the write through a pointer (`tests/run/ub-implicit-object-union-pointer-write.cpp`, before S69 a stop). What would make
+  (a) the rule: [basic.life]/2 adding [intro.object] to its list, or /13 saying that the objects it creates include active members
+  of unions.
 - **Clang** (21.1.8, `-std=c++2c -pedantic-errors`): probe 1 accepted (`__builtin_is_implicit_lifetime(U)` holds);
-  `later-implicit-object-union-pointer-write.cpp` accepted, exit 0 at -O0 and -O2. No binary can tell the readings apart.
+  `ub-implicit-object-union-pointer-write.cpp` accepted, exit 0 at -O0 and -O2. No binary can tell the readings apart (S68;
+  rerun in S69 with the same results); the constant evaluators cannot meet the case (`operator new` is not constexpr).
 - **GCC** (16.2.0, same flags): the same.
-- Clang and GCC agree with each other; kijun stops where the readings differ.
+- Clang and GCC agree with each other; kijun takes reading (b), which no binary contradicts.
 - **Status**: candidate Core issue (not checked). Probes: `tests/unclear/basic-life-2-implicit-union.1.cpp`;
-  `tests/run/later-implicit-object-union-pointer-write.cpp`, `implicit-object-union.cpp`,
+  `tests/run/ub-implicit-object-union-pointer-write.cpp`, `implicit-object-union.cpp`,
   `ub-implicit-object-union-read-before-write.cpp`.
+
+### [basic.life]/10: does a name of an object whose storage an object of another type reused designate an object of its type created there later?
+
+- **Wording**: [basic.life]/10: "After the lifetime of an object has ended and before the storage which the object occupied is
+  reused or released, if a new object is created at the storage location which the original object occupied and the original
+  object was transparently replaceable by the new object, a pointer that pointed to the original object ... or the name of the
+  original object will automatically refer to the new object". For `int i = 0; new (&i) float(1.5f); new (&i) int(2); return i;`
+  the float's creation is the reuse that ends `i`'s lifetime ([basic.life]/2). Readings: (a) the reuse that ends the lifetime
+  opens the window, and the next creation, the int's, is within it: `i` designates the new int (exit 2); (b) the storage "is
+  reused" by the float, so the window closed when it opened, and `i` still designates the old int, whose read is undefined.
+- **kijun**: reading (a) (MODEL.md 9.1's S69 [I]; `placeRegion` and `regionWanted` in `formal/Cxx/Eval/Machine.lean`, S62's
+  `placeTarget` for a pointer to the old object). Under (b) /10 would never apply to an object whose lifetime a placement
+  new-expression ended, while [ptr.launder]'s example (`new (const_cast<X*>(p)) const X{5}; // p does not point to new object
+  because its type is const`) has it apply to exactly such an object, replaced while within its lifetime, but for the const: so
+  the reuse that ends the lifetime does not close the window, and an intervening object of another type does not either. Probe 1
+  exits 2 (`tests/run/storage-reuse-scalar-back-name.cpp`); probe 2, a class with a non-trivial destructor put back before
+  block exit, runs its destructor (output `~`, exit 0), as [basic.life]/11 allows once "another object of the original type"
+  occupies the storage.
+- **Clang** (21.1.8, `-std=c++2c -pedantic-errors`): probe 1 accepted, exit 2; probe 2 accepted, output `~`, exit 0, at -O0 and
+  -O2, `-fsanitize=address,undefined` reporting nothing. The constant evaluator cannot show it: the float's placement
+  new-expression is not a core constant expression ([expr.const.core]/2: a float transparently replaces no int), and both
+  compilers reject the static_assert variant (probe 3: "static assertion expression is not an integral constant expression"), as
+  kijun does.
+- **GCC** (16.2.0, same flags): the same ("non-constant condition for static assertion" for the static_assert variant).
+- Clang and GCC agree with each other and with kijun's reading.
+- **Status**: candidate Core issue (not checked). Probes: `tests/unclear/basic-life-10-replace-after-reuse.{1,2,3}.cpp`;
+  `tests/run/storage-reuse-scalar-back.cpp`, `storage-reuse-scalar-back-name.cpp`, `storage-reuse-scalar-in-class.cpp`.
+
+### [basic.life]/2, [intro.object]/2: is a subobject whose storage was not reused within its lifetime after the reuse of part of its complete object's storage?
+
+- **Wording**: [basic.life]/2: the lifetime of an object o ends when "the storage which the object occupies is released, or is
+  reused by an object that is not nested within o". For `struct P { int a; int b; } p{1, 2}; new (&p.b) float(1); return p.a;`
+  the float, not nested within `p` (no array of unsigned char provides it storage, [intro.object]/3, /4), reuses part of `p`'s
+  storage, so `p`'s lifetime ends, and `p.b`'s; `p.a`'s storage is not reused, and no bullet names a subobject whose complete
+  object's lifetime ended. Readings: (a) `p.a` is within its lifetime (no rule ends it), and `p.a`, a member access through the
+  glvalue `p`, which [basic.life]/8 lets "the properties of the glvalue that do not depend on its value" be used, reads 1; (b) a
+  subobject is within its lifetime only while its complete object is ([basic.life]/7's bullet "the pointer is used to access a
+  non-static data member" for `(&p)->a`, and the member access's object expression refers to an object outside its lifetime), so
+  the read is undefined. The same for `int buf[2] = {1, 2}; new (buf + 1) int[1]{5}; return buf[0];`.
+- **kijun**: not decided (MODEL.md 9.1's S69 [I]; `Alloc.partly`, `endedCase` and `partlyStop` in `formal/Cxx/Eval/Machine.lean`):
+  an access to, a member function call for and a delete-expression of such a subobject stop; an access to the object itself,
+  or to a subobject whose storage was reused, is undefined under both readings, and so is its implicit destruction
+  ([basic.life]/11, [class.dtor]/18). What would settle it: a sentence in [basic.life]/2 that the lifetime of a subobject ends
+  with its complete object's, or that it does not.
+- **Clang** (21.1.8, `-std=c++2c -pedantic-errors`): probes 1 and 2 accepted, exit 1 (the old value), at -O0 and -O2,
+  `-fsanitize=address,undefined` reporting nothing. The constant evaluator cannot show it: the float's or array's placement
+  new-expression is not a core constant expression, so the static_assert variant (probe 3) is rejected ("static assertion
+  expression is not an integral constant expression"), as kijun does.
+- **GCC** (16.2.0, same flags): the same (probe 3: "non-constant condition for static assertion").
+- Clang and GCC agree with each other and with reading (a); kijun stops where the readings differ.
+- **Status**: candidate Core issue (not checked). Probes: `tests/unclear/basic-life-2-partly-reused.{1,2,3}.cpp`;
+  `tests/run/later-storage-reuse-subobject-not-reused.cpp`, `later-storage-reuse-element-not-reused.cpp`.
+
+### [intro.object]/2, [basic.compound]/3: is an object created at a pointer past the end of a member the next member's corresponding direct subobject?
+
+- **Wording**: [intro.object]/2: "If an object is created in storage associated with a subobject e (which may or may not be
+  within its lifetime), the created object is a subobject of e's containing object if ... the storage for the new object
+  exactly overlays the storage location associated with e ... the new object is of the same type as e"; [basic.compound]/3's
+  note: "A pointer past the end of an object ... is not considered to point to an unrelated object of the object's type, even
+  if the unrelated object is located at that address". For `struct S { int a[2]; int b; } s; int* p = new (s.a + 2) int(4);`
+  the placement argument is past the end of `s.a` and represents the address of `s.b`. Readings: (a) /2 is about storage, and
+  the new int's storage is `s.b`'s, so it is `s.b`'s corresponding direct subobject and `s.b` designates it; (b) the creation is
+  "in storage associated with" `s.a`'s end, not with `s.b`, as the pointer does not point to `s.b`, so the new int is a complete
+  object and `s.b` keeps designating the old int, whose lifetime the reuse ended.
+- **kijun**: reading (a) (MODEL.md 9.1's S69 [I]; `exactObjs` and the candidates of `placeRegion`, by the bytes of the region):
+  probe 1 exits 8 (`tests/run/placement-new-past-end-next-member.cpp`). In a constant expression the new-expression is
+  [expr.const.core]/2's bullet, whose condition is about the pointer ("the placement argument ... points to an object that is
+  transparently replaceable"), and a past-the-end pointer points to no object: probe 2 is ill-formed.
+- **Clang** (21.1.8, `-std=c++2c -pedantic-errors`): probe 1 accepted, exit 8; probe 2 rejected ("static assertion expression
+  is not an integral constant expression").
+- **GCC** (16.2.0, same flags): probe 1 accepted, exit 8; probe 2 rejected ("non-constant condition for static assertion").
+- Clang and GCC agree with each other and with kijun.
+- **Status**: candidate Core issue (not checked). Probes: `tests/unclear/intro-object-2-past-end-argument.{1,2}.cpp`;
+  `tests/run/placement-new-past-end-next-member.cpp`.

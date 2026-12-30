@@ -42,9 +42,10 @@ theorem boundTemp_downcastRef (d : ClassId) (n : List Nat) (e : TExpr) :
   simp only [boundTemp, extendRoots_downcastRef]
   cases extendRoots false {} .keep e <;> rfl
 
+-- S69: by definitional unfolding (the equation lemmas of `Eval.evalR` exceed the default heartbeats since the allocations' new
+-- fields)
 theorem evalR_downcastRef (fuel : Nat) (c : Eval.Ctx) (cls : ClassId) (n : List Nat) (e : TExpr) :
-    Eval.evalR (fuel + 1) c (.downcastRef cls n e) = Eval.evalR fuel c (.downcast cls n e) := by
-  simp [Eval.evalR]
+    Eval.evalR (fuel + 1) c (.downcastRef cls n e) = Eval.evalR fuel c (.downcast cls n e) := rfl
 
 theorem extendObject_other (fuel : Nat) (g : Bool) (env : Env) (ty : Ty) (v : TExpr)
     (h1 : ∀ t i, v ≠ .build t i) (h2 : ∀ c a b, v ≠ .cond false c a b) (h3 : ∀ a b, v ≠ .comma a b) :

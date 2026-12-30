@@ -1453,7 +1453,12 @@ def catalogue : List Entry := [
     standard := "No object is transparently replaceable by an array of no elements (none is of its type with storage the new object exactly overlays), so the placement argument of `new (buf) int[0]` points to the first element of no such object and the new-expression is not a core constant expression (S66, docs/UNCLEAR.md)."
     behavior := "Clang 21 and GCC 16 accept the static_assert-declaration (the result equal to the placement argument, the old elements' values kept)."
     switch := none
-    clang := .has probed, gcc := .has probed, msvc := .unknown }
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "constexpr-placement-new-first-member", kind := .extension, rules := ["[expr.const.core]/2", "[basic.life]/9"]
+    standard := "A placement argument `&p` for a local `struct P { int a; int b; } p` points to `p`, which is not transparently replaceable by an `int` (not of its type), so `new (&p) int(5)` is not a core constant expression, though at run time the new object becomes `p.a`, its corresponding direct subobject ([intro.object]/2; S69)."
+    behavior := "GCC 16 accepts the static_assert-declaration (`p.a == 5`); Clang 21 rejects it."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown }
 ]
 
 /-- The catalogue and the dialects agree: where an entry is modelled and a compiler's

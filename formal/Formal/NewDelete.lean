@@ -72,17 +72,38 @@ end Elab
 
 namespace Eval
 
-theorem killOne_other (arr : Array Alloc) (i j : Nat) (h : i ≠ j) : (killOne arr i)[j]? = arr[j]? := by
+/-- S69: `killOne`'s fold over a storage root's region allocations touches only them. -/
+theorem killRegions_other (l : List Nat) (arr : Array Alloc) (j : Nat) (h : j ∉ l) :
+    (l.foldl killRegion arr)[j]? = arr[j]? := by
+  induction l generalizing arr with
+  | nil => rfl
+  | cons x xs ih =>
+    simp only [List.foldl_cons]
+    have hx : x ≠ j := fun e => h (e ▸ List.mem_cons_self ..)
+    have hxs : j ∉ xs := fun m => h (List.mem_cons_of_mem _ m)
+    rw [ih _ hxs]
+    unfold killRegion
+    split
+    · simp only [Array.set!]
+      exact Array.getElem?_setIfInBounds_ne hx
+    · rfl
+
+theorem killOne_other (arr : Array Alloc) (i j : Nat) (h : i ≠ j) (hr : ∀ a, arr[i]? = some a → j ∉ a.regions) :
+    (killOne arr i)[j]? = arr[j]? := by
   unfold killOne
   split
-  · simp only [Array.set!]
+  · rename_i a ha
+    rw [killRegions_other _ _ _ (hr a ha)]
+    simp only [Array.set!]
     exact Array.getElem?_setIfInBounds_ne h
   · rfl
 
-theorem killOne_live (arr : Array Alloc) (i : Nat) (a : Alloc) (h : arr[i]? = some a) :
+theorem killOne_live (arr : Array Alloc) (i : Nat) (a : Alloc) (h : arr[i]? = some a) (hr : i ∉ a.regions) :
     (killOne arr i)[i]? = some { a with live := false } := by
   unfold killOne
   rw [h]
+  simp only
+  rw [killRegions_other _ _ _ hr]
   simp only [Array.set!]
   have hi : i < arr.size := by
     rcases Nat.lt_or_ge i arr.size with hl | hl

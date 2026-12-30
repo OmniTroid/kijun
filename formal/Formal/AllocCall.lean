@@ -116,10 +116,10 @@ theorem deallocCall_null (prog : Program) (arr : Bool) (size align : Option Nat)
 
 theorem deallocCall_size (prog : Program) (arr : Bool) (a n sz : Nat) (nt : Bool) (s : State) (al : Alloc)
     (h : s.allocs[a]? = some al) (hl : al.live = true) (hc : al.call = some (n, arr)) (hn : al.noObj = true)
-    (ha : al.align = none) (hs : sz ≠ n) (hr : al.reusedBy = none) :
+    (ha : al.align = none) (hs : sz ≠ n) (hr : al.reusedBy = none) (hg : al.region = none) :
     ∃ m, (deallocCall prog arr (.whole a [] false) (some sz) none nt).run s = .error (.undefined m) s := by
   have hp : (Ptr.whole a [] false == Ptr.null) = false := rfl
-  simp [deallocCall, canonStart, hr, hp, getAlloc, allocOf, h, hl, hc, hn, ha, hs, ub, stop, bind, EStateM.bind, get, getThe,
+  simp [deallocCall, canonStart, regionBase, hg, hr, hp, getAlloc, allocOf, h, hl, hc, hn, ha, hs, ub, stop, bind, EStateM.bind, get, getThe,
     MonadStateOf.get, EStateM.get, pure, EStateM.pure, throw, throwThe, MonadExceptOf.throw, EStateM.throw, EStateM.run]
 
 theorem firstObj_spec (L : Layouts) (t : Target) (al : Alloc) (n : Nat) (ty : Ty) (hs : (L.sizeAlign t ty).1 ≤ n)

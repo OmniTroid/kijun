@@ -57,3 +57,4 @@ import Formal.NothrowNew
 import Formal.ArrayPlacement
 import Formal.AllocCall
 import Formal.ImplicitObj
+import Formal.StorageReuse
