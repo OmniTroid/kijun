@@ -1942,7 +1942,7 @@ def placeTarget (p : Ptr) (ty : Ty) : M Loc := do
   | none => pure ()
   | some k =>
     let pre := path.dropLast
-    -- [intro.object]/2: a base class subobject is potentially-overlapping ([intro.object]/8)
+    -- [intro.object]/2: a base class subobject is potentially-overlapping ([intro.object]/7)
     if baseStep L al.ty pre k then nope "points to a base class subobject, a potentially-overlapping subobject"
   if L.typeAt al.ty path != ty then nope "points to an object of another type than the allocated type"
   if path != [] then

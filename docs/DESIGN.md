@@ -708,6 +708,17 @@ constant-evaluated, constant and not.
   evaluation (`NotConstant.destruction`) where it evaluates the call, the destructor's invocation by `constDtor` as for an
   implicit destruction, and the lifetimes the calls end by the run-time machine's marks (`Alloc.ended`, MODEL 9.1), so a later
   access, a second destruction and an implicit destruction after an explicit call are undefined operations there too.
+- **[D]** (S62) Placement new-expressions (MODEL.md 9.2's S62 [D]): constant evaluation leaves a placement new-expression to the
+  constant mode, which decides [expr.const.core]/2's new-expression bullet (/2.20) where it evaluates it: a placement argument into
+  an object whose lifetime did not begin within the evaluation, or to no object transparently replaceable by the new one, is
+  `NotConstant.placementNew`. The non-allocating form `operator new(std::size_t, void*)` is performed by the machine itself, at run
+  time and in the constant mode, as [new.delete.placement]/2, /3 specify it (it returns its argument and "intentionally performs
+  no other action"), not by evaluating the header's body: /1 reserves it ("a C++ program may not define functions that displace
+  the versions in the C++ standard library"), so its behaviour is the specification's; considered: invoking the header's
+  `constexpr` definition, rejected as the library's function in the constant mode (`Env.constImpl`) would stop, and the call
+  would add parameter objects nothing observes. The deallocation function `operator delete(void*, void*)`, which
+  [expr.new]/27 calls when the initialization ends by an exception, is recorded on the node and performed the same way (no
+  action, /7).
 - Angelic rules (implicit object creation, integer-to-pointer) use
   candidate-set narrowing.
 - Evaluation contexts form a stack ([expr.const.reflect]/5). Effects on the
@@ -877,6 +888,37 @@ any header, the same in every dialect:
   have no events in the log and no point of declaration, so lookup of `std::type_info` would need a second
   source of declarations besides the log. When the subset can compile libc++'s `<typeinfo>`, its header and
   hooks replace this one.
+
+**[D] Built (S62): the implementation's `<new>` for the subset.** Placement new-expressions need `operator new(std::size_t,
+void*)` declared before them ([basic.stc.dynamic.general]/2's implicit declarations have no `void*` parameter), so the subset
+needs [new.syn]'s declarations long before it can compile libc++'s `<new>`. `lib/include/new`, written in the subset with an
+include guard and the same in every dialect, includes `__kijun/exception` and declares in `std` the typedef `size_t` (the
+target's `unsigned long`, LP64, [support.types.layout], as `hash_code`'s), `bad_alloc` and `bad_array_new_length` deriving from
+`exception` with the `what()` strings "std::bad_alloc" and "std::bad_array_new_length" ([alloc.errors], implementation-defined,
+libstdc++'s), `destroying_delete_t` with `destroying_delete`, `enum class align_val_t : size_t {}`, `nothrow_t` with its explicit
+defaulted default constructor, and `hardware_destructive_interference_size` and `hardware_constructive_interference_size`; and at
+global scope the allocation and deallocation functions of [new.syn]: the replaceable ones declared only, the non-allocating forms
+of [new.delete.placement] `constexpr` and defined (`return ptr;`, an empty body), all `noexcept` where [new.syn] has it.
+- **Policy entries of this component** (component 1): the two interference sizes are 64, what Clang's and GCC's libraries give on
+  x86_64 (probed, S62); the `what()` strings; `std::size_t` `unsigned long`.
+- **Origin.** The operator-function-ids `operator new`, `operator new[]`, `operator delete` and `operator delete[]` are accepted as
+  declarator-ids only from the implementation's headers (`Parse.declaratorN`, C++ `declarator`), as `operator==` of `type_info`
+  is; so is `noexcept` on a function that is not a member (`FunDef.noexcept`, recorded as non-throwing, `Env.nothrowFns`). A
+  program cannot declare an allocation or deallocation function, at namespace scope or in a class (both stop), so every one the
+  subset has is the header's, and the search in a class's scope ([expr.new]/13, /28) finds nothing. A use of one by its
+  operator-function-id in an expression stops (before S62 "expected an expression", a bug for these implicitly declared
+  functions).
+- **What the subset cannot declare.** `std::nothrow` (an `extern const` variable), `std::new_handler` (a pointer to function type)
+  with `get_new_handler` and `set_new_handler`, and the function template `std::launder` are left out. A lookup that finds
+  nothing for one of these names stops as not in the reference yet, naming it, instead of calling the program ill-formed:
+  qualified lookup in the namespace `std` of the global namespace, and unqualified lookup where that namespace is declared (a
+  using-directive could make it visible) (`Parse.newOmitted`, `newOmittedStop`, `State.isStdScope`, `State.stdDeclared`, by the
+  namespace's key, no read). Considered: a list active only while `<new>` is included, by its include guard; rejected because the
+  parser does not see macros, and because after `<typeinfo>` alone whether these names are declared is unspecified
+  ([res.on.headers]/1), so a stop is right there too.
+- **No library unit.** A placement new-expression without `<new>` is ill-formed ([expr.new]/20: no viable allocation function
+  among the implicit declarations), so no program needs the header's declarations without including it.
+- The allocating forms, `new[]` and delete-expressions stop (component 7 and MODEL.md 14).
 
 ## Limits
 
@@ -1116,7 +1158,10 @@ Where the work actually stands, and what was deliberately done out of order:
   [class.copy.assign]/7, [class.default.ctor]/2, /3, [class.dtor]/7, /8, /13), with their lifetimes in the machine and, in
   the constant mode, union members of polymorphic classes, no event, read or schema field new (S60), and explicit destructor
   calls and pseudo-destructor calls, with the lifetimes they end, in both parsers (the lookups of [basic.lookup.qual.general]/4),
-  semantic analysis, the machine and the constant mode, no event, read or schema field new (S61), and so is
+  semantic analysis, the machine and the constant mode, no event, read or schema field new (S61), and placement new-expressions
+  whose allocation function is `operator new(std::size_t, void*)` with the implementation's `<new>` (component 12), creating one
+  object in the storage of an object of its type, in both parsers, semantic analysis, the machine and the constant mode, no event,
+  read or schema field new (S62), and so is
   overloading of functions, member functions,
   constructors and assignment operators (S3, S4); templates are not.
 - Step 1 is built for what the subset uses (S6):

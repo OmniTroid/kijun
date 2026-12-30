@@ -996,7 +996,7 @@ struct Machine {
     }
     // [basic.life]/9: a const complete object a placement new-expression created is not transparently replaceable
     if (a.isConst) return nope("points into a const object that a placement new-expression created");
-    // [intro.object]/2: a base class subobject is potentially-overlapping ([intro.object]/8)
+    // [intro.object]/2: a base class subobject is potentially-overlapping ([intro.object]/7)
     if (l.pathN > 0 && baseStep(l, l.pathN - 1)) return nope("points to a base class subobject, a potentially-overlapping subobject");
     if (typeAt(a.ty, l.path, l.pathN) != ty) return nope("points to an object of another type than the allocated type");
     if (l.pathN > 0) {

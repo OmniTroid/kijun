@@ -864,6 +864,17 @@ variable and adds no entry (`vars_static_def`), and that two `local` keys of dis
 distinct entries (`vars_local_ne`). The table is printed after the table of functions (`events` mode),
 and both implementations must print the same (`tests/run/events.sh`).
 
+**[D]** (S62) The global allocation and deallocation functions ([basic.stc.dynamic.general]/2). The implementation's `<new>`
+declares them as functions of the global namespace with events and `FunId`s as any function's (keys `free("operator new", ...)`
+and the others, by their parameter-type-lists), the implicitly declared ones among them, which those declarations redeclare. The
+implicit declarations of a translation unit that has not included `<new>` get no event and no entry: a new-expression whose
+search finds no declaration (`Env.globalFns`) is decided as if it had found `operator new(std::size_t)` and `operator
+new(std::size_t, std::align_val_t)`, a non-placement one selecting the first (an allocating form, a stop) and a placement one
+having no viable function (ill-formed), since no placement argument converts to `std::align_val_t`, a scoped enumeration no
+declaration before the point declares ([conv.integral]/1). Considered: entries the table gets at the start of every unit;
+rejected because the functions' parameter types name `std::align_val_t`, an enumeration that would need an entity no event
+declares, and every log and table of a program without a new-expression would change.
+
 ## 4. Types and expressions: three relations
 
 ```
@@ -1857,6 +1868,52 @@ evaluators call it undefined, catalogue `pseudo-destructor-block-exit-constant`)
 copies the entries with the states (`termCopy`). An allocation without entries, every allocation of a program without explicit
 destructor calls and pseudo-destructor calls, behaves exactly as before (`Formal/DtorCall.lean`: `endedAlong_nil`,
 `endedWithin_nil`, `stateOf_ended`).
+
+**[D]** (S62) The reuse of storage by placement new-expressions (`TExpr.placementNew`, C++ `TK::PlacementNew`). The machine
+evaluates the placement argument, performs `operator new(std::size_t, void*)` itself (it returns its argument,
+[new.delete.placement]/2, /3; DESIGN.md component 7), and a null pointer value is undefined ([expr.new]/22). The object `o` the
+argument points to (`placeTarget`) must be of the allocated type ignoring cv-qualification, a complete object or a subobject that
+is not potentially-overlapping (a member, an element, a member of a union, active or not) whose containing object is within its
+lifetime ([intro.object]/2: no `Alloc.ended` entry at or above it, the unions above it active, its construction state
+constructed or untracked), and not under construction or destruction: then the new object is `o`'s complete object or its
+corresponding direct subobject, at the same allocation and path, and `o` is transparently replaceable by it ([basic.life]/9),
+so names, pointers and references to `o` designate it (/10) with no change to them ([D]: the machine reuses the path; considered:
+a new allocation with a forwarding entry, rejected as every glvalue and pointer would need it). Every other case stops, naming
+it (another type, storage of `unsigned char` arrays, a base class subobject, past the end, storage whose duration has ended, a
+subobject of an object outside its lifetime, an object under construction or destruction, a const object a placement
+new-expression created, a const-qualified allocated type in a subobject's storage); a const complete object with static or
+automatic storage duration (`Alloc.const` without `Alloc.constNew`: variables, parameters, temporaries a reference to const
+binds, string literal objects), or a subobject of one, is undefined ([basic.life]/12; the subset has no `mutable`). Then the
+storage is reused, after the allocation function returns and before the new-initializer is evaluated ([basic.life]/2,
+`reuseAt`): a member of a union becomes its active member (`setActive`, which ends the lifetime of the member active before
+without its destructor, [class.union.general]/5, /6); `o`'s lifetime ends with no destructor run ([basic.life]/6); its cells
+lose their values and are marked indeterminate (`Alloc.indet`, C++ `Cell::indet`), and the construction states, `Alloc.ended`
+and `Alloc.vacant` entries at or below it are gone. The initialization runs in place as a declaration's (`declSteps`, `initList`
+item by item, `initKnown`), its zero-initialization first keeping the marks so that a read of the storage before the
+new-initializer writes it is undefined ([basic.life]/2's example `new(&x) S(x.m)`, /10's "once the lifetime of the new object
+has started"); the marks of the cells it leaves unwritten go when it is complete if it zero-initialized, and stay otherwise.
+**[I]** (docs/UNCLEAR.md) An object a placement new-expression default-initializes has dynamic storage duration
+([expr.new]/10), so its bytes have indeterminate values ([basic.indet]/1's first bullet), not the values the old object left
+("retains its initial value": no storage was obtained): a read is undefined ([basic.indet]/2; GCC at -O2 and both constant
+evaluators agree, Clang's binaries keep the old value); a copy of a class object with such cells and an unsigned char read of
+one, which the cells cannot tell from erroneous values, stop. **[I]** (docs/UNCLEAR.md) The object created in the storage of a
+const member keeps the member's constness (`ClassLayout.constMembers`): a modification through the new-expression's result is
+undefined ([dcl.type.cv]/4; GCC's constant evaluator agrees). **[I]** (docs/UNCLEAR.md) An object created in the storage of a
+member of an object under construction is not its subobject, the containing object's lifetime not having begun
+([intro.object]/2, [basic.life]/2): a stop at run time, not a constant expression (Clang and GCC take it for the member). A const
+complete object created by a placement new-expression is const from the end of its initialization (`Alloc.const` with
+`Alloc.constNew`: dynamic storage duration, so [basic.life]/12 does not apply to its storage), and the name of the object it
+replaced designates it, so a modification is undefined. When the initialization ends by an exception, the subobjects known to
+be initialized are destroyed ([except.ctor]/3), the deallocation function `operator delete(void*, void*)` is called with no
+effect ([expr.new]/27, [new.delete.placement]/7), and the storage holds no object (`vacate`): a member of a union leaves its
+union without an active member, any other place gets an `Alloc.ended` entry and an `Alloc.vacant` one ([D]: considered, the
+construction states; rejected as untracked objects inherit their states and scalars have none, as for S61's entries), so an
+access is undefined ([basic.life]/8, `checkEnded` naming the placement new-expression) and so is an implicit destruction of an
+object of class type there ([basic.life]/11, "another object of the original type does not occupy that same storage location";
+for a trivial destructor [class.dtor]/18, S61's [I]). Afterwards block exit, full-expressions, termination and plans of
+destruction destroy the new object as the original (`checkDestroyEnded` finds no entry). An allocation untouched by a placement
+new-expression has no `vacant` or `indet` entry and behaves exactly as before (`Formal/PlacementNew.lean`: `vacantAlong_nil`,
+`indet_nil`, `stateOf_new`, `clearRange_outside`, `filterBelow_keeps`).
 
 ### 9.2 Constant evaluation
 
@@ -2992,6 +3049,26 @@ variant member and make another member active are constant expressions (static_a
 namespace-scope object whose constexpr constructor does it is constant-initialized ([basic.start.static]/2,
 `constexpr-dtor-call-order.cpp`); a virtual destructor called through a base class pointer runs the final overrider in the
 constant mode as at run time.
+
+**[D]** (S62) [expr.const.core]/2.20, the new-expression bullet: "a new-expression, unless ... the selected allocation function
+is a non-allocating form with an allocated type T, where the placement argument ... points to an object that is transparently
+replaceable by the object created by the new-expression ..., and the placement argument points to storage whose duration began
+within the evaluation of E". `whyNot` gives a placement new-expression to the constant mode (`Formal/PlacementNew.lean`'s
+`whyNot_placementNew`), which runs it as at run time (9.1's S62 [D]) and decides the bullet in `placeTarget`: a placement
+argument into an allocation of an object whose lifetime did not begin within the evaluation (an outside object, or the
+unspecified object of a reference not usable) is the new `NotConstant.placementNew` (C++ `NotConst::PlacementNew`), and so is
+every case the run-time machine stops on that the bullet decides, there being no object transparently replaceable by the new
+one ([basic.life]/9): another type, a base class subobject (potentially-overlapping, [intro.object]/7), past the end, storage
+whose duration has ended, a subobject of an object outside its lifetime (the new object is complete then, [intro.object]/2), a
+const complete object; a null placement argument, a const complete object with automatic storage duration ([basic.life]/12) and
+a read of an indeterminate value are undefined operations (`NotConstant.operation`). An object under construction or
+destruction and a const-qualified allocated type in a subobject's storage stop. So constexpr functions that switch a union's
+active member with placement new ([class.union.general]/6), re-create locals, array elements, members and polymorphic objects
+are constant expressions, and a namespace-scope variable initialized by one is constant-initialized
+(`constexpr-placement-new-constant-init.cpp`). Catalogue: `constexpr-placement-new-const-object` (GCC accepts),
+`constexpr-placement-new-const-member` (Clang rejects), `constexpr-placement-new-default-init-write` (GCC rejects),
+`constexpr-placement-new-const-modification`, `constexpr-placement-new-base-subobject`,
+`constexpr-placement-new-member-under-construction` (Clang and GCC accept).
 
 ### 9.3 Nondeterminism in reference mode
 
@@ -4382,6 +4459,33 @@ Destructors and the end of lifetimes (`destroyObj`, `fullExprD` and `destroyAll`
   (typedef-names, `const`, member typedefs, names hidden by variables, `N::S::~S`, `::T::~T`, parenthesized), pseudo-destructors
   of every scalar kind, `this->~X()` and `X::~X()`, and the ill-formed forms (a deleted, private or protected destructor, another
   class or type, `~int`, not called, an array, a namespace qualifier, a private member typedef) agree with the draft.
+- **[D]** (S62) Placement new-expressions ([expr.new], [new.delete.placement]) with the implementation's `<new>` (DESIGN.md
+  component 12). Parsing (both parsers, `Parse.newExpr`, C++ `newExpr`): a new-expression is a unary-expression taken only at the
+  keyword `new`, after `::` or not (`Formal/PlacementNew.lean`); a `(` after `new` begins a new-placement unless the
+  parenthesized tokens are a nofun-type-id ([dcl.ambig.res]/2's note); then the parenthesized nofun-type-id or a new-type-id, the
+  longest sequence of ptr-operators (/3), and the new-initializer, `( expression-list opt )` or a braced-init-list:
+  `Expr.newE` (C++ `EKind::NewE`) with the point where it appears; a noptr-new-declarator (an array), a placeholder type and a
+  braced-init-list in the new-placement stop, a function type in the parentheses is ill-formed. No event, read or schema field.
+  Semantic analysis (`.newE` of `elabExprCore`, C++ `Sema::newExpr`): the allocated type a complete object type, not void, a
+  reference or function type, an incomplete or abstract class ([expr.new]/1); the argument list of the allocation function, the
+  size as a `std::size_t` prvalue and the new-placement's expressions (/20); the allocation function's name searched for in the
+  global scope at the point (/13, `Env.globalFns`, the read `names` of `fnsIn`; [D] the search in the class's scope first finds
+  nothing: no class of the subset can declare an allocation function, the member declaration stopping); overload resolution
+  by `Overload.lean` on the header's functions, ill-formed without a viable one or with an ambiguity; a selected allocating form
+  stops, naming it; [D] /20's second resolution with an argument of type `std::align_val_t` is not run, since among <new>'s
+  functions it never finds one where the first found none (those taking `std::align_val_t` second take after it what another
+  takes after its first). The placement argument copy-initialized to `void*` ([expr.call]/7); the initialization of the object
+  ([expr.new]/24: default-initialization, `const` needing a const-default-constructible type, [dcl.init.general]/7; otherwise
+  direct-initialization by the new-initializer, `()` value-initialization, `newInits`, C++ `initFor`, `parenInit`,
+  `valueInitOf`, `dmiInits`), its temporaries the full-expression's, a reference member bound to one not extending it
+  ([class.temporary]/6); no destructor is potentially invoked (/26 asks it for arrays only); the deallocation function /28 to /30
+  select, `operator delete(void*, void*)`, recorded. A prvalue of type pointer to the allocated type with its cv-qualification
+  (/11). The sequencing step: the placement argument, the allocation call, then the initialization's own orders (/25). The
+  machine: MODEL 9.1's S62 [D]; the constant mode: 9.2's. Probes of Clang 21 and GCC 16 (`tests/run`, `placement-new-*`,
+  `constexpr-placement-new-*`, the `ill-` and `later-` programs): [class.union.general]/6's example, [basic.life]/10's
+  `C::operator=` example, destroy-and-recreate at block and namespace scope, scalars, elements, members, polymorphic objects, a
+  reference member's temporary in a new-initializer, and the ill-formed forms agree with the draft; their deviations in
+  constant evaluation are in the catalogue (9.2).
 - A pure-specifier on a destructor or another
   member function that is not virtual is ill-formed ([class.mem.general]/17); since a function is
   virtual also by overriding ([class.virtual]/1), that is decided at the class's closing brace
@@ -5240,8 +5344,8 @@ union cases of the initializers in `formal/Cxx/Sema/Elab.lean`; `checkActive`, `
 - **[D]** (S61) A variant member's lifetime also ends by an explicit destructor call ([class.union.general]/6's example's
   `u.m.~M()`; the destructor section's S61 [D], MODEL 9.1): the union is then without an active member, and an assignment makes a
   member active by /5 (a member of a class type with a non-trivial default constructor not: placement new-expressions, /6's
-  other half, are not in the reference yet, `later-placement-new-union-member.cpp`); a pseudo-destructor call does the same for
-  a member of scalar type. Clang 21 and GCC 16 agree on every run test (`dtor-call-*`, `pseudo-dtor-*`), each with the
+  other half, in since S62, `placement-new-union-member.cpp`, `placement-new-union-example.cpp`); a pseudo-destructor call does
+  the same for a member of scalar type. Clang 21 and GCC 16 agree on every run test (`dtor-call-*`, `pseudo-dtor-*`), each with the
   variant members of unions with user-provided constructors and destructors, since they keep the rules before P3074R7.
 
 Inheritance (S15 for several base classes, S16 for virtual base classes; `baseSpecifier` and
@@ -7316,6 +7420,9 @@ Interim simplifications, each to be replaced as the build order advances:
   the end of the lifetimes explicit destructor calls and pseudo-destructor calls gave the objects within it (`Alloc.ended`);
   (S61) which object an explicit destructor call ends the lifetime of and how (`endLifetime`: the union's active member, or an
   entry of `Alloc.ended`), and which implicit destructions are undefined after one (`checkDestroyEnded`, MODEL 9.1's [I]s);
+  (S62) which object a placement new-expression's argument points to and whether it is replaced (`placeTarget`), the reuse of
+  its storage (`reuseAt`: the union member made active, the old object's lifetime ended, its cells indeterminate) and the place
+  an exception leaves without an object (`vacate`);
   that an object with static storage duration of class type that a constructor initializes
   dynamically starts Unconstructed, from `TGlobal.unconstructed`, and the places of a plan of
   destruction's states (before the body, after `DtorPlan.members` of its parts, at the end);

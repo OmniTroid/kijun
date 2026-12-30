@@ -151,7 +151,8 @@ DESIGN.md, build order).
   expressions (S58, below); and block variables with static storage duration of reference type and those first initialized
   during termination (S59, below); and union members of classes with non-trivial special members by the draft's
   variant-member rules, with union members of polymorphic classes in constant evaluation (S60, below); and explicit destructor
-  calls and pseudo-destructor calls, with the lifetimes they end (S61, below).
+  calls and pseudo-destructor calls, with the lifetimes they end (S61, below); and placement new-expressions with the
+  implementation's `<new>`, the reuse of storage and transparently replaceable objects (S62, below).
   `tests/run/run.py` checks each
   program's result against its expectation and against binaries built by the
   compilers.
@@ -1691,10 +1692,47 @@ DESIGN.md, build order).
   `pseudo-destructor-block-exit-constant` (Clang and GCC, against the [I]). docs/UNCLEAR.md: [class.dtor]/18 against
   [basic.life]/11 for trivial destructors, [stmt.dcl]/2 for scalars after a pseudo-destructor call, [basic.lookup.qual.general]/1
   against its /4's examples (scalar nested-name-specifiers).
-- Next: placement new-expressions with the implementation's `<new>` (`operator new(std::size_t, void*)`, [expr.new],
-  [new.delete.placement]; [class.union.general]/6's way to change the active member to a class type,
-  `later-placement-new-union-member.cpp`, and [basic.life]'s reuse of storage, after which the implicit destruction at block exit
-  is defined again: `Alloc.ended`'s entries removed by the new object); `~decltype(...)` in destructor names with `decltype`
+- Placement new-expressions with the implementation's `<new>` (S62, DESIGN.md components 7 and 12, MODEL.md 3, the destructor and
+  union sections, 9.1, 9.2 and 14): `lib/include/new` in the subset (`std::size_t` as `unsigned long`, `bad_alloc`,
+  `bad_array_new_length`, `destroying_delete_t`, `align_val_t`, `nothrow_t`, the interference sizes 64, policy entries; the
+  allocation and deallocation functions of [new.syn], the non-allocating forms `constexpr` and defined), its operator-function-ids
+  and `noexcept` on functions that are not members accepted by origin only (`Parse.declaratorN`, `FunDef.noexcept`); the names it
+  cannot declare (`nothrow`, `new_handler`, `get_new_handler`, `set_new_handler`, `launder`) stop when a lookup finds nothing
+  (`Parse.newOmitted`, `State.isStdScope`, `State.stdDeclared`); a use of `operator new`/`operator delete` by its
+  operator-function-id stops (before, "expected an expression", a bug). Both parsers: a new-expression at the keyword `new`, after
+  `::` or not (`Parse.newExpr`, C++ `newExpr`; `Expr.newE`, `EKind::NewE` with its point), [dcl.ambig.res]/2's note for the `(`
+  after `new`, arrays and placeholders stopping; no event, read or schema field. Semantic analysis (`.newE`, C++ `Sema::newExpr`):
+  [expr.new]/1's allocated type, /20's argument list and overload resolution on the global search's functions at the point
+  (`Env.globalFns`; without `<new>` the implicit declarations of [basic.stc.dynamic.general]/2, which no placement argument fits,
+  MODEL 3 [D]), an allocating form a stop, the initialization of /24 (`newInits`), the deallocation function of /28 to /30
+  recorded: `TExpr.placementNew` (C++ `TK::PlacementNew`), a prvalue of type pointer to the allocated type with its cv. The
+  machine (`placeTarget`, `reuseAt`, `vacate`): the non-allocating form performed by the machine, null undefined
+  ([expr.new]/22), the object of the allocated type a complete object or a subobject that is not potentially-overlapping of an
+  object within its lifetime ([intro.object]/2) replaced at its path ([basic.life]/9, /10), its storage reused before the
+  new-initializer ([basic.life]/2: the union member made active, the cells indeterminate, `Alloc.indet`, C++ `Cell::indet`;
+  states, ends of lifetimes and vacant places gone), a const complete object with static or automatic storage duration undefined
+  (/12), an exception leaving the storage without an object (`Alloc.vacant`; [basic.life]/8, /11); every other case a stop naming
+  it. Constant mode: [expr.const.core]/2.20's bullet, `NotConstant.placementNew` (C++ `NotConst::PlacementNew`). [I]s
+  (docs/UNCLEAR.md): a default-initialized new object's value indeterminate ([basic.indet]/1); the object in a const member's
+  storage const; a member of an object under construction not replaced ([intro.object]/2). Bug fixed: `operator new(4)` was called
+  ill-formed (now a stop). Every earlier outcome, message, layout and log of both tools is unchanged but those of the three
+  programs that stopped on `new` or `#include <new>` (`later-placement-new-union-member.cpp`, now `placement-new-union-member.cpp`,
+  running; `later-new-array.cpp` and `later-new-delete.cpp`, stops narrowed). `Formal/PlacementNew.lean` (`unary_new`,
+  `unary_global_new`, `unary_keyword_other`, `placementParams_eq`, `whyNot_placementNew`, `vacantAlong_nil`, `indet_nil`,
+  `stateOf_new`, `clearRange_outside`, `filterBelow_keeps`) proves the cheap properties; the S56 to S61 proofs and
+  `constInit_mono` hold unchanged. Catalogue: `constexpr-placement-new-const-object`, `constexpr-placement-new-default-init-write`
+  (GCC), `constexpr-placement-new-const-member` (Clang), `constexpr-placement-new-const-modification`,
+  `constexpr-placement-new-base-subobject`, `constexpr-placement-new-member-under-construction` (Clang and GCC). docs/UNCLEAR.md:
+  [basic.indet]/1 for placement new into existing storage, [intro.object]/2 for an object under construction,
+  [basic.type.qualifier]/1 for a const member's storage.
+- Next: dynamic storage duration: non-placement new-expressions and delete-expressions with the allocating forms of `<new>`
+  (`later-new-delete.cpp`, `later-placement-new-nonplacement.cpp`; [expr.delete], [basic.stc.dynamic.allocation], `std::bad_alloc`,
+  and [expr.const.core]/2.20's first sub-bullet); `new[]` and array placement new (`later-new-array.cpp`); storage provided by
+  arrays of `unsigned char` and `std::byte` and objects of other types in an object's storage, which need byte-level memory
+  (`later-placement-new-unsigned-char-storage.cpp`, `later-placement-new-other-type.cpp`), with `std::launder`
+  (`later-placement-new-launder.cpp`) and base class subobjects (`later-placement-new-base-subobject.cpp`); the placement new
+  stops S62 leaves (an object under construction or destruction, a const-qualified type in a subobject's storage, past-the-end
+  arguments); `~decltype(...)` in destructor names with `decltype`
   (GCC 16 rejects `u.s.~decltype(u.s)()`, Clang accepts it); then the rest of slice 4 of the constant evaluation of calls
   (DESIGN.md component 7's [D]; slices 1 to 3 are S52 to S56): the static_assert-message that is an expression
   (`later-static-assert-message-expression.cpp`), exceptions thrown and caught within an evaluation (the snapshot's exception

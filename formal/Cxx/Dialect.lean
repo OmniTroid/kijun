@@ -1099,8 +1099,8 @@ def catalogue : List Entry := [
     behavior := "Clang 21 and GCC 16 accept the static_assert-declaration, the modification evaluated."
     switch := none
     clang := .has probed, gcc := .has probed, msvc := .unknown },
-  { id := "constexpr-placement-new-base-subobject", kind := .extension, rules := ["[expr.const.core]/2", "[intro.object]/2", "[intro.object]/8", "[basic.life]/9"]
-    standard := "A base class subobject is potentially-overlapping ([intro.object]/8), so an object created in its storage is no subobject of the derived object ([intro.object]/2) and the base class subobject is not transparently replaceable by it ([basic.life]/9): the placement new-expression is not a core constant expression ([expr.const.core]/2's new-expression bullet), and its static_assert-declaration is ill-formed (S62)."
+  { id := "constexpr-placement-new-base-subobject", kind := .extension, rules := ["[expr.const.core]/2", "[intro.object]/2", "[intro.object]/7", "[basic.life]/9"]
+    standard := "A base class subobject is potentially-overlapping ([intro.object]/7), so an object created in its storage is no subobject of the derived object ([intro.object]/2) and the base class subobject is not transparently replaceable by it ([basic.life]/9): the placement new-expression is not a core constant expression ([expr.const.core]/2's new-expression bullet), and its static_assert-declaration is ill-formed (S62)."
     behavior := "Clang 21 and GCC 16 accept the static_assert-declaration, reading the new object's value through the derived object."
     switch := none
     clang := .has probed, gcc := .has probed, msvc := .unknown },
