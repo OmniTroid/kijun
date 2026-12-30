@@ -884,6 +884,16 @@ alternative: `operator new(std::size_t, std::align_val_t)` takes two arguments, 
 for its implicit declaration ([expr.delete]/9's selection, DESIGN.md component 1). The machine performs both functions itself
 (DESIGN.md component 7's S63 [D]), so nothing reads the `FunId`s but the record of what was selected.
 
+**[D]** (S64) The array forms likewise: without `<new>` the search for `operator new[]` finds nothing, and an array
+new-expression selects the implicit `operator new[](std::size_t)` (`operator new[](std::size_t, std::align_val_t)` takes two
+arguments and the subset has no new-extended alignment), recorded as `none` on `TExpr.newArray` (C++ `TK::NewArray`'s `fn`
+NONE); where `<new>` declares the four forms before the point, overload resolution on `(std::size_t)` selects `operator
+new[](std::size_t)` by its `FunId` (`Formal/NewArray.lean`'s `header_one_param`). The deallocation function of an array delete
+expression and of an array new-expression's exception path is `Env.usualDeallocArray`'s: `operator delete[](void*,
+std::size_t)` for elements of a class with a non-trivial destructor ([expr.delete]/9), otherwise `operator delete[](void*)`,
+the policy's choice of the unspecified case (DESIGN.md component 1), by its `FunId` where `<new>` declares it, `none` for its
+implicit declaration. The machine performs both (DESIGN.md component 7's S64 [D]).
+
 ## 4. Types and expressions: three relations
 
 ```
@@ -1961,6 +1971,43 @@ its boolean conversion and comparisons treat it as the pointer to its object (S5
 1). A placement new-expression into storage of dynamic storage duration reuses it as S62 reuses any storage, and the
 delete-expression destroys the new object. An allocation not of dynamic storage duration behaves exactly as before
 (`Formal/NewDelete.lean`: `killOne_other`, `killOne_live`, `leaked_none`).
+
+**[D]** (S64) Array objects with dynamic storage duration (`TExpr.newArray`, `TExpr.deleteArray`; C++ `TK::NewArray`,
+`TK::DeleteArray` with `Program.newArrs`). An array new-expression whose allocation function is `operator new[](std::size_t)`
+evaluates its bound first when it is not a core constant expression ([expr.new]/8, the allocation function's argument): a value
+less than zero before its conversion to std::size_t, a size of the allocated object over the implementation-defined maximum
+(DESIGN.md component 1's `maxObjectSize`, 2^63 - 1 bytes), or a new-initializer providing for more elements than the value
+is invalid (`newArrayValid`), and the new-expression then allocates nothing and evaluates `Program.badArrayNewLength`, the
+`throw std::bad_array_new_length()` semantic analysis elaborated at the end (`badCast`'s pattern; without `<new>` none, and an
+invalid value stops, DESIGN.md component 12). Otherwise it makes one allocation of the type "array of n T" with the value `n`
+(the machine's `Ty.array`; one larger than the machine's capacity, `newArrayCellLimit` cells, is a `limit`, never attempted),
+marked `Alloc.dynamic` and `Alloc.arrayNew` (C++ `Alloc::arrayNew`), its cells indeterminate; then the first `k` elements, those
+the new-initializer provides for, are initialized by its initializations (zeroed first where a declaration's would be), and
+every later element as [expr.new]/9's hypothetical element: copy-initialized from an empty initializer list for a
+braced-init-list (zero, then default member initializers, as aggregate initialization initializes an element without a
+clause, [dcl.init.aggr]/6.2), value-initialized for `()`, default-initialized without a new-initializer, each recorded known to
+be initialized once complete (`TExpr.done`), the later elements of a class with constructors unconstructed until theirs
+([class.cdtor]/1). An exception leaving an element's initialization destroys the completed elements in the reverse order of
+their construction ([except.ctor]/3), deallocates the storage ([expr.new]/27) and goes on. An array of const elements is a const
+object from the end of its initialization. The result is the pointer to element 0 (`Ptr.elem a [] 0 n`), and for `n` 0 the
+pointer past the end of the array object of no elements. **[D]** An array of no elements is no type of the language
+([dcl.array]/1: a bound greater than zero), but an array new-expression creates such an array object ([expr.new]/8): the machine
+represents it as an allocation of type "array of 0 T" with no cells, so every indirection through its result is past the end
+(undefined, [basic.compound]/3), pointer arithmetic gives only `p + 0`, and an array delete expression deletes it. **[I]**
+(docs/UNCLEAR.md) Two such results compare by [expr.eq]/4.1: each pointer represents the address one past the end of its array
+object and, by the letter, the address of that complete object too, so `new int[0] != new int[0]` is unspecified (a stop at run
+time, not constant in a constant evaluation), though Clang's and GCC's binaries give unequal addresses
+([basic.stc.dynamic.allocation]/2). Never destroyed implicitly, as S63's objects. An array delete expression evaluates its
+operand; the null pointer value does nothing; otherwise, undefined with the rule in the message: a pointer into an allocation not
+of dynamic storage duration, into one a non-array new-expression made, or to anything but the initial element of the array
+object a previous array new-expression gave (another element, a member's or a variable's array: [expr.delete]/2; a placement
+new-expression's result is excluded by /2 itself, "whose allocation function was not a non-allocating form"), into storage
+already deallocated ([new.delete.array]/9), or a pointer to a base class subobject of the initial element (/3: the static type
+of the elements not similar to their dynamic type, a virtual destructor notwithstanding). Then each element is destroyed in
+order of decreasing address (/5: `destroyObj` on the array type, S61's checks included: an element an explicit destructor call
+ended is [class.dtor]/18's, `Formal/NewArray.lean`'s `destroy_reverse`), a destructor that throws calls `std::terminate`, and
+the storage is deallocated (`kill`). A single-object delete expression of an array new-expression's pointer is undefined with
+/2's own message (`Alloc.arrayNew`; before S64 no allocation had the mark, `Formal/NewArray.lean`'s `alloc_not_arrayNew`).
 
 ### 9.2 Constant evaluation
 
@@ -3144,6 +3191,23 @@ termination (S58's pass) a pointer value into a still allocated object of dynami
 destruction is decided stops, naming the case: the constant mode does not represent such an object as one whose lifetime did not
 begin within the evaluation (`later-new-termination-constant-destruction.cpp`). Catalogue: `constexpr-delete-null-pointer`
 (Clang and GCC), `constexpr-delete-base-non-virtual` (GCC accepts).
+
+**[D]** (S64) The array forms: `whyNot` gives `TExpr.newArray` and `TExpr.deleteArray` to the constant mode
+(`Formal/NewArray.lean`'s `whyNot_newArray`, `whyNot_deleteArray`), which runs them as at run time (9.1's S64 [D]): an array
+allocation made within the evaluation and still live at its end is `NotConstant.newStorage`, an array delete expression of
+storage not allocated within it `NotConstant.deleteStorage`, the mismatched forms (`delete` of an array new-expression's
+pointer, `delete[]` of a non-array one's) and the other undefined cases `NotConstant.operation`, reads past the end and of
+indeterminate elements the machine's existing cases. A bound that is itself a potentially evaluated core constant expression
+with an invalid value makes the program ill-formed at semantic analysis ([expr.new]/8's first sub-bullet), even in a branch
+never evaluated; **[D]** (docs/UNCLEAR.md, reading (a)) a bound that is not one by itself but has an invalid value in a constant
+evaluation (`new int[n]` with `n` a parameter of a constexpr function) makes the new-expression throw: where no definition of
+`std::bad_array_new_length` is reachable (the implementation's `<new>` not included before the point, `Consts.badArrayNewLength`)
+it is `NotConstant.badArrayNewLengthUnreachable` ([expr.const.core]/2's "a ... new-expression that would throw an exception where
+no definition of the exception type is reachable"), otherwise `NotConstant.badArrayNewLength` ("a construction of an exception
+object" no handler of the evaluation destroys), and within a try block of the evaluation a stop (slice 4, as `constThrow`; GCC
+16 accepts such a handler, `tests/unclear/expr-new-8-constant-evaluation.2.cpp`). Catalogue: `constexpr-delete-array-base` (GCC
+accepts a `delete[]` through a base class), `constexpr-new-array-char-runtime-bound` (GCC rejects, or stops with an internal
+compiler error on, an array of char with a run-time bound and fewer initializers).
 
 ### 9.3 Nondeterminism in reference mode
 
@@ -4591,6 +4655,47 @@ Destructors and the end of lifetimes (`destroyObj`, `fullExprD` and `destroyAll`
   (a second base, a virtual base class), an exception from a constructor, `delete this`, the null pointer value, a destructor
   that throws, the comparisons after deallocation, the order of dynamic initialization, and the constant forms agree with the
   draft; their deviations are in the catalogue.
+- **[D]** (S64) Array new-expressions and array delete expressions ([expr.new], [expr.delete], [new.delete.array]). Parsing
+  (both parsers): after the new-type-id's ptr-operators a noptr-new-declarator, `[ expression ]` (the grammar's `expression`,
+  so `new int[a, b]` is a comma expression) or `[ ]`, then `[ constant-expression ]`s, literals only (`arraySuffix`, the others
+  a stop); a parenthesized nofun-type-id of an array type (`new (int[2])`, `new (int[])`), its first bound a literal or
+  omitted; `delete [ ]` cast-expression the array delete expression ([expr.delete]/1, `Formal/NewArray.lean`'s
+  `deleteExpr_array_iff`). [D] Two `Expr` forms of their own, `Expr.newArr` (whether `::`, the new-placement, the elements'
+  const, the element type with the later bounds applied, the first bound's expression or none, whether it is the type-id's) and
+  `Expr.deleteArr`, beside S62's and S63's, which kept their proofs; C++ `EKind::NewE` and `EKind::DeleteE` with `newArr` (the
+  C++ tool has no proofs to keep). No event, read or schema field. Semantic analysis of `.newArr` (C++ `Sema::newArrayExpr`):
+  the element type's checks (`allocatedTypeError`: an array of void, of references, of an incomplete or abstract class
+  ill-formed; `checkTy` for later bounds of zero, [expr.new]/6, the clang and gcc dialects' zero-length arrays allowed); /26: for
+  elements of class type (or arrays of them) the destructor potentially invoked, deleted or inaccessible ill-formed (catalogue
+  `new-array-deleted-destructor`, GCC accepts); the number of elements the new-initializer provides for (`countElems`, a
+  string-literal's units with its '\0'); the bound: omitted (/7: no new-initializer ill-formed; `()` a stop, docs/UNCLEAR.md;
+  otherwise the count), or converted to std::size_t (/8: an integral or unscoped enumeration type; a scoped enumeration, a
+  pointer, `std::nullptr_t` or a class without conversion functions ill-formed with the rule, catalogue
+  `new-array-scoped-enum-bound`; a floating-point type a stop, docs/UNCLEAR.md), and when a potentially evaluated core constant
+  expression (`Env.constValue`, the constant mode included; a stop where that cannot be decided) its invalid values ill-formed
+  with the rule (less than zero, over the maximum size, more initializers than elements); in an unevaluated operand a stop. The
+  initializations: the first `k` elements by `newInits` on "array of k T" (the new-initializer's), the rest by
+  `newRestInits` (/9's hypothetical element), elaborated with a bound evaluated at run time always (so `new S[n]{1, 2}` needs
+  `S` copy-initializable from `{}`), with a constant bound only for elements the new-initializer does not provide for (so `new
+  S[2]{1, 2}` does not); a parenthesized expression-list and `()` for an array of arrays stop. The allocation function: the
+  global search's `operator new[]` by overload resolution on `(std::size_t)` (the implicit declaration where it finds nothing,
+  MODEL 3's S64 [D]); another selected form stops; the deallocation function of the exception path `Env.usualDeallocArray`. The
+  node `TExpr.newArray` (C++ `TK::NewArray`): element type, elements' const, placement argument (none: the array placement form
+  stops, CLAUDE.md "Next"), the bound's expression or none, the constant bound, `k`, the zero flags and both lists, the
+  functions; a prvalue of type pointer to `T` (/11). [D] One node for constant and run-time bounds, not `TExpr.newObj`
+  generalized: a constant bound's node never builds an initialization of `n` elements in semantic analysis (the hypothetical
+  element's list is run once per later element), so `new char[1ul << 40]` costs nothing before the machine's limit. Semantic
+  analysis of `.deleteArr` (C++ `Sema::deleteArrayExpr`): S63's checks on the operand (class, `void*`, function pointer, integer,
+  `std::nullptr_t` ill-formed; catalogue `delete-void-pointer`'s probe 2, GCC accepts `delete[] (void*)p`), a pointer to an
+  array type the elements of a multidimensional array (/8), an incomplete class ill-formed (/4), the destructor of the elements'
+  class potentially invoked (/5, [class.dtor]/14), never a virtual call (/3 makes a dynamic type of the elements not similar to
+  the static type undefined, so the static type's destructor is the elements'); `Env.usualDeallocArray`: `TExpr.deleteArray`
+  (C++ `TK::DeleteArray`), a void prvalue. The machine: MODEL 9.1's S64 [D]; the constant mode: 9.2's. Probes of Clang 21 and
+  GCC 16 (`tests/run`, `new-array-*`, `delete-array-*`, `constexpr-new-array-*`, the `ill-`, `ub-` and `later-` programs): the
+  forms, the bounds' types, the orders of construction and destruction, an exception from an element's constructor (an explicit
+  one's and a hypothetical one's), a destructor that throws, arrays of no elements, multidimensional and const arrays, a leak at
+  termination, `bad_array_new_length` caught as `std::bad_alloc` and `std::exception`, and the constant forms agree with the
+  draft; their deviations are in the catalogue (`new-array-invalid-length-bad-alloc`: Clang throws `std::bad_alloc`).
 - A pure-specifier on a destructor or another
   member function that is not virtual is ill-formed ([class.mem.general]/17); since a function is
   virtual also by overriding ([class.virtual]/1), that is decided at the class's closing brace
@@ -7532,6 +7637,10 @@ Interim simplifications, each to be replaced as the build order advances:
   non-array new-expression created or to a base class subobject of one, and whether its static type is similar to the dynamic
   type ([expr.delete]/2, /3), from the allocation's `dynamic` mark and the pointer's path; the end of the storage's duration
   (`kill`);
+  (S64) whether an array bound evaluated at run time is valid ([expr.new]/8, `newArrayValid`), the array object's allocation of
+  `n` elements and the initialization of each element the new-initializer does not provide for, whether an array delete
+  expression's operand is the pointer an array new-expression gave (`Alloc.arrayNew`, the initial element) and the elements'
+  dynamic type similar to the static type ([expr.delete]/2, /3);
   that an object with static storage duration of class type that a constructor initializes
   dynamically starts Unconstructed, from `TGlobal.unconstructed`, and the places of a plan of
   destruction's states (before the body, after `DtorPlan.members` of its parts, at the end);

@@ -441,6 +441,27 @@ subset can do observes them: the subset has no way to replace a global allocatio
   as pointers to the objects they pointed to, at run time and in the constant mode (MODEL.md 9.2's S53 [I], extended by S63
   to storage a delete-expression deallocated; Clang's and GCC's binaries and constant evaluators agree, docs/UNCLEAR.md).
 
+**[D] (S64) Policy entries of array new-expressions**, none with a command-line option:
+- *The maximum size of an allocated object* ([expr.new]/8's implementation-defined limit, [implimits]) is 2^63 - 1 bytes, the
+  largest `std::ptrdiff_t` of LP64, so that every difference of pointers into one array object is representable ([expr.add]/5)
+  (`maxObjectSize`; C++ the same constant): a constant bound over it is ill-formed, a run-time one throws
+  `std::bad_array_new_length`. Clang 21 and GCC 16 differ (probed, S64): for constant bounds Clang accepts at most 2^61 - 1
+  bytes (`char[0x1fffffffffffffff]`, `int[0x7ffffffffffffff]`), GCC at most 2^63 - 8 (`char[0x7ffffffffffffff8]`,
+  `int[0x1ffffffffffffffe]`, "exceeds maximum object size 9223372036854775807"); at run time GCC's binaries throw
+  `std::bad_array_new_length` when the size of an `int` array exceeds about 2^63 and pass larger `char` sizes to `operator
+  new[]` (`std::bad_alloc`), Clang's never throw `std::bad_array_new_length` (catalogue `new-array-invalid-length-bad-alloc`).
+- *The machine's capacity*: an array object of more than 1,048,576 scalars (cells) is a `limit` outcome (`newArrayCellLimit`),
+  never an attempt to allocate it, though its size is within the maximum; allocation never fails otherwise (S63's entry), so no
+  `std::bad_alloc` is thrown.
+- *No array allocation overhead* ([expr.new]/21's `x`, unspecified): `operator new[]` gets the size of the array object, and the
+  result is the address it returns. Not observable in the subset, which can neither replace the global allocation functions
+  ([replacement.functions]) nor compare the storage's address with the result's; Clang's and GCC's binaries add 8 bytes for an
+  array of a class with a non-trivial destructor (the Itanium array cookie, probed with replacement functions, S64).
+- *The sized `operator delete[]`* is the draft's choice for elements of a class with a non-trivial destructor
+  ([expr.delete]/9); for the other element types the draft leaves it unspecified, and the policy selects `operator
+  delete[](void*)`, as Clang 21 and GCC 16 call `_ZdaPv` there and `_ZdaPvm` with the cookie's size otherwise (probed with
+  replacement functions, S64). Not observable either, the machine performing both.
+
 ### 2. Lexing and preprocessing
 - Phases 1 to 6 of [lex.phases] are a token-stream pipeline. Predefined macros,
   feature-test answers, and the values of `__DATE__` and `__TIME__` are inputs.
@@ -761,6 +782,16 @@ constant-evaluated, constant and not.
   into one is `NotConstant.dynamicResult`, [expr.const.init]/2). Considered: running a definition of the replaceable
   functions in the header on a model of raw storage, rejected as the subset has no storage without objects yet (CLAUDE.md
   "Next": explicit calls of the allocation functions).
+- **[D]** (S64) Array new-expressions and array delete expressions (MODEL.md 9.1's and 9.2's S64 [D]s): `operator
+  new[](std::size_t)` and `operator delete[]` are performed by the machine as S63's single-object forms, without array
+  allocation overhead (component 1). The allocation is marked as an array new-expression's (`Alloc.arrayNew`), so an array
+  delete expression accepts exactly the pointer to its initial element and a single-object delete expression rejects it
+  ([expr.delete]/2). The bound evaluated at run time is checked before any allocation ([expr.new]/8, `newArrayValid`); an
+  invalid value throws the `std::bad_array_new_length` semantic analysis elaborated at the end (`Program.badArrayNewLength`,
+  as S33's `Program.badCast`), or in the constant mode is [expr.const.core]/2's exception bullet or its "no definition of the
+  exception type is reachable" one (`Consts.badArrayNewLength`). Considered: one node generalizing `TExpr.newObj` with an
+  optional bound; rejected because an array's elements beyond those the new-initializer provides for are initialized by one
+  list run per element, which a single object's node has no place for, and S63's node and proofs stay as they were.
 - Angelic rules (implicit object creation, integer-to-pointer) use
   candidate-set narrowing.
 - Evaluation contexts form a stack ([expr.const.reflect]/5). Effects on the
@@ -963,7 +994,17 @@ of [new.delete.placement] `constexpr` and defined (`return ptr;`, an empty body)
 - The allocating forms, `new[]` and delete-expressions stop (component 7 and MODEL.md 14). S63 lifted the first and the last for
   single objects: `operator new(std::size_t)` and `operator delete(void*, std::size_t)` (also implicitly declared, with or
   without the header, [basic.stc.dynamic.general]/2) are performed by the machine (component 7's S63 [D]); the header is
-  unchanged. The nothrow and alignment forms, `new[]`, `delete[]` and explicit calls by operator-function-ids still stop.
+  unchanged. S64 lifted `new[]` and `delete[]`: `operator new[](std::size_t)`, `operator delete[](void*)` and `operator
+  delete[](void*, std::size_t)` are performed by the machine too (component 7's S64 [D]); the header is unchanged.
+  `std::bad_array_new_length` ([new.badlength]), which an array new-expression with a bound evaluated at run time throws for an
+  invalid value ([expr.new]/8), is the header's class, elaborated by its keys at the end of translation; **[D]** without
+  `<new>` no `std::bad_array_new_length` is defined, and such an invalid value stops as not in the reference yet, naming the
+  case, while a valid one runs (a program can catch the exception only by `catch (...)` then). Considered: the library's unit
+  of `<new>` added after the program's last declaration, as S33 adds `<typeinfo>`'s for `std::bad_cast`; rejected for now
+  because both headers include `__kijun/exception`, preprocessed with each unit on its own, so a program with `<typeinfo>`
+  included (or its unit added) would get `std::exception` twice; it needs the units preprocessed with the program's include
+  guards (CLAUDE.md "Next"). The nothrow and alignment forms, array placement new-expressions and explicit calls by
+  operator-function-ids still stop.
 
 ## Limits
 
@@ -1209,7 +1250,9 @@ Where the work actually stands, and what was deliberately done out of order:
   read or schema field new (S62), and non-placement new-expressions whose allocation function is `operator new(std::size_t)` and
   single-object delete-expressions, creating and destroying one object with dynamic storage duration, in both parsers, semantic
   analysis, the machine and the constant mode ([expr.const.core]/2's new-expression and delete-expression bullets), no event,
-  read or schema field new (S63), and so is
+  read or schema field new (S63), and array new-expressions whose allocation function is `operator new[](std::size_t)` and
+  array delete expressions, with bounds evaluated at run time, `std::bad_array_new_length` and arrays of no elements, in both
+  parsers, semantic analysis, the machine and the constant mode, no event, read or schema field new (S64), and so is
   overloading of functions, member functions,
   constructors and assignment operators (S3, S4); templates are not.
 - Step 1 is built for what the subset uses (S6):
