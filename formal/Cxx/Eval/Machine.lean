@@ -78,6 +78,12 @@ structure Alloc where
   /-- S62: the complete object is a const object a placement new-expression created ([expr.new]/1's note), of dynamic storage
   duration ([expr.new]/10), not one of static or automatic storage duration ([basic.life]/12). -/
   constNew : Bool := false
+  /-- S63: the allocation is the storage a non-placement new-expression obtained from the replaceable global allocation function
+  `operator new(std::size_t)`, which the machine performs (DESIGN.md components 1 and 7): its object has dynamic storage
+  duration ([expr.new]/10), is never destroyed implicitly ([basic.stc.dynamic.general]/1: by delete-expressions only; block
+  exit, full-expressions and termination do not know the allocation), and its storage ends when a delete-expression
+  deallocates it (`live` false, [basic.stc.dynamic.deallocation]/5), an allocation never reused (MODEL.md 9.1's S63 [D]). -/
+  dynamic : Bool := false
 
 /-- An exception in flight ([except.throw]): where the search for a handler ended, at the throw
 (`raise`), and how far the stack is unwound on the way there ([except.ctor]). `guard` is the guard that
@@ -452,7 +458,12 @@ def markConst (prog : Program) (o : Obj) (a : Nat) : M Unit :=
 /-- [basic.life]/7, [basic.compound]/6: access outside the lifetime is undefined. -/
 def liveAlloc (i : Nat) : M Alloc := do
   let a ← getAlloc i
-  if a.live then pure a else ub "[basic.life]" "use of an object outside its lifetime"
+  if a.live then pure a
+  -- S63: storage a delete-expression deallocated: a pointer value into it is not valid in the context of a later evaluation,
+  -- an indirection through it undefined ([basic.compound]/6), and the object's lifetime has ended ([basic.life]/1.4)
+  else if a.dynamic then
+    ub "[basic.compound]/6, [basic.life]/8" "use of an object whose storage a delete-expression deallocated ([basic.stc.dynamic.deallocation]/5): a pointer value into it is not valid in the context of a later evaluation"
+  else ub "[basic.life]" "use of an object outside its lifetime"
 
 def isCharTy : Ty → Bool
   | .basic .char | .basic .schar | .basic .uchar => true
@@ -1034,6 +1045,8 @@ def readAt (l : Loc) (ty : Ty) : M Val := do
     -- S62: an indeterminate value of an object a placement new-expression created (`Alloc.indet`), also where a
     -- zero-initialization before its initialization wrote the cell
     if a.indet.contains i then
+      if a.dynamic then
+        return ← ub "[basic.indet]/2" "read of an indeterminate value: an object with dynamic storage duration a new-expression created ([expr.new]/10, [basic.indet]/1) whose initialization wrote no value"
       return ← ub "[basic.indet]/2" "read of an indeterminate value: an object a placement new-expression created ([expr.new]/10, [basic.indet]/1; MODEL.md 9.1 [I]) whose initialization wrote no value, or read before its initialization ([basic.life]/2)"
     match a.cells[i]? with
     | some (some v) => pure v
@@ -2680,6 +2693,115 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
           modify fun s => { s with allocs := s.allocs.set! loc.alloc { a with const := true, constNew := true } }
       -- /11: a pointer to the object created
       pure (.ptr (← addrOf loc))
+    -- S63: a non-placement new-expression whose allocation function is operator new(std::size_t) ([expr.new]/20)
+    | .newObj ty cq zero inits _ _ => do
+      -- /25: the invocation of the allocation function before the new-initializer's evaluations. [new.delete.single]/1 to
+      -- /3, performed by the machine (DESIGN.md components 1 and 7: never replaced in the subset, never omitted or combined,
+      -- /14, /16, never failing, so std::bad_alloc is never thrown): storage of a new allocation, disjoint from every other
+      -- object's ([basic.stc.dynamic.allocation]/2), never reused; its bytes indeterminate ([basic.indet]/1: storage for an
+      -- object with dynamic storage duration obtained), until the initialization writes them (`Alloc.indet`)
+      let L := (← get).layouts
+      let n := L.cellCount ty
+      let a ← allocRaw ty (noCells L ty)
+      let al ← getAlloc a
+      modify fun s => { s with allocs := s.allocs.set! a { al with dynamic := true, indet := if zero then [] else List.range n } }
+      let loc : Loc := { alloc := a, path := [] }
+      let before ← get
+      -- /24: the initialization, its subobjects known to be initialized destroyed if it ends by an exception
+      -- ([except.ctor]/3), each of its full-expressions of its own as a declaration's (`fullItems`); a zero-initialization
+      -- first ([dcl.init.general]/9) writes every cell of the new storage
+      let r ← attempt (initKnown fuel c (do
+        if zero then
+          let a' ← getAlloc a
+          modify fun s => { s with allocs := s.allocs.set! a { a' with cells := place a'.cells 0 (.obj (zeroList L 1000 ty)) } }
+        (fullItems 1000000 inits).forM fun item => do
+          initList fuel c loc item
+          modify fun s => { s with reads := before.reads, writes := before.writes }))
+      match r with
+      | .ok _ => pure ()
+      | .error x => do
+        -- /27: the deallocation function /29 selects called ([expr.delete]/9: operator delete(void*, std::size_t)), which
+        -- deallocates the storage ([basic.stc.dynamic.deallocation]/5), then the exception goes on
+        if unwinds c.depth x then kill [a]
+        throw x
+      -- the cells the initialization did not write keep their indeterminate values
+      modify fun s => { s with reads := before.reads,
+                               writes := (List.range n).map (fun j => (a, location L ty j)) ++ before.writes }
+      -- /1's note: a const object, from the end of its initialization ([dcl.type.cv]/4)
+      if cq then setConst a
+      -- /11: a pointer to the object created
+      pure (.ptr (← addrOf loc))
+    -- S63: a single-object delete expression ([expr.delete])
+    | .deleteObj sty dt op _ => do
+      let p ← asPtr (← evalR fuel c op)
+      let cm ← inConst
+      -- /5, /6: for the null pointer value no destructor and, by the policy (DESIGN.md component 1, as Clang and GCC), no
+      -- deallocation function; in the constant mode [expr.const.core]/2's bullet: a delete-expression that deallocates no
+      -- region of storage ([I], MODEL.md 9.2, docs/UNCLEAR.md)
+      if p == .null then
+        if cm then notConst .deleteStorage
+        return .void
+      -- /2: "a pointer value that resulted from a previous non-array new-expression, or a pointer to a base class subobject of
+      -- an object created by such a new-expression. If not, the behavior is undefined"; in the constant mode, an operand
+      -- pointing into storage no new-expression of the evaluation allocated is [expr.const.core]/2's delete-expression bullet
+      -- first (MODEL.md 9.2's S63 [D])
+      let mismatch {α : Type} : M α :=
+        ub "[expr.delete]/2" "a single-object delete expression whose operand is neither the null pointer value nor a pointer to an object a non-array new-expression created or to a base class subobject of one"
+      let a := (allocOf p).getD 0
+      let al ← getAlloc a
+      if !al.dynamic then
+        if cm then notConst .deleteStorage
+        mismatch
+      -- [new.delete.single]/10: the deallocation function's precondition, a block of memory allocated by operator
+      -- new(std::size_t) "which has not been invalidated by an intervening call to operator delete" ([structure.specifications]/3.4)
+      if !al.live then
+        ub "[new.delete.single]/10, [structure.specifications]/3.4" "a delete-expression whose operand points into storage a delete-expression already deallocated"
+      let L := (← get).layouts
+      let path ← match p with
+        | .whole _ q false => pure (L.canon al.ty q)
+        | _ => mismatch
+      -- the object pointed to: the object created, or one of its base class subobjects (a path of base-specifiers)
+      let rec bases : List Nat → List Nat → Bool
+        | _, [] => true
+        | pre, k :: rest => baseStep L al.ty pre k && bases (pre ++ [k]) rest
+      if !bases [] path then mismatch
+      -- /3: "if the static type of the object to be deleted is not similar to its dynamic type ..., the static type shall be a
+      -- base class of the dynamic type of the object to be deleted and the static type shall have a virtual destructor or the
+      -- behavior is undefined"; the object at the path is of the static type (`fromVoid` keeps no other in the subset, else a stop)
+      if unqual (L.typeAt al.ty path) != unqual sty then
+        stop (.notYet "a delete-expression whose operand points to an object of another type than its static type is not in the reference yet")
+      let virt := match dt with | some (_, _, some _) => true | _ => false
+      if path != [] && !virt then
+        ub "[expr.delete]/3" "a single-object delete expression whose static type is not similar to the dynamic type of the object to be deleted, and has no virtual destructor"
+      let loc : Loc := { alloc := a, path := path }
+      -- /5: the destructor invoked, [class.dtor]/16's call: for a virtual destructor the final overrider of the dynamic type's
+      -- (/10: the deleted object the most derived one), with the member-call checks ([class.dtor]/18, [basic.life]/7)
+      match dt with
+      | none => pure ()
+      | some (cls, f0, vc) =>
+        if endedAlong al path || (match stateOf L al path with
+            | some .startedDestructing | some .destructingBases | some .destructed => true
+            | _ => false) then
+          ub "[class.dtor]/18" "a destructor invoked for an object whose lifetime has ended"
+        checkLifetimeCall loc
+        let tl ← match vc with
+          | none => pure loc
+          | some v => do
+            match ← readDyn loc with
+            | none => ub "[basic.life]/7" "a member function called for an object outside its lifetime"
+            | some (_, .started, _, _) =>
+              ub "[class.base.init]/18" "a member function called before the mem-initializers for base classes have completed"
+            | some (d, ph, q, o) => do
+              let (_, thisPath, _) ← virtualFinal c.prog L al loc cls f0 v d ph q o
+              pure { loc with path := thisPath }
+        match L.typeAt al.ty tl.path with
+        | .classT k => destroyObj fuel c tl (.classT k) (latticeRoot L al.ty tl.path == tl.path)
+        | _ => stop (.internal "the final overrider of a destructor for an object that is not of a class type")
+      -- /6: the deallocation function called with the value the allocation function returned ([expr.delete]/10: the address
+      -- of the deleted object), [new.delete.single]/15: "reclaims the storage allocated by the earlier call to operator new":
+      -- the storage's duration ends ([basic.stc.dynamic.deallocation]/5), and with it the lifetime of the object
+      kill [a]
+      pure .void
     | .fromVoid to e => do
       let p ← asPtr (← evalR fuel c e)
       pure (.ptr (← fromVoid t to p))
@@ -3789,6 +3911,10 @@ def termTarget (prog : Program) (rt : State) (self b x : Nat) : M Nat := do
       match rt.strings.find? (·.2.2 == x) with
       | some (bs, us, _) => constStr rt.target bs us true
       | none => do
+        -- S63: an object with dynamic storage duration still allocated at termination, which the constant mode does not
+        -- represent as an object whose lifetime did not begin within the evaluation (MODEL.md 9.2)
+        if ((rt.allocs[x]?).map fun al => al.dynamic && al.live).getD false then
+          stop (.notYet "a pointer value into an object with dynamic storage duration in an object whose constant destruction is decided at termination")
         let ty := ((rt.allocs[x]?).map (·.ty)).getD (.basic .int)
         let a ← allocRaw ty (noCells (← get).layouts ty)
         kill [a]
@@ -3835,6 +3961,11 @@ def termCopy (prog : Program) (rt : State) (o : Obj) (self : Nat) (al : Alloc) :
                                                                vacant := al.vacant, indet := al.indet, constNew := al.constNew } }
   pure b
 
+/-- S63: [expr.const.core]/2's new-expression bullet at the end of an evaluation in the constant mode: an object a
+non-placement new-expression created within it whose storage no delete-expression deallocated ("unless ... the allocated
+storage is deallocated within the evaluation of E"). -/
+def leaked (s : State) : Bool := s.allocs.any fun a => a.dynamic && a.live
+
 /-- S58: [expr.const.defns]/3's hypothetical expression `E` "whose only effect is to destroy" the object `o` with static
 storage duration, the run-time allocation `a` of the state `rt` at the start of termination, evaluated as a core constant
 expression in the machine's constant mode on a copy of its cells (`termCopy`; MODEL.md 9.2's S58 [I]: decided once, at the
@@ -3854,7 +3985,7 @@ def constEvalDestroyCells (q : ConstQuery) (rt : State) (o : Obj) (a : Nat) : Ex
                         cmode := some { consts := q.consts, callWhy := q.callWhy, notUsable := q.notUsable,
                                         depth := q.depth, steps := q.steps } }
     match go.run s0 with
-    | .ok () _ => .ok ()
+    | .ok () s => if leaked s then .error .newStorage else .ok ()
     | .error x _ => .error (stopWhy x)
 
 /-- S58: the candidates at the start of termination for [basic.start.term]/3 beside `Program.constDestruction` (MODEL.md 9.2's

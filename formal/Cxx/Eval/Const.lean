@@ -29,6 +29,9 @@ def resultAt (s : State) (a : Nat) (path : List Nat) (i n : Nat) (single : Bool)
     | none =>
     -- S56: into the unspecified object a reference not usable is treated as binding to (S41's reading)
     if s.cunspec.any (·.2 == a) then .error .unknownRef
+    -- S63: into an object with dynamic storage duration (its storage deallocated within the evaluation: one still allocated
+    -- is `newStorage` first), never constexpr-referenceable ([expr.const.init]/2)
+    else if ((s.allocs[a]?).map (·.dynamic)).getD false then .error .dynamicResult
     else if s.ctemps.contains a then .error .tempResult
     -- S54: one a reference in an invoked function's body extends has ended with that reference's block, a local's storage
     -- ([expr.const.init]/2: the variable to whose lifetime its lifetime is extended is a local of the function); one the
@@ -126,7 +129,7 @@ def constEvalCall (q : ConstQuery) (e : TExpr) : Except NotConstant CVal :=
                       cmode := some { consts := q.consts, callWhy := q.callWhy, notUsable := q.notUsable,
                                       depth := q.depth, steps := q.steps } }
   match go.run s0 with
-  | .ok v s => resultVal s v
+  | .ok v s => if leaked s then .error .newStorage else resultVal s v
   | .error x _ => .error (stopWhy x)
 
 /-- S55 (DESIGN.md component 7's S55 [D]): the initialization of the subobject at `p`, of class type, of an object of type
@@ -154,6 +157,7 @@ def constEvalObj (q : ConstQuery) (obj : Option (Obj × Bool)) (ty : Ty) (p : Li
                                       depth := q.depth, steps := q.steps } }
   match go.run s0 with
   | .ok a s =>
+    if leaked s then .error .newStorage else
     match s.allocs[a]? with
     | none => .error (.notYet "an internal stop of the abstract machine (the result object's allocation)")
     | some al => do
@@ -180,7 +184,7 @@ def constEvalDestroy (q : ConstQuery) (o : Obj) (static : Bool) (ty : Ty) : Exce
                       cmode := some { consts := q.consts, callWhy := q.callWhy, notUsable := q.notUsable,
                                       depth := q.depth, steps := q.steps } }
   match go.run s0 with
-  | .ok () _ => .ok ()
+  | .ok () s => if leaked s then .error .newStorage else .ok ()
   | .error x _ => .error (stopWhy x)
 
 end Cxx.Eval

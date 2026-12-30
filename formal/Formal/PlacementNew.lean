@@ -5,8 +5,8 @@ import Cxx.Syntax.Parser
 sections, 9.1, 9.2 and 14). The cheap properties:
 
 - `unary_new`, `unary_global_new`: the parser's new branch of `unary` is taken at the keyword `new`, after `::` or not
-  (`newExpr`); `unary_keyword_other`: at any other keyword the old dispatch on the keyword is unchanged, `delete` keeping its
-  stop.
+  (`newExpr`); `unary_keyword_other`: at any other keyword the old dispatch on the keyword is unchanged (restated in S63 for
+  the keywords other than `delete`, whose branch `Formal/NewDelete.lean`'s `unary_delete` states).
 - `placementParams_eq`: the one allocation function a placement new-expression of the subset may select has the
   parameter-type-list `(std::size_t, void*)`, `std::size_t` the target's `unsigned long`.
 - `whyNot_placementNew`: constant evaluation leaves a placement new-expression to the machine's constant mode
@@ -32,13 +32,13 @@ theorem unary_global_new (st : Lookup.State) (fuel : Nat) (k k' : Nat) (o o' : P
       newExpr st fuel true rest := by
   simp [unary]
 
-/-- At a keyword other than `new`, `sizeof`, `alignof` and `throw`, `unary` takes the arm S61's took: the noexcept operator's
-stop, the stop of `delete`, `co_await` and `co_yield`, or a postfix-expression. -/
+/-- At a keyword other than `new`, `delete` (S63), `sizeof`, `alignof` and `throw`, `unary` takes the arm S61's took: the
+noexcept operator's stop, the stop of `co_await` and `co_yield`, or a postfix-expression. -/
 theorem unary_keyword_other (st : Lookup.State) (fuel : Nat) (kw : String) (k : Nat) (o : PP.Origin) (rest : List Token)
-    (h : kw ≠ "new") (h1 : kw ≠ "sizeof") (h2 : kw ≠ "alignof") (h3 : kw ≠ "throw") :
+    (h : kw ≠ "new") (h1 : kw ≠ "sizeof") (h2 : kw ≠ "alignof") (h3 : kw ≠ "throw") (h4 : kw ≠ "delete") :
     unary st (fuel + 1) ({ tok := .keyword kw, line := k, origin := o } :: rest) =
       (if kw == "noexcept" then fail ({ tok := .keyword kw, line := k, origin := o } :: rest) "the noexcept operator is not in the reference yet"
-       else if ["delete", "co_await", "co_yield"].contains kw then
+       else if ["co_await", "co_yield"].contains kw then
          fail ({ tok := .keyword kw, line := k, origin := o } :: rest) s!"'{kw}' is not in the reference yet"
        else postfixExpr st fuel ({ tok := .keyword kw, line := k, origin := o } :: rest)) := by
   simp_all [unary]

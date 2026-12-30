@@ -50,3 +50,4 @@ import Formal.StaticBlock
 import Formal.VariantSpecial
 import Formal.DtorCall
 import Formal.PlacementNew
+import Formal.NewDelete

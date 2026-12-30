@@ -10,7 +10,8 @@ that the constant evaluation reaches, and `Env.foldStep` folds those first.
   restated with that premise).
 - `foldExtends_zero`: no fuel, no change.
 - `resultAt_extend_dead`: a result pointing into a temporary a reference in an invoked function's body extends, whose
-  storage ended with that reference's block, is `localResult`, never a constant value. -/
+  storage ended with that reference's block, is `localResult`, never a constant value (S63: restated for an allocation that
+  is not one a non-placement new-expression made, whose result is `dynamicResult`). -/
 namespace Cxx
 
 namespace Elab
@@ -44,9 +45,10 @@ theorem resultAt_extend_dead (s : State) (a : Nat) (path : List Nat) (i n : Nat)
     (h0 : s.outside.find? (·.alloc == a) = none) (h1 : s.cstrs.find? (·.alloc == a) = none)
     (hi : s.ctinfos.find? (·.2 == a) = none) (hu : s.cunspec.any (·.2 == a) = false)
     (ht : a ∉ s.ctemps) (he : a ∈ s.cextends)
-    (hd : ((s.allocs[a]?).map (·.live)).getD false = false) :
+    (hd : ((s.allocs[a]?).map (·.live)).getD false = false)
+    (hn : ((s.allocs[a]?).map (·.dynamic)).getD false = false) :
     resultAt s a path i n single = .error .localResult := by
-  simp [resultAt, h0, h1, hi, hu, ht, he, hd]
+  simp [resultAt, h0, h1, hi, hu, ht, he, hd, hn]
 
 end Eval
 

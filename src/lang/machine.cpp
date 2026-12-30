@@ -88,6 +88,10 @@ struct Alloc {
   // S62 (Alloc.constNew): the complete object is a const object a placement new-expression created, of dynamic storage
   // duration ([expr.new]/10), not one of static or automatic storage duration ([basic.life]/12).
   bool constNew = false;
+  // S63 (Alloc.dynamic): the storage a non-placement new-expression obtained from operator new(std::size_t), performed by the
+  // machine: its object has dynamic storage duration, is never destroyed implicitly, and its storage ends when a
+  // delete-expression deallocates it (`live` false); never reused.
+  bool dynamic = false;
 };
 // A subobject's construction state, by its canonical path (in Machine::statePaths), and the next
 // entry of its allocation.
@@ -1315,7 +1319,12 @@ struct Machine {
   // [basic.life]/7, [basic.compound]/6: access outside the lifetime is undefined.
   bool live(u32 a) {
     if (a >= allocs.n) return internal("bad allocation");
-    if (!allocs[a].live) return ub("[basic.life]", "use of an object outside its lifetime");
+    if (!allocs[a].live) {
+      // S63: storage a delete-expression deallocated ([basic.compound]/6, liveAlloc in Machine.lean)
+      if (allocs[a].dynamic)
+        return ub("[basic.compound]/6, [basic.life]/8", "use of an object whose storage a delete-expression deallocated ([basic.stc.dynamic.deallocation]/5): a pointer value into it is not valid in the context of a later evaluation");
+      return ub("[basic.life]", "use of an object outside its lifetime");
+    }
     return true;
   }
   // Lvalue-to-rvalue conversion of the object at `l`, of type `ty` ([conv.lval]/3). For a
@@ -1405,8 +1414,11 @@ struct Machine {
     const Cell& c = cells[a.cellFrom + idx];
     // S62: an indeterminate value of an object a placement new-expression created (Alloc.indet), also where a
     // zero-initialization before its initialization wrote the cell
-    if (c.indet)
+    if (c.indet) {
+      if (a.dynamic)
+        return ub("[basic.indet]/2", "read of an indeterminate value: an object with dynamic storage duration a new-expression created ([expr.new]/10, [basic.indet]/1) whose initialization wrote no value");
       return ub("[basic.indet]/2", "read of an indeterminate value: an object a placement new-expression created ([expr.new]/10, [basic.indet]/1; MODEL.md 9.1 [I]) whose initialization wrote no value, or read before its initialization ([basic.life]/2)");
+    }
     if (!c.init) {
       // a reference variable named in its own initializer, before its lifetime begins ([basic.life]/3, /5; before
       // S43 found by the declaration of the temporary it binds running first, MODEL.md 9.1)
@@ -3485,6 +3497,110 @@ struct Machine {
         out = ptrVal(addrOf(l));
         return true;
       }
+      // S63: a non-placement new-expression whose allocation function is operator new(std::size_t) (Machine.lean's
+      // `.newObj`): the allocation function's invocation, performed by the machine, then the initialization (/25)
+      case TK::NewObj: {
+        TypeId ty = static_cast<TypeId>(x.value);
+        bool zero = (x.value2 & 1) != 0;
+        u32 a = allocRaw(ty, zero);
+        allocs[a].dynamic = true;
+        u32 cn = allocs[a].cellN;
+        // [basic.indet]/1: the bytes of storage newly obtained for an object with dynamic storage duration are indeterminate
+        if (!zero)
+          for (u32 k = 0; k < cn; k++) cells[allocs[a].cellFrom + k].indet = true;
+        Loc l{a, {}, 0};
+        u32 rn = reads.n, wn = writes.n;
+        bool good = initKnown([&] {
+          for (u32 i = 0; i < x.argsN;) {
+            u32 len = itemLen(x.argsFrom, x.argsN, i);
+            if (!initItems(l, x.argsFrom + i, len, false, false)) return false;
+            reads.n = rn;
+            writes.n = wn;
+            i += len;
+          }
+          return true;
+        });
+        if (!good) {
+          // /27: the deallocation function called, the storage deallocated, then the exception goes on
+          if (unwinds(callDepth)) allocs[a].live = false;
+          return false;
+        }
+        reads.n = rn;
+        writes.n = wn;
+        for (u32 k = 0; k < cn; k++) writes.push(key(a, k));
+        // [expr.new]/1's note: a const object, from the end of its initialization ([dcl.type.cv]/4)
+        if (x.flag) allocs[a].isConst = true;
+        out = ptrVal(addrOf(l));
+        return true;
+      }
+      // S63: a single-object delete expression ([expr.delete]; Machine.lean's `.deleteObj`)
+      case TK::DeleteObj: {
+        Ptr p;
+        if (!evalPtr(x.a, old, rhs, p)) return false;
+        // /5, /6: no destructor, no deallocation function for the null pointer value; in the constant mode the bullet
+        if (p.kind == PK::Null) {
+          if (cq) return notConst(NotConst::DeleteStorage);
+          out = Val();
+          return true;
+        }
+        auto mismatch = [&] {
+          return ub("[expr.delete]/2", "a single-object delete expression whose operand is neither the null pointer value nor a pointer to an object a non-array new-expression created or to a base class subobject of one");
+        };
+        if (p.alloc >= allocs.n) return internal("bad allocation");
+        if (!allocs[p.alloc].dynamic) {
+          if (cq) return notConst(NotConst::DeleteStorage);
+          return mismatch();
+        }
+        if (!allocs[p.alloc].live)
+          return ub("[new.delete.single]/10, [structure.specifications]/3.4", "a delete-expression whose operand points into storage a delete-expression already deallocated");
+        if (p.kind != PK::Whole || p.past) return mismatch();
+        Loc l{p.alloc, {}, p.pathN};
+        for (u32 i = 0; i < p.pathN; i++) l.path[i] = p.path[i];
+        if (L.anyVirtual) {
+          u32 cp[kMaxPath], cn;
+          if (!L.canon(types, allocs[l.alloc].ty, l.path, l.pathN, cp, cn, kMaxPath)) return stop("limit", "objects nested too deeply");
+          for (u32 i = 0; i < cn; i++) l.path[i] = cp[i];
+          l.pathN = cn;
+        }
+        // the object created, or one of its base class subobjects
+        for (u32 i = 0; i < l.pathN; i++)
+          if (!baseStep(l, i)) return mismatch();
+        TypeId sty = static_cast<TypeId>(x.value);
+        if (unqual(typeAt(allocs[l.alloc].ty, l.path, l.pathN)) != unqual(sty))
+          return stop("not in the reference yet", "a delete-expression whose operand points to an object of another type than its static type is not in the reference yet");
+        // /3
+        if (l.pathN != 0 && x.vcall == 0)
+          return ub("[expr.delete]/3", "a single-object delete expression whose static type is not similar to the dynamic type of the object to be deleted, and has no virtual destructor");
+        if (x.flag) {
+          // /5: the destructor invoked, with the member-call checks; a virtual one's final overrider (/10)
+          CState st;
+          if (endedAlong(l) || (stateOf(l, st) && (st == CState::StartedDestructing || st == CState::DestructingBases || st == CState::Destructed)))
+            return ub("[class.dtor]/18", "a destructor invoked for an object whose lifetime has ended");
+          if (!checkLifetimeCall(l)) return false;
+          Loc tl = l;
+          if (x.vcall != 0) {
+            lookup::ClassId dc{};
+            DynPhase ph = DynPhase::Started;
+            Ptr dq;
+            Loc dobj = l;
+            if (!readDyn(l, dc, ph, dq, &dobj)) return ub("[basic.life]/7", "a member function called for an object outside its lifetime");
+            if (ph == DynPhase::Started)
+              return ub("[class.base.init]/18", "a member function called before the mem-initializers for base classes have completed");
+            lookup::FunId fid = x.fn;
+            const FinalOverrider* entry = nullptr;
+            bool conv = true;
+            if (!virtualFinal(x, l, dc, ph, dq, dobj, fid, tl, entry, conv)) return false;
+          }
+          TypeId tt = typeAt(allocs[tl.alloc].ty, tl.path, tl.pathN);
+          if (types[tt].kind != TyKind::Class) return internal("the final overrider of a destructor for an object that is not of a class type");
+          bool mostDerived = tl.pathN == 0 || !baseStep(tl, tl.pathN - 1);
+          if (!destroyClass(tl, types[tt].cls, mostDerived)) return false;
+        }
+        // /6, [new.delete.single]/15: the storage deallocated, its duration ended
+        allocs[l.alloc].live = false;
+        out = Val();
+        return true;
+      }
       // S61: a pseudo-destructor call ([expr.call]/4): it destroys the scalar object the object expression denotes; a
       // prvalue's is evaluated with no effect ([expr.prim.id.dtor]/3)
       case TK::PseudoDtor: {
@@ -4193,6 +4309,11 @@ struct Machine {
       out.why = NotConst::UnknownRef;
       return;
     }
+    // S63: into an object with dynamic storage duration, never constexpr-referenceable ([expr.const.init]/2)
+    if (p.alloc < allocs.n && allocs[p.alloc].dynamic) {
+      out.why = NotConst::DynamicResult;
+      return;
+    }
     // S56: into the constant mode's type_info object of a type, as the type_info object of that type
     for (u32 i = 0; i < ctinfos.n; i++)
       if (ctinfos[i].alloc == p.alloc) {
@@ -4741,9 +4862,19 @@ struct Machine {
         out = constStr(rt.strings[i - 1].e, true);
         return true;
       }
+    // S63: an object with dynamic storage duration still allocated at termination
+    if (rt.allocs[x].dynamic && rt.allocs[x].live)
+      return stop("not in the reference yet", "a pointer value into an object with dynamic storage duration in an object whose constant destruction is decided at termination");
     out = allocRaw(rt.allocs[x].ty, false);
     allocs[out].live = false;
     return true;
+  }
+  // leaked in Machine.lean (S63): [expr.const.core]/2's new-expression bullet at the end of an evaluation in the constant mode,
+  // an object a non-placement new-expression created within it whose storage no delete-expression deallocated.
+  bool leaked() const {
+    for (u32 i = 0; i < allocs.n; i++)
+      if (allocs[i].dynamic && allocs[i].live) return true;
+    return false;
   }
   // termCopy in Machine.lean (S58): the object `o`, the run-time allocation `self` of `rt`, as an allocation created within
   // the evaluation, its name designating it (cres): its cells (each pointer value's allocation by termTarget, each
@@ -4842,6 +4973,10 @@ struct Machine {
     }
     if (!ok) {
       out.why = NotConst::Exception;
+      return;
+    }
+    if (m.leaked()) {
+      out.why = NotConst::NewStorage;
       return;
     }
     out.ok = true;
@@ -5110,6 +5245,10 @@ void constEvalCall(const Target& t, const Program& prog, Types& types, const Con
     out.why = NotConst::Exception;
     return;
   }
+  if (m.leaked()) {
+    out.why = NotConst::NewStorage;
+    return;
+  }
   // resultVal in Const.lean: an integer, bool, enumeration or floating-point value (VK::Int, its value or encoding, as
   // constEval gives them); S53: a pointer value by resultPtr, a pointer to member value as it is; an object of class type
   // is not in the reference yet (slice 3)
@@ -5304,6 +5443,10 @@ void constEvalObj(const Target& t, const Program& prog, Types& types, const Cons
     out.why = NotConst::Exception;
     return;
   }
+  if (m.leaked()) {
+    out.why = NotConst::NewStorage;
+    return;
+  }
   u32 buf[kMaxPath];
   TypeId st = m.typeAt(ty, path, pathN);
   // the subobject a most derived object unless it is a base class subobject (Layouts.latticeRoot), which has its
@@ -5337,6 +5480,10 @@ void constEvalDestroy(const Target& t, const Program& prog, Types& types, const 
   }
   if (!ok) {
     out.why = NotConst::Exception;
+    return;
+  }
+  if (m.leaked()) {
+    out.why = NotConst::NewStorage;
     return;
   }
   out.ok = true;

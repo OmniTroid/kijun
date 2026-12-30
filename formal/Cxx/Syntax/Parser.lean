@@ -1670,6 +1670,9 @@ def unary (st : State) (fuel : Nat) : P Expr := fun ts =>
   | fuel + 1 =>
     match ts with
     | { tok := .punct "::", .. } :: { tok := .keyword "new", .. } :: rest => newExpr st fuel true rest
+    -- S63: a delete-expression ([expr.unary.general]/1, [expr.delete]/1), taken only at the keyword `delete`, after `::` or
+    -- not (`Formal/NewDelete.lean`, `unary_delete`)
+    | { tok := .punct "::", .. } :: { tok := .keyword "delete", .. } :: rest => deleteExpr st fuel true rest
     | { tok := .punct p, .. } :: rest =>
       if ["++", "--", "*", "&", "+", "-", "!", "~"].contains p then do
         let (e, ts) ← castExpr st fuel rest
@@ -1706,10 +1709,11 @@ def unary (st : State) (fuel : Nat) : P Expr := fun ts =>
     -- S62: a new-expression ([expr.unary.general]/1, [expr.new]/1), taken only at the keyword `new`, after `::` or not
     -- (`Formal/PlacementNew.lean`, `unary_new`)
     | { tok := .keyword "new", .. } :: rest => newExpr st fuel false rest
+    | { tok := .keyword "delete", .. } :: rest => deleteExpr st fuel false rest
     | { tok := .keyword k, .. } :: _ =>
       -- [expr.unary.noexcept]
       if k == "noexcept" then fail ts "the noexcept operator is not in the reference yet"
-      else if ["delete", "co_await", "co_yield"].contains k then
+      else if ["co_await", "co_yield"].contains k then
         fail ts s!"'{k}' is not in the reference yet"
       else postfixExpr st fuel ts
     | _ => postfixExpr st fuel ts
@@ -1762,6 +1766,20 @@ def newExpr (st : State) (fuel : Nat) (global : Bool) : P Expr := fun ts =>
       let (i, ts) ← bracedInit st fuel [] (ts.drop 1)
       pure (.newE global place c t (some i) false point, ts)
     else pure (.newE global place c t none false point, ts)
+
+/-- S63: the rest of a delete-expression after `delete` ([expr.delete]/1), `global` after `::`: "Whenever the delete keyword
+is immediately followed by empty square brackets, it shall be interpreted as the second alternative", an array delete
+expression, which stops; otherwise a single-object delete expression, its operand a cast-expression (a `[` not followed by
+`]` begins a lambda-expression, the footnote's, which `castExpr` stops on). -/
+def deleteExpr (st : State) (fuel : Nat) (global : Bool) : P Expr := fun ts =>
+  match fuel with
+  | 0 => fail ts "expression too deeply nested"
+  | fuel + 1 => do
+    if isPunct "[" ts && isPunct "]" (ts.drop 1) then
+      fail ts "an array delete expression, 'delete [ ]' ([expr.delete]/1), is not in the reference yet" else
+    let point := st.len
+    let (e, ts) ← castExpr st fuel ts
+    pure (.deleteE global e point, ts)
 
 /-- cast-expression, [expr.cast]. -/
 def castExpr (st : State) (fuel : Nat) : P Expr := fun ts =>

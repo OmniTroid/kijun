@@ -89,6 +89,9 @@ enum class EKind : u8 {
   NewE          // S62: a new-expression (Expr.newE in Ast.lean): `::` before `new` in `boolean`; the new-placement's expressions
                 // in `args` (`argsFrom`, `argsN`) if `newPlace`; the allocated type `ty` with its top-level const `tyConst`; the
                 // new-initializer in `b`, a list in `inits` (NONE if omitted), parenthesized if `newParen`; the point `newPoint`
+  ,
+  DeleteE       // S63: a single-object delete expression (Expr.deleteE in Ast.lean): `::` before `delete` in `boolean`, the
+                // operand `a`, the point `newPoint`
 };
 
 struct Expr {
@@ -798,7 +801,19 @@ enum class TK : u8 {
   // object is zero-initialized first (bit 0 of `value2`), its initializations in `inits` (`argsFrom`, `argsN`) with their
   // construction states (declSteps), the allocation function `fn` and the deallocation function [expr.new]/30 selects, its
   // FunId in the upper half of `value2` (NONE if none). A prvalue of type pointer to the allocated type.
-  PlacementNew
+  PlacementNew,
+  // S63 (TExpr.newObj): a non-placement new-expression whose allocation function is operator new(std::size_t): the allocated
+  // type `value` with its top-level const `flag`, whether the object is zero-initialized first (bit 0 of `value2`), its
+  // initializations in `inits` (`argsFrom`, `argsN`) with their construction states (declSteps), the allocation function `fn`
+  // (NONE: its implicit declaration) and the deallocation function of the exception path, operator delete(void*,
+  // std::size_t), its FunId in the upper half of `value2` (NONE: its implicit declaration). A prvalue of type pointer to the
+  // allocated type.
+  NewObj,
+  // S63 (TExpr.deleteObj): a single-object delete expression: the static type `value` of the object, cv-unqualified; for a
+  // class type (`flag`) its class `cls` and destructor `fn`, a virtual call (`vcall` 1, `vcls` the class) for a virtual
+  // destructor; the operand `a`, a prvalue of pointer to object type; the deallocation function's FunId in `value2` (NONE:
+  // its implicit declaration). A prvalue of type void.
+  DeleteObj
 };
 // The construction state of a class object (CState in Elab.lean, MODEL.md 9.1), Ramananandro's chain.
 enum class CState : u8 { Unconstructed, Started, BasesConstructed, Constructed, StartedDestructing, DestructingBases, Destructed };
@@ -1177,7 +1192,7 @@ struct ExcBase;
 // reference yet (Unknown, TempResult, TempPtr, DynUnknownVia, ConstexprCall, NotYet; NotConstant.stops). StaticVar,
 // Limit, Operation and NotYet are met by the machine's constant mode (S52), the last three with a message.
 enum class NotConst : u8 { Call, Read, Exception, Modification, Undefined, Automatic, Inactive, Unspecified, UnknownRef, ReadTemp, Upcast, Downcast, TempResult, TempPtr,
-                           DynUnknown, DynUnknownVia, VirtualUnknown, Destruction, PlacementNew, BadCast, BadCastUnreachable, BadTypeid, UndefinedConstexpr, ConstexprCall,
+                           DynUnknown, DynUnknownVia, VirtualUnknown, Destruction, PlacementNew, NewStorage, DeleteStorage, DynamicResult, BadCast, BadCastUnreachable, BadTypeid, UndefinedConstexpr, ConstexprCall,
                            StaticVar, Limit, Operation, NotYet, Unknown, NonUnique, LocalResult, ErroneousResult };
 
 // couldOverlap in Elab.lean (S53; S54: shared by semantic analysis's cmpPtr and the machine's nonUnique): whether one
@@ -1382,6 +1397,9 @@ inline const char* notConstMessage(NotConst r) {
     case NotConst::DynUnknown: return "it applies a dynamic_cast or typeid to a glvalue that refers to an object whose dynamic type is constexpr-unknown, a variable that is not usable in constant expressions ([expr.const.core]/2, /9)";
     case NotConst::VirtualUnknown: return "it invokes a virtual function for an object whose dynamic type is constexpr-unknown, an object that is not usable in constant expressions ([expr.const.core]/2, /9)";
     case NotConst::Destruction: return "it invokes a destructor, or calls a pseudo-destructor, for an object whose lifetime did not begin within its evaluation ([expr.const.core]/2)";
+    case NotConst::NewStorage: return "it evaluates a new-expression whose allocated storage is not deallocated within its evaluation ([expr.const.core]/2)";
+    case NotConst::DeleteStorage: return "it evaluates a delete-expression that does not deallocate a region of storage allocated within its evaluation ([expr.const.core]/2)";
+    case NotConst::DynamicResult: return "its result points to or past an object with dynamic storage duration, which is not constexpr-referenceable where the result is used ([expr.const.init]/2, /3, [basic.compound]/6)";
     case NotConst::PlacementNew: return "it evaluates a placement new-expression whose placement argument does not point to an object transparently replaceable by the object the new-expression creates ([basic.life]/9) in storage whose duration began within its evaluation ([expr.const.core]/2)";
     case NotConst::DynUnknownVia: return "a dynamic_cast or typeid it evaluates depends on the dynamic type of an object that is not usable in constant expressions, which the subset reads as constexpr-unknown ([expr.const.core]/2, /9; MODEL.md 9.2 [I])";
     case NotConst::BadCast: return "a dynamic_cast to a reference type it evaluates fails and throws an exception of a type that would match a handler of type std::bad_cast, constructing an exception object its evaluation does not destroy ([expr.const.core]/2, [expr.dynamic.cast]/10)";

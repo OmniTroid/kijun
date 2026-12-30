@@ -5808,6 +5808,8 @@ struct Sema {
       }
       // S62: a new-expression ([expr.new])
       case EKind::NewE: return newExpr(x, out);
+      // S63: a single-object delete expression ([expr.delete])
+      case EKind::DeleteE: return deleteExpr(x, out);
       case EKind::MemberQ: {
         R obj;
         if (!object(x.a, x.boolean, obj)) return false;
@@ -9315,6 +9317,11 @@ struct Sema {
       for (u32 i = 0; i < x.argsN; i++) out.push(prog.inits[x.argsFrom + i].e);
       return;
     }
+    // S63: the initializations (TExpr.kids)
+    if (x.kind == TK::NewObj) {
+      for (u32 i = 0; i < x.argsN; i++) out.push(prog.inits[x.argsFrom + i].e);
+      return;
+    }
     if (x.kind == TK::Inherit) {
       u64 lists[2] = {x.value, x.value2};
       for (u64 list : lists)
@@ -9493,6 +9500,8 @@ struct Sema {
       case TK::DtorCall: case TK::PseudoDtor: return NotConst::ConstexprCall;
       // S62: a placement new-expression: [expr.const.core]/2's new-expression bullet, the machine's constant mode's
       case TK::PlacementNew: return NotConst::ConstexprCall;
+      // S63: a non-placement new-expression and a delete-expression: the machine's constant mode decides their bullets
+      case TK::NewObj: case TK::DeleteObj: return NotConst::ConstexprCall;
       case TK::ThrowE: case TK::Rethrow: return NotConst::Exception;
       case TK::Assign: case TK::Compound: case TK::PostIncr: return NotConst::Modification;
       case TK::Load: {
@@ -10929,7 +10938,7 @@ struct Sema {
     if (x.kind == TK::Call || x.kind == TK::MCall || x.kind == TK::Ctor || x.kind == TK::Inherit)
       for (u32 i = 0; i < x.argsN; i++)
         if (callsImpl(prog.args[x.argsFrom + i], fuel - 1)) return true;
-    if (x.kind == TK::Build || x.kind == TK::PlacementNew)
+    if (x.kind == TK::Build || x.kind == TK::PlacementNew || x.kind == TK::NewObj)
       for (u32 i = 0; i < x.argsN; i++)
         if (callsImpl(prog.inits[x.argsFrom + i].e, fuel - 1)) return true;
     if (x.kind == TK::Inherit) {
@@ -10949,7 +10958,7 @@ struct Sema {
     if (x.kind == TK::Call || x.kind == TK::MCall || x.kind == TK::Ctor || x.kind == TK::Inherit)
       for (u32 i = 0; i < x.argsN; i++)
         if (refCasts(prog.args[x.argsFrom + i], fuel - 1)) return true;
-    if (x.kind == TK::Build || x.kind == TK::PlacementNew)
+    if (x.kind == TK::Build || x.kind == TK::PlacementNew || x.kind == TK::NewObj)
       for (u32 i = 0; i < x.argsN; i++)
         if (refCasts(prog.inits[x.argsFrom + i].e, fuel - 1)) return true;
     if (x.kind == TK::Inherit) {
@@ -11000,7 +11009,7 @@ struct Sema {
     }
     if (x.kind == TK::Call || x.kind == TK::MCall || x.kind == TK::Ctor || x.kind == TK::Inherit)
       for (u32 i = 0; i < x.argsN; i++) typeidUses(prog.args[x.argsFrom + i], u, fuel - 1);
-    if (x.kind == TK::Build || x.kind == TK::PlacementNew)
+    if (x.kind == TK::Build || x.kind == TK::PlacementNew || x.kind == TK::NewObj)
       for (u32 i = 0; i < x.argsN; i++) typeidUses(prog.inits[x.argsFrom + i].e, u, fuel - 1);
     if (x.kind == TK::Inherit) {
       u64 lists[2] = {x.value, x.value2};
@@ -13372,6 +13381,112 @@ struct Sema {
     return "?";
   }
   // S62: the new-expression `x` ([expr.new]; the case `.newE` of elabExprCore in Elab.lean).
+  // [expr.new]/24: the initialization of the object a new-expression creates (Elab.lean's newInits): default-initialization
+  // without a new-initializer, else direct-initialization by it.
+  bool newInitsOf(const Expr& x, TypeId ty, bool& zero, Vec<TInit>& v) {
+    if (x.b == NONE) {
+      if (defaultDeleted(ty)) return err("the default constructor of the allocated type of the new-expression is deleted ([dcl.init.general]/7, [class.default.ctor]/2)");
+      if (x.tyConst && !constDefault(ty))
+        return err("a new-expression default-initializes a const object whose type is not const-default-constructible ([dcl.init.general]/7)");
+      return dmiInits(ty, Path(), v);
+    }
+    if (x.newParen && ast.inits[x.b].n == 0) {
+      // [dcl.init.general]/16.4: `()`, value-initialization
+      R r;
+      if (!valueInitOf(ty, r)) return false;
+      v.push(at(Path(), r.e));
+      return true;
+    }
+    if (x.newParen) return parenInit(ty, x.b, zero, v);
+    return initFor(ty, x.b, true, zero, v);
+  }
+  // S63: the deallocation function [expr.delete]/8, /9 select for an object of complete type (Env.usualDealloc): operator
+  // delete(void*, std::size_t) by its FunId where <new> declares it before `point`, NONE for its implicit declaration.
+  u32 usualDealloc(u32 point) {
+    Vec<u32> dels;
+    globalFns(point, Str("operator delete"), dels);
+    u32 r = NONE;
+    for (u32 i = 0; i < dels.n && r == NONE; i++) {
+      const FunSig& d = funs[dels[i]];
+      if (d.params.n == 2 && types[d.params[0]].kind == TyKind::Ptr && !types[d.params[0]].c &&
+          types.isBasic(types[d.params[0]].inner, Basic::Void) && types.isBasic(d.params[1], Basic::ULong))
+        r = d.fn.v;
+    }
+    free(dels.p);
+    return r;
+  }
+  // S63: a new-expression that is not a placement new-expression, whose allocation function `alloc` is operator
+  // new(std::size_t) (NONE: its implicit declaration), creating one object with dynamic storage duration (Elab.lean's `newObj`).
+  bool newObj(const Expr& x, TypeId ty, lookup::FunId alloc, R& out) {
+    bool zero = false;
+    Vec<TInit> v;
+    if (!newInitsOf(x, ty, zero, v)) {
+      free(v.p);
+      return false;
+    }
+    u32 from = prog.inits.n, cnt = v.n;
+    for (u32 i = 0; i < v.n; i++) prog.inits.push(v[i]);
+    free(v.p);
+    declSteps(from, cnt);
+    u32 e = mk(TK::NewObj);
+    prog.exprs[e].value = ty;
+    prog.exprs[e].flag = x.tyConst;
+    prog.exprs[e].a = NONE;
+    prog.exprs[e].value2 = (static_cast<u64>(usualDealloc(x.newPoint)) << 32) | (zero ? 1u : 0u);
+    prog.exprs[e].argsFrom = from;
+    prog.exprs[e].argsN = cnt;
+    prog.exprs[e].fn = alloc;
+    out = R{e, types.ptr(x.tyConst, ty), false, false, false};
+    return true;
+  }
+  // S63: a single-object delete expression ([expr.delete]; Elab.lean's `.deleteE`).
+  bool deleteExpr(const Expr& x, R& out) {
+    R r;
+    if (!expr(x.a, r)) return false;
+    if (isClass(r.ty))
+      return err("the operand of a delete-expression of class type is contextually implicitly converted to a pointer to object type ([expr.delete]/1, [conv.general]/5), and the class has no conversion function");
+    R p = types[r.ty].kind == TyKind::Func ? r : rvalue(r);
+    const char* notObjPtr = "the operand of a delete-expression shall be a prvalue of pointer to object type ([expr.delete]/1)";
+    char msg[300];
+    if (types[p.ty].kind != TyKind::Ptr) {
+      snprintf(msg, sizeof msg, "%s, and its type is no pointer type", notObjPtr);
+      return err(msg);
+    }
+    TypeId t = types[p.ty].inner;
+    if (types.isBasic(t, Basic::Void)) {
+      snprintf(msg, sizeof msg, "%s, and void is no object type ([basic.types.general]/8)", notObjPtr);
+      return err(msg);
+    }
+    if (types[t].kind == TyKind::Func) {
+      snprintf(msg, sizeof msg, "%s, and a pointer to function is none", notObjPtr);
+      return err(msg);
+    }
+    if (isArray(t)) return err("a delete-expression whose operand is a pointer to an array type is not in the reference yet");
+    // /4
+    if (!complete(t)) return err("the object being deleted has incomplete class type at the point of deletion ([expr.delete]/4)");
+    u32 e = un(TK::DeleteObj, p.e);
+    prog.exprs[e].value = t;
+    prog.exprs[e].value2 = usualDealloc(x.newPoint);
+    prog.exprs[e].flag = false;
+    if (isClass(t)) {
+      // /5: the destructor potentially invoked ([class.dtor]/14), virtual for a virtual destructor
+      ClassId id = types[t].cls;
+      const ClassInfo* ci = classById(id);
+      if (!ci) return err("the object being deleted has incomplete class type at the point of deletion ([expr.delete]/4)");
+      if (ci->dtorDeleted) return err("the destructor the delete-expression invokes is deleted ([expr.delete]/5, [class.dtor]/14, [dcl.fct.def.delete]/2)");
+      if (!specialOk(id, ci->dtorAccess))
+        return err("the destructor the delete-expression invokes is not accessible from the point where it appears ([expr.delete]/5, [class.dtor]/14, [class.access.base]/5)");
+      prog.exprs[e].flag = true;
+      prog.exprs[e].cls = id;
+      prog.exprs[e].fn = ci->dtor;
+      if (ci->dtorVirtual) {
+        prog.exprs[e].vcall = 1;
+        prog.exprs[e].vcls = id;
+      }
+    }
+    out = R{e, types.basic(Basic::Void), false, false, false};
+    return true;
+  }
   bool newExpr(const Expr& x, R& out) {
     TypeId ty = x.ty;
     if (!checkTy(ty)) return false;
@@ -13410,8 +13525,8 @@ struct Sema {
     // [basic.stc.dynamic.general]/2, which no placement argument fits (Elab.lean's comment)
     globalFns(x.newPoint, Str("operator new"), cands);
     if (cands.n == 0) {
-      if (m == 0)
-        return done(err("a new-expression that is not a placement new-expression, whose allocation function is operator new(std::size_t) ([basic.stc.dynamic.general]/2), creating an object with dynamic storage duration, is not in the reference yet"));
+      // S63: the implicit declaration of operator new(std::size_t) (Elab.lean's `newObj`)
+      if (m == 0) return done(newObj(x, ty, lookup::FunId{NONE}, out));
       return done(err("no allocation function is viable for the placement new-expression ([expr.new]/20, [over.match.viable]): the global allocation functions implicitly declared in every translation unit, operator new(std::size_t) and operator new(std::size_t, std::align_val_t) ([basic.stc.dynamic.general]/2), take no such placement arguments, and no other is declared before it (the non-allocating form operator new(std::size_t, void*) is declared by <new>, [new.syn])"));
     }
     u32 n = as.n;
@@ -13436,6 +13551,7 @@ struct Sema {
       return done(err("the call of the allocation function of the new-expression is ambiguous ([expr.new]/20, [over.match.best.general]/3)"));
     }
     const FunSig& sig = funs[viable[w]];
+    if (m == 0 && sig.params.n == 1 && types.isBasic(sig.params[0], Basic::ULong)) return done(newObj(x, ty, sig.fn, out));
     if (!placementParams(sig)) {
       char msg[400];
       int k = snprintf(msg, sizeof msg, "a new-expression whose selected allocation function is operator new(");
@@ -13453,23 +13569,7 @@ struct Sema {
     // /24: the initialization of the object created (newInits)
     bool zero = false;
     Vec<TInit> v;
-    bool good = true;
-    if (x.b == NONE) {
-      if (defaultDeleted(ty)) good = err("the default constructor of the allocated type of the new-expression is deleted ([dcl.init.general]/7, [class.default.ctor]/2)");
-      else if (x.tyConst && !constDefault(ty))
-        good = err("a new-expression default-initializes a const object whose type is not const-default-constructible ([dcl.init.general]/7)");
-      else good = dmiInits(ty, Path(), v);
-    } else if (x.newParen && ast.inits[x.b].n == 0) {
-      // [dcl.init.general]/16.4: `()`, value-initialization
-      R r;
-      good = valueInitOf(ty, r);
-      if (good) v.push(at(Path(), r.e));
-    } else if (x.newParen) {
-      good = parenInit(ty, x.b, zero, v);
-    } else {
-      good = initFor(ty, x.b, true, zero, v);
-    }
-    if (!good) {
+    if (!newInitsOf(x, ty, zero, v)) {
       free(v.p);
       return done(false);
     }
@@ -15989,7 +16089,7 @@ struct Sema {
     if (x.kind == TK::Call || x.kind == TK::MCall || x.kind == TK::Ctor || x.kind == TK::Inherit)
       for (u32 i = 0; i < x.argsN; i++)
         if (odrUses(prog.args[x.argsFrom + i], id, 0, fuel - 1)) return true;
-    if (x.kind == TK::Build || x.kind == TK::PlacementNew)
+    if (x.kind == TK::Build || x.kind == TK::PlacementNew || x.kind == TK::NewObj)
       for (u32 i = 0; i < x.argsN; i++)
         if (odrUses(prog.inits[x.argsFrom + i].e, id, 0, fuel - 1)) return true;
     if (x.kind == TK::Inherit) {
@@ -16067,7 +16167,7 @@ struct Sema {
     if (x.kind == TK::Call || x.kind == TK::MCall || x.kind == TK::Ctor || x.kind == TK::Inherit)
       for (u32 i = 0; i < x.argsN; i++)
         if (!exprCalls(prog.args[x.argsFrom + i])) return false;
-    if (x.kind == TK::Build || x.kind == TK::PlacementNew)
+    if (x.kind == TK::Build || x.kind == TK::PlacementNew || x.kind == TK::NewObj)
       for (u32 i = 0; i < x.argsN; i++)
         if (!exprCalls(prog.inits[x.argsFrom + i].e)) return false;
     if (x.kind == TK::Inherit) {
@@ -16189,7 +16289,7 @@ struct Sema {
     if (openOrder(x.kind) && x.seq == Seq::Unset) x.seq = o;
     if (x.kind == TK::Call || x.kind == TK::MCall || x.kind == TK::Ctor || x.kind == TK::Inherit)
       for (u32 i = 0; i < x.argsN; i++) seqExpr(prog.args[x.argsFrom + i], o, fuel - 1);
-    if (x.kind == TK::Build || x.kind == TK::PlacementNew)
+    if (x.kind == TK::Build || x.kind == TK::PlacementNew || x.kind == TK::NewObj)
       for (u32 i = 0; i < x.argsN; i++) seqExpr(prog.inits[x.argsFrom + i].e, o, fuel - 1);
     if (x.kind == TK::Inherit) {
       u64 lists[2] = {x.value, x.value2};

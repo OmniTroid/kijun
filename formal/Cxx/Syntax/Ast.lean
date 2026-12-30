@@ -255,6 +255,10 @@ inductive Expr where
   appears, the length of the log there, from which the allocation and deallocation functions are searched for
   ([basic.lookup.general]/2, as `Ref.point`). -/
   | newE : Bool → Option (List Expr) → Bool → Ty → Option Init → Bool → Nat → Expr
+  /-- S63: a single-object delete expression ([expr.delete]/1): whether `::` precedes `delete` (/8: the deallocation function
+  then searched for in the global scope only), the operand (a cast-expression), and the point where it appears, the length of
+  the log there, from which the deallocation functions are searched for ([basic.lookup.general]/2, as `newE`'s). -/
+  | deleteE : Bool → Expr → Nat → Expr
 
 /-- initializer-clause: an expression or a braced-init-list ([dcl.init.general]/1), or a
 designated-initializer-clause `.name brace-or-equal-initializer` inside a braced list. -/

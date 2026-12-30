@@ -1109,6 +1109,26 @@ def catalogue : List Entry := [
     behavior := "Clang 21 and GCC 16 accept the static_assert-declaration, treating the new object as the member."
     switch := none
     clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "delete-void-pointer", kind := .extension, rules := ["[expr.delete]/1"]
+    standard := "The operand of a delete-expression shall be a prvalue of pointer to object type, and void is no object type ([basic.types.general]/8), so `delete (void*)p` is ill-formed (S63)."
+    behavior := "GCC 16 accepts it with a warning (\"deleting 'void*' is undefined\") and the binary frees the storage; Clang 21 rejects it (\"cannot delete pointer to incomplete type 'void'\")."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "delete-array-operand", kind := .missing, rules := ["[expr.delete]/1", "[basic.lval]/6"]
+    standard := "The operand of a delete-expression shall be a prvalue of pointer to object type, and a glvalue operand of an operator that requires a prvalue is converted by the array-to-pointer conversion ([basic.lval]/6), so `int a[2]; delete a;` is well-formed: its evaluation has undefined behavior ([expr.delete]/2), no non-array new-expression having created the first element (S63; tests/run/ub-delete-array-operand.cpp)."
+    behavior := "Clang 21 rejects it (\"cannot delete expression of type 'int[2]'\"); GCC 16 accepts it, and its binary aborts in free()."
+    switch := none
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown },
+  { id := "constexpr-delete-null-pointer", kind := .extension, rules := ["[expr.const.core]/2", "[expr.delete]/6"]
+    standard := "[expr.const.core]/2 excludes \"a delete-expression, unless it deallocates a region of storage allocated within the evaluation of E\"; a delete-expression whose operand is the null pointer value deallocates no region of storage ([expr.delete]/6, [basic.stc.dynamic.deallocation]/4), so by the letter `constexpr int f() { int* p = nullptr; delete p; return 1; }` makes `static_assert(f() == 1);` ill-formed (S63; MODEL.md 9.2 [I], docs/UNCLEAR.md: candidate Core issue)."
+    behavior := "Clang 21 and GCC 16 accept the static_assert-declaration."
+    switch := none
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "constexpr-delete-base-non-virtual", kind := .extension, rules := ["[expr.const.core]/2", "[expr.delete]/3"]
+    standard := "A single-object delete expression whose operand points to a base class subobject of the object a new-expression created, whose class has no virtual destructor, has undefined behavior ([expr.delete]/3), so it is not part of a core constant expression (S63)."
+    behavior := "GCC 16 accepts the static_assert-declaration; Clang 21 rejects it (its note: \"delete of object with dynamic type 'D' through pointer to base class type 'B' with non-virtual destructor\")."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
   { id := "constexpr-automatic-reference", kind := .missing, rules := ["[expr.const.init]/2", "[expr.const.init]/3", "[expr.const.init]/4", "[dcl.constexpr]/6"]
     standard := "An object with automatic storage duration is constexpr-referenceable from a point in the same function (the smallest enclosing scopes that are not block scopes are one function parameter scope), so a constexpr variable at block scope with automatic storage duration may hold its address or refer to it: `constexpr int& ar = x;` ([dcl.constexpr]/6's example, probe 1), `constexpr int* p = &x;` (probe 2), a constexpr reference bound to a temporary whose lifetime is extended to it (probe 3), and a constexpr aggregate whose reference member binds such a temporary (probe 4, S44) are well-formed (P2686R5); so are constexpr pointers to such an object's base class subobject (probe 5), by pointer arithmetic (probe 6) and by dynamic_cast (probe 7), which the subset called ill-formed before S50; and (S54) a constexpr pointer and a constexpr reference from calls of constexpr functions passed the object (probes 8, 9), and a constexpr reference bound to the temporary a call materializes (probe 10)."
     behavior := "Clang and GCC reject them: the initializer is not a constant expression."

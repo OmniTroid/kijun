@@ -2693,6 +2693,22 @@ struct Parser {
     return true;
   }
 
+  // S63: the rest of a delete-expression after `delete` ([expr.delete]/1; Parse.deleteExpr): `delete [ ]` is an array delete
+  // expression, which stops; otherwise a single-object delete expression with a cast-expression operand.
+  bool deleteExpr(u32& r, bool global, u32 ln) {
+    if (isPunct("[") && pos + 1 < ts.n && ts[pos + 1].kind == TokKind::Punct && ts[pos + 1].text == Str("]"))
+      return fail("an array delete expression, 'delete [ ]' ([expr.delete]/1), is not in the reference yet");
+    u32 point = lk.next();
+    u32 e;
+    if (!castExpr(e)) return false;
+    r = mk(EKind::DeleteE, ln);
+    Expr& x = ast.exprs[r];
+    x.boolean = global;
+    x.a = e;
+    x.newPoint = point;
+    return true;
+  }
+
   // unary-expression, [expr.unary].
   bool unary(u32& r) {
     Depth d(*this);
@@ -2707,6 +2723,11 @@ struct Parser {
     if (isKw("new")) {
       pos++;
       return newExpr(r, false, ln);
+    }
+    // S63: a delete-expression ([expr.unary.general]/1, [expr.delete]/1), taken only at the keyword `delete`, after `::` or not
+    if (isPunct("::") && pos + 1 < ts.n && ts[pos + 1].kind == TokKind::Keyword && ts[pos + 1].text == Str("delete")) {
+      pos += 2;
+      return deleteExpr(r, true, ln);
     }
     if (pos < ts.n && ts[pos].kind == TokKind::Punct) {
       for (const char* o : ops)
@@ -2766,7 +2787,11 @@ struct Parser {
     if (isKw("throw")) return fail("a throw-expression is an assignment-expression, not the operand of this operator ([expr.assign]/1)");
     // [expr.unary.noexcept]
     if (isKw("noexcept")) return fail("the noexcept operator is not in the reference yet");
-    static const char* const later[] = {"delete", "co_await", "co_yield"};
+    if (isKw("delete")) {
+      pos++;
+      return deleteExpr(r, false, ln);
+    }
+    static const char* const later[] = {"co_await", "co_yield"};
     for (const char* k : later)
       if (isKw(k)) return fail("this expression is not in the reference yet");
     return postfix(r);

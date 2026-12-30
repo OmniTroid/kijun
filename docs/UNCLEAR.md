@@ -235,3 +235,59 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
 - GCC's constant evaluator agrees with kijun; Clang's rejects earlier; their binaries do not show it.
 - **Status**: candidate Core issue (not checked). Catalogue `constexpr-placement-new-const-member` (Clang). Probes:
   `tests/unclear/basic-type-qualifier-1-placement-new-const-member.{1,2}.cpp`.
+
+### [expr.const.core]/2: does a delete-expression whose operand is the null pointer value deallocate a region of storage allocated within the evaluation?
+
+- **Wording**: [expr.const.core]/2.21 excludes "a delete-expression, unless it deallocates a region of storage allocated
+  within the evaluation of E". For the null pointer value [expr.delete]/5 invokes no destructor and /6 makes it unspecified
+  "whether a deallocation function will be called", and a library deallocation function called with it "has no effect"
+  ([basic.stc.dynamic.deallocation]/4). Readings: (a) by the letter, such a delete-expression deallocates nothing, so an
+  evaluation of it is not a core constant expression; (b) the bullet is meant to exclude only deallocations of storage from
+  outside the evaluation, and a delete-expression that deallocates nothing is constant.
+- **kijun**: (a) (MODEL.md 9.2, the S63 [I]; `.deleteObj` in `formal/Cxx/Eval/Machine.lean`, `NotConstant.deleteStorage`,
+  mirrored by `TK::DeleteObj` in `src/lang/machine.cpp`): the probe is ill-formed. At run time the delete-expression does
+  nothing (the policy calls no deallocation function, DESIGN.md component 1).
+- **Clang** (21.1.8, `-std=c++2c -pedantic-errors`): accepted; exit 1 ((b)).
+- **GCC** (16.2.0, same flags): accepted; exit 1 ((b)).
+- Clang and GCC agree with each other, against kijun's reading.
+- **Status**: candidate Core issue (not checked); catalogue `constexpr-delete-null-pointer` (Clang and GCC). Probe:
+  `tests/unclear/expr-const-core-2-delete-null.1.cpp`; `tests/deviations/constexpr-delete-null-pointer.sem.cpp`.
+
+### [expr.delete]/2: is a pointer value a placement new-expression gave "a pointer value that resulted from a previous non-array new-expression"?
+
+- **Wording**: [expr.delete]/2: "the value of the operand of delete may be a null pointer value, a pointer value that
+  resulted from a previous non-array new-expression, or a pointer to a base class subobject of an object created by such a
+  new-expression. If not, the behavior is undefined"; a placement new-expression ([expr.new]/19) is a non-array
+  new-expression. Readings: (a) any non-array new-expression, the placement ones included: `int x; delete new (&x) int;`
+  satisfies /2 and is undefined only by the deallocation function's precondition ([new.delete.single]/10), while `S* q = new
+  (p) S(2); delete q;` for storage `new S(1)` obtained is defined; (b) only a new-expression whose allocation function
+  allocated the storage, so `delete q` would need the pointer of the first new-expression (which designates the new object
+  by [basic.life]/10).
+- **kijun**: a pointer to the object of an allocation a non-placement new-expression made, or to a base class subobject of
+  it, whatever new-expression created the object there (MODEL.md 9.1, the S63 [I]; `.deleteObj` in
+  `formal/Cxx/Eval/Machine.lean`, `Alloc.dynamic`): probes 1 and 2 are defined (exit 2), probe 3 undefined by /2's message
+  (under (a) it is undefined too, by [new.delete.single]/10). Both readings give these outcomes; they differ only in the rule
+  named.
+- **Clang** (21.1.8, `-std=c++2c -pedantic-errors`): probe 1 accepted, output `cdcd`, exit 2; probe 2 accepted, exit 2;
+  probe 3 accepted, the binary aborts in `free()` ("free(): invalid pointer"), exit 134.
+- **GCC** (16.2.0, same flags): the same for all three.
+- Clang and GCC agree with each other and with kijun's outcomes.
+- **Status**: candidate Core issue (not checked). Probes: `tests/unclear/expr-delete-2-placement-new.{1,2,3}.cpp`;
+  `tests/run/new-placement-reuse-delete.cpp`, `constexpr-new-placement-reuse-delete.cpp`, `ub-delete-placement-automatic.cpp`.
+
+### [basic.compound]/6, [expr.const.core]/2: may a core constant expression compare a pointer into storage a delete-expression deallocated?
+
+- **Wording**: [basic.compound]/6: for a pointer value not valid in the context of an evaluation, "If E either is a boolean
+  conversion or is performed by a unary +, additive, three-way comparison, relational, or equality operator, the behavior
+  is implementation-defined"; [expr.const.core]/2 lists undefined behavior, not implementation-defined behavior.
+  Readings: (a) the comparison is a core constant expression, its result the implementation's definition; (b) the
+  implementation-defined result is not known during translation, so the evaluation is not constant.
+- **kijun**: (a), the result that of a pointer to the object it pointed to (MODEL.md 9.2's S53 [I], extended in S63 to
+  storage a delete-expression deallocated; `ptrCmp` in `formal/Cxx/Eval/Machine.lean`; DESIGN.md component 1's policy
+  entry): the probe exits 0.
+- **Clang** (21.1.8, `-std=c++2c -pedantic-errors`): accepted; exit 0 (`p == q && p != nullptr` true in the static_assert and
+  at run time).
+- **GCC** (16.2.0, same flags): accepted; exit 0.
+- Clang and GCC agree with each other and with kijun.
+- **Status**: candidate Core issue (not checked). Probe: `tests/unclear/basic-compound-6-deallocated-compare.1.cpp`;
+  `tests/run/constexpr-new-dangling-compare.cpp`, `new-delete-dangling-compare.cpp`.

@@ -406,6 +406,21 @@ inductive TExpr where
   function /30 selects for it (`operator delete(void*, void*)`), which /27 calls when the initialization ends by an exception. A
   prvalue of type pointer to the allocated type (/11). -/
   | placementNew : Ty → Bool → TExpr → Bool → List (List Nat × TExpr) → Lookup.FunId → Option Lookup.FunId → TExpr
+  /-- S63: a new-expression that is not a placement new-expression, whose selected allocation function is `operator
+  new(std::size_t)` ([expr.new]/20, [new.delete.single]/1), creating one object with dynamic storage duration (/10): the
+  allocated type with its top-level const (/1's note), whether the object is zero-initialized first, its initializations by
+  the paths of its subobjects with their construction states as a declaration's (`declSteps`; /24), the allocation function
+  (`none`: the implicit declaration of [basic.stc.dynamic.general]/2, which has no event without <new>, MODEL.md 3), and the
+  deallocation function the exception path calls (/27, /29: [expr.delete]/9's selection, `operator delete(void*, std::size_t)`,
+  `none` for its implicit declaration). Performed by the machine, the replaceable functions never replaced in the subset
+  (DESIGN.md components 1 and 7). A prvalue of type pointer to the allocated type (/11). -/
+  | newObj : Ty → Bool → Bool → List (List Nat × TExpr) → Option Lookup.FunId → Option Lookup.FunId → TExpr
+  /-- S63: a single-object delete expression ([expr.delete]): the type of the object the operand points to as written (its
+  static type, /3, cv-qualifiers dropped), the destructor of a class type it invokes for a non-null operand (/5: the class, its
+  destructor, and for a virtual destructor the virtual call to the dynamic type's final overrider, [class.dtor]/16, /13), the
+  operand, a prvalue of pointer to object type (/1), and the deallocation function selected (/8, /9: `operator delete(void*,
+  std::size_t)`, `none` for its implicit declaration). A prvalue of type `void`. -/
+  | deleteObj : Ty → Option (ClassId × Lookup.FunId × Option VCall) → TExpr → Option Lookup.FunId → TExpr
 
 mutual
 inductive TStmt where
@@ -811,6 +826,22 @@ inductive NotConstant where
   ([basic.life]/9: another type, a base class subobject, a const complete object, a subobject of an object outside its
   lifetime, past the end of an object; S62). -/
   | placementNew
+  /-- [expr.const.init]/2, /3: the result of the constant mode points to or past an object with dynamic storage duration
+  (S63), which is never constexpr-referenceable (/2 names static and automatic storage duration only); an object a
+  new-expression of the evaluation created whose storage a delete-expression of the evaluation deallocated (one not
+  deallocated is `newStorage` first), so the pointer value is not valid in the context of a later evaluation either
+  ([basic.compound]/6; this draft has no invalid pointer value for it, [expr.const.const]/4 does not apply: MODEL.md 9.2). -/
+  | dynamicResult
+  /-- [expr.const.core]/2: "a new-expression, unless either the selected allocation function is a replaceable global
+  allocation function ... and the allocated storage is deallocated within the evaluation of E, or ...": in the machine's
+  constant mode, an object a non-placement new-expression created within the evaluation whose storage no delete-expression
+  deallocated by its end (S63). -/
+  | newStorage
+  /-- [expr.const.core]/2: "a delete-expression, unless it deallocates a region of storage allocated within the evaluation of
+  E": in the machine's constant mode, a delete-expression whose operand points to an object that no new-expression of the
+  evaluation created, or (MODEL.md 9.2 [I], docs/UNCLEAR.md) is the null pointer value, which deallocates no region of storage
+  (S63). -/
+  | deleteStorage
   /-- [expr.dynamic.cast]/10: a failed cast to a reference type throws an exception of a type that would match a handler
   of type `std::bad_cast`: "a construction of an exception object, unless the exception object ... [is] destroyed
   within the evaluation of E" ([expr.const.core]/2), there being no handler within a constant evaluation of the
@@ -956,6 +987,8 @@ def _root_.Cxx.TExpr.kids : TExpr → List TExpr
   | .build _ inits => inits.map (·.2)
   | .inherit _ _ args _ _ full sub => args ++ full.map (·.2) ++ sub.map (·.2)
   | .placementNew _ _ p _ inits _ _ => p :: inits.map (·.2)
+  | .newObj _ _ _ inits _ _ => inits.map (·.2)
+  | .deleteObj _ _ p _ => [p]
   | _ => []
 
 /-- Every function a typed expression names in a call, a virtual call's included, a constructor's or an
@@ -5172,6 +5205,9 @@ def NotConstant.message : NotConstant → String
   | .virtualUnknown => "it invokes a virtual function for an object whose dynamic type is constexpr-unknown, an object that is not usable in constant expressions ([expr.const.core]/2, /9)"
   | .destruction => "it invokes a destructor, or calls a pseudo-destructor, for an object whose lifetime did not begin within its evaluation ([expr.const.core]/2)"
   | .placementNew => "it evaluates a placement new-expression whose placement argument does not point to an object transparently replaceable by the object the new-expression creates ([basic.life]/9) in storage whose duration began within its evaluation ([expr.const.core]/2)"
+  | .newStorage => "it evaluates a new-expression whose allocated storage is not deallocated within its evaluation ([expr.const.core]/2)"
+  | .deleteStorage => "it evaluates a delete-expression that does not deallocate a region of storage allocated within its evaluation ([expr.const.core]/2)"
+  | .dynamicResult => "its result points to or past an object with dynamic storage duration, which is not constexpr-referenceable where the result is used ([expr.const.init]/2, /3, [basic.compound]/6)"
   | .badCast => "a dynamic_cast to a reference type it evaluates fails and throws an exception of a type that would match a handler of type std::bad_cast, constructing an exception object its evaluation does not destroy ([expr.const.core]/2, [expr.dynamic.cast]/10)"
   | .badCastUnreachable => "a dynamic_cast to a reference type it evaluates fails and would throw an exception of type std::bad_cast, where no definition of the exception type is reachable ([expr.const.core]/2, [expr.dynamic.cast]/10)"
   | .badTypeid => "a typeid it evaluates applies to the null pointer value as the operand of '*' and throws an exception of a type that would match a handler of type std::bad_typeid, constructing an exception object its evaluation does not destroy ([expr.const.core]/2, [expr.typeid]/3)"
@@ -5273,6 +5309,10 @@ def whyNot (t : Target) (L : Layouts) (consts : Consts) (notUsable : VarId → B
     -- S62: a placement new-expression: [expr.const.core]/2's new-expression bullet, which needs the objects and storage
     -- durations only the machine's constant mode knows (`NotConstant.placementNew`)
     | .placementNew .. => .constexprCall
+    -- S63: a non-placement new-expression and a delete-expression: [expr.const.core]/2's new-expression and
+    -- delete-expression bullets, which ask whether storage allocated within the evaluation is deallocated within it, decided
+    -- by the machine's constant mode (`NotConstant.newStorage`, `NotConstant.deleteStorage`)
+    | .newObj .. | .deleteObj .. => .constexprCall
     | .throwE .. | .rethrow => .exception
     | .assign .. | .compound .. | .postIncr .. => .modification
     | .load _ lv =>
@@ -5848,6 +5888,17 @@ def placementParams : List Ty := [.basic .ulong, .ptr false (.basic .void)]
 declare an allocation or deallocation function, MODEL.md 14), by their signatures. -/
 def Env.globalFns (env : Env) (p : Nat) (n : String) : List FunSig :=
   callCandidates env.funs ((Lookup.classifyAt env.log p [] (.fnsIn ⟨0⟩) n).decls.map (·.val))
+
+/-- S63: the deallocation function [expr.delete]/8, /9 select for a single-object delete expression of an object of complete
+type, and for a non-placement new-expression's exception path ([expr.new]/29): /8's search in the scope of a class finds
+nothing in the subset (MODEL.md 14), the global search finds the usual deallocation functions of
+[basic.stc.dynamic.general]/2 (the implicit declarations, or <new>'s redeclarations of them); /9: no destroying operator
+delete, the type without new-extended alignment (the subset has no `alignas`), so the functions without a parameter of type
+`std::align_val_t` are preferred, two remain, they belong to no class scope, and the type is complete, so "the function with a
+parameter of type `std::size_t` is selected": `operator delete(void*, std::size_t)` by its `FunId` where <new> declares it
+before the point, `none` for its implicit declaration (MODEL.md 3). -/
+def Env.usualDealloc (env : Env) (p : Nat) : Option Lookup.FunId :=
+  ((env.globalFns p "operator delete").find? (·.params == [.ptr false (.basic .void), .basic .ulong])).map (·.fn)
 
 /-- S62: a parameter type of a global allocation or deallocation function, as [new.syn] writes it. -/
 def allocParamName : Ty → String
@@ -6698,10 +6749,16 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
       -- of [basic.stc.dynamic.general]/2, `operator new(std::size_t)` and `operator new(std::size_t, std::align_val_t)`,
       -- which the implementation's <new> redeclares: no placement argument converts to std::align_val_t (a scoped
       -- enumeration, [conv.integral]/1) when nothing declares it before the point
+      -- S63: a new-expression that is not a placement new-expression, whose allocation function is `operator new(std::size_t)`
+      -- (the implicit declaration `none`, or <new>'s redeclaration of it), creating one object with dynamic storage duration
+      -- (/10); /24's initialization as a placement new-expression's; /26: a non-array new-expression potentially invokes no
+      -- destructor; /27, /29: the deallocation function of the exception path is the one [expr.delete]/9 selects
+      let newObj (fn : Option Lookup.FunId) : Except Err R := do
+        let (zero, inits) ← newInits fuel env ty c init paren
+        pure { e := .newObj ty c zero (declSteps inits) fn (env.usualDealloc point), ty := .ptr c ty, cat := .prvalue }
       let cands := env.globalFns point "operator new"
       if cands.isEmpty then
-        if rs.isEmpty then
-          return ← err env "a new-expression that is not a placement new-expression, whose allocation function is operator new(std::size_t) ([basic.stc.dynamic.general]/2), creating an object with dynamic storage duration, is not in the reference yet"
+        if rs.isEmpty then return ← newObj none
         else return ← err env "no allocation function is viable for the placement new-expression ([expr.new]/20, [over.match.viable]): the global allocation functions implicitly declared in every translation unit, operator new(std::size_t) and operator new(std::size_t, std::align_val_t) ([basic.stc.dynamic.general]/2), take no such placement arguments, and no other is declared before it (the non-allocating form operator new(std::size_t, void*) is declared by <new>, [new.syn])"
       -- [over.match.viable]/2, /4: as many parameters as arguments (no allocation function of <new> has a default argument),
       -- an implicit conversion sequence for each argument
@@ -6722,6 +6779,7 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
           fun i => (viable[i]?).map (·.1)
         | if viable.isEmpty then err env "no allocation function is viable for the arguments of the new-expression ([expr.new]/20, [over.match.viable])"
           else err env "the call of the allocation function of the new-expression is ambiguous ([expr.new]/20, [over.match.best.general]/3)"
+      if rs.isEmpty && sig.params == [.basic .ulong] then return ← newObj (some sig.fn)
       if sig.params != placementParams then
         let ps := ", ".intercalate (sig.params.map allocParamName)
         return ← err env s!"a new-expression whose selected allocation function is operator new({ps}), an allocating form ([new.delete.single]) creating an object with dynamic storage duration, is not in the reference yet"
@@ -6740,6 +6798,42 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
         | _ => none
       -- /11: a prvalue of type pointer to the allocated type
       pure { e := .placementNew ty c pe zero (declSteps inits) sig.fn dealloc, ty := .ptr c ty, cat := .prvalue }
+    -- S63: a single-object delete expression ([expr.delete])
+    | .deleteE _ op point => do
+      let r ← elabExpr fuel env op
+      -- /1: "If the operand is of class type, it is contextually implicitly converted to a pointer to object type": by a
+      -- conversion function, which no class of the subset declares
+      if (match r.ty with | .classT _ => true | _ => false) then
+        return ← err env "the operand of a delete-expression of class type is contextually implicitly converted to a pointer to object type ([expr.delete]/1, [conv.general]/5), and the class has no conversion function"
+      -- "Otherwise, it shall be a prvalue of pointer to object type": a glvalue converted by [basic.lval]/6's lvalue-to-rvalue
+      -- and array-to-pointer conversions (a function's function-to-pointer conversion would give a pointer to function)
+      let p := match r.ty with
+        | .func .. => r
+        | _ => rvalue r
+      let notObjPtr := "the operand of a delete-expression shall be a prvalue of pointer to object type ([expr.delete]/1)"
+      let .ptr _ t := p.ty | err env s!"{notObjPtr}, and its type is no pointer type"
+      match t with
+      | .basic .void => err env s!"{notObjPtr}, and void is no object type ([basic.types.general]/8)"
+      | .func .. => err env s!"{notObjPtr}, and a pointer to function is none"
+      | .array .. => err env "a delete-expression whose operand is a pointer to an array type is not in the reference yet"
+      | _ => do
+        -- /4: "If the object being deleted has incomplete class type at the point of deletion, the program is ill-formed"
+        if !env.complete t then
+          return ← err env "the object being deleted has incomplete class type at the point of deletion ([expr.delete]/4)"
+        -- /5: the destructor of a class type invoked for a non-null operand, potentially invoked ([class.dtor]/14): not
+        -- deleted, accessible from the point where the delete-expression appears; virtual for a class whose destructor is
+        -- virtual, the final overrider of the dynamic type's (/10: the deleted object the most derived one, [class.dtor]/13)
+        let dt ← match t with
+          | .classT id =>
+            match env.cls? id with
+            | some ci =>
+              if ci.dtorDeleted then err env "the destructor the delete-expression invokes is deleted ([expr.delete]/5, [class.dtor]/14, [dcl.fct.def.delete]/2)"
+              else if !env.specialOk id ci.dtorAccess then
+                err env "the destructor the delete-expression invokes is not accessible from the point where it appears ([expr.delete]/5, [class.dtor]/14, [class.access.base]/5)"
+              else pure (some (id, ci.dtor, if ci.dtorVirtual then some { cls := id, explicit := false } else none))
+            | none => err env "the object being deleted has incomplete class type at the point of deletion ([expr.delete]/4)"
+          | _ => pure none
+        pure { e := .deleteObj t dt p.e (env.usualDealloc point), ty := .basic .void, cat := .prvalue }
     | .call f args => do
       -- [expr.prim.id.general]/2: a member function named without an object expression, where
       -- the current class is the designating class or derived from it, is called for (*this);
@@ -11252,6 +11346,10 @@ def _root_.Cxx.TExpr.numberExt (own : Bool) : Nat → Nat → TExpr → Nat × T
       let (n, p) := go n p
       let (n, inits) := numberInits go n inits
       (n, .placementNew t c p z inits f d)
+    | .newObj t c z inits f d =>
+      let (n, inits) := numberInits go n inits
+      (n, .newObj t c z inits f d)
+    | .deleteObj t dt p d => one (fun p => .deleteObj t dt p d) p
     | .fromVoid t a => one (.fromVoid t) a
     | .memAccess c x y => two (.memAccess c) x y
     | .inThis p a => one (.inThis p) a
