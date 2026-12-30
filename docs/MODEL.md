@@ -2154,6 +2154,63 @@ behaves exactly as before (`Formal/AllocCall.lean`: `allocStorage_spec`, `allocS
 `deallocCall_null`, `deallocCall_size`, `firstObj_spec`, `firstObj_large`; `Formal/RefGlv.lean`'s `derefPtr_live` restated with
 `noObj` false).
 
+**[D]** (S68) Implicit object creation in the storage an allocation function call returned, chosen at the first operation whose
+definedness depends on the objects created (DESIGN.md component 7's S68 [D]; 9.4's S68 [I]). [intro.object]/16 makes the call
+create the objects that give the program defined behaviour ([intro.object]/13) and return a pointer to one at the storage's start
+(/14); the machine makes that choice lazily, as the program's operations reveal what is needed. Until then the storage holds no
+object (S67's `Alloc.noObj`), and a pointer converted from the call's `void*` to a pointer to an object type designates the
+storage's start (`fromVoid`: no stop any more, the storage's alignment checked; `derefPtr`: an lvalue for the start, no check,
+except "indirecting through a pointer returned from a request for zero size", undefined, [basic.stc.dynamic.allocation]/2). The
+choice (`implicitChoose`, C++ the same) is made at the first access, member access, member function call, explicit destructor or
+pseudo-destructor call, pointer-to-member access or derived-to-base conversion through a glvalue or pointer of type `T` designating
+the start (`resolveAt` in `readAt`, `readUChar`, `writeAt`, `memberStep`, `.base`, `.memAccess`, `.mcall`, `.dtorCall`,
+`.pseudoDtor`; `startPtrAs` in `.upcast`), or pointer arithmetic by a nonzero amount on a pointer to `T` there (`startForArith` in
+`ptrAdd`, which now takes the element type, C++ `TExpr::value` with its top bit): the allocation becomes the maximal array of `T`
+that fits, `n / sizeof(T)` elements (`Alloc.implicit`, C++ `Alloc::implicit`), its cells indeterminate ([basic.indet]/1: dynamic
+storage duration), within their lifetime, without construction states or records of the dynamic type, for a type whose creation
+starts the lifetime of every subobject (`createsAlive`: an implicit-lifetime type, [basic.types.general]/8, [class.prop]/8,
+`ClassLayout.implicitLifetime`, all of whose subobjects are of such types, no reference member). [D] The maximal array, not one
+object: every pointer arithmetic on such pointers that some choice makes defined is defined in it (an array of `T` at the start
+has at most that many elements, and an array of arrays only shortens the range of `T*` arithmetic), and an element is what an
+object of type `T` at the start can be; a program can tell only by pointer arithmetic, which a smaller array would make
+undefined. Considered: one object of `T` (rejected: `q + 1` past the end, `q[1]` undefined for storage of two `T`s), and choosing
+at the conversion from `void*` (rejected: two conversions to different types of which only one is used, `implicit-object-two-
+pointers.cpp`, would stop or be called undefined). Undefined at the choice where no choice is defined: an access through a type
+too large for the storage ([intro.object]/13: "in its specified region of storage"), arithmetic there or on a zero-size request's
+pointer ([expr.add]/4), an access through a class that is not an implicit-lifetime class (none can be created, so none is within
+its lifetime, [basic.life]/8); a stop for an implicit-lifetime class with a subobject that is not of an implicit-lifetime type
+(/13's note: its lifetime does not begin, which the machine's objects cannot say) and for pointer arithmetic on a pointer to a class
+that is not an implicit-lifetime class (an array of it is an implicit-lifetime type whose elements' lifetimes do not begin). After
+the choice, the start of the storage designates, by the type of the glvalue or pointer used (`resolveAt`, `fromVoid`,
+`startForArith`): the array itself, its first element, or an object pointer-interconvertible with that element ([basic.compound]/5,
+[expr.static.cast]/12), so pointers converted before the choice to the type chosen designate its first element; a use through
+another type is undefined where no object of a type it is type-accessible through can be within its lifetime at the start beside
+the chosen one (`unrelatedAt`: neither type that of a subobject of the other, counting the signed and unsigned counterparts, no
+character type, no empty class: [intro.object]/9, [basic.lval]/11; `ub:intro.object.implicit.create`'s int-then-float example),
+else a stop. Comparisons and differences read the start as the first element (`normStart`). A member of a union implicitly created
+there, before any member is made active: a read of a scalar other than `unsigned char` is undefined under both readings of
+docs/UNCLEAR.md's [intro.object]/13, [basic.life]/2 entry, anything else a stop (`implicitActive`); an assignment nominating the
+member makes it active as anywhere ([class.union.general]/5). A placement new-expression: of the element type at the storage's
+start, into the first element (`implicitPlaceArg`: [intro.object]/2, the array within its lifetime, the corresponding direct
+subobject, transparently replaced, [basic.life]/9, /10); of the scalar a placement new-expression created first there, arithmetic
+from it makes it the first element of the maximal array of its type (`implicitAround`, the choice in hindsight: the call created
+that array, the new scalar its first element by /2; only for a scalar, whose pointers all point to its start, so no path into it
+changes; a class object stops as in S67); of another type over a live object there a stop; of another type after the lifetime of
+the object a placement new-expression created there ended (an explicit destructor or pseudo-destructor call, or an exception's
+`vacant`), the first object anew (`reuseAnew`): a new allocation for the new objects (`Alloc.reuses`), the old one dead
+(`Alloc.reusedBy`, [basic.life]/1.5), so a pointer into the old objects keeps pointing to them (/10: not transparently replaceable)
+and its use is undefined (`liveAlloc`'s message, [basic.life]/7, /8), while the pointer to the start designates what is there now
+(`canonStart`, in `derefPtr`, `refLoc`, `fromVoid`, `ptrAdd`, `ptrDiff`, `ptrCmp`, the placement new-expressions, the
+delete-expression and `deallocCall`), comparisons of the two allocations by offset (`storageRoot`). [D] Considered: retyping the one
+allocation (rejected: a pointer into the old object, of a path that is a path of the new type too, would designate the new object;
+[basic.life]/10 makes it point to the old). A delete-expression: holding no object, undefined ([expr.delete]/2: no new-expression
+gave the value, whatever was implicitly created); holding an implicitly created array, a stop (whether a placement new-expression's
+object there needed the array is the choice's). A deallocation function ends the created objects' lifetimes without destructors
+(S67's `deallocCall`, unchanged). An allocation no such call made, and a location other than the start of such storage, are
+untouched (`Formal/ImplicitObj.lean`: `resolveAt_path`, `resolveAt_noCall`, `canonStart_noReuse`, `startForArith_zero`,
+`startForArith_noCall`, `implicitActive_explicit`), and every earlier outcome, message, layout and log of both tools is unchanged
+but those of the programs that stopped on these operations.
+
 **[D]** (S65) Zero-initialization before aggregate initialization (S64's found, not fixed, now fixed): an element or member
 copy-initialized from `{}` whose class has a user-provided default constructor, or initialized by an initializer-clause through
 a user-provided constructor, is not zero-initialized ([dcl.init.general]/9.1): the step `TExpr.uninit` marks it (C++ `TK::Uninit`),
@@ -3441,7 +3498,9 @@ exposure: any pointer-to-integer conversion, and any integer read of pointer fra
 different choices at once, and `K` is capped by a policy limit. Missed
 undefined behavior is possible.
 
-**[I]** (S67) The subset's current approximation of implicit object creation ([intro.object]/13, /14, /16; in this draft /13
+**[I]** (S67; superseded since S68 for accesses, conversions, arithmetic and placement new-expressions at the start of such
+storage, which the S68 [I] below chooses instead of stopping on: what follows is S67's state) The subset's approximation then of
+implicit object creation ([intro.object]/13, /14, /16; in this draft /13
 creates, /14 produces "a pointer to a suitable created object", /16 lists the operations) is coarser than the candidate sets
 above: the storage a call of a replaceable allocation function returns holds no object (9.1's S67 [D]), and every operation whose
 definedness depends on which objects were created there, or which of them the pointer points to, stops as not in the reference
@@ -3462,6 +3521,31 @@ implicit-lifetime objects that fits the region, with every pointer to an object 
 type and offset, arrays of `unsigned char` and `std::byte` providing storage ([intro.object]/3), `std::memcpy`, `std::launder`, and
 a policy limit on `K`; then the accesses this slice stops on run, and S66's stops on objects of other types in an object's storage
 too (CLAUDE.md "Next").
+
+**[I]** (S68) Implicit object creation in the storage of an allocation function call (9.1's S68 [D]) as a narrowing of the
+candidate set: `K_0` is every set of implicit-lifetime objects at the storage's start that fits it, with every pointer to one of
+them at its start ([intro.object]/13, /14). The first operation whose definedness depends on the set, through type `T`, restricts
+`K` to the sets with an object of type `T` (or one it is type-accessible through) at the start; the machine represents that
+restriction by one member, the maximal array of `T`, which is the most permissive for every later operation through `T` (its
+arithmetic range is the largest, its elements are every `T` there can be), and every later operation that the chosen member makes
+undefined is either undefined for the whole restricted `K` (uses after deallocation, [basic.compound]/6; a zero-size request's
+indirection, [basic.stc.dynamic.allocation]/2; arithmetic beyond the storage; a read of an indeterminate value, [basic.indet]/2;
+[expr.delete]/2 without a new-expression; a type no object at the start can be type-accessible through, `unrelatedAt`) or stops
+(another type that some member of `K` would allow; a placement new-expression of another type over a live object; a
+delete-expression of an implicitly created object a placement new-expression may have replaced; unions whose active member the
+creation would decide). So Lemma A1's direction holds: no undefined behaviour is reported that some choice of implicitly created
+objects would make defined. A choice in hindsight (`implicitAround`: the scalar a placement new-expression created first becomes
+the first element of an implicitly created array when arithmetic needs it) is a member of `K` too, the call having created the
+array and the new object its element by [intro.object]/2. What it does not cover (stops, CLAUDE.md "Next"): objects of other types
+or at offsets in an object's storage (byte-level storage below objects, S66's four stops, arrays of `unsigned char` and
+`std::byte` providing storage and their own implicit object creation, `later-operator-new-placement-offset.cpp`), object
+representations through `unsigned char`, the second type a program uses at the start when the first choice excluded it but `K`
+did not, `std::launder`, the non-allocating form called explicitly, implicit object creation by anything but an allocation
+function call; and S67's [I] on a placement new-expression's own invocation of `operator new(std::size_t, void*)` (the empty set)
+stands. [I] (docs/UNCLEAR.md) An aggregate whose destructor is deleted on its first declaration is an implicit-lifetime class by
+[class.prop]/8 (its destructor is not user-provided, [dcl.fct.def.default]/5), against the informative example of
+[ub:intro.object.implicit.pointer]; Clang and GCC agree. [I] (docs/UNCLEAR.md, not decided) whether implicit object creation can
+create a union with an active member ([intro.object]/13 against [basic.life]/2's list): the machine stops where the readings differ.
 
 ### 9.5 What the reference executor establishes
 
@@ -4963,6 +5047,17 @@ Destructors and the end of lifetimes (`destroyObj`, `fullExprD` and `destroyAll`
   `kids_allocCall`). The machine: 9.1's S67 [D] and [I]s; the constant mode: 9.2's. What the machine decides: the storage of the
   calls (`allocStorage`), their deallocation and its preconditions (`deallocCall`), the first object in such storage
   (`placeFirst`, `firstObj`, `emptyAgain`), and the stops of implicit object creation (`noObjStop`, `fromVoid`, `inCallStorage`).
+- **[D]** (S68) Implicit object creation in the storage of an allocation function call ([intro.object]/13, /14, /16). Semantic
+  analysis records whether each class is an implicit-lifetime class ([class.prop]/8: `ClassInfo.implicitLifetime` after the
+  inherited constructors, into `ClassLayout.implicitLifetime`; C++ `ClassLayout::implicitLifetime` in `DeclSink`'s class
+  completion), its only change to a table or tree; S13's `Env.implicitLifetime`, which is [class.union.general]/5's condition
+  (a trivial default constructor that is not deleted), is renamed `Env.unionCreatable` (C++ `unionCreatable`), behaviour unchanged.
+  The C++ `TK::PtrAdd`/`TK::Index` nodes semantic analysis makes for the program's `+`, `-` and subscripts carry their element type
+  in `value` with its top bit set (Lean's `TExpr.ptrAdd`/`.index` had it), for `startForArith`. The machine: 9.1's S68 [D], 9.4's
+  S68 [I]. What the machine decides: when implicit object creation's choice is made and which (`implicitChoose`, `implicitAround`),
+  what a pointer to the storage's start designates (`resolveAt`, `startPtrAs`, `normStart`, `canonStart`), which uses through
+  another type are undefined (`unrelatedAt`), and the storage reused by a placement new-expression of another type (`reuseAnew`,
+  `Alloc.reusedBy`, `Alloc.reuses`): a debt for the IR (DESIGN.md step 4), whose memory model would hold the candidate set.
 - A pure-specifier on a destructor or another
   member function that is not virtual is ill-formed ([class.mem.general]/17); since a function is
   virtual also by overriding ([class.virtual]/1), that is decided at the class's closing brace
@@ -7917,6 +8012,10 @@ Interim simplifications, each to be replaced as the build order advances:
   (S67) the storage of a call of an allocation function by its operator-function-id (`allocStorage`), the preconditions of a
   deallocation function called so (`deallocCall`, the policy's array cookie, `arrayCookie`), the first object a placement
   new-expression creates in such storage (`placeFirst`), and where implicit object creation's choice makes it stop;
+  (S68) implicit object creation's choice in such storage, made at the first operation that depends on it (`implicitChoose`,
+  `implicitAround`), what a pointer to the storage's start designates (`resolveAt`, `startPtrAs`, `normStart`, `canonStart`), the
+  uses through another type it calls undefined (`unrelatedAt`), and the storage a placement new-expression of another type
+  reused (`reuseAnew`);
   that an object with static storage duration of class type that a constructor initializes
   dynamically starts Unconstructed, from `TGlobal.unconstructed`, and the places of a plan of
   destruction's states (before the body, after `DtorPlan.members` of its parts, at the end);

@@ -158,7 +158,7 @@ DESIGN.md, build order).
   floating-point bounds, `new T[]()`, and no zero-initialization of subobjects user-provided constructors initialize (S65,
   below); and array placement new-expressions in place of an array object of their type (S66, below); and calls of the
   replaceable global allocation and deallocation functions by their operator-function-ids, with storage that holds no object
-  (S67, below).
+  (S67, below); and implicit object creation in that storage, chosen at the first operation that depends on it (S68, below).
   `tests/run/run.py` checks each
   program's result against its expectation and against binaries built by the
   compilers.
@@ -1929,13 +1929,54 @@ DESIGN.md, build order).
   restated; `constInit_mono` holds unchanged. No compiler deviation found. docs/UNCLEAR.md: [expr.delete]/2's entry updated,
   [intro.object]/14, /16 (three entries), [basic.stc.dynamic.allocation]/2 for an object larger than the storage,
   [new.delete.single]/11's "allocation function that returned ptr".
-- Next: implicit object creation with byte-level storage ([intro.object]/13, /14, /16, MODEL 9.4's candidate sets): the accesses
-  S67 stops on (`later-operator-new-access-before-object.cpp`, `-pointer-before-placement`, `-placement-arithmetic`,
-  `-placement-offset`, `-zero-size-indirection`, `-delete-expression-cast`, `-non-allocating-call`, `-placement-other-type`), S66's
-  stops on array placement new-expressions in the storage of objects of other types (`later-new-array-placement-other-bound.cpp`,
-  `-element-type`, `-non-array`, `-middle`), arrays of `unsigned char` and `std::byte` providing storage
-  (`later-placement-new-unsigned-char-storage.cpp`), objects of other types in an object's storage
-  (`later-placement-new-other-type.cpp`), `std::launder` (`later-placement-new-launder.cpp`); then the library's unit of `<new>` for `std::bad_array_new_length` without the header
+- Implicit object creation in the storage an allocation function call returned, chosen at the first operation whose
+  definedness depends on it (S68, DESIGN.md component 7, MODEL.md 9.1, 9.4 and 14): semantic analysis records [class.prop]/8's
+  implicit-lifetime classes (`ClassInfo.implicitLifetime`, `ClassLayout.implicitLifetime`, both tools; S13's `Env.implicitLifetime`,
+  [class.union.general]/5's condition, renamed `Env.unionCreatable`), and the C++ `TK::PtrAdd`/`TK::Index` of the program's operators
+  carry their element type (`value`, top bit). The machine: a pointer converted from `void*` to the storage's start before any
+  object is there designates the start (`fromVoid` no longer stops); the first access, member access, member function call,
+  destructor or pseudo-destructor call, pointer-to-member access, derived-to-base conversion (`resolveAt`, `startPtrAs`) or nonzero
+  pointer arithmetic (`startForArith`; `ptrAdd` takes the element type) through type `T` makes implicit object creation's choice
+  (`implicitChoose`, `Alloc.implicit`): the maximal array of `T` that fits ([D]), indeterminate ([basic.indet]/1), for a type whose
+  creation starts every subobject's lifetime (`createsAlive`); undefined where no choice is defined (a zero-size request's
+  indirection, [basic.stc.dynamic.allocation]/2; a type too large for the storage; an access through a class that is not an
+  implicit-lifetime class; arithmetic beyond the storage), a stop for implicit-lifetime classes with subobjects that are not and
+  for arithmetic on classes that are not. Afterwards the start is read by each use's type (the array, its first element, an object
+  pointer-interconvertible with it; `normStart` for comparisons and differences); another type is undefined where no object of a
+  type it is type-accessible through can be within its lifetime there (`unrelatedAt`, [intro.object]/9, [basic.lval]/11: the
+  annex's int-then-float example), else a stop; a member of an implicitly created union before any member is active: a scalar read
+  undefined, anything else a stop (`implicitActive`, docs/UNCLEAR.md). Placement new-expressions: of the element type at the
+  start, into the first element ([intro.object]/2, transparent replacement, `implicitPlaceArg`); the scalar a placement
+  new-expression created first becomes an implicitly created array's first element on arithmetic (`implicitAround`); another type
+  over a live object stops; another type after the object's lifetime ended creates it anew in an allocation of its own for the same
+  storage (`reuseAnew`, `Alloc.reuses`, `Alloc.reusedBy`, `canonStart`, `storageRoot`), the old pointers' uses undefined
+  ([basic.life]/7, /8, /10). A delete-expression: of storage holding no object undefined ([expr.delete]/2: no new-expression gave the
+  value), of an implicitly created array a stop. [I] (docs/UNCLEAR.md) An aggregate whose destructor is deleted is an
+  implicit-lifetime class ([class.prop]/8, against [ub:intro.object.implicit.pointer]'s example; Clang and GCC agree); whether
+  implicit object creation can create a union with an active member is not decided ([intro.object]/13 against [basic.life]/2); the
+  pointer converted before a placement new-expression designates the new object, for a class that is not implicit-lifetime too (an
+  implicitly created `W { S s; }`, [intro.object]/2). The constant mode is unchanged (every allocation call is not constexpr);
+  `termCopy` copies `Alloc.implicit`. Behaviour changes: `later-operator-new-access-before-object.cpp`, `-pointer-before-placement`,
+  `-placement-arithmetic`, `-placement-other-type` (stops) are `implicit-object-access-before-object.cpp`, `-pointer-before-placement`,
+  `-placement-arithmetic`, `-placement-other-type` (exit 0); `-zero-size-indirection` is `implicit-object-zero-size-pointer.cpp`
+  (exit 0); `-delete-expression-cast` is `ub-implicit-object-delete-expression-cast.cpp` (undefined); `-placement-offset` stops later
+  (at the placement into the char array chosen); every other outcome, message, layout and log of both tools is unchanged (snapshot
+  compared). Tests: 24 run (`implicit-object-*`, five of them lifted), 11 ub- (one lifted), 8 later- (`later-implicit-object-*`). `Formal/ImplicitObj.lean`
+  (`implicitLifetime_aggregate`, `_trivial`, `_userDtor`, `createsAlive_scalar`, `_ptr`, `_array`, `_not_il`, `_class`,
+  `implicitArray_size`, `implicitArray_nonempty`, `resolveAt_path`, `resolveAt_noCall`, `canonStart_noReuse`, `startForArith_zero`,
+  `startForArith_noCall`, `implicitActive_explicit`, `implicitChoose_zero`) proves the cheap properties; `Formal/RefGlv.lean`'s
+  `derefPtr_refLoc`, `derefPtr_live`, `refLoc_state` restated for pointers other than an allocation's start (`notStart`,
+  `canonStart_notStart`), `Formal/AllocCall.lean`'s `deallocCall_size` with `reusedBy` none; `constInit_mono` and the angelic lemma
+  hold unchanged. No compiler deviation found.
+- Next: objects of other types and at offsets in an object's storage (storage below objects, byte-level: S66's four stops,
+  `later-new-array-placement-other-bound.cpp`, `-element-type`, `-non-array`, `-middle`; `later-placement-new-other-type.cpp`;
+  arrays of `unsigned char` and `std::byte` providing storage and their own implicit object creation,
+  `later-placement-new-unsigned-char-storage.cpp`; `later-operator-new-placement-offset.cpp`; the non-allocating call,
+  `later-operator-new-non-allocating-call.cpp`), with what S68 stops on (`later-implicit-object-*`: another type after the choice,
+  a placement new-expression of another type over a live object, a class with subobjects that are not of implicit-lifetime types,
+  arithmetic on classes that are not, arithmetic from a placed class object, the delete-expression of an implicitly created
+  array's element); then object representations through `unsigned char` (`later-implicit-object-representation.cpp`); then
+  `std::launder` (`later-placement-new-launder.cpp`); then the library's unit of `<new>` for `std::bad_array_new_length` without the header
   (`later-new-array-bad-length-without-header.cpp`), with the library units preprocessed with the program's include guards of the
   implementation's headers (DESIGN.md component 12); a type with new-extended alignment (with `alignas`, /20's second
   resolution); later bounds other than literals

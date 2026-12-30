@@ -875,6 +875,18 @@ constant-evaluated, constant and not.
   chose ([intro.object]/13, /14, /16) stops (MODEL.md 9.4's S67 [I]: `noObjStop` in `liveAlloc` and `fromVoid`, `inCallStorage`
   in `ptrAdd`); a placement new-expression whose placement argument points to its start creates its first object there
   (`placeFirst`, `firstObj`), after which the allocation is that object's, as S62's and S66's placements in any storage.
+- **[D]** (S68) Implicit object creation in that storage ([intro.object]/13, /14, /16) is chosen lazily, at the first operation
+  whose definedness depends on the objects created: an access, member access, member function call, destructor call or
+  derived-to-base conversion through a glvalue or pointer of type `T` designating the storage's start, or pointer arithmetic on a
+  pointer to `T` there (MODEL.md 9.1's S68 [D]); the choice is the maximal array of `T` that fits (`implicitChoose`), and every
+  later operation reads the start by its own type (`resolveAt`), undefined only where no choice of implicitly created objects
+  would be defined, a stop otherwise (MODEL.md 9.4's S68 [I], Lemma A1's direction). Considered: the candidate-set rule over
+  byte-level storage (deferred with step 4: the machine holds one cell per scalar and no bytes with provenance), choosing at the
+  conversion from `void*` (a pointer converted to two types of which one is used would be wrongly constrained), and one object
+  instead of the array (arithmetic some choice makes defined would be undefined). A placement new-expression of another type after
+  the lifetime of the object there ended creates a new allocation for the same storage (`reuseAnew`, `Alloc.reuses`,
+  `Alloc.reusedBy`), so that pointers into the old objects keep pointing to them ([basic.life]/10) while the pointer to the start
+  follows the storage (`canonStart`).
 - Angelic rules (implicit object creation, integer-to-pointer) use
   candidate-set narrowing.
 - Evaluation contexts form a stack ([expr.const.reflect]/5). Effects on the
@@ -1359,7 +1371,9 @@ Where the work actually stands, and what was deliberately done out of order:
   alignment forms of both with `std::nothrow`, floating-point bounds and `new T[]()` (S65), and array placement new-expressions
   of `operator new[](std::size_t, void*)` in place of an array object of their type (S66), and calls of the replaceable global
   allocation and deallocation functions by their operator-function-ids, with storage that holds no object and placement
-  new-expressions creating its first object (S67), and so is
+  new-expressions creating its first object (S67), and implicit object creation in that storage, chosen at the first operation
+  whose definedness depends on it, with placement new-expressions transparently replacing the objects chosen or, after their
+  lifetime ended, of another type (S68; byte-level storage below objects still deferred with step 4), and so is
   overloading of functions, member functions,
   constructors and assignment operators (S3, S4); templates are not.
 - Step 1 is built for what the subset uses (S6):
