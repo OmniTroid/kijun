@@ -161,7 +161,7 @@ DESIGN.md, build order).
   (S67, below); and implicit object creation in that storage, chosen at the first operation that depends on it (S68, below); and
   objects of another type and at offsets in an object's storage, created by placement new-expressions in regions of it (S69, below);
   and [basic.lval]/11 for every scalar access, with [expr.add]/6, and implicit object creation by explicit calls of the
-  non-allocating forms (S70, below).
+  non-allocating forms (S70, below); and implicit object creation's choice beyond the first maximal array (S71, below).
   `tests/run/run.py` checks each
   program's result against its expectation and against binaries built by the
   compilers.
@@ -2059,14 +2059,49 @@ DESIGN.md, build order).
   `constexpr-void-pointer-interconvertible-member` (GCC). docs/UNCLEAR.md: [basic.lval]/11 for `char` and `signed char`, [expr.add]/6
   for `unsigned char*` arithmetic, the non-allocating form's region and zero-object result, its null argument, [intro.object]/16's
   arrays of unsigned char; the [intro.object]/16 non-allocating entry and the partly reused subobject's updated.
-- Next: S68's remaining stops (`later-implicit-object-*`: another type after the choice, a class with subobjects that are not of
-  implicit-lifetime types, arithmetic on classes that are not, arithmetic from a placed class object, the delete-expression of an
-  implicitly created array's element) and S69's (`later-storage-reuse-*`: a subobject of a partly reused object if the draft settles
-  it, base classes and bit-fields in the storage reused, a region beyond the complete object; `later-placement-new-unsigned-char-storage.cpp`'s
-  alignment, which `alignas` would settle), with S70's (`later-operator-new-non-allocating-*`: a non-allocating call's region outside an
-  array of unsigned char, on storage an allocation function call returned holding objects, or in an array new-expression's array of
-  unsigned char, whose elements' alignment the policy guarantees no further than 1, so the conversion from `void*` stops first);
-  then object representations through `unsigned char` (byte-level cells, DESIGN.md step 4), which S70's stops wait for:
+- Implicit object creation's choice beyond the first maximal array (S71, MODEL.md 9.1, 9.4 and 14, DESIGN.md component 7 and
+  step 5). [intro.object]/13's note: the outermost subobjects of an implicitly created object that are not of implicit-lifetime types,
+  and its reference members ([basic.life]/3), are not begun: entries of `Alloc.ended` marked `Alloc.unbegun` (C++ `Alloc::unbegun`;
+  `unbegunPaths`, `elemUnbegun`, `unbegunIn`, both tools), so accesses, member function and destructor calls, destruction and copies
+  reaching them are undefined ([basic.life]/3, /7, /8) and a placement new-expression there creates them ([intro.object]/2,
+  `reusedAlloc` dropping the entries); aggregates with members of polymorphic classes, classes with user-provided destructors or
+  reference type, and for arithmetic arrays of classes that are not implicit-lifetime classes ([basic.types.general]/8), are created.
+  A placed class object at the start of an allocation function call's storage becomes at arithmetic from it the first element of an
+  array that is an allocation of its own (`classAround`, `Alloc.around`, `.aroundOf`; `aroundPtr` in `ptrAdd`, `aroundNorm` in
+  `normStart`, `killOne`/`killAlloc`; no pointer into the object changes). The choice of an array of a scalar type used only through the
+  storage's start (`Alloc.arith`, `markArith`) is revised in place to the maximal array of a later type whose object
+  pointer-interconvertible with its first element, of the old type or type-accessible through it, takes its value (`implicitRevise`,
+  from `resolveAt0` and `startForArith`). A delete-expression of a placement new-expression's first element of an implicitly created
+  array deletes it (`Alloc.placedFirst`, `viaElem`: under every member of `K` the same outcome), of an implicitly created one is
+  undefined ([expr.delete]/2). A static_cast to a derived class of the start holding no object chooses an object of it (`startPtrAs`),
+  undefined for one that is not an implicit-lifetime class. [I]s (docs/UNCLEAR.md): reference members and non-implicit-lifetime
+  subobjects not begun ([intro.object]/13, [basic.life]/3); "a suitable created object" may be a subobject ([intro.object]/14, the
+  revision's `unsigned`-then-`S` case); [expr.delete]/2 for an array element a placement new-expression created (reading (a)). Bug
+  found and fixed, both tools (since S62, S63): a read through `unsigned char` of an indeterminate value of an object a placement or
+  non-placement new-expression created was called undefined, also where [basic.indet]/2 makes it defined (`unsigned char c = *p;`): it
+  stops now, as S68's did for implicitly created objects. No event, read or schema field. Behaviour: the snapshot of both tools on
+  every program and probe is unchanged but `later-implicit-object-delete-after-access.cpp`, `-non-implicit-lifetime-member`,
+  `-not-implicit-lifetime-arithmetic`, `-other-type-after-choice`, `-placement-class-arithmetic` (stops), now
+  `implicit-object-delete-after-placement.cpp`, `implicit-object-non-implicit-lifetime-member.cpp`, `-not-implicit-lifetime-arithmetic`,
+  `-other-type-after-choice`, `-placement-class-arithmetic` (exit 0), and `later-implicit-object-representation.cpp`'s stop (now
+  naming the object representation). Tests: 18 run (the 5 lifted), 8 ub-, 3 later-. `Formal/ImplicitChoice.lean`
+  (`implicitLifetimeTy_array`, `_ref`, `unbegunPaths_scalar`, `_ptr`, `_union`, `_not_il`, `elemUnbegun_not_il`, `_scalar`,
+  `unbegunIn_whole`, `_none`, `_mem`, `markArith_explicit`, `implicitRevise_noCall`, `_arith`, `_placed`, `classAround_noCall`,
+  `aroundPtr_other`, `_first`, `aroundNorm_none`, `_start`, `_sub`, `implicitArray_maximal`) proves the cheap properties;
+  `Formal/NewDelete.lean`'s `killOne_other`, `killOne_live` and `Formal/StorageReuse.lean`'s `killOne_old`, `killOne_regions` restated
+  for `Alloc.around`; `constInit_mono`, `Formal/Angelic.lean` and every other proof hold unchanged. No compiler deviation found.
+  docs/UNCLEAR.md: new, [intro.object]/13 with [basic.life]/3, [intro.object]/14 with [expr.static.cast]/12; updated, [expr.delete]/2
+  (probes 8, 9) and [basic.life]/2's partly reused subobject (probes 4 to 7, the CWG list checked: no issue, CWG1530, 2721, 2960
+  related; a proposed resolution for each reading; still not decided).
+- Next: what of S68's stops remains (`later-implicit-object-revision-after-arithmetic.cpp`: a revision after arithmetic or of a class
+  chosen first, which needs element pointers rewritten; `later-implicit-object-decay.cpp`: an array-to-pointer conversion, whose node
+  would need its array type; `later-indeterminate-unsigned-char-initialization.cpp`: indeterminate `unsigned char` values carried
+  through [basic.indet]/2's uses; another type after a class placed at the start, `classAround`'s storage reused); then S69's
+  (`later-storage-reuse-*`: base classes in the storage reused, a region beyond the complete object, the partly reused subobject if the
+  draft settles it, the alignment of `later-placement-new-unsigned-char-storage.cpp`, which `alignas` would settle); S70's (a
+  non-allocating call's region outside an array of unsigned char, `later-operator-new-non-allocating-subobject-other-type.cpp`, on
+  storage an allocation function call returned holding objects, in an array new-expression's array of unsigned char); then object
+  representations through `unsigned char` (byte-level cells, DESIGN.md step 4), which S70's stops wait for:
   `later-type-access-int-as-unsigned-char.cpp`, `-int-as-char`, `-bool-as-unsigned-char`, `later-operator-new-non-allocating-other-type.cpp`,
   `-zero-bytes`, `later-implicit-object-representation.cpp`, `later-storage-reuse-unsigned-char-representation.cpp`, pointer arithmetic
   through `unsigned char*` (docs/UNCLEAR.md's [expr.add]/6 entry); then `std::launder` (`later-placement-new-launder.cpp`), with

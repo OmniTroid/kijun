@@ -2338,6 +2338,65 @@ undone); marking the storage with the regions of such calls and stopping whereve
 check of a later use, not only the result's, would need the marks, while only the result's pointer can point to a created object,
 [intro.object]/14, so a pointer standing for the region is exact).
 
+**[D]** (S71) Implicit object creation's choice beyond the first maximal array (DESIGN.md component 7's S71 [D]; 9.4's S71 [I]).
+*Subobjects whose lifetimes the creation does not start* ([intro.object]/13's note; [basic.life]/3 for references): the
+outermost subobjects of an object implicit object creation creates that are not of implicit-lifetime types, and its reference
+members, get entries in `Alloc.ended` and in the new `Alloc.unbegun` (C++ `Alloc::unbegun`, a list in `endedEntries`), a sublist of
+`ended` as S62's `vacant` and S69's `reused` are (`unbegunPaths`, `unbegunIn`; not below a union, whose members' lifetimes the
+creation never begins, S69's reading). So `ended`'s prefix rule makes them and everything within them outside their lifetime: an
+access (`checkEnded`), a member function call (`checkLifetimeCall`), a destructor call (`.dtorCall`, before [class.dtor]/18's check),
+the destruction of an enclosing object (`checkDestroyEnded`) and a copy reading one with scalars (`readAt`'s class case) are undefined
+by [basic.life]/3, /7, /8, with messages of their own; a placement new-expression in the storage of one, its containing object within
+its lifetime, creates it ([intro.object]/2: S62's `placeTarget` and `reuseAt`, whose `reusedAlloc` drops the entries at or below
+it). `createsAlive` is no longer the test of what the choice can create: an implicit-lifetime class with such members, an
+aggregate with a reference member, and, for pointer arithmetic, an array of a class that is not an implicit-lifetime class (an array
+type is an implicit-lifetime type whatever its element type, [basic.types.general]/8; `elemUnbegun`: each element not begun) are
+created; a class with a record of the dynamic type never is (none is an implicit-lifetime class), and an access through a class that
+is not an implicit-lifetime class stays undefined (S68). [D] Considered: construction states (`.unconstructed`), rejected: they are
+the constructors' chain, their checks name [class.cdtor]/1, /3 and a member access forming an lvalue, while [basic.life]/7, /8 are
+about the uses, and `stateOf` inherits from the enclosing object; a field of its own beside `ended`, rejected: every check of
+`ended` (accesses, calls, destruction, placement's containing object, `reusedAlloc`, S69's overlap) applies unchanged.
+*A placed class object becomes an array's first element* (`classAround`, C++ the same): pointer arithmetic by a nonzero amount on a
+pointer of its type to the object of class type a placement new-expression created first at the start of an allocation function
+call's storage (S67's `placeFirst`) makes the maximal array of its class the choice, as `implicitAround` does for a scalar, but as an
+allocation of its own (`Alloc.aroundOf`, the placed object's `Alloc.around`): its elements but the first are the new allocation's,
+with indeterminate values and, for a class that is not an implicit-lifetime class, not begun; the first element is the placed
+object's own allocation, unchanged, so every pointer and lvalue into it, stored in cells or held by an evaluation in progress, its
+construction states, records of the dynamic type and ends of lifetimes keep their meaning. Pointers relate the two: arithmetic
+results to the first element are the pointer to the storage's start (`aroundPtr` in `ptrAdd`), subtraction and comparison read a
+pointer into the placed object as one into the array's first element (`aroundNorm` in `normStart`), the storage's release ends the
+array (`killOne`, C++ `killAlloc`; `liveAlloc` names the root's release), and a reuse of the storage by another type, a region or
+`reuseAnew`, stops. Not for an object whose lifetime ended, under construction or destruction, const, or in storage reused or a
+region (the inCallStorage stop stays). [D] Considered: retyping the allocation in place and rewriting every stored pointer into it
+(rejected: a pointer or lvalue held by an evaluation in progress, `f(&q->v, q + 1)`, cannot be rewritten and would designate element
+0's subobject of another path); a prefix the allocation records and every use of a pointer or location applies (rejected: every
+consumer of a location, hundreds, would need it).
+*The choice revised* (`implicitRevise`, C++ the same): where an operation through type `U` at the start of storage whose array of a
+scalar type `E` implicit object creation chose gives no object (`resolveAt0`, after `unrelatedAt`'s undefined case; `startForArith`
+for arithmetic), the allocation is retyped in place to the maximal array of `U` when the first choice's array was used only through
+the start (`Alloc.arith` false: no arithmetic on it and no pointer to an element other than the start, `markArith` in
+`startForArith` and `fromVoid`), its first element no placement new-expression's (`Alloc.placedFirst` false), no construction state,
+vacant place, region, reuse or other end of lifetime but the first element's, and an object of `E`, or one type-accessible through
+`E` by its value, is pointer-interconvertible with the new first element, its lifetime begun and not within a union: that object
+takes the old first element's value (`accessValue`: the same representation), indeterminate mark and end of lifetime, every other
+cell indeterminate. In place is sound because only the start pointer can designate the old array then, and the start is resolved by
+type at each use. Otherwise a stop, named for `char` or `unsigned char` (the object representation, build order step 4). [D]
+Considered: a revision after arithmetic carrying the touched elements to subobjects at their offsets (rejected for now: the elements'
+pointers `.elem a [] i m` would need rewriting, step 4's question, and the cases where it is defined are rare: under an `S`, `q + 1`
+from `s.a` is past its end, not `s.b`).
+*Delete-expressions*: of a pointer to the start (or the first element) of an implicitly created array whose first element a placement
+new-expression created (`Alloc.placedFirst`, set by `implicitPlaceArg` and `implicitAround`, and on `classAround`'s array), the
+element is deleted as S67's object at the start (`viaElem`: the destructor at `[0]`, [expr.delete]/9's size the element's,
+[new.delete.single]/11 against the call's size); of the start holding an implicitly created first element, or of another pointer into
+such storage, undefined ([expr.delete]/2, [new.delete.single]/10). *A static_cast to a derived class* of a pointer to the start of
+storage holding no object (`startPtrAs` with the derived class, both tools): implicit object creation's choice for the derived class,
+undefined for one that is not an implicit-lifetime class ([expr.static.cast]/11). *[basic.indet]/2*: a read through an `unsigned
+char` glvalue of an indeterminate value stops for every object (before S71 undefined for those of dynamic storage duration and
+placement new-expressions, a false report where the use is one /2 makes defined: `unsigned char c = *p;`, bug fixed in both tools),
+the machine not carrying indeterminate values through those uses. An allocation no allocation function call made is untouched
+(`Formal/ImplicitChoice.lean`), and every earlier outcome, message, layout and log is unchanged but those of the programs that stopped
+on these operations.
+
 **[D]** (S65) Zero-initialization before aggregate initialization (S64's found, not fixed, now fixed): an element or member
 copy-initialized from `{}` whose class has a user-provided default constructor, or initialized by an initializer-clause through
 a user-provided constructor, is not zero-initialized ([dcl.init.general]/9.1): the step `TExpr.uninit` marks it (C++ `TK::Uninit`),
@@ -3679,7 +3738,7 @@ in the array chosen, `operator-new-placement-offset.cpp`, ends the elements it o
 their lifetime but an array of unsigned char providing storage, which a char array chosen first excludes), but arrays of `unsigned
 char` and `std::byte` creating objects implicitly at the beginning of their lifetime ([intro.object]/16), object representations
 through `unsigned char`, the second type a program uses at the start when the first choice excluded it but `K`
-did not, `std::launder`, the non-allocating form called explicitly (since S70 the S70 [I] below), implicit object creation by anything but
+did not (since S71 revised where only the start used the first choice, the S71 [I] below), `std::launder`, the non-allocating form called explicitly (since S70 the S70 [I] below), implicit object creation by anything but
 an allocation function call; and S67's [I] on a placement new-expression's own invocation of `operator new(std::size_t, void*)` (the empty set)
 stands. [I] (docs/UNCLEAR.md) An aggregate whose destructor is deleted on its first declaration is an implicit-lifetime class by
 [class.prop]/8 (its destructor is not user-provided, [dcl.fct.def.default]/5), against the informative example of
@@ -3725,6 +3784,37 @@ through `std::launder`, `std::memcpy` or `std::bit_cast`, outside the subset, or
 (a created object over bytes with values; `char` and `unsigned char` on other scalar types; pointer arithmetic through them), a region
 elsewhere than in an array of unsigned char or with region objects in it, a non-allocating call on storage an allocation function call
 returned holding objects, and the remaining stops of S68 and S69.
+
+**[I]** (S71) The choice beyond the first maximal array, as a narrowing of `K` (9.1's S71 [D]). *Subobjects not of
+implicit-lifetime types*: no member of `K` has an object of such a type that implicit object creation created ([intro.object]/13
+creates "objects of implicit-lifetime types"; its note: their lifetimes are not started as subobjects), and no reference member's
+lifetime begins without its initialization ([basic.life]/3), so every member of `K` with the enclosing object leaves them outside
+their lifetime until a placement new-expression creates one, which [intro.object]/2 makes the subobject: the uses the machine calls
+undefined are undefined under every member, and the ones it allows (the other members, a placement new-expression there) are defined
+under the member it represents (docs/UNCLEAR.md's [intro.object]/13, [basic.life]/3 entry). *Arrays of classes that are not
+implicit-lifetime classes*: arithmetic through `S*` restricts `K` to sets with an array of `S` at the start ([expr.add]/4, /6), each
+such array with no element within its lifetime; the maximal one is the most permissive (every arithmetic any member allows is
+defined in it, and an element is what an `S` there can be, outside its lifetime until created), as S68's argument. *A placed class
+object as the first element*: the call's `K` holds the maximal array of the class with the new object its first element by
+[intro.object]/2 (the array within its lifetime, the storage exactly overlaid, the same type), so `classAround` is a member, the most
+permissive for arithmetic, and every operation before the arithmetic means under it what it meant (the object is the same). *The
+revision*: before it, every operation used only the start (no pointer but the start designated an element of the array of `E`
+chosen first, `Alloc.arith`), so the operations were accesses and pseudo-destructor calls through `E` or a type `E` is
+type-accessible through to the object at the start, comparisons and differences of the start pointer; each is defined, with the same
+values, under the member with the maximal array of `U` whose object of type `E` (or type-accessible through `E`) at the start is
+pointer-interconvertible with its first element ([basic.compound]/5; [intro.object]/14's "suitable created object" may then be that
+object, docs/UNCLEAR.md's [intro.object]/14 entry), so that member is in the `K` the operations so far left, and it makes the current
+operation defined: Lemma A1's direction holds, the machine reporting undefined only where the restricted `K` is empty (S68's cases,
+`unrelatedAt`), stopping where it cannot represent the member (arithmetic used the array; a placement new-expression created the
+first element; a class or array chosen first). *The delete-expression*: under every member of `K` the first element a placement
+new-expression created is the object that new-expression created (the array's element, or the single object it transparently
+replaces), and every member gives the same destructor call and the same deallocation (the block's start, the object's size), so the
+outcome does not depend on the member and no revision is needed (docs/UNCLEAR.md's [expr.delete]/2 entry, S71). *The downcast*:
+[expr.static.cast]/11 is defined only where the start holds an object of the derived class whose base class subobject the pointer
+points to, so `K` is restricted to members with one, the maximal array of the derived class representing them. What S71 does not
+cover (stops, CLAUDE.md "Next"): a revision after arithmetic or of a class chosen first; another type after a class placed at the
+start; an array-to-pointer conversion of a glvalue designating the start (the node does not carry its array type); the uses of an
+indeterminate `unsigned char` value [basic.indet]/2 allows; and S69's and S70's stops.
 
 ### 9.5 What the reference executor establishes
 
@@ -5254,6 +5344,12 @@ Destructors and the end of lifetimes (`destroyObj`, `fullExprD` and `destroyAll`
   `viewDone`, `viewPtr`; `nonAllocCall`, `viewTarget`, `viewChoose`, `viewLoc`, `commitView`), 9.4's S70 [I]s. What the machine decides:
   the value an access through the corresponding type or a character type gives, which a byte-level memory would compute from the
   representation; when and what implicit object creation chooses in a non-allocating call's region; a debt for the IR (DESIGN.md step 4).
+- **[D]** (S71) Implicit object creation's choice beyond the first maximal array. No node, table, event, read or schema field. The
+  machine: 9.1's S71 [D] (`unbegunPaths`, `elemUnbegun`, `unbegunIn`, `Alloc.unbegun`; `classAround`, `aroundPtr`, `aroundNorm`,
+  `Alloc.around`, `.aroundOf`; `implicitRevise`, `markArith`, `Alloc.arith`; `Alloc.placedFirst` and the delete-expression's
+  `viaElem`; `startPtrAs` with the derived class; C++ the same names), 9.4's S71 [I]. What the machine decides: which subobjects'
+  lifetimes the creation leaves unbegun, the representation of a placed class object as an array's first element, when the choice is
+  revised and to what, which the candidate set would decide without them; a debt for the IR (DESIGN.md step 4).
 - A pure-specifier on a destructor or another
   member function that is not virtual is ill-formed ([class.mem.general]/17); since a function is
   virtual also by overriding ([class.virtual]/1), that is decided at the class's closing brace

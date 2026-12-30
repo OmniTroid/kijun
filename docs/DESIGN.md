@@ -935,6 +935,16 @@ constant-evaluated, constant and not.
   scalar access: the corresponding signed or unsigned type, and `char` or `unsigned char` on a narrow character type, by value
   (`typeAccess`, `accessValue`; [basic.fundamental]/3: the value with the same representation), other types undefined, and `char` or
   `unsigned char` on another scalar type a stop until byte-level cells exist (step 4); [expr.add]/6 the same way (`addSimilar`).
+- **[D]** (S71) Implicit object creation's choice beyond the first maximal array: subobjects whose lifetimes the creation does not
+  start (not of implicit-lifetime types, reference members) are entries of `Alloc.ended` marked `Alloc.unbegun`, so every existing
+  check of ended lifetimes applies and a placement new-expression there begins them; an array of a class that is not an
+  implicit-lifetime class is created for arithmetic with no element begun; the object of class type a placement new-expression
+  created at the start becomes, at arithmetic from it, the first element of an array that is an allocation of its own whose first
+  element is that object's allocation (`Alloc.around`, `.aroundOf`: no pointer into the object changes; rewriting stored pointers in
+  place was rejected because an evaluation in progress holds some); the choice of an array of a scalar type used only through the
+  storage's start (`Alloc.arith`) is revised in place to the maximal array of a later type whose object pointer-interconvertible with
+  the first element takes its value; a delete-expression of a placement new-expression's first element deletes it whatever member of
+  `K` holds (MODEL.md 9.1's S71 [D], 9.4's S71 [I]).
 - Angelic rules (implicit object creation, integer-to-pointer) use
   candidate-set narrowing.
 - Evaluation contexts form a stack ([expr.const.reflect]/5). Effects on the
@@ -1426,7 +1436,10 @@ Where the work actually stands, and what was deliberately done out of order:
   providing storage (S69), and [basic.lval]/11 for every scalar access, by value through the corresponding signed or unsigned type and
   the character types on narrow character types, with [expr.add]/6 and the constant mode's conversion from `void*`, and implicit
   object creation by explicit calls of the non-allocating forms, in existing objects' storage and in arrays of unsigned char
-  providing storage (S70; object representations still deferred with step 4), and so is
+  providing storage (S70; object representations still deferred with step 4), and implicit object creation's choice with
+  subobjects whose lifetimes it does not start, arrays of classes that are not implicit-lifetime classes, a placed class object as
+  an array's first element, the choice revised where only the storage's start used it, and delete-expressions of a placement
+  new-expression's first element (S71), and so is
   overloading of functions, member functions,
   constructors and assignment operators (S3, S4); templates are not.
 - Step 1 is built for what the subset uses (S6):
