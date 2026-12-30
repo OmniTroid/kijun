@@ -150,7 +150,8 @@ DESIGN.md, build order).
   at termination (S57, below); and [basic.start.term]/3 for objects with static storage duration not usable in constant
   expressions (S58, below); and block variables with static storage duration of reference type and those first initialized
   during termination (S59, below); and union members of classes with non-trivial special members by the draft's
-  variant-member rules, with union members of polymorphic classes in constant evaluation (S60, below).
+  variant-member rules, with union members of polymorphic classes in constant evaluation (S60, below); and explicit destructor
+  calls and pseudo-destructor calls, with the lifetimes they end (S61, below).
   `tests/run/run.py` checks each
   program's result against its expectation and against binaries built by the
   compilers.
@@ -1653,9 +1654,48 @@ DESIGN.md, build order).
   `union-variant-member-default-constructor`, `constexpr-call-inactive-union-member` (GCC). docs/UNCLEAR.md, started here:
   [class.dtor]/7's two union rules, /7 and /8 for a class's anonymous union member, [class.base.init]/14 for variant members,
   [except.ctor]/3 in aggregate initialization.
-- Next: explicit destructor calls and pseudo-destructor calls ([expr.prim.id.dtor], [class.dtor]; MODEL's "Not accepted
-  yet: explicit destructor calls"), which give variant members of class type their end of lifetime by destructor (with
-  placement new-expressions, [class.union.general]/6's way to change the active member); then the rest of slice 4 of the constant evaluation of calls
+- Explicit destructor calls and pseudo-destructor calls (S61, MODEL.md's destructor section, 9.1, 9.2 and 14, DESIGN.md component
+  7 and step 5): after `.` and `->`, `~ type-name` and `nested-name-specifier ~ type-name`, and the qualified-id `N::~T` as
+  `(*this).N::~T` ([expr.prim.id.general]/2), are `Expr.dtorName` in both parsers (`Parse.dtorAccess`, `dtorShape`,
+  `nestedWithPrefix`, `dtorTypeLookup`, `foundType`, `dtorName`; C++ `dtorShape`, `dtorTypeLookup`, `dtorName`, `nestedName`'s new
+  `stop`), with the lookups of the type-name the parser can make ([basic.lookup.qual.general]/4: types only, discarded where
+  nothing or something ambiguous is found; in the scope of the nested-name-specifier's own nested-name-specifier, else
+  unqualified) and whether it is member-qualified; `~decltype(...)` and a splice stop, `~int` and a namespace before `~` are
+  ill-formed, `~X()` stays the unary operator. No event, read or schema field. Semantic analysis (`Env.dtorCallOf`, C++
+  `dtorCallOf`): only as the postfix-expression of a call with no arguments; the member-qualified name also searched in the object
+  expression's class at the point (`Env.dtorClassLookup`: its injected-class-name, then its member types with their access,
+  `Lookup.memberTypeAccessibleAt`, C++ `memberAccessibleAt` with an `AtView`); the type-name shall denote the lookup context, cv
+  ignored; a class object expression complete, the destructor's class it or (qualified) a base class, the destructor not deleted
+  and accessible ([class.dtor]/14, [class.protected]/1), a prvalue materialized; virtual iff unqualified and the destructor virtual
+  (`dtorVCall`): `TExpr.dtorCall cls fn obj vc` (C++ `TK::DtorCall`); a scalar one the pseudo-destructor of that same type
+  ([expr.ref]/4), `TExpr.pseudoDtor` (C++ `TK::PseudoDtor`); both void prvalues, given to the constant mode by `whyNot`. The
+  machine (`.dtorCall`, `.pseudoDtor`; C++ in `evalR`): [class.dtor]/16 (an object of another class undefined), [class.dtor]/18
+  (one whose lifetime ended undefined), the member-call checks, a virtual call's final overrider by the record of the dynamic type
+  (`virtualFinal`, factored out of `.mcall`'s evaluation in both tools), `destroyObj` in complete-object mode only for an object
+  that is not a base class subobject ([class.dtor]/13), then `endLifetime`: the active member of a union leaves it without one
+  (`endActive`), any other object gets an entry in the new `Alloc.ended` (C++ `endedEntries`); an access to or within one is
+  undefined ([basic.life]/8, `checkEnded` in `readAt`, `readUChar`, `writeAt`), a member call too ([basic.life]/7), and an implicit
+  destruction of a class object at or within one ([class.dtor]/18, [basic.life]/11; `checkDestroyEnded` in `destroyObj`,
+  `destroyAll`, the termination pass, C++ `full()`'s loops); [I] for a trivial destructor too, [I] not for a scalar after a
+  pseudo-destructor call (docs/UNCLEAR.md); `termCopy` copies the entries. In the constant mode, [expr.const.core]/2's bullet for
+  an object whose lifetime did not begin within the evaluation is the new `NotConstant.destruction` (C++ `NotConst::Destruction`).
+  Bugs found and fixed: none in earlier steps' outcomes (every earlier outcome, message, layout and log of both tools is
+  unchanged, no earlier test reached the two member-access stops); during development the class search for the type-name did not
+  check the access of a private member typedef (`u.s.~M()`, both tools; Clang and GCC reject it), now `memberTypeAccessibleAt`.
+  `Formal/DtorCall.lean` (`dtorAccess_some`, `dtorAccess_head`, `dtorAccess_other`, `dtorShape_ident`, `dtorAccess_ident`,
+  `dtorShape_ident_colon`, `foundType_some`, `dtorTypeLookup_type`, `dtorVCall_qualified`, `dtorVCall_virtual`,
+  `whyNot_dtorCall`, `whyNot_pseudoDtor`, `constexprCall_machine`, `endedAlong_nil`, `endedWithin_nil`, `stateOf_ended`,
+  `clear_get_first`) proves the cheap properties; `constInit_mono` and the S56 to S60 proofs hold unchanged. Catalogue:
+  `explicit-destructor-call-base-subobject-virtual-base` (Clang and GCC destroy the virtual base class subobject in a qualified
+  call for a base class subobject, 2 probes), `destructor-name-base-class-unqualified` (GCC accepts `d.~B()`),
+  `pseudo-destructor-block-exit-constant` (Clang and GCC, against the [I]). docs/UNCLEAR.md: [class.dtor]/18 against
+  [basic.life]/11 for trivial destructors, [stmt.dcl]/2 for scalars after a pseudo-destructor call, [basic.lookup.qual.general]/1
+  against its /4's examples (scalar nested-name-specifiers).
+- Next: placement new-expressions with the implementation's `<new>` (`operator new(std::size_t, void*)`, [expr.new],
+  [new.delete.placement]; [class.union.general]/6's way to change the active member to a class type,
+  `later-placement-new-union-member.cpp`, and [basic.life]'s reuse of storage, after which the implicit destruction at block exit
+  is defined again: `Alloc.ended`'s entries removed by the new object); `~decltype(...)` in destructor names with `decltype`
+  (GCC 16 rejects `u.s.~decltype(u.s)()`, Clang accepts it); then the rest of slice 4 of the constant evaluation of calls
   (DESIGN.md component 7's [D]; slices 1 to 3 are S52 to S56): the static_assert-message that is an expression
   (`later-static-assert-message-expression.cpp`), exceptions thrown and caught within an evaluation (the snapshot's exception
   tables), the other `type_info` members (`name()`, `before`, `hash_code`) once the header declares them `constexpr`, and a

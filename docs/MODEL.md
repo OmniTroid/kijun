@@ -1825,6 +1825,39 @@ destruction is trivial keeps its lifetime until `kill`. Unchanged: a second pass
 destruction is [basic.start.term]/5's undefined behavior, and an exception leaving its initialization within a destructor leaves a
 body with a non-throwing exception specification (std::terminate, [except.handle]/7, either `--terminate-unwind`).
 
+**[D]** (S61) Lifetimes ended by explicit destructor calls and pseudo-destructor calls. An explicit destructor call
+(`TExpr.dtorCall`, C++ `TK::DtorCall`) evaluates its object expression as a member call does (`peelBases`, `memberStep`), and:
+the object is of the destructor's class ([class.dtor]/16, else undefined; through a null pointer value indirection's
+[expr.unary.op]/1 first); in the constant mode, an object whose lifetime did not begin within the evaluation is
+`NotConstant.destruction` (9.2); one whose lifetime ended ([class.dtor]/18: an entry of `Alloc.ended` at or above it, or its
+destruction begun or complete by its construction states) is undefined; then the usual rules for member functions
+(`checkBaseInit`, `checkLifetimeCall`: a union member that is not active, an object whose construction has not begun). For a
+virtual call the record of the dynamic type gives the final overrider's object (`virtualFinal`, factored out of `.mcall`'s
+evaluation, with [class.cdtor]/4 and `checkSibling`), [class.dtor]/16's example's `B_ptr->~B()` destroying `D`'s object. The
+object is destroyed by its class's plan (`destroyObj`), in complete-object mode exactly when it is not a base class subobject
+(`latticeRoot`; [class.dtor]/13), its states set as an implicit destruction sets them; then `endLifetime`: a member of a union
+that is its active member leaves the union without one (`endActive`), so a later assignment can make a member active
+([class.union.general]/5); any other object gets an entry in `Alloc.ended` (C++ `Machine::endedEntries` from `Alloc::ended`), a
+list beside the construction states ([D]: considered, a construction state `destructed` set without a plan; rejected because an
+object without tracked states is within its allocation's lifetime by `stateOf`, and states inherit into subobjects as the plans
+need, while an ended lifetime must reach scalars too). A pseudo-destructor call (`TExpr.pseudoDtor`) ends its scalar's lifetime the
+same way; a prvalue object expression is evaluated, with no effect ([expr.prim.id.dtor]/3). Uses: an access through a glvalue to
+an object at or within an `ended` entry is undefined ([basic.life]/8: `checkEnded` in `readAt`, `readUChar`, `writeAt`, so
+`++`, compound assignment and trivial copies too), a member function call for one too ([basic.life]/7, `checkLifetimeCall`);
+`setActive` and `endActive` remove the entries within a union's members with their states. Implicit destruction
+(`checkDestroyEnded` in `destroyObj`, before its plan's body and after it for its subobjects, in `destroyAll`, the termination
+pass, and the C++ `full()`'s loops) of an object of class type at or within which an `ended` entry is, not within a union member,
+is undefined: [class.dtor]/18, and [basic.life]/11 for a non-trivial destructor ("even if the block is exited with an
+exception"). [I] (docs/UNCLEAR.md) For a trivial destructor too: [class.dtor]/14 invokes it implicitly, /18 makes that undefined,
+as [expr.prim.id.dtor]/3's `C().C::~C()` with `struct C { };` and /18's example (no triviality condition) have it, against
+[basic.life]/11's "if T has a non-trivial destructor" (candidate Core issue; Clang's and GCC's constant evaluators agree). [I]
+(docs/UNCLEAR.md) An object of scalar type whose lifetime a pseudo-destructor call ended is destroyed again at its block's exit
+with no effect: no destructor is invoked and no rule makes it undefined (candidate Core issue; Clang's and GCC's constant
+evaluators call it undefined, catalogue `pseudo-destructor-block-exit-constant`). The hypothetical destruction at termination
+copies the entries with the states (`termCopy`). An allocation without entries, every allocation of a program without explicit
+destructor calls and pseudo-destructor calls, behaves exactly as before (`Formal/DtorCall.lean`: `endedAlong_nil`,
+`endedWithin_nil`, `stateOf_ended`).
+
 ### 9.2 Constant evaluation
 
 **[D]** [expr.const.core]/2: `E` is a core constant expression unless its
@@ -2945,6 +2978,20 @@ component 7; section 9.1's S58 [D]).
   block variable already destroyed, and the object is constructed, so /1 destroys it.
 - No event, read or schema field is new; every earlier outcome, message, layout and log is unchanged but those of the program
   that stopped on the reference stop (`later-static-local-ref.cpp`, now `static-local-ref.cpp`: exit 3).
+
+**[D]** (S61) [expr.const.core]/2's bullet "an invocation of a destructor ([class.dtor]) or a function call whose
+postfix-expression names a pseudo-destructor ([expr.call]), in either case for an object whose lifetime did not begin within the
+evaluation of E": constant evaluation's `whyNot` gives both calls to the machine's constant mode (`NotConstant.constexprCall`,
+`Formal/DtorCall.lean`'s `whyNot_dtorCall`, `whyNot_pseudoDtor`; C++ the same), which decides the bullet where it evaluates the
+call: an object of an allocation it made for an object whose lifetime did not begin within the evaluation (`outsideOf`, an
+outside object, or the unspecified object of a reference not usable, `State.cunspec`) is the new `NotConstant.destruction`
+(C++ `NotConst::Destruction`); the invocation of a user-provided destructor is `constDtor`'s (a non-constexpr one `call`), a
+defaulted one constexpr ([class.dtor]/9); a second destruction, a read after one, and the block's exit after an explicit call of
+a destructor, trivial or not ([I] 9.1), are undefined operations (`NotConstant.operation`). So constexpr functions that destroy a
+variant member and make another member active are constant expressions (static_assert, enumerators, constexpr variables), and a
+namespace-scope object whose constexpr constructor does it is constant-initialized ([basic.start.static]/2,
+`constexpr-dtor-call-order.cpp`); a virtual destructor called through a base class pointer runs the final overrider in the
+constant mode as at run time.
 
 ### 9.3 Nondeterminism in reference mode
 
@@ -4304,7 +4351,38 @@ Destructors and the end of lifetimes (`destroyObj`, `fullExprD` and `destroyAll`
   (`Env.unionDtorDeleted`); since S60 a union member of a class whose destructor is deleted, not public
   or not trivial is in the subset, and a union's destructor is deleted only by that second rule
   (docs/UNCLEAR.md, both entries on [class.dtor]/7).
-- **[I]** Not accepted yet: explicit destructor calls. A pure-specifier on a destructor or another
+- **[D]** (S61) Explicit destructor calls and pseudo-destructor calls ([expr.prim.id.dtor], [expr.ref]/4, /5,
+  [expr.call]/4, [class.dtor]/13, /14, /16, /18). Parsing: after `.` or `->`, `~ type-name` and `nested-name-specifier ~
+  type-name` (`dtorAccess`, `dtorShape`: the branch is taken only there, `Formal/DtorCall.lean`) are `Expr.dtorName` (C++
+  `EKind::DtorName`), and so is the qualified-id `N::~T`, as `(*this).N::~T` ([expr.prim.id.general]/2); the parser makes the
+  lookups of the type-name it can ([basic.lookup.qual.general]/4, types only, discarded when nothing or something ambiguous is
+  found, `dtorTypeLookup`): in the scope the nested-name-specifier's own nested-name-specifier designates if it has one, else
+  unqualified lookup, and records whether the name is member-qualified, so that semantic analysis also searches the object
+  expression's class at its point (`Env.dtorClassLookup`: the class's injected-class-name first, then its member types, with
+  their access, `Lookup.memberTypeAccessibleAt`). No event, read or schema field. `~decltype(...)` and a splice stop; a `~`
+  followed by neither a type-name nor a computed-type-specifier is ill-formed; a nested-name-specifier of a namespace before
+  `~` is ill-formed (/4: "shall nominate a type"). `~X()` stays the unary operator ([expr.unary.op]/10). Semantic analysis
+  (`Env.dtorCallOf`, C++ `dtorCallOf`): only the postfix-expression of a call with no arguments ([expr.ref]/8.3,
+  [expr.prim.id.dtor]/2, [class.dtor]/1); the type-name shall denote the lookup context (the nested-name-specifier's type, else
+  the object expression's), cv ignored, under one of the lookups; an object expression of class type, complete ([expr.ref]/5),
+  the destructor's class it or a base class of it (by a qualified name only), the destructor potentially invoked ([class.dtor]/14:
+  not deleted, accessible with the destructor's class as the naming class and [class.protected]/1 by the object expression's
+  class), a prvalue materialized ([class.temporary]/2) with its own destructor checked; virtual exactly when the destructor is
+  virtual and the name unqualified (`dtorVCall`, [expr.call]/2, [class.virtual]/16): `TExpr.dtorCall cls fn obj vc` (C++
+  `TK::DtorCall`), a prvalue of type void ([expr.call]/4). An object expression of scalar type: the pseudo-destructor of that
+  same type ([expr.ref]/4), `TExpr.pseudoDtor ty glvalue obj` (C++ `TK::PseudoDtor`); of array or other type ill-formed. The
+  machine: MODEL 9.1's S61 [D]. [I] (docs/UNCLEAR.md) A nested-name-specifier that designates a scalar type is accepted before
+  `~`, as [basic.lookup.qual.general]/4's, [expr.prim.id.dtor]/3's and [class.dtor]/19's examples have it against /1's "shall
+  designate a namespace, class, enumeration, or dependent type" (candidate Core issue; Clang and GCC accept them). [D] A
+  qualified explicit call for a base class subobject runs that class's destructor in base-subobject mode, destroying no virtual
+  base class subobject ([class.dtor]/13: "if X is the most derived class"); Clang 21 and GCC 16 run its complete-object
+  destructor (catalogue `explicit-destructor-call-base-subobject-virtual-base`). GCC 16 accepts `d.~B()` for a base class `B`
+  (catalogue `destructor-name-base-class-unqualified`). Probes of Clang 21 and GCC 16 (`tests/run`): [class.dtor]/16's example
+  line by line on a variant member (`b|`, `db|`, `db|`, `b|`, `b|`), [basic.lookup.qual.general]/4's example, the lookup forms
+  (typedef-names, `const`, member typedefs, names hidden by variables, `N::S::~S`, `::T::~T`, parenthesized), pseudo-destructors
+  of every scalar kind, `this->~X()` and `X::~X()`, and the ill-formed forms (a deleted, private or protected destructor, another
+  class or type, `~int`, not called, an array, a namespace qualifier, a private member typedef) agree with the draft.
+- A pure-specifier on a destructor or another
   member function that is not virtual is ill-formed ([class.mem.general]/17); since a function is
   virtual also by overriding ([class.virtual]/1), that is decided at the class's closing brace
   (S14), and the parser only reads `= 0` as a pure-specifier ([class.mem.general]/1). Before S4 it
@@ -5159,6 +5237,12 @@ union cases of the initializers in `formal/Cxx/Sema/Elab.lean`; `checkActive`, `
   agree with the draft on the deleted copy and assignment, on [class.base.init]/14 as kijun reads it, on [except.ctor]/3 for
   constructors and on the polymorphic members at run time and in constant evaluation, but GCC accepts member calls through an
   inactive member in constant expressions (`constexpr-call-inactive-union-member`).
+- **[D]** (S61) A variant member's lifetime also ends by an explicit destructor call ([class.union.general]/6's example's
+  `u.m.~M()`; the destructor section's S61 [D], MODEL 9.1): the union is then without an active member, and an assignment makes a
+  member active by /5 (a member of a class type with a non-trivial default constructor not: placement new-expressions, /6's
+  other half, are not in the reference yet, `later-placement-new-union-member.cpp`); a pseudo-destructor call does the same for
+  a member of scalar type. Clang 21 and GCC 16 agree on every run test (`dtor-call-*`, `pseudo-dtor-*`), each with the
+  variant members of unions with user-provided constructors and destructors, since they keep the rules before P3074R7.
 
 Inheritance (S15 for several base classes, S16 for virtual base classes; `baseSpecifier` and
 `baseClause` in `formal/Cxx/Syntax/Parser.lean`; `LSet`, `LSet.merge`, `lookupSet`, `searchClass`
@@ -7034,8 +7118,8 @@ classes; `virtSpecifiers`, `pureSpecifier` and `memberSpec` in `formal/Cxx/Synta
   (Clang runs the most derived class's: `vb-cstate-shared-meminit.cpp`, whose output does not depend on it).
 - **[I]** Not accepted yet: a virtual assignment operator, `virtual` after a type specifier, `typeid`
   (`dynamic_cast` is in since S22 for pointer types and S33 for lvalue reference types, above),
-  delete-expressions and explicit destructor calls (through which a virtual destructor would be called
-  virtually), pointers to member functions.
+  delete-expressions, pointers to member functions. (Explicit destructor calls are in since S61, a virtual destructor called
+  virtually by an unqualified destructor name, the final overrider found as for other virtual calls, `virtualFinal`.)
 
 Proved in `formal/Formal/Classes.lean`: rounding up to an alignment does not
 move backwards, adds less than the alignment and satisfies it; each member that
@@ -7228,7 +7312,10 @@ Interim simplifications, each to be replaced as the build order advances:
   which semantic analysis chooses (for a mem-initializer naming the member `j` of the anonymous union
   member `k`, the path `[k, j]`, since S13; the machine still finds the union in it), and with it the
   end of the construction states recorded inside the member active before (S19, MODEL 9.1), and (S60) of the lifetime of
-  a class-type member active before, without its destructor, its records of the dynamic type gone with its cells;
+  a class-type member active before, without its destructor, its records of the dynamic type gone with its cells, and (S61)
+  the end of the lifetimes explicit destructor calls and pseudo-destructor calls gave the objects within it (`Alloc.ended`);
+  (S61) which object an explicit destructor call ends the lifetime of and how (`endLifetime`: the union's active member, or an
+  entry of `Alloc.ended`), and which implicit destructions are undefined after one (`checkDestroyEnded`, MODEL 9.1's [I]s);
   that an object with static storage duration of class type that a constructor initializes
   dynamically starts Unconstructed, from `TGlobal.unconstructed`, and the places of a plan of
   destruction's states (before the body, after `DtorPlan.members` of its parts, at the end);

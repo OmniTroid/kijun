@@ -703,6 +703,11 @@ constant-evaluated, constant and not.
   folded form of a completed construction and an outside object usable in constant expressions get the records of the dynamic
   type of the dynamic objects within each union's active member only, by the union records S57 carries (`Layouts.dynObjsActive`,
   equal to S56's `dynObjs` on types without dynamic objects within unions); S56's two `dynInUnion` stops are gone.
+- **[D]** (S61) Explicit destructor calls and pseudo-destructor calls (MODEL.md 9.2's S61 [D]): constant evaluation leaves both
+  calls to the constant mode, which decides [expr.const.core]/2's bullet for an object whose lifetime did not begin within the
+  evaluation (`NotConstant.destruction`) where it evaluates the call, the destructor's invocation by `constDtor` as for an
+  implicit destruction, and the lifetimes the calls end by the run-time machine's marks (`Alloc.ended`, MODEL 9.1), so a later
+  access, a second destruction and an implicit destruction after an explicit call are undefined operations there too.
 - Angelic rules (implicit object creation, integer-to-pointer) use
   candidate-set narrowing.
 - Evaluation contexts form a stack ([expr.const.reflect]/5). Effects on the
@@ -1109,7 +1114,9 @@ Where the work actually stands, and what was deliberately done out of order:
   initialized during termination, the termination pass a worklist, no event, read or schema field new (S59), and union members
   of class types with non-trivial special members by the draft's variant-member rules ([class.copy.ctor]/10,
   [class.copy.assign]/7, [class.default.ctor]/2, /3, [class.dtor]/7, /8, /13), with their lifetimes in the machine and, in
-  the constant mode, union members of polymorphic classes, no event, read or schema field new (S60), and so is
+  the constant mode, union members of polymorphic classes, no event, read or schema field new (S60), and explicit destructor
+  calls and pseudo-destructor calls, with the lifetimes they end, in both parsers (the lookups of [basic.lookup.qual.general]/4),
+  semantic analysis, the machine and the constant mode, no event, read or schema field new (S61), and so is
   overloading of functions, member functions,
   constructors and assignment operators (S3, S4); templates are not.
 - Step 1 is built for what the subset uses (S6):
