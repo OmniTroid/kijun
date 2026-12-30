@@ -11372,7 +11372,9 @@ def elabStmt (fuel : Nat) (env : Env) : Stmt → Except Err (Env × TStmt)
                   pure (henv.markConst (.temp tid) true, [([], .addr .caught)], some (Obj.temp tid, u))
                 else pure (henv, [([], .addr .caught)], none)
               | _ => pure (henv, [([], .addr .caught)], none)
-            | _ => pure (henv, [([], .caughtValue t)], none)
+            -- S72: a handler's variable of an unsigned ordinary character type is initialized by the exception object's
+            -- value ([basic.indet]/2, `TExpr.ucharValue`)
+            | _ => pure (henv, [([], if ucharLike env.target t then .ucharValue (.caughtValue t) else .caughtValue t)], none)
           let (e1, b) ← elabBlock fuel henv h.body []
           env := env.after e1
           ths := ths ++ [{ ty := some t, var := some (.var x, t), inits := inits, temp := temp, body := b }]

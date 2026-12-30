@@ -761,7 +761,7 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
   storage reused in part counts as reused for the objects that occupied the part reused only).
 - **Status**: candidate Core issue. Checked against the CWG issue list (revision 121c, cplusplus.github.io/CWG/issues/, read
   2026-12-30): no issue is about partial reuse of a complete object's storage or about a subobject's lifetime after its complete
-  object's ends. Related: CWG1530 (drafting, "Member access in out-of-lifetime objects": what "access a non-static data member"
+  object's ends; rechecked in S72 (2026-12-30): still revision 121c, no new issue. Related: CWG1530 (drafting, "Member access in out-of-lifetime objects": what "access a non-static data member"
   means in /7, /8, on which reading (b)'s argument for `p.a` rests), CWG2721 (CD7, "When exactly is storage reused?": when, in a
   new-expression, not how much), CWG2960 (open, "Introduce discontiguous object lifetime"). Probes:
   `tests/unclear/basic-life-2-partly-reused.{1,...,7}.cpp`; `tests/run/later-storage-reuse-subobject-not-reused.cpp`,
@@ -938,3 +938,72 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
 - Clang and GCC agree with each other and with kijun; no binary can tell (a) from (b).
 - **Status**: candidate Core issue (not on the CWG list read 2026-12-30). Probes: `tests/unclear/intro-object-14-subobject.{1,2}.cpp`;
   `tests/run/implicit-object-revision-counterpart.cpp`, `implicit-object-other-type-after-choice.cpp`.
+
+### [basic.indet]/2, [basic.fundamental]/7: is `char` an "unsigned ordinary character type" when its underlying type is `unsigned char`?
+
+- **Wording**: [basic.indet]/2 lets an indeterminate or erroneous value "of unsigned ordinary character type" be carried
+  through its listed uses; [basic.fundamental]/7 defines the "ordinary character types" (`char`, `signed char`, `unsigned
+  char`) and says `char` "has an implementation-defined choice of `signed char` or `unsigned char` as its underlying type",
+  but no paragraph says which ordinary character types are "unsigned". Readings: (a) `unsigned char` only (the one that is an
+  unsigned integer type, /2); (b) `unsigned char`, and `char` where its underlying type is `unsigned char` (it then has that
+  type's representation and range, /3).
+- **kijun**: (b) (MODEL.md 9.1's S72 [I]; `Elab.ucharLike` in `formal/Cxx/Sema/Elab.lean`, `ucharLike` in `src/lang/sema.cpp` and
+  `machine.cpp`). The policy's `char` is signed (`Target.charSigned`, DESIGN.md component 1), so no program of the subset can
+  tell the readings apart today; `std::byte`, which /2 names beside them, is outside the subset.
+- **Clang** (21.1.8, `-std=c++2c -pedantic-errors`): probe 1 (`__builtin_bit_cast` of a padding byte to `char`, [bit.cast]/2's
+  same phrase) rejected, `note: indeterminate value can only initialize an object of type 'unsigned char' or 'std::byte';
+  'char' is invalid`; with `-funsigned-char` accepted: reading (b). Probe 2 (`unsigned char`) accepted either way.
+- **GCC** (16.2.0, same flags): probe 1 rejected with and without `-funsigned-char` (`error: '__builtin_bit_cast' accessing
+  uninitialized byte at offset 1`): reading (a). Probe 2 accepted either way.
+- Probe 3, the run-time form, exits 0 with both compilers at -O0 and -O2, with and without `-funsigned-char`: no binary shows
+  the difference. Clang agrees with kijun's reading, GCC does not.
+- **Status**: candidate Core issue (not checked). Probes: `tests/unclear/basic-indet-2-unsigned-char-type.{1,2,3}.cpp`.
+
+### [basic.indet]/2, [stmt.return]/2: does a return statement of a function returning `unsigned char` initialize an object?
+
+- **Wording**: /2's third bullet: an indeterminate or erroneous value "produced by the evaluation of the initialization
+  expression when initializing an object of unsigned ordinary character type" initializes it so. [stmt.return]/2: the return
+  statement "initializes the returned reference or prvalue result object of the (explicit or implicit) function call by
+  copy-initialization from the operand"; [basic.lval]/5: "a prvalue that is used to compute the value of an operand of a
+  built-in operator ... has no result object". Readings: (a) where the call's prvalue has a result object (`unsigned char d =
+  f();`, a discarded call materialized, [expr.context]/2), the return initializes an object and carries the value, and where it
+  has none (`f() + 1`, `(unsigned char)f()`) the return statement's operand produces it outside the bullets, undefined or
+  erroneous at the return; (b) the return statement always initializes the call's result, so the call yields the value and its
+  use decides.
+- **kijun**: (b) (MODEL.md 9.1's S72 [I]; `Elab.convertTo`'s `carry` for the return statement, `noUnset` on an unmarked call's
+  value in `formal/Cxx/Eval/Machine.lean`, mirrored in `src/lang/machine.cpp`): the two readings give the same outcome (undefined
+  or erroneous) for every unmarked use of the call; they differ only in where it is reported and in `(unsigned char)f()` and
+  `b ? f() : x` used to initialize an unsigned char, defined under (b).
+- **Clang** (21.1.8, `-std=c++2c -pedantic-errors`): probes 1 and 2 accepted, exit 0 at -O0 and -O2 and under
+  `-fsanitize=address,undefined`; under `-fsanitize=memory`: `WARNING: MemorySanitizer: use-of-uninitialized-value` from its
+  eager check of returned values (`-fsanitize-memory-param-retval`, the default), none with
+  `-fno-sanitize-memory-param-retval`. Probe 3 (constant evaluation) rejected, `static assertion expression is not an integral
+  constant expression` (Clang rejects every read of an uninitialized object there; catalogue
+  `constexpr-unsigned-char-indeterminate-use`).
+- **GCC** (16.2.0, same flags): probes 1 and 2 accepted, exit 0 (also with sanitizers); probe 3 rejected, `non-constant
+  condition for static assertion`.
+- The binaries cannot tell the readings apart; MemorySanitizer's eager check is stricter than either reading.
+- **Status**: candidate Core issue (not checked). Probes: `tests/unclear/basic-indet-2-return-statement.{1,2,3}.cpp`;
+  `tests/run/indeterminate-unsigned-char-return.cpp`, `erroneous-unsigned-char-parameter.cpp`,
+  `ub-indeterminate-unsigned-char-call-result.cpp`, `eb-unsigned-char-call-result.cpp`.
+
+### [class.copy.ctor]/14, [basic.indet]/2: is the implicit copy of a trivially copyable class with an indeterminate `int` member undefined?
+
+- **Wording**: [class.copy.ctor]/14: "The implicitly-defined copy/move constructor for a non-union class `X` performs a
+  memberwise copy/move of its bases and members ... the base or member is direct-initialized with the corresponding base or
+  member of x"; [basic.indet]/2 makes producing an indeterminate value of a type other than an unsigned ordinary character type
+  undefined (an erroneous one erroneous). [class.copy.ctor]/15: a union's copy "copies the object representation". Readings:
+  (a) the letter: copying a class whose `int` member holds an indeterminate value is undefined; (b) the copy of a trivially
+  copyable class copies its object representation, as for a union, and carries the indeterminate value.
+- **kijun**: (a) (MODEL.md 9.1's S72 [I]; `copyCells` in `formal/Cxx/Eval/Machine.lean`, the class copy of `readAt` in
+  `src/lang/machine.cpp`): an indeterminate value in a member of another type than an unsigned ordinary character type is
+  undefined, an erroneous one erroneous behavior (as before S72); unsigned char members and union members carry theirs; the
+  machine does not tell trivial copies from others.
+- **Clang** (21.1.8, `-std=c++2c -pedantic-errors`): probes 1 (CWG2264's example, automatic storage) and 2 (dynamic storage)
+  exit 0 at -O0 and -O2, no report under `-fsanitize=address,undefined` nor `-fsanitize=memory`: the bytes are copied (b).
+  Probes 3 and 4 (constant evaluation) rejected, `static assertion expression is not an integral constant expression` (a).
+- **GCC** (16.2.0, same flags): probes 1 and 2 exit 0, no sanitizer report (b); probes 3 and 4 accepted (b; catalogue
+  `constexpr-trivial-copy-indeterminate-member`).
+- Clang's constant evaluator agrees with kijun; GCC's does not; both binaries copy the bytes.
+- **Status**: CWG2264 ("Memberwise copying with indeterminate value", drafting; revision 121c, read 2026-12-30). Probes:
+  `tests/unclear/class-copy-ctor-14-indeterminate-member.{1,...,4}.cpp`; `tests/run/ub-indeterminate-class-copy-int-member.cpp`.

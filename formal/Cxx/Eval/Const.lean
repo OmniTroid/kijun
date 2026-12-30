@@ -58,6 +58,9 @@ def resultVal (s : State) : Val → Except NotConstant CVal
   | .ptr p => (resultPtr s p).map .ptr
   | .memPtr m => .ok (.memPtr m)
   | .obj _ => .error (.notYet "a result of class type (slice 3 of the constant evaluation of calls, CLAUDE.md \"Next\")")
+  -- S72: an indeterminate or erroneous value of an unsigned ordinary character type a defined use carried to the result
+  -- ([expr.const.const]/4: a constituent value that "is indeterminate or erroneous")
+  | .unset _ => .error .erroneousResult
   | .void | .dyn .. => .error (.notYet "a result that is not a value")
 
 /-- S55: a scalar of the result object of a class prvalue (`constEvalObj`) as a constant value: a pointer into that object

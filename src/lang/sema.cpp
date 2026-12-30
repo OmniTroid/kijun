@@ -16308,6 +16308,9 @@ struct Sema {
           } else {
             init = mk(TK::CaughtValue);
             prog.exprs[init].value = t;
+            // S72: a handler's variable of an unsigned ordinary character type is initialized by the exception object's
+            // value ([basic.indet]/2, TK::UCharValue)
+            if (ucharLike(t)) init = un(TK::UCharValue, init);
           }
         }
         if (good) {

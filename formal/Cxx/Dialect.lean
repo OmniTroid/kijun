@@ -1463,6 +1463,21 @@ def catalogue : List Entry := [
     standard := "A conversion from `void*` to `int*` of a pointer to `s` of `struct S { int a; }` is not a core constant expression: the operand points to an object whose type `S` is not similar to `int`, though the result points to `s.a`, pointer-interconvertible with `s` (S70)."
     behavior := "GCC 16 accepts the static_assert-declaration (`*p == 3`); Clang 21 rejects it."
     switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "constexpr-unsigned-char-indeterminate-use", kind := .missing, rules := ["[basic.indet]/2", "[expr.const.core]/2"]
+    standard := "An indeterminate or erroneous value of unsigned char type that initializes an unsigned char object (a local, a parameter), is assigned to one, or is the second or third operand of a conditional, the right operand of a comma, the operand of a cast to unsigned char or a function's returned value initializing one, is no undefined or erroneous behavior ([basic.indet]/2), so a constant evaluation through these uses is a core constant expression ([expr.const.core]/2); only a result holding the value is no constant expression ([expr.const.const]/4) (S72)."
+    behavior := "Clang 21 and GCC 16 reject every such static_assert: Clang \"read of uninitialized object is not allowed in a constant expression\", GCC \"the value of 'c' is not usable in a constant expression\" (automatic storage) and \"the content of uninitialized storage is not usable in a constant expression\" (dynamic storage)."
+    switch := none
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "constexpr-unsigned-char-indeterminate-member-copy", kind := .missing, rules := ["[basic.indet]/2", "[class.copy.ctor]/14", "[expr.const.core]/2"]
+    standard := "The implicit copy constructor of a class whose unsigned char member has an erroneous or indeterminate value copies it memberwise ([class.copy.ctor]/14), which [basic.indet]/2 allows for an unsigned char, so the copy in a constant evaluation is constant; a discarded-value cast to unsigned char of such a value is too (S72)."
+    behavior := "Clang 21 rejects the static_assert (\"read of uninitialized object is not allowed in a constant expression\"); GCC 16 accepts it."
+    switch := none
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown },
+  { id := "constexpr-trivial-copy-indeterminate-member", kind := .extension, rules := ["[class.copy.ctor]/14", "[basic.indet]/2", "[expr.const.core]/2"]
+    standard := "The implicit copy constructor of a non-union class copies each member as by direct-initialization ([class.copy.ctor]/14), so copying an `int` member with an indeterminate or erroneous value produces it, undefined or erroneous behavior ([basic.indet]/2), and the evaluation is not a core constant expression ([expr.const.core]/2). MODEL.md 9.1's S72 [I] on CWG2264 (drafting): the letter, though implementations copy the bytes of a trivially copyable class (S72)."
+    behavior := "GCC 16 accepts the static_assert (it copies the object representation); Clang 21 rejects it (\"read of uninitialized object is not allowed in a constant expression\")."
+    switch := none
     clang := .lacks probed, gcc := .has probed, msvc := .unknown }
 ]
 

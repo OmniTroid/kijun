@@ -43,7 +43,9 @@ bool samePtr(const Ptr& a, const Ptr& b) {
 // path in the allocation of the object of that class whose constructor or destructor set it (Val.dyn in
 // Machine.lean); a cell without a value records that the object is outside its lifetime and not under
 // construction or destruction.
-enum class VK : u8 { Int, Ptr, Void, Obj, MemPtr, Dyn };
+// S72 (Val.unset in Machine.lean): Unset, a prvalue of an unsigned ordinary character type whose value is indeterminate
+// (`i` 1) or erroneous (`i` 0), produced only where semantic analysis marked the evaluation (TK::UCharValue, [basic.indet]/2).
+enum class VK : u8 { Int, Ptr, Void, Obj, MemPtr, Dyn, Unset };
 struct Val {
   VK kind = VK::Void;
   u64 i = 0;   // bits, sign- or zero-extended per the value's type
@@ -2038,6 +2040,11 @@ struct Machine {
   }
   // The cells from `at` replaced by a value.
   void place(u32 at, const Val& v) {
+    // S72: an indeterminate or erroneous value is a cell without one, marked indeterminate or not (storeVal in Machine.lean)
+    if (v.kind == VK::Unset) {
+      cells[at] = Cell{false, Val(), v.i != 0};
+      return;
+    }
     if (v.kind != VK::Obj) {
       cells[at] = Cell{true, v};
       return;
@@ -2866,20 +2873,22 @@ struct Machine {
           return stop("not in the reference yet", "a copy of an object of class type part of whose storage a placement new-expression reused for another object is not in the reference yet");
         }
       }
-      // S62: a copy of indeterminate values (Alloc.indet), which the cells do not tell from erroneous ones
-      for (u32 k = 0; k < tys.n; k++)
-        if (cells[allocs[l.alloc].cellFrom + idx + k].indet) {
-          free(variant.p);
-          free(tys.p);
-          return stop("not in the reference yet", "a copy of an object of class type with indeterminate values is not in the reference yet");
-        }
+      // S72: indeterminate values (Alloc.indet) are copied memberwise too (copyCells in Machine.lean; S62 to S71 stopped):
+      // carried by an unsigned ordinary character type or a union's object representation, undefined in another scalar
       for (u32 k = 0; k < tys.n && good; k++) {
         reads.push(key(l.alloc, idx + k));
         Cell c = cells[allocs[l.alloc].cellFrom + idx + k];
+        if (c.indet) {
+          if (types.isBasic(tys[k], Basic::NullptrT)) c = Cell{true, ptrVal(Ptr())};
+          else if (ucharLike(tys[k]) || (k < variant.n && variant[k])) c = Cell{false, Val(), true};
+          else good = ub("[basic.indet]/2", "a copy of an object of class type reads a member with an indeterminate value, memberwise ([class.copy.ctor]/14, [class.copy.assign]/12)");
+          objCells.push(c);
+          continue;
+        }
         if (!c.init && types.isBasic(tys[k], Basic::NullptrT)) c = Cell{true, ptrVal(Ptr())};
         // the copy of a union copies its object representation ([class.copy.ctor]/16,
         // [class.copy.assign]/13): a member that is not active carries no value
-        else if (!c.init && !types.isBasic(tys[k], Basic::UChar) && !(k < variant.n && variant[k]))
+        else if (!c.init && !ucharLike(tys[k]) && !(k < variant.n && variant[k]))
           good = stop("erroneous", "read of an uninitialized object [basic.indet]/2");
         objCells.push(c);
       }
@@ -2892,10 +2901,10 @@ struct Machine {
     // S62: an indeterminate value of an object a placement new-expression created (Alloc.indet), also where a
     // zero-initialization before its initialization wrote the cell
     if (c.indet) {
-      // S71: of type unsigned char, whose indeterminate value some uses carry ([basic.indet]/2), not modelled: a stop for every
-      // object (S68's, for objects implicit object creation created, extended; before, undefined for the others)
-      if (unqual(ty) == types.basic(Basic::UChar))
-        return stop("not in the reference yet", "a read of an indeterminate value of unsigned char type, which [basic.indet]/2 makes defined in some uses (an initialization of or an assignment to an unsigned char object, a cast to unsigned char, a conditional, comma or discarded-value operand) and undefined in the others, is not in the reference yet: the machine does not carry an indeterminate value through those uses");
+      // S72: of an unsigned ordinary character type too: the uses [basic.indet]/2 allows are marked (TK::UCharValue,
+      // readCarry), so this one is none of them (S71 stopped here for unsigned char)
+      if (ucharLike(unqual(ty)))
+        return ub("[basic.indet]/2", "read of an indeterminate value of unsigned char type where it is none of the uses that may produce one (the initialization of or assignment to an object of that type, an operand of a conditional, comma or cast to that type the use carries, a discarded-value expression): an integral promotion, another conversion, an operand of a built-in operator or a condition");
       // S68: an object implicit object creation created
       if (a.implicit) {
         return ub("[basic.indet]/2", "read of an indeterminate value: an object implicit object creation created in storage an allocation function returned ([intro.object]/13, [basic.indet]/1: dynamic storage duration) whose value no initialization or assignment wrote");
@@ -2916,30 +2925,44 @@ struct Machine {
     v = accessValue(typeAt(a.ty, l.path, l.pathN), ty, c.v);
     return true;
   }
-  // Lvalue-to-rvalue conversion of the unsigned char object at `l` where it is the right operand
-  // of a simple assignment to an unsigned char lvalue: an erroneous value is not erroneous
-  // behavior there but replaces the value of the left operand ([basic.indet]/2). It is returned
-  // as an object of one cell without a value.
-  bool readUChar(const Loc& l0, Val& v) {
+  // S72 (readCarry in Machine.lean): lvalue-to-rvalue conversion of the object at `l` through a glvalue of the unsigned
+  // ordinary character type `ty` where semantic analysis marked it (TK::UCharValue): an indeterminate or erroneous value is
+  // no undefined or erroneous behavior there ([basic.indet]/2) and is carried as VK::Unset (before S72 readUChar, for the
+  // right operand of a simple assignment only). The checks are readAt's.
+  bool readCarry(const Loc& l0, TypeId ty, Val& v) {
     Loc l = l0;
-    if (!resolveAt(l, types.basic(Basic::UChar))) return false;
-    if (!live(l.alloc) || (cq && !constRead(l)) || !checkAccess(l, types.basic(Basic::UChar)) || !checkActive(l) || !checkEnded(l)) return false;
+    if (!resolveAt(l, ty)) return false;
+    if (!live(l.alloc) || (cq && !constRead(l)) || !checkAccess(l, ty) || !checkActive(l) || !checkEnded(l)) return false;
     const Alloc& a = allocs[l.alloc];
     u32 idx = cellIndex(a.ty, l.path, l.pathN);
     reads.push(key(l.alloc, idx));
     const Cell& c = cells[a.cellFrom + idx];
-    if (c.init) {
-      v = accessValue(typeAt(a.ty, l.path, l.pathN), types.basic(Basic::UChar), c.v);   // S70, as readAt
+    v = Val();
+    if (c.indet) {   // [basic.indet]/1: dynamic storage duration, also where a zero-initialization wrote the cell first
+      v.kind = VK::Unset;
+      v.i = 1;
       return true;
     }
-    // S62: an indeterminate value (Alloc.indet), which the cells do not tell from an erroneous one
-    if (c.indet) return stop("not in the reference yet", "an indeterminate value of unsigned char type as the right operand of an assignment is not in the reference yet");
-    v = Val();
-    v.kind = VK::Obj;
-    v.objFrom = objCells.n;
-    v.objN = 1;
-    objCells.push(c);
+    if (c.init) {
+      v = accessValue(typeAt(a.ty, l.path, l.pathN), ty, c.v);   // S70, as readAt
+      return true;
+    }
+    if (types[a.ty].kind == TyKind::Ref && l.pathN == 0) return ub("[basic.life]/3, /5", "a reference used before its initialization is complete");
+    v.kind = VK::Unset;   // an erroneous value ([basic.indet]/1: automatic storage duration)
+    v.i = 0;
     return true;
+  }
+  // S72 (Elab.ucharLike): an unsigned ordinary character type: unsigned char, and char where its underlying type is
+  // unsigned char (MODEL.md 9.1 [I]); std::byte is outside the subset.
+  bool ucharLike(TypeId ty) const {
+    return types.isBasic(ty, Basic::UChar) || (types.isBasic(ty, Basic::Char) && !t.charSigned);
+  }
+  // S72 (unsetStop in Machine.lean): a use of an indeterminate or erroneous value of an unsigned ordinary character type that
+  // [basic.indet]/2 does not allow.
+  bool unsetStop(const Val& v) {
+    if (v.i != 0)
+      return ub("[basic.indet]/2", "use of an indeterminate value of unsigned char type other than to initialize or assign an object of that type, as the second or third operand of a conditional, the right operand of a comma, the operand of a cast to that type or a discarded-value expression");
+    return stop("erroneous", "use of an erroneous value of unsigned char type [basic.indet]/2");
   }
   // Store a value in the object at `l`, which an initialization or assignment designates.
   bool storeVal(const Loc& l, const Val& v) {
@@ -4740,6 +4763,7 @@ struct Machine {
   bool evalInt(u32 e, const Val& old, const Val& rhs, u64& out) {
     Val v;
     if (!evalR(e, old, rhs, v)) return false;
+    if (v.kind == VK::Unset) return unsetStop(v);   // S72 (asInt in Machine.lean)
     if (v.kind != VK::Int) return internal("integer expected");
     out = v.i;
     return true;
@@ -4959,14 +4983,9 @@ struct Machine {
         // [expr.assign]/1: the right operand is sequenced before the left operand
         Val v;
         TypeId ty = static_cast<TypeId>(x.value);
-        const TExpr& rb0 = prog.exprs[x.b];
-        const TExpr& rb = rb0.kind == TK::UCharValue ? prog.exprs[rb0.a] : rb0;
-        if (types.isBasic(ty, Basic::UChar) && rb.kind == TK::Load && types.isBasic(static_cast<TypeId>(rb.value), Basic::UChar)) {
-          Loc sl;
-          if (!evalL(rb.a, old, rhs, sl) || !readUChar(sl, v)) return false;
-        } else if (!evalR(x.b, old, rhs, v)) {
-          return false;
-        }
+        // S72: an indeterminate or erroneous value of an unsigned ordinary character type replaces the left operand's where
+        // semantic analysis marked the right operand ([basic.indet]/2, TK::UCharValue)
+        if (!evalR(x.b, old, rhs, v)) return false;
         return evalL(x.a, old, rhs, l) && writeAt(l, ty, v);
       }
       case TK::Compound: {
@@ -5074,7 +5093,19 @@ struct Machine {
         Loc l;
         return evalL(x.a, old, rhs, l) && readAt(l, static_cast<TypeId>(x.value), out);
       }
-      case TK::UCharValue: return evalR(x.a, old, rhs, out);
+      // S72: an evaluation where [basic.indet]/2 lets an indeterminate or erroneous value of an unsigned ordinary character type
+      // be produced: a read (readCarry), a call (invoke, its value not checked as an unmarked call's is), the handler's
+      // initialization from the exception object
+      case TK::UCharValue: {
+        const TExpr& y = prog.exprs[x.a];
+        if (y.kind == TK::Load) {
+          Loc l;
+          return evalL(y.a, old, rhs, l) && readCarry(l, static_cast<TypeId>(y.value), out);
+        }
+        if (y.kind == TK::Call || y.kind == TK::MCall) return invoke(x.a, nullptr, out);
+        if (y.kind == TK::CaughtValue) return caughtValue(static_cast<TypeId>(y.value), out, true);
+        return evalR(x.a, old, rhs, out);
+      }
       case TK::Build: return noResult();
       case TK::Zero: {
         TypeId ty = static_cast<TypeId>(x.value);
@@ -5364,7 +5395,11 @@ struct Machine {
       case TK::Call: case TK::MCall: {
         const TFun* f = callee(x);
         if (f && types[f->ret].kind == TyKind::Class) return noResult();
-        return invoke(e, nullptr, out);
+        if (!invoke(e, nullptr, out)) return false;
+        // S72: a call semantic analysis did not mark (TK::UCharValue) whose value is indeterminate or erroneous, of an
+        // unsigned ordinary character type its return statement carried ([basic.indet]/2; MODEL.md 9.1's S72 [I])
+        if (out.kind == VK::Unset) return unsetStop(out);
+        return true;
       }
       // [over.match.oper]/2: an operator function called in operator notation, its operands unsequenced as
       // the built-in operator's: the object expression first if it is the operand evaluated first
@@ -7188,10 +7223,11 @@ struct Machine {
     return good;
   }
   // The exception object's value converted by the match (TK::CaughtValue), for a temporary of type `ty`.
-  bool caughtValue(TypeId ty, Val& out) {
+  // S72: with `carried` (TK::UCharValue), one of an unsigned ordinary character type read by readCarry ([basic.indet]/2)
+  bool caughtValue(TypeId ty, Val& out, bool carried = false) {
     if (!inCaught) return internal("the exception object outside the initialization of a handler's variable");
     Val v;
-    if (!readAt(Loc{caughtAlloc, {}, 0}, allocs[caughtAlloc].ty, v)) return false;
+    if (!(carried ? readCarry(Loc{caughtAlloc, {}, 0}, allocs[caughtAlloc].ty, v) : readAt(Loc{caughtAlloc, {}, 0}, allocs[caughtAlloc].ty, v))) return false;
     switch (caughtConv.kind) {
       case except::ConvKind::PtrBase: {
         Ptr q;
@@ -7712,6 +7748,9 @@ void constEvalCall(const Target& t, const Program& prog, Types& types, const Con
       return;
     }
     case VK::Obj: notYet("%s", "a result of class type (slice 3 of the constant evaluation of calls, CLAUDE.md \"Next\")"); return;
+    // S72: an indeterminate or erroneous value of an unsigned ordinary character type carried to the result
+    // ([expr.const.const]/4: a constituent value that "is indeterminate or erroneous")
+    case VK::Unset: out.why = NotConst::ErroneousResult; return;
     default: notYet("%s", "a result that is not a value"); return;
   }
 }
@@ -7769,6 +7808,8 @@ void scalarOut(Machine& m, const Val& v, ConstResult& out) {
       }
       return;
     }
+    // S72: as resultVal (an indeterminate or erroneous constituent value, [expr.const.const]/4)
+    case VK::Unset: out.why = NotConst::ErroneousResult; return;
     default:
       out.why = NotConst::NotYet;
       snprintf(out.msg, sizeof out.msg, "%s", "a result that is not a value");

@@ -21,8 +21,15 @@ inductive Val where
   | ptr : Ptr → Val
   | void : Val
   /-- A prvalue of class type: the values of its cells in order, `none` where an unsigned
-  char member carries an erroneous value ([basic.indet]/2). -/
+  char member carries an erroneous value ([basic.indet]/2); S72: `some (.unset true)` where an unsigned char member or a
+  union's member carries an indeterminate value (`copyCells`). -/
   | obj : List (Option Val) → Val
+  /-- S72 (MODEL.md 9.1's S72 [D]): a prvalue of an unsigned ordinary character type whose value is indeterminate (`true`)
+  or erroneous (`false`), [basic.indet]/2: produced only where semantic analysis marked the evaluation (`TExpr.ucharValue`:
+  `readCarry`, a call so marked), passed on by the conditionals and commas it marked too, and stored by an initialization
+  or assignment as a cell without a value, marked indeterminate in `Alloc.indet` or not (`storeVal`). Every other use
+  of it is undefined or erroneous (`unsetStop`). -/
+  | unset : Bool → Val
   /-- A pointer to data member value: the class of its member, the path of the subobject it selects in
   an object of that class and the parts that relate the class to that of its type (`MemPtrV`), or
   `none`, the null member pointer value (`TExpr.memPtr`, MODEL.md 14). -/
@@ -493,8 +500,15 @@ def noCells (L : Layouts) (ty : Ty) : Array (Option Val) := Array.replicate (L.c
 
 /-- The cells starting at `i` replaced by a value. -/
 def place (cells : Array (Option Val)) (i : Nat) : Val → Array (Option Val)
-  | .obj cs => cs.zipIdx.foldl (fun a (x, k) => a.set! (i + k) x) cells
+  | .obj cs => cs.zipIdx.foldl (fun a (x, k) => a.set! (i + k) (cellOf x)) cells
+  -- S72: an indeterminate or erroneous value is a cell without one (`storeVal` keeps the mark)
+  | .unset _ => cells.set! i none
   | v => cells.set! i (some v)
+where
+  /-- S72: an indeterminate value carried by a copy (`some (.unset true)`) is a cell without a value. -/
+  cellOf : Option Val → Option Val
+    | some (.unset _) => none
+    | x => x
 
 def allocRaw (ty : Ty) (cells : Array (Option Val)) : M Nat := do
   let s ← get
@@ -1250,20 +1264,29 @@ def checkAccess (a : Alloc) (l : Loc) (ty : Ty) : M Unit := do
     | .repr => stop (.notYet "an access to an object of a scalar type other than a narrow character type through a glvalue of type char or unsigned char, which accesses its object representation ([basic.lval]/11, [basic.types.general]/4), is not in the reference yet")
     | .bad => ub "[basic.lval]/11" "access to an object of a scalar type through a glvalue of a scalar type through which it is not type-accessible: not similar to the object's type, to the signed or unsigned type corresponding to it, or to char or unsigned char"
 
-/-- The cells of a class object being copied. [class.copy.ctor]/15, [class.copy.assign]/12:
-the copy is memberwise, so each scalar is read; an erroneous value is erroneous behavior
-([basic.indet]/2) except in an unsigned char, which carries it, and a std::nullptr_t is
-not read ([conv.lval]/3). -/
-def copyCells (cells : Array (Option Val)) (i : Nat) : List (Ty × Bool) → Nat → List (Option Val) → Except Stop (List (Option Val))
+/-- The cells of a class object being copied. [class.copy.ctor]/14, [class.copy.assign]/12:
+the copy of a non-union class is memberwise, so each scalar is read; an erroneous value is erroneous behavior
+([basic.indet]/2) except in an unsigned ordinary character type, which carries it, and a std::nullptr_t is
+not read ([conv.lval]/3). S72: so is an indeterminate value (`indet`, `Alloc.indet`), carried as `some (.unset true)`,
+undefined in a scalar of another type ([basic.indet]/2; MODEL.md 9.1's S72 [I], docs/UNCLEAR.md, CWG2264). The copy of a
+union copies its object representation ([class.copy.ctor]/15, [class.copy.assign]/13): its cells as they are, the marks of
+indeterminate values with them. -/
+def copyCells (tg : Target) (cells : Array (Option Val)) (indet : List Nat) (i : Nat) :
+    List (Ty × Bool) → Nat → List (Option Val) → Except Stop (List (Option Val))
   | [], _, acc => .ok acc.reverse
   | (t, variant) :: ts, k, acc =>
+    if indet.contains (i + k) then
+      if t == .basic .nullptrT then copyCells tg cells indet i ts (k + 1) (some (.ptr .null) :: acc)
+      else if Elab.ucharLike tg t || variant then copyCells tg cells indet i ts (k + 1) (some (.unset true) :: acc)
+      else .error (.undefined "a copy of an object of class type reads a member with an indeterminate value, memberwise ([class.copy.ctor]/14, [class.copy.assign]/12) [basic.indet]/2")
+    else
     match cells[i + k]? with
-    | some (some v) => copyCells cells i ts (k + 1) (some v :: acc)
+    | some (some v) => copyCells tg cells indet i ts (k + 1) (some v :: acc)
     | some none =>
-      if t == .basic .nullptrT then copyCells cells i ts (k + 1) (some (.ptr .null) :: acc)
-      -- the copy of a union copies its object representation ([class.copy.ctor]/16,
+      if t == .basic .nullptrT then copyCells tg cells indet i ts (k + 1) (some (.ptr .null) :: acc)
+      -- the copy of a union copies its object representation ([class.copy.ctor]/15,
       -- [class.copy.assign]/13): a member that is not active carries no value
-      else if t == .basic .uchar || variant then copyCells cells i ts (k + 1) (none :: acc)
+      else if Elab.ucharLike tg t || variant then copyCells tg cells indet i ts (k + 1) (none :: acc)
       else .error (.erroneous "read of an uninitialized object [basic.indet]/2")
     | none => .error (.internal "bad cell")
 
@@ -1865,6 +1888,11 @@ def stepsTo (l : Loc) (cls : Lookup.ClassId) (ptr : Bool) : List Nat → M Loc
     | some (.classT b) => stepsTo l' b ptr p
     | _ => pure l'
 
+/-- S72: an unmarked read (`readAt`) of an indeterminate value of an unsigned ordinary character type: none of the uses
+[basic.indet]/2 allows, which semantic analysis marks (`TExpr.ucharValue`, `readCarry`). -/
+def indetUCharRead : Stop :=
+  .undefined "read of an indeterminate value of unsigned char type where it is none of the uses that may produce one (the initialization of or assignment to an object of that type, an operand of a conditional, comma or cast to that type the use carries, a discarded-value expression): an integral promotion, another conversion, an operand of a built-in operator or a condition [basic.indet]/2"
+
 /-- Lvalue-to-rvalue conversion of the object at `l`, of type `ty` ([conv.lval]/3). -/
 def readAt (l : Loc) (ty : Ty) : M Val := do
   -- S68: the object at the start of storage an allocation function call returned, by the type of the glvalue
@@ -1901,24 +1929,19 @@ def readAt (l : Loc) (ty : Ty) : M Val := do
     -- subobjects there, whose storage holds the other object's representation
     if a.reused.any fun q => l.path.isPrefixOf q && q.length > l.path.length then
       stop (.notYet "a copy of an object of class type part of whose storage a placement new-expression reused for another object is not in the reference yet")
-    -- S62: a copy of indeterminate values (`Alloc.indet`), which the cells do not tell from erroneous ones
-    if a.indet.any fun j => i ≤ j && j < i + tys.length then
-      stop (.notYet "a copy of an object of class type with indeterminate values is not in the reference yet")
+    -- S72: indeterminate values (`Alloc.indet`) are copied memberwise too (`copyCells`; S62 to S71 stopped here)
     modify fun s => { s with reads := (List.range tys.length).map (fun k => (l.alloc, location L a.ty (i + k))) ++ s.reads }
-    match copyCells a.cells i (tys.zip (L.cellVariant 1000 ty)) 0 [] with
+    match copyCells (← get).target a.cells a.indet i (tys.zip (L.cellVariant 1000 ty)) 0 [] with
     | .ok cs => pure (.obj cs)
     | .error e => stop e
   | _ =>
     modify fun s => { s with reads := (l.alloc, location L a.ty i) :: s.reads }
     -- S62: an indeterminate value of an object a placement new-expression created (`Alloc.indet`), also where a
     -- zero-initialization before its initialization wrote the cell
+    -- S72: of an unsigned ordinary character type too: the uses [basic.indet]/2 allows are marked (`TExpr.ucharValue`,
+    -- `readCarry`), so this one is none of them (S71 stopped here for unsigned char)
     if a.indet.contains i then
-      -- S71: of type unsigned char, whose indeterminate value some uses carry ([basic.indet]/2: an initialization of or an
-      -- assignment to an unsigned char object, a cast to unsigned char, the second or third operand of a conditional, the right
-      -- operand of a comma, a discarded-value expression), not modelled: a stop for every object (S68's for an object implicit
-      -- object creation created, extended; before S71 undefined for the others, a false report where the use is one of those)
-      if unqual ty == .basic .uchar then
-        return ← stop (.notYet "a read of an indeterminate value of unsigned char type, which [basic.indet]/2 makes defined in some uses (an initialization of or an assignment to an unsigned char object, a cast to unsigned char, a conditional, comma or discarded-value operand) and undefined in the others, is not in the reference yet: the machine does not carry an indeterminate value through those uses")
+      if Elab.ucharLike (← get).target (unqual ty) then return ← stop indetUCharRead
       -- S68: an object implicit object creation created ([basic.indet]/1: dynamic storage duration)
       if a.implicit then
         return ← ub "[basic.indet]/2" "read of an indeterminate value: an object implicit object creation created in storage an allocation function returned ([intro.object]/13, [basic.indet]/1: dynamic storage duration) whose value no initialization or assignment wrote"
@@ -1937,27 +1960,45 @@ def readAt (l : Loc) (ty : Ty) : M Val := do
       | _, _ => stop (.erroneous "read of an uninitialized object [basic.indet]/2")
     | none => stop (.internal "bad cell")
 
-/-- Lvalue-to-rvalue conversion of the `unsigned char` object at `l` where it is the right
-operand of a simple assignment to an `unsigned char` lvalue: an erroneous value is not
-erroneous behavior there but replaces the value of the left operand ([basic.indet]/2). It is
-returned as an object of one cell without a value. -/
-def readUChar (l : Loc) : M Val := do
-  let l ← resolveAt l (.basic .uchar)
+/-- S72: the value `readCarry` gives for a cell: an indeterminate one (`Alloc.indet`, [basic.indet]/1: dynamic storage
+duration; also where a zero-initialization before its initialization wrote the cell) `.unset true`, a value by `conv` (S70's
+`accessValue`, as `readAt`), a cell without one `.unset false` (an erroneous value, [basic.indet]/1: automatic storage
+duration) unless it is a reference's named before its initialization is complete ([basic.life]/3, /5). -/
+def carryCell (indet : Bool) (cell : Option (Option Val)) (refRoot : Bool) (conv : Val → Val) : Except Stop Val :=
+  if indet then .ok (.unset true) else
+  match cell with
+  | some (some v) => .ok (conv v)
+  | some none =>
+    if refRoot then .error (.undefined "a reference used before its initialization is complete [basic.life]/3, /5")
+    else .ok (.unset false)
+  | none => .error (.internal "bad cell")
+
+/-- S72: lvalue-to-rvalue conversion of the object at `l` through a glvalue of the unsigned ordinary character type `ty`,
+where semantic analysis marked it (`TExpr.ucharValue`): an indeterminate or erroneous value is no undefined or erroneous
+behavior there ([basic.indet]/2) and is carried as `Val.unset` (before S72 `readUChar`, for the right operand of a simple
+assignment only, an erroneous value as `.obj [none]` and an indeterminate one a stop). The checks are `readAt`'s. -/
+def readCarry (l : Loc) (ty : Ty) : M Val := do
+  let l ← resolveAt l ty
   let a ← liveAlloc l.alloc
   checkConstRead l false
-  checkAccess a l (.basic .uchar)
+  checkAccess a l ty
   checkActive l
   checkEnded a l
   let L := (← get).layouts
   let i := L.cellIndex a.ty l.path
   modify fun s => { s with reads := (l.alloc, location L a.ty i) :: s.reads }
-  match a.cells[i]? with
-  | some (some v) => pure (accessValue (← get).target (L.typeAt a.ty l.path) (.basic .uchar) v)   -- S70, as `readAt`
-  | some none =>
-    -- S62: an indeterminate value (`Alloc.indet`), which the cells do not tell from an erroneous one
-    if a.indet.contains i then stop (.notYet "an indeterminate value of unsigned char type as the right operand of an assignment is not in the reference yet")
-    else pure (.obj [none])
-  | none => stop (.internal "bad cell")
+  let tg := (← get).target
+  match carryCell (a.indet.contains i) a.cells[i]? (match a.ty, l.path with | .ref .., [] => true | _, _ => false)
+      (accessValue tg (L.typeAt a.ty l.path) ty) with
+  | .ok v => pure v
+  | .error e => stop e
+
+/-- S72: the cells a value stored from cell `i` on gives an indeterminate value: an indeterminate prvalue's, and those of a
+class prvalue whose copy carried one (`copyCells`). -/
+def indetCells (i : Nat) : Val → List Nat
+  | .unset true => [i]
+  | .obj cs => (cs.zipIdx.filter fun (x, _) => match x with | some (.unset true) => true | _ => false).map (i + ·.2)
+  | _ => []
 
 /-- Store a value in the object at `l`, which an initialization or assignment designates. -/
 def storeVal (l : Loc) (v : Val) : M Unit := do
@@ -1970,8 +2011,9 @@ def storeVal (l : Loc) (v : Val) : M Unit := do
   let v := match v, (L.cellBits a.ty)[i]? with
     | .int x, some (some (w, _)) => Val.int (bitValue s0.target L ((L.cellTypes a.ty).getD i (.basic .int)) w x)
     | v, _ => v
-  -- S62: the cells written no longer have indeterminate values (`Alloc.indet`)
-  let indet := if a.indet.isEmpty then a.indet else a.indet.filter fun j => !(i ≤ j && j < i + n)
+  -- S62: the cells written no longer have indeterminate values (`Alloc.indet`); S72: but those an indeterminate value is
+  -- stored in have ([basic.indet]/2: the object "is initialized to an indeterminate value", or the value replaces its own)
+  let indet := (if a.indet.isEmpty then a.indet else a.indet.filter fun j => !(i ≤ j && j < i + n)) ++ indetCells i v
   modify fun s => { s with allocs := s.allocs.set! l.alloc { a with cells := place a.cells i v, indet := indet },
                            writes := (List.range n).map (fun k => (l.alloc, location L a.ty (i + k))) ++ s.writes }
 
@@ -2570,9 +2612,25 @@ def liftArith (r : Except Undefined Int) : M Int :=
   | .ok v => pure v
   | .error u => ub u.rule u.what
 
+/-- S72: a use of an indeterminate or erroneous value of an unsigned ordinary character type that [basic.indet]/2 does not
+allow: undefined for an indeterminate one, erroneous behavior for an erroneous one (which [intro.abstract]/6 lets the machine
+stop at). Semantic analysis marks only the uses /2 allows (`TExpr.ucharValue`), so this is reached through a marked call's
+value used elsewhere, or a value a mark lets through and an unmarked use then meets. -/
+def unsetStop {α : Type} (indet : Bool) : M α :=
+  if indet then
+    ub "[basic.indet]/2" "use of an indeterminate value of unsigned char type other than to initialize or assign an object of that type, as the second or third operand of a conditional, the right operand of a comma, the operand of a cast to that type or a discarded-value expression"
+  else stop (.erroneous "use of an erroneous value of unsigned char type [basic.indet]/2")
+
+/-- S72: the value of a call no `TExpr.ucharValue` marks: an indeterminate or erroneous one is a use /2 does not allow. -/
+def noUnset (v : Val) : M Val :=
+  match v with
+  | .unset b => unsetStop b
+  | v => pure v
+
 def asInt (v : Val) : M Int :=
   match v with
   | .int i => pure i
+  | .unset b => unsetStop b
   | _ => stop (.internal "integer expected")
 
 def asMemPtr (v : Val) : M (Option MemPtrV) :=
@@ -4284,10 +4342,9 @@ def evalL (fuel : Nat) (c : Ctx) (e : TExpr) : M Loc :=
           | _, _ => ub "[expr.mptr.oper]/4" "a pointer to member applied to an object whose most derived object does not contain the member"
     | .assign ty l r => do
       -- [expr.assign]/1: the right operand is sequenced before the left operand
-      let v ← match ty, r with
-        | .basic .uchar, .load (.basic .uchar) x | .basic .uchar, .ucharValue (.load (.basic .uchar) x) => do
-          readUChar (← evalL fuel c x)
-        | _, _ => evalR fuel c r
+      -- S72: an indeterminate or erroneous value of an unsigned ordinary character type replaces the left operand's where
+      -- semantic analysis marked the right operand ([basic.indet]/2, `TExpr.ucharValue`)
+      let v ← evalR fuel c r
       let loc ← evalL fuel c l
       writeAt loc ty v
       pure loc
@@ -4421,7 +4478,15 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
     | .load ty l => do
       let loc ← evalL fuel c l
       readAt loc ty
-    | .ucharValue e => evalR fuel c e
+    -- S72: an evaluation where [basic.indet]/2 lets an indeterminate or erroneous value of an unsigned ordinary character
+    -- type be produced: a read (`readCarry`), a call (`invoke`, whose value is not checked as an unmarked call's is), the
+    -- handler's initialization from the exception object
+    | .ucharValue e =>
+      match e with
+      | .load ty l => do readCarry (← evalL fuel c l) ty
+      | .call .. | .mcall .. => invoke fuel c e none
+      | .caughtValue ty => evalCaught fuel c ty true
+      | e => evalR fuel c e
     | .decay l => do
       let loc ← evalL fuel c l
       let a ← getAlloc loc.alloc
@@ -5124,7 +5189,9 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
     | .call f _ _ | .mcall _ f _ _ _ _ _ =>
       match ((c.prog.def? f).map (·.ret) : Option Ty) with
       | some (Ty.classT _) => noResult
-      | _ => invoke fuel c e none
+      -- S72: a call semantic analysis did not mark (`TExpr.ucharValue`) whose value is indeterminate or erroneous, of an
+      -- unsigned ordinary character type its return statement carried ([basic.indet]/2; MODEL.md 9.1's S72 [I])
+      | _ => do noUnset (← invoke fuel c e none)
     -- [over.match.oper]/2: an operator function called in operator notation, its operands unsequenced as
     -- the built-in operator's: the object expression first if it is the operand evaluated first
     | .opCall rev (.mcall cls f obj args _ o vc) s =>
@@ -5227,18 +5294,7 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
       match (← get).caught with
       | a :: _ => raise c.prog a
       | [] => stop (.terminate "a throw-expression with no operand is evaluated when no exception is being handled ([expr.throw]/3)")
-    | .caughtValue ty =>
-      -- [except.handle]/15: the value of the exception object, converted by the match ([except.handle]/3)
-      match c.caught with
-      | some (a, conv) => do
-        let al ← getAlloc a
-        let v ← readAt { alloc := a, path := [] } al.ty
-        match conv, ty with
-        | .ptrBase d n, _ => pure (.ptr (← upcastPtr c.prog d n (← asPtr v)))
-        | .null, .memPtr .. => pure (.memPtr none)
-        | .null, _ => pure (.ptr .null)
-        | _, _ => pure v
-      | none => stop (.internal "the exception object outside the initialization of a handler's variable")
+    | .caughtValue ty => evalCaught fuel c ty false
     | .thisPtr => pure c.this
     | .zero ty =>
       match ty with
@@ -5441,6 +5497,24 @@ def constTypeInfoEq (fuel : Nat) (c : Ctx) (f : Lookup.FunId) (obj : TExpr) (arg
           | _, _ => notConst (.notYet "an operator== of type_info on an object that is not a type_info object of the evaluation")
         | _ => stop (.internal "the argument of type_info::operator== without its reference")
       | _ => stop (.internal "type_info::operator== without its parameter")
+
+/-- [except.handle]/15: the value of the exception object, converted by the match ([except.handle]/3), for the
+initialization of a handler's variable of type `ty`; S72: with `carried` (`TExpr.ucharValue`), one of an unsigned ordinary
+character type read by `readCarry` ([basic.indet]/2: the handler's variable is initialized by the value). -/
+def evalCaught (fuel : Nat) (c : Ctx) (ty : Ty) (carried : Bool) : M Val :=
+  match fuel with
+  | 0 => stop (.limit "evaluation nested too deeply")
+  | _ + 1 =>
+      match c.caught with
+      | some (a, conv) => do
+        let al ← getAlloc a
+        let v ← if carried then readCarry { alloc := a, path := [] } al.ty else readAt { alloc := a, path := [] } al.ty
+        match conv, ty with
+        | .ptrBase d n, _ => pure (.ptr (← upcastPtr c.prog d n (← asPtr v)))
+        | .null, .memPtr .. => pure (.memPtr none)
+        | .null, _ => pure (.ptr .null)
+        | _, _ => pure v
+      | none => stop (.internal "the exception object outside the initialization of a handler's variable")
 
 /-- A call, [expr.call]: of a function, or of a member function for the object a glvalue
 designates; a function returning a class initializes `result`. -/
