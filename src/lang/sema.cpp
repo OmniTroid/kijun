@@ -1649,8 +1649,44 @@ struct Sema {
     prog.exprs[tmp].value = t;
     return c ? un(TK::ConstObj, tmp) : tmp;
   }
+  // S72 (ucharLike in Elab.lean): an unsigned ordinary character type ([basic.indet]/2): unsigned char, and char where its
+  // underlying type is unsigned char (MODEL.md 9.1 [I]); std::byte is outside the subset.
+  bool ucharLike(TypeId ty) const {
+    return types.isBasic(ty, Basic::UChar) || (types.isBasic(ty, Basic::Char) && !t.charSigned);
+  }
+  // carry in Elab.lean (S72, [basic.indet]/2): the expression `e`, of an unsigned ordinary character type, where an
+  // indeterminate or erroneous value it produces is no undefined or erroneous behavior: its Loads and calls marked
+  // (TK::UCharValue), through the operands of a prvalue conditional and the right operand of a prvalue comma.
+  u32 carry(u32 e) {
+    if (e == NONE) return e;
+    const TExpr x = prog.exprs[e];
+    switch (x.kind) {
+      case TK::Load: case TK::Call: case TK::MCall: return un(TK::UCharValue, e);
+      case TK::Cond: {
+        if (x.flag) return e;
+        u32 a = carry(x.b), b = carry(x.c);
+        TExpr y = prog.exprs[e];
+        y.b = a;
+        y.c = b;
+        prog.exprs.push(y);
+        return prog.exprs.n - 1;
+      }
+      case TK::Comma: {
+        u32 b = carry(x.b);
+        TExpr y = prog.exprs[e];
+        y.b = b;
+        prog.exprs.push(y);
+        return prog.exprs.n - 1;
+      }
+      default: return e;
+    }
+  }
+  u32 carryIf(TypeId ty, u32 e) { return ucharLike(ty) ? carry(e) : e; }
+  // A discarded-value expression ([expr.context]/2): a class prvalue materialized; S72: one of an unsigned ordinary
+  // character type carries an indeterminate or erroneous value ([basic.indet]/2, carry).
   u32 discard(const R& r) {
-    if (r.lvalue || r.xv || types[r.ty].kind != TyKind::Class) return r.e;
+    if (r.lvalue || r.xv) return r.e;
+    if (types[r.ty].kind != TyKind::Class) return carryIf(r.ty, r.e);
     u32 tmp = tempOf(r.c, r.ty, r.e);
     return tmp;
   }
@@ -3698,16 +3734,25 @@ struct Sema {
   bool argStd(TypeId pt, R r, u32& out) {
     u32 unused;
     if (types[pt].kind == TyKind::Ref) return bindRef(pt, r, RefUse::Argument, out, unused, true);
-    return convertStd(pt, r, out) && paramValue(pt, out);
+    // S72: the parameter is an object of the type initialized by the argument ([expr.call]/7, [basic.indet]/2)
+    if (!convertStd(pt, r, out)) return false;
+    out = carryIf(pt, out);
+    return paramValue(pt, out);
   }
 
   // Implicit conversion of an expression to a type, as in copy-initialization
   // ([dcl.init.general]/16, [conv]): for a class from another type, by a converting
   // constructor ([dcl.init.general]/16.6.3, [over.match.copy]), whose argument converts by
-  // standard conversions only ([over.best.ics.general]/4).
-  bool convertTo(TypeId to, R r, u32& out) {
+  // standard conversions only ([over.best.ics.general]/4). S72: unless `carried` is false (a cast), a value of an unsigned
+  // ordinary character type converted to that type carries an indeterminate or erroneous value ([basic.indet]/2, carry).
+  bool convertTo(TypeId to, R r, u32& out, bool carried = true) {
     TypeId src = rvalue(r).ty;
-    if (!isClass(to) || (isClass(src) && (src == to || baseSteps(src, to)))) return convertStd(to, r, out);
+    if (!isClass(to)) {
+      if (!convertStd(to, r, out)) return false;
+      if (carried) out = carryIf(to, out);
+      return true;
+    }
+    if (isClass(src) && (src == to || baseSteps(src, to))) return convertStd(to, r, out);
     const ClassInfo* ci = clsOf(to);
     if (!ci) return err("the class is incomplete here");
     const ClassInfo c = *ci;
@@ -3734,10 +3779,10 @@ struct Sema {
 
   // Direct-initialization from one expression ([dcl.init.general]/16): for a class, the
   // constructors, explicit ones included ([over.match.ctor]/1).
-  bool convertDirect(TypeId to, R r, u32& out) {
+  bool convertDirect(TypeId to, R r, u32& out, bool carried = true) {
     TypeId s = rvalue(r).ty;
     if (types.isBasic(to, Basic::Bool) && types.isBasic(s, Basic::NullptrT)) return toBool(r, out);
-    if (!isClass(to)) return convertTo(to, r, out);
+    if (!isClass(to)) return convertTo(to, r, out, carried);
     // from the class or a class derived from it, the constructors with the object as the argument
     // (/16.6.2.1); from another type too, the explicit ones included
     if (s == to || baseSteps(s, to)) return copyFrom(types[to].cls, r, true, out);
@@ -6269,6 +6314,7 @@ struct Sema {
         out = v.v;
         return true;
       }
+      case TK::UCharValue: return constEval(x.a, out);   // S72: the read or call it marks
       case TK::IntConv: if (!constEval(x.a, a)) return false; out = convertBits(t, x.basic, a); return true;
       case TK::Neg: return constEval(x.a, a) && negInt(t, x.basic, a, out, u);
       case TK::BitNot: if (!constEval(x.a, a)) return false; out = convertBits(t, x.basic, ~a); return true;
@@ -9575,6 +9621,7 @@ struct Sema {
         if (constPath(x.a, l)) return readWhy(l);
         return whyNotL(x.a, fuel - 1);
       }
+      case TK::UCharValue: return whyNot(x.a, fuel - 1);   // S72: the read or call it marks
       case TK::IntConv: case TK::BitNot: case TK::LogNot: case TK::FloatConv: case TK::PtrToBool:
         return first(x.a, NONE, NotConst::Unknown);
       case TK::Neg: case TK::FNeg: case TK::EnumConv: return first(x.a, NONE, NotConst::Undefined);
@@ -10021,7 +10068,8 @@ struct Sema {
       return true;
     }
     u32 v;
-    if (!convertDirect(to, r, v)) {
+    // S72: the cast's own value is carried by the use it is the operand of (carry), not here
+    if (!convertDirect(to, r, v, false)) {
       // [expr.cast]/4: in C-style or functional notation, a conversion no static_cast performs may be a
       // reinterpret_cast
       if (cstyle && !isNotYet(diag.msg) && reinterpretable(to, r)) {
@@ -11819,7 +11867,8 @@ struct Sema {
       }
       return true;
     }
-    out.push(typed(bin(TK::Assign, dst, typed(un(TK::Load, sx), t)), t));
+    // S72: assigned the value ([basic.indet]/2)
+    out.push(typed(bin(TK::Assign, dst, carryIf(t, typed(un(TK::Load, sx), t))), t));
     return true;
   }
   // The definition of a copy or move assignment operator that is not trivial, implicitly
@@ -11931,7 +11980,8 @@ struct Sema {
       }
       return true;
     }
-    out.push(at(path, typed(un(TK::Load, x), t)));
+    // S72: an unsigned char member is initialized by the value ([basic.indet]/2)
+    out.push(at(path, carryIf(t, typed(un(TK::Load, x), t))));
     return true;
   }
 
@@ -16840,7 +16890,7 @@ struct Sema {
     switch (x.kind) {
       case TK::Var: return x.obj == Obj::ofVar(id) && !(mode == 2 || (mode == 1 && usableConst(id)));
       case TK::Load: return odrUses(x.a, id, 1, fuel - 1);
-      case TK::Member: return odrUses(x.a, id, mode, fuel - 1);
+      case TK::UCharValue: case TK::Member: return odrUses(x.a, id, mode, fuel - 1);
       case TK::Deref:
         if (prog.exprs[x.a].kind == TK::Index && prog.exprs[prog.exprs[x.a].a].kind == TK::Decay)
           return odrUses(prog.exprs[prog.exprs[x.a].a].a, id, mode, fuel - 1) || odrUses(prog.exprs[x.a].b, id, 0, fuel - 1);

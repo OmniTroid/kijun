@@ -162,7 +162,7 @@ theorem dynCast_same (env : Env) (r : R) (tc fc : Bool) (d : Lookup.ClassId)
 theorem dynCast_copyInit (env : Env) (r : R) (tc : Bool) (t : Ty) :
     convertTo env (.ptr tc t) r = convertStd env (.ptr tc t) r := by
   unfold convertTo
-  split <;> simp_all
+  split <;> simp_all [carryIf, ucharLike]
 
 end Cxx.Elab
 

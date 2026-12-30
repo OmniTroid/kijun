@@ -4285,7 +4285,8 @@ def evalL (fuel : Nat) (c : Ctx) (e : TExpr) : M Loc :=
     | .assign ty l r => do
       -- [expr.assign]/1: the right operand is sequenced before the left operand
       let v ← match ty, r with
-        | .basic .uchar, .load (.basic .uchar) x => do readUChar (← evalL fuel c x)
+        | .basic .uchar, .load (.basic .uchar) x | .basic .uchar, .ucharValue (.load (.basic .uchar) x) => do
+          readUChar (← evalL fuel c x)
         | _, _ => evalR fuel c r
       let loc ← evalL fuel c l
       writeAt loc ty v
@@ -4420,6 +4421,7 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
     | .load ty l => do
       let loc ← evalL fuel c l
       readAt loc ty
+    | .ucharValue e => evalR fuel c e
     | .decay l => do
       let loc ← evalL fuel c l
       let a ← getAlloc loc.alloc

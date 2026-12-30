@@ -844,7 +844,10 @@ enum class TK : u8 {
   // `value2`, two bits each from bit 0 (AllocParam), `argsN` of them; its FunId `fn` (NONE: an implicit declaration of
   // [basic.stc.dynamic.general]/2); the arguments in `args` (`argsFrom`, `argsN`), in the order `seq`. A prvalue of type
   // void* for an allocation function, void for a deallocation function.
-  AllocCall
+  AllocCall,
+  // S72 (TExpr.ucharValue): the Load or call `a`, of an unsigned ordinary character type, evaluated where an indeterminate or
+  // erroneous value it produces is no undefined or erroneous behavior ([basic.indet]/2; semantic analysis's `carry`).
+  UCharValue
 };
 // S67: the kinds of parameters of the replaceable global allocation and deallocation functions (TExpr.allocCall's parameter-type-list).
 enum class AllocParam : u8 { Size, Ptr, Align, Nothrow };

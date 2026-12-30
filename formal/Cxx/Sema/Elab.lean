@@ -130,6 +130,14 @@ inductive TExpr where
   | var : Obj → Bool → TExpr
   /-- Lvalue-to-rvalue conversion, [conv.lval]. -/
   | load : Ty → TExpr → TExpr
+  /-- S72, [basic.indet]/2: the lvalue-to-rvalue conversion (`load`) or the call it marks, of an unsigned ordinary character
+  type (`ucharLike`), is evaluated where an indeterminate or erroneous value it produces is no undefined or erroneous
+  behavior: the initialization expression of an object of that type, the right operand of a simple assignment to an lvalue
+  of that type, a discarded-value expression, through the second and third operands of a conditional and the right operand
+  of a comma that are themselves so evaluated, and through a cast to that type of an operand of that type (an identity
+  conversion, no node of its own); semantic analysis writes it top-down from those uses (`carry`). Elsewhere the value is
+  read as before. `std::byte` is outside the subset. -/
+  | ucharValue : TExpr → TExpr
   /-- Array-to-pointer conversion, [conv.array]. -/
   | decay : TExpr → TExpr
   /-- Integral conversion or promotion to the given type, [conv.integral], [conv.prom], [conv.bool]. -/
@@ -1052,7 +1060,7 @@ structure Program where
 
 /-- The operands of a typed expression. -/
 def _root_.Cxx.TExpr.kids : TExpr → List TExpr
-  | .load _ a | .decay a | .intConv _ a | .ptrToBool a | .floatConv _ _ a | .fneg _ a | .neg _ a
+  | .load _ a | .ucharValue a | .decay a | .intConv _ a | .ptrToBool a | .floatConv _ _ a | .fneg _ a | .neg _ a
   | .bitNot _ a | .logNot a | .deref a | .refGlv a | .addr a | .enumConv _ _ a | .temp _ a | .constObj a | .extend _ _ _ a
   | .member _ _ a | .fromVoid _ a | .inThis _ a | .activate _ a | .base _ _ a | .upcast _ _ a | .downcast _ _ a | .downcastRef _ _ a | .asBase a
   | .target a | .memPtrConv _ _ a | .memPtrCast _ _ a | .dynCast _ _ a | .dynCastRef _ _ a | .throwE _ a
@@ -2182,13 +2190,42 @@ const object if the prvalue's type is const-qualified (`c`: a class prvalue of t
 one a reference to const binds, [dcl.init.ref]/5; `TExpr.constObj`). -/
 def tempOf (c : Bool) (t : Ty) (e : TExpr) : TExpr := if c then .constObj (.temp t e) else .temp t e
 
+/-- S72: whether `t` is an unsigned ordinary character type ([basic.indet]/2; [basic.fundamental]/7 defines the ordinary
+character types, not which are unsigned): `unsigned char`, and `char` where its underlying type is `unsigned char`
+(`Target.charSigned` false; MODEL.md 9.1 [I], docs/UNCLEAR.md). `std::byte`, which /2 names beside them, is outside the
+subset. -/
+def ucharLike (tg : Target) : Ty → Bool
+  | .basic .uchar => true
+  | .basic .char => !tg.charSigned
+  | _ => false
+
+/-- S72, [basic.indet]/2: the expression `e`, of an unsigned ordinary character type, evaluated where an indeterminate or
+erroneous value it produces is no undefined or erroneous behavior (the initialization expression of an object of that type,
+the right operand of a simple assignment to an lvalue of that type, a discarded-value expression): its lvalue-to-rvalue
+conversions and calls marked (`TExpr.ucharValue`), through the second and third operands of a prvalue conditional of the type
+and the right operand of a prvalue comma, which /2 lets carry the value ("the result of the operation is an indeterminate
+value or that erroneous value"); a cast to the type of an operand of the type is an identity conversion with no node, so
+reached too. An operand converted from another type (`intConv`) is not: its value is not of such a type. -/
+def carry : TExpr → TExpr
+  | .load t x => .ucharValue (.load t x)
+  | .ucharValue x => .ucharValue x
+  | e@(.call ..) | e@(.mcall ..) => .ucharValue e
+  | .cond false c a b => .cond false c (carry a) (carry b)
+  | .comma a b => .comma a (carry b)
+  | e => e
+
+/-- `carry` where the type is an unsigned ordinary character type. -/
+def carryIf (tg : Target) (ty : Ty) (e : TExpr) : TExpr := if ucharLike tg ty then carry e else e
+
 /-- A discarded-value expression ([expr.context]/2): the lvalue-to-rvalue conversion is not applied
 (the subset has no volatile glvalues), and a prvalue of class type is materialized: the temporary
 materialization conversion creates the object it initializes, destroyed at the end of the
-full-expression ([class.temporary]/2, /4). -/
-def discard (r : R) : TExpr :=
+full-expression ([class.temporary]/2, /4). S72: a prvalue of an unsigned ordinary character type carries an
+indeterminate or erroneous value ([basic.indet]/2's last case of its first bullet, `carry`). -/
+def discard (tg : Target) (r : R) : TExpr :=
   match r.ty, r.cat with
   | .classT _, .prvalue => tempOf r.const r.ty r.e
+  | t, .prvalue => carryIf tg t r.e
   | _, _ => r.e
 
 /-- To a prvalue: lvalue-to-rvalue and array-to-pointer conversions ([conv.lval], [conv.array]).
@@ -4006,13 +4043,16 @@ def Env.paramValue (env : Env) (pt : Ty) (v : TExpr) : Except Err TExpr :=
 def argStd (env : Env) (pt : Ty) (r : R) : Except Err TExpr :=
   match pt with
   | .ref c t => do pure (← bindRefWith (convertStd env) env c t r .argument).1
-  | _ => do env.paramValue pt (← convertStd env pt r)
+  -- S72: the parameter is an object of the type initialized by the argument ([expr.call]/7, [basic.indet]/2)
+  | _ => do env.paramValue pt (carryIf env.target pt (← convertStd env pt r))
 
 /-- Implicit conversion of an expression to a type, as in copy-initialization
 ([dcl.init.general]/16, [conv]): for a class from another type, by a converting constructor
 ([dcl.init.general]/16.6.3, [over.match.copy]), whose argument converts by standard conversions
-only ([over.best.ics.general]/4). -/
-def convertTo (env : Env) (to : Ty) (r : R) : Except Err TExpr :=
+only ([over.best.ics.general]/4). S72: unless `carried` is false (a cast, whose position decides), the conversion
+initializes an object of the type, assigns to one or returns ([stmt.return]/2; MODEL.md 9.1 [I]), so a value of an unsigned
+ordinary character type converted to that type carries an indeterminate or erroneous value ([basic.indet]/2, `carry`). -/
+def convertTo (env : Env) (to : Ty) (r : R) (carried : Bool := true) : Except Err TExpr :=
   let viaCtor (a : ClassId) : Except Err TExpr :=
     match env.cls? a with
     | none => err env "the class is incomplete here"
@@ -4026,7 +4066,9 @@ def convertTo (env : Env) (to : Ty) (r : R) : Except Err TExpr :=
   match to, (rvalue r).ty with
   | .classT a, .classT b => if a == b || (env.baseSteps (.classT b) to).isSome then convertStd env to r else viaCtor a
   | .classT a, _ => viaCtor a
-  | _, _ => convertStd env to r
+  | _, _ => do
+    let v ← convertStd env to r
+    pure (if carried then carryIf env.target to v else v)
 
 def bindRef (env : Env) (c : Bool) (t : Ty) (r : R) (use : RefUse) : Except Err (TExpr × Option TExpr) :=
   bindRefWith (convertTo env) env c t r use
@@ -4068,7 +4110,7 @@ def argConv (env : Env) (pt : Ty) (r : R) : Except Err TExpr :=
 
 /-- Direct-initialization from one expression ([dcl.init.general]/16): for a class, the
 constructors, explicit ones included ([over.match.ctor]/1). -/
-def convertDirect (env : Env) (to : Ty) (r : R) : Except Err TExpr :=
+def convertDirect (env : Env) (to : Ty) (r : R) (carried : Bool := true) : Except Err TExpr :=
   match to, (rvalue r).ty with
   | .basic .bool, .basic .nullptrT => toBool env r
   | .classT a, s =>
@@ -4082,7 +4124,7 @@ def convertDirect (env : Env) (to : Ty) (r : R) : Except Err TExpr :=
       match ← ctorInits env ci c vs [] with
       | [([], e)] => pure e
       | _ => err env "internal: a constructor"
-  | _, _ => convertTo env to r
+  | _, _ => convertTo env to r carried
 
 
 
@@ -4440,7 +4482,8 @@ def staticCast (env : Env) (kind : CastKind) (c : Bool) (to : Ty) (r : R) : Exce
   -- plus the conversion from void* ([expr.static.cast]/12)
   let pr := rvalue r
   let byDirect : Except Err R :=
-    match convertDirect env to r with
+    -- S72: the cast's own value is carried by the use it is the operand of (`carry`), not here
+    match convertDirect env to r false with
     -- [expr.static.cast]/4, [expr.type]/2: a prvalue of type `const T` for a class `T`
     | .ok v => pure { e := v, ty := to, cat := .prvalue, const := prvalueConst c to }
     | .error e =>
@@ -4451,7 +4494,7 @@ def staticCast (env : Env) (kind : CastKind) (c : Bool) (to : Ty) (r : R) : Exce
       else .error e
   match to, pr.ty with
   -- [expr.static.cast]/4: the operand is a discarded-value expression
-  | .basic .void, _ => pure { e := .comma (discard r) (.intLit .int 0), ty := .basic .void, cat := .prvalue }
+  | .basic .void, _ => pure { e := .comma (discard env.target r) (.intLit .int 0), ty := .basic .void, cat := .prvalue }
   | .ptr tc tt, .ptr fc (.basic .void) =>
     if tc || !fc then pure { e := if tt == .basic .void then pr.e else .fromVoid tt pr.e, ty := to, cat := .prvalue }
     else err env "a cast cannot remove const here"
@@ -5002,6 +5045,7 @@ def constEval (t : Target) (L : Layouts) (consts : Consts) : TExpr → Option In
     match ← constRead t L consts (← constPath t L consts lv) with
     | .int v => some v
     | _ => none
+  | .ucharValue a => constEval t L consts a
   | .intConv to a => (constEval t L consts a).map (convertInt t to)
   | .neg ty a => do
     let v ← constEval t L consts a
@@ -5522,6 +5566,8 @@ def whyNot (t : Target) (L : Layouts) (consts : Consts) (notUsable : VarId → B
       match constPathVar t L consts lv with
       | some (id, _) => if notUsable id then unusable id else rest
       | none => rest
+    -- S72: the read or call it marks
+    | .ucharValue a => whyNot t L consts notUsable callWhy fuel a
     | .intConv _ a | .bitNot _ a | .logNot a | .floatConv _ _ a | .ptrToBool a => first [a] .unknown
     | .neg _ a | .fneg _ a | .enumConv _ _ a => first [a] .undefined
     | .arith _ _ a b _ | .shift _ _ a b | .farith _ _ a b _ => first [a, b] .undefined
@@ -6231,7 +6277,7 @@ def memberAccess (env : Env) (obj : R) (cls desig : ClassId) (n : String) : Exce
   -- [class.static.general]/1: a static member named by member access; the object expression is
   -- evaluated, its value discarded
   match ← staticMember env mf desig n with
-  | some sr => pure { sr with e := .comma (discard obj) sr.e }
+  | some sr => pure { sr with e := .comma (discard env.target obj) sr.e }
   | none =>
   -- [expr.ref]/2: the object expression is a glvalue; a prvalue is materialized, also in an
   -- unevaluated operand ([class.temporary]/1)
@@ -6651,7 +6697,7 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
       let ra ← elabExpr fuel env a
       let rb ← elabExpr fuel env b
       -- [expr.comma]/1: the left expression is a discarded-value expression
-      pure { rb with e := .comma (discard ra) rb.e, zeroLit := false }
+      pure { rb with e := .comma (discard env.target ra) rb.e, zeroLit := false }
     | .unary "&" (.memberName id m false) => do
       -- [expr.unary.op]/3: `&C::m` is a pointer to member of the class of which m is a member, of
       -- the member's type; it asks for no complete class, so it is formed also in the definition of
@@ -7473,7 +7519,7 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
             let vs ← (args.zip m.params).mapM fun (a, pt) => elabArg fuel env pt a
             let r := result (.call m.fn vs .unset)
             pure (match obj, pre with
-              | some (o, _), true => { r with e := .comma (discard o) r.e }
+              | some (o, _), true => { r with e := .comma (discard env.target o) r.e }
               | _, _ => r)
           else match obj with
             -- [over.call.func]/3: a non-static member function selected for a contrived object
@@ -10463,7 +10509,8 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
             -- [except.ctor]/3: each element, once copied, is known to be initialized
             pure ((← copyElem cenv fuel et (.deref (.index et false (.decay x) (.intLit .long (Int.ofNat i)))) (path ++ [i])) ++
               env.doneAt (path ++ [i]) et)
-        | t => pure [(path, .load t x)]
+        -- S72: an unsigned char member is initialized by the value ([basic.indet]/2)
+        | t => pure [(path, carryIf env.target t (.load t x))]
     -- in the context of the class, which copies its base class subobject; a base class subobject as
     -- one, without its virtual base class subobjects
     let parts ← ms.zipIdx.mapM fun (m, k) =>
@@ -10516,7 +10563,8 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
         | .array _ et n => (List.range n).flatMapM fun i =>
             let atI (x : TExpr) := TExpr.deref (.index et false (.decay x) (.intLit .long (Int.ofNat i)))
             elemAssign aenv fuel et (atI dst) (atI sx) dc sc
-        | t => pure [.assign t dst (.load t sx)]
+        -- S72: assigned the value ([basic.indet]/2)
+        | t => pure [.assign t dst (carryIf env.target t (.load t sx))]
     -- policy ([class.copy.assign]/12, unspecified; `VBaseAssign`): with `once`, a class with a virtual
     -- base class assigns its virtual base class subobjects once, first, for the object assigned only,
     -- and its direct non-virtual base class subobjects as base class subobjects, which do not
@@ -11069,7 +11117,7 @@ def elabStmt (fuel : Nat) (env : Env) : Stmt → Except Err (Env × TStmt)
     | .expr line (some e) => do
       let env := { env with line := line }
       let r ← elabExpr 100000 env e
-      pure (env, .expr line (discard r))
+      pure (env, .expr line (discard env.target r))
     | .decl line ds => do
       let (env, ss) ← elabVars { env with line := line } line ds []
       -- [stmt.dcl]/2: a jump does not pass a declaration whose initialization is not vacuous (`TStmt.nonVacuous`)
@@ -11161,7 +11209,7 @@ def elabStmt (fuel : Nat) (env : Env) : Stmt → Except Err (Env × TStmt)
       let tit ← match it with
         | some e => do
           let r ← elabExpr 100000 inner e
-          pure (some (discard r))
+          pure (some (discard env.target r))
         | none => pure none
       -- the substatement's scope, whose declarations must not conflict with the init-statement's
       -- ([basic.scope.block]/2); a substatement that is a block has only that scope (/1, note)
@@ -11820,6 +11868,7 @@ def _root_.Cxx.TExpr.odrUses (usable : VarId → Bool) : Nat → Nat → TExpr �
     | .var (.var id) _ => if mode == 2 || (mode == 1 && usable id) then [] else [id]
     | .var (.temp _) _ => []
     | .load _ x => go 1 x
+    | .ucharValue a => go mode a
     | .member _ _ a => go mode a
     | .deref (.index _ _ (.decay a) i) => go mode a ++ go 0 i
     | .cond true c a b => go 0 c ++ go mode a ++ go mode b
@@ -11901,6 +11950,7 @@ def _root_.Cxx.TExpr.numberExt (own : Bool) : Nat → Nat → TExpr → Nat × T
       if own then let (n', a) := go (n + 1) a; (n', .extend ⟨n⟩ g t a)
       else one (.extend tmp g t) a
     | .load t a => one (.load t) a
+    | .ucharValue a => one .ucharValue a
     | .decay a => one .decay a
     | .dtorCall c f a v => one (fun a => .dtorCall c f a v) a
     | .pseudoDtor t g a => one (.pseudoDtor t g) a

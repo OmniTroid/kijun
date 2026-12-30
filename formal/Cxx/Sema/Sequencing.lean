@@ -44,6 +44,7 @@ def expr (o : Seq) : Nat → TExpr → TExpr
     | .intLit .. | .floatLit .. | .strLit .. | .nullPtr | .memPtr _ | .var .. | .old | .rhs | .thisPtr | .zero _
     | .setDynamic .. | .setState .. | .done .. | .endActive | .uninit _ => e
     | .load t a => .load t (go a)
+    | .ucharValue a => .ucharValue (go a)
     | .decay a => .decay (go a)
     | .intConv b a => .intConv b (go a)
     | .ptrToBool a => .ptrToBool (go a)

@@ -4959,7 +4959,8 @@ struct Machine {
         // [expr.assign]/1: the right operand is sequenced before the left operand
         Val v;
         TypeId ty = static_cast<TypeId>(x.value);
-        const TExpr& rb = prog.exprs[x.b];
+        const TExpr& rb0 = prog.exprs[x.b];
+        const TExpr& rb = rb0.kind == TK::UCharValue ? prog.exprs[rb0.a] : rb0;
         if (types.isBasic(ty, Basic::UChar) && rb.kind == TK::Load && types.isBasic(static_cast<TypeId>(rb.value), Basic::UChar)) {
           Loc sl;
           if (!evalL(rb.a, old, rhs, sl) || !readUChar(sl, v)) return false;
@@ -5073,6 +5074,7 @@ struct Machine {
         Loc l;
         return evalL(x.a, old, rhs, l) && readAt(l, static_cast<TypeId>(x.value), out);
       }
+      case TK::UCharValue: return evalR(x.a, old, rhs, out);
       case TK::Build: return noResult();
       case TK::Zero: {
         TypeId ty = static_cast<TypeId>(x.value);

@@ -75,8 +75,9 @@ theorem whyNot_allocCall (t : Target) (L : Layouts) (consts : Consts) (nu : Look
     whyNot t L consts nu cw (fuel + 1) (.allocCall nw ar ps f args s) = .call := by
   simp only [whyNot]
   split
-  case h_60 => cases nw <;> cases ar <;> simp_all <;> (rename_i hx; exact hx _ _ _ _ rfl rfl rfl rfl)
-  all_goals (simp_all; done)
+  all_goals first
+    | (simp_all; done)
+    | (cases nw <;> cases ar <;> simp_all <;> (rename_i hx; exact hx _ _ _ _ rfl rfl rfl rfl))
 
 /-- S70: the non-allocating forms are constexpr ([new.syn]): the invocation's rule (`Env.callWhy`). -/
 theorem whyNot_nonAlloc (t : Target) (L : Layouts) (consts : Consts) (nu : Lookup.VarId → Bool)
