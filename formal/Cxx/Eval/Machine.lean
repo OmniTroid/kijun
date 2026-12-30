@@ -90,6 +90,24 @@ structure Alloc where
   only an array new-expression creates, [dcl.array]/1, [expr.new]/8; MODEL.md 9.1), which an array delete expression
   deletes and a single-object delete expression does not ([expr.delete]/2). -/
   arrayNew : Bool := false
+  /-- S65: the storage an allocation function with an alignment parameter returned (`operator new(std::size_t,
+  std::align_val_t)`, `operator new[](std::size_t, std::align_val_t)` and their nothrow forms, [new.delete.single]/1, /5), with
+  the alignment value passed: a deallocation function without an alignment parameter, which every delete-expression of the
+  subset selects ([expr.delete]/9: no type of the subset has new-extended alignment), is undefined for it ([new.delete.single]/11,
+  [new.delete.array]/10, [structure.specifications]/3.4). -/
+  align : Option Nat := none
+
+/-- S65: whether a delete-expression of the subset may release the storage of the allocation: its deallocation function has no
+alignment parameter ([expr.delete]/9), so the storage was returned by an allocation function without one
+([new.delete.single]/11, [new.delete.array]/10). -/
+def Alloc.deletable (a : Alloc) : Bool := a.align.isNone
+
+/-- S65: whether an alignment argument passed to one of <new>'s allocation functions is a valid alignment value
+([new.delete.general]/1, [basic.align]/4: "Every alignment value shall be a non-negative integral power of two"; the valid
+alignments the fundamental types' and an implementation-defined set: the policy's every power of two that std::size_t
+represents, DESIGN.md component 1). -/
+def validAlignment (x : Int) : Bool :=
+  x > 0 && x < 2 ^ 64 && (x.toNat &&& (x.toNat - 1)) == 0
 
 /-- An exception in flight ([except.throw]): where the search for a handler ended, at the throw
 (`raise`), and how far the stack is unwound on the way there ([except.ctor]). `guard` is the guard that
@@ -1043,12 +1061,14 @@ def readAt (l : Loc) (ty : Ty) : M Val := do
     match a.ty, l.path with
     | .ref _ t, [] => return .ptr (.whole (← unspecObj o t) [] false)
     | _, _ => pure ()
-  -- [expr.const.core]/2: except a glvalue of type std::nullptr_t (S52)
-  if ty != .basic .nullptrT then checkConstRead l (match a.ty, l.path with | .ref .., [] => true | _, _ => false)
+  -- [expr.const.core]/2: except a glvalue of type std::nullptr_t (S52); S65: and a copy of an object of class type without
+  -- scalars, which reads none (`Consts.copyOf`)
+  let L := (← get).layouts
+  if ty != .basic .nullptrT && !((match ty with | .classT _ => true | _ => false) && L.cellCount ty == 0) then
+    checkConstRead l (match a.ty, l.path with | .ref .., [] => true | _, _ => false)
   checkAccess a l ty
   checkActive l
   checkEnded a l
-  let L := (← get).layouts
   let i := L.cellIndex a.ty l.path
   match ty with
   | .basic .nullptrT => pure (.ptr .null)     -- the result is a null pointer constant
@@ -2717,17 +2737,31 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
       -- /11: a pointer to the object created
       pure (.ptr (← addrOf loc))
     -- S63: a non-placement new-expression whose allocation function is operator new(std::size_t) ([expr.new]/20)
-    | .newObj ty cq zero inits _ _ => do
+    | .newObj ty cq zero inits _ _ alE ntE o => do
+      -- S65: the arguments of a replaceable form with a new-placement, in the order recorded ([expr.call]/8): the alignment
+      -- value, valid or undefined ([new.delete.general]/1), and the argument of `const std::nothrow_t&`
+      let parts := alE.toList.map (true, ·) ++ ntE.toList.map (false, ·)
+      let vals : List (Bool × Val) ← (← if parts.length ≥ 2 then inOrder o parts else pure parts).mapM fun (isAl, x) => do
+        pure (isAl, ← evalR fuel c x)
+      let alignV ← match vals.find? (·.1) with
+        | some (_, .int x) =>
+          if !validAlignment x then
+            ub "[new.delete.general]/1" "an alignment argument of an allocation function that is not a valid alignment value ([basic.align]/4: a non-negative integral power of two)"
+          pure (some x.toNat)
+        | some _ => stop (.internal "the alignment argument of an allocation function")
+        | none => pure none
       -- /25: the invocation of the allocation function before the new-initializer's evaluations. [new.delete.single]/1 to
       -- /3, performed by the machine (DESIGN.md components 1 and 7: never replaced in the subset, never omitted or combined,
-      -- /14, /16, never failing, so std::bad_alloc is never thrown): storage of a new allocation, disjoint from every other
-      -- object's ([basic.stc.dynamic.allocation]/2), never reused; its bytes indeterminate ([basic.indet]/1: storage for an
-      -- object with dynamic storage duration obtained), until the initialization writes them (`Alloc.indet`)
+      -- /14, /16, never failing, so std::bad_alloc is never thrown, and a nothrow form, S65, never returns null, so /22's
+      -- null result is never reached here): storage of a new allocation, disjoint from every other object's
+      -- ([basic.stc.dynamic.allocation]/2), never reused; its bytes indeterminate ([basic.indet]/1: storage for an object
+      -- with dynamic storage duration obtained), until the initialization writes them (`Alloc.indet`)
       let L := (← get).layouts
       let n := L.cellCount ty
       let a ← allocRaw ty (noCells L ty)
       let al ← getAlloc a
-      modify fun s => { s with allocs := s.allocs.set! a { al with dynamic := true, indet := if zero then [] else List.range n } }
+      modify fun s => { s with allocs := s.allocs.set! a { al with dynamic := true, indet := if zero then [] else List.range n,
+                                                                      align := alignV } }
       let loc : Loc := { alloc := a, path := [] }
       let before ← get
       -- /24: the initialization, its subobjects known to be initialized destroyed if it ends by an exception
@@ -2744,8 +2778,13 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
       | .ok _ => pure ()
       | .error x => do
         -- /27: the deallocation function /29 selects called ([expr.delete]/9: operator delete(void*, std::size_t)), which
-        -- deallocates the storage ([basic.stc.dynamic.deallocation]/5), then the exception goes on
-        if unwinds c.depth x then kill [a]
+        -- deallocates the storage ([basic.stc.dynamic.deallocation]/5), then the exception goes on; S65: a nothrow form's
+        -- matching placement deallocation function /30 ([new.delete.single]/19) likewise; for `operator new(std::size_t,
+        -- std::align_val_t)` [expr.delete]/9's has no alignment parameter, so its precondition fails (MODEL.md 14's [I])
+        if unwinds c.depth x then
+          if alE.isSome && ntE.isNone then
+            ub "[new.delete.single]/11, [structure.specifications]/3.4" "the deallocation function of the new-expression's exception path, which has no alignment parameter ([expr.new]/29, [expr.delete]/9), called for storage an allocation function with an alignment parameter returned"
+          kill [a]
         throw x
       -- the cells the initialization did not write keep their indeterminate values
       modify fun s => { s with reads := before.reads,
@@ -2756,21 +2795,35 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
       pure (.ptr (← addrOf loc))
     -- S64: an array new-expression that is not an array placement new-expression, whose allocation function is operator
     -- new[](std::size_t) ([expr.new]/11, /20)
-    | .newArray et cq _ bnd m k zero inits rz rest _ _ => do
+    | .newArray et cq _ bnd m k zero inits rz rest _ _ alE ntE o fb => do
       let L := (← get).layouts
+      -- S65: the bound and the arguments of a replaceable form with a new-placement, evaluated in the order recorded
+      -- ([expr.call]/8): the size argument's bound (0), the alignment value (1), the argument of `const std::nothrow_t&` (2)
+      let parts := bnd.toList.map (0, ·) ++ alE.toList.map (1, ·) ++ ntE.toList.map (2, ·)
+      let vals : List (Nat × Val) ← (← if parts.length ≥ 2 then inOrder o parts else pure parts).mapM fun (j, x) => do
+        pure (j, ← evalR fuel c x)
       -- /8: the bound's value, the allocation function's argument, evaluated before its invocation ([expr.call]/8); invalid
       -- when less than zero before its conversion to std::size_t, when the size of the allocated object would exceed the
       -- implementation-defined maximum ([implimits]; `maxObjectSize`) or when the new-initializer provides initializers
       -- for more elements: no allocation function is called, and the new-expression throws an exception of a type that
       -- would match a handler of type std::bad_array_new_length (`Program.badArrayNewLength`; the allocation function
       -- not non-throwing)
-      let n ← match bnd with
-        | none => pure m
-        | some b => do
-          let x ← match ← evalR fuel c b with
-            | .int x => pure x
-            | _ => stop (.internal "the bound of an array new-expression")
+      let n? ← match bnd with
+        | none => pure (some m)
+        | some _ => do
+          let x ← match vals.find? (·.1 == 0), fb with
+            | some (_, .int x), none => pure x
+            -- S65: a floating-point value judged before its conversion to std::size_t (`FloatArith.boundValue`); a NaN's
+            -- conversion is undefined ([conv.fpint]/1)
+            | some (_, .int v), some b => match FloatArith.boundValue (b.format c.target) v.toNat with
+              | some x => pure x
+              | none => ub "[conv.fpint]/1" "the conversion of an array new-expression's bound of a floating-point type whose value is a NaN to std::size_t"
+            | _, _ => stop (.internal "the bound of an array new-expression")
           if !newArrayValid x (L.sizeAlign (← get).target et).1 k then
+            -- S65: "if the allocation function that would have been called has a non-throwing exception specification, the
+            -- value of the new-expression is the null pointer value of the required result type" (/8.2.1): a nothrow form's,
+            -- also in the constant mode (no exception: a value, MODEL.md 9.2)
+            if ntE.isSome then return .ptr .null
             -- in the constant mode, [expr.const.core]/2: where no definition of std::bad_array_new_length is reachable, "a
             -- ... new-expression that would throw an exception where no definition of the exception type is reachable";
             -- otherwise "a construction of an exception object, unless [it is] destroyed within the evaluation", which a
@@ -2786,7 +2839,16 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
               let _ ← evalR fuel c t
               stop (.internal "a throw-expression that completed")
             | none => stop (.notYet "the std::bad_array_new_length an array new-expression throws for an invalid bound without the implementation's <new> is not in the reference yet")
-          pure x.toNat
+          pure (some x.toNat)
+      let n := n?.getD m
+      -- S65: the alignment value, at the call of the allocation function: valid, or undefined ([new.delete.general]/1)
+      let alignV ← match vals.find? (·.1 == 1) with
+        | some (_, .int x) =>
+          if !validAlignment x then
+            ub "[new.delete.general]/1" "an alignment argument of an allocation function that is not a valid alignment value ([basic.align]/4: a non-negative integral power of two)"
+          pure (some x.toNat)
+        | some _ => stop (.internal "the alignment argument of an allocation function")
+        | none => pure none
       let per := L.cellCount et
       if n * per > newArrayCellLimit then
         stop (.limit s!"an array new-expression's array object of {n} elements, {n * per} scalars, exceeds the machine's capacity of {newArrayCellLimit} (DESIGN.md component 1)")
@@ -2796,7 +2858,8 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
       let ty := Ty.array cq et n
       let a ← allocRaw ty (noCells L ty)
       let al ← getAlloc a
-      modify fun s => { s with allocs := s.allocs.set! a { al with dynamic := true, arrayNew := true, indet := List.range (n * per) } }
+      modify fun s => { s with allocs := s.allocs.set! a { al with dynamic := true, arrayNew := true, indet := List.range (n * per),
+                                                                      align := alignV } }
       let loc : Loc := { alloc := a, path := [] }
       let before ← get
       -- the cells of the elements from `i` to `j`, zero-initialized ([dcl.init.general]/5)
@@ -2826,8 +2889,13 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
       match r with
       | .ok _ => pure ()
       | .error x => do
-        -- /27: the deallocation function /29 selects called, which deallocates the storage, then the exception goes on
-        if unwinds c.depth x then kill [a]
+        -- /27: the deallocation function /29 selects called, which deallocates the storage, then the exception goes on; S65:
+        -- a nothrow form's matching placement one ([new.delete.array]/17), and for `operator new[](std::size_t,
+        -- std::align_val_t)` [expr.delete]/9's, without an alignment parameter, whose precondition fails (MODEL.md 14's [I])
+        if unwinds c.depth x then
+          if alE.isSome && ntE.isNone then
+            ub "[new.delete.array]/10, [structure.specifications]/3.4" "the deallocation function of the new-expression's exception path, which has no alignment parameter ([expr.new]/29, [expr.delete]/9), called for storage an allocation function with an alignment parameter returned"
+          kill [a]
         throw x
       modify fun s => { s with reads := before.reads,
                                writes := (List.range (n * per)).map (fun j => (a, location L ty j)) ++ before.writes }
@@ -2879,6 +2947,11 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
           ub "[expr.delete]/3" "an array delete expression whose static type of the elements is not similar to their dynamic type"
         mismatch
       | _, _ => mismatch
+      -- S65: [new.delete.array]/10's precondition: the deallocation function [expr.delete]/9 selects has no alignment parameter,
+      -- so the storage was returned by an allocation function without one; its size parameter, if any, is passed the size the
+      -- allocation function was (/10's other sentence: the array without allocation overhead, DESIGN.md component 1)
+      if !al.deletable then
+        ub "[new.delete.array]/10, [structure.specifications]/3.4" "an array delete expression whose deallocation function has no alignment parameter ([expr.delete]/9: the type has no new-extended alignment), for storage an allocation function with an alignment parameter returned"
       -- /6, /7: operator delete[] called with the value operator new[] returned ([expr.delete]/10), [new.delete.array]/11, /13:
       -- the storage's duration ends ([basic.stc.dynamic.deallocation]/5), and with it the lifetimes of the elements
       kill [a]
@@ -2952,6 +3025,11 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
         match L.typeAt al.ty tl.path with
         | .classT k => destroyObj fuel c tl (.classT k) (latticeRoot L al.ty tl.path == tl.path)
         | _ => stop (.internal "the final overrider of a destructor for an object that is not of a class type")
+      -- S65: [new.delete.single]/11's precondition: the deallocation function [expr.delete]/9 selects has no alignment
+      -- parameter, so the storage was returned by an allocation function without one; its size parameter is passed the size
+      -- of the deleted object, the object the allocation function's size was requested for (/3: the most derived one)
+      if !al.deletable then
+        ub "[new.delete.single]/11, [structure.specifications]/3.4" "a delete-expression whose deallocation function has no alignment parameter ([expr.delete]/9: the type has no new-extended alignment), for storage an allocation function with an alignment parameter returned"
       -- /6: the deallocation function called with the value the allocation function returned ([expr.delete]/10: the address
       -- of the deleted object), [new.delete.single]/15: "reclaims the storage allocated by the earlier call to operator new":
       -- the storage's duration ends ([basic.stc.dynamic.deallocation]/5), and with it the lifetime of the object

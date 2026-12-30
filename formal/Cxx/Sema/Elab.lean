@@ -422,8 +422,17 @@ inductive TExpr where
   (`none`: the implicit declaration of [basic.stc.dynamic.general]/2, which has no event without <new>, MODEL.md 3), and the
   deallocation function the exception path calls (/27, /29: [expr.delete]/9's selection, `operator delete(void*, std::size_t)`,
   `none` for its implicit declaration). Performed by the machine, the replaceable functions never replaced in the subset
-  (DESIGN.md components 1 and 7). A prvalue of type pointer to the allocated type (/11). -/
-  | newObj : Ty → Bool → Bool → List (List Nat × TExpr) → Option Lookup.FunId → Option Lookup.FunId → TExpr
+  (DESIGN.md components 1 and 7). A prvalue of type pointer to the allocated type (/11). S65: also a placement new-expression
+  whose allocation function is one of <new>'s other replaceable forms ([new.delete.single]/1, /5; replaceable by /4, /9, [replacement.functions]):
+  then the alignment argument, copy-initialized to the parameter of type `std::align_val_t` (`operator new(std::size_t,
+  std::align_val_t)`, and with the next, `operator new(std::size_t, std::align_val_t, const std::nothrow_t&)`), the
+  argument the parameter of type `const std::nothrow_t&` binds to (`operator new(std::size_t, const std::nothrow_t&)`: a
+  non-throwing exception specification, [expr.new]/8.2.1, /22), and the order of their initializations, indeterminately
+  sequenced ([expr.call]/8; the sequencing step's, `unset` with fewer than two); `none none .unset` for `operator
+  new(std::size_t)`, as before S65. The deallocation function is then the matching placement one /30 selects for a nothrow
+  form, and [expr.delete]/9's for `operator new(std::size_t, std::align_val_t)` (MODEL.md 14's S65 [I]). -/
+  | newObj : Ty → Bool → Bool → List (List Nat × TExpr) → Option Lookup.FunId → Option Lookup.FunId → Option TExpr →
+      Option TExpr → Seq → TExpr
   /-- S63: a single-object delete expression ([expr.delete]): the type of the object the operand points to as written (its
   static type, /3, cv-qualifiers dropped), the destructor of a class type it invokes for a non-null operand (/5: the class, its
   destructor, and for a virtual destructor the virtual call to the dynamic type's final overrider, [class.dtor]/16, /13), the
@@ -443,9 +452,14 @@ inductive TExpr where
   initialized from an empty initializer list for a braced-init-list, value-initialized for `()`, default-initialized without
   a new-initializer), the allocation function (`none`: the implicit declaration of `operator new[](std::size_t)`, MODEL.md
   3) and the deallocation function of the exception path (/27, /29: [expr.delete]/9's selection). Performed by the machine
-  (DESIGN.md components 1 and 7). A prvalue of type pointer to `T` (/11). -/
+  (DESIGN.md components 1 and 7). A prvalue of type pointer to `T` (/11). S65: with the alignment argument, the
+  `const std::nothrow_t&` argument and their order with the bound's evaluation ([expr.call]/8), as `newObj`'s, for <new>'s
+  `operator new[]` forms with them ([new.delete.array]/1, /5); `none none .unset` for `operator new[](std::size_t)`. Last, for
+  a bound of a floating-point type, that type, its value judged by `FloatArith.boundValue` (S65; `none` for an integral or
+  unscoped enumeration type). -/
   | newArray : Ty → Bool → Option TExpr → Option TExpr → Nat → Nat → Bool → List (List Nat × TExpr) → Bool →
-      List (List Nat × TExpr) → Option Lookup.FunId → Option Lookup.FunId → TExpr
+      List (List Nat × TExpr) → Option Lookup.FunId → Option Lookup.FunId → Option TExpr → Option TExpr → Seq → Option Basic →
+      TExpr
   /-- S64: an array delete expression ([expr.delete]): the type of the elements the operand points to as written (its static
   type, /3, cv-qualifiers dropped; an array type for a multidimensional array), the destructor of the class of the
   elements, or of their elements, invoked for each of them (/5; never virtual: /3 makes a dynamic type of the elements not
@@ -1036,9 +1050,9 @@ def _root_.Cxx.TExpr.kids : TExpr → List TExpr
   | .build _ inits => inits.map (·.2)
   | .inherit _ _ args _ _ full sub => args ++ full.map (·.2) ++ sub.map (·.2)
   | .placementNew _ _ p _ inits _ _ => p :: inits.map (·.2)
-  | .newObj _ _ _ inits _ _ => inits.map (·.2)
+  | .newObj _ _ _ inits _ _ al nt _ => al.toList ++ nt.toList ++ inits.map (·.2)
   | .deleteObj _ _ p _ => [p]
-  | .newArray _ _ pl b _ _ _ inits _ rest _ _ => pl.toList ++ b.toList ++ inits.map (·.2) ++ rest.map (·.2)
+  | .newArray _ _ pl b _ _ _ inits _ rest _ _ al nt _ _ => pl.toList ++ b.toList ++ al.toList ++ nt.toList ++ inits.map (·.2) ++ rest.map (·.2)
   | .deleteArray _ _ p _ => [p]
   | _ => []
 
@@ -4789,6 +4803,10 @@ writes: those a copy by a trivial copy constructor writes ([class.copy.ctor]/12,
 expressions whose values constant evaluation represents (`Consts.vals`) or a temporary created within the evaluation
 (`CRoot.temp`); none otherwise. -/
 def Consts.copyOf (consts : Consts) (L : Layouts) (loc : CLoc) : Option (List (List Nat × CVal)) := do
+  -- S65: a copy of an object without scalars (an empty class's, `std::nothrow`) reads no scalar, so it applies no
+  -- lvalue-to-rvalue conversion ([class.copy.ctor]/15: a memberwise copy of no member), whether or not the object is usable
+  -- in constant expressions ([expr.const.core]/2; before S65 such a copy of one that is not was not constant)
+  if ((consts.rootTy loc.root).map fun rt => L.cellCount (L.typeAt rt loc.path)) == some 0 then return []
   let (rt, vs) ← (match loc.root with
     | .obj o _ => consts.vals.lookup o
     | .temp ty vals => some (ty, vals.map fun (q, v) => (q, v.val))
@@ -6023,6 +6041,41 @@ def Env.dtorCallOf (env : Env) (obj : R) (q : Option Ty) (n : String) (found : O
       return ← err env s!"'~{n}' does not name the pseudo-destructor of the object expression's type ([expr.ref]/4)"
     pure (void (.pseudoDtor t (obj.cat != .prvalue) obj.e))
 
+/-- S65: the overload resolution of [expr.new]/20 among the allocation functions `cands` a search found, for the argument list
+`as` (the size requested, of type std::size_t, then the new-placement's initializer-clauses): [over.match.viable]/2, /4 (as many
+parameters as arguments: no allocation function of <new> has a default argument, an implicit conversion sequence for each),
+[over.match.best.general]/2, /3. /20's second resolution, with an argument of type std::align_val_t after the first, never finds
+one where the first found none among <new>'s functions: those whose second parameter is std::align_val_t take after it what
+another takes after its first (S62's, factored out of `.newE`). -/
+def Env.selectAlloc (env : Env) (cands : List FunSig) (as : List R) : Except Err FunSig := do
+  let m := as.length
+  let tried ← cands.mapM fun sig => do
+    if sig.params.length != m then pure (sig, none)
+    else do
+      let icss ← (sig.params.zip as).mapM fun (pt, r) => match pt with
+        | .ref c t => icsRef env c t r
+        | _ => icsValue env pt r
+      pure (sig, icss.mapM id)
+  let viable := tried.filterMap fun (sig, o) => o.map (sig, ·)
+  let icsOf (i : Nat) : List Overload.Ics := ((viable[i]?).map (·.2)).getD []
+  let some sig := (Overload.best (fun i j => Overload.betterFunction (icsOf i) (icsOf j)) (List.range viable.length)).bind
+      fun i => (viable[i]?).map (·.1)
+    | if viable.isEmpty then err env "no allocation function is viable for the arguments of the new-expression ([expr.new]/20, [over.match.viable])"
+      else err env "the call of the allocation function of the new-expression is ambiguous ([expr.new]/20, [over.match.best.general]/3)"
+  pure sig
+
+/-- S65: which of <new>'s replaceable allocating forms with parameters after the size ([new.delete.single]/1, /5,
+[new.delete.array]/1, /5) a parameter-type-list is, by whether it has the alignment parameter (`std::align_val_t`, a scoped
+enumeration) and the `const std::nothrow_t&` one: `operator new(std::size_t, std::align_val_t)`, `operator
+new(std::size_t, const std::nothrow_t&)` and `operator new(std::size_t, std::align_val_t, const std::nothrow_t&)` (and their
+`operator new[]` counterparts); `none` for any other. Only <new> declares allocation functions in the subset (their
+operator-function-ids are accepted by origin only, DESIGN.md component 12), so the shapes are these functions. -/
+def replaceableForm : List Ty → Option (Bool × Bool)
+  | [.basic .ulong, .enumT _] => some (true, false)
+  | [.basic .ulong, .ref true (.classT _)] => some (false, true)
+  | [.basic .ulong, .enumT _, .ref true (.classT _)] => some (true, true)
+  | _ => none
+
 /-- S62: the parameter-type-list of the non-allocating form `operator new(std::size_t, void*)` ([new.delete.placement]),
 `std::size_t` the target's `unsigned long` (the implementation's <new>, DESIGN.md component 12). -/
 def placementParams : List Ty := [.basic .ulong, .ptr false (.basic .void)]
@@ -6032,6 +6085,17 @@ def placementParams : List Ty := [.basic .ulong, .ptr false (.basic .void)]
 declare an allocation or deallocation function, MODEL.md 14), by their signatures. -/
 def Env.globalFns (env : Env) (p : Nat) (n : String) : List FunSig :=
   callCandidates env.funs ((Lookup.classifyAt env.log p [] (.fnsIn ⟨0⟩) n).decls.map (·.val))
+
+/-- S65: the matching deallocation function of a placement allocation function with these parameters, /30's selection among
+the functions named `n` a global search finds at `p` ([expr.new]/28: the class-scope search finds nothing, MODEL.md 14): the one
+whose parameter-type-list after its first parameter is the allocation function's, `none` unless exactly one remains. For <new>'s
+nothrow forms `operator delete(void*, const std::nothrow_t&)` and `operator delete(void*, std::align_val_t, const
+std::nothrow_t&)` (and the `operator delete[]` ones), no usual deallocation function ([basic.stc.dynamic.deallocation]/3: a
+parameter of type `const std::nothrow_t&`), so not /30's ill-formed case. -/
+def Env.placementDealloc (env : Env) (p : Nat) (n : String) (params : List Ty) : Option Lookup.FunId :=
+  match (env.globalFns p n).filter (·.params.drop 1 == params.drop 1) with
+  | [d] => some d.fn
+  | _ => none
 
 /-- S63: the deallocation function [expr.delete]/8, /9 select for a single-object delete expression of an object of complete
 type, and for a non-placement new-expression's exception path ([expr.new]/29): /8's search in the scope of a class finds
@@ -6914,31 +6978,28 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
       -- destructor; /27, /29: the deallocation function of the exception path is the one [expr.delete]/9 selects
       let newObj (fn : Option Lookup.FunId) : Except Err R := do
         let (zero, inits) ← newInits fuel env ty c init paren
-        pure { e := .newObj ty c zero (declSteps inits) fn (env.usualDealloc point), ty := .ptr c ty, cat := .prvalue }
+        pure { e := .newObj ty c zero (declSteps inits) fn (env.usualDealloc point) none none .unset, ty := .ptr c ty, cat := .prvalue }
       let cands := env.globalFns point "operator new"
       if cands.isEmpty then
         if rs.isEmpty then return ← newObj none
         else return ← err env "no allocation function is viable for the placement new-expression ([expr.new]/20, [over.match.viable]): the global allocation functions implicitly declared in every translation unit, operator new(std::size_t) and operator new(std::size_t, std::align_val_t) ([basic.stc.dynamic.general]/2), take no such placement arguments, and no other is declared before it (the non-allocating form operator new(std::size_t, void*) is declared by <new>, [new.syn])"
-      -- [over.match.viable]/2, /4: as many parameters as arguments (no allocation function of <new> has a default argument),
-      -- an implicit conversion sequence for each argument
-      let m := as.length
-      let tried ← cands.mapM fun sig => do
-        if sig.params.length != m then pure (sig, none)
-        else do
-          let icss ← (sig.params.zip as).mapM fun (pt, r) => match pt with
-            | .ref c t => icsRef env c t r
-            | _ => icsValue env pt r
-          pure (sig, icss.mapM id)
-      let viable := tried.filterMap fun (sig, o) => o.map (sig, ·)
-      let icsOf (i : Nat) : List Overload.Ics := ((viable[i]?).map (·.2)).getD []
-      -- [over.match.best.general]/2, /3. /20's second resolution, with an argument of type std::align_val_t after the
-      -- first, never finds one where the first found none among <new>'s functions: those whose second parameter is
-      -- std::align_val_t take after it what another takes after its first
-      let some sig := (Overload.best (fun i j => Overload.betterFunction (icsOf i) (icsOf j)) (List.range viable.length)).bind
-          fun i => (viable[i]?).map (·.1)
-        | if viable.isEmpty then err env "no allocation function is viable for the arguments of the new-expression ([expr.new]/20, [over.match.viable])"
-          else err env "the call of the allocation function of the new-expression is ambiguous ([expr.new]/20, [over.match.best.general]/3)"
+      -- /20: overload resolution ([over.match.viable], [over.match.best.general]; `Env.selectAlloc`)
+      let sig ← env.selectAlloc cands as
       if rs.isEmpty && sig.params == [.basic .ulong] then return ← newObj (some sig.fn)
+      -- S65: <new>'s other replaceable forms, with the alignment argument, the `const std::nothrow_t&` argument or both
+      -- ([new.delete.single]/1, /5): an allocating form creating one object with dynamic storage duration as `operator
+      -- new(std::size_t)`'s, its arguments copy-initialized to their parameters ([expr.call]/7), indeterminately sequenced
+      -- (/8; the sequencing step); /29, /30: a nothrow form's matching deallocation function is the placement one whose
+      -- parameters after the first are its; `operator new(std::size_t, std::align_val_t)`, the "corresponding non-placement
+      -- function" of [new.delete.single]/6, gets [expr.delete]/9's (the normal deallocation function lookup, /29; MODEL.md 14's
+      -- S65 [I], docs/UNCLEAR.md, CWG2592)
+      if let some (hasAl, hasNt) := replaceableForm sig.params then
+        let es ← ((sig.params.drop 1).zip args).mapM fun (pt, a) => elabArg fuel env pt a
+        let al := if hasAl then es.head? else none
+        let nt := if hasNt then es.getLast? else none
+        let (zero, inits) ← newInits fuel env ty c init paren
+        let dealloc := if hasNt then env.placementDealloc point "operator delete" sig.params else env.usualDealloc point
+        return { e := .newObj ty c zero (declSteps inits) (some sig.fn) dealloc al nt .unset, ty := .ptr c ty, cat := .prvalue }
       if sig.params != placementParams then
         let ps := ", ".intercalate (sig.params.map allocParamName)
         return ← err env s!"a new-expression whose selected allocation function is operator new({ps}), an allocating form ([new.delete.single]) creating an object with dynamic storage duration, is not in the reference yet"
@@ -6952,9 +7013,7 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
       -- is: the one candidate whose parameter-type-list after its first parameter is the allocation function's, operator
       -- delete(void*, void*) of <new> ([new.delete.placement]/8), which is not deleted, accessible and no usual
       -- deallocation function ([basic.stc.dynamic.deallocation]/5)
-      let dealloc := match (env.globalFns point "operator delete").filter (·.params.drop 1 == sig.params.drop 1) with
-        | [d] => some d.fn
-        | _ => none
+      let dealloc := env.placementDealloc point "operator delete" sig.params
       -- /11: a prvalue of type pointer to the allocated type
       pure { e := .placementNew ty c pe zero (declSteps inits) sig.fn dealloc, ty := .ptr c ty, cat := .prvalue }
     -- S64: an array new-expression ([expr.new]/11)
@@ -6964,8 +7023,26 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
       if let some m := env.allocatedTypeError t then return ← err env m
       if env.unevaluated then
         return ← err env "an array new-expression in an unevaluated operand is not in the reference yet"
-      if place.isSome then
-        return ← err env "an array placement new-expression is not in the reference yet"
+      -- S65: a new-placement whose overload resolution selects one of <new>'s replaceable forms of `operator new[]` with an
+      -- alignment parameter, a `const std::nothrow_t&` one or both ([new.delete.array]/1, /5; `replaceableForm`); every other
+      -- one, `operator new[](std::size_t, void*)` among them, an array placement new-expression that stops
+      let placed ← (match place with
+        | none => pure none
+        | some args => do
+          let stopPlaced {α : Type} : Except Err α := err env "an array placement new-expression is not in the reference yet"
+          if args.any (fun a => match a with | .braced _ => true | _ => false) then return ← stopPlaced
+          let cands := env.globalFns point "operator new[]"
+          if cands.isEmpty then return ← stopPlaced
+          let rs ← args.mapM (elabExpr fuel env)
+          let size : R := prInt .ulong (.intLit .ulong 0)
+          match env.selectAlloc cands (size :: rs) with
+          | .error _ => stopPlaced
+          | .ok sig => match replaceableForm sig.params with
+            | none => stopPlaced
+            | some (hasAl, hasNt) => do
+              let es ← ((sig.params.drop 1).zip args).mapM fun (pt, a) => elabArg fuel env pt a
+              pure (some (sig, (if hasAl then es.head? else none), (if hasNt then es.getLast? else none), hasNt))
+        : Except Err (Option (FunSig × Option TExpr × Option TExpr × Bool)))
       let ut := unqualElem t
       -- /26: "If the new-expression creates an array of objects of class type, the destructor is potentially invoked"
       -- ([class.dtor]/14: ill-formed if deleted or not accessible from the context of the invocation)
@@ -6997,14 +7074,23 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
       let sizeLimit : Nat := 9223372036854775807
       let elemSize := env.sizeOfTy t
       -- the first bound: a constant `N`, or the expression evaluated at run time
+      -- S65: the floating-point type of the bound, if it has one (`FloatArith.boundValue`)
+      let boundFloat : Option Basic ← (match bound with
+        | some be => do
+          let r := rvalue (← elabExpr fuel env be)
+          pure (match r.ty with
+            | .basic b => if b.isFloating then some b else none
+            | _ => none)
+        | none => pure none : Except Err (Option Basic))
       let (constN, dyn) ← (match bound with
         | none =>
           -- /7: an array of unknown bound: the new-initializer not omitted, `n` its number of initial elements
           match init with
           | none => err env "the new-initializer of a new-expression whose type-id denotes an array of unknown bound shall not be omitted ([expr.new]/7)"
-          | some (.list []) =>
-            if paren then err env "the bound of an array of unknown bound initialized by '()' in a new-expression ([expr.new]/7: no initial element is supplied, and '()' value-initializes, [dcl.init.general]/15.4) is not in the reference yet"
-            else pure (some provided, none)
+          -- S65: `()` supplies no initial element, so n is 0 (/7: "the number of initial elements supplied in the
+          -- new-initializer", here zero; MODEL.md 9.1's S65 [I], docs/UNCLEAR.md): an array of no elements, which `()`
+          -- value-initializes by initializing none ([dcl.init.general]/9.2)
+          | some (.list []) => pure (some provided, none)
           | _ => pure (some provided, none)
         | some be => do
           let r ← elabExpr fuel env be
@@ -7017,7 +7103,9 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
             err env s!"the expression of a noptr-new-declarator is implicitly converted to std::size_t ([expr.new]/8), and {what} does not implicitly convert to it"
           match r.ty with
           | .basic b =>
-            if b.isFloating then err env "an array new-expression whose bound is of a floating-point type is not in the reference yet"
+            -- S65: a floating-point type converts ([conv.fpint]/1), its value judged before the conversion
+            -- (`FloatArith.boundValue`)
+            if b.isFloating then pure ()
             else if !b.isInteger then notConv "an expression of that type"
             else pure ()
           | .enumT e =>
@@ -7032,8 +7120,18 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
             | some v => pure (some v.toNat, none)
             | none => err env "internal: the bound of an array type-id"
           else
+          let fb : Option Basic := match r.ty with
+            | .basic b => if b.isFloating then some b else none
+            | _ => none
           match env.constValue r.e with
-          | .ok (.int v) =>
+          | .ok (.int v0) =>
+            -- S65: a floating-point value judged before its conversion (/8's first and third bullets, `FloatArith.boundValue`)
+            let v? := match fb with
+              | some b => FloatArith.boundValue (b.format env.target) v0.toNat
+              | none => some v0
+            match v? with
+            | none => err env "an array new-expression whose bound is a floating-point constant without a truncated value (a NaN, [conv.fpint]/1) is not in the reference yet"
+            | some v =>
             if v < 0 then
               err env "the value of the expression of the noptr-new-declarator, a potentially evaluated core constant expression, is invalid: less than zero before its conversion to std::size_t ([expr.new]/8)"
             else pure (some v.toNat, none)
@@ -7068,7 +7166,7 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
       -- nothing, MODEL.md 14) and selected by overload resolution with the argument list `(std::size_t)` (/21's `operator
       -- new[](sizeof(T) * 5 + x)`); with none declared, the implicit declarations of [basic.stc.dynamic.general]/2
       let cands := env.globalFns point "operator new[]"
-      let fn ← (if cands.isEmpty then pure none else do
+      let fn ← (if let some (sig, _) := placed then pure (some sig.fn) else if cands.isEmpty then pure none else do
         let size : R := prInt .ulong (.intLit .ulong 0)
         let viable ← cands.filterMapM fun sig => do
           match sig.params with
@@ -7083,9 +7181,15 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
           let ps := ", ".intercalate (sig.params.map allocParamName)
           return ← err env s!"an array new-expression whose selected allocation function is operator new[]({ps}) is not in the reference yet"
         pure (some sig.fn) : Except Err (Option Lookup.FunId))
-      -- /27, /29: the deallocation function of the exception path, [expr.delete]/9's selection
-      let dealloc := env.usualDeallocArray point ut
-      pure { e := .newArray t cq none dyn (constN.getD 0) k zero (declSteps inits) rz rest fn dealloc,
+      -- /27, /29: the deallocation function of the exception path, [expr.delete]/9's selection; S65: for a nothrow form /30's
+      -- matching placement deallocation function (`Env.placementDealloc`), for the aligned one [expr.delete]/9's (MODEL.md 14's
+      -- S65 [I])
+      let (al, nt, dealloc) := match placed with
+        | some (sig, al, nt, true) => (al, nt, env.placementDealloc point "operator delete[]" sig.params)
+        | some (_, al, nt, false) => (al, nt, env.usualDeallocArray point ut)
+        | none => (none, none, env.usualDeallocArray point ut)
+      pure { e := .newArray t cq none dyn (constN.getD 0) k zero (declSteps inits) rz rest fn dealloc al nt .unset
+               (if dyn.isSome then boundFloat else none),
              ty := .ptr cq t, cat := .prvalue }
     -- S63: a single-object delete expression ([expr.delete])
     | .deleteE _ op point => do
@@ -11726,20 +11830,32 @@ def _root_.Cxx.TExpr.numberExt (own : Bool) : Nat → Nat → TExpr → Nat × T
       let (n, p) := go n p
       let (n, inits) := numberInits go n inits
       (n, .placementNew t c p z inits f d)
-    | .newObj t c z inits f d =>
+    | .newObj t c z inits f d al nt o =>
+      let (n, al) := match al with
+        | some x => let (n, x) := go n x; (n, some x)
+        | none => (n, none)
+      let (n, nt) := match nt with
+        | some x => let (n, x) := go n x; (n, some x)
+        | none => (n, none)
       let (n, inits) := numberInits go n inits
-      (n, .newObj t c z inits f d)
+      (n, .newObj t c z inits f d al nt o)
     | .deleteObj t dt p d => one (fun p => .deleteObj t dt p d) p
-    | .newArray t c pl b m k z inits rz rest f d =>
+    | .newArray t c pl b m k z inits rz rest f d al nt o fb =>
       let (n, pl) := match pl with
         | some p => let (n, p) := go n p; (n, some p)
         | none => (n, none)
       let (n, b) := match b with
         | some x => let (n, x) := go n x; (n, some x)
         | none => (n, none)
+      let (n, al) := match al with
+        | some x => let (n, x) := go n x; (n, some x)
+        | none => (n, none)
+      let (n, nt) := match nt with
+        | some x => let (n, x) := go n x; (n, some x)
+        | none => (n, none)
       let (n, inits) := numberInits go n inits
       let (n, rest) := numberInits go n rest
-      (n, .newArray t c pl b m k z inits rz rest f d)
+      (n, .newArray t c pl b m k z inits rz rest f d al nt o fb)
     | .deleteArray t dt p d => one (fun p => .deleteArray t dt p d) p
     | .fromVoid t a => one (.fromVoid t) a
     | .memAccess c x y => two (.memAccess c) x y

@@ -69,7 +69,7 @@ theorem usualDeallocArray_params (env : Env) (p : Nat) (t : Ty) (f : Lookup.FunI
 theorem whyNot_newArray (t : Target) (L : Layouts) (consts : Consts) (nu : Lookup.VarId → Bool)
     (cw : Lookup.FunId → Bool → NotConstant) (fuel : Nat) (ty : Ty) (c : Bool) (pl b : Option TExpr) (m k : Nat) (z : Bool)
     (inits : List (List Nat × TExpr)) (rz : Bool) (rest : List (List Nat × TExpr)) (f d : Option Lookup.FunId) :
-    whyNot t L consts nu cw (fuel + 1) (.newArray ty c pl b m k z inits rz rest f d) = .constexprCall := by
+    whyNot t L consts nu cw (fuel + 1) (.newArray ty c pl b m k z inits rz rest f d none none .unset none) = .constexprCall := by
   simp [whyNot]
 
 theorem whyNot_deleteArray (t : Target) (L : Layouts) (consts : Consts) (nu : Lookup.VarId → Bool)

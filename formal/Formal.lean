@@ -53,3 +53,4 @@ import Formal.PlacementNew
 import Formal.NewDelete
 import Formal.NewArray
 import Formal.ZeroInit
+import Formal.NothrowNew

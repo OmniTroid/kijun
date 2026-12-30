@@ -152,6 +152,18 @@ def truncate (f : FloatFormat) (x : Nat) : Option Int :=
     some (if a then -(Int.ofNat mag) else Int.ofNat mag)
   | _ => none
 
+/-- S65: the value of an array new-expression's bound of a floating-point type as [expr.new]/8 judges it before its conversion
+to std::size_t: `-1` for a value less than zero (the first bullet, `-0.5` included, whose truncated value 0 alone would be
+valid), otherwise the truncated value, exact: beyond std::size_t's range the size of the allocated object would exceed the
+implementation-defined maximum, the third bullet, which makes it invalid before [conv.fpint]/1's undefined conversion
+(MODEL.md 9.1's S65 [I], docs/UNCLEAR.md); a positive infinity likewise (`2 ^ 64` stands for it). A NaN has none: neither
+bullet applies, and its conversion is undefined ([conv.fpint]/1). -/
+def boundValue (f : FloatFormat) (x : Nat) : Option Int :=
+  match decode f x with
+  | .num a m _ => if a && m != 0 then some (-1) else truncate f x
+  | .inf a => some (if a then -1 else 2 ^ 64)
+  | .nan => none
+
 /-- A value converted to another format ([conv.fpprom], [conv.double]/2,
 [expr.static.cast]/9). A finite value beyond the destination's largest finite value lies
 between that value and an infinity, both values of the destination, so the conversion is

@@ -189,6 +189,29 @@ void truncate(const FVal& v, bool& neg, u64& mag, bool& big) {
 
 bool isFiniteFloat(FloatFormat f, u64 x) { return decode(f, x).k == FK::Num; }
 
+// S65 (FloatArith.boundValue): an array new-expression's bound of a floating-point type as [expr.new]/8 judges it before its
+// conversion to std::size_t: `neg` for a value less than zero (-0.5 included), `big` for a truncated value beyond 64 bits
+// or a positive infinity (the size bullet), else the truncated value in `mag`; false for a NaN ([conv.fpint]/1).
+bool boundValueFloat(FloatFormat f, u64 x, bool& neg, bool& big, u64& mag) {
+  FVal v = decode(f, x);
+  neg = false;
+  big = false;
+  mag = 0;
+  if (v.k == FK::Nan) return false;
+  if (v.k == FK::Inf) {
+    if (v.neg) neg = true;
+    else big = true;
+    return true;
+  }
+  if (v.neg && v.m != 0) {
+    neg = true;
+    return true;
+  }
+  bool tneg;
+  truncate(v, tneg, mag, big);
+  return true;
+}
+
 // Negation flips the sign, of zeros, infinities and NaNs too ([expr.unary.op]/8).
 u64 negFloat(FloatFormat f, u64 x) { return x ^ f.signBit(); }
 

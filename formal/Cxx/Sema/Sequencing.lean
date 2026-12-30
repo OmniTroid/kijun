@@ -93,12 +93,16 @@ def expr (o : Seq) : Nat → TExpr → TExpr
     -- S62: [expr.new]/25: the allocation function's invocation, after its one placement argument, is sequenced before the
     -- new-initializer's evaluations, whose own orders are an initialization's
     | .placementNew t c p z inits f d => .placementNew t c (go p) z (inits.map fun (q, x) => (q, go x)) f d
-    | .newObj t c z inits f d => .newObj t c z (inits.map fun (q, x) => (q, go x)) f d
+    -- S65: the arguments of a replaceable form with a new-placement, indeterminately sequenced ([expr.call]/8), the bound's
+    -- evaluation among them for an array (the size argument's); the order left `unset` with fewer than two
+    | .newObj t c z inits f d al nt s =>
+      .newObj t c z (inits.map fun (q, x) => (q, go x)) f d (al.map go) (nt.map go) (if al.isSome && nt.isSome then fix o s else s)
     | .deleteObj t dt p d => .deleteObj t dt (go p) d
     -- S64: [expr.new]/8, /25: the bound (the allocation function's argument) and the placement argument are evaluated before
     -- the allocation function is invoked, which is sequenced before the new-initializer's evaluations
-    | .newArray t c pl b m k z inits rz rest f d =>
+    | .newArray t c pl b m k z inits rz rest f d al nt s fb =>
       .newArray t c (pl.map go) (b.map go) m k z (inits.map fun (q, x) => (q, go x)) rz (rest.map fun (q, x) => (q, go x)) f d
+        (al.map go) (nt.map go) (if ([b.isSome, al.isSome, nt.isSome].filter id).length ≥ 2 then fix o s else s) fb
     | .deleteArray t dt p d => .deleteArray t dt (go p) d
     | .fromVoid t a => .fromVoid t (go a)
     | .memAccess c x y => .memAccess c (go x) (go y)

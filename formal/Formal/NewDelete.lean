@@ -57,7 +57,7 @@ theorem usualDealloc_params (env : Env) (p : Nat) (f : Lookup.FunId) (h : env.us
 theorem whyNot_newObj (t : Target) (L : Layouts) (consts : Consts) (nu : Lookup.VarId → Bool)
     (cw : Lookup.FunId → Bool → NotConstant) (fuel : Nat) (ty : Ty) (c z : Bool) (inits : List (List Nat × TExpr))
     (f d : Option Lookup.FunId) :
-    whyNot t L consts nu cw (fuel + 1) (.newObj ty c z inits f d) = .constexprCall := by
+    whyNot t L consts nu cw (fuel + 1) (.newObj ty c z inits f d none none .unset) = .constexprCall := by
   simp [whyNot]
 
 theorem whyNot_deleteObj (t : Target) (L : Layouts) (consts : Consts) (nu : Lookup.VarId → Bool)

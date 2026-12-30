@@ -95,6 +95,9 @@ struct Alloc {
   // S64 (Alloc.arrayNew): the storage an array new-expression that is not an array placement new-expression obtained from
   // operator new[](std::size_t): its object is the array object, which an array delete expression deletes.
   bool arrayNew = false;
+  // S65 (Alloc.align): the storage an allocation function with an alignment parameter returned, with the alignment value.
+  bool aligned = false;
+  u64 align = 0;
 };
 // A subobject's construction state, by its canonical path (in Machine::statePaths), and the next
 // entry of its allocation.
@@ -1372,7 +1375,10 @@ struct Machine {
       }
     }
     // [expr.const.core]/2: except a glvalue of type std::nullptr_t (S52, the constant mode)
-    if (cq && !types.isBasic(ty, Basic::NullptrT) && !constRead(l)) return false;
+    // S65: and a copy of an object of class type without scalars, which reads none (Consts.copyOf)
+    if (cq && !types.isBasic(ty, Basic::NullptrT) &&
+        !(types[ty].kind == TyKind::Class && prog.layouts.cellCount(types, ty) == 0) && !constRead(l))
+      return false;
     if (!checkAccess(l, ty) || !checkActive(l) || !checkEnded(l)) return false;
     const Alloc& a = allocs[l.alloc];
     u32 idx = cellIndex(a.ty, l.path, l.pathN);
@@ -2285,6 +2291,34 @@ struct Machine {
   }
   // An order of evaluation that semantic analysis did not decide (Sema::sequence).
   bool undecided() { return internal("an order of evaluation that semantic analysis did not decide"); }
+  // S65 (validAlignment in Machine.lean): a valid alignment value, the policy's every power of two std::size_t represents.
+  static bool validAlignment(u64 v) { return v != 0 && (v & (v - 1)) == 0; }
+  // S65: the evaluations of a new-expression's allocation function's arguments with a new-placement (TK::NewObj,
+  // TK::NewArray), in the order recorded ([expr.call]/8): the bound `bnd` (into `bv`), the alignment argument `x.c` (into
+  // `alignV`, checked when `check`: [new.delete.general]/1) and the argument of `const std::nothrow_t&` `x.a`.
+  bool newArgs(const TExpr& x, u32 bnd, u64* bv, u64& alignV, bool check = true) {
+    u32 parts[3], np = 0;
+    int kind[3];
+    if (bnd != NONE) { parts[np] = bnd; kind[np++] = 0; }
+    if (x.c != NONE) { parts[np] = x.c; kind[np++] = 1; }
+    if (x.a != NONE) { parts[np] = x.a; kind[np++] = 2; }
+    if (np >= 2 && x.seq == Seq::Unset && !cq) return undecided();   // [intro.execution]/16 in the constant mode
+    bool rev = np >= 2 && x.seq == Seq::Reversed;
+    for (u32 j = 0; j < np; j++) {
+      u32 i = rev ? np - 1 - j : j;
+      if (kind[i] == 0) {
+        if (!evalInt(parts[i], Val(), Val(), *bv)) return false;
+      } else if (kind[i] == 1) {
+        if (!evalInt(parts[i], Val(), Val(), alignV)) return false;
+      } else {
+        Val v;
+        if (!evalR(parts[i], Val(), Val(), v)) return false;
+      }
+    }
+    if (check && x.c != NONE && !validAlignment(alignV))
+      return ub("[new.delete.general]/1", "an alignment argument of an allocation function that is not a valid alignment value ([basic.align]/4: a non-negative integral power of two)");
+    return true;
+  }
   // Evaluate two unsequenced operands in the order semantic analysis recorded.
   template <class A, class B>
   bool unsequenced(Seq o, A evalA, B evalB) {
@@ -3509,8 +3543,14 @@ struct Machine {
       case TK::NewObj: {
         TypeId ty = static_cast<TypeId>(x.value);
         bool zero = (x.value2 & 1) != 0;
+        // S65: the arguments of a replaceable form with a new-placement, in the order recorded ([expr.call]/8): the
+        // alignment value (`c`), valid or undefined ([new.delete.general]/1), and the argument of `const std::nothrow_t&`
+        u64 alignV = 0;
+        if (!newArgs(x, NONE, nullptr, alignV)) return false;
         u32 a = allocRaw(ty, zero);
         allocs[a].dynamic = true;
+        allocs[a].aligned = x.c != NONE;
+        allocs[a].align = alignV;
         u32 cn = allocs[a].cellN;
         // [basic.indet]/1: the bytes of storage newly obtained for an object with dynamic storage duration are indeterminate
         if (!zero)
@@ -3528,8 +3568,13 @@ struct Machine {
           return true;
         });
         if (!good) {
-          // /27: the deallocation function called, the storage deallocated, then the exception goes on
-          if (unwinds(callDepth)) allocs[a].live = false;
+          // /27: the deallocation function called, the storage deallocated, then the exception goes on; S65: for operator
+          // new(std::size_t, std::align_val_t) [expr.delete]/9's, without an alignment parameter, whose precondition fails
+          if (unwinds(callDepth)) {
+            if (x.c != NONE && x.a == NONE)
+              return ub("[new.delete.single]/11, [structure.specifications]/3.4", "the deallocation function of the new-expression's exception path, which has no alignment parameter ([expr.new]/29, [expr.delete]/9), called for storage an allocation function with an alignment parameter returned");
+            allocs[a].live = false;
+          }
           return false;
         }
         reads.n = rn;
@@ -3544,14 +3589,29 @@ struct Machine {
       case TK::NewArray: {
         const NewArr na = prog.newArrs[static_cast<u32>(x.value)];
         u64 n = na.n;
+        // S65: the bound and the arguments of a replaceable form with a new-placement, in the order recorded ([expr.call]/8)
+        u64 bv = 0, alignV = 0;
+        if (!newArgs(x, x.b, &bv, alignV, false)) return false;
         if (x.b != NONE) {
           // /8: the bound's value, evaluated first; invalid: less than zero, over the maximum size of an allocated object,
           // fewer elements than the new-initializer provides for
-          u64 v;
-          if (!evalInt(x.b, old, rhs, v)) return false;
-          bool neg = na.boundSigned && (v >> 63) != 0;
+          u64 v = bv;
+          bool neg = na.boundSigned && (v >> 63) != 0, big = false;
+          // S65: a floating-point value judged before its conversion to std::size_t (FloatArith.boundValue); a NaN's
+          // conversion is undefined ([conv.fpint]/1)
+          if (na.boundFloat) {
+            u64 mag;
+            if (!boundValueFloat(formatOf(t, na.floatType), bv, neg, big, mag))
+              return ub("[conv.fpint]/1", "the conversion of an array new-expression's bound of a floating-point type whose value is a NaN to std::size_t");
+            v = mag;
+          }
           unsigned __int128 size = static_cast<unsigned __int128>(v) * sizeOf(na.elem);
-          if (neg || size > static_cast<unsigned __int128>(9223372036854775807ull) || na.k > v) {
+          if (neg || big || size > static_cast<unsigned __int128>(9223372036854775807ull) || na.k > v) {
+            // S65: /8.2.1: a nothrow form's value is the null pointer value, no allocation function called, no exception
+            if (x.a != NONE) {
+              out = ptrVal(Ptr());
+              return true;
+            }
             if (cq) {
               if (!cq->badArrayNewLengthDefined()) return notConst(NotConst::BadArrayNewLengthUnreachable);
               for (u32 i = 0; i < guards.n; i++)
@@ -3567,6 +3627,9 @@ struct Machine {
           }
           n = v;
         }
+        // S65: the alignment value, at the call of the allocation function: valid, or undefined ([new.delete.general]/1)
+        if (x.c != NONE && !validAlignment(alignV))
+          return ub("[new.delete.general]/1", "an alignment argument of an allocation function that is not a valid alignment value ([basic.align]/4: a non-negative integral power of two)");
         u64 per = L.cellCount(types, na.elem);
         if (static_cast<unsigned __int128>(n) * per > 1048576) {
           char m[300];
@@ -3578,6 +3641,8 @@ struct Machine {
         u32 a = allocRaw(ty, false);
         allocs[a].dynamic = true;
         allocs[a].arrayNew = true;
+        allocs[a].aligned = x.c != NONE;
+        allocs[a].align = alignV;
         u32 cn = allocs[a].cellN;
         for (u32 k = 0; k < cn; k++) cells[allocs[a].cellFrom + k].indet = true;
         u32 k0 = static_cast<u32>(na.k);
@@ -3619,8 +3684,13 @@ struct Machine {
           return true;
         });
         if (!good) {
-          // /27: the deallocation function called, the storage deallocated, then the exception goes on
-          if (unwinds(callDepth)) allocs[a].live = false;
+          // /27: the deallocation function called, the storage deallocated, then the exception goes on; S65: for operator
+          // new[](std::size_t, std::align_val_t) [expr.delete]/9's, without an alignment parameter, whose precondition fails
+          if (unwinds(callDepth)) {
+            if (x.c != NONE && x.a == NONE)
+              return ub("[new.delete.array]/10, [structure.specifications]/3.4", "the deallocation function of the new-expression's exception path, which has no alignment parameter ([expr.new]/29, [expr.delete]/9), called for storage an allocation function with an alignment parameter returned");
+            allocs[a].live = false;
+          }
           return false;
         }
         reads.n = rn;
@@ -3679,6 +3749,9 @@ struct Machine {
           return mismatch();
         } else
           return mismatch();
+        // S65: [new.delete.array]/10's precondition (Machine.lean's comment)
+        if (allocs[p.alloc].aligned)
+          return ub("[new.delete.array]/10, [structure.specifications]/3.4", "an array delete expression whose deallocation function has no alignment parameter ([expr.delete]/9: the type has no new-extended alignment), for storage an allocation function with an alignment parameter returned");
         // /6, /7, [new.delete.array]/11, /13: the storage deallocated, its duration ended
         allocs[p.alloc].live = false;
         out = Val();
@@ -3750,6 +3823,9 @@ struct Machine {
           bool mostDerived = tl.pathN == 0 || !baseStep(tl, tl.pathN - 1);
           if (!destroyClass(tl, types[tt].cls, mostDerived)) return false;
         }
+        // S65: [new.delete.single]/11's precondition (Machine.lean's comment)
+        if (allocs[l.alloc].aligned)
+          return ub("[new.delete.single]/11, [structure.specifications]/3.4", "a delete-expression whose deallocation function has no alignment parameter ([expr.delete]/9: the type has no new-extended alignment), for storage an allocation function with an alignment parameter returned");
         // /6, [new.delete.single]/15: the storage deallocated, its duration ended
         allocs[l.alloc].live = false;
         out = Val();

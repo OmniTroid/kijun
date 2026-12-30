@@ -846,6 +846,9 @@ struct NewArr {
   u32 dealloc;
   u32 restState;      // the index in `inits` of the step that records an element's subobjects constructors initialize
                       // unconstructed (declUnconstructed of the later elements' initializations, relative to one), or NONE
+  // S65: a run-time bound of a floating-point type (`boundFloat`, its type in `floatType`), judged by boundValueFloat
+  bool boundFloat = false;
+  Basic floatType = Basic::Double;
 };
 // The construction state of a class object (CState in Elab.lean, MODEL.md 9.1), Ramananandro's chain.
 enum class CState : u8 { Unconstructed, Started, BasesConstructed, Constructed, StartedDestructing, DestructingBases, Destructed };
@@ -1510,6 +1513,8 @@ bool floatConstantOk(FloatFormat f, const u64* operands, u32 n, u64 r);
 // A conversion between two arithmetic types of which at least one is floating, on values
 // as the machine holds them (integers as sign- or zero-extended bits).
 bool convFloat(const Target& t, Basic to, Basic from, u64 v, u64& out, Undefined& u);
+// S65 (FloatArith.boundValue): an array new-expression's bound of a floating-point type, judged before its conversion.
+bool boundValueFloat(FloatFormat f, u64 x, bool& neg, bool& big, u64& mag);
 // Whether the integer `v` of type `from` converts to the format and back unchanged.
 bool intRoundTrips(const Target& t, FloatFormat f, Basic from, u64 v);
 

@@ -2273,10 +2273,10 @@ struct Parser {
   };
 
   // S62: the names of [new.syn] the implementation's <new> does not declare, which the subset cannot express (DESIGN.md
-  // component 12): nothrow (an extern const variable), new_handler (a pointer to function type) with get_new_handler and
-  // set_new_handler, and launder (a function template) (Parse.newOmitted).
+  // component 12): new_handler (a pointer to function type) with get_new_handler and set_new_handler, and launder (a
+  // function template) (Parse.newOmitted). S65: nothrow is declared (an inline const variable).
   static bool newOmitted(Str n) {
-    static const char* const names[] = {"nothrow", "new_handler", "get_new_handler", "set_new_handler", "launder"};
+    static const char* const names[] = {"new_handler", "get_new_handler", "set_new_handler", "launder"};
     for (const char* x : names)
       if (n == Str(x)) return true;
     return false;

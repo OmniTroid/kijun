@@ -320,39 +320,57 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
 - **Wording**: "If the nofun-type-id or new-type-id denotes an array type of unknown bound, the new-initializer shall not be
   omitted; the allocated object is an array with n elements, where n is determined from the number of initial elements
   supplied in the new-initializer ([dcl.init.aggr], [dcl.init.string])"; `()` is a new-initializer, and by
-  [dcl.init.general]/15.4 it value-initializes the object, which supplies no initial elements. Readings: (a) n is 0, an
+  [dcl.init.general]/16.4 it value-initializes the object, which supplies no initial elements. Readings: (a) n is 0, an
   array of no elements; (b) `()` supplies no initial elements to count ([dcl.init.aggr]/11 counts the clauses of a
   brace-enclosed initializer-list), so n is not determined and the program is ill-formed.
-- **kijun**: not decided; it stops ("the bound of an array of unknown bound initialized by '()' ... is not in the reference
-  yet", `.newArr` in `formal/Cxx/Sema/Elab.lean`).
-- **Clang** (21.1.8, `-std=c++2c -pedantic-errors`): rejects both probes ("cannot determine allocated array size from
-  initializer").
-- **GCC** (16.2.0, same flags): accepts both: probe 1 exits 0; probe 2 prints `x` (no constructor or destructor runs: n is 0).
-- Clang and GCC disagree; kijun takes neither.
-- **Status**: candidate Core issue (not checked). Probes: `tests/unclear/expr-new-7-unknown-bound-parens.{1,2}.cpp`.
+- **kijun**: (a), since S65 (before, not decided: a stop). The sentence's "the number of initial elements supplied in the
+  new-initializer" is a number for every new-initializer the sentence allows: `()` supplies none, so the number is zero, as for
+  `{}` (which [dcl.init.aggr]/11 counts as zero clauses); /7's "shall not be omitted" is met, and nothing in the paragraph
+  limits it to new-initializers with elements; reading (b) needs the references to [dcl.init.aggr] and [dcl.init.string] to
+  restrict which new-initializers may appear, which they do not say. The value-initialization of an array of no elements
+  initializes nothing ([dcl.init.general]/9.2). Recorded in MODEL.md 9.1's S65 [I] and at `.newArr` in
+  `formal/Cxx/Sema/Elab.lean` (C++ `Sema::newArrayExpr`); tested by the catalogue entry `new-array-unknown-bound-value-init`.
+- **Clang** (21.1.8, `-std=c++2c -pedantic-errors`, re-probed in S65): rejects both probes ("cannot determine allocated array
+  size from initializer").
+- **GCC** (16.2.0, same flags, re-probed in S65): accepts both: probe 1 exits 0; probe 2 prints `x` (no constructor or
+  destructor runs: n is 0).
+- GCC agrees with kijun's reading; Clang takes reading (b).
+- **Status**: candidate Core issue (not checked). Probes: `tests/unclear/expr-new-7-unknown-bound-parens.{1,2}.cpp`; catalogue
+  `new-array-unknown-bound-value-init` (Clang).
 
 ### [expr.new]/8: is a floating-point bound that is negative after truncation to zero, or beyond std::size_t, invalid?
 
 - **Wording**: "If the expression in a noptr-new-declarator is present, it is implicitly converted to std::size_t. The value
   of the expression is invalid if the expression is of non-class type and its value before converting to std::size_t is
   less than zero; ... its value is such that the size of the allocated object would exceed the implementation-defined
-  limit"; [conv.fpint]/1: a floating-point value whose truncated value cannot be represented in the integer type makes the
-  conversion undefined. For `-0.5` the value before conversion is less than zero, so it is invalid, while its conversion
-  alone would give 0; for `1e30` the conversion is undefined, and the limit's "its value" may be the value before or after
-  the conversion. Readings for `1e30`: (a) the value before the conversion exceeds the limit, so the new-expression throws;
-  (b) the conversion comes first and is undefined.
-- **kijun**: not decided; a bound of a floating-point type stops ("an array new-expression whose bound is of a floating-point
-  type is not in the reference yet", `.newArr` in `formal/Cxx/Sema/Elab.lean`); integral and unscoped enumeration bounds
-  are implemented (MODEL.md 14, the destructor section's S64 [D]).
-- **Clang** (21.1.8, `-std=c++2c -pedantic-errors`): probe 1 (`-0.5`) accepted, exit 1: no exception, against /8's first
-  bullet; probe 2 (`1e30` at run time) accepted, exit 2: it throws std::bad_alloc; probe 3 (`new int[1e30]`, a constant
-  bound) accepted, the binary terminates with an uncaught std::bad_alloc (exit 134), though /8 makes an invalid constant
-  bound ill-formed.
-- **GCC** (16.2.0, same flags): rejects all three ("expression in new-declarator must have integral or enumeration type"),
-  a rule of earlier drafts (an integral or unscoped enumeration type), not this draft's "implicitly converted".
-- Clang and GCC disagree with each other and each with the draft on some probe.
+  limit"; "If the value of the expression is invalid after converting to std::size_t: ..."; [conv.fpint]/1: a floating-point
+  value whose truncated value cannot be represented in the integer type makes the conversion undefined. For `-0.5` the value
+  before conversion is less than zero, so it is invalid, while its conversion alone would give 0; for `-1.5` and `1e30` the
+  conversion is undefined, and the limit's "its value" may be the value before or after the conversion. Readings for `1e30`
+  (and `-1.5`): (a) the value before the conversion is judged by the bullets (less than zero; exceeding the limit), which
+  make it invalid, so the new-expression throws (or gives the null pointer value with a nothrow form) and the undefined
+  conversion's result is never used; (b) the conversion comes first and is undefined.
+- **kijun**: (a), since S65 (before, not decided: a stop). /8's bullets judge "the value of the expression" itself, the first
+  bullet explicitly before the conversion, and the paragraph says what happens "if the value of the expression is invalid":
+  no allocation function is called, the converted value is used for nothing; a specific rule for the values it names is
+  taken over [conv.fpint]/1's general one. A value less than zero (`-0.5`, `-1.5`, a negative infinity) is invalid by the first
+  bullet; a value whose truncated value times the element size exceeds the maximum size (2^63 - 1 bytes, DESIGN.md
+  component 1), a positive infinity included, by the third; a NaN by neither, its conversion undefined ([conv.fpint]/1).
+  Otherwise the bound is the truncated value. A constant bound with an invalid value is ill-formed (/8.1). Recorded in MODEL.md
+  9.1's S65 [I], in `FloatArith.boundValue` (`formal/Cxx/Sema/FloatArith.lean`, C++ `boundValueFloat`) and at `.newArr` and
+  the machine's `.newArray`.
+- **Clang** (21.1.8, `-std=c++2c -pedantic-errors`, re-probed in S65): probe 1 (`-0.5`) accepted, exit 1: no exception,
+  against /8's first bullet; probe 2 (`1e30` at run time) accepted, exit 2: it throws std::bad_alloc (not
+  std::bad_array_new_length: the catalogue's `new-array-floating-invalid-bound`); probe 3 (`new int[1e30]`, a constant bound)
+  accepted, the binary terminates with an uncaught std::bad_alloc (exit 134), though /8 makes an invalid constant bound
+  ill-formed; probe 4 (`new (std::nothrow) int[d]` with `d` -0.5) accepted, exit 0: a non-null pointer, no null result.
+- **GCC** (16.2.0, same flags, re-probed in S65): rejects all four ("expression in new-declarator must have integral or
+  enumeration type"), a rule of earlier drafts (an integral or unscoped enumeration type), not this draft's "implicitly
+  converted" (the catalogue's `new-array-floating-bound`).
+- Clang and GCC disagree with each other and each with the draft on some probe; neither follows kijun's reading of probe 1.
 - **Status**: candidate Core issue for the out-of-range case (not checked). Probes:
-  `tests/unclear/expr-new-8-floating-bound.{1,2,3}.cpp`.
+  `tests/unclear/expr-new-8-floating-bound.{1,2,3,4}.cpp`; catalogue `new-array-floating-bound` (GCC),
+  `new-array-floating-invalid-bound` (Clang and GCC), `new-array-floating-negative-constant` (Clang).
 
 ### [expr.new]/8, [expr.const.core]/2: is an invalid bound met within a constant evaluation ill-formed, or a throw?
 
@@ -380,3 +398,37 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
 - Clang and GCC agree on probe 1, with each other and with kijun; GCC's probe 2 follows reading (a).
 - **Status**: not a Core issue as far as checked (reading (a) is the letter); recorded for the probes. Probes:
   `tests/unclear/expr-new-8-constant-evaluation.{1,2}.cpp`.
+
+### [expr.new]/29, /30: is `operator new(std::size_t, std::align_val_t)` called through a new-placement a "placement allocation function"?
+
+- **Wording**: /29: "For a non-placement allocation function, the normal deallocation function lookup is used to find the
+  matching deallocation function ([expr.delete]). For a placement allocation function, the selection process is described
+  below"; /30: "Each candidate whose parameter-type-list is not identical to that of the allocation function, ignoring their
+  respective first parameters, is removed ... If a usual deallocation function is selected, the program is ill-formed." The
+  terms "placement allocation function" and "non-placement allocation function" are not defined; /19 defines a placement
+  new-expression by its syntax. In `new (std::align_val_t(16)) S` the new-placement supplies the alignment argument, and
+  [new.delete.single]/6 calls `operator new(size, alignment)` the "corresponding non-placement function" of the nothrow form.
+  Readings: (a) an allocation function a placement new-expression calls is a placement allocation function: its matching
+  deallocation function is `operator delete(void*, std::align_val_t)`, a usual deallocation function
+  ([basic.stc.dynamic.deallocation]/3), so every such new-expression is ill-formed; (b) `operator new(std::size_t,
+  std::align_val_t)` is a non-placement allocation function (as [new.delete.single]/6 names it, and as /20 calls it without a
+  new-placement for a type with new-extended alignment): the normal lookup, [expr.delete]/9, which for a type without
+  new-extended alignment prefers a function without an alignment parameter and selects `operator delete(void*, std::size_t)`;
+  called on the exception path for storage the aligned function returned, its precondition fails ([new.delete.single]/11:
+  undefined).
+- **kijun**: (b) (MODEL.md 14's S65 [I]; `Env.usualDealloc` for the aligned form at `.newE` and `.newArr` in
+  `formal/Cxx/Sema/Elab.lean`, the machine's exception path of `.newObj` and `.newArray`): the draft's own wording names the
+  aligned form a non-placement function, CWG2592's direction is the same, and reading (a) would make well-formed-looking
+  programs that both compilers accept ill-formed (probe 3). The nothrow forms are placement allocation functions under both
+  readings (called "by a placement version of a new-expression", [new.delete.single]/5): their matching deallocation functions
+  are the nothrow `operator delete`s, which are not usual.
+- **Clang** (21.1.8, `-std=c++2c -pedantic-errors`): accepts all three probes with no diagnostic; probe 1 prints `cA16h` (it
+  calls `operator delete(void*, std::align_val_t)` with 16 when the constructor throws: neither reading's function, the one
+  /30 would select and then diagnose), exit 3; probe 2 exits 3; probe 3 exits 5.
+- **GCC** (16.2.0, same flags): the same as Clang on all three.
+- Clang and GCC agree with each other; neither diagnoses reading (a)'s usual deallocation function, and both call a deallocation
+  function whose precondition holds, which reading (b)'s undefined behaviour allows.
+- **Status**: CWG2592 ("Missing definition for placement allocation/deallocation function", open; its proposed resolution
+  defines a usual allocation function as one with no parameter after the first or only a `std::align_val_t`, reading (b)),
+  checked on the issue list in S65. Probes: `tests/unclear/expr-new-30-aligned-placement-dealloc.{1,2,3}.cpp`; the run test
+  `tests/run/ub-new-aligned-exception-path.cpp`.

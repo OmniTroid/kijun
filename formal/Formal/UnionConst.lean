@@ -79,23 +79,29 @@ def foldLits (env : Env) (c : Lookup.ClassId) (vals : List (List Nat × CVal)) :
     | none => .error (.notYet "a value of a scalar of an object of class type that the folded initialization does not write")
 end S56
 
+/-- (S65: for a subobject with scalars, where S65's copy of an object without scalars does not apply.) -/
 theorem copyOf_noUnion (consts : Consts) (L : Layouts) (loc : CLoc)
-    (h : ∀ rt, consts.rootTy loc.root = some rt → L.unionSteps rt [] loc.path = []) :
+    (h : ∀ rt, consts.rootTy loc.root = some rt → L.unionSteps rt [] loc.path = [])
+    (hc : ∀ rt, consts.rootTy loc.root = some rt → L.cellCount (L.typeAt rt loc.path) ≠ 0) :
     consts.copyOf L loc = S56.copyOf consts loc := by
   obtain ⟨root, path⟩ := loc
   cases root with
   | obj o g =>
     cases hv : consts.vals.lookup o with
-    | none => simp [Consts.copyOf, S56.copyOf, hv]
+    | none => simpa [Consts.copyOf, S56.copyOf, hv] using hc
     | some x =>
       obtain ⟨rt, vs⟩ := x
       have hs := h rt (by simp [Consts.rootTy, hv])
-      simp [Consts.copyOf, S56.copyOf, hv, hs]
+      have hc' := hc rt (by simp [Consts.rootTy, hv])
+      simp [Consts.copyOf, S56.copyOf, hv, hs, Consts.rootTy, hc']
   | temp ty vals =>
     have hs := h ty (by simp [Consts.rootTy])
-    simp [Consts.copyOf, S56.copyOf, hs]
-  | str _ _ _ => simp [Consts.copyOf, S56.copyOf]
-  | typeInfo _ => simp [Consts.copyOf, S56.copyOf]
+    have hc' := hc ty (by simp [Consts.rootTy])
+    simp [Consts.copyOf, S56.copyOf, hs, Consts.rootTy, hc']
+  | str b us ev =>
+    have hc' := hc (.array true (.basic b) us.length) (by simp [Consts.rootTy])
+    simp [Consts.copyOf, S56.copyOf, Consts.rootTy, hc']
+  | typeInfo _ => simp [Consts.copyOf, S56.copyOf, Consts.rootTy]
 
 theorem unionFold_none (L : Layouts) (ty : Ty) (q : List Nat) :
     unionFold L ty q (CVal.unionRec none) = some [(q, .endActive)] := by

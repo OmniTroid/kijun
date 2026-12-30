@@ -1393,7 +1393,42 @@ def catalogue : List Entry := [
     standard := "An array new-expression of char whose bound is evaluated within a constant evaluation, with fewer initializers than elements (probe 1: `new char[n]{'a', 'b'}`; probe 2: a string-literal), creates and initializes the array, the elements without an initializer copy-initialized from an empty initializer list, so the static_assert-declarations hold (S64)."
     behavior := "GCC 16 rejects probe 1 (\"accessing value of 'char [4]' object through a 'char [2]' glvalue in a constant expression\") and stops on probe 2 with an internal compiler error (in cxx_eval_store_expression), GCC bugs; Clang 21 accepts both."
     switch := none
-    clang := .lacks probed, gcc := .has probed, msvc := .unknown }
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "nothrow-new-array-invalid-length-throws", kind := .missing, rules := ["[expr.new]/8", "[new.delete.array]/5"]
+    standard := "An array new-expression whose bound's value is invalid at run time (less than zero, probe 1; fewer elements than the braced-init-list provides for, probe 2) and whose allocation function has a non-throwing exception specification (operator new[](std::size_t, const std::nothrow_t&)) calls no allocation function, and its value is the null pointer value: no exception (/8.2.1; S65)."
+    behavior := "GCC 16's binaries throw std::bad_array_new_length (std::terminate, exit 134); Clang 21's give the null pointer value."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "constexpr-nothrow-new-array-invalid-length", kind := .missing, rules := ["[expr.new]/8", "[expr.const.core]/2"]
+    standard := "Within a constant evaluation, an invalid bound with a nothrow form gives the null pointer value, no exception object, so `static_assert(f(-1) == 1)` (probe 1) and the case of too many initializers (probe 2) hold (S65, MODEL.md 9.2)."
+    behavior := "GCC 16 rejects both (\"non-constant condition for static assertion\": an uncaught std::bad_array_new_length); Clang 21 accepts both."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "constexpr-aligned-new-delete", kind := .extension, rules := ["[expr.delete]/9", "[new.delete.single]/11", "[new.delete.array]/10", "[expr.const.core]/2"]
+    standard := "A delete-expression (probe 1) or array delete expression (probe 2) of storage that operator new(std::size_t, std::align_val_t) (or its array form) returned selects a deallocation function without an alignment parameter, whose precondition fails: undefined, so the static_assert-declaration's condition is no core constant expression (S65)."
+    behavior := "GCC 16 accepts both; Clang 21 rejects both (its note: \"this placement new expression is not supported in constant expressions\", for the new-expression)."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "new-array-floating-bound", kind := .missing, rules := ["[expr.new]/8", "[conv.fpint]/1"]
+    standard := "The expression of a noptr-new-declarator is implicitly converted to std::size_t, from a floating-point type too: `new int[d]` with `d` 2.75 (probe 1) and `new int[2.5]` (probe 2) allocate two elements (S65)."
+    behavior := "GCC 16 rejects both (\"expression in new-declarator must have integral or enumeration type\", a rule of earlier drafts); Clang 21 accepts both."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "new-array-floating-invalid-bound", kind := .missing, rules := ["[expr.new]/8", "[new.badlength]"]
+    standard := "A run-time bound of a floating-point type is invalid when its value before the conversion to std::size_t is less than zero (-0.5, probe 1) or when the size of the allocated object would exceed the maximum (1e30, probe 2; S65's [I], docs/UNCLEAR.md): std::bad_array_new_length is thrown, or with a nothrow form the value is the null pointer value (probe 3)."
+    behavior := "Clang 21's binaries truncate -0.5 to 0 and allocate an array of no elements (probes 1 and 3: no exception, a non-null pointer), and throw std::bad_alloc for 1e30 (probe 2); GCC 16 rejects every floating-point bound (entry new-array-floating-bound)."
+    switch := none
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "new-array-floating-negative-constant", kind := .extension, rules := ["[expr.new]/8"]
+    standard := "A bound that is a potentially evaluated core constant expression whose value is invalid makes the program ill-formed: -0.5, less than zero before its conversion (probe 1), and 1e30, whose allocated object would exceed the maximum size (probe 2; S65's [I])."
+    behavior := "Clang 21 accepts both (probe 1 allocates no element, probe 2 throws std::bad_alloc at run time); GCC 16 rejects both (for another reason: a floating-point bound)."
+    switch := none
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown },
+  { id := "new-array-unknown-bound-value-init", kind := .missing, rules := ["[expr.new]/7"]
+    standard := "`new T[]()`: `()` supplies no initial element, so n is 0 and the array has no elements (S65's [I], docs/UNCLEAR.md): `new int[]()` (probe 1), and `new S[]()` running no constructor or destructor (probe 2)."
+    behavior := "Clang 21 rejects both (\"cannot determine allocated array size from initializer\"); GCC 16 accepts both with no elements."
+    switch := none
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown }
 ]
 
 /-- The catalogue and the dialects agree: where an entry is modelled and a compiler's

@@ -6761,6 +6761,11 @@ struct Sema {
   // evaluation (S48).
   bool copyOf(const CLoc& l, const Path& p, Vec<CellVal>& out) const {
     const Path& src = l.path;
+    // S65: a copy of an object without scalars reads no scalar, usable in constant expressions or not (Consts.copyOf)
+    {
+      TypeId rt;
+      if (rootTy(l.root, rt) && prog.layouts.cellCount(types, prog.layouts.typeAt(types, rt, src.p, src.n)) == 0) return true;
+    }
     if (l.root.k == RootK::Temp) {
       Vec<CellVal> vals;
       bool ok = tempRootVals(l.root.e, vals);
@@ -13529,6 +13534,64 @@ struct Sema {
       if (funAmong(i, decls)) out.push(i);
     free(decls.p);
   }
+  // S65 (Env.selectAlloc): [expr.new]/20's overload resolution among the allocation functions `cands` (indices in `funs`)
+  // for the argument list `as`; the selected one's index in `w`, or false with the reference's message.
+  bool selectAlloc(const Vec<u32>& cands, const Vec<R>& as, u32& w) {
+    u32 n = as.n;
+    Vec<u32> viable;
+    Vec<overload::Ics> icss;
+    auto done = [&](bool v) {
+      free(viable.p);
+      free(icss.p);
+      return v;
+    };
+    for (u32 c = 0; c < cands.n; c++) {
+      const FunSig& sig = funs[cands[c]];
+      bool ok = sig.params.n == n;
+      u32 from = icss.n;
+      for (u32 i = 0; ok && i < n; i++) {
+        TypeId pt = sig.params[i];
+        overload::Ics ics;
+        bool good = types[pt].kind == TyKind::Ref ? icsRef(types[pt].c, types[pt].inner, as[i], ok, ics)
+                                                  : icsValue(pt, as[i], nullptr, ok, ics);
+        if (!good) return done(false);
+        if (ok) icss.push(ics);
+      }
+      if (ok) viable.push(cands[c]);
+      else icss.n = from;
+    }
+    u32 b = overload::best(viable.n, [&](u32 i, u32 j) { return overload::betterFunction(types, icss.p + i * n, icss.p + j * n, n); });
+    if (b == NONE) {
+      if (viable.n == 0) return done(err("no allocation function is viable for the arguments of the new-expression ([expr.new]/20, [over.match.viable])"));
+      return done(err("the call of the allocation function of the new-expression is ambiguous ([expr.new]/20, [over.match.best.general]/3)"));
+    }
+    w = viable[b];
+    return done(true);
+  }
+  // S65 (replaceableForm): which of <new>'s replaceable allocating forms with parameters after the size `sig` is: bit 1 the
+  // alignment parameter (std::align_val_t), bit 2 the `const std::nothrow_t&` one; 0 for any other.
+  int replaceableForm(const FunSig& sig) const {
+    if (sig.params.n < 2 || sig.params.n > 3 || !types.isBasic(sig.params[0], Basic::ULong)) return 0;
+    auto isAlign = [&](TypeId t) { return types[t].kind == TyKind::Enum; };
+    auto isNothrow = [&](TypeId t) { return types[t].kind == TyKind::Ref && types[t].c && types[types[t].inner].kind == TyKind::Class; };
+    if (sig.params.n == 2) return isAlign(sig.params[1]) ? 1 : isNothrow(sig.params[1]) ? 2 : 0;
+    return isAlign(sig.params[1]) && isNothrow(sig.params[2]) ? 3 : 0;
+  }
+  // S65 (Env.placementDealloc): /30's matching deallocation function named `name` of a placement allocation function `sig`:
+  // the one whose parameter-type-list after its first is the allocation function's, NONE unless exactly one remains.
+  u32 placementDealloc(u32 point, Str name, const FunSig& sig) {
+    Vec<u32> dels;
+    globalFns(point, name, dels);
+    u32 dealloc = NONE, matching = 0;
+    for (u32 i = 0; i < dels.n; i++) {
+      const FunSig& d = funs[dels[i]];
+      bool same = d.params.n == sig.params.n;
+      for (u32 k = 1; same && k < d.params.n; k++) same = d.params[k] == sig.params[k];
+      if (same) { matching++; dealloc = d.fn.v; }
+    }
+    free(dels.p);
+    return matching == 1 ? dealloc : NONE;
+  }
   // S62: a parameter type of a global allocation or deallocation function, as [new.syn] writes it (allocParamName).
   const char* allocParamName(TypeId t) const {
     const Type& T = types[t];
@@ -13575,7 +13638,8 @@ struct Sema {
   }
   // S63: a new-expression that is not a placement new-expression, whose allocation function `alloc` is operator
   // new(std::size_t) (NONE: its implicit declaration), creating one object with dynamic storage duration (Elab.lean's `newObj`).
-  bool newObj(const Expr& x, TypeId ty, lookup::FunId alloc, R& out) {
+  bool newObj(const Expr& x, TypeId ty, lookup::FunId alloc, R& out, u32 al = NONE, u32 nt = NONE, bool placed = false,
+              u32 placedDealloc = NONE) {
     bool zero = false;
     Vec<TInit> v;
     if (!newInitsOf(x, ty, zero, v)) {
@@ -13589,8 +13653,11 @@ struct Sema {
     u32 e = mk(TK::NewObj);
     prog.exprs[e].value = ty;
     prog.exprs[e].flag = x.tyConst;
-    prog.exprs[e].a = NONE;
-    prog.exprs[e].value2 = (static_cast<u64>(usualDealloc(x.newPoint)) << 32) | (zero ? 1u : 0u);
+    // S65: the argument of `const std::nothrow_t&` in `a`, the alignment argument in `c` (operands for the walkers)
+    prog.exprs[e].a = nt;
+    prog.exprs[e].c = al;
+    u32 dealloc = placed ? placedDealloc : usualDealloc(x.newPoint);
+    prog.exprs[e].value2 = (static_cast<u64>(dealloc) << 32) | (zero ? 1u : 0u);
     prog.exprs[e].argsFrom = from;
     prog.exprs[e].argsN = cnt;
     prog.exprs[e].fn = alloc;
@@ -13706,7 +13773,41 @@ struct Sema {
     if (!complete(t)) return err("the allocated type of a new-expression shall be a complete object type, and it is incomplete ([expr.new]/1)");
     if (isAbstract(t)) return err("the allocated type of a new-expression shall not be an abstract class type ([expr.new]/1, [class.abstract]/3)");
     if (unevaluated) return err("an array new-expression in an unevaluated operand is not in the reference yet");
-    if (x.newPlace) return err("an array placement new-expression is not in the reference yet");
+    // S65: a new-placement whose overload resolution selects one of <new>'s replaceable forms of operator new[] with an
+    // alignment parameter, a `const std::nothrow_t&` one or both (replaceableForm); every other one an array placement
+    // new-expression that stops (Elab.lean's `placed`)
+    int placedForm = 0;
+    FunSig placedSig{};
+    u32 placedArgs[2] = {NONE, NONE};
+    if (x.newPlace) {
+      auto stopPlaced = [&] { return err("an array placement new-expression is not in the reference yet"); };
+      u32 m = x.argsN;
+      for (u32 i = 0; i < m; i++)
+        if (ast.exprs[ast.args[x.argsFrom + i]].kind == EKind::Braced) return stopPlaced();
+      Vec<u32> pc;
+      globalFns(x.newPoint, Str("operator new[]"), pc);
+      if (pc.n == 0) { free(pc.p); return stopPlaced(); }
+      Vec<R> as;
+      as.push(prInt(Basic::ULong, intLit(Basic::ULong, 0)));
+      for (u32 i = 0; i < m; i++) {
+        R r;
+        if (!expr(ast.args[x.argsFrom + i], r)) { free(as.p); free(pc.p); return false; }
+        as.push(r);
+      }
+      u32 w;
+      bool sel = selectAlloc(pc, as, w);
+      free(as.p);
+      free(pc.p);
+      if (!sel) {
+        diag.ok = true;
+        return stopPlaced();
+      }
+      placedSig = funs[w];
+      placedForm = replaceableForm(placedSig);
+      if (!placedForm) return stopPlaced();
+      for (u32 i = 0; i < m && i < 2; i++)
+        if (!arg(placedSig.params[i + 1], ast.args[x.argsFrom + i], placedArgs[i])) return false;
+    }
     TypeId ut = unqualElem(t);
     // /26: the destructor of an array of objects of class type potentially invoked ([class.dtor]/14)
     if (isClass(scalarOf(t))) {
@@ -13740,13 +13841,14 @@ struct Sema {
     }
     const u64 sizeLimit = 9223372036854775807ull;
     u64 elemSize = sizeOf(t);
-    bool constant = false, boundSigned = false;
+    bool constant = false, boundSigned = false, isFloatBound = false;
+    Basic floatBasic = Basic::Double;
     u64 n = 0;
     u32 dyn = NONE;
     if (x.c == NONE) {
       // /7: an array of unknown bound
       if (x.b == NONE) return err("the new-initializer of a new-expression whose type-id denotes an array of unknown bound shall not be omitted ([expr.new]/7)");
-      if (x.newParen) return err("the bound of an array of unknown bound initialized by '()' in a new-expression ([expr.new]/7: no initial element is supplied, and '()' value-initializes, [dcl.init.general]/15.4) is not in the reference yet");
+      // S65: `()` supplies no initial element, so n is 0 (Elab.lean's comment)
       constant = true;
       n = provided;
     } else {
@@ -13761,8 +13863,12 @@ struct Sema {
       const Type& B = types[r.ty];
       Basic bb = Basic::Int;
       if (B.kind == TyKind::Basic) {
-        if (isFloating(B.basic)) return err("an array new-expression whose bound is of a floating-point type is not in the reference yet");
-        if (!isInteger(B.basic)) return notConv("an expression of that type");
+        // S65: a floating-point type converts ([conv.fpint]/1), its value judged before the conversion (boundValueFloat)
+        if (isFloating(B.basic)) {
+          isFloatBound = true;
+          floatBasic = B.basic;
+        } else if (!isInteger(B.basic))
+          return notConv("an expression of that type");
         bb = B.basic;
       } else if (B.kind == TyKind::Enum) {
         const EnumInfo* ei = enumInfo(B.enm);
@@ -13794,10 +13900,27 @@ struct Sema {
           return err(msg);
         }
       }
-      boundSigned = isSignedBasic(this->t, bb);
+      boundSigned = !isFloatBound && isSignedBasic(this->t, bb);
+      bool bigConst = false;
+      if (isConst && isFloatBound) {
+        // S65: a floating-point value judged before its conversion (FloatArith.boundValue)
+        bool fneg, fbig;
+        u64 mag;
+        if (!boundValueFloat(formatOf(this->t, floatBasic), v, fneg, fbig, mag))
+          return err("an array new-expression whose bound is a floating-point constant without a truncated value (a NaN, [conv.fpint]/1) is not in the reference yet");
+        if (fneg)
+          return err("the value of the expression of the noptr-new-declarator, a potentially evaluated core constant expression, is invalid: less than zero before its conversion to std::size_t ([expr.new]/8)");
+        bigConst = fbig;
+        v = mag;
+      }
       if (isConst) {
         if (boundSigned && (v >> 63) != 0)
           return err("the value of the expression of the noptr-new-declarator, a potentially evaluated core constant expression, is invalid: less than zero before its conversion to std::size_t ([expr.new]/8)");
+        if (bigConst) {
+          char msg2[400];
+          snprintf(msg2, sizeof msg2, "the value of the expression of the noptr-new-declarator, a potentially evaluated core constant expression, is invalid: the size of the allocated object would exceed the implementation-defined maximum of %llu bytes ([expr.new]/8, [implimits])", static_cast<unsigned long long>(sizeLimit));
+          return err(msg2);
+        }
         constant = true;
         n = v;
       } else {
@@ -13834,7 +13957,8 @@ struct Sema {
     Vec<u32> cands;
     globalFns(x.newPoint, Str("operator new[]"), cands);
     lookup::FunId alloc{NONE};
-    if (cands.n > 0) {
+    if (placedForm) alloc = placedSig.fn;
+    else if (cands.n > 0) {
       R size = prInt(Basic::ULong, intLit(Basic::ULong, 0));
       Vec<u32> viable;
       Vec<overload::Ics> icss;
@@ -13882,15 +14006,24 @@ struct Sema {
     free(v.p);
     free(rest.p);
     u32 e = mk(TK::NewArray);
-    prog.exprs[e].a = NONE;
+    // S65: the argument of `const std::nothrow_t&` in `a` (S64 reserved it for an array placement new-expression's placement
+    // argument, which still stops), the alignment argument in `c`
+    u32 al = (placedForm & 1) ? placedArgs[0] : NONE;
+    u32 nt = (placedForm & 2) ? placedArgs[x.argsN - 1] : NONE;
+    prog.exprs[e].a = nt;
     prog.exprs[e].b = dyn;
-    prog.exprs[e].c = NONE;
+    prog.exprs[e].c = al;
     prog.exprs[e].value = prog.newArrs.n;
     prog.exprs[e].value2 = (static_cast<u64>(rfrom) << 32) | rcnt;
     prog.exprs[e].argsFrom = from;
     prog.exprs[e].argsN = cnt;
     prog.exprs[e].fn = alloc;
-    prog.newArrs.push(NewArr{t, cq, zero, rz, boundSigned, constant ? n : 0, k, usualDeallocArray(x.newPoint, ut), restState});
+    // /27, /29: S65: a nothrow form's matching placement deallocation function, the aligned one's [expr.delete]/9's
+    u32 dealloc = (placedForm & 2) ? placementDealloc(x.newPoint, Str("operator delete[]"), placedSig) : usualDeallocArray(x.newPoint, ut);
+    NewArr rec{t, cq, zero, rz, boundSigned, constant ? n : 0, k, dealloc, restState};
+    rec.boundFloat = dyn != NONE && isFloatBound;
+    rec.floatType = floatBasic;
+    prog.newArrs.push(rec);
     out = R{e, types.ptr(cq, t), false, false, false};
     return true;
   }
@@ -13981,29 +14114,21 @@ struct Sema {
       if (m == 0) return done(newObj(x, ty, lookup::FunId{NONE}, out));
       return done(err("no allocation function is viable for the placement new-expression ([expr.new]/20, [over.match.viable]): the global allocation functions implicitly declared in every translation unit, operator new(std::size_t) and operator new(std::size_t, std::align_val_t) ([basic.stc.dynamic.general]/2), take no such placement arguments, and no other is declared before it (the non-allocating form operator new(std::size_t, void*) is declared by <new>, [new.syn])"));
     }
-    u32 n = as.n;
-    for (u32 c = 0; c < cands.n; c++) {
-      const FunSig& sig = funs[cands[c]];
-      bool ok = sig.params.n == n;
-      u32 from = icss.n;
-      for (u32 i = 0; ok && i < n; i++) {
-        TypeId pt = sig.params[i];
-        overload::Ics ics;
-        bool good = types[pt].kind == TyKind::Ref ? icsRef(types[pt].c, types[pt].inner, as[i], ok, ics)
-                                                  : icsValue(pt, as[i], nullptr, ok, ics);
-        if (!good) return done(false);
-        if (ok) icss.push(ics);
-      }
-      if (ok) viable.push(cands[c]);
-      else icss.n = from;
-    }
-    u32 w = overload::best(viable.n, [&](u32 i, u32 j) { return overload::betterFunction(types, icss.p + i * n, icss.p + j * n, n); });
-    if (w == NONE) {
-      if (viable.n == 0) return done(err("no allocation function is viable for the arguments of the new-expression ([expr.new]/20, [over.match.viable])"));
-      return done(err("the call of the allocation function of the new-expression is ambiguous ([expr.new]/20, [over.match.best.general]/3)"));
-    }
-    const FunSig& sig = funs[viable[w]];
+    u32 w;
+    if (!selectAlloc(cands, as, w)) return done(false);
+    const FunSig sig = funs[w];
     if (m == 0 && sig.params.n == 1 && types.isBasic(sig.params[0], Basic::ULong)) return done(newObj(x, ty, sig.fn, out));
+    // S65: <new>'s other replaceable forms (Elab.lean's comment): the arguments copy-initialized to their parameters, the
+    // matching placement deallocation function for a nothrow form, [expr.delete]/9's for the aligned one
+    if (int form = replaceableForm(sig)) {
+      u32 es[2] = {NONE, NONE};
+      for (u32 i = 0; i < m && i < 2; i++)
+        if (!arg(sig.params[i + 1], ast.args[x.argsFrom + i], es[i])) return done(false);
+      u32 al = (form & 1) ? es[0] : NONE;
+      u32 nt = (form & 2) ? es[m - 1] : NONE;
+      u32 dealloc = (form & 2) ? placementDealloc(x.newPoint, Str("operator delete"), sig) : usualDealloc(x.newPoint);
+      return done(newObj(x, ty, sig.fn, out, al, nt, true, dealloc));
+    }
     if (!placementParams(sig)) {
       char msg[400];
       int k = snprintf(msg, sizeof msg, "a new-expression whose selected allocation function is operator new(");
@@ -14026,17 +14151,7 @@ struct Sema {
       return done(false);
     }
     // /28 to /30: the deallocation function for a placement allocation function
-    Vec<u32> dels;
-    globalFns(x.newPoint, Str("operator delete"), dels);
-    u32 dealloc = NONE, matching = 0;
-    for (u32 i = 0; i < dels.n; i++) {
-      const FunSig& d = funs[dels[i]];
-      bool same = d.params.n == sig.params.n;
-      for (u32 k = 1; same && k < d.params.n; k++) same = d.params[k] == sig.params[k];
-      if (same) { matching++; dealloc = d.fn.v; }
-    }
-    if (matching != 1) dealloc = NONE;
-    free(dels.p);
+    u32 dealloc = placementDealloc(x.newPoint, Str("operator delete"), sig);
     u32 from = prog.inits.n, cnt = v.n;
     for (u32 i = 0; i < v.n; i++) prog.inits.push(v[i]);
     free(v.p);
@@ -16768,6 +16883,11 @@ struct Sema {
     if (e == NONE || fuel == 0) return;
     TExpr& x = prog.exprs[e];
     if (openOrder(x.kind) && x.seq == Seq::Unset) x.seq = o;
+    // S65: the arguments of a replaceable form with a new-placement, indeterminately sequenced ([expr.call]/8), the bound's
+    // evaluation among them for an array; the order left unset with fewer than two
+    if ((x.kind == TK::NewObj || x.kind == TK::NewArray) && x.seq == Seq::Unset &&
+        (x.a != NONE) + (x.kind == TK::NewArray && x.b != NONE) + (x.c != NONE) >= 2)
+      x.seq = o;
     if (x.kind == TK::Call || x.kind == TK::MCall || x.kind == TK::Ctor || x.kind == TK::Inherit)
       for (u32 i = 0; i < x.argsN; i++) seqExpr(prog.args[x.argsFrom + i], o, fuel - 1);
     if (x.kind == TK::Build || x.kind == TK::PlacementNew || x.kind == TK::NewObj || x.kind == TK::NewArray)

@@ -6,10 +6,14 @@
 // [new.delete.array]) without a definition, which no program calls (an allocating new-expression and a
 // call by the operator-function-id stop); the non-allocating forms ([new.delete.placement]) constexpr and
 // defined, as /2, /3, /7, /9 specify them, though a placement new-expression performs operator new(size_t,
-// void*) itself, which may not be displaced (/1; DESIGN.md component 7). What the subset cannot declare,
-// std::nothrow (an extern const variable), std::new_handler (a pointer to function type) with
-// get_new_handler and set_new_handler, and std::launder (a function template), is left out: a program
-// that names one of them stops as not in the reference yet (component 12), never as ill-formed. The
+// void*) itself, which may not be displaced (/1; DESIGN.md component 7). std::nothrow, which [new.syn]
+// declares `extern const nothrow_t nothrow;` (an extern declaration, outside the subset), is defined here as
+// an inline const variable: one entity with external linkage ([basic.link]/3.2, [basic.def.odr]/15), not
+// usable in constant expressions ([expr.const.init]/6: not of integral or enumeration type), initialized by
+// the explicit defaulted default constructor in a direct-list-initialization (component 12's [D]). What the
+// subset cannot declare, std::new_handler (a pointer to function type) with get_new_handler and
+// set_new_handler, and std::launder (a function template), is left out: a program that names one of them
+// stops as not in the reference yet (component 12), never as ill-formed. The
 // what() strings are libstdc++'s; hardware_destructive_interference_size and
 // hardware_constructive_interference_size are 64, Clang's and GCC's on x86_64 (policy entries of
 // component 12). The special members of bad_alloc and bad_array_new_length are implicitly declared
@@ -38,6 +42,7 @@ namespace std {
   enum class align_val_t : size_t {};
 
   struct nothrow_t { explicit nothrow_t() = default; };
+  inline const nothrow_t nothrow{};
 
   inline constexpr size_t hardware_destructive_interference_size = 64;
   inline constexpr size_t hardware_constructive_interference_size = 64;

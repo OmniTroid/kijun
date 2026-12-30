@@ -1466,9 +1466,10 @@ def dtorName (st : State) (obj : Expr) (arrow memberAccess : Bool) (ts : List To
   | rest => fail rest "'~' is followed by a type-name or a computed-type-specifier in a destructor name ([expr.prim.id.unqual], [expr.unary.op]/10)"
 
 /-- S62: the names of [new.syn] the implementation's <new> does not declare, which the subset cannot express
-(DESIGN.md component 12): `nothrow` (an extern const variable), `new_handler` (a pointer to function type) with
-`get_new_handler` and `set_new_handler`, and `launder` (a function template). -/
-def newOmitted : List String := ["nothrow", "new_handler", "get_new_handler", "set_new_handler", "launder"]
+(DESIGN.md component 12): `new_handler` (a pointer to function type) with `get_new_handler` and `set_new_handler`, and
+`launder` (a function template). S65: `nothrow` is declared, an inline const variable (component 12's [D]), so a program
+that names it without <new> (with only <typeinfo>, which does not include <new>) names nothing, as for any other name. -/
+def newOmitted : List String := ["new_handler", "get_new_handler", "set_new_handler", "launder"]
 
 /-- S62: the stop for a use of one of them, which a lookup did not find: whether it names the library's entity, which
 the header leaves out (or, with only <typeinfo> included, which [res.on.headers]/1 lets a header declare), is not
