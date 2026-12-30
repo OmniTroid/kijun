@@ -456,7 +456,15 @@ subset can do observes them: the subset has no way to replace a global allocatio
 - *No array allocation overhead* ([expr.new]/21's `x`, unspecified): `operator new[]` gets the size of the array object, and the
   result is the address it returns. Not observable in the subset, which can neither replace the global allocation functions
   ([replacement.functions]) nor compare the storage's address with the result's; Clang's and GCC's binaries add 8 bytes for an
-  array of a class with a non-trivial destructor (the Itanium array cookie, probed with replacement functions, S64). For the
+  array of a class with a non-trivial destructor (the Itanium array cookie, probed with replacement functions, S64). **S67**:
+  a call of `operator delete[]` by its operator-function-id makes the overhead observable (its pointer argument must represent
+  the address of the block, [new.delete.array]/9, and its size argument the size requested, /10), so the entry is now the
+  Itanium C++ ABI's array cookie (2.7), as Clang and GCC: `max(sizeof(std::size_t), alignof(T))` bytes before the elements when
+  the element type, through nested arrays, has a non-trivial destructor, none otherwise (`arrayCookie`; C++ `Machine::arrayCookie`):
+  `operator delete[](new S[2])` for such an `S` is undefined (Clang's and GCC's binaries abort in `free()`, their
+  AddressSanitizer reports "attempting free on address which was not malloc()-ed"), `operator delete[](new int[2])` is defined.
+  Nothing else observes it: the machine performs `operator new[]` and the delete-expressions, whose sized deallocation function
+  is passed the size `operator new[]` was (S65's entry below). For the
   non-allocating form `operator new[](std::size_t, void*)` (S66) it is no policy but a rule: /17 allows a size argument greater
   than the array's only when "the allocation function is not a non-allocating form", and /21's example excepts "the library
   function `operator new[](std::size_t, void*)`" from the overhead, so the result of an array placement new-expression is its
@@ -465,6 +473,19 @@ subset can do observes them: the subset has no way to replace a global allocatio
   ([expr.delete]/9); for the other element types the draft leaves it unspecified, and the policy selects `operator
   delete[](void*)`, as Clang 21 and GCC 16 call `_ZdaPv` there and `_ZdaPvm` with the cookie's size otherwise (probed with
   replacement functions, S64). Not observable either, the machine performing both.
+
+**[D] (S67) Policy entries of calls of the allocation and deallocation functions by their operator-function-ids**, none with a
+command-line option:
+- *Allocation never fails* (S63's entry) for these calls too: `operator new(n)` and the others never throw `std::bad_alloc`
+  and the nothrow forms never return null; a request beyond the maximum size of an object (S64's `maxObjectSize`) is a `limit`
+  outcome, never attempted. The calls are never omitted or combined ([expr.new]/15 concerns new-expressions only).
+- *The default new alignment* (`__STDCPP_DEFAULT_NEW_ALIGNMENT__`, [cpp.predefined]): 16, Clang 21's and GCC 16's on x86-64
+  (probed, S67), so the storage an allocation function without an alignment parameter returns is aligned to 16 bytes (above
+  [basic.stc.dynamic.allocation]/3's minimum: aligned for every object without new-extended alignment of the requested size,
+  or for `operator new[]` no larger), and that of one with an alignment parameter to the larger of 16 and its argument
+  (`defaultNewAlignment`, `Alloc.storageAlign`; C++ `Alloc::storageAlign`). Every type of the subset has an alignment of at most
+  16, so a placement new-expression into such storage that the object fits is always aligned.
+- *The array allocation overhead* is the Itanium array cookie (S64's entry above, changed by S67).
 
 **[D] (S65) Policy entries of the nothrow and alignment forms**, none with a command-line option:
 - *Valid alignment values* ([new.delete.general]/1, [basic.align]/4: those of the fundamental types and an
@@ -834,6 +855,26 @@ constant-evaluated, constant and not.
   delete[](void*, void*)` (no action) and leaves the storage without an object (`vacateArray`). Considered: a node of its own
   beside `placementNew`; rejected because the bound, the elements' initializations, the hypothetical element of /9 and the
   exception path are `newArray`'s, and the allocating forms' trees are unchanged (`pl = none`, `Formal/ArrayPlacement.lean`).
+- **[D]** (S67) Calls of the replaceable global allocation and deallocation functions by their operator-function-ids
+  ([over.call.func], [new.delete.single], [new.delete.array]) are a node of their own, `TExpr.allocCall` (C++ `TK::AllocCall`):
+  whether the function allocates, whether its name is the array form's, the selected parameter-type-list (C++ two bits per
+  parameter, `AllocParam`), the `FunId` (`none` for an implicit declaration of [basic.stc.dynamic.general]/2, MODEL.md 3's S67
+  [D]), the arguments converted to the parameters and their order, which the sequencing step writes as for any call. The
+  machine performs them: an allocation function makes a new allocation of the requested size that holds no object
+  (`allocStorage`; `Alloc.call` with the size and the family, `Alloc.noObj`, S65's `Alloc.align`) and gives `void*` to its
+  start; a deallocation function checks the preconditions of [new.delete.single]/10, /11, /17, /18 and [new.delete.array]/9,
+  /10, /15, /16 on the storage of such calls and of new-expressions (`deallocCall`) and deallocates it (`kill`). The
+  non-allocating `operator delete` forms are ordinary calls of <new>'s definitions; the non-allocating `operator new` forms
+  stop ([intro.object]/16). Considered: an ordinary `.call` to a function the machine performs, as the implementation's
+  library's member functions are recognized (`Env.implFun`); rejected because the implicit declarations have no `FunId` (no
+  call node could name them) and the header's replaceable functions have no definitions (`Program.def?` finds none, and
+  [basic.def.odr]'s check of called functions would need an exception), and a node of its own leaves every `.call`'s tree, its
+  sequencing and its proofs unchanged (`Formal/AllocCall.lean`'s `seq_allocCall`, `kids_allocCall`). Storage that holds no
+  object (MODEL.md 9.1's S67 [D]): the allocation's type is `void`, with no cells; the pointer to its start compares, converts to
+  and from `void*` and is passed on, and every operation whose definedness depends on the objects implicit object creation
+  chose ([intro.object]/13, /14, /16) stops (MODEL.md 9.4's S67 [I]: `noObjStop` in `liveAlloc` and `fromVoid`, `inCallStorage`
+  in `ptrAdd`); a placement new-expression whose placement argument points to its start creates its first object there
+  (`placeFirst`, `firstObj`), after which the allocation is that object's, as S62's and S66's placements in any storage.
 - Angelic rules (implicit object creation, integer-to-pointer) use
   candidate-set narrowing.
 - Evaluation contexts form a stack ([expr.const.reflect]/5). Effects on the
@@ -1047,7 +1088,12 @@ of [new.delete.placement] `constexpr` and defined (`return ptr;`, an empty body)
   included (or its unit added) would get `std::exception` twice; it needs the units preprocessed with the program's include
   guards (CLAUDE.md "Next"). Explicit calls by operator-function-ids still stop (S65 lifted the nothrow and alignment forms,
   below; S66 the array placement new-expressions of `operator new[](std::size_t, void*)`, whose placement argument points to an
-  array object of the allocated type).
+  array object of the allocated type). **S67**: the header's replaceable allocation and deallocation functions are callable by
+  their operator-function-ids (component 7's S67 [D]), and without `<new>` their implicit declarations of
+  [basic.stc.dynamic.general]/2 whose parameter types a program can name; the header is unchanged. Its non-allocating
+  `operator delete(void*, void*)` and `operator delete[](void*, void*)` are called as any function, its definitions doing
+  nothing; an explicit call of `operator new(std::size_t, void*)` or `operator new[](std::size_t, void*)` stops, its invocation
+  implicitly creating objects in the storage it returns ([intro.object]/16, docs/UNCLEAR.md).
 - **[D]** (S65) `std::nothrow`: [new.syn] declares it `extern const nothrow_t nothrow;`, an extern declaration, outside the
   subset; the header defines it `inline const nothrow_t nothrow{};` instead: one entity with external linkage
   ([basic.link]/3.2: const but inline), of static storage duration, not usable in constant expressions (not potentially-constant,
@@ -1311,7 +1357,9 @@ Where the work actually stands, and what was deliberately done out of order:
   array delete expressions, with bounds evaluated at run time, `std::bad_array_new_length` and arrays of no elements, in both
   parsers, semantic analysis, the machine and the constant mode, no event, read or schema field new (S64), and the nothrow and
   alignment forms of both with `std::nothrow`, floating-point bounds and `new T[]()` (S65), and array placement new-expressions
-  of `operator new[](std::size_t, void*)` in place of an array object of their type (S66), and so is
+  of `operator new[](std::size_t, void*)` in place of an array object of their type (S66), and calls of the replaceable global
+  allocation and deallocation functions by their operator-function-ids, with storage that holds no object and placement
+  new-expressions creating its first object (S67), and so is
   overloading of functions, member functions,
   constructors and assignment operators (S3, S4); templates are not.
 - Step 1 is built for what the subset uses (S6):

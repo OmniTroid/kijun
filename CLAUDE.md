@@ -156,7 +156,9 @@ DESIGN.md, build order).
   new-expressions and delete-expressions of single objects with dynamic storage duration (S63, below); and array new-expressions
   and array delete expressions (S64, below); and the nothrow and alignment forms of new-expressions with `std::nothrow`,
   floating-point bounds, `new T[]()`, and no zero-initialization of subobjects user-provided constructors initialize (S65,
-  below); and array placement new-expressions in place of an array object of their type (S66, below).
+  below); and array placement new-expressions in place of an array object of their type (S66, below); and calls of the
+  replaceable global allocation and deallocation functions by their operator-function-ids, with storage that holds no object
+  (S67, below).
   `tests/run/run.py` checks each
   program's result against its expectation and against binaries built by the
   compilers.
@@ -1892,10 +1894,48 @@ DESIGN.md, build order).
   (Clang and GCC, 2 probes), `constexpr-placement-new-array-invalid-length` (Clang and GCC), `constexpr-placement-new-array-other-bound`
   (GCC), `constexpr-placement-new-array-no-elements` (Clang and GCC). docs/UNCLEAR.md: [expr.delete]/2 for an array placement
   new-expression's result in an array new-expression's storage, [basic.life]/2 with [expr.new]/8 for an array of no elements.
-- Next: explicit calls of the allocation and deallocation functions by their operator-function-ids (`later-operator-new-call.cpp`,
-  `later-new-array-operator-call.cpp`), which need storage without objects, with implicit object creation ([intro.object]) and
-  byte-level storage, which would also lift S66's stops on array placement new-expressions in the storage of objects of other
-  types (`later-new-array-placement-other-bound.cpp`, `-element-type`, `-non-array`, `-middle`); then the library's unit of `<new>` for `std::bad_array_new_length` without the header
+- Calls of the replaceable global allocation and deallocation functions by their operator-function-ids, and storage without
+  objects (S67, DESIGN.md components 1, 7 and 12, MODEL.md 3, 9.1, 9.2, 9.4 and 14): `operator new`, `operator new[]`,
+  `operator delete`, `operator delete[]`, unqualified or after `::`, are an id-expression in both parsers (`Expr.allocFn`, C++
+  `EKind::AllocFn`, `Parse.allocFnId`; S62's stop gone), only as a call's postfix-expression (else a stop); after a
+  nested-name-specifier naming a namespace or a class ill-formed ([basic.stc.dynamic.general]/1, `std::operator new` too); no
+  event, read or schema field. Semantic analysis: overload resolution among <new>'s declarations at the point or, without them,
+  the implicit declarations of [basic.stc.dynamic.general]/2 whose parameter types a program can name (`implicitAllocParams`,
+  `Env.selectAllocFn`; MODEL 3's [D]: no `FunId`); the replaceable forms (plain, sized, nothrow, aligned, single and array) are
+  `TExpr.allocCall` (C++ `TK::AllocCall`, `AllocParam`; its arguments visited by every walker of a call's), sequenced as a call
+  ([expr.call]/8); `operator delete(void*, void*)` and `operator delete[](void*, void*)` ordinary calls of <new>'s definitions;
+  an explicit call of `operator new(std::size_t, void*)` or its array form stops ([intro.object]/16: its invocation implicitly
+  creates objects). `whyNot` gives `call` ([expr.const.core]/2: not constexpr), so constant expressions with them are ill-formed.
+  The machine (DESIGN component 7's S67 [D]): an allocation function makes an allocation of the requested size holding no object
+  (`allocStorage`; `Alloc.call` with size and family, `Alloc.noObj`, S65's `Alloc.align`; a zero-size request distinct and
+  non-null; beyond the maximum object size a limit); its `void*` compares, converts back and is passed on; `fromVoid` to an object
+  type, every access (`liveAlloc`'s `noObjStop`) and pointer arithmetic leaving the first object (`inCallStorage`) stop, implicit
+  object creation's choice not being made (MODEL 9.4's [I]: never undefined where a choice could make it defined); a single or array
+  placement new-expression at the storage's start creates its first object when it fits (`placeFirst`, `firstObj`; else a stop),
+  its exception path leaving the storage empty again (`emptyAgain`); a deallocation function checks [new.delete.single]/10, /11,
+  /17, /18 and [new.delete.array]/9, /10, /15, /16 on calls' and new-expressions' storage (`deallocCall`: family, block start,
+  alignment, size, not already deallocated) and deallocates (`Alloc.callFreed`), ending the objects' lifetimes without destructors.
+  [I]s (docs/UNCLEAR.md): a delete-expression of a placement new-expression's result in such storage satisfies [expr.delete]/2
+  (reading (a)), its sized `operator delete` checked against the replaceable call's size; the call's pointer converted after the
+  first object's creation points to it; zero created objects still give a pointer to the storage's start. Policy entries (DESIGN
+  component 1): allocation never fails, default new alignment 16, and S64's "no array allocation overhead" changed to the Itanium
+  array cookie (observable now by `operator delete[](new S[2])` for an `S` with a non-trivial destructor: undefined, as the
+  compilers' binaries abort). Behaviour changes: `later-operator-new-call.cpp` and `later-new-array-operator-call.cpp` (stops) are
+  `operator-new-call.cpp` and `operator-new-array-call.cpp`, exit 0; every other outcome, message, layout and log of both tools is
+  unchanged (snapshot compared). Tests: 29 run, 12 ill-, 20 ub-, 10 later- (`later-operator-new-*`). `Formal/AllocCall.lean`
+  (`allocFnId_plain`, `allocFnId_array`, `implicitAllocParams_new`, `_delete`, `_no_align`, `kids_allocCall`, `whyNot_allocCall`,
+  `allocCall_not_machine`, `seq_allocCall`, `allocStorage_spec`, `allocStorage_noObj`, `liveAlloc_noObj`, `deallocCall_null`,
+  `deallocCall_size`, `firstObj_spec`, `firstObj_large`) proves the cheap properties; `Formal/RefGlv.lean`'s `derefPtr_live`
+  restated; `constInit_mono` holds unchanged. No compiler deviation found. docs/UNCLEAR.md: [expr.delete]/2's entry updated,
+  [intro.object]/14, /16 (three entries), [basic.stc.dynamic.allocation]/2 for an object larger than the storage,
+  [new.delete.single]/11's "allocation function that returned ptr".
+- Next: implicit object creation with byte-level storage ([intro.object]/13, /14, /16, MODEL 9.4's candidate sets): the accesses
+  S67 stops on (`later-operator-new-access-before-object.cpp`, `-pointer-before-placement`, `-placement-arithmetic`,
+  `-placement-offset`, `-zero-size-indirection`, `-delete-expression-cast`, `-non-allocating-call`, `-placement-other-type`), S66's
+  stops on array placement new-expressions in the storage of objects of other types (`later-new-array-placement-other-bound.cpp`,
+  `-element-type`, `-non-array`, `-middle`), arrays of `unsigned char` and `std::byte` providing storage
+  (`later-placement-new-unsigned-char-storage.cpp`), objects of other types in an object's storage
+  (`later-placement-new-other-type.cpp`), `std::launder` (`later-placement-new-launder.cpp`); then the library's unit of `<new>` for `std::bad_array_new_length` without the header
   (`later-new-array-bad-length-without-header.cpp`), with the library units preprocessed with the program's include guards of the
   implementation's headers (DESIGN.md component 12); a type with new-extended alignment (with `alignas`, /20's second
   resolution); later bounds other than literals
@@ -1905,10 +1945,8 @@ DESIGN.md, build order).
   delete-expression of a pointer to an array type (`later-delete-pointer-to-array.cpp`) and of a pointer converted from `void*` to
   another type; a program's replacement of the
   global allocation functions and class-specific ones (`later-new-replacement.cpp`, `later-new-class-allocation-function.cpp`,
-  [replacement.functions], [class.free]); then storage provided by
-  arrays of `unsigned char` and `std::byte` and objects of other types in an object's storage, which need byte-level memory
-  (`later-placement-new-unsigned-char-storage.cpp`, `later-placement-new-other-type.cpp`), with `std::launder`
-  (`later-placement-new-launder.cpp`) and base class subobjects (`later-placement-new-base-subobject.cpp`); the placement new
+  [replacement.functions], [class.free]), with the address of an allocation function (`later-operator-new-address.cpp`); then
+  placement new-expressions into base class subobjects (`later-placement-new-base-subobject.cpp`); the placement new
   stops S62 leaves (an object under construction or destruction, a const-qualified type in a subobject's storage, past-the-end
   arguments); `~decltype(...)` in destructor names with `decltype`
   (GCC 16 rejects `u.s.~decltype(u.s)()`, Clang accepts it); then the rest of slice 4 of the constant evaluation of calls

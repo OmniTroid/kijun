@@ -912,6 +912,22 @@ recorded by its `FunId`; the placement argument copy-initialized to `void*` ([ex
 exception path is the matching placement one /30 selects (`Env.placementDealloc`: `operator delete[](void*, void*)`,
 [new.delete.placement]/9, /10, which is no usual deallocation function). The other array new-placements keep S64's stop.
 
+**[D]** (S67) An id-expression whose unqualified-id is the operator-function-id `operator new`, `operator new[]`, `operator delete`
+or `operator delete[]` ([over.oper.general]/1), unqualified or after `::`, is `Expr.allocFn` (C++ `EKind::AllocFn`) with its point,
+and the parser classifies the name as the global scope's declarations of it: <new>'s where it precedes the point (events and
+`FunId`s as S62's), and otherwise nothing, which stands for the implicit declarations of [basic.stc.dynamic.general]/2 ("These
+implicit declarations introduce only the function names ..."; no event, no entry, no `FunId`, as S62 to S66's): semantic analysis
+takes them as candidates by their parameter-type-lists (`implicitAllocParams`: `operator new(std::size_t)`, `operator
+delete(void*)`, `operator delete(void*, std::size_t)` and the array counterparts; those with a parameter of type
+`std::align_val_t` are never viable without a declaration of that name, /2's note) and records `none`. No other scope can declare
+these names in the subset: a program's declaration of an operator function other than `operator=` stops at its declarator, so a
+replacement function ([replacement.functions]) at namespace scope and a class-specific one ([class.free]) are stops, and a
+using-declarator naming an operator function too; so the unqualified lookup, argument-dependent lookup (whose associated
+namespaces hold none, /1) and `::`'s qualified lookup find one set, and a nested-name-specifier nominating a named namespace or
+a class before the operator-function-id finds nothing (ill-formed, [basic.lookup.general]/1; `std::operator new` too). The name
+is used only as the postfix-expression of a call (its address and references to it stop). No event, read or schema field: every
+log of a program without such a call is unchanged.
+
 ## 4. Types and expressions: three relations
 
 ```
@@ -2086,6 +2102,57 @@ are one value, a pointer to the first element of the array object that occupies 
 (`Alloc.arrayNew`), so an array delete expression of either destroys the new elements and deallocates the storage; of one into
 storage that is not an array new-expression's own array object (automatic, static, a member of a dynamic object) it is
 undefined by /2 (`Alloc.dynamic`, `Alloc.arrayNew` kept by the reuse: `Formal/ArrayPlacement.lean`'s `reusedAlloc_*`).
+
+**[D]** (S67) Storage that holds no object (`TExpr.allocCall`, C++ `TK::AllocCall`; DESIGN.md component 7's S67 [D]). A call of
+a replaceable allocation function by its operator-function-id evaluates its arguments in the order recorded ([expr.call]/8), an
+alignment argument that is not a valid alignment value undefined ([new.delete.general]/1, S65's policy), a size beyond the
+maximum size of an object a `limit` (DESIGN.md component 1), and makes a new allocation (`allocStorage`): of type `void` with no
+cells, holding no object (`Alloc.noObj`, C++ `Alloc::noObj`), with the size argument and the family (`Alloc.call`, `operator new` or
+`operator new[]`) and the alignment argument if any (S65's `Alloc.align`), live, never reused; its value is a pointer to its start
+(`Ptr.whole a [] false`), distinct for every call, a request for zero size included ([basic.stc.dynamic.allocation]/2). [D]
+Considered: an allocation of type "array of n unsigned char" (an object, which the storage is not, and every access through it
+would be defined); a field `Alloc.storage` with the size only, the family in `Alloc.arrayNew` (rejected: `arrayNew` says an array
+new-expression's array object, which [expr.delete]/2 tests). That pointer compares (`ptrCmp`: by allocation and offset, so equal
+to itself and to the placement new-expression's result converted to `void*`), converts to and from `void*` and is passed on;
+`fromVoid` to an object type stops (the choice of the "suitable created object", MODEL 9.4's S67 [I]), and so does every access
+to such storage (`liveAlloc`'s stop, `noObjStop`). A placement new-expression, single (S62) or array (S66), whose placement
+argument points to the start of such storage creates its first object there when it fits (`placeFirst`, `firstObj`: its size at
+most the size requested, its alignment at most the storage's, `Alloc.storageAlign`, DESIGN.md component 1's default new
+alignment): the allocation takes the allocated type and its cells, indeterminate ([basic.indet]/1), and holds an object of dynamic
+storage duration ([expr.new]/10) that nothing destroys implicitly; one that does not fit stops (docs/UNCLEAR.md: the draft names
+no rule for an object larger than the storage; both compilers' AddressSanitizer report an overflow). When its initialization ends
+by an exception, the storage holds no object again (`emptyAgain`, [expr.new]/27: `operator delete(void*, void*)` does nothing).
+Afterwards the allocation behaves as one S62's placement made: an explicit destructor call ends the object's lifetime (S61's
+`Alloc.ended`), a second placement new-expression of the same type transparently replaces it (S62's `placeTarget`), one of another
+type stops, pointer arithmetic from the object at the start that leaves it stops (`inCallStorage` in `ptrAdd`: implicit object
+creation may have made it an element of an array, [intro.object]/2, docs/UNCLEAR.md), arithmetic within its subobjects is as
+anywhere. A call of a replaceable deallocation function (`deallocCall`): the null pointer value does nothing
+([basic.stc.dynamic.deallocation]/4); otherwise undefined, with the precondition in the message ([new.delete.single]/10, /11, /17,
+/18, [new.delete.array]/9, /10, /15, /16, [structure.specifications]/3.4), for a pointer into storage no allocation function
+allocated (automatic, static, temporaries, a non-allocating form's), storage already deallocated, storage of the other family
+(`operator new` storage, a call's or a single-object new-expression's, `Alloc.dynamic`; `operator new[]` storage, a call's or an
+array new-expression's, `Alloc.arrayNew`), a pointer that does not represent the block's start (an interior address; an array
+new-expression's elements after the policy's Itanium array cookie, `arrayCookie`, DESIGN.md component 1), a missing, unexpected or
+different alignment argument (`Alloc.align`), a size argument other than the one the allocation function was passed (a call's, the
+allocated type's size for a single-object new-expression's, n times the element size plus the cookie for an array
+new-expression's). Then the storage is deallocated (`kill`, `Alloc.callFreed` for the messages of later uses): the lifetimes of the
+objects in it end without destructor calls ([basic.life]/1.4, /5), later indirections are [basic.compound]/6's (`liveAlloc`),
+comparisons S53's [I]. A delete-expression of a pointer into storage an allocation function call returned: holding no object, a stop
+(whether a new-expression's pointer value is there depends on implicit object creation; one converted from the call's `void*` stops
+before anyway); holding the object a placement new-expression created at its start, **[I]** (docs/UNCLEAR.md, [expr.delete]/2's
+entry, reading (a)) "a pointer value that resulted from a previous non-array new-expression" (the placement new-expression is
+one), so the destructor runs as for S63's and then [expr.delete]/9's `operator delete(void*, std::size_t)` with the block's
+address and the size of the deleted object, undefined unless the storage is `operator new`'s, requested for that size
+([new.delete.single]/10, /11; **[I]** docs/UNCLEAR.md: "the allocation function that returned ptr" is the replaceable one, not
+the non-allocating form the placement new-expression called); an array delete expression of any pointer into such storage is
+undefined by [expr.delete]/2 (no array new-expression whose allocation function was not a non-allocating form gave it). **[I]**
+(docs/UNCLEAR.md) A pointer the allocation function returned, converted after a placement new-expression created an object at the
+start of the storage, points to that object, as [basic.life]/9 has it for an implicitly created object of its type the new one
+transparently replaces ([intro.object]/14, /16): the machine's pointer to the storage's start and to the object are one value; a
+conversion to a type of which no object pointer-interconvertible with it exists there stops. An allocation that no such call made
+behaves exactly as before (`Formal/AllocCall.lean`: `allocStorage_spec`, `allocStorage_noObj`, `liveAlloc_noObj`,
+`deallocCall_null`, `deallocCall_size`, `firstObj_spec`, `firstObj_large`; `Formal/RefGlv.lean`'s `derefPtr_live` restated with
+`noObj` false).
 
 **[D]** (S65) Zero-initialization before aggregate initialization (S64's found, not fixed, now fixed): an element or member
 copy-initialized from `{}` whose class has a user-provided default constructor, or initialized by an initializer-clause through
@@ -3323,6 +3390,17 @@ to the first element ("placement new would change type of storage", catalogue `c
 pointing to the array object itself (`tests/run/constexpr-new-array-placement-array-pointer.cpp`); GCC accepts an array of
 another bound in place of an array (catalogue `constexpr-placement-new-array-other-bound`).
 
+**[D]** (S67) Calls of the replaceable global allocation and deallocation functions by their operator-function-ids are
+invocations of functions that are not constexpr ([new.delete.single], [new.delete.array] declare none `constexpr`): `whyNot` gives
+`call` for `TExpr.allocCall` (`Formal/AllocCall.lean`'s `whyNot_allocCall`), a rule ([expr.const.core]/2), so a constant
+expression that calls one is not one, ill-formed where one is required (static_assert-declarations, constexpr variables,
+enumerators), a namespace-scope variable so initialized dynamically initialized; the machine's constant mode, meeting one in a
+constexpr function's body, gives the same (`notConst .call`), `operator delete(nullptr)` included. Clang 21 and GCC 16 reject
+all of them in static_assert-declarations and constexpr variables (Clang's note: "cannot allocate untyped memory in a constant
+expression"); in an enumerator Clang folds the call as a GNU extension, which `-pedantic-errors` rejects. The non-allocating
+deallocation functions, <new>'s constexpr definitions, are ordinary constexpr calls; an explicit call of a non-allocating
+allocation function stops at semantic analysis (9.1's S67 [D]).
+
 ### 9.3 Nondeterminism in reference mode
 
 A **chooser** `ρ` resolves every unspecified choice. It assigns each allocation
@@ -3362,6 +3440,28 @@ exposure: any pointer-to-integer conversion, and any integer read of pointer fra
 `g` is consistent with every operation jointly when operations constrain
 different choices at once, and `K` is capped by a policy limit. Missed
 undefined behavior is possible.
+
+**[I]** (S67) The subset's current approximation of implicit object creation ([intro.object]/13, /14, /16; in this draft /13
+creates, /14 produces "a pointer to a suitable created object", /16 lists the operations) is coarser than the candidate sets
+above: the storage a call of a replaceable allocation function returns holds no object (9.1's S67 [D]), and every operation whose
+definedness depends on which objects were created there, or which of them the pointer points to, stops as not in the reference
+yet: an access (`liveAlloc`'s `noObjStop`), a conversion of the pointer from `void*` to an object type (`fromVoid`), pointer
+arithmetic from the object a placement new-expression created at the start of such storage that leaves it (`inCallStorage`), a
+conversion to a type no object of which is pointer-interconvertible with that object, a delete-expression while it holds no object,
+an explicit call of a non-allocating `operator new` form. What remains is defined for every choice (operations that read no
+object: comparisons, copies, `void*` conversions, deallocation, a placement new-expression creating the first object) or undefined
+for every choice (a deallocation function's preconditions, which are about the block and the call, not the objects; uses after
+deallocation, [basic.compound]/6; [expr.delete]/2 for an array delete expression), so Lemma A1's direction holds trivially: no
+undefined behaviour is reported that some choice would make defined, `K` never being narrowed (a stop is not a report). The one
+reading taken without a stop is that the pointer converted after the first object's creation points to it (9.1's S67 [I],
+docs/UNCLEAR.md), which every choice that creates an object of its type there gives. A placement new-expression's own invocation
+of `operator new(std::size_t, void*)`, which /16 makes implicitly create objects too, is still taken to create none (S62's model,
+the empty set, docs/UNCLEAR.md). What the candidate-set rule would need: byte-level storage (bytes with provenance, the
+object representations of [basic.types.general]/4), so that a candidate set of implicit-lifetime objects (`K_0`: every set of
+implicit-lifetime objects that fits the region, with every pointer to an object at its start) can be narrowed by each access's
+type and offset, arrays of `unsigned char` and `std::byte` providing storage ([intro.object]/3), `std::memcpy`, `std::launder`, and
+a policy limit on `K`; then the accesses this slice stops on run, and S66's stops on objects of other types in an object's storage
+too (CLAUDE.md "Next").
 
 ### 9.5 What the reference executor establishes
 
@@ -4846,6 +4946,23 @@ Destructors and the end of lifetimes (`destroyObj`, `fullExprD` and `destroyAll`
   initializations, /9's hypothetical element, /26's destructor and the constant bound's checks (/8.1: an invalid constant bound
   ill-formed whatever the form) are the allocating form's; the exception path's deallocation function `operator delete[](void*,
   void*)` (/30). The machine: 9.1's S66 [D] and [I]s; the constant mode: 9.2's.
+- **[D]** (S67) Calls of the global allocation and deallocation functions by their operator-function-ids ([over.call.func]/1, /3,
+  [new.delete.single], [new.delete.array], [new.delete.placement]). Parsing (both parsers): S62's stop in a primary-expression is
+  `Expr.allocFn` (C++ `EKind::AllocFn`, `Parse.allocFnId`), unqualified or after `::` (before S67 the parsers took `::` only before an identifier),
+  `operator new[]` and `operator delete[]` with their brackets; after a nested-name-specifier nominating a namespace or a class,
+  ill-formed (3's S67 [D]). Semantic analysis (`.call (.allocFn n point) args`, C++ `Sema::allocFnCall`): overload resolution
+  among the global scope's functions at the point, <new>'s or the implicit declarations (`Env.globalFns`, `implicitAllocParams`,
+  `Env.selectAllocFn`, S65's `Env.selectAlloc` with a call's messages; C++ the same loop), each argument converted to its
+  parameter (`elabArg`, C++ `arg`); a braced argument stops; the non-allocating `operator new` forms stop ([intro.object]/16), the
+  non-allocating `operator delete` forms are `TExpr.call` of <new>'s definitions, the replaceable ones `TExpr.allocCall` (C++
+  `TK::AllocCall`: `value` bit 0 allocating, bit 1 array name, `value2` the parameters, two bits each, `AllocParam`; `fn`; the
+  arguments in `args`, `argsFrom`, `argsN`, so every walker that visits a call's arguments visits them: `kidsOf`, `callsImpl`,
+  `refCasts`, `typeidUses`, `odrUses`, `exprCalls`, `seqExpr`), a prvalue of type `void*` or `void`; `allocFn` anywhere else
+  stops. The sequencing step treats it as a call ([expr.call]/8: `fix`, C++ `openOrder`); `TExpr.numberExt` numbers its arguments'
+  extended temporaries as a call's; `TExpr.kids` gives its arguments (`Formal/AllocCall.lean`'s `seq_allocCall`,
+  `kids_allocCall`). The machine: 9.1's S67 [D] and [I]s; the constant mode: 9.2's. What the machine decides: the storage of the
+  calls (`allocStorage`), their deallocation and its preconditions (`deallocCall`), the first object in such storage
+  (`placeFirst`, `firstObj`, `emptyAgain`), and the stops of implicit object creation (`noObjStop`, `fromVoid`, `inCallStorage`).
 - A pure-specifier on a destructor or another
   member function that is not virtual is ill-formed ([class.mem.general]/17); since a function is
   virtual also by overriding ([class.virtual]/1), that is decided at the class's closing brace
@@ -7797,6 +7914,9 @@ Interim simplifications, each to be replaced as the build order advances:
   ([new.delete.single]/11, [new.delete.array]/10), the value of a floating-point bound before its conversion;
   (S66) the target of an array placement new-expression (`placeArrayTarget`), whether an invalid bound with the non-allocating
   form gives the null pointer value, the reuse of the array object's storage and the vacant places an exception leaves;
+  (S67) the storage of a call of an allocation function by its operator-function-id (`allocStorage`), the preconditions of a
+  deallocation function called so (`deallocCall`, the policy's array cookie, `arrayCookie`), the first object a placement
+  new-expression creates in such storage (`placeFirst`), and where implicit object creation's choice makes it stop;
   that an object with static storage duration of class type that a constructor initializes
   dynamically starts Unconstructed, from `TGlobal.unconstructed`, and the places of a plan of
   destruction's states (before the body, after `DtorPlan.members` of its parts, at the end);
