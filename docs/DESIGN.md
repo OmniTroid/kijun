@@ -462,6 +462,20 @@ subset can do observes them: the subset has no way to replace a global allocatio
   delete[](void*)`, as Clang 21 and GCC 16 call `_ZdaPv` there and `_ZdaPvm` with the cookie's size otherwise (probed with
   replacement functions, S64). Not observable either, the machine performing both.
 
+**[D] (S65) Policy entries of the nothrow and alignment forms**, none with a command-line option:
+- *Valid alignment values* ([new.delete.general]/1, [basic.align]/4: those of the fundamental types and an
+  implementation-defined set): every power of two that `std::size_t` represents (`validAlignment`; C++
+  `Machine::validAlignment`). An alignment argument of an allocation function that is not one (`0`, `3`) is undefined. Clang's
+  and GCC's binaries (libc++, libstdc++) throw `std::bad_alloc` for `3` and `0` (probed, S65); GCC accepts `alignas` up to
+  2^28, Clang more, which the subset cannot write.
+- *The nothrow forms never fail* (S63's entry: allocation never fails), so `operator new(std::size_t, const std::nothrow_t&)`
+  and the other nothrow forms never return null ([new.delete.single]/6); the null result of [expr.new]/22 is reached only
+  through an invalid bound ([expr.new]/8.2.1), where no allocation function is called.
+- *The size argument of a sized deallocation function* is always the size the allocation function was passed
+  ([new.delete.single]/11, [new.delete.array]/10's last sentence): a single-object delete expression's object is the most
+  derived object ([expr.delete]/3, /10) and an array's has no allocation overhead (S64's entry); the alignment sentence of those
+  paragraphs is the one a delete-expression of the subset can violate (storage of an aligned form).
+
 ### 2. Lexing and preprocessing
 - Phases 1 to 6 of [lex.phases] are a token-stream pipeline. Predefined macros,
   feature-test answers, and the values of `__DATE__` and `__TIME__` are inputs.
@@ -792,6 +806,19 @@ constant-evaluated, constant and not.
   exception type is reachable" one (`Consts.badArrayNewLength`). Considered: one node generalizing `TExpr.newObj` with an
   optional bound; rejected because an array's elements beyond those the new-initializer provides for are initialized by one
   list run per element, which a single object's node has no place for, and S63's node and proofs stay as they were.
+- **[D]** (S65) The nothrow and alignment forms with a new-placement (`operator new(std::size_t, const std::nothrow_t&)`,
+  `operator new(std::size_t, std::align_val_t)`, `operator new(std::size_t, std::align_val_t, const std::nothrow_t&)` and their
+  `operator new[]` counterparts, [new.delete.single]/1, /5, [new.delete.array]/1, /5; replaceable, so [expr.const.core]/2's
+  new-expression bullet allows them) are performed by the machine as `operator new(std::size_t)`: `TExpr.newObj` and
+  `TExpr.newArray` carry the alignment argument, the `const std::nothrow_t&` argument and their order (MODEL.md 14's S65 [D]);
+  the machine evaluates them in that order with the bound ([expr.call]/8), checks the alignment value at the call
+  ([new.delete.general]/1), records it on the allocation (`Alloc.align`), so that a delete-expression, whose deallocation
+  function has no alignment parameter in the subset ([expr.delete]/9), is undefined for that storage ([new.delete.single]/11,
+  [new.delete.array]/10), and gives the null pointer value for an invalid bound with a nothrow form (/8.2.1). The exception path
+  calls the nothrow forms' matching placement deallocation functions (/30), and for the aligned form [expr.delete]/9's
+  (MODEL.md 14's S65 [I], CWG2592), whose precondition fails. Considered: nodes of their own beside `newObj` and `newArray`;
+  rejected because the initialization, the exception path and the constant mode are theirs, only the arguments and the
+  allocation's record differ, and the plain forms' trees are unchanged (`none none .unset`, `Formal/NothrowNew.lean`).
 - Angelic rules (implicit object creation, integer-to-pointer) use
   candidate-set narrowing.
 - Evaluation contexts form a stack ([expr.const.reflect]/5). Effects on the
@@ -969,7 +996,7 @@ include guard and the same in every dialect, includes `__kijun/exception` and de
 target's `unsigned long`, LP64, [support.types.layout], as `hash_code`'s), `bad_alloc` and `bad_array_new_length` deriving from
 `exception` with the `what()` strings "std::bad_alloc" and "std::bad_array_new_length" ([alloc.errors], implementation-defined,
 libstdc++'s), `destroying_delete_t` with `destroying_delete`, `enum class align_val_t : size_t {}`, `nothrow_t` with its explicit
-defaulted default constructor, and `hardware_destructive_interference_size` and `hardware_constructive_interference_size`; and at
+defaulted default constructor and (S65) `nothrow` (below), and `hardware_destructive_interference_size` and `hardware_constructive_interference_size`; and at
 global scope the allocation and deallocation functions of [new.syn]: the replaceable ones declared only, the non-allocating forms
 of [new.delete.placement] `constexpr` and defined (`return ptr;`, an empty body), all `noexcept` where [new.syn] has it.
 - **Policy entries of this component** (component 1): the two interference sizes are 64, what Clang's and GCC's libraries give on
@@ -981,7 +1008,7 @@ of [new.delete.placement] `constexpr` and defined (`return ptr;`, an empty body)
   subset has is the header's, and the search in a class's scope ([expr.new]/13, /28) finds nothing. A use of one by its
   operator-function-id in an expression stops (before S62 "expected an expression", a bug for these implicitly declared
   functions).
-- **What the subset cannot declare.** `std::nothrow` (an `extern const` variable), `std::new_handler` (a pointer to function type)
+- **What the subset cannot declare.** `std::new_handler` (a pointer to function type)
   with `get_new_handler` and `set_new_handler`, and the function template `std::launder` are left out. A lookup that finds
   nothing for one of these names stops as not in the reference yet, naming it, instead of calling the program ill-formed:
   qualified lookup in the namespace `std` of the global namespace, and unqualified lookup where that namespace is declared (a
@@ -1003,8 +1030,22 @@ of [new.delete.placement] `constexpr` and defined (`return ptr;`, an empty body)
   of `<new>` added after the program's last declaration, as S33 adds `<typeinfo>`'s for `std::bad_cast`; rejected for now
   because both headers include `__kijun/exception`, preprocessed with each unit on its own, so a program with `<typeinfo>`
   included (or its unit added) would get `std::exception` twice; it needs the units preprocessed with the program's include
-  guards (CLAUDE.md "Next"). The nothrow and alignment forms, array placement new-expressions and explicit calls by
-  operator-function-ids still stop.
+  guards (CLAUDE.md "Next"). Array placement new-expressions and explicit calls by operator-function-ids still stop (S65 lifted
+  the nothrow and alignment forms, below).
+- **[D]** (S65) `std::nothrow`: [new.syn] declares it `extern const nothrow_t nothrow;`, an extern declaration, outside the
+  subset; the header defines it `inline const nothrow_t nothrow{};` instead: one entity with external linkage
+  ([basic.link]/3.2: const but inline), of static storage duration, not usable in constant expressions (not potentially-constant,
+  [expr.const.init]/6: a class type), initialized by `nothrow_t`'s explicit defaulted default constructor in a
+  direct-list-initialization (value-initialization, [dcl.init.list]/3.5; no const-default-constructibility needed with an
+  initializer). Observable differences within one translation unit: none the subset can write: `&std::nothrow` is a constant
+  either way, `constexpr std::nothrow_t c = std::nothrow;` is constant either way (a copy of an empty class reads no scalar; a
+  bug S65 fixed: both tools called it ill-formed), and the extern declaration's definition is the library's, which a program
+  may not provide ([namespace.std]/1). Considered: `extern` variable declarations in the subset for the header only; rejected
+  as `extern` is outside the subset elsewhere and the definition would still be the implementation's. `nothrow` is removed from
+  `Parse.newOmitted` (both parsers): without `<new>` (with `<typeinfo>` alone, which does not include it) it names nothing, as any
+  name the implementation's headers do not declare. The nothrow and aligned forms of `operator new` and `operator new[]` are
+  performed by the machine (component 7's S65 [D]); the explicit calls of the allocation functions by their operator-function-ids
+  still stop.
 
 ## Limits
 
@@ -1252,7 +1293,8 @@ Where the work actually stands, and what was deliberately done out of order:
   analysis, the machine and the constant mode ([expr.const.core]/2's new-expression and delete-expression bullets), no event,
   read or schema field new (S63), and array new-expressions whose allocation function is `operator new[](std::size_t)` and
   array delete expressions, with bounds evaluated at run time, `std::bad_array_new_length` and arrays of no elements, in both
-  parsers, semantic analysis, the machine and the constant mode, no event, read or schema field new (S64), and so is
+  parsers, semantic analysis, the machine and the constant mode, no event, read or schema field new (S64), and the nothrow and
+  alignment forms of both with `std::nothrow`, floating-point bounds and `new T[]()` (S65), and so is
   overloading of functions, member functions,
   constructors and assignment operators (S3, S4); templates are not.
 - Step 1 is built for what the subset uses (S6):

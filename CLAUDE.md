@@ -153,7 +153,10 @@ DESIGN.md, build order).
   variant-member rules, with union members of polymorphic classes in constant evaluation (S60, below); and explicit destructor
   calls and pseudo-destructor calls, with the lifetimes they end (S61, below); and placement new-expressions with the
   implementation's `<new>`, the reuse of storage and transparently replaceable objects (S62, below); and non-placement
-  new-expressions and delete-expressions of single objects with dynamic storage duration (S63, below).
+  new-expressions and delete-expressions of single objects with dynamic storage duration (S63, below); and array new-expressions
+  and array delete expressions (S64, below); and the nothrow and alignment forms of new-expressions with `std::nothrow`,
+  floating-point bounds, `new T[]()`, and no zero-initialization of subobjects user-provided constructors initialize (S65,
+  below).
   `tests/run/run.py` checks each
   program's result against its expectation and against binaries built by the
   compilers.
@@ -1809,16 +1812,62 @@ DESIGN.md, build order).
   constant evaluation. Found, not fixed (Next): copy-initialization from `{}` of an aggregate's element or member of a class with a
   user-provided default constructor zero-initializes it first (`S a[2] = {S()}; return a[1].x;` gives 0, where [dcl.init.general]/8
   makes it erroneous), also for array new-expressions' later elements.
-- Next: explicit calls of the allocation and deallocation functions by their operator-function-ids
-  (`later-operator-new-call.cpp`, `later-new-array-operator-call.cpp`, which need storage without objects) and the nothrow and
-  alignment forms (`later-new-nothrow-object.cpp`, `later-placement-new-nothrow.cpp`, `later-new-array-nothrow.cpp`, with
-  `std::nothrow`); then array placement new-expressions (`later-new-array-placement.cpp`: `operator new[](std::size_t, void*)`, no
-  overhead, the elements of an array object within its lifetime replaced one by one, `delete[]` of the result undefined by
-  [expr.delete]/2; S64 left the step, the node's placement field reserved); the library's unit of `<new>` for
-  `std::bad_array_new_length` without the header (`later-new-array-bad-length-without-header.cpp`), with the library units
-  preprocessed with the program's include guards of the implementation's headers (DESIGN.md component 12); the zero-initialization
-  before copy-initialization from `{}` of a class with a user-provided default constructor (S64's found, not fixed); floating-point
-  bounds and `new T[]()` if the draft settles them (docs/UNCLEAR.md); later bounds other than literals
+- The nothrow and alignment forms of new-expressions, `std::nothrow`, floating-point bounds, `new T[]()`, and the
+  zero-initialization before aggregate initialization (S65, DESIGN.md components 1, 7 and 12, MODEL.md 3, 9.1, 9.2 and the
+  destructor section of 14). Step 1 (its own commit): an element or member copy-initialized from `{}` whose class has a
+  user-provided default constructor, or initialized by its initializer-clause through a user-provided constructor, is not
+  zero-initialized ([dcl.init.aggr]/6.2, [dcl.init.list]/3.5, [dcl.init.general]/9.1): both tools zeroed the whole aggregate first
+  (S64's found, not fixed: `struct S { int x; S() {} }; S a[2] = {S()}; return a[1].x;` gave 0, now erroneous; an array
+  new-expression's later element now indeterminate, undefined); `TExpr.uninit` (C++ `TK::Uninit`) marks such a subobject and the
+  zero-initialization before the list zeroes only the largest subobjects without a mark (`Env.markUninit`, `uninitPaths`,
+  `Env.zeroOutside`, `Env.zeroSplit`, `Env.buildInits`, `buildZeroes`; C++ the same names); no earlier outcome changed (snapshot
+  compared), no test had the bug. `std::nothrow`: the header's `inline const nothrow_t nothrow{};` ([D], component 12: one entity
+  with external linkage, not usable in constant expressions, as [new.syn]'s `extern const` declaration; extern declarations stay
+  outside the subset), removed from `Parse.newOmitted` (both parsers). Bug found and fixed (both tools, since S48): a copy of an
+  object of an empty class not usable in constant expressions was called not constant (`constexpr E c = e;`, `constexpr
+  std::nothrow_t c = std::nothrow;`, Clang and GCC accept): it reads no scalar (`Consts.copyOf`, the machine's `readAt`).
+  Semantic analysis: [expr.new]/20's resolution factored out (`Env.selectAlloc`, C++ `Sema::selectAlloc`); where it selects
+  `operator new(std::size_t, const std::nothrow_t&)`, `operator new(std::size_t, std::align_val_t)`, `operator new(std::size_t,
+  std::align_val_t, const std::nothrow_t&)` or an `operator new[]` counterpart (`replaceableForm`), the node is `TExpr.newObj` or
+  `TExpr.newArray` with the alignment argument, the `const std::nothrow_t&` argument and their order ([expr.call]/8, written by
+  the sequencing step when two or more, the bound among them; C++ `a`, `c`, `seq`); the plain forms `none none .unset`, unchanged.
+  The exception path's deallocation function: the nothrow forms' matching placement ones (/30, `Env.placementDealloc`); [I]
+  (docs/UNCLEAR.md, CWG2592) the aligned form is a non-placement allocation function ([new.delete.single]/6's "corresponding
+  non-placement function"), so the normal lookup's `operator delete(void*, std::size_t)`, whose precondition fails: undefined.
+  Other array new-placements keep S64's stop. The machine: the arguments in the recorded order; an alignment value that is not a
+  power of two `std::size_t` represents undefined ([new.delete.general]/1, policy entry, component 1); `Alloc.align` (C++
+  `Alloc::aligned`), so `delete`/`delete[]` of an aligned form's storage is undefined ([new.delete.single]/11,
+  [new.delete.array]/10, `Alloc.deletable`); an invalid bound with a nothrow form the null pointer value, no allocation, no
+  exception (/8.2.1), also in the constant mode (a value, MODEL.md 9.2); a nothrow form never fails (component 1), so /22's null
+  result only through it. [I]s decided (docs/UNCLEAR.md, S64's "not decided"): `new T[]()` is an array of no elements ([expr.new]/7:
+  `()` supplies zero initial elements); a floating-point bound is judged before its conversion (`FloatArith.boundValue`, C++
+  `boundValueFloat`): less than zero (`-0.5`) or beyond the maximum size (`1e30`) invalid, a NaN undefined ([conv.fpint]/1),
+  otherwise truncated (the node's last field, C++ `NewArr::boundFloat`). Behaviour changes: `later-new-nothrow-object.cpp`,
+  `later-placement-new-nothrow.cpp`, `later-new-array-nothrow.cpp` (stops) are `new-nothrow-object.cpp` (exit 0),
+  `new-nothrow-scalar.cpp` (exit 3), `new-array-nothrow.cpp` (exit 0); the logs of the 60 programs and probes that include `<new>`
+  (the header's `nothrow`); every other outcome, message, layout and log of both tools is unchanged (snapshot compared). Tests:
+  step 1's 8; then 12 run (the 3 lifted, with `new-nothrow-class`, `-throwing-constructor`, `-reference`, `new-aligned-leak`,
+  `new-placement-argument-order`, `constexpr-new-nothrow`, `-array-nothrow`, `-nothrow-class`, `constexpr-empty-class-copy-not-usable`),
+  4 ill-, 6 ub-. `Formal/ZeroInit.lean` (step 1: `markUninit_user`, `markUninit_not_user`, `wholeInit_marked`, `zeroSplit_*`,
+  `buildInits_unmarked`, `buildZeroes_*`, `zeroOutside_excluded`, `zeroOutside_outside`, `uninitPaths_nil`) and
+  `Formal/NothrowNew.lean` (`seq_newObj_plain`, `seq_newArray_plain`, `kids_newObj_plain`, `replaceableForm_*`,
+  `placementDealloc_params`, `deletable_aligned`, `deletable_plain`, `validAlignment_*`, `boundValue_neg`, `boundValue_nan`,
+  `newArrayValid_float_neg`, `newOmitted_no_nothrow`) prove the cheap properties; `Formal/NewDelete.lean`'s `whyNot_newObj`,
+  `Formal/NewArray.lean`'s `whyNot_newArray`, `Formal/UnionConst.lean`'s `copyOf_noUnion` (for objects with scalars) and
+  `Formal/ClassTemp.lean`'s `tempVals_build_lit` restated; `constInit_mono` holds unchanged. Catalogue:
+  `nothrow-new-array-invalid-length-throws`, `constexpr-nothrow-new-array-invalid-length`, `constexpr-aligned-new-delete`,
+  `new-array-floating-bound` (GCC), `new-array-floating-negative-constant`, `new-array-unknown-bound-value-init` (Clang),
+  `new-array-floating-invalid-bound` (Clang and GCC). docs/UNCLEAR.md: [expr.new]/7 and /8's entries decided, [expr.new]/29, /30
+  for the aligned form (CWG2592).
+- Next: array placement new-expressions (`later-new-array-placement.cpp`: `operator new[](std::size_t, void*)`, no overhead, the
+  elements of an array object within its lifetime replaced one by one, `delete[]` of the result undefined by [expr.delete]/2; the
+  array node's `a` is now the nothrow argument, so the placement argument needs a field of its own); then explicit calls of the
+  allocation and deallocation functions by their operator-function-ids (`later-operator-new-call.cpp`,
+  `later-new-array-operator-call.cpp`), which need storage without objects, with implicit object creation ([intro.object]) and
+  byte-level storage; then the library's unit of `<new>` for `std::bad_array_new_length` without the header
+  (`later-new-array-bad-length-without-header.cpp`), with the library units preprocessed with the program's include guards of the
+  implementation's headers (DESIGN.md component 12); a type with new-extended alignment (with `alignas`, /20's second
+  resolution); later bounds other than literals
   (`later-new-array-later-bound-constant.cpp`), `()` for arrays of arrays (`later-new-array-value-init-multidim.cpp`) and array
   new-expressions in unevaluated operands (`later-new-array-unevaluated.cpp`); a constant destruction at termination meeting a
   pointer into a live object with dynamic storage duration (`later-new-termination-constant-destruction.cpp`); a single-object

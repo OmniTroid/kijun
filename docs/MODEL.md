@@ -894,6 +894,18 @@ std::size_t)` for elements of a class with a non-trivial destructor ([expr.delet
 the policy's choice of the unspecified case (DESIGN.md component 1), by its `FunId` where `<new>` declares it, `none` for its
 implicit declaration. The machine performs both (DESIGN.md component 7's S64 [D]).
 
+**[D]** (S65) The nothrow and alignment forms: where `<new>` declares them before the point, [expr.new]/20's overload resolution
+on the size and the new-placement's arguments (`Env.selectAlloc`, S62's resolution factored out) selects one of `operator
+new(std::size_t, const std::nothrow_t&)`, `operator new(std::size_t, std::align_val_t)`, `operator new(std::size_t,
+std::align_val_t, const std::nothrow_t&)` or their `operator new[]` counterparts (`replaceableForm`, by the parameter-type-list:
+only `<new>` declares allocation functions), recorded by its `FunId`; without `<new>` neither `std::nothrow_t` nor
+`std::align_val_t` can be named, so the implicit declarations ([basic.stc.dynamic.general]/2) are never selected with a
+new-placement. The deallocation function of the exception path: for a nothrow form the matching placement one /30 selects
+(`Env.placementDealloc`: `operator delete(void*, const std::nothrow_t&)` and the others with the nothrow parameter, none of them
+usual), for the aligned form the normal lookup's (/29, `Env.usualDealloc`, `Env.usualDeallocArray`: 14's S65 [I]).
+`std::nothrow` is the header's inline const variable (DESIGN.md component 12's S65 [D]), an entity of the table of variables as
+any other.
+
 ## 4. Types and expressions: three relations
 
 ```
@@ -2008,6 +2020,38 @@ order of decreasing address (/5: `destroyObj` on the array type, S61's checks in
 ended is [class.dtor]/18's, `Formal/NewArray.lean`'s `destroy_reverse`), a destructor that throws calls `std::terminate`, and
 the storage is deallocated (`kill`). A single-object delete expression of an array new-expression's pointer is undefined with
 /2's own message (`Alloc.arrayNew`; before S64 no allocation had the mark, `Formal/NewArray.lean`'s `alloc_not_arrayNew`).
+
+**[D]** (S65) The nothrow and alignment forms (14's S65 [D]): the alignment argument, the `const std::nothrow_t&` argument and,
+for an array, the bound are evaluated in the order semantic analysis recorded ([expr.call]/8: indeterminately sequenced; the
+sequencing step's `Seq`; Clang and GCC evaluate the bound, then the new-placement as written, the policy's `ltr`); then, for an
+array with an invalid bound, a nothrow form's value is the null pointer value of the result type, no allocation function called,
+no initialization, no exception ([expr.new]/8.2.1), otherwise S64's throw; then the allocation function is called: an alignment
+value that is not a valid alignment value is undefined ([new.delete.general]/1; the policy's valid alignments, every power of two
+std::size_t represents, DESIGN.md component 1), and the allocation records it (`Alloc.align`, C++ `Alloc::aligned`, `align`). A
+nothrow form never fails (component 1), so it never returns null and [expr.new]/22's null result is reached only through the
+invalid bound. An exception leaving the initialization calls the nothrow form's matching placement deallocation function
+([new.delete.single]/19, [new.delete.array]/17), which deallocates as S63's; for the aligned form without nothrow the normal
+lookup's function has no alignment parameter, and its precondition fails: undefined ([new.delete.single]/11,
+[new.delete.array]/10; 14's S65 [I]). A delete-expression or array delete expression whose operand's storage an aligned form
+returned is undefined at the call of its deallocation function, after the destructors ([expr.delete]/9 selects one without an
+alignment parameter in the subset: `Alloc.deletable`, `Formal/NothrowNew.lean`'s `deletable_aligned`); a nothrow form's storage
+is released as `operator new(std::size_t)`'s (the "corresponding non-placement function", [new.delete.single]/6). The size
+parameter's equality ([new.delete.single]/11) holds for every delete-expression of the subset (DESIGN.md component 1).
+
+**[I]** (S65, docs/UNCLEAR.md) [expr.new]/7: `new T[]()` allocates an array of no elements: `()` supplies no initial element,
+and "the number of initial elements supplied in the new-initializer" is zero. **[I]** (S65, docs/UNCLEAR.md) [expr.new]/8 for a
+bound of a floating-point type: its value before the conversion to std::size_t is judged by the bullets (`FloatArith.boundValue`,
+C++ `boundValueFloat`): less than zero (`-0.5` too) or such that the size of the allocated object would exceed the maximum
+(`1e30`, a positive infinity) is invalid, before [conv.fpint]/1's undefined conversion, whose result is used for nothing; a NaN is
+undefined by [conv.fpint]/1; otherwise the bound is the truncated value. The node records the bound's floating-point type
+(`TExpr.newArray`'s last field, C++ `NewArr::boundFloat`), the machine holding floating-point values by their encodings.
+
+**[D]** (S65) Zero-initialization before aggregate initialization (S64's found, not fixed, now fixed): an element or member
+copy-initialized from `{}` whose class has a user-provided default constructor, or initialized by an initializer-clause through
+a user-provided constructor, is not zero-initialized ([dcl.init.general]/9.1): the step `TExpr.uninit` marks it (C++ `TK::Uninit`),
+and the zero-initialization of the object before its list zeroes only the largest subobjects containing no marked one
+(`Env.zeroOutside`, `Env.zeroSplit`, `buildZeroes`); the marked subobject's bytes keep the storage's values ([basic.indet]/1:
+erroneous for automatic storage, indeterminate for dynamic storage; zero for static storage, [basic.start.static]/2).
 
 ### 9.2 Constant evaluation
 
@@ -3208,6 +3252,20 @@ object" no handler of the evaluation destroys), and within a try block of the ev
 16 accepts such a handler, `tests/unclear/expr-new-8-constant-evaluation.2.cpp`). Catalogue: `constexpr-delete-array-base` (GCC
 accepts a `delete[]` through a base class), `constexpr-new-array-char-runtime-bound` (GCC rejects, or stops with an internal
 compiler error on, an array of char with a run-time bound and fewer initializers).
+
+**[D]** (S65) The nothrow and alignment forms are replaceable global allocation functions ([new.delete.single]/4, /9, [new.delete.array]/4, /8: "This
+function is replaceable", [replacement.functions]), so [expr.const.core]/2's new-expression bullet allows them as `operator
+new(std::size_t)`, and `whyNot` gives the generalized nodes to the constant mode as before (`Formal/NewDelete.lean`'s and
+`Formal/NewArray.lean`'s `whyNot_*` restated for the plain forms; the extra fields are matched by `..`). An invalid bound with a
+nothrow form gives the null pointer value, a value, not [expr.const.core]/2's exception bullets (no exception object is
+constructed: /8.2.1), so `static_assert(f(-1) == 1)` for `new (std::nothrow) int[n]` holds (catalogue
+`constexpr-nothrow-new-array-invalid-length`: GCC rejects it). Storage of an aligned form can be deallocated within an evaluation
+by no delete-expression of the subset (undefined, `NotConstant.operation`; catalogue `constexpr-aligned-new-delete`: GCC accepts)
+nor by an explicit call of a deallocation function (not constexpr, and a stop in the subset), so such an evaluation is never
+constant: it leaks (`NotConstant.newStorage`) or is undefined. A copy of an object of an empty class reads no scalar, so it is
+constant whether or not the object is usable in constant expressions (`Consts.copyOf`, the machine's `readAt`; before S65 both
+tools called `constexpr E c = e;` for a const `e` ill-formed, Clang and GCC accept it; `constexpr std::nothrow_t c =
+std::nothrow;`).
 
 ### 9.3 Nondeterminism in reference mode
 
@@ -4696,6 +4754,30 @@ Destructors and the end of lifetimes (`destroyObj`, `fullExprD` and `destroyAll`
   one's and a hypothetical one's), a destructor that throws, arrays of no elements, multidimensional and const arrays, a leak at
   termination, `bad_array_new_length` caught as `std::bad_alloc` and `std::exception`, and the constant forms agree with the
   draft; their deviations are in the catalogue (`new-array-invalid-length-bad-alloc`: Clang throws `std::bad_alloc`).
+- **[D]** (S65) The nothrow and alignment forms of new-expressions ([expr.new]/20, [new.delete.single]/1, /5, [new.delete.array]/1,
+  /5), `std::nothrow`, floating-point bounds and `new T[]()`. No parsing change but `std::nothrow` leaving `Parse.newOmitted`
+  (both parsers), no event, read or schema field; the header defines `std::nothrow` (DESIGN.md component 12's S65 [D]).
+  Semantic analysis: where overload resolution (`Env.selectAlloc`) selects a replaceable form with a new-placement
+  (`replaceableForm`), the single-object new-expression is `TExpr.newObj` and the array one `TExpr.newArray` with three more
+  fields: the alignment argument (copy-initialized to `std::align_val_t`), the argument the `const std::nothrow_t&` parameter
+  binds to, both `elabArg`'s, and the order of the allocation function's arguments ([expr.call]/8: indeterminately sequenced; the
+  sequencing step writes the policy's order when there are two or more, the bound's evaluation among them for an array; C++
+  `TK::NewObj`/`TK::NewArray` with `a` the nothrow argument, `c` the alignment argument, `seq`; S64's reserved placement field
+  `a` of `TK::NewArray` now the nothrow argument, an array placement new-expression with `void*` still a stop). [D] The nodes
+  generalized, not new ones (DESIGN.md component 7's S65 [D]): the plain forms are `none none .unset`, their trees and proofs
+  unchanged (`Formal/NothrowNew.lean`'s `seq_newObj_plain`, `seq_newArray_plain`, `kids_newObj_plain`). The deallocation function
+  of the exception path: a nothrow form's matching placement one (/30, `Env.placementDealloc`); **[I]** (docs/UNCLEAR.md,
+  CWG2592) `operator new(std::size_t, std::align_val_t)` called through a new-placement is a non-placement allocation function
+  ([new.delete.single]/6 names it the nothrow form's "corresponding non-placement function"; CWG2592's proposed resolution makes
+  it a usual allocation function), so /29's normal lookup gives [expr.delete]/9's `operator delete(void*, std::size_t)`, whose
+  precondition the exception path violates (undefined, 9.1's S65 [D]), where reading (a), a placement allocation function,
+  would make every such new-expression ill-formed by /30's "If a usual deallocation function is selected"; Clang and GCC
+  accept and call `operator delete(void*, std::align_val_t)`. The array new-expression's other new-placements, `operator
+  new[](std::size_t, void*)` among them, and one that no function fits keep S64's stop ("an array placement new-expression is
+  not in the reference yet"); the single-object ones keep S62's messages. A bound of a floating-point type is converted
+  ([conv.fpint]/1; before, a stop), its value judged before the conversion (9.1's S65 [I]): a constant one with an invalid value
+  ill-formed (/8.1), one with a NaN value a stop; `new T[]()` an array of no elements (9.1's S65 [I]; before, a stop). The
+  machine: 9.1's S65 [D]; the constant mode: 9.2's.
 - A pure-specifier on a destructor or another
   member function that is not virtual is ill-formed ([class.mem.general]/17); since a function is
   virtual also by overriding ([class.virtual]/1), that is decided at the class's closing brace
@@ -7641,6 +7723,10 @@ Interim simplifications, each to be replaced as the build order advances:
   `n` elements and the initialization of each element the new-initializer does not provide for, whether an array delete
   expression's operand is the pointer an array new-expression gave (`Alloc.arrayNew`, the initial element) and the elements'
   dynamic type similar to the static type ([expr.delete]/2, /3);
+  (S65) the order of a replaceable form's arguments (recorded), whether its alignment value is valid ([new.delete.general]/1),
+  whether an invalid bound with a nothrow form gives the null pointer value, the alignment recorded on the allocation and
+  whether a delete-expression or the exception path then violates the deallocation function's precondition
+  ([new.delete.single]/11, [new.delete.array]/10), the value of a floating-point bound before its conversion;
   that an object with static storage duration of class type that a constructor initializes
   dynamically starts Unconstructed, from `TGlobal.unconstructed`, and the places of a plan of
   destruction's states (before the body, after `DtorPlan.members` of its parts, at the end);
