@@ -2275,6 +2275,69 @@ chains, a const object a placement new-expression created there, object represen
 in arrays of unsigned char and in existing storage. An allocation without region allocations and without `Alloc.reused` entries
 behaves exactly as before (`Formal/StorageReuse.lean`).
 
+**[D]** (S70) [basic.lval]/11 for scalar accesses (a bug since the first commit: `checkAccess` accepted every scalar glvalue on every
+scalar object, and the cell was read and written unconverted, so an `int` read through `unsigned char` gave 257 and `-1` through
+`unsigned int` was not 4294967295). An access ([defns.access]: a read or a modification) through a glvalue of scalar type `T_ref`
+to an object of scalar type `T_obj` (`typeAccess`): `T_ref` similar to `T_obj` ([conv.qual]/2, `Overload.similar`) reads and writes
+the value as it is; the signed or unsigned type corresponding to `T_obj` ([basic.fundamental]/2: the standard integer types' pairs,
+`correspondingB`), and `char` or `unsigned char` on a narrow character type ([basic.fundamental]/7: `char`, `signed char`,
+`unsigned char`, `char8_t`, one byte whose value representation is the object representation, /6, /9), are type-accessible by value:
+a read gives the value of `T_ref` with the object's representation, a write stores the value of `T_obj` with the written value's
+representation ([basic.fundamental]/3: congruent modulo 2^N, `accessValue` by `convertInt`; `char`'s signedness the target's,
+DESIGN.md component 1); `char` or `unsigned char` on any other scalar type accesses its object representation, a stop (build order
+step 4); anything else is undefined with the rule in the message. `std::byte` is outside the subset; a reference's cell, which is
+no object ([dcl.ref]/1), is read as before; S68's `resolveAt` also takes a scalar object at the start of an allocation function
+call's storage type-accessible by value. [expr.add]/6 (`addSimilar`, a bug of the same age): arithmetic on a pointer to `T` into
+or past an array whose element type, or an object whose type, is not similar to `T` is undefined, a pointer to `char` or `unsigned
+char` a stop (stepping through an object representation, docs/UNCLEAR.md), the start of an allocation function call's storage exempt
+(S68 resolves it). [expr.const.core]/2's conversion from `void*` (`voidPtrOk`, `NotConstant.voidPtr`; before S70 not checked, so a
+constant evaluation read an `int` through `unsigned*`): in the constant mode the operand is the null pointer value or points to an
+object whose type is similar to the target's (the object it points to, before [expr.static.cast]/12's pointer-interconvertible
+step: GCC accepts the member's type, catalogue `constexpr-void-pointer-interconvertible-member`). **[I]** (docs/UNCLEAR.md) No type
+corresponds to `char` ([basic.fundamental]/2 defines "corresponding" for the signed and unsigned integer types; `char` is neither,
+/7), so a `char` is not type-accessible through `signed char` (`ub-type-access-char-as-signed-char.cpp`); Clang's and GCC's
+binaries cannot tell.
+
+**[D]** (S70) Implicit object creation by an explicit call of the non-allocating `operator new(std::size_t, void*)` or `operator
+new[](std::size_t, void*)` (DESIGN.md component 7's S70 [D]). Semantic analysis makes the call `TExpr.allocCall` with the form's
+parameter list (before S70 a stop; C++ `TK::AllocCall` with the kinds `Size`, `Ptr`), sequenced as a call ([expr.call]/8), and
+`whyNot` gives the invocation's rule of the header's constexpr definition (`Env.callWhy`), so constant expressions reach the
+machine. The machine (`nonAllocCall`, `nonAllocAt`): in the constant mode the call returns its argument and creates nothing
+([intro.object]/16: "Except during constant evaluation"; [new.delete.placement]/2: "Returns: ptr"), [expr.const.core]/2's
+conversion bullet deciding the conversion of the result. At run time, after `canonStart`: the null pointer value gives itself
+([I] below); the start of storage an allocation function call returned holding no object, the region within it, gives the pointer,
+S68's lazy choice unchanged; a pointer to an object within its lifetime, the region (the size argument's bytes there, [I] below)
+within its storage root's storage, gives a pointer to the start of a new allocation standing for the region (`Alloc.viewOf` with
+the argument, `Alloc.region` at the argument's offset in its root, `call` with the size, `noObj`; the root's `regions` lists it,
+so it ends with the root's storage, and `rootFamily` skips it, so no reuse sees it), whose objects are chosen at the first operation
+whose definedness depends on them, as S68 chooses (`viewChoose` from `resolveAt`, `startForArith`; `startPtrAs` through
+`resolveAt`): where the object the argument points to, or an object of the operation's type pointer-interconvertible with it, gives
+the operation defined behavior (`viewTarget`: type-accessible by [basic.lval]/11, or for arithmetic similar to the pointer's type,
+[expr.add]/6), the empty set: the result is the argument from then on (`Alloc.viewOf`'s second field, `canonStart`), no lifetime
+ends; otherwise, for a type that implicit object creation can create there (`createsAlive`) and that fits the region, the maximal
+array of it within the region, where the region lies within an array of unsigned char within its lifetime that can provide storage
+for it ([intro.object]/3: not const, no allocation function's, no new-expression's, not within a union, constructed, no element
+ended, no region object in it) and every byte of the region is an element with an indeterminate value or every one an element with
+an erroneous value ([basic.indet]/1: the bytes keep their values, so the created objects' values are indeterminate or erroneous):
+the allocation becomes a region allocation holding it (S69's), its cells indeterminate or erroneous, aligned by S69's `alignCase`
+(misaligned whatever the root's address undefined, depending on it a stop), the elements it overlaps ending their lifetimes
+(`Alloc.ended`, `Alloc.reused`; [basic.life]/2), the array and the objects it is within keeping theirs (nested, [intro.object]/4);
+undefined where no choice makes the operation defined (a type that does not fit the region, a class that is not an implicit-lifetime
+class, a misaligned start); every other case a stop naming it (the bytes have values, whose objects' values would come from their
+representations; the region elsewhere than in such an array; a base class subobject, an object under construction or destruction,
+storage whose duration ended, an allocation function call's storage holding objects, a region beyond the root's storage). A
+placement new-expression whose placement argument is the start of such a region before the choice takes the empty set
+(`commitView`), its own invocation creating no object (9.4's S70 [I]). A deallocation function or delete-expression on such a pointer
+sees its root (S69's `regionBase`). **[I]** (docs/UNCLEAR.md) "The returned region of storage" of a non-allocating form is the size
+argument's bytes at its pointer argument, and with no object created the result is the argument ("Returns: ptr"), pointing to what
+it points to (S67's [I] for zero objects, the pointer value the argument's). **[I]** (docs/UNCLEAR.md) The null pointer value as the
+argument: no precondition is stated, so the call returns it and creates nothing, at run time and in constant evaluation (an explicit
+call; a placement new-expression's null result is [expr.new]/22's undefined behavior as before). [D] Considered: a choice at the
+call (rejected: the objects the operations after it need are known only then, and the call's own effect on lifetimes would have to be
+undone); marking the storage with the regions of such calls and stopping wherever a type mismatch occurs in them (rejected: every
+check of a later use, not only the result's, would need the marks, while only the result's pointer can point to a created object,
+[intro.object]/14, so a pointer standing for the region is exact).
+
 **[D]** (S65) Zero-initialization before aggregate initialization (S64's found, not fixed, now fixed): an element or member
 copy-initialized from `{}` whose class has a user-provided default constructor, or initialized by an initializer-clause through
 a user-provided constructor, is not zero-initialized ([dcl.init.general]/9.1): the step `TExpr.uninit` marks it (C++ `TK::Uninit`),
@@ -3520,7 +3583,16 @@ constexpr function's body, gives the same (`notConst .call`), `operator delete(n
 all of them in static_assert-declarations and constexpr variables (Clang's note: "cannot allocate untyped memory in a constant
 expression"); in an enumerator Clang folds the call as a GNU extension, which `-pedantic-errors` rejects. The non-allocating
 deallocation functions, <new>'s constexpr definitions, are ordinary constexpr calls; an explicit call of a non-allocating
-allocation function stops at semantic analysis (9.1's S67 [D]).
+allocation function stops at semantic analysis (9.1's S67 [D]; since S70 the entry below).
+
+**[D]** (S70) An explicit call of a non-allocating allocation function in the constant mode is the invocation of <new>'s constexpr
+definition (`whyNot`'s rule `Env.callWhy`, `Formal/AllocCall.lean`'s `whyNot_nonAlloc`), and its value is the argument: during
+constant evaluation it creates no object ([intro.object]/16; `nonAllocCall_const`). [expr.const.core]/2's conversion bullet then
+decides its result's use: converting it from `void*` is constant only to a type similar to the object the argument points to
+(`voidPtrOk`, before S70 not checked at all: the constant mode converted a `void*` to any object type, so an `int` read through
+`unsigned*` was constant). Clang 21 and GCC 16 agree on every probe (`constexpr-operator-new-non-allocating-call.cpp`, the two
+`ill-constexpr-operator-new-non-allocating-*.cpp`), but GCC accepts the conversion to a type pointer-interconvertible with the object
+pointed to (catalogue `constexpr-void-pointer-interconvertible-member`).
 
 ### 9.3 Nondeterminism in reference mode
 
@@ -3607,8 +3679,8 @@ in the array chosen, `operator-new-placement-offset.cpp`, ends the elements it o
 their lifetime but an array of unsigned char providing storage, which a char array chosen first excludes), but arrays of `unsigned
 char` and `std::byte` creating objects implicitly at the beginning of their lifetime ([intro.object]/16), object representations
 through `unsigned char`, the second type a program uses at the start when the first choice excluded it but `K`
-did not, `std::launder`, the non-allocating form called explicitly, implicit object creation by anything but an allocation
-function call; and S67's [I] on a placement new-expression's own invocation of `operator new(std::size_t, void*)` (the empty set)
+did not, `std::launder`, the non-allocating form called explicitly (since S70 the S70 [I] below), implicit object creation by anything but
+an allocation function call; and S67's [I] on a placement new-expression's own invocation of `operator new(std::size_t, void*)` (the empty set)
 stands. [I] (docs/UNCLEAR.md) An aggregate whose destructor is deleted on its first declaration is an implicit-lifetime class by
 [class.prop]/8 (its destructor is not user-provided, [dcl.fct.def.default]/5), against the informative example of
 [ub:intro.object.implicit.pointer]; Clang and GCC agree. [I] (docs/UNCLEAR.md, not decided in S68) whether implicit object creation
@@ -3620,6 +3692,39 @@ member by [intro.object]/2, whose lifetime [basic.life]/2 does not begin, so no 
 an access or member function call through a member before any member is active is empty: undefined (`implicitActive`;
 `ub-implicit-object-union-pointer-write.cpp`, before a stop), an assignment nominating the member making it active as anywhere
 ([class.union.general]/5).
+
+**[I]** (S70) Implicit object creation by an explicit call of a non-allocating form (9.1's S70 [D]) as a narrowing of `K`: `K_0` is
+every set of implicit-lifetime objects in the region (the size argument's bytes at the argument) with every pointer to one of them
+at its start, the empty set with the argument included ([new.delete.placement]/2). Nothing is chosen at the call, so no lifetime ends
+there: each member of `K_0` is still possible after the call. The first operation through type `T` on the result restricts `K` to the
+members under which it is defined: the empty set where the object the argument points to (or one pointer-interconvertible with it)
+gives it defined behavior, the machine's choice then; such a member of `K` leaves every later operation through a type
+type-accessible to that object defined exactly as it is on the object itself (an object of that type created over it would
+transparently replace it with the same bytes, [basic.life]/9, [basic.indet]/1, so no member of `K` makes such an operation defined
+that the empty set does not), and every later operation it makes undefined either is undefined for every member (an operation through
+another type: under the empty set it is not type-accessible, and under any member creating an object of that type the earlier
+operation through `T` would access an object outside its lifetime or not type-accessible, the two objects overlapping without one
+nested within the other, [intro.object]/9; `ub-operator-new-non-allocating-two-types.cpp`) or stops. Otherwise `K` is restricted to
+members with an object of `T` at the start, represented by the maximal array of `T` (S68's argument), created only where its values
+are determined without the bytes' representation (every byte indeterminate, or every one erroneous); the overlapped elements' lifetimes
+end as under every such member ([basic.life]/2), so a later use of them is undefined for all of the restricted `K`. Undefined is
+reported only where `K` is empty (no object of `T` fits, can be created, or is aligned there for every root address); everything else
+stops. So Lemma A1's direction holds. A placement new-expression's own invocation of the non-allocating form keeps S62's empty set:
+whatever the invocation created in the region, the new-expression's object reuses that storage at once ([basic.life]/2) or becomes
+the created objects' subobject ([intro.object]/2), and no pointer to them is ever produced, so no later operation's definedness depends
+on them and every member of `K` agrees with the empty set (docs/UNCLEAR.md's [intro.object]/16 entry). **[I]** (S70, docs/UNCLEAR.md)
+[intro.object]/16's first sentence, an operation that begins the lifetime of an array of `unsigned char` (an automatic, static or
+member array, `new unsigned char[n]`'s array, whose allocation function's invocation creates objects too, the new-expression's result
+pointing to the array's first element): the empty set. A pointer obtained by `static_cast` through `void*` from the array or an element
+still points to the element ([expr.static.cast]/12: an object created in the array is nested within it, [intro.object]/4, not
+pointer-interconvertible with the element, [basic.compound]/5), so an access through another type is undefined under every member of
+`K` (the element is not type-accessible through it, or a created object ended its lifetime), and a created object could be reached only
+through `std::launder`, `std::memcpy` or `std::bit_cast`, outside the subset, or a later non-allocating call, which creates its own
+(above); any member but the empty set only ends element lifetimes, so it makes no operation defined that the empty set does not
+(`ub-type-access-unsigned-char-array-element-as-int.cpp`). What S70 does not cover (stops, CLAUDE.md "Next"): object representations
+(a created object over bytes with values; `char` and `unsigned char` on other scalar types; pointer arithmetic through them), a region
+elsewhere than in an array of unsigned char or with region objects in it, a non-allocating call on storage an allocation function call
+returned holding objects, and the remaining stops of S68 and S69.
 
 ### 9.5 What the reference executor establishes
 
@@ -5142,6 +5247,13 @@ Destructors and the end of lifetimes (`destroyObj`, `fullExprD` and `destroyAll`
   of an object in a region (`deleteRegion`, `deleteSize`): a debt for the IR (DESIGN.md step 4), whose memory model would hold bytes
   below objects. The constant mode is unchanged: `regionWanted` is false there, so every such placement new-expression is
   [expr.const.core]/2's bullet as before (no object of another type is transparently replaceable).
+- **[D]** (S70) [basic.lval]/11 for scalar accesses, [expr.add]/6, the conversion from `void*` in the constant mode, and the explicit
+  non-allocating call. Semantic analysis: the non-allocating forms called by their operator-function-ids are `TExpr.allocCall` (C++
+  `TK::AllocCall`, its kinds `Size`, `Ptr`), whose `whyNot` is the invocation's rule; no other node, table, event, read or schema
+  field. The machine: 9.1's S70 [D]s (`typeAccess`, `accessValue`, `addSimilar`, `voidPtrOk`; `Alloc.viewOf`, C++ `Alloc::view`,
+  `viewDone`, `viewPtr`; `nonAllocCall`, `viewTarget`, `viewChoose`, `viewLoc`, `commitView`), 9.4's S70 [I]s. What the machine decides:
+  the value an access through the corresponding type or a character type gives, which a byte-level memory would compute from the
+  representation; when and what implicit object creation chooses in a non-allocating call's region; a debt for the IR (DESIGN.md step 4).
 - A pure-specifier on a destructor or another
   member function that is not virtual is ill-formed ([class.mem.general]/17); since a function is
   virtual also by overriding ([class.virtual]/1), that is decided at the class's closing brace

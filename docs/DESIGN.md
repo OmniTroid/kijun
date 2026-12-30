@@ -498,6 +498,13 @@ alignment and `s`, undefined by [basic.align]/1 when `s` is not a multiple of th
 policy allows), and a stop otherwise (the alignment depends on where the implementation placed the object): `unsigned char buf[4];
 new (buf) int` stops, `struct W { int pad; unsigned char c[8]; } w; new (w.c) int` runs.
 
+**(S70) No new entry**: the values an access through the signed or unsigned type corresponding to an object's type, or through
+`char` or `unsigned char` on a narrow character type, reads and writes (MODEL.md 9.1's S70 [D]) follow from the target's widths
+and `char`'s underlying type (`formal/Cxx/Target.lean`'s `charSigned`, implementation-defined by [basic.fundamental]/7: `signed
+char`, as on x86-64 Linux and on arm64 Darwin), by [basic.fundamental]/3's representation rule; an implicit object created by a
+non-allocating call in an array of unsigned char uses S69's entry for its start's alignment. Object representations of other types,
+which would need the byte order and the representations of `bool`, floating-point and pointer types, stay unmodelled (stops).
+
 **[D] (S65) Policy entries of the nothrow and alignment forms**, none with a command-line option:
 - *Valid alignment values* ([new.delete.general]/1, [basic.align]/4: those of the fundamental types and an
   implementation-defined set): every power of two that `std::size_t` represents (`validAlignment`; C++
@@ -914,6 +921,20 @@ constant-evaluated, constant and not.
   cell per scalar; accesses to an object's storage through a type other than an object within its lifetime there stop, naming
   object representations). The constant mode is untouched (no object of another type is transparently replaceable, so
   [expr.const.core]/2's placement bullet applies as before).
+- **[D]** (S70) The explicit call of a non-allocating form, `operator new(std::size_t, void*)` or `operator new[](std::size_t,
+  void*)` by its operator-function-id: `TExpr.allocCall` (S67's node, its parameter list telling the form), performed by the machine
+  as the replaceable forms are; in the constant mode its value is the argument and it creates nothing ([intro.object]/16). At run
+  time the call returns a pointer to the start of an allocation standing for its region (`Alloc.viewOf`, with S69's `Alloc.region`
+  and S68's `call` and `noObj`), whose objects S68's lazy choice decides at the first operation through a type: the empty set where
+  the object the argument points to gives the operation defined behavior (the pointer then reads as the argument), else the maximal
+  array of the type in an array of unsigned char providing storage whose bytes are all indeterminate or all erroneous (the allocation
+  becomes a region allocation holding it, the overlapped elements ending their lifetimes), else undefined where no object of the
+  type can be created there, else a stop (MODEL.md 9.1's S70 [D], 9.4's S70 [I]). Considered: a choice at the call, and marks on the
+  storage that turn every type mismatch in it into a stop (rejected: only the call's result can point to a created object,
+  [intro.object]/14, so a pointer standing for the region is exact, and nothing ends at the call). With it, [basic.lval]/11 for every
+  scalar access: the corresponding signed or unsigned type, and `char` or `unsigned char` on a narrow character type, by value
+  (`typeAccess`, `accessValue`; [basic.fundamental]/3: the value with the same representation), other types undefined, and `char` or
+  `unsigned char` on another scalar type a stop until byte-level cells exist (step 4); [expr.add]/6 the same way (`addSimilar`).
 - Angelic rules (implicit object creation, integer-to-pointer) use
   candidate-set narrowing.
 - Evaluation contexts form a stack ([expr.const.reflect]/5). Effects on the
@@ -1402,7 +1423,10 @@ Where the work actually stands, and what was deliberately done out of order:
   whose definedness depends on it, with placement new-expressions transparently replacing the objects chosen or, after their
   lifetime ended, of another type (S68; byte-level storage below objects still deferred with step 4), and objects of another type
   and at offsets in an object's storage, in regions of it, with the lifetimes their creation ends and arrays of unsigned char
-  providing storage (S69), and so is
+  providing storage (S69), and [basic.lval]/11 for every scalar access, by value through the corresponding signed or unsigned type and
+  the character types on narrow character types, with [expr.add]/6 and the constant mode's conversion from `void*`, and implicit
+  object creation by explicit calls of the non-allocating forms, in existing objects' storage and in arrays of unsigned char
+  providing storage (S70; object representations still deferred with step 4), and so is
   overloading of functions, member functions,
   constructors and assignment operators (S3, S4); templates are not.
 - Step 1 is built for what the subset uses (S6):

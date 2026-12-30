@@ -159,7 +159,9 @@ DESIGN.md, build order).
   below); and array placement new-expressions in place of an array object of their type (S66, below); and calls of the
   replaceable global allocation and deallocation functions by their operator-function-ids, with storage that holds no object
   (S67, below); and implicit object creation in that storage, chosen at the first operation that depends on it (S68, below); and
-  objects of another type and at offsets in an object's storage, created by placement new-expressions in regions of it (S69, below).
+  objects of another type and at offsets in an object's storage, created by placement new-expressions in regions of it (S69, below);
+  and [basic.lval]/11 for every scalar access, with [expr.add]/6, and implicit object creation by explicit calls of the
+  non-allocating forms (S70, below).
   `tests/run/run.py` checks each
   program's result against its expectation and against binaries built by the
   compilers.
@@ -2012,15 +2014,64 @@ DESIGN.md, build order).
   proof hold unchanged. Catalogue: `constexpr-placement-new-first-member` (GCC). docs/UNCLEAR.md: [basic.life]/10 after a reuse by
   another type, [basic.life]/2 for a subobject of a partly reused object, [intro.object]/2 for a past-the-end placement argument,
   [intro.object]/13's union entry decided, [expr.delete]/2's entry updated.
-- Next: implicit object creation in arrays of `unsigned char` and `std::byte` at the beginning of their lifetime ([intro.object]/16,
-  with the arrays' own storage provided for it) and in existing objects' storage by the non-allocating call
-  (`later-operator-new-non-allocating-call.cpp`), with S68's remaining stops (`later-implicit-object-*`: another type after the
-  choice, a class with subobjects that are not of implicit-lifetime types, arithmetic on classes that are not, arithmetic from a
-  placed class object, the delete-expression of an implicitly created array's element) and S69's (`later-storage-reuse-*`: a
-  subobject of a partly reused object if the draft settles it, base classes and bit-fields in the storage reused, a region beyond
-  the complete object; `later-placement-new-unsigned-char-storage.cpp`'s alignment, which `alignas` would settle); then object
-  representations through `unsigned char` (byte-level cells, DESIGN.md step 4: `later-implicit-object-representation.cpp`,
-  `later-storage-reuse-unsigned-char-representation.cpp`); then `std::launder` (`later-placement-new-launder.cpp`); then the library's unit of `<new>` for `std::bad_array_new_length` without the header
+- [basic.lval]/11 for scalar accesses and implicit object creation by explicit calls of the non-allocating forms (S70, MODEL.md 9.1,
+  9.2, 9.4 and 14, DESIGN.md components 1 and 7 and step 5). Step 1, a bug since the first commit (its own commit, both tools): the
+  machine's `checkAccess` accepted every scalar glvalue on every scalar object and moved the cell unconverted (`int x = 257;` read
+  through `unsigned char*` exited 257, `-1` through `unsigned*` was not 4294967295, a `float` read through `int*` gave its encoding,
+  an `int*` through `long` "internal: integer expected"). Now `typeAccess` (C++ `TypeAccess`): similar types ([conv.qual]/2) the
+  value as it is; the corresponding signed or unsigned type ([basic.fundamental]/2, `correspondingB`) and `char` or `unsigned char`
+  on a narrow character type (`narrowCharB`) by value, the value of the glvalue's type with the same representation, written back
+  as the object's type's ([basic.fundamental]/3, `accessValue` by `convertInt`); `char` or `unsigned char` on another type a stop
+  (object representations, DESIGN.md step 4); anything else undefined with the rule; a reference's cell as before. `isCharTy`
+  (with `signed char`) split into `accessChar` (`char`, `unsigned char`, [basic.lval]/11's list) for `checkAccess`'s class and array
+  case, S68's `unrelatedAt` (its object side `unsigned char` only, [intro.object]/3) and S69's character-type stop; S68's
+  `resolveAt` also takes a scalar type-accessible by value at the start of an allocation function call's storage. [expr.add]/6
+  (`addSimilar`, also unchecked before: its own example ran): arithmetic on a pointer not similar to the element or object type
+  undefined, `char`/`unsigned char` a stop, the start of an allocation function call's storage exempt. [expr.const.core]/2's
+  conversion from `void*` in the constant mode (`voidPtrOk`, `NotConstant.voidPtr`, C++ `NotConst::VoidPtr`; also unchecked before,
+  so a constant evaluation read an `int` through `unsigned*`): null, or a pointer to an object whose type is similar to the target's.
+  [I] no type corresponds to `char`, so `char` through `signed char` is undefined (docs/UNCLEAR.md). Step 2: an explicit call of
+  `operator new(std::size_t, void*)` or `operator new[](std::size_t, void*)` is `TExpr.allocCall` with the form's parameters (C++
+  `TK::AllocCall`, kinds `Size`, `Ptr`; S67's stop gone), `whyNot` giving the invocation's rule of the header's constexpr
+  definition (`Env.callWhy`). The machine (`nonAllocCall`, `nonAllocAt`): in the constant mode the argument, nothing created
+  ([intro.object]/16's "Except during constant evaluation"); at run time the null pointer value itself ([I]), the start of an
+  allocation function call's storage holding no object itself (S68's choice unchanged), and a pointer to an object within its
+  lifetime a pointer to the start of an allocation standing for the region (the size argument's bytes there, [I]; `Alloc.viewOf`
+  with the argument, `Alloc.region`, `call`, `noObj`; C++ `Alloc::view`, `viewDone`, `viewPtr`), its objects chosen at the first
+  operation through a type (`viewChoose` from `resolveAt` and `startForArith`): the empty set where the argument's object gives the
+  operation defined behavior (`viewTarget`; the pointer reads as the argument from then on, `canonStart`), else the maximal array of
+  the type in an array of unsigned char providing storage whose bytes are all indeterminate or all erroneous ([basic.indet]/1; a
+  region allocation as S69's, the overlapped elements ending their lifetimes), else undefined where no object of the type can be
+  created there (too large, not an implicit-lifetime class, misaligned at every address), else a stop naming the case; no lifetime
+  ends at the call. A placement new-expression on such a pointer takes the empty set (`commitView`). Step 3 ([intro.object]/16's
+  first sentence, MODEL.md 9.4's S70 [I]): the objects an array of unsigned char creates when its lifetime begins are the empty set,
+  no subset operation but the non-allocating call reaching them (a pointer from `void*` still points to the element). Step 4: the
+  partly reused subobject stays not decided ([basic.life]/7, /8 apply only "before the storage ... is reused", itself unclear for
+  partial reuse; docs/UNCLEAR.md's entry extended). No event, read or schema field. Behaviour: step 1's snapshot of both tools
+  unchanged on every program and probe; step 2's unchanged but `later-operator-new-non-allocating-call.cpp` (a stop), now
+  `operator-new-non-allocating-call.cpp` (exit 0). Tests: step 1's 5 run (`type-access-*`), 11 ub-, 1 ill-, 3 later-; step 2's 8 run
+  (`operator-new-non-allocating-*`, `constexpr-operator-new-non-allocating-call.cpp`), 2 ill-, 2 ub-, 3 later-. `Formal/TypeAccess.lean`
+  (`typeAccess_self`, `accessValue_self`, `typeAccess_cv`, the `.bad`, `.value` and `.repr` cases, `correspondingB_bits`,
+  `counterpart_inverse`, `nonAllocCall_const`, `nonAllocCall_null`, `nonAllocAt_start`, `nonAllocCall_start`, `ptr_whole_self`,
+  `canonStart_view_done`, `commitView_spec`, `commitView_other`, `viewChoose_none`) proves the cheap properties;
+  `Formal/ImplicitObj.lean`'s `resolveAt_noCall`, `canonStart_noReuse` and `Formal/AllocCall.lean`'s `whyNot_allocCall`,
+  `deallocCall_size` restated (`whyNot_nonAlloc` new); `constInit_mono` and every other proof hold unchanged. Catalogue:
+  `constexpr-void-pointer-interconvertible-member` (GCC). docs/UNCLEAR.md: [basic.lval]/11 for `char` and `signed char`, [expr.add]/6
+  for `unsigned char*` arithmetic, the non-allocating form's region and zero-object result, its null argument, [intro.object]/16's
+  arrays of unsigned char; the [intro.object]/16 non-allocating entry and the partly reused subobject's updated.
+- Next: S68's remaining stops (`later-implicit-object-*`: another type after the choice, a class with subobjects that are not of
+  implicit-lifetime types, arithmetic on classes that are not, arithmetic from a placed class object, the delete-expression of an
+  implicitly created array's element) and S69's (`later-storage-reuse-*`: a subobject of a partly reused object if the draft settles
+  it, base classes and bit-fields in the storage reused, a region beyond the complete object; `later-placement-new-unsigned-char-storage.cpp`'s
+  alignment, which `alignas` would settle), with S70's (`later-operator-new-non-allocating-*`: a non-allocating call's region outside an
+  array of unsigned char, on storage an allocation function call returned holding objects, or in an array new-expression's array of
+  unsigned char, whose elements' alignment the policy guarantees no further than 1, so the conversion from `void*` stops first);
+  then object representations through `unsigned char` (byte-level cells, DESIGN.md step 4), which S70's stops wait for:
+  `later-type-access-int-as-unsigned-char.cpp`, `-int-as-char`, `-bool-as-unsigned-char`, `later-operator-new-non-allocating-other-type.cpp`,
+  `-zero-bytes`, `later-implicit-object-representation.cpp`, `later-storage-reuse-unsigned-char-representation.cpp`, pointer arithmetic
+  through `unsigned char*` (docs/UNCLEAR.md's [expr.add]/6 entry); then `std::launder` (`later-placement-new-launder.cpp`), with
+  `std::memcpy`, `std::bit_cast` and `std::byte` (with `<cstddef>`'s operators, function templates) if the subset reaches them; then
+  [expr.add]/6 for subtraction (`ptrDiff` carries no type yet); then the library's unit of `<new>` for `std::bad_array_new_length` without the header
   (`later-new-array-bad-length-without-header.cpp`), with the library units preprocessed with the program's include guards of the
   implementation's headers (DESIGN.md component 12); a type with new-extended alignment (with `alignas`, /20's second
   resolution); later bounds other than literals
