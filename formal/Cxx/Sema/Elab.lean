@@ -258,6 +258,15 @@ inductive TExpr where
   variant members, [class.base.init]/9): a step of the folded form of an object whose union the constant mode left so
   (`Env.foldLits`), after the `build` zero-initialized it. -/
   | endActive : TExpr
+  /-- S65: in a list of initializations of an object: the subobject at this path, of this type, is initialized by a
+  user-provided constructor (`Env.userInit`; the next step), so it is not zero-initialized: copy-initialized from an empty
+  initializer list it is value-initialized ([dcl.init.aggr]/6.2, [dcl.init.list]/3.5), which for a class with a user-provided
+  default constructor is default-initialization without zero-initialization ([dcl.init.general]/9.1), and initialized by an
+  initializer-clause by such a constructor it is not value-initialized at all. No step of its own: the zero-initialization of
+  the object before the list (its `zero` flag, a `zero` step, a `build`) leaves this subobject out (`uninitPaths`,
+  `zeroOutside`, `Env.zeroSplit`), so its bytes keep the values the storage had ([basic.indet]/1). Before S65 the whole object
+  was zeroed, so `S a[2] = {S()}; a[1].x` read 0, where it is erroneous. -/
+  | uninit : Ty → TExpr
   /-- A prvalue of class `cls` initialized by the constructor with this ID with the
   arguments: the constructor runs on the result object ([class.ctor.general]/5). The `Seq` orders
   the initializations of its parameters: open for a parenthesized expression-list ([expr.call]/8,
@@ -2824,7 +2833,83 @@ copy, at the object's own path, and not a step of a constructor that records its
 (`withDynamic`), after which nothing need be initialized. -/
 def wholeInit (path : List Nat) : List (List Nat × TExpr) → Option TExpr
   | [(p, e)] => if p == path && !(match e with | .setDynamic .. => true | _ => false) then some e else none
+  -- S65: a user-provided constructor's, after its mark (`TExpr.uninit`)
+  | [(q, .uninit _), (p, e)] => if q == path && p == path then some e else none
   | _ => none
+
+/-- S65: whether the initialization `e` of an object is by a user-provided constructor ([dcl.fct.def.default]/5): one the class
+declares, or a base class's that it inherits ([namespace.udecl]/13). Such an initialization does not zero-initialize the
+object ([dcl.init.general]/9.1; `TExpr.uninit`). -/
+def Env.userInit (env : Env) : TExpr → Bool
+  | .ctor id fn _ _ => ((env.cls? id).map fun ci => ci.ctors.any fun c => c.fn == fn && c.user).getD false
+  | .inherit _ fn .. => env.classes.any fun ci => ci.ctors.any fun c => c.fn == fn && c.user && c.inh.isNone
+  | .asBase e => env.userInit e
+  | _ => false
+
+/-- S65: the initialization `inits` of the subobject at `path` (of type `ty`), with the mark `TExpr.uninit` before it if it
+is one step by a user-provided constructor (`Env.userInit`). -/
+def Env.markUninit (env : Env) (ty : Ty) (path : List Nat) (inits : List (List Nat × TExpr)) : List (List Nat × TExpr) :=
+  match inits with
+  | [(p, e)] => if p == path && env.userInit e then [(path, .uninit ty), (p, e)] else inits
+  | _ => inits
+
+/-- S65: the paths of the subobjects a list of initializations marks as not zero-initialized (`TExpr.uninit`), also within
+the `build`s that initialize a subobject in place, relative to the list's object. -/
+def uninitPaths : Nat → List (List Nat × TExpr) → List (List Nat)
+  | 0, _ => []
+  | _ + 1, [] => []
+  | fuel + 1, (p, e) :: rest =>
+    (match e with
+      | .uninit _ => [p]
+      | .build _ inits | .inThis _ (.build _ inits) => (uninitPaths fuel inits).map (p ++ ·)
+      | _ => []) ++ uninitPaths fuel rest
+
+/-- S65: the zero-initialization of the subobject at `path` (of type `ty`) but of the subobjects at the paths `ex`: the
+`zero` steps of the largest subobjects that contain none of them ([dcl.init.general]/5's for each). A union containing one is
+left to its member's initialization (its other members are not zero-initialized: /5 zeroes the first only). -/
+def Env.zeroOutside (env : Env) : Nat → Ty → List Nat → List (List Nat) → List (List Nat × TExpr)
+  | 0, _, _, _ => []
+  | fuel + 1, ty, path, ex =>
+    if ex.any (· == path) then []
+    else if !ex.any (path.isPrefixOf ·) then [(path, .zero ty)]
+    else match ty with
+      | .array _ et n => (List.range n).flatMap fun i => env.zeroOutside fuel et (path ++ [i]) ex
+      | .classT id => match env.cls? id with
+        | some ci =>
+          if ci.isUnion then []
+          else ci.members.zipIdx.flatMap fun (m, k) =>
+            if m.virt then []
+            -- a base class subobject with virtual base classes of its own is zeroed as one (`asBaseInits`)
+            else if m.base then match m.ty with
+              | .classT b => match env.cls? b with
+                | some bi => asBaseInits bi (path ++ [k]) (env.zeroOutside fuel m.ty (path ++ [k]) ex)
+                | none => []
+              | _ => []
+            else env.zeroOutside fuel m.ty (path ++ [k]) ex
+        | none => []
+      | _ => [(path, .zero ty)]
+
+/-- S65: an object of type `ty` zero-initialized first (`zero`) and then initialized by `inits`: unchanged, or, where `inits`
+marks subobjects not zero-initialized (`uninitPaths`), not zeroed as a whole but by the `zero` steps of the rest
+(`Env.zeroOutside`). -/
+def Env.zeroSplit (env : Env) (ty : Ty) (zi : Bool × List (List Nat × TExpr)) : Bool × List (List Nat × TExpr) :=
+  let (zero, inits) := zi
+  if !zero then zi
+  else match uninitPaths 1000 inits with
+    | [] => zi
+    | ex => (false, env.zeroOutside 1000 ty [] ex ++ inits)
+
+/-- S65: the list of initializations of a `build` of type `ty`, whose object is zero-initialized first: unchanged, or, where
+`inits` marks subobjects not zero-initialized (`uninitPaths`), with the `zero` steps of the rest first (`Env.zeroOutside`),
+and the machine and constant evaluation do not zero the object as a whole (`buildZeroes`). -/
+def Env.buildInits (env : Env) (ty : Ty) (inits : List (List Nat × TExpr)) : List (List Nat × TExpr) :=
+  match uninitPaths 1000 inits with
+  | [] => inits
+  | ex => env.zeroOutside 1000 ty [] ex ++ inits
+
+/-- S65: whether a `build` with these initializations zero-initializes its object as a whole first: unless they mark
+subobjects not zero-initialized (`Env.buildInits`, `uninitPaths`). -/
+def buildZeroes (inits : List (List Nat × TExpr)) : Bool := (uninitPaths 1000 inits).isEmpty
 
 /-- The initializations `inits` as one full-expression of their own (`TExpr.fullStart`, `TExpr.fullEnd`),
 marked at the path of the object whose list they are part of. -/
@@ -2873,13 +2958,16 @@ def dmiInits (env : Env) (fuel : Nat) (ty : Ty) (path : List Nat) (copyList : Bo
           let c ← defaultCtor env ci
           if copyList && c.explicit then err env "copy-list-initialization selects an explicit constructor"
           -- [namespace.udecl]/13: a default constructor the class inherits
-          else if c.inh.isSome then do
+          -- S65: copy-initialized from {} (`copyList`), value-initialized: by a user-provided default constructor,
+          -- default-initialized without zero-initialization ([dcl.init.general]/9.1; `Env.markUninit`)
+          let mark (one : List (List Nat × TExpr)) : List (List Nat × TExpr) := if copyList then env.markUninit ty path one else one
+          if c.inh.isSome then do
             let one : List (List Nat × TExpr) := [(path, ← inheritExpr env ci c [] .unset)]
-            pure (if sub then asBaseInits ci path one else one)
+            pure (mark (if sub then asBaseInits ci path one else one))
           else if c.inlined then members env fuel ci path false sub
           else
             let one : List (List Nat × TExpr) := [(path, .ctor id c.fn [] .unset)]
-            pure (if sub then asBaseInits ci path one else one)
+            pure (mark (if sub then asBaseInits ci path one else one))
         -- an aggregate copy-initialized from {} copy-initializes its members from {}
         else do
           let r ← members env fuel ci path (copyList && ci.aggregate) sub
@@ -5063,7 +5151,7 @@ prvalue conditional ([expr.cond]/7), a comma's right operand ([expr.comma]/1); n
 not trivial, a call). -/
 def tempVals (t : Target) (L : Layouts) (consts : Consts) : TExpr → Option (List (List Nat × CVal))
   -- S57: with the records of its unions' active members, as `constVals` gives them
-  | .build ty inits => do pure (zeroMark L ty [] ++ (← tempValsL t L consts ty inits))
+  | .build ty inits => do pure ((if buildZeroes inits then zeroMark L ty [] else []) ++ (← tempValsL t L consts ty inits))
   | .zero ty => some (zeroMark L ty [])
   | .load (.classT _) lv => do consts.copyOf L (← constPath t L consts lv)
   | .cond false c a b => do
@@ -5085,10 +5173,11 @@ def tempValsL (t : Target) (L : Layouts) (consts : Consts) (ty : Ty) : List (Lis
       | .setDynamic .. => some (unionMarks L ty p)
       | .zero _ | .inThis _ (.zero _) => some (unionMarks L ty p ++ zeroMark L ty p)
       | .endActive => some (unionMarks L ty p ++ [(p, CVal.unionRec none)])
+      | .uninit _ => some []
       | .build _ inits => (tempValsL t L consts (L.typeAt ty p) inits).map fun vs =>
-        unionMarks L ty p ++ zeroMark L ty p ++ vs.map fun (q, v) => (p ++ q, v)
+        unionMarks L ty p ++ (if buildZeroes inits then zeroMark L ty p else []) ++ vs.map fun (q, v) => (p ++ q, v)
       | .inThis _ (.build _ inits) => (tempValsL t L consts (L.typeAt ty p) inits).map fun vs =>
-        unionMarks L ty p ++ zeroMark L ty p ++ vs.map fun (q, v) => (p ++ q, v)
+        unionMarks L ty p ++ (if buildZeroes inits then zeroMark L ty p else []) ++ vs.map fun (q, v) => (p ++ q, v)
       -- a class prvalue conditional or comma that initializes the subobject itself ([dcl.init.general]/15.6.1,
       -- [expr.cond]/7, [expr.comma]/1), also as a default member initializer: the values `tempVals` gives (S49);
       -- `tempVals` gives none for a scalar
@@ -5215,7 +5304,7 @@ def constInit (t : Target) (L : Layouts) (consts : Consts) : Nat → TExpr → B
     -- the marks of full-expressions of its own ([intro.execution]/5)
     | .fullStart | .fullEnd => true
     -- S57: the step of a folded initialization that leaves a union without an active member (`Env.foldLits`)
-    | .endActive => true
+    | .endActive | .uninit _ => true
     | .addr x | .decay x => match constPtr t L consts e with
       | some p => staticPtr p
       | none => constAddr fuel x && (rootOf fuel x).all fun r => (consts.rootTy r).isNone
@@ -7665,14 +7754,14 @@ def initElided (fuel : Nat) (env : Env) (ty : Ty) (path : List Nat) (cs : List I
     | .classT id, c :: rest =>
       match env.cls? id, c with
       | none, _ => err env "the class is incomplete here"
-      | some _, .list sub => do pure (← initBraced fuel env ty path sub, rest)
+      | some _, .list sub => do pure (env.markUninit ty path (← initBraced fuel env ty path sub), rest)
       | some ci, .expr e => do
         -- [dcl.init.aggr]/15: the clause appertains to the element if the element is not an
         -- aggregate or has no elements, or if the expression converts to its type; otherwise
         -- the braces are elided and the clause starts the element's own elements
         let r ← elabExpr fuel env e
         if !ci.aggregate || ci.members.isEmpty || (rvalue r).ty == ty || (env.baseSteps (rvalue r).ty ty).isSome then
-          pure ([(path, ← convertTo env ty r)], rest)
+          pure (env.markUninit ty path [(path, ← convertTo env ty r)], rest)
         else initMembers fuel env ci path 0 cs
       | some _, .desig .. => err env "a designated initializer is not allowed here"
     | _, .expr e :: rest => do pure (← initScalar fuel env ty path e false, rest)
@@ -7780,8 +7869,10 @@ def initDesig (fuel : Nat) (env : Env) (ci : ClassInfo) (path : List Nat) (next 
           let skipped ← if ci.isUnion then pure [] else omitted k
           -- a member of a union other than the first is not zeroed with the union
           -- ([dcl.init.general]/5), so what its clause leaves is value-initialized here
-          let skipped := if ci.isUnion && k > 0 && !isScalarTy m.ty then [(path ++ [k], TExpr.zero m.ty)] else skipped
           let a ← initDesignated fuel env m.ty (path ++ [k]) i
+          -- S65: but of its subobjects a user-provided constructor initializes (`Env.zeroOutside`)
+          let skipped := if ci.isUnion && k > 0 && !isScalarTy m.ty then
+              env.zeroOutside 1000 m.ty (path ++ [k]) (uninitPaths 1000 a) else skipped
           let b ← initDesig fuel env ci path (k + 1) rest
           pure (skipped ++ a ++ env.memberDone ci path k ++ b)
     | _ :: _ => err env "an initializer-clause without a designator appertains to no base class"
@@ -7864,7 +7955,7 @@ def initDesignated (fuel : Nat) (env : Env) (ty : Ty) (path : List Nat) (i : Ini
     let elided : Except Err Inits := do pure (← initElided fuel env ty path [i]).1
     match i, ty with
     | .list _, .ref .. => elided
-    | .list sub, _ => initBraced fuel env ty path sub
+    | .list sub, _ => do pure (env.markUninit ty path (← initBraced fuel env ty path sub))
     | .expr _, .array _ et n =>
       match strFor et i, et with
       | some s, .basic b => initString env b n path s
@@ -7874,7 +7965,7 @@ def initDesignated (fuel : Nat) (env : Env) (ty : Ty) (path : List Nat) (i : Ini
     | .expr e, .classT _ => do
       let r ← elabExpr fuel env e
       if env.dialect.designatedElision && (rvalue r).ty != ty then elided
-      else pure [(path, ← convertTo env ty r)]
+      else pure (env.markUninit ty path [(path, ← convertTo env ty r)])
     | .expr _, _ => elided
     | .desig .., _ => err env "a designator names a direct member only"
 /-- The object at `path` list-initialized from the clauses of a braced-init-list
@@ -7954,7 +8045,7 @@ def listValue (fuel : Nat) (env : Env) (ty : Ty) (cs : List Init) (direct : Bool
       -- a constructor or a copy initializes the object itself
       match wholeInit [] inits with
       | some e => pure e
-      | none => pure (.build ty inits)
+      | none => pure (.build ty (env.buildInits ty inits))
     | .array .., _ | .ref .., _ | .basic .void, _ | .func .., _ =>
       err env "this list-initialization is not in the reference yet"
     | _, [.expr e] => do
@@ -7983,7 +8074,8 @@ def newInits (fuel : Nat) (env : Env) (ty : Ty) (c : Bool) (init : Option Init) 
     let wholeOrZeroed (inits : Inits) : Except Err (Bool × Inits) :=
       match wholeInit [] inits with
       | some _ => pure (false, inits)
-      | none => pure (true, inits)
+      -- S65: but of the subobjects a user-provided constructor initializes (`Env.zeroSplit`)
+      | none => pure (env.zeroSplit ty (true, inits))
     match init with
     | none =>
       -- [dcl.init.general]/7: default-initialization calls the default constructor ([class.default.ctor]/2: not deleted)
@@ -8048,7 +8140,12 @@ def newRestInits (fuel : Nat) (env : Env) (t : Ty) (c : Bool) (init : Option Ini
           let (z, is) ← newInits fuel env t c (some (.list [])) true
           pure (z, is ++ env.doneAt [] t)
       else if env.emptyListOk t then do
-        pure (true, (← dmiInits env 1000 t [] true) ++ env.doneAt [] t)
+        -- S65: not zero-initialized where a user-provided constructor initializes it or its subobjects (`Env.zeroSplit`)
+        let is ← dmiInits env 1000 t [] true
+        let (z, is) := match wholeInit [] is with
+          | some _ => (false, is)
+          | none => env.zeroSplit t (true, is)
+        pure (z, is ++ env.doneAt [] t)
       else err env "an element of the array the new-expression creates that its new-initializer provides no initializer for, or the hypothetical element of /9, cannot be copy-initialized from an empty initializer list ([expr.new]/9, [dcl.init.aggr]/6.2)"
     | none => do
       let (z, is) ← newInits fuel env t c none false
@@ -8163,7 +8260,8 @@ def initFor (env : Env) (ty : Ty) (i : Init) (direct : Bool) : Except Err (Bool 
   let wholeOrZeroed (inits : Inits) : Except Err (Bool × Inits) :=
     match wholeInit [] inits with
     | some _ => pure (false, inits)
-    | none => pure (true, inits)
+    -- S65: but of the subobjects a user-provided constructor initializes (`Env.zeroSplit`)
+    | none => pure (env.zeroSplit ty (true, inits))
   match i, isArray with
   | .expr (.string _), true => do pure (true, ← initBraced 1000000 env ty [] [i])
   | .expr _, true => err env "an array needs a braced initializer or a string literal"
@@ -8293,8 +8391,10 @@ def constVals (t : Target) (L : Layouts) (consts : Consts) (ty : Ty) : Nat → I
       | .setDynamic .. => some []
       | .zero _ => some (zeroMark L ty p)
       | .endActive => some [(p, CVal.unionRec none)]
+      | .uninit _ => some []
       | .build _ inits =>
-        (constVals t L consts (L.typeAt ty p) fuel inits).map fun vs => zeroMark L ty p ++ vs.map fun (q, v) => (p ++ q, v)
+        (constVals t L consts (L.typeAt ty p) fuel inits).map fun vs =>
+          (if buildZeroes inits then zeroMark L ty p else []) ++ vs.map fun (q, v) => (p ++ q, v)
       -- a copy of a constant object's subobject, or of a temporary's created within the evaluation (S48)
       | .load (.classT _) lv => do
         let vs ← consts.copyOf L (← constPath t L consts lv)
@@ -10465,7 +10565,8 @@ def memberInit (env : Env) (path : List Nat) (ty : Ty) (args : List Init) (paren
   let zeroed (inits : Inits) : Inits :=
     match wholeInit path inits with
     | some _ => inits
-    | none => (path, .zero ty) :: inits
+    -- S65: but of the subobjects a user-provided constructor initializes (`Env.zeroOutside`)
+    | none => env.zeroOutside 1000 ty path (uninitPaths 1000 inits) ++ inits
   -- [class.base.init]/8 for a reference member of the subobject, or of a subobject of it, that its initialization
   -- binds to a temporary expression (S44, `initsBindTemp`; MODEL.md 14 [I])
   let own (is : Inits) : Except Err Inits :=
@@ -10494,7 +10595,10 @@ def memberInit (env : Env) (path : List Nat) (ty : Ty) (args : List Init) (paren
           let (zero, inits) ← parenInit env ty (.list args)
           pure (asSub ((if zero then [(path, .zero ty)] else []) ++ (← own (inits.map fun (q, e) => (path ++ q, e)))))
   | .array .. =>
-    if !paren then do pure ((path, .zero ty) :: (← own (← initBraced 1000000 env ty path args true)))
+    if !paren then do
+      let is ← own (← initBraced 1000000 env ty path args true)
+      -- S65: but of the subobjects a user-provided constructor initializes (`Env.zeroOutside`)
+      pure (env.zeroOutside 1000 ty path (uninitPaths 1000 is) ++ is)
     else if args.isEmpty then pure [(path, .zero ty)]
     else err env "a parenthesized aggregate initialization is not in the reference yet"
   | _ =>
@@ -11566,7 +11670,7 @@ def _root_.Cxx.TExpr.numberExt (own : Bool) : Nat → Nat → TExpr → Nat × T
     match e with
     | .intLit .. | .floatLit .. | .strLit .. | .nullPtr | .memPtr _ | .var .. | .old | .rhs | .thisPtr | .zero _
     | .setDynamic .. | .setState .. | .done .. | .inherited .. | .typeInfo _ | .rethrow | .caught | .caughtValue _
-    | .fullStart | .fullEnd | .endActive => (n, e)
+    | .fullStart | .fullEnd | .endActive | .uninit _ => (n, e)
     | .extend tmp g t a =>
       if own then let (n', a) := go (n + 1) a; (n', .extend ⟨n⟩ g t a)
       else one (.extend tmp g t) a

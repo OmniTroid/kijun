@@ -52,3 +52,4 @@ import Formal.DtorCall
 import Formal.PlacementNew
 import Formal.NewDelete
 import Formal.NewArray
+import Formal.ZeroInit

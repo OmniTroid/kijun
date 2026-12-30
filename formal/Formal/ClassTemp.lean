@@ -48,7 +48,7 @@ theorem tempValsL_lit (t : Target) (L : Layouts) (consts : Consts) (ty : Ty) (p 
 theorem tempVals_build_lit (t : Target) (L : Layouts) (consts : Consts) (ty : Ty) (k : Nat) (b : Basic) (n : Int) :
     tempVals t L consts (.build ty [([k], .intLit b n)]) =
       some (zeroMark L ty [] ++ unionMarks L ty [k] ++ [([k], .int n)]) := by
-  simp [tempVals, tempValsL, scalarWrite, constEval]
+  simp [tempVals, tempValsL, scalarWrite, constEval, buildZeroes, uninitPaths]
 
 theorem constRead_temp (t : Target) (L : Layouts) (consts : Consts) (ty : Ty) (vals : List (List Nat × CScalar))
     (path : List Nat) :

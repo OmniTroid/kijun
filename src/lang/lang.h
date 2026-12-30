@@ -794,6 +794,11 @@ enum class TK : u8 {
   // lifetime of the member active before ended ([class.union.general]/2): a step of the folded form of an object whose
   // union the constant mode left so (Sema::foldLits).
   EndActive,
+  // S65 (TExpr.uninit): in a list of initializations of an object, the subobject at the path, of type `value`, is
+  // initialized by a user-provided constructor (the next step), so it is not zero-initialized ([dcl.init.general]/9.1): the
+  // zero-initialization before the list (a zero flag, a Zero step, a Build) leaves it out (Sema::zeroOutside). No step of
+  // its own.
+  Uninit,
   // S61 (TExpr.dtorCall): an explicit destructor call, of the destructor `fn` of class `cls`, for the glvalue `a`; a virtual
   // call ([expr.call]/2) has `vcall` 2 and the class of the object expression in `vcls`. A prvalue of type void.
   DtorCall,
@@ -1514,5 +1519,20 @@ u32 floatRank(Basic b);
 bool isInteger(Basic b);
 u32 bitsOf(const Target& t, Basic b);
 bool isSignedBasic(const Target& t, Basic b);
+
+// S65 (uninitPaths, buildZeroes in Elab.lean): whether initializations mark a subobject not zero-initialized
+// (TK::Uninit), also within the Builds among them that initialize a subobject in place; a Build that has one does not
+// zero-initialize its object as a whole first (its Zero steps zero the rest, Sema::zeroSplit).
+inline bool hasUninit(const Program& prog, u32 from, u32 n, u32 fuel = 1000) {
+  if (fuel == 0) return false;
+  for (u32 i = 0; i < n; i++) {
+    const TExpr& x = prog.exprs[prog.inits[from + i].e];
+    if (x.kind == TK::Uninit) return true;
+    const TExpr* b = x.kind == TK::Build ? &x : x.kind == TK::InThis && prog.exprs[x.a].kind == TK::Build ? &prog.exprs[x.a] : nullptr;
+    if (b && hasUninit(prog, b->argsFrom, b->argsN, fuel - 1)) return true;
+  }
+  return false;
+}
+inline bool buildZeroes(const Program& prog, const TExpr& x) { return !hasUninit(prog, x.argsFrom, x.argsN); }
 
 }  // namespace lang

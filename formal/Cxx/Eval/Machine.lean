@@ -2,7 +2,7 @@ import Cxx.Sema.Elab
 /-! The abstract machine for the subset, in reference-execution mode (MODEL.md section 9).
 Every operation the draft makes undefined stops the execution with the rule it violates. -/
 namespace Cxx.Eval
-open Elab (NotConstant Consts ConstQuery CVal couldOverlap)
+open Elab (NotConstant Consts ConstQuery CVal couldOverlap buildZeroes)
 
 /-- Pointer values, [basic.compound]/3. An object that is not an array element counts as
 an array of one ([basic.compound]/3 with [expr.add]/4, note). -/
@@ -3235,7 +3235,7 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
       | .array .. | .classT _ => do pure (.obj (zeroList (← get).layouts 1000 ty))
       | t => pure (zeroOf t)
     | .inThis .. => stop (.internal "a default member initializer outside an initialization")
-    | .setDynamic .. | .setState .. | .done .. | .endActive => stop (.internal "a step of construction outside an initialization")
+    | .setDynamic .. | .setState .. | .done .. | .endActive | .uninit _ => stop (.internal "a step of construction outside an initialization")
     | .fullStart | .fullEnd => stop (.internal "the mark of a full-expression outside a list of initializations")
     | .target .. => stop (.internal "the initialization by a target constructor outside an initialization")
     | .inherited .. => stop (.internal "an inherited constructor outside its initialization")
@@ -3255,8 +3255,9 @@ def evalInto (fuel : Nat) (c : Ctx) (e : TExpr) (loc : Loc) : M Unit :=
   | fuel + 1 =>
     match e with
     | .build ty inits => do
-      -- zero-initialized, then the values written in element order ([dcl.init.aggr]/8)
-      storeVal loc (.obj (zeroList (← get).layouts 1000 ty))
+      -- zero-initialized, then the values written in element order ([dcl.init.aggr]/8); S65: unless a subobject is not
+      -- zero-initialized (`buildZeroes`), the rest then zeroed by the list's own `zero` steps (`Env.buildInits`)
+      if buildZeroes inits then storeVal loc (.obj (zeroList (← get).layouts 1000 ty))
       initKnown fuel c (initList fuel c loc inits)
     | .cond _ cnd a b => do
       let cv ← asInt (← evalR fuel c cnd)
@@ -3383,6 +3384,8 @@ def initList (fuel : Nat) (c : Ctx) (loc : Loc) : List (List Nat × TExpr) → M
         fullExprD fuel c (initList fuel c loc seg)
         return ← initList fuel c loc after
       | .fullEnd => stop (.internal "the end of a full-expression that did not begin")
+      -- S65: the mark of a subobject not zero-initialized, which the zero-initialization before the list left out
+      | .uninit _ => pure ()
       | _ => initSub fuel c target e
       initList fuel c loc rest
 

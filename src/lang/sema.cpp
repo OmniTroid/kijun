@@ -6803,12 +6803,13 @@ struct Sema {
   }
   // tempVals in Elab.lean: the values a class prvalue's initialization writes to the scalars of its result object,
   // by their paths, in the order of the writes, where constant evaluation represents them (S48).
+  bool buildZeroes(const TExpr& x) const { return lang::buildZeroes(prog, x); }
   bool tempVals(u32 v, Vec<CellVal>& out) const {
     const TExpr& x = prog.exprs[v];
     switch (x.kind) {
       // S57: with the records of its unions' active members, as constVals gives them
       case TK::Build:
-        zeroMark(static_cast<TypeId>(x.value), Path(), out);
+        if (buildZeroes(x)) zeroMark(static_cast<TypeId>(x.value), Path(), out);
         return tempValsL(prog.inits.p + x.argsFrom, x.argsN, Path(), static_cast<TypeId>(x.value), out);
       case TK::Zero:
         zeroMark(static_cast<TypeId>(x.value), Path(), out);
@@ -6864,16 +6865,17 @@ struct Sema {
           unionMarks(root, p, prefix.n, out);
           out.push(CellVal{p, unionRec(~0ull)});
           break;
+        case TK::Uninit: break;
         case TK::Build:
           unionMarks(root, p, prefix.n, out);
-          zeroMark(root, p, out);
+          if (buildZeroes(x)) zeroMark(root, p, out);
           if (!tempValsL(prog.inits.p + x.argsFrom, x.argsN, p, root, out)) return false;
           break;
         case TK::InThis: {
           const TExpr& y = prog.exprs[x.a];
           unionMarks(root, p, prefix.n, out);
           if (y.kind == TK::Build) {
-            zeroMark(root, p, out);
+            if (buildZeroes(y)) zeroMark(root, p, out);
             if (!tempValsL(prog.inits.p + y.argsFrom, y.argsN, p, root, out)) return false;
           } else if (y.kind == TK::Zero) {
             zeroMark(root, p, out);
@@ -9262,7 +9264,7 @@ struct Sema {
       // the marks of full-expressions of its own ([intro.execution]/5)
       case TK::FullStart: case TK::FullEnd: return true;
       // S57: the step of a folded initialization that leaves a union without an active member (foldObject)
-      case TK::EndActive: return true;
+      case TK::EndActive: case TK::Uninit: return true;
       case TK::Addr: case TK::Decay: {
         CPtr p;
         if (constPtr(e, p)) return staticPtr(p);
@@ -10465,9 +10467,10 @@ struct Sema {
           unionMarks(root, p, prefix.n, out);
           out.push(CellVal{p, unionRec(~0ull)});
           break;
+        case TK::Uninit: break;
         case TK::Build:
           unionMarks(root, p, prefix.n, out);
-          zeroMark(root, p, out);
+          if (buildZeroes(x)) zeroMark(root, p, out);
           if (!constVals(prog.inits.p + x.argsFrom, x.argsN, p, root, out, fuel - 1)) return false;
           break;
         default: {
@@ -12353,17 +12356,21 @@ struct Sema {
     if (!defaultCtor(c, k)) return false;
     if (copyList && ctorAt(c, k).explicit_) return err("copy-list-initialization selects an explicit constructor");
     // [namespace.udecl]/13: a default constructor the class inherits
+    // S65: copy-initialized from {} (`copyList`), value-initialized: by a user-provided default constructor,
+    // default-initialized without zero-initialization ([dcl.init.general]/9.1; markUninit)
     if (ctorAt(c, k).inh) {
       u32 e, from = out.n;
       if (!inheritExpr(c, ctorAt(c, k), nullptr, 0, Seq::Unset, e)) return false;
       out.push(at(path, e));
       if (sub) asBaseInits(c, path, out, from);
+      if (copyList) markUninit(ty, path, out, from);
       return true;
     }
     if (ctorAt(c, k).inlined) return members(c, path, out, false, sub);
     u32 from = out.n;
     out.push(at(path, ctorCall(c.id, ctorAt(c, k).fn, nullptr, 0)));
     if (sub) asBaseInits(c, path, out, from);
+    if (copyList) markUninit(ty, path, out, from);
     return true;
   }
   // The initializations at the subobject's own path, from `out[from]` on, of a base class subobject of a
@@ -12377,6 +12384,128 @@ struct Sema {
       TK kd = prog.exprs[out[i].e].kind;
       if (same && (kd == TK::Ctor || kd == TK::Zero || kd == TK::Inherit)) out[i].e = un(TK::AsBase, out[i].e);
     }
+  }
+  // S65 (Env.userInit in Elab.lean): whether the initialization `e` of an object is by a user-provided constructor
+  // ([dcl.fct.def.default]/5), one the class declares or a base class's it inherits: it does not zero-initialize the
+  // object ([dcl.init.general]/9.1; TK::Uninit).
+  bool userInit(u32 e) const {
+    const TExpr& x = prog.exprs[e];
+    if (x.kind == TK::AsBase) return userInit(x.a);
+    if (x.kind == TK::Ctor) {
+      const ClassInfo* c = clsOf(types.classT(x.cls));
+      if (!c) return false;
+      for (u32 k = 0; k < c->cN; k++)
+        if (ctorAt(*c, k).fn.v == x.fn.v && ctorAt(*c, k).user) return true;
+      return false;
+    }
+    if (x.kind == TK::Inherit) {
+      for (u32 i = 0; i < classes.n; i++)
+        for (u32 k = 0; k < classes[i].cN; k++) {
+          const CtorInfo& ct = ctorAt(classes[i], k);
+          if (ct.fn.v == x.fn.v && ct.user && !ct.inh) return true;
+        }
+    }
+    return false;
+  }
+  // S65 (Env.markUninit): the mark TK::Uninit before the initialization out[from..] of the subobject at `path`, of type
+  // `ty`, if it is one step by a user-provided constructor.
+  void markUninit(TypeId ty, const Path& path, Vec<TInit>& out, u32 from) {
+    if (out.n - from != 1 || out[from].pathN != path.n || !userInit(out[from].e)) return;
+    TInit last = out[from];
+    u32 m = mk(TK::Uninit);
+    prog.exprs[m].value = ty;
+    out[from] = at(path, m);
+    out.push(last);
+  }
+  // S65 (uninitPaths): the paths of the subobjects the initializations mark as not zero-initialized (TK::Uninit), also
+  // within the Builds that initialize a subobject in place, after `prefix`.
+  void uninitPaths(const TInit* inits, u32 n, const Path& prefix, Vec<Path>& out, u32 fuel = 1000) const {
+    if (fuel == 0) return;
+    for (u32 i = 0; i < n; i++) {
+      Path p = prefix.then(prog.paths.p + inits[i].pathFrom, inits[i].pathN);
+      const TExpr& x = prog.exprs[inits[i].e];
+      const TExpr* b = x.kind == TK::Build ? &x : x.kind == TK::InThis && prog.exprs[x.a].kind == TK::Build ? &prog.exprs[x.a] : nullptr;
+      if (x.kind == TK::Uninit) out.push(p);
+      else if (b) uninitPaths(prog.inits.p + b->argsFrom, b->argsN, p, out, fuel - 1);
+    }
+  }
+  // S65 (Env.zeroOutside): the zero-initialization of the subobject at `path` (of type `ty`) but of the subobjects at the
+  // paths `ex`: the Zero steps of the largest subobjects that contain none of them; a union containing one is left to its
+  // member's initialization.
+  void zeroOutside(TypeId ty, const Path& path, const Vec<Path>& ex, Vec<TInit>& out, u32 fuel = 1000) {
+    if (fuel == 0) return;
+    bool inside = false;
+    for (u32 i = 0; i < ex.n; i++) {
+      bool pre = ex[i].n >= path.n;
+      for (u32 j = 0; pre && j < path.n; j++) pre = ex[i].p[j] == path.p[j];
+      if (pre && ex[i].n == path.n) return;
+      inside = inside || pre;
+    }
+    auto zero = [&] {
+      u32 z = mk(TK::Zero);
+      prog.exprs[z].value = ty;
+      out.push(at(path, z));
+    };
+    if (!inside) return zero();
+    if (isArray(ty)) {
+      TypeId et = types[ty].inner;
+      u32 bound = types[ty].bound;
+      for (u32 i = 0; i < bound; i++) zeroOutside(et, path.with(i), ex, out, fuel - 1);
+      return;
+    }
+    if (isClass(ty)) {
+      const ClassInfo* ci = clsOf(ty);
+      if (!ci || ci->isUnion) return;
+      const ClassInfo c = *ci;
+      for (u32 k = 0; k < c.n; k++) {
+        const MemberInfo m = mem(c, k);
+        if (m.virt) continue;
+        if (m.base) {
+          // a base class subobject with virtual base classes of its own is zeroed as one (asBaseInits)
+          const ClassInfo* bi = clsOf(m.ty);
+          if (!bi) continue;
+          const ClassInfo b = *bi;
+          u32 from = out.n;
+          zeroOutside(m.ty, path.with(k), ex, out, fuel - 1);
+          asBaseInits(b, path.with(k), out, from);
+        } else
+          zeroOutside(m.ty, path.with(k), ex, out, fuel - 1);
+      }
+      return;
+    }
+    zero();
+  }
+  // The initializations `ins` inserted before out[at_].
+  static void insertInits(Vec<TInit>& out, u32 at_, const Vec<TInit>& ins) {
+    Vec<TInit> tail;
+    for (u32 i = at_; i < out.n; i++) tail.push(out[i]);
+    out.n = at_;
+    for (u32 i = 0; i < ins.n; i++) out.push(ins[i]);
+    for (u32 i = 0; i < tail.n; i++) out.push(tail[i]);
+    free(tail.p);
+  }
+  // S65 (Env.zeroSplit, Env.buildInits): the object at `path` of type `ty`, zero-initialized first (`zero`) and then
+  // initialized by out[from..]: unchanged, or, where they mark subobjects not zero-initialized (uninitPaths), not zeroed as a
+  // whole but by the Zero steps of the rest, inserted before them (`zero` false).
+  void zeroSplit(TypeId ty, bool& zero, Vec<TInit>& out, u32 from = 0, const Path& path = Path()) {
+    if (!zero) return;
+    Vec<Path> ex;
+    uninitPaths(out.p + from, out.n - from, Path(), ex);
+    if (ex.n != 0) {
+      zero = false;
+      Vec<TInit> zs;
+      zeroOutside(ty, path, ex, zs);
+      insertInits(out, from, zs);
+      free(zs.p);
+    }
+    free(ex.p);
+  }
+  // S65 (wholeInit): one initialization of the object at the path of length `pathN` as a whole, out[from..]: by a
+  // constructor or a copy, not a step that records its dynamic type; a user-provided constructor's after its mark.
+  bool wholeIn(const Vec<TInit>& out, u32 from, u32 pathN) const {
+    if (out.n - from == 1) return out[from].pathN == pathN && prog.exprs[out[from].e].kind != TK::SetDynamic;
+    return out.n - from == 2 && prog.exprs[out[from].e].kind == TK::Uninit && out[from].pathN == pathN &&
+           out[from + 1].pathN == pathN;
   }
   // The path of the virtual base class subobject of class `v` of a most derived object of class `c`
   // (ClassInfo.vbasePath).
@@ -13551,8 +13680,11 @@ struct Sema {
         if (isArray(t)) return err("a value-initialized array new-expression of an array of arrays is not in the reference yet");
         if (!newInitsOf(x, t, zero, v)) return false;
       } else if (emptyListOk(t)) {
+        // S65: not zero-initialized where a user-provided constructor initializes it or its subobjects (zeroSplit)
         zero = true;
         if (!dmiInits(t, Path(), v, true)) return false;
+        if (wholeIn(v, 0, 0)) zero = false;
+        zeroSplit(t, zero, v);
       } else
         return err("an element of the array the new-expression creates that its new-initializer provides no initializer for, or the hypothetical element of /9, cannot be copy-initialized from an empty initializer list ([expr.new]/9, [dcl.init.aggr]/6.2)");
     } else if (!newInitsOf(x, t, zero, v))
@@ -14164,7 +14296,10 @@ struct Sema {
       if (!ci) return err("the class is incomplete here");
       if (c.isList) {
         i++;
-        return initBraced(ty, path, kids(c), c.n, out);
+        u32 from = out.n;
+        if (!initBraced(ty, path, kids(c), c.n, out)) return false;
+        markUninit(ty, path, out, from);
+        return true;
       }
       // [dcl.init.aggr]/15: the clause appertains to the element if the element is not an
       // aggregate or has no elements, or if the expression converts to its type; otherwise
@@ -14176,6 +14311,7 @@ struct Sema {
         u32 v;
         if (!convertTo(ty, r, v)) return false;
         out.push(at(path, v));
+        markUninit(ty, path, out, out.n - 1);
         return true;
       }
       return initMembers(*ci, path, cs, n, i, out);
@@ -14371,16 +14507,22 @@ struct Sema {
         // other than the first is not zeroed with the union ([dcl.init.general]/5), so what its
         // clause leaves is value-initialized here
         if (i > 0) return err("a union is initialized by more than one designator");
-        if (k > 0 && !isScalarTy(mem(ci, k).ty)) {
-          u32 z = mk(TK::Zero);
-          prog.exprs[z].value = mem(ci, k).ty;
-          out.push(at(path.with(k), z));
-        }
       } else {
         if (!omittedOk(k)) return err("a member without an initializer cannot be initialized from {}");
         if (!omitted(k)) return false;
       }
+      u32 dfrom = out.n;
       if (!initDesignated(mem(ci, k).ty, path.with(k), c.e, out)) return false;
+      if (ci.isUnion && k > 0 && !isScalarTy(mem(ci, k).ty)) {
+        // S65: but of its subobjects a user-provided constructor initializes (zeroOutside)
+        Vec<Path> ex;
+        uninitPaths(out.p + dfrom, out.n - dfrom, Path(), ex);
+        Vec<TInit> zs;
+        zeroOutside(mem(ci, k).ty, path.with(k), ex, zs);
+        insertInits(out, dfrom, zs);
+        free(zs.p);
+        free(ex.p);
+      }
       memberDone(ci, path, k, out);
       next = k + 1;
     }
@@ -14399,7 +14541,13 @@ struct Sema {
       return initElided(ty, path, &initId, 1, i, out);
     };
     if (c.isDesig) return err("a designator names a direct member only");
-    if (c.isList) return types[ty].kind == TyKind::Ref ? elided() : initBraced(ty, path, kids(c), c.n, out);
+    if (c.isList) {
+      if (types[ty].kind == TyKind::Ref) return elided();
+      u32 from = out.n;
+      if (!initBraced(ty, path, kids(c), c.n, out)) return false;
+      markUninit(ty, path, out, from);
+      return true;
+    }
     if (isArray(ty)) {
       TypeId et = types[ty].inner;
       if (const lex::StrLit* s = strFor(et, initId)) return initString(basicOf(et), types[ty].bound, path, *s, out);
@@ -14413,6 +14561,7 @@ struct Sema {
       u32 v;
       if (!convertTo(ty, r, v)) return false;
       out.push(at(path, v));
+      markUninit(ty, path, out, out.n - 1);
       return true;
     }
     return elided();
@@ -14493,7 +14642,13 @@ struct Sema {
       good = initBraced(ty, Path(), kids(in), in.n, v, direct);
       // a constructor or a copy initializes the object itself; a step that records its dynamic type
       // does not (wholeInit in Elab.lean)
-      if (good) out = v.n == 1 && v[0].pathN == 0 && prog.exprs[v[0].e].kind != TK::SetDynamic ? v[0].e : build(ty, v.p, v.n);
+      if (good && wholeIn(v, 0, 0)) out = v[v.n - 1].e;
+      else if (good) {
+        // S65: the zero steps of what a user-provided constructor does not initialize first (Env.buildInits)
+        bool z = true;
+        zeroSplit(ty, z, v);
+        out = build(ty, v.p, v.n);
+      }
     } else if (isArray(ty) || types[ty].kind == TyKind::Ref || types.isBasic(ty, Basic::Void) ||
                types[ty].kind == TyKind::Func) {
       good = err("this list-initialization is not in the reference yet");
@@ -14646,7 +14801,9 @@ struct Sema {
     if (!initBraced(ty, Path(), kids(in), in.n, out, direct)) return false;
     // an object initialized as a whole by a constructor or a copy is not zeroed first
     // ([dcl.init.general]/9: value-initialization with a user-provided default constructor)
-    if (out.n == 1 && out[0].pathN == 0 && prog.exprs[out[0].e].kind != TK::SetDynamic) zero = false;
+    if (wholeIn(out, 0, 0)) zero = false;
+    // S65: but of the subobjects a user-provided constructor initializes (Env.zeroSplit)
+    zeroSplit(ty, zero, out);
     return true;
   }
 
@@ -14741,13 +14898,15 @@ struct Sema {
     u32 before = out.n;
     auto zeroed = [&] {
       // zeros first, unless one initialization covers the whole member
-      if (out.n - before == 1 && out[before].pathN == path.n && prog.exprs[out[before].e].kind != TK::SetDynamic) return;
-      u32 z = mk(TK::Zero);
-      prog.exprs[z].value = ty;
-      out.push(at(path, z));
-      TInit last = out[out.n - 1];
-      for (u32 i = out.n - 1; i > before; i--) out[i] = out[i - 1];
-      out[before] = last;
+      if (wholeIn(out, before, path.n)) return;
+      // S65: but of the subobjects a user-provided constructor initializes (zeroOutside)
+      Vec<Path> ex;
+      uninitPaths(out.p + before, out.n - before, Path(), ex);
+      Vec<TInit> zs;
+      zeroOutside(ty, path, ex, zs);
+      insertInits(out, before, zs);
+      free(zs.p);
+      free(ex.p);
     };
     // [class.base.init]/8 for a reference member of the subobject, or of a subobject of it, that its initialization
     // binds to a temporary expression (S44, initsBindTemp; MODEL.md 14 [I])
@@ -14816,12 +14975,14 @@ struct Sema {
         return true;
       }
       if (!initBraced(ty, path, kids(in), in.n, out, true) || !own(before)) return false;
-      u32 z = mk(TK::Zero);
-      prog.exprs[z].value = ty;
-      out.push(at(path, z));
-      TInit last = out[out.n - 1];
-      for (u32 i = out.n - 1; i > before; i--) out[i] = out[i - 1];
-      out[before] = last;
+      // S65: but of the subobjects a user-provided constructor initializes (zeroOutside)
+      Vec<Path> ex;
+      uninitPaths(out.p + before, out.n - before, Path(), ex);
+      Vec<TInit> zs;
+      zeroOutside(ty, path, ex, zs);
+      insertInits(out, before, zs);
+      free(zs.p);
+      free(ex.p);
       return true;
     }
     if (!paren) {

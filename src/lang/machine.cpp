@@ -1900,8 +1900,9 @@ struct Machine {
     switch (x.kind) {
       case TK::AsBase: return evalInto(x.a, l, true);
       case TK::Build:
-        // zero-initialized, then the values written in element order ([dcl.init.aggr]/8)
-        if (!storeVal(l, zeroObj(static_cast<TypeId>(x.value)))) return false;
+        // zero-initialized, then the values written in element order ([dcl.init.aggr]/8); S65: unless a subobject is not
+        // zero-initialized (buildZeroes), the rest then zeroed by the list's own Zero steps
+        if (buildZeroes(prog, x) && !storeVal(l, zeroObj(static_cast<TypeId>(x.value)))) return false;
         return initKnown([&] { return initList(l, x.argsFrom, x.argsN, false); });
       case TK::Cond: {
         if (x.flag) break;
@@ -1921,6 +1922,8 @@ struct Machine {
       case TK::SetState: return setStates(l, x);
       // S57: a step of a folded initialization: the union has no active member
       case TK::EndActive: endActive(l, l.pathN); return true;
+      // S65: the mark of a subobject not zero-initialized, which the zero-initialization before the list left out
+      case TK::Uninit: return true;
       case TK::Ctor: return ctorInto(x, l, true);
       // [class.inhctor.init]/1: an initialization by an inherited constructor, a single call
       case TK::Inherit: return inheritInto(x, l, x.value);
@@ -3819,7 +3822,7 @@ struct Machine {
       case TK::ThisPtr: out = thisVal; return true;
       case TK::Ctor: case TK::Inherit: return noResult();
       case TK::Inherited: return internal("an inherited constructor outside its initialization");
-      case TK::SetDynamic: case TK::SetState: case TK::EndActive: return internal("a step of construction outside an initialization");
+      case TK::SetDynamic: case TK::SetState: case TK::EndActive: case TK::Uninit: return internal("a step of construction outside an initialization");
       case TK::Target: return internal("the initialization by a target constructor outside an initialization");
       case TK::FullStart: case TK::FullEnd: return internal("the mark of a full-expression outside a list of initializations");
       // the assignment of a base class subobject by an implicitly-defined assignment operator, which
