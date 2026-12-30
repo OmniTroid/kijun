@@ -144,6 +144,14 @@ structure Alloc where
   object. Whether that subobject is still within its lifetime, its own storage not reused, is unclear (MODEL.md 9.1's S69 [I],
   docs/UNCLEAR.md): an access to it stops (`endedCase`). -/
   partly : List (List Nat) := []
+  /-- S70: the allocation a call of the non-allocating `operator new(std::size_t, void*)` or `operator new[](std::size_t, void*)`
+  by its operator-function-id returns a pointer to the start of (MODEL.md 9.1's S70 [D]), standing for the region of storage of
+  its size argument at its pointer argument `p` (with `region`, `call` and `noObj` set: S69's region of a storage root, S68's
+  storage whose objects implicit object creation chooses at the first operation whose definedness depends on them,
+  [intro.object]/13, /14, /16): `(p, false)` before that choice; `(p, true)` once it chose the empty set, the pointer to its start
+  then `p` ([new.delete.placement]/2: "Returns: ptr"; `canonStart`). Once it chose objects of a type, `none`, and the allocation
+  is a region allocation holding them, as S69's. -/
+  viewOf : Option (Ptr × Bool) := none
 
 /-- S67: the alignment the storage an allocation function without an alignment parameter returns has
 ([basic.stc.dynamic.allocation]/3: at least that of every object without new-extended alignment of the requested size, or no
@@ -764,7 +772,11 @@ type at use decides (`resolveAt`). Every other pointer unchanged. -/
 def canonStart (p : Ptr) : M Ptr := do
   match p with
   | .whole a [] false =>
-    if (← getAlloc a).reusedBy.isSome then pure (.whole (← curAlloc a) [] false) else pure p
+    let al ← getAlloc a
+    -- S70: the start of the region of a call of a non-allocating form whose implicit object creation chose the empty set:
+    -- its pointer argument ([new.delete.placement]/2)
+    if let some (q, true) := al.viewOf then return q
+    if al.reusedBy.isSome then pure (.whole (← curAlloc a) [] false) else pure p
   | _ => pure p
 
 /-- S68: the types of an object of type `ty` and of its subobjects, without cv-qualification, each integer type as its signed
@@ -846,6 +858,168 @@ def implicitChoose (a : Nat) (ty : Ty) (arith : Bool) : M Unit := do
                                                                 indet := List.range cells.size, states := [], ended := [],
                                                                 vacant := [], const := false, constNew := false } }
 
+/-- A pointer to the subobject at `path`: an array element or another object. -/
+def ptrTo (L : Layouts) (root : Ty) (a : Nat) (path : List Nat) : Ptr :=
+  match path.reverse with
+  | i :: pre =>
+    match L.typeAt root pre.reverse with
+    | .array _ _ n => .elem a pre.reverse i n
+    | _ => .whole a path false
+  | [] => .whole a [] false
+
+def allocOf : Ptr → Option Nat
+  | .elem a _ _ _ => some a
+  | .whole a _ _ => some a
+  | .null => none
+
+/-- The path of the object a pointer points to, if it points to one. -/
+def objectPath : Ptr → Option (List Nat)
+  | .elem _ path i n => if i < n then some (path ++ [i]) else none
+  | .whole _ path past => if past then none else some path
+  | .null => none
+
+/-- S69: the alignment the policy guarantees the address of the start of a storage root to have (DESIGN.md component 1's S69
+entry): an allocation function call's storage, and that of a single-object non-placement new-expression, the default new
+alignment or the alignment argument (`Alloc.storageAlign`; [basic.stc.dynamic.allocation]/3); any other object's, the alignment
+of its type ([basic.align]/1: "an object type imposes an alignment requirement on every object of that type", and nothing more:
+where an implementation places it beyond that is unspecified), an array new-expression's array object's too (its elements may
+follow the array allocation overhead). -/
+def storageBaseAlign (t : Target) (L : Layouts) (al : Alloc) : Nat :=
+  if al.call.isSome || (al.dynamic && !al.arrayNew) then al.storageAlign
+  else (L.sizeAlign t al.ty).2
+
+/-- S69: [basic.align]/1 for an object of alignment `algn` at offset `s` of storage whose start the policy aligns to `base` bytes
+(`storageBaseAlign`): `0` aligned whatever the start's address, `1` misaligned whatever it is (undefined), `2` depending on it (a
+stop). -/
+def alignCase (base algn s : Nat) : Nat :=
+  let g := min base algn
+  if g != 0 && s % g != 0 then 1
+  else if algn > base then 2
+  else 0
+
+/-! S70: implicit object creation by a call of the non-allocating `operator new(std::size_t, void*)` or `operator
+new[](std::size_t, void*)` by its operator-function-id ([intro.object]/13, /14, /16, [new.delete.placement]/2, /5; MODEL.md 9.1's
+S70 [D], 9.4's S70 [I]). The call returns a pointer to the start of an allocation standing for the region (`Alloc.viewOf`), whose
+objects are chosen at the first operation whose definedness depends on them, as S68 chooses an allocation function call's. -/
+
+/-- S70: the empty set's answer for an operation through type `T` (`arith`: pointer arithmetic on a pointer to `T`) on the pointer
+`p` a non-allocating call returned with no object created ([new.delete.placement]/2: "Returns: ptr"): `p`, or a pointer to an
+object of type `T` pointer-interconvertible with what `p` points to ([basic.compound]/5, as [expr.static.cast]/12 gives), where the
+operation is defined on it: the object `p` points to type-accessible through `T` ([basic.lval]/11: similar, or by its value,
+`typeAccess`), or for arithmetic of an array element or object type similar to `T` ([expr.add]/6), or the start of storage an
+allocation function call returned holding no object, which S68 resolves; storage whose duration ended too (no object can be
+created there, so the operation is undefined under every choice, as the access says). `none` where the empty set leaves the
+operation undefined. -/
+def viewTarget (p : Ptr) (T : Ty) (arith : Bool) : M (Option Ptr) := do
+  let L := (← get).layouts
+  match allocOf p, objectPath p with
+  | some b, some path =>
+    let bl ← getAlloc b
+    if !bl.live || (bl.call.isSome && bl.noObj && path == []) then return some p
+    let here := L.typeAt bl.ty path
+    let et : Ty := match p with
+      | .elem _ q _ _ => (match L.typeAt bl.ty q with | .array _ e _ => e | e => e)
+      | _ => here
+    if arith then
+      return (if Overload.similar (unqual T) (unqual et) then some p else none)
+    let scalar : Ty → Bool := fun u => match u with | .classT _ | .array .. => false | _ => true
+    if unqual here == unqual T || (scalar here && scalar T && typeAccess T here == .value) then return some p
+    match (interconvertible L bl.ty path).find? (fun q => unqual (L.typeAt bl.ty q) == unqual T) with
+    | some q => return some (ptrTo L bl.ty b q)
+    | none => return none
+  | _, _ => return none
+
+/-- S70: the stop for a region of a non-allocating call implicit object creation cannot be modelled in. -/
+def viewNope {α : Type} (what : String) : M α :=
+  stop (.notYet s!"implicit object creation by a call of the non-allocating operator new(std::size_t, void*) or operator new[](std::size_t, void*), where {what}, is not in the reference yet")
+
+/-- S70: implicit object creation's choice in the region of a non-allocating call (`Alloc.viewOf`, the allocation `a`), at the
+first operation through type `ty` (`arith`: pointer arithmetic on a pointer to `ty`) on the pointer to its start (MODEL.md 9.1's
+S70 [D], 9.4's S70 [I]). The empty set where it gives the operation defined behavior (`viewTarget`): the pointer argument, or
+the object of the type pointer-interconvertible with what it points to, which later uses of the result read as the argument
+(`canonStart`); no lifetime ends. Otherwise the objects /13 creates for the operation to be defined, an array of `ty` at the
+region's start, can be created only as implicit-lifetime objects that fit (`createsAlive`, the region's size, [basic.align]/1),
+else undefined under every choice (as S68's `implicitChoose`); the subset creates them where the region lies within an array of
+unsigned char that can provide storage for them ([intro.object]/3), within its lifetime, the root's storage reused by no region
+object and no S68 reuse, every byte of the region an element whose value is indeterminate, or every one erroneous
+([basic.indet]/1: the created objects' bytes keep those values, so the objects' values are such too): the maximal array of `ty`
+within the region and the array, a region allocation of the root as S69's (`a` itself), the overlapped elements ending their
+lifetimes ([basic.life]/2), the array and the objects it is within keeping theirs (nested, [intro.object]/4); `none` then, `a`
+holding the objects. Any other case a stop: the bytes have values the objects' values would come from (the object
+representations, build order step 4), or the region is elsewhere. -/
+def viewChoose (a : Nat) (ty : Ty) (arith : Bool) : M (Option Ptr) := do
+  let al ← getAlloc a
+  let some (p, _) := al.viewOf | return none
+  let T := unqual ty
+  if let some q ← viewTarget p T arith then
+    modify fun st => { st with allocs := st.allocs.set! a { al with viewOf := some (p, true) } }
+    return some q
+  let t := (← get).target
+  let L := (← get).layouts
+  let n := (al.call.map (·.1)).getD 0
+  let (sz, algn) := L.sizeAlign t T
+  if sz == 0 || sz > n then
+    ub "[intro.object]/13, /14" s!"an operation through a type of {sz} bytes on the pointer a call of a non-allocating form returned for a region of {n} bytes, in which implicit object creation creates no object of that type, while the object the pointer argument points to does not give the operation defined behavior: no set of implicitly created objects gives the program defined behavior"
+  if !createsAlive L 1000 T then
+    match T with
+    | .classT id =>
+      if !arith && !(((L.cls? id).map fun c => c.implicitLifetime && !c.dynamic).getD false) then
+        ub "[intro.object]/13, [basic.lval]/11" "an access, member access or member function call through a glvalue of a class that is not an implicit-lifetime class on the pointer a call of a non-allocating form returned, where the object its pointer argument points to is not of that class: implicit object creation creates no object of the class there"
+    | _ => pure ()
+    viewNope "an object some of whose subobjects are not of implicit-lifetime types, or an array of a class that is not an implicit-lifetime class for pointer arithmetic, is wanted"
+  let (r, s) := al.region.getD (a, 0)
+  match p with
+  | .elem b path i m =>
+    let bl ← getAlloc b
+    if b != r || !(match unqual (L.typeAt bl.ty path) with | .array _ (.basic .uchar) _ => true | _ => false) then
+      viewNope "the region is not within an array of unsigned char"
+    if !bl.live || bl.const || bl.call.isSome || bl.reuses.isSome || bl.reusedBy.isSome || bl.dynamic then
+      viewNope "the array of unsigned char is not an object with static, automatic or temporary storage duration within its lifetime that is not const"
+    if (← bl.regions.filterM fun x => do let xl ← getAlloc x; pure (xl.live && xl.viewOf.isNone)).length > 0 then
+      viewNope "objects a placement new-expression created in a region of the array's storage are there"
+    if !(L.unionSteps bl.ty [] path).isEmpty || bl.ended.any (fun q => q.isPrefixOf path || path.isPrefixOf q) ||
+        !(bl.states.all fun (q, st) => !q.isPrefixOf path || st == .constructed) then
+      viewNope "the array of unsigned char is within a union, under construction or destruction, or some of its elements ended their lifetimes"
+    let k := min n (m - i) / sz
+    if k == 0 then viewNope "no object of the type fits in the region within the array"
+    let ac := alignCase (storageBaseAlign t L bl) algn s
+    if ac == 1 then
+      ub "[basic.align]/1, [intro.object]/13" s!"an operation through a type whose alignment requirement ({algn} bytes) the start of the region of a non-allocating call does not meet (at offset {s} of storage aligned to {storageBaseAlign t L bl} bytes): no object of the type can be created there"
+    if ac == 2 then
+      viewNope s!"the region's start meets the alignment requirement of the type ({algn} bytes) only if the complete object is placed at an address the policy does not guarantee"
+    let js := List.range' i (k * sz)
+    let cis := js.map fun j => L.cellIndex bl.ty (path ++ [j])
+    let indet := cis.all bl.indet.contains
+    let erroneous := cis.all fun ci => !bl.indet.contains ci && (match bl.cells[ci]? with | some none => true | _ => false)
+    if !indet && !erroneous then
+      viewNope "the bytes of the region have values (or some indeterminate and some erroneous ones), from which the created objects' values would come (their object representations, build order step 4)"
+    let aty := Ty.array false T k
+    let cells := noCells L aty
+    let add (l : List (List Nat)) (q : List Nat) : List (List Nat) := if l.contains q then l else q :: l
+    let ends := js.map fun j => path ++ [j]
+    let bl' : Alloc := { bl with ended := ends.foldl add bl.ended, reused := ends.foldl add bl.reused }
+    let al' : Alloc := { al with ty := aty, cells := cells, noObj := false, implicit := true, viewOf := none,
+                                 indet := if indet then List.range cells.size else [] }
+    modify fun st => { st with allocs := (st.allocs.set! b bl').set! a al' }
+    return none
+  | _ => viewNope "the region is not within an array of unsigned char"
+
+/-- S70: a location `l` whose allocation is a non-allocating call's region (`Alloc.viewOf`), for an operation through `ty`: where
+implicit object creation chose (or now chooses) the empty set, the location of what the pointer argument points to, as S68
+resolves it (`resolveAt0`); where it chose objects, `l` in the region allocation holding them. Every other location unchanged. -/
+def viewLoc (l : Loc) (ty : Ty) : M (Option Loc) := do
+  if l.path != [] then return none
+  let al ← getAlloc l.alloc
+  let some (q, done) := al.viewOf | return none
+  if !al.live then return none
+  let q? ← if done then pure (some q) else viewChoose l.alloc ty false
+  match q? with
+  | some q =>
+    match allocOf q, objectPath q with
+    | some b, some path => return some { alloc := b, path := path }
+    | _, _ => return none
+  | none => return none
+
 /-- S68: the object an operation through a glvalue of type `ty` designates where its location `l` is the start of the storage
 of an allocation function call (path `[]`), which a pointer to the start formed before an object was there, or of another
 type, designates (MODEL.md 9.1's S68 [D]): holding no object, implicit object creation's choice for `ty` (`implicitChoose`),
@@ -853,7 +1027,7 @@ the first element of the array chosen; then the object at the start of that type
 with it ([basic.compound]/5: [expr.static.cast]/12 gives such a pointer, [intro.object]/14 a pointer to a suitable created
 object), an implicitly created array's first element first; otherwise undefined where no object of a type `ty` is
 type-accessible through can be within its lifetime there (`unrelatedAt`), else a stop. Every other location unchanged. -/
-def resolveAt (l : Loc) (ty : Ty) : M Loc := do
+def resolveAt0 (l : Loc) (ty : Ty) : M Loc := do
   if l.path != [] then return l
   let al0 ← getAlloc l.alloc
   if al0.call.isNone then return l
@@ -880,6 +1054,27 @@ def resolveAt (l : Loc) (ty : Ty) : M Loc := do
     if unrelatedAt L here T then
       ub "[basic.lval]/11, [basic.life]/8" "an access, member access or member function call through a glvalue of a type that no object at the start of the storage an allocation function returned is type-accessible through: whatever objects implicit object creation created there, none of such a type is within its lifetime at that address ([intro.object]/9, /13)"
     stop (.notYet "an access through a glvalue of another type than the object at the start of the storage an allocation function returned, which implicit object creation or a placement new-expression created there, where an object of that type may be within its lifetime there ([intro.object]/13, [basic.lval]/11), is not in the reference yet")
+
+/-- S70: the placement argument of a placement new-expression that points to the start of a non-allocating call's region before
+implicit object creation chose (`Alloc.viewOf`): the empty set, the call's pointer argument, which the new-expression's own
+invocation of the non-allocating form receives ([new.delete.placement]/2; the objects it creates reuse that storage, S62's and
+S69's placement); every other pointer unchanged. -/
+def commitView (p : Ptr) : M Ptr := do
+  match p with
+  | .whole a [] false =>
+    let al ← getAlloc a
+    match al.viewOf with
+    | some (q, _) =>
+      modify fun st => { st with allocs := st.allocs.set! a { al with viewOf := some (q, true) } }
+      pure q
+    | none => pure p
+  | _ => pure p
+
+/-- `resolveAt0`, after S70's region of a non-allocating call (`viewLoc`). -/
+def resolveAt (l : Loc) (ty : Ty) : M Loc := do
+  match ← viewLoc l ty with
+  | some l' => resolveAt0 l' ty
+  | none => resolveAt0 l ty
 
 /-- [basic.lval]/11: an object is type-accessible through a glvalue of its own type. A scalar glvalue for a class or array
 object would access its object representation, which the machine does not model; with `char` or `unsigned char` that is
@@ -1728,30 +1923,10 @@ def arrayLen : Ty → Nat
   | .array _ _ n => n
   | _ => 1
 
-/-- A pointer to the subobject at `path`: an array element or another object. -/
-def ptrTo (L : Layouts) (root : Ty) (a : Nat) (path : List Nat) : Ptr :=
-  match path.reverse with
-  | i :: pre =>
-    match L.typeAt root pre.reverse with
-    | .array _ _ n => .elem a pre.reverse i n
-    | _ => .whole a path false
-  | [] => .whole a [] false
-
 /-- Address of an object, [expr.unary.op]/3. -/
 def addrOf (l : Loc) : M Ptr := do
   let a ← getAlloc l.alloc
   pure (ptrTo (← get).layouts a.ty l.alloc l.path)
-
-def allocOf : Ptr → Option Nat
-  | .elem a _ _ _ => some a
-  | .whole a _ _ => some a
-  | .null => none
-
-/-- The path of the object a pointer points to, if it points to one. -/
-def objectPath : Ptr → Option (List Nat)
-  | .elem _ path i n => if i < n then some (path ++ [i]) else none
-  | .whole _ path past => if past then none else some path
-  | .null => none
 
 /-- The offset in its allocation of the address a pointer represents ([basic.compound]/3). -/
 def ptrOffset (t : Target) (L : Layouts) (root : Ty) : Ptr → Nat
@@ -1797,11 +1972,22 @@ def fromVoid (t : Target) (to : Ty) (p : Ptr) : M Ptr := do
     -- `startForArith`); holding objects implicit object creation created, the object of the target type at its start, an
     -- array's first element, or pointer-interconvertible with it; the pointer to the start, which a use resolves, if none
     if a.call.isSome then
+      -- S70: the region of a non-allocating call (`Alloc.viewOf`) before implicit object creation chose: its start's alignment,
+      -- the storage root's start's as the policy guarantees it plus the region's offset (`alignCase`)
+      if a.live && a.viewOf.isSome then
+        let (r, s) := a.region.getD (ai, 0)
+        if alignCase (storageBaseAlign t L (← getAlloc r)) al s != 0 then
+          stop (.unspecified "a pointer converted from void* to a type whose alignment the address may not satisfy [expr.static.cast]/12")
+        return p
       if a.live && a.noObj then
         if a.storageAlign < al then
           stop (.unspecified "a pointer converted from void* to a type whose alignment the address may not satisfy [expr.static.cast]/12")
         return p
-      if ptrOffset t L a.ty p % al != 0 || a.storageAlign < al then
+      -- S70: a non-allocating call's region holding the objects implicit object creation chose: aligned as its start is
+      let regionMis : Bool ← match a.region with
+        | some (r, s) => do pure (alignCase (storageBaseAlign t L (← getAlloc r)) al (s + ptrOffset t L a.ty p) != 0)
+        | none => pure (ptrOffset t L a.ty p % al != 0 || a.storageAlign < al)
+      if regionMis then
         stop (.unspecified "a pointer converted from void* to a type whose alignment the address may not satisfy [expr.static.cast]/12")
       if a.live && p == .whole ai [] false then
         let first : List Nat := match L.typeAt a.ty [] with
@@ -1889,6 +2075,10 @@ def startForArith (p : Ptr) (ety : Ty) (k : Int) : M Ptr := do
     if k == 0 then return p
     let al ← getAlloc a
     if al.call.isNone || !al.live then return p
+    -- S70: the region of a non-allocating call: the empty set's pointer argument, or the array chosen there (`viewChoose`)
+    if al.viewOf.isSome then
+      if let some q ← viewChoose a ety true then return q
+    let al ← getAlloc a
     let L := (← get).layouts
     let T := unqual ety
     if al.noObj then
@@ -2925,16 +3115,6 @@ def storageSize (t : Target) (L : Layouts) (al : Alloc) : Nat :=
   | some (n, _) => n
   | none => (L.sizeAlign t al.ty).1
 
-/-- S69: the alignment the policy guarantees the address of the start of a storage root to have (DESIGN.md component 1's S69
-entry): an allocation function call's storage, and that of a single-object non-placement new-expression, the default new
-alignment or the alignment argument (`Alloc.storageAlign`; [basic.stc.dynamic.allocation]/3); any other object's, the alignment
-of its type ([basic.align]/1: "an object type imposes an alignment requirement on every object of that type", and nothing more:
-where an implementation places it beyond that is unspecified), an array new-expression's array object's too (its elements may
-follow the array allocation overhead). -/
-def storageBaseAlign (t : Target) (L : Layouts) (al : Alloc) : Nat :=
-  if al.call.isSome || (al.dynamic && !al.arrayNew) then al.storageAlign
-  else (L.sizeAlign t al.ty).2
-
 /-- S69: an object within its lifetime of an allocation whose storage overlaps a region of the storage root: its path, its
 offset in the root's storage, its size and type, and whether a subobject of it within its lifetime lies outside the region
 (`Alloc.partly`). -/
@@ -3020,7 +3200,9 @@ def exactObjs (t : Target) (L : Layouts) (s e : Nat) (same : Ty → Bool) :
 /-- S69: the allocations whose storage is the storage root `r`'s: `r` and its live region allocations (`Alloc.regions`). -/
 def rootFamily (r : Nat) : M (List Nat) := do
   let al ← getAlloc r
-  let rs ← al.regions.filterM fun b => do pure (← getAlloc b).live
+  -- S70: not the allocation of a non-allocating call's region before implicit object creation chose objects there, nor after
+  -- it chose none (`Alloc.viewOf`), which holds no object
+  let rs ← al.regions.filterM fun b => do let bl ← getAlloc b; pure (bl.live && bl.viewOf.isNone)
   pure (r :: rs)
 
 /-- S69: the stop naming an object of another type or at an offset in an object's storage the machine does not model. -/
@@ -3038,15 +3220,6 @@ def regionSurvives (providers : List (Nat × List Nat)) (keep : Option Loc) (x :
 
 /-- S69: whether an object of `size` bytes at offset `s` of a storage root's storage of `total` bytes fits within it. -/
 def regionFits (total s size : Nat) : Bool := s + size ≤ total
-
-/-- S69: [basic.align]/1 for an object of alignment `algn` at offset `s` of storage whose start the policy aligns to `base` bytes
-(`storageBaseAlign`): `0` aligned whatever the start's address, `1` misaligned whatever it is (undefined), `2` depending on it (a
-stop). -/
-def alignCase (base algn s : Nat) : Nat :=
-  let g := min base algn
-  if g != 0 && s % g != 0 then 1
-  else if algn > base then 2
-  else 0
 
 /-- S69: [basic.life]/2: the storage of the bytes from `s` to `e` of storage root `r` is reused by the object a placement
 new-expression creates there (after the allocation function returns, before the new-initializer): every object within its
@@ -3346,6 +3519,61 @@ def virtualFinal (prog : Program) (L : Layouts) (a : Alloc) (loc : Loc) (cls : L
         else pure (e.final, L.canon a.ty (o ++ e.this), if conv then e.ret else none)
       | none => ub "[class.cdtor]/4" "a virtual call during destruction of a function that the class under destruction does not have"
 
+
+/-- S70: a call of the non-allocating `operator new(std::size_t, void*)` or `operator new[](std::size_t, void*)` (`arr`) by its
+operator-function-id with the size argument `n` and the pointer argument `p` ([new.delete.placement]/2, /5: "Returns: ptr",
+"Intentionally performs no other action"). In the constant mode the header's constexpr definition, which creates nothing
+([intro.object]/16: "Except during constant evaluation"): `p`. At run time the invocation "implicitly creates objects in the
+returned region of storage and returns a pointer to a suitable created object" (/16, /13, /14), whose objects are chosen at the
+first operation whose definedness depends on them (MODEL.md 9.1's S70 [D], 9.4's S70 [I]); no lifetime ends at the call: [I]
+the null pointer value gives itself, no region and no object (docs/UNCLEAR.md); the start of storage an allocation function call
+returned holding no object, the region within it, S68's lazy choice unchanged: `p`; the region of `n` bytes at an object within
+its lifetime (MODEL.md 9.1's S70 [I], docs/UNCLEAR.md: "the returned region of storage" is those bytes), within its storage root's
+storage: a pointer to the start of a new allocation standing for it (`Alloc.viewOf`, `Alloc.region`, `noObj`, `call` with the
+size), resolved by `viewChoose`; every other argument a stop naming the case. -/
+def nonAllocAt (n : Nat) (p : Ptr) (b : Nat) (arr : Bool) : M Ptr := do
+  let t := (← get).target
+  let L := (← get).layouts
+  let bl ← getAlloc b
+  if !bl.live then viewNope "the pointer argument points into storage whose duration has ended"
+  -- the start of storage an allocation function call returned holding no object (S68's storage, a non-allocating call's region
+  -- before the choice among them)
+  if p == .whole b [] false && bl.call.isSome && bl.noObj then
+    if n ≤ storageSize t L bl then return p
+    viewNope s!"the region ({n} bytes) extends beyond the storage an allocation function returned"
+  if bl.call.isSome then
+    viewNope "the pointer argument points into storage an allocation function returned holding objects implicit object creation or a placement new-expression created"
+  if bl.reuses.isSome || bl.reusedBy.isSome then
+    viewNope "the storage is that of an allocation function call a placement new-expression reused at its start (S68)"
+  let some path := objectPath p | viewNope "the pointer argument points past the end of an object"
+  -- a base class subobject, an object under construction or destruction
+  match path.getLast? with
+  | some k => if baseStep L bl.ty path.dropLast k then viewNope "the pointer argument points to a base class subobject"
+  | none => pure ()
+  if (List.range (path.length + 1)).any (fun k => match stateOf L bl (path.take k) with
+      | none | some .constructed => false
+      | _ => true) then
+    viewNope "the pointer argument points to an object under construction or destruction, or into one"
+  let (r, base) ← regionBase b
+  let rl ← getAlloc r
+  let s := base + ptrOffset t L bl.ty p
+  if s + n > storageSize t L rl then
+    viewNope s!"the region ({n} bytes at offset {s}) extends beyond the storage of the complete object ({storageSize t L rl} bytes)"
+  let st ← get
+  let pa := st.allocs.size
+  let nb : Alloc := { ty := .basic .void, live := true, cells := #[], call := some (n, arr), noObj := true, region := some (r, s),
+                      viewOf := some (p, false) }
+  set { st with allocs := (st.allocs.set! r { rl with regions := pa :: rl.regions }).push nb }
+  pure (.whole pa [] false)
+
+/-- S70: `nonAllocAt` on the pointer argument as `canonStart` gives it, outside the constant mode; the null pointer value gives
+itself. -/
+def nonAllocCall (n : Nat) (p0 : Ptr) (arr : Bool) : M Ptr := do
+  if ← inConst then return p0
+  let p ← canonStart p0
+  match allocOf p with
+  | none => pure p
+  | some b => nonAllocAt n p b arr
 
 mutual
 
@@ -3933,7 +4161,8 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
       if pv == .null then
         return ← ub "[expr.new]/22" "the non-allocating form operator new(std::size_t, void*) returns the null pointer value it is given"
       -- S68: the start of storage reused for an object of another type; an implicitly created array's first element
-      let pv ← implicitPlaceArg (← canonStart pv) ty
+      -- S70: the start of a non-allocating call's region before the choice, the empty set (`commitView`)
+      let pv ← implicitPlaceArg (← commitView (← canonStart pv)) ty
       -- S67: the first object in storage an allocation function call returned that holds none (`placeFirst`); S68: or anew,
       -- the object there of another type having ended its lifetime (`reuseAnew`)
       let first ← placeFirst pv ty
@@ -3993,8 +4222,12 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
     -- S67: a call of a replaceable global allocation or deallocation function by its operator-function-id ([expr.call],
     -- [over.call.func]), performed by the machine (DESIGN.md components 1 and 7)
     | .allocCall isNew isArr ps _ args o => do
+      -- S70: the non-allocating forms, constexpr ([new.syn]); a call of one of them is not a placement new-expression's
+      -- invocation (S62's `.placementNew`), but one by its operator-function-id
+      let nonAlloc := isNew && ps == Elab.placementParams
       -- [expr.const.core]/2: "an invocation of a non-constexpr function" ([new.delete.single], [new.delete.array])
-      if ← inConst then notConst .call
+      if !nonAlloc then
+        if ← inConst then notConst .call
       -- [expr.call]/8: the parameters' initializations, indeterminately sequenced, in the order recorded
       let parts := ps.zip args
       let ordered ← if parts.length ≥ 2 then inOrder o parts else pure parts
@@ -4007,6 +4240,11 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
         | some _ => stop (.internal "the alignment argument of an allocation or deallocation function")
         | none => pure none
       let nothrow := ps.any fun pt => match pt with | .ref .. => true | _ => false
+      if nonAlloc then
+        let p ← match vals.find? (·.1 == .ptr false (.basic .void)) with
+          | some (_, v) => asPtr v
+          | none => stop (.internal "the pointer argument of a non-allocating allocation function")
+        return .ptr (← nonAllocCall (sizeV.getD 0) p isArr)
       if isNew then
         -- [new.delete.general]/1: an alignment argument that is not a valid alignment value (DESIGN.md component 1)
         if let some x := alignV then
@@ -4157,8 +4395,8 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
           -- [expr.new]/22: "If the allocation function is a non-allocating form that returns null, the behavior is undefined"
           if pv == .null then
             return ← ub "[expr.new]/22" "the non-allocating form operator new[](std::size_t, void*) returns the null pointer value it is given"
-          -- S68: the start of storage reused for an object of another type
-          let pv ← canonStart pv
+          -- S68: the start of storage reused for an object of another type; S70: of a non-allocating call's region (`commitView`)
+          let pv ← commitView (← canonStart pv)
           -- an array of no elements occupies no storage, so it reuses none ([basic.life]/2) and ends no lifetime: the value
           -- of the new-expression is the placement argument (MODEL.md 9.1's S66 [I], docs/UNCLEAR.md); in the constant mode no
           -- object is transparently replaceable by it, so the placement argument cannot point to the first element of one

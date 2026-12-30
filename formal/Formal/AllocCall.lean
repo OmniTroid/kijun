@@ -13,7 +13,8 @@ that holds no object (S67; [over.call.func], [basic.stc.dynamic], [new.delete.si
   every other node's sequencing and operands are as before (the sequencing step and `TExpr.kids` gained one case each, the
   node's own), so no tree of a program without such a call changes.
 - `whyNot_allocCall`: constant evaluation finds an invocation of a function that is not constexpr ([expr.const.core]/2), a
-  rule, so a constant expression that calls one of these functions is not one, and ill-formed where one is required.
+  rule, so a constant expression that calls one of these functions is not one, and ill-formed where one is required (S70:
+  restated for every form but the non-allocating ones, whose rule is the invocation's, `whyNot_nonAlloc`).
 - `allocStorage_spec`: an allocation function call's storage is a new allocation, live, holding no object (`Alloc.noObj`),
   of the size and family requested, and the state is the old one with it appended.
 - `liveAlloc_noObj`: an access to storage that holds no object stops as not in the reference yet, never undefined (implicit
@@ -69,8 +70,19 @@ theorem kids_allocCall (nw ar : Bool) (ps : List Ty) (f : Option Lookup.FunId) (
 
 theorem whyNot_allocCall (t : Target) (L : Layouts) (consts : Consts) (nu : Lookup.VarId → Bool)
     (cw : Lookup.FunId → Bool → NotConstant) (fuel : Nat) (nw ar : Bool) (ps : List Ty) (f : Option Lookup.FunId)
-    (args : List TExpr) (s : Seq) :
+    (args : List TExpr) (s : Seq)
+    (hp : ps ≠ [.basic .ulong, .ptr false (.basic .void)]) :
     whyNot t L consts nu cw (fuel + 1) (.allocCall nw ar ps f args s) = .call := by
+  simp only [whyNot]
+  split
+  case h_60 => cases nw <;> cases ar <;> simp_all <;> (rename_i hx; exact hx _ _ _ _ rfl rfl rfl rfl)
+  all_goals (simp_all; done)
+
+/-- S70: the non-allocating forms are constexpr ([new.syn]): the invocation's rule (`Env.callWhy`). -/
+theorem whyNot_nonAlloc (t : Target) (L : Layouts) (consts : Consts) (nu : Lookup.VarId → Bool)
+    (cw : Lookup.FunId → Bool → NotConstant) (fuel : Nat) (ar : Bool) (f : Lookup.FunId) (args : List TExpr) (s : Seq) :
+    whyNot t L consts nu cw (fuel + 1) (.allocCall true ar [.basic .ulong, .ptr false (.basic .void)] (some f) args s) =
+      cw f false := by
   simp [whyNot]
 
 /-- `.call` is a rule ([expr.const.core]/2's invocation of a non-constexpr function), not the machine's case. -/
@@ -116,10 +128,10 @@ theorem deallocCall_null (prog : Program) (arr : Bool) (size align : Option Nat)
 
 theorem deallocCall_size (prog : Program) (arr : Bool) (a n sz : Nat) (nt : Bool) (s : State) (al : Alloc)
     (h : s.allocs[a]? = some al) (hl : al.live = true) (hc : al.call = some (n, arr)) (hn : al.noObj = true)
-    (ha : al.align = none) (hs : sz ≠ n) (hr : al.reusedBy = none) (hg : al.region = none) :
+    (ha : al.align = none) (hs : sz ≠ n) (hr : al.reusedBy = none) (hg : al.region = none) (hv : al.viewOf = none) :
     ∃ m, (deallocCall prog arr (.whole a [] false) (some sz) none nt).run s = .error (.undefined m) s := by
   have hp : (Ptr.whole a [] false == Ptr.null) = false := rfl
-  simp [deallocCall, canonStart, regionBase, hg, hr, hp, getAlloc, allocOf, h, hl, hc, hn, ha, hs, ub, stop, bind, EStateM.bind, get, getThe,
+  simp [deallocCall, canonStart, regionBase, hg, hr, hv, hp, getAlloc, allocOf, h, hl, hc, hn, ha, hs, ub, stop, bind, EStateM.bind, get, getThe,
     MonadStateOf.get, EStateM.get, pure, EStateM.pure, throw, throwThe, MonadExceptOf.throw, EStateM.throw, EStateM.run]
 
 theorem firstObj_spec (L : Layouts) (t : Target) (al : Alloc) (n : Nat) (ty : Ty) (hs : (L.sizeAlign t ty).1 ≤ n)

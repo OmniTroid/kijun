@@ -119,6 +119,11 @@ struct Alloc {
   u32 reused = 0xffffffffu, partly = 0xffffffffu;
   // S67 (Alloc.storageAlign): the alignment of the storage of an allocation function call: the default new alignment
   // (DESIGN.md component 1, 16), or the alignment argument if larger.
+  // S70 (Alloc.viewOf in Machine.lean): the allocation a call of a non-allocating form returns a pointer to the start of,
+  // standing for the region of its size at its pointer argument `viewPtr`; `viewDone` once implicit object creation chose the
+  // empty set there. Cleared (with `view`) once it chose objects, the allocation then a region allocation holding them.
+  bool view = false, viewDone = false;
+  Ptr viewPtr = Ptr();
   u64 storageAlign() const { return aligned && align > 16 ? align : 16; }
 };
 // A subobject's construction state, by its canonical path (in Machine::statePaths), and the next
@@ -1269,6 +1274,14 @@ struct Machine {
     }
   }
   u64 storageSize(const Alloc& a) const { return a.call ? a.callN : sizeOf(a.ty); }
+  // alignCase in Machine.lean (S69; S70 a function of its own): [basic.align]/1 for an object of alignment `algn` at offset
+  // `s` of storage whose start the policy aligns to `base` bytes: 0 aligned, 1 misaligned whatever the address, 2 depending on it.
+  static int alignCase(u64 base, u64 algn, u64 s) {
+    u64 g = base < algn ? base : algn;
+    if (g != 0 && s % g != 0) return 1;
+    if (algn > base) return 2;
+    return 0;
+  }
   u64 storageBaseAlign(const Alloc& a) const {
     if (a.call || (a.dynamic && !a.arrayNew)) return a.storageAlign();
     return alignOf(a.ty);
@@ -1440,8 +1453,9 @@ struct Machine {
     Vec<u32> rs;
     for (u32 i = allocs[r].regions; i != NONE; i = regionLinks[i].next) rs.push(regionLinks[i].alloc);
     // newest first, as Alloc.regions in Machine.lean
+    // S70: not a non-allocating call's region allocation that holds no object (Alloc::view)
     for (u32 i = 0; i < rs.n; i++)
-      if (allocs[rs[i]].live) fam.push(rs[i]);
+      if (allocs[rs[i]].live && !allocs[rs[i]].view) fam.push(rs[i]);
     free(rs.p);
   }
   bool regionNope(const char* what) {
@@ -2076,6 +2090,9 @@ struct Machine {
   // canonStart: the pointer to the start of storage whose object a placement new-expression of another type replaced, as the
   // pointer to the start of what is there now; every other pointer unchanged.
   Ptr canonStart(const Ptr& p) const {
+    // S70: the start of a non-allocating call's region whose implicit object creation chose the empty set: its pointer argument
+    if (p.kind == PK::Whole && !p.past && p.pathN == 0 && p.alloc < allocs.n && allocs[p.alloc].view && allocs[p.alloc].viewDone)
+      return allocs[p.alloc].viewPtr;
     if (p.kind == PK::Whole && !p.past && p.pathN == 0 && p.alloc < allocs.n && allocs[p.alloc].reusedBy != NONE) {
       Ptr q = p;
       q.alloc = curAlloc(p.alloc);
@@ -2208,7 +2225,206 @@ struct Machine {
   // allocation function call: holding no object, implicitly created (implicitChoose); then the object at the start of that
   // type, an array's first element, or pointer-interconvertible with it; otherwise undefined where no object of a type `ty`
   // is type-accessible through can be within its lifetime there (unrelatedAt), else a stop.
+  // S70 (Machine.lean's viewTarget, viewNope, viewChoose, viewLoc): implicit object creation by a call of a non-allocating
+  // form, chosen at the first operation through a type on the pointer to its region's start.
+  // viewTarget: the empty set's answer (the pointer argument, or an object of type T pointer-interconvertible with what it
+  // points to) where the operation is defined on it; false where not.
+  bool viewTarget(const Ptr& p, TypeId T, bool arith, Ptr& out) {
+    Loc l;
+    if (p.kind == PK::Null || !objectPath(p, l)) return false;
+    const Alloc& bl = allocs[p.alloc];
+    if (!bl.live || (bl.call && bl.noObj && l.pathN == 0)) {
+      out = p;
+      return true;
+    }
+    TypeId here = typeAt(bl.ty, l.path, l.pathN);
+    TypeId et = here;
+    if (p.kind == PK::Elem) {
+      TypeId at = typeAt(bl.ty, p.path, p.pathN);
+      et = types[at].kind == TyKind::Array ? types[at].inner : at;
+    }
+    if (arith) {
+      if (!overload::similar(types, unqual(T), unqual(et))) return false;
+      out = p;
+      return true;
+    }
+    auto scalar = [&](TypeId u) { return types[u].kind != TyKind::Class && types[u].kind != TyKind::Array; };
+    if (unqual(here) == unqual(T) || (scalar(here) && scalar(T) && typeAccess(T, here) == TypeAccess::Value)) {
+      out = p;
+      return true;
+    }
+    Loc g = l;
+    if (findInterconvertible(g, bl.ty, unqual(T), 1000)) {
+      out = addrOf(g);
+      return true;
+    }
+    return false;
+  }
+  bool viewNope(const char* what) {
+    char m[600];
+    snprintf(m, sizeof m, "implicit object creation by a call of the non-allocating operator new(std::size_t, void*) or operator new[](std::size_t, void*), where %s, is not in the reference yet", what);
+    return stop("not in the reference yet", m);
+  }
+  // viewChoose: 1 with `out` where the empty set was chosen, 0 where objects were created in `a`, -1 on a stop or undefined
+  // behavior.
+  int viewChoose(u32 a, TypeId ty, bool arith, Ptr& out) {
+    if (!allocs[a].view) return 0;
+    Ptr p = allocs[a].viewPtr;
+    TypeId T = unqual(ty);
+    if (viewTarget(p, T, arith, out)) {
+      allocs[a].viewDone = true;
+      return 1;
+    }
+    u64 n = allocs[a].callN;
+    u64 sz = sizeOf(T), algn = alignOf(T);
+    char m[600];
+    if (sz == 0 || sz > n) {
+      snprintf(m, sizeof m, "an operation through a type of %llu bytes on the pointer a call of a non-allocating form returned for a region of %llu bytes, in which implicit object creation creates no object of that type, while the object the pointer argument points to does not give the operation defined behavior: no set of implicitly created objects gives the program defined behavior",
+               static_cast<unsigned long long>(sz), static_cast<unsigned long long>(n));
+      ub("[intro.object]/13, /14", m);
+      return -1;
+    }
+    if (!createsAlive(T)) {
+      if (types[T].kind == TyKind::Class && !arith) {
+        const ClassLayout* c = L.cls(types[T].cls);
+        if (!(c && c->implicitLifetime && !c->dynamic)) {
+          ub("[intro.object]/13, [basic.lval]/11", "an access, member access or member function call through a glvalue of a class that is not an implicit-lifetime class on the pointer a call of a non-allocating form returned, where the object its pointer argument points to is not of that class: implicit object creation creates no object of the class there");
+          return -1;
+        }
+      }
+      viewNope("an object some of whose subobjects are not of implicit-lifetime types, or an array of a class that is not an implicit-lifetime class for pointer arithmetic, is wanted");
+      return -1;
+    }
+    u32 r = allocs[a].region != NONE ? allocs[a].region : a;
+    u64 s = allocs[a].region != NONE ? allocs[a].regionOff : 0;
+    if (p.kind != PK::Elem || p.alloc != r) {
+      viewNope("the region is not within an array of unsigned char");
+      return -1;
+    }
+    u32 b = p.alloc;
+    TypeId at = typeAt(allocs[b].ty, p.path, p.pathN);
+    if (!(types[at].kind == TyKind::Array && types.isBasic(unqual(types[at].inner), Basic::UChar))) {
+      viewNope("the region is not within an array of unsigned char");
+      return -1;
+    }
+    {
+      const Alloc& bl = allocs[b];
+      if (!bl.live || bl.isConst || bl.call || bl.reuses != NONE || bl.reusedBy != NONE || bl.dynamic) {
+        viewNope("the array of unsigned char is not an object with static, automatic or temporary storage duration within its lifetime that is not const");
+        return -1;
+      }
+      for (u32 i = bl.regions; i != NONE; i = regionLinks[i].next) {
+        const Alloc& xl = allocs[regionLinks[i].alloc];
+        if (xl.live && !xl.view) {
+          viewNope("objects a placement new-expression created in a region of the array's storage are there");
+          return -1;
+        }
+      }
+    }
+    Loc l;
+    l.alloc = b;
+    l.pathN = p.pathN;
+    for (u32 i = 0; i < p.pathN; i++) l.path[i] = p.path[i];
+    bool bad = false;
+    for (u32 i = 0; i < l.pathN && !bad; i++) bad = unionAt(l, i);
+    for (u32 i = allocs[b].ended; i != NONE && !bad; i = endedEntries[i].next) {
+      const StateEntry& e = endedEntries[i];
+      u32 k = e.pathN < l.pathN ? e.pathN : l.pathN;
+      bool same = true;
+      for (u32 j = 0; j < k && same; j++) same = statePaths[e.pathFrom + j] == l.path[j];
+      bad = same;
+    }
+    for (u32 k = 0; k <= l.pathN && !bad; k++) {
+      CState st;
+      if (stateEntry(b, l.path, k, st) && st != CState::Constructed) bad = true;
+    }
+    if (bad) {
+      viewNope("the array of unsigned char is within a union, under construction or destruction, or some of its elements ended their lifetimes");
+      return -1;
+    }
+    u64 room = n < static_cast<u64>(p.bound - p.idx) ? n : static_cast<u64>(p.bound - p.idx);
+    u64 k = room / sz;
+    if (k == 0) {
+      viewNope("no object of the type fits in the region within the array");
+      return -1;
+    }
+    u64 base = storageBaseAlign(allocs[b]);
+    int ac = alignCase(base, algn, s);
+    if (ac == 1) {
+      snprintf(m, sizeof m, "an operation through a type whose alignment requirement (%llu bytes) the start of the region of a non-allocating call does not meet (at offset %llu of storage aligned to %llu bytes): no object of the type can be created there",
+               static_cast<unsigned long long>(algn), static_cast<unsigned long long>(s), static_cast<unsigned long long>(base));
+      ub("[basic.align]/1, [intro.object]/13", m);
+      return -1;
+    }
+    if (ac == 2) {
+      snprintf(m, sizeof m, "the region's start meets the alignment requirement of the type (%llu bytes) only if the complete object is placed at an address the policy does not guarantee", static_cast<unsigned long long>(algn));
+      viewNope(m);
+      return -1;
+    }
+    bool allIndet = true, allErr = true;
+    if (l.pathN >= kMaxPath) {
+      internal("a path too deep");
+      return -1;
+    }
+    for (u64 j = p.idx; j < p.idx + k * sz; j++) {
+      l.path[l.pathN] = static_cast<u32>(j);
+      const Cell& c = cells[allocs[b].cellFrom + cellIndex(allocs[b].ty, l.path, l.pathN + 1)];
+      if (!c.indet) allIndet = false;
+      if (c.indet || c.init) allErr = false;
+    }
+    if (!allIndet && !allErr) {
+      viewNope("the bytes of the region have values (or some indeterminate and some erroneous ones), from which the created objects' values would come (their object representations, build order step 4)");
+      return -1;
+    }
+    for (u64 j = p.idx; j < p.idx + k * sz; j++) {
+      l.path[l.pathN] = static_cast<u32>(j);
+      listAdd(&allocs[b].ended, l.path, l.pathN + 1);
+      listAdd(&allocs[b].reused, l.path, l.pathN + 1);
+    }
+    TypeId aty = types.array(false, T, static_cast<u32>(k));
+    Vec<TypeId> tys;
+    L.cellTypes(types, aty, tys);
+    Alloc& x = allocs[a];
+    x.ty = aty;
+    x.cellFrom = cells.n;
+    x.cellN = tys.n;
+    for (u32 i = 0; i < tys.n; i++) cells.push(Cell{false, Val(), allIndet});
+    free(tys.p);
+    L.cellBits(types, aty, 0, cellW, cellLoc);
+    x.noObj = false;
+    x.implicit = true;
+    x.view = false;
+    return 0;
+  }
+  // viewLoc: 1 with `out` the location of what the pointer argument points to where the empty set was chosen, 0 otherwise.
+  int viewLoc(const Loc& l, TypeId ty, Loc& out) {
+    if (l.pathN != 0 || l.alloc >= allocs.n || !allocs[l.alloc].view || !allocs[l.alloc].live) return 0;
+    Ptr q;
+    if (allocs[l.alloc].viewDone) q = allocs[l.alloc].viewPtr;
+    else {
+      int r = viewChoose(l.alloc, ty, false, q);
+      if (r <= 0) return r;
+    }
+    if (!objectPath(q, out)) return 0;
+    return 1;
+  }
+  // commitView in Machine.lean (S70): a placement argument pointing to the start of a non-allocating call's region before the
+  // choice: the empty set, its pointer argument.
+  Ptr commitView(const Ptr& p) {
+    if (p.kind == PK::Whole && !p.past && p.pathN == 0 && p.alloc < allocs.n && allocs[p.alloc].view) {
+      allocs[p.alloc].viewDone = true;
+      return allocs[p.alloc].viewPtr;
+    }
+    return p;
+  }
   bool resolveAt(Loc& l, TypeId ty) {
+    Loc v;
+    int r = viewLoc(l, ty, v);
+    if (r < 0) return false;
+    if (r == 1) l = v;
+    return resolveAt0(l, ty);
+  }
+  bool resolveAt0(Loc& l, TypeId ty) {
     if (l.pathN != 0 || l.alloc >= allocs.n || !allocs[l.alloc].call) return true;
     u32 a = curAlloc(l.alloc);
     l.alloc = a;
@@ -3202,6 +3418,64 @@ struct Machine {
   }
   // S67 (deallocCall in Machine.lean): a call of a replaceable global deallocation function by its operator-function-id, with its
   // preconditions ([new.delete.single]/10, /11, /17, /18, [new.delete.array]/9, /10, /15, /16), then the storage deallocated.
+  // nonAllocCall in Machine.lean (S70): a call of the non-allocating operator new(std::size_t, void*) or operator
+  // new[](std::size_t, void*) by its operator-function-id with the size `n` and the pointer argument `p0`.
+  bool nonAllocCall(u64 n, const Ptr& p0, bool arr, Ptr& out) {
+    out = p0;
+    if (cq) return true;
+    Ptr p = canonStart(p0);
+    out = p;
+    if (p.kind == PK::Null) return true;
+    char m[400];
+    if (!allocs[p.alloc].live) return viewNope("the pointer argument points into storage whose duration has ended");
+    if (p.kind == PK::Whole && !p.past && p.pathN == 0 && allocs[p.alloc].call && allocs[p.alloc].noObj) {
+      if (n <= storageSize(allocs[p.alloc])) return true;
+      snprintf(m, sizeof m, "the region (%llu bytes) extends beyond the storage an allocation function returned", static_cast<unsigned long long>(n));
+      return viewNope(m);
+    }
+    if (allocs[p.alloc].call)
+      return viewNope("the pointer argument points into storage an allocation function returned holding objects implicit object creation or a placement new-expression created");
+    if (allocs[p.alloc].reuses != NONE || allocs[p.alloc].reusedBy != NONE)
+      return viewNope("the storage is that of an allocation function call a placement new-expression reused at its start (S68)");
+    Loc l;
+    if (!objectPath(p, l)) return viewNope("the pointer argument points past the end of an object");
+    if (l.pathN > 0 && baseStep(l, l.pathN - 1)) return viewNope("the pointer argument points to a base class subobject");
+    for (u32 k = 0; k <= l.pathN; k++) {
+      Loc q = l;
+      q.pathN = k;
+      CState st;
+      if (stateOf(q, st) && st != CState::Constructed)
+        return viewNope("the pointer argument points to an object under construction or destruction, or into one");
+    }
+    u32 r;
+    u64 base;
+    regionBase(p.alloc, r, base);
+    u64 s = base + ptrOffset(p);
+    if (s + n > storageSize(allocs[r])) {
+      snprintf(m, sizeof m, "the region (%llu bytes at offset %llu) extends beyond the storage of the complete object (%llu bytes)",
+               static_cast<unsigned long long>(n), static_cast<unsigned long long>(s), static_cast<unsigned long long>(storageSize(allocs[r])));
+      return viewNope(m);
+    }
+    Alloc nb{types.basic(Basic::Void), true, cells.n, 0};
+    nb.call = true;
+    nb.callArr = arr;
+    nb.callN = n;
+    nb.noObj = true;
+    nb.region = r;
+    nb.regionOff = s;
+    nb.view = true;
+    nb.viewPtr = p;
+    allocs.push(nb);
+    u32 pa = allocs.n - 1;
+    regionLinks.push(RegionLink{pa, allocs[r].regions});
+    allocs[r].regions = regionLinks.n - 1;
+    out = Ptr();
+    out.kind = PK::Whole;
+    out.alloc = pa;
+    out.pathN = 0;
+    out.past = false;
+    return true;
+  }
   bool deallocCall(bool arr, const Ptr& p0, bool hasSize, u64 size, bool hasAlign, u64 align, bool nothrow) {
     if (p0.kind == PK::Null) return true;
     Ptr p = canonStart(p0);   // S68: the start of storage reused for an object of another type
@@ -3551,13 +3825,23 @@ struct Machine {
     // (resolveAt, startForArith); its start holding objects, the object of the target type there, an array's first element,
     // or pointer-interconvertible with it, else the pointer to the start
     const Alloc& ca = allocs[p.alloc];
+    // S70: the region of a non-allocating call before implicit object creation chose: its start's alignment (alignCase)
+    if (ca.call && ca.live && ca.view) {
+      u32 r = ca.region != NONE ? ca.region : p.alloc;
+      if (alignCase(storageBaseAlign(allocs[r]), al, ca.regionOff) != 0)
+        return stop("unspecified",
+                    "a pointer converted from void* to a type whose alignment the address may not satisfy [expr.static.cast]/12");
+      return true;
+    }
     if (ca.call && ca.live && ca.noObj) {
       if (ca.storageAlign() < al)
         return stop("unspecified",
                     "a pointer converted from void* to a type whose alignment the address may not satisfy [expr.static.cast]/12");
       return true;
     }
-    if (ca.call && (ptrOffset(p) % al != 0 || ca.storageAlign() < al))
+    // S70: a non-allocating call's region holding the objects implicit object creation chose: aligned as its start is
+    if (ca.call && (ca.region != NONE ? alignCase(storageBaseAlign(allocs[ca.region]), al, ca.regionOff + ptrOffset(p)) != 0
+                                      : (ptrOffset(p) % al != 0 || ca.storageAlign() < al)))
       return stop("unspecified",
                   "a pointer converted from void* to a type whose alignment the address may not satisfy [expr.static.cast]/12");
     if (ca.call && ca.live && p.kind == PK::Whole && !p.past && p.pathN == 0) {
@@ -3678,8 +3962,18 @@ struct Machine {
   // subscript semantic analysis made, never of such a pointer.
   bool startForArith(Ptr& p, TypeId ety, bool nonzero) {
     if (ety == NONE || !nonzero || p.kind != PK::Whole || p.past || p.pathN != 0 || p.alloc >= allocs.n) return true;
+    if (!allocs[p.alloc].call || !allocs[p.alloc].live) return true;
+    // S70: the region of a non-allocating call: the empty set's pointer argument, or the array chosen there (viewChoose)
+    if (allocs[p.alloc].view) {
+      Ptr q;
+      int r = viewChoose(p.alloc, ety, true, q);
+      if (r < 0) return false;
+      if (r == 1) {
+        p = q;
+        return true;
+      }
+    }
     const Alloc& al = allocs[p.alloc];
-    if (!al.call || !al.live) return true;
     TypeId T = unqual(ety);
     auto first = [&] {
       p.kind = PK::Elem;
@@ -4760,7 +5054,7 @@ struct Machine {
         TypeId ty = static_cast<TypeId>(x.value);
         Loc l;
         // S68: the start of storage reused for an object of another type; an implicitly created array's first element
-        pv = implicitPlaceArg(canonStart(pv), ty);
+        pv = implicitPlaceArg(commitView(canonStart(pv)), ty);   // S70: commitView
         // S67: the first object in storage an allocation function call returned that holds none (placeFirst); S68: or anew,
         // the object there of another type having ended its lifetime (reuseAnew)
         bool first = false;
@@ -4829,11 +5123,14 @@ struct Machine {
       // S67: a call of a replaceable global allocation or deallocation function by its operator-function-id (Machine.lean's
       // `.allocCall`), performed by the machine
       case TK::AllocCall: {
-        // [expr.const.core]/2: an invocation of a non-constexpr function
-        if (cq) return notConst(NotConst::Call);
         bool isNew = (x.value & 1) != 0, isArr = (x.value & 2) != 0;
         u32 m = x.argsN;
-        if (m >= 2 && x.seq == Seq::Unset) return undecided();
+        // S70: the non-allocating forms (size, then void*), constexpr ([new.syn])
+        bool nonAlloc = isNew && m == 2 && x.value2 == (static_cast<u64>(AllocParam::Ptr) << 2);
+        // [expr.const.core]/2: an invocation of a non-constexpr function
+        if (cq && !nonAlloc) return notConst(NotConst::Call);
+        // [intro.execution]/16: in the constant mode an unset order is read as written (inOrder in Machine.lean, S52)
+        if (m >= 2 && x.seq == Seq::Unset && !cq) return undecided();
         bool rev = m >= 2 && x.seq == Seq::Reversed;
         bool hasSize = false, hasAlign = false, nothrow = false;
         u64 size = 0, align = 0;
@@ -4855,6 +5152,12 @@ struct Machine {
             if (!evalR(ae, Val(), Val(), v)) return false;
             nothrow = true;
           }
+        }
+        if (nonAlloc) {
+          Ptr q;
+          if (!nonAllocCall(size, pv, isArr, q)) return false;
+          out = ptrVal(q);
+          return true;
         }
         if (isNew) {
           // [new.delete.general]/1
@@ -4993,7 +5296,7 @@ struct Machine {
           // the placement argument points to (placeArrayTarget); [expr.new]/22: a null result undefined
           if (pv.kind == PK::Null)
             return ub("[expr.new]/22", "the non-allocating form operator new[](std::size_t, void*) returns the null pointer value it is given");
-          pv = canonStart(pv);   // S68: the start of storage reused for an object of another type
+          pv = commitView(canonStart(pv));   // S68: the start of storage reused for an object of another type; S70: commitView
           // an array of no elements occupies no storage, reuses none and ends no lifetime: the value is the placement
           // argument (MODEL.md 9.1's S66 [I]); in the constant mode no object is transparently replaceable by it
           if (n == 0) {

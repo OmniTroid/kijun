@@ -17,7 +17,8 @@ definedness depends on the objects created (S68; [intro.object]/13, /14, /16, [b
   `implicitActive_explicit`: the new paths are taken only for the start of storage an allocation function call returned
   (`Alloc.call`) or one whose objects implicit object creation created (`Alloc.implicit`) or a placement new-expression of
   another type reused (`Alloc.reusedBy`): every other location, pointer and allocation is unchanged, so the operations of a
-  program without allocation function calls are as before.
+  program without allocation function calls are as before (S70: `resolveAt_noCall` and `canonStart_noReuse` restated for an
+  allocation that is no non-allocating call's region, `Alloc.viewOf = none`).
 - `implicitChoose_zero`: an access to the storage of a request for zero size is undefined under every choice
   ([basic.stc.dynamic.allocation]/2). -/
 namespace Cxx
@@ -71,18 +72,21 @@ theorem implicitArray_nonempty (sz n : Nat) (h0 : 0 < sz) (h : sz ≤ n) : 1 ≤
 
 theorem resolveAt_path (l : Loc) (ty : Ty) (h : l.path ≠ []) (s : State) : (resolveAt l ty).run s = .ok l s := by
   have h' : (l.path != []) = true := by simp [h]
-  simp [resolveAt, h', pure, EStateM.pure, EStateM.run]
+  simp [resolveAt, viewLoc, resolveAt0, h', bind, EStateM.bind, pure, EStateM.pure, EStateM.run]
 
+/-- S70: restated with `viewOf = none` (no non-allocating call's region, `viewLoc`). -/
 theorem resolveAt_noCall (l : Loc) (ty : Ty) (s : State) (al : Alloc) (h : s.allocs[l.alloc]? = some al)
-    (hc : al.call = none) : (resolveAt l ty).run s = .ok l s := by
+    (hc : al.call = none) (hv : al.viewOf = none) : (resolveAt l ty).run s = .ok l s := by
   by_cases hp : l.path = []
-  · simp [resolveAt, hp, getAlloc, h, hc, bind, EStateM.bind, get, getThe, MonadStateOf.get, EStateM.get, pure,
-      EStateM.pure, EStateM.run]
+  · simp [resolveAt, viewLoc, resolveAt0, hp, getAlloc, h, hc, hv, bind, EStateM.bind, get, getThe, MonadStateOf.get,
+      EStateM.get, pure, EStateM.pure, EStateM.run]
   · exact resolveAt_path l ty hp s
 
-theorem canonStart_noReuse (a : Nat) (s : State) (al : Alloc) (h : s.allocs[a]? = some al) (hr : al.reusedBy = none) :
+/-- S70: restated with `viewOf = none` (no non-allocating call's region whose choice was the empty set). -/
+theorem canonStart_noReuse (a : Nat) (s : State) (al : Alloc) (h : s.allocs[a]? = some al) (hr : al.reusedBy = none)
+    (hv : al.viewOf = none) :
     (canonStart (.whole a [] false)).run s = .ok (.whole a [] false) s := by
-  simp [canonStart, getAlloc, h, hr, bind, EStateM.bind, get, getThe, MonadStateOf.get, EStateM.get, pure, EStateM.pure,
+  simp [canonStart, getAlloc, h, hr, hv, bind, EStateM.bind, get, getThe, MonadStateOf.get, EStateM.get, pure, EStateM.pure,
     EStateM.run]
 
 theorem startForArith_zero (p : Ptr) (ety : Ty) (s : State) : (startForArith p ety 0).run s = .ok p s := by

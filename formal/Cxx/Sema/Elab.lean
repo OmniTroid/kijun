@@ -5508,6 +5508,9 @@ def whyNot (t : Target) (L : Layouts) (consts : Consts) (notUsable : VarId → B
     | .newObj .. | .deleteObj .. | .newArray .. | .deleteArray .. => .constexprCall
     -- S67: a call of a replaceable global allocation or deallocation function by its operator-function-id: an invocation of
     -- a function that is not constexpr ([new.delete.single], [new.delete.array] declare none of them `constexpr`)
+    -- S70: but the non-allocating forms are constexpr ([new.syn]) and defined in <new>: the invocation's rules
+    -- (`Env.callWhy`), the call's own value in the machine's constant mode ([intro.object]/16 creates nothing there)
+    | .allocCall true _ [.basic .ulong, .ptr false (.basic .void)] (some f) _ _ => callWhy f false
     | .allocCall .. => .call
     | .throwE .. | .rethrow => .exception
     | .assign .. | .compound .. | .postIncr .. => .modification
@@ -7036,11 +7039,10 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
       let (ps, fn) ← env.selectAllocFn n cands rs
       let isNew := n == "operator new" || n == "operator new[]"
       let isArr := n == "operator new[]" || n == "operator delete[]"
-      -- the non-allocating forms ([new.delete.placement]): an invocation of a function named `operator new` or `operator
-      -- new[]` "implicitly creates objects in the returned region of storage" ([intro.object]/16), so which objects are in
-      -- the storage the placement argument points to afterwards depends on that choice (MODEL.md 9.4): a stop
-      if isNew && ps == placementParams then
-        return ← err env s!"an explicit call of the non-allocating form {n}(std::size_t, void*) ([new.delete.placement]), whose invocation implicitly creates objects in the storage it returns ([intro.object]/16), is not in the reference yet"
+      -- S70: the non-allocating forms ([new.delete.placement]/2, /5) are `.allocCall` too, <new>'s constexpr definitions,
+      -- performed by the machine: their invocation "implicitly creates objects in the returned region of storage"
+      -- ([intro.object]/16), chosen at the first operation whose definedness depends on them (MODEL.md 9.1's S70 [D]); before
+      -- S70 a stop
       -- [expr.call]/7: each argument copy-initializes its parameter
       let es ← (ps.zip args).mapM fun (pt, a) => elabArg fuel env pt a
       -- `operator delete(void*, void*)` and `operator delete[](void*, void*)`: <new>'s definitions, which do nothing

@@ -564,14 +564,24 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
   explicit call such as `operator new(sizeof(float), &x)` implicitly creates objects in the storage of an existing object, which
   can end that object's lifetime ([basic.life]/2) and make `*static_cast<float*>(...) = 2.0f` on an `int`'s storage defined
   (probe 1); (b) only the replaceable allocation functions, which obtain storage.
-- **kijun**: an explicit call of a non-allocating form stops (`.call (.allocFn ..)` in `formal/Cxx/Sema/Elab.lean`); a placement
-  new-expression keeps S62's model, in which its invocation creates no object (the empty set, one of /13's choices), so its
-  results are reading (b)'s (MODEL.md 9.4's S67 [I]); the explicit non-allocating deallocation functions are ordinary calls.
+- **kijun**: S70: (a) for an explicit call: its invocation implicitly creates objects in the region (its size argument's bytes at
+  its pointer argument, the entry on [intro.object]/14 and the non-allocating form's region below), chosen at the first operation
+  whose definedness depends on them (MODEL.md 9.1's S70 [D], 9.4's S70 [I]; `nonAllocCall`, `viewChoose` in
+  `formal/Cxx/Eval/Machine.lean`): the empty set where it keeps the operation defined (probe 1: the result points to `x`, and the
+  float write is undefined under it), objects in an array of unsigned char whose bytes are indeterminate or erroneous, else a stop
+  (probe 1 stops: a float over the int's bytes would take its value from their representation); during constant evaluation
+  nothing (/16's "Except"). A placement new-expression keeps S62's model, in which its own invocation creates no object: whatever
+  objects the invocation created in the region, the new-expression's object reuses that storage at once ([basic.life]/2) or
+  becomes their subobject ([intro.object]/2), and no pointer to them is ever produced (the new-expression's result points to its
+  own object), so no later operation can depend on them and the empty set is as good as any choice (MODEL.md 9.4's S70 [I]). The
+  explicit non-allocating deallocation functions are ordinary calls.
 - **Clang** (21.1.8, `-std=c++2c -pedantic-errors`): probe 1 accepted, exit 0 (-O0 and -O2).
 - **GCC** (16.2.0, same flags): the same.
 - Clang and GCC agree with each other; no binary can tell the readings apart here (both give the stored value back).
-- **Status**: candidate Core issue (not checked). Probes: `tests/unclear/intro-object-16-non-allocating-form.1.cpp`;
-  `tests/run/later-operator-new-non-allocating-call.cpp`.
+- **Status**: candidate Core issue (not checked). Probes: `tests/unclear/intro-object-16-non-allocating-form.1.cpp` (S70: kijun now
+  stops at the float write, a float created over the int's bytes taking its value from them; the header's kijun line updated);
+  `tests/run/operator-new-non-allocating-call.cpp` (before S70 `later-operator-new-non-allocating-call.cpp`),
+  `operator-new-non-allocating-*.cpp`, `later-operator-new-non-allocating-other-type.cpp`.
 
 ### [basic.stc.dynamic.allocation]/2, [expr.new]: may a placement new-expression create an object larger than the storage an allocation function returned?
 
@@ -707,7 +717,14 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
   an access to, a member function call for and a delete-expression of such a subobject stop; an access to the object itself,
   or to a subobject whose storage was reused, is undefined under both readings, and so is its implicit destruction
   ([basic.life]/11, [class.dtor]/18). What would settle it: a sentence in [basic.life]/2 that the lifetime of a subobject ends
-  with its complete object's, or that it does not.
+  with its complete object's, or that it does not. S70 read [basic.life]/1, /2, /7, /8, [intro.object]/2, /5, [class.cdtor]/1 and
+  [expr.ref] again: no rule ties a subobject's lifetime to its complete object's ([intro.object]/5 defines the complete object only;
+  [basic.life]/2 ends a non-class object's lifetime when it "is destroyed", and no destructor runs here; [class.cdtor]/1 is about
+  construction and destruction); and reading (b)'s rule, [basic.life]/7's member-access bullet and /8's, applies only "after the
+  lifetime of an object has ended and before the storage which the object occupied is reused or released", which is itself unclear
+  for storage reused in part: if partly reused storage is "reused", /7 and /8 no longer apply to `p` and nothing makes `p.a`
+  undefined (reading (a)); if only wholly reused storage is, they apply and the member access is undefined (reading (b)). Still not
+  decided; the stops stay.
 - **Clang** (21.1.8, `-std=c++2c -pedantic-errors`): probes 1 and 2 accepted, exit 1 (the old value), at -O0 and -O2,
   `-fsanitize=address,undefined` reporting nothing. The constant evaluator cannot show it: the float's or array's placement
   new-expression is not a core constant expression, so the static_assert variant (probe 3) is rejected ("static assertion
@@ -780,3 +797,62 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
 - Clang and GCC agree with each other; probe 2 is not a constant expression under both readings (the `void*` conversion,
   [expr.const.core]/2), as kijun says; no binary can show (a).
 - **Status**: candidate Core issue (not checked). Probes: `tests/unclear/expr-add-6-char-arithmetic.{1,2}.cpp`.
+
+### [intro.object]/14, [new.delete.placement]/2: what is "the returned region of storage" of the non-allocating form, and what does it return when it creates no object?
+
+- **Wording**: [intro.object]/16: an invocation of a function named `operator new` "implicitly creates objects in the returned region
+  of storage and returns a pointer to a suitable created object"; /14: such an operation "select[s] one of the implicitly-created
+  objects whose address is the address of the start of the region of storage"; [new.delete.placement]/2: `operator new(std::size_t
+  size, void* ptr)` "Returns: ptr", "Intentionally performs no other action". No sentence says which bytes the region is (the
+  replaceable forms' is the storage they allocate, [basic.stc.dynamic.allocation]/2), nor what is returned if the set created is
+  empty, which is the only set when `ptr` points to an object whose type every later use is type-accessible through. Readings for
+  the region: (a) the `size` bytes at `ptr`; (b) the storage of the object `ptr` points to, or of its complete object. For the
+  result with no object created: (a) `ptr` itself, pointing to what it points to ("Returns: ptr"); (b) no pointer value "points to
+  that object", so the program is undefined unless some object is created.
+- **kijun**: (a) and (a) (MODEL.md 9.1's S70 [I]; `nonAllocCall`, `viewChoose`, `canonStart` in `formal/Cxx/Eval/Machine.lean`): probe 1
+  exits 0 (the empty set; `p == &x` and the write is seen through `x`), probe 3 exits 0 (an int created in the 4 bytes of the array
+  of unsigned char at the argument), probe 2 stops (a float over the int's bytes, whose value would come from its representation;
+  build order step 4). A region beyond the storage of the argument's complete object stops.
+- **Clang** (21.1.8, `-std=c++2c -pedantic-errors`): probes 1, 2 and 3 accepted, exit 0, at -O0 and -O2, the sanitizers reporting
+  nothing.
+- **GCC** (16.2.0, same flags): the same.
+- Clang and GCC agree with each other and with kijun where kijun runs (probe 2's exit 0 is the float the int's representation
+  gives, which kijun does not model).
+- **Status**: candidate Core issue (not checked). Probes: `tests/unclear/intro-object-14-non-allocating-region.{1,2,3}.cpp`;
+  `tests/run/operator-new-non-allocating-existing-object.cpp`, `operator-new-non-allocating-unsigned-char-array.cpp`.
+
+### [new.delete.placement]/2: what does the non-allocating form do with the null pointer value?
+
+- **Wording**: [new.delete.placement]/2: "Returns: ptr", "Intentionally performs no other action", with no precondition on `ptr`;
+  [intro.object]/16: the invocation "implicitly creates objects in the returned region of storage". A placement new-expression whose
+  non-allocating form returns null is undefined ([expr.new]/22), an explicit call is not covered. Readings: (a) the call returns the
+  null pointer value and creates nothing (there is no region); (b) the call is undefined, the "returned region of storage" not
+  existing (the S67 entry on zero objects asks the like for an empty set).
+- **kijun**: (a) (MODEL.md 9.1's S70 [I]; `nonAllocCall` in `formal/Cxx/Eval/Machine.lean`), at run time and in constant evaluation:
+  probes 1 and 2 exit 0.
+- **Clang** (21.1.8, `-std=c++2c -pedantic-errors`): probe 1 accepted, exit 0 at -O0 and -O2, the sanitizers reporting nothing; probe
+  2 (a static_assert) accepted, exit 0.
+- **GCC** (16.2.0, same flags): the same.
+- Clang and GCC agree with each other and with kijun.
+- **Status**: candidate Core issue (not checked). Probes: `tests/unclear/new-delete-placement-2-null.{1,2}.cpp`;
+  `tests/run/operator-new-non-allocating-null.cpp`, `constexpr-operator-new-non-allocating-call.cpp`.
+
+### [intro.object]/16: can the objects an array of unsigned char implicitly creates when its lifetime begins be reached in the subset?
+
+- **Wording**: [intro.object]/16: "an operation that begins the lifetime of an array of unsigned char or std::byte implicitly creates
+  objects within the region of storage occupied by the array"; /13 creates them "if doing so would result in the program having
+  defined behavior". For `W w{}; *static_cast<int*>(static_cast<void*>(w.c)) = 3;` the static_cast from `void*` of a pointer to the
+  element `w.c[0]` gives a pointer to it ([expr.static.cast]/12: an implicitly created int would be nested within the array,
+  [intro.object]/4, not pointer-interconvertible with the element, [basic.compound]/5). Readings: (a) as written: the pointer still
+  points to the element, so the write is undefined under every choice (the element is not type-accessible through int, or ended its
+  lifetime when an int was created over it, [basic.life]/2); (b) the created objects are meant to be reachable through such a pointer
+  (as programs using buffers of unsigned char assume), which the draft gives only through `std::launder`, `std::memcpy`,
+  `std::bit_cast` or a later non-allocating call.
+- **kijun**: (a) (MODEL.md 9.4's S70 [I]: the empty set is chosen at the array's lifetime's beginning, since no operation in the
+  subset reaches the created objects but the non-allocating call, which creates its own; Lemma A1's direction kept): probe 1 is
+  undefined.
+- **Clang** (21.1.8, `-std=c++2c -pedantic-errors`): probe 1 accepted, exit 0 at -O0 and -O2, the sanitizers reporting nothing.
+- **GCC** (16.2.0, same flags): the same.
+- Clang and GCC agree with each other; their binaries cannot show (a).
+- **Status**: candidate Core issue (not checked). Probes: `tests/unclear/intro-object-16-unsigned-char-array.1.cpp`;
+  `tests/run/ub-type-access-unsigned-char-array-element-as-int.cpp`.

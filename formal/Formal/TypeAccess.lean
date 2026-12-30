@@ -15,7 +15,17 @@ cheap properties:
   corresponding unsigned and signed types and `unsigned char` on a narrow character type are `.value`; `char` and `unsigned char`
   on another type `.repr` (a stop).
 - `correspondingB_bits`, `counterpart_inverse`: corresponding types have one width, and a value of the object's type read through
-  the corresponding type and written back through it is the value it was ([basic.fundamental]/3), on the target `lp64`. -/
+  the corresponding type and written back through it is the value it was ([basic.fundamental]/3), on the target `lp64`.
+
+The non-allocating call (S70; [new.delete.placement]/2, [intro.object]/13, /14, /16; MODEL.md 9.1's S70 [D], 9.4's S70 [I]):
+
+- `nonAllocCall_const`, `nonAllocCall_null`, `nonAllocCall_start`: in the constant mode the call's result is its argument and the
+  state unchanged ([intro.object]/16 creates nothing there); the null pointer value gives itself; at the start of storage an
+  allocation function call returned holding no object the result is that pointer and the state unchanged (S68's choice).
+- `canonStart_view_done`: once implicit object creation chose the empty set in a call's region, the pointer to its start is the
+  argument ("Returns: ptr").
+- `commitView_spec`, `commitView_other`, `viewChoose_none`: committing to the empty set changes only the view's `viewOf`; an
+  allocation that is no view is never touched. -/
 namespace Cxx
 
 namespace Eval
@@ -73,6 +83,59 @@ theorem counterpart_inverse (o r : Basic) (x : Int) (h : correspondingB o = some
   cases o <;> simp [correspondingB] at h <;> subst h <;>
     simp (config := { decide := true }) [accessValue, unqual, convertInt, Basic.bits, Basic.isSigned, Target.lp64, emod_hmod] <;>
     (repeat' split) <;> omega
+
+theorem nonAllocCall_const (n : Nat) (p : Ptr) (arr : Bool) (s : State) (h : s.cmode.isSome = true) :
+    (nonAllocCall n p arr).run s = .ok p s := by
+  simp [nonAllocCall, inConst, h, get, getThe, MonadStateOf.get, EStateM.get, bind, EStateM.bind, pure, EStateM.pure,
+    EStateM.run]
+
+theorem nonAllocCall_null (n : Nat) (arr : Bool) (s : State) : (nonAllocCall n .null arr).run s = .ok .null s := by
+  unfold nonAllocCall
+  cases h : s.cmode <;>
+  simp [inConst, h, canonStart, allocOf, get, getThe, MonadStateOf.get, EStateM.get, bind, EStateM.bind, pure,
+    EStateM.pure, EStateM.run]
+
+theorem ptr_whole_self (b : Nat) : (Ptr.whole b [] false == Ptr.whole b [] false) = true := by
+  simp [BEq.beq, instBEqPtr.beq]
+
+theorem nonAllocAt_start (n m : Nat) (b : Nat) (arr arr' : Bool) (s : State) (bl : Alloc)
+    (h : s.allocs[b]? = some bl) (hl : bl.live = true) (hc : bl.call = some (m, arr')) (hn : bl.noObj = true) (hm : n ≤ m) :
+    (nonAllocAt n (.whole b [] false) b arr).run s = .ok (.whole b [] false) s := by
+  simp [nonAllocAt, getAlloc, h, hl, hc, hn, storageSize, hm, ptr_whole_self, get, getThe,
+    MonadStateOf.get, EStateM.get, bind, EStateM.bind, pure, EStateM.pure, EStateM.run]
+
+theorem nonAllocCall_start (n m : Nat) (b : Nat) (arr arr' : Bool) (s : State) (bl : Alloc) (hc0 : s.cmode = none)
+    (h : s.allocs[b]? = some bl) (hl : bl.live = true) (hc : bl.call = some (m, arr')) (hn : bl.noObj = true)
+    (hv : bl.viewOf = none) (hr : bl.reusedBy = none) (hm : n ≤ m) :
+    (nonAllocCall n (.whole b [] false) arr).run s = .ok (.whole b [] false) s := by
+  have hs := nonAllocAt_start n m b arr arr' s bl h hl hc hn hm
+  simp only [EStateM.run] at hs
+  unfold nonAllocCall
+  simp [inConst, hc0, canonStart, getAlloc, h, hv, hr, allocOf, get, getThe, MonadStateOf.get, EStateM.get, bind,
+    EStateM.bind, pure, EStateM.pure, EStateM.run, hs]
+
+theorem canonStart_view_done (a : Nat) (q : Ptr) (s : State) (al : Alloc) (h : s.allocs[a]? = some al)
+    (hv : al.viewOf = some (q, true)) : (canonStart (.whole a [] false)).run s = .ok q s := by
+  simp [canonStart, getAlloc, h, hv, get, getThe, MonadStateOf.get, EStateM.get, bind, EStateM.bind, pure, EStateM.pure,
+    EStateM.run]
+
+theorem commitView_spec (a : Nat) (q : Ptr) (d : Bool) (s : State) (al : Alloc) (h : s.allocs[a]? = some al)
+    (hv : al.viewOf = some (q, d)) :
+    (commitView (.whole a [] false)).run s =
+      .ok q { s with allocs := s.allocs.set! a { al with viewOf := some (q, true) } } := by
+  simp [commitView, getAlloc, h, hv, get, getThe, MonadStateOf.get, EStateM.get, modify, modifyGet, MonadStateOf.modifyGet,
+    EStateM.modifyGet, bind, EStateM.bind, pure, EStateM.pure, EStateM.run]
+
+theorem commitView_other (p : Ptr) (s : State) (hp : ∀ a, p ≠ .whole a [] false) : (commitView p).run s = .ok p s := by
+  unfold commitView
+  split
+  · rename_i a; exact absurd rfl (hp a)
+  · rfl
+
+theorem viewChoose_none (a : Nat) (ty : Ty) (arith : Bool) (s : State) (al : Alloc) (h : s.allocs[a]? = some al)
+    (hv : al.viewOf = none) : (viewChoose a ty arith).run s = .ok none s := by
+  simp [viewChoose, getAlloc, h, hv, get, getThe, MonadStateOf.get, EStateM.get, bind, EStateM.bind, pure, EStateM.pure,
+    EStateM.run]
 
 end Eval
 

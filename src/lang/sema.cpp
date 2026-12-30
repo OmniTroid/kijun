@@ -9547,7 +9547,12 @@ struct Sema {
       // S61: an explicit destructor call and a pseudo-destructor call are the machine's constant mode's
       case TK::DtorCall: case TK::PseudoDtor: return NotConst::ConstexprCall;
       // S67: a call of a replaceable global allocation or deallocation function, not constexpr
-      case TK::AllocCall: return NotConst::Call;
+      // S70: the non-allocating forms are constexpr ([new.syn]) and defined in <new> (Elab.lean's whyNot): the invocation's
+      // rules, the call's value in the machine's constant mode
+      case TK::AllocCall:
+        if ((x.value & 1) && x.argsN == 2 && x.value2 == (static_cast<u64>(AllocParam::Ptr) << 2) && x.fn.v != NONE)
+          return callWhy(x.fn, false);
+        return NotConst::Call;
       // S62: a placement new-expression: [expr.const.core]/2's new-expression bullet, the machine's constant mode's
       case TK::PlacementNew: return NotConst::ConstexprCall;
       // S63: a non-placement new-expression and a delete-expression: the machine's constant mode decides their bullets
@@ -14190,12 +14195,8 @@ struct Sema {
     auto isVp = [&](TypeId t) {
       return types[t].kind == TyKind::Ptr && !types[t].c && types.isBasic(types[t].inner, Basic::Void);
     };
-    // the non-allocating forms ([new.delete.placement]): an invocation of a function named operator new or operator new[]
-    // implicitly creates objects in the storage it returns ([intro.object]/16), a stop
-    if (isNew && sel.n == 2 && types.isBasic(sel.ps[0], Basic::ULong) && isVp(sel.ps[1])) {
-      snprintf(msg, sizeof msg, "an explicit call of the non-allocating form %.*s(std::size_t, void*) ([new.delete.placement]), whose invocation implicitly creates objects in the storage it returns ([intro.object]/16), is not in the reference yet", (int)n.n, n.p);
-      return done(err(msg));
-    }
+    // S70: the non-allocating forms ([new.delete.placement]/2, /5) are TK::AllocCall too, <new>'s constexpr definitions,
+    // performed by the machine (Elab.lean's comment; before S70 a stop)
     // [expr.call]/7: each argument copy-initializes its parameter
     u32 es[4] = {NONE, NONE, NONE, NONE};
     for (u32 i = 0; i < m; i++)
