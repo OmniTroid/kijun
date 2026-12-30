@@ -2696,7 +2696,7 @@ struct Sema {
   }
   R rvalue(R r) {
     if (!r.lvalue && !r.xv) return r;
-    if (isArray(r.ty)) return R{un(TK::Decay, r.e), types.ptr(types[r.ty].c, types[r.ty].inner), false, false, false};
+    if (isArray(r.ty)) return R{typed(un(TK::Decay, r.e), r.ty), types.ptr(types[r.ty].c, types[r.ty].inner), false, false, false};
     R out{typed(un(TK::Load, r.e), r.ty), r.ty, false, false, false};
     out.bit = r.bit;
     return out;
@@ -10909,7 +10909,7 @@ struct Sema {
     for (u32 i = 0; i < path.n; i++) {
       u32 k = path.p[i];
       if (types[ty].kind == TyKind::Array) {
-        u32 ix = bin(TK::Index, un(TK::Decay, x), intLit(Basic::Long, k));
+        u32 ix = bin(TK::Index, typed(un(TK::Decay, x), ty), intLit(Basic::Long, k));
         prog.exprs[ix].basic2 = Basic::Long;
         x = un(TK::Deref, ix);
         ty = types[ty].inner;
@@ -10982,7 +10982,7 @@ struct Sema {
       prog.exprs[str] = sx;
       // S54: the value's evaluation of the string-literal, kept (TK::StrLit's value, k + 1; 0 for none)
       prog.exprs[str].value = v.p.arr.root.ev == NONE ? 0 : u64(v.p.arr.root.ev) + 1;
-      out = bin(TK::Index, un(TK::Decay, str), intLit(Basic::Long, v.p.idx));
+      out = bin(TK::Index, typed(un(TK::Decay, str), types.array(true, types.basic(sx.basic), sx.argsN)), intLit(Basic::Long, v.p.idx));
       prog.exprs[out].basic2 = Basic::Long;
       return true;
     }
@@ -10998,7 +10998,8 @@ struct Sema {
       return true;
     }
     // a subscript's pointer, sequenced as written ([expr.sub]/1), to the element or past the end
-    out = bin(TK::Index, un(v.p.single ? TK::Addr : TK::Decay, glv), intLit(Basic::Long, v.p.idx));
+    out = bin(TK::Index, v.p.single ? un(TK::Addr, glv) : typed(un(TK::Decay, glv), prog.layouts.typeAt(types, rt, v.p.arr.path.p, v.p.arr.path.n)),
+              intLit(Basic::Long, v.p.idx));
     prog.exprs[out].basic2 = Basic::Long;
     return true;
   }
@@ -11534,7 +11535,7 @@ struct Sema {
       prog.units.push(0);
       prog.inits.push(TInit{prog.paths.n, 0, sd});
       prog.paths.push(k);
-      prog.inits.push(TInit{prog.paths.n - 1, 1, un(TK::Decay, str)});
+      prog.inits.push(TInit{prog.paths.n - 1, 1, typed(un(TK::Decay, str), types.array(true, types.basic(Basic::Char), name.n + 1))});
       gs.push(g);
       free(name.p);
     }
@@ -11859,9 +11860,9 @@ struct Sema {
     if (isArray(t)) {
       TypeId et = types[t].inner;
       for (u32 i = 0; i < types[t].bound; i++) {
-        u32 ix = bin(TK::Index, un(TK::Decay, dst), intLit(Basic::Long, i));
+        u32 ix = bin(TK::Index, typed(un(TK::Decay, dst), t), intLit(Basic::Long, i));
         prog.exprs[ix].basic2 = Basic::Long;
-        u32 iy = bin(TK::Index, un(TK::Decay, sx), intLit(Basic::Long, i));
+        u32 iy = bin(TK::Index, typed(un(TK::Decay, sx), t), intLit(Basic::Long, i));
         prog.exprs[iy].basic2 = Basic::Long;
         if (!elemAssign(et, un(TK::Deref, ix), un(TK::Deref, iy), dc, sc, move, out, fuel - 1)) return false;
       }
@@ -11972,7 +11973,7 @@ struct Sema {
     if (isArray(t)) {
       TypeId et = types[t].inner;
       for (u32 i = 0; i < types[t].bound; i++) {
-        u32 ix = bin(TK::Index, un(TK::Decay, x), intLit(Basic::Long, i));
+        u32 ix = bin(TK::Index, typed(un(TK::Decay, x), t), intLit(Basic::Long, i));
         prog.exprs[ix].basic2 = Basic::Long;
         if (!copyElem(et, un(TK::Deref, ix), path.with(i), out, pc)) return false;
         // [except.ctor]/3: each element, once copied, is known to be initialized

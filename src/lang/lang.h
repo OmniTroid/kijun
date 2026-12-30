@@ -929,7 +929,7 @@ struct TExpr {
   u8 op;           // IntOp or CmpOp
   bool flag;       // Var: static storage; Shift: left; PtrAdd: subtract; Cond: lvalue;
                    // Index: the integer operand is written first
-  u64 value;       // IntLit: the value's bits
+  u64 value;       // IntLit: the value's bits; Decay (S73): the TypeId of its operand, an array type
   u64 value2;
   u32 a, b, c;
   lookup::FunId fn;   // Call (of a function that is not a member, or a static member function),

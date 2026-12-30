@@ -138,8 +138,10 @@ inductive TExpr where
   conversion, no node of its own); semantic analysis writes it top-down from those uses (`carry`). Elsewhere the value is
   read as before. `std::byte` is outside the subset. -/
   | ucharValue : TExpr → TExpr
-  /-- Array-to-pointer conversion, [conv.array]. -/
-  | decay : TExpr → TExpr
+  /-- Array-to-pointer conversion, [conv.array], with the type of its operand, an array type (S73: the machine checks /1's
+  "If the result of E (possibly converted) is an object whose type is similar to the type of E" against it, and implicit
+  object creation's choice at the start of storage an allocation function call returned is made for it). -/
+  | decay : Ty → TExpr → TExpr
   /-- Integral conversion or promotion to the given type, [conv.integral], [conv.prom], [conv.bool]. -/
   | intConv : Basic → TExpr → TExpr
   /-- Boolean conversion of a pointer, [conv.bool]. -/
@@ -1060,7 +1062,7 @@ structure Program where
 
 /-- The operands of a typed expression. -/
 def _root_.Cxx.TExpr.kids : TExpr → List TExpr
-  | .load _ a | .ucharValue a | .decay a | .intConv _ a | .ptrToBool a | .floatConv _ _ a | .fneg _ a | .neg _ a
+  | .load _ a | .ucharValue a | .decay _ a | .intConv _ a | .ptrToBool a | .floatConv _ _ a | .fneg _ a | .neg _ a
   | .bitNot _ a | .logNot a | .deref a | .refGlv a | .addr a | .enumConv _ _ a | .temp _ a | .constObj a | .extend _ _ _ a
   | .member _ _ a | .fromVoid _ a | .inThis _ a | .activate _ a | .base _ _ a | .upcast _ _ a | .downcast _ _ a | .downcastRef _ _ a | .asBase a
   | .target a | .memPtrConv _ _ a | .memPtrCast _ _ a | .dynCast _ _ a | .dynCastRef _ _ a | .throwE _ a
@@ -2233,7 +2235,7 @@ For a class type the conversion copy-initializes the result ([conv.lval]/3). -/
 def rvalue (r : R) : R :=
   match r.cat, r.ty with
   | .prvalue, _ => r
-  | _, .array c t _ => { e := .decay r.e, ty := .ptr c t, cat := .prvalue }
+  | _, .array c t _ => { e := .decay r.ty r.e, ty := .ptr c t, cat := .prvalue }
   | _, t => { e := .load t r.e, ty := t, cat := .prvalue, bit := r.bit }
 
 def toInt (to from' : Basic) (e : TExpr) : TExpr := if to == from' then e else .intConv to e
@@ -3816,7 +3818,7 @@ def extendRoots (g : Bool) (env : Env) (sub : ExtendSub) : TExpr → Extended
     .found env (if mark then .constObj (.extend tmp g ty v) else .extend tmp g ty v) ((tmp, ty, v, true) :: ts)
   | .member c k e => (extendRoots g env sub e).map (.member c k)
   | .base c k e => (extendRoots g env sub e).map (.base c k)
-  | .deref (.index et f (.decay e) i) => (extendRoots g env sub e).map fun x => .deref (.index et f (.decay x) i)
+  | .deref (.index et f (.decay aty e) i) => (extendRoots g env sub e).map fun x => .deref (.index et f (.decay aty x) i)
   | .memAccess y e m => (extendRoots g env sub e).map fun x => .memAccess y x m
   | .comma a b => (extendRoots g env sub b).map (.comma a)
   | .cond true c a b =>
@@ -4147,7 +4149,7 @@ def unionChain (env : Env) : Nat → TExpr → Nat → List Nat
       | some ci => if ci.isUnion && ((ci.members[k]?.map fun m => env.unionCreatable m.ty).getD false) then [d] else []
       | none => []
     here ++ unionChain env fuel a (d + 1)
-  | fuel + 1, .deref (.index _ _ (.decay a) _), d => unionChain env fuel a (d + 1)
+  | fuel + 1, .deref (.index _ _ (.decay _ a) _), d => unionChain env fuel a (d + 1)
   | _, _, _ => []
 
 /-- The left operand of a built-in or trivial assignment, with the union members it may create. -/
@@ -5122,7 +5124,7 @@ def constPtr (t : Target) (L : Layouts) (consts : Consts) : TExpr → Option CPt
   | .nullPtr => some .null
   | .zero (.ptr ..) => some .null
   | .addr x => do consts.ptrTo L (← constPath t L consts x)
-  | .decay x => do consts.decayOf L (← constPath t L consts x)
+  | .decay _ x => do consts.decayOf L (← constPath t L consts x)
   | .load (.ptr ..) lv => do
     match ← constRead t L consts (← constPath t L consts lv) with
     | .ptr p => some p
@@ -5301,7 +5303,7 @@ def reachedExtends (t : Target) (L : Layouts) (consts : Consts) : Nat → TExpr 
     -- and those its value reaches: its reference members' (S44, [class.temporary]/6's second note)
     | .extend tmp _ ty v => (tmp, ty, v) :: reachedExtends t L consts fuel v
     | .build _ inits => inits.flatMap fun (_, x) => reachedExtends t L consts fuel x
-    | .addr x | .member _ _ x | .base _ _ x | .deref (.index _ _ (.decay x) _) | .memAccess _ x _ | .comma _ x
+    | .addr x | .member _ _ x | .base _ _ x | .deref (.index _ _ (.decay _ x) _) | .memAccess _ x _ | .comma _ x
     | .refGlv (.dynCastRef _ _ (.addr x)) | .refGlv (.downcastRef _ _ (.addr x)) => reachedExtends t L consts fuel x
     | .cond true c a b =>
       match constEval t L consts c with
@@ -5325,7 +5327,7 @@ def constPathVar (t : Target) (L : Layouts) (consts : Consts) : TExpr → Option
   | .comma a b => do
     let _ ← constEval t L consts a
     constPathVar t L consts b
-  | .deref (.index _ _ (.decay a) i) => do
+  | .deref (.index _ _ (.decay _ a) i) => do
     let (id, path) ← constPathVar t L consts a
     let iv ← constEval t L consts i
     if iv < 0 then none else some (id, iv.toNat :: path)
@@ -5368,7 +5370,7 @@ def constInit (t : Target) (L : Layouts) (consts : Consts) : Nat → TExpr → B
         -- a `type_info` object has static storage duration ([expr.typeid]/1)
         | .typeInfo _ => true
         | .member _ _ a => constAddr fuel a
-        | .deref (.index _ _ (.decay a) i) => constAddr fuel a && (constEval t L consts i).isSome
+        | .deref (.index _ _ (.decay _ a) i) => constAddr fuel a && (constEval t L consts i).isSome
         | _ => false
     -- the root of such a glvalue, if constant evaluation knows its object's type it decides
     let rec rootOf : Nat → TExpr → Option CRoot
@@ -5378,7 +5380,7 @@ def constInit (t : Target) (L : Layouts) (consts : Consts) : Nat → TExpr → B
         | .extend tmp g _ _ => some (.obj (.temp tmp) g)
         | .strLit b us k => some (.str b us k)
         | .typeInfo ty => some (.typeInfo ty)
-        | .member _ _ a | .deref (.index _ _ (.decay a) _) => rootOf fuel a
+        | .member _ _ a | .deref (.index _ _ (.decay _ a) _) => rootOf fuel a
         | _ => none
     -- a constant pointer value that is constexpr-representable at namespace scope ([expr.const.init]/2, /3): null,
     -- or to or past an object with static storage duration
@@ -5397,7 +5399,7 @@ def constInit (t : Target) (L : Layouts) (consts : Consts) : Nat → TExpr → B
     | .fullStart | .fullEnd => true
     -- S57: the step of a folded initialization that leaves a union without an active member (`Env.foldLits`)
     | .endActive | .uninit _ => true
-    | .addr x | .decay x => match constPtr t L consts e with
+    | .addr x | .decay _ x => match constPtr t L consts e with
       | some p => staticPtr p
       | none => constAddr fuel x && (rootOf fuel x).all fun r => (consts.rootTy r).isNone
     | .build _ inits => inits.all (constInit t L consts fuel ·.2)
@@ -5633,7 +5635,7 @@ def whyNot (t : Target) (L : Layouts) (consts : Consts) (notUsable : VarId → B
         else if (tempVals t L consts v).any (·.any fun (_, x) => x.scalar?.isNone) then .tempPtr
         else .unknown
       | r => r
-    | .addr x | .decay x | .temp _ x | .constObj x | .inThis _ x => whyNotL t L consts notUsable callWhy fuel x
+    | .addr x | .decay _ x | .temp _ x | .constObj x | .inThis _ x => whyNotL t L consts notUsable callWhy fuel x
     | .build _ inits =>
       match inits.find? fun (_, x) => !(constInit t L consts 1000 x) with
       | some (_, x) => whyNot t L consts notUsable callWhy fuel x
@@ -5647,9 +5649,9 @@ def whyNotL (t : Target) (L : Layouts) (consts : Consts) (notUsable : VarId → 
   | 0, _ => .unknown
   | fuel + 1, e =>
     match e with
-    | .deref (.index _ _ (.decay a) i) =>
+    | .deref (.index _ _ (.decay aty a) i) =>
       if (constEval t L consts i).isNone then whyNot t L consts notUsable callWhy fuel i
-      else if (constPtr t L consts (.decay a)).isNone then whyNotL t L consts notUsable callWhy fuel a
+      else if (constPtr t L consts (.decay aty a)).isNone then whyNotL t L consts notUsable callWhy fuel a
       else .undefined
     | .deref p | .refGlv p =>
       if (constPtr t L consts p).isNone then whyNot t L consts notUsable callWhy fuel p else .undefined
@@ -8584,7 +8586,7 @@ def constInitCx (t : Target) (L : Layouts) (consts : Consts) (auto : Bool) : Nat
       | fuel + 1, x => match x with
         | .var .. | .strLit .. | .typeInfo _ | .extend .. => true
         | .member _ _ a => autoAddr fuel a
-        | .deref (.index _ _ (.decay a) i) => autoAddr fuel a && (constEval t L consts i).isSome
+        | .deref (.index _ _ (.decay _ a) i) => autoAddr fuel a && (constEval t L consts i).isSome
         | _ => false
     constInit t L consts (fuel + 1) e ||
     -- for automatic storage duration, every pointer value constant evaluation finds that does not point into a temporary
@@ -8595,7 +8597,7 @@ def constInitCx (t : Target) (L : Layouts) (consts : Consts) (auto : Bool) : Nat
     (auto && (constPtr t L consts e).any fun p => match p with
       | .elem a .. => !a.root.isTemp
       | .null => true) || match e with
-      | .addr x | .decay x => auto && autoAddr fuel x
+      | .addr x | .decay _ x => auto && autoAddr fuel x
       | .build _ inits => inits.all (constInitCx t L consts auto fuel ·.2)
       | .inThis _ x => constInitCx t L consts auto fuel x
       -- a copy of a constant object, or of a temporary created within the evaluation (S48)
@@ -8614,14 +8616,14 @@ def autoRoot : Nat → TExpr → Bool
   | 0, _ => false
   | fuel + 1, x => match x with
     | .var _ g | .extend _ g _ _ => !g
-    | .member _ _ a | .base _ _ a | .deref (.index _ _ (.decay a) _) => autoRoot fuel a
+    | .member _ _ a | .base _ _ a | .deref (.index _ _ (.decay _ a) _) => autoRoot fuel a
     | _ => false
 
 /-- Whether an expression of an initialization takes the address of an object with automatic storage duration. -/
 def autoAddrOf : Nat → TExpr → Bool
   | 0, _ => false
   | fuel + 1, e => (match e with
-    | .addr x | .decay x => autoRoot 1000 x
+    | .addr x | .decay _ x => autoRoot 1000 x
     | _ => false) || e.kids.any (autoAddrOf fuel)
 
 /-- [dcl.constexpr]/6, [expr.const.init]/4: the verdict on the initialization `inits` of a constexpr variable,
@@ -8926,7 +8928,7 @@ subscripts, base class subobjects and members by their indices, as `Env.toBase` 
 ([expr.sub]/1, [expr.ref]/8). -/
 def glvAt (L : Layouts) : Ty → List Nat → TExpr → Option TExpr
   | _, [], x => some x
-  | .array _ et _, k :: rest, x => glvAt L et rest (.deref (.index et false (.decay x) (.intLit .long (Int.ofNat k))))
+  | .array c et n, k :: rest, x => glvAt L et rest (.deref (.index et false (.decay (.array c et n) x) (.intLit .long (Int.ofNat k))))
   | .classT c, k :: rest, x => do
     let cl ← L.cls? c
     match cl.members[k]? with
@@ -8956,7 +8958,7 @@ def Env.litOfVal (env : Env) (t : Ty) (v : CVal) : Option TExpr :=
   -- the address of a `type_info` object, as a polymorphic `typeid`'s constant evaluation gives it (S50)
   | .ptr (.elem { root := .typeInfo ty, path := [] } 0 1 true) => some (.addr (.typeInfo ty))
   | .ptr (.elem { root := .str b us k, path := [] } i n false) =>
-    if n == us.length then some (.index (.basic b) false (.decay (.strLit b us k)) (.intLit .long (Int.ofNat i))) else none
+    if n == us.length then some (.index (.basic b) false (.decay (.array true (.basic b) us.length) (.strLit b us k)) (.intLit .long (Int.ofNat i))) else none
   | .ptr (.elem a i _ single) => do
     let rt ← env.consts.rootTy a.root
     let (o, g) ← (match a.root with | .obj o g => some (o, g) | _ => none)
@@ -8964,7 +8966,7 @@ def Env.litOfVal (env : Env) (t : Ty) (v : CVal) : Option TExpr :=
     -- a subscript's pointer, sequenced as written ([expr.sub]/1), to the element or past the end
     if single then
       if i == 0 then some (.addr glv) else some (.index (env.layouts.typeAt rt a.path) false (.addr glv) (.intLit .long 1))
-    else some (.index (env.layouts.typeAt rt (a.path ++ [0])) false (.decay glv) (.intLit .long (Int.ofNat i)))
+    else some (.index (env.layouts.typeAt rt (a.path ++ [0])) false (.decay (env.layouts.typeAt rt a.path) glv) (.intLit .long (Int.ofNat i)))
 
 /-- S56 (MODEL.md 9.2's S56 [D]): the steps of the folded form of an object of class `c` whose construction the constant mode
 ran to completion that record the dynamic type of each most derived object of a dynamic class within it
@@ -9067,7 +9069,7 @@ def Env.foldExtends (env : Env) : Nat → TExpr → Except NotConstant TExpr
     | .addr x => do pure (.addr (← env.foldExtends fuel x))
     | .member c k x => do pure (.member c k (← env.foldExtends fuel x))
     | .base c k x => do pure (.base c k (← env.foldExtends fuel x))
-    | .deref (.index et f (.decay x) i) => do pure (.deref (.index et f (.decay (← env.foldExtends fuel x)) i))
+    | .deref (.index et f (.decay aty x) i) => do pure (.deref (.index et f (.decay aty (← env.foldExtends fuel x)) i))
     | .memAccess y x m => do pure (.memAccess y (← env.foldExtends fuel x) m)
     | .comma a b => do pure (.comma a (← env.foldExtends fuel b))
     | .refGlv (.dynCastRef d c (.addr x)) => do pure (.refGlv (.dynCastRef d c (.addr (← env.foldExtends fuel x))))
@@ -10507,7 +10509,7 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
         | .classT m => do pure [(path, ← copyFrom cenv m { e := x, ty := t, cat := .lvalue, const := pc } true)]
         | .array _ et n => (List.range n).flatMapM fun i => do
             -- [except.ctor]/3: each element, once copied, is known to be initialized
-            pure ((← copyElem cenv fuel et (.deref (.index et false (.decay x) (.intLit .long (Int.ofNat i)))) (path ++ [i])) ++
+            pure ((← copyElem cenv fuel et (.deref (.index et false (.decay t x) (.intLit .long (Int.ofNat i)))) (path ++ [i])) ++
               env.doneAt (path ++ [i]) et)
         -- S72: an unsigned char member is initialized by the value ([basic.indet]/2)
         | t => pure [(path, carryIf env.target t (.load t x))]
@@ -10561,7 +10563,7 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
             | .ok (_, r) => pure [r.e]
             | .error e => err env e
         | .array _ et n => (List.range n).flatMapM fun i =>
-            let atI (x : TExpr) := TExpr.deref (.index et false (.decay x) (.intLit .long (Int.ofNat i)))
+            let atI (x : TExpr) := TExpr.deref (.index et false (.decay t x) (.intLit .long (Int.ofNat i)))
             elemAssign aenv fuel et (atI dst) (atI sx) dc sc
         -- S72: assigned the value ([basic.indet]/2)
         | t => pure [.assign t dst (carryIf env.target t (.load t sx))]
@@ -11872,7 +11874,7 @@ def _root_.Cxx.TExpr.odrUses (usable : VarId → Bool) : Nat → Nat → TExpr �
     | .load _ x => go 1 x
     | .ucharValue a => go mode a
     | .member _ _ a => go mode a
-    | .deref (.index _ _ (.decay a) i) => go mode a ++ go 0 i
+    | .deref (.index _ _ (.decay _ a) i) => go mode a ++ go 0 i
     | .cond true c a b => go 0 c ++ go mode a ++ go mode b
     | .comma a b => go 2 a ++ go mode b
     | e => e.kids.flatMap (go 0)
@@ -11953,7 +11955,7 @@ def _root_.Cxx.TExpr.numberExt (own : Bool) : Nat → Nat → TExpr → Nat × T
       else one (.extend tmp g t) a
     | .load t a => one (.load t) a
     | .ucharValue a => one .ucharValue a
-    | .decay a => one .decay a
+    | .decay ty a => one (.decay ty) a
     | .dtorCall c f a v => one (fun a => .dtorCall c f a v) a
     | .pseudoDtor t g a => one (.pseudoDtor t g) a
     | .intConv b a => one (.intConv b) a
@@ -12428,7 +12430,7 @@ def finish (env : Env) (prog : Program) : Except Err Program := do
             | some k => pure (typeInfos.zipIdx.map fun ((_, n), i) =>
                 ({ id := .typeInfo i, ty := .classT ti, line := 0, constant := true,
                    inits := [([], .setDynamic ti .constructed ci.owners),
-                             ([k], .decay (.strLit .char (n.toUTF8.toList.map (·.toNat) ++ [0]) none))] } : TGlobal))
+                             ([k], .decay (.array true (.basic .char) (n.toUTF8.toList.length + 1)) (.strLit .char (n.toUTF8.toList.map (·.toNat) ++ [0]) none))] } : TGlobal))
         let globals := tiGlobals ++ globals
         -- [class.cdtor]/1: the classes of objects with a non-trivial constructor
         let nontrivialCtors := env.nontrivialCtors

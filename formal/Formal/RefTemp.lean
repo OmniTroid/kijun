@@ -35,14 +35,14 @@ def oldRootTemp : TExpr → Option (Ty × TExpr × (TExpr → TExpr))
   | .temp ty v | .constObj (.temp ty v) => some (ty, v, id)
   | .member c k e => (oldRootTemp e).map fun (ty, v, w) => (ty, v, fun x => .member c k (w x))
   | .base c k e => (oldRootTemp e).map fun (ty, v, w) => (ty, v, fun x => .base c k (w x))
-  | .deref (.index et false (.decay e) i) =>
-    (oldRootTemp e).map fun (ty, v, w) => (ty, v, fun x => .deref (.index et false (.decay (w x)) i))
+  | .deref (.index et false (.decay aty e) i) =>
+    (oldRootTemp e).map fun (ty, v, w) => (ty, v, fun x => .deref (.index et false (.decay aty (w x)) i))
   | _ => none
 
 /-- The `rootTempConst` of S42. -/
 def oldRootTempConst : TExpr → Bool
   | .constObj (.temp ..) => true
-  | .member _ _ e | .base _ _ e | .deref (.index _ false (.decay e) _) => oldRootTempConst e
+  | .member _ _ e | .base _ _ e | .deref (.index _ false (.decay _ e) _) => oldRootTempConst e
   | _ => false
 
 theorem extendRoots_old (g : Bool) (env : Env) (e : TExpr) (ty : Ty) (v : TExpr) (w : TExpr → TExpr)
@@ -62,7 +62,7 @@ theorem extendRoots_old (g : Bool) (env : Env) (e : TExpr) (ty : Ty) (v : TExpr)
     obtain ⟨⟨t, v', w'⟩, h1, h2⟩ := h
     simp at h2; obtain ⟨rfl, rfl, rfl⟩ := h2
     simp [extendRoots, ih w' h1, Extended.map, oldRootTempConst]
-  | case5 et x i ih =>
+  | case5 et aty x i ih =>
     simp only [Option.map_eq_some_iff] at h
     obtain ⟨⟨t, v', w'⟩, h1, h2⟩ := h
     simp at h2; obtain ⟨rfl, rfl, rfl⟩ := h2

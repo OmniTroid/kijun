@@ -41,7 +41,7 @@ def hasRoot : TExpr → Bool
   | .temp .. => true
   | .constObj (.temp ..) => true
   | .member _ _ e | .base _ _ e => hasRoot e
-  | .deref (.index _ _ (.decay e) _) => hasRoot e
+  | .deref (.index _ _ (.decay _ e) _) => hasRoot e
   | .memAccess _ e _ => hasRoot e
   | .comma _ b => hasRoot b
   | .cond true _ a b => hasRoot a || hasRoot b
@@ -53,7 +53,7 @@ theorem extendRoots_isFound (g : Bool) (env : Env) (sub : ExtendSub) (e : TExpr)
   fun_induction extendRoots g env sub e with
   | case13 =>
     unfold hasRoot; split <;> try simp_all [Extended.isFound]
-    all_goals (rename_i et f e i h; cases f <;> simp_all)
+    all_goals (rename_i et f aty e i h; cases f <;> first | exact absurd rfl ((h _).1 _ _ _ rfl rfl rfl rfl) | exact absurd rfl ((h _).2 _ _ _ rfl rfl rfl rfl))
   | case1 | case2 => simp [Extended.isFound, hasRoot]
   | case8 =>
     rename_i ha iha ihb
@@ -294,7 +294,7 @@ def unmark : TExpr → TExpr
   | .extend tmp g ty v => .extend tmp g ty (unmark v)
   | .member c k e => .member c k (unmark e)
   | .base c k e => .base c k (unmark e)
-  | .deref (.index et f (.decay e) i) => .deref (.index et f (.decay (unmark e)) i)
+  | .deref (.index et f (.decay aty e) i) => .deref (.index et f (.decay aty (unmark e)) i)
   | .memAccess y e m => .memAccess y (unmark e) m
   | .comma a b => .comma a (unmark b)
   | .cond c x a b => .cond c x (unmark a) (unmark b)
@@ -419,7 +419,7 @@ theorem extendRoots_mark (g : Bool) (sub : ExtendSub) (hs : SubRel sub) (e0 : En
     intro e1 h
     have hr : hasRoot e' = false := by
       unfold hasRoot; split <;> try simp_all
-      all_goals (rename_i et f e i h; cases f <;> simp_all)
+      all_goals (rename_i et f aty e i h; cases f <;> first | exact absurd rfl ((h _).1 _ _ _ rfl rfl rfl rfl) | exact absurd rfl ((h _).2 _ _ _ rfl rfl rfl rfl))
     have hf := extendRoots_isFound g e1 sub e'
     rw [hr] at hf
     revert hf

@@ -156,7 +156,7 @@ def constPtr (t : Target) (L : Layouts) (consts : Consts) : TExpr → Option CPt
   | .nullPtr => some .null
   | .zero (.ptr ..) => some .null
   | .addr x => do consts.ptrTo L (← constPath t L consts x)
-  | .decay x => do consts.decayOf L (← constPath t L consts x)
+  | .decay _ x => do consts.decayOf L (← constPath t L consts x)
   | .load (.ptr ..) lv => do
     match ← constRead t L consts (← constPath t L consts lv) with
     | .ptr p => some p
@@ -250,7 +250,7 @@ def constInit (t : Target) (L : Layouts) (consts : Consts) : Nat → TExpr → B
         -- a `type_info` object has static storage duration ([expr.typeid]/1)
         | .typeInfo _ => true
         | .member _ _ a => constAddr fuel a
-        | .deref (.index _ _ (.decay a) i) => constAddr fuel a && (constEval t L consts i).isSome
+        | .deref (.index _ _ (.decay _ a) i) => constAddr fuel a && (constEval t L consts i).isSome
         | _ => false
     -- the root of such a glvalue, if constant evaluation knows its object's type it decides
     let rec rootOf : Nat → TExpr → Option CRoot
@@ -260,7 +260,7 @@ def constInit (t : Target) (L : Layouts) (consts : Consts) : Nat → TExpr → B
         | .extend tmp g _ _ => some (.obj (.temp tmp) g)
         | .strLit b us k => some (.str b us k)
         | .typeInfo ty => some (.typeInfo ty)
-        | .member _ _ a | .deref (.index _ _ (.decay a) _) => rootOf fuel a
+        | .member _ _ a | .deref (.index _ _ (.decay _ a) _) => rootOf fuel a
         | _ => none
     -- a constant pointer value that is constexpr-representable at namespace scope ([expr.const.init]/2, /3): null,
     -- or to or past an object with static storage duration
@@ -277,7 +277,7 @@ def constInit (t : Target) (L : Layouts) (consts : Consts) : Nat → TExpr → B
     | .setState .. | .done .. => true
     -- the marks of full-expressions of its own ([intro.execution]/5)
     | .fullStart | .fullEnd => true
-    | .addr x | .decay x => match constPtr t L consts e with
+    | .addr x | .decay _ x => match constPtr t L consts e with
       | some p => staticPtr p
       | none => constAddr fuel x && (rootOf fuel x).all fun r => (consts.rootTy r).isNone
     | .build _ inits => inits.all (constInit t L consts fuel ·.2)
@@ -431,9 +431,9 @@ theorem ptrTo_elem {consts : Consts} {L : Layouts} {loc : CLoc} {p : CPtr}
 
 /-- The address (or array-to-pointer conversion) of a glvalue `constAddr` accepts is, if the new `constPtr` finds
 it, a pointer into an object with static storage duration. -/
-theorem addr_static {t : Target} {L : Layouts} {consts : Consts} {n : Nat} {x : TExpr} {p : CPtr}
+theorem addr_static {t : Target} {L : Layouts} {consts : Consts} {n : Nat} {x : TExpr} {p : CPtr} {aty : Ty}
     (hc : constInit.constAddr t L consts n x = true)
-    (hp : constPtr t L consts (.addr x) = some p ∨ constPtr t L consts (.decay x) = some p) :
+    (hp : constPtr t L consts (.addr x) = some p ∨ constPtr t L consts (.decay aty x) = some p) :
     ∃ l i m s, p = .elem l i m s ∧ l.root.static = true := by
   rcases hp with hp | hp <;> simp only [constPtr, Option.bind_eq_bind, Option.bind_eq_some_iff] at hp <;>
     obtain ⟨loc, hl, hq⟩ := hp
@@ -442,8 +442,8 @@ theorem addr_static {t : Target} {L : Layouts} {consts : Consts} {n : Nat} {x : 
   · obtain ⟨m, rfl⟩ := decayOf_elem hq
     exact ⟨loc, 0, m, false, rfl, constAddr_static t L consts n x loc hc hl⟩
 
-theorem addr_mono {t : Target} {L : Layouts} {consts : Consts} {n : Nat} {x e : TExpr} (hL : ∀ c k, (L.cls? c).any (fun x => x.isVirtualSlot k) = false)
-    (he : e = .addr x ∨ e = .decay x)
+theorem addr_mono {t : Target} {L : Layouts} {consts : Consts} {n : Nat} {x e : TExpr} {aty : Ty} (hL : ∀ c k, (L.cls? c).any (fun x => x.isVirtualSlot k) = false)
+    (he : e = .addr x ∨ e = .decay aty x)
     (h : (match S45.constPtr t L consts e with
       | some p => (match p with | .null => true | .elem a .. => a.root.static)
       | none => S45.constInit.constAddr t L consts n x && (S45.constInit.rootOf n x).all fun r => (consts.rootTy r).isNone) = true) :
@@ -482,7 +482,7 @@ theorem constInit_mono (t : Target) (L : Layouts) (consts : Consts) (hL : ∀ c 
     all_goals (try (simp; done))
     all_goals (try (injections; subst_vars))
     -- `.addr x`, `.decay x`
-    all_goals (try (exact addr_mono hL (Or.inl rfl) h; done))
+    all_goals (try (exact addr_mono (aty := .basic .int) hL (Or.inl rfl) h; done))
     all_goals (try (exact addr_mono hL (Or.inr rfl) h; done))
     -- `.build`
     all_goals (try (simp only [List.all_eq_true] at h ⊢; intro y hy; exact ih _ (h y hy); done))

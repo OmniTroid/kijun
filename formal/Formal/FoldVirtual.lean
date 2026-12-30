@@ -12,7 +12,7 @@ namespace Old
 /-- S46's `glvAt`, through members and non-virtual bases only. -/
 def glvAt (L : Layouts) : Ty → List Nat → TExpr → Option TExpr
   | _, [], x => some x
-  | .array _ et _, k :: rest, x => glvAt L et rest (.deref (.index et false (.decay x) (.intLit .long (Int.ofNat k))))
+  | .array c et n, k :: rest, x => glvAt L et rest (.deref (.index et false (.decay (.array c et n) x) (.intLit .long (Int.ofNat k))))
   | .classT c, k :: rest, x => do
     let cl ← L.cls? c
     let mt ← cl.members[k]?

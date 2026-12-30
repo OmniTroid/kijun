@@ -4487,7 +4487,7 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
       | .call .. | .mcall .. => invoke fuel c e none
       | .caughtValue ty => evalCaught fuel c ty true
       | e => evalR fuel c e
-    | .decay l => do
+    | .decay _ l => do
       let loc ← evalL fuel c l
       let a ← getAlloc loc.alloc
       -- S68: a glvalue of array type designating the start of storage an allocation function call returned whose objects
