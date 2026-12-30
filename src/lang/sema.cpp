@@ -3757,8 +3757,8 @@ struct Sema {
   }
   // Whether an object of the type can be created by an assignment to a union member
   // ([class.union.general]/5): not of class or array type, of a class type with a trivial default
-  // constructor that is not deleted, or an array of such (Env.implicitLifetime in Elab.lean).
-  bool implicitLifetime(TypeId ty) const {
+  // constructor that is not deleted, or an array of such (Env.unionCreatable in Elab.lean).
+  bool unionCreatable(TypeId ty) const {
     while (isArray(ty)) ty = types[ty].inner;
     if (!isClass(ty)) return true;
     const ClassInfo* c = clsOf(ty);
@@ -3771,7 +3771,7 @@ struct Sema {
     const TExpr& x = prog.exprs[e];
     if (x.kind == TK::Member) {
       const ClassInfo* ci = classById(x.cls);
-      if (ci && ci->isUnion && x.value2 < ci->n && implicitLifetime(mem(*ci, static_cast<u32>(x.value2)).ty)) out.push(d);
+      if (ci && ci->isUnion && x.value2 < ci->n && unionCreatable(mem(*ci, static_cast<u32>(x.value2)).ty)) out.push(d);
       unionChain(x.a, d + 1, out, fuel - 1);
     } else if (x.kind == TK::Deref && prog.exprs[x.a].kind == TK::Index && prog.exprs[prog.exprs[x.a].a].kind == TK::Decay) {
       unionChain(prog.exprs[prog.exprs[x.a].a].a, d + 1, out, fuel - 1);
@@ -4374,6 +4374,9 @@ struct Sema {
       u32 e = bin(TK::PtrAdd, p.e, toInt(pi, ib, i.e));
       prog.exprs[e].flag = sub;
       prog.exprs[e].basic2 = pi;
+      // S68: the element type, for implicit object creation's choice in the machine (`TExpr.ptrAdd`'s type in Elab.lean):
+      // the top bit marks it
+      prog.exprs[e].value = (1ull << 63) | types[p.ty].inner;
       out = R{e, p.ty, false, false, false};
       return true;
     };
@@ -9088,6 +9091,20 @@ struct Sema {
     if (d.inheritsN > 0)
       for (u32 i = 0; i < classes.n; i++)
         if (classes[i].id == d.id && !inheritCtors(d, i, false)) return false;
+    // S68: whether it is an implicit-lifetime class ([class.prop]/8: an aggregate whose destructor is not user-provided, or
+    // a class with a trivial eligible constructor and a trivial, non-deleted destructor), its constructors inherited or not,
+    // for the machine's implicit object creation (ClassInfo.implicitLifetime in Elab.lean, ClassLayout.implicitLifetime)
+    {
+      const ClassInfo& ic = *classById(d.id);
+      bool copyOk = false;
+      for (u32 k = 0; k < ic.cN; k++) {
+        const CtorInfo& x = ctorAt(ic, k);
+        if (x.copy && !x.deleted && !x.inh) copyOk = true;
+      }
+      bool il = (ic.aggregate && !ic.userDtor) || ((ic.trivialDefault || (ic.trivialCopy && copyOk)) && ic.trivialDtor && !ic.dtorDeleted);
+      for (u32 i = 0; i < L.classes.n; i++)
+        if (L.classes[i].id == d.id) L.classes[i].implicitLifetime = il;
+    }
     // a copy constructor that is not trivial and not deleted, implicitly declared or defaulted,
     // copies member by member ([class.copy.ctor]/15): each such function has a definition of its own
     const ClassInfo c = *classById(d.id);

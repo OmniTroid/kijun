@@ -2231,6 +2231,19 @@ def Env.memPtrDepth (env : Env) (c : ClassId) : Nat :=
 /-- An enumeration, if it is complete here ([dcl.enum]/6), with what analysis recorded of it. -/
 def Env.enum? (env : Env) (id : EnumId) : Option EnumInfo :=
   if env.enumComplete id then env.enums.find? (·.id == id) else none
+/-- S68: [class.prop]/8: "A class `S` is an implicit-lifetime class if it is an aggregate whose destructor is not
+user-provided or it has at least one trivial eligible constructor and a trivial, non-deleted destructor." User-provided is
+[dcl.fct.def.default]/5's (`userDtor`: not defaulted or deleted on its first declaration, so an aggregate whose destructor is
+deleted is one, as Clang 21's and GCC 16's `__builtin_is_implicit_lifetime` say, against [ub:intro.object.implicit.pointer]'s
+example; docs/UNCLEAR.md). The trivial eligible constructors ([special]/6: not deleted) of the subset: its default
+constructor (`trivialDefault`, [class.default.ctor]/3) or its copy constructor ([class.copy.ctor]/11, `trivialCopy`, not
+deleted, not inherited); a trivial move constructor eligible where the copy constructor is not needs an rvalue reference,
+outside the subset. -/
+def ClassInfo.implicitLifetime (ci : ClassInfo) : Bool :=
+  (ci.aggregate && !ci.userDtor) ||
+  ((ci.trivialDefault || (ci.trivialCopy && ci.ctors.any fun c => c.copy && !c.deleted && c.inh.isNone)) &&
+    ci.trivialDtor && !ci.dtorDeleted)
+
 /-- The result of the search for `operator=` in the scope of the complete class `ci` ([over.match.oper]/3,
 [class.member.lookup]/3, /4): its own assignment operators, those implicitly declared included, a copy
 assignment operator at least ([class.copy.assign]/2), so the declaration set of its scope is never empty and
@@ -4071,8 +4084,8 @@ def convertDirect (env : Env) (to : Ty) (r : R) : Except Err TExpr :=
 /-- Whether an object of the type can be created by an assignment to a union member
 ([class.union.general]/5): not of class or array type, of a class type with a trivial default
 constructor that is not deleted, or an array of such. -/
-def Env.implicitLifetime (env : Env) : Ty → Bool
-  | .array _ e _ => env.implicitLifetime e
+def Env.unionCreatable (env : Env) : Ty → Bool
+  | .array _ e _ => env.unionCreatable e
   | .classT id => ((env.cls? id).map (·.trivialDefault)).getD false
   | _ => true
 
@@ -4084,7 +4097,7 @@ def unionChain (env : Env) : Nat → TExpr → Nat → List Nat
   | 0, _, _ => []
   | fuel + 1, .member cls k a, d =>
     let here := match env.cls? cls with
-      | some ci => if ci.isUnion && ((ci.members[k]?.map fun m => env.implicitLifetime m.ty).getD false) then [d] else []
+      | some ci => if ci.isUnion && ((ci.members[k]?.map fun m => env.unionCreatable m.ty).getD false) then [d] else []
       | none => []
     here ++ unionChain env fuel a (d + 1)
   | fuel + 1, .deref (.index _ _ (.decay a) _), d => unionChain env fuel a (d + 1)
@@ -10412,6 +10425,10 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
     return ← err env "internal: a member function's record differs from what the complete class says of it"
   -- [namespace.udecl]/2, /13: the constructors it inherits
   let env ← inheritCtors env d info ctors
+  -- S68: whether it is an implicit-lifetime class ([class.prop]/8), its constructors inherited or not, for the machine's
+  -- implicit object creation (`ClassLayout.implicitLifetime`)
+  let env := { env with classes := env.classes.map fun ci =>
+    if ci.id == info.id then { ci with layout := { ci.layout with implicitLifetime := ci.implicitLifetime } } else ci }
   -- a copy constructor that is not trivial and not deleted, implicitly declared or defaulted,
   -- copies member by member ([class.copy.ctor]/15): each such function has a definition of its own
   let copyDef (env : Env) (c : CtorInfo) : Except Err Env := do

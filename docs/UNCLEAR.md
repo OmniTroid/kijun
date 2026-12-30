@@ -510,17 +510,20 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
   member, an aggregate whose first member is an `S`, or nothing) and its use is undefined unless such an object exists; (c) the
   conversion after the placement new-expression ([expr.static.cast]/12) finds the new `S` only if `p` points to an object `S` is
   pointer-interconvertible with, which again is the implicitly created one's choice.
-- **kijun**: a stop for a conversion before any object is created in the storage (the choice is not made; MODEL.md 9.4's S67
-  [I]: `noObjStop`, `fromVoid` in `formal/Cxx/Eval/Machine.lean`), and (a) for one after: the pointer designates the object the
-  placement new-expression created there (MODEL.md 9.1's S67 [I]; the machine's pointer value for the storage's start and the
-  new object's are one, as S62's transparent replacement has it), a conversion to another type stopping. No undefined behaviour
-  is reported that some choice of implicitly created objects would make defined: probes 1 and 2 stop, probe 3 exits 4.
+- **kijun**: since S68, (a) for probe 1 and, for probe 2, the choice of an implicitly created implicit-lifetime aggregate
+  `W { S s; }` (its destructor is not user-provided, [class.prop]/8) whose member `s` the pointer converted before points to and
+  which the new `S` becomes, its storage exactly overlaying `s`'s and of its type ([intro.object]/2: a corresponding direct
+  subobject, transparently replacing `s`, [basic.life]/9, /10): the use is defined under some choice, so kijun runs it (MODEL.md
+  9.1's S68 [D]: a pointer converted from `void*` before any object exists designates the storage's start, resolved by its type
+  where it is used, `resolveAt` in `formal/Cxx/Eval/Machine.lean`); the conversion after (c) as S67 (`fromVoid`). All three
+  probes exit 4. S67 stopped on probes 1 and 2.
 - **Clang** (21.1.8, `-std=c++2c -pedantic-errors`): probes 1, 2, 3 accepted, exit 4 at -O0 and -O2; AddressSanitizer reports
-  nothing for probe 1.
+  nothing for probe 1 (rerun in S68: the same).
 - **GCC** (16.2.0, same flags): the same.
-- Clang and GCC agree with each other; kijun's outcome agrees where it runs (probe 3) and stops on the other two.
+- Clang and GCC agree with each other and with kijun on all three probes.
 - **Status**: candidate Core issue (not checked). Probes: `tests/unclear/intro-object-14-pointer-before-placement.{1,2,3}.cpp`;
-  `tests/run/operator-new-pointer-after-placement.cpp`, `later-operator-new-pointer-before-placement.cpp`.
+  `tests/run/operator-new-pointer-after-placement.cpp`, `implicit-object-pointer-before-placement.cpp`,
+  `implicit-object-pointer-before-placement-not-implicit-lifetime.cpp`.
 
 ### [intro.object]/14, [basic.stc.dynamic.allocation]/2: does a call that implicitly creates no object return "a pointer to a suitable created object"?
 
@@ -596,3 +599,48 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
 - Clang and GCC agree with each other; their sanitizers take reading (a), as kijun does.
 - **Status**: candidate Core issue (not checked). Probe: `tests/unclear/new-delete-single-11-placement-size.1.cpp`; see also the
   [expr.delete]/2 entry above.
+
+### [class.prop]/8, [ub:intro.object.implicit.pointer]: is an aggregate whose destructor is deleted an implicit-lifetime class?
+
+- **Wording**: [class.prop]/8: "A class S is an implicit-lifetime class if it is an aggregate whose destructor is not
+  user-provided or it has at least one trivial eligible constructor and a trivial, non-deleted destructor";
+  [dcl.fct.def.default]/5: "A function is user-provided if it is user-declared and not explicitly defaulted or deleted on its
+  first declaration"; [dcl.init.aggr]/1 puts no condition on the destructor. The informative annex's example
+  ([ub:intro.object.implicit.pointer]) has `struct X { int a, b; ~X() = delete; };` with the comment "deleted destructor makes
+  X a non-implicit-lifetime class" and calls `p->a = 1` for `X* p = (X*)std::malloc(sizeof(struct X))` undefined. Readings:
+  (a) by the normative text `X` is an aggregate whose destructor is not user-provided, so an implicit-lifetime class, and the
+  example is wrong; (b) the example states the intent: a deleted destructor excludes the first bullet too ("non-deleted" read
+  into both bullets).
+- **kijun**: (a), the normative text over the informative annex (`ClassInfo.implicitLifetime` in `formal/Cxx/Sema/Elab.lean`,
+  `ClassLayout.implicitLifetime`; MODEL.md 9.4's S68 [I]): `tests/run/implicit-object-deleted-destructor.cpp` exits 0.
+- **Clang** (21.1.8, `-std=c++2c -pedantic-errors`): probe 1 accepted (`__builtin_is_implicit_lifetime(X)` holds, and so do the
+  probe's other two assertions); the run test accepted, exit 0 at -O0 and -O2.
+- **GCC** (16.2.0, same flags): the same.
+- Clang and GCC agree with each other and with kijun's reading (a).
+- **Status**: candidate Core issue (an example of the annex contradicting [class.prop]/8; not checked). Probes:
+  `tests/unclear/class-prop-8-deleted-destructor.1.cpp`; `tests/run/implicit-object-deleted-destructor.cpp`.
+
+### [intro.object]/13, [basic.life]/2: can implicit object creation create a union with an active member?
+
+- **Wording**: [intro.object]/13: the operation "implicitly creates and starts the lifetime of zero or more objects of
+  implicit-lifetime types", with the note "Such operations do not start the lifetimes of subobjects of such objects that are not
+  themselves of implicit-lifetime types" (so, by implication, it may start those of subobjects that are); [basic.life]/2: "if the
+  object is a union member or subobject thereof, its lifetime only begins if that union member is the initialized member in the
+  union, or as described in [class.union], [class.copy.ctor], [class.copy.assign], and [obj.lifetime]", which does not list
+  [intro.object]. For `union U { int i; float f; }; U* u = static_cast<U*>(operator new(sizeof(U))); int* pi = &u->i; *pi =
+  3;`, readings: (a) the call may create the `U` with `i` active (an object of an implicit-lifetime type at the storage's start,
+  nested within the union), so the write is defined; (b) no union member's lifetime begins by implicit object creation, the
+  union has no active member, and the write through `pi` (not an assignment whose left operand nominates the member,
+  [class.union.general]/5) is undefined.
+- **kijun**: not decided (MODEL.md 9.4's S68 [I], `implicitActive` in `formal/Cxx/Eval/Machine.lean`): an assignment whose left
+  operand nominates the member makes it active under both readings (`tests/run/implicit-object-union.cpp`, exit 0); a read of a
+  scalar member before any member is active is undefined under both (no member active, or an indeterminate value:
+  `ub-implicit-object-union-read-before-write.cpp`); every other access or member function call through a member of such a union
+  before any member is active stops (`later-implicit-object-union-pointer-write.cpp`).
+- **Clang** (21.1.8, `-std=c++2c -pedantic-errors`): probe 1 accepted (`__builtin_is_implicit_lifetime(U)` holds);
+  `later-implicit-object-union-pointer-write.cpp` accepted, exit 0 at -O0 and -O2. No binary can tell the readings apart.
+- **GCC** (16.2.0, same flags): the same.
+- Clang and GCC agree with each other; kijun stops where the readings differ.
+- **Status**: candidate Core issue (not checked). Probes: `tests/unclear/basic-life-2-implicit-union.1.cpp`;
+  `tests/run/later-implicit-object-union-pointer-write.cpp`, `implicit-object-union.cpp`,
+  `ub-implicit-object-union-read-before-write.cpp`.

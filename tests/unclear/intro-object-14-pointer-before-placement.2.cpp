@@ -3,7 +3,7 @@
 // Observed with clang version 21.1.8 and g++ (GCC) 16.2.0 on x86-64 Linux, 2026-12-30 (diagnostics' line numbers count without these six header lines):
 // clang++: accepted; exit 4 (-O0 and -O2)
 // g++: accepted; exit 4 (-O0 and -O2)
-// kijun: not in the reference yet (as probe 1; S has a user-provided destructor, so it is not an implicit-lifetime type)
+// kijun: exit 4 (S68; S67 stopped): defined under the choice of an implicitly created W { S s; } that the new S joins ([intro.object]/2)
 #include <new>
 struct S { int v; ~S() {} };
 int main() { void* p = operator new(sizeof(S)); S* r = static_cast<S*>(p); new (p) S{4}; int x = r->v; r->~S(); operator delete(p); return x; }

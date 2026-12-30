@@ -103,6 +103,12 @@ struct Alloc {
   // S67 (Alloc.callFreed): a deallocation function called by its operator-function-id deallocated it.
   bool call = false, callArr = false, noObj = false, callFreed = false;
   u64 callN = 0;
+  // S68 (Alloc.implicit in Machine.lean): its objects are the array implicit object creation chose at the first operation
+  // whose definedness depended on them (implicitChoose); (Alloc.reusedBy, Alloc.reuses): the allocation whose objects reused
+  // this one's storage after the lifetime of the object a placement new-expression created there ended, and the one whose
+  // storage this one's reused (NONE for none).
+  bool implicit = false;
+  u32 reusedBy = 0xffffffffu, reuses = 0xffffffffu;
   // S67 (Alloc.storageAlign): the alignment of the storage of an allocation function call: the default new alignment
   // (DESIGN.md component 1, 16), or the alignment argument if larger.
   u64 storageAlign() const { return aligned && align > 16 ? align : 16; }
@@ -1019,6 +1025,64 @@ struct Machine {
     made = true;
     return true;
   }
+  // implicitPlaceArg in Machine.lean (S68): a placement argument pointing to the start of storage holding an array implicit
+  // object creation created, for an object of its element type: its first element ([intro.object]/2).
+  Ptr implicitPlaceArg(const Ptr& p, TypeId ty) {
+    if (p.kind != PK::Whole || p.past || p.pathN != 0 || p.alloc >= allocs.n) return p;
+    const Alloc& a = allocs[p.alloc];
+    if (!a.implicit || !a.live || types[a.ty].kind != TyKind::Array) return p;
+    if (unqual(types[a.ty].inner) != unqual(ty)) return p;
+    Ptr q = p;
+    q.kind = PK::Elem;
+    q.idx = 0;
+    q.bound = types[a.ty].bound;
+    return q;
+  }
+  // reuseAnew in Machine.lean (S68): the placement argument points to the start of storage an allocation function call
+  // returned whose object there, of another type, a placement new-expression created and whose lifetime ended: the new
+  // object, the first anew when it fits, an allocation of its own (Alloc::reuses), the old one's lifetime over
+  // (Alloc::reusedBy); `made` false for every other argument.
+  bool reuseAnew(const Ptr& p, TypeId ty, Loc& out, bool& made) {
+    made = false;
+    if (p.kind != PK::Whole || p.past || p.pathN != 0 || p.alloc >= allocs.n) return true;
+    const Alloc& a = allocs[p.alloc];
+    if (!a.call || !a.live || a.noObj || a.implicit || !endedAlong(Loc{p.alloc, {}, 0})) return true;
+    if (unqual(a.ty) == unqual(ty)) return true;
+    u64 size = sizeOf(ty), align = alignOf(ty);
+    char m[300];
+    if (size > a.callN) {
+      snprintf(m, sizeof m, "points to storage an allocation function returned for %llu bytes, too small for the object created (%llu bytes)",
+               static_cast<unsigned long long>(a.callN), static_cast<unsigned long long>(size));
+      return placeNope(m);
+    }
+    if (align > a.storageAlign()) {
+      snprintf(m, sizeof m, "points to storage an allocation function returned aligned to %llu bytes, less than the alignment of the object created (%llu)",
+               static_cast<unsigned long long>(a.storageAlign()), static_cast<unsigned long long>(align));
+      return placeNope(m);
+    }
+    Alloc b = a;
+    Vec<TypeId> tys;
+    L.cellTypes(types, ty, tys);
+    b.ty = ty;
+    b.cellFrom = cells.n;
+    b.cellN = tys.n;
+    for (u32 i = 0; i < tys.n; i++) cells.push(Cell{false, Val(), true});
+    free(tys.p);
+    L.cellBits(types, ty, 0, cellW, cellLoc);
+    b.noObj = false;
+    b.implicit = false;
+    b.states = b.ended = b.vacant = NONE;
+    b.isConst = b.constNew = false;
+    b.reuses = p.alloc;
+    b.reusedBy = NONE;
+    u32 bi = allocs.n;
+    allocs.push(b);
+    allocs[p.alloc].live = false;
+    allocs[p.alloc].reusedBy = bi;
+    out = Loc{bi, {}, 0};
+    made = true;
+    return true;
+  }
   // S67 (emptyAgain): the first object in such storage, its initialization ended by an exception: the storage holds no object.
   void emptyAgain(u32 a) {
     Alloc& b = allocs[a];
@@ -1042,7 +1106,10 @@ struct Machine {
     } else {
       return internal("a null placement argument");
     }
-    return placeAt(l, ty, false, "points to an object of another type than the allocated type", out);
+    // S68: in storage whose objects implicit object creation created, an object of another type in an object's storage
+    return placeAt(l, ty, false,
+                   allocs[p.alloc].implicit ? "points into storage an allocation function returned, to an object of another type than the allocated type that implicit object creation created there (an object of another type in an object's storage)"
+                                            : "points to an object of another type than the allocated type", out);
   }
   // S66 (placeArrayTarget in Machine.lean): the array object an array placement new-expression whose allocation function is
   // operator new[](std::size_t, void*) creates its array object of type `ty` ("array of n T") in place of: the placement
@@ -1268,6 +1335,7 @@ struct Machine {
   // [basic.life]/7, /8 (checkLifetimeCall): a member function called for an object outside its lifetime
   // that is not under construction or destruction.
   bool checkLifetimeCall(const Loc& l) {
+    if (!implicitActive(l, false)) return false;
     // S60: an object within a member of a union that is not its active member is not within its lifetime
     // ([class.union.general]/2, [basic.life]/1), whatever its construction states, which setActive removed; not a read of
     // the union's record (checkActive), the call accessing no member of it
@@ -1359,6 +1427,8 @@ struct Machine {
   // The member or base class subobject `k` of the object of class `cls` that the glvalue designating
   // the object at `l` refers to (memberStep).
   bool memberStep(Loc& l, lookup::ClassId cls, u32 k) {
+    // S68: the object at the start of storage an allocation function call returned, by the class of the object expression
+    if (!resolveAt(l, types.classT(cls))) return false;
     if (!live(l.alloc)) return false;
     // [expr.ref]/10: the object expression designates an object of its class
     TypeId at = typeAt(allocs[l.alloc].ty, l.path, l.pathN);
@@ -1439,6 +1509,200 @@ struct Machine {
     return true;
   }
 
+  // S68 (implicit object creation in the storage an allocation function call returned, Machine.lean's S68 section; MODEL.md
+  // 9.1's S68 [D], 9.4's S68 [I]).
+  // curAlloc, storageRoot: the allocation that holds what is now at the start of the storage of allocation `a`
+  // (Alloc::reusedBy, followed), and the first allocation of its storage (Alloc::reuses, followed back).
+  u32 curAlloc(u32 a) const {
+    for (u32 f = 0; f < 1000 && a < allocs.n && allocs[a].reusedBy != NONE; f++) a = allocs[a].reusedBy;
+    return a;
+  }
+  u32 storageRoot(u32 a) const {
+    for (u32 f = 0; f < 1000 && a < allocs.n && allocs[a].reuses != NONE; f++) a = allocs[a].reuses;
+    return a;
+  }
+  // canonStart: the pointer to the start of storage whose object a placement new-expression of another type replaced, as the
+  // pointer to the start of what is there now; every other pointer unchanged.
+  Ptr canonStart(const Ptr& p) const {
+    if (p.kind == PK::Whole && !p.past && p.pathN == 0 && p.alloc < allocs.n && allocs[p.alloc].reusedBy != NONE) {
+      Ptr q = p;
+      q.alloc = curAlloc(p.alloc);
+      return q;
+    }
+    return p;
+  }
+  // createsAlive: implicit object creation creating an object of type `ty` starts the lifetime of it and of each of its
+  // subobjects ([intro.object]/13 and its note; [basic.types.general]/8, [class.prop]/8): no reference member, no record of
+  // the dynamic type.
+  bool createsAlive(TypeId ty, u32 fuel = 1000) const {
+    if (fuel == 0) return false;
+    const Type& x = types[ty];
+    switch (x.kind) {
+      case TyKind::Array: return createsAlive(x.inner, fuel - 1);
+      case TyKind::Class: {
+        const ClassLayout* c = L.cls(x.cls);
+        if (!c || !c->implicitLifetime || c->dynamic) return false;
+        for (u32 k = 0; k < c->membersN; k++)
+          if (!createsAlive(L.member(*c, k), fuel - 1)) return false;
+        return true;
+      }
+      case TyKind::Ref: case TyKind::Func: return false;
+      case TyKind::Basic: return !types.isBasic(ty, Basic::Void);
+      default: return true;
+    }
+  }
+  // subTypes: the types of an object of type `ty` and of its subobjects, without cv-qualification, each integer type as its
+  // signed counterpart ([basic.lval]/11).
+  TypeId normTy(TypeId t) {
+    if (types.isBasic(t, Basic::UInt)) return types.basic(Basic::Int);
+    if (types.isBasic(t, Basic::UShort)) return types.basic(Basic::Short);
+    if (types.isBasic(t, Basic::ULong)) return types.basic(Basic::Long);
+    if (types.isBasic(t, Basic::ULLong)) return types.basic(Basic::LLong);
+    if (types.isBasic(t, Basic::UChar)) return types.basic(Basic::SChar);
+    return unqual(t);
+  }
+  void subTypes(TypeId ty, Vec<TypeId>& out, u32 fuel = 1000) {
+    if (fuel == 0) return;
+    out.push(normTy(ty));
+    const Type x = types[ty];
+    if (x.kind == TyKind::Array) subTypes(x.inner, out, fuel - 1);
+    else if (x.kind == TyKind::Class) {
+      const ClassLayout* c = L.cls(x.cls);
+      if (c)
+        for (u32 k = 0; k < c->membersN; k++) subTypes(L.member(*c, k), out, fuel - 1);
+    }
+  }
+  // unrelatedAt: no object of a type `ty` is type-accessible through can be within its lifetime at the address of the
+  // object of type `here` there ([intro.object]/9, [basic.lval]/11): neither type is that of a subobject of the other, no
+  // empty class, no character type.
+  bool unrelatedAt(TypeId here, TypeId ty) {
+    if (isCharTy(types, unqual(ty)) || isCharTy(types, unqual(here))) return false;
+    Vec<TypeId> hs, ts;
+    subTypes(here, hs);
+    subTypes(ty, ts);
+    bool ok = true;
+    for (u32 i = 0; ok && i < hs.n; i++)
+      if (types[hs[i]].kind == TyKind::Class) {
+        const ClassLayout* c = L.cls(types[hs[i]].cls);
+        if (!c || c->empty) ok = false;
+      }
+    for (u32 i = 0; ok && i < ts.n; i++)
+      if (types[ts[i]].kind == TyKind::Class) {
+        const ClassLayout* c = L.cls(types[ts[i]].cls);
+        if (!c || c->empty) ok = false;
+      }
+    TypeId nt = normTy(ty), nh = normTy(here);
+    for (u32 i = 0; ok && i < hs.n; i++)
+      if (hs[i] == nt) ok = false;
+    for (u32 i = 0; ok && i < ts.n; i++)
+      if (ts[i] == nh) ok = false;
+    free(hs.p);
+    free(ts.p);
+    return ok;
+  }
+  // implicitChoose: implicit object creation's choice in the storage `a` of an allocation function call that holds no object,
+  // at the first operation whose definedness depends on it, through a glvalue of type `ty` or (`arith`) pointer arithmetic
+  // on a pointer to `ty`: the maximal array of `ty` that fits, its elements' values indeterminate ([basic.indet]/1).
+  bool implicitChoose(u32 a, TypeId ty, bool arith) {
+    TypeId T = unqual(ty);
+    u64 n = allocs[a].callN;
+    u64 sz = sizeOf(T), al = alignOf(T);
+    char m[400];
+    if (n == 0) {
+      if (arith)
+        return ub("[expr.add]/4, [intro.object]/13", "pointer arithmetic on the pointer a request for zero size returned, which points to no array element: no object fits in its storage ([basic.stc.dynamic.allocation]/2)");
+      return ub("[basic.stc.dynamic.allocation]/2", "indirection through a pointer returned from a request for zero size");
+    }
+    if (sz > n) {
+      if (arith) {
+        snprintf(m, sizeof m, "pointer arithmetic on a pointer to the storage an allocation function returned for %llu bytes, in which implicit object creation creates no object of the pointer's type (%llu bytes): it points to no array element",
+                 static_cast<unsigned long long>(n), static_cast<unsigned long long>(sz));
+        return ub("[expr.add]/4, [intro.object]/13", m);
+      }
+      snprintf(m, sizeof m, "an access through a glvalue of a type of %llu bytes to the storage an allocation function returned for %llu bytes, in which implicit object creation creates no object of that type: no set of implicitly created objects gives the program defined behavior",
+               static_cast<unsigned long long>(sz), static_cast<unsigned long long>(n));
+      return ub("[intro.object]/13, /14", m);
+    }
+    if (!createsAlive(T)) {
+      if (types[T].kind == TyKind::Class && !arith) {
+        const ClassLayout* c = L.cls(types[T].cls);
+        if (!(c && c->implicitLifetime && !c->dynamic))
+          return ub("[intro.object]/13, [basic.life]/8", "an access, member access or member function call through a glvalue of a class that is not an implicit-lifetime class ([class.prop]/8) to storage an allocation function returned holding no object a new-expression created: implicit object creation creates no object of the class there, so none is within its lifetime");
+      }
+      return stop("not in the reference yet", "implicit object creation of an object some of whose subobjects are not of implicit-lifetime types ([intro.object]/13's note), or of an array of a class that is not an implicit-lifetime class for pointer arithmetic, in storage an allocation function returned, is not in the reference yet");
+    }
+    if (al > allocs[a].storageAlign())
+      return stop("not in the reference yet", "implicit object creation of an object more aligned than the storage an allocation function returned is not in the reference yet");
+    u64 cnt = n / sz, per = L.cellCount(types, T);
+    if (static_cast<unsigned __int128>(cnt) * per > 1048576)
+      return stop("limit", "the array of objects implicit object creation creates in the storage an allocation function returned exceeds the machine's capacity");
+    TypeId aty = types.array(false, T, static_cast<u32>(cnt));
+    Vec<TypeId> tys;
+    L.cellTypes(types, aty, tys);
+    Alloc& b = allocs[a];
+    b.ty = aty;
+    b.cellFrom = cells.n;
+    b.cellN = tys.n;
+    for (u32 i = 0; i < tys.n; i++) cells.push(Cell{false, Val(), true});
+    free(tys.p);
+    L.cellBits(types, aty, 0, cellW, cellLoc);
+    b.noObj = false;
+    b.implicit = true;
+    b.states = b.ended = b.vacant = NONE;
+    b.isConst = b.constNew = false;
+    return true;
+  }
+  // resolveAt: the object an operation through a glvalue of type `ty` designates where `l` is the start of the storage of an
+  // allocation function call: holding no object, implicitly created (implicitChoose); then the object at the start of that
+  // type, an array's first element, or pointer-interconvertible with it; otherwise undefined where no object of a type `ty`
+  // is type-accessible through can be within its lifetime there (unrelatedAt), else a stop.
+  bool resolveAt(Loc& l, TypeId ty) {
+    if (l.pathN != 0 || l.alloc >= allocs.n || !allocs[l.alloc].call) return true;
+    u32 a = curAlloc(l.alloc);
+    l.alloc = a;
+    if (!allocs[a].live) return true;
+    TypeId T = unqual(ty);
+    if (allocs[a].noObj) {
+      if (!implicitChoose(a, ty, false)) return false;
+      l.pathN = 1;
+      l.path[0] = 0;
+      return true;
+    }
+    TypeId root = allocs[a].ty;
+    if (unqual(root) == T) return true;
+    Loc f = l;
+    if (types[root].kind == TyKind::Array) {
+      f.pathN = 1;
+      f.path[0] = 0;
+    }
+    Loc g = f;
+    if (findInterconvertible(g, root, T, 1000)) {
+      l = g;
+      return true;
+    }
+    if (unrelatedAt(typeAt(root, f.path, f.pathN), T))
+      return ub("[basic.lval]/11, [basic.life]/8", "an access, member access or member function call through a glvalue of a type that no object at the start of the storage an allocation function returned is type-accessible through: whatever objects implicit object creation created there, none of such a type is within its lifetime at that address ([intro.object]/9, /13)");
+    return stop("not in the reference yet", "an access through a glvalue of another type than the object at the start of the storage an allocation function returned, which implicit object creation or a placement new-expression created there, where an object of that type may be within its lifetime there ([intro.object]/13, [basic.lval]/11), is not in the reference yet");
+  }
+  // implicitActive in Machine.lean (S68): an access (`read`, else a modification) or a member function call at `l` through a
+  // member of a union in storage whose objects implicit object creation created, before any member of it was made active:
+  // whether implicit object creation creates a union with an active member is unclear ([intro.object]/13, [basic.life]/2;
+  // docs/UNCLEAR.md): a read of a scalar other than unsigned char undefined under both readings, anything else a stop.
+  bool implicitActive(const Loc& l, bool read) {
+    if (l.alloc >= allocs.n || !allocs[l.alloc].implicit) return true;
+    const Alloc& a = allocs[l.alloc];
+    for (u32 i = 0; i < l.pathN; i++) {
+      if (!unionAt(l, i)) continue;
+      if (!cells[a.cellFrom + cellIndex(a.ty, l.path, i)].indet) continue;
+      TypeId t = unqual(typeAt(a.ty, l.path, l.pathN));
+      bool scalar = types[t].kind != TyKind::Class && types[t].kind != TyKind::Array;
+      if (read && scalar && t != types.basic(Basic::UChar))
+        return ub("[basic.life]/8, [basic.indet]/2", "a read of a member of a union implicit object creation created before an assignment made one of its members active: none is active ([basic.life]/2), or the member read has an indeterminate value ([intro.object]/13, [basic.indet]/1)");
+      return stop("not in the reference yet", "an access to, or a member function call for, a member of a union implicit object creation created before an assignment made one of its members active, which implicit object creation may or may not have created active ([intro.object]/13, [basic.life]/2), is not in the reference yet");
+    }
+    return true;
+  }
+
   // [basic.life]/7, [basic.compound]/6: access outside the lifetime is undefined.
   // S67 (noObjStop in Machine.lean): an operation on storage an allocation function call returned that holds no object,
   // whose objects implicit object creation chooses ([intro.object]/13, /14, /16): a stop, never undefined.
@@ -1448,6 +1712,13 @@ struct Machine {
   bool live(u32 a) {
     if (a >= allocs.n) return internal("bad allocation");
     if (!allocs[a].live) {
+      // S68: storage a placement new-expression reused for an object of another type after the lifetime of the object
+      // there ended (liveAlloc in Machine.lean)
+      if (allocs[a].reusedBy != NONE) {
+        if (!allocs[curAlloc(a)].callFreed)
+          return ub("[basic.life]/7, /8", "use of an object whose storage a placement new-expression reused for an object of another type after its lifetime ended: a pointer or glvalue to it does not refer to the new object, which does not transparently replace it ([basic.life]/9, /10)");
+        return ub("[basic.compound]/6, [basic.life]/8", "use of an object whose storage a call of a deallocation function deallocated ([basic.stc.dynamic.deallocation]/5): a pointer value into it is not valid in the context of a later evaluation");
+      }
       // S67: storage a deallocation function called by its operator-function-id deallocated
       if (allocs[a].callFreed)
         return ub("[basic.compound]/6, [basic.life]/8", "use of an object whose storage a call of a deallocation function deallocated ([basic.stc.dynamic.deallocation]/5): a pointer value into it is not valid in the context of a later evaluation");
@@ -1481,7 +1752,10 @@ struct Machine {
     cunspec.push(Unspec{o, a});
     return true;
   }
-  bool readAt(const Loc& l, TypeId ty, Val& v) {
+  bool readAt(const Loc& l0, TypeId ty, Val& v) {
+    // S68: the object at the start of storage an allocation function call returned, by the type of the glvalue
+    Loc l = l0;
+    if (!resolveAt(l, ty)) return false;
     if (!live(l.alloc)) return false;
     // [expr.const.core]/9 (S56): a reference not usable in constant expressions whose lifetime did not begin within the
     // evaluation is treated as binding to an unspecified object (unspecObj); its value is that object's address
@@ -1551,6 +1825,12 @@ struct Machine {
     // S62: an indeterminate value of an object a placement new-expression created (Alloc.indet), also where a
     // zero-initialization before its initialization wrote the cell
     if (c.indet) {
+      // S68: an object implicit object creation created; of type unsigned char, not modelled
+      if (a.implicit) {
+        if (unqual(ty) == types.basic(Basic::UChar))
+          return stop("not in the reference yet", "a read of an indeterminate value of unsigned char type of an object implicit object creation created is not in the reference yet");
+        return ub("[basic.indet]/2", "read of an indeterminate value: an object implicit object creation created in storage an allocation function returned ([intro.object]/13, [basic.indet]/1: dynamic storage duration) whose value no initialization or assignment wrote");
+      }
       if (a.dynamic)
         return ub("[basic.indet]/2", "read of an indeterminate value: an object with dynamic storage duration a new-expression created ([expr.new]/10, [basic.indet]/1) whose initialization wrote no value");
       return ub("[basic.indet]/2", "read of an indeterminate value: an object a placement new-expression created ([expr.new]/10, [basic.indet]/1; MODEL.md 9.1 [I]) whose initialization wrote no value, or read before its initialization ([basic.life]/2)");
@@ -1569,7 +1849,9 @@ struct Machine {
   // of a simple assignment to an unsigned char lvalue: an erroneous value is not erroneous
   // behavior there but replaces the value of the left operand ([basic.indet]/2). It is returned
   // as an object of one cell without a value.
-  bool readUChar(const Loc& l, Val& v) {
+  bool readUChar(const Loc& l0, Val& v) {
+    Loc l = l0;
+    if (!resolveAt(l, types.basic(Basic::UChar))) return false;
     if (!live(l.alloc) || (cq && !constRead(l)) || !checkAccess(l, types.basic(Basic::UChar)) || !checkActive(l) || !checkEnded(l)) return false;
     const Alloc& a = allocs[l.alloc];
     u32 idx = cellIndex(a.ty, l.path, l.pathN);
@@ -1610,7 +1892,10 @@ struct Machine {
   // cell standing for a run of adjacent bit-fields of nonzero width ([intro.memory]/3).
   u64 key(u32 alloc, u32 i) const { return (static_cast<u64>(alloc) << 32) | cellLoc[allocs[alloc].cellFrom + i]; }
   // Assignment to the object at `l` through a glvalue of type `ty`.
-  bool writeAt(const Loc& l, TypeId ty, const Val& v) {
+  bool writeAt(const Loc& l0, TypeId ty, const Val& v) {
+    // S68: as readAt
+    Loc l = l0;
+    if (!resolveAt(l, ty)) return false;
     if (!live(l.alloc)) return false;
     // [expr.const.core]/2: "a modification of an object ... unless it is applied to a non-volatile lvalue of literal type
     // that refers to a non-volatile object whose lifetime began within the evaluation of E" (S52, the constant mode)
@@ -1649,6 +1934,7 @@ struct Machine {
   // lifetime only if the member is active ([basic.life]/8); reading the union's record of it is
   // part of the value computation (checkActive in Machine.lean).
   bool checkActive(const Loc& l, bool read = true) {
+    if (!implicitActive(l, read)) return false;
     const Alloc& a = allocs[l.alloc];
     // [class.mem.general]/30: reading the common initial sequence of a struct member of a
     // standard-layout union through another struct member is allowed; not modelled, so such a
@@ -2323,8 +2609,9 @@ struct Machine {
   }
   // S67 (deallocCall in Machine.lean): a call of a replaceable global deallocation function by its operator-function-id, with its
   // preconditions ([new.delete.single]/10, /11, /17, /18, [new.delete.array]/9, /10, /15, /16), then the storage deallocated.
-  bool deallocCall(bool arr, const Ptr& p, bool hasSize, u64 size, bool hasAlign, u64 align, bool nothrow) {
-    if (p.kind == PK::Null) return true;
+  bool deallocCall(bool arr, const Ptr& p0, bool hasSize, u64 size, bool hasAlign, u64 align, bool nothrow) {
+    if (p0.kind == PK::Null) return true;
+    Ptr p = canonStart(p0);   // S68: the start of storage reused for an object of another type
     const char* fam = arr ? "operator new[]" : "operator new";
     const char* pre = arr ? (nothrow ? "[new.delete.array]/15, [structure.specifications]/3.4" : "[new.delete.array]/9, [structure.specifications]/3.4")
                           : (nothrow ? "[new.delete.single]/17, [structure.specifications]/3.4" : "[new.delete.single]/10, [structure.specifications]/3.4");
@@ -2551,10 +2838,22 @@ struct Machine {
   }
 
   // Indirection, [expr.unary.op]/1: the pointer must point to an object.
-  bool derefPtr(const Ptr& p, Loc& l) {
+  bool derefPtr(const Ptr& p0, Loc& l) {
+    // S68: the start of storage whose object a placement new-expression of another type replaced (canonStart)
+    Ptr p = canonStart(p0);
     if (p.kind == PK::Null) return ub("[expr.unary.op]/1", "indirection through a null pointer");
     bool past = p.kind == PK::Elem ? p.idx >= p.bound : p.past;
     if (past) return ub("[expr.unary.op]/1", "indirection through a past-the-end pointer");
+    // S68: the start of storage an allocation function call returned that holds no object: what implicit object creation
+    // chooses for the operation that uses the lvalue (resolveAt); a request for zero size's undefined
+    // ([basic.stc.dynamic.allocation]/2)
+    if (p.kind == PK::Whole && p.pathN == 0 && p.alloc < allocs.n && allocs[p.alloc].live && allocs[p.alloc].noObj && allocs[p.alloc].call) {
+      if (allocs[p.alloc].callN == 0)
+        return ub("[basic.stc.dynamic.allocation]/2", "indirection through a pointer returned from a request for zero size");
+      l.alloc = p.alloc;
+      l.pathN = 0;
+      return true;
+    }
     if (!live(p.alloc)) return false;
     l.alloc = p.alloc;
     l.pathN = p.pathN;
@@ -2568,7 +2867,8 @@ struct Machine {
 
   // refLoc in Machine.lean (S54): the object a reference designates, without derefPtr's check of its storage
   // ([dcl.ref]/6's note); the accesses check it.
-  bool refLoc(const Ptr& p, Loc& l) {
+  bool refLoc(const Ptr& p0, Loc& l) {
+    Ptr p = canonStart(p0);   // S68: as derefPtr
     if (p.kind == PK::Null) return ub("[expr.unary.op]/1", "indirection through a null pointer");
     bool past = p.kind == PK::Elem ? p.idx >= p.bound : p.past;
     if (past) return ub("[expr.unary.op]/1", "indirection through a past-the-end pointer");
@@ -2634,18 +2934,38 @@ struct Machine {
   // object pointer-interconvertible with the one pointed to, if one has the type: a
   // standard-layout class object and its first non-static data member, transitively
   // ([basic.compound]/7).
-  bool fromVoid(TypeId to, const Ptr& p, Ptr& out) {
+  bool fromVoid(TypeId to, const Ptr& p0, Ptr& out) {
+    // S68: the start of storage reused for an object of another type is the start of what is there now
+    Ptr p = canonStart(p0);
     out = p;
     if (p.kind == PK::Null) return true;
     u64 al = alignOf(to);
-    // S67: storage an allocation function call returned (fromVoid in Machine.lean): holding no object, a stop; holding the
-    // object a placement new-expression created at its start, the storage's alignment and an object of the target type
-    // pointer-interconvertible with the one pointed to, else a stop
+    // S67: storage an allocation function call returned (fromVoid in Machine.lean): holding the object a placement
+    // new-expression created at its start, the storage's alignment and an object of the target type pointer-interconvertible
+    // with the one pointed to, else a stop; S68: holding no object, the pointer to the start, which a use resolves
+    // (resolveAt, startForArith); its start holding objects, the object of the target type there, an array's first element,
+    // or pointer-interconvertible with it, else the pointer to the start
     const Alloc& ca = allocs[p.alloc];
-    if (ca.noObj) return noObjStop();
+    if (ca.call && ca.live && ca.noObj) {
+      if (ca.storageAlign() < al)
+        return stop("unspecified",
+                    "a pointer converted from void* to a type whose alignment the address may not satisfy [expr.static.cast]/12");
+      return true;
+    }
     if (ca.call && (ptrOffset(p) % al != 0 || ca.storageAlign() < al))
       return stop("unspecified",
                   "a pointer converted from void* to a type whose alignment the address may not satisfy [expr.static.cast]/12");
+    if (ca.call && ca.live && p.kind == PK::Whole && !p.past && p.pathN == 0) {
+      TypeId root = ca.ty, want = unqual(to);
+      if (unqual(root) == want) return true;
+      Loc f{p.alloc, {}, 0};
+      if (types[root].kind == TyKind::Array) {
+        f.pathN = 1;
+        f.path[0] = 0;
+      }
+      if (findInterconvertible(f, root, want, 1000)) out = addrOf(f);
+      return true;
+    }
     // an address that does not satisfy the alignment of the type gives an unspecified pointer
     // value; that of an allocation with a weaker alignment depends on where it is
     if (!ca.call && (ptrOffset(p) % al != 0 || alignOf(allocs[p.alloc].ty) < al))
@@ -2702,9 +3022,94 @@ struct Machine {
     return false;
   }
 
+  // startPtrAs in Machine.lean (S68): a pointer to the start of storage an allocation function call returned, as a pointer
+  // to `ty` for a derived-to-base conversion or a static_cast to a derived class: the object of that type there (resolveAt,
+  // with implicit object creation's choice where it holds no object if `choose`, else a stop).
+  bool startPtrAs(Ptr& p, TypeId ty, bool choose) {
+    p = canonStart(p);
+    if (p.kind != PK::Whole || p.past || p.pathN != 0 || p.alloc >= allocs.n) return true;
+    if (!allocs[p.alloc].call || !allocs[p.alloc].live) return true;
+    if (allocs[p.alloc].noObj && !choose)
+      return stop("not in the reference yet", "a static_cast to a derived class of a pointer to the start of storage an allocation function returned holding no object, whose objects implicit object creation chooses, is not in the reference yet");
+    Loc l{p.alloc, {}, 0};
+    if (!resolveAt(l, ty)) return false;
+    p = addrOf(l);
+    return true;
+  }
+  // implicitAround in Machine.lean (S68): the scalar object a placement new-expression created first at the start of storage
+  // an allocation function call returned, on pointer arithmetic from it: the first element of the maximal array of its type
+  // implicit object creation may have created there ([intro.object]/2, /16), the other elements' values indeterminate.
+  bool implicitAround(u32 a) {
+    TypeId U = unqual(allocs[a].ty);
+    u64 n = allocs[a].callN, sz = sizeOf(U), cnt = n / sz;
+    u64 per = L.cellCount(types, U);
+    if (static_cast<unsigned __int128>(cnt) * per > 1048576)
+      return stop("limit", "the array of objects implicit object creation creates in the storage an allocation function returned exceeds the machine's capacity");
+    TypeId aty = types.array(false, U, static_cast<u32>(cnt));
+    Vec<TypeId> tys;
+    L.cellTypes(types, aty, tys);
+    u32 from = cells.n, oldFrom = allocs[a].cellFrom, oldN = allocs[a].cellN;
+    for (u32 i = 0; i < tys.n; i++) {
+      Cell c = i < oldN ? cells[oldFrom + i] : Cell{false, Val(), true};
+      cells.push(c);
+    }
+    Alloc& b = allocs[a];
+    b.ty = aty;
+    b.cellFrom = from;
+    b.cellN = tys.n;
+    free(tys.p);
+    L.cellBits(types, aty, 0, cellW, cellLoc);
+    b.implicit = true;
+    return true;
+  }
+  // startForArith in Machine.lean (S68): the pointer `p` of type "pointer to `ety`" for arithmetic adding a nonzero offset
+  // where it points to the start of storage an allocation function call returned: holding no object, implicit object
+  // creation's choice and the first element of the array chosen; holding an array implicit object creation created, its
+  // first element if of type `ety`, or an object of that type pointer-interconvertible with it, else a stop; holding the
+  // scalar of type `ety` a placement new-expression created first, the array it may be the first element of. `ety` NONE: a
+  // subscript semantic analysis made, never of such a pointer.
+  bool startForArith(Ptr& p, TypeId ety, bool nonzero) {
+    if (ety == NONE || !nonzero || p.kind != PK::Whole || p.past || p.pathN != 0 || p.alloc >= allocs.n) return true;
+    const Alloc& al = allocs[p.alloc];
+    if (!al.call || !al.live) return true;
+    TypeId T = unqual(ety);
+    auto first = [&] {
+      p.kind = PK::Elem;
+      p.idx = 0;
+      p.bound = arrayLen(allocs[p.alloc].ty);
+    };
+    if (al.noObj) {
+      if (!implicitChoose(p.alloc, ety, true)) return false;
+      first();
+      return true;
+    }
+    const Type rt = types[al.ty];
+    if (rt.kind == TyKind::Array) {
+      if (!al.implicit) return true;
+      if (unqual(rt.inner) == T) {
+        first();
+        return true;
+      }
+      Loc f{p.alloc, {}, 1};
+      f.path[0] = 0;
+      if (findInterconvertible(f, al.ty, T, 1000)) {
+        p = addrOf(f);
+        return true;
+      }
+      return stop("not in the reference yet", "pointer arithmetic on a pointer to the start of storage an allocation function returned, of another type than the objects implicit object creation created there, is not in the reference yet");
+    }
+    if (rt.kind == TyKind::Class) return true;
+    if (unqual(al.ty) == T && !al.isConst && !al.constNew && al.states == NONE && al.ended == NONE && al.vacant == NONE) {
+      if (!implicitAround(p.alloc)) return false;
+      first();
+    }
+    return true;
+  }
   // Pointer arithmetic, [expr.add]/4. `k` is the signed offset; `huge` means it does not
-  // fit, which is always outside the array.
-  bool ptrAdd(Ptr p, long long k, bool huge, Ptr& out) {
+  // fit, which is always outside the array. S68: on a pointer of type "pointer to `ety`" (startForArith).
+  bool ptrAdd(Ptr p0, long long k, bool huge, TypeId ety, Ptr& out) {
+    Ptr p = canonStart(p0);
+    if (!startForArith(p, ety, huge || k != 0)) return false;
     out = p;
     if (p.kind == PK::Null) {
       if (k == 0 && !huge) return true;
@@ -2728,7 +3133,21 @@ struct Machine {
   }
 
   // Pointer subtraction, [expr.add]/5.
-  bool ptrDiff(const Ptr& p, const Ptr& q, long long& out) {
+  // normStart in Machine.lean (S68): a pointer to the start of storage an allocation function call returned, for subtraction
+  // and comparison: where an implicitly created array is there, the pointer to its first element; reused, the start of what
+  // is there (canonStart).
+  Ptr normStart(const Ptr& p0) const {
+    Ptr p = canonStart(p0);
+    if (p.kind == PK::Whole && !p.past && p.pathN == 0 && p.alloc < allocs.n && allocs[p.alloc].implicit &&
+        types[allocs[p.alloc].ty].kind == TyKind::Array) {
+      p.kind = PK::Elem;
+      p.idx = 0;
+      p.bound = types[allocs[p.alloc].ty].bound;
+    }
+    return p;
+  }
+  bool ptrDiff(const Ptr& p0, const Ptr& q0, long long& out) {
+    Ptr p = normStart(p0), q = normStart(q0);
     if (p.kind == PK::Null && q.kind == PK::Null) { out = 0; return true; }
     if (p.kind == PK::Elem && q.kind == PK::Elem) {
       if (!samePath(p, q)) return ub("[expr.add]/5", "subtraction of pointers into different arrays");
@@ -2828,7 +3247,9 @@ struct Machine {
     return notConst(NotConst::NonUnique);
   }
   // Pointer comparison, [expr.eq]/4 and [expr.rel]/4, /5.
-  bool ptrCmp(CmpOp op, const Ptr& p, const Ptr& q, bool& out) {
+  bool ptrCmp(CmpOp op, const Ptr& p0, const Ptr& q0, bool& out) {
+    // S68: the start of storage whose objects implicit object creation created, or reused for an object of another type
+    Ptr p = normStart(p0), q = normStart(q0);
     // S56: in the constant mode, the addresses of type_info objects compare as constant evaluation compares them
     for (u32 i = 0; i < ctinfos.n; i++)
       if ((p.kind != PK::Null && p.alloc == ctinfos[i].alloc) || (q.kind != PK::Null && q.alloc == ctinfos[i].alloc))
@@ -2841,6 +3262,8 @@ struct Machine {
     else if (p.kind == PK::Null || q.kind == PK::Null) same = false;
     // [expr.eq]/4: pointers that represent the same address compare equal
     else if (p.alloc == q.alloc) same = ptrOffset(p) == ptrOffset(q);
+    // S68: one region of storage an allocation function call returned, reused for an object of another type
+    else if (storageRoot(p.alloc) == storageRoot(q.alloc)) same = ptrOffset(p) == ptrOffset(q);
     else {
       // [expr.const.core]/2 in the constant mode (S53): two string literal objects of the evaluation
       const ConstStr* x = constStrOf(p.alloc);
@@ -3171,7 +3594,7 @@ struct Machine {
       case TK::Base: {
         // [dcl.init.ref]/5: the base class subobject of the object, which need not be within its
         // lifetime ([basic.life]/8)
-        if (!evalL(x.a, old, rhs, l)) return false;
+        if (!evalL(x.a, old, rhs, l) || !resolveAt(l, types.classT(x.cls))) return false;
         TypeId at = typeAt(allocs[l.alloc].ty, l.path, l.pathN);
         if (types[at].kind != TyKind::Class || types[at].cls != x.cls)
           return ub("[dcl.init.ref]/5, [defns.undefined]",
@@ -3185,7 +3608,7 @@ struct Machine {
       case TK::MemAccess: {
         // [expr.mptr.oper]/4: E1 is sequenced before E2
         Ptr mp;
-        if (!evalL(x.a, old, rhs, l) || !evalMemPtr(x.b, old, rhs, mp) || !live(l.alloc)) return false;
+        if (!evalL(x.a, old, rhs, l) || !evalMemPtr(x.b, old, rhs, mp) || !resolveAt(l, types.classT(x.cls)) || !live(l.alloc)) return false;
         // /4: an object of another type; /6: the null member pointer value
         TypeId at = typeAt(allocs[l.alloc].ty, l.path, l.pathN);
         if (types[at].kind != TyKind::Class || types[at].cls != x.cls)
@@ -3361,7 +3784,9 @@ struct Machine {
         // [conv.ptr]/3: the null pointer value stays null; a pointer to an object of the class
         // points to its base class subobject
         Ptr p, r;
-        if (!evalPtr(x.a, old, rhs, p) || !upcastPtr(x.cls, prog.args.p + x.argsFrom, x.argsN, p, true, r)) return false;
+        // S68: the object of the derived class at the start of storage an allocation function call returned
+        if (!evalPtr(x.a, old, rhs, p) || !startPtrAs(p, types.classT(x.cls), true) ||
+            !upcastPtr(x.cls, prog.args.p + x.argsFrom, x.argsN, p, true, r)) return false;
         out = ptrVal(r);
         return true;
       }
@@ -3400,6 +3825,8 @@ struct Machine {
         // pointer points to; the null pointer value stays null; otherwise undefined
         Ptr p;
         if (!evalPtr(x.a, old, rhs, p)) return false;
+        // S68: the object of the base class at the start of storage an allocation function call returned
+        if (!startPtrAs(p, typeAt(types.classT(x.cls), prog.args.p + x.argsFrom, x.argsN), false)) return false;
         if (p.kind == PK::Null) {
           out = ptrVal(p);
           return true;
@@ -3427,6 +3854,9 @@ struct Machine {
       case TK::Decay: {
         Loc l;
         if (!evalL(x.a, old, rhs, l)) return false;
+        // S68: a glvalue of array type designating the start of storage whose objects implicit object creation creates
+        if (l.pathN == 0 && allocs[l.alloc].call && (allocs[l.alloc].noObj || allocs[l.alloc].implicit || allocs[l.alloc].reusedBy != NONE))
+          return stop("not in the reference yet", "an array-to-pointer conversion of a glvalue designating the start of storage an allocation function returned whose objects implicit object creation creates is not in the reference yet");
         Ptr p;
         p.kind = PK::Elem;
         p.alloc = l.alloc;
@@ -3518,7 +3948,9 @@ struct Machine {
           if (!huge && k == static_cast<long long>(0x8000000000000000ull)) huge = true;
           else k = -k;
         }
-        if (!ptrAdd(p, k, huge, q)) return false;
+        // S68: the element type, which semantic analysis records in `value` for the operators of the program
+        TypeId ety = (x.value >> 63) ? static_cast<TypeId>(x.value & 0xffffffffu) : NONE;
+        if (!ptrAdd(p, k, huge, ety, q)) return false;
         out = ptrVal(q);
         return true;
       }
@@ -3644,7 +4076,9 @@ struct Machine {
           oe = prog.exprs[oe].a;
         }
         Loc l, ol;
-        bool ok = evalL(oe, old, rhs, l);
+        // S68: the object at the start of storage an allocation function call returned, by the object expression's class
+        bool ok = evalL(oe, old, rhs, l) &&
+                  resolveAt(l, types.classT(peeled.n > 0 ? prog.exprs[peeled[peeled.n - 1]].cls : x.cls));
         ol = l;
         for (u32 i = peeled.n; ok && i > 0; i--)
           ok = memberStep(l, prog.exprs[peeled[i - 1]].cls, static_cast<u32>(prog.exprs[peeled[i - 1]].value2));
@@ -3696,9 +4130,13 @@ struct Machine {
           return ub("[expr.new]/22", "the non-allocating form operator new(std::size_t, void*) returns the null pointer value it is given");
         TypeId ty = static_cast<TypeId>(x.value);
         Loc l;
-        // S67: the first object in storage an allocation function call returned that holds none (placeFirst)
+        // S68: the start of storage reused for an object of another type; an implicitly created array's first element
+        pv = implicitPlaceArg(canonStart(pv), ty);
+        // S67: the first object in storage an allocation function call returned that holds none (placeFirst); S68: or anew,
+        // the object there of another type having ended its lifetime (reuseAnew)
         bool first = false;
         if (!placeFirst(pv, ty, l, first)) return false;
+        if (!first && !reuseAnew(pv, ty, l, first)) return false;
         if (!first && !placeTarget(pv, ty, l)) return false;
         if (x.flag && l.pathN != 0)
           return stop("not in the reference yet", "a placement new-expression creating a const object in the storage of a subobject is not in the reference yet");
@@ -3919,6 +4357,7 @@ struct Machine {
           // the placement argument points to (placeArrayTarget); [expr.new]/22: a null result undefined
           if (pv.kind == PK::Null)
             return ub("[expr.new]/22", "the non-allocating form operator new[](std::size_t, void*) returns the null pointer value it is given");
+          pv = canonStart(pv);   // S68: the start of storage reused for an object of another type
           // an array of no elements occupies no storage, reuses none and ends no lifetime: the value is the placement
           // argument (MODEL.md 9.1's S66 [I]); in the constant mode no object is transparently replaceable by it
           if (n == 0) {
@@ -4096,6 +4535,7 @@ struct Machine {
       case TK::DeleteObj: {
         Ptr p;
         if (!evalPtr(x.a, old, rhs, p)) return false;
+        p = canonStart(p);   // S68: the start of storage reused for an object of another type
         // /5, /6: no destructor, no deallocation function for the null pointer value; in the constant mode the bullet
         if (p.kind == PK::Null) {
           if (cq) return notConst(NotConst::DeleteStorage);
@@ -4111,7 +4551,12 @@ struct Machine {
           if (cq) return notConst(NotConst::DeleteStorage);
           return mismatch();
         }
-        if (allocs[p.alloc].noObj && allocs[p.alloc].live) return noObjStop();
+        // S68: holding no object, none a new-expression created whatever implicit object creation created; holding an
+        // array implicit object creation created, a stop
+        if (allocs[p.alloc].noObj && allocs[p.alloc].live)
+          return ub("[expr.delete]/2", "a single-object delete expression whose operand points into storage an allocation function call returned, to no object a new-expression created: whatever objects implicit object creation created there ([intro.object]/13, /16), the pointer value did not result from a new-expression");
+        if (allocs[p.alloc].implicit && allocs[p.alloc].live)
+          return stop("not in the reference yet", "a delete-expression whose operand points into storage whose objects implicit object creation created, where the object a placement new-expression may have created there is an element of an implicitly created array or not, is not in the reference yet");
         if (!allocs[p.alloc].live) {
           if (allocs[p.alloc].callFreed)
             return ub("[new.delete.single]/10, [structure.specifications]/3.4", "a delete-expression whose operand points into storage a call of a deallocation function already deallocated");
@@ -4194,7 +4639,8 @@ struct Machine {
           return true;
         }
         Loc l;
-        if (!evalL(x.a, old, rhs, l) || !live(l.alloc)) return false;
+        // S68: the object at the start of storage an allocation function call returned, by its type
+        if (!evalL(x.a, old, rhs, l) || !resolveAt(l, static_cast<TypeId>(x.value)) || !live(l.alloc)) return false;
         if (outsideOf(l.alloc) || isUnspec(l.alloc)) return notConst(NotConst::Destruction);
         endLifetime(l);
         out = Val();
@@ -4428,7 +4874,9 @@ struct Machine {
         oe = prog.exprs[oe].a;
       }
       Loc l, ol;
-      bool ok = evalL(oe, Val(), Val(), l);
+      // S68: the object at the start of storage an allocation function call returned, by the object expression's class
+      bool ok = evalL(oe, Val(), Val(), l) &&
+                resolveAt(l, types.classT(peeled.n > 0 ? prog.exprs[peeled[peeled.n - 1]].cls : x.cls));
       ol = l;
       for (u32 i = peeled.n; ok && i > 0; i--)
         ok = memberStep(l, prog.exprs[peeled[i - 1]].cls, static_cast<u32>(prog.exprs[peeled[i - 1]].value2));
@@ -5536,6 +5984,7 @@ struct Machine {
     free(vs.p);
     allocs[b].isConst = al.isConst;
     allocs[b].constNew = al.constNew;
+    allocs[b].implicit = al.implicit;   // S68
     return true;
   }
   // constEvalDestroyCells in Machine.lean (S58): [expr.const.defns]/3's hypothetical destruction of the object `o`, the

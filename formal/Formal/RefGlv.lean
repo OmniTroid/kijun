@@ -15,52 +15,76 @@ namespace Cxx
 
 namespace Eval
 
-theorem derefPtr_refLoc (p : Ptr) :
-    derefPtr p = (do let l ← refLoc p; let _ ← liveAlloc l.alloc; pure l) := by
+/-- S68: a pointer that is not the pointer to the start of an allocation (`.whole a [] false`), which `canonStart` and the
+start-of-storage cases of `derefPtr` leave as it is. -/
+def notStart (p : Ptr) : Prop := ∀ a, p ≠ .whole a [] false
+
+theorem canonStart_notStart (p : Ptr) (h : notStart p) : canonStart p = pure p := by
   cases p with
-  | null => simp [derefPtr, refLoc, bind, ub, stop]; rfl
+  | null => rfl
+  | elem => rfl
+  | whole a path past =>
+    cases path with
+    | nil => cases past with
+      | false => exact absurd rfl (h a)
+      | true => rfl
+    | cons => rfl
+
+/-- S68: restated for pointers other than the start of an allocation's storage, where `derefPtr` also designates the start of
+storage an allocation function call returned holding no object, for implicit object creation's choice (`resolveAt`). -/
+theorem derefPtr_refLoc (p : Ptr) (hp : notStart p) :
+    derefPtr p = (do let l ← refLoc p; let _ ← liveAlloc l.alloc; pure l) := by
+  have hc := canonStart_notStart p hp
+  unfold derefPtr refLoc
+  rw [hc, pure_bind, pure_bind]
+  cases p with
+  | null => simp [bind, ub, stop]; rfl
   | elem a path i n =>
     by_cases h : i < n
-    · simp [derefPtr, refLoc, h]
-    · simp [derefPtr, refLoc, h, bind, ub, stop]; rfl
+    · simp [h]
+    · simp [h, bind, ub, stop]; rfl
   | whole a path past =>
     cases past
-    · simp [derefPtr, refLoc]
-    · simp [derefPtr, refLoc, bind, ub, stop]; rfl
+    · cases path with
+      | nil => exact absurd rfl (hp a)
+      | cons k q => simp
+    · simp [bind, ub, stop]; rfl
 
 /-- Where the allocation of the object a pointer designates is live, the indirection gives what the reference's glvalue
 gives, in the same state. S67: and holds an object (`Alloc.noObj` false: every allocation but the storage of an allocation
-function call before its first object, `liveAlloc`'s stop). -/
-theorem derefPtr_live (p : Ptr) (s : State) (l : Loc) (s' : State) (h : (refLoc p).run s = .ok l s')
-    (hl : ∃ a, s'.allocs[l.alloc]? = some a ∧ a.live = true ∧ a.noObj = false) :
+function call before its first object, `liveAlloc`'s stop). S68: for pointers other than the start of an allocation. -/
+theorem derefPtr_live (p : Ptr) (hp : notStart p) (s : State) (l : Loc) (s' : State) (h : (refLoc p).run s = .ok l s')
+    (hl : ∃ a, s'.allocs[l.alloc]? = some a ∧ a.live = true ∧ a.noObj = false ∧ a.reusedBy = none) :
     (derefPtr p).run s = .ok l s' := by
-  obtain ⟨a, ha, hlive, hno⟩ := hl
-  rw [derefPtr_refLoc]
+  obtain ⟨a, ha, hlive, hno, hr⟩ := hl
+  rw [derefPtr_refLoc p hp]
   simp only [EStateM.run] at h ⊢
   simp only [bind, EStateM.bind]
   rw [h]
   simp [liveAlloc, getAlloc, bind, EStateM.bind, get, getThe, MonadStateOf.get, EStateM.get, ha, hlive, hno, pure,
     EStateM.pure]
 
-/-- A reference's glvalue changes no state and reads none: its result depends on the pointer value only. -/
-theorem refLoc_state (p : Ptr) (s : State) :
+/-- A reference's glvalue changes no state and reads none: its result depends on the pointer value only. S68: for pointers
+other than the start of an allocation (whose `canonStart` reads the allocation's `reusedBy`). -/
+theorem refLoc_state (p : Ptr) (hp : notStart p) (s : State) :
     ∃ r : Except Stop Loc, (refLoc p).run s = (match r with | .ok l => .ok l s | .error e => .error e s) := by
+  have hc := canonStart_notStart p hp
   cases p with
-  | null => exact ⟨.error (.undefined "indirection through a null pointer [expr.unary.op]/1"), rfl⟩
+  | null => exact ⟨.error (.undefined "indirection through a null pointer [expr.unary.op]/1"), by simp [refLoc, hc]; rfl⟩
   | elem a path i n =>
     by_cases h : i < n
-    · exact ⟨.ok { alloc := a, path := path ++ [i] }, by simp [refLoc, h] <;> rfl⟩
-    · exact ⟨.error (.undefined "indirection through a past-the-end pointer [expr.unary.op]/1"), by simp [refLoc, h] <;> rfl⟩
+    · exact ⟨.ok { alloc := a, path := path ++ [i] }, by simp [refLoc, hc, h] <;> rfl⟩
+    · exact ⟨.error (.undefined "indirection through a past-the-end pointer [expr.unary.op]/1"), by simp [refLoc, hc, h] <;> rfl⟩
   | whole a path past =>
     cases past
-    · exact ⟨.ok { alloc := a, path := path }, by simp [refLoc] <;> rfl⟩
-    · exact ⟨.error (.undefined "indirection through a past-the-end pointer [expr.unary.op]/1"), by simp [refLoc] <;> rfl⟩
+    · exact ⟨.ok { alloc := a, path := path }, by simp [refLoc, hc] <;> rfl⟩
+    · exact ⟨.error (.undefined "indirection through a past-the-end pointer [expr.unary.op]/1"), by simp [refLoc, hc] <;> rfl⟩
 
 /-- A reference designating an element of an allocation whose storage has ended (`live` false) is still a glvalue for
 that object: no undefined behavior at its evaluation ([dcl.ref]/6's note). -/
 theorem refLoc_dead (a : Nat) (path : List Nat) (i n : Nat) (h : i < n) (s : State) :
     (refLoc (.elem a path i n)).run s = .ok { alloc := a, path := path ++ [i] } s := by
-  simp [refLoc, h]
+  simp [refLoc, canonStart, h]
 
 theorem evalL_refGlv (fuel : Nat) (c : Ctx) (p : TExpr) :
     evalL (fuel + 1) c (.refGlv p) = (do let v ← evalR fuel c p; refLoc (← asPtr v)) := by

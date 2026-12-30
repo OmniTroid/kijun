@@ -1149,6 +1149,9 @@ struct ClassLayout {
   // The indices of its non-static data members of a const-qualified type or an array type of const elements,
   // in Layouts::constIdx ([basic.type.qualifier]/1; ClassLayout.constMembers).
   u32 constFrom = 0, constN = 0;
+  // S68: an implicit-lifetime class ([class.prop]/8; ClassLayout.implicitLifetime in Types.lean), whose objects implicit
+  // object creation can create ([intro.object]/13; createsAlive in machine.cpp).
+  bool implicitLifetime = false;
   bool isVirtualSlot(u32 k) const { return k < nbases && k < 64 && ((virtMask >> k) & 1); }
   u32 nvCellsN() const { return cellsN - vcells; }
   u32 nvEmptiesN() const { return emptiesN - vempties; }

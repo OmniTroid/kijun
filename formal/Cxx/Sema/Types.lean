@@ -212,6 +212,10 @@ structure ClassLayout where
   of const elements ([basic.type.qualifier]/1, /3): const objects in every object of the class, whose const
   semantics the machine applies ([dcl.type.cv]/4, `Eval.constInEffect`). -/
   constMembers : List Nat := []
+  /-- S68: an implicit-lifetime class ([class.prop]/8: an aggregate whose destructor is not user-provided, or a class with at
+  least one trivial eligible constructor and a trivial, non-deleted destructor; `Elab.ClassInfo.implicitLifetime`), whose
+  objects implicit object creation can create ([intro.object]/13, [basic.types.general]/8; `Eval.createsAlive`). -/
+  implicitLifetime : Bool := false
 
 namespace ClassLayout
 /-- The cells of a base class subobject of the class, its non-virtual part. -/
