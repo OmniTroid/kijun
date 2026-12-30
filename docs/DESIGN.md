@@ -487,6 +487,17 @@ command-line option:
   16, so a placement new-expression into such storage that the object fits is always aligned.
 - *The array allocation overhead* is the Itanium array cookie (S64's entry above, changed by S67).
 
+**[D] (S69) Policy entry of the addresses of storage roots**, no command-line option: the start of an object that is no region of
+another object's storage is aligned to the alignment of its type and to nothing more the machine relies on ([basic.align]/1 requires
+that much; where an implementation places a variable or a temporary beyond it is unspecified: Clang 21 and GCC 16 often align
+locals to 16, not always), except the storage of an allocation function call and of a single-object non-placement new-expression,
+aligned to the default new alignment or the alignment argument (S67's entry, `Alloc.storageAlign`; an array new-expression's array
+object may follow the array cookie, so only its type's alignment). A placement new-expression creating an object at offset `s` of
+such storage (MODEL.md 9.1's S69 [D], `storageBaseAlign`, `alignCase`) is aligned when the type's alignment divides both that
+alignment and `s`, undefined by [basic.align]/1 when `s` is not a multiple of the smaller of the two (misaligned at every address the
+policy allows), and a stop otherwise (the alignment depends on where the implementation placed the object): `unsigned char buf[4];
+new (buf) int` stops, `struct W { int pad; unsigned char c[8]; } w; new (w.c) int` runs.
+
 **[D] (S65) Policy entries of the nothrow and alignment forms**, none with a command-line option:
 - *Valid alignment values* ([new.delete.general]/1, [basic.align]/4: those of the fundamental types and an
   implementation-defined set): every power of two that `std::size_t` represents (`validAlignment`; C++
@@ -887,6 +898,22 @@ constant-evaluated, constant and not.
   the lifetime of the object there ended creates a new allocation for the same storage (`reuseAnew`, `Alloc.reuses`,
   `Alloc.reusedBy`), so that pointers into the old objects keep pointing to them ([basic.life]/10) while the pointer to the start
   follows the storage (`canonStart`).
+- **[D]** (S69) Regions of storage: S68's allocation of its own for the same storage, generalized. A placement new-expression whose
+  object has another type than the object at its placement argument, or lies at an offset no object of its type has, creates an
+  allocation of its own whose storage is a region of its storage root's (`Alloc.region`: the root, an allocation that is no region,
+  and the byte offset; the root's `Alloc.regions`), its size the new object's, its storage duration dynamic ([expr.new]/10), released
+  with the root's storage (`killOne`, C++ `killAlloc`), no destructor run; addresses, [expr.eq]/4's comparison and deallocation
+  work by the root and the offset (`regionBase`, `storageRoot`, `ptrCmp`, `deallocCall`). The objects of every allocation of the root
+  whose storage the region overlaps end their lifetimes but those the new object is nested within ([basic.life]/2, [intro.object]/3,
+  /4; `endOverlapping`, `Alloc.reused`, `Alloc.partly`), and an object of the new object's type with exactly that storage, within its
+  lifetime or not, is transparently replaced as S62 replaces one (`placeRegion`'s candidates, [intro.object]/2, [basic.life]/9). So
+  the old objects' names, pointers and references keep designating them ([basic.life]/10: not transparently replaceable), their uses
+  undefined, while every allocation without regions is unchanged (MODEL.md 9.1's S69 [D]). Considered: retyping the old allocation
+  (rejected: a pointer into the old object of a path the new type also has would designate the new object; an array of unsigned char
+  providing storage for two objects would need two types in one allocation), byte-level cells (deferred with step 4: objects keep one
+  cell per scalar; accesses to an object's storage through a type other than an object within its lifetime there stop, naming
+  object representations). The constant mode is untouched (no object of another type is transparently replaceable, so
+  [expr.const.core]/2's placement bullet applies as before).
 - Angelic rules (implicit object creation, integer-to-pointer) use
   candidate-set narrowing.
 - Evaluation contexts form a stack ([expr.const.reflect]/5). Effects on the
@@ -1373,7 +1400,9 @@ Where the work actually stands, and what was deliberately done out of order:
   allocation and deallocation functions by their operator-function-ids, with storage that holds no object and placement
   new-expressions creating its first object (S67), and implicit object creation in that storage, chosen at the first operation
   whose definedness depends on it, with placement new-expressions transparently replacing the objects chosen or, after their
-  lifetime ended, of another type (S68; byte-level storage below objects still deferred with step 4), and so is
+  lifetime ended, of another type (S68; byte-level storage below objects still deferred with step 4), and objects of another type
+  and at offsets in an object's storage, in regions of it, with the lifetimes their creation ends and arrays of unsigned char
+  providing storage (S69), and so is
   overloading of functions, member functions,
   constructors and assignment operators (S3, S4); templates are not.
 - Step 1 is built for what the subset uses (S6):

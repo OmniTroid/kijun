@@ -158,7 +158,8 @@ DESIGN.md, build order).
   floating-point bounds, `new T[]()`, and no zero-initialization of subobjects user-provided constructors initialize (S65,
   below); and array placement new-expressions in place of an array object of their type (S66, below); and calls of the
   replaceable global allocation and deallocation functions by their operator-function-ids, with storage that holds no object
-  (S67, below); and implicit object creation in that storage, chosen at the first operation that depends on it (S68, below).
+  (S67, below); and implicit object creation in that storage, chosen at the first operation that depends on it (S68, below); and
+  objects of another type and at offsets in an object's storage, created by placement new-expressions in regions of it (S69, below).
   `tests/run/run.py` checks each
   program's result against its expectation and against binaries built by the
   compilers.
@@ -1968,15 +1969,58 @@ DESIGN.md, build order).
   `derefPtr_refLoc`, `derefPtr_live`, `refLoc_state` restated for pointers other than an allocation's start (`notStart`,
   `canonStart_notStart`), `Formal/AllocCall.lean`'s `deallocCall_size` with `reusedBy` none; `constInit_mono` and the angelic lemma
   hold unchanged. No compiler deviation found.
-- Next: objects of other types and at offsets in an object's storage (storage below objects, byte-level: S66's four stops,
-  `later-new-array-placement-other-bound.cpp`, `-element-type`, `-non-array`, `-middle`; `later-placement-new-other-type.cpp`;
-  arrays of `unsigned char` and `std::byte` providing storage and their own implicit object creation,
-  `later-placement-new-unsigned-char-storage.cpp`; `later-operator-new-placement-offset.cpp`; the non-allocating call,
-  `later-operator-new-non-allocating-call.cpp`), with what S68 stops on (`later-implicit-object-*`: another type after the choice,
-  a placement new-expression of another type over a live object, a class with subobjects that are not of implicit-lifetime types,
-  arithmetic on classes that are not, arithmetic from a placed class object, the delete-expression of an implicitly created
-  array's element); then object representations through `unsigned char` (`later-implicit-object-representation.cpp`); then
-  `std::launder` (`later-placement-new-launder.cpp`); then the library's unit of `<new>` for `std::bad_array_new_length` without the header
+- Objects of another type and at offsets in an object's storage: placement new-expressions reusing a region of it (S69, DESIGN.md
+  components 1 and 7, MODEL.md 9.1, 9.4 and 14). A single or array placement new-expression whose placement argument points past the
+  end of an object, to an element other than an array's first, to an object of another type, or to a subobject of an object a reuse
+  ended (`regionWanted`; at run time only) creates its object in a region of its storage root's storage (`placeRegion`): beyond the
+  root's storage a stop, [basic.life]/12 as S62's; an object of its type with exactly that storage (within its lifetime or not, an
+  inactive union member included; a complete object, or a subobject whose containing object is within its lifetime) is replaced as
+  S62 replaces one ([intro.object]/2, [basic.life]/9, /10: `new (&p) int` is `p.a`, `new (&u.i) float` makes `u.f` active, `new (s.a +
+  2) int` is `s.b`); otherwise an allocation of its own (`Alloc.region`, the root's `Alloc.regions`), dynamic storage duration,
+  [basic.align]/1 against the policy's alignment of the root's start (`storageBaseAlign`, `alignCase`: misaligned at every address
+  undefined, depending on the address a stop; DESIGN.md component 1's S69 entry). The reuse ([basic.life]/2) ends every overlapping
+  object within its lifetime in every allocation of the root but those the new object is nested within ([intro.object]/3, /4: an
+  array of unsigned char providing storage and the objects it is a subobject of; `endOverlapping`, `regionSurvives`), with
+  `Alloc.ended`, `Alloc.reused` and, where a subobject outside the region stays, `Alloc.partly` entries; S62's and S66's own targets
+  end the other allocations' objects too (`endOthers`). Afterwards accesses, member function calls and delete-expressions of the old
+  objects are undefined ([basic.life]/7, /8), their implicit destruction [basic.life]/11's ([class.dtor]/18 for trivial destructors,
+  S61's [I]); a character-type access to them, a copy of an object part of whose storage was reused, and an access to a subobject of
+  a partly reused object whose storage was not ([I], docs/UNCLEAR.md, not decided) stop. Addresses are the root's ([expr.eq]/4 by the
+  offsets: the old and the new pointer compare equal), the root's storage ends its regions' (`killOne`, C++ `killAlloc`), a
+  delete-expression of an object in a region is S67's reading (a) with the root's block and size (`deleteRegion`, `deleteSize`).
+  [I] (docs/UNCLEAR.md) [basic.life]/10's window survives the reuse that ended the lifetime: `new (&i) float; new (&i) int(2); return
+  i;` is 2. [I] (docs/UNCLEAR.md) a past-the-end placement argument at the next member's address creates the object in that member's
+  storage. The union entry of S68 decided ([intro.object]/13 against [basic.life]/2, MODEL.md 9.4's S69 [I]): implicit object creation
+  begins no union member's lifetime, so an access through a member of an implicitly created union before any member is active is
+  undefined (`implicitActive`). The constant mode is unchanged (`regionWanted` false there; [expr.const.core]/2's placement bullet).
+  No event, read or schema field. Behaviour changes, old and new outcome: `later-placement-new-other-type.cpp` (stop) is
+  `placement-new-other-type.cpp` (exit 1); `later-new-array-placement-element-type.cpp`, `-non-array`, `-other-bound`, `-middle` (stops)
+  are `new-array-placement-other-element-type.cpp` (exit 6), `-non-array` (exit 5), `-other-bound` (exit 7), `-middle` (rewritten not to
+  read `buf[0]`, exit 5; the read is `later-storage-reuse-element-not-reused.cpp`); `later-placement-new-past-end.cpp` is
+  `placement-new-past-end-next-member.cpp` (exit 8); `later-implicit-object-placement-other-type-live.cpp` is
+  `implicit-object-placement-other-type-live.cpp` (exit 0); `later-operator-new-placement-offset.cpp` is
+  `operator-new-placement-offset.cpp` (exit 0); `later-implicit-object-union-pointer-write.cpp` is
+  `ub-implicit-object-union-pointer-write.cpp` (undefined); `later-placement-new-unsigned-char-storage.cpp` stops at the alignment
+  instead; every other outcome, message, layout and log of both tools is unchanged (snapshot compared). Tests: 26 run (the 8 lifted,
+  `storage-reuse-*`, `new-array-placement-other-class.cpp`), 9 ub- (one lifted), 5 later- (`later-storage-reuse-*`). `Formal/StorageReuse.lean`
+  (`endedCase_old`, `endedCase_none`, `killOne_old`, `killOne_regions`, `regionFits_within`, `alignCase_zero`, `alignCase_one`,
+  `regionSurvives_none`, `regionSurvives_provider`, `regionSurvives_keep`, `overlapObjs_ended`, `overlapObjs_disjoint`,
+  `exactObjs_outside`, `regionOf_none`, `regionBase_pure`, `reusedAlloc_reused`, `reusedAlloc_partly`) proves the cheap properties;
+  `Formal/NewDelete.lean`'s `killOne_other`, `killOne_live` restated (not a region of the killed root; `killRegions_other`),
+  `Formal/AllocCall.lean`'s `deallocCall_size` with `region` none, `Formal/AggRef.lean`'s `evalR_downcastRef` by `rfl` (the
+  evaluator's equation lemmas exceed the default heartbeats since the allocations' new fields); `constInit_mono` and every other
+  proof hold unchanged. Catalogue: `constexpr-placement-new-first-member` (GCC). docs/UNCLEAR.md: [basic.life]/10 after a reuse by
+  another type, [basic.life]/2 for a subobject of a partly reused object, [intro.object]/2 for a past-the-end placement argument,
+  [intro.object]/13's union entry decided, [expr.delete]/2's entry updated.
+- Next: implicit object creation in arrays of `unsigned char` and `std::byte` at the beginning of their lifetime ([intro.object]/16,
+  with the arrays' own storage provided for it) and in existing objects' storage by the non-allocating call
+  (`later-operator-new-non-allocating-call.cpp`), with S68's remaining stops (`later-implicit-object-*`: another type after the
+  choice, a class with subobjects that are not of implicit-lifetime types, arithmetic on classes that are not, arithmetic from a
+  placed class object, the delete-expression of an implicitly created array's element) and S69's (`later-storage-reuse-*`: a
+  subobject of a partly reused object if the draft settles it, base classes and bit-fields in the storage reused, a region beyond
+  the complete object; `later-placement-new-unsigned-char-storage.cpp`'s alignment, which `alignas` would settle); then object
+  representations through `unsigned char` (byte-level cells, DESIGN.md step 4: `later-implicit-object-representation.cpp`,
+  `later-storage-reuse-unsigned-char-representation.cpp`); then `std::launder` (`later-placement-new-launder.cpp`); then the library's unit of `<new>` for `std::bad_array_new_length` without the header
   (`later-new-array-bad-length-without-header.cpp`), with the library units preprocessed with the program's include guards of the
   implementation's headers (DESIGN.md component 12); a type with new-extended alignment (with `alignas`, /20's second
   resolution); later bounds other than literals

@@ -2211,6 +2211,70 @@ untouched (`Formal/ImplicitObj.lean`: `resolveAt_path`, `resolveAt_noCall`, `can
 `startForArith_noCall`, `implicitActive_explicit`), and every earlier outcome, message, layout and log of both tools is unchanged
 but those of the programs that stopped on these operations.
 
+**[D]** (S69) Objects of another type and at offsets in an object's storage: regions of storage (DESIGN.md component 7's S69 [D]).
+A single or array placement new-expression whose placement argument points past the end of an object, to an element other than
+an array's first (an array), to an object of another type, or to a subobject of an object whose lifetime a reuse ended
+(`regionWanted`; at run time only, in an allocation that is live, not const and no part of S68's reuse chains) creates its object
+in a region of an object's storage (`placeRegion`): the bytes of the storage root (an allocation that is no region: a variable, a
+temporary, a non-placement new-expression's or an allocation function call's storage) from the address the argument represents
+(`regionBase` plus `ptrOffset`), the new object's size. In order: a region beyond the root's storage stops (`regionFits`; as S67's
+object larger than the storage, the draft naming no rule); a const complete object with static or automatic storage duration is
+undefined ([basic.life]/12, S62's check), a const object a placement new-expression created stops; then, if an object of the new
+object's type has exactly that storage in an allocation of the root (`exactObjs`, within its lifetime or not, an inactive member of a
+union included: [intro.object]/2's "which may or may not be within its lifetime"), a complete object or a subobject whose containing
+object is within its lifetime, the new object is that object, S62's or S66's reuse there (`placeAt`, `reuseAt`; [intro.object]/2's
+corresponding direct subobject, or [basic.life]/9's transparent replacement of a complete object, so names, pointers and references
+to it designate the new object, /10); two such a stop. Otherwise the new object is a complete object with dynamic storage duration
+([expr.new]/10): [basic.align]/1 ("Attempting to create an object in storage that does not meet the alignment requirements of the
+object's type is undefined behavior") is checked against the policy's alignment of the root's start (DESIGN.md component 1's S69
+entry, `storageBaseAlign`, `alignCase`): undefined where the address is misaligned whatever the root's address, a stop where that
+depends on it; then an allocation of its own (`Alloc.region`: the root and the offset; the root's `Alloc.regions` lists it), its
+cells indeterminate ([basic.indet]/1). Before the new-initializer ([basic.life]/2, "storage is considered reused after it is returned
+from the allocation function"), every object within its lifetime in an allocation of the root whose storage overlaps the region ends
+its lifetime, no destructor run ([basic.life]/2's "is reused by an object that is not nested within o", /6; `endOverlapping`), but
+those the new object is nested within ([intro.object]/4: as a subobject, the objects at or above the place it replaces, and the arrays
+of unsigned char within their lifetime that contain the storage of the complete object it is, or is a subobject of, which provide it
+storage, [intro.object]/3, with the objects they are subobjects of; `regionSurvives`): each ending is an `Alloc.ended` entry and an
+`Alloc.reused` one, and an `Alloc.partly` one where a subobject within its lifetime of the object lies outside the region; overlapped
+elements of a providing array end ([intro.object]/3's note), the array does not; an object under construction or destruction there
+stops. S62's and S66's own targets end the other allocations' overlapping objects the same way (`endOthers`; nothing where the root
+has no region allocation, so every earlier program is unchanged). Afterwards: an access to an object a reuse ended, or within one, is
+undefined (`checkEnded`: [basic.life]/2, /8; a glvalue of a character type a stop, which may access the new object's representation,
+[basic.lval]/11), a member function call too ([basic.life]/7), a delete-expression of a pointer to one ([basic.life]/7's first
+bullet), and its implicit destruction where it is of class type ([basic.life]/11 for a non-trivial destructor, [class.dtor]/18 for a
+trivial one as S61's [I]); a copy of an object part of whose storage was reused stops. Addresses are the root's: [expr.eq]/4 compares
+the offsets in the root's storage, so the old and the new object's pointers at one address compare equal (`storageRoot`, `ptrCmp`),
+while relational comparisons and differences between two allocations stay unspecified and undefined as between any two complete
+objects; arithmetic is within the new object ([expr.add]/4). The root's storage ends its region allocations' (`killOne`, C++
+`killAlloc`), no destructor run. A delete-expression of an object in a region: the root decides, as S67's placement (reading (a) of
+docs/UNCLEAR.md's [expr.delete]/2 entry): of a single-object new-expression's or an operator new call's storage, the destructor and
+then `operator delete(void*, std::size_t)` with the block's address and the deleted object's size, undefined where the object is not
+at the block's start or its size is not the one the allocation function was passed ([new.delete.single]/10, /11; `deleteSize`),
+otherwise the root's storage deallocated with every object in it; of automatic, static or temporary storage undefined by /2; of an
+array new-expression's or operator new[]'s storage a stop (`deleteRegion`, `deleteArrayReuse`). A deallocation function called with a
+pointer into a region at its root's start deallocates the root (`deallocCall`). [D] Considered: S68's allocation of its own for the
+same storage, generalized (taken: a region allocation is that, at any offset, `reuseAnew` kept for its case at the start of an
+allocation function call's storage, where no region allocation exists); retyping the old allocation (rejected as S68 did: a pointer
+into the old object, of a path that is a path of the new type too, would designate the new object, against [basic.life]/10, and one
+allocation cannot hold two objects' cells where an array of unsigned char provides storage); byte-level cells (deferred with DESIGN.md
+step 4: the objects keep one cell per scalar, and no access through another type than an object's own reads bytes). **[I]**
+(docs/UNCLEAR.md) [basic.life]/10's window is not closed by the reuse that ends the lifetime, nor by an intervening object of another
+type: `int i; new (&i) float(1); new (&i) int(2);` and `i` designates the new int (the [ptr.launder] example's reading; Clang and GCC
+agree). **[I]** (docs/UNCLEAR.md, not decided) whether a subobject whose own storage was not reused is within its lifetime after a
+reuse ended its complete object's (`p.a` after `new (&p.b) float`; `buf[0]` after `new (buf + 1) int[1]`): an access to it, a member
+function call for it and a delete-expression of it stop (`Alloc.partly`, `endedCase`, `partlyStop`). **[I]** (docs/UNCLEAR.md) a
+placement argument past the end of a subobject that represents the address of the next one creates the object in that one's storage
+([intro.object]/2 is about storage): `new (s.a + 2) int` for `struct S { int a[2]; int b; }` is `s.b`'s corresponding direct
+subobject (Clang and GCC agree); in a constant expression it is [expr.const.core]/2's bullet, whose condition is about the pointer.
+[D] By [intro.object]/2 an object created exactly in the storage of an inactive member of a union of its type is that member, so
+`new (u.c) int` for `union { unsigned char c[8]; int i; }` with `c` active makes `i` the active member, not an object `c` provides
+storage for; an array of unsigned char provides storage where no object of the new object's type has exactly that storage. Not
+modelled (stops, each naming its case): classes with base classes or bit-fields in the storage reused, a region beyond the root's
+storage, an address whose alignment depends on the root's, an object under construction or destruction in it, storage of S68's reuse
+chains, a const object a placement new-expression created there, object representations, `std::launder`, implicit object creation
+in arrays of unsigned char and in existing storage. An allocation without region allocations and without `Alloc.reused` entries
+behaves exactly as before (`Formal/StorageReuse.lean`).
+
 **[D]** (S65) Zero-initialization before aggregate initialization (S64's found, not fixed, now fixed): an element or member
 copy-initialized from `{}` whose class has a user-provided default constructor, or initialized by an initializer-clause through
 a user-provided constructor, is not zero-initialized ([dcl.init.general]/9.1): the step `TExpr.uninit` marks it (C++ `TK::Uninit`),
@@ -3536,16 +3600,26 @@ delete-expression of an implicitly created object a placement new-expression may
 creation would decide). So Lemma A1's direction holds: no undefined behaviour is reported that some choice of implicitly created
 objects would make defined. A choice in hindsight (`implicitAround`: the scalar a placement new-expression created first becomes
 the first element of an implicitly created array when arithmetic needs it) is a member of `K` too, the call having created the
-array and the new object its element by [intro.object]/2. What it does not cover (stops, CLAUDE.md "Next"): objects of other types
-or at offsets in an object's storage (byte-level storage below objects, S66's four stops, arrays of `unsigned char` and
-`std::byte` providing storage and their own implicit object creation, `later-operator-new-placement-offset.cpp`), object
-representations through `unsigned char`, the second type a program uses at the start when the first choice excluded it but `K`
+array and the new object its element by [intro.object]/2. What it does not cover (stops, CLAUDE.md "Next"): since S69 objects of
+other types and at offsets in an object's storage are created (9.1's S69 [D]: a placement new-expression over a live implicitly
+created object, `implicit-object-placement-other-type-live.cpp`, ends it, any choice's object there ending too, and one at an offset
+in the array chosen, `operator-new-placement-offset.cpp`, ends the elements it overlaps, which no choice of `K` could keep within
+their lifetime but an array of unsigned char providing storage, which a char array chosen first excludes), but arrays of `unsigned
+char` and `std::byte` creating objects implicitly at the beginning of their lifetime ([intro.object]/16), object representations
+through `unsigned char`, the second type a program uses at the start when the first choice excluded it but `K`
 did not, `std::launder`, the non-allocating form called explicitly, implicit object creation by anything but an allocation
 function call; and S67's [I] on a placement new-expression's own invocation of `operator new(std::size_t, void*)` (the empty set)
 stands. [I] (docs/UNCLEAR.md) An aggregate whose destructor is deleted on its first declaration is an implicit-lifetime class by
 [class.prop]/8 (its destructor is not user-provided, [dcl.fct.def.default]/5), against the informative example of
-[ub:intro.object.implicit.pointer]; Clang and GCC agree. [I] (docs/UNCLEAR.md, not decided) whether implicit object creation can
-create a union with an active member ([intro.object]/13 against [basic.life]/2's list): the machine stops where the readings differ.
+[ub:intro.object.implicit.pointer]; Clang and GCC agree. [I] (docs/UNCLEAR.md, not decided in S68) whether implicit object creation
+can create a union with an active member ([intro.object]/13 against [basic.life]/2's list): the machine stopped where the readings
+differ. **[I]** (S69, docs/UNCLEAR.md, decided) It cannot: [basic.life]/2's list of the ways a union member's lifetime begins is
+exhaustive and names [obj.lifetime], whose `std::start_lifetime_as` is an implicit object creation of its own, and not
+[intro.object]/13's; an `int` created in the storage of an inactive member of the union, which is within its lifetime, would be that
+member by [intro.object]/2, whose lifetime [basic.life]/2 does not begin, so no member of `K` has an active member. So `K` restricted by
+an access or member function call through a member before any member is active is empty: undefined (`implicitActive`;
+`ub-implicit-object-union-pointer-write.cpp`, before a stop), an assignment nominating the member making it active as anywhere
+([class.union.general]/5).
 
 ### 9.5 What the reference executor establishes
 
@@ -5058,6 +5132,16 @@ Destructors and the end of lifetimes (`destroyObj`, `fullExprD` and `destroyAll`
   what a pointer to the storage's start designates (`resolveAt`, `startPtrAs`, `normStart`, `canonStart`), which uses through
   another type are undefined (`unrelatedAt`), and the storage reused by a placement new-expression of another type (`reuseAnew`,
   `Alloc.reusedBy`, `Alloc.reuses`): a debt for the IR (DESIGN.md step 4), whose memory model would hold the candidate set.
+- **[D]** (S69) Objects of another type and at offsets in an object's storage. Semantic analysis is unchanged: no node, table, event,
+  read or schema field. The machine: 9.1's S69 [D] (`Alloc.region`, `.regions`, `.reused`, `.partly`; C++ `Alloc::region`,
+  `regionOff`, `regions` in `Machine::regionLinks`, `reused`, `partly` in `endedEntries`; `placeRegion`, `regionWanted`, `endOverlapping`,
+  `endOthers`, `overlapObjs`, `exactObjs`, `endedCase`, `killAlloc`). What the machine decides: whether a placement new-expression
+  creates its object in place of one of its type or in a region of an object's storage, which lifetimes its creation ends
+  (`regionSurvives`: nested within by subobject or by an array of unsigned char providing storage), where an access to a subobject of a
+  partly reused object stops, the alignment the policy guarantees a storage root's start (`storageBaseAlign`), and the delete-expression
+  of an object in a region (`deleteRegion`, `deleteSize`): a debt for the IR (DESIGN.md step 4), whose memory model would hold bytes
+  below objects. The constant mode is unchanged: `regionWanted` is false there, so every such placement new-expression is
+  [expr.const.core]/2's bullet as before (no object of another type is transparently replaceable).
 - A pure-specifier on a destructor or another
   member function that is not virtual is ill-formed ([class.mem.general]/17); since a function is
   virtual also by overriding ([class.virtual]/1), that is decided at the class's closing brace
@@ -8015,7 +8099,9 @@ Interim simplifications, each to be replaced as the build order advances:
   (S68) implicit object creation's choice in such storage, made at the first operation that depends on it (`implicitChoose`,
   `implicitAround`), what a pointer to the storage's start designates (`resolveAt`, `startPtrAs`, `normStart`, `canonStart`), the
   uses through another type it calls undefined (`unrelatedAt`), and the storage a placement new-expression of another type
-  reused (`reuseAnew`);
+  reused (`reuseAnew`); (S69) the objects of another type or at offsets placement new-expressions create in regions of an object's
+  storage (`placeRegion`), the lifetimes their creation ends (`endOverlapping`), the stops on subobjects of partly reused objects,
+  and the alignment of a storage root's start (`storageBaseAlign`);
   that an object with static storage duration of class type that a constructor initializes
   dynamically starts Unconstructed, from `TGlobal.unconstructed`, and the places of a plan of
   destruction's states (before the body, after `DtorPlan.members` of its parts, at the end);
