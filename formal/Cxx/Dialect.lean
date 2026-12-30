@@ -1458,6 +1458,11 @@ def catalogue : List Entry := [
     standard := "A placement argument `&p` for a local `struct P { int a; int b; } p` points to `p`, which is not transparently replaceable by an `int` (not of its type), so `new (&p) int(5)` is not a core constant expression, though at run time the new object becomes `p.a`, its corresponding direct subobject ([intro.object]/2; S69)."
     behavior := "GCC 16 accepts the static_assert-declaration (`p.a == 5`); Clang 21 rejects it."
     switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "constexpr-void-pointer-interconvertible-member", kind := .extension, rules := ["[expr.const.core]/2", "[expr.static.cast]/12"]
+    standard := "A conversion from `void*` to `int*` of a pointer to `s` of `struct S { int a; }` is not a core constant expression: the operand points to an object whose type `S` is not similar to `int`, though the result points to `s.a`, pointer-interconvertible with `s` (S70)."
+    behavior := "GCC 16 accepts the static_assert-declaration (`*p == 3`); Clang 21 rejects it."
+    switch := none
     clang := .lacks probed, gcc := .has probed, msvc := .unknown }
 ]
 

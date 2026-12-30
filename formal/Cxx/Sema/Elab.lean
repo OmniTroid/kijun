@@ -885,6 +885,11 @@ inductive NotConstant where
   ([basic.life]/9: another type, a base class subobject, a const complete object, a subobject of an object outside its
   lifetime, past the end of an object; S62). -/
   | placementNew
+  /-- [expr.const.core]/2: "a conversion from a prvalue P of type "pointer to cv void" to a type "cv1 pointer to T", where T
+  is not cv2 void, unless P is a null pointer value or points to an object whose type is similar to T": in the machine's
+  constant mode, a `static_cast` from `void*` whose operand points past the end of an object, to no object, or to an object
+  of a type not similar to the target's (S70; before S70 not checked, so an access through another type was evaluated). -/
+  | voidPtr
   /-- [expr.const.init]/2, /3: the result of the constant mode points to or past an object with dynamic storage duration
   (S63), which is never constexpr-referenceable (/2 names static and automatic storage duration only); an object a
   new-expression of the evaluation created whose storage a delete-expression of the evaluation deallocated (one not
@@ -5390,6 +5395,7 @@ def NotConstant.message : NotConstant → String
   | .virtualUnknown => "it invokes a virtual function for an object whose dynamic type is constexpr-unknown, an object that is not usable in constant expressions ([expr.const.core]/2, /9)"
   | .destruction => "it invokes a destructor, or calls a pseudo-destructor, for an object whose lifetime did not begin within its evaluation ([expr.const.core]/2)"
   | .placementNew => "it evaluates a placement new-expression whose placement argument does not point to an object transparently replaceable by the object the new-expression creates ([basic.life]/9) in storage whose duration began within its evaluation ([expr.const.core]/2)"
+  | .voidPtr => "it converts a pointer to void that is not a null pointer value and does not point to an object whose type is similar to the target type ([expr.const.core]/2, [expr.static.cast]/12)"
   | .newStorage => "it evaluates a new-expression whose allocated storage is not deallocated within its evaluation ([expr.const.core]/2)"
   | .deleteStorage => "it evaluates a delete-expression that does not deallocate a region of storage allocated within its evaluation ([expr.const.core]/2)"
   | .dynamicResult => "its result points to or past an object with dynamic storage duration, which is not constexpr-referenceable where the result is used ([expr.const.init]/2, /3, [basic.compound]/6)"

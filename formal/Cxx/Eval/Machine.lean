@@ -677,9 +677,66 @@ def interconvertible (L : Layouts) (root : Ty) (path : List Nat) : List (List Na
       | _ => [p]
   down 1000 (up path.length path)
 
-def isCharTy : Ty → Bool
-  | .basic .char | .basic .schar | .basic .uchar => true
+/-- S70: the types [basic.lval]/11 lets a glvalue of access an object of any type through: `char` and `unsigned char` (its
+third bullet; `std::byte` is outside the subset). Not `signed char` ([basic.fundamental]/1 makes it a signed integer type, which
+the bullet does not name; before S70 `isCharTy` included it). -/
+def accessChar : Ty → Bool
+  | .basic .char | .basic .uchar => true
   | _ => false
+
+/-- S70: the narrow character types ([basic.fundamental]/7: `char`, `signed char`, `unsigned char`, `char8_t`), whose object
+representation is their value representation, one byte in which each bit pattern represents a distinct value: the value an
+access through `char` or `unsigned char` reads of such an object is the value of that type whose representation is the
+object's ([basic.fundamental]/3, /6, /7, /9), so no object representation needs to be modelled for it. -/
+def narrowCharB : Basic → Bool
+  | .char | .schar | .uchar | .char8 => true
+  | _ => false
+
+/-- S70: [basic.fundamental]/2: the signed or unsigned integer type corresponding to a standard integer type (`char`, which is
+neither, [basic.fundamental]/7, corresponds to none: MODEL.md 9.1's S70 [I], docs/UNCLEAR.md). -/
+def correspondingB : Basic → Option Basic
+  | .schar => some .uchar | .uchar => some .schar | .short => some .ushort | .ushort => some .short
+  | .int => some .uint | .uint => some .int | .long => some .ulong | .ulong => some .long
+  | .llong => some .ullong | .ullong => some .llong
+  | _ => none
+
+/-- S70: how an access through a glvalue of the scalar type `tref` to an object of the scalar type `tobj` stands by
+[basic.lval]/11 ([defns.access]: a read or a modification). -/
+inductive TypeAccess where
+  /-- `tref` similar to `tobj` ([conv.qual]/2): the object's value, unchanged. -/
+  | same
+  /-- `tref` the signed or unsigned type corresponding to `tobj`, or `char` or `unsigned char` with `tobj` a narrow character
+  type: type-accessible, and the value read is the one of `tref` with the object's representation, the value written the one
+  of `tobj` with the glvalue's value's representation (`accessValue`). -/
+  | value
+  /-- `tref` `char` or `unsigned char` and `tobj` another type: type-accessible, an access to the object representation, which
+  the machine does not model (build order step 4): a stop. -/
+  | repr
+  /-- Not type-accessible: undefined. -/
+  | bad
+  deriving DecidableEq, Repr
+
+/-- S70: [basic.lval]/11 for an access through a glvalue of the scalar type `tref` to an object of the scalar type `tobj`:
+"An object of dynamic type T_obj is type-accessible through a glvalue of type T_ref if T_ref is similar ([conv.qual]) to: T_obj,
+a type that is the signed or unsigned type corresponding to T_obj, or a char, unsigned char, or std::byte type". -/
+def typeAccess (tref tobj : Ty) : TypeAccess :=
+  if Overload.similar (unqual tref) (unqual tobj) then .same
+  else match unqual tref, unqual tobj with
+    | .basic r, .basic o =>
+      if correspondingB o == some r then .value
+      else if accessChar (.basic r) then (if narrowCharB o then .value else .repr)
+      else .bad
+    | r, _ => if accessChar r then .repr else .bad
+
+/-- S70: the value of type `to` with the representation the value `v` of type `fr` has, for `typeAccess`'s `.value` cases: by
+[basic.fundamental]/3 (a value of a signed integer type and the value of the corresponding unsigned type congruent to it modulo
+2^N have the same representation, N the width both have, /2) and /6, /7, /9 (`char` and `char8_t` represent each value as their
+underlying types do, and every type involved has width 8): the value of `to` congruent to `v` modulo 2^N (`convertInt`). Every
+other value unchanged. -/
+def accessValue (t : Target) (fr to : Ty) (v : Val) : Val :=
+  match unqual fr, unqual to, v with
+  | .basic f, .basic o, .int x => if f == o then v else .int (convertInt t o x)
+  | _, _, v => v
 
 /-! S68: implicit object creation in the storage an allocation function call returned ([intro.object]/13, /14, /16), chosen at
 the first operation whose definedness depends on the objects created (MODEL.md 9.1's S68 [D], 9.4's S68 [I]). -/
@@ -731,12 +788,14 @@ lifetime at that address, whatever objects implicit object creation created ([in
 lifetimes have one address only if one is nested within the other or one is a subobject of zero size ([intro.object]/9), so an
 object of such a type would be `here`, one of its subobjects or one it is nested within, of which none is of a type related to
 `ty` (neither type is that of a subobject of the other, nor its signed or unsigned counterpart, [basic.lval]/11) and none of
-zero size (no empty class), and `ty` is not a character type, through which an object's representation is accessed. -/
+zero size (no empty class), and `ty` is not `char` or `unsigned char`, through which an object's representation is accessed
+([basic.lval]/11), nor `here` `unsigned char`, an array of which may provide storage for an object nested within it
+([intro.object]/3; S70: before, any character type for both). -/
 def unrelatedAt (L : Layouts) (here ty : Ty) : Bool :=
   let empty (t : Ty) : Bool := (subTypes L 1000 t).any fun x => match x with
     | .classT id => ((L.cls? id).map (·.empty)).getD true
     | _ => false
-  !isCharTy (unqual ty) && !isCharTy (unqual here) && !empty here && !empty ty &&
+  !accessChar (unqual ty) && unqual here != .basic .uchar && !empty here && !empty ty &&
     !(subTypes L 1000 here).contains ((subTypes L 1000 ty).headD ty) &&
     !(subTypes L 1000 ty).contains ((subTypes L 1000 here).headD here)
 
@@ -811,7 +870,10 @@ def resolveAt (l : Loc) (ty : Ty) : M Loc := do
     | .array .. => [0]
     | _ => []
   let starts : List (List Nat) := [] :: (if first == [] then [] else [first]) ++ interconvertible L al.ty first
-  match starts.find? (fun q => unqual (L.typeAt al.ty q) == T) with
+  -- S70: else a scalar object there that is type-accessible through the glvalue by its value ([basic.lval]/11: the signed or
+  -- unsigned type corresponding to it, char or unsigned char on a narrow character type; `typeAccess`)
+  match starts.find? (fun q => unqual (L.typeAt al.ty q) == T) <|>
+      starts.find? (fun q => typeAccess T (L.typeAt al.ty q) == .value) with
   | some q => pure { alloc := a, path := q }
   | none =>
     let here := L.typeAt al.ty first
@@ -819,9 +881,13 @@ def resolveAt (l : Loc) (ty : Ty) : M Loc := do
       ub "[basic.lval]/11, [basic.life]/8" "an access, member access or member function call through a glvalue of a type that no object at the start of the storage an allocation function returned is type-accessible through: whatever objects implicit object creation created there, none of such a type is within its lifetime at that address ([intro.object]/9, /13)"
     stop (.notYet "an access through a glvalue of another type than the object at the start of the storage an allocation function returned, which implicit object creation or a placement new-expression created there, where an object of that type may be within its lifetime there ([intro.object]/13, [basic.lval]/11), is not in the reference yet")
 
-/-- [basic.lval]/11: an object is accessed through a glvalue of its own type. A scalar
-glvalue for a class or array object would access its object representation, which the
-machine does not model; with a character type that is allowed, otherwise undefined. -/
+/-- [basic.lval]/11: an object is type-accessible through a glvalue of its own type. A scalar glvalue for a class or array
+object would access its object representation, which the machine does not model; with `char` or `unsigned char` that is
+allowed (S70: not `signed char`, which /11 does not name), otherwise undefined. S70: a scalar object through a scalar glvalue by
+`typeAccess` (before S70 every such access was accepted, its value read and written unconverted: a bug since the first commit,
+MODEL.md 9.1's S70 entry): similar types, and the corresponding signed or unsigned type and `char` or `unsigned char` on a
+narrow character type, whose values `accessValue` converts; `char` or `unsigned char` on another type a stop (its object
+representation); every other type undefined. -/
 def checkAccess (a : Alloc) (l : Loc) (ty : Ty) : M Unit := do
   let L := (← get).layouts
   let bad : M Unit := ub "[basic.lval]/11" "access to an object through a glvalue of an unrelated type"
@@ -829,8 +895,14 @@ def checkAccess (a : Alloc) (l : Loc) (ty : Ty) : M Unit := do
   | .classT x, .classT y => if x == y then pure () else bad
   | .classT _, _ => bad
   | _, .classT _ | _, .array .. =>
-    if isCharTy ty then stop (.limit "access to the object representation is not modelled") else bad
-  | _, _ => pure ()
+    if accessChar (unqual ty) then stop (.limit "access to the object representation is not modelled") else bad
+  -- a reference, which is not an object ([dcl.ref]/1): the machine reads the cell holding what it refers to
+  | _, .ref .. => pure ()
+  | _, here =>
+    match typeAccess ty here with
+    | .same | .value => pure ()
+    | .repr => stop (.notYet "an access to an object of a scalar type other than a narrow character type through a glvalue of type char or unsigned char, which accesses its object representation ([basic.lval]/11, [basic.types.general]/4), is not in the reference yet")
+    | .bad => ub "[basic.lval]/11" "access to an object of a scalar type through a glvalue of a scalar type through which it is not type-accessible: not similar to the object's type, to the signed or unsigned type corresponding to it, or to char or unsigned char"
 
 /-- The cells of a class object being copied. [class.copy.ctor]/15, [class.copy.assign]/12:
 the copy is memberwise, so each scalar is read; an erroneous value is erroneous behavior
@@ -894,7 +966,7 @@ def checkEnded (a : Alloc) (l : Loc) : M Unit := do
     -- S69: storage a placement new-expression's object not nested within it reused (`Alloc.reused`); through a glvalue of a
     -- character type, an access to the new object's representation perhaps ([basic.lval]/11), not modelled
     else if a.reused.any (·.isPrefixOf l.path) then
-      if isCharTy (unqual ((← get).layouts.typeAt a.ty l.path)) then
+      if accessChar (unqual ((← get).layouts.typeAt a.ty l.path)) then
         stop (.notYet "an access through a glvalue of a character type to an object whose storage a placement new-expression reused for another object, which may access that object's representation ([basic.lval]/11), is not in the reference yet")
       ub "[basic.life]/2, /8" "access to an object whose storage a placement new-expression reused for an object not nested within it: its lifetime has ended, and the glvalue does not refer to the new object, which does not transparently replace it ([basic.life]/9, /10)"
     else ub "[basic.life]/8" "access to an object after an explicit destructor call or a pseudo-destructor call ended its lifetime"
@@ -1487,7 +1559,9 @@ def readAt (l : Loc) (ty : Ty) : M Val := do
         return ← ub "[basic.indet]/2" "read of an indeterminate value: an object with dynamic storage duration a new-expression created ([expr.new]/10, [basic.indet]/1) whose initialization wrote no value"
       return ← ub "[basic.indet]/2" "read of an indeterminate value: an object a placement new-expression created ([expr.new]/10, [basic.indet]/1; MODEL.md 9.1 [I]) whose initialization wrote no value, or read before its initialization ([basic.life]/2)"
     match a.cells[i]? with
-    | some (some v) => pure v
+    -- S70: through the corresponding signed or unsigned type, or char or unsigned char on a narrow character type
+    -- ([basic.lval]/11, `typeAccess`), the value of the glvalue's type with the object's representation
+    | some (some v) => pure (accessValue (← get).target (L.typeAt a.ty l.path) ty v)
     | some none =>
       match a.ty, l.path with
       -- a reference variable named in its own initializer, before its lifetime begins ([basic.life]/3, /5;
@@ -1511,7 +1585,7 @@ def readUChar (l : Loc) : M Val := do
   let i := L.cellIndex a.ty l.path
   modify fun s => { s with reads := (l.alloc, location L a.ty i) :: s.reads }
   match a.cells[i]? with
-  | some (some v) => pure v
+  | some (some v) => pure (accessValue (← get).target (L.typeAt a.ty l.path) (.basic .uchar) v)   -- S70, as `readAt`
   | some none =>
     -- S62: an indeterminate value (`Alloc.indet`), which the cells do not tell from an erroneous one
     if a.indet.contains i then stop (.notYet "an indeterminate value of unsigned char type as the right operand of an assignment is not in the reference yet")
@@ -1551,7 +1625,9 @@ def writeAt (l : Loc) (ty : Ty) (v : Val) : M Unit := do
   -- [expr.pre.incr]); initialization is not one (`storeVal`)
   if constInEffect (← get).layouts a l.path then
     ub "[dcl.type.cv]/4" "modification of a const object during its lifetime"
-  storeVal l v
+  -- S70: through the corresponding signed or unsigned type, or char or unsigned char on a narrow character type
+  -- ([basic.lval]/11, `typeAccess`), the value of the object's type with the representation of the value written
+  storeVal l (accessValue (← get).target ty ((← get).layouts.typeAt a.ty l.path) v)
 
 /-- An order of evaluation that semantic analysis did not decide (`Sequencing.lean`). -/
 def undecided {α : Type} : M α := stop (.internal "an order of evaluation that semantic analysis did not decide")
@@ -1686,10 +1762,25 @@ def ptrOffset (t : Target) (L : Layouts) (root : Ty) : Ptr → Nat
     L.offsetOf t root path + (if past then (L.sizeAlign t (L.typeAt root path)).1 else 0)
   | .null => 0
 
+/-- S70: [expr.const.core]/2's conversion bullet for a pointer to void `p` converted to a pointer to `to`: "P is a null pointer
+value or points to an object whose type is similar to T" ([conv.qual]/2); a pointer past the end of an object, or into
+storage whose duration ended, points to no object. -/
+def voidPtrOk (to : Ty) (p : Ptr) : M Bool := do
+  match allocOf p, objectPath p with
+  | none, _ => pure true
+  | some _, none => pure false
+  | some ai, some path =>
+    let a ← getAlloc ai
+    pure (a.live && Overload.similar (unqual ((← get).layouts.typeAt a.ty path)) (unqual to))
+
 /-- `static_cast` from a pointer to void to a pointer to `to`, [expr.static.cast]/12. -/
 def fromVoid (t : Target) (to : Ty) (p : Ptr) : M Ptr := do
   -- S68: the start of storage reused for an object of another type is the start of what is there now
   let p ← canonStart p
+  -- S70: in the constant mode, [expr.const.core]/2's bullet: the null pointer value or a pointer to an object whose type is
+  -- similar to the target's (`NotConstant.voidPtr`; before S70 not checked)
+  if ← inConst then
+    if !(← voidPtrOk to p) then notConst .voidPtr
   match allocOf p with
   | none => pure p
   | some ai =>
@@ -1818,10 +1909,39 @@ def startForArith (p : Ptr) (ety : Ty) (k : Int) : M Ptr := do
       else return p
   | _ => pure p
 
+/-- S70: [expr.add]/6: "For addition or subtraction, if the expressions P or Q have type "pointer to cv T", where T and the
+array element type are not similar, the behavior is undefined": the array element type of the array `p` points into or past,
+or the type of the object it points to or past that is not an array element ([basic.compound]/3: such an object is considered
+the element of an array of one element), against the pointer's type `ety`; with `ety` `char` or `unsigned char` a stop (the
+object representation's bytes, which [expr.add]/6 makes undefined by its letter, the machine not modelling them: build order
+step 4); the null pointer value nothing. Before S70 not checked (with S70's counterpart reads, the draft's example would have
+run). -/
+def addSimilar (p : Ptr) (ety : Ty) : M Unit := do
+  let L := (← get).layouts
+  let et? : Option Ty ← match p with
+    | .null => pure none
+    | .elem a path _ _ => do
+      match L.typeAt (← getAlloc a).ty path with
+      | .array _ e _ => pure (some e)
+      | e => pure (some e)
+    | .whole a path _ => do
+      let al ← getAlloc a
+      -- the start of storage an allocation function call returned, which each use reads by its type (S68's `resolveAt`,
+      -- `startForArith`)
+      if path == [] && al.call.isSome then pure none else pure (some (L.typeAt al.ty path))
+  match et? with
+  | none => pure ()
+  | some et =>
+    if !Overload.similar (unqual ety) (unqual et) then
+      if accessChar (unqual ety) then
+        stop (.notYet "pointer arithmetic on a pointer to char or unsigned char into or past an object of another type, which steps through its object representation ([expr.add]/6, [basic.lval]/11), is not in the reference yet")
+      ub "[expr.add]/6" "pointer arithmetic on a pointer to a type not similar to the type of the array element, or the object, it points to or past"
+
 /-- Pointer arithmetic, [expr.add]/4, on a pointer of type "pointer to `ety`" (S68: for implicit object creation's choice,
-`startForArith`). -/
+`startForArith`; S70: [expr.add]/6, `addSimilar`). -/
 def ptrAdd (p : Ptr) (k : Int) (ety : Ty) : M Ptr := do
   let p ← startForArith (← canonStart p) ety k
+  addSimilar p ety
   match p with
   | .null => if k == 0 then pure .null else ub "[expr.add]/4" "arithmetic on a null pointer"
   | .elem a path i n =>

@@ -1247,7 +1247,7 @@ struct ExcBase;
 // reference yet (Unknown, TempResult, TempPtr, DynUnknownVia, ConstexprCall, NotYet; NotConstant.stops). StaticVar,
 // Limit, Operation and NotYet are met by the machine's constant mode (S52), the last three with a message.
 enum class NotConst : u8 { Call, Read, Exception, Modification, Undefined, Automatic, Inactive, Unspecified, UnknownRef, ReadTemp, Upcast, Downcast, TempResult, TempPtr,
-                           DynUnknown, DynUnknownVia, VirtualUnknown, Destruction, PlacementNew, NewStorage, DeleteStorage, DynamicResult, BadCast, BadCastUnreachable, BadTypeid, UndefinedConstexpr, ConstexprCall,
+                           DynUnknown, DynUnknownVia, VirtualUnknown, Destruction, PlacementNew, VoidPtr, NewStorage, DeleteStorage, DynamicResult, BadCast, BadCastUnreachable, BadTypeid, UndefinedConstexpr, ConstexprCall,
                            StaticVar, Limit, Operation, NotYet, Unknown, NonUnique, LocalResult, ErroneousResult,
                            BadArrayNewLength, BadArrayNewLengthUnreachable };
 
@@ -1466,6 +1466,7 @@ inline const char* notConstMessage(NotConst r) {
     case NotConst::DeleteStorage: return "it evaluates a delete-expression that does not deallocate a region of storage allocated within its evaluation ([expr.const.core]/2)";
     case NotConst::DynamicResult: return "its result points to or past an object with dynamic storage duration, which is not constexpr-referenceable where the result is used ([expr.const.init]/2, /3, [basic.compound]/6)";
     case NotConst::PlacementNew: return "it evaluates a placement new-expression whose placement argument does not point to an object transparently replaceable by the object the new-expression creates ([basic.life]/9) in storage whose duration began within its evaluation ([expr.const.core]/2)";
+    case NotConst::VoidPtr: return "it converts a pointer to void that is not a null pointer value and does not point to an object whose type is similar to the target type ([expr.const.core]/2, [expr.static.cast]/12)";
     case NotConst::DynUnknownVia: return "a dynamic_cast or typeid it evaluates depends on the dynamic type of an object that is not usable in constant expressions, which the subset reads as constexpr-unknown ([expr.const.core]/2, /9; MODEL.md 9.2 [I])";
     case NotConst::BadCast: return "a dynamic_cast to a reference type it evaluates fails and throws an exception of a type that would match a handler of type std::bad_cast, constructing an exception object its evaluation does not destroy ([expr.const.core]/2, [expr.dynamic.cast]/10)";
     case NotConst::BadCastUnreachable: return "a dynamic_cast to a reference type it evaluates fails and would throw an exception of type std::bad_cast, where no definition of the exception type is reachable ([expr.const.core]/2, [expr.dynamic.cast]/10)";

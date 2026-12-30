@@ -738,3 +738,45 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
 - Clang and GCC agree with each other and with kijun.
 - **Status**: candidate Core issue (not checked). Probes: `tests/unclear/intro-object-2-past-end-argument.{1,2}.cpp`;
   `tests/run/placement-new-past-end-next-member.cpp`.
+
+### [basic.lval]/11, [basic.fundamental]/2, /7: is `signed char` "the signed type corresponding to" `char`?
+
+- **Wording**: [basic.lval]/11: an object is type-accessible through a glvalue whose type is similar to "a type that is the signed
+  or unsigned type corresponding to T_obj, or a char, unsigned char, or std::byte type"; [basic.fundamental]/2 defines the
+  corresponding unsigned integer type of each standard signed integer type (`signed char` and `unsigned char` among them), and /7
+  makes `char` "a distinct type that has an implementation-defined choice of "signed char" or "unsigned char" as its underlying
+  type", neither a signed nor an unsigned integer type. Readings: (a) as written: no type corresponds to `char`, so a `char` read
+  or written through a glvalue of type `signed char` is undefined (while `unsigned char` and `char` are named, and a `signed char`
+  through `char` is fine); (b) `char` corresponds to `signed char` and `unsigned char` as its underlying type does (or the list is
+  meant to include every ordinary character type), and the access is defined.
+- **kijun**: (a) (MODEL.md 9.1's S70 [I]; `correspondingB` and `typeAccess` in `formal/Cxx/Eval/Machine.lean`, the comments citing
+  [basic.lval]/11, mirrored in `src/lang/machine.cpp`): probes 1 and 2 are undefined.
+- **Clang** (21.1.8, `-std=c++2c -pedantic-errors`): probes 1 and 2 accepted, exit 0, at -O0 and -O2, `-fsanitize=address,undefined`
+  reporting nothing (no sanitizer checks type-accessibility).
+- **GCC** (16.2.0, same flags): the same.
+- Clang and GCC agree with each other; their binaries cannot show whether they treat the access as undefined (both give the value
+  back, which reading (b) gives too). A constant-expression probe cannot separate the readings either: the conversion from `void*`
+  of a pointer to a `char` to `signed char*` is not a core constant expression under both ([expr.const.core]/2).
+- **Status**: candidate Core issue (not checked). Probes: `tests/unclear/basic-lval-11-char-signed-char.{1,2}.cpp`;
+  `tests/run/ub-type-access-char-as-signed-char.cpp`.
+
+### [expr.add]/6, [basic.lval]/11: is pointer arithmetic on a pointer to `unsigned char` into an object of another type undefined?
+
+- **Wording**: [expr.add]/6: "For addition or subtraction, if the expressions P or Q have type "pointer to cv T", where T and the
+  array element type are not similar, the behavior is undefined"; a pointer to `unsigned char` obtained from `&x` for an `int x`
+  through `void*` still points to `x` ([expr.static.cast]/12), whose "array element type" is `int` ([basic.compound]/3: an object
+  that is not an array element is considered the element of an array of one element). [basic.lval]/11 lets an object be accessed
+  through a glvalue of type `unsigned char`, and [basic.types.general]/4 calls the object representation "the sequence of N unsigned
+  char objects taken up by the object", but no rule makes `p + 1` point to its second byte. Readings: (a) as written, every such
+  arithmetic, `p + 1` in probe 1, is undefined; (b) a pointer to `unsigned char` (or `char`, `std::byte`) steps through the object
+  representation, as programs walking an object's bytes assume.
+- **kijun**: neither: a stop naming the case (`addSimilar` in `formal/Cxx/Eval/Machine.lean`, mirrored in `src/lang/machine.cpp`;
+  MODEL.md 9.1's S70 entry), the machine not modelling object representations (build order step 4), so the program in probe 1
+  stops; the same arithmetic on a pointer of another type not similar to the object's (the [expr.add]/6 example's `unsigned int*`
+  into an array of `int`) is undefined (`tests/run/ub-pointer-arithmetic-not-similar.cpp`).
+- **Clang** (21.1.8, `-std=c++2c -pedantic-errors`): probe 1 accepted, exit 0 at -O0 and -O2, the sanitizers reporting nothing;
+  probe 2 (constant evaluation) rejected, "static assertion expression is not an integral constant expression".
+- **GCC** (16.2.0, same flags): probe 1 the same; probe 2 rejected, "non-constant condition for static assertion".
+- Clang and GCC agree with each other; probe 2 is not a constant expression under both readings (the `void*` conversion,
+  [expr.const.core]/2), as kijun says; no binary can show (a).
+- **Status**: candidate Core issue (not checked). Probes: `tests/unclear/expr-add-6-char-arithmetic.{1,2}.cpp`.

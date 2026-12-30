@@ -920,7 +920,7 @@ struct Machine {
         return ub("[basic.life]/8", "access to an object whose storage a placement new-expression reused, its initialization having ended by an exception");
       // S69: storage a placement new-expression's object not nested within it reused (Alloc::reused)
       if (listHas(allocs[l.alloc].reused, l.path, l.pathN, true)) {
-        if (isCharTy(types, unqual(typeAt(allocs[l.alloc].ty, l.path, l.pathN))))
+        if (accessChar(types, unqual(typeAt(allocs[l.alloc].ty, l.path, l.pathN))))
           return stop("not in the reference yet", "an access through a glvalue of a character type to an object whose storage a placement new-expression reused for another object, which may access that object's representation ([basic.lval]/11), is not in the reference yet");
         return ub("[basic.life]/2, /8", "access to an object whose storage a placement new-expression reused for an object not nested within it: its lifetime has ended, and the glvalue does not refer to the new object, which does not transparently replace it ([basic.life]/9, /10)");
       }
@@ -2004,21 +2004,60 @@ struct Machine {
     }
     for (u32 k = 0; k < v.objN; k++) cells[at + k] = objCells[v.objFrom + k];
   }
-  static bool isCharTy(const Types& ty, TypeId t) {
-    return ty.isBasic(t, Basic::Char) || ty.isBasic(t, Basic::SChar) || ty.isBasic(t, Basic::UChar);
+  // S70 (Machine.lean's accessChar, Basic.narrowChar, Basic.corresponding, typeAccess, accessValue): [basic.lval]/11.
+  // accessChar: char and unsigned char, through which an object of any type is type-accessible (not signed char).
+  static bool accessChar(const Types& ty, TypeId t) {
+    return ty.isBasic(t, Basic::Char) || ty.isBasic(t, Basic::UChar);
   }
-  // [basic.lval]/11: an object is accessed through a glvalue of its own type. A scalar glvalue
-  // for a class or array object would access its object representation, which the machine
-  // does not model; with a character type that is allowed, otherwise undefined.
+  // The narrow character types ([basic.fundamental]/7), one byte whose bit patterns each represent a distinct value.
+  static bool narrowChar(Basic b) { return b == Basic::Char || b == Basic::SChar || b == Basic::UChar || b == Basic::Char8; }
+  // [basic.fundamental]/2: the corresponding signed or unsigned standard integer type (none for char).
+  static bool corresponding(Basic o, Basic r) {
+    auto pair = [&](Basic a, Basic b) { return (o == a && r == b) || (o == b && r == a); };
+    return pair(Basic::SChar, Basic::UChar) || pair(Basic::Short, Basic::UShort) || pair(Basic::Int, Basic::UInt) ||
+           pair(Basic::Long, Basic::ULong) || pair(Basic::LLong, Basic::ULLong);
+  }
+  enum class TypeAccess : u8 { Same, Value, Repr, Bad };
+  // typeAccess: an access through a glvalue of the scalar type `tref` to an object of the scalar type `tobj`.
+  TypeAccess typeAccess(TypeId tref, TypeId tobj) {
+    TypeId r = unqual(tref), o = unqual(tobj);
+    if (overload::similar(types, r, o)) return TypeAccess::Same;
+    bool rb = types[r].kind == TyKind::Basic, ob = types[o].kind == TyKind::Basic;
+    if (rb && ob) {
+      if (corresponding(types[o].basic, types[r].basic)) return TypeAccess::Value;
+      if (accessChar(types, r)) return narrowChar(types[o].basic) ? TypeAccess::Value : TypeAccess::Repr;
+      return TypeAccess::Bad;
+    }
+    return accessChar(types, r) ? TypeAccess::Repr : TypeAccess::Bad;
+  }
+  // accessValue: the value of type `to` with the representation the value `v` of type `fr` has ([basic.fundamental]/3,
+  // /6, /7, /9: the value congruent modulo 2^N).
+  Val accessValue(TypeId fr, TypeId to, Val v) {
+    TypeId f = unqual(fr), o = unqual(to);
+    if (v.kind == VK::Int && types[f].kind == TyKind::Basic && types[o].kind == TyKind::Basic && f != o)
+      v.i = convertBits(t, types[o].basic, v.i);
+    return v;
+  }
+  // [basic.lval]/11: an object is type-accessible through a glvalue of its own type. A scalar glvalue for a class or array
+  // object would access its object representation, which the machine does not model; with char or unsigned char that is
+  // allowed (S70: not signed char), otherwise undefined. S70: a scalar object through a scalar glvalue by typeAccess.
   bool checkAccess(const Loc& l, TypeId ty) {
     TypeId at = typeAt(allocs[l.alloc].ty, l.path, l.pathN);
     bool cls = types[ty].kind == TyKind::Class;
     if (cls && at == ty) return true;
     if (cls || types[at].kind == TyKind::Class || types[at].kind == TyKind::Array) {
-      if (!cls && isCharTy(types, ty)) return stop("limit", "access to the object representation is not modelled");
+      if (!cls && accessChar(types, unqual(ty))) return stop("limit", "access to the object representation is not modelled");
       return ub("[basic.lval]/11", "access to an object through a glvalue of an unrelated type");
     }
-    return true;
+    // a reference, which is not an object ([dcl.ref]/1): the machine reads the cell holding what it refers to
+    if (types[at].kind == TyKind::Ref) return true;
+    switch (typeAccess(ty, at)) {
+      case TypeAccess::Same: case TypeAccess::Value: return true;
+      case TypeAccess::Repr:
+        return stop("not in the reference yet", "an access to an object of a scalar type other than a narrow character type through a glvalue of type char or unsigned char, which accesses its object representation ([basic.lval]/11, [basic.types.general]/4), is not in the reference yet");
+      case TypeAccess::Bad: break;
+    }
+    return ub("[basic.lval]/11", "access to an object of a scalar type through a glvalue of a scalar type through which it is not type-accessible: not similar to the object's type, to the signed or unsigned type corresponding to it, or to char or unsigned char");
   }
 
   // S68 (implicit object creation in the storage an allocation function call returned, Machine.lean's S68 section; MODEL.md
@@ -2087,9 +2126,9 @@ struct Machine {
   }
   // unrelatedAt: no object of a type `ty` is type-accessible through can be within its lifetime at the address of the
   // object of type `here` there ([intro.object]/9, [basic.lval]/11): neither type is that of a subobject of the other, no
-  // empty class, no character type.
+  // empty class, `ty` not char or unsigned char, `here` not unsigned char (S70: before, any character type for both).
   bool unrelatedAt(TypeId here, TypeId ty) {
-    if (isCharTy(types, unqual(ty)) || isCharTy(types, unqual(here))) return false;
+    if (accessChar(types, unqual(ty)) || unqual(here) == types.basic(Basic::UChar)) return false;
     Vec<TypeId> hs, ts;
     subTypes(here, hs);
     subTypes(ty, ts);
@@ -2190,6 +2229,20 @@ struct Machine {
     }
     Loc g = f;
     if (findInterconvertible(g, root, T, 1000)) {
+      l = g;
+      return true;
+    }
+    // S70: else a scalar object there type-accessible through the glvalue by its value ([basic.lval]/11, typeAccess)
+    auto byValue = [&](TypeId x) {
+      return types[x].kind != TyKind::Class && types[x].kind != TyKind::Array && typeAccess(T, x) == TypeAccess::Value;
+    };
+    if (byValue(root)) return true;
+    if (f.pathN != 0 && byValue(typeAt(root, f.path, f.pathN))) {
+      l = f;
+      return true;
+    }
+    g = f;
+    if (findInterconvertible(g, root, T, 1000, true)) {
       l = g;
       return true;
     }
@@ -2378,7 +2431,9 @@ struct Machine {
         return ub("[basic.life]/3, /5", "a reference used before its initialization is complete");
       return stop("erroneous", "read of an uninitialized object [basic.indet]/2");
     }
-    v = c.v;
+    // S70: through the corresponding signed or unsigned type, or char or unsigned char on a narrow character type
+    // ([basic.lval]/11, typeAccess), the value of the glvalue's type with the object's representation
+    v = accessValue(typeAt(a.ty, l.path, l.pathN), ty, c.v);
     return true;
   }
   // Lvalue-to-rvalue conversion of the unsigned char object at `l` where it is the right operand
@@ -2394,7 +2449,7 @@ struct Machine {
     reads.push(key(l.alloc, idx));
     const Cell& c = cells[a.cellFrom + idx];
     if (c.init) {
-      v = c.v;
+      v = accessValue(typeAt(a.ty, l.path, l.pathN), types.basic(Basic::UChar), c.v);   // S70, as readAt
       return true;
     }
     // S62: an indeterminate value (Alloc.indet), which the cells do not tell from an erroneous one
@@ -2442,7 +2497,9 @@ struct Machine {
     // [dcl.type.cv]/4: a modification of a const object during its lifetime ([expr.assign], [expr.post.incr],
     // [expr.pre.incr]); initialization is not one (storeVal)
     if (constInEffect(l)) return ub("[dcl.type.cv]/4", "modification of a const object during its lifetime");
-    return storeVal(l, v);
+    // S70: through the corresponding signed or unsigned type, or char or unsigned char on a narrow character type
+    // ([basic.lval]/11, typeAccess), the value of the object's type with the representation of the value written
+    return storeVal(l, accessValue(ty, typeAt(allocs[l.alloc].ty, l.path, l.pathN), v));
   }
   // Whether the object at the first `n` steps of `l` is a union.
   bool unionAt(const Loc& l, u32 n) const {
@@ -3479,6 +3536,14 @@ struct Machine {
     Ptr p = canonStart(p0);
     out = p;
     if (p.kind == PK::Null) return true;
+    // S70 (voidPtrOk in Machine.lean): in the constant mode, [expr.const.core]/2's bullet: a pointer to an object whose type
+    // is similar to the target's (NotConst::VoidPtr; before S70 not checked)
+    if (cq) {
+      Loc ol;
+      if (!objectPath(p, ol) || !allocs[p.alloc].live ||
+          !overload::similar(types, unqual(typeAt(allocs[p.alloc].ty, ol.path, ol.pathN)), unqual(to)))
+        return notConst(NotConst::VoidPtr);
+    }
     u64 al = alignOf(to);
     // S67: storage an allocation function call returned (fromVoid in Machine.lean): holding the object a placement
     // new-expression created at its start, the storage's alignment and an object of the target type pointer-interconvertible
@@ -3536,10 +3601,13 @@ struct Machine {
   // The first object, in the order `interconvertible` in Machine.lean lists them, of type `want`
   // pointer-interconvertible with the one at `l` going down: each member of a union, the first
   // member of a standard-layout class; a bit-field has no address ([class.bit]/3).
-  bool findInterconvertible(Loc& l, TypeId root, TypeId want, u32 fuel) {
+  // S70 (`byValue`): an object of a scalar type type-accessible through `want` by its value instead (typeAccess's Value).
+  bool findInterconvertible(Loc& l, TypeId root, TypeId want, u32 fuel, bool byValue = false) {
     if (fuel == 0) return false;
     TypeId at = typeAt(root, l.path, l.pathN);
-    if (unqual(at) == want) return true;
+    if (!byValue && unqual(at) == want) return true;
+    if (byValue && types[at].kind != TyKind::Class && types[at].kind != TyKind::Array && typeAccess(want, at) == TypeAccess::Value)
+      return true;
     if (types[at].kind != TyKind::Class || l.pathN >= kMaxPath) return false;
     const ClassLayout* c = L.cls(types[at].cls);
     if (!c) return false;
@@ -3547,7 +3615,7 @@ struct Machine {
       for (u32 k = 0; k < c->membersN; k++) {
         if (L.width(*c, k) != 0) continue;
         l.path[l.pathN++] = k;
-        if (findInterconvertible(l, root, want, fuel - 1)) return true;
+        if (findInterconvertible(l, root, want, fuel - 1, byValue)) return true;
         l.pathN--;
       }
       return false;
@@ -3556,7 +3624,7 @@ struct Machine {
     for (u32 k = 0; k < c->membersN && k <= c->nbases; k++) {
       if (!interKid(at, k)) continue;
       l.path[l.pathN++] = k;
-      if (findInterconvertible(l, root, want, fuel - 1)) return true;
+      if (findInterconvertible(l, root, want, fuel - 1, byValue)) return true;
       l.pathN--;
     }
     return false;
@@ -3647,9 +3715,23 @@ struct Machine {
   }
   // Pointer arithmetic, [expr.add]/4. `k` is the signed offset; `huge` means it does not
   // fit, which is always outside the array. S68: on a pointer of type "pointer to `ety`" (startForArith).
+  // addSimilar in Machine.lean (S70): [expr.add]/6, the pointer's type `ety` against the array element type of the array it
+  // points into or past, or the type of the object that is not an array element; char or unsigned char a stop.
+  bool addSimilar(const Ptr& p, TypeId ety) {
+    if (p.kind == PK::Null) return true;
+    // the start of storage an allocation function call returned, which each use reads by its type (resolveAt, startForArith)
+    if (p.kind == PK::Whole && p.pathN == 0 && allocs[p.alloc].call) return true;
+    TypeId et = typeAt(allocs[p.alloc].ty, p.path, p.pathN);
+    if (p.kind == PK::Elem && types[et].kind == TyKind::Array) et = types[et].inner;
+    if (overload::similar(types, unqual(ety), unqual(et))) return true;
+    if (accessChar(types, unqual(ety)))
+      return stop("not in the reference yet", "pointer arithmetic on a pointer to char or unsigned char into or past an object of another type, which steps through its object representation ([expr.add]/6, [basic.lval]/11), is not in the reference yet");
+    return ub("[expr.add]/6", "pointer arithmetic on a pointer to a type not similar to the type of the array element, or the object, it points to or past");
+  }
   bool ptrAdd(Ptr p0, long long k, bool huge, TypeId ety, Ptr& out) {
     Ptr p = canonStart(p0);
     if (!startForArith(p, ety, huge || k != 0)) return false;
+    if (ety != NONE && !addSimilar(p, ety)) return false;
     out = p;
     if (p.kind == PK::Null) {
       if (k == 0 && !huge) return true;
