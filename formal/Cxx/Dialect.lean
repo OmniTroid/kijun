@@ -1119,6 +1119,11 @@ def catalogue : List Entry := [
     behavior := "Clang 21 rejects it (\"cannot delete expression of type 'int[2]'\"); GCC 16 accepts it, and its binary aborts in free()."
     switch := none
     clang := .has probed, gcc := .lacks probed, msvc := .unknown },
+  { id := "constexpr-implicit-virtual-destructor", kind := .missing, rules := ["[class.dtor]/9", "[dcl.fct.def.default]/5", "[basic.def.odr]/8", "[expr.const.core]/2"]
+    standard := "The implicitly declared destructor of a class `D` derived from a class whose destructor is a constexpr virtual destructor is virtual, so odr-used ([basic.def.odr]/8: a virtual member function that is not pure), so implicitly defined ([dcl.fct.def.default]/5), and constexpr ([class.dtor]/9: a defaulted destructor is a constexpr destructor); a delete-expression through `B*` within a constant evaluation invokes it and is a core constant expression ([expr.const.core]/2): `static_assert(f() == 1);` is well-formed (probe 1), also for a `D` with new-extended alignment, whose deallocation function has a std::align_val_t parameter (probe 2; S78)."
+    behavior := "Clang 21 rejects both static_assert-declarations (its note: \"undefined function '~D' cannot be used in a constant expression\"); GCC 16 accepts them."
+    switch := none
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown },
   { id := "constexpr-delete-null-pointer", kind := .extension, rules := ["[expr.const.core]/2", "[expr.delete]/6"]
     standard := "[expr.const.core]/2 excludes \"a delete-expression, unless it deallocates a region of storage allocated within the evaluation of E\"; a delete-expression whose operand is the null pointer value deallocates no region of storage ([expr.delete]/6, [basic.stc.dynamic.deallocation]/4), so by the letter `constexpr int f() { int* p = nullptr; delete p; return 1; }` makes `static_assert(f() == 1);` ill-formed (S63; MODEL.md 9.2 [I], docs/UNCLEAR.md: candidate Core issue)."
     behavior := "Clang 21 and GCC 16 accept the static_assert-declaration."

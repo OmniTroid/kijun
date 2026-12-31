@@ -1,5 +1,6 @@
 import Cxx.Eval.Const
 import Cxx.Syntax.Parser
+import Formal.NewExtended
 /-! Array new-expressions and array delete expressions with dynamic storage duration (S64; [expr.new], [expr.delete],
 [new.delete.array], [expr.const.core]/2; MODEL.md 3, 9.1, 9.2 and 14). The cheap properties:
 
@@ -12,7 +13,7 @@ import Cxx.Syntax.Parser
   list `(std::size_t)` ([expr.new]/20), whose viable candidates have one parameter ([over.match.viable]/2), selects
   `operator new[](std::size_t)`; `usualDeallocArray_params`: the deallocation function an array delete expression and an
   array new-expression's exception path record, if <new> declares it, is a global `operator delete[](void*)` or
-  `operator delete[](void*, std::size_t)` ([expr.delete]/9).
+  `operator delete[](void*, std::size_t)` ([expr.delete]/9; S78: for elements without new-extended alignment).
 - `newArrayValid_neg`, `newArrayValid_many`, `newArrayValid_size`, `newArrayValid_ok`: [expr.new]/8's invalid values, the
   check the machine makes before it allocates (`.newArray` in `Machine.lean`: no allocation function is called for an
   invalid value; the order of the steps is the code's, not proved here).
@@ -55,26 +56,21 @@ theorem header_one_param (a n : Ty) :
       : List (List Ty)).filter (·.length == 1) = [[.basic .ulong]] := by
   simp
 
-theorem usualDeallocArray_params (env : Env) (p : Nat) (t : Ty) (f : Lookup.FunId) (h : env.usualDeallocArray p t = some f) :
+theorem usualDeallocArray_params (env : Env) (p : Nat) (t : Ty) (f : Lookup.FunId) (hn : newExtended (env.alignOfTy t) = false)
+    (h : (env.usualDeallocArray p t).fn = some f) :
     ∃ sig ∈ env.globalFns p "operator delete[]", sig.fn = f ∧
-      (sig.params = [.ptr false (.basic .void)] ∨ sig.params = [.ptr false (.basic .void), .basic .ulong]) := by
-  unfold Env.usualDeallocArray at h
-  simp only [Option.map_eq_some_iff] at h
-  obtain ⟨sig, hs, rfl⟩ := h
-  have hm := List.mem_of_find?_eq_some hs
-  have hp := List.find?_some hs
-  refine ⟨sig, hm, rfl, ?_⟩
-  split at hp <;> simp_all
+      (sig.params = [.ptr false (.basic .void)] ∨ sig.params = [.ptr false (.basic .void), .basic .ulong]) :=
+  usualDeallocArray_old env p t f hn h
 
 theorem whyNot_newArray (t : Target) (L : Layouts) (consts : Consts) (nu : Lookup.VarId → Bool)
     (cw : Lookup.FunId → Bool → NotConstant) (fuel : Nat) (ty : Ty) (c : Bool) (pl b : Option TExpr) (m k : Nat) (z : Bool)
-    (inits : List (List Nat × TExpr)) (rz : Bool) (rest : List (List Nat × TExpr)) (f d : Option Lookup.FunId) :
+    (inits : List (List Nat × TExpr)) (rz : Bool) (rest : List (List Nat × TExpr)) (f : Option Lookup.FunId) (d : Dealloc) :
     whyNot t L consts nu cw (fuel + 1) (.newArray ty c pl b m k z inits rz rest f d none none .unset none) = .constexprCall := by
   simp [whyNot]
 
 theorem whyNot_deleteArray (t : Target) (L : Layouts) (consts : Consts) (nu : Lookup.VarId → Bool)
     (cw : Lookup.FunId → Bool → NotConstant) (fuel : Nat) (ty : Ty) (dt : Option (Lookup.ClassId × Lookup.FunId))
-    (p : TExpr) (d : Option Lookup.FunId) :
+    (p : TExpr) (d : Dealloc) :
     whyNot t L consts nu cw (fuel + 1) (.deleteArray ty dt p d) = .constexprCall := by
   simp [whyNot]
 

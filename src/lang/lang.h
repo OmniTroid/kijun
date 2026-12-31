@@ -842,12 +842,14 @@ enum class TK : u8 {
   // initializations in `inits` (`argsFrom`, `argsN`) with their construction states (declSteps), the allocation function `fn`
   // (NONE: its implicit declaration) and the deallocation function of the exception path, operator delete(void*,
   // std::size_t), its FunId in the upper half of `value2` (NONE: its implicit declaration). A prvalue of type pointer to the
-  // allocated type.
+  // allocated type. S78: the alignment argument that deallocation function is passed in bits 1 to 31 of `value2` (0: none;
+  // Dealloc.align), the synthesized alignment argument of a type with new-extended alignment in `c`.
   NewObj,
   // S63 (TExpr.deleteObj): a single-object delete expression: the static type `value` of the object, cv-unqualified; for a
   // class type (`flag`) its class `cls` and destructor `fn`, a virtual call (`vcall` 1, `vcls` the class) for a virtual
-  // destructor; the operand `a`, a prvalue of pointer to object type; the deallocation function's FunId in `value2` (NONE:
-  // its implicit declaration). A prvalue of type void.
+  // destructor; the operand `a`, a prvalue of pointer to object type; the deallocation function's FunId in the lower half of
+  // `value2` (NONE: its implicit declaration), S78: the alignment argument it is passed in the upper half (0: none; for a virtual
+  // destructor the machine takes the dynamic type's, Program::vdeallocs). A prvalue of type void.
   DeleteObj,
   // S64 (TExpr.newArray): an array new-expression: the bound's expression `b` evaluated at run time (NONE: a constant bound);
   // S65: the argument of `const std::nothrow_t&` `a` and the alignment argument `c` of a replaceable form with a
@@ -859,7 +861,8 @@ enum class TK : u8 {
   NewArray,
   // S64 (TExpr.deleteArray): an array delete expression: the static type `value` of the elements, cv-unqualified; for elements
   // of a class type, or arrays of one (`flag`), the class `cls` and its destructor `fn`; the operand `a`; the deallocation
-  // function's FunId in `value2` (NONE: its implicit declaration). A prvalue of type void.
+  // function's FunId in the lower half of `value2` (NONE: its implicit declaration), S78: its alignment argument in the upper half
+  // (0: none). A prvalue of type void.
   DeleteArray,
   // S67 (TExpr.allocCall): a call of a replaceable global allocation or deallocation function by its operator-function-id:
   // bit 0 of `value` set for an allocation function, bit 1 for an array form's name; the selected function's parameters in
@@ -876,6 +879,13 @@ enum class AllocParam : u8 { Size, Ptr, Align, Nothrow };
 // S64: what TExpr.newArray records besides its operands and lists: the element type, whether the elements are const, the
 // constant bound (or the number of elements the new-initializer provides for), whether those are zero-initialized first and
 // whether each later element is, and the deallocation function of the exception path (NONE: its implicit declaration).
+// S78: a class with a virtual destructor and the deallocation function [class.dtor]/15 determines (ClassInfo.vdealloc): its
+// FunId (NONE: an implicit declaration) and the alignment argument it is passed (0: none).
+struct VDealloc {
+  lookup::ClassId cls;
+  u32 fn;
+  u64 align;
+};
 struct NewArr {
   TypeId elem;
   bool cq, zero, restZero;
@@ -891,6 +901,8 @@ struct NewArr {
   // S66: the placement argument, converted to void*, of an array placement new-expression whose allocation function is
   // operator new[](std::size_t, void*) (TExpr.newArray's third field), NONE otherwise
   u32 place = NONE;
+  // S78: the alignment argument the deallocation function of the exception path is passed (Dealloc.align; 0: none)
+  u64 deallocAlign = 0;
 };
 // The construction state of a class object (CState in Elab.lean, MODEL.md 9.1), Ramananandro's chain.
 enum class CState : u8 { Unconstructed, Started, BasesConstructed, Constructed, StartedDestructing, DestructingBases, Destructed };
@@ -1383,6 +1395,9 @@ struct Program {
   // machine aligns their storage to the larger of it and their type's (Alloc::declAlign, storageBaseAlign).
   Vec<Obj> alignObjs;
   Vec<u64> alignVals;
+  // S78 (Program.vdeallocs): each class with a virtual destructor with its deallocation function ([class.dtor]/15): a
+  // single-object delete expression through a class with a virtual destructor calls the dynamic type's ([expr.delete]/8).
+  Vec<VDealloc> vdeallocs;
   // The objects with static storage duration that have constant destruction and whose destruction invokes a
   // user-provided constexpr destructor (Program.constDestruction, S55): destroyed at termination after every other
   // object with static storage duration ([basic.start.term]/3).

@@ -29,7 +29,7 @@ namespace Cxx
 namespace Sequencing
 
 theorem seq_newArray_placement (o : Seq) (fuel : Nat) (t : Ty) (c : Bool) (p x : TExpr) (m k : Nat) (z : Bool)
-    (inits : List (List Nat × TExpr)) (rz : Bool) (rest : List (List Nat × TExpr)) (f d : Option Lookup.FunId) (s : Seq)
+    (inits : List (List Nat × TExpr)) (rz : Bool) (rest : List (List Nat × TExpr)) (f : Option Lookup.FunId) (d : Dealloc) (s : Seq)
     (fb : Option Basic) :
     expr o (fuel + 1) (.newArray t c (some p) (some x) m k z inits rz rest f d none none s fb) =
       .newArray t c (some (expr o fuel p)) (some (expr o fuel x)) m k z (inits.map fun (q, x) => (q, expr o fuel x)) rz
@@ -37,7 +37,7 @@ theorem seq_newArray_placement (o : Seq) (fuel : Nat) (t : Ty) (c : Bool) (p x :
   simp [expr]
 
 theorem seq_newArray_placement_const (o : Seq) (fuel : Nat) (t : Ty) (c : Bool) (p : TExpr) (m k : Nat) (z : Bool)
-    (inits : List (List Nat × TExpr)) (rz : Bool) (rest : List (List Nat × TExpr)) (f d : Option Lookup.FunId) (s : Seq)
+    (inits : List (List Nat × TExpr)) (rz : Bool) (rest : List (List Nat × TExpr)) (f : Option Lookup.FunId) (d : Dealloc) (s : Seq)
     (fb : Option Basic) :
     expr o (fuel + 1) (.newArray t c (some p) none m k z inits rz rest f d none none s fb) =
       .newArray t c (some (expr o fuel p)) none m k z (inits.map fun (q, x) => (q, expr o fuel x)) rz
@@ -49,7 +49,7 @@ end Sequencing
 namespace Elab
 
 theorem kids_newArray_placement (t : Ty) (c : Bool) (p : TExpr) (b : Option TExpr) (m k : Nat) (z : Bool)
-    (inits : List (List Nat × TExpr)) (rz : Bool) (rest : List (List Nat × TExpr)) (f d : Option Lookup.FunId) (s : Seq)
+    (inits : List (List Nat × TExpr)) (rz : Bool) (rest : List (List Nat × TExpr)) (f : Option Lookup.FunId) (d : Dealloc) (s : Seq)
     (fb : Option Basic) :
     (TExpr.newArray t c (some p) b m k z inits rz rest f d none none s fb).kids =
       p :: (b.toList ++ inits.map (·.2) ++ rest.map (·.2)) := by

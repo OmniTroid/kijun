@@ -1,5 +1,6 @@
 import Cxx.Eval.Const
 import Cxx.Syntax.Parser
+import Formal.NewExtended
 /-! Non-placement new-expressions and delete-expressions of single objects with dynamic storage duration (S63; [expr.new],
 [expr.delete], [basic.stc.dynamic], [new.delete.single], [expr.const.core]/2; MODEL.md 3, 9.1, 9.2 and 14). The cheap
 properties:
@@ -9,7 +10,8 @@ properties:
   is restated in `Formal/PlacementNew.lean` for the keywords other than `delete`.
 - `allocParams_ne_placement`: the parameter-type-list `(std::size_t)` S63's new-expressions select is not the non-allocating
   form's, so S62's placement path is unchanged; `usualDealloc_params`: the deallocation function S63 records, if <new>
-  declares it, is a global `operator delete(void*, std::size_t)`.
+  declares it, is a global `operator delete(void*, std::size_t)` (S78: for a type without new-extended alignment,
+  `Formal/NewExtended.lean`).
 - `whyNot_newObj`, `whyNot_deleteObj`: constant evaluation leaves both nodes to the machine's constant mode, where
   [expr.const.core]/2's new-expression and delete-expression bullets are decided (`NotConstant.newStorage`,
   `NotConstant.deleteStorage`).
@@ -46,23 +48,20 @@ namespace Elab
 theorem allocParams_ne_placement : ([.basic .ulong] : List Ty) ≠ placementParams := by
   simp [placementParams]
 
-theorem usualDealloc_params (env : Env) (p : Nat) (f : Lookup.FunId) (h : env.usualDealloc p = some f) :
-    ∃ sig ∈ env.globalFns p "operator delete", sig.fn = f ∧ sig.params = [.ptr false (.basic .void), .basic .ulong] := by
-  simp only [Env.usualDealloc, Option.map_eq_some_iff] at h
-  obtain ⟨sig, hs, rfl⟩ := h
-  have hm := List.mem_of_find?_eq_some hs
-  have hp := List.find?_some hs
-  exact ⟨sig, hm, rfl, by simpa using hp⟩
+theorem usualDealloc_params (env : Env) (p : Nat) (t : Ty) (f : Lookup.FunId) (hn : newExtended (env.alignOfTy t) = false)
+    (h : (env.usualDealloc p t).fn = some f) :
+    ∃ sig ∈ env.globalFns p "operator delete", sig.fn = f ∧ sig.params = [.ptr false (.basic .void), .basic .ulong] :=
+  usualDealloc_old env p t f hn h
 
 theorem whyNot_newObj (t : Target) (L : Layouts) (consts : Consts) (nu : Lookup.VarId → Bool)
     (cw : Lookup.FunId → Bool → NotConstant) (fuel : Nat) (ty : Ty) (c z : Bool) (inits : List (List Nat × TExpr))
-    (f d : Option Lookup.FunId) :
+    (f : Option Lookup.FunId) (d : Dealloc) :
     whyNot t L consts nu cw (fuel + 1) (.newObj ty c z inits f d none none .unset) = .constexprCall := by
   simp [whyNot]
 
 theorem whyNot_deleteObj (t : Target) (L : Layouts) (consts : Consts) (nu : Lookup.VarId → Bool)
     (cw : Lookup.FunId → Bool → NotConstant) (fuel : Nat) (ty : Ty) (dt : Option (Lookup.ClassId × Lookup.FunId × Option VCall))
-    (p : TExpr) (d : Option Lookup.FunId) :
+    (p : TExpr) (d : Dealloc) :
     whyNot t L consts nu cw (fuel + 1) (.deleteObj ty dt p d) = .constexprCall := by
   simp [whyNot]
 

@@ -573,11 +573,6 @@ struct EnumInfo {
 // in Elab.lean. `defaults` holds, per parameter, the default argument supplied so far converted to
 // the parameter's type, or NONE ([dcl.fct.default]/4, /5).
 // [dcl.constexpr]/1: the message for a declaration of a function without `constexpr` beside one with it (S51).
-static // S77: newExtendedNew and newExtendedDelete in Elab.lean ([expr.new]/20, [expr.delete]/9).
-const char* const kNewExtendedNew =
-    "a new-expression of a type with new-extended alignment, whose allocation function has an alignment parameter ([basic.align]/3, [expr.new]/20), is not in the reference yet";
-const char* const kNewExtendedDelete =
-    "a delete-expression of a type with new-extended alignment, whose deallocation function has an alignment parameter ([basic.align]/3, [expr.delete]/9), is not in the reference yet";
 const char* const kConstexprMismatch =
     "every declaration of the function contains the constexpr specifier if one does ([dcl.constexpr]/1)";
 struct FunSig {
@@ -908,6 +903,11 @@ struct ClassInfo {
   u32 nbases = 0;
   bool ownFields = false;   // it declares a non-static data member or a bit-field ([class.prop]/2)
   bool dtorVirtual = false, dtorPure = false;   // its destructor is virtual, pure
+  // S78 (ClassInfo.vdealloc): for a virtual destructor, the non-array deallocation function determined at its point of
+  // definition as for `delete this` ([class.dtor]/15): its FunId (NONE: an implicit declaration) and the alignment it is
+  // passed (0: no std::align_val_t parameter).
+  u32 vdeallocFn = 0xffffffffu;
+  u64 vdeallocAlign = 0;
   // The virtual functions of the class and of its base classes, each with its final overrider in
   // the class ([class.virtual]/2), in Sema::virtuals: a class with one is polymorphic (/1), one
   // whose final overrider of one is pure is abstract ([class.abstract]/4).
@@ -950,6 +950,12 @@ struct Path {
 };
 
 // A typed expression with its type and value category.
+// S78 (Dealloc in Elab.lean): a usual deallocation function [expr.delete]/9 selects: its FunId (NONE: an implicit declaration)
+// and the alignment argument /10 passes (0: no std::align_val_t parameter).
+struct Dealloc {
+  u32 fn;
+  u64 align;
+};
 struct R {
   u32 e;
   TypeId ty;
@@ -9165,6 +9171,14 @@ struct Sema {
     }
     dynTable(classes[classes.n - 1]);
     vtableOf(classes[classes.n - 1]);
+    // S78 (ClassInfo.vdealloc): [class.dtor]/15: for a virtual destructor the deallocation function of `delete this`, decided
+    // at the closing brace with the class's alignment ([expr.delete]/9), for Program::vdeallocs
+    if (classes[classes.n - 1].dtorVirtual) {
+      Dealloc dd = usualDeallocWith(point, Str("operator delete"), alignArg(alignOf(types.classT(classes[classes.n - 1].id))), true);
+      classes[classes.n - 1].vdeallocFn = dd.fn;
+      classes[classes.n - 1].vdeallocAlign = dd.align;
+      prog.vdeallocs.push(VDealloc{classes[classes.n - 1].id, dd.fn, dd.align});
+    }
     // the implementation's type_info::operator== ([type.info]) and std::bad_cast ([expr.const.core]/2), for constant
     // evaluation (Consts.typeInfoEq, Consts.badCast; S50); the tables of dynTable are its Consts.dyn
     if (ci.id == stdImplClass(Str("type_info"))) {
@@ -13725,10 +13739,12 @@ struct Sema {
   }
   // S65 (Env.selectAlloc): [expr.new]/20's overload resolution among the allocation functions `cands` (indices in `funs`)
   // for the argument list `as`; the selected one's index in `w`, or false with the reference's message.
-  bool selectAlloc(const Vec<u32>& cands, const Vec<R>& as, u32& w) {
+  // S78 (Env.allocResolve): `found` false where no function is viable (no error), an error where the call is ambiguous.
+  bool allocResolve(const Vec<u32>& cands, const Vec<R>& as, u32& w, bool& found) {
     u32 n = as.n;
     Vec<u32> viable;
     Vec<overload::Ics> icss;
+    found = false;
     auto done = [&](bool v) {
       free(viable.p);
       free(icss.p);
@@ -13749,13 +13765,58 @@ struct Sema {
       if (ok) viable.push(cands[c]);
       else icss.n = from;
     }
+    if (viable.n == 0) return done(true);
     u32 b = overload::best(viable.n, [&](u32 i, u32 j) { return overload::betterFunction(types, icss.p + i * n, icss.p + j * n, n); });
-    if (b == NONE) {
-      if (viable.n == 0) return done(err("no allocation function is viable for the arguments of the new-expression ([expr.new]/20, [over.match.viable])"));
-      return done(err("the call of the allocation function of the new-expression is ambiguous ([expr.new]/20, [over.match.best.general]/3)"));
-    }
+    if (b == NONE) return done(err("the call of the allocation function of the new-expression is ambiguous ([expr.new]/20, [over.match.best.general]/3)"));
     w = viable[b];
+    found = true;
     return done(true);
+  }
+  bool selectAlloc(const Vec<u32>& cands, const Vec<R>& as, u32& w) {
+    bool found;
+    if (!allocResolve(cands, as, w, found)) return false;
+    if (!found) return err("no allocation function is viable for the arguments of the new-expression ([expr.new]/20, [over.match.viable])");
+    return true;
+  }
+  // S78 (alignValTy): the type std::align_val_t among the candidates' parameter types, NONE without <new>.
+  TypeId alignValTy(const Vec<u32>& cands) const {
+    for (u32 c = 0; c < cands.n; c++)
+      for (u32 i = 0; i < funs[cands[c]].params.n; i++)
+        if (types[funs[cands[c]].params[i]].kind == TyKind::Enum) return funs[cands[c]].params[i];
+    return NONE;
+  }
+  // S78 (Env.selectAllocNew): [expr.new]/20's two argument lists: `as` holds the size then the new-placement's arguments; for
+  // `ext` (new-extended alignment) the alignment argument `al` (synthesized, alignArgLit) after the size first, removed if no
+  // function matches; otherwise added after the size for the second resolution. `synth`: the selected function's second
+  // argument is the alignment argument.
+  bool selectAllocNew(const Vec<u32>& cands, const Vec<R>& as, u64 al, bool ext, u32& w, bool& synth) {
+    TypeId at = alignValTy(cands);
+    Vec<R> withAl;
+    auto makeWithAl = [&] {
+      withAl.push(as[0]);
+      R a = prInt(Basic::ULong, intLit(Basic::ULong, al));
+      a.ty = at;
+      withAl.push(a);
+      for (u32 i = 1; i < as.n; i++) withAl.push(as[i]);
+    };
+    auto done = [&](bool v) {
+      free(withAl.p);
+      return v;
+    };
+    bool found;
+    if (ext && at != NONE) makeWithAl();
+    if (!allocResolve(cands, ext && at != NONE ? withAl : as, w, found)) return done(false);
+    if (found) {
+      synth = ext && at != NONE;
+      return done(true);
+    }
+    if (!ext && at != NONE) makeWithAl();
+    if (!allocResolve(cands, !ext && at != NONE ? withAl : as, w, found)) return done(false);
+    if (found) {
+      synth = !ext && at != NONE;
+      return done(true);
+    }
+    return done(err("no allocation function is viable for the arguments of the new-expression ([expr.new]/20, [over.match.viable])"));
   }
   // S65 (replaceableForm): which of <new>'s replaceable allocating forms with parameters after the size `sig` is: bit 1 the
   // alignment parameter (std::align_val_t), bit 2 the `const std::nothrow_t&` one; 0 for any other.
@@ -13810,23 +13871,39 @@ struct Sema {
     if (x.newParen) return parenInit(ty, x.b, zero, v);
     return initFor(ty, x.b, true, zero, v);
   }
-  // S63: the deallocation function [expr.delete]/8, /9 select for an object of complete type (Env.usualDealloc): operator
-  // delete(void*, std::size_t) by its FunId where <new> declares it before `point`, NONE for its implicit declaration.
-  u32 usualDealloc(u32 point) {
+  // S78 (Env.usualDeallocWith): [expr.delete]/9's selection among the usual deallocation functions named `name` the global
+  // search finds at `point` for the alignment argument `al` (0: none, the type without new-extended alignment) and `sized`: the
+  // one with a std::align_val_t parameter iff `al`, with a std::size_t one iff `sized`; its FunId (NONE: an implicit
+  // declaration) and the alignment passed.
+  Dealloc usualDeallocWith(u32 point, Str name, u64 al, bool sized) {
     Vec<u32> dels;
-    globalFns(point, Str("operator delete"), dels);
-    u32 r = NONE;
-    for (u32 i = 0; i < dels.n && r == NONE; i++) {
+    globalFns(point, name, dels);
+    Dealloc r{NONE, al};
+    for (u32 i = 0; i < dels.n && r.fn == NONE; i++) {
       const FunSig& d = funs[dels[i]];
-      if (d.params.n == 2 && types[d.params[0]].kind == TyKind::Ptr && !types[d.params[0]].c &&
-          types.isBasic(types[d.params[0]].inner, Basic::Void) && types.isBasic(d.params[1], Basic::ULong))
-        r = d.fn.v;
+      if (d.params.n < 1 || types[d.params[0]].kind != TyKind::Ptr || types[d.params[0]].c ||
+          !types.isBasic(types[d.params[0]].inner, Basic::Void))
+        continue;
+      bool hasAl = false, hasSz = false;
+      for (u32 k = 1; k < d.params.n; k++) {
+        if (types[d.params[k]].kind == TyKind::Enum) hasAl = true;
+        if (types.isBasic(d.params[k], Basic::ULong)) hasSz = true;
+      }
+      if (hasAl == (al != 0) && hasSz == sized && d.params.n == 1 + (al != 0) + (sized ? 1 : 0)) r.fn = d.fn.v;
     }
     free(dels.p);
     return r;
   }
+  // S78 (alignArg): the alignment argument of [expr.new]/20 and [expr.delete]/10 for a type of alignment `a`: `a` if it is a
+  // new-extended alignment ([basic.align]/3: beyond the policy's default new alignment, 16), else 0 (none).
+  static u64 alignArg(u64 a) { return a > 16 ? a : 0; }
+  // S63: the deallocation function [expr.delete]/8, /9 select for an object of complete type `t` (Env.usualDealloc): operator
+  // delete(void*, std::size_t), S78: or for new-extended alignment operator delete(void*, std::size_t, std::align_val_t).
+  Dealloc usualDealloc(u32 point, TypeId t) { return usualDeallocWith(point, Str("operator delete"), alignArg(alignOf(t)), true); }
   // S63: a new-expression that is not a placement new-expression, whose allocation function `alloc` is operator
   // new(std::size_t) (NONE: its implicit declaration), creating one object with dynamic storage duration (Elab.lean's `newObj`).
+  // S78: the deallocation function of the exception path `d` (usualDealloc, or for a nothrow form the matching placement one
+  // with no alignment, `placed`); its alignment in bits 1 to 31 of `value2`.
   bool newObj(const Expr& x, TypeId ty, lookup::FunId alloc, R& out, u32 al = NONE, u32 nt = NONE, bool placed = false,
               u32 placedDealloc = NONE) {
     bool zero = false;
@@ -13845,8 +13922,8 @@ struct Sema {
     // S65: the argument of `const std::nothrow_t&` in `a`, the alignment argument in `c` (operands for the walkers)
     prog.exprs[e].a = nt;
     prog.exprs[e].c = al;
-    u32 dealloc = placed ? placedDealloc : usualDealloc(x.newPoint);
-    prog.exprs[e].value2 = (static_cast<u64>(dealloc) << 32) | (zero ? 1u : 0u);
+    Dealloc d = placed ? Dealloc{placedDealloc, 0} : usualDealloc(x.newPoint, ty);
+    prog.exprs[e].value2 = (static_cast<u64>(d.fn) << 32) | (d.align << 1) | (zero ? 1u : 0u);
     prog.exprs[e].argsFrom = from;
     prog.exprs[e].argsN = cnt;
     prog.exprs[e].fn = alloc;
@@ -13879,11 +13956,12 @@ struct Sema {
     if (isArray(t)) return err("a delete-expression whose operand is a pointer to an array type is not in the reference yet");
     // /4
     if (!complete(t)) return err("the object being deleted has incomplete class type at the point of deletion ([expr.delete]/4)");
-    // S77: /9: for a type with new-extended alignment a deallocation function with a std::align_val_t parameter is preferred
-    if (alignOf(t) > 16) return err(kNewExtendedDelete);
     u32 e = un(TK::DeleteObj, p.e);
     prog.exprs[e].value = t;
-    prog.exprs[e].value2 = usualDealloc(x.newPoint);
+    // S78: /9's selection for the static type (usualDealloc), its alignment in the upper half of `value2`; for a class with a
+    // virtual destructor the machine takes the dynamic type's (Program::vdeallocs, Elab.lean's comment)
+    Dealloc d = usualDealloc(x.newPoint, t);
+    prog.exprs[e].value2 = d.fn | (d.align << 32);
     prog.exprs[e].flag = false;
     if (isClass(t)) {
       // /5: the destructor potentially invoked ([class.dtor]/14), virtual for a virtual destructor
@@ -13910,23 +13988,13 @@ struct Sema {
     return types.array(false, unqualElem(types[t].inner), types[t].bound);
   }
   // S64: the deallocation function [expr.delete]/8, /9 select for an array delete expression of elements of type `t`, and for
-  // an array new-expression's exception path (Env.usualDeallocArray): operator delete[](void*, std::size_t) for a class with
-  // a non-trivial destructor or an array of one, otherwise operator delete[](void*), the policy's choice of the unspecified
-  // case (DESIGN.md component 1); NONE for its implicit declaration.
-  u32 usualDeallocArray(u32 point, TypeId t) {
+  // an array new-expression's exception path (Env.usualDeallocArray): the sized one for a class with a non-trivial destructor
+  // or an array of one, otherwise the unsized one, the policy's choice of the unspecified case (DESIGN.md component 1); S78:
+  // with a std::align_val_t parameter for elements with new-extended alignment.
+  Dealloc usualDeallocArray(u32 point, TypeId t) {
     const ClassInfo* ci = clsOf(scalarOf(t));
     bool sized = isClass(scalarOf(t)) && ci && !ci->trivialDtor;
-    Vec<u32> dels;
-    globalFns(point, Str("operator delete[]"), dels);
-    u32 r = NONE;
-    for (u32 i = 0; i < dels.n && r == NONE; i++) {
-      const FunSig& d = funs[dels[i]];
-      bool voidp = d.params.n >= 1 && types[d.params[0]].kind == TyKind::Ptr && !types[d.params[0]].c &&
-                   types.isBasic(types[d.params[0]].inner, Basic::Void);
-      if (sized ? (voidp && d.params.n == 2 && types.isBasic(d.params[1], Basic::ULong)) : (voidp && d.params.n == 1)) r = d.fn.v;
-    }
-    free(dels.p);
-    return r;
+    return usualDeallocWith(point, Str("operator delete[]"), alignArg(alignOf(t)), sized);
   }
   // S64: the initialization of an element the new-initializer provides no initializer for (newRestInits in Elab.lean):
   // /9's hypothetical element, copy-initialized from {} for a braced-init-list, default-initialized without a new-initializer,
@@ -13964,16 +14032,9 @@ struct Sema {
     if (!complete(t)) return err("the allocated type of a new-expression shall be a complete object type, and it is incomplete ([expr.new]/1)");
     if (isAbstract(t)) return err("the allocated type of a new-expression shall not be an abstract class type ([expr.new]/1, [class.abstract]/3)");
     if (unevaluated) return err("an array new-expression in an unevaluated operand is not in the reference yet");
-    // S77: /20 for elements with new-extended alignment, as for a single object
-    if (alignOf(t) > 16) {
-      bool onePtr = false;
-      if (x.newPlace && x.argsN == 1) {
-        R r;
-        if (!expr(ast.args[x.argsFrom], r)) return false;
-        onePtr = types[r.ty].kind == TyKind::Ptr;
-      }
-      if (!onePtr) return err(kNewExtendedNew);
-    }
+    // S78: /20 for elements with new-extended alignment, as for a single object (selectAllocNew)
+    u64 tyAlign = alignOf(t);
+    bool ext = tyAlign > 16;
     // S65: a new-placement whose overload resolution selects one of <new>'s replaceable forms of operator new[] with an
     // alignment parameter, a `const std::nothrow_t&` one or both (replaceableForm); S66: or the non-allocating form operator
     // new[](std::size_t, void*), its placement argument copy-initialized to void* ([expr.call]/7, `placeArg`); every other
@@ -13982,6 +14043,7 @@ struct Sema {
     FunSig placedSig{};
     u32 placedArgs[2] = {NONE, NONE};
     u32 placeArg = NONE;
+    bool placedSynth = false;
     if (x.newPlace) {
       auto stopPlaced = [&] { return err("an array placement new-expression is not in the reference yet"); };
       u32 m = x.argsN;
@@ -13998,7 +14060,7 @@ struct Sema {
         as.push(r);
       }
       u32 w;
-      bool sel = selectAlloc(pc, as, w);
+      bool sel = selectAllocNew(pc, as, tyAlign, ext, w, placedSynth);
       free(as.p);
       free(pc.p);
       if (!sel) {
@@ -14008,11 +14070,13 @@ struct Sema {
       placedSig = funs[w];
       placedForm = replaceableForm(placedSig);
       if (!placedForm) {
-        if (!placementParams(placedSig) || m != 1) return stopPlaced();
+        if (!placementParams(placedSig) || placedSynth || m != 1) return stopPlaced();
         if (!arg(placedSig.params[1], ast.args[x.argsFrom], placeArg)) return false;
-      } else
-        for (u32 i = 0; i < m && i < 2; i++)
-          if (!arg(placedSig.params[i + 1], ast.args[x.argsFrom + i], placedArgs[i])) return false;
+      } else {
+        u32 skip = placedSynth ? 2 : 1;
+        for (u32 i = 0; i < m && i + skip < placedSig.params.n && i < 2; i++)
+          if (!arg(placedSig.params[i + skip], ast.args[x.argsFrom + i], placedArgs[i])) return false;
+      }
     }
     TypeId ut = unqualElem(t);
     // /26: the destructor of an array of objects of class type potentially invoked ([class.dtor]/14)
@@ -14163,38 +14227,34 @@ struct Sema {
     Vec<u32> cands;
     globalFns(x.newPoint, Str("operator new[]"), cands);
     lookup::FunId alloc{NONE};
+    // S78: for elements with new-extended alignment (std::size_t, std::align_val_t) first (selectAllocNew), the synthesized
+    // alignment argument `synthAl`; without <new> the implicit declaration of operator new[](std::size_t, std::align_val_t)
+    u32 synthAl = NONE;
     if (placedForm || placeArg != NONE) alloc = placedSig.fn;
-    else if (cands.n > 0) {
-      R size = prInt(Basic::ULong, intLit(Basic::ULong, 0));
-      Vec<u32> viable;
-      Vec<overload::Ics> icss;
-      for (u32 c = 0; c < cands.n; c++) {
-        const FunSig& sig = funs[cands[c]];
-        if (sig.params.n != 1) continue;
-        bool ok = true;
-        overload::Ics ics;
-        if (!icsValue(sig.params[0], size, nullptr, ok, ics)) { free(cands.p); free(viable.p); free(icss.p); return fail(); }
-        if (ok) {
-          viable.push(cands[c]);
-          icss.push(ics);
+    else if (cands.n == 0) {
+      if (ext) synthAl = intLit(Basic::ULong, tyAlign);
+    } else {
+      Vec<R> as;
+      as.push(prInt(Basic::ULong, intLit(Basic::ULong, 0)));
+      u32 w;
+      bool synth = false;
+      bool good = selectAllocNew(cands, as, tyAlign, ext, w, synth);
+      free(as.p);
+      if (good) {
+        const FunSig& sig = funs[w];
+        if (sig.params.n == 1 && !synth && types.isBasic(sig.params[0], Basic::ULong)) alloc = sig.fn;
+        else if (synth && replaceableForm(sig) == 1) {
+          alloc = sig.fn;
+          synthAl = intLit(Basic::ULong, tyAlign);
+        } else {
+          char msg[300];
+          int k = snprintf(msg, sizeof msg, "an array new-expression whose selected allocation function is operator new[](");
+          for (u32 i = 0; i < sig.params.n && k < (int)sizeof msg; i++)
+            k += snprintf(msg + k, sizeof msg - k, "%s%s", i ? ", " : "", allocParamName(sig.params[i]));
+          if (k < (int)sizeof msg) snprintf(msg + k, sizeof msg - k, ") is not in the reference yet");
+          good = err(msg);
         }
       }
-      u32 w = overload::best(viable.n, [&](u32 i, u32 j) { return overload::betterFunction(types, icss.p + i, icss.p + j, 1); });
-      bool good = true;
-      if (w == NONE) {
-        good = viable.n == 0 ? err("no allocation function is viable for the arguments of the new-expression ([expr.new]/20, [over.match.viable])")
-                             : err("the call of the allocation function of the new-expression is ambiguous ([expr.new]/20, [over.match.best.general]/3)");
-      } else {
-        const FunSig& sig = funs[viable[w]];
-        if (!types.isBasic(sig.params[0], Basic::ULong)) {
-          char msg[300];
-          snprintf(msg, sizeof msg, "an array new-expression whose selected allocation function is operator new[](%s) is not in the reference yet", allocParamName(sig.params[0]));
-          good = err(msg);
-        } else
-          alloc = sig.fn;
-      }
-      free(viable.p);
-      free(icss.p);
       if (!good) { free(cands.p); return fail(); }
     }
     free(cands.p);
@@ -14214,7 +14274,7 @@ struct Sema {
     u32 e = mk(TK::NewArray);
     // S65: the argument of `const std::nothrow_t&` in `a`, the alignment argument in `c`; S66: the placement argument in
     // NewArr::place
-    u32 al = (placedForm & 1) ? placedArgs[0] : NONE;
+    u32 al = placedSynth ? intLit(Basic::ULong, tyAlign) : (placedForm & 1) ? placedArgs[0] : synthAl;
     u32 nt = (placedForm & 2) ? placedArgs[x.argsN - 1] : NONE;
     prog.exprs[e].a = nt;
     prog.exprs[e].b = dyn;
@@ -14226,9 +14286,12 @@ struct Sema {
     prog.exprs[e].fn = alloc;
     // /27, /29: S65: a nothrow form's matching placement deallocation function, the aligned one's [expr.delete]/9's; S66: the
     // non-allocating form's /30's, operator delete[](void*, void*)
-    u32 dealloc = ((placedForm & 2) || placeArg != NONE) ? placementDealloc(x.newPoint, Str("operator delete[]"), placedSig)
-                                                         : usualDeallocArray(x.newPoint, ut);
-    NewArr rec{t, cq, zero, rz, boundSigned, constant ? n : 0, k, dealloc, restState};
+    // S78: [expr.delete]/9's preference for elements with new-extended alignment (usualDeallocArray), its alignment in
+    // NewArr::deallocAlign
+    Dealloc dealloc = ((placedForm & 2) || placeArg != NONE) ? Dealloc{placementDealloc(x.newPoint, Str("operator delete[]"), placedSig), 0}
+                                                             : usualDeallocArray(x.newPoint, ut);
+    NewArr rec{t, cq, zero, rz, boundSigned, constant ? n : 0, k, dealloc.fn, restState};
+    rec.deallocAlign = dealloc.align;
     rec.place = placeArg;
     rec.boundFloat = dyn != NONE && isFloatBound;
     rec.floatType = floatBasic;
@@ -14260,12 +14323,12 @@ struct Sema {
     }
     // /4
     if (!complete(t)) return err("the object being deleted has incomplete class type at the point of deletion ([expr.delete]/4)");
-    // S77: /9: for a type with new-extended alignment a deallocation function with a std::align_val_t parameter is preferred
-    if (alignOf(t) > 16) return err(kNewExtendedDelete);
     TypeId ut = unqualElem(t);
     u32 e = un(TK::DeleteArray, p.e);
     prog.exprs[e].value = ut;
-    prog.exprs[e].value2 = usualDeallocArray(x.newPoint, ut);
+    // S78: its alignment in the upper half of `value2`
+    Dealloc d = usualDeallocArray(x.newPoint, ut);
+    prog.exprs[e].value2 = d.fn | (d.align << 32);
     prog.exprs[e].flag = false;
     if (isClass(scalarOf(t))) {
       // /5: the destructor of each element potentially invoked ([class.dtor]/14); never a virtual call (/3)
@@ -14424,9 +14487,10 @@ struct Sema {
       if (!expr(ast.args[x.argsFrom + i], r)) { free(as.p); return false; }
       as.push(r);
     }
-    // S77: /20: a type with new-extended alignment ([basic.align]/3) passes its alignment while a function matches it: only a
-    // new-placement of one pointer argument (S62's non-allocating form at the second resolution) is in the subset
-    if (alignOf(ty) > 16 && !(m == 1 && types[as[1].ty].kind == TyKind::Ptr)) { free(as.p); return err(kNewExtendedNew); }
+    // S78: /20: for a type with new-extended alignment ([basic.align]/3) its alignment, of type std::align_val_t, after the size
+    // (selectAllocNew), synthesized as the literal of its value (alignArgLit)
+    u64 tyAlign = alignOf(ty);
+    bool ext = tyAlign > 16;
     Vec<u32> cands, viable;
     Vec<overload::Ics> icss;
     auto done = [&](bool v) {
@@ -14440,26 +14504,30 @@ struct Sema {
     // [basic.stc.dynamic.general]/2, which no placement argument fits (Elab.lean's comment)
     globalFns(x.newPoint, Str("operator new"), cands);
     if (cands.n == 0) {
-      // S63: the implicit declaration of operator new(std::size_t) (Elab.lean's `newObj`)
-      if (m == 0) return done(newObj(x, ty, lookup::FunId{NONE}, out));
+      // S63: the implicit declaration of operator new(std::size_t) (Elab.lean's `newObj`); S78: or of operator
+      // new(std::size_t, std::align_val_t) for new-extended alignment, with the synthesized alignment argument
+      if (m == 0) return done(newObj(x, ty, lookup::FunId{NONE}, out, ext ? intLit(Basic::ULong, tyAlign) : NONE));
       return done(err("no allocation function is viable for the placement new-expression ([expr.new]/20, [over.match.viable]): the global allocation functions implicitly declared in every translation unit, operator new(std::size_t) and operator new(std::size_t, std::align_val_t) ([basic.stc.dynamic.general]/2), take no such placement arguments, and no other is declared before it (the non-allocating form operator new(std::size_t, void*) is declared by <new>, [new.syn])"));
     }
     u32 w;
-    if (!selectAlloc(cands, as, w)) return done(false);
+    bool synth = false;
+    if (!selectAllocNew(cands, as, tyAlign, ext, w, synth)) return done(false);
     const FunSig sig = funs[w];
-    if (m == 0 && sig.params.n == 1 && types.isBasic(sig.params[0], Basic::ULong)) return done(newObj(x, ty, sig.fn, out));
+    if (m == 0 && !synth && sig.params.n == 1 && types.isBasic(sig.params[0], Basic::ULong)) return done(newObj(x, ty, sig.fn, out));
     // S65: <new>'s other replaceable forms (Elab.lean's comment): the arguments copy-initialized to their parameters, the
-    // matching placement deallocation function for a nothrow form, [expr.delete]/9's for the aligned one
+    // matching placement deallocation function for a nothrow form, [expr.delete]/9's for the aligned one; S78: the alignment
+    // argument the synthesized one where /20's list has it, the placement arguments after it
     if (int form = replaceableForm(sig)) {
       u32 es[2] = {NONE, NONE};
-      for (u32 i = 0; i < m && i < 2; i++)
-        if (!arg(sig.params[i + 1], ast.args[x.argsFrom + i], es[i])) return done(false);
-      u32 al = (form & 1) ? es[0] : NONE;
+      u32 skip = synth ? 2 : 1;
+      for (u32 i = 0; i < m && i + skip < sig.params.n && i < 2; i++)
+        if (!arg(sig.params[i + skip], ast.args[x.argsFrom + i], es[i])) return done(false);
+      u32 al = synth ? intLit(Basic::ULong, tyAlign) : (form & 1) ? es[0] : NONE;
       u32 nt = (form & 2) ? es[m - 1] : NONE;
-      u32 dealloc = (form & 2) ? placementDealloc(x.newPoint, Str("operator delete"), sig) : usualDealloc(x.newPoint);
-      return done(newObj(x, ty, sig.fn, out, al, nt, true, dealloc));
+      u32 dealloc = (form & 2) ? placementDealloc(x.newPoint, Str("operator delete"), sig) : NONE;
+      return done(newObj(x, ty, sig.fn, out, al, nt, (form & 2) != 0, dealloc));
     }
-    if (!placementParams(sig)) {
+    if (!placementParams(sig) || synth) {
       char msg[400];
       int k = snprintf(msg, sizeof msg, "a new-expression whose selected allocation function is operator new(");
       for (u32 i = 0; i < sig.params.n && k < (int)sizeof msg; i++)

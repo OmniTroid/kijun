@@ -464,6 +464,22 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
   defines a usual allocation function as one with no parameter after the first or only a `std::align_val_t`, reading (b)),
   checked on the issue list in S65. Probes: `tests/unclear/expr-new-30-aligned-placement-dealloc.{1,2,3}.cpp`; the run test
   `tests/run/ub-new-aligned-exception-path.cpp`.
+- **S78** (types with new-extended alignment, 2026-12-31): reading (b) kept. (1) `new (std::align_val_t(64)) S` for `S` aligned to
+  32: /20's first argument list `(std::size_t, std::align_val_t(32), std::align_val_t(64))` matches nothing, the second selects
+  `operator new(std::size_t, std::align_val_t)` with 64 (MODEL.md 3's S78 [D]); the normal lookup's function is
+  [expr.delete]/9's for `S`, passed 32 (/10), so the exception path is undefined ([new.delete.single]/11;
+  `tests/run/ub-new-extended-alignment-exception-path.cpp`). Probe 4: Clang 21.1.8 and GCC 16.2.0 (`-std=c++2c
+  -pedantic-errors`, the global functions replaced) print `new 32 64`, `delete(void*, align 64)`, exit 0: they pass the
+  new-placement's alignment, which neither reading gives. (2) The exception path of a plain `new S` for such an `S`: /29's
+  "normal deallocation function lookup" read as [expr.delete]/9's whole selection, whose size bullet ("If the type is complete
+  ... the function with a parameter of type std::size_t is selected") gives `operator delete(void*, std::size_t,
+  std::align_val_t)`; probe 5: both compilers call the sized `operator delete(void*, std::size_t)` for a type without
+  new-extended alignment but the unsized `operator delete(void*, std::align_val_t)` for one with it (`new 4`, `delete(void*, 4)`,
+  `new 32 32`, `delete(void*, align 32)`, exit 0). Both functions' preconditions hold, so kijun, which performs the replaceable
+  functions (DESIGN.md component 7), cannot observe the choice: not catalogued (a probe needs a program's replacement of the
+  global functions, outside the subset). Clang and GCC agree with each other on both probes. CWG2812 ("Allocation with explicit
+  alignment", drafting, revision 121c, read 2026-12-31) asks case (1) and lists the fallback to `operator new(std::size_t,
+  std::align_val_t)` S78 takes. Probes: `tests/unclear/expr-new-30-aligned-placement-dealloc.{4,5}.cpp`.
 
 ### [expr.delete]/2: is an array placement new-expression's result, in place of an array new-expression's array object, a pointer value that resulted from an array new-expression whose allocation function was not a non-allocating form?
 
@@ -794,7 +810,8 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
   Rechecked in S76 (2026-12-31): still revision 121c (issues up to CWG3265), no issue on partial reuse; the compilers unchanged, so no
   probe was rerun. S76 reaches the question from implicit object creation too: a float a non-allocating call creates over `p.b` ends `p`
   Rechecked in S77 (2026-12-31): still revision 121c (issues up to CWG3265), no issue on partial reuse; `clang++ --version` and
-  `g++ --version` unchanged (21.1.8, 16.2.0), so the probes were not rerun.
+  `g++ --version` unchanged (21.1.8, 16.2.0), so the probes were not rerun. Rechecked in S78 (2026-12-31): the same (revision 121c,
+  issues up to CWG3265, no issue on partial reuse; compilers unchanged, probes not rerun); kijun keeps its stops.
   partly (`tests/run/ub-operator-new-non-allocating-subobject-other-type-block-exit.cpp`), and `p.a` then stops as after the placement;
   kijun keeps the stop.
 
@@ -992,7 +1009,8 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
   "Undefined behavior from implicit object creation ignores observable checkpoints"), CWG3042 (open, "Implicit object creation is
   insufficient to model effective type rule of C"), CWG2675 (open, "start_lifetime_as, placement-new, and active union members").
   Rechecked in S77 (2026-12-31): still revision 121c (issues up to CWG3265); CWG2469 still drafting, CWG3039, CWG3042 and CWG2675 still
-  open, no new issue: kijun keeps its stop. Probes: `tests/unclear/intro-object-13-created-values.{1,2,3,4}.cpp`; `tests/run/later-operator-new-non-allocating-other-type.cpp`,
+  open, no new issue: kijun keeps its stop. Rechecked in S78 (2026-12-31): the same (revision 121c, issues up to CWG3265, the four
+  issues' statuses unchanged; compilers unchanged, probes not rerun). Probes: `tests/unclear/intro-object-13-created-values.{1,2,3,4}.cpp`; `tests/run/later-operator-new-non-allocating-other-type.cpp`,
   `-zero-bytes.cpp`, `-array-new-value-init.cpp`, `-after-pseudo-destructor-read.cpp`.
 
 ### [new.delete.placement]/2: what does the non-allocating form do with the null pointer value?
@@ -1308,7 +1326,8 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
 - **GCC** (16.2.0, same flags): probe 1 accepted, prints `32 16 3`, exit 0; probe 2 accepted, exit 0 (reading (a) or (b) without /5).
 - Clang and GCC agree on probe 1 and differ on probe 2; kijun stops on both.
 - **Status**: CWG3024 (open, "Alignment of references", read 2026-12-31, revision 121c), whose suggested resolution forbids it.
-  Probes: `tests/unclear/dcl-align-1-reference.{1,2}.cpp`.
+  Rechecked in S78 (2026-12-31): still revision 121c, CWG3024 still open; the compilers unchanged (21.1.8, 16.2.0), so the probes
+  were not rerun and kijun keeps its stop. Probes: `tests/unclear/dcl-align-1-reference.{1,2}.cpp`.
 
 ### [dcl.align]/4, /6: does a declaration whose only alignment-specifier is `alignas(0)` "have an alignment-specifier" for /6?
 
@@ -1343,3 +1362,48 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
 - **Status**: CWG2223 (drafting, "Multiple alignas specifiers", read 2026-12-31, revision 121c) asks exactly this; CWG1617 (open)
   the same for `extern` variables. Probe: `tests/unclear/dcl-align-6-two-declarations.1.cpp`.
 
+### [basic.stc.dynamic.general]/2, [expr.new]/20: what is the type of the alignment argument where no declaration of `std::align_val_t` precedes the new-expression?
+
+- **Wording**: [expr.new]/20: "If the type of the allocated object has new-extended alignment, the next argument is the type's
+  alignment, and has type `std::align_val_t`"; [basic.stc.dynamic.general]/2 declares `void* operator new(std::size_t,
+  std::align_val_t);` implicitly in every translation unit, but "These implicit declarations introduce only the function names",
+  and its note: "a new-expression ... that refers to one of these functions without importing or including the header <new> ...
+  is well-formed. However, referring to ... `std::align_val_t` is ill-formed unless a standard library declaration ... of that
+  name precedes". Silent on the entity: the argument and the implicit declarations' parameter have a type that nothing in the
+  translation unit declares. Readings: (a) it is the library's enumeration of [new.syn] (`enum class align_val_t : size_t {}`),
+  an entity that exists without a declaration reachable from the program (as `std::size_t`'s type, `unsigned long` here, does
+  without one); (b) the aligned forms cannot be called without <new> (no declared type for overload resolution to convert to),
+  against the note.
+- **kijun**: (a), without a type: the alignment argument is synthesized as the literal of its value (`alignArgLit`), and without
+  <new> the implicit declaration of `operator new(std::size_t, std::align_val_t)` (`none`) is selected by its shape, not by
+  overload resolution, which needs no type (MODEL.md 3's S78 [D]; `.newE`, `.newArr` in `formal/Cxx/Sema/Elab.lean`); the
+  program still cannot name `std::align_val_t` (S67's `implicitAllocParams`, unchanged).
+- **Clang** (21.1.8, `-std=c++2c -pedantic-errors`): probe 1 accepted with no diagnostic, exit 0; its object file calls
+  `_ZnwmSt11align_val_t`, `_ZdlPvmSt11align_val_t`, `_ZnamSt11align_val_t` and `_ZdaPvSt11align_val_t` (the library's
+  `std::align_val_t`, reading (a)).
+- **GCC** (16.2.0, same flags): the same (also `_ZdlPvSt11align_val_t`, its exception path), exit 0.
+- Clang and GCC agree with each other and with kijun.
+- **Status**: candidate Core issue (wording only: the note settles well-formedness; not on the CWG list, revision 121c, read
+  2026-12-31). Probe: `tests/unclear/basic-stc-dynamic-general-2-align-val-t.1.cpp`; run tests
+  `tests/run/new-extended-alignment.cpp`, `tests/run/new-extended-alignment-array.cpp`.
+
+### [expr.delete]/9: which type is "the type" of "If the type has new-extended alignment" for a delete through a class with a virtual destructor?
+
+- **Wording**: /9: "If the type has new-extended alignment, a function with a parameter of type `std::align_val_t` is preferred";
+  "the type" has no antecedent in /9: /8 names `T`, the class the operand points to, and /10 "the alignment of the type of the
+  deleted object", the most derived object for a virtual destructor; /8's first bullet: "the deallocation function is the one
+  selected at the point of definition of the dynamic type's virtual destructor", which [class.dtor]/15 determines "as if for the
+  expression `delete this` appearing in a non-virtual destructor of the destructor's class". Readings: (a) the static type `T`;
+  (b) the type of the deleted object. They differ only where the static type is a base class of the dynamic type, which /3 makes
+  undefined unless the destructor is virtual, and then /8's first bullet makes the selection the dynamic type's destructor's,
+  whose `this` has the dynamic type: both readings give the dynamic type there.
+- **kijun**: the type of `*this` for the selection at a virtual destructor (`ClassInfo.vdealloc`, decided at the class's closing
+  brace, `Program.vdeallocs`, the machine taking the most derived object's class), otherwise the operand's static type
+  (`Env.usualDealloc`); MODEL.md 9.1's S78 [D].
+- **Clang** (21.1.8, `-std=c++2c -pedantic-errors`, the global functions replaced): probe 1 (`B` without new-extended alignment and
+  `D : B` aligned to 32; `C` aligned to 32 and `E : C` to 64, both with virtual destructors) prints `new 32 32`, `delete 32 32`,
+  `new 64 64`, `delete 64 64`, exit 0: the dynamic type's sized aligned function.
+- **GCC** (16.2.0, same flags): the same.
+- Clang and GCC agree with each other and with kijun (`tests/run/new-extended-alignment-virtual-destructor.cpp`).
+- **Status**: candidate Core issue (wording; the CWG list, revision 121c, read 2026-12-31: CWG2805, open, is about ambiguous
+  class-scope deallocation functions, not this). Probe: `tests/unclear/expr-delete-9-new-extended-type.1.cpp`.

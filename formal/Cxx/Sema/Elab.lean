@@ -113,6 +113,17 @@ structure VCall where
   explicit : Bool
   deriving DecidableEq, Repr
 
+/-- S78: a usual deallocation function [expr.delete]/9 selects ([basic.stc.dynamic.deallocation]/3), for a delete-expression
+and for a non-placement new-expression's exception path ([expr.new]/29): its `FunId` where <new> declares it before the point
+(`none` for its implicit declaration, [basic.stc.dynamic.general]/2, MODEL.md 3), and, if it has a parameter of type
+`std::align_val_t` (preferred for a type with new-extended alignment, /9's second bullet), the alignment /10 passes: the
+alignment of the type of the deleted object. For a placement deallocation function (/30, `Env.placementDealloc`) `align` is
+`none`: it is passed the placement allocation function's own arguments ([expr.new]/30). -/
+structure Dealloc where
+  fn : Option Lookup.FunId := none
+  align : Option Nat := none
+  deriving DecidableEq, Repr
+
 /-- Typed expressions. Operands of arithmetic nodes are prvalues already converted to
 the operation's type. The `Seq` of a node orders its unsequenced operands or its arguments. -/
 inductive TExpr where
@@ -448,15 +459,19 @@ inductive TExpr where
   non-throwing exception specification, [expr.new]/8.2.1, /22), and the order of their initializations, indeterminately
   sequenced ([expr.call]/8; the sequencing step's, `unset` with fewer than two); `none none .unset` for `operator
   new(std::size_t)`, as before S65. The deallocation function is then the matching placement one /30 selects for a nothrow
-  form, and [expr.delete]/9's for `operator new(std::size_t, std::align_val_t)` (MODEL.md 14's S65 [I]). -/
-  | newObj : Ty → Bool → Bool → List (List Nat × TExpr) → Option Lookup.FunId → Option Lookup.FunId → Option TExpr →
+  form, and [expr.delete]/9's for `operator new(std::size_t, std::align_val_t)` (MODEL.md 14's S65 [I]). S78: for a type
+  with new-extended alignment ([basic.align]/3) the alignment argument of /20's first argument list,
+  `std::align_val_t(alignof(T))`, synthesized as the literal of its value (`alignArgLit`), also for the implicit declaration of
+  `operator new(std::size_t, std::align_val_t)` (`none`), and the deallocation function a `Dealloc` (/29: [expr.delete]/9's,
+  with the alignment for such a type). -/
+  | newObj : Ty → Bool → Bool → List (List Nat × TExpr) → Option Lookup.FunId → Dealloc → Option TExpr →
       Option TExpr → Seq → TExpr
   /-- S63: a single-object delete expression ([expr.delete]): the type of the object the operand points to as written (its
   static type, /3, cv-qualifiers dropped), the destructor of a class type it invokes for a non-null operand (/5: the class, its
   destructor, and for a virtual destructor the virtual call to the dynamic type's final overrider, [class.dtor]/16, /13), the
   operand, a prvalue of pointer to object type (/1), and the deallocation function selected (/8, /9: `operator delete(void*,
   std::size_t)`, `none` for its implicit declaration). A prvalue of type `void`. -/
-  | deleteObj : Ty → Option (ClassId × Lookup.FunId × Option VCall) → TExpr → Option Lookup.FunId → TExpr
+  | deleteObj : Ty → Option (ClassId × Lookup.FunId × Option VCall) → TExpr → Dealloc → TExpr
   /-- S64: an array new-expression ([expr.new]/11: the allocated type "array of N T"), creating an array object with dynamic
   storage duration (/10): the element type `T`, whether the elements are const (/1's note), the placement argument converted
   to `void*` for an array placement new-expression whose allocation function is `operator new[](std::size_t, void*)`
@@ -477,7 +492,7 @@ inductive TExpr where
   unscoped enumeration type). S66: the placement argument is set for the non-allocating form, whose deallocation function is
   then `operator delete[](void*, void*)` ([expr.new]/30); its alignment and nothrow arguments `none`. -/
   | newArray : Ty → Bool → Option TExpr → Option TExpr → Nat → Nat → Bool → List (List Nat × TExpr) → Bool →
-      List (List Nat × TExpr) → Option Lookup.FunId → Option Lookup.FunId → Option TExpr → Option TExpr → Seq → Option Basic →
+      List (List Nat × TExpr) → Option Lookup.FunId → Dealloc → Option TExpr → Option TExpr → Seq → Option Basic →
       TExpr
   /-- S64: an array delete expression ([expr.delete]): the type of the elements the operand points to as written (its static
   type, /3, cv-qualifiers dropped; an array type for a multidimensional array), the destructor of the class of the
@@ -485,7 +500,7 @@ inductive TExpr where
   similar to the static type undefined), the operand, and the deallocation function selected (/8, /9: `operator
   delete[](void*, std::size_t)` for a class with a non-trivial destructor, otherwise `operator delete[](void*)`, the policy's
   choice of the unspecified case, DESIGN.md component 1; `none` for its implicit declaration). A prvalue of type `void`. -/
-  | deleteArray : Ty → Option (ClassId × Lookup.FunId) → TExpr → Option Lookup.FunId → TExpr
+  | deleteArray : Ty → Option (ClassId × Lookup.FunId) → TExpr → Dealloc → TExpr
   /-- S67: a function call ([expr.call], [over.call.func]) of a replaceable global allocation or deallocation function by its
   operator-function-id (`Expr.allocFn`): whether it is an allocation function (`operator new`, `operator new[]`) or a
   deallocation function, whether its name is the array form's (`operator new[]`, `operator delete[]`), the selected
@@ -1052,6 +1067,10 @@ structure Program where
   /-- S77: the variables whose alignment-specifiers give them an alignment ([dcl.align]/4), with it: the machine aligns their
   storage to the larger of it and their type's (`Alloc.declAlign`, `storageBaseAlign`; DESIGN.md component 1). -/
   objAligns : List (Obj × Nat) := []
+  /-- S78: each class with a virtual destructor with its deallocation function (`ClassInfo.vdealloc`, [class.dtor]/15): a
+  single-object delete expression through a class with a virtual destructor calls the dynamic type's ([expr.delete]/8), passed
+  its alignment if it has a `std::align_val_t` parameter (/10). -/
+  vdeallocs : List (ClassId × Dealloc) := []
   /-- The objects with static storage duration that have constant destruction and whose destruction invokes a
   user-provided constexpr destructor (`Env.constDestruction`, S55): destroyed at termination after every other object with
   static storage duration, in the reverse order of their deemed construction ([basic.start.term]/3). -/
@@ -1561,6 +1580,12 @@ structure ClassInfo where
   ownFields : Bool := false
   /-- Its destructor is virtual ([class.virtual]/1), pure ([class.abstract]/2). -/
   dtorVirtual : Bool := false
+  /-- S78: for a class with a virtual destructor, the non-array deallocation function determined at the point of definition of
+  the virtual destructor "as if for the expression `delete this` appearing in a non-virtual destructor of the destructor's
+  class" ([class.dtor]/15, [expr.delete]/8, /9: `Env.usualDeallocWith` with the class's alignment), decided at the class's
+  closing brace (MODEL.md 9.1's S78 [D]); the one a single-object delete expression calls for an object of this dynamic type
+  through a class with a virtual destructor (/8's first bullet). -/
+  vdealloc : Dealloc := {}
   dtorPure : Bool := false
   /-- The virtual functions of the class and of its base classes, one entry for each base class
   subobject that has them, each with its final overrider in the class for that subobject
@@ -2789,13 +2814,6 @@ def Env.prvalueOk (env : Env) (t : Ty) : Except Err Unit :=
 def Env.sizeOfTy (env : Env) : Ty → Nat
   | .ref _ t => (env.layouts.sizeAlign env.target t).1
   | t => (env.layouts.sizeAlign env.target t).1
-
-/-- S77: the messages for a new-expression and a delete-expression of a type with new-extended alignment ([expr.new]/20,
-[expr.delete]/9), whose aligned allocation and deallocation functions are not in the reference yet (DESIGN.md "Next"). -/
-def newExtendedNew : String :=
-  "a new-expression of a type with new-extended alignment, whose allocation function has an alignment parameter ([basic.align]/3, [expr.new]/20), is not in the reference yet"
-def newExtendedDelete : String :=
-  "a delete-expression of a type with new-extended alignment, whose deallocation function has an alignment parameter ([basic.align]/3, [expr.delete]/9), is not in the reference yet"
 
 /-- [expr.alignof]/3: a reference type has the alignment of the referenced type, an array
 type that of its element type. -/
@@ -5813,6 +5831,11 @@ def Env.vtables (env : Env) : List VTable :=
 def Env.dynTables (env : Env) : List DynCast.DynClass :=
   (env.classes.filter (!·.virtuals.isEmpty)).map env.dynClassOf
 
+/-- S78: the classes complete at the point with a virtual destructor, with their deallocation functions (`ClassInfo.vdealloc`,
+`Program.vdeallocs`). -/
+def Env.vdeallocs (env : Env) : List (ClassId × Dealloc) :=
+  env.classes.filterMap fun ci => if ci.dtorVirtual then some (ci.id, ci.vdealloc) else none
+
 /-- The program's snapshot at the point analysis has reached, for the machine's constant mode (S52, `ConstQuery`): the
 definitions that have ended (`Env.bodies`, `Env.methods`: a function is defined from the end of its definition, a member
 function defined in its class from the class's closing brace, as `Env.defined` says), the tables of functions and
@@ -5826,7 +5849,9 @@ def Env.snapshot (env : Env) : Program :=
     -- S55: the plans of destruction of the classes complete at the point, and the classes with a non-trivial constructor
     dtors := env.dtorPlans, nontrivialCtors := env.nontrivialCtors,
     -- S56: the tables of final overriders and of base class subobjects of the polymorphic classes complete at the point
-    vtables := env.vtables, dynClasses := env.dynTables }
+    vtables := env.vtables, dynClasses := env.dynTables,
+    -- S78: the deallocation functions of the classes with a virtual destructor ([expr.delete]/8)
+    vdeallocs := env.vdeallocs }
 
 /-- What the machine's constant mode is told an invocation of `f` meets (S55): `Env.callWhy`, but a member function of the
 implementation's library (`Env.implFun`, constexpr in the draft, [support.exception], component 12) is not in the reference
@@ -6175,8 +6200,9 @@ def Env.dtorCallOf (env : Env) (obj : R) (q : Option Ty) (n : String) (found : O
 parameters as arguments: no allocation function of <new> has a default argument, an implicit conversion sequence for each),
 [over.match.best.general]/2, /3. /20's second resolution, with an argument of type std::align_val_t after the first, never finds
 one where the first found none among <new>'s functions: those whose second parameter is std::align_val_t take after it what
-another takes after its first (S62's, factored out of `.newE`). -/
-def Env.selectAlloc (env : Env) (cands : List FunSig) (as : List R) : Except Err FunSig := do
+another takes after its first (S62's, factored out of `.newE`). S78: `none` where no function is viable (`Env.selectAllocNew`
+then tries /20's other argument list), an error where the call is ambiguous. -/
+def Env.allocResolve (env : Env) (cands : List FunSig) (as : List R) : Except Err (Option FunSig) := do
   let m := as.length
   let tried ← cands.mapM fun sig => do
     if sig.params.length != m then pure (sig, none)
@@ -6187,11 +6213,58 @@ def Env.selectAlloc (env : Env) (cands : List FunSig) (as : List R) : Except Err
       pure (sig, icss.mapM id)
   let viable := tried.filterMap fun (sig, o) => o.map (sig, ·)
   let icsOf (i : Nat) : List Overload.Ics := ((viable[i]?).map (·.2)).getD []
+  if viable.isEmpty then return none
   let some sig := (Overload.best (fun i j => Overload.betterFunction (icsOf i) (icsOf j)) (List.range viable.length)).bind
       fun i => (viable[i]?).map (·.1)
-    | if viable.isEmpty then err env "no allocation function is viable for the arguments of the new-expression ([expr.new]/20, [over.match.viable])"
-      else err env "the call of the allocation function of the new-expression is ambiguous ([expr.new]/20, [over.match.best.general]/3)"
-  pure sig
+    | err env "the call of the allocation function of the new-expression is ambiguous ([expr.new]/20, [over.match.best.general]/3)"
+  pure (some sig)
+
+/-- S65: `Env.allocResolve` with "no viable function" an error (S77's `Env.selectAlloc`). -/
+def Env.selectAlloc (env : Env) (cands : List FunSig) (as : List R) : Except Err FunSig := do
+  match ← env.allocResolve cands as with
+  | some sig => pure sig
+  | none => err env "no allocation function is viable for the arguments of the new-expression ([expr.new]/20, [over.match.viable])"
+
+/-- S78: [expr.new]/20's argument lists and two resolutions (`Env.allocResolve`): the size `size`; for an allocated type (for an
+array, its element type) with new-extended alignment (`ext`, [basic.align]/3) the type's alignment `al`, of type
+`std::align_val_t` (`alignArgR`); then the new-placement's initializer-clauses `rs`. "If no matching function is found" (none is
+viable: an ambiguous call is ill-formed, [over.match.best.general]/3), the alignment argument is removed for such a type, added
+immediately after the size otherwise, and overload resolution is performed again. With `al` `none` (no declaration of
+`std::align_val_t` among the candidates' parameter types) only the lists without it. The function selected and whether the
+alignment argument is the second argument of the list it was selected for. For a type without new-extended alignment whose
+first list matches a function this is `Env.selectAlloc`'s (`Formal/NewExtended.lean`); its second list never matches one of
+<new>'s functions where the first matched none (`Env.selectAlloc`'s comment), but is performed as the draft says. -/
+def Env.selectAllocNew (env : Env) (cands : List FunSig) (size : R) (al : Option R) (ext : Bool) (rs : List R) :
+    Except Err (FunSig × Bool) := do
+  let withAl : List R := match al with
+    | some a => size :: a :: rs
+    | none => size :: rs
+  let first := if ext then withAl else size :: rs
+  match ← env.allocResolve cands first with
+  | some sig => pure (sig, ext && al.isSome)
+  | none =>
+    let second := if ext then size :: rs else withAl
+    match ← env.allocResolve cands second with
+    | some sig => pure (sig, !ext && al.isSome)
+    | none => err env "no allocation function is viable for the arguments of the new-expression ([expr.new]/20, [over.match.viable])"
+
+/-- S78: the alignment argument of [expr.new]/20 for an alignment `a`, `std::align_val_t(alignof(T))`: a prvalue of the scoped
+enumeration `std::align_val_t` whose underlying type is `std::size_t` ([new.syn]) holding `a`, recorded as the literal of its
+value (the tree has no literal of an enumeration type, and nothing reads its type: the machine and the constant evaluators
+read the value; MODEL.md 3's S78 [D]). -/
+def alignArgLit (a : Nat) : TExpr := .intLit .ulong a
+
+/-- S78: the type `std::align_val_t` among the parameter types of the allocation functions `cands` (<new>'s, the only ones a
+program of the subset declares, DESIGN.md component 12): the scoped enumeration of the alignment parameter of `operator
+new(std::size_t, std::align_val_t)`; `none` without <new>, where no declaration of it precedes the point
+([basic.stc.dynamic.general]/2's note). -/
+def alignValTy (cands : List FunSig) : Option Ty :=
+  cands.findSome? fun sig => sig.params.find? fun t => match t with | .enumT _ => true | _ => false
+
+/-- S78: the alignment argument for an alignment `a` as an argument of /20's overload resolution, of the type `std::align_val_t`
+the candidates declare (`alignValTy`), `none` where none does. -/
+def alignArgR (cands : List FunSig) (a : Nat) : Option R :=
+  (alignValTy cands).map fun t => { e := alignArgLit a, ty := t, cat := .prvalue }
 
 /-- S67: the parameter-type-lists of the global allocation and deallocation functions named `n` (`Expr.allocFn`) that
 [basic.stc.dynamic.general]/2 declares implicitly in global scope in every translation unit, where no declaration of the name
@@ -6261,31 +6334,57 @@ def Env.placementDealloc (env : Env) (p : Nat) (n : String) (params : List Ty) :
   | [d] => some d.fn
   | _ => none
 
+/-- S78: the alignment argument of [expr.new]/20 and [expr.delete]/10 for a type of alignment `a`: `some a` if `a` is a
+new-extended alignment ([basic.align]/3: greater than the policy's default new alignment, DESIGN.md component 1), `none`
+otherwise (no such argument is passed in /20's first argument list, and [expr.delete]/9 prefers the deallocation functions
+without a `std::align_val_t` parameter). -/
+def alignArg (a : Nat) : Option Nat := if newExtended a then some a else none
+
+/-- S78: whether a parameter-type-list of a deallocation function has a parameter of type `std::align_val_t` (a scoped
+enumeration, the only one <new>'s deallocation functions have, [new.syn]). -/
+def hasAlignParam (ps : List Ty) : Bool := ps.any fun t => match t with | .enumT _ => true | _ => false
+
+/-- S78: [expr.delete]/9's selection among the usual deallocation functions named `n` the global search finds at point `p`
+(/8: the class-scope search finds nothing in the subset, MODEL.md 14; with <new> not included, the implicit declarations of
+[basic.stc.dynamic.general]/2, which <new> redeclares: every form below is declared either way), for a type with the
+alignment argument `al` (`alignArg`) and whether the sized form is selected (`sized`): no destroying operator delete; for
+new-extended alignment the functions with a `std::align_val_t` parameter preferred, otherwise those without (both kinds are
+always found, so the others are eliminated); two remain, of no class scope, so /9's last two bullets choose by `sized`. The
+function is the one with that parameter-type-list, by its `FunId` where <new> declares it before the point, `none` for its
+implicit declaration (MODEL.md 3); the alignment passed (/10) `al`. -/
+def Env.usualDeallocWith (env : Env) (p : Nat) (n : String) (al : Option Nat) (sized : Bool) : Dealloc :=
+  let shape (ps : List Ty) : Bool := match ps with
+    | .ptr false (.basic .void) :: rest =>
+      hasAlignParam rest == al.isSome && (rest.any (· == .basic .ulong)) == sized &&
+        rest.length == (if al.isSome then 1 else 0) + (if sized then 1 else 0)
+    | _ => false
+  { fn := ((env.globalFns p n).find? (shape ·.params)).map (·.fn), align := al }
+
 /-- S63: the deallocation function [expr.delete]/8, /9 select for a single-object delete expression of an object of complete
-type, and for a non-placement new-expression's exception path ([expr.new]/29): /8's search in the scope of a class finds
+type `t`, and for a non-placement new-expression's exception path ([expr.new]/29): /8's search in the scope of a class finds
 nothing in the subset (MODEL.md 14), the global search finds the usual deallocation functions of
 [basic.stc.dynamic.general]/2 (the implicit declarations, or <new>'s redeclarations of them); /9: no destroying operator
-delete, the type without new-extended alignment (the subset has no `alignas`), so the functions without a parameter of type
-`std::align_val_t` are preferred, two remain, they belong to no class scope, and the type is complete, so "the function with a
-parameter of type `std::size_t` is selected": `operator delete(void*, std::size_t)` by its `FunId` where <new> declares it
-before the point, `none` for its implicit declaration (MODEL.md 3). -/
-def Env.usualDealloc (env : Env) (p : Nat) : Option Lookup.FunId :=
-  ((env.globalFns p "operator delete").find? (·.params == [.ptr false (.basic .void), .basic .ulong])).map (·.fn)
+delete; S78: for a type with new-extended alignment the functions with a parameter of type `std::align_val_t` preferred,
+otherwise those without (`Env.usualDeallocWith`); two remain, they belong to no class scope, and the type is complete, so "the
+function with a parameter of type `std::size_t` is selected": `operator delete(void*, std::size_t)`, or for new-extended
+alignment `operator delete(void*, std::size_t, std::align_val_t)` passed the type's alignment (/10). -/
+def Env.usualDealloc (env : Env) (p : Nat) (t : Ty) : Dealloc :=
+  env.usualDeallocWith p "operator delete" (alignArg (env.alignOfTy t)) true
 
 /-- S64: the deallocation function [expr.delete]/8, /9 select for an array delete expression whose operand points to elements
 of type `t` (an array type for a multidimensional array), and for an array new-expression's exception path ([expr.new]/29):
 the global search finds the usual deallocation functions (/8: the class-scope search finds nothing in the subset); /9: no
-destroying operator delete, no new-extended alignment, so `operator delete[](void*)` and `operator delete[](void*,
-std::size_t)` remain, of no class scope; "if the type is complete and ... the operand is a pointer to a class type with a
-non-trivial destructor or a (possibly multidimensional) array thereof, the function with a parameter of type std::size_t is
-selected"; "otherwise, it is unspecified": the policy's `operator delete[](void*)`, as Clang and GCC call it (DESIGN.md
-component 1). By its `FunId` where <new> declares it before the point, `none` for its implicit declaration (MODEL.md 3). -/
-def Env.usualDeallocArray (env : Env) (p : Nat) (t : Ty) : Option Lookup.FunId :=
+destroying operator delete; S78: the functions with a `std::align_val_t` parameter preferred for elements with new-extended
+alignment, otherwise those without; two remain, of no class scope; "if the type is complete and ... the operand is a pointer
+to a class type with a non-trivial destructor or a (possibly multidimensional) array thereof, the function with a parameter of
+type std::size_t is selected"; "otherwise, it is unspecified": the policy's unsized one, `operator delete[](void*)` or
+`operator delete[](void*, std::align_val_t)`, as Clang and GCC call them (DESIGN.md component 1). By its `FunId` where <new>
+declares it before the point, `none` for its implicit declaration (MODEL.md 3). -/
+def Env.usualDeallocArray (env : Env) (p : Nat) (t : Ty) : Dealloc :=
   let sized : Bool := match scalarOf t with
     | .classT id => ((env.cls? id).map (!·.trivialDtor)).getD false
     | _ => false
-  let params : List Ty := if sized then [.ptr false (.basic .void), .basic .ulong] else [.ptr false (.basic .void)]
-  ((env.globalFns p "operator delete[]").find? (·.params == params)).map (·.fn)
+  env.usualDeallocWith p "operator delete[]" (alignArg (env.alignOfTy t)) sized
 
 /-- S62: a parameter type of a global allocation or deallocation function, as [new.syn] writes it. -/
 def allocParamName : Ty → String
@@ -7166,13 +7265,11 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
       if args.any (fun a => match a with | .braced _ => true | _ => false) then
         return ← err env "a braced-init-list in the new-placement of a new-expression is not in the reference yet"
       let rs ← args.mapM (elabExpr fuel env)
-      -- S77: /20: for a type with new-extended alignment ([basic.align]/3) the alignment, of type std::align_val_t, is the second
-      -- argument while a function matches it: only a new-placement of one pointer argument, for which none does and the second
-      -- resolution is S62's non-allocating form, is in the subset (DESIGN.md "Next")
-      if newExtended (env.alignOfTy ty) && !(match rs with | [r] => r.ty.isPtr | _ => false) then
-        return ← err env newExtendedNew
       let size : R := prInt .ulong (.intLit .ulong (env.sizeOfTy ty))
-      let as := size :: rs
+      -- S78: /20: "If the type of the allocated object has new-extended alignment, the next argument is the type's alignment,
+      -- and has type std::align_val_t" ([basic.align]/3; `alignArg`), synthesized (`alignArgLit`)
+      let tyAlign := env.alignOfTy ty
+      let ext := newExtended tyAlign
       -- /13: the allocation function's name searched for in the global scope (the search in the class's scope finds
       -- nothing: no class of the subset declares one, MODEL.md 14); with none declared there, only the implicit declarations
       -- of [basic.stc.dynamic.general]/2, `operator new(std::size_t)` and `operator new(std::size_t, std::align_val_t)`,
@@ -7181,32 +7278,38 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
       -- S63: a new-expression that is not a placement new-expression, whose allocation function is `operator new(std::size_t)`
       -- (the implicit declaration `none`, or <new>'s redeclaration of it), creating one object with dynamic storage duration
       -- (/10); /24's initialization as a placement new-expression's; /26: a non-array new-expression potentially invokes no
-      -- destructor; /27, /29: the deallocation function of the exception path is the one [expr.delete]/9 selects
-      let newObj (fn : Option Lookup.FunId) : Except Err R := do
+      -- destructor; /27, /29: the deallocation function of the exception path is the one [expr.delete]/9 selects; S78: or, for
+      -- a type with new-extended alignment, `operator new(std::size_t, std::align_val_t)` with the synthesized alignment
+      -- argument (the implicit declaration `none` without <new>: its note makes the new-expression well-formed although no
+      -- declaration of std::align_val_t precedes it, MODEL.md 3's S78 [D])
+      let newObj (fn : Option Lookup.FunId) (al : Option TExpr) : Except Err R := do
         let (zero, inits) ← newInits fuel env ty c init paren
-        pure { e := .newObj ty c zero (declSteps inits) fn (env.usualDealloc point) none none .unset, ty := .ptr c ty, cat := .prvalue }
+        pure { e := .newObj ty c zero (declSteps inits) fn (env.usualDealloc point ty) al none .unset, ty := .ptr c ty, cat := .prvalue }
       let cands := env.globalFns point "operator new"
       if cands.isEmpty then
-        if rs.isEmpty then return ← newObj none
+        if rs.isEmpty then return ← newObj none (if ext then some (alignArgLit tyAlign) else none)
         else return ← err env "no allocation function is viable for the placement new-expression ([expr.new]/20, [over.match.viable]): the global allocation functions implicitly declared in every translation unit, operator new(std::size_t) and operator new(std::size_t, std::align_val_t) ([basic.stc.dynamic.general]/2), take no such placement arguments, and no other is declared before it (the non-allocating form operator new(std::size_t, void*) is declared by <new>, [new.syn])"
-      -- /20: overload resolution ([over.match.viable], [over.match.best.general]; `Env.selectAlloc`)
-      let sig ← env.selectAlloc cands as
-      if rs.isEmpty && sig.params == [.basic .ulong] then return ← newObj (some sig.fn)
+      -- /20: overload resolution ([over.match.viable], [over.match.best.general]; `Env.selectAllocNew`: S78's two argument lists)
+      let (sig, synth) ← env.selectAllocNew cands size (alignArgR cands tyAlign) ext rs
+      if rs.isEmpty && !synth && sig.params == [.basic .ulong] then return ← newObj (some sig.fn) none
       -- S65: <new>'s other replaceable forms, with the alignment argument, the `const std::nothrow_t&` argument or both
       -- ([new.delete.single]/1, /5): an allocating form creating one object with dynamic storage duration as `operator
       -- new(std::size_t)`'s, its arguments copy-initialized to their parameters ([expr.call]/7), indeterminately sequenced
       -- (/8; the sequencing step); /29, /30: a nothrow form's matching deallocation function is the placement one whose
       -- parameters after the first are its; `operator new(std::size_t, std::align_val_t)`, the "corresponding non-placement
       -- function" of [new.delete.single]/6, gets [expr.delete]/9's (the normal deallocation function lookup, /29; MODEL.md 14's
-      -- S65 [I], docs/UNCLEAR.md, CWG2592)
+      -- S65 [I], docs/UNCLEAR.md, CWG2592); S78: the alignment argument the synthesized one where /20's list has it (`synth`),
+      -- the placement arguments then after it
       if let some (hasAl, hasNt) := replaceableForm sig.params then
-        let es ← ((sig.params.drop 1).zip args).mapM fun (pt, a) => elabArg fuel env pt a
-        let al := if hasAl then es.head? else none
+        let ps := if synth then sig.params.drop 2 else sig.params.drop 1
+        let es ← (ps.zip args).mapM fun (pt, a) => elabArg fuel env pt a
+        let al := if synth then some (alignArgLit tyAlign) else if hasAl then es.head? else none
         let nt := if hasNt then es.getLast? else none
         let (zero, inits) ← newInits fuel env ty c init paren
-        let dealloc := if hasNt then env.placementDealloc point "operator delete" sig.params else env.usualDealloc point
+        let dealloc : Dealloc :=
+          if hasNt then { fn := env.placementDealloc point "operator delete" sig.params } else env.usualDealloc point ty
         return { e := .newObj ty c zero (declSteps inits) (some sig.fn) dealloc al nt .unset, ty := .ptr c ty, cat := .prvalue }
-      if sig.params != placementParams then
+      if sig.params != placementParams || synth then
         let ps := ", ".intercalate (sig.params.map allocParamName)
         return ← err env s!"a new-expression whose selected allocation function is operator new({ps}), an allocating form ([new.delete.single]) creating an object with dynamic storage duration, is not in the reference yet"
       -- the placement argument, copy-initialized to the parameter of type void* ([expr.call]/7)
@@ -7229,12 +7332,10 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
       if let some m := env.allocatedTypeError t then return ← err env m
       if env.unevaluated then
         return ← err env "an array new-expression in an unevaluated operand is not in the reference yet"
-      -- S77: /20 for elements with new-extended alignment, as for a single object
-      if newExtended (env.alignOfTy t) then
-        let onePtr ← (match place with
-          | some [a] => do pure (← elabExpr fuel env a).ty.isPtr
-          | _ => pure false : Except Err Bool)
-        if !onePtr then return ← err env newExtendedNew
+      -- S78: /20 for elements with new-extended alignment ([basic.align]/3), as for a single object: the alignment argument after
+      -- the size in the first argument list (`Env.selectAllocNew`), synthesized (`alignArgLit`)
+      let tyAlign := env.alignOfTy t
+      let ext := newExtended tyAlign
       -- S65: a new-placement whose overload resolution selects one of <new>'s replaceable forms of `operator new[]` with an
       -- alignment parameter, a `const std::nothrow_t&` one or both ([new.delete.array]/1, /5; `replaceableForm`); S66: or the
       -- non-allocating form `operator new[](std::size_t, void*)` ([new.delete.placement]/5), its placement argument
@@ -7249,17 +7350,19 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
           if cands.isEmpty then return ← stopPlaced
           let rs ← args.mapM (elabExpr fuel env)
           let size : R := prInt .ulong (.intLit .ulong 0)
-          match env.selectAlloc cands (size :: rs) with
+          match env.selectAllocNew cands size (alignArgR cands tyAlign) ext rs with
           | .error _ => stopPlaced
-          | .ok sig => match replaceableForm sig.params with
+          | .ok (sig, synth) => match replaceableForm sig.params with
             | none =>
-              if sig.params != placementParams then stopPlaced
+              if sig.params != placementParams || synth then stopPlaced
               else match args with
                 | [a] => do pure (some (sig, none, none, false, some (← elabArg fuel env (.ptr false (.basic .void)) a)))
                 | _ => stopPlaced
             | some (hasAl, hasNt) => do
-              let es ← ((sig.params.drop 1).zip args).mapM fun (pt, a) => elabArg fuel env pt a
-              pure (some (sig, (if hasAl then es.head? else none), (if hasNt then es.getLast? else none), hasNt, none))
+              let ps := if synth then sig.params.drop 2 else sig.params.drop 1
+              let es ← (ps.zip args).mapM fun (pt, a) => elabArg fuel env pt a
+              let al := if synth then some (alignArgLit tyAlign) else if hasAl then es.head? else none
+              pure (some (sig, al, (if hasNt then es.getLast? else none), hasNt, none))
         : Except Err (Option (FunSig × Option TExpr × Option TExpr × Bool × Option TExpr)))
       let ut := unqualElem t
       -- /26: "If the new-expression creates an array of objects of class type, the destructor is potentially invoked"
@@ -7383,32 +7486,31 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
       -- /20: the allocation function, `operator new[]` searched for in the global scope (/13; the class-scope search finds
       -- nothing, MODEL.md 14) and selected by overload resolution with the argument list `(std::size_t)` (/21's `operator
       -- new[](sizeof(T) * 5 + x)`); with none declared, the implicit declarations of [basic.stc.dynamic.general]/2
+      -- S78: for elements with new-extended alignment the argument list `(std::size_t, std::align_val_t)` first
+      -- (`Env.selectAllocNew`), `operator new[](std::size_t, std::align_val_t)` with the synthesized alignment argument; without
+      -- <new> its implicit declaration (`none`, MODEL.md 3's S78 [D])
       let cands := env.globalFns point "operator new[]"
-      let fn ← (if let some (sig, _) := placed then pure (some sig.fn) else if cands.isEmpty then pure none else do
+      let (fn, synthAl) ← (if let some (sig, _) := placed then pure (some sig.fn, none) else if cands.isEmpty then
+          pure (none, if ext then some (alignArgLit tyAlign) else none) else do
         let size : R := prInt .ulong (.intLit .ulong 0)
-        let viable ← cands.filterMapM fun sig => do
-          match sig.params with
-          | [pt] => do pure ((← icsValue env pt size).map (sig, ·))
-          | _ => pure none
-        let icsOf (i : Nat) : List Overload.Ics := ((viable[i]?).map (fun x => [x.2])).getD []
-        let some sig := (Overload.best (fun i j => Overload.betterFunction (icsOf i) (icsOf j)) (List.range viable.length)).bind
-            fun i => (viable[i]?).map (·.1)
-          | if viable.isEmpty then err env "no allocation function is viable for the arguments of the new-expression ([expr.new]/20, [over.match.viable])"
-            else err env "the call of the allocation function of the new-expression is ambiguous ([expr.new]/20, [over.match.best.general]/3)"
-        if sig.params != [.basic .ulong] then
+        let (sig, synth) ← env.selectAllocNew cands size (alignArgR cands tyAlign) ext []
+        if sig.params == [.basic .ulong] && !synth then pure (some sig.fn, none)
+        else if synth && replaceableForm sig.params == some (true, false) then pure (some sig.fn, some (alignArgLit tyAlign))
+        else
           let ps := ", ".intercalate (sig.params.map allocParamName)
-          return ← err env s!"an array new-expression whose selected allocation function is operator new[]({ps}) is not in the reference yet"
-        pure (some sig.fn) : Except Err (Option Lookup.FunId))
+          err env s!"an array new-expression whose selected allocation function is operator new[]({ps}) is not in the reference yet"
+        : Except Err (Option Lookup.FunId × Option TExpr))
       -- /27, /29: the deallocation function of the exception path, [expr.delete]/9's selection; S65: for a nothrow form /30's
       -- matching placement deallocation function (`Env.placementDealloc`), for the aligned one [expr.delete]/9's (MODEL.md 14's
       -- S65 [I])
       -- S66: for the non-allocating form /30's matching placement deallocation function, `operator delete[](void*, void*)` of
       -- <new> ([new.delete.placement]/9, /10: no action)
-      let (al, nt, pl, dealloc) := match placed with
-        | some (sig, _, _, _, some pl) => (none, none, some pl, env.placementDealloc point "operator delete[]" sig.params)
-        | some (sig, al, nt, true, none) => (al, nt, none, env.placementDealloc point "operator delete[]" sig.params)
+      -- S78: [expr.delete]/9's preference for elements with new-extended alignment (`Env.usualDeallocArray`)
+      let (al, nt, pl, dealloc) : Option TExpr × Option TExpr × Option TExpr × Dealloc := match placed with
+        | some (sig, _, _, _, some pl) => (none, none, some pl, { fn := env.placementDealloc point "operator delete[]" sig.params })
+        | some (sig, al, nt, true, none) => (al, nt, none, { fn := env.placementDealloc point "operator delete[]" sig.params })
         | some (_, al, nt, false, none) => (al, nt, none, env.usualDeallocArray point ut)
-        | none => (none, none, none, env.usualDeallocArray point ut)
+        | none => (synthAl, none, none, env.usualDeallocArray point ut)
       pure { e := .newArray t cq pl dyn (constN.getD 0) k zero (declSteps inits) rz rest fn dealloc al nt .unset
                (if dyn.isSome then boundFloat else none),
              ty := .ptr cq t, cat := .prvalue }
@@ -7434,8 +7536,6 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
         -- /4: "If the object being deleted has incomplete class type at the point of deletion, the program is ill-formed"
         if !env.complete t then
           return ← err env "the object being deleted has incomplete class type at the point of deletion ([expr.delete]/4)"
-        -- S77: /9: for a type with new-extended alignment a deallocation function with a std::align_val_t parameter is preferred
-        if newExtended (env.alignOfTy t) then return ← err env newExtendedDelete
         -- /5: the destructor of a class type invoked for a non-null operand, potentially invoked ([class.dtor]/14): not
         -- deleted, accessible from the point where the delete-expression appears; virtual for a class whose destructor is
         -- virtual, the final overrider of the dynamic type's (/10: the deleted object the most derived one, [class.dtor]/13)
@@ -7449,7 +7549,11 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
               else pure (some (id, ci.dtor, if ci.dtorVirtual then some { cls := id, explicit := false } else none))
             | none => err env "the object being deleted has incomplete class type at the point of deletion ([expr.delete]/4)"
           | _ => pure none
-        pure { e := .deleteObj t dt p.e (env.usualDealloc point), ty := .basic .void, cat := .prvalue }
+        -- S78: /9's selection for the static type, its new-extended alignment preferring a std::align_val_t parameter
+        -- (`Env.usualDealloc`); for a class with a virtual destructor the one selected at the point of definition of the
+        -- dynamic type's virtual destructor (/8's first bullet, [class.dtor]/15: `ClassInfo.vdealloc`, `Program.vdeallocs`),
+        -- which the machine takes by the most derived object's class
+        pure { e := .deleteObj t dt p.e (env.usualDealloc point t), ty := .basic .void, cat := .prvalue }
     -- S64: an array delete expression ([expr.delete])
     | .deleteArr _ op point => do
       let r ← elabExpr fuel env op
@@ -7470,7 +7574,6 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
         -- type, a multidimensional array's, /8) incomplete at the point of deletion
         if !env.complete t then
           return ← err env "the object being deleted has incomplete class type at the point of deletion ([expr.delete]/4)"
-        if newExtended (env.alignOfTy t) then return ← err env newExtendedDelete
         let ut := unqualElem t
         -- /5: the destructor invoked for each element of class type, potentially invoked ([class.dtor]/14): not deleted and
         -- accessible from the point where the delete-expression appears; /3 makes a dynamic type of the elements not
@@ -10559,6 +10662,7 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
       vowners := if layout.dynamic then Layouts.ownersVirtual { env.layouts with classes := env.layouts.classes ++ [layout] } d.id else []
       virtualBases := d.virtualBases, vinit := vinit
       dtorVirtual := dtorVirtual, dtorPure := dtorPure
+      vdealloc := if dtorVirtual then env.usualDeallocWith env.point "operator delete" (alignArg layout.align) true else {}
       -- [class.virtual]/2: the final overrider in the class of each virtual function of a base class
       -- is the class's own function that overrides it, if one does, else its final overrider in the
       -- base class; each virtual function the class declares is its own final overrider
@@ -12626,6 +12730,7 @@ def finish (env : Env) (prog : Program) : Except Err Program := do
                          nontrivialCtors := nontrivialCtors, excClasses := excClasses, nothrowFns := env.nothrowFns,
                          badCast := badCast, badTypeid := badTypeid, badArrayNewLength := badLength, typeInfos := typeInfos,
                          constDestruction := env.constDestruction, objAligns := env.objAligns,
+                         vdeallocs := env.vdeallocs,
                          -- [expr.typeid]/1: a `type_info` object is an lvalue of type `const std::type_info`
                          constObjs := env.constObjs ++ typeInfos.zipIdx.map fun (_, i) => Obj.typeInfo i }
         pure (env.termTables done)

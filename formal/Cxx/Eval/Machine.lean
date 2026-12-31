@@ -221,6 +221,26 @@ alignment parameter ([expr.delete]/9), so the storage was returned by an allocat
 ([new.delete.single]/11, [new.delete.array]/10). -/
 def Alloc.deletable (a : Alloc) : Bool := a.align.isNone
 
+/-- S65's message for a new-expression's exception path whose deallocation function has no alignment parameter on storage an
+allocation function with one returned. -/
+def excPathMissing : String :=
+  "the deallocation function of the new-expression's exception path, which has no alignment parameter ([expr.new]/29, [expr.delete]/9), called for storage an allocation function with an alignment parameter returned"
+
+/-- S78: [new.delete.single]/11's and [new.delete.array]/10's alignment precondition for a deallocation function a
+delete-expression or a new-expression's exception path calls ([expr.delete]/9, /10; [expr.new]/29), passed the alignment
+argument `passed` (`none`: the function has no alignment parameter), for storage an allocation function returned that was
+passed the alignment argument `st` (`Alloc.align`): "If the alignment parameter is not present, ptr was returned by an
+allocation function without an alignment parameter. If present, the alignment argument is equal to the alignment argument
+passed to the allocation function that returned ptr" ([structure.specifications]/3.4: undefined where it fails). `none` where
+it holds, else the message: `missing` for a function without one on storage with one (S65's messages, kept), otherwise of
+`subject`. -/
+def deallocAlignWhy (missing subject : String) : Option Nat → Option Nat → Option String
+  | none, some _ => some missing
+  | some x, none => some s!"{subject} is passed the alignment argument {x} ([expr.delete]/9, /10: the type has new-extended alignment), for storage an allocation function without an alignment parameter returned"
+  | some x, some y => if x == y then none else
+      some s!"{subject} is passed the alignment argument {x} ([expr.delete]/10: the alignment of the type of the deleted object), not the alignment argument {y} passed to the allocation function that returned the storage"
+  | none, none => none
+
 /-- S65: whether an alignment argument passed to one of <new>'s allocation functions is a valid alignment value
 ([new.delete.general]/1, [basic.align]/4: "Every alignment value shall be a non-negative integral power of two"; the valid
 alignments the fundamental types' and an implementation-defined set: the policy's every power of two that std::size_t
@@ -5376,7 +5396,7 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
         deallocCall c.prog isArr p sizeV (alignV.map Int.toNat) nothrow
         pure .void
     -- S63: a non-placement new-expression whose allocation function is operator new(std::size_t) ([expr.new]/20)
-    | .newObj ty cq zero inits _ _ alE ntE o => do
+    | .newObj ty cq zero inits _ da alE ntE o => do
       -- S65: the arguments of a replaceable form with a new-placement, in the order recorded ([expr.call]/8): the alignment
       -- value, valid or undefined ([new.delete.general]/1), and the argument of `const std::nothrow_t&`
       let parts := alE.toList.map (true, ·) ++ ntE.toList.map (false, ·)
@@ -5419,10 +5439,13 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
         -- /27: the deallocation function /29 selects called ([expr.delete]/9: operator delete(void*, std::size_t)), which
         -- deallocates the storage ([basic.stc.dynamic.deallocation]/5), then the exception goes on; S65: a nothrow form's
         -- matching placement deallocation function /30 ([new.delete.single]/19) likewise; for `operator new(std::size_t,
-        -- std::align_val_t)` [expr.delete]/9's has no alignment parameter, so its precondition fails (MODEL.md 14's [I])
+        -- std::align_val_t)` [expr.delete]/9's has no alignment parameter, so its precondition fails (MODEL.md 14's [I]); S78: for
+        -- a type with new-extended alignment [expr.delete]/9's prefers one with an alignment parameter, passed the type's
+        -- alignment (/10), whose precondition fails only for an alignment argument the new-placement gave (`deallocAlignWhy`)
         if unwinds c.depth x then
-          if alE.isSome && ntE.isNone then
-            ub "[new.delete.single]/11, [structure.specifications]/3.4" "the deallocation function of the new-expression's exception path, which has no alignment parameter ([expr.new]/29, [expr.delete]/9), called for storage an allocation function with an alignment parameter returned"
+          if ntE.isNone then
+            if let some m := deallocAlignWhy excPathMissing "the deallocation function of the new-expression's exception path" da.align alignV then
+              ub "[new.delete.single]/11, [structure.specifications]/3.4" m
           kill [a]
         throw x
       -- the cells the initialization did not write keep their indeterminate values
@@ -5434,7 +5457,7 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
       pure (.ptr (← addrOf loc))
     -- S64: an array new-expression whose allocation function is operator new[](std::size_t) ([expr.new]/11, /20); S65: or
     -- one of <new>'s other replaceable forms; S66: or the non-allocating form operator new[](std::size_t, void*)
-    | .newArray et cq pl bnd m k zero inits rz rest _ _ alE ntE o fb => do
+    | .newArray et cq pl bnd m k zero inits rz rest _ da alE ntE o fb => do
       let L := (← get).layouts
       -- S65: the bound and the arguments of a replaceable form with a new-placement, evaluated in the order recorded
       -- ([expr.call]/8): the size argument's bound (0), the alignment value (1), the argument of `const std::nothrow_t&` (2);
@@ -5591,9 +5614,12 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
           -- S67: storage an allocation function call returned that held no object before holds none again
           if first then emptyAgain a
           else if placed.isSome then vacateArray loc ty
-          else if alE.isSome && ntE.isNone then
-            ub "[new.delete.array]/10, [structure.specifications]/3.4" "the deallocation function of the new-expression's exception path, which has no alignment parameter ([expr.new]/29, [expr.delete]/9), called for storage an allocation function with an alignment parameter returned"
-          else kill [a]
+          else
+            -- S78: as the single-object form's (`deallocAlignWhy`)
+            if ntE.isNone then
+              if let some m := deallocAlignWhy excPathMissing "the deallocation function of the new-expression's exception path" da.align alignV then
+                ub "[new.delete.array]/10, [structure.specifications]/3.4" m
+            kill [a]
         throw x
       modify fun s => { s with reads := before.reads,
                                writes := (List.range (n * per)).map (fun j => (a, location L aty (i0 + j))) ++ before.writes }
@@ -5607,7 +5633,7 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
       -- /11: a pointer to the initial element, or for no element past the end of the array object ([basic.compound]/3)
       pure (.ptr (.elem a bp 0 n))
     -- S64: an array delete expression ([expr.delete])
-    | .deleteArray sty _ op _ => do
+    | .deleteArray sty _ op da => do
       let p ← asPtr (← evalR fuel c op)
       let cm ← inConst
       -- /5, /6: for the null pointer value no destructor and, by the policy, no deallocation function; in the constant mode
@@ -5658,14 +5684,15 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
       -- S65: [new.delete.array]/10's precondition: the deallocation function [expr.delete]/9 selects has no alignment parameter,
       -- so the storage was returned by an allocation function without one; its size parameter, if any, is passed the size the
       -- allocation function was (/10's other sentence: the array without allocation overhead, DESIGN.md component 1)
-      if !al.deletable then
-        ub "[new.delete.array]/10, [structure.specifications]/3.4" "an array delete expression whose deallocation function has no alignment parameter ([expr.delete]/9: the type has no new-extended alignment), for storage an allocation function with an alignment parameter returned"
+      -- S78: [expr.delete]/9's for elements with new-extended alignment has one, passed their alignment (/10; `deallocAlignWhy`)
+      if let some msg := deallocAlignWhy "an array delete expression whose deallocation function has no alignment parameter ([expr.delete]/9: the type has no new-extended alignment), for storage an allocation function with an alignment parameter returned" "the deallocation function of the array delete expression" da.align al.align then
+        ub "[new.delete.array]/10, [structure.specifications]/3.4" msg
       -- /6, /7: operator delete[] called with the value operator new[] returned ([expr.delete]/10), [new.delete.array]/11, /13:
       -- the storage's duration ends ([basic.stc.dynamic.deallocation]/5), and with it the lifetimes of the elements
       kill [a]
       pure .void
     -- S63: a single-object delete expression ([expr.delete])
-    | .deleteObj sty dt op _ => do
+    | .deleteObj sty dt op d => do
       -- S68: the start of storage reused for an object of another type is the start of what is there now
       let p ← canonStart (← asPtr (← evalR fuel c op))
       let cm ← inConst
@@ -5776,8 +5803,17 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
       -- S65: [new.delete.single]/11's precondition: the deallocation function [expr.delete]/9 selects has no alignment
       -- parameter, so the storage was returned by an allocation function without one; its size parameter is passed the size
       -- of the deleted object, the object the allocation function's size was requested for (/3: the most derived one)
-      if !rl.deletable then
-        ub "[new.delete.single]/11, [structure.specifications]/3.4" "a delete-expression whose deallocation function has no alignment parameter ([expr.delete]/9: the type has no new-extended alignment), for storage an allocation function with an alignment parameter returned"
+      -- S78: for a virtual destructor the deallocation function selected at the point of definition of the dynamic type's
+      -- virtual destructor ([expr.delete]/8, [class.dtor]/15: `Program.vdeallocs`), the dynamic type the most derived object's
+      -- class (/10: the deleted object); its alignment argument the alignment of that type if it has a std::align_val_t
+      -- parameter (`deallocAlignWhy`)
+      let da := if virt then
+          match L.typeAt al.ty (if viaElem then [0] else []) with
+          | .classT k => ((c.prog.vdeallocs.find? (·.1 == k)).map (·.2)).getD d
+          | _ => d
+        else d
+      if let some msg := deallocAlignWhy "a delete-expression whose deallocation function has no alignment parameter ([expr.delete]/9: the type has no new-extended alignment), for storage an allocation function with an alignment parameter returned" "the deallocation function of the delete-expression" da.align rl.align then
+        ub "[new.delete.single]/11, [structure.specifications]/3.4" msg
       -- S67: storage an allocation function call returned: /6's deallocation function, [expr.delete]/9's operator
       -- delete(void*, std::size_t), called with the value the placement new-expression's allocation function returned (the
       -- block's start, where the deleted object is) and the size of the deleted object ([expr.delete]/10), for which

@@ -28,7 +28,7 @@ namespace Cxx
 namespace Sequencing
 
 theorem seq_newObj_plain (o : Seq) (fuel : Nat) (t : Ty) (c z : Bool) (inits : List (List Nat × TExpr))
-    (f d : Option Lookup.FunId) (s : Seq) :
+    (f : Option Lookup.FunId) (d : Dealloc) (s : Seq) :
     expr o (fuel + 1) (.newObj t c z inits f d none none s) =
       .newObj t c z (inits.map fun (q, x) => (q, expr o fuel x)) f d none none s := by
   simp [expr]
@@ -36,7 +36,7 @@ theorem seq_newObj_plain (o : Seq) (fuel : Nat) (t : Ty) (c z : Bool) (inits : L
 -- S66: restated for `pl = none` (with a placement argument and a run-time bound the order is the policy's,
 -- `Formal/ArrayPlacement.lean`'s `seq_newArray_placement`)
 theorem seq_newArray_plain (o : Seq) (fuel : Nat) (t : Ty) (c : Bool) (b : Option TExpr) (m k : Nat) (z : Bool)
-    (inits : List (List Nat × TExpr)) (rz : Bool) (rest : List (List Nat × TExpr)) (f d : Option Lookup.FunId) (s : Seq)
+    (inits : List (List Nat × TExpr)) (rz : Bool) (rest : List (List Nat × TExpr)) (f : Option Lookup.FunId) (d : Dealloc) (s : Seq)
     (fb : Option Basic) :
     expr o (fuel + 1) (.newArray t c none b m k z inits rz rest f d none none s fb) =
       .newArray t c none (b.map (expr o fuel)) m k z (inits.map fun (q, x) => (q, expr o fuel x)) rz
@@ -47,7 +47,7 @@ end Sequencing
 
 namespace Elab
 
-theorem kids_newObj_plain (t : Ty) (c z : Bool) (inits : List (List Nat × TExpr)) (f d : Option Lookup.FunId) (s : Seq) :
+theorem kids_newObj_plain (t : Ty) (c z : Bool) (inits : List (List Nat × TExpr)) (f : Option Lookup.FunId) (d : Dealloc) (s : Seq) :
     (TExpr.newObj t c z inits f d none none s).kids = inits.map (·.2) := by
   simp [TExpr.kids]
 

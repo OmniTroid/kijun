@@ -207,6 +207,25 @@ struct ProgQuery : ConstQuery {
   }
 };
 
+// S65's message for a new-expression's exception path whose deallocation function has no alignment parameter on storage an
+// allocation function with one returned (excPathMissing in Machine.lean).
+const char* const kExcPathMissing =
+    "the deallocation function of the new-expression's exception path, which has no alignment parameter ([expr.new]/29, [expr.delete]/9), called for storage an allocation function with an alignment parameter returned";
+// S78 (deallocAlignWhy): [new.delete.single]/11's and [new.delete.array]/10's alignment precondition for a deallocation function
+// passed the alignment argument `passed` (0: no alignment parameter) on the storage `a`: nullptr where it holds, else the
+// message (`missing` for a function without one on storage with one), written to `buf` (400 bytes) where formatted.
+const char* deallocAlignWhy(char* buf, const char* missing, const char* subject, u64 passed, const Alloc& a) {
+  if (passed == 0) return a.aligned ? missing : nullptr;
+  if (!a.aligned)
+    snprintf(buf, 400, "%s is passed the alignment argument %llu ([expr.delete]/9, /10: the type has new-extended alignment), for storage an allocation function without an alignment parameter returned",
+             subject, static_cast<unsigned long long>(passed));
+  else if (a.align != passed)
+    snprintf(buf, 400, "%s is passed the alignment argument %llu ([expr.delete]/10: the alignment of the type of the deleted object), not the alignment argument %llu passed to the allocation function that returned the storage",
+             subject, static_cast<unsigned long long>(passed), static_cast<unsigned long long>(a.align));
+  else
+    return nullptr;
+  return buf;
+}
 struct Machine;
 void stopWhyOf(const Machine& m, ConstResult& out);
 
@@ -6536,8 +6555,12 @@ struct Machine {
           // /27: the deallocation function called, the storage deallocated, then the exception goes on; S65: for operator
           // new(std::size_t, std::align_val_t) [expr.delete]/9's, without an alignment parameter, whose precondition fails
           if (unwinds(callDepth)) {
-            if (x.c != NONE && x.a == NONE)
-              return ub("[new.delete.single]/11, [structure.specifications]/3.4", "the deallocation function of the new-expression's exception path, which has no alignment parameter ([expr.new]/29, [expr.delete]/9), called for storage an allocation function with an alignment parameter returned");
+            // S78: [expr.delete]/9's for new-extended alignment has one, passed the type's alignment (deallocAlignWhy)
+            char m[400];
+            if (x.a == NONE)
+              if (const char* w = deallocAlignWhy(m, kExcPathMissing, "the deallocation function of the new-expression's exception path",
+                                                  (x.value2 >> 1) & 0x7fffffffu, allocs[a]))
+                return ub("[new.delete.single]/11, [structure.specifications]/3.4", w);
             killAlloc(a);
           }
           return false;
@@ -6715,9 +6738,15 @@ struct Machine {
           if (unwinds(callDepth)) {
             if (first) emptyAgain(a);
             else if (placed) vacateArray(l, ty);
-            else if (x.c != NONE && x.a == NONE)
-              return ub("[new.delete.array]/10, [structure.specifications]/3.4", "the deallocation function of the new-expression's exception path, which has no alignment parameter ([expr.new]/29, [expr.delete]/9), called for storage an allocation function with an alignment parameter returned");
-            else killAlloc(a);
+            else {
+              // S78: as the single-object form's (deallocAlignWhy)
+              char m[400];
+              if (x.a == NONE)
+                if (const char* w = deallocAlignWhy(m, kExcPathMissing, "the deallocation function of the new-expression's exception path",
+                                                    na.deallocAlign, allocs[a]))
+                  return ub("[new.delete.array]/10, [structure.specifications]/3.4", w);
+              killAlloc(a);
+            }
           }
           return false;
         }
@@ -6809,8 +6838,13 @@ struct Machine {
         } else
           return mismatch();
         // S65: [new.delete.array]/10's precondition (Machine.lean's comment)
-        if (allocs[p.alloc].aligned)
-          return ub("[new.delete.array]/10, [structure.specifications]/3.4", "an array delete expression whose deallocation function has no alignment parameter ([expr.delete]/9: the type has no new-extended alignment), for storage an allocation function with an alignment parameter returned");
+        // S78: for elements with new-extended alignment one with an alignment parameter, passed their alignment
+        {
+          char m[400];
+          if (const char* w = deallocAlignWhy(m, "an array delete expression whose deallocation function has no alignment parameter ([expr.delete]/9: the type has no new-extended alignment), for storage an allocation function with an alignment parameter returned",
+                                              "the deallocation function of the array delete expression", x.value2 >> 32, allocs[p.alloc]))
+            return ub("[new.delete.array]/10, [structure.specifications]/3.4", w);
+        }
         // /6, /7, [new.delete.array]/11, /13: the storage deallocated, its duration ended
         killAlloc(p.alloc);
         out = Val();
@@ -6932,8 +6966,24 @@ struct Machine {
           if (!destroyClass(tl, types[tt].cls, mostDerived)) return false;
         }
         // S65: [new.delete.single]/11's precondition (Machine.lean's comment)
-        if (allocs[ra].aligned)
-          return ub("[new.delete.single]/11, [structure.specifications]/3.4", "a delete-expression whose deallocation function has no alignment parameter ([expr.delete]/9: the type has no new-extended alignment), for storage an allocation function with an alignment parameter returned");
+        // S78: for a virtual destructor the deallocation function selected at the point of definition of the dynamic type's
+        // virtual destructor ([expr.delete]/8, [class.dtor]/15: Program::vdeallocs), the most derived object's class
+        {
+          u64 da = x.value2 >> 32;
+          if (x.vcall != 0) {
+            TypeId mt = viaElem ? typeAt(allocs[l.alloc].ty, l.path, 1) : allocs[l.alloc].ty;
+            if (types[mt].kind == TyKind::Class)
+              for (u32 i = 0; i < prog.vdeallocs.n; i++)
+                if (prog.vdeallocs[i].cls == types[mt].cls) {
+                  da = prog.vdeallocs[i].align;
+                  break;
+                }
+          }
+          char m[400];
+          if (const char* w = deallocAlignWhy(m, "a delete-expression whose deallocation function has no alignment parameter ([expr.delete]/9: the type has no new-extended alignment), for storage an allocation function with an alignment parameter returned",
+                                              "the deallocation function of the delete-expression", da, allocs[ra]))
+            return ub("[new.delete.single]/11, [structure.specifications]/3.4", w);
+        }
         // S69: for an object in a region of its storage root's storage, the root's block, at the deleted object's address
         if (rbase != 0)
           return ub("[new.delete.single]/10, [structure.specifications]/3.4", "a delete-expression whose deallocation function is called with the address of an object a placement new-expression created inside a block of memory operator new allocated, not the address of the block");
