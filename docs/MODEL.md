@@ -2640,6 +2640,62 @@ S70's stop (`later-operator-new-non-allocating-array-new-value-init.cpp`). The c
 (every allocation that is not an array new-expression's array as before), `viewArrayBad_old` (off allocation function calls'
 storage and array new-expressions' arrays the same refusals).
 
+**[D]** (S76) Non-allocating calls at base class subobjects, beside placed objects and over bytes with values (DESIGN.md
+component 7's S76 entry; 9.4's S76 [I]). S70's choice (`viewChoose`) created objects only within an array of unsigned char that was
+the pointer argument's allocation, holding no object a placement new-expression created, every byte of the region indeterminate or
+every one erroneous, and `nonAllocAt` refused a base class subobject as the argument and storage an allocation function call returned
+holding objects; each a stop. Now: *the argument* may point to a base class subobject, virtual ones included (the region is S70's,
+the size argument's bytes at its address, `regionBase`, `ptrOffset`; tail padding among them where the size covers it, docs/UNCLEAR.md's
+[intro.object]/14 entry; the empty set where the base class subobject or an object pointer-interconvertible with it, a standard-layout
+derived object among them, [basic.compound]/5, gives the operation defined behavior), and into storage an allocation function call
+returned holding objects implicit object creation or a placement new-expression created (but S71's and S73's arrays around an object
+of class type, `Alloc.around`, `aroundOf`, which stop; at that storage's start the empty set is S68's reading of the start by each
+use's type, `startObjs`). *The empty set* (`viewTarget`) requires the object it designates to be within its lifetime (`viewLife`:
+`endedCase`, `Alloc.vacant`, the active members of the unions on its path, the construction states; a subobject of a partly reused
+object stops): **bug fixed**, since S70 an object a pseudo-destructor or explicit destructor call had ended was taken as the empty
+set's object, so `int x = 1; x.~I(); int* q = static_cast<int*>(operator new(sizeof(int), &x)); *q = 3; return x - 3;` was called
+undefined, where an int created in `x`'s storage, which `x` is transparently replaceable by ([basic.life]/9, /10), gives it defined
+behavior (both tools; `operator-new-non-allocating-after-pseudo-destructor.cpp`, `-member.cpp`, Clang and GCC exit 0). *The choice*
+otherwise is made in the region of the storage root (`al.region`) whatever objects are there: the arrays of unsigned char within
+their lifetime the first object of the type fits in provide storage ([intro.object]/3), the innermost bounding the maximal array (S70's
+`min n (m - i)`), and keep their lifetimes with the objects they are within (nested, [intro.object]/4); S70's conditions on such an
+array stay (`viewArrayBad`, not within a union, no construction under way), its elements a reuse ended (`Alloc.reused`, a placement
+new-expression's objects over them) no longer stopping, those a destructor or pseudo-destructor call ended still stopping; every other
+object within its lifetime the created objects overlap ends its lifetime ([basic.life]/2, S69's `endOverlapping`, `Alloc.partly` where a
+subobject lies outside; a region object a placement new-expression created elsewhere in the array, its bytes disjoint, is untouched:
+`overlapObjs`, S69's `overlapObjs_disjoint`), and [basic.life]/12 makes a region within a const complete object with static or
+automatic storage duration undefined (`ub-operator-new-non-allocating-const-object.cpp`). *An object of the type with exactly the first
+created object's storage* (S69's `exactObjs`: a complete object, or a subobject whose containing object is within its lifetime, within
+its lifetime or not) is what the created object becomes or transparently replaces ([intro.object]/2, [basic.life]/9, /10): the creation
+is one object there, S62's reuse at its place (`reusedAlloc`, its ends of lifetimes and construction states gone), the result pointing
+to it (`Alloc.viewOf`'s pointer, `canonStart`), so old pointers and names refer to it (`operator-new-non-allocating-array-region-replace.cpp`:
+the argument `b`, an int placed at `b`, the write through the result seen through the old pointer; the S70 bug above;
+`operator-new-non-allocating-decay-outside-unsigned-char.cpp`: `x[0]` of `int[2] x[1]` for the array-to-pointer conversion, S74's stop).
+Otherwise the maximal array of the type is the view's region allocation, as in S70. *Stops* (MODEL.md 9.4's S76 [I] on why): an object
+the maximal array would end that lies beyond its first element's storage and is no element of the array providing storage (a set of
+fewer objects keeps it: `later-operator-new-non-allocating-beyond-first-element.cpp`); a union or an object within one among those
+ending, and a member of a union as the exact object (implicit object creation begins no union member's lifetime, 9.4's S69 [I],
+`later-operator-new-non-allocating-union-member.cpp`); two exact objects, or one with room for more created objects after it; an object
+under construction or destruction there; the alignment depending on the root's address; a region beyond the complete object, an
+argument past the end of an object or into an object under construction, S68's reuse chains (all as before). Considered and rejected:
+keeping S70's stop at the choice for bytes with values (it stopped every program that writes first, which every reading defines);
+choosing a smaller array where the maximal one would end objects beyond its first element (arithmetic beyond it would then be
+undefined where the maximal array makes it defined: a false report either way, so a stop); creating the replaced exact object as a
+region allocation (old pointers would not refer to it, against [basic.life]/10). **[I]** (S76, docs/UNCLEAR.md's [intro.object]/13,
+[obj.lifetime], [basic.indet]/1 entry, not decided) The values of the objects implicit object creation creates over bytes with values:
+[intro.object]/13 does not give them, [obj.lifetime]/5 gives `start_lifetime_as`'s by `bit_cast` of the storage's contents, and
+[basic.indet]/1 only those of storage obtained without values. kijun creates the objects (their creation does not depend on the values)
+and marks their cells as holding a value it does not know (`Alloc.repr`, within `Alloc.indet`, C++ `Cell::repr`; `bytesState`: every
+byte one of a scalar within its lifetime, no bit-field or reference, indeterminate gives indeterminate values, every one erroneous
+erroneous values, S70's two cases; anything else, values in the bytes, padding, ended objects, bit-fields, the mark): a read of a marked
+cell stops (`readAt`, `readCarry`, a copy of a class object with one, `reprStop`; build order step 4), a write ends the mark
+(`storeVal`, `reusedAlloc`: `writeRepr`; C++ every write replaces the cell), so programs that write first run under every reading
+(`operator-new-non-allocating-write-first.cpp`, `-array-new-value-init-write-first.cpp`, `-class-member-write-first.cpp`), and
+`later-operator-new-non-allocating-other-type.cpp`, `-zero-bytes.cpp`, `-array-new-value-init.cpp` stop at the read now. The messages
+of an access to an object such a creation ended, and of its implicit destruction, name "a placement new-expression" as S69's do (the
+same lists, `Alloc.reused`), which is imprecise for an implicit object creation. Definitions S69 placed after `viewChoose` (the
+storage walks, `endOverlapping`, `reusedAlloc`, `stateOf`, `endedCase`, `viewNope`) moved before it, unchanged. `Formal/ViewRest.lean`.
+
 **[D]** (S65) Zero-initialization before aggregate initialization (S64's found, not fixed, now fixed): an element or member
 copy-initialized from `{}` whose class has a user-provided default constructor, or initialized by an initializer-clause through
 a user-provided constructor, is not zero-initialized ([dcl.init.general]/9.1): the step `TExpr.uninit` marks it (C++ `TK::Uninit`),
@@ -4153,6 +4209,39 @@ that fits meets the draft's guarantee and gives the same verdict (`alignCase_dra
 guarantees. What S75 does not cover (stops, CLAUDE.md "Next"): S70's stops that need object representations (values in the bytes, a
 region outside an array of unsigned char) or where objects are already placed in regions of the array, a base class subobject as the
 argument; S73's two revisions; S69's other stops.
+
+**[I]** (S76) Non-allocating calls at base class subobjects, beside placed objects and over bytes with values (9.1's S76 [D]) as
+a narrowing of S70's `K`. *The empty set* is chosen only where the object it designates is within its lifetime: an operation on an
+object outside its lifetime is undefined ([basic.life]/7, /8), so the empty set gives it no defined behavior, and before S76 choosing
+it there reported undefined behavior that a member creating an object of the type, which the old object is transparently
+replaceable by, made defined (the S70 bug). *Creation over objects*: the first operation through `T` that the empty set leaves
+undefined restricts `K` to members with an object of `T` (or one it is type-accessible through) at the region's start; every such
+member creates an object whose storage overlaps the first `sizeof(T)` bytes, so every object within its lifetime that overlaps them
+and that the created object is not nested within ends its lifetime under every such member ([basic.life]/2; nested only within an
+array of unsigned char providing storage and the objects it is within, [intro.object]/3, /4), and a later use of it is undefined for
+the whole restricted `K` (`ub-operator-new-non-allocating-old-object-read.cpp`, `-array-region-old-pointer.cpp`,
+`-base-subobject-old-object.cpp`, `-call-storage-implicit-array-old.cpp`). The maximal array of `T` represents the restriction (S68's
+argument: its arithmetic range is the largest); it also ends the objects beyond its first element that it overlaps, which members
+with fewer objects keep, so the machine creates it only where it ends none (or only elements of the array providing storage, whose
+character-type accesses stop, as in S70) and stops otherwise: no undefined behavior is reported that a member with fewer objects
+would make defined. Where an object of `T` has exactly the first object's storage, every member of the restricted `K` that has a
+single object there makes it that object or a transparent replacement of it ([intro.object]/2, [basic.life]/9, /10), so old pointers
+and names refer to the created object under each of them; the machine takes that member only where the region has room for one object
+(else a stop), and its reports are those every such member gives. *Values*: no report depends on the created objects' values where
+kijun does not know them (the S76 [I] of 9.1: a read stops), and a write gives the program's value under every reading of
+[intro.object]/13, so the operations that run after a write are defined or undefined under every member and every reading alike.
+*A base class subobject as the argument* is S70's case with that subobject's address: the empty set where it or an object
+pointer-interconvertible with it gives the operation defined behavior (a standard-layout derived object, [basic.compound]/5,
+`operator-new-non-allocating-base-subobject-standard-layout.cpp`), the creation over it otherwise ending it and the derived object
+([basic.life]/2; S74's walks), partly where the derived object's other subobjects lie outside the region. *Storage an allocation
+function call returned holding objects*: at its start the empty set is S68's reading (an object at the start type-accessible through
+`T` and within its lifetime), elsewhere the argument's object; the creation ends S68's implicitly created elements or the placed object
+it overlaps, as under every member. So Lemma A1's direction holds. What S76 does not cover (stops, CLAUDE.md "Next"): reads of created
+objects whose values would come from bytes with values (object representations, build order step 4); an object the maximal array would
+end beyond its first element; unions among the objects ending or as the exact object; an exact object with room for more created
+objects; S69's other stops (a region beyond the complete object, the partly reused subobject, the alignment of automatic and static
+arrays of unsigned char); an argument past the end of an object or under construction or destruction; S68's reuse chains and S71's and
+S73's arrays around an object of class type; S73's two revisions.
 
 ### 9.5 What the reference executor establishes
 
@@ -5718,6 +5807,13 @@ Destructors and the end of lifetimes (`destroyObj`, `fullExprD` and `destroyAll`
   unsigned char whose elements' storage objects created there reuse is defined (MODEL.md 9.1's S75 [D] and [I]s). What the machine
   decides: the check's verdict at each evaluation of the node (the state of the object at that point), and the alignment of an
   array new-expression's array by the recorded cookie.
+- **[D]** (S76) A call of a non-allocating form whose argument is a base class subobject, an object a placement new-expression or
+  implicit object creation created in storage an allocation function returned, or an object whose storage holds values: the empty set
+  only for an object within its lifetime (the S70 bug: an object a pseudo-destructor call ended was taken), otherwise the objects of
+  the type created in the region of the storage root, ending the objects they overlap but the arrays of unsigned char providing
+  storage, or becoming the object of the type with exactly the first one's storage, their values unknown where the bytes had values
+  (`Alloc.repr`, a read stopping) (MODEL.md 9.1's S76 [D] and [I], 9.4's S76 [I]). What the machine decides: the choice at the first
+  operation through a type (as S70), the objects it ends and the values' marks.
 - A pure-specifier on a destructor or another
   member function that is not virtual is ill-formed ([class.mem.general]/17); since a function is
   virtual also by overriding ([class.virtual]/1), that is decided at the class's closing brace

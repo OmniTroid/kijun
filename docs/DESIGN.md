@@ -996,6 +996,15 @@ constant-evaluated, constant and not.
   calls work in arrays of unsigned char array new-expressions create, and in the array of unsigned char a placement new-expression
   created at the start of an allocation function call's storage; an array delete expression of such an array after the reuse of
   its elements' storage is defined (MODEL.md 9.1's S75 [D] and [I]s, 9.4's S75 [I]).
+- **[D]** (S76) Non-allocating calls at base class subobjects, beside placed objects and over bytes with values: the call's
+  pointer argument may point to a base class subobject and into storage an allocation function returned holding objects; the empty
+  set needs its object within its lifetime (an S70 bug: a pseudo-destructor call's object was taken); otherwise the choice creates
+  the objects in the region of the storage root whatever is there, as S69's placement does (the arrays of unsigned char providing
+  storage keep their lifetimes, every other overlapped object ends its own, an object of the type with exactly the first one's
+  storage is what it becomes or transparently replaces), stopping where the maximal array would end objects beyond its first element
+  or where unions are involved. The created objects' values where the bytes had values are not decided ([intro.object]/13 is silent):
+  their cells are marked (`Alloc.repr`, C++ `Cell::repr`), a read of one stops (object representations, build order step 4), a write
+  ends the mark. Considered: keeping S70's stop at the choice (MODEL.md 9.1's S76 [D] and [I], 9.4's S76 [I]).
 - Angelic rules (implicit object creation, integer-to-pointer) use
   candidate-set narrowing.
 - Evaluation contexts form a stack ([expr.const.reflect]/5). Effects on the
@@ -1496,7 +1505,10 @@ Where the work actually stands, and what was deliberately done out of order:
   an operation there defined, and objects of another type in the storage of a placed class object's array (S73), and storage reuse
   over base class subobjects and bit-fields, placement new-expressions into base class subobjects and the array-to-pointer
   conversion at a non-allocating call's region (S74), and the lifetime checks of a dynamic_cast whose result is its operand, with
-  placement new-expressions and non-allocating calls in arrays of unsigned char array new-expressions create (S75), and so is
+  placement new-expressions and non-allocating calls in arrays of unsigned char array new-expressions create (S75), and
+  non-allocating calls at base class subobjects, beside objects placed in the region's storage and over bytes with values, the
+  objects created there whatever their bytes hold and only their reads before a write waiting for step 4's object representations
+  (S76), and so is
   overloading of functions, member functions,
   constructors and assignment operators (S3, S4); templates are not.
 - Step 1 is built for what the subset uses (S6):

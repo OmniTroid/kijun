@@ -167,7 +167,8 @@ DESIGN.md, build order).
   defined, and another type after a placed class (S73, below); and storage reuse over base class subobjects and bit-fields, placement
   new-expressions into base class subobjects, and the array-to-pointer conversion at a non-allocating call's region (S74, below); and
   dynamic_casts to the operand's own class or a base class checked by [basic.life]/7, /8, and objects in the storage of array
-  new-expressions of unsigned char (S75, below).
+  new-expressions of unsigned char (S75, below); and non-allocating calls at base class subobjects, beside placed objects and over
+  bytes with values, without object representations (S76, below).
   `tests/run/run.py` checks each
   program's result against its expectation and against binaries built by the
   compilers.
@@ -2235,15 +2236,60 @@ DESIGN.md, build order).
   new, [expr.dynamic.cast]/3, /4, /7 (the reach of /7), [basic.life]/8 with [expr.typeid]/5 (typeid of an unevaluated operand),
   [expr.const.core]/2 (the constexpr-unknown bullet for /3, /4), [basic.life]/7 with [expr.delete]/2 (an array delete expression
   after a reuse of its elements' storage); updated, the partly reused subobject (CWG list rechecked: revision 121c).
-- Next: what of S70's stops S75 leaves (those needing object representations: a non-allocating call's region outside an array of
-  unsigned char, `later-operator-new-non-allocating-subobject-other-type.cpp`,
-  `later-operator-new-non-allocating-decay-outside-unsigned-char.cpp`, bytes with values,
-  `later-operator-new-non-allocating-array-new-value-init.cpp`; a base class subobject as the argument; objects a placement
-  new-expression already created in regions of the array); then S69's (a region beyond the complete object,
+- Non-allocating calls at base class subobjects, beside placed objects and over bytes with values (S76, MODEL.md 9.1, 9.4 and 14,
+  DESIGN.md component 7 and step 5). Definitions S69 placed after `viewChoose` (the storage walks, `endOverlapping`, `reusedAlloc`,
+  `stateOf`, `endedCase`, `viewNope`) moved before it, unchanged. `nonAllocAt` takes a pointer argument to a base class subobject,
+  virtual ones included (the region S70's: the size argument's bytes at its address, tail padding among them), and into storage an
+  allocation function call returned holding objects (but S71's and S73's arrays around an object of class type, `Alloc.around`,
+  `aroundOf`); S70's two stops gone. The empty set (`viewTarget`) needs the object it designates within its lifetime (`viewLife`:
+  `endedCase`, `Alloc.vacant`, unions' active members, construction states; a subobject of a partly reused object stops), at the start
+  of such storage S68's reading by each use's type (`startObjs`). Bug found and fixed, both tools (since S70): an object a
+  pseudo-destructor or explicit destructor call had ended was the empty set's, so `int x = 1; x.~I(); int* q = static_cast<int*>(operator
+  new(sizeof(int), &x)); *q = 3; return x - 3;` was called undefined, where the int created in `x`'s storage, which `x` is transparently
+  replaceable by ([basic.life]/9, /10), makes it defined (exit 0, as Clang and GCC; `operator-new-non-allocating-after-pseudo-destructor.cpp`,
+  `-member.cpp`). The choice (`viewChoose`, C++ the same) is made in the region of the storage root whatever objects are there: the arrays
+  of unsigned char within their lifetime the first object fits in provide storage ([intro.object]/3; the innermost bounds the maximal
+  array; S70's conditions on it kept, but elements a reuse ended, `Alloc.reused`, no longer stop) and keep their lifetimes with the
+  objects they are within ([intro.object]/4); every other object within its lifetime the created objects overlap ends its own
+  ([basic.life]/2, S69's `endOverlapping`, `Alloc.partly`; one elsewhere in the array untouched); [basic.life]/12's const complete
+  objects undefined; an object of the type with exactly the first object's storage (S69's `exactObjs`, a complete object or a subobject
+  whose containing object is within its lifetime, within its lifetime or not) is what the created object becomes or transparently
+  replaces ([intro.object]/2, [basic.life]/9, /10: S62's reuse at its place, `reusedAlloc`, the result pointing to it, old pointers and
+  names referring to it); otherwise the maximal array is the view's region allocation, as S70's. Stops: an object the maximal array would
+  end beyond its first element that is no element of the array providing storage (a set of fewer objects keeps it,
+  `later-operator-new-non-allocating-beyond-first-element.cpp`), unions among the objects ending or as the exact object
+  (`later-operator-new-non-allocating-union-member.cpp`), two exact objects or one with room for more, constructions under way, the
+  alignment depending on the root's address. [I] (docs/UNCLEAR.md, not decided) the values of objects created over bytes with values
+  ([intro.object]/13 silent, [obj.lifetime]/5 gives `start_lifetime_as`'s): their cells are marked (`Alloc.repr` within `Alloc.indet`,
+  C++ `Cell::repr`; `bytesState`: S70's all-indeterminate and all-erroneous cases from the live scalars over every byte, otherwise the
+  mark), a read of one stops (`readAt`, `readCarry`, a class copy; `reprStop`, build order step 4), a write ends the mark (`writeRepr` in
+  `storeVal` and `reusedAlloc`; C++ every write replaces the cell). No event, read or schema field. Behaviour: the snapshot of both tools
+  on every earlier program and probe is unchanged but the five `later-operator-new-non-allocating-*` programs this step decides:
+  `-decay-outside-unsigned-char` (a stop) is `operator-new-non-allocating-decay-outside-unsigned-char.cpp`, exit 0;
+  `-subobject-other-type` (a stop) is `ub-operator-new-non-allocating-subobject-other-type-block-exit.cpp`, undefined at block exit
+  (S61's [I]; its run form `operator-new-non-allocating-subobject-other-type.cpp`, exit 0); `-other-type`, `-zero-bytes` and
+  `-array-new-value-init` stop at the read now (their messages changed). Tests: 16 run (`operator-new-non-allocating-base-subobject`,
+  `-virtual-base-subobject`, `-base-subobject-standard-layout`, `-array-region-elsewhere`, `-array-region-same-object`,
+  `-array-region-indeterminate`, `-array-region-replace`, `-write-first`, `-array-new-value-init-write-first`, `-class-member-write-first`,
+  `-call-storage-object`, `-call-storage-implicit-array`, `-after-pseudo-destructor`, `-after-pseudo-destructor-member`,
+  `-subobject-other-type` and the lifted `-decay-outside-unsigned-char`; Clang 21.1.8 and GCC 16.2.0 agree at -O0 and -O2 with no
+  sanitizer report), 6 ub- (5 new and the moved one), 1 unspecified-, 3 later-. `Formal/ViewRest.lean` (`writeRepr_nil`, `writeRepr_clears`, `writeRepr_keeps`,
+  `reprCell_nil`, `reprCell_not_indet`, `reprCell_spec`, `reusedAlloc_repr_range`, `bytesState_nil`, `bytesState_lt`, `isBitFieldAt_nil`,
+  `viewLife_fresh`, `overlap_disjoint`, `viewChoose_noView`); `Formal/TypeAccess.lean`'s `nonAllocAt_start`, `viewChoose_none` and
+  `Formal/CastLife.lean`'s `viewArrayBad_old` hold unchanged, and so do `constInit_mono`, `Formal/Angelic.lean` and every other proof.
+  No compiler deviation found. docs/UNCLEAR.md: new, [intro.object]/13 with [obj.lifetime] and [basic.indet]/1 (the values of objects
+  created over bytes with values); updated, [intro.object]/14 with [new.delete.placement]/2 (a base class subobject's region and its
+  tail padding, probe 4) and the partly reused subobject (CWG list rechecked: revision 121c).
+- Next: what of S70's stops S76 leaves: the reads of created objects whose values would come from bytes with values
+  (`later-operator-new-non-allocating-other-type.cpp`, `-zero-bytes`, `-array-new-value-init`, `-after-pseudo-destructor-read`), which
+  wait for object representations; an object the maximal array would end beyond its first element and unions among the objects a
+  creation ends (`later-operator-new-non-allocating-beyond-first-element.cpp`, `-union-member`), if a sound rule appears; an argument
+  past the end of an object (S69's [I] for placement would extend to it); then S69's (a region beyond the complete object,
   `later-storage-reuse-beyond-object.cpp`, the draft naming no rule; the partly reused subobject, also base class subobjects,
   bit-fields and empty base class subobjects outside a reuse, `later-storage-reuse-base-not-reused.cpp`, `-bit-field-not-reused`,
   `later-placement-new-base-subobject-empty-old.cpp`, only if the draft or CWG settles it; the alignment of automatic and static
-  arrays of unsigned char, `later-placement-new-unsigned-char-storage.cpp`, with `alignas`); then object
+  arrays of unsigned char, `later-placement-new-unsigned-char-storage.cpp`, with `alignas`, new-extended alignment and
+  [expr.new]/20's aligned resolution); then object
   representations through `unsigned char` (byte-level cells, DESIGN.md step 4), which S70's stops wait for:
   `later-type-access-int-as-unsigned-char.cpp`, `-int-as-char`, `-bool-as-unsigned-char`, `later-operator-new-non-allocating-other-type.cpp`,
   `-zero-bytes`, `later-implicit-object-representation.cpp`, `later-storage-reuse-unsigned-char-representation.cpp`, pointer arithmetic
