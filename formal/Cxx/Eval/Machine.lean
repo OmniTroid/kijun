@@ -4494,37 +4494,19 @@ def virtualFinal (prog : Program) (L : Layouts) (a : Alloc) (loc : Loc) (cls : L
       | none => ub "[class.cdtor]/4" "a virtual call during destruction of a function that the class under destruction does not have"
 
 
-/-- S70: a call of the non-allocating `operator new(std::size_t, void*)` or `operator new[](std::size_t, void*)` (`arr`) by its
-operator-function-id with the size argument `n` and the pointer argument `p` ([new.delete.placement]/2, /5: "Returns: ptr",
-"Intentionally performs no other action"). In the constant mode the header's constexpr definition, which creates nothing
-([intro.object]/16: "Except during constant evaluation"): `p`. At run time the invocation "implicitly creates objects in the
-returned region of storage and returns a pointer to a suitable created object" (/16, /13, /14), whose objects are chosen at the
-first operation whose definedness depends on them (MODEL.md 9.1's S70 [D], 9.4's S70 [I]); no lifetime ends at the call: [I]
-the null pointer value gives itself, no region and no object (docs/UNCLEAR.md); the start of storage an allocation function call
-returned holding no object, the region within it, S68's lazy choice unchanged: `p`; the region of `n` bytes at an object within
-its lifetime (MODEL.md 9.1's S70 [I], docs/UNCLEAR.md: "the returned region of storage" is those bytes), within its storage root's
-storage: a pointer to the start of a new allocation standing for it (`Alloc.viewOf`, `Alloc.region`, `noObj`, `call` with the
-size), resolved by `viewChoose`; S76: the object a base class subobject (virtual ones included), or in storage an allocation function
-call returned holding objects (but S71's and S73's arrays around an object of class type), too (MODEL.md 9.1's S76 [D]); every other
-argument a stop naming the case. -/
-def nonAllocAt (n : Nat) (p : Ptr) (b : Nat) (arr : Bool) : M Ptr := do
+/-- S77: the path whose objects' construction states `nonAllocRest` checks for the pointer argument `p`: the object it points to
+(`objectPath`), or for a pointer past the end of an object ([basic.compound]/3), the objects that contain the bytes after it: for the
+past-the-end pointer of an array, the array; of any other object, the object containing it. -/
+def nonAllocPath : Ptr → List Nat
+  | .elem _ q i m => if i < m then q ++ [i] else q
+  | .whole _ q past => if past then q.dropLast else q
+  | .null => []
+
+/-- S77: the part of `nonAllocAt` after its checks of the storage, for the path `path` (`nonAllocPath`): the construction states
+along it, the region within the storage root's storage, the view's allocation. -/
+def nonAllocRest (n : Nat) (p : Ptr) (b : Nat) (arr : Bool) (bl : Alloc) (path : List Nat) : M Ptr := do
   let t := (← get).target
   let L := (← get).layouts
-  let bl ← getAlloc b
-  if !bl.live then viewNope "the pointer argument points into storage whose duration has ended"
-  -- the start of storage an allocation function call returned holding no object (S68's storage, a non-allocating call's region
-  -- before the choice among them)
-  if p == .whole b [] false && bl.call.isSome && bl.noObj then
-    if n ≤ storageSize t L bl then return p
-    viewNope s!"the region ({n} bytes) extends beyond the storage an allocation function returned"
-  -- S75: but the array of unsigned char a placement new-expression created at its start (`callUCharArray`), whose region `viewChoose`
-  -- chooses in; S76: and any other objects implicit object creation or a placement new-expression created there, but S71's and S73's
-  -- array around an object of class type at its start (`Alloc.around`, `Alloc.aroundOf`)
-  if (bl.call.isSome && bl.around.isSome) || bl.aroundOf.isSome then
-    viewNope "the pointer argument points into storage an allocation function returned holding objects implicit object creation or a placement new-expression created"
-  if bl.reuses.isSome || bl.reusedBy.isSome then
-    viewNope "the storage is that of an allocation function call a placement new-expression reused at its start (S68)"
-  let some path := objectPath p | viewNope "the pointer argument points past the end of an object"
   -- S76: a base class subobject too (before S76 a stop): the region is the size argument's bytes at its address (MODEL.md 9.1's
   -- S70 [I], `regionBase`, `ptrOffset`), its tail padding among them when the size argument covers it; an object under construction
   -- or destruction stops
@@ -4543,6 +4525,43 @@ def nonAllocAt (n : Nat) (p : Ptr) (b : Nat) (arr : Bool) : M Ptr := do
                       viewOf := some (p, false) }
   set { st with allocs := (st.allocs.set! r { rl with regions := pa :: rl.regions }).push nb }
   pure (.whole pa [] false)
+
+/-- S70: a call of the non-allocating `operator new(std::size_t, void*)` or `operator new[](std::size_t, void*)` (`arr`) by its
+operator-function-id with the size argument `n` and the pointer argument `p` ([new.delete.placement]/2, /5: "Returns: ptr",
+"Intentionally performs no other action"). In the constant mode the header's constexpr definition, which creates nothing
+([intro.object]/16: "Except during constant evaluation"): `p`. At run time the invocation "implicitly creates objects in the
+returned region of storage and returns a pointer to a suitable created object" (/16, /13, /14), whose objects are chosen at the
+first operation whose definedness depends on them (MODEL.md 9.1's S70 [D], 9.4's S70 [I]); no lifetime ends at the call: [I]
+the null pointer value gives itself, no region and no object (docs/UNCLEAR.md); the start of storage an allocation function call
+returned holding no object, the region within it, S68's lazy choice unchanged: `p`; the region of `n` bytes at an object within
+its lifetime (MODEL.md 9.1's S70 [I], docs/UNCLEAR.md: "the returned region of storage" is those bytes), within its storage root's
+storage: a pointer to the start of a new allocation standing for it (`Alloc.viewOf`, `Alloc.region`, `noObj`, `call` with the
+size), resolved by `viewChoose`; S76: the object a base class subobject (virtual ones included), or in storage an allocation function
+call returned holding objects (but S71's and S73's arrays around an object of class type), too (MODEL.md 9.1's S76 [D]); S77: a
+pointer past the end of an object too (`nonAllocPath`, MODEL.md 9.1's S77 [I]); every other argument a stop naming the case. -/
+def nonAllocAt (n : Nat) (p : Ptr) (b : Nat) (arr : Bool) : M Ptr := do
+  let t := (← get).target
+  let L := (← get).layouts
+  let bl ← getAlloc b
+  if !bl.live then viewNope "the pointer argument points into storage whose duration has ended"
+  -- the start of storage an allocation function call returned holding no object (S68's storage, a non-allocating call's region
+  -- before the choice among them)
+  if p == .whole b [] false && bl.call.isSome && bl.noObj then
+    if n ≤ storageSize t L bl then return p
+    viewNope s!"the region ({n} bytes) extends beyond the storage an allocation function returned"
+  -- S75: but the array of unsigned char a placement new-expression created at its start (`callUCharArray`), whose region `viewChoose`
+  -- chooses in; S76: and any other objects implicit object creation or a placement new-expression created there, but S71's and S73's
+  -- array around an object of class type at its start (`Alloc.around`, `Alloc.aroundOf`)
+  if (bl.call.isSome && bl.around.isSome) || bl.aroundOf.isSome then
+    viewNope "the pointer argument points into storage an allocation function returned holding objects implicit object creation or a placement new-expression created"
+  if bl.reuses.isSome || bl.reusedBy.isSome then
+    viewNope "the storage is that of an allocation function call a placement new-expression reused at its start (S68)"
+  -- S77: a pointer past the end of an object too (before S77 a stop): the region is S70's, the size argument's bytes at the
+  -- address the pointer represents ([basic.compound]/3), within the storage root's storage; it points to no object, so the empty
+  -- set never gives an operation defined behavior through it (`viewTarget`) and the choice is `viewChoose`'s in the region: an
+  -- object of the type whose storage is exactly the first created object's, the next member or element, is what it becomes or
+  -- transparently replaces (MODEL.md 9.1's S77 [I], S69's past-the-end [I] extended; docs/UNCLEAR.md)
+  nonAllocRest n p b arr bl (nonAllocPath p)
 
 /-- S70: `nonAllocAt` on the pointer argument as `canonStart` gives it, outside the constant mode; the null pointer value gives
 itself. -/

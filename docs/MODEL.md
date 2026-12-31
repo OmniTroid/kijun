@@ -2696,6 +2696,21 @@ of an access to an object such a creation ended, and of its implicit destruction
 same lists, `Alloc.reused`), which is imprecise for an implicit object creation. Definitions S69 placed after `viewChoose` (the
 storage walks, `endOverlapping`, `reusedAlloc`, `stateOf`, `endedCase`, `viewNope`) moved before it, unchanged. `Formal/ViewRest.lean`.
 
+**[I]** (S77, docs/UNCLEAR.md's [intro.object]/2, [basic.compound]/3 entry) A pointer argument of a non-allocating call past the end
+of an object (S76's stop): the region is S70's, the size argument's bytes at the address the pointer represents ([basic.compound]/3),
+within the storage root's storage (`nonAllocAt`, `nonAllocRest`, `regionBase`, `ptrOffset`; beyond the complete object a stop as
+before, `later-operator-new-non-allocating-past-end-beyond-object.cpp`: where objects lie relative to one another is unspecified, and
+the draft names no rule for the objects created there), the construction states checked those of the objects containing the bytes
+after it (`nonAllocPath`: the array for an array's past-the-end pointer, else the object containing the one it is past the end of).
+A past-the-end pointer points to no object, so the empty set never gives an operation through the result defined behavior
+(`viewTarget`, `Formal/ViewRest.lean`'s `viewTarget_past`), and the choice is `viewChoose`'s in the region: S69's past-the-end [I]
+for placement new-expressions (reading (a): an object created exactly over the next member's or element's storage, of its type, is
+its corresponding direct subobject, [intro.object]/2) extends to it through S76's `exactObjs`, so in `struct P { int a; int b; } p{1, 2};
+int* q = static_cast<int*>(operator new(sizeof(int), &p.a + 1)); *q = 5;` the int created is `p.b`, which then reads 5
+(`operator-new-non-allocating-past-end-member.cpp`, `-past-end-element.cpp`; Clang 21.1.8 and GCC 16.2.0 exit 5, no sanitizer report);
+an object of another type there ends `p.b`'s lifetime (`ub-operator-new-non-allocating-past-end-other-type.cpp`). On a pointer that is
+not past the end `nonAllocAt` is S76's (`nonAllocPath_some`, `nonAllocTail_s76`).
+
 **[D]** (S65) Zero-initialization before aggregate initialization (S64's found, not fixed, now fixed): an element or member
 copy-initialized from `{}` whose class has a user-provided default constructor, or initialized by an initializer-clause through
 a user-provided constructor, is not zero-initialized ([dcl.init.general]/9.1): the step `TExpr.uninit` marks it (C++ `TK::Uninit`),

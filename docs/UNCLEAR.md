@@ -865,8 +865,20 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
   is not an integral constant expression").
 - **GCC** (16.2.0, same flags): probe 1 accepted, exit 8; probe 2 rejected ("non-constant condition for static assertion").
 - Clang and GCC agree with each other and with kijun.
-- **Status**: candidate Core issue (not checked). Probes: `tests/unclear/intro-object-2-past-end-argument.{1,2}.cpp`;
-  `tests/run/placement-new-past-end-next-member.cpp`.
+- **S77, the non-allocating form** (`operator new(sizeof(int), &p.a + 1)` for `struct P { int a; int b; } p{1, 2};`, the int
+  written through the result, then `p.b` read; [intro.object]/13, /14, /16 with [new.delete.placement]/2): the same question for
+  implicit object creation. A past-the-end pointer points to no object ([basic.compound]/3), so the empty set of objects gives
+  the write through the result no defined behavior; an int must be created in the region, and by reading (a) it exactly overlays
+  `p.b`, so it is `p.b`'s corresponding direct subobject and `p.b` reads 5; by reading (b) it is a complete object, `p.b`'s
+  lifetime ends with the reuse and the read is undefined. kijun takes reading (a) here too (MODEL.md 9.1's S77 [I]: `nonAllocAt`
+  accepts the past-the-end pointer, `viewChoose`'s exact object; `tests/run/operator-new-non-allocating-past-end-member.cpp`,
+  `-past-end-element.cpp`); in a constant expression the call creates nothing ([intro.object]/16), the conversion from `void*`
+  is [expr.const.core]/2's bullet (probe 4 ill-formed). Clang 21.1.8 and GCC 16.2.0 (`-std=c++2c -pedantic-errors`, -O0 and
+  -O2, and `-fsanitize=address,undefined`): probe 3 accepted, exit 5, no sanitizer report; probe 4 rejected (Clang: "static
+  assertion expression is not an integral constant expression"; GCC: "non-constant condition for static assertion"). They agree
+  with each other and with kijun.
+- **Status**: candidate Core issue (not checked). Probes: `tests/unclear/intro-object-2-past-end-argument.{1,2,3,4}.cpp`;
+  `tests/run/placement-new-past-end-next-member.cpp`, `tests/run/operator-new-non-allocating-past-end-member.cpp`.
 
 ### [basic.lval]/11, [basic.fundamental]/2, /7: is `signed char` "the signed type corresponding to" `char`?
 

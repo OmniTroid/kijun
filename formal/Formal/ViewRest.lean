@@ -99,5 +99,37 @@ theorem viewChoose_noView (a : Nat) (ty : Ty) (arith : Bool) (s : State) (al : A
     (hv : al.viewOf = none) : (viewChoose a ty arith).run s = .ok none s :=
   viewChoose_none a ty arith s al h hv
 
+/-! S77: a pointer argument past the end of an object (`nonAllocPath`). On a pointer that is not past the end (it points to an object,
+`objectPath p = some q`), the path `nonAllocAt` goes on with is that object's, as S76's `let some path := objectPath p` gave it, so
+`nonAllocAt` is S76's: `nonAllocPath_some` and `nonAllocTail_s76` (S76's tail, `S76.nonAllocTail`, is the match S76 wrote). -/
+
+theorem nonAllocPath_some (p : Ptr) (q : List Nat) (h : objectPath p = some q) : nonAllocPath p = q := by
+  cases p with
+  | elem a path i n =>
+    simp only [objectPath] at h
+    by_cases hi : i < n
+    · simp [hi] at h; simp [nonAllocPath, hi, h]
+    · simp [hi] at h
+  | whole a path past =>
+    cases past <;> simp_all [objectPath, nonAllocPath]
+  | null => simp [objectPath] at h
+
+/-- S76's tail of `nonAllocAt` after its checks of the storage: a stop for a pointer past the end of an object. -/
+def S76.nonAllocTail (n : Nat) (p : Ptr) (b : Nat) (arr : Bool) (bl : Alloc) : M Ptr :=
+  match objectPath p with
+  | some path => nonAllocRest n p b arr bl path
+  | none => viewNope "the pointer argument points past the end of an object"
+
+theorem nonAllocTail_s76 (n : Nat) (p : Ptr) (b : Nat) (arr : Bool) (bl : Alloc) (q : List Nat) (h : objectPath p = some q) :
+    nonAllocRest n p b arr bl (nonAllocPath p) = S76.nonAllocTail n p b arr bl := by
+  simp [S76.nonAllocTail, h, nonAllocPath_some p q h]
+
+/-- S77: a pointer past the end of an object is no pointer to an object (`objectPath`), so the empty set (`viewTarget`) is never the
+answer for it: the choice is `viewChoose`'s in the region. -/
+theorem viewTarget_past (a : Nat) (path : List Nat) (T : Ty) (arith : Bool) (s : State) :
+    (viewTarget (.whole a path true) T arith).run s = .ok none s := by
+  simp [viewTarget, objectPath, allocOf]; rfl
+
+
 end Eval
 end Cxx

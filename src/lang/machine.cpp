@@ -4541,8 +4541,19 @@ struct Machine {
       return viewNope("the pointer argument points into storage an allocation function returned holding objects implicit object creation or a placement new-expression created");
     if (allocs[p.alloc].reuses != NONE || allocs[p.alloc].reusedBy != NONE)
       return viewNope("the storage is that of an allocation function call a placement new-expression reused at its start (S68)");
+    // S77: a pointer past the end of an object too (before S77 a stop; nonAllocPath in Machine.lean): the region is S70's, the size
+    // argument's bytes at the address the pointer represents ([basic.compound]/3); it points to no object, so the empty set never
+    // gives an operation defined behavior through it (viewTarget), and viewChoose's exact object of the type there, the next member
+    // or element, is what the created object becomes or transparently replaces (MODEL.md 9.1's S77 [I]). The construction states
+    // checked are those of the objects containing the bytes after it: the array for an array's past-the-end pointer, else the
+    // object containing the object it is past the end of.
     Loc l;
-    if (!objectPath(p, l)) return viewNope("the pointer argument points past the end of an object");
+    if (!objectPath(p, l)) {
+      l.alloc = p.alloc;
+      l.pathN = p.pathN;
+      for (u32 i = 0; i < p.pathN; i++) l.path[i] = p.path[i];
+      if (p.kind == PK::Whole && l.pathN > 0) l.pathN--;
+    }
     // S76: a base class subobject too (before S76 a stop): the region is the size argument's bytes at its address
     for (u32 k = 0; k <= l.pathN; k++) {
       Loc q = l;
