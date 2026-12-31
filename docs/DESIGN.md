@@ -472,7 +472,18 @@ subset can do observes them: the subset has no way to replace a global allocatio
 - *The sized `operator delete[]`* is the draft's choice for elements of a class with a non-trivial destructor
   ([expr.delete]/9); for the other element types the draft leaves it unspecified, and the policy selects `operator
   delete[](void*)`, as Clang 21 and GCC 16 call `_ZdaPv` there and `_ZdaPvm` with the cookie's size otherwise (probed with
-  replacement functions, S64). Not observable either, the machine performing both.
+  replacement functions, S64). Not observable either, the machine performing both. **S78**: for elements with new-extended
+  alignment ([expr.delete]/9 prefers the functions with a `std::align_val_t` parameter) likewise: the sized `operator
+  delete[](void*, std::size_t, std::align_val_t)` for elements of a class with a non-trivial destructor (the draft's), otherwise
+  the policy's unsized `operator delete[](void*, std::align_val_t)`, as Clang 21 and GCC 16 call `_ZdaPvSt11align_val_t` there
+  and `_ZdaPvmSt11align_val_t` otherwise (probed with replacement functions and `nm`, S78).
+- *The array cookie of elements with new-extended alignment* (S78, probed): for `struct alignas(64) S { int x = 1; ~S() {} };`,
+  `new S[2]` calls `operator new[](192, std::align_val_t(64))` (two elements and a 64-byte cookie,
+  `max(sizeof(std::size_t), alignof(S))`, S67's `arrayCookie` unchanged), the elements start 64 bytes after the block, aligned to
+  64, and `delete[]` calls `operator delete[](block, 192, std::align_val_t(64))`; for the same class with a trivial destructor
+  `operator new[](128, std::align_val_t(64))`, no cookie, `operator delete[](block, std::align_val_t(64))` (Clang 21.1.8 and GCC
+  16.2.0 at -O0, the global functions replaced to print their arguments). The machine's `storageBaseAlign` gives such an array's
+  start the gcd of the storage's alignment and the cookie, 64 here (`new-extended-alignment-cookie.cpp`).
 
 **[D] (S67) Policy entries of calls of the allocation and deallocation functions by their operator-function-ids**, none with a
 command-line option:
@@ -483,8 +494,10 @@ command-line option:
   (probed, S67), so the storage an allocation function without an alignment parameter returns is aligned to 16 bytes (above
   [basic.stc.dynamic.allocation]/3's minimum: aligned for every object without new-extended alignment of the requested size,
   or for `operator new[]` no larger), and that of one with an alignment parameter to the larger of 16 and its argument
-  (`defaultNewAlignment`, `Alloc.storageAlign`; C++ `Alloc::storageAlign`). Every type of the subset has an alignment of at most
-  16, so a placement new-expression into such storage that the object fits is always aligned.
+  (`defaultNewAlignment`, `Alloc.storageAlign`; C++ `Alloc::storageAlign`). Every type of the subset had an alignment of at most
+  16 until S77's alignment-specifiers, so a placement new-expression into such storage that the object fits was always aligned;
+  since S78 a new-expression of a type with new-extended alignment (beyond 16, [basic.align]/3) calls an allocation function
+  with an alignment parameter, its storage aligned to the type ([expr.new]/20).
 - *The array allocation overhead* is the Itanium array cookie (S64's entry above, changed by S67).
 
 **[D] (S69) Policy entry of the addresses of storage roots**, no command-line option: the start of an object that is no region of
@@ -1028,6 +1041,13 @@ constant-evaluated, constant and not.
   over the next member or element becomes it (S69's past-the-end [I] extended; MODEL.md 9.1's S77 [I]). And the alignment of a
   variable with alignment-specifiers (`Alloc.declAlign`, component 1's S69 entry): the machine needed nothing else, the layouts
   giving classes and members their alignments (component 9).
+- **[D]** (S78) New-expressions and delete-expressions of types with new-extended alignment: the machine performs the aligned
+  allocation functions as S65's aligned forms (`Alloc.align` the alignment argument semantic analysis synthesized for [expr.new]/20)
+  and checks the deallocation function's alignment argument, recorded by semantic analysis with /9's preference (`Dealloc.align`),
+  against the storage's (`deallocAlignWhy`); for a delete through a virtual destructor it reads the most derived object's class's
+  entry of `Program.vdeallocs`, the function [class.dtor]/15 selects at its virtual destructor ([expr.delete]/8). Considered: the
+  machine deciding /9's preference from the dynamic type's alignment itself (rejected: the selection is semantic analysis's;
+  MODEL.md 9.1's S78 [D]).
 - Angelic rules (implicit object creation, integer-to-pointer) use
   candidate-set narrowing.
 - Evaluation contexts form a stack ([expr.const.reflect]/5). Effects on the
@@ -1536,7 +1556,8 @@ Where the work actually stands, and what was deliberately done out of order:
   non-allocating calls at base class subobjects, beside objects placed in the region's storage and over bytes with values, the
   objects created there whatever their bytes hold and only their reads before a write waiting for step 4's object representations
   (S76), and non-allocating calls at past-the-end pointers, with alignment-specifiers of variables, data members and classes in
-  their layouts and in the machine's alignment of complete objects (S77), and so is
+  their layouts and in the machine's alignment of complete objects (S77), and new-expressions and delete-expressions of types
+  with new-extended alignment, with [expr.new]/20's two argument lists and [expr.delete]/9's preference (S78), and so is
   overloading of functions, member functions,
   constructors and assignment operators (S3, S4); templates are not.
 - Step 1 is built for what the subset uses (S6):

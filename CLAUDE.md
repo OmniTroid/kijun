@@ -170,7 +170,7 @@ DESIGN.md, build order).
   new-expressions of unsigned char (S75, below); and non-allocating calls at base class subobjects, beside placed objects and over
   bytes with values, without object representations (S76, below); and non-allocating calls at past-the-end pointers, and
   alignment-specifiers of variables, data members and classes, in the layout and the machine's alignment of complete objects (S77,
-  below).
+  below); and new-expressions and delete-expressions of types with new-extended alignment (S78, below).
   `tests/run/run.py` checks each
   program's result against its expectation and against binaries built by the
   compilers.
@@ -2322,17 +2322,55 @@ DESIGN.md, build order).
   (Clang and GCC), `alignas-class-head-strictest` (GCC), `alignas-function-type-expression` (Clang). docs/UNCLEAR.md: new,
   [dcl.align]/1, /5 (references, CWG3024), /4 with /6 (`alignas(0)`), /6 (two non-defining declarations, CWG2223); updated, the
   [intro.object]/2 past-the-end entry, the S76 values entry and the partly reused subobject (CWG list rechecked: revision 121c).
-- Next: new-extended alignment (S77's step 6, not done): a new-expression whose allocated type, or whose array's element type, has
-  new-extended alignment ([basic.align]/3: beyond 16, the policy's default new alignment) passes `std::align_val_t(alignof(T))` after
-  the size, with [expr.new]/20's two resolutions (without the alignment argument if none matches; for a type without new-extended
-  alignment, with it added if none matches without), the nothrow forms too (`Env.selectAlloc`, `replaceableForm`), the machine
-  allocating as S65's aligned forms (`Alloc.align`, `Alloc.storageAlign`), and the delete-expression and the exception path preferring
-  the deallocation functions with a `std::align_val_t` parameter ([expr.delete]/9, [expr.new]/29, /30; `Env.usualDealloc`,
-  `usualDeallocArray`, `placementDealloc`; MODEL 14's S65 [D] that no deallocation function of the subset has one changes), so the
-  stops `newExtendedNew`, `newExtendedDelete` go (`later-alignas-new-extended.cpp`, `-delete`, `-array`); without `<new>` the
-  implicit declarations of [basic.stc.dynamic.general]/2 include the aligned forms (MODEL 3's [D]: no `FunId`); the array cookie of an
-  over-aligned element type is `max(sizeof(std::size_t), alignof(T))` already (S67), to be checked against `operator delete[]` of `new
-  S[2]` in Clang's and GCC's binaries; constant mode as S63's and S64's. Then what of S70's stops S76 leaves: the reads of created
+- New-expressions and delete-expressions of types with new-extended alignment (S78, MODEL.md 3, 9.1 and 14, DESIGN.md components 1 and
+  7 and step 5). Probe first (step 1): `B* pb = new (operator new(sizeof(D), std::align_val_t(32))) D; delete pb;` for `struct alignas(32)
+  D : B` and a virtual destructor in `B` was called undefined by both tools (S77's machine used the static type's unaligned deallocation
+  function, [new.delete.single]/11), where [expr.delete]/8 and [class.dtor]/15 call the one selected at D's virtual destructor, the
+  aligned one: a bug of S77, fixed below. Semantic analysis: [expr.new]/20's argument lists and two resolutions (`Env.selectAllocNew`
+  over `Env.allocResolve`, S65's resolution returning `none` where no function is viable; C++ `selectAllocNew`, `allocResolve`): the
+  size, for an allocated type (an array's element type) with new-extended alignment ([basic.align]/3: beyond 16, `newExtended`) its
+  alignment, then the new-placement's arguments; if no function is viable, again with the alignment argument removed (new-extended) or
+  added after the size (otherwise; it never selects one of <new>'s functions where the first list selected none, but is run). The
+  alignment argument is synthesized as the literal of its value (`alignArgLit`; [D] MODEL 3: the tree has no enumeration literal,
+  nothing reads its type, overload resolution gets the candidates' `std::align_val_t`, `alignValTy`, `alignArgR`), so `new S` selects
+  `operator new(std::size_t, std::align_val_t)`, `new (std::nothrow) S` the aligned nothrow form, `new (buf) S` S62's non-allocating
+  form by the second list, `new (std::align_val_t(64)) S` the aligned form with 64 by the second list, and the array forms likewise;
+  without <new> the implicit declarations of [basic.stc.dynamic.general]/2 by shape, the aligned one `none` with the synthesized
+  argument (its note: well-formed although nothing declares `std::align_val_t`; docs/UNCLEAR.md). [expr.delete]/9's preference: the
+  deallocation functions are a `Dealloc` on the nodes (`TExpr.newObj`, `.deleteObj`, `.newArray`, `.deleteArray`; the `FunId`, `none`
+  for an implicit declaration, and the alignment argument /10 passes; C++ `Dealloc`, in `value2`'s spare bits and
+  `NewArr::deallocAlign`), selected by `Env.usualDeallocWith` (functions with a `std::align_val_t` parameter preferred for new-extended
+  alignment, then S63's and S64's size rules; `Env.usualDealloc` now takes the type), so a delete selects `operator delete(void*,
+  std::size_t, std::align_val_t)`, an array delete `operator delete[](void*, std::size_t, std::align_val_t)` for a class with a
+  non-trivial destructor and otherwise the policy's `operator delete[](void*, std::align_val_t)` (as Clang and GCC call
+  `_ZdaPvSt11align_val_t`); the exception path of a non-placement form the normal lookup's (/29), of a nothrow form the matching
+  placement one (/30, unchanged). Each class with a virtual destructor gets, at its closing brace, the function `delete this` would
+  select ([class.dtor]/15; `ClassInfo.vdealloc`, `Program.vdeallocs`, in the constant mode's snapshot too, `Env.vdeallocs`; C++
+  `ClassInfo::vdeallocFn`, `vdeallocAlign`, `Program::vdeallocs`). The stops `newExtendedNew`, `newExtendedDelete` (C++
+  `kNewExtendedNew`, `kNewExtendedDelete`) are gone. The machine: the aligned forms allocate as S65's (`Alloc.align` the synthesized
+  argument, so `storageBaseAlign` gives the storage the type's alignment); the array cookie of elements with new-extended alignment
+  and a non-trivial destructor is S67's `max(sizeof(std::size_t), alignof(T))`, as probed in Clang's and GCC's binaries (DESIGN.md
+  component 1); a delete-expression and a new-expression's exception path check [new.delete.single]/11's and [new.delete.array]/10's
+  alignment precondition by the recorded argument against the storage's (`deallocAlignWhy`, S65's messages kept for a function
+  without one), a delete through a virtual destructor reading the most derived object's class's entry. The constant mode is the
+  machine's: such new-expressions and delete-expressions within a constant evaluation are S63's and S64's (a leak, a mismatched form
+  ill-formed). [I] (docs/UNCLEAR.md's [expr.new]/29, /30 entry, CWG2592, CWG2812) S65's reading (b) extended: the exception path of
+  `new (std::align_val_t(64)) S` for an `S` aligned to 32 passes 32, undefined (Clang and GCC pass 64). [I] (docs/UNCLEAR.md) "the
+  type" of /9 is the static type, the class of `*this` at a virtual destructor. No event, read or schema field. Behaviour: the
+  snapshot of both tools on every earlier program and probe is unchanged but the three `later-alignas-new-extended*.cpp` programs (now
+  `new-extended-alignment.cpp`, `-delete-after-placement.cpp`, `-array-nothrow.cpp`, exit 0). Tests: 16 run (`new-extended-alignment*.cpp`,
+  `constexpr-new-extended-alignment*.cpp`; Clang 21.1.8 and GCC 16.2.0 agree at -O0 and -O2 with no sanitizer report), 4 ub-, 2 ill-.
+  `Formal/NewExtended.lean` (`selectAlloc_resolve`, `selectAllocNew_old`, `selectAllocNew_first`, `selectAllocNew_second`,
+  `selectAllocNew_added`, `alignArg_old`, `alignArg_ext`, `usualDeallocWith_align`, `usualDeallocWith_shape`, `usualDeallocWith_none`,
+  `usualDealloc_old`, `usualDealloc_none`, `usualDealloc_ext`, `usualDeallocArray_old`, `deallocAlignWhy_old`, `deallocAlignWhy_same`)
+  proves the cheap properties; `Formal/NewDelete.lean`'s `usualDealloc_params` and `Formal/NewArray.lean`'s `usualDeallocArray_params`
+  restated for types without new-extended alignment, the node lemmas of `Formal/NothrowNew.lean`, `Formal/NewDelete.lean`,
+  `Formal/NewArray.lean`, `Formal/ArrayPlacement.lean` for `Dealloc`; `constInit_mono` and every other proof hold unchanged.
+  Catalogue: `constexpr-implicit-virtual-destructor` (Clang, 2 probes). docs/UNCLEAR.md: new, [basic.stc.dynamic.general]/2 with
+  [expr.new]/20 (the alignment argument's type without <new>), [expr.delete]/9 ("the type"); updated, [expr.new]/29, /30 (probes 4 and
+  5: the compilers pass the new-placement's alignment, and call the unsized aligned function on a plain exception path; CWG2812), the
+  [dcl.align]/1, /5 entry (CWG3024 still open), the two not-decided reuse and values entries (CWG list rechecked: revision 121c).
+- Next: what of S70's stops S76 leaves: the reads of created
   objects whose values would come from bytes with values (`later-operator-new-non-allocating-other-type.cpp`, `-zero-bytes`,
   `-array-new-value-init`, `-after-pseudo-destructor-read`), which wait for object representations; an object the maximal array would
   end beyond its first element and unions among the objects a creation ends (`later-operator-new-non-allocating-beyond-first-element.cpp`,
@@ -2356,15 +2394,16 @@ DESIGN.md, build order).
   implementation's headers (DESIGN.md component 12); then S73's two rejected revisions (`later-implicit-object-revision-after-arithmetic-array.cpp`: a
   revision after arithmetic where a member of `K` remains, which needs old element pointers and held locations read as the new choice's
   subobjects; `later-implicit-object-revision-class.cpp`: a class or array chosen first, with the locations an evaluation in progress
-  holds); a type with new-extended alignment (with `alignas`, /20's second
-  resolution); later bounds other than literals
+  holds); later bounds other than literals
   (`later-new-array-later-bound-constant.cpp`), `()` for arrays of arrays (`later-new-array-value-init-multidim.cpp`) and array
   new-expressions in unevaluated operands (`later-new-array-unevaluated.cpp`); a constant destruction at termination meeting a
   pointer into a live object with dynamic storage duration (`later-new-termination-constant-destruction.cpp`); a single-object
   delete-expression of a pointer to an array type (`later-delete-pointer-to-array.cpp`) and of a pointer converted from `void*` to
   another type; a program's replacement of the
   global allocation functions and class-specific ones (`later-new-replacement.cpp`, `later-new-class-allocation-function.cpp`,
-  [replacement.functions], [class.free]), with the address of an allocation function (`later-operator-new-address.cpp`); then
+  [replacement.functions], [class.free]; with them a catalogue probe of S78's finding that Clang and GCC call the unsized
+  `operator delete(void*, std::align_val_t)` on a plain new-expression's exception path, and pass a new-placement's alignment there,
+  docs/UNCLEAR.md's [expr.new]/29, /30 entry), with the address of an allocation function (`later-operator-new-address.cpp`); then
   placement new-expressions into base class subobjects (`later-placement-new-base-subobject.cpp`); the placement new
   stops S62 leaves (an object under construction or destruction, a const-qualified type in a subobject's storage, past-the-end
   arguments); `~decltype(...)` in destructor names with `decltype`
