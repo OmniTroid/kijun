@@ -5604,6 +5604,13 @@ struct Machine {
         out = ptrVal(r);
         return true;
       }
+      // S75: the operand of a dynamic_cast whose result is the operand (TK::DynCheck): evaluated as the operand
+      case TK::DynCheck: {
+        Ptr p;
+        if (!evalPtr(x.a, old, rhs, p)) return false;
+        out = ptrVal(p);
+        return true;
+      }
       case TK::DynCastRef: {
         // [expr.dynamic.cast]/7 to /10 for a glvalue operand, at its address (dynCastRef in Machine.lean):
         // DynCast's run-time check; its failure, the null pointer value, throws the exception semantic

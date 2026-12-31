@@ -3438,8 +3438,12 @@ struct Sema {
     if (!toVoid) {
       // /3, /4: the implicit conversion of `B* bp = dp;`
       if (types[tt].cls == d || baseSteps(ft, tt)) {
+        // S75: on the operand the machine checks (TK::DynCheck: [expr.dynamic.cast]/7, [basic.life]/7)
+        R chk = pr;
+        chk.e = un(TK::DynCheck, pr.e);
+        prog.exprs[chk.e].cls = d;
         u32 e;
-        if (!convertStd(to, r, e)) return false;
+        if (!convertStd(to, chk, e)) return false;
         out = R{e, to, false, false, false};
         return true;
       }
@@ -3559,8 +3563,14 @@ struct Sema {
     ClassId d = types[r.ty].cls;
     // /3, /4: the implicit conversion of `B& b = d;`
     if (types[tt].cls == d || baseSteps(r.ty, tt)) {
+      // S75: on the operand the machine checks (TK::DynCheck on its address: [expr.dynamic.cast]/7, [basic.life]/8)
+      R chk = r;
+      u32 dc = un(TK::DynCheck, un(TK::Addr, r.e));
+      prog.exprs[dc].cls = d;
+      prog.exprs[dc].flag = true;
+      chk.e = un(TK::RefGlv, dc);
       u32 p, temp;
-      if (!bindRef(to, r, RefUse::Argument, p, temp, true)) return false;
+      if (!bindRef(to, chk, RefUse::Argument, p, temp, true)) return false;
       // the operand's glvalue converted (its bases), not `*&` of it ([class.temporary]/6, extendRoots)
       out = R{prog.exprs[p].kind == TK::Addr ? prog.exprs[p].a : un(TK::RefGlv, p), tt, true, tc, false};
       return true;
@@ -4136,7 +4146,7 @@ struct Sema {
       }
       case TK::RefGlv: {
         const TExpr ix = prog.exprs[x.a];
-        if ((ix.kind == TK::DynCastRef || ix.kind == TK::DowncastRef) && prog.exprs[ix.a].kind == TK::Addr) {
+        if ((ix.kind == TK::DynCastRef || ix.kind == TK::DowncastRef || ix.kind == TK::DynCheck) && prog.exprs[ix.a].kind == TK::Addr) {
           const TExpr ad = prog.exprs[ix.a];
           return inner(ad.a, [&](u32 a) {
             u32 d = mk(TK::Addr); prog.exprs[d] = ad; prog.exprs[d].a = a;
@@ -6446,6 +6456,8 @@ struct Sema {
         NotConst why;
         return constPtr(x.a, p) && dynamicC(e, p, out, why);
       }
+      // S75: the machine's check of a dynamic_cast whose result is its operand (/3, /4): the operand
+      case TK::DynCheck: return constPtr(x.a, out);
       default: return false;
     }
   }
@@ -9667,6 +9679,8 @@ struct Sema {
       }
       // [expr.dynamic.cast]/6 to /10, [expr.typeid]/3, /4: the operand first, then the dynamic type; /2's bullet for a
       // glvalue designated by an id-expression naming a variable not usable in constant expressions (S50)
+      // S75: the operand of a dynamic_cast whose result is the operand (/3, /4), as the operand
+      case TK::DynCheck: return whyNot(x.a, fuel - 1);
       case TK::DynCast: case TK::DynCastRef: case TK::TypeidDyn: {
         CPtr p, q;
         NotConst own = NotConst::Unknown;
@@ -10484,7 +10498,7 @@ struct Sema {
         // a subscript of an array operand, and the casts to reference types: their operands' glvalues
         const TExpr ix = prog.exprs[x.a];
         bool index = x.kind == TK::Deref && ix.kind == TK::Index && prog.exprs[ix.a].kind == TK::Decay;
-        bool cast = x.kind == TK::RefGlv && (ix.kind == TK::DynCastRef || ix.kind == TK::DowncastRef) &&
+        bool cast = x.kind == TK::RefGlv && (ix.kind == TK::DynCastRef || ix.kind == TK::DowncastRef || ix.kind == TK::DynCheck) &&
                     prog.exprs[ix.a].kind == TK::Addr;
         if (!index && !cast) return true;
         const TExpr mid = prog.exprs[ix.a];   // the Decay or the Addr
@@ -10772,7 +10786,7 @@ struct Sema {
       }
       case TK::RefGlv: {
         const TExpr& ix = prog.exprs[x.a];
-        if ((ix.kind == TK::DynCastRef || ix.kind == TK::DowncastRef) && prog.exprs[ix.a].kind == TK::Addr)
+        if ((ix.kind == TK::DynCastRef || ix.kind == TK::DowncastRef || ix.kind == TK::DynCheck) && prog.exprs[ix.a].kind == TK::Addr)
           reachedExtends(prog.exprs[ix.a].a, out, fuel - 1);
         return;
       }
@@ -16899,6 +16913,12 @@ struct Sema {
       case TK::Var: return x.obj == Obj::ofVar(id) && !(mode == 2 || (mode == 1 && usableConst(id)));
       case TK::Load: return odrUses(x.a, id, 1, fuel - 1);
       case TK::UCharValue: case TK::Member: return odrUses(x.a, id, mode, fuel - 1);
+      // S75: the operand of a dynamic_cast whose result is the operand (/3, /4), as the operand (TK::DynCheck)
+      case TK::DynCheck: return odrUses(x.a, id, mode, fuel - 1);
+      case TK::RefGlv:
+        if (prog.exprs[x.a].kind == TK::DynCheck && prog.exprs[prog.exprs[x.a].a].kind == TK::Addr)
+          return odrUses(prog.exprs[prog.exprs[x.a].a].a, id, mode, fuel - 1);
+        break;
       case TK::Deref:
         if (prog.exprs[x.a].kind == TK::Index && prog.exprs[prog.exprs[x.a].a].kind == TK::Decay)
           return odrUses(prog.exprs[prog.exprs[x.a].a].a, id, mode, fuel - 1) || odrUses(prog.exprs[x.a].b, id, 0, fuel - 1);

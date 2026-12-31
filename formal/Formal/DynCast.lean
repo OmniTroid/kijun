@@ -138,22 +138,26 @@ end Cxx.DynCast
 namespace Cxx.Elab
 
 /-- [expr.dynamic.cast]/4: `dynamic_cast` to a pointer to a base class (of a complete class, not casting
-away constness) is the implicit conversion: the node and the messages of `convertStd`. -/
+away constness) is the implicit conversion: the node and the messages of `convertStd`, on the operand the machine checks
+(S75, `TExpr.dynCheck`). -/
 theorem dynCast_upcast (env : Env) (r : R) (tc fc : Bool) (b d : Lookup.ClassId)
     (hty : (rvalue r).ty = .ptr fc (.classT d)) (hb : env.complete (.classT b) = true)
     (hd : env.complete (.classT d) = true) (hc : (fc && !tc) = false)
     (hbase : (env.baseSteps (.classT d) (.classT b)).isSome = true) :
     dynCast env (.ptr tc (.classT b)) r =
-      (do let e ← convertStd env (.ptr tc (.classT b)) r; pure { e := e, ty := .ptr tc (.classT b), cat := .prvalue }) := by
+      (do let e ← convertStd env (.ptr tc (.classT b)) { rvalue r with e := .dynCheck d false (rvalue r).e }
+          pure { e := e, ty := .ptr tc (.classT b), cat := .prvalue }) := by
   unfold dynCast
   simp only [hty, hb, hd, hc, hbase]
   simp
 
-/-- [expr.dynamic.cast]/3: to a pointer to the same class, the implicit (qualification) conversion. -/
+/-- [expr.dynamic.cast]/3: to a pointer to the same class, the implicit (qualification) conversion, on the operand the
+machine checks (S75). -/
 theorem dynCast_same (env : Env) (r : R) (tc fc : Bool) (d : Lookup.ClassId)
     (hty : (rvalue r).ty = .ptr fc (.classT d)) (hd : env.complete (.classT d) = true) (hc : (fc && !tc) = false) :
     dynCast env (.ptr tc (.classT d)) r =
-      (do let e ← convertStd env (.ptr tc (.classT d)) r; pure { e := e, ty := .ptr tc (.classT d), cat := .prvalue }) := by
+      (do let e ← convertStd env (.ptr tc (.classT d)) { rvalue r with e := .dynCheck d false (rvalue r).e }
+          pure { e := e, ty := .ptr tc (.classT d), cat := .prvalue }) := by
   unfold dynCast
   simp only [hty, hd, hc]
   simp

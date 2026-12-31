@@ -5420,6 +5420,10 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
     | .dynCast cls tgt e => do
       let p ← asPtr (← evalR fuel c e)
       pure (.ptr (← dynCastPtr c.prog cls tgt p))
+    -- S75: the operand of a dynamic_cast whose result is the operand (`TExpr.dynCheck`): evaluated as the operand
+    | .dynCheck _ _ e => do
+      let p ← asPtr (← evalR fuel c e)
+      pure (.ptr p)
     -- [expr.typeid]/4: the type_info object of the dynamic type; /3: the null pointer value as the operand
     -- of `*` throws the exception semantic analysis decided (`Program.badTypeid`)
     | .typeidDyn cls star e => do

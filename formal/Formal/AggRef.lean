@@ -142,7 +142,7 @@ theorem extendRoots_ids (g : Bool) (env : Env) (e : TExpr) :
     refine ⟨by rw [n2, n1, List.length_append]; omega, ?_⟩
     rw [List.map_append, i1, i2, n1, List.length_append, ← List.range'_append]
     simp
-  | case13 => intro env' x ts h; simp at h
+  | case14 => intro env' x ts h; simp at h
   | _ =>
     intro env' x ts h
     rename_i ih

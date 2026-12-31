@@ -716,6 +716,11 @@ enum class TK : u8 {
   // result of DynCast's run-time check on it, never the null pointer value; on failure the exception
   // semantic analysis decided for the program is thrown (Program::badCast, /10).
   DynCastRef,
+  // S75: the operand of a dynamic_cast whose result is the operand or its implicit conversion ([expr.dynamic.cast]/3, /4;
+  // TExpr.dynCheck): the prvalue `a` of type pointer to class `cls` (the operand, or for a cast to a reference type the
+  // address of the lvalue operand, `flag`), evaluated as `a`, then checked by the machine (Machine::dynOperand); the
+  // implicit conversion is applied on top. Every walker but the machine treats it as `a`.
+  DynCheck,
   // An lvalue designating the type_info object of the type `value`, cv-unqualified and not a reference
   // ([expr.typeid]/1, /5 to /7; TExpr.typeInfo): the object of Program::typeInfos for it, with static
   // storage duration; nothing is evaluated.

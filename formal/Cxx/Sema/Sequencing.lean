@@ -120,6 +120,7 @@ def expr (o : Seq) : Nat → TExpr → TExpr
     | .downcastRef c n a => .downcastRef c n (go a)
     | .dynCast c t a => .dynCast c t (go a)
     | .dynCastRef c t a => .dynCastRef c t (go a)
+    | .dynCheck c g a => .dynCheck c g (go a)
     | .typeInfo _ => e
     | .typeidDyn c star a => .typeidDyn c star (go a)
     -- [over.match.oper]/2: the operands of an operator function called in operator notation are

@@ -316,6 +316,14 @@ inductive TExpr where
   run-time check `dynCast` makes on it, which is never the null pointer value; on failure the
   exception semantic analysis decided for the program (`Program.badCast`) is thrown (/10). -/
   | dynCastRef : ClassId → ClassId → TExpr → TExpr
+  /-- S75: the operand of a `dynamic_cast` whose result is the operand or its implicit conversion ([expr.dynamic.cast]/3,
+  /4): the prvalue `p` of type pointer to class `cls` (the operand, or for a cast to a reference type the address of the
+  lvalue operand, `glv`), evaluated as `p`, then checked by the machine: the null pointer value, or a pointer to an object
+  of class `cls` within its lifetime or its period of construction or destruction ([expr.dynamic.cast]/7, [basic.life]/7,
+  /8's dynamic_cast bullets, [class.cdtor]/6, [class.base.init]/18); the implicit conversion is applied on top of it
+  (`convertStd`, `bindRefWith`), so access, ambiguity and the `base`/`upcast` steps are as before. Every walker but the
+  machine treats it as `p` (MODEL.md 9.1's S75 [D]). -/
+  | dynCheck : ClassId → Bool → TExpr → TExpr
   /-- An lvalue designating the `type_info` object of the type, cv-unqualified and not a reference
   ([expr.typeid]/1, /5 to /7): the object of the program's table for it (`Program.typeInfos`), with static
   storage duration; nothing is evaluated. -/
@@ -1065,7 +1073,7 @@ def _root_.Cxx.TExpr.kids : TExpr → List TExpr
   | .load _ a | .ucharValue a | .decay _ a | .intConv _ a | .ptrToBool a | .floatConv _ _ a | .fneg _ a | .neg _ a
   | .bitNot _ a | .logNot a | .deref a | .refGlv a | .addr a | .enumConv _ _ a | .temp _ a | .constObj a | .extend _ _ _ a
   | .member _ _ a | .fromVoid _ a | .inThis _ a | .activate _ a | .base _ _ a | .upcast _ _ a | .downcast _ _ a | .downcastRef _ _ a | .asBase a
-  | .target a | .memPtrConv _ _ a | .memPtrCast _ _ a | .dynCast _ _ a | .dynCastRef _ _ a | .throwE _ a
+  | .target a | .memPtrConv _ _ a | .memPtrCast _ _ a | .dynCast _ _ a | .dynCastRef _ _ a | .dynCheck _ _ a | .throwE _ a
   | .typeidDyn _ _ a | .opCall _ a _ | .dtorCall _ _ a _ | .pseudoDtor _ _ a => [a]
   | .farith _ _ a b _ | .fcmp _ _ a b _ | .arith _ _ a b _ | .shift _ _ a b | .cmp _ _ a b _ | .ptrAdd _ _ a b _
   | .index _ _ a b | .ptrDiff a b _ | .ptrCmp _ a b _ | .memPtrCmp _ _ a b _ | .logAnd a b | .logOr a b | .assign _ a b
@@ -3720,9 +3728,10 @@ def dynCast (env : Env) (to : Ty) (r : R) : Except Err R :=
         else if fc && !tc then err env "a dynamic_cast cannot cast away constness ([expr.dynamic.cast]/1)"
         else match tt with
           | .classT c =>
-            -- /3, /4: the implicit conversion of `B* bp = dp;`
+            -- /3, /4: the implicit conversion of `B* bp = dp;`, on the operand the machine checks (S75, `TExpr.dynCheck`:
+            -- [expr.dynamic.cast]/7, [basic.life]/7's dynamic_cast bullet)
             if c == d || (env.baseSteps (.classT d) tt).isSome then do
-              let e ← convertStd env to r
+              let e ← convertStd env to { pr with e := .dynCheck d false pr.e }
               pure { e := e, ty := to, cat := .prvalue }
             else if !env.polymorphic d then notPoly
             else pure { e := .dynCast d (some c) pr.e, ty := to, cat := .prvalue }
@@ -3829,6 +3838,8 @@ def extendRoots (g : Bool) (env : Env) (sub : ExtendSub) : TExpr → Extended
       | .none => .found env1 (.cond true c a' b) ts1
       | .found env2 b' ts2 => .found env2 (.cond true c a' b') (ts1 ++ ts2)
   | .refGlv (.dynCastRef d c (.addr e)) => (extendRoots g env sub e).map fun x => .refGlv (.dynCastRef d c (.addr x))
+  -- S75: a dynamic_cast whose result is the operand (/3, /4), its check on the operand's address (`TExpr.dynCheck`)
+  | .refGlv (.dynCheck d gl (.addr e)) => (extendRoots g env sub e).map fun x => .refGlv (.dynCheck d gl (.addr x))
   | .refGlv (.downcastRef d n (.addr e)) => (extendRoots g env sub e).map fun x => .refGlv (.downcastRef d n (.addr x))
   | _ => .none
 
@@ -4093,8 +4104,10 @@ def dynCastRef (env : Env) (tc : Bool) (tt : Ty) (r : R) : Except Err R :=
           err env "the operand of a dynamic_cast to an lvalue reference type is not an lvalue of a complete class type ([expr.dynamic.cast]/2)"
         else if r.const && !tc then err env "a dynamic_cast cannot cast away constness ([expr.dynamic.cast]/1)"
         -- /3, /4: the implicit conversion of `B& b = d;`
+        -- S75: on the operand the machine checks (`TExpr.dynCheck` on its address: [expr.dynamic.cast]/7, [basic.life]/8's
+        -- dynamic_cast bullet)
         else if c == d || (env.baseSteps (.classT d) tt).isSome then do
-          let (p, _) ← bindRefWith (convertStd env) env tc tt r .argument
+          let (p, _) ← bindRefWith (convertStd env) env tc tt { r with e := .refGlv (.dynCheck d true (.addr r.e)) } .argument
           -- the operand's glvalue converted (its `base`s), not `*&` of it ([class.temporary]/6, `extendRoots`)
           let e := match p with | .addr x => x | p => .refGlv p
           pure { e := e, ty := tt, cat := .lvalue, const := tc }
@@ -5146,6 +5159,8 @@ def constPtr (t : Target) (L : Layouts) (consts : Consts) : TExpr → Option CPt
   -- [expr.dynamic.cast]/6 to /10, [expr.typeid]/3, /4, where the dynamic type is known (S50)
   | .dynCast cls tgt p => do (consts.dynCastPtr L cls tgt (← constPtr t L consts p)).toOption
   | .dynCastRef cls c p => do (consts.dynCastRefPtr L cls c (← constPtr t L consts p)).toOption
+  -- S75: the machine's check of a dynamic_cast whose result is its operand (/3, /4): the operand (MODEL.md 9.1's S75 [D])
+  | .dynCheck _ _ p => constPtr t L consts p
   | .typeidDyn cls star p => do (consts.typeidPtr L cls star (← constPtr t L consts p)).toOption
   | .comma (.var ..) b => constPtr t L consts b
   | .comma a b =>
@@ -5304,7 +5319,8 @@ def reachedExtends (t : Target) (L : Layouts) (consts : Consts) : Nat → TExpr 
     | .extend tmp _ ty v => (tmp, ty, v) :: reachedExtends t L consts fuel v
     | .build _ inits => inits.flatMap fun (_, x) => reachedExtends t L consts fuel x
     | .addr x | .member _ _ x | .base _ _ x | .deref (.index _ _ (.decay _ x) _) | .memAccess _ x _ | .comma _ x
-    | .refGlv (.dynCastRef _ _ (.addr x)) | .refGlv (.downcastRef _ _ (.addr x)) => reachedExtends t L consts fuel x
+    | .refGlv (.dynCastRef _ _ (.addr x)) | .refGlv (.downcastRef _ _ (.addr x)) | .refGlv (.dynCheck _ _ (.addr x)) =>
+      reachedExtends t L consts fuel x
     | .cond true c a b =>
       match constEval t L consts c with
       | some x => reachedExtends t L consts fuel (if x != 0 then a else b)
@@ -5604,6 +5620,8 @@ def whyNot (t : Target) (L : Layouts) (consts : Consts) (notUsable : VarId → B
     | .dynCastRef cls c p => first [p] (match constPtr t L consts p with
       | some q => match consts.dynCastRefPtr L cls c q with | .error r => direct p r | .ok _ => .unknown
       | none => .unknown)
+    -- S75: the operand of a dynamic_cast whose result is the operand (/3, /4), as the operand
+    | .dynCheck _ _ p => whyNot t L consts notUsable callWhy fuel p
     | .typeidDyn cls star p => first [p] (match constPtr t L consts p with
       | some q => match consts.typeidPtr L cls star q with | .error r => if star then r else direct p r | .ok _ => .unknown
       | none => .unknown)
@@ -9073,6 +9091,7 @@ def Env.foldExtends (env : Env) : Nat → TExpr → Except NotConstant TExpr
     | .memAccess y x m => do pure (.memAccess y (← env.foldExtends fuel x) m)
     | .comma a b => do pure (.comma a (← env.foldExtends fuel b))
     | .refGlv (.dynCastRef d c (.addr x)) => do pure (.refGlv (.dynCastRef d c (.addr (← env.foldExtends fuel x))))
+    | .refGlv (.dynCheck d gl (.addr x)) => do pure (.refGlv (.dynCheck d gl (.addr (← env.foldExtends fuel x))))
     | .refGlv (.downcastRef d n (.addr x)) => do pure (.refGlv (.downcastRef d n (.addr (← env.foldExtends fuel x))))
     | .cond true c a b =>
       match constEval env.target env.layouts env.consts c with
@@ -11873,6 +11892,9 @@ def _root_.Cxx.TExpr.odrUses (usable : VarId → Bool) : Nat → Nat → TExpr �
     | .var (.temp _) _ => []
     | .load _ x => go 1 x
     | .ucharValue a => go mode a
+    -- S75: the operand of a dynamic_cast whose result is the operand (/3, /4), as the operand (`TExpr.dynCheck`)
+    | .dynCheck _ _ a => go mode a
+    | .refGlv (.dynCheck _ _ (.addr x)) => go mode x
     | .member _ _ a => go mode a
     | .deref (.index _ _ (.decay _ a) i) => go mode a ++ go 0 i
     | .cond true c a b => go 0 c ++ go mode a ++ go mode b
@@ -12045,6 +12067,7 @@ def _root_.Cxx.TExpr.numberExt (own : Bool) : Nat → Nat → TExpr → Nat × T
     | .downcastRef c k a => one (.downcastRef c k) a
     | .dynCast c t a => one (.dynCast c t) a
     | .dynCastRef c t a => one (.dynCastRef c t) a
+    | .dynCheck c g a => one (.dynCheck c g) a
     | .typeidDyn c star a => one (.typeidDyn c star) a
     | .opCall rev a s => one (fun a => .opCall rev a s) a
     | .memPtrConv c k a => one (.memPtrConv c k) a

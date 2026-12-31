@@ -45,13 +45,13 @@ def hasRoot : TExpr → Bool
   | .memAccess _ e _ => hasRoot e
   | .comma _ b => hasRoot b
   | .cond true _ a b => hasRoot a || hasRoot b
-  | .refGlv (.dynCastRef _ _ (.addr e)) | .refGlv (.downcastRef _ _ (.addr e)) => hasRoot e
+  | .refGlv (.dynCastRef _ _ (.addr e)) | .refGlv (.downcastRef _ _ (.addr e)) | .refGlv (.dynCheck _ _ (.addr e)) => hasRoot e
   | _ => false
 
 theorem extendRoots_isFound (g : Bool) (env : Env) (sub : ExtendSub) (e : TExpr) :
     (extendRoots g env sub e).isFound = hasRoot e := by
   fun_induction extendRoots g env sub e with
-  | case13 =>
+  | case14 =>
     unfold hasRoot; split <;> try simp_all [Extended.isFound]
     all_goals (rename_i et f aty e i h; cases f <;> first | exact absurd rfl ((h _).1 _ _ _ rfl rfl rfl rfl) | exact absurd rfl ((h _).2 _ _ _ rfl rfl rfl rfl))
   | case1 | case2 => simp [Extended.isFound, hasRoot]
@@ -86,7 +86,7 @@ theorem extendRoots_found_ne (g : Bool) (env : Env) (sub : ExtendSub) (e : TExpr
     rename_i env2a xa tsa ha env2b xb tsb hb iha ihb
     simp only [Extended.found.injEq] at h; obtain ⟨-, -, rfl⟩ := h
     simp [iha _ _ _ ha]
-  | case13 => intro env' x ts h; simp at h
+  | case14 => intro env' x ts h; simp at h
   | case8 =>
     intro env' x ts h
     rename_i ha iha ihb
@@ -300,6 +300,7 @@ def unmark : TExpr → TExpr
   | .cond c x a b => .cond c x (unmark a) (unmark b)
   | .refGlv (.dynCastRef d c (.addr e)) => .refGlv (.dynCastRef d c (.addr (unmark e)))
   | .refGlv (.downcastRef d n (.addr e)) => .refGlv (.downcastRef d n (.addr (unmark e)))
+  | .refGlv (.dynCheck d gl (.addr e)) => .refGlv (.dynCheck d gl (.addr (unmark e)))
   | .addr e => .addr (unmark e)
   | .build t inits => .build t (unmarkInits inits)
   | e => e
@@ -414,8 +415,8 @@ theorem extendRoots_mark (g : Bool) (sub : ExtendSub) (hs : SubRel sub) (e0 : En
     simp only [extendRoots, hl, hbl]
     simp only [ExtRel, Rel3, unmark, eraseTs, List.map_append] at r2 r3 q3 ⊢
     exact ⟨q1, by rw [r2, q2], by rw [r3, q3]⟩
-  | case13 =>
-    rename_i e' _ _ _ _ _ _ _ _ _ _ _
+  | case14 =>
+    rename_i e' _ _ _ _ _ _ _ _ _ _ _ _
     intro e1 h
     have hr : hasRoot e' = false := by
       unfold hasRoot; split <;> try simp_all
