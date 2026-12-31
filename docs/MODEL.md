@@ -2565,6 +2565,81 @@ padding): a reuse of a derived member there ends the derived object but not the 
 question), while a complete object of the base class created in its storage takes `sizeof` bytes and ends that member (CWG2676's
 note). `Formal/ReuseBases.lean`.
 
+**[D]** (S75) A `dynamic_cast` whose result is the operand or its implicit conversion ([expr.dynamic.cast]/3, /4), checked
+(DESIGN.md component 7's S75 [D]; 9.4's S75 [I]). Before S75 semantic analysis elaborated such a cast as the implicit conversion
+itself (`convertStd`, `bindRefWith`: S22's "equivalent to `B* bp = dp;`"), so the machine never saw a dynamic_cast there and
+[basic.life]/7's "the pointer is used as the operand of a dynamic_cast" and /8's glvalue bullet were never checked for it (S74's
+found, not fixed: `B d; B* p = &d; p->~B(); dynamic_cast<B*>(p);` exited 0). *The node*: `TExpr.dynCheck cls glv p` (C++
+`TK::DynCheck`, `cls`, `flag`), a prvalue of type pointer to the operand's class wrapping the operand converted to a prvalue, or for
+a cast to a reference type the address of the lvalue operand (`.refGlv (.dynCheck d true (.addr e))`); the implicit conversion is
+applied on top exactly as before, so access, ambiguity, the `base`/`upcast` steps and every message stay where they were. Every
+walker but the machine treats it as its operand (`kids`, the sequencing step, `constPtr`, `constPath`, `whyNot`, `numberExt`,
+`odrUses` with its mode passed through, and [class.temporary]/6's dynamic_cast bullet in `extendRoots`, `reachedExtends`,
+`foldExtends`; `Formal/CastLife.lean`), committed first with every snapshot unchanged. Considered and rejected: a field on
+`TExpr.dynCast`/`dynCastRef` with the implicit conversion's steps inside them (every walker that reads those nodes as the run-time
+check, `Consts.dynCastPtr` and S50's `dynUnknown` among them, would need a second meaning, and the conversion's base steps, access
+and the composite-type code would be duplicated); a glvalue wrapper for the reference form (a second evaluation site, `evalL`, for
+one check). *The check* (`dynOperand`, the pure decision `dynLife`; C++ `Machine::dynOperand`): the null pointer value passes (/4,
+/6); otherwise the pointer points to an object of class `cls` within its lifetime or its period of construction or destruction,
+else undefined with its rule: storage that has ended (a delete-expression, the end of its duration), no object of the class there
+(past the end, another type, storage holding no object; [expr.dynamic.cast]/7), its lifetime not begun (a construction not begun,
+`ub-dynamic-cast-before-construction.cpp`; a union member that is not active) or ended (an explicit destructor or
+pseudo-destructor call, a reuse, an exception that left the storage without an object: `endedCase`, `Alloc.vacant`, the
+construction states), S69's partly reused subobject a stop; under construction or destruction, [class.base.init]/18 and
+[class.cdtor]/6 for the innermost object of its lattice, as `dynCastPtr` checks them (`ub-dynamic-cast-same-class-base-init.cpp`,
+`-cdtor.cpp`; a constructor body's and a destructor's casts of `this` run, `dynamic-cast-same-class-under-construction.cpp`). At
+the start of storage an allocation function call returned holding no object, the object implicit object creation chooses there
+for `cls` (`startPtrAs`, S68's choice; 9.4's S75 [I]), undefined for a class that is not an implicit-lifetime class. Nothing is
+checked during the constant initializations at the program's start (`State.constPhase`, as S46's conversions), so every
+namespace-scope dynamic_cast that was constant initialization still is (the snapshot). The constant mode runs the same check: an
+object outside its lifetime within an evaluation is [expr.const.core]/2's undefined operation (`NotConstant.operation`; catalogue
+`constexpr-dynamic-cast-same-class-outside-lifetime`, Clang and GCC accept). **[I]** (docs/UNCLEAR.md) [expr.dynamic.cast]/7
+(CWG2861) applies to every dynamic_cast, not only to those /5's "Otherwise" introduces: it says no "Otherwise", and the annex's
+[ub:expr.dynamic.cast.pointer.lifetime] example `dynamic_cast<B*>(bs+1)` is a cast to the operand's own class; so a pointer past the
+end, to an object of another type or into released storage is undefined too (`ub-dynamic-cast-same-class-past-the-end.cpp`,
+`-deallocated.cpp`), not only [basic.life]/7's window. **[I]** (docs/UNCLEAR.md) `typeid` of a glvalue of a class type that is
+not polymorphic, referring to an object outside its lifetime, is defined: its operand is an unevaluated operand
+([expr.typeid]/5), not "used" in [basic.life]/8's sense, and the result depends only on the static type, a property of the glvalue
+"that does not depend on its value" (/8); `TExpr.typeInfo` evaluates nothing, unchanged (Clang and GCC agree, at run time and in
+constant evaluation).
+
+**[D]** (S75) Objects in the storage of array new-expressions of unsigned char (DESIGN.md component 1's and component 7's S75
+entries). *Alignment*: an array new-expression's array object starts at the allocation function's result plus the policy's array
+allocation overhead, recorded at the allocation (`Alloc.cookie`, C++ `Alloc::cookie`: `arrayCookie` of the element type, the
+Itanium cookie, none unless the elements have a non-trivial destructor), so `storageBaseAlign` gives it the default new alignment
+or the alignment argument (`Alloc.storageAlign`) without a cookie, and the greatest power of two dividing that and the cookie with
+one; before S75 only its type's alignment (1 for unsigned char), so every placement new-expression and non-allocating call in such
+storage stopped on alignment. For arrays of char and unsigned char that is at least the draft's guarantee, the strictest
+fundamental alignment of an object type of the array's size or less ([expr.new]'s amount-of-space paragraph with
+[basic.stc.dynamic.allocation]/3; `draftCharArrayAlign`), on every implementation whose strictest fundamental alignment is at most
+the default new alignment (`Formal/CastLife.lean`: `draftCharArrayAlign_dvd`), and for every object with fundamental alignment that
+fits in the array the policy's verdict is the draft's (`alignCase_draft`): no program's definedness rests on the policy where the
+draft guarantees it. The policy decides only what the draft leaves to the implementation: a pointer converted from `void*` to a
+type more aligned than the guarantee for an array too small to hold an object of it (`new-array-unsigned-char-policy-alignment.cpp`:
+`double*` to `new unsigned char[4]`, not unspecified), and the start of arrays of other element types. `fromVoid` uses the same
+alignment for an array new-expression's array (`new-array-unsigned-char-static-cast.cpp`). *Placement new-expressions* in such
+storage are S69's regions (`new-array-unsigned-char-placement.cpp`: an int, an array of ints, an int at offset 4); the array of
+unsigned char provides storage and stays within its lifetime, the elements the objects overlap ending theirs ([intro.object]/3,
+/4, [basic.life]/2). An array of char provides none ([intro.object]/3; CWG2489 removed char from /13), so a placement there ends
+the array's lifetime (`new-array-char-placement.cpp`, its storage released by `operator delete[]`). *Delete-expressions*
+(`deleteArrayReuse`): **[I]** (docs/UNCLEAR.md) an array delete expression of an array of unsigned char whose elements' storage
+the created objects reuse, the array itself within its lifetime, is defined: its operand is the pointer value its new-expression
+resulted in ([expr.delete]/2, its footnote), the object to be deleted the array, its elements without destructors; the objects
+nested within it end with its storage ([basic.life]/1.4, `kill`'s regions); so is one of an array whose elements are within their
+lifetimes, every ended object within them (a member array of unsigned char providing the storage,
+`new-array-class-member-storage-placement.cpp`, the elements' destruction checking what is ended within them); of an array of char
+whose lifetime a placement ended it stays S69's [basic.life]/7 (`ub-new-array-char-placement-delete.cpp`). *Non-allocating calls*
+(`viewChoose`, `nonAllocAt`; S70's [D]): an array new-expression's array of unsigned char (`Alloc.dynamic`) and the array of
+unsigned char a placement new-expression created at the start of storage an allocation function call returned (`callUCharArray`:
+not implicitly created, no S68 reuse) are arrays the region may lie in (`viewArrayBad`; before, stops), with the alignment above
+(the call's storage: `Alloc.storageAlign`); the other refusals stay (const, not within its lifetime, a union, under construction,
+ended elements, objects already placed in regions of the array, S68's reuses). The bytes of `new unsigned char[n]` are indeterminate
+([basic.indet]/1), of `new unsigned char[n]()` zero, so values the created objects would take their object representations from:
+S70's stop (`later-operator-new-non-allocating-array-new-value-init.cpp`). The constant mode reaches neither regions nor views
+(`regionWanted` is false there, a non-allocating call returns its argument). `Formal/CastLife.lean`: `storageBaseAlign_old`
+(every allocation that is not an array new-expression's array as before), `viewArrayBad_old` (off allocation function calls'
+storage and array new-expressions' arrays the same refusals).
+
 **[D]** (S65) Zero-initialization before aggregate initialization (S64's found, not fixed, now fixed): an element or member
 copy-initialized from `{}` whose class has a user-provided default constructor, or initialized by an initializer-clause through
 a user-provided constructor, is not zero-initialized ([dcl.init.general]/9.1): the step `TExpr.uninit` marks it (C++ `TK::Uninit`),
@@ -3834,6 +3909,16 @@ also the memberwise copy and a discarded cast (`constexpr-unsigned-char-indeterm
 indeterminate `int` member (`constexpr-trivial-copy-indeterminate-member`) but rejects a union's copy of an indeterminate member
 (`constexpr-union-copy-indeterminate`).
 
+**[I]** (S75, docs/UNCLEAR.md) [expr.const.core]/2's bullet on "a dynamic_cast or typeid expression on a glvalue that refers to an
+object whose dynamic type is constexpr-unknown" is read for the casts whose result depends on the dynamic type ([expr.dynamic.cast]/6
+to /10's run-time check, `TExpr.dynCast`, `TExpr.dynCastRef`, and `typeid` of a polymorphic glvalue, S50's `dynUnknown`): a cast
+whose result is its operand or its base class subobject (/3, /4; `TExpr.dynCheck`, 9.1's S75 [D]) is its operand to the pure
+evaluators (`constPtr_dynCheck`, `whyNot_dynCheck`), so `static_assert(dynamic_cast<S&>(s).f() == 1)` for a reference parameter `s`
+is constant, as Clang and GCC give it (candidate Core issue against the letter). The machine's constant mode runs the check of 9.1's
+S75 [D] on objects created within the evaluation: one outside its lifetime there is the undefined operation bullet
+(`NotConstant.operation`); an object whose lifetime did not begin within the evaluation is within it ([expr.const.core]/9's specific
+instance).
+
 ### 9.3 Nondeterminism in reference mode
 
 A **chooser** `ρ` resolves every unspecified choice. It assigns each allocation
@@ -4053,6 +4138,21 @@ within it). What S74 does not cover (stops, CLAUDE.md "Next"): S73's two revisio
 object, the partly reused subobject, the alignment of an array of unsigned char); S70's other stops (a region outside an array of
 unsigned char, in storage holding objects, in an array new-expression's array, a base class subobject as the argument); object
 representations.
+
+**[I]** (S75) A `dynamic_cast` whose result is its operand (9.1's S75 [D]) is an operation whose definedness depends on the objects
+implicit object creation created at the start of storage an allocation function call returned holding no object ([intro.object]/13:
+"if doing so would result in the program having defined behavior"): [expr.dynamic.cast]/7 asks the operand to point to an object of
+its class within its lifetime, so `K` is narrowed to members with an object of the class at the start, the machine's choice for
+the class (`startPtrAs`, S68's `implicitChoose`, the maximal array of it, the operand its first element); undefined is reported only
+where `K` has no such member: the class is not an implicit-lifetime class ([class.prop]/8; a polymorphic class never is), so no member
+creates an object of it (`ub-implicit-object-dynamic-cast-not-implicit-lifetime.cpp`), as S71's static_cast to a derived class. So
+Lemma A1's direction holds (`implicit-object-dynamic-cast.cpp`). *Non-allocating calls in arrays array new-expressions created* (9.1's S75
+[D]): S70's [I] applies unchanged, the array being an array of unsigned char providing storage within its lifetime whose bytes are all
+indeterminate; the alignment verdicts that report undefined behavior (`alignCase` 1) use the policy's start, which for every object
+that fits meets the draft's guarantee and gives the same verdict (`alignCase_draft`), so no report rests on more than the draft
+guarantees. What S75 does not cover (stops, CLAUDE.md "Next"): S70's stops that need object representations (values in the bytes, a
+region outside an array of unsigned char) or where objects are already placed in regions of the array, a base class subobject as the
+argument; S73's two revisions; S69's other stops.
 
 ### 9.5 What the reference executor establishes
 
@@ -5608,6 +5708,16 @@ Destructors and the end of lifetimes (`destroyObj`, `fullExprD` and `destroyAll`
   `dynamic_cast`, polymorphic `typeid` and a conversion to a virtual base class read no record of an object a reuse ended
   (`endedCase` in `dynCastPtr`, `typeidClass`, `checkVirtual`), the destroyed object's own entry first at block exit (`endedWithin`),
   and the view's choice at an array-to-pointer conversion (`viewDecay`, `decayStartAt`).
+- **[D]** (S75) A `dynamic_cast` to the operand's own class or a base class ([expr.dynamic.cast]/3, /4) is `TExpr.dynCheck` (C++
+  `TK::DynCheck`) around its operand, the implicit conversion on top: the machine checks [expr.dynamic.cast]/7, [basic.life]/7, /8,
+  [class.cdtor]/6 and [class.base.init]/18 on it (`dynOperand`, `dynLife`), every other walker treats it as the operand. The
+  start of an array new-expression's array object is the allocation function's result plus the policy's array cookie
+  (`Alloc.cookie`, `storageBaseAlign`), which for arrays of char and unsigned char meets [expr.new]'s guarantee; placement
+  new-expressions, `static_cast` from `void*` and non-allocating calls in such arrays, and in an array of unsigned char a placement
+  new-expression created at the start of an allocation function call's storage, use it; an array delete expression of an array of
+  unsigned char whose elements' storage objects created there reuse is defined (MODEL.md 9.1's S75 [D] and [I]s). What the machine
+  decides: the check's verdict at each evaluation of the node (the state of the object at that point), and the alignment of an
+  array new-expression's array by the recorded cookie.
 - A pure-specifier on a destructor or another
   member function that is not virtual is ill-formed ([class.mem.general]/17); since a function is
   virtual also by overriding ([class.virtual]/1), that is decided at the class's closing brace

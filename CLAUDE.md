@@ -165,7 +165,9 @@ DESIGN.md, build order).
   unsigned char through [basic.indet]/2's defined uses (S72, below); and the array-to-pointer conversion at the start of storage an
   allocation function call returned, undefined behavior where no set of implicitly created objects can make an operation there
   defined, and another type after a placed class (S73, below); and storage reuse over base class subobjects and bit-fields, placement
-  new-expressions into base class subobjects, and the array-to-pointer conversion at a non-allocating call's region (S74, below).
+  new-expressions into base class subobjects, and the array-to-pointer conversion at a non-allocating call's region (S74, below); and
+  dynamic_casts to the operand's own class or a base class checked by [basic.life]/7, /8, and objects in the storage of array
+  new-expressions of unsigned char (S75, below).
   `tests/run/run.py` checks each
   program's result against its expectation and against binaries built by the
   compilers.
@@ -2192,15 +2194,56 @@ DESIGN.md, build order).
   probe 2 of `constexpr-placement-new-base-subobject` (Clang and GCC, an empty base). docs/UNCLEAR.md: new, [basic.life]/2 with
   [intro.object]/8 (zero-size base class subobjects) and with [class.derived.general]/5 (tail padding); updated, the partly reused
   subobject (probe 9, CWG list rechecked: revision 121c; CWG2676, CWG234 related) and [conv.array]/1's entry (probe 3).
-- Next: what of S69's stops S74 leaves (a region beyond the complete object, `later-storage-reuse-beyond-object.cpp`, the draft naming
-  no rule; the partly reused subobject, now also base class subobjects, bit-fields and empty base class subobjects outside a reuse,
-  `later-storage-reuse-base-not-reused.cpp`, `-bit-field-not-reused`, `later-placement-new-base-subobject-empty-old.cpp`, only if the
-  draft or CWG settles it; the alignment of `later-placement-new-unsigned-char-storage.cpp`, which `alignas` would settle); S70's (a
-  non-allocating call's region outside an array of unsigned char, `later-operator-new-non-allocating-subobject-other-type.cpp`,
-  `later-operator-new-non-allocating-decay-outside-unsigned-char.cpp`, on storage an allocation function call returned holding objects,
-  in an array new-expression's array of unsigned char, a base class subobject as its argument); S74's found, not fixed: a
-  `dynamic_cast` to the operand's own class (or a base, [expr.dynamic.cast]/3, /4) is elaborated as the implicit conversion, so
-  [basic.life]/7's dynamic_cast bullet is not checked for it (S22's elaboration would need a node of its own); then object
+- A `dynamic_cast` to the operand's own class or a base class checked by [basic.life]/7, /8, and objects in the storage of array
+  new-expressions of unsigned char (S75, MODEL.md 9.1, 9.2, 9.4 and 14, DESIGN.md components 1 and 7 and step 5). Step 1 (its own
+  commit, snapshot unchanged): a cast of [expr.dynamic.cast]/3, /4 is `TExpr.dynCheck cls glv p` (C++ `TK::DynCheck`) around its
+  operand, the prvalue pointer or the address of the lvalue operand (`.refGlv (.dynCheck d true (.addr e))`), the implicit
+  conversion applied on top as before (`convertStd`, `bindRefWith`), every walker treating it as the operand (`kids`, the sequencing
+  step, `constPtr`, `constPath`, `whyNot`, `numberExt`, `odrUses`, `extendRoots`, `reachedExtends`, `foldExtends`; considered: a field
+  on `TExpr.dynCast`). Step 2: the machine's check (`dynOperand` with the pure `dynLife`; C++ `Machine::dynOperand`): the null
+  pointer value passes; otherwise an object of the class within its lifetime or under construction or destruction, else undefined
+  with the rule: released storage, no object of the class ([expr.dynamic.cast]/7: past the end, another type), a construction not
+  begun, an inactive union member, an ended lifetime (destructor and pseudo-destructor calls, reuses, `Alloc.vacant`, the
+  construction states); [class.cdtor]/6 and [class.base.init]/18 for the innermost object under construction, as `dynCastPtr`; at
+  the start of storage an allocation function call returned holding no object implicit object creation's choice for the class
+  (`startPtrAs`; undefined for a class that is not an implicit-lifetime class; MODEL.md 9.4's S75 [I]); nothing during the program's
+  constant initializations (`State.constPhase`). [I]s (docs/UNCLEAR.md): /7 (CWG2861) applies to every dynamic_cast, the annex's
+  `dynamic_cast<B*>(bs+1)`; `typeid` of a non-polymorphic glvalue outside its lifetime is defined (an unevaluated operand,
+  [expr.typeid]/5; unchanged); [expr.const.core]/2's constexpr-unknown bullet is for casts whose result depends on the dynamic type
+  (the pure evaluators read the node as its operand). The constant mode meets an object outside its lifetime as the undefined
+  operation (catalogue `constexpr-dynamic-cast-same-class-outside-lifetime`, Clang and GCC accept). Step 3: an array
+  new-expression's array starts at the allocation function's result plus the policy's array cookie (`Alloc.cookie`, recorded at the
+  allocation; `storageBaseAlign`: `Alloc.storageAlign`, or its gcd with the cookie), which for arrays of char and unsigned char meets
+  [expr.new]'s guarantee (`draftCharArrayAlign`, `Formal/CastLife.lean`'s `draftCharArrayAlign_dvd`, `alignCase_draft`: for every
+  object with fundamental alignment that fits, the policy's verdict is the draft's); `fromVoid` uses it for such arrays; placement
+  new-expressions there are S69's regions, an array of unsigned char providing storage, an array of char not ([intro.object]/3,
+  CWG2489), and [I] (docs/UNCLEAR.md) an array delete expression of an array of unsigned char (or of an array whose elements are
+  within their lifetimes) whose elements' storage the created objects reuse is defined (`deleteArrayReuse`), of an array of char after
+  a placement S69's [basic.life]/7. Step 4: S70's non-allocating calls in an array new-expression's array of unsigned char and in the
+  array of unsigned char a placement new-expression created at the start of an allocation function call's storage (`callUCharArray`,
+  `viewArrayBad`; before, stops); `new unsigned char[n]()`'s zero bytes stay S70's object-representation stop. No event, read or
+  schema field. Behaviour: every earlier outcome, message, layout and log of both tools is unchanged (snapshot compared after each
+  step): no earlier test had a same-class dynamic_cast of an object outside its lifetime or an array new-expression's array of
+  unsigned char used as storage. Bugs found and fixed: the S74 item (a dynamic_cast to the operand's own class or a base class
+  never checked, `ub-dynamic-cast-*.cpp` exited 0 before). Tests: 4 run, 11 ub- for step 2; 9 run, 4 ub-, 1 unspecified-, 1
+  later- for steps 3 and 4. `Formal/CastLife.lean` (`kids_dynCheck`, `seq_dynCheck`, `constPtr_dynCheck`, `constPath_dynCheck`,
+  `whyNot_dynCheck`, `dynOperand_null`, `dynLife_ok`, `stateOf_nil`, `endedCase_nil`, `storageBaseAlign_old`,
+  `storageBaseAlign_noCookie`, `pow2Floor_pos`, `pow2Floor_le`, `pow2Floor_pow`, `pow2Floor_ge`, `draftCharArrayAlign_dvd`,
+  `alignCase_ge`, `alignCase_draft`, `viewArrayBad_old`); `Formal/DynCast.lean`'s `dynCast_upcast`, `dynCast_same` and
+  `Formal/AggRef.lean`'s, `Formal/ParamExt.lean`'s case numbers restated; `constInit_mono`, `Formal/Angelic.lean` and every other
+  proof hold unchanged. Catalogue: `constexpr-dynamic-cast-same-class-outside-lifetime` (Clang and GCC, 3 probes). docs/UNCLEAR.md:
+  new, [expr.dynamic.cast]/3, /4, /7 (the reach of /7), [basic.life]/8 with [expr.typeid]/5 (typeid of an unevaluated operand),
+  [expr.const.core]/2 (the constexpr-unknown bullet for /3, /4), [basic.life]/7 with [expr.delete]/2 (an array delete expression
+  after a reuse of its elements' storage); updated, the partly reused subobject (CWG list rechecked: revision 121c).
+- Next: what of S70's stops S75 leaves (those needing object representations: a non-allocating call's region outside an array of
+  unsigned char, `later-operator-new-non-allocating-subobject-other-type.cpp`,
+  `later-operator-new-non-allocating-decay-outside-unsigned-char.cpp`, bytes with values,
+  `later-operator-new-non-allocating-array-new-value-init.cpp`; a base class subobject as the argument; objects a placement
+  new-expression already created in regions of the array); then S69's (a region beyond the complete object,
+  `later-storage-reuse-beyond-object.cpp`, the draft naming no rule; the partly reused subobject, also base class subobjects,
+  bit-fields and empty base class subobjects outside a reuse, `later-storage-reuse-base-not-reused.cpp`, `-bit-field-not-reused`,
+  `later-placement-new-base-subobject-empty-old.cpp`, only if the draft or CWG settles it; the alignment of automatic and static
+  arrays of unsigned char, `later-placement-new-unsigned-char-storage.cpp`, with `alignas`); then object
   representations through `unsigned char` (byte-level cells, DESIGN.md step 4), which S70's stops wait for:
   `later-type-access-int-as-unsigned-char.cpp`, `-int-as-char`, `-bool-as-unsigned-char`, `later-operator-new-non-allocating-other-type.cpp`,
   `-zero-bytes`, `later-implicit-object-representation.cpp`, `later-storage-reuse-unsigned-char-representation.cpp`, pointer arithmetic

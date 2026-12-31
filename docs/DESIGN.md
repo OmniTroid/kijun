@@ -498,6 +498,21 @@ alignment and `s`, undefined by [basic.align]/1 when `s` is not a multiple of th
 policy allows), and a stop otherwise (the alignment depends on where the implementation placed the object): `unsigned char buf[4];
 new (buf) int` stops, `struct W { int pad; unsigned char c[8]; } w; new (w.c) int` runs.
 
+**[D] (S75) Policy entry of the start of an array new-expression's array object**, no command-line option: the allocation function's
+result (S67's entry: the default new alignment, 16, or the alignment argument) plus the array allocation overhead (the Itanium array
+cookie, S67's entry: none unless the elements have a non-trivial destructor, then `max(sizeof(std::size_t), alignof(T))` bytes),
+recorded with the allocation (`Alloc.cookie`), so the start is aligned to the greatest power of two dividing both (`storageBaseAlign`;
+before S75 only the element type's alignment, so placement new-expressions and non-allocating calls in `new unsigned char[n]`
+stopped). For arrays of char and unsigned char the draft guarantees the strictest fundamental alignment of an object type no larger
+than the array ([expr.new]'s amount-of-space paragraph with [basic.stc.dynamic.allocation]/3; at most `alignof(std::max_align_t)`,
+16 on x86-64 Linux, 8 on arm64 Darwin, both at most the default new alignment); the policy gives at least that for every size
+(`Formal/CastLife.lean`'s `draftCharArrayAlign_dvd`), and for every object with fundamental alignment that fits in the array it
+gives the draft's verdict (`alignCase_draft`). It gives more only where the draft leaves the address to the implementation: a pointer
+converted from `void*` to a type more aligned than an array too small for it (`double*` to `new unsigned char[4]`, defined under the
+policy, unspecified by [expr.static.cast]/12 under the draft's guarantee alone: `tests/run/new-array-unsigned-char-policy-alignment.cpp`,
+as Clang's and GCC's binaries, whose `operator new[]` returns 16-aligned storage), and arrays of other element types (no draft
+guarantee beyond their type's alignment).
+
 **(S70) No new entry**: the values an access through the signed or unsigned type corresponding to an object's type, or through
 `char` or `unsigned char` on a narrow character type, reads and writes (MODEL.md 9.1's S70 [D]) follow from the target's widths
 and `char`'s underlying type (`formal/Cxx/Target.lean`'s `charSigned`, implementation-defined by [basic.fundamental]/7: `signed
@@ -972,6 +987,15 @@ constant-evaluated, constant and not.
   choice for its array type (the empty set by the objects pointer-interconvertible with the argument's, else the maximal array of
   the array type, S73's reading of the start). A zero-size base class subobject occupies no byte, and a base class subobject not its
   tail padding: both [I]s keep S69's undecided subobject a stop (MODEL.md 9.1's S74 [D], 9.4's S74 [I]).
+- **[D]** (S75) A `dynamic_cast` whose result is the operand or its implicit conversion ([expr.dynamic.cast]/3, /4) is a node of its
+  own around the operand (`TExpr.dynCheck`, C++ `TK::DynCheck`), the implicit conversion applied on top as before; the machine
+  checks the operand ([expr.dynamic.cast]/7, [basic.life]/7, /8, [class.cdtor]/6, [class.base.init]/18; implicit object creation's
+  choice for the class at the start of storage holding no object), and every other walker, constant evaluation included, reads it as
+  the operand. Considered: a field on the run-time cast's nodes. An array new-expression's array object starts at the allocation
+  function's result plus the policy's cookie (component 1's S75 entry), so S69's placement new-expressions and S70's non-allocating
+  calls work in arrays of unsigned char array new-expressions create, and in the array of unsigned char a placement new-expression
+  created at the start of an allocation function call's storage; an array delete expression of such an array after the reuse of
+  its elements' storage is defined (MODEL.md 9.1's S75 [D] and [I]s, 9.4's S75 [I]).
 - Angelic rules (implicit object creation, integer-to-pointer) use
   candidate-set narrowing.
 - Evaluation contexts form a stack ([expr.const.reflect]/5). Effects on the
@@ -1471,7 +1495,8 @@ Where the work actually stands, and what was deliberately done out of order:
   array-to-pointer conversion at the start of such storage, undefined behavior where no set of implicitly created objects can make
   an operation there defined, and objects of another type in the storage of a placed class object's array (S73), and storage reuse
   over base class subobjects and bit-fields, placement new-expressions into base class subobjects and the array-to-pointer
-  conversion at a non-allocating call's region (S74), and so is
+  conversion at a non-allocating call's region (S74), and the lifetime checks of a dynamic_cast whose result is its operand, with
+  placement new-expressions and non-allocating calls in arrays of unsigned char array new-expressions create (S75), and so is
   overloading of functions, member functions,
   constructors and assignment operators (S3, S4); templates are not.
 - Step 1 is built for what the subset uses (S6):
