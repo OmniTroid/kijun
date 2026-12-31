@@ -220,6 +220,25 @@ a class it is checked by semantic analysis at its place among the members (`Clas
 [class.mem.general]/8). Every log of a program without one is unchanged, and one with one gets the reads of its
 expression only.
 
+**[D]** (S79) A selection or iteration statement introduces a block scope ([basic.scope.block]/1); the parser enters it as an
+event of its own only where something can inhabit it: a `for` statement (as before), and an `if`, `while` or `switch` statement
+with an init-statement or a condition-declaration (`ownScope`, decided before the `(`'s tokens are parsed: a `;` closing an
+init-statement before the condition's `)`, `initFollows`, or a condition-declaration's shape, `condDeclFollows`). Its substatements
+are then entered as guarded scopes (`subG`, `enterGuarded`: [basic.scope.block]/2, the draft's `if (int x = f()) { int x; }`, the
+else branch too), a substatement that is a block having only that scope. An `if`, `while` or `switch` statement without them keeps
+S78's scopes, so the log of every earlier program is unchanged (the snapshot: no log differs but those of the programs S79 lifts);
+considered: entering the scope for every such statement, which changes every log with an `if`, `while` or `switch` and gives the
+substatements a parent scope nothing inhabits. A condition-declaration ([stmt.pre]/1) is one variable's declaration in that scope:
+its `decl` event at its locus after the complete declarator ([basic.scope.pdecl]/1), as any block variable's, no new event, read or
+schema field. The parser chooses it by shape ([stmt.pre]/7: `condDeclFollows`, a decl-specifier-seq, a declarator with a
+declarator-id and a brace-or-equal-initializer's `=` or `{`; S47's machinery, names only as type names or not, [stmt.ambig]/3),
+never by trying an expression and catching its error; where the expression is ill-formed and a declarator follows a
+decl-specifier-seq, the condition-declaration's message is given instead (`int x)`, `int x(3))`). It is a `Cond` of the syntax tree
+([D]: `Cond.expr` or `Cond.decl` with the `VarDecl` and an id-expression naming the variable, whose lookup set is the
+declaration's event, built by the parser without a lookup; considered: an `Option VarDecl` beside the expression, which allows a
+declaration without its name, and the parser's desugaring of every statement into a block, which cannot express a loop's
+per-iteration scope).
+
 A scope is an event so that a declaration can name the scope it inhabits without a second
 counter. In the subset every point is in one unit and no event carries an earlier point, so
 `precedes(X, p)` is `X` before `p` in the log, the state at `p` is `S(p)`, and the scope chain σ at
@@ -2787,6 +2806,28 @@ a user-provided constructor, is not zero-initialized ([dcl.init.general]/9.1): t
 and the zero-initialization of the object before its list zeroes only the largest subobjects containing no marked one
 (`Env.zeroOutside`, `Env.zeroSplit`, `buildZeroes`); the marked subobject's bytes keep the storage's values ([basic.indet]/1:
 erroneous for automatic storage, indeterminate for dynamic storage; zero for static storage, [basic.start.static]/2).
+
+**[D]** (S79) Conditions that declare variables and the init-statements of selection statements in the typed tree and the
+machine. An `if` or `switch` statement with an init-statement or a condition-declaration is elaborated as the draft's
+equivalence ([stmt.if]/3, [stmt.switch]/7): `TStmt.block` of the init-statement's statements, the condition-declaration's and
+the `ifS` or `switchS` statement, whose condition is the decision variable contextually converted to bool ([stmt.pre]/6) or, for
+`switch`, its value converted and promoted ([stmt.switch]/2); so the variable is destroyed when the statement ends, after the
+substatement that executed, and the else branch and the case labels see it. A `while` or `for` statement's condition-declaration
+is a list of statements on the loop (`TStmt.whileS ds c b`, `TStmt.forS i ds c e b`; C++ `TStmt::dFrom`, `dN`), empty without
+one, so a loop without it is S78's (`exec_whileS_nil`, `exec_forS_nil`). The machine runs such a loop by `loopDecl`: each
+iteration a scope of its own, in which `ds` creates the variable before the condition is evaluated, then the substatement and
+(for `for`, after `continue` too, [stmt.for]/1) the expression are executed, and which ends by destroying what `ds` made
+(`destroyAll`, the reverse order of construction, a reference's extended temporaries included, [class.temporary]/6) after them,
+after the condition yields false, and on `break`, `return` and an exception that unwinds ([stmt.while]/2 and its note: "destroyed
+and created with each iteration"; [stmt.jump.general]/2); `for (; const int& r = S{i}.v; ++i)` destroys the `S` after `++i`
+(Clang 21 and GCC 16 binaries agree, `cond-decl-for-destroy-order.cpp`, `cond-decl-while.cpp`). Considered: `while` desugared with
+a label and `goto` as [stmt.while]/2 writes it, which the subset does not have. A jump from a switch into such a statement is
+ill-formed by [stmt.dcl]/2 (a condition always has an initializer, so never vacuous initialization; semantic analysis counts the
+declaration in `Env.initSinceSwitch`), so the seek path of a switch meeting a label inside a loop with `ds`, or past a declaration
+whose initialization is not vacuous in a block (`execSeq`'s `passed`, C++ the same), is an internal error, never a silent path. The
+constant mode is the machine's: `while (int k = n--)` in a constexpr function runs in `static_assert`, and a class temporary a
+condition's reference extends is destroyed by its constexpr destructor each iteration (`cond-decl-constexpr.cpp`; Clang's constant
+evaluator omits the last destruction of a while statement's, catalogue `constexpr-while-condition-variable-destruction`).
 
 ### 9.2 Constant evaluation
 
@@ -5930,8 +5971,8 @@ Destructors and the end of lifetimes (`destroyObj`, `fullExprD` and `destroyAll`
   enumeration ([dcl.enum]/1), a bit-field ([class.bit]/1), a parameter ([dcl.fct]/2) or an exception-declaration's variable
   ([dcl.align]/1), at the start of a declaration without declarators ([dcl.pre]/1, [class.mem.general]/18; an anonymous union member
   included), of another kind of declaration, and on an elaborated-type-specifier of another form ([dcl.type.elab]/3). Stops: `[[ ... ]]`
-  (with alignment-specifiers too), an ellipsis (a pack expansion), a condition-declaration, a member class's declaration that is not a
-  definition, a variable or data member of reference type ([I], docs/UNCLEAR.md, CWG3024). *Semantic analysis* (`Env.alignOfSpecs`,
+  (with alignment-specifiers too), an ellipsis (a pack expansion), a condition-declaration and a member class's declaration that is not a
+  definition (until S79, below), a variable or data member of reference type ([I], docs/UNCLEAR.md, CWG3024). *Semantic analysis* (`Env.alignOfSpecs`,
   C++ `alignOfSpecs`): each constant-expression an integral constant expression (`intValue`, `Env.constInt`, the constant mode
   included), its value 0 or an alignment value (a power of two up to the policy's 2^28, DESIGN.md component 1), the strictest nonzero
   one the entity's (/4), evaluated where the declaration is (a data member's in its class's scope as declared so far, as a bit-field's
@@ -5968,6 +6009,44 @@ Destructors and the end of lifetimes (`destroyObj`, `fullExprD` and `destroyAll`
   unobservable without a program's replacement of the global functions, so not catalogued. Catalogue:
   `constexpr-implicit-virtual-destructor` (Clang rejects a constant evaluation's delete through a virtual destructor implicitly
   defined in the derived class, with or without new-extended alignment).
+- **[D]** (S79) Conditions that declare variables ([stmt.pre]/1, /4 to /8) and the init-statements of selection statements
+  ([stmt.if]/3, [stmt.switch]/7; 2.1's and 9.1's S79 [D]s). Parsing (`condition`, `condDeclaration`, `selInit` and the statement
+  cases, both parsers): the condition of `if`, `while`, `switch` and `for` a `Cond`; the init-statement of `if` and `switch` an
+  expression-statement (the empty one `;` included), a simple-declaration or an alias-declaration ([stmt.pre]/1; a using-declaration,
+  using-enum-declaration or using-directive and a static_assert-declaration ill-formed with the rule, as for `for`). Ill-formed with the
+  rule in the message: a decl-specifier that is neither a type-specifier nor `constexpr` (/8: `static`, `extern`, `inline`, `typedef`,
+  `thread_local`, `constinit`, `friend` and the others), a decl-specifier-seq that defines a class or enumeration (/4), a declarator
+  that specifies a function or an array (/4), a parenthesized initializer and no initializer (/1), more than one declarator (/1).
+  Stops: `auto` (S78's stop of placeholders), a structured binding declaration, `[[ ]]`, and a variable of an array type through a
+  typedef-name, whose declarator specifies no array ([I] not decided, docs/UNCLEAR.md: Clang 21 rejects it, GCC 16 accepts it).
+  *Semantic analysis* (`Env.condDecl`, `Env.condValue`, the `elabStmt` cases; C++ `condOf`, `subG`, `switchStmt`): the decision
+  variable a block variable with automatic storage duration (key `local(event)`) declared as any other (`elabVars`: copy-initialization
+  for `=`, direct-list-initialization for a braced-init-list, [dcl.init.general]/15; `dtorCheck`; a reference's temporaries extended
+  and owned by it, [class.temporary]/6; a constexpr one by [dcl.constexpr]/6, usable in constant expressions in its scope), counted
+  for [stmt.dcl]/2; its value the variable contextually converted to bool ([stmt.pre]/6, "If that conversion is ill-formed, the program
+  is ill-formed", with the rule in the message: a class needs a conversion function, outside the subset), or for `switch` the
+  expression's conversions ([stmt.switch]/2); [basic.scope.block]/2's conflicts in the substatements' outermost blocks (`Env.guarded`,
+  `Env.guardMsg`; [I] none for a substatement that is itself a selection or iteration statement, the bullet's exception:
+  `if (int x = 3) if (int x = 4)` is well-formed, as Clang and GCC agree). Every walker of statements sees the loops' declarations
+  (`TStmt.calls`, `exprs`, `odrUses`, `numberExt`, the sequencing step; C++ `stmtRefCasts`, `stmtTypeidUses`, `stmtOdrUses`, `seqStmt`,
+  `stmtCalls`); classes and enumerations an init-statement defines are local entities of the function (S37's names,
+  `typeid-if-init-local-class.cpp`). **[I]** (S79; docs/UNCLEAR.md) The attribute-specifier-seq at the start of a condition-declaration
+  appertains to the decision variable: [dcl.pre]/4 says so of a simple-declaration's only, its note of "the declaration for an
+  entity"; [dcl.align]/1 to /5 then apply as to any variable (`alignas-condition.cpp`; Clang and GCC align it). Bug of the first
+  commits found and fixed: a for statement's condition was parsed as an expression only, so `for (int i = 0; int k = 3 - i; ++i)`
+  was called ill-formed ("expected '('"; `cond-decl-step1-for.cpp`). `Formal/CondDecl.lean`. Catalogue:
+  `constexpr-while-condition-variable-destruction` (Clang's constant evaluator omits the destruction after the condition that yields
+  false), probes 4 of `alignas-less-strict` and 5 of `alignas-type-appertainment`.
+- **[D]** (S79, step 6) Alignment-specifiers of a member class's declaration `class-key attribute-specifier-seq identifier ;` (S77
+  stopped): the parser records each with its place in the member-specification, the member class and its line (`ClassDef.fwds`, C++
+  `ClassFwdD` in `Ast::classFwds`, as `asserts`), and semantic analysis checks them at that place (`Env.classFwds`, C++ `reach` in
+  `elabClass`) by S77's `Env.alignFwd`: against the member class's definition if it is complete, else recorded for the definition to
+  specify ([dcl.align]/6, in the class or outside it, `struct alignas(32) T::V { };`). No event, read or schema field. Bug of earlier steps
+  found and fixed (both tools, since member class declarations entered the subset): [class.mem.general]/8 ("A member shall not be
+  declared twice in the member-specification, except that a nested class ... can be declared and then later defined") was not
+  checked for member class declarations, so `struct T { struct U { }; struct U; };` and `struct T { struct U; struct U; ... };` were
+  accepted; they are ill-formed now (`memberClassTwice`). Catalogue: `member-class-redeclaration` (GCC accepts both, Clang with a
+  warning, an error only under -pedantic-errors), probes 7 and 8 of `alignas-redeclaration` (GCC).
 - A pure-specifier on a destructor or another
   member function that is not virtual is ill-formed ([class.mem.general]/17); since a function is
   virtual also by overriding ([class.virtual]/1), that is decided at the class's closing brace

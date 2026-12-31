@@ -1048,6 +1048,12 @@ constant-evaluated, constant and not.
   entry of `Program.vdeallocs`, the function [class.dtor]/15 selects at its virtual destructor ([expr.delete]/8). Considered: the
   machine deciding /9's preference from the dynamic type's alignment itself (rejected: the selection is semantic analysis's;
   MODEL.md 9.1's S78 [D]).
+- **[D]** (S79) Loops whose condition declares a variable: the machine runs each iteration in a scope of its own (`loopDecl`, C++
+  the same), the declaration's statements recorded on the loop by semantic analysis (`TStmt.whileS`'s and `.forS`'s list), so the
+  variable is created before each evaluation of the condition and destroyed after the substatement and the expression and on every
+  way out ([stmt.while]/2's note, [stmt.for]/1); a loop without one is S78's `loop`. `if` and `switch` with an init-statement or a
+  condition-declaration need nothing of the machine: semantic analysis gives the draft's equivalent block (MODEL.md 9.1's S79 [D]).
+  The constant mode is the machine's, so constexpr functions with such loops are evaluated by the same steps.
 - Angelic rules (implicit object creation, integer-to-pointer) use
   candidate-set narrowing.
 - Evaluation contexts form a stack ([expr.const.reflect]/5). Effects on the
@@ -1355,7 +1361,10 @@ Where the work actually stands, and what was deliberately done out of order:
 
 - Step 2 is done for the preprocessor and phases 5 and 6 (reference and C++, four dialects).
 - Step 3 is done without the IR: the language subset (reference first, then C++) parses,
-  analyzes and runs in the abstract machine on the typed tree. Step 5 has started on top of it:
+  analyzes and runs in the abstract machine on the typed tree. Of [stmt], labeled statements with identifiers and `goto`,
+  range-based for statements, expansion statements, assertion statements, `co_return`, `if constexpr` and `if consteval`, and the
+  placeholders, structured bindings and `[[ ]]` attributes of conditions stop (S79 added conditions that declare variables in `if`,
+  `while`, `switch` and `for` and the init-statements of `if` and `switch`). Step 5 has started on top of it:
   classes with inheritance from any number of base classes are in (lookup sets and
   ambiguous bases, access through several paths, the Itanium layout of several bases; S15), with
   virtual functions (overriding, final overriders per base class subobject, virtual calls by the
@@ -1557,7 +1566,9 @@ Where the work actually stands, and what was deliberately done out of order:
   objects created there whatever their bytes hold and only their reads before a write waiting for step 4's object representations
   (S76), and non-allocating calls at past-the-end pointers, with alignment-specifiers of variables, data members and classes in
   their layouts and in the machine's alignment of complete objects (S77), and new-expressions and delete-expressions of types
-  with new-extended alignment, with [expr.new]/20's two argument lists and [expr.delete]/9's preference (S78), and so is
+  with new-extended alignment, with [expr.new]/20's two argument lists and [expr.delete]/9's preference (S78), and conditions that
+  declare variables in every statement with a condition and the init-statements of selection statements, with alignment-specifiers
+  of conditions and of member class declarations (S79), and so is
   overloading of functions, member functions,
   constructors and assignment operators (S3, S4); templates are not.
 - Step 1 is built for what the subset uses (S6):

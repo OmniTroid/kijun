@@ -170,7 +170,8 @@ DESIGN.md, build order).
   new-expressions of unsigned char (S75, below); and non-allocating calls at base class subobjects, beside placed objects and over
   bytes with values, without object representations (S76, below); and non-allocating calls at past-the-end pointers, and
   alignment-specifiers of variables, data members and classes, in the layout and the machine's alignment of complete objects (S77,
-  below); and new-expressions and delete-expressions of types with new-extended alignment (S78, below).
+  below); and new-expressions and delete-expressions of types with new-extended alignment (S78, below); and conditions that declare
+  variables and the init-statements of selection statements (S79, below).
   `tests/run/run.py` checks each
   program's result against its expectation and against binaries built by the
   compilers.
@@ -2370,6 +2371,53 @@ DESIGN.md, build order).
   [expr.new]/20 (the alignment argument's type without <new>), [expr.delete]/9 ("the type"); updated, [expr.new]/29, /30 (probes 4 and
   5: the compilers pass the new-placement's alignment, and call the unsized aligned function on a plain exception path; CWG2812), the
   [dcl.align]/1, /5 entry (CWG3024 still open), the two not-decided reuse and values entries (CWG list rechecked: revision 121c).
+- Conditions that declare variables and the init-statements of selection statements (S79, MODEL.md 2.1, 9.1 and 14, DESIGN.md
+  component 7 and steps 3 and 5). Probe first: both tools called `for (int i = 0; int k = 3 - i; ++i) s += k;` ill-formed ("expected
+  '('"), the for-condition parsed as an expression only, a bug since the first commits (`cond-decl-step1-for.cpp`, exit 6 as with Clang
+  21.1.8 and GCC 16.2.0); `if`, `while` and `switch` with a declaration and the init-statements stopped. Parsing (both parsers): the
+  condition of `if`, `while`, `switch` and `for` a `Cond` (`Cond.expr`, or `Cond.decl` with the `VarDecl` and an id-expression naming the
+  decision variable, whose lookup set is its event; C++ `Stmt::cdecl` a Decl statement, `Stmt::init`), chosen by shape ([stmt.pre]/7:
+  `condDeclFollows` over S47's `declSpecShape` and the new `condDeclarators`, names only as type names or not, never by trying an
+  expression), so `if (S(x) = S{2})` declares `x`; `if` and `switch` take an init-statement (`initFollows`, `selInit`: an
+  expression-statement, `;` included, a simple-declaration or an alias-declaration, [stmt.pre]/1). `condDeclaration`: the
+  alignment-specifiers, a decl-specifier-seq of type-specifiers and `constexpr` (/8), no class or enumeration defined (/4), one
+  declarator specifying no function or array (/4), its `decl` event at its locus ([basic.scope.pdecl]/1), a brace-or-equal-initializer
+  (/1), each else ill-formed with the rule; `auto`, a structured binding, `[[ ]]` and an array type through a typedef-name stop. [D]
+  (MODEL 2.1) the statement's own block scope is entered only with an init-statement or a condition-declaration (`ownScope`), its
+  substatements then guarded ([basic.scope.block]/2, `subG`, `enterGuarded`), so every earlier log is unchanged. Semantic analysis
+  (`Env.condDecl`, `Env.condValue`; C++ `condOf`, `subG`, `switchStmt`): the decision variable a block variable (`local(event)`)
+  declared by `elabVars` (copy- or direct-list-initialization, `dtorCheck`, a reference's temporaries extended and owned by it, a
+  constexpr one usable in constant expressions in its scope), counted for [stmt.dcl]/2 (`Env.initSinceSwitch`: a jump into the
+  substatement ill-formed); its value contextually converted to bool ([stmt.pre]/6, the rule in the message where it is not, a class
+  needing a conversion function) or [stmt.switch]/2's; conflicts with `Env.guardMsg` ("of the init-statement or the condition"). [D]
+  (MODEL 9.1) `if` and `switch` with them are the block of the equivalence ([stmt.if]/3, [stmt.switch]/7), the variable destroyed when
+  the statement ends; `while` and `for` carry the declaration's statements (`TStmt.whileS ds c b`, `TStmt.forS i ds c e b`; C++
+  `TStmt::dFrom`, `dN`), run by `loopDecl` in a scope of each iteration, the variable destroyed after the substatement and the
+  expression ([stmt.for]/1: `for (; const int& r = S{i}.v; ++i)` destroys the `S` after `++i`, as Clang and GCC), when the condition
+  yields false, on `break`, `continue`, `return` and an exception; the seek path of a switch meeting a label inside such a loop or past
+  a declaration whose initialization is not vacuous is an internal error (`execSeq`'s `passed`). Every walker of statements sees the
+  loops' lists (`TStmt.calls`, `exprs`, `odrUses`, `numberExt`, the sequencing step; C++ `stmtRefCasts`, `stmtTypeidUses`, `stmtOdrUses`,
+  `seqStmt`, `stmtCalls`). The constant mode is the machine's (`static_assert(f(3) == 6)` for `while (int k = n--)`). [I] (MODEL 14,
+  docs/UNCLEAR.md) a condition-declaration's leading attribute-specifier-seq appertains to the decision variable ([dcl.pre]/4 says so of
+  simple-declarations only), so [dcl.align]/1 to /5 and the storage alignment apply (`alignas-condition.cpp`, S77's stop lifted). And
+  (S77's other stop lifted) the alignment-specifiers of a member class's declaration `class-key attribute-specifier-seq identifier ;`
+  (`ClassDef.fwds`, C++ `ClassFwdD`; checked at their place by S77's `Env.alignFwd`, `Env.classFwds`: [dcl.align]/6 against the definition
+  in its class or outside it; `alignas-member-class-declaration.cpp`, was `later-`). Bug of earlier steps found and fixed there (both tools):
+  [class.mem.general]/8 was not checked for member class declarations, so `struct T { struct U { }; struct U; };` and two declarations
+  before the definition were accepted (`memberClassTwice`; catalogue `member-class-redeclaration`: GCC accepts, Clang warns). No
+  event, read or schema field. Behaviour: the snapshot of both tools on every earlier program and probe is unchanged but the five
+  `later-` programs lifted (`later-if-decl.cpp`, `-while-decl`, `-if-init`, `-switch-init`, `-alignas-condition`, now
+  `cond-decl-if-int.cpp`, `cond-decl-while-int.cpp`, `if-init-decl.cpp`, `switch-init-decl.cpp`, `alignas-condition.cpp`) and the message of
+  `ill-enum-udecl-condition.cpp` (now [stmt.pre]/1's, before "expected an expression"), and `later-alignas-member-class-declaration.cpp`
+  (now `alignas-member-class-declaration.cpp`). Tests: 19 run (the 6 lifted included), 26 ill-, 3 later-
+  (`later-cond-decl-auto.cpp`, `-structured-binding`, `-attribute`); Clang and GCC agree at -O0 and -O2 with no sanitizer report.
+  `Formal/CondDecl.lean` (`declSpecShape_other`, `condDeclFollows_other`, `condDeclFollows_ident`, `condition_old` against S78's
+  `condition` copied, `initFollows_close`, `condValue_expr`, `condDecl_spec`, `nonVacuous_cond`, `elabStmt_if_old`, `elabStmt_while_old`,
+  `elabStmt_if_init`, `exec_whileS_nil`, `exec_forS_nil`, `loopDecl_succ`); `constInit_mono` and every other proof hold unchanged.
+  Catalogue: `constexpr-while-condition-variable-destruction` (Clang's constant evaluator omits the last destruction),
+  `member-class-redeclaration` (Clang and GCC), probes 4 of `alignas-less-strict`, 5 of `alignas-type-appertainment` and 7, 8 of
+  `alignas-redeclaration` (GCC). docs/UNCLEAR.md: new, [dcl.pre]/4 with [stmt.pre]/1 (the
+  appertainment), [stmt.pre]/4 (an array type through a typedef-name); rechecked, CWG3024 and the two not-decided entries (revision 121c).
 - Next: what of S70's stops S76 leaves: the reads of created
   objects whose values would come from bytes with values (`later-operator-new-non-allocating-other-type.cpp`, `-zero-bytes`,
   `-array-new-value-init`, `-after-pseudo-destructor-read`), which wait for object representations; an object the maximal array would
@@ -2378,16 +2426,18 @@ DESIGN.md, build order).
   (`later-operator-new-non-allocating-past-end-beyond-object.cpp`); then S69's (a region beyond the complete object,
   `later-storage-reuse-beyond-object.cpp`, the draft naming no rule; the partly reused subobject, also base class subobjects,
   bit-fields and empty base class subobjects outside a reuse, `later-storage-reuse-base-not-reused.cpp`, `-bit-field-not-reused`,
-  `later-placement-new-base-subobject-empty-old.cpp`, only if the draft or CWG settles it); the alignment-specifiers S77 leaves as
-  stops (a reference, CWG3024, `later-alignas-reference.cpp`; a condition-declaration, with conditions that declare variables,
-  `later-alignas-condition.cpp`; a member class's non-defining declaration, `later-alignas-member-class-declaration.cpp`; packs, with
-  templates); then object
+  `later-placement-new-base-subobject-empty-old.cpp`, only if the draft or CWG settles it); the alignment-specifiers S77 and S79 leave as
+  stops (a reference, CWG3024, `later-alignas-reference.cpp`; packs, with templates); then object
   representations through `unsigned char` (byte-level cells, DESIGN.md step 4), which S70's stops wait for:
   `later-type-access-int-as-unsigned-char.cpp`, `-int-as-char`, `-bool-as-unsigned-char`, `later-operator-new-non-allocating-other-type.cpp`,
   `-zero-bytes`, `later-implicit-object-representation.cpp`, `later-storage-reuse-unsigned-char-representation.cpp`, pointer arithmetic
   through `unsigned char*` (docs/UNCLEAR.md's [expr.add]/6 entry); then the predefined macros of [cpp.predefined] (`__cplusplus`,
   `__STDCPP_DEFAULT_NEW_ALIGNMENT__` and the others: neither preprocessor predefines any yet), and attributes other than
-  alignment-specifiers (`[[ ... ]]`, `later-alignas-attribute.cpp`); then `std::launder` (`later-placement-new-launder.cpp`), with
+  alignment-specifiers (`[[ ... ]]`, `later-alignas-attribute.cpp`, in conditions `later-cond-decl-attribute.cpp`); then the placeholders
+  and structured bindings of conditions, with `auto` and conversion functions (`later-cond-decl-auto.cpp`,
+  `later-cond-decl-structured-binding.cpp`; a decision variable of class type needs a conversion function to bool, so the draft's `A`
+  example of [stmt.while]/2 waits for them), and a condition-declaration of an array type through a typedef-name if the draft settles
+  it (docs/UNCLEAR.md's [stmt.pre]/4 entry); then `std::launder` (`later-placement-new-launder.cpp`), with
   `std::memcpy`, `std::bit_cast` and `std::byte` (with `<cstddef>`'s operators, function templates) if the subset reaches them; then
   [expr.add]/6 for subtraction (`ptrDiff` carries no type yet); then the library's unit of `<new>` for `std::bad_array_new_length` without the header
   (`later-new-array-bad-length-without-header.cpp`), with the library units preprocessed with the program's include guards of the
