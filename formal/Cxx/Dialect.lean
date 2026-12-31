@@ -1124,6 +1124,11 @@ def catalogue : List Entry := [
     behavior := "Clang 21 and GCC 16 accept the static_assert-declaration."
     switch := none
     clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "constexpr-dynamic-cast-same-class-outside-lifetime", kind := .extension, rules := ["[expr.const.core]/2", "[expr.dynamic.cast]/7", "[basic.life]/7", "[basic.life]/8"]
+    standard := "A dynamic_cast whose result is the operand or its implicit conversion ([expr.dynamic.cast]/3, /4: to the operand's own class or a base class) still has undefined behavior where the operand points to or refers to an object outside its lifetime ([expr.dynamic.cast]/7, [basic.life]/7, /8: \"used as the operand of a dynamic_cast\"; MODEL.md 9.1's S75 [I], docs/UNCLEAR.md), so it is not part of a core constant expression: after an explicit destructor call within the evaluation (probe 1), after a delete-expression (probe 2), to a reference to a base class after an explicit destructor call (probe 3) (S75)."
+    behavior := "Clang 21 and GCC 16 accept the static_assert-declarations (they evaluate such a cast as its operand)."
+    switch := none
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
   { id := "constexpr-delete-base-non-virtual", kind := .extension, rules := ["[expr.const.core]/2", "[expr.delete]/3"]
     standard := "A single-object delete expression whose operand points to a base class subobject of the object a new-expression created, whose class has no virtual destructor, has undefined behavior ([expr.delete]/3), so it is not part of a core constant expression (S63)."
     behavior := "GCC 16 accepts the static_assert-declaration; Clang 21 rejects it (its note: \"delete of object with dynamic type 'D' through pointer to base class type 'B' with non-virtual destructor\")."

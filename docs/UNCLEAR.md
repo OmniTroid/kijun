@@ -1128,3 +1128,69 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
   can be created there (`tests/run/ub-operator-new-non-allocating-decay-too-small.cpp`). **Clang** and **GCC** (21.1.8, 16.2.0,
   `-std=c++2c -pedantic-errors`, -O0, -O2, `-fsanitize=address,undefined` through `asan-run`): probe 3 accepted, exit 0, no sanitizer
   report; they agree with each other, and no binary can tell the readings apart.
+
+### [expr.dynamic.cast]/3, /4, /7, [basic.life]/7, /8: does a dynamic_cast whose result is its operand have undefined behavior for an operand that does not point to an object of its type within its lifetime?
+
+- **Wording**: [expr.dynamic.cast]/3: "If the type of v is the same as T (ignoring cv-qualifications), the result is v
+  (converted if necessary)"; /4: to a base class "the result is a pointer to the unique B subobject of the D object pointed to
+  by v"; /5: "Otherwise, v shall be a pointer to or a glvalue of a polymorphic type"; /6 the null pointer value; /7: "If v has
+  type 'pointer to cv U' and v does not point to an object whose type is similar to U and that is within its lifetime or within
+  its period of construction or destruction, the behavior is undefined" (and its glvalue sentence). [basic.life]/7, /8 make the
+  use of a pointer or glvalue to an object outside its lifetime "as the operand of a dynamic_cast" undefined, with no
+  exception for /3 and /4. Readings: (a) /7 applies to every dynamic_cast (it does not say "Otherwise"; the annex's
+  [ub:expr.dynamic.cast.pointer.lifetime] example is `dynamic_cast<B*>(bs+1)`, a cast to the operand's own class, called
+  undefined); (b) /6 to /10 continue /5's "Otherwise", so /3 and /4 are undefined only by [basic.life]/7, /8 (an object outside
+  its lifetime between its storage's allocation and its reuse or release), and a pointer to an object of another type, past the
+  end, or into released storage gives its value (an invalid pointer value's use implementation-defined, [basic.compound]/6).
+  The annex's description says "an object (of polymorphic type)", which neither reading needs.
+- **kijun**: (a) (MODEL.md 9.1's S75 [I]; `dynOperand`, `dynLife` in `formal/Cxx/Eval/Machine.lean`, the comment naming
+  [expr.dynamic.cast]/7, mirrored by `Machine::dynOperand` in `src/lang/machine.cpp`): probes 1, 3 and 4 are undefined, probe 2
+  is ill-formed (the constant evaluation meets the undefined operation, [expr.const.core]/2).
+- **Clang** (clang version 21.1.8, `-std=c++2c -pedantic-errors`): probes 1, 3, 4 accepted, exit 0 (a run cannot show
+  undefined behavior); probe 2 accepted, exit 0: the constant evaluator does not check the operand of such a cast.
+- **GCC** (g++ (GCC) 16.2.0, same flags): the same, probe 2 accepted.
+- Clang and GCC agree with each other; their constant evaluators follow neither (a) nor (b)'s [basic.life]/7 (probe 2 is
+  undefined under both readings: the object's lifetime ended and its storage was not reused when the cast ran).
+- **Status**: /7 is CWG2861's resolution (CD7, accepted June 2024, "dynamic_cast on bad pointer value"), added "after paragraph
+  6"; its rationale is that "base-to-derived casts and cross-casts need to inspect the vtable", its wording general, so the reach
+  of /7 over /3 and /4 is a candidate Core issue (the CWG list, revision 121c, checked 2026-12-31: no issue on it); catalogue
+  `constexpr-dynamic-cast-same-class-outside-lifetime` (Clang and GCC, 3 probes). Probes:
+  `tests/unclear/expr-dynamic-cast-7-result-is-operand.{1,2,3,4}.cpp`; `tests/run/ub-dynamic-cast-same-class-*.cpp`,
+  `ub-dynamic-cast-base-after-destructor.cpp`, `-deallocated`, `-before-construction` test kijun's reading.
+
+### [basic.life]/8, [expr.typeid]/5: is typeid of a glvalue of a class type that is not polymorphic, referring to an object outside its lifetime, undefined?
+
+- **Wording**: [basic.life]/8: before an object's lifetime has begun or after it ended, "using the properties of the glvalue that
+  do not depend on its value is well-defined. The program has undefined behavior if: ... the glvalue is used as the operand of a
+  dynamic_cast or as the operand of typeid"; [expr.typeid]/5: "When typeid is applied to an expression other than a glvalue of a
+  polymorphic class type, the result refers to a std::type_info object representing the static type of the expression ... The
+  expression is an unevaluated operand." Readings: (a) an unevaluated operand is not "used" in /8's sense (its value is never
+  computed, and the result depends only on the static type, a property "that does not depend on its value"), so the typeid is
+  defined; (b) /8's bullet names typeid without restriction, so it is undefined.
+- **kijun**: (a) (MODEL.md 9.1's S75 [I]; `TExpr.typeInfo` evaluates nothing, unchanged since S34; `typeidClass`'s check is for
+  the polymorphic case): probes 1 to 3 exit 0.
+- **Clang** (clang version 21.1.8, `-std=c++2c -pedantic-errors`): probe 1 (run) accepted, exit 0; probes 2 and 3 (static_assert
+  on a typeid of an object whose lifetime ended within the evaluation, by an explicit destructor call and by a delete-expression)
+  accepted, exit 0: (a).
+- **GCC** (g++ (GCC) 16.2.0, same flags): the same, (a).
+- Clang and GCC agree with each other and with kijun's reading.
+- **Status**: candidate Core issue (/8's bullet could say "a potentially-evaluated typeid"; no issue on it in the CWG list,
+  revision 121c, checked 2026-12-31).
+  Probes: `tests/unclear/basic-life-8-typeid-unevaluated.{1,2,3}.cpp`.
+
+### [expr.const.core]/2: does the bullet on a dynamic_cast "on a glvalue that refers to an object whose dynamic type is constexpr-unknown" apply to a cast whose result is its operand?
+
+- **Wording**: [expr.const.core]/2 excludes "a dynamic_cast or typeid expression on a glvalue that refers to an object whose
+  dynamic type is constexpr-unknown"; [expr.dynamic.cast]/3, /4 give the operand (or its base class subobject) as the result,
+  whatever the dynamic type. Readings: (a) by the letter, `dynamic_cast<S&>(s)` for a reference parameter `s` (its dynamic type
+  constexpr-unknown, [expr.const.core]/9) is not a core constant expression; (b) the bullet is about the casts whose result
+  depends on the dynamic type (/6 to /10's run-time check, typeid of a polymorphic glvalue), and /3, /4 are constant.
+- **kijun**: (b) (MODEL.md 9.2's S75 [I]; `TExpr.dynCheck` is its operand to `constPtr`, `constPath`, `whyNot`:
+  `Formal/CastLife.lean`'s `constPtr_dynCheck`, `whyNot_dynCheck`; S50's `dynUnknown` only for `TExpr.dynCast`,
+  `TExpr.dynCastRef`, `TExpr.typeidDyn`): probes 1 and 2 exit 0.
+- **Clang** (clang version 21.1.8, `-std=c++2c -pedantic-errors`): probes 1 and 2 accepted, exit 0: (b).
+- **GCC** (g++ (GCC) 16.2.0, same flags): the same, (b).
+- Clang and GCC agree with each other and with kijun's reading, against the letter.
+- **Status**: candidate Core issue; CWG2633 (open, "typeid of constexpr-unknown dynamic type") is about the bullet's typeid of a
+  polymorphic glvalue (S50's entry), none about /3, /4 (revision 121c, checked 2026-12-31). Probes:
+  `tests/unclear/expr-const-core-2-dynamic-cast-unknown-same-class.{1,2}.cpp`.

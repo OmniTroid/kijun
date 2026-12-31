@@ -4291,6 +4291,94 @@ def nonAllocCall (n : Nat) (p0 : Ptr) (arr : Bool) : M Ptr := do
   | none => pure p
   | some b => nonAllocAt n p b arr
 
+/-- S75: what `dynOperand` finds of the object at the canonical path `path` of the allocation `a`, for a pointer or glvalue of
+class `cls`: `ok`, within its lifetime and no construction state recorded in the allocation; `underway`, within its lifetime or
+its period of construction or destruction by its own state, the innermost object under construction or destruction of its
+lattice to be checked; `outside`, its storage ended, its lifetime not begun (a construction that has not begun, a union member
+that is not active) or ended (`Alloc.ended`, `Alloc.vacant`, the construction states); `otherType`, no object of the class
+there; `partly`, a subobject of an object whose storage was partly reused (S69's undecided case). -/
+inductive DynLife where
+  | ok | underway | outside | otherType | partly
+  deriving DecidableEq
+
+def dynLife (L : Layouts) (a : Alloc) (path : List Nat) (cls : Lookup.ClassId) : DynLife :=
+  if !a.live then .outside
+  else if a.noObj then .otherType
+  else if unqual (L.typeAt a.ty path) != .classT cls then .otherType
+  else match endedCase a path with
+    | some true => .partly
+    | some false => .outside
+    | none =>
+      if a.vacant.any (·.isPrefixOf path) then .outside
+      -- [class.union.general]/2: a member of a union that is not its active member is not within its lifetime
+      else if (unionSteps L a.ty [] path).any (fun (pre, k) => match a.cells[L.cellIndex a.ty pre]? with
+          | some (some (.int v)) => v != Int.ofNat k
+          | _ => true) then .outside
+      else match stateOf L a path with
+        | some .unconstructed | some .destructed => .outside
+        | _ => if a.states.isEmpty then .ok else .underway
+
+/-- S75: the check of the operand of a `dynamic_cast` whose result is the operand or its implicit conversion
+([expr.dynamic.cast]/3, /4; `TExpr.dynCheck`), the pointer `p0` to class `cls` (`glv`: the address of the glvalue operand of a
+cast to a reference type; it selects the messages only). The null pointer value: no object is designated, the result is the null
+pointer value (/4, /6). Otherwise the pointer points to an object whose type is `cls` within its lifetime or its period of
+construction or destruction: [expr.dynamic.cast]/7 ([I] MODEL.md 9.1's S75 entry: /7 applies to every dynamic_cast, not only to
+those /5's "Otherwise" introduces), [basic.life]/7's "used as the operand of a dynamic_cast" and /8's "used as the operand of a
+dynamic_cast"; undefined, with its rule, where the storage has ended (deallocation, the end of its duration), the object is of
+another type, its lifetime has not begun (its construction not begun, a union member that is not active, a subobject implicit
+object creation did not begin) or has ended (a destructor or pseudo-destructor call, a reuse of its storage, an exception that
+left the storage without an object: `endedCase`, `Alloc.vacant`, the construction states). Under construction or destruction,
+[class.cdtor]/6 and [class.base.init]/18 for the innermost object of its lattice, as `dynCastPtr` checks them (the static type of
+the operand is `cls`, so the constructor's or destructor's class is `cls` or derived from it). At the start of storage an
+allocation function call returned, the object implicit object creation chose there for `cls` (`startPtrAs`; MODEL.md 9.4's S75
+[I]: the operation's definedness depends on the created objects, [intro.object]/13), undefined for a class that is not an
+implicit-lifetime class where the storage holds no object. During the constant initializations at the program's start
+(`State.constPhase`) nothing is checked, as for the conversions ([expr.const.core]/9's specific instance). The result is `p0`, or
+the pointer implicit object creation's choice gives. -/
+def dynOperand (cls : Lookup.ClassId) (p0 : Ptr) (glv : Bool) : M Ptr := do
+  if p0 == .null then return .null
+  if (← get).constPhase then return p0
+  let outside : M Ptr :=
+    if glv then ub "[expr.dynamic.cast]/7, [basic.life]/8" "the operand of a dynamic_cast refers to an object outside its lifetime that is not under construction or destruction"
+    else ub "[expr.dynamic.cast]/7, [basic.life]/7" "the operand of a dynamic_cast points to an object outside its lifetime that is not under construction or destruction"
+  let otherType : M Ptr :=
+    if glv then ub "[expr.dynamic.cast]/7" "the operand of a dynamic_cast does not refer to an object of its type"
+    else ub "[expr.dynamic.cast]/7" "the operand of a dynamic_cast does not point to an object of its type"
+  let L := (← get).layouts
+  -- the start of storage an allocation function call returned holding no object: implicit object creation creates no object of a
+  -- class that is not an implicit-lifetime class ([class.prop]/8, [intro.object]/13)
+  match ← canonStart p0 with
+  | .whole a [] false =>
+    let al ← getAlloc a
+    if al.call.isSome && al.live && al.noObj && al.viewOf.isNone &&
+        !(((L.cls? cls).map fun c => c.implicitLifetime && !c.dynamic).getD false) then
+      ub "[expr.dynamic.cast]/7, [intro.object]/13" "the operand of a dynamic_cast designates the start of storage an allocation function returned holding no object a new-expression created, and its class is not an implicit-lifetime class ([class.prop]/8): implicit object creation creates no object of the class there, so none is within its lifetime"
+  | _ => pure ()
+  let p ← startPtrAs p0 (.classT cls) none
+  match allocOf p, objectPath p with
+  | some ai, some path => do
+    let a ← getAlloc ai
+    match dynLife L a path cls with
+    | .ok => pure p
+    | .outside => outside
+    | .otherType => otherType
+    | .partly => partlyStop
+    | .underway =>
+    let l : Loc := { alloc := ai, path := path }
+    let root := latticeRoot L a.ty path
+    match ← innermost L a (← withBases { l with path := root }) with
+    | some (x, xc, st) =>
+      if st == .started then
+        ub "[class.base.init]/18" "a dynamic_cast performed before the mem-initializers for base classes have completed"
+      else if !derivesFrom L 1000 xc cls then
+        if glv then ub "[class.cdtor]/6" "the operand of a dynamic_cast refers to the object under construction or destruction and its static type is not the constructor's or destructor's own class or one of its bases"
+        else ub "[class.cdtor]/6" "the operand of a dynamic_cast refers to the object under construction or destruction and its static type is not a pointer to the constructor's or destructor's own class or one of its bases"
+      else if !(← isBaseOrSelf x xc l) then
+        ub "[class.cdtor]/6" "the operand of a dynamic_cast refers to a base class subobject of the complete object of the object under construction or destruction, not to it or a base class subobject of it"
+      else pure p
+    | none => pure p
+  | _, _ => otherType
+
 mutual
 
 /-- Runs a full-expression: the temporaries it creates are destroyed as its last step, in the
@@ -5420,10 +5508,10 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
     | .dynCast cls tgt e => do
       let p ← asPtr (← evalR fuel c e)
       pure (.ptr (← dynCastPtr c.prog cls tgt p))
-    -- S75: the operand of a dynamic_cast whose result is the operand (`TExpr.dynCheck`): evaluated as the operand
-    | .dynCheck _ _ e => do
+    -- S75: the operand of a dynamic_cast whose result is the operand, checked (`dynOperand`)
+    | .dynCheck cls glv e => do
       let p ← asPtr (← evalR fuel c e)
-      pure (.ptr p)
+      pure (.ptr (← dynOperand cls p glv))
     -- [expr.typeid]/4: the type_info object of the dynamic type; /3: the null pointer value as the operand
     -- of `*` throws the exception semantic analysis decided (`Program.badTypeid`)
     | .typeidDyn cls star e => do

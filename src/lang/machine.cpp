@@ -3662,6 +3662,81 @@ struct Machine {
     out = addrOf(res);
     return true;
   }
+  // S75 (dynOperand in Machine.lean): the check of the operand of a dynamic_cast whose result is the operand or its implicit
+  // conversion ([expr.dynamic.cast]/3, /4; TK::DynCheck), the pointer `p` to class `cls` (`glv`: the address of a glvalue
+  // operand): the null pointer value, or a pointer to an object of class `cls` within its lifetime or its period of
+  // construction or destruction ([expr.dynamic.cast]/7, [basic.life]/7, /8's dynamic_cast bullets; [class.cdtor]/6,
+  // [class.base.init]/18 for the innermost object under construction or destruction); at the start of storage an
+  // allocation function call returned, implicit object creation's choice for `cls` (startPtrAs). Nothing is checked during
+  // the constant initializations at the program's start.
+  bool dynOperand(lookup::ClassId cls, Ptr& p, bool glv) {
+    if (p.kind == PK::Null || constPhase) return true;
+    auto outside = [&] {
+      return glv ? ub("[expr.dynamic.cast]/7, [basic.life]/8",
+                      "the operand of a dynamic_cast refers to an object outside its lifetime that is not under construction or destruction")
+                 : ub("[expr.dynamic.cast]/7, [basic.life]/7",
+                      "the operand of a dynamic_cast points to an object outside its lifetime that is not under construction or destruction");
+    };
+    auto notType = [&] {
+      return glv ? ub("[expr.dynamic.cast]/7", "the operand of a dynamic_cast does not refer to an object of its type")
+                 : ub("[expr.dynamic.cast]/7", "the operand of a dynamic_cast does not point to an object of its type");
+    };
+    {
+      Ptr c = canonStart(p);
+      if (c.kind == PK::Whole && !c.past && c.pathN == 0 && c.alloc < allocs.n) {
+        const Alloc& al = allocs[c.alloc];
+        const ClassLayout* cl = L.cls(cls);
+        if (al.call && al.live && al.noObj && !al.view && !(cl && cl->implicitLifetime && !cl->dynamic))
+          return ub("[expr.dynamic.cast]/7, [intro.object]/13", "the operand of a dynamic_cast designates the start of storage an allocation function returned holding no object a new-expression created, and its class is not an implicit-lifetime class ([class.prop]/8): implicit object creation creates no object of the class there, so none is within its lifetime");
+      }
+    }
+    if (!startPtrAs(p, types.classT(cls), NONE)) return false;
+    Loc l;
+    if (!objectPath(p, l)) return notType();
+    if (l.alloc >= allocs.n) return internal("bad allocation");
+    if (!allocs[l.alloc].live) return outside();
+    if (allocs[l.alloc].noObj) return notType();
+    TypeId at = unqual(typeAt(allocs[l.alloc].ty, l.path, l.pathN));
+    if (types[at].kind != TyKind::Class || types[at].cls != cls) return notType();
+    if (int ec = endedCase(l)) return ec == 2 ? partlyStop() : outside();
+    if (vacantAt(l, false)) return outside();
+    // [class.union.general]/2: a member of a union that is not its active member is not within its lifetime
+    {
+      const Alloc& a = allocs[l.alloc];
+      for (u32 i = 0; i < l.pathN; i++) {
+        if (!unionAt(l, i)) continue;
+        const Cell& c = cells[a.cellFrom + cellIndex(a.ty, l.path, i)];
+        if (!c.init || c.v.i != l.path[i]) return outside();
+      }
+    }
+    CState s;
+    if (stateOf(l, s) && (s == CState::Unconstructed || s == CState::Destructed)) return outside();
+    Vec<Loc> locs;
+    Vec<lookup::ClassId> cs;
+    if (!latticeOf(l, locs, cs)) {
+      free(locs.p);
+      free(cs.p);
+      return internal("a dynamic_cast of a pointer to an object of a class type in no lattice");
+    }
+    bool good = true;
+    u32 w;
+    CState st;
+    if (innermost(locs, cs, w, st)) {
+      if (st == CState::Started)
+        good = ub("[class.base.init]/18", "a dynamic_cast performed before the mem-initializers for base classes have completed");
+      else if (!derivesFrom(cs[w], cls))
+        good = glv ? ub("[class.cdtor]/6",
+                        "the operand of a dynamic_cast refers to the object under construction or destruction and its static type is not the constructor's or destructor's own class or one of its bases")
+                   : ub("[class.cdtor]/6",
+                        "the operand of a dynamic_cast refers to the object under construction or destruction and its static type is not a pointer to the constructor's or destructor's own class or one of its bases");
+      else if (!isBaseOrSelf(locs[w], cs[w], l))
+        good = ub("[class.cdtor]/6",
+                  "the operand of a dynamic_cast refers to a base class subobject of the complete object of the object under construction or destruction, not to it or a base class subobject of it");
+    }
+    free(locs.p);
+    free(cs.p);
+    return good;
+  }
   // The subobject at `q` (of length `m`) of the object at `base`.
   bool extend(const Loc& base, const u32* q, u32 m, Loc& out) {
     out = base;
@@ -5604,10 +5679,10 @@ struct Machine {
         out = ptrVal(r);
         return true;
       }
-      // S75: the operand of a dynamic_cast whose result is the operand (TK::DynCheck): evaluated as the operand
+      // S75: the operand of a dynamic_cast whose result is the operand, checked (dynOperand)
       case TK::DynCheck: {
         Ptr p;
-        if (!evalPtr(x.a, old, rhs, p)) return false;
+        if (!evalPtr(x.a, old, rhs, p) || !dynOperand(x.cls, p, x.flag)) return false;
         out = ptrVal(p);
         return true;
       }
