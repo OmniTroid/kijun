@@ -1,4 +1,5 @@
 import Cxx.Sema.FloatArith
+import Cxx.Sema.Repr
 import Cxx.Sema.Lookup
 import Cxx.Sema.Entities
 import Cxx.Sema.Overload

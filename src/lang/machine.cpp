@@ -4,6 +4,7 @@
 #include "memptr.h"
 #include "dyncast.h"
 #include "except.h"
+#include "repr.h"
 
 namespace lang {
 namespace {

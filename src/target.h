@@ -58,6 +58,9 @@ struct Target {
   bool wcharSigned = true;
   // Policy: long double has the format of double (as on arm64 Darwin).
   FloatFormat longDouble = kBinary64;
+  // S80, policy (DESIGN.md components 1 and 9; [intro.memory]/1 fixes no byte order): the bytes of an object representation
+  // are little-endian, byte 0 the least significant (x86-64 Linux and arm64 Darwin; Target.lean's littleEndian, repr.h).
+  bool littleEndian = true;
 
   u32 bits(IntType t) const {
     switch (t) {

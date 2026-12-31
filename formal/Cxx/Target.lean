@@ -51,6 +51,9 @@ structure Target where
   wcharSigned : Bool := true
   /-- Policy: `long double` has the format of `double` (as on arm64 Darwin). -/
   longDouble : FloatFormat := .binary64
+  /-- S80, policy (DESIGN.md components 1 and 9; [intro.memory]/1 fixes no byte order): the bytes of an object representation
+  are little-endian, byte 0 the least significant (x86-64 Linux and arm64 Darwin, `Repr.natBytes`). -/
+  littleEndian : Bool := true
 
 def Target.lp64 : Target := {}
 
