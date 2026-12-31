@@ -4981,6 +4981,49 @@ struct Parser {
     lk.after(mark);
     return good;
   }
+  // S79: subG in Parser.lean ([basic.scope.block]/2): the substatement of a statement with its own block scope, whose
+  // declarations also conflict with that scope's; a substatement that is a block has only that scope (/1).
+  bool subG(u32& r) {
+    lookup::Mark mark = lk.mark();
+    lk.enterGuarded();
+    bool good;
+    if (isPunct("{")) {
+      u32 bl = line();
+      pos++;
+      u32 from, n;
+      if (++depth > kDepthLimit) return fail("statements too deeply nested");
+      good = block(from, n, false);
+      depth--;
+      if (good) {
+        r = mkStmt(SKind::Block, bl);
+        ast.stmts[r].listFrom = from;
+        ast.stmts[r].listN = n;
+      }
+    } else {
+      good = statement(r);
+    }
+    lk.after(mark);
+    return good;
+  }
+  // S79: selInit in Parser.lean: the init-statement of an `if` or `switch` statement ([stmt.pre]/1, [stmt.if]/3,
+  // [stmt.switch]/7), if a `;` closes one before the condition; NONE otherwise.
+  bool selInit(u32& init) {
+    init = NONE;
+    if (!initFollows(pos)) return true;
+    if (isPunct(";")) {
+      init = mkStmt(SKind::Expr, line());
+      pos++;
+      return true;
+    }
+    // [stmt.pre]/1: an expression-statement, a simple-declaration or an alias-declaration
+    if (isKw("using") && !isAliasDecl())
+      return fail("the init-statement of a selection statement is an expression-statement, a simple-declaration or an alias-declaration, not a using-declaration, a using-enum-declaration or a using-directive ([stmt.pre]/1)");
+    if (isKw("static_assert")) return fail(kForInitStaticAssert);
+    return simple(init);
+  }
+  // S79: ownScope in Parser.lean: whether the statement whose `(` precedes `pos` has its own block scope ([D] MODEL.md 2.1): an
+  // init-statement (`init`) or a condition-declaration.
+  bool ownScope(bool init) { return (init && initFollows(pos)) || isKw("alignas") || condDeclFollows(pos); }
 
   // An expression-statement or a simple-declaration. [stmt.ambig]: a statement that can
   // be a declaration is one, so the declaration is tried first.
@@ -5327,21 +5370,190 @@ struct Parser {
     depth--;
     return good;
   }
-  // The condition of an `if`, `while` or `switch` statement, after its `(` ([stmt.pre]/1): an
-  // expression. A condition that declares a variable, and an init-statement of an `if` or
-  // `switch` (`initOk`), are not in the reference yet. Mirrors condition in Parser.lean.
-  bool condition(u32& c, bool initOk) {
-    // S77: a condition-declaration's attribute-specifier-seq ([stmt.pre]/1), with the declaration not in the reference yet
-    if (isKw("alignas")) return fail("a condition that declares a variable is not in the reference yet");
-    u32 start = pos;
-    if (expression(c)) {
-      if (initOk && isPunct(";")) return fail("an init-statement of a selection statement is not in the reference yet");
-      return true;
+  // S79: condDeclarators in Parser.lean: the readings of a declarator with a declarator-id ([dcl.decl.general]/1), syntactically
+  // (names only as type names or not, [stmt.ambig]/3); the positions after each.
+  void condDeclarators(u32 fuel, u32 at, Vec<u32>& out) {
+    if (fuel == 0) return;
+    fuel--;
+    u32 r;
+    if (ptrOperatorRest(at, r)) {
+      condDeclarators(fuel, r, out);
+      return;
     }
-    if (!isNotYet(diag.msg) && startsType(start)) {
-      diag.ok = true;
-      pos = start;
-      return fail("a condition that declares a variable is not in the reference yet");
+    Readings rs;
+    // with the alignment-specifiers after the declarator-id ([dcl.meaning.general]/1)
+    if (declaratorIdRest(at, r)) suffixShapes(false, true, false, fuel, skipAligns(r), rs);
+    if (isPunct("(", at) && !startsType(at + 1)) {
+      Vec<u32> inner;
+      condDeclarators(fuel, at + 1, inner);
+      for (u32 i = 0; i < inner.n; i++)
+        if (isPunct(")", inner[i])) suffixShapes(false, true, false, fuel, inner[i] + 1, rs);
+      free(inner.p);
+    }
+    for (u32 i = 0; i < rs.v.n; i++) out.push(rs.v[i].at);
+  }
+  // S79: condSpecRest in Parser.lean: the position after the decl-specifier-seq of a condition at `at` that starts with one,
+  // after its alignment-specifiers.
+  bool condSpecRest(u32 at, u32& out) {
+    bool autoFirst;
+    return declSpecShape(skipAligns(at), out, autoFirst);
+  }
+  // S79: condDeclFollows in Parser.lean ([stmt.pre]/7): whether the condition at `at` is a condition-declaration by its
+  // syntactic shape, a decl-specifier-seq, a declarator with a declarator-id and a brace-or-equal-initializer's `=` or `{`.
+  bool condDeclFollows(u32 at) {
+    u32 r;
+    if (!condSpecRest(at, r)) return false;
+    // a structured-binding-declaration ([dcl.pre]/1): `[` after the decl-specifier-seq and a ref-qualifier, which stops
+    if (isPunct("[", r) || ((isPunct("&", r) || isPunct("&&", r)) && isPunct("[", r + 1))) return true;
+    Vec<u32> ds;
+    condDeclarators(kDepthLimit, r, ds);
+    bool any = false;
+    for (u32 i = 0; i < ds.n && !any; i++) any = isPunct("=", ds[i]) || isPunct("{", ds[i]);
+    free(ds.p);
+    return any;
+  }
+  // S79: initFollows in Parser.lean: whether an init-statement follows the `(` of an `if` or `switch` statement at `at`: a `;`
+  // outside brackets before the `)` that closes the condition ([stmt.pre]/1).
+  bool initFollows(u32 at) const {
+    u32 depth = 0;
+    for (u32 i = at; i < ts.n; i++) {
+      if (isPunct("(", i) || isPunct("[", i) || isPunct("{", i)) depth++;
+      else if (isPunct(")", i) || isPunct("]", i) || isPunct("}", i)) {
+        if (depth == 0) return false;
+        depth--;
+      } else if (isPunct(";", i) && depth == 0) return true;
+    }
+    return false;
+  }
+  // S79: definesType in Parser.lean ([stmt.pre]/4): whether a class-specifier or an enum-specifier begins at one of the `n`
+  // positions from `at`.
+  bool definesType(u32 at, u32 n) {
+    u32 saved = pos;
+    bool any = false;
+    for (u32 q = at; q < at + n && !any; q++) {
+      pos = q;
+      any = startsClassDef() || startsEnumDef();
+    }
+    pos = saved;
+    return any;
+  }
+  // S79: condDeclaration in Parser.lean: a condition-declaration ([stmt.pre]/1) at `pos`, in the scope it is declared in: its
+  // alignment-specifiers, a decl-specifier-seq of type-specifiers and `constexpr` ([stmt.pre]/8) that defines no class or
+  // enumeration (/4), one declarator that specifies no function or array (/4), declared at its locus ([basic.scope.pdecl]/1),
+  // and a brace-or-equal-initializer. `cdecl` a Decl statement at line `ln` of its decision variable, `c` an id-expression
+  // naming it, whose lookup set is its declaration's event.
+  bool condDeclaration(u32 ln, u32& c, u32& cdecl) {
+    u32 leadF, leadN;
+    if (!alignsAt(leadF, leadN)) return false;
+    u32 r;
+    bool autoFirst;
+    if (!declSpecShape(pos, r, autoFirst)) return fail("expected a condition");
+    // [stmt.pre]/1: a structured-binding-declaration ([dcl.pre]/1)
+    if (isPunct("[", r) || ((isPunct("&", r) || isPunct("&&", r)) && isPunct("[", r + 1)))
+      return fail("a structured binding declaration in a condition is not in the reference yet");
+    // [stmt.pre]/8
+    static const char* const notSpecs[] = {"static", "extern", "inline", "register", "thread_local", "consteval", "constinit",
+                                           "mutable", "virtual", "friend", "explicit", "typedef"};
+    for (u32 q = pos; q < r; q++)
+      for (const char* k : notSpecs)
+        if (isKw(k, q)) {
+          char m[300];
+          snprintf(m, sizeof m, "'%s' in the decl-specifier-seq of a condition, whose decl-specifiers are type-specifiers or 'constexpr' ([stmt.pre]/8)", k);
+          return fail(m);
+        }
+    // [stmt.pre]/4
+    if (definesType(pos, r - pos)) return fail("the decl-specifier-seq of a condition defines a class or enumeration ([stmt.pre]/4)");
+    specsFirst();
+    bool cx, inl;
+    if (!takeSpecsDecl(false, cx, inl)) return false;
+    bool dc0;
+    TypeId b;
+    if (!declSpecs(dc0, b)) return false;
+    u32 declStart = pos;
+    Str name;
+    bool dc, unknown;
+    TypeId t;
+    u32 alF, alN;
+    if (!declaratorA(dc0, b, name, dc, t, unknown, alF, alN)) return false;
+    if (isPunct("(")) {
+      return fail(couldBeParams(pos + 1) ? "the declarator of a condition specifies a function ([stmt.pre]/4)"
+                                         : "the initializer of a condition-declaration is a brace-or-equal-initializer, not a parenthesized expression-list ([stmt.pre]/1)");
+    }
+    bool bracket = false;
+    for (u32 q = declStart; q < pos; q++) bracket = bracket || isPunct("[", q);
+    if (unknown || bracket) return fail("the declarator of a condition specifies an array ([stmt.pre]/4)");
+    if (types[t].kind == TyKind::Array) return fail("a condition-declaration of an array type through a typedef-name is not in the reference yet");
+    if (!notTypedef(name)) return false;
+    u32 prior = priorRef(name);
+    u32 id = declareId(name);   // [basic.scope.pdecl]/1: declared before its initializer
+    u32 point = lk.next();
+    u32 init = NONE;
+    bool direct = false;
+    if (isPunct("=")) {
+      pos++;
+      if (!initClause(init, 1000000)) return false;
+    } else if (isPunct("{")) {
+      direct = true;
+      if (!initClause(init, 1000000)) return false;
+    } else {
+      return fail("a condition-declaration has a brace-or-equal-initializer ([stmt.pre]/1)");
+    }
+    if (isPunct(",")) return fail("a condition-declaration has one declarator ([stmt.pre]/1)");
+    VarDecl vd{name, dc, t, init, false, direct, false};
+    vd.id = id;
+    vd.prior = prior;
+    vd.alignsFrom = alF;
+    vd.alignsN = alN;
+    u32 from = ast.decls.n;
+    ast.decls.push(vd);
+    withSpecs(from, 1, false, cx, false);
+    withAligns(from, 1, leadF, leadN);
+    cdecl = mkStmt(SKind::Decl, ln);
+    ast.stmts[cdecl].declsFrom = from;
+    ast.stmts[cdecl].declsN = 1;
+    c = mk(EKind::Ident, ln);
+    ast.exprs[c].op = name;
+    Ref rf;
+    rf.from = ast.ids.n;
+    ast.ids.push(id);
+    rf.n = 1;
+    rf.point = point;
+    rf.viaFrom = ast.ids.n;
+    rf.homesFrom = ast.homes.n;
+    ast.refs.push(rf);
+    ast.exprs[c].ref = ast.refs.n - 1;
+    return true;
+  }
+  // The condition of an `if`, `while`, `switch` or `for` statement ([stmt.pre]/1) at `pos`: a condition-declaration when its
+  // syntactic shape is one (condDeclFollows, [stmt.pre]/7; S79), `cdecl` its Decl statement, else an expression, `cdecl` NONE.
+  // Where the expression is ill-formed, a condition whose shape begins a declaration gets the condition-declaration's message.
+  // Mirrors condition in Parser.lean.
+  bool condition(u32 ln, u32& c, u32& cdecl) {
+    cdecl = NONE;
+    if (isPunct("[") && isPunct("[", pos + 1)) return fail("an attribute is not in the reference yet");
+    if (isKw("alignas") || condDeclFollows(pos)) return condDeclaration(ln, c, cdecl);
+    u32 start = pos;
+    if (expression(c)) return true;
+    if (isNotYet(diag.msg)) return false;
+    u32 r;
+    if (!condSpecRest(start, r)) return false;
+    Vec<u32> ds;
+    condDeclarators(kDepthLimit, r, ds);
+    bool none = ds.n == 0;
+    free(ds.p);
+    if (none) return false;
+    // the condition-declaration's message, if it has one; the expression's otherwise
+    Diag saved = diag;
+    u32 savedPos = pos;
+    diag.ok = true;
+    pos = start;
+    lookup::Mark mark = lk.mark();
+    u32 c2, d2;
+    bool parsed = condDeclaration(ln, c2, d2);
+    lk.after(mark);
+    if (parsed) {
+      diag = saved;
+      pos = savedPos;
     }
     return false;
   }
@@ -5415,25 +5627,40 @@ struct Parser {
       pos++;
       // [stmt.if]/2, /4: `if constexpr` and `if consteval`
       if (isKw("constexpr") || isKw("consteval") || isPunct("!")) return fail("this if statement is not in the reference yet");
-      u32 c, t, e = NONE;
-      if (!expect("(") || !condition(c, true) || !expect(")") || !sub(t)) return false;
+      u32 c, cd, init, t, e = NONE;
+      if (!expect("(")) return false;
+      // S79: the if statement's own block scope, entered with an init-statement or a condition-declaration ([D] MODEL.md 2.1),
+      // each substatement's scope guarded by it ([basic.scope.block]/1, /2)
+      bool own = ownScope(true);
+      lookup::Mark mark = lk.mark();
+      if (own) lk.enter(Region::Block);
+      if (!selInit(init) || !condition(ln, c, cd) || !expect(")") || !(own ? subG(t) : sub(t))) return false;
       if (isKw("else")) {
         pos++;
-        if (!sub(e)) return false;
+        if (!(own ? subG(e) : sub(e))) return false;
       }
+      if (own) lk.after(mark);
       r = mkStmt(SKind::If, ln);
       ast.stmts[r].e = c;
       ast.stmts[r].s1 = t;
       ast.stmts[r].s2 = e;
+      ast.stmts[r].init = init;
+      ast.stmts[r].cdecl = cd;
       return true;
     }
     if (isKw("while")) {
       pos++;
-      u32 c, b;
-      if (!expect("(") || !condition(c, false) || !expect(")") || !sub(b)) return false;
+      u32 c, cd, b;
+      if (!expect("(")) return false;
+      bool own = ownScope(false);
+      lookup::Mark mark = lk.mark();
+      if (own) lk.enter(Region::Block);
+      if (!condition(ln, c, cd) || !expect(")") || !(own ? subG(b) : sub(b))) return false;
+      if (own) lk.after(mark);
       r = mkStmt(SKind::While, ln);
       ast.stmts[r].e = c;
       ast.stmts[r].s1 = b;
+      ast.stmts[r].cdecl = cd;
       return true;
     }
     if (isKw("do")) {
@@ -5452,7 +5679,7 @@ struct Parser {
       pos++;
       if (!expect("(")) return false;
       if (rangeFor(pos)) return fail("a range-based for statement is not in the reference yet");
-      u32 init = NONE, c = NONE, it = NONE, b;
+      u32 init = NONE, c = NONE, cd = NONE, it = NONE, b;
       lookup::Mark mark = lk.mark();
       lk.enter(Region::Block);   // the for statement's own block scope ([basic.scope.block]/1)
       // init-statement: an expression-statement or a simple-declaration, which may define a class or an
@@ -5464,7 +5691,9 @@ struct Parser {
         return fail("the init-statement of a for statement is an expression-statement, a simple-declaration or an alias-declaration, not a using-declaration, a using-enum-declaration or a using-directive ([stmt.pre]/1)");
       else if (isKw("static_assert")) return fail(kForInitStaticAssert);
       else if (!simple(init)) return false;
-      if (!isPunct(";") && !expression(c)) return false;
+      // S79: a condition-declaration in the for statement's block scope, the init-statement's ([stmt.for]/1; before S79 the
+      // condition was parsed as an expression only, so `int k = 3 - i` there was called ill-formed, "expected '('")
+      if (!isPunct(";") && !condition(ln, c, cd)) return false;
       if (!expect(";")) return false;
       if (!isPunct(")") && !expression(it)) return false;
       if (!expect(")")) return false;
@@ -5491,6 +5720,7 @@ struct Parser {
       ast.stmts[r].e = c;
       ast.stmts[r].e2 = it;
       ast.stmts[r].s3 = b;
+      ast.stmts[r].cdecl = cd;
       return true;
     }
     if (isKw("return")) {
@@ -5505,11 +5735,18 @@ struct Parser {
     }
     if (isKw("switch")) {
       pos++;
-      u32 c, b;
-      if (!expect("(") || !condition(c, true) || !expect(")") || !sub(b)) return false;
+      u32 c, cd, init, b;
+      if (!expect("(")) return false;
+      bool own = ownScope(true);
+      lookup::Mark mark = lk.mark();
+      if (own) lk.enter(Region::Block);
+      if (!selInit(init) || !condition(ln, c, cd) || !expect(")") || !(own ? subG(b) : sub(b))) return false;
+      if (own) lk.after(mark);
       r = mkStmt(SKind::Switch, ln);
       ast.stmts[r].e = c;
       ast.stmts[r].s1 = b;
+      ast.stmts[r].init = init;
+      ast.stmts[r].cdecl = cd;
       return true;
     }
     if (isKw("case")) {

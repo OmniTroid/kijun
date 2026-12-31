@@ -1134,8 +1134,13 @@ def catalogue : List Entry := [
     behavior := "Clang 21 and GCC 16 accept the static_assert-declarations (they evaluate such a cast as its operand)."
     switch := none
     clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "constexpr-while-condition-variable-destruction", kind := .missing, rules := ["[stmt.while]/2", "[stmt.dcl]/2", "[class.temporary]/6", "[expr.const.core]/2"]
+    standard := "The variable a while statement's condition declares is destroyed and created with each iteration of the loop, also for the condition that yields false ([stmt.while]/2 and its note: the constructor and destructor \"are each called twice, once for the condition that succeeds and once for the condition that fails\"); in `constexpr int f(int n) { int c = 0; while (const int& k = D{n--, &c}.v) {} return c; }`, with a constexpr destructor of `D` incrementing `*c`, the temporary the reference extends is destroyed with it each iteration, so `static_assert(f(3) == 4);` holds (probe 1; S79)."
+    behavior := "Clang 21 rejects the static_assert-declaration (its constant evaluator gives 3: it omits the destruction after the condition that yields false; its binary and a for statement's condition give 4, also with a class variable converted by a conversion function); GCC 16 accepts it."
+    switch := none
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown },
   { id := "alignas-type-appertainment", kind := .extension, rules := ["[dcl.spec.general]/1", "[dcl.ptr]/1", "[dcl.array]/3", "[dcl.align]/1"]
-    standard := "An attribute-specifier-seq after a decl-specifier-seq appertains to the type it determines ([dcl.spec.general]/1), one after a ptr-operator to the pointer type ([dcl.ptr]/1), one after an array declarator's `]` to the array type ([dcl.array]/3), and an alignment-specifier may be applied only to a variable, a class data member that is not a bit-field, or a class ([dcl.align]/1): `int alignas(8) x;` (probe 1), `struct S { int v; } alignas(8) s;` (probe 2), `int* alignas(8) p;` (probe 3) and `int a[2] alignas(8);` (probe 4) are ill-formed (S77)."
+    standard := "An attribute-specifier-seq after a decl-specifier-seq appertains to the type it determines ([dcl.spec.general]/1), one after a ptr-operator to the pointer type ([dcl.ptr]/1), one after an array declarator's `]` to the array type ([dcl.array]/3), and an alignment-specifier may be applied only to a variable, a class data member that is not a bit-field, or a class ([dcl.align]/1): `int alignas(8) x;` (probe 1), `struct S { int v; } alignas(8) s;` (probe 2), `int* alignas(8) p;` (probe 3) and `int a[2] alignas(8);` (probe 4) are ill-formed (S77), and so is a condition-declaration's `while (int alignas(8) i = 0)` (probe 5; S79)."
     behavior := "GCC 16 accepts them with a warning (-Wattributes, or none for probes 1 and 2), applying the alignment to the variable; Clang 21 rejects them."
     switch := none
     clang := .lacks probed, gcc := .has probed, msvc := .unknown },
@@ -1160,7 +1165,7 @@ def catalogue : List Entry := [
     switch := none
     clang := .lacks probed, gcc := .has probed, msvc := .unknown },
   { id := "alignas-less-strict", kind := .extension, rules := ["[dcl.align]/5"]
-    standard := "The combined effect of the alignment-specifiers of a declaration shall not specify an alignment less strict than the entity would have without them ([dcl.align]/5): `alignas(1) int x;` (probe 1), the member `alignas(1) int v;` (probe 2) and /5's example `struct alignas(1) U { S s; };` with `struct alignas(8) S {};` (probe 3) are ill-formed (S77)."
+    standard := "The combined effect of the alignment-specifiers of a declaration shall not specify an alignment less strict than the entity would have without them ([dcl.align]/5): `alignas(1) int x;` (probe 1), the member `alignas(1) int v;` (probe 2) and /5's example `struct alignas(1) U { S s; };` with `struct alignas(8) S {};` (probe 3) are ill-formed (S77), and so is the condition-declaration `if (alignas(1) int i = 1)` (probe 4; S79)."
     behavior := "GCC 16 accepts them without a diagnostic (keeping the stricter alignment); Clang 21 rejects them."
     switch := none
     clang := .lacks probed, gcc := .has probed, msvc := .unknown },

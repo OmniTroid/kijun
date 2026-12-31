@@ -7862,8 +7862,13 @@ struct Machine {
     return good;
   }
 
-  bool execSeq(const u32* ids, u32 n, Vec<u32>& made, Flow& flow, Val& ret) {
+  // `passed` (S79; execSeq in Machine.lean): a declaration whose initialization is not vacuous was passed over while jumping to a
+  // label of the enclosing switch, so the label cannot follow it in the block ([stmt.dcl]/2, which semantic analysis rejects): an
+  // internal error, never a silent path.
+  bool execSeq(const u32* ids, u32 n, Vec<u32>& made, Flow& flow, Val& ret, bool* passedIn = nullptr) {
     flow = Flow::Normal;
+    bool passedHere = false;
+    bool& passed = passedIn ? *passedIn : passedHere;
     for (u32 i = 0; i < n; i++) {
       const TStmt& s = prog.stmts[ids[i]];
       if (s.kind == TS::Decl) {
@@ -7888,11 +7893,15 @@ struct Machine {
         // [dcl.type.cv]/4: a const object from the end of its initialization
         if (!seeking) markConst(s.obj, a);
         made.push(a);
+        if (seeking && (s.flag || s.listN > 0)) passed = true;
       } else if (s.kind == TS::Group) {
-        if (!execSeq(prog.lists.p + s.listFrom, s.listN, made, flow, ret)) return false;
+        if (!execSeq(prog.lists.p + s.listFrom, s.listN, made, flow, ret, &passed)) return false;
         if (flow != Flow::Normal) return true;
       } else {
-        if (!exec(ids[i], flow, ret)) return false;
+        bool was = seeking;
+        bool ok = exec(ids[i], flow, ret);
+        if (passed && was && !seeking) return internal("a jump to a label past a declaration whose initialization is not vacuous ([stmt.dcl]/2)");
+        if (!ok) return false;
         if (flow != Flow::Normal) return true;
       }
     }
@@ -7932,11 +7941,15 @@ struct Machine {
         case TS::While: case TS::Do: {
           Flow f;
           if (!exec(s.s1, f, ret)) return false;
+          // S79: a label in the substatement of a statement whose condition declares a variable, which [stmt.dcl]/2 makes
+          // unreachable by a jump from outside it (semantic analysis rejects it)
+          if (!seeking && s.dN) return internal("a jump into a statement whose condition declares a variable ([stmt.dcl]/2)");
           return afterBody(s.e, NONE, s.s1, f);
         }
         case TS::For: {
           Flow f;
           if (!exec(s.s3, f, ret)) return false;
+          if (!seeking && s.dN) return internal("a jump into a statement whose condition declares a variable ([stmt.dcl]/2)");
           return afterBody(s.e, s.e2, s.s3, f);
         }
         default: return true;
@@ -8032,16 +8045,20 @@ struct Machine {
         if (s.s2 != NONE) return exec(s.s2, flow, ret);
         return true;
       }
-      case TS::While: return loop(s.e, NONE, s.s1, true, flow, ret);
+      case TS::While:
+        // S79: a condition-declaration, in a scope of each iteration
+        if (s.dN) return loopDecl(s.dFrom, s.dN, s.e, NONE, s.s1, flow, ret);
+        return loop(s.e, NONE, s.s1, true, flow, ret);
       case TS::Do: return loop(s.e, NONE, s.s1, false, flow, ret);
       case TS::For: {
-        if (s.s1 == NONE) return loop(s.e, s.e2, s.s3, true, flow, ret);
+        if (s.s1 == NONE) return s.dN ? loopDecl(s.dFrom, s.dN, s.e, s.e2, s.s3, flow, ret) : loop(s.e, s.e2, s.s3, true, flow, ret);
         // the declaration's scope is the whole loop ([stmt.for])
         u32 savedLocals = locals.n;
         Vec<u32> made;
         u32 init = s.s1;
         bool good = execSeq(&init, 1, made, flow, ret);
-        if (good && flow == Flow::Normal) good = loop(s.e, s.e2, s.s3, true, flow, ret);
+        if (good && flow == Flow::Normal)
+          good = s.dN ? loopDecl(s.dFrom, s.dN, s.e, s.e2, s.s3, flow, ret) : loop(s.e, s.e2, s.s3, true, flow, ret);
         if (good) good = destroyAll(made.p, made.n);
         else if (unwinds(callDepth)) good = cleanup([&] { return destroyAll(made.p, made.n); });
         free(made.p);
@@ -8200,6 +8217,46 @@ struct Machine {
 
   // Iteration, [stmt.while], [stmt.do], [stmt.for]. `test` says whether the condition is
   // checked before the first body.
+  // S79: loopDecl in Machine.lean ([stmt.while]/2, [stmt.for]/1): iteration whose condition declares a variable: each iteration a
+  // scope of its own, in which the declaration's statements create the decision variable before the condition is evaluated, the
+  // substatement and the expression are executed, and which ends, destroying it, after them, when the condition yields false, and on
+  // `break`, `return` and an exception leaving it.
+  bool loopDecl(u32 dFrom, u32 dN, u32 cnd, u32 it, u32 body, Flow& flow, Val& ret) {
+    for (;;) {
+      if (!tick()) return false;
+      u32 savedLocals = locals.n;
+      Vec<u32> made;
+      Flow f0;
+      bool good = execSeq(prog.lists.p + dFrom, dN, made, f0, ret);
+      bool exit = false;
+      if (good) {
+        u64 c;
+        good = full([&] { return evalInt(cnd, Val(), Val(), c); });
+        if (good && c == 0) {
+          flow = Flow::Normal;
+          exit = true;
+        } else if (good) {
+          Flow f;
+          good = exec(body, f, ret);
+          if (good && f == Flow::Break) {
+            flow = Flow::Normal;
+            exit = true;
+          } else if (good && f == Flow::Return) {
+            flow = Flow::Return;
+            exit = true;
+          } else if (good && it != NONE) {
+            good = full([&] { return evalDiscard(it, Val(), Val()); });
+          }
+        }
+      }
+      if (good) good = destroyAll(made.p, made.n);
+      else if (unwinds(callDepth)) good = cleanup([&] { return destroyAll(made.p, made.n); });
+      free(made.p);
+      locals.n = savedLocals;
+      if (!good) return false;
+      if (exit) return true;
+    }
+  }
   bool loop(u32 cnd, u32 it, u32 body, bool test, Flow& flow, Val& ret) {
     for (;;) {
       if (!tick()) return false;

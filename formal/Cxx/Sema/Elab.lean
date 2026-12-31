@@ -523,9 +523,15 @@ inductive TStmt where
   /-- Several statements in the enclosing scope (a declaration with several declarators). -/
   | group : List TStmt → TStmt
   | ifS : TExpr → TStmt → Option TStmt → TStmt
-  | whileS : TExpr → TStmt → TStmt
+  /-- S79: the declaration of the condition's decision variable, if any ([stmt.pre]/5; its statements, empty without one),
+  executed in a scope of its own before each evaluation of the condition and destroyed after each execution of the
+  substatement and when the condition yields false ([stmt.while]/2 and its note; MODEL.md 9.1's S79 [D]); the condition;
+  the substatement. -/
+  | whileS : List TStmt → TExpr → TStmt → TStmt
   | doS : TStmt → TExpr → TStmt
-  | forS : Option TStmt → Option TExpr → Option TExpr → TStmt → TStmt
+  /-- The init-statement; S79: the condition's declaration as `whileS`'s, destroyed after the expression ([stmt.for]/1); the
+  condition, the expression, the substatement. -/
+  | forS : Option TStmt → List TStmt → Option TExpr → Option TExpr → TStmt → TStmt
   | ret : Nat → Option TExpr → TStmt
   | brk : TStmt
   | cont : TStmt
@@ -1789,6 +1795,10 @@ structure Env where
   /-- The depth of a block scope whose declarations must not conflict with those of its parent
   scope: the substatement of a `for` statement ([basic.scope.block]/2). -/
   guarded : Option Nat := none
+  /-- What the message of a conflict with a declaration of that parent scope calls it: the init-statement's of a `for`
+  statement, or (S79) the init-statement's or the condition's of a statement with a condition-declaration or of a selection
+  statement with an init-statement. -/
+  guardMsg : String := "of the init-statement"
   /-- Enclosing loops and switches, for `break`. -/
   breakable : Nat := 0
   /-- The promoted type of the innermost enclosing switch condition. -/
@@ -8627,7 +8637,7 @@ def labels : Stmt → List Expr × Nat
   | .defaultS _ s => let (cs, d) := labels s; (cs, d + 1)
   | .block ss => ss.attach.foldl (fun (acc : List Expr × Nat) ⟨s, _⟩ =>
       let (cs, d) := labels s; (acc.1 ++ cs, acc.2 + d)) ([], 0)
-  | .ifS _ _ t e =>
+  | .ifS _ _ _ t e =>
     let (c1, d1) := labels t
     match e with
     | some e => let (c2, d2) := labels e; (c1 ++ c2, d1 + d2)
@@ -8650,7 +8660,7 @@ def declare (env : Env) (id : Option Nat) (prior : Ref) (name : String) (c : Boo
   -- [basic.scope.block]/2: nor with a declaration of the parent scope of the substatement of a
   -- `for` statement, its init-statement's, or of a function body, the parameters
   if conflicts && prior.parent && env.guarded == some env.depth then
-    err env s!"redeclaration of '{name}' of the init-statement"
+    err env s!"redeclaration of '{name}' {env.guardMsg}"
   else if conflicts then err env s!"redeclaration of '{name}'"
   else
     let (env, x) := env.declareVar key
@@ -11388,6 +11398,34 @@ def _root_.Cxx.TStmt.nonVacuous : TStmt → Bool
   | .staticInit .. => false
   | _ => true
 
+/-- S79: [basic.scope.block]/2's message for a declaration in the outermost block of a substatement that conflicts with a
+declaration of the init-statement or the condition. -/
+def condGuardMsg : String := "of the init-statement or the condition, whose scope is the parent of the substatement's ([basic.scope.block]/2)"
+
+/-- S79: the declaration of a condition's decision variable ([stmt.pre]/5), at `line`: a block variable with automatic storage
+duration of the statement's block scope (key `local(event)`), declared as any other declaration of one variable (`elabVars`: its
+type, copy-initialization for `=` and direct-list-initialization for a braced-init-list, [dcl.init.general]/15, [dcl.init.list]/1;
+[class.temporary]/6 for a reference, owned by the variable; [dcl.constexpr]/6), counted for [stmt.dcl]/2 (a condition always has
+an initializer, never vacuous initialization, [basic.life]/1). -/
+def Env.condDecl (env : Env) (line : Nat) (d : VarDecl) : Except Err (Env × TStmt) := do
+  let (env, ss) ← elabVars { env with line := line } line [d] []
+  let inits := (ss.filter TStmt.nonVacuous).length
+  pure ({ env with initSinceSwitch := env.initSinceSwitch + inits }, match ss with | [s] => s | ss => .group ss)
+
+/-- The condition of an `if`, `while` or `for` statement ([stmt.pre]/6): an expression contextually converted to bool (`toBool`);
+S79: a condition-declaration's decision variable so converted, "If that conversion is ill-formed, the program is ill-formed", with
+the statements of its declaration (`Env.condDecl`), the environment after them. -/
+def Env.condValue (env : Env) : Cond → Except Err (Env × List TStmt × TExpr)
+  | .expr e => do pure (env, [], ← toBool env (← elabExpr 100000 env e))
+  | .decl d x => do
+    let (env, s) ← env.condDecl env.line d
+    let r ← elabExpr 100000 env x
+    match toBool env r with
+    | .ok c => pure (env, [s], c)
+    | .error e =>
+      if isNotYet e then .error e
+      else err env "the decision variable of the condition is not contextually converted to bool ([stmt.pre]/6)"
+
 mutual
 def elabStmt (fuel : Nat) (env : Env) : Stmt → Except Err (Env × TStmt)
   | s =>
@@ -11456,7 +11494,7 @@ def elabStmt (fuel : Nat) (env : Env) : Stmt → Except Err (Env × TStmt)
       let inner := { env with depth := env.depth + 1 }
       let (inner, ts) ← elabBlock fuel inner ss []
       pure ((env.after inner), .block ts)
-    | .ifS line c th el => do
+    | .ifS line none (.expr c) th el => do
       let env := { env with line := line }
       let cc ← toBool env (← elabExpr 100000 env c)
       let (e1, thenS) ← elabStmt fuel { env with depth := env.depth + 1 } th
@@ -11466,11 +11504,56 @@ def elabStmt (fuel : Nat) (env : Env) : Stmt → Except Err (Env × TStmt)
         let (e2, te) ← elabStmt fuel { env with depth := env.depth + 1 } el
         pure ((env.after e2), .ifS cc thenS (some te))
       | none => pure (env, .ifS cc thenS none)
-    | .whileS line c b => do
+    | .ifS line init c th el => do
+      -- S79: an if statement with an init-statement or a condition-declaration: its own block scope holds them
+      -- ([basic.scope.block]/1), each substatement's scope guarded by it (/2); elaborated as [stmt.if]/3's equivalence, the block
+      -- `{ init-statement if (condition) ... }`, with the condition's declaration in it before the if statement, so the variable is
+      -- destroyed when the if statement ends, after the substatement executed (MODEL.md 9.1's S79 [D])
+      let env := { env with line := line }
+      let inner := { env with depth := env.depth + 1, guardMsg := condGuardMsg }
+      let (inner, ti) ← match init with
+        | some i => do
+          let (e, t) ← elabStmt fuel inner i
+          pure (e, [t])
+        | none => pure (inner, [])
+      let (inner, td, cc) ← inner.condValue c
+      let body := { inner with depth := inner.depth + 1, guarded := some (inner.depth + 1) }
+      let (e1, thenS) ← match th with
+        | .block ss => do
+          let (e1, ts) ← elabBlock fuel body ss []
+          pure (e1, TStmt.block ts)
+        | th => elabStmt fuel body th
+      let inner := inner.after e1
+      let body := { inner with depth := inner.depth + 1, guarded := some (inner.depth + 1) }
+      match el with
+      | some el => do
+        let (e2, te) ← match el with
+          | .block ss => do
+            let (e2, ts) ← elabBlock fuel body ss []
+            pure (e2, TStmt.block ts)
+          | el => elabStmt fuel body el
+        pure (env.after e2, .block (ti ++ td ++ [.ifS cc thenS (some te)]))
+      | none => pure (env.after inner, .block (ti ++ td ++ [.ifS cc thenS none]))
+    | .whileS line (.expr c) b => do
       let env := { env with line := line }
       let cc ← toBool env (← elabExpr 100000 env c)
       let (e1, tb) ← elabStmt fuel { env with depth := env.depth + 1, loops := env.loops + 1, breakable := env.breakable + 1 } b
-      pure ((env.after e1), .whileS cc tb)
+      pure ((env.after e1), .whileS [] cc tb)
+    | .whileS line c b => do
+      -- S79: a while statement with a condition-declaration: its own block scope holds the decision variable, the
+      -- substatement's scope guarded by it ([basic.scope.block]/1, /2); the declaration recorded on the loop, executed in a scope
+      -- of each iteration ([stmt.while]/2's note)
+      let env := { env with line := line }
+      let inner := { env with depth := env.depth + 1, guardMsg := condGuardMsg }
+      let (inner, td, cc) ← inner.condValue c
+      let body := { inner with depth := inner.depth + 1, loops := inner.loops + 1, breakable := inner.breakable + 1,
+                               guarded := some (inner.depth + 1) }
+      let (e1, tb) ← match b with
+        | .block ss => do
+          let (e1, ts) ← elabBlock fuel body ss []
+          pure (e1, TStmt.block ts)
+        | b => elabStmt fuel body b
+      pure (env.after e1, .whileS td cc tb)
     | .doS line b c => do
       let env := { env with line := line }
       let (e1, tb) ← elabStmt fuel { env with depth := env.depth + 1, loops := env.loops + 1, breakable := env.breakable + 1 } b
@@ -11485,11 +11568,12 @@ def elabStmt (fuel : Nat) (env : Env) : Stmt → Except Err (Env × TStmt)
           let (e, t) ← elabStmt fuel inner i
           pure (e, some t)
         | none => pure (inner, none)
-      let tc ← match c with
+      -- S79: a condition-declaration in the for statement's block scope, the init-statement's ([stmt.for]/1)
+      let (inner, td, tc) ← match c with
         | some c => do
-          let r ← elabExpr 100000 inner c
-          pure (some (← toBool inner r))
-        | none => pure none
+          let (inner, td, cc) ← inner.condValue c
+          pure (inner, td, some cc)
+        | none => pure (inner, [], none)
       let tit ← match it with
         | some e => do
           let r ← elabExpr 100000 inner e
@@ -11498,13 +11582,13 @@ def elabStmt (fuel : Nat) (env : Env) : Stmt → Except Err (Env × TStmt)
       -- the substatement's scope, whose declarations must not conflict with the init-statement's
       -- ([basic.scope.block]/2); a substatement that is a block has only that scope (/1, note)
       let body := { inner with depth := inner.depth + 1, loops := inner.loops + 1, breakable := inner.breakable + 1,
-                               guarded := some (inner.depth + 1) }
+                               guarded := some (inner.depth + 1), guardMsg := if td.isEmpty then inner.guardMsg else condGuardMsg }
       let (e1, tb) ← match b with
         | .block ss => do
           let (e1, ts) ← elabBlock fuel body ss []
           pure (e1, TStmt.block ts)
         | b => elabStmt fuel body b
-      pure ((env.after e1), .block [.forS ti tc tit tb])
+      pure ((env.after e1), .block [.forS ti td tc tit tb])
     | .ret line e => do
       let env := { env with line := line }
       match e, env.retTy with
@@ -11541,29 +11625,51 @@ def elabStmt (fuel : Nat) (env : Env) : Stmt → Except Err (Env × TStmt)
       -- [stmt.break]/1: in an iteration statement or a switch
       if env.breakable == 0 then err { env with line := line } "'break' outside a loop or switch"
       else pure (env, .brk)
-    | .switchS line c body => do
+    | .switchS line init c body => do
       let env := { env with line := line }
+      -- S79: with an init-statement or a condition-declaration, its own block scope holds them ([basic.scope.block]/1), the
+      -- substatement's scope guarded by it (/2), elaborated as [stmt.switch]/7's equivalence, the block `{ init-statement switch
+      -- (condition) ... }` with the condition's declaration before the switch statement
+      let own := init.isSome || (match c with | .decl .. => true | .expr _ => false)
+      let inner := if own then { env with depth := env.depth + 1, guardMsg := condGuardMsg } else env
+      let (inner, ti) ← match init with
+        | some i => do
+          let (e, t) ← elabStmt fuel inner i
+          pure (e, [t])
+        | none => pure (inner, [])
+      -- [stmt.switch]/2: the value of the expression, or of the decision variable
+      let (inner, td, ce) ← match c with
+        | .expr e => pure (inner, [], e)
+        | .decl d x => do
+          let (inner, s) ← inner.condDecl line d
+          pure (inner, [s], x)
       -- [stmt.switch]/2: an integral or enumeration condition, converted to its promoted
       -- type if it has one; a scoped enumeration is not promoted
-      let cr := rvalue (← elabExpr 100000 env c)
+      let cr := rvalue (← elabExpr 100000 inner ce)
       let scopedEnum := match cr.ty with
-        | .enumT id => (env.enum? id).bind fun i => if i.isScoped then some i else none
+        | .enumT id => (inner.enum? id).bind fun i => if i.isScoped then some i else none
         | _ => none
       let (cv, cb) ← (match scopedEnum with
         | some i => pure (cr.e, i.underlying)
-        | none => asInt env cr : Except Err (TExpr × Basic))
-      let p := if scopedEnum.isSome then cb else promote env.target cb
+        | none => asInt inner cr : Except Err (TExpr × Basic))
+      let p := if scopedEnum.isSome then cb else promote inner.target cb
       let cond := toInt p cb cv
       let (caseExprs, defaults) := labels body
-      if defaults > 1 then err env "more than one default label"                 -- [stmt.switch]/3
+      if defaults > 1 then err inner "more than one default label"                 -- [stmt.switch]/3
       else
-        let senv := { env with depth := env.depth + 1, switchTy := some p, breakable := env.breakable + 1,
-                               initSinceSwitch := 0, switchEnum := scopedEnum.map (·.id) }
+        let senv := { inner with depth := inner.depth + 1, switchTy := some p, breakable := inner.breakable + 1,
+                                 initSinceSwitch := 0, switchEnum := scopedEnum.map (·.id),
+                                 guarded := if own then some (inner.depth + 1) else inner.guarded }
         let vals ← caseExprs.mapM (caseValue senv p)
-        if vals.eraseDups.length != vals.length then err env "duplicate case value"   -- [stmt.switch]/2
+        if vals.eraseDups.length != vals.length then err inner "duplicate case value"   -- [stmt.switch]/2
         else
-          let (e1, tb) ← elabStmt fuel senv body
-          pure ((env.after e1), .switchS cond vals (defaults == 1) tb)
+          let (e1, tb) ← match own, body with
+            | true, .block ss => do
+              let (e1, ts) ← elabBlock fuel senv ss []
+              pure (e1, TStmt.block ts)
+            | _, body => elabStmt fuel senv body
+          if own then pure ((env.after e1), .block (ti ++ td ++ [.switchS cond vals (defaults == 1) tb]))
+          else pure ((env.after e1), .switchS cond vals (defaults == 1) tb)
     | .caseS line e s => do
       let env := { env with line := line }
       match env.switchTy with
@@ -12102,9 +12208,9 @@ def _root_.Cxx.TStmt.calls : Nat → TStmt → List Lookup.FunId
     | .decl _ _ _ _ inits => inits.flatMap (ex ·.2)
     | .block ss | .group ss => ss.flatMap (TStmt.calls fuel)
     | .ifS c t e => ex c ++ TStmt.calls fuel t ++ st e
-    | .whileS c b => ex c ++ TStmt.calls fuel b
+    | .whileS ds c b => ds.flatMap (TStmt.calls fuel) ++ ex c ++ TStmt.calls fuel b
     | .doS b c => TStmt.calls fuel b ++ ex c
-    | .forS i c it b => st i ++ opt c ++ opt it ++ TStmt.calls fuel b
+    | .forS i ds c it b => st i ++ ds.flatMap (TStmt.calls fuel) ++ opt c ++ opt it ++ TStmt.calls fuel b
     | .ret _ e => opt e
     | .switchS c _ _ b => ex c ++ TStmt.calls fuel b
     | .caseL _ b | .defaultL b => TStmt.calls fuel b
@@ -12132,9 +12238,9 @@ def _root_.Cxx.TStmt.exprs : Nat → TStmt → List TExpr
     | .decl _ _ _ _ inits => inits.map (·.2)
     | .block ss | .group ss => ss.flatMap (TStmt.exprs fuel)
     | .ifS c t e => c :: TStmt.exprs fuel t ++ st e
-    | .whileS c b => c :: TStmt.exprs fuel b
+    | .whileS ds c b => ds.flatMap (TStmt.exprs fuel) ++ c :: TStmt.exprs fuel b
     | .doS b c => TStmt.exprs fuel b ++ [c]
-    | .forS i c it b => st i ++ opt c ++ opt it ++ TStmt.exprs fuel b
+    | .forS i ds c it b => st i ++ ds.flatMap (TStmt.exprs fuel) ++ opt c ++ opt it ++ TStmt.exprs fuel b
     | .ret _ e => opt e
     | .switchS c _ _ b => c :: TStmt.exprs fuel b
     | .caseL _ b | .defaultL b => TStmt.exprs fuel b
@@ -12176,9 +12282,9 @@ def _root_.Cxx.TStmt.odrUses (usable : VarId → Bool) : Nat → TStmt → List 
     | .decl _ _ _ _ inits => inits.flatMap (ex ·.2)
     | .block ss | .group ss => ss.flatMap (TStmt.odrUses usable fuel)
     | .ifS c t e => ex c ++ TStmt.odrUses usable fuel t ++ st e
-    | .whileS c b => ex c ++ TStmt.odrUses usable fuel b
+    | .whileS ds c b => ds.flatMap (TStmt.odrUses usable fuel) ++ ex c ++ TStmt.odrUses usable fuel b
     | .doS b c => TStmt.odrUses usable fuel b ++ ex c
-    | .forS i c it b => st i ++ opt c ++ opt it ++ TStmt.odrUses usable fuel b
+    | .forS i ds c it b => st i ++ ds.flatMap (TStmt.odrUses usable fuel) ++ opt c ++ opt it ++ TStmt.odrUses usable fuel b
     | .ret _ e => opt e
     | .switchS c _ _ b => ex c ++ TStmt.odrUses usable fuel b
     | .caseL _ b | .defaultL b => TStmt.odrUses usable fuel b
@@ -12363,11 +12469,11 @@ def _root_.Cxx.TStmt.numberExt : Nat → Nat → TStmt → Nat × TStmt
     | .block ss => let (n, ss) := stmts n ss; (n, .block ss)
     | .group ss => let (n, ss) := stmts n ss; (n, .group ss)
     | .ifS c t e => let (n, c) := ex n c; let (n, t) := go n t; let (n, e) := optS n e; (n, .ifS c t e)
-    | .whileS c b => let (n, c) := ex n c; let (n, b) := go n b; (n, .whileS c b)
+    | .whileS ds c b => let (n, ds) := stmts n ds; let (n, c) := ex n c; let (n, b) := go n b; (n, .whileS ds c b)
     | .doS b c => let (n, b) := go n b; let (n, c) := ex n c; (n, .doS b c)
-    | .forS i c it b =>
-      let (n, i) := optS n i; let (n, c) := opt n c; let (n, it) := opt n it; let (n, b) := go n b
-      (n, .forS i c it b)
+    | .forS i ds c it b =>
+      let (n, i) := optS n i; let (n, ds) := stmts n ds; let (n, c) := opt n c; let (n, it) := opt n it; let (n, b) := go n b
+      (n, .forS i ds c it b)
     | .ret l e => let (n, e) := opt n e; (n, .ret l e)
     | .switchS c vs d b => let (n, c) := ex n c; let (n, b) := go n b; (n, .switchS c vs d b)
     | .caseL v b => let (n, b) := go n b; (n, .caseL v b)

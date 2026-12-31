@@ -1626,6 +1626,9 @@ struct Sema {
   // The scope whose declarations must not conflict with those of its parent scope: the
   // substatement of a `for` statement ([basic.scope.block]/2). Mirrors Env.guarded.
   u32 guarded = NONE;
+  // What a conflict with a declaration of that parent scope is called (Env.guardMsg in Elab.lean): the init-statement's, or
+  // (S79) the init-statement's or the condition's.
+  const char* guardMsg = "redeclaration of a name of the init-statement";
   void popScope(u32 to) { scope = to; }
 
   // Records the type of the object a Load, Assign, Compound or PostIncr node accesses.
@@ -11196,6 +11199,9 @@ struct Sema {
     if (x.kind == TS::Block || x.kind == TS::Group || x.kind == TS::Try)
       for (u32 i = 0; i < x.listN; i++)
         if (stmtRefCasts(prog.lists[x.listFrom + i])) return true;
+    // S79: a loop's condition-declaration
+    for (u32 i = 0; i < x.dN; i++)
+      if (stmtRefCasts(prog.lists[x.dFrom + i])) return true;
     if (x.kind == TS::Try)
       for (u32 i = 0; i < x.hN; i++) {
         const THandler& h = prog.handlers[x.hFrom + i];
@@ -11247,6 +11253,7 @@ struct Sema {
     const TStmt& x = prog.stmts[id];
     if (x.kind == TS::Block || x.kind == TS::Group || x.kind == TS::Try)
       for (u32 i = 0; i < x.listN; i++) stmtTypeidUses(prog.lists[x.listFrom + i], u);
+    for (u32 i = 0; i < x.dN; i++) stmtTypeidUses(prog.lists[x.dFrom + i], u);   // S79
     if (x.kind == TS::Try)
       for (u32 i = 0; i < x.hN; i++) {
         const THandler& h = prog.handlers[x.hFrom + i];
@@ -12435,7 +12442,7 @@ struct Sema {
         if (const VarInfo* v = entity(ast.ids[r.from + i])) conflicts |= !v->isType;
       // [basic.scope.block]/2: nor with a declaration of the parent scope of the substatement of a
       // `for` statement, its init-statement's, or of a function body, the parameters
-      if (conflicts && r.parent && guarded == scope) return err("redeclaration of a name of the init-statement");
+      if (conflicts && r.parent && guarded == scope) return err(guardMsg);
     }
     if (conflicts) return err("redeclaration of a name");
     id = declareVar(key);
@@ -16103,7 +16110,124 @@ struct Sema {
     R r;
     return expr(e, r) && toBool(r, out);
   }
+  // S79: Env.condValue in Elab.lean ([stmt.pre]/6): the condition of `x` contextually converted to bool; a condition-declaration's
+  // statements (its Decl, Env.condDecl: a block variable with automatic storage duration, counted for [stmt.dcl]/2) pushed to
+  // `ids` first, its decision variable converted, "If that conversion is ill-formed, the program is ill-formed".
+  bool condOf(const Stmt& x, Vec<u32>& ids, u32& out) {
+    if (x.cdecl == NONE) return cond(x.e, out);
+    u32 s;
+    if (!stmt(x.cdecl, s)) return false;
+    ids.push(s);
+    R r;
+    if (!expr(x.e, r)) return false;
+    if (toBool(r, out)) return true;
+    if (isNotYet(diag.msg)) return false;
+    diag.ok = true;
+    return err("the decision variable of the condition is not contextually converted to bool ([stmt.pre]/6)");
+  }
+  // S79: the substatement of a statement with its own block scope (`subG` in Parser.lean), whose declarations must not conflict
+  // with the init-statement's or the condition's ([basic.scope.block]/2); a substatement that is a block has only that scope
+  // (/1, note). `loop`: of an iteration statement.
+  bool subG(u32 id, u32& out, bool loop) {
+    u32 savedGuard = guarded;
+    guarded = scope + 1;
+    const Stmt& body = ast.stmts[id];
+    bool good;
+    if (body.kind == SKind::Block) {
+      u32 s0 = scope, i0 = initSinceSwitch;
+      scope++;
+      if (loop) { loops++; breakable++; }
+      Vec<u32> ids;
+      good = stmts(body.listFrom, body.listN, ids);
+      if (loop) { loops--; breakable--; }
+      popScope(s0);
+      initSinceSwitch = i0;
+      if (good) out = list(TS::Block, ids);
+      free(ids.p);
+    } else {
+      good = scoped(id, out, loop);
+    }
+    guarded = savedGuard;
+    return good;
+  }
+  // S79: [basic.scope.block]/2's message for a conflict with the init-statement's or the condition's declaration.
+  static constexpr const char* kCondGuard = "redeclaration of a name of the init-statement or the condition, whose scope is the parent of the substatement's ([basic.scope.block]/2)";
 
+  // The switch statement `x` ([stmt.switch]) after its init-statement and condition-declaration (S79: `own`, the statement has
+  // its own block scope, which holds them).
+  bool switchStmt(const Stmt& x, bool own, u32& out) {
+    // [stmt.switch]/2: an integral or enumeration condition, converted to its promoted
+    // type if it has one; a scoped enumeration is not promoted
+    R r;
+    u32 cv;
+    Basic cb;
+    if (!expr(x.e, r)) return false;
+    R cr = rvalue(r);
+    const EnumInfo* scopedEnum = enumOf(cr.ty);
+    if (scopedEnum && !scopedEnum->isScoped) scopedEnum = nullptr;
+    if (scopedEnum) {
+      cv = cr.e;
+      cb = scopedEnum->underlying;
+    } else if (!asInt(cr, cv, cb)) {
+      return false;
+    }
+    Basic p = scopedEnum ? cb : promote(t, cb);
+    u32 cnd = toInt(p, cb, cv);
+    Vec<u32> cases;
+    u32 defaults = 0;
+    labels(x.s1, cases, defaults);
+    bool good = defaults <= 1 || err("more than one default label");  // [stmt.switch]/3
+    u32 saved = scope, savedInit = initSinceSwitch;
+    bool savedIn = inSwitch;
+    Basic savedTy = switchTy;
+    const EnumInfo* savedEnum = switchEnum;
+    scope++;
+    inSwitch = true;
+    switchTy = p;
+    switchEnum = scopedEnum;
+    breakable++;
+    initSinceSwitch = 0;
+    Vec<u64> vals;
+    for (u32 i = 0; i < cases.n && good; i++) {
+      u64 v;
+      good = caseValue(p, cases[i], v);
+      for (u32 k = 0; good && k < vals.n; k++)
+        if (vals[k] == v) good = err("duplicate case value");  // [stmt.switch]/2
+      vals.push(v);
+    }
+    u32 body = NONE;
+    // S79: with its own block scope, the substatement's scope is guarded by it ([basic.scope.block]/2); a substatement that
+    // is a block has only that scope (/1)
+    u32 savedGuard = guarded;
+    if (own) guarded = scope;
+    if (good && own && ast.stmts[x.s1].kind == SKind::Block) {
+      Vec<u32> ids;
+      good = stmts(ast.stmts[x.s1].listFrom, ast.stmts[x.s1].listN, ids);
+      if (good) body = list(TS::Block, ids);
+      free(ids.p);
+    } else if (good) {
+      good = stmt(x.s1, body);
+    }
+    guarded = savedGuard;
+    breakable--;
+    inSwitch = savedIn;
+    switchTy = savedTy;
+    switchEnum = savedEnum;
+    popScope(saved);
+    initSinceSwitch = savedInit;
+    if (good) {
+      out = mkS(TS::Switch);
+      prog.stmts[out].e = cnd;
+      prog.stmts[out].s1 = body;
+      prog.stmts[out].flag = defaults == 1;
+      prog.stmts[out].listFrom = prog.caseVals.n;
+      prog.stmts[out].listN = vals.n;
+      for (u32 i = 0; i < vals.n; i++) prog.caseVals.push(vals[i]);
+    }
+    free(cases.p);
+    free(vals.p);
+    return good;
+  }
   bool stmt(u32 id, u32& out) {
     const Stmt x = ast.stmts[id];
     switch (x.kind) {
@@ -16325,22 +16449,76 @@ struct Sema {
       case SKind::If: {
         line = x.line;
         u32 c, th, el = NONE;
-        if (!cond(x.e, c) || !scoped(x.s1, th, false)) return false;
-        if (x.s2 != NONE && !scoped(x.s2, el, false)) return false;
-        out = mkS(TS::If);
-        prog.stmts[out].e = c;
-        prog.stmts[out].s1 = th;
-        prog.stmts[out].s2 = el;
-        return true;
+        if (x.init == NONE && x.cdecl == NONE) {
+          if (!cond(x.e, c) || !scoped(x.s1, th, false)) return false;
+          if (x.s2 != NONE && !scoped(x.s2, el, false)) return false;
+          out = mkS(TS::If);
+          prog.stmts[out].e = c;
+          prog.stmts[out].s1 = th;
+          prog.stmts[out].s2 = el;
+          return true;
+        }
+        // S79: an if statement with an init-statement or a condition-declaration: its own block scope holds them
+        // ([basic.scope.block]/1), each substatement's guarded by it (/2); [stmt.if]/3's equivalence, the block
+        // `{ init-statement if (condition) ... }` with the condition's declaration before the if statement
+        u32 saved = scope, savedInit = initSinceSwitch;
+        const char* savedMsg = guardMsg;
+        scope++;
+        guardMsg = kCondGuard;
+        Vec<u32> ids;
+        bool good = true;
+        if (x.init != NONE) {
+          u32 s;
+          good = stmt(x.init, s);
+          if (good) ids.push(s);
+        }
+        good = good && condOf(x, ids, c) && subG(x.s1, th, false) && (x.s2 == NONE || subG(x.s2, el, false));
+        popScope(saved);
+        initSinceSwitch = savedInit;
+        guardMsg = savedMsg;
+        if (good) {
+          u32 f = mkS(TS::If);
+          prog.stmts[f].e = c;
+          prog.stmts[f].s1 = th;
+          prog.stmts[f].s2 = el;
+          ids.push(f);
+          out = list(TS::Block, ids);
+        }
+        free(ids.p);
+        return good;
       }
       case SKind::While: {
         line = x.line;
         u32 c, b;
-        if (!cond(x.e, c) || !scoped(x.s1, b, true)) return false;
-        out = mkS(TS::While);
-        prog.stmts[out].e = c;
-        prog.stmts[out].s1 = b;
-        return true;
+        if (x.cdecl == NONE) {
+          if (!cond(x.e, c) || !scoped(x.s1, b, true)) return false;
+          out = mkS(TS::While);
+          prog.stmts[out].e = c;
+          prog.stmts[out].s1 = b;
+          return true;
+        }
+        // S79: a while statement with a condition-declaration: its own block scope holds the decision variable, the
+        // substatement's guarded by it ([basic.scope.block]/1, /2); the declaration recorded on the loop, executed in a scope of
+        // each iteration ([stmt.while]/2's note)
+        u32 saved = scope, savedInit = initSinceSwitch;
+        const char* savedMsg = guardMsg;
+        scope++;
+        guardMsg = kCondGuard;
+        Vec<u32> ids;
+        bool good = condOf(x, ids, c) && subG(x.s1, b, true);
+        popScope(saved);
+        initSinceSwitch = savedInit;
+        guardMsg = savedMsg;
+        if (good) {
+          out = mkS(TS::While);
+          prog.stmts[out].e = c;
+          prog.stmts[out].s1 = b;
+          prog.stmts[out].dFrom = prog.lists.n;
+          prog.stmts[out].dN = ids.n;
+          for (u32 i = 0; i < ids.n; i++) prog.lists.push(ids[i]);
+        }
+        free(ids.p);
+        return good;
       }
       case SKind::Do: {
         line = x.line;
@@ -16358,7 +16536,10 @@ struct Sema {
         scope++;
         u32 init = NONE, c = NONE, it = NONE, b;
         bool good = x.s1 == NONE || stmt(x.s1, init);
-        if (good && x.e != NONE) good = cond(x.e, c);
+        // S79: a condition-declaration in the for statement's block scope, the init-statement's ([stmt.for]/1)
+        Vec<u32> ds;
+        const char* savedMsg = guardMsg;
+        if (good && x.e != NONE) good = condOf(x, ds, c);
         if (good && x.e2 != NONE) {
           R r;
           good = expr(x.e2, r);
@@ -16370,6 +16551,7 @@ struct Sema {
         if (good) {
           u32 savedGuard = guarded;
           guarded = scope + 1;
+          if (ds.n) guardMsg = kCondGuard;
           const Stmt& body = ast.stmts[x.s3];
           if (body.kind == SKind::Block) {
             u32 s0 = scope, i0 = initSinceSwitch;
@@ -16391,12 +16573,20 @@ struct Sema {
         }
         popScope(saved);
         initSinceSwitch = savedInit;
-        if (!good) return false;
+        guardMsg = savedMsg;
+        if (!good) {
+          free(ds.p);
+          return false;
+        }
         u32 f = mkS(TS::For);
         prog.stmts[f].s1 = init;
         prog.stmts[f].e = c;
         prog.stmts[f].e2 = it;
         prog.stmts[f].s3 = b;
+        prog.stmts[f].dFrom = prog.lists.n;
+        prog.stmts[f].dN = ds.n;
+        for (u32 i = 0; i < ds.n; i++) prog.lists.push(ds[i]);
+        free(ds.p);
         Vec<u32> one;
         one.push(f);
         out = list(TS::Block, one);
@@ -16458,64 +16648,35 @@ struct Sema {
         return true;
       case SKind::Switch: {
         line = x.line;
-        // [stmt.switch]/2: an integral or enumeration condition, converted to its promoted
-        // type if it has one; a scoped enumeration is not promoted
-        R r;
-        u32 cv;
-        Basic cb;
-        if (!expr(x.e, r)) return false;
-        R cr = rvalue(r);
-        const EnumInfo* scopedEnum = enumOf(cr.ty);
-        if (scopedEnum && !scopedEnum->isScoped) scopedEnum = nullptr;
-        if (scopedEnum) {
-          cv = cr.e;
-          cb = scopedEnum->underlying;
-        } else if (!asInt(cr, cv, cb)) {
-          return false;
-        }
-        Basic p = scopedEnum ? cb : promote(t, cb);
-        u32 cnd = toInt(p, cb, cv);
-        Vec<u32> cases;
-        u32 defaults = 0;
-        labels(x.s1, cases, defaults);
-        bool good = defaults <= 1 || err("more than one default label");  // [stmt.switch]/3
+        if (x.init == NONE && x.cdecl == NONE) return switchStmt(x, false, out);
+        // S79: with an init-statement or a condition-declaration, its own block scope holds them ([basic.scope.block]/1), the
+        // substatement's guarded by it (/2); [stmt.switch]/7's equivalence, the block `{ init-statement switch (condition) ... }`
+        // with the condition's declaration before the switch statement; the value is the decision variable's ([stmt.switch]/2)
         u32 saved = scope, savedInit = initSinceSwitch;
-        bool savedIn = inSwitch;
-        Basic savedTy = switchTy;
-        const EnumInfo* savedEnum = switchEnum;
+        const char* savedMsg = guardMsg;
         scope++;
-        inSwitch = true;
-        switchTy = p;
-        switchEnum = scopedEnum;
-        breakable++;
-        initSinceSwitch = 0;
-        Vec<u64> vals;
-        for (u32 i = 0; i < cases.n && good; i++) {
-          u64 v;
-          good = caseValue(p, cases[i], v);
-          for (u32 k = 0; good && k < vals.n; k++)
-            if (vals[k] == v) good = err("duplicate case value");  // [stmt.switch]/2
-          vals.push(v);
+        guardMsg = kCondGuard;
+        Vec<u32> ids;
+        bool good = true;
+        u32 s;
+        if (x.init != NONE) {
+          good = stmt(x.init, s);
+          if (good) ids.push(s);
         }
-        u32 body = NONE;
-        if (good) good = stmt(x.s1, body);
-        breakable--;
-        inSwitch = savedIn;
-        switchTy = savedTy;
-        switchEnum = savedEnum;
+        if (good && x.cdecl != NONE) {
+          good = stmt(x.cdecl, s);
+          if (good) ids.push(s);
+        }
+        line = x.line;
+        if (good) good = switchStmt(x, true, s);
         popScope(saved);
         initSinceSwitch = savedInit;
+        guardMsg = savedMsg;
         if (good) {
-          out = mkS(TS::Switch);
-          prog.stmts[out].e = cnd;
-          prog.stmts[out].s1 = body;
-          prog.stmts[out].flag = defaults == 1;
-          prog.stmts[out].listFrom = prog.caseVals.n;
-          prog.stmts[out].listN = vals.n;
-          for (u32 i = 0; i < vals.n; i++) prog.caseVals.push(vals[i]);
+          ids.push(s);
+          out = list(TS::Block, ids);
         }
-        free(cases.p);
-        free(vals.p);
+        free(ids.p);
         return good;
       }
       case SKind::Try: return tryStmt(x, out);
@@ -17241,6 +17402,8 @@ struct Sema {
     if (x.kind == TS::Block || x.kind == TS::Group || x.kind == TS::Try)
       for (u32 i = 0; i < x.listN; i++)
         if (stmtOdrUses(prog.lists[x.listFrom + i], id)) return true;
+    for (u32 i = 0; i < x.dN; i++)   // S79
+      if (stmtOdrUses(prog.lists[x.dFrom + i], id)) return true;
     if (x.kind == TS::Try)
       for (u32 i = 0; i < x.hN; i++) {
         const THandler& h = prog.handlers[x.hFrom + i];
@@ -17448,6 +17611,7 @@ struct Sema {
     const TStmt& x = prog.stmts[id];
     if (x.kind == TS::Block || x.kind == TS::Group || x.kind == TS::Try)
       for (u32 i = 0; i < x.listN; i++) seqStmt(prog.lists[x.listFrom + i], o);
+    for (u32 i = 0; i < x.dN; i++) seqStmt(prog.lists[x.dFrom + i], o);   // S79
     if (x.kind == TS::Try)
       for (u32 i = 0; i < x.hN; i++) {
         const THandler& h = prog.handlers[x.hFrom + i];
@@ -17496,6 +17660,8 @@ struct Sema {
     if (x.kind == TS::Block || x.kind == TS::Group || x.kind == TS::Try)
       for (u32 i = 0; i < x.listN; i++)
         if (!stmtCalls(prog.lists[x.listFrom + i])) return false;
+    for (u32 i = 0; i < x.dN; i++)   // S79
+      if (!stmtCalls(prog.lists[x.dFrom + i])) return false;
     if (x.kind == TS::Try)
       for (u32 i = 0; i < x.hN; i++) {
         const THandler& h = prog.handlers[x.hFrom + i];

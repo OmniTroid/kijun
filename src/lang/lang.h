@@ -409,6 +409,9 @@ struct Stmt {
   u32 listFrom, listN;   // Block: statement ids in `lists`
   u32 s1, s2, s3;        // If: then, else; While/Do: body; For: init, body
   u32 e2;                // For: iteration expression
+  // S79 (Stmt.ifS, .switchS, Cond in Ast.lean): If, Switch: the init-statement, or NONE; If, While, Switch, For: the
+  // condition-declaration, a Decl statement of its decision variable, or NONE, `e` then the id-expression naming it
+  u32 init = NONE, cdecl = NONE;
 };
 
 struct Param {
@@ -996,6 +999,9 @@ struct TStmt {
   u32 s1, s2, s3;        // If: then, else; loops: body; For: init, body
   u32 e2;                // For: iteration expression
   u32 hFrom = 0, hN = 0; // Try: its handlers in Program::handlers
+  // S79: While, For: the statements declaring the condition's decision variable, executed in a scope of each iteration
+  // (TStmt.whileS's and .forS's list in Elab.lean), `dN` from `dFrom` in `lists`; none without a condition-declaration
+  u32 dFrom = 0, dN = 0;
 };
 
 // A handler ([except.pre]/1) as semantic analysis decides it (THandler in Elab.lean): the type it

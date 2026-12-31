@@ -3669,19 +3669,158 @@ def initDeclarators (st : State) (fuel : Nat) (c : Bool) (b : Ty) (first : Optio
       let (_, ts) ← expect ";" ts
       pure (((d :: acc).reverse, st), ts)
 
-/-- The condition of an `if`, `while` or `switch` statement, after its `(` ([stmt.pre]/1): an
-expression. A condition that declares a variable, and an init-statement of an `if` or `switch`
-(`initOk`), are not in the reference yet. -/
-def condition (st : State) (initOk : Bool) (ts : List Token) : Except Err (Expr × List Token) :=
-  -- S77: a condition-declaration's attribute-specifier-seq ([stmt.pre]/1), with the declaration not in the reference yet
-  if isKw "alignas" ts then fail ts "a condition that declares a variable is not in the reference yet" else
-  match expression st depthLimit ts with
-  | .ok (c, rest) =>
-    if initOk && isPunct ";" rest then fail rest "an init-statement of a selection statement is not in the reference yet"
-    else .ok (c, rest)
+/-- S79: the readings of a declarator with a declarator-id ([dcl.decl.general]/1), syntactically as `ptrShapes` reads
+them (names only as type names or not, [stmt.ambig]/3): ptr-operators, then a declarator-id or a parenthesized declarator
+(not one whose `(` a type name follows, [dcl.ambig.res]/3), then suffixes; the tokens after each. -/
+def condDeclarators (st : State) : Nat → List Token → List (List Token)
+  | 0, _ => []
+  | fuel + 1, ts =>
+    match ptrOperatorRest ts with
+    | some rest => condDeclarators st fuel rest
+    | none =>
+      -- with the alignment-specifiers after the declarator-id ([dcl.meaning.general]/1)
+      let ids := (declaratorIdRest ts).toList.map (skipAligns 64)
+      let parens : List (List Token) :=
+        if isPunct "(" ts && !startsType st (ts.drop 1) then
+          (condDeclarators st fuel (ts.drop 1)).filterMap fun r => if isPunct ")" r then some (r.drop 1) else none
+        else []
+      (ids ++ parens).flatMap fun r => (suffixShapes st false true false fuel r).map (·.1)
+
+/-- S79: the tokens after the decl-specifier-seq of a condition that starts with one, after its attribute-specifier-seq of
+alignment-specifiers (`skipAligns`; `[[ ]]` stops where it is parsed). -/
+def condSpecRest (st : State) (ts : List Token) : Option (List Token) :=
+  (declSpecShape st (skipAligns 64 ts)).map (·.1)
+
+/-- S79: [stmt.pre]/7, "If a condition can be syntactically resolved as either an expression or a condition-declaration,
+it is interpreted as the latter": whether the condition is a condition-declaration by its syntactic shape, a
+decl-specifier-seq (`declSpecShape`), a declarator with a declarator-id (`condDeclarators`) and a brace-or-equal-initializer's
+`=` or `{` after it, or a structured-binding-declaration's `[`. Purely syntactic, never by trying an expression ([stmt.ambig]/3): `S(x) = S{2}` for a type name `S`
+declares `x`; a condition that starts with a literal, an operator or a name that is not a type name is an expression
+(`Formal/CondDecl.lean`). -/
+def condDeclFollows (st : State) (ts : List Token) : Bool :=
+  match condSpecRest st ts with
+  | some r =>
+    -- a structured-binding-declaration ([dcl.pre]/1): `[` after the decl-specifier-seq and a ref-qualifier, which stops
+    isPunct "[" r || ((isPunct "&" r || isPunct "&&" r) && isPunct "[" (r.drop 1)) ||
+    (condDeclarators st depthLimit r).any fun u => isPunct "=" u || isPunct "{" u
+  | none => false
+
+/-- S79: whether the tokens after the `(` of an `if` or `switch` statement begin with an init-statement ([stmt.pre]/1): a
+`;` outside brackets before the `)` that closes the condition. -/
+def initFollows (depth : Nat) : List Token → Bool
+  | [] => false
+  | t :: rest =>
+    match t.tok with
+    | .punct "(" | .punct "[" | .punct "{" => initFollows (depth + 1) rest
+    | .punct ")" | .punct "]" | .punct "}" => if depth == 0 then false else initFollows (depth - 1) rest
+    | .punct ";" => depth == 0 || initFollows depth rest
+    | _ => initFollows depth rest
+
+/-- S79: [stmt.pre]/8: the decl-specifiers a condition's decl-specifier-seq may not have, being neither type-specifiers nor
+`constexpr`. -/
+def condNotSpecifiers : List String :=
+  ["static", "extern", "inline", "register", "thread_local", "consteval", "constinit", "mutable", "virtual", "friend",
+   "explicit", "typedef"]
+
+/-- S79: [stmt.pre]/8: the message for one of them. -/
+def condSpecifierMsg (k : String) : String :=
+  s!"'{k}' in the decl-specifier-seq of a condition, whose decl-specifiers are type-specifiers or 'constexpr' ([stmt.pre]/8)"
+
+/-- S79: the messages of [stmt.pre]/1 and /4 for a condition-declaration. -/
+def condDefinesMsg : String :=
+  "the decl-specifier-seq of a condition defines a class or enumeration ([stmt.pre]/4)"
+def condFunctionMsg : String :=
+  "the declarator of a condition specifies a function ([stmt.pre]/4)"
+def condArrayMsg : String :=
+  "the declarator of a condition specifies an array ([stmt.pre]/4)"
+def condParenMsg : String :=
+  "the initializer of a condition-declaration is a brace-or-equal-initializer, not a parenthesized expression-list ([stmt.pre]/1)"
+def condNoInitMsg : String :=
+  "a condition-declaration has a brace-or-equal-initializer ([stmt.pre]/1)"
+def condTwoMsg : String :=
+  "a condition-declaration has one declarator ([stmt.pre]/1)"
+
+/-- S79: whether the tokens from a class-key or `enum` among `ks` begin a class-specifier or an enum-specifier. -/
+def definesType : List Token → Bool
+  | [] => false
+  | ts@(_ :: rest) => startsClassDef ts || startsEnumDef ts || definesType rest
+
+/-- S79: a condition-declaration ([stmt.pre]/1) after the `(` of its statement or the `;` of a for statement's init-statement,
+in the scope it is declared in (the statement's own block scope, [basic.scope.block]/1): its alignment-specifiers ([dcl.align]/1;
+at the start, [I] MODEL.md 14, appertaining to the decision variable), a decl-specifier-seq of type-specifiers and `constexpr`
+([stmt.pre]/8) that defines no class or enumeration (/4), one declarator that specifies no function or array (/4), declared at its
+locus after the declarator ([basic.scope.pdecl]/1), and a brace-or-equal-initializer (/1: `=` copy-initialization, a braced-init-list
+direct-list-initialization, [dcl.init.general]/15, [dcl.init.list]/1). Stops: a structured binding declaration, `auto` (`declSpecs`), an
+array or function type through a typedef-name ([I], docs/UNCLEAR.md). The decision variable is named by an id-expression whose
+lookup set is its declaration's event. -/
+def condDeclaration (st : State) (ts : List Token) : Except Err ((VarDecl × Expr × State) × List Token) := do
+  let (lead, ts) ← alignsAt st ts
+  let some (r, _) := declSpecShape st ts | fail ts "expected a condition"
+  -- [stmt.pre]/1: a structured-binding-declaration ([dcl.pre]/1) has `[` after its decl-specifier-seq and ref-qualifier
+  if isPunct "[" r || ((isPunct "&" r || isPunct "&&" r) && isPunct "[" (r.drop 1)) then
+    fail ts "a structured binding declaration in a condition is not in the reference yet" else
+  let specToks := ts.take (ts.length - r.length)
+  -- [stmt.pre]/8
+  match specToks.find? fun t => match t.tok with | .keyword k => condNotSpecifiers.contains k | _ => false with
+  | some { tok := .keyword k, .. } => fail ts (condSpecifierMsg k)
+  | _ =>
+  -- [stmt.pre]/4
+  if definesType specToks then fail ts condDefinesMsg else
+  let ts := specsFirst ts
+  let (cx, _, ts) ← leadingSpecs (startsType st) ts
+  let ((c, b), ts) ← declSpecs st ts [] false
+  let declStart := ts
+  let (((n, dc, t, unknown), al), ts) ← declaratorA st c b ts
+  let declToks := declStart.take (declStart.length - ts.length)
+  if isPunct "(" ts then
+    fail ts (if couldBeParams st (ts.drop 1) then condFunctionMsg else condParenMsg) else
+  if unknown || declToks.any (fun x => isPunct "[" [x]) then fail ts condArrayMsg else
+  match t with
+  | .array .. => fail ts "a condition-declaration of an array type through a typedef-name is not in the reference yet"
+  | _ =>
+  notTypedef st n ts
+  let prior := priorRef st n
+  -- [basic.scope.pdecl]/1: the name is declared before its initializer
+  let (st, id) := declareId st n .nonType
+  let ((init, direct), ts) ← (
+    if isPunct "=" ts then do
+      let (i, ts) ← initClause st 1000000 (ts.drop 1)
+      pure ((i, false), ts)
+    else if isPunct "{" ts then do
+      let (i, ts) ← initClause st 1000000 ts
+      pure ((i, true), ts)
+    else fail ts condNoInitMsg : Except Err ((Init × Bool) × List Token))
+  if isPunct "," ts then fail ts condTwoMsg else
+  let d : VarDecl := withAligns lead (withSpecs false cx false
+    { name := n, const := dc, ty := t, init := some init, direct := direct, id := some id, prior := prior, aligns := al })
+  pure ((d, .ident n { decls := [id], point := st.len }, st), ts)
+
+/-- The condition of an `if`, `while`, `switch` or `for` statement ([stmt.pre]/1), after its `(` or the for statement's
+init-statement, in `st`: a condition-declaration when its syntactic shape is one (`condDeclFollows`, [stmt.pre]/7; S79), with
+the state after its declaration, else an expression. Where the expression is ill-formed, a condition whose shape begins a
+declaration gets the condition-declaration's message instead (one without a brace-or-equal-initializer: `int x)`, `int
+x(3))`). -/
+def condition (st : State) (ts : List Token) : Except Err (Cond × State × List Token) :=
+  if isPunct "[" ts && isPunct "[" (ts.drop 1) then fail ts "an attribute is not in the reference yet" else
+  if isKw "alignas" ts || condDeclFollows st ts then do
+    let ((d, x, st), ts) ← condDeclaration st ts
+    pure (.decl d x, st, ts)
+  else match expression st depthLimit ts with
+  | .ok (c, rest) => .ok (.expr c, st, rest)
   | .error e =>
-    if !isNotYet e && startsType st ts then fail ts "a condition that declares a variable is not in the reference yet"
-    else .error e
+    if isNotYet e then .error e else
+    match condSpecRest st ts with
+    | some r =>
+      if (condDeclarators st depthLimit r).isEmpty then .error e
+      else match condDeclaration st ts with
+        | .error e' => .error e'
+        | .ok _ => .error e
+    | none => .error e
+
+/-- S79: [stmt.pre]/1: the message for an init-statement that starts with `using` and is not an alias-declaration, of a
+selection statement. -/
+def selInitUsing : String :=
+  "the init-statement of a selection statement is an expression-statement, a simple-declaration or an alias-declaration, not a using-declaration, a using-enum-declaration or a using-directive ([stmt.pre]/1)"
 
 /-- [stmt.pre]/1: the message for a for-init-statement that starts with `using` and is not an alias-declaration. -/
 def forInitUsing : String :=
@@ -3734,6 +3873,31 @@ def statement (st : State) (fuel : Nat) : P (Stmt × State) := fun ts =>
       else do
         let ((s, inner), ts) ← statement (st.enter .block) fuel ts
         pure ((s, st.after inner), ts)
+    -- S79: [basic.scope.block]/2: the substatement of a statement with its own block scope, whose declarations also conflict
+    -- with that scope's (the init-statement's and the condition's); a substatement that is a block has only that scope (/1)
+    let subG (st : State) (ts : List Token) : Except Err ((Stmt × State) × List Token) :=
+      match ts with
+      | { tok := .punct "{", .. } :: rest => do
+        let (ss, inner, ts) ← block st.enterGuarded fuel [] rest
+        pure ((.block ss, st.after inner), ts)
+      | _ => do
+        let ((s, inner), ts) ← statement st.enterGuarded fuel ts
+        pure ((s, st.after inner), ts)
+    -- S79: the init-statement of an `if` or `switch` statement ([stmt.pre]/1, [stmt.if]/3, [stmt.switch]/7), in the
+    -- statement's own block scope, if a `;` closes one before the condition (`initFollows`)
+    let selInit (st : State) (ts : List Token) : Except Err ((Option Stmt × State) × List Token) :=
+      if !initFollows 0 ts then pure ((none, st), ts)
+      else if isPunct ";" ts then pure ((some (.expr (lineOf ts) none), st), ts.drop 1)
+      -- [stmt.pre]/1: an expression-statement, a simple-declaration or an alias-declaration
+      else if isKw "using" ts && !isAliasDecl ts then fail ts selInitUsing
+      else if isKw "static_assert" ts then fail ts forInitStaticAssert
+      else do
+        let ((s, st), ts) ← simple st fuel ts
+        pure ((some s, st), ts)
+    -- S79: whether the statement whose `(` the tokens follow has its own block scope ([D] MODEL.md 2.1): an init-statement
+    -- (`init`) or a condition-declaration
+    let ownScope (init : Bool) (st : State) (ts : List Token) : Bool :=
+      (init && initFollows 0 ts) || isKw "alignas" ts || condDeclFollows st ts
     -- [namespace.def.general]/1: a namespace-definition inhabits a namespace scope; a namespace alias
     -- is a block-declaration ([dcl.pre]/1)
     if (isKw "namespace" ts && !isNamespaceAlias ts) || (isKw "inline" ts && isKw "namespace" (ts.drop 1)) then
@@ -3763,19 +3927,26 @@ def statement (st : State) (fuel : Nat) : P (Stmt × State) := fun ts =>
       if isKw "constexpr" rest || isKw "consteval" rest || isPunct "!" rest then
         fail rest "this if statement is not in the reference yet" else
       let (_, ts) ← expect "(" rest
-      let (c, ts) ← condition st true ts
+      let own := ownScope true st ts
+      let outer := st
+      let st := if own then st.enter .block else st
+      let ((init, st), ts) ← selInit st ts
+      let (c, st, ts) ← condition st ts
       let (_, ts) ← expect ")" ts
-      let ((t, st), ts) ← sub st ts
+      let ((t, st), ts) ← if own then subG st ts else sub st ts
       if isKw "else" ts then do
-        let ((e, st), ts) ← sub st (ts.drop 1)
-        pure ((.ifS line c t (some e), st), ts)
-      else pure ((.ifS line c t none, st), ts)
+        let ((e, st), ts) ← if own then subG st (ts.drop 1) else sub st (ts.drop 1)
+        pure ((.ifS line init c t (some e), if own then outer.after st else st), ts)
+      else pure ((.ifS line init c t none, if own then outer.after st else st), ts)
     | { tok := .keyword "while", .. } :: rest => do
       let (_, ts) ← expect "(" rest
-      let (c, ts) ← condition st false ts
+      let own := ownScope false st ts
+      let outer := st
+      let st := if own then st.enter .block else st
+      let (c, st, ts) ← condition st ts
       let (_, ts) ← expect ")" ts
-      let ((b, st), ts) ← sub st ts
-      pure ((.whileS line c b, st), ts)
+      let ((b, st), ts) ← if own then subG st ts else sub st ts
+      pure ((.whileS line c b, if own then outer.after st else st), ts)
     | { tok := .keyword "do", .. } :: rest => do
       let ((b, st), ts) ← sub st rest
       if !isKw "while" ts then fail ts "expected 'while'" else
@@ -3800,11 +3971,13 @@ def statement (st : State) (fuel : Nat) : P (Stmt × State) := fun ts =>
         else do
           let ((s, st), ts) ← simple st fuel ts
           pure ((some s, st), ts) : Except Err ((Option Stmt × State) × List Token))
-      let (c, ts) ← (
-        if isPunct ";" ts then pure (none, ts)
+      -- S79: a condition-declaration in the for statement's block scope, the init-statement's ([stmt.for]/1; before S79 the
+      -- condition was parsed as an expression only, so `int k = 3 - i` there was called ill-formed, "expected '('")
+      let (c, st, ts) ← (
+        if isPunct ";" ts then pure (none, st, ts)
         else do
-          let (e, ts) ← expression st depthLimit ts
-          pure (some e, ts) : Except Err (Option Expr × List Token))
+          let (c, st, ts) ← condition st ts
+          pure (some c, st, ts) : Except Err (Option Cond × State × List Token))
       let (_, ts) ← expect ";" ts
       let (it, ts) ← (
         if isPunct ")" ts then pure (none, ts)
@@ -3834,10 +4007,14 @@ def statement (st : State) (fuel : Nat) : P (Stmt × State) := fun ts =>
         pure ((.ret line (some e), st), ts)
     | { tok := .keyword "switch", .. } :: rest => do
       let (_, ts) ← expect "(" rest
-      let (c, ts) ← condition st true ts
+      let own := ownScope true st ts
+      let outer := st
+      let st := if own then st.enter .block else st
+      let ((init, st), ts) ← selInit st ts
+      let (c, st, ts) ← condition st ts
       let (_, ts) ← expect ")" ts
-      let ((b, st), ts) ← sub st ts
-      pure ((.switchS line c b, st), ts)
+      let ((b, st), ts) ← if own then subG st ts else sub st ts
+      pure ((.switchS line init c b, if own then outer.after st else st), ts)
     | { tok := .keyword "case", .. } :: rest => do
       -- labeled-statement, [stmt.label]
       let (e, ts) ← assignment st depthLimit rest

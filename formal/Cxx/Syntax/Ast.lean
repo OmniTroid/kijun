@@ -490,20 +490,29 @@ structure StaticAssert where
   cond : Expr
   msg : Option String := none
 
+/-- A condition ([stmt.pre]/1): an expression, or (S79) a condition-declaration: the declaration of its decision variable
+([stmt.pre]/5; one declarator with a brace-or-equal-initializer, declared as a block variable of the statement's block
+scope at its locus, [basic.scope.pdecl]/1), and an id-expression naming it, whose value is the condition's ([stmt.pre]/6,
+[stmt.switch]/2): its lookup set is the declaration's event ([D] MODEL.md 2.1: the parser builds it, no lookup). -/
+inductive Cond where
+  | expr : Expr → Cond
+  | decl : VarDecl → Expr → Cond
+
 mutual
-/-- Statements, [stmt]. -/
+/-- Statements, [stmt]. S79: `if` and `switch` with their init-statements ([stmt.pre]/1, [stmt.if]/3, [stmt.switch]/7), and a
+`Cond` in `if`, `while`, `switch` and `for`. -/
 inductive Stmt where
   | expr : Nat → Option Expr → Stmt
   | decl : Nat → List VarDecl → Stmt
   | block : List Stmt → Stmt
-  | ifS : Nat → Expr → Stmt → Option Stmt → Stmt
-  | whileS : Nat → Expr → Stmt → Stmt
+  | ifS : Nat → Option Stmt → Cond → Stmt → Option Stmt → Stmt
+  | whileS : Nat → Cond → Stmt → Stmt
   | doS : Nat → Stmt → Expr → Stmt
-  | forS : Nat → Option Stmt → Option Expr → Option Expr → Stmt → Stmt
+  | forS : Nat → Option Stmt → Option Cond → Option Expr → Stmt → Stmt
   | ret : Nat → Option Expr → Stmt
   | brk : Nat → Stmt
   | cont : Nat → Stmt
-  | switchS : Nat → Expr → Stmt → Stmt
+  | switchS : Nat → Option Stmt → Cond → Stmt → Stmt
   /-- `case constant-expression : statement`, [stmt.label]. -/
   | caseS : Nat → Expr → Stmt → Stmt
   | defaultS : Nat → Stmt → Stmt

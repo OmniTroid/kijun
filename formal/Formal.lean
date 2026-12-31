@@ -67,3 +67,4 @@ import Formal.CastLife
 import Formal.ViewRest
 import Formal.AlignSpec
 import Formal.NewExtended
+import Formal.CondDecl

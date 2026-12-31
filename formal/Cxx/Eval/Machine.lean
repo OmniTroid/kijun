@@ -6566,7 +6566,10 @@ def execBlock (fuel : Nat) (c : Ctx) (ss : List TStmt) : M (Flow × Frame) :=
     destroyAll fuel c made
     pure (flow, c'.frame)
 
-def execSeq (fuel : Nat) (c : Ctx) (ss : List TStmt) (made : List Nat) : M (Flow × Ctx × List Nat) :=
+/-- `passed` (S79): a declaration whose initialization is not vacuous was passed over while jumping to a label of the enclosing
+switch, so the label cannot follow it in the block: [stmt.dcl]/2 makes that jump ill-formed, which semantic analysis rejects
+(`Env.initSinceSwitch`), so it is an internal error, never a silent path. -/
+def execSeq (fuel : Nat) (c : Ctx) (ss : List TStmt) (made : List Nat) (passed : Bool := false) : M (Flow × Ctx × List Nat) :=
   match fuel with
   | 0 => stop (.limit "evaluation nested too deeply")
   | fuel + 1 =>
@@ -6600,11 +6603,15 @@ def execSeq (fuel : Nat) (c : Ctx) (ss : List TStmt) (made : List Nat) : M (Flow
             kill [a]
             destroyAll fuel c (ext ++ made)
           throw x
-      execSeq fuel c rest (a :: ext ++ made)
-    | .group ss :: rest => execSeq fuel c (ss ++ rest) made
+      execSeq fuel c rest (a :: ext ++ made) (passed || (seeking && TStmt.nonVacuous (.decl 0 id ty zero inits)))
+    | .group ss :: rest => execSeq fuel c (ss ++ rest) made passed
     | s :: rest => do
-      match ← attempt (exec fuel c s) with
-      | .ok .normal => execSeq fuel c rest made
+      let wasSeeking := (← get).seek.isSome
+      let r ← attempt (exec fuel c s)
+      if passed && wasSeeking && (← get).seek.isNone then
+        stop (.internal "a jump to a label past a declaration whose initialization is not vacuous ([stmt.dcl]/2)")
+      match r with
+      | .ok .normal => execSeq fuel c rest made passed
       | .ok f => pure (f, c, made)
       | .error x => do
         -- [except.ctor]/2: an exception leaving the block destroys its variables constructed and not yet
@@ -6645,16 +6652,27 @@ def exec (fuel : Nat) (c : Ctx) (s : TStmt) : M Flow :=
         else match el with
           | some e => exec fuel c e
           | none => pure .normal
-      | .whileS cnd body | .doS body cnd => do
+      | .whileS ds cnd body => do
+        let f ← exec fuel c body
+        if !(← found) then pure .normal
+        -- S79: a label in the substatement of a statement whose condition declares a variable, which [stmt.dcl]/2 makes
+        -- unreachable by a jump from outside it (semantic analysis rejects it)
+        else if !ds.isEmpty then stop (.internal "a jump into a statement whose condition declares a variable ([stmt.dcl]/2)")
+        else match f with
+          | .brk => pure .normal
+          | .ret v => pure (.ret v)
+          | _ => loop fuel c (some cnd) none body true
+      | .doS body cnd => do
         let f ← exec fuel c body
         if !(← found) then pure .normal
         else match f with
           | .brk => pure .normal
           | .ret v => pure (.ret v)
           | _ => loop fuel c (some cnd) none body true
-      | .forS _ cnd it body => do
+      | .forS _ ds cnd it body => do
         let f ← exec fuel c body
         if !(← found) then pure .normal
+        else if !ds.isEmpty then stop (.internal "a jump into a statement whose condition declares a variable ([stmt.dcl]/2)")
         else match f with
           | .brk => pure .normal
           | .ret v => pure (.ret v)
@@ -6749,24 +6767,30 @@ def exec (fuel : Nat) (c : Ctx) (s : TStmt) : M Flow :=
       else match el with
         | some e => exec fuel c e
         | none => pure .normal
-    | .whileS cnd body => loop fuel c (some cnd) none body true
+    | .whileS [] cnd body => loop fuel c (some cnd) none body true
+    -- S79: a condition-declaration, in a scope of each iteration
+    | .whileS ds cnd body => loopDecl fuel c ds cnd none body
     | .doS body cnd => loop fuel c (some cnd) none body false
-    | .forS init cnd it body =>
+    | .forS init ds cnd it body =>
+      let rest : M Flow := match ds, cnd with
+        | [], _ => loop fuel c cnd it body true
+        | ds, some e => loopDecl fuel c ds e it body
+        | _, none => stop (.internal "a condition-declaration without its condition")
       match init with
       | some (.decl l id ty z i) => do
         -- the declaration's scope is the whole loop ([stmt.for])
-        let (flow, _) ← execBlock fuel c [.decl l id ty z i, .forS none cnd it body]
+        let (flow, _) ← execBlock fuel c [.decl l id ty z i, .forS none ds cnd it body]
         pure flow
       -- a simple-declaration with several declarators, or one that defines a class or an enumeration
       | some (.group ss) => do
-        let (flow, _) ← execBlock fuel c (ss ++ [.forS none cnd it body])
+        let (flow, _) ← execBlock fuel c (ss ++ [.forS none ds cnd it body])
         pure flow
       | some i => do
         let f ← exec fuel c i
         match f with
-        | .normal => loop fuel c cnd it body true
+        | .normal => rest
         | f => pure f
-      | none => loop fuel c cnd it body true
+      | none => rest
     | .ret _ e =>
       match e, c.result with
       -- [stmt.return]/2: the operand initializes the result object of the call
@@ -6884,6 +6908,39 @@ def loop (fuel : Nat) (c : Ctx) (cnd it : Option TExpr) (body : TStmt) (test : B
         | some e => fullExprD fuel c (evalDiscard fuel c e)
         | none => pure ()
         loop fuel c cnd it body true
+
+/-- S79: iteration whose condition declares a variable ([stmt.while]/2, [stmt.for]/1): each iteration a scope of its own, in
+which the declaration's statements `ds` create the decision variable before the condition is evaluated, the substatement and
+then (for a `for` statement, also after `continue`, [stmt.for]/1) the expression are executed, and which ends, destroying the
+variable in the reverse order of construction ([stmt.dcl]/2, [stmt.jump.general]/2), after them, when the condition yields false,
+and on `break`, `return` and an exception leaving it (the note of [stmt.while]/2: "destroyed and created with each iteration"). -/
+def loopDecl (fuel : Nat) (c : Ctx) (ds : List TStmt) (cnd : TExpr) (it : Option TExpr) (body : TStmt) : M Flow :=
+  match fuel with
+  | 0 => stop (.limit "evaluation nested too deeply")
+  | fuel + 1 => do
+    tick
+    let (_, c', made) ← execSeq fuel c ds []
+    let r ← attempt (do
+      let cv ← fullExprD fuel c' (do asInt (← evalR fuel c' cnd))
+      if cv == 0 then pure (some Flow.normal)
+      else
+        match ← exec fuel c' body with
+        | .brk => pure (some Flow.normal)
+        | .ret v => pure (some (Flow.ret v))
+        | _ => do
+          match it with
+          | some e => fullExprD fuel c' (evalDiscard fuel c' e)
+          | none => pure ()
+          pure none : M (Option Flow))
+    match r with
+    | .error x => do
+      if unwinds c.depth x then destroyAll fuel c made
+      throw x
+    | .ok res => do
+      destroyAll fuel c made
+      match res with
+      | some f => pure f
+      | none => loopDecl fuel c ds cnd it body
 
 end
 

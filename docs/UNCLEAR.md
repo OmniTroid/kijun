@@ -811,7 +811,8 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
   probe was rerun. S76 reaches the question from implicit object creation too: a float a non-allocating call creates over `p.b` ends `p`
   Rechecked in S77 (2026-12-31): still revision 121c (issues up to CWG3265), no issue on partial reuse; `clang++ --version` and
   `g++ --version` unchanged (21.1.8, 16.2.0), so the probes were not rerun. Rechecked in S78 (2026-12-31): the same (revision 121c,
-  issues up to CWG3265, no issue on partial reuse; compilers unchanged, probes not rerun); kijun keeps its stops.
+  issues up to CWG3265, no issue on partial reuse; compilers unchanged, probes not rerun); kijun keeps its stops. Rechecked in S79
+  (2026-12-31): the same (revision 121c, issues up to CWG3265, no issue on partial reuse; compilers unchanged, probes not rerun).
   partly (`tests/run/ub-operator-new-non-allocating-subobject-other-type-block-exit.cpp`), and `p.a` then stops as after the placement;
   kijun keeps the stop.
 
@@ -1010,7 +1011,8 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
   insufficient to model effective type rule of C"), CWG2675 (open, "start_lifetime_as, placement-new, and active union members").
   Rechecked in S77 (2026-12-31): still revision 121c (issues up to CWG3265); CWG2469 still drafting, CWG3039, CWG3042 and CWG2675 still
   open, no new issue: kijun keeps its stop. Rechecked in S78 (2026-12-31): the same (revision 121c, issues up to CWG3265, the four
-  issues' statuses unchanged; compilers unchanged, probes not rerun). Probes: `tests/unclear/intro-object-13-created-values.{1,2,3,4}.cpp`; `tests/run/later-operator-new-non-allocating-other-type.cpp`,
+  issues' statuses unchanged; compilers unchanged, probes not rerun). Rechecked in S79 (2026-12-31): the same (revision 121c, CWG2469
+  drafting, CWG3039, CWG3042, CWG2675 open; compilers unchanged, probes not rerun). Probes: `tests/unclear/intro-object-13-created-values.{1,2,3,4}.cpp`; `tests/run/later-operator-new-non-allocating-other-type.cpp`,
   `-zero-bytes.cpp`, `-array-new-value-init.cpp`, `-after-pseudo-destructor-read.cpp`.
 
 ### [new.delete.placement]/2: what does the non-allocating form do with the null pointer value?
@@ -1327,7 +1329,8 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
 - Clang and GCC agree on probe 1 and differ on probe 2; kijun stops on both.
 - **Status**: CWG3024 (open, "Alignment of references", read 2026-12-31, revision 121c), whose suggested resolution forbids it.
   Rechecked in S78 (2026-12-31): still revision 121c, CWG3024 still open; the compilers unchanged (21.1.8, 16.2.0), so the probes
-  were not rerun and kijun keeps its stop. Probes: `tests/unclear/dcl-align-1-reference.{1,2}.cpp`.
+  were not rerun and kijun keeps its stop. Rechecked in S79 (2026-12-31): still revision 121c, CWG3024 still open, compilers unchanged,
+  probes not rerun; kijun keeps its stop. Probes: `tests/unclear/dcl-align-1-reference.{1,2}.cpp`.
 
 ### [dcl.align]/4, /6: does a declaration whose only alignment-specifier is `alignas(0)` "have an alignment-specifier" for /6?
 
@@ -1407,3 +1410,41 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
 - Clang and GCC agree with each other and with kijun (`tests/run/new-extended-alignment-virtual-destructor.cpp`).
 - **Status**: candidate Core issue (wording; the CWG list, revision 121c, read 2026-12-31: CWG2805, open, is about ambiguous
   class-scope deallocation functions, not this). Probe: `tests/unclear/expr-delete-9-new-extended-type.1.cpp`.
+
+### [dcl.pre]/4, [stmt.pre]/1: what does the attribute-specifier-seq at the start of a condition-declaration appertain to?
+
+- **Wording**: [stmt.pre]/1's grammar gives a condition-declaration "attribute-specifier-seq_opt decl-specifier-seq declarator
+  brace-or-equal-initializer", and its sentence "The optional attribute-specifier-seq appertains to the respective statement" is about
+  the statements' own attribute-specifier-seqs; [dcl.pre]/4 says "The attribute-specifier-seq appertains to each of the entities declared
+  by the declarators of the init-declarator-list" of a simple-declaration only, its note "In the declaration for an entity, attributes
+  appertaining to that entity can appear at the start of the declaration and after the declarator-id". Nothing says it of a
+  condition-declaration. Readings: (a) it appertains to the decision variable, as [dcl.pre]/4's for a simple-declaration and the note;
+  (b) nothing appertains it to anything, so [dcl.align]/1 (an alignment-specifier "may be applied to a variable") is never met and its
+  meaning is undefined by omission.
+- **kijun**: (a), MODEL.md 14's S79 [I] (`condDeclaration` in Parser.lean, C++ `condDeclaration`: the leading alignment-specifiers joined with
+  those after the declarator-id, `withAligns`, then [dcl.align]/2 to /5 as for any variable, the storage aligned by `Program.objAligns`);
+  `tests/run/alignas-condition.cpp`, catalogue probes `alignas-less-strict.4.sem.cpp`, `alignas-type-appertainment.5.sem.cpp`.
+- **Clang** (21.1.8, `-std=c++2c -pedantic-errors`): probe 1 (`if (alignas(64) int i = 1)`, and in `while`, `for`, `switch` and after the
+  declarator-id, printing each variable's address modulo its alignment) accepted, prints `0 0 0 0 0`, exit 1, at -O0 and -O2 (reading (a));
+  `if (alignas(1) int i = 1)` rejected, "requested alignment is less than minimum alignment of 4 for type 'int'" ([dcl.align]/5 applied).
+- **GCC** (16.2.0, same flags): probe 1 accepted, prints `0 0 0 0 0`, exit 1, at -O0 and -O2 (reading (a)); `if (alignas(1) int i = 1)`
+  accepted (as for any variable, catalogue `alignas-less-strict`).
+- Clang and GCC agree with each other and with kijun's reading.
+- **Status**: candidate Core issue (a sentence for condition-declarations, or [dcl.pre]/4 worded for any declaration with a leading
+  attribute-specifier-seq); no CWG issue found in revision 121c (2026-12-31). Probe: `tests/unclear/dcl-pre-4-condition-attributes.1.cpp`.
+
+### [stmt.pre]/4: does "The declarator shall not specify ... an array" forbid a condition-declaration of an array type through a typedef-name?
+
+- **Wording**: "The declarator shall not specify a function or an array." With `typedef int A[2];`, in `if (A a = {1, 2})` the declarator
+  `a` specifies neither; the type comes from the decl-specifier-seq ([dcl.meaning.general]: the declarator modifies the type the
+  decl-specifier-seq determines). Readings: (a) only a declarator with an array declarator (`int a[2] = ...`) is forbidden, so the
+  typedef form is well-formed (its value: the array converted to a pointer and to bool, true, [conv.array], [conv.bool]); (b) "specify"
+  means the declared entity's type, so it is ill-formed too.
+- **kijun**: not decided: an array declarator is ill-formed ([stmt.pre]/4; `tests/run/ill-cond-decl-array.cpp`), the typedef form stops
+  ("a condition-declaration of an array type through a typedef-name is not in the reference yet", `condDeclaration` in both parsers).
+- **Clang** (21.1.8, `-std=c++2c -pedantic-errors`): probe 1 rejected, "an array type is not allowed here" (reading (b)).
+- **GCC** (16.2.0, same flags): probe 1 accepted, exit 2 (reading (a)).
+- Clang and GCC differ; kijun stops.
+- **Status**: candidate Core issue; no CWG issue found in revision 121c (2026-12-31; CWG3083 removed a redundant restriction of
+  for-range-declarations, not this). Probe: `tests/unclear/stmt-pre-4-condition-typedef-array.1.cpp`.
+
