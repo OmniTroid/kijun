@@ -168,7 +168,9 @@ DESIGN.md, build order).
   new-expressions into base class subobjects, and the array-to-pointer conversion at a non-allocating call's region (S74, below); and
   dynamic_casts to the operand's own class or a base class checked by [basic.life]/7, /8, and objects in the storage of array
   new-expressions of unsigned char (S75, below); and non-allocating calls at base class subobjects, beside placed objects and over
-  bytes with values, without object representations (S76, below).
+  bytes with values, without object representations (S76, below); and non-allocating calls at past-the-end pointers, and
+  alignment-specifiers of variables, data members and classes, in the layout and the machine's alignment of complete objects (S77,
+  below).
   `tests/run/run.py` checks each
   program's result against its expectation and against binaries built by the
   compilers.
@@ -2280,20 +2282,74 @@ DESIGN.md, build order).
   No compiler deviation found. docs/UNCLEAR.md: new, [intro.object]/13 with [obj.lifetime] and [basic.indet]/1 (the values of objects
   created over bytes with values); updated, [intro.object]/14 with [new.delete.placement]/2 (a base class subobject's region and its
   tail padding, probe 4) and the partly reused subobject (CWG list rechecked: revision 121c).
-- Next: what of S70's stops S76 leaves: the reads of created objects whose values would come from bytes with values
-  (`later-operator-new-non-allocating-other-type.cpp`, `-zero-bytes`, `-array-new-value-init`, `-after-pseudo-destructor-read`), which
-  wait for object representations; an object the maximal array would end beyond its first element and unions among the objects a
-  creation ends (`later-operator-new-non-allocating-beyond-first-element.cpp`, `-union-member`), if a sound rule appears; an argument
-  past the end of an object (S69's [I] for placement would extend to it); then S69's (a region beyond the complete object,
+- Alignment-specifiers, and a past-the-end argument of non-allocating calls (S77, MODEL.md 9.1, 10 and 14, DESIGN.md components 1,
+  7 and 9 and step 5). Step 1 (its own commit): `nonAllocAt` takes a pointer argument past the end of an object (`nonAllocPath`,
+  `nonAllocRest`; before, a stop): the region is S70's at the address it represents ([basic.compound]/3), the empty set never chosen (it
+  points to no object, `viewTarget`), so the object of the type exactly over the next member or element becomes the created object
+  (S69's past-the-end [I] extended, MODEL.md 9.1's S77 [I], docs/UNCLEAR.md's [intro.object]/2 entry with probes 3 and 4); beyond the
+  complete object a stop as before. Steps 2 to 5: an attribute-specifier-seq made only of alignment-specifiers in both parsers
+  (`Parse.alignSpecs`, `alignsAt`, `skipAligns`; C++ the same), `alignas ( nofun-type-id )` recorded as the expression `alignof (
+  nofun-type-id )` ([dcl.align]/3; `int()` no nofun-type-id, [dcl.name]/1), at the start of a simple-declaration or member-declaration
+  ([dcl.pre]/4, [class.mem.general]/18; `withAligns`, `leadNone`), after a declarator-id ([dcl.meaning.general]/1; `declaratorA`,
+  `declaratorAN`), after a class-key in a class-head and in `class-key attribute-specifier-seq identifier ;` ([class.pre]/2,
+  [dcl.type.elab]/2; `startsClassDef.classHeadShape`, `isClassFwd.fwdShape`), recorded on `VarDecl.aligns`, `MemberDecl.aligns`,
+  `ClassDef.aligns`, `Stmt.classFwd` and the new `TopDecl.classFwd` (only with specifiers), no event, read or schema field; ill-formed
+  with the rule in the message after a decl-specifier, a ptr-operator or an array declarator, on a function, a typedef-name (an
+  alias-declaration's too), an enumeration, a bit-field, a parameter or a handler's variable ([dcl.align]/1), without declarators, on
+  another kind of declaration and on an elaborated-type-specifier of another form ([dcl.type.elab]/3); `[[ ]]`, an ellipsis, a
+  condition-declaration, a member class's non-defining declaration and a reference (CWG3024) stop. Semantic analysis
+  (`Env.alignOfSpecs`, `alignNotWeaker`, `alignVar`, `alignFwd`, `alignStaticRedecl`; C++ the same): /2 (an integral constant
+  expression, an alignment value: a power of two up to the policy's 2^28, `maxAlignment`, DESIGN.md component 1), /3, /4 (the
+  strictest nonzero), /5 (variables, members, classes), /6 for a class's declarations against its definition in both orders
+  (`Env.fwdAligns`, `ClassInfo.alignSpec`) and a static data member's declaration in its class against its definition outside it
+  (`StaticInfo.aligned`, `.align`); [I] `alignas(0)` alone counts as no alignment-specifier (docs/UNCLEAR.md), [I] two non-defining
+  declarations are compared only through the definition (the letter of /6, CWG2223). Layout (`Types.lean`, the top of `sema.cpp`): a
+  member aligned to the larger of its type's and its specifiers' alignment (`Field.align`), a class's specifiers raising its alignment
+  and nvalign but not dsize or nvsize (`classAlign`), every form checked against Clang 21 and GCC 16 (`alignas-layout.cpp`). The
+  machine: a variable's storage aligned to its declared alignment (`Program.objAligns`, `Alloc.declAlign`, `storageBaseAlign`), so
+  `alignas(int) unsigned char buf[4]; new (buf) int(3)` runs and a misaligned placement in such a buffer is undefined. A new-expression
+  or delete-expression of a type with new-extended alignment stops (`newExtendedNew`, `newExtendedDelete`; [expr.new]/20,
+  [expr.delete]/9: before S77 no type of the subset had one, now the unaligned functions would be selected), but a new-placement of
+  one pointer argument. Behaviour: the snapshot of both tools on every earlier program and probe is unchanged but
+  `later-alignas.cpp` (a stop), now `alignas-class.cpp`, exit 1. `Formal/AlignSpec.lean` (`fieldStep_noAlign`, `shiftStep_noAlign`,
+  `nvPart_noAlign`, `classLayout_noAlign`, `unionLayout_noAlign`, `skipAligns_none`, `alignsAt_none`, `alignSpecs_none`,
+  `startsClassDef_old`, `isClassFwd_old`, `startsUnnamedBase_old`, `isAliasDecl_old`, `withAligns_nil`, `leadNone_nil`,
+  `alignSpecs_alignas_cons`, `alignsAt_nil_same`, `alignOfSpecs_nil`, `alignFwd_nil`, `alignVar_none`) and `Formal/ViewRest.lean`
+  (`nonAllocPath_some`, `nonAllocTail_s76`, `viewTarget_past`) prove the cheap properties; `Formal/Classes.lean`'s `fieldStep_offset`,
+  `fieldStep_aligned`, `fieldStep_bit` and `Formal/CastLife.lean`'s `storageBaseAlign_old` restated; `constInit_mono` and every other
+  proof hold unchanged. Catalogue: `alignas-type-appertainment`, `alignas-entity-not-allowed`, `alignas-redeclaration`,
+  `alignas-elaborated-type-specifier`, `alignas-without-declarator`, `alignas-less-strict` (GCC), `alignas-member-without-declarator`
+  (Clang and GCC), `alignas-class-head-strictest` (GCC), `alignas-function-type-expression` (Clang). docs/UNCLEAR.md: new,
+  [dcl.align]/1, /5 (references, CWG3024), /4 with /6 (`alignas(0)`), /6 (two non-defining declarations, CWG2223); updated, the
+  [intro.object]/2 past-the-end entry, the S76 values entry and the partly reused subobject (CWG list rechecked: revision 121c).
+- Next: new-extended alignment (S77's step 6, not done): a new-expression whose allocated type, or whose array's element type, has
+  new-extended alignment ([basic.align]/3: beyond 16, the policy's default new alignment) passes `std::align_val_t(alignof(T))` after
+  the size, with [expr.new]/20's two resolutions (without the alignment argument if none matches; for a type without new-extended
+  alignment, with it added if none matches without), the nothrow forms too (`Env.selectAlloc`, `replaceableForm`), the machine
+  allocating as S65's aligned forms (`Alloc.align`, `Alloc.storageAlign`), and the delete-expression and the exception path preferring
+  the deallocation functions with a `std::align_val_t` parameter ([expr.delete]/9, [expr.new]/29, /30; `Env.usualDealloc`,
+  `usualDeallocArray`, `placementDealloc`; MODEL 14's S65 [D] that no deallocation function of the subset has one changes), so the
+  stops `newExtendedNew`, `newExtendedDelete` go (`later-alignas-new-extended.cpp`, `-delete`, `-array`); without `<new>` the
+  implicit declarations of [basic.stc.dynamic.general]/2 include the aligned forms (MODEL 3's [D]: no `FunId`); the array cookie of an
+  over-aligned element type is `max(sizeof(std::size_t), alignof(T))` already (S67), to be checked against `operator delete[]` of `new
+  S[2]` in Clang's and GCC's binaries; constant mode as S63's and S64's. Then what of S70's stops S76 leaves: the reads of created
+  objects whose values would come from bytes with values (`later-operator-new-non-allocating-other-type.cpp`, `-zero-bytes`,
+  `-array-new-value-init`, `-after-pseudo-destructor-read`), which wait for object representations; an object the maximal array would
+  end beyond its first element and unions among the objects a creation ends (`later-operator-new-non-allocating-beyond-first-element.cpp`,
+  `-union-member`), if a sound rule appears; a past-the-end argument beyond the complete object
+  (`later-operator-new-non-allocating-past-end-beyond-object.cpp`); then S69's (a region beyond the complete object,
   `later-storage-reuse-beyond-object.cpp`, the draft naming no rule; the partly reused subobject, also base class subobjects,
   bit-fields and empty base class subobjects outside a reuse, `later-storage-reuse-base-not-reused.cpp`, `-bit-field-not-reused`,
-  `later-placement-new-base-subobject-empty-old.cpp`, only if the draft or CWG settles it; the alignment of automatic and static
-  arrays of unsigned char, `later-placement-new-unsigned-char-storage.cpp`, with `alignas`, new-extended alignment and
-  [expr.new]/20's aligned resolution); then object
+  `later-placement-new-base-subobject-empty-old.cpp`, only if the draft or CWG settles it); the alignment-specifiers S77 leaves as
+  stops (a reference, CWG3024, `later-alignas-reference.cpp`; a condition-declaration, with conditions that declare variables,
+  `later-alignas-condition.cpp`; a member class's non-defining declaration, `later-alignas-member-class-declaration.cpp`; packs, with
+  templates); then object
   representations through `unsigned char` (byte-level cells, DESIGN.md step 4), which S70's stops wait for:
   `later-type-access-int-as-unsigned-char.cpp`, `-int-as-char`, `-bool-as-unsigned-char`, `later-operator-new-non-allocating-other-type.cpp`,
   `-zero-bytes`, `later-implicit-object-representation.cpp`, `later-storage-reuse-unsigned-char-representation.cpp`, pointer arithmetic
-  through `unsigned char*` (docs/UNCLEAR.md's [expr.add]/6 entry); then `std::launder` (`later-placement-new-launder.cpp`), with
+  through `unsigned char*` (docs/UNCLEAR.md's [expr.add]/6 entry); then the predefined macros of [cpp.predefined] (`__cplusplus`,
+  `__STDCPP_DEFAULT_NEW_ALIGNMENT__` and the others: neither preprocessor predefines any yet), and attributes other than
+  alignment-specifiers (`[[ ... ]]`, `later-alignas-attribute.cpp`); then `std::launder` (`later-placement-new-launder.cpp`), with
   `std::memcpy`, `std::bit_cast` and `std::byte` (with `<cstddef>`'s operators, function templates) if the subset reaches them; then
   [expr.add]/6 for subtraction (`ptrDiff` carries no type yet); then the library's unit of `<new>` for `std::bad_array_new_length` without the header
   (`later-new-array-bad-length-without-header.cpp`), with the library units preprocessed with the program's include guards of the

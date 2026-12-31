@@ -2711,6 +2711,19 @@ int* q = static_cast<int*>(operator new(sizeof(int), &p.a + 1)); *q = 5;` the in
 an object of another type there ends `p.b`'s lifetime (`ub-operator-new-non-allocating-past-end-other-type.cpp`). On a pointer that is
 not past the end `nonAllocAt` is S76's (`nonAllocPath_some`, `nonAllocTail_s76`).
 
+**[D]** (S77) The alignment of a variable with alignment-specifiers (DESIGN.md component 1's S69 entry, extended): semantic analysis
+records the alignment its specifiers give ([dcl.align]/4; `Program.objAligns`, C++ `Program::alignObjs`), and the machine puts it in
+the variable's allocation where it records whether the object is const, at the end of its initialization (`markConst`, `Alloc.declAlign`;
+C++ `Machine::markConst`, `Alloc::declAlign`), automatic, static, block static and static data member alike; the start of such a
+storage root is aligned to the larger of its type's alignment and it (`storageBaseAlign`), so S69's `alignCase` gives placement
+new-expressions and S70's non-allocating calls in it their verdicts: `alignas(int) unsigned char buf[4]; new (buf) int(3)` runs
+(`alignas-variable-placement.cpp`), at an offset no multiple of the smaller alignment undefined (`ub-alignas-placement-misaligned.cpp`,
+`ub-alignas-static-placement-misaligned.cpp`), a pointer from `void*` there unspecified ([expr.static.cast]/12,
+`unspecified-alignas-non-allocating-misaligned.cpp`), and a weaker alignment than the object's a stop as before. A class's own and its
+members' alignment-specifiers are in its layout (MODEL 10), so temporaries, new-expressions' objects and subobjects follow without
+change. Considered: setting it where the allocation is made (the allocations do not know their objects there) and an `Obj` field on
+`Alloc`. `Formal/CastLife.lean`'s `storageBaseAlign_old` restated for allocations without `Alloc.declAlign`.
+
 **[D]** (S65) Zero-initialization before aggregate initialization (S64's found, not fixed, now fixed): an element or member
 copy-initialized from `{}` whose class has a user-provided default constructor, or initialized by an initializer-clause through
 a user-provided constructor, is not zero-initialized ([dcl.init.general]/9.1): the step `TExpr.uninit` marks it (C++ `TK::Uninit`),
@@ -4281,6 +4294,18 @@ type data, identity of empty subobjects). They become the generated invariant
 checker for layout. Their model omits bit-fields, unions and virtual primary
 bases; those need conditions of our own.
 
+**[D]** (S77) Alignment-specifiers in the layout (`Types.lean`, mirrored at the top of `src/lang/sema.cpp`), as Clang 21 and GCC 16
+lay classes out (probed on every form, `tests/run/alignas-layout.cpp`; they agree): a data member that is not a bit-field is placed
+at an offset aligned to the larger of its type's alignment and the alignment its specifiers give (`Field.align`, `fieldStep`), which
+the class's alignment covers; a class's own specifiers (`classAlign`) raise its alignment and its nvalign, and so its size, rounded up
+to it, but not its data size or non-virtual size, so the members of a class derived from one that is not POD for the purpose of layout
+still take its tail padding (`struct alignas(16) A { A() {} char c; }; struct B : A { char d; };`: `d` at offset 1, `sizeof(B)` 16), an
+empty class with `alignas(8)` is empty and of size 8 (a base at offset 0 under a derived class's first member), a union's alignment and
+size likewise (`unionLayout`), and an anonymous union member, a virtual base class and an array of over-aligned elements follow from
+these. `Formal/AlignSpec.lean`: without specifiers the layout is S76's (`classLayout_noAlign`, `unionLayout_noAlign`, `nvPart_noAlign`,
+`fieldStep_noAlign`, `shiftStep_noAlign`); `Formal/Classes.lean`'s `fieldStep_offset`, `fieldStep_aligned` restated with the member's
+alignment, `fieldStep_bit` for bit-fields, which have no specifiers.
+
 ## 11. Class member lookup
 
 **[D]** [class.member.lookup]: `S(N, C)` is a pair (declaration set, subobject
@@ -5829,6 +5854,50 @@ Destructors and the end of lifetimes (`destroyObj`, `fullExprD` and `destroyAll`
   storage, or becoming the object of the type with exactly the first one's storage, their values unknown where the bytes had values
   (`Alloc.repr`, a read stopping) (MODEL.md 9.1's S76 [D] and [I], 9.4's S76 [I]). What the machine decides: the choice at the first
   operation through a type (as S70), the objects it ends and the values' marks.
+- **[D]** (S77) Alignment-specifiers ([dcl.attr.grammar]/1, [dcl.align]). *Parsing* (both parsers): an attribute-specifier-seq made
+  only of alignment-specifiers (`Parse.alignSpecs`, `alignsAt`; C++ `alignsAt`) is taken where it may appertain to an entity
+  [dcl.align]/1 allows: at the start of a simple-declaration or member-declaration (each entity its declarators declare, [dcl.pre]/4,
+  [class.mem.general]/18), after a declarator-id ([dcl.meaning.general]/1; `declaratorA`, `declaratorAN`, C++ `declaratorA`,
+  `declAlignFrom`), after the class-key of a class-head ([class.pre]/2) and of `class-key attribute-specifier-seq identifier ;`
+  ([dcl.type.elab]/2); `alignas ( nofun-type-id )` is recorded as the expression `alignof ( nofun-type-id )` ([dcl.align]/3), taken as
+  sizeof takes its type-id ([dcl.ambig.res]/2: `alignas(int())` is the constant-expression `int()`, catalogue
+  `alignas-function-type-expression`), `alignas ( constant-expression )` as its conditional-expression; neither is evaluated by the
+  parser. The specifiers are recorded with what they appertain to: `VarDecl.aligns`, `MemberDecl.aligns`, `ClassDef.aligns`, and for
+  a class's declaration that is not a definition `Stmt.classFwd`'s last field and the new `TopDecl.classFwd` (only when it has
+  specifiers, so every earlier tree is unchanged); C++ `alignsFrom`/`alignsN` into `Ast::aligns`, `TopDecl::fwdClass`, a `ClassFwd`
+  statement's `declsFrom`/`declsN`. No event, read or schema field: an alignment-specifier names nothing and is found by no lookup, and
+  what semantic analysis needs is its expression, whose names the parser binds as any expression's (every log of a program without
+  `alignas` is unchanged, and so is the log of every program the snapshot has). Ill-formed with the rule in the message: after a
+  decl-specifier (the type, [dcl.spec.general]/1), a ptr-operator ([dcl.ptr]/1, [dcl.ref]/1, [dcl.mptr]/2) or an array declarator
+  ([dcl.array]/3), on a function, a typedef-name (an alias-declaration's included, `isAliasDecl` taking `using T alignas(8) = int;`), an
+  enumeration ([dcl.enum]/1), a bit-field ([class.bit]/1), a parameter ([dcl.fct]/2) or an exception-declaration's variable
+  ([dcl.align]/1), at the start of a declaration without declarators ([dcl.pre]/1, [class.mem.general]/18; an anonymous union member
+  included), of another kind of declaration, and on an elaborated-type-specifier of another form ([dcl.type.elab]/3). Stops: `[[ ... ]]`
+  (with alignment-specifiers too), an ellipsis (a pack expansion), a condition-declaration, a member class's declaration that is not a
+  definition, a variable or data member of reference type ([I], docs/UNCLEAR.md, CWG3024). *Semantic analysis* (`Env.alignOfSpecs`,
+  C++ `alignOfSpecs`): each constant-expression an integral constant expression (`intValue`, `Env.constInt`, the constant mode
+  included), its value 0 or an alignment value (a power of two up to the policy's 2^28, DESIGN.md component 1), the strictest nonzero
+  one the entity's (/4), evaluated where the declaration is (a data member's in its class's scope as declared so far, as a bit-field's
+  width); /5 against the alignment without them (`Env.alignNotWeaker`; a class's against its layout without its specifiers); /6 for
+  the redeclarations the subset has: a class's declarations `class-key attribute-specifier-seq identifier ;` against its definition, in
+  both orders (`Env.fwdAligns`, `ClassInfo.alignSpec`, `Env.alignFwd`), and a static data member's declaration in its class against its
+  definition outside it, or a constexpr one's redeclaration against its in-class definition (`StaticInfo.aligned`, `.align`,
+  `Env.alignVar`, `Env.alignStaticRedecl`). [I] A declaration whose specifiers all have the value 0 specifies no alignment and counts as
+  one without alignment-specifiers for /6 (docs/UNCLEAR.md's [dcl.align]/4, /6 entry; GCC agrees, Clang only on one of two probes).
+  [I] Two declarations of a class that are not definitions are compared only through its definition, by the letter of /6
+  (docs/UNCLEAR.md, CWG2223; GCC agrees, Clang rejects). The entity's alignment goes into its layout (MODEL 10: `Field.align`, the
+  class's `classAlign`) or, for a variable, `Program.objAligns` (C++ `alignObjs`, `alignVals`), which the machine reads (9.1's S77
+  [D]). What the machine decides: nothing about alignment-specifiers but the alignment of a variable's storage (`Alloc.declAlign`).
+  A type of the subset can now have new-extended alignment ([basic.align]/3: beyond the default new alignment, 16), for which
+  [expr.new]/20 passes the alignment to the allocation function and [expr.delete]/9 prefers a deallocation function with a
+  `std::align_val_t` parameter; until those resolutions are modelled (S77's step 6, CLAUDE.md "Next") such a new-expression or
+  delete-expression stops (`newExtendedNew`, `newExtendedDelete`; C++ `kNewExtendedNew`, `kNewExtendedDelete`;
+  `later-alignas-new-extended.cpp`, `-delete.cpp`, `-array.cpp`), so neither tool selects the unaligned functions for it, but a
+  new-placement of one pointer argument, whose first resolution finds no function of <new> and whose second is S62's non-allocating
+  form (`alignas-placement-new-extended.cpp`).
+  Catalogue: `alignas-type-appertainment`, `alignas-entity-not-allowed`, `alignas-redeclaration`, `alignas-elaborated-type-specifier`,
+  `alignas-without-declarator`, `alignas-less-strict` (GCC accepts), `alignas-member-without-declarator` (Clang and GCC accept),
+  `alignas-class-head-strictest` (GCC takes the last specifier of a class-head), `alignas-function-type-expression` (Clang rejects).
 - A pure-specifier on a destructor or another
   member function that is not virtual is ill-formed ([class.mem.general]/17); since a function is
   virtual also by overriding ([class.virtual]/1), that is decided at the class's closing brace

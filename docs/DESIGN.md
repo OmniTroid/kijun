@@ -496,7 +496,25 @@ object may follow the array cookie, so only its type's alignment). A placement n
 such storage (MODEL.md 9.1's S69 [D], `storageBaseAlign`, `alignCase`) is aligned when the type's alignment divides both that
 alignment and `s`, undefined by [basic.align]/1 when `s` is not a multiple of the smaller of the two (misaligned at every address the
 policy allows), and a stop otherwise (the alignment depends on where the implementation placed the object): `unsigned char buf[4];
-new (buf) int` stops, `struct W { int pad; unsigned char c[8]; } w; new (w.c) int` runs.
+new (buf) int` stops, `struct W { int pad; unsigned char c[8]; } w; new (w.c) int` runs. **S77**: a variable with
+alignment-specifiers is aligned to the larger of its type's alignment and the alignment they specify ([dcl.align]/4), and to nothing
+more (`Alloc.declAlign`, set with the allocation's other properties at the end of its initialization from `Program.objAligns`; C++
+`Alloc::declAlign`, `Program::alignObjs`), automatic, static, block static and static data member alike: `alignas(int) unsigned char
+buf[4]; new (buf) int(3)` runs, `alignas(4) unsigned char buf[8]; new (buf + 1) int` is undefined, `alignas(2)` before an int stops
+as before; a class's own alignment-specifiers are part of its type's alignment (component 9), so its temporaries and new-expressions'
+objects follow.
+
+**[D] (S77) Policy entry of the supported alignments**, no command-line option: the alignment values ([basic.align]/4: those of the
+fundamental types and an implementation-defined set) are the powers of two up to 2^28 (`maxAlignment` in `Types.lean`, `alignmentValue`;
+C++ `Sema::maxAlignment`), and every one of them is supported in every context ([dcl.align]/2: "the implementation does not support that
+alignment in the context of the declaration"; [basic.align]/3, /9): variables with static, automatic and dynamic storage duration,
+data members and classes. 2^28 is the largest GCC 16 accepts for an object with static storage duration on x86-64 ELF ("requested
+alignment '536870912' exceeds object file maximum 268435456", and "exceeds maximum" in the other contexts); Clang 21 accepts up to 2^32
+("requested alignment must be 4294967296 bytes or smaller"); both accept 2^28 for automatic, static and dynamic objects, members and
+classes (probed, S77; an automatic object that large overflows the default stack at run time, which is no matter of the policy). A
+larger power of two is ill-formed as unsupported, any other value as no alignment value. `alignof(std::max_align_t)` (16 on x86-64
+Linux, 8 on arm64 Darwin, [basic.align]/2) and the default new alignment (16, S67's entry) are unchanged; [cpp.predefined]'s
+`__STDCPP_DEFAULT_NEW_ALIGNMENT__` is not predefined yet (no macro is).
 
 **[D] (S75) Policy entry of the start of an array new-expression's array object**, no command-line option: the allocation function's
 result (S67's entry: the default new alignment, 16, or the alignment argument) plus the array allocation overhead (the Itanium array
@@ -529,7 +547,7 @@ type, whose indeterminate and erroneous values [basic.indet]/2 lets be carried (
   implementation-defined set): every power of two that `std::size_t` represents (`validAlignment`; C++
   `Machine::validAlignment`). An alignment argument of an allocation function that is not one (`0`, `3`) is undefined. Clang's
   and GCC's binaries (libc++, libstdc++) throw `std::bad_alloc` for `3` and `0` (probed, S65); GCC accepts `alignas` up to
-  2^28, Clang more, which the subset cannot write.
+  2^28, Clang more (S77's entry: the alignments `alignas` may specify, every power of two up to 2^28).
 - *The nothrow forms never fail* (S63's entry: allocation never fails), so `operator new(std::size_t, const std::nothrow_t&)`
   and the other nothrow forms never return null ([new.delete.single]/6); the null result of [expr.new]/22 is reached only
   through an invalid bound ([expr.new]/8.2.1), where no allocation function is called.
@@ -1005,6 +1023,11 @@ constant-evaluated, constant and not.
   or where unions are involved. The created objects' values where the bytes had values are not decided ([intro.object]/13 is silent):
   their cells are marked (`Alloc.repr`, C++ `Cell::repr`), a read of one stops (object representations, build order step 4), a write
   ends the mark. Considered: keeping S70's stop at the choice (MODEL.md 9.1's S76 [D] and [I], 9.4's S76 [I]).
+- **[D]** (S77) A pointer argument of a non-allocating call past the end of an object: the region is S70's at the address the
+  pointer represents, the empty set never chosen (it points to no object), the choice `viewChoose`'s, so an object of the type exactly
+  over the next member or element becomes it (S69's past-the-end [I] extended; MODEL.md 9.1's S77 [I]). And the alignment of a
+  variable with alignment-specifiers (`Alloc.declAlign`, component 1's S69 entry): the machine needed nothing else, the layouts
+  giving classes and members their alignments (component 9).
 - Angelic rules (implicit object creation, integer-to-pointer) use
   candidate-set narrowing.
 - Evaluation contexts form a stack ([expr.const.reflect]/5). Effects on the
@@ -1073,7 +1096,11 @@ one for a shared virtual base class subobject (MODEL 14). The layout also record
 is a bit-field and which memory location it belongs to, which the machine uses
 to reduce stored values to the width and to detect unsequenced accesses. A union
 object's first cell records its active member, which the machine checks on every
-access and sets where a member's lifetime begins. Semantic
+access and sets where a member's lifetime begins. S77: alignment-specifiers ([dcl.align]) enter the
+layout as Clang and GCC apply them (probed on every form): a data member is placed at an offset aligned to the larger of its type's
+alignment and its specifiers' (`Field.align`), and the class's own specifiers raise its alignment and nvalign, so its size, but not
+its data size or non-virtual size, so a derived class's members still take the tail padding of a base that is not POD for the purpose
+of layout (`classLayout`'s and `unionLayout`'s `classAlign`; `Formal/AlignSpec.lean`: without specifiers the layout is S76's). Semantic
 analysis uses it for `sizeof` and `alignof`; the machine uses the same table to
 find the cells of a subobject and the address a pointer represents, so that
 pointer comparison follows [expr.eq]/4 on the target's layout.
@@ -1508,7 +1535,8 @@ Where the work actually stands, and what was deliberately done out of order:
   placement new-expressions and non-allocating calls in arrays of unsigned char array new-expressions create (S75), and
   non-allocating calls at base class subobjects, beside objects placed in the region's storage and over bytes with values, the
   objects created there whatever their bytes hold and only their reads before a write waiting for step 4's object representations
-  (S76), and so is
+  (S76), and non-allocating calls at past-the-end pointers, with alignment-specifiers of variables, data members and classes in
+  their layouts and in the machine's alignment of complete objects (S77), and so is
   overloading of functions, member functions,
   constructors and assignment operators (S3, S4); templates are not.
 - Step 1 is built for what the subset uses (S6):
