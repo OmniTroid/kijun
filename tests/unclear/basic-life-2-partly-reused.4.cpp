@@ -2,7 +2,7 @@
 // Observed with clang version 21.1.8 and g++ (GCC) 16.2.0 on x86-64 Linux, 2026-12-30:
 // clang++: accepted, exit 1 (-O0, -O2; the sanitizers report nothing)
 // g++: accepted, exit 1 (the same)
-// kijun: not in the reference yet (a placement new-expression into storage of an object of a class with base classes, S69's stop)
+// kijun: not in the reference yet (a placement new-expression into storage of an object of a class with base classes, S69's stop); since S74 not in the reference yet at d.b (partlyStop: d.B does not overlap the float)
 #include <new>
 struct B { int b; };
 struct D : B { int d; };

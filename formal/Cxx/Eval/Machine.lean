@@ -1457,8 +1457,11 @@ def checkEnded (a : Alloc) (l : Loc) : M Unit := do
 
 /-- S61: the first object of class type at or below (`strict`: below) the canonical path `p`, in the order of `Alloc.ended`,
 whose lifetime an explicit destructor call ended and which the destruction of the object at `p` destroys: not one within a
-member of a union, which no destructor destroys ([class.dtor]/13, S60); `none` if there is none. -/
+member of a union, which no destructor destroys ([class.dtor]/13, S60); `none` if there is none. S74: the object at `p` itself first
+where it has an entry (not `strict`), so that the rule cited is its destructor's ([basic.life]/11 for a non-trivial one) when a reuse
+ended it and its subobjects of class type too (before S74 the latest entry, a base class subobject's then). -/
 def endedWithin (L : Layouts) (a : Alloc) (p : List Nat) (strict : Bool) : Option (List Nat) :=
+  if !strict && a.ended.contains p && (match L.typeAt a.ty p with | .classT _ => true | _ => false) then some p else
   a.ended.find? fun q => p.isPrefixOf q && (!strict || q.length > p.length) &&
     (match L.typeAt a.ty q with | .classT _ => true | _ => false) && (unionSteps L a.ty p (q.drop p.length)).isEmpty
 
@@ -1651,8 +1654,13 @@ records the construction of a class derived from `cls` begun, before `cls`'s con
 def checkVirtual (l : Loc) (cls : Lookup.ClassId) (ptr : Bool) : M Unit := do
   if (← get).constPhase then return
   let L := (← get).layouts
-  let live := (← getAlloc l.alloc).live
-  let r ← if live then readDyn l else pure none
+  let a ← getAlloc l.alloc
+  let live := a.live
+  -- S74: an object a reuse of its storage ended, or one within one (`endedCase`, [basic.life]/7, /8), as outside its lifetime
+  -- (before S74 its record read; no class with a virtual base class was in reused storage before S74); a subobject of a partly
+  -- reused one a stop
+  if live && endedCase a l.path == some true then partlyStop
+  let r ← if live && endedCase a l.path != some false then readDyn l else pure none
   match r with
   | none =>
     if ptr then ub "[conv.ptr]/3, [basic.life]/7" "a pointer to an object outside its lifetime converted to a pointer to a virtual base class or a base class of one"
@@ -2614,6 +2622,54 @@ def normStart (p : Ptr) : M Ptr := do
     | _, _ => pure p
   | _ => pure p
 
+/-- S74: the array-to-pointer conversion ([conv.array]/1) of a glvalue of the array type `T` (cv-unqualified) designating the start of
+the region of a call of a non-allocating form (`Alloc.viewOf` of allocation `a`; MODEL.md 9.1's S74 [D], 9.4's S74 [I]; before S74 a
+stop): `.inl` the conversion's result, or `.inr b` the allocation whose start `decayStart` reads as S73 does. The empty set
+([new.delete.placement]/2: "Returns: ptr"): the glvalue designates the object the pointer argument points to or an object of a type
+similar to `T` pointer-interconvertible with it ([expr.static.cast]/12, the conversion from `void*` that formed the glvalue's pointer;
+`interconvertible`, as `viewTarget`), which the conversion's result points to the first element of; not an array's first element,
+which is not pointer-interconvertible with the array ([basic.compound]/5); storage whose duration ended as `decayAt`'s former
+treatment; the start of an allocation function call's storage, which S73 resolves (`.inr`, as `viewTarget` leaves it to S68). The
+empty set's choice is then made (`Alloc.viewOf`'s flag). Already made for an earlier operation, and none such: undefined where
+`kEmpty` holds of the argument's object (the earlier operations used it or one at its start; [intro.object]/10's chain, MODEL.md 9.4's
+S73 [I]), else a stop. Not made: implicit object creation's choice for `T` (`viewChoose`): the maximal array of `T` in the array of
+unsigned char providing storage, undefined where no object of `T` can be created there, S70's stops otherwise; `.inr a`, `a` holding
+the objects, whose start `decayStart` reads by `startObjs` (S73's case (b): the first element of its first element). -/
+def viewDecay (a : Nat) (T : Ty) : M (Ptr ⊕ Nat) := do
+  let al ← getAlloc a
+  let some (p, done) := al.viewOf | return .inr a
+  let L := (← get).layouts
+  let markDone : M Unit := do
+    let al ← getAlloc a
+    if let some (q, false) := al.viewOf then
+      modify fun st => { st with allocs := st.allocs.set! a { al with viewOf := some (q, true) } }
+  match allocOf p, objectPath p with
+  | some b, some path =>
+    let bl ← getAlloc b
+    if bl.live && bl.call.isSome && path == [] then
+      markDone
+      return .inr b
+    let sub := L.typeAt bl.ty path
+    if !bl.live then
+      markDone
+      return .inl (.elem b path 0 (arrayLen sub))
+    match (interconvertible L bl.ty path).find? (fun q => Overload.similar (unqual (L.typeAt bl.ty q)) T) with
+    | some q =>
+      markDone
+      return .inl (.elem b q 0 (arrayLen (L.typeAt bl.ty q)))
+    | none =>
+      if done then
+        if kEmpty L unqual normAccess sub 1 T then
+          ub "[conv.array]/1, [expr.static.cast]/12, [intro.object]/10" "an array-to-pointer conversion of a glvalue at the start of the region of a call of a non-allocating form, implicit object creation having created no object there for an earlier operation, where no object of a type similar to its type is or can be: the object the pointer argument points to is neither nested within such an object nor contains it"
+        stop (.notYet "an array-to-pointer conversion of a glvalue designating the start of the region of a call of a non-allocating form, of an array type no object the pointer argument points to or is pointer-interconvertible with has, after implicit object creation chose to create no object there for an earlier operation, is not in the reference yet")
+      match ← viewChoose a T false with
+      | some q =>
+        match allocOf q, objectPath q with
+        | some c, some qp => return .inl (.elem c qp 0 (arrayLen (L.typeAt (← getAlloc c).ty qp)))
+        | _, _ => stop (.internal "the empty set's pointer for an array-to-pointer conversion")
+      | none => return .inr a
+  | _, _ => stop (.internal "the pointer argument of a non-allocating call's region")
+
 /-- S73: `decayStart`'s case (a): implicit object creation's choice for the array type `T` of `sz` bytes in the storage `a` of an
 allocation function call for `size` bytes holding no object, the maximal array of `T` (`implicitChoose`); the result the pointer to
 the first element of its first element, a pointer other than the start (`markArith`). Undefined where no object of `T` fits. -/
@@ -2634,16 +2690,13 @@ objects, implicit object creation's or a placement new-expression's, the object 
 (`startObjs`); none there, the choice revised (`implicitRevise`) or, for the scalar a placement new-expression created first whose
 maximal array is of `ty`, that array (`implicitAround`); otherwise undefined where no set of implicitly created objects gives one
 with the earlier operations defined (`kEmpty`), else a stop; (c) reused by a placement new-expression of another type
-(`Alloc.reusedBy`), the same for the object there now (`curAlloc`), whose lifetime the earlier objects' ended. -/
-def decayStart (a0 : Nat) (ty : Ty) : M Ptr := do
-  let a ← curAlloc a0
+(`Alloc.reusedBy`), the same for the object there now (`curAlloc`, `a`; `a0` the call's own allocation), whose lifetime the earlier
+objects' ended. -/
+def decayStartAt (a0 a : Nat) (T : Ty) : M Ptr := do
   let al ← getAlloc a
   let L := (← get).layouts
   let t := (← get).target
-  let T := unqual ty
   let n := arrayLen T
-  if al.viewOf.isSome then
-    stop (.notYet "an array-to-pointer conversion of a glvalue designating the start of the region of a call of a non-allocating form operator new(std::size_t, void*) or operator new[](std::size_t, void*) is not in the reference yet")
   let size := ((← getAlloc a0).call.map (·.1)).getD 0
   let sz := (L.sizeAlign t T).1
   if al.noObj then return ← decayChoose a T sz size
@@ -2680,6 +2733,17 @@ def decayStart (a0 : Nat) (ty : Ty) : M Ptr := do
     if let some w := reviseCase al (L.typeAt al.ty first) then
       stop (.notYet s!"an array-to-pointer conversion of a glvalue designating the start of storage an allocation function returned, of another array type than the objects implicit object creation created there, {w}")
     stop (.notYet "an array-to-pointer conversion of a glvalue designating the start of storage an allocation function returned, of another array type than the objects created there, of which implicit object creation may have created one containing them ([intro.object]/2, /13), is not in the reference yet")
+
+/-- S73's `decayStart` (its cases in `decayStartAt`), S74: the region of a call of a non-allocating form (`Alloc.viewOf`) by `viewDecay`
+first (before S74 a stop); every other allocation as before (`Formal/ReuseBases.lean`'s `decayStart_noView`). -/
+def decayStart (a0 : Nat) (ty : Ty) : M Ptr := do
+  let T := unqual ty
+  let a ← curAlloc a0
+  if (← getAlloc a).viewOf.isSome then
+    match ← viewDecay a T with
+    | .inl r => pure r
+    | .inr b => decayStartAt b (← curAlloc b) T
+  else decayStartAt a0 a T
 
 /-- S73: the array-to-pointer conversion ([conv.array]/1) of a glvalue of the array type `ty` designating `loc`: at the start of
 the storage of an allocation function call within its duration, `decayStart`; otherwise the pointer to the first element of the
@@ -3684,26 +3748,76 @@ structure RegionObj where
   ty : Ty
   partly : Bool
 
+/-- S74: how a walk of an object's storage (`overlapObjs`, `exactObjs`) reaches a subobject: a complete object, a member subobject
+or an array element (`obj`, a most derived object, its size its type's, [intro.object]/6); a base class subobject (`base`, the
+non-virtual part of its class: its size the class's non-virtual size, Itanium's nvsize (`ClassLayout.dsize`), not its type's,
+which a derived class's members may lie within, [class.derived.general]/5's unspecified layout read by the policy (DESIGN.md
+component 1, `Types.lean`); zero for an empty class, which an Itanium base class subobject of it occupies no byte of, [intro.object]/8;
+its virtual base classes in the most derived object only, [class.mi]/6); a bit-field of width `w` from bit `sh` of the byte at its
+offset (`bits`; [intro.memory]/3, [intro.object]/8: it occupies those bytes in part, and has no address, [class.bit]/3). -/
+inductive Part where
+  | obj
+  | base
+  | bits (sh w : Nat)
+deriving DecidableEq, Inhabited, Repr
+
+/-- S74: the number of bytes of storage of the subobject `Part` says, of type `ty` (`Part`). -/
+def partSize (t : Target) (L : Layouts) : Part → Ty → Nat
+  | .obj, ty => (L.sizeAlign t ty).1
+  | .base, .classT id => match L.cls? id with
+    | some c => if c.empty then 0 else c.dsize
+    | none => 0
+  | .base, ty => (L.sizeAlign t ty).1
+  | .bits sh w, _ => (sh + w + 7) / 8
+
+/-- S74: the subobjects of an object of class `c` at path `path` and offset `off` of the storage root, which is `nv` a base class
+subobject (its non-virtual part), for the storage walks: its base class subobjects but the places of its virtual base classes
+(`ClassLayout.isVirtualSlot`: no storage of their own in the object), at their offsets (`base`); its non-static data members, a
+bit-field as `bits`; and, where it is a most derived object (not `nv`), its virtual base class subobjects, one each, at their
+canonical paths (`Layouts.canon`: index `members.length + j`) and offsets (`ClassLayout.vbaseOffsets`). -/
+def classKids (c : ClassLayout) (nv : Bool) (path : List Nat) (off : Nat) : List (List Nat × Ty × Nat × Part) :=
+  (c.members.zipIdx.filterMap fun (mt, k) =>
+    if c.isVirtualSlot k then none
+    else if k < c.bases then some (path ++ [k], mt, off + c.offsets.getD k 0, .base)
+    else match c.widths.getD k none with
+      | some w => some (path ++ [k], mt, off + c.offsets.getD k 0, .bits (c.bitShifts.getD k 0) w)
+      | none => some (path ++ [k], mt, off + c.offsets.getD k 0, .obj)) ++
+  (if nv then [] else c.vbases.zipIdx.map fun (v, j) =>
+    (path ++ [c.members.length + j], .classT v, off + c.vbaseOffsets.getD j 0, .base))
+
+/-- S74: member `k` of a union of class `c` (its active member) at path `path` and offset `off`, for `overlapObjs`: `bits` for a
+bit-field. -/
+def unionKid (c : ClassLayout) (k : Nat) (mt : Ty) (path : List Nat) (off : Nat) : List Nat × Ty × Nat × Part :=
+  (path ++ [k], mt, off + c.offsets.getD k 0,
+    match c.widths.getD k none with
+    | some w => .bits (c.bitShifts.getD k 0) w
+    | none => .obj)
+
 /-- S69: the objects within their lifetime of allocation `al` that overlap the bytes from `s` to `e` of its storage root, from
 the object at `path` of type `ty` at offset `off` of the root's storage, with whether a subobject within its lifetime of that
 object lies outside them: not those an explicit destructor call, a pseudo-destructor call or a reuse ended (`endedAlong`), of a
-union its active member only ([class.union.general]/2). An error names what the walk does not model: a class with base classes
-(their subobjects' storage, empty ones of zero size, [intro.object]/10), a bit-field (no address of its own, [class.bit]/3). -/
+union its active member only ([class.union.general]/2). S74: reached as `part` says (`Part`): base class subobjects
+([intro.object]/2: potentially-overlapping, /7) and bit-fields walked too (`classKids`, `unionKid`; before, an error each), a base
+class subobject of zero size occupying no byte of the storage, so no reuse ends its lifetime ([basic.life]/2: "the storage which the
+object occupies ... is reused"; MODEL.md 9.1's S74 [I], docs/UNCLEAR.md) and it counts as a subobject outside the region (its
+containing object `Alloc.partly`); a bit-field overlapping where one of its bits lies in the region's bytes. An error names what the
+walk does not model: an incomplete class, objects nested too deeply. -/
 def overlapObjs (t : Target) (L : Layouts) (al : Alloc) (s e : Nat) :
-    Nat → List Nat → Ty → Nat → Except String (List RegionObj × Bool)
-  | 0, _, _, _ => .error "objects nested too deeply"
-  | f + 1, path, ty, off =>
-    let sz := (L.sizeAlign t ty).1
+    Nat → List Nat → Ty → Nat → Part → Except String (List RegionObj × Bool)
+  | 0, _, _, _, _ => .error "objects nested too deeply"
+  | f + 1, path, ty, off, part =>
+    let sz := partSize t L part ty
     if endedAlong al path then .ok ([], false)
+    else if part == .base && sz == 0 then .ok ([], true)
     else if off + sz ≤ s || e ≤ off then .ok ([], true)
     else do
-      let kids : List (List Nat × Ty × Nat) × Bool ← match ty with
+      let kids : List (List Nat × Ty × Nat × Part) × Bool ← match ty with
         | .array _ et n =>
           let es := (L.sizeAlign t et).1
           if es == 0 then pure ([], false) else
           let lo := if s > off then (s - off) / es else 0
           let hi := min n ((e - off + es - 1) / es)
-          let inside := (List.range' lo (hi - lo)).map fun i => (path ++ [i], et, off + i * es)
+          let inside := (List.range' lo (hi - lo)).map fun i => (path ++ [i], et, off + i * es, Part.obj)
           -- the elements outside the region: within their lifetime unless each has an entry of its own
           let outsideN := n - (hi - lo)
           let endedOut := (al.ended.filter fun q => q.length == path.length + 1 && path.isPrefixOf q &&
@@ -3713,47 +3827,53 @@ def overlapObjs (t : Target) (L : Layouts) (al : Alloc) (s e : Nat) :
           match L.cls? id with
           | none => .error "an object of an incomplete class"
           | some c =>
-            if c.bases > 0 || !c.vbases.isEmpty then .error "an object of a class with base classes"
-            else if c.widths.any (·.isSome) then .error "an object of a class with bit-fields"
-            else if c.isUnion then
+            if c.isUnion then
               match al.cells[L.cellIndex al.ty path]? with
               | some (some (.int v)) =>
                 let k := v.toNat
                 match c.members[k]? with
-                | some mt => pure ([(path ++ [k], mt, off + c.offsets.getD k 0)], false)
+                | some mt => pure ([unionKid c k mt path off], false)
                 | none => pure ([], false)
               | _ => pure ([], false)
-            else pure ((c.members.zipIdx.map fun (mt, k) => (path ++ [k], mt, off + c.offsets.getD k 0)), false)
+            else pure (classKids c (part == .base) path off, false)
         | _ => pure ([], false)
-      let rs ← kids.1.mapM fun (q, kt, ko) => overlapObjs t L al s e f q kt ko
+      let rs ← kids.1.mapM fun (q, kt, ko, kp) => overlapObjs t L al s e f q kt ko kp
       let outside := kids.2 || rs.any (·.2)
       pure ({ path := path, off := off, size := sz, ty := ty, partly := outside } :: (rs.map (·.1)).flatten, outside)
 
+/-- S74: the subobjects `exactObjs` walks into from the object at `path` of type `ty` at offset `off`, reached as `part` says: an
+array's element containing the region's start, a class's `classKids` (a union's members, inactive ones included). -/
+def exactKids (t : Target) (L : Layouts) (s : Nat) (path : List Nat) (ty : Ty) (off : Nat) (part : Part) :
+    Except String (List (List Nat × Ty × Nat × Part)) :=
+  match ty with
+  | .array _ et n =>
+    let es := (L.sizeAlign t et).1
+    if es == 0 then pure [] else
+    let i := (s - off) / es
+    pure (if i < n then [(path ++ [i], et, off + i * es, Part.obj)] else [])
+  | .classT id =>
+    match L.cls? id with
+    | none => .error "an object of an incomplete class"
+    | some c => pure (classKids c (part == .base) path off)
+  | _ => pure []
+
 /-- S69: the paths of the objects of allocation `al`, within their lifetime or not, inactive members of unions included
 ([intro.object]/2: "which may or may not be within its lifetime"), of the type `T` (`same`) whose storage is exactly the bytes
-from `s` to `e` of the storage root, from the object at `path` of type `ty` at offset `off`. -/
+from `s` to `e` of the storage root, from the object at `path` of type `ty` at offset `off`. S74: reached as `part` says (`Part`):
+the walk goes through base class subobjects and their members (`classKids`), but a base class subobject is never one: it is
+potentially-overlapping ([intro.object]/7), so an object created in its storage is no subobject of its containing object
+([intro.object]/2) nor transparently replaces it ([basic.life]/9: not a complete object, and no corresponding direct subobject);
+nor is a bit-field, which has no address ([class.bit]/3). -/
 def exactObjs (t : Target) (L : Layouts) (s e : Nat) (same : Ty → Bool) :
-    Nat → List Nat → Ty → Nat → Except String (List (List Nat))
-  | 0, _, _, _ => .error "objects nested too deeply"
-  | f + 1, path, ty, off =>
-    let sz := (L.sizeAlign t ty).1
+    Nat → List Nat → Ty → Nat → Part → Except String (List (List Nat))
+  | 0, _, _, _, _ => .error "objects nested too deeply"
+  | f + 1, path, ty, off, part =>
+    let sz := partSize t L part ty
     if !(off ≤ s && e ≤ off + sz) then .ok [] else do
-      let me := if off == s && sz == e - s && same ty then [path] else []
-      let kids : List (List Nat × Ty × Nat) ← match ty with
-        | .array _ et n =>
-          let es := (L.sizeAlign t et).1
-          if es == 0 then pure [] else
-          let i := (s - off) / es
-          pure (if i < n then [(path ++ [i], et, off + i * es)] else [])
-        | .classT id =>
-          match L.cls? id with
-          | none => .error "an object of an incomplete class"
-          | some c =>
-            if c.bases > 0 || !c.vbases.isEmpty then .error "an object of a class with base classes"
-            else if c.widths.any (·.isSome) then .error "an object of a class with bit-fields"
-            else pure (c.members.zipIdx.map fun (mt, k) => (path ++ [k], mt, off + c.offsets.getD k 0))
-        | _ => pure []
-      let rs ← kids.mapM fun (q, kt, ko) => exactObjs t L s e same f q kt ko
+      let me := if part == .obj && off == s && sz == e - s && same ty then [path] else []
+      -- the subobjects the region may lie within: an array's element there, a class's (`classKids`)
+      let kids ← exactKids t L s path ty off part
+      let rs ← kids.mapM fun (q, kt, ko, kp) => exactObjs t L s e same f q kt ko kp
       pure (me ++ rs.flatten)
 
 /-- S69: the allocations whose storage is the storage root `r`'s: `r` and its live region allocations (`Alloc.regions`). -/
@@ -3814,7 +3934,7 @@ def endOverlapping (r s e : Nat) (keep : Option Loc) (nest : Option (Nat × Nat)
   let objs ← fam.mapM fun x => do
     let al ← getAlloc x
     let base := (al.region.map (·.2)).getD 0
-    match overlapObjs t L al s e 1000 [] al.ty base with
+    match overlapObjs t L al s e 1000 [] al.ty base .obj with
     | .ok (os, _) => pure (x, familyPaths al (·.path) os)
     | .error what => regionNope what
   -- the arrays of unsigned char providing storage, by allocation and path
@@ -3840,37 +3960,52 @@ def endOverlapping (r s e : Nat) (keep : Option Loc) (nest : Option (Nat × Nat)
     let partly := (ends.filter (·.partly)).foldl (fun l o => add l o.path) al.partly
     modify fun st => { st with allocs := st.allocs.set! x { al with ended := ended, reused := reused, partly := partly } }
 
+/-- S74: the place a placement argument `p` points to, for `regionWanted` (`arr`: an array placement new-expression's, which
+points to an array object or to its first element): `none` past the end of an object or at an element other than an array's first
+(an array). -/
+def placePath (p : Ptr) (arr : Bool) : Option (List Nat) :=
+  match p with
+  | .whole _ q false => some q
+  | .elem _ q i n => if i < n then (if arr && i != 0 then none else some (if arr then q else q ++ [i])) else none
+  | _ => none
+
+/-- S74: whether the canonical path `path` of allocation `al`'s object ends with a step to a base class subobject. -/
+def baseLast (L : Layouts) (al : Alloc) (path : List Nat) : Bool :=
+  match path.getLast? with
+  | some k => baseStep L al.ty path.dropLast k
+  | none => false
+
+/-- S69's `regionWanted` on allocation `al` of the placement argument `p` (S74: a pure function of its own, the base class case
+`true`; `Formal/ReuseBases.lean`'s `regionWantedAt_old`). -/
+def regionWantedAt (L : Layouts) (al : Alloc) (p : Ptr) (ty : Ty) (arr : Bool) : Bool :=
+  if !al.live || al.noObj || al.reuses.isSome || al.reusedBy.isSome || al.const then false else
+  match placePath p arr with
+  | none => true
+  | some path =>
+    let path := L.canon al.ty path
+    -- S74: a base class subobject is potentially-overlapping ([intro.object]/7), so the new object is no subobject of its
+    -- containing object ([intro.object]/2) and transparently replaces it in no way ([basic.life]/9): an object in a region of the
+    -- derived object's storage (before S74, S62's stop)
+    if baseLast L al path then true else
+    let here := L.typeAt al.ty path
+    let same := if arr then Elab.unqualElem here == Elab.unqualElem ty else here == ty
+    if !same then true
+    else if path == [] then false
+    else al.reused.any (·.isPrefixOf path.dropLast)
+
 /-- S69: whether a placement new-expression whose placement argument is `p` and whose allocated type is `ty` (`arr`: an array
 type, of an array placement new-expression) creates an object in a region of an object's storage (`placeRegion`) rather than
 in place of the object there (S62's `placeTarget`, S66's `placeArrayTarget`, unchanged): at run time, in an allocation that is
 no part of S68's reuse of an allocation function call's storage (`Alloc.reuses`, `Alloc.reusedBy`), live, not const, where
 `p` points past the end of an object, to an element other than an array's first (an array), to an object of another type, or
-to a subobject of an object whose lifetime a reuse ended (`Alloc.reused`, [intro.object]/2's first condition then false).
-Every other argument keeps its old treatment, and so does the constant mode. -/
+to a subobject of an object whose lifetime a reuse ended (`Alloc.reused`, [intro.object]/2's first condition then false), or (S74)
+to a base class subobject, single object or array (before S74 S62's stop). Every other argument keeps its old treatment, and so
+does the constant mode. -/
 def regionWanted (p : Ptr) (ty : Ty) (arr : Bool) : M Bool := do
   if ← inConst then return false
   let some a := allocOf p | return false
   let al ← getAlloc a
-  if !al.live || al.noObj || al.reuses.isSome || al.reusedBy.isSome || al.const then return false
-  let L := (← get).layouts
-  let path? : Option (List Nat) ← match p with
-    | .whole _ q false => pure (some q)
-    | .elem _ q i n => if i < n then pure (if arr && i != 0 then none else some (if arr then q else q ++ [i])) else pure none
-    | _ => pure none
-  match path? with
-  | none => return true
-  | some path =>
-    let path := L.canon al.ty path
-    -- a base class subobject keeps S62's stop
-    match path.getLast? with
-    | some k => if baseStep L al.ty path.dropLast k then return false
-    | none => pure ()
-    let here := L.typeAt al.ty path
-    let same := if arr then Elab.unqualElem here == Elab.unqualElem ty else here == ty
-    if !same then return true
-    if path == [] then return false
-    let pre := path.dropLast
-    return al.reused.any (·.isPrefixOf pre)
+  pure (regionWantedAt (← get).layouts al p ty arr)
 
 /-- S69: the object of type `ty` a placement new-expression whose placement argument `p` points into an object's storage
 creates there where `regionWanted` holds (MODEL.md 9.1's S69 [D]). The region is the bytes of the storage root (`regionBase`)
@@ -3914,7 +4049,7 @@ def placeRegion (p : Ptr) (ty : Ty) (arr : Bool) : M Loc := do
   let cands ← (·.flatten) <$> fam.mapM fun x => do
     let xl ← getAlloc x
     let xb := (xl.region.map (·.2)).getD 0
-    match exactObjs t L s e same 1000 [] xl.ty xb with
+    match exactObjs t L s e same 1000 [] xl.ty xb .obj with
     | .error what => regionNope what
     | .ok qs0 =>
       let qs := familyPaths xl id qs0
@@ -4354,6 +4489,13 @@ def dynCastPtr (prog : Program) (cls : Lookup.ClassId) (tgt : Option Lookup.Clas
     -- or reference, S50's [I] `dynUnknownVia`, a stop)
     if let some named ← dynUnknownAt ai then notConst (if glv && named then .dynUnknown else .dynUnknownVia)
     let l : Loc := { alloc := ai, path := path }
+    -- S74: an object whose lifetime a reuse of its storage, an explicit destructor call or a placement new-expression's exception
+    -- ended (`Alloc.ended`; [basic.life]/7, /8: "used as the operand of a dynamic_cast"), or a subobject of a partly reused one
+    -- (`partlyStop`); before S74 only the construction states were read, so after a reuse (S69) the cast read the old record
+    match endedCase a path with
+    | some true => partlyStop
+    | some false => outside
+    | none =>
     match stateOf L a path with
     | some .unconstructed | some .destructed => outside
     | _ =>
@@ -4441,6 +4583,11 @@ def typeidClass (cls : Lookup.ClassId) (p : Ptr) : M Lookup.ClassId := do
     -- dynamic type is constexpr-unknown" (as for `dynCastPtr`)
     if let some named ← dynUnknownAt ai then notConst (if named then .dynUnknown else .dynUnknownVia)
     let l : Loc := { alloc := ai, path := path }
+    -- S74: as `dynCastPtr` ([basic.life]/8: "the operand of typeid")
+    match endedCase a path with
+    | some true => partlyStop
+    | some false => outside
+    | none =>
     match stateOf L a path with
     | some .unconstructed | some .destructed => outside
     | _ =>

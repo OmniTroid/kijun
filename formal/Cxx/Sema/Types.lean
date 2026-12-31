@@ -216,6 +216,11 @@ structure ClassLayout where
   least one trivial eligible constructor and a trivial, non-deleted destructor; `Elab.ClassInfo.implicitLifetime`), whose
   objects implicit object creation can create ([intro.object]/13, [basic.types.general]/8; `Eval.createsAlive`). -/
   implicitLifetime : Bool := false
+  /-- S74: for each member, the bit within the byte at its offset (`offsets`) at which it starts if it is a bit-field (`widths`;
+  `fieldStep` places it at a bit, its offset the byte of its first bit), 0 for every other member; none given (`[]`, a union's,
+  whose bit-fields start at bit 0 of offset 0) reads as 0. The storage walks of the machine's reuse of storage read it
+  (`Eval.overlapObjs`: the bytes a bit-field occupies in part, [intro.memory]/3, [intro.object]/8). -/
+  bitShifts : List Nat := []
 
 namespace ClassLayout
 /-- The cells of a base class subobject of the class, its non-virtual part. -/
@@ -627,6 +632,22 @@ def fieldStep (t : Target) (L : Layouts) (acc : Nat × Nat × List Nat × List (
     let start := if cur / (8 * a) == (cur + w - 1) / (8 * a) then cur else alignUp cur (8 * a)
     (start + w, if f.named then max al a else al, if f.named then offs ++ [start / 8] else offs, emp)
 
+/-- S74: `fieldStep` with, for each named field, the bit within its first byte at which it starts (`ClassLayout.bitShifts`):
+`fieldStep`'s start of a bit-field of nonzero width modulo 8, 0 for a member that is not a bit-field (it starts at a byte). -/
+def shiftStep (t : Target) (L : Layouts)
+    (acc : (Nat × Nat × List Nat × List (Nat × Lookup.ClassId)) × List Nat) (f : Field) :
+    (Nat × Nat × List Nat × List (Nat × Lookup.ClassId)) × List Nat :=
+  let (fa, sh) := acc
+  let cur := fa.1
+  let u := 8 * (L.sizeAlign t f.ty).2
+  let sh := match f.width with
+    | none => if f.named then sh ++ [0] else sh
+    | some 0 => sh
+    | some w =>
+      if !f.named then sh
+      else sh ++ [(if cur / u == (cur + w - 1) / u then cur else alignUp cur u) % 8]
+  (fieldStep t L fa f, sh)
+
 /-- The bit-field records of the cells of the members (`ClassLayout.bits`): (the cells so far,
 the cell standing for the run of bit-fields in progress, if one is, and whether one is). -/
 def bitsStep (L : Layouts) (acc : List (Option (Nat × Nat)) × Option Nat × Bool) (f : Field) :
@@ -723,6 +744,8 @@ structure NVPart where
   sz : Nat
   baseOffs : List Nat
   offs : List Nat
+  /-- S74: the bit within its first byte at which each named field starts (`ClassLayout.bitShifts`) -/
+  shifts : List Nat
 
 /-- [class.mi]/4, /6: the virtual base classes, direct and indirect, of a class with the direct bases
 `bases`, those of `virtualBases` virtual, in inheritance graph order (`ClassLayout.vbases`). -/
@@ -765,6 +788,7 @@ def nvPart (t : Target) (L : Layouts) (fields : List Field) (bases : List Lookup
   let f := fields.foldl (fieldStep t L) (b.1 * 8, b.2.1, [], b.2.2.2.1)
   { vbases := vbases, dynamic := dynamic, primary := primary, primaryV := primaryV, vptr := vptr,
     fin := f.1, al := f.2.1, emp := f.2.2.2, sz := b.2.2.1,
+    shifts := (fields.foldl (shiftStep t L) ((b.1 * 8, b.2.1, [], b.2.2.2.1), [])).2,
     baseOffs := (List.range bases.length).map fun k => (b.2.2.2.2.lookup k).getD 0, offs := f.2.2.1 }
 
 /-- III: the virtual base class subobjects of a most derived object of class `id`, after its non-virtual
@@ -854,7 +878,8 @@ def classLayout (t : Target) (L : Layouts) (id : Lookup.ClassId) (fields : List 
     empties := nvEmp ++ vEmp, dynamic := n.dynamic, vptr := n.vptr,
     virtualBases := virtualBases, vbases := n.vbases, vbaseOffsets := vbaseOffsets, vcells := vcellsL.length,
     vempties := vEmp.length, nvalign := n.al, primaryV := n.primaryV,
-    nearlyEmpty := n.dynamic && (if pod then size else nv) == 8 }
+    nearlyEmpty := n.dynamic && (if pod then size else nv) == 8,
+    bitShifts := baseTy.map (fun _ => 0) ++ n.shifts }
 
 /-- The layout of a union ([class.union.general]/3): each member allocated as if it were the
 sole member of a class, all at offset 0; the size the largest of theirs rounded up to the

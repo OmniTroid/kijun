@@ -8760,6 +8760,7 @@ struct Sema {
       L.memberTys.push(bt);
       L.offsets.push(boff[k]);
       L.memberWidths.push(0);
+      L.memberShifts.push(0);
       if (d.baseVirtual[k]) continue;
       // a base class subobject has the cells of its class's non-virtual part (ClassLayout.nvCells)
       const ClassLayout* b = L.cls(d.bases[k]);
@@ -8792,6 +8793,7 @@ struct Sema {
         L.memberTys.push(f.ty);
         L.offsets.push(0);
         L.memberWidths.push(f.width == NONE ? 0 : f.width);
+        L.memberShifts.push(0);
         if (f.width != NONE) {
           cells.push(f.ty);
           bw.push(f.width);
@@ -8830,6 +8832,7 @@ struct Sema {
         L.memberTys.push(f.ty);
         L.offsets.push(o);
         L.memberWidths.push(0);
+        L.memberShifts.push(0);
         cur = (o + sz) * 8;
         if (al > cl.align) cl.align = al;
         L.cellTypes(types, f.ty, cells);
@@ -8852,6 +8855,7 @@ struct Sema {
         L.memberTys.push(f.ty);
         L.offsets.push(start / 8);
         L.memberWidths.push(f.width);
+        L.memberShifts.push(static_cast<u32>(start % 8));
         if (al > cl.align) cl.align = al;
         cells.push(f.ty);
         u32 r = inRun && rep != NONE ? rep : bw.n;

@@ -106,20 +106,23 @@ theorem regionSurvives_keep (providers : List (Nat × List Nat)) (k : Loc) (q : 
   simp [regionSurvives, hq]
 
 theorem overlapObjs_ended (t : Target) (L : Layouts) (al : Alloc) (s e f : Nat) (path : List Nat) (ty : Ty) (off : Nat)
-    (h : endedAlong al path = true) : overlapObjs t L al s e (f + 1) path ty off = .ok ([], false) := by
+    (part : Part) (h : endedAlong al path = true) : overlapObjs t L al s e (f + 1) path ty off part = .ok ([], false) := by
   simp [overlapObjs, h]
 
+/-- S74: restated with the way the walk reaches the object (`Part`) and its size (`partSize`; for `Part.obj` the type's, as S69's). -/
 theorem overlapObjs_disjoint (t : Target) (L : Layouts) (al : Alloc) (s e f : Nat) (path : List Nat) (ty : Ty) (off : Nat)
-    (h : endedAlong al path = false) (hd : off + (L.sizeAlign t ty).1 ≤ s ∨ e ≤ off) :
-    overlapObjs t L al s e (f + 1) path ty off = .ok ([], true) := by
-  have : (decide (off + (L.sizeAlign t ty).1 ≤ s) || decide (e ≤ off)) = true := by
+    (part : Part) (h : endedAlong al path = false) (hd : off + partSize t L part ty ≤ s ∨ e ≤ off) :
+    overlapObjs t L al s e (f + 1) path ty off part = .ok ([], true) := by
+  have : (decide (off + partSize t L part ty ≤ s) || decide (e ≤ off)) = true := by
     rcases hd with hd | hd <;> simp [hd]
-  simp only [overlapObjs, h, Bool.false_eq_true, if_false, this, if_true]
+  simp only [overlapObjs, h, Bool.false_eq_true, ite_false, this, ite_true]
+  split <;> rfl
 
+/-- S74: restated with `Part` and `partSize`. -/
 theorem exactObjs_outside (t : Target) (L : Layouts) (s e : Nat) (same : Ty → Bool) (f : Nat) (path : List Nat) (ty : Ty)
-    (off : Nat) (h : (decide (off ≤ s) && decide (e ≤ off + (L.sizeAlign t ty).1)) = false) :
-    exactObjs t L s e same (f + 1) path ty off = .ok [] := by
-  simp only [exactObjs, h, Bool.not_false, if_true]
+    (off : Nat) (part : Part) (h : (decide (off ≤ s) && decide (e ≤ off + partSize t L part ty)) = false) :
+    exactObjs t L s e same (f + 1) path ty off part = .ok [] := by
+  simp only [exactObjs, h, Bool.not_false, ite_true]
 
 /-- The storage root and offset `regionBase` gives for an allocation, as a pure function of it. -/
 def Alloc.regionOf (al : Alloc) (a : Nat) : Nat × Nat :=

@@ -777,6 +777,70 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
   **GCC** (21.1.8, 16.2.0, `-std=c++2c -pedantic-errors`, -O0, -O2, `-fsanitize=address,undefined` through `asan-run`): probe 8
   accepted, exit 2 (the old value), no sanitizer report: reading (a), as before.
 
+- **S74**: base class subobjects and bit-fields are now walked in reused storage, so the question arises for them: a base class
+  subobject whose storage (its class's non-virtual size, Itanium's nvsize) the new object does not overlap (probe 4 now reaches it:
+  `d.b` stops on `partlyStop`, before S74 the placement new-expression stopped), a member of the derived class outside a base class
+  subobject's reuse (probe 9: `new (static_cast<B*>(&d)) B{3}; return d.w;`), a bit-field in a byte not reused
+  (`tests/run/later-storage-reuse-bit-field-not-reused.cpp`), and an empty base class subobject, which occupies no byte (the entry
+  below on zero-size subobjects). kijun keeps the stop. **Clang** and **GCC** (21.1.8, 16.2.0, unchanged, so probes 1 to 8 were not
+  rerun; `-std=c++2c -pedantic-errors`, -O0, -O2, `-fsanitize=address,undefined` through `asan-run`): probe 9 accepted, exit 2 (the old
+  value), no sanitizer report: reading (a), as before. The CWG list rechecked (2026-12-31): still revision 121c; no issue on partial
+  reuse. Related, found in S74's search of the issues on [basic.life] and [intro.object]: CWG2676 (open, "Replacing a complete object
+  having base subobjects": its February 2023 note asks about a new object over a member whose tail padding holds other data, the entry
+  below on tail padding), CWG234 (NAD, 2001, "Reuse of base class subobjects": its rationale, "already disallowed by [basic.life]
+  paragraph 7", no longer matches the draft, whose /7 example does `new (this) D2` in a base class subobject's storage, kijun's
+  `tests/run/ub-placement-new-base-subobject-mutate.cpp`).
+
+### [basic.life]/2, [intro.object]/8: does a reuse of storage at the address of a base class subobject of zero size end its lifetime?
+
+- **Wording**: [intro.object]/8: "Unless it is a bit-field, an object with nonzero size shall occupy one or more bytes of storage,
+  including every byte that is occupied in full or in part by any of its subobjects"; an empty base class subobject of a
+  standard-layout class with no non-static data members "has zero size" (otherwise implementation-defined; Itanium: an empty base
+  class subobject takes no byte). [basic.life]/2 ends an object's lifetime when "the storage which the object occupies is released,
+  or is reused by an object that is not nested within o". For `struct E { }; struct D : E { int v; }; D d; new (&d.v) float(1);` the
+  float reuses `d`'s and `d.v`'s storage, at `d.E`'s address. Readings: (a) `d.E` occupies no storage, so no reuse ends its
+  lifetime; with `d`'s ended it is S69's subobject whose storage was not reused (the entry above), whose lifetime is unclear; (b) a
+  zero-size subobject occupies the byte at its address, or ends with its containing object, so its lifetime ends.
+- **kijun**: (a) (MODEL.md 9.1's S74 [I]; `overlapObjs`' `Part.base` of zero size in `formal/Cxx/Eval/Machine.lean`, comment naming
+  [basic.life]/2): it never overlaps a region and counts as a subobject outside it (`Alloc.partly` for its containing object), so an
+  access to it or a member function call for it stops (`partlyStop`), as for the entry above; the containing object ends wherever a
+  byte of it is reused. Reading (b) would make those calls undefined, which (a) cannot rule out: Lemma A1's direction keeps the stop.
+- **Clang** (21.1.8, `-std=c++2c -pedantic-errors`, -O0, -O2, `-fsanitize=address,undefined` through `asan-run`): probes 1 (an E
+  created in the empty base class subobject's storage, then a member function call for the old subobject) and 3 (a float over `d.v`,
+  then the call) accepted, exit 0, no sanitizer report; probe 2 (probe 1 in a constant evaluation) accepted, the static_assert holding.
+- **GCC** (16.2.0, same flags and builds): the same.
+- Clang and GCC agree with each other; no binary can tell the readings apart (an empty class has no state to read), and the constant
+  evaluators accept probe 2, which the draft makes non-constant before the question arises ([expr.const.core]/2.20.2.1: the base
+  class subobject is not transparently replaceable by the E, [intro.object]/2, /7, [basic.life]/9; kijun calls it ill-formed, catalogue
+  `constexpr-placement-new-base-subobject`, probe 2).
+- **Status**: candidate Core issue (with the entry above). Related: CWG2324 (drafting, "Size of base class subobject": "Base class
+  objects of zero size is a misleading term"), not resolved. Probes: `tests/unclear/basic-life-2-zero-size-base.{1,2,3}.cpp`;
+  `tests/run/later-placement-new-base-subobject-empty-old.cpp`, `placement-new-base-subobject-empty.cpp`.
+
+### [basic.life]/2, [class.derived.general]/5: is a base class's tail padding "storage which the [base class subobject] occupies"?
+
+- **Wording**: [basic.life]/2 ends the lifetime of an object whose storage is reused; [intro.object]/8 requires an object to occupy
+  the bytes of its subobjects, nothing about its padding; the layout of base class subobjects is unspecified
+  ([class.derived.general]/5), and the object representation is defined for complete object types ([basic.types.general]/4:
+  sizeof(T) bytes "taken up by a non-bit-field complete object"). For `struct B { int a; short b; B() {} }; struct D : B { short c; };`
+  (Itanium: `B` is not POD for the purpose of layout, so `D::c` lies in `B`'s tail padding at offset 6, `sizeof(D) == sizeof(B)`),
+  `new (&d.c) unsigned short(9)` reuses bytes 6 and 7 of `d`. Readings: (a) `d.B` occupies its data only (nvsize, 6 bytes), so it is
+  not reused, and its lifetime is S69's question (the entry above), as `d`'s ends; (b) `d.B` occupies `sizeof(B)` bytes, its tail
+  padding included, so its lifetime ends too (and then also `d.c`'s storage would be part of `d.B`'s).
+- **kijun**: (a) (MODEL.md 9.1's S74 [I]; `partSize`'s `Part.base` in `formal/Cxx/Eval/Machine.lean`): a base class subobject
+  occupies its class's non-virtual size (`ClassLayout.dsize`), the tail padding a derived class's members use belonging to them, so
+  `d.a` after the reuse stops (`partlyStop`); conversely a complete `B` created in `d.B`'s storage occupies `sizeof(B)` bytes and ends
+  `d.c` (`tests/run/ub-placement-new-base-subobject-tail-padding.cpp`), as CWG2676's note fears for a member.
+- **Clang** (21.1.8, `-std=c++2c -pedantic-errors`, -O0, -O2, `-fsanitize=address,undefined` through `asan-run`): probe 1 accepted,
+  exit 1 (the old value of `d.a`), no sanitizer report; probe 2 (a constant evaluation) rejected, "static assertion expression is not
+  an integral constant expression".
+- **GCC** (16.2.0, same flags and builds): probe 1 the same; probe 2 rejected, "non-constant condition for static assertion".
+- Clang and GCC agree with each other; the binaries read the old value, which both readings allow (under (a) the stop's question,
+  under (b) undefined), and the constant evaluators reject the placement new-expression of another type first, as kijun does.
+- **Status**: candidate Core issue. Related: CWG2676 (open; its February 2023 note: `new (&b.a) A{}` "potentially overwriting the data
+  in the tail padding"), CWG3144 (DR, November 2026: size and padding per complete object type). Probes:
+  `tests/unclear/basic-life-2-tail-padding.{1,2}.cpp`; `tests/run/placement-new-base-subobject-tail-padding.cpp`.
+
 ### [intro.object]/2, [basic.compound]/3: is an object created at a pointer past the end of a member the next member's corresponding direct subobject?
 
 - **Wording**: [intro.object]/2: "If an object is created in storage associated with a subobject e (which may or may not be
@@ -1057,3 +1121,10 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
 - **Status**: candidate Core issue (the CWG list, revision 121c, read 2026-12-31: CWG3067, C++26, gives the wording; no issue on its
   interaction with implicit object creation). Probes: `tests/unclear/conv-array-1-implicit.{1,2}.cpp`;
   `tests/run/implicit-object-decay.cpp`, `ub-implicit-object-decay-after-arithmetic.cpp`.
+- **S74**: kijun takes reading (a) at the start of a non-allocating call's region too ([intro.object]/16; MODEL.md 9.1's S74 [D], 9.4's
+  S74 [I]; `viewDecay`): the empty set where the object the pointer argument points to, or one pointer-interconvertible with it
+  ([expr.static.cast]/12, not an array's first element), is of a type similar to `int[2]`; otherwise the view's choice for `int[2]`, the
+  maximal array of `int[2]` in the array of unsigned char providing storage (probe 3, exit 0), undefined where no object of `int[2]`
+  can be created there (`tests/run/ub-operator-new-non-allocating-decay-too-small.cpp`). **Clang** and **GCC** (21.1.8, 16.2.0,
+  `-std=c++2c -pedantic-errors`, -O0, -O2, `-fsanitize=address,undefined` through `asan-run`): probe 3 accepted, exit 0, no sanitizer
+  report; they agree with each other, and no binary can tell the readings apart.

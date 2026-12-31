@@ -1167,6 +1167,9 @@ struct Layouts {
   Vec<u64> offsets;
   Vec<TypeId> cellTys;
   Vec<u32> memberWidths, bitW, bitLoc;
+  // S74: for each member, the bit within the byte at its offset at which a bit-field starts, 0 for the others, beside
+  // memberWidths (ClassLayout.bitShifts in Types.lean).
+  Vec<u32> memberShifts;
   Vec<u64> emptyOff;
   Vec<lookup::ClassId> emptyCls;
   Vec<lookup::ClassId> vbaseIds;
@@ -1187,6 +1190,7 @@ struct Layouts {
   u64 offsetOf(const Target& t, const Types& types, TypeId ty, const u32* path, u32 n) const;
   TypeId member(const ClassLayout& c, u32 k) const { return memberTys[c.membersFrom + k]; }
   u32 width(const ClassLayout& c, u32 k) const { return memberWidths[c.widthsFrom + k]; }
+  u32 shift(const ClassLayout& c, u32 k) const { return memberShifts[c.widthsFrom + k]; }
   // [I] The value of a bit-field of width `w` and type `ty` that a store gives it ([expr.assign]/4,
   // [dcl.init.general]/15.9, implementation-defined when it cannot represent the value): the value
   // modulo 2^w in the range of an integer type of width `w` with the signedness of the bit-field's

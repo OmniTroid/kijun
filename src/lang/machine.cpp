@@ -702,7 +702,11 @@ struct Machine {
     lookup::ClassId d;
     DynPhase ph;
     Ptr q;
-    if (!allocs[l.alloc].live || !readDyn(l, d, ph, q)) {
+    // S74: an object a reuse of its storage ended (endedCase, [basic.life]/7, /8) as outside its lifetime; a subobject of a partly
+    // reused one a stop (checkVirtual in Machine.lean)
+    int ec = allocs[l.alloc].live ? endedCase(l) : 0;
+    if (ec == 2) return partlyStop();
+    if (!allocs[l.alloc].live || ec == 1 || !readDyn(l, d, ph, q)) {
       if (ptr) return ub("[conv.ptr]/3, [basic.life]/7", "a pointer to an object outside its lifetime converted to a pointer to a virtual base class or a base class of one");
       return ub("[basic.life]/8", "a glvalue for an object outside its lifetime converted to a virtual base class or a base class of one");
     }
@@ -952,6 +956,12 @@ struct Machine {
   // S61 (endedWithin): the first entry of Alloc::ended at or below (`strict`: below) `l`'s path whose object is of class
   // type and not within a member of a union.
   bool endedWithin(const Loc& l, bool strict, Loc& q) const {
+    // S74: the object at `l` itself first where it has an entry (endedWithin in Machine.lean)
+    if (!strict && types[typeAt(allocs[l.alloc].ty, l.path, l.pathN)].kind == TyKind::Class &&
+        listHas(allocs[l.alloc].ended, l.path, l.pathN, false)) {
+      q = l;
+      return true;
+    }
     for (u32 i = allocs[l.alloc].ended; i != NONE; i = endedEntries[i].next) {
       const StateEntry& e = endedEntries[i];
       if (e.pathN < l.pathN || (strict && e.pathN == l.pathN) || e.pathN > kMaxPath) continue;
@@ -1317,17 +1327,64 @@ struct Machine {
     TypeId ty;
     bool partly;
   };
+  // S74 (Part, partSize, classKids, unionKid in Machine.lean): how the storage walks reach a subobject: a complete object, a member
+  // subobject or an array element (Obj, its type's size); a base class subobject (Base, its class's non-virtual size, Itanium's
+  // nvsize, dsize; zero for an empty class, [intro.object]/8; its virtual base classes in the most derived object only); a bit-field
+  // of width `w` from bit `sh` of the byte at its offset (Bits; [intro.memory]/3, no address of its own, [class.bit]/3).
+  enum class PartK : u8 { Obj, Base, Bits };
+  struct WalkPart {
+    PartK k = PartK::Obj;
+    u32 sh = 0, w = 0;
+  };
+  u64 partSize(const WalkPart& part, TypeId ty) const {
+    if (part.k == PartK::Bits) return (part.sh + part.w + 7) / 8;
+    if (part.k == PartK::Base && types[ty].kind == TyKind::Class) {
+      const ClassLayout* c = L.cls(types[ty].cls);
+      if (!c) return 0;
+      return c->empty ? 0 : c->dsize;
+    }
+    return sizeOf(ty);
+  }
+  struct Kid {
+    u32 k;
+    TypeId ty;
+    u64 off;
+    WalkPart part;
+  };
+  // classKids: the subobjects of an object of class `c` at offset `off` (`nv`: a base class subobject, its non-virtual part): its
+  // base class subobjects but the places of its virtual base classes, its members (a bit-field as Bits), and, as a most derived
+  // object, its virtual base class subobjects at index membersN + j (Layouts::canon) and their offsets.
+  void classKids(const ClassLayout& c, bool nv, u64 off, Vec<Kid>& out) {
+    for (u32 k = 0; k < c.membersN; k++) {
+      if (c.isVirtualSlot(k)) continue;
+      Kid d{k, L.member(c, k), off + L.offsets[c.membersFrom + k], WalkPart{}};
+      if (k < c.nbases) d.part.k = PartK::Base;
+      else if (L.width(c, k) != 0) d.part = WalkPart{PartK::Bits, L.shift(c, k), L.width(c, k)};
+      out.push(d);
+    }
+    if (nv) return;
+    for (u32 j = 0; j < c.vbasesN; j++) {
+      Kid d{c.membersN + j, types.classT(L.vbase(c, j)), off + L.vbaseOffs[c.vbasesFrom + j], WalkPart{PartK::Base, 0, 0}};
+      out.push(d);
+    }
+  }
   // overlapObjs: the objects within their lifetime of allocation `x` overlapping the bytes [s, e) of its root's storage, from the
-  // object at `l` of type `ty` at offset `off`; `outside`: a subobject within its lifetime of it lies outside them; `why` names
-  // what the walk does not model (false).
-  bool overlapObjs(u32 x, u64 s, u64 e, Loc& l, TypeId ty, u64 off, Vec<RegionObj>& out, bool& outside, const char*& why, u32 fuel) {
+  // object at `l` of type `ty` at offset `off`, reached as `part` says (S74); `outside`: a subobject within its lifetime of it lies
+  // outside them, a base class subobject of zero size too (it occupies no byte, so no reuse ends it, MODEL.md 9.1's S74 [I]); `why`
+  // names what the walk does not model (false).
+  bool overlapObjs(u32 x, u64 s, u64 e, Loc& l, TypeId ty, u64 off, WalkPart part, Vec<RegionObj>& out, bool& outside, const char*& why,
+                   u32 fuel) {
     outside = false;
     if (fuel == 0) {
       why = "objects nested too deeply";
       return false;
     }
-    u64 sz = sizeOf(ty);
+    u64 sz = partSize(part, ty);
     if (endedAlong(l)) return true;
+    if (part.k == PartK::Base && sz == 0) {
+      outside = true;
+      return true;
+    }
     if (off + sz <= s || e <= off) {
       outside = true;
       return true;
@@ -1343,14 +1400,14 @@ struct Machine {
     out.push(o);
     bool any = false;
     const Type& T = types[ty];
-    auto kid = [&](u32 k, TypeId kt, u64 ko) {
+    auto kid = [&](u32 k, TypeId kt, u64 ko, WalkPart kp) {
       if (l.pathN >= kMaxPath) {
         why = "objects nested too deeply";
         return false;
       }
       l.path[l.pathN++] = k;
       bool ko2 = false;
-      bool ok = overlapObjs(x, s, e, l, kt, ko, out, ko2, why, fuel - 1);
+      bool ok = overlapObjs(x, s, e, l, kt, ko, kp, out, ko2, why, fuel - 1);
       l.pathN--;
       if (ko2) any = true;
       return ok;
@@ -1362,7 +1419,7 @@ struct Machine {
         u64 hi = (e - off + es - 1) / es;
         if (hi > T.bound) hi = T.bound;
         for (u64 i = lo; i < hi; i++)
-          if (!kid(static_cast<u32>(i), T.inner, off + i * es)) return false;
+          if (!kid(static_cast<u32>(i), T.inner, off + i * es, WalkPart{})) return false;
         u64 outsideN = T.bound - (hi - lo);
         // the elements outside the region are within their lifetime unless each has an entry of its own
         u64 endedOut = 0;
@@ -1391,24 +1448,21 @@ struct Machine {
         why = "an object of an incomplete class";
         return false;
       }
-      if (c->nbases > 0 || c->vbasesN > 0) {
-        why = "an object of a class with base classes";
-        return false;
-      }
-      for (u32 k = 0; k < c->membersN; k++)
-        if (L.width(*c, k) != 0) {
-          why = "an object of a class with bit-fields";
-          return false;
-        }
       if (c->isUnion) {
         const Cell& rc = cells[allocs[x].cellFrom + cellIndex(allocs[x].ty, l.path, l.pathN)];
         if (rc.init && rc.v.i < c->membersN) {
           u32 k = static_cast<u32>(rc.v.i);
-          if (!kid(k, L.member(*c, k), off + L.offsets[c->membersFrom + k])) return false;
+          WalkPart kp;
+          if (L.width(*c, k) != 0) kp = WalkPart{PartK::Bits, L.shift(*c, k), L.width(*c, k)};
+          if (!kid(k, L.member(*c, k), off + L.offsets[c->membersFrom + k], kp)) return false;
         }
       } else {
-        for (u32 k = 0; k < c->membersN; k++)
-          if (!kid(k, L.member(*c, k), off + L.offsets[c->membersFrom + k])) return false;
+        Vec<Kid> ks;
+        classKids(*c, part.k == PartK::Base, off, ks);
+        bool ok = true;
+        for (u32 i = 0; i < ks.n && ok; i++) ok = kid(ks[i].k, ks[i].ty, ks[i].off, ks[i].part);
+        free(ks.p);
+        if (!ok) return false;
       }
     }
     out[me].partly = any;
@@ -1416,15 +1470,17 @@ struct Machine {
     return true;
   }
   // exactObjs: the paths of the objects of allocation `x`, within their lifetime or not, whose storage is exactly [s, e), of the
-  // type `ty` (`arr`: by sameUnqualElem), from the object at `l` of type `at` at offset `off`.
-  bool exactObjs(u64 s, u64 e, TypeId ty, bool arr, Loc& l, TypeId at, u64 off, Vec<RegionObj>& out, const char*& why, u32 fuel) {
+  // type `ty` (`arr`: by sameUnqualElem), from the object at `l` of type `at` at offset `off`, reached as `part` says (S74): never a
+  // base class subobject (potentially-overlapping, [intro.object]/2, /7) nor a bit-field (no address, [class.bit]/3).
+  bool exactObjs(u64 s, u64 e, TypeId ty, bool arr, Loc& l, TypeId at, u64 off, WalkPart part, Vec<RegionObj>& out, const char*& why,
+                 u32 fuel) {
     if (fuel == 0) {
       why = "objects nested too deeply";
       return false;
     }
-    u64 sz = sizeOf(at);
+    u64 sz = partSize(part, at);
     if (!(off <= s && e <= off + sz)) return true;
-    if (off == s && sz == e - s && (arr ? sameUnqualElem(at, ty) : unqual(at) == unqual(ty))) {
+    if (part.k == PartK::Obj && off == s && sz == e - s && (arr ? sameUnqualElem(at, ty) : unqual(at) == unqual(ty))) {
       RegionObj o;
       o.pathN = l.pathN;
       for (u32 j = 0; j < l.pathN; j++) o.path[j] = l.path[j];
@@ -1435,13 +1491,13 @@ struct Machine {
       out.push(o);
     }
     const Type& T = types[at];
-    auto kid = [&](u32 k, TypeId kt, u64 ko) {
+    auto kid = [&](u32 k, TypeId kt, u64 ko, WalkPart kp) {
       if (l.pathN >= kMaxPath) {
         why = "objects nested too deeply";
         return false;
       }
       l.path[l.pathN++] = k;
-      bool ok = exactObjs(s, e, ty, arr, l, kt, ko, out, why, fuel - 1);
+      bool ok = exactObjs(s, e, ty, arr, l, kt, ko, kp, out, why, fuel - 1);
       l.pathN--;
       return ok;
     };
@@ -1449,7 +1505,7 @@ struct Machine {
       u64 es = sizeOf(T.inner);
       if (es != 0) {
         u64 i = (s - off) / es;
-        if (i < T.bound && !kid(static_cast<u32>(i), T.inner, off + i * es)) return false;
+        if (i < T.bound && !kid(static_cast<u32>(i), T.inner, off + i * es, WalkPart{})) return false;
       }
     } else if (T.kind == TyKind::Class) {
       const ClassLayout* c = L.cls(T.cls);
@@ -1457,17 +1513,12 @@ struct Machine {
         why = "an object of an incomplete class";
         return false;
       }
-      if (c->nbases > 0 || c->vbasesN > 0) {
-        why = "an object of a class with base classes";
-        return false;
-      }
-      for (u32 k = 0; k < c->membersN; k++)
-        if (L.width(*c, k) != 0) {
-          why = "an object of a class with bit-fields";
-          return false;
-        }
-      for (u32 k = 0; k < c->membersN; k++)
-        if (!kid(k, L.member(*c, k), off + L.offsets[c->membersFrom + k])) return false;
+      Vec<Kid> ks;
+      classKids(*c, part.k == PartK::Base, off, ks);
+      bool ok = true;
+      for (u32 i = 0; i < ks.n && ok; i++) ok = kid(ks[i].k, ks[i].ty, ks[i].off, ks[i].part);
+      free(ks.p);
+      if (!ok) return false;
     }
     return true;
   }
@@ -1527,7 +1578,7 @@ struct Machine {
       const char* why = "";
       bool outside;
       u32 from = all.n;
-      if (!overlapObjs(x, s, e, l, allocs[x].ty, base, all, outside, why, 1000)) ok = regionNope(why);
+      if (!overlapObjs(x, s, e, l, allocs[x].ty, base, WalkPart{}, all, outside, why, 1000)) ok = regionNope(why);
       familyPaths(x, all, from);   // S73
       parts.push(Part{x, from, all.n - from});
     }
@@ -1605,7 +1656,9 @@ struct Machine {
       for (u32 i = 0; i < cn; i++) l.path[i] = cp[i];
       l.pathN = cn;
     }
-    if (l.pathN > 0 && baseStep(l, l.pathN - 1)) return false;
+    // S74: a base class subobject is potentially-overlapping ([intro.object]/7): an object in a region of the derived object's
+    // storage ([intro.object]/2, [basic.life]/9; before S74, S62's stop)
+    if (l.pathN > 0 && baseStep(l, l.pathN - 1)) return true;
     TypeId here = typeAt(a.ty, l.path, l.pathN);
     if (!(arr ? sameUnqualElem(here, ty) : here == ty)) return true;
     if (l.pathN == 0) return false;
@@ -1651,7 +1704,7 @@ struct Machine {
       l.pathN = 0;
       const char* why = "";
       u64 xb = allocs[x].region != NONE ? allocs[x].regionOff : 0;
-      if (!exactObjs(s, e, ty, arr, l, allocs[x].ty, xb, qs, why, 1000)) ok = regionNope(why);
+      if (!exactObjs(s, e, ty, arr, l, allocs[x].ty, xb, WalkPart{}, qs, why, 1000)) ok = regionNope(why);
       familyPaths(x, qs, 0);   // S73
       for (u32 j = 0; ok && j < qs.n; j++) {
         const RegionObj& q = qs[j];
@@ -2337,8 +2390,89 @@ struct Machine {
   // else undefined where kEmpty says so, else a stop; (c) reused, the same for what is there now.
   bool decayStart(u32 a0, TypeId ty, Ptr& out) {
     u32 a = curAlloc(a0);
-    const Alloc& al = allocs[a];
     TypeId T = unqual(ty);
+    // S74: the region of a call of a non-allocating form (viewDecay; before S74 a stop)
+    if (allocs[a].view) {
+      u32 b;
+      int r = viewDecay(a, T, out, b);
+      if (r != 0) return r > 0;
+      a0 = b;
+      a = curAlloc(b);
+    }
+    return decayStartAt(a0, a, T, out);
+  }
+  // viewDecay in Machine.lean (S74): [conv.array]/1 at the start of a non-allocating call's region `a`: 1 with `out` the result, 0
+  // with `b` the allocation whose start decayStartAt reads (the call's storage the argument is the start of, or `a` holding the
+  // objects implicit object creation chose), -1 on a stop or undefined behavior. The empty set: the object the argument points to or
+  // one of a type similar to T pointer-interconvertible with it ([expr.static.cast]/12); chosen for an earlier operation and none
+  // such, undefined where kEmpty holds of the argument's object, else a stop; otherwise viewChoose's choice for T.
+  int viewDecay(u32 a, TypeId T, Ptr& out, u32& b) {
+    b = a;
+    Ptr p = allocs[a].viewPtr;
+    bool done = allocs[a].viewDone;
+    Loc l;
+    if (p.kind == PK::Null || !objectPath(p, l)) {
+      stop("internal", "the pointer argument of a non-allocating call's region");
+      return -1;
+    }
+    const Alloc& bl = allocs[p.alloc];
+    auto elemAt = [&](const Loc& q) {
+      out = Ptr();
+      out.kind = PK::Elem;
+      out.alloc = q.alloc;
+      out.pathN = q.pathN;
+      for (u32 i = 0; i < q.pathN; i++) out.path[i] = q.path[i];
+      out.idx = 0;
+      out.bound = arrayLen(typeAt(allocs[q.alloc].ty, q.path, q.pathN));
+    };
+    if (bl.live && bl.call && l.pathN == 0) {
+      allocs[a].viewDone = true;
+      b = p.alloc;
+      return 0;
+    }
+    if (!bl.live) {
+      allocs[a].viewDone = true;
+      elemAt(l);
+      return 1;
+    }
+    Vec<Loc> ic;
+    interconvertibleAll(bl.ty, l, ic);
+    int found = -1;
+    for (u32 i = 0; i < ic.n && found < 0; i++)
+      if (overload::similar(types, unqual(typeAt(bl.ty, ic[i].path, ic[i].pathN)), T)) found = static_cast<int>(i);
+    if (found >= 0) {
+      Loc q = ic[found];
+      free(ic.p);
+      allocs[a].viewDone = true;
+      elemAt(q);
+      return 1;
+    }
+    free(ic.p);
+    if (done) {
+      if (kEmpty(false, true, typeAt(bl.ty, l.path, l.pathN), 1, T)) {
+        ub("[conv.array]/1, [expr.static.cast]/12, [intro.object]/10", "an array-to-pointer conversion of a glvalue at the start of the region of a call of a non-allocating form, implicit object creation having created no object there for an earlier operation, where no object of a type similar to its type is or can be: the object the pointer argument points to is neither nested within such an object nor contains it");
+        return -1;
+      }
+      stop("not in the reference yet", "an array-to-pointer conversion of a glvalue designating the start of the region of a call of a non-allocating form, of an array type no object the pointer argument points to or is pointer-interconvertible with has, after implicit object creation chose to create no object there for an earlier operation, is not in the reference yet");
+      return -1;
+    }
+    Ptr q;
+    int r = viewChoose(a, T, false, q);
+    if (r < 0) return -1;
+    if (r > 0) {
+      Loc ql;
+      if (q.kind == PK::Null || !objectPath(q, ql)) {
+        stop("internal", "the empty set's pointer for an array-to-pointer conversion");
+        return -1;
+      }
+      elemAt(ql);
+      return 1;
+    }
+    return 0;
+  }
+  // decayStart's cases (a) to (c) for the allocation `a` (curAlloc of `a0`).
+  bool decayStartAt(u32 a0, u32 a, TypeId T, Ptr& out) {
+    const Alloc& al = allocs[a];
     u32 n = arrayLen(T);
     auto elemPtr = [&](const Loc& q, u32 bound) {
       out = Ptr();
@@ -2349,8 +2483,6 @@ struct Machine {
       out.idx = 0;
       out.bound = bound;
     };
-    if (al.view)
-      return stop("not in the reference yet", "an array-to-pointer conversion of a glvalue designating the start of the region of a call of a non-allocating form operator new(std::size_t, void*) or operator new[](std::size_t, void*) is not in the reference yet");
     u64 size = allocs[a0].callN, sz = sizeOf(T);
     if (al.noObj) {
       if (sz > size) {
@@ -2773,12 +2905,16 @@ struct Machine {
       out = p;
       return true;
     }
-    Loc g = l;
-    if (findInterconvertible(g, bl.ty, unqual(T), 1000)) {
-      out = addrOf(g);
-      return true;
-    }
-    return false;
+    Vec<Loc> ic;
+    interconvertibleAll(bl.ty, l, ic);
+    bool found = false;
+    for (u32 i = 0; i < ic.n && !found; i++)
+      if (unqual(typeAt(bl.ty, ic[i].path, ic[i].pathN)) == unqual(T)) {
+        out = addrOf(ic[i]);
+        found = true;
+      }
+    free(ic.p);
+    return found;
   }
   bool viewNope(const char* what) {
     char m[600];
@@ -3457,6 +3593,9 @@ struct Machine {
     // reference, S50's [I] DynUnknownVia)
     if (int unk = cq ? dynUnknownAt(l.alloc) : 0)
       return notConst(glv && unk == 1 ? NotConst::DynUnknown : NotConst::DynUnknownVia);
+    // S74: an object whose lifetime a reuse, an explicit destructor call or a placement new-expression's exception ended
+    // (Alloc::ended; [basic.life]/7, /8), a subobject of a partly reused one a stop (dynCastPtr in Machine.lean)
+    if (int ec = endedCase(l)) return ec == 2 ? partlyStop() : outside();
     CState s;
     if (stateOf(l, s) && (s == CState::Unconstructed || s == CState::Destructed)) return outside();
     lookup::ClassId d{};
@@ -4454,6 +4593,24 @@ struct Machine {
     u32 first = c->nbases;
     return k < c->nbases || (k == first && first < c->membersN && L.width(*c, first) == 0);
   }
+  // interconvertible in Machine.lean: the objects pointer-interconvertible with the one at `l` ([basic.compound]/5): up while the
+  // enclosing object is a union or a standard-layout class of which it is a base class subobject or the first member, then down
+  // from there (interDown), in that order. S74: viewTarget's search, which before S74 went down from `l` only (a disagreement with
+  // the reference, which went up first: the argument a pointer to a standard-layout class's first member, an access through the
+  // class stopped here).
+  void interconvertibleAll(TypeId root, const Loc& l, Vec<Loc>& out) {
+    Loc top = l;
+    while (top.pathN > 0) {
+      u32 k = top.path[top.pathN - 1];
+      TypeId pt = typeAt(root, top.path, top.pathN - 1);
+      if (types[pt].kind != TyKind::Class) break;
+      const ClassLayout* c = L.cls(types[pt].cls);
+      if (!c) break;
+      if (!(c->isUnion || interKid(pt, k))) break;
+      top.pathN--;
+    }
+    interDown(root, top, out, 1000);
+  }
   // The first object, in the order `interconvertible` in Machine.lean lists them, of type `want`
   // pointer-interconvertible with the one at `l` going down: each member of a union, the first
   // member of a standard-layout class; a bit-field has no address ([class.bit]/3).
@@ -4995,6 +5152,8 @@ struct Machine {
     // in the constant mode (S56), [expr.const.core]/2: a typeid on a glvalue that refers to an object whose dynamic type is
     // constexpr-unknown (as for dynCastPtr)
     if (int unk = cq ? dynUnknownAt(l.alloc) : 0) return notConst(unk == 1 ? NotConst::DynUnknown : NotConst::DynUnknownVia);
+    // S74: as dynCastPtr ([basic.life]/8)
+    if (int ec = endedCase(l)) return ec == 2 ? partlyStop() : outside();
     CState s;
     if (stateOf(l, s) && (s == CState::Unconstructed || s == CState::Destructed)) return outside();
     lookup::ClassId d{};
