@@ -172,7 +172,8 @@ DESIGN.md, build order).
   alignment-specifiers of variables, data members and classes, in the layout and the machine's alignment of complete objects (S77,
   below); and new-expressions and delete-expressions of types with new-extended alignment (S78, below); and conditions that declare
   variables and the init-statements of selection statements (S79, below); and the object representations of scalar objects through
-  `char` and `unsigned char` and the values of objects created over bytes with values (S80, below).
+  `char` and `unsigned char` and the values of objects created over bytes with values (S80, below); and the bytes of bit-fields and
+  padding, with objects of class types created over bytes with values (S81, below).
   `tests/run/run.py` checks each
   program's result against its expectation and against binaries built by the
   compilers.
@@ -2457,12 +2458,59 @@ DESIGN.md, build order).
   [expr.assign]/2 (char access), [basic.life]/2 with [intro.object]/3, /4 (elements of an array providing storage), the storage of an
   ended object; S76's values entry decided; [expr.add]/6, [intro.object]/14's region entry, [stmt.pre]/4, CWG3024 and the partly reused
   subobject rechecked (revision 121c, issues up to CWG3270).
+- The bytes of bit-fields and padding, and objects of class types created over bytes with values (S81, MODEL.md 9.1, 9.4, 10 and 14,
+  DESIGN.md components 1, 7 and 9 and step 4). Probe first: Clang 21.1.8 and GCC 16.2.0 binaries read byte 0 of every bit-field form
+  little-endian from the least significant bit (static `B b{5}` 5, `C {a:3, b:5}` 77, an unnamed bit-field's bits zero, a signed one's
+  -1 as 7), zero for `B b{}`, `B b = B();` and `new B()`, GCC -O0 the stack's bits for an automatic `B b{5}` (205); both kijun tools
+  stopped on each, none called ill-formed or undefined. Step 2, behaviour-preserving (its own commit): `Repr.Bit`, `Repr.Pad`, `bitsState`
+  ([basic.indet]/1's rule: an indeterminate bit makes the value indeterminate, else a bit not known not known, else an erroneous bit
+  erroneous), `ofBits`, `fieldBits`/`decodeField`, `Leaf.field`, `leafBit`, `regionBytesP`, `regionBits` (C++ `repr.h`), and the policy
+  entry of [class.bit]/1 (DESIGN.md components 1 and 9): a bit-field from bit `ClassLayout.bitShifts` of its first byte, from the least
+  significant bit, little-endian across bytes, confirmed from the x86-64 psABI ("allocated from right to left"), AAPCS64 (K(F) from the
+  least significant bit) and clang's code for both targets. The padding state ([D], MODEL.md 9.1): `Alloc.pad` (zero for static storage
+  duration, erroneous for automatic variables, parameters and handlers' variables, indeterminate for new-expressions' and allocation
+  function calls' storage, not known otherwise) and `Alloc.pads`, the ranges changed since (C++ `Alloc::pad`, `Machine::padEntries`;
+  `padKnown`, `padAt`, `setPads`, `padMaybeZero`), known only while no object of the allocation ended its lifetime and for no region or view;
+  zero where a value-initialization zero-initializes, which semantic analysis now marks as the first step of its `build` (`([], .zero ty)`,
+  `zeroInitMarked`; every log and snapshot unchanged), `trickPad`'s for the machine's zero-initialization before an aggregate
+  initialization (an aggregate's padding as it was, a value-initialized non-aggregate's zero; `ClassLayout.aggregate`), not known after a
+  union's active member changes or ends, a copy of a class value with a union (the union's copy copies its object representation), a
+  placement new-expression's reuse and the machine's other zero steps outside zero storage. Reads (`byteAt`, C++ the same): a byte of a
+  bit-field or of padding (an empty class's, a union's beyond its active member or without one) from the bit-fields' cells and the padding
+  state; S72's carrying, S80's messages. `Repr.decode` follows [basic.indet]/1's rule over bytes (before, a mix was opaque). Created objects
+  ([I], MODEL.md 9.4: reading (a), the contents of the storage, padding and bit-field bits of the old objects included): scalars over
+  padding get its state (an `int` over a static `S { char a; int b; }`'s `a` and padding 1, over an automatic one erroneous), objects of
+  class types each scalar subobject's value (`createdObjCells`, `scalarParts`, `partDecoded`; C++ `createdOf`, `createdParts`), a bool
+  member over 2 undefined when read, their own padding not known ([D]). [I]s (docs/UNCLEAR.md): a constant-initialized static object's
+  padding is zero ([basic.start.static]/2 zero-initializes only without constant initialization; [basic.indet]/1's note); initializing
+  members leaves padding its initial value; `B b{}` (aggregate initialization) leaves it, `B b = B();` zeroes it; a mixed byte by
+  [basic.indet]/1's rule; a trivial memberwise copy leaves the destination's padding (GCC -O0 copies it); padding in reused storage not
+  decided (a stop). The constant mode unchanged (`ill-constexpr-repr-read-bit-field.cpp`). No event, read or schema field. Behaviour: the
+  snapshot of both tools on every earlier program and probe is unchanged but the two `later-` programs lifted
+  (`later-repr-read-bit-field.cpp`, now `eb-repr-read-bit-field-automatic.cpp`; `later-repr-read-padding.cpp`, now
+  `eb-operator-new-non-allocating-int-over-padding-automatic.cpp`). No bug of earlier steps was found. Tests: 19 run (`repr-read-bit-field*.cpp`,
+  `repr-read-empty-*.cpp`, `repr-read-union-no-active-member.cpp`, `operator-new-non-allocating-class-over-int`, `-class-padding-over-int`,
+  `-bit-fields-over-bytes`, `-int-over-padding`, `-uchar-over-padding`; Clang and GCC agree at -O0 and -O2 with no sanitizer report), 4
+  eb-, 3 ub-, 1 ill-, 2 later- (`later-repr-read-padding-reused-storage.cpp`, `later-operator-new-non-allocating-class-over-ended-storage.cpp`).
+  `Formal/PadBits.lean` (`bitsNat_lowBits`, `decodeField_fieldBits_unsigned`, `_signed`, `_bool`, `bitsState_indet`, `ofBits_indet`,
+  `ofBits_err`, `pad_zero_bit`, `regionBytesP_old`, `leafBit_field_iff`, `padAt_obtained`, `padAt_static`, `padAt_latest`, `padAt_unknown`,
+  `zeroInitMarked_valueInit`, `itemPaths_marks`, `leafOf_plain`, `bitFieldOf_isSome`, `cellOfDecoded_*`, `createdObjCells_part` and their
+  lemmas); `Formal/ObjRepr.lean`'s `decode_vals`, `decode_opaque` (with no indeterminate byte), `decodesAt_class`, `createdCells_opaque`
+  and `Formal/AllocCall.lean`'s `allocStorage_spec`, `allocStorage_noObj` restated, `decode_indet` new; `typeAccess_s79`, `constInit_mono`,
+  `Formal/Angelic.lean` and every other proof hold unchanged. No compiler deviation catalogued. docs/UNCLEAR.md: new, [basic.start.static]/2
+  (constant-initialized padding), [basic.indet]/1 (initialized padding), [dcl.init.list]/3 (`B b{}` against `B b = B();`), [basic.indet]/1
+  with [conv.lval]/3 (mixed bytes), [obj.lifetime]/5 with [bit.cast]/2 (bits under created objects), [class.copy.assign]/12 (trivial copies
+  and padding); updated, the ended-storage entry (padding in reused storage, probe 2), the char-access and created-values entries; CWG3024,
+  [expr.add]/6 and the partly reused subobject rechecked (revision 121c, issues up to CWG3270, no change).
 - Next: what stays of object representations: pointer arithmetic through `char*` and `unsigned char*` into an object's
-  representation if the draft settles [expr.add]/6 (CWG1701; `later-repr-arithmetic-into-int.cpp`), modifications through `char` and
-  `unsigned char` of another type if the draft settles [expr.assign]/2 against P1839 (`later-repr-write-int.cpp`), the bytes of pointers
-  (provenance, byte-level memory: `later-repr-read-pointer.cpp`), of bit-fields and of padding (`later-repr-read-bit-field.cpp`,
-  `later-repr-read-padding.cpp`), the storage of an object whose lifetime ended if the draft gives it values
-  (`later-operator-new-non-allocating-after-pseudo-destructor-read.cpp`), objects of class types created over bytes with values; then what
+  representation if the draft settles [expr.add]/6 (CWG1701; `later-repr-arithmetic-into-int.cpp`, and with it the bytes of a union
+  beyond its active member and a padding byte after byte 0, which only arithmetic reaches), modifications through `char` and
+  `unsigned char` of another type if P1839 lands ([expr.assign]/2; `later-repr-write-int.cpp`), the bytes of pointers (provenance,
+  byte-level memory: `later-repr-read-pointer.cpp`), the storage of an object whose lifetime ended if the draft gives it values
+  (`later-operator-new-non-allocating-after-pseudo-destructor-read.cpp`, `later-operator-new-non-allocating-class-over-ended-storage.cpp`),
+  padding in storage a placement new-expression reused (`later-repr-read-padding-reused-storage.cpp`), a created class's own padding and
+  the padding after the machine's zero steps that may or may not be zero-initializations (mem-initializers' `m()`, S65's split steps),
+  which need semantic analysis to mark every value-initialization as S81 marks `T()`'s, and bit-fields wider than their type; then what
   of S70's stops S76 leaves: an object the maximal array would end beyond its first element and unions among the objects a creation ends
   (`later-operator-new-non-allocating-beyond-first-element.cpp`, `-union-member`), if a sound rule appears; a past-the-end argument beyond
   the complete object (`later-operator-new-non-allocating-past-end-beyond-object.cpp`); then S69's (a region beyond the complete object,

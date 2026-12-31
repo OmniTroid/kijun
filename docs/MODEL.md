@@ -2862,6 +2862,49 @@ ended object, not decided) the storage of an object whose lifetime a destructor 
 treats that storage as dead. A `bool` cell holding a value other than 0 and 1 (only `createdCells` makes one) is undefined to read
 ([conv.lval]/3.3: `invalidBool`, `invalidBoolRead`, in `readAt` and `copyCells`).
 
+**[D]** (S81) The bits of bytes, the bit-fields' and the padding's (DESIGN.md components 1, 7 and 9; `Repr.lean`'s S81 part, mirrored by
+`repr.h`). A byte not wholly in a scalar's object representation is computed as its eight bits, least significant first (`Repr.Bit`: a
+known bit, indeterminate, erroneous, not known; `Repr.regionBytesP`, `Repr.regionBits`): a bit-field's bits from its cell (`Leaf.field`,
+`fieldBits`: its value modulo 2^width from bit `ClassLayout.bitShifts` of its first byte, the policy entry of DESIGN.md component 1), every
+other bit the padding state's (`Pad.bit`); the byte read by `bitsState` ([basic.indet]/1's rule: any indeterminate bit makes it
+indeterminate, else a bit not known not known, else any erroneous bit erroneous), a bit-field implicit object creation creates by
+`decodeField` of its bits. `Repr.decode` follows the same rule over bytes (before S81 a mix of states was opaque; `Formal/ObjRepr.lean`'s
+`decode_indet`, `decode_opaque` restated). Considered: a value with masks of its indeterminate, erroneous and unknown bits, which says the
+same less directly, and bytes kept in the allocations (deferred with build order step 4). **[I]** (docs/UNCLEAR.md's [basic.indet]/1,
+[conv.lval]/3 entry on mixed bytes) the rule of [basic.indet]/1, stated for an object's value representation, gives the value of a byte
+read through `char` or `unsigned char` (S80's byte-0 [I]), so byte 0 of an automatic `B b{5}` (`unsigned a : 3`) is erroneous.
+
+**[D]** (S81) The padding state of an allocation (`Alloc.pad`, `Alloc.pads`, `padKnown`, `padAt`, `setPads`, `padMaybeZero`; C++
+`Alloc::pad`, `Alloc::pads`, `Machine::padEntries`): the state of its storage's padding bits when obtained, by storage duration (zero for
+static, [basic.start.static]/2 and the note of [basic.indet]/1; erroneous for a variable, a parameter or a handler's variable with
+automatic storage duration and indeterminate for a new-expression's or an allocation function call's storage, [basic.indet]/1; not known
+for every other allocation: temporaries, whose storage duration CWG1634 leaves open, the exception object, region allocations, the
+constant mode's), and the byte ranges changed since, the latest first: zero where a zero-initialization zeroed them
+([dcl.init.general]/5: "its padding bits are initialized to zero bits"), not known where the machine cannot tell what replaced them. A
+byte is padding to a read when no scalar of the object within its lifetime holds it (an empty class's byte, a union's bytes beyond its
+active member, a union without one, an unnamed bit-field's bits), and its state is known only while no object of the allocation ended its
+lifetime (`Alloc.ended`; S80's ended-storage question) and the allocation is no region or view. Considered: a list of the paths of the
+subobjects zero-initialized as a whole since, which the reads would have to turn into byte ranges each time. What changes it: the
+zero-initialization of a value-initialization, which semantic analysis marks as the first step of its `build`
+(`TExpr.build ty (([], .zero ty) :: inits)`, `Elab`'s `.valueInit`; `zeroInitMarked`), zero; the machine's zero-initialization before an
+aggregate initialization (the cells' trick for the members' value-initialization, `buildZeroes`, a declaration's `zero` flag, a
+new-expression's), which [dcl.init.aggr] does not perform for the aggregate (`trickPad`: an aggregate's padding as it was, a class that is
+not an aggregate and that no item initializes as a whole zero, value-initialized from `{}`, a union's `padMaybeZero`'s); every other zero
+step of the machine (S65's split steps, mem-initializers' `m()`, a base class subobject's), which may or may not be a zero-initialization,
+`padMaybeZero` (zero stays zero, any other not known); a union's active member changing from another (`setActive`), its member ended
+(`endActive`), a copy of a class value with a union (`storeVal`: the copy of a union copies its object representation,
+[class.copy.ctor]/15, which the cells do not carry), a placement new-expression's reuse (`reuseAt`) and the object an implicit creation
+makes of an exact one: not known; the machine's own union steps in an initialization (`setActive`'s `init`, `endActive`'s `fold`)
+`padMaybeZero`. A non-union class's memberwise copy ([class.copy.ctor]/14, [class.copy.assign]/12) leaves the destination's padding
+(docs/UNCLEAR.md's entry: GCC 16 at -O0 copies the bytes). `termCopy` copies the state. **[I]** (docs/UNCLEAR.md's [basic.start.static]/2
+entry) the padding bits of a constant-initialized object with static storage duration, which [basic.start.static]/2 does not
+zero-initialize ("If constant initialization is not performed"), are zero, as [basic.indet]/1's note says and the implementations do.
+**[I]** (docs/UNCLEAR.md's [basic.indet]/1 entry on initialized padding) initializing an object's members performs no initialization of its
+padding bytes, which retain the storage's initial value: an automatic `B b{5}`'s padding stays erroneous. **[I]** (docs/UNCLEAR.md's
+[dcl.init.list]/3 entry) `B b{}` for an aggregate is aggregate initialization ([dcl.init.list]/3.4), its padding erroneous, while
+`B b = B();` and `new B()` zero it. **[I]** (docs/UNCLEAR.md's ended-storage entry, not decided) padding in storage a placement
+new-expression reused, which is not obtained, stays not known (`later-repr-read-padding-reused-storage.cpp`).
+
 ### 9.2 Constant evaluation
 
 **[D]** [expr.const.core]/2: `E` is a core constant expression unless its
@@ -4415,6 +4458,20 @@ object of `T` at the region's start has that object with those bytes, so the rea
 no such object, and the read is undefined either way, as kijun says. Considered: (b) unspecified or indeterminate values (contradicts both
 compilers and [obj.lifetime]/5's analogy); (c) a value making the program defined (implicit object creation chooses objects, not values).
 
+**[I]** (S81, docs/UNCLEAR.md's [obj.lifetime]/5, [bit.cast]/2 entry) The bits under created objects that were padding or a bit-field's
+bits of the old objects are reading (a)'s, [obj.lifetime]/5's "the contents of the storage": a padding bit its padding state (zero for
+static storage duration, erroneous for automatic), a bit-field's bit its value's (`Repr.regionBytesP` with the root's `padAt` before the
+reuse, in `viewChoose`), so an `int` over a static `S { char a; int b; }`'s `a` (1) and padding is 1, over an automatic one erroneous. The
+alternative (b), [bit.cast]/2's letter with `from` the old objects (padding bits correspond to no value representation's bit, so
+indeterminate, the read undefined), was rejected: [obj.lifetime]/5's `E` denotes the created object itself, so the letter is circular,
+and both compilers follow (a). Objects of class types are created too (`createdObjCells`, `scalarParts`; before S81 S76's mark): each
+scalar subobject gets `decode` of its bytes, a bit-field `decodeField` of its bits (`Formal/PadBits.lean`'s `createdObjCells_part`), a
+`bool` member over a byte other than 0 and 1 is undefined when read, the cells of a union and of reference members stay S76's marks
+(implicit object creation begins no union member's lifetime, S69's [I]; S71's unbegun subobjects stop before). **[D]** A created class's
+own padding is not known (its storage's contents, which the machine does not keep per byte, `setPads` in the exact-object case; a region
+allocation's padding not known anyway): [bit.cast]/2 makes a result's padding unspecified, and a read stops rather than take one value.
+Lemma A1's direction as S80's: each value is the one every member of `K` with that object gives.
+
 ### 9.5 What the reference executor establishes
 
 ```
@@ -4456,6 +4513,16 @@ enumeration its underlying type's; `float`, `double` and `long double` their bin
 (binary64, as arm64 Darwin; x86-64 Linux's is x87 80-bit in 16 bytes, so no test depends on `long double`'s bytes); `sizeof` of each
 scalar as `sizeAlign` gives it. Checked for x86-64 Linux and arm64 Darwin from clang's target descriptions (both data layouts "e-",
 `bool` an `i8` with true 1, `char` signed).
+
+**[D]** (S81) The allocation of bit-fields within a class object ([class.bit]/1, implementation-defined; DESIGN.md components 1 and 9;
+`Layouts.fieldStep`, `shiftStep`, `ClassLayout.bitShifts`, `Repr.fieldBits`): a bit-field's bits start at bit `bitShifts` of the byte at
+its offset, counted from the least significant bit, and continue in the next bytes in the little-endian byte order; its value is its
+base-2 representation modulo 2^width (a signed bit-field's two's complement, as `bitValue` stores it), an unnamed bit-field's bits padding
+bits (CWG2253). Confirmed from the x86-64 psABI ("bit-fields are allocated from right to left") and AAPCS64 ("For little-endian data
+types K(F) is the offset from the least significant bit of the container to the least significant bit of the bit-field"), both read on
+2026-12-31, the Itanium C++ ABI deferring to them for bit-fields not wider than their type, and from clang's code for x86-64 Linux and
+arm64 Darwin (`x.b = 9` for `unsigned a : 3, b : 5` an `or` of 72 into a little-endian load) and its record layouts (`0:3-7`). A
+bit-field wider than its type stays outside the subset.
 
 ## 11. Class member lookup
 
@@ -6114,6 +6181,22 @@ Destructors and the end of lifetimes (`destroyObj`, `fullExprD` and `destroyAll`
   `later-implicit-object-representation.cpp`, `later-operator-new-non-allocating-other-type.cpp`, `-zero-bytes`, `-array-new-value-init`
   (run), `later-storage-reuse-unsigned-char-representation.cpp` (undefined); `-after-pseudo-destructor-read` stops with the new message.
   No compiler deviation found (where the draft's letter and the compilers differ, on writes, kijun stops).
+- **[D]** (S81) The bytes of bit-fields and padding, and objects of class types created over bytes with values ([basic.types.general]/2,
+  [class.bit]/1, [basic.indet]/1, [basic.start.static]/2, [dcl.init.general]/5, /9, [obj.lifetime]/5, [bit.cast]/2; 9.1's S81 [D]s and
+  [I]s, 9.4's S81 [I], 10's S81 [D]). What runs: a read through `char` or `unsigned char` of byte 0 of an object whose byte holds bit-field
+  bits or padding: of static storage duration, value-initialized (`B b = B();`, `new B()`), or with automatic or dynamic storage duration
+  (erroneous or indeterminate where a padding bit is, by [basic.indet]/1's rule); the bytes of an empty class, of a union without an active
+  member; objects of class types implicitly created over bytes with values, each scalar subobject its bytes' value, bit-fields their bits';
+  scalars created over padding (zero for static storage duration, erroneous for automatic). What stops: padding the machine does not know
+  (temporaries, the exception object, storage a placement new-expression reused or where an object ended, a union after its active member
+  changed or a copy of it, the machine's zero steps that may or may not be zero-initializations in automatic and dynamic storage), a
+  created class's own padding, the bytes of pointers and references, created objects over the storage of an ended object, writes, pointer
+  arithmetic into a representation. No event, read or schema field; semantic analysis writes value-initialization's zero-initialization as
+  the first step of its `build` (`zeroInitMarked`), with every outcome, message, layout and log unchanged. Lifted:
+  `later-repr-read-bit-field.cpp` (now `eb-repr-read-bit-field-automatic.cpp`), `later-repr-read-padding.cpp` (now
+  `eb-operator-new-non-allocating-int-over-padding-automatic.cpp`). No compiler deviation catalogued: GCC 16's -O0 binaries show stack bits
+  as erroneous values, which [basic.indet]/1 says are "determined by the implementation independently of the state of the program", and
+  copy a trivially copyable class's padding (docs/UNCLEAR.md), neither a case a test of tests/run can check.
 - A pure-specifier on a destructor or another
   member function that is not virtual is ill-formed ([class.mem.general]/17); since a function is
   virtual also by overriding ([class.virtual]/1), that is decided at the class's closing brace
@@ -8962,7 +9045,8 @@ Interim simplifications, each to be replaced as the build order advances:
   included. S80: the bytes of scalar objects are computed from the cells where the subset observes them (a read through
   `char` or `unsigned char`, implicit object creation over bytes with values; 9.1's S80 [D]); what would need bytes as
   memory stays a stop: a modification through `char` or `unsigned char` of another type, pointer arithmetic into an
-  object's representation ([expr.add]/6, docs/UNCLEAR.md), the bytes of pointers (provenance), bit-fields and padding.
+  object's representation ([expr.add]/6, docs/UNCLEAR.md), the bytes of pointers (provenance). S81: the bits of bit-fields come from
+  their cells, padding from the allocation's padding state (9.1's S81 [D]); padding the machine does not know stops.
 - **[D]** The order of evaluation is a policy (`formal/Cxx/Policy.lean`, DESIGN.md component 1),
   applied by semantic analysis and recorded in the typed tree; the machine executes the recorded
   order and never chooses one. Where the draft leaves an order open, the node carries a `Seq`:
