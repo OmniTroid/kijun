@@ -96,8 +96,8 @@ inductive Decoded where
   | indet
   | err
   /-- [conv.lval]/3: "the bits in the value representation ... are not valid for the object's type": no value of the type has
-  them (a `bool` byte other than 0 and 1). -/
-  | invalid
+  them (a `bool` byte other than 0 and 1), with the bytes' value. -/
+  | invalid : Nat → Decoded
   /-- Bytes the machine does not know, a type whose representation is not modelled, or bytes of which some are indeterminate
   or erroneous and others not (which [bit.cast]/2 would make undefined or erroneous bit by bit; not modelled). -/
   | opaque
@@ -117,7 +117,7 @@ def decode (t : Target) (L : Layouts) (ty : Ty) (bs : List Byte) : Decoded :=
     else if !bs.all isVal then .opaque
     else
       let x := bytesNat t (bs.map byteNat)
-      if b == .bool then (if x ≤ 1 then .val x else .invalid)
+      if b == .bool then (if x ≤ 1 then .val x else .invalid x)
       else if b.isFloating then .val x
       else if b.isSigned t && x ≥ 2 ^ (8 * n - 1) then .val (x - 2 ^ (8 * n)) else .val x
 

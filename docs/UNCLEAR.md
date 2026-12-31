@@ -812,7 +812,8 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
   Rechecked in S77 (2026-12-31): still revision 121c (issues up to CWG3265), no issue on partial reuse; `clang++ --version` and
   `g++ --version` unchanged (21.1.8, 16.2.0), so the probes were not rerun. Rechecked in S78 (2026-12-31): the same (revision 121c,
   issues up to CWG3265, no issue on partial reuse; compilers unchanged, probes not rerun); kijun keeps its stops. Rechecked in S79
-  (2026-12-31): the same (revision 121c, issues up to CWG3265, no issue on partial reuse; compilers unchanged, probes not rerun).
+  (2026-12-31): the same (revision 121c, issues up to CWG3265, no issue on partial reuse; compilers unchanged, probes not rerun). Rechecked in S80 (2026-12-31): revision 121c, issues up to CWG3270, the new ones (CWG3266 to
+  CWG3270) not about partial reuse; compilers unchanged, probes not rerun; kijun keeps its stops.
   partly (`tests/run/ub-operator-new-non-allocating-subobject-other-type-block-exit.cpp`), and `p.a` then stops as after the placement;
   kijun keeps the stop.
 
@@ -940,7 +941,13 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
 - **GCC** (16.2.0, same flags): probe 1 the same; probe 2 rejected, "non-constant condition for static assertion".
 - Clang and GCC agree with each other; probe 2 is not a constant expression under both readings (the `void*` conversion,
   [expr.const.core]/2), as kijun says; no binary can show (a).
-- **Status**: candidate Core issue (not checked). Probes: `tests/unclear/expr-add-6-char-arithmetic.{1,2}.cpp`.
+- **Status**: candidate Core issue. Rechecked in S80 (2026-12-31): the draft has no wording of P1839 (searched: no sentence lets a pointer
+  to `unsigned char` point into or step through an object's representation); the CWG list (revision 121c, dated 2026-12-10, issues up to
+  CWG3270) has no issue on it: CWG3184 (DRWP, similar types in pointer subtraction, [expr.add]/2) and CWG3232 (accepted, subtraction not
+  representable in std::ptrdiff_t) are about other sentences; CWG1701 (open, "Array vs sequence in object representation": whether the
+  sequence can be indexed, as `memcpy` needs) is the open question. kijun keeps the stop (since S80 also
+  `tests/run/later-repr-arithmetic-into-int.cpp`); reads of byte 0 now run (the entry on char access above). Probes:
+  `tests/unclear/expr-add-6-char-arithmetic.{1,2}.cpp`.
 
 ### [intro.object]/14, [new.delete.placement]/2: what is "the returned region of storage" of the non-allocating form, and what does it return when it creates no object?
 
@@ -977,6 +984,9 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
   probe 2 to the read of the float, where it stops (the entry below). Probe: `tests/unclear/intro-object-14-non-allocating-region.4.cpp`;
   `tests/run/operator-new-non-allocating-base-subobject.cpp`, `-virtual-base-subobject.cpp`, `-base-subobject-standard-layout.cpp`.
 
+- **S80**: probe 2 now runs in kijun (exit 0, as both compilers): the float created over the int's bytes has the value they represent
+  (the entry on created values, decided (a)); the compiler versions are unchanged, so probes 1 to 4 were not rerun.
+
 ### [intro.object]/13, [obj.lifetime], [basic.indet]/1: what are the values of objects implicitly created in storage whose bytes have values?
 
 - **Wording**: [intro.object]/13: an operation "implicitly creates and starts the lifetime of zero or more objects of
@@ -989,13 +999,18 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
   the storage's contents, as for `start_lifetime_as` (the read gives 1.0f); (b) their values are unspecified, or indeterminate (the
   read is undefined, [basic.indet]/2, or gives an unspecified value); (c) a value that the bytes do not give is no "defined
   behavior", so the choice must be one whose values make the program defined.
-- **kijun**: not decided (MODEL.md 9.1's S76 [I]; `Alloc.repr`, `bytesState`, `reprStop` in `formal/Cxx/Eval/Machine.lean`): implicit
-  object creation by a call of a non-allocating form creates the objects whatever the bytes hold, the created objects' cells marked
-  as holding a value kijun does not know, and a read of one before a write stops (build order step 4, object representations); a
-  write gives the cell the program's value under every reading, so programs that write first run
-  (`tests/run/operator-new-non-allocating-write-first.cpp`, `-array-new-value-init-write-first.cpp`, `-class-member-write-first.cpp`).
-  Where every byte is indeterminate (or every one erroneous) the created objects' values are such too under (a) and (b), and kijun
-  gives them (S70's case). During constant evaluation [intro.object]/16 creates nothing, so the question does not arise there.
+- **kijun**: (a), decided in S80 (MODEL.md 9.1's and 9.4's S80 [I]; `createdCells`, `regionLeaves`, `decodesAt` in
+  `formal/Cxx/Eval/Machine.lean`, `Repr.decode` in `formal/Cxx/Sema/Repr.lean`): an object of a scalar type implicit object creation by a
+  call of a non-allocating form creates over bytes of objects within their lifetime gets the value [bit.cast]/2 gives those bytes, as
+  [obj.lifetime]/5 says of `start_lifetime_as` (a `bool` over a byte other than 0 and 1 holds no value, its read undefined by
+  [conv.lval]/3.3); the alternatives (b), unspecified or indeterminate values, and (c), a value chosen to make the program defined, were
+  considered: (b) contradicts both compilers and the one rule the draft gives for such a creation ([obj.lifetime]/5); (c) gives no value a
+  program can predict and, where it differs from (a), assumes a choice [intro.object]/13 does not offer (it chooses objects, not values).
+  Where bytes are all indeterminate or all erroneous the created objects' values are such (S70's case, under (a) and (b) alike; [bit.cast]/2
+  would make a non-character object with an indeterminate bit undefined, which implicit object creation's choice avoids by creating no
+  object, so the reads stay undefined). Opaque bytes (padding, a pointer's, a bit-field's, the storage of an object outside its lifetime)
+  keep S76's mark and its stop at the read (`reprStop`), as do objects of class types created over bytes with values. Before S80 (S76): not
+  decided, every such read a stop. During constant evaluation [intro.object]/16 creates nothing, so the question does not arise there.
 - **Clang** (21.1.8, `-std=c++2c -pedantic-errors`): probes 1 (the float over `x`) and 2 (an int over the zero bytes of `new unsigned
   char[4]()`) accepted, exit 0 at -O0 and -O2 (the values reading (a) gives), the sanitizers reporting nothing; probe 4
   (`std::start_lifetime_as<float>(&x)`, not in the subset) accepted, exit 0; probe 3 (the call in a constexpr function, written first
@@ -1012,8 +1027,14 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
   Rechecked in S77 (2026-12-31): still revision 121c (issues up to CWG3265); CWG2469 still drafting, CWG3039, CWG3042 and CWG2675 still
   open, no new issue: kijun keeps its stop. Rechecked in S78 (2026-12-31): the same (revision 121c, issues up to CWG3265, the four
   issues' statuses unchanged; compilers unchanged, probes not rerun). Rechecked in S79 (2026-12-31): the same (revision 121c, CWG2469
-  drafting, CWG3039, CWG3042, CWG2675 open; compilers unchanged, probes not rerun). Probes: `tests/unclear/intro-object-13-created-values.{1,2,3,4}.cpp`; `tests/run/later-operator-new-non-allocating-other-type.cpp`,
-  `-zero-bytes.cpp`, `-array-new-value-init.cpp`, `-after-pseudo-destructor-read.cpp`.
+  drafting, CWG3039, CWG3042, CWG2675 open; compilers unchanged, probes not rerun). Rechecked in S80 (2026-12-31): revision 121c (issues up to CWG3270), CWG2469 drafting, CWG3039, CWG3042, CWG2675 open; CWG3219 (open,
+  "Acquiring value representations and indeterminate or erroneous values", August 2026) would make [obj.lifetime]/5's values those of
+  "acquiring a value representation", reading (a). Probes 1 and 2 now run in kijun (exit 0, as the compilers): the compiler versions are
+  unchanged, so they were not rerun. Probes: `tests/unclear/intro-object-13-created-values.{1,2,3,4}.cpp`;
+  `tests/run/operator-new-non-allocating-other-type.cpp`, `-zero-bytes.cpp`, `-array-new-value-init.cpp`, `-float-over-int.cpp`,
+  `-int-over-double.cpp`, `-int-over-shorts.cpp`, `-int-over-static-array.cpp`, `-bool-over-byte.cpp`,
+  `ub-operator-new-non-allocating-bool-invalid.cpp`; `later-operator-new-non-allocating-after-pseudo-destructor-read.cpp` (the entry below
+  on the storage of an ended object), `later-repr-read-padding.cpp`.
 
 ### [new.delete.placement]/2: what does the non-allocating form do with the null pointer value?
 
@@ -1330,7 +1351,8 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
 - **Status**: CWG3024 (open, "Alignment of references", read 2026-12-31, revision 121c), whose suggested resolution forbids it.
   Rechecked in S78 (2026-12-31): still revision 121c, CWG3024 still open; the compilers unchanged (21.1.8, 16.2.0), so the probes
   were not rerun and kijun keeps its stop. Rechecked in S79 (2026-12-31): still revision 121c, CWG3024 still open, compilers unchanged,
-  probes not rerun; kijun keeps its stop. Probes: `tests/unclear/dcl-align-1-reference.{1,2}.cpp`.
+  probes not rerun; kijun keeps its stop. Rechecked in S80 (2026-12-31): still revision 121c (issues up to
+  CWG3270), CWG3024 still open; compilers unchanged (21.1.8, 16.2.0), probes not rerun; kijun keeps its stop. Probes: `tests/unclear/dcl-align-1-reference.{1,2}.cpp`.
 
 ### [dcl.align]/4, /6: does a declaration whose only alignment-specifier is `alignas(0)` "have an alignment-specifier" for /6?
 
@@ -1446,5 +1468,71 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
 - **GCC** (16.2.0, same flags): probe 1 accepted, exit 2 (reading (a)).
 - Clang and GCC differ; kijun stops.
 - **Status**: candidate Core issue; no CWG issue found in revision 121c (2026-12-31; CWG3083 removed a redundant restriction of
-  for-range-declarations, not this). Probe: `tests/unclear/stmt-pre-4-condition-typedef-array.1.cpp`.
+  for-range-declarations, not this). Rechecked in S80 (2026-12-31): still revision 121c, now with issues up to CWG3270; the issues on
+  [stmt.pre] are CWG3083, CWG3085 and CWG3132 (C++26), none about it; kijun keeps its stop. Probe:
+  `tests/unclear/stmt-pre-4-condition-typedef-array.1.cpp`.
 
+
+### [conv.lval]/3, [expr.assign]/2, [basic.lval]/11: what value does a glvalue of type `char` or `unsigned char` read of, and write to, an object of another type?
+
+- **Wording**: [basic.lval]/11 makes every object type-accessible through "a char, unsigned char, or std::byte type"; a pointer to
+  `unsigned char` converted from `void*` still points to the object ([expr.static.cast]/12). [conv.lval]/3.4 (CWG2901): "Let V be the
+  value contained in the object. The prvalue result is the value of type T congruent ([basic.fundamental]) to V if T is an integer
+  type"; [expr.assign]/2: the object's value is replaced "with the value congruent to V if the object is of integer type ... V
+  otherwise". CWG2901's own note: "Any concerns about accesses to the object representation are handled in the context of P1839", which
+  the draft does not have (no sentence lets a pointer to `unsigned char` designate a byte of an object's representation). Readings: (a)
+  as written: a read gives the value congruent to the object's value, a write replaces the object's whole value (`int x = 257; *(unsigned
+  char*)&x = 0;` makes `x` 0), and for a floating-point, `bool` or class object, whose value has no congruent integer (1.5f) or whose
+  congruence is not defined, the rule gives nothing; (b) the access reads and writes byte 0 of the object representation (P1839's
+  direction, what implementations do).
+- **kijun**: reads by (a) where (a) gives a value and (b) where it does not: the value of byte 0 of the object representation by the
+  policy's encodings (MODEL.md 9.1's S80 [I]; `reprRead`, `byteAt` in `formal/Cxx/Eval/Machine.lean`), which for an integer or enumeration
+  object is the congruent value under the policy's byte order (`Formal/ObjRepr.lean`'s `encode_byte0`, `byteValue_congruent`), so the two
+  readings agree there; a floating-point, `bool`, class or array object reads byte 0 ([I]). Writes stop (`reprWriteStop`): the readings give
+  different values for every object wider than a byte.
+- **Clang** (21.1.8, `-std=c++2c -pedantic-errors`): probe 1 (`1.0f` read through unsigned char) accepted, exit 0 (byte 0 of 0x3f800000;
+  (a) would give 1); probe 2 (byte 0 of 257 written 0) accepted, exit 0: `x == 256` (reading (b)); -O0, -O2, the sanitizers reporting nothing.
+  Probe 3 (the read in a static_assert) rejected: "static assertion expression is not an integral constant expression" (the cast from
+  `void*`, [expr.const.core]/2, before any read).
+- **GCC** (16.2.0, same flags): the same; probe 3 rejected: "non-constant condition for static assertion".
+- Clang and GCC agree with each other and with reading (b); kijun agrees with them on reads and stops on writes. Run tests:
+  `tests/run/type-access-int-as-unsigned-char.cpp`, `repr-read-*.cpp`; `later-repr-write-int.cpp`.
+- **Status**: candidate Core issue (the congruence bullets of CWG2901, CD7, applied to char access; P1839 not adopted). CWG list read
+  2026-12-31 (revision 121c, dated 2026-12-10, issues up to CWG3270): no issue on it; related CWG350 (open, signed char and object
+  representations), CWG1701 (open, "Array vs sequence in object representation"). Probes: `tests/unclear/conv-lval-3-char-access.{1,2,3}.cpp`.
+
+### [basic.life]/2, [intro.object]/3, /4: do the elements of an array of unsigned char providing storage for an object end their lifetimes, and may they be read then?
+
+- **Wording**: [basic.life]/2: the lifetime of an object o ends when its storage "is reused by an object that is not nested within o";
+  [intro.object]/4 nests an object within the array of unsigned char that provides storage for it ([intro.object]/3), not within the
+  array's elements; [intro.object]/3's note: "the lifetime of that object ends because its storage was reused" (of an object the portion
+  of the array provided storage for before). For `W w{}; new (w.c) int(3); return w.c[0];` the int is not nested within `w.c[0]`, so the
+  element's lifetime ends, and [basic.life]/8's limited uses apply only "before the storage which the object occupied is reused". Readings:
+  (a) the element is outside its lifetime and its read is undefined (as any access to an object whose storage was reused); (b) the
+  element's glvalue reads byte 0 of the int's object representation (P1839's direction, not in the draft).
+- **kijun**: (a) (MODEL.md 9.1's S80 [I]; `checkEnded` in `formal/Cxx/Eval/Machine.lean`, comment naming [basic.life]/2, /8): the read is
+  undefined (`tests/run/ub-storage-reuse-unsigned-char-representation.cpp`; before S80 a stop). The array itself keeps its lifetime.
+- **Clang** (21.1.8, `-std=c++2c -pedantic-errors`): probe 1 accepted, exit 0 (the element reads 3, the int's byte 0) at -O0 and -O2, the
+  sanitizers reporting nothing; probe 2 (constant evaluation) rejected: "static assertion expression is not an integral constant
+  expression" (the placement new-expression).
+- **GCC** (16.2.0, same flags): the same; probe 2 rejected: "non-constant condition for static assertion".
+- Clang and GCC agree with each other and with reading (b) at run time; kijun takes the letter (a). No binary can show undefined behavior.
+- **Status**: candidate Core issue (P1839). CWG list read 2026-12-31 (revision 121c): no issue; related CWG2489 (C++23, char arrays do not
+  provide storage), CWG1701 (open). Probes: `tests/unclear/basic-life-2-char-array-elements.{1,2}.cpp`.
+
+### [basic.life]/2, [intro.object]/13, [basic.indet]/1: what bytes does the storage of an object whose lifetime ended hold?
+
+- **Wording**: [basic.indet]/1 gives the bytes of storage values only when storage "is obtained"; no rule says what the bytes hold after an
+  object's lifetime ends by a destructor or pseudo-destructor call ([basic.life]/2) while the storage stays allocated, nor whether ending a
+  lifetime changes them. For `int x = 1; x.~I(); int* q = static_cast<int*>(operator new(sizeof(int), &x)); return *q - 1;` the int
+  implicit object creation creates there (it transparently replaces `x`, [basic.life]/9) would by reading (a) of the entry above on created
+  values have the value of the storage's bytes. Readings: (a) the bytes keep their values (the int reads 1); (b) they are indeterminate (or
+  unspecified) once the lifetime ended (the read is undefined, or unspecified).
+- **kijun**: not decided (MODEL.md 9.1's S80 [I]; `regionLeaves`, `createdCells` in `formal/Cxx/Eval/Machine.lean`): only objects within
+  their lifetime give bytes, so the created int's value is not known and its read stops (`tests/run/later-operator-new-non-allocating-after-pseudo-destructor-read.cpp`).
+- **Clang** (21.1.8, `-std=c++2c -pedantic-errors`): probe 1 accepted, exit 0 at -O0 and -O2 (the bytes kept), the sanitizers reporting nothing.
+- **GCC** (16.2.0, same flags): accepted; exit 0 at -O0, exit 255 at -O2 (the int reads 0: GCC treats the storage of the ended object as
+  dead, reading (b)), the sanitizers reporting nothing.
+- Clang and GCC disagree with each other at -O2; kijun stops.
+- **Status**: candidate Core issue. CWG list read 2026-12-31 (revision 121c): no issue; related CWG3219 (open, acquiring value representations
+  and indeterminate values), CWG2960 (open, discontiguous object lifetime). Probe: `tests/unclear/basic-life-2-ended-storage-bytes.1.cpp`.

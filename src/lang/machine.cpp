@@ -981,8 +981,8 @@ struct Machine {
         return ub("[basic.life]/8", "access to an object whose storage a placement new-expression reused, its initialization having ended by an exception");
       // S69: storage a placement new-expression's object not nested within it reused (Alloc::reused)
       if (listHas(allocs[l.alloc].reused, l.path, l.pathN, true)) {
-        if (accessChar(types, unqual(typeAt(allocs[l.alloc].ty, l.path, l.pathN))))
-          return stop("not in the reference yet", "an access through a glvalue of a character type to an object whose storage a placement new-expression reused for another object, which may access that object's representation ([basic.lval]/11), is not in the reference yet");
+        // S80: also through a glvalue of a character type (before S80 a stop): an element of an array of unsigned char providing
+        // storage for the new object ends its lifetime ([basic.life]/2, [intro.object]/3, /4; MODEL.md 9.1's S80 [I])
         return ub("[basic.life]/2, /8", "access to an object whose storage a placement new-expression reused for an object not nested within it: its lifetime has ended, and the glvalue does not refer to the new object, which does not transparently replace it ([basic.life]/9, /10)");
       }
       return ub("[basic.life]/8", "access to an object after an explicit destructor call or a pseudo-destructor call ended its lifetime");
@@ -2217,26 +2217,131 @@ struct Machine {
       v.i = convertBits(t, types[o].basic, v.i);
     return v;
   }
+  // S80 (reprWriteStop in Machine.lean): a modification through a glvalue of type char or unsigned char of an object of another
+  // type than a narrow character type: [expr.assign]/2 (CWG2901) and the implementations' byte give different values.
+  bool reprWriteStop() {
+    return stop("not in the reference yet", "a modification through a glvalue of type char or unsigned char of an object of another type than a narrow character type, whose value [expr.assign]/2 (CWG2901) replaces with the value congruent to the value written while implementations replace one byte of its object representation, is not in the reference yet");
+  }
   // [basic.lval]/11: an object is type-accessible through a glvalue of its own type. A scalar glvalue for a class or array
-  // object would access its object representation, which the machine does not model; with char or unsigned char that is
-  // allowed (S70: not signed char), otherwise undefined. S70: a scalar object through a scalar glvalue by typeAccess.
-  bool checkAccess(const Loc& l, TypeId ty) {
+  // object accesses its object representation; with char or unsigned char that is allowed (S70: not signed char), otherwise
+  // undefined. S70: a scalar object through a scalar glvalue by typeAccess. S80: a read through char or unsigned char of
+  // another type reads its representation (reprRead), a modification (`write`) stops.
+  bool checkAccess(const Loc& l, TypeId ty, bool write = false) {
     TypeId at = typeAt(allocs[l.alloc].ty, l.path, l.pathN);
     bool cls = types[ty].kind == TyKind::Class;
     if (cls && at == ty) return true;
     if (cls || types[at].kind == TyKind::Class || types[at].kind == TyKind::Array) {
-      if (!cls && accessChar(types, unqual(ty))) return stop("limit", "access to the object representation is not modelled");
+      if (!cls && accessChar(types, unqual(ty))) return write ? reprWriteStop() : true;
       return ub("[basic.lval]/11", "access to an object through a glvalue of an unrelated type");
     }
     // a reference, which is not an object ([dcl.ref]/1): the machine reads the cell holding what it refers to
     if (types[at].kind == TyKind::Ref) return true;
     switch (typeAccess(ty, at)) {
       case TypeAccess::Same: case TypeAccess::Value: return true;
-      case TypeAccess::Repr:
-        return stop("not in the reference yet", "an access to an object of a scalar type other than a narrow character type through a glvalue of type char or unsigned char, which accesses its object representation ([basic.lval]/11, [basic.types.general]/4), is not in the reference yet");
+      case TypeAccess::Repr: return write ? reprWriteStop() : true;
       case TypeAccess::Bad: break;
     }
     return ub("[basic.lval]/11", "access to an object of a scalar type through a glvalue of a scalar type through which it is not type-accessible: not similar to the object's type, to the signed or unsigned type corresponding to it, or to char or unsigned char");
+  }
+  // S80 (reprWanted in Machine.lean): a read through char or unsigned char of an object of a class, array or scalar type other
+  // than a narrow character type, which reads the object's representation.
+  bool reprWanted(TypeId ty, TypeId here) {
+    if (!accessChar(types, unqual(ty))) return false;
+    TyKind k = types[here].kind;
+    if (k == TyKind::Class || k == TyKind::Array) return true;
+    if (k == TyKind::Ref) return false;
+    return typeAccess(ty, here) == TypeAccess::Repr;
+  }
+  // S80 (cellScalar in Machine.lean): the state of a cell for repr::encode, with why its bytes are not known if they are not.
+  repr::Scalar cellScalar(const Cell& c, const char*& why) const {
+    repr::Scalar sc;
+    why = "";
+    if (c.indet) {
+      if (c.repr) why = "bytes implicit object creation created an object over";
+      else sc.k = repr::SK::Indet;
+      return sc;
+    }
+    if (!c.init) { sc.k = repr::SK::Err; return sc; }
+    if (c.v.kind == VK::Int) { sc.k = repr::SK::Int; sc.v = c.v.i; return sc; }
+    why = "the object representation of a pointer, a pointer to member, a std::nullptr_t or a record of the dynamic type, which needs provenance";
+    return sc;
+  }
+  // S80 (byteAt in Machine.lean): byte 0 of the object representation of the object at `l` (MODEL.md 9.1's S80 [D]: computed from
+  // the cells), with the cell read (`ci`, NONE if none) and why the byte is not known if it is not.
+  repr::Byte byteAt(const Loc& l, u32& ci, const char*& why) {
+    ci = NONE;
+    why = "";
+    const Alloc& a = allocs[l.alloc];
+    u64 base = a.region != NONE ? a.regionOff : 0;
+    u64 s = base + L.offsetOf(t, types, a.ty, l.path, l.pathN);
+    Vec<RegionObj> os;
+    Loc w;
+    w.alloc = l.alloc;
+    w.pathN = 0;
+    bool outside;
+    const char* wwhy = "";
+    repr::Byte b;
+    if (!overlapObjs(l.alloc, s, s + 1, w, a.ty, base, WalkPart{}, os, outside, wwhy, 1000)) {
+      free(os.p);
+      why = wwhy;
+      return b;
+    }
+    const RegionObj* o = nullptr;
+    for (u32 i = 0; i < os.n && !o; i++) {
+      TyKind k = types[os[i].ty].kind;
+      if (k == TyKind::Class || k == TyKind::Array) continue;
+      if (os[i].off <= s && s < os[i].off + os[i].size) o = &os[i];
+    }
+    if (!o) why = "padding, or a byte no scalar object within its lifetime occupies";
+    else if (isBitFieldAt(a.ty, o->path, o->pathN)) why = "a byte of a bit-field";
+    else if (types[o->ty].kind == TyKind::Ref) why = "a byte of a reference";
+    else {
+      ci = cellIndex(a.ty, o->path, o->pathN);
+      repr::Scalar sc = cellScalar(cells[a.cellFrom + ci], why);
+      repr::Byte bs[16];
+      u32 n = repr::encode(t, types, L, o->ty, sc, bs);
+      if (s - o->off < n && n <= 16) b = bs[s - o->off];
+    }
+    free(os.p);
+    return b;
+  }
+  // S80 (reprRead in Machine.lean): the lvalue-to-rvalue conversion of a glvalue of type char or unsigned char designating an
+  // object of another type than a narrow character type: the value of byte 0 of its object representation ([conv.lval]/3.4,
+  // CWG2901, for an integer or enumeration object; MODEL.md 9.1's S80 [I] for the others); `carry`: S72's marked read.
+  bool reprRead(const Loc& l, TypeId ty, bool carry, Val& v) {
+    u32 ci;
+    const char* why;
+    repr::Byte b = byteAt(l, ci, why);
+    if (ci != NONE) reads.push(key(l.alloc, ci));
+    v = Val();
+    switch (b.k) {
+      case repr::BK::Val: {
+        TypeId u = unqual(ty);
+        v.kind = VK::Int;
+        v.i = convertBits(t, types[u].kind == TyKind::Basic ? types[u].basic : Basic::UChar, b.v);
+        return true;
+      }
+      case repr::BK::Indet:
+        if (carry) { v.kind = VK::Unset; v.i = 1; return true; }
+        if (ucharLike(unqual(ty)))
+          return ub("[basic.indet]/2", "read of an indeterminate value of unsigned char type where it is none of the uses that may produce one (the initialization of or assignment to an object of that type, an operand of a conditional, comma or cast to that type the use carries, a discarded-value expression): an integral promotion, another conversion, an operand of a built-in operator or a condition");
+        return ub("[basic.indet]/2", "read through a glvalue of type char, which is not an unsigned ordinary character type, of a byte of the object representation of an object whose value is indeterminate ([basic.indet]/1)");
+      case repr::BK::Err:
+        if (carry) { v.kind = VK::Unset; v.i = 0; return true; }
+        return stop("erroneous", "read of an uninitialized object [basic.indet]/2");
+      case repr::BK::Opaque: break;
+    }
+    char m[700];
+    snprintf(m, sizeof m, "a read through a glvalue of type char or unsigned char of a byte of an object representation the machine does not know (%s) is not in the reference yet", why);
+    return stop("not in the reference yet", m);
+  }
+  // S80 (invalidBool, invalidBoolRead in Machine.lean): a bool cell holding a value other than 0 and 1, which implicit object
+  // creation created over a byte that is no value representation of bool; its read is undefined ([conv.lval]/3.3).
+  bool invalidBool(TypeId ty, const Val& v) {
+    return v.kind == VK::Int && types.isBasic(unqual(ty), Basic::Bool) && v.i > 1;
+  }
+  bool invalidBoolRead() {
+    return ub("[conv.lval]/3", "read of a bool whose object representation (a byte implicit object creation created it over) is no value representation of bool, whose only values are false (byte 0) and true (byte 1)");
   }
 
   // S68 (implicit object creation in the storage an allocation function call returned, Machine.lean's S68 section; MODEL.md
@@ -2962,6 +3067,41 @@ struct Machine {
     }
     return true;
   }
+  // S80 (regionLeaves, Repr.regionBytes in Machine.lean): the bytes [s, e) of the storage the scalar objects within their lifetime
+  // among `all` occupy, into `out`.
+  void regionBytesOf(const Vec<RegionObj>& all, const Vec<FamPart>& parts, u64 s, u64 e, Vec<repr::Byte>& out) {
+    Vec<repr::Leaf> leaves;
+    for (u32 pi = 0; pi < parts.n; pi++) {
+      const Alloc& al = allocs[parts[pi].x];
+      for (u32 j = parts[pi].from; j < parts[pi].from + parts[pi].n; j++) {
+        const RegionObj& o = all[j];
+        TyKind k = types[o.ty].kind;
+        if (k == TyKind::Class || k == TyKind::Array) continue;
+        repr::Leaf lf;
+        lf.off = o.off;
+        lf.ty = o.ty;
+        const char* why;
+        lf.val = cellScalar(cells[al.cellFrom + cellIndex(al.ty, o.path, o.pathN)], why);
+        lf.plain = k != TyKind::Ref && !isBitFieldAt(al.ty, o.path, o.pathN);
+        leaves.push(lf);
+      }
+    }
+    for (u64 x = s; x < e; x++) out.push(repr::Byte{});
+    repr::regionBytes(t, types, L, leaves.p, leaves.n, s, e, out.p);
+    free(leaves.p);
+  }
+  // S80 (createdCells in Machine.lean): the cell of an object of the scalar type T implicit object creation creates over the n
+  // bytes bs: their decoded value, a bool's invalid byte as its value (read undefined), indeterminate, erroneous, or not known.
+  Cell createdCell(TypeId T, const repr::Byte* bs, u32 n) {
+    repr::Decoded d = repr::decode(t, types, L, T, bs, n);
+    switch (d.k) {
+      case repr::DK::Val: case repr::DK::Invalid: return Cell{true, intVal(d.v), false, false};
+      case repr::DK::Indet: return Cell{false, Val(), true, false};
+      case repr::DK::Err: return Cell{false, Val(), false, false};
+      case repr::DK::Opaque: break;
+    }
+    return Cell{false, Val(), true, true};
+  }
   // S76 (bytesState in Machine.lean): 0 every byte of [s, e) one of a scalar object within its lifetime (no bit-field or reference)
   // whose value is indeterminate, 1 every one of such an object whose value is erroneous, 2 otherwise.
   int bytesState(const Vec<RegionObj>& all, const Vec<FamPart>& parts, u64 s, u64 e) const {
@@ -3077,7 +3217,7 @@ struct Machine {
   // S76 (reprStop in Machine.lean): a read of a value implicit object creation by a call of a non-allocating form did not know.
   bool reprStop(bool copy) {
     char m[700];
-    snprintf(m, sizeof m, "a read of %s that implicit object creation by a call of a non-allocating form created in storage whose bytes had values, with no value written since, whose value would come from that storage's object representation ([intro.object]/13, [basic.types.general]/4; build order step 4) or be indeterminate, is not in the reference yet",
+    snprintf(m, sizeof m, "a read of %s that implicit object creation by a call of a non-allocating form created over bytes whose values the machine does not know (padding, the bytes of a pointer or a bit-field, storage of an object whose lifetime ended, or an object of a class type), with no value written since, is not in the reference yet",
              copy ? "an object of class type with a subobject" : "an object");
     return stop("not in the reference yet", m);
   }
@@ -3342,7 +3482,16 @@ struct Machine {
       }
       if (bad) break;
       int st = bytesState(all, parts, s, e);
-      if (!endOverlapping(r, s, e, keep ? &kl : nullptr, nest, ns, ne)) break;
+      // S80: the region's bytes before the reuse, from which the created objects of a scalar type get their values (createdCell;
+      // before S80 Cell::repr for every case 2 of bytesState)
+      Vec<repr::Byte> bytes;
+      repr::Basic_ rb;
+      bool decodes = st == 2 && repr::reprBasic(types, L, T, rb.b);
+      if (decodes) regionBytesOf(all, parts, s, e, bytes);
+      if (!endOverlapping(r, s, e, keep ? &kl : nullptr, nest, ns, ne)) {
+        free(bytes.p);
+        break;
+      }
       if (keep) {
         // the object the call creates there becomes or transparently replaces the one there (S62's reuse at its place, without
         // reuseAt's writes)
@@ -3350,6 +3499,8 @@ struct Machine {
         u32 ci = cellIndex(xa.ty, kl.path, kl.pathN);
         u32 cn = L.cellCount(types, T);
         for (u32 jj = 0; jj < cn; jj++) cells[xa.cellFrom + ci + jj] = Cell{false, Val(), st != 1, st == 2};
+        if (decodes) cells[xa.cellFrom + ci] = createdCell(T, bytes.p, static_cast<u32>(sz));
+        free(bytes.p);
         dropAtOrBelow(&xa.states, stateEntries, kl);
         dropAtOrBelow(&xa.ended, endedEntries, kl);
         dropAtOrBelow(&xa.vacant, endedEntries, kl);
@@ -3373,8 +3524,10 @@ struct Machine {
       x.ty = aty;
       x.cellFrom = cells.n;
       x.cellN = tys.n;
-      for (u32 i = 0; i < tys.n; i++) cells.push(Cell{false, Val(), st != 1, st == 2});
+      for (u32 i = 0; i < tys.n; i++)
+        cells.push(decodes ? createdCell(T, bytes.p + i * sz, static_cast<u32>(sz)) : Cell{false, Val(), st != 1, st == 2});
       free(tys.p);
+      free(bytes.p);
       L.cellBits(types, aty, 0, cellW, cellLoc);
       x.noObj = false;
       x.implicit = true;
@@ -3469,8 +3622,12 @@ struct Machine {
       if (kEmpty(true, hAccess, H, need, T))
         return ub("[intro.object]/10, /13, [basic.lval]/11, [expr.add]/4", "an access through a glvalue of a type no object at the start of the storage an allocation function returned can be type-accessible through, given the earlier operations: the object they used there is neither nested within such an object nor contains it, or is not an element of an array of as many elements as they used");
     }
-    if (accessChar(types, T))
-      return stop("not in the reference yet", "an access through a glvalue of char or unsigned char to the object at the start of the storage an allocation function returned, of another type, which reads or writes its object representation ([basic.lval]/11, [basic.types.general]/4; build order step 4), is not in the reference yet");
+    // S80: through char or unsigned char, the object at the start, whose representation's byte 0 a read reads (reprRead; a
+    // modification stops); before S80 a stop
+    if (accessChar(types, T)) {
+      l = f;
+      return true;
+    }
     if (const char* w = reviseCase(allocs[a], typeAt(root, f.path, f.pathN)))
       return reviseStop("an access through a glvalue of another type than the objects implicit object creation created at the start of the storage an allocation function returned,", w);
     return stop("not in the reference yet", "an access through a glvalue of another type than the object at the start of the storage an allocation function returned, which implicit object creation or a placement new-expression created there, where an object of that type may be within its lifetime there ([intro.object]/13, [basic.lval]/11), is not in the reference yet");
@@ -3584,6 +3741,8 @@ struct Machine {
         !(types[ty].kind == TyKind::Class && prog.layouts.cellCount(types, ty) == 0) && !constRead(l))
       return false;
     if (!checkAccess(l, ty) || !checkActive(l) || !checkEnded(l)) return false;
+    // S80: through char or unsigned char, an object of another type's representation (reprRead)
+    if (reprWanted(ty, typeAt(allocs[l.alloc].ty, l.path, l.pathN))) return reprRead(l, ty, false, v);
     const Alloc& a = allocs[l.alloc];
     u32 idx = cellIndex(a.ty, l.path, l.pathN);
     if (types.isBasic(ty, Basic::NullptrT)) {   // the result is a null pointer constant
@@ -3650,6 +3809,12 @@ struct Machine {
           objCells.push(c);
           continue;
         }
+        // S80: a bool with an invalid value representation, read memberwise ([conv.lval]/3.3; copyCells in Machine.lean)
+        if (c.init && invalidBool(tys[k], c.v) && !(k < variant.n && variant[k])) {
+          good = invalidBoolRead();
+          objCells.push(c);
+          continue;
+        }
         if (!c.init && types.isBasic(tys[k], Basic::NullptrT)) c = Cell{true, ptrVal(Ptr())};
         // the copy of a union copies its object representation ([class.copy.ctor]/16,
         // [class.copy.assign]/13): a member that is not active carries no value
@@ -3687,6 +3852,8 @@ struct Machine {
         return ub("[basic.life]/3, /5", "a reference used before its initialization is complete");
       return stop("erroneous", "read of an uninitialized object [basic.indet]/2");
     }
+    // S80: [conv.lval]/3.3: a bool whose byte implicit object creation gave a value no bool has (createdCells)
+    if (invalidBool(typeAt(a.ty, l.path, l.pathN), c.v)) return invalidBoolRead();
     // S70: through the corresponding signed or unsigned type, or char or unsigned char on a narrow character type
     // ([basic.lval]/11, typeAccess), the value of the glvalue's type with the object's representation
     v = accessValue(typeAt(a.ty, l.path, l.pathN), ty, c.v);
@@ -3700,6 +3867,7 @@ struct Machine {
     Loc l = l0;
     if (!resolveAt(l, ty)) return false;
     if (!live(l.alloc) || (cq && !constRead(l)) || !checkAccess(l, ty) || !checkActive(l) || !checkEnded(l)) return false;
+    if (reprWanted(ty, typeAt(allocs[l.alloc].ty, l.path, l.pathN))) return reprRead(l, ty, true, v);   // S80, as readAt
     const Alloc& a = allocs[l.alloc];
     u32 idx = cellIndex(a.ty, l.path, l.pathN);
     reads.push(key(l.alloc, idx));
@@ -3764,7 +3932,7 @@ struct Machine {
     if (outsideOf(l.alloc)) return notConst(NotConst::Modification);
     // S56: the unspecified object a reference not usable is treated as binding to (S41's reading of the reference)
     if (isUnspec(l.alloc)) return notConst(NotConst::UnknownRef);
-    if (!checkAccess(l, ty) || !checkActive(l, false) || !checkEnded(l)) return false;
+    if (!checkAccess(l, ty, true) || !checkActive(l, false) || !checkEnded(l)) return false;
     // [dcl.type.cv]/4: a modification of a const object during its lifetime ([expr.assign], [expr.post.incr],
     // [expr.pre.incr]); initialization is not one (storeVal)
     if (constInEffect(l)) return ub("[dcl.type.cv]/4", "modification of a const object during its lifetime");

@@ -1573,6 +1573,54 @@ def familyOverlap (fam : List Nat) (s e : Nat) : M (List (Nat × List RegionObj)
     | .ok (os, _) => pure (x, familyPaths al (·.path) os)
     | .error what => viewNope what
 
+/-- S80: the state of the cell `ci` of allocation `al` for `Repr.encode`, and why the machine does not know its bytes if it does
+not: a value implicit object creation did not know (`Alloc.repr`), or a value whose representation is not modelled. -/
+def cellScalar (al : Alloc) (ci : Nat) : Repr.Scalar × String :=
+  if al.indet.contains ci then
+    (if al.repr.contains ci then (.opaque, "bytes implicit object creation created an object over") else (.indet, ""))
+  else match al.cells[ci]? with
+    | some (some (.int v)) => (.int v, "")
+    | some none => (.err, "")
+    | _ => (.opaque, "the object representation of a pointer, a pointer to member, a std::nullptr_t or a record of the dynamic type, which needs provenance")
+
+/-- S80: the scalar objects within their lifetime overlapping a region (`familyOverlap`'s objects, by allocation), for
+`Repr.regionBytes`: each with its offset in the storage root's storage, its type, its cell's state (`cellScalar`) and whether its
+bytes are its object representation (not a bit-field nor a reference). -/
+def regionLeaves (L : Layouts) (objs : List (Alloc × List RegionObj)) : List Repr.Leaf :=
+  objs.flatMap fun (al, os) => (os.filter fun o => match o.ty with | .classT _ | .array .. => false | _ => true).map fun o =>
+    { off := o.off, ty := o.ty, val := (cellScalar al (L.cellIndex al.ty o.path)).1,
+      plain := !isBitFieldAt L al.ty o.path && (match o.ty with | .ref .. => false | _ => true) }
+
+/-- S80: the cells of `cnt` objects of the scalar type `T` implicit object creation creates over the bytes `bytes` (MODEL.md 9.1's
+and 9.4's S80 [I], docs/UNCLEAR.md: reading (a), the values `bit_cast` would give, as [obj.lifetime]/5 says of
+`start_lifetime_as`): for each, its cell, whether its value is indeterminate (`Alloc.indet`) and whether the machine does not know
+it (`Alloc.repr`, S76's mark): `Repr.decode` of its `sizeof(T)` bytes, a value; a `bool` whose byte is no value representation of
+`bool` the byte's value (`invalidBool`: undefined when read, [conv.lval]/3.3); indeterminate, erroneous; not known where a byte is
+opaque (padding, a pointer's, a bit-field's, storage no object within its lifetime occupies) or the bytes mix those states. -/
+def createdCells (t : Target) (L : Layouts) (T : Ty) (bytes : List Repr.Byte) (cnt : Nat) : List (Option Val × Bool × Bool) :=
+  let sz := Repr.size t L T
+  (List.range cnt).map fun k =>
+    match Repr.decode t L T ((bytes.drop (k * sz)).take sz) with
+    | .val v => (some (.int v), false, false)
+    | .invalid x => (some (.int x), false, false)
+    | .indet => (none, true, false)
+    | .err => (none, false, false)
+    | .opaque => (none, true, true)
+
+/-- S80: whether `viewChoose` gives the objects it creates of type `T` the values of the bytes they are created over
+(`createdCells`): where `bytesState` says the bytes are not all indeterminate nor all erroneous (`2`; those two cases are S76's),
+for a scalar type whose representation the policy models. -/
+def decodesAt (L : Layouts) (st : Nat) (T : Ty) : Bool := st == 2 && (Repr.reprBasic L T).isSome
+
+/-- S80: allocation `al` with its cells from `base` on given by `cs` (`createdCells`), their marks of indeterminate and not known
+values replaced. -/
+def applyCreated (al : Alloc) (base : Nat) (cs : List (Option Val × Bool × Bool)) : Alloc :=
+  let rng := (List.range cs.length).map (base + ·)
+  let cells := cs.zipIdx.foldl (fun acc (c, k) => acc.set! (base + k) c.1) al.cells
+  let ind := (cs.zipIdx.filter fun (c, _) => c.2.1).map fun (_, k) => base + k
+  let rep := (cs.zipIdx.filter fun (c, _) => c.2.2).map fun (_, k) => base + k
+  { al with cells := cells, indet := ind ++ al.indet.filter (!rng.contains ·), repr := rep ++ al.repr.filter (!rng.contains ·) }
+
 /-- S70: implicit object creation's choice in the region of a non-allocating call (`Alloc.viewOf`, the allocation `a`), at the
 first operation through type `ty` (`arith`: pointer arithmetic on a pointer to `ty`) on the pointer to its start (MODEL.md 9.1's
 S70 and S76 [D]s, 9.4's S70 and S76 [I]s). The empty set where it gives the operation defined behavior (`viewTarget`): the pointer
@@ -1702,7 +1750,12 @@ def viewChoose (a : Nat) (ty : Ty) (arith : Bool) : M (Option Ptr) := do
         viewNope "the created objects would end the lifetime of a union or of an object within one"
       if o.off ≥ s + sz && !(provsE.any fun (y, pp) => y == x && o.path.length == pp.length + 1 && pp.isPrefixOf o.path) then
         viewNope "the maximal array of the type would end the lifetime of an object outside the storage of its first element that a set of fewer implicitly created objects keeps"
-  let st ← (fun os => bytesState L os s e) <$> objs.mapM fun (x, os) => do pure (← getAlloc x, os)
+  let objsA ← objs.mapM fun (x, os) => do pure (← getAlloc x, os)
+  let st := bytesState L objsA s e
+  -- S80: the region's bytes before the reuse, from which the created objects of a scalar type get their values (`createdCells`;
+  -- before S80 `Alloc.repr` for every case `2` of `bytesState`)
+  let bytes := Repr.regionBytes t L (regionLeaves L objsA) s e
+  let decodes := decodesAt L st T
   endOverlapping r s e keep nest
   match keep with
   | some kl =>
@@ -1713,6 +1766,7 @@ def viewChoose (a : Nat) (ty : Ty) (arith : Bool) : M (Option Ptr) := do
     let rng := (List.range m).map (i + ·)
     let xl' := reusedAlloc xl kl.path i m
     let xl'' : Alloc := if st == 1 then { xl' with indet := xl'.indet.filter (!rng.contains ·) }
+      else if decodes then applyCreated xl' i (createdCells t L T bytes 1)
       else if st == 2 then { xl' with repr := rng ++ xl'.repr.filter (!rng.contains ·) } else xl'
     let q := ptrTo L xl.ty kl.alloc kl.path
     modify fun st => { st with allocs := st.allocs.set! kl.alloc xl'' }
@@ -1726,6 +1780,7 @@ def viewChoose (a : Nat) (ty : Ty) (arith : Bool) : M (Option Ptr) := do
     let al ← getAlloc a
     let al' : Alloc := { al with ty := aty, cells := cells, noObj := false, implicit := true, viewOf := none,
                                  indet := if st == 1 then [] else all, repr := if st == 2 then all else [] }
+    let al' := if decodes then applyCreated al' 0 (createdCells t L T bytes cnt) else al'
     modify fun st => { st with allocs := st.allocs.set! a al' }
     return none
 
@@ -1869,8 +1924,10 @@ def resolveAt0 (l : Loc) (ty : Ty) : M Loc := do
     let (H, need, nH) := startUse al here
     if kEmpty L normAccess nH H need T then
       ub "[intro.object]/10, /13, [basic.lval]/11, [expr.add]/4" "an access through a glvalue of a type no object at the start of the storage an allocation function returned can be type-accessible through, given the earlier operations: the object they used there is neither nested within such an object nor contains it, or is not an element of an array of as many elements as they used"
-    if accessChar T then
-      stop (.notYet "an access through a glvalue of char or unsigned char to the object at the start of the storage an allocation function returned, of another type, which reads or writes its object representation ([basic.lval]/11, [basic.types.general]/4; build order step 4), is not in the reference yet")
+    -- S80: through char or unsigned char, the object at the start, whose representation's byte 0 a read reads (`reprRead`; a
+    -- modification stops, `reprWriteStop`): whichever object at the start the pointer points to, it is the storage's first byte
+    -- (before S80 a stop)
+    if accessChar T then return { alloc := a, path := first }
     if let some w := reviseCase al here then
       stop (.notYet s!"an access through a glvalue of another type than the objects implicit object creation created at the start of the storage an allocation function returned, {w}")
     stop (.notYet "an access through a glvalue of another type than the object at the start of the storage an allocation function returned, which implicit object creation or a placement new-expression created there, where an object of that type may be within its lifetime there ([intro.object]/13, [basic.lval]/11), is not in the reference yet")
@@ -1896,28 +1953,49 @@ def resolveAt (l : Loc) (ty : Ty) : M Loc := do
   | some l' => resolveAt0 l' ty
   | none => resolveAt0 l ty
 
+/-- S80: a modification through a glvalue of type `char` or `unsigned char` of an object of another type than a narrow character
+type (MODEL.md 9.1's S80 [I], docs/UNCLEAR.md): [expr.assign]/2 (CWG2901) replaces the object's value with "the value congruent to
+V" if the object is of integer type, and with V otherwise, where implementations replace byte 0 of its object representation (the
+direction CWG2901 leaves to P1839, which the draft does not have): the two readings give different values, so a stop. -/
+def reprWriteStop {α : Type} : M α :=
+  stop (.notYet "a modification through a glvalue of type char or unsigned char of an object of another type than a narrow character type, whose value [expr.assign]/2 (CWG2901) replaces with the value congruent to the value written while implementations replace one byte of its object representation, is not in the reference yet")
+
 /-- [basic.lval]/11: an object is type-accessible through a glvalue of its own type. A scalar glvalue for a class or array
-object would access its object representation, which the machine does not model; with `char` or `unsigned char` that is
-allowed (S70: not `signed char`, which /11 does not name), otherwise undefined. S70: a scalar object through a scalar glvalue by
-`typeAccess` (before S70 every such access was accepted, its value read and written unconverted: a bug since the first commit,
-MODEL.md 9.1's S70 entry): similar types, and the corresponding signed or unsigned type and `char` or `unsigned char` on a
-narrow character type, whose values `accessValue` converts; `char` or `unsigned char` on another type a stop (its object
-representation); every other type undefined. -/
-def checkAccess (a : Alloc) (l : Loc) (ty : Ty) : M Unit := do
+object accesses its object representation; with `char` or `unsigned char` that is allowed (S70: not `signed char`, which /11
+does not name), otherwise undefined. S70: a scalar object through a scalar glvalue by `typeAccess` (before S70 every such access
+was accepted, its value read and written unconverted: a bug since the first commit, MODEL.md 9.1's S70 entry): similar types, and
+the corresponding signed or unsigned type and `char` or `unsigned char` on a narrow character type, whose values `accessValue`
+converts; `char` or `unsigned char` on another type reads the object representation (S80, `reprRead`; before, a stop), a
+modification through it a stop (`write`, `reprWriteStop`); every other type undefined. -/
+def checkAccess (a : Alloc) (l : Loc) (ty : Ty) (write : Bool := false) : M Unit := do
   let L := (← get).layouts
   let bad : M Unit := ub "[basic.lval]/11" "access to an object through a glvalue of an unrelated type"
   match ty, L.typeAt a.ty l.path with
   | .classT x, .classT y => if x == y then pure () else bad
   | .classT _, _ => bad
   | _, .classT _ | _, .array .. =>
-    if accessChar (unqual ty) then stop (.limit "access to the object representation is not modelled") else bad
+    -- S80: a read through char or unsigned char reads byte 0 of the object's representation (`reprRead`); a modification stops
+    -- (before S80 both a limit)
+    if accessChar (unqual ty) then (if write then reprWriteStop else pure ()) else bad
   -- a reference, which is not an object ([dcl.ref]/1): the machine reads the cell holding what it refers to
   | _, .ref .. => pure ()
   | _, here =>
     match typeAccess ty here with
     | .same | .value => pure ()
-    | .repr => stop (.notYet "an access to an object of a scalar type other than a narrow character type through a glvalue of type char or unsigned char, which accesses its object representation ([basic.lval]/11, [basic.types.general]/4), is not in the reference yet")
+    -- S80: a read, `reprRead` (before S80 a stop); a modification still a stop
+    | .repr => if write then reprWriteStop else pure ()
     | .bad => ub "[basic.lval]/11" "access to an object of a scalar type through a glvalue of a scalar type through which it is not type-accessible: not similar to the object's type, to the signed or unsigned type corresponding to it, or to char or unsigned char"
+
+/-- S80: a cell of type `bool` holding a value other than `false` (0) and `true` (1): the byte implicit object creation created the
+`bool` over (`createdCells`), whose value representation is no value of `bool` (the policy's: only the bytes 0 and 1 are). -/
+def invalidBool (ty : Ty) : Val → Bool
+  | .int x => unqual ty == .basic .bool && (x < 0 || x > 1)
+  | _ => false
+
+/-- S80: [conv.lval]/3.3: "if the bits in the value representation of the object to which the glvalue refers are not valid for
+the object's type, the behavior is undefined" (CWG2899's example: a `bool` given the byte 42 by `memcpy`). -/
+def invalidBoolRead : Stop :=
+  .undefined "read of a bool whose object representation (a byte implicit object creation created it over) is no value representation of bool, whose only values are false (byte 0) and true (byte 1) [conv.lval]/3"
 
 /-- The cells of a class object being copied. [class.copy.ctor]/14, [class.copy.assign]/12:
 the copy of a non-union class is memberwise, so each scalar is read; an erroneous value is erroneous behavior
@@ -1936,7 +2014,10 @@ def copyCells (tg : Target) (cells : Array (Option Val)) (indet : List Nat) (i :
       else .error (.undefined "a copy of an object of class type reads a member with an indeterminate value, memberwise ([class.copy.ctor]/14, [class.copy.assign]/12) [basic.indet]/2")
     else
     match cells[i + k]? with
-    | some (some v) => copyCells tg cells indet i ts (k + 1) (some v :: acc)
+    | some (some v) =>
+      -- S80: a bool with an invalid value representation, read memberwise ([conv.lval]/3.3)
+      if invalidBool t v && !variant then .error invalidBoolRead
+      else copyCells tg cells indet i ts (k + 1) (some v :: acc)
     | some none =>
       if t == .basic .nullptrT then copyCells tg cells indet i ts (k + 1) (some (.ptr .null) :: acc)
       -- the copy of a union copies its object representation ([class.copy.ctor]/15,
@@ -1975,11 +2056,11 @@ def checkEnded (a : Alloc) (l : Loc) : M Unit := do
     -- S62: a place a placement new-expression left without an object (`Alloc.vacant`)
     else if a.vacant.any (·.isPrefixOf l.path) then
       ub "[basic.life]/8" "access to an object whose storage a placement new-expression reused, its initialization having ended by an exception"
-    -- S69: storage a placement new-expression's object not nested within it reused (`Alloc.reused`); through a glvalue of a
-    -- character type, an access to the new object's representation perhaps ([basic.lval]/11), not modelled
+    -- S69: storage a placement new-expression's object not nested within it reused (`Alloc.reused`)
+    -- S80: also through a glvalue of a character type (before S80 a stop: "which may access that object's representation"): an
+    -- element of an array of unsigned char providing storage for the new object ends its lifetime, the new object not nested
+    -- within the element ([basic.life]/2, [intro.object]/3, /4); MODEL.md 9.1's S80 [I], docs/UNCLEAR.md
     else if a.reused.any (·.isPrefixOf l.path) then
-      if accessChar (unqual ((← get).layouts.typeAt a.ty l.path)) then
-        stop (.notYet "an access through a glvalue of a character type to an object whose storage a placement new-expression reused for another object, which may access that object's representation ([basic.lval]/11), is not in the reference yet")
       ub "[basic.life]/2, /8" "access to an object whose storage a placement new-expression reused for an object not nested within it: its lifetime has ended, and the glvalue does not refer to the new object, which does not transparently replace it ([basic.life]/9, /10)"
     else ub "[basic.life]/8" "access to an object after an explicit destructor call or a pseudo-destructor call ended its lifetime"
 
@@ -2511,12 +2592,70 @@ def indetUCharRead : Stop :=
 
 /-- S76: a read of a value from a cell of an object implicit object creation by a call of a non-allocating form created over bytes
 whose values it does not know (`Alloc.repr`; MODEL.md 9.1's S76 [I], docs/UNCLEAR.md): `copy`, by a copy of an object of class
-type containing it. -/
+type containing it. S80: since the created objects of scalar types get the values of the bytes they are created over
+(`createdCells`), only where some byte is opaque (padding, a pointer's, a bit-field's, storage no object within its lifetime
+occupies, an object of a class type created) or the bytes mix values, indeterminate and erroneous ones. -/
 def reprStop {α : Type} (copy : Bool) : M α :=
-  stop (.notYet s!"a read of {if copy then "an object of class type with a subobject" else "an object"} that implicit object creation by a call of a non-allocating form created in storage whose bytes had values, with no value written since, whose value would come from that storage's object representation ([intro.object]/13, [basic.types.general]/4; build order step 4) or be indeterminate, is not in the reference yet")
+  stop (.notYet s!"a read of {if copy then "an object of class type with a subobject" else "an object"} that implicit object creation by a call of a non-allocating form created over bytes whose values the machine does not know (padding, the bytes of a pointer or a bit-field, storage of an object whose lifetime ended, or an object of a class type), with no value written since, is not in the reference yet")
 
 /-- S76: whether cell `i` of allocation `a` holds a value implicit object creation did not know (`Alloc.repr`, within `Alloc.indet`). -/
 def reprCell (a : Alloc) (i : Nat) : Bool := a.indet.contains i && a.repr.contains i
+
+/-- S80: whether an access through a glvalue of type `ty` to an object of type `here` reads the object's representation: `ty` is
+`char` or `unsigned char` and the object is of a class or array type, or a scalar type other than a narrow character type
+(`typeAccess`'s `.repr`). -/
+def reprWanted (ty here : Ty) : Bool :=
+  accessChar (unqual ty) && (match here with
+    | .classT _ | .array .. => true
+    | .ref .. => false
+    | h => typeAccess ty h == .repr)
+
+/-- S80: byte 0 of the object representation of the object at `path` of allocation `al` (MODEL.md 9.1's S80 [D]: computed from
+the cells): the scalar object within its lifetime whose storage holds it (`overlapObjs`), its byte by `Repr.encode`; opaque, with
+the reason, for a bit-field, padding, a record of the dynamic type and the representations `cellScalar` does not know. With the
+cell read, for the detection of unsequenced accesses. -/
+def byteAt (al : Alloc) (path : List Nat) : M (Repr.Byte × Option Nat × String) := do
+  let t := (← get).target
+  let L := (← get).layouts
+  let s := (al.region.map (·.2)).getD 0 + L.offsetOf t al.ty path
+  match overlapObjs t L al s (s + 1) 1000 [] al.ty ((al.region.map (·.2)).getD 0) .obj with
+  | .error what => return (.opaque, none, what)
+  | .ok (os, _) =>
+    let leaves := os.filter fun o => match o.ty with | .classT _ | .array .. => false | _ => true
+    match leaves.find? (fun o => o.off ≤ s && s < o.off + o.size) with
+    | none => return (.opaque, none, "padding, or a byte no scalar object within its lifetime occupies")
+    | some o =>
+      if isBitFieldAt L al.ty o.path then return (.opaque, none, "a byte of a bit-field")
+      match o.ty with
+      | .ref .. => return (.opaque, none, "a byte of a reference")
+      | _ =>
+        let ci := L.cellIndex al.ty o.path
+        let (sc, why) := cellScalar al ci
+        return ((Repr.encode t L o.ty sc).getD (s - o.off) .opaque, some ci, why)
+
+/-- S80: the lvalue-to-rvalue conversion of a glvalue of type `char` or `unsigned char` designating the object at `l` of another
+type than a narrow character type ([expr.static.cast]/12: the pointer value is unchanged; [basic.lval]/11: type-accessible). By
+[conv.lval]/3.4 (CWG2901) the result is "the value of type T congruent to V" for V the value contained in the object, which for an
+object of an integer or enumeration type is the value of byte 0 of its object representation under the policy's byte order
+(`Formal/ObjRepr.lean`'s `encode_byte0`, `byteValue_congruent`); for a `bool`, a floating-point or class or array object, where
+congruence is not defined, MODEL.md 9.1's S80 [I] (docs/UNCLEAR.md): the value of byte 0 of its object representation (`byteAt`).
+An indeterminate byte gives an indeterminate value: carried as S72's `Val.unset` where semantic analysis marked the read (`carry`),
+undefined otherwise ([basic.indet]/2: through `char`, which is signed, always); an erroneous byte an erroneous value; a byte the
+machine does not know a stop naming why. -/
+def reprRead (a : Alloc) (l : Loc) (ty : Ty) (carry : Bool) : M Val := do
+  let L := (← get).layouts
+  let t := (← get).target
+  let (b, ci, why) ← byteAt a l.path
+  if let some c := ci then modify fun s => { s with reads := (l.alloc, location L a.ty c) :: s.reads }
+  let to := match unqual ty with | .basic x => x | _ => .uchar
+  match Repr.byteValue t to b with
+  | .val v => pure (.int v)
+  | .indet =>
+    if carry then pure (.unset true)
+    else if Elab.ucharLike t (unqual ty) then stop indetUCharRead
+    else ub "[basic.indet]/2" "read through a glvalue of type char, which is not an unsigned ordinary character type, of a byte of the object representation of an object whose value is indeterminate ([basic.indet]/1)"
+  | .err => if carry then pure (.unset false) else stop (.erroneous "read of an uninitialized object [basic.indet]/2")
+  | _ => stop (.notYet s!"a read through a glvalue of type char or unsigned char of a byte of an object representation the machine does not know ({why}) is not in the reference yet")
 
 /-- Lvalue-to-rvalue conversion of the object at `l`, of type `ty` ([conv.lval]/3). -/
 def readAt (l : Loc) (ty : Ty) : M Val := do
@@ -2539,6 +2678,8 @@ def readAt (l : Loc) (ty : Ty) : M Val := do
   checkAccess a l ty
   checkActive l
   checkEnded a l
+  -- S80: through char or unsigned char, an object of another type's representation (`reprRead`)
+  if reprWanted ty (L.typeAt a.ty l.path) then return ← reprRead a l ty false
   let i := L.cellIndex a.ty l.path
   match ty with
   | .basic .nullptrT => pure (.ptr .null)     -- the result is a null pointer constant
@@ -2580,7 +2721,10 @@ def readAt (l : Loc) (ty : Ty) : M Val := do
     match a.cells[i]? with
     -- S70: through the corresponding signed or unsigned type, or char or unsigned char on a narrow character type
     -- ([basic.lval]/11, `typeAccess`), the value of the glvalue's type with the object's representation
-    | some (some v) => pure (accessValue (← get).target (L.typeAt a.ty l.path) ty v)
+    | some (some v) =>
+      -- S80: [conv.lval]/3.3: a bool whose byte implicit object creation gave a value no bool has (`viewChoose`, `createdCells`)
+      if invalidBool (L.typeAt a.ty l.path) v then return ← stop invalidBoolRead
+      pure (accessValue (← get).target (L.typeAt a.ty l.path) ty v)
     | some none =>
       match a.ty, l.path with
       -- a reference variable named in its own initializer, before its lifetime begins ([basic.life]/3, /5;
@@ -2614,6 +2758,8 @@ def readCarry (l : Loc) (ty : Ty) : M Val := do
   checkActive l
   checkEnded a l
   let L := (← get).layouts
+  -- S80: as `readAt`
+  if reprWanted ty (L.typeAt a.ty l.path) then return ← reprRead a l ty true
   let i := L.cellIndex a.ty l.path
   modify fun s => { s with reads := (l.alloc, location L a.ty i) :: s.reads }
   -- S76: a value implicit object creation did not know (`Alloc.repr`)
@@ -2660,7 +2806,7 @@ def writeAt (l : Loc) (ty : Ty) (v : Val) : M Unit := do
   if (← outsideOf l.alloc).isSome then notConst .modification
   -- S56: the unspecified object a reference not usable is treated as binding to (S41's reading of the reference)
   if (← get).cunspec.any (·.2 == l.alloc) then notConst .unknownRef
-  checkAccess a l ty
+  checkAccess a l ty (write := true)
   checkActive l false
   checkEnded a l
   -- [dcl.type.cv]/4: a modification of a const object during its lifetime ([expr.assign], [expr.post.incr],

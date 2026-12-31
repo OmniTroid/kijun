@@ -62,7 +62,10 @@ inline u32 encode(const Target& t, const Types& types, const Layouts& L, TypeId 
   return n;
 }
 
-// Decoded (Repr.Decoded).
+// A basic type, for out-parameters of reprBasic.
+struct Basic_ { Basic b = Basic::Int; };
+
+// Decoded (Repr.Decoded); Invalid: no value of the type has the bytes, whose value `v` is.
 enum class DK : u8 { Val, Indet, Err, Invalid, Opaque };
 struct Decoded {
   DK k = DK::Opaque;
@@ -90,7 +93,8 @@ inline Decoded decode(const Target& t, const Types& types, const Layouts& L, Typ
     x |= (u64)bs[k].v << (8 * sh);
   }
   if (b == Basic::Bool) {
-    if (x <= 1) { d.k = DK::Val; d.v = x; } else d.k = DK::Invalid;
+    d.k = x <= 1 ? DK::Val : DK::Invalid;
+    d.v = x;
     return d;
   }
   d.k = DK::Val;

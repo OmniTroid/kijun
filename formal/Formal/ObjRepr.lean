@@ -1,4 +1,4 @@
-import Cxx.Sema.Repr
+import Cxx.Eval.Machine
 /-! Object representations of scalar objects (S80; [basic.types.general]/2, [basic.fundamental]/3, /5, /6, /10, /12, [dcl.enum]/9,
 [conv.lval]/3, [bit.cast]/2; MODEL.md 9.1's S80 [D] and [I]s, 10). The cheap properties of the pure module (`Repr.lean`):
 
@@ -10,6 +10,18 @@ import Cxx.Sema.Repr
 - `encode_byte0`, `byteValue_congruent`: the value a glvalue of type `char` or `unsigned char` reads of byte 0 of an integer,
   `bool` or enumeration object is the value of that type congruent to the object's value ([conv.lval]/3.4, CWG2901): the
   policy's byte order meets the draft's rule where the draft gives one.
+- `decode_opaque`: bytes one of which is opaque give no value (padding, a pointer's, a bit-field's, ended storage).
+
+And of the machine's use (`Machine.lean`, S80 steps 3 to 5):
+
+- `decodesAt_indet`, `decodesAt_err`, `decodesAt_class`: `viewChoose`'s cases of bytes all indeterminate or all erroneous (`bytesState`
+  0 and 1) are S76's, and objects of class types are created as S76 created them.
+- `createdCells_val`, `createdCells_opaque`, `createdCells_invalid`: a creation over bytes with a value representation gives the
+  decoded value, over a region with an opaque byte keeps S76's mark (`Alloc.repr`), and a `bool` over a byte other than 0 and 1 holds
+  that byte, which `invalidBool` finds when read.
+- `invalidBool_other`, `reprWanted_not_char`, `reprWanted_scalar`, `typeAccess_s79`: the new paths of `readAt`, `readCarry` and
+  `copyCells` are taken only for `char` and `unsigned char` glvalues on objects `typeAccess` calls `.repr` (or of class and array types)
+  and for `bool` cells, and `typeAccess` itself, with its `.same`, `.value` and `.bad` cases, is S79's.
 -/
 namespace Cxx.Repr
 
@@ -76,7 +88,7 @@ theorem decode_vals (t : Target) (L : Layouts) (ty : Ty) (b : Basic) (ns : List 
     (hn : ns.length = size t L ty) (hpos : 0 < size t L ty) :
     decode t L ty (ns.map .val) =
       (let x := bytesNat t ns
-       if b == .bool then (if x ≤ 1 then .val x else .invalid)
+       if b == .bool then (if x ≤ 1 then .val x else .invalid x)
        else if b.isFloating then .val x
        else if b.isSigned t && x ≥ 2 ^ (8 * size t L ty - 1) then .val (x - 2 ^ (8 * size t L ty)) else .val x) := by
   obtain ⟨y, ys, rfl⟩ : ∃ y ys, ns = y :: ys := by
@@ -194,3 +206,79 @@ theorem byteValue_congruent (t : Target) (to : Basic) (v : Int) (h8 : to.bits t 
   rfl
 
 end Cxx.Repr
+
+namespace Cxx.Repr
+
+/-- `decode` of bytes one of which is opaque gives no value. -/
+theorem decode_opaque (t : Target) (L : Layouts) (ty : Ty) (bs : List Byte) (h : Byte.opaque ∈ bs) :
+    decode t L ty bs = .opaque := by
+  unfold decode
+  split
+  · rfl
+  · have hi : bs.all (· == .indet) = false := by
+      rw [List.all_eq_false]; exact ⟨_, h, by decide⟩
+    have he : bs.all (· == .err) = false := by
+      rw [List.all_eq_false]; exact ⟨_, h, by decide⟩
+    have hv : bs.all isVal = false := by
+      rw [List.all_eq_false]; exact ⟨_, h, by decide⟩
+    simp only [hi, he, hv]
+    split <;> simp
+
+end Cxx.Repr
+
+namespace Cxx.Eval
+
+/-- `viewChoose`'s S76 cases are unchanged: over bytes all indeterminate (`bytesState` 0) or all erroneous (1) the created objects
+get no decoded value, nor do objects of a class type. -/
+theorem decodesAt_indet (L : Layouts) (T : Ty) : decodesAt L 0 T = false := rfl
+theorem decodesAt_err (L : Layouts) (T : Ty) : decodesAt L 1 T = false := rfl
+theorem decodesAt_class (L : Layouts) (st : Nat) (c : Lookup.ClassId) : decodesAt L st (.classT c) = false := by
+  simp [decodesAt, Repr.reprBasic]
+
+/-- A created object of a scalar type over bytes with a value representation gets that value (`createdCells`, reading (a),
+MODEL.md 9.4's S80 [I]) ... -/
+theorem createdCells_val (t : Target) (L : Layouts) (T : Ty) (bytes : List Repr.Byte) (cnt k : Nat) (v : Int) (hk : k < cnt)
+    (h : Repr.decode t L T ((bytes.drop (k * Repr.size t L T)).take (Repr.size t L T)) = .val v) :
+    (createdCells t L T bytes cnt)[k]? = some (some (.int v), false, false) := by
+  simp [createdCells, hk, h]
+
+/-- ... and over a region with an opaque byte keeps S76's mark (`Alloc.repr`, its read a stop). -/
+theorem createdCells_opaque (t : Target) (L : Layouts) (T : Ty) (bytes : List Repr.Byte) (cnt k : Nat) (hk : k < cnt)
+    (h : Repr.Byte.opaque ∈ (bytes.drop (k * Repr.size t L T)).take (Repr.size t L T)) :
+    (createdCells t L T bytes cnt)[k]? = some (none, true, true) := by
+  simp [createdCells, hk, Repr.decode_opaque _ _ _ _ h]
+
+/-- A `bool` over a byte that is no value representation of `bool` holds that byte's value, which `invalidBool` finds (its read
+undefined, [conv.lval]/3.3) ... -/
+theorem createdCells_invalid (t : Target) (L : Layouts) (T : Ty) (bytes : List Repr.Byte) (cnt k x : Nat) (hk : k < cnt)
+    (h : Repr.decode t L T ((bytes.drop (k * Repr.size t L T)).take (Repr.size t L T)) = .invalid x) :
+    (createdCells t L T bytes cnt)[k]? = some (some (.int x), false, false) := by
+  simp [createdCells, hk, h]
+
+/-- ... and no cell of another type than `bool` is invalid, so `readAt` and `copyCells` are unchanged for them. -/
+theorem invalidBool_other (ty : Ty) (v : Val) (h : unqual ty ≠ .basic .bool) : invalidBool ty v = false := by
+  cases v <;> simp [invalidBool, h]
+
+/-- A read through a glvalue of a type other than `char` and `unsigned char`, or of a narrow character object (S70's `.value`), or
+of an object `typeAccess` calls similar, does not read the representation: `readAt` and `readCarry` are S79's for it. -/
+theorem reprWanted_not_char (ty here : Ty) (h : accessChar (unqual ty) = false) : reprWanted ty here = false := by
+  simp [reprWanted, h]
+
+theorem reprWanted_scalar (ty here : Ty) (hc : ∀ c, here ≠ .classT c) (ha : ∀ b e n, here ≠ .array b e n)
+    (hr : ∀ b e, here ≠ .ref b e) (h : typeAccess ty here ≠ .repr) : reprWanted ty here = false := by
+  unfold reprWanted
+  cases here <;> simp_all
+
+/-- `typeAccess` is S79's: S80 changed no case of it (only what `checkAccess`, `readAt` and `readCarry` do with `.repr`). -/
+def S79.typeAccess (tref tobj : Ty) : TypeAccess :=
+  if Overload.similar (unqual tref) (unqual tobj) then .same
+  else match unqual tref, unqual tobj with
+    | .basic r, .basic o =>
+      if correspondingB o == some r then .value
+      else if accessChar (.basic r) then (if narrowCharB o then .value else .repr)
+      else .bad
+    | r, _ => if accessChar r then .repr else .bad
+
+theorem typeAccess_s79 (tref tobj : Ty) : typeAccess tref tobj = S79.typeAccess tref tobj := rfl
+
+end Cxx.Eval
