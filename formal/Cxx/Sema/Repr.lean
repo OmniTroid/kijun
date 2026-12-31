@@ -128,6 +128,8 @@ structure Leaf where
   ty : Ty
   val : Scalar
   plain : Bool
+  /-- S81: of a bit-field, the bit within its first byte at which it starts and its width ([class.bit]/1; `plain` false). -/
+  field : Option (Nat × Nat) := none
   deriving Repr
 
 /-- The bytes from `s` to `e` of a region of storage the scalar objects `leaves` occupy: each byte the one of the object
@@ -147,5 +149,142 @@ def byteValue (t : Target) (to : Basic) : Byte → Decoded
   | .indet => .indet
   | .err => .err
   | .opaque => .opaque
+
+
+/-! S81: the bits of bytes, the bit-fields' and the padding's (MODEL.md 9.1's S81 [D]: a byte whose bits are in different states is
+computed as its eight bits, least significant first, from the bit-fields' cells and the padding state, and read by
+[basic.indet]/1's rule; considered: a value with masks of its indeterminate, erroneous and opaque bits, which states the same
+facts less directly).
+
+Policy entry (implementation-defined, [class.bit]/1: "Allocation of bit-fields within a class object is implementation-defined";
+DESIGN.md components 1 and 9; checked for x86-64 Linux by the psABI's "bit-fields are allocated from right to left" and for arm64
+Darwin by AAPCS64's "For little-endian data types K(F) is the offset from the least significant bit of the container to the least
+significant bit of the bit-field", and for both by clang's code for a store, `x.b = 9` an `or` of 72 into a little-endian load): a
+bit-field's bits start at bit `ClassLayout.bitShifts` of the byte at its offset, counted from the least significant bit, and go on
+through the following bytes in the target's byte order (`Layouts.fieldStep` counts bits so); its value's base-2 representation
+modulo 2^width (`bitValue`'s store value, a signed one's two's complement), `bool`'s 0 and 1. A bit-field wider than its type
+([class.bit]/1's padding bits) is outside the subset. -/
+
+/-- S81: the state of one bit of an object representation. -/
+inductive Bit where
+  /-- A bit with a known value. -/
+  | val : Bool → Bit
+  /-- A bit of an object whose value is indeterminate, or padding with indeterminate values ([basic.indet]/1). -/
+  | indet
+  /-- A bit of an object whose value is erroneous, or padding with erroneous values ([basic.indet]/1). -/
+  | err
+  /-- A bit whose state the machine does not know. -/
+  | opaque
+  deriving DecidableEq, Repr, Inhabited
+
+/-- S81: the state of padding bits, which no scalar object's value representation holds ([basic.types.general]/2): zero (static
+storage duration, [basic.start.static]/2, and zero-initialization, [dcl.init.general]/5: "its padding bits are initialized to zero
+bits"), erroneous (automatic storage duration, [basic.indet]/1), indeterminate (dynamic storage duration), or not known to the
+machine. -/
+inductive Pad where
+  | zero
+  | err
+  | indet
+  | opaque
+  deriving DecidableEq, Repr, Inhabited
+
+/-- S81: the state of a padding bit in the padding state `p`. -/
+def Pad.bit : Pad → Bit
+  | .zero => .val false
+  | .err => .err
+  | .indet => .indet
+  | .opaque => .opaque
+
+/-- S81: bit `k` (0 the least significant) of a byte. -/
+def Byte.bitAt : Byte → Nat → Bit
+  | .val n, k => .val (n.testBit k)
+  | .indet, _ => .indet
+  | .err, _ => .err
+  | .opaque, _ => .opaque
+
+/-- S81: the natural number known bits represent, the least significant first (others count as 0). -/
+def bitsNat : List Bit → Nat
+  | [] => 0
+  | b :: bs => (if b == .val true then 1 else 0) + 2 * bitsNat bs
+
+/-- S81: the state of an object whose value representation is the bits `bs`, by [basic.indet]/1: "If any bit in the value
+representation has an indeterminate value, the object has an indeterminate value; otherwise, if any bit in the value
+representation has an erroneous value, the object has an erroneous value", a bit the machine does not know standing for any of
+these (so after an indeterminate bit and before an erroneous one); otherwise the value the bits represent. -/
+def bitsState (bs : List Bit) : Decoded :=
+  if bs.any (· == .indet) then .indet
+  else if bs.any (· == .opaque) then .opaque
+  else if bs.any (· == .err) then .err
+  else .val (bitsNat bs)
+
+/-- S81: the byte whose eight bits (the least significant first) are `bs`, by `bitsState`: a byte with a value, or one that is
+indeterminate, erroneous or opaque as a whole (MODEL.md 9.1's S81 [I]: [basic.indet]/1's rule for an object, applied to a byte read
+through `char` or `unsigned char`, which S80 reads as byte 0, docs/UNCLEAR.md). -/
+def ofBits (bs : List Bit) : Byte :=
+  match bitsState bs with
+  | .val n => .val n.toNat
+  | .indet => .indet
+  | .err => .err
+  | _ => .opaque
+
+/-- S81: the `w` low bits of the natural number `n`, the least significant first. -/
+def lowBits : Nat → Nat → List Bit
+  | 0, _ => []
+  | w + 1, n => .val (n % 2 == 1) :: lowBits w (n / 2)
+
+/-- S81: the `w` bits of a bit-field of width `w` whose cell holds `s` (its value as `bitValue` stores it), the least significant
+first: the base-2 representation of the value modulo 2^w (a signed bit-field's two's complement, `bool`'s 0 and 1). -/
+def fieldBits (w : Nat) : Scalar → List Bit
+  | .int v => lowBits w (v.emod (2 ^ w)).toNat
+  | .indet => List.replicate w .indet
+  | .err => List.replicate w .err
+  | .opaque => List.replicate w .opaque
+
+/-- S81: the value of a bit-field of type `ty` and width `w` whose bits are `bs` (`fieldBits`' inverse on `bitValue`'s values,
+`Formal/PadBits.lean`): by `bitsState`, a known value a signed type's in the range of width `w`, a `bool`'s 0 or 1. -/
+def decodeField (t : Target) (L : Layouts) (ty : Ty) (w : Nat) (bs : List Bit) : Decoded :=
+  match reprBasic L ty with
+  | none => .opaque
+  | some b =>
+    if bs.length != w || w == 0 then .opaque
+    else match bitsState bs with
+      | .val x =>
+        if b == .bool then (if x ≤ 1 then .val x else .invalid x.toNat)
+        else if b.isSigned t && x ≥ 2 ^ (w - 1) then .val (x - 2 ^ w) else .val x
+      | d => d
+
+/-- S81: bit `i` (counted from the least significant bit of byte 0 of the region's storage) of the leaf `lf`, if it holds it: a
+bit-field's (`Leaf.field`: from bit `sh` of the byte at its offset, `w` bits), or one of a bit of a byte of another scalar's object
+representation (opaque for a reference's). -/
+def leafBit (t : Target) (L : Layouts) (lf : Leaf) (i : Nat) : Option Bit :=
+  match lf.field with
+  | some (sh, w) =>
+    let st := 8 * lf.off + sh
+    if st ≤ i && i < st + w then some ((fieldBits w lf.val).getD (i - st) .opaque) else none
+  | none =>
+    if 8 * lf.off ≤ i && i < 8 * (lf.off + size t L lf.ty) then
+      some (if lf.plain then ((encode t L lf.ty lf.val).getD (i / 8 - lf.off) .opaque).bitAt (i % 8) else .opaque)
+    else none
+
+/-- S81: `regionBytes` with bit-fields and padding: the bytes from `s` to `e` of a region the scalar objects `leaves` occupy,
+`pad x` the padding state of byte `x` (opaque where the caller does not know it, or the byte is in the storage of an object outside
+its lifetime): a byte of the object representation of a scalar that is not a bit-field as S80 has it; any other byte its eight
+bits (`ofBits`), each a bit-field's (`leafBit`) or a padding bit (`Pad.bit`). Without bit-fields and with every padding state
+opaque, `regionBytes` (`Formal/PadBits.lean`: `regionBytesP_old`). -/
+def regionBytesP (t : Target) (L : Layouts) (leaves : List Leaf) (pad : Nat → Pad) (s e : Nat) : List Byte :=
+  (List.range (e - s)).map fun k =>
+    let x := s + k
+    match leaves.find? (fun lf => lf.field.isNone && lf.off ≤ x && x < lf.off + size t L lf.ty) with
+    | some lf => if lf.plain then (encode t L lf.ty lf.val).getD (x - lf.off) .opaque else .opaque
+    | none => ofBits ((List.range 8).map fun j => ((leaves.findSome? (leafBit t L · (8 * x + j))).getD (pad x).bit))
+
+/-- S81: the bits from bit `i` on, `n` of them, of a region (as `regionBytesP` computes them), for a bit-field implicit object
+creation creates over them (`Eval.createdCells`). -/
+def regionBits (t : Target) (L : Layouts) (leaves : List Leaf) (pad : Nat → Pad) (i n : Nat) : List Bit :=
+  (List.range n).map fun j =>
+    let b := i + j
+    match leaves.find? (fun lf => lf.field.isNone && lf.off ≤ b / 8 && b / 8 < lf.off + size t L lf.ty) with
+    | some lf => (if lf.plain then (encode t L lf.ty lf.val).getD (b / 8 - lf.off) .opaque else .opaque).bitAt (b % 8)
+    | none => (leaves.findSome? (leafBit t L · b)).getD (pad (b / 8)).bit
 
 end Cxx.Repr

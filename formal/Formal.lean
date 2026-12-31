@@ -69,3 +69,4 @@ import Formal.AlignSpec
 import Formal.NewExtended
 import Formal.CondDecl
 import Formal.ObjRepr
+import Formal.PadBits

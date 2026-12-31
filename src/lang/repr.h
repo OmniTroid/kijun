@@ -109,6 +109,9 @@ struct Leaf {
   TypeId ty{};
   Scalar val;
   bool plain = true;
+  // S81 (Leaf.field): of a bit-field, the bit within its first byte at which it starts and its width (plain false).
+  bool field = false;
+  u32 sh = 0, w = 0;
 };
 // regionBytes: the bytes from s to e (into out) of the storage the leaves occupy.
 inline void regionBytes(const Target& t, const Types& types, const Layouts& L, const Leaf* leaves, u32 nl, u64 s, u64 e,
@@ -127,6 +130,180 @@ inline void regionBytes(const Target& t, const Types& types, const Layouts& L, c
       }
     }
     out[x - s] = y;
+  }
+}
+
+// S81: the bits of bytes, the bit-fields' and the padding's (Repr.lean's S81 part, MODEL.md 9.1's S81 [D]); policy entry
+// (DESIGN.md components 1 and 9, [class.bit]/1): a bit-field's bits start at bit `sh` of the byte at its offset, counted from the
+// least significant bit, little-endian across bytes; its value's base-2 representation modulo 2^width.
+// Bit (Repr.Bit): a known 0 or 1, indeterminate, erroneous, opaque.
+enum class BitK : u8 { Zero, One, Indet, Err, Opaque };
+// Pad (Repr.Pad): the state of padding bits.
+enum class Pad : u8 { Zero, Err, Indet, Opaque };
+inline BitK padBit(Pad p) {
+  switch (p) {
+  case Pad::Zero: return BitK::Zero;
+  case Pad::Err: return BitK::Err;
+  case Pad::Indet: return BitK::Indet;
+  default: return BitK::Opaque;
+  }
+}
+// Byte.bitAt: bit k (0 the least significant) of a byte.
+inline BitK bitAt(Byte b, u32 k) {
+  switch (b.k) {
+  case BK::Val: return ((b.v >> k) & 1) ? BitK::One : BitK::Zero;
+  case BK::Indet: return BitK::Indet;
+  case BK::Err: return BitK::Err;
+  default: return BitK::Opaque;
+  }
+}
+// bitsState ([basic.indet]/1's rule): indeterminate if any bit is, else opaque if any is, else erroneous if any is, else the value
+// the bits represent (at most 64 of them).
+inline Decoded bitsState(const BitK* bs, u32 n) {
+  Decoded d;
+  bool ind = false, opq = false, er = false;
+  u64 x = 0;
+  for (u32 k = 0; k < n; k++) {
+    ind = ind || bs[k] == BitK::Indet;
+    opq = opq || bs[k] == BitK::Opaque;
+    er = er || bs[k] == BitK::Err;
+    if (bs[k] == BitK::One && k < 64) x |= 1ull << k;
+  }
+  if (ind) d.k = DK::Indet;
+  else if (opq) d.k = DK::Opaque;
+  else if (er) d.k = DK::Err;
+  else {
+    d.k = DK::Val;
+    d.v = x;
+  }
+  return d;
+}
+// ofBits: the byte whose eight bits are bs, by bitsState.
+inline Byte ofBits(const BitK* bs) {
+  Decoded d = bitsState(bs, 8);
+  Byte y;
+  if (d.k == DK::Val) {
+    y.k = BK::Val;
+    y.v = (u8)d.v;
+  } else if (d.k == DK::Indet) y.k = BK::Indet;
+  else if (d.k == DK::Err) y.k = BK::Err;
+  return y;
+}
+// fieldBits: bit k of a bit-field of width w whose cell holds s: of the value modulo 2^w (two's complement).
+inline BitK fieldBit(u32 w, Scalar s, u32 k) {
+  if (k >= w) return BitK::Opaque;
+  switch (s.k) {
+  case SK::Int: return (k < 64 && ((s.v >> k) & 1)) ? BitK::One : BitK::Zero;
+  case SK::Indet: return BitK::Indet;
+  case SK::Err: return BitK::Err;
+  default: return BitK::Opaque;
+  }
+}
+// decodeField: the value of a bit-field of type ty and width w (at most 64) whose bits are bs.
+inline Decoded decodeField(const Target& t, const Types& types, const Layouts& L, TypeId ty, u32 w, const BitK* bs) {
+  Decoded d;
+  Basic b;
+  if (!reprBasic(types, L, ty, b) || w == 0 || w > 64) return d;
+  d = bitsState(bs, w);
+  if (d.k != DK::Val) return d;
+  u64 x = d.v;
+  if (b == Basic::Bool) {
+    d.k = x <= 1 ? DK::Val : DK::Invalid;
+    return d;
+  }
+  if (isSignedBasic(t, b) && w < 64 && ((x >> (w - 1)) & 1)) x |= ~0ull << w;
+  d.v = x;
+  return d;
+}
+// leafBit: bit i of the region (from the least significant bit of byte 0) of the leaf, if it holds it.
+inline bool leafBit(const Target& t, const Types& types, const Layouts& L, const Leaf& lf, u64 i, BitK& out) {
+  if (lf.field) {
+    u64 st = 8 * lf.off + lf.sh;
+    if (st <= i && i < st + lf.w) {
+      out = fieldBit(lf.w, lf.val, static_cast<u32>(i - st));
+      return true;
+    }
+    return false;
+  }
+  u64 sz = sizeOf(t, types, L, lf.ty);
+  if (8 * lf.off <= i && i < 8 * (lf.off + sz)) {
+    out = BitK::Opaque;
+    if (lf.plain) {
+      Byte tmp[16];
+      u32 n = encode(t, types, L, lf.ty, lf.val, tmp);
+      u64 bi = i / 8 - lf.off;
+      if (bi < n && n <= 16) out = bitAt(tmp[bi], static_cast<u32>(i % 8));
+    }
+    return true;
+  }
+  return false;
+}
+// regionBytesP: regionBytes with bit-fields and padding (pad(x) the padding state of byte x).
+template <class PadF>
+inline void regionBytesP(const Target& t, const Types& types, const Layouts& L, const Leaf* leaves, u32 nl, PadF pad, u64 s,
+                         u64 e, Byte* out) {
+  for (u64 x = s; x < e; x++) {
+    bool done = false;
+    for (u32 i = 0; i < nl && !done; i++) {
+      if (leaves[i].field) continue;
+      u64 sz = sizeOf(t, types, L, leaves[i].ty);
+      if (leaves[i].off <= x && x < leaves[i].off + sz) {
+        Byte y;
+        if (leaves[i].plain) {
+          Byte tmp[16];
+          u32 n = encode(t, types, L, leaves[i].ty, leaves[i].val, tmp);
+          if (x - leaves[i].off < n && n <= 16) y = tmp[x - leaves[i].off];
+        }
+        out[x - s] = y;
+        done = true;
+      }
+    }
+    if (done) continue;
+    BitK bs[8];
+    Pad p = pad(x);
+    for (u32 j = 0; j < 8; j++) {
+      bs[j] = padBit(p);
+      for (u32 i = 0; i < nl; i++) {
+        BitK b;
+        if (leafBit(t, types, L, leaves[i], 8 * x + j, b)) {
+          bs[j] = b;
+          break;
+        }
+      }
+    }
+    out[x - s] = ofBits(bs);
+  }
+}
+// regionBits: n bits of the region from bit i on, as regionBytesP computes them.
+template <class PadF>
+inline void regionBits(const Target& t, const Types& types, const Layouts& L, const Leaf* leaves, u32 nl, PadF pad, u64 i, u32 n,
+                       BitK* out) {
+  for (u32 j = 0; j < n; j++) {
+    u64 b = i + j, x = b / 8;
+    bool done = false;
+    for (u32 k = 0; k < nl && !done; k++) {
+      if (leaves[k].field) continue;
+      u64 sz = sizeOf(t, types, L, leaves[k].ty);
+      if (leaves[k].off <= x && x < leaves[k].off + sz) {
+        Byte y;
+        if (leaves[k].plain) {
+          Byte tmp[16];
+          u32 m = encode(t, types, L, leaves[k].ty, leaves[k].val, tmp);
+          if (x - leaves[k].off < m && m <= 16) y = tmp[x - leaves[k].off];
+        }
+        out[j] = bitAt(y, static_cast<u32>(b % 8));
+        done = true;
+      }
+    }
+    if (done) continue;
+    out[j] = padBit(pad(x));
+    for (u32 k = 0; k < nl; k++) {
+      BitK v;
+      if (leafBit(t, types, L, leaves[k], b, v)) {
+        out[j] = v;
+        break;
+      }
+    }
   }
 }
 
