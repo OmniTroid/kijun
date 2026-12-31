@@ -2829,6 +2829,39 @@ constant mode is the machine's: `while (int k = n--)` in a constexpr function ru
 condition's reference extends is destroyed by its constexpr destructor each iteration (`cond-decl-constexpr.cpp`; Clang's constant
 evaluator omits the last destruction of a while statement's, catalogue `constexpr-while-condition-variable-destruction`).
 
+**[D]** (S80) Object representations of scalar objects computed on demand (DESIGN.md components 1, 7 and 9; `formal/Cxx/Sema/Repr.lean`,
+mirrored by `src/lang/repr.h`). The machine keeps one cell per scalar; the bytes of an object representation ([basic.types.general]/2)
+are computed from the cells when something needs them: `Repr.encode` gives a scalar's `sizeof` bytes from its cell by the policy's
+encodings (an integer's base-2 representation modulo 2^N, [basic.fundamental]/3, /5; an enumeration its underlying type's; `bool`
+unsigned char's, false 0 and true 1; a floating-point value its encoding; an indeterminate or erroneous cell indeterminate or erroneous
+bytes), `Repr.regionBytes` the bytes of a region from the scalar objects within their lifetime that occupy it (`regionLeaves`, from the
+storage walk `overlapObjs`), opaque where none does (padding, the storage of objects outside their lifetime) or for a bit-field, a
+reference, a pointer, a pointer to member, `std::nullptr_t` or a record of the dynamic type (their bytes need provenance), and
+`Repr.decode` the value of a scalar type with given bytes ([bit.cast]/2's rule). Considered: byte-level cells, an array of bytes per
+allocation, deferred with build order step 4 (pointers' provenance, bit-fields, and the memory locations the detection of unsequenced
+accesses uses would all have to be bytes; nothing in the subset writes a byte of another object's representation, the one operation
+that would need them). *Reads* (`reprRead`, `byteAt`, `reprWanted`; checked by `checkAccess` as before): a glvalue of type `char` or
+`unsigned char` designating an object of a class, array or scalar type other than a narrow character type ([expr.static.cast]/12: the
+pointer converted from `void*` still points to it; [basic.lval]/11: type-accessible) reads byte 0 of its object representation (S70:
+a stop); at the start of storage an allocation function call returned it designates the object at the start, whose first byte is the
+storage's (`resolveAt0`; S68: a stop). An indeterminate byte is carried as S72's `Val.unset` where semantic analysis marked the read
+(`readCarry`), undefined otherwise, through `char` (signed) always ([basic.indet]/2); an erroneous byte erroneous; an opaque byte a stop
+naming why. **[I]** (docs/UNCLEAR.md's [conv.lval]/3 entry) [conv.lval]/3.4 (CWG2901) gives "the value of type T congruent to V": for an
+integer or enumeration object kijun reads that value, which is byte 0 of the representation under the policy's little-endian byte order
+(`Formal/ObjRepr.lean`'s `encode_byte0`, `byteValue_congruent`); for a floating-point, `bool`, class or array object, where congruence is
+not defined (no integer is congruent to 1.5f, and 1.0f's congruent value 1 is not its byte 0), byte 0 of the object representation, as
+P1839 (not in the draft) and Clang and GCC read it. **[I]** (the same entry) a *modification* through such a glvalue stops
+(`reprWriteStop`): [expr.assign]/2's congruence replaces the whole value (`int x = 257;` written 0 through unsigned char becomes 0), where
+CWG2901 itself leaves object representations to P1839 and Clang's and GCC's binaries replace byte 0 (256): the readings differ for every
+object wider than a byte. **[I]** (docs/UNCLEAR.md's [basic.life]/2, [intro.object]/3, /4 entry) an element of an array of unsigned char
+providing storage for an object ends its lifetime when that object reuses its storage (the object is nested within the array, not within
+the element), so `w.c[0]` after `new (w.c) int(3)` is S69's undefined access to an object whose storage was reused (S69 stopped on a
+character-type glvalue there; `ub-storage-reuse-unsigned-char-representation.cpp`). **[I]** (docs/UNCLEAR.md's entry on the storage of an
+ended object, not decided) the storage of an object whose lifetime a destructor or pseudo-destructor call ended gives no byte values
+(only objects within their lifetime are leaves), so an object created over it and read before a write stops; GCC 16's binary at -O2
+treats that storage as dead. A `bool` cell holding a value other than 0 and 1 (only `createdCells` makes one) is undefined to read
+([conv.lval]/3.3: `invalidBool`, `invalidBoolRead`, in `readAt` and `copyCells`).
+
 ### 9.2 Constant evaluation
 
 **[D]** [expr.const.core]/2: `E` is a core constant expression unless its
@@ -4369,6 +4402,19 @@ objects; S69's other stops (a region beyond the complete object, the partly reus
 arrays of unsigned char); an argument past the end of an object or under construction or destruction; S68's reuse chains and S71's and
 S73's arrays around an object of class type; S73's two revisions.
 
+**[I]** (S80, docs/UNCLEAR.md's [intro.object]/13 entry on created values, decided) The values of the objects implicit object creation by
+a call of a non-allocating form creates over bytes with values are reading (a)'s, "determined in the same manner as for a call to
+bit_cast" ([obj.lifetime]/5, the only rule the draft gives for a creation's values): each created object of a scalar type whose
+representation the policy models gets `Repr.decode` of the region's bytes before the creation (`createdCells`, `decodesAt` in
+`viewChoose`; `Formal/ObjRepr.lean`'s `createdCells_val`), a `bool` over a byte other than 0 and 1 no value, its read undefined
+([conv.lval]/3.3, [bit.cast]/2's "does not receive a value"; `createdCells_invalid`); bytes all indeterminate or all erroneous give S70's
+values (`decodesAt_indet`, `decodesAt_err`); an opaque byte or mixed states keep S76's mark and its stop (`createdCells_opaque`), as do
+created objects of class types (`decodesAt_class`). Lemma A1's direction: where the value is known, every member of `K` with the
+object of `T` at the region's start has that object with those bytes, so the read's outcome is the same under every such member; where
+[bit.cast]/2 would make the creation itself undefined (a non-character object with an indeterminate bit) implicit object creation creates
+no such object, and the read is undefined either way, as kijun says. Considered: (b) unspecified or indeterminate values (contradicts both
+compilers and [obj.lifetime]/5's analogy); (c) a value making the program defined (implicit object creation chooses objects, not values).
+
 ### 9.5 What the reference executor establishes
 
 ```
@@ -4403,6 +4449,13 @@ size likewise (`unionLayout`), and an anonymous union member, a virtual base cla
 these. `Formal/AlignSpec.lean`: without specifiers the layout is S76's (`classLayout_noAlign`, `unionLayout_noAlign`, `nvPart_noAlign`,
 `fieldStep_noAlign`, `shiftStep_noAlign`); `Formal/Classes.lean`'s `fieldStep_offset`, `fieldStep_aligned` restated with the member's
 alignment, `fieldStep_bit` for bit-fields, which have no specifiers.
+
+**[D]** (S80) The target's encodings of scalar objects (DESIGN.md components 1 and 9; `Repr.lean`, `Target.littleEndian`): the bytes of
+an object representation little-endian; an integer type's N/8 bytes its base-2 representation modulo 2^N; `bool` one byte, 0 and 1; an
+enumeration its underlying type's; `float`, `double` and `long double` their binary32, binary64 and the target's `long double` format
+(binary64, as arm64 Darwin; x86-64 Linux's is x87 80-bit in 16 bytes, so no test depends on `long double`'s bytes); `sizeof` of each
+scalar as `sizeAlign` gives it. Checked for x86-64 Linux and arm64 Darwin from clang's target descriptions (both data layouts "e-",
+`bool` an `i8` with true 1, `char` signed).
 
 ## 11. Class member lookup
 
@@ -6047,6 +6100,20 @@ Destructors and the end of lifetimes (`destroyObj`, `fullExprD` and `destroyAll`
   checked for member class declarations, so `struct T { struct U { }; struct U; };` and `struct T { struct U; struct U; ... };` were
   accepted; they are ill-formed now (`memberClassTwice`). Catalogue: `member-class-redeclaration` (GCC accepts both, Clang with a
   warning, an error only under -pedantic-errors), probes 7 and 8 of `alignas-redeclaration` (GCC).
+- **[D]** (S80) Object representations of scalar objects through `char` and `unsigned char`, and the values of objects created over
+  bytes with values ([basic.types.general]/2, [basic.lval]/11, [conv.lval]/3, [intro.object]/13, [obj.lifetime]/5, [bit.cast]/2; 9.1's
+  S80 [D] and [I]s, 9.4's S80 [I], 10's S80 [D]). What runs: a read through `char` or `unsigned char` of an object of any other type than a
+  narrow character type, scalar, class or array (byte 0 of its representation), at the start of storage an allocation function call
+  returned too; the created objects of scalar types over bytes of objects within their lifetime (their decoded values; a `bool` over a
+  byte other than 0 and 1 undefined when read); an element of an array of unsigned char providing storage, read after an object reused its
+  storage (undefined). What stops: a modification through `char` or `unsigned char` of another type (`reprWriteStop`); a read of a byte
+  of a pointer, a pointer to member, `std::nullptr_t`, a record of the dynamic type, a bit-field, a reference or padding (`reprRead`'s
+  stop, naming it); a created object over such bytes, over the storage of an object whose lifetime ended, or of a class type
+  (`reprStop`); pointer arithmetic through `char*` or `unsigned char*` into another type (`addSimilar`, [expr.add]/6, unchanged). No
+  event, read or schema field. Lifted: `later-type-access-int-as-unsigned-char.cpp`, `-int-as-char`, `-bool-as-unsigned-char`,
+  `later-implicit-object-representation.cpp`, `later-operator-new-non-allocating-other-type.cpp`, `-zero-bytes`, `-array-new-value-init`
+  (run), `later-storage-reuse-unsigned-char-representation.cpp` (undefined); `-after-pseudo-destructor-read` stops with the new message.
+  No compiler deviation found (where the draft's letter and the compilers differ, on writes, kijun stops).
 - A pure-specifier on a destructor or another
   member function that is not virtual is ill-formed ([class.mem.general]/17); since a function is
   virtual also by overriding ([class.virtual]/1), that is decided at the class's closing brace
@@ -8892,8 +8959,10 @@ Interim simplifications, each to be replaced as the build order advances:
   full-expression's (`later-temp-extend-aggregate-paren.cpp`, stopped as before). The constant evaluation of the
   reference downcast, which stopped too, is S46's (`temp-extend-downcast-constexpr.cpp`; MODEL 9.2).
 - **[I]** Memory is one cell per scalar, not bits (section 9.1), a bit-field
-  included. Nothing in the subset can observe the difference, since it has no way
-  to reinterpret storage.
+  included. S80: the bytes of scalar objects are computed from the cells where the subset observes them (a read through
+  `char` or `unsigned char`, implicit object creation over bytes with values; 9.1's S80 [D]); what would need bytes as
+  memory stays a stop: a modification through `char` or `unsigned char` of another type, pointer arithmetic into an
+  object's representation ([expr.add]/6, docs/UNCLEAR.md), the bytes of pointers (provenance), bit-fields and padding.
 - **[D]** The order of evaluation is a policy (`formal/Cxx/Policy.lean`, DESIGN.md component 1),
   applied by semantic analysis and recorded in the typed tree; the machine executes the recorded
   order and never chooses one. Where the draft leaves an order open, the node carries a `Seq`:

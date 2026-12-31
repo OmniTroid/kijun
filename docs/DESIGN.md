@@ -548,8 +548,19 @@ guarantee beyond their type's alignment).
 `char` or `unsigned char` on a narrow character type, reads and writes (MODEL.md 9.1's S70 [D]) follow from the target's widths
 and `char`'s underlying type (`formal/Cxx/Target.lean`'s `charSigned`, implementation-defined by [basic.fundamental]/7: `signed
 char`, as on x86-64 Linux and on arm64 Darwin), by [basic.fundamental]/3's representation rule; an implicit object created by a
-non-allocating call in an array of unsigned char uses S69's entry for its start's alignment. Object representations of other types,
-which would need the byte order and the representations of `bool`, floating-point and pointer types, stay unmodelled (stops).
+non-allocating call in an array of unsigned char uses S69's entry for its start's alignment. (S80: object representations of other
+types are now modelled for scalars, by the entries below.)
+
+**(S80) Object representations of scalar objects** ([basic.types.general]/2; [intro.memory]/1 fixes no byte order; `formal/Cxx/Target.lean`'s
+`littleEndian`, `formal/Cxx/Sema/Repr.lean`, `src/lang/repr.h`): the byte order is little-endian, byte 0 the least significant; an
+integer type's bytes are its base-2 representation modulo 2^N ([basic.fundamental]/3, /5), an enumeration's its underlying type's;
+`bool` has the representation of `unsigned char` ([basic.fundamental]/10: "an implementation-defined unsigned integer type"),
+`false` the byte 0 and `true` the byte 1, no other byte a value of `bool`; `float`, `double` and `long double` are their encodings in
+the formats above (`long double` binary64 here, as on arm64 Darwin; x86-64 Linux's x87 format is not modelled, and no test depends on
+its bytes). Not modelled, so opaque bytes: pointers, pointers to members, `std::nullptr_t` and records of the dynamic type (their bytes
+need provenance, byte-level memory), bit-fields, padding and the storage of objects outside their lifetime. Checked for x86-64 Linux
+and arm64 Darwin from clang's target descriptions (`-target ... -dM -E`, `-emit-llvm`: both data layouts "e-", `bool` an `i8` with
+true 1, `char` signed, binary32 and binary64).
 
 **(S72) No new entry**: `char`'s underlying type (`charSigned`) now also decides whether `char` is an unsigned ordinary character
 type, whose indeterminate and erroneous values [basic.indet]/2 lets be carried (MODEL.md 9.1's S72 [I]); with the policy's signed
@@ -1079,6 +1090,15 @@ constant-evaluated, constant and not.
   operation computes its exact result as a fraction and rounds it once, with the
   same function that rounds floating-point literals, so there is one rounding
   rule to get right. Values are held as their encodings (MODEL 14).
+- **[D]** (S80) Object representations computed on demand: the machine keeps one cell per scalar, and the bytes of an object
+  representation are computed from the cells by the policy's encodings (`Repr.encode`, `Repr.regionBytes`, `Repr.decode`) where the
+  subset observes them: a read through `char` or `unsigned char` of an object of another type reads byte 0 (`reprRead`, `byteAt`;
+  [conv.lval]/3.4's congruence for integer and enumeration objects, the representation's byte for the others, MODEL.md 9.1's S80 [I]),
+  and implicit object creation over bytes of objects within their lifetime gives the created scalars the values the bytes represent
+  (`createdCells`; reading (a) of docs/UNCLEAR.md's entry, MODEL.md 9.4's S80 [I]). Considered: byte-level cells, an array of bytes per
+  allocation (deferred with build order step 4: pointers' provenance, bit-fields and the memory locations of unsequenced-access
+  detection would all become bytes, and nothing in the subset writes a byte of another object's representation). A modification
+  through `char` or `unsigned char` of another type stops, as do opaque bytes.
 
 ### 8. Mid-level IR
 The AST lowers to a C++-aware IR with explicit scopes, cleanups, temporaries
@@ -1129,7 +1149,9 @@ its data size or non-virtual size, so a derived class's members still take the t
 of layout (`classLayout`'s and `unionLayout`'s `classAlign`; `Formal/AlignSpec.lean`: without specifiers the layout is S76's). Semantic
 analysis uses it for `sizeof` and `alignof`; the machine uses the same table to
 find the cells of a subobject and the address a pointer represents, so that
-pointer comparison follows [expr.eq]/4 on the target's layout.
+pointer comparison follows [expr.eq]/4 on the target's layout. S80: the target's encodings of scalar objects
+(component 1's S80 entry, `Repr.lean`) give the bytes of an object representation from the cells, at the offsets this layout gives
+(MODEL 10).
 
 ### 10. Backend
 The evaluator in reference mode is the first way to run programs; it runs only
@@ -1568,7 +1590,8 @@ Where the work actually stands, and what was deliberately done out of order:
   their layouts and in the machine's alignment of complete objects (S77), and new-expressions and delete-expressions of types
   with new-extended alignment, with [expr.new]/20's two argument lists and [expr.delete]/9's preference (S78), and conditions that
   declare variables in every statement with a condition and the init-statements of selection statements, with alignment-specifiers
-  of conditions and of member class declarations (S79), and so is
+  of conditions and of member class declarations (S79), and the object representations of scalar objects through `char` and
+  `unsigned char`, with the values of objects created over bytes with values (S80), and so is
   overloading of functions, member functions,
   constructors and assignment operators (S3, S4); templates are not.
 - Step 1 is built for what the subset uses (S6):
@@ -1621,7 +1644,10 @@ origin of each token and lacks the rest: 64-bit locations into a lossless token 
   (`formal/Cxx/Sema/MemPtr.lean`, `src/lang/memptr.h`), comparison included (MODEL 9.1, 14).
 - Step 4, the IR and backend, is deliberately deferred, and with it byte-level memory
   (component 7 holds memory as bits; the subset's machine holds one cell per scalar), while the
-  subset runs in the abstract machine. Meanwhile the evaluator must only execute what semantic
+  subset runs in the abstract machine. Since S80 the object representations of scalar objects are computed from the
+  cells by the policy's encodings (component 7's S80 entry): reads through `char` and `unsigned char` and the values of objects
+  created over bytes with values; byte-level memory itself, with pointers' provenance, bit-fields' and padding's bytes and
+  modifications of another object's bytes, is still deferred. Meanwhile the evaluator must only execute what semantic
   analysis decided, explicit in the typed tree: conversions, the functions chosen, temporaries,
   the order of evaluation and destructor calls. It must never decide semantics itself. The order
   of evaluation is now semantic analysis's (component 1). Where the evaluator still decides

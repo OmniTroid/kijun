@@ -171,7 +171,8 @@ DESIGN.md, build order).
   bytes with values, without object representations (S76, below); and non-allocating calls at past-the-end pointers, and
   alignment-specifiers of variables, data members and classes, in the layout and the machine's alignment of complete objects (S77,
   below); and new-expressions and delete-expressions of types with new-extended alignment (S78, below); and conditions that declare
-  variables and the init-statements of selection statements (S79, below).
+  variables and the init-statements of selection statements (S79, below); and the object representations of scalar objects through
+  `char` and `unsigned char` and the values of objects created over bytes with values (S80, below).
   `tests/run/run.py` checks each
   program's result against its expectation and against binaries built by the
   compilers.
@@ -2418,20 +2419,57 @@ DESIGN.md, build order).
   `member-class-redeclaration` (Clang and GCC), probes 4 of `alignas-less-strict`, 5 of `alignas-type-appertainment` and 7, 8 of
   `alignas-redeclaration` (GCC). docs/UNCLEAR.md: new, [dcl.pre]/4 with [stmt.pre]/1 (the
   appertainment), [stmt.pre]/4 (an array type through a typedef-name); rechecked, CWG3024 and the two not-decided entries (revision 121c).
-- Next: what of S70's stops S76 leaves: the reads of created
-  objects whose values would come from bytes with values (`later-operator-new-non-allocating-other-type.cpp`, `-zero-bytes`,
-  `-array-new-value-init`, `-after-pseudo-destructor-read`), which wait for object representations; an object the maximal array would
-  end beyond its first element and unions among the objects a creation ends (`later-operator-new-non-allocating-beyond-first-element.cpp`,
-  `-union-member`), if a sound rule appears; a past-the-end argument beyond the complete object
-  (`later-operator-new-non-allocating-past-end-beyond-object.cpp`); then S69's (a region beyond the complete object,
+- Object representations of scalar objects through `char` and `unsigned char`, and the values of objects created over bytes with
+  values (S80, MODEL.md 9.1, 9.4, 10 and 14, DESIGN.md components 1, 7 and 9 and step 4). Step 2, behaviour-preserving (its own commit):
+  the pure module `formal/Cxx/Sema/Repr.lean`, mirrored by `src/lang/repr.h` (`Byte`: a value, indeterminate, erroneous, opaque;
+  `Scalar`; `reprBasic`; `encode`, `sizeof` bytes of a cell by the policy's encodings; `decode`, [bit.cast]/2's rule; `regionBytes`;
+  `byteValue`) and the policy entries (DESIGN.md component 1: the byte order little-endian, `Target.littleEndian`; integers' base-2
+  representation modulo 2^N, an enumeration's underlying type's; `bool` unsigned char's, false 0 and true 1; floating-point encodings;
+  pointers, pointers to members, `std::nullptr_t`, records of the dynamic type, bit-fields and padding opaque), checked for x86-64 Linux
+  and arm64 Darwin from clang's target descriptions. [D] (MODEL.md 9.1) no byte-level cells: bytes computed from the cells on demand
+  (considered: an array of bytes per allocation, deferred with step 4). Reads (`reprWanted`, `reprRead`, `byteAt`, `cellScalar`;
+  `checkAccess`'s `write`): a glvalue of type `char` or `unsigned char` designating an object of a class, array or scalar type other than a
+  narrow character type reads byte 0 of its object representation, also at the start of storage an allocation function call returned
+  (`resolveAt0`); [conv.lval]/3.4's congruence (CWG2901) for integer and enumeration objects, which the little-endian policy meets
+  (`encode_byte0`, `byteValue_congruent`), and [I] byte 0 for floating-point, `bool`, class and array objects, where congruence gives
+  nothing (docs/UNCLEAR.md); an indeterminate byte carried as S72's `Val.unset` where marked, undefined otherwise and through `char`
+  always; an opaque byte a stop naming it. [I] Writes stop (`reprWriteStop`): [expr.assign]/2's congruence replaces the whole value
+  where Clang and GCC replace byte 0. [I] An element of an array of unsigned char providing storage ends its lifetime when an object it
+  provides storage for reuses its storage ([basic.life]/2, [intro.object]/3, /4), so its read is S69's undefined access (S69 stopped).
+  [I] (S76's not-decided entry, now decided: reading (a), [obj.lifetime]/5's bit_cast values) implicit object creation by a call of a
+  non-allocating form gives the created objects of scalar types the values of the region's bytes before the creation (`regionLeaves`,
+  `createdCells`, `applyCreated`, `decodesAt` in `viewChoose`; C++ `regionBytesOf`, `createdCell`), a `bool` over a byte other than 0
+  and 1 undefined when read ([conv.lval]/3.3, `invalidBool`, also in `copyCells`); opaque bytes, objects of class types and the storage
+  of an object whose lifetime ended (not decided, docs/UNCLEAR.md: GCC 16 at -O2 reads 0) keep S76's mark and stop (`reprStop`, its
+  message rewritten). The constant mode unchanged (`ill-constexpr-repr-read.cpp`). No event, read or schema field. Behaviour: the
+  snapshot of both tools on every earlier program and probe is unchanged but the nine `later-` programs this slice decides:
+  `later-type-access-int-as-unsigned-char.cpp`, `-int-as-char`, `-bool-as-unsigned-char`, `later-implicit-object-representation.cpp`,
+  `later-operator-new-non-allocating-other-type.cpp`, `-zero-bytes`, `-array-new-value-init` (stops; now run, renamed without
+  `later-`), `later-storage-reuse-unsigned-char-representation.cpp` (now `ub-storage-reuse-unsigned-char-representation.cpp`),
+  `later-operator-new-non-allocating-after-pseudo-destructor-read.cpp` (its stop's message). No bug of earlier steps was found. Tests: 18
+  run (`repr-read-*.cpp`, `operator-new-non-allocating-float-over-int`, `-int-over-double`, `-int-over-shorts`, `-int-over-static-array`,
+  `-bool-over-byte`, `-array-of-ints-over-bytes`; Clang 21.1.8 and GCC 16.2.0 agree at -O0 and -O2 with no sanitizer report), 2 ub-, 1
+  ill-, 5 later- (`later-repr-write-int`, `-read-pointer`, `-read-bit-field`, `-read-padding`, `-arithmetic-into-int`), with the 8
+  lifted. `Formal/ObjRepr.lean` (`encode_length`, `bytesNat_natBytes`, `decode_encode_unsigned`, `_signed`, `_bool`, `_float`,
+  `encode_byte0`, `byteValue_congruent`, `decode_opaque`, `decodesAt_indet`, `_err`, `_class`, `createdCells_val`, `_opaque`,
+  `_invalid`, `invalidBool_other`, `reprWanted_not_char`, `reprWanted_scalar`, `typeAccess_s79`) proves the cheap properties;
+  `constInit_mono` and every other proof hold unchanged. No compiler deviation found. docs/UNCLEAR.md: new, [conv.lval]/3 with
+  [expr.assign]/2 (char access), [basic.life]/2 with [intro.object]/3, /4 (elements of an array providing storage), the storage of an
+  ended object; S76's values entry decided; [expr.add]/6, [intro.object]/14's region entry, [stmt.pre]/4, CWG3024 and the partly reused
+  subobject rechecked (revision 121c, issues up to CWG3270).
+- Next: what stays of object representations: pointer arithmetic through `char*` and `unsigned char*` into an object's
+  representation if the draft settles [expr.add]/6 (CWG1701; `later-repr-arithmetic-into-int.cpp`), modifications through `char` and
+  `unsigned char` of another type if the draft settles [expr.assign]/2 against P1839 (`later-repr-write-int.cpp`), the bytes of pointers
+  (provenance, byte-level memory: `later-repr-read-pointer.cpp`), of bit-fields and of padding (`later-repr-read-bit-field.cpp`,
+  `later-repr-read-padding.cpp`), the storage of an object whose lifetime ended if the draft gives it values
+  (`later-operator-new-non-allocating-after-pseudo-destructor-read.cpp`), objects of class types created over bytes with values; then what
+  of S70's stops S76 leaves: an object the maximal array would end beyond its first element and unions among the objects a creation ends
+  (`later-operator-new-non-allocating-beyond-first-element.cpp`, `-union-member`), if a sound rule appears; a past-the-end argument beyond
+  the complete object (`later-operator-new-non-allocating-past-end-beyond-object.cpp`); then S69's (a region beyond the complete object,
   `later-storage-reuse-beyond-object.cpp`, the draft naming no rule; the partly reused subobject, also base class subobjects,
   bit-fields and empty base class subobjects outside a reuse, `later-storage-reuse-base-not-reused.cpp`, `-bit-field-not-reused`,
   `later-placement-new-base-subobject-empty-old.cpp`, only if the draft or CWG settles it); the alignment-specifiers S77 and S79 leave as
-  stops (a reference, CWG3024, `later-alignas-reference.cpp`; packs, with templates); then object
-  representations through `unsigned char` (byte-level cells, DESIGN.md step 4), which S70's stops wait for:
-  `later-type-access-int-as-unsigned-char.cpp`, `-int-as-char`, `-bool-as-unsigned-char`, `later-operator-new-non-allocating-other-type.cpp`,
-  `-zero-bytes`, `later-implicit-object-representation.cpp`, `later-storage-reuse-unsigned-char-representation.cpp`, pointer arithmetic
-  through `unsigned char*` (docs/UNCLEAR.md's [expr.add]/6 entry); then the predefined macros of [cpp.predefined] (`__cplusplus`,
+  stops (a reference, CWG3024, `later-alignas-reference.cpp`; packs, with templates); then the predefined macros of [cpp.predefined] (`__cplusplus`,
   `__STDCPP_DEFAULT_NEW_ALIGNMENT__` and the others: neither preprocessor predefines any yet), and attributes other than
   alignment-specifiers (`[[ ... ]]`, `later-alignas-attribute.cpp`, in conditions `later-cond-decl-attribute.cpp`); then the placeholders
   and structured bindings of conditions, with `auto` and conversion functions (`later-cond-decl-auto.cpp`,
