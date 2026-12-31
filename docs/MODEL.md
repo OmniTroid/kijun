@@ -2269,7 +2269,7 @@ subobject (Clang and GCC agree); in a constant expression it is [expr.const.core
 [D] By [intro.object]/2 an object created exactly in the storage of an inactive member of a union of its type is that member, so
 `new (u.c) int` for `union { unsigned char c[8]; int i; }` with `c` active makes `i` the active member, not an object `c` provides
 storage for; an array of unsigned char provides storage where no object of the new object's type has exactly that storage. Not
-modelled (stops, each naming its case): classes with base classes or bit-fields in the storage reused, a region beyond the root's
+modelled (stops, each naming its case): classes with base classes or bit-fields in the storage reused (since S74 modelled, 9.1's S74 [D]), a region beyond the root's
 storage, an address whose alignment depends on the root's, an object under construction or destruction in it, storage of S68's reuse
 chains, a const object a placement new-expression created there, object representations, `std::launder`, implicit object creation
 in arrays of unsigned char and in existing storage. An allocation without region allocations and without `Alloc.reused` entries
@@ -2498,6 +2498,72 @@ element.cpp`). No event, read or schema field. Every earlier outcome, message, l
 programs that stopped on these cases (`later-implicit-object-decay.cpp`, now `implicit-object-decay.cpp`, rewritten with an alias
 of the array type since the subset has no declarator of a pointer to an array, exit 0; `later-implicit-object-revision-after-
 arithmetic.cpp`, now `ub-implicit-object-revision-after-arithmetic.cpp`, undefined). `Formal/ImplicitRest.lean`.
+
+**[D]** (S74) Storage reuse over base class subobjects and bit-fields, placement new-expressions into a base class subobject, and
+the array-to-pointer conversion at a non-allocating call's region (DESIGN.md component 7's S74 [D]; 9.4's S74 [I]). *The walks*
+(`overlapObjs`, `exactObjs`, C++ the same): each object is reached as a `Part` (C++ `WalkPart`): a complete object, a member
+subobject or an array element (`obj`, its type's size, a most derived object, [intro.object]/6), a base class subobject (`base`, the
+non-virtual part of its class: its size `ClassLayout.dsize`, Itanium's nvsize, zero for an empty class, `partSize`; its own virtual
+base classes not walked), or a bit-field of width `w` from bit `sh` of the byte at its offset (`bits`: `(sh + w + 7) / 8` bytes,
+those its bits are in, [intro.memory]/3's shared bytes included; `sh` is the new `ClassLayout.bitShifts`, C++ `Layouts::memberShifts`,
+`fieldStep`'s start modulo 8, computed beside it by `shiftStep`; unnamed bit-fields are no members, so no objects). A class's kids
+(`classKids`): its base class subobjects but the places of its virtual base classes (no storage of their own), at their offsets;
+its members, a bit-field as `bits`; and as a most derived object its virtual base class subobjects once each, at their canonical
+paths (`members.length + j`, `Layouts.canon`) and offsets (`vbaseOffsets`); a union's active member, a bit-field as `bits`
+(`unionKid`). Before S74 a class with base classes or bit-fields was an error of both walks, a stop; on a type without them both give
+S69's results (`Formal/ReuseBases.lean`'s `overlapObjs_plain`, `exactObjs_plain`), so every earlier region is unchanged. A base class
+subobject is never an object a new object of its type replaces (`exactObjs` yields only `obj` paths: [intro.object]/2's "e is not
+a potentially-overlapping subobject", /7; [basic.life]/9: not a complete object, no corresponding direct subobject;
+`exactObjs_base`), nor is a bit-field (no address, [class.bit]/3); a subobject of a base class subobject may be one (`new (&d.a +
+1) int` is `d.b` of `struct B { int a, b; }`, S69's past-the-end [I]). *Placement new-expressions into a base class subobject*
+(`regionWanted`, now the pure `regionWantedAt` with `placePath` and `baseLast`): a placement argument pointing to a base class
+subobject, of the single-object or the array form, at run time in a live allocation that is not const and no part of S68's reuse
+chains, is a region of the derived object's storage (`placeRegion`; before, `placeAt`'s stop, which the constant mode keeps as
+[expr.const.core]/2.20.2.1's bullet); off base class subobjects the decision is S69's (`regionWantedAt_old`). The new object is a
+complete object of its type's size ([expr.new]/10), so a member of the derived class in the base class's tail padding ends with the
+derived object (`placement-new-base-subobject-tail-padding.cpp`), and [basic.life]/7's example (`new (this) D2` in a member function
+of the base class of a placed `D1`) runs as the draft says (`placement-new-base-subobject-mutate.cpp`, its undefined calls
+`ub-placement-new-base-subobject-mutate.cpp`). *The records of the dynamic type*: a reuse of any byte of an object of a dynamic
+class ends it and so its records; the cells stay, but every reader checks the lifetime first: a virtual call (`checkLifetimeCall`, as
+before), and now `dynamic_cast` (`dynCastPtr`) and polymorphic `typeid` (`typeidClass`) through `endedCase` ([basic.life]/7's and
+/8's fourth bullets; a bug since S69, for classes without base classes too: both read the old record, `ub-storage-reuse-typeid.cpp`,
+`ub-storage-reuse-dynamic-cast-void.cpp`), and a conversion to a virtual base class (`checkVirtual`, [basic.life]/7's third bullet,
+[conv.ptr]/3); a subobject of a partly reused object stops there too (`partlyStop`). A later object of the class there is either a
+region allocation of its own, with fresh cells, or S62's replacement, which leaves the cells without values (`reusedAlloc`), so no
+record survives into it without its constructor. *Block exit*: `endedWithin` gives the destroyed object's own entry first (C++ the
+same), so the implicit destruction of a reused derived object with a non-trivial destructor cites [basic.life]/11, not the trivial
+destructor of its base class subobject's entry, which came first in `Alloc.ended` (no earlier program had both entries, the snapshot
+is unchanged). *The decay at a non-allocating call's region* (`decayStart`, now `viewDecay` then S73's body, `decayStartAt`; C++ the
+same; before, a stop): a glvalue of array type `T[n]` designating the start of the region (`Alloc.viewOf` not yet chosen) makes the
+view's choice for `T[n]`: the empty set where the object the pointer argument points to, or one of a type similar to `T[n]`
+pointer-interconvertible with it, is there ([expr.static.cast]/12, the conversion from `void*` that formed the glvalue's pointer;
+`interconvertible`, as `viewTarget`; [D] not `startObjs`: an array's first element is not pointer-interconvertible with the array,
+[basic.compound]/5, so under the empty set the glvalue would designate the element, of another type), the result its first element;
+the argument the start of an allocation function call's storage, that storage's own choice (S73's case (a) or (b), `.inr`); otherwise
+`viewChoose`'s choice for `T[n]`: the maximal array of `T[n]` in the array of unsigned char providing storage, the result the first
+element of its first element (S73's case (b) on the region allocation, `startObjs`), undefined where no object of `T[n]` fits, can
+be created (an implicit-lifetime type) or is aligned there, S70's stops otherwise. After the empty set was chosen for an earlier operation the view's
+start reads as the argument (`canonStart`), so a conversion there is `decayAt`'s on the argument's object (undefined where it is not
+of a similar type, `ub-operator-new-non-allocating-decay-after-float-access.cpp`); `viewDecay`'s own branch for it (undefined where
+`kEmpty` holds of the argument's object, else a stop) is defensive. After objects were chosen the region allocation is read as S73's
+case (b) (`operator-new-non-allocating-decay-after-access.cpp`). Off a view's start nothing changed (`decayStart_noView`). *A bug of
+the C++ tool found and fixed*: `viewTarget` searched the objects pointer-interconvertible with the argument's going down only, the
+reference up first ([basic.compound]/5: a standard-layout class and its first member), so an access through `S*` on a region whose
+argument is `&s.a` stopped in the C++ tool and ran in the reference (`interconvertibleAll`; no test had it). No event, read or schema
+field. Every earlier outcome, message, layout and log is unchanged but those of the two programs that stopped on these cases
+(`later-storage-reuse-base-class.cpp`, now `ub-storage-reuse-base-class-block-exit.cpp`, and `later-placement-new-base-subobject.cpp`,
+now `ub-placement-new-base-subobject-trivial-block-exit.cpp`: both undefined at block exit, `d`'s trivial destructor invoked for an
+object whose lifetime ended, S61's [I]; their run forms, which create a `D` at `&d` before it, are `storage-reuse-base-class.cpp` and
+`placement-new-base-subobject.cpp`). **[I]** (docs/UNCLEAR.md) A base class subobject of zero size occupies no byte
+([intro.object]/8 asks bytes of objects of nonzero size), so no reuse ends its lifetime ([basic.life]/2: "the storage which the object
+occupies"): it never overlaps a region, and counts as a subobject outside it, its containing object `Alloc.partly`, so an access to
+it or a member function call for it stops (S69's undecided question; reading it as ending with its containing object would make those
+calls undefined, which the letter does not give); the containing object ends wherever a byte of it is reused. **[I]**
+(docs/UNCLEAR.md) A base class subobject occupies its class's non-virtual size, the tail padding a derived class's members use being
+theirs ([class.derived.general]/5 leaves the layout unspecified, the policy's Itanium layout decides it; [intro.object]/8 asks nothing of
+padding): a reuse of a derived member there ends the derived object but not the base class subobject (a stop on its members, S69's
+question), while a complete object of the base class created in its storage takes `sizeof` bytes and ends that member (CWG2676's
+note). `Formal/ReuseBases.lean`.
 
 **[D]** (S65) Zero-initialization before aggregate initialization (S64's found, not fixed, now fixed): an element or member
 copy-initialized from `{}` whose class has a user-provided default constructor, or initialized by an initializer-clause through
@@ -3958,8 +4024,35 @@ created array of its type, so it is a complete object for arithmetic (the S68 bu
 every member of `K` with S71's array, a placement new-expression of another type in its storage ends the elements and the array it
 overlaps ([basic.life]/2; S69's reading for the array's other elements, not decided, a stop); under the members without the array the
 placed object is a complete object the new object does not overlap where it lies beyond it, so an access to the placed object stays
-defined (not reported). What S73 does not cover (stops, CLAUDE.md "Next"): a revision after arithmetic where `K` keeps a member, and of
-a class or array chosen first; an array-to-pointer conversion at the start of a non-allocating call's region; S69's and S70's stops.
+defined (not reported). What S73 did not cover (stops, CLAUDE.md "Next"): a revision after arithmetic where `K` keeps a member, and of
+a class or array chosen first; an array-to-pointer conversion at the start of a non-allocating call's region (since S74, the S74 [I] below); S69's and S70's stops.
+
+**[I]** (S74) The array-to-pointer conversion at the start of a non-allocating call's region, as a narrowing of the call's `K`
+(9.1's S74 [D]; S70's and S73's [I]s extended). The conversion is defined only where the glvalue designates an object of a type
+similar to `T[n]` ([conv.array]/1), and the glvalue's pointer is the call's result converted from `void*` ([expr.static.cast]/12):
+under the empty set, the argument itself, so an object of a type similar to `T[n]` pointer-interconvertible with what it points to
+(the machine's choice where one is there: the conversion is then defined, and every later operation is S70's empty set); under a
+member creating objects, a pointer to a suitable created object at the region's start ([intro.object]/14). Where the empty set gives
+none, `K` is restricted to members with an object of `T[n]` at the start, which the maximal array of `T[n]` represents (S73's argument:
+every arithmetic on a `T(*)[n]` some member allows is defined in it, and from the result arithmetic is limited to the first element's
+`n` elements under every member, [expr.add]/4); the machine creates it only where S70 creates objects (within an array of unsigned
+char providing storage whose bytes are all indeterminate or all erroneous), so the overlapped elements' lifetimes end as under every
+such member ([basic.life]/2). Undefined is reported only where `K` is empty: the empty set gives no such object and no object of `T[n]`
+fits in the region, can be created there (an array type is an implicit-lifetime type, [basic.types.general]/8, but `createsAlive`
+asks its elements' lifetimes to begin, S71: an array of a class that is not an implicit-lifetime class stops) or is aligned there for
+every root address; after the empty set was chosen for an earlier operation through `U`, S70's argument (an operation the empty set
+makes undefined is undefined under every member or stops) applies to the conversion as to any operation through another type: the
+earlier operation needed the pointer to designate an object type-accessible through `U`, and no conversion from `void*` takes that
+pointer to an array of another type unless the object is pointer-interconvertible with one, which the empty set's search covers;
+`viewDecay`'s own branch reports undefined only where `kEmpty` (S73's chain argument, [intro.object]/10) holds of the argument's object.
+So Lemma A1's direction holds. *Base class subobjects and bit-fields in reused storage* are no narrowing of a `K`: the walks decide
+which objects the draft's [basic.life]/2 ends, the two S74 [I]s of 9.1 reading "the storage which the object occupies" for a base
+class subobject (its non-virtual size; zero for an empty one, which then is S69's undecided subobject, a stop), every report of
+undefined behavior they lead to being one under either reading (an access to an object some byte of whose storage was reused, or
+within it). What S74 does not cover (stops, CLAUDE.md "Next"): S73's two revisions; S69's other stops (a region beyond the complete
+object, the partly reused subobject, the alignment of an array of unsigned char); S70's other stops (a region outside an array of
+unsigned char, in storage holding objects, in an array new-expression's array, a base class subobject as the argument); object
+representations.
 
 ### 9.5 What the reference executor establishes
 
@@ -5506,6 +5599,15 @@ Destructors and the end of lifetimes (`destroyObj`, `fullExprD` and `destroyAll`
   (`Alloc.need`, `markNeed`), when no set of implicitly created objects can make an operation at the start defined (`kEmpty`,
   `startChain`, `startUse`), why it stops otherwise (`reviseCase`), and that S71's array is part of the call's storage for placement
   new-expressions (`placeBase`, `rootFamily`, `familyPaths`).
+- **[D]** (S74) Storage reuse over base class subobjects and bit-fields, placement new into a base class subobject, the decay at a
+  non-allocating call's region: 9.1's S74 [D], 9.4's S74 [I]. Layout records each bit-field's bit within its first byte
+  (`ClassLayout.bitShifts`, C++ `Layouts::memberShifts`); what the machine decides: how the storage walks reach base class subobjects
+  (their non-virtual size, zero for an empty one; virtual ones once, in the most derived object) and bit-fields (the bytes their bits
+  are in) (`Part`, `partSize`, `classKids`, `unionKid`, `exactKids`), that a base class subobject is never replaced in place
+  (`exactObjs`), that a placement argument pointing to one is a region of the derived object's storage (`regionWantedAt`), that
+  `dynamic_cast`, polymorphic `typeid` and a conversion to a virtual base class read no record of an object a reuse ended
+  (`endedCase` in `dynCastPtr`, `typeidClass`, `checkVirtual`), the destroyed object's own entry first at block exit (`endedWithin`),
+  and the view's choice at an array-to-pointer conversion (`viewDecay`, `decayStartAt`).
 - A pure-specifier on a destructor or another
   member function that is not virtual is ill-formed ([class.mem.general]/17); since a function is
   virtual also by overriding ([class.virtual]/1), that is decided at the class's closing brace

@@ -164,7 +164,8 @@ DESIGN.md, build order).
   non-allocating forms (S70, below); and implicit object creation's choice beyond the first maximal array (S71, below); and indeterminate and erroneous values of
   unsigned char through [basic.indet]/2's defined uses (S72, below); and the array-to-pointer conversion at the start of storage an
   allocation function call returned, undefined behavior where no set of implicitly created objects can make an operation there
-  defined, and another type after a placed class (S73, below).
+  defined, and another type after a placed class (S73, below); and storage reuse over base class subobjects and bit-fields, placement
+  new-expressions into base class subobjects, and the array-to-pointer conversion at a non-allocating call's region (S74, below).
   `tests/run/run.py` checks each
   program's result against its expectation and against binaries built by the
   compilers.
@@ -2159,14 +2160,47 @@ DESIGN.md, build order).
   compiler deviation found. docs/UNCLEAR.md: new, [conv.array]/1 with [intro.object]/13, /14 (does the conversion take part in the
   choice?); updated, [intro.object]/14's subobject entry (an element of an element), [basic.life]/2's partly reused subobject (S71's
   array; the CWG list rechecked, revision 121c, no new issue).
-- Next: what of S68's stops S73 leaves (`later-implicit-object-revision-after-arithmetic-array.cpp`: a revision after arithmetic where a
-  member of `K` remains, which needs old element pointers and held locations read as the new choice's subobjects;
-  `later-implicit-object-revision-class.cpp`: a class or array chosen first, with the locations an evaluation in progress holds; a decay
-  at the start of a non-allocating call's region); then S69's
-  (`later-storage-reuse-*`: base classes in the storage reused, a region beyond the complete object, the partly reused subobject if the
-  draft settles it, the alignment of `later-placement-new-unsigned-char-storage.cpp`, which `alignas` would settle); S70's (a
-  non-allocating call's region outside an array of unsigned char, `later-operator-new-non-allocating-subobject-other-type.cpp`, on
-  storage an allocation function call returned holding objects, in an array new-expression's array of unsigned char); then object
+- Storage reuse over base class subobjects and bit-fields, placement new into a base class subobject, and the decay at a
+  non-allocating call's region (S74, MODEL.md 9.1, 9.4 and 14, DESIGN.md component 7 and step 5). The storage walks (`overlapObjs`,
+  `exactObjs`, both tools) reach each object as a `Part` (C++ `WalkPart`): `obj` (its type's size), `base` (its class's non-virtual size,
+  `ClassLayout.dsize`, zero for an empty class; a class's virtual base slots skipped, a most derived object's virtual base class
+  subobjects once at their canonical paths and offsets) or `bits sh w` (the bytes the bit-field's bits are in; `sh` from the new
+  `ClassLayout.bitShifts`, C++ `Layouts::memberShifts`, `shiftStep` beside `fieldStep`); kids by `classKids`, `unionKid`, `exactKids`;
+  before S74 a class with base classes or bit-fields was an error of both walks (a stop). `exactObjs` never yields a base class
+  subobject or a bit-field ([intro.object]/2, /7, [class.bit]/3). A placement argument pointing to a base class subobject, single object
+  or array, is a region of the derived object's storage (`regionWanted` = the pure `regionWantedAt`, `placePath`, `baseLast`; before,
+  `placeAt`'s stop, kept for the constant mode's [expr.const.core]/2.20.2.1): the new complete object ends the derived object and every
+  object it overlaps, a derived member in the base's tail padding included; [basic.life]/7's `new (this) D2` example runs.
+  `dynCastPtr`, `typeidClass` and `checkVirtual` check `endedCase` before reading a record of the dynamic type ([basic.life]/7, /8; a bug
+  since S69 for `dynamic_cast` and `typeid` of an object a reuse ended, which read the old record, both tools); `endedWithin` gives the
+  destroyed object's own entry first (block exit cites [basic.life]/11 for a non-trivial destructor). The decay at a non-allocating
+  call's region (`decayStart` = `viewDecay` then S73's `decayStartAt`; before, a stop): the empty set by the objects
+  pointer-interconvertible with the argument's ([expr.static.cast]/12; not an array's first element), the argument the start of an
+  allocation function call's storage that storage's choice, otherwise `viewChoose`'s for the array type (the maximal array of it,
+  S73's case (b) on the region), undefined where no object of the type fits, can be created or is aligned there. [I]s (docs/UNCLEAR.md):
+  a zero-size base class subobject occupies no byte, so no reuse ends it (its containing object partly reused, accesses to it stop);
+  a base class subobject does not occupy its tail padding. Bug of the C++ tool found and fixed: `viewTarget` searched the objects
+  pointer-interconvertible with the argument's going down only (`interconvertibleAll`). No event, read or schema field. Every
+  earlier outcome, message, layout and log of both tools is unchanged but those of `later-storage-reuse-base-class.cpp` and
+  `later-placement-new-base-subobject.cpp` (stops; now `ub-storage-reuse-base-class-block-exit.cpp` and
+  `ub-placement-new-base-subobject-trivial-block-exit.cpp`, undefined at block exit by S61's [I]; their run forms `storage-reuse-base-class.cpp`,
+  `placement-new-base-subobject.cpp`). Tests: 21 run, 22 ub-, 4 later-. `Formal/ReuseBases.lean` (`overlapObjs_plain`, `exactObjs_plain`
+  against S69's walks copied, `exactObjs_extends`, `exactObjs_base`, `classKids_plain`, `classKids_paths`, `exactKids_paths`,
+  `partSize_obj`, `partSize_bits`, `partSize_empty_base`, `regionWantedAt_old`, `regionWantedAt_base`, `viewDecay_noView`,
+  `decayStart_noView` and their list lemmas); `Formal/StorageReuse.lean`'s `overlapObjs_ended`, `overlapObjs_disjoint`,
+  `exactObjs_outside` restated with `Part`; `constInit_mono`, `Formal/Angelic.lean` and every other proof hold unchanged. Catalogue:
+  probe 2 of `constexpr-placement-new-base-subobject` (Clang and GCC, an empty base). docs/UNCLEAR.md: new, [basic.life]/2 with
+  [intro.object]/8 (zero-size base class subobjects) and with [class.derived.general]/5 (tail padding); updated, the partly reused
+  subobject (probe 9, CWG list rechecked: revision 121c; CWG2676, CWG234 related) and [conv.array]/1's entry (probe 3).
+- Next: what of S69's stops S74 leaves (a region beyond the complete object, `later-storage-reuse-beyond-object.cpp`, the draft naming
+  no rule; the partly reused subobject, now also base class subobjects, bit-fields and empty base class subobjects outside a reuse,
+  `later-storage-reuse-base-not-reused.cpp`, `-bit-field-not-reused`, `later-placement-new-base-subobject-empty-old.cpp`, only if the
+  draft or CWG settles it; the alignment of `later-placement-new-unsigned-char-storage.cpp`, which `alignas` would settle); S70's (a
+  non-allocating call's region outside an array of unsigned char, `later-operator-new-non-allocating-subobject-other-type.cpp`,
+  `later-operator-new-non-allocating-decay-outside-unsigned-char.cpp`, on storage an allocation function call returned holding objects,
+  in an array new-expression's array of unsigned char, a base class subobject as its argument); S74's found, not fixed: a
+  `dynamic_cast` to the operand's own class (or a base, [expr.dynamic.cast]/3, /4) is elaborated as the implicit conversion, so
+  [basic.life]/7's dynamic_cast bullet is not checked for it (S22's elaboration would need a node of its own); then object
   representations through `unsigned char` (byte-level cells, DESIGN.md step 4), which S70's stops wait for:
   `later-type-access-int-as-unsigned-char.cpp`, `-int-as-char`, `-bool-as-unsigned-char`, `later-operator-new-non-allocating-other-type.cpp`,
   `-zero-bytes`, `later-implicit-object-representation.cpp`, `later-storage-reuse-unsigned-char-representation.cpp`, pointer arithmetic
@@ -2174,7 +2208,10 @@ DESIGN.md, build order).
   `std::memcpy`, `std::bit_cast` and `std::byte` (with `<cstddef>`'s operators, function templates) if the subset reaches them; then
   [expr.add]/6 for subtraction (`ptrDiff` carries no type yet); then the library's unit of `<new>` for `std::bad_array_new_length` without the header
   (`later-new-array-bad-length-without-header.cpp`), with the library units preprocessed with the program's include guards of the
-  implementation's headers (DESIGN.md component 12); a type with new-extended alignment (with `alignas`, /20's second
+  implementation's headers (DESIGN.md component 12); then S73's two rejected revisions (`later-implicit-object-revision-after-arithmetic-array.cpp`: a
+  revision after arithmetic where a member of `K` remains, which needs old element pointers and held locations read as the new choice's
+  subobjects; `later-implicit-object-revision-class.cpp`: a class or array chosen first, with the locations an evaluation in progress
+  holds); a type with new-extended alignment (with `alignas`, /20's second
   resolution); later bounds other than literals
   (`later-new-array-later-bound-constant.cpp`), `()` for arrays of arrays (`later-new-array-value-init-multidim.cpp`) and array
   new-expressions in unevaluated operands (`later-new-array-unevaluated.cpp`); a constant destruction at termination meeting a

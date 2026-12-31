@@ -963,6 +963,15 @@ constant-evaluated, constant and not.
   element pointers carry their bound, and an evaluation in progress may hold locations into a class object). S71's array whose first
   element a placed object is joins the call's storage for placement new-expressions of other types (S69's regions) (MODEL.md 9.1's
   S73 [D], 9.4's S73 [I]).
+- **[D]** (S74) The storage walks of a reuse reach base class subobjects (their class's non-virtual size, zero for an empty class;
+  a virtual base class subobject once, in the most derived object) and bit-fields (the bytes their bits are in, from the layout's
+  bit within the first byte) as they reach members and elements; a base class subobject is never replaced in place, so a placement
+  new-expression into one creates a complete object in a region of the derived object's storage, which ends the derived object.
+  `dynamic_cast`, polymorphic `typeid` and conversions to virtual base classes check the lifetime a reuse ended before reading a
+  record of the dynamic type. At the start of a non-allocating call's region the array-to-pointer conversion makes the view's
+  choice for its array type (the empty set by the objects pointer-interconvertible with the argument's, else the maximal array of
+  the array type, S73's reading of the start). A zero-size base class subobject occupies no byte, and a base class subobject not its
+  tail padding: both [I]s keep S69's undecided subobject a stop (MODEL.md 9.1's S74 [D], 9.4's S74 [I]).
 - Angelic rules (implicit object creation, integer-to-pointer) use
   candidate-set narrowing.
 - Evaluation contexts form a stack ([expr.const.reflect]/5). Effects on the
@@ -1460,7 +1469,9 @@ Where the work actually stands, and what was deliberately done out of order:
   new-expression's first element (S71), and indeterminate and erroneous values of unsigned char through [basic.indet]/2's defined
   uses, at run time and in the constant mode, with the memberwise copies of class objects holding them (S72), and the
   array-to-pointer conversion at the start of such storage, undefined behavior where no set of implicitly created objects can make
-  an operation there defined, and objects of another type in the storage of a placed class object's array (S73), and so is
+  an operation there defined, and objects of another type in the storage of a placed class object's array (S73), and storage reuse
+  over base class subobjects and bit-fields, placement new-expressions into base class subobjects and the array-to-pointer
+  conversion at a non-allocating call's region (S74), and so is
   overloading of functions, member functions,
   constructors and assignment operators (S3, S4); templates are not.
 - Step 1 is built for what the subset uses (S6):
