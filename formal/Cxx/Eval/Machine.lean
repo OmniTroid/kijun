@@ -183,6 +183,11 @@ structure Alloc where
   /-- S71: the inverse of `around`: this allocation is the array whose first element is the object of that allocation, its own
   first element's cells unused (a pointer to it is that allocation's start, `aroundPtr`). -/
   aroundOf : Option Nat := none
+  /-- S73: of the array implicit object creation created here (`Alloc.implicit`), how many of its elements the operations so far
+  needed, through the pointers into it at its own level (`.elem a [] i m`): `j` for a pointer arithmetic result to element `j` or
+  past the end ([expr.add]/4), `i + 1` for an indirection through a pointer to element `i` ([expr.unary.op]/1) (`markNeed`); for
+  `kEmpty`'s answer on a later operation through another type (MODEL.md 9.4's S73 [I]). -/
+  need : Nat := 0
 
 /-- S67: the alignment the storage an allocation function without an alignment parameter returns has
 ([basic.stc.dynamic.allocation]/3: at least that of every object without new-extended alignment of the requested size, or no
@@ -731,6 +736,26 @@ def interconvertible (L : Layouts) (root : Ty) (path : List Nat) : List (List Na
       | _ => [p]
   down 1000 (up path.length path)
 
+/-- S73: the paths, in an object of type `root`, of the objects at its start a pointer to its start can point to (MODEL.md 9.1's
+S73 [D]): the object itself, the objects pointer-interconvertible with one of these ([basic.compound]/7), and the first element of
+an array among them, which is not pointer-interconvertible with the array but has its address ([basic.compound]/3; [intro.object]/14's
+"suitable created object" may be such a subobject, MODEL.md 9.4's S71 [I]), transitively, in that order. For the
+objects implicit object creation created at the start of an allocation function call's storage (S68's `resolveAt0`, `fromVoid`,
+`startForArith`, S71's `implicitRevise`): before S73 only the object, the first element of an array object and the objects
+pointer-interconvertible with that, which this list begins with (`Formal/ImplicitRest.lean`'s `startObjs_find_old`). A path may
+occur twice; only the first occurrence is ever found (`find?`). -/
+def startObjs (L : Layouts) (root : Ty) : List (List Nat) :=
+  let rec go : Nat → List Nat → List (List Nat)
+    | 0, _ => []
+    | f + 1, p =>
+      -- `p` is the object or an array's first element, which no object it is a subobject of is pointer-interconvertible with,
+      -- so its interconvertible objects are those within it, `p` first
+      let here := interconvertible L root p
+      here ++ here.flatMap fun q => match L.typeAt root q with
+        | .array .. => go f (q ++ [0])
+        | _ => []
+  go 8 []
+
 /-- S70: the types [basic.lval]/11 lets a glvalue of access an object of any type through: `char` and `unsigned char` (its
 third bullet; `std::byte` is outside the subset). Not `signed char` ([basic.fundamental]/1 makes it a signed integer type, which
 the bullet does not name; before S70 `isCharTy` included it). -/
@@ -907,6 +932,52 @@ def unrelatedAt (L : Layouts) (here ty : Ty) : Bool :=
   !accessChar (unqual ty) && unqual here != .basic .uchar && !empty here && !empty ty &&
     !(subTypes L 1000 here).contains ((subTypes L 1000 ty).headD ty) &&
     !(subTypes L 1000 ty).contains ((subTypes L 1000 here).headD here)
+
+/-- S73: a type without its cv-qualification, an integer type as its signed counterpart (`subTypes`' normalization): two
+types an object is type-accessible through by its value compare equal ([basic.lval]/11). -/
+def normAccess (ty : Ty) : Ty :=
+  match ty with
+  | .basic .uint => .basic .int | .basic .ushort => .basic .short | .basic .ulong => .basic .long
+  | .basic .ullong => .basic .llong | .basic .uchar => .basic .schar | t => unqual t
+
+/-- S73: the types, cv-unqualified, of the objects at the start of an object of type `ty`, which share its address
+([basic.compound]/3): itself, an array's first element, and a class's subobjects at offset 0 (base class subobjects and
+members, of a union every member; not a bit-field, which has no address, [class.bit]/3), transitively. -/
+def startChain (L : Layouts) : Nat → Ty → List Ty
+  | 0, _ => []
+  | f + 1, ty =>
+    unqual ty :: match unqual ty with
+      | .array _ e n => if n == 0 then [] else startChain L f e
+      | .classT id => match L.cls? id with
+        | some c => (c.members.zipIdx.filter fun (_, k) => c.offsets.getD k 1 == 0 && (c.widths.getD k none).isNone).flatMap
+            fun (m, _) => startChain L f m
+        | none => []
+      | _ => []
+
+/-- S73: whether no set of objects implicit object creation could have created at the start of an allocation function call's
+storage makes an operation through type `T` there defined, given what the earlier operations required (MODEL.md 9.4's S73 [I]):
+an object of type `H` at the start, used by pointer arithmetic or indirection as an element of an array of at least `need`
+elements of `H` (none beyond one object for `need` ≤ 1), while the operation needs an object of a type `nT`-equal to `T` there.
+Two objects within their lifetimes at one address are nested one within the other ([intro.object]/10: the subobjects of zero
+size, potentially non-unique objects and the arrays of unsigned char providing storage, [intro.object]/3, excluded by giving no
+answer), so the objects at the start are a chain each nested within the next: either an object of `T` is at the start of the
+object of `H` (`startChain`), or one of `H`, or an array of `H` of at least `need` elements whose first element it is, is at the
+start of the object of `T` (`nH`-equal to `H`: an object created for an access through `H` may be of its signed or unsigned
+counterpart). `false` (no answer) where a type of either chain is a character type or an array of one, an empty class, or a
+dynamic class. -/
+def kEmpty (L : Layouts) (nT nH : Ty → Ty) (H : Ty) (need : Nat) (T : Ty) : Bool :=
+  let ch := startChain L 1000 H
+  let ct := startChain L 1000 T
+  let risky (x : Ty) : Bool := match x with
+    | .classT id => ((L.cls? id).map fun c => c.empty || c.dynamic || !c.vbases.isEmpty).getD true
+    | .array _ e _ => accessChar (unqual e)
+    | x => accessChar x
+  let c1 := ch.any (nT · == nT T)
+  let c2 := if need ≤ 1 then ct.any (nH · == nH H)
+    else ct.any fun x => match x with
+      | .array _ e k => nH e == nH H && k ≥ need
+      | _ => false
+  !(ch ++ ct).any risky && !c1 && !c2
 
 /-- S68: implicit object creation's choice in the storage `a` of an allocation function call that holds no object
 (`Alloc.noObj`), at the first operation whose definedness depends on the objects created there, an access, a member access or
@@ -1134,6 +1205,12 @@ def markArith (a : Nat) : M Unit := do
   if al.implicit && !al.arith then
     modify fun st => { st with allocs := st.allocs.set! a { al with arith := true } }
 
+/-- S73: an operation needed `k` elements of the array implicit object creation created in allocation `a` (`Alloc.need`). -/
+def markNeed (a k : Nat) : M Unit := do
+  let al ← getAlloc a
+  if al.implicit && al.call.isSome && k > al.need then
+    modify fun st => { st with allocs := st.allocs.set! a { al with need := k } }
+
 /-- S71: implicit object creation's choice in the storage `a` of an allocation function call revised for an operation through
 type `ty` (`arith`: pointer arithmetic on a pointer to `ty`) at its start that the array chosen first gives no defined behavior
 (MODEL.md 9.1's S71 [D], 9.4's S71 [I]): `K` restricted by the operations so far still holds a member with an object of `ty` at the
@@ -1166,7 +1243,10 @@ def implicitRevise (a : Nat) (ty : Ty) (arith : Bool) : M Bool := do
   let es := unbegunIn ps 0 m
   -- the object there of type `E`, or one type-accessible through `E` by its value ([basic.lval]/11: the corresponding signed or
   -- unsigned type, `typeAccess`), whose value has the first element's representation ([basic.fundamental]/3, `accessValue`)
-  let qs := interconvertible L nty [0]
+  -- S73: among the objects at the start (`startObjs`), so also the first element of an array there (an array of arrays of `E`
+  -- for an array-to-pointer conversion, a class's array member); before S73 among those pointer-interconvertible with the new
+  -- first element
+  let qs := startObjs L nty
   match qs.find? (fun q => unqual (L.typeAt nty q) == unqual E) <|>
       qs.find? (fun q => scalar (L.typeAt nty q) && typeAccess E (L.typeAt nty q) == .value) with
   | none => return false
@@ -1180,6 +1260,26 @@ def implicitRevise (a : Nat) (ty : Ty) (arith : Bool) : M Bool := do
     let al' : Alloc := { al with ty := nty, cells := cells, indet := indet, ended := ended, unbegun := es, arith := arith }
     modify fun st => { st with allocs := st.allocs.set! a al' }
     return true
+
+/-- S73: why implicit object creation's choice at the start of the storage `al` of an allocation function call, an array of `E`,
+is not revised for an operation through another type where some set of implicitly created objects could give it defined behavior
+(MODEL.md 9.1's S73 [D]): arithmetic or a pointer to an element used the array (`Alloc.arith`), so pointers into it would have to
+designate the new objects' subobjects; or `E` is a class or array type, whose subobjects' locations an evaluation in progress may
+hold (a member function call's object expression, evaluated before its arguments). The rest of a stop's message, or none. -/
+def reviseCase (al : Alloc) (E : Ty) : Option String :=
+  if !al.implicit then none
+  else if al.arith then some "after pointer arithmetic or a pointer to an element used them, which would need the choice revised where pointers into the old objects exist (a revision after arithmetic), is not in the reference yet"
+  else match unqual E with
+    | .classT _ | .array .. => some "of a class or array type, which would need the choice revised where locations within the old objects may be held by an evaluation in progress (a revision of a class or array chosen first), is not in the reference yet"
+    | _ => none
+
+/-- S73: what the earlier operations at the start of the storage `al` of an allocation function call required, for `kEmpty`: the
+object at the start they used, of type `H` (an array implicit object creation created: its element type, `here`; otherwise the
+object a placement new-expression created, its type), the number of elements of an array of `H` they needed (`Alloc.need`; one
+object otherwise), and how `H` compares (an object implicit object creation created for an access through `H` may be of its
+signed or unsigned counterpart, `normAccess`; once arithmetic used it, or a new-expression created it, of `H` itself). -/
+def startUse (al : Alloc) (here : Ty) : Ty × Nat × (Ty → Ty) :=
+  if al.implicit then (here, al.need, if al.arith then unqual else normAccess) else (al.ty, 1, unqual)
 
 /-- S68: the object an operation through a glvalue of type `ty` designates where its location `l` is the start of the storage
 of an allocation function call (path `[]`), which a pointer to the start formed before an object was there, or of another
@@ -1200,11 +1300,12 @@ def resolveAt0 (l : Loc) (ty : Ty) : M Loc := do
   if al.noObj then
     implicitChoose a ty false
     return { alloc := a, path := [0] }
-  -- the object at the start, an array's first element, and the objects pointer-interconvertible with that
+  -- the object at the start, an array's first element, and the objects pointer-interconvertible with that; S73: the objects at
+  -- the start a pointer to it can point to (`startObjs`, which begins with these)
   let first : List Nat := match L.typeAt al.ty [] with
     | .array .. => [0]
     | _ => []
-  let starts : List (List Nat) := [] :: (if first == [] then [] else [first]) ++ interconvertible L al.ty first
+  let starts : List (List Nat) := startObjs L al.ty
   -- S70: else a scalar object there that is type-accessible through the glvalue by its value ([basic.lval]/11: the signed or
   -- unsigned type corresponding to it, char or unsigned char on a narrow character type; `typeAccess`)
   match starts.find? (fun q => unqual (L.typeAt al.ty q) == T) <|>
@@ -1216,8 +1317,15 @@ def resolveAt0 (l : Loc) (ty : Ty) : M Loc := do
       ub "[basic.lval]/11, [basic.life]/8" "an access, member access or member function call through a glvalue of a type that no object at the start of the storage an allocation function returned is type-accessible through: whatever objects implicit object creation created there, none of such a type is within its lifetime at that address ([intro.object]/9, /13)"
     -- S71: the choice revised to an object of the type at the start where every earlier operation keeps its meaning
     if ← implicitRevise a ty false then return { alloc := a, path := [0] }
+    -- S73: undefined where no set of implicitly created objects with an object type-accessible through the glvalue at the start
+    -- keeps the earlier operations defined (`kEmpty`; MODEL.md 9.4's S73 [I])
+    let (H, need, nH) := startUse al here
+    if kEmpty L normAccess nH H need T then
+      ub "[intro.object]/10, /13, [basic.lval]/11, [expr.add]/4" "an access through a glvalue of a type no object at the start of the storage an allocation function returned can be type-accessible through, given the earlier operations: the object they used there is neither nested within such an object nor contains it, or is not an element of an array of as many elements as they used"
     if accessChar T then
       stop (.notYet "an access through a glvalue of char or unsigned char to the object at the start of the storage an allocation function returned, of another type, which reads or writes its object representation ([basic.lval]/11, [basic.types.general]/4; build order step 4), is not in the reference yet")
+    if let some w := reviseCase al here then
+      stop (.notYet s!"an access through a glvalue of another type than the objects implicit object creation created at the start of the storage an allocation function returned, {w}")
     stop (.notYet "an access through a glvalue of another type than the object at the start of the storage an allocation function returned, which implicit object creation or a placement new-expression created there, where an object of that type may be within its lifetime there ([intro.object]/13, [basic.lval]/11), is not in the reference yet")
 
 /-- S70: the placement argument of a placement new-expression that points to the start of a non-allocating call's region before
@@ -2097,6 +2205,8 @@ def derefPtr (p : Ptr) : M Loc := do
   | .elem a path i n =>
     if i < n then do
       let _ ← liveAlloc a
+      -- S73: the elements of an implicitly created array the indirection needed (`Alloc.need`)
+      if path == [] then markNeed a (i + 1)
       pure { alloc := a, path := path ++ [i] }
     else ub "[expr.unary.op]/1" "indirection through a past-the-end pointer"
   | .whole a path past =>
@@ -2207,7 +2317,8 @@ def fromVoid (t : Target) (to : Ty) (p : Ptr) : M Ptr := do
         let first : List Nat := match L.typeAt a.ty [] with
           | .array .. => [0]
           | _ => []
-        let starts : List (List Nat) := [] :: (if first == [] then [] else [first]) ++ interconvertible L a.ty first
+        -- S73: the objects at the start a pointer to it can point to (`startObjs`, which begins with the former list)
+        let starts : List (List Nat) := startObjs L a.ty
         match starts.find? (fun q => unqual (L.typeAt a.ty q) == unqual to) with
           | some q =>
             -- S71: a pointer into an implicitly created array other than its start (`markArith`)
@@ -2237,7 +2348,10 @@ object creation, be within an array: the complete object a placement new-express
 allocation function call returned (`Alloc.call`), which may have become an element of an array object implicitly created there
 ([intro.object]/2, /13, /16), so that the arithmetic's definedness depends on that choice (MODEL.md 9.4's S67 [I]). -/
 def inCallStorage (a : Nat) (path : List Nat) : M Bool := do
-  pure (path == [] && (← getAlloc a).call.isSome)
+  -- S73: not after a reuse (`Alloc.reuses`): the object a placement new-expression created anew there is a complete object, no
+  -- element of an array implicit object creation created, whose lifetime the first object's creation ended ([basic.life]/2)
+  let al ← getAlloc a
+  pure (path == [] && al.call.isSome && al.reuses.isNone)
 
 /-- S68: a pointer `p` to the start of storage an allocation function call returned, as a pointer of type "pointer to `ty`"
 for a conversion whose definedness depends on the object it points to (a derived-to-base conversion, [conv.ptr]/3; a
@@ -2359,6 +2473,20 @@ def aroundNorm (p : Ptr) : M Ptr := do
       | .elem _ path i n => pure (.elem b (0 :: path) i n)
       | .null => pure p
 
+/-- S73: pointer arithmetic on a pointer of type "pointer to `T`" to the start of the storage `al` of an allocation function call,
+where no object of a type similar to `T` is at the start (`startForArith`): undefined where no set of implicitly created objects
+gives one there with the earlier operations defined ([expr.add]/4, /6, [intro.object]/10, /13; `kEmpty`, MODEL.md 9.4's S73 [I]),
+the object there being of type `here` (an implicitly created array's element type, or the object a placement new-expression
+created); otherwise a stop. -/
+def arithNone (al : Alloc) (here T : Ty) : M Ptr := do
+  let L := (← get).layouts
+  let (H, need, nH) := startUse al here
+  if kEmpty L unqual nH H need T then
+    ub "[expr.add]/4, /6, [intro.object]/10" "pointer arithmetic on a pointer to the start of the storage an allocation function returned, of a type no object there can be similar to, given the earlier operations: the object they used there is neither nested within such an object nor contains it, or is not an element of an array of as many elements as they used"
+  if let some w := reviseCase al here then
+    stop (.notYet s!"pointer arithmetic on a pointer to the start of storage an allocation function returned, of another type than the objects implicit object creation created there, {w}")
+  stop (.notYet "pointer arithmetic on a pointer to the start of storage an allocation function returned, of another type than the objects implicit object creation created there, is not in the reference yet")
+
 /-- S68: the pointer `p` of type "pointer to `ety`" for arithmetic adding `k` ≠ 0 where it points to the start of storage an
 allocation function call returned: holding no object, implicit object creation's choice for `ety` (`implicitChoose`) and the
 first element of the array chosen; holding an array implicit object creation created, its first element if of type `ety`, or
@@ -2387,24 +2515,36 @@ def startForArith (p : Ptr) (ety : Ty) (k : Int) : M Ptr := do
       if unqual e == T then
         markArith a
         return .elem a [] 0 m
-      match (interconvertible L al.ty [0]).find? (fun q => unqual (L.typeAt al.ty q) == T) with
+      -- S73: among the objects at the start (`startObjs`; before S73 those pointer-interconvertible with the first element)
+      match ((startObjs L al.ty).filter (· != [])).find? (fun q => unqual (L.typeAt al.ty q) == T) with
       | some q =>
         markArith a
         return ptrTo L al.ty a q
       | none =>
         -- S71: the choice revised to the maximal array of the pointer's type (`implicitRevise`)
         if ← implicitRevise a ety true then return .elem a [] 0 (arrayLen (← getAlloc a).ty)
-        stop (.notYet "pointer arithmetic on a pointer to the start of storage an allocation function returned, of another type than the objects implicit object creation created there, is not in the reference yet")
+        arithNone al (unqual e) T
     | .classT _ =>
       -- S71: an object of class type a placement new-expression created first there, the array it may be the first element of
       if unqual al.ty == T then
         if let some (b, m) ← classAround a then return .elem b [] 0 m
-      return p
+        return p
+      -- S73: an object of the pointer's type at the start of that object (its first member, `startObjs`), the object the pointer
+      -- points to under every choice: no array of that type there can contain it, the object a placement new-expression created
+      -- containing it ([intro.object]/10)
+      match ((startObjs L al.ty).filter (· != [])).find? (fun q => unqual (L.typeAt al.ty q) == T) with
+      | some q => return ptrTo L al.ty a q
+      | none => arithNone al (unqual al.ty) T
     | U =>
-      if unqual U == T && !al.const && !al.constNew && al.states.isEmpty && al.ended.isEmpty && al.vacant.isEmpty then
+      -- S73: not after a reuse (`Alloc.reuses`): the object a placement new-expression created anew there is no element of an
+      -- array implicit object creation created, whose lifetime the first object's creation ended ([basic.life]/2, [intro.object]/2;
+      -- since S68 made one)
+      if unqual U == T && !al.const && !al.constNew && al.states.isEmpty && al.ended.isEmpty && al.vacant.isEmpty &&
+          al.reuses.isNone then
         implicitAround a
         return .elem a [] 0 (arrayLen (← getAlloc a).ty)
-      else return p
+      else if unqual U == T then return p
+      else arithNone al (unqual U) T
   | _ => pure p
 
 /-- S70: [expr.add]/6: "For addition or subtraction, if the expressions P or Q have type "pointer to cv T", where T and the
@@ -2444,7 +2584,10 @@ def ptrAdd (p : Ptr) (k : Int) (ety : Ty) : M Ptr := do
   | .null => if k == 0 then pure .null else ub "[expr.add]/4" "arithmetic on a null pointer"
   | .elem a path i n =>
     let j := Int.ofNat i + k
-    if 0 ≤ j && j ≤ Int.ofNat n then aroundPtr (.elem a path j.toNat n)
+    if 0 ≤ j && j ≤ Int.ofNat n then do
+      -- S73: the elements of an implicitly created array the arithmetic needed (`Alloc.need`)
+      if path == [] then markNeed a j.toNat
+      aroundPtr (.elem a path j.toNat n)
     else ub "[expr.add]/4" "pointer arithmetic outside the array"
   | .whole a path past =>
     let j := (if past then 1 else 0) + k
@@ -2470,6 +2613,89 @@ def normStart (p : Ptr) : M Ptr := do
     | true, .array _ _ m => pure (.elem a [] 0 m)
     | _, _ => pure p
   | _ => pure p
+
+/-- S73: `decayStart`'s case (a): implicit object creation's choice for the array type `T` of `sz` bytes in the storage `a` of an
+allocation function call for `size` bytes holding no object, the maximal array of `T` (`implicitChoose`); the result the pointer to
+the first element of its first element, a pointer other than the start (`markArith`). Undefined where no object of `T` fits. -/
+def decayChoose (a : Nat) (T : Ty) (sz size : Nat) : M Ptr :=
+  if sz > size then
+    ub "[conv.array]/1, [intro.object]/13" s!"an array-to-pointer conversion of a glvalue of an array type of {sz} bytes designating the start of the storage an allocation function returned for {size} bytes: implicit object creation creates no object of that type there, so the result of the glvalue is no object of a type similar to its type"
+  else do
+    implicitChoose a T false
+    markArith a
+    pure (.elem a [0] 0 (arrayLen T))
+
+/-- S73: [conv.array]/1, "If the result of E (possibly converted) is an object whose type is similar to the type of E, the result
+is a pointer to the first element of the array; otherwise, the behavior is undefined", for a glvalue of the array type `ty`
+designating the start of the storage of an allocation function call (MODEL.md 9.1's S73 [D], 9.4's S73 [I]; S68 to S72 stopped):
+(a) holding no object (`Alloc.noObj`), implicit object creation's choice for `ty` (`implicitChoose`): the maximal array of `ty`,
+an array of arrays, the pointer to the first element of its first element; undefined where no object of `ty` fits; (b) holding
+objects, implicit object creation's or a placement new-expression's, the object of a type similar to `ty` at the start
+(`startObjs`); none there, the choice revised (`implicitRevise`) or, for the scalar a placement new-expression created first whose
+maximal array is of `ty`, that array (`implicitAround`); otherwise undefined where no set of implicitly created objects gives one
+with the earlier operations defined (`kEmpty`), else a stop; (c) reused by a placement new-expression of another type
+(`Alloc.reusedBy`), the same for the object there now (`curAlloc`), whose lifetime the earlier objects' ended. -/
+def decayStart (a0 : Nat) (ty : Ty) : M Ptr := do
+  let a ← curAlloc a0
+  let al ← getAlloc a
+  let L := (← get).layouts
+  let t := (← get).target
+  let T := unqual ty
+  let n := arrayLen T
+  if al.viewOf.isSome then
+    stop (.notYet "an array-to-pointer conversion of a glvalue designating the start of the region of a call of a non-allocating form operator new(std::size_t, void*) or operator new[](std::size_t, void*) is not in the reference yet")
+  let size := ((← getAlloc a0).call.map (·.1)).getD 0
+  let sz := (L.sizeAlign t T).1
+  if al.noObj then return ← decayChoose a T sz size
+  match (startObjs L al.ty).find? (fun q => Overload.similar (unqual (L.typeAt al.ty q)) T) with
+  | some q =>
+    markArith a
+    return .elem a q 0 (arrayLen (L.typeAt al.ty q))
+  | none =>
+    if al.implicit then
+      -- S71's revision, to the maximal array of `ty`, the object used at the start the first element of its first element
+      if ← implicitRevise a T false then
+        markArith a
+        return .elem a [0] 0 n
+    let et := match T with
+      | .array _ e _ => e
+      | e => e
+    -- S68's `implicitAround` for the scalar a placement new-expression created first, where the maximal array of its type is `ty`
+    if !al.implicit && al.reuses.isNone && unqual al.ty == unqual et && !al.const && !al.constNew && al.states.isEmpty &&
+        al.ended.isEmpty && al.vacant.isEmpty && (match unqual al.ty with | .classT _ | .array .. => false | _ => true) &&
+        (L.sizeAlign t et).1 > 0 && size / (L.sizeAlign t et).1 == n then
+      implicitAround a
+      return .elem a [] 0 n
+    -- S71's `classAround` for the object of class type a placement new-expression created first, where the maximal array of its
+    -- class is `ty`: the pointer to its first element, that object (`aroundPtr`)
+    if !al.implicit && (match unqual al.ty with | .classT _ => true | _ => false) && unqual al.ty == unqual et then
+      if let some (_, m) ← classAround a then
+        if m == n then return .whole a [] false
+    let first : List Nat := match L.typeAt al.ty [] with
+      | .array .. => [0]
+      | _ => []
+    let (H, need, nH) := startUse al (L.typeAt al.ty first)
+    if kEmpty L unqual nH H need T then
+      ub "[conv.array]/1, [intro.object]/10, /13, [expr.add]/4" "an array-to-pointer conversion of a glvalue at the start of the storage an allocation function returned, where no object of a type similar to its type can be, given the earlier operations: the object they used there is neither nested within such an object nor contains it, or is not an element of an array of as many elements as they used"
+    if let some w := reviseCase al (L.typeAt al.ty first) then
+      stop (.notYet s!"an array-to-pointer conversion of a glvalue designating the start of storage an allocation function returned, of another array type than the objects implicit object creation created there, {w}")
+    stop (.notYet "an array-to-pointer conversion of a glvalue designating the start of storage an allocation function returned, of another array type than the objects created there, of which implicit object creation may have created one containing them ([intro.object]/2, /13), is not in the reference yet")
+
+/-- S73: the array-to-pointer conversion ([conv.array]/1) of a glvalue of the array type `ty` designating `loc`: at the start of
+the storage of an allocation function call within its duration, `decayStart`; otherwise the pointer to the first element of the
+array object there, undefined where the object there is not of a type similar to `ty` (before S73 not checked: a glvalue of type
+`int[2]` designating an `int`, from `static_cast<A*>(static_cast<void*>(&x))`, gave a pointer into an array of one element, a bug
+since the first commit). Storage whose duration ended keeps the former treatment (no check; an indirection through such a
+pointer is undefined, [basic.compound]/6). -/
+def decayAt (loc : Loc) (ty : Ty) : M Ptr := do
+  let a ← getAlloc loc.alloc
+  if loc.path == [] && a.call.isSome && a.live then
+    decayStart loc.alloc ty
+  else
+    let here := (← get).layouts.typeAt a.ty loc.path
+    if a.live && !Overload.similar (unqual here) (unqual ty) then
+      ub "[conv.array]/1" "an array-to-pointer conversion of a glvalue whose result is not an object of a type similar to its type"
+    pure (.elem loc.alloc loc.path 0 (arrayLen here))
 
 /-- Pointer subtraction, [expr.add]/5. -/
 def ptrDiff (p q : Ptr) : M Int := do
@@ -3536,7 +3762,25 @@ def rootFamily (r : Nat) : M (List Nat) := do
   -- S70: not the allocation of a non-allocating call's region before implicit object creation chose objects there, nor after
   -- it chose none (`Alloc.viewOf`), which holds no object
   let rs ← al.regions.filterM fun b => do let bl ← getAlloc b; pure (bl.live && bl.viewOf.isNone)
-  pure (r :: rs)
+  -- S73: the array an allocation function call's object of class type is the first element of (`Alloc.around`), whose storage
+  -- is the call's, its first element that object (`familyObjs` leaves the array's own first element out)
+  match al.around with
+  | some b => pure (r :: rs ++ [b])
+  | none => pure (r :: rs)
+
+/-- S73: the storage root and offset of the storage of allocation `a` for a placement new-expression in it (`placeRegion`,
+`endOthers`): the array an allocation function call's object of class type is the first element of (`Alloc.aroundOf`) is at the
+start of that call's storage, its root; any other allocation's is `regionBase`'s. -/
+def placeBase (a : Nat) : M (Nat × Nat) := do
+  match (← getAlloc a).aroundOf with
+  | some r => pure (r, 0)
+  | none => regionBase a
+
+/-- S73: the paths `xs` an object walk (`overlapObjs`, `exactObjs`) found in allocation `x` of a storage root's family, without
+those within the first element of the array an allocation function call's object of class type is the first element of
+(`Alloc.aroundOf`), which is that object, the call's allocation's, its own cells unused. -/
+def familyPaths (x : Alloc) (path : α → List Nat) (xs : List α) : List α :=
+  if x.aroundOf.isSome then xs.filter fun o => (path o).head? != some 0 else xs
 
 /-- S69: the stop naming an object of another type or at an offset in an object's storage the machine does not model. -/
 def regionNope {α : Type} (what : String) : M α :=
@@ -3571,7 +3815,7 @@ def endOverlapping (r s e : Nat) (keep : Option Loc) (nest : Option (Nat × Nat)
     let al ← getAlloc x
     let base := (al.region.map (·.2)).getD 0
     match overlapObjs t L al s e 1000 [] al.ty base with
-    | .ok (os, _) => pure (x, os)
+    | .ok (os, _) => pure (x, familyPaths al (·.path) os)
     | .error what => regionNope what
   -- the arrays of unsigned char providing storage, by allocation and path
   let providers : List (Nat × List Nat) := match nest with
@@ -3645,14 +3889,13 @@ def placeRegion (p : Ptr) (ty : Ty) (arr : Bool) : M Loc := do
   let L := (← get).layouts
   let a := (allocOf p).getD 0
   let al ← getAlloc a
-  let (r, base) ← regionBase a
+  -- S73: the array an allocation function call's object of class type is the first element of is in that call's storage
+  -- (`placeBase`; before S73 a stop, the root's family now holding it, `rootFamily`)
+  let (r, base) ← placeBase a
   let ral ← getAlloc r
   if !ral.live then placeNope "points to storage whose duration has ended"
   if ral.reuses.isSome || ral.reusedBy.isSome then
     regionNope "the storage is that of an allocation function call a placement new-expression reused at its start (S68)"
-  -- S71: the storage of an allocation function call's object that is the first element of an array (`Alloc.around`)
-  if ral.around.isSome || ral.aroundOf.isSome then
-    regionNope "the storage is that of an allocation function call whose object of class type is the first element of an array implicit object creation created (S71)"
   let s := base + ptrOffset t L al.ty p
   let (sz, algn) := L.sizeAlign t ty
   let e := s + sz
@@ -3673,7 +3916,8 @@ def placeRegion (p : Ptr) (ty : Ty) (arr : Bool) : M Loc := do
     let xb := (xl.region.map (·.2)).getD 0
     match exactObjs t L s e same 1000 [] xl.ty xb with
     | .error what => regionNope what
-    | .ok qs =>
+    | .ok qs0 =>
+      let qs := familyPaths xl id qs0
       -- a subobject whose containing object is within its lifetime ([intro.object]/2's first condition)
       pure ((qs.filter fun q => q == [] || (
           let pre := q.dropLast
@@ -3711,7 +3955,8 @@ def placeRegion (p : Ptr) (ty : Ty) (arr : Bool) : M Loc := do
 storage root whose storage overlaps the new object's end their lifetimes as `endOverlapping` says; nothing where the root has no
 region allocation, as before S69. -/
 def endOthers (l : Loc) (ty : Ty) : M Unit := do
-  let (r, base) ← regionBase l.alloc
+  -- S73: in the array an allocation function call's object of class type is the first element of, that call's storage (`placeBase`)
+  let (r, base) ← placeBase l.alloc
   if (← getAlloc r).regions.isEmpty then return
   let t := (← get).target
   let L := (← get).layouts
@@ -4487,14 +4732,8 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
       | .call .. | .mcall .. => invoke fuel c e none
       | .caughtValue ty => evalCaught fuel c ty true
       | e => evalR fuel c e
-    | .decay _ l => do
-      let loc ← evalL fuel c l
-      let a ← getAlloc loc.alloc
-      -- S68: a glvalue of array type designating the start of storage an allocation function call returned whose objects
-      -- implicit object creation creates or created (its array type, which the conversion does not carry, chooses them)
-      if loc.path == [] && a.call.isSome && (a.noObj || a.implicit || a.reusedBy.isSome) then
-        stop (.notYet "an array-to-pointer conversion of a glvalue designating the start of storage an allocation function returned whose objects implicit object creation creates is not in the reference yet")
-      pure (.ptr (.elem loc.alloc loc.path 0 (arrayLen ((← get).layouts.typeAt a.ty loc.path))))
+    -- S73: [conv.array]/1 against the operand's array type (`decayAt`)
+    | .decay ty l => do pure (.ptr (← decayAt (← evalL fuel c l) ty))
     | .build .. | .ctor .. | .inherit .. => noResult
     -- S62: a placement new-expression whose allocation function is operator new(std::size_t, void*) ([expr.new]/19)
     | .placementNew ty cq pl zero inits _ _ => do

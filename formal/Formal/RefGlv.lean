@@ -30,10 +30,17 @@ theorem canonStart_notStart (p : Ptr) (h : notStart p) : canonStart p = pure p :
       | true => rfl
     | cons => rfl
 
+/-- S73: what an indirection through `p` records of the elements of an implicitly created array it needs (`markNeed`,
+`Alloc.need`): for a pointer to an element at the allocation's own level. -/
+def derefNeed : Ptr → M Unit
+  | .elem a [] i _ => markNeed a (i + 1)
+  | _ => pure ()
+
 /-- S68: restated for pointers other than the start of an allocation's storage, where `derefPtr` also designates the start of
-storage an allocation function call returned holding no object, for implicit object creation's choice (`resolveAt`). -/
+storage an allocation function call returned holding no object, for implicit object creation's choice (`resolveAt`). S73: with
+the elements of an implicitly created array the indirection needs recorded (`derefNeed`). -/
 theorem derefPtr_refLoc (p : Ptr) (hp : notStart p) :
-    derefPtr p = (do let l ← refLoc p; let _ ← liveAlloc l.alloc; pure l) := by
+    derefPtr p = (do let l ← refLoc p; let _ ← liveAlloc l.alloc; derefNeed p; pure l) := by
   have hc := canonStart_notStart p hp
   unfold derefPtr refLoc
   rw [hc, pure_bind, pure_bind]
@@ -41,28 +48,50 @@ theorem derefPtr_refLoc (p : Ptr) (hp : notStart p) :
   | null => simp [bind, ub, stop]; rfl
   | elem a path i n =>
     by_cases h : i < n
-    · simp [h]
+    · cases path <;> simp [h, derefNeed]
     · simp [h, bind, ub, stop]; rfl
   | whole a path past =>
     cases past
     · cases path with
       | nil => exact absurd rfl (hp a)
-      | cons k q => simp
+      | cons k q => simp [derefNeed]
     · simp [bind, ub, stop]; rfl
 
 /-- Where the allocation of the object a pointer designates is live, the indirection gives what the reference's glvalue
 gives, in the same state. S67: and holds an object (`Alloc.noObj` false: every allocation but the storage of an allocation
 function call before its first object, `liveAlloc`'s stop). S68: for pointers other than the start of an allocation. -/
 theorem derefPtr_live (p : Ptr) (hp : notStart p) (s : State) (l : Loc) (s' : State) (h : (refLoc p).run s = .ok l s')
-    (hl : ∃ a, s'.allocs[l.alloc]? = some a ∧ a.live = true ∧ a.noObj = false ∧ a.reusedBy = none) :
+    (hl : ∃ a, s'.allocs[l.alloc]? = some a ∧ a.live = true ∧ a.noObj = false ∧ a.reusedBy = none ∧ a.implicit = false) :
     (derefPtr p).run s = .ok l s' := by
-  obtain ⟨a, ha, hlive, hno, hr⟩ := hl
+  obtain ⟨a, ha, hlive, hno, hr, hi⟩ := hl
   rw [derefPtr_refLoc p hp]
   simp only [EStateM.run] at h ⊢
   simp only [bind, EStateM.bind]
   rw [h]
-  simp [liveAlloc, getAlloc, bind, EStateM.bind, get, getThe, MonadStateOf.get, EStateM.get, ha, hlive, hno, pure,
-    EStateM.pure]
+  have hl' : ∀ b i n, p = .elem b [] i n → l.alloc = b := by
+    intro b i n hpe
+    subst hpe
+    have hr : refLoc (.elem b [] i n) = (if i < n then pure { alloc := b, path := [] ++ [i] }
+        else ub "[expr.unary.op]/1" "indirection through a past-the-end pointer") := by
+      unfold refLoc; rw [canonStart_notStart _ hp, pure_bind]
+    rw [hr] at h
+    split at h
+    · simp only [pure, EStateM.pure, EStateM.Result.ok.injEq] at h; rw [← h.1]
+    · simp only [ub, stop, throw, throwThe, MonadExceptOf.throw, EStateM.throw, reduceCtorEq] at h
+  cases p with
+  | elem b path i n =>
+    cases path with
+    | nil =>
+      have hb := hl' b i n rfl
+      subst hb
+      simp [liveAlloc, getAlloc, bind, EStateM.bind, get, getThe, MonadStateOf.get, EStateM.get, ha, hlive, hno, pure,
+        EStateM.pure, derefNeed, markNeed, hi]
+    | cons k q =>
+      simp [liveAlloc, getAlloc, bind, EStateM.bind, get, getThe, MonadStateOf.get, EStateM.get, ha, hlive, hno, pure,
+        EStateM.pure, derefNeed]
+  | _ =>
+    simp [liveAlloc, getAlloc, bind, EStateM.bind, get, getThe, MonadStateOf.get, EStateM.get, ha, hlive, hno, pure,
+      EStateM.pure, derefNeed]
 
 /-- A reference's glvalue changes no state and reads none: its result depends on the pointer value only. S68: for pointers
 other than the start of an allocation (whose `canonStart` reads the allocation's `reusedBy`). -/

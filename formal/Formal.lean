@@ -61,3 +61,4 @@ import Formal.ImplicitChoice
 import Formal.StorageReuse
 import Formal.TypeAccess
 import Formal.IndetValue
+import Formal.ImplicitRest

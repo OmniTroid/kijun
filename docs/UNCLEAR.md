@@ -761,11 +761,21 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
   storage reused in part counts as reused for the objects that occupied the part reused only).
 - **Status**: candidate Core issue. Checked against the CWG issue list (revision 121c, cplusplus.github.io/CWG/issues/, read
   2026-12-30): no issue is about partial reuse of a complete object's storage or about a subobject's lifetime after its complete
-  object's ends; rechecked in S72 (2026-12-30): still revision 121c, no new issue. Related: CWG1530 (drafting, "Member access in out-of-lifetime objects": what "access a non-static data member"
+  object's ends; rechecked in S72 (2026-12-30): still revision 121c, no new issue; rechecked in S73 (2026-12-31): still revision
+  121c (dated 2026-12-10), no new issue (CWG3064, open, "Mishandling of placement-new in lifetime rules", is about pointers used
+  before an object's lifetime starts, not partial reuse). Related: CWG1530 (drafting, "Member access in out-of-lifetime objects": what "access a non-static data member"
   means in /7, /8, on which reading (b)'s argument for `p.a` rests), CWG2721 (CD7, "When exactly is storage reused?": when, in a
   new-expression, not how much), CWG2960 (open, "Introduce discontiguous object lifetime"). Probes:
-  `tests/unclear/basic-life-2-partly-reused.{1,...,7}.cpp`; `tests/run/later-storage-reuse-subobject-not-reused.cpp`,
-  `later-storage-reuse-element-not-reused.cpp`.
+  `tests/unclear/basic-life-2-partly-reused.{1,...,8}.cpp`; `tests/run/later-storage-reuse-subobject-not-reused.cpp`,
+  `later-storage-reuse-element-not-reused.cpp`, `later-implicit-object-placement-class-element-not-reused.cpp`.
+- **S73**: the same question for the array S71 makes the object of class type placed first at the start of an allocation function
+  call's storage the first element of (`Alloc.around`): a float placed in the storage of its second element ends that element's
+  lifetime and the array's, the array's storage being partly reused (probe 8: `X* z = x + 2; z->a = 2; new (x + 1) float(1.5f);
+  return z->a;`, the third element's storage not reused). kijun stops on `z->a` (`partlyStop`), as for S69's arrays; the placed object
+  itself, the array's first element, stays accessible (under the members of `K` without the array it is a complete object the float
+  does not overlap, MODEL.md 9.4's S73 [I]). The compiler versions are unchanged, so probes 1 to 7 were not rerun. **Clang** and
+  **GCC** (21.1.8, 16.2.0, `-std=c++2c -pedantic-errors`, -O0, -O2, `-fsanitize=address,undefined` through `asan-run`): probe 8
+  accepted, exit 2 (the old value), no sanitizer report: reading (a), as before.
 
 ### [intro.object]/2, [basic.compound]/3: is an object created at a pointer past the end of a member the next member's corresponding direct subobject?
 
@@ -936,8 +946,16 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
   accepted, exit 0, no sanitizer report.
 - **GCC** (16.2.0, same flags): the same.
 - Clang and GCC agree with each other and with kijun; no binary can tell (a) from (b).
-- **Status**: candidate Core issue (not on the CWG list read 2026-12-30). Probes: `tests/unclear/intro-object-14-subobject.{1,2}.cpp`;
-  `tests/run/implicit-object-revision-counterpart.cpp`, `implicit-object-other-type-after-choice.cpp`.
+- **S73**: the same reading for a subobject of a subobject: the first element of an array member of an implicitly created class
+  (`struct T { int a[2]; int c; }`: `*q = 4` through `int*` before an access through `T*`, probe 4) and the first element of the
+  first element of an implicitly created array of arrays (`*q = 5` through `int*` before the array-to-pointer conversion of a
+  glvalue of type `int[2]` at the start, probe 3): the objects at the start a pointer to it can point to are the object, those
+  pointer-interconvertible with one of these and an array's first element, transitively (`startObjs` in
+  `formal/Cxx/Eval/Machine.lean`; MODEL.md 9.1's S73 [D]). **Clang** and **GCC** (same versions, flags and builds): probes 3 and 4
+  accepted, exit 0, no sanitizer report; kijun exit 0. They agree; no binary can tell the readings apart.
+- **Status**: candidate Core issue (not on the CWG list read 2026-12-30; rechecked 2026-12-31, revision 121c). Probes:
+  `tests/unclear/intro-object-14-subobject.{1,2,3,4}.cpp`; `tests/run/implicit-object-revision-counterpart.cpp`,
+  `implicit-object-other-type-after-choice.cpp`, `implicit-object-decay-revised.cpp`, `implicit-object-revision-array-member.cpp`.
 
 ### [basic.indet]/2, [basic.fundamental]/7: is `char` an "unsigned ordinary character type" when its underlying type is `unsigned char`?
 
@@ -1007,3 +1025,35 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
 - Clang's constant evaluator agrees with kijun; GCC's does not; both binaries copy the bytes.
 - **Status**: CWG2264 ("Memberwise copying with indeterminate value", drafting; revision 121c, read 2026-12-30). Probes:
   `tests/unclear/class-copy-ctor-14-indeterminate-member.{1,...,4}.cpp`; `tests/run/ub-indeterminate-class-copy-int-member.cpp`.
+
+### [conv.array]/1, [intro.object]/13, /14: which objects does the array-to-pointer conversion of a glvalue designating the start of storage an allocation function returned need, and does it take part in implicit object creation's choice?
+
+- **Wording**: [conv.array]/1 (CWG3067, a C++26 DR): "If the result of E (possibly converted) is an object whose type is similar
+  to the type of E, the result is a pointer to the first element of the array; otherwise, the behavior is undefined." For `using A
+  = int[2]; A* pa = static_cast<A*>(operator new(8)); int* e = *pa; e[1] = 2;`, `pa` points to "a suitable created object"
+  ([intro.object]/14) and `*pa` denotes the object it points to ([expr.unary.op]/1). Readings: (a) the conversion's undefined case
+  is one of the program's behaviors /13 asks the created objects to make defined, so an object of type `int[2]` is at the start (an
+  `int[2]` alone, or the first element of an array of `int[2]`) and `pa` points to it; (b) the conversion uses no object (it only
+  forms a pointer from a glvalue that "represents the address"), so /13 is not constrained by it and the created objects can be an
+  array of ints, `*pa` then designating an object of another type and the conversion undefined, or the choice is left to the later
+  accesses through `e`. CWG3067's discussion is about `reinterpret_cast` and does not mention implicit object creation; nor does
+  /13, whose example uses accesses. A second point: after an access through `int*` chose ints, is a later conversion of an `int[2]`
+  glvalue at the start defined? Under (a) only where the ints used so far can be the first elements of an `int[2]` there (the
+  earlier arithmetic used at most two elements; [intro.object]/10: an `int[2]` and an array of more ints cannot both be at one
+  address unless nested), under (b) the question does not arise.
+- **kijun**: (a) (MODEL.md 9.1's and 9.4's S73 [D] and [I]; `decayStart`, `decayChoose`, `kEmpty` in
+  `formal/Cxx/Eval/Machine.lean`, comments naming [conv.array]/1): holding no object, the choice is the maximal array of `int[2]`
+  and the result points to the first element of its first element (probe 1, exit 0); after the choice, the object of a type similar
+  to `int[2]` at the start, the choice revised where only the start was used, and undefined where every set of implicitly created
+  objects with such an object makes an earlier operation undefined (probe 2: `q[3]` before the conversion of an `int[2]` glvalue,
+  undefined).
+- **Clang** (21.1.8, `-std=c++2c -pedantic-errors`, -O0, -O2, `-fsanitize=address,undefined` through `asan-run`): probes 1 and 2
+  accepted, exit 0, no sanitizer report.
+- **GCC** (16.2.0, same flags and builds): the same.
+- Clang and GCC agree with each other; no binary can tell (a) from (b) (both give the expected value or nothing), and no constant
+  evaluation can show it: implicit object creation by an allocation function call does not happen during constant evaluation
+  ([intro.object]/16), and a `static_cast` from `void*` to a type not similar to the object's is not a core constant expression
+  ([expr.const.core]/2).
+- **Status**: candidate Core issue (the CWG list, revision 121c, read 2026-12-31: CWG3067, C++26, gives the wording; no issue on its
+  interaction with implicit object creation). Probes: `tests/unclear/conv-array-1-implicit.{1,2}.cpp`;
+  `tests/run/implicit-object-decay.cpp`, `ub-implicit-object-decay-after-arithmetic.cpp`.

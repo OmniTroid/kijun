@@ -134,6 +134,9 @@ struct Alloc {
   u32 unbegun = 0xffffffffu;
   bool arith = false, placedFirst = false;
   u32 around = 0xffffffffu, aroundOf = 0xffffffffu;
+  // S73 (Alloc.need in Machine.lean): of the array implicit object creation created, how many of its elements the operations so far
+  // needed through the pointers at its own level (markNeed).
+  u64 need = 0;
   u64 storageAlign() const { return aligned && align > 16 ? align : 16; }
 };
 // A subobject's construction state, by its canonical path (in Machine::statePaths), and the next
@@ -1478,6 +1481,28 @@ struct Machine {
     for (u32 i = 0; i < rs.n; i++)
       if (allocs[rs[i]].live && !allocs[rs[i]].view) fam.push(rs[i]);
     free(rs.p);
+    // S73: the array an allocation function call's object of class type is the first element of (Alloc::around), whose storage is
+    // the call's (familyPaths leaves its own first element out)
+    if (allocs[r].around != NONE) fam.push(allocs[r].around);
+  }
+  // placeBase in Machine.lean (S73): the storage root and offset for a placement new-expression in allocation `a`: the array an
+  // allocation function call's object of class type is the first element of is at the start of that call's storage.
+  void placeBase(u32 a, u32& r, u64& off) const {
+    if (allocs[a].aroundOf != NONE) {
+      r = allocs[a].aroundOf;
+      off = 0;
+    } else {
+      regionBase(a, r, off);
+    }
+  }
+  // familyPaths in Machine.lean (S73): the objects from `from` on an object walk found in allocation `x`, without those within the
+  // first element of the array an allocation function call's object is the first element of (that object, the call's own).
+  void familyPaths(u32 x, Vec<RegionObj>& os, u32 from) const {
+    if (allocs[x].aroundOf == NONE) return;
+    u32 k = from;
+    for (u32 i = from; i < os.n; i++)
+      if (!(os[i].pathN > 0 && os[i].path[0] == 0)) os[k++] = os[i];
+    os.n = k;
   }
   bool regionNope(const char* what) {
     char m[600];
@@ -1503,6 +1528,7 @@ struct Machine {
       bool outside;
       u32 from = all.n;
       if (!overlapObjs(x, s, e, l, allocs[x].ty, base, all, outside, why, 1000)) ok = regionNope(why);
+      familyPaths(x, all, from);   // S73
       parts.push(Part{x, from, all.n - from});
     }
     auto prefix = [](const u32* a, u32 an, const u32* b, u32 bn) {
@@ -1590,13 +1616,12 @@ struct Machine {
     u32 a = p.alloc;
     u32 r;
     u64 base;
-    regionBase(a, r, base);
+    // S73: the array an allocation function call's object of class type is the first element of is in that call's storage
+    // (placeBase; before S73 a stop, the root's family now holding it, rootFamily)
+    placeBase(a, r, base);
     if (!allocs[r].live) return placeNope("points to storage whose duration has ended");
     if (allocs[r].reuses != NONE || allocs[r].reusedBy != NONE)
       return regionNope("the storage is that of an allocation function call a placement new-expression reused at its start (S68)");
-    // S71: the storage of an allocation function call's object that is the first element of an array (Alloc::around)
-    if (allocs[r].around != NONE || allocs[r].aroundOf != NONE)
-      return regionNope("the storage is that of an allocation function call whose object of class type is the first element of an array implicit object creation created (S71)");
     u64 s = base + ptrOffset(p);
     u64 sz = sizeOf(ty), algn = alignOf(ty);
     u64 e = s + sz;
@@ -1627,6 +1652,7 @@ struct Machine {
       const char* why = "";
       u64 xb = allocs[x].region != NONE ? allocs[x].regionOff : 0;
       if (!exactObjs(s, e, ty, arr, l, allocs[x].ty, xb, qs, why, 1000)) ok = regionNope(why);
+      familyPaths(x, qs, 0);   // S73
       for (u32 j = 0; ok && j < qs.n; j++) {
         const RegionObj& q = qs[j];
         bool cand = q.pathN == 0;
@@ -1711,7 +1737,7 @@ struct Machine {
   bool endOthers(const Loc& l, TypeId ty) {
     u32 r;
     u64 base;
-    regionBase(l.alloc, r, base);
+    placeBase(l.alloc, r, base);   // S73
     if (allocs[r].regions == NONE) return true;
     const Alloc& a = allocs[l.alloc];
     u64 s = base + L.offsetOf(t, types, a.ty, l.path, l.pathN);
@@ -2304,6 +2330,259 @@ struct Machine {
         }
       }
   }
+  // decayStart in Machine.lean (S73): [conv.array]/1 for a glvalue of the array type `ty` designating the start of the storage
+  // `a0` of an allocation function call: (a) holding no object, implicit object creation's choice for `ty`, the pointer to the
+  // first element of its first element; (b) holding objects, the object of a type similar to `ty` at the start (startObjs), the
+  // choice revised (implicitRevise) or the scalar a placement new-expression created first made that array (implicitAround),
+  // else undefined where kEmpty says so, else a stop; (c) reused, the same for what is there now.
+  bool decayStart(u32 a0, TypeId ty, Ptr& out) {
+    u32 a = curAlloc(a0);
+    const Alloc& al = allocs[a];
+    TypeId T = unqual(ty);
+    u32 n = arrayLen(T);
+    auto elemPtr = [&](const Loc& q, u32 bound) {
+      out = Ptr();
+      out.kind = PK::Elem;
+      out.alloc = a;
+      out.pathN = q.pathN;
+      for (u32 i = 0; i < q.pathN; i++) out.path[i] = q.path[i];
+      out.idx = 0;
+      out.bound = bound;
+    };
+    if (al.view)
+      return stop("not in the reference yet", "an array-to-pointer conversion of a glvalue designating the start of the region of a call of a non-allocating form operator new(std::size_t, void*) or operator new[](std::size_t, void*) is not in the reference yet");
+    u64 size = allocs[a0].callN, sz = sizeOf(T);
+    if (al.noObj) {
+      if (sz > size) {
+        char m[400];
+        snprintf(m, sizeof m, "an array-to-pointer conversion of a glvalue of an array type of %llu bytes designating the start of the storage an allocation function returned for %llu bytes: implicit object creation creates no object of that type there, so the result of the glvalue is no object of a type similar to its type",
+                 static_cast<unsigned long long>(sz), static_cast<unsigned long long>(size));
+        return ub("[conv.array]/1, [intro.object]/13", m);
+      }
+      if (!implicitChoose(a, T, false)) return false;
+      markArith(a);
+      Loc q{a, {}, 1};
+      q.path[0] = 0;
+      elemPtr(q, n);
+      return true;
+    }
+    Loc q{a, {}, 0};
+    if (findStart(al.ty, q, T, false, false, true)) {
+      markArith(a);
+      elemPtr(q, arrayLen(typeAt(allocs[a].ty, q.path, q.pathN)));
+      return true;
+    }
+    if (al.implicit) {
+      bool done;
+      if (!implicitRevise(a, T, false, done)) return false;
+      if (done) {
+        markArith(a);
+        Loc z{a, {}, 1};
+        z.path[0] = 0;
+        elemPtr(z, n);
+        return true;
+      }
+    }
+    const Alloc& bl = allocs[a];
+    TypeId et = types[T].kind == TyKind::Array ? types[T].inner : T;
+    TypeId U = unqual(bl.ty);
+    if (!bl.implicit && bl.reuses == NONE && U == unqual(et) && !bl.isConst && !bl.constNew && bl.states == NONE &&
+        bl.ended == NONE && bl.vacant == NONE && types[U].kind != TyKind::Class && types[U].kind != TyKind::Array &&
+        sizeOf(U) > 0 && size / sizeOf(U) == n) {
+      if (!implicitAround(a)) return false;
+      Loc z{a, {}, 0};
+      elemPtr(z, n);
+      return true;
+    }
+    // S71's classAround for the object of class type a placement new-expression created first, where the maximal array of its
+    // class is `ty`: the pointer to its first element, that object (aroundPtr)
+    if (!bl.implicit && types[U].kind == TyKind::Class && U == unqual(et)) {
+      u32 b, m;
+      if (!classAround(a, b, m)) return false;
+      if (b != NONE && m == n) {
+        out = Ptr();
+        out.kind = PK::Whole;
+        out.alloc = a;
+        return true;
+      }
+    }
+    const Alloc& cl = allocs[a];
+    Loc f{a, {}, 0};
+    if (types[cl.ty].kind == TyKind::Array) {
+      f.pathN = 1;
+      f.path[0] = 0;
+    }
+    TypeId H;
+    u64 need;
+    bool hAccess;
+    startUse(cl, typeAt(cl.ty, f.path, f.pathN), H, need, hAccess);
+    if (kEmpty(false, hAccess, H, need, T))
+      return ub("[conv.array]/1, [intro.object]/10, /13, [expr.add]/4", "an array-to-pointer conversion of a glvalue at the start of the storage an allocation function returned, where no object of a type similar to its type can be, given the earlier operations: the object they used there is neither nested within such an object nor contains it, or is not an element of an array of as many elements as they used");
+    if (const char* w = reviseCase(cl, typeAt(cl.ty, f.path, f.pathN)))
+      return reviseStop("an array-to-pointer conversion of a glvalue designating the start of storage an allocation function returned, of another array type than the objects implicit object creation created there,", w);
+    return stop("not in the reference yet", "an array-to-pointer conversion of a glvalue designating the start of storage an allocation function returned, of another array type than the objects created there, of which implicit object creation may have created one containing them ([intro.object]/2, /13), is not in the reference yet");
+  }
+  // decayAt in Machine.lean (S73): the array-to-pointer conversion ([conv.array]/1) of a glvalue of the array type `ty` at `l`:
+  // at the start of an allocation function call's storage within its duration, decayStart; otherwise the pointer to the first
+  // element of the array object there, undefined where the object there is not of a type similar to `ty` (before S73 not
+  // checked); storage whose duration ended unchanged.
+  bool decayAt(const Loc& l, TypeId ty, Ptr& out) {
+    const Alloc& a = allocs[l.alloc];
+    if (l.pathN == 0 && a.call && a.live) return decayStart(l.alloc, ty, out);
+    TypeId here = typeAt(a.ty, l.path, l.pathN);
+    if (a.live && !overload::similar(types, unqual(here), unqual(ty)))
+      return ub("[conv.array]/1", "an array-to-pointer conversion of a glvalue whose result is not an object of a type similar to its type");
+    out = Ptr();
+    out.kind = PK::Elem;
+    out.alloc = l.alloc;
+    out.pathN = l.pathN;
+    for (u32 i = 0; i < l.pathN; i++) out.path[i] = l.path[i];
+    out.idx = 0;
+    out.bound = arrayLen(here);
+    return true;
+  }
+  // markNeed in Machine.lean (S73): an operation needed `k` elements of the array implicit object creation created (Alloc::need).
+  void markNeed(u32 a, u64 k) {
+    if (a < allocs.n && allocs[a].implicit && allocs[a].call && k > allocs[a].need) allocs[a].need = k;
+  }
+  // `down` of interconvertible in Machine.lean: the object at `p` and, going down, the objects pointer-interconvertible with it
+  // (each member of a union, the base class subobjects and the first member of a standard-layout class; not a bit-field), in
+  // preorder.
+  void interDown(TypeId root, const Loc& p, Vec<Loc>& out, u32 fuel) {
+    out.push(p);
+    if (fuel == 0 || p.pathN >= kMaxPath) return;
+    TypeId at = typeAt(root, p.path, p.pathN);
+    if (types[at].kind != TyKind::Class) return;
+    const ClassLayout* c = L.cls(types[at].cls);
+    if (!c) return;
+    if (!c->isUnion && !c->standardLayout) return;
+    for (u32 k = 0; k < c->membersN; k++) {
+      if (c->isUnion ? L.width(*c, k) != 0 : !interKid(at, k)) continue;
+      Loc q = p;
+      q.path[q.pathN++] = k;
+      interDown(root, q, out, fuel - 1);
+    }
+  }
+  // startObjs in Machine.lean (S73): the paths of the objects at the start of an object of type `root` a pointer to its start can
+  // point to: the object, those pointer-interconvertible with one of these, and an array's first element, transitively; in
+  // Machine.lean's order (a path may occur twice; only the first occurrence is found).
+  void startGo(TypeId root, const Loc& p, u32 f, Vec<Loc>& out) {
+    if (f == 0) return;
+    Vec<Loc> here;
+    interDown(root, p, here, 1000);
+    for (u32 i = 0; i < here.n; i++) out.push(here[i]);
+    for (u32 i = 0; i < here.n; i++) {
+      const Type& at = types[typeAt(root, here[i].path, here[i].pathN)];
+      if (at.kind != TyKind::Array || here[i].pathN >= kMaxPath) continue;
+      Loc q = here[i];
+      q.path[q.pathN++] = 0;
+      startGo(root, q, f - 1, out);
+    }
+    free(here.p);
+  }
+  void startObjs(TypeId root, u32 alloc, Vec<Loc>& out) {
+    Loc z;
+    z.alloc = alloc;
+    z.pathN = 0;
+    startGo(root, z, 8, out);
+  }
+  // The first of startObjs (from the second, `skipSelf`) of type `want`, or (`byValue`) of a scalar type type-accessible through
+  // `want` by its value (typeAccess's Value), or (`similar`) of a type similar to `want`.
+  bool findStart(TypeId root, Loc& l, TypeId want, bool byValue, bool skipSelf = false, bool similar = false) {
+    Vec<Loc> ss;
+    startObjs(root, l.alloc, ss);
+    bool found = false;
+    for (u32 i = skipSelf ? 1 : 0; i < ss.n && !found; i++) {
+      TypeId at = typeAt(root, ss[i].path, ss[i].pathN);
+      bool ok = similar ? overload::similar(types, unqual(at), unqual(want))
+                : byValue ? types[at].kind != TyKind::Class && types[at].kind != TyKind::Array && typeAccess(want, at) == TypeAccess::Value
+                          : unqual(at) == want;
+      if (ok) {
+        l = ss[i];
+        found = true;
+      }
+    }
+    free(ss.p);
+    return found;
+  }
+  // startChain in Machine.lean (S73): the types, cv-unqualified, of the objects at the start of an object of type `ty`.
+  void startChain(TypeId ty, Vec<TypeId>& out, u32 fuel = 1000) {
+    if (fuel == 0) return;
+    TypeId u = unqual(ty);
+    out.push(u);
+    const Type x = types[u];
+    if (x.kind == TyKind::Array) {
+      if (x.bound != 0) startChain(x.inner, out, fuel - 1);
+    } else if (x.kind == TyKind::Class) {
+      const ClassLayout* c = L.cls(x.cls);
+      if (!c) return;
+      for (u32 k = 0; k < c->membersN; k++)
+        if (L.offsets[c->membersFrom + k] == 0 && L.width(*c, k) == 0) startChain(L.member(*c, k), out, fuel - 1);
+    }
+  }
+  // kEmpty in Machine.lean (S73; MODEL.md 9.4's S73 [I]): no set of implicitly created objects at the start gives an object of a
+  // type equal to `T` (normAccess where `tAccess`, else unqual) there with the earlier operations defined: an object of type `H`
+  // there (compared by normAccess where `hAccess`), an element of an array of at least `need` of them.
+  bool kEmpty(bool tAccess, bool hAccess, TypeId H, u64 need, TypeId T) {
+    Vec<TypeId> ch, ct;
+    startChain(H, ch);
+    startChain(T, ct);
+    auto nT = [&](TypeId x) { return tAccess ? normTy(x) : unqual(x); };
+    auto nH = [&](TypeId x) { return hAccess ? normTy(x) : unqual(x); };
+    bool risky = false, c1 = false, c2 = false;
+    auto riskyTy = [&](TypeId x) {
+      const Type& X = types[x];
+      if (X.kind == TyKind::Class) {
+        const ClassLayout* c = L.cls(X.cls);
+        return !c || c->empty || c->dynamic || c->vbasesN != 0;
+      }
+      if (X.kind == TyKind::Array) return accessChar(types, unqual(X.inner));
+      return accessChar(types, x);
+    };
+    for (u32 i = 0; i < ch.n; i++) {
+      if (riskyTy(ch[i])) risky = true;
+      if (nT(ch[i]) == nT(T)) c1 = true;
+    }
+    for (u32 i = 0; i < ct.n; i++) {
+      if (riskyTy(ct[i])) risky = true;
+      if (need <= 1) {
+        if (nH(ct[i]) == nH(H)) c2 = true;
+      } else if (types[ct[i]].kind == TyKind::Array && nH(types[ct[i]].inner) == nH(H) && types[ct[i]].bound >= need) {
+        c2 = true;
+      }
+    }
+    free(ch.p);
+    free(ct.p);
+    return !risky && !c1 && !c2;
+  }
+  // reviseCase in Machine.lean (S73): why the choice, an array of `E`, is not revised where some set of implicitly created objects
+  // could give the operation defined behavior; the rest of a stop's message, or null.
+  const char* reviseCase(const Alloc& al, TypeId E) {
+    if (!al.implicit) return nullptr;
+    if (al.arith) return "after pointer arithmetic or a pointer to an element used them, which would need the choice revised where pointers into the old objects exist (a revision after arithmetic), is not in the reference yet";
+    TyKind k = types[unqual(E)].kind;
+    if (k == TyKind::Class || k == TyKind::Array)
+      return "of a class or array type, which would need the choice revised where locations within the old objects may be held by an evaluation in progress (a revision of a class or array chosen first), is not in the reference yet";
+    return nullptr;
+  }
+  bool reviseStop(const char* op, const char* w) {
+    char m[900];
+    snprintf(m, sizeof m, "%s %s", op, w);
+    return stop("not in the reference yet", m);
+  }
+  // startUse in Machine.lean (S73): the object at the start the earlier operations used, of type `H`, the elements of an array of
+  // it they needed, and whether `H` compares by normAccess.
+  void startUse(const Alloc& al, TypeId here, TypeId& H, u64& need, bool& hAccess) const {
+    if (al.implicit) {
+      H = here;
+      need = al.need;
+      hAccess = !al.arith;
+    } else {
+      H = al.ty;
+      need = 1;
+      hAccess = false;
+    }
+  }
   // markArith in Machine.lean (S71): a pointer other than the start designates an element of the implicitly created array.
   void markArith(u32 a) {
     if (a < allocs.n && allocs[a].implicit) allocs[a].arith = true;
@@ -2415,13 +2694,12 @@ struct Machine {
       return true;
     }
     TypeId nty = types.array(false, T, static_cast<u32>(m));
-    Loc f{a, {}, 1};
-    f.path[0] = 0;
-    Loc g = f;
-    bool found = findInterconvertible(g, nty, E, 1000);
+    // S73: among the objects at the start (startObjs; before S73 those pointer-interconvertible with the new first element)
+    Loc g{a, {}, 0};
+    bool found = findStart(nty, g, E, false);
     if (!found) {
-      g = f;
-      found = findInterconvertible(g, nty, E, 1000, true);
+      g = Loc{a, {}, 0};
+      found = findStart(nty, g, E, true);
     }
     // not within a union, nor within a subobject whose lifetime the creation does not begin
     for (u32 j = 1; found && j < g.pathN; j++) {
@@ -2685,22 +2963,16 @@ struct Machine {
       f.pathN = 1;
       f.path[0] = 0;
     }
-    Loc g = f;
-    if (findInterconvertible(g, root, T, 1000)) {
+    // S73: the objects at the start a pointer to it can point to (startObjs, which begins with the former list: the object, an
+    // array's first element and the objects pointer-interconvertible with that)
+    Loc g = l;
+    if (findStart(root, g, T, false)) {
       l = g;
       return true;
     }
     // S70: else a scalar object there type-accessible through the glvalue by its value ([basic.lval]/11, typeAccess)
-    auto byValue = [&](TypeId x) {
-      return types[x].kind != TyKind::Class && types[x].kind != TyKind::Array && typeAccess(T, x) == TypeAccess::Value;
-    };
-    if (byValue(root)) return true;
-    if (f.pathN != 0 && byValue(typeAt(root, f.path, f.pathN))) {
-      l = f;
-      return true;
-    }
-    g = f;
-    if (findInterconvertible(g, root, T, 1000, true)) {
+    g = l;
+    if (findStart(root, g, T, true)) {
       l = g;
       return true;
     }
@@ -2715,8 +2987,20 @@ struct Machine {
       l.path[0] = 0;
       return true;
     }
+    // S73: undefined where no set of implicitly created objects with an object type-accessible through the glvalue at the start
+    // keeps the earlier operations defined (kEmpty; MODEL.md 9.4's S73 [I])
+    {
+      TypeId H;
+      u64 need;
+      bool hAccess;
+      startUse(allocs[a], typeAt(root, f.path, f.pathN), H, need, hAccess);
+      if (kEmpty(true, hAccess, H, need, T))
+        return ub("[intro.object]/10, /13, [basic.lval]/11, [expr.add]/4", "an access through a glvalue of a type no object at the start of the storage an allocation function returned can be type-accessible through, given the earlier operations: the object they used there is neither nested within such an object nor contains it, or is not an element of an array of as many elements as they used");
+    }
     if (accessChar(types, T))
       return stop("not in the reference yet", "an access through a glvalue of char or unsigned char to the object at the start of the storage an allocation function returned, of another type, which reads or writes its object representation ([basic.lval]/11, [basic.types.general]/4; build order step 4), is not in the reference yet");
+    if (const char* w = reviseCase(allocs[a], typeAt(root, f.path, f.pathN)))
+      return reviseStop("an access through a glvalue of another type than the objects implicit object creation created at the start of the storage an allocation function returned,", w);
     return stop("not in the reference yet", "an access through a glvalue of another type than the object at the start of the storage an allocation function returned, which implicit object creation or a placement new-expression created there, where an object of that type may be within its lifetime there ([intro.object]/13, [basic.lval]/11), is not in the reference yet");
   }
   // implicitActive in Machine.lean (S68): an access (`read`, else a modification) or a member function call at `l` through a
@@ -4019,6 +4303,7 @@ struct Machine {
     if (p.kind == PK::Elem) {
       if (l.pathN >= kMaxPath) return internal("array nesting too deep");
       l.path[l.pathN++] = p.idx;
+      if (p.pathN == 0) markNeed(p.alloc, static_cast<u64>(p.idx) + 1);   // S73
     }
     return true;
   }
@@ -4134,12 +4419,9 @@ struct Machine {
     if (ca.call && ca.live && p.kind == PK::Whole && !p.past && p.pathN == 0) {
       TypeId root = ca.ty, want = unqual(to);
       if (unqual(root) == want) return true;
+      // S73: the objects at the start a pointer to it can point to (startObjs, which begins with the former list)
       Loc f{p.alloc, {}, 0};
-      if (types[root].kind == TyKind::Array) {
-        f.pathN = 1;
-        f.path[0] = 0;
-      }
-      if (findInterconvertible(f, root, want, 1000)) {
+      if (findStart(root, f, want, false)) {
         if (f.pathN != 0) markArith(p.alloc);   // S71
         out = addrOf(f);
       }
@@ -4376,9 +4658,9 @@ struct Machine {
         first();
         return true;
       }
-      Loc f{p.alloc, {}, 1};
-      f.path[0] = 0;
-      if (findInterconvertible(f, al.ty, T, 1000)) {
+      // S73: among the objects at the start (startObjs; before S73 those pointer-interconvertible with the first element)
+      Loc f{p.alloc, {}, 0};
+      if (findStart(al.ty, f, T, false, true)) {
         markArith(p.alloc);
         p = addrOf(f);
         return true;
@@ -4390,7 +4672,7 @@ struct Machine {
         first();
         return true;
       }
-      return stop("not in the reference yet", "pointer arithmetic on a pointer to the start of storage an allocation function returned, of another type than the objects implicit object creation created there, is not in the reference yet");
+      return arithNone(allocs[p.alloc], unqual(rt.inner), T);
     }
     if (rt.kind == TyKind::Class) {
       // S71: an object of class type a placement new-expression created first there (classAround)
@@ -4403,14 +4685,41 @@ struct Machine {
           p.idx = 0;
           p.bound = m;
         }
+        return true;
       }
-      return true;
+      // S73: an object of the pointer's type at the start of that object (its first member, startObjs), which the pointer
+      // points to under every choice
+      Loc f{p.alloc, {}, 0};
+      if (findStart(al.ty, f, T, false, true)) {
+        p = addrOf(f);
+        return true;
+      }
+      return arithNone(al, unqual(al.ty), T);
     }
-    if (unqual(al.ty) == T && !al.isConst && !al.constNew && al.states == NONE && al.ended == NONE && al.vacant == NONE) {
+    // S73: not after a reuse (Alloc::reuses): the object a placement new-expression created anew there is no element of an array
+    // implicit object creation created (since S68 made one)
+    if (unqual(al.ty) == T && !al.isConst && !al.constNew && al.states == NONE && al.ended == NONE && al.vacant == NONE &&
+        al.reuses == NONE) {
       if (!implicitAround(p.alloc)) return false;
       first();
+      return true;
     }
-    return true;
+    if (unqual(al.ty) == T) return true;
+    return arithNone(al, unqual(al.ty), T);
+  }
+  // arithNone in Machine.lean (S73): pointer arithmetic on a pointer of type "pointer to `T`" to the start of the storage `al` of
+  // an allocation function call where no object of a type similar to `T` is at the start: undefined where kEmpty says so, else a
+  // stop.
+  bool arithNone(const Alloc& al, TypeId here, TypeId T) {
+    TypeId H;
+    u64 need;
+    bool hAccess;
+    startUse(al, here, H, need, hAccess);
+    if (kEmpty(false, hAccess, H, need, T))
+      return ub("[expr.add]/4, /6, [intro.object]/10", "pointer arithmetic on a pointer to the start of the storage an allocation function returned, of a type no object there can be similar to, given the earlier operations: the object they used there is neither nested within such an object nor contains it, or is not an element of an array of as many elements as they used");
+    if (const char* w = reviseCase(al, here))
+      return reviseStop("pointer arithmetic on a pointer to the start of storage an allocation function returned, of another type than the objects implicit object creation created there,", w);
+    return stop("not in the reference yet", "pointer arithmetic on a pointer to the start of storage an allocation function returned, of another type than the objects implicit object creation created there, is not in the reference yet");
   }
   // Pointer arithmetic, [expr.add]/4. `k` is the signed offset; `huge` means it does not
   // fit, which is always outside the array. S68: on a pointer of type "pointer to `ety`" (startForArith).
@@ -4441,13 +4750,14 @@ struct Machine {
       if (huge || j < 0 || j > static_cast<long long>(p.bound))
         return ub("[expr.add]/4", "pointer arithmetic outside the array");
       out.idx = static_cast<u32>(j);
+      if (p.pathN == 0) markNeed(p.alloc, static_cast<u64>(j));   // S73
       out = aroundPtr(out);   // S71
       return true;
     }
     long long j = (p.past ? 1 : 0) + k;
     // S67 (inCallStorage in Machine.lean): the object at the start of an allocation function's storage, perhaps an element of
-    // an array implicit object creation created there
-    if ((huge || j != 0) && p.pathN == 0 && allocs[p.alloc].call)
+    // an array implicit object creation created there; S73: not after a reuse (Alloc::reuses), a complete object then
+    if ((huge || j != 0) && p.pathN == 0 && allocs[p.alloc].call && allocs[p.alloc].reuses == NONE)
       return stop("not in the reference yet", "pointer arithmetic from the object a placement new-expression created at the start of storage an allocation function returned, which implicit object creation may have made an element of an array object ([intro.object]/2, /13, /16), is not in the reference yet");
     if (huge || (j != 0 && j != 1)) return ub("[expr.add]/4", "pointer arithmetic outside the object");
     out.past = j == 1;
@@ -5193,16 +5503,9 @@ struct Machine {
       case TK::Decay: {
         Loc l;
         if (!evalL(x.a, old, rhs, l)) return false;
-        // S68: a glvalue of array type designating the start of storage whose objects implicit object creation creates
-        if (l.pathN == 0 && allocs[l.alloc].call && (allocs[l.alloc].noObj || allocs[l.alloc].implicit || allocs[l.alloc].reusedBy != NONE))
-          return stop("not in the reference yet", "an array-to-pointer conversion of a glvalue designating the start of storage an allocation function returned whose objects implicit object creation creates is not in the reference yet");
+        // S73: [conv.array]/1 against the operand's array type (decayAt)
         Ptr p;
-        p.kind = PK::Elem;
-        p.alloc = l.alloc;
-        p.pathN = l.pathN;
-        for (u32 i = 0; i < l.pathN; i++) p.path[i] = l.path[i];
-        p.idx = 0;
-        p.bound = arrayLen(typeAt(allocs[l.alloc].ty, l.path, l.pathN));
+        if (!decayAt(l, static_cast<TypeId>(x.value), p)) return false;
         out = ptrVal(p);
         return true;
       }
