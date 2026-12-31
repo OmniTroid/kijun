@@ -573,7 +573,12 @@ struct EnumInfo {
 // in Elab.lean. `defaults` holds, per parameter, the default argument supplied so far converted to
 // the parameter's type, or NONE ([dcl.fct.default]/4, /5).
 // [dcl.constexpr]/1: the message for a declaration of a function without `constexpr` beside one with it (S51).
-static const char* const kConstexprMismatch =
+static // S77: newExtendedNew and newExtendedDelete in Elab.lean ([expr.new]/20, [expr.delete]/9).
+const char* const kNewExtendedNew =
+    "a new-expression of a type with new-extended alignment, whose allocation function has an alignment parameter ([basic.align]/3, [expr.new]/20), is not in the reference yet";
+const char* const kNewExtendedDelete =
+    "a delete-expression of a type with new-extended alignment, whose deallocation function has an alignment parameter ([basic.align]/3, [expr.delete]/9), is not in the reference yet";
+const char* const kConstexprMismatch =
     "every declaration of the function contains the constexpr specifier if one does ([dcl.constexpr]/1)";
 struct FunSig {
   Str name;
@@ -13874,6 +13879,8 @@ struct Sema {
     if (isArray(t)) return err("a delete-expression whose operand is a pointer to an array type is not in the reference yet");
     // /4
     if (!complete(t)) return err("the object being deleted has incomplete class type at the point of deletion ([expr.delete]/4)");
+    // S77: /9: for a type with new-extended alignment a deallocation function with a std::align_val_t parameter is preferred
+    if (alignOf(t) > 16) return err(kNewExtendedDelete);
     u32 e = un(TK::DeleteObj, p.e);
     prog.exprs[e].value = t;
     prog.exprs[e].value2 = usualDealloc(x.newPoint);
@@ -13957,6 +13964,16 @@ struct Sema {
     if (!complete(t)) return err("the allocated type of a new-expression shall be a complete object type, and it is incomplete ([expr.new]/1)");
     if (isAbstract(t)) return err("the allocated type of a new-expression shall not be an abstract class type ([expr.new]/1, [class.abstract]/3)");
     if (unevaluated) return err("an array new-expression in an unevaluated operand is not in the reference yet");
+    // S77: /20 for elements with new-extended alignment, as for a single object
+    if (alignOf(t) > 16) {
+      bool onePtr = false;
+      if (x.newPlace && x.argsN == 1) {
+        R r;
+        if (!expr(ast.args[x.argsFrom], r)) return false;
+        onePtr = types[r.ty].kind == TyKind::Ptr;
+      }
+      if (!onePtr) return err(kNewExtendedNew);
+    }
     // S65: a new-placement whose overload resolution selects one of <new>'s replaceable forms of operator new[] with an
     // alignment parameter, a `const std::nothrow_t&` one or both (replaceableForm); S66: or the non-allocating form operator
     // new[](std::size_t, void*), its placement argument copy-initialized to void* ([expr.call]/7, `placeArg`); every other
@@ -14243,6 +14260,8 @@ struct Sema {
     }
     // /4
     if (!complete(t)) return err("the object being deleted has incomplete class type at the point of deletion ([expr.delete]/4)");
+    // S77: /9: for a type with new-extended alignment a deallocation function with a std::align_val_t parameter is preferred
+    if (alignOf(t) > 16) return err(kNewExtendedDelete);
     TypeId ut = unqualElem(t);
     u32 e = un(TK::DeleteArray, p.e);
     prog.exprs[e].value = ut;
@@ -14405,6 +14424,9 @@ struct Sema {
       if (!expr(ast.args[x.argsFrom + i], r)) { free(as.p); return false; }
       as.push(r);
     }
+    // S77: /20: a type with new-extended alignment ([basic.align]/3) passes its alignment while a function matches it: only a
+    // new-placement of one pointer argument (S62's non-allocating form at the second resolution) is in the subset
+    if (alignOf(ty) > 16 && !(m == 1 && types[as[1].ty].kind == TyKind::Ptr)) { free(as.p); return err(kNewExtendedNew); }
     Vec<u32> cands, viable;
     Vec<overload::Ics> icss;
     auto done = [&](bool v) {

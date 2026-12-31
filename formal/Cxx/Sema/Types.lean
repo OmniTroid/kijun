@@ -601,6 +601,10 @@ GCC 16 accepts for an object with static storage duration on x86-64 ELF ("exceed
 accepts more, and both accept it in every context (probed by S77). -/
 def maxAlignment : Nat := 268435456
 
+/-- S77: whether an alignment `a` is a new-extended alignment ([basic.align]/3: greater than `__STDCPP_DEFAULT_NEW_ALIGNMENT__`, the
+policy's default new alignment, 16, DESIGN.md component 1; `Eval.defaultNewAlignment`). -/
+def newExtended (a : Nat) : Bool := a > 16
+
 /-- S77: whether `v` is an alignment value of the implementation ([basic.align]/4: "Every alignment value shall be a non-negative
 integral power of two"; `maxAlignment`). -/
 def alignmentValue (v : Int) : Bool :=

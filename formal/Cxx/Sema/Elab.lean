@@ -2790,6 +2790,13 @@ def Env.sizeOfTy (env : Env) : Ty → Nat
   | .ref _ t => (env.layouts.sizeAlign env.target t).1
   | t => (env.layouts.sizeAlign env.target t).1
 
+/-- S77: the messages for a new-expression and a delete-expression of a type with new-extended alignment ([expr.new]/20,
+[expr.delete]/9), whose aligned allocation and deallocation functions are not in the reference yet (DESIGN.md "Next"). -/
+def newExtendedNew : String :=
+  "a new-expression of a type with new-extended alignment, whose allocation function has an alignment parameter ([basic.align]/3, [expr.new]/20), is not in the reference yet"
+def newExtendedDelete : String :=
+  "a delete-expression of a type with new-extended alignment, whose deallocation function has an alignment parameter ([basic.align]/3, [expr.delete]/9), is not in the reference yet"
+
 /-- [expr.alignof]/3: a reference type has the alignment of the referenced type, an array
 type that of its element type. -/
 def Env.alignOfTy (env : Env) : Ty → Nat
@@ -7159,6 +7166,11 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
       if args.any (fun a => match a with | .braced _ => true | _ => false) then
         return ← err env "a braced-init-list in the new-placement of a new-expression is not in the reference yet"
       let rs ← args.mapM (elabExpr fuel env)
+      -- S77: /20: for a type with new-extended alignment ([basic.align]/3) the alignment, of type std::align_val_t, is the second
+      -- argument while a function matches it: only a new-placement of one pointer argument, for which none does and the second
+      -- resolution is S62's non-allocating form, is in the subset (DESIGN.md "Next")
+      if newExtended (env.alignOfTy ty) && !(match rs with | [r] => r.ty.isPtr | _ => false) then
+        return ← err env newExtendedNew
       let size : R := prInt .ulong (.intLit .ulong (env.sizeOfTy ty))
       let as := size :: rs
       -- /13: the allocation function's name searched for in the global scope (the search in the class's scope finds
@@ -7217,6 +7229,12 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
       if let some m := env.allocatedTypeError t then return ← err env m
       if env.unevaluated then
         return ← err env "an array new-expression in an unevaluated operand is not in the reference yet"
+      -- S77: /20 for elements with new-extended alignment, as for a single object
+      if newExtended (env.alignOfTy t) then
+        let onePtr ← (match place with
+          | some [a] => do pure (← elabExpr fuel env a).ty.isPtr
+          | _ => pure false : Except Err Bool)
+        if !onePtr then return ← err env newExtendedNew
       -- S65: a new-placement whose overload resolution selects one of <new>'s replaceable forms of `operator new[]` with an
       -- alignment parameter, a `const std::nothrow_t&` one or both ([new.delete.array]/1, /5; `replaceableForm`); S66: or the
       -- non-allocating form `operator new[](std::size_t, void*)` ([new.delete.placement]/5), its placement argument
@@ -7416,6 +7434,8 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
         -- /4: "If the object being deleted has incomplete class type at the point of deletion, the program is ill-formed"
         if !env.complete t then
           return ← err env "the object being deleted has incomplete class type at the point of deletion ([expr.delete]/4)"
+        -- S77: /9: for a type with new-extended alignment a deallocation function with a std::align_val_t parameter is preferred
+        if newExtended (env.alignOfTy t) then return ← err env newExtendedDelete
         -- /5: the destructor of a class type invoked for a non-null operand, potentially invoked ([class.dtor]/14): not
         -- deleted, accessible from the point where the delete-expression appears; virtual for a class whose destructor is
         -- virtual, the final overrider of the dynamic type's (/10: the deleted object the most derived one, [class.dtor]/13)
@@ -7450,6 +7470,7 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
         -- type, a multidimensional array's, /8) incomplete at the point of deletion
         if !env.complete t then
           return ← err env "the object being deleted has incomplete class type at the point of deletion ([expr.delete]/4)"
+        if newExtended (env.alignOfTy t) then return ← err env newExtendedDelete
         let ut := unqualElem t
         -- /5: the destructor invoked for each element of class type, potentially invoked ([class.dtor]/14): not deleted and
         -- accessible from the point where the delete-expression appears; /3 makes a dynamic type of the elements not
