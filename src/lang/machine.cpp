@@ -97,6 +97,9 @@ struct Alloc {
   // S64 (Alloc.arrayNew): the storage an array new-expression that is not an array placement new-expression obtained from
   // operator new[](std::size_t): its object is the array object, which an array delete expression deletes.
   bool arrayNew = false;
+  // S75 (Alloc.cookie): for an array new-expression's storage, the array allocation overhead the policy puts before its array
+  // object (arrayCookie of its element type when it was allocated); 0 otherwise.
+  u64 cookie = 0;
   // S65 (Alloc.align): the storage an allocation function with an alignment parameter returned, with the alignment value.
   bool aligned = false;
   u64 align = 0;
@@ -1318,7 +1321,22 @@ struct Machine {
   }
   u64 storageBaseAlign(const Alloc& a) const {
     if (a.call || (a.dynamic && !a.arrayNew)) return a.storageAlign();
+    // S75: an array new-expression's array object: the allocation function's result plus the policy's array allocation
+    // overhead (Alloc::cookie), aligned to the greatest power of two dividing both (storageBaseAlign in Machine.lean)
+    if (a.dynamic && a.arrayNew) {
+      u64 x = a.storageAlign(), y = a.cookie;
+      if (y == 0) return x;
+      while (y != 0) { u64 t = x % y; x = y; y = t; }
+      return x;
+    }
     return alignOf(a.ty);
+  }
+  // S75 (callUCharArray in Machine.lean): storage an allocation function call returned whose object is the array of unsigned
+  // char a placement new-expression created at its start, with no implicit object creation's choice and no S68 reuse.
+  bool callUCharArray(const Alloc& bl) {
+    if (!bl.call || bl.noObj || bl.implicit || bl.reuses != NONE || bl.reusedBy != NONE) return false;
+    TypeId t = unqual(bl.ty);
+    return types[t].kind == TyKind::Array && types.isBasic(unqual(types[t].inner), Basic::UChar);
   }
   struct RegionObj {
     u32 path[kMaxPath];
@@ -2965,8 +2983,10 @@ struct Machine {
     }
     {
       const Alloc& bl = allocs[b];
-      if (!bl.live || bl.isConst || bl.call || bl.reuses != NONE || bl.reusedBy != NONE || bl.dynamic) {
-        viewNope("the array of unsigned char is not an object with static, automatic or temporary storage duration within its lifetime that is not const");
+      // S75: an array new-expression's array and the array a placement new-expression created at the start of storage an
+      // allocation function call returned (callUCharArray) too (viewChoose in Machine.lean)
+      if (!bl.live || bl.isConst || (bl.call && !callUCharArray(bl)) || bl.reuses != NONE || bl.reusedBy != NONE) {
+        viewNope("the array of unsigned char is not an object within its lifetime that is not const, or is in storage an allocation function returned holding other objects");
         return -1;
       }
       for (u32 i = bl.regions; i != NONE; i = regionLinks[i].next) {
@@ -4218,7 +4238,8 @@ struct Machine {
       snprintf(m, sizeof m, "the region (%llu bytes) extends beyond the storage an allocation function returned", static_cast<unsigned long long>(n));
       return viewNope(m);
     }
-    if (allocs[p.alloc].call)
+    // S75: but the array of unsigned char a placement new-expression created at its start (callUCharArray)
+    if (allocs[p.alloc].call && !callUCharArray(allocs[p.alloc]))
       return viewNope("the pointer argument points into storage an allocation function returned holding objects implicit object creation or a placement new-expression created");
     if (allocs[p.alloc].reuses != NONE || allocs[p.alloc].reusedBy != NONE)
       return viewNope("the storage is that of an allocation function call a placement new-expression reused at its start (S68)");
@@ -4643,7 +4664,14 @@ struct Machine {
     }
     // an address that does not satisfy the alignment of the type gives an unspecified pointer
     // value; that of an allocation with a weaker alignment depends on where it is
-    if (!ca.call && (ptrOffset(p) % al != 0 || alignOf(allocs[p.alloc].ty) < al))
+    // S75: an array new-expression's array object's start aligned as the policy guarantees it (storageBaseAlign)
+    bool mis;
+    if (allocs[p.alloc].dynamic && allocs[p.alloc].arrayNew) {
+      u64 base = storageBaseAlign(allocs[p.alloc]), g = base < al ? base : al;
+      mis = (g != 0 && ptrOffset(p) % g != 0) || al > base;
+    } else
+      mis = ptrOffset(p) % al != 0 || alignOf(allocs[p.alloc].ty) < al;
+    if (!ca.call && mis)
       return stop("unspecified",
                   "a pointer converted from void* to a type whose alignment the address may not satisfy [expr.static.cast]/12");
     Loc l;
@@ -6304,6 +6332,8 @@ struct Machine {
           a = allocRaw(ty, false);
           allocs[a].dynamic = true;
           allocs[a].arrayNew = true;
+          // S75: the policy's array allocation overhead before the array object (Alloc::cookie, storageBaseAlign)
+          allocs[a].cookie = arrayCookie(types[ty].inner);
           allocs[a].aligned = x.c != NONE;
           allocs[a].align = alignV;
           u32 an = allocs[a].cellN;
@@ -6409,7 +6439,17 @@ struct Machine {
             return stop("not in the reference yet", "an array delete expression of an array a placement new-expression created in a region of an array new-expression's storage is not in the reference yet");
           return mismatch();
         }
+        // S75 (deleteArrayReuse in Machine.lean): an array of unsigned char that provided storage for the objects a reuse created,
+        // within its lifetime, or an array whose elements are within their lifetimes, the ended objects all within them
+        bool keep = false;
         if (allocs[p.alloc].reused != NONE) {
+          TypeId t = unqual(allocs[p.alloc].ty);
+          bool uchar = types[t].kind == TyKind::Array && types.isBasic(unqual(types[t].inner), Basic::UChar);
+          keep = true;
+          for (u32 i = allocs[p.alloc].ended; i != NONE && keep; i = endedEntries[i].next)
+            if (endedEntries[i].pathN == 0 || (!uchar && endedEntries[i].pathN < 2)) keep = false;
+        }
+        if (allocs[p.alloc].reused != NONE && !keep) {
           u32 z[1] = {0};
           const Alloc& ra = allocs[p.alloc];
           if ((listHas(ra.reused, z, 0, false) && !listHas(ra.partly, z, 0, false)) || listHas(ra.reused, z, 1, false))

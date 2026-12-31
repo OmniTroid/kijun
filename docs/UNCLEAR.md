@@ -789,7 +789,8 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
   having base subobjects": its February 2023 note asks about a new object over a member whose tail padding holds other data, the entry
   below on tail padding), CWG234 (NAD, 2001, "Reuse of base class subobjects": its rationale, "already disallowed by [basic.life]
   paragraph 7", no longer matches the draft, whose /7 example does `new (this) D2` in a base class subobject's storage, kijun's
-  `tests/run/ub-placement-new-base-subobject-mutate.cpp`).
+  `tests/run/ub-placement-new-base-subobject-mutate.cpp`). Rechecked in S75 (2026-12-31): the list is still revision 121c (dated 2026-12-10, issues
+  up to CWG3265), no issue on partial reuse; the compilers unchanged (21.1.8, 16.2.0), so no probe was rerun; kijun keeps the stop.
 
 ### [basic.life]/2, [intro.object]/8: does a reuse of storage at the address of a base class subobject of zero size end its lifetime?
 
@@ -1194,3 +1195,32 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
 - **Status**: candidate Core issue; CWG2633 (open, "typeid of constexpr-unknown dynamic type") is about the bullet's typeid of a
   polymorphic glvalue (S50's entry), none about /3, /4 (revision 121c, checked 2026-12-31). Probes:
   `tests/unclear/expr-const-core-2-dynamic-cast-unknown-same-class.{1,2}.cpp`.
+
+### [basic.life]/7, [expr.delete]/2, /3, [intro.object]/3: is an array delete expression undefined after a placement new-expression reused the storage of the array's elements?
+
+- **Wording**: [basic.life]/7 makes a pointer to an object outside its lifetime "used as the operand of a delete-expression"
+  undefined, but only "after the lifetime of an object has ended and before the storage which the object occupied is reused or
+  released"; [expr.delete]/2 asks of an array delete expression's operand only that it be "a pointer value that resulted from a
+  previous array new-expression" (its footnote: "the same as a pointer to the first element"), /3 that "the dynamic type of the
+  object to be deleted" be similar to its static type. After `new (b) int(3)` in `b = new unsigned char[4]` the int is nested
+  within the array, which provides storage for it ([intro.object]/3, /4) and stays within its lifetime, while the elements whose
+  storage it occupies end theirs ([basic.life]/2); in `b = new char[4]` the array provides no storage (CWG2489, C++23, removed
+  `char` from [intro.object]/13; /3 names unsigned char and std::byte), so the array's lifetime ends too. Readings for `delete[]
+  b`: (a) the object to be deleted is the array, so for unsigned char it is defined (the pointer value is the new-expression's,
+  the array within its lifetime, its elements without destructors), and for char undefined (/7's bullet applied to a pointer to
+  an object whose storage was reused, S69's reading, or /3: the object at the address is an int); (b) /7 does not apply after the
+  reuse and /2 holds for the pointer value, so both are defined; (c) the pointer points to the first element, whose lifetime
+  ended, so both are undefined, the "common idiom" of [expr.new]'s note notwithstanding.
+- **kijun**: (a) (MODEL.md 9.1's S75 [I]; `deleteArrayReuse` in `formal/Cxx/Eval/Machine.lean`, mirrored in
+  `src/lang/machine.cpp`'s `TK::DeleteArray`): probes 1 and 3 exit 0, probe 2 is undefined. The same for an array whose elements are
+  within their lifetimes, the objects a reuse ended all within them (a member array of unsigned char providing the storage):
+  `tests/run/new-array-class-member-storage-placement.cpp`.
+- **Clang** (clang version 21.1.8, `-std=c++2c -pedantic-errors`; -O0, -O2, `-fsanitize=address,undefined` through `asan-run`):
+  probes 1 to 3 accepted, exit 0, no sanitizer report (a run cannot tell the readings apart).
+- **GCC** (g++ (GCC) 16.2.0, same flags): the same.
+- Clang and GCC agree with each other; their binaries cannot show undefined behavior, so whether they follow (a), (b) or (c) is
+  not observable.
+- **Status**: candidate Core issue (the reach of [basic.life]/7 after a reuse; CWG2489 settled that an array of char provides no
+  storage; no issue on the delete-expression in the CWG list, revision 121c, checked 2026-12-31). Probes:
+  `tests/unclear/basic-life-7-delete-after-reuse.{1,2,3}.cpp`; `tests/run/new-array-unsigned-char-placement.cpp`,
+  `ub-new-array-char-placement-delete.cpp`, `new-array-char-placement.cpp` test kijun's reading.

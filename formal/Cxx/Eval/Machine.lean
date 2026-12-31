@@ -97,6 +97,11 @@ structure Alloc where
   only an array new-expression creates, [dcl.array]/1, [expr.new]/8; MODEL.md 9.1), which an array delete expression
   deletes and a single-object delete expression does not ([expr.delete]/2). -/
   arrayNew : Bool := false
+  /-- S75: for an array new-expression's storage (`arrayNew`), the array allocation overhead the policy puts before its array
+  object, `arrayCookie` of its element type when it was allocated (DESIGN.md component 1: the Itanium C++ ABI's array cookie,
+  none unless the elements have a non-trivial destructor); 0 for every other allocation. The address of the array object's
+  start is the allocation function's result plus it (`storageBaseAlign`). -/
+  cookie : Nat := 0
   /-- S65: the storage an allocation function with an alignment parameter returned (`operator new(std::size_t,
   std::align_val_t)`, `operator new[](std::size_t, std::align_val_t)` and their nothrow forms, [new.delete.single]/1, /5), with
   the alignment value passed: a deallocation function without an alignment parameter, which every delete-expression of the
@@ -1064,7 +1069,32 @@ where an implementation places it beyond that is unspecified), an array new-expr
 follow the array allocation overhead). -/
 def storageBaseAlign (t : Target) (L : Layouts) (al : Alloc) : Nat :=
   if al.call.isSome || (al.dynamic && !al.arrayNew) then al.storageAlign
+  -- S75: an array new-expression's array object: the allocation function's result (the default new alignment or the alignment
+  -- argument, `Alloc.storageAlign`) plus the policy's array allocation overhead (`Alloc.cookie`), aligned to the greatest power
+  -- of two dividing both; for arrays of char and unsigned char at least the draft's guarantee ([expr.new]'s amount-of-space
+  -- paragraph, `draftCharArrayAlign`, `Formal/CastLife.lean`: `draftCharArrayAlign_dvd`, `alignCase_draft`)
+  else if al.dynamic && al.arrayNew then (if al.cookie == 0 then al.storageAlign else Nat.gcd al.storageAlign al.cookie)
   else (L.sizeAlign t al.ty).2
+
+/-- S75: the largest power of two no greater than `n` (1 for `n` < 2). -/
+def pow2Floor : Nat → Nat
+  | 0 => 1
+  | 1 => 1
+  | n + 2 => 2 * pow2Floor ((n + 2) / 2)
+decreasing_by omega
+
+/-- S75: what the draft guarantees of the alignment of the start of an array of `char` or `unsigned char` of `n` bytes an array
+new-expression creates (not a placement one), for an implementation whose strictest fundamental alignment is `mf`
+(`alignof(std::max_align_t)`, [basic.align]/2): the allocation function's result is aligned for every object without
+new-extended alignment of that size or less ([basic.stc.dynamic.allocation]/3: "if the allocation function is named operator new[],
+the storage is aligned for any object that does not have new-extended alignment and is no larger than the requested size"), and
+[expr.new]'s amount-of-space paragraph: "For arrays of char, unsigned char, and std::byte, the difference between the result of the
+new-expression and the address returned by the allocation function shall be an integral multiple of the strictest fundamental
+alignment requirement of any object type whose size is no greater than the size of the array being created". An object type's size
+is a multiple of its alignment, and every fundamental alignment `a` is that of an object type of size `a` (a class with an
+alignment-specifier), so that strictest alignment is the largest power of two no greater than both `mf` and `n` (1 for an array of
+no elements: none is required). The policy's `storageBaseAlign` is never less (`Formal/CastLife.lean`). -/
+def draftCharArrayAlign (mf n : Nat) : Nat := if n == 0 then 1 else min (pow2Floor mf) (pow2Floor n)
 
 /-- S69: [basic.align]/1 for an object of alignment `algn` at offset `s` of storage whose start the policy aligns to `base` bytes
 (`storageBaseAlign`): `0` aligned whatever the start's address, `1` misaligned whatever it is (undefined), `2` depending on it (a
@@ -1106,6 +1136,20 @@ def viewTarget (p : Ptr) (T : Ty) (arith : Bool) : M (Option Ptr) := do
     | some q => return some (ptrTo L bl.ty b q)
     | none => return none
   | _, _ => return none
+
+/-- S75: storage an allocation function call returned whose object is the array of unsigned char a placement new-expression
+created at its start (S68's `placeFirst`; no implicit object creation's choice, no S68 reuse): an array that can provide storage
+([intro.object]/3) for a non-allocating call's region (`viewChoose`, `nonAllocAt`). -/
+def callUCharArray (bl : Alloc) : Bool :=
+  bl.call.isSome && !bl.noObj && !bl.implicit && bl.reuses.isNone && bl.reusedBy.isNone &&
+    (match unqual bl.ty with | .array _ (.basic .uchar) _ => true | _ => false)
+
+/-- S75: an array of unsigned char `viewChoose` creates no objects in: not within its lifetime, const, in storage an allocation
+function call returned holding other objects than an array a placement new-expression created at its start (`callUCharArray`), or
+in one of S68's reuse chains. Before S75 also an array new-expression's array (`Alloc.dynamic`) and every array in an allocation
+function call's storage (`Formal/CastLife.lean`: `viewArrayBad_old`). -/
+def viewArrayBad (bl : Alloc) : Bool :=
+  !bl.live || bl.const || (bl.call.isSome && !callUCharArray bl) || bl.reuses.isSome || bl.reusedBy.isSome
 
 /-- S70: the stop for a region of a non-allocating call implicit object creation cannot be modelled in. -/
 def viewNope {α : Type} (what : String) : M α :=
@@ -1151,8 +1195,11 @@ def viewChoose (a : Nat) (ty : Ty) (arith : Bool) : M (Option Ptr) := do
     let bl ← getAlloc b
     if b != r || !(match unqual (L.typeAt bl.ty path) with | .array _ (.basic .uchar) _ => true | _ => false) then
       viewNope "the region is not within an array of unsigned char"
-    if !bl.live || bl.const || bl.call.isSome || bl.reuses.isSome || bl.reusedBy.isSome || bl.dynamic then
-      viewNope "the array of unsigned char is not an object with static, automatic or temporary storage duration within its lifetime that is not const"
+    -- S75: an array new-expression's array (`Alloc.dynamic`, `arrayNew`) and the array a placement new-expression created at the
+    -- start of storage an allocation function call returned (`callUCharArray`) too, their starts aligned as the policy guarantees
+    -- (`storageBaseAlign`; before S75 a stop)
+    if viewArrayBad bl then
+      viewNope "the array of unsigned char is not an object within its lifetime that is not const, or is in storage an allocation function returned holding other objects"
     if (← bl.regions.filterM fun x => do let xl ← getAlloc x; pure (xl.live && xl.viewOf.isNone)).length > 0 then
       viewNope "objects a placement new-expression created in a region of the array's storage are there"
     if !(L.unionSteps bl.ty [] path).isEmpty || bl.ended.any (fun q => q.isPrefixOf path || path.isPrefixOf q) ||
@@ -2341,7 +2388,11 @@ def fromVoid (t : Target) (to : Ty) (p : Ptr) : M Ptr := do
         | none => return ← stop (.notYet "a pointer converted from void* to a type of which no object pointer-interconvertible with the object it points to exists, in storage an allocation function returned, where implicit object creation could have created one ([intro.object]/14, /16), is not in the reference yet")
     -- an address that does not satisfy the alignment of the type gives an unspecified
     -- pointer value; that of an allocation with a weaker alignment depends on where it is
-    if ptrOffset t L a.ty p % al != 0 || (L.sizeAlign t a.ty).2 < al then
+    -- S75: an array new-expression's array object's start aligned as the policy guarantees it (`storageBaseAlign`: for arrays of
+    -- char and unsigned char at least as [expr.new] does)
+    let mis := if a.dynamic && a.arrayNew then alignCase (storageBaseAlign t L a) al (ptrOffset t L a.ty p) != 0
+      else ptrOffset t L a.ty p % al != 0 || (L.sizeAlign t a.ty).2 < al
+    if mis then
       stop (.unspecified "a pointer converted from void* to a type whose alignment the address may not satisfy [expr.static.cast]/12")
     else
       match objectPath p with
@@ -4114,6 +4165,16 @@ def deleteArrayReuse (a : Nat) (al : Alloc) : M Bool := do
     if (← getAlloc (← regionBase a).1).arrayNew then
       stop (.notYet "an array delete expression of an array a placement new-expression created in a region of an array new-expression's storage is not in the reference yet")
     return true
+  -- S75: an array of unsigned char that provided storage ([intro.object]/3) for the objects a reuse created, nested within it
+  -- ([intro.object]/4): its elements whose storage they occupy ended their lifetimes ([basic.life]/2, /3's note), the array is
+  -- within its lifetime, and the operand, a pointer to its first element, is the pointer value its new-expression resulted in
+  -- (/2's footnote); the elements have no destructor ([expr.delete]/6), and the objects created in it end with its storage
+  -- ([basic.life]/1.4; `kill`'s regions). MODEL.md 9.1's S75 [I], docs/UNCLEAR.md.
+  -- So also an array whose elements are within their lifetimes, the objects ended by reuses all within them (an array of unsigned
+  -- char member providing the storage): the elements' destruction checks what is ended within them (`destroyObj`).
+  let uchar := match unqual al.ty with | .array _ (.basic .uchar) _ => true | _ => false
+  if endedCase al [] == none && al.ended.all (fun q => uchar || q.length ≥ 2) then
+    return false
   if (al.reused.contains [] && !al.partly.contains []) || al.reused.contains [0] then
     ub "[basic.life]/7" "a pointer to an object whose storage a placement new-expression reused for an object not nested within it, its lifetime ended ([basic.life]/2), used as the operand of a delete-expression"
   stop (.notYet "an array delete expression of an array part of whose storage a placement new-expression reused for an object not nested within it is not in the reference yet")
@@ -4257,7 +4318,9 @@ def nonAllocAt (n : Nat) (p : Ptr) (b : Nat) (arr : Bool) : M Ptr := do
   if p == .whole b [] false && bl.call.isSome && bl.noObj then
     if n ≤ storageSize t L bl then return p
     viewNope s!"the region ({n} bytes) extends beyond the storage an allocation function returned"
-  if bl.call.isSome then
+  -- S75: but the array of unsigned char a placement new-expression created at its start (`callUCharArray`), whose region `viewChoose`
+  -- chooses in
+  if bl.call.isSome && !callUCharArray bl then
     viewNope "the pointer argument points into storage an allocation function returned holding objects implicit object creation or a placement new-expression created"
   if bl.reuses.isSome || bl.reusedBy.isSome then
     viewNope "the storage is that of an allocation function call a placement new-expression reused at its start (S68)"
@@ -5254,8 +5317,10 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
           -- not observable in the subset: DESIGN.md component 1); its bytes indeterminate until the initialization writes them
           let a ← allocRaw ty (noCells L ty)
           let al ← getAlloc a
+          -- S75: the policy's array allocation overhead before the array object (`Alloc.cookie`, `storageBaseAlign`)
+          let ck := arrayCookie c.prog L (← get).target et
           modify fun s => { s with allocs := s.allocs.set! a { al with dynamic := true, arrayNew := true, indet := List.range (n * per),
-                                                                          align := alignV } }
+                                                                          align := alignV, cookie := ck } }
           pure (a, [], false)
       let aty := (← getAlloc a).ty
       -- the cell of the array object's first scalar (0 for an allocation of its own)
