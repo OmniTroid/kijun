@@ -10,12 +10,13 @@ import Cxx.Eval.Machine
 - `encode_byte0`, `byteValue_congruent`: the value a glvalue of type `char` or `unsigned char` reads of byte 0 of an integer,
   `bool` or enumeration object is the value of that type congruent to the object's value ([conv.lval]/3.4, CWG2901): the
   policy's byte order meets the draft's rule where the draft gives one.
-- `decode_opaque`: bytes one of which is opaque give no value (padding, a pointer's, a bit-field's, ended storage).
+- `decode_opaque`: bytes one of which is opaque, and none indeterminate, give no value (a pointer's, ended storage; S81 restated),
+  `decode_indet`: one of which is indeterminate an indeterminate value ([basic.indet]/1's rule, S81).
 
 And of the machine's use (`Machine.lean`, S80 steps 3 to 5):
 
 - `decodesAt_indet`, `decodesAt_err`, `decodesAt_class`: `viewChoose`'s cases of bytes all indeterminate or all erroneous (`bytesState`
-  0 and 1) are S76's, and objects of class types are created as S76 created them.
+  0 and 1) are S76's, and objects of class types are created as S76 created them only in those cases (S81 restated).
 - `createdCells_val`, `createdCells_opaque`, `createdCells_invalid`: a creation over bytes with a value representation gives the
   decoded value, over a region with an opaque byte keeps S76's mark (`Alloc.repr`), and a `bool` over a byte other than 0 and 1 holds
   that byte, which `invalidBool` finds when read.
@@ -96,9 +97,10 @@ theorem decode_vals (t : Target) (L : Layouts) (ty : Ty) (b : Basic) (ns : List 
     | nil => simp at hn; omega
     | cons y ys => exact ⟨y, ys, rfl⟩
   have h0 : (size t L ty == 0) = false := by simp; omega
-  have hi : ((y :: ys).map Byte.val).all (· == .indet) = false := by simp
-  have he : ((y :: ys).map Byte.val).all (· == .err) = false := by simp
-  simp only [decode, hb, List.length_map, hn, bne_self_eq_false, Bool.false_or, h0, hi, he, all_isVal, map_byteNat]
+  have hi : ((y :: ys).map Byte.val).any (· == .indet) = false := by simp
+  have ho : ((y :: ys).map Byte.val).any (· == .opaque) = false := by simp
+  have he : ((y :: ys).map Byte.val).any (· == .err) = false := by simp
+  simp only [decode, hb, List.length_map, hn, bne_self_eq_false, Bool.false_or, h0, hi, ho, he, map_byteNat]
   rfl
 
 theorem cast_pow2 (k : Nat) : ((2 : Int) ^ k) = (((2 : Nat) ^ k : Nat) : Int) := by
@@ -209,20 +211,26 @@ end Cxx.Repr
 
 namespace Cxx.Repr
 
-/-- `decode` of bytes one of which is opaque gives no value. -/
-theorem decode_opaque (t : Target) (L : Layouts) (ty : Ty) (bs : List Byte) (h : Byte.opaque ∈ bs) :
+/-- `decode` of bytes one of which is opaque, and none indeterminate, gives no value (S81: restated, an indeterminate byte making
+the value indeterminate by [basic.indet]/1's rule). -/
+theorem decode_opaque (t : Target) (L : Layouts) (ty : Ty) (bs : List Byte) (h : Byte.opaque ∈ bs) (hi : Byte.indet ∉ bs) :
     decode t L ty bs = .opaque := by
   unfold decode
   split
   · rfl
-  · have hi : bs.all (· == .indet) = false := by
-      rw [List.all_eq_false]; exact ⟨_, h, by decide⟩
-    have he : bs.all (· == .err) = false := by
-      rw [List.all_eq_false]; exact ⟨_, h, by decide⟩
-    have hv : bs.all isVal = false := by
-      rw [List.all_eq_false]; exact ⟨_, h, by decide⟩
-    simp only [hi, he, hv]
+  · have hi' : bs.any (· == .indet) = false := by
+      rw [List.any_eq_false]; intro b hb hb'; exact hi (by simp at hb'; exact hb' ▸ hb)
+    have ho : bs.any (· == .opaque) = true := List.any_eq_true.mpr ⟨_, h, by decide⟩
+    simp only [hi', ho]
     split <;> simp
+
+/-- S81: `decode` of bytes one of which is indeterminate gives an indeterminate value, whatever the others ([basic.indet]/1). -/
+theorem decode_indet (t : Target) (L : Layouts) (ty : Ty) (b : Basic) (bs : List Byte) (hb : reprBasic L ty = some b)
+    (hn : bs.length = size t L ty) (hpos : 0 < size t L ty) (h : Byte.indet ∈ bs) :
+    decode t L ty bs = .indet := by
+  have h0 : (size t L ty == 0) = false := by simp; omega
+  have hi : bs.any (· == .indet) = true := List.any_eq_true.mpr ⟨_, h, by decide⟩
+  simp [decode, hb, hn, h0, hi]
 
 end Cxx.Repr
 
@@ -232,7 +240,9 @@ namespace Cxx.Eval
 get no decoded value, nor do objects of a class type. -/
 theorem decodesAt_indet (L : Layouts) (T : Ty) : decodesAt L 0 T = false := rfl
 theorem decodesAt_err (L : Layouts) (T : Ty) : decodesAt L 1 T = false := rfl
-theorem decodesAt_class (L : Layouts) (st : Nat) (c : Lookup.ClassId) : decodesAt L st (.classT c) = false := by
+/-- S81 (restated): objects of a class type are created as S76 created them only over bytes all indeterminate or all erroneous;
+otherwise each scalar subobject gets its decoded value (`createdObjCells`). -/
+theorem decodesAt_class (L : Layouts) (st : Nat) (c : Lookup.ClassId) : decodesAt L st (.classT c) = (st == 2) := by
   simp [decodesAt, Repr.reprBasic]
 
 /-- A created object of a scalar type over bytes with a value representation gets that value (`createdCells`, reading (a),
@@ -244,9 +254,10 @@ theorem createdCells_val (t : Target) (L : Layouts) (T : Ty) (bytes : List Repr.
 
 /-- ... and over a region with an opaque byte keeps S76's mark (`Alloc.repr`, its read a stop). -/
 theorem createdCells_opaque (t : Target) (L : Layouts) (T : Ty) (bytes : List Repr.Byte) (cnt k : Nat) (hk : k < cnt)
-    (h : Repr.Byte.opaque ∈ (bytes.drop (k * Repr.size t L T)).take (Repr.size t L T)) :
+    (h : Repr.Byte.opaque ∈ (bytes.drop (k * Repr.size t L T)).take (Repr.size t L T))
+    (hi : Repr.Byte.indet ∉ (bytes.drop (k * Repr.size t L T)).take (Repr.size t L T)) :
     (createdCells t L T bytes cnt)[k]? = some (none, true, true) := by
-  simp [createdCells, hk, Repr.decode_opaque _ _ _ _ h]
+  simp [createdCells, hk, Repr.decode_opaque _ _ _ _ h hi]
 
 /-- A `bool` over a byte that is no value representation of `bool` holds that byte's value, which `invalidBool` finds (its read
 undefined, [conv.lval]/3.3) ... -/

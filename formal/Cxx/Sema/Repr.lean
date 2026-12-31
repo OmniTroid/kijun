@@ -98,23 +98,25 @@ inductive Decoded where
   /-- [conv.lval]/3: "the bits in the value representation ... are not valid for the object's type": no value of the type has
   them (a `bool` byte other than 0 and 1), with the bytes' value. -/
   | invalid : Nat → Decoded
-  /-- Bytes the machine does not know, a type whose representation is not modelled, or bytes of which some are indeterminate
-  or erroneous and others not (which [bit.cast]/2 would make undefined or erroneous bit by bit; not modelled). -/
+  /-- Bytes the machine does not know, or a type whose representation is not modelled. -/
   | opaque
   deriving DecidableEq, Repr
 
 /-- The value of type `ty` with the object representation `bs` (`sizeof(ty)` bytes), by [bit.cast]/2's rule, which
-[obj.lifetime]/5 also uses: known bytes give the value with that value representation, or none (`invalid`); bytes that are all
-indeterminate (erroneous) an indeterminate (erroneous) value. -/
+[obj.lifetime]/5 also uses: known bytes give the value with that value representation, or none (`invalid`); S81: by [basic.indet]/1,
+an indeterminate byte an indeterminate value, else an erroneous byte an erroneous value (S80: all of them). -/
 def decode (t : Target) (L : Layouts) (ty : Ty) (bs : List Byte) : Decoded :=
   let n := size t L ty
   match reprBasic L ty with
   | none => .opaque
   | some b =>
     if bs.length != n || n == 0 then .opaque
-    else if bs.all (· == .indet) then .indet
-    else if bs.all (· == .err) then .err
-    else if !bs.all isVal then .opaque
+    -- S81: [basic.indet]/1's rule, any indeterminate byte (an indeterminate bit of the value representation) making the value
+    -- indeterminate, else any byte the machine does not know making it not known, else any erroneous byte erroneous (before S81
+    -- all indeterminate or all erroneous bytes only, a mix not known)
+    else if bs.any (· == .indet) then .indet
+    else if bs.any (· == .opaque) then .opaque
+    else if bs.any (· == .err) then .err
     else
       let x := bytesNat t (bs.map byteNat)
       if b == .bool then (if x ≤ 1 then .val x else .invalid x)

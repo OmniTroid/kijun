@@ -7928,8 +7928,11 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
               let dc ← defaultCtor env ci
               let e ← if dc.inh.isSome then inheritExpr env ci dc [] .unset else pure (.ctor id dc.fn [] .unset)
               pure { e := e, ty := ty, cat := .prvalue, const := prvalueConst c ty }
-            -- otherwise zero-initialization, then default-initialization
-            else do pure { e := .build ty (← dmiInits env 1000 ty []), ty := ty, cat := .prvalue, const := prvalueConst c ty }
+            -- otherwise zero-initialization, then default-initialization; S81: the zero-initialization of the object as a whole
+            -- first in the list (`Eval.zeroInitMarked`), which zeroes its padding bits ([dcl.init.general]/5), as distinct from the
+            -- machine's zero-initialization before an aggregate initialization, which [dcl.init.aggr] does not perform
+            else do pure { e := .build ty (([], .zero ty) :: (← dmiInits env 1000 ty [])), ty := ty, cat := .prvalue,
+                           const := prvalueConst c ty }
           | none => err env "the type is incomplete"
         | .basic .void => err env "void() is not in the reference yet"
         | _ => pure { e := zeroValue env ty, ty := ty, cat := .prvalue }
@@ -10766,9 +10769,9 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
   -- [namespace.udecl]/2, /13: the constructors it inherits
   let env ← inheritCtors env d info ctors
   -- S68: whether it is an implicit-lifetime class ([class.prop]/8), its constructors inherited or not, for the machine's
-  -- implicit object creation (`ClassLayout.implicitLifetime`)
+  -- implicit object creation (`ClassLayout.implicitLifetime`); S81: and whether it is an aggregate (`ClassLayout.aggregate`)
   let env := { env with classes := env.classes.map fun ci =>
-    if ci.id == info.id then { ci with layout := { ci.layout with implicitLifetime := ci.implicitLifetime } } else ci }
+    if ci.id == info.id then { ci with layout := { ci.layout with implicitLifetime := ci.implicitLifetime, aggregate := ci.aggregate } } else ci }
   -- a copy constructor that is not trivial and not deleted, implicitly declared or defaulted,
   -- copies member by member ([class.copy.ctor]/15): each such function has a definition of its own
   let copyDef (env : Env) (c : CtorInfo) : Except Err Env := do

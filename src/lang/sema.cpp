@@ -3498,8 +3498,13 @@ struct Sema {
         out = R{ve, ty, false, false, false};
         return true;
       }
-      // otherwise zero-initialization, then default-initialization
+      // otherwise zero-initialization, then default-initialization; S81: the zero-initialization of the object as a whole
+      // first in the list (zeroInitMarked in Machine.lean), which zeroes its padding bits ([dcl.init.general]/5), as distinct
+      // from the machine's zero-initialization before an aggregate initialization, which [dcl.init.aggr] does not perform
       Vec<TInit> v;
+      u32 z = mk(TK::Zero);
+      prog.exprs[z].value = ty;
+      v.push(at(Path(), z));
       bool good = dmiInits(ty, Path(), v);
       if (good) out = R{build(ty, v.p, v.n), ty, false, false, false};
       free(v.p);
@@ -9270,7 +9275,10 @@ struct Sema {
       }
       bool il = (ic.aggregate && !ic.userDtor) || ((ic.trivialDefault || (ic.trivialCopy && copyOk)) && ic.trivialDtor && !ic.dtorDeleted);
       for (u32 i = 0; i < L.classes.n; i++)
-        if (L.classes[i].id == d.id) L.classes[i].implicitLifetime = il;
+        if (L.classes[i].id == d.id) {
+          L.classes[i].implicitLifetime = il;
+          L.classes[i].aggregate = ic.aggregate;   // S81
+        }
     }
     // a copy constructor that is not trivial and not deleted, implicitly declared or defaulted,
     // copies member by member ([class.copy.ctor]/15): each such function has a definition of its own

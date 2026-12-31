@@ -11,6 +11,19 @@ import Formal.ObjRepr
 - `ofBits_err`: one with an erroneous bit and no indeterminate or unknown bit is erroneous.
 - `pad_zero_bit`: the padding state of static storage and of zero-initialization gives zero bits.
 - `regionBytesP_old`: without bit-fields and with every padding state unknown, the bytes are S80's (`regionBytes`).
+- `leafBit_field_iff`: a bit-field leaf holds exactly its `w` bits from bit `sh` of its first byte.
+
+And of the machine's use (`Machine.lean`, S81 steps 3 to 5):
+
+- `padAt_obtained`, `padAt_static`, `padAt_latest`, `padAt_unknown`: the padding state is the storage's when obtained (zero for static
+  storage duration) until a range changes it, the latest range winning (a zero-initialization's zero), and not known where an object of
+  the allocation ended its lifetime.
+- `zeroInitMarked_valueInit`, `itemPaths_marks`: a value-initialization's list is marked, and the steps of construction and full-expression
+  marks are no items for `trickPad`.
+- `leafOf_plain`, `bitFieldOf_isSome`: a leaf that is no bit-field is S80's, and `bitFieldOf` agrees with `isBitFieldAt`, so without
+  bit-fields `byteAt`'s bytes are S80's (with `regionBytesP_old` where the padding state is not known).
+- `cellOfDecoded_val`, `cellOfDecoded_indet`, `cellOfDecoded_opaque`, `createdObjCells_part`: a class created over bytes gives each scalar
+  subobject (no bit-field, its cell written once) the cell of `decode` of its bytes.
 -/
 namespace Cxx.Repr
 
@@ -187,3 +200,108 @@ theorem regionBytesP_old (t : Target) (L : Layouts) (leaves : List Leaf) (s e : 
     rw [this]; exact ofBits_opaque8
 
 end Cxx.Repr
+
+namespace Cxx.Repr
+
+/-- A bit-field leaf holds exactly the `w` bits from bit `sh` of the byte at its offset (the bits `bitValue`'s store writes,
+counted by `Layouts.fieldStep` from the least significant bit). -/
+theorem leafBit_field_iff (t : Target) (L : Layouts) (lf : Leaf) (sh w i : Nat) (hf : lf.field = some (sh, w)) :
+    (leafBit t L lf i).isSome = (8 * lf.off + sh ≤ i && i < 8 * lf.off + sh + w) := by
+  simp only [leafBit, hf]
+  split <;> simp_all
+
+end Cxx.Repr
+
+namespace Cxx.Eval
+
+/-- The padding state of storage obtained (no later range): its state then, where the machine knows it. -/
+theorem padAt_obtained (a : Alloc) (x : Nat) (hk : padKnown a = true) (hp : a.pads = []) : padAt a x = a.pad := by
+  simp [padAt, hk, hp]
+
+/-- A static allocation's padding bytes are zero until a later range changes them ([basic.start.static]/2). -/
+theorem padAt_static (a : Alloc) (x : Nat) (hk : padKnown a = true) (hp : a.pads = []) (hz : a.pad = .zero) :
+    padAt a x = .zero := by
+  rw [padAt_obtained a x hk hp, hz]
+
+/-- The latest range holding a byte gives its padding state: a zero-initialization's zero ([dcl.init.general]/5). -/
+theorem padAt_latest (a : Alloc) (lo hi x : Nat) (p : Repr.Pad) (hk : padKnown a = true) (h1 : lo ≤ x) (h2 : x < hi) :
+    padAt { a with pads := (lo, hi, p) :: a.pads } x = p := by
+  have hk' : padKnown { a with pads := (lo, hi, p) :: a.pads } = true := by simpa [padKnown] using hk
+  simp [padAt, hk', h1, h2]
+
+/-- Where the machine does not know the storage (an object in it ended its lifetime), every padding state is opaque. -/
+theorem padAt_unknown (a : Alloc) (x : Nat) (hk : padKnown a = false) : padAt a x = .opaque := by
+  simp [padAt, hk]
+
+/-- A value-initialization's list, as semantic analysis writes it, is marked (`zeroInitMarked`), and so the machine zeroes the
+padding of the object it initializes. -/
+theorem zeroInitMarked_valueInit (ty : Ty) (inits : List (List Nat × TExpr)) :
+    zeroInitMarked ty (([], .zero ty) :: inits) = true := by
+  simp [zeroInitMarked]
+
+/-- The steps of construction and the marks of full-expressions are no items for `trickPad`. -/
+theorem itemPaths_marks (p : List Nat) (rest : List (List Nat × TExpr)) :
+    itemPaths ((p, .fullStart) :: rest) = itemPaths rest ∧ itemPaths ((p, .fullEnd) :: rest) = itemPaths rest ∧
+      itemPaths ((p, .endActive) :: rest) = itemPaths rest := by
+  simp [itemPaths]
+
+/-- A non-bit-field object's leaf is S80's (no `field`), so without bit-fields the bytes are S80's (`Repr.regionBytesP_old`). -/
+theorem leafOf_plain (L : Layouts) (al : Alloc) (o : RegionObj) (h : bitFieldOf L al.ty o.path = none) :
+    regionLeaves.leafOf L al o =
+      { off := o.off, ty := o.ty, val := (cellScalar al (L.cellIndex al.ty o.path)).1,
+        plain := (match o.ty with | .ref .. => false | _ => true) } := by
+  unfold regionLeaves.leafOf; rw [h]; rfl
+
+/-- `bitFieldOf` is `isBitFieldAt` with the bits: one is some exactly where the other is true. -/
+theorem bitFieldOf_isSome (L : Layouts) (root : Ty) (path : List Nat) :
+    (bitFieldOf L root path).isSome = isBitFieldAt L root path := by
+  unfold bitFieldOf isBitFieldAt
+  split
+  · rfl
+  · split
+    · rename_i id _
+      cases h : L.cls? id <;> simp [h]
+    · rfl
+
+/-- The cell of a scalar with a decoded value holds it, unmarked (as S80's `createdCells`). -/
+theorem cellOfDecoded_val (v : Int) : cellOfDecoded (.val v) = (some (.int v), false, false) := rfl
+theorem cellOfDecoded_indet : cellOfDecoded .indet = (none, true, false) := rfl
+theorem cellOfDecoded_opaque : cellOfDecoded .opaque = (none, true, true) := rfl
+
+theorem foldl_set_other {α β : Type} (f : β → Nat) (g : β → α) (xs : List β) (acc : Array α) (j : Nat)
+    (h : ∀ x ∈ xs, f x ≠ j) : (xs.foldl (fun a x => a.set! (f x) (g x)) acc)[j]? = acc[j]? := by
+  induction xs generalizing acc with
+  | nil => rfl
+  | cons y ys ih =>
+    simp only [List.foldl_cons]
+    rw [ih _ (fun x hx => h x (by simp [hx]))]
+    have := h y (by simp)
+    simp [Array.set!, Array.getElem?_setIfInBounds, this]
+
+theorem foldl_set_size {α β : Type} (f : β → Nat) (g : β → α) (xs : List β) (acc : Array α) :
+    (xs.foldl (fun a x => a.set! (f x) (g x)) acc).size = acc.size := by
+  induction xs generalizing acc with
+  | nil => rfl
+  | cons y ys ih => simp only [List.foldl_cons]; rw [ih]; simp [Array.set!]
+
+theorem foldl_setIf_size {α β : Type} (f : β → Nat) (g : β → α) (xs : List β) (acc : Array α) :
+    (xs.foldl (fun a x => a.setIfInBounds (f x) (g x)) acc).size = acc.size := by
+  induction xs generalizing acc with
+  | nil => rfl
+  | cons y ys ih => simp only [List.foldl_cons]; rw [ih]; simp
+
+/-- `createdObjCells` of one object of a class type gives the cell of each scalar subobject that is no bit-field and whose cell no
+later part writes the `decode` of its bytes in the region ([obj.lifetime]/5's values, reading (a), MODEL.md 9.4's S81 [I]). -/
+theorem createdObjCells_part (t : Target) (L : Layouts) (T : Ty) (leaves : List Repr.Leaf) (pad : Nat → Repr.Pad) (s : Nat)
+    (ps qs : List (List Nat × Ty × Nat × Option (Nat × Nat))) (q : List Nat) (ty : Ty) (off : Nat)
+    (hparts : scalarParts t L 1000 [] T 0 = ps ++ (q, ty, off, none) :: qs)
+    (hq : ∀ x ∈ qs, L.cellIndex T x.1 ≠ L.cellIndex T q) (hlt : L.cellIndex T q < L.cellCount T) :
+    (createdObjCells t L T leaves pad s 1)[L.cellIndex T q]? =
+      some (cellOfDecoded (Repr.decode t L ty
+        (Repr.regionBytesP t L leaves pad (s + off) (s + off + Repr.size t L ty)))) := by
+  simp only [createdObjCells, List.range_one, List.flatMap_cons, List.flatMap_nil, List.append_nil, Nat.zero_mul,
+    Nat.add_zero, hparts, List.foldl_append, List.foldl_cons, Array.getElem?_toList]
+  rw [foldl_set_other _ _ qs _ _ hq]
+  simp [Array.set!, Array.getElem?_setIfInBounds, createdObjCells.partDecoded, foldl_setIf_size, hlt]
+
+end Cxx.Eval

@@ -221,6 +221,10 @@ structure ClassLayout where
   whose bit-fields start at bit 0 of offset 0) reads as 0. The storage walks of the machine's reuse of storage read it
   (`Eval.overlapObjs`: the bytes a bit-field occupies in part, [intro.memory]/3, [intro.object]/8). -/
   bitShifts : List Nat := []
+  /-- S81: an aggregate ([dcl.init.aggr]/1; `Elab.ClassInfo.aggregate`): the machine's zero-initialization before an aggregate
+  initialization (`Eval.trickPad`) leaves its padding as it was, which [dcl.init.aggr] does not zero-initialize, but zeroes that of
+  a class that is not one, value-initialized from `{}` ([dcl.init.general]/9). -/
+  aggregate : Bool := false
 
 namespace ClassLayout
 /-- The cells of a base class subobject of the class, its non-virtual part. -/

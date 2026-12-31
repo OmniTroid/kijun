@@ -78,15 +78,17 @@ inline Decoded decode(const Target& t, const Types& types, const Layouts& L, Typ
   if (!reprBasic(types, L, ty, b)) return d;
   u32 sz = (u32)sizeOf(t, types, L, ty);
   if (n != sz || sz == 0 || sz > 8) return d;
-  bool allI = true, allE = true, allV = true;
+  // S81: [basic.indet]/1's rule: any indeterminate byte makes the value indeterminate, else any byte the machine does not know
+  // not known, else any erroneous byte erroneous (S80: all of them)
+  bool anyI = false, anyO = false, anyE = false;
   for (u32 k = 0; k < n; k++) {
-    allI = allI && bs[k].k == BK::Indet;
-    allE = allE && bs[k].k == BK::Err;
-    allV = allV && bs[k].k == BK::Val;
+    anyI = anyI || bs[k].k == BK::Indet;
+    anyO = anyO || bs[k].k == BK::Opaque;
+    anyE = anyE || bs[k].k == BK::Err;
   }
-  if (allI) { d.k = DK::Indet; return d; }
-  if (allE) { d.k = DK::Err; return d; }
-  if (!allV) return d;
+  if (anyI) { d.k = DK::Indet; return d; }
+  if (anyO) return d;
+  if (anyE) { d.k = DK::Err; return d; }
   u64 x = 0;
   for (u32 k = 0; k < n; k++) {
     u32 sh = t.littleEndian ? k : n - 1 - k;

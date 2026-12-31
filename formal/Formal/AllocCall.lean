@@ -105,7 +105,7 @@ namespace Eval
 theorem allocStorage_spec (n : Nat) (arr : Bool) (al : Option Nat) (s : State) :
     (allocStorage n arr al).run s =
       .ok s.allocs.size { s with allocs := s.allocs.push { ty := .basic .void, live := true, cells := #[], call := some (n, arr),
-                                                           noObj := true, align := al } } := by
+                                                           noObj := true, align := al, pad := .indet } } := by
   simp [allocStorage, get, getThe, MonadStateOf.get, EStateM.get, set, MonadStateOf.set, EStateM.set, bind, EStateM.bind,
     pure, EStateM.pure, EStateM.run]
 
@@ -114,7 +114,7 @@ theorem allocStorage_noObj (n : Nat) (arr : Bool) (al : Option Nat) (s s' : Stat
     ∃ a, s'.allocs[i]? = some a ∧ a.noObj = true ∧ a.live = true ∧ a.call = some (n, arr) ∧ a.cells = #[] := by
   rw [allocStorage_spec] at h
   cases h
-  exact ⟨{ ty := .basic .void, live := true, cells := #[], call := some (n, arr), noObj := true, align := al }, by simp, rfl,
+  exact ⟨{ ty := .basic .void, live := true, cells := #[], call := some (n, arr), noObj := true, align := al, pad := .indet }, by simp, rfl,
     rfl, rfl, rfl⟩
 
 theorem liveAlloc_noObj (i : Nat) (s : State) (a : Alloc) (h : s.allocs[i]? = some a) (hl : a.live = true)

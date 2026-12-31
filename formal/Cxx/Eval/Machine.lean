@@ -204,6 +204,19 @@ structure Alloc where
   the policy aligns its start to the larger of it and its type's (`storageBaseAlign`, DESIGN.md component 1), as [dcl.align]/4
   requires and nothing more. Set with its other properties at the end of its initialization (`markConst`). -/
   declAlign : Nat := 0
+  /-- S81: the state of the padding bits of its storage when it was obtained (MODEL.md 9.1's S81 [D]): zero for static storage
+  duration ([basic.start.static]/2: zero-initialized, [dcl.init.general]/5: "its padding bits are initialized to zero bits"),
+  erroneous for a variable or parameter with automatic storage duration and indeterminate for storage of dynamic storage duration
+  a new-expression or an allocation function call obtained ([basic.indet]/1: "the bytes comprising the storage for the object have
+  the following initial value"); not known (opaque) for every other allocation (temporaries, whose storage duration CWG1634 leaves
+  open, the exception object, region allocations, the constant mode's). Padding retains it "until that value is replaced"
+  ([basic.indet]/1) except where `pads` says otherwise. -/
+  pad : Repr.Pad := .opaque
+  /-- S81: the byte ranges `[lo, hi)` of its storage whose padding state changed since it was obtained, the latest first: zeroed
+  by a zero-initialization (`padZero`), or not known where the machine cannot tell what replaced it (a union's active member
+  changing, a copy of a union, which copies the object representation, [class.copy.ctor]/15, a placement new-expression reusing
+  storage, a zero step of the machine that may or may not be a zero-initialization; `padUnknown`). -/
+  pads : List (Nat × Nat × Repr.Pad) := []
 
 /-- S67: the alignment the storage an allocation function without an alignment parameter returns has
 ([basic.stc.dynamic.allocation]/3: at least that of every object without new-extended alignment of the requested size, or no
@@ -626,6 +639,46 @@ def getAlloc (i : Nat) : M Alloc := do
   match (← get).allocs[i]? with
   | some a => pure a
   | none => stop (.internal "bad allocation")
+
+/-- S81: whether the machine knows the padding state of allocation `a`'s storage (`Alloc.pad`, `Alloc.pads`; MODEL.md 9.1's S81 [D]):
+not where an object in it ended its lifetime (`Alloc.ended`: a destructor or pseudo-destructor call, a reuse, an exception leaving a
+placement new-expression's initialization, a subobject implicit object creation did not begin), whose storage's bytes the draft
+does not settle (S80's ended-storage question, docs/UNCLEAR.md), nor for a region allocation or the allocations of S68, S70 and S71
+that stand for storage of others. A storage root's region allocations (`Alloc.regions`) leave it known: one whose object overlaps
+an object of the root ended it (S69's `endOverlapping`), one within an array of unsigned char providing storage ended its elements
+(S80's [I]), and one a non-allocating call's region stands for changes no byte until implicit object creation chooses (S70). -/
+def padKnown (a : Alloc) : Bool :=
+  a.ended.isEmpty && a.vacant.isEmpty && a.reused.isEmpty && a.partly.isEmpty && a.unbegun.isEmpty && a.region.isNone &&
+    a.reuses.isNone && a.reusedBy.isNone && a.viewOf.isNone && a.around.isNone && a.aroundOf.isNone
+
+/-- S81: the padding state of byte `x` of allocation `a`'s storage: the latest range of `Alloc.pads` holding it, else the state the
+storage had when obtained (`Alloc.pad`); opaque where the machine does not know it (`padKnown`). -/
+def padAt (a : Alloc) (x : Nat) : Repr.Pad :=
+  if !padKnown a then .opaque
+  else match a.pads.find? (fun (lo, hi, _) => lo ≤ x && x < hi) with
+    | some (_, _, p) => p
+    | none => a.pad
+
+/-- S81: the padding state of the bytes `[lo, hi)` of allocation `i`'s storage becomes `p`. -/
+def setPads (i lo hi : Nat) (p : Repr.Pad) : M Unit := do
+  if hi ≤ lo then return
+  let al ← getAlloc i
+  modify fun s => { s with allocs := s.allocs.set! i { al with pads := (lo, hi, p) :: al.pads } }
+
+/-- S81: whether every byte of `[lo, hi)` of `a`'s storage has zero padding bits (`padAt`; beyond 65536 bytes a sufficient test:
+the storage's when obtained, and every later range overlapping them, zero). -/
+def padAllZero (a : Alloc) (lo hi : Nat) : Bool :=
+  if hi - lo ≤ 65536 then (List.range (hi - lo)).all fun k => padAt a (lo + k) == .zero
+  else padKnown a && a.pad == .zero && a.pads.all fun (l, h, p) => p == .zero || h ≤ lo || hi ≤ l
+
+/-- S81: the padding state after a zero step of the machine over the bytes `[lo, hi)` of allocation `i` that may or may not be a
+zero-initialization ([dcl.init.general]/5: "its padding bits are initialized to zero bits"): padding that was zero stays zero, any
+other becomes not known (MODEL.md 9.1's S81 [D]: the machine's zero steps also stand for the value-initialization of members,
+which leaves an aggregate's padding as it was). -/
+def padMaybeZero (i lo hi : Nat) : M Unit := do
+  let al ← getAlloc i
+  if padAllZero al lo hi then return
+  setPads i lo hi .opaque
 
 /-- The complete object of allocation `a` is a const object from now on, its initialization complete
 ([dcl.type.cv]/4; [class.ctor.general]/4: after the constructor of the most derived object ends). -/
@@ -1238,6 +1291,16 @@ def partSize (t : Target) (L : Layouts) : Part → Ty → Nat
   | .base, ty => (L.sizeAlign t ty).1
   | .bits sh w, _ => (sh + w + 7) / 8
 
+/-- S81: the bytes `[lo, hi)` of allocation `i`'s storage, of the subobject at `path`: its offset, and its size, a base class
+subobject's its class's non-virtual size (`partSize`'s `base`, S74's [I]: it does not occupy its tail padding). -/
+def subRange (t : Target) (L : Layouts) (root : Ty) (path : List Nat) : Nat × Nat :=
+  let lo := L.offsetOf t root path
+  let ty := L.typeAt root path
+  let isBase := match path.getLast? with
+    | some k => L.baseStepAt root path.dropLast k
+    | none => false
+  (lo, lo + partSize t L (if isBase then .base else .obj) ty)
+
 /-- S74: the subobjects of an object of class `c` at path `path` and offset `off` of the storage root, which is `nv` a base class
 subobject (its non-virtual part), for the storage walks: its base class subobjects but the places of its virtual base classes
 (`ClassLayout.isVirtualSlot`: no storage of their own in the object), at their offsets (`base`); its non-static data members, a
@@ -1260,6 +1323,50 @@ def unionKid (c : ClassLayout) (k : Nat) (mt : Ty) (path : List Nat) (off : Nat)
     match c.widths.getD k none with
     | some w => .bits (c.bitShifts.getD k 0) w
     | none => .obj)
+
+/-- S81: the paths of the items of a list of initializations that initialize a subobject (or the object) as a whole or are
+S65's mark of one a user-provided constructor initializes; not the steps of construction, full-expression marks and records. -/
+def itemPaths (inits : List (List Nat × TExpr)) : List (List Nat) :=
+  (inits.filter fun (_, e) => match e with
+    | .fullStart | .fullEnd | .done .. | .setState .. | .setDynamic .. | .endActive => false
+    | _ => true).map (·.1)
+
+/-- S81: the padding state after the machine's zero-initialization of the object at `base` (of type `root`'s subobject there) of
+allocation `i` before an aggregate initialization by a list whose items initialize the subobjects at `items` (paths from that
+object; `itemPaths`), which [dcl.init.aggr] does not perform for the aggregate (MODEL.md 9.1's S81 [D]; `Env.zeroSplit`,
+`buildZeroes`): an aggregate's padding keeps its state, its elements walked ([dcl.init.aggr]/5: each element not explicitly
+initialized is copy-initialized from its default member initializer or from `{}`); a class that is not an aggregate and that no item
+initializes as a whole is value-initialized from `{}` ([dcl.init.list]/3.5, [dcl.init.general]/9: zero-initialized, as a class
+whose default constructor is user-provided is initialized as a whole by an item, S65's), its padding zero; a union's
+`padMaybeZero`'s (its members' initialization from `{}`, [dcl.init.aggr]/5.1, not modelled for padding). -/
+def trickPad (i : Nat) (root : Ty) (base : List Nat) (items : List (List Nat)) : Nat → List Nat → Ty → M Unit
+  | 0, _, _ => pure ()
+  | f + 1, q, ty => do
+    let t := (← get).target
+    let L := (← get).layouts
+    match ty with
+    | .array _ et n =>
+      if et.hasClass then
+        for k in List.range n do trickPad i root base items f (q ++ [k]) et
+    | .classT id =>
+      match L.cls? id with
+      | none => pure ()
+      | some c =>
+        let (lo, hi) := subRange t L root (base ++ q)
+        if c.isUnion then padMaybeZero i lo hi
+        else if !c.aggregate then
+          if !items.contains q then setPads i lo hi .zero
+        else
+          for (kq, kt, _, _) in classKids c false (base ++ q) 0 do
+            trickPad i root base items f (kq.drop base.length) kt
+    | _ => pure ()
+
+/-- S81: whether the list of a `build` begins with the zero-initialization of its object as a whole (`([], .zero ty)`), which
+semantic analysis writes for a value-initialization that zero-initializes ([dcl.init.general]/9.2, `Elab`'s `.valueInit`), as
+distinct from the machine's zero-initialization before an aggregate initialization (`trickPad`). -/
+def zeroInitMarked (ty : Ty) : List (List Nat × TExpr) → Bool
+  | ([], .zero t) :: _ => t == ty
+  | _ => false
 
 /-- S69: the objects within their lifetime of allocation `al` that overlap the bytes from `s` to `e` of its storage root, from
 the object at `path` of type `ty` at offset `off` of the root's storage, with whether a subobject within its lifetime of that
@@ -1533,6 +1640,17 @@ def isBitFieldAt (L : Layouts) (root : Ty) (path : List Nat) : Bool :=
     | .classT id => ((L.cls? id).map fun c => (c.widths.getD k none).isSome).getD false
     | _ => false
 
+/-- S81: the bit within its first byte at which the bit-field at `path` of an object of type `root` starts, and its width
+(`ClassLayout.bitShifts`, `widths`); none for an object that is no bit-field (`isBitFieldAt`). -/
+def bitFieldOf (L : Layouts) (root : Ty) (path : List Nat) : Option (Nat × Nat) :=
+  match path.getLast? with
+  | none => none
+  | some k => match L.typeAt root path.dropLast with
+    | .classT id => match L.cls? id with
+      | some c => (c.widths.getD k none).map fun w => (c.bitShifts.getD k 0, w)
+      | none => none
+    | _ => none
+
 /-- S76: what the bytes from `s` to `e` of a storage root's storage hold, from the objects within their lifetime that overlap them
 (`objs`, by allocation, as `overlapObjs` gives them): `0`, every byte is one of a scalar object, no bit-field or reference, whose
 value is indeterminate (`Alloc.indet`, [basic.indet]/1); `1`, every one is one of such an object whose value is erroneous (a cell
@@ -1587,9 +1705,13 @@ def cellScalar (al : Alloc) (ci : Nat) : Repr.Scalar × String :=
 `Repr.regionBytes`: each with its offset in the storage root's storage, its type, its cell's state (`cellScalar`) and whether its
 bytes are its object representation (not a bit-field nor a reference). -/
 def regionLeaves (L : Layouts) (objs : List (Alloc × List RegionObj)) : List Repr.Leaf :=
-  objs.flatMap fun (al, os) => (os.filter fun o => match o.ty with | .classT _ | .array .. => false | _ => true).map fun o =>
+  objs.flatMap fun (al, os) => (os.filter fun o => match o.ty with | .classT _ | .array .. => false | _ => true).map (leafOf L al)
+where
+  /-- S81: the leaf of the scalar object `o` of allocation `al`, a bit-field's with its bits (`bitFieldOf`, `Leaf.field`). -/
+  leafOf (L : Layouts) (al : Alloc) (o : RegionObj) : Repr.Leaf :=
+    let fld := bitFieldOf L al.ty o.path
     { off := o.off, ty := o.ty, val := (cellScalar al (L.cellIndex al.ty o.path)).1,
-      plain := !isBitFieldAt L al.ty o.path && (match o.ty with | .ref .. => false | _ => true) }
+      plain := fld.isNone && (match o.ty with | .ref .. => false | _ => true), field := fld }
 
 /-- S80: the cells of `cnt` objects of the scalar type `T` implicit object creation creates over the bytes `bytes` (MODEL.md 9.1's
 and 9.4's S80 [I], docs/UNCLEAR.md: reading (a), the values `bit_cast` would give, as [obj.lifetime]/5 says of
@@ -1610,7 +1732,60 @@ def createdCells (t : Target) (L : Layouts) (T : Ty) (bytes : List Repr.Byte) (c
 /-- S80: whether `viewChoose` gives the objects it creates of type `T` the values of the bytes they are created over
 (`createdCells`): where `bytesState` says the bytes are not all indeterminate nor all erroneous (`2`; those two cases are S76's),
 for a scalar type whose representation the policy models. -/
-def decodesAt (L : Layouts) (st : Nat) (T : Ty) : Bool := st == 2 && (Repr.reprBasic L T).isSome
+def decodesAt (L : Layouts) (st : Nat) (T : Ty) : Bool :=
+  st == 2 && ((Repr.reprBasic L T).isSome || (match T with | .classT _ => true | _ => false))
+
+/-- S81: the scalar subobjects of an object of type `ty` at `q` (paths from the created object) and byte offset `off`, for
+`createdObjCells`: each with its type, its offset and, for a bit-field, its bits (`Part.bits`); none within a union (implicit
+object creation begins no union member's lifetime, MODEL.md 9.4's S69 [I]) or a reference (S71: not begun). Base class
+subobjects are walked as members (an implicit-lifetime class has no virtual base class). -/
+def scalarParts (t : Target) (L : Layouts) : Nat → List Nat → Ty → Nat → List (List Nat × Ty × Nat × Option (Nat × Nat))
+  | 0, _, _, _ => []
+  | f + 1, q, ty, off => match ty with
+    | .array _ et n =>
+      let es := (L.sizeAlign t et).1
+      (List.range n).flatMap fun k => scalarParts t L f (q ++ [k]) et (off + k * es)
+    | .classT id => match L.cls? id with
+      | some c =>
+        if c.isUnion then []
+        else (classKids c false q off).flatMap fun (kq, kt, ko, kp) => match kp with
+          | .bits sh w => [(kq, kt, ko, some (sh, w))]
+          | _ => scalarParts t L f kq kt ko
+      | none => []
+    | .ref .. => []
+    | _ => [(q, ty, off, none)]
+
+/-- S81: the cell of a scalar implicit object creation creates with the value `d` (`Repr.decode`, `Repr.decodeField`), as
+`createdCells` makes it. -/
+def cellOfDecoded : Repr.Decoded → Option Val × Bool × Bool
+  | .val v => (some (.int v), false, false)
+  | .invalid x => (some (.int x), false, false)
+  | .indet => (none, true, false)
+  | .err => (none, false, false)
+  | .opaque => (none, true, true)
+
+/-- S81: the cells of `cnt` objects of the class type `T` implicit object creation creates over the bytes from `s` (of the storage
+root) on, which the scalar objects `leaves` occupy with the padding state `pad` (MODEL.md 9.4's S81 [I]: reading (a), [obj.lifetime]/5's
+"the contents of the storage", padding and bit-field bits of the old objects included, docs/UNCLEAR.md): each scalar subobject's
+`Repr.decode` of its bytes, a bit-field's `Repr.decodeField` of its bits; a union's cells and the others not known (S76's mark). -/
+def createdObjCells (t : Target) (L : Layouts) (T : Ty) (leaves : List Repr.Leaf) (pad : Nat → Repr.Pad) (s cnt : Nat) :
+    List (Option Val × Bool × Bool) :=
+  let sz := Repr.size t L T
+  let parts := scalarParts t L 1000 [] T 0
+  (List.range cnt).flatMap fun k =>
+    let base := s + k * sz
+    let one := parts.foldl (fun (acc : Array (Option Val × Bool × Bool)) x =>
+      acc.set! (L.cellIndex T x.1) (cellOfDecoded (partDecoded t L leaves pad base x))) (Array.replicate (L.cellCount T) (none, true, true))
+    one.toList
+where
+  /-- The value of the scalar subobject `x` (`scalarParts`) of the object at byte `base`: `Repr.decode` of its bytes, a
+  bit-field's `Repr.decodeField` of its bits. -/
+  partDecoded (t : Target) (L : Layouts) (leaves : List Repr.Leaf) (pad : Nat → Repr.Pad) (base : Nat)
+      (x : List Nat × Ty × Nat × Option (Nat × Nat)) : Repr.Decoded :=
+    let (_, ty, off, fld) := x
+    match fld with
+    | none => Repr.decode t L ty (Repr.regionBytesP t L leaves pad (base + off) (base + off + Repr.size t L ty))
+    | some (sh, w) => Repr.decodeField t L ty w (Repr.regionBits t L leaves pad (8 * (base + off) + sh) w)
 
 /-- S80: allocation `al` with its cells from `base` on given by `cs` (`createdCells`), their marks of indeterminate and not known
 values replaced. -/
@@ -1754,7 +1929,15 @@ def viewChoose (a : Nat) (ty : Ty) (arith : Bool) : M (Option Ptr) := do
   let st := bytesState L objsA s e
   -- S80: the region's bytes before the reuse, from which the created objects of a scalar type get their values (`createdCells`;
   -- before S80 `Alloc.repr` for every case `2` of `bytesState`)
-  let bytes := Repr.regionBytes t L (regionLeaves L objsA) s e
+  -- S81: with the bits of bit-fields and the padding state of the root's storage (`padAt`, before the reuse), and for an object of
+  -- a class type each scalar subobject's (`createdObjCells`; before S81 regionBytes, padding and bit-fields opaque, and a class's
+  -- cells S76's mark)
+  let leaves := regionLeaves L objsA
+  let pad : Nat → Repr.Pad := padAt rl
+  let bytes := Repr.regionBytesP t L leaves pad s e
+  let created (k : Nat) : List (Option Val × Bool × Bool) := match T with
+    | .classT _ => createdObjCells t L T leaves pad s k
+    | _ => createdCells t L T bytes k
   let decodes := decodesAt L st T
   endOverlapping r s e keep nest
   match keep with
@@ -1766,10 +1949,13 @@ def viewChoose (a : Nat) (ty : Ty) (arith : Bool) : M (Option Ptr) := do
     let rng := (List.range m).map (i + ·)
     let xl' := reusedAlloc xl kl.path i m
     let xl'' : Alloc := if st == 1 then { xl' with indet := xl'.indet.filter (!rng.contains ·) }
-      else if decodes then applyCreated xl' i (createdCells t L T bytes 1)
+      else if decodes then applyCreated xl' i (created 1)
       else if st == 2 then { xl' with repr := rng ++ xl'.repr.filter (!rng.contains ·) } else xl'
     let q := ptrTo L xl.ty kl.alloc kl.path
     modify fun st => { st with allocs := st.allocs.set! kl.alloc xl'' }
+    -- S81: the created object's padding, its storage's contents (reading (a)), which the machine does not keep: not known
+    let (plo, phi) := subRange t L xl.ty kl.path
+    setPads kl.alloc plo phi .opaque
     let al ← getAlloc a
     modify fun st => { st with allocs := st.allocs.set! a { al with viewOf := some (q, true) } }
     return some q
@@ -1780,7 +1966,7 @@ def viewChoose (a : Nat) (ty : Ty) (arith : Bool) : M (Option Ptr) := do
     let al ← getAlloc a
     let al' : Alloc := { al with ty := aty, cells := cells, noObj := false, implicit := true, viewOf := none,
                                  indet := if st == 1 then [] else all, repr := if st == 2 then all else [] }
-    let al' := if decodes then applyCreated al' 0 (createdCells t L T bytes cnt) else al'
+    let al' := if decodes then applyCreated al' 0 (created cnt) else al'
     modify fun st => { st with allocs := st.allocs.set! a al' }
     return none
 
@@ -2167,13 +2353,18 @@ def checkActive (l : Loc) (read : Bool := true) : M Unit := do
 /-- Begin the lifetime of member `k` of the union object at `pre`, if it is not active: its
 storage holds an object of the member's type without a value, and the member active before, if
 any, is no longer within its lifetime ([basic.life]/2, [class.union.general]/5). -/
-def setActive (alloc : Nat) (pre : List Nat) (k : Nat) : M Unit := do
+def setActive (alloc : Nat) (pre : List Nat) (k : Nat) (init : Bool := false) : M Unit := do
   let a ← liveAlloc alloc
   let L := (← get).layouts
   let ti := L.cellIndex a.ty pre
   match a.cells[ti]? with
   | some (some (.int v)) => if v == Int.ofNat k then return
   | _ => pure ()
+  -- S81: another member was active: the union's bytes beyond the new one held the old member's representation, the storage of
+  -- an object whose lifetime ended (S80's question): their padding state is not known
+  let switched := match a.cells[ti]? with
+    | some (some (.int _)) => true
+    | _ => false
   let n := L.cellCount (L.typeAt a.ty pre)
   let cells := (List.range n).foldl (fun cs j => if j == 0 then cs.set! ti (some (.int (Int.ofNat k))) else cs.set! (ti + j) none) a.cells
   -- a new object: the construction states of the members' objects before are gone (MODEL.md 9.1), and so are the ends of
@@ -2189,11 +2380,16 @@ def setActive (alloc : Nat) (pre : List Nat) (k : Nat) : M Unit := do
   modify fun s => { s with allocs := s.allocs.set! alloc { a with cells := cells, states := states, ended := ended, vacant := vacant, indet := indet,
                                                                   reused := reused, partly := partly },
                            writes := (alloc, location L a.ty ti) :: s.writes }
+  if switched then
+    let (lo, hi) := subRange (← get).target L a.ty pre
+    -- in an initialization (`init`, `initSub`) the member before is the one the machine's zero step made active, no object of
+    -- the draft's: as that step (`padMaybeZero`)
+    if init then padMaybeZero alloc lo hi else setPads alloc lo hi .opaque
 
 /-- S57: end the lifetime of the active member of the union object at `pre`, if any: its record of the active member and
 its storage without a value ([class.union.general]/2: no member active, [basic.life]/1), the construction states of the
 objects within it gone, as `setActive` leaves those of the member before (`TExpr.endActive`). -/
-def endActive (alloc : Nat) (pre : List Nat) : M Unit := do
+def endActive (alloc : Nat) (pre : List Nat) (fold : Bool := false) : M Unit := do
   let a ← liveAlloc alloc
   let L := (← get).layouts
   let ti := L.cellIndex a.ty pre
@@ -2210,6 +2406,10 @@ def endActive (alloc : Nat) (pre : List Nat) : M Unit := do
   modify fun s => { s with allocs := s.allocs.set! alloc { a with cells := cells, states := states, ended := ended, vacant := vacant, indet := indet,
                                                                   reused := reused, partly := partly },
                            writes := (alloc, location L a.ty ti) :: s.writes }
+  -- S81: the member's storage, an ended object's (S80's question): its padding state not known; as a step of a folded
+  -- initialization (`fold`), the member the machine's zero step made active, no object of the draft's: as that step
+  let (lo, hi) := subRange (← get).target L a.ty pre
+  if fold then padMaybeZero alloc lo hi else setPads alloc lo hi .opaque
 
 /-- The record of the dynamic type of the object at `l` of a polymorphic class (`Val.dyn`), in the
 first cell of the subobject down its primary bases that has a virtual table pointer of its own,
@@ -2617,21 +2817,25 @@ cell read, for the detection of unsequenced accesses. -/
 def byteAt (al : Alloc) (path : List Nat) : M (Repr.Byte × Option Nat × String) := do
   let t := (← get).target
   let L := (← get).layouts
-  let s := (al.region.map (·.2)).getD 0 + L.offsetOf t al.ty path
-  match overlapObjs t L al s (s + 1) 1000 [] al.ty ((al.region.map (·.2)).getD 0) .obj with
+  let base := (al.region.map (·.2)).getD 0
+  let s := base + L.offsetOf t al.ty path
+  match overlapObjs t L al s (s + 1) 1000 [] al.ty base .obj with
   | .error what => return (.opaque, none, what)
   | .ok (os, _) =>
-    let leaves := os.filter fun o => match o.ty with | .classT _ | .array .. => false | _ => true
-    match leaves.find? (fun o => o.off ≤ s && s < o.off + o.size) with
-    | none => return (.opaque, none, "padding, or a byte no scalar object within its lifetime occupies")
+    let scal := os.filter fun o => match o.ty with | .classT _ | .array .. => false | _ => true
+    -- S81: a byte of a bit-field, or of padding, as its bits (`Repr.regionBytesP`): the bit-fields' from their cells, the others
+    -- the padding state's (`padAt`; a region allocation's not known); before S81 both opaque
+    let pad : Nat → Repr.Pad := fun x => if al.region.isSome then .opaque else padAt al x
+    let b := (Repr.regionBytesP t L (scal.map (regionLeaves.leafOf L al)) pad s (s + 1)).headD .opaque
+    match scal.find? (fun o => o.off ≤ s && s < o.off + o.size) with
+    | none => return (b, none, "padding, or a byte no scalar object within its lifetime occupies")
     | some o =>
-      if isBitFieldAt L al.ty o.path then return (.opaque, none, "a byte of a bit-field")
       match o.ty with
-      | .ref .. => return (.opaque, none, "a byte of a reference")
+      | .ref .. => return (b, none, "a byte of a reference")
       | _ =>
         let ci := L.cellIndex al.ty o.path
-        let (sc, why) := cellScalar al ci
-        return ((Repr.encode t L o.ty sc).getD (s - o.off) .opaque, some ci, why)
+        let why := (cellScalar al ci).2
+        return (b, some ci, if why == "" then "padding, or a byte no scalar object within its lifetime occupies" else why)
 
 /-- S80: the lvalue-to-rvalue conversion of a glvalue of type `char` or `unsigned char` designating the object at `l` of another
 type than a narrow character type ([expr.static.cast]/12: the pointer value is unchanged; [basic.lval]/11: type-accessible). By
@@ -2777,8 +2981,9 @@ def indetCells (i : Nat) : Val → List Nat
   | .obj cs => (cs.zipIdx.filter fun (x, _) => match x with | some (.unset true) => true | _ => false).map (i + ·.2)
   | _ => []
 
-/-- Store a value in the object at `l`, which an initialization or assignment designates. -/
-def storeVal (l : Loc) (v : Val) : M Unit := do
+/-- Store a value in the object at `l`, which an initialization or assignment designates (S81: without `storeVal`'s change of the
+padding state, for the machine's zero steps, `padMaybeZero`). -/
+def storeValRaw (l : Loc) (v : Val) : M Unit := do
   let a ← liveAlloc l.alloc
   let s0 ← get
   let L := s0.layouts
@@ -2795,6 +3000,23 @@ def storeVal (l : Loc) (v : Val) : M Unit := do
   let repr := writeRepr a.repr i n
   modify fun s => { s with allocs := s.allocs.set! l.alloc { a with cells := place a.cells i v, indet := indet, repr := repr },
                            writes := (List.range n).map (fun k => (l.alloc, location L a.ty (i + k))) ++ s.writes }
+
+/-- Store a value in the object at `l`, which an initialization or assignment designates. S81: a class value with a union
+(`Layouts.cellVariant`) is a copy or a class prvalue's result, and the copy of a union copies its object representation
+([class.copy.ctor]/15, [class.copy.assign]/13), the padding of the source's bytes beyond its active member included, which the
+cells do not carry: the padding state of the object stored is not known (MODEL.md 9.1's S81 [D]). The copy of a non-union class
+is memberwise ([class.copy.ctor]/14), its padding the destination's own. -/
+def storeVal (l : Loc) (v : Val) : M Unit := do
+  storeValRaw l v
+  match v with
+  | .obj _ =>
+    let a ← getAlloc l.alloc
+    let L := (← get).layouts
+    let ty := L.typeAt a.ty l.path
+    if (L.cellVariant 1000 ty).any id then
+      let (lo, hi) := subRange (← get).target L a.ty l.path
+      setPads l.alloc lo hi .opaque
+  | _ => pure ()
 
 /-- Assignment to the object at `l` through a glvalue of type `ty`. -/
 def writeAt (l : Loc) (ty : Ty) (v : Val) : M Unit := do
@@ -3737,7 +3959,7 @@ def deallocCall (prog : Program) (arr : Bool) (p : Ptr) (size align : Option Nat
 def allocStorage (n : Nat) (arr : Bool) (align : Option Nat) : M Nat := do
   let s ← get
   set { s with allocs := s.allocs.push { ty := .basic .void, live := true, cells := #[], call := some (n, arr), noObj := true,
-                                         align := align } }
+                                         align := align, pad := .indet } }
   pure s.allocs.size
 
 /-- The table of the classes thrown (`Program.excClasses`), for the match ([except.handle]/3). -/
@@ -4351,6 +4573,10 @@ def reuseAt (l : Loc) (ty : Ty) : M Unit := do
   let a' := reusedAlloc a l.path i n
   let ws := (List.range n).map fun j => (l.alloc, location L a.ty (i + j))
   modify fun s => { s with allocs := s.allocs.set! l.alloc a', writes := ws ++ s.writes }
+  -- S81: the padding of the storage the new object reuses, which no initialization replaces and which is not storage obtained
+  -- ([basic.indet]/1), as S80's ended storage: not known (MODEL.md 9.1's S81 [I], docs/UNCLEAR.md)
+  let (lo, hi) := subRange (← get).target L a.ty l.path
+  setPads l.alloc lo hi .opaque
 
 /-- S62: [expr.new]/27: the initialization of the object a placement new-expression created at `l` ended by an exception,
 the deallocation function `operator delete(void*, void*)` called ([new.delete.placement]/7: no action): the storage holds no
@@ -5330,6 +5556,9 @@ def initParams (fuel : Nat) (c : Ctx) (items : List ((Ty × Bool) × TExpr)) (ac
     match items with
     | ((ty, atEnd), a) :: items => do
       let p ← alloc ty (noCells (← get).layouts ty)
+      -- S81: a function parameter has automatic storage duration ([basic.stc.auto]/1): erroneous bytes ([basic.indet]/1)
+      let pl ← getAlloc p
+      modify fun s => { s with allocs := s.allocs.set! p { pl with pad := .err } }
       -- [class.temporary]/6: the temporaries its initialization extends (`TExpr.extend`, its reference members',
       -- S45) are the parameter's, newest first
       let outer := (← get).extended
@@ -5565,8 +5794,9 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
       let n := L.cellCount ty
       let a ← allocRaw ty (noCells L ty)
       let al ← getAlloc a
+      -- S81: and its padding bits ([basic.indet]/1)
       modify fun s => { s with allocs := s.allocs.set! a { al with dynamic := true, indet := if zero then [] else List.range n,
-                                                                      align := alignV } }
+                                                                      align := alignV, pad := .indet } }
       let loc : Loc := { alloc := a, path := [] }
       let before ← get
       -- /24: the initialization, its subobjects known to be initialized destroyed if it ends by an exception
@@ -5576,6 +5806,8 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
         if zero then
           let a' ← getAlloc a
           modify fun s => { s with allocs := s.allocs.set! a { a' with cells := place a'.cells 0 (.obj (zeroList L 1000 ty)) } }
+          -- S81: the machine's zero-initialization before an aggregate initialization (`trickPad`)
+          trickPad a ty [] (itemPaths inits) 1000 [] ty
         (fullItems 1000000 inits).forM fun item => do
           initList fuel c loc item
           modify fun s => { s with reads := before.reads, writes := before.writes }))
@@ -5716,7 +5948,7 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
           -- S75: the policy's array allocation overhead before the array object (`Alloc.cookie`, `storageBaseAlign`)
           let ck := arrayCookie c.prog L (← get).target et
           modify fun s => { s with allocs := s.allocs.set! a { al with dynamic := true, arrayNew := true, indet := List.range (n * per),
-                                                                          align := alignV, cookie := ck } }
+                                                                          align := alignV, cookie := ck, pad := .indet } }
           pure (a, [], false)
       let aty := (← getAlloc a).ty
       -- the cell of the array object's first scalar (0 for an allocation of its own)
@@ -5729,6 +5961,11 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
         let z := (zeroList L 1000 (.array cq et (j - i)))
         let ind := a'.indet.filter fun x => !(i0 + i * per ≤ x && x < i0 + j * per)
         modify fun s => { s with allocs := s.allocs.set! a { a' with cells := place a'.cells (i0 + i * per) (.obj z), indet := ind } }
+        -- S81: a zero step of the machine (`padMaybeZero`), the elements' value-initialization or not
+        if et.hasClass then
+          let es := (L.sizeAlign (← get).target et).1
+          let lo := L.offsetOf (← get).target aty bp + i * es
+          padMaybeZero a lo (lo + (j - i) * es)
       -- /24: the initialization; the elements the new-initializer provides for first, then each other one as /9's hypothetical
       -- element, each known to be initialized once complete, the completed ones destroyed in the reverse order of their
       -- construction if it ends by an exception ([except.ctor]/3)
@@ -6275,7 +6512,15 @@ def evalInto (fuel : Nat) (c : Ctx) (e : TExpr) (loc : Loc) : M Unit :=
     | .build ty inits => do
       -- zero-initialized, then the values written in element order ([dcl.init.aggr]/8); S65: unless a subobject is not
       -- zero-initialized (`buildZeroes`), the rest then zeroed by the list's own `zero` steps (`Env.buildInits`)
-      if buildZeroes inits then storeVal loc (.obj (zeroList (← get).layouts 1000 ty))
+      if buildZeroes inits then storeValRaw loc (.obj (zeroList (← get).layouts 1000 ty))
+      -- S81: the padding: a value-initialization's zero-initialization zeroes it ([dcl.init.general]/5, /9; `zeroInitMarked`),
+      -- the machine's before an aggregate initialization is `trickPad`'s
+      let a ← getAlloc loc.alloc
+      let L := (← get).layouts
+      if zeroInitMarked ty inits then
+        let (lo, hi) := subRange (← get).target L a.ty loc.path
+        setPads loc.alloc lo hi .zero
+      else if buildZeroes inits then trickPad loc.alloc a.ty loc.path (itemPaths inits) 1000 [] ty
       initKnown fuel c (initList fuel c loc inits)
     | .cond _ cnd a b => do
       let cv ← asInt (← evalR fuel c cnd)
@@ -6312,9 +6557,20 @@ def evalInto (fuel : Nat) (c : Ctx) (e : TExpr) (loc : Loc) : M Unit :=
     | .asBase (.target e) => evalInto fuel c (.asBase e) loc
     | .setState st qs => qs.forM fun q => do setStateAt (← subLoc loc q) st
     -- S57: a step of a folded initialization: the union has no active member
-    | .endActive => endActive loc.alloc loc.path
-    | .asBase (.zero ty) => do storeVal loc (.obj (zeroListS (← get).layouts 1000 true ty))
+    | .endActive => endActive loc.alloc loc.path true
+    | .asBase (.zero ty) => do
+      storeValRaw loc (.obj (zeroListS (← get).layouts 1000 true ty))
+      -- S81: a zero step of the machine (`padMaybeZero`)
+      let a ← getAlloc loc.alloc
+      let (lo, hi) := subRange (← get).target (← get).layouts a.ty loc.path
+      padMaybeZero loc.alloc lo hi
     | .asBase e => evalInto fuel c e loc
+    | .zero _ => do
+      storeValRaw loc (← evalR fuel c e)
+      -- S81: a zero step of the machine (`padMaybeZero`)
+      let a ← getAlloc loc.alloc
+      let (lo, hi) := subRange (← get).target (← get).layouts a.ty loc.path
+      padMaybeZero loc.alloc lo hi
     | _ => do storeVal loc (← evalR fuel c e)
 
 /-- [class.ctor.general]/5: the constructor `f` initializes the object at `loc`, `this` pointing to it,
@@ -6415,10 +6671,18 @@ def initSub (fuel : Nat) (c : Ctx) (loc : Loc) (e : TExpr) : M Unit :=
     let a ← getAlloc loc.alloc
     let L := (← get).layouts
     -- initializing a member of a union begins its lifetime ([basic.life]/2, [dcl.init.aggr]/6)
-    for (pre, k) in unionSteps L a.ty [] loc.path do setActive loc.alloc pre k
+    for (pre, k) in unionSteps L a.ty [] loc.path do setActive loc.alloc pre k true
     match L.typeAt a.ty loc.path with
     | .classT _ => evalInto fuel c e loc
-    | _ => storeVal loc (← evalR fuel c e)
+    | ty =>
+      match e with
+      | .zero _ =>
+        storeValRaw loc (← evalR fuel c e)
+        -- S81: a zero step of the machine over an array of class objects (`padMaybeZero`)
+        if ty.hasClass then
+          let (lo, hi) := subRange (← get).target L a.ty loc.path
+          padMaybeZero loc.alloc lo hi
+      | _ => storeVal loc (← evalR fuel c e)
 
 /-- In the constant mode (S56): [type.info]'s `operator==` of the implementation's `std::type_info` (`Consts.typeInfoEq`) for
 the object `obj` designates and its argument, "true if the two values describe the same type": each a `type_info` object
@@ -6729,6 +6993,11 @@ def execSeq (fuel : Nat) (c : Ctx) (ss : List TStmt) (made : List Nat) (passed :
       -- unless its initializer is a list, which value-initializes what it does not name
       let L := (← get).layouts
       let a ← alloc ty (if zero && !seeking then zeroCells L ty else noCells L ty)
+      -- S81: automatic storage duration: the bytes of the storage erroneous ([basic.indet]/1), its padding bits so until replaced;
+      -- the zero-initialization before an aggregate initialization is the machine's (`trickPad`)
+      let al ← getAlloc a
+      modify fun s => { s with allocs := s.allocs.set! a { al with pad := .err } }
+      if zero && !seeking then trickPad a ty [] (itemPaths inits) 1000 [] ty
       let c := { c with frame := { locals := (id, a) :: c.frame.locals } }
       -- [class.temporary]/6: the temporaries its initialization extends are destroyed with the reference, before
       -- the objects of the block constructed before them ([class.temporary]/11)
@@ -6983,6 +7252,9 @@ def handle (fuel : Nat) (c : Ctx) (a : Nat) (conv : Catch.Conv) (h : THandler) :
       | some (o, vty) => do
         let L := (← get).layouts
         let v ← alloc vty (noCells L vty)
+        -- S81: a handler's variable, a block variable with automatic storage duration ([basic.indet]/1)
+        let vl ← getAlloc v
+        modify fun s => { s with allocs := s.allocs.set! v { vl with pad := .err } }
         let cv := { c with frame := { locals := (o, v) :: c.frame.locals }, caught := some (a, conv) }
         modify fun s => { s with reads := [], writes := [] }
         let (g, r) ← guarded (fun g => .mechanism g c.depth) do
@@ -7212,6 +7484,8 @@ def termCopy (prog : Program) (rt : State) (o : Obj) (self : Nat) (al : Alloc) :
                                                                states := al.states, const := al.const, ended := al.ended,
                                                                vacant := al.vacant, indet := al.indet, repr := al.repr,
                                                                constNew := al.constNew,
+                                                               -- S81: the padding state, where the machine knows it
+                                                               pad := if padKnown al then al.pad else .opaque, pads := al.pads,
                                                                implicit := al.implicit, reused := al.reused, partly := al.partly } }
   pure b
 
@@ -7332,7 +7606,9 @@ def run (t : Target) (prog : Program) (depth : Nat := 200000) : Result :=
   let go : M Val := do
     for g in prog.globals do
       let a ← alloc g.ty (zeroCells prog.layouts g.ty)
-      modify fun s => { s with globals := (g.id, a) :: s.globals }
+      -- S81: static storage duration, zero-initialized, its padding bits too ([basic.start.static]/2, [dcl.init.general]/5)
+      let al ← getAlloc a
+      modify fun s => { s with globals := (g.id, a) :: s.globals, allocs := s.allocs.set! a { al with pad := .zero } }
       -- MODEL.md 9.1: outside its lifetime until its dynamic initialization ([basic.life]/7, its note)
       g.unconstructed.forM fun p => setStateAt { alloc := a, path := p } .unconstructed
     let c : Ctx := { target := t, prog := prog, frame := {} }

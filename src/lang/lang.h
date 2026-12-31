@@ -1207,6 +1207,9 @@ struct ClassLayout {
   // S68: an implicit-lifetime class ([class.prop]/8; ClassLayout.implicitLifetime in Types.lean), whose objects implicit
   // object creation can create ([intro.object]/13; createsAlive in machine.cpp).
   bool implicitLifetime = false;
+  // S81: an aggregate ([dcl.init.aggr]/1; ClassLayout.aggregate in Types.lean), whose padding the machine's zero-initialization
+  // before an aggregate initialization leaves as it was (Machine::trickPad).
+  bool aggregate = false;
   bool isVirtualSlot(u32 k) const { return k < nbases && k < 64 && ((virtMask >> k) & 1); }
   u32 nvCellsN() const { return cellsN - vcells; }
   u32 nvEmptiesN() const { return emptiesN - vempties; }
