@@ -290,6 +290,17 @@ struct ClassDef {
   u32 assertsFrom = 0, assertsN = 0;
   // S77: the alignment-specifiers of its class-head ([class.pre]/2; ClassDef.aligns), in `aligns`.
   u32 alignsFrom = 0, alignsN = 0;
+  // S79: in `classFwds`: its member class declarations `class-key attribute-specifier-seq identifier ;` with
+  // alignment-specifiers, each with its place (ClassDef.fwds in Ast.lean)
+  u32 fwdsFrom = 0, fwdsN = 0;
+};
+// S79: a member class declaration with alignment-specifiers (ClassDef.fwds): its place in the member-specification (as
+// StaticAssertD's), the member class it declares, its line and its alignment-specifiers in `aligns`.
+struct ClassFwdD {
+  u32 place = 0, nplace = 0;
+  u32 cls = 0;
+  u32 line = 0;
+  u32 alFrom = 0, alN = 0;
 };
 // A static_assert-declaration ([dcl.pre]/1, /12, /13; StaticAssert in Ast.lean): its line, its constant-expression,
 // the text of its static_assert-message (an unevaluated-string) if it has one, in `text`, and in a class its place
@@ -581,6 +592,7 @@ struct Ast {
   Vec<Ref> refs;
   Vec<u32> ids;          // event IDs: of `refs`, and the lists of declarations
   Vec<StaticAssertD> asserts;
+  Vec<ClassFwdD> classFwds;   // S79
   Vec<AlignSpecD> aligns;   // S77: alignment-specifiers
   Vec<char> text;        // the texts of static_assert-messages
 };

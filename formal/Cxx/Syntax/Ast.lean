@@ -604,6 +604,10 @@ the implicitly declared ones included, are the library's (`Env.implFun`). -/
   /-- S77: the alignment-specifiers of its class-head, after the class-key, which appertain to the class ([class.pre]/2,
   [dcl.align]/1). -/
   aligns : List AlignSpec := []
+  /-- S79: its member-declarations `class-key attribute-specifier-seq identifier ;` with alignment-specifiers ([dcl.type.elab]/2,
+  /3), each with its place (as `asserts`), the member class it declares, its line and the specifiers, which appertain to the member
+  class ([dcl.align]/1) and which [dcl.align]/6 compares with its definition's. -/
+  fwds : List ((Nat × Nat) × Lookup.ClassId × Nat × List AlignSpec) := []
 
 /-- A nested type defined in a member-specification ([class.mem.general]/4): a class, or an
 enumeration with the access of its member-declaration. -/

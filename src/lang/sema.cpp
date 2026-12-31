@@ -7484,7 +7484,7 @@ struct Sema {
     // the member functions declared before the next item, after `k` data members and `n` nested
     // definitions (MethodDef.place), at their points of declaration ([basic.scope.pdecl]/1)
     // and the member using-declarators before it at their loci (/4)
-    u32 uj = 0, aj = 0;
+    u32 uj = 0, aj = 0, wj = 0;
     // and the static_assert-declarations before it, where the class is incomplete and only the members declared
     // before them are bound ([class.mem.general]/8: not a complete-class context; Env.classAsserts)
     auto reach = [&](u32 k, u32 n) {
@@ -7494,6 +7494,14 @@ struct Sema {
         pastUsing(d.id, ast.memberUsings[d.usingsFrom + uj++]);
       while (good && aj < d.assertsN && ast.asserts[d.assertsFrom + aj].place <= k && ast.asserts[d.assertsFrom + aj].nplace <= n)
         good = staticAssert(ast.asserts[d.assertsFrom + aj++]);
+      // S79: the member class declarations with alignment-specifiers before it ([dcl.align]/6; Env.classFwds)
+      while (good && wj < d.fwdsN && ast.classFwds[d.fwdsFrom + wj].place <= k && ast.classFwds[d.fwdsFrom + wj].nplace <= n) {
+        const ClassFwdD& f = ast.classFwds[d.fwdsFrom + wj++];
+        u32 ln = line;
+        line = f.line;
+        good = alignFwd(ClassId{f.cls}, f.alFrom, f.alN);
+        if (good) line = ln;
+      }
     };
     for (u32 k = 0; good; k++) {
       while (good && ni < d.nestedN && ast.nested[d.nestedFrom + ni].pos <= k) {

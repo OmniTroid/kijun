@@ -4353,7 +4353,8 @@ struct Parser {
 
   bool memberSpec(Str cls, ClassId cid, Access acc, Vec<MemberDecl>& out, Vec<MethodDef>& meths, Vec<u32>& bodies,
                   Vec<u32>& inits, Vec<NestedDef>& nested, Vec<u32>& kids, Vec<MemberUsing>& usings,
-                  Vec<InheritCtors>& inh, Vec<AssignUsing>& asg, u32& aliases, Vec<StaticAssertD>& asserts) {
+                  Vec<InheritCtors>& inh, Vec<AssignUsing>& asg, u32& aliases, Vec<StaticAssertD>& asserts,
+                  Vec<ClassFwdD>& fwds) {
     for (;;) {
       if (isPunct("}")) { pos++; return true; }
       if (pos >= ts.n) return fail("expected '}'");
@@ -4418,11 +4419,16 @@ struct Parser {
       if (laterDeclaration()) return false;
       if (startsClassDef() && isClassFwd()) {
         if (leadN) return fail(kLeadNoMemberDeclarator);
-        // S77: with an attribute-specifier-seq after the class-key ([dcl.type.elab]/2), whose alignment [dcl.align]/6 compares
-        // with the definition's: not in the reference yet
-        if (isKw("alignas", pos + 1)) return fail("an alignment-specifier in a declaration of a member class that is not its definition is not in the reference yet");
+        // S77, S79: with an attribute-specifier-seq after the class-key ([dcl.type.elab]/2), whose alignment-specifiers appertain to
+        // the member class (/3) and which [dcl.align]/6 compares with its definition's (ClassDef.fwds; S77 stopped)
+        u32 key = pos, fln = line();
+        u32 alF, alN;
+        pos = key + 1;
+        if (!alignsAt(alF, alN)) return false;
+        u32 at = pos;
+        pos = key;
         // a nested class declared, to be defined later in the class or outside it ([class.nest]/2)
-        Str n = ts[pos + 1].text;
+        Str n = ts[at].text;
         if (cls.n > 0 && n == cls) return fail("a member type or enumerator named as its class");   // /25
         // [basic.link]/8, /11: a member enumeration of its name is the same entity
         if (lk.enumHasKey(lookup::EnumKey::mkMember(cid, n)))
@@ -4430,14 +4436,18 @@ struct Parser {
         ClassId old;
         int r = classRedeclared(n, isKw("union"), old);
         if (r < 0) return false;
-        if (r > 0 && !keyedClass(ClassKey::mkMember(cid, n), old)) return false;
+        // [class.mem.general]/8: a member is not declared twice in the member-specification, a nested class being declared and
+        // then defined only (S79; before, `struct U { }; struct U;` and `struct U; struct U;` in a class were accepted)
+        if (r > 0) return fail("a member class declared twice in the member-specification ([class.mem.general]/8: a nested class can be declared and then later defined, not declared again)");
         if (r == 0) {
           ClassId id = lk.declareClassKey(ClassKey::mkMember(cid, n));
           if (!notUsing(n, Kind::type(types.classT(id)))) return false;
           lk.declareClass(id, n, isKw("union"), cid);
           declareMember(cid, acc, n, true, types.classT(id));
+          old = id;
         }
-        pos += 3;
+        if (alN) fwds.push(ClassFwdD{out.n, nested.n, old.v, fln, alF, alN});
+        pos = at + 2;
         continue;
       }
       if (startsClassDef() || startsEnumDef() || (td && startsUnnamedBase(pos))) {
@@ -4895,8 +4905,9 @@ struct Parser {
     // [class.access.general]/3: private by default after `class`, public after `struct` and `union`
     u32 aliases = 0;
     Vec<StaticAssertD> asserts;
+    Vec<ClassFwdD> fwds;
     bool good = memberSpec(d.name, d.id, d.isClass ? Access::Private : Access::Public, ms, meths, bodies, inits, nested, kids, usings, inh,
-                           asg, aliases, asserts);
+                           asg, aliases, asserts, fwds);
     if (good) {
       d.typeAliases = aliases;
       d.done = lk.next();
@@ -4939,6 +4950,9 @@ struct Parser {
       d.assertsFrom = ast.asserts.n;
       d.assertsN = asserts.n;
       for (u32 i = 0; i < asserts.n; i++) ast.asserts.push(asserts[i]);
+      d.fwdsFrom = ast.classFwds.n;
+      d.fwdsN = fwds.n;
+      for (u32 i = 0; i < fwds.n; i++) ast.classFwds.push(fwds[i]);
       for (u32 i = 0; i < kids.n; i++) pendingKids.push(kids[i]);
       p.dmiN = deferredDmis.n - p.dmiFrom;
       p.bodyN = deferredBodies.n - p.bodyFrom;
@@ -4967,6 +4981,7 @@ struct Parser {
     free(inh.p);
     free(asg.p);
     free(asserts.p);
+    free(fwds.p);
     return good;
   }
 

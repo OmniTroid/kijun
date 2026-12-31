@@ -2566,6 +2566,11 @@ def classRedeclared (st : State) (n : String) (isUnion : Bool) (ts : List Token)
     | _ => if anonMemberHere st n then fail ts (anonConflictMessage n) else pure none
   | some (some _, false) => fail ts s!"'{n}' is declared as an enumeration in this scope, a type of another kind"
 
+/-- S79: [class.mem.general]/8: the message for a member class declaration `class-key identifier ;` of a class the
+member-specification has declared before. -/
+def memberClassTwice : String :=
+  "a member class declared twice in the member-specification ([class.mem.general]/8: a nested class can be declared and then later defined, not declared again)"
+
 /-- The tokens of a compound-statement from its `{` to the matching `}`, both included, and
 the tokens after it. A member function body is kept as tokens until the class is complete
 ([class.mem.general]/11). -/
@@ -2973,6 +2978,8 @@ structure MemberAcc where
   aliases : List String := []
   /-- The static_assert-declarations so far, latest first, with their places (`ClassDef.asserts`). -/
   asserts : List ((Nat × Nat) × StaticAssert) := []
+  /-- S79: the member class declarations with alignment-specifiers so far, latest first (`ClassDef.fwds`). -/
+  fwds : List ((Nat × Nat) × Lookup.ClassId × Nat × List AlignSpec) := []
 
 /-- A member named `n` that is not a type: [class.mem.general]/8, a member is not declared twice, and a
 typedef-name of its name conflicts with it ([basic.scope.scope]/4, /6). A member class or enumeration of its
@@ -3202,7 +3209,8 @@ def memberSpec (st : State) (cls : String) (cid : Lookup.ClassId) (fuel : Nat) (
     | { tok := .punct "}", .. } :: rest =>
       .ok (({ data := out.data.reverse, methods := out.methods.reverse, nested := out.nested.reverse,
               pending := out.pending.reverse, usings := out.usings.reverse, inherits := out.inherits.reverse,
-              assignUsings := out.assignUsings.reverse, aliases := out.aliases.reverse, asserts := out.asserts.reverse }, st), rest)
+              assignUsings := out.assignUsings.reverse, aliases := out.aliases.reverse, asserts := out.asserts.reverse,
+              fwds := out.fwds.reverse }, st), rest)
     | { tok := .punct ";", .. } :: rest => memberSpec st cls cid fuel acc out rest
     | { tok := .keyword "public", .. } :: { tok := .punct ":", .. } :: rest => memberSpec st cls cid fuel .pub out rest
     | { tok := .keyword "private", .. } :: { tok := .punct ":", .. } :: rest => memberSpec st cls cid fuel .priv out rest
@@ -3291,9 +3299,13 @@ def memberSpec (st : State) (cls : String) (cid : Lookup.ClassId) (fuel : Nat) (
         memberSpec st cls cid fuel acc { out with usings := us.reverse ++ out.usings, inherits := inh, assignUsings := asg } ts
       else if startsClassDef ts && isClassFwd ts then
         if !lead.isEmpty then fail ts leadNoMemberDeclarator else
-        -- S77: with an attribute-specifier-seq after the class-key ([dcl.type.elab]/2), whose alignment [dcl.align]/6 compares
-        -- with the definition's: not in the reference yet
-        if isKw "alignas" (ts.drop 1) then fail ts "an alignment-specifier in a declaration of a member class that is not its definition is not in the reference yet" else
+        -- S77, S79: with an attribute-specifier-seq after the class-key ([dcl.type.elab]/2), whose alignment-specifiers appertain to
+        -- the member class (/3) and which [dcl.align]/6 compares with its definition's (`ClassDef.fwds`; S77 stopped)
+        let line := lineOf ts
+        let (aligns, r) ← alignsAt st (ts.drop 1)
+        let ts := (ts.take 1) ++ r
+        let withFwd (id : Lookup.ClassId) : MemberAcc :=
+          if aligns.isEmpty then out else { out with fwds := ((out.data.length, out.nested.length), id, line, aligns) :: out.fwds }
         -- a nested class declared, to be defined later in the class or outside it ([class.nest]/2)
         match ts with
         | _ :: { tok := .ident n, .. } :: _ :: rest => do
@@ -3301,14 +3313,14 @@ def memberSpec (st : State) (cls : String) (cid : Lookup.ClassId) (fuel : Nat) (
           -- [basic.link]/8, /11: a member enumeration of its name is the same entity
           if st.enumHasKey (.member cid n) then fail ts s!"'{n}' is declared as an enumeration in this scope, a type of another kind" else
           match ← classRedeclared st n (isKw "union" ts) ts with
-          | some id => do
-            let (_, st) ← keyedClass st (.member cid n) id ts
-            memberSpec st cls cid fuel acc out rest
+          -- [class.mem.general]/8: a member is not declared twice in the member-specification, a nested class being declared
+          -- and then defined only (S79; before, `struct U { }; struct U;` and `struct U; struct U;` in a class were accepted)
+          | some _ => fail ts memberClassTwice
           | none => do
             let (st, id) := st.declareClassKey (.member cid n)
             notUsing st n (.type (.classT id) false false) ts
             memberSpec ((st.declareClass id n (isKw "union" ts) (some cid)).declareMember cid acc n (.type (.classT id) false false))
-              cls cid fuel acc out rest
+              cls cid fuel acc (withFwd id) rest
         | _ => fail ts "expected a class declaration"
       else if startsClassDef ts || (td && startsUnnamedBase ts) then do
         -- a nested class defined in the class ([class.nest]), optionally declaring members of it
@@ -3595,7 +3607,7 @@ def classSpec (st : State) (enc : Option (Lookup.ClassId × Access)) (fuel : Nat
   let d : ClassDef := { id := id, name := name, isClass := isClass, members := ms.data.map (·.1), methods := ms.methods.map (·.1),
                         line := line, nested := ms.nested, isUnion := isUnion, bases := baseSpec, virtualBases := virtualBases, final := final,
                         done := done, usings := ms.usings, inherits := ms.inherits, assignUsings := ms.assignUsings,
-                        impl := impl, typeAliases := ms.aliases, asserts := ms.asserts, aligns := aligns,
+                        impl := impl, typeAliases := ms.aliases, asserts := ms.asserts, aligns := aligns, fwds := ms.fwds,
                         outer := match qualified with
                           | some (.ty (.classT o), _, _, _) => some o
                           | some _ => none

@@ -10889,6 +10889,14 @@ in the class scope as declared so far, with the access of a member ([class.acces
 def Env.classAsserts (env : Env) (d : ClassDef) (place : Nat × Nat) : Except Err Unit :=
   (d.asserts.filter (·.1 == place)).forM fun (_, a) => { env with access := d.id :: env.access }.staticAssert a
 
+/-- S79: the member class declarations `class-key attribute-specifier-seq identifier ;` of class `d` at `place` (`ClassDef.fwds`):
+their alignment-specifiers, evaluated where they are, against the member class's definition if it is complete, else recorded for it
+([dcl.align]/6, `Env.alignFwd`, as S77's of namespace and block scope). -/
+def Env.classFwds (env : Env) (d : ClassDef) (place : Nat × Nat) : Except Err Env :=
+  (d.fwds.filter (·.1 == place)).foldlM (fun env (_, c, l, al) => do
+    let env' ← { env with line := l, access := d.id :: env.access }.alignFwd c al
+    pure { env with fwdAligns := env'.fwdAligns }) env
+
 /-- The members of class `d` in declaration order, with the nested classes and enumerations it
 defines among them ([class.mem.general]): a non-static data member has a complete type (/20); a
 static data member's initializer is elaborated where it is ([class.static.data]); a nested class
@@ -10907,6 +10915,7 @@ def elabItems (fuel : Nat) (env : Env) (d : ClassDef)
     let env := env.pastUsings d.id d.usings
     -- the static_assert-declarations after the last member ([class.mem.general]/1)
     env.classAsserts d place
+    let env ← env.classFwds d place
     pure (env, others.reverse, acc.reverse, fields.reverse, fns)
   | item :: rest => do
   -- the member functions declared before the item, after `place`'s data members and nested
@@ -10918,6 +10927,8 @@ def elabItems (fuel : Nat) (env : Env) (d : ClassDef)
   -- the static_assert-declarations before the item, where the class is incomplete and only the members
   -- declared before them are bound ([class.mem.general]/8: not a complete-class context)
   env.classAsserts d place
+  -- S79: the member class declarations with alignment-specifiers before the item
+  let env ← env.classFwds d place
   let place := match item with
     | .inl _ => (place.1 + 1, place.2)
     | .inr _ => (place.1, place.2 + 1)
