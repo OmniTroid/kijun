@@ -1,6 +1,6 @@
-// expect: not in the reference yet: implicit object creation by a call of the non-allocating operator new(std::size_t, void*) or operator new[](std::size_t, void*), where the bytes of the region have values (or some indeterminate and some erroneous ones), from which the created objects' values would come (their object representations, build order step 4), is not in the reference yet
-// [intro.object]/13, /16, [basic.indet]/1 (S75): the bytes of `new unsigned char[4]()` are zero, from which the value of an
-// implicitly created int would come (its object representation, build order step 4): not in the reference yet
+// expect: not in the reference yet: a read of an object that implicit object creation by a call of a non-allocating form created in storage whose bytes had values, with no value written since, whose value would come from that storage's object representation ([intro.object]/13, [basic.types.general]/4; build order step 4) or be indeterminate, is not in the reference yet
+// [intro.object]/13, /16, [basic.indet]/1 (S75; S76: the stop is at the read): the bytes of `new unsigned char[4]()` are zero, from
+// which the value of the implicitly created int, read before any write, would come (its object representation, build order step 4)
 #include <new>
 int main() {
   unsigned char* b = new unsigned char[sizeof(int)]();

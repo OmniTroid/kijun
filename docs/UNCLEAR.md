@@ -791,6 +791,10 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
   paragraph 7", no longer matches the draft, whose /7 example does `new (this) D2` in a base class subobject's storage, kijun's
   `tests/run/ub-placement-new-base-subobject-mutate.cpp`). Rechecked in S75 (2026-12-31): the list is still revision 121c (dated 2026-12-10, issues
   up to CWG3265), no issue on partial reuse; the compilers unchanged (21.1.8, 16.2.0), so no probe was rerun; kijun keeps the stop.
+  Rechecked in S76 (2026-12-31): still revision 121c (issues up to CWG3265), no issue on partial reuse; the compilers unchanged, so no
+  probe was rerun. S76 reaches the question from implicit object creation too: a float a non-allocating call creates over `p.b` ends `p`
+  partly (`tests/run/ub-operator-new-non-allocating-subobject-other-type-block-exit.cpp`), and `p.a` then stops as after the placement;
+  kijun keeps the stop.
 
 ### [basic.life]/2, [intro.object]/8: does a reuse of storage at the address of a base class subobject of zero size end its lifetime?
 
@@ -928,6 +932,53 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
   gives, which kijun does not model).
 - **Status**: candidate Core issue (not checked). Probes: `tests/unclear/intro-object-14-non-allocating-region.{1,2,3}.cpp`;
   `tests/run/operator-new-non-allocating-existing-object.cpp`, `operator-new-non-allocating-unsigned-char-array.cpp`.
+
+- **S76**: a base class subobject as the argument (before S76 a stop). kijun keeps reading (a): the region is the `size` bytes at the
+  base class subobject's address, its tail padding among them when `size` covers it (MODEL.md 9.1's S76 [D]; S74's [I] that a base
+  class subobject does not occupy its tail padding is about the storage the subobject occupies, not about the region), so with
+  `operator new(sizeof(B), pb)` for `struct B { B() {} int v; char c; }; struct D : B { char w; };` (`sizeof(D) == 8`, `d.w` at offset
+  5 in `B`'s tail padding) the region holds `d.w`: a float written through the result needs a float at the start, and the maximal
+  array of float (two) would end `d.w` while one float would not, so kijun stops (probe 4); reading (b) (the region the storage of the
+  base class subobject, 5 bytes) would keep `d.w` under every choice. **Clang** and **GCC** (21.1.8, 16.2.0, `-std=c++2c
+  -pedantic-errors`, -O0, -O2, `-fsanitize=address,undefined` through `asan-run`): probe 4 accepted, exit 7 (`d.w` unchanged), no
+  sanitizer report, which either reading allows. The compiler versions are unchanged, so probes 1 to 3 were not rerun; kijun now runs
+  probe 2 to the read of the float, where it stops (the entry below). Probe: `tests/unclear/intro-object-14-non-allocating-region.4.cpp`;
+  `tests/run/operator-new-non-allocating-base-subobject.cpp`, `-virtual-base-subobject.cpp`, `-base-subobject-standard-layout.cpp`.
+
+### [intro.object]/13, [obj.lifetime], [basic.indet]/1: what are the values of objects implicitly created in storage whose bytes have values?
+
+- **Wording**: [intro.object]/13: an operation "implicitly creates and starts the lifetime of zero or more objects of
+  implicit-lifetime types ... in its specified region of storage if doing so would result in the program having defined behavior";
+  nothing says what values the created objects have. [obj.lifetime]/5 says it for `std::start_lifetime_as` only: "The object
+  representation of a is the contents of the storage prior to the call", each value "determined in the same manner as for a call to
+  `bit_cast<U>(E)`"; [basic.indet]/1 gives values only to bytes of storage "obtained" for an object with automatic or dynamic storage
+  duration. For `int x = 0x3f800000; float* f = static_cast<float*>(operator new(sizeof(float), &x)); return *f == 1.0f;` the float the
+  read needs reuses `x`'s storage ([basic.life]/2), and its value is not given. Readings: (a) the objects' object representations are
+  the storage's contents, as for `start_lifetime_as` (the read gives 1.0f); (b) their values are unspecified, or indeterminate (the
+  read is undefined, [basic.indet]/2, or gives an unspecified value); (c) a value that the bytes do not give is no "defined
+  behavior", so the choice must be one whose values make the program defined.
+- **kijun**: not decided (MODEL.md 9.1's S76 [I]; `Alloc.repr`, `bytesState`, `reprStop` in `formal/Cxx/Eval/Machine.lean`): implicit
+  object creation by a call of a non-allocating form creates the objects whatever the bytes hold, the created objects' cells marked
+  as holding a value kijun does not know, and a read of one before a write stops (build order step 4, object representations); a
+  write gives the cell the program's value under every reading, so programs that write first run
+  (`tests/run/operator-new-non-allocating-write-first.cpp`, `-array-new-value-init-write-first.cpp`, `-class-member-write-first.cpp`).
+  Where every byte is indeterminate (or every one erroneous) the created objects' values are such too under (a) and (b), and kijun
+  gives them (S70's case). During constant evaluation [intro.object]/16 creates nothing, so the question does not arise there.
+- **Clang** (21.1.8, `-std=c++2c -pedantic-errors`): probes 1 (the float over `x`) and 2 (an int over the zero bytes of `new unsigned
+  char[4]()`) accepted, exit 0 at -O0 and -O2 (the values reading (a) gives), the sanitizers reporting nothing; probe 4
+  (`std::start_lifetime_as<float>(&x)`, not in the subset) accepted, exit 0; probe 3 (the call in a constexpr function, written first
+  then read, in a static_assert) rejected: "static assertion expression is not an integral constant expression", note "cast from 'void
+  *' is not allowed in a constant expression because the pointed object type 'int' is not similar to the target type 'float'".
+- **GCC** (16.2.0, same flags): the same for probes 1, 2 and 4; probe 3 rejected: "non-constant condition for static assertion",
+  "cast from 'void*' is not allowed in a constant expression because pointed-to type 'int' is not similar to 'float'".
+- Clang and GCC agree with each other and with reading (a) at run time; their constant evaluators, as kijun, create nothing during
+  constant evaluation (kijun: ill-formed, [expr.const.core]/2's conversion bullet).
+- **Status**: candidate Core issue. Checked against the CWG issue list (revision 121c, read 2026-12-31): no issue on the values of
+  implicitly created objects; related, CWG2469 (drafting, "Implicit object creation vs constant expressions"), CWG3039 (open,
+  "Undefined behavior from implicit object creation ignores observable checkpoints"), CWG3042 (open, "Implicit object creation is
+  insufficient to model effective type rule of C"), CWG2675 (open, "start_lifetime_as, placement-new, and active union members").
+  Probes: `tests/unclear/intro-object-13-created-values.{1,2,3,4}.cpp`; `tests/run/later-operator-new-non-allocating-other-type.cpp`,
+  `-zero-bytes.cpp`, `-array-new-value-init.cpp`, `-after-pseudo-destructor-read.cpp`.
 
 ### [new.delete.placement]/2: what does the non-allocating form do with the null pointer value?
 

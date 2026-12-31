@@ -64,3 +64,4 @@ import Formal.IndetValue
 import Formal.ImplicitRest
 import Formal.ReuseBases
 import Formal.CastLife
+import Formal.ViewRest

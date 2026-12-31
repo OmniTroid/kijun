@@ -68,6 +68,10 @@ struct Cell {
   // S62 (Alloc.indet in Machine.lean): a cell of an object a placement new-expression created that no initialization has
   // written: an indeterminate value ([expr.new]/10, [basic.indet]/1; MODEL.md 9.1 [I]), whose reading is undefined
   bool indet = false;
+  // S76 (Alloc.repr in Machine.lean): with `indet`, a cell of an object implicit object creation by a call of a non-allocating
+  // form created over bytes whose values it does not know (with values, from which the created object's value would come by
+  // one reading of [intro.object]/13, MODEL.md 9.1's S76 [I]); every write replaces the cell, ending the mark.
+  bool repr = false;
 };
 struct Alloc {
   TypeId ty;
@@ -2899,13 +2903,98 @@ struct Machine {
   // form, chosen at the first operation through a type on the pointer to its region's start.
   // viewTarget: the empty set's answer (the pointer argument, or an object of type T pointer-interconvertible with what it
   // points to) where the operation is defined on it; false where not.
-  bool viewTarget(const Ptr& p, TypeId T, bool arith, Ptr& out) {
+  // S76 (isBitFieldAt in Machine.lean): whether the object at `path` of an object of type `root` is a bit-field.
+  bool isBitFieldAt(TypeId root, const u32* path, u32 n) const {
+    if (n == 0) return false;
+    TypeId at = typeAt(root, path, n - 1);
+    if (types[at].kind != TyKind::Class) return false;
+    const ClassLayout* c = L.cls(types[at].cls);
+    u32 k = path[n - 1];
+    return c && k < c->membersN && k >= c->nbases && L.width(*c, k) != 0;
+  }
+  // S76 (familyOverlap in Machine.lean): the objects within their lifetime of the allocations `fam` of a storage root overlapping
+  // [s, e) of its storage, appended to `all`, by allocation in `parts`; false on a stop.
+  struct FamPart { u32 x, from, n; };
+  bool familyOverlap(const Vec<u32>& fam, u64 s, u64 e, Vec<RegionObj>& all, Vec<FamPart>& parts) {
+    for (u32 i = 0; i < fam.n; i++) {
+      u32 x = fam[i];
+      Loc l;
+      l.alloc = x;
+      l.pathN = 0;
+      u64 base = allocs[x].region != NONE ? allocs[x].regionOff : 0;
+      const char* why = "";
+      bool outside;
+      u32 from = all.n;
+      if (!overlapObjs(x, s, e, l, allocs[x].ty, base, WalkPart{}, all, outside, why, 1000)) return viewNope(why);
+      familyPaths(x, all, from);   // S73
+      parts.push(FamPart{x, from, all.n - from});
+    }
+    return true;
+  }
+  // S76 (bytesState in Machine.lean): 0 every byte of [s, e) one of a scalar object within its lifetime (no bit-field or reference)
+  // whose value is indeterminate, 1 every one of such an object whose value is erroneous, 2 otherwise.
+  int bytesState(const Vec<RegionObj>& all, const Vec<FamPart>& parts, u64 s, u64 e) const {
+    bool plain = true, allIndet = true, allErr = true;
+    u64 total = 0;
+    struct Iv { u64 lo, hi; };
+    Vec<Iv> ivs;
+    for (u32 pi = 0; pi < parts.n; pi++) {
+      const Alloc& al = allocs[parts[pi].x];
+      for (u32 j = parts[pi].from; j < parts[pi].from + parts[pi].n; j++) {
+        const RegionObj& o = all[j];
+        TyKind k = types[o.ty].kind;
+        if (k == TyKind::Class || k == TyKind::Array) continue;
+        if (k == TyKind::Ref || isBitFieldAt(al.ty, o.path, o.pathN)) plain = false;
+        u64 lo = o.off > s ? o.off : s;
+        u64 hi = o.off + o.size < e ? o.off + o.size : e;
+        ivs.push(Iv{lo, hi});
+        total += hi - lo;
+        const Cell& c = cells[al.cellFrom + cellIndex(al.ty, o.path, o.pathN)];
+        int st = c.indet ? (c.repr ? 2 : 0) : !c.init ? 1 : 2;
+        if (st != 0) allIndet = false;
+        if (st != 1) allErr = false;
+      }
+    }
+    bool covered = total == e - s;
+    for (u32 i = 0; i < ivs.n && covered; i++) {
+      u32 cnt = 0;
+      for (u32 j = 0; j < ivs.n; j++)
+        if (ivs[j].lo < ivs[i].hi && ivs[i].lo < ivs[j].hi) cnt++;
+      covered = cnt == 1;
+    }
+    free(ivs.p);
+    if (!(plain && covered)) return 2;
+    if (allIndet) return 0;
+    if (allErr) return 1;
+    return 2;
+  }
+  // S76 (viewLife in Machine.lean): whether the object at `l` (its canonical path), which the empty set's answer designates, is
+  // within its lifetime: 0 within it, 1 outside it (endedCase, Alloc::vacant, a union with another active member or none, a
+  // construction state not constructed), 2 undecided (S69's partly reused object it is within).
+  int viewLife(const Loc& l) const {
+    int ec = endedCase(l);
+    if (ec != 0) return ec == 1 ? 1 : 2;
+    if (vacantAt(l, false)) return 1;
+    const Alloc& a = allocs[l.alloc];
+    for (u32 j = 0; j < l.pathN; j++) {
+      if (!unionAt(l, j)) continue;
+      const Cell& c = cells[a.cellFrom + cellIndex(a.ty, l.path, j)];
+      if (!(c.init && c.v.i == l.path[j])) return 1;
+    }
+    CState st;
+    if (stateOf(l, st) && st != CState::Constructed) return 1;
+    return 0;
+  }
+  // viewTarget: 1 with `out` the empty set's answer (the pointer argument, or an object of type T pointer-interconvertible with
+  // what it points to) where the operation is defined on it, the object within its lifetime (S76, viewLife); 0 where not; -1 on a
+  // stop (S76: the object a subobject of a partly reused one).
+  int viewTarget(const Ptr& p, TypeId T, bool arith, Ptr& out) {
     Loc l;
-    if (p.kind == PK::Null || !objectPath(p, l)) return false;
+    if (p.kind == PK::Null || !objectPath(p, l)) return 0;
     const Alloc& bl = allocs[p.alloc];
     if (!bl.live || (bl.call && bl.noObj && l.pathN == 0)) {
       out = p;
-      return true;
+      return 1;
     }
     TypeId here = typeAt(bl.ty, l.path, l.pathN);
     TypeId et = here;
@@ -2914,25 +3003,52 @@ struct Machine {
       et = types[at].kind == TyKind::Array ? types[at].inner : at;
     }
     if (arith) {
-      if (!overload::similar(types, unqual(T), unqual(et))) return false;
+      if (!overload::similar(types, unqual(T), unqual(et))) return 0;
       out = p;
-      return true;
+      return 1;
     }
     auto scalar = [&](TypeId u) { return types[u].kind != TyKind::Class && types[u].kind != TyKind::Array; };
+    auto alive = [&](const Loc& q) {
+      int v = viewLife(q);
+      if (v == 2) {
+        viewNope("the pointer argument points to a subobject, whose storage was not reused, of an object part of whose storage a placement new-expression reused, which may or may not be within its lifetime ([basic.life]/2)");
+        return -1;
+      }
+      return v == 0 ? 1 : 0;
+    };
+    // S76: the start of storage an allocation function call returned holding objects, which S68 reads by each use's type
+    if (bl.call && l.pathN == 0) {
+      Loc q = l;
+      if (findStart(bl.ty, q, unqual(T), false) || (scalar(T) && findStart(bl.ty, q, T, true))) {
+        int v = alive(q);
+        if (v == 1) out = p;
+        return v;
+      }
+      return 0;
+    }
     if (unqual(here) == unqual(T) || (scalar(here) && scalar(T) && typeAccess(T, here) == TypeAccess::Value)) {
-      out = p;
-      return true;
+      int v = alive(l);
+      if (v == 1) out = p;
+      return v;
     }
     Vec<Loc> ic;
     interconvertibleAll(bl.ty, l, ic);
-    bool found = false;
-    for (u32 i = 0; i < ic.n && !found; i++)
+    int found = 0;
+    for (u32 i = 0; i < ic.n; i++)
       if (unqual(typeAt(bl.ty, ic[i].path, ic[i].pathN)) == unqual(T)) {
-        out = addrOf(ic[i]);
-        found = true;
+        found = alive(ic[i]);
+        if (found == 1) out = addrOf(ic[i]);
+        break;
       }
     free(ic.p);
     return found;
+  }
+  // S76 (reprStop in Machine.lean): a read of a value implicit object creation by a call of a non-allocating form did not know.
+  bool reprStop(bool copy) {
+    char m[700];
+    snprintf(m, sizeof m, "a read of %s that implicit object creation by a call of a non-allocating form created in storage whose bytes had values, with no value written since, whose value would come from that storage's object representation ([intro.object]/13, [basic.types.general]/4; build order step 4) or be indeterminate, is not in the reference yet",
+             copy ? "an object of class type with a subobject" : "an object");
+    return stop("not in the reference yet", m);
   }
   bool viewNope(const char* what) {
     char m[600];
@@ -2945,7 +3061,9 @@ struct Machine {
     if (!allocs[a].view) return 0;
     Ptr p = allocs[a].viewPtr;
     TypeId T = unqual(ty);
-    if (viewTarget(p, T, arith, out)) {
+    int vt = viewTarget(p, T, arith, out);
+    if (vt < 0) return -1;
+    if (vt == 1) {
       allocs[a].viewDone = true;
       return 1;
     }
@@ -2969,108 +3087,275 @@ struct Machine {
       viewNope("an object some of whose subobjects are not of implicit-lifetime types, or an array of a class that is not an implicit-lifetime class for pointer arithmetic, is wanted");
       return -1;
     }
+    // S76: the region of the storage root `r` from offset `s` (viewChoose in Machine.lean, MODEL.md 9.1's S76 [D])
     u32 r = allocs[a].region != NONE ? allocs[a].region : a;
     u64 s = allocs[a].region != NONE ? allocs[a].regionOff : 0;
-    if (p.kind != PK::Elem || p.alloc != r) {
-      viewNope("the region is not within an array of unsigned char");
+    if (allocs[r].reuses != NONE || allocs[r].reusedBy != NONE) {
+      viewNope("the storage is that of an allocation function call a placement new-expression reused at its start (S68)");
       return -1;
     }
-    u32 b = p.alloc;
-    TypeId at = typeAt(allocs[b].ty, p.path, p.pathN);
-    if (!(types[at].kind == TyKind::Array && types.isBasic(unqual(types[at].inner), Basic::UChar))) {
-      viewNope("the region is not within an array of unsigned char");
+    if (allocs[r].isConst && !allocs[r].constNew) {
+      ub("[basic.life]/12, [intro.object]/13", "implicit object creation by a call of a non-allocating form within the storage of a const complete object with static or automatic storage duration, where the object the pointer argument points to does not give the operation defined behavior");
       return -1;
     }
-    {
-      const Alloc& bl = allocs[b];
-      // S75: an array new-expression's array and the array a placement new-expression created at the start of storage an
-      // allocation function call returned (callUCharArray) too (viewChoose in Machine.lean)
-      if (!bl.live || bl.isConst || (bl.call && !callUCharArray(bl)) || bl.reuses != NONE || bl.reusedBy != NONE) {
-        viewNope("the array of unsigned char is not an object within its lifetime that is not const, or is in storage an allocation function returned holding other objects");
-        return -1;
+    if (allocs[r].isConst) {
+      viewNope("the storage is that of a const object a placement new-expression created");
+      return -1;
+    }
+    Vec<u32> fam;
+    rootFamily(r, fam);
+    int res = -1;
+    Vec<RegionObj> all;
+    Vec<FamPart> parts;
+    Vec<RegionObj> firstAll;
+    Vec<FamPart> firstParts;
+    auto prefix = [](const u32* x, u32 xn, const u32* y, u32 yn) {
+      if (xn > yn) return false;
+      for (u32 j = 0; j < xn; j++)
+        if (x[j] != y[j]) return false;
+      return true;
+    };
+    auto isUCharArr = [&](TypeId t0) {
+      TypeId u = unqual(t0);
+      return types[u].kind == TyKind::Array && types.isBasic(unqual(types[u].inner), Basic::UChar);
+    };
+    auto locOf = [&](u32 x, const RegionObj& o) {
+      Loc l;
+      l.alloc = x;
+      l.pathN = o.pathN;
+      for (u32 k = 0; k < o.pathN; k++) l.path[k] = o.path[k];
+      return l;
+    };
+    do {
+      bool bad = false;
+      for (u32 i = 0; i < fam.n && !bad; i++)
+        if (allocs[fam[i]].isConst) bad = true;
+      if (bad) {
+        viewNope("part of the storage is that of a const object a placement new-expression created");
+        break;
       }
-      for (u32 i = bl.regions; i != NONE; i = regionLinks[i].next) {
-        const Alloc& xl = allocs[regionLinks[i].alloc];
-        if (xl.live && !xl.view) {
-          viewNope("objects a placement new-expression created in a region of the array's storage are there");
-          return -1;
+      // the arrays of unsigned char within their lifetime the first created object fits in ([intro.object]/3)
+      if (!familyOverlap(fam, s, s + sz, firstAll, firstParts)) break;
+      u64 hi = 0;
+      bool anyProv = false;
+      for (u32 pi = 0; pi < firstParts.n && !bad; pi++) {
+        u32 x = firstParts[pi].x;
+        for (u32 jj = firstParts[pi].from; jj < firstParts[pi].from + firstParts[pi].n && !bad; jj++) {
+          const RegionObj& o = firstAll[jj];
+          if (!(isUCharArr(o.ty) && o.off <= s && s + sz <= o.off + o.size)) continue;
+          const Alloc& xl = allocs[x];
+          if (!xl.live || xl.isConst || (xl.call && !callUCharArray(xl)) || xl.reuses != NONE || xl.reusedBy != NONE) {
+            viewNope("the array of unsigned char is not an object within its lifetime that is not const, or is in storage an allocation function returned holding other objects");
+            bad = true;
+            break;
+          }
+          Loc l = locOf(x, o);
+          bool b2 = false;
+          for (u32 k = 0; k < l.pathN && !b2; k++) b2 = unionAt(l, k);
+          // S76: elements whose lifetime a reuse ended (Alloc::reused) no longer stop; those a destructor or pseudo-destructor call
+          // ended do
+          for (u32 ei = xl.ended; ei != NONE && !b2; ei = endedEntries[ei].next) {
+            const StateEntry& e = endedEntries[ei];
+            if (!prefix(l.path, l.pathN, statePaths.p + e.pathFrom, e.pathN)) continue;
+            b2 = !listHas(xl.reused, statePaths.p + e.pathFrom, e.pathN, false);
+          }
+          for (u32 k = 0; k <= l.pathN && !b2; k++) {
+            CState st;
+            if (stateEntry(x, l.path, k, st) && st != CState::Constructed) b2 = true;
+          }
+          if (b2) {
+            viewNope("the array of unsigned char is within a union, under construction or destruction, or some of its elements ended their lifetimes");
+            bad = true;
+            break;
+          }
+          if (!anyProv || o.off + o.size < hi) hi = o.off + o.size;
+          anyProv = true;
         }
       }
-    }
-    Loc l;
-    l.alloc = b;
-    l.pathN = p.pathN;
-    for (u32 i = 0; i < p.pathN; i++) l.path[i] = p.path[i];
-    bool bad = false;
-    for (u32 i = 0; i < l.pathN && !bad; i++) bad = unionAt(l, i);
-    for (u32 i = allocs[b].ended; i != NONE && !bad; i = endedEntries[i].next) {
-      const StateEntry& e = endedEntries[i];
-      u32 k = e.pathN < l.pathN ? e.pathN : l.pathN;
-      bool same = true;
-      for (u32 j = 0; j < k && same; j++) same = statePaths[e.pathFrom + j] == l.path[j];
-      bad = same;
-    }
-    for (u32 k = 0; k <= l.pathN && !bad; k++) {
-      CState st;
-      if (stateEntry(b, l.path, k, st) && st != CState::Constructed) bad = true;
-    }
-    if (bad) {
-      viewNope("the array of unsigned char is within a union, under construction or destruction, or some of its elements ended their lifetimes");
-      return -1;
-    }
-    u64 room = n < static_cast<u64>(p.bound - p.idx) ? n : static_cast<u64>(p.bound - p.idx);
-    u64 k = room / sz;
-    if (k == 0) {
-      viewNope("no object of the type fits in the region within the array");
-      return -1;
-    }
-    u64 base = storageBaseAlign(allocs[b]);
-    int ac = alignCase(base, algn, s);
-    if (ac == 1) {
-      snprintf(m, sizeof m, "an operation through a type whose alignment requirement (%llu bytes) the start of the region of a non-allocating call does not meet (at offset %llu of storage aligned to %llu bytes): no object of the type can be created there",
-               static_cast<unsigned long long>(algn), static_cast<unsigned long long>(s), static_cast<unsigned long long>(base));
-      ub("[basic.align]/1, [intro.object]/13", m);
-      return -1;
-    }
-    if (ac == 2) {
-      snprintf(m, sizeof m, "the region's start meets the alignment requirement of the type (%llu bytes) only if the complete object is placed at an address the policy does not guarantee", static_cast<unsigned long long>(algn));
-      viewNope(m);
-      return -1;
-    }
-    bool allIndet = true, allErr = true;
-    if (l.pathN >= kMaxPath) {
-      internal("a path too deep");
-      return -1;
-    }
-    for (u64 j = p.idx; j < p.idx + k * sz; j++) {
-      l.path[l.pathN] = static_cast<u32>(j);
-      const Cell& c = cells[allocs[b].cellFrom + cellIndex(allocs[b].ty, l.path, l.pathN + 1)];
-      if (!c.indet) allIndet = false;
-      if (c.indet || c.init) allErr = false;
-    }
-    if (!allIndet && !allErr) {
-      viewNope("the bytes of the region have values (or some indeterminate and some erroneous ones), from which the created objects' values would come (their object representations, build order step 4)");
-      return -1;
-    }
-    for (u64 j = p.idx; j < p.idx + k * sz; j++) {
-      l.path[l.pathN] = static_cast<u32>(j);
-      listAdd(&allocs[b].ended, l.path, l.pathN + 1);
-      listAdd(&allocs[b].reused, l.path, l.pathN + 1);
-    }
-    TypeId aty = types.array(false, T, static_cast<u32>(k));
-    Vec<TypeId> tys;
-    L.cellTypes(types, aty, tys);
-    Alloc& x = allocs[a];
-    x.ty = aty;
-    x.cellFrom = cells.n;
-    x.cellN = tys.n;
-    for (u32 i = 0; i < tys.n; i++) cells.push(Cell{false, Val(), allIndet});
-    free(tys.p);
-    L.cellBits(types, aty, 0, cellW, cellLoc);
-    x.noObj = false;
-    x.implicit = true;
-    x.view = false;
-    return 0;
+      if (bad) break;
+      u64 cnt = anyProv ? (n < hi - s ? n : hi - s) / sz : n / sz;
+      char m2[600];
+      u64 base = storageBaseAlign(allocs[r]);
+      int ac = alignCase(base, algn, s);
+      if (ac == 1) {
+        snprintf(m2, sizeof m2, "an operation through a type whose alignment requirement (%llu bytes) the start of the region of a non-allocating call does not meet (at offset %llu of storage aligned to %llu bytes): no object of the type can be created there",
+                 static_cast<unsigned long long>(algn), static_cast<unsigned long long>(s), static_cast<unsigned long long>(base));
+        ub("[basic.align]/1, [intro.object]/13", m2);
+        break;
+      }
+      if (ac == 2) {
+        snprintf(m2, sizeof m2, "the region's start meets the alignment requirement of the type (%llu bytes) only if the complete object is placed at an address the policy does not guarantee", static_cast<unsigned long long>(algn));
+        viewNope(m2);
+        break;
+      }
+      // [intro.object]/2, [basic.life]/9: an object of the type whose storage is exactly the first created object's
+      u32 nc = 0;
+      Loc kl;
+      for (u32 i = 0; i < fam.n && !bad; i++) {
+        u32 x = fam[i];
+        Vec<RegionObj> qs;
+        Loc l;
+        l.alloc = x;
+        l.pathN = 0;
+        const char* why = "";
+        u64 xb = allocs[x].region != NONE ? allocs[x].regionOff : 0;
+        if (!exactObjs(s, s + sz, T, false, l, allocs[x].ty, xb, WalkPart{}, qs, why, 1000)) {
+          viewNope(why);
+          bad = true;
+        }
+        familyPaths(x, qs, 0);   // S73
+        for (u32 jj = 0; !bad && jj < qs.n; jj++) {
+          Loc ql = locOf(x, qs[jj]);
+          bool cand = ql.pathN == 0;
+          if (!cand) {
+            Loc pre = ql;
+            pre.pathN--;
+            bool within = !endedAlong(pre);
+            const Alloc& xa = allocs[x];
+            for (u32 k = 0; within && k + 1 < ql.pathN; k++) {
+              if (!unionAt(ql, k)) continue;
+              const Cell& c = cells[xa.cellFrom + cellIndex(xa.ty, ql.path, k)];
+              within = c.init && c.v.i == ql.path[k];
+            }
+            CState st;
+            if (within && stateOf(pre, st)) within = st == CState::Constructed;
+            cand = within;
+          }
+          if (cand) {
+            if (nc == 0) kl = ql;
+            nc++;
+          }
+        }
+        free(qs.p);
+      }
+      if (bad) break;
+      if (nc > 1) {
+        viewNope("two objects of the type, whose storage is exactly that of the object created at the region's start, could each be the one it becomes or transparently replaces");
+        break;
+      }
+      bool keep = nc == 1;
+      if (keep && cnt > 1) {
+        viewNope("an object of the type whose storage is exactly that of the object created at the region's start, which it would become or transparently replace ([intro.object]/2, [basic.life]/9), is there, with room for more created objects after it");
+        break;
+      }
+      if (keep) {
+        bool u = false;
+        for (u32 k = 0; k < kl.pathN && !u; k++) u = unionAt(kl, k);
+        if (u) {
+          viewNope("a member of a union of the type, whose storage is exactly that of the object created at the region's start, is there, which it would become, making it active (implicit object creation begins no union member's lifetime, MODEL.md 9.4's S69 [I])");
+          break;
+        }
+      }
+      u64 e = s + cnt * sz;
+      bool nest = true;
+      u64 ns = s, ne = e;
+      if (keep && kl.pathN != 0) {
+        if (allocs[kl.alloc].region != NONE) {
+          ns = allocs[kl.alloc].regionOff;
+          ne = allocs[kl.alloc].regionOff + sizeOf(allocs[kl.alloc].ty);
+        } else {
+          nest = false;
+        }
+      } else if (keep && allocs[kl.alloc].region != NONE) {
+        ns = allocs[kl.alloc].regionOff;
+        ne = allocs[kl.alloc].regionOff + sizeOf(allocs[kl.alloc].ty);
+      }
+      if (!familyOverlap(fam, s, e, all, parts)) break;
+      // the arrays of unsigned char providing storage, as endOverlapping keeps them
+      auto provider = [&](u32 x, const RegionObj& p0) {
+        return nest && isUCharArr(p0.ty) && p0.off <= ns && ne <= p0.off + p0.size && !(keep && kl.alloc == x);
+      };
+      auto survives = [&](u32 x, const RegionObj& o) {
+        if (keep && kl.alloc == x && (prefix(o.path, o.pathN, kl.path, kl.pathN) || prefix(kl.path, kl.pathN, o.path, o.pathN)))
+          return true;
+        for (u32 pi = 0; pi < parts.n; pi++) {
+          if (parts[pi].x != x) continue;
+          for (u32 jj = parts[pi].from; jj < parts[pi].from + parts[pi].n; jj++)
+            if (provider(x, all[jj]) && prefix(o.path, o.pathN, all[jj].path, all[jj].pathN)) return true;
+        }
+        return false;
+      };
+      auto provElem = [&](u32 x, const RegionObj& o) {
+        for (u32 pi = 0; pi < parts.n; pi++) {
+          if (parts[pi].x != x) continue;
+          for (u32 jj = parts[pi].from; jj < parts[pi].from + parts[pi].n; jj++)
+            if (provider(x, all[jj]) && o.pathN == all[jj].pathN + 1 && prefix(all[jj].path, all[jj].pathN, o.path, o.pathN)) return true;
+        }
+        return false;
+      };
+      for (u32 pi = 0; pi < parts.n && !bad; pi++) {
+        u32 x = parts[pi].x;
+        for (u32 jj = parts[pi].from; jj < parts[pi].from + parts[pi].n && !bad; jj++) {
+          const RegionObj& o = all[jj];
+          if (survives(x, o)) continue;
+          Loc l = locOf(x, o);
+          CState st;
+          if (stateOf(l, st) && underway(st)) {
+            viewNope("an object under construction or destruction occupies part of the region");
+            bad = true;
+            break;
+          }
+          bool u = types[o.ty].kind == TyKind::Class && L.cls(types[o.ty].cls) && L.cls(types[o.ty].cls)->isUnion;
+          for (u32 k = 0; k < l.pathN && !u; k++) u = unionAt(l, k);
+          if (u) {
+            viewNope("the created objects would end the lifetime of a union or of an object within one");
+            bad = true;
+            break;
+          }
+          if (o.off >= s + sz && !provElem(x, o)) {
+            viewNope("the maximal array of the type would end the lifetime of an object outside the storage of its first element that a set of fewer implicitly created objects keeps");
+            bad = true;
+            break;
+          }
+        }
+      }
+      if (bad) break;
+      int st = bytesState(all, parts, s, e);
+      if (!endOverlapping(r, s, e, keep ? &kl : nullptr, nest, ns, ne)) break;
+      if (keep) {
+        // the object the call creates there becomes or transparently replaces the one there (S62's reuse at its place, without
+        // reuseAt's writes)
+        Alloc& xa = allocs[kl.alloc];
+        u32 ci = cellIndex(xa.ty, kl.path, kl.pathN);
+        u32 cn = L.cellCount(types, T);
+        for (u32 jj = 0; jj < cn; jj++) cells[xa.cellFrom + ci + jj] = Cell{false, Val(), st != 1, st == 2};
+        dropAtOrBelow(&xa.states, stateEntries, kl);
+        dropAtOrBelow(&xa.ended, endedEntries, kl);
+        dropAtOrBelow(&xa.vacant, endedEntries, kl);
+        dropAtOrBelow(&xa.reused, endedEntries, kl);
+        dropAtOrBelow(&xa.partly, endedEntries, kl);
+        dropAtOrBelow(&xa.unbegun, endedEntries, kl);
+        if (kl.pathN == 0) {
+          xa.isConst = false;
+          xa.constNew = false;
+        }
+        out = addrOf(kl);
+        allocs[a].viewPtr = out;
+        allocs[a].viewDone = true;
+        res = 1;
+        break;
+      }
+      TypeId aty = types.array(false, T, static_cast<u32>(cnt));
+      Vec<TypeId> tys;
+      L.cellTypes(types, aty, tys);
+      Alloc& x = allocs[a];
+      x.ty = aty;
+      x.cellFrom = cells.n;
+      x.cellN = tys.n;
+      for (u32 i = 0; i < tys.n; i++) cells.push(Cell{false, Val(), st != 1, st == 2});
+      free(tys.p);
+      L.cellBits(types, aty, 0, cellW, cellLoc);
+      x.noObj = false;
+      x.implicit = true;
+      x.view = false;
+      res = 0;
+    } while (false);
+    free(fam.p);
+    free(all.p);
+    free(parts.p);
+    free(firstAll.p);
+    free(firstParts.p);
+    return res;
   }
   // viewLoc: 1 with `out` the location of what the pointer argument points to where the empty set was chosen, 0 otherwise.
   int viewLoc(const Loc& l, TypeId ty, Loc& out) {
@@ -3313,6 +3598,15 @@ struct Machine {
           return stop("not in the reference yet", "a copy of an object of class type part of whose storage a placement new-expression reused for another object is not in the reference yet");
         }
       }
+      // S76: a member whose value implicit object creation did not know (Alloc.repr in Machine.lean)
+      for (u32 k = 0; k < tys.n; k++) {
+        const Cell& c = cells[allocs[l.alloc].cellFrom + idx + k];
+        if (c.indet && c.repr) {
+          free(variant.p);
+          free(tys.p);
+          return reprStop(true);
+        }
+      }
       // S72: indeterminate values (Alloc.indet) are copied memberwise too (copyCells in Machine.lean; S62 to S71 stopped):
       // carried by an unsigned ordinary character type or a union's object representation, undefined in another scalar
       for (u32 k = 0; k < tys.n && good; k++) {
@@ -3338,6 +3632,8 @@ struct Machine {
     }
     reads.push(key(l.alloc, idx));
     const Cell& c = cells[a.cellFrom + idx];
+    // S76: a value implicit object creation did not know (Alloc.repr in Machine.lean)
+    if (c.indet && c.repr) return reprStop(false);
     // S62: an indeterminate value of an object a placement new-expression created (Alloc.indet), also where a
     // zero-initialization before its initialization wrote the cell
     if (c.indet) {
@@ -3377,6 +3673,7 @@ struct Machine {
     u32 idx = cellIndex(a.ty, l.path, l.pathN);
     reads.push(key(l.alloc, idx));
     const Cell& c = cells[a.cellFrom + idx];
+    if (c.indet && c.repr) return reprStop(false);   // S76
     v = Val();
     if (c.indet) {   // [basic.indet]/1: dynamic storage duration, also where a zero-initialization wrote the cell first
       v.kind = VK::Unset;
@@ -4238,14 +4535,15 @@ struct Machine {
       snprintf(m, sizeof m, "the region (%llu bytes) extends beyond the storage an allocation function returned", static_cast<unsigned long long>(n));
       return viewNope(m);
     }
-    // S75: but the array of unsigned char a placement new-expression created at its start (callUCharArray)
-    if (allocs[p.alloc].call && !callUCharArray(allocs[p.alloc]))
+    // S75: but the array of unsigned char a placement new-expression created at its start (callUCharArray); S76: and any other
+    // objects there, but S71's and S73's array around an object of class type at its start (Alloc::around, aroundOf)
+    if ((allocs[p.alloc].call && allocs[p.alloc].around != NONE) || allocs[p.alloc].aroundOf != NONE)
       return viewNope("the pointer argument points into storage an allocation function returned holding objects implicit object creation or a placement new-expression created");
     if (allocs[p.alloc].reuses != NONE || allocs[p.alloc].reusedBy != NONE)
       return viewNope("the storage is that of an allocation function call a placement new-expression reused at its start (S68)");
     Loc l;
     if (!objectPath(p, l)) return viewNope("the pointer argument points past the end of an object");
-    if (l.pathN > 0 && baseStep(l, l.pathN - 1)) return viewNope("the pointer argument points to a base class subobject");
+    // S76: a base class subobject too (before S76 a stop): the region is the size argument's bytes at its address
     for (u32 k = 0; k <= l.pathN; k++) {
       Loc q = l;
       q.pathN = k;
