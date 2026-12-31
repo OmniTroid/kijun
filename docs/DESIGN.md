@@ -953,6 +953,16 @@ constant-evaluated, constant and not.
   only where semantic analysis marks a read or call as one of [basic.indet]/2's defined uses (`TExpr.ucharValue`), stored as a cell
   without a value with or without the indeterminate mark, and undefined or erroneous at any other consumer; the constant mode the same,
   a result holding one no constant expression (MODEL.md 9.1's and 9.2's S72 [D]).
+- **[D]** (S73) The array-to-pointer conversion carries its operand's array type (`TExpr.decay`), so [conv.array]/1 is checked against
+  the object designated and, at the start of storage an allocation function call returned, makes implicit object creation's choice
+  for that type: the maximal array of the array type (an array of arrays), the result the first element of its first element. The
+  objects at the start a pointer can point to include an array's first element transitively (`startObjs`). Where an operation at the
+  start finds no object of its type and no revision applies, the machine reports undefined behavior where no set of implicitly created
+  objects can be (`kEmpty`: two objects at one address are nested, [intro.object]/10; the array elements the earlier operations
+  needed, `Alloc.need`), and otherwise stops; revising after arithmetic, or a class chosen first, was considered and rejected (old
+  element pointers carry their bound, and an evaluation in progress may hold locations into a class object). S71's array whose first
+  element a placed object is joins the call's storage for placement new-expressions of other types (S69's regions) (MODEL.md 9.1's
+  S73 [D], 9.4's S73 [I]).
 - Angelic rules (implicit object creation, integer-to-pointer) use
   candidate-set narrowing.
 - Evaluation contexts form a stack ([expr.const.reflect]/5). Effects on the
@@ -1448,7 +1458,9 @@ Where the work actually stands, and what was deliberately done out of order:
   subobjects whose lifetimes it does not start, arrays of classes that are not implicit-lifetime classes, a placed class object as
   an array's first element, the choice revised where only the storage's start used it, and delete-expressions of a placement
   new-expression's first element (S71), and indeterminate and erroneous values of unsigned char through [basic.indet]/2's defined
-  uses, at run time and in the constant mode, with the memberwise copies of class objects holding them (S72), and so is
+  uses, at run time and in the constant mode, with the memberwise copies of class objects holding them (S72), and the
+  array-to-pointer conversion at the start of such storage, undefined behavior where no set of implicitly created objects can make
+  an operation there defined, and objects of another type in the storage of a placed class object's array (S73), and so is
   overloading of functions, member functions,
   constructors and assignment operators (S3, S4); templates are not.
 - Step 1 is built for what the subset uses (S6):

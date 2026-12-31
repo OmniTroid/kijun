@@ -2366,7 +2366,7 @@ construction states, records of the dynamic type and ends of lifetimes keep thei
 results to the first element are the pointer to the storage's start (`aroundPtr` in `ptrAdd`), subtraction and comparison read a
 pointer into the placed object as one into the array's first element (`aroundNorm` in `normStart`), the storage's release ends the
 array (`killOne`, C++ `killAlloc`; `liveAlloc` names the root's release), and a reuse of the storage by another type, a region or
-`reuseAnew`, stops. Not for an object whose lifetime ended, under construction or destruction, const, or in storage reused or a
+`reuseAnew`, stopped (since S73 a region of the call's storage, 9.1's S73 [D]). Not for an object whose lifetime ended, under construction or destruction, const, or in storage reused or a
 region (the inCallStorage stop stays). [D] Considered: retyping the allocation in place and rewriting every stored pointer into it
 (rejected: a pointer or lvalue held by an evaluation in progress, `f(&q->v, q + 1)`, cannot be rewritten and would designate element
 0's subobject of another path); a prefix the allocation records and every use of a pointer or location applies (rejected: every
@@ -2435,6 +2435,69 @@ The memberwise copy of a non-union class reads every member, so an indeterminate
 though Clang and GCC copy the bytes of a trivially copyable class. No event, read or schema field. Every earlier outcome, message,
 layout and log is unchanged but that of `later-indeterminate-unsigned-char-initialization.cpp` (now
 `indeterminate-unsigned-char-initialization.cpp`, exit 0). `Formal/IndetValue.lean`.
+
+**[D]** (S73) S68's remaining stops: the array-to-pointer conversion at the start of storage an allocation function call returned,
+the revision of the choice after arithmetic or of a class chosen first, another type after a placed class (DESIGN.md component 7's
+S73 [D]; 9.4's S73 [I]). *The conversion's type*: `TExpr.decay` carries the type of its operand (C++ `TK::Decay`'s `value`, its
+first commit behaviour-preserving), so the machine checks [conv.array]/1, "If the result of E (possibly converted) is an object
+whose type is similar to the type of E, the result is a pointer to the first element of the array; otherwise, the behavior is
+undefined" (CWG3067): off the start of such storage, against the object the glvalue designates (`decayAt`: undefined where it is
+not of a similar type; before S73 not checked, so a glvalue of type `int[2]` designating an `int` gave a pointer into an array of
+one element, a bug since the first commit, `ub-array-to-pointer-not-similar.cpp`; storage whose duration ended unchanged). *At the
+start* (`decayStart`, C++ the same): (a) holding no object, implicit object creation's choice for the glvalue's array type
+`T[n]` (`decayChoose`: `implicitChoose`), the maximal array of `T[n]`, the result the pointer to the first element of its first
+element (`.elem a [0] 0 n`, `markArith`); undefined where no `T[n]` fits. [D] The maximal array of `T[n]`, not `T[n]` alone (pointer
+arithmetic on the `T(*)[n]` would then be past the end at one, where some member of `K` allows more) nor the maximal array of `T` (no
+object of type `T[n]` would be there, so the conversion would be undefined): arithmetic from the result is limited to the `n`
+elements of the first element under every member with an object of `T[n]` at the start ([expr.add]/4), so nothing else is lost.
+(b) holding objects, those of a type similar to `T[n]` at the start (`startObjs`, below), the pointer to the first element of the
+first one; none there, the choice revised (`implicitRevise`, to the maximal array of `T[n]`, the object used at the start the first
+element of its first element) or, for the scalar a placement new-expression created first whose maximal array is `T[n]`, that array
+(S68's `implicitAround`), for the object of class type placed first whose maximal array is `T[n]`, S71's array (`classAround`, the
+result the pointer to the object, `aroundPtr`'s form); otherwise undefined where `kEmpty` says no member of `K` can have an object of
+`T[n]` at the start, else a stop naming the case (`reviseCase`). (c) reused by a placement new-expression of another type after the
+first object's lifetime ended (`Alloc.reusedBy`), (b) for the object there now (the glvalue's location is already that allocation's,
+`canonStart`). *The objects at the start* (`startObjs`, C++ `startObjs`, `findStart`): the object, the objects pointer-interconvertible
+with one of these ([basic.compound]/7), and the first element of an array among them, transitively, in that order; before S73 only
+the object, an array's first element and the objects pointer-interconvertible with that, which the list begins with
+(`Formal/ImplicitRest.lean`'s `startObjs_find_old`, `startObjs_find_revise`), so every operation S68 to S72 resolved, and every
+revision S71 made, is unchanged; `resolveAt0`, `fromVoid`, `startForArith`, `implicitRevise` and the decay search it, so an `int`
+access at the start of an implicitly created `T { int a[2]; }` or `int[2][k]` reaches the `int` there (before, a stop).
+*`Alloc.need`* (C++ `Alloc::need`, `markNeed`): of an implicitly created array, the elements the operations needed through pointers
+at its own level: `j` for an arithmetic result to element `j` or past the end, `i + 1` for an indirection through element `i`
+(`ptrAdd`, `derefPtr`). *The revision after arithmetic*: where an access (`resolveAt0`), pointer arithmetic (`startForArith`'s
+`arithNone`) or an array-to-pointer conversion through a type `U` finds no object at the start and no revision applies, undefined where
+`kEmpty` holds (9.4's S73 [I]: the object the earlier operations used, of type `H`, an element of an array of `need` of them, cannot
+be at the start beside an object of `U`), e.g. `later-implicit-object-revision-after-arithmetic.cpp` (`q[1] = 1; s->b = 2;`, now
+`ub-implicit-object-revision-after-arithmetic.cpp`); otherwise a stop naming why the machine does not revise (`reviseCase`): after
+arithmetic or a pointer to an element (`Alloc.arith`), or for a class or array chosen first. [D] Considered: a revision after
+arithmetic reading the old array's element pointers at each use as the corresponding subobjects of the new choice, as S71's
+`aroundNorm` reads pointers into a placed object (rejected for now: `.elem a [] i m` carries the old bound `m`, which every
+arithmetic, comparison and indirection checks, and a location `{a, [i]}` an evaluation in progress holds would need the same reading
+at every consumer of locations, hundreds; the cases it would cover are rare: `q[1]` then an access through `T { int a[2]; int c; }`,
+`later-implicit-object-revision-after-arithmetic-array.cpp`), a separate allocation as `classAround`'s (rejected: the old array's
+first elements would have to be an element of the new object, not its whole first element, so no allocation boundary falls where
+`aroundPtr` puts one), and revising a class chosen first in place as S71 revises a scalar (rejected: a member function call's object
+expression is evaluated before its arguments, which may revise, so its location would then designate another object;
+`later-implicit-object-revision-class.cpp`). *Arithmetic at the start of a placed object of another type*: an object of the
+pointer's type among the placed object's `startObjs` (its first member) is what the pointer points to under every member
+(`startForArith`'s class branch: `q + 1` past `s.a`'s end, `q + 2` undefined, `ub-implicit-object-placed-class-member-arithmetic.cpp`;
+before, `inCallStorage`'s stop); none there, `arithNone`. *After a reuse* (`Alloc.reuses`): the object a placement new-expression
+created anew after the first object's lifetime ended is no element of an array implicit object creation created, the first object's
+creation having ended those ([basic.life]/2, [intro.object]/2), so S68's `implicitAround` and `inCallStorage` no longer apply to it
+(a bug since S68: `new (p) int(1)` after a float's lifetime ended there became an implicitly created array's first element, so
+`q[1]` was defined, `ub-implicit-object-reused-arithmetic.cpp`). *Another type after a placed class*: a placement new-expression of
+another type, or at an offset, in the storage of S71's array (`Alloc.around`) or of the object at its start creates its object as
+S69's regions do: the storage root is the call's allocation (`placeBase`: the array's storage is at the start of the call's), its
+family holds the array (`rootFamily`), whose own first element, the placed object, is left out of the walks (`familyPaths`); so the
+overlapped elements, the array itself (partly reused: S69's `Alloc.partly`, its other elements stopping, docs/UNCLEAR.md) and, where
+overlapped, the placed object end their lifetimes, old pointers giving [basic.life]/7, /8's outcomes and [basic.life]/10's window as
+S69 does, and the release of the storage ends every allocation (`killOne` with `regions` and `around`). A placement new-expression of
+the class's own type into a later element is S62's replacement of that element (unchanged, `implicit-object-placement-class-later-
+element.cpp`). No event, read or schema field. Every earlier outcome, message, layout and log is unchanged but those of the two
+programs that stopped on these cases (`later-implicit-object-decay.cpp`, now `implicit-object-decay.cpp`, rewritten with an alias
+of the array type since the subset has no declarator of a pointer to an array, exit 0; `later-implicit-object-revision-after-
+arithmetic.cpp`, now `ub-implicit-object-revision-after-arithmetic.cpp`, undefined). `Formal/ImplicitRest.lean`.
 
 **[D]** (S65) Zero-initialization before aggregate initialization (S64's found, not fixed, now fixed): an element or member
 copy-initialized from `{}` whose class has a user-provided default constructor, or initialized by an initializer-clause through
@@ -3863,10 +3926,40 @@ new-expression created is the object that new-expression created (the array's el
 replaces), and every member gives the same destructor call and the same deallocation (the block's start, the object's size), so the
 outcome does not depend on the member and no revision is needed (docs/UNCLEAR.md's [expr.delete]/2 entry, S71). *The downcast*:
 [expr.static.cast]/11 is defined only where the start holds an object of the derived class whose base class subobject the pointer
-points to, so `K` is restricted to members with one, the maximal array of the derived class representing them. What S71 does not
-cover (stops, CLAUDE.md "Next"): a revision after arithmetic or of a class chosen first; another type after a class placed at the
-start; an array-to-pointer conversion of a glvalue designating the start (the node does not carry its array type); the uses of an
-indeterminate `unsigned char` value [basic.indet]/2 allows; and S69's and S70's stops.
+points to, so `K` is restricted to members with one, the maximal array of the derived class representing them. What S71 did not
+cover: since S72 the uses of an indeterminate `unsigned char` value [basic.indet]/2 allows, since S73 the rest (the S73 [I] below).
+
+**[I]** (S73) The choice at an array-to-pointer conversion and after arithmetic, as a narrowing of `K` (9.1's S73 [D]). *The
+conversion* ([conv.array]/1, docs/UNCLEAR.md): it is defined only where an object of a type similar to the glvalue's, `T[n]`, is at
+the start, so it restricts `K` to members with one, as an access does. Holding no object, the maximal array of `T[n]` represents them:
+every pointer arithmetic on a `T(*)[n]` that some member allows is defined in it, and from the result, a pointer to an element of an
+array of `n` elements, arithmetic is limited to that array under every member ([expr.add]/4), so it is the most permissive. Holding
+objects, the object of `T[n]` found at the start is the one every member has there (two objects at one address are nested,
+[intro.object]/10); the revision is S71's argument (only the start was used); the placed scalar's or class object's array is S68's and
+S71's choice in hindsight, a member of the call's `K`. *`kEmpty`*: an operation through `U` at the start needs an object of `U` there
+(type-accessible through `U` for an access, [basic.lval]/11; similar for arithmetic, [expr.add]/6, and the conversion); the earlier
+operations needed an object of `H` there (an implicitly created array's element type, or the object a placement new-expression
+created) and, where arithmetic or indirection used `need` > 1 elements, that object as the first element of an array of at least
+`need` objects of `H` ([expr.add]/4; [basic.compound]/3: a pointer past the end of an object is not a pointer to the next). All
+these objects are within their lifetimes at once (implicitly created ones from the call on; a placed one ended every object it is not
+nested within, [basic.life]/2), and two such objects at one address are nested one within the other ([intro.object]/10; the
+exceptions, subobjects of zero size, potentially non-unique objects and arrays of unsigned char providing storage, [intro.object]/3,
+excluded: `kEmpty` gives no answer for empty classes, character types or arrays of them, and dynamic classes), so the objects at the
+start form a chain, each at offset 0 of the next (`startChain`): either `U` is at the start of `H`, or `H` (or an array of at least
+`need` of them) is at the start of `U`. Where neither, `K` is empty, and the machine reports undefined behavior with Lemma A1's
+direction; where either may hold, a member of `K` exists that the machine does not represent (`reviseCase`: pointers into the old
+array, or locations within a class chosen first), and it stops. `need` counts only what the machine saw through pointers at the
+array's own level, a lower bound, which can only make `kEmpty` answer less often. *Arithmetic at the start of a placed object*: the
+object of the pointer's type among the placed object's `startObjs` is the only one of that type at the start under every member (an
+implicitly created object containing the placed one has it as a subobject at offset 0, [intro.object]/2, so the chain is the same
+below it), so arithmetic from it is the arithmetic on that object. *After a reuse*: [basic.life]/2 ended every implicitly created
+object the first placed object was not nested within, and a later placed object of another type is nested within no implicitly
+created array of its type, so it is a complete object for arithmetic (the S68 bug fixed). *Another type after a placed class*: under
+every member of `K` with S71's array, a placement new-expression of another type in its storage ends the elements and the array it
+overlaps ([basic.life]/2; S69's reading for the array's other elements, not decided, a stop); under the members without the array the
+placed object is a complete object the new object does not overlap where it lies beyond it, so an access to the placed object stays
+defined (not reported). What S73 does not cover (stops, CLAUDE.md "Next"): a revision after arithmetic where `K` keeps a member, and of
+a class or array chosen first; an array-to-pointer conversion at the start of a non-allocating call's region; S69's and S70's stops.
 
 ### 9.5 What the reference executor establishes
 
@@ -5406,6 +5499,13 @@ Destructors and the end of lifetimes (`destroyObj`, `fullExprD` and `destroyAll`
   decides the uses [basic.indet]/2 allows (`TExpr.ucharValue`, `carry`); what the machine decides: the representation (`Val.unset`,
   the cells without a value with `Alloc.indet`), that a carried value meeting any unmarked consumer is undefined or erroneous there
   (`unsetStop`, `noUnset`), and the memberwise copy's treatment of each cell (`copyCells`).
+- **[D]** (S73) S68's remaining stops: 9.1's S73 [D], 9.4's S73 [I]. Semantic analysis records the array-to-pointer conversion's
+  operand type (`TExpr.decay`, C++ `TK::Decay`'s `value`); what the machine decides: [conv.array]/1 against the object designated
+  (`decayAt`), the choice at the start for an array type (`decayStart`, `decayChoose`: the maximal array of the glvalue's type), the
+  objects at the start a pointer can point to (`startObjs`), how many elements of an implicitly created array the operations needed
+  (`Alloc.need`, `markNeed`), when no set of implicitly created objects can make an operation at the start defined (`kEmpty`,
+  `startChain`, `startUse`), why it stops otherwise (`reviseCase`), and that S71's array is part of the call's storage for placement
+  new-expressions (`placeBase`, `rootFamily`, `familyPaths`).
 - A pure-specifier on a destructor or another
   member function that is not virtual is ill-formed ([class.mem.general]/17); since a function is
   virtual also by overriding ([class.virtual]/1), that is decided at the class's closing brace

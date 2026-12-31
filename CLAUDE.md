@@ -162,7 +162,9 @@ DESIGN.md, build order).
   objects of another type and at offsets in an object's storage, created by placement new-expressions in regions of it (S69, below);
   and [basic.lval]/11 for every scalar access, with [expr.add]/6, and implicit object creation by explicit calls of the
   non-allocating forms (S70, below); and implicit object creation's choice beyond the first maximal array (S71, below); and indeterminate and erroneous values of
-  unsigned char through [basic.indet]/2's defined uses (S72, below).
+  unsigned char through [basic.indet]/2's defined uses (S72, below); and the array-to-pointer conversion at the start of storage an
+  allocation function call returned, undefined behavior where no set of implicitly created objects can make an operation there
+  defined, and another type after a placed class (S73, below).
   `tests/run/run.py` checks each
   program's result against its expectation and against binaries built by the
   compilers.
@@ -2118,9 +2120,49 @@ DESIGN.md, build order).
   probes), `constexpr-unsigned-char-indeterminate-member-copy` (Clang, 3 probes), `constexpr-trivial-copy-indeterminate-member` (GCC, 2
   probes), `constexpr-union-copy-indeterminate` (GCC). docs/UNCLEAR.md: [basic.indet]/2 with [basic.fundamental]/7 (`char`), with [stmt.return]/2 (the return statement),
   [class.copy.ctor]/14 (CWG2264); the partly reused subobject's entry rechecked (revision 121c).
-- Next: what of S68's stops remains (`later-implicit-object-decay.cpp`: an array-to-pointer conversion, whose node would need its array
-  type; `later-implicit-object-revision-after-arithmetic.cpp`: a revision after arithmetic or of a class chosen first, which needs element
-  pointers rewritten; another type after a class placed at the start, `classAround`'s storage reused); then S69's
+- S68's remaining stops (S73, MODEL.md 9.1, 9.4 and 14, DESIGN.md component 7 and step 5). Commit 1, behaviour-preserving (snapshot
+  unchanged): `TExpr.decay` carries its operand's array type (C++ `TK::Decay`'s `value`), every walker ignoring it. Commit 2: the machine
+  checks [conv.array]/1 (CWG3067) against the object a glvalue designates (`decayAt`; a glvalue of type `int[2]` designating an `int`
+  gave a pointer into an array of one element, a bug since the first commit, `ub-array-to-pointer-not-similar.cpp`); at the start of an
+  allocation function call's storage (`decayStart`): holding no object, the choice for the array type, the maximal array of it, the result
+  the first element of its first element (`decayChoose`); holding objects, the one of a similar type among the objects at the start a
+  pointer can point to (`startObjs`: the object, those pointer-interconvertible with one of these, an array's first element, transitively;
+  it begins with S68's lists, `startObjs_find_old`, and is now searched by `resolveAt0`, `fromVoid`, `startForArith` and `implicitRevise`
+  too), else S71's revision, S68's `implicitAround` or S71's `classAround` where their array is of that type; a placed scalar's or class
+  object's decay was a false undefined report before (S68 to S72's default path, a one-element array). An implicitly created array
+  records the elements the operations needed (`Alloc.need`, C++ the same, `markNeed` in `ptrAdd` and `derefPtr`); where an access, pointer
+  arithmetic (`arithNone`) or a decay at the start finds no object of its type and no revision applies, undefined where `kEmpty` holds
+  (MODEL.md 9.4's S73 [I]: the objects at one address are nested, [intro.object]/10, so the object the earlier operations used, with the
+  array of `need` of them, and one of the new type must be in one chain of objects at offset 0, `startChain`; character types, empty and
+  dynamic classes give no answer), else a stop naming why (`reviseCase`: after arithmetic, or a class or array chosen first). Arithmetic
+  from the start through the type of a placed object's first member is arithmetic on that member (before, `inCallStorage`'s stop). Bug
+  fixed (since S68): the object a placement new-expression created anew after a reuse became an implicitly created array's element on
+  arithmetic (`implicitAround` and `inCallStorage` now require `Alloc.reuses` none; `ub-implicit-object-reused-arithmetic.cpp`, exit 0
+  before). Another type, or an offset, in the storage of S71's array or of its placed first element: S69's regions with the call's
+  allocation as root (`placeBase`), the array in its family (`rootFamily`), its own first element left out (`familyPaths`); the array's
+  elements not overlapped stop as S69's partly reused subobjects. [D]s rejected: a revision after arithmetic by reading old element
+  pointers at each use (they carry the old bound, and held locations would need it at every consumer), a revision of a class chosen
+  first in place (a member function call's object location is evaluated before arguments that may revise). No event, read or schema
+  field. Behaviour: the snapshot of both tools on every program and probe is unchanged but `later-implicit-object-decay.cpp` (a stop, now
+  `implicit-object-decay.cpp`, rewritten with an alias of the array type: the subset has no declarator of a pointer to an array; exit 0)
+  and `later-implicit-object-revision-after-arithmetic.cpp` (a stop, now `ub-implicit-object-revision-after-arithmetic.cpp`, undefined).
+  Tests: 11 run (`implicit-object-decay`, `-decay-chosen`, `-revised`, `-array-of-arrays`, `-placed-scalar`, `-placed-class`, `-reused`,
+  `implicit-object-revision-array-member`, `implicit-object-placement-class-other-type`, `-offset`, `-later-element`; Clang 21.1.8 and GCC
+  16.2.0 agree at -O0 and -O2 with no sanitizer report), 10 ub-, 3 later- (`later-implicit-object-revision-after-arithmetic-array`,
+  `-revision-class`, `-placement-class-element-not-reused`). `Formal/ImplicitRest.lean` (`kids_decay`, `seq_decay`, `decayAt_old`,
+  `decayAt_dead`, `decayAt_not_similar`, `run_bind_ok`, `decayChoose_first`, `typeAt_nil`, `down_head`, `interconvertible_root`,
+  `interconvertible_array_root`, `interconvertible_first`, `startObjs_array`, `startObjs_any`, `startObjs_find_old_array`,
+  `startObjs_find_old`, `startObjs_find_revise`, `kEmpty_related`, `arithNone_undefined`, `markNeed_explicit`, `inCallStorage_reused`,
+  `placeBase_none`, `familyPaths_none`, `killRegion_size`, `foldl_killRegion_size`, `killRegion_self`, `killOne_around`);
+  `Formal/RefGlv.lean`'s `derefPtr_refLoc` (with `derefNeed`) and `derefPtr_live` restated, and for commit 1 `Formal/ConstMono.lean`,
+  `RefTemp.lean`, `ParamExt.lean`, `FoldVirtual.lean`; `constInit_mono`, `Formal/Angelic.lean` and every other proof hold unchanged. No
+  compiler deviation found. docs/UNCLEAR.md: new, [conv.array]/1 with [intro.object]/13, /14 (does the conversion take part in the
+  choice?); updated, [intro.object]/14's subobject entry (an element of an element), [basic.life]/2's partly reused subobject (S71's
+  array; the CWG list rechecked, revision 121c, no new issue).
+- Next: what of S68's stops S73 leaves (`later-implicit-object-revision-after-arithmetic-array.cpp`: a revision after arithmetic where a
+  member of `K` remains, which needs old element pointers and held locations read as the new choice's subobjects;
+  `later-implicit-object-revision-class.cpp`: a class or array chosen first, with the locations an evaluation in progress holds; a decay
+  at the start of a non-allocating call's region); then S69's
   (`later-storage-reuse-*`: base classes in the storage reused, a region beyond the complete object, the partly reused subobject if the
   draft settles it, the alignment of `later-placement-new-unsigned-char-storage.cpp`, which `alignas` would settle); S70's (a
   non-allocating call's region outside an array of unsigned char, `later-operator-new-non-allocating-subobject-other-type.cpp`, on
